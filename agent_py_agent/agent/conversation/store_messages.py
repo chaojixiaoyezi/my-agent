@@ -51,6 +51,7 @@ from .store_io import (
     read_jsonl_tail_report,
 )
 from .store_layout import ConversationStorage
+from .transcript_generation import published_append
 
 _Projected = TypeVar("_Projected")
 _READ_CONTEXT = "conversation.messages.read"
@@ -586,7 +587,10 @@ class MessageStore:
         if entry.role == "user":
             mark_activity()
         # 私有追加：0600/0700，存量宽权限消息账本下次写入即收紧；内容逐字节不变。
-        append_private_jsonl_records_unlocked(self.storage.message_path(thread_id), [entry.to_dict()], sort_keys=True)
+        # 调用方已持原消息锁：登记本次纯追加的前→后代次，供读方只续验新尾（未登记的任何改动都会让读方完整重哈希）。
+        path = self.storage.message_path(thread_id)
+        with published_append(path):
+            append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
         if entry.role != "user":
             mark_activity()
         return entry
@@ -611,7 +615,8 @@ class MessageStore:
         with locked_json_path(path):
             recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
-            append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
+            with published_append(path):
+                append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 

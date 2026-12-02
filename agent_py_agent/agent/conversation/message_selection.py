@@ -15,6 +15,7 @@ from itertools import chain
 from pathlib import Path
 from types import MappingProxyType
 
+from ..common.cache_freshness import cache_stat_signature
 from ..runtime_errors import DataCorruptionError
 from .compact_guard import raise_if_compact_interrupted
 from .display_checkpoint import is_display_checkpoint
@@ -30,6 +31,7 @@ from .message_scan import (
 from .message_scan import scan_message_snapshot as scan_message_snapshot
 from .models import MessageLogEntry
 from .store_io import ImmutableIndexNodeMissing, json_row, jsonl_error
+from .transcript_generation import ctime_settled, follow, observe
 
 try:
     from ..common import cache_capacity
@@ -66,6 +68,7 @@ class _Position:
 
 
 # LLM: prefix_digest覆盖全部空白/坏行原字节，errors含物理行号；by_id只报告目标之前错误，selection拒绝全部错误。
+#   hasher是through处的SHA-256状态（只copy续用、不原地更新）；generation是可信代次锚点，None表示下次仍须完整重哈希。
 # 类用途: 保存已验证前缀及尾锚，不保留正文或持久状态。
 @dataclass(frozen=True, slots=True)
 class _PositionIndex:
@@ -79,6 +82,8 @@ class _PositionIndex:
     lines: int
     size_bytes: int
     light_bytes: int
+    hasher: object = None
+    generation: object = None
 
 
 # LLM: 必须在调用方冻结的范围内分块核对；不解析JSON，不信任仅尾锚，短读视为中途改写。
@@ -94,6 +99,38 @@ def _prefix_hasher(handle, through: int):
         digest.update(raw)
         remaining -= len(raw)
     return digest
+
+
+# LLM: 只在索引持可信代次锚点、当前代次经本进程已登记纯追加接上它、且其边界前64KiB尾锚一致时放行；不读前缀正文。
+#   任一不符返回None，调用方必须回到完整前缀重哈希（原合同），不得据此跳过校验。
+# 函数用途: 判断索引已验证前缀在当前代次下是否可直接沿用，返回当前代次锚点。
+def _settled_generation(handle, index, signature):
+    if index.hasher is None:
+        return None
+    generation = follow(index.generation, signature)
+    if generation is None or _dedupe_tail_anchor(handle, index.through) != index.anchor:
+        return None
+    return generation
+
+
+# LLM: 与_prefix_hasher同为[0, through)的SHA-256；可信代次接得上时由索引状态续哈希[index.through, through)新字节，
+#   否则完整重哈希。短读视为选择期间来源改写。
+# 函数用途: 以O(新字节)代价求选择期间复核所需的前缀摘要。
+def _source_digest(handle, through, index):
+    stat = os.fstat(handle.fileno())
+    if (index is None or index.through > through or (stat.st_dev, stat.st_ino) != index.identity
+            or _settled_generation(handle, index, cache_stat_signature(stat)) is None):
+        return _prefix_hasher(handle, through).digest()
+    digest = index.hasher.copy()
+    handle.seek(index.through)
+    remaining = through - index.through
+    while remaining:
+        raw = handle.read(min(65536, remaining))
+        if not raw:
+            raise DataCorruptionError("canonical message source changed during selection")
+        digest.update(raw)
+        remaining -= len(raw)
+    return digest.digest()
 
 
 # LLM: 选择器收到MessageLogEntry子类，所有字段保持原值；正文及超大metadata按原行hash读回，不以空串代替正文。
@@ -180,25 +217,33 @@ def _bounded_position(position: _Position, size: int, light_bytes: int):
 
 
 # LLM: dev/ino绑定且完整旧前缀改变即重建；LRU锁内无I/O，文件数与行数按常驻容量推导，仍受16MiB预算约束。
+#   缓存代次可信且经本进程已登记纯追加接到当前代次（尾锚一致）时不重哈希旧前缀，只解析/续哈希新尾；否则完整重哈希旧前缀。
 # 函数用途: 单遍解析新增字节，保留轻量地址和物理行号，供选择和精确ID定位共用。
 def message_position_index(path: Path, through: int, interrupt_check=None) -> _PositionIndex:
     with path.open("rb") as handle:
         stat = os.fstat(handle.fileno())
         identity = stat.st_dev, stat.st_ino
+        signature = cache_stat_signature(stat)
+        settled = ctime_settled(signature)
         _validate_boundary(handle, through, stat.st_size)
         with _POSITION_CACHE_LOCK:
             cached = _POSITION_CACHE.get(identity)
-        digest, start = hashlib.sha256(), 0
+        digest, start, generation, by_id = hashlib.sha256(), 0, None, {}
         entries, errors, number, size, light_bytes = [], [], 0, 0, 0
         if cached is not None and cached.through <= through:
-            digest = _prefix_hasher(handle, cached.through)
-            if (digest.digest() == cached.digest
-                    and _dedupe_tail_anchor(handle, cached.through) == cached.anchor):
+            generation = _settled_generation(handle, cached, signature)
+            if generation is not None:
+                digest = cached.hasher.copy()
+            else:
+                digest = _prefix_hasher(handle, cached.through)
+            if generation is not None or (digest.digest() == cached.digest
+                                          and _dedupe_tail_anchor(handle, cached.through) == cached.anchor):
                 start, entries, errors = cached.through, list(cached.entries), list(cached.errors)
                 number, size = cached.lines, cached.size_bytes
-                light_bytes = cached.light_bytes
+                light_bytes, by_id = cached.light_bytes, dict(cached.by_id)
             else:
                 digest = hashlib.sha256()
+        reused = len(entries)
         handle.seek(start)
         while handle.tell() < through:
             raise_if_compact_interrupted(interrupt_check)
@@ -213,11 +258,12 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
                 position, row_size, light_bytes = _bounded_position(position, row_size, light_bytes)
                 entries.append(position)
                 size += row_size
-        by_id = {}
-        for item in entries:
+        for item in entries[reused:]:
             by_id.setdefault(item.message_id, item)
+        if generation is None:
+            generation = observe(signature, settled)
         result = _PositionIndex(identity, through, digest.digest(), _dedupe_tail_anchor(handle, through),
-                                tuple(entries), by_id, tuple(errors), number, size, light_bytes)
+                                tuple(entries), by_id, tuple(errors), number, size, light_bytes, digest, generation)
     with _POSITION_CACHE_LOCK:
         _POSITION_CACHE.pop(identity, None)
         max_files = (cache_capacity.resident_owners(_POSITION_CACHE_MAX_FILES)
@@ -231,7 +277,8 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
     return result
 
 
-# LLM: 无interrupt时复用index刚核验的digest，不在factory前额外hash；所有callback后及final仍完整核原范围。
+# LLM: 无interrupt时复用index刚核验的digest，不在factory前额外hash；所有callback后及final仍核原范围的摘要：
+#   可信代次经本进程已登记纯追加接上当前代次且尾锚一致时由缓存哈希状态续算（O(新字节)），否则完整重哈希。
 # 函数用途: 用增量索引筛选非display地址，保留损坏、范围和取消合同，避免两遍全量JSON解析。
 def select_message_snapshot(
     messages, thread_id: str, *, selector_factory: MessageSelectorFactory | None = None,
@@ -260,8 +307,10 @@ def select_message_snapshot(
         return _empty_message_snapshot(path, thread_id, selector_factory, exclude_through_message_ids, interrupt_check)
     before_callbacks = None
     if interrupt_check is not None:
+        with _POSITION_CACHE_LOCK:
+            cached = _POSITION_CACHE.get(identity)
         with path.open("rb") as handle:
-            before_callbacks = _prefix_hasher(handle, through).digest()
+            before_callbacks = _source_digest(handle, through, cached)
     try:
         index = message_position_index(path, through, interrupt_check)
     except DataCorruptionError:
@@ -271,14 +320,14 @@ def select_message_snapshot(
     if before_callbacks is not None and before_callbacks != index.digest:
         raise DataCorruptionError("canonical message source changed during selection")
     if interrupt_check is not None:
-        _verify_selection_source(path, identity, through, index.digest)
+        _verify_selection_source(path, identity, through, index.digest, index)
     positions = _validated_positions(index, thread_id)
     if any(end not in positions for end in exclude_through_message_ids):
         raise OSError("legacy compact source boundary is missing from canonical history")
     covered_end = max((positions[end] for end in exclude_through_message_ids), default=-1)
     predicate = selector_factory(MappingProxyType(positions)) if selector_factory is not None else None
     if selector_factory is not None:
-        _verify_selection_source(path, identity, through, index.digest)
+        _verify_selection_source(path, identity, through, index.digest, index)
     if predicate is not None and not callable(predicate):
         raise TypeError("canonical message selector must be callable")
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
@@ -302,7 +351,7 @@ def select_message_snapshot(
         covered = _covered_ids(exclude_message_ids, frozenset(item.message_id for item in candidates), interrupt_check)
         selected.extend(item.address for item in candidates if item.message_id not in covered)
         if (identity != _file_identity(path) or index.identity != identity
-                or _prefix_hasher(handle, through).digest() != index.digest):
+                or _source_digest(handle, through, index) != index.digest):
             raise DataCorruptionError("canonical message source changed during selection")
     return MessageSnapshotRows(path, thread_id, through, identity, tuple(selected), interrupt_check)
 
@@ -331,11 +380,12 @@ def _empty_message_snapshot(path, thread_id, selector_factory, exclude_ends, int
 
 
 # LLM: 回调可能截断/替换/删除原路径，失败统一报告选择期间来源变化；合法尾追加只复核冻结前缀。
+#   index可信代次经已登记纯追加接到当前代次时以元数据+尾锚代替全量重哈希，否则仍完整重哈希。
 # 函数用途: 在扫描提前失败时仍按原identity/hash识别回调造成的损坏。
-def _verify_selection_source(path, identity, through, digest):
+def _verify_selection_source(path, identity, through, digest, index=None):
     try:
         with path.open("rb") as handle:
-            changed = identity != _file_identity(path) or _prefix_hasher(handle, through).digest() != digest
+            changed = identity != _file_identity(path) or _source_digest(handle, through, index) != digest
     except OSError as exc:
         raise DataCorruptionError("canonical message source changed during selection") from exc
     if changed:

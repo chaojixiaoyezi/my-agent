@@ -7,9 +7,12 @@ import hashlib
 import json
 import logging
 import sqlite3
+import threading
+from collections import OrderedDict
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
+from .transcript_generation import follow, resident_transcripts
 
 logger = logging.getLogger(__name__)
 
@@ -17,6 +20,10 @@ PROOF_NAME = '.transcript-coverage.v1.json'
 PROOF_SCHEMA = 'conversation_transcript_coverage_proof.v1'
 _PROOF_KEYS = frozenset({'schema', 'thread_id', 'checkpoint_id', 'messages_root', 'hot_identity', 'through',
                          'rows', 'chain_sha256', 'uncovered', 'seal'})
+# 已完整校验过的证明：键(证明根, 线程) -> (证明原字节, 当时位置索引的可信代次锚点, 校验结果)；只在原字节逐字相同且
+#   当前索引代次经本进程已登记纯追加接上该锚点（证明边界前各行未变）时复用，否则重新完整校验。
+_VERIFIED = OrderedDict()
+_VERIFIED_LOCK = threading.Lock()
 
 
 # 函数用途: 计算一段位置条目的逐行摘要链，证明与当前热文件在该范围逐字一致。
@@ -75,8 +82,31 @@ def _verified_proof(root, thread_id, index):
 
     try:
         raw = read_bytes_beneath(root, ('evidence', thread_id, PROOF_NAME), max_bytes=TRANSCRIPT_MAX_SEGMENT_BYTES)
+    except OSError:
+        return None
+    key = (str(root), thread_id)
+    with _VERIFIED_LOCK:
+        hit = _VERIFIED.get(key)
+    generation = getattr(index, 'generation', None)
+    if (hit is not None and raw is not None and hit[0] == raw and generation is not None
+            and follow(hit[1], generation.signature) is not None):
+        return hit[2]
+    result = _verify_proof_bytes(raw, thread_id, index)
+    if result is not None and generation is not None:
+        with _VERIFIED_LOCK:
+            _VERIFIED.pop(key, None)
+            _VERIFIED[key] = (raw, generation, result)
+            while len(_VERIFIED) > resident_transcripts():
+                _VERIFIED.popitem(last=False)
+    return result
+
+
+# LLM: 与原读取校验逐项相同：键集/模式/线程/热文件身份/边界/行数/行链/封印/未覆盖偏移；任一不符返回None。
+# 函数用途: 对一份证明原字节做完整校验，返回(证明, 边界内条目, 未覆盖偏移集合)。
+def _verify_proof_bytes(raw, thread_id, index):
+    try:
         proof = json.loads(raw) if raw is not None else None
-    except (OSError, ValueError):
+    except ValueError:
         return None
     if (type(proof) is not dict or set(proof) != _PROOF_KEYS or proof['schema'] != PROOF_SCHEMA
             or proof['thread_id'] != thread_id or proof['hot_identity'] != list(index.identity)
