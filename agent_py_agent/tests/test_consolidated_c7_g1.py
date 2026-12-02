@@ -2758,13 +2758,15 @@ def test_unreadable_source_defers_intake_and_preserves_request_until_recovery(ca
 
     assert len(carrier.service.enqueue_lesson_candidates([candidate])["queued"]) == 1
     path = carrier.store.pending_requests()[0]
-    before = path.read_bytes()
+    before = carrier.store.read_request(path)
     with patch.object(CandidateService, "get", side_effect=failure):
         result = carrier.service.run_pending()
 
-    assert (result.status, result.code) == ("failed", "SKILL_PROPOSAL_SOURCE_UNREADABLE")
+    assert (result.status, result.code, result.effect_outcome) == (
+        "retry", "SKILL_PROPOSAL_SOURCE_UNREADABLE", "not_started",
+    )
     assert carrier.store.pending_requests() == [path]
-    assert path.read_bytes() == before
+    assert carrier.store.read_request(path) == {**before, "source_read_attempts": 1}
     assert not carrier.backend.prompts and not carrier.store.load_registry().skills
     recovered = carrier.service.run_pending()
     assert recovered.status == "published"

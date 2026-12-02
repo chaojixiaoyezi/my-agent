@@ -200,6 +200,23 @@ def _skill_learning_pinned_candidate_ids(candidates_path: Path) -> set[str]:
                     pinned.add(cid)
     return pinned
 
+
+def candidate_skill_source_quarantined(path: Path, candidate: MemoryCandidate) -> bool:
+    """用候选的准确版本点查隔离项；保留决策不枚举被隔离的历史。"""
+    from ..capability.skill_learning_store import (
+        SkillLearningStore,
+        SkillLearningStoreError,
+        lesson_candidate_version_ref,
+    )
+
+    owner = path.parent.parent if path.parent.name == "memory" else path.parent
+    store = SkillLearningStore(owner / "data" / "skill_learning", owner / "skills")
+    key = lesson_candidate_version_ref(candidate.candidate_id, candidate.content_hash)[:16]
+    try:
+        return store.quarantined_source(key) is not None
+    except (OSError, SkillLearningStoreError) as exc:
+        raise CandidateTransitionError(f"SKILL_LEARNING_PIN_UNREADABLE:{key}:{type(exc).__name__}") from exc
+
 # 记忆候选列表缓存最多跟踪的文件路径数。
 _CANDIDATE_LOAD_CACHE_MAX_PATHS = 8
 # 记忆候选列表缓存允许占用的最大总字节数。
@@ -722,14 +739,14 @@ class CandidateService:
             rows = retain_rejected_target_bindings(self._load_unlocked(), rejected_bindings)
             return split_identity_conflicts(rows, observations)
 
-    def get(self, candidate_id: str) -> MemoryCandidate:
+    def get(self, candidate_id: str, *, blocking: bool = True) -> MemoryCandidate:
         target = str(candidate_id or "").strip()
         if "list" in self.__dict__ or getattr(self.list, "__func__", None) is not CandidateService.list:
             for item in self.list():
                 if item.candidate_id == target:
                     return item
             raise KeyError(target)
-        with self._locked_candidates():
+        with self._locked_candidates(blocking=blocking):
             current = _load_one_candidate_unlocked(self, target)
         if current is not None:
             return current
@@ -1035,7 +1052,10 @@ class CandidateService:
         pinned = _skill_learning_pinned_candidate_ids(self.path)
         result: list[str] = []
         for item in self.readonly_rows(statuses=RETENTION_ELIGIBLE_CANDIDATE_STATUSES):
-            if item.candidate_id in pinned or not candidate_retention_eligible(item):
+            if (
+                item.candidate_id in pinned or not candidate_retention_eligible(item)
+                or candidate_skill_source_quarantined(self.path, item)
+            ):
                 continue
             if datetime.fromisoformat(candidate_retention_time(item)) < cutoff:
                 result.append(item.candidate_id)
@@ -1073,7 +1093,8 @@ class CandidateService:
                     if expected is None:
                         continue
                     if (current is not None and cid not in pinned and _candidate_snapshot_matches(self.path, current, expected)
-                            and candidate_retention_eligible(current)):
+                            and candidate_retention_eligible(current)
+                            and not candidate_skill_source_quarantined(self.path, current)):
                         continue
                     ids.remove(cid)
                     if skipped_state_changed is not None:
@@ -1083,6 +1104,7 @@ class CandidateService:
             for item in candidates:
                 if item.candidate_id in ids and not _is_binding_tombstone(item) and (
                     item.candidate_id in pinned or not candidate_retention_eligible(item)
+                    or candidate_skill_source_quarantined(self.path, item)
                 ):
                     raise CandidateTransitionError(
                         f"candidate {item.candidate_id} is not retention-eligible"

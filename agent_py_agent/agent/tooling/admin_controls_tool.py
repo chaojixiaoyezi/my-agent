@@ -304,7 +304,7 @@ class AdminControlsTool(BaseTool):
         if action in _USER_ACTIONS:
             return _user_control(self._agent, params)
         if action in GOVERNANCE_TOOL_ACTIONS:
-            return _managed_control(home, params)
+            return _managed_control(home, params, config_provider=lambda: self._agent.config)
         params = dict(params, action=_ACTION_ALIASES.get(action, action))
         action = params["action"]
         if "controls" in params:
@@ -407,11 +407,11 @@ def _identity_error(error):
 
 # LLM: execute已核真实管理员主代理；领域服务再核登记目标/CAS，不能从参数传actor/root。
 # 函数用途: 委托受管治理动作，保留结构化拒绝、待审ID及持久化不确定结果。
-def _managed_control(home, params):
+def _managed_control(home, params, *, config_provider):
     from ..plugin_host.errors import HostAPIError
 
     try:
-        report = dispatch_governance_tool(home.root, params["action"], params)
+        report = dispatch_governance_tool(home.root, params["action"], params, config_provider=config_provider)
     except HostAPIError as error:
         report = {"ok": False, "error_code": error.code, "message": error.message}
         if getattr(error, "review_id", ""):

@@ -9,12 +9,14 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
 import os
 import re
 import shutil
 import stat
 import tempfile
 import threading
+import time
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field, replace
@@ -47,6 +49,7 @@ from .skill_snapshot import skill_content_sha256
 from .skills import parse_skill_file
 
 _PROPOSAL_WRITE = threading.local()
+_LOGGER = logging.getLogger(__name__)
 
 SKILL_PROPOSAL_SCHEMA_VERSION = "my-agent.skill-proposal.v1"
 SKILL_PROPOSAL_TRIGGER = "subagent_lesson_candidate"
@@ -287,6 +290,160 @@ class SkillProposalService:
             capture(confirm)
         return frozen, observation.version
 
+    def _adoption_source(self) -> list | None:
+        directory = skill_proposal_index.directory_generation(self.directory)
+        if directory is None:
+            return None
+        changes = skill_proposal_cache.proposal_changes_stamp(self.directory)
+        return [list(directory), list(changes) if changes else None]
+
+    def adoption_due(self, store, *, interval_seconds: int) -> bool:
+        """稳定代次只读续点和目录身份，避免打开已结清的历史提案。"""
+        from .skill_learning_maintenance import learning_reconcile_due
+
+        source = self._adoption_source()
+        if source is None:
+            return False
+        cursor = store.proposal_adoption_cursor()
+        return (
+            source != cursor.get("source")
+            or bool(cursor.get("scan"))
+            or (
+                cursor.get("retry") is True
+                and (
+                    self._candidate_source_stamp() != cursor.get("candidate_source")
+                    or learning_reconcile_due(
+                        cursor.get("checked_at", 0), time.time(), interval_seconds=interval_seconds,
+                    )
+                )
+            )
+        )
+
+    def _candidate_source_stamp(self) -> list:
+        path = self.candidates_path
+        manifest = path.with_name(path.name + ".manifest.json")
+        return [list(stamp) if stamp else None for stamp in map(_candidate_file_generation, (path, manifest))]
+
+    def adopt_pending_committed(self, store, *, batch_count: int, interval_seconds: int) -> None:
+        """用现有变更提示和排序索引读取有界批次，按原提案文件身份记结清回执。"""
+        from .skill_learning_migration import adopt_committed_lessons
+
+        if not self.adoption_due(store, interval_seconds=interval_seconds):
+            return
+        source = self._adoption_source()
+        if source is None:
+            return
+        batch_count = batch_count or _S1_PRUNE_DEFAULT_BATCH_COUNT
+        cursor = store.proposal_adoption_cursor()
+        scan = cursor.get("scan") or {}
+        publication = skill_proposal_cache.read_proposal_publication(
+            self.directory, _S1_PRUNE_MAX_INSPECT_COUNT,
+        )
+        if publication is not None and publication[3]:
+            if skill_proposal_cache.proposal_writer_active(self.directory):
+                return
+            publication = None
+        position = list(publication[:2]) if publication else None
+        target = scan.get("source", source)
+        target_position = scan.get("position", position)
+        retry = bool(scan.get("retry"))
+        last = cursor.get("source")
+        previous_position = cursor.get("position")
+        names = None
+        next_scan = {}
+        if (
+            not scan and not cursor.get("retry") and last and source[0][:2] == last[0][:2]
+            and source[1] != last[1] and publication and previous_position
+        ):
+            lineage, end, changed, _pending = publication
+            first = end - len(changed)
+            if lineage == previous_position[0] and first <= previous_position[1] < end:
+                offset = previous_position[1] - first
+                picked = changed[offset : offset + batch_count]
+                names = tuple(dict.fromkeys(picked))
+                target_position = [lineage, previous_position[1] + len(picked)]
+                if target_position[1] != end:
+                    target = last
+        if names is None:
+            names, continuation = self._adoption_page(scan, batch_count)
+            if continuation is not None:
+                next_scan = {"source": target, "position": target_position, **continuation}
+            elif names is None:
+                return
+
+        prepared = []
+        retry_ids: set[str] = set()
+        for filename in names:
+            proposal_id = filename.removesuffix(".json")
+            if not _PROPOSAL_ID_RE.fullmatch(proposal_id):
+                continue
+            path = self.directory / filename
+            try:
+                signature = self._adoption_signature(path)
+                if signature is None or store.settled_proposal(proposal_id, signature):
+                    continue
+                item = _read_proposal(path)
+                if signature != self._adoption_signature(path):
+                    retry = True
+                    continue
+                if item.status == PROPOSAL_COMMITTED:
+                    prepared.append((signature, item))
+            except (SkillProposalError, OSError, ValueError) as exc:
+                retry = True
+                _LOGGER.warning("Proposal adoption deferred for %s: %s", proposal_id, getattr(exc, "code", type(exc).__name__))
+        accepted = adopt_committed_lessons(
+            store, self, proposals=[item for _, item in prepared], retry_ids=retry_ids,
+        )
+        settled = [
+            (item.proposal_id, {
+                "signature": signature, "revision": item.revision,
+                "sha256": item.draft.sha256, "outcome": "adopted" if item.target.skill_name in accepted else "settled",
+            })
+            for signature, item in prepared if item.proposal_id not in retry_ids
+        ]
+        retry = retry or bool(retry_ids)
+        if next_scan:
+            next_scan["retry"] = retry
+        checkpoint = {
+            "source": target, "position": target_position, "scan": next_scan,
+            "candidate_source": self._candidate_source_stamp(), "checked_at": time.time(), "retry": retry,
+        }
+        store.save_proposal_adoption_cursor(checkpoint, settled)
+
+    def _adoption_page(self, scan: dict, limit: int) -> tuple[tuple[str, ...] | None, dict | None]:
+        from ..user_space.directory_paging import directory_page
+
+        if "directory" not in scan:
+            try:
+                keys, _ = skill_proposal_index.index_for(self.directory).page(
+                    self.directory, read=_read_proposal, scan_limit=limit, status=PROPOSAL_COMMITTED,
+                    before=tuple(scan["before"]) if scan.get("before") else None, inclusive=False, limit=limit,
+                )
+                names = tuple(f"{proposal_id}.json" for proposal_id, _, _ in keys)
+                if len(keys) < limit:
+                    return names, None
+                return names, {"before": [keys[-1][2], keys[-1][0]]}
+            except skill_proposal_index.ProposalIndexUnavailable as exc:
+                if exc.code in {"SKILL_PROPOSAL_INDEX_WARMING", "SKILL_PROPOSAL_INDEX_BUSY"}:
+                    return None, None
+            except (SkillProposalError, OSError, ValueError):
+                # 索引拒绝部分视图时按原目录续点隔离坏叶；已结清叶按身份跳过。
+                pass
+        names, checkpoint, complete = directory_page(
+            self.directory, (), scan.get("directory", {}), limit, require_dir_fd=False,
+        )
+        return tuple(names), None if complete else {"directory": checkpoint}
+
+    @staticmethod
+    def _adoption_signature(path: Path) -> list | None:
+        try:
+            info, changed = file_identity_snapshot(path)
+        except FileNotFoundError:
+            return None
+        if not stat.S_ISREG(info.st_mode):
+            raise OSError("proposal is not a regular file")
+        return [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, changed]
+
     # LLM: 先校验 ID 形状再拼路径，防止路径穿越；只读，不创建目录。
     # 函数用途: 读取一条提案的完整内容供用户确认前查看。
     def show(self, proposal_id: str) -> SkillProposal:
@@ -298,11 +455,13 @@ class SkillProposalService:
     # 函数用途: 确认一条提案，复核全部前提后安装为正式 owner Skill。
     def confirm(self, proposal_id: str, expected_revision: int, *, actor: str = "user") -> SkillProposalOutcome:
         outcome = self._resolve(proposal_id, expected_revision, lambda path, item: self._commit_locked(path, item, actor))
-        if outcome.ok:
+        if outcome.ok and outcome.proposal is not None:
             from .skill_learning_migration import adopt_committed_lessons
             from .skill_learning_store import SkillLearningStore
             try:
-                adopt_committed_lessons(SkillLearningStore.for_home(self.home_paths),self)
+                adopt_committed_lessons(
+                    SkillLearningStore.for_home(self.home_paths), self, proposals=(outcome.proposal,),
+                )
             except (SkillProposalError, OSError, ValueError, RuntimeError):
                 # 正式确认已成功，纳管失败不能改写安装回执或删除内容；下一维护批重试原来源。
                 return replace(outcome,detail={**outcome.detail,'maintenance_adoption':'pending_retry'})
@@ -331,7 +490,11 @@ class SkillProposalService:
         pruned_ids: list[str] = []
         # 此维护续点不是提案变动，放在同一 owner 数据目录的同级路径。
         cursor_path = self.directory.with_name(_PRUNE_CURSOR_NAME)
-        cursor = _read_prune_cursor(cursor_path)
+        saved_cursor = _read_prune_cursor(cursor_path)
+        source = [self._adoption_source(), self._candidate_source_stamp()]
+        if saved_cursor.get("settled_source") == source:
+            return 0
+        cursor = saved_cursor if saved_cursor.get("scan_source") == source else {}
         try:
             names, next_cursor, exhausted = directory_page(
                 self.directory, (), cursor, inspect_budget, require_dir_fd=False,
@@ -345,7 +508,11 @@ class SkillProposalService:
                 "effect_outcome": "not_started",
                 "next_action": "候选提案裁剪将在下一维护批从当前原生目录重试。",
             }) from exc
+        from .skill_learning_store import SkillLearningStore
+
         candidates = CandidateService(self.candidates_path)
+        learning_store = SkillLearningStore.for_home(self.home_paths)
+        retry = bool(cursor.get("retry"))
         to_prune: list[tuple[Path, SkillProposal, tuple | None]] = []
         for name in names:
             raise_if_cancelled()
@@ -353,8 +520,13 @@ class SkillProposalService:
                 continue
             path = self.directory / name
             try:
+                if _PROPOSAL_ID_RE.fullmatch(path.stem):
+                    signature = self._adoption_signature(path)
+                    if signature is None or learning_store.settled_proposal(path.stem, signature):
+                        continue
                 proposal = _read_proposal(path)
             except (SkillProposalError, OSError):
+                retry = True
                 continue
             if proposal.status != PROPOSAL_PENDING:
                 continue
@@ -362,8 +534,11 @@ class SkillProposalService:
                 source_generation = _candidate_file_generation(self.candidates_path)
                 _verify_source(candidates, proposal.source)
             except OSError:
+                retry = True
                 continue
             except SkillProposalError as exc:
+                if exc.code == CODE_SOURCE_UNREADABLE:
+                    retry = True
                 if exc.code in _PRUNABLE_SOURCE_CODES:
                     try:
                         if _candidate_file_generation(self.candidates_path) != source_generation:
@@ -374,7 +549,7 @@ class SkillProposalService:
                     if len(to_prune) == limit:
                         # 本区间可能还有未检查记录，下轮从本区间重读。
                         break
-        advance = len(to_prune) < limit and (not exhausted or bool(cursor))
+        advance = len(to_prune) < limit
         if to_prune:
             # 候选点读可能等待自己的锁。仅在删除时取得提案锁并重读完整提案作 CAS。
             with self._locked() as admission:
@@ -397,18 +572,19 @@ class SkillProposalService:
             try:
                 with (owner_quota_enforcer_from_policy(self.skills_root.parent).admission() as admission,
                       locked_json_path(cursor_path)):
-                    if _read_prune_cursor(cursor_path) == cursor:
-                        if exhausted:
+                    if _read_prune_cursor(cursor_path) == saved_cursor:
+                        if exhausted and retry:
                             cursor_path.unlink(missing_ok=True)
                         else:
-                            _write_prune_cursor(cursor_path, next_cursor, admission=admission)
+                            checkpoint = (
+                                {"settled_source": source} if exhausted
+                                else {**next_cursor, "scan_source": source, "retry": retry}
+                            )
+                            _write_prune_cursor(cursor_path, checkpoint, admission=admission)
             except (OSError, OwnerQuotaExceeded, OwnerQuotaUnavailable):
                 # 续点未落盘，下次有界重读本批。
                 pass
         if pruned_ids:
-            from .skill_learning_store import SkillLearningStore
-
-            learning_store = SkillLearningStore.for_home(self.home_paths)
             if learning_store.registry_path.exists():
                 deleted_ids = set(pruned_ids)
                 with learning_store.state_lock():

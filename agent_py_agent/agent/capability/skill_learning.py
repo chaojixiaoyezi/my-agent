@@ -66,6 +66,7 @@ from .skill_learning_store import (
     SkillLearningStoreError,
     learning_attempt_token,
     learning_source_version,
+    lesson_candidate_completion_ref,
     owner_layout_exempt,
     request_key,
     skill_family_fingerprint,
@@ -110,6 +111,20 @@ _LOGGER = logging.getLogger(__name__)
 
 # LLM: 数值来自 AgentConfig 的 self_learning_* 字段（已规范化）；0 的上限表示不限。
 # 类用途: 自动总结的触发门槛与预算。
+def refresh_skill_learning_config(cfg: object) -> object:
+    """复用 owner 实时开关；输入为当前有效配置对象。"""
+    raw_path = getattr(cfg, "config_path", None)
+    if raw_path is not None and str(raw_path).strip():
+        try:
+            if Path(raw_path).expanduser().is_file():
+                from ..settings.live_switches import refresh_live_switches
+
+                refresh_live_switches(cfg)
+        except Exception:  # noqa: BLE001 - 热开关刷新异常不阻断已有内存配置使用。
+            _LOGGER.debug("refresh_live_switches skipped during skill learning state read", exc_info=True)
+    return cfg
+
+
 @dataclass(frozen=True)
 class SkillLearningSettings:
     min_tool_rounds: int = 6
@@ -219,6 +234,7 @@ class SkillLearningRunResult:
     request_key: str = ""
     evolution_notices: tuple[dict, ...] = field(default=(), kw_only=True)
     effect_outcome: str = field(default="", kw_only=True)
+    reason: str = field(default="", kw_only=True)
 
 
 # 同时记着的“用户要求总结”标记、以及按会话记着的“最近完成的那次活”各自的上限：超出丢最早的。
@@ -345,11 +361,16 @@ class SkillLearningService:
         from .skill_proposals import _ACTIVE_SOURCE_STATUSES, CODE_SOURCE_UNREADABLE
 
         try:
-            current = CandidateService(self.store.skills_root.parent / "memory" / "candidates.jsonl").get(str(cid))
+            current = CandidateService(self._lesson_source_path()).get(str(cid), blocking=False)
         except KeyError as exc:
             raise SkillLearningGateError("SKILL_PROPOSAL_SOURCE_MISSING") from exc
-        except (OSError, CandidateStoreCorruptError) as exc:
-            raise SkillLearningStoreError(CODE_SOURCE_UNREADABLE) from exc
+        except (OSError, CandidateStoreCorruptError, ValueError) as exc:
+            reason = "source_lock_busy" if isinstance(exc, BlockingIOError) else type(exc).__name__
+            raise SkillLearningStoreError(
+                CODE_SOURCE_UNREADABLE,
+                f"候选 {cid} 的来源无法读取（{reason}）；请核对原候选存储后重试此键。",
+                detail={"candidate_id": str(cid), "reason": reason},
+            ) from exc
         if (
             current.content_redacted_at
             or not current.content
@@ -363,6 +384,99 @@ class SkillLearningService:
         ):
             raise SkillLearningGateError("SKILL_CARRIER_INELIGIBLE")
 
+    def _lesson_source_path(self) -> Path:
+        return self.store.skills_root.parent / "memory" / "candidates.jsonl"
+
+    def _lesson_source_stamp(self) -> list:
+        root = self._lesson_source_path()
+        stamps = []
+        for source in (root, root.with_name(root.name + ".manifest.json")):
+            try:
+                info = source.lstat()
+            except FileNotFoundError:
+                stamps.append(None)
+            else:
+                stamps.append([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
+        return stamps
+
+    def _quarantine_scan_due(self, live_settings: SkillLearningSettings) -> bool:
+        if not (self.store.directory / "requests_quarantine").is_dir():
+            return False
+        from .skill_learning_maintenance import learning_reconcile_due
+
+        cursor = self.store.quarantine_scan_cursor()
+        return (
+            not cursor or bool(cursor.get("bucket")) or cursor.get("dirty") is True
+            or (
+                cursor.get("unresolved") is True
+                and (
+                    cursor.get("source_stamp") != self._lesson_source_stamp()
+                    or learning_reconcile_due(
+                        cursor.get("checked_at", 0), time.time(),
+                        interval_seconds=live_settings.maintenance_interval_seconds,
+                    )
+                )
+            )
+        )
+
+    def _recover_quarantined_sources(self, live_settings: SkillLearningSettings) -> None:
+        """每轮只读一个分桶页，让源损坏和热 FIFO 互不阻塞。"""
+        from ..common.nofollow_fs import list_names_beneath
+        from ..user_space.directory_paging import directory_page
+        from .skill_proposals import CODE_SOURCE_UNREADABLE
+
+        if not self._quarantine_scan_due(live_settings):
+            return
+        cursor = self.store.quarantine_scan_cursor()
+        folder = "requests_quarantine"
+        buckets = sorted(
+            name for name in list_names_beneath(self.store.directory, (folder,))
+            if len(name) == 2 and all(ch in "0123456789abcdef" for ch in name)
+        )
+        remaining = [name for name in buckets if name >= cursor.get("bucket", "")]
+        unresolved = bool(cursor.get("bucket") and cursor.get("unresolved"))
+        dirty = bool(cursor.get("bucket") and cursor.get("dirty"))
+        source_stamp = cursor.get("source_stamp") if cursor.get("bucket") else self._lesson_source_stamp()
+        if remaining:
+            bucket = remaining[0]
+            names, checkpoint, complete = directory_page(
+                self.store.directory, (folder, bucket),
+                cursor.get("page", {}) if bucket == cursor.get("bucket") else {},
+                live_settings.retention_scan_slice_entries, require_dir_fd=False,
+            )
+            for name in names:
+                key = name.removesuffix(".json")
+                if len(key) != 16 or key[:2] != bucket or not name.endswith(".json"):
+                    continue
+                try:
+                    row = self.store.quarantined_source(key)
+                    if row is None:
+                        continue
+                    request = row["request"]
+                    self._validate_lesson_source(request)
+                except SkillLearningGateError as exc:
+                    # 原候选已被删除或改版；保留原隔离回执，等待明确恢复原版本。
+                    _LOGGER.debug("Quarantined skill source %s: %s", key, exc.code)
+                    unresolved = True
+                    continue
+                except (OSError, SkillLearningStoreError) as exc:
+                    unresolved = True
+                    if getattr(exc, "code", None) != CODE_SOURCE_UNREADABLE:
+                        _LOGGER.warning("Quarantined skill source %s: %s", key, type(exc).__name__)
+                    continue
+                outcome = self.store.restore_quarantined_source(key)
+                unresolved |= outcome not in {"queued", "duplicate", "consumed", "missing"}
+            if not complete or len(remaining) > 1:
+                self.store.save_quarantine_scan_cursor({
+                    "bucket": remaining[1] if complete else bucket,
+                    "page": {} if complete else checkpoint,
+                    "unresolved": unresolved, "source_stamp": source_stamp, "dirty": dirty,
+                })
+                return
+        self.store.save_quarantine_scan_cursor({
+            "unresolved": unresolved, "source_stamp": source_stamp, "checked_at": time.time(), "dirty": dirty,
+        })
+
     # LLM: 每次入口、维护、模型前后与提交前都通过 config_provider 读取最新有效开关与预算，不缓存旧配置。
     # 函数用途: 读取当前是否启用自学习及最新有效配置。
     def _live_state(self) -> tuple[bool, SkillLearningSettings]:
@@ -372,15 +486,7 @@ class SkillLearningService:
         cfg = provider()
         if cfg is None:
             return False, self.settings
-        raw_path = getattr(cfg, "config_path", None)
-        if raw_path is not None and str(raw_path).strip():
-            try:
-                if Path(raw_path).expanduser().is_file():
-                    from ..settings.live_switches import refresh_live_switches
-
-                    refresh_live_switches(cfg)
-            except Exception:  # noqa: BLE001 - 热开关刷新异常不阻断已有内存配置使用。
-                _LOGGER.debug("refresh_live_switches skipped during skill learning state read", exc_info=True)
+        cfg = refresh_skill_learning_config(cfg)
         enabled = getattr(cfg, "enable_self_learning", True) is True
         return enabled, SkillLearningSettings.from_config(cfg)
 
@@ -468,7 +574,9 @@ class SkillLearningService:
     # LLM: V2-4 直通S3 FIFO收口：只收经lesson_candidate_eligible与lesson_carrier=='skill'判定的过程性候选；
     #   绝不写入S1弹窗目录，开关关闭或队列/配额满返回结构化deferred等待重放。
     # 函数用途: 接收子代理产出的过程性经验候选并直投S3学习队列，返回标准CarrierEnqueueResult字典。
-    def enqueue_lesson_candidates(self, candidates: Sequence[object]) -> dict[str, list[dict[str, str]]]:
+    def enqueue_lesson_candidates(
+        self, candidates: Sequence[object], *, curator_admitted: bool = False,
+    ) -> dict[str, list[dict[str, str]]]:
         from .skill_proposals import (
             CODE_SOURCE_UNREADABLE,
             lesson_candidate_eligible,
@@ -481,10 +589,9 @@ class SkillLearningService:
         items = list(candidates or ())
         if not items:
             return {"queued": queued, "refused": refused, "deferred": deferred}
-        enabled, _live = self._live_state()
         for candidate in items:
             cid = str(getattr(candidate, "candidate_id", "") or "").strip()
-            if not lesson_candidate_eligible(candidate):
+            if not curator_admitted and not lesson_candidate_eligible(candidate):
                 refused.append({
                     "candidate_id": cid,
                     "code": "SKILL_CARRIER_INELIGIBLE",
@@ -498,8 +605,9 @@ class SkillLearningService:
                     "reason": "候选属于单句声明式经验而非多步操作流程，请保留在普通经验记忆载体。",
                 })
                 continue
+            enabled, _live = self._live_state()
             if not enabled:
-                deferred.append({
+                (refused if curator_admitted else deferred).append({
                     "candidate_id": cid,
                     "code": "SKILL_LEARNING_DISABLED",
                     "reason": "自学习已关闭，过程性技能候选已暂缓保留；重新启用后可安全重放。",
@@ -516,6 +624,9 @@ class SkillLearningService:
                     "reason": "当前用户学习存储配额不足，过程性候选已保留等待空间释放后重放。",
                 })
                 continue
+            except SkillLearningGateError as exc:
+                refused.append({"candidate_id": cid, "code": exc.code, "reason": str(exc)})
+                continue
             except SkillLearningStoreError as exc:
                 (deferred if exc.code == CODE_SOURCE_UNREADABLE else refused).append({
                     "candidate_id": cid,
@@ -523,8 +634,13 @@ class SkillLearningService:
                     "reason": str(exc),
                 })
                 continue
-            if outcome in _QUEUED:
-                queued.append({"candidate_id": cid, "request_key": rkey, "status": outcome})
+            if outcome in _QUEUED or outcome == "consumed":
+                queued.append({
+                    "candidate_id": cid,
+                    "request_key": rkey,
+                    "completion_ref": str(request["completion_ref"]),
+                    "status": outcome,
+                })
             else:
                 deferred.append({
                     "candidate_id": cid,
@@ -537,6 +653,10 @@ class SkillLearningService:
     # 函数用途: 入队并对最终容量拒绝留可追溯账本。
     def _enqueue(self, request: dict[str, object]) -> str:
         self._validate_lesson_source(request)
+        if request.get("candidate_id") or request.get("source_candidate_id"):
+            restored = self.store.restore_quarantined_source(str(request["request_key"]))
+            if restored != "missing":
+                return restored
         outcome = self.store.enqueue(request)
         if outcome == "queue_full":
             self.store.append_event(_request_event(EVENT_DROPPED, CODE_QUEUE_FULL, request))
@@ -561,26 +681,32 @@ class SkillLearningService:
         return self._has_maintenance_due(live_settings)
 
     def _has_maintenance_due(self, live_settings: SkillLearningSettings) -> bool:
-        from .skill_learning_maintenance import learning_reconcile_due
-
+        if self._quarantine_scan_due(live_settings):
+            return True
         if live_settings.maintenance_mode != "autonomous":
             return False
-        if self.store.registry_path.is_file():
-            try:
-                registry = self.store.load_registry()
-            except SkillLearningStoreError:
-                return True
-            if registry.maintenance_cursor:
-                return True
-            if learning_reconcile_due(
-                registry.last_maintenance_at,
-                time.time(),
-                interval_seconds=live_settings.maintenance_interval_seconds,
-            ):
-                return True
-        if _has_committed_lesson_proposals(getattr(self.runtime, "lesson_provider", None)):
+        if self._registry_maintenance_due(live_settings):
             return True
-        return False
+        lesson_provider = getattr(self.runtime, "lesson_provider", None)
+        if lesson_provider is None:
+            return False
+        proposals = lesson_provider()
+        return proposals is not None and proposals.adoption_due(
+            self.store, interval_seconds=live_settings.maintenance_interval_seconds,
+        )
+
+    def _registry_maintenance_due(self, live_settings: SkillLearningSettings) -> bool:
+        from .skill_learning_maintenance import learning_reconcile_due, pending_third_strike_due
+
+        if not self.store.registry_path.is_file():
+            return False
+        try:
+            registry = self.store.load_registry()
+        except SkillLearningStoreError:
+            return True
+        return bool(registry.maintenance_cursor) or pending_third_strike_due(registry) or learning_reconcile_due(
+            registry.last_maintenance_at, time.time(), interval_seconds=live_settings.maintenance_interval_seconds,
+        )
 
     # LLM: 最早核准确Agent/原执行与同owner源目录，预筛只读FIFO；维护/候选/收尾写入重核短门，模型等待在门外。
     #   maintenance_only只由真实registry来源内部选择，完成原维护即返回，不消费后来FIFO或调用模型；默认False保原预算/人工proposals。
@@ -606,14 +732,18 @@ class SkillLearningService:
             if live_settings.maintenance_mode == "autonomous":
                 lesson_provider = getattr(self.runtime, "lesson_provider", None)
                 if lesson_provider:
-                    _adopt_committed_lessons_isolated(self.store, lesson_provider())
+                    _adopt_committed_lessons_isolated(
+                        self.store, lesson_provider(),
+                        batch_count=live_settings.retention_scan_slice_entries,
+                        interval_seconds=live_settings.maintenance_interval_seconds,
+                    )
                 has_surface = (
                     self.store.registry_path.is_file()
                     or self.store.learned_root.is_dir()
                     or (self.store.directory / "proposals").is_dir()
                 )
-                if maintenance_only or (
-                    has_surface and (not self.store.registry_path.is_file() or self._has_maintenance_due(live_settings))
+                if has_surface and (
+                    not self.store.registry_path.is_file() or self._registry_maintenance_due(live_settings)
                 ):
                     from .skill_learning_maintenance import maintain_learning
 
@@ -650,6 +780,9 @@ class SkillLearningService:
                         lesson_provider,
                         batch_count=live_settings.retention_scan_slice_entries,
                     )
+            if self._quarantine_scan_due(live_settings):
+                with self.store.run_lock():
+                    self._recover_quarantined_sources(live_settings)
             if maintenance_only or not self.store.has_requests() or not self.store.pending_requests():
                 return SkillLearningRunResult(STATUS_IDLE)
             if foreground_model_active(getattr(self.runtime, "backend", None)):
@@ -659,7 +792,7 @@ class SkillLearningService:
         except BlockingIOError:
             return SkillLearningRunResult(STATUS_BUSY)
         except SkillLearningStoreError as exc:
-            return SkillLearningRunResult(EVENT_FAILED, exc.code)
+            return SkillLearningRunResult(EVENT_FAILED, exc.code, reason=type(exc).__name__, effect_outcome="unknown")
         except (OwnerQuotaExceeded, OwnerQuotaUnavailable):
             return SkillLearningRunResult(EVENT_FAILED, "SKILL_LEARNING_STORAGE_LIMIT")
 
@@ -682,11 +815,39 @@ class SkillLearningService:
         if (request['stage'] not in (0, 'draft_pending', 'draft', 'merge_ready', 'merge_inflight', 'merge_done')
                 or not isinstance(request['attempt_id'], str) or not request['attempt_id']
                 or learning_source_version(request) != request['source_version']):
-            return self._finish(path, request, _request_event(EVENT_DROPPED, CODE_REQUEST_CORRUPT, request))
+            return self._finish(
+                path, request, _request_event(EVENT_DROPPED, CODE_REQUEST_CORRUPT, request), record_completion=False,
+            )
+        from .skill_proposals import CODE_SOURCE_UNREADABLE
+
+        if request.get("candidate_id") or request.get("source_candidate_id"):
+            quarantined = self.store.quarantined_source(str(request["request_key"]))
+            if quarantined is not None:
+                event = replace(
+                    _request_event("quarantined", CODE_SOURCE_UNREADABLE, request),
+                    effect_outcome=str(quarantined["effect_outcome"]), reason=str(quarantined["reason"]),
+                )
+                self.store.quarantine_source(path, request, event)
+                return SkillLearningRunResult(
+                    event.event, event.code, request_key=event.request_key,
+                    effect_outcome=event.effect_outcome, reason=event.reason,
+                )
+        completed = self.store.reconcile_lesson_completion(request)
+        if completed is not None:
+            self.store.discard_request(path)
+            return SkillLearningRunResult(
+                str(completed["event"]), str(completed.get("code") or ""),
+                str(completed.get("skill_name") or ""), str(request["request_key"]),
+                effect_outcome=str(completed.get("effect_outcome") or ""),
+            )
         try:
             self._validate_lesson_source(request)
         except SkillLearningGateError as exc:
-            return self._finish(path, request, _request_event(EVENT_REJECTED, exc.code, request))
+            return self._finish(path, request, _request_event(EVENT_REJECTED, exc.code, request), record_completion=False)
+        except SkillLearningStoreError as exc:
+            if exc.code != CODE_SOURCE_UNREADABLE:
+                raise
+            return self._retry_source_read(path, request, exc)
         if request.get('asset_evolution_run_id'):
             from .asset_evolution import AssetEvolutionService
             from .asset_promotion import bind_promotion_host
@@ -736,9 +897,11 @@ class SkillLearningService:
         except _RetryRunAbort as abort:
             return abort.result
         except SkillLearningStoreError as exc:
+            if exc.code == CODE_SOURCE_UNREADABLE:
+                return self._retry_source_read(path, request, exc)
             if exc.code != CODE_REQUEST_CORRUPT:
                 raise
-            return self._finish(path, request, _request_event(EVENT_DROPPED, exc.code, request))
+            return self._finish(path, request, _request_event(EVENT_DROPPED, exc.code, request), record_completion=False)
         except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError,
                 OwnerQuotaExceeded, OwnerQuotaUnavailable):
             raise
@@ -763,11 +926,22 @@ class SkillLearningService:
         return (backend is not None and not foreground_model_active(backend)
                 and not (profile and auxiliary_profile_cooldown_remaining(profile) > 0))
 
-    def _save_continuation(self, path, request, changes):
-        self._validate_lesson_source(request)
+    def _save_continuation(self, path, request, changes, *, model_response: bool = False):
+        from .skill_proposals import CODE_SOURCE_UNREADABLE
+
+        source_failure = None
+        try:
+            self._validate_lesson_source(request)
+        except SkillLearningStoreError as exc:
+            if not model_response or exc.code != CODE_SOURCE_UNREADABLE:
+                raise
+            # 已接到模型结果。只保存原草稿检查点，恢复后仍须重核来源才能发布。
+            source_failure = exc
         if not self.store.rewrite_request(path, {**request, **changes}, expected=request):
             raise _RetryRunAbort(SkillLearningRunResult(STATUS_BUSY, request_key=request['request_key']))
         request.update(changes)
+        if source_failure is not None:
+            raise source_failure
 
     # LLM: 先看 live_cfg，再看 guard_config；第一个带档案字段或配置路径的对象说了算，和记忆整理同用
     #   effective_auxiliary_model_profile（已保存的用户 YAML 优先）。它给出空串就是关闭，不再去问下一个对象。
@@ -875,8 +1049,11 @@ class SkillLearningService:
                 decision = parse_skill_learning_decision(text, updatable)
                 draft = _draft_checkpoint(decision, material) if run_path is not None else None
                 if draft is not None:
-                    self._save_continuation(run_path, progress, {"stage": "draft", "draft": draft,
-                                            "verified_draft_digest": _draft_digest(draft)})
+                    self._save_continuation(
+                        run_path, progress, {"stage": "draft", "draft": draft,
+                                             "verified_draft_digest": _draft_digest(draft)},
+                        model_response=True,
+                    )
                     binding = draft["binding"]
         except SkillLearningOutputError as exc:
             return replace(_request_event(EVENT_REJECTED, exc.code, request), reason=exc.field)
@@ -923,7 +1100,7 @@ class SkillLearningService:
                 reason="自学习开关已在后台校验阶段关闭，本次未写入技能。",
             )
         if decision.decision == DECISION_INEFFECTIVE:
-            return self._record_ineffective_decision(decision, request)
+            return self._record_ineffective_decision(decision, request, maintenance_mode=revalidated_settings.maintenance_mode)
         source = 'user' if request.get('requested_by') == 'user' else 'auto'
         publish_request = {**request, 'requested_by': source} if run_path is not None else request
         if progress.get('attempt_id'):
@@ -966,7 +1143,7 @@ class SkillLearningService:
                         and not request.get('_learning_catalog_unavailable')
                     ),
                 )
-            if event.event == 'proposed' and request.get('completion_ref'):
+            if event.event == 'proposed' and request.get('completion_ref') and not lesson_candidate_completion_ref(request):
                 from .skill_learning_publish import retain_proposed_business_source
 
                 commit(lambda: retain_proposed_business_source(self.store, publish))
@@ -1053,8 +1230,10 @@ class SkillLearningService:
             return deferred("合并后仍请求新建同类技能，已延迟以避免重复。")
         draft = _draft_checkpoint(decision, retry_material) if run_path is not None else None
         if draft is not None:
-            self._save_continuation(run_path, progress, {"stage": "merge_done", "merge_draft": draft,
-                                                        "merge_digest": _draft_digest(draft)})
+            self._save_continuation(
+                run_path, progress, {"stage": "merge_done", "merge_draft": draft, "merge_digest": _draft_digest(draft)},
+                model_response=True,
+            )
         return retry_material, decision, None
 
     # LLM: V2-2 通道 B 自动低效记次：须先核验本轮 used_skill_ids 与本版本 SQLite 正文送达回执，拒绝仅 adopted 归因。
@@ -1063,6 +1242,8 @@ class SkillLearningService:
         self,
         decision: SkillLearningDecision,
         request: dict[str, object],
+        *,
+        maintenance_mode: str | None = None,
     ) -> SkillLearningEvent:
         from .skill_learning_maintenance import (
             _HOST_DELIVERY_KEYS_CTX,
@@ -1140,6 +1321,7 @@ class SkillLearningService:
                 task_id=task_id_arg,
                 outcome="ineffective",
                 source=source,
+                maintenance_mode=maintenance_mode or self._live_state()[1].maintenance_mode,
             )
         except SkillLearningGateError as exc:
             return replace(
@@ -1174,6 +1356,26 @@ class SkillLearningService:
             reason=decision.reason,
         )
 
+    def _retry_source_read(self, path: Path, request: dict, exc: SkillLearningStoreError) -> SkillLearningRunResult:
+        attempts = int(request.get("source_read_attempts") or 0) + 1
+        updated = {**request, "source_read_attempts": attempts}
+        key = str(request["request_key"])
+        reason = str(exc.detail.get("reason") or type(exc.__cause__).__name__)
+        stage = request.get("stage")
+        effect = "not_started" if stage == 0 else "unknown" if stage in {"draft_pending", "merge_inflight"} else "committed"
+        if attempts < MAX_REQUEST_ATTEMPT_COUNT:
+            self.store.rewrite_request(path, updated, expected=request)
+            return SkillLearningRunResult(
+                STATUS_RETRY, exc.code, request_key=key, effect_outcome=effect, reason=reason,
+            )
+        event = replace(
+            _request_event("quarantined", exc.code, request),
+            reason=reason, effect_outcome=effect,
+        )
+        self.store.quarantine_source(path, updated, event)
+        self.store.append_event(event)
+        return SkillLearningRunResult(event.event, event.code, request_key=key, effect_outcome=effect, reason=reason)
+
     # LLM: 模型或确定性演进失败沿原attempts有界重试；错误码保留载体，短T保护重写与终账，撤权不消费源。
     # 函数用途: 对失败请求持久化进度或可追溯终态，让后续FIFO继续。
     def _retry_or_drop(self, path: Path, request: dict[str, object], exc: Exception, *, code: str = '') -> SkillLearningRunResult:
@@ -1183,7 +1385,7 @@ class SkillLearningService:
             updated = {**request, "attempts": attempts}
             if request.get("stage") == "draft_pending":
                 # 已明确失败的首稿调用才开始新尝试。中断恢复和合并续跑保持原身份。
-                if request.get("completion_ref"):
+                if request.get("completion_ref") and not lesson_candidate_completion_ref(request):
                     updated.setdefault("source_attempt_id", request['attempt_id'])
                 updated.update(stage=0, attempt_id=uuid.uuid4().hex)
             self.store.rewrite_request(path, updated)
@@ -1193,7 +1395,11 @@ class SkillLearningService:
 
     # LLM: 原短T内先账本再删源，原proposals幂等与正式发布确认不变；未知不假称结束。
     # 函数用途: 记账并结束一条请求。
-    def _finish(self, path: Path, request: dict[str, object], event: SkillLearningEvent) -> SkillLearningRunResult:
+    def _finish(
+        self, path: Path, request: dict[str, object], event: SkillLearningEvent, *, record_completion: bool = True,
+    ) -> SkillLearningRunResult:
+        if record_completion:
+            self.store.record_lesson_completion(request, event)
         self.store.append_event(event)
         self.store.discard_request(path)
         return SkillLearningRunResult(event.event, event.code, event.skill_name,
@@ -1473,75 +1679,20 @@ def _similar_managed_skills(
     return matches[:MERGE_CANDIDATES_MAX_COUNT]
 
 
-# LLM: 预筛阶段只检查是否存在已确认待接管的 S1 提案文件，避免空目录或无提案时创建 state 锁或 registry.json。
-# 函数用途: 检查 lesson_provider 是否存在 status=committed 的遗留已确认提案。
-def _has_committed_lesson_proposals(lesson_provider: Callable[[], object] | None) -> bool:
-    if not callable(lesson_provider):
-        return False
-    try:
-        svc = lesson_provider()
-        if svc is None:
-            return False
-        directory = getattr(svc, "directory", None)
-        if isinstance(directory, Path):
-            from .skill_proposals import SkillProposalError, _proposal_files, _read_proposal
-
-            if not directory.is_dir():
-                return False
-            for path in _proposal_files(directory):
-                try:
-                    if _read_proposal(path).status == "committed":
-                        return True
-                except SkillProposalError:
-                    continue
-            return False
-        return bool(svc.list(status="committed"))
-    except Exception:  # noqa: BLE001 - 预筛失败时不误报或阻断队列。
-        return False
-
-
-class _AdoptCommittedLessonsIsolatedCommittedProposalProxy:
-    def __init__(self, target: object, items: list[object]) -> None:
-        self._target = target
-        self._items = items
-        self.candidates_path = getattr(target, "candidates_path", None)
-
-    def list(self, status: str | None = None) -> list[object]:
-        if status is None:
-            return list(self._items)
-        return [item for item in self._items if getattr(item, "status", None) == status]
-
-
-# LLM: 按条隔离 SkillProposalError：单条损坏提案仅记录告警并跳过，不阻碍同目录其它已确认提案采纳或后续维护。
-# 函数用途: 容错采纳已确认的遗留经验 Skill 提案。
-def _adopt_committed_lessons_isolated(store: SkillLearningStore, proposal_service: object) -> None:
-    from .skill_learning_migration import adopt_committed_lessons
-    from .skill_proposals import SkillProposalError, _proposal_files, _read_proposal
+def _adopt_committed_lessons_isolated(
+    store: SkillLearningStore, proposal_service: object, *, batch_count: int = 0, interval_seconds: int = 0,
+) -> None:
+    from .skill_proposal_index import ProposalIndexUnavailable
+    from .skill_proposals import SkillProposalError
 
     if proposal_service is None:
         return
-    directory = getattr(proposal_service, "directory", None)
-    if isinstance(directory, Path):
-        if not directory.is_dir() or not _proposal_files(directory):
-            return
     try:
-        committed = proposal_service.list(status="committed")
-    except SkillProposalError as exc:
-        _LOGGER.warning("SkillProposalError listing committed lessons, isolating corrupt files: %s", exc.code)
-        if not isinstance(directory, Path):
-            return
-        committed = []
-        for path in _proposal_files(directory):
-            try:
-                item = _read_proposal(path)
-                if item.status == "committed":
-                    committed.append(item)
-            except SkillProposalError as item_exc:
-                _LOGGER.warning("Skipped corrupt committed lesson proposal %s: %s", path.name, item_exc.code)
-    if not committed:
-        return
-
-    adopt_committed_lessons(store, _AdoptCommittedLessonsIsolatedCommittedProposalProxy(proposal_service, committed))
+        proposal_service.adopt_pending_committed(
+            store, batch_count=batch_count, interval_seconds=interval_seconds,
+        )
+    except (ProposalIndexUnavailable, SkillProposalError, OSError, ValueError, SkillLearningStoreError) as exc:
+        _LOGGER.warning("Committed lesson proposal adoption deferred: %s", getattr(exc, "code", type(exc).__name__))
 
 
 # LLM: 维护末尾有界清理 S3 陈旧提案与 S1 孤儿提案；单条损坏只记告警，绝不回滚或阻断主维护与 FIFO。

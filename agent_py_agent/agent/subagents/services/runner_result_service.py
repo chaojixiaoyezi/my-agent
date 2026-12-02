@@ -93,11 +93,14 @@ def _skill_proposal_note(manager, memory_candidates: list, *, completed: bool = 
         return f" skill_carrier_error=InvalidCarrierResult skill_carrier_deferred={len(procedural)}"
     queued_new = 0
     queued_dup = 0
+    consumed = 0
     for entry in queued_raw:
         if not isinstance(entry, Mapping):
             continue
         if entry.get("status") == "duplicate":
             queued_dup += 1
+        elif entry.get("status") == "consumed":
+            consumed += 1
         else:
             queued_new += 1
     return (
@@ -105,6 +108,7 @@ def _skill_proposal_note(manager, memory_candidates: list, *, completed: bool = 
         f" skill_carrier_duplicate={queued_dup}"
         f" skill_carrier_deferred={len(deferred_raw)}"
         f" skill_carrier_refused={len(refused_raw)}"
+        f" skill_carrier_consumed={consumed}"
     )
 
 

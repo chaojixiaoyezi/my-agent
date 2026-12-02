@@ -98,7 +98,10 @@ def observe_pack_verification(agent, params, result, key):
 # LLM: 显式目标须准确 hash；无目标核对当前及跨更新历史的唯一资产版本对，只有当前版实际采用或同任务存在正文送达回执才归因。
 # 函数用途: 将原宿主回执归给准确采用或使用过的方法，兼容无目标字段的单技能运行。
 def _observe(agent, params, outcome, receipt, evidence=None, *, allow_body_delivery_receipt: bool = False):
-    if not getattr(getattr(agent, 'config', None), 'enable_self_learning', False):
+    from .skill_learning import SkillLearningSettings, refresh_skill_learning_config
+
+    config = refresh_skill_learning_config(getattr(agent, "config", None))
+    if not getattr(config, "enable_self_learning", False):
         return
     run_id = str(getattr(params, 'run_id', '') or '')
     current = getattr(agent, '_current_run_params', None)
@@ -182,6 +185,9 @@ def _observe(agent, params, outcome, receipt, evidence=None, *, allow_body_deliv
                     sha256=row.sha256,
                     task_id=eff_task_id,
                     outcome=outcome,
+                    maintenance_mode=SkillLearningSettings.from_config(
+                        refresh_skill_learning_config(getattr(agent, "config", None))
+                    ).maintenance_mode,
                     source=LearningObservationSource(
                         authority='host',
                         run_id=run_id,

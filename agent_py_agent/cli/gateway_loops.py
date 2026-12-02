@@ -4857,10 +4857,28 @@ def _run_skill_learning(agent: object, label: str) -> None:
     try:
         if model_unavailable:
             has_maint = getattr(learning, "has_maintenance_work", None)
-            if callable(has_maint) and has_maint():
-                run_pending(maintenance_only=True)
-            return
-        run_pending()
+            if not callable(has_maint) or not has_maint():
+                return
+            result = run_pending(maintenance_only=True)
+        else:
+            result = run_pending()
+        status = getattr(result, "status", "")
+        code = getattr(result, "code", "")
+        if status in {"failed", "quarantined"} or code == "SKILL_PROPOSAL_SOURCE_UNREADABLE":
+            exc = RuntimeError(code)
+            exc._gateway_segment_detail = {
+                "status": status,
+                "code": code,
+                "request_key": getattr(result, "request_key", ""),
+                "reason": getattr(result, "reason", ""),
+                "effect_outcome": getattr(result, "effect_outcome", "") or "unknown",
+                "next_action": (
+                    "核对本键的原候选存储。修复后学习车道会按原请求进度恢复。"
+                    if code == "SKILL_PROPOSAL_SOURCE_UNREADABLE"
+                    else "按错误码与原请求回执核对状态后再处理。"
+                ),
+            }
+            _print_gateway_loop_error("gateway_skill_learning.iteration", label, exc)
     except Exception as exc:
         _print_gateway_loop_error("gateway_skill_learning.iteration", label, exc)
 

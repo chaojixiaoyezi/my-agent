@@ -126,7 +126,7 @@ def publish_learned_skill(store: SkillLearningStore, publish: PublishRequest) ->
     protection_snapshot = _read_protection_outside_lock(effective.protection_provider)
     store.directory.mkdir(parents=True, exist_ok=True)
     with store.state_lock():
-        registry = store._prepare_clean_registry_locked(store.load_registry())
+        registry = store._prepare_clean_registry_locked(store.load_registry(), maintenance_mode=policy_mode)
         if effective.decision.decision == DECISION_CREATE:
             return _create_locked(
                 store,
@@ -472,6 +472,8 @@ def revert_learned_skill(store: SkillLearningStore, name: str) -> SkillLearningE
         target_sha = skill_content_sha256(text)
         ts = time.time()
         next_maint = dict(current.maintenance)
+        next_maint.pop("pending_third_strike", None)
+        next_maint.pop("third_strike_deferred", None)
         hist_adoptions = _historical_adoptions(current)
         stable = next_maint.get("previous_stable")
         if is_proven_stable_version(stable) and stable["version"] == target_ver and stable["sha256"] == target_sha:
@@ -562,6 +564,8 @@ def _rollback_to_proven_stable_locked(
     hist_adoptions = _historical_adoptions(owned)
     maint.pop("previous_stable", None)
     maint.pop("previous_verification", None)
+    maint.pop("pending_third_strike", None)
+    maint.pop("third_strike_deferred", None)
     maint.update({
         "state": "active",
         "quality": "established",
@@ -851,6 +855,7 @@ def _updated_maintenance(
     est_at = cur.get("established_at")
     current_proven = (
         cur.get("quality") == "established"
+        and not cur.get("pending_third_strike")
         and isinstance(est_at, (int, float))
         and not isinstance(est_at, bool)
         and float(est_at) > 0
@@ -895,6 +900,9 @@ def _updated_maintenance(
         "observations": [],
         "task_family_fingerprint": family,
     }
+    next_maint.pop("pending_third_strike", None)
+    next_maint.pop("third_strike_deferred", None)
+    next_maint.pop("last_negative_receipt", None)
     next_maint.pop("established_at", None)
     if next_stable is not None:
         next_maint["previous_stable"] = next_stable
