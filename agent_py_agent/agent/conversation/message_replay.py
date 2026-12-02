@@ -10,7 +10,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ..runtime_errors import DataCorruptionError
-from .message_scan import _message_from_line, _validate_boundary
+from .message_scan import _message_from_line, _validate_boundary, message_source_changed
 from .models import MessageLogEntry
 
 
@@ -124,8 +124,8 @@ def transcript_layout_advanced(frozen_base: int, current_base: int) -> bool:
 
 # 函数用途: 构造带结构化字段的重放期来源变化错误，消息文本保持原合同。
 def replay_source_changed(thread_id: str) -> DataCorruptionError:
-    return DataCorruptionError('canonical message source changed during replay', record_family='conversation.messages',
-                               invariant=_STABLE_REPLAY_INVARIANT, record_key=f'thread:{thread_id}')
+    return message_source_changed(thread_id, 'canonical message source changed during replay',
+                                  invariant=_STABLE_REPLAY_INVARIANT)
 
 
 # LLM: 读取器打开时自证清单与热FD同代一致，不取写锁（重放可能发生在持锁调用方内）；冷段与热尾按虚拟坐标

@@ -718,6 +718,8 @@ def _collect_messages(
                     _collect_thread_messages(state, thread, str(cursors.get(str(thread.thread_id)) or ""))
                 finally:
                     budget.charge(entries=child.entries, size=child.size)
+    partial = bool(state["scan_partial"] or (
+        budget is not None and serviced < len(ordered) and budget.exhausted()))
     if window is not None:
         key, checkpoint = window
         checkpoint["waiting"] = [thread.thread_id for thread in ordered[serviced:]] + checkpoint.pop("unloaded", [])
@@ -742,9 +744,9 @@ def _collect_messages(
             partial = partial or checkpoint["round_partial"]
             checkpoint = {"cursor": {}, "waiting": [], "complete": False, "round_partial": False}
         _THREAD_DISCOVERY.put(key, checkpoint)
-        if scan_state is not None:
-            scan_state["partial"] = partial
-            scan_state["reasons"] = tuple(sorted(state["scan_reasons"]))
+    if scan_state is not None:
+        scan_state["partial"] = partial
+        scan_state["reasons"] = tuple(sorted(state["scan_reasons"]))
     return selected, errors
 
 
@@ -921,10 +923,18 @@ def _collect_thread_messages(state: dict[str, object], thread: object, cursor: s
     thread_id = str(thread.thread_id)
     end = state["thread_bounds"].get(thread_id)
     if end:
-        boundary, load_errors = state["store"].messages.by_id_report(
-            thread_id, end, read_budget=state.get("read_slice"),
-        )
-        if load_errors or boundary is None:
+        messages = state["store"].messages
+        read_slice = state.get("read_slice")
+        if read_slice is None:
+            boundary, load_errors = messages.by_id_report(thread_id, end)
+            located = boundary is not None
+        else:
+            outcome = messages.after_slice_report(
+                thread_id, after_message_id=end, limit=1, budget=read_slice, locate_only=True)
+            located, load_errors = outcome.located, outcome.load_errors
+            if outcome.reason:
+                state["scan_reasons"].add(outcome.reason)
+        if load_errors or not located:
             state["errors"].extend(load_errors)
             state["scan_partial"] = True
             return
