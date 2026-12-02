@@ -389,6 +389,8 @@ class ArtifactOffsetPages:
         self._rejected: dict[tuple, tuple[tuple, str]] = {}
         # 通道预建进度：owner 工具输出根 -> (封存清单代次, 已完成的主索引代次, 封存段游标, 该清单代次的封存段名单)。
         self._lane: dict[str, tuple] = {}
+        # 本进程失败关闭丢页的次数：通道一片执行期间它变了，这片就不写回进度、不报告完成（被丢的叶可能已在游标之前）。
+        self._discards = 0
         self._pool = ThreadPoolExecutor(max_workers=ARTIFACT_OFFSET_BUILD_WORKERS,
                                         thread_name_prefix="artifact-offset-pages")
 
@@ -757,8 +759,10 @@ class ArtifactOffsetPages:
 
         with self._lock:
             self._validated.pop(_key(source), None)
-            # 丢页后让通道重新巡检（各片仍受预算约束）。
+            # 丢页后让通道重新巡检（各片仍受预算约束）：清掉进程内进度，正在执行的一片也不写回、不报告完成；
+            #   下一片按持久游标续扫时，游标已越过却没有清单的段从它重新检查（见 _resume_position）。
             self._lane.clear()
+            self._discards += 1
         try:
             with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
                 try:
@@ -1016,7 +1020,8 @@ def advance_primary_pages_proof(directory_path, links) -> None:
 # LLM: tool_outputs 通道休息窗内的有界预建：封存段（旧到新）再主索引，把缺页或覆盖不足的源补建，供首个查找直接使用。
 #   每检查一个源（打开源叶）都计入本片的条目/字节/时间预算（至少推进一个单元），游标按封存清单代次续扫；
 #   清单代次与主索引代次都没变且上一轮已扫完时，整片只做两次 lstat，不打开任何源叶；写入经 request.run_write 写门；
-#   同代次构建失败的源本进程不再重试。
+#   同代次构建失败的源本进程不再重试。查找失败关闭丢页（_discard）发生在本片执行期间时，本片已越过的叶可能正是被丢的，
+#   所以不写回进程内进度、不报告完成；下一片经 _resume_position 核对游标越过的段后续扫。
 # 函数用途: 在 tool_outputs 通道里推进 owner 工具索引偏移页的预建，返回计量与错误。
 def maintain_tool_output_offset_pages(request, budget) -> dict:
     from ...common import nofollow_fs
@@ -1032,7 +1037,9 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     catalog, primary = _lstat_generation(root / "index.sealed.manifest"), _lstat_generation(root / "index.jsonl")
     with pages._lock:
         progress = pages._lane.get(str(root))
-    # 新进程没有进程内进度时，才看通道回执游标里持久的建页进度（只在同一封存清单代次下续扫，见 _resume_position）。
+        discards = pages._discards
+    # 没有进程内进度时（新进程，或丢页/条目上限清掉了进度）才看通道回执游标里持久的建页进度（只在同一封存清单代次下、
+    #   且游标越过的段都还有页时续扫，见 _resume_position）。
     saved = request.cursor.get("offset_pages") if progress is None else None
     if progress is None or progress[0] != catalog:
         progress = (catalog, None, 0, None)
@@ -1081,9 +1088,12 @@ def maintain_tool_output_offset_pages(request, budget) -> dict:
     finally:
         os.close(directory)
     with pages._lock:
-        if len(pages._lane) >= ARTIFACT_OFFSET_MAX_ENTRIES:
-            pages._lane.clear()
-        pages._lane[str(root)] = (catalog, primary_done, position, leaves)
+        if pages._discards != discards:
+            report["pending"] = True
+        else:
+            if len(pages._lane) >= ARTIFACT_OFFSET_MAX_ENTRIES:
+                pages._lane.clear()
+            pages._lane[str(root)] = (catalog, primary_done, position, leaves)
     return report
 
 
@@ -1106,7 +1116,9 @@ def _note_progress(directory: int, leaf: str, report: dict, published: int, cata
 # LLM: 持久游标只在“记下它时的封存清单代次”等于当前代次、且所记源叶的身份 [dev, ino] 未变时续扫（同代次快路径：
 #   之前的封存段在那个代次下都已检查过）；旧版游标（没有清单代次）、压缩器发布了新封存清单（新段可见）、源被替换或
 #   游标格式不对都按不匹配处理，从第一个封存段起逐个检查（每个都计入预算），新出现的段都检查过之后通道才会报告完成。
-# 函数用途: 由通道回执游标里的建页进度算出新进程本片的起始位置（不匹配时为 0）。
+#   游标越过的段在它之后仍可能被查找失败关闭丢掉页（本进程或已退出的进程）：续扫前逐个 stat（不打开源叶）核对，
+#   需要页（普通文件且超过直扫上限）却没有清单的第一个段就是起始位置，通道重新建好它之前不会报告完成。
+# 函数用途: 由通道回执游标里的建页进度算出本片的起始位置（不匹配时为 0）。
 def _resume_position(directory: int, saved, catalog, leaves: tuple) -> int:
     if not isinstance(saved, dict) or "catalog" not in saved:
         return 0
@@ -1121,7 +1133,18 @@ def _resume_position(directory: int, saved, catalog, leaves: tuple) -> int:
         return 0
     if saved.get("generation") != [info.st_dev, info.st_ino]:
         return 0
-    return len(leaves) if leaf == "index.jsonl" else leaves.index(leaf)
+    position = len(leaves) if leaf == "index.jsonl" else leaves.index(leaf)
+    for index, name in enumerate(leaves[:position]):
+        try:
+            info = os.stat(name, dir_fd=directory, follow_symlinks=False)
+        except OSError:
+            continue
+        if stat.S_ISREG(info.st_mode) and info.st_size > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
+            try:
+                os.stat(pages_doc_name(name), dir_fd=directory, follow_symlinks=False)
+            except OSError:
+                return index
+    return position
 
 
 # 函数用途: 返回路径当前的 lstat 代次（缺失或不可读为 None），只作通道“目录未变”的见证。

@@ -647,6 +647,8 @@ def test_restart_after_the_catalog_grows_never_completes_without_segment_coverag
 
     monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
     monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    # 读取同比例缩小直扫上限，最后的隐式未命中才真正走段的页（否则小段整读，pread 计数看不到）。
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
     monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_ENTRIES", 2)
     monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 256 * 1024)
     monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
@@ -695,7 +697,76 @@ def test_restart_after_the_catalog_grows_never_completes_without_segment_coverag
     assert opened and opened[0] == segments[0].name, opened
     counts = _counters(monkeypatch)
     assert _read(owner, "run:absent")["error_code"] == "artifact_not_registered"
-    assert sum(counts["pread_by_inode"].get(path.stat().st_ino, 0) for path in listed) == 0, counts
+    assert counts["handle"] == 0 and sum(counts["pread_by_inode"].get(path.stat().st_ino, 0)
+                                         for path in listed) == 0, counts
+
+
+# LLM: 查找遇到坏页会失败关闭地丢掉那份页。通道游标越过第一个封存段之后，公开读取在它的坏 run 上丢页；后台构建队列
+#   已满（读取与构建池都不会重建它，只剩通道）。不论丢页发生在两片之间、一片执行期间，还是随后进程重启，通道第一次
+#   报告完成时每个段都必须有完整页（同一趟重新建好被丢的段），隐式未命中不读任何段正文。
+@pytest.mark.parametrize("when", ["between", "during", "restart"])
+def test_lane_never_completes_over_a_segment_whose_pages_were_discarded_behind_the_cursor(tmp_path, monkeypatch, when):
+    from agent_py_agent.agent.memory_archive import tool_output_retention
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    # 读取与通道同比例缩小直扫上限（小封存段也走页）。
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES", 4096)
+    monkeypatch.setattr(offset_pages, "ARTIFACT_OFFSET_BUILD_QUEUE", 0)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_ENTRIES", 2)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_BYTES", 256 * 1024)
+    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
+    home, owner, segments = _sealed_owner(tmp_path, segments=4, rows=10)
+    directory = owner / "blobs" / "tool_outputs"
+
+    def fresh() -> None:
+        monkeypatch.setattr(reader, "_ARTIFACT_PAGES", offset_pages.ArtifactOffsetPages(
+            reader._INDEX_LITERAL_FIELDS, offset_index.tolerant_json,
+            scope_fields=("conversation_request_id", "request_id", "run_id", "task_id")))
+
+    fresh()
+    cursor: dict = {}
+
+    def beat() -> dict:
+        nonlocal cursor
+        request = StorageLaneRequest("tool_outputs", home, time.time(), dict(cursor),
+                                     StorageLaneBudget(None, None, None), False, False, None, None)
+        receipt = {"cursor": dict(cursor), "complete": True, "items": 0, "bytes": 0}
+        tool_output_retention._with_offset_pages(request, receipt)
+        storage_lanes.validate_lane_receipt(receipt)
+        cursor = receipt["cursor"]
+        return receipt
+
+    def discard_first_segment() -> None:
+        (directory / _doc(segments[0])["runs"][0]["name"]).write_bytes(b"")
+        assert _read(owner, "run:call-100005")["error_code"] == "artifact_not_externalized"
+        assert not (directory / f".{segments[0].name}.offsets-v1").exists()
+
+    assert beat()["complete"] is False and cursor["offset_pages"]["leaf"] == segments[1].name, cursor
+    if when == "during":
+        real, fired = offset_pages._prebuild_one, []
+
+        def prebuild(request, pages, lane_directory, root, leaf, *rest):
+            if leaf == segments[2].name and not fired:
+                fired.append(leaf)
+                discard_first_segment()
+            return real(request, pages, lane_directory, root, leaf, *rest)
+        monkeypatch.setattr(offset_pages, "_prebuild_one", prebuild)
+    else:
+        discard_first_segment()
+        if when == "restart":
+            fresh()
+    for _ in range(10):
+        if beat()["complete"]:
+            break
+    assert when != "during" or fired
+    covered = [_doc(path)["covered"] if (directory / f".{path.name}.offsets-v1").exists() else 0 for path in segments]
+    assert covered == [path.stat().st_size for path in segments] and "offset_pages" not in cursor, (covered, cursor)
+    counts = _counters(monkeypatch)
+    assert _read(owner, "run:absent")["error_code"] == "artifact_not_registered"
+    # 只读页：不整读任何源（索引 FD 读 0 字节），也不 pread 任何段正文。
+    assert counts["handle"] == 0 and sum(counts["pread_by_inode"].get(path.stat().st_ino, 0)
+                                         for path in segments) == 0, counts
 
 
 def test_rollback_reader_still_reads_index_with_pages_present(tmp_path, scaled):
