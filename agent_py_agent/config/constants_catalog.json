@@ -1681,7 +1681,7 @@
       "value": 65536,
       "unit": "字节",
       "category": "其它",
-      "description": "每次从热源读取的块字节数（让步与预算检查的粒度）。"
+      "description": "每次从热源读取的块字节数（单行超过一块时读取窗口按倍数扩大；预算与让步按行检查）。"
     },
     {
       "name": "_AUDIT_RETENTION_MAX_BYTES",

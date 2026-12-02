@@ -20,7 +20,7 @@ _TOOLS_SOURCE = ('data', 'telemetry', 'tool_calls.jsonl')
 _TOOLS_ARCHIVE = ('data', 'telemetry', 'archive')
 # 源代次头部摘要覆盖的最大字节数（格式常量：只用于识别替换/重写，不是调优预算）。
 _GENERATION_HEAD_BYTES = 4096
-# 每次从热源读取的块字节数（让步与预算检查的粒度）。
+# 每次从热源读取的块字节数（单行超过一块时读取窗口按倍数扩大；预算与让步按行检查）。
 _SLICE_READ_CHUNK_BYTES = 64 * 1024
 _NOFOLLOW = getattr(os, 'O_NOFOLLOW', 0)
 _INVALID = object()
