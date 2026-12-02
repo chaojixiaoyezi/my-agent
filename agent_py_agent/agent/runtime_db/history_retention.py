@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import hashlib
 import json
+import logging
+import math
 import os
 import sqlite3
 import time
@@ -22,9 +24,13 @@ from .operations import (
     tool_operation_request_fingerprint,
 )
 from .tool_result_blobs import (
+    _ref_table_present,
+    commit_tool_result_blob,
+    externalize_tool_result,
     forget_tool_result_blobs,
     sweep_tool_result_blobs,
     tool_result_blob_root,
+    write_tool_result_blob,
 )
 
 # S2-6：结算后仍待人工核对的失败操作（结果 effect_outcome=unknown），与
@@ -40,6 +46,7 @@ _RETIRE_MODE_KEY = "history_retire_mode:tool_operations"
 _RETIRE_CYCLE_KEY = "history_retire_cycle:tool_operations"
 _RETIRE_LAST_CYCLE_KEY = "history_retire_last_cycle:tool_operations"
 _RETIRE_SHADOW_CURSOR = "tool_operations_retire_shadow"
+_OFFLOAD_CURSOR = "tool_operations_offload"
 
 
 @contextmanager
@@ -261,6 +268,81 @@ def slim_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, held_task_ids=()
         forget_tool_result_blobs(conn, slimmed_ids)
         _save_history_cursor(conn, "tool_operations", cursor)
         return {"cursor": cursor, "complete": complete, "items": items, "bytes": released, "slimmed": slimmed}
+
+
+# 函数用途: 判定一行是否是可外置正文的已结算终态行，是则返回 (改写后的 outcome_json, 待写 blob)。
+def _offload_candidate(status, settled_at, outcome):
+    if status not in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED) or not settled_at > 0 or not isinstance(outcome, str):
+        return None
+    try:
+        payload = json.loads(outcome)
+    except (ValueError, RecursionError):
+        return None
+    result = payload.get("result") if isinstance(payload, dict) else None
+    # 与 _PENDING_VERIFICATION_SQL 同一口径：待人工核对的失败操作原样保留给 /recover。
+    if not isinstance(result, dict) or (status == OP_FAILED and result.get("effect_outcome") == "unknown"):
+        return None
+    slim, blob = externalize_tool_result(result)
+    if blob is None:
+        return None
+    return json.dumps({**payload, "result": slim}, ensure_ascii=False), blob
+
+
+# LLM: B2 rtdb：存量行的结果正文结算时没有外置（3db9d1300 没有外置代码，旧阈值 32000 字符又高于几乎全部结果），
+#   瘦身要等 tool_output_days_after_terminal 且会丢正文，于是正文一直内联、runtime.db 随正文增长。本步沿 rowid 单调
+#   前沿把每行判定一次（不归零、不看年龄）：已结算终态行（SUCCEEDED/FAILED/CANCELLED、settled_at>0、非待人工核对、
+#   不在任务 legal hold）按结算同一阈值外置正文；判定时尚未结算的行由结算路径按同一阈值外置，前沿不必回头。
+#   blob 在写事务外落盘（分片锁内写入或续 mtime，清扫宽限期覆盖到引用提交），之后短写事务按原 status、updated_at
+#   与 outcome_json 做 CAS 改写并同事务登记引用；读方经 rehydrate 透明还原。单片受条数、读取字节与通道时间片约束，
+#   时间片用完时前沿停在第一条未写的候选之前；blob 写不进时与结算路径一样保留内联。
+# 函数用途: 推进一片存量工具结果外置，返回通道回执片段。
+def offload_terminal_tool_outcomes_step(conn, *, cutoff, max_rows, budget, owner_home, held_task_ids=()) -> dict:
+    if type(max_rows) is not int or max_rows <= 0:
+        raise ValueError("历史保留批次条数必须是正整数")
+    if not _ref_table_present(conn):
+        return {"cursor": 0, "complete": True, "items": 0, "bytes": 0, "offloaded_results": 0}
+    frontier = _history_cursor(conn, _OFFLOAD_CURSOR)
+    max_bytes = budget.max_bytes if budget.max_bytes is not None else math.inf
+    items, read, complete, candidates = 0, 0, True, []
+    rows = conn.execute("SELECT rowid,operation_id,status,settled_at,updated_at,agent_run_id,outcome_json "
+                        "FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?", (frontier, max_rows))
+    try:
+        for rowid, operation_id, status, settled_at, updated_at, agent_run_id, outcome in rows:
+            items, frontier = items + 1, rowid
+            read += len(outcome) if isinstance(outcome, str) else 0
+            prepared = _offload_candidate(status, settled_at, outcome)
+            if prepared is not None:
+                candidates.append((rowid, operation_id, status, updated_at, agent_run_id, outcome, *prepared))
+            if read >= max_bytes:
+                break
+    finally:
+        rows.close()
+    complete = items < max_rows and read < max_bytes
+    held = _held_agent_runs(conn, (row[4] for row in candidates), held_task_ids)
+    written = []
+    for candidate in (row for row in candidates if row[4] not in held):
+        if written and budget.remaining_ms() <= 0:
+            # 时间片用完：前沿退到这条候选之前，下一片从它开始重新判定。
+            frontier, complete = candidate[0] - 1, False
+            break
+        try:
+            write_tool_result_blob(owner_home, candidate[-1])
+        except OSError as exc:
+            logging.getLogger(__name__).warning("TOOL_RESULT_BLOB_WRITE_FAILED operation=%s error=%s",
+                                                candidate[1], type(exc).__name__)
+            continue
+        written.append(candidate)
+    offloaded, released = 0, 0
+    with _history_transaction(conn):
+        for _rowid, operation_id, status, updated_at, _run, original, replacement, blob in written:
+            if conn.execute("UPDATE tool_operations SET outcome_json=? WHERE operation_id=? AND status=? "
+                            "AND updated_at=? AND outcome_json=?",
+                            (replacement, operation_id, status, updated_at, original)).rowcount:
+                commit_tool_result_blob(conn, owner_home, operation_id, blob, shard_locked=True)
+                offloaded += 1
+                released += max(0, len(original.encode("utf-8")) - len(replacement.encode("utf-8")))
+        _save_history_cursor(conn, _OFFLOAD_CURSOR, frontier)
+    return {"cursor": frontier, "complete": complete, "items": items, "bytes": released, "offloaded_results": offloaded}
 
 
 def prune_terminal_runtime_events_step(conn, *, cutoff, max_rows, held_task_ids=()) -> dict:
@@ -696,7 +778,9 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
                  + 2 * policy.maintenance_interval_seconds / 86400) if policy.completed_task_days > 0 else 0
     # S2-6：终态工具操作的删除合同排在事件之后（事件 → 工具操作），窗口复用 audit_days；S2-6b 的任务树随后
     #   （要求树下的事件与工具操作已删完），墓碑过期最后。
+    # B2 rtdb：正文外置不看年龄窗口（days=None），排在瘦身之后：已到期的行先瘦身，不为马上丢弃的正文写 blob。
     steps = [("tool_operations", policy.tool_output_days_after_terminal, slim_terminal_tool_outcomes_step),
+             ("tool_operations_offload", None, offload_terminal_tool_outcomes_step),
              ("runtime_events", policy.audit_days, prune_terminal_runtime_events_step),
              ("tool_operations_retire", policy.audit_days, retire_terminal_tool_operations_step),
              ("llm_call_records", policy.audit_days, prune_llm_call_records_step),
@@ -708,13 +792,14 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
         receipt["deleted_result_blobs"] = 0
         steps.append(("tool_result_blobs", max(policy.tool_output_days_after_terminal, policy.audit_days),
                       sweep_tool_result_blobs_step))
-    steps = [(table, days, step) for table, days, step in steps if days > 0]
+    steps = [(table, days, step) for table, days, step in steps if days is None or days > 0]
     if not steps:
         return receipt
     # 只打开既有库，避免维护入口隐式补表、补索引或在删除后的 owner 目录重新建库。
     repo = RuntimeRepository(db_path, existing_only=True)
     with repo._runtime_connection() as conn:
-        for table in ("tool_operations", "runtime_events", "tool_operations_retire", "task_trees_retire",
+        for table in ("tool_operations", "tool_operations_offload", "runtime_events", "tool_operations_retire",
+                      "task_trees_retire",
                       "tool_operation_tombstones", *(("tool_result_blobs",) if sweeping else ())):
             receipt["cursor"][table] = _history_cursor(conn, table)
         idle = idle_retirement_steps(conn, now=request.now, interval=policy.maintenance_interval_seconds)
@@ -750,7 +835,10 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
                     kwargs["now"] = request.now
                 elif table in ("task_trees_retire", "tool_result_blobs"):
                     kwargs.update(now=request.now, owner_home=Path(request.home.owner_home_dir))
-                return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
+                elif table == "tool_operations_offload":
+                    kwargs.update(budget=lane, owner_home=Path(request.home.owner_home_dir))
+                cutoff = request.now - days * 86400 if days is not None else request.now
+                return step(conn, cutoff=cutoff, max_rows=limit, **kwargs)
 
         result = _run_write_within_budget(request, request.budget, execute_step)
         if result is None:

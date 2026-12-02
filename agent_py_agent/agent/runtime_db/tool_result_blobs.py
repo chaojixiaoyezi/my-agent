@@ -62,6 +62,15 @@ def _placeholder(key: str) -> Any:
     return "" if key == "output" else {}
 
 
+# LLM: B2 rtdb：runtime.db 行内只留预览大小的结果正文，与工具输出归档同一口径：超过 tool_output_preview_chars
+#   （正文移到引用后面时就地保留的预览字符数）的正文移进 blob。原先借用的 tool_output_externalize_min_chars（32000）
+#   是模型上下文外置门槛，高于生产几乎全部结果（均值约 8.9 KB、最大约 80 KB），外置几乎从不触发，正文一直内联。
+#   约 4000 字符也让一行基本落在一个 4 KiB 页内，扫描终态历史不再沿溢出页链读整段正文。
+# 函数用途: 返回 runtime.db 工具结果行内正文（三项大字段合计）的字符上限。
+def tool_result_inline_max_chars() -> int:
+    return default_config_int("tool_output_preview_chars")
+
+
 # LLM: 只看三项大字段合起来的规范 JSON 长度（字符）；不到阈值原样返回，已外置的结果不会二次外置。
 # 函数用途: 把超过阈值的结果拆成“带回执的小结果 + 待写 blob”。
 def externalize_tool_result(result: Any, *, min_chars: int | None = None) -> tuple[Any, ToolResultBlob | None]:
@@ -70,7 +79,7 @@ def externalize_tool_result(result: Any, *, min_chars: int | None = None) -> tup
     fields = [key for key in _FIELDS if key in result]
     if not fields:
         return result, None
-    limit = default_config_int("tool_output_externalize_min_chars") if min_chars is None else int(min_chars)
+    limit = tool_result_inline_max_chars() if min_chars is None else int(min_chars)
     text = json.dumps({key: result[key] for key in fields}, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
     if limit <= 0 or len(text) < limit:
         return result, None
