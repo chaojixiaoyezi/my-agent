@@ -50,9 +50,6 @@ func run(c config.Config) error {
 	if e = s.ResetDelivering(); e != nil {
 		return fmt.Errorf("STORE_RESET")
 	}
-	if e = s.PurgeOlderThan(c.ReceiptRetention.Duration); e != nil {
-		return fmt.Errorf("STORE_PURGE")
-	}
 	transport := &http.Transport{Proxy: http.ProxyFromEnvironment, MaxIdleConns: c.HTTPMaxIdleConnections, MaxIdleConnsPerHost: c.ForwardWorkers, IdleConnTimeout: c.HTTPIdleTimeout.Duration}
 	defer transport.CloseIdleConnections()
 	client := &http.Client{Transport: transport, CheckRedirect: func(*http.Request, []*http.Request) error { return http.ErrUseLastResponse }}
@@ -97,10 +94,10 @@ func run(c config.Config) error {
 	ctx, cancel := context.WithCancel(context.Background())
 	defer cancel()
 	done := make(chan struct{})
-	go func() { f.Run(ctx); close(done) }()
 	fail := make(chan error, 2)
 	go func() { fail <- publicServer.Serve(publicListener) }()
 	go func() { fail <- adminServer.Serve(adminListener) }()
+	go func() { f.Run(ctx); close(done) }()
 	b, _ := json.Marshal(c)
 	log.Printf("effective_config=%s", b)
 	ready.Store(true)

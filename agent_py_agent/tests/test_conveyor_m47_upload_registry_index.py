@@ -219,7 +219,7 @@ def test_total_read_budget_includes_hit_verification(tmp_path, monkeypatch):
 
 
 def _publish(owner, artifact_id, version="v1"):
-    # The production upload route publishes through the same writer lock and atomic option.
+    # 与生产上传共用同一写锁和分段发表入口；夹具允许在冷读之间发布。
     from agent_py_agent.agent.artifacts.registry import (
         ArtifactRegistration,
         register_observed_artifact,
@@ -232,7 +232,15 @@ def _publish(owner, artifact_id, version="v1"):
         metadata={"owner_id": "local/test", "version_ref": version, "space_id": "space-1"},
     )
     with locked_private_directory(owner, relative_parts=("artifacts", "business"), lock_name=".business-artifacts.lock"):
-        return register_observed_artifact(request, observed_sha256="0" * 64, observed_size_bytes=1, atomic_publish=True)
+        with registry.open_upload_registry(owner) as source:
+            legacy_chain = registry._EMPTY_CHAIN
+            if source.head is None:
+                # 夹具模拟写者已经核验旧账完整内容，不消费被测的部分检查点。
+                for line in source.read(0, source.legacy_size).splitlines(keepends=True):
+                    legacy_chain = registry._extend_chain(legacy_chain, line)
+            publication = registry.UploadRegistryPublication(owner, source, legacy_chain=legacy_chain)
+            return register_observed_artifact(request, observed_sha256="0" * 64, observed_size_bytes=1,
+                                             publish_line=publication.publish)
 
 
 def test_atomic_uploads_between_bounded_lookups_keep_verified_progress(tmp_path):
@@ -245,10 +253,10 @@ def test_atomic_uploads_between_bounded_lookups_keep_verified_progress(tmp_path)
         if not result.pending:
             break
         watermarks.append(result.watermark)
-        # An ordinary upload replaces the registry inode between every pair of bounded reads.
+        # 新提交只推进分段代，升级遗留账本的 inode 不变。
         previous_inode = path.stat().st_ino
         _publish(owner, f"artifact-new-{step:035x}")
-        assert path.stat().st_ino != previous_inode
+        assert path.stat().st_ino == previous_inode
     assert result is not None and not result.pending
     assert result.record.artifact_id == ids[0]
     assert len(watermarks) > 1
@@ -291,7 +299,7 @@ def test_projection_rebind_failure_keeps_canonical_publication(tmp_path, monkeyp
         patch.setattr(OwnerReadIndex, "upload_registry_transaction", unavailable)
         record = _publish(owner, "artifact-" + "e" * 40)
     assert record.artifact_id == "artifact-" + "e" * 40
-    assert path.read_bytes().endswith(_line(ids[-1]) + path.read_bytes().splitlines(keepends=True)[-1])
+    assert path.read_bytes().endswith(_line(ids[-1]))
     # The checkpoint was never rebound, so the next lookup rebuilds instead of trusting stale coverage.
     progress = lookup_business_upload(owner, ids[0], max_bytes=block, max_steps=1, return_pending=True)
     assert progress.pending and progress.watermark == block

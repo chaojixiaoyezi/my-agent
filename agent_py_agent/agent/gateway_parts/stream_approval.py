@@ -2,10 +2,10 @@
 # 模块用途: 发布精确审批并等待用户决定，避免旧授权绕过插件要求。
 from __future__ import annotations
 
-import time
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from pathlib import Path
+from threading import Event
 from typing import Protocol
 
 from ..contracts.tool_approval import (
@@ -17,9 +17,10 @@ from ..contracts.tool_approval import (
 )
 from .approval_session import ToolApprovalSessionCache
 from .permission_bridge import (
-    _cancelled,
+    approval_interruption,
     unavailable_gateway_permission_decision,
     wait_for_gateway_permission_decision,
+    wake_approval_path,
 )
 
 
@@ -53,6 +54,11 @@ class StreamApproval:
     # LLM: 用户选 approved_owner 时把 binding.grant_key 交给宿主持久化（owner 策略文件）；None 表示本流不支持长期授权。
     grant_recorder: Callable[[str], None] | None = field(default=None, repr=False)
     decision_waiter: ApprovalDecisionWaiter | None = field(default=None, repr=False)
+    _closed: Event = field(default_factory=Event, init=False, repr=False, compare=False)
+
+    def close(self) -> None:
+        self._closed.set()
+        wake_approval_path(self.chunk_path)
 
     # LLM: Binding happens only after canonical owner/thread/cwd resolution and before the model
     # can call tools. Request payload prose or tool arguments must never choose this scope.
@@ -91,12 +97,17 @@ class StreamApproval:
         forced = plugin_gate_required(request)
         interactive, mode_decision_provider = options.interactive, options.mode_decision_provider
         cancellation_token = options.cancellation_token
-        if _cancelled(cancellation_token):
-            return ToolApprovalDecision(request.permission_id, "cancelled").to_dict()
-        if time.time() >= approval_deadline(request):
-            return ToolApprovalDecision(request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT").to_dict()
+        deadline = approval_deadline(request)
+
+        def interruption():
+            return approval_interruption(request.permission_id, deadline, cancellation_token, self._closed.is_set)
+
+        if stopped := interruption():
+            return stopped.to_dict()
         if not forced and mode_decision_provider is not None:
             automatic = mode_decision_provider(request)
+            if stopped := interruption():
+                return stopped.to_dict()
             if automatic is not None:
                 return automatic.to_dict()
         if not interactive:
@@ -109,6 +120,8 @@ class StreamApproval:
             and approval_cache is not None
             and approval_cache.is_approved(approval_scope, session_key)
         ):
+            if stopped := interruption():
+                return stopped.to_dict()
             # 会话级已批准：直接放行，不再发布 permission_requested，避免 TUI 闪一下
             # 审批框；最终工具账本仍会记录这次真实执行。
             decision = ToolApprovalDecision(request.permission_id, "approved")
@@ -124,6 +137,8 @@ class StreamApproval:
         if grant_key and mode_decision_provider is not None:
             # 长期授权过的操作类别由宿主提供者直接给出批准，不发布审批面板；未授权时提供者返回 None，照常询问。
             granted = mode_decision_provider(request)
+            if stopped := interruption():
+                return stopped.to_dict()
             if granted is not None and granted.approved:
                 self.publish({"kind": "permission_resolved", **granted.to_dict(), "owner_granted": True})
                 return granted.to_dict()
@@ -141,16 +156,14 @@ class StreamApproval:
                 request,
                 cancellation_token=cancellation_token,
                 options=wait_options,
+                consumer_closed=self._closed.is_set,
             )
         else:
             decision = self.decision_waiter(request, wait_options, cancellation_token=cancellation_token)
-            # 注入传输交回的决定须属于本次审批；取消与截止由外层再核一次，任何不符都失败关闭。
+            # 注入传输交回的决定须属于本次审批。
             if decision.permission_id != request.permission_id:
                 decision = ToolApprovalDecision(request.permission_id, "unavailable")
-            elif _cancelled(cancellation_token):
-                decision = ToolApprovalDecision(request.permission_id, "cancelled")
-            elif time.time() >= approval_deadline(request):
-                decision = ToolApprovalDecision(request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT")
+        decision = interruption() or decision
         if session_key and str(decision.decision or "").strip().lower() == "approved_session":
             if approval_cache is not None:
                 approval_cache.approve(approval_scope, session_key)

@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import os
+from contextlib import nullcontext
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalDecision
 from agent_py_agent.agent.conversation import agent_tool_approval as bridge
+from agent_py_agent.agent.gateway_parts import permission_bridge
 from agent_py_agent.tests.test_background_tool_approval import background
 
 _FIXTURES = (background,)
@@ -108,7 +110,8 @@ def test_existing_waiter_stays_online_across_throttled_renewals(background, leas
                 decision_value=ToolApprovalDecision(ctx.request.permission_id, "approved"),
             )
 
-    monkeypatch.setattr(bridge.time, "sleep", advance_and_renew)
+    monkeypatch.setattr(permission_bridge, "approval_wait_wake", lambda *_args, **_kwargs:
+        nullcontext(SimpleNamespace(clear=lambda: None, wait=advance_and_renew)))
     decision = bridge.wait_for_agent_tool_approval(handle)
 
     assert decision.approved

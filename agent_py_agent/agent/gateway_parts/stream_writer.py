@@ -5,16 +5,23 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+import weakref
+from collections import OrderedDict
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
 from ..common.agent_time import now as display_now
-from ..common.json_io import append_private_text
-from ..common.nofollow_fs import ensure_private_dir
+from ..common.json_io import append_private_text, append_private_text_unlocked, locked_json_path
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    file_descriptor_change_ns,
+    open_readonly_file_beneath,
+)
 from ..conversation.channels import (
     project_host_paths_for_channel,
     redact_structured_identifiers,
@@ -52,6 +59,85 @@ _CHUNK_STREAM_FLUSH_INTERVAL_SECONDS = 0.08
 _CHUNK_STREAM_FLUSH_CHARS = 128
 
 
+class _ProgressAppendAuthority:
+    """只为在读的流记录有界写端见证，标记连续的同代追加。"""
+
+    def __init__(self) -> None:
+        self._lock = threading.Lock()
+        self._stamps = OrderedDict()
+
+    def generation(self, stamp):
+        with self._lock:
+            return self._stamps.get(stamp)
+
+    def appended(self, before, after, appended_bytes):
+        if after is None:
+            return
+        if before is None and after[2] != appended_bytes:
+            return
+        if before is not None and (before[:2] != after[:2] or before[2] + appended_bytes != after[2]):
+            return
+        with self._lock:
+            generation = self._stamps.get(before) or object()
+            for stamp in (before, after):
+                if stamp is not None:
+                    self._stamps[stamp] = generation
+                    self._stamps.move_to_end(stamp)
+            while len(self._stamps) > 128:
+                self._stamps.popitem(last=False)
+
+
+_progress_append_lock = threading.Lock()
+_progress_append_authorities = weakref.WeakValueDictionary()
+
+
+def watch_chunk_appends(chunk_path: Path) -> _ProgressAppendAuthority:
+    chunk_path = chunk_path.absolute()
+    with _progress_append_lock:
+        authority = _progress_append_authorities.get(chunk_path)
+        if authority is None:
+            authority = _ProgressAppendAuthority()
+            _progress_append_authorities[chunk_path] = authority
+        return authority
+
+
+def chunk_file_stamp(fd, info):
+    change_ns = file_descriptor_change_ns(fd, info)
+    if change_ns is None:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, change_ns)
+
+
+def _chunk_stamp_for_append(path):
+    try:
+        fd = open_readonly_file_beneath(path.parent, (path.name,))
+    except OSError:
+        return None
+    try:
+        return chunk_file_stamp(fd, os.fstat(fd))
+    finally:
+        os.close(fd)
+
+
+def _append_chunk_with_witness(path, line, still_current):
+    with _progress_append_lock:
+        authority = _progress_append_authorities.get(path.absolute())
+    if authority is None:
+        if still_current is None:
+            append_private_text(path, line)
+        else:
+            append_private_text(path, line, still_current=still_current)
+        return
+    ensure_private_dir(path.parent)
+    with locked_json_path(path):
+        if still_current is not None and not still_current():
+            return
+        before = _chunk_stamp_for_append(path)
+        append_private_text_unlocked(path, line)
+        after = _chunk_stamp_for_append(path)
+        authority.appended(before, after, len(line.replace("\n", os.linesep).encode("utf-8")))
+
+
 # LLM: Gateway execution 只调用 writer 的显式 typed 接口；普通 callable/IM sink 没有该能力时保持静默而不写自然语言 fallback。
 # 函数用途: 将 canonical compact generation 前进投影到支持该事件的客户端流。
 def publish_gateway_compact_boundary(on_chunk: object, generation: int) -> None:
@@ -85,10 +171,7 @@ def write_chunk_event(chunk_path: Path, payload: dict[str, object], *, still_cur
             committed[0] = bool(still_current())
             return committed[0]
 
-        if still_current is None:
-            append_private_text(chunk_path, line + "\n")
-        else:
-            append_private_text(chunk_path, line + "\n", still_current=current)
+        _append_chunk_with_witness(chunk_path, line + "\n", current if still_current is not None else None)
         if committed[0]:
             if payload.get("kind") in {"permission_requested", "permission_resolved"}:
                 from ..local_storage.owner_read_index import note_pending_projection_dirty
@@ -773,6 +856,7 @@ class BufferedChunkStreamWriter(StreamLiveness):
         with self._commit_lock:
             self._liveness_closed = True
             self.reset_model_text("cancel")
+        self._approval.close()
         try:
             self.flush_thinking_delta(final=True)
             self.flush()

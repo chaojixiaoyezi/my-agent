@@ -77,6 +77,7 @@ class StreamSession:
         self.authorized, self.ports = authorized, ports
         self.socket = None
         self.ready, self.stop = threading.Event(), threading.Event()
+        self.wake = threading.Event()
         self.events = queue.Queue(maxsize=STREAM_QUEUE_COUNT)
         self.remaining = 2
         self.headers_sent = False
@@ -98,6 +99,7 @@ class StreamSession:
         if self.stop.is_set():
             return
         threading.current_thread()._plugin_stream_stop = self.stop
+        threading.current_thread()._plugin_stream_wake = self.wake
         iterator = stream_events(self.authorized, self.ports)
         try:
             while not self.stop.is_set():
@@ -119,6 +121,7 @@ class StreamSession:
             self.put(("error", HostAPIError("STORE_UNAVAILABLE", 503).to_payload()))
         finally:
             threading.current_thread()._plugin_stream_stop = None
+            threading.current_thread()._plugin_stream_wake = None
             iterator.close()
             self.put(None)
 
@@ -188,6 +191,7 @@ class StreamSession:
     # 函数用途: 唤醒本订阅并关闭连接。
     def close(self):
         self.stop.set()
+        self.wake.set()
         self.ready.set()
         if self.socket is not None:
             try:

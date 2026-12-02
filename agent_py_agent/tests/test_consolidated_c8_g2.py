@@ -917,8 +917,7 @@ def investigation_env(tmp_path, monkeypatch):
     # LLM: 真实观察服务负责 HMAC 游标，媒体读口从真实 registry 读回而非复制上传返回值。
     # 函数用途: 为有限测试宿主提供显式 artifacts.get 来源。
     def artifact_reader(params):
-        records, size = media._registry(services)
-        record = records.get(params['artifact_id'])
+        record = media.lookup_business_upload(services.owner_home, params['artifact_id']).record
         if record is None or params.get('version_ref', record.metadata['version_ref']) != record.metadata['version_ref']:
             return ObservationPage()
         artifact = media._view(record)

@@ -52,6 +52,7 @@ from agent_py_agent.agent.llm_scale.model_pricing import _pricing_table, cost_us
 from agent_py_agent.agent.llm_scale.redis_admission import (
     LostAdmissionLease,
     RedisAdmissionUnavailable,
+    RedisLLMAdmission,
     RedisSlotLease,
 )
 from agent_py_agent.agent.observability.tracing import (
@@ -262,8 +263,12 @@ def handle_fenced(payload: dict, delivery: DeliveryContext) -> DeliveryAck | Del
             "prepare_provider_receipt": prepare_provider_receipt,
             "reconcile_provider": reconcile_provider,
         }
+    admission = _ADMISSION
+    slot = admission.slot(timeout=_SLOT_TIMEOUT_SECONDS, delivery=delivery) if isinstance(
+        admission, RedisLLMAdmission
+    ) else admission.slot(timeout=_SLOT_TIMEOUT_SECONDS)
     try:
-        with _ADMISSION.slot(timeout=_SLOT_TIMEOUT_SECONDS) as lease:
+        with slot as lease:
             def require_active() -> None:
                 delivery.require_active()
                 if isinstance(lease, RedisSlotLease):
@@ -327,6 +332,11 @@ def handle_fenced(payload: dict, delivery: DeliveryContext) -> DeliveryAck | Del
                 )
     except ConcurrencyTimeout:
         return defer("concurrency_capacity", 1.0)
+    except LostDeliveryLease:
+        if started:
+            _mark_usage_unknown(key)
+            raise
+        return DeliveryAck.RETRY
     except RedisAdmissionUnavailable as exc:
         logger.warning("%s；当前模型发送未启动，持久退避后可重试", exc)
         return defer("redis_admission_unavailable", 1.0)

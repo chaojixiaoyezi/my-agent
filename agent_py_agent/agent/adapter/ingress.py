@@ -275,6 +275,8 @@ class GatewayIngressStore:
         self._volatile_records: dict[str, GatewayIngressRecord] = {}
         self._volatile_quarantine: list[dict[str, object]] = []
         self._lock = threading.RLock()
+        self._scan_lock = threading.Lock()
+        self._native_directory_stamps: dict[str, str] = {}
         self._index: IngressIndex | None = None
         self._index_storage_due_at = time.monotonic() + random.uniform(60.0, 75.0)
         self._scans: dict[str, object] = {}
@@ -291,8 +293,8 @@ class GatewayIngressStore:
         record: GatewayIngressRecord,
     ) -> tuple[GatewayIngressRecord | None, bool, bool]:
         conflict: tuple[GatewayIngressRecord, GatewayIngressRecord] | None = None
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 current = self._volatile_records.get(record.ingress_id)
                 if current is None:
                     self._volatile_records[record.ingress_id] = record
@@ -301,20 +303,20 @@ class GatewayIngressStore:
                     conflict = (current, record)
                 else:
                     return current, False, False
-            else:
-                self._ensure_dirs()
-                path = self._record_path(record.ingress_id)
-                with locked_json_path(path):
-                    current = self._read_record(path) if path.exists() else None
-                    if path.exists() and current is None:
-                        raise RuntimeError("gateway ingress record is unreadable")
-                    if current is None:
-                        self._write_indexed(path, record)
-                        return record, True, False
-                    if not _same_ingress_body(current, record):
-                        conflict = (current, record)
-                    else:
-                        return current, False, False
+        else:
+            self._ensure_dirs()
+            path = self._record_path(record.ingress_id)
+            with locked_json_path(path):
+                current = self._read_record(path) if path.exists() else None
+                if path.exists() and current is None:
+                    raise RuntimeError("gateway ingress record is unreadable")
+                if current is None:
+                    self._write_indexed(path, record)
+                    return record, True, False
+                if not _same_ingress_body(current, record):
+                    conflict = (current, record)
+                else:
+                    return current, False, False
         assert conflict is not None
         self._quarantine_conflict(*conflict)
         return conflict[0], False, True
@@ -327,23 +329,23 @@ class GatewayIngressStore:
         replacement: GatewayIngressRecord,
     ) -> bool:
         _ensure_same_ingress_identity(expected, replacement)
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 current = self._volatile_records.get(expected.ingress_id)
                 if current != expected:
                     return False
                 self._volatile_records[expected.ingress_id] = replacement
                 return True
-            self._ensure_dirs()
-            path = self._record_path(expected.ingress_id)
-            with locked_json_path(path):
-                current = self._read_record(path) if path.exists() else None
-                if path.exists() and current is None:
-                    raise RuntimeError("gateway ingress record is unreadable")
-                if current != expected:
-                    return False
-                self._write_indexed(path, replacement)
-                return True
+        self._ensure_dirs()
+        path = self._record_path(expected.ingress_id)
+        with locked_json_path(path):
+            current = self._read_record(path) if path.exists() else None
+            if path.exists() and current is None:
+                raise RuntimeError("gateway ingress record is unreadable")
+            if current != expected:
+                return False
+            self._write_indexed(path, replacement)
+            return True
 
     # LLM: 原跨进程 CAS 持续保护 owner/epoch，过期接管只能增加 epoch；锁内不执行运输回调。
     # 函数用途: 为一次外部 IO 阶段领取跨进程租约，返回带 owner/epoch/expiry 的权威快照。
@@ -359,8 +361,8 @@ class GatewayIngressStore:
         if not normalized_owner:
             raise ValueError("gateway ingress claim owner is required")
         expires_at = float(now) + max(1.0, float(ttl))
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 current = self._volatile_records.get(observed.ingress_id)
                 if current != observed or current.state == "completed":
                     return None
@@ -374,22 +376,22 @@ class GatewayIngressStore:
                 )
                 self._volatile_records[current.ingress_id] = claimed
                 return claimed
-            self._ensure_dirs()
-            path = self._record_path(observed.ingress_id)
-            with locked_json_path(path):
-                current = self._read_record(path) if path.exists() else None
-                if current != observed or current is None or current.state == "completed":
-                    return None
-                if current.claim_owner and current.claim_expires_at > now:
-                    return None
-                claimed = replace(
-                    current,
-                    claim_owner=normalized_owner,
-                    claim_epoch=current.claim_epoch + 1,
-                    claim_expires_at=expires_at,
-                )
-                self._write_indexed(path, claimed)
-                return claimed
+        self._ensure_dirs()
+        path = self._record_path(observed.ingress_id)
+        with locked_json_path(path):
+            current = self._read_record(path) if path.exists() else None
+            if current != observed or current is None or current.state == "completed":
+                return None
+            if current.claim_owner and current.claim_expires_at > now:
+                return None
+            claimed = replace(
+                current,
+                claim_owner=normalized_owner,
+                claim_epoch=current.claim_epoch + 1,
+                claim_expires_at=expires_at,
+            )
+            self._write_indexed(path, claimed)
+            return claimed
 
     # LLM: 只有原 owner/epoch 的完整规范前像可提交，释放清空 owner/expiry 但保留 epoch 历史。
     # 函数用途: 提交当前租约阶段的结果；租约被接管时拒绝旧 worker 写回。
@@ -411,21 +413,21 @@ class GatewayIngressStore:
             claim_epoch=int(epoch),
             claim_expires_at=0.0 if release else expected.claim_expires_at,
         )
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 current = self._volatile_records.get(expected.ingress_id)
                 if current != expected:
                     return None
                 self._volatile_records[expected.ingress_id] = committed
                 return committed
-            self._ensure_dirs()
-            path = self._record_path(expected.ingress_id)
-            with locked_json_path(path):
-                current = self._read_record(path) if path.exists() else None
-                if current != expected:
-                    return None
-                self._write_indexed(path, committed)
-                return committed
+        self._ensure_dirs()
+        path = self._record_path(expected.ingress_id)
+        with locked_json_path(path):
+            current = self._read_record(path) if path.exists() else None
+            if current != expected:
+                return None
+            self._write_indexed(path, committed)
+            return committed
 
     # LLM: A WAIT result releases only the matching epoch; a newer claimant cannot be cleared by a
     # stale worker.
@@ -527,10 +529,9 @@ class GatewayIngressStore:
                             heads.setdefault(scope, row)
                 return sorted((item for item in heads.values() if ingress_due_at(item) <= now),
                               key=lambda item: (ingress_due_at(item), item.ingress_id))[:limit]
-        with self._lock:
-            self._ensure_dirs()
-            assert self._index is not None
-            keys = self._index.lane_heads(now=now, urgent=urgent, limit=limit)
+        self._ensure_dirs()
+        assert self._index is not None
+        keys = self._index.lane_heads(now=now, urgent=urgent, limit=limit)
         rows = (self._read_record(self._record_path(key)) for key in keys)
         return [row for row in rows if row is not None and row.state != "completed"
                 and ingress_due_at(row) <= now and ingress_lane(row)[1] == urgent]
@@ -538,57 +539,57 @@ class GatewayIngressStore:
     # LLM: 每条候选重新核读规范 JSON；索引过时只能降低本轮数量，不能授权外部 IO。
     # 函数用途: 从部分索引查询并核验活跃状态。
     def _candidates(self, kind: str, *, now: float = 0.0) -> list[GatewayIngressRecord]:
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 rows = sorted((r for r in self._volatile_records.values() if r.state != "completed"),
                               key=lambda r: (r.created_at, r.ingress_id))
                 if kind == "due":
                     rows = [r for r in rows if r.next_attempt_at <= now
                             and (not r.claim_owner or r.claim_expires_at <= now)]
                 return rows[:128]
-            self._ensure_dirs()
-            assert self._index is not None
-            result = []
-            for ingress_id in self._index.candidates(kind, now=now):
-                record = self._read_record(self._record_path(ingress_id))
-                if record is not None and record.state != "completed":
-                    if kind != "due" or (record.next_attempt_at <= now
-                            and (not record.claim_owner or record.claim_expires_at <= now)):
-                        result.append(record)
-            return result
+        self._ensure_dirs()
+        assert self._index is not None
+        result = []
+        for ingress_id in self._index.candidates(kind, now=now):
+            record = self._read_record(self._record_path(ingress_id))
+            if record is not None and record.state != "completed":
+                if kind != "due" or (record.next_attempt_at <= now
+                        and (not record.claim_owner or record.claim_expires_at <= now)):
+                    result.append(record)
+        return result
 
     # LLM: Records include terminal idempotency receipts so duplicate callbacks remain suppressed
     # across restarts until bounded retention pruning.
     # 函数用途: 返回所有有效入站记录，供恢复、测试和诊断读取。
     def records(self) -> list[GatewayIngressRecord]:
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 records = list(self._volatile_records.values())
-            else:
-                self._ensure_dirs()
-                records = [
-                    record
-                    for path in sorted((self.root / "ingress" / "records").glob("*.json"))
-                    if (record := self._read_record(path)) is not None
-                ]
+        else:
+            self._ensure_dirs()
+            records = [
+                record
+                for path in sorted((self.root / "ingress" / "records").glob("*.json"))
+                if (record := self._read_record(path)) is not None
+            ]
         return sorted(records, key=lambda item: (item.created_at, item.ingress_id))
 
     # LLM: Conflict evidence is a separate projection and cannot become executable ingress state.
     # 函数用途: 返回 same-id/different-body 的隔离记录，便于定向测试和运维诊断。
     def quarantine_records(self) -> list[dict[str, object]]:
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 return [dict(item) for item in self._volatile_quarantine]
-            self._ensure_dirs()
-            rows: list[dict[str, object]] = []
-            for path in sorted((self.root / "ingress" / "quarantine").glob("*.json")):
-                try:
-                    payload = json.loads(path.read_text(encoding="utf-8"))
-                except (OSError, json.JSONDecodeError, UnicodeDecodeError):
-                    continue
-                if isinstance(payload, dict):
-                    rows.append(payload)
-            return rows
+        self._ensure_dirs()
+        rows: list[dict[str, object]] = []
+        for path in sorted((self.root / "ingress" / "quarantine").glob("*.json")):
+            try:
+                payload = json.loads(path.read_text(encoding="utf-8"))
+            except (OSError, json.JSONDecodeError, UnicodeDecodeError):
+                continue
+            if isinstance(payload, dict):
+                rows.append(payload)
+        return rows
 
     # LLM: 只按 expires 部分索引领取固定批次，删除前在原规范路径锁内重验真实七天窗口。
     # 函数用途: 清理过期终态与隔离证据，未完成责任永不自动删除。
@@ -597,41 +598,40 @@ class GatewayIngressStore:
             return
         current_time = time.time() if now is None else float(now)
         cutoff = current_time - _TERMINAL_RETENTION_SECONDS
-        with self._lock:
-            self._ensure_dirs()
-            assert self._index is not None
-            for ingress_id in self._index.candidates("expires", now=current_time):
-                path = self._record_path(ingress_id)
-                with locked_json_path(path):
-                    record = self._read_record(path) if path.exists() else None
-                    if record is not None and record.state == "completed" and record.updated_at < cutoff:
-                        self._index.begin(ingress_id)
+        self._ensure_dirs()
+        assert self._index is not None
+        for ingress_id in self._index.candidates("expires", now=current_time):
+            path = self._record_path(ingress_id)
+            with locked_json_path(path):
+                record = self._read_record(path) if path.exists() else None
+                if record is not None and record.state == "completed" and record.updated_at < cutoff:
+                    self._index.begin(ingress_id)
+                    path.unlink(missing_ok=True)
+                    _sync_ingress_directory(path.parent)
+                    record = None
+                self._index.settle(ingress_id, record, unreadable=path.exists() and record is None)
+        for name in self._index.quarantine_expired(current_time):
+            if re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}\.json", name) is None:
+                raise ValueError("invalid ingress quarantine projection key")
+            path = self.root / "ingress" / "quarantine" / name
+            with locked_json_path(path):
+                try:
+                    if path.exists() and path.stat().st_mtime < cutoff:
                         path.unlink(missing_ok=True)
-                        _sync_ingress_directory(path.parent)
-                        record = None
-                    self._index.settle(ingress_id, record, unreadable=path.exists() and record is None)
-            for name in self._index.quarantine_expired(current_time):
-                if re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}\.json", name) is None:
-                    raise ValueError("invalid ingress quarantine projection key")
-                path = self.root / "ingress" / "quarantine" / name
-                with locked_json_path(path):
-                    try:
-                        if path.exists() and path.stat().st_mtime < cutoff:
-                            path.unlink(missing_ok=True)
-                        if not path.exists():
-                            self._index.quarantine_drop(name)
-                        else:
-                            self._index.quarantine_put(name, path.stat().st_mtime + _TERMINAL_RETENTION_SECONDS)
-                    except OSError as exc:
-                        _LOGGER.warning("cannot prune ingress quarantine path=%s error=%s", path, exc)
+                    if not path.exists():
+                        self._index.quarantine_drop(name)
+                    else:
+                        self._index.quarantine_put(name, path.stat().st_mtime + _TERMINAL_RETENTION_SECONDS)
+                except OSError as exc:
+                    _LOGGER.warning("cannot prune ingress quarantine path=%s error=%s", path, exc)
 
     # LLM: intent 与已知记录按持久 keyset 审计；旧目录使用同一个流式游标续读，绝不每轮从头跳 N 项。
     # 函数用途: 每轮推进固定批次的责任恢复、规范审计和旧目录回填。
     def maintenance(self) -> None:
         if self.root is None:
             return
-        with self._lock:
-            self._ensure_dirs()
+        self._ensure_dirs()
+        with self._scan_lock:
             self._repair_intents()
             assert self._index is not None
             for ingress_id in self._index.audit_ids():
@@ -676,7 +676,11 @@ class GatewayIngressStore:
             cookie = ""
         if not cookie:
             audit_due = time.time() >= float(self._index.get(f"scan_after_{kind}", "0"))
-            if stamp == self._index.get(key) and self._index.get("legacy") != "1" and self._index.get("correlation_legacy") != "1" and not audit_due:
+            with self._lock:
+                native_stamp = self._native_directory_stamps.get(kind)
+            if (stamp in (native_stamp, self._index.get(key))
+                    and self._index.get("legacy") != "1" and self._index.get("correlation_legacy") != "1"
+                    and not audit_due):
                 return
             self._index.set(f"pass_stamp_{kind}", stamp)
         names, position, complete = directory_page(directory, cookie)
@@ -693,7 +697,13 @@ class GatewayIngressStore:
                     self._project_id(path.stem)
             else:
                 if re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}\.json", name):
-                    self._index.quarantine_put(name, path.stat().st_mtime + _TERMINAL_RETENTION_SECONDS)
+                    with locked_json_path(path):
+                        try:
+                            current = path.lstat()
+                        except FileNotFoundError:
+                            continue
+                        if stat.S_ISREG(current.st_mode):
+                            self._index.quarantine_put(name, current.st_mtime + _TERMINAL_RETENTION_SECONDS)
         self._index.set(f"identity_{kind}", identity)
         self._index.set(f"cookie_{kind}", "" if complete else position)
         if complete:
@@ -734,7 +744,13 @@ class GatewayIngressStore:
         self._index.begin(record.ingress_id)
         _write_private_json(path, record.to_dict())
         self._index.settle(record.ingress_id, record)
-        self._index.set("dir_records", self._directory_stamp(path.parent))
+        self._note_native_directory_write("records", path.parent)
+
+    def _note_native_directory_write(self, kind: str, directory: Path) -> None:
+        # 已投影的本进程写入只作扫描提示，只有实际扫到 EOF 才更新持久覆盖。
+        stamp = self._directory_stamp(directory)
+        with self._lock:
+            self._native_directory_stamps[kind] = stamp
 
     # LLM: 损坏记录和路径身份不符只记诊断并保留原文件，不把投影当作执行或删除许可。
     # 函数用途: 读取并校验单条入站记录，损坏时保留原文件供修复。
@@ -772,18 +788,19 @@ class GatewayIngressStore:
             "attempted_metadata": candidate.metadata,
             "quarantined_at": time.time(),
         }
-        with self._lock:
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
                 if evidence not in self._volatile_quarantine:
                     self._volatile_quarantine.append(evidence)
-                return
-            self._ensure_dirs()
-            suffix = candidate.canonical_payload_digest[:16]
-            path = self.root / "ingress" / "quarantine" / f"{candidate.ingress_id}-{suffix}.json"
+            return
+        self._ensure_dirs()
+        suffix = candidate.canonical_payload_digest[:16]
+        path = self.root / "ingress" / "quarantine" / f"{candidate.ingress_id}-{suffix}.json"
         with locked_json_path(path):
             _write_private_json(path, evidence)
             assert self._index is not None
             self._index.quarantine_put(path.name, path.stat().st_mtime + _TERMINAL_RETENTION_SECONDS)
+            self._note_native_directory_write("quarantine", path.parent)
 
     # LLM: 初始化不扫描旧记录；只记录是否存在迁移责任，正常登记不等待回填。
     # 函数用途: 创建入站目录并懒加载当前 spool 的私有投影。
@@ -795,12 +812,13 @@ class GatewayIngressStore:
         legacy = (self.root / "ingress" / "records").exists()
         ensure_private_dir(self.root / "ingress" / "records")
         ensure_private_dir(self.root / "ingress" / "quarantine")
-        if self._index is None:
-            self._index = IngressIndex(self.root / "ingress", legacy=legacy)
-            if not legacy:
-                for kind in ("records", "quarantine"):
-                    self._index.set(f"dir_{kind}", self._directory_stamp(self.root / "ingress" / kind))
-                    self._index.set(f"scan_after_{kind}", str(time.time() + 3600))
+        with self._lock:
+            if self._index is None:
+                self._index = IngressIndex(self.root / "ingress", legacy=legacy)
+                if not legacy:
+                    for kind in ("records", "quarantine"):
+                        self._index.set(f"dir_{kind}", self._directory_stamp(self.root / "ingress" / kind))
+                        self._index.set(f"scan_after_{kind}", str(time.time() + 3600))
 
     # LLM: 投影返回键也不可信，必须先核已冻结的SHA256格式，不能先拼路径再比较正文身份。
     # 函数用途: 在任何打开或锁操作之前校验入站键并返回规范路径。

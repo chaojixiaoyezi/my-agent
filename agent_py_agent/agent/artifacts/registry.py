@@ -16,7 +16,7 @@ import os
 import re
 import sqlite3
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
@@ -262,6 +262,7 @@ def register_observed_artifact(
     observed_size_bytes: int,
     atomic_publish: bool = False,
     owner_anchor: Path | None = None,
+    publish_line: Callable[[bytes], None] | None = None,
 ) -> ArtifactRegistryRecord:
     """Append trusted observations without touching the referenced filesystem path."""
 
@@ -288,7 +289,7 @@ def register_observed_artifact(
     )
     if not record.artifact_id or not record.status:
         raise ValueError("observed artifact requires artifact_id and status")
-    _append_record(root, record, atomic_publish=atomic_publish, owner_anchor=owner_anchor)
+    _append_record(root, record, atomic_publish=atomic_publish, owner_anchor=owner_anchor, publish_line=publish_line)
     return record
 
 
@@ -563,6 +564,7 @@ def resolve_artifact_record_report(
 def _append_record(
     workspace_root: Path, record: ArtifactRegistryRecord, *, atomic_publish: bool = False,
     owner_anchor: Path | None = None,
+    publish_line: Callable[[bytes], None] | None = None,
 ) -> None:
     line = json.dumps(record.to_dict(), ensure_ascii=False, sort_keys=True) + "\n"
     anchor = owner_anchor if owner_anchor is not None else workspace_root
@@ -573,18 +575,11 @@ def _append_record(
         prepare_record(workspace_root, record)
     except (OSError, ValueError, sqlite3.Error) as error:
         logging.getLogger(__name__).warning('ARTIFACT_LOCATOR_PREPARE_FAILED error_type=%s next_action=bounded_locator_recovery', type(error).__name__)
-    if atomic_publish:
-        encoded = line.encode("utf-8")
-        # 写锁内见证旧源代：新代正是旧代全部字节加一行，派生上传投影据此保留已核验进度而不从零重建。
-        from ..gateway_parts.business_upload_registry import upload_extension_witness
-
-        witness = upload_extension_witness(anchor, parts)
+    if publish_line is not None:
+        publish_line(line.encode("utf-8"))
+    elif atomic_publish:
         previous = read_bytes_beneath(anchor, parts) or b""
-        if witness is not None and not witness.confirm(previous):
-            witness = None
-        write_bytes_atomic_beneath(anchor, parts, previous + encoded)
-        if witness is not None:
-            witness.rebind(len(previous) + len(encoded))
+        write_bytes_atomic_beneath(anchor, parts, previous + line.encode("utf-8"))
     else:
         append_text_beneath(anchor, parts, line)
     # 索引失败不把已成功原登记谎报成未执行；正式查询沿原run索引有界自愈，miss始终不作确定不存在。

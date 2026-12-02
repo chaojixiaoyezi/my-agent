@@ -7,6 +7,7 @@ import (
 	"context"
 	"encoding/json"
 	"log"
+	"math/rand/v2"
 	"net/http"
 	"strconv"
 	"sync"
@@ -56,13 +57,27 @@ func (f *Forwarder) Run(ctx context.Context) {
 	wg.Add(1)
 	go func() {
 		defer wg.Done()
-		for pause(ctx, f.Config.ReceiptRetention.Duration) {
-			if e := f.Store.PurgeBefore(f.Now().Add(-f.Config.ReceiptRetention.Duration).UnixMilli()); e != nil {
-				log.Print("receipt purge: STORE_ERROR")
+		for ctx.Err() == nil {
+			f.purgeExpired(ctx)
+			if !pause(ctx, f.Config.ReceiptRetention.Duration) {
+				return
 			}
 		}
 	}()
 	wg.Wait()
+}
+
+func (f *Forwarder) purgeExpired(ctx context.Context) {
+	cutoff := f.Now().Add(-f.Config.ReceiptRetention.Duration).UnixMilli()
+	for ctx.Err() == nil {
+		more, err := f.Store.PurgeChunk(ctx, cutoff)
+		if err != nil && ctx.Err() == nil {
+			log.Printf("RECEIPT_PURGE_FAILED (%T): 已提交批次保留，下一周期继续清理", err)
+		}
+		if err != nil || !more || !pause(ctx, 10*time.Millisecond+rand.N(10*time.Millisecond)) {
+			return
+		}
+	}
 }
 func (f *Forwarder) worker(ctx context.Context) {
 	for ctx.Err() == nil {
