@@ -178,3 +178,33 @@ def test_ledger_archive_highwater_is_monotonic_when_only_active_rows_are_refresh
         assert floor == max(archived, default=0), (floors, floor, archived)
         floors.append(floor)
     assert floors == sorted(floors) and floors[-1] > 0
+
+
+def test_batched_coverage_lookup_honours_an_interrupt_during_the_batch(compact_case, monkeypatch):
+    case = compact_case
+    case.agent.conversation_store = case.store
+    case.agent.backend.max_tokens = 128
+    case.agent.prompts = SimpleNamespace(build=lambda prompt, *_a, **_k: prompt)
+    case.agent.config = SimpleNamespace(model_context_window_tokens=200_000, memory_compact_remote_enabled=False)
+    case.store.tasks.bind({'thread_id': case.thread_id, 'task_id': 'long-task', 'status': 'active'})
+    # 首行活动任务pin冻结冷转，400条已覆盖行留热，近期窗口外的覆盖判定只能走批量索引下降。
+    _commit(case, _append_rows(case, 400, metadata_by_row={0: {'task_id': 'long-task'}}))
+    interrupted, loads_after_interrupt = [False], [0]
+    real_get_many, real_load = ImmutableJsonIndex.get_many, ImmutableJsonIndex._load
+
+    def get_many(self, reference, keys, **kwargs):
+        interrupted[0] = True
+        return real_get_many(self, reference, keys, **kwargs)
+
+    def node_load(self, *args, **kwargs):
+        loads_after_interrupt[0] += interrupted[0]
+        return real_load(self, *args, **kwargs)
+
+    monkeypatch.setattr(ImmutableJsonIndex, 'get_many', get_many)
+    monkeypatch.setattr(ImmutableJsonIndex, '_load', node_load)
+    thread = case.store.threads.require(case.thread_id)
+    with pytest.raises(InterruptedError):
+        load_conversation_compact_source(case.agent, case.store, thread, exclude_request_id='current',
+                                         scope=THREAD_COMPACT_SCOPE, interrupt_check=lambda: interrupted[0])
+    # 中断在批量下降读第一个节点前生效，不把窗口外候选全部查完。
+    assert interrupted[0] and loads_after_interrupt[0] == 0
