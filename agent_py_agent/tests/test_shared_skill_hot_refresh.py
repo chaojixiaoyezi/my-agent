@@ -890,3 +890,24 @@ def test_b1_public_root_stat_error_is_retried_not_cached_as_missing(home, monkey
     assert service._public_generation == confirmed != target_generation
     assert view(service.snapshot_for()) == (names | {"epsilon"}, [])
     assert service._public_generation == target_generation
+
+
+def test_b1_private_root_edit_past_public_path_limit_invalidates_warm_cache(home, monkeypatch):
+    monkeypatch.setattr(skill_service, "_PROCESS_ROOT_CACHE_MAX_PATHS", 8)
+    clock = [1000.0]
+    monkeypatch.setattr(skill_service, "time", SimpleNamespace(monotonic=lambda: clock[0], sleep=time.sleep))
+    service = _owner_service(home, "ou_private_limit")
+    ws_skills = service.workspace_root / ".agent" / "skills"
+    ws_skills.mkdir(parents=True, exist_ok=True)
+    for i in range(24):
+        (ws_skills / f"inert-{i:02d}.txt").write_text("inert", encoding="utf-8")
+    target = _write_skill(ws_skills, "zzz-live-skill", "first")
+
+    def ws_desc() -> dict[str, str]:
+        return {e.name: e.description for e in service.snapshot_for().enabled_entries() if e.source == "workspace"}
+
+    assert ws_desc() == {"zzz-live-skill": "first"}
+    clock[0] += skill_service.CACHE_TRUST_AGE_SECONDS + 5.0
+    _edit_in_place(target, "later")
+    assert ws_desc() == {"zzz-live-skill": "later"}
+
