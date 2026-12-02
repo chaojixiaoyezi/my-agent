@@ -40,11 +40,13 @@ from ..tool_output_externalizer import _BLOB_BLOCK_SIZE
 from ..tool_output_retention import retired_tool_output
 from .offset_index import (
     ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
+    ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES,
     ARTIFACT_OFFSET_MIN_BYTES,
     ArtifactOffsetIndexes,
     index_generation,
     tolerant_json,
 )
+from .offset_pages import ArtifactOffsetPages
 from .read_modes import (
     ArtifactContentReadRequest,
     ArtifactContentReadResult,
@@ -79,20 +81,21 @@ class _VerifiedArtifactCache:
         return None
 
     # LLM: Measure trees outside the lock and replace/evict atomically; shared objects count once per entry.
-    # 函数用途: 超预算不留存，按字节及32键上限淘汰旧结果。
-    def put(self, key, value):
+    # 函数用途: 超预算不留存，按字节及32键上限淘汰旧结果；返回是否留存（拒存的大索引改由持久偏移页服务）。
+    def put(self, key, value) -> bool:
         cost = _retained_tree_bytes((key, value), set())
         with self.lock:
             old = self.entries.pop(key, None)
             if old is not None:
                 self.bytes -= old[1]
             if cost > self.max_bytes:
-                return
+                return False
             while self.entries and (len(self.entries) >= 32 or self.bytes + cost > self.max_bytes):
                 _, (_, removed) = self.entries.popitem(last=False)
                 self.bytes -= removed
             self.entries[key] = value, cost
             self.bytes += cost
+            return True
 
 
 _INLINE_ARTIFACT_CACHE = _VerifiedArtifactCache(16 * 1024 * 1024)
@@ -100,6 +103,11 @@ _BLOB_INDEX_CACHE = _VerifiedArtifactCache(8 * 1024 * 1024)
 _ARTIFACT_INDEX_CACHE = _VerifiedArtifactCache(16 * 1024 * 1024)
 _INDEX_LITERAL_FIELDS = ("path", "sha256", "scoped_call_id", "call_id", "artifact_id", "file_path", "archive_path", "source_ref", "uri")
 _ARTIFACT_OFFSETS = ArtifactOffsetIndexes(
+    _INDEX_LITERAL_FIELDS, tolerant_json,
+    scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"),
+)
+# 安全锚定的索引源（owner 主索引、封存段、任务索引）走按源身份持久化的偏移页；进程内表只服务未锚定的路径源。
+_ARTIFACT_PAGES = ArtifactOffsetPages(
     _INDEX_LITERAL_FIELDS, tolerant_json,
     scope_fields=("conversation_request_id", "request_id", "run_id", "task_id"),
 )
@@ -1071,6 +1079,11 @@ class _ArtifactIndexSource:
     def exists(self) -> bool:
         return os.path.lexists(self.path)
 
+    # LLM: 偏移页与源同目录；目录 FD 与源 FD 由偏移页层按 dev/ino 互相绑定，不按路径信任。
+    # 函数用途: 以 nofollow 逐段方式打开索引所在目录并返回目录 FD。
+    def open_parent(self) -> int:
+        return open_directory_beneath(self.root, self.relative_parts[:-1], require_dir_fd=True)
+
     def open_append_witness(self):
         descriptor = open_readonly_file_beneath(
             self.root, (*self.relative_parts[:-1], ARTIFACT_OFFSET_APPEND_WITNESS_FILE),
@@ -1213,17 +1226,16 @@ def _verified_scope_index_rows(
             floor = _verified_mark_offset(handle, mark) if mark is not None else 0
             if mark is not None and mark != [0, 0, 0] and not floor:
                 return None
-            fast = _ARTIFACT_OFFSETS.lookup(
-                (str(source.root), str(source.path)), handle, literal, lambda: source.open("rb"),
-                source.open_append_witness, offset=floor, source_stat=source_stat,
-            )
+            fast = _ARTIFACT_PAGES.lookup(source, handle, literal, source_stat=source_stat, offset=floor)
             return fast[0] if fast is not None else None
     except FileNotFoundError:
         return None
 
 
 
-# LLM: 原32键/16MiB及FD/stat失效不变；逻辑查找只准入命中索引，负命中仍完整解析，不缓存权限或失败。
+# LLM: 安全锚定源超过直读门槛走持久偏移页（缺页/覆盖不足报告 initializing 并后台建页，无 512 MiB 断崖）；
+#   不到直读门槛但超过直扫上限的源先用已有页，没有页才沿原整读，整读结果未能留在 16MiB 缓存时安排后台建页。
+#   原32键/16MiB及FD/stat失效不变；逻辑查找只准入命中索引，负命中仍完整解析，不缓存权限或失败。
 # 函数用途: 建立字面引用查找表并保留真正热索引，避免历史噪声撑大驻留内存或驱逐命中。
 def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                            generation_proof: list[_VerifiedIndexRead] | None = None,
@@ -1237,38 +1249,24 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
         before = _blob_stat_signature(source_stat)
         key = str(getattr(source, "root", "")), str(getattr(source, "path", source)), *before
         oversized = before[2] > _ARTIFACT_INDEX_CACHE.max_bytes
+        anchored = isinstance(source, _ArtifactIndexSource)
         if before[2] > ARTIFACT_OFFSET_MIN_BYTES:
             ref = literal_ref if literal_ref is not None else physical_ref
             witness = getattr(source, "open_append_witness", None)
             if ref is not None:
                 incomplete: list[bool] = []
-                fast = _ARTIFACT_OFFSETS.lookup(
-                    key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
-                    incomplete=incomplete,
-                )
+                fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete)
                 if fast is None and not incomplete:
                     # 追加可在首个观察之后发表。重采同一个认证 FD 一次；
                     # 成功时把此次覆盖水位交给后续正文绑定。
                     refreshed_stat = os.fstat(handle.fileno())
                     if (index_generation(refreshed_stat) != index_generation(source_stat)
-                            or _ARTIFACT_OFFSETS.has_generation(key[:2], refreshed_stat)):
+                            or (not anchored and _ARTIFACT_OFFSETS.has_generation(key[:2], refreshed_stat))):
                         source_stat = refreshed_stat
-                        fast = _ARTIFACT_OFFSETS.lookup(
-                            key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat,
-                            incomplete=incomplete,
-                        )
+                        fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete)
                 if fast is not None:
-                    rows = tuple(row for row in fast[0] if any(
-                        str(row.get(name) or "") == ref for name in _INDEX_LITERAL_FIELDS
-                    ))
-                    if physical_ref is not None:
-                        rows = tuple(row for row in rows if str(row.get("path") or "") == physical_ref)
-                    if physical_ref is not None and not rows:
-                        raise _ArtifactIndexDeferred("lookup_incomplete", "当前偏移只覆盖字面路径，物理别名未获完整证明")
-                    if generation_proof is not None:
-                        generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
-                    return rows, ({ref: list(rows)} if rows else {})
-                if isinstance(source, _ArtifactIndexSource):
+                    return _offset_rows(fast, ref, physical_ref, generation_proof, source_stat)
+                if anchored:
                     if tail_request is not None and tail_request.scope_mode == "current_run" and tail_request.run_id:
                         suffix = _ARTIFACT_OFFSETS.verified_append_rows(handle, source_stat, ref, witness)
                         matched = [row for row in suffix if str(row.get("scoped_call_id") or "") == ref
@@ -1281,11 +1279,16 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                             return rows, {ref: list(rows)}
                     if incomplete:
                         raise _ArtifactIndexDeferred("lookup_incomplete", "候选条数或候选字节超过单次核验额度")
-                    state, reason = _ARTIFACT_OFFSETS.unavailable_reason(key[:2], source_stat)
+                    state, reason = _ARTIFACT_PAGES.unavailable_reason(source, source_stat)
                     raise _ArtifactIndexDeferred(state, reason)
                 handle.seek(0)
-            elif isinstance(source, _ArtifactIndexSource):
+            elif anchored:
                 raise _ArtifactIndexDeferred("lookup_incomplete", "大索引缺少可验证的字面引用")
+        elif (anchored and literal_ref is not None and not validation_only
+              and before[2] > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES):
+            fast = _ARTIFACT_PAGES.lookup_existing(source, handle, literal_ref, source_stat=source_stat)
+            if fast is not None:
+                return _offset_rows(fast, literal_ref, None, generation_proof, source_stat)
         if validation_only:
             for _ in iter_decoded_tool_index_objects(_OpenArtifactIndex(handle)):
                 pass
@@ -1333,11 +1336,41 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                 and len(literal_ref) <= 4096 and len(key[0]) <= 4096 and len(key[1]) <= 4096
                 and literal_ref not in by_literal):
             _PREPARE_INDEX_READ.set((key, literal_ref, hashed_read.digest.digest()))
+        retained = False
         if stable and (literal_ref is None or literal_ref in by_literal):
             if not oversized or literal_only:
                 # 所有驻留结果共享原16MiB/32键；拒绝缓存只影响重解码，不截断完整候选。
-                _ARTIFACT_INDEX_CACHE.put(key, (hashed_read.digest.digest(), result))
+                retained = _ARTIFACT_INDEX_CACHE.put(key, (hashed_read.digest.digest(), result))
+        if (anchored and stable and not retained and literal_ref is not None
+                and before[2] > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES):
+            # 负命中不入缓存、命中又超出缓存预算：下次改用持久偏移页，不再整读整解码。
+            _ARTIFACT_PAGES.schedule(source, source_stat)
         return result
+
+
+# LLM: 锚定源用持久偏移页，未锚定的路径源保留进程内表；两者都只返回需逐行核验过的候选。
+# 函数用途: 按源类型选择偏移查找实现。
+def _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete):
+    if isinstance(source, _ArtifactIndexSource):
+        return _ARTIFACT_PAGES.lookup(source, handle, ref, source_stat=source_stat, incomplete=incomplete)
+    return _ARTIFACT_OFFSETS.lookup(
+        key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat, incomplete=incomplete,
+    )
+
+
+# LLM: 偏移命中只保留字面字段等于引用的行（scope 字段仅用于查找）；物理别名必须字面路径相同，否则显式不完整。
+# 函数用途: 把偏移查找结果整理成解析表形状并记录代次证明。
+def _offset_rows(fast, ref, physical_ref, generation_proof, source_stat):
+    rows = tuple(row for row in fast[0] if any(
+        str(row.get(name) or "") == ref for name in _INDEX_LITERAL_FIELDS
+    ))
+    if physical_ref is not None:
+        rows = tuple(row for row in rows if str(row.get("path") or "") == physical_ref)
+    if physical_ref is not None and not rows:
+        raise _ArtifactIndexDeferred("lookup_incomplete", "当前偏移只覆盖字面路径，物理别名未获完整证明")
+    if generation_proof is not None:
+        generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
+    return rows, ({ref: list(rows)} if rows else {})
 
 
 # LLM: 仅完整scoped身份可绕过历史发现；主根探针也只缓存字面命中，真实查找保留安全打开、路径与scope验证。

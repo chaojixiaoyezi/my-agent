@@ -1,0 +1,363 @@
+# LLM: 用真实外置写者、真实公开读口和 tool_outputs 通道验证持久偏移页；只把直读门槛与旧 512 MiB 断崖按比例缩小
+#   （monkeypatch 同一常量，代码路径不变），计量用 pread/索引 FD 读字节与解码行数，不用耗时判定。
+# 模块用途: 覆盖大源有界查找、跨进程复用、追加扩页、截断/替换失效、坏页拒用重建、隐式未命中跳过封存段与回滚读取。
+from __future__ import annotations
+
+import hashlib
+import io
+import json
+import os
+import subprocess
+import sys
+import time
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.common import tool_index_stream
+from agent_py_agent.agent.memory_archive.artifact import offset_index, reader
+from agent_py_agent.agent.memory_archive.tool_output_externalizer import (
+    ExternalizeToolOutputRequest,
+    _append_index_with_witness,
+    externalize_tool_output_record,
+)
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.storage_lanes import (
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
+    STORAGE_LANE_SLICE_MS,
+    StorageLaneBudget,
+    StorageLaneRequest,
+)
+
+_ROWS = 2000
+_PAD = 600
+# 缩放后的“旧单源上限”：夹具远大于它，基线会把整个代次判为 unindexable。
+_SCALED_CLIFF = 128 * 1024
+_ROLLBACK_SRC = Path(os.environ.get("MY_AGENT_ROLLBACK_SRC", "/private/tmp/b2w2-artifact/src_bcbda47d8"))
+
+
+# 函数用途: 生成一行与真实索引同形状的合成记录（无外置正文）。
+def _row(i: int, pad: int = _PAD, *, ref: str | None = None, marker: str = "") -> bytes:
+    row = {"call_id": f"call-{i:06d}", "run_id": "run", "scoped_call_id": ref or f"run:call-{i:06d}",
+           "status": "ok", "tool": "shell", "marker": marker, "source_input": "x" * pad}
+    return (json.dumps(row, sort_keys=True) + "\n").encode()
+
+
+# 函数用途: 构造 owner 布局：中间一行是真实外置产物，另有同 ref 的前后两条重复记录。
+def _owner(tmp_path: Path, rows: int = _ROWS) -> tuple[Path, Path]:
+    root = tmp_path / "owner"
+    externalize_tool_output_record(ExternalizeToolOutputRequest(
+        root=root, tool="shell", call_id="call-target", output="target-body " * 300, ok=True, run_id="run",
+        attempt_id="att", turn_id="turn", force_externalize=True))
+    index = root / "blobs" / "tool_outputs" / "index.jsonl"
+    real = index.read_bytes()
+    lines = [_row(i) for i in range(rows)]
+    lines[rows // 2] = real
+    lines[10] = _row(10, ref="run:dup", marker="first")
+    lines[rows - 10] = _row(rows - 10, ref="run:dup", marker="second")
+    index.write_bytes(b"".join(lines))
+    return root, index
+
+
+@pytest.fixture
+def scaled(monkeypatch):
+    monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+    monkeypatch.setattr(offset_index, "ARTIFACT_OFFSET_MAX_SOURCE_BYTES", _SCALED_CLIFF)
+
+
+# 函数用途: 经公开读口读取一个引用（带当前 run scope）。
+def _read(root: Path, ref: str) -> dict:
+    request = reader.ReadToolOutputArtifactRequest(root=root, artifact_ref=ref, run_id="run")
+    return reader.read_tool_output_artifact(request)
+
+
+# 函数用途: 重试到索引状态不再是 initializing/saturated（后台建页完成）。
+def _settled(root: Path, ref: str) -> dict:
+    deadline = time.monotonic() + 30
+    while time.monotonic() < deadline:
+        result = _read(root, ref)
+        if result.get("index_state") not in ("initializing", "saturated"):
+            return result
+        time.sleep(0.02)
+    raise AssertionError("artifact index never settled")
+
+
+# LLM: 计量只在本测试内替换 os.pread、索引 FD 打开与两种解码器；生产代码不含计数器。
+# 函数用途: 安装读字节与解码行计数器并返回计数字典。
+def _counters(monkeypatch) -> dict:
+    counts = {"pread": 0, "handle": 0, "lines": 0, "pread_by_inode": {}}
+    real_pread = os.pread
+
+    def pread(fd, size, offset):
+        data = real_pread(fd, size, offset)
+        counts["pread"] += len(data)
+        inode = os.fstat(fd).st_ino
+        counts["pread_by_inode"][inode] = counts["pread_by_inode"].get(inode, 0) + len(data)
+        return data
+    monkeypatch.setattr(os, "pread", pread)
+
+    class CountingRaw(io.RawIOBase):
+        def __init__(self, raw):
+            self.raw_file = raw
+
+        def readinto(self, buffer):
+            count = self.raw_file.readinto(buffer)
+            counts["handle"] += count or 0
+            return count
+
+        def readable(self):
+            return True
+
+        def seekable(self):
+            return True
+
+        def seek(self, position, whence=0):
+            return self.raw_file.seek(position, whence)
+
+        def tell(self):
+            return self.raw_file.tell()
+
+        def fileno(self):
+            return self.raw_file.fileno()
+
+        def close(self):
+            self.raw_file.close()
+            super().close()
+
+    def counting_open(self, mode, *, directory_observations=None):
+        options = {} if directory_observations is None else {"directory_observations": directory_observations}
+        descriptor = reader.open_readonly_file_beneath(self.root, self.relative_parts, **options)
+        return io.BufferedReader(CountingRaw(io.FileIO(descriptor, "rb", closefd=True)))
+    monkeypatch.setattr(reader._ArtifactIndexSource, "open", counting_open)
+    real_decode = tool_index_stream._decoded_index_value
+
+    def decoded(text):
+        counts["lines"] += 1
+        return real_decode(text)
+    monkeypatch.setattr(tool_index_stream, "_decoded_index_value", decoded)
+    for name in ("_ARTIFACT_PAGES", "_ARTIFACT_OFFSETS"):
+        holder = getattr(reader, name, None)
+        if holder is not None:
+            original = holder.decode
+
+            def counted(text, original=original):
+                counts["lines"] += 1
+                return original(text)
+            monkeypatch.setattr(holder, "decode", counted)
+    return counts
+
+
+# 函数用途: 清零计数器。
+def _reset(counts: dict) -> None:
+    counts.update(pread=0, handle=0, lines=0, pread_by_inode={})
+
+
+# 函数用途: 读取源旁的偏移页清单。
+def _doc(index: Path) -> dict:
+    return json.loads((index.parent / f".{index.name}.offsets-v1").read_bytes())
+
+
+def test_source_above_old_cliff_answers_registered_absent_and_duplicates_with_bounded_reads(tmp_path, scaled,
+                                                                                               monkeypatch):
+    warm = {}
+    for rows in (_ROWS, 4 * _ROWS):
+        root, index = _owner(tmp_path / str(rows), rows)
+        assert index.stat().st_size > 4 * _SCALED_CLIFF
+        assert _settled(root, "run:call-target")["ok"] is True
+        counts = _counters(monkeypatch)
+        result = _read(root, "run:call-target")
+        assert result["ok"] is True and "target-body" in result["content"]
+        registered = dict(counts)
+        _reset(counts)
+        absent = _read(root, "run:absent")
+        assert absent["error_code"] == "artifact_not_registered", absent
+        warm[rows] = (registered["pread"] + registered["handle"], counts["pread"] + counts["handle"],
+                      registered["lines"], counts["lines"])
+        request = reader.ReadToolOutputArtifactRequest(root=root, artifact_ref="run:dup", run_id="run")
+        assert reader.prepare_tool_output_artifact_read(request).record["marker"] == "second"
+        monkeypatch.undo()
+        monkeypatch.setattr(reader, "ARTIFACT_OFFSET_MIN_BYTES", 64 * 1024)
+        monkeypatch.setattr(offset_index, "ARTIFACT_OFFSET_MAX_SOURCE_BYTES", _SCALED_CLIFF)
+    page = offset_index.ARTIFACT_OFFSET_MAX_CANDIDATES * 8
+    for rows, (hit_bytes, miss_bytes, hit_lines, miss_lines) in warm.items():
+        # 命中只解码命中行，未命中不解码任何行；读字节 <= c x (页 + 记录)，与源大小无关。
+        assert hit_lines <= 2 and miss_lines == 0, warm
+        assert hit_bytes <= 4 * (page + 4096) and miss_bytes <= 4 * page, warm
+    assert abs(warm[4 * _ROWS][0] - warm[_ROWS][0]) <= 2 * page, warm
+
+
+def test_pages_are_reused_by_a_second_process_without_rebuild(tmp_path, scaled):
+    root, index = _owner(tmp_path)
+    assert _settled(root, "run:call-target")["ok"] is True
+    doc_path = index.parent / f".{index.name}.offsets-v1"
+    before = doc_path.stat().st_mtime_ns
+    script = """
+import json, sys
+from agent_py_agent.agent.common import tool_index_stream
+from agent_py_agent.agent.memory_archive.artifact import offset_index, reader
+reader.ARTIFACT_OFFSET_MIN_BYTES = 64 * 1024
+offset_index.ARTIFACT_OFFSET_MAX_SOURCE_BYTES = %d
+lines = [0]
+real = reader._ARTIFACT_PAGES.decode
+def counted(text):
+    lines[0] += 1
+    return real(text)
+reader._ARTIFACT_PAGES.decode = counted
+real_stream = tool_index_stream._decoded_index_value
+def streamed(text):
+    lines[0] += 1000000
+    return real_stream(text)
+tool_index_stream._decoded_index_value = streamed
+out = []
+for ref in ("run:call-target", "run:absent"):
+    result = reader.read_tool_output_artifact(reader.ReadToolOutputArtifactRequest(root=sys.argv[1], artifact_ref=ref, run_id="run"))
+    out.append([result.get("ok"), result.get("error_code"), result.get("index_state"), lines[0]])
+print(json.dumps(out))
+""" % _SCALED_CLIFF
+    completed = subprocess.run([sys.executable, "-c", script, str(root)], capture_output=True, text=True,
+                               timeout=60, env={**os.environ, "PYTHONDONTWRITEBYTECODE": "1"})
+    assert completed.returncode == 0, completed.stderr
+    first, second = json.loads(completed.stdout.strip().splitlines()[-1])
+    # 新进程首个请求就由持久页回答：不 initializing、不整读（整读每行记一百万）、只解码命中行。
+    assert first[:3] == [True, None, None] and first[3] <= 2, (first, second)
+    assert second[:3] == [False, "artifact_not_registered", None] and second[3] == first[3], (first, second)
+    assert doc_path.stat().st_mtime_ns == before
+
+
+def test_append_extends_pages_with_new_bytes_only(tmp_path, scaled, monkeypatch):
+    root, index = _owner(tmp_path)
+    assert _settled(root, "run:call-target")["ok"] is True
+    old = _doc(index)
+    monkeypatch.setattr("agent_py_agent.agent.memory_archive.artifact.offset_pages.ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES",
+                        4096)
+    for number in range(40):
+        _append_index_with_witness(index, json.loads(_row(900000 + number)))
+    appended = index.stat().st_size - old["covered"]
+    counts = _counters(monkeypatch)
+    result = _read(root, "run:call-900039")
+    assert result["error_code"] == "artifact_not_externalized", result
+    new = _doc(index)
+    assert new["covered"] == index.stat().st_size and new["runs"][0] == old["runs"][0]
+    assert new["runs"][-1]["start"] == old["covered"]
+    # 扩页只读新追加的字节（加锚点与命中行），不重读整源。
+    source_bytes = counts["pread_by_inode"].get(index.stat().st_ino, 0)
+    assert source_bytes <= appended + 8 * 4096 + 2 * len(_row(0)), (source_bytes, appended)
+    assert counts["lines"] <= 40 + 2
+
+
+@pytest.mark.parametrize("change", ["truncate", "replace"])
+def test_truncation_or_replacement_invalidates_pages(tmp_path, scaled, change):
+    root, index = _owner(tmp_path)
+    assert _settled(root, "run:call-target")["ok"] is True
+    old = _doc(index)
+    if change == "truncate":
+        lines = index.read_bytes().splitlines(keepends=True)
+        with open(index, "r+b") as handle:
+            handle.truncate(sum(map(len, lines[:_ROWS // 4])))
+        assert _settled(root, "run:call-001900")["error_code"] == "artifact_not_registered"
+        assert _settled(root, "run:call-000100")["error_code"] == "artifact_not_externalized"
+    else:
+        replacement = index.with_name("replacement.tmp")
+        replacement.write_bytes(b"".join(_row(700000 + i) for i in range(_ROWS)))
+        os.replace(replacement, index)
+        assert _settled(root, "run:call-700005")["error_code"] == "artifact_not_externalized"
+        assert _settled(root, "run:call-000005")["error_code"] == "artifact_not_registered"
+    new = _doc(index)
+    info = index.stat()
+    assert new["source"] == [info.st_dev, info.st_ino] and new["covered"] <= info.st_size
+    assert new["runs"][0]["name"] != old["runs"][0]["name"] or new["runs"][0]["digest"] != old["runs"][0]["digest"]
+
+
+def test_tampered_page_is_refused_and_rebuilt(tmp_path, scaled):
+    root, index = _owner(tmp_path)
+    assert _settled(root, "run:call-target")["ok"] is True
+    run = _doc(index)["runs"][0]
+    path = index.parent / run["name"]
+    data = bytearray(path.read_bytes())
+    refs_at = 64 + ((1 << run["bits"]) + 1) * 16
+    data[refs_at:refs_at + run["refs"] * 8] = bytes(run["refs"] * 8)
+    path.write_bytes(bytes(data))
+    first = _read(root, "run:call-target")
+    # 失败关闭：坏页既不能给出错误记录，也不能把已登记的引用报成不存在。
+    assert first["ok"] is False and first.get("index_state") == "initializing", first
+    assert _settled(root, "run:call-target")["ok"] is True
+    rebuilt = _doc(index)["runs"][0]
+    assert (index.parent / rebuilt["name"]).read_bytes() != bytes(data)
+
+
+# 函数用途: 写 owner 封存段清单与若干封存段（每段都超过直扫上限）。
+def _sealed_owner(tmp_path: Path, segments: int = 3, rows: int = 600) -> tuple[object, Path, list[Path]]:
+    home = ensure_my_agent_home(tmp_path / "home")
+    owner = home.owner_home_dir
+    directory = owner / "blobs" / "tool_outputs"
+    directory.mkdir(parents=True, exist_ok=True)
+    entries, paths = [], []
+    for seq in range(1, segments + 1):
+        name = f"index.sealed-20260101-20260131-{seq:06d}.jsonl"
+        data = b"".join(_row(seq * 100000 + k) for k in range(rows))
+        (directory / name).write_bytes(data)
+        paths.append(directory / name)
+        entries.append({"name": name, "sha256": hashlib.sha256(data).hexdigest(), "size_bytes": len(data),
+                        "rows": rows, "first_day": "2026-01-01", "last_day": "2026-01-31"})
+    (directory / "index.jsonl").write_bytes(b"".join(_row(900000 + k) for k in range(20)))
+    (directory / "index.sealed.manifest").write_text(json.dumps(
+        {"version": 1, "segments": entries, "next_seq": segments + 1, "compacted_bytes": 0}))
+    return home, owner, paths
+
+
+def test_lane_prebuilds_segment_pages_and_implicit_miss_reads_no_segment_bodies(tmp_path, monkeypatch):
+    from agent_py_agent.agent.memory_archive.artifact import offset_pages
+
+    home, owner, segments = _sealed_owner(tmp_path)
+    slices = []
+    for _ in range(10):
+        request = StorageLaneRequest("tool_outputs", home, time.time(), {}, StorageLaneBudget(None, None, None),
+                                     False, False, None, None)
+        budget = request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=segments[0].stat().st_size,
+                                       ms=STORAGE_LANE_SLICE_MS)
+        report = offset_pages.maintain_tool_output_offset_pages(request, budget)
+        slices.append(report)
+        if not report["pending"]:
+            break
+    # 维护预算内逐片推进：字节预算只够一个段时每片只建一个段，最后一片完成。
+    assert [item["items"] for item in slices] == [1, 1, 1] and not slices[-1]["errors"], slices
+    assert max(item["bytes"] for item in slices) <= max(STORAGE_LANE_SLICE_BYTES, segments[0].stat().st_size)
+    counts = _counters(monkeypatch)
+    absent = _read(owner, "run:absent")
+    assert absent["error_code"] == "artifact_not_registered", absent
+    segment_inodes = {path.stat().st_ino for path in segments}
+    body_bytes = sum(counts["pread_by_inode"].get(inode, 0) for inode in segment_inodes)
+    # 隐式未命中只读各段的页（桶），不读任何段正文；只有 20 行的小主索引整读。
+    assert body_bytes == 0 and counts["lines"] == 20, counts
+    _reset(counts)
+    hit = _read(owner, "run:call-200005")
+    assert hit["error_code"] == "artifact_not_externalized", hit
+    assert counts["lines"] <= 20 + 2 and sum(counts["pread_by_inode"].get(inode, 0) for inode in segment_inodes) <= 4096
+
+
+def test_rollback_reader_still_reads_index_with_pages_present(tmp_path, scaled):
+    if not (_ROLLBACK_SRC / "agent_py_agent").is_dir():
+        pytest.skip("bcbda47d8 source export not available")
+    root, index = _owner(tmp_path)
+    assert _settled(root, "run:call-target")["ok"] is True
+    assert any(item.name.endswith(".run") for item in index.parent.iterdir())
+    script = """
+import json, sys
+import agent_py_agent
+from agent_py_agent.agent.memory_archive.artifact import reader
+out = [agent_py_agent.__file__]
+for ref in ("run:call-target", "run:absent", "run:dup"):
+    result = reader.read_tool_output_artifact(reader.ReadToolOutputArtifactRequest(root=sys.argv[1], artifact_ref=ref, run_id="run"))
+    out.append([result.get("ok"), result.get("error_code"), "target-body" in str(result.get("content") or "")])
+print(json.dumps(out))
+"""
+    env = {key: value for key, value in os.environ.items() if key != "PYTHONPATH"}
+    completed = subprocess.run([sys.executable, "-c", script, str(root)], capture_output=True, text=True, timeout=120,
+                               env={**env, "PYTHONPATH": str(_ROLLBACK_SRC), "PYTHONDONTWRITEBYTECODE": "1"},
+                               cwd=str(tmp_path))
+    assert completed.returncode == 0, completed.stderr
+    out = json.loads(completed.stdout.strip().splitlines()[-1])
+    assert out[0].startswith(str(_ROLLBACK_SRC)), out[0]
+    assert out[1] == [True, None, True] and out[2][:2] == [False, "artifact_not_registered"], out
+    assert out[3][1] == "artifact_not_externalized", out

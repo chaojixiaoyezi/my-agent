@@ -529,6 +529,31 @@ def _with_index_segments(request, receipt, days):
         receipt.setdefault('deferred_reason', 'tool_output_index_compaction')
 
 
+# LLM: 主索引压缩进行中（即将换名）时不为旧主索引建页；其余休息片按通道预算预建偏移页，没建完就让通道继续调度。
+# 函数用途: 推进工具索引偏移页预建，并把计量与错误合并进通道回执。
+def _with_offset_pages(request, receipt):
+    from ..user_space.storage_lanes import (
+        STORAGE_LANE_SLICE_BYTES,
+        STORAGE_LANE_SLICE_ENTRIES,
+        STORAGE_LANE_SLICE_MS,
+    )
+    from .artifact.offset_pages import maintain_tool_output_offset_pages
+
+    if receipt.get('deferred_reason') == 'tool_output_index_compaction':
+        return
+    budget = request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS)
+    if budget.remaining_ms() <= 0:
+        return
+    report = maintain_tool_output_offset_pages(request, budget)
+    receipt['items'] += report['items']
+    receipt['bytes'] += report['bytes']
+    if report['errors']:
+        receipt['errors'] = [*receipt.get('errors', []), *report['errors']][:16]
+    if report['pending']:
+        receipt['complete'] = False
+        receipt.setdefault('deferred_reason', 'tool_output_offset_pages')
+
+
 # LLM: 调度器拥有游标和写门；pin每片只取一次，耗时后仍推进首项，未决名称不越过连续前缀。
 # 函数用途: 在Owner规范根有界退休终态attempt的到期工具正文。
 def maintain_owner_tool_outputs_lane(request) -> dict:
@@ -565,6 +590,7 @@ def maintain_owner_tool_outputs_lane(request) -> dict:
     if cursor.get('next_pass_at', 0) > request.now:
         receipt['complete'] = facts['complete']
         _with_index_segments(request, receipt, days)
+        _with_offset_pages(request, receipt)
         return validate_lane_receipt(_with_runtime_facts(receipt, facts))
     errors, skipped, decided, due = receipt.pop('errors', []), {}, set(), []
     receipt.update(errors=errors, skipped=skipped, protected=0, deleted_items=0, freed_bytes=0, backlog=0)
