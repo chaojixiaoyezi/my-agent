@@ -86,6 +86,9 @@ def test_keyed_schema_and_rebuild_preserve_other_domains(tmp_path, populated):
             started_at=1.0, ended_at=2.0, duration_ms=1000.0,
         ).to_dict()) + "\n")
         assert OwnerReadIndex(owner).advance("telemetry", (source.name,))["status"] == "complete"
+        # 来源投影在自身分片；主库只承载键表，先经原写路径建出主库再注入旧进度表。
+        with OwnerReadIndex(owner).upload_registry_transaction():
+            pass
         with _database(owner) as db, db:
             db.execute("CREATE TABLE progress (artifact_id TEXT PRIMARY KEY)")
     first = lookup_business_upload(owner, ids[1])
@@ -98,9 +101,13 @@ def test_keyed_schema_and_rebuild_preserve_other_domains(tmp_path, populated):
         plan = db.execute("EXPLAIN QUERY PLAN SELECT byte_offset FROM ori_upload_registry WHERE artifact_id=?", (ids[1],))
         assert any("SEARCH ori_upload_registry USING INDEX" in row[3] and "artifact_id=?" in row[3] for row in plan)
         assert db.execute("SELECT 1 FROM sqlite_master WHERE name='progress'").fetchone() is None
-        assert db.execute("SELECT count(*) FROM ori_telemetry").fetchone()[0] == int(populated)
+        assert db.execute("SELECT count(*) FROM ori_telemetry").fetchone()[0] == 0
         assert db.execute("SELECT value FROM ori_meta WHERE key='schema'").fetchone()[0] == "owner_read_index.v1"
         db.execute("DROP TABLE ori_upload_registry")
+    if populated:
+        sid = OwnerReadIndex(owner)._source_id("telemetry", ("telemetry.jsonl",))
+        with closing(sqlite3.connect(owner / "cache" / "owner_read_index" / (sid + ".v1.sqlite3"))) as db:
+            assert db.execute("SELECT count(*) FROM ori_telemetry").fetchone()[0] == 1
     second = lookup_business_upload(owner, ids[1])
     assert second.record == first.record
     assert second.proof.offset == first.proof.offset

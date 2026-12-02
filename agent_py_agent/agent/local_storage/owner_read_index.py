@@ -787,6 +787,10 @@ class OwnerReadIndex:
         if held.st_size > cap:
             raise _Issue("cache_size_limit")
         current_parents = self._directories(directory)
+        if parts != _DB_PARTS:
+            # 分片目录由多个来源共享，其它来源建/删分片会改其目录时间：只核验该目录身份；home/cache 全量、本分片叶身份与侧文件仍逐项核验。
+            current_parents = (*current_parents[:-1], current_parents[-1][:2])
+            parents = (*parents[:-1], parents[-1][:2])
         if current_parents != parents:
             raise _Issue("cache_parent_changed")
         check = open_readonly_file_beneath(self._home, parts)
