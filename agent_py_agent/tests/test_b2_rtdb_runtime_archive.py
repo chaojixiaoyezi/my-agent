@@ -9,6 +9,7 @@ import re
 import shutil
 import sqlite3
 import time
+from collections import Counter
 from contextlib import closing
 
 import pytest
@@ -49,7 +50,7 @@ def owner(tmp_path):
         conn.close()
 
 
-def _tool(conn, index, *, status="SUCCEEDED", settled=None, created=None, outcome=None):
+def _tool(conn, index, *, status="SUCCEEDED", settled=None, created=None, outcome=None, run="run"):
     created = 1_700_000_000.0 + index * DAY if created is None else created
     outcome = json.dumps({"schema": "managed_operation.v1", "args_hash": f"h{index}", "result": {
         "ok": True, "output": f"输出 {index} " * 40, "effect_outcome": "confirmed"}}, ensure_ascii=False) \
@@ -57,7 +58,7 @@ def _tool(conn, index, *, status="SUCCEEDED", settled=None, created=None, outcom
     conn.execute("INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
                  "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
                  "outcome_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
-                 (f"op-{index:04d}", "run", "attempt-run", 1, index + 1, "shell", "", status, created,
+                 (f"op-{index:04d}", run, f"attempt-{run}", 1, index + 1, "shell", "", status, created,
                   created + 1 if settled is None else settled, outcome, created, created + 2))
 
 
@@ -79,15 +80,21 @@ def _source(conn):
         conn.row_factory = None
 
 
+def _slice(home, state, **limits):
+    """按主控合同推进一片：域状态原样回传给下一片。"""
+    receipt = archive.advance_runtime_archive_slice(
+        home.owner_home_dir, state=state, max_rows=limits.get("max_rows", 1000),
+        max_bytes=limits.get("max_bytes", 1 << 30), deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert receipt["error"] is None
+    return receipt, {key: receipt[key] for key in ("source_generation", "snapshot_end", "source_highwater",
+                                                   "domain_state")}
+
+
 def _drain(home, state=None, **limits):
     state, receipts = dict(state or {}), []
     for _ in range(50):
-        receipt = archive.advance_runtime_archive_slice(
-            home.owner_home_dir, state=state, max_rows=limits.get("max_rows", 1000),
-            max_bytes=limits.get("max_bytes", 1 << 30), deadline=time.monotonic() + 60, should_yield=NEVER)
-        assert receipt["error"] is None
+        receipt, state = _slice(home, state, **limits)
         receipts.append(receipt)
-        state = {key: receipt[key] for key in ("source_generation", "snapshot_end", "source_highwater")}
         if receipt["complete"]:
             return state, receipts
     raise AssertionError("archive did not complete")
@@ -165,28 +172,49 @@ def test_catch_up_after_append_generation_change_and_yield(owner):
     assert fresh["rows"] == 5 and fresh["source_highwater"] == fresh["snapshot_end"] == 5 and fresh["complete"]
 
 
-def test_unsettled_or_pending_rows_hold_the_highwater_until_they_settle(owner):
+def test_unsettled_rows_are_passed_and_recorded_up_to_the_configured_cap(owner, monkeypatch):
     home, conn = owner
     _tool(conn, 0)
     _tool(conn, 1, status="EXECUTING", settled=0.0)
     _tool(conn, 2, status="FAILED", outcome=json.dumps({"result": {"effect_outcome": "unknown"}}))
-    _tool(conn, 3)
+    _tool(conn, 3, status="EXECUTING", settled=0.0)
+    _tool(conn, 4)
     conn.commit()
-    state, spent = {}, archive.advance_runtime_archive_slice(home.owner_home_dir, state={}, max_rows=10,
-                                                             max_bytes=1 << 20, deadline=time.monotonic() - 1,
-                                                             should_yield=NEVER)
-    assert spent["rows"] == 0 and not spent["complete"]
-    receipt = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
-                                                    deadline=time.monotonic() + 60, should_yield=NEVER)
-    assert receipt["rows"] == 1 and receipt["source_highwater"] == 1 and not receipt["complete"]
+    spent = archive.advance_runtime_archive_slice(home.owner_home_dir, state={}, max_rows=10, max_bytes=1 << 20,
+                                                  deadline=time.monotonic() - 1, should_yield=NEVER)
+    assert spent["rows"] == 0 and not spent["complete"] and spent["domain_state"] == {"pending_rowids": []}
+    # 主控还没回传过域状态：续点停在第一条未定行之前（只认续点的旧口径），并开始回传空的待补表。
+    first, state = _slice(home, {})
+    assert first["rows"] == 1 and first["source_highwater"] == 1 and not first["complete"]
+    assert state["domain_state"] == {"pending_rowids": []}
+    real = archive.default_config_int
+    monkeypatch.setattr(archive, "default_config_int",
+                        lambda key, **kw: 2 if key == "retention_scan_slice_entries" else real(key, **kw))
+    # 回传之后：未定行不进冷档，续点越过它们并记进待补表；表满（上限取 retention_scan_slice_entries）就停在下一条之前。
+    second, state = _slice(home, state)
+    assert second["rows"] == 0 and second["new_segments"] == [] and second["source_highwater"] == 3
+    assert state["domain_state"] == {"pending_rowids": [2, 3]} and not second["complete"]
     conn.execute("UPDATE tool_operations SET status='SUCCEEDED', settled_at=5 WHERE operation_id='op-0001'")
     conn.execute("UPDATE tool_operations SET outcome_json='{\"result\":{\"effect_outcome\":\"confirmed\"}}' "
                  "WHERE operation_id='op-0002'")
     conn.commit()
-    state = {key: receipt[key] for key in ("source_generation", "snapshot_end", "source_highwater")}
-    rest = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
-                                                 deadline=time.monotonic() + 60, should_yield=NEVER)
-    assert rest["rows"] == 3 and rest["complete"] and rest["source_highwater"] == 4
+    # 先复查待补表：结算了的补封存并移出；再沿续点推进，新的未定行进表。
+    third, state = _slice(home, state)
+    assert third["rows"] == 3 and third["source_highwater"] == 5 and state["domain_state"] == {"pending_rowids": [4]}
+    assert not third["complete"]
+    lines = _lines(home, [first, third])
+    assert Counter(line["payload"]["operation_id"] for line in lines) == Counter(
+        ["op-0000", "op-0001", "op-0002", "op-0004"])
+    source = _source(conn)
+    assert all(line["payload"] == source[line["payload"]["operation_id"]] for line in lines)
+    conn.execute("DELETE FROM tool_operations WHERE operation_id='op-0003'")
+    conn.commit()
+    # 待补行已不在热库：没有可封存的内容，移出待补表。
+    last, state = _slice(home, state)
+    assert last["rows"] == 0 and state["domain_state"] == {"pending_rowids": []} and last["complete"]
+    bad = archive.advance_runtime_archive_slice(home.owner_home_dir, state={**state, "domain_state": {
+        "pending_rowids": ["4"]}}, max_rows=10, max_bytes=1 << 20, deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert bad["error"]["code"] == "RUNTIME_ARCHIVE_STATE_INVALID" and bad["rows"] == 0
 
 
 def _manifest(home, domain):
@@ -196,21 +224,28 @@ def _manifest(home, domain):
     return path
 
 
-def test_verified_highwater_reader_is_fail_closed(owner):
+def test_sealed_coverage_reader_is_fail_closed(owner):
     home, _ = owner
-    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) is None
+    coverage = archive.runtime_archive_sealed_coverage
+    assert coverage(home.owner_home_dir) is None
     generation = archive.runtime_archive_generation(home.owner_home_dir)
     path = _manifest(home, {"source_generation": generation, "source_highwater": 7})
-    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 7
+    assert coverage(home.owner_home_dir) == (7, frozenset())
+    _manifest(home, {"source_generation": generation, "source_highwater": 7, "domain_state": {
+        "pending_rowids": [3, 5]}})
+    assert coverage(home.owner_home_dir) == (7, frozenset({3, 5}))
+    for domain_state in ({}, [3], {"pending_rowids": [True]}, {"pending_rowids": [0]}, {"pending_rowids": "3"}):
+        _manifest(home, {"source_generation": generation, "source_highwater": 7, "domain_state": domain_state})
+        assert coverage(home.owner_home_dir) == (0, frozenset())
     _manifest(home, {"source_generation": "runtime.db:0:0", "source_highwater": 7})
-    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    assert coverage(home.owner_home_dir) == (0, frozenset())
     _manifest(home, {"source_generation": generation, "source_highwater": "7"})
-    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    assert coverage(home.owner_home_dir) == (0, frozenset())
     path.write_text(json.dumps({"domains": {"runtime": {"source_generation": generation, "source_highwater": 7}}}),
                     encoding="utf-8")
-    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    assert coverage(home.owner_home_dir) == (0, frozenset())
     path.write_text("{", encoding="utf-8")
-    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    assert coverage(home.owner_home_dir) == (0, frozenset())
 
 
 def test_active_migration_never_thins_in_place_and_deletes_only_archived_rows(owner):
@@ -314,3 +349,52 @@ def test_corrupt_body_is_an_error_but_a_vanished_file_is_recorded_missing(owner)
                                                  deadline=time.monotonic() + 60, should_yield=NEVER)
     assert gone["error"] is None and gone["rows"] == 2
     assert _lines(home, [gone])[0]["result_blob"] == {"ref": blob.ref, "missing": True}
+
+
+def _lane_passes(home, now, passes=8):
+    for _ in range(passes):
+        retention.maintain_runtime_history_lane(StorageLaneRequest(
+            "runtime_history", home, now, {}, StorageLaneBudget(None, None, None), False, False, None, None))
+
+
+def test_unsettled_row_in_the_middle_no_longer_holds_retention_behind_it(owner):
+    """Fable B2-RUNTIME-02：40 条到期操作里第 3 条停在 UNKNOWN（所属 run 早已结束），迁移开启。"""
+    home, conn = owner
+    conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) "
+                 "VALUES('tr2','task','failed',1,2)")
+    conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,status,current_attempt_id,created_at,updated_at) "
+                 "VALUES('run2','tr2','failed','attempt-run2',1,2)")
+    conn.execute("INSERT INTO agent_attempts(attempt_id,agent_run_id,attempt_generation,status,started_at,ended_at) "
+                 "VALUES('attempt-run2','run2',1,'failed',1,2)")
+    for index in range(1, 41):
+        if index == 3:
+            _tool(conn, index, status="UNKNOWN", settled=0.0, created=1_000.0 + index, run="run2")
+        else:
+            _tool(conn, index, created=1_000.0 + index)
+    conn.commit()
+    source = _source(conn)
+    first, state = _slice(home, {})
+    second, state = _slice(home, state)
+    idle, state = _slice(home, state)
+    assert (first["rows"], first["source_highwater"]) == (2, 2)
+    assert (second["rows"], second["source_highwater"], idle["rows"], idle["source_highwater"]) == (37, 40, 0, 40)
+    assert state["domain_state"] == {"pending_rowids": [3]} and not idle["complete"] and idle["error"] is None
+    _manifest(home, {**state, "sealed_segments": []})
+    _lane_passes(home, 400 * DAY)
+    # 其后的到期行照常封存并移出热库；未定行与表尾留在热库，一字未改。
+    assert sorted(_source(conn)) == ["op-0003", "op-0040"]
+    assert _source(conn)["op-0003"] == source["op-0003"]
+    conn.execute("UPDATE tool_operations SET status='SUCCEEDED', settled_at=2000 WHERE operation_id='op-0003'")
+    conn.commit()
+    settled = _source(conn)["op-0003"]
+    late, state = _slice(home, state)
+    assert late["rows"] == 1 and late["complete"] and state["domain_state"] == {"pending_rowids": []}
+    _manifest(home, {**state, "sealed_segments": []})
+    _lane_passes(home, 400 * DAY)
+    assert sorted(_source(conn)) == ["op-0040"]
+    # 冷热合起来每个操作恰好一份原内容：没有重复、没有冲突版本。
+    lines = _lines(home, [first, second, idle, late])
+    counts = Counter(line["payload"]["operation_id"] for line in lines)
+    assert set(counts) == set(source) and set(counts.values()) == {1}
+    expected = {**source, "op-0003": settled}
+    assert all(line["payload"] == expected[line["payload"]["operation_id"]] for line in lines)
