@@ -910,6 +910,38 @@ def apply_supervisor_unit_reconcile(plan: dict, *, restore: bool = False) -> Non
     _systemd_user_daemon_reload()
 
 
+# LLM: 新版本运行时拒绝共享 Skill 根下的链接条目与多硬链接 SKILL.md（SKILL_PATH_ESCAPE），旧版本照常加载。切换前只读列出
+#   这些条目提醒运维改成真实目录：不阻断更新、不改写文件；扫描复用运行时同一有界扫描（路径数、深度上限），根不可读如实列出。
+# 函数用途: 返回已装实例共享 Skill 根下会被新版本拒绝的链接条目（路径、代码、说明）。
+def skill_link_preflight(prefix: Path) -> list[dict]:
+    from agent_py_agent.agent.capability.builtin_seed import _scan_tree
+    from agent_py_agent.agent.settings import load_config
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.home_root import configured_home_root
+
+    config = load_config(prefix / 'data' / 'config' / 'agent_config.yaml')
+    paths = home_paths(configured_home_root(config, env={'MY_AGENT_HOME': str(prefix / 'data')}))
+    found = []
+    for root in (paths.shared_skills_dir, paths.shared_optional_skills_dir):
+        notes = []
+        try:
+            skill_dirs, _files = _scan_tree(root, "shared", notes)
+        except OSError as error:
+            found.append({"path": str(root), "code": "SKILL_READ_FAILED", "message": type(error).__name__})
+            continue
+        found.extend(note for note in notes if note["code"] == "SKILL_PATH_ESCAPE")
+        for directory in skill_dirs:
+            skill_md = directory / "SKILL.md"
+            try:
+                linked = skill_md.lstat().st_nlink > 1
+            except OSError as error:
+                found.append({"path": str(skill_md), "code": "SKILL_READ_FAILED", "message": type(error).__name__})
+                continue
+            if linked:
+                found.append({"path": str(skill_md), "code": "SKILL_PATH_ESCAPE", "message": "hard-linked SKILL.md"})
+    return found
+
+
 # LLM: 原gateway/adapter控制失败仍硬拒绝；旧发行adapter stop仅等5秒时补等最多15秒确认进程已退；supervisor-stop允许旧CLI无此命令。
 # 函数用途: 串行执行准确安装启动器的服务动作，不使用shell或按名字杀进程。
 def _run_update_commands(prefix, commands):
@@ -1075,6 +1107,9 @@ def main() -> int:
         try:
             if (prefix / MARKER).is_file():
                 assert_interactive_processes_exited(prefix)
+                for entry in skill_link_preflight(prefix):
+                    print(f"警告：新版本将拒绝链接形式的 Skill 条目 {entry['path']}（{entry['code']}：{entry['message']}）；"
+                          "请改为真实目录或普通文件", flush=True)
                 plan = plan_supervisor_unit_reconcile(prefix, _supervisor_unit_state(_update_service_paths(prefix).root)[1])
                 services = update_services(prefix)
                 unit_plan = plan

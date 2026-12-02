@@ -138,7 +138,7 @@ def test_operator_override_is_preserved_and_production_shape_needs_no_change(tmp
 
 @pytest.mark.parametrize("install_fails", [False, True])
 def test_update_orders_reconcile_between_stop_and_switch_and_rolls_back(tmp_path, monkeypatch, fake_systemctl,
-                                                                         install_fails):
+                                                                         install_fails, capsys):
     prefix = tmp_path / "install"
     (prefix).mkdir()
     (prefix / installer.MARKER).write_text("{}", encoding="utf-8")
@@ -167,10 +167,13 @@ def test_update_orders_reconcile_between_stop_and_switch_and_rolls_back(tmp_path
     monkeypatch.setattr(installer, "update_services", update_services)
     monkeypatch.setattr(installer, "install", install)
     monkeypatch.setattr(installer, "_linux_bwrap_preflight", lambda _prefix: None)
+    monkeypatch.setattr(installer, "skill_link_preflight", lambda _prefix: events.append(("preflight", True)) or [
+        {"path": "shared/skills/linked", "code": "SKILL_PATH_ESCAPE", "message": "symlink rejected"}])
     assert installer.main() == (1 if install_fails else 0)
-    # 停服务前已核对（未写盘）→ 停服务 → 修 unit 并 reload → 切换 current → 恢复服务（restore 时 unit 状态如下）。
-    assert events[:2] == [("stop", True), ("install", False)]
-    assert events[2] == ("restore", install_fails)
+    # 链接 Skill 预检与 unit 核对都在停服务前（未写盘）→ 停服务 → 修 unit 并 reload → 切换 current → 恢复服务。
+    assert events[:3] == [("preflight", True), ("stop", True), ("install", False)]
+    assert events[3] == ("restore", install_fails)
+    assert "shared/skills/linked（SKILL_PATH_ESCAPE" in capsys.readouterr().out
     assert (unit.read_bytes() == original) is install_fails
     assert fake_systemctl == [["--user", "daemon-reload"]] * (2 if install_fails else 1)
 
@@ -184,3 +187,25 @@ def test_update_step_diagnostics_name_the_step_wait_and_timeout(tmp_path, monkey
     assert "等待 Gateway HTTP 就绪，超时 60 秒" in message and "退出码 3" in message and "gateway status" in message
     printed = capsys.readouterr().out
     assert "离线更新步骤：gateway start（等待 Gateway HTTP 就绪，超时 60 秒）" in printed
+
+
+def test_skill_link_preflight_lists_link_entries_without_writing(tmp_path):
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    prefix = tmp_path / "install"
+    (prefix / "data/config").mkdir(parents=True)
+    (prefix / "data/config/agent_config.yaml").write_text('my_agent_home: ""\n', encoding="utf-8")
+    shared = home_paths(prefix / "data").shared_skills_dir
+    external = tmp_path / "external-skill"
+    external.mkdir()
+    (external / "SKILL.md").write_text("---\nname: external\n---\n", encoding="utf-8")
+    for name in ("good", "hard"):
+        (shared / name).mkdir(parents=True)
+    (shared / "good/SKILL.md").write_text("---\nname: good\n---\n", encoding="utf-8")
+    installer.os.link(external / "SKILL.md", shared / "hard/SKILL.md")
+    (shared / "linked").symlink_to(external, target_is_directory=True)
+    before = sorted(str(path) for path in shared.rglob("*"))
+    found = installer.skill_link_preflight(prefix)
+    assert sorted((entry["path"], entry["code"]) for entry in found) == sorted([
+        (str(shared / "hard/SKILL.md"), "SKILL_PATH_ESCAPE"), (str(shared / "linked"), "SKILL_PATH_ESCAPE")])
+    assert sorted(str(path) for path in shared.rglob("*")) == before
