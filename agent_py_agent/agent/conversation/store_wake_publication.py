@@ -20,18 +20,30 @@ from ..common.json_io import (
     write_private_json_file_atomic,
     write_private_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import ensure_private_dir, open_directory_beneath
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    open_directory_beneath,
+    open_readonly_file_beneath,
+)
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts.io import locked_file_transition
-from ..runtime_errors import DataCorruptionError, runtime_error_report
+from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from ..user_space.home_indexes import is_sqlite_busy
 from .models import ObservationEvent, WakeSignal
 from .store_io import read_jsonl_report
 from .store_layout import ConversationStorage
+from .thread_ledger_segments import (
+    archive_dir_for,
+    read_manifest,
+    read_manifest_header,
+    recover_pending,
+)
 from .wake_poison import WAKE_STATUS_FAILED_PERMANENTLY
 
 _SCHEMA = "wake_dedupe.v2"
 _LEGACY_SCHEMA = "wake_dedupe.v1"
+# 发布记录字段：准备时观察账最后封存段号，配对观察跨封存段查找的下界。
+_SEALED_SEQ_FIELD = "observation_sealed_through_seq"
 _TASK_GUARDS = ContextVar("wake_task_responsibility_guards", default=())
 # 同根重建由索引EX串行化；None只表示在途，代次指纹只节流已确认的canonical坏账。
 # 临时I/O、SQLite错误和取消必须在finally释放，不能把一次失败变成永久禁止恢复。
@@ -373,14 +385,17 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
 # LLM: 同一观察 ID 只能对应一行完整原负载；原账损坏时不能追加后假报修复成功。
 #   观察账的所有写者（观察追加、配对发布、封段）都持该账原写锁整行写入；读者也持同一把锁，才不会把兄弟发布者
 #   正在追加的半行当成坏账（#207）。持锁仍读到的坏行/半行是真实损坏，照旧报错并带记录族与线程键。
+#   普通写者到阈值会把已确认的前缀封存进 archive 段（整份活动账也可能整体移入段里），所以活动账查不到时还要查封存段；
+#   旧回执没有发布准备时的段号下界，只能从新到旧查全部封存段（每个旧键迁移一次）。
 # 函数用途: 在原观察账写锁内查固定事件，供旧版回执迁移使用；非阻塞发布只透传同一把锁的非阻塞语义。
 def _find_observation(storage: ConversationStorage, thread_id: str, observation_id: str,
                       *, blocking: bool = True) -> ObservationEvent | None:
     path = storage.observation_path(thread_id)
-    if not path.exists():
+    if not path.exists() and not archive_dir_for(path).exists():
         return None
     with locked_json_path(path, **({} if blocking else {"blocking": False})):
-        return _find_observation_unlocked(path, thread_id, observation_id)
+        return (_find_observation_unlocked(path, thread_id, observation_id)
+                or _find_sealed_observation_unlocked(path, observation_id, after_seq=None))
 
 
 # LLM: 调用方必须已持该观察账原写锁（locked_json_path）；锁内不会有在途追加。发布安装先按写者同一协议封住崩溃残尾，
@@ -400,6 +415,69 @@ def _find_observation_unlocked(path: Path, thread_id: str, observation_id: str) 
                                   record_family="conversation.observations",
                                   invariant="unique_observation_id", record_key=f"observation:{observation_id}")
     return ObservationEvent.from_dict(matching[0]) if matching else None
+
+
+# LLM: 调用方必须已持该观察账原写锁。封存段只由写者在同一把锁内整行切出，段内行完整且不可变；按段号从新到旧查，
+#   after_seq 是发布准备时记下的最后封存段号：之后才追加的观察只可能进段号更大的段，旧段不读（不做全历史扫描）。
+#   after_seq 为 None（旧回执或旧版本准备的记录）才查全部段。清单报缺段或封段未完成时覆盖不完整：发布保持待定并抛
+#   可恢复错误，既不追加第二份，也不把有效的封存行判成坏账；段里含该 ID 却解析不出的行才是真实损坏。
+# 函数用途: 在已封存的观察段里按精确 ID 找回配对观察，供发布重试与旧回执迁移使用。
+def _find_sealed_observation_unlocked(ledger: Path, observation_id: str, *,
+                                      after_seq: int | None) -> ObservationEvent | None:
+    directory = archive_dir_for(ledger)
+    if not directory.exists():
+        return None
+    manifest = read_manifest(directory)
+    if manifest.get("load_errors") or manifest.get("pending") is not None:
+        raise RecoverableRuntimeError("wake publication observation archive coverage is incomplete; "
+                                      "publication stays prepared")
+    needle = observation_id.encode("utf-8")
+    for entry in reversed(manifest["segments"]):
+        if after_seq is not None and entry["seq"] <= after_seq:
+            break
+        try:
+            handle = os.fdopen(open_readonly_file_beneath(directory, (entry["file"],)), "rb")
+        except FileNotFoundError:
+            raise RecoverableRuntimeError("wake publication observation archive coverage is incomplete; "
+                                          "publication stays prepared") from None
+        matching = []
+        with handle:
+            for raw in handle:
+                if needle not in raw:
+                    continue
+                try:
+                    row = json.loads(raw)
+                except ValueError as exc:
+                    raise DataCorruptionError("wake publication sealed observation row is unreadable",
+                                              record_family="conversation.observations.archive",
+                                              invariant="complete_jsonl_rows_in_sealed_segment",
+                                              record_key=f"segment:{entry['seq']}") from exc
+                if isinstance(row, dict) and row.get("observation_id") == observation_id:
+                    matching.append(row)
+        if len(matching) > 1:
+            raise DataCorruptionError("wake publication observation identity is duplicated",
+                                      record_family="conversation.observations.archive",
+                                      invariant="unique_observation_id", record_key=f"observation:{observation_id}")
+        if matching:
+            return ObservationEvent.from_dict(matching[0])
+    return None
+
+
+# LLM: 发布准备时（尚未追加观察）读清单固定首行的最后封存段号；没有 archive 目录即 0。首行不可用（旧格式）返回 None，
+#   之后的重试只能查全部封存段。只作查找下界，不授予任何身份或完整性结论。
+# 函数用途: 记下配对观察追加前观察账已封存到的段号。
+def _sealed_through_seq(storage: ConversationStorage, thread_id: str) -> int | None:
+    directory = archive_dir_for(storage.observation_path(thread_id))
+    if not directory.exists():
+        return 0
+    header = read_manifest_header(directory)
+    return header["last_seq"] if header is not None else None
+
+
+# 函数用途: 读出发布记录里的封存段号下界；缺失或非法时返回 None（回退为查全部封存段，结果仍精确）。
+def _observation_seq_hint(record: dict[str, Any]) -> int | None:
+    value = record.get(_SEALED_SEQ_FIELD)
+    return value if type(value) is int and value >= 0 else None
 
 
 # LLM: 发布记录冻结全部原内容；新请求不能给旧信号补新摘要，链接双方身份须完全一致。
@@ -494,9 +572,14 @@ def _install(storage: ConversationStorage, path: Path, record: dict[str, Any], *
         ledger = storage.observation_path(frozen.thread_id)
         ensure_private_dir(ledger.parent)
         with locked_json_path(ledger, **({} if blocking else {"blocking": False})):
-            # 锁内半行只能是崩溃写者的残尾：与所有追加者同一封口（半行0600留档后截回末个LF），再核完整行，不当坏账卡住发布。
+            # 与普通追加者同一写者协议：先完成未结束的封段，再封住崩溃残尾（半行0600留档后截回末个LF），然后才核完整行。
+            recover_pending(ledger)
             seal_private_jsonl_tail_unlocked(ledger)
             existing = _find_observation_unlocked(ledger, frozen.thread_id, observation.observation_id)
+            if existing is None:
+                # 上次安装可能已追加、随后被确认并封存进 archive 段：按准备时的段号下界查新段，找到原行就不再追加第二份。
+                existing = _find_sealed_observation_unlocked(ledger, observation.observation_id,
+                                                             after_seq=_observation_seq_hint(record))
             if existing is None:
                 # 私有追加：0600/0700，存量宽权限观察账本下次写入即收紧；内容逐字节不变。
                 append_private_jsonl_records_unlocked(ledger, [observation.to_dict()], sort_keys=True)
@@ -548,6 +631,8 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
         record = _prepare(signal, observation, retain_handled)
         if migration is not None:
             record["migration"] = migration
+        if observation is not None:
+            record[_SEALED_SEQ_FIELD] = _sealed_through_seq(storage, signal.thread_id)
         _frozen_pair(record, signal.thread_id, signal.dedupe_key)
         register_task_locator(storage, signal, blocking=blocking)
         write_private_json_file_atomic_unlocked(path, record)
