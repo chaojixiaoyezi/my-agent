@@ -3,7 +3,6 @@ from __future__ import annotations
 import json
 
 import agent_py_agent.agent.conversation.store_wake_publication as wake_publication
-import agent_py_agent.agent.conversation.store_wakes as conversation_store_module
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
@@ -81,15 +80,18 @@ def test_combined_observation_wake_publishes_wake_first_and_links_both_sides(
 ) -> None:
     store = ConversationStore(tmp_path / "conversations")
     thread = _thread(store)
-    original_append = conversation_store_module.append_private_jsonl_records
+    # 配对观察在观察账写锁内追加（#207），钩子须调用锁内原函数；再调加锁版本会在同一把锁上自锁。
+    original_append = wake_publication.append_private_jsonl_records_unlocked
     pending_seen_before_observation = []
+    observation_appends = []
 
     def checked_append(path, records, *, sort_keys=False):
         if "observations" in str(path):
+            observation_appends.append(path)
             pending_seen_before_observation.extend(store.wakes.pending())
         return original_append(path, records, sort_keys=sort_keys)
 
-    monkeypatch.setattr(wake_publication, "append_private_jsonl_records", checked_append)
+    monkeypatch.setattr(wake_publication, "append_private_jsonl_records_unlocked", checked_append)
     observation, signal = store.wakes.append_observation(
         {
             "thread_id": thread.thread_id,
@@ -110,6 +112,8 @@ def test_combined_observation_wake_publishes_wake_first_and_links_both_sides(
         },
     )
 
+    # 正向确认钩子确实拦到了这次观察追加，缝若再移动不会让顺序断言静默空跑。
+    assert observation_appends == [store.storage.observation_path(thread.thread_id)]
     assert [item.wake_signal_id for item in pending_seen_before_observation] == [
         signal.wake_signal_id
     ]

@@ -372,12 +372,13 @@ def _installed_signal(storage: ConversationStorage, frozen: WakeSignal) -> WakeS
 # LLM: 同一观察 ID 只能对应一行完整原负载；原账损坏时不能追加后假报修复成功。
 #   观察账的所有写者（观察追加、配对发布、封段）都持该账原写锁整行写入；读者也持同一把锁，才不会把兄弟发布者
 #   正在追加的半行当成坏账（#207）。持锁仍读到的坏行/半行是真实损坏，照旧报错并带记录族与线程键。
-# 函数用途: 在原观察账写锁内查固定事件，供旧版回执迁移使用。
-def _find_observation(storage: ConversationStorage, thread_id: str, observation_id: str) -> ObservationEvent | None:
+# 函数用途: 在原观察账写锁内查固定事件，供旧版回执迁移使用；非阻塞发布只透传同一把锁的非阻塞语义。
+def _find_observation(storage: ConversationStorage, thread_id: str, observation_id: str,
+                      *, blocking: bool = True) -> ObservationEvent | None:
     path = storage.observation_path(thread_id)
     if not path.exists():
         return None
-    with locked_json_path(path):
+    with locked_json_path(path, **({} if blocking else {"blocking": False})):
         return _find_observation_unlocked(path, thread_id, observation_id)
 
 
@@ -439,7 +440,7 @@ def _prepare(signal: WakeSignal, observation: ObservationEvent | None, retain_ha
 # LLM: v1 只能从其已发布信号和原观察升级；缺失内容不准从新请求伪造，查询不执行迁移。
 # 函数用途: 在原锁内显式迁移健康的旧回执，保留旧信号身份及处理状态。
 def _migrate_legacy(storage: ConversationStorage, record: dict[str, Any], incoming: WakeSignal,
-                    *, paired: bool, retain_handled: bool) -> dict[str, Any]:
+                    *, paired: bool, retain_handled: bool, blocking: bool = True) -> dict[str, Any]:
     if record.get("thread_id") != incoming.thread_id or record.get("dedupe_key") != incoming.dedupe_key:
         raise DataCorruptionError("legacy wake receipt identity conflicts")
     identity = str(record.get("wake_signal_id") or "")
@@ -447,7 +448,8 @@ def _migrate_legacy(storage: ConversationStorage, record: dict[str, Any], incomi
     existing = _read_existing_identity(storage, identity)
     if existing is None or (existing.thread_id, existing.dedupe_key) != (incoming.thread_id, incoming.dedupe_key):
         raise DataCorruptionError("legacy wake receipt has no matching signal")
-    observation = _find_observation(storage, existing.thread_id, existing.observation_id) if paired else None
+    observation = (_find_observation(storage, existing.thread_id, existing.observation_id, blocking=blocking)
+                   if paired else None)
     if paired and (observation is None or observation.wake_signal_id != identity):
         raise DataCorruptionError("legacy wake receipt has no complete paired observation")
     migrated = {**_prepare(existing, observation, retain_handled), "phase": "published"}
@@ -516,7 +518,8 @@ def publish_deduped(storage: ConversationStorage, signal: WakeSignal, *, observa
     with signal_responsibility_guard(storage, signal, blocking=blocking), locked_file_transition(path, blocking=blocking):
         record = _read_record(path)
         if record is not None and record.get("schema_version") == _LEGACY_SCHEMA:
-            record = _migrate_legacy(storage, record, signal, paired=observation is not None, retain_handled=retain_handled)
+            record = _migrate_legacy(storage, record, signal, paired=observation is not None,
+                                     retain_handled=retain_handled, blocking=blocking)
             write_private_json_file_atomic_unlocked(path, record)
         if record is not None:
             previous_observation, frozen = _frozen_pair(record, signal.thread_id, signal.dedupe_key)

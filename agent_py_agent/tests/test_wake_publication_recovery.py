@@ -51,7 +51,9 @@ def test_pair_recovers_fixed_payload_at_every_file_boundary(tmp_path, monkeypatc
     store, observation, wake = _fixture(tmp_path)
     original_receipt = publication.write_private_json_file_atomic_unlocked
     original_signal = publication.write_private_json_file_atomic
-    original_observation = publication.append_private_jsonl_records
+    # 修复#207后配对观察在观察账写锁内查找并追加，生产调用的追加缝是锁内版本。
+    original_observation = publication.append_private_jsonl_records_unlocked
+    observation_calls = []
     injected = False
 
     def fail_at(point):
@@ -75,13 +77,14 @@ def test_pair_recovers_fixed_payload_at_every_file_boundary(tmp_path, monkeypatc
         fail_at("wake_after")
 
     def observation_write(path, records, **kwargs):
+        observation_calls.append(path)
         fail_at("observation_before")
         original_observation(path, records, **kwargs)
         fail_at("observation_after")
 
     monkeypatch.setattr(publication, "write_private_json_file_atomic_unlocked", receipt_write)
     monkeypatch.setattr(publication, "write_private_json_file_atomic", signal_write)
-    monkeypatch.setattr(publication, "append_private_jsonl_records", observation_write)
+    monkeypatch.setattr(publication, "append_private_jsonl_records_unlocked", observation_write)
     with pytest.raises(OSError, match="injected"):
         store.wakes.append_observation(observation, wake)
     assert injected
@@ -114,6 +117,8 @@ def test_pair_recovers_fixed_payload_at_every_file_boundary(tmp_path, monkeypatc
         assert again == recovered and replay.wake_signal_id == signal.wake_signal_id
     assert len(store.observations.recent(wake["thread_id"], limit=0)) == 1
     assert len(_signal_ids(store)) == 1
+    # 正向确认观察追加钩子真的经过生产追加缝；缝若再移动，这里会红而不是静默空跑。
+    assert observation_calls
 
 
 def test_generic_handled_pair_starts_new_generation(tmp_path):
