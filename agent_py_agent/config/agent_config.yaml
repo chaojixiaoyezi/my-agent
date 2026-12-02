@@ -1438,6 +1438,8 @@ retention_scan_slice_bytes: 8388608
 retention_scan_slice_ms: 25
 # 旧数据无损封存（存储迁移）后台线程可用的 CPU 份额，单位为单核百分比，0..100，0 表示不启动迁移；READY 之后才运行。
 # 每片上限沿用 retention_scan_slice_entries/bytes/ms，前台请求进行或源被写入时按片让步；宿主参数，重启加载。
+# 同一份额也给 owner 维护的积压续片排拍：本拍有推进、且有通道因片预算用尽而停时，下一拍在本拍维护线程 CPU 按此份额
+# 折算的间隔后开始（至少 retention_scan_slice_ms），不再等 owner_maintenance_scan_interval_seconds；0 时续片仍按扫描间隔。
 storage_migration_cpu_budget_percent: 25
 # 终态控制回执留存天数，0 表示永久保留。被运行中代次引用的回执继续保留。
 gateway_control_operation_retention_days: 7

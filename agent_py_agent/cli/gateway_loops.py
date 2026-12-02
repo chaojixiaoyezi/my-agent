@@ -23,6 +23,7 @@ from dataclasses import dataclass
 from datetime import datetime, timezone
 from operator import attrgetter
 from pathlib import Path
+from time import thread_time as _thread_time
 from typing import TYPE_CHECKING
 
 from ..agent.attempt.netns_egress import (
@@ -2201,6 +2202,13 @@ class _OwnerWakeHints:
         if self.backstop <= 0:
             self.backstop = float(AgentConfig.owner_maintenance_scan_interval_seconds)
         self.rescan = float(getattr(self.base.config, "background_owner_wake_rescan_seconds", BACKGROUND_OWNER_WAKE_RESCAN_SECONDS))
+        # 有积压的 owner 维护续片按存储迁移同一 CPU 份额排下一拍（片间至少让出一个维护分片的协作时间）；份额 0 不加速。
+        share = int(getattr(self.base.config, "storage_migration_cpu_budget_percent",
+                            AgentConfig.storage_migration_cpu_budget_percent) or 0)
+        self._continuation_share = min(100, max(0, share)) / 100
+        self._continuation_floor = max(1, int(getattr(self.base.config, "retention_scan_slice_ms",
+                                                      AgentConfig.retention_scan_slice_ms) or 1)) / 1000
+        self._continuation_pause = None
         self.timer = TimerService(resample_seconds=self.backstop)
         self.index = OwnerActivityIndex(self.home.global_index_dir / "owner_activity.sqlite3")
         self.due_index = getattr(getattr(self.base, "scheduler_repository", None), "due_index", None)
@@ -2380,6 +2388,10 @@ class _OwnerWakeHints:
         due = None
         if policy.get("maintenance_enabled", True) and interval > 0:
             due = current if owner_maintenance_due(home, now=current) else float(marker.get("last_attempt_at") or 0) + interval
+            # 有推进的积压续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
+            pause = self._continuation_pause
+            if pause is not None and due <= current and _backlog_continuation(marker):
+                due = current + pause
         from ..agent.local_storage.fts_upgrade import next_upgrade_at
         index_due = next_upgrade_at(Path(home), marker, current)
         if index_due is not None:
@@ -2389,6 +2401,35 @@ class _OwnerWakeHints:
         with self._notice_lock:
             if not self._closed:
                 self._publish(owner, "maintenance", due)
+
+    # LLM: 续片间隔 = 本拍线程 CPU / 份额 − 本拍墙钟（与存储迁移片后节流同式），下限一个维护分片的协作时间、上限扫描间隔；
+    #   份额 0 时清空，续片回到扫描间隔节拍。只由维护线程在每拍结束后调用。
+    # 函数用途: 按维护线程上一拍的 CPU 与墙钟更新积压续片的排期间隔。
+    def note_maintenance_tick(self, cpu: float, wall: float) -> None:
+        if self._continuation_share <= 0:
+            self._continuation_pause = None
+            return
+        pause = max(self._continuation_floor, cpu / self._continuation_share - wall)
+        self._continuation_pause = min(pause, self.backstop)
+
+
+# LLM: 积压续片 = 部分维护、本拍有可观察推进（未判停滞），且至少一条通道本片未完成、因片预算用尽而停或处在追赶轮次。
+#   无推进、源变更重扫、繁忙或前台余量不足的部分维护仍交扫描间隔兜底，保持"已到期但未推进不自激唤醒"的规则。
+# 函数用途: 判断 owner 维护状态是否表示仍在推进的积压续片。
+def _backlog_continuation(marker: dict) -> bool:
+    if marker.get("maintenance_partial") is not True or marker.get("maintenance_partial_stalled") is True:
+        return False
+    storage = marker.get("storage_maintenance")
+    reports = storage.get("lane_reports") if isinstance(storage, dict) else None
+    if not isinstance(reports, dict):
+        return False
+    for report in reports.values():
+        if not isinstance(report, dict) or report.get("complete") is not False:
+            continue
+        rounds = report.get("catchup_rounds")
+        if report.get("deferred_reason") == "budget_exhausted" or (type(rounds) is int and rounds > 0):
+            return True
+    return False
 
 
 class _HintedStopWait:
@@ -2432,11 +2473,13 @@ def _run_hinted_controller(controller, stop_event, site):
             except Exception:
                 hints._hint_failures += 1
         before = hints._scheduler_changes
+        cpu_started, wall_started = _thread_time(), time.monotonic()
         result = controller.tick()
         try:
             if controller._hint_kind == "scheduler_due":
                 hints.refresh_scheduler(made_progress=hints._scheduler_changes > before)
             else:
+                hints.note_maintenance_tick(_thread_time() - cpu_started, time.monotonic() - wall_started)
                 not_before = None
                 if _startup_grace_active(controller):
                     not_before = time.time() + max(0, STARTUP_GRACE_WINDOW_SECONDS - (time.monotonic() - controller._startup_started_at))
