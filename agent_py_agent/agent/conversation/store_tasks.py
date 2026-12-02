@@ -665,6 +665,8 @@ def _assert_no_named_task_conflict(
 
 
 # LLM: 仅绑定 detached 命名任务且请求未给 anchor 时读取原消息；保持坏转录失败语义，不解析任务文案或写入会话。
+#   转录的所有写者都持原消息写锁整行追加；锁外读到的坏尾可能是并发写者正在追加的半行（#207），
+#   所以先在同一把写锁内重读一次，锁内仍报错才是真实坏账，照旧拒绝并带记录族、不变量与线程键。
 # 函数用途: 为新绑定形成独立请求值，延续原 context anchor 规则，防止调用方字典被修改。
 def _task_request_with_context_anchor(
     store: TaskStore, thread: ConversationThread, request: dict, *, work_kind: str, work_name: str,
@@ -682,8 +684,14 @@ def _task_request_with_context_anchor(
             limit=1,
         )
         if message_errors:
+            with locked_json_path(store.storage.message_path(thread.thread_id)):
+                messages, message_errors = store._recent_messages_report(thread.thread_id, limit=1)
+        if message_errors:
             raise DataCorruptionError(
-                "conversation transcript is unavailable for detached task binding"
+                "conversation transcript is unavailable for detached task binding",
+                record_family="conversation.messages",
+                invariant="complete_jsonl_rows_under_writer_lock",
+                record_key=f"thread:{thread.thread_id}",
             )
         request["context_anchor_message_id"] = messages[-1].message_id if messages else ""
     return request
