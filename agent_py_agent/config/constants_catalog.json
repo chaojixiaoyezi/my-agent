@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1986,
+  "count": 1990,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9212,6 +9212,14 @@
       "description": "单条投影源记录允许解析的最大字节数。"
     },
     {
+      "name": "_UTC_DAY_SECONDS",
+      "file": "agent_py_agent/agent/local_storage/owner_read_index.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": "遥测可合并聚合按 UTC 自然日分桶的秒数，属于派生聚合格式常量而非可调参数。"
+    },
+    {
       "name": "DERIVED_RECORD_TTL_SECONDS",
       "file": "agent_py_agent/agent/local_storage/records.py",
       "value": 2592000.0,
@@ -14594,6 +14602,14 @@
       "unit": "字节",
       "category": "其它",
       "description": "核验封存段时每次读取的块大小。"
+    },
+    {
+      "name": "_YIELD_CHECKS_BEFORE_FIRST_BATCH_COUNT",
+      "file": "agent_py_agent/agent/user_space/storage_migration.py",
+      "value": 2,
+      "unit": "个",
+      "category": "其它",
+      "description": "片内前两次让步询问一律不让步，未在片首暂停的片因此至少推进一批（运行域一个表批次，调度两行，审计/工具三行）。"
     },
     {
       "name": "_MAX_FACT_FILE_BYTES",
