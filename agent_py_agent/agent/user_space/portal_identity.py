@@ -337,6 +337,9 @@ class FeishuPortalProvider:
     def owns(self, root: Path, username: str) -> bool:
         return True
 
+    # LLM: 慢验密只复核 IM 密码、登录名与用户名修订；验密期间仍可能新增管理员绑定、停用 owner/账号或身份绑定换代。
+    #   验密成功后经同一权威读口（_feishu_credential，与 Web 发证复核同源）重读有效凭据：读口拒绝时按其码公开（密码已
+    #   验对），重读结果与验密前不是同一份时按合同返回 PASSWORD_CHANGED；成功主体只由复核确认过的快照构造。
     # 函数用途: 用原私聊锁库核验飞书解锁密码，不刷新私聊活跃时间。
     def verify(self, root: Path, username: str, password: str, *, portal_id: str,
                totp_code: str | None) -> PortalPrincipal:
@@ -350,9 +353,12 @@ class FeishuPortalProvider:
                 raise
             if not user_auth._unlock_feishu_user(root, uid, password, expected=credential.im_snapshot, verify_only=True):
                 raise HostAPIError("INVALID_CREDENTIALS", 401)
+            confirmed = user_auth._feishu_credential(root, uid, "", login_username=alias)
         except HostAPIError as error:
             raise self._error(root, uid, error) from None
-        return self._principal(root, alias, credential, create_key=True)
+        if confirmed != credential:
+            raise portal_error("PASSWORD_CHANGED")
+        return self._principal(root, alias, confirmed, create_key=True)
 
     # 函数用途: 不验密地按当前凭据、绑定与失败退避状态重建主体。
     def current(self, root: Path, username: str, *, create_key: bool) -> PortalPrincipal:

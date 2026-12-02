@@ -22,7 +22,8 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.session_lock.passwords import hash_password
-from agent_py_agent.agent.session_lock.service import UNLOCK_MAX_FAILURES_COUNT
+from agent_py_agent.agent.session_lock.service import UNLOCK_MAX_FAILURES_COUNT, UnlockService
+from agent_py_agent.agent.session_lock.store import SessionLockStore
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import portal_credentials, portal_identity, user_auth
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
@@ -497,3 +498,76 @@ def test_portal_auth_stays_fast_while_general_lane_is_saturated(portal, monkeypa
         for thread in threads:
             thread.join(15)
     assert [status for status, _ in results] == [200, 200]
+
+
+# 函数用途: 让飞书慢验密在核验期间先执行一次身份变更，再按原实现验密；返回已触发的 open_id 列表。
+def _race_feishu_password_check(monkeypatch, change):
+    real = user_auth._unlock_feishu_user
+    fired = []
+
+    # 函数用途: 第一次验密前执行变更，其余透传原实现。
+    def racing(root, uid, password, *, expected, verify_only=False):
+        if not fired:
+            fired.append(uid)
+            change()
+        return real(root, uid, password, expected=expected, verify_only=verify_only)
+
+    monkeypatch.setattr(user_auth, "_unlock_feishu_user", racing)
+    return fired
+
+
+# 函数用途: 读取飞书账号在共享私聊锁库失败退避账中的失败次数与剩余锁定秒数。
+def _feishu_failure_ledger(root, uid):
+    service = UnlockService(SessionLockStore.open_existing(root))
+    failures, _deadline = service.store.unlock_failure_state(uid, boot_id=service._boot_id, now=service._monotonic())
+    return failures, service.lockout_remaining(uid)
+
+
+# LLM: Q10：飞书慢验密期间账号被绑定为管理员、owner 被停用或身份绑定换代（改绑到另一 owner）时，门户不能用验密前
+#   读到的有效凭据出具可写主体：验密后经同一权威读口重读并比对，按合同既有码拒绝（403 绑定管理员 / 403 停用 /
+#   401 PASSWORD_CHANGED），不返回主体；密码已验对，这次拒绝不计入失败退避账；旧主体的复核同样失效。身份未变时照常成功。
+# 函数用途: 验证飞书门户核验在验密后按当前有效身份复核。
+@pytest.mark.parametrize("change, expected, reason", [
+    ("admin_binding", (403, "ADMIN_CHANNEL_BOUND_FORBIDDEN"), "ADMIN_CHANNEL_BOUND_FORBIDDEN"),
+    ("owner_disabled", (403, "ACCOUNT_DISABLED"), "ACCOUNT_DISABLED"),
+    ("rebound_owner", (401, "PASSWORD_CHANGED"), None),
+    ("unchanged", (200, None), "ACTIVE"),
+])
+def test_feishu_verify_rereads_identity_changed_during_password_check(portal, monkeypatch, change, expected, reason):
+    root = portal.root
+    home, _store = _feishu(root, "ou_gwen", "gwen")
+    feishu_user(root, "ou_merged")
+    status, body = portal.verify("gwen", PASSWORD)
+    assert status == 200, body
+    before = body["principal"]
+    assert before["can_write"] is True
+
+    # 函数用途: 在验密期间执行本用例的身份变更。
+    def mutate():
+        if change == "admin_binding":
+            bind_admin_channel_identity(root, "feishu", "ou_gwen")
+        elif change == "owner_disabled":
+            (home.home_dir / "owner_status.json").write_text(json.dumps({"status": "disabled"}), encoding="utf-8")
+        elif change == "rebound_owner":
+            row = {"schema_version": "provider-identity.v1", "provider": "feishu", "provider_subject_id": "ou_gwen",
+                   "owner_kind": "user", "owner_id": "ou_merged", "display_name": "同名", "status": "active"}
+            with (root / "identity/provider_identity/feishu.jsonl").open("a") as handle:
+                handle.write(json.dumps(row) + "\n")
+
+    fired = _race_feishu_password_check(monkeypatch, mutate)
+    status, body = portal.verify("gwen", PASSWORD)
+    assert fired == ["ou_gwen"]
+    assert _feishu_failure_ledger(root, "ou_gwen") == (0, 0.0)
+    if change == "unchanged":
+        assert status == 200 and body["principal"] == before
+    else:
+        assert (status, body["error_code"]) == expected, body
+        assert body["ok"] is False and "principal" not in body
+    status, body = portal.introspect(before)
+    assert status == 200
+    assert body["active"] is (change == "unchanged")
+    if reason is not None:
+        assert body["reason_code"] == reason
+    # 对照：真正的错误密码仍计入同一失败退避账（证明上面的读数不是空读）。
+    assert portal.verify("gwen", "Wrong-password-1")[1]["error_code"] == "INVALID_CREDENTIALS"
+    assert _feishu_failure_ledger(root, "ou_gwen")[0] == 1
