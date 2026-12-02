@@ -524,6 +524,8 @@ def _with_index_segments(request, receipt, days):
         receipt['freed_bytes'] = receipt.get('freed_bytes', 0) + report['freed_bytes']
     if report['errors']:
         receipt['errors'] = [*receipt.get('errors', []), *report['errors']][:16]
+    if report.get('deferred_reason'):
+        receipt.setdefault('deferred_reason', report['deferred_reason'])
     if report['pending']:
         receipt['complete'] = False
         receipt.setdefault('deferred_reason', 'tool_output_index_compaction')
@@ -541,7 +543,11 @@ def _with_offset_pages(request, receipt):
     )
     from .artifact.offset_pages import maintain_tool_output_offset_pages
 
-    if receipt.get('deferred_reason') == 'tool_output_index_compaction':
+    if receipt.get('deferred_reason') in {
+        'tool_output_index_compaction',
+        'MEMORY_RETENTION_PIN_SCAN_PENDING',
+        'segment_retirement_pending',
+    }:
         return
     budget = request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS)
     if budget.remaining_ms() <= 0:
