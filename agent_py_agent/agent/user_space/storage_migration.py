@@ -61,7 +61,8 @@ _QUIET: dict[str, dict] = {}
 # 最近读写过的一份清单（单项缓存，按文件身份校验）；安静片不重复解析整份清单。
 _MANIFEST_CACHE: dict[str, tuple] = {}
 # 本进程内各 owner/域最近一次追平（续点到达快照末尾）时的源签名与 UTC 月份；追平后的域只在尾部够一片字节预算、
-#   跨月或源被替换/截短时才再推进，免得每次唤醒都为几行新数据封一个小段并重写清单。
+#   跨月或源被替换/截短时才再推进，免得每次唤醒都为几行新数据封一个小段并重写清单。同一基准也随域记录落盘（caught_up），
+#   新进程（Gateway 重启、每条命令一个进程的 CLI）没有进程内基准时按落盘基准判断。
 _CAUGHT_UP: dict[tuple[str, str], tuple] = {}
 _STATE_LOCK = threading.Lock()
 # 域记录里需要落盘的字段；其余（预算、时间戳）只随实质变化一起写。
@@ -426,7 +427,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     previous = dict(manifest["domains"].get(domain) or {})
     preimage_pending = domain == "scheduler" and not manifest.get("store_snapshot")
     if (_covered(previous) and previous.get("last_error") is None and not preimage_pending
-            and not _catch_up_due(key, domain, signature, current, max_bytes)):
+            and not _catch_up_due(key, domain, signature, current, max_bytes, previous.get("caught_up"))):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不写清单，也无需让步。
         _note_quiet(key, manifest, _after(domain), {})
         return {"domain": domain, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": True}
@@ -512,6 +513,12 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     else:
         entry = merged
         changed = _domain_changed(previous, merged)
+        if _covered(merged):
+            # 追平基准随域记录落盘：只有推进过的片才会走到这里（追平后的域按到期才推进），不增加安静片的写入。
+            baseline = {"signature": [None if part is None else list(part) for part in settled_signature],
+                        "month": _utc_month(current)}
+            changed = changed or previous.get("caught_up") != baseline
+            entry = {**entry, "caught_up": baseline}
     resume = None
     if (error is None and first_in_process and previous.get("source_generation") == result["source_generation"]
             and int(previous.get("source_highwater") or 0) > 0 and (rows or previous.get("state") != "verified")):
@@ -595,9 +602,12 @@ def _next_domain(manifest: dict, pending_cursor: str | None = None) -> str:
 #   WAL、下次写入再建新 inode，前台连接空闲关闭的节拍会让它每轮来去一次，不能当作源被替换。
 #   本进程首次见到该域时推进一次以建立基准。以后若给这些热源加轮转/截短，必须先封存尾部再轮转。
 # 函数用途: 判断已追平的域是否到了再推进的时候。
-def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold_bytes: int) -> bool:
+def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold_bytes: int,
+                  durable: object = None) -> bool:
     with _STATE_LOCK:
         baseline = _CAUGHT_UP.get((key, domain))
+    if baseline is None:
+        baseline = _durable_baseline(durable)
     if baseline is None:
         return True
     caught_signature, month = baseline
@@ -612,6 +622,21 @@ def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold
     growth = sum(max(0, _stat_size(after) - _stat_size(before))
                  for before, after in zip(caught_signature, signature, strict=True))
     return growth >= threshold_bytes
+
+
+# 函数用途: 读出域记录里落盘的追平基准（源签名与 UTC 月份）；缺失或格式不对时返回 None（按到期处理）。
+def _durable_baseline(record: object) -> tuple | None:
+    if not isinstance(record, dict):
+        return None
+    signature, month = record.get("signature"), record.get("month")
+    if not isinstance(signature, list) or not isinstance(month, str):
+        return None
+    parts = []
+    for part in signature:
+        if part is not None and not isinstance(part, list):
+            return None
+        parts.append(None if part is None else tuple(part))
+    return tuple(parts), month
 
 
 # 函数用途: 判断源签名的一项是否是完整的 (设备, inode, 大小, 修改时间) 记录（缺失或不可读时不是）。

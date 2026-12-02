@@ -125,10 +125,12 @@ def _advance_cli_global_index_compaction(home: MyAgentHomePaths, *, now: float |
 
 
 # LLM: 运行库保留期在迁移开启（份额>0）而本 owner 还没有清单时一行也不瘦身、不删除，只等迁移推进者；没有 Gateway 的宿主
-#   没有迁移线程，所以 CLI 维护入口每次都在 owner 的 maintenance.json 锁之外为本 owner 推进一片，预算与 Gateway 同源，
-#   排在运行库保留通道之前。与 Gateway 线程共用 owner 级非阻塞推进锁（拿不到即跳过，不重复推进）；份额为 0 时不推进，
-#   保留期沿原 TTL。普通失败只隔离，不改变 owner 维护的到期判断与返回值；两类执行合同错误照原规矩上抛。
-# 函数用途: CLI 维护入口为本 owner 推进一片存储迁移。
+#   没有迁移线程，所以 CLI 维护入口每次都在 owner 的 maintenance.json 锁之外为本 owner 推进迁移，预算与 Gateway 同源，
+#   排在运行库保留通道之前。安静或零行的片只把轮转游标留在本进程里；每条命令一个进程时下一条命令又从清单游标那一域开始，
+#   所以本入口在没有封存进展时接着推进下一域，至多一轮（追平且未到期的域不调用域入口，代价只是几次 stat），有进展即停。
+#   与 Gateway 线程共用 owner 级非阻塞推进锁（拿不到即停，不重复推进）；份额为 0 时不推进，保留期沿原 TTL。
+#   普通失败只隔离，不改变 owner 维护的到期判断与返回值；两类执行合同错误照原规矩上抛。
+# 函数用途: CLI 维护入口为本 owner 推进存储迁移，至多一轮、有封存进展即停。
 def _advance_cli_storage_migration(home: MyAgentHomePaths, *, now: float | None, config: object) -> None:
     from . import storage_migration
 
@@ -136,9 +138,12 @@ def _advance_cli_storage_migration(home: MyAgentHomePaths, *, now: float | None,
     if budget is None:
         return
     try:
-        storage_migration.run_storage_migration_slice(
-            Path(home.owner_home_dir), max_rows=budget["max_rows"], max_bytes=budget["max_bytes"],
-            slice_seconds=budget["slice_seconds"], cpu_budget=budget["cpu_budget"], now=now)
+        for _ in storage_migration.DOMAIN_ORDER:
+            receipt = storage_migration.run_storage_migration_slice(
+                Path(home.owner_home_dir), max_rows=budget["max_rows"], max_bytes=budget["max_bytes"],
+                slice_seconds=budget["slice_seconds"], cpu_budget=budget["cpu_budget"], now=now)
+            if receipt.get("reason") == "busy" or receipt.get("rows") or receipt.get("segments"):
+                return
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except Exception:

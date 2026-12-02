@@ -792,3 +792,44 @@ def test_gateway_runner_serves_its_base_owner_before_discovered_owners(tmp_path,
     assert calls[:10] == [str(base)] * 5 + [str(other)] * 5 and results[:11] == [True] * 11
     # pass 2 starts again at the base owner; with nothing left anywhere the pass ends idle
     assert calls[10:] == [str(base)] * 4 + [str(other)] * 4 and results[11:] == [True] * 8 + [False]
+
+
+# LLM: Fable 每条命令一个进程：CLI 维护每次都在新解释器里跑一次。安静片的轮转游标与追平基准原先只在进程里，清单游标
+#   停在第一个安静的域上，运行库积压从此不再推进（保留期门又关上）；新进程也会把每个已追平的域当作到期推进一次。
+#   这里每次调用前清空全部进程内状态，等同于一个新解释器。
+# 函数用途: 验证每次都是新进程的 CLI 维护调用推进完整积压，追平后不再封段、不再写清单。
+def test_one_shot_cli_processes_archive_the_backlog_and_stay_quiet_once_caught_up(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space import owner_maintenance
+
+    home, conn = _runtime_owner(tmp_path, rows=300)
+    conn.close()
+    fields = AgentConfig.__dataclass_fields__
+    config = SimpleNamespace(**{key: fields[key].default for key in (
+        "storage_migration_cpu_budget_percent", "retention_scan_slice_entries", "retention_scan_slice_bytes",
+        "retention_scan_slice_ms")})
+    assert config.retention_scan_slice_entries < 300  # the runtime backlog needs several slices
+    agent = SimpleNamespace(home_paths=home, config=config)
+    owner_root = Path(home.owner_home_dir)
+    archive = owner_root / "data" / "runtime" / "archive"
+
+    def one_shot_command():
+        for state in (sm._STARTED, sm._SOURCE_SIGNATURES, sm._PAUSED, sm._QUIET, sm._MANIFEST_CACHE, sm._CAUGHT_UP):
+            state.clear()  # a new interpreter: no process-local cursor, checkpoint or caught-up baseline
+        owner_maintenance.maybe_run_cli_owner_maintenance(agent, now=_RUNTIME_NOW)
+
+    for _ in range(6):
+        one_shot_command()
+    manifest = sm.read_manifest(owner_root)
+    runtime = manifest["domains"]["runtime"]
+    assert runtime["state"] == "verified" and runtime["source_highwater"] == runtime["snapshot_end"]
+    assert sum(segment["rows"] for segment in runtime["sealed_segments"]) == 300
+    assert {entry["state"] for entry in manifest["domains"].values()} == {"verified"}
+    segments = sum(1 for _ in archive.rglob("*.jsonl"))
+    for _ in range(6):  # caught up: later commands neither seal a segment nor rewrite the manifest
+        one_shot_command()
+    assert sum(1 for _ in archive.rglob("*.jsonl")) == segments
+    assert sm.read_manifest(owner_root)["revision"] == manifest["revision"]
