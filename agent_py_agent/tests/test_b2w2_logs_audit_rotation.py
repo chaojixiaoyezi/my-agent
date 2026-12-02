@@ -264,3 +264,19 @@ def test_rotations_during_the_backlog_keep_every_row_in_hot_or_sealed_across_a_c
     missing, errors, domain = _oracle(owner, expected)
     assert (missing, errors) == (0, []) and domain['source_generation'] == generation
     assert not domain.get('last_error')
+
+
+def test_a_volume_rotated_before_the_first_migration_slice_is_sealed_by_the_audit_step(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 16 * 1024)
+    owner, config, audit = _owner(tmp_path)
+    legacy = _rows(2000, _OLD, pad=200)
+    _seed(audit, b''.join(legacy))
+    expected = dict(_key(json.loads(line)) for line in legacy)
+    # 升级后首写先于迁移首片：整份旧文件已改名为卷，热文件里只剩新行。
+    expected.update([_key(_log(config, number).to_dict()) for number in range(5)])
+    assert len(_receipts(audit)) == 1
+
+    _until_verified(owner)
+    # 6c673e7：本域首片从回执账尾开始，卷里的 2000 行既不在热文件也不在已封段。
+    missing, errors, _domain = _oracle(owner, expected)
+    assert (missing, errors) == (0, [])

@@ -216,7 +216,8 @@ def _anchor_head_matches(owner_root, source_parts, name, previous) -> bool:
 #   新热文件尚未出现时为 None，下一个出现的热文件即接续。只认 tail 的回执：卷存在且 dev/ino 相符即以卷实际字节接进逻辑流；
 #   写者已记回执、尚未改名（或改名前中断）时热文件仍是原 inode，停在该回执，热文件照常作为末段；前任已不在（显式清理删卷）
 #   时按回执字节记入逻辑流，开卷时作为已删除跳过。无保存状态时（升级后首片）以上代锚点为 tail 并核头部摘要；没有锚点
-#   （首片）时账里已有的回执属于迁移开始前的文件，从账尾开始；热文件缺失时也返回状态，使之后的回执都可接续。
+#   （本域首片、旧版 absent）时账里全部回执的卷都还没封过：从账首按序接进逻辑流，迁移开始前已轮转的卷也由本步骤按片补封；
+#   热文件缺失时也返回状态，使之后的回执都可接续。
 # 函数用途: 推进轮转回执，返回本代逻辑流状态 {'journal_offset','base','volumes','tail','skipped','stale_hot'}；不需要时返回 None。
 def _rotation_chain(owner_root, source_parts, rotations, state, previous, hot):
     saved = ((state or {}).get('domain_state') or {}).get('rotation')
@@ -236,9 +237,6 @@ def _rotation_chain(owner_root, source_parts, rotations, state, previous, hot):
         upgrade = anchor is not None
         rotation = {'journal_offset': 0, 'base': 0, 'volumes': [], 'tail': list(anchor) if upgrade else None,
                     'skipped': 0}
-        if not upgrade:
-            rotation['journal_offset'] = entries[-1][0] if entries else 0
-            entries = []
     known = {tuple(item[1:3]) for item in rotation['volumes']}
     for index, (position, entry) in enumerate(entries):
         if entry is not None:
