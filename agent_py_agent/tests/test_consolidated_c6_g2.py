@@ -2171,10 +2171,11 @@ def test_identity_keeps_original_status_and_parent_resolution_predicates(tmp_pat
 
 
 @pytest.mark.parametrize("reader", ["idle", "watch", "identity", "startup", "findings"])
-def test_single_partial_index_preserves_unknown_before_normal_convergence(tmp_path, reader):
+def test_single_partial_index_preserves_unknown_before_normal_convergence(tmp_path, monkeypatch, reader):
     manager = _selected_manager(tmp_path)
     host, thread = _host(tmp_path, manager)
     _run(manager, "live", thread=thread.thread_id)
+    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda *a, **k: None)
     with manager.persistence.run_index.connect() as db:
         db.execute("UPDATE meta SET value=0 WHERE key='complete'")
     if reader == "idle":
