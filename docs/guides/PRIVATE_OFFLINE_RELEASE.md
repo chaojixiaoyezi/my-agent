@@ -97,7 +97,7 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ## 离线版本回退与数据降级边界
 
-当线上需要从新版本（如含外置大结果 `tool_result_blob.v1` 的 Wave 2 发行）回退到旧版（如 `3db9d1300` 基线）时，必须先停止该安装的全部写端（Gateway、adapter、定时/后台任务及全部 TUI），并完整留存当前升级盘与对应程序目录（保留 `runtime.db`、`-wal`/`-shm`、回执引用及 `data/tool_operation_results/` 正文目录）作为恢复与对账依据。数据代际保护由 `runtime.db` 的 `schema_generation`（`2`）独立执行：即使跳过更新器直接启动旧程序包，旧运行时也会在读/写入口返回 `STORE_SCHEMA_NEWER` 拒绝误读。
+当线上需要从新版本（如含外置大结果 `tool_result_blob.v1` 的 Wave 2 发行）回退到旧版（如 `3db9d1300` 基线）时，必须先停止该安装的全部写端（Gateway、adapter、定时/后台任务及全部 TUI），并完整留存当前升级盘与对应程序目录（保留 `runtime.db`、`-wal`/`-shm`、回执引用及 `data/tool_operation_results/` 正文目录）作为恢复与对账依据。正式离线升级（`--update`）会在宣布切换前覆盖既有冷 owner：凡 `runtime.db` 存在 `tool_result_blob.v1` 外置引用的 owner（含从未写入新数据的冷 owner），均会按 R1 事务记录 `tool_result_blob_prior_schema_generation`、`tool_result_blob_generation_owner='tool_result_blob.v1'` 并将 `schema_generation` 置为 `2`；空库或仅含内联结果的 owner 保持原代际（`absent`/`0`/`1`）。数据代际保护由 `runtime.db` 的 `schema_generation`（`2`）独立执行：即使跳过更新器直接启动旧程序包，旧运行时也会在读/写入口返回 `STORE_SCHEMA_NEWER` 拒绝误读。若待回退副本来自早期未设代际门的快照，也必须通过下方离线转换工具检查；仅当转换工具返回 `"state": "ready"` 且 `"remaining": 0` 时，才可确认该 owner 不含外置引用或已完整还原。
 
 **严禁操作（红线）：**
 
@@ -110,21 +110,27 @@ export PATH="$HOME/.local/bin:$PATH"
 
 ### (a) 保留升级后写入的受控回退（离线副本转换）
 
-1. 在全部写端停止后，对需要回退的受影响 owner 制作独立的离线副本（保留原升级安装目录作为恢复点，禁止在共享或运行中的安装盘上直接转换）。
-2. 先对离线副本执行只读预览，确认待还原引用数及正文完整性（不改盘）：
+1. 在全部写端停止后，对需要回退的受影响 owner 制作独立的离线副本（保留原升级安装目录作为恢复点，禁止在共享或运行中的安装盘上直接转换；`--owner-home` 必须指向真实普通目录而非符号链接）。
+2. 无源码私有发行包已将转换 CLI 打入随包 `agent_py_agent` 字节码中。使用已安装运行时的随包解释器（例如 `<prefix>` 为 `/app/.my-agent` 时使用 `/app/.my-agent/current/runtime/bin/python3`），传入 `-I -B`（隔离环境且不向不可变版本目录写 `__pycache__`），先对离线副本执行只读预览，确认待还原引用数及正文完整性（不改盘；源码开发仓内 `python3 scripts/prepare_runtime_db_rollback.py ...` 调用同一入口）：
 
 ```bash
-python3 scripts/prepare_runtime_db_rollback.py --owner-home <离线副本owner目录>
+<prefix>/current/runtime/bin/python3 -I -B -m agent_py_agent.cli.prepare_runtime_db_rollback --owner-home <离线副本owner目录>
 ```
 
-3. 预览通过且确认无缺失/损坏 blob 后，执行页级受控转换（按 `tool_operation_result_blobs.operation_id` 主键分页、逐页提交；支持 `--max-pages` / `--page-size`，中断后直接重跑同一 `--apply` 命令即可从剩余引用续传）：
+3. 预览通过且确认无缺失/损坏 blob 后，执行页级受控转换（按 `tool_operation_result_blobs.operation_id` 主键分页、逐页提交；支持可选预算参数 `--page-size N`、`--max-pages N`、`--max-bytes N`）：
 
 ```bash
-python3 scripts/prepare_runtime_db_rollback.py --owner-home <离线副本owner目录> --apply
+<prefix>/current/runtime/bin/python3 -I -B -m agent_py_agent.cli.prepare_runtime_db_rollback --owner-home <离线副本owner目录> --apply
 ```
 
-4. **放行条件与双端复核**：仅当回执 `"state"` 为 `"ready"` 且 `"remaining"` 为 `0`（全部外置引用已在同事务内还原为原 `output`、`result_envelope`、`redacted_input`，全表流式扫描确认零残留 `externalized` 信封，且仅在持有独占离线锁且 `tool_result_blob_generation_owner == 'tool_result_blob.v1'` 时恢复原记录的 `schema_generation`）后，方可切回旧程序读取该副本；`partial` 或 `refused` 状态下严禁启动旧写者。切换后必须使用真实旧程序按受影响 owner 执行只读操作重放与历史读抽验（核验 `output`、`result_envelope`、`redacted_input` 完整一致且 `handler_executed` / handler 执行次数为 `0`），不能只凭 Gateway `/status` 返回 HTTP 200 判断回退成功。
-5. 若存在多个受影响 owner，须在切换前逐一完成上述转换与核验；原路径下如有随文件身份绑定的派生投影，需保持原安装路径/owner 绑定，或在切换后按路径 (b)/(c) 重建已确认的可丢弃派生索引。
+   如需分批控制单轮变更页数或字节数，可附带预算参数（例如 `--page-size 64 --max-pages 10 --max-bytes 16777216`），中断或达到预算后直接重跑同一 `--apply` 命令即可从剩余引用续传。
+
+4. **回执状态处置（`preview` / `partial` / `refused` / `ready`）**：命令以单行 JSON 输出回执（含 `state`、`owner`、`prior_generation`、`checked`、`converted`、`remaining`、`cursor`、`error_code`、`effect_outcome`、`next_action`）：
+   - `preview`（退出码 `0`）：只读预览完成，未改写数据库；若 `remaining > 0` 或仍处于代际 `2`，须继续执行 `--apply`。
+   - `partial`（退出码 `0`）：已按预算或页间中断提交部分页，`remaining > 0`，`runtime.db` 仍保持 `schema_generation=2` 代际门保护以阻止旧版误读。**严禁在 `partial` 状态下启动旧程序**；直接重跑 `--apply` 命令续传，直到全部外置引用清零。
+   - `refused`（退出码 `2`）：存在阻断条件（如 `ACTIVE_WRITER_PRESENT` 活跃写端/文件锁、`RECOVERY_PENDING` 未结恢复意图、`BLOB_REHYDRATE_FAILED` / `BLOB_REF_MISMATCH` / `ORPHAN_EXTERNALIZED_ENVELOPE` 正文缺失或损坏、`STORE_SCHEMA_NEWER` 未知高代际、`UNSAFE_PATH_SYMLINK` / `OWNER_HOME_INVALID` / `RUNTIME_DB_MISSING` 路径异常或 `INVALID_BUDGET` 参数错误）。**严禁切换旧程序**；须保留原升级盘，按 `error_code`、`effect_outcome` 与 `next_action` 排查修复（例如确认停尽写端、从留存升级盘补齐缺失文件或改走路径 (b)）后再重新预览并 `--apply`。
+   - `ready`（退出码 `0` 且 `remaining == 0`）：全部外置引用已在同事务内还原为原 `output`、`result_envelope`、`redacted_input`，全表流式扫描确认零残留 `externalized` 信封，且仅在持有独占离线锁并确认 `tool_result_blob_generation_owner == 'tool_result_blob.v1'` 时恢复原记录的 `schema_generation`（对本就无外置引用的低代际 owner 则直接确认就绪）。仅此状态允许交由旧程序读取。
+5. **放行条件与多 owner 逐一核验**：若存在多个受影响 owner（如 `data/owners/<provider>/<user_id>` 下的多个目录），须为每个 owner 制作离线副本并**逐一**执行上述预览与 `--apply` 流程。只要任意一个 owner 处于 `partial` 或 `refused`，整套安装**严禁**放行切换，必须将全部 `partial` owner 续传至 `ready` 并妥善处置每个 `refused` owner（或对个别不可恢复 owner 保留原升级盘并改按路径 (b) 切回升级前快照）。当且仅当**全部**待迁移 owner 均返回 `"state": "ready"` 且 `"remaining": 0` 后，方可切回旧程序读取对应副本。切换后必须使用真实旧程序按受影响 owner 逐个执行只读操作重放与历史读抽验（核验 `output`、`result_envelope`、`redacted_input`、`effect_source_ref` 四字段完整一致且 `handler_executed` / handler 执行次数为 `0`），不能只凭 Gateway `/status` 返回 HTTP 200 判断回退成功。原路径下如有随文件身份绑定的派生投影，需保持原安装路径/owner 绑定，或在切换后按路径 (b)/(c) 重建已确认的可丢弃派生索引。
 
 ### (b) 恢复升级前停写快照备份
 
