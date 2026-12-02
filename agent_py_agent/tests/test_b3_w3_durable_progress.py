@@ -257,3 +257,49 @@ def test_script_lease_late_probe_waits_for_original_group_and_known_descendants(
     assert not lease.exit_probe()
     disappearance['descendant'] = True
     assert lease.exit_probe()
+
+
+def test_windows_natural_exit_keeps_result_and_leader_slot_without_tree_claim(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.tooling import process_registry as registry_module
+
+    class WindowsOS:
+        name = 'nt'
+
+        def __getattr__(self, name):
+            return getattr(os, name)
+
+    lease = SimpleNamespace(state='active', exit_confirmed=False, exit_probe=None)
+    process = SimpleNamespace(pid=80, returncode=0, poll=lambda: 0)
+
+    @contextmanager
+    def slot(**options):
+        yield lease
+
+    @contextmanager
+    def prepare(self, script_id, inputs, timeout, sources, network, *, capture):
+        yield {'io_contract': {}}, {}, (['fixture-script'], tmp_path, {}, '{}', 1)
+
+    def spawn(*args, stdout, start_new_session, **kwargs):
+        assert not start_new_session
+        stdout.write(b'{"value": 7}')
+        stdout.flush()
+        return process
+
+    def expect_no_signal(*args, **kwargs):
+        pytest.fail('naturally ended Windows child was sent through tree terminator')
+
+    monkeypatch.setattr(script_runner, 'os', WindowsOS())
+    monkeypatch.setattr(registry_module, 'capture_owned_process_birth', lambda pid: 'original')
+    monkeypatch.setattr(script_runner.subprocess, 'Popen', spawn)
+    monkeypatch.setattr(script_runner.ScriptRunner, '_prepare', prepare)
+    monkeypatch.setattr(script_runner, '_cleanup_process', expect_no_signal)
+    monkeypatch.setattr(script_runner, 'global_subprocess_admission', lambda: SimpleNamespace(slot=slot))
+    result = script_runner.ScriptRunner(tmp_path).run_script('fixture-script', record_summary=False)
+    assert result.ok and result.output_data == {'value': 7}
+    assert lease.exit_confirmed and lease.exit_probe is None
+    assert result.to_dict()['process_cleanup_observation'] == {
+        'leader_exited': True, 'tree_reaped': False, 'tree_coverage': 'unverified',
+        'code': 'SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED',
+    }

@@ -2261,6 +2261,8 @@ class WorkflowEngine(_WorkflowRunLifecycle):
         record.escalation_result['script_execution'] = {
             'phase': phase, 'runner_effect_outcome': outcome, 'exit_code': result.exit_code,
             'business_effect_outcome': record.escalation_result['effect_outcome']}
+        if observation := getattr(result, 'process_cleanup_observation', None):
+            record.escalation_result['script_execution']['process_cleanup_observation'] = payload(observation)
         if not record_summary:
             record.escalation_result['debug_logs'] = [text for text in
                 (result.stdout_preview, result.stderr_preview) if text]

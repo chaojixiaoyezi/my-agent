@@ -1014,6 +1014,7 @@ def _cleanup_process(process, *, birth=None):
     if ('exception_type' not in facts and process.returncode is not None
             and _script_exit_probe(process, facts, group_gone=group_gone)):
         return {}
+    facts.setdefault('message', '原进程树仍缺少完整退出证据')
     return {**facts, 'error_code': 'SCRIPT_CLEANUP_ERROR', 'leader_exited': process.returncode is not None,
             'group_cleanup_verified': False, 'group_gone': group_gone,
             'effect_outcome': 'unknown', 'next_action': '核实原进程组退出和原操作效果后再决定是否继续'}
@@ -1129,11 +1130,12 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     capture['phase'] = 'started'
                     capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))['process_start_ms'] += (running - launching) * 1000
                     deadline, error = time.monotonic() + run_timeout, ''
-                    birth = ''
+                    birth, natural_exit = '', False
                     try:
                         birth = capture_owned_process_birth(process.pid)
-                        while (observe_owned_posix_root(process) is not True if os.name == 'posix'
-                               else process.poll() is None):
+                        while not (natural_exit := (
+                                observe_owned_posix_root(process) is True if os.name == 'posix'
+                                else process.poll() is not None)):
                             raise_if_cancelled()
                             if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
                                 error = 'SCRIPT_OUTPUT_LIMIT'
@@ -1144,7 +1146,14 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                             time.sleep(0.01)
                     finally:
                         capture['error_code'] = error
-                        cleanup = _cleanup_process(process, birth=birth)
+                        if os.name == 'nt' and natural_exit:
+                            # Windows 普通直执行的原名额只承载 Popen。本次没有发树终止命令或观察作业对象。
+                            capture['process_cleanup_observation'] = {
+                                'leader_exited': True, 'tree_reaped': False, 'tree_coverage': 'unverified',
+                                'code': 'SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED',
+                            }
+                        else:
+                            cleanup = _cleanup_process(process, birth=birth)
                         capture.update(cleanup_error=cleanup, exit_code=process.returncode)
                         capture['timings']['execution_ms'] += (time.monotonic() - running) * 1000
                 finally:
@@ -1995,6 +2004,7 @@ class ScriptRunner:
         result.delivery_receipts = tuple(delivery_receipts)
         # 效果回执与下方回收回执绑定同一次启动尝试。
         result.launch_id = launch_id
+        result.process_cleanup_observation = capture.get('process_cleanup_observation', {})
         if cred_lease is not None:
             from ..user_space.task_credential_material import build_credential_telemetry
 
@@ -2010,7 +2020,8 @@ class ScriptRunner:
                 effect_outcome='succeeded' if result.ok else str(result.effect_outcome or 'unknown'),
                 fd_closed=bool(capture.get('cred_fd_closed', True)),
                 scratch_cleaned=bool(capture.get('cred_scratch_cleaned', True)),
-                process_tree_reaped=bool(capture.get('started') and not cleanup and exit_code is not None),
+                process_tree_reaped=bool(capture.get('started') and not cleanup
+                                         and exit_code is not None and not result.process_cleanup_observation),
                 launch_id=launch_id,
             )
         if cancelled is not None:
