@@ -1,0 +1,155 @@
+"""B2 sched §C: lossless dated archive slices of data/scheduler/history.jsonl and the store.json preimage."""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import time
+from pathlib import Path
+
+from agent_py_agent.agent.scheduler.history_archive import (
+    advance_scheduler_archive_slice,
+    store_preimage_record,
+)
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
+
+_OCT, _NOV = 1_790_000_000.0, 1_793_000_000.0  # 2026-09/10 与 2026-11 的时间戳
+
+
+def _source(owner: Path) -> Path:
+    return owner / "data" / "scheduler" / "history.jsonl"
+
+
+def _write(owner: Path, rows, mode="a") -> None:
+    path = _source(owner)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with path.open(mode, encoding="utf-8") as handle:
+        for row in rows:
+            handle.write(row if isinstance(row, str) else json.dumps(row, ensure_ascii=False) + "\n")
+
+
+def _slice(owner: Path, state: dict, *, rows=1000, yields=lambda: False) -> dict:
+    return advance_scheduler_archive_slice(owner, state=state, max_rows=rows, max_bytes=1 << 30,
+                                           deadline=time.monotonic() + 60, should_yield=yields)
+
+
+def _commit(state: dict, result: dict) -> dict:
+    assert result["error"] is None
+    return {"source_generation": result["source_generation"], "snapshot_end": result["snapshot_end"],
+            "source_highwater": result["source_highwater"],
+            "sealed_segments": [*state.get("sealed_segments", []), *result["new_segments"]]}
+
+
+def _archived(owner: Path, segments) -> list:
+    payloads = []
+    for segment in segments:
+        data = (owner / segment["relative_path"]).read_bytes()
+        assert hashlib.sha256(data).hexdigest() == segment["sha256"] and len(data) == segment["bytes"]
+        assert segment["period"] in Path(segment["relative_path"]).parts
+        lines = [json.loads(line) for line in data.splitlines()]
+        assert len(lines) == segment["rows"]
+        payloads += [(line["source_offset"], line["payload"]) for line in lines]
+    return payloads
+
+
+def _records(owner: Path) -> list:
+    raw, offset, out = _source(owner).read_bytes(), 0, []
+    for line in raw.splitlines(keepends=True):
+        if line.strip():
+            try:
+                out.append((offset, json.loads(line)))
+            except ValueError:
+                out.append((offset, line.decode("utf-8").rstrip("\r\n")))
+        offset += len(line)
+    return out
+
+
+def test_resumable_slices_archive_losslessly_into_monthly_segments(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": f"srun_{i}", "status": "done", "ended_at": _OCT + i, "note": "é"} for i in range(5)])
+    _write(owner, ["\n", "not json\n"])
+    _write(owner, [{"run_id": f"srun_n{i}", "status": "failed", "ended_at": _NOV + i} for i in range(4)])
+    state, calls = {}, 0
+    while True:
+        result = _slice(owner, state, rows=3)
+        state, calls = _commit(state, result), calls + 1
+        if result["complete"]:
+            break
+        assert calls < 20 and result["rows"] == 3
+    assert calls >= 3 and state["source_highwater"] == _source(owner).stat().st_size
+    assert _archived(owner, state["sealed_segments"]) == _records(owner)
+    periods = {segment["period"] for segment in state["sealed_segments"]}
+    assert periods == {datetime_period(_OCT), datetime_period(_NOV)}
+    assert all(segment["relative_path"].startswith("data/scheduler/archive/") for segment in state["sealed_segments"])
+
+
+def datetime_period(value: float) -> str:
+    from datetime import UTC, datetime
+    return datetime.fromtimestamp(value, UTC).strftime("%Y-%m")
+
+
+def test_yield_stops_before_work_and_keeps_highwater(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": "srun_a", "ended_at": _OCT}])
+    result = _slice(owner, {}, yields=lambda: True)
+    assert result["yielded"] and not result["complete"] and result["new_segments"] == []
+    assert result["source_highwater"] == 0 and result["rows"] == 0
+
+
+def test_catch_up_after_append_keeps_generation_and_only_archives_new_lines(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": "srun_a", "ended_at": _OCT}])
+    state = _commit({}, _slice(owner, {}))
+    end = state["source_highwater"]
+    _write(owner, [{"run_id": "srun_b", "ended_at": _NOV}])
+    result = _slice(owner, state)
+    assert result["source_generation"] == state["source_generation"] and result["complete"]
+    assert result["snapshot_end"] > end and [s["first_offset"] for s in result["new_segments"]] == [end]
+    assert _archived(owner, [*state["sealed_segments"], *result["new_segments"]]) == _records(owner)
+
+
+def test_source_generation_changes_on_replacement_and_in_place_truncation(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": "srun_a", "ended_at": _OCT}, {"run_id": "srun_b", "ended_at": _OCT}])
+    state = _commit({}, _slice(owner, {}))
+    replacement = _source(owner).with_name("history.jsonl.new")
+    replacement.write_text("".join(json.dumps({"run_id": rid, "ended_at": _NOV}) + "\n" for rid in ("srun_z", "srun_y")),
+                           encoding="utf-8")
+    os.replace(replacement, _source(owner))
+    replaced = _slice(owner, state)
+    assert replaced["source_generation"] != state["source_generation"]
+    assert replaced["new_segments"][0]["first_offset"] == 0 and replaced["complete"]
+    state = _commit(state, replaced)
+    content = _source(owner).read_bytes()
+    with _source(owner).open("r+b") as handle:  # 同inode、首行不变、原地截短：高水位边界失效
+        handle.truncate(len(content) - 3)
+    truncated = _slice(owner, state)
+    assert truncated["source_generation"].startswith(state["source_generation"] + ":")
+    assert [segment["first_offset"] for segment in truncated["new_segments"]] == [0]
+    assert truncated["source_highwater"] == content.index(b"\n") + 1 and not truncated["complete"]
+
+
+def test_store_preimage_is_byte_exact_and_written_once(tmp_path):
+    owner = tmp_path / "owner"
+    root = owner / "data" / "scheduler"
+    repo = SchedulerRepository(root, owner_provider="feishu", owner_kind="user", owner_id="b2-pre",
+                               default_timezone="UTC")
+    job, _created = repo.create_job(SchedulerJobCreateRequest(
+        name="p", prompt="x", thread_id="thread-p", source_task_id="task-p",
+        schedule={"kind": "every", "every_seconds": 60, "anchor_at": 1000.0, "timezone": "UTC"},
+        skill_refs=[], source_request_id="req:p", now=900.0))
+    store = root / "store.json"
+    legacy_bytes = json.dumps(json.loads(store.read_bytes()), ensure_ascii=False, indent=1).encode()  # 旧版格式
+    store.write_bytes(legacy_bytes)
+    (root / "store.preimage.json").unlink(missing_ok=True)
+    upgraded = SchedulerRepository(root, owner_provider="feishu", owner_kind="user", owner_id="b2-pre",
+                                   default_timezone="UTC")
+    upgraded.update_job(str(job["job_id"]), patch={"name": "renamed"}, expected_version=job["version"], now=950.0)
+    assert store.read_bytes() != legacy_bytes
+    first = store_preimage_record(owner)
+    assert first["relative_path"] == "data/scheduler/store.preimage.json"
+    assert (owner / first["relative_path"]).read_bytes() == legacy_bytes
+    assert first["sha256"] == hashlib.sha256(legacy_bytes).hexdigest() and first["schema"]
+    current = upgraded.get_job(str(job["job_id"]))
+    upgraded.update_job(str(job["job_id"]), patch={"name": "again"}, expected_version=current["version"], now=960.0)
+    assert store_preimage_record(owner) == first

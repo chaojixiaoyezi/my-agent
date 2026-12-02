@@ -68,6 +68,7 @@ from .event_effects import (
 from .event_source_repository import SchedulerEventSourceOperations
 from .event_sources import sync_event_sources
 from .execution_policy import normalize_execution, normalize_execution_target, normalize_precheck
+from .history_archive import STORE_PREIMAGE_NAME, capture_store_preimage
 from .history_index import SchedulerHistoryIndex
 from .monitor_state import (
     adapt_definition_generations,
@@ -1806,6 +1807,12 @@ class _SchedulerStoreSupport:
             json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in history_rows
         )
         changes = [OwnerQuotaChange(self.store_path, len(store_blob.encode("utf-8")))]
+        # 本版本首次写 store.json 前留一份升级前字节原像(只写一次，计入配额)。
+        preimage = self.root / STORE_PREIMAGE_NAME
+        preimage_pending = (not getattr(self, "_store_preimage_ready", False) and not preimage.exists()
+                            and self.store_path.exists())
+        if preimage_pending:
+            changes.append(OwnerQuotaChange(preimage, self.store_path.stat().st_size))
         if history_blob:
             changes.append(
                 OwnerQuotaChange(
@@ -1828,6 +1835,9 @@ class _SchedulerStoreSupport:
             # 历史账本是宿主数据：私有追加（0600 文件、0700 目录），内容逐字节不变（pw2）。
             self._history_index.append(history_rows)
             self._history_source_seen = True
+        if preimage_pending:
+            capture_store_preimage(self.root)
+        self._store_preimage_ready = True
         write_json_file_atomic_unlocked(self.store_path, persisted)
         self._invalidate_store_payload()
         try:
