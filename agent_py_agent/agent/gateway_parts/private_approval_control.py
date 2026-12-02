@@ -16,6 +16,7 @@ from ..user_space.owner_resolver import (
 from . import control_operation_service as ops
 from .control_service import GatewayControlScope
 from .io import write_json_file_atomic
+from .permission_bridge import wake_approval_path
 
 _KIND = 'private_tool_approval'
 _ACTION_VERSION = 'gateway_private_tool_approval.v1'
@@ -69,6 +70,7 @@ def execute_private_approval(agent, paths, payload, body, *, channel, actor_id):
 
 
 def _submit_local(agent, paths, receipt):
+    input_path = None
     with ops.gateway_control_operation_transition(paths, receipt.operation_id):
         current = ops.read_gateway_control_operation(paths, receipt.operation_id, read_only=True)
         if current != receipt:
@@ -77,14 +79,16 @@ def _submit_local(agent, paths, receipt):
             current = replace(receipt, state='executing', updated_at=time.time())
             write_json_file_atomic(ops.gateway_control_operation_path(paths, receipt.operation_id), current.to_dict())
             try:
-                _submit_approval_input(agent, current)
+                input_path = _submit_approval_input(agent, current)
             except BaseException as error:
                 _settle_input_failure_locked(agent, paths, current, error)
                 raise
         updated = reconcile_private_approval_locked(paths, current, agent=agent)
         if updated != current:
             write_json_file_atomic(ops.gateway_control_operation_path(paths, receipt.operation_id), updated.to_dict())
-        return updated
+    if input_path is not None:
+        wake_approval_path(input_path)
+    return updated
 
 
 def _submit_approval_input(agent, receipt):
@@ -108,6 +112,7 @@ def _submit_approval_input(agent, receipt):
             raise ops.GatewayControlOperationConflict('private approval already has different input')
         if row.get('decision_input') is None:
             write_row(path, {**row, 'decision_input': expected}, blocking=False)
+    return path
 
 
 # LLM: 此schema只引用原完整receipt，不含批准/用户角色/运行参数；摘要由原v5规范实现验证。

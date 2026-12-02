@@ -353,8 +353,8 @@ def test_w9_canary_document_and_w11_packages_decoupled_and_rollback(w4_http, mon
         return orig_w9_write(call, collection, mutate, receipt_view=receipt_view)
 
     monkeypatch.setattr(v13_w9_canary_markers, "w9_write", fail_canary_commit)
-    reg_path = alice_home / "artifacts" / "business" / REGISTRY_RELATIVE_PATH
-    reg_before = reg_path.read_bytes()
+    with business_upload_registry.open_upload_registry(alice_home) as source:
+        reg_before = source.read(0, source.stamp[2])
     blobs_before = {p.name for p in (alice_home / "artifacts" / "business").glob("*.blob")}
     status_fail, _ = _http_business(
         server,
@@ -364,7 +364,8 @@ def test_w9_canary_document_and_w11_packages_decoupled_and_rollback(w4_http, mon
     )
     assert status_fail != 200
     assert {p.name for p in (alice_home / "artifacts" / "business").glob("*.blob")} == blobs_before
-    assert reg_path.read_bytes() == reg_before
+    with business_upload_registry.open_upload_registry(alice_home) as source:
+        assert source.read(0, source.stamp[2]) == reg_before
     assert any(size == 0 for _, size in spy["checks"])
 
     # W11 packages.uninstall 在配额开启下同样禁止与 .store.lock/外层配额锁嵌套重入。

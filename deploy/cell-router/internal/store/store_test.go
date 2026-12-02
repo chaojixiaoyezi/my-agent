@@ -1,9 +1,12 @@
 package store
 
 import (
+	"context"
 	"errors"
+	"fmt"
 	"path/filepath"
 	"reflect"
+	"strings"
 	"testing"
 )
 
@@ -92,7 +95,7 @@ func TestDurableLedgerLifecycle(t *testing.T) {
 			t.Fatal(e)
 		}
 	}
-	if e = s.PurgeBefore(10); e != nil {
+	if more, e := s.PurgeChunk(context.Background(), 10); e != nil || more {
 		t.Fatal(e)
 	}
 	if _, e = s.GetReceipt(r.AppID, r.EventID); e != ErrNotFound {
@@ -105,6 +108,79 @@ func TestDurableLedgerLifecycle(t *testing.T) {
 		if _, e = s.GetReceipt(r.AppID, state); e != nil {
 			t.Fatal("purged live or DLQ row", state, e)
 		}
+	}
+}
+
+func TestPurgeChunksUseAgeIndexesAndResumeAfterRestart(t *testing.T) {
+	ctx := context.Background()
+	path := filepath.Join(t.TempDir(), "receipts.sqlite")
+	s, err := Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { s.Close() })
+	for query, index := range map[string]string{purgeReceipts: "receipts_delivered_age", purgeCards: "cards_age"} {
+		rows, err := s.db.Query("EXPLAIN QUERY PLAN "+query, 10, purgeBatchSize)
+		if err != nil {
+			t.Fatal(err)
+		}
+		found := false
+		for rows.Next() {
+			var id, parent, unused int
+			var detail string
+			if err := rows.Scan(&id, &parent, &unused, &detail); err != nil {
+				rows.Close()
+				t.Fatal(err)
+			}
+			found = found || strings.Contains(detail, index)
+		}
+		rows.Close()
+		if !found {
+			t.Fatalf("query did not use %s", index)
+		}
+	}
+	row := Receipt{AppID: "app", RawBody: []byte("{}"), HeadersJSON: "{}", ReceivedAt: 1, State: "delivered"}
+	for i := 0; i < purgeBatchSize+1; i++ {
+		row.EventID = fmt.Sprint(i)
+		if _, err := s.InsertReceipt(row); err != nil {
+			t.Fatal(err)
+		}
+		if err := s.PutCard(row.AppID, row.EventID, Card{200, []byte("{}"), 1}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if more, err := s.PurgeChunk(ctx, 10); err != nil || !more {
+		t.Fatal(more, err)
+	}
+	if _, err := s.GetReceipt(row.AppID, row.EventID); err != nil {
+		t.Fatal(err)
+	}
+	if card, err := s.GetCard(row.AppID, row.EventID); err != nil || card == nil {
+		t.Fatal(card, err)
+	}
+	newReceipt := row
+	newReceipt.EventID, newReceipt.ReceivedAt, newReceipt.State = "new", 10, "pending"
+	if _, err := s.InsertReceipt(newReceipt); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Close(); err != nil {
+		t.Fatal(err)
+	}
+	s, err = Open(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if more, err := s.PurgeChunk(ctx, 10); err != nil || more {
+		t.Fatal(more, err)
+	}
+	if _, err := s.GetReceipt(row.AppID, row.EventID); !errors.Is(err, ErrNotFound) {
+		t.Fatal(err)
+	}
+	if card, err := s.GetCard(row.AppID, row.EventID); err != nil || card != nil {
+		t.Fatal(card, err)
+	}
+	if _, err := s.GetReceipt(newReceipt.AppID, newReceipt.EventID); err != nil {
+		t.Fatal(err)
 	}
 }
 

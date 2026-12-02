@@ -383,8 +383,13 @@ class V13Store:
         fingerprint = hashlib.sha256(_encode([identity, self.action, params_digest, expected_revision])).hexdigest()
         self._authorize()
         gate = owner_quota_enforcer_from_policy(self.owner_home)
+        journal_parts = ('data', 'business_v13', '.transaction.json')
+        journal_path = self.owner_home.joinpath(*journal_parts)
         with gate.admission() as admission:
-            with locked_private_directory(self.owner_home, relative_parts=('data', 'business_v13'), lock_name='.store.lock'):
+            if not journal_path.parent.is_dir():
+                # 首次打开锁会创建目录。先登记零字节前像，让有界快照未完成时也能正确定量结算。
+                admission.check([OwnerQuotaChange(journal_path, final_size=0)])
+            with locked_private_directory(self.owner_home, relative_parts=journal_parts[:-1], lock_name='.store.lock'):
                 self._authorize()
                 self._recover(admission)
                 states = {name: self._prepare(name, admission) for name in names}
@@ -462,7 +467,6 @@ class V13Store:
                             'collection': name, 'record_ids': changed[offset:offset + 100], 'outcome': 'committed',
                             'revision': state['revision'], 'created_at': at, 'updated_at': at}
                 pending = {'states': states, 'audit': audit}
-                journal_parts = ('data', 'business_v13', '.transaction.json')
                 materialized = self._materialized(pending)
                 payloads = [*materialized, (journal_parts, _encode(pending))]
                 admission.check([OwnerQuotaChange(self.owner_home.joinpath(*path), final_size=len(raw))

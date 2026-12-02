@@ -4,12 +4,13 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import random
 import threading
 import time
 from collections.abc import Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass
-from typing import Any
+from typing import TYPE_CHECKING, Any
 from uuid import uuid4
 
 from agent_py_agent.agent.llm_scale.admission import (
@@ -20,6 +21,9 @@ from agent_py_agent.agent.llm_scale.admission import (
     validate_usage,
 )
 from agent_py_agent.agent.llm_scale.concurrency import ConcurrencyTimeout
+
+if TYPE_CHECKING:
+    from agent_py_agent.agent.queue_worker import DeliveryContext
 
 RedisClient = Any  # redis-py 的 eval 是动态 Lua 参数面；调用点仍逐项显式传参，不暴露服务 varargs 接口。
 logger = logging.getLogger(__name__)
@@ -202,10 +206,13 @@ _ACQUIRE_SCRIPT = """
 local now = redis.call('TIME')
 local now_ms = (tonumber(now[1]) * 1000) + math.floor(tonumber(now[2]) / 1000)
 redis.call('ZREMRANGEBYSCORE', KEYS[1], '-inf', now_ms)
-if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then return 0 end
+if redis.call('ZCARD', KEYS[1]) >= tonumber(ARGV[1]) then
+    local oldest = redis.call('ZRANGE', KEYS[1], 0, 0, 'WITHSCORES')
+    return {0, tonumber(oldest[2]) - now_ms}
+end
 redis.call('ZADD', KEYS[1], now_ms + tonumber(ARGV[2]), ARGV[3])
 redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[2]) * 2)
-return 1
+return {1, 0}
 """
 
 _RENEW_SCRIPT = """
@@ -223,7 +230,15 @@ if #renewed > 0 then redis.call('PEXPIRE', KEYS[1], tonumber(ARGV[1]) * 2) end
 return renewed
 """
 
-_RELEASE_SCRIPT = "return redis.call('ZREM', KEYS[1], ARGV[1])"
+_RELEASE_SCRIPT = """
+local removed = redis.call('ZREM', KEYS[1], ARGV[1])
+if removed == 1 then
+    redis.call('LPUSH', KEYS[2], 'available')
+    redis.call('LTRIM', KEYS[2], 0, tonumber(ARGV[2]) - 1)
+    redis.call('PEXPIRE', KEYS[2], tonumber(ARGV[3]))
+end
+return removed
+"""
 
 
 def _tenant_key(prefix: str, tenant: str) -> str:
@@ -380,42 +395,59 @@ class RedisConcurrencyLimiter:
         max_in_flight: int,
         *,
         lease_seconds: float = 900,
-        poll_seconds: float = 0.05,
     ) -> None:
         if max_in_flight < 1:
             raise ValueError("max_in_flight 必须 ≥ 1")
         self._client = client
         self._max = int(max_in_flight)
         self._lease_ms = max(3000, int(lease_seconds * 1000))
-        self._poll = max(0.01, float(poll_seconds))
         self._key = "my-agent:llm-concurrency"
         self._lock = threading.Lock()
         self._active: dict[str, RedisSlotLease] = {}
+        self._waiters: dict[threading.Event, None] = {}
+        self._listener: threading.Thread | None = None
         self._renewer: threading.Thread | None = None
         self._idle = threading.Event()
 
     @contextmanager
-    def slot(self, timeout: float | None = None) -> Iterator[RedisSlotLease]:
+    def slot(self, timeout: float | None = None, *, delivery: DeliveryContext | None = None) -> Iterator[RedisSlotLease]:
         token = uuid4().hex
         deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
         while True:
+            if delivery is not None:
+                delivery.require_active()
             started = time.monotonic()
             with _redis_io("slot_acquire"):
-                if self._acquire(token):
-                    break
-            if deadline is not None and started >= deadline:
+                acquired, expiry_delay = self._acquire(token)
+            if acquired:
+                break
+            now = time.monotonic()
+            if deadline is not None and now >= deadline:
                 raise ConcurrencyTimeout(f"等不到 Redis 全局并发槽(上限 {self._max})")
-            remaining = self._poll if deadline is None else max(0, deadline - time.monotonic())
-            time.sleep(min(self._poll, remaining))
+            # 提示可能被已撤销等待者取走，低频补查仍以原原子脚本争取可用槽。
+            recheck = min(started + expiry_delay + random.uniform(0.01, 0.25), now + random.uniform(4.0, 6.0))
+            if deadline is not None:
+                recheck = min(recheck, deadline)
+            if delivery is not None:
+                recheck = min(recheck, delivery.safe_until_monotonic)
+            self._wait_for_release(max(0.0, recheck - now), delivery)
+            if delivery is not None:
+                delivery.require_active()
+            if deadline is not None and time.monotonic() >= deadline:
+                raise ConcurrencyTimeout(f"等不到 Redis 全局并发槽(上限 {self._max})")
         lease = RedisSlotLease(token, started + self._safe_lease_seconds)
         try:
             lease.require_active()
+            if delivery is not None:
+                delivery.require_active()
             with self._lock:
                 self._idle.clear()
                 self._active[token] = lease
                 if self._renewer is None:
                     self._renewer = threading.Thread(target=self._renew_loop, daemon=True)
                     self._renewer.start()
+            if deadline is not None and timeout > 0 and time.monotonic() >= deadline:
+                raise ConcurrencyTimeout(f"等不到 Redis 全局并发槽(上限 {self._max})")
             yield lease
         finally:
             lease.invalidate()
@@ -424,7 +456,7 @@ class RedisConcurrencyLimiter:
                 if not self._active:
                     self._idle.set()
             try:
-                self._client.eval(_RELEASE_SCRIPT, 1, self._key, token)
+                self._client.eval(_RELEASE_SCRIPT, 2, self._key, self._wake_key, token, self._max, self._lease_ms)
             except Exception as exc:
                 logger.warning("LLM_SLOT_RELEASE_UNCONFIRMED: %s，许可已在本地失效，Redis 到期回收", type(exc).__name__)
 
@@ -433,10 +465,49 @@ class RedisConcurrencyLimiter:
         # 从发起 Redis 调用前计时，扣掉服务端毫秒取整误差。
         return (self._lease_ms - 1) / 1000
 
-    def _acquire(self, token: str) -> bool:
-        return bool(
-            int(self._client.eval(_ACQUIRE_SCRIPT, 1, self._key, self._max, self._lease_ms, token))
-        )
+    @property
+    def _wake_key(self) -> str:
+        return self._key + ":wake"
+
+    def _acquire(self, token: str) -> tuple[bool, float]:
+        acquired, expiry_ms = self._client.eval(_ACQUIRE_SCRIPT, 1, self._key, self._max, self._lease_ms, token)
+        return bool(int(acquired)), int(expiry_ms) / 1000
+
+    def _wait_for_release(self, timeout: float, delivery: DeliveryContext | None) -> None:
+        wake = threading.Event()
+        with delivery.wake_on_revocation(wake) if delivery is not None else nullcontext():
+            with self._lock:
+                self._waiters[wake] = None
+                if self._listener is None:
+                    self._listener = threading.Thread(target=self._listen_for_releases, daemon=True)
+                    self._listener.start()
+            try:
+                wake.wait(timeout)
+            finally:
+                with self._lock:
+                    self._waiters.pop(wake, None)
+
+    def _listen_for_releases(self) -> None:
+        """每个 Redis 客户端共用一个阻塞读取，每个释放提示只唤醒一个尝试。"""
+        while True:
+            with self._lock:
+                if not self._waiters:
+                    self._listener = None
+                    return
+            try:
+                notification = self._client.blpop(self._wake_key, timeout=1)
+            except Exception as exc:
+                # 提示丢失时各调用仍按真实租约到期或自身截止复核。
+                logger.warning("LLM_SLOT_WAKE_UNAVAILABLE (%s): 待领调用按原租约及截止复核", type(exc).__name__)
+                time.sleep(random.uniform(1.0, 1.25))
+                continue
+            if notification is not None:
+                with self._lock:
+                    wake = next(iter(self._waiters), None)
+                    if wake is not None:
+                        del self._waiters[wake]
+                if wake is not None:
+                    wake.set()
 
     def _renew_loop(self) -> None:
         interval = self._lease_ms / 3000
@@ -493,6 +564,11 @@ class RedisLLMAdmission(LLMAdmission):
         self._client = client
         self._config = config
         self._window_ms = max(1000, int(config.window_seconds * 1000))
+
+    @contextmanager
+    def slot(self, timeout: float | None = None, *, delivery: DeliveryContext | None = None) -> Iterator[RedisSlotLease]:
+        with self._conc.slot(timeout=timeout, delivery=delivery) as lease:
+            yield lease
 
     @staticmethod
     def _keys(key: ReservationKey) -> tuple[str, str, str]:

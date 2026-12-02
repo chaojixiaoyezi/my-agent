@@ -1,5 +1,6 @@
 """正式业务正文页复用原上传/采纳/内容resolver，归档read_artifact保持分离。"""
 import json
+import shutil
 from dataclasses import replace
 from io import BytesIO
 from types import SimpleNamespace
@@ -251,7 +252,11 @@ def test_large_old_upload_registry_first_read_then_short_cursor_uses_exact_row(m
 
     m = material
     path = m.root / 'artifacts' / 'business' / REGISTRY_RELATIVE_PATH
-    original = json.loads(path.read_text().strip().splitlines()[0])
+    with registry.open_upload_registry(m.root) as source:
+        original = json.loads(source.read(0, source.stamp[2]))
+    # 复建旧版安装布局，保留同一已接受版本和原正文。
+    m.root.joinpath(*registry._HEAD).unlink()
+    shutil.rmtree(m.root.joinpath(*registry._SEGMENTS))
     rows = [original]
     for index in range(2200):
         rows.append({**original, 'artifact_id': 'artifact-' + f'{index:040x}',
@@ -271,11 +276,11 @@ def test_large_old_upload_registry_first_read_then_short_cursor_uses_exact_row(m
 
 
 def test_changed_registry_rejects_old_page_but_fresh_same_version_recovers(material):
-    from agent_py_agent.agent.artifacts.registry import REGISTRY_RELATIVE_PATH
+    from agent_py_agent.agent.gateway_parts import business_upload_registry as registry
 
     m = material
     first = m.tool.read_page({**m.params, 'max_bytes': 4})
-    path = m.root / 'artifacts' / 'business' / REGISTRY_RELATIVE_PATH
+    path = m.root.joinpath(*registry._HEAD)
     # 相同合法登记原子换代；旧cursor不能把旧source证明当新权限。
     replacement = path.with_name('replacement.jsonl')
     replacement.write_bytes(path.read_bytes())

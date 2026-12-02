@@ -1,4 +1,5 @@
 """无人值守审批：部署默认、精确停止、绝对期限和假模型重复调用的原执行链。"""
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -83,7 +84,8 @@ def test_agent_deadline_wins_over_continuous_consumer_lease(background, monkeypa
     now = [deadline - 1]
     monkeypatch.setattr(bridge.time, 'time', lambda: now[0])
     monkeypatch.setattr(bridge, '_consumer_seen_at', lambda *_args: now[0])
-    monkeypatch.setattr(bridge.time, 'sleep', lambda _interval: now.__setitem__(0, deadline))
+    monkeypatch.setattr(permission_bridge, 'approval_wait_wake', lambda *_args, **_kwargs:
+        nullcontext(SimpleNamespace(clear=lambda: None, wait=lambda _interval: now.__setitem__(0, deadline))))
     decision = bridge.wait_for_agent_tool_approval(handle)
     assert decision.reason_code == 'APPROVAL_TIMEOUT' and decision.decision == 'denied'
     assert not handle.path.exists()
@@ -110,7 +112,8 @@ def test_stream_timeout_is_absolute_and_late_decision_is_rejected(background, tm
     request = replace(background.request, expires_at=background.request.requested_at + 10)
     now = [request.expires_at - 1]
     monkeypatch.setattr(permission_bridge.time, 'time', lambda: now[0])
-    monkeypatch.setattr(permission_bridge.time, 'sleep', lambda _seconds: now.__setitem__(0, request.expires_at))
+    monkeypatch.setattr(permission_bridge, 'approval_wait_wake', lambda *_args, **_kwargs:
+        nullcontext(SimpleNamespace(clear=lambda: None, wait=lambda _seconds: now.__setitem__(0, request.expires_at))))
     decision = permission_bridge.wait_for_gateway_permission_decision(tmp_path/'chunks', request)
     assert decision.reason_code == 'APPROVAL_TIMEOUT'
     with pytest.raises(ValueError, match='expired'):

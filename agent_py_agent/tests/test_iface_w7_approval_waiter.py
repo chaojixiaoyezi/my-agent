@@ -7,6 +7,7 @@ import inspect
 import json
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 
@@ -135,9 +136,10 @@ def test_default_forwards_original_path_token_and_wait_options(tmp_path, monkeyp
 
     # LLM: 保存原入口，既捕获参数也实际消费邮箱，避免包装器自递归。
     # 函数用途: 包装原等待器以观测精确参数。
-    def capture(path, req, *, cancellation_token=None, options=None):
-        captured.append((path, req, cancellation_token, options))
-        return original(path, req, cancellation_token=cancellation_token, options=options)
+    def capture(path, req, *, cancellation_token=None, options=None, consumer_closed=None):
+        captured.append((path, req, cancellation_token, options, consumer_closed))
+        return original(path, req, cancellation_token=cancellation_token, options=options,
+                        consumer_closed=consumer_closed)
 
     # LLM: 使用规范写入器而非 mock 决定文件，保留绑定校验。
     # 函数用途: 在发布请求时写入拒绝决定。
@@ -151,9 +153,10 @@ def test_default_forwards_original_path_token_and_wait_options(tmp_path, monkeyp
         request.to_dict(), options=StreamApprovalRequestOptions(True, provider, token))
     assert result["decision"] == "denied"
     assert len(captured) == 1
-    path, normalized, actual_token, options = captured[0]
+    path, normalized, actual_token, options, consumer_closed = captured[0]
     assert path is chunk and normalized == request and actual_token is token
     assert options == ToolApprovalWaitOptions(mode_decision_provider=provider)
+    assert callable(consumer_closed) and not consumer_closed()
 
 
 # LLM: 自定义路径不得回退文件等待；反馈、身份、选项及事件均须逐项相同。
@@ -393,7 +396,8 @@ def test_waiter_adapters_preserve_cancellation_and_absolute_deadline_during_wait
         return permission_bridge.wait_for_gateway_permission_decision(
             transport, req, cancellation_token=token, options=options)
 
-    monkeypatch.setattr(permission_bridge.time, "sleep", advance)
+    monkeypatch.setattr(permission_bridge, "approval_wait_wake", lambda *_args, **_kwargs:
+        nullcontext(SimpleNamespace(clear=lambda: None, wait=advance)))
     stream = StreamApproval(chunk, events.append, lambda: None, decision_waiter=waiter if custom else None)
     result = stream.request(request.to_dict(), options=StreamApprovalRequestOptions(True, cancellation_token=token))
     assert result["decision"] == ("cancelled" if outcome == "cancelled" else "denied")
@@ -561,7 +565,7 @@ def test_custom_waiter_late_approval_after_deadline_is_denied(tmp_path, monkeypa
     request, events, grants = _request(requested_at=100, expires_at=101), [], []
     request = replace(request, binding={**request.binding, "grant_key": "probe:mode=write"})
     now = [100]
-    monkeypatch.setattr(stream_approval.time, "time", lambda: now[0])
+    monkeypatch.setattr(permission_bridge.time, "time", lambda: now[0])
 
     def waiter(req, options, *, cancellation_token=None):
         now[0] = req.expires_at + 1

@@ -14,6 +14,7 @@ from agent_py_agent.agent.artifacts import registry
 from agent_py_agent.agent.common import nofollow_fs
 from agent_py_agent.agent.common.directory_lock import locked_private_directory
 from agent_py_agent.agent.gateway_parts import business_artifacts_http as media
+from agent_py_agent.agent.gateway_parts import business_upload_registry as uploads
 from agent_py_agent.agent.user_space.owner_policy_seed_payloads import default_quota_payload
 from agent_py_agent.tests.test_mega_business_api_actions import native_http as native_http
 from agent_py_agent.tests.test_mega_business_api_actions import native_request
@@ -56,8 +57,12 @@ def _seed(http):
     status, first = _upload(http, space_id, 'r2-seed-upload-key', data)
     assert status == 201, first
     assert first['size_bytes'] == len(data)
-    root = services.owner_home / 'artifacts/business'
-    return space_id, services, registry.registry_path(root), first, data
+    return space_id, services, services.owner_home.joinpath(*uploads._HEAD), first, data
+
+
+def _ledger_bytes(services):
+    with uploads.open_upload_registry(services.owner_home) as source:
+        return source.read(0, source.stamp[2])
 
 
 def test_short_write_then_one_enospc_preserves_registry_and_recovers(native_http, monkeypatch):
@@ -71,7 +76,7 @@ def test_short_write_then_one_enospc_preserves_registry_and_recovers(native_http
     def observe_registry_open(parent_fd, name, flags, mode):
         descriptor = real_open(parent_fd, name, flags, mode)
         # 旧版命中追加叶；修复版必须命中真实原子候选，而不是 mock 掉登记调用。
-        if flags & os.O_WRONLY and (name == 'registry.jsonl' or name.startswith('.registry.jsonl.tmp-')):
+        if flags & os.O_WRONLY and any(token in name for token in ('registry.jsonl', '.jsonl.tmp-')):
             target.update(fd=descriptor, name=name)
         return descriptor
 
@@ -93,8 +98,8 @@ def test_short_write_then_one_enospc_preserves_registry_and_recovers(native_http
     assert failed['effect_outcome'] == 'unknown'
     assert writes == [23, 'ENOSPC']
     assert ledger.read_bytes() == before
-    assert target['name'].startswith('.registry.jsonl.tmp-')
-    assert not list(ledger.parent.glob('.registry.jsonl.tmp-*'))
+    assert '.jsonl.tmp-' in target['name']
+    assert not list(ledger.parent.rglob('*.tmp-*'))
     remaining, = set(ledger.parents[2].glob('*.blob')) - blobs_before
     assert remaining.read_bytes() == b'unconfirmed blob'
 
@@ -111,15 +116,15 @@ def test_short_write_then_one_enospc_preserves_registry_and_recovers(native_http
     assert status == 201, later
     assert _download(native_http, later)[::2] == (200, b'independent')
     assert _download(native_http, first)[::2] == (200, first_data)
-    rows = [json.loads(line) for line in ledger.read_bytes().splitlines()]
+    rows = [json.loads(line) for line in _ledger_bytes(services).splitlines()]
     assert len(rows) == 2
     assert {row['artifact_id'] for row in rows} == {first['artifact_id'], later['artifact_id']}
     assert services.owner_home == remaining.parent.parent.parent
 
 
 def test_post_rename_fsync_failure_keeps_complete_row_and_replay_identity(native_http, monkeypatch):
-    space_id, _, ledger, first, first_data = _seed(native_http)
-    before = ledger.read_bytes()
+    space_id, services, ledger, first, first_data = _seed(native_http)
+    before = _ledger_bytes(services)
     parent = ledger.parent.stat()
     real_fsync = os.fsync
     published = []
@@ -128,7 +133,7 @@ def test_post_rename_fsync_failure_keeps_complete_row_and_replay_identity(native
         info = os.fstat(descriptor)
         if not published and (info.st_dev, info.st_ino) == (parent.st_dev, parent.st_ino):
             # 只在 rename 之后的父目录刷盘失败；与 ENOSPC 是互相独立的测试。
-            published.append(ledger.read_bytes())
+            published.append(_ledger_bytes(services))
             raise OSError(errno.EIO, 'injected post-rename directory fsync')
         return real_fsync(descriptor)
 
@@ -138,7 +143,7 @@ def test_post_rename_fsync_failure_keeps_complete_row_and_replay_identity(native
     assert status == 503 and failed['error']['code'] == 'OUTCOME_UNKNOWN'
     assert failed['effect_outcome'] == 'unknown'
     assert len(published) == 1
-    after = ledger.read_bytes()
+    after = _ledger_bytes(services)
     assert after == published[0] and after.startswith(before) and after.endswith(b'\n')
     rows = [json.loads(line) for line in after.splitlines()]
     assert len(rows) == 2
@@ -150,15 +155,15 @@ def test_post_rename_fsync_failure_keeps_complete_row_and_replay_identity(native
     assert status == 201, replay
     assert replay == media._view(registry._record_from_payload(committed))
     assert replay['name'] == 'original.txt'
-    assert ledger.read_bytes() == after
+    assert _ledger_bytes(services) == after
     assert _upload(native_http, space_id, 'r2-post-rename-key', b'changed')[0] == 409
-    assert ledger.read_bytes() == after
+    assert _ledger_bytes(services) == after
     assert _download(native_http, first)[::2] == (200, first_data)
     assert _download(native_http, replay)[::2] == (200, b'published but unacknowledged')
 
 
 def test_concurrent_uploads_keep_every_registry_row_under_existing_lock(native_http):
-    space_id, _, ledger, first, _ = _seed(native_http)
+    space_id, services, _, first, _ = _seed(native_http)
     workers = 6
     start = Barrier(workers)
 
@@ -171,7 +176,7 @@ def test_concurrent_uploads_keep_every_registry_row_under_existing_lock(native_h
 
     with ThreadPoolExecutor(max_workers=workers) as pool:
         results = list(pool.map(upload_one, range(workers)))
-    rows = [json.loads(line) for line in ledger.read_bytes().splitlines()]
+    rows = [json.loads(line) for line in _ledger_bytes(services).splitlines()]
     ids = [first['artifact_id'], *(artifact['artifact_id'] for artifact, _ in results)]
     assert len(rows) == len(ids) == len(set(ids))
     assert {row['artifact_id'] for row in rows} == set(ids)
@@ -238,7 +243,8 @@ def test_atomic_observed_publication_preserves_exact_old_bytes_and_row_encoding(
 
 
 def test_business_media_still_rejects_arbitrary_malformed_registry_rows(native_http):
-    space_id, _, ledger, first, _ = _seed(native_http)
+    space_id, services, _, first, _ = _seed(native_http)
+    ledger = services.owner_home.joinpath(*uploads._segment_parts(0))
     malformed = ledger.read_bytes() + b'{unverified-tail'
     ledger.write_bytes(malformed)
     assert _download(native_http, first)[0] == 503

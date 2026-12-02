@@ -144,68 +144,11 @@ def _precheck_w9_receipt(call, collection):
 def _rollback_document(call, artifact):
     from pathlib import Path
 
-    from ..artifacts.registry import REGISTRY_RELATIVE_PATH
-    from ..common.directory_lock import locked_private_directory
-    from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
-    from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
+    from ..gateway_parts.business_artifacts_http import retract_uncommitted_upload
 
-    if not isinstance(artifact, dict):
-        return
-    artifact_id = artifact.get("artifact_id")
-    expected_sha256 = artifact.get("content_sha256")
-    if not artifact_id or not expected_sha256:
-        return
-    home = Path(call.owner_home)
-    blob_parts = ("artifacts", "business", artifact_id + ".blob")
-    blob_path = home.joinpath(*blob_parts)
-    reg_parts = ("artifacts", "business", *REGISTRY_RELATIVE_PATH.parts)
-    reg_path = home.joinpath(*reg_parts)
-    with owner_quota_enforcer_from_policy(home).admission() as admission:
-        with locked_private_directory(home, relative_parts=("artifacts", "business"),
-                                      lock_name=".business-artifacts.lock"):
-            try:
-                raw_blob = read_bytes_beneath(home, blob_parts)
-            except FileNotFoundError:
-                raw_blob = None
-            remove_blob = raw_blob is not None and hashlib.sha256(raw_blob).hexdigest() == expected_sha256
-            try:
-                reg_raw = read_bytes_beneath(home, reg_parts)
-            except FileNotFoundError:
-                reg_raw = None
-            removed_reg = False
-            new_bytes = b""
-            if reg_raw is not None:
-                kept = []
-                for line in reg_raw.decode("utf-8", errors="replace").splitlines():
-                    if not line.strip():
-                        continue
-                    try:
-                        entry = json.loads(line)
-                    except ValueError:
-                        kept.append(line)
-                        continue
-                    if (isinstance(entry, dict) and entry.get("artifact_id") == artifact_id
-                            and entry.get("sha256") == expected_sha256):
-                        removed_reg = True
-                        continue
-                    kept.append(line)
-                if removed_reg and kept:
-                    new_bytes = ("\n".join(kept) + "\n").encode("utf-8")
-            changes = []
-            if remove_blob:
-                changes.append(OwnerQuotaChange(blob_path, 0))
-            if removed_reg:
-                changes.append(OwnerQuotaChange(reg_path, len(new_bytes)))
-            if changes:
-                # 同一准入事务内单次提交全部配额缩减，避免在超128项目录上分阶段调用使基线失效。
-                admission.check(changes)
-            if remove_blob and not blob_path.is_symlink():
-                blob_path.unlink(missing_ok=True)
-            if removed_reg:
-                if new_bytes:
-                    write_bytes_atomic_beneath(home, reg_parts, new_bytes)
-                elif not reg_path.is_symlink():
-                    reg_path.unlink(missing_ok=True)
+    if isinstance(artifact, dict):
+        retract_uncommitted_upload(Path(call.owner_home), call.owner_id,
+            artifact.get("artifact_id"), artifact.get("content_sha256"))
 
 
 # LLM: 随机值只在首次响应公开；唯一持久 verifier 是 SHA256，禁止将秘密放进标签或触发详情。

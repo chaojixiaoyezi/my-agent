@@ -22,6 +22,7 @@ from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import (
     open_readonly_file_beneath,
     read_bytes_beneath,
+    unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
 from ..conversation.business_access import BusinessError, require_access
@@ -32,8 +33,17 @@ from ..plugin_host.schemas import canonical_json, validate_object
 from ..user_space.owner_quota import OwnerQuotaChange, owner_quota_enforcer_from_policy
 from .business_api import BusinessCallContext, _native_source, native_business_context
 from .business_artifact_stream import VerifiedArtifactStream, verified_workflow_stream
+from .business_upload_registry import (
+    UploadRegistryPublication,
+    lookup_business_upload,
+    lookup_business_upload_version,
+    open_upload_registry,
+    verify_record_proof,
+)
 
 UPLOAD_MAX_BYTES = 16 * 1024 * 1024
+# 写入前只推进一小段旧账，使繁忙 owner 的密集短行也能在 ORI 事务期限内落下续作水位。
+_UPLOAD_PRECHECK_BYTES = 512 * 1024
 _ROOT = ('artifacts', 'business')
 
 
@@ -55,10 +65,6 @@ def select_range(value, if_range, etag, size):
     if start >= size or end < start:
         raise HostAPIError('RANGE_NOT_SATISFIABLE', 416)
     return 206, start, end
-
-
-def _registry(services, *, max_bytes=None):
-    return _registry_at(services.owner_home, _ROOT, max_bytes=max_bytes)
 
 
 def _registry_at(owner_home, relative_root, *, max_bytes=None):
@@ -115,12 +121,14 @@ def _verified_blob(owner_home, parts, record, *, start=0, end=-1, max_bytes=None
 
 def artifact_version_reference(owner_home, owner_id, version_ref):
     """按原registry定位版本；拒绝歧义，不从外部版本引用构造文件路径。"""
-    records, _ = _registry_at(owner_home, _ROOT)
-    matches = [row for row in records.values() if row.metadata.get('version_ref') == version_ref]
-    if matches:
-        if len(matches) != 1:
+    try:
+        record = lookup_business_upload_version(owner_home, version_ref)
+    except HostAPIError as error:
+        if getattr(error, 'registry_reason', None) == 'ambiguous_version':
             return None
-        record = matches[0]
+        # 版本授权口只把可确认的未命中当作缺失。未核完或失效时阻止旧账回退。
+        raise HostAPIError('STORE_UNAVAILABLE', 503, message=error.message) from error
+    if record is not None:
         if (record.source != 'business_upload' or record.metadata.get('owner_id') != owner_id
                 or not record.metadata.get('space_id')
                 or not re.fullmatch(r'artifact-[0-9a-f]{40}', record.artifact_id)):
@@ -174,8 +182,6 @@ def business_upload_artifact(artifact_id, context, services):
             or Path(context.host.home_paths.owner_home_dir).resolve() != services.owner_home.resolve()):
         raise HostAPIError('RESOURCE_NOT_FOUND', 404)
     context.check('artifacts.get', {'owner_id': services.owner_id, 'artifact_id': artifact_id})
-    from .business_upload_registry import lookup_business_upload
-
     record = lookup_business_upload(services.owner_home, artifact_id).record
     if record is None:
         return None
@@ -231,8 +237,10 @@ def upload_artifact(source, fields, filename, context, services):
     with owner_quota_enforcer_from_policy(services.owner_home).admission() as admission:
         with locked_private_directory(services.owner_home, relative_parts=_ROOT, lock_name='.business-artifacts.lock'):
             _check(context, services, sid, tid, upload=True)
-            records, registry_size = _registry(services)
-            if old := records.get(artifact_id):
+            lookup = lookup_business_upload(services.owner_home, artifact_id, writer_locked=True,
+                                            max_bytes=_UPLOAD_PRECHECK_BYTES, max_steps=1,
+                                            verify_publication_tail=True)
+            if old := lookup.record:
                 if old.metadata.get('business_upload_fingerprint') != fingerprint:
                     raise HostAPIError('IDEMPOTENCY_CONFLICT', 409)
                 return _view(old)
@@ -244,14 +252,67 @@ def upload_artifact(source, fields, filename, context, services):
                 'business_upload_fingerprint': fingerprint}
             request = ArtifactRegistration(root, path, artifact_id=artifact_id, task_id=tid or '',
                 mime_type=_mime(data), status='ready', source='business_upload', metadata=metadata)
-            admission.check([OwnerQuotaChange(path, final_size=len(data)),
-                OwnerQuotaChange(root / REGISTRY_RELATIVE_PATH, final_size=registry_size + 8192)])
-            _check(context, services, sid, tid, upload=True)
-            write_bytes_atomic_beneath(services.owner_home, (*_ROOT, path.name), data)
-            record = register_observed_artifact(request, observed_sha256=sha, observed_size_bytes=size,
-                atomic_publish=True)
+            with open_upload_registry(services.owner_home) as ledger:
+                if (ledger.stamp if ledger is not None else None) != lookup.source_stamp:
+                    raise HostAPIError('HOST_NOT_READY', 503, message=(
+                        '上传登记核验后已换代；未写入正文，请使用同一幂等键重试。'))
+                publication = UploadRegistryPublication(services.owner_home, ledger, legacy_chain=lookup.legacy_chain)
+                admission.check([
+                    OwnerQuotaChange(path, final_size=len(data)),
+                    OwnerQuotaChange(publication.segment_path, final_size=8192),
+                    OwnerQuotaChange(publication.head_path, final_size=1024),
+                ], staging_bytes=len(data) + 8192 + 1024)
+                _check(context, services, sid, tid, upload=True)
+                try:
+                    write_bytes_atomic_beneath(services.owner_home, (*_ROOT, path.name), data)
+                    record = register_observed_artifact(request, observed_sha256=sha, observed_size_bytes=size,
+                        publish_line=publication.publish)
+                except (OSError, ValueError) as error:
+                    summary = error.code if isinstance(error, HostAPIError) else type(error).__name__
+                    if isinstance(error, OSError) and error.errno is not None:
+                        summary += f' errno={error.errno}'
+                    raise HostAPIError('OUTCOME_UNKNOWN', 503, 'unknown', message=(
+                        f'上传发表未确认（{summary}），正文或登记可能已写入。'
+                        '请使用原幂等键核验，勿更换键重传。')) from error
             _check(context, services, sid, tid, upload=True)
             return _view(record)
+
+
+def retract_uncommitted_upload(owner_home, owner_id, artifact_id, expected_sha256):
+    """调用方已核实自身业务事务未接受附件；只撤回拥有准确正文摘要的登记。"""
+    if not isinstance(artifact_id, str) or not re.fullmatch(r'artifact-[0-9a-f]{40}', artifact_id):
+        return
+    parts = (*_ROOT, artifact_id + '.blob')
+    path = owner_home.joinpath(*parts)
+    with owner_quota_enforcer_from_policy(owner_home).admission() as admission:
+        with locked_private_directory(owner_home, relative_parts=_ROOT, lock_name='.business-artifacts.lock'):
+            lookup = lookup_business_upload(owner_home, artifact_id, writer_locked=True,
+                                            verify_publication_tail=True)
+            record = lookup.record
+            if (record is None or record.source != 'business_upload' or record.sha256 != expected_sha256
+                    or record.metadata.get('owner_id') != owner_id):
+                return
+            try:
+                _verified_blob(owner_home, parts, record, max_bytes=UPLOAD_MAX_BYTES)
+            except FileNotFoundError:
+                remove_blob = False
+            else:
+                remove_blob = True
+            with open_upload_registry(owner_home) as ledger:
+                if ledger is None or ledger.stamp != lookup.source_stamp:
+                    raise HostAPIError('HOST_NOT_READY', 503, message=(
+                        '待撤回上传的登记已换代；未删除附件，请核对原上传状态。'))
+                publication = UploadRegistryPublication(owner_home, ledger, legacy_chain=lookup.legacy_chain)
+                segment, segment_size, head_size, retire = publication.retirement(record, lookup.proof)
+                changes = [OwnerQuotaChange(segment, segment_size),
+                           OwnerQuotaChange(publication.head_path, head_size)]
+                if remove_blob:
+                    changes.append(OwnerQuotaChange(path, 0))
+                admission.check(changes)
+                # 先撤回已核对的正文；登记发表失败时可凭原记录继续同一补偿。
+                if remove_blob:
+                    unlink_file_beneath(owner_home, parts)
+                retire()
 
 
 def _native_registry_content(artifact_id, version_ref, context, services, *, range_header, if_range,
@@ -383,8 +444,6 @@ def artifact_content(artifact_id, version_ref, context, services, *, range_heade
         raise HostAPIError(error.code, status, message=(reason + '；未读取对外内容，请核验原登记或授权后重试。')[:256]) from error
     if native is not None:
         return native
-    from .business_upload_registry import lookup_business_upload, verify_record_proof
-
     registry_proof = getattr(page_proof, 'registry_proof', None)
     if registry_proof is not None:
         record = verify_record_proof(services.owner_home, registry_proof)
@@ -492,7 +551,7 @@ def handle_business_artifact_upload(handler, server):
         result = upload_artifact(source, fields, filename, context, services)
         handler._send_json(201, result)
     except HostAPIError as error:
-        handler._send_json(error.status, {'error': {'code': error.code}, 'effect_outcome': error.outcome})
+        handler._send_json(error.status, {'error': error.to_payload(), 'effect_outcome': error.outcome})
     except (OSError, ValueError, UnicodeError):
         handler._send_json(503 if entered else 400, {'error': {'code': 'OUTCOME_UNKNOWN' if entered else 'INVALID_SCHEMA'},
             'effect_outcome': 'unknown' if entered else 'not_started'})

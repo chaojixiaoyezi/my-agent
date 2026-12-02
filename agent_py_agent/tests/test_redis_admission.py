@@ -39,12 +39,12 @@ def test_token_budget_charge_remaining_and_settle_share_redis_state() -> None:
 
 
 def test_concurrency_slot_releases_token() -> None:
-    # acquire=1; renewer 在极短用例结束前不会跑; release=1
-    client = ScriptedRedis([1, 1])
+    # 领取成功时返回状态与最早可重试时间，释放时返回移除数量。
+    client = ScriptedRedis([[1, 0], 1])
     limiter = RedisConcurrencyLimiter(client, 2, lease_seconds=3)
     with limiter.slot(timeout=0.1):
         pass
     assert len(client.calls) == 2
     acquire_token = client.calls[0][2][-1]
-    release_token = client.calls[1][2][-1]
+    release_token = client.calls[1][2][2]
     assert acquire_token == release_token
