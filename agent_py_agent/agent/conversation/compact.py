@@ -281,16 +281,11 @@ class _CompactCandidate:
     # LLM: 本候选对媒体块采取的策略与将被归档的媒体事实；None/空表示本次范围内没有媒体或策略为 off，提交时据此决定是否写 checkpoint 字段。
     media_decision: CompactMediaDecision | None = field(default=None, repr=False)
     media_facts: MediaArchiveFacts = field(default_factory=MediaArchiveFacts, repr=False)
-    # 锁外预演的提交工具选择会净去掉的 schema 权重（0 = 未预演或无可删）；projected_tokens_after 仍是按提交前工具表的计量，
-    #   CAS 的 selector 由它构造，接受门与容量诊断用两者之差（_accepted_tokens）。
-    tool_trim_tokens: int = field(default=0, repr=False)
-    # 若投影器支持按选定有效工具表重算完整请求，这里保留重算前供 CAS 构造 selector 的计量，避免 CAS 漏删工具。
-    selector_projected_tokens_after: int | None = field(default=None, repr=False)
-    selector_raw_tokens_after: int | None = field(default=None, repr=False)
-    # 兼容投影器（未按工具表重算）在有冻结校准时的接受门值（先扣原始工具权重再校准）。
-    accepted_tokens_override: int | None = field(default=None, repr=False)
-    # 预演选定的有效工具表（仅在工具表发生变化时传给固定开销诊断）。
+    # 最终请求准入采用的有效工具表（仅在与提交前工具表不同时记录，供固定开销诊断）；projected_tokens_after 与
+    #   request_projection 已是该工具表下实际最终请求的计量。
     effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
+    # 准入保留提交前原表（按数量选择的表未被采用）时记冻结原表，CAS 据此原样保留；None 表示 CAS 锁内重算同一选择。
+    kept_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -1100,8 +1095,8 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
                     progress_range=(summarize_percent, measure_percent),
                     media_decision=media_decision,
                 )
-            # 预演失败与候选构造失败同一记账（回退候选或原失败账），不另开错误通道。
-            candidate = _with_tool_trim_preview(request, candidate)
+            # 准入计量失败与候选构造失败同一记账（回退候选或原失败账），不另开错误通道。
+            candidate = _with_admitted_tool_table(request, candidate)
         except (InterruptedError, ToolCancelled):
             raise
         except Exception as exc:
@@ -1804,57 +1799,43 @@ def _commit_compact_candidate(
     )
 
 
-# LLM: 提交与接受门前的预演共用这一份构造（同一线程基线、消息使用、保留尾部与本轮工具来源），两处选出同一张表。
-# 函数用途: 构造 transcript Compact 的工具表 selector：提交后投影仍超恢复目标时按 schema 体积收缩，保留尾部与本轮工具来源里用过的工具不删。
+# LLM: 提交与最终请求准入共用这一份构造（同一线程基线、消息使用、保留尾部与本轮工具来源），两处选出同一张表；
+#   准入保留原表时 CAS 改用冻结原表，不再按数量重选。只做受控发现边界选择，不按 schema 体积收缩。
+# 函数用途: 构造 transcript Compact 的工具表 selector，保留尾部与本轮工具来源里用过的工具受保护。
 def _compact_tool_selector(
     request: _CompactRunRequest, candidate: _CompactCandidate, retained_tail: Sequence[MessageLogEntry],
 ) -> Callable[[object], tuple[str, ...]]:
+    from functools import partial
+
     from . import tool_discovery
 
+    if candidate.kept_loaded_tool_names is not None:
+        return partial(tool_discovery.unchanged_compact_tools, baseline=candidate.kept_loaded_tool_names)
     tool_source = candidate.tool_source
-    selector_projected = (
-        candidate.selector_projected_tokens_after
-        if candidate.selector_projected_tokens_after is not None
-        else candidate.projected_tokens_after
-    )
-    selector_raw = (
-        candidate.selector_raw_tokens_after
-        if candidate.selector_raw_tokens_after is not None
-        else (candidate.request_projection.projected_tokens if candidate.request_projection is not None else None)
-    )
-    calibration = (
-        request.calibration
-        if (candidate.request_projection is not None or candidate.selector_raw_tokens_after is not None)
-        else None
-    )
     return tool_discovery.compact_tool_selector(
-        request.thread, request.pending, agent=request.agent, projected_tokens=selector_projected,
-        target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
+        request.thread, request.pending, retained_used_tool_names=(
             *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
             *tool_discovery.turn_held_tool_names(() if tool_source is None else (
                 *tool_source.source_records, *tool_source.retained_records)),
         ),
-        calibration=calibration,
-        raw_projected_tokens=selector_raw,
     )
 
 
-# LLM: 只在计量超出恢复目标（提交时才会按体积收缩）时锁外预演一次，用提交时同一 selector 与权重；装得下的普通候选
-#   原样返回、不多扫描。支持按有效工具表重算完整请求的宿主投影器会直接用新工具表重投影并校准；兼容投影器或本地
-#   估算路径则先在原始空间扣除净删减权重再校准（绝不把原始权重直接减到校准总量上）。
-# 函数用途: 让接受门与容量诊断按提交后真正发送的工具表判断候选，只有必留内容仍超上限才走原容量失败。
-def _with_tool_trim_preview(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
-    if candidate.projected_tokens_after <= request.policy.recovery_target_tokens:
-        return candidate
-    from .tool_discovery import compact_tool_trim_tokens, normalized_loaded_tools
+# LLM: 唯一最终请求准入（与 active-turn、live、native 三轨同一 admit_compact_tool_table）：不论预选计量与目标/上限的
+#   关系，只要提交选择改变工具表，就把选择表放进同一宿主投影器按发送同一冻结校准重算完整请求；投影器不能把工具表计入
+#   完整请求时只认已计量的原表。本地估算路径不含工具 schema，两张表计量相同。返回候选的计量、投影与有效工具表即
+#   提交后下一请求的实际材料；超上限、未缩小等仍由候选循环原接受门在 CAS 前拒收。
+# 函数用途: 让接受门、回退择优、容量诊断与 CAS 都按提交后真正发送的工具表判断同一候选。
+def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
+    from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
 
-    selector = _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))
-    selected_tools = selector(request.thread)
-    baseline_tools = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
-    if selected_tools == baseline_tools:
-        return candidate
-    if request.request_projector is not None:
-        trimmed = project_compact_request(request.request_projector, ConversationCompactView(
+    selected = _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))(request.thread)
+    baseline = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
+
+    def measure(names: tuple[str, ...]) -> tuple[int, object | None] | None:
+        if request.request_projector is None:
+            return candidate.projected_tokens_after, None
+        projection = project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, candidate.summary,
             candidate.retained_tail, candidate.operation_evidence,
             dict(_recent_operation_evidence(candidate.retained_tail) or {}),
@@ -1862,42 +1843,33 @@ def _with_tool_trim_preview(request: _CompactRunRequest, candidate: _CompactCand
             retained_tool_records=request.tool_source.retained_records if request.tool_source is not None else None,
             retained_ir_history=request.tool_source.retained_ir_history if request.tool_source is not None else None,
             provider_compaction=dict(candidate.provider_compaction or {}),
-            active_loaded_tool_names=selected_tools,
+            active_loaded_tool_names=names,
         ))
-        if trimmed is not None and trimmed.effective_loaded_tool_names_applied:
-            post_tokens = calibrated_compact_request_tokens(trimmed.projected_tokens, request.calibration)
-            pre_raw = candidate.request_projection.projected_tokens if candidate.request_projection is not None else None
-            return replace(
-                candidate,
-                projected_tokens_after=post_tokens,
-                request_projection=trimmed,
-                tool_trim_tokens=0,
-                selector_projected_tokens_after=candidate.projected_tokens_after,
-                selector_raw_tokens_after=pre_raw,
-                accepted_tokens_override=None,
-                effective_loaded_tool_names=selected_tools,
-            )
-    trim = compact_tool_trim_tokens(request.thread, selector)
-    if not trim:
+        if projection is None or not projection.effective_loaded_tool_names_applied:
+            return None
+        return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration), projection
+
+    admission = admit_compact_tool_table(
+        selected, baseline, baseline_tokens=candidate.projected_tokens_after,
+        baseline_projection=candidate.request_projection,
+        target_tokens=request.policy.recovery_target_tokens, measure=measure,
+    )
+    if admission.kept_loaded_tool_names is not None:
+        return replace(candidate, kept_loaded_tool_names=admission.kept_loaded_tool_names)
+    if admission.loaded_tool_names == baseline:
         return candidate
-    if candidate.request_projection is not None and request.calibration is not None:
-        raw_after_trim = max(0, candidate.request_projection.projected_tokens - trim)
-        accepted = calibrated_compact_request_tokens(raw_after_trim, request.calibration)
-        return replace(
-            candidate,
-            tool_trim_tokens=trim,
-            accepted_tokens_override=accepted,
-            effective_loaded_tool_names=selected_tools,
-        )
-    return replace(candidate, tool_trim_tokens=trim, effective_loaded_tool_names=selected_tools)
+    return replace(
+        candidate,
+        projected_tokens_after=admission.tokens,
+        request_projection=admission.projection if admission.projection is not None else candidate.request_projection,
+        effective_loaded_tool_names=admission.loaded_tool_names,
+    )
 
 
-# LLM: 纯读；未预演时等于原计量，接受门、回退择优、无进展判断与容量诊断都用它。
+# LLM: 纯读；候选计量已是准入所选工具表下的最终请求，接受门、回退择优、无进展判断与容量诊断都用它。
 # 函数用途: 返回候选按提交后工具表计的完整下一请求大小。
 def _accepted_tokens(candidate: _CompactCandidate) -> int:
-    if candidate.accepted_tokens_override is not None:
-        return candidate.accepted_tokens_override
-    return max(0, candidate.projected_tokens_after - candidate.tool_trim_tokens)
+    return candidate.projected_tokens_after
 
 
 # LLM: 进度回调仅作展示，普通错误不改提交；显式取消透传，失败只展示结构化错误码及冻结窗口。宿主给出的

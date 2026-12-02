@@ -416,8 +416,7 @@ def _execute_active_turn_compact(
         updated = _commit_active_turn_compact(
             agent, plan, request, replacement, after_tokens,
             provider_compaction=provider_compaction,
-            selector_projected_tokens=projected.selector_projected_tokens if projected is not None else None,
-            selector_raw_tokens=projected.selector_raw_tokens if projected is not None else None,
+            kept_loaded_tool_names=projected.kept_loaded_tool_names if projected is not None else None,
         )
     except (InterruptedError, ToolCancelled):
         _emit_progress(
@@ -484,8 +483,8 @@ def _execute_active_turn_compact(
 class _ProjectedActiveCandidate:
     projection: ConversationCompactProjection
     after_tokens: int
-    selector_projected_tokens: int
-    selector_raw_tokens: int
+    # 准入保留提交前原表时的冻结原表（CAS 原样保留）；None 表示 CAS 锁内重算同一按数量选择。
+    kept_loaded_tool_names: tuple[str, ...] | None = None
 
 
 def _supports_kwarg(fn: object, name: str) -> bool:
@@ -553,44 +552,37 @@ def _project_active_turn_request(
     raise_if_compact_interrupted(request.interrupt_check)
     projection = _validated_active_projection(projection)
     calibration = getattr(request, "calibration", None)
-    raw_before_trim = projection.projected_tokens
-    pre_trim_tokens = calibrated_compact_request_tokens(raw_before_trim, calibration)
-    candidate_tokens = pre_trim_tokens
-    after_tokens = pre_trim_tokens
-    effective_tools: tuple[str, ...] | None = None
-    if pre_trim_tokens > plan.policy.recovery_target_tokens:
-        # 与 transcript 接受门同一规则：按提交时同一 selector 预演有效工具表；支持按工具表重算完整请求的宿主投影器
-        #   直接重算再校准，兼容旧投影器则先在原始空间扣除净删减权重再校准，绝不混减两个空间。
-        from .live_tool_compact import live_tool_compact_selector
-        from .tool_discovery import compact_tool_trim_tokens, normalized_loaded_tools
+    # 唯一最终请求准入（与 transcript/live/native 同一 admit_compact_tool_table）：提交选择只要改变工具表，就让宿主
+    #   投影器按选择表重算完整请求再按冻结校准折算，不看预选计量与恢复目标的关系；投影器不能计入工具表时只认原表。
+    from .live_tool_compact import live_tool_compact_selector
+    from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
 
-        selector = live_tool_compact_selector(
-            agent, plan.binding, projected_tokens_after=pre_trim_tokens, policy=plan.policy,
-            turn_tool_names=turn_held_tool_names(plan.visible_records),
-            calibration=calibration, raw_projected_tokens=raw_before_trim,
+    selected_tools = live_tool_compact_selector(
+        plan.binding, turn_tool_names=turn_held_tool_names(plan.visible_records),
+    )(plan.binding.thread)
+    baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
+
+    def measure(names: tuple[str, ...]) -> tuple[int, object] | None:
+        if not _supports_kwarg(request.request_projector, "active_loaded_tool_names"):
+            return None
+        selected = request.request_projector(
+            replacement, plan.retained_records, next_generation, **extra, active_loaded_tool_names=names,
         )
-        selected_tools = selector(plan.binding.thread)
-        baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
-        if selected_tools != baseline_tools:
-            effective_tools = selected_tools
-            trimmed = None
-            if _supports_kwarg(request.request_projector, "active_loaded_tool_names"):
-                trimmed = request.request_projector(
-                    replacement, plan.retained_records, next_generation, **extra,
-                    active_loaded_tool_names=selected_tools,
-                )
-                raise_if_compact_interrupted(request.interrupt_check)
-                trimmed = _validated_active_projection(trimmed)
-            if trimmed is not None and trimmed.effective_loaded_tool_names_applied:
-                projection = trimmed
-                candidate_tokens = calibrated_compact_request_tokens(trimmed.projected_tokens, calibration)
-                after_tokens = candidate_tokens
-            else:
-                trim = compact_tool_trim_tokens(plan.binding.thread, selector)
-                if trim:
-                    candidate_tokens = calibrated_compact_request_tokens(
-                        max(0, raw_before_trim - trim), calibration,
-                    )
+        raise_if_compact_interrupted(request.interrupt_check)
+        selected = _validated_active_projection(selected)
+        if not selected.effective_loaded_tool_names_applied:
+            return None
+        return calibrated_compact_request_tokens(selected.projected_tokens, calibration), selected
+
+    admission = admit_compact_tool_table(
+        selected_tools, baseline_tools,
+        baseline_tokens=calibrated_compact_request_tokens(projection.projected_tokens, calibration),
+        baseline_projection=projection, target_tokens=plan.policy.recovery_target_tokens, measure=measure,
+    )
+    projection = admission.projection
+    candidate_tokens = admission.tokens
+    after_tokens = candidate_tokens
+    effective_tools = admission.loaded_tool_names if admission.loaded_tool_names != baseline_tools else None
     ceiling = _compact_request_input_ceiling(agent, plan.policy)
     if candidate_tokens >= ceiling:
         raise ConversationCompactError(
@@ -613,8 +605,7 @@ def _project_active_turn_request(
     return _ProjectedActiveCandidate(
         projection=projection,
         after_tokens=after_tokens,
-        selector_projected_tokens=pre_trim_tokens,
-        selector_raw_tokens=raw_before_trim,
+        kept_loaded_tool_names=admission.kept_loaded_tool_names,
     )
 
 
@@ -919,8 +910,7 @@ def _commit_active_turn_compact(
     after_tokens: int,
     *,
     provider_compaction: dict[str, object] | None = None,
-    selector_projected_tokens: int | None = None,
-    selector_raw_tokens: int | None = None,
+    kept_loaded_tool_names: tuple[str, ...] | None = None,
 ) -> ConversationThread:
     return commit_live_tool_compact(
         agent,
@@ -944,9 +934,7 @@ def _commit_active_turn_compact(
             ),
             forced=True,
             interrupt_check=request.interrupt_check,
-            tool_selector_projected_tokens=selector_projected_tokens,
-            tool_selector_raw_projected_tokens=selector_raw_tokens,
-            tool_selector_calibration=getattr(request, "calibration", None),
+            kept_loaded_tool_names=kept_loaded_tool_names,
             after_checkpoint=lambda: _emit_progress(
                 request.progress_callback,
                 plan.progress,

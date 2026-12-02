@@ -1219,14 +1219,7 @@ def _apply_native_compact_plan(
             _emit_native_compact_superseded(params, plan)
             return 0
         raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-        raw_before_trim = (
-            context_pressure.model_visible_context_snapshot(agent, params, plan.prompt).raw_estimated_tokens
-            if (plan.binding is not None and getattr(plan, "calibration", None) is not None and hasattr(plan, "prompt"))
-            else None
-        )
-        post_trim_tokens = _native_post_trim_tokens(
-            agent, params, plan, after_tokens, raw_after_tokens=raw_before_trim,
-        )
+        post_trim_tokens, kept_tools = _native_admitted_tool_table(agent, params, plan, after_tokens)
         _emit_native_compact_progress(
             params,
             phase="progress",
@@ -1253,7 +1246,7 @@ def _apply_native_compact_plan(
             )
         commit = _commit_native_ir_generation(
             agent, params, plan, after_tokens=after_tokens,
-            post_trim_tokens=post_trim_tokens, raw_after_tokens=raw_before_trim,
+            post_trim_tokens=post_trim_tokens, kept_loaded_tool_names=kept_tools,
         )
         if plan.binding is None:
             # 临时回合没有 canonical 提交；继续保持原内存事务及投影失败回滚。
@@ -1310,90 +1303,51 @@ def _apply_native_compact_plan(
                 **{**_native_compact_progress_values(plan), "generation": commit.generation})
 
 
-def _native_tool_selector(
+# LLM: 唯一最终请求准入（与 transcript、active-turn、live 同一 admit_compact_tool_table）：不论候选与触发线/恢复目标的
+#   关系，只要提交时的按数量选择会改变线程工具表，就在锁外按选择表采用到副本参数上重测完整请求并按冻结校准折算；
+#   没有 prompt 的直接调用测桩无法计入工具表，只认已计量的原表。临时回合没有线程提交、工具表不变。触发线接受门仍由
+#   调用方在 CAS 前判定，越线即恢复原 IR、不推进代次。
+# 函数用途: 返回准入所选工具表下实际最终请求的校准计量，以及保留原表时供 CAS 原样采用的冻结原表。
+def _native_admitted_tool_table(
     agent: object,
     params: ToolLoopExecuteParams,
     plan: _NativeCompactPlan,
     after_tokens: int,
-    *,
-    raw_after_tokens: int | None = None,
-):
+) -> tuple[int, tuple[str, ...] | None]:
+    if plan.binding is None:
+        return after_tokens, None
     from ..conversation.live_tool_compact import live_tool_compact_selector
-    from ..conversation.tool_discovery import turn_held_tool_names
-
-    return live_tool_compact_selector(
-        agent, plan.binding, projected_tokens_after=after_tokens, policy=plan.policy,
-        turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
-        calibration=getattr(plan, "calibration", None),
-        raw_projected_tokens=raw_after_tokens,
-    )
-
-
-# LLM: 只在候选计量达到触发线时于提交前锁外预演一次，按提交时同一 selector 选中生效工具表后重测完整请求再按冻结校准折算；
-#   兼容未带 prompt 的直接调用测桩，先在原始空间扣除净删减权重再校准，绝不混减两个空间。
-# 函数用途: 返回按提交后会生效的线程工具表重测并校准后的完整请求大小，供原生触发线判断使用。
-def _native_post_trim_tokens(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    plan: _NativeCompactPlan,
-    after_tokens: int,
-    *,
-    raw_after_tokens: int | None = None,
-) -> int:
-    if after_tokens < plan.trigger_tokens or plan.binding is None:
-        return after_tokens
     from ..conversation.tool_discovery import (
+        admit_compact_tool_table,
         adopt_committed_loop_tool_names,
-        compact_tool_trim_tokens,
         normalized_loaded_tools,
+        turn_held_tool_names,
     )
 
-    selector = _native_tool_selector(agent, params, plan, after_tokens, raw_after_tokens=raw_after_tokens)
-    selected = selector(plan.binding.thread)
+    selected = live_tool_compact_selector(
+        plan.binding, turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
+    )(plan.binding.thread)
     baseline = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()) or ())
-    if selected == baseline:
-        return after_tokens
-    if hasattr(plan, "prompt"):
+
+    def measure(names: tuple[str, ...]) -> tuple[int, None] | None:
+        if not hasattr(plan, "prompt"):
+            return None
         preview_params = copy(params)
         state = getattr(params, "live_archive_state", None)
         object.__setattr__(preview_params, "live_archive_state", dict(state) if isinstance(state, dict) else {})
         if isinstance(getattr(params, "_native_tools_memo", None), dict):
             object.__setattr__(preview_params, "_native_tools_memo", {})
-        names = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=selected)
-        if names is None:
-            return after_tokens
-        object.__setattr__(preview_params, "loaded_tool_names", names)
-        post_raw = context_pressure.model_visible_context_snapshot(agent, preview_params, plan.prompt).raw_estimated_tokens
-        return compact_calibration.calibrated_compact_request_tokens(post_raw, getattr(plan, "calibration", None))
-    trim = compact_tool_trim_tokens(plan.binding.thread, selector)
-    calibration = getattr(plan, "calibration", None)
-    if calibration is not None and raw_after_tokens is not None:
-        return compact_calibration.calibrated_compact_request_tokens(max(0, raw_after_tokens - trim), calibration)
-    return max(0, after_tokens - trim)
+        adopted = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=names)
+        if adopted is not None:
+            object.__setattr__(preview_params, "loaded_tool_names", adopted)
+        raw = context_pressure.model_visible_context_snapshot(agent, preview_params, plan.prompt).raw_estimated_tokens
+        return compact_calibration.calibrated_compact_request_tokens(raw, getattr(plan, "calibration", None)), None
 
-
-# LLM: 只在候选计量达到触发线时于提交前锁外预演一次，与 commit_live_tool_compact 同一 selector 与权重（同一份本回合
-#   持有的工具名）；临时回合没有线程提交、不会收缩工具表，记 0。获胜后 _adopt_native_compact_tool_table 让本回合真正采用。
-# 函数用途: 返回本次原生提交的工具选择会净去掉的 schema 权重，供诊断与既有调用方读取。
-def _native_tool_trim_tokens(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    plan: _NativeCompactPlan,
-    after_tokens: int,
-    *,
-    raw_after_tokens: int | None = None,
-) -> int:
-    if plan.binding is None:
-        return 0
-    from ..conversation.live_tool_compact import live_tool_compact_trim_tokens
-    from ..conversation.tool_discovery import turn_held_tool_names
-
-    return live_tool_compact_trim_tokens(
-        agent, plan.binding, projected_tokens_after=after_tokens, policy=plan.policy,
-        turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
-        calibration=getattr(plan, "calibration", None),
-        raw_projected_tokens=raw_after_tokens,
+    admission = admit_compact_tool_table(
+        selected, baseline, baseline_tokens=after_tokens, baseline_projection=None,
+        target_tokens=plan.recovery_target_tokens, measure=measure,
     )
+    return admission.tokens, admission.kept_loaded_tool_names
 
 
 # LLM: 仅在原生 Compact CAS 获胜后调用（输掉或失败的 CAS 走不到这里）；与请求前恢复同一采用规则
@@ -1548,7 +1502,7 @@ def _commit_native_ir_generation(
     *,
     after_tokens: int,
     post_trim_tokens: int | None = None,
-    raw_after_tokens: int | None = None,
+    kept_loaded_tool_names: tuple[str, ...] | None = None,
 ) -> _NativeCompactCommit | None:
     if plan.binding is None:
         return None
@@ -1587,9 +1541,7 @@ def _commit_native_ir_generation(
             ),
             forced=plan.forced,
             interrupt_check=lambda: _native_compact_interrupted(params),
-            tool_selector_projected_tokens=after_tokens,
-            tool_selector_raw_projected_tokens=raw_after_tokens,
-            tool_selector_calibration=getattr(plan, "calibration", None),
+            kept_loaded_tool_names=kept_loaded_tool_names,
             after_checkpoint=lambda: _emit_native_compact_progress(
                 params,
                 phase="progress",
