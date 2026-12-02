@@ -2209,6 +2209,8 @@ class _OwnerWakeHints:
         self._continuation_floor = max(1, int(getattr(self.base.config, "retention_scan_slice_ms",
                                                       AgentConfig.retention_scan_slice_ms) or 1)) / 1000
         self._continuation_pause = None
+        # owner -> (维护代次, 各存储通道游标, 本代次的续片决定)；只在通知锁内读写，owner 不再部分维护或被遗忘即丢弃。
+        self._continuation_seen = {}
         self.timer = TimerService(resample_seconds=self.backstop)
         self.index = OwnerActivityIndex(self.home.global_index_dir / "owner_activity.sqlite3")
         self.due_index = getattr(getattr(self.base, "scheduler_repository", None), "due_index", None)
@@ -2317,6 +2319,7 @@ class _OwnerWakeHints:
 
     def forget_owner(self, owner):
         with self._notice_lock:
+            self._continuation_seen.pop(owner, None)
             for kind in self.events:
                 key = (owner, kind)
                 self.timer.cancel(key)
@@ -2388,10 +2391,10 @@ class _OwnerWakeHints:
         due = None
         if policy.get("maintenance_enabled", True) and interval > 0:
             due = current if owner_maintenance_due(home, now=current) else float(marker.get("last_attempt_at") or 0) + interval
-            # 有推进的积压续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
-            pause = self._continuation_pause
-            if pause is not None and due <= current and _backlog_continuation(marker):
-                due = current + pause
+            # 积压通道游标确有前进的续片排在一个续片间隔之后（未来时刻才会真正布防）；其余到期仍交扫描间隔兜底，不自激。
+            continuation = self._continuation_due(owner, marker, current)
+            if continuation is not None and due <= current:
+                due = continuation
         from ..agent.local_storage.fts_upgrade import next_upgrade_at
         index_due = next_upgrade_at(Path(home), marker, current)
         if index_due is not None:
@@ -2412,24 +2415,62 @@ class _OwnerWakeHints:
         pause = max(self._continuation_floor, cpu / self._continuation_share - wall)
         self._continuation_pause = min(pause, self.backstop)
 
+    # LLM: 推进只认积压通道自己的游标较上次观察真的变了（本进程首次观察该 owner 算一次推进）。部分维护的进度摘要
+    #   会被无关的扫描游标交替改写、停滞标记可能永不置位，不能作推进依据。同一份标记（维护代次未变，例如同一拍的
+    #   再次通知或发现扫描重读）沿用该代次的决定，不把同一推进算两次；过去的决定时刻由 _publish 交扫描间隔兜底。
+    # 函数用途: 返回本 owner 积压续片的加速到期时刻；无推进、非积压、份额为 0 或标记无维护代次时为 None。
+    def _continuation_due(self, owner, marker, current):
+        epoch = marker.get("maintenance_epoch")
+        if marker.get("maintenance_partial") is not True or type(epoch) is not int:
+            with self._notice_lock:
+                self._continuation_seen.pop(owner, None)
+            return None
+        cursors, backlog = _backlog_lanes(marker)
+        with self._notice_lock:
+            seen = self._continuation_seen.get(owner)
+            if seen is not None and seen[0] == epoch:
+                return seen[2]
+            pause = self._continuation_pause
+            advanced = marker.get("maintenance_partial_stalled") is not True and any(
+                seen is None or seen[1].get(kind) != cursors.get(kind) for kind in backlog)
+            due = current + pause if pause is not None and advanced else None
+            self._continuation_seen[owner] = (epoch, cursors, due)
+            return due
 
-# LLM: 积压续片 = 部分维护、本拍有可观察推进（未判停滞），且至少一条通道本片未完成、因片预算用尽而停或处在追赶轮次。
-#   无推进、源变更重扫、繁忙或前台余量不足的部分维护仍交扫描间隔兜底，保持"已到期但未推进不自激唤醒"的规则。
-# 函数用途: 判断 owner 维护状态是否表示仍在推进的积压续片。
-def _backlog_continuation(marker: dict) -> bool:
-    if marker.get("maintenance_partial") is not True or marker.get("maintenance_partial_stalled") is True:
-        return False
+
+# 片预算用尽、仍有待续工作的通道延后原因（既有通道回执词表）；无原因的未完成同样是待续工作。
+_BUDGET_BOUND_REASONS = frozenset({"budget_exhausted", "budget", "byte_budget"})
+# 不算推进的游标键（与 owner 维护进度摘要同一口径）：另有时刻键（*_at）；旧库改建回执是事实不是待办。
+_NON_PROGRESS_KEYS = frozenset({"maintenance_epoch", "pressure", "legacy_rebuild"})
+
+
+# 函数用途: 递归去掉游标里不算推进的键，只留位置事实。
+def _settled_progress(value):
+    if isinstance(value, dict):
+        return {key: _settled_progress(item) for key, item in value.items() if not (isinstance(key, str) and (
+            key.endswith("_at") or key in _NON_PROGRESS_KEYS))}
+    if isinstance(value, (list, tuple)):
+        return [_settled_progress(item) for item in value]
+    return value
+
+
+# LLM: 积压通道 = 本片未完成且只因片预算用尽而停（或无延后原因的待续工作，例如影子周期刚切到删除模式）；源变更重扫、
+#   繁忙、前台余量不足、保全与策略类延后都是外部等待，仍交扫描间隔兜底。游标去掉时刻键与事实回执后按规范 JSON 文本比较。
+# 函数用途: 从 owner 维护标记取出各存储通道的游标文本与本片的积压通道集合。
+def _backlog_lanes(marker: dict) -> tuple[dict, frozenset]:
     storage = marker.get("storage_maintenance")
     reports = storage.get("lane_reports") if isinstance(storage, dict) else None
-    if not isinstance(reports, dict):
-        return False
-    for report in reports.values():
-        if not isinstance(report, dict) or report.get("complete") is not False:
-            continue
-        rounds = report.get("catchup_rounds")
-        if report.get("deferred_reason") == "budget_exhausted" or (type(rounds) is int and rounds > 0):
-            return True
-    return False
+    cursors = storage.get("cursors") if isinstance(storage, dict) else None
+    if not isinstance(reports, dict) or not isinstance(cursors, dict):
+        return {}, frozenset()
+    observed = {kind: json.dumps(_settled_progress(cursor), sort_keys=True, default=str)
+                for kind, cursor in cursors.items()}
+    backlog = frozenset(kind for kind, report in reports.items()
+                        if isinstance(report, dict) and report.get("complete") is False
+                        and (report.get("deferred_reason") is None
+                             or (type(report.get("deferred_reason")) is str
+                                 and report["deferred_reason"] in _BUDGET_BOUND_REASONS)))
+    return observed, backlog
 
 
 class _HintedStopWait:
