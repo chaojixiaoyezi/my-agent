@@ -788,30 +788,20 @@ def active_candidate_compact_context(application, *, summary, generation, provid
     ))
 
 
-# LLM: 仅在本次 Compact CAS 成功、且获选候选仍超恢复目标（即提交时按容量收缩过已发现工具）时调用；装得下时原样返回。
-#   只去掉提交前线程有、提交后线程没有的名字，本回合归档里调用过的工具一律保留。候选参数是冻结 dataclass：
-#   loaded_tool_names 经 replace 换成新容器（共享原容器不就地改写），loaded_tool_order 与既有写法一样改本回合共享 state；
-#   快照、allowed_tools 与授权不变，被删名仍可 tool_search 找回。
-# 函数用途: 让运行中的回合在同一 Compact 提交边界采用收缩后的工具表，避免同一回合内因工具 schema 反复压缩。
+# LLM: 仅在本次 Compact CAS 成功后调用，与轮内 native 提交同一采用规则（tool_discovery.adopt_committed_loop_tool_names）：
+#   提交没改线程工具表时原样返回；否则运行中请求跟随提交表（提交时的删除与按 pins/重入并入的名字，并入须在本轮快照授权内），
+#   本回合归档调用过、本回合新发现或基线外独有的名字保留。候选参数是冻结 dataclass：loaded_tool_names 经 replace 换成
+#   新容器（共享原容器不就地改写），loaded_tool_order 与既有写法一样改本回合共享 state；快照、allowed_tools 与授权不变，
+#   被删名仍可 tool_search 找回。
+# 函数用途: 让运行中的回合在同一 Compact 提交边界采用提交后的工具表，避免请求与线程分叉、同一回合内因工具 schema 反复压缩。
 def _adopt_committed_tool_pruning(material, source, result):
-    from ..conversation.tool_discovery import archived_tool_names
+    from ..conversation.tool_discovery import adopt_committed_loop_tool_names
 
-    after = getattr(result, "projected_tokens_after", None)
-    after = getattr(result, "projected_tokens", 0) if after is None else after
-    if after <= source.policy.recovery_target_tokens:
-        return material
-    params = material.params
-    removed = (set(getattr(source.thread, "loaded_tool_names", ()) or ())
-               - set(getattr(result.thread, "loaded_tool_names", ()) or ()))
-    removed -= set(archived_tool_names(getattr(params, "archive_tool_calls", None) or ()))
-    loaded = getattr(params, "loaded_tool_names", None)
-    if not removed or not isinstance(loaded, (set, list)):
-        return material
-    state = getattr(params, "live_archive_state", None)
-    if isinstance(state, dict) and "loaded_tool_order" in state:
-        state["loaded_tool_order"] = tuple(name for name in state["loaded_tool_order"] if name not in removed)
-    kept = type(loaded)(name for name in loaded if name not in removed)
-    return replace(material, params=replace(params, loaded_tool_names=kept))
+    names = adopt_committed_loop_tool_names(
+        material.params, baseline=getattr(source.thread, "loaded_tool_names", ()) or (),
+        committed=getattr(result.thread, "loaded_tool_names", ()) or (),
+    )
+    return material if names is None else replace(material, params=replace(material.params, loaded_tool_names=names))
 
 
 # LLM: 只读取获胜CAS返回的head，不load更新后的别人的thread；补齐真实checkpoint与coverage，不改变已验payload。

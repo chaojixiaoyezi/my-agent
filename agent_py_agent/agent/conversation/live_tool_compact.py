@@ -170,16 +170,8 @@ def commit_live_tool_compact(
     # Check after the durable candidate exists but before it receives live authority. An orphan
     # checkpoint is recoverable evidence; advancing generation after /stop is not.
     raise_if_compact_interrupted(request.interrupt_check)
-    from .tool_discovery import compact_tool_selector, recent_used_tool_names_from_messages
-
-    recent_rows = binding.store.messages.recent(binding.thread.thread_id, limit=20)
-    # 提交后投影仍超恢复目标时按 schema 体积收缩已发现工具；游标后原文与本回合用过的工具不删。
-    selector = compact_tool_selector(
-        binding.thread, recent_rows, agent=agent, projected_tokens=request.projected_tokens_after,
-        target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
-            *recent_used_tool_names_from_messages(_rows_after_compact_cursor(recent_rows, binding.thread)),
-            *request.turn_tool_names,
-        ))
+    selector = _live_tool_selector(agent, binding, request.projected_tokens_after, request.policy,
+                                   request.turn_tool_names)
     updated = binding.store.threads.update_compact_state(
         binding.thread.thread_id,
         commit=ConversationCompactCommit(
@@ -209,6 +201,35 @@ def commit_live_tool_compact(
 
     wake_compact_curator(agent, updated)
     return updated
+
+
+# LLM: 锁外冻结近期使用与发现版本；提交与接受门前的预演共用这一份构造，保证两处选出同一张工具表。只读近期消息。
+# 函数用途: 构造活动回合工具压缩的工具表 selector：提交后投影仍超恢复目标时按 schema 体积收缩，游标后原文与本回合用过的工具不删。
+def _live_tool_selector(
+    agent: SimpleAgent, binding: LiveToolCompactBinding, projected_tokens_after: int, policy: object,
+    turn_tool_names: tuple[str, ...],
+) -> Callable[[object], tuple[str, ...]]:
+    from .tool_discovery import compact_tool_selector, recent_used_tool_names_from_messages
+
+    recent_rows = binding.store.messages.recent(binding.thread.thread_id, limit=20)
+    return compact_tool_selector(
+        binding.thread, recent_rows, agent=agent, projected_tokens=projected_tokens_after,
+        target_tokens=policy.recovery_target_tokens, retained_used_tool_names=(
+            *recent_used_tool_names_from_messages(_rows_after_compact_cursor(recent_rows, binding.thread)),
+            *turn_tool_names,
+        ))
+
+
+# LLM: 接受门前的只读预演，与 commit_live_tool_compact 同一 selector 与权重；不写检查点或线程，不改授权。
+# 函数用途: 返回该候选提交时工具选择会净去掉的 schema 权重，让接受门按真正要发送的工具表判断。
+def live_tool_compact_trim_tokens(
+    agent: SimpleAgent, binding: LiveToolCompactBinding, *, projected_tokens_after: int, policy: object,
+    turn_tool_names: tuple[str, ...],
+) -> int:
+    from .tool_discovery import compact_tool_trim_tokens
+
+    return compact_tool_trim_tokens(binding.thread, _live_tool_selector(
+        agent, binding, projected_tokens_after, policy, turn_tool_names))
 
 
 # LLM: 只按消息身份定位线程压缩游标；游标不在近期窗口内（更早或尚未压缩）时整段近期行都在游标之后，只读无副作用。
@@ -274,6 +295,7 @@ __all__ = [
     "LiveToolCompactBinding",
     "LiveToolCompactCommitRequest",
     "commit_live_tool_compact",
+    "live_tool_compact_trim_tokens",
     "record_live_tool_compact_failure",
     "resolve_live_tool_compact_binding",
 ]

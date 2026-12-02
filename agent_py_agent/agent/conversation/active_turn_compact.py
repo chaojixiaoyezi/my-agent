@@ -38,7 +38,7 @@ from .live_tool_compact import (
     commit_live_tool_compact,
 )
 from .models import ConversationThread
-from .tool_discovery import archived_tool_names
+from .tool_discovery import turn_held_tool_names
 
 if TYPE_CHECKING:
     from .compact_provider_surface import ConversationCompactProviderSurface
@@ -519,6 +519,14 @@ def _project_active_turn_request(
         raise ConversationCompactError("完整恢复请求投影不可用", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
     ceiling = _compact_request_input_ceiling(agent, plan.policy)
     candidate_tokens = calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
+    if candidate_tokens > plan.policy.recovery_target_tokens:
+        # 与 transcript 接受门同一规则：按提交时同一 selector 预演会净去掉的工具 schema，再判上限与进展；
+        #   提交仍按原计量构造 selector，宿主在获胜后采用同一份删减（compact_request_recovery）。
+        from .live_tool_compact import live_tool_compact_trim_tokens
+
+        candidate_tokens -= live_tool_compact_trim_tokens(
+            agent, plan.binding, projected_tokens_after=candidate_tokens, policy=plan.policy,
+            turn_tool_names=turn_held_tool_names(plan.visible_records))
     if candidate_tokens >= ceiling:
         raise ConversationCompactError(
             "完整恢复请求仍超出输入阈值或已知输出预留", code="COMPACT_CANDIDATE_TOO_LARGE",
@@ -837,7 +845,7 @@ def _commit_active_turn_compact(
         LiveToolCompactCommitRequest(
             summary=replacement,
             provider_compaction=provider_compaction,
-            turn_tool_names=archived_tool_names(plan.visible_records),
+            turn_tool_names=turn_held_tool_names(plan.visible_records),
             source_tool_call_ids=plan.source_call_ids,
             source_tool_refs=plan.source_tool_refs,
             retained_tool_refs=plan.retained_tool_refs,

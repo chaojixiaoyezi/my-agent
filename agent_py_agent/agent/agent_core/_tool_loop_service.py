@@ -1223,8 +1223,9 @@ def _apply_native_compact_plan(
             percent=65,
             **_native_compact_progress_values(plan, after_tokens=after_tokens),
         )
-        if after_tokens >= plan.trigger_tokens:
-            # 摘要或必须保留的最新往返连真实触发线都未降到：恢复原 IR，交给
+        if after_tokens >= plan.trigger_tokens and (
+                after_tokens - _native_tool_trim_tokens(agent, params, plan, after_tokens) >= plan.trigger_tokens):
+            # 摘要或必须保留的最新往返（扣除提交时会删的可删工具 schema 后）连真实触发线都未降到：恢复原 IR，交给
             # transcript Compact。恢复目标只是优选目标，低于触发线的有效候选必须提交，
             # 否则慢模型会重复烧摘要却永远不推进 canonical generation。
             _restore_native_compact_candidate(params, original_ir, original_tool_context)
@@ -1272,6 +1273,8 @@ def _apply_native_compact_plan(
 
     # 已赢得 CAS：同范围视图刷新与投影异常原样上抛，不回滚已提交历史，也不记作压缩失败。
     try:
+        # 先采用提交后的线程工具表，补带预算、完成计量与发布事件都看到下一请求真实发送的工具 schema。
+        _adopt_native_compact_tool_table(params, plan, commit)
         if params.compact_context is not None:
             from ..capability.method_carry import prepare_conversation_method_carry
 
@@ -1293,6 +1296,45 @@ def _apply_native_compact_plan(
             # 持久压缩已成功；这里只补完成观测，不吞后处理异常。0沿用未知计量口径，不能冒充最终发送大小。
             _emit_native_compact_progress(params, phase="completed", stage="completed", percent=100,
                 **{**_native_compact_progress_values(plan), "generation": commit.generation})
+
+
+# LLM: 只在候选计量达到触发线时于提交前锁外预演一次，与 commit_live_tool_compact 同一 selector 与权重（同一份本回合
+#   持有的工具名）；临时回合没有线程提交、不会收缩工具表，记 0。获胜后 _adopt_native_compact_tool_table 让本回合真正采用。
+# 函数用途: 返回本次原生提交的工具选择会净去掉的 schema 权重，让触发线判断按提交后真正发送的工具表进行。
+def _native_tool_trim_tokens(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    plan: _NativeCompactPlan,
+    after_tokens: int,
+) -> int:
+    if plan.binding is None:
+        return 0
+    from ..conversation.live_tool_compact import live_tool_compact_trim_tokens
+    from ..conversation.tool_discovery import turn_held_tool_names
+
+    return live_tool_compact_trim_tokens(
+        agent, plan.binding, projected_tokens_after=after_tokens, policy=plan.policy,
+        turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
+    )
+
+
+# LLM: 仅在原生 Compact CAS 获胜后调用（输掉或失败的 CAS 走不到这里）；与请求前恢复同一采用规则
+#   （tool_discovery.adopt_committed_loop_tool_names）。冻结参数与既有写法一样经 object.__setattr__ 换新容器；
+#   提交没改线程工具表或运行表已与之一致时不动任何对象，普通会话缓存前缀不变；不改快照、allowed_tools 与授权。
+# 函数用途: 让运行中回合在同一提交边界采用提交后的线程工具表，续轮、计量与重启发送同一份工具 schema。
+def _adopt_native_compact_tool_table(
+    params: ToolLoopExecuteParams,
+    plan: _NativeCompactPlan,
+    commit: _NativeCompactCommit,
+) -> None:
+    from ..conversation.tool_discovery import adopt_committed_loop_tool_names
+
+    names = adopt_committed_loop_tool_names(
+        params, baseline=getattr(plan.binding.thread, "loaded_tool_names", ()) or (),
+        committed=getattr(commit.thread, "loaded_tool_names", ()) or (),
+    )
+    if names is not None:
+        object.__setattr__(params, "loaded_tool_names", names)
 
 
 # LLM: Rollback restores both provider IR and its mechanical guidance projection atomically from
@@ -1431,7 +1473,7 @@ def _commit_native_ir_generation(
         LiveToolCompactCommitRequest,
         commit_live_tool_compact,
     )
-    from ..conversation.tool_discovery import archived_tool_names
+    from ..conversation.tool_discovery import turn_held_tool_names
 
     retained_refs = _native_tool_refs(params)
     retained_keys = {compact_tool_ref_key(ref) for ref in retained_refs}
@@ -1444,7 +1486,7 @@ def _commit_native_ir_generation(
         LiveToolCompactCommitRequest(
             summary=plan.semantic_summary,
             provider_compaction=plan.provider_compaction,
-            turn_tool_names=archived_tool_names(getattr(params, "archive_tool_calls", None) or ()),
+            turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
             source_tool_call_ids=tuple(ref["call_id"] for ref in source_refs),
             retained_tool_call_ids=tuple(ref["call_id"] for ref in retained_refs),
             source_tool_refs=source_refs,

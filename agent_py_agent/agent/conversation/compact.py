@@ -281,6 +281,9 @@ class _CompactCandidate:
     # LLM: 本候选对媒体块采取的策略与将被归档的媒体事实；None/空表示本次范围内没有媒体或策略为 off，提交时据此决定是否写 checkpoint 字段。
     media_decision: CompactMediaDecision | None = field(default=None, repr=False)
     media_facts: MediaArchiveFacts = field(default_factory=MediaArchiveFacts, repr=False)
+    # 锁外预演的提交工具选择会净去掉的 schema 权重（0 = 未预演或无可删）；projected_tokens_after 仍是按提交前工具表的计量，
+    #   CAS 的 selector 由它构造，接受门与容量诊断用两者之差（_accepted_tokens）。
+    tool_trim_tokens: int = field(default=0, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -1086,6 +1089,8 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
                     progress_range=(summarize_percent, measure_percent),
                     media_decision=media_decision,
                 )
+            # 预演失败与候选构造失败同一记账（回退候选或原失败账），不另开错误通道。
+            candidate = _with_tool_trim_preview(request, candidate)
         except (InterruptedError, ToolCancelled):
             raise
         except Exception as exc:
@@ -1115,13 +1120,13 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
         if rejected.reject_if_over(candidate, _compact_request_input_ceiling(request.agent, request.policy)):
             candidate = None
             continue
-        if candidate.projected_tokens_after <= request.policy.recovery_target_tokens:
+        if _accepted_tokens(candidate) <= request.policy.recovery_target_tokens:
             with sqlite_connection_scope(enabled=True):
                 return _commit_or_reject_trigger_fallback(request, candidate, rejected)
         if (
             trigger_fallback is None
-            or candidate.projected_tokens_after
-            < trigger_fallback.projected_tokens_after
+            or _accepted_tokens(candidate)
+            < _accepted_tokens(trigger_fallback)
         ):
             trigger_fallback = candidate
 
@@ -1197,10 +1202,10 @@ class _RejectedCandidates:
     #   是估算值。返回值决定候选是否被丢弃，改判据要同步 active_turn 的同一接受门。
     # 函数用途: 判断候选是否超过输入上限；超过就记下来（只保留完整下一请求最小的那个的计量）并返回 True。
     def reject_if_over(self, candidate: _CompactCandidate, ceiling: int) -> bool:
-        if candidate.projected_tokens_after < ceiling:
+        if _accepted_tokens(candidate) < ceiling:
             return False
         self.count += 1
-        if self.smallest is not None and self.smallest.candidate_tokens <= candidate.projected_tokens_after:
+        if self.smallest is not None and self.smallest.candidate_tokens <= _accepted_tokens(candidate):
             return True
         self.smallest = self._capacity(candidate, ceiling)
         return True
@@ -1219,7 +1224,7 @@ class _RejectedCandidates:
             sent = sent_retained_ir(None if source is None else source.retained_ir_history)
         ir_items, ir_tokens = retained_ir_facts(sent)
         return CompactCapacityFacts(
-            candidate_tokens=candidate.projected_tokens_after,
+            candidate_tokens=_accepted_tokens(candidate),
             input_ceiling_tokens=ceiling,
             summary_tokens=estimate_tokens(candidate.summary),
             fixed_tokens=None,
@@ -1245,14 +1250,14 @@ def _commit_or_reject_trigger_fallback(
 ) -> ConversationCompactResult:
     """仅当回退候选确实缩小上下文时才提交；零净收益时先熔断并保留原历史与检查点。"""
     ceiling = _compact_request_input_ceiling(request.agent, request.policy)
-    if trigger_fallback.projected_tokens_after >= request.projected_tokens:
+    if _accepted_tokens(trigger_fallback) >= request.projected_tokens:
         capacity = replace(
             rejected._capacity(trigger_fallback, ceiling),
             candidates_tried=rejected.count + 1,
             fixed_tokens=_fixed_request_tokens(request),
         )
         error = ConversationCompactError(
-            f"压缩后请求体未缩小（before={request.projected_tokens}, candidate={trigger_fallback.projected_tokens_after}），"
+            f"压缩后请求体未缩小（before={request.projected_tokens}, candidate={_accepted_tokens(trigger_fallback)}），"
             "已中止提交且未修改原会话历史与检查点；请保留原文继续或扩展保留边界后重试。",
             code="COMPACT_NO_PROGRESS",
             capacity=capacity,
@@ -1718,16 +1723,7 @@ def _commit_compact_candidate(
             rows.validate()
     # 原CAS可能切换热inode；返回尾部须在切换前物化，不能在已提交后重放旧物理地址。
     retained_tail = tuple(candidate.retained_tail)
-    from . import tool_discovery
-    # 提交后投影仍超恢复目标时按 schema 体积收缩已发现工具；保留尾部与本轮工具来源里用过的工具不删。
-    tool_source = candidate.tool_source
-    selector = tool_discovery.compact_tool_selector(
-        request.thread, request.pending, agent=request.agent, projected_tokens=candidate.projected_tokens_after,
-        target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
-            *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
-            *tool_discovery.archived_tool_names(() if tool_source is None else (
-                *tool_source.source_records, *tool_source.retained_records)),
-        ))
+    selector = _compact_tool_selector(request, candidate, retained_tail)
     from contextlib import nullcontext
 
     from .run_claim import user_input_turn_gate
@@ -1778,6 +1774,42 @@ def _commit_compact_candidate(
             retained_tail
         ),
     )
+
+
+# LLM: 提交与接受门前的预演共用这一份构造（同一线程基线、消息使用、保留尾部与本轮工具来源），两处选出同一张表。
+# 函数用途: 构造 transcript Compact 的工具表 selector：提交后投影仍超恢复目标时按 schema 体积收缩，保留尾部与本轮工具来源里用过的工具不删。
+def _compact_tool_selector(
+    request: _CompactRunRequest, candidate: _CompactCandidate, retained_tail: Sequence[MessageLogEntry],
+) -> Callable[[object], tuple[str, ...]]:
+    from . import tool_discovery
+
+    tool_source = candidate.tool_source
+    return tool_discovery.compact_tool_selector(
+        request.thread, request.pending, agent=request.agent, projected_tokens=candidate.projected_tokens_after,
+        target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
+            *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
+            *tool_discovery.turn_held_tool_names(() if tool_source is None else (
+                *tool_source.source_records, *tool_source.retained_records)),
+        ))
+
+
+# LLM: 只在计量超出恢复目标（提交时才会按体积收缩）时锁外预演一次，用提交时同一 selector 与权重；装得下的普通候选
+#   原样返回、不多扫描。预演只记录可扣除的权重，不写线程；CAS 仍按原计量构造 selector、锁内合并并发发现。
+# 函数用途: 让接受门与容量诊断按提交后真正发送的工具表判断候选，只有必留内容仍超上限才走原容量失败。
+def _with_tool_trim_preview(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
+    if candidate.projected_tokens_after <= request.policy.recovery_target_tokens:
+        return candidate
+    from .tool_discovery import compact_tool_trim_tokens
+
+    trim = compact_tool_trim_tokens(request.thread, _compact_tool_selector(
+        request, candidate, tuple(candidate.retained_tail)))
+    return replace(candidate, tool_trim_tokens=trim) if trim else candidate
+
+
+# LLM: 纯读；未预演时等于原计量，接受门、回退择优、无进展判断与容量诊断都用它。
+# 函数用途: 返回候选按提交后工具表计的完整下一请求大小。
+def _accepted_tokens(candidate: _CompactCandidate) -> int:
+    return candidate.projected_tokens_after - candidate.tool_trim_tokens
 
 
 # LLM: 进度回调仅作展示，普通错误不改提交；显式取消透传，失败只展示结构化错误码及冻结窗口。宿主给出的

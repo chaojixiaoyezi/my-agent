@@ -413,13 +413,16 @@ class CompactToolBudget:
 
 
 # LLM: CAS内纯计算；默认容量沿唯一32项常量，显式小限额和基线后重搜保护不变；pins须已发现，不扩权。
-#   budget 为 None 或提交后投影装得下恢复目标时结果与按数量选择逐项相同；超出时只删未钉住、保留窗口未用的项。
+#   保护集合=pins、基线后重搜与锁外冻结的保留窗口/本回合在用名（须在发现史内），先于数量截断、再于体积收缩生效。
+#   budget 为 None 或提交后投影装得下恢复目标时结果与按数量选择逐项相同；超出时只删未钉住、保留窗口未用的项，
+#   且先拒不受保护的基线外重入名，仍超出才动基线。
 # 函数用途: 压缩时保持会话内已发现工具的wire顺序，按明确限额或容量超出才收缩。
 def active_tools_for_compact(
     thread: object, *, recent_used_tool_names: tuple[str, ...] = (),
     baseline_discovery_revisions: dict[str, int] | None = None,
     max_active_discovered: int = MAX_SESSION_DISCOVERED_TOOLS,
     budget: CompactToolBudget | None = None,
+    retained_used_tool_names: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     from ..tooling.tool_search_state import (
         fit_active_loaded_tool_names,
@@ -435,8 +438,10 @@ def active_tools_for_compact(
     pins = tuple(name for name in normalized_loaded_tools([
         *normalized_loaded_tools(metadata.get("pinned_tool_names", ())), *fresh,
     ]) if name in history)
+    used = frozenset(retained_used_tool_names) | (frozenset() if budget is None else budget.retained_used_tool_names)
+    protected = (*pins, *(name for name in history if name in used and name not in pins))
     selected = resolve_active_loaded_tool_names([*loaded, *history], recent_used_tool_names=recent_used_tool_names,
-                                                pinned_tool_names=pins, max_active_discovered=max_active_discovered)
+                                                pinned_tool_names=protected, max_active_discovered=max_active_discovered)
     if budget is None:
         return selected
     weights, baseline = budget.tool_schema_tokens, set(budget.baseline_loaded_tool_names)
@@ -447,8 +452,8 @@ def active_tools_for_compact(
         return selected
     return fit_active_loaded_tool_names(
         selected, discovered_names=[*loaded, *history], recent_used_tool_names=recent_used_tool_names,
-        protected_tool_names={*pins, *budget.retained_used_tool_names}, tool_schema_tokens=weights,
-        over_target_tokens=over,
+        protected_tool_names={*pins, *used}, tool_schema_tokens=weights,
+        over_target_tokens=over, baseline_loaded_tool_names=budget.baseline_loaded_tool_names,
     )
 
 
@@ -463,17 +468,33 @@ def compact_tool_selector(
 
     recent = recent_used_tool_names_from_messages(messages)
     revisions = discovery_revisions(thread)
+    # 使用证据在锁外冻结一次，无论是否建预算都随 selector 进 CAS，与锁内最新 pins/重搜合并后先于数量截断保护。
+    used = frozenset(ordered_tool_names(list(retained_used_tool_names)))
     budget = None
     if agent is not None and type(projected_tokens) is int and type(target_tokens) is int and target_tokens > 0:
         loaded = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
-        selected = active_tools_for_compact(thread, recent_used_tool_names=recent, baseline_discovery_revisions=revisions)
+        selected = active_tools_for_compact(thread, recent_used_tool_names=recent, baseline_discovery_revisions=revisions,
+                                            retained_used_tool_names=used)
         metadata = dict(getattr(thread, "metadata", {}) or {})
         names = normalized_loaded_tools([*loaded, *metadata.get("discovered_tool_history", ())])
         if names and (projected_tokens > target_tokens or not set(selected) <= set(loaded)):
-            budget = CompactToolBudget(projected_tokens - target_tokens, tool_schema_tokens(agent, names), loaded,
-                                       frozenset(ordered_tool_names(list(retained_used_tool_names))))
+            budget = CompactToolBudget(projected_tokens - target_tokens, tool_schema_tokens(agent, names), loaded, used)
     return partial(active_tools_for_compact, recent_used_tool_names=recent, baseline_discovery_revisions=revisions,
-                   budget=budget)
+                   budget=budget, retained_used_tool_names=used)
+
+
+# LLM: 锁外只读预演：与提交时同一个 selector、同一份 schema 权重（compact_tool_selector 冻结的预算），不写线程。
+#   没有预算（投影装得下且不并入新名）时为 0；净值不小于 0，重入名只会被拒、不会让接受门比今天更严。
+# 函数用途: 返回一次 Compact 提交的有序工具选择从提交前工具表净去掉的 schema 权重，供接受门与容量诊断扣除。
+def compact_tool_trim_tokens(thread: object, selector: Callable[[object], tuple[str, ...]]) -> int:
+    budget = getattr(selector, "keywords", {}).get("budget")
+    if not isinstance(budget, CompactToolBudget):
+        return 0
+    selected, baseline = frozenset(selector(thread)), frozenset(budget.baseline_loaded_tool_names)
+    weights = budget.tool_schema_tokens
+    removed = sum(weights.get(name, 0) for name in baseline if name not in selected)
+    added = sum(weights.get(name, 0) for name in selected if name not in baseline)
+    return max(0, removed - added)
 
 
 # LLM: 与上下文计量同一口径（tool_model_specs_to_anthropic_tools + estimate_tokens）逐个估算；只读当前注册表快照，
@@ -502,6 +523,55 @@ def tool_schema_tokens(agent: object, names: Iterable[str]) -> dict[str, int]:
 def archived_tool_names(records: Iterable[object]) -> tuple[str, ...]:
     return ordered_tool_names([str(record.get("tool_name") or record.get("tool") or "").strip()
                                for record in records if isinstance(record, dict)])
+
+
+# LLM: 仅 Compact CAS 获胜后调用的纯计算：提交表与提交前基线同名同序（本次提交没改线程工具表）时返回 None，调用方
+#   不动运行中参数以保住缓存前缀。否则提交表按其顺序在前（运行表里没有的名字须在本轮快照授权内），其后接运行表里
+#   提交表没有、但本回合仍合法持有的名字（基线外的本回合独有项、本回合归档调用过或本回合新发现的名字），各自相对
+#   顺序不变、无重复；与下一回合按线程表播种的顺序一致。删除不撤销授权，被删名仍可 tool_search 找回。
+# 函数用途: 计算运行中回合在一次 Compact 提交后应采用的有序工具表；无须变化时返回 None。
+def committed_loop_tool_order(
+    params: object, *, baseline: Iterable[str], committed: Iterable[str],
+) -> tuple[str, ...] | None:
+    before, after = normalized_loaded_tools(list(baseline)), normalized_loaded_tools(list(committed))
+    if before == after:
+        return None
+    current = ordered_loop_loaded_tool_names(params)
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    allowed = frozenset(spec.name for spec in (getattr(snapshot, "specs", None) or ()))
+    held = frozenset(turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()))
+    present, prior = frozenset(current), frozenset(before)
+    lead = tuple(name for name in after if name in present or name in allowed)
+    chosen = frozenset(lead)
+    order = (*lead, *(name for name in current if name not in chosen and (name not in prior or name in held)))
+    return None if order == current else order
+
+
+# LLM: 仅 Compact CAS 获胜后调用；顺序规则见 committed_loop_tool_order，无须变化时返回 None 且不写任何状态。只写本回合
+#   共享 state 已有的 loaded_tool_order（缺时下一次渲染按已提交线程表播种出同一顺序），返回与原 loaded_tool_names 同类型的
+#   新容器，由调用方按冻结参数的既有写法装回；不就地改调用方共享的集合/列表，不改快照、allowed_tools 与授权。
+# 函数用途: 给 native 轮内与请求前恢复两条采用路径共用：算出运行中回合跟随提交后工具表所需的新加载名容器。
+def adopt_committed_loop_tool_names(
+    params: object, *, baseline: Iterable[str], committed: Iterable[str],
+) -> set[str] | list[str] | None:
+    loaded = getattr(params, "loaded_tool_names", None)
+    if not isinstance(loaded, (set, list)):
+        return None
+    order = committed_loop_tool_order(params, baseline=baseline, committed=committed)
+    if order is None:
+        return None
+    state = getattr(params, "live_archive_state", None)
+    if isinstance(state, dict) and "loaded_tool_order" in state:
+        state["loaded_tool_order"] = order
+    return type(loaded)(order)
+
+
+# LLM: 只读结构化归档：本回合调用过的工具名，加上本回合经 tool_search/凭据/能力包信封加载、尚未调用的名字；不看正文、
+#   无副作用。Compact 提交选择的保护、接受门前的预演与运行中回合的采用共用这一口径，三处对“本回合持有”判断一致。
+# 函数用途: 列出本回合合法持有的工具名，避免 Compact 删掉刚搜到、搜索结果仍在上下文里的工具。
+def turn_held_tool_names(records: Iterable[object]) -> tuple[str, ...]:
+    rows = [record for record in records if isinstance(record, dict)]
+    return ordered_tool_names([*archived_tool_names(rows), *ordered_carried_loaded_tool_names(rows)])
 
 
 # LLM: 仅在Compact CAS边界收缩；保留基线后新发现的成员及完整新近性历史，不能凭空新增工具。

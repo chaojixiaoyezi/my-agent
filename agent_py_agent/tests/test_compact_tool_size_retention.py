@@ -218,7 +218,7 @@ def test_transcript_commit_prunes_heavy_tools_and_small_session_keeps_selection(
     assert json.dumps(sorted(dropped)) != "[]"
 
 
-# 函数用途: 同回合采用：仅在获选候选超恢复目标时去掉本次提交收缩掉的名字；本回合用过的保留；装得下时材料原样。
+# 函数用途: 同回合采用：提交改了线程工具表时跟随提交表（提交顺序在前），本回合用过与独有的名字保留；提交未改表时材料原样。
 def test_in_turn_adoption_only_removes_committed_pruning_and_keeps_turn_tools():
     from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
     from agent_py_agent.agent.agent_core.compact_request_recovery import (
@@ -246,7 +246,7 @@ def test_in_turn_adoption_only_removes_committed_pruning_and_keeps_turn_tools():
 
     for container in (list, set):
         fits = material(container)
-        within = SimpleNamespace(thread=committed, projected_tokens=110_592)
+        within = SimpleNamespace(thread=source.thread, projected_tokens=110_592)
         assert _adopt_committed_tool_pruning(fits, source, within) is fits
         assert fits.params.live_archive_state["loaded_tool_order"][-1] == "local_only"
         over = material(container)
@@ -254,7 +254,8 @@ def test_in_turn_adoption_only_removes_committed_pruning_and_keeps_turn_tools():
         adopted = _adopt_committed_tool_pruning(
             over, source, SimpleNamespace(thread=committed, projected_tokens_after=120_000),
         )
-        expected = ("pinned_big", "heavy_mid", "light_a", "light_b", "local_only")
+        # 提交表顺序在前（与下一回合按线程表播种一致），其后是本回合归档在用的 heavy_mid 与本回合独有的 local_only。
+        expected = ("pinned_big", "light_a", "light_b", "heavy_mid", "local_only")
         assert adopted.params.live_archive_state["loaded_tool_order"] == expected
         assert adopted.params.loaded_tool_names == container(expected)
         assert over.params.loaded_tool_names is original

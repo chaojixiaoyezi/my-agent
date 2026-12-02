@@ -126,20 +126,27 @@ def _retention_priority(discovered_names: Sequence[str], recent_used_tool_names:
 
 # LLM: 仅 Compact 提交边界调用；未超出恢复目标时原样返回（同名同序），超出时按同一优先级从低到高去掉不受保护、
 #   有已知schema权重的项，直到装得下或无可删项。不新增名字、不改相对顺序、不改授权，被删名仍留在发现史可重搜。
+#   传入提交前基线时分两遍：先只删基线外的重入名，仍超出才动基线，已装得下的基线不为重入名让位；不传保持单遍原行为。
 # 函数用途: 让 Compact 后的工具表按 schema 体积回到恢复目标以内，钉住项与保留窗口在用的工具不删。
 def fit_active_loaded_tool_names(
     selected: Sequence[str], *, discovered_names: Sequence[str], recent_used_tool_names: Collection[str] = (),
     protected_tool_names: Collection[str] = (), tool_schema_tokens: Mapping[str, int], over_target_tokens: int,
+    baseline_loaded_tool_names: Collection[str] | None = None,
 ) -> tuple[str, ...]:
     kept = ordered_tool_names(list(selected))
     if over_target_tokens <= 0:
         return kept
     remaining = set(kept)
-    for name in reversed(tuple(dict.fromkeys(_retention_priority(discovered_names, recent_used_tool_names)))):
-        if over_target_tokens <= 0:
-            break
-        weight = tool_schema_tokens.get(name, 0)
-        if name in remaining and name not in protected_tool_names and type(weight) is int and weight > 0:
-            remaining.discard(name)
-            over_target_tokens -= weight
+    order = tuple(reversed(tuple(dict.fromkeys(_retention_priority(discovered_names, recent_used_tool_names)))))
+    baseline = None if baseline_loaded_tool_names is None else frozenset(baseline_loaded_tool_names)
+    passes = (order,) if baseline is None else (tuple(name for name in order if name not in baseline),
+                                                tuple(name for name in order if name in baseline))
+    for names in passes:
+        for name in names:
+            if over_target_tokens <= 0:
+                break
+            weight = tool_schema_tokens.get(name, 0)
+            if name in remaining and name not in protected_tool_names and type(weight) is int and weight > 0:
+                remaining.discard(name)
+                over_target_tokens -= weight
     return tuple(name for name in kept if name in remaining)
