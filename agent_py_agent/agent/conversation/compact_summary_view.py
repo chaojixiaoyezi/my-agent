@@ -452,9 +452,14 @@ class _IndexedMessageCoverage(Set):
     #   不按候选逐个重走根到叶），其余候选仍走原 `in` 协议（窗口内为 O(1)）；结果与逐个 `in` 完全相同，坏节点照常抛错。
     # 函数用途: 用精确成员查询实现有界正向交集。
     def __and__(self, candidates):
+        return self.covered_subset(candidates)
+
+    # LLM: 与 __and__ 同一精确结果；批量下降每读一个节点前回调取消检查，大窗口外候选不吞掉用户中断。
+    # 函数用途: 带取消检查地批量判定候选ID中已被覆盖的子集。
+    def covered_subset(self, candidates, *, check_cancelled=None):
         candidates = tuple(candidates)
         misses = [item for item in candidates if isinstance(item, str) and item not in self.recent_set]
-        found = self.index.get_many(self.reference, misses) if misses else {}
+        found = self.index.get_many(self.reference, misses, check_cancelled=check_cancelled) if misses else {}
         return frozenset(item for item in candidates
                          if (found[item] is True if item in found else item in self))
 

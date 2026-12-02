@@ -296,12 +296,21 @@ def select_message_snapshot(
                 candidates.append(item)
         raise_if_compact_interrupted(interrupt_check)
         # 覆盖判定对全部候选只做一次精确交集：索引覆盖按共享前缀批量查询，不对每个热行重走根到叶。
-        covered = exclude_message_ids & frozenset(item.message_id for item in candidates)
+        covered = _covered_ids(exclude_message_ids, frozenset(item.message_id for item in candidates), interrupt_check)
         selected.extend(item.address for item in candidates if item.message_id not in covered)
         if (identity != _file_identity(path) or index.identity != identity
                 or _prefix_hasher(handle, through).digest() != index.digest):
             raise DataCorruptionError("canonical message source changed during selection")
     return MessageSnapshotRows(path, thread_id, through, identity, tuple(selected), interrupt_check)
+
+
+# LLM: 索引覆盖的批量下降逐节点回调取消检查；普通集合覆盖仍走C层交集，结果与逐个成员判定相同。
+# 函数用途: 求候选ID中已被覆盖的子集，长批量查询期间及时响应用户中断。
+def _covered_ids(coverage, candidates, interrupt_check):
+    covered_subset = getattr(coverage, 'covered_subset', None)
+    if interrupt_check is not None and callable(covered_subset):
+        return covered_subset(candidates, check_cancelled=lambda: raise_if_compact_interrupted(interrupt_check))
+    return coverage & candidates
 
 
 # LLM: 已丢失的canonical不再要求旧锚点存在；仍执行factory/取消，回调创建来源不能重绑定空快照。
@@ -455,7 +464,8 @@ def _select_segmented_snapshot(path, thread_id, *, selector_factory, exclude_mes
                 raise TypeError('canonical message selector must return bool')
             if allowed and positions[row.message_id] > covered_end:
                 candidates.append((row.message_id, address))
-        covered = exclude_message_ids & frozenset(message_id for message_id, _ in candidates)
+        covered = _covered_ids(exclude_message_ids, frozenset(message_id for message_id, _ in candidates),
+                               interrupt_check)
         selected.extend(address for message_id, address in candidates if message_id not in covered)
         reader.cached = None
         if (_file_identity(path) != identity or _layout_digest(transcript_manifest(path)) != layout
