@@ -169,3 +169,59 @@ def test_run_index_uses_wal(tmp_path):
         assert db.execute("PRAGMA journal_mode").fetchone()[0] == "wal"
     reader = SubagentRunIndex(tmp_path, read_only=True)
     assert reader.readiness() == {"complete": True, "pending": False}
+
+
+def test_readonly_committed_uses_busy_timeout_when_waiting_and_respects_nonblocking(tmp_path):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    index = SubagentRunIndex(tmp_path)
+    sqlite_pool.invalidate(index.path)
+    with index.committed() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+
+    # Cold open inside nonblocking_sqlite_checkout() must fail fast (busy_timeout=0),
+    # then restore 5000ms before returning the entry to the shared idle pool.
+    sqlite_pool.invalidate(index.path)
+    with sqlite_pool.nonblocking_sqlite_checkout(), index.committed() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone() == (0,)
+    with index.committed() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+
+    cold = SubagentRunIndex(tmp_path, read_only=True)
+    sqlite_pool.invalidate(cold.path)
+    with sqlite_pool.nonblocking_sqlite_checkout(), cold.committed() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone() == (0,)
+    with cold.committed() as db:
+        assert db.execute("PRAGMA busy_timeout").fetchone() == (5000,)
+
+
+def test_concurrent_cold_readonly_reads_and_writers_tolerate_wal_recovery(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.io import sqlite_pool
+
+    index = SubagentRunIndex(tmp_path)
+    index.upsert(_task(tmp_path, "run-seed", "root-seed"))
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_PROCESS_COUNT", 0)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CACHE_PER_DB_COUNT", 0)
+    sqlite_pool.invalidate(index.path)
+
+    barrier = threading.Barrier(6)
+
+    def writer(worker_id: int) -> None:
+        barrier.wait(timeout=10)
+        for step in range(25):
+            index.upsert(_task(tmp_path, f"run-w{worker_id}-{step}", "root-seed"))
+
+    def reader() -> None:
+        barrier.wait(timeout=10)
+        for _ in range(25):
+            assert index.readiness()["complete"] is True
+            assert index.stop_readiness()["complete"] is True
+            committed, _pending = index.request_ids_with_pending(("root-seed",), "", None)
+            assert "run-seed" in committed
+
+    with ThreadPoolExecutor(max_workers=6) as pool:
+        futures = [pool.submit(writer, i) for i in range(2)] + [pool.submit(reader) for _ in range(4)]
+        for future in futures:
+            future.result(timeout=30)

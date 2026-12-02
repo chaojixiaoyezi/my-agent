@@ -961,8 +961,10 @@ class SubagentRunIndex:
                 if len(files) == 1:
                     uri += "&immutable=1"
             # 3.14t 的 Python 语句缓存可能把已关闭连接的 FD 留到原线程再次运行。
+            # 只读连接在允许等待的常规路径下同样需要 busy_timeout，避免与并发开/关连接时的短暂 WAL 恢复竞争立即报 SQLITE_BUSY_RECOVERY；
+            # 非阻塞上下文（may_wait=False）仍以 timeout=0 开库并在返回池前恢复 5000ms，交由 PooledSqlite._without_busy_wait 临时压零。
             may_wait = sqlite_checkout_may_wait()
-            db = sqlite3.connect(uri, uri=True, timeout=0 if self.read_only or not may_wait else 5,
+            db = sqlite3.connect(uri, uri=True, timeout=0 if not may_wait else 5,
                                  check_same_thread=False, cached_statements=0, factory=_RunIndexConnection)
             try:
                 verified = _verify_sqlite_files(self.workspace, self.path, root, files)
@@ -983,8 +985,8 @@ class SubagentRunIndex:
                         db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}").close()
                     except sqlite3.OperationalError:
                         pass
-                    if not may_wait:
-                        db.execute("PRAGMA busy_timeout=5000").close()
+                if not may_wait:
+                    db.execute("PRAGMA busy_timeout=5000").close()
                 return db
             except BaseException:
                 db.close()
