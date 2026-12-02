@@ -233,7 +233,7 @@ def test_bloom_dedupe_over_16384_keeps_incremental_cache(tmp_path, monkeypatch):
         handle.write(encoded("thread", 16401, key="key-0", content="later duplicate"))
     assert message_scan.find_message_dedupe(path, "key-0").message_id == "m-0"
     assert message_scan._DEDUPE_INDEX_CACHE[str(path)].key_offsets["key-0"][0] == 0
-    message_scan._DEDUPE_INDEX_CACHE[str(path)].historical_seen = b"\xff" * 65536
+    message_scan._DEDUPE_INDEX_CACHE[str(path)].historical_seen[:] = b"\xff" * 65536
     assert message_scan.find_message_dedupe(path, "not-actually-present") is None
     with path.open("ab") as handle:
         handle.write(b"broken\n")
@@ -241,16 +241,14 @@ def test_bloom_dedupe_over_16384_keeps_incremental_cache(tmp_path, monkeypatch):
         message_scan.find_message_dedupe(path, "key-0")
 
 
-# LLM: 尾块必须64KiB且全前缀仍验证，旧中段改写后增长不能被Bloom阴性漏过。
-# 函数用途: 验证去重尾锚范围及中段改写后的首次匹配。
-def test_dedupe_64k_anchor_and_full_prefix_integrity(tmp_path):
+def test_dedupe_unknown_growth_revalidates_prefix_outside_unchanged_tail(tmp_path):
     path = tmp_path / "messages.jsonl"
     before = encoded("thread", 0, key="old-key") + encoded("thread", 1, content="x" * 100000)
     path.write_bytes(before)
     message_scan.find_message_dedupe(path, "missing")
     index = message_scan._DEDUPE_INDEX_CACHE[str(path)]
-    assert index.tail_anchor_offset == len(before) - 65536
-    assert index.tail_anchor_digest == hashlib.blake2b(before[-65536:], digest_size=16).digest()
+    assert index.scanned_offset == len(before)
+    assert index.prefix.digest() == hashlib.sha256(before).digest()
     changed = before.replace(b"old-key", b"new-key")
     assert changed[-65536:] == before[-65536:]
     path.write_bytes(changed + encoded("thread", 2, key="old-key"))
@@ -270,7 +268,7 @@ def test_bloom_false_positive_promotes_recent_first_address(tmp_path, monkeypatc
     assert message_scan.find_message_dedupe(path, "k0").message_id == "m-0"
     index = message_scan._DEDUPE_INDEX_CACHE[str(path)]
     assert tuple(index.key_offsets)[-1] == "k0" and index.key_offsets["k0"][0] == 0
-    index.historical_seen = b"\xff" * len(index.historical_seen)
+    index.historical_seen[:] = b"\xff" * len(index.historical_seen)
     with path.open("ab") as handle:
         handle.write(encoded("thread", 3, key="new-false-positive"))
     assert message_scan.find_message_dedupe(path, "new-false-positive").message_id == "m-3"

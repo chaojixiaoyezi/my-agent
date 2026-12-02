@@ -33,6 +33,7 @@ from .message_scan import (
     _dedupe_tail_anchor,
     _message_from_line,
     _validate_boundary,
+    message_source_changed,
     transcript_manifest,
 )
 from .message_scan import scan_message_snapshot as scan_message_snapshot
@@ -479,8 +480,7 @@ _STABLE_SELECTION_INVARIANT = "stable_source_during_selection"
 
 # 函数用途: 构造带结构化字段的选择期来源变化错误，消息文本保持原合同。
 def _selection_source_changed(thread_id: str, message: str = "canonical message source changed during selection"):
-    return DataCorruptionError(message, record_family="conversation.messages", invariant=_STABLE_SELECTION_INVARIANT,
-                               record_key=f"thread:{thread_id}" if thread_id else "")
+    return message_source_changed(thread_id, message, invariant=_STABLE_SELECTION_INVARIANT)
 
 
 # LLM: 索引覆盖的批量下降逐节点回调取消检查；普通集合覆盖仍走C层交集，结果与逐个成员判定相同。

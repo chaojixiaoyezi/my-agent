@@ -24,6 +24,7 @@ from .message_scan import (
     ColdSegmentObservation,
     MessageReadDeferred,
     TranscriptReader,
+    _source_generation,
     cold_message_lookup,
     transcript_manifest,
 )
@@ -107,6 +108,7 @@ class MessageReadOutcome:
     has_more: bool = False
     continuation: MessageReadContinuation | None = None
     reason: str = ""
+    located: bool = False
 
 
 def _layout(reader: TranscriptReader) -> str:
@@ -178,7 +180,7 @@ def _usable(reader, handle, progress, stamp, changed_ns, layout, target, budget)
     if progress.anchor is not None:
         start, end, digest = progress.anchor
         covered = any(source.start <= start and end <= source.end for source in progress.cold_sources)
-        if start < reader.base:
+        if progress.phase != 'locate' and start < reader.base:
             # 同一已核FD代次和不可变清单证明原冷段；不为64MiB旧目标反复读正文。
             return covered
         if end - start > budget.max_bytes - budget.size:
@@ -199,20 +201,20 @@ def _selected_sources(reader, target_address, anchor):
                      or (at is not None and source.start <= at < source.end)))
 
 
-def _anchor(start, raw):
+def _anchor(start, raw, *, limit=65536):
     # 延续同完整FileStamp与粗时间门；尾锚只快速否定，不使巨大原行成为驻留缓存。
-    suffix = raw[-65536:]
+    suffix = raw[-limit:]
     return start + len(raw) - len(suffix), start + len(raw), hashlib.sha256(suffix).digest()
 
 
-def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBudget) -> MessageReadOutcome:
+def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBudget, *,
+                     locate_only=False) -> MessageReadOutcome:
     """定位未完成明确partial；源变化丢弃提示，原ID仍是唯一消费游标。"""
     if budget.exhausted():
         return MessageReadOutcome(partial=True, reason="slice_budget")
-    key = (*cursor_key(path, target), 'bounded-read')
+    key = (*cursor_key(path, target), 'bounded-locate' if locate_only else 'bounded-read')
     saved = cursor_io._MESSAGE_CURSORS.get(key)
-    # 前缀完整性核验和尾界检查也会耗尽本片预算；尚未取得快照时只能续办，不能报成坏账或EOF。
-    # TranscriptReader 构造失败负责关闭已打开FD；这里不发布定位提示或推进消费游标。
+    # Reader 跨片保留前缀核验进度；取得完整快照前不发布消息定位提示或推进消费 ID。
     try:
         reader = TranscriptReader(path, read_budget=budget)
     except MessageReadDeferred:
@@ -223,6 +225,8 @@ def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBud
         changed_ns = file_descriptor_change_ns(reader.hot.fileno(), info)
         if changed_ns is None:
             return MessageReadOutcome(partial=True, reason="source_identity_unavailable")
+        if _source_generation(info, changed_ns) != reader.opened_source:
+            return MessageReadOutcome(partial=True, reason="source_changed")
         directory = _cold_directory(reader)
         layout = _layout(reader)
         handle = reader.hot if isinstance(saved, MessageReadContinuation) and saved.phase == 'locate' else reader
@@ -248,7 +252,8 @@ def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBud
             phase = progress.phase
             eof = False
             reason = ""
-            while not budget.exhausted() and len(rows) < limit:
+            anchor_limit = min(64 if locate_only else 65536, max(1, budget.max_bytes // 8))
+            while not budget.exhausted() and len(rows) < limit and not (locate_only and phase == 'tail'):
                 start = handle.tell()
                 try:
                     raw = _line(handle, budget)
@@ -264,7 +269,7 @@ def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBud
                         raise DataCorruptionError(f'conversation compact message cursor is missing from transcript: {target}')
                     eof = True
                     break
-                anchor = _anchor(start, raw)
+                anchor = _anchor(start, raw, limit=anchor_limit)
                 if phase == 'locate':
                     try:
                         row = json.loads(raw.decode('utf-8'))
@@ -300,13 +305,17 @@ def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBud
                         positions.append((str(row.get('message_id') or ''), start, handle.tell()))
                     if not is_display_checkpoint(row):
                         rows.append(row)
+            try:
+                current_layout = transcript_manifest(path, read_budget=budget)
+            except MessageReadDeferred:
+                return MessageReadOutcome(partial=True, reason="source_changed")
             final_info = os.fstat(reader.hot.fileno())
             path_info, path_changed_ns = file_identity_snapshot(path)
             # Windows path的ctime可仍是创建时间；规范helper返回实际FD时钟，不能跨时钟比较或省掉ctime。
             if (file_stamp(final_info) != stamp or file_stamp(path_info) != stamp
                     or (final_info.st_mode, final_info.st_nlink) != (info.st_mode, info.st_nlink)
                     or (path_info.st_mode, path_info.st_nlink) != (info.st_mode, info.st_nlink)
-                    or reader.manifest != transcript_manifest(path) or directory != _cold_directory(reader)
+                    or reader.manifest != current_layout or directory != _cold_directory(reader)
                     or file_descriptor_change_ns(reader.hot.fileno(), os.fstat(reader.hot.fileno())) != changed_ns
                     or path_changed_ns != changed_ns):
                 # 不把变动中一片的局部读取授予覆盖；下一拍从原消费ID重新核验。
@@ -314,22 +323,23 @@ def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBud
             prefix_verified = not errors and source_stamp_is_trustworthy(stamp, changed_ns)
             if not errors and not reader.manifest and source_stamp_is_trustworthy(stamp, changed_ns):
                 cursor_io._save_positions(path, stamp, seen, positions, changed_ns=changed_ns)
-            unfinished = not eof and not errors and len(rows) < limit
+            located = locate_only and phase == 'tail'
+            unfinished = not located and not eof and not errors and len(rows) < limit
             # 有完整真实消息时是一页可提交数据；partial只表示尚无可提交页，不能由空页推导EOF。
             partial = unfinished and not rows
             has_more = unfinished and bool(rows)
             target_address = progress.cold_target
-            sources = _selected_sources(reader, target_address, anchor)
+            sources = _selected_sources(reader, target_address, anchor if phase != 'locate' else None)
             continuation = MessageReadContinuation(stamp, layout, phase, handle.tell(), cursor_io._freeze_seen(seen),
-                anchor, reason, changed_ns, target_address, sources, directory) if unfinished else None
+                anchor, reason, changed_ns, target_address, sources, directory) if unfinished or located else None
             # 仅可信mtime/ctime/实际变更代次的来源进入跨拍缓存；没有正文或活FD。
             trusted = source_stamp_is_trustworthy(stamp, changed_ns) and all(source_stamp_is_trustworthy(file_stamp(source.stat), source.changed_ns) for source in sources)
-            cursor_io._MESSAGE_CURSORS.put(key, continuation if partial and not rows and trusted else None)
+            cursor_io._MESSAGE_CURSORS.put(key, continuation if trusted and (located or partial) else None)
             if eof and not rows and not errors and not reader.manifest and target:
                 exact = cursor_io._MESSAGE_CURSORS.get(cursor_key(path, target))
                 if isinstance(exact, cursor_io.MessageCursor) and source_stamp_is_trustworthy(stamp, changed_ns):
                     cursor_io._remember(path, target, replace(exact, stamp=stamp, empty_tail=True))
-            return MessageReadOutcome(tuple(rows), tuple(errors), partial, has_more, continuation, reason)
+            return MessageReadOutcome(tuple(rows), tuple(errors), partial, has_more, continuation, reason, located)
 
         finally:
             if prefix is not None:

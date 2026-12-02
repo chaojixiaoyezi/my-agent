@@ -8,13 +8,19 @@ import logging
 import os
 import threading
 from collections import OrderedDict
-from dataclasses import dataclass
+from contextlib import contextmanager
+from dataclasses import dataclass, replace
+from json import dumps
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO
+from weakref import WeakValueDictionary
 
-from ..io.cursor_cache import note_seen
+from ..common.cache_freshness import cache_stat_signature
+from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
+from ..io.cursor_cache import CursorCache, note_seen
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
+from . import transcript_generation
 from .display_checkpoint import is_display_checkpoint
 from .models import MessageLogEntry
 from .store_io import ImmutableIndexNodeMissing, complete_jsonl_end
@@ -37,42 +43,68 @@ _MAX_DEDUPE_INDEX_FILES = 64
 _MAX_DEDUPE_KEYS_PER_FILE = 16384
 # 显式null是损坏证据，不可与调用方未提供前缀参数混为一谈。
 _TRANSCRIPT_FRONTIER_UNSET = object()
+# 每代只驻留摘要状态与偏移，不保存原始消息或文件句柄。
+_TRANSCRIPT_FRONTIERS = CursorCache(256)
 
 
-# LLM: recent保存首条非display键的精确地址，历史Bloom阳性需回查；64KiB尾锚及完整SHA256防中段改写后增长。
-# 类用途: 用有界混合键表及原字节证据复用已验证JSON，不持有正文，旧字节仍分块校验。
+# 索引只保存去重地址、原行摘要和已验证热前缀的 SHA-256 状态。原 JSONL 始终是权威。
 @dataclass
 class _TranscriptDedupeIndex:
-    dev: int
-    ino: int
+    source: tuple
     scanned_offset: int
-    tail_anchor_offset: int
-    tail_anchor_digest: bytes
-    key_offsets: dict[str, tuple[int, int]]
-    prefix_digest: bytes
-    mtime_ns: int
-    ctime_ns: int
-    historical_seen: bytes
+    prefix: object
+    trusted: bool
+    key_offsets: OrderedDict
+    historical_seen: bytearray
 
 
 _DEDUPE_INDEX_CACHE: OrderedDict[str, _TranscriptDedupeIndex] = OrderedDict()
-_DEDUPE_FILE_LOCKS: OrderedDict[str, threading.Lock] = OrderedDict()
+_DEDUPE_FILE_LOCKS = WeakValueDictionary()
 _DEDUPE_INDEX_LOCK = threading.Lock()
 
 
-# LLM: 全局锁仅保护有界LRU映射；单文件扫描持路径锁，不让慢盘或大文件阻塞其他owner的去重查询。
-# 函数用途: 获取或创建有界的单路径扫描锁，防止跨路径去重查询互相串行阻塞。
 def _dedupe_file_lock(cache_key: str) -> threading.Lock:
+    # 活跃调用持有强引用，目录或缓存淘汰不会让两个调用同时操作同一路径。
     with _DEDUPE_INDEX_LOCK:
         lock = _DEDUPE_FILE_LOCKS.get(cache_key)
-        if lock is not None:
-            _DEDUPE_FILE_LOCKS.move_to_end(cache_key)
-            return lock
-        lock = threading.Lock()
-        _DEDUPE_FILE_LOCKS[cache_key] = lock
-        while len(_DEDUPE_FILE_LOCKS) > _MAX_DEDUPE_INDEX_FILES * 2:
-            _DEDUPE_FILE_LOCKS.popitem(last=False)
+        if lock is None:
+            lock = _DEDUPE_FILE_LOCKS[cache_key] = threading.Lock()
         return lock
+
+
+def _publish_dedupe_index(cache_key, index):
+    with _DEDUPE_INDEX_LOCK:
+        _DEDUPE_INDEX_CACHE[cache_key] = index
+        while len(_DEDUPE_INDEX_CACHE) > _MAX_DEDUPE_INDEX_FILES:
+            _DEDUPE_INDEX_CACHE.popitem(last=False)
+
+
+def _source_generation(status, changed_ns):
+    return (*cache_stat_signature(status), status.st_mode, status.st_nlink, changed_ns)
+
+
+def _descriptor_generation(handle):
+    status = os.fstat(handle.fileno())
+    return _source_generation(status, file_descriptor_change_ns(handle.fileno(), status))
+
+
+def _path_generation(path):
+    status, changed = file_identity_snapshot(path)
+    return _source_generation(status, changed)
+
+
+def _generation_anchor(source):
+    changed = source[-1]
+    if changed is not None:
+        signature = source[:5]
+        return transcript_generation.observe(signature, transcript_generation.ctime_settled(
+            (*signature[:4], changed)))
+    return None
+
+
+def message_source_changed(thread_id: str, message: str, *, invariant: str) -> DataCorruptionError:
+    return DataCorruptionError(message, record_family="conversation.messages",
+                               invariant=invariant, record_key=f"thread:{thread_id}" if thread_id else "")
 
 
 # LLM: 超预算不代表canonical损坏；调用方按error_type处理，不能跳行、推进游标或当作空页结束。
@@ -198,43 +230,38 @@ def _dedupe_message_from_line(line: bytes) -> MessageLogEntry | None:
     return MessageLogEntry.from_dict(json.loads(text)) if text.strip() else None
 
 
-# LLM: 只读取水位前最多64KiB；该锚是快速否定条件，完整前缀摘要仍是改写检测权威。
-# 函数用途: 计算已验证前缀的64KiB尾块锚，供后续增量扫描核对。
 def _dedupe_tail_anchor(handle: BinaryIO, offset: int) -> tuple[int, bytes]:
+    """位置索引用尾块快速否定旧水位，完整前缀仍由位置索引自身核验。"""
     start = max(0, offset - 65536)
     handle.seek(start)
     return start, hashlib.blake2b(handle.read(offset - start), digest_size=16).digest()
 
 
-# LLM: 局部尾锚不能证明整个前缀；元数据或锚异常重扫，其他命中按64KiB块校验完整旧字节但不解析旧JSON。
-#   传入空hasher，成功后其状态包含旧前缀；失败时调用方必须丢弃，不能拿部分摘要发布新水位。
-# 函数用途: 核对缓存对应文件身份和完整旧前缀，防止等长中段改写加新尾绕过失效。
-def _dedupe_index_matches(handle: BinaryIO, index: _TranscriptDedupeIndex, status: os.stat_result, end: int,
-                          hasher) -> bool:
-    if (index.dev, index.ino) != (status.st_dev, status.st_ino) or not 0 < index.scanned_offset <= end:
+def _dedupe_index_matches(handle, index: _TranscriptDedupeIndex, source, end: int) -> bool:
+    if index.source[:2] != source[:2] or not 0 < index.scanned_offset <= end:
         return False
-    if end == index.scanned_offset and (index.mtime_ns, index.ctime_ns) != (status.st_mtime_ns, status.st_ctime_ns):
-        return False
-    if _dedupe_tail_anchor(handle, index.scanned_offset) != (index.tail_anchor_offset, index.tail_anchor_digest):
-        return False
+    if index.trusted and source == index.source:
+        # 同代次只核边界与命中行，不重读旧前缀。
+        handle.seek(index.scanned_offset - 1)
+        return handle.read(1) == b"\n"
+    # 未登记的变化须重新证明整个旧前缀。固定块读取，正文不进入缓存。
     handle.seek(0)
+    digest = hashlib.sha256()
     remaining = index.scanned_offset
     while remaining:
         block = handle.read(min(65536, remaining))
         if not block:
             return False
-        hasher.update(block)
+        digest.update(block)
         remaining -= len(block)
-    return hasher.digest() == index.prefix_digest
+    return digest.digest() == index.prefix.digest()
 
 
-# LLM: 旧地址命中必须读回完整行并核对真实key及display角色；不匹配或解析失败只触发从0重扫，不吞最终损坏异常。
-# 函数用途: 从已索引字节地址恢复首个匹配消息，不能直接信任缓存中的旧行身份。
-def _indexed_dedupe_message(handle: BinaryIO, key: str, address: tuple[int, int]) -> MessageLogEntry | None:
-    start, length = address
+def _indexed_dedupe_message(handle: BinaryIO, key: str, address) -> MessageLogEntry | None:
+    start, length, digest = address
     handle.seek(start)
     line = handle.read(length)
-    if len(line) != length:
+    if len(line) != length or hashlib.sha256(line).digest() != digest:
         return None
     try:
         entry = _dedupe_message_from_line(line)
@@ -255,7 +282,7 @@ def _dedupe_seen(seen: bytes | bytearray, key: str) -> bool:
 
 # LLM: 历史阳性只按原字节地址验证，不依据Bloom直接判重；完整消费给定前缀防首匹配掩盖后续坏行，退出恢复扫描位置。
 # 函数用途: 找到历史键的首地址，供Bloom阳性验证及重新进入recent使用。
-def _historical_dedupe_address(handle: BinaryIO, key: str, end: int) -> tuple[int, int] | None:
+def _historical_dedupe_address(handle: BinaryIO, key: str, end: int) -> tuple[int, int, bytes] | None:
     resume, found = handle.tell(), None
     try:
         handle.seek(0)
@@ -265,7 +292,7 @@ def _historical_dedupe_address(handle: BinaryIO, key: str, end: int) -> tuple[in
             row = _dedupe_message_from_line(raw)
             if (found is None and row is not None and not is_display_checkpoint(row)
                     and str(row.metadata.get("dedupe_key") or "").strip() == key):
-                found = start, len(raw)
+                found = start, len(raw), hashlib.sha256(raw).digest()
         return found
     finally:
         handle.seek(resume)
@@ -273,7 +300,7 @@ def _historical_dedupe_address(handle: BinaryIO, key: str, end: int) -> tuple[in
 
 # LLM: 传入地址已被证明是首出现；旧键重新活跃时可回recent，淘汰进入Bloom，过滤器不删除位。
 # 函数用途: 保持最近16384个精确键及首地址，超过阈值不销毁缓存。
-def _promote_dedupe_key(offsets: OrderedDict, seen: bytearray, key: str, address: tuple[int, int]) -> None:
+def _promote_dedupe_key(offsets: OrderedDict, seen: bytearray, key: str, address: tuple[int, int, bytes]) -> None:
     offsets[key] = address
     offsets.move_to_end(key)
     if len(offsets) > _MAX_DEDUPE_KEYS_PER_FILE:
@@ -283,7 +310,7 @@ def _promote_dedupe_key(offsets: OrderedDict, seen: bytearray, key: str, address
 
 # LLM: 历史Bloom阳性先核首地址再入recent；假阳性新键也正常进入，不能把当前重复行覆盖旧首地址。
 # 函数用途: 扫描一条键后更新真实recent集合及历史位图。
-def _remember_dedupe_key(handle, offsets: OrderedDict, seen: bytearray, key: str, address: tuple[int, int]) -> None:
+def _remember_dedupe_key(handle, offsets: OrderedDict, seen: bytearray, key: str, address: tuple[int, int, bytes]) -> None:
     if not key:
         return
     if key in offsets:
@@ -306,16 +333,16 @@ def _scan_dedupe_tail(handle: BinaryIO, end: int, key: str, key_offsets: Ordered
         if entry is None or is_display_checkpoint(entry):
             continue
         row_key = str(entry.metadata.get("dedupe_key") or "").strip()
-        _remember_dedupe_key(handle, key_offsets, seen, row_key, (start, len(line)))
+        if row_key:
+            _remember_dedupe_key(handle, key_offsets, seen, row_key,
+                                 (start, len(line), hashlib.sha256(line).digest()))
         if existing is None and row_key == key:
             existing = entry
     return existing
 
 
-# LLM: 原锁与热去重不变；仅确认丢失的冷段/索引允许热查找，digest或身份错误仍原样失败。
-#   缓存只省略已验证前缀；先恢复其首匹配再扫描新尾，避免迟到同键覆盖首条；空key保持原全扫行为。
-# 函数用途: 校验水位、尾锚及前缀字节后增量解析新尾，Bloom命中历史时按原文件核实首匹配。
 def find_message_dedupe(path: Path, key: str) -> MessageLogEntry | None:
+    """冷段由已封印索引点查；热段由同一代次的派生索引定位并读回原行。"""
     cache_key = str(path)
     with _dedupe_file_lock(cache_key):
         try:
@@ -327,52 +354,36 @@ def find_message_dedupe(path: Path, key: str) -> MessageLogEntry | None:
         return cold[0] if cold is not None else hot
 
 
-# LLM: 调用方已持路径锁；全局LRU锁不覆盖I/O，失败直接在当前锁内冷扫，不递归获取路径锁。
-# 函数用途: 复核完整前缀后复用recent/Bloom索引，历史可能命中才额外扫描旧键。
 def _find_message_dedupe_locked(path: Path, cache_key: str, key: str) -> MessageLogEntry | None:
+    with _DEDUPE_INDEX_LOCK:
+        index = _DEDUPE_INDEX_CACHE.pop(cache_key, None)
     try:
         handle = path.open("rb")
     except FileNotFoundError:
-        with _DEDUPE_INDEX_LOCK:
-            _DEDUPE_INDEX_CACHE.pop(cache_key, None)
         return None
     with handle:
-        with _DEDUPE_INDEX_LOCK:
-            index = _DEDUPE_INDEX_CACHE.pop(cache_key, None)
-        status = os.fstat(handle.fileno())
-        end = handle.seek(0, 2)
-        cursor, key_offsets, existing = 0, OrderedDict(), None
-        seen = bytearray(65536)
-        hasher = hashlib.sha256()
-        if key and index is not None and _dedupe_index_matches(handle, index, status, end, hasher):
-            cursor, key_offsets = index.scanned_offset, OrderedDict(index.key_offsets)
-            seen = bytearray(index.historical_seen)
-            existing, valid = _cached_dedupe_match(handle, key, key_offsets, seen, cursor)
-            if not valid:
-                cursor, key_offsets, seen = 0, OrderedDict(), bytearray(65536)
-                hasher = hashlib.sha256()
-        else:
-            hasher = hashlib.sha256()
+        source = _descriptor_generation(handle)
+        end = source[2]
+        trusted = _generation_anchor(source) is not None
+        existing, cursor = None, 0
+        if key and index is not None and _dedupe_index_matches(handle, index, source, end):
+            existing, valid = _cached_dedupe_match(handle, key, index.key_offsets,
+                                                   index.historical_seen, index.scanned_offset)
+            if valid:
+                cursor = index.scanned_offset
+        if not cursor:
+            index = _TranscriptDedupeIndex(source, 0, hashlib.sha256(), trusted, OrderedDict(), bytearray(65536))
         handle.seek(cursor)
-        existing = _scan_dedupe_tail(handle, end, key, key_offsets, existing, hasher, seen)
+        existing = _scan_dedupe_tail(handle, end, key, index.key_offsets, existing, index.prefix, index.historical_seen)
+        if _path_generation(path) != source or _descriptor_generation(handle) != source:
+            raise message_source_changed(path.stem, "canonical message source changed during dedupe scan",
+                                         invariant="stable_source_during_dedupe")
         if end:
-            anchor_offset, anchor_digest = _dedupe_tail_anchor(handle, end)
-            new_index = _TranscriptDedupeIndex(
-                dev=status.st_dev, ino=status.st_ino, scanned_offset=end,
-                tail_anchor_offset=anchor_offset, tail_anchor_digest=anchor_digest, key_offsets=key_offsets,
-                prefix_digest=hasher.digest(),
-                mtime_ns=status.st_mtime_ns, ctime_ns=status.st_ctime_ns,
-                historical_seen=bytes(seen),
-            )
-            with _DEDUPE_INDEX_LOCK:
-                _DEDUPE_INDEX_CACHE[cache_key] = new_index
-                while len(_DEDUPE_INDEX_CACHE) > _MAX_DEDUPE_INDEX_FILES:
-                    _DEDUPE_INDEX_CACHE.popitem(last=False)
+            index.source, index.scanned_offset, index.trusted = source, end, trusted
+            _publish_dedupe_index(cache_key, index)
         return existing
 
 
-# LLM: 完整旧前缀已复核才调用；recent或Bloom阳性均需原行读回，失配由调用方同锁冷扫，不递归获取锁。
-# 函数用途: 核实首匹配并让已确认历史键回温，单独返回缓存是否仍有效。
 def _cached_dedupe_match(handle, key, offsets, seen, cursor):
     address = offsets.get(key)
     if address is None and _dedupe_seen(seen, key):
@@ -384,6 +395,72 @@ def _cached_dedupe_match(handle, key, offsets, seen, cursor):
         return None, False
     _promote_dedupe_key(offsets, seen, key, address)
     return existing, True
+
+
+@contextmanager
+def published_message_append(path: Path, entry: MessageLogEntry, *, manifest=None, dedupe_key_checked=""):
+    """在原消息写锁内提交一条规范记录并递增更新热索引。失败丢弃索引，原账本由下一次读取重建。"""
+    cache_key = str(path)
+    with _dedupe_file_lock(cache_key):
+        with _DEDUPE_INDEX_LOCK:
+            index = _DEDUPE_INDEX_CACHE.pop(cache_key, None)
+        try:
+            before = _path_generation(path)
+        except FileNotFoundError:
+            before = None
+        with transcript_generation.published_append(path):
+            yield
+        # 未知写入、截断或签名不匹配均切断缓存。写后读回只维护派生状态，
+        # 即使读回受外部变化影响，规范追加已经发生，下一次照原账本核验。
+        try:
+            _record_verified_append(path, cache_key, index, before, entry, manifest, dedupe_key_checked)
+        except (OSError, ValueError, TypeError, AttributeError, OverflowError, DataCorruptionError) as exc:
+            logger.debug("TRANSCRIPT_DEDUPE_INDEX_UPDATE_DEFERRED thread=%s error_type=%s",
+                         path.stem, type(exc).__name__)
+
+
+def _record_verified_append(path, cache_key, index, before, entry, manifest, dedupe_key_checked):
+    start = before[2] if before is not None else 0
+    if not start:
+        index = _TranscriptDedupeIndex((), 0, hashlib.sha256(), False, OrderedDict(), bytearray(65536))
+    elif index is not None and (not index.trusted or index.source != before or index.scanned_offset != start):
+        index = None
+    if index is None and manifest is None:
+        return
+    key = entry.metadata.get("dedupe_key") if isinstance(entry.metadata, dict) else None
+    expected = (dumps(entry.to_dict(), ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
+    with path.open("rb") as handle:
+        after = _descriptor_generation(handle)
+        if ((before is not None and before[:2] != after[:2]) or after[2] != start + len(expected)
+                or _generation_anchor(after) is None):
+            return
+        handle.seek(start)
+        raw = handle.read(len(expected))
+        if raw != expected:
+            return
+        if index is not None and key and not is_display_checkpoint(entry):
+            if not isinstance(key, str):
+                # 旧调用允许非字符串值；首键必须和规范 JSON 读回的表示一致。
+                key = str(_dedupe_message_from_line(raw).metadata.get("dedupe_key") or "")
+            key = key.strip()
+            if key:
+                address = (start, len(raw), hashlib.sha256(raw).digest())
+                if dedupe_key_checked == key:
+                    _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
+                else:
+                    _remember_dedupe_key(handle, index.key_offsets, index.historical_seen, key, address)
+        if _path_generation(path) != after or _descriptor_generation(handle) != after:
+            return
+    if manifest is not None:
+        frontier_key = _frontier_key(path, manifest.get('rotation_id'), manifest['hot_frontier'])
+        frontier = _TRANSCRIPT_FRONTIERS.get(frontier_key)
+        if frontier is not None and frontier.matches is True and frontier.source == before:
+            # 只有相同文件的已核完整前缀可随原写锁中的单条追加继承，含 Windows 的实际 ChangeTime。
+            _TRANSCRIPT_FRONTIERS.put(frontier_key, replace(frontier, source=after))
+    if index is not None:
+        index.prefix.update(raw)
+        index.source, index.scanned_offset, index.trusted = after, after[2], True
+        _publish_dedupe_index(cache_key, index)
 
 
 # LLM: 固定LF尾界内严格解析，空白仍计hash；可选地址visitor只生成临时引用，原inode及取消在读取边界检查。
@@ -405,7 +482,8 @@ def scan_message_snapshot(path: Path, thread_id: str, through: int, visitor, *, 
     with handle:
         stat = os.fstat(handle.fileno())
         if expected_identity is not None and expected_identity != (stat.st_dev, stat.st_ino):
-            raise DataCorruptionError("canonical message source changed during selection")
+            raise message_source_changed(thread_id, "canonical message source changed during selection",
+                                         invariant="stable_source_during_selection")
         _validate_boundary(handle, through, handle.seek(0, 2))
         handle.seek(0)
         while handle.tell() < through:
@@ -450,9 +528,65 @@ def _transcript_frontier(handle, through):
     return {'bytes': through, 'lines': lines, 'sha256': digest.hexdigest()}
 
 
-# LLM: legacy无前缀证据不能因设备漂移直接重封；沿旧身份门只允许原writer升级，新布局一律验证内容。
-# 函数用途: 核对热文件前缀，允许合法追加但拒绝改写、截断与混代。
-def _transcript_prefix_matches(handle, state, *, frontier=_TRANSCRIPT_FRONTIER_UNSET):
+@dataclass(frozen=True)
+class _FrontierProgress:
+    source: tuple
+    offset: int
+    lines: int
+    digest: object
+    matches: bool | None = None
+
+
+def _frontier_key(path, generation, proof):
+    return os.path.abspath(path), generation, proof['bytes'], proof['lines'], proof['sha256']
+
+
+def _verify_transcript_frontier(handle, proof, path, generation, read_budget):
+    source = _descriptor_generation(handle)
+    through = proof['bytes']
+    if through > source[2]:
+        return False
+    anchor = _generation_anchor(source)
+    key = _frontier_key(path, generation, proof)
+    saved = _TRANSCRIPT_FRONTIERS.get(key)
+    if saved is not None and saved.source != source:
+        saved = None
+    if saved is not None and saved.matches is not None:
+        return saved.matches
+    offset, lines, digest = (0, 0, hashlib.sha256()) if saved is None else (
+        saved.offset, saved.lines, saved.digest.copy())
+    handle.seek(offset)
+    last = b'\n'
+    while offset < through:
+        wanted = min(65536, through - offset)
+        if read_budget is not None:
+            if read_budget.exhausted():
+                break
+            wanted = min(wanted, read_budget.max_bytes - read_budget.size)
+        block = handle.read(wanted)
+        if read_budget is not None:
+            read_budget.charge(size=len(block))
+        if len(block) != wanted:
+            return False
+        offset += len(block)
+        lines += block.count(b'\n')
+        digest.update(block)
+        last = block[-1:]
+    if _descriptor_generation(handle) != source:
+        raise message_source_changed(path.stem, "canonical transcript changed during prefix verification",
+                                     invariant="stable_source_during_prefix_verification")
+    matches = None
+    if offset == through:
+        matches = (last == b'\n' and {'bytes': through, 'lines': lines, 'sha256': digest.hexdigest()} == proof)
+    if anchor is not None and (offset or matches is not None):
+        _TRANSCRIPT_FRONTIERS.put(key, _FrontierProgress(source, offset, lines, digest, matches))
+    if matches is None:
+        raise MessageReadDeferred('message integrity frontier needs another read slice')
+    return matches
+
+
+def _transcript_prefix_matches(handle, state, *, frontier=_TRANSCRIPT_FRONTIER_UNSET,
+                               path=None, read_budget=None):
     proof = frontier
     if proof is _TRANSCRIPT_FRONTIER_UNSET and state is not None:
         proof = state.get('hot_frontier', _TRANSCRIPT_FRONTIER_UNSET)
@@ -467,6 +601,10 @@ def _transcript_prefix_matches(handle, state, *, frontier=_TRANSCRIPT_FRONTIER_U
             or type(proof.get('sha256')) is not str or len(proof['sha256']) != 64
             or any(ch not in '0123456789abcdef' for ch in proof['sha256'])):
         raise DataCorruptionError('canonical transcript frontier is invalid')
+    if path is not None:
+        generation = state.get('rotation_id') if state else None
+        return _verify_transcript_frontier(handle, proof, path, generation, read_budget)
+    # 产物来源已交付同次不可变字节快照，沿原同步校验，不缓存普通流。
     try:
         return _transcript_frontier(handle, proof['bytes']) == proof
     except DataCorruptionError:
@@ -528,7 +666,7 @@ def _hot_transcript_identity(path: Path, root: Path | None):
 # LLM: pending按旧/新已提交前缀选择唯一视图；只在同次打开内比较FD与路径设备号，读口不写修复。
 #   显式受信root时清单与prepared热文件都从root逐段no-follow读取；root=None保持原同目录读取。
 # 函数用途: 恢复固定大小的消息布局，拒绝不完整或跨线程的清单。
-def transcript_manifest(path: Path, *, root: Path | None = None):
+def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=None):
     from ..common.nofollow_fs import read_bytes_beneath
 
     base, parts = _transcript_base(path, root)
@@ -546,8 +684,9 @@ def transcript_manifest(path: Path, *, root: Path | None = None):
             with _open_hot_transcript(path, root) as handle:
                 stamp = os.fstat(handle.fileno())
                 if 'old_frontier' in state or 'rotation_id' in state['after']:
-                    old = _transcript_prefix_matches(handle, state['before'], frontier=state['old_frontier'])
-                    new = _transcript_prefix_matches(handle, state['after'])
+                    old = _transcript_prefix_matches(handle, state['before'], frontier=state['old_frontier'],
+                                                     path=path, read_budget=read_budget)
+                    new = _transcript_prefix_matches(handle, state['after'], path=path, read_budget=read_budget)
                     if old == new:
                         raise ValueError('pending transcript frontiers do not select a unique generation')
                     state = state['before'] if old else state['after']
@@ -560,7 +699,8 @@ def transcript_manifest(path: Path, *, root: Path | None = None):
                     else:
                         raise ValueError('legacy pending transcript lacks a portable integrity frontier')
                 if (stamp.st_dev, stamp.st_ino) != _hot_transcript_identity(path, root):
-                    raise ValueError('pending transcript replaced during selection')
+                    raise message_source_changed(path.stem, 'pending transcript replaced during selection',
+                                                 invariant='stable_layout_during_snapshot_open')
         _validate_transcript_manifest(state, path)
         return state
     except (ValueError, KeyError, TypeError, AttributeError) as exc:
@@ -584,7 +724,7 @@ def recover_transcript_transition(path: Path):
                     'hot_base': 0, 'segment_count': 0, 'cold_message_count': 0,
                     'index': None, 'chain_sha256': hashlib.sha256(b'').hexdigest()}
     with path.open('rb') as handle:
-        if not _transcript_prefix_matches(handle, selected):
+        if not _transcript_prefix_matches(handle, selected, path=path):
             raise DataCorruptionError('canonical hot transcript prefix mismatches')
         stamp = os.fstat(handle.fileno())
         identity = [stamp.st_dev, stamp.st_ino]
@@ -594,10 +734,12 @@ def recover_transcript_transition(path: Path):
             selected['rotation_id'] = _transcript_rotation_id(selected)
         current = path.stat()
         if identity != [current.st_dev, current.st_ino]:
-            raise DataCorruptionError('canonical hot transcript replaced during recovery')
+            raise message_source_changed(path.stem, 'canonical hot transcript replaced during recovery',
+                                         invariant='stable_layout_during_recovery')
     selected['hot_identity'] = identity
     if pending or selected != state:
         write_text_atomic_beneath(path.parent, (name,), json.dumps(selected, sort_keys=True) + '\n')
+    return selected
 
 
 # LLM: 仅原段字节缺失时携带已封印的结束位置；不为损坏、缺热文件或错身份提供跳过信号。
@@ -624,7 +766,11 @@ class TranscriptReader:
         self.observed_segments: dict[tuple, ColdSegmentObservation] = {}
         self._base, self._parts = _transcript_base(path, root)
         # 省略root时按原单参数形式调用，保持模块级清单读取入口的原调用合同。
-        manifest = (lambda: transcript_manifest(path)) if root is None else (lambda: transcript_manifest(path, root=root))
+        options = {"root": root} if root is not None else {}
+        if read_budget is not None:
+            options["read_budget"] = read_budget
+        def manifest():
+            return transcript_manifest(path, **options)
         for _attempt in range(4):
             self.manifest = manifest()
             self.hot = _open_hot_transcript(path, root)
@@ -632,14 +778,8 @@ class TranscriptReader:
                 current = manifest()
                 stamp = os.fstat(self.hot.fileno())
                 if current == self.manifest and (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
-                    if read_budget is not None and self.manifest is not None:
-                        frontier = self.manifest.get('hot_frontier', {})
-                        frontier_bytes = frontier.get('bytes', 0) if isinstance(frontier, dict) else 0
-                        if type(frontier_bytes) is int and frontier_bytes > 0:
-                            if frontier_bytes > read_budget.max_bytes - read_budget.size:
-                                raise MessageReadDeferred('message integrity frontier exceeds read budget')
-                            read_budget.charge(size=frontier_bytes)
-                    if not _transcript_prefix_matches(self.hot, self.manifest):
+                    self.opened_source = _source_generation(stamp, file_descriptor_change_ns(self.hot.fileno(), stamp))
+                    if not _transcript_prefix_matches(self.hot, self.manifest, path=path, read_budget=read_budget):
                         raise DataCorruptionError('canonical hot transcript prefix mismatches')
                     # OPT-O5：有清单时前缀核对要读热文件内容，读后须再核一次路径身份；无清单时它只 fstat 已开句柄、
                     #   不碰路径，再核一次就是与上面同一观测点的重复。
@@ -650,21 +790,26 @@ class TranscriptReader:
                 raise
             self.hot.close()
         else:
-            raise DataCorruptionError('canonical transcript layout changed during snapshot open')
+            raise message_source_changed(path.stem, 'canonical transcript layout changed during snapshot open',
+                                         invariant='stable_layout_during_snapshot_open')
         self.base = self.manifest['hot_base'] if self.manifest else 0
         physical_end = self.hot.seek(0, 2)
         try:
-            if read_budget is not None and physical_end:
-                if read_budget.exhausted():
+            if read_budget is not None and _descriptor_generation(self.hot) != self.opened_source:
+                raise MessageReadDeferred('message generation changed during bounded snapshot open')
+            boundary = physical_end
+            if physical_end:
+                if read_budget is not None and read_budget.exhausted():
                     raise MessageReadDeferred('message tail check exceeds read budget')
                 self.hot.seek(physical_end - 1)
                 tail = self.hot.read(1)
-                read_budget.charge(size=len(tail))
-                if tail != b'\n':
-                    raise MessageReadDeferred('unfinished message tail requires explicit original read')
-                self.complete_end = self.base + physical_end
-            else:
-                self.complete_end = self.base + complete_jsonl_end(self.hot, physical_end)
+                if read_budget is not None:
+                    read_budget.charge(size=len(tail))
+                    if tail != b'\n':
+                        raise MessageReadDeferred('unfinished message tail requires explicit original read')
+                elif tail != b'\n':
+                    boundary = complete_jsonl_end(self.hot, physical_end)
+            self.complete_end = self.base + boundary
         except BaseException:
             self.hot.close()
             raise

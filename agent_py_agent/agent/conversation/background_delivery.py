@@ -690,12 +690,12 @@ def _commit_background_response(
 
         display_snapshot = completed_display_snapshot(display_snapshot, end_reason)
     delivery_key = background_delivery_idempotency_key(request)
+    transcript_key = f"owner_delivery:{delivery_key}" if delivery_key else ""
     _append_owner_commentaries(
         delivery.store,
-        request,
         delivery_context,
         message_metadata=message_metadata,
-        delivery_key=delivery_key,
+        transcript_key=transcript_key,
         assistant_commentaries=assistant_commentaries,
     )
     channel_ids = message_metadata.get("channel_message_ids", []) if status == "sent" else []
@@ -711,11 +711,8 @@ def _commit_background_response(
             **({"turn_end_reason": end_reason} if end_reason else {}),
         },
     }
-    if delivery_key:
-        message_entry = delivery.store.messages.append_once(
-            message_request,
-            dedupe_key=f"owner_delivery:{delivery_key}",
-        )
+    if transcript_key:
+        message_entry = delivery.store.messages.append_once(message_request, dedupe_key=transcript_key)
     else:
         message_entry = delivery.store.messages.append(message_request)
     if status == "sent":
@@ -751,11 +748,10 @@ def _commit_background_response(
 # 函数用途: 按 typed part 顺序幂等追加一片后台工作的过程回复。
 def _append_owner_commentaries(
     store: ConversationStore,
-    request: BackgroundDeliveryRequest,
     delivery_context: DeliveryContext,
     *,
     message_metadata: dict[str, object],
-    delivery_key: str,
+    transcript_key: str,
     assistant_commentaries: tuple[str, ...],
 ) -> None:
     for index, commentary in enumerate(assistant_commentaries, start=1):
@@ -773,10 +769,10 @@ def _append_owner_commentaries(
                 "process": True,
             },
         }
-        if delivery_key:
+        if transcript_key:
             store.messages.append_once(
                 commentary_request,
-                dedupe_key=f"owner_delivery:{delivery_key}:commentary:{index}",
+                dedupe_key=f"{transcript_key}:commentary:{index}",
             )
         else:
             store.messages.append(commentary_request)

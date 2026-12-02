@@ -267,7 +267,10 @@ def test_open_route_loopback_grant_matrix_matches_public_only_and_keeps_the_perm
         return decide(policy, host, port, grants, resolved, block_loopback=True, loopback_grants=grants)
 
     assert open_route(_LOOPBACK, 8080, granted).code == "EGRESS_ALLOWED"
-    assert open_route(_LOOPBACK, 8080, ()).code == "EGRESS_LOOPBACK_BLOCKED"
+    blocked = open_route(_LOOPBACK, 8080, ())
+    assert blocked.code == "EGRESS_LOOPBACK_BLOCKED"
+    assert "该通道是否支持显式主机回环授权" in blocked.message()
+    assert "任何白名单" not in blocked.message()
     assert open_route(_LOOPBACK, gateway_port, granted).code == "EGRESS_GATEWAY_PORT_BLOCKED"
     with_meta = (*granted, _META_IP, _META_HOST)
     assert open_route(_META_IP, 80, with_meta).code == "EGRESS_METADATA_BLOCKED"
