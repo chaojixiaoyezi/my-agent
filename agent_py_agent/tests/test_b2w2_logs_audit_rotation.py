@@ -1,11 +1,12 @@
-"""B2W2 logs A11：规范 owner 安全审计由生产写者按 UTC 日与字节边界轮转，坏首行只隔离一次，清理处理封存卷；
-轮转发生在存储迁移积压期间（含轮转中途崩溃与重启）时，原有每一行仍在热文件 ∪ 清单列出的已封段里。"""
+"""B2W2 logs A11：规范 owner 安全审计由生产写者按原合同轮转（字节边界 + 跨日 + 有效尾行），坏首行只隔离一次，清理处理
+封存卷；轮转发生在存储迁移积压期间（含轮转中途崩溃与重启）时，原有每一行仍在热文件 ∪ 清单列出的已封段里。"""
 from __future__ import annotations
 
 import base64
 import hashlib
 import json
 import re
+import threading
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -20,6 +21,7 @@ from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
 
 _OLD = 1_704_067_200.0  # 2024-01-01T00:00:00Z
+_DAY = 86_400
 _DATE = re.compile(r'\d{4}-\d\d(?:-\d\d)?')
 
 
@@ -137,15 +139,16 @@ def _restart():
         state.clear()
 
 
-def test_production_writer_rotates_a_previous_day_file_past_a_bad_first_line(tmp_path):
+def test_production_writer_rotates_a_previous_day_file_past_a_bad_first_line(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 1024)  # 字节边界按比例缩小
     owner, config, audit = _owner(tmp_path)
-    legacy = b'{torn first line\n' + b''.join(_rows(3, _OLD))
+    legacy = b'{torn first line\n' + b''.join(_rows(20, _OLD))
     _seed(audit, legacy)
     info = (audit / 'audit.jsonl').stat()
 
     entry = _log(config, 1)
 
-    # 旧代码：生产写者不带根，轮转不可达；即使带根，坏首行也永远挡住按日轮转。
+    # 旧代码：生产写者不带根，轮转不可达；即使带根，坏首行也永远挡住轮转。
     assert (audit / 'audit-2024-01-01.jsonl').read_bytes() == legacy
     assert [json.loads(line)['entry_id'] for line in (audit / 'audit.jsonl').read_bytes().splitlines()] == [entry.entry_id]
     assert _receipts(audit) == [('audit-2024-01-01.jsonl', info.st_dev, info.st_ino, len(legacy))]
@@ -155,36 +158,41 @@ def test_production_writer_rotates_a_previous_day_file_past_a_bad_first_line(tmp
     assert (receipt['dev'], receipt['ino'], receipt['offset']) == (info.st_dev, info.st_ino, 0)
 
 
-def test_bad_first_line_is_quarantined_once_and_the_file_is_not_rewritten(tmp_path):
+def test_bad_first_line_is_quarantined_once_and_rotation_proceeds(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 1024)
     owner, config, audit = _owner(tmp_path)
-    today = datetime.now(timezone.utc).timestamp()
-    legacy = b'not json\n' + b''.join(_rows(2, today))
+    legacy = b'not json\n' + b''.join(_rows(20, _OLD))
     _seed(audit, legacy)
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_ENTRIES', 0)  # 暂无空闲卷名：轮转到不了改名
     for number in range(3):
         audit_logger._SHARED_LOGGERS.clear()  # 每次都像新进程一样重读首行
         _log(config, number)
-    # 首条有效记录是今天：不按日轮转；坏首行只留一份隔离回执，原字节不改写。
     assert len(list((audit / '.audit-quarantine').iterdir())) == 1
-    assert (audit / 'audit.jsonl').read_bytes().startswith(legacy)
-    assert _receipts(audit) == []
+    assert (audit / 'audit.jsonl').read_bytes().startswith(legacy) and _receipts(audit) == []
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_ENTRIES', 128)
+    audit_logger._SHARED_LOGGERS.clear()
+    _log(config, 3)
+    # 同一文件身份仍只有一份隔离回执；原字节不改写，随轮转原样进入封存卷。
+    assert len(list((audit / '.audit-quarantine').iterdir())) == 1
+    [(name, _dev, _ino, _size)] = _receipts(audit)
+    assert (audit / name).read_bytes().startswith(legacy)
 
 
-def test_byte_boundary_splits_one_day_into_numbered_volumes_in_order(tmp_path, monkeypatch):
-    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 2048)
-    owner, config, audit = _owner(tmp_path)
-    entries = [_log(config, number).entry_id for number in range(40)]
-
-    receipts = _receipts(audit)
-    assert len(receipts) >= 3
-    today = datetime.now(timezone.utc).date().isoformat()
-    assert receipts[0][0] == f'audit-{today}.jsonl' and receipts[1][0] == f'audit-{today}.1.jsonl'
-    seen = []
-    for name, _dev, _ino, size in receipts:
-        data = (audit / name).read_bytes()
-        assert len(data) == size and size < 2048 + max(len(line) + 1 for line in data.splitlines())
-        seen += [json.loads(line)['entry_id'] for line in data.splitlines()]
-    seen += [json.loads(line)['entry_id'] for line in (audit / 'audit.jsonl').read_bytes().splitlines()]
-    assert seen == entries
+def test_root_level_audit_file_rotates_without_waiting_on_its_own_lock(tmp_path, monkeypatch):
+    monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 1024)
+    root = tmp_path.resolve()
+    writer = audit_logger.AuditLogger(SimpleNamespace(audit_log_path='audit_log.jsonl', audit_enabled=True), root=root)
+    legacy = b''.join(_rows(20, _OLD))
+    writer._audit_file.write_bytes(legacy)
+    writer._audit_file.chmod(0o600)
+    done = []
+    worker = threading.Thread(target=lambda: done.append(writer.log(LogParams(
+        action=AuditAction.DISPATCH, user_id='u', channel='internal', target_type='task', target_id='t'))), daemon=True)
+    worker.start()
+    worker.join(10)
+    # 6c673e7：根目录审计文件持有的就是同名 .lock，轮转再阻塞加同一把锁会在写路径上永久等待。
+    assert done, 'audit write is still waiting on its own lock'
+    assert (root / 'audit_log-2024-01-01.jsonl').read_bytes() == legacy
 
 
 def test_cleanup_deletes_an_expired_volume_after_a_large_legacy_file_rotates(tmp_path):
@@ -202,25 +210,36 @@ def test_cleanup_deletes_an_expired_volume_after_a_large_legacy_file_rotates(tmp
 
 def test_rotations_during_the_backlog_keep_every_row_in_hot_or_sealed_across_a_crash_mid_rotation(tmp_path, monkeypatch):
     monkeypatch.setattr(audit_logger, 'STORAGE_LANE_SLICE_BYTES', 16 * 1024)  # 字节边界按比例缩小
+    clock = [datetime(2026, 11, 10, 12, tzinfo=timezone.utc).timestamp()]
+    monkeypatch.setattr(audit_logger.time, 'time', lambda: clock[0])
     owner, config, audit = _owner(tmp_path)
-    legacy = _rows(4000, _OLD, pad=200)  # 50+ MB 旧单体的缩比：约 1.3 MB、4000 行
+    legacy = _rows(4000, _OLD, pad=200)  # 50+ MB 旧单体的缩比：约 1.4 MB、4000 行
     _seed(audit, b''.join(legacy))
     expected = dict(_key(json.loads(line)) for line in legacy)
+    numbers = iter(range(10_000))
 
-    # 积压封到一部分后写者开始轮转：首写按日封存整份旧文件，之后按字节边界多次轮转，期间迁移继续推进。
+    # 函数用途: 写满一天（超过字节边界）并穿插迁移片；下一天的首写即按原合同轮转。
+    def one_day(count=70):
+        for index in range(count):
+            expected.update([_key(_log(config, next(numbers)).to_dict())])
+            if index % 25 == 0:
+                _migrate(owner, 1)
+        clock[0] += _DAY
+
+    # 积压封到一部分后写者开始轮转：首写封存整份旧文件，之后每跨一天轮转一次，期间迁移继续推进。
     domain = _migrate(owner, 3)
     assert domain['state'] == 'copying' and 0 < domain['source_highwater'] < len(b''.join(legacy))
-    for number in range(200):
-        expected.update([_key(_log(config, number).to_dict())])
-        if number % 25 == 0:
-            _migrate(owner, 1)
-    assert len(_receipts(audit)) >= 4  # 按日 1 次 + 按字节至少 3 次
+    for _day in range(3):
+        one_day()
+    expected.update([_key(_log(config, next(numbers)).to_dict())])
+    assert len(_receipts(audit)) == 4
     domain = _until_verified(owner)
     missing, errors, domain = _oracle(owner, expected)
     assert (missing, errors) == (0, [])
     generation = domain['source_generation']
 
     # 写者在回执落盘后、改名前崩溃；重启后迁移先跑（回执未兑现，热文件仍是原 inode，照常续封）。
+    one_day()
     real = audit_logger.AuditLogger._append_rotation_receipt
 
     def crash_after_receipt(self, parent_fd, segment, info):
@@ -230,8 +249,7 @@ def test_rotations_during_the_backlog_keep_every_row_in_hot_or_sealed_across_a_c
     monkeypatch.setattr(audit_logger.AuditLogger, '_append_rotation_receipt', crash_after_receipt)
     before = len(_receipts(audit))
     with pytest.raises(_CrashAfterReceipt):
-        for number in range(200, 400):
-            expected.update([_key(_log(config, number).to_dict())])
+        _log(config, next(numbers))
     assert len(_receipts(audit)) == before + 1
     monkeypatch.setattr(audit_logger.AuditLogger, '_append_rotation_receipt', real)
     _restart()
@@ -240,9 +258,8 @@ def test_rotations_during_the_backlog_keep_every_row_in_hot_or_sealed_across_a_c
     assert (missing, errors) == (0, []) and domain['source_generation'] == generation
 
     # 写者重启后重做这次轮转（同一前任的第二条回执），迁移接续到 verified：代次不变，旧行与新行都在。
-    for number in range(400, 460):
-        expected.update([_key(_log(config, number).to_dict())])
-    assert len(_receipts(audit)) >= before + 2
+    one_day(20)
+    assert len(_receipts(audit)) == before + 2
     domain = _until_verified(owner)
     missing, errors, domain = _oracle(owner, expected)
     assert (missing, errors) == (0, []) and domain['source_generation'] == generation

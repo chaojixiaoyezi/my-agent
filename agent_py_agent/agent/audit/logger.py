@@ -89,6 +89,20 @@ def _audit_line_day(raw):
         return None
 
 
+# LLM: 首行完整且日期有效即为首日（原规则）；首行完整但不可解析时取窗口内第一条有效记录的日期，并带回首行原字节
+#   供轮转前隔离；窗口内没有完整首行或没有有效记录时首日未知（不轮转、不隔离）。
+# 函数用途: 从活动文件头部窗口返回 (首日, 不可解析首行原字节或 None)。
+def _audit_head_first_day(head):
+    lines = head.split(b"\n")[:-1]
+    if not lines:
+        return None, None
+    day = _audit_line_day(lines[0])
+    if day is not None:
+        return day, None
+    fallback = next((found for found in map(_audit_line_day, lines[1:]) if found is not None), None)
+    return (fallback, lines[0]) if fallback is not None else (None, None)
+
+
 # LLM: 原文件先于可选LocalStore；文件失败上抛、旁路失败尽力诊断，不把审计条目当业务许可或完成事实。
 # 类用途: 以原格式记录审计，按显式参数选择是否等待同一文件锁。
 class AuditLogger:
@@ -196,7 +210,7 @@ class AuditLogger:
                     blocking=blocking,
                 ) as (parent, root):
                     _audit_parent_current(self._audit_file, root, parent)
-                    self._rotate_audit_if_due_unlocked(parent, self._audit_file.name, blocking=blocking)
+                    self._rotate_audit_if_due_unlocked(parent, self._audit_file.name)
                     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
                     try:
                         fd = os.open(self._audit_file.name, flags, 0o600, dir_fd=parent)
@@ -218,13 +232,14 @@ class AuditLogger:
             return
         append_private_jsonl_records(self._audit_file, [entry.to_dict()], sort_keys=False, blocking=blocking)
 
-    # LLM: 持原写入双锁后只读首尾有界窗口：活动文件首条有效记录早于今天（UTC 按日切分）或达到字节边界
-    #   （STORAGE_LANE_SLICE_BYTES，按字节切分）且尾行完整时，以 rename 封存为 audit-<末行日期>[.<序号>].jsonl。
-    #   改名前在同锁内先写轮转回执（卷名 + 原 dev/ino + 字节数）并 fsync，存储迁移的 audit 域据此先把被改名的前任
-    #   从已封高水位续封完再接新热文件（同一逻辑流、同一代次），改名不会让高水位之上的行离开迁移视野。
-    #   不带可信根的旧写者走另一把同名 .lock：改名期间也持有它，迟到的追加不会落进已登记字节数之后的卷尾。
-    # 函数用途: 按日与字节边界轮转规范 owner 安全审计活动文件，并写可续封的轮转回执。
-    def _rotate_audit_if_due_unlocked(self, parent_fd, name, *, blocking=True):
+    # LLM: 持原写入双锁后只读首尾有界窗口，以 rename 封存旧活动文件；轮转条件与原合同一致：达到字节边界、首条记录日期
+    #   早于今天、尾行完整且日期有效（首日按文件身份缓存）。首行不可解析时不再永久挡住：取窗口内第一条有效记录的日期，
+    #   且尾行有效、不在未来时，按文件身份留一次隔离回执再照常轮转。改名前在同锁内先写轮转回执（卷名 + 原 dev/ino +
+    #   字节数）并 fsync，存储迁移的 audit 域据此先续封被改名的前任，高水位之上的行不会离开迁移视野。审计文件在子目录时
+    #   持有的是根锚定锁，不带根的旧写者走同名 .lock：改名期间以非阻塞方式也持有它（忙则下次再轮转，绝不在写路径上等待）；
+    #   根目录下的审计文件持有的就是这把 .lock，不再重复加锁。
+    def _rotate_audit_if_due_unlocked(self, parent_fd, name):
+        """持原写入双锁后只读首尾有界窗口，以 rename 封存旧活动文件。"""
         if not audit_uses_daily_segments(self._audit_file, self._trusted_root):
             return
         from .query import _audit_regular
@@ -234,7 +249,7 @@ class AuditLogger:
         except FileNotFoundError:
             return
         _audit_regular(info)
-        if info.st_size == 0:
+        if info.st_size < STORAGE_LANE_SLICE_BYTES:
             return
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
         try:
@@ -245,10 +260,10 @@ class AuditLogger:
                 return
             if self._first_audit_day is None or self._first_audit_day[0] != identity:
                 head = os.pread(descriptor, 65536, 0)
-                self._first_audit_day = (identity, self._first_valid_day(parent_fd, head, opened))
-            first_day = self._first_audit_day[1]
+                self._first_audit_day = (identity, *_audit_head_first_day(head))
+            _identity, first_day, unparseable_first = self._first_audit_day
             today = datetime.fromtimestamp(time.time(), tz=timezone.utc).date().isoformat()
-            if opened.st_size < STORAGE_LANE_SLICE_BYTES and (first_day is None or first_day >= today):
+            if first_day is None or first_day >= today:
                 return
             start = max(0, opened.st_size - 65536)
             tail = os.pread(descriptor, opened.st_size - start, start)
@@ -258,8 +273,12 @@ class AuditLogger:
             lines = tail[:-1].rsplit(b"\n", 1)
             if start and len(lines) == 1:
                 return
-            # 卷名取末行日期；末行无有效时间时取今天（只会推迟、不会提前按日清理）。
-            segment = self._free_segment_name(parent_fd, _audit_line_day(lines[-1]) or today)
+            last_day = _audit_line_day(lines[-1])
+            if last_day is None or (unparseable_first is not None and last_day > today):
+                return
+            if unparseable_first is not None:
+                self._quarantine_first_line(parent_fd, unparseable_first, opened)
+            segment = self._free_segment_name(parent_fd, last_day)
             if segment is None:
                 return
             from contextlib import ExitStack
@@ -267,10 +286,11 @@ class AuditLogger:
             from ..common.json_io import _locked_file_path
 
             with ExitStack() as legacy_writers:
-                try:
-                    legacy_writers.enter_context(_locked_file_path(self._audit_file, blocking=blocking))
-                except BlockingIOError:
-                    return
+                if Path(os.path.abspath(self._audit_file)).parent != Path(os.path.abspath(self._trusted_root)):
+                    try:
+                        legacy_writers.enter_context(_locked_file_path(self._audit_file, blocking=False))
+                    except BlockingIOError:
+                        return
                 current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
                 if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
                     opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
@@ -293,19 +313,6 @@ class AuditLogger:
             except FileNotFoundError:
                 return segment
         return None
-
-    # LLM: 首行无有效 timestamp 时不再永久挡住按日轮转：同一文件身份只留一次隔离回执（原字节 base64 + 摘要），
-    #   原文件不改写（迁移与旧版本照常读取），日期取窗口内第一条有效记录。
-    # 函数用途: 返回活动文件首条有效记录的 UTC 日期，首行不可解析时留一次隔离回执。
-    def _first_valid_day(self, parent_fd, head, info):
-        lines = head.split(b"\n")[:-1]
-        if not lines:
-            return None
-        day = _audit_line_day(lines[0])
-        if day is not None:
-            return day
-        self._quarantine_first_line(parent_fd, lines[0], info)
-        return next((found for found in map(_audit_line_day, lines[1:]) if found is not None), None)
 
     # LLM: 回执按文件身份命名、排他创建，已存在即视为已隔离（跨进程只记一次）；目录在审计父目录下 no-follow 新建。
     # 函数用途: 为不可解析的活动文件首行写一次性隔离回执。
@@ -550,7 +557,7 @@ _SHARED_LOGGERS: dict[str, AuditLogger] = {}
 _SHARED_LOGGERS_LOCK = threading.Lock()
 
 
-# LLM: 只有配置的审计文件恰为该 owner 的规范路径 <owner>/logs/audit/audit.jsonl 时才带可信根（根锚定锁、按日/字节轮转）；
+# LLM: 只有配置的审计文件恰为该 owner 的规范路径 <owner>/logs/audit/audit.jsonl 时才带可信根（根锚定锁、按原合同轮转）；
 #   根取自 owner home 路径事实，不从配置路径反推，自定义路径保持旧行为；home 根或 owner 身份解析不出时同样不带根。
 # 函数用途: 返回该配置的规范 owner 根（审计文件不是规范路径时返回 None）。
 def _canonical_audit_root(config: object) -> Path | None:
@@ -569,7 +576,7 @@ def _canonical_audit_root(config: object) -> Path | None:
 
 
 # LLM: 同一审计路径在进程内只保留一个 AuditLogger（按日分段等实例状态不分裂）；特权工具审计与管理员入口共用。
-#   生产写者经此取得规范 owner 根，按日与字节边界轮转（A11）；自定义路径不带根，行为不变。
+#   生产写者经此取得规范 owner 根，可达原有轮转（A11）；自定义路径不带根，行为不变。
 # 函数用途: 按 config.audit_log_path 取进程内共享的审计记录器。
 def shared_audit_logger(config: object) -> AuditLogger:
     key = str(getattr(config, "audit_log_path", "") or "")
