@@ -337,7 +337,7 @@ def prune_llm_call_records_step(conn, *, owner_id, cutoff, max_rows, held_task_i
 #   run 或任务身份链缺失、任务元数据读不出判为未知。各项按批 IN 查询、走既有索引（EXPLAIN QUERY PLAN 由测试锁定）。
 # 函数用途: 对一批 tool_operations 行给出三态判定与原因，不写库。
 def _retire_verdicts(conn, rows, *, cutoff, held, archived_through=None,
-                     unarchived=frozenset()) -> dict[str, tuple[str, str]]:
+                     unarchived=frozenset(), archive_confirm=None) -> dict[str, tuple[str, str]]:
     verdicts, candidates = {}, []
     tail = conn.execute("SELECT max(rowid) FROM tool_operations").fetchone()[0]
     for row in rows:
@@ -404,7 +404,13 @@ def _retire_verdicts(conn, rows, *, cutoff, held, archived_through=None,
             if chains[identity][1] in blocked:
                 reasons.setdefault(identity, blocked[chains[identity][1]])
     for row in candidates:
-        verdicts[row[1]] = reasons.get(row[4], ("deletable", ""))
+        rowid, operation_id, _status, settled_at, agent_run_id = row[:5]
+        verdict = reasons.get(agent_run_id, ("deletable", ""))
+        if verdict[0] == "deletable" and archive_confirm is not None:
+            ok, reason = archive_confirm(rowid, operation_id, settled_at)
+            if not ok:
+                verdict = ("keep", reason)
+        verdicts[operation_id] = verdict
     return verdicts
 
 
@@ -462,6 +468,76 @@ def _advance_retire_cycle(conn, *, keys, mode, retired, verdicts, complete, now)
         _save_history_meta(conn, cycle_key, json.dumps(cycle, sort_keys=True))
 
 
+# 函数用途: 在写锁外预读本批待删除核验的候选行 (rowid, operation_id, settled_at) 及其扫描位置。
+def _preview_retire_candidates(conn, *, cutoff: float, max_rows: int, archived_through: int,
+                               unarchived: frozenset[int]) -> tuple[list[tuple[int, str, float, int]], bool]:
+    present = {row[0] for row in conn.execute(
+        "SELECT name FROM sqlite_master WHERE type='table' "
+        "AND name IN ('tool_operation_tombstones','attempt_tool_generations')").fetchall()}
+    if len(present) != 2:
+        return [], False
+    mode = _history_meta(conn, _RETIRE_MODE_KEY) or "shadow"
+    tail = conn.execute("SELECT max(rowid) FROM tool_operations").fetchone()[0]
+    raw_rows: list[tuple[int, str, str, float, int]] = []
+    used_first_frontier = False
+    if mode == "enforce":
+        label = "tool_operations_retire"
+        stored = _history_meta(conn, "history_retention_frontier:" + label)
+        first = _history_meta(conn, "history_retention_frontier_first:" + label)
+        frontier = max(0, int(stored)) if stored is not None else 0
+        # 只读 outcome_json 之前的列（rowid, operation_id, status, settled_at），避免写锁外预读走 73KB 溢出页链。
+        query = ("SELECT rowid,operation_id,status,settled_at FROM tool_operations "
+                 "WHERE rowid>? ORDER BY rowid LIMIT ?")
+        items = 0
+        seen_ids: set[int] = set()
+        if first == "1":
+            used_first_frontier = True
+            f_rows = conn.execute(query, (frontier, max(1, max_rows // 2))).fetchall()
+            if f_rows:
+                frontier = f_rows[-1][0]
+            items += len(f_rows)
+            for r in f_rows:
+                if r[0] not in seen_ids:
+                    seen_ids.add(r[0])
+                    raw_rows.append((*r, items))
+        if items < max_rows:
+            cursor = _history_cursor(conn, label)
+            a_rows = conn.execute(query, (cursor, max_rows - items)).fetchall()
+            seen = None
+            for r in a_rows:
+                items += 1
+                seen = r[0]
+                if r[0] not in seen_ids:
+                    seen_ids.add(r[0])
+                    raw_rows.append((*r, items))
+            if seen is not None and seen > frontier:
+                frontier = seen
+        if items < max_rows:
+            t_rows = conn.execute(query, (frontier, max_rows - items)).fetchall()
+            for r in t_rows:
+                items += 1
+                if r[0] not in seen_ids:
+                    seen_ids.add(r[0])
+                    raw_rows.append((*r, items))
+    else:
+        start = _history_cursor(conn, _RETIRE_SHADOW_CURSOR)
+        s_rows = conn.execute(
+            "SELECT rowid,operation_id,status,settled_at FROM tool_operations WHERE rowid>? ORDER BY rowid LIMIT ?",
+            (start, max_rows),
+        ).fetchall()
+        for pos, r in enumerate(s_rows, start=1):
+            raw_rows.append((*r, pos))
+    candidates = [
+        (rowid, operation_id, settled_at, scan_pos)
+        for rowid, operation_id, status, settled_at, scan_pos in raw_rows
+        if status in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED)
+        and 0 < settled_at < cutoff
+        and rowid <= archived_through and rowid not in unarchived
+        and rowid != tail
+    ]
+    return candidates, used_first_frontier
+
+
 # LLM: S2-6：先跑一遍影子周期（只沿 rowid 单调前沿判定一次、只记账不删），完整跑完后才切到删除模式。
 #   影子周期与随后的第一个删除周期在静止数据上给出同一组行（数量与集合摘要都记在 metadata 的周期报告里）。
 #   删除模式沿瘦身同款的老化窗口加单调前沿扫描，近期或暂受保护的行在之后的轮次复判；删除时同一事务写墓碑
@@ -469,10 +545,25 @@ def _advance_retire_cycle(conn, *, keys, mode, retired, verdicts, complete, now)
 #   settled_at 做 CAS 删除。墓碑表或高水位表不在（维护入口只开既有库，不补表）时整步跳过。
 # 函数用途: 推进一片 tool_operations 删除合同，返回通道回执片段。
 def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None,
-                                         archived_through=None, unarchived=frozenset()) -> dict:
+                                         archived_through=None, unarchived=frozenset(),
+                                         owner_home: Path | None = None, audit_cutoff: float | None = None,
+                                         archive_guard=None, step_diagnostics: dict | None = None) -> dict:
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("历史保留批次条数必须是正整数")
     now = time.time() if now is None else now
+    if archive_guard is None and archived_through is not None and owner_home is not None and not conn.in_transaction:
+        from .runtime_archive import load_runtime_archive_view, prepare_runtime_archive_batch
+
+        view = load_runtime_archive_view(Path(owner_home))
+        if view is not None:
+            archived_through = view.highwater
+            unarchived = view.unarchived
+            preview, used_first = _preview_retire_candidates(
+                conn, cutoff=cutoff, max_rows=max_rows, archived_through=archived_through, unarchived=unarchived)
+            archive_guard = prepare_runtime_archive_batch(
+                Path(owner_home), view, [(r, op, st) for r, op, st, _ in preview], audit_cutoff=audit_cutoff)
+            if archive_guard.budget_stop_index is not None and archive_guard.budget_stop_index > 0 and not used_first:
+                max_rows = max(1, preview[archive_guard.budget_stop_index][3] - 1)
     with _history_transaction(conn):
         present = {row[0] for row in conn.execute(
             "SELECT name FROM sqlite_master WHERE type='table' "
@@ -499,8 +590,30 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
             complete = len(rows) < max_rows or conn.execute(
                 "SELECT 1 FROM tool_operations WHERE rowid>? LIMIT 1", (rows[-1][0],)).fetchone() is None
             items, cursor = len(rows), 0 if complete else rows[-1][0]
-        verdicts = _retire_verdicts(conn, rows, cutoff=cutoff, held=held_task_ids, archived_through=archived_through,
-                                    unarchived=unarchived)
+        precommit_state: dict = {}
+        precommit_errors: list[tuple[dict, int, str]] = []
+        protected_ids: set[str] = set()
+
+        def confirm_archive(rowid: int, operation_id: str, settled_at: float) -> tuple[bool, str]:
+            if archive_guard is None:
+                return True, ""
+            ok, reason, err = archive_guard.confirm_row(
+                rowid, operation_id, settled_at, audit_cutoff=audit_cutoff,
+                precommit_state=precommit_state, read_only_shadow=(mode != "enforce"))
+            if not ok:
+                protected_ids.add(operation_id)
+                if err is not None:
+                    precommit_errors.append((err, rowid, operation_id))
+            return ok, reason
+
+        verdicts = _retire_verdicts(
+            conn, rows, cutoff=cutoff, held=held_task_ids, archived_through=archived_through,
+            unarchived=unarchived, archive_confirm=confirm_archive if archive_guard is not None else None)
+        if step_diagnostics is not None:
+            step_diagnostics["protected_ids"] = protected_ids
+            step_diagnostics["precommit_errors"] = precommit_errors
+            step_diagnostics["manifest_changed"] = any(
+                v[1] == "archive_manifest_changed" for v in verdicts.values() if v[0] != "deletable")
         deletable = [row for row in rows if verdicts[row[1]][0] == "deletable"]
         fingerprints = _retire_fingerprints(conn, [row[1] for row in deletable])
         for row in deletable:
@@ -761,12 +874,13 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
     from ..memory_store.retention_scan import _load_policy
     from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
     from ..user_space.storage_lanes import (
+        STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
         STORAGE_LANE_SLICE_MS,
     )
     from .repository import RuntimeRepository
-    from .runtime_archive import runtime_archive_sealed_coverage
+    from .runtime_archive import load_runtime_archive_view, prepare_runtime_archive_batch
     from .schema import runtime_db_path
     from .task_tree_retention import (
         expire_tool_operation_tombstones_step,
@@ -803,11 +917,14 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
     # B2 rtdb（A02）：owner 开启无损迁移（主控清单存在）时，原地瘦身会让同一操作的冷热两份内容不一致，整步停用；到期行改为
     #   在已校验封存之后由删除合同移出热库（续点之下、不在待补封存表里才可删），窗口取瘦身与审计窗口中较早的一个。
     #   未开启时保留原行为。
-    archived = runtime_archive_sealed_coverage(Path(request.home.owner_home_dir))
+    owner_root = Path(request.home.owner_home_dir)
+    archive_view = load_runtime_archive_view(owner_root)
+    archived = (archive_view.highwater, archive_view.unarchived) if archive_view is not None else None
     if archived is None and int(getattr(request.config, "storage_migration_cpu_budget_percent", 0) or 0) > 0:
         # 无损迁移已开启但主控还没轮到本 owner 建清单：封存之前一行也不瘦身、不删除（覆盖按 0 计），
         #   免得迁移开始前旧行先被按原 TTL 改写或删掉。
         archived = (0, frozenset())
+    audit_cutoff = request.now - policy.audit_days * 86400 if policy.audit_days > 0 else None
     retire_days = policy.audit_days
     if archived is not None:
         windows = [days for days in (policy.tool_output_days_after_terminal, policy.audit_days) if days > 0]
@@ -853,6 +970,97 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
         batch = min(RETENTION_SCAN_SLICE_ENTRIES, allowance)
         remaining = batch
         pending = []
+        verified_segment_cache: dict = {}
+        archive_budget_state = {"bytes": 0}
+        archive_errors_by_key: dict[tuple[str, str], dict] = {}
+        archive_error_ops: dict[tuple[str, str], set[str]] = {}
+        all_protected_ids: set[str] = set()
+        archive_budget_deferred = False
+        manifest_reload_needed = False
+        current_archive_guard = None
+        current_step_diagnostics: dict | None = None
+
+        def merge_archive_error(err: dict, op_ids: tuple[str, ...], *, first_offset: int | None = None,
+                                end_offset: int | None = None) -> None:
+            key = (err["code"], err["path"])
+            ops = archive_error_ops.setdefault(key, set())
+            ops.update(op_ids)
+            entry = archive_errors_by_key.get(key)
+            if entry is None:
+                entry = {k: v for k, v in err.items() if k != "affected_operation_ids_sample"}
+                entry["affected_rows"] = len(ops) if ops else int(err.get("affected_rows") or 0)
+                if first_offset is not None:
+                    entry["first_offset"] = first_offset
+                if end_offset is not None:
+                    entry["end_offset"] = end_offset
+                entry["affected_operation_ids_sample"] = sorted(ops)[:5] if ops else list(
+                    err.get("affected_operation_ids_sample") or ())[:5]
+                archive_errors_by_key[key] = entry
+                return
+            if ops:
+                entry["affected_rows"] = len(ops)
+                entry["affected_operation_ids_sample"] = sorted(ops)[:5]
+            if first_offset is not None:
+                entry["first_offset"] = min(entry["first_offset"], first_offset) if "first_offset" in entry else first_offset
+            if end_offset is not None:
+                entry["end_offset"] = max(entry["end_offset"], end_offset) if "end_offset" in entry else end_offset
+
+        if archive_view is not None and archive_view.manifest_error is not None:
+            merge_archive_error(archive_view.manifest_error, ())
+
+        def prepare_step(step_table: str, step_days: int, step_limit: int, step_budget) -> tuple[int, bool]:
+            nonlocal archive_view, archived, current_archive_guard, current_step_diagnostics
+            nonlocal archive_budget_deferred, manifest_reload_needed
+            current_archive_guard = None
+            current_step_diagnostics = None
+            if step_table != "tool_operations_retire" or archive_view is None:
+                return step_limit, False
+            if manifest_reload_needed:
+                reloaded = load_runtime_archive_view(owner_root)
+                if reloaded is not None:
+                    archive_view = reloaded
+                    archived = (reloaded.highwater, reloaded.unarchived)
+                    if reloaded.manifest_error is not None:
+                        merge_archive_error(reloaded.manifest_error, ())
+                manifest_reload_needed = False
+            preview, used_first = _preview_retire_candidates(
+                conn, cutoff=request.now - step_days * 86400, max_rows=step_limit,
+                archived_through=archived[0], unarchived=archived[1])
+            current_archive_guard = prepare_runtime_archive_batch(
+                owner_root, archive_view, [(r, op, st) for r, op, st, _ in preview],
+                audit_cutoff=audit_cutoff, max_bytes=step_budget.max_bytes, deadline=step_budget.deadline,
+                verified_cache=verified_segment_cache, budget_state=archive_budget_state,
+            )
+            for err in current_archive_guard.errors_by_key.values():
+                protected_in_err = tuple(
+                    op for r, op, _, _ in preview
+                    if current_archive_guard.row_verdicts.get(r, ("", "", None))[0] == "keep"
+                    and current_archive_guard.row_verdicts[r][2] is not None
+                    and (current_archive_guard.row_verdicts[r][2].get("code"),
+                         current_archive_guard.row_verdicts[r][2].get("path")) == (err["code"], err["path"])
+                )
+                all_protected_ids.update(protected_in_err)
+                merge_archive_error(err, protected_in_err, first_offset=err.get("first_offset"),
+                                    end_offset=err.get("end_offset"))
+            current_step_diagnostics = {}
+            if current_archive_guard.budget_stop_index is not None:
+                archive_budget_deferred = True
+                if current_archive_guard.budget_stop_index == 0:
+                    return 0, True
+                if not used_first:
+                    return max(1, preview[current_archive_guard.budget_stop_index][3] - 1), False
+            return step_limit, False
+
+        def record_step_diagnostics(step_table: str) -> None:
+            nonlocal manifest_reload_needed
+            if step_table != "tool_operations_retire" or not current_step_diagnostics:
+                return
+            all_protected_ids.update(current_step_diagnostics.get("protected_ids") or ())
+            for err, rowid, op_id in current_step_diagnostics.get("precommit_errors") or ():
+                merge_archive_error(err, (op_id,), first_offset=rowid, end_offset=rowid)
+            if current_step_diagnostics.get("manifest_changed"):
+                manifest_reload_needed = True
+
         for index, (table, days, step) in enumerate(steps):
             if batch <= 0 or request.budget.remaining_ms() <= 0:
                 receipt.update(complete=False, deferred_reason="budget_exhausted")
@@ -863,6 +1071,11 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                 break
             # 首轮为后续类别预留条数：一批额度按剩余类别均分。
             limit = max(1, remaining // (len(steps) - index))
+            limit, skip_for_budget = prepare_step(table, days, limit, request.budget)
+            if skip_for_budget:
+                receipt.update(complete=False, deferred_reason="budget_exhausted")
+                pending.extend(steps[index:])
+                break
 
             def execute_step():
                 """在现有通道写门中借短事务，仅处理当前类别的终态行。"""
@@ -875,8 +1088,11 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                     kwargs["now"] = request.now
                     if table == "tool_operations_retire" and archived is not None:
                         kwargs.update(archived_through=archived[0], unarchived=archived[1])
+                        if current_archive_guard is not None:
+                            kwargs.update(audit_cutoff=audit_cutoff, archive_guard=current_archive_guard,
+                                          step_diagnostics=current_step_diagnostics)
                 elif table in ("task_trees_retire", "tool_result_blobs"):
-                    kwargs.update(now=request.now, owner_home=Path(request.home.owner_home_dir))
+                    kwargs.update(now=request.now, owner_home=owner_root)
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
             result = _run_write_within_budget(request, request.budget, execute_step)
@@ -885,9 +1101,13 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                 receipt.setdefault("deferred_reason", "busy")
                 pending.append((table, days, step))
                 break
+            record_step_diagnostics(table)
             receipt["cursor"][table] = result.get("cursor", "")
-            if not result.get("complete", True):
+            if not result.get("complete", True) or (table == "tool_operations_retire" and archive_budget_deferred):
                 pending.append((table, days, step))
+            if table == "tool_operations_retire" and archive_budget_deferred:
+                receipt.update(complete=False)
+                receipt.setdefault("deferred_reason", "budget_exhausted")
             remaining -= result.get("items", 0)
             for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
                         "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
@@ -910,6 +1130,11 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                     next_pending.extend(pending[index:])
                     break
                 limit = batch
+                limit, skip_for_budget = prepare_step(table, days, limit, lane)
+                if skip_for_budget:
+                    receipt.update(complete=False, deferred_reason="budget_exhausted")
+                    next_pending.extend(pending[index:])
+                    break
                 if index == 0 and report_pacing:
                     receipt["catchup_rounds"] += 1
                 result = _run_write_within_budget(request, lane, execute_step)
@@ -918,16 +1143,29 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                     receipt.setdefault("deferred_reason", "busy")
                     next_pending.extend(pending[index:])
                     break
+                record_step_diagnostics(table)
                 receipt["cursor"][table] = result.get("cursor", "")
-                if not result.get("complete", True):
+                if not result.get("complete", True) or (table == "tool_operations_retire" and archive_budget_deferred):
                     next_pending.append((table, days, step))
+                if table == "tool_operations_retire" and archive_budget_deferred:
+                    receipt.update(complete=False)
+                    receipt.setdefault("deferred_reason", "budget_exhausted")
                 for key in ("items", "bytes", "slimmed", "deleted_events", "deleted_llm_records",
                         "retired_tool_operations", "retire_candidates", "deleted_result_blobs", "retired_task_trees",
                         "task_tree_candidates", "expired_tombstones", "tombstone_candidates"):
                     if key in receipt:
                         receipt[key] += result.get(key, 0)
+                if archive_budget_deferred:
+                    next_pending.extend(pending[index + 1:])
+                    break
             pending = next_pending
         receipt["complete"] = not pending and receipt.get("deferred_reason") not in stop_reasons
+        if all_protected_ids:
+            receipt["protected"] = {"archive_unverified": len(all_protected_ids)}
+        if archive_errors_by_key:
+            receipt["errors"] = list(archive_errors_by_key.values())[:STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]
+            receipt["complete"] = False
+            receipt.setdefault("deferred_reason", "archive_coverage_unavailable")
         # B2 wave 2（F3）：有待办（含时间片用尽）的一拍不进页回收片；旧 NONE 大库在这里就留下 lane_pending 事实。
         if not receipt["complete"] and request.commit is None:
             state = _local_store_vacuum_state(conn)

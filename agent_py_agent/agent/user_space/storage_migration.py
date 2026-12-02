@@ -19,7 +19,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import open_readonly_file_beneath, unlink_file_beneath
+from ..common.nofollow_fs import NoFollowPathError, open_readonly_file_beneath, unlink_file_beneath
 
 # 清单相对 owner 根目录的位置；旧版本不读取该目录，回退后原布局保持有效。
 MANIFEST_PARTS = ("data", "storage-migration", "manifest.json")
@@ -276,11 +276,13 @@ def _resolve_binding(target: str | None) -> Callable | None:
 
 
 # LLM: 只认 owner 内、含日期目录、非链接的普通文件；按全文 SHA-256 与行数独立复核，不信任域入口自报。
-# 函数用途: 独立核验一个封存段并返回规范化记录。
-def verify_segment(owner_root: Path, segment: object) -> dict:
+# 函数用途: 独立核验一个封存段并返回规范化记录；可选按行回调，在同一次顺序读取中提取成员。
+def verify_segment(owner_root: Path, segment: object, *, on_line: Callable[[bytes], None] | None = None) -> dict:
     if not isinstance(segment, dict) or not isinstance(segment.get("relative_path"), str):
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment record shape")
-    record = _digest_owner_file(owner_root, segment["relative_path"], dated=True)
+    expected_bytes = segment.get("bytes") if type(segment.get("bytes")) is int else None
+    record = _digest_owner_file(owner_root, segment["relative_path"], dated=True,
+                                expected_bytes=expected_bytes, on_line=on_line)
     size, rows = record["bytes"], record["rows"]
     if segment.get("sha256") != record["sha256"] or segment.get("bytes", size) != size or segment.get("rows", rows) != rows:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"segment {record['relative_path']} does not match its receipt")
@@ -290,30 +292,61 @@ def verify_segment(owner_root: Path, segment: object) -> dict:
     return record
 
 
-# 函数用途: 复核 owner 内一个普通文件（相对路径、不越界、非链接，可要求日期目录），返回摘要、字节数与行数。
-def _digest_owner_file(owner_root: Path, relative_path: str, *, dated: bool) -> dict:
+# 函数用途: 复核 owner 内一个普通文件（相对路径、不越界、非链接，可要求日期目录），返回摘要、字节数、行数与文件身份。
+def _digest_owner_file(owner_root: Path, relative_path: str, *, dated: bool,
+                       expected_bytes: int | None = None,
+                       on_line: Callable[[bytes], None] | None = None) -> dict:
     root = Path(owner_root).resolve()
     relative = Path(relative_path)
-    if relative.is_absolute() or ".." in relative.parts:
+    if relative.is_absolute() or ".." in relative.parts or not relative.parts:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment path escapes owner root")
     if dated and not any(_DATE_PART.fullmatch(part) for part in relative.parts[:-1]):
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment path lacks a date directory")
     path = root / relative
     try:
         info = os.lstat(path)
+    except FileNotFoundError as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISSING", f"{type(exc).__name__}: {exc}") from exc
     except OSError as exc:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", f"{type(exc).__name__}: {exc}") from exc
     if not stat.S_ISREG(info.st_mode) or path.resolve().parent != path.parent.resolve() or not path.resolve().is_relative_to(root):
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment is not a regular file inside the owner root")
+    if expected_bytes is not None and info.st_size != expected_bytes:
+        kind = "short" if info.st_size < expected_bytes else "oversized"
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
+                                    f"segment {relative.as_posix()} is {kind}: {info.st_size} != {expected_bytes}")
     digest = hashlib.sha256()
     rows = 0
     size = 0
-    with path.open("rb") as handle:
+    pending = bytearray()
+    try:
+        descriptor = open_readonly_file_beneath(root, tuple(relative.parts))
+    except FileNotFoundError as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISSING", f"{type(exc).__name__}: {exc}") from exc
+    except (NoFollowPathError, OSError) as exc:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", f"{type(exc).__name__}: {exc}") from exc
+    with os.fdopen(descriptor, "rb") as handle:
+        opened = os.fstat(handle.fileno())
+        if (opened.st_dev, opened.st_ino) != (info.st_dev, info.st_ino):
+            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
+                                        f"segment {relative.as_posix()} changed before verification")
         while chunk := handle.read(_SEGMENT_READ_CHUNK_BYTES):
             digest.update(chunk)
             rows += chunk.count(b"\n")
             size += len(chunk)
-    return {"relative_path": relative.as_posix(), "sha256": digest.hexdigest(), "bytes": size, "rows": rows}
+            if on_line is not None:
+                pending.extend(chunk)
+                start = 0
+                while (newline := pending.find(b"\n", start)) != -1:
+                    on_line(bytes(pending[start:newline]))
+                    start = newline + 1
+                if start:
+                    del pending[:start]
+        if on_line is not None and pending:
+            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH",
+                                        f"segment {relative.as_posix()} ends with an incomplete line")
+    return {"relative_path": relative.as_posix(), "sha256": digest.hexdigest(), "bytes": size, "rows": rows,
+            "file_identity": (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)}
 
 
 # LLM: 原像由调度域一次性留存、永不覆盖；这里取其回执并独立复核字节摘要，失败只记错误、不影响各域推进。
@@ -1344,6 +1377,30 @@ def _retire_runtime_if_due(owner_root: Path, key: str, checkpoint: dict, small: 
     return retired, failure
 
 
+# 函数用途: 合并经策略正式退役的运行段偏移区间，保证集合紧凑有序。
+def _merge_retired_ranges(existing: object, removed: list[dict]) -> list[list[int]]:
+    intervals: list[tuple[int, int]] = []
+    if isinstance(existing, list):
+        for pair in existing:
+            if (isinstance(pair, (list, tuple)) and len(pair) == 2
+                    and type(pair[0]) is int and type(pair[1]) is int and pair[0] <= pair[1]):
+                intervals.append((pair[0], pair[1]))
+    for item in removed:
+        first, end = item.get("first_offset"), item.get("end_offset")
+        if type(first) is int and type(end) is int and first <= end:
+            intervals.append((first, end))
+    if not intervals:
+        return []
+    intervals.sort()
+    merged: list[list[int]] = [[intervals[0][0], intervals[0][1]]]
+    for lo, hi in intervals[1:]:
+        if lo <= merged[-1][1] + 1:
+            merged[-1][1] = max(merged[-1][1], hi)
+        else:
+            merged.append([lo, hi])
+    return merged
+
+
 # LLM: user Decision 1：只退役运行域 data/runtime/archive/<YYYY-MM>/ 下、封存时刻 + audit_days 已过的段。有按任务的 legal hold
 #   时逐段读出各行的 agent_run_id，属于被 hold 的任务（或身份链不可判定）的段保留；读段字节以一片字节预算为界（至少一段）。
 #   顺序：检查点先记待删意图 -> 清单发布（段记录移入紧凑退役摘要：段数、行数、字节、覆盖到的最大偏移与摘要链）-> 删文件、
@@ -1399,11 +1456,14 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
         for item in removed:
             digest = _chain(digest, f"{item.get('relative_path')}:{item.get('sha256')}")
         offsets = [int(item["end_offset"]) for item in removed if type(item.get("end_offset")) is int]
+        ranges = _merge_retired_ranges(summary.get("ranges"), removed)
         summary.update(segments=int(summary.get("segments") or 0) + len(removed),
                        rows=int(summary.get("rows") or 0) + sum(int(item.get("rows") or 0) for item in removed),
                        bytes=int(summary.get("bytes") or 0) + sum(int(item.get("bytes") or 0) for item in removed),
                        highwater=max([int(summary.get("highwater") or 0), *offsets]), digest=digest, at=now,
                        audit_days=int(policy.audit_days))
+        if ranges:
+            summary["ranges"] = ranges
         entry.update(sealed_segments=[item for item in entry.get("sealed_segments", [])
                                       if item.get("relative_path") not in gone], retired=summary)
         data["domains"]["runtime"] = entry
