@@ -117,7 +117,7 @@ def _measure_load(case, monkeypatch):
         thread = case.store.threads.require(case.thread_id)
         source = load_conversation_compact_source(case.agent, case.store, thread, exclude_request_id='current',
                                                   scope=THREAD_COMPACT_SCOPE, selector_factory=selector_factory)
-    return counts, len(source.messages.addresses)
+    return counts, tuple(source.messages.addresses)
 
 
 def test_pinned_thread_load_and_commit_skip_ledger_rescans_and_per_row_lookups(compact_case, monkeypatch):
@@ -146,12 +146,22 @@ def test_pinned_thread_load_and_commit_skip_ledger_rescans_and_per_row_lookups(c
         commit_gets.append(gets[0])
         if generation in (3, 12):
             measured[generation] = _measure_load(case, monkeypatch)
+    proof = case.root / 'compact' / 'evidence' / case.thread_id / '.transcript-coverage.v1.json'
+    assert proof.exists()
+    proof.unlink()
+    measured['no_proof'] = _measure_load(case, monkeypatch)
     print('B2_COMPACT_LOAD_MEASUREMENT', measured, 'commit_gets', commit_gets)
     # 活动任务pin仍按原合同冻结其后缀（不冷转）。
     assert thread.metadata['compact_transcript_maintenance']['error_type'] == 'task_pin'
-    assert path.read_bytes().count(b'\n') == 12 * per_generation
+    hot_rows = path.read_bytes().count(b'\n')
+    assert hot_rows == 12 * per_generation
     (small, small_rows), (large, large_rows) = measured[3], measured[12]
-    assert small_rows == large_rows == 1
+    full, full_rows = measured['no_proof']
+    # 覆盖证明只省工作不改结果：与删除证明后的完整选择逐地址相同。
+    assert len(large_rows) == 1 and large_rows == full_rows
+    # 选择器、覆盖批量键只随未覆盖行与新尾增长，不随被pin冻结的已覆盖热历史增长；无证明时回到逐行全量。
+    assert large['selector'] <= per_generation and large['keys'] <= per_generation, measured
+    assert full['selector'] == hot_rows, measured
     # head检查点按提交时以同一校验器发表的持久地址寻址，加载不再全量重扫并重核热账本。
     assert small['ledger_scans'] == large['ledger_scans'] == 0, measured
     # 提交路径对本代来源ID批量查询覆盖索引，逐键查询次数不随每代行数或热区增长。
@@ -208,3 +218,30 @@ def test_batched_coverage_lookup_honours_an_interrupt_during_the_batch(compact_c
                                          scope=THREAD_COMPACT_SCOPE, interrupt_check=lambda: interrupted[0])
     # 中断在批量下降读第一个节点前生效，不把窗口外候选全部查完。
     assert interrupted[0] and loads_after_interrupt[0] == 0
+
+
+def test_coverage_proof_is_ignored_when_a_proven_row_changes_in_place(compact_case, monkeypatch):
+    import json
+
+    case = compact_case
+    case.agent.conversation_store = case.store
+    case.agent.backend.max_tokens = 128
+    case.agent.prompts = SimpleNamespace(build=lambda prompt, *_a, **_k: prompt)
+    case.agent.config = SimpleNamespace(model_context_window_tokens=200_000, memory_compact_remote_enabled=False)
+    case.store.tasks.bind({'thread_id': case.thread_id, 'task_id': 'long-task', 'status': 'active'})
+    rows = _append_rows(case, 40, metadata_by_row={0: {'task_id': 'long-task'}})
+    _commit(case, rows)
+    path = case.store.storage.message_path(case.thread_id)
+    proven, _ = _measure_load(case, monkeypatch)
+    lines = path.read_bytes().splitlines(keepends=True)
+    content = json.loads(lines[5])['content']
+    for encoded in (json.dumps(content, ensure_ascii=False).encode(), json.dumps(content).encode()):
+        if encoded in lines[5]:
+            # 同长度原位改写一条已证覆盖行：文件身份不变，但逐行摘要链不再相符。
+            lines[5] = lines[5].replace(encoded, json.dumps('x' * (len(encoded) - 2)).encode())
+            break
+    with path.open('r+b') as handle:
+        handle.write(b''.join(lines))
+    changed, selected = _measure_load(case, monkeypatch)
+    assert proven['selector'] == 1
+    assert changed['selector'] == 40 and len(selected) == 1
