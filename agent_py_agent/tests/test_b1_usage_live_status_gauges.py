@@ -189,6 +189,8 @@ def test_finalize_keeps_completed_turn_when_usage_settle_fails(tmp_path, caplog,
     assert "MODEL_USAGE_SETTLE_FAILED" in caplog.text
     assert type(error).__name__ in caplog.text
     assert f"thread_id={thread.thread_id}" in caplog.text and "request_id=request" in caplog.text
+    # 只有宿主写成的账本损坏文案进日志（可定位字段）；其它异常不带原文。
+    assert ("regressed: x" in caplog.text) is isinstance(error, DataCorruptionError)
 
 
 def test_finalize_still_propagates_interrupts_raised_while_settling_usage(tmp_path, monkeypatch):
