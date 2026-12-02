@@ -488,6 +488,19 @@ def _with_runtime_facts(receipt, facts):
     return receipt
 
 
+# LLM: owner 策略里 audit_days 显式为 0（或负数）表示关闭该类别，封存段一律不退休；共享 override 只接受 1..上限，
+#   因此先在本模块读原值区分“关闭”和“未配置/非法”（后者沿用 override 的默认回退），不改共享注册表。
+# 函数用途: 返回封存段保留天数，0 表示不退休。
+def _segment_audit_days(home, override, default):
+    from ..common.json_io import read_json_object_report
+
+    report = read_json_object_report(Path(home.owner_retention_json), context='tool_outputs.audit_days')
+    value = report.payload.get('audit_days') if report.load_error is None else None
+    if type(value) is int and value <= 0:
+        return 0
+    return override(home, 'audit_days', default)
+
+
 # LLM: 正文一轮扫描完成后的休息期才推进主索引压缩/封存段退休，独占本片预算；压缩进行中回执未完成，调度器继续给片。
 #   冷行判定与正文退休同一 tool_output_days 截止点；封存段按 owner retention 的 audit_days 退休。
 # 函数用途: 推进 owner 主工具索引的有界压缩，并把计量与错误合并进通道回执。
@@ -501,7 +514,7 @@ def _with_index_segments(request, receipt, days):
     )
     from .tool_output_index_segments import maintain_tool_output_index
 
-    audit_days = owner_retention_override(request.home, 'audit_days', MemoryRetentionPolicy.audit_days)
+    audit_days = _segment_audit_days(request.home, owner_retention_override, MemoryRetentionPolicy.audit_days)
     budget = request.budget.capped(items=STORAGE_LANE_SLICE_ENTRIES, size=STORAGE_LANE_SLICE_BYTES, ms=STORAGE_LANE_SLICE_MS)
     report = maintain_tool_output_index(request, days=days, audit_days=audit_days, budget=budget)
     receipt['items'] += report['items']

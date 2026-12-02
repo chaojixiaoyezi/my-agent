@@ -2,6 +2,7 @@
 # 模块用途: 覆盖主工具索引有界压缩、行守恒、热行保留、续跑、并发追加、隐式读者透明与封存段按 audit_days 退休。
 import hashlib
 import json
+import os
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -74,7 +75,7 @@ def _request(home, now, cursor):
 def _drain(home, now, cursor=None, *, limit=400):
     cursor, receipts = cursor or {}, []
     for _ in range(limit):
-        resting = 'next_pass_at' in cursor
+        resting = cursor.get('next_pass_at', 0) > now.timestamp()
         receipt = validate_lane_receipt(retention.maintain_owner_tool_outputs_lane(_request(home, now, cursor)))
         receipts.append(receipt)
         cursor = json.loads(json.dumps(receipt['cursor']))
@@ -175,8 +176,64 @@ def test_sealed_segments_retire_by_audit_days_only(aged):
                                  StorageLaneBudget(128, None, None), False, False, None, None)
     receipt = validate_lane_receipt(retention.maintain_owner_tool_outputs_lane(request))
     assert receipt['deleted_items'] == len(names) and receipt['freed_bytes'] > 0
-    assert tool_output_paths.read_tool_output_index_manifest(directory)['segments'] == []
+    current = [item['name'] for item in tool_output_paths.read_tool_output_index_manifest(directory)['segments']]
+    assert not set(names) & set(current)
     assert not any((directory / name).exists() for name in names)
     owner = home.owner_home_dir
     assert (owner / 'AGENTS.md').exists() and (owner / 'SOUL.md').exists()
     assert len(list(directory.glob('sample-*.json'))) == 24 and (directory / 'index.jsonl').exists()
+
+
+def test_one_short_write_keeps_every_row(aged, monkeypatch):
+    home, now, directory, lines, _ = aged
+    real_write, state = os.write, {'short': 0}
+
+    # LLM: 只让第一次大块写短 1000 字节并如实返回短计数，之后透传；模拟内核短写而不伪造失败。
+    # 函数用途: 注入一次真实语义的短写。
+    def short_write(descriptor, data):
+        if not state['short'] and len(data) > 4096:
+            state['short'] = len(data) - 1000
+            return real_write(descriptor, bytes(data[:state['short']]))
+        return real_write(descriptor, data)
+
+    monkeypatch.setattr(os, 'write', short_write)
+    _drain(home, now)
+    monkeypatch.setattr(os, 'write', real_write)
+    assert state['short']
+    primary = (directory / 'index.jsonl').read_text().splitlines(keepends=True)
+    _, sealed = _sealed_lines(directory)
+    assert '\x00' not in ''.join(primary)
+    assert sorted(primary + sealed) == sorted(lines)
+
+
+def test_audit_days_zero_disables_segment_retirement(aged):
+    home, now, directory, _, _ = aged
+    _drain(home, now)
+    names = [item['name'] for item in _sealed_lines(directory)[0]['segments']]
+    Path(home.owner_retention_json).parent.mkdir(parents=True, exist_ok=True)
+    Path(home.owner_retention_json).write_text(json.dumps({'audit_days': 0}))
+    later = now + timedelta(days=400)
+    request = StorageLaneRequest('tool_outputs', home, later.timestamp(), {'next_pass_at': later.timestamp() + 1},
+                                 StorageLaneBudget(128, None, None), False, False, None, None)
+    receipt = validate_lane_receipt(retention.maintain_owner_tool_outputs_lane(request))
+    assert not receipt.get('deleted_items')
+    current = [item['name'] for item in _sealed_lines(directory)[0]['segments']]
+    assert set(names) <= set(current)
+    assert all((directory / name).exists() for name in names)
+
+
+def test_quiet_index_seals_rows_once_they_age_without_repeated_passes(aged):
+    home, now, directory, lines, _ = aged
+    _, cursor = _drain(home, now)
+    first = (directory / 'index.jsonl').read_text().splitlines(keepends=True)
+    manifest = tool_output_paths.read_tool_output_index_manifest(directory)
+    assert manifest['next_due_at'] <= (now + timedelta(days=2)).timestamp()
+    later = now + timedelta(days=40)
+    _, cursor = _drain(home, later, cursor)
+    second = (directory / 'index.jsonl').read_text().splitlines(keepends=True)
+    _, sealed = _sealed_lines(directory)
+    assert len(second) < len(first) // 2
+    assert sorted(second + sealed) == sorted(lines)
+    # 剩余热行都受保护或仍未到期：同一时刻再跑不再触发整轮读取。
+    receipts, _ = _drain(home, later, cursor)
+    assert len(receipts) == 1 and receipts[0]['bytes'] == 0

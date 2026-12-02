@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import math
 import os
 import stat
 from datetime import datetime, timezone
@@ -40,13 +41,24 @@ def _identity(directory: int, name: str) -> list[int] | None:
     return [info.st_dev, info.st_ino]
 
 
-# LLM: 清单是压缩进度与段登记的唯一耐久事实；同目录临时叶 fsync 后原子替换，再 fsync 目录。
+# LLM: os.write 可以短写；循环直到全部字节被内核接受，零字节进展视为错误抛出，调用方不得在此之前推进任何检查点。
+# 函数用途: 把一段字节完整写入 FD，写不完整即抛 OSError。
+def _write_all(descriptor: int, data: bytes) -> None:
+    view = memoryview(data)
+    while view:
+        written = os.write(descriptor, view)
+        if written <= 0:
+            raise OSError('short write without progress')
+        view = view[written:]
+
+
+# LLM: 清单是压缩进度与段登记的唯一耐久事实；同目录临时叶完整写入并 fsync 后原子替换，再 fsync 目录。
 # 函数用途: 原子发布封存段清单。
 def _write_manifest(directory: int, manifest: dict) -> None:
     data = json.dumps(manifest, ensure_ascii=False, sort_keys=True, separators=(',', ':')).encode('utf-8')
     descriptor = os.open(_MANIFEST_TMP, os.O_WRONLY | os.O_CREAT | os.O_TRUNC | _NOFOLLOW, 0o600, dir_fd=directory)
     try:
-        os.write(descriptor, data)
+        _write_all(descriptor, data)
         os.fsync(descriptor)
     finally:
         os.close(descriptor)
@@ -54,10 +66,14 @@ def _write_manifest(directory: int, manifest: dict) -> None:
     os.fsync(directory)
 
 
-# 函数用途: 以 nofollow 方式打开目录 FD 下的临时叶用于写，并截断到清单记录的长度（丢弃崩溃后未登记的尾巴）。
+# LLM: 只允许截短（丢弃崩溃后未登记的尾巴），绝不把短于清单记录的临时叶用零补齐。
+# 函数用途: 以 nofollow 方式打开目录 FD 下的临时叶用于写，并截断到清单记录的长度。
 def _open_tmp(directory: int, name: str, size: int, *, create: bool) -> int:
     flags = os.O_RDWR | _NOFOLLOW | (os.O_CREAT | os.O_TRUNC if create else 0)
     descriptor = os.open(name, flags, 0o600, dir_fd=directory)
+    if os.fstat(descriptor).st_size < size:
+        os.close(descriptor)
+        raise ValueError('compaction temp file shorter than recorded')
     os.ftruncate(descriptor, size)
     os.lseek(descriptor, size, os.SEEK_SET)
     return descriptor
@@ -100,17 +116,20 @@ def _seal(directory: int, descriptor: int, pending: dict, seq: int) -> dict:
 
 
 # LLM: 冷行要同时满足：可解析时间早于截止点、attempt 有身份、正文包装（若有）已不存在；其余（坏行、无身份、存活正文、
-#   未知 attempt）一律留在主索引。attempt 终态由调用方批量核对，这里只返回待核 attempt。
-# 函数用途: 初判一行索引是否可能为冷行，返回待核 attempt_id 或 None（保留为热行）。
-def _cold_attempt(raw: bytes, directory: int, cutoff: float) -> tuple[str, str] | None:
+#   未知 attempt）一律留在主索引。attempt 终态由调用方批量核对，这里只返回待核 attempt。仅因“未到期”留下的行
+#   返回 ('', 到期时刻)，供清单记账下次到期时间；其它保留原因不记账，不会每片触发整轮重扫。
+# 函数用途: 初判一行索引：返回 (attempt_id, 创建日) 待核冷行、('', 到期时刻) 未到期行，或 None（其它原因留热）。
+def _cold_attempt(raw: bytes, directory: int, cutoff: float, days: int) -> tuple[str, object] | None:
     try:
         row = json.loads(raw)
         created = _instant(str(row.get('created_at') or ''))
     except (ValueError, TypeError, AttributeError, OverflowError, UnicodeError):
         return None
     attempt = row.get('attempt_id')
-    if not isinstance(attempt, str) or not attempt or created.timestamp() > cutoff:
+    if not isinstance(attempt, str) or not attempt:
         return None
+    if created.timestamp() > cutoff:
+        return '', created.timestamp() + days * 86400
     path = row.get('path')
     if path:
         if not isinstance(path, str):
@@ -130,8 +149,9 @@ def _cold_attempt(raw: bytes, directory: int, cutoff: float) -> tuple[str, str] 
 
 # LLM: 只处理完整 LF 行；单拍至少一块保证前进，之后按通道字节与时间预算停；attempt 终态每片只做一次只读批查。
 # 函数用途: 从清单记录的偏移续读主索引，把热行写入新主索引临时叶、冷行写入段临时叶，满段或追平时封段。
-def _copy_slice(directory, source, manifest, budget, cutoff, home, report) -> int:
+def _copy_slice(directory, source, manifest, budget, days, now, home, report) -> int:
     pending = manifest['pending']
+    cutoff = now - days * 86400
     size = os.fstat(source).st_size
     offset, lines = pending['offset'], []
     while offset < size:
@@ -146,34 +166,47 @@ def _copy_slice(directory, source, manifest, budget, cutoff, home, report) -> in
             window *= 2
         if not end:
             break
-        chunk = data[:end].splitlines(keepends=True)
-        lines.extend((line, _cold_attempt(line, directory, cutoff)) for line in chunk)
+        chunk = [part + b'\n' for part in data[:end - 1].split(b'\n')]
+        lines.extend((line, _cold_attempt(line, directory, cutoff, days)) for line in chunk)
         report['bytes'] += end
         report['items'] += 1
         offset += end
-    ids = {verdict[0] for _, verdict in lines if verdict is not None}
+    ids = {verdict[0] for _, verdict in lines if verdict is not None and verdict[0]}
     states = _attempt_states(home, ids) if ids else {}
-    hot_chunks, cold_chunks = [], []
+    hot_chunks, cold_chunks, cold_days, due_at = [], [], [], []
     for line, verdict in lines:
+        if verdict is not None and not verdict[0]:
+            hot_chunks.append(line)
+            due_at.append(verdict[1])
+            continue
         state = None if verdict is None or states is None else states.get(verdict[0])
         if state is None or state[0] not in _ENDED_ATTEMPT_STATUSES or not 0 < state[1] <= cutoff:
             hot_chunks.append(line)
+            if state is not None and state[0] in _ENDED_ATTEMPT_STATUSES and state[1] > cutoff:
+                due_at.append(state[1] + days * 86400)
             continue
         cold_chunks.append(line)
-        pending['cold_rows'] += 1
-        pending['cold_first'] = min(pending['cold_first'] or verdict[1], verdict[1])
-        pending['cold_last'] = max(pending['cold_last'], verdict[1])
+        cold_days.append(verdict[1])
+    hot_data, cold_data = b''.join(hot_chunks), b''.join(cold_chunks)
     hot = _open_tmp(directory, _COMPACT_TMP, pending['hot_bytes'], create=False)
     try:
-        os.write(hot, b''.join(hot_chunks))
+        _write_all(hot, hot_data)
         os.fsync(hot)
     finally:
         os.close(hot)
     cold = _open_tmp(directory, _SEALED_TMP, pending['cold_bytes'], create=pending['cold_bytes'] == 0)
     try:
-        os.write(cold, b''.join(cold_chunks))
-        pending['hot_bytes'] += sum(map(len, hot_chunks))
-        pending['cold_bytes'] += sum(map(len, cold_chunks))
+        _write_all(cold, cold_data)
+        os.fsync(cold)
+        # 两个临时叶的字节都已完整写入并刷盘，此后才推进内存检查点；清单由调用方随后原子发布。
+        pending['hot_bytes'] += len(hot_data)
+        pending['cold_bytes'] += len(cold_data)
+        pending['cold_rows'] += len(cold_days)
+        if cold_days:
+            pending['cold_first'] = min(pending['cold_first'] or min(cold_days), min(cold_days))
+            pending['cold_last'] = max(pending['cold_last'], max(cold_days))
+        if due_at:
+            pending['next_due_at'] = min(pending.get('next_due_at') or math.inf, min(due_at))
         pending['offset'] = offset
         if pending['cold_bytes'] and (pending['cold_bytes'] >= ARTIFACT_OFFSET_MIN_BYTES or offset >= size):
             pending['segments'].append(_seal(directory, cold, pending, manifest['next_seq']))
@@ -200,10 +233,12 @@ def _swap(directory, primary_path: Path, manifest) -> bool:
             try:
                 offset = pending['offset']
                 while chunk := os.pread(source, ARTIFACT_OFFSET_SCAN_CHUNK_BYTES, offset):
-                    os.write(hot, chunk)
+                    _write_all(hot, chunk)
                     offset += len(chunk)
                 os.fsync(hot)
                 size = os.fstat(hot).st_size
+                if size != pending['hot_bytes'] + offset - pending['offset']:
+                    raise OSError('compaction tail copy incomplete')
             finally:
                 os.close(hot)
         finally:
@@ -216,13 +251,20 @@ def _swap(directory, primary_path: Path, manifest) -> bool:
     return True
 
 
-# 函数用途: 把进行中压缩的段并入已封存段，记录新主索引大小作为下次压缩的摊还基线。
+# LLM: 记录新主索引大小（增长摊还基线）与最早到期时刻（安静主索引按保留策略到期后再整理的耐久游标）。
+# 函数用途: 把进行中压缩的段并入已封存段并发布下次压缩的两个触发基线。
 def _finish(directory: int, manifest: dict, size: int) -> None:
     pending = manifest.pop('pending')
     manifest['segments'].extend(pending['segments'])
     manifest['compacted_bytes'] = size
+    due = pending.get('next_due_at')
+    if due is None:
+        manifest.pop('next_due_at', None)
+    else:
+        manifest['next_due_at'] = due
     _write_manifest(directory, manifest)
     _discard(directory, _SEALED_TMP)
+    _discard(directory, _COMPACT_TMP)
 
 
 # LLM: 源主索引仍在时进行中段的行都还在主索引里，先撤清单再删段；主索引已被未知写者替换时保留段（宁可重复不丢行）。
@@ -243,8 +285,7 @@ def _abandon(directory: int, manifest: dict, primary: list[int] | None) -> None:
 # LLM: 段内都是无存活正文的冷行，最末行日期早于 audit_days 才退休；先改清单再删叶，读者对缺失段按空索引处理。
 # 函数用途: 按 audit_days 退休过期封存段，返回删除条数与释放字节。
 def _retire_segments(directory: int, manifest: dict, now: float, audit_days: int) -> tuple[int, int]:
-    cutoff = datetime.fromtimestamp(now - audit_days * 86400, timezone.utc).date().isoformat()
-    expired = [item for item in manifest['segments'] if str(item.get('last_day') or '9999') < cutoff]
+    expired = _expired_segments(manifest, now, audit_days)
     if not expired:
         return 0, 0
     names = {item['name'] for item in expired}
@@ -263,7 +304,27 @@ def _retire_segments(directory: int, manifest: dict, now: float, audit_days: int
     return len(names), freed
 
 
-# LLM: 主索引超过 ARTIFACT_OFFSET_MIN_BYTES 且至少是上次压缩后大小的两倍才开新一轮（每字节摊还 O(1) 次重写）；
+# LLM: audit_days<=0 是 owner 策略的“关闭该类别”，此时不退休任何封存段；只比 UTC 日期字符串。
+# 函数用途: 返回已超过 audit_days 的封存段条目。
+def _expired_segments(manifest: dict, now: float, audit_days: int) -> list[dict]:
+    if audit_days <= 0:
+        return []
+    cutoff = datetime.fromtimestamp(now - audit_days * 86400, timezone.utc).date().isoformat()
+    return [item for item in manifest.get('segments') or [] if str(item.get('last_day') or '9999') < cutoff]
+
+
+# LLM: 增长触发：主索引超过 ARTIFACT_OFFSET_MIN_BYTES 且至少是上次压缩后大小的两倍；到期触发：上轮记下的最早到期时刻已过。
+#   两者都要求主索引不小于 ARTIFACT_OFFSET_MIN_BYTES；仍受保护的行不记到期，不会每片触发整轮重扫。
+# 函数用途: 判断是否应开始新一轮主索引压缩。
+def _compaction_due(manifest: dict, size: int, now: float) -> bool:
+    if size < ARTIFACT_OFFSET_MIN_BYTES:
+        return False
+    due = manifest.get('next_due_at')
+    return size >= 2 * int(manifest.get('compacted_bytes') or 0) or (
+        type(due) in (int, float) and due <= now)
+
+
+# LLM: 主索引超过 ARTIFACT_OFFSET_MIN_BYTES 且增长或到期才开新一轮（每字节摊还 O(1) 次重写）；
 #   单拍只做一段有界工作，全部写入经 request.run_write 写门；任何身份不符都放弃本轮而不是猜测。
 # 函数用途: 在 tool_outputs 通道里推进一次主索引压缩/段退休，返回计量与错误。
 def maintain_tool_output_index(request, *, days: int, audit_days: int, budget) -> dict:
@@ -299,14 +360,13 @@ def _due(directory, home, now, audit_days) -> bool:
         if _identity(directory, TOOL_OUTPUT_SEALED_MANIFEST_NAME) is not None:
             return True
         manifest = {}
-    cutoff = datetime.fromtimestamp(now - audit_days * 86400, timezone.utc).date().isoformat()
-    if manifest.get('pending') or any(str(item.get('last_day') or '9999') < cutoff for item in manifest.get('segments') or []):
+    if manifest.get('pending') or _expired_segments(manifest, now, audit_days):
         return True
     try:
         size = os.stat(_PRIMARY, dir_fd=directory, follow_symlinks=False).st_size
     except FileNotFoundError:
         return False
-    return size >= max(ARTIFACT_OFFSET_MIN_BYTES, 2 * int(manifest.get('compacted_bytes') or 0))
+    return _compaction_due(manifest, size, now)
 
 
 # 函数用途: 写门内执行一次段退休与压缩推进。
@@ -336,7 +396,7 @@ def _advance(directory, home, now, days, audit_days, budget, report) -> None:
         return
     else:
         size = os.stat(_PRIMARY, dir_fd=directory, follow_symlinks=False).st_size
-        if size < max(ARTIFACT_OFFSET_MIN_BYTES, 2 * int(manifest.get('compacted_bytes') or 0)):
+        if not _compaction_due(manifest, size, now):
             return
         _discard(directory, _SEALED_TMP)
         tmp = _open_tmp(directory, _COMPACT_TMP, 0, create=True)
@@ -354,9 +414,14 @@ def _advance(directory, home, now, days, audit_days, budget, report) -> None:
             _abandon(directory, manifest, [info.st_dev, info.st_ino])
             report['pending'] = False
             return
-        size = _copy_slice(directory, source, manifest, budget, now - days * 86400, home, report)
+        size = _copy_slice(directory, source, manifest, budget, days, now, home, report)
     finally:
         os.close(source)
+    if pending['offset'] >= size and not pending['segments']:
+        # 本轮没有任何冷行：不重写主索引，只发布新的增长基线与到期游标。
+        _finish(directory, manifest, size)
+        report['pending'] = False
+        return
     _write_manifest(directory, manifest)
     if pending['offset'] >= size and _swap(directory, tool_output_root(home) / _PRIMARY, manifest):
         report['pending'] = False
