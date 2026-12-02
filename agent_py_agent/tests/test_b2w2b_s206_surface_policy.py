@@ -264,6 +264,7 @@ def test_host_turn_surface_comes_only_from_agreeing_child_records(tmp_path):
     from agent_py_agent.agent.conversation.models import WakeSignal
     from agent_py_agent.agent.conversation.runtime import (
         BackgroundRunRequest,
+        GoalRuntimeContext,
         _batched_wake_signal,
         _host_turn_tool_surface,
     )
@@ -289,21 +290,55 @@ def test_host_turn_surface_comes_only_from_agreeing_child_records(tmp_path):
             return BackgroundRunRequest(thread_id="thread-s206", task_id="root-s206", reason=reason,
                                         wake_signal=_batched_wake_signal(signals).to_dict())
 
-        assert _host_turn_tool_surface(agent, wake(first)) == "console"
-        assert _host_turn_tool_surface(agent, wake(first, second)) == "console"
-        assert _host_turn_tool_surface(agent, wake(first, generic)) == "", "子代理接入面不一致按通用接入面"
-        assert _host_turn_tool_surface(agent, wake(generic, first)) == ""
-        assert _host_turn_tool_surface(agent, wake(first, reason="thread_goal_continue")) == ""
-        assert _host_turn_tool_surface(agent, wake(generic, metadata={"tool_surface": "console"})) == ""
+        no_goal = GoalRuntimeContext()
+        assert _host_turn_tool_surface(agent, wake(first), no_goal) == "console"
+        assert _host_turn_tool_surface(agent, wake(first, second), no_goal) == "console"
+        assert _host_turn_tool_surface(agent, wake(first, generic), no_goal) == "", "子代理接入面不一致按通用接入面"
+        assert _host_turn_tool_surface(agent, wake(generic, first), no_goal) == ""
+        assert _host_turn_tool_surface(agent, wake(first, reason="thread_goal_continue"), no_goal) == "", \
+            "目标续跑只认核实的目标记录，信封里的子代理编号不算"
+        assert _host_turn_tool_surface(agent, wake(generic, metadata={"tool_surface": "console"}), no_goal) == ""
         missing = BackgroundRunRequest(thread_id="thread-s206", reason="subagent_runner_finished",
                                        wake_signal={"source_agent_id": "subagent-missing"})
-        assert _host_turn_tool_surface(agent, missing) == "", "读不出的记录不能证明接入面"
+        assert _host_turn_tool_surface(agent, missing, no_goal) == "", "读不出的记录不能证明接入面"
         fallback = BackgroundRunRequest(thread_id="thread-s206", reason="subagent_runner_finished",
                                         wake_signal={"kind": "observation_fallback",
                                                      "source_agent_ids": [first.id, generic.id]})
-        assert _host_turn_tool_surface(agent, fallback) == ""
+        assert _host_turn_tool_surface(agent, fallback, no_goal) == ""
     finally:
         agent.tools.close_mcp_clients()
+
+
+# 函数用途: 验证持续目标续跑只按本回合已核实的活跃目标记录上宿主写入的接入面绑定：键缺失（旧目标）、值不合法、没有核实的
+#   目标、唤醒元数据自报或不是目标续跑时都按通用接入面。
+def test_goal_continuation_surface_comes_only_from_the_verified_goal_record():
+    from agent_py_agent.agent.conversation.models import ThreadGoal
+    from agent_py_agent.agent.conversation.runtime import (
+        BackgroundRunRequest,
+        GoalRuntimeContext,
+        _host_turn_tool_surface,
+    )
+    from agent_py_agent.agent.tooling.mcp_surface import HOST_TOOL_SURFACE_KEY
+
+    # 函数用途: 构造一份已核实活跃目标的续跑上下文。
+    def verified(metadata: dict[str, object]) -> GoalRuntimeContext:
+        return GoalRuntimeContext(goal=ThreadGoal(goal_id="goal-s206", thread_id="thread-s206", objective="核对结果",
+                                                  task_id="task-s206", metadata=metadata))
+
+    # 函数用途: 构造一份后台续跑请求。
+    def request(reason: str = "thread_goal_continue", wake: dict[str, object] | None = None) -> BackgroundRunRequest:
+        return BackgroundRunRequest(thread_id="thread-s206", task_id="task-s206", reason=reason, wake_signal=wake)
+
+    console = verified({HOST_TOOL_SURFACE_KEY: "console", "goal_progress_fuse": {"idle_slices": 1}})
+    assert _host_turn_tool_surface(None, request(), console) == "console"
+    assert _host_turn_tool_surface(None, request(), verified({})) == "", "旧目标没有该键即通用接入面"
+    for bad in ("Console", "", 7, ["console"], None):
+        assert _host_turn_tool_surface(None, request(), verified({HOST_TOOL_SURFACE_KEY: bad})) == "", bad
+    assert _host_turn_tool_surface(None, request(), GoalRuntimeContext()) == "", "没有核实的活跃目标"
+    claimed = request(wake={"metadata": {HOST_TOOL_SURFACE_KEY: "console", "tool_surface": "console"}})
+    assert _host_turn_tool_surface(None, claimed, GoalRuntimeContext()) == "", "唤醒元数据自报不算"
+    for reason in ("scheduled_job_due", "technical_cutoff_continue", "session_task", "managed_process_exited"):
+        assert _host_turn_tool_surface(None, request(reason=reason), console) == "", reason
 
 
 # 函数用途: 验证 /ask 插话在回合收口后排成的备用下一轮沿用原 /ask 首次受理时冻结的接入面：入口对账重排的是原回执里的

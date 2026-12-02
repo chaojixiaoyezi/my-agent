@@ -34,7 +34,7 @@ from ..runtime_errors import compact_error_message, fallback_error_code
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
 from ..settings.runtime_guard_config import runtime_guard_int
 from ..settings.thread_model_selection import is_model_configuration_unavailable
-from ..tooling.mcp_surface import bound_run_tool_surface, recorded_surface
+from ..tooling.mcp_surface import HOST_TOOL_SURFACE_KEY, bound_run_tool_surface, recorded_surface
 from . import background_claim
 from .authority import (
     CONVERSATION_BACKGROUND_EVENT_REASON_ATTR,
@@ -1372,7 +1372,7 @@ class BackgroundMainAgentRuntime:
 
         # 宿主自起的回合不经 /ask：按它所接续工作的宿主事实绑定接入面（见 _host_turn_tool_surface），
         #   工具表、tool_search、直呼与本回合派出的子代理都按同一绑定冻结；收尾统计也在同一绑定内读快照。
-        with bound_run_tool_surface(_host_turn_tool_surface(self.agent, request)):
+        with bound_run_tool_surface(_host_turn_tool_surface(self.agent, request, resolved_goal_context)):
             try:
                 result, display_snapshot = _invoke_background_main_agent(
                     self,
@@ -1394,13 +1394,19 @@ class BackgroundMainAgentRuntime:
                 self.agent, request, result, display_snapshot, execution_identity=execution_identity)
 
 
-# LLM: 宿主自起回合的接入面只取宿主事实：仅子代理生命周期唤醒（完成、能力申请/授予、活动通知）按唤醒信封里宿主写入的
-#   子代理编号（主信号、同因批次 events、观察回退 source_agent_ids）读 canonical 任务记录的 tool_surface——该值创建时由
-#   父运行的冻结快照写入，模型无权设置。全部记录可读且一致才采用；任一读不出、彼此不一致或不是子代理唤醒都按通用接入面，
-#   只会更窄。不读正文、摘要、模型参数或请求体。
+# LLM: 宿主自起回合的接入面只取它所接续工作记录上的宿主事实，不读正文、摘要、模型参数或请求体：
+#   - 持续目标续跑（thread_goal_continue）读本回合已按线程、任务编号核实的活跃目标记录（goal_context.goal），取创建回合
+#     冻结快照写进 metadata 的接入面；旧目标没有该键即通用接入面。
+#   - 子代理生命周期唤醒（完成、能力申请/授予、活动通知）按唤醒信封里宿主写入的子代理编号（主信号、同因批次 events、观察
+#     回退 source_agent_ids）读 canonical 任务记录的 tool_surface；全部记录可读且一致才采用。
+#   其余原因、任一读不出或彼此不一致都按通用接入面，只会更窄。
 # 函数用途: 计算宿主自起后台回合应绑定的工具接入面。
-def _host_turn_tool_surface(agent: object, request: BackgroundRunRequest) -> str:
-    if str(request.reason or "").strip().lower() not in SUBAGENT_LIFECYCLE_WAKE_REASONS:
+def _host_turn_tool_surface(agent: object, request: BackgroundRunRequest, goal_context: GoalRuntimeContext) -> str:
+    reason = str(request.reason or "").strip().lower()
+    if reason == "thread_goal_continue":
+        metadata = getattr(getattr(goal_context, "goal", None), "metadata", None)
+        return recorded_surface(metadata.get(HOST_TOOL_SURFACE_KEY) if isinstance(metadata, dict) else "")
+    if reason not in SUBAGENT_LIFECYCLE_WAKE_REASONS:
         return ""
     run_ids = _wake_child_run_ids(request.wake_signal)
     manager = getattr(agent, "subagents", None)

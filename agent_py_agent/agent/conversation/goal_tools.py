@@ -6,9 +6,11 @@ from __future__ import annotations
 """会话运行时 model tools for one persisted thread goal."""
 
 import json
+from contextvars import ContextVar
 from typing import TYPE_CHECKING, Any
 
 from ..runtime_context import current_subagent_run_id
+from ..tooling.mcp_surface import HOST_TOOL_SURFACE_KEY, recorded_surface
 from ..tooling.models import (
     BaseTool,
     ConcurrencyPolicy,
@@ -17,6 +19,7 @@ from ..tooling.models import (
     ResourceScopePolicy,
     ToolHandlerOutcome,
     ToolInputPolicy,
+    ToolInvocationContext,
     ToolModelHints,
     ToolModelSpec,
     ToolRuntimePolicy,
@@ -25,6 +28,9 @@ from .goal_binding import goal_binding, goal_tool_target
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
+
+# 本次 create_goal 调用所在回合的冻结接入面；只由 execute_scoped 按调用上下文的快照设置并复位，模型参数不能设置。
+_CREATING_TURN_SURFACE: ContextVar[str] = ContextVar("goal_creating_turn_surface", default="")
 
 
 # LLM: Only the call site observing a pre-write guard may supply not_started. This
@@ -241,6 +247,16 @@ class CreateGoalTool(BaseTool):
     def __init__(self, agent: SimpleAgent):
         self.agent = agent
 
+    # LLM: 接入面取本次调用上下文里本轮冻结快照的 surface（宿主事实），只在本次 handler 期间绑定并复位，不读模型参数；
+    #   宿主续跑该目标时按目标记录上的同一值绑定（conversation/runtime._host_turn_tool_surface）。
+    # 函数用途: 经统一调用入口带上创建回合的冻结接入面后创建目标。
+    def execute_scoped(self, params: dict[str, Any], context: ToolInvocationContext) -> ToolHandlerOutcome:
+        token = _CREATING_TURN_SURFACE.set(recorded_surface(getattr(context.runtime_snapshot, "surface", "")))
+        try:
+            return self.execute(params)
+        finally:
+            _CREATING_TURN_SURFACE.reset(token)
+
     # LLM: 插话持久操作经 guidance 领域组件； Goal lock covers uniqueness and create; retain current task and execution lane. No implicit background dispatch.
     #   ORCH-01：会话任务编号只是提名，先经 proven_goal_binding 与执行事实核对；证明不了就在写目标、任务登记和
     #   attrs 之前返回 not_started，不能借提名给原父任务建目标。子代理与独立命令的身份照旧。
@@ -268,6 +284,9 @@ class CreateGoalTool(BaseTool):
             request["name"] = str(params.get("name") or "").strip()
         if params.get("duration_seconds") is not None:
             request["duration_seconds"] = params.get("duration_seconds")
+        if surface := _CREATING_TURN_SURFACE.get():
+            # 与任务登记同一步落盘的宿主事实：通用接入面不写此键，旧记录与旧版本读法不变。
+            request["metadata"] = {HOST_TOOL_SURFACE_KEY: surface}
         store = self.agent.conversation_store
         try:
             with store.goals.transition_guard(thread_id):

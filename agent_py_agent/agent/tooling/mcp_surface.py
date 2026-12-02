@@ -13,6 +13,8 @@ from dataclasses import dataclass
 SURFACE_IDENTIFIER = re.compile(r"[a-z][a-z0-9_-]{0,63}")
 # 单个 MCP 服务的 allowed_surfaces / eager_surfaces 列表最多声明的接入面个数（配置格式上限）。
 MCP_SURFACE_LIST_MAX_COUNT = 32
+# 宿主把创建回合的冻结接入面写进工作记录 metadata（如持续目标）时用的键；只由宿主写入，模型参数与请求体不能设置。
+HOST_TOOL_SURFACE_KEY = "host_tool_surface.v1"
 
 
 # 类用途: 表示接入面标识或接入面策略不合法；调用方转成各自既有的配置或请求错误码。

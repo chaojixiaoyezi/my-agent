@@ -39,6 +39,7 @@ from agent_py_agent.tests.test_mcp_client import _ECHO_SERVER
 
 # 宿主请求键按字面量写出：协议名本身就是合同，测试模块也能在旧版本上收集并按行为失败。
 REQUEST_SURFACE_KEY = "host_request_surface.v1"
+GOAL_SURFACE_KEY = "host_tool_surface.v1"
 _RESTRICTED = ("mcp__demo__echo", "mcp__demo__add")
 _POLICY = {"allowed_surfaces": ["console"], "eager_surfaces": ["console"]}
 # 调用方矩阵：(接入面头, 用户, 通道)；用户 admin 与终端通道 chat 是管理员，其余是普通用户。
@@ -459,5 +460,83 @@ def test_restarted_gateway_host_turn_binds_the_child_recorded_surface(surface_ga
         found = _search_payload(_tool_result(host_calls[1], "host-names"))
         assert found["not_found"] == [] and sorted(tool["name"] for tool in found["tools"]) == sorted(_RESTRICTED)
         assert marker.exists()
+    finally:
+        restarted.tools.close_mcp_clients()
+
+
+_GOAL_CONTINUATION = [
+    [{"id": "goal-names", "name": "tool_search", "input": {"names": list(_RESTRICTED)}}],
+    [{"id": "goal-direct", "name": "mcp__demo__echo", "input": {"text": "goal continuation"}}],
+    [{"id": "goal-done", "name": "update_goal", "input": {"status": "complete"}}],
+]
+
+
+# 函数用途: 启动一轮只创建持续目标的 /ask，等它收口，返回该回合的主运行请求数与新建的目标记录。
+def _ask_and_create_goal(agent, paths, port: int, model: _ScriptedModel, surface: str):
+    model.scripts[""] = [[{"id": "goal-create", "name": "create_goal", "input": {"objective": "持续用可用工具核对结果"}}],
+                         [], *_GOAL_CONTINUATION]
+    status, body = _post_ask(port, _caller_headers(agent, surface, "user-g", "http"), {"goal": "给自己设一个持续目标"})
+    assert status == 202, body
+    deadline = time.monotonic() + 60
+    while time.monotonic() < deadline:
+        _drain(agent, paths)
+        with model.lock:
+            answered = len(model.calls.get("", [])) >= 2
+        if answered and not list(paths.inbox.glob("*.json")):
+            break
+        time.sleep(0.1)
+    assert len(model.calls[""]) == 2, "持续目标的 /ask 回合只有两次主运行请求"
+    store = agent.conversation_store
+    goals = [goal for thread in store.threads.list(limit=10) for goal in store.goals.list(thread.thread_id)]
+    assert [goal.status for goal in goals] == ["active"], goals
+    return 2, goals[0]
+
+
+# 函数用途: 断言持续目标续跑的每次请求都直出受限工具、按名搜索全部找到、直呼没有被拒且真正执行到 MCP 服务。
+def _assert_continuation_has_restricted_tools(calls: list[dict[str, object]], marker) -> None:
+    assert len(calls) == 4, len(calls)
+    for call in calls:
+        assert set(_RESTRICTED) <= set(call["tools"]), call["tools"]
+    found = _search_payload(_tool_result(calls[1], "goal-names"))
+    assert found["not_found"] == [] and sorted(tool["name"] for tool in found["tools"]) == sorted(_RESTRICTED)
+    assert "TOOL_UNAVAILABLE" not in json.dumps(calls[2]["messages"][-1], ensure_ascii=False)
+    assert marker.exists(), "持续目标续跑里的直呼必须真正执行到 MCP 服务"
+
+
+# 函数用途: 验证专用接入面回合创建的持续目标把冻结接入面落在目标记录上，宿主续跑该目标时沿用它。
+def test_goal_continuation_of_a_dedicated_turn_keeps_the_surface(surface_gateway):
+    agent, paths, port, model, marker = surface_gateway
+    before, goal = _ask_and_create_goal(agent, paths, port, model, "console")
+    _tick_host_turns(agent, paths, model, main_calls=before + 4)
+    _assert_continuation_has_restricted_tools(model.calls[""][before:before + 4], marker)
+    assert goal.metadata.get(GOAL_SURFACE_KEY) == "console", goal.metadata
+
+
+# 函数用途: 对照组：通用接入面回合创建的持续目标不写接入面键，续跑仍是通用接入面：受限工具不注入、搜不到、直呼被拒且不执行。
+def test_goal_continuation_of_a_generic_turn_stays_generic(surface_gateway):
+    agent, paths, port, model, marker = surface_gateway
+    before, goal = _ask_and_create_goal(agent, paths, port, model, "")
+    assert GOAL_SURFACE_KEY not in goal.metadata, goal.metadata
+    _tick_host_turns(agent, paths, model, main_calls=before + 4)
+    calls = model.calls[""][before:before + 4]
+    for call in calls:
+        assert not set(_RESTRICTED) & set(call["tools"]), call["tools"]
+    found = _search_payload(_tool_result(calls[1], "goal-names"))
+    assert found["tools"] == [] and sorted(found["not_found"]) == sorted(_RESTRICTED)
+    refusal = json.dumps(calls[2]["messages"][-1], ensure_ascii=False)
+    assert "TOOL_UNAVAILABLE" in refusal and "outside the run snapshot" in refusal, refusal[-600:]
+    assert not marker.exists()
+
+
+# 函数用途: 验证 Gateway 重启后（新 Agent 实例、新 MCP 连接、新上下文）持续目标续跑仍按目标记录上冻结的接入面绑定。
+def test_restarted_gateway_goal_continuation_keeps_the_surface(surface_gateway, tmp_path):
+    agent, paths, port, model, marker = surface_gateway
+    before, _goal = _ask_and_create_goal(agent, paths, port, model, "console")
+    restarted = SimpleAgent(agent.config, tmp_path / "workspace")
+    restarted.backend = EchoBackend()
+    restarted._subagent_worker_backend_override = EchoBackend()
+    try:
+        _tick_host_turns(restarted, gateway_paths(restarted), model, main_calls=before + 4)
+        _assert_continuation_has_restricted_tools(model.calls[""][before:before + 4], marker)
     finally:
         restarted.tools.close_mcp_clients()
