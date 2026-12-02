@@ -198,6 +198,82 @@ def test_real_recovery_adopts_changed_table_and_rebases_observation_on_the_new_s
     assert preflight_context_pressure_response(SimpleNamespace(agent=agent, params=new_params, prompt=new_prompt)) is None
 
 
+# 移植自 test_native_compact_204k_12x_remeasures_post_trim_and_rebases_adopted_fingerprint 的采用/重锚定段：native 轨真实
+#   CAS 提交改了工具表（今天唯一来源是待并入发现在边界并入）时，运行中回合采用提交表，本轮观测按采用后新表面的
+#   fingerprint 重锚定，真实发送预检通过。
+# 函数用途: 验证 native 轨提交改表时的采用、重锚定与发送预检一致。
+def test_native_commit_adopts_changed_table_and_rebases_observation_on_the_new_surface(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core import _tool_loop_service as service
+    from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
+    from agent_py_agent.agent.agent_core.model.context_pressure import (
+        record_provider_context_observation,
+    )
+    from agent_py_agent.agent.agent_core.runtime.context_compactor import runtime_compact_policy
+    from agent_py_agent.agent.conversation.compact_calibration import CALIBRATION_SCOPE_CURRENT_RUN
+    from agent_py_agent.agent.conversation.live_tool_compact import LiveToolCompactBinding
+    from agent_py_agent.agent.conversation.models import ConversationHistorySeed
+    from agent_py_agent.agent.tooling.runtime_contracts import (
+        ProviderToolCapability,
+        ToolProtocolSnapshot,
+    )
+
+    agent, store, thread, snapshot, _specs = _agent_and_thread(
+        tmp_path, ("keep",), {"keep": 300, "late": 300}, pins=("keep",), pending=("late",))
+    prompt = "继续执行。" + ("p " * 2_000)
+    params = ToolLoopExecuteParams(
+        user_prompt=prompt, memories=[], runtime_injections=[], prompt_files=[], tool_catalog_section="",
+        tool_recommendations_section="", tool_context=[], effective_on_chunk=None, allowed_tools=None,
+        write_boundary=None, task_attributes={"conversation_thread_id": thread.thread_id}, request_id="req-nat",
+        run_id="run-nat", task_id="", one_shot_tool_calls=set(), executed_tools=[], archive_tool_calls=[],
+        loaded_tool_names={"keep"}, live_archive_state={"loaded_tool_order": ("keep",)},
+        tool_runtime_snapshot=snapshot, tool_protocol_snapshot=ToolProtocolSnapshot(
+            "run-nat", "native", ProviderToolCapability("fake", "local://fake", "fake-model", False, True, "test")),
+        conversation_history_seed=ConversationHistorySeed(messages=(), compact_summary="", compact_generation=0),
+    )
+    before = model_visible_context_snapshot(agent, params, prompt)
+    raw = before.raw_estimated_tokens
+    assert record_provider_context_observation(agent, params, raw_estimated_tokens=raw,
+                                               context_surface_fingerprint=before.context_surface_fingerprint,
+                                               response=SimpleNamespace(usage={"input_tokens": raw}))
+    calibration = CompactRequestCalibration(raw, raw, before.context_surface_fingerprint, 0,
+                                            CALIBRATION_SCOPE_CURRENT_RUN)
+    candidate = calibrated_compact_request_tokens(raw, calibration)
+    policy = runtime_compact_policy(agent, thread=thread)
+    assert candidate < policy.recovery_target_tokens
+    monkeypatch.setattr(service, "reduce_native_compact_candidate",
+                        lambda *_a, **_k: SimpleNamespace(dropped_pairs=1, after_tokens=candidate))
+    for name in ("_publish_native_ir_compaction", "_emit_native_compact_progress", "_emit_native_compact_failed"):
+        monkeypatch.setattr(service, name, lambda *_a, **_k: None)
+    monkeypatch.setattr(service, "_native_compact_progress_values", lambda *_a, **_k: {})
+    monkeypatch.setattr(service, "_native_tool_result_count", lambda *_a: 0)
+    source_ref = {"run_id": "run-nat", "attempt_id": "att-nat", "turn_id": "turn-nat", "call_id": "call-old"}
+    plan = SimpleNamespace(
+        semantic_summary="摘要内容", progress_generation=1, progress_operation_id="op-nat",
+        progress_source_kind="active_turn", progress_commit_authority="conversation", provider_compaction=None,
+        target_tokens=policy.recent_tail_tokens, trigger_tokens=policy.trigger_tokens,
+        recovery_target_tokens=policy.recovery_target_tokens, covered_tool_identities=None,
+        binding=LiveToolCompactBinding(store=store, thread=thread), policy=policy, calibration=calibration,
+        prompt=prompt, before_tokens=candidate + 5_000, before_call_ids=("call-old",), before_tool_refs=(source_ref,),
+        forced=False, summary_call=None,
+    )
+
+    # 函数用途: 与发送同一口径的校准计量器。
+    def estimator() -> int:
+        return calibrated_compact_request_tokens(
+            model_visible_context_snapshot(agent, params, prompt).raw_estimated_tokens, calibration)
+
+    assert service._apply_native_compact_plan(agent, params, estimator, plan) == 1
+    committed = store.threads.load(thread.thread_id)
+    assert committed.compact_generation == 1 and committed.loaded_tool_names == ("keep", "late")
+    assert params.loaded_tool_names == {"keep", "late"}
+    rebased = params.live_archive_state["_provider_context_observation"]
+    adopted = model_visible_context_snapshot(agent, params, prompt)
+    assert rebased["context_surface_fingerprint"] == adopted.context_surface_fingerprint
+    assert adopted.context_surface_fingerprint != before.context_surface_fingerprint
+    assert adopted.current_tokens < _CEILING
+    assert preflight_context_pressure_response(SimpleNamespace(agent=agent, params=params, prompt=prompt)) is None
+
+
 # 移植自 test_commit_active_turn_compact_tolerates_stub_request_without_calibration（原样）：活动回合提交入口在请求
 #   替身不带 calibration 等字段时照常提交一代。
 # 函数用途: 验证 active-turn 提交对桩请求的兼容。
