@@ -1,8 +1,10 @@
 # LLM: 加载名是线程展示事实，不是权限；只读正式搜索信封或宿主资产库存并原子并入线程，不从正文反推或写Agent全局状态。
 # 模块用途: 压缩后恢复同线程工具表，并从当前授权快照提供不改原生定义的参数速查。
-from collections.abc import Callable, Iterable
+import hashlib
+import json
+from collections.abc import Callable, Iterable, Mapping
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
 
 from ..settings.reasoning_effort import run_thread_id
 from ..tooling.tool_search_state import (
@@ -10,6 +12,14 @@ from ..tooling.tool_search_state import (
     ordered_carried_loaded_tool_names,
     ordered_loop_loaded_tool_names,
     ordered_tool_names,
+)
+from .compact_tool_admission import (
+    CompactToolPlan,
+    CompactToolState,
+    CompactToolStateConflictError,
+    assert_compact_tool_state,
+    freeze_compact_tool_state,
+    plan_compact_tool_headroom,
 )
 
 # 线程 metadata 键：缓存钉住期已发现、尚未进入原生工具表的名字（只在下一受控发现边界并入）。
@@ -329,6 +339,17 @@ def discovery_revisions(thread: object) -> dict[str, int]:
 # LLM: 仅消费正式搜索信封和宿主schema_reload事实；盲调补表的持久写仍在原结果IR归档之后，失败语义不变。
 # 函数用途: 在原post-archive边界持久记录搜索或自动补表，不让辅助写入提前阻断工具结果。
 def persist_discovered_tools(agent: object, params: object, record: dict[str, object]) -> None:
+    if not isinstance(record, dict):
+        return
+    # W2 的 tool_schema_detail(inline_only=True) 只读检查不得静默加载或改写线程工具历史。
+    envelope = record.get("tool_result_envelope")
+    detail = (
+        envelope.get("tool_schema_detail")
+        if isinstance(envelope, Mapping) and isinstance(envelope.get("tool_schema_detail"), Mapping)
+        else record.get("tool_schema_detail")
+    )
+    if isinstance(detail, Mapping) and detail.get("inline_only") is True:
+        return
     names = ordered_carried_loaded_tool_names([record])
     reload = record.get("schema_reload")
     if isinstance(reload, dict) and (reload.get("schema_auto_activated_for_next_turn") is True
@@ -336,6 +357,8 @@ def persist_discovered_tools(agent: object, params: object, record: dict[str, ob
         schema = reload.get("loaded_micro_schema")
         if isinstance(schema, dict) and schema.get("name") == record.get("tool"):
             names = ordered_tool_names([*names, schema["name"]])
+    if not names:
+        return
     record_session_discovered_tools(agent, names, params=params, native=not discovery_cache_pinned(agent))
 
 
@@ -501,30 +524,49 @@ class CompactToolAdmission:
     loaded_tool_names: tuple[str, ...]
     kept_loaded_tool_names: tuple[str, ...] | None = None
     projection: object | None = None
+    plan: CompactToolPlan | None = field(default=None, kw_only=True)
 
 
 # LLM: 四条 Compact 轨（transcript、active-turn、live、native）唯一的最终请求准入裁决；不估算、不读线程、不写状态。
-#   measure 由调用方按“实际要发送的有序完整请求 + 发送同一校准”计量给定工具表，返回 (tokens, projection)；无法把该表
-#   计入完整请求时返回 None，此时只认已计量的原表。顺序：选择表与原表中先达到恢复目标者；都未达到时取最小者（同值取
-#   选择表），是否低于发送上限、能否提交由调用方原有接受门判定，越线即在 CAS 前拒收、不推进代次。不按体积再删工具。
-# 函数用途: 在发现边界的按数量选择与提交前原表之间，按最终完整请求计量选出唯一可提交的工具表。
+#   委派 plan_compact_tool_headroom：基线满足 <= target 且 < input_ceiling（或未传 ceiling）时原样保序保表；
+#   仅越线时从最冷、有效可延迟且未受保护的工具起逐一移除并重测完整请求。
+# 函数用途: 基于完整请求校准计量决定保留原生工具表还是按冷热顺序紧急卸载，返回带计划详情的准入结果。
 def admit_compact_tool_table(
-    selected: tuple[str, ...], baseline: tuple[str, ...], *, baseline_tokens: int,
-    baseline_projection: object | None, target_tokens: int,
+    selected: tuple[str, ...],
+    baseline: tuple[str, ...],
+    *,
+    baseline_tokens: int,
+    baseline_projection: object | None,
+    target_tokens: int,
     measure: Callable[[tuple[str, ...]], tuple[int, object | None] | None],
+    input_ceiling_tokens: int | None = None,
+    cold_tool_names: tuple[str, ...] = (),
+    protected_tool_names: frozenset[str] = frozenset(),
+    interrupt_check: Callable[[], None] | None = None,
 ) -> CompactToolAdmission:
-    kept = CompactToolAdmission(baseline_tokens, baseline, None if selected == baseline else baseline,
-                                baseline_projection)
-    if selected == baseline:
-        return kept
-    measured = measure(selected)
-    if measured is None:
-        return kept
-    tokens, projection = measured
-    chosen = CompactToolAdmission(tokens, selected, None, projection)
-    if tokens <= target_tokens or (baseline_tokens > target_tokens and tokens <= baseline_tokens):
-        return chosen
-    return kept
+    base_names = ordered_tool_names(baseline)
+    selected_names = ordered_tool_names(selected)
+    plan = plan_compact_tool_headroom(
+        base_names,
+        baseline_tokens=baseline_tokens,
+        baseline_projection=baseline_projection,
+        target_tokens=target_tokens,
+        input_ceiling_tokens=input_ceiling_tokens,
+        measure=measure,
+        cold_tool_names=cold_tool_names,
+        protected_tool_names=protected_tool_names,
+        interrupt_check=interrupt_check,
+    )
+    kept: tuple[str, ...] | None = None
+    if plan.loaded_tool_names == base_names and selected_names != base_names:
+        kept = base_names
+    return CompactToolAdmission(
+        tokens=plan.tokens,
+        loaded_tool_names=plan.loaded_tool_names,
+        kept_loaded_tool_names=kept,
+        projection=plan.projection,
+        plan=plan,
+    )
 
 
 # LLM: 只读结构化归档记录的工具名（与活动回合缓存分叉同一读法），不看正文；无副作用。
@@ -583,13 +625,15 @@ def turn_held_tool_names(records: Iterable[object]) -> tuple[str, ...]:
     return ordered_tool_names([*archived_tool_names(rows), *ordered_carried_loaded_tool_names(rows)])
 
 
-# LLM: 仅在Compact CAS边界提交：已暴露表不变，只追加准入计量过的待并入名；保留基线后并发进入原生表的成员及完整
-#   新近性历史，不能凭空新增工具。
+# LLM: 仅在Compact CAS边界提交：已暴露表不变，只追加准入计量过的待并入名；当 allow_concurrent_append=False 时
+#   严格按 CAS 锁内校验通过的精确准入表落盘，不再把并发写入的原生工具强行拼在后面，只保留纯待并入发现。
 # 函数用途: 计算压缩提交后的线程 metadata 与活跃 loaded_tool_names 字段更新。
 def compact_discovered_tools(
     thread: object,
     active_loaded_tool_names: tuple[str, ...] | None,
-    *, baseline_loaded_tool_names: tuple[str, ...] | None = None,
+    *,
+    baseline_loaded_tool_names: tuple[str, ...] | None = None,
+    allow_concurrent_append: bool = True,
 ) -> dict[str, object]:
     if active_loaded_tool_names is None:
         return {}
@@ -600,9 +644,12 @@ def compact_discovered_tools(
     if not set(selected) <= set(history):
         raise ValueError("active selection must not invent discovered tools")
     metadata["discovered_tool_history"] = list(history)
-    baseline = set(loaded if baseline_loaded_tool_names is None else baseline_loaded_tool_names)
-    concurrent = tuple(name for name in loaded if name not in baseline)
-    committed = normalized_loaded_tools([*selected, *concurrent])
+    if allow_concurrent_append:
+        baseline = set(loaded if baseline_loaded_tool_names is None else baseline_loaded_tool_names)
+        concurrent = tuple(name for name in loaded if name not in baseline)
+        committed = normalized_loaded_tools([*selected, *concurrent])
+    else:
+        committed = selected
     # 已并入原生表的待并入名在同一 CAS 内清除；未并入（容量已满、准入保留原表或摘要期间才记录）的仍待下一边界。
     #   代次 0 的旧版待并入发现在这里一次性写进待并入键（见 _pending_compact_tools）；pins 另有字段，不重复记。
     _exposed, _history, pins, waiting = _pending_compact_tools(thread)
@@ -611,3 +658,210 @@ def compact_discovered_tools(
     if pending or PENDING_DISCOVERED_TOOLS_KEY in metadata:
         metadata[PENDING_DISCOVERED_TOOLS_KEY] = list(pending)
     return {"metadata": metadata, "loaded_tool_names": committed}
+
+
+def explicit_pinned_tool_names(thread: object | None) -> frozenset[str]:
+    """Return explicitly pinned tool names from thread metadata."""
+    metadata = getattr(thread, "metadata", None)
+    if not isinstance(metadata, Mapping):
+        return frozenset()
+    raw = metadata.get("pinned_tool_names", ())
+    if not isinstance(raw, Iterable) or isinstance(raw, (str, bytes)):
+        return frozenset()
+    return frozenset(ordered_tool_names(raw))
+
+
+def ir_tool_names(ir_items: Iterable[object] | None) -> tuple[str, ...]:
+    """Collect tool names referenced in retained native IR items (calls and tool results)."""
+    if not ir_items:
+        return ()
+    names: list[str] = []
+    for item in ir_items:
+        if isinstance(item, Mapping):
+            tool_calls = item.get("tool_calls")
+            if isinstance(tool_calls, Iterable) and not isinstance(tool_calls, (str, bytes)):
+                for call in tool_calls:
+                    name = call.get("name") if isinstance(call, Mapping) else getattr(call, "name", "")
+                    if isinstance(name, str) and name.strip():
+                        names.append(name.strip())
+            for key in ("tool_name", "tool"):
+                val = item.get(key)
+                if isinstance(val, str) and val.strip():
+                    names.append(val.strip())
+            role = str(item.get("role") or item.get("kind") or "").strip().lower()
+            if role == "tool":
+                val = item.get("name")
+                if isinstance(val, str) and val.strip():
+                    names.append(val.strip())
+            continue
+        tool_calls = getattr(item, "tool_calls", None)
+        if isinstance(tool_calls, Iterable) and not isinstance(tool_calls, (str, bytes)):
+            for call in tool_calls:
+                name = call.get("name") if isinstance(call, Mapping) else getattr(call, "name", "")
+                if isinstance(name, str) and name.strip():
+                    names.append(name.strip())
+        for attr in ("tool_name", "tool"):
+            val = getattr(item, attr, None)
+            if isinstance(val, str) and val.strip():
+                names.append(val.strip())
+        role = str(getattr(item, "role", "") or getattr(item, "kind", "") or "").strip().lower()
+        if role == "tool":
+            val = getattr(item, "name", None)
+            if isinstance(val, str) and val.strip():
+                names.append(val.strip())
+    return ordered_tool_names(names)
+
+
+def eligible_cold_compact_tool_names(
+    agent: object,
+    thread: object | None,
+    *,
+    loaded_tool_names: Iterable[str] | None = None,
+    recent_used_tool_names: Iterable[str] = (),
+    protected_tool_names: Iterable[str] = (),
+    allowed_tools: frozenset[str] | None = None,
+    runtime_snapshot: object | None = None,
+) -> tuple[str, ...]:
+    """Return coldest-first loaded tools eligible for emergency deferred compaction eviction."""
+    loaded = (
+        ordered_tool_names(getattr(thread, "loaded_tool_names", ()) or ())
+        if loaded_tool_names is None
+        else ordered_tool_names(loaded_tool_names)
+    )
+    if not loaded:
+        return ()
+
+    registry = getattr(agent, "tools", None)
+    snapshot = runtime_snapshot
+    if snapshot is None and hasattr(agent, "_tool_runtime_snapshot"):
+        try:
+            snapshot = agent._tool_runtime_snapshot()
+        except Exception:
+            snapshot = None
+    if snapshot is None and registry is not None and hasattr(registry, "runtime_snapshot"):
+        try:
+            snapshot = registry.runtime_snapshot()
+        except Exception:
+            snapshot = None
+    if registry is None or snapshot is None or not hasattr(registry, "model_visible_specs"):
+        return ()
+
+    from ..tooling.models import TOOL_DISCOVERY_ENTRY_NAMES
+    from ..tooling.registry_auth import snapshot_search_can_load
+
+    if not snapshot_search_can_load(snapshot):
+        return ()
+    search_runtime = snapshot.runtime("tool_search") if hasattr(snapshot, "runtime") else None
+    deferred_categories = set(getattr(registry, "catalog_deferred_categories", ()) or ())
+    if search_runtime is None or search_runtime.model_spec.category in deferred_categories:
+        return ()
+
+    allowed_arg = None
+    if allowed_tools is not None:
+        allowed_arg = list(ordered_tool_names(allowed_tools))
+    baseline_specs = registry.model_visible_specs(
+        allowed_tools=allowed_arg, runtime_snapshot=snapshot, loaded_tool_names=list(loaded),
+    )
+    empty_specs = registry.model_visible_specs(
+        allowed_tools=allowed_arg, runtime_snapshot=snapshot, loaded_tool_names=[],
+    )
+    baseline_visible = {spec.name for spec in baseline_specs}
+    empty_visible = {spec.name for spec in empty_specs}
+
+    pins = explicit_pinned_tool_names(thread)
+    hard_protected = frozenset(ordered_tool_names([
+        *protected_tool_names,
+        *pins,
+        *TOOL_DISCOVERY_ENTRY_NAMES,
+        *(getattr(snapshot, "preloaded_tool_names", ()) or ()),
+        *(getattr(snapshot, "surface_eager_names", ()) or ()),
+    ]))
+    candidates = [
+        name for name in loaded
+        if name not in hard_protected and name in baseline_visible and name not in empty_visible
+    ]
+    if not candidates:
+        return ()
+
+    metadata = getattr(thread, "metadata", None)
+    raw_history = metadata.get("discovered_tool_history", ()) if isinstance(metadata, Mapping) else ()
+    history = normalized_loaded_tools(
+        raw_history if isinstance(raw_history, Iterable) and not isinstance(raw_history, (str, bytes)) else ()
+    )
+    history_pos = {name: idx for idx, name in enumerate(history)}
+    loaded_pos = {name: idx for idx, name in enumerate(loaded)}
+    raw_revs = metadata.get("discovered_tool_revisions") if isinstance(metadata, Mapping) else None
+    revs = raw_revs if isinstance(raw_revs, Mapping) else {}
+    recent_set = frozenset(ordered_tool_names(recent_used_tool_names))
+
+    candidates.sort(
+        key=lambda name: (
+            1 if name in recent_set else 0,
+            int(revs.get(name, 0)) if isinstance(revs.get(name, 0), int) else 0,
+            history_pos.get(name, -1),
+            loaded_pos.get(name, 0),
+        )
+    )
+    return tuple(candidates)
+
+
+def runtime_tool_surface_fingerprint(
+    agent: object,
+    *,
+    allowed_tools: frozenset[str] | None = None,
+    runtime_snapshot: object | None = None,
+    thread: object | None = None,
+) -> str:
+    """Compute live runtime catalog/schema/model surface identity without thread loaded_tool_names."""
+    del thread  # Source surface identity must stay independent of per-thread loaded_tool_names.
+    registry = getattr(agent, "tools", None)
+    snapshot = runtime_snapshot
+    if snapshot is None and hasattr(agent, "_tool_runtime_snapshot"):
+        try:
+            snapshot = agent._tool_runtime_snapshot()
+        except Exception:
+            snapshot = None
+    if snapshot is None and registry is not None and hasattr(registry, "runtime_snapshot"):
+        try:
+            snapshot = registry.runtime_snapshot()
+        except Exception:
+            snapshot = None
+    config = getattr(agent, "config", None)
+    backend = getattr(agent, "backend", None)
+
+    runtimes_payload: list[object] = []
+    if snapshot is not None and hasattr(snapshot, "runtimes"):
+        for rt in sorted(snapshot.runtimes, key=lambda item: str(getattr(getattr(item, "model_spec", None), "name", ""))):
+            spec = getattr(rt, "model_spec", None)
+            hints = getattr(spec, "hints", None)
+            runtimes_payload.append([
+                getattr(spec, "name", ""),
+                getattr(spec, "category", ""),
+                getattr(spec, "description", ""),
+                getattr(spec, "input_schema", getattr(spec, "parameters", None)),
+                bool(getattr(hints, "default_deferred", False)),
+                getattr(hints, "deferred_summary", ""),
+            ])
+
+    allowed_val = (
+        sorted(ordered_tool_names(allowed_tools))
+        if allowed_tools is not None
+        else (sorted(getattr(snapshot, "allowed_tools", ()) or ())
+              if getattr(snapshot, "allowed_tools", None) is not None else None)
+    )
+    payload = {
+        "snapshot_hash": getattr(snapshot, "snapshot_hash", None),
+        "runtimes": runtimes_payload,
+        "preloaded": sorted(getattr(snapshot, "preloaded_tool_names", ()) or ()),
+        "surface_eager": sorted(getattr(snapshot, "surface_eager_names", ()) or ()),
+        "presentation_deferred": sorted(getattr(snapshot, "presentation_deferred_names", ()) or ()),
+        "allowed_tools": allowed_val,
+        "catalog_deferred_categories": sorted(getattr(registry, "catalog_deferred_categories", ()) or ()),
+        "tool_catalog_mode": getattr(registry, "tool_catalog_mode", getattr(config, "tool_catalog_mode", None)),
+        "tool_search_enabled": getattr(registry, "tool_search_enabled", getattr(config, "tool_search_enabled", None)),
+        "surface_revision": getattr(registry, "surface_revision", None),
+        "model_id": getattr(config, "model_id", getattr(config, "model", getattr(backend, "model_id", getattr(backend, "model", None)))),
+        "cfg_deferred_categories": sorted(getattr(config, "tool_catalog_deferred_categories", ()) or ()),
+    }
+    encoded = json.dumps(payload, ensure_ascii=True, separators=(",", ":"), sort_keys=True, default=str).encode("utf-8")
+    return hashlib.sha256(encoded).hexdigest()

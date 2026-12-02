@@ -284,8 +284,10 @@ class _CompactCandidate:
     # 最终请求准入采用的有效工具表（仅在与提交前工具表不同时记录，供固定开销诊断）；projected_tokens_after 与
     #   request_projection 已是该工具表下实际最终请求的计量。
     effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
-    # 准入保留提交前原表（按数量选择的表未被采用）时记冻结原表，CAS 据此原样保留；None 表示 CAS 锁内重算同一选择。
+    # 准入保留或确定下来的冻结工具表，CAS 据此原样提交；None 表示沿旧 selector 兼容。
     kept_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
+    tool_plan: object | None = field(default=None, repr=False)
+    tool_state: object | None = field(default=None, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -641,6 +643,38 @@ def _prepare_compact_request(
             "conversation compact is cooling down after repeated failures",
             code="COMPACT_CIRCUIT_OPEN",
         )
+    if not options.bypass_circuit_breaker:
+        from .compact_tool_admission import read_compact_capacity_exhaustion
+
+        stored_exhaustion = read_compact_capacity_exhaustion(current)
+        if stored_exhaustion is not None:
+            live_sig = _transcript_capacity_signature(
+                agent,
+                current,
+                policy,
+                rows=pending,
+                current_prompt=options.current_prompt,
+                custom_instructions=str(options.custom_instructions or "").strip(),
+                calibration=options.calibration,
+                tool_source=options.tool_source,
+                disposition=str(stored_exhaustion.get("disposition") or ""),
+            )
+            if live_sig == stored_exhaustion.get("signature"):
+                ceiling = _compact_request_input_ceiling(agent, policy)
+                if stored_exhaustion.get("disposition") == "over_ceiling" and projected >= ceiling:
+                    raise ConversationCompactError(
+                        "conversation compact candidate did not fit the input trigger and known output reserve",
+                        code="COMPACT_CANDIDATE_TOO_LARGE",
+                    )
+                if projected < ceiling:
+                    return ConversationCompactResult(
+                        thread=current,
+                        messages=pending,
+                        projected_tokens=projected,
+                        trigger_tokens=policy.trigger_tokens,
+                        compacted=False,
+                        recent_operation_evidence=_recent_operation_evidence(pending),
+                    )
 
     operation_id = f"transcript:{uuid.uuid4().hex}"
     request = _CompactRunRequest(
@@ -1115,7 +1149,18 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
                     # 随图摘要的 typed 失败只写线程代次标记，不进熔断；同代次下一次压缩自动改走归档引用。
                     record_compact_vision_failure(request.store, request.thread, now=request.attempted_at)
                 else:
-                    _record_request_compact_failure(request, code=code)
+                    exhaustion = (
+                        _transcript_exhaustion_record(
+                            request,
+                            disposition="over_ceiling" if code == "COMPACT_CANDIDATE_TOO_LARGE" else "target_unreachable",
+                            tokens=request.projected_tokens,
+                            target_tokens=request.policy.recovery_target_tokens,
+                            ceiling=_compact_request_input_ceiling(request.agent, request.policy),
+                        )
+                        if code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_NO_PROGRESS"}
+                        else None
+                    )
+                    _record_request_compact_failure(request, code=code, capacity_exhaustion=exhaustion)
             raise
         _emit_compact_progress(
             request,
@@ -1145,15 +1190,28 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
         "conversation compact candidate did not fit the input trigger and known output reserve",
         code="COMPACT_CANDIDATE_TOO_LARGE", capacity=rejected.capacity(),
     )
+    ceiling = _compact_request_input_ceiling(request.agent, request.policy)
+    exhaustion = _transcript_exhaustion_record(
+        request,
+        disposition="over_ceiling",
+        tokens=request.projected_tokens,
+        target_tokens=request.policy.recovery_target_tokens,
+        ceiling=ceiling,
+    )
     with sqlite_connection_scope(enabled=True):
-        _record_request_compact_failure(request, code=error.code)
+        _record_request_compact_failure(request, code=error.code, capacity_exhaustion=exhaustion)
     raise error
 
 
 # LLM: 闲置失败与成功提交共用车道闸→消息锁→线程锁；闸内复核用户在场、取消与commit_guard，再传冻结基线到原存储CAS。
 #   普通压缩只用nullcontext，不取车道闸或增加新CAS；联测闲置用户先赢/失败先赢及容量熔断回归。
 # 函数用途: 把失败的最终复核与记账放进原短车道闸，防止迟到或恢复中的用户登记插入失败计数。
-def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -> None:
+def _record_request_compact_failure(
+    request: _CompactRunRequest,
+    *,
+    code: str,
+    capacity_exhaustion: dict[str, object] | None = None,
+) -> None:
     raise_if_compact_interrupted(request.interrupt_check)
     from contextlib import nullcontext
 
@@ -1171,7 +1229,28 @@ def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -
         raise_if_compact_interrupted(request.interrupt_check)
         if user_present or request.commit_guard is not None and request.commit_guard():
             raise IdleCompactActivityChanged("conversation user activity changed before idle failure recording")
-        record_compact_failure(request.store, request.thread, code=code, now=request.attempted_at, **expected)
+        if capacity_exhaustion is not None:
+            try:
+                request.store.threads.record_compact_failure(
+                    request.thread.thread_id,
+                    failure_code=code,
+                    expected_generation=request.thread.compact_generation,
+                    now=request.attempted_at,
+                    capacity_exhaustion=capacity_exhaustion,
+                    **expected,
+                )
+            except IdleCompactActivityChanged:
+                raise
+            except Exception:
+                return
+        else:
+            record_compact_failure(
+                request.store,
+                request.thread,
+                code=code,
+                now=request.attempted_at,
+                **expected,
+            )
 
 
 # LLM: 固定开销是“空摘要、无任何保留”那一版完整下一请求的实测值：有宿主投影器时走它的“只计量、不提交”入口
@@ -1286,7 +1365,14 @@ def _commit_or_reject_trigger_fallback(
             code="COMPACT_NO_PROGRESS",
             capacity=capacity,
         )
-        _record_request_compact_failure(request, code=error.code)
+        exhaustion = _transcript_exhaustion_record(
+            request,
+            disposition="over_ceiling" if _accepted_tokens(trigger_fallback) >= ceiling else "target_unreachable",
+            tokens=_accepted_tokens(trigger_fallback),
+            target_tokens=request.policy.recovery_target_tokens,
+            ceiling=ceiling,
+        )
+        _record_request_compact_failure(request, code=error.code, capacity_exhaustion=exhaustion)
         raise error
     return _commit_compact_candidate_or_record_failure(request, trigger_fallback)
 
@@ -1342,13 +1428,45 @@ def _commit_compact_candidate_or_record_failure(
     request: _CompactRunRequest,
     candidate: _CompactCandidate,
 ) -> ConversationCompactResult:
-    try:
-        return _commit_compact_candidate(request, candidate)
-    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
-        raise
-    except Exception as exc:
-        _record_request_compact_failure(request, code=compact_exception_code(exc))
-        raise
+    from .compact_tool_admission import CompactToolStateConflictError
+
+    current_request = request
+    current_candidate = candidate
+    max_tool_replans = 4
+    for attempt in range(max_tool_replans + 1):
+        try:
+            return _commit_compact_candidate(current_request, current_candidate)
+        except CompactToolStateConflictError as exc:
+            if exc.reason == "compact_generation_changed" or attempt >= max_tool_replans:
+                _record_request_compact_failure(current_request, code=compact_exception_code(exc))
+                raise
+            try:
+                current_request, current_candidate = _replan_compact_candidate_on_tool_conflict(
+                    current_request, current_candidate,
+                )
+            except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
+                raise
+            except Exception as replan_exc:
+                code = compact_exception_code(replan_exc)
+                exhaustion = (
+                    _transcript_exhaustion_record(
+                        current_request,
+                        disposition="over_ceiling",
+                        tokens=_accepted_tokens(current_candidate),
+                        target_tokens=current_request.policy.recovery_target_tokens,
+                        ceiling=_compact_request_input_ceiling(current_request.agent, current_request.policy),
+                    )
+                    if code == "COMPACT_CANDIDATE_TOO_LARGE"
+                    else None
+                )
+                _record_request_compact_failure(current_request, code=code, capacity_exhaustion=exhaustion)
+                raise
+        except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
+            raise
+        except Exception as exc:
+            _record_request_compact_failure(current_request, code=compact_exception_code(exc))
+            raise
+    raise RuntimeError("unreachable compact commit loop")
 
 
 # LLM: 全来源的声明拒绝只作原媒体决定载体；候选须有canonical媒体事实且其实际类型仍被原声明拒绝，off不改。
@@ -1750,7 +1868,34 @@ def _commit_compact_candidate(
     selector = _compact_tool_selector(request, candidate, retained_tail)
     from contextlib import nullcontext
 
+    from . import tool_discovery
+    from .compact_tool_admission import CompactToolPlan, read_compact_capacity_exhaustion
     from .run_claim import user_input_turn_gate
+
+    plan = candidate.tool_plan if isinstance(candidate.tool_plan, CompactToolPlan) else None
+    ceiling = _compact_request_input_ceiling(request.agent, request.policy)
+    exhaustion_record: dict[str, object] | None = None
+    if plan is not None and plan.disposition == "target_unreachable":
+        predicted_thread = replace(
+            request.thread,
+            compact_generation=request.thread.compact_generation + 1,
+            loaded_tool_names=plan.loaded_tool_names,
+            compacted_through_message_id=str(last_row.message_id),
+        )
+        predicted_request = replace(request, thread=predicted_thread)
+        exhaustion_record = _transcript_exhaustion_record(
+            predicted_request,
+            disposition="target_unreachable",
+            tokens=plan.tokens,
+            target_tokens=request.policy.recovery_target_tokens,
+            ceiling=ceiling,
+            rows=retained_tail,
+            tool_source=candidate.tool_source,
+        )
+    had_exhaustion = read_compact_capacity_exhaustion(request.thread) is not None
+    current_surface_fp = tool_discovery.runtime_tool_surface_fingerprint(
+        request.agent, thread=request.thread,
+    )
 
     guard = user_input_turn_gate(request.store, request.thread.thread_id) if request.idle_compact else nullcontext(False)
     with guard as user_present:
@@ -1779,6 +1924,10 @@ def _commit_compact_candidate(
             active_loaded_tool_names=selector(request.thread),
             active_tool_selector=selector,
             baseline_loaded_tool_names=tuple(request.thread.loaded_tool_names),
+            expected_tool_state=candidate.tool_state,
+            current_runtime_surface_fingerprint=current_surface_fp,
+            **({"capacity_exhaustion": exhaustion_record} if exhaustion_record is not None
+               else ({"clear_capacity_exhaustion": True} if had_exhaustion else {})),
             **({"expected_message_tail": request.expected_message_tail} if request.expected_message_tail is not None else {}),
             **({"expected_user_activity_generation": request.expected_user_activity_generation,
                 "idle_compact": True}
@@ -1822,20 +1971,203 @@ def _compact_tool_selector(
     )
 
 
-# LLM: 唯一最终请求准入（与 active-turn、live、native 三轨同一 admit_compact_tool_table）：不论预选计量与目标/上限的
-#   关系，只要提交选择改变工具表，就把选择表放进同一宿主投影器按发送同一冻结校准重算完整请求；投影器不能把工具表计入
-#   完整请求时只认已计量的原表。本地估算路径不含工具 schema，两张表计量相同。返回候选的计量、投影与有效工具表即
-#   提交后下一请求的实际材料；超上限、未缩小等仍由候选循环原接受门在 CAS 前拒收。
-# 函数用途: 让接受门、回退择优、容量诊断与 CAS 都按提交后真正发送的工具表判断同一候选。
+def _transcript_protected_tools(
+    thread: object,
+    retained_tail: Sequence[MessageLogEntry],
+    tool_source: CarriedToolCompactSource | None,
+) -> tuple[frozenset[str], tuple[str, ...], tuple[str, ...]]:
+    from . import tool_discovery
+
+    retained_used = tool_discovery.recent_used_tool_names_from_messages(retained_tail)
+    held = tool_discovery.turn_held_tool_names(
+        () if tool_source is None else (*tool_source.source_records, *tool_source.retained_records),
+    )
+    retained_ir_used = tool_discovery.ir_tool_names(
+        tool_source.retained_ir_history if tool_source is not None else None,
+    )
+    pins = tool_discovery.explicit_pinned_tool_names(thread)
+    protected = frozenset(tool_discovery.normalized_loaded_tools([
+        *pins, *retained_used, *held, *retained_ir_used,
+    ]))
+    return protected, retained_used, held
+
+
+def _transcript_capacity_signature(
+    agent: SimpleAgent,
+    thread: ConversationThread,
+    policy: RuntimeCompactPolicy,
+    *,
+    rows: Sequence[MessageLogEntry],
+    current_prompt: str = "",
+    custom_instructions: str = "",
+    calibration: object | None = None,
+    tool_source: CarriedToolCompactSource | None = None,
+    disposition: str = "",
+) -> str:
+    import hashlib
+    import json
+
+    from . import tool_discovery
+    from .compact_tool_admission import compute_compact_capacity_signature
+
+    ceiling = _compact_request_input_ceiling(agent, policy)
+    protected, _retained_used, _held = _transcript_protected_tools(thread, rows, tool_source)
+    loaded = tool_discovery.normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
+    pins = tool_discovery.explicit_pinned_tool_names(thread)
+    cold = tool_discovery.eligible_cold_compact_tool_names(
+        agent, thread, loaded_tool_names=loaded, protected_tool_names=protected,
+    )
+    surface_fp = tool_discovery.runtime_tool_surface_fingerprint(agent, thread=thread)
+    metadata = getattr(thread, "metadata", None) or {}
+    revisions = metadata.get("discovered_tool_revisions") if isinstance(metadata, dict) else None
+    tail_ids = [getattr(row, "message_id", "") for row in rows]
+    source_digest = hashlib.sha256(json.dumps({
+        "compact_generation": int(getattr(thread, "compact_generation", 0) or 0),
+        "compacted_through_message_id": getattr(thread, "compacted_through_message_id", ""),
+        "row_ids": tail_ids,
+        "current_prompt": str(current_prompt or ""),
+        "custom_instructions": str(custom_instructions or ""),
+    }, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()
+    cal_digest = ""
+    if calibration is not None:
+        cal_digest = f"{getattr(calibration, 'raw_estimated_tokens', '')}:{getattr(calibration, 'provider_input_tokens', '')}:{getattr(calibration, 'context_surface_fingerprint', '')}"
+    model_id = str(getattr(getattr(agent, "backend", None), "model", None) or getattr(getattr(agent, "config", None), "model", None) or "")
+    return compute_compact_capacity_signature(
+        track="transcript",
+        model_id=model_id,
+        context_window=policy.context_window_tokens,
+        recovery_target_tokens=policy.recovery_target_tokens,
+        input_ceiling_tokens=ceiling,
+        runtime_surface_fingerprint=surface_fp,
+        loaded_tool_names=loaded,
+        pinned_tool_names=pins,
+        protected_tool_names=protected,
+        cold_tool_names=cold,
+        history_revisions=revisions if isinstance(revisions, dict) else None,
+        source_digest=source_digest,
+        calibration_digest=cal_digest,
+        disposition=disposition,
+    )
+
+
+def _transcript_exhaustion_record(
+    request: _CompactRunRequest,
+    *,
+    disposition: str,
+    tokens: int,
+    target_tokens: int,
+    ceiling: int,
+    rows: Sequence[MessageLogEntry] | None = None,
+    tool_source: CarriedToolCompactSource | None = None,
+) -> dict[str, object]:
+    from .compact_tool_admission import build_compact_capacity_exhaustion_record
+
+    active_rows = request.pending if rows is None else rows
+    active_tool_source = request.tool_source if tool_source is None else tool_source
+    sig = _transcript_capacity_signature(
+        request.agent,
+        request.thread,
+        request.policy,
+        rows=active_rows,
+        current_prompt=request.current_prompt,
+        custom_instructions=request.custom_instructions,
+        calibration=request.calibration,
+        tool_source=active_tool_source,
+        disposition=disposition,
+    )
+    return build_compact_capacity_exhaustion_record(
+        signature=sig,
+        disposition=disposition,
+        compact_generation=int(getattr(request.thread, "compact_generation", 0) or 0),
+        tokens=tokens,
+        target_tokens=target_tokens,
+        input_ceiling_tokens=ceiling,
+    )
+
+
+def _replan_compact_candidate_on_tool_conflict(
+    request: _CompactRunRequest,
+    candidate: _CompactCandidate,
+) -> tuple[_CompactRunRequest, _CompactCandidate]:
+    raise_if_compact_interrupted(request.interrupt_check)
+    from . import tool_discovery
+
+    fresh_thread = request.store.threads.load(request.thread.thread_id)
+    if fresh_thread.compact_generation != request.thread.compact_generation:
+        raise RuntimeError("conversation compact generation changed during tool conflict replan")
+    replanned_request = replace(request, thread=fresh_thread)
+    replanned_candidate = replace(candidate, tool_plan=None, tool_state=None)
+    if replanned_request.request_projector is not None:
+        fresh_baseline = tool_discovery.normalized_loaded_tools(getattr(fresh_thread, "loaded_tool_names", ()))
+        fresh_proj = project_compact_request(replanned_request.request_projector, ConversationCompactView(
+            fresh_thread.thread_id,
+            fresh_thread.compact_generation + 1,
+            replanned_candidate.summary,
+            replanned_candidate.retained_tail,
+            replanned_candidate.operation_evidence,
+            dict(_recent_operation_evidence(replanned_candidate.retained_tail) or {}),
+            replanned_request.policy.trigger_tokens,
+            True,
+            retained_tool_records=(
+                replanned_candidate.tool_source.retained_records
+                if replanned_candidate.tool_source is not None else None
+            ),
+            retained_ir_history=(
+                replanned_candidate.tool_source.retained_ir_history
+                if replanned_candidate.tool_source is not None else None
+            ),
+            provider_compaction=dict(replanned_candidate.provider_compaction or {}),
+            active_loaded_tool_names=fresh_baseline,
+        ))
+        if fresh_proj is not None:
+            replanned_candidate = replace(
+                replanned_candidate,
+                projected_tokens_after=calibrated_compact_request_tokens(
+                    fresh_proj.projected_tokens, replanned_request.calibration,
+                ),
+                request_projection=fresh_proj,
+            )
+    replanned_candidate = _with_admitted_tool_table(replanned_request, replanned_candidate)
+    ceiling = _compact_request_input_ceiling(replanned_request.agent, replanned_request.policy)
+    if _accepted_tokens(replanned_candidate) >= ceiling:
+        raise ConversationCompactError(
+            "conversation compact candidate exceeded input ceiling after concurrent tool replan",
+            code="COMPACT_CANDIDATE_TOO_LARGE",
+        )
+    return replanned_request, replanned_candidate
+
+
+# LLM: 唯一最终请求准入（与 active-turn、live、native 三轨同一 plan_compact_tool_headroom / admit_compact_tool_table）：
+#   健康区间（<= recovery_target_tokens 且 < input_ceiling）原样保留完整原生 Block-1 工具表、字节与顺序，不促销待并入、
+#   不截断、不重投影；仅越线时从最冷、有效可延迟且未受保护的工具起逐一卸载并按真实完整请求重测，同时冻结 CAS 工具状态。
+# 函数用途: 让接受门、回退择优、容量诊断与 CAS 都按 Block-1 缓存保护与紧缺卸载后的真实完整请求裁决。
 def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
+    from . import tool_discovery
     from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
 
-    selected = _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))(request.thread)
     baseline = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
+    protected_set, retained_used, held = _transcript_protected_tools(
+        request.thread, tuple(candidate.retained_tail), candidate.tool_source,
+    )
+    cold_tools = tool_discovery.eligible_cold_compact_tool_names(
+        request.agent,
+        request.thread,
+        loaded_tool_names=baseline,
+        recent_used_tool_names=tool_discovery.recent_used_tool_names_from_messages(candidate.compact_rows),
+        protected_tool_names=protected_set,
+    )
+    surface_fp = tool_discovery.runtime_tool_surface_fingerprint(request.agent, thread=request.thread)
+    tool_state = tool_discovery.freeze_compact_tool_state(
+        request.thread,
+        runtime_surface_fingerprint=surface_fp,
+        retained_used_tool_names=retained_used,
+        held_tool_names=held,
+    )
+    ceiling = _compact_request_input_ceiling(request.agent, request.policy)
 
     def measure(names: tuple[str, ...]) -> tuple[int, object | None] | None:
         if request.request_projector is None:
-            return candidate.projected_tokens_after, None
+            return None
         projection = project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, candidate.summary,
             candidate.retained_tail, candidate.operation_evidence,
@@ -1851,19 +2183,27 @@ def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCa
         return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration), projection
 
     admission = admit_compact_tool_table(
-        selected, baseline, baseline_tokens=candidate.projected_tokens_after,
+        baseline,
+        baseline,
+        baseline_tokens=candidate.projected_tokens_after,
         baseline_projection=candidate.request_projection,
-        target_tokens=request.policy.recovery_target_tokens, measure=measure,
+        target_tokens=request.policy.recovery_target_tokens,
+        measure=measure,
+        input_ceiling_tokens=ceiling,
+        cold_tool_names=cold_tools,
+        protected_tool_names=protected_set,
+        interrupt_check=request.interrupt_check,
     )
-    if admission.kept_loaded_tool_names is not None:
-        return replace(candidate, kept_loaded_tool_names=admission.kept_loaded_tool_names)
-    if admission.loaded_tool_names == baseline:
-        return candidate
+    plan = admission.plan
+    chosen_names = plan.loaded_tool_names if plan is not None else admission.loaded_tool_names
     return replace(
         candidate,
         projected_tokens_after=admission.tokens,
         request_projection=admission.projection if admission.projection is not None else candidate.request_projection,
-        effective_loaded_tool_names=admission.loaded_tool_names,
+        effective_loaded_tool_names=chosen_names,
+        kept_loaded_tool_names=chosen_names,
+        tool_plan=plan,
+        tool_state=tool_state,
     )
 
 

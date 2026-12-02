@@ -60,6 +60,8 @@ class ConversationCompactProjection:
     retained_ir_history: tuple[object, ...] | None = field(default=None, repr=False)
     # True 表示宿主已按 view.active_loaded_tool_names 重新投影并计量完整请求，调用方不得再扣减估算 schema 差值。
     effective_loaded_tool_names_applied: bool = field(default=False, kw_only=True, repr=False)
+    # 宿主投影器在有效应用 view.active_loaded_tool_names 后回填的有序最终工具表，供完整请求证明核对精确顺序与成员。
+    admitted_loaded_tool_names: tuple[str, ...] | None = field(default=None, kw_only=True, repr=False)
 
 
 CompactRequestProjector = Callable[[ConversationCompactView], ConversationCompactProjection]

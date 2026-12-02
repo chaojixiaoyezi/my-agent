@@ -70,8 +70,12 @@ class LiveToolCompactCommitRequest:
     provider_compaction: dict[str, object] | None = None
     # 本活动回合已调用过的工具名（来源与保留区）；提交时按数量选择已发现工具也不删它们。
     turn_tool_names: tuple[str, ...] = ()
-    # 最终请求准入保留提交前原表时的冻结原表（CAS 原样保留）；None 表示 CAS 锁内重算准入时同一按数量选择。
+    # 最终请求准入保留或锁定的工具表（CAS 原样提交）；None 表示沿旧 selector 兼容。
     kept_loaded_tool_names: tuple[str, ...] | None = None
+    expected_tool_state: object | None = None
+    current_runtime_surface_fingerprint: str | None = None
+    capacity_exhaustion: dict[str, object] | None = None
+    clear_capacity_exhaustion: bool = False
 
 
 # LLM: Only a policy-approved transcript-authoritative turn may persist a live-tool Compact.
@@ -180,6 +184,20 @@ def commit_live_tool_compact(
         selector = partial(unchanged_compact_tools, baseline=request.kept_loaded_tool_names)
     else:
         selector = _live_tool_selector(binding, request.turn_tool_names)
+    extra_cas: dict[str, object] = {}
+    if request.expected_tool_state is not None:
+        from .tool_discovery import runtime_tool_surface_fingerprint
+
+        extra_cas["expected_tool_state"] = request.expected_tool_state
+        extra_cas["current_runtime_surface_fingerprint"] = (
+            request.current_runtime_surface_fingerprint
+            if request.current_runtime_surface_fingerprint is not None
+            else runtime_tool_surface_fingerprint(agent, thread=binding.thread)
+        )
+    if request.capacity_exhaustion is not None:
+        extra_cas["capacity_exhaustion"] = request.capacity_exhaustion
+    elif request.clear_capacity_exhaustion:
+        extra_cas["clear_capacity_exhaustion"] = True
     updated = binding.store.threads.update_compact_state(
         binding.thread.thread_id,
         commit=ConversationCompactCommit(
@@ -204,6 +222,7 @@ def commit_live_tool_compact(
         active_loaded_tool_names=selector(binding.thread),
         active_tool_selector=selector,
         baseline_loaded_tool_names=tuple(binding.thread.loaded_tool_names),
+        **extra_cas,
     )
     from .compact_checkpoint import wake_compact_curator
 
@@ -283,15 +302,31 @@ def _validated_live_tool_request(
 def record_live_tool_compact_failure(
     binding: LiveToolCompactBinding | None,
     exc: BaseException,
+    *,
+    capacity_exhaustion: dict[str, object] | None = None,
 ) -> None:
     if binding is None or isinstance(exc, (InterruptedError, ToolCancelled)):
         return
-    record_compact_failure(
-        binding.store,
-        binding.thread,
-        code=compact_exception_code(exc),
-        now=time.time(),
-    )
+    code = compact_exception_code(exc)
+    now = time.time()
+    if capacity_exhaustion is not None:
+        try:
+            binding.store.threads.record_compact_failure(
+                binding.thread.thread_id,
+                failure_code=code,
+                expected_generation=binding.thread.compact_generation,
+                now=now,
+                capacity_exhaustion=capacity_exhaustion,
+            )
+        except Exception:
+            return
+    else:
+        record_compact_failure(
+            binding.store,
+            binding.thread,
+            code=code,
+            now=now,
+        )
 
 
 __all__ = [

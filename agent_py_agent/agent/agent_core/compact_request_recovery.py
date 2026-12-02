@@ -242,7 +242,13 @@ class PreparedCompactRecovery:
                         committed=view.active_loaded_tool_names,
                     )
                 measured = _measure_only_projection(material, view, handoff_max_chars)
-                return replace(measured, effective_loaded_tool_names_applied=True) if view.active_loaded_tool_names is not None else measured
+                if view.active_loaded_tool_names is not None:
+                    return replace(
+                        measured,
+                        effective_loaded_tool_names_applied=True,
+                        admitted_loaded_tool_names=tuple(view.active_loaded_tool_names),
+                    )
+                return measured
             material = _project_mixed_recovery_material(material, view, handoff_max_chars)
             if source.compact_context is not None:
                 expected = project_recovery_compact_context(source.compact_context, view)
@@ -258,7 +264,13 @@ class PreparedCompactRecovery:
                 )
             # 原请求视图的材料来自已解绑历史的冻结输入，计量改用解绑前的完整大小；候选照常按自身投影计量。
             projected = _candidate_projection(material, None if view.is_candidate else before_tokens)
-            return replace(projected, effective_loaded_tool_names_applied=True) if view.active_loaded_tool_names is not None else projected
+            if view.active_loaded_tool_names is not None:
+                return replace(
+                    projected,
+                    effective_loaded_tool_names_applied=True,
+                    admitted_loaded_tool_names=tuple(view.active_loaded_tool_names),
+                )
+            return projected
 
         try:
             if source.messages:
@@ -299,6 +311,15 @@ class PreparedCompactRecovery:
             # 强制恢复、结构错误或仍超窗不得进入普通业务模型重试。
             raise _recovery_failure(self, params, before_tokens, exc) from exc
         raise_if_compact_interrupted(interrupted)
+        if not result.compacted:
+            from ..conversation.compact import _compact_request_input_ceiling
+            from ..conversation.compact_tool_admission import read_compact_capacity_exhaustion
+
+            exhaustion = read_compact_capacity_exhaustion(result.thread)
+            ceiling = _compact_request_input_ceiling(agent, source.policy)
+            result_tokens = getattr(result, "projected_tokens", getattr(result, "projected_tokens_after", 0))
+            if exhaustion is not None and result_tokens < ceiling:
+                return params, prompt
         material = result.request_projection.material if result.request_projection is not None else None
         if (not result.compacted or not isinstance(material, CompactRecoveryMaterial)
                 or material.host_state.compact_generation != result.thread.compact_generation
@@ -382,7 +403,13 @@ class PreparedCompactRecovery:
                     committed=active_loaded_tool_names,
                 )
             projected = _candidate_projection(material)
-            return replace(projected, effective_loaded_tool_names_applied=True) if active_loaded_tool_names is not None else projected
+            if active_loaded_tool_names is not None:
+                return replace(
+                    projected,
+                    effective_loaded_tool_names_applied=True,
+                    admitted_loaded_tool_names=tuple(active_loaded_tool_names),
+                )
+            return projected
 
         cache_fork, self.active_cache_fork = self.active_cache_fork, None
         compact_request = ActiveTurnArchiveCompactRequest(
@@ -715,7 +742,13 @@ def _active_fixed_projector(recovery, params, frozen):
             active_loaded_tool_names=active_loaded_tool_names,
         )
         measured = _measure_only_projection(material, view, max_chars)
-        return replace(measured, effective_loaded_tool_names_applied=True) if active_loaded_tool_names is not None else measured
+        if active_loaded_tool_names is not None:
+            return replace(
+                measured,
+                effective_loaded_tool_names_applied=True,
+                admitted_loaded_tool_names=tuple(active_loaded_tool_names),
+            )
+        return measured
 
     return measure
 
@@ -832,6 +865,7 @@ def active_candidate_compact_context(application, *, summary, generation, provid
 # 函数用途: 供恢复候选预演在锁外按选定有效工具表重测完整请求。
 def _apply_tool_table_to_material(agent, material, *, baseline, committed):
     from ..conversation.tool_discovery import adopt_committed_loop_tool_names
+    from ..tooling.tool_search_state import ordered_loop_loaded_tool_names, ordered_tool_names
     from .native_tool_protocol import model_turn_tool_choice, resolve_native_tools
 
     params = material.params
@@ -843,9 +877,16 @@ def _apply_tool_table_to_material(agent, material, *, baseline, committed):
         if isinstance(memo, dict)
         else replace(params, live_archive_state=copied_state)
     )
-    names = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=committed)
+    committed_norm = ordered_tool_names(committed)
+    current_loaded = ordered_loop_loaded_tool_names(preview_params)
+    effective_baseline = ordered_tool_names(baseline)
+    names = adopt_committed_loop_tool_names(preview_params, baseline=effective_baseline, committed=committed_norm)
     if names is None:
-        return material
+        if current_loaded == committed_norm:
+            return material
+        names = adopt_committed_loop_tool_names(preview_params, baseline=current_loaded, committed=committed_norm)
+        if names is None:
+            names = committed_norm
     updated_params = replace(preview_params, loaded_tool_names=names)
     if material.request_input is None or agent is None:
         return replace(material, params=updated_params)

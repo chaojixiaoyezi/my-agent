@@ -170,25 +170,117 @@ def test_real_recovery_over_ceiling_refuses_before_cas_and_keeps_history(tmp_pat
     assert _pending_ids(store, persisted) == before_ids
 
 
+def _attach_deferrable_search_registry(agent, sizes: dict[str, int], *, deferred: frozenset[str]):
+    from agent_py_agent.agent.tooling.models import ToolModelHints, ToolModelSpec
+
+    search_spec = ToolModelSpec(
+        "tool_search",
+        "search tools",
+        {"type": "object", "properties": {"action": {"type": "string", "enum": ["search", "load"]}}},
+    )
+    specs = {
+        name: ToolModelSpec(
+            name,
+            "h" * size,
+            {"type": "object", "properties": {}},
+            hints=(
+                ToolModelHints(category="deferred", default_deferred=True, deferred_summary="cold tool")
+                if name in deferred else ToolModelHints(category="core")
+            ),
+        )
+        for name, size in sizes.items()
+    }
+    specs["tool_search"] = search_spec
+    runtimes = {
+        name: SimpleNamespace(
+            model_spec=spec,
+            availability=SimpleNamespace(available=True),
+            exposure=SimpleNamespace(model_visible=True),
+        )
+        for name, spec in specs.items()
+    }
+
+    def model_visible_specs(*, allowed_tools=None, loaded_tool_names=None, runtime_snapshot=None):
+        del allowed_tools, runtime_snapshot
+        loaded = set(loaded_tool_names or ())
+        out = [specs["tool_search"]]
+        seen = {"tool_search"}
+        for name in loaded_tool_names or ():
+            if name in specs and name not in seen:
+                out.append(specs[name])
+                seen.add(name)
+        for name, spec in specs.items():
+            if name not in seen and name not in deferred:
+                out.append(spec)
+                seen.add(name)
+        return [s for s in out if (s.name not in deferred) or (s.name in loaded)]
+
+    snapshot = SimpleNamespace(
+        available_tool_names=frozenset(specs),
+        loaded_tool_names=(),
+        specs=tuple(specs.values()),
+        runtimes=tuple(runtimes.values()),
+        preloaded_tool_names=(),
+        surface_eager_names=frozenset({"tool_search"}),
+        presentation_deferred_names=frozenset(deferred),
+        allowed_tools=None,
+        runtime=lambda name: runtimes.get(name),
+    )
+    agent.tools = SimpleNamespace(
+        model_visible_specs=model_visible_specs,
+        runtime_snapshot=lambda: snapshot,
+        catalog_deferred_categories=("deferred",),
+    )
+    return snapshot
+
+
 # 移植自 test_real_recovery_and_send_preflight_agree_under_204k_12x_tool_trim 与 ..._below_shrink_floor 的采用/重锚定段：
-#   提交改了工具表（今天唯一来源是待并入发现在边界并入）时，运行中请求采用提交表，发出的投影带摘要与原提示，本轮观测
-#   按采用后新表面的 fingerprint 重锚定，真实发送预检通过。
+#   ARCH_103K 策略更新：健康区间不促销 pending，只有基线超恢复目标且存在冷可延迟工具时紧急卸载改表；
+#   提交改表后，运行中请求采用提交表，发出的投影带摘要与原提示，本轮观测按新表面 fingerprint 重锚定，发送预检通过。
 # 函数用途: 验证提交改表时请求前恢复的采用、重锚定与发送预检一致。
 def test_real_recovery_adopts_changed_table_and_rebases_observation_on_the_new_surface(tmp_path, monkeypatch):
     monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response",
                         lambda _request: ModelResponse(text=_SUMMARY, backend="fake"))
     agent, store, thread, params, prompt, recovery = _recovery_case(
-        tmp_path, ("keep",), padding_words=0, sizes={"keep": 300, "late": 300}, pending=("late",),
+        tmp_path, ("cold_extra", "keep"), padding_words=180_000,
+        sizes={"cold_extra": 220_000, "keep": 300, "late": 300}, pending=("late",),
         observation=(1_000, 1_200))
+    thread = store.threads.update_atomic(
+        thread.thread_id,
+        lambda t: replace(t, metadata={**t.metadata, "pinned_tool_names": ["keep"]}),
+    )
+    recovery.source = replace(recovery.source, thread=thread)
+    recovery.host_state = thread
+    snapshot = _attach_deferrable_search_registry(
+        agent, {"cold_extra": 220_000, "keep": 300, "late": 300}, deferred=frozenset({"cold_extra", "late"}),
+    )
+    from agent_py_agent.agent.agent_core.model.context_pressure import (
+        record_provider_context_observation,
+    )
+    from agent_py_agent.agent.prompting_parts.builder import PromptBuildRequest, ToolSections
+
+    params = replace(params, tool_runtime_snapshot=snapshot)
+    prompt = recovery.render(agent, params, PromptBuildRequest(
+        user_prompt=params.user_prompt, memories=[], inject=["# Conversation Context\n旧会话"], prompt_files=[],
+        system_prompt_override=None, context_scope="default", workspace_context_override="",
+        tools=ToolSections(native_tool_use=True), clock_context_override="", stable_sections=None,
+    ))
+    initial = model_visible_context_snapshot(agent, replace(params, live_archive_state=dict(params.live_archive_state)), prompt)
+    assert initial.current_tokens > _TARGET
+    assert record_provider_context_observation(
+        agent, params, raw_estimated_tokens=1_000, context_surface_fingerprint=initial.context_surface_fingerprint,
+        response=SimpleNamespace(usage={"input_tokens": 1_200}),
+    )
     before_fp = params.live_archive_state["_provider_context_observation"]["context_surface_fingerprint"]
     new_params, new_prompt = recovery.select(agent, params, prompt)
     committed = store.threads.load(thread.thread_id)
     assert recovery.committed and committed.compact_generation == 1
-    assert committed.loaded_tool_names == ("keep", "late")
-    assert set(new_params.loaded_tool_names) == {"keep", "late"}
-    assert [tool["name"] for tool in recovery.resolved_input.native_tools] == ["keep", "late"]
+    assert committed.loaded_tool_names == ("keep",)
+    assert committed.metadata["pending_discovered_tools"] == ["late"]
+    assert set(new_params.loaded_tool_names) == {"keep"}
+    assert [tool["name"] for tool in recovery.resolved_input.native_tools] == ["tool_search", "keep"]
     outgoing = project_tool_loop_request(recovery.resolved_input)
-    assert outgoing.status == "ready" and [tool["name"] for tool in outgoing.tools] == ["keep", "late"]
+    assert outgoing.status == "ready" and [tool["name"] for tool in outgoing.tools] == ["tool_search", "keep"]
     assert _SUMMARY in str(outgoing.messages)
     assert "继续完成当前阶段任务。" in str(outgoing.prompt)
     rebased = new_params.live_archive_state["_provider_context_observation"]
@@ -198,9 +290,9 @@ def test_real_recovery_adopts_changed_table_and_rebases_observation_on_the_new_s
     assert preflight_context_pressure_response(SimpleNamespace(agent=agent, params=new_params, prompt=new_prompt)) is None
 
 
-# 移植自 test_native_compact_204k_12x_remeasures_post_trim_and_rebases_adopted_fingerprint 的采用/重锚定段：native 轨真实
-#   CAS 提交改了工具表（今天唯一来源是待并入发现在边界并入）时，运行中回合采用提交表，本轮观测按采用后新表面的
-#   fingerprint 重锚定，真实发送预检通过。
+# 移植自 test_native_compact_204k_12x_remeasures_post_trim_and_rebases_adopted_fingerprint 的采用/重锚定段：
+#   ARCH_103K 策略更新：native 轨基线超恢复目标且存在冷可延迟工具时紧急卸载改表；运行中回合采用提交表，
+#   本轮观测按采用后新表面的 fingerprint 重锚定，真实发送预检通过，pending 不强行促销。
 # 函数用途: 验证 native 轨提交改表时的采用、重锚定与发送预检一致。
 def test_native_commit_adopts_changed_table_and_rebases_observation_on_the_new_surface(tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core import _tool_loop_service as service
@@ -217,15 +309,19 @@ def test_native_commit_adopts_changed_table_and_rebases_observation_on_the_new_s
         ToolProtocolSnapshot,
     )
 
-    agent, store, thread, snapshot, _specs = _agent_and_thread(
-        tmp_path, ("keep",), {"keep": 300, "late": 300}, pins=("keep",), pending=("late",))
-    prompt = "继续执行。" + ("p " * 2_000)
+    agent, store, thread, _snap, _specs = _agent_and_thread(
+        tmp_path, ("cold_extra", "keep"), {"cold_extra": 160_000, "keep": 300, "late": 300},
+        pins=("keep",), pending=("late",))
+    snapshot = _attach_deferrable_search_registry(
+        agent, {"cold_extra": 160_000, "keep": 300, "late": 300}, deferred=frozenset({"cold_extra", "late"}),
+    )
+    prompt = "继续执行。" + ("p " * 150_000)
     params = ToolLoopExecuteParams(
         user_prompt=prompt, memories=[], runtime_injections=[], prompt_files=[], tool_catalog_section="",
         tool_recommendations_section="", tool_context=[], effective_on_chunk=None, allowed_tools=None,
         write_boundary=None, task_attributes={"conversation_thread_id": thread.thread_id}, request_id="req-nat",
         run_id="run-nat", task_id="", one_shot_tool_calls=set(), executed_tools=[], archive_tool_calls=[],
-        loaded_tool_names={"keep"}, live_archive_state={"loaded_tool_order": ("keep",)},
+        loaded_tool_names={"cold_extra", "keep"}, live_archive_state={"loaded_tool_order": ("cold_extra", "keep")},
         tool_runtime_snapshot=snapshot, tool_protocol_snapshot=ToolProtocolSnapshot(
             "run-nat", "native", ProviderToolCapability("fake", "local://fake", "fake-model", False, True, "test")),
         conversation_history_seed=ConversationHistorySeed(messages=(), compact_summary="", compact_generation=0),
@@ -239,7 +335,7 @@ def test_native_commit_adopts_changed_table_and_rebases_observation_on_the_new_s
                                             CALIBRATION_SCOPE_CURRENT_RUN)
     candidate = calibrated_compact_request_tokens(raw, calibration)
     policy = runtime_compact_policy(agent, thread=thread)
-    assert candidate < policy.recovery_target_tokens
+    assert policy.recovery_target_tokens < candidate < policy.trigger_tokens
     monkeypatch.setattr(service, "reduce_native_compact_candidate",
                         lambda *_a, **_k: SimpleNamespace(dropped_pairs=1, after_tokens=candidate))
     for name in ("_publish_native_ir_compaction", "_emit_native_compact_progress", "_emit_native_compact_failed"):
@@ -264,8 +360,9 @@ def test_native_commit_adopts_changed_table_and_rebases_observation_on_the_new_s
 
     assert service._apply_native_compact_plan(agent, params, estimator, plan) == 1
     committed = store.threads.load(thread.thread_id)
-    assert committed.compact_generation == 1 and committed.loaded_tool_names == ("keep", "late")
-    assert params.loaded_tool_names == {"keep", "late"}
+    assert committed.compact_generation == 1 and committed.loaded_tool_names == ("keep",)
+    assert committed.metadata["pending_discovered_tools"] == ["late"]
+    assert params.loaded_tool_names == {"keep"}
     rebased = params.live_archive_state["_provider_context_observation"]
     adopted = model_visible_context_snapshot(agent, params, prompt)
     assert rebased["context_surface_fingerprint"] == adopted.context_surface_fingerprint
