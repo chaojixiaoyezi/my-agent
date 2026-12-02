@@ -185,15 +185,24 @@ def commit_live_tool_compact(
     else:
         selector = _live_tool_selector(binding, request.turn_tool_names)
     extra_cas: dict[str, object] = {}
-    if request.expected_tool_state is not None:
-        from .tool_discovery import runtime_tool_surface_fingerprint
+    if request.expected_tool_state is not None or request.kept_loaded_tool_names is not None:
+        from .tool_discovery import freeze_compact_tool_state, runtime_tool_surface_fingerprint
 
-        extra_cas["expected_tool_state"] = request.expected_tool_state
-        extra_cas["current_runtime_surface_fingerprint"] = (
+        fp = (
             request.current_runtime_surface_fingerprint
             if request.current_runtime_surface_fingerprint is not None
             else runtime_tool_surface_fingerprint(agent, thread=binding.thread)
         )
+        extra_cas["expected_tool_state"] = (
+            request.expected_tool_state
+            if request.expected_tool_state is not None
+            else freeze_compact_tool_state(
+                binding.thread,
+                runtime_surface_fingerprint=fp,
+                held_tool_names=request.turn_tool_names,
+            )
+        )
+        extra_cas["current_runtime_surface_fingerprint"] = fp
     if request.capacity_exhaustion is not None:
         extra_cas["capacity_exhaustion"] = request.capacity_exhaustion
     elif request.clear_capacity_exhaustion:

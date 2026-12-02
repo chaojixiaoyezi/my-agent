@@ -512,9 +512,11 @@ def _execute_active_turn_compact(
                     thread=fresh_thread,
                     binding=replace(current_plan.binding, thread=fresh_thread),
                 )
+                plan = current_plan
                 if projected is not None:
                     projected = _project_active_turn_request(
                         agent, current_plan, request, replacement, provider_compaction=provider_compaction,
+                        replan=True,
                     )
     except (InterruptedError, ToolCancelled):
         _emit_progress(
@@ -655,21 +657,13 @@ def _project_active_turn_request(
     request: ActiveTurnArchiveCompactRequest,
     replacement: str,
     provider_compaction: dict[str, object] | None = None,
+    *,
+    replan: bool = False,
 ) -> _ProjectedActiveCandidate | None:
     if request.request_projector is None:
         return None
-    from .compact import _compact_request_input_ceiling
-
-    # 服务端压缩记录随候选一起交给宿主投影器（只在有记录时传关键字，旧投影器/替身签名不变）。
-    extra = {"provider_compaction": provider_compaction} if provider_compaction else {}
-    next_generation = max(0, int(plan.thread.compact_generation or 0)) + 1
-    projection = request.request_projector(replacement, plan.retained_records, next_generation, **extra)
-    raise_if_compact_interrupted(request.interrupt_check)
-    projection = _validated_active_projection(projection)
-    calibration = getattr(request, "calibration", None)
-    # 唯一最终请求准入（与 transcript/live/native 同一 plan_compact_tool_headroom）：健康时原样保表保序，
-    #   仅越线时从最冷、有效可延迟且未受保护的工具起逐一移除并重测完整请求，并冻结 CAS 工具状态。
     from ..tooling.tool_search_state import ordered_carried_loaded_tool_names
+    from .compact import _compact_request_input_ceiling
     from .tool_discovery import (
         admit_compact_tool_table,
         eligible_cold_compact_tool_names,
@@ -681,6 +675,20 @@ def _project_active_turn_request(
     )
 
     baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
+    # 服务端压缩记录随候选一起交给宿主投影器（只在有记录时传关键字，旧投影器/替身签名不变）。
+    extra = {"provider_compaction": provider_compaction} if provider_compaction else {}
+    initial_extra = (
+        {**extra, "active_loaded_tool_names": baseline_tools}
+        if replan and _supports_kwarg(request.request_projector, "active_loaded_tool_names")
+        else extra
+    )
+    next_generation = max(0, int(plan.thread.compact_generation or 0)) + 1
+    projection = request.request_projector(replacement, plan.retained_records, next_generation, **initial_extra)
+    raise_if_compact_interrupted(request.interrupt_check)
+    projection = _validated_active_projection(projection)
+    calibration = getattr(request, "calibration", None)
+    # 唯一最终请求准入（与 transcript/live/native 同一 plan_compact_tool_headroom）：健康时原样保表保序，
+    #   仅越线时从最冷、有效可延迟且未受保护的工具起逐一移除并重测完整请求，并冻结 CAS 工具状态。
     pins = explicit_pinned_tool_names(plan.binding.thread)
     held_all = turn_held_tool_names(plan.visible_records)
     retained_held = turn_held_tool_names(plan.retained_records)

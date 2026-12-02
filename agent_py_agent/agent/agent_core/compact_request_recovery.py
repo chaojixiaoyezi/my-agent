@@ -882,7 +882,10 @@ def _apply_tool_table_to_material(agent, material, *, baseline, committed):
     effective_baseline = ordered_tool_names(baseline)
     names = adopt_committed_loop_tool_names(preview_params, baseline=effective_baseline, committed=committed_norm)
     if names is None:
-        if current_loaded == committed_norm:
+        if current_loaded == committed_norm or (
+            effective_baseline != committed_norm
+            and isinstance(getattr(preview_params, "loaded_tool_names", None), (set, list))
+        ):
             return material
         names = adopt_committed_loop_tool_names(preview_params, baseline=current_loaded, committed=committed_norm)
         if names is None:

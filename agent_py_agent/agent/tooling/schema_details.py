@@ -485,7 +485,7 @@ def _escape_pointer_token(token: str) -> str:
     return str(token).replace("~", "~0").replace("/", "~1")
 
 
-def _append_pointer(base: str, *tokens: str) -> str:
+def _append_pointer(base: str, tokens: Sequence[str]) -> str:
     if not tokens:
         return base
     suffix = "/".join(_escape_pointer_token(token) for token in tokens)
@@ -598,18 +598,18 @@ def _extract_detail_records(
             if isinstance(props, dict):
                 for prop_name, prop_schema in props.items():
                     if isinstance(prop_schema, dict):
-                        child_specs.append((_append_pointer(pointer, "properties", str(prop_name)), prop_schema))
+                        child_specs.append((_append_pointer(pointer, ("properties", str(prop_name))), prop_schema))
             items = resolved.get("items")
             if isinstance(items, dict):
-                child_specs.append((_append_pointer(pointer, "items"), items))
+                child_specs.append((_append_pointer(pointer, ("items",)), items))
             if isinstance(add_props, dict):
-                child_specs.append((_append_pointer(pointer, "additionalProperties"), add_props))
+                child_specs.append((_append_pointer(pointer, ("additionalProperties",)), add_props))
             for comb in ("oneOf", "anyOf", "allOf"):
                 branches = resolved.get(comb)
                 if isinstance(branches, list):
                     for idx, branch in enumerate(branches):
                         if isinstance(branch, dict):
-                            child_specs.append((_append_pointer(pointer, comb, str(idx)), branch))
+                            child_specs.append((_append_pointer(pointer, (comb, str(idx))), branch))
 
         record: dict[str, Any] = {
             "pointer": pointer,
