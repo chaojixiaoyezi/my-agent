@@ -253,6 +253,51 @@ def test_domain_state_is_published_with_coverage_and_handed_back(tmp_path, monke
     assert entry["last_error"]["code"] == "STORAGE_MIGRATION_STEP_INVALID"
 
 
+def test_resealing_a_published_path_with_different_bytes_is_refused(tmp_path, monkeypatch):
+    calls = []
+
+    def overwriting(owner_root, **options):  # a new generation that reuses an already published segment path
+        calls.append(1)
+        segment = _write_segment(tmp_path, "data/scheduler/archive/2026-11/history-0-1.jsonl", [{"id": len(calls)}])
+        return {"source_generation": f"gen-{len(calls)}", "snapshot_end": 1, "source_highwater": 1,
+                "new_segments": [segment], "rows": 1, "bytes": 0, "yielded": False, "complete": True, "error": None}
+
+    monkeypatch.setattr(sm, "_resolve", lambda domain: overwriting if domain == "scheduler" else None)
+    _run(tmp_path)
+    first = sm.read_manifest(tmp_path)["domains"]["scheduler"]["sealed_segments"][0]["sha256"]
+    assert _run_on(tmp_path, "scheduler")["error"] == "STORAGE_MIGRATION_SEGMENT_CONFLICT"
+    entry = sm.read_manifest(tmp_path)["domains"]["scheduler"]
+    assert entry["source_generation"] == "gen-1" and [item["sha256"] for item in entry["sealed_segments"]] == [first]
+
+
+def test_store_preimage_is_verified_and_published_once(tmp_path, monkeypatch):
+    source = _FakeSource(tmp_path, "scheduler", total=100, batch=100)
+    monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "scheduler" else None)
+    preimage = tmp_path / "data" / "scheduler" / "store.preimage.json"
+    preimage.parent.mkdir(parents=True, exist_ok=True)
+    preimage.write_bytes(b'{"schema_version": 3}\n')
+    digest = hashlib.sha256(preimage.read_bytes()).hexdigest()
+    relative = "data/scheduler/store.preimage.json"
+    receipts = [{"relative_path": relative, "sha256": "0" * 64}, {"relative_path": relative, "sha256": digest, "revision": 7}]
+    calls = []
+
+    def hook(owner_root):
+        calls.append(owner_root)
+        return receipts[len(calls) - 1]
+
+    monkeypatch.setattr(sm, "_resolve_binding", lambda target: hook if target == sm.STORE_SNAPSHOT_BINDING else None)
+    _run(tmp_path)  # a receipt that does not match the bytes is never published; the domain still advances
+    manifest = sm.read_manifest(tmp_path)
+    assert manifest["store_snapshot"] is None and manifest["domains"]["scheduler"]["source_highwater"] == 100
+    assert manifest["store_snapshot_error"]["code"] == "STORAGE_MIGRATION_STORE_SNAPSHOT_FAILED"
+    for _ in range(2):
+        _run_on(tmp_path, "scheduler")
+    manifest = sm.read_manifest(tmp_path)
+    assert manifest["store_snapshot"]["sha256"] == digest and manifest["store_snapshot"]["relative_path"] == relative
+    assert manifest["store_snapshot"]["revision"] == 7 and "store_snapshot_error" not in manifest
+    assert len(calls) == 2  # published once, never asked again
+
+
 def test_gateway_controller_waits_for_ready_rotates_owners_and_idles_after_a_quiet_pass(tmp_path, monkeypatch):
     import threading
     from types import SimpleNamespace

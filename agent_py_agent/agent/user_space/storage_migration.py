@@ -23,8 +23,15 @@ MANIFEST_PARTS = ("data", "storage-migration", "manifest.json")
 MANIFEST_SCHEMA = "storage_migration.v1"
 # 各域推进次序：调度历史、运行库工具操作、审计日志、工具调用遥测。
 DOMAIN_ORDER = ("scheduler", "runtime", "audit", "tools")
-# 域入口惰性解析；入口缺失时该域记为不可用，不影响其他域。
-DOMAIN_BINDINGS: dict[str, str] = {}
+# 域入口惰性解析（"模块:函数"，相对 agent 包）；入口缺失时该域记为不可用，不影响其他域。
+DOMAIN_BINDINGS: dict[str, str] = {
+    "scheduler": "scheduler.history_archive:advance_scheduler_archive_slice",
+    "runtime": "runtime_db.runtime_archive:advance_runtime_archive_slice",
+    "audit": "audit.migration_slices:advance_audit_archive_slice",
+    "tools": "audit.migration_slices:advance_tools_archive_slice",
+}
+# 调度 store.json 升级前原像的取得入口（调度域在本版本首次写 store.json 之前留存）；清单只发布一次。
+STORE_SNAPSHOT_BINDING = "scheduler.history_archive:store_preimage_record"
 # 域源文件相对 owner 根的位置，只用于判断前台是否在两片之间写入（廉价 stat，不读内容）。
 DOMAIN_SOURCES: dict[str, tuple[tuple[str, ...], ...]] = {
     "scheduler": (("data", "scheduler", "history.jsonl"),),
@@ -152,7 +159,11 @@ def _source_signature(owner_root: Path, domain: str) -> tuple:
 
 # 函数用途: 惰性解析域入口；仅入口模块缺失时返回 None。
 def _resolve(domain: str) -> Callable | None:
-    target = DOMAIN_BINDINGS.get(domain)
+    return _resolve_binding(DOMAIN_BINDINGS.get(domain))
+
+
+# 函数用途: 惰性解析"模块:函数"入口；仅入口模块缺失时返回 None。
+def _resolve_binding(target: str | None) -> Callable | None:
     if not target:
         return None
     module, attribute = target.split(":")
@@ -171,11 +182,23 @@ def _resolve(domain: str) -> Callable | None:
 def verify_segment(owner_root: Path, segment: object) -> dict:
     if not isinstance(segment, dict) or not isinstance(segment.get("relative_path"), str):
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment record shape")
+    record = _digest_owner_file(owner_root, segment["relative_path"], dated=True)
+    size, rows = record["bytes"], record["rows"]
+    if segment.get("sha256") != record["sha256"] or segment.get("bytes", size) != size or segment.get("rows", rows) != rows:
+        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"segment {record['relative_path']} does not match its receipt")
+    for key in ("period", "first_offset", "end_offset", "source_generation"):
+        if key in segment:
+            record[key] = segment[key]
+    return record
+
+
+# 函数用途: 复核 owner 内一个普通文件（相对路径、不越界、非链接，可要求日期目录），返回摘要、字节数与行数。
+def _digest_owner_file(owner_root: Path, relative_path: str, *, dated: bool) -> dict:
     root = Path(owner_root).resolve()
-    relative = Path(segment["relative_path"])
+    relative = Path(relative_path)
     if relative.is_absolute() or ".." in relative.parts:
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment path escapes owner root")
-    if not any(_DATE_PART.fullmatch(part) for part in relative.parts[:-1]):
+    if dated and not any(_DATE_PART.fullmatch(part) for part in relative.parts[:-1]):
         raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_INVALID", "segment path lacks a date directory")
     path = root / relative
     try:
@@ -192,13 +215,25 @@ def verify_segment(owner_root: Path, segment: object) -> dict:
             digest.update(chunk)
             rows += chunk.count(b"\n")
             size += len(chunk)
-    record = {"relative_path": relative.as_posix(), "sha256": digest.hexdigest(), "bytes": size, "rows": rows}
-    if segment.get("sha256") != record["sha256"] or segment.get("bytes", size) != size or segment.get("rows", rows) != rows:
-        raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", f"segment {record['relative_path']} does not match its receipt")
-    for key in ("period", "first_offset", "end_offset", "source_generation"):
-        if key in segment:
-            record[key] = segment[key]
-    return record
+    return {"relative_path": relative.as_posix(), "sha256": digest.hexdigest(), "bytes": size, "rows": rows}
+
+
+# LLM: 原像由调度域一次性留存、永不覆盖；这里取其回执并独立复核字节摘要，失败只记错误、不影响各域推进。
+# 函数用途: 取得并核验调度 store.json 的升级前原像，返回 (清单记录, 错误)。
+def _store_snapshot(owner_root: Path, now: float) -> tuple[dict | None, dict | None]:
+    try:
+        hook = _resolve_binding(STORE_SNAPSHOT_BINDING)
+        record = None if hook is None else hook(owner_root)
+        if record is None:
+            return None, None
+        verified = _digest_owner_file(owner_root, str(record.get("relative_path") or ""), dated=False)
+        if record.get("sha256") != verified["sha256"]:
+            raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_MISMATCH", "store preimage does not match its receipt")
+    except Exception as exc:
+        return None, {"code": "STORAGE_MIGRATION_STORE_SNAPSHOT_FAILED", "message": f"{type(exc).__name__}: {exc}"[:300],
+                      "at": now}
+    return {"relative_path": verified["relative_path"], "sha256": verified["sha256"], "bytes": verified["bytes"],
+            "schema": record.get("schema"), "revision": record.get("revision"), "at": now}, None
 
 
 # LLM: 先认域入口的结构化错误（其成功字段可能为空或沿用旧值，不能当成功校验），按域错误码原样上抛，不推进覆盖。
@@ -336,6 +371,12 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         result = _checked_result(step(owner_root, state=previous, max_rows=max_rows, max_bytes=max_bytes,
                                       deadline=time.monotonic() + slice_seconds, should_yield=should_yield))
         segments = [verify_segment(owner_root, item) for item in result.get("new_segments", [])]
+        # 已发布的段路径不可换内容：同路径不同摘要说明域入口覆盖了已封存段，拒绝发布并如实报错。
+        sealed = {item.get("relative_path"): item.get("sha256") for item in previous.get("sealed_segments", [])}
+        for segment in segments:
+            if sealed.get(segment["relative_path"], segment["sha256"]) != segment["sha256"]:
+                raise StorageMigrationError("STORAGE_MIGRATION_SEGMENT_CONFLICT",
+                                            f"segment {segment['relative_path']} was sealed with different content")
     except StorageMigrationError as exc:
         error = {"code": exc.code, "message": exc.message[:300], "at": current}
     except Exception as exc:
@@ -343,6 +384,9 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
         error = {"code": "STORAGE_MIGRATION_SLICE_FAILED", "message": f"{type(exc).__name__}: {exc}"[:300], "at": current}
     stepped_yield = bool(yielded_inside["value"] or (result or {}).get("yielded"))
     rows = result["rows"] if error is None and result is not None else 0
+    snapshot, snapshot_error = None, None
+    if domain == "scheduler" and not manifest.get("store_snapshot"):
+        snapshot, snapshot_error = _store_snapshot(owner_root, current)
     with _STATE_LOCK:
         _STARTED.add((key, domain))
         _PAUSED[key] = stepped_yield
@@ -371,6 +415,11 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
             if result.get("page_reclaim"):
                 _merge_reclaim(observations, result["page_reclaim"])
         data["domains"][domain] = entry
+        if snapshot is not None and not data.get("store_snapshot"):
+            data["store_snapshot"] = snapshot
+            data.pop("store_snapshot_error", None)
+        elif snapshot_error is not None:
+            data["store_snapshot_error"] = snapshot_error
         _merge_yield(observations, arrival=stepped_yield, paused=stepped_yield, resumed=was_paused and not stepped_yield,
                      cpu=cpu, wall=wall, cpu_budget=cpu_budget)
         # 严格轮转：受阻于未定行、长积压、让步或出错的域都不独占后续各片；续点在清单里，轮回本域时原地续跑。
