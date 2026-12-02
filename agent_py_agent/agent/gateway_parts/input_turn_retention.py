@@ -17,6 +17,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..runtime_errors import DataCorruptionError
 from .io import (
     _cleanup_orphan_lock_at,
     retire_gateway_turn_transition,
@@ -168,11 +169,16 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
                         retire_directory()
                     else:
                         commit_transition(retire_directory)
-            except (OSError, ValueError, TypeError) as error:
+            # 引用指向的回执读不出（旧版 v3、坏账）同属"未知只保留"：记一条带登记码的条目后继续本片，
+            #   不能让一条坏账每轮中止整片维护；条目须带 code 才是合法的车道回执。
+            except (OSError, ValueError, TypeError, DataCorruptionError) as error:
                 if isinstance(error, BlockingIOError) or isinstance(error, OSError) and error.errno in (errno.ENOTEMPTY, errno.EEXIST):
                     continue
                 if len(result['errors']) < 16:
-                    result['errors'].append({'name': path.name, 'error_type': type(error).__name__})
+                    from .input_delivery_service import _receipt_failure_detail
+
+                    result['errors'].append({'code': _receipt_failure_detail(error)['reason_code'],
+                                             'name': path.name, 'error_type': type(error).__name__})
     return result
 
 
