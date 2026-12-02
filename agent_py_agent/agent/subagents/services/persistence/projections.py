@@ -23,6 +23,7 @@ from __future__ import annotations
 import json
 import logging
 import os
+import sqlite3
 import time
 from collections import deque
 from collections.abc import Callable
@@ -68,6 +69,7 @@ from ..agent_run_state import (
     canonical_state_path_for_task,
 )
 from ..control_plane_projection import sync_subagent_control_plane_projection
+from .run_index import SubagentRunIndexUnavailable
 
 # 子代理只读投影账本最多保留的行数，不替代原执行账本。
 MAX_PROJECTION_LEDGER_LINE_COUNT = 2000
@@ -308,13 +310,15 @@ def publish_derived_projections(
 #   就退出，登记仍在而锁已空闲）；run_index 仍有未结提交时让给索引恢复（同计 busy、登记保留，但不记入 lock_busy，由
 #   恢复重新武装）；其余按 _rebuild_published 的重放语义只在 canonical 高于水位时同步。只撤销版本不高于水位的登记；
 #   run 定位目录已移除、或 locator 已不在且没有待恢复的提交时登记无对象可发表，全部撤销；其它失败保留登记、计入
-#   errors，并把该 run 记入 failed。
+#   errors，并把该 run 记入 failed；其中可重试的存储/依赖失败（见 _replay_failure_retryable）另记入 retryable，
+#   供调度方与永久坏记录区分。
 # 函数用途: 收敛 canonical 已提交但派生投影未发表完成的 run，返回重放、跳过、撤销、在途和失败计数。
 def replay_pending_projections(
     manager: Any,
     *,
     failed: set[str] | None = None,
     lock_busy: set[tuple[str, int]] | None = None,
+    retryable: set[str] | None = None,
 ) -> dict[str, int]:
     workspace = Path(manager.workspace)
     markers: dict[str, list[tuple[int, str]]] = {}
@@ -345,6 +349,8 @@ def replay_pending_projections(
             report["errors"] += 1
             if failed is not None:
                 failed.add(key)
+            if retryable is not None and _replay_failure_retryable(exc):
+                retryable.add(key)
             continue
         if published is None:
             published = newest
@@ -354,6 +360,13 @@ def replay_pending_projections(
                 _clear_projection_pending(workspace, name)
                 report["cleared"] += 1
     return report
+
+
+# LLM: canonical 已能加载、只是必需投影步骤失败（派生存储写入），或栅栏/加载/索引点查遇到存储 I/O、SQLite 与
+#   run_index 暂不可用，都是依赖恢复后可完成的失败；canonical 无法解析或规范化等其它异常是该记录自身的永久损坏。
+# 函数用途: 判断一次重放失败是否属于可重试的存储/依赖失败（而非永久坏记录）。
+def _replay_failure_retryable(exc: Exception) -> bool:
+    return isinstance(exc, (ProjectionStepsFailed, OSError, sqlite3.Error, SubagentRunIndexUnavailable))
 
 
 # 函数用途: 列出工作区内的待发表登记名，目录缺失为空。

@@ -123,6 +123,22 @@ _RUN_INDEX_MAINTENANCE_POOL = DurableDaemonThreadPoolExecutor(
     max_workers=_RUN_INDEX_MAINTENANCE_WORKERS_COUNT, thread_name_prefix="subagent-run-index")
 
 
+# LLM: 派生投影重放的可重试存储/依赖失败沿用子代理既有的暂时写入故障退避（runtime_closeout，不另设常量）：连续失败
+#   不超过起点次数时下一入口立即重试（原先“再试一次”的节奏不变），之后等待 基数 × 连续失败次数，且不超过上限，
+#   故障解除后最迟一个上限间隔内由维护入口重放。延迟导入避免与 runtime_closeout 的包初始化形成环。
+# 函数用途: 返回连续 attempts 个重放作业出现可重试失败后，下一次重放前须等待的秒数。
+def _projection_replay_retry_delay(attempts: int) -> float:
+    from ..runtime_closeout import (
+        CLOSEOUT_RETRY_BACKOFF_AFTER_ATTEMPTS_COUNT,
+        CLOSEOUT_RETRY_BACKOFF_BASE_SECONDS,
+        CLOSEOUT_RETRY_BACKOFF_MAX_SECONDS,
+    )
+
+    if attempts <= CLOSEOUT_RETRY_BACKOFF_AFTER_ATTEMPTS_COUNT:
+        return 0.0
+    return float(min(CLOSEOUT_RETRY_BACKOFF_MAX_SECONDS, CLOSEOUT_RETRY_BACKOFF_BASE_SECONDS * attempts))
+
+
 # LLM: 句柄只表示一次维护作业是否已从作业函数返回（完成信号是作业收尾的最后一步）；池线程常驻复用，句柄不代表线程退出。
 #   join/is_alive 与原 Thread 用法一致，供宿主和测试有界等待。
 # 类用途: 一次工作区运行索引维护的完成句柄。
@@ -327,11 +343,16 @@ class SubAgentPersistenceService:
         #   预判执行轮起止边沿以预取产物指纹；锁内仍按 previous 重判，条目数与解析缓存同一上限。
         self._commit_attempt_memo: dict[str, tuple[int, str, int]] = {}
         # 待发表登记检查纪元：本服务提交写入阶段或 guard 外发表失败、pending 提交恢复出仍待发表的版本、或闩住后复核出
-        #   锁忙登记仍在而该 run 已无存活锁持有者时加一（重新武装）；一次干净的列举/重放、或失败只重复上一作业失败集合
-        #   （没有失败也算）的重放，记下开始时的纪元（闩住）。
+        #   锁忙登记仍在而该 run 已无存活锁持有者时加一（重新武装）；一次干净的列举/重放、或没有可重试失败且永久失败只
+        #   重复上一作业永久失败集合（没有失败也算）的重放，记下开始时的纪元（闩住）。
         self._projection_replay_epoch = 0
         self._projection_replay_clean_epoch = -1
+        # 上一作业的永久失败 run（canonical 无法加载等坏记录），用于判断“重复的坏登记”而闩住。
         self._projection_replay_failed: frozenset[str] = frozenset()
+        # 连续出现可重试存储/依赖失败的重放作业数，以及下一次重放到期的单调时刻（0 表示无退避）；与闩住判定同在
+        #   _RUN_INDEX_MAINTENANCE_LOCK 下写入，未闩住的入口在到期前直接返回，不列举、不起作业。
+        self._projection_replay_retry_attempts = 0
+        self._projection_replay_retry_due = 0.0
         # 最近一次重放作业因 canonical guard 或发表锁被占用而跳过的登记 (run_id, 版本)，与闩住判定同在
         #   _RUN_INDEX_MAINTENANCE_LOCK 下写入；闩住后入口只在它非空时点查复核，为空时热路径不做任何系统调用。
         self._projection_replay_busy: frozenset[tuple[str, int]] = frozenset()
@@ -446,9 +467,11 @@ class SubAgentPersistenceService:
             "stop_remaining": stop_remaining,
         }
 
-    # LLM: 提交与准备索引两个入口（都在管理器装配完成之后）检查待发表登记。列举成功且为空、或重放的失败 run 全是上一
-    #   作业已失败过的（没有失败也算），才记下开始时的纪元视为已检查（闩住）：同一个坏登记最多再重试一次就闩住，不让
-    #   每个入口都重跑整轮重放。重放因 canonical guard 或发表锁被占用而跳过的 run（锁忙）不算失败，作业把它们的登记
+    # LLM: 提交与准备索引两个入口（都在管理器装配完成之后）检查待发表登记。列举成功且为空、或重放没有可重试失败且永久
+    #   失败 run 全是上一作业已永久失败过的（没有失败也算），才记下开始时的纪元视为已检查（闩住）：同一个坏登记最多再
+    #   重试一次就闩住，不让每个入口都重跑整轮重放。可重试的存储/依赖失败（投影步骤失败、存储 I/O、SQLite、索引暂不
+    #   可用）从不闩住：作业记下连续失败次数与按既有暂时写入故障退避算出的下一到期时刻，到期前的入口不列举、不起作业，
+    #   到期后的第一个入口照常列举重放，不依赖之后无关的失败或重启。重放因 canonical guard 或发表锁被占用而跳过的 run（锁忙）不算失败，作业把它们的登记
     #   (run_id, 版本) 与闩住判定一起记下；闩住后入口只在该记录非空时复核：逐条点查这些登记（不列目录），都已撤销就
     #   清空记录（仍是同一份时）并返回；仍在的登记中只要有一个 run 此刻两把锁都能非阻塞取得（持有者没发表就退出或
     #   进程已死；试锁遇到忙以外的 OSError 也算）才重新武装并列举；都仍有存活持有者时保留记录、不武装、不列举，由持有者
@@ -467,6 +490,10 @@ class SubAgentPersistenceService:
                 return
             self._rearm_projection_replay()
             epoch = self._projection_replay_epoch
+        else:
+            due = self._projection_replay_retry_due
+            if due and time.monotonic() < due:
+                return
         try:
             if not pending_projection_names(self.workspace):
                 self._projection_replay_clean_epoch = epoch
@@ -482,17 +509,27 @@ class SubAgentPersistenceService:
         def execute():
             report = None
             failed: set[str] = set()
+            retryable: set[str] = set()
             lock_busy: set[tuple[str, int]] = set()
             try:
                 from ....io.sqlite_scope import sqlite_connection_reuse
 
                 with sqlite_connection_reuse():
-                    report = replay_pending_projections(self.manager, failed=failed, lock_busy=lock_busy)
-                # 闩住判定与锁忙记录一起写：入口清空记录时按同一份对象比较，不会抹掉本作业新写入的记录。
+                    report = replay_pending_projections(self.manager, failed=failed, lock_busy=lock_busy,
+                                                        retryable=retryable)
+                # 闩住判定、退避到期与锁忙记录一起写：入口清空记录时按同一份对象比较，不会抹掉本作业新写入的记录。
+                permanent = frozenset(failed - retryable)
                 with _RUN_INDEX_MAINTENANCE_LOCK:
-                    if failed <= self._projection_replay_failed:
-                        self._projection_replay_clean_epoch = epoch
-                    self._projection_replay_failed = frozenset(failed)
+                    if retryable:
+                        self._projection_replay_retry_attempts += 1
+                        self._projection_replay_retry_due = time.monotonic() + _projection_replay_retry_delay(
+                            self._projection_replay_retry_attempts)
+                    else:
+                        self._projection_replay_retry_attempts = 0
+                        self._projection_replay_retry_due = 0.0
+                        if permanent <= self._projection_replay_failed:
+                            self._projection_replay_clean_epoch = epoch
+                    self._projection_replay_failed = permanent
                     self._projection_replay_busy = frozenset(lock_busy)
             except Exception:  # noqa: BLE001 - 重放失败保留登记，由下一次提交/准备入口重试。
                 logging.getLogger(__name__).warning("subagent projection replay failed", exc_info=True)
