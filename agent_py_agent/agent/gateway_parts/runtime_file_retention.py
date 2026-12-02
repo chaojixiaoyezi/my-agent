@@ -18,12 +18,14 @@ from pathlib import Path
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
+    ManagedFileReadLimitExceeded,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
 from ..runtime_errors import DataCorruptionError
 from .io import locked_file_transition, try_gateway_turn_transition
+from .standalone_sources import StandaloneSourceUnproven
 
 logger = logging.getLogger(__name__)
 
@@ -46,6 +48,8 @@ class _RuntimeIterator:
     def __init__(self, directory):
         self.iterator = _directory_entries(directory)
         self.pending = None
+        # 本轮目录遍历中逐文件拒绝（保留原件）的汇总；轮结束时作为唯一一条带码诊断交出。
+        self.kept = None
 
     def __next__(self):
         if self.pending is not None:
@@ -55,6 +59,15 @@ class _RuntimeIterator:
 
     def close(self):
         self.iterator.close()
+
+
+# LLM: 只表示源文件自身字节/字段在本版本不可归档（如3db9d1300 v3回执、坏JSON、超读上限），重试不会改变；
+#   原件保持字节不变、不删不改，不阻断阶段推进。IO、SQLite与冷归档完整性失败不在此列，仍是阶段错误。
+# 类用途: 携带已登记原因码的确定性逐文件拒绝。
+class _RuntimeFileKept(Exception):
+    def __init__(self, code):
+        super().__init__(code)
+        self.code = code
 
 
 def _close_scan(key):
@@ -338,14 +351,22 @@ def _terminal_timestamp(paths, directory, path, row):
 #   已封存但旧版本保留的原件重走幂等发布后同样移除。plugin来源与仍在inbox/processing的输入不算终态。
 def _archive_one(paths, directory, path, *, before, max_bytes, deadline):
     with _entry_guard(paths, directory, path), locked_json_path(path, blocking=False):
-        raw = read_bytes_beneath(paths.root, (directory, path.name),
-                                 max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
+        try:
+            raw = read_bytes_beneath(paths.root, (directory, path.name),
+                                     max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
+        except ManagedFileReadLimitExceeded as exc:
+            raise _RuntimeFileKept('INPUT_RECEIPT_UNREADABLE') from exc
         if raw is None:
             return 0, False
-        row = json.loads(raw)
-        if not isinstance(row, dict):
-            raise DataCorruptionError('runtime_retention_invalid_object')
-        timestamp = _terminal_timestamp(paths, directory, path, row)
+        # 源记录自身解析/校验的拒绝是确定性的：按其登记码保留原件，不进入阶段错误。
+        try:
+            row = json.loads(raw)
+            if not isinstance(row, dict):
+                raise DataCorruptionError('runtime_retention_invalid_object')
+            timestamp = _terminal_timestamp(paths, directory, path, row)
+        except (ValueError, DataCorruptionError, StandaloneSourceUnproven) as exc:
+            raise _RuntimeFileKept(getattr(exc, 'reason_code', '') or getattr(exc, 'error_code', '')
+                                   or 'INPUT_RECEIPT_UNREADABLE') from exc
         if timestamp is None or timestamp >= before:
             return 0, False
         if len(raw) > max_bytes or time.monotonic() >= deadline:
@@ -398,7 +419,8 @@ def archive_terminal_slice(paths, *, directory: str, before: float, max_entries:
             or max_ms <= 0 or retention_days < 0):
         raise ValueError('invalid_runtime_retention_budget')
     cutoff = min(before, time.time() - retention_days * 86400)
-    result = {'archived_entries': 0, 'scanned_entries': 0, 'bytes': 0, 'errors': [], 'complete': False}
+    result = {'archived_entries': 0, 'scanned_entries': 0, 'bytes': 0, 'errors': [], 'complete': False,
+              'kept_entries': 0}
     folder = paths.root / directory
     if not folder.exists():
         return {**result, 'complete': True}
@@ -431,6 +453,8 @@ def archive_terminal_slice(paths, *, directory: str, before: float, max_entries:
                 except StopIteration:
                     _close_scan(key)
                     result['complete'] = True
+                    if iterator.kept is not None:
+                        result['kept'] = iterator.kept
                     break
                 result['scanned_entries'] += 1
                 if entry.name.startswith('.') or not entry.name.endswith('.json') or not entry.is_file(follow_symlinks=False):
@@ -443,6 +467,12 @@ def archive_terminal_slice(paths, *, directory: str, before: float, max_entries:
                     if exhausted:
                         iterator.pending = entry
                         break
+                except _RuntimeFileKept as kept:
+                    result['kept_entries'] += 1
+                    if iterator.kept is None:
+                        iterator.kept = {'directory': directory, 'code': kept.code, 'name': entry.name,
+                                         'error_type': type(kept.__cause__).__name__, 'entries': 0}
+                    iterator.kept['entries'] += 1
                 except (OSError, ValueError, DataCorruptionError, sqlite3.Error) as exc:
                     result['errors'].append({'name': entry.name, 'error_type': type(exc).__name__})
         except BaseException:
