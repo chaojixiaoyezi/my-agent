@@ -359,7 +359,11 @@ def _wire_memory_curator(agent: object, config: AgentConfig) -> None:
     agent.memory_hot = build_owner_hot(agent.home_paths)
     agent.memory_promotion = build_owner_memory_promotion(config, agent.home_paths,
         OwnerMemoryResources(agent.local_store, agent.memory_candidates, agent.memory, agent.persona_repository),
-        conversation_store=agent.conversation_store, lessons=agent.memory_lessons, hot=agent.memory_hot)
+        conversation_store=agent.conversation_store, lessons=agent.memory_lessons, hot=agent.memory_hot,
+        skill_carrier_enqueue=lambda items: agent._skill_learning_service.enqueue_lesson_candidates(
+            items, curator_admitted=True,
+        ),
+    )
     curator_config = MemoryCuratorConfig.from_agent_config(config)
     backend, provider, model = _build_memory_curator_backend(agent, config, curator_config)
     daily_store = DailyMemoryStore(

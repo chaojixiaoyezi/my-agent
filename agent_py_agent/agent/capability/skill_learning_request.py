@@ -11,7 +11,12 @@ import hashlib
 import json
 
 from ..common.log_redaction import redact_sensitive_text, redact_sensitive_value
-from .skill_learning_store import REQUEST_SCHEMA_VERSION, request_key, utc_now
+from .skill_learning_store import (
+    REQUEST_SCHEMA_VERSION,
+    lesson_candidate_version_ref,
+    request_key,
+    utc_now,
+)
 
 # 学习请求里用户输入/回复的截断字符数。
 TEXT_LIMIT_CHARS = 3000
@@ -57,7 +62,8 @@ def lesson_candidate_request(candidate: object) -> dict[str, object]:
     """纯组装有界脱敏的候选请求；不读取存储、配置或授予入队资格。"""
     cid = str(getattr(candidate, "candidate_id", "") or "").strip()
     content_hash = str(getattr(candidate, "content_hash", "") or "")
-    rkey = request_key(json.dumps(["subagent_lesson", cid, content_hash], ensure_ascii=False))
+    completion_ref = lesson_candidate_version_ref(cid, content_hash)
+    rkey = completion_ref[:16]
     scope = dict(getattr(candidate, "scope", None) or {})
     task_ids = [str(item) for item in (getattr(candidate, "source_task_ids", None) or ()) if str(item)]
     run_ids = [str(item) for item in (getattr(candidate, "source_run_ids", None) or ()) if str(item)]
@@ -70,7 +76,7 @@ def lesson_candidate_request(candidate: object) -> dict[str, object]:
     content = str(getattr(candidate, "content", "") or "")
     prompt_seed = scope.get("applies_when") or (f"{subject}: {content}" if subject else cid)
     raw_source = getattr(candidate, "learning_source", None)
-    return {
+    request = {
         "schema_version": REQUEST_SCHEMA_VERSION,
         "request_key": rkey,
         "request_id": "",
@@ -94,6 +100,8 @@ def lesson_candidate_request(candidate: object) -> dict[str, object]:
         "lesson_scope": redact_sensitive_value(scope),
         "learning_source": redact_sensitive_value(dict(raw_source)) if isinstance(raw_source, dict) else {},
     }
+    request["completion_ref"] = completion_ref
+    return request
 
 
 def _learning_request_material(ctx: object) -> dict[str, object] | None:

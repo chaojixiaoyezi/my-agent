@@ -125,16 +125,48 @@ def build_owner_hot(home_paths: object) -> HotRuleRepository:
 # 函数用途: 用真实authority/Store/lesson/HOT组装原审核晋升服务，保持唯一证据与名单来源。
 # LLM: C原verifier/阈值/依赖完全保留，仅策略透传，正式事实仍原服务，不能造Agent/身份或跳condense。
 # 函数用途: 装配真实原晋升链，与默认Agent共用算法。
+def build_owner_skill_carrier_enqueue(home_paths, config_provider):
+    """冷装配同一 Skill FIFO 准入；配置由已认证宿主提供。"""
+    if config_provider is None:
+        def unavailable(items):
+            return {
+                item.candidate_id: {"status": "refused", "reason_code": "SKILL_LEARNING_CONFIG_UNAVAILABLE"}
+                for item in items
+            }
+
+        return unavailable
+
+    from ..capability.skill_learning import (
+        SkillLearningRuntime,
+        SkillLearningService,
+        SkillLearningSettings,
+    )
+    from ..capability.skill_learning_store import SkillLearningStore
+
+    learning = SkillLearningService(
+        SkillLearningStore.for_home(home_paths), SkillLearningSettings(),
+        SkillLearningRuntime(backend=None, snapshot_provider=lambda: None, config_provider=config_provider),
+    )
+
+    def enqueue(items):
+        return learning.enqueue_lesson_candidates(items, curator_admitted=True)
+
+    return enqueue
+
+
 def build_owner_memory_promotion(config: object, home_paths: object, resources: OwnerMemoryResources, *,
                                  conversation_store: object, lessons: LessonRepository,
-                                 hot: HotRuleRepository) -> MemoryPromotionService:
+                                 hot: HotRuleRepository, skill_carrier_enqueue=None) -> MemoryPromotionService:
+    if skill_carrier_enqueue is None:
+        skill_carrier_enqueue = build_owner_skill_carrier_enqueue(home_paths, lambda: config)
+
     return MemoryPromotionService(
         dependencies=MemoryPromotionDependencies(
             candidates=resources.candidates, long_term=resources.long_term, persona=resources.persona,
             lessons=lessons, hot=hot, message_verifier=ConversationMessageEvidenceVerifier(conversation_store),
             tool_verifier=LocalStoreToolEvidenceVerifier(resources.local_store,
                 owner_id=str(home_paths.owner_id or "local/main"), owner_root=home_paths.owner_home_dir),
-            exclusion_store=conversation_store,
+            exclusion_store=conversation_store, skill_carrier_enqueue=skill_carrier_enqueue,
         ),
         policy=MemoryPromotionPolicy(lesson_min_occurrences=config.memory_lesson_min_occurrences,
                                      hot_min_occurrences=config.memory_hot_min_occurrences),

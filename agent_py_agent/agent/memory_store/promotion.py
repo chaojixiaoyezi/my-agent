@@ -1218,7 +1218,7 @@ def _standalone_skill_carrier_enqueue(
                 "request_key": rkey,
             }
         else:
-            if enqueue_status in {"queued", "duplicate"}:
+            if enqueue_status in {"queued", "duplicate", "consumed"}:
                 outcomes[candidate.candidate_id] = {
                     "status": enqueue_status,
                     "reason_code": "DELEGATED_TO_SKILL_CARRIER",
@@ -1256,7 +1256,13 @@ def _process_carrier_outcomes(
 ) -> dict[str, MemoryPromotionResult]:
     outcome_map: dict[str, object] = {}
     if isinstance(raw_outcomes, Mapping):
-        outcome_map = {str(key): value for key, value in raw_outcomes.items()}
+        if all(isinstance(raw_outcomes.get(group), (tuple, list)) for group in ("queued", "refused", "deferred")):
+            for group in ("queued", "refused", "deferred"):
+                for item in raw_outcomes[group]:
+                    if isinstance(item, Mapping) and item.get("candidate_id"):
+                        outcome_map[str(item["candidate_id"])] = {"status": group, **item}
+        else:
+            outcome_map = {str(key): value for key, value in raw_outcomes.items()}
     elif isinstance(raw_outcomes, Iterable) and not isinstance(raw_outcomes, (str, bytes)):
         for item in raw_outcomes:
             cid = str(
@@ -1283,7 +1289,7 @@ def _process_carrier_outcomes(
         else:
             status = str(getattr(item, "status", "") or "").strip().lower()
             reason_code = str(getattr(item, "reason_code", "") or getattr(item, "code", "") or "").strip()
-        if status in {"queued", "duplicate", "accepted"}:
+        if status in {"queued", "duplicate", "accepted", "consumed"}:
             accepted.append(candidate)
         elif status == "refused":
             results[cid] = MemoryPromotionResult(

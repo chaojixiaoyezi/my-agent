@@ -136,22 +136,103 @@ def _match_adoption_task(row: dict, task_id: str) -> bool:
     )
 
 
+def pending_third_strike_due(registry: SkillLearningRegistry) -> bool:
+    op = registry.pending_operation or {}
+    return op.get("reason_code") in {"third_strike_rollback", "third_strike_retire"} or any(
+        row.maintenance.get("pending_third_strike")
+        and not row.maintenance.get("third_strike_deferred")
+        and row.maintenance.get("state", "trial") in {"trial", "active", "cold"}
+        and not owner_layout_exempt(row)
+        for row in registry.skills.values()
+    )
+
+
+def _settle_third_strike_locked(
+    store: SkillLearningStore,
+    registry: SkillLearningRegistry,
+    current: LearnedSkill,
+    *,
+    mode: str,
+    now: float,
+    aggregate: dict | None = None,
+) -> dict[str, object]:
+    """先保存第三击的准确激活快照。观察模式在这里停止，自动模式仍须核对归属。"""
+    maint = dict(current.maintenance)
+    if aggregate is not None:
+        for target, source in (
+            ("hurt_count", "hurt_count"),
+            ("strike_epoch", "strike_epoch"),
+            ("uses_since_hurt", "uses_since_hurt"),
+            ("epoch_started_at", "epoch_started_at"),
+            ("usage_receipt_sequence", "sequence"),
+            ("last_negative_receipt", "last_negative_receipt_id"),
+        ):
+            if source in aggregate and aggregate[source] != "":
+                maint[target] = aggregate[source]
+    binding = {
+        "sha256": current.sha256,
+        "revision": current.revision,
+        "incarnation_id": maint.get("incarnation_id"),
+        "activation_id": maint.get("activation_id"),
+        "strike_epoch": int(maint.get("strike_epoch") or 0),
+        "receipt_id": str(maint.get("last_negative_receipt") or ""),
+    }
+    previous = maint.get("pending_third_strike")
+    if previous is not None and previous != binding:
+        maint["third_strike_deferred"] = "stale_activation"
+        updated = replace(current, maintenance=maint)
+        if updated != registry.skills.get(current.name):
+            store.save_registry(replace(registry, skills={**registry.skills, current.name: updated}))
+        return {"action": "stale", "state": maint.get("state"), "hurt_count": MAX_STRIKE_COUNT}
+    state = maint.get("state", "trial")
+    action = "pending"
+    if mode == "autonomous":
+        if state not in {"trial", "active", "cold"}:
+            action = "deferred_inactive"
+        else:
+            ownership = _verify_single_ownership(store, current)
+            if ownership == "user_modified":
+                maint["ownership"] = ownership
+                maint["third_strike_deferred"] = "user_modified"
+                action = "deferred_user_modified"
+            elif ownership != "machine":
+                maint["third_strike_deferred"] = "ownership_unavailable"
+                action = "deferred_ownership"
+            else:
+                action = "ready"
+    maint["pending_third_strike"] = binding
+    updated = replace(current, maintenance=maint)
+    if updated != registry.skills.get(current.name):
+        # 新意图需从用量阶段复核，不能沿第三击之前的清理续点越过它。
+        cursor = {} if previous is None else registry.maintenance_cursor
+        registry = replace(registry, skills={**registry.skills, current.name: updated}, maintenance_cursor=cursor)
+        store.save_registry(registry)
+    if action == "ready":
+        return _execute_third_strike_locked(store, registry, updated, now=now)
+    return {
+        "skill_name": current.name,
+        "sha256": current.sha256,
+        "quality": str(maint.get("quality") or "trial"),
+        "state": state,
+        "action": action,
+        "hurt_count": MAX_STRIKE_COUNT,
+        "uses_since_hurt": 0,
+        "strike_epoch": binding["strike_epoch"],
+    }
+
+
 def _execute_third_strike_locked(
     store: SkillLearningStore,
     registry: SkillLearningRegistry,
     current: LearnedSkill,
     *,
-    observations: list[dict] | None = None,
-    last_negative_receipt: str = "",
     now: float,
 ) -> dict[str, object]:
-    """在已持state_lock下幂等完成第三次负反馈：有已证实稳定前驱则回滚，否则立即退场并封禁名字与家族。"""
+    """完成已准入且通过归属核对的第三击。"""
     stable = current.maintenance.get("previous_stable")
     if is_proven_stable_version(stable):
-        snap_maint = dict(current.maintenance)
-        if observations is not None:
-            snap_maint["observations"] = observations[-MAX_OBSERVATIONS_COUNT:]
-        hist = _historical_adoptions(replace(current, maintenance=snap_maint))
+        hist = _historical_adoptions(current)
+        last_negative_receipt = str(current.maintenance.get("last_negative_receipt") or "")
         reg2, rolled = _rollback_to_proven_stable_locked(
             store,
             registry,
@@ -228,7 +309,7 @@ def _apply_store_only_negative(
 # LLM: 反馈绑定当前hash、incarnation_id/activation_id与独立任务；正文投递回执或自愿adopted均可归因。
 #   正向结果绝不消减hurt_count；1/2次负反馈重置周期分别需要4/5次真实使用；3次负反馈立即回滚或退场封禁。
 # 函数用途: 登记采用、宿主包验证或人类反馈，支持中断重启后的三次负反馈幂等续跑。
-def observe_learning(store, name, *, sha256, task_id, outcome, source=None):
+def observe_learning(store, name, *, sha256, task_id, outcome, source=None, maintenance_mode="autonomous"):
     source = source or LearningObservationSource()
     authority = source.authority
     job_id = source.job_id
@@ -245,7 +326,9 @@ def observe_learning(store, name, *, sha256, task_id, outcome, source=None):
 
     ts = time.time()
     with store.state_lock():
-        registry = store._prepare_clean_registry_locked(store.load_registry(), now=ts)
+        registry = store._prepare_clean_registry_locked(
+            store.load_registry(), now=ts, maintenance_mode=maintenance_mode,
+        )
         current = _owned_record(store, registry, name)
         if current.sha256 != sha256:
             raise SkillLearningGateError('SKILL_LEARNING_REVISION_CONFLICT')
@@ -270,13 +353,8 @@ def observe_learning(store, name, *, sha256, task_id, outcome, source=None):
                 content_sha256=sha256,
             )
             if existing_agg is not None and int(existing_agg.get("hurt_count") or 0) >= MAX_STRIKE_COUNT:
-                return _execute_third_strike_locked(
-                    store,
-                    registry,
-                    current,
-                    observations=observations,
-                    last_negative_receipt=receipt_id or str(data.get("last_negative_receipt") or ""),
-                    now=ts,
+                return _settle_third_strike_locked(
+                    store, registry, current, mode=maintenance_mode, now=ts, aggregate=existing_agg,
                 )
 
         adoption = next(
@@ -339,6 +417,7 @@ def observe_learning(store, name, *, sha256, task_id, outcome, source=None):
                     neg_key_text = canonical_negative_key(task_id=task_id, receipt_id=receipt_id)
 
                 accepted_strike = False
+                agg = None
                 new_hurt = int(data.get("hurt_count") or 0)
                 new_epoch = int(data.get("strike_epoch") or 0)
                 if already_same_receipt or (receipt_id and data.get("last_negative_receipt") == receipt_id):
@@ -369,15 +448,6 @@ def observe_learning(store, name, *, sha256, task_id, outcome, source=None):
                             int(data.get("usage_receipt_sequence") or 0),
                             int(agg["sequence"]),
                         )
-                    if status == "already_retired" or new_hurt >= MAX_STRIKE_COUNT:
-                        return _execute_third_strike_locked(
-                            store,
-                            registry,
-                            current,
-                            observations=observations,
-                            last_negative_receipt=receipt_id,
-                            now=ts,
-                        )
                     accepted_strike = status == "accepted"
                 elif _has_store_negative_key(store, name, cur_inc, cur_act, neg_key_text):
                     accepted_strike = False
@@ -407,14 +477,13 @@ def observe_learning(store, name, *, sha256, task_id, outcome, source=None):
                         'at': ts,
                     })
 
-                if accepted_strike and new_hurt >= MAX_STRIKE_COUNT:
-                    return _execute_third_strike_locked(
-                        store,
-                        registry,
-                        current,
-                        observations=observations,
-                        last_negative_receipt=receipt_id,
-                        now=ts,
+                if new_hurt >= MAX_STRIKE_COUNT:
+                    if accepted_strike:
+                        data["last_negative_receipt"] = receipt_id
+                    data["observations"] = observations[-MAX_OBSERVATIONS_COUNT:]
+                    return _settle_third_strike_locked(
+                        store, registry, replace(current, maintenance=data),
+                        mode=maintenance_mode, now=ts, aggregate=agg,
                     )
                 if accepted_strike:
                     data["quality"] = "trial"
@@ -913,18 +982,19 @@ def _fold_skill_usage(
                     maint["usage_receipt_sequence"] = max(cur_seq, ev_seq)
 
     updated = replace(current, maintenance=maint) if maint != current.maintenance else current
-    if bound_record and int(maint.get("hurt_count") or 0) >= MAX_STRIKE_COUNT:
-        try:
-            _owned_record(store, replace(registry, skills={**registry.skills, current.name: updated}), current.name)
-        except SkillLearningGateError:
-            maint["ownership"] = "user_modified"
-            handed = replace(current, maintenance=maint)
-            return replace(registry, skills={**registry.skills, current.name: handed}), handed, "changed"
-        res = _execute_third_strike_locked(
-            store,
-            replace(registry, skills={**registry.skills, current.name: updated}),
-            updated,
-            now=ts,
+    if (
+        bound_record and int(maint.get("hurt_count") or 0) >= MAX_STRIKE_COUNT
+        and not owner_layout_exempt(current) and maint.get("ownership") != "user_modified"
+    ):
+        # 若进程在精确负反馈账本提交后退出，按当前激活点查第三击回执。
+        aggregate = read_usage_aggregate(
+            store._runtime_repository(),
+            incarnation_id=cur_inc,
+            activation_id=cur_act,
+            content_sha256=cur_sha,
+        )
+        res = _settle_third_strike_locked(
+            store, registry, updated, mode="autonomous", now=ts, aggregate=aggregate,
         )
         fresh = store.load_registry()
         if res.get("action") == "retired":
@@ -1040,6 +1110,13 @@ def maintain_learning(
         except Exception as exc:
             logging.getLogger(__name__).warning("maintain_learning config_provider failed: %s", exc)
             cfg = None
+
+    if cfg is not None:
+        live_mode = getattr(cfg, "self_learning_maintenance_mode", mode)
+        if live_mode in {"observe", "autonomous"}:
+            mode = live_mode
+        if getattr(cfg, "enable_self_learning", True) is False:
+            mode = "observe"
 
     evidence: dict[str, object]
     loader = load_usage_evidence if usage_loader is None else usage_loader
@@ -1158,6 +1235,7 @@ def maintain_learning(
                 batch_bytes=budget.max_bytes,
                 batch_ms=budget_ms,
                 now=ts,
+                maintenance_mode=mode,
             )
             if not rec_outcome.get("completed", True):
                 next_cur = _checkpoint_cursor(

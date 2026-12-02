@@ -361,7 +361,8 @@ class _ManagedMemoryMutation:
 class ManagedUserGovernanceService:
     # LLM: root及actor为宿主构造依赖；默认供已鉴权host adapter，不供模型设置actor。
     # 函数用途: 冷绑定主管理员服务，调用时重核目标登记。
-    def __init__(self, root_dir: Path, *, actor_owner: OwnerIdentity | None = None):
+    def __init__(self, root_dir: Path, *, actor_owner: OwnerIdentity | None = None, config_provider=None):
+        self.config_provider = config_provider
         self.root_dir = Path(root_dir).resolve()
         self.actor_owner = actor_owner if actor_owner is not None else OwnerIdentity.local_main()
 
@@ -552,7 +553,7 @@ class ManagedUserGovernanceService:
                                           lock_memory if locked is None else locked, expected_revision)
         token = _ADMIN_MEMORY_WRITE.set((str(home.root), home.owner_id))
         try:
-            return _mutate_managed_memory(home, request)
+            return _mutate_managed_memory(home, request, config_provider=self.config_provider)
         finally:
             _ADMIN_MEMORY_WRITE.reset(token)
 
@@ -968,20 +969,26 @@ def managed_locked_memory_ids(memory_path: Path) -> set[str]:
 
 # LLM: 晋升必须核原消息/工具证据及完整候选快照；缺工具verifier拒绝晋升，不采信候选自报success。
 # 函数用途: 以目标真实仓库装配唯一MemoryPromotionService。
-def _managed_promotion(home, memory, candidates):
+def _managed_promotion(home, memory, candidates, *, config_provider=None):
     from ..capability.persona_repository import PersonaRepository
     from ..memory_store.lessons import HotRuleRepository, LessonRepository
+    from ..memory_store.owner_resources import build_owner_skill_carrier_enqueue
     from ..memory_store.promotion import (
         ConversationMessageEvidenceVerifier,
         MemoryPromotionDependencies,
         MemoryPromotionService,
     )
+    from .home_layout import home_paths
+    from .owner_resolver import home_paths_with_owner
 
+    scoped_home = home_paths_with_owner(home_paths(home.root), home)
+    enqueue = build_owner_skill_carrier_enqueue(scoped_home, config_provider)
     store = _managed_conversations(home)
     return MemoryPromotionService(dependencies=MemoryPromotionDependencies(
         candidates=candidates, long_term=memory, persona=PersonaRepository.from_owner_result(home),
         lessons=LessonRepository(home.lessons_memory_dir, home.routing_index_md), hot=HotRuleRepository(home.memory_hot_md),
-        message_verifier=ConversationMessageEvidenceVerifier(store), exclusion_store=store))
+        message_verifier=ConversationMessageEvidenceVerifier(store), exclusion_store=store,
+        skill_carrier_enqueue=enqueue))
 
 
 # LLM: 只读目标用户候选库；scope是适用范围而非owner，兼容同owner个人旧键；坏scope/外来来源在任何写入前拒绝。
@@ -1007,7 +1014,7 @@ def _managed_candidate_for_owner(home, candidates, candidate_id):
 
 # LLM: 每个动作进入原正式库/候选流水；已晋升approve在目标库、合法scope和来源owner核验后只返快照，不重复写事实。
 # 函数用途: 完成管理员记忆增改删、候选批准/驳回或陈旧候选清理。
-def _mutate_managed_memory(home: OwnerHomeResult, request: _ManagedMemoryMutation):
+def _mutate_managed_memory(home: OwnerHomeResult, request: _ManagedMemoryMutation, *, config_provider=None):
     from datetime import datetime, timedelta, timezone
 
     from ..capability.persona_repository import PersonaMutationRequest, PersonaRepository
@@ -1026,7 +1033,7 @@ def _mutate_managed_memory(home: OwnerHomeResult, request: _ManagedMemoryMutatio
         candidate = _managed_candidate_for_owner(home, candidates, candidate_id)
         if operation == "approve_candidate" and candidate.status == "promoted":
             return {"ok": True, "already_promoted": True, "candidate": candidate.to_record()}
-        promotion = _managed_promotion(home, memory, candidates)
+        promotion = _managed_promotion(home, memory, candidates, config_provider=config_provider)
         reviewed = promotion.review(candidate, approved=operation == "approve_candidate", reviewer="local/main")
         if operation == "reject_candidate":
             return {"ok": True, "candidate": reviewed.to_record()}
@@ -1565,7 +1572,7 @@ def governance_tool_schema() -> dict[str, Any]:
 
 # LLM: 此函数只由AdminControlsTool已鉴权主代理入口调用；反射只校验固定映射参数，不调用模型给的函数名。
 # 函数用途: 将管理员工具动作分派到准确目标的治理服务或审核仓库。
-def dispatch_governance_tool(root: Path, action: str, params: dict[str, Any]) -> dict[str, Any]:
+def dispatch_governance_tool(root: Path, action: str, params: dict[str, Any], *, config_provider=None) -> dict[str, Any]:
     from inspect import signature
 
     from .governance_review_store import GovernanceReviewStore
@@ -1579,7 +1586,9 @@ def dispatch_governance_tool(root: Path, action: str, params: dict[str, Any]) ->
         raise ValueError("provide exactly one target identity")
     target = values.pop(aliases[0]) if aliases else None
     service = GovernanceReviewStore(root, actor_owner=OwnerIdentity.local_main()) if action in {
-        "list_governance_reviews", "decide_governance_review"} else ManagedUserGovernanceService(root, actor_owner=OwnerIdentity.local_main())
+        "list_governance_reviews", "decide_governance_review"} else ManagedUserGovernanceService(
+            root, actor_owner=OwnerIdentity.local_main(), config_provider=config_provider,
+        )
     method = getattr(service, GOVERNANCE_TOOL_ACTIONS[action])
     if target is not None:
         values["target_owner_id"] = target
