@@ -515,7 +515,8 @@ def _search_request_from_params(params: dict[str, Any], max_results: int) -> _Se
     )
 
 
-# LLM: provider 是否命中必须在域名过滤之后判断；未满足用户范围时继续下个真实来源。
+# LLM: provider 是否命中必须在域名过滤之后判断；未满足用户范围时继续下个真实来源。宿主下发了 owner 出站层（普通 owner
+#   一律下发，open 也不例外；管理员只在收窄时下发）就走逐跳校验传输，永久基线（metadata、本机 Gateway 端口）每跳都裁决。
 # 函数用途: 搜索并过滤来源，避免第一家返回无关域名就挡住后面的有效结果。
 def _search_with_providers(
     providers: list[WebSearchProvider], query: str, limit: int, *,
@@ -526,7 +527,7 @@ def _search_with_providers(
 ) -> _ProviderSearchResult:
     failures: list[dict[str, str]] = []
     observations: list[dict[str, Any]] = []
-    restricted = egress_policy is not None and egress_policy.restricts
+    restricted = egress_policy is not None
     scope = (NetworkSafetySettings(gateway_endpoint=gateway_endpoint or GatewayEndpointConfig(), egress_policy=egress_policy,
                                    allowed_private_hosts=allowed_private_hosts)
              if restricted else None)
@@ -566,13 +567,14 @@ def _search_with_providers(
     return _ProviderSearchResult("", [], failures, observations)
 
 
-# LLM: owner 出站策略收窄时，每个 provider 的固定目标先过同一判定；未声明目标的 provider 按目标不合法拒绝（失败关闭）。
+# LLM: 宿主下发 owner 出站层时（含普通 owner 的 open），每个 provider 的固定目标先过同一判定；未声明目标的 provider 按目标
+#   不合法拒绝（失败关闭），自带传输的 provider 不能逐跳执行永久基线，同样拒绝。
 #   宿主部署 allowed_private_hosts 与宿主抓取工具、出站代理同一私网授权口径一并传入（只在 public_only 下作私网授权）。
 #   拒绝作为该 provider 的失败记录（原因码 + 完整说明），全部被拒时工具按既有 TOOL_UNAVAILABLE 如实返回。
 # 函数用途: 返回 provider 被 owner 出站策略拒绝时的失败记录，放行时返回 None。
 def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPolicy | None,
                             allowed_private_hosts: tuple[str, ...] = ()) -> dict[str, str] | None:
-    if policy is None or not policy.restricts:
+    if policy is None:
         return None
     if getattr(provider, "checked_transport", False) is not True:
         # 自带传输的 provider 无法让每一跳都经宿主判定与固定 IP 连接：收窄策略下不使用（失败关闭）。
@@ -587,8 +589,8 @@ def _provider_egress_denial(provider: WebSearchProvider, policy: NetworkEgressPo
     return {"provider": provider.name, "error": decision.code, "message": decision.message()}
 
 
-# LLM: 搜索 HTML 与抓取正文一样必须有读取上限；超过容量报告来源失败，不能先读完再切片。owner 出站策略收窄时改走逐跳
-#   校验传输（每跳含重定向都过同一网络闸并固定连接 IP）；未收窄时 urlopen 路径逐字节不变。
+# LLM: 搜索 HTML 与抓取正文一样必须有读取上限；超过容量报告来源失败，不能先读完再切片。有 owner 出站层时改走逐跳
+#   校验传输（每跳含重定向都过同一网络闸并固定连接 IP）；无 owner 出站层（管理员未收窄）时 urlopen 路径逐字节不变。
 # 函数用途: 可取消地读取最多 2 MiB 搜索页面，避免异常上游撑爆内存。
 def _read_search_response(request: urllib.request.Request, timeout: int) -> str:
     if cancellation_requested():

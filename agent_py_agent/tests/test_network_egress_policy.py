@@ -90,7 +90,7 @@ def test_deny_may_name_metadata_redundantly():
 
 def test_option_b_defaults_by_identity():
     assert resolve_network_egress_policy(None, local_admin=True).mode == "open"
-    assert resolve_network_egress_policy(None, local_admin=False).mode == "public_only"
+    assert resolve_network_egress_policy(None, local_admin=False).mode == "open"  # 用户决策 2：缺省 open
     explicit = resolve_network_egress_policy({"mode": "open"}, local_admin=False)
     assert explicit.mode == "open" and explicit.source == "explicit"
     allow_only = resolve_network_egress_policy({"allow": ["10.0.0.5:5432"]}, local_admin=True)
@@ -302,8 +302,8 @@ def test_owner_policy_option_b_defaults(tmp_path):
     assert resolve_effective_owner_policy(admin).network_egress.mode == "open"
     assert "egress" not in resolve_effective_owner_policy(admin).to_dict()["network"]
     policy = resolve_effective_owner_policy(user)
-    assert policy.network_enabled and policy.network_egress.mode == "public_only"
-    assert policy.to_dict()["network"]["egress"]["mode"] == "public_only"
+    assert policy.network_enabled and policy.network_egress.mode == "open"
+    assert "egress" not in policy.to_dict()["network"]
 
 
 def test_owner_policy_explicit_egress_and_invalid_fails_closed(tmp_path):
@@ -323,18 +323,19 @@ def test_owner_network_scope_and_record_shape(tmp_path):
     agent = SimpleNamespace(home_paths=user, owner_policy=resolve_effective_owner_policy(user),
                             config=SimpleNamespace(allowed_private_hosts=["10.0.0.0/8", 3]))
     enabled, egress = owner_network_scope(agent)
-    assert enabled and egress.mode == "public_only"
+    assert enabled and egress.mode == "open"
     record = owner_egress_record(agent, egress)
-    assert record["mode"] == "public_only" and record["owner_id"] == user.owner_id
+    assert record["mode"] == "open" and record["owner_id"] == user.owner_id
     assert record["private_grants"] == ["10.0.0.0/8"]
-    assert owner_egress_record(agent, NetworkEgressPolicy()) is None
+    assert owner_egress_record(agent, NetworkEgressPolicy())["mode"] == "open"  # 普通 owner 的 open 也下发记录
+    assert owner_egress_record(SimpleNamespace(home_paths=_admin), NetworkEgressPolicy()) is None
 
 
 def test_ledger_stamps_record_only_for_restricting_owner(tmp_path):
     from agent_py_agent.agent.agent_core.tool_runtime_ledger import _attach_owner_network_scope
 
     admin, user = _user_home(tmp_path)
-    for paths, expected in ((admin, None), (user, "public_only")):
+    for paths, expected in ((admin, None), (user, "open")):
         agent = SimpleNamespace(home_paths=paths, owner_policy=resolve_effective_owner_policy(paths),
                                 config=SimpleNamespace(allowed_private_hosts=[]))
         boundary: dict = {}

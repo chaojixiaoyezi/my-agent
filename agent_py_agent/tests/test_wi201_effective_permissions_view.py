@@ -142,7 +142,7 @@ def test_regular_feishu_owner_gets_identical_complete_snapshot_from_chat_and_rou
     assert route["identity"] == {"state": "known", "owner_id": "providers/feishu/users/ou-alpha", "provider": "feishu",
                                  "owner_kind": "user", "role": "user", "groups": [],
                                  "audit_group": {"member": False, "source": "owner_kind"}}
-    assert route["network"]["enabled"] is True and route["network"]["effective_mode"] == "public_only"
+    assert route["network"]["enabled"] is True and route["network"]["effective_mode"] == "open"
     assert set(route["network"]["egress"]) == {"mode", "allow", "deny", "denied_ports", "source"}
     assert route["private_hosts"]["applies_to_owner"] is True and route["private_hosts"]["entries"] == [_PRIVATE_HOST]
     assert "169.254.0.0/16" in route["baseline_denials"]["blocked_networks"]

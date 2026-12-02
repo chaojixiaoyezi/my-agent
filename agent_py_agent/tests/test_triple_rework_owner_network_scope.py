@@ -100,6 +100,9 @@ def test_notify_delivery_with_closed_owner_network_settles_failed_without_sendin
 
 
 def test_notify_open_networks_keep_their_policy(owners):
+    # 缺省 open（用户决策 2）不收窄：通知走原网络闸（metadata、Gateway 端口与私网仍由原闸拒绝），与管理员同口径。
+    assert notify._agent_egress(_host(owners.user_paths)) is None
+    _set_network(owners.user_paths, {"enabled": True, "egress": {"mode": "public_only"}})
     egress = notify._agent_egress(_host(owners.user_paths))
     assert isinstance(egress, NetworkEgressPolicy) and egress.mode == "public_only"
     assert notify._agent_egress(_host(owners.admin_paths)) is None  # 管理员开放模式：原通知行为不变
@@ -189,7 +192,7 @@ def test_v13_native_script_runner_receives_owner_network_switch(owners):
         "network_enabled": True, "network_egress": None}
     host = _host(owners.user_paths)
     opened = v13_w7_scripts._owner_script_network(host)
-    assert opened["network_enabled"] is True and opened["network_egress"]["mode"] == "public_only"
+    assert opened["network_enabled"] is True and opened["network_egress"]["mode"] == "open"
     for network in _CLOSED_NETWORKS:
         _set_network(owners.user_paths, network)
         assert v13_w7_scripts._owner_script_network(host) == {"network_enabled": False, "network_egress": None}
@@ -257,6 +260,7 @@ def _plugin_client(owner, spec, record, monkeypatch, launches):
 
 def test_plugin_relaunch_rereads_owner_network_and_holds_its_route(owners, tmp_path, monkeypatch, fresh_broker):
     launches = []
+    _set_network(owners.user_paths, {"enabled": True, "egress": {"mode": "public_only"}})  # 缺省已是 open
     record = plugin_owner_egress_record(owners.user)  # 创建期：public_only
     client = _plugin_client(owners.user, _spec(tmp_path), record, monkeypatch, launches)
     broker = egress_broker.default_egress_broker()

@@ -143,7 +143,8 @@ def test_custom_provider_without_checked_transport_fails_closed_under_restrictio
     assert _tool(None, [_OwnTransport()]).execute({"query": "q"}).ok and calls == ["q"]
 
 
-@pytest.mark.parametrize("policy", [None, NetworkEgressPolicy("open")])
+# 普通 owner 的 open 出站层也走逐跳校验传输（test_b2w2_net_default_egress_open 覆盖）；只有无 owner 出站层保持 urlopen。
+@pytest.mark.parametrize("policy", [None])
 def test_unrestricted_policy_keeps_the_urlopen_path(monkeypatch, transport, policy):
     _resolved, connected, _script = transport
     opened = []

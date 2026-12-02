@@ -234,7 +234,7 @@ def test_plugin_owner_record_follows_option_b_and_spec_fails_closed(root, tmp_pa
     assert plugin_owner_egress_record(ensure_owner_home(paths.root, OwnerIdentity.local_main())) is None
     user = ensure_owner_home(paths.root, OwnerIdentity.provider_user("feishu", "ou_plugin"))
     record = plugin_owner_egress_record(user)
-    assert record["mode"] == "public_only" and record["owner_id"] == user.owner_id
+    assert record["mode"] == "open" and record["owner_id"] == user.owner_id  # 缺省 open 仍下发记录
     assert plugin_owner_egress_record(SimpleNamespace(root=paths.root)) == {"mode": "invalid"}
     spec = _spec(root)
     assert plugin_egress_spec(spec, None) is spec  # 无出站层：规格原样，argv 逐字节不变

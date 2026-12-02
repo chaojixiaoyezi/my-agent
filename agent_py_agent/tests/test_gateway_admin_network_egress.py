@@ -110,7 +110,7 @@ def test_admin_list_get_and_original_policy_diagnostics(gateway):
     assert status == 200
     policies = {record["owner_id"]: record for record in body["entries"]}
     assert policies["local/main"]["effective_mode"] == "open"
-    assert policies[gateway.other.owner_id]["effective_mode"] == "public_only"
+    assert policies[gateway.other.owner_id]["effective_mode"] == "open"  # 用户决策 2：缺省 open
     assert "broker" in body["egress"]
     assert _get(gateway, gateway.other)["permissions_sha256"] == policies[gateway.other.owner_id]["permissions_sha256"]
     gateway.other.permissions_json.write_text('{"network":{', encoding="utf-8")
@@ -161,7 +161,7 @@ def test_cas_hot_scope_noop_and_audit_exactly_once(gateway):
     new_digest = body["policy"]["permissions_sha256"]
     assert new_digest != digest
     assert owner_network_scope(live)[1].mode == "open"
-    assert owner_network_scope(frozen)[1].mode == "public_only"
+    assert owner_network_scope(frozen)[1].mode == "open"  # 创建期缺省即 open（用户决策 2）
     status, body = gateway.request(f"{_ROUTE}/update", {**request, "expected_sha256": new_digest})
     assert status == 200 and body["changed"] is False
     status, body = gateway.request(f"{_ROUTE}/audit?owner_id={quote(owner.owner_id, safe='')}&limit=1")

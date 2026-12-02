@@ -1,7 +1,7 @@
 """PROD-1：升级前已有 owner（permissions.json 未写 network.egress）在非 netns 生产路径上的出站兼容。
 
-- source 由 network.egress 是否存在决定：生产形状 network.enabled=true 且无 egress → 普通 owner public_only/default，
-  宿主管理员 open/default。
+- source 由 network.egress 是否存在决定：生产形状 network.enabled=true 且无 egress → 普通 owner 与宿主管理员均为
+  open/default（用户决策 2）；宿主白名单一致性按显式 public_only owner 验证。
 - 宿主 allowed_private_hosts 对 default owner 生效：宿主抓取闸、L1 出站代理判定与 L2 netns 规划三处结论一致；
   显式 allowlist owner 仍被拦，显式 open 放行，管理员缺省 open。
 - 拒绝文案点名宿主配置 allowed_private_hosts，并提示按 owner 配置时必须保留 mode=public_only。
@@ -98,13 +98,15 @@ def _netns_accepts(policy, host, ip, hosts):
 def test_production_shaped_permissions_yield_default_source(home):
     group = _owner(home, OwnerIdentity.provider_group("feishu", "b2-group"), network={"enabled": True})
     policy, code = read_owner_network_authority(home.root, group.owner_id)
-    assert code == "" and policy == NetworkEgressPolicy(mode="public_only", source="default")
+    assert code == "" and policy == NetworkEgressPolicy(mode="open", source="default")
     admin, code = read_owner_network_authority(home.root, "local/main")
     assert code == "" and admin.mode == "open" and admin.source == "default"
 
 
 def test_default_owner_honours_host_allowlist_on_every_non_netns_path(home):
-    group = _owner(home, OwnerIdentity.provider_group("feishu", "b2-group"), network={"enabled": True})
+    # 缺省已是 open（用户决策 2）；宿主白名单三处一致性按显式 public_only owner 验证。
+    group = _owner(home, OwnerIdentity.provider_group("feishu", "b2-group"),
+                   network={"enabled": True, "egress": {"mode": "public_only"}})
     policy, _ = read_owner_network_authority(home.root, group.owner_id)
     hosts = [_HOST]
     assert _web_gate(policy, _HOST, hosts).allowed

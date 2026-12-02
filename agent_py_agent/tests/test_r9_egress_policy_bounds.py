@@ -194,7 +194,7 @@ def test_ordinary_open_enters_live_l1_baseline_and_admin_retains_direct_path(tmp
 
 
 def test_missing_mode_in_explicit_ordinary_scope_means_allowlist():
-    assert resolve_network_egress_policy(None, local_admin=False).mode == "public_only"
+    assert resolve_network_egress_policy(None, local_admin=False).mode == "open"  # 用户决策 2：缺省 open
     assert resolve_network_egress_policy({"allow": []}, local_admin=False).mode == "allowlist"
     assert resolve_network_egress_policy({"mode": "public_only", "allow": []}, local_admin=False).mode == "public_only"
     assert resolve_network_egress_policy(None, local_admin=True).mode == "open"

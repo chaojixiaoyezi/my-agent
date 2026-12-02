@@ -265,7 +265,7 @@ def _effective_network_enabled(
 
 
 # LLM: 读取端已用同一校验器核过 network.egress（坏值整份权限按无效关网）；这里只按结构化身份取默认并与父级封顶，
-#   本机管理员（local/main）缺省 open 保持旧行为，其它 owner 缺省 public_only。
+#   未声明 egress 时所有 owner 缺省 open（用户决策 2）；普通 owner 的永久基线由 owner_egress_record 下发记录后经代理执行。
 # 函数用途: 计算 owner 的 Layer 3 出站策略。
 def _effective_network_egress(
     permissions: dict[str, Any],
@@ -340,7 +340,9 @@ def resolve_staging_owner_network(
 
 
 # LLM: 宿主下发给命令沙箱/脚本出站规划的唯一记录形状：策略本体 + owner_id（路由区分）+ 宿主全局内网白名单
-#   （allowed_private_hosts，与宿主抓取工具同一授权口径）。策略不收窄时默认返回 None；暂存验证显式投影 open。
+#   （allowed_private_hosts，与宿主抓取工具同一授权口径）。普通 owner（非 local/main）无论 open 来自显式还是缺省都下发记录，
+#   命令/插件/脚本因此一律经出站代理或 netns 执行永久基线（metadata、本机 Gateway 端口）；本机管理员与无 owner 的独立库
+#   策略不收窄时仍返回 None（旧行为）；暂存验证显式投影 open。
 # 函数用途: 把 owner 出站策略转成出站规划记录。
 def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
                         include_open: bool = False) -> dict[str, object] | None:
@@ -348,9 +350,8 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
     owner_id = getattr(home, "owner_id", "")
     if policy is None:
         return None
-    managed_open = (policy.source != "default" and isinstance(owner_id, str)
-                    and bool(owner_id) and owner_id != "local/main")
-    if not (policy.restricts or include_open or managed_open):
+    ordinary_owner = isinstance(owner_id, str) and bool(owner_id) and owner_id != "local/main"
+    if not (policy.restricts or include_open or ordinary_owner):
         return None
     record: dict[str, object] = dict(policy.to_record())
     record["owner_id"] = owner_id if isinstance(owner_id, str) else ""

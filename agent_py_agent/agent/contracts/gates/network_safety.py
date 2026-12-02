@@ -750,15 +750,16 @@ def _normalized_network_egress(value: object, *, max_entries: int | None) -> dic
     return {"mode": mode, "allow": allow, "deny": deny, "denied_ports": ports}
 
 
-# 未声明 egress 时按 owner 身份取默认值。普通 owner 显式配置 egress 后，省略 mode 表示只按 allow 放行。
+# LLM: 未声明 egress（source=default）时所有 owner 缺省 open（内网部署用户决策 2）；永久基线（metadata、本机 Gateway
+#   端口）与显式 deny/denied_ports 不随模式放开：普通 owner 的 open 仍由 owner_egress_record 下发记录、经出站代理/netns 裁决。
+#   显式块的规则不变：普通 owner 显式配置 egress 后省略 mode 表示只按 allow 放行，本机管理员省略 mode 仍为 open。
 # 函数用途: 由原始 network.egress 与身份事实得到 owner 自身的出站策略；非法时抛 NetworkEgressInvalid。
 def resolve_network_egress_policy(raw: object, *, local_admin: bool) -> NetworkEgressPolicy:
-    default_mode = "open" if local_admin else "public_only"
     normalized = validate_network_egress(raw)
     if normalized is None:
-        return NetworkEgressPolicy(mode=default_mode, source="default")
+        return NetworkEgressPolicy(mode="open", source="default")
     return NetworkEgressPolicy(
-        mode=normalized["mode"] or (default_mode if local_admin else "allowlist"),
+        mode=normalized["mode"] or ("open" if local_admin else "allowlist"),
         allow=normalized["allow"],
         deny=normalized["deny"],
         denied_ports=normalized["denied_ports"],
