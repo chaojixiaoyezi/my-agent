@@ -193,8 +193,9 @@ def _persisted_job(job):
     result = _persisted_definition(job, rule=False)
     rules = job.get('rules')
     if isinstance(rules, list):
+        # None 也记录：读回时逐键还原(已清零的规则仍是 failure_streak=None，而不是缺键)。
         streaks = {str(item['id']): item['failure_streak'] for item in rules if isinstance(item, dict)
-                   and 'id' in item and item.get('failure_streak') is not None}
+                   and 'id' in item and 'failure_streak' in item}
         encoded = [_persisted_definition(item, rule=True) if isinstance(item, dict) else item for item in rules]
         if streaks or any(new is not old for new, old in zip(encoded, rules, strict=True)):
             result = {**{k: v for k, v in result.items() if k != _RULE_FAILURE_STREAKS_KEY}, 'rules': encoded}
