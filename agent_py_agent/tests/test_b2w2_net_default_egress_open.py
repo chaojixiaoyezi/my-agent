@@ -119,6 +119,7 @@ def test_omitted_egress_is_open_for_every_owner_and_explicit_blocks_keep_their_r
 
 def test_subagent_cap_keeps_child_narrowing_under_open_default_parent():
     parent = resolve_network_egress_policy(None, local_admin=False)
+    assert parent == NetworkEgressPolicy("open", source="default")
     child = NetworkEgressPolicy("public_only", source="explicit")
     assert cap_network_egress(child, parent).mode == "public_only"
     assert cap_network_egress(parent, child).mode == "public_only"
@@ -202,6 +203,7 @@ def test_web_search_uses_checked_transport_for_open_owner_layer(monkeypatch):
 def test_netns_plan_for_open_default_owner_keeps_permanent_drops(home, gateway_port):
     paths = _owner(home, _KINDS["local_user"](), {"enabled": True})
     record = _sandbox_network_egress_record(_shell_boundary(paths))
+    assert record is not None and record["mode"] == "open"
     plan = plan_netns_egress(record, gateway_ports=(gateway_port,),
                              topology=allocate_netns_topology(slot_index=5, token="b2w2net5"))
     assert plan.network_access and plan.mode == "open"

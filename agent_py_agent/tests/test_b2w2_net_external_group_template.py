@@ -64,6 +64,9 @@ if d is not None:
         reply = update_network_defaults(root, {"expected_revision": snapshot.revision, **update},
                                         actor_owner_id="local/main")
         report["update"] = {"changed": reply["changed"], "revision": reply["defaults"]["revision"]}
+        from agent_py_agent.agent.gateway_parts.network_egress_admin import list_egress_audit
+        page = list_egress_audit(root, owner_id=None, decision=None, limit=50, cursor=None)
+        report["audit"] = sorted((e["revision"], e["changed"]) for e in page["entries"] if e["kind"] == "defaults_update")
 print(json.dumps(report))
 '''
 
@@ -95,6 +98,16 @@ def _local(root, uid, *, in_audit_group=False):
     lifecycle.create(uid, idempotency_key=f"create_{uid}_000000001", actor_owner="local/main",
                      in_audit_group=in_audit_group)
     return json.loads(lifecycle.store.owner_home(uid).permissions_json.read_text(encoding="utf-8"))["network"]
+
+
+# 函数用途: 经新版本管理入口（真实出站审计账本）按当前全局修订号提交模板修改。
+def _admin_update(root, **templates):
+    from agent_py_agent.agent.gateway_parts.network_egress_admin import update_network_defaults
+
+    request = {"expected_revision": defaults.read_network_defaults(root).revision, **templates}
+    reply = update_network_defaults(root, request, actor_owner_id="local/main")
+    assert reply["effect_outcome"] == "committed"
+    return reply["defaults"]
 
 
 # 函数用途: 用旧版本源码导出在子进程里读取模板、种子个人与群组 owner，可选地以旧版本管理入口提交一次修改。
@@ -291,16 +304,18 @@ def test_admin_route_updates_external_group_and_audits_all_three_sources(gateway
 @pytest.mark.skipif(not (_SEAL_EXPORT / "agent_py_agent").is_dir(), reason="bcbda47d8 export not present")
 def test_bcbda47d8_reads_new_documents_and_keeps_seeding_and_updating_after_rollback(root):
     ledger = []
-    _update(root, ledger, external=_LISTED)
+    _admin_update(root, external=_LISTED)
     before = _old_release(_SEAL_EXPORT, root, "a")
     assert (before["revision"], before["templates"]) == (1, {"external": _LISTED, "local": _BASE_LOCAL})
     assert before["seeds"] == {"user": _LISTED, "group": _LISTED, "local": _BASE_LOCAL}
-    _update(root, ledger, external_group=_CLOSED)
+    _admin_update(root, external_group=_CLOSED)  # 账本里已有一条新版本的三来源条目
     after = _old_release(_SEAL_EXPORT, root, "b", {"local": _PUBLIC})
     # 旧版本只认主文档：群组模板回滚期间不生效（群组按旧行为取 external），旧管理入口照常提交并入账。
     assert (after["revision"], after["templates"]) == (1, {"external": _LISTED, "local": _BASE_LOCAL})
     assert after["seeds"] == {"user": _LISTED, "group": _LISTED, "local": _BASE_LOCAL}
     assert after["update"] == {"changed": True, "revision": 2}
+    # 旧账本接受旧版本的补记与新提交，并能列出新版本写入的三来源条目。
+    assert after["audit"] == [[1, ["external"]], [2, ["external_group"]], [2, ["local"]]]
     snapshot = defaults.read_network_defaults(root)
     assert snapshot.revision == 3 and snapshot.last_change["changed"] == ["local"]
     assert snapshot.templates == {"external": _LISTED, "external_group": _CLOSED, "local": _PUBLIC}

@@ -293,15 +293,17 @@ class EgressAuditStore:
 
     # LLM: 新 owner 网络默认模板修改与逐 owner 修改同一账本；owner_id 记宿主管理员（模板属宿主级配置），operation_id 取模板
     #   文档 last_change 的同一编号，重复补记按原编号幂等、内容不同即拒绝。只存修订号、变化来源与前后模式摘要，不存 allow 原文。
+    #   主文档条目仍只收 external/local 两个来源；群组文档条目 changed 恰为 ["external_group"]，前后摘要覆盖三个来源。
     # 函数用途: 追加一条新 owner 网络默认模板修改审计。
     def append_defaults_update(self, *, owner_id: str, actor_owner_id: str, operation_id: str, previous_revision: int,
                                revision: int, changed: list, before: dict, after: dict) -> None:
         _safe_owner_id(actor_owner_id)
         if not isinstance(operation_id, str) or len(operation_id) not in (32, 36):
             raise ValueError("操作编号必须为 UUID")
+        sources = {"external", "external_group", "local"} if changed == ["external_group"] else {"external", "local"}
         if (type(previous_revision) is not int or type(revision) is not int or not 0 <= previous_revision < revision
-                or type(changed) is not list or not changed or not set(changed) <= {"external", "local"}
-                or not all(_defaults_summary_valid(side) for side in (before, after))):
+                or type(changed) is not list or not changed or not set(changed) <= sources
+                or not all(_defaults_summary_valid(side, sources) for side in (before, after))):
             raise ValueError("不合法的默认模板审计值")
         self._append(
             "defaults_update", owner_id, None,
@@ -461,9 +463,9 @@ class EgressAuditStore:
         return {"state": "preserved", **result}
 
 
-# 函数用途: 校验默认模板审计的一侧摘要：两个来源各含模式、开关、有效出站模式与 SHA-256。
-def _defaults_summary_valid(side: object) -> bool:
-    return type(side) is dict and side.keys() == {"external", "local"} and all(
+# 函数用途: 校验默认模板审计的一侧摘要：恰含给定来源，各含模式、开关、有效出站模式与 SHA-256。
+def _defaults_summary_valid(side: object, sources: set[str]) -> bool:
+    return type(side) is dict and side.keys() == sources and all(
         type(item) is dict and item.keys() == {"mode", "enabled", "egress_mode", "sha256"}
         and item["mode"] in {"default_open", "default_closed", "allowlist"} and type(item["enabled"]) is bool
         and item["egress_mode"] in _MODES and isinstance(item["sha256"], str)
