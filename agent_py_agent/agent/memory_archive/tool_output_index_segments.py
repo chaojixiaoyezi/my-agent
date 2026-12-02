@@ -116,10 +116,10 @@ def _seal(directory: int, descriptor: int, pending: dict, seq: int) -> dict:
 
 
 # LLM: 冷行要同时满足：可解析时间早于截止点、attempt 有身份、正文包装（若有）已不存在；其余（坏行、无身份、存活正文、
-#   未知 attempt）一律留在主索引。attempt 终态由调用方批量核对，这里只返回待核 attempt。仅因“未到期”留下的行
-#   返回 ('', 到期时刻)，供清单记账下次到期时间；其它保留原因不记账，不会每片触发整轮重扫。
-# 函数用途: 初判一行索引：返回 (attempt_id, 创建日) 待核冷行、('', 到期时刻) 未到期行，或 None（其它原因留热）。
-def _cold_attempt(raw: bytes, directory: int, cutoff: float, days: int) -> tuple[str, object] | None:
+#   未知 attempt）一律留在主索引。attempt 终态由调用方批量核对，这里只返回待核 attempt。因“未到期”或“正文仍在”
+#   留下的行返回 ('', 到期/复查时刻) 供清单按日记账；坏行、无身份等永不会变的原因不记账，不会触发重扫。
+# 函数用途: 初判一行索引：返回 (attempt_id, 创建日) 待核冷行、('', 到期/复查时刻) 暂留行，或 None（永久留热）。
+def _cold_attempt(raw: bytes, directory: int, cutoff: float, days: int, revisit: float) -> tuple[str, object] | None:
     try:
         row = json.loads(raw)
         created = _instant(str(row.get('created_at') or ''))
@@ -139,7 +139,8 @@ def _cold_attempt(raw: bytes, directory: int, cutoff: float, days: int) -> tuple
             return None
         try:
             os.stat(name, dir_fd=directory, follow_symlinks=False)
-            return None
+            # 正文仍在（未到退休或被引用保护）：保护可能解除，记一个保留期后的复查时刻。
+            return '', revisit
         except FileNotFoundError:
             pass
         except (OSError, ValueError):
@@ -167,23 +168,26 @@ def _copy_slice(directory, source, manifest, budget, days, now, home, report) ->
         if not end:
             break
         chunk = [part + b'\n' for part in data[:end - 1].split(b'\n')]
-        lines.extend((line, _cold_attempt(line, directory, cutoff, days)) for line in chunk)
+        lines.extend((line, _cold_attempt(line, directory, cutoff, days, now + days * 86400)) for line in chunk)
         report['bytes'] += end
         report['items'] += 1
         offset += end
     ids = {verdict[0] for _, verdict in lines if verdict is not None and verdict[0]}
     states = _attempt_states(home, ids) if ids else {}
-    hot_chunks, cold_chunks, cold_days, due_at = [], [], [], []
+    hot_chunks, cold_chunks, cold_days, due = [], [], [], []
     for line, verdict in lines:
         if verdict is not None and not verdict[0]:
             hot_chunks.append(line)
-            due_at.append(verdict[1])
+            due.append((verdict[1], len(line)))
             continue
         state = None if verdict is None or states is None else states.get(verdict[0])
         if state is None or state[0] not in _ENDED_ATTEMPT_STATUSES or not 0 < state[1] <= cutoff:
             hot_chunks.append(line)
             if state is not None and state[0] in _ENDED_ATTEMPT_STATUSES and state[1] > cutoff:
-                due_at.append(state[1] + days * 86400)
+                due.append((state[1] + days * 86400, len(line)))
+            elif verdict is not None and (states is None or state is not None):
+                # 活跃/unknown attempt、结束时间缺失或权威库暂不可读：保留，但一个保留期后复查（结束最早也要再等这么久）。
+                due.append((now + days * 86400, len(line)))
             continue
         cold_chunks.append(line)
         cold_days.append(verdict[1])
@@ -205,8 +209,10 @@ def _copy_slice(directory, source, manifest, budget, days, now, home, report) ->
         if cold_days:
             pending['cold_first'] = min(pending['cold_first'] or min(cold_days), min(cold_days))
             pending['cold_last'] = max(pending['cold_last'], max(cold_days))
-        if due_at:
-            pending['next_due_at'] = min(pending.get('next_due_at') or math.inf, min(due_at))
+        ledger = pending.setdefault('due_bytes', {})
+        for moment, length in due:
+            bucket = str(math.ceil(moment / 86400) * 86400)
+            ledger[bucket] = ledger.get(bucket, 0) + length
         pending['offset'] = offset
         if pending['cold_bytes'] and (pending['cold_bytes'] >= ARTIFACT_OFFSET_MIN_BYTES or offset >= size):
             pending['segments'].append(_seal(directory, cold, pending, manifest['next_seq']))
@@ -251,17 +257,14 @@ def _swap(directory, primary_path: Path, manifest) -> bool:
     return True
 
 
-# LLM: 记录新主索引大小（增长摊还基线）与最早到期时刻（安静主索引按保留策略到期后再整理的耐久游标）。
+# LLM: 记录新主索引大小（增长摊还基线）与按 UTC 日分桶的到期/复查字节账（安静主索引按保留策略到期后再整理的耐久游标，
+#   桶数受保留天数约束）。
 # 函数用途: 把进行中压缩的段并入已封存段并发布下次压缩的两个触发基线。
 def _finish(directory: int, manifest: dict, size: int) -> None:
     pending = manifest.pop('pending')
     manifest['segments'].extend(pending['segments'])
     manifest['compacted_bytes'] = size
-    due = pending.get('next_due_at')
-    if due is None:
-        manifest.pop('next_due_at', None)
-    else:
-        manifest['next_due_at'] = due
+    manifest['due_bytes'] = dict(pending.get('due_bytes') or {})
     _write_manifest(directory, manifest)
     _discard(directory, _SEALED_TMP)
     _discard(directory, _COMPACT_TMP)
@@ -313,15 +316,19 @@ def _expired_segments(manifest: dict, now: float, audit_days: int) -> list[dict]
     return [item for item in manifest.get('segments') or [] if str(item.get('last_day') or '9999') < cutoff]
 
 
-# LLM: 增长触发：主索引超过 ARTIFACT_OFFSET_MIN_BYTES 且至少是上次压缩后大小的两倍；到期触发：上轮记下的最早到期时刻已过。
-#   两者都要求主索引不小于 ARTIFACT_OFFSET_MIN_BYTES；仍受保护的行不记到期，不会每片触发整轮重扫。
+# LLM: 增长触发：主索引至少是上次压缩后大小的两倍；到期触发：上轮记账中已到期/到复查时刻的字节至少占主索引一半。
+#   两者都要求主索引不小于 ARTIFACT_OFFSET_MIN_BYTES，每轮至多重写一次主索引而换来一半字节的处理，摊还 O(1)；
+#   永不会变的保留原因不记账，仍受保护的行每个保留期最多复查一次，不会每片触发整轮重扫。
 # 函数用途: 判断是否应开始新一轮主索引压缩。
 def _compaction_due(manifest: dict, size: int, now: float) -> bool:
     if size < ARTIFACT_OFFSET_MIN_BYTES:
         return False
-    due = manifest.get('next_due_at')
-    return size >= 2 * int(manifest.get('compacted_bytes') or 0) or (
-        type(due) in (int, float) and due <= now)
+    if size >= 2 * int(manifest.get('compacted_bytes') or 0):
+        return True
+    ledger = manifest.get('due_bytes')
+    ready = sum(value for key, value in ledger.items()
+                if str(key).isdigit() and type(value) is int and int(key) <= now) if isinstance(ledger, dict) else 0
+    return 2 * ready >= size
 
 
 # LLM: 主索引超过 ARTIFACT_OFFSET_MIN_BYTES 且增长或到期才开新一轮（每字节摊还 O(1) 次重写）；

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import os
+import sqlite3
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 
@@ -227,7 +228,7 @@ def test_quiet_index_seals_rows_once_they_age_without_repeated_passes(aged):
     _, cursor = _drain(home, now)
     first = (directory / 'index.jsonl').read_text().splitlines(keepends=True)
     manifest = tool_output_paths.read_tool_output_index_manifest(directory)
-    assert manifest['next_due_at'] <= (now + timedelta(days=2)).timestamp()
+    assert min(int(key) for key in manifest['due_bytes']) <= (now + timedelta(days=2)).timestamp()
     later = now + timedelta(days=40)
     _, cursor = _drain(home, later, cursor)
     second = (directory / 'index.jsonl').read_text().splitlines(keepends=True)
@@ -237,3 +238,55 @@ def test_quiet_index_seals_rows_once_they_age_without_repeated_passes(aged):
     # 剩余热行都受保护或仍未到期：同一时刻再跑不再触发整轮读取。
     receipts, _ = _drain(home, later, cursor)
     assert len(receipts) == 1 and receipts[0]['bytes'] == 0
+
+
+def test_rows_of_active_attempt_seal_after_later_settlement_without_appends(aged):
+    home, now, directory, _, active = aged
+    owner = home.owner_home_dir
+    rows = [json.dumps({'kind': 'tool_call', 'tool': 'sample', 'call_id': f'a{number}', 'attempt_id': active,
+                        'conversation_request_id': f'req-a{number}', 'parameters': {'q': 'p' * 900}, 'path': '',
+                        'created_at': (now - timedelta(days=60 + number % 20)).isoformat()}, sort_keys=True) + '\n'
+            for number in range(600)]
+    (directory / 'index.jsonl').write_text(''.join(rows))
+    _, cursor = _drain(home, now)
+    assert tool_output_paths.read_tool_output_index_manifest(directory)['segments'] == []
+    # 扫描时 attempt 仍活跃：行被保留；一天后经正常入口结束 attempt，此后没有任何新追加。
+    with sqlite3.connect(runtime_db_path(owner)) as conn:
+        agent_run_id = conn.execute('SELECT agent_run_id FROM agent_attempts WHERE attempt_id=?', (active,)).fetchone()[0]
+    RuntimeRepository(runtime_db_path(owner)).settle_agent_attempt(
+        agent_run_id=agent_run_id, attempt_id=active, now=(now + timedelta(days=1)).timestamp())
+    _, cursor = _drain(home, now + timedelta(days=20), cursor)
+    assert tool_output_paths.read_tool_output_index_manifest(directory)['segments'] == []
+    _drain(home, now + timedelta(days=45), cursor)
+    _, sealed = _sealed_lines(directory)
+    assert sorted(sealed) == sorted(rows) and (directory / 'index.jsonl').read_text() == ''
+
+
+def test_concurrent_writer_rows_survive_compaction(aged):
+    import threading
+
+    home, now, directory, lines, _ = aged
+    appended, stop = [], threading.Event()
+
+    # LLM: 真实写者在另一线程持原索引锁追加；与通道压缩/换名并发，验证换名在同一锁内补尾不丢行。
+    # 函数用途: 持续追加新行直到压缩结束。
+    def writer():
+        number = 0
+        while not stop.is_set() and number < 400:
+            row = {'kind': 'tool_call', 'tool': 'sample', 'call_id': f'w{number}', 'attempt_id': 'a-live',
+                   'conversation_request_id': f'req-w{number}', 'path': '', 'created_at': now.isoformat()}
+            _append_index_with_witness(directory / 'index.jsonl', row)
+            appended.append(json.dumps(row, ensure_ascii=False, sort_keys=True) + '\n')
+            number += 1
+
+    thread = threading.Thread(target=writer)
+    thread.start()
+    try:
+        _drain(home, now)
+    finally:
+        stop.set()
+        thread.join(10)
+    _drain(home, now, {'next_pass_at': now.timestamp() + 1})
+    primary = (directory / 'index.jsonl').read_text().splitlines(keepends=True)
+    _, sealed = _sealed_lines(directory)
+    assert appended and sorted(primary + sealed) == sorted([*lines, *appended])
