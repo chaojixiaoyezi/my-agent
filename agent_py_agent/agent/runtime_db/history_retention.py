@@ -741,6 +741,10 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
     #   在已校验封存之后由删除合同移出热库（续点之下、不在待补封存表里才可删），窗口取瘦身与审计窗口中较早的一个。
     #   未开启时保留原行为。
     archived = runtime_archive_sealed_coverage(Path(request.home.owner_home_dir))
+    if archived is None and int(getattr(request.config, "storage_migration_cpu_budget_percent", 0) or 0) > 0:
+        # 无损迁移已开启但主控还没轮到本 owner 建清单：封存之前一行也不瘦身、不删除（覆盖按 0 计），
+        #   免得迁移开始前旧行先被按原 TTL 改写或删掉。
+        archived = (0, frozenset())
     retire_days = policy.audit_days
     if archived is not None:
         windows = [days for days in (policy.tool_output_days_after_terminal, policy.audit_days) if days > 0]

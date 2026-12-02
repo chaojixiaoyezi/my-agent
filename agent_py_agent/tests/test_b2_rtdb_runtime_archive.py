@@ -351,6 +351,24 @@ def test_corrupt_body_is_an_error_but_a_vanished_file_is_recorded_missing(owner)
     assert _lines(home, [gone])[0]["result_blob"] == {"ref": blob.ref, "missing": True}
 
 
+@pytest.mark.parametrize(("budget_percent", "kept"), [(25, True), (0, False)])
+def test_enabled_migration_keeps_rows_intact_until_the_owner_manifest_exists(owner, budget_percent, kept):
+    from types import SimpleNamespace
+
+    home, conn = owner
+    for index in range(12):
+        _tool(conn, index, created=1_000.0 + index)
+    conn.commit()
+    source = _source(conn)
+    config = SimpleNamespace(storage_migration_cpu_budget_percent=budget_percent)
+    for _ in range(12):
+        retention.maintain_runtime_history_lane(StorageLaneRequest(
+            "runtime_history", home, 400 * DAY, {}, StorageLaneBudget(None, None, None), False, False, None, None,
+            config=config))
+    # 迁移开启而清单未建：一行不删、一字不改；迁移关闭(0)时沿用原 TTL 行为。
+    assert (_source(conn) == source) is kept
+
+
 def _lane_passes(home, now, passes=8):
     for _ in range(passes):
         retention.maintain_runtime_history_lane(StorageLaneRequest(
