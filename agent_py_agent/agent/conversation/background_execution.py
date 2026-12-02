@@ -84,6 +84,7 @@ class BackgroundExecutionResult:
     delivery_artifact_diagnostics: tuple[dict[str, object], ...] = ()
     # 仅本片真实 archive_tool_calls 列表的调用数；恢复结果或缺少归档时为 None（未知），不能当作零工具证明。
     archived_tool_call_count: int | None = None
+    goal_tool_progress: dict[str, object] | None = None
 
 
 # LLM: 仅在同片八次 Compact 都推进 canonical 代次后让出；调度器必须单独处理，不将其记为失败。
@@ -661,6 +662,41 @@ def material_tool_success_count(
     return count
 
 
+def _goal_tool_progress(agent, calls):
+    """只比较工具名、规范实参与宿主生成的结果摘要，不保留原始参数或输出。"""
+    from ..tooling.models import tool_effect_for_runtime_policy
+    from ..tooling.runtime_contracts import tool_arguments_hash
+    from .goal_progress_fuse import goal_read_observations
+
+    registry = getattr(agent, "tools", None)
+    snapshot = registry.runtime_snapshot() if hasattr(registry, "runtime_snapshot") else None
+    observations = {}
+    executed_mutation = unclassified_success = False
+    for record in calls:
+        if record.get("ok") is not True or record.get("handler_executed") is False or record.get("tool_operation_replayed") is True:
+            continue
+        tool_name = str(record.get("tool") or "")
+        runtime = snapshot.runtime(tool_name) if snapshot is not None else None
+        raw = record.get("parameters")
+        arguments = {key: value for key, value in raw.items() if key != "tool"} if isinstance(raw, dict) else {}
+        effect = tool_effect_for_runtime_policy(runtime.runtime_policy, arguments) if runtime is not None else None
+        if effect in {"mutating", "dangerous"}:
+            executed_mutation = True
+            continue
+        envelope = record.get("result_envelope")
+        progress = envelope.get("progress_observation") if isinstance(envelope, dict) else None
+        digest = progress.get("sha256") if isinstance(progress, dict) else None
+        output_hash = record.get("output_hash") or record.get("raw_output_sha256")
+        digest = goal_read_observations([digest]) or goal_read_observations([output_hash])
+        if not digest:
+            unclassified_success = True
+            continue
+        identity = tool_arguments_hash((tool_name, arguments, digest[0])).removeprefix("sha256:")
+        observations[identity] = None
+    return {"read_observations": goal_read_observations(sorted(observations)),
+            "executed_mutation": executed_mutation, "unclassified_success": unclassified_success}
+
+
 # LLM: 后台轮与前台轮必须复用同一个 public operation projection；不得在会话层重算工具终态。
 # 函数用途: 从 AgentRunResult 提取已由 canonical operation ledger 生成的安全公开核验摘要。
 def public_result_operation_verification(result: object) -> dict[str, object]:
@@ -674,7 +710,7 @@ def public_result_operation_verification(result: object) -> dict[str, object]:
 # 函数用途: 把原control固定工作身份、执行回执与显示快照归为具名结果，供原收口与投递事务消费。
 def collect_background_execution_result(
     agent: object, result: object, display_snapshot: dict[str, object],
-    *, execution_identity: dict[str, str] | None = None,
+    *, execution_identity: dict[str, str] | None = None, observe_goal_tools: bool = False,
 ) -> BackgroundExecutionResult:
     raw_calls = getattr(result, "archive_tool_calls", None)
     calls = [item for item in (raw_calls or []) if isinstance(item, dict)]
@@ -704,4 +740,5 @@ def collect_background_execution_result(
             for packet in (getattr(result, "active_turn_user_inputs", None) or ())
         ),
         archived_tool_call_count=len(raw_calls) if isinstance(raw_calls, list) else None,
+        goal_tool_progress=_goal_tool_progress(agent, calls) if observe_goal_tools and isinstance(raw_calls, list) else None,
     )

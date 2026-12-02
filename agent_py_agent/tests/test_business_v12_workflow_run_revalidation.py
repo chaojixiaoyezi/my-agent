@@ -837,3 +837,75 @@ def test_same_operation_executing_claim_keeps_original_admission(native, monkeyp
         first.join(20)
     assert results == ['original-callback'] and calls == []
     assert store._read(run_id, 'run.json')['concurrency_claim']['phase'] == 'released'
+
+
+@pytest.mark.skipif(not concurrency_policy._supported(), reason='requires cross-process filesystem gate')
+def test_native_initial_202_rebinds_same_ticket_from_authenticated_replay(native, monkeypatch):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.workflows.orphan_maintenance import recover_local_queue_page
+
+    _, agent = native
+    _policy_ports(agent, 'queue')
+    home = agent.home_paths.owner_home_dir
+    ScriptStore(home).save_script(AssetDescriptor('calc', 'script', '队列证明'),
+        'printf \'%s\\n\' \'{"value":7}\'\n', entrypoint='run.sh', interpreter='sh')
+    space, _ = _spaces(native, 'b3-wire')
+    flow = _flow('b3-wire-flow', scope={'scope_mode': 'spaces', 'space_ids': [space]})
+    ok(native, 'workflows.create', flow, idempotency_key='b3-wire-workflow-create')
+    store = WorkflowRunStore(home)
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        entered.set()
+        assert release.wait(12)
+
+    request = {'workflow_ref': 'b3-wire-flow', 'space_id': space, 'inputs': {'value': 7}}
+    key = 'b3-wire-accepted-original'
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(concurrency_policy.dispatch, home, 'workflow', 'b3-wire-flow', 'holder', 'queue', hold)
+        try:
+            assert entered.wait(5)
+            status, accepted = call(native, 'workflows.run', request, idempotency_key=key)
+            assert status == 202, accepted
+            run_id = accepted['data']['workflow_run_id']
+            [ticket] = _queue_tickets(agent)
+            assert ticket['run_id'] == run_id
+            scope = concurrency_policy._scope(home, 'workflow', 'b3-wire-flow', run_id)
+            original_alive = concurrency_policy._identity_live
+
+            # 原客户端经实际 Gateway 路由收到 202。定点注入其承办进程已死和内存回调丢失。
+            dead_identity = {**ticket['identity'], 'pid': 2147483647}
+            with concurrency_policy._gate(scope) as directory:
+                arbiter = concurrency_policy._QUEUE_ARBITER
+                with arbiter._changed:
+                    arbiter._tickets.pop(scope)
+                concurrency_policy._write_queue(directory, [{**ticket, 'identity': dead_identity}])
+            monkeypatch.setattr(concurrency_policy, '_identity_live',
+                                lambda item: False if item == dead_identity else original_alive(item))
+
+            assert recover_local_queue_page(home, owner_id=agent.home_paths.owner_id)['deferred'] == 1
+            queued_facts = store.load_workflow_snapshot(run_id)['_initial_queue']
+            issuer, owner, subject, channel = queued_facts['authority']
+            assert issuer == 'native_owner_workflow.v1'
+            other_source = ('model', owner, subject, channel)
+            assert WorkflowEngine(home).recover_queued_workflow(run_id, queue_authority=other_source) is None
+            assert store.load_run(run_id).status == 'queued'
+            replay_status, replay = call(native, 'workflows.run', request, idempotency_key=key)
+            assert (replay_status, replay['data']) == (202, accepted['data'])
+            assert store.load_run(run_id).status == 'queued'
+        finally:
+            release.set()
+        holder.result(10)
+    until = time.monotonic() + 10
+    while time.monotonic() < until and store.load_run(run_id).status == 'queued':
+        time.sleep(.02)
+    while time.monotonic() < until and store.load_run(run_id).status == 'running':
+        time.sleep(.02)
+    finished = store.load_run(run_id)
+    assert finished.status == 'succeeded', finished.to_dict()
+    assert finished.steps[0].output_snapshot == {'value': 7}
+    claim = store._read(run_id, 'run.json')['concurrency_claim']
+    assert claim['record']['nonce'] == ticket['nonce']

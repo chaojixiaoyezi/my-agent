@@ -721,6 +721,7 @@ class _BackgroundSlicePlan:
     public_receipt: dict[str, object] | None = None
     # 本片权威工具调用归档计数；恢复或未知结果保持 None，凭据投递门不据此豁免。
     archived_tool_call_count: int | None = None
+    goal_tool_progress: dict[str, object] | None = None
 
 
 # LLM: 空转片判定与熔断完全同源：复用 goal_progress_fuse.slice_has_progress（成功工具调用数、
@@ -744,6 +745,7 @@ def _background_goal_idle_slice(
         tool_call_count=int(getattr(execution_result, "tool_call_count", 0) or 0),
         tool_success_count=int(getattr(execution_result, "tool_success_count", 0) or 0),
         material_progress_count=int(getattr(execution_result, "material_progress_count", 0) or 0),
+        goal_tool_progress=getattr(execution_result, "goal_tool_progress", None),
     )
     task_status = _background_task_link_status(agent, request, store=store)
     return not slice_has_progress(signal, report, goal, task_status)
@@ -761,6 +763,7 @@ def _goal_slice_facts(plan: _BackgroundSlicePlan) -> dict[str, object] | None:
     return {
         "tool_call_count": tool_calls, "tool_success_count": tool_successes,
         "material_progress_count": material_progress,
+        "goal_tool_progress": plan.goal_tool_progress,
         "runtime_status": str(plan.runtime_status or ""), "runtime_reason": str(plan.runtime_reason or ""),
         "turn_end_reason": normalize_turn_end_reason((plan.display_snapshot or {}).get("turn_end_reason")),
     }
@@ -774,7 +777,15 @@ def _frozen_goal_slice_report_fields(facts: dict[str, object] | None) -> dict[st
     except (KeyError, TypeError, ValueError):
         return {"goal_slice_facts_known": False}
     reasons = {name: str(facts.get(name) or "") for name in ("runtime_status", "runtime_reason", "turn_end_reason")}
-    return {**counts, **reasons}
+    from .goal_progress_fuse import goal_read_observations
+
+    progress = facts.get("goal_tool_progress")
+    tool_progress = {
+        "read_observations": goal_read_observations(progress.get("read_observations")),
+        "executed_mutation": progress.get("executed_mutation") is True,
+        "unclassified_success": progress.get("unclassified_success") is True,
+    } if isinstance(progress, dict) else None
+    return {**counts, **reasons, "goal_tool_progress": tool_progress}
 
 
 # LLM: 空转片的交付改写只发生在“外部投递义务 + 无进展”同时成立时：正文仍落权威会话转录
@@ -913,6 +924,7 @@ def _complete_background_slice(
         tool_success_count=tool_success_count,
         goal_continuation_allowed=(plan.display_snapshot or {}).get("goal_continuation_allowed") is True,
         material_progress_count=material_progress_count,
+        goal_tool_progress=plan.goal_tool_progress,
         delivery_status=delivery_status,
         delivery_reason=delivery_reason,
         wake_handled=wake_handled,
@@ -1240,6 +1252,7 @@ class BackgroundMainAgentRuntime:
                 runtime_reason=execution_result.runtime_reason,
                 local_transcript_only=local_transcript_only,
                 archived_tool_call_count=getattr(execution_result, "archived_tool_call_count", None),
+                goal_tool_progress=getattr(execution_result, "goal_tool_progress", None),
             ),
         )
 
@@ -1454,7 +1467,8 @@ def _finalize_background_execution(
     if _session_task_turn_was_cancelled(agent, run_request):
         raise InterruptedError("后台回合在交付前发现任务已取消")
     execution = collect_background_execution_result(
-        agent, result, display_snapshot, execution_identity=execution_identity)
+        agent, result, display_snapshot, execution_identity=execution_identity,
+        observe_goal_tools=run_request.reason == "thread_goal_continue")
     # LLM: 会话间派活：本次回合若属于某条会话任务，就在这里推进到终态并把结构化结果回报给发送方。
     #   只读结构化字段（唤醒信封的回合号 + 任务记录里的绑定），不解析正文；回报失败不影响本回合交付。
     #   回合号必须与注入正文时用的同一个，所以按与 _run_params 相同的来源算，而不是另取一路。

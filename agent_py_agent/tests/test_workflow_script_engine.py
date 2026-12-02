@@ -625,7 +625,7 @@ def test_cleanup_denial_preserves_primary_failure_and_context(tmp_path, monkeypa
 
     # LLM: 先回收真实子进程，随后只在清理边界注入权限拒绝，不留活进程或伪造业务输出。
     # 函数用途: 确定性重放清理时 PermissionError 覆盖输出结果的窗口。
-    def deny_cleanup(process):
+    def deny_cleanup(process, **_facts):
         process.wait(timeout=3)
         raise PermissionError(errno.EPERM, 'simulated cleanup denial')
 
@@ -658,7 +658,7 @@ def test_post_cleanup_io_failure_keeps_cleanup_hard_failure(tmp_path, monkeypatc
     original_fstat = module.os.fstat
     # LLM: 只在真实子进程退出后注入拒绝，避免测试创建无法回收的活进程。
     # 函数用途: 建立清理失败已发生的确定性边界。
-    def deny_cleanup(process):
+    def deny_cleanup(process, **_facts):
         process.wait(timeout=3)
         state['after_cleanup'] = True
         raise PermissionError(errno.EPERM, 'simulated cleanup denial')
@@ -849,7 +849,7 @@ def test_repair_cannot_override_cleanup_failure(tmp_path, monkeypatch):
     from agent_py_agent.agent.workflows import script_runner as module
     # LLM: 回收真实进程后注入确定性清理拒绝，不留下后台进程。
     # 函数用途: 生成带未验证清理上下文的真实脚本结果。
-    def deny_cleanup(process):
+    def deny_cleanup(process, **_facts):
         process.wait(timeout=3)
         raise PermissionError('simulated cleanup denial')
     script(tmp_path)

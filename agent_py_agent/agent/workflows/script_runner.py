@@ -3,7 +3,6 @@
 # 模块用途: 执行Owner脚本并脱敏回执，正式运行回写摘要，内存调试不改资产计数和修订。
 from __future__ import annotations
 
-import errno
 import inspect
 import json
 import logging
@@ -959,45 +958,98 @@ def _record_summary(owner_home, result):
                                                error_type, error, extra={'error_type': error_type, 'error': error})
 
 
-# LLM: 只能由本模块处理其亲自创建的进程组，退出后也清理仍留存的同组子进程。
-# 函数用途: 终止脚本进程树并回收直接子进程，避免超时后留下后台脚本。
-def _terminate(process):
+def _script_group_gone(pid):
+    """零信号只观察原组号；无权限与仍有成员都不能当作回收。"""
     try:
-        if os.name == 'posix':
-            os.killpg(process.pid, signal.SIGKILL)
-        elif process.poll() is None:
-            process.kill()
+        os.killpg(pid, 0)
     except ProcessLookupError:
-        pass
-    process.wait()
-    if os.name == 'posix':
-        deadline = time.monotonic() + 0.5
-        while time.monotonic() < deadline:
-            try:
-                os.killpg(process.pid, 0)
-            except ProcessLookupError:
-                break
-            except PermissionError as exc:
-                if exc.errno in (errno.EPERM, errno.EACCES):
-                    break
-                raise
-            time.sleep(0.005)
+        return True
+    except PermissionError:
+        return None
+    return False
 
 
-# LLM: 清理拒绝不授予任何新信号权限；只尝试有限回收并保留原异常及进程组未验证事实。
-# 函数用途: 清理自己创建的子进程，返回明确的次级错误而不是覆盖业务失败。
-def _cleanup_process(process):
+def _terminate(process, *, birth=None, deadline=None):
+    """在同一有界预算内使用原 Popen 和出生身份终止原进程树。"""
+    from ..tooling.process_registry import (
+        capture_owned_process_birth,
+        observe_owned_posix_root,
+        serialize_cleanup_receipt,
+        settle_owned_posix_orphan_group,
+        terminate_process_tree,
+    )
+
+    deadline = deadline if deadline is not None else time.monotonic() + 0.5
+    if os.name == 'posix' and observe_owned_posix_root(process) is True:
+        confirmed, _ = settle_owned_posix_orphan_group(process, deadline)
+        return confirmed, None
+    if birth is None:
+        birth = capture_owned_process_birth(process.pid)
+    receipt = terminate_process_tree(process.pid, process, expected_birth_token=birth,
+                                     grace_seconds=0, deadline=deadline)
+    return receipt.confirmed and receipt.tree_observation_complete is True, serialize_cleanup_receipt(receipt)
+
+
+def _cleanup_process(process, *, birth=None):
+    """进程组仍可见、无法核验或直接子进程仍未回收时，保留原执行的未决回执。"""
+    deadline = time.monotonic() + 0.5
+    facts = {'pid': process.pid, 'birth_token': birth or ''}
+    tree_confirmed = False
+    group_gone = None
     try:
-        _terminate(process)
-    except OSError as exc:
+        tree_confirmed, termination = _terminate(process, birth=birth, deadline=deadline)
+        facts['tree_observation_complete'] = bool(tree_confirmed or (
+            termination is not None and termination.get('tree_observation_complete') is True))
+        if termination is not None:
+            facts['termination'] = termination
+        process.wait(timeout=max(0.0, deadline - time.monotonic()))
+        if os.name == 'posix':
+            group_gone = _script_group_gone(process.pid)
+            while group_gone is False and tree_confirmed and time.monotonic() < deadline:
+                time.sleep(min(0.005, max(0, deadline - time.monotonic())))
+                group_gone = _script_group_gone(process.pid)
+    except (OSError, ValueError, subprocess.SubprocessError) as exc:
+        facts.update(exception_type=type(exc).__name__, errno=getattr(exc, 'errno', None),
+                     message=str(exc))
+    if ('exception_type' not in facts and process.returncode is not None
+            and _script_exit_probe(process, facts, group_gone=group_gone)):
+        return {}
+    return {**facts, 'error_code': 'SCRIPT_CLEANUP_ERROR', 'leader_exited': process.returncode is not None,
+            'group_cleanup_verified': False, 'group_gone': group_gone,
+            'effect_outcome': 'unknown', 'next_action': '核实原进程组退出和原操作效果后再决定是否继续'}
+
+
+def _script_exit_probe(process, cleanup, *, group_gone=None):
+    """迟到回收沿同一个 Popen、原出生标识和覆盖证据观察，探针绝不发终止信号。"""
+    from ..tooling.process_registry import _process_instance_terminated
+
+    if process.returncode is None and process.poll() is None:
+        return False
+    termination = cleanup.get('termination') or {}
+    unresolved = {item['pid']: item['birth_token'] for item in termination.get('unresolved_instances', ())}
+    if any(pid != process.pid and pid not in unresolved for pid in termination.get('unresolved_pids', ())):
+        return False
+    if any(pid != process.pid and not _process_instance_terminated(pid, birth) for pid, birth in unresolved.items()):
+        return False
+    if os.name == 'posix':
+        return (_script_group_gone(process.pid) if group_gone is None else group_gone) is True
+    return cleanup.get('tree_observation_complete') is True
+
+
+def _record_script_lease_exit(lease, process, cleanup):
+    from ..tooling.process_registry import process_registry
+
+    if not cleanup or process is None:
+        record_lease_process_exit(lease, process)
+        return
+    # 未托管 CLI 也需要回收调用返回时仍存活的直接子进程。
+    if process.returncode is None:
         try:
-            process.wait(timeout=0.1)
-        except (OSError, subprocess.TimeoutExpired):
-            pass
-        return {'error_code': 'SCRIPT_CLEANUP_ERROR', 'exception_type': type(exc).__name__,
-                'errno': exc.errno, 'message': str(exc), 'leader_exited': process.returncode is not None,
-                'group_cleanup_verified': False}
-    return {}
+            process_registry.retain_child_reap(process)
+        except RuntimeError as exc:
+            cleanup['reap_registration_error'] = type(exc).__name__
+    lease.exit_confirmed = False
+    lease.exit_probe = lambda: _script_exit_probe(process, cleanup)
 
 
 # 函数用途: 取脚本进程准入的 owner 公平份额键：用 run_script 记下的 owner 根，直接调用时退回脚本目录。
@@ -1039,6 +1091,8 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
 
         spawn_cmd, landlock_fds = adopt_prebuilt_landlock_ruleset(command) if isinstance(command, list) else (command, ())
         pass_fds = tuple(dict.fromkeys((*landlock_fds, int(cred_file.read_fd))))
+    from ..tooling.process_registry import capture_owned_process_birth, observe_owned_posix_root
+
     with tempfile.TemporaryFile() as stdin, tempfile.TemporaryFile() as stdout, tempfile.TemporaryFile() as stderr:
         stdin.write(input_json.encode('utf-8'))
         stdin.seek(0)
@@ -1051,7 +1105,7 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                 timeout_seconds=timeout,
                 check_cancelled=raise_if_cancelled,
             ) as lease:
-                process = None
+                process, cleanup = None, {}
                 try:
                     run_timeout = timeout if lease.state != 'active' else max(0.0, admission_deadline - time.monotonic())
                     if lease.state == 'active' and timeout > 0 and run_timeout <= 0:
@@ -1075,8 +1129,11 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     capture['phase'] = 'started'
                     capture.setdefault('timings', dict.fromkeys(_TIMING_FIELDS, 0.0))['process_start_ms'] += (running - launching) * 1000
                     deadline, error = time.monotonic() + run_timeout, ''
+                    birth = ''
                     try:
-                        while process.poll() is None:
+                        birth = capture_owned_process_birth(process.pid)
+                        while (observe_owned_posix_root(process) is not True if os.name == 'posix'
+                               else process.poll() is None):
                             raise_if_cancelled()
                             if os.fstat(stdout.fileno()).st_size + os.fstat(stderr.fileno()).st_size > MAX_OUTPUT_BYTES:
                                 error = 'SCRIPT_OUTPUT_LIMIT'
@@ -1087,11 +1144,11 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                             time.sleep(0.01)
                     finally:
                         capture['error_code'] = error
-                        cleanup = _cleanup_process(process)
+                        cleanup = _cleanup_process(process, birth=birth)
                         capture.update(cleanup_error=cleanup, exit_code=process.returncode)
                         capture['timings']['execution_ms'] += (time.monotonic() - running) * 1000
                 finally:
-                    record_lease_process_exit(lease, process)
+                    _record_script_lease_exit(lease, process, cleanup)
         except SubprocessAdmissionTimeout as exc:
             # 排队等名额就耗尽了期限：进程没有启动，按未启动的超时交回（started 保持未置位）。
             capture['error_code'] = 'SCRIPT_TIMEOUT'
@@ -1953,7 +2010,7 @@ class ScriptRunner:
                 effect_outcome='succeeded' if result.ok else str(result.effect_outcome or 'unknown'),
                 fd_closed=bool(capture.get('cred_fd_closed', True)),
                 scratch_cleaned=bool(capture.get('cred_scratch_cleaned', True)),
-                process_tree_reaped=not bool(cleanup),
+                process_tree_reaped=bool(capture.get('started') and not cleanup and exit_code is not None),
                 launch_id=launch_id,
             )
         if cancelled is not None:
