@@ -2008,15 +2008,6 @@ class _SchedulerStoreSupport:
             found, complete = self._history_index.membership(requested)
             if complete and found <= requested and _history_file_stamp(self.history_path) == before:
                 return found
-            # 回填未完成：已覆盖前缀走索引点查，只顺扫未覆盖尾段，不再每拍整读history.jsonl。
-            covered = self._history_index.prefix_membership(requested)
-            if covered is not None:
-                found, start = covered
-                if requested - found:
-                    found = found | _history_membership_fallback(
-                        self.history_path, requested - found, allow_missing=False, start=start)
-                if found <= requested and _history_file_stamp(self.history_path) == before:
-                    return found
         index = self._history_read_index
         if index is not None and len(requested) <= 4096:
             try:
@@ -2046,6 +2037,19 @@ class _SchedulerStoreSupport:
             except (OSError, ValueError, TypeError, KeyError):
                 # 派生索引失败只影响性能，不能当成规范身份不存在。
                 pass
+        if before is not None and not source_missing:
+            # 回填未完成：已覆盖前缀走索引点查，只顺扫未覆盖尾段，不再每拍整读history.jsonl。
+            covered = self._history_index.prefix_membership(requested)
+            if covered is not None:
+                found, start = covered
+                if requested - found and start:
+                    found = found | _history_membership_fallback(
+                        self.history_path, requested - found, allow_missing=False, start=start)
+                elif requested - found:  # 尚无已覆盖前缀：与原整文件后备扫描是同一次调用
+                    found = found | _history_membership_fallback(
+                        self.history_path, requested - found, allow_missing=False)
+                if found <= requested and _history_file_stamp(self.history_path) == before:
+                    return found
         if source_missing:
             self._history_source_seen = False
         found = _history_membership_fallback(self.history_path, requested,

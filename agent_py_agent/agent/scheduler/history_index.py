@@ -245,7 +245,9 @@ class SchedulerHistoryIndex:
     # LLM: effect保留最后原行，列表保留最后有效行；position让旧批次回填不能倒盖新追加。
     #      v2只存原行字节的SHA-256与定位，不再存原文与解析两份副本(旧版2x+体积)；读取一律按定位回读原行核验。
     # 函数用途: 按原schema和owner规则写入一个历史行的两种查找投影。
-    def _put_record(self, conn, state, raw, position, length, line):
+    def _put_record(self, conn, state, raw, position, length, line=None):
+        if line is None:  # 本写者追加：原行就是规范序列化(与 append_private_jsonl_records_unlocked 同一写法)。
+            line = (json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
         run_id = str(raw.get("run_id") or "")
         if run_id:
             conn.execute("INSERT INTO history_effects VALUES(?,?,?,?) ON CONFLICT(generation,run_id) DO UPDATE "
@@ -266,9 +268,9 @@ class SchedulerHistoryIndex:
                          run["job_id"], ended, None, position,
                          position - length, length, str(run.get("status") or ""), str(run.get("trigger") or "")))
 
-    # LLM: 正常追加持同一个源锁，原私有JSONL先发布，索引和进度后提交；间隙中止可由backfill补齐。
-    #      规范追加是提交点：之前的失败(链接/锁/快照)原样上抛且未写任何行；之后投影失败只回滚派生事务并告警，
-    #      不把已落盘的规范终态报成失败，滞后快照由下一维护片按追加续跑补齐。
+    # LLM: 正常追加持同一个源锁；投影行先在未提交事务内写好，原私有JSONL追加是唯一提交点，进度随后提交。
+    #      提交点之前的任何失败(链接/锁/快照/投影写入)回滚并原样上抛，规范账本一行未写；之后只剩进度/提交失败，
+    #      回滚派生事务并告警，不把已落盘的规范终态报成失败，滞后快照由下一维护片按追加续跑补齐。
     # 函数用途: 把终态追加与可重放进度关联，不让旧数据未回填阻止新run直接点查。
     def append(self, records):
         if not records:
@@ -280,16 +282,16 @@ class SchedulerHistoryIndex:
                 before = _snapshot(self.source)
                 state = self._prepare(self._state(conn), before)
                 start = before["stamp"][2] if before["stamp"] else 0
+                position = start
+                for raw in records:
+                    length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+                    position += length
+                    self._put_record(conn, state, raw, position, length)
                 append_private_jsonl_records_unlocked(self.source, records)
             except BaseException:
                 conn.rollback()
                 raise
             try:
-                position = start
-                for raw in records:
-                    line = (json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8")
-                    position += len(line)
-                    self._put_record(conn, state, raw, position, len(line), line)
                 if state["cursor"] == start and not state.get("pending"):
                     state["cursor"] = position
                 state.update(_snapshot(self.source))

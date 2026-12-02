@@ -58,8 +58,8 @@ def test_foreign_append_resumes_from_cursor_without_reset(tmp_path, monkeypatch)
     puts = []
     original = SchedulerHistoryIndex._put_record
     monkeypatch.setattr(SchedulerHistoryIndex, "_put_record",
-                        lambda self, conn, state, raw, position, length: (puts.append(raw["run_id"]),
-                                                                          original(self, conn, state, raw, position, length)))
+                        lambda self, conn, state, raw, position, length, line=None: (
+                            puts.append(raw["run_id"]), original(self, conn, state, raw, position, length, line)))
     index.backfill(max_rows=8)
     generation, cursor = _state(index)["generation"], _state(index)["cursor"]
     assert 0 < cursor < source.stat().st_size
@@ -262,3 +262,38 @@ def test_index_keeps_locators_and_digests_instead_of_payload_copies(tmp_path):
     assert page[0]["response"] == "r" * 4000
     proof = repo._history_index.terminal_run_proof(page[0]["run_id"], thread_id=page[0]["thread_id"], cutoff=1e12)
     assert proof["status"] == "settled" or proof["reason"] != "SCHEDULER_PROOF_SOURCE_CHANGED"
+
+
+def test_canonical_append_is_the_commit_point_of_history_append(tmp_path, monkeypatch):
+    source = tmp_path / "scheduler" / "history.jsonl"
+    _write_history(source, 3)
+    index = _index(source)
+    _drain(index)
+    before = source.read_bytes()
+
+    def broken_put(self, *args, **kwargs):
+        raise OSError("projection insert failed")
+
+    # 提交点之前的投影失败：操作报错且规范账本一行未写。
+    with monkeypatch.context() as patch:
+        patch.setattr(SchedulerHistoryIndex, "_put_record", broken_put)
+        try:
+            index.append([{"run_id": "srun_before", "status": "done"}])
+        except OSError:
+            pass
+        else:
+            raise AssertionError("projection failure before the canonical append must raise")
+    assert source.read_bytes() == before
+
+    def broken_save(self, conn, state):
+        raise sqlite3.OperationalError("disk I/O error")
+
+    # 提交点之后的进度失败：规范行已写，操作不报失败；投影滞后由维护片续跑补齐。
+    with monkeypatch.context() as patch:
+        patch.setattr(SchedulerHistoryIndex, "_save", broken_save)
+        index.append([{"run_id": "srun_after", "status": "done"}])
+    assert source.read_bytes().startswith(before) and b"srun_after" in source.read_bytes()[len(before):]
+    assert "SCHEDULER_HISTORY_INDEX_INCOMPLETE" in index.read(run_id="srun_after")[1]
+    _drain(index)
+    rows, errors = index.read(run_id="srun_after")
+    assert [row["run_id"] for row in rows] == ["srun_after"] and not errors
