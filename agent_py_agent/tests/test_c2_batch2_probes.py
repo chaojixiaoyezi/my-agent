@@ -285,7 +285,8 @@ def test_memory_budget_omissions_are_counted_and_stay_inside_safe_envelope():
     assert memory_context_text(_budgeted_formal_memories(kept)) == rendered
 
 
-# LLM: 显式8项保持旧算法反例，默认容量的改变不能掩盖近期使用顺序退化。
+# LLM: 显式8项保持旧算法反例，默认容量的改变不能掩盖近期使用顺序退化。#208 决策 3 起 Compact 不截断已暴露表，
+#   数量规则只作用于待并入的发现，故同一反例改由 9 个待并入名争 8 个容量位来验证。
 # 函数用途: 验证实际末次调用优先，而非首次调用优先。
 def test_compact_recent_use_extraction_uses_last_call_not_first_call():
     from agent_py_agent.agent.conversation.models import MessageLogEntry
@@ -303,6 +304,7 @@ def test_compact_recent_use_extraction_uses_last_call_not_first_call():
         ]}]),
     })
     recent = recent_used_tool_names_from_messages([row])
-    selected = active_tools_for_compact(SimpleNamespace(loaded_tool_names=history,
-        metadata={"discovered_tool_history": list(history)}), recent_used_tool_names=recent, max_active_discovered=8)
+    selected = active_tools_for_compact(SimpleNamespace(loaded_tool_names=(), metadata={
+        "discovered_tool_history": list(history), "pending_discovered_tools": list(history)}),
+        recent_used_tool_names=recent, max_active_discovered=8)
     assert selected == ("t1", *history[2:])

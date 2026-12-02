@@ -13,7 +13,6 @@ from agent_py_agent.agent.conversation.tool_discovery import (
     active_tools_for_compact,
     compact_tool_selector,
 )
-from agent_py_agent.agent.tooling.tool_search_state import resolve_active_loaded_tool_names
 
 
 # 函数用途: 内存线程替身，只带 Compact 选择会读取的字段。
@@ -27,15 +26,15 @@ def _thread(loaded, history, pins=(), revisions=None):
 _MANY = tuple(f"n{index:02d}" for index in range(33))
 
 
-# 函数用途: Q01：超过默认 32 项时，保留窗口/本回合在用的旧名在数量截断前受保护；无保护项时仍按原优先级截断。
-def test_q01_turn_used_name_survives_count_truncation_without_budget():
-    thread = _thread(_MANY, _MANY)
-    plain = compact_tool_selector(thread, ())
-    assert plain(thread) == _MANY[1:] == resolve_active_loaded_tool_names(_MANY)  # 最旧且未用的 n00 被截断（不变）
-    used = compact_tool_selector(thread, (), retained_used_tool_names=("n00",))
-    selected = used(thread)
-    assert "n00" in selected and len(selected) == 32
-    assert selected == tuple(name for name in _MANY if name != "n01")  # 让位的是下一个最低优先级，wire 顺序不变
+# 函数用途: Q01（#208 决策 3）：已暴露表超过 32 项也原样保留；待并入名只按剩余容量并入，保留窗口/本回合在用者优先。
+def test_q01_exposed_table_kept_and_pending_names_fill_remaining_capacity_used_first():
+    exposed = _thread(_MANY, _MANY)
+    assert compact_tool_selector(exposed, ())(exposed) == _MANY
+    thread = _thread(_MANY[:31], _MANY)
+    thread.metadata["pending_discovered_tools"] = ["n31", "n32"]
+    assert compact_tool_selector(thread, ())(thread) == (*_MANY[:31], "n32")  # 容量 1：最新发现者并入
+    used = compact_tool_selector(thread, (), retained_used_tool_names=("n31",))
+    assert used(thread) == (*_MANY[:31], "n31")  # 在用的待并入名优先，wire 顺序按发现史
 
 
 # 函数用途: 用真实注册表与冻结 ToolLoopExecuteParams 搭一个运行中的 native 回合（workflows=large、package_build=keep 已加载）。

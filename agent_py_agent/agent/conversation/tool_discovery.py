@@ -12,6 +12,9 @@ from ..tooling.tool_search_state import (
     ordered_tool_names,
 )
 
+# 线程 metadata 键：缓存钉住期已发现、尚未进入原生工具表的名字（只在下一受控发现边界并入）。
+PENDING_DISCOVERED_TOOLS_KEY = "pending_discovered_tools"
+
 
 # LLM: 只读当前可用、可见且在allowed_tools内的ToolRuntimeSnapshot；不读全局handler或catalog_specs兜底。
 #   名称保序去重，max_tools限制成功条目；只复制required/类型/枚举，不携描述或热改原生schema。
@@ -359,6 +362,13 @@ def record_session_discovered_tools(agent: object, tool_names: Iterable[str], *,
         revisions = discovery_revisions(thread)
         version = max(revisions.values(), default=0) + 1
         metadata["discovered_tool_revisions"] = {**revisions, **dict.fromkeys(names, version)}
+        # 钉住时新名记为待并入（发现边界事实）；已进原生表的名字不再待并入。
+        pending = tuple(name for name in normalized_loaded_tools([
+            *metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ()), *(() if native else names)]) if name not in loaded)
+        if pending:
+            metadata[PENDING_DISCOVERED_TOOLS_KEY] = list(pending)
+        else:
+            metadata.pop(PENDING_DISCOVERED_TOOLS_KEY, None)
         return replace(thread, loaded_tool_names=loaded, metadata=metadata) if (
             loaded != thread.loaded_tool_names or metadata != thread.metadata) else thread
 
@@ -402,36 +412,41 @@ def recent_used_tool_names_from_messages(messages: Iterable[object]) -> tuple[st
     return refresh_discovery_recency((), recent)
 
 
-# LLM: CAS内纯计算；默认容量沿唯一32项常量，显式小限额和基线后重搜保护不变；pins须已发现，不扩权。
-#   保护集合=pins、基线后重搜与锁外冻结的保留窗口/本回合在用名（须在发现史内），先于数量截断生效。
-#   Compact 边界只做这一种受控发现边界选择（并入缓存钉住期新发现的名字、按32项容量收缩），不按 schema 体积删减或
-#   重排工具表：块 1 工具表跨代保持稳定，最终是否采用由 admit_compact_tool_table 按实际最终请求计量裁决。
-# 函数用途: 压缩时保持会话内已发现工具的wire顺序，只按明确限额或会话容量收缩。
+# LLM: CAS内纯计算（#208 决策 3）：已暴露、仍在发现史内的有序工具表原样保留（内容与顺序都不变），不论是否超过32项、
+#   是否装得下恢复目标；Compact 不对已暴露表做数量截断或体积删减。只有真正待并入的发现（缓存钉住期记录的待并入名、
+#   未暴露的显式 pins）在这一受控发现边界按同一数量规则并入：容量=上限减已暴露数，pins 必入，其余按近期使用与发现
+#   新近性择优，超出容量的待并入名不并入（仍留发现史可重搜）。权限撤销由渲染时的授权快照过滤，不在这里推断。
+# 函数用途: 计算 Compact 提交后的工具表：已暴露表不变，只按剩余容量追加真正待并入的发现。
 def active_tools_for_compact(
     thread: object, *, recent_used_tool_names: tuple[str, ...] = (),
-    baseline_discovery_revisions: dict[str, int] | None = None,
     max_active_discovered: int = MAX_SESSION_DISCOVERED_TOOLS,
     retained_used_tool_names: frozenset[str] = frozenset(),
 ) -> tuple[str, ...]:
     from ..tooling.tool_search_state import resolve_active_loaded_tool_names
 
-    loaded = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
+    exposed = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
     metadata = dict(getattr(thread, "metadata", {}) or {})
-    history = normalized_loaded_tools([*metadata.get("discovered_tool_history", ()), *loaded])
-    revisions = discovery_revisions(thread)
-    fresh = () if baseline_discovery_revisions is None else tuple(
-        name for name in history if revisions.get(name, 0) > baseline_discovery_revisions.get(name, 0))
-    pins = tuple(name for name in normalized_loaded_tools([
-        *normalized_loaded_tools(metadata.get("pinned_tool_names", ())), *fresh,
-    ]) if name in history)
+    history = normalized_loaded_tools([*metadata.get("discovered_tool_history", ()), *exposed])
+    known, shown = frozenset(history), frozenset(exposed)
+    pins = tuple(name for name in normalized_loaded_tools(metadata.get("pinned_tool_names", ()))
+                 if name in known and name not in shown)
+    pending = normalized_loaded_tools([
+        *pins, *(name for name in normalized_loaded_tools(metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ()))
+                 if name in known and name not in shown)])
+    if not pending:
+        return exposed
     used = frozenset(retained_used_tool_names)
-    protected = (*pins, *(name for name in history if name in used and name not in pins))
-    return resolve_active_loaded_tool_names([*loaded, *history], recent_used_tool_names=recent_used_tool_names,
-                                            pinned_tool_names=protected, max_active_discovered=max_active_discovered)
+    merged = frozenset(resolve_active_loaded_tool_names(
+        pending, recent_used_tool_names=recent_used_tool_names,
+        pinned_tool_names=(*pins, *(name for name in pending if name in used and name not in pins)),
+        max_active_discovered=max(0, max_active_discovered - len(exposed)),
+    ))
+    return (*exposed, *(name for name in history if name in merged and name not in shown))
 
 
-# LLM: 调用方在CAS前调用；锁外冻结消息使用序列和发现版本，返回的selector锁内只读最新线程，无I/O、不估算 schema 体积。
-# 函数用途: 给普通和live Compact共用并发基线与保留窗口在用名，不把锁外准备散落到提交函数。
+# LLM: 调用方在CAS前调用；锁外冻结消息使用序列，返回的selector锁内只读最新线程（含并发记录的待并入名），无I/O、
+#   不估算 schema 体积。
+# 函数用途: 给普通和live Compact共用保留窗口在用名，不把锁外准备散落到提交函数。
 def compact_tool_selector(
     thread: object, messages: Iterable[object], *, retained_used_tool_names: Iterable[str] = (),
 ) -> Callable[[object], tuple[str, ...]]:
@@ -440,8 +455,7 @@ def compact_tool_selector(
     recent = recent_used_tool_names_from_messages(messages)
     # 使用证据在锁外冻结一次，随 selector 进 CAS，与锁内最新 pins/重搜合并后先于数量截断保护。
     used = frozenset(ordered_tool_names(list(retained_used_tool_names)))
-    return partial(active_tools_for_compact, recent_used_tool_names=recent,
-                   baseline_discovery_revisions=discovery_revisions(thread), retained_used_tool_names=used)
+    return partial(active_tools_for_compact, recent_used_tool_names=recent, retained_used_tool_names=used)
 
 
 # LLM: 准入保留提交前原表时 CAS 用它：锁内只返回冻结原表里仍在发现史中的名字，不按数量或体积改表；并发新发现
@@ -564,4 +578,12 @@ def compact_discovered_tools(
     metadata["discovered_tool_history"] = list(history)
     baseline = set(loaded if baseline_loaded_tool_names is None else baseline_loaded_tool_names)
     concurrent = tuple(name for name in loaded if name not in baseline)
-    return {"metadata": metadata, "loaded_tool_names": normalized_loaded_tools([*selected, *concurrent])}
+    committed = normalized_loaded_tools([*selected, *concurrent])
+    # 已并入原生表的待并入名在同一 CAS 内清除；未并入（容量已满或准入保留原表）的仍待下一边界。
+    pending = tuple(name for name in normalized_loaded_tools(metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ()))
+                    if name not in committed)
+    if pending:
+        metadata[PENDING_DISCOVERED_TOOLS_KEY] = list(pending)
+    else:
+        metadata.pop(PENDING_DISCOVERED_TOOLS_KEY, None)
+    return {"metadata": metadata, "loaded_tool_names": committed}

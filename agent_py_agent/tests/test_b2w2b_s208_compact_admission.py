@@ -335,85 +335,144 @@ def test_r3_native_candidate_between_target_and_trigger_commits_unchanged_table(
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# active-turn 轨：按数量选择会改表时按选择表重测；越线保留合法原表，原表也越线则 CAS 前拒收
+# active-turn 轨：已暴露表（33 项）原样保留；原表越线则 CAS 前拒收、不推进代次，绝不删工具过门
 # ---------------------------------------------------------------------------------------------------------------
 
-# 函数用途: 写 33 个已加载工具（超过默认 32 项容量）的活动回合线程，并返回按工具数计量的投影器。
-def _active_case_with_tools(case, *, per_tool_tokens, base_tokens):
+# 函数用途: 写 33 个已加载工具（超过默认 32 项容量、无待并入发现）的活动回合线程，并返回记录所收工具表的投影器。
+def _active_case_with_tools(case, *, tokens):
     names = tuple(f"n{index:02d}" for index in range(33))
     case.thread = case.store.threads.update_atomic(case.thread.thread_id, lambda current: replace(
         current, loaded_tool_names=names,
         metadata={**current.metadata, "discovered_tool_history": list(names)}))
     seen = []
 
-    # 函数用途: 宿主投影器替身：按工具表计量完整请求；32 项表（删去最旧 n00）比原表更大，模拟校准拐点。
+    # 函数用途: 宿主投影器替身：任何工具表都报告同一完整请求计量，并记录收到的工具表。
     def projector(summary, retained, generation, *, active_loaded_tool_names=None):
         seen.append(active_loaded_tool_names)
-        if active_loaded_tool_names is None:
-            return ConversationCompactProjection(base_tokens, object())
-        return ConversationCompactProjection(base_tokens + per_tool_tokens, object(),
-                                             effective_loaded_tool_names_applied=True)
+        return ConversationCompactProjection(tokens, object(),
+                                             effective_loaded_tool_names_applied=active_loaded_tool_names is not None)
 
     return names, projector, seen
 
 
-# 函数用途: active-turn：原表与选择表都越线 -> CAS 前拒收、代次与工具表不变；选择表越线而原表合法 -> 提交原表（不提交越线表）。
-def test_active_turn_admission_rejects_before_cas_or_keeps_legal_original_table(carried_case):  # noqa: F811
+# 函数用途: active-turn：原表越线 -> CAS 前拒收、代次与工具表不变；原表合法 -> 33 项表原样提交，从不改表重测。
+def test_active_turn_admission_rejects_before_cas_or_keeps_exposed_table(carried_case):  # noqa: F811
     case = carried_case
     policy = runtime_compact_policy(case.agent, thread=case.thread)
     from agent_py_agent.agent.conversation.compact import _compact_request_input_ceiling
 
     ceiling = _compact_request_input_ceiling(case.agent, policy)
-    names, over, _seen = _active_case_with_tools(case, per_tool_tokens=1, base_tokens=ceiling)
+    names, over, _seen = _active_case_with_tools(case, tokens=ceiling)
     with pytest.raises(ConversationCompactError) as caught:
         _active_compact(case, request_projector=over)
     assert caught.value.code == "COMPACT_CANDIDATE_TOO_LARGE"
     current = case.store.threads.require(case.thread.thread_id)
     assert current.compact_generation == 0 and current.loaded_tool_names == names
     case.thread = current
-    _names, crossing, seen = _active_case_with_tools(case, per_tool_tokens=ceiling, base_tokens=1)
-    result = _active_compact(case, request_projector=crossing)
+    _names, legal, seen = _active_case_with_tools(case, tokens=1)
+    result = _active_compact(case, request_projector=legal)
     assert result.compacted and result.thread.compact_generation == 1
     assert result.thread.loaded_tool_names == names
-    assert result.projected_tokens_after == 1
-    assert any(table is not None and len(table) == 32 for table in seen)
+    assert seen and all(table is None for table in seen)
 
 
 # ---------------------------------------------------------------------------------------------------------------
-# 块 1 工具表跨代稳定：两次 Compact（无撤权）工具表逐字节相同
+# 块 1 工具表跨代稳定：两次 Compact（无发现变化、无撤权）工具表逐字节相同
 # ---------------------------------------------------------------------------------------------------------------
 
-# 函数用途: transcript 轨连续两代：候选高于恢复目标但低于上限（基线会按体积删 heavy），工具表与 schema 字节跨代不变。
-def test_tool_table_byte_identical_across_two_compact_generations_without_revocation(tmp_path, monkeypatch):
+# 函数用途: 跑一次带宿主投影器替身的 transcript Compact：原请求越线，候选按给定计量报告（任何工具表同值）。
+def _transcript_generation(agent, store, thread, generation, candidate_tokens, ceiling):
+    for index in range(4):
+        store.messages.append({"thread_id": thread.thread_id, "role": "user" if index % 2 == 0 else "assistant",
+                               "content": f"gen {generation} turn {index} " + "w " * 200,
+                               "message_id": f"g{generation}-m{index}"})
+
+    # 函数用途: 宿主投影器替身：原请求报告越线，候选报告给定计量并声明已按工具表重算。
+    def projector(view):
+        if not view.is_candidate:
+            return ConversationCompactProjection(ceiling + 10_000, material=object())
+        return ConversationCompactProjection(candidate_tokens, material=object(),
+                                             effective_loaded_tool_names_applied=view.active_loaded_tool_names is not None)
+
+    return prepare_conversation_context(agent, store, store.threads.load(thread.thread_id),
+                                        options=ConversationCompactOptions(
+                                            force=True, request_projector=projector,
+                                            provider_surface=ConversationCompactProviderSurface(
+                                                "稳定前缀", None, "摘要系统")))
+
+
+# 函数用途: 2 项（含超重工具）与 33 项已暴露表，候选装得下目标或仅低于上限，两代 Compact 后有序工具表逐字节不变。
+@pytest.mark.parametrize("band", ["fits_target", "legal_above_target"])
+@pytest.mark.parametrize("count", [2, 33])
+def test_tool_table_byte_identical_across_two_compact_generations_without_revocation(tmp_path, monkeypatch, band,
+                                                                                     count):
     monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response",
                         lambda _request: ModelResponse(text=_SUMMARY, backend="fake"))
-    names = ("heavy", "keep")
-    agent, store, thread, _snapshot, specs = _agent_and_thread(tmp_path, names, {"heavy": 120_000, "keep": 40})
+    names = ("heavy", "keep") if count == 2 else tuple(f"sample_read_{index:02d}" for index in range(count))
+    sizes = {"heavy": 120_000, "keep": 40} if count == 2 else dict.fromkeys(names, 300)
+    agent, store, thread, _snapshot, specs = _agent_and_thread(tmp_path, names, sizes)
     policy = runtime_compact_policy(agent, thread=thread)
     from agent_py_agent.agent.conversation.compact import _compact_request_input_ceiling
 
     ceiling = _compact_request_input_ceiling(agent, policy)
-    between = (policy.recovery_target_tokens + ceiling) // 2
-    assert policy.recovery_target_tokens < between < ceiling
-
-    # 函数用途: 宿主投影器替身：原请求越线，候选按收到的工具表报告“目标与上限之间”的完整请求计量。
-    def projector(view):
-        if not view.is_candidate:
-            return ConversationCompactProjection(ceiling + 10_000, material=object())
-        return ConversationCompactProjection(between, material=object(),
-                                             effective_loaded_tool_names_applied=view.active_loaded_tool_names is not None)
-
+    candidate = (policy.recovery_target_tokens - 1_000 if band == "fits_target"
+                 else (policy.recovery_target_tokens + ceiling) // 2)
+    assert candidate < ceiling
     digests = [_tool_table_digest(specs, store.threads.load(thread.thread_id).loaded_tool_names)]
     for generation in (1, 2):
-        for index in range(4):
-            store.messages.append({"thread_id": thread.thread_id, "role": "user" if index % 2 == 0 else "assistant",
-                                   "content": f"gen {generation} turn {index} " + "w " * 200,
-                                   "message_id": f"g{generation}-m{index}"})
-        current = store.threads.load(thread.thread_id)
-        result = prepare_conversation_context(agent, store, current, options=ConversationCompactOptions(
-            force=True, request_projector=projector,
-            provider_surface=ConversationCompactProviderSurface("稳定前缀", None, "摘要系统")))
+        result = _transcript_generation(agent, store, thread, generation, candidate, ceiling)
         assert result.compacted and result.thread.compact_generation == generation
         assert result.thread.loaded_tool_names == names
         digests.append(_tool_table_digest(specs, result.thread.loaded_tool_names))
     assert len(set(digests)) == 1
+
+
+# 函数用途: 缓存钉住期真正待并入的发现在 Compact 这一受控边界并入，只用剩余容量（32 项上限），已暴露表内容与顺序不变；
+#   未并入的仍待并入，下一代没有新发现时工具表不再变化。
+def test_pending_discovery_merges_at_boundary_within_cap_and_exposed_table_stays(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.tool_discovery import (
+        PENDING_DISCOVERED_TOOLS_KEY,
+        record_session_discovered_tools,
+    )
+
+    monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response",
+                        lambda _request: ModelResponse(text=_SUMMARY, backend="fake"))
+    exposed = tuple(f"sample_read_{index:02d}" for index in range(30))
+    discovered = ("late_a", "late_b", "late_c")
+    agent, store, thread, _snapshot, specs = _agent_and_thread(tmp_path, exposed,
+                                                               dict.fromkeys((*exposed, *discovered), 300))
+    params = SimpleNamespace(task_attributes={"conversation_thread_id": thread.thread_id})
+    assert record_session_discovered_tools(agent, discovered, params=params, native=False)
+    pinned = store.threads.load(thread.thread_id)
+    assert pinned.loaded_tool_names == exposed
+    assert pinned.metadata[PENDING_DISCOVERED_TOOLS_KEY] == list(discovered)
+    policy = runtime_compact_policy(agent, thread=thread)
+    from agent_py_agent.agent.conversation.compact import _compact_request_input_ceiling
+
+    ceiling = _compact_request_input_ceiling(agent, policy)
+    first = _transcript_generation(agent, store, thread, 1, policy.recovery_target_tokens - 1_000, ceiling)
+    assert first.thread.loaded_tool_names[:30] == exposed
+    assert len(first.thread.loaded_tool_names) == 32
+    merged = first.thread.loaded_tool_names[30:]
+    assert set(merged) < set(discovered)
+    assert first.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == [name for name in discovered if name not in merged]
+    second = _transcript_generation(agent, store, thread, 2, policy.recovery_target_tokens - 1_000, ceiling)
+    assert second.thread.loaded_tool_names == first.thread.loaded_tool_names
+    assert _tool_table_digest(specs, second.thread.loaded_tool_names) == _tool_table_digest(
+        specs, first.thread.loaded_tool_names)
+
+
+# 函数用途: 显式撤权仍移除工具：Compact 保留已暴露表后，授权快照撤掉其中一项，下一请求不再渲染它，其余顺序不变。
+def test_explicit_permission_revocation_still_removes_tool_after_compact(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_compact_tool_adoption_b1 import (
+        _native_turn,
+        _rendered_discovered,
+        _run_native_plan,
+    )
+
+    agent, params = _native_turn(tmp_path, monkeypatch)
+    table = ("workflows", "package_build")
+    dropped, _published, _estimator = _run_native_plan(monkeypatch, agent, params, baseline=table, committed=table)
+    assert dropped == 1 and _rendered_discovered(agent, params) == table
+    revoked = replace(params, allowed_tools=set(params.tool_runtime_snapshot.available_tool_names) - {"workflows"})
+    assert _rendered_discovered(agent, revoked) == ("package_build",)
