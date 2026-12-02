@@ -31,6 +31,8 @@ _WAIT = 0.8
 
 @pytest.fixture(autouse=True)
 def _drain_parked():
+    # Q-26：同进程先跑的测试留下的闲置连接会占满进程缓存额度，导致本文件停放被拒；用例前按闲置期限回收一遍。
+    sqlite_pool.retire_idle_connections(now=sqlite_pool._now() + sqlite_pool.SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
     yield
     parked = getattr(recovery_guard, "_PARKED", {})
     for path in {key[0] for key in tuple(parked)}:

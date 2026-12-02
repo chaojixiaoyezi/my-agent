@@ -112,3 +112,26 @@ def settle_files(paths):
     stable = time.time_ns() - int((CACHE_TRUST_AGE_SECONDS + 1) * 1_000_000_000)
     for path in paths:
         os.utime(path, ns=(path.stat().st_atime_ns, stable))
+
+
+def _normalize_legacy_raise_site(errors, prefix):
+    normalized = []
+    for err in errors:
+        if isinstance(err, dict) and isinstance(err.get("corruption"), dict):
+            corruption = dict(err["corruption"])
+            site = str(corruption.get("raise_site") or "")
+            if site.startswith(prefix):
+                corruption["raise_site"] = "<raise_site>"
+            err = {**err, "corruption": corruption}
+        normalized.append(err)
+    return normalized
+
+
+# 函数用途: 对照冻结旧基线时只归一化 DataCorruptionError 的 raise_site 来源前缀，其余错误与损坏字段仍严格逐项核对。
+def assert_matches_legacy(actual, legacy):
+    actual_items, actual_errors = actual
+    legacy_items, legacy_errors = legacy
+    assert (actual_items, _normalize_legacy_raise_site(actual_errors, "agent.")) == (
+        legacy_items,
+        _normalize_legacy_raise_site(legacy_errors, "tests.support.curator_scan_legacy."),
+    )

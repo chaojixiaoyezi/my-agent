@@ -20,6 +20,7 @@ from agent_py_agent.agent.memory_store.curator_inputs import (
     _collect_messages,
 )
 from agent_py_agent.tests.support.curator_scan_cases import (
+    assert_matches_legacy,
     encode_row,
     make_audit,
     make_messages,
@@ -94,7 +95,10 @@ def test_message_duplicate_id_keeps_original_first_match(tmp_path):
     with path.open("ab") as handle:
         handle.write(encode_row(duplicate.to_dict()))
     store.messages.after_report(tid, after_message_id=rows[2].message_id)
-    assert store.messages.after_report(tid, after_message_id=rows[0].message_id) == LegacyMessageReader(store).after_report(tid, after_message_id=rows[0].message_id)
+    assert_matches_legacy(
+        store.messages.after_report(tid, after_message_id=rows[0].message_id),
+        LegacyMessageReader(store).after_report(tid, after_message_id=rows[0].message_id),
+    )
 
 
 def test_message_blank_prefix_cannot_be_promoted_to_safe_cursor(tmp_path):
@@ -102,7 +106,10 @@ def test_message_blank_prefix_cannot_be_promoted_to_safe_cursor(tmp_path):
     path = store.storage.message_path(tid)
     path.write_bytes(b"\n" + path.read_bytes())
     store.messages.after_report(tid)
-    assert store.messages.after_report(tid, after_message_id=rows[-1].message_id) == LegacyMessageReader(store).after_report(tid, after_message_id=rows[-1].message_id)
+    assert_matches_legacy(
+        store.messages.after_report(tid, after_message_id=rows[-1].message_id),
+        LegacyMessageReader(store).after_report(tid, after_message_id=rows[-1].message_id),
+    )
 
 
 @pytest.mark.parametrize("case", ["unchanged", "append", "replace", "truncate", "same_size", "missing", "bad_before", "bad_after", "display", "blank", "unicode"])
@@ -128,7 +135,7 @@ def test_messages_equal_frozen_baseline_after_file_changes(tmp_path, case, at_en
     elif case != "unchanged":
         path.write_bytes(raw)
     old = LegacyMessageReader(store).after_report(tid, after_message_id=cursor, limit=limit)
-    assert store.messages.after_report(tid, after_message_id=cursor, limit=limit) == old
+    assert_matches_legacy(store.messages.after_report(tid, after_message_id=cursor, limit=limit), old)
 
 
 @pytest.mark.parametrize("case", ["unchanged", "append", "replace", "truncate", "same_size", "missing", "bad_before", "bad_after", "no_id", "unicode", "blank"])

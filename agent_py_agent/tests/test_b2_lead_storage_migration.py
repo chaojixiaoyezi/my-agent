@@ -745,13 +745,15 @@ def test_runtime_wal_coming_and_going_between_bursts_is_not_a_replaced_source(tm
     settled = sm.read_manifest(owner_root)
     assert settled["domains"]["runtime"]["state"] == "verified"
     segments, next_id, inodes, removed = segment_files(), 41, set(), 0
-    for _ in range(10):  # ten bursts of three settled operations through a writer opened for the burst
+    for burst in range(10):  # ten bursts of three settled operations through a writer opened for the burst
         writer = sqlite3.connect(database)
         next_id = _add_operations(writer, next_id, 3, created=_RUNTIME_NOW, output_bytes=600)
         inodes.add(os.stat(wal).st_ino)
         wake()  # the wake after the burst still sees the writer's WAL
         writer.close()
         removed += not wal.exists()  # the last connection closed: SQLite removed the WAL
+        # ext4 immediately reuses the just-unlinked WAL inode; pin it with a sibling file so the next WAL gets a new inode
+        (owner_root / f".wal-inode-pin-{burst}").write_bytes(b"")
         wake()  # the next wake sees no WAL
     assert len(inodes) > 1 and removed == 10  # the WAL really came and went, with new inodes
     assert segment_files() == segments

@@ -211,7 +211,7 @@ def test_projection_preserves_source_bytes_and_descriptors(tmp_path):
     monitors.save_monitor_binding(home, "binding", name="只读绑定")
     # 先准备真实只读 SQLite 的 WAL/SHM 设施，再比较包括辅助文件在内的完整树。
     # 持有读连接固定设施寿命，不给投影增加任何生产写入路径。
-    index = home / "data/scheduler/history.index.sqlite3"
+    index = home / "data/scheduler/history.index.v2.sqlite3"
     assert len(_await_monitor_badges(home)) == 2
     fd_before = _fd_count()
     with closing(sqlite3.connect(index.as_uri() + "?mode=ro", uri=True)) as connection:

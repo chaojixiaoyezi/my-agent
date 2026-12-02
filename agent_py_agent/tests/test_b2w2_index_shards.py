@@ -3,6 +3,8 @@
 from __future__ import annotations
 
 import json
+import os
+from contextlib import nullcontext
 
 from agent_py_agent.agent.local_storage import owner_read_index as ori
 from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
@@ -129,7 +131,9 @@ def test_rotated_volume_resets_oversized_shard(tmp_path, monkeypatch):
     path = tmp_path.joinpath(*TELEMETRY)
     path.rename(path.with_name('tool_calls.0000000000000000001.jsonl'))
     path.write_bytes(_telemetry_line(0))
-    view = index.advance('telemetry', TELEMETRY)
+    # POSIX 下在重置窗口保有一个只读 FD，防止 ext4 在 unlink 后立刻把同一 inode 分给新建分片。
+    with (shard.open('rb') if os.name != 'nt' else nullcontext()):
+        view = index.advance('telemetry', TELEMETRY)
     assert (view['status'], view['through']) == ('complete', path.stat().st_size)
     after = shard.stat()
     assert after.st_ino != before.st_ino and after.st_size <= floor

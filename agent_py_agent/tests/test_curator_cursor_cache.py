@@ -26,6 +26,7 @@ from agent_py_agent.agent.memory_store.curator_inputs import (
 )
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.support.curator_scan_cases import (
+    assert_matches_legacy,
     encode_row,
     make_audit,
     make_messages,
@@ -46,7 +47,8 @@ def test_changed_anchor_id_falls_back_and_preserves_missing_error(tmp_path):
     raw = path.read_bytes().replace(cursor.encode(), b"msg-xxxxx")
     path.write_bytes(raw + encode_row(replace(rows[-1], message_id="new").to_dict()))
     expected = LegacyMessageReader(store).after_report(tid, after_message_id=cursor)
-    assert expected[1] and store.messages.after_report(tid, after_message_id=cursor) == expected
+    assert expected[1]
+    assert_matches_legacy(store.messages.after_report(tid, after_message_id=cursor), expected)
     with pytest.raises(DataCorruptionError):
         store.messages.byte_offset_after(tid, cursor)
 
@@ -62,7 +64,8 @@ def test_replaced_growing_inode_keeps_old_prefix_corruption_visible(tmp_path):
     replacement.write_bytes(raw + encode_row(replace(rows[-1], message_id="new").to_dict()))
     os.replace(replacement, path)
     expected = LegacyMessageReader(store).after_report(tid, after_message_id=cursor)
-    assert expected[1] and store.messages.after_report(tid, after_message_id=cursor) == expected
+    assert expected[1]
+    assert_matches_legacy(store.messages.after_report(tid, after_message_id=cursor), expected)
 
 
 def test_same_size_replaced_end_cannot_skip_identity_check(tmp_path):
@@ -75,7 +78,8 @@ def test_same_size_replaced_end_cannot_skip_identity_check(tmp_path):
     replacement.write_bytes(raw)
     os.replace(replacement, path)
     expected = LegacyMessageReader(store).after_report(tid, after_message_id=cursor)
-    assert expected[1] and store.messages.after_report(tid, after_message_id=cursor) == expected
+    assert expected[1]
+    assert_matches_legacy(store.messages.after_report(tid, after_message_id=cursor), expected)
 
 
 def test_missing_audit_cursor_returns_original_corruption_not_replay(tmp_path):
@@ -264,7 +268,7 @@ def test_recent_message_hint_cannot_hide_original_corruption(tmp_path, monkeypat
     hold_fresh_clock(monkeypatch, path)
     expected = LegacyMessageReader(store).after_report(tid, after_message_id=target, limit=1)
     assert expected[1]
-    assert store.messages.after_report(tid, after_message_id=target, limit=1) == expected
+    assert_matches_legacy(store.messages.after_report(tid, after_message_id=target, limit=1), expected)
 
 
 @pytest.mark.parametrize("change", ["missing_anchor", "bad_prefix"])
@@ -395,7 +399,7 @@ def test_slice3_initial_corruption_never_becomes_cached_empty(initial_cursor_cas
     assert expected[1]
     counts = observe_reads(monkeypatch, [case.path])
     for _ in range(2):
-        assert case.store.messages.after_report(case.tid, after_message_id='') == expected
+        assert_matches_legacy(case.store.messages.after_report(case.tid, after_message_id=''), expected)
     assert counts.opens == [str(case.path)] * 2
     assert case.cache.get(cursor_key(case.path, '')) is None
 
@@ -436,7 +440,7 @@ def test_slice3_initial_empty_rechecks_changed_stamp(initial_cursor_case, monkey
     assert file_stamp(case.path.stat()) != cached.stamp
     expected = LegacyMessageReader(case.store).after_report(case.tid)
     counts = observe_reads(monkeypatch, [case.path])
-    assert case.store.messages.after_report(case.tid) == expected
+    assert_matches_legacy(case.store.messages.after_report(case.tid), expected)
     assert counts.opens == [str(case.path)]
 
 
