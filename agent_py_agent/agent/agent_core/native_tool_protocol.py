@@ -6,9 +6,9 @@ from __future__ import annotations
 
 """Run-fixed tool protocol capability, selection and provider schema surface."""
 
-from copy import deepcopy
 from typing import Any
 
+from ..tooling.input_schema import clone_json_value
 from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice, ToolProtocolSnapshot
 
 _NATIVE_PROTOCOL = "native"
@@ -104,6 +104,22 @@ def model_turn_tool_choice(params: object, tools: list[dict] | None) -> ToolChoi
     return candidate if isinstance(candidate, ToolChoice) else ToolChoice.auto("ordinary_tool_turn")
 
 
+def _effective_catalog_mode(agent: object, registry: object, params: object = None) -> str:
+    """Resolve current tool_catalog_mode from live/agent config with registry fallback."""
+
+    for source in (
+        getattr(params, "live_config", None),
+        getattr(agent, "config", None),
+    ):
+        raw = getattr(source, "tool_catalog_mode", None) if source is not None else None
+        if isinstance(raw, str) and raw.strip():
+            return raw.strip().lower()
+    raw_reg = getattr(registry, "catalog_mode", None)
+    if isinstance(raw_reg, str) and raw_reg.strip():
+        return raw_reg.strip().lower()
+    return "full"
+
+
 # LLM: 原生工具只投影同一快照；发现名读取循环有序状态而非set排序，通用授权文字不重复追加，权限仍逐轮过滤。
 # 函数用途: 给模型生成本轮可用的原生工具和精确参数，避免每个工具再复制整段系统规则。
 def resolve_native_tools(agent: object, params: object) -> list[dict[str, Any]] | None:
@@ -111,7 +127,10 @@ def resolve_native_tools(agent: object, params: object) -> list[dict[str, Any]] 
 
     if not native_tool_use_active(params):
         return None
-    from ..backends.tool_schema import tool_model_specs_to_anthropic_tools
+    from ..backends.tool_schema import (
+        backend_supports_schema_presentation,
+        tool_model_specs_to_anthropic_tools,
+    )
     from ..conversation.tool_discovery import seed_loop_discovery_order
     from ..tooling.tool_search_state import ordered_loop_loaded_tool_names
 
@@ -126,16 +145,39 @@ def resolve_native_tools(agent: object, params: object) -> list[dict[str, Any]] 
                            if hasattr(params, "loaded_tool_names") else None),
         runtime_snapshot=snapshot,
     )
+    catalog_mode = _effective_catalog_mode(agent, registry, params)
+    presentation_supported = backend_supports_schema_presentation(
+        getattr(agent, "backend", None),
+        protocol_snapshot=getattr(params, "tool_protocol_snapshot", None),
+    )
     memo = getattr(params, "_native_tools_memo", None)
     cached = memo.get("entry") if isinstance(memo, dict) else None
-    # 同一请求每轮要算 6 次（S3）：可见 spec 是同一批对象时复用上次转换，返回深拷贝，调用方改动不回写缓存。
-    #   spec 冻结、schema 首次转换时已核 hash；快照重建或能力刷新换出新 spec 对象时自然重算并重核。
-    if (isinstance(cached, tuple) and len(cached[0]) == len(specs)
-            and all(left is right for left, right in zip(cached[0], specs, strict=True))):
-        return deepcopy(cached[1]) or None
-    tools = tool_model_specs_to_anthropic_tools(specs)
+    # 同一请求每轮要算 6 次（S3）：可见 spec、目录模式与方言能力未变时复用上次转换，返回深拷贝，调用方改动不回写缓存。
+    #   spec 冻结、schema 首次转换时已核 hash；快照重建、模式切换或能力刷新换出新 spec 对象时自然重算并重核。
+    if (
+        isinstance(cached, tuple)
+        and len(cached) == 4
+        and cached[1] == catalog_mode
+        and cached[2] == presentation_supported
+        and len(cached[0]) == len(specs)
+        and all(left is right for left, right in zip(cached[0], specs, strict=True))
+    ):
+        return clone_json_value(cached[3]) or None
+    if catalog_mode == "compact" and presentation_supported:
+        tools = tool_model_specs_to_anthropic_tools(
+            specs,
+            catalog_mode=catalog_mode,
+            presentation_supported=True,
+        )
+    else:
+        tools = tool_model_specs_to_anthropic_tools(specs)
     if isinstance(memo, dict):
-        memo["entry"] = (tuple(specs), deepcopy(tools))
+        memo["entry"] = (
+            tuple(specs),
+            catalog_mode,
+            presentation_supported,
+            clone_json_value(tools),
+        )
     return tools or None
 
 
