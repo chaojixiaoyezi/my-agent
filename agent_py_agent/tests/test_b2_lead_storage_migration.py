@@ -666,3 +666,39 @@ def test_gateway_runner_survives_a_discovery_error_and_keeps_stepping(tmp_path, 
     assert printed == ["gateway_storage_migration.tick"]
     errors = gateway_loops.loop_health.snapshot()["loop_error_counts"].get("storage-migration", 0)
     assert errors == errors_before + 1
+
+
+# LLM: B2-MIGRATION-03 追补：运行域高水位之下有一条一直未定的操作时，域入口如实报 complete=False、状态停在 copying；
+#   “已追平”须按覆盖（续点到快照末尾）判断，否则每次唤醒都为几行新结算的操作封一个新段并整份重写清单。
+#   追平后只在尾部够一片字节预算或跨月时才封存，未定行在每次尾部封存时复查。
+# 函数用途: 验证带未定行的运行域追平后，少量新行不再逐次封段与重写清单，跨月才封一次尾部。
+def test_runtime_domain_with_a_pending_row_batches_its_tail_like_a_verified_domain(tmp_path):
+    from pathlib import Path
+
+    home, conn = _runtime_owner(tmp_path, stuck=3)
+    owner_root = Path(home.owner_home_dir)
+    archive = owner_root / "data" / "runtime" / "archive"
+
+    def segment_files():
+        return sum(1 for _ in archive.rglob("*.jsonl")) if archive.exists() else 0
+
+    for _ in range(2 * len(sm.DOMAIN_ORDER)):  # the backlog: one runtime slice holds all 40 rows
+        _run(owner_root, now=_RUNTIME_NOW)
+    settled = sm.read_manifest(owner_root)
+    runtime = settled["domains"]["runtime"]
+    assert runtime["state"] == "copying" and runtime["source_highwater"] == runtime["snapshot_end"]
+    assert runtime["domain_state"]["pending_rowids"]  # the UNKNOWN operation stays hot and pending
+    segments, next_id = segment_files(), 41
+    for _ in range(10):  # ten wakes, three newly settled operations each
+        next_id = _add_operations(conn, next_id, 3, created=_RUNTIME_NOW, output_bytes=600)
+        for _ in range(len(sm.DOMAIN_ORDER)):
+            _run(owner_root, now=_RUNTIME_NOW)
+    assert segment_files() == segments
+    assert sm.read_manifest(owner_root)["revision"] == settled["revision"]
+    for _ in range(len(sm.DOMAIN_ORDER)):  # a new month seals the small tail once and re-checks the pending row
+        _run(owner_root, now=_RUNTIME_NOW + 40 * _DAY)
+    sealed = sm.read_manifest(owner_root)["domains"]["runtime"]
+    assert segment_files() == segments + 1
+    assert sealed["source_highwater"] == sealed["snapshot_end"] and sealed["domain_state"]["pending_rowids"]
+    assert {f"op-{index:04d}" for index in range(41, next_id)} <= _sealed_operation_ids(owner_root, sealed)
+    conn.close()

@@ -60,7 +60,7 @@ _PAUSED: dict[str, bool] = {}
 _QUIET: dict[str, dict] = {}
 # 最近读写过的一份清单（单项缓存，按文件身份校验）；安静片不重复解析整份清单。
 _MANIFEST_CACHE: dict[str, tuple] = {}
-# 本进程内各 owner/域最近一次追平（verified）时的源签名与 UTC 月份；追平后的域只在尾部够一片字节预算、
+# 本进程内各 owner/域最近一次追平（续点到达快照末尾）时的源签名与 UTC 月份；追平后的域只在尾部够一片字节预算、
 #   跨月或源被替换/截短时才再推进，免得每次唤醒都为几行新数据封一个小段并重写清单。
 _CAUGHT_UP: dict[tuple[str, str], tuple] = {}
 _STATE_LOCK = threading.Lock()
@@ -425,7 +425,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     signature = _source_signature(owner_root, domain)
     previous = dict(manifest["domains"].get(domain) or {})
     preimage_pending = domain == "scheduler" and not manifest.get("store_snapshot")
-    if (previous.get("state") == "verified" and previous.get("last_error") is None and not preimage_pending
+    if (_covered(previous) and previous.get("last_error") is None and not preimage_pending
             and not _catch_up_due(key, domain, signature, current, max_bytes)):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不写清单，也无需让步。
         _note_quiet(key, manifest, _after(domain), {})
@@ -502,7 +502,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         _STARTED.add((key, domain))
         _PAUSED[key] = stepped_yield
         _SOURCE_SIGNATURES[(key, domain)] = settled_signature
-        if error is None and merged["state"] == "verified":
+        if error is None and _covered(merged):
             _CAUGHT_UP[(key, domain)] = (settled_signature, _utc_month(current))
         else:
             _CAUGHT_UP.pop((key, domain), None)
@@ -611,6 +611,15 @@ def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold
             return True
         growth += max(0, after[2] - before[2])
     return growth >= threshold_bytes
+
+
+# LLM: “已追平”按覆盖判断，不看状态词：续点到达快照末尾即追平。运行域高水位之下有未定行时，域入口如实报 complete=False、
+#   状态停在 copying，但这些行仍在热源里且被删除合同排除（待补表），留到下一次尾部封存时复查即可；若按状态词判断，
+#   这样的域每次唤醒都会为几行新数据封一个新段并整份重写清单。
+# 函数用途: 判断域记录的续点是否已覆盖到快照末尾。
+def _covered(entry: dict) -> bool:
+    highwater, end = entry.get("source_highwater"), entry.get("snapshot_end")
+    return type(highwater) is int and type(end) is int and highwater >= end
 
 
 # 函数用途: 返回时间戳所在的 UTC 年月（追平后跨月即封一次尾部）。
