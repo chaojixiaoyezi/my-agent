@@ -336,13 +336,16 @@ def prune_llm_call_records_step(conn, *, owner_id, cutoff, max_rows, held_task_i
 #   TaskRun 没有未投递的 outbox；任务不在按任务的 legal hold 内。表尾行（最大 rowid）永远保留，防止 rowid 复用。
 #   run 或任务身份链缺失、任务元数据读不出判为未知。各项按批 IN 查询、走既有索引（EXPLAIN QUERY PLAN 由测试锁定）。
 # 函数用途: 对一批 tool_operations 行给出三态判定与原因，不写库。
-def _retire_verdicts(conn, rows, *, cutoff, held) -> dict[str, tuple[str, str]]:
+def _retire_verdicts(conn, rows, *, cutoff, held, archived_through=None) -> dict[str, tuple[str, str]]:
     verdicts, candidates = {}, []
     tail = conn.execute("SELECT max(rowid) FROM tool_operations").fetchone()[0]
     for row in rows:
         rowid, operation_id, status, settled_at = row[:4]
         if status not in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED) or not 0 < settled_at < cutoff:
             verdicts[operation_id] = ("keep", "not_due")
+        elif archived_through is not None and rowid > archived_through:
+            # B2 rtdb（A02）：无损迁移开启时，只删已校验封存（续点之下）的行。
+            verdicts[operation_id] = ("keep", "not_archived")
         elif rowid == tail:
             verdicts[operation_id] = ("keep", "table_tail")
         else:
@@ -464,7 +467,8 @@ def _advance_retire_cycle(conn, *, keys, mode, retired, verdicts, complete, now)
 #   （operation_id、请求指纹、终态、代数）、把该 attempt 的代数高水位抬到不低于被删行，再按原 status 与
 #   settled_at 做 CAS 删除。墓碑表或高水位表不在（维护入口只开既有库，不补表）时整步跳过。
 # 函数用途: 推进一片 tool_operations 删除合同，返回通道回执片段。
-def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None) -> dict:
+def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_ids=(), now=None,
+                                         archived_through=None) -> dict:
     if type(max_rows) is not int or max_rows <= 0:
         raise ValueError("历史保留批次条数必须是正整数")
     now = time.time() if now is None else now
@@ -491,7 +495,7 @@ def retire_terminal_tool_operations_step(conn, *, cutoff, max_rows, held_task_id
             complete = len(rows) < max_rows or conn.execute(
                 "SELECT 1 FROM tool_operations WHERE rowid>? LIMIT 1", (rows[-1][0],)).fetchone() is None
             items, cursor = len(rows), 0 if complete else rows[-1][0]
-        verdicts = _retire_verdicts(conn, rows, cutoff=cutoff, held=held_task_ids)
+        verdicts = _retire_verdicts(conn, rows, cutoff=cutoff, held=held_task_ids, archived_through=archived_through)
         deletable = [row for row in rows if verdicts[row[1]][0] == "deletable"]
         fingerprints = _retire_fingerprints(conn, [row[1] for row in deletable])
         for row in deletable:
@@ -697,6 +701,7 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
         STORAGE_LANE_SLICE_MS,
     )
     from .repository import RuntimeRepository
+    from .runtime_archive import runtime_archive_verified_highwater
     from .schema import runtime_db_path
     from .task_tree_retention import (
         expire_tool_operation_tombstones_step,
@@ -730,9 +735,17 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
                  + 2 * policy.maintenance_interval_seconds / 86400) if policy.completed_task_days > 0 else 0
     # S2-6：终态工具操作的删除合同排在事件之后（事件 → 工具操作），窗口复用 audit_days；S2-6b 的任务树随后
     #   （要求树下的事件与工具操作已删完），墓碑过期最后。
-    steps = [("tool_operations", policy.tool_output_days_after_terminal, slim_terminal_tool_outcomes_step),
+    # B2 rtdb（A02）：owner 开启无损迁移（主控清单存在）时，原地瘦身会让同一操作的冷热两份内容不一致，整步停用；到期行改为
+    #   在已校验封存之后由删除合同移出热库（续点之下才可删），窗口取瘦身与审计窗口中较早的一个。未开启时保留原行为。
+    archived = runtime_archive_verified_highwater(Path(request.home.owner_home_dir))
+    retire_days = policy.audit_days
+    if archived is not None:
+        windows = [days for days in (policy.tool_output_days_after_terminal, policy.audit_days) if days > 0]
+        retire_days = min(windows) if windows else 0
+    steps = [("tool_operations", policy.tool_output_days_after_terminal if archived is None else 0,
+              slim_terminal_tool_outcomes_step),
              ("runtime_events", policy.audit_days, prune_terminal_runtime_events_step),
-             ("tool_operations_retire", policy.audit_days, retire_terminal_tool_operations_step),
+             ("tool_operations_retire", retire_days, retire_terminal_tool_operations_step),
              ("llm_call_records", policy.audit_days, prune_llm_call_records_step),
              ("task_trees_retire", tree_days, retire_terminal_task_trees_step),
              ("tool_operation_tombstones", tree_days, expire_tool_operation_tombstones_step)]
@@ -782,6 +795,8 @@ def maintain_runtime_history_lane(request, *, report_pacing: bool = False) -> di
                     kwargs["owner_id"] = request.home.owner_id
                 elif table in ("tool_operations_retire", "tool_operation_tombstones"):
                     kwargs["now"] = request.now
+                    if table == "tool_operations_retire" and archived is not None:
+                        kwargs["archived_through"] = archived
                 elif table in ("task_trees_retire", "tool_result_blobs"):
                     kwargs.update(now=request.now, owner_home=Path(request.home.owner_home_dir))
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)

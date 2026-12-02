@@ -10,7 +10,11 @@ from agent_py_agent.agent.runtime_db import history_retention as retention
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import SALVAGE_REQUEST_SUFFIX
 from agent_py_agent.agent.user_space.home_layout import home_paths
-from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest, validate_lane_receipt
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    validate_lane_receipt,
+)
 
 
 def _home(tmp_path):

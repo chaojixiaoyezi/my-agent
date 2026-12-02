@@ -1,0 +1,228 @@
+# LLM: B2 rtdb（Astra-2 A02）：tool_operations 的无损冷档是清单域 runtime 的一步。只读打开 runtime.db，沿 rowid 把
+#   已不再变化的行（终态、已结算、非待人工核对）原样（13 列，outcome_json 一字不改）连同外置正文写进按月封存的 JSONL
+#   段；清单由主控单写，这里只返回新段与续点。续点之下全部已封存：遇到仍可能变化的行就停在它之前，等它结算后再续。
+#   源换了物理代（文件身份变了）就从 0 重开；表尾的追加在上一快照封存完后由下一片延长快照末端补上。
+# 模块用途: 在预算内推进 runtime.db tool_operations 的无损冷档，并给出清单发布后的已封存续点与有界页回收事实。
+
+from __future__ import annotations
+
+import hashlib
+import json
+import math
+import time
+from collections.abc import Callable
+from datetime import UTC, datetime
+from pathlib import Path
+
+from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
+from .operations import OP_CANCELLED, OP_FAILED, OP_SUCCEEDED
+from .schema import runtime_db_identity, runtime_db_path
+
+# 清单（主控单写）与冷档段目录，均相对 owner 根；段目录下一级是 YYYY-MM。
+_MANIFEST_PARTS = ("data", "storage-migration", "manifest.json")
+_ARCHIVE_PARTS = ("data", "runtime", "archive")
+_BLOB_PARTS = ("data", "tool_operation_results")
+# 主控清单的结构版本（与 storage_migration.MANIFEST_SCHEMA 一致）；版本不符一律按“无已校验覆盖”处理。
+_MANIFEST_SCHEMA = "storage_migration.v1"
+_COLUMNS = ("operation_id", "agent_run_id", "attempt_id", "attempt_generation", "tool_operation_generation",
+            "operation_type", "canonical_scope", "status", "handler_started_at", "settled_at", "outcome_json",
+            "created_at", "updated_at")
+
+
+# 函数用途: 返回 runtime.db 当前物理代的身份串；库不存在时是固定的“缺席”代。
+def runtime_archive_generation(owner_root: Path) -> str:
+    identity = runtime_db_identity(runtime_db_path(owner_root))
+    return "runtime.db:absent" if identity is None else f"runtime.db:{identity[0]}:{identity[1]}"
+
+
+# LLM: 与 history_retention 的 _PENDING_VERIFICATION_SQL 同一口径；只有不会再被改写的行才进冷档，否则冷热两份会不一致。
+# 函数用途: 判断一行是否已终态结算且不再变化。
+def _immutable(status, settled_at, outcome) -> bool:
+    if status not in (OP_SUCCEEDED, OP_FAILED, OP_CANCELLED) or not (isinstance(settled_at, (int, float))
+                                                                      and settled_at > 0):
+        return False
+    if status != OP_FAILED:
+        return True
+    try:
+        result = json.loads(outcome).get("result")
+    except (TypeError, ValueError, AttributeError, RecursionError):
+        return True
+    return not (isinstance(result, dict) and result.get("effect_outcome") == "unknown")
+
+
+# 函数用途: 按插入时间取 UTC 年月作封存段的期间目录；时间不可用时归到 1970-01。
+def _period(created_at) -> str:
+    try:
+        stamp = float(created_at)
+        if math.isfinite(stamp) and stamp >= 0:
+            return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m")
+    except (TypeError, ValueError, OverflowError, OSError):
+        pass
+    return "1970-01"
+
+
+# 函数用途: 读取并校验一份外置正文；缺失或摘要不符时如实标注，不伪造内容。
+def _blob_record(owner_root: Path, ref: str) -> dict:
+    digest = ref[7:] if ref.startswith("sha256:") else ""
+    try:
+        data = read_bytes_beneath(owner_root, (*_BLOB_PARTS, digest[:2], digest + ".json")) if len(digest) == 64 else None
+    except OSError:
+        data = None
+    if data is None or hashlib.sha256(data).hexdigest() != digest:
+        return {"ref": ref, "missing": True}
+    return {"ref": ref, "text": data.decode("utf-8")}
+
+
+# 函数用途: 把一组行写成一个封存段（同目录临时文件 → fsync → 改名 → fsync 目录），返回段描述。
+def _seal_segment(owner_root: Path, generation: str, period: str, lines: list[tuple[int, bytes]]) -> dict:
+    first, end = lines[0][0], lines[-1][0]
+    tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
+    name = f"tool_operations-{tag}-{first}-{end}.jsonl"
+    data = b"".join(line for _, line in lines)
+    write_bytes_atomic_beneath(owner_root, (*_ARCHIVE_PARTS, period, name), data)
+    return {"relative_path": "/".join((*_ARCHIVE_PARTS, period, name)), "sha256": hashlib.sha256(data).hexdigest(),
+            "bytes": len(data), "rows": len(lines), "period": period, "first_offset": first, "end_offset": end}
+
+
+# LLM: 读事务只拿快照、不占写锁；每批之间看 should_yield 与 deadline，条数与字节两项预算封顶。外置正文随行写入同一行的
+#   result_blob 字段（payload 仍是原样 13 列），以便热行删除、blob 回收之后冷档仍自足。
+# 函数用途: 在预算内推进本域旧数据的无损封存一片（可续跑、可让步）。
+def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
+                                  deadline: float, should_yield: Callable[[], bool]) -> dict:
+    from .repository import RuntimeRepository
+
+    owner_root = Path(owner_root)
+    generation = runtime_archive_generation(owner_root)
+    same = bool(generation) and state.get("source_generation") == generation
+    highwater = int(state.get("source_highwater") or 0) if same else 0
+    snapshot_end = int(state.get("snapshot_end") or 0) if same else 0
+    receipt = {"source_generation": generation, "snapshot_end": snapshot_end, "source_highwater": highwater,
+               "new_segments": [], "rows": 0, "bytes": 0, "yielded": False, "complete": True, "error": None}
+    if not runtime_db_path(owner_root).is_file():
+        return receipt
+    repo = RuntimeRepository(runtime_db_path(owner_root), read_only=True)
+    groups: dict[str, list[tuple[int, bytes]]] = {}
+    with repo._runtime_connection() as conn:
+        blobs_present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                     "AND name='tool_operation_result_blobs'").fetchone() is not None
+        if highwater >= snapshot_end:
+            # 上一快照已封存完：把快照末端延长到当前表尾，补上其后的追加。
+            snapshot_end = max(highwater, int(conn.execute("SELECT coalesce(max(rowid),0) FROM tool_operations"
+                                                           ).fetchone()[0]))
+        blob_join = ("LEFT JOIN tool_operation_result_blobs b ON b.operation_id=t.operation_id" if blobs_present
+                     else "LEFT JOIN (SELECT NULL AS operation_id, NULL AS blob_ref) b ON 0")
+        query = (f"SELECT t.rowid,{','.join('t.' + column for column in _COLUMNS)},b.blob_ref FROM tool_operations t "
+                 f"{blob_join} WHERE t.rowid>? AND t.rowid<=? ORDER BY t.rowid LIMIT ?")
+        batch = max(1, min(max_rows, 128))
+        while highwater < snapshot_end and receipt["rows"] < max_rows and receipt["bytes"] < max_bytes:
+            if should_yield():
+                receipt["yielded"] = True
+                break
+            if time.monotonic() >= deadline:
+                break
+            rows = conn.execute(query, (highwater, snapshot_end, min(batch, max_rows - receipt["rows"]))).fetchall()
+            if not rows:
+                highwater = snapshot_end
+                break
+            blocked = False
+            for row in rows:
+                rowid, values, ref = row[0], row[1:1 + len(_COLUMNS)], row[-1]
+                payload = dict(zip(_COLUMNS, values, strict=True))
+                if not _immutable(payload["status"], payload["settled_at"], payload["outcome_json"]):
+                    blocked = True
+                    break
+                line = {"payload": payload, "source_offset": rowid}
+                if ref:
+                    line["result_blob"] = _blob_record(owner_root, ref)
+                encoded = (json.dumps(line, ensure_ascii=False, separators=(",", ":")) + "\n").encode("utf-8")
+                groups.setdefault(_period(payload["created_at"]), []).append((rowid, encoded))
+                highwater = rowid
+                receipt["rows"] += 1
+                receipt["bytes"] += len(encoded)
+                if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
+                    break
+            if blocked:
+                break
+    for period in sorted(groups):
+        receipt["new_segments"].append(_seal_segment(owner_root, generation, period, groups[period]))
+    receipt.update(snapshot_end=snapshot_end, source_highwater=highwater, complete=highwater >= snapshot_end)
+    # 热行删除只走 runtime_history 通道的删除合同（墓碑、代数高水位、活动 run 与 legal hold 校验），且只删清单已发布续点
+    #   之下的行；这里只做有界页回收，把删除腾出的空闲页还给文件系统。
+    if not receipt["yielded"] and time.monotonic() < deadline and not should_yield():
+        facts = reclaim_runtime_pages_slice(owner_root)
+        if facts["eligible_freelist_before"] > 0 and "deferred_reason" not in facts:
+            receipt["page_reclaim"] = {key: facts[key] for key in (
+                "eligible_freelist_before", "pages_released", "configured_page_limit", "maximum_slice_pages")}
+    return receipt
+
+
+# LLM: 清单由主控在校验段之后单写；这里只读。清单不存在表示本 owner 未开启迁移（返回 None，沿用原保留行为）；存在但读不出、
+#   代不符或没有整数续点一律按 0 处理（迁移已开启而本代还没有经过校验的冷档，热行一行也不删）。
+# 函数用途: 返回清单里本代 runtime 域已校验封存的续点；未开启迁移时为 None。
+def runtime_archive_verified_highwater(owner_root: Path) -> int | None:
+    owner_root = Path(owner_root)
+    try:
+        raw = read_bytes_beneath(owner_root, _MANIFEST_PARTS)
+    except FileNotFoundError:
+        return None
+    except OSError:
+        return 0
+    if raw is None:
+        return None
+    try:
+        manifest = json.loads(raw)
+    except ValueError:
+        return 0
+    if (not isinstance(manifest, dict) or manifest.get("schema") != _MANIFEST_SCHEMA
+            or not isinstance(manifest.get("domains"), dict)):
+        return 0
+    domain = manifest["domains"].get("runtime")
+    if not isinstance(domain, dict):
+        return 0
+    highwater = domain.get("source_highwater")
+    if domain.get("source_generation") != runtime_archive_generation(owner_root) or type(highwater) is not int:
+        return 0
+    return max(0, highwater)
+
+
+# LLM: 页回收只在增量模式的库上进行（auto_vacuum=0 的旧库需离线重建，另见报告）；每片页数上限由维护分片字节预算
+#   retention_scan_slice_bytes 按页大小折算（默认 8 MiB / 4 KiB = 2048 页），实际一片不超过它也不超过既有的
+#   LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT。写入沿调用方的写门；库忙时不等待，如实返回延期原因。
+# 函数用途: 推进一片有界页回收，返回主控记录的页回收事实。
+def reclaim_runtime_pages_slice(owner_root: Path, *, config: object = None,
+                                run_write: Callable[[Callable[[], None]], object] | None = None) -> dict:
+    import sqlite3
+
+    from ..io.sqlite_connection import sqlite_error_details
+    from ..local_storage.maintenance import (
+        LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT,
+        _local_store_vacuum_state,
+    )
+    from ..settings.defaults import default_config_int
+    from .repository import RuntimeRepository
+
+    repo = RuntimeRepository(runtime_db_path(Path(owner_root)), existing_only=True)
+    with repo._runtime_connection() as conn:
+        mode, free, _pages, page_size = _local_store_vacuum_state(conn)
+    slice_bytes = getattr(config, "retention_scan_slice_bytes", None) or default_config_int("retention_scan_slice_bytes")
+    limit = max(1, int(slice_bytes) // max(1, int(page_size)))
+    facts = {"auto_vacuum": mode, "eligible_freelist_before": free if mode == 2 else 0, "pages_released": 0,
+             "configured_page_limit": limit,
+             "maximum_slice_pages": min(limit, LOCAL_STORE_INCREMENTAL_VACUUM_PAGES_COUNT)}
+    if mode != 2 or free <= 0:
+        return facts
+
+    def release() -> None:
+        with repo._runtime_connection() as conn:
+            conn.execute(f"PRAGMA incremental_vacuum({facts['maximum_slice_pages']})").fetchall()
+            conn.commit()
+            facts["pages_released"] = max(0, free - _local_store_vacuum_state(conn)[1])
+
+    try:
+        (run_write or (lambda operation: operation()))(release)
+    except sqlite3.OperationalError as exc:
+        category = sqlite_error_details(exc).get("category")
+        if category not in {"busy", "locked"}:
+            raise
+        facts["deferred_reason"] = category
+    return facts

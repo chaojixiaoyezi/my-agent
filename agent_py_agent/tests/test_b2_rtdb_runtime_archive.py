@@ -1,0 +1,249 @@
+"""B2 rtdb（A02）：runtime 域无损冷档一步、清单续点读取、迁移开启时的热行处理与有界页回收事实。"""
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+import re
+import shutil
+import sqlite3
+import time
+from contextlib import closing
+
+import pytest
+
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.runtime_db import history_retention as retention
+from agent_py_agent.agent.runtime_db import runtime_archive as archive
+from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+COLUMNS = archive._COLUMNS
+NEVER = lambda: False  # noqa: E731
+DAY = 86400.0
+
+
+@pytest.fixture
+def owner(tmp_path):
+    home = home_paths(tmp_path / "isolated")
+    home.owner_home_dir.mkdir(parents=True)
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()), encoding="utf-8")
+    RuntimeRepository(home.owner_home_dir / "runtime.db")
+    conn = sqlite3.connect(home.owner_home_dir / "runtime.db")
+    task_columns = {row[1]: "" for row in conn.execute("PRAGMA table_info(tasks)") if row[3] and row[4] is None}
+    task_columns.update(task_id="task", owner_id=home.owner_id, thread_id="")
+    conn.execute(f"INSERT INTO tasks({','.join(task_columns)}) VALUES({','.join('?' * len(task_columns))})",
+                 tuple(task_columns.values()))
+    conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) VALUES('tr','task','done',1,2)")
+    conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,status,current_attempt_id,created_at,updated_at) "
+                 "VALUES('run','tr','done','attempt-run',1,2)")
+    conn.execute("INSERT INTO agent_attempts(attempt_id,agent_run_id,attempt_generation,status,started_at,ended_at) "
+                 "VALUES('attempt-run','run',1,'done',1,2)")
+    conn.commit()
+    try:
+        yield home, conn
+    finally:
+        conn.close()
+
+
+def _tool(conn, index, *, status="SUCCEEDED", settled=None, created=None, outcome=None):
+    created = 1_700_000_000.0 + index * DAY if created is None else created
+    outcome = json.dumps({"schema": "managed_operation.v1", "args_hash": f"h{index}", "result": {
+        "ok": True, "output": f"输出 {index} " * 40, "effect_outcome": "confirmed"}}, ensure_ascii=False) \
+        if outcome is None else outcome
+    conn.execute("INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+                 "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
+                 "outcome_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                 (f"op-{index:04d}", "run", "attempt-run", 1, index + 1, "shell", "", status, created,
+                  created + 1 if settled is None else settled, outcome, created, created + 2))
+
+
+def _externalized(conn, home, index):
+    """与结算路径同形：正文外置成 blob，行里只留回执，引用行同时登记。"""
+    result = {"ok": True, "output": "大正文" * 3000, "result_envelope": {"exit": 0}, "effect_outcome": "confirmed"}
+    slim, blob = blobs.externalize_tool_result(result)
+    blobs.write_tool_result_blob(home.owner_home_dir, blob)
+    _tool(conn, index, outcome=json.dumps({"schema": "managed_operation.v1", "result": slim}, ensure_ascii=False))
+    blobs.commit_tool_result_blob(conn, home.owner_home_dir, f"op-{index:04d}", blob, shard_locked=True)
+    return blob
+
+
+def _source(conn):
+    conn.row_factory = sqlite3.Row
+    try:
+        return {row["operation_id"]: dict(row) for row in conn.execute(f"SELECT {','.join(COLUMNS)} FROM tool_operations")}
+    finally:
+        conn.row_factory = None
+
+
+def _drain(home, state=None, **limits):
+    state, receipts = dict(state or {}), []
+    for _ in range(50):
+        receipt = archive.advance_runtime_archive_slice(
+            home.owner_home_dir, state=state, max_rows=limits.get("max_rows", 1000),
+            max_bytes=limits.get("max_bytes", 1 << 30), deadline=time.monotonic() + 60, should_yield=NEVER)
+        assert receipt["error"] is None
+        receipts.append(receipt)
+        state = {key: receipt[key] for key in ("source_generation", "snapshot_end", "source_highwater")}
+        if receipt["complete"]:
+            return state, receipts
+    raise AssertionError("archive did not complete")
+
+
+def _lines(home, receipts):
+    lines = []
+    for receipt in receipts:
+        for segment in receipt["new_segments"]:
+            path = home.owner_home_dir / segment["relative_path"]
+            data = path.read_bytes()
+            assert hashlib.sha256(data).hexdigest() == segment["sha256"] and len(data) == segment["bytes"]
+            parts = path.relative_to(home.owner_home_dir).parts
+            assert any(re.fullmatch(r"\d{4}-\d\d", part) for part in parts) and segment["period"] in parts
+            records = [json.loads(raw) for raw in data.splitlines()]
+            assert len(records) == segment["rows"]
+            assert [r["source_offset"] for r in records][::len(records) - 1 or 1] in (
+                [segment["first_offset"], segment["end_offset"]], [segment["first_offset"]])
+            lines.extend(records)
+    return lines
+
+
+def test_archive_is_lossless_resumable_and_carries_blob_bodies(owner):
+    home, conn = owner
+    for index in range(7):
+        _tool(conn, index, created=1_700_000_000.0 + index * 20 * DAY)
+    blob = _externalized(conn, home, 7)
+    conn.commit()
+    source = _source(conn)
+    state, receipts = _drain(home, max_rows=3)
+    # 每片不超过 3 行，续点单调；最后一片封存完整个快照。
+    assert [r["rows"] for r in receipts] == [3, 3, 2] and receipts[-1]["complete"]
+    assert [r["source_highwater"] for r in receipts] == sorted({r["source_highwater"] for r in receipts})
+    lines = _lines(home, receipts)
+    assert {line["payload"]["operation_id"]: line["payload"] for line in lines} == source
+    assert len(lines) == len(source)
+    carried = [line for line in lines if "result_blob" in line]
+    assert len(carried) == 1 and carried[0]["result_blob"] == {"ref": blob.ref, "text": blob.data.decode("utf-8")}
+    # 行按插入月份分段。
+    assert len({segment["period"] for r in receipts for segment in r["new_segments"]}) > 1
+    # 热库一字未改。
+    assert _source(conn) == source
+
+
+def test_catch_up_after_append_generation_change_and_yield(owner):
+    home, conn = owner
+    for index in range(3):
+        _tool(conn, index)
+    conn.commit()
+    state, first = _drain(home)
+    assert state["source_highwater"] == state["snapshot_end"] == 3
+    _tool(conn, 3)
+    conn.commit()
+    state, second = _drain(home, state)
+    assert [line["payload"]["operation_id"] for line in _lines(home, second)] == ["op-0003"]
+    assert state["snapshot_end"] == state["source_highwater"] == 4
+    yielded = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
+                                                    deadline=time.monotonic() + 60, should_yield=lambda: True)
+    assert yielded["source_highwater"] == 4 and yielded["rows"] == 0 and yielded["new_segments"] == []
+    _tool(conn, 4)
+    conn.commit()
+    yielded = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
+                                                    deadline=time.monotonic() + 60, should_yield=lambda: True)
+    assert yielded["yielded"] and yielded["rows"] == 0 and not yielded["complete"]
+    # 换物理代（同名替换成新文件）：从 0 重开，旧续点不沿用。
+    conn.close()
+    db = home.owner_home_dir / "runtime.db"
+    shutil.copyfile(db, home.owner_home_dir / "runtime.db.copy")
+    os.replace(home.owner_home_dir / "runtime.db.copy", db)
+    for suffix in ("-wal", "-shm"):
+        (home.owner_home_dir / f"runtime.db{suffix}").unlink(missing_ok=True)
+    fresh = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
+                                                  deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert fresh["source_generation"] != state["source_generation"]
+    assert fresh["rows"] == 5 and fresh["source_highwater"] == fresh["snapshot_end"] == 5 and fresh["complete"]
+
+
+def test_unsettled_or_pending_rows_hold_the_highwater_until_they_settle(owner):
+    home, conn = owner
+    _tool(conn, 0)
+    _tool(conn, 1, status="EXECUTING", settled=0.0)
+    _tool(conn, 2, status="FAILED", outcome=json.dumps({"result": {"effect_outcome": "unknown"}}))
+    _tool(conn, 3)
+    conn.commit()
+    state, spent = {}, archive.advance_runtime_archive_slice(home.owner_home_dir, state={}, max_rows=10,
+                                                             max_bytes=1 << 20, deadline=time.monotonic() - 1,
+                                                             should_yield=NEVER)
+    assert spent["rows"] == 0 and not spent["complete"]
+    receipt = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
+                                                    deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert receipt["rows"] == 1 and receipt["source_highwater"] == 1 and not receipt["complete"]
+    conn.execute("UPDATE tool_operations SET status='SUCCEEDED', settled_at=5 WHERE operation_id='op-0001'")
+    conn.execute("UPDATE tool_operations SET outcome_json='{\"result\":{\"effect_outcome\":\"confirmed\"}}' "
+                 "WHERE operation_id='op-0002'")
+    conn.commit()
+    state = {key: receipt[key] for key in ("source_generation", "snapshot_end", "source_highwater")}
+    rest = archive.advance_runtime_archive_slice(home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20,
+                                                 deadline=time.monotonic() + 60, should_yield=NEVER)
+    assert rest["rows"] == 3 and rest["complete"] and rest["source_highwater"] == 4
+
+
+def _manifest(home, domain):
+    path = home.owner_home_dir / "data" / "storage-migration" / "manifest.json"
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(json.dumps({"schema": "storage_migration.v1", "domains": {"runtime": domain}}), encoding="utf-8")
+    return path
+
+
+def test_verified_highwater_reader_is_fail_closed(owner):
+    home, _ = owner
+    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) is None
+    generation = archive.runtime_archive_generation(home.owner_home_dir)
+    path = _manifest(home, {"source_generation": generation, "source_highwater": 7})
+    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 7
+    _manifest(home, {"source_generation": "runtime.db:0:0", "source_highwater": 7})
+    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    _manifest(home, {"source_generation": generation, "source_highwater": "7"})
+    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    path.write_text(json.dumps({"domains": {"runtime": {"source_generation": generation, "source_highwater": 7}}}),
+                    encoding="utf-8")
+    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+    path.write_text("{", encoding="utf-8")
+    assert archive.runtime_archive_verified_highwater(home.owner_home_dir) == 0
+
+
+def test_active_migration_never_thins_in_place_and_deletes_only_archived_rows(owner):
+    home, conn = owner
+    for index in range(12):
+        _tool(conn, index, created=1_000.0 + index)
+    conn.commit()
+    source = _source(conn)
+    state, _ = _drain(home, max_rows=5)
+    _manifest(home, {"source_generation": state["source_generation"], "source_highwater": 6})
+    now = 400 * DAY
+    for _ in range(12):
+        retention.maintain_runtime_history_lane(StorageLaneRequest(
+            "runtime_history", home, now, {}, StorageLaneBudget(None, None, None), False, False, None, None))
+    after = _source(conn)
+    # 不论删没删，留在热库里的行一字未改（没有原地瘦身）；只有续点之下的行可能被删，表尾永远保留。
+    assert all(after[identity] == source[identity] for identity in after)
+    deleted = sorted(set(source) - set(after))
+    assert deleted and all(int(identity[3:]) < 6 for identity in deleted)
+    assert {f"op-{index:04d}" for index in range(6, 12)} <= set(after)
+
+
+def test_page_reclaim_facts_are_bounded_by_the_configured_limit(owner):
+    home, conn = owner
+    for index in range(40):
+        _tool(conn, index, outcome=json.dumps({"result": {"output": "x" * 60_000}}))
+    conn.commit()
+    conn.execute("DELETE FROM tool_operations")
+    conn.commit()
+    conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
+    config = type("Config", (), {"retention_scan_slice_bytes": 64 * 4096})()
+    facts = archive.reclaim_runtime_pages_slice(home.owner_home_dir, config=config)
+    assert facts["auto_vacuum"] == 2 and facts["configured_page_limit"] == 64
+    assert facts["eligible_freelist_before"] > 64 and 0 < facts["pages_released"] <= facts["maximum_slice_pages"] <= 64
+    with closing(sqlite3.connect(home.owner_home_dir / "runtime.db")) as other:
+        assert other.execute("PRAGMA freelist_count").fetchone()[0] == facts["eligible_freelist_before"] - facts[
+            "pages_released"]
