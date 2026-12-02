@@ -995,6 +995,7 @@ class EgressBroker:
     # 函数用途: 每次裁决重读原 owner 当前网络，以启动时策略为上界。
     def _decide(self, listener: _Listener, host: str, port: int, *, block_loopback: bool = False) -> EgressDecision:
         policy = listener.policy
+        loopback_grants: tuple[str, ...] | None = None
         if listener.host_root is not None:
             from ..user_space.owner_policy import read_owner_network_authority
 
@@ -1002,14 +1003,16 @@ class EgressBroker:
             if live is None:
                 return EgressDecision(False, code, host, port, policy.mode)
             policy = cap_network_egress(live, policy)
-            # 纯 open 也走永久基线。按启动时策略决定，后续重读不能放宽本代边界。
+            # 纯 open 也走永久基线。按启动时策略决定，后续重读不能放宽本代边界。回环与 public_only 同一口径：宿主
+            #   allowed_private_hosts 显式授权的才放行；调用方已要求一律拒绝回环（SOCKS5 通道）时不带授权。
             if listener.route.owner_id != "local/main" and listener.policy.mode == "open":
+                loopback_grants = None if block_loopback else listener.grants
                 block_loopback = True
         ports, state = self._gateway_endpoint()
         return egress_decision(host, port, policy, resolver=self._resolver,
                                allowed_private_hosts=listener.grants, gateway_ports=ports,
                                gateway_port_state=state, local_address_probe=self._probe,
-                               block_loopback=block_loopback)
+                               block_loopback=block_loopback, loopback_grants=loopback_grants)
 
     # LLM: 只连判定给出的固定 IP；串联上游时向上游 CONNECT 固定 IP，不把主机名交给上游再解析。
     # 函数用途: 建立到目标（或经上游代理到目标）的 TCP 连接。

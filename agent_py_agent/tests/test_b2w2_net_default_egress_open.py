@@ -1,6 +1,7 @@
 # LLM: 用户决策 2：未声明 network.egress（source=default）的 owner 缺省 open；普通 owner 的 open 必须仍下发出站记录，
 #   命令沙箱经真实出站代理路由、宿主工具与 netns 规划同样拒绝云 metadata 与本机 Gateway 端口；显式收窄与子代理封顶不变。
 #   地址一律由网络闸常量运行时构造，不写字面私网/回环地址；Gateway 端口用本测试自己占住的临时端口，不连宿主上的真实服务。
+#   宿主 allowed_private_hosts 显式授权的回环在非管理员 open 路由上与 public_only 同口径放行；SOCKS5 通道仍一律拒绝回环。
 # 模块用途: 守卫缺省 open、永久基线在各执行面的落实、显式收窄权威与既有权限文件不改写。
 from __future__ import annotations
 
@@ -22,6 +23,7 @@ from agent_py_agent.agent.contracts.gates.network_safety import (
     NetworkEgressPolicy,
     NetworkSafetyFacts,
     cap_network_egress,
+    egress_decision,
     evaluate_network_safety_gate,
     resolve_network_egress_policy,
 )
@@ -104,6 +106,18 @@ def _connect_through(route, host, port):
                 if name.strip().lower() == "x-my-agent-egress":
                     code = value.strip()
     return status, code
+
+
+# 函数用途: 经同一路由做一次 SOCKS5（RFC 1928/1929）IPv4 CONNECT，返回应答码 REP。
+def _socks5_through(route, ip, port):
+    token = route.token.encode()
+    with socket.create_connection((_LOOPBACK, route.port), timeout=5) as client, client.makefile("rb") as reply:
+        client.sendall(b"\x05\x01\x02")
+        assert reply.read(2) == b"\x05\x02"
+        client.sendall(b"\x01\x06egress" + bytes((len(token),)) + token)
+        assert reply.read(2) == b"\x01\x00"
+        client.sendall(b"\x05\x01\x00\x01" + socket.inet_aton(ip) + port.to_bytes(2, "big"))
+        return reply.read(2)[1]
 
 
 def test_omitted_egress_is_open_for_every_owner_and_explicit_blocks_keep_their_rule():
@@ -236,3 +250,90 @@ def test_explicit_narrowing_stays_authoritative_and_stored_files_are_never_rewri
     policy, _ = read_owner_network_authority(home.root, group.owner_id)
     assert (policy.mode, policy.source) == ("public_only", "explicit")
     assert _sandbox_network_egress_record(_shell_boundary(group))["mode"] == "public_only"
+
+
+def test_open_route_loopback_grant_matrix_matches_public_only_and_keeps_the_permanent_baseline(gateway_port):
+    open_policy = NetworkEgressPolicy("open", source="default")
+    public = NetworkEgressPolicy("public_only", source="explicit")
+    granted = (_LOOPBACK,)
+
+    def decide(policy, host, port, grants, resolved=None, **route):
+        return egress_decision(host, port, policy, resolved_ips=resolved or [host], allowed_private_hosts=grants,
+                               gateway_ports=(gateway_port,), gateway_port_state="known",
+                               local_address_probe=lambda _ip: True, **route)
+
+    # 出站代理对非管理员 open 路由的 HTTP 裁决：_decide 强制回环规则并带上宿主授权。
+    def open_route(host, port, grants, resolved=None, policy=open_policy):
+        return decide(policy, host, port, grants, resolved, block_loopback=True, loopback_grants=grants)
+
+    assert open_route(_LOOPBACK, 8080, granted).code == "EGRESS_ALLOWED"
+    assert open_route(_LOOPBACK, 8080, ()).code == "EGRESS_LOOPBACK_BLOCKED"
+    assert open_route(_LOOPBACK, gateway_port, granted).code == "EGRESS_GATEWAY_PORT_BLOCKED"
+    with_meta = (*granted, _META_IP, _META_HOST)
+    assert open_route(_META_IP, 80, with_meta).code == "EGRESS_METADATA_BLOCKED"
+    assert open_route(_META_HOST, 80, with_meta).code == "EGRESS_METADATA_BLOCKED"
+    # SOCKS5 通道由调用方要求一律拒绝回环，不带授权。
+    assert decide(open_policy, _LOOPBACK, 8080, granted, block_loopback=True).code == "EGRESS_LOOPBACK_BLOCKED"
+    # public_only 与显式收窄不变。
+    assert decide(public, _LOOPBACK, 8080, granted).code == "EGRESS_ALLOWED"
+    assert decide(public, _LOOPBACK, 8080, ()).code == "EGRESS_PRIVATE_BLOCKED"
+    assert decide(public, _LOOPBACK, gateway_port, granted).code == "EGRESS_GATEWAY_PORT_BLOCKED"
+    narrowed = NetworkEgressPolicy("allowlist", allow=("api.example.com:443",), source="explicit")
+    assert open_route(_LOOPBACK, 8080, granted, policy=narrowed).code == "EGRESS_NOT_ALLOWLISTED"
+    # 同一宿主授权下，open 路由对回环的放行与否与 public_only 逐项一致。
+    loopback_v6 = str(PERMANENT_LOOPBACK_NETWORKS[1][0])
+    name = "svc.example.test"
+    cases = [
+        (granted, _LOOPBACK, None),
+        ((str(PERMANENT_LOOPBACK_NETWORKS[0]),), _LOOPBACK, None),
+        ((), _LOOPBACK, None),
+        ((name,), name, [_LOOPBACK]),
+        (granted, name, [_LOOPBACK]),
+        (granted, name, [_LOOPBACK, loopback_v6]),
+        ((_LOOPBACK, loopback_v6), name, [_LOOPBACK, loopback_v6]),
+    ]
+    outcomes = [open_route(host, 8080, grants, resolved).allowed for grants, host, resolved in cases]
+    assert outcomes == [decide(public, host, 8080, grants, resolved).allowed for grants, host, resolved in cases]
+    assert outcomes == [True, True, False, False, True, False, True]
+
+
+def test_open_default_owner_route_honours_host_loopback_grant_like_public_only(home, gateway_port):
+    from agent_py_agent.agent.gateway_parts.network_egress_admin import (
+        get_owner_network,
+        update_owner_network,
+    )
+
+    paths = _owner(home, _KINDS["external_user"](), {"enabled": True})
+    agent = _agent(paths)
+    agent.config.allowed_private_hosts = [_LOOPBACK]
+    boundary: dict = {}
+    _attach_owner_network_scope(boundary, agent)
+    granted = _sandbox_network_egress_record(boundary)
+    assert (granted["mode"], granted["private_grants"]) == ("open", [_LOOPBACK])
+    ungranted = _sandbox_network_egress_record(_shell_boundary(paths))
+    broker = egress_broker.EgressBroker(gateway_endpoint=lambda: ((gateway_port,), "known"))
+    with socket.socket() as origin:
+        origin.bind((_LOOPBACK, 0))
+        origin.listen(8)
+        origin_port = origin.getsockname()[1]
+        try:
+            route = egress_broker.plan_sandbox_egress(granted, network_access=True, platform_name="Darwin",
+                                                      broker=broker).route
+            bare = egress_broker.plan_sandbox_egress(ungranted, network_access=True, platform_name="Darwin",
+                                                     broker=broker).route
+            assert route is not None and bare is not None and route.port != bare.port
+            assert _connect_through(route, _LOOPBACK, origin_port)[0] == 200
+            assert _connect_through(bare, _LOOPBACK, origin_port) == (403, "EGRESS_LOOPBACK_BLOCKED")
+            assert _connect_through(route, _LOOPBACK, gateway_port) == (403, "EGRESS_GATEWAY_PORT_BLOCKED")
+            assert _connect_through(route, _META_IP, 80) == (403, "EGRESS_METADATA_BLOCKED")
+            assert _socks5_through(route, _LOOPBACK, origin_port) == 0x02
+            # 显式收窄即时生效：本代路由仍以启动时 open 为上界，已授权回环按收窄后的 allowlist 拒绝。
+            view = get_owner_network(home.root, paths.owner_id)
+            reply = update_owner_network(home.root, {"owner_id": paths.owner_id,
+                                                     "expected_sha256": view["permissions_sha256"], "enabled": True,
+                                                     "egress": {"mode": "allowlist", "allow": ["api.example.com:443"]}},
+                                         actor_owner_id="local/main")
+            assert reply["effect_outcome"] == "committed"
+            assert _connect_through(route, _LOOPBACK, origin_port) == (403, "EGRESS_NOT_ALLOWLISTED")
+        finally:
+            broker.close()

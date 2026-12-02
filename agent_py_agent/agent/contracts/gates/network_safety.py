@@ -833,11 +833,29 @@ class EgressDecision:
 #   allowlist 全拒 → public_only 私网拒绝 → 放行。
 #   解析结果必须整组通过，放行时给出第一个地址作为固定连接 IP（调用方只连这个 IP，避免二次解析的重绑定窗口）。
 #   主机名/通配 allow 可放行私网段，但除 localhost 外不能放行回环/未指定地址，与原私网白名单语义一致。
+#   block_loopback 在 Gateway 端口之后拒绝回环/未指定目标；loopback_grants 为 None 时一律拒绝（SOCKS5 通道），否则这些
+#   宿主授权按 public_only 同一私网授权判定放行的目标不拒（出站代理的非管理员 open 路由）。metadata 与 Gateway 端口已先拒。
 def _is_always_blocked_loopback_host(host: str) -> bool:
     if host == "localhost" or host.endswith(".localhost"):
         return True
     literal = _canonical_ip(host)
     return bool(literal) and _is_loopback_or_unspecified_ip(literal)
+
+
+# LLM: public_only 私网拒绝与 open 路由回环授权共用这一判定，保证两种模式对同一宿主授权的口径完全一致：每个私网地址须被
+#   授权 IP/网段覆盖或属基准段；主机名授权只放行非回环地址，以及 localhost 自身的回环解析。
+# 函数用途: 判断解析出的私网地址是否全部被宿主 allowed_private_hosts 显式放行。
+def _private_ips_granted(name: str, ips: tuple[str, ...], allowed_private_hosts: Iterable[str],
+                         allow_benchmark_resolution: bool) -> bool:
+    parsed_grants = _parse_private_allowlist(tuple(_string_items(allowed_private_hosts)))
+    host_granted = _host_is_allowlisted(name, parsed_grants)
+    for ip in ips:
+        if not _is_private_ip(ip) or _ip_is_allowlisted(ip, parsed_grants) or _benchmark_allowed(ip, allow_benchmark_resolution):
+            continue
+        if host_granted and (name == "localhost" or not _is_loopback_or_unspecified_ip(ip)):
+            continue
+        return False
+    return True
 
 
 # 函数用途: 对一个 host:port 目标按 owner 出站策略做纯判定，宿主工具与出站代理共用。
@@ -855,6 +873,7 @@ def egress_decision(
     gateway_port_state: GatewayPortState = "not_applicable",
     local_address_probe: LocalAddressProbe | None = None,
     block_loopback: bool = False,
+    loopback_grants: Iterable[str] | None = None,
 ) -> EgressDecision:
     name = _normalize_host(host)
     mode = policy.mode if policy.mode in _EGRESS_MODE_RANK else "allowlist"
@@ -884,7 +903,10 @@ def egress_decision(
     gateway_code = _egress_gateway_block(target_port, ips, gateway_ports, gateway_port_state, local_address_probe)
     if gateway_code:
         return decide(False, gateway_code, ips)
-    if block_loopback and (_is_always_blocked_loopback_host(name) or any(_is_loopback_or_unspecified_ip(ip) for ip in ips)):
+    if (block_loopback
+            and (_is_always_blocked_loopback_host(name) or any(_is_loopback_or_unspecified_ip(ip) for ip in ips))
+            and (loopback_grants is None
+                 or not _private_ips_granted(name, ips, loopback_grants, allow_benchmark_resolution))):
         return decide(False, "EGRESS_LOOPBACK_BLOCKED", ips)
     hit = next((rule for rule in deny_rules for ip in ips if _ip_rule_matches(rule, ip, target_port, projections=True)),
                None)
@@ -899,15 +921,9 @@ def egress_decision(
         return decide(False, "EGRESS_HOSTNAME_LOOPBACK_BLOCKED", ips, host_hit.text)
     if mode == "allowlist":
         return decide(False, "EGRESS_NOT_ALLOWLISTED", ips)
-    if mode == "public_only" and not allow_private_resolution:
-        parsed_grants = _parse_private_allowlist(tuple(_string_items(allowed_private_hosts)))
-        host_granted = _host_is_allowlisted(name, parsed_grants)
-        for ip in ips:
-            if not _is_private_ip(ip) or _ip_is_allowlisted(ip, parsed_grants) or _benchmark_allowed(ip, allow_benchmark_resolution):
-                continue
-            if host_granted and (name == "localhost" or not _is_loopback_or_unspecified_ip(ip)):
-                continue
-            return decide(False, "EGRESS_PRIVATE_BLOCKED", ips)
+    if (mode == "public_only" and not allow_private_resolution
+            and not _private_ips_granted(name, ips, allowed_private_hosts, allow_benchmark_resolution)):
+        return decide(False, "EGRESS_PRIVATE_BLOCKED", ips)
     return decide(True, "EGRESS_ALLOWED", ips)
 
 
