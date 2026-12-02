@@ -235,7 +235,14 @@ class PreparedCompactRecovery:
         def project(view: ConversationCompactView) -> ConversationCompactProjection:
             material = self.project_candidate(params, frozen, view)
             if view.measure_only:
-                return _measure_only_projection(material, view, handoff_max_chars)
+                if view.active_loaded_tool_names is not None:
+                    material = _apply_tool_table_to_material(
+                        agent, material,
+                        baseline=getattr(source.thread, "loaded_tool_names", ()) or (),
+                        committed=view.active_loaded_tool_names,
+                    )
+                measured = _measure_only_projection(material, view, handoff_max_chars)
+                return replace(measured, effective_loaded_tool_names_applied=True) if view.active_loaded_tool_names is not None else measured
             material = _project_mixed_recovery_material(material, view, handoff_max_chars)
             if source.compact_context is not None:
                 expected = project_recovery_compact_context(source.compact_context, view)
@@ -243,8 +250,15 @@ class PreparedCompactRecovery:
                     raise ConversationCompactError("恢复候选摘要视图不一致", code="COMPACT_REQUEST_PROJECTION_CHANGED")
             if material.projection.status != "ready":
                 raise ConversationCompactError("完整恢复投影未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
+            if view.active_loaded_tool_names is not None:
+                material = _apply_tool_table_to_material(
+                    agent, material,
+                    baseline=getattr(source.thread, "loaded_tool_names", ()) or (),
+                    committed=view.active_loaded_tool_names,
+                )
             # 原请求视图的材料来自已解绑历史的冻结输入，计量改用解绑前的完整大小；候选照常按自身投影计量。
-            return _candidate_projection(material, None if view.is_candidate else before_tokens)
+            projected = _candidate_projection(material, None if view.is_candidate else before_tokens)
+            return replace(projected, effective_loaded_tool_names_applied=True) if view.active_loaded_tool_names is not None else projected
 
         try:
             if source.messages:
@@ -291,8 +305,15 @@ class PreparedCompactRecovery:
                 or agent.backend is not backend or agent.config is not config):
             raise ConversationCompactError("压缩后的请求材料不一致", code="COMPACT_REQUEST_PROJECTION_CHANGED")
         material = _committed_recovery_material(agent, source, result, material)
-        material = _adopt_committed_tool_pruning(material, source, result)
-        _rebase_recovery_observation(material, self.calibration, result.request_projection.projected_tokens)
+        material = _adopt_committed_tool_pruning(material, source, result, agent=agent)
+        raw_tokens = result.request_projection.projected_tokens
+        surface_fingerprint = None
+        if material.projection is not None and material.projection.status == "ready":
+            raw_tokens, _ = projected_model_context_components(material.projection, media_token_reserve=media_token_reserve())
+            surface_fingerprint = request_projection_surface_fingerprint(agent, material.projection)
+        _rebase_recovery_observation(
+            material, self.calibration, raw_tokens, context_surface_fingerprint=surface_fingerprint,
+        )
         self.resolved_input = material.request_input
         self.host_state = material.host_state
         self.committed = True
@@ -338,7 +359,7 @@ class PreparedCompactRecovery:
 
         # LLM: 本回调只在原摘要后、写checkpoint前执行；预计代次来自真实binding，不使用原旧thread猜新代次。
         # 函数用途: 把活动摘要和保留区交给宿主纯投影，交回真实完整计量及同次材料。
-        def project(summary, retained, generation, *, provider_compaction=None):
+        def project(summary, retained, generation, *, provider_compaction=None, active_loaded_tool_names=None):
             extra = {"provider_compaction": provider_compaction} if provider_compaction else {}
             material = self.project_active_candidate(params, frozen, summary, retained, generation, **extra)
             view = ConversationCompactView(
@@ -354,7 +375,14 @@ class PreparedCompactRecovery:
             )
             if material.projection.status != "ready" or material.params.compact_context != expected:
                 raise ConversationCompactError("活动恢复候选未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
-            return _candidate_projection(material)
+            if active_loaded_tool_names is not None:
+                material = _apply_tool_table_to_material(
+                    self.agent, material,
+                    baseline=getattr(self.source.thread, "loaded_tool_names", ()) or (),
+                    committed=active_loaded_tool_names,
+                )
+            projected = _candidate_projection(material)
+            return replace(projected, effective_loaded_tool_names_applied=True) if active_loaded_tool_names is not None else projected
 
         cache_fork, self.active_cache_fork = self.active_cache_fork, None
         compact_request = ActiveTurnArchiveCompactRequest(
@@ -636,12 +664,15 @@ def _frozen_recovery_calibration(agent, params, frozen) -> CompactRequestCalibra
 
 
 # LLM: 提交后的观测处理：有冻结校准时把已接受候选（原始投影 → 校准值）改写成本轮基线，让同轮下一次真实预检与
-#   接受基准一致；没有校准或改写不成立时沿原合同清掉本轮观测（历史改写破坏追加口径）。派生基线不持久化。
+#   接受基准一致；采用新工具表后须使用新表面的 fingerprint。没有校准或改写不成立时沿原合同清掉本轮观测。派生基线不持久化。
 # 函数用途: 压缩提交后更新本轮供应商观测，避免刚接受的候选被另一口径立刻再压一次。
-def _rebase_recovery_observation(material, calibration, raw_tokens: int) -> None:
+def _rebase_recovery_observation(
+    material, calibration, raw_tokens: int, *, context_surface_fingerprint: str | None = None,
+) -> None:
     rebased = rebase_provider_context_observation(
         material.params, calibration=calibration, raw_estimated_tokens=raw_tokens,
         calibrated_tokens=calibrated_compact_request_tokens(raw_tokens, calibration),
+        context_surface_fingerprint=context_surface_fingerprint,
     )
     if not rebased:
         invalidate_provider_context_observation(material.params)
@@ -669,13 +700,21 @@ def _active_fixed_projector(recovery, params, frozen):
 
     # LLM: 预计代次由活动压缩链按真实 binding 给出；只读冻结值，不写状态。
     # 函数用途: 按预计代次实测一次“空摘要、无保留”的完整请求。
-    def measure(generation: int) -> ConversationCompactProjection:
+    def measure(generation: int, *, active_loaded_tool_names=None) -> ConversationCompactProjection:
         material = recovery.project_active_candidate(params, frozen, "", (), generation)
+        if active_loaded_tool_names is not None:
+            material = _apply_tool_table_to_material(
+                recovery.agent, material,
+                baseline=getattr(source.thread, "loaded_tool_names", ()) or (),
+                committed=active_loaded_tool_names,
+            )
         view = ConversationCompactView(
             source.thread.thread_id, generation, "", (), {}, {}, source.policy.trigger_tokens, True,
             retained_tool_records=(), retained_ir_history=(), measure_only=True,
+            active_loaded_tool_names=active_loaded_tool_names,
         )
-        return _measure_only_projection(material, view, max_chars)
+        measured = _measure_only_projection(material, view, max_chars)
+        return replace(measured, effective_loaded_tool_names_applied=True) if active_loaded_tool_names is not None else measured
 
     return measure
 
@@ -788,20 +827,66 @@ def active_candidate_compact_context(application, *, summary, generation, provid
     ))
 
 
+# LLM: 在不改变调用方共享 live_archive_state 的前提下，按选定工具表重算材料里的原生工具 schema、tool_choice 与完整投影。
+# 函数用途: 供恢复候选预演在锁外按选定有效工具表重测完整请求。
+def _apply_tool_table_to_material(agent, material, *, baseline, committed):
+    from ..conversation.tool_discovery import adopt_committed_loop_tool_names
+    from .native_tool_protocol import model_turn_tool_choice, resolve_native_tools
+
+    params = material.params
+    state = getattr(params, "live_archive_state", None)
+    copied_state = dict(state) if isinstance(state, dict) else {}
+    memo = getattr(params, "_native_tools_memo", None)
+    preview_params = (
+        replace(params, live_archive_state=copied_state, _native_tools_memo={})
+        if isinstance(memo, dict)
+        else replace(params, live_archive_state=copied_state)
+    )
+    names = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=committed)
+    if names is None:
+        return material
+    updated_params = replace(preview_params, loaded_tool_names=names)
+    if material.request_input is None or agent is None:
+        return replace(material, params=updated_params)
+    tools = resolve_native_tools(agent, updated_params)
+    tool_choice = model_turn_tool_choice(updated_params, tools)
+    prepared = replace(material.request_input, native_tools=tuple(tools or ()), tool_choice=tool_choice)
+    projection = project_tool_loop_request(prepared)
+    if projection.status != "ready":
+        raise ConversationCompactError("完整恢复投影未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
+    return replace(material, params=updated_params, request_input=prepared, projection=projection)
+
+
 # LLM: 仅在本次 Compact CAS 成功后调用，与轮内 native 提交同一采用规则（tool_discovery.adopt_committed_loop_tool_names）：
 #   提交没改线程工具表时原样返回；否则运行中请求跟随提交表（提交时的删除与按 pins/重入并入的名字，并入须在本轮快照授权内），
 #   本回合归档调用过、本回合新发现或基线外独有的名字保留。候选参数是冻结 dataclass：loaded_tool_names 经 replace 换成
 #   新容器（共享原容器不就地改写），loaded_tool_order 与既有写法一样改本回合共享 state；快照、allowed_tools 与授权不变，
 #   被删名仍可 tool_search 找回。
 # 函数用途: 让运行中的回合在同一 Compact 提交边界采用提交后的工具表，避免请求与线程分叉、同一回合内因工具 schema 反复压缩。
-def _adopt_committed_tool_pruning(material, source, result):
+def _adopt_committed_tool_pruning(material, source, result, *, agent=None):
     from ..conversation.tool_discovery import adopt_committed_loop_tool_names
 
     names = adopt_committed_loop_tool_names(
         material.params, baseline=getattr(source.thread, "loaded_tool_names", ()) or (),
         committed=getattr(result.thread, "loaded_tool_names", ()) or (),
     )
-    return material if names is None else replace(material, params=replace(material.params, loaded_tool_names=names))
+    if names is None:
+        return material
+    params = replace(material.params, loaded_tool_names=names)
+    if agent is None or material.request_input is None:
+        return replace(material, params=params)
+    from .native_tool_protocol import model_turn_tool_choice, resolve_native_tools
+
+    memo = getattr(params, "_native_tools_memo", None)
+    if isinstance(memo, dict):
+        params = replace(params, _native_tools_memo={})
+    tools = resolve_native_tools(agent, params)
+    tool_choice = model_turn_tool_choice(params, tools)
+    prepared = replace(material.request_input, native_tools=tuple(tools or ()), tool_choice=tool_choice)
+    projection = project_tool_loop_request(prepared)
+    if projection.status != "ready":
+        raise ConversationCompactError("完整恢复投影未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
+    return replace(material, params=params, request_input=prepared, projection=projection)
 
 
 # LLM: 只读取获胜CAS返回的head，不load更新后的别人的thread；补齐真实checkpoint与coverage，不改变已验payload。

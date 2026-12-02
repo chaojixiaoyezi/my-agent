@@ -45,6 +45,8 @@ class ConversationCompactView:
     # 服务端压缩记录（compact_remote.provider_compaction_record）：候选自己的新记录，文字摘要候选为空字典。候选上下文和
     #   它投影出的请求都按它发压缩项，不能沿用上一代视图的记录（10-08 .16 真机：主请求带着上一代的项、第一代带占位文本）。
     provider_compaction: dict[str, object] = field(default_factory=dict, kw_only=True, repr=False)
+    # 锁外预演或确认生效的线程工具表（仅供支持按工具表重算完整请求的宿主投影器使用；None 表示保持当前线程工具表）。
+    active_loaded_tool_names: tuple[str, ...] | None = field(default=None, kw_only=True, repr=False)
 
 
 # LLM: 计量必须来自完整请求，unknown 应抛结构化错误而非填零；material 属宿主，Compact 不解释也不持久化。
@@ -56,6 +58,8 @@ class ConversationCompactProjection:
     projected_tokens: int
     material: object = field(repr=False)
     retained_ir_history: tuple[object, ...] | None = field(default=None, repr=False)
+    # True 表示宿主已按 view.active_loaded_tool_names 重新投影并计量完整请求，调用方不得再扣减估算 schema 差值。
+    effective_loaded_tool_names_applied: bool = field(default=False, kw_only=True, repr=False)
 
 
 CompactRequestProjector = Callable[[ConversationCompactView], ConversationCompactProjection]

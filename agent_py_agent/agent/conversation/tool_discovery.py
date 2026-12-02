@@ -459,10 +459,12 @@ def active_tools_for_compact(
 
 # LLM: 调用方在CAS前调用；锁外冻结消息使用序列和发现版本，返回的selector锁内只读最新线程，无I/O。
 #   传入 agent 与提交后投影时，仅当投影超出恢复目标或按数量选择会并入新名，才在锁外按当前注册表估算 schema 权重。
+#   带校准事实时，将目标差换算到与 tool_schema_tokens 相同的原始估算空间，避免把校准差值与原始权重混减。
 # 函数用途: 给普通和live Compact共用并发基线及容量事实，不把锁外准备散落到提交函数。
 def compact_tool_selector(
     thread: object, messages: Iterable[object], *, agent: object = None, projected_tokens: int | None = None,
     target_tokens: int = 0, retained_used_tool_names: Iterable[str] = (),
+    calibration: object | None = None, raw_projected_tokens: int | None = None,
 ) -> Callable[[object], tuple[str, ...]]:
     from functools import partial
 
@@ -478,7 +480,13 @@ def compact_tool_selector(
         metadata = dict(getattr(thread, "metadata", {}) or {})
         names = normalized_loaded_tools([*loaded, *metadata.get("discovered_tool_history", ())])
         if names and (projected_tokens > target_tokens or not set(selected) <= set(loaded)):
-            budget = CompactToolBudget(projected_tokens - target_tokens, tool_schema_tokens(agent, names), loaded, used)
+            from .compact_calibration import raw_over_target_tokens
+
+            over_target = raw_over_target_tokens(
+                projected_tokens=projected_tokens, target_tokens=target_tokens,
+                calibration=calibration, raw_projected_tokens=raw_projected_tokens,
+            )
+            budget = CompactToolBudget(over_target, tool_schema_tokens(agent, names), loaded, used)
     return partial(active_tools_for_compact, recent_used_tool_names=recent, baseline_discovery_revisions=revisions,
                    budget=budget, retained_used_tool_names=used)
 

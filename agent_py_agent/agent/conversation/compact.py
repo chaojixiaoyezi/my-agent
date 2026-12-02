@@ -284,6 +284,13 @@ class _CompactCandidate:
     # 锁外预演的提交工具选择会净去掉的 schema 权重（0 = 未预演或无可删）；projected_tokens_after 仍是按提交前工具表的计量，
     #   CAS 的 selector 由它构造，接受门与容量诊断用两者之差（_accepted_tokens）。
     tool_trim_tokens: int = field(default=0, repr=False)
+    # 若投影器支持按选定有效工具表重算完整请求，这里保留重算前供 CAS 构造 selector 的计量，避免 CAS 漏删工具。
+    selector_projected_tokens_after: int | None = field(default=None, repr=False)
+    selector_raw_tokens_after: int | None = field(default=None, repr=False)
+    # 兼容投影器（未按工具表重算）在有冻结校准时的接受门值（先扣原始工具权重再校准）。
+    accepted_tokens_override: int | None = field(default=None, repr=False)
+    # 预演选定的有效工具表（仅在工具表发生变化时传给固定开销诊断）。
+    effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -1176,11 +1183,16 @@ def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -
 #   COMPACT_CANDIDATE_TOO_LARGE 时算一次；测不出返回 None（字段缺失，不写 0），不盖住原失败，用户中断继续上抛。
 #   宿主口径下原生 IR 一条不留，当前轮自己的原生 IR 计在保留 IR 里；本地估算路径没有 IR，当前 prompt 计入固定开销。
 # 函数用途: 再计量一次与保留内容无关的固定请求开销（system、tools、runtime facts 等）。
-def _fixed_request_tokens(request: _CompactRunRequest) -> int | None:
+def _fixed_request_tokens(
+    request: _CompactRunRequest,
+    *,
+    active_loaded_tool_names: tuple[str, ...] | None = None,
+) -> int | None:
     try:
         projection = project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, "", (), {}, {},
             request.policy.trigger_tokens, True, retained_tool_records=(), retained_ir_history=(), measure_only=True,
+            active_loaded_tool_names=active_loaded_tool_names,
         ))
     except (InterruptedError, ToolCancelled):
         raise
@@ -1200,6 +1212,7 @@ class _RejectedCandidates:
     request: _CompactRunRequest = field(repr=False)
     smallest: CompactCapacityFacts | None = None
     count: int = 0
+    smallest_effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
 
     # LLM: 接受门与候选循环原判据一致：完整下一请求 ≥ 输入上限即拒绝；候选计量已在 _measure_candidate 按宿主冻结的
     #   校准折算（无校准即原始投影）。只读候选的计量与摘要文本；摘要 token 用与会话估算同一 estimate_tokens 口径，
@@ -1212,6 +1225,7 @@ class _RejectedCandidates:
         if self.smallest is not None and self.smallest.candidate_tokens <= _accepted_tokens(candidate):
             return True
         self.smallest = self._capacity(candidate, ceiling)
+        self.smallest_effective_loaded_tool_names = candidate.effective_loaded_tool_names
         return True
 
     # LLM: 保留 IR 取本候选实际要发送的材料（宿主投影交回的 retained_ir_history）；投影器没给出时按同一口径
@@ -1244,7 +1258,14 @@ class _RejectedCandidates:
     def capacity(self) -> CompactCapacityFacts | None:
         if self.smallest is None:
             return None
-        return replace(self.smallest, candidates_tried=self.count, fixed_tokens=_fixed_request_tokens(self.request))
+        return replace(
+            self.smallest,
+            candidates_tried=self.count,
+            fixed_tokens=_fixed_request_tokens(
+                self.request,
+                active_loaded_tool_names=self.smallest_effective_loaded_tool_names,
+            ),
+        )
 
 
 def _commit_or_reject_trigger_fallback(
@@ -1258,7 +1279,10 @@ def _commit_or_reject_trigger_fallback(
         capacity = replace(
             rejected._capacity(trigger_fallback, ceiling),
             candidates_tried=rejected.count + 1,
-            fixed_tokens=_fixed_request_tokens(request),
+            fixed_tokens=_fixed_request_tokens(
+                request,
+                active_loaded_tool_names=trigger_fallback.effective_loaded_tool_names,
+            ),
         )
         error = ConversationCompactError(
             f"压缩后请求体未缩小（before={request.projected_tokens}, candidate={_accepted_tokens(trigger_fallback)}），"
@@ -1788,32 +1812,92 @@ def _compact_tool_selector(
     from . import tool_discovery
 
     tool_source = candidate.tool_source
+    selector_projected = (
+        candidate.selector_projected_tokens_after
+        if candidate.selector_projected_tokens_after is not None
+        else candidate.projected_tokens_after
+    )
+    selector_raw = (
+        candidate.selector_raw_tokens_after
+        if candidate.selector_raw_tokens_after is not None
+        else (candidate.request_projection.projected_tokens if candidate.request_projection is not None else None)
+    )
+    calibration = (
+        request.calibration
+        if (candidate.request_projection is not None or candidate.selector_raw_tokens_after is not None)
+        else None
+    )
     return tool_discovery.compact_tool_selector(
-        request.thread, request.pending, agent=request.agent, projected_tokens=candidate.projected_tokens_after,
+        request.thread, request.pending, agent=request.agent, projected_tokens=selector_projected,
         target_tokens=request.policy.recovery_target_tokens, retained_used_tool_names=(
             *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
             *tool_discovery.turn_held_tool_names(() if tool_source is None else (
                 *tool_source.source_records, *tool_source.retained_records)),
-        ))
+        ),
+        calibration=calibration,
+        raw_projected_tokens=selector_raw,
+    )
 
 
 # LLM: 只在计量超出恢复目标（提交时才会按体积收缩）时锁外预演一次，用提交时同一 selector 与权重；装得下的普通候选
-#   原样返回、不多扫描。预演只记录可扣除的权重，不写线程；CAS 仍按原计量构造 selector、锁内合并并发发现。
+#   原样返回、不多扫描。支持按有效工具表重算完整请求的宿主投影器会直接用新工具表重投影并校准；兼容投影器或本地
+#   估算路径则先在原始空间扣除净删减权重再校准（绝不把原始权重直接减到校准总量上）。
 # 函数用途: 让接受门与容量诊断按提交后真正发送的工具表判断候选，只有必留内容仍超上限才走原容量失败。
 def _with_tool_trim_preview(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
     if candidate.projected_tokens_after <= request.policy.recovery_target_tokens:
         return candidate
-    from .tool_discovery import compact_tool_trim_tokens
+    from .tool_discovery import compact_tool_trim_tokens, normalized_loaded_tools
 
-    trim = compact_tool_trim_tokens(request.thread, _compact_tool_selector(
-        request, candidate, tuple(candidate.retained_tail)))
-    return replace(candidate, tool_trim_tokens=trim) if trim else candidate
+    selector = _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))
+    selected_tools = selector(request.thread)
+    baseline_tools = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
+    if selected_tools == baseline_tools:
+        return candidate
+    if request.request_projector is not None:
+        trimmed = project_compact_request(request.request_projector, ConversationCompactView(
+            request.thread.thread_id, request.thread.compact_generation + 1, candidate.summary,
+            candidate.retained_tail, candidate.operation_evidence,
+            dict(_recent_operation_evidence(candidate.retained_tail) or {}),
+            request.policy.trigger_tokens, True,
+            retained_tool_records=request.tool_source.retained_records if request.tool_source is not None else None,
+            retained_ir_history=request.tool_source.retained_ir_history if request.tool_source is not None else None,
+            provider_compaction=dict(candidate.provider_compaction or {}),
+            active_loaded_tool_names=selected_tools,
+        ))
+        if trimmed is not None and trimmed.effective_loaded_tool_names_applied:
+            post_tokens = calibrated_compact_request_tokens(trimmed.projected_tokens, request.calibration)
+            pre_raw = candidate.request_projection.projected_tokens if candidate.request_projection is not None else None
+            return replace(
+                candidate,
+                projected_tokens_after=post_tokens,
+                request_projection=trimmed,
+                tool_trim_tokens=0,
+                selector_projected_tokens_after=candidate.projected_tokens_after,
+                selector_raw_tokens_after=pre_raw,
+                accepted_tokens_override=None,
+                effective_loaded_tool_names=selected_tools,
+            )
+    trim = compact_tool_trim_tokens(request.thread, selector)
+    if not trim:
+        return candidate
+    if candidate.request_projection is not None and request.calibration is not None:
+        raw_after_trim = max(0, candidate.request_projection.projected_tokens - trim)
+        accepted = calibrated_compact_request_tokens(raw_after_trim, request.calibration)
+        return replace(
+            candidate,
+            tool_trim_tokens=trim,
+            accepted_tokens_override=accepted,
+            effective_loaded_tool_names=selected_tools,
+        )
+    return replace(candidate, tool_trim_tokens=trim, effective_loaded_tool_names=selected_tools)
 
 
 # LLM: 纯读；未预演时等于原计量，接受门、回退择优、无进展判断与容量诊断都用它。
 # 函数用途: 返回候选按提交后工具表计的完整下一请求大小。
 def _accepted_tokens(candidate: _CompactCandidate) -> int:
-    return candidate.projected_tokens_after - candidate.tool_trim_tokens
+    if candidate.accepted_tokens_override is not None:
+        return candidate.accepted_tokens_override
+    return max(0, candidate.projected_tokens_after - candidate.tool_trim_tokens)
 
 
 # LLM: 进度回调仅作展示，普通错误不改提交；显式取消透传，失败只展示结构化错误码及冻结窗口。宿主给出的

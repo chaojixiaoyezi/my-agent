@@ -60,11 +60,59 @@ def raw_token_excess(raw_tokens: int, calibrated_tokens: int, budget_tokens: int
     return -(-excess * max(raw, calibrated) // calibrated)
 
 
+# LLM: 把校准空间中的目标预算精确反算为原始估算上界，供工具发现/裁剪在纯原始空间比较；保持各作用域分段规则一致。
+# 函数用途: 计算在给定冻结校准下“折算后不超过 budget_tokens”的最大原始 token 数。
+def max_raw_tokens_for_calibrated_budget(
+    budget_tokens: int,
+    calibration: CompactRequestCalibration | None,
+) -> int:
+    budget = max(0, int(budget_tokens or 0))
+    if calibration is None:
+        return budget
+    observed_raw = int(calibration.raw_estimated_tokens or 0)
+    provider_input = int(calibration.provider_input_tokens or 0)
+    if observed_raw <= 0 or provider_input <= 0:
+        return budget
+    conservative_input = max(provider_input, (observed_raw + 1) // 2)
+    max_scaled = (budget * observed_raw) // conservative_input
+    if calibration.calibration_scope == CALIBRATION_SCOPE_OWNER_RATIO:
+        return max_scaled
+    max_grown = max(0, observed_raw + budget - provider_input)
+    if calibration.calibration_scope == CALIBRATION_SCOPE_DURABLE_THREAD:
+        return max_scaled if max_scaled < observed_raw else min(max_scaled, max_grown)
+    return max_grown if budget >= provider_input else min(observed_raw - 1, max_scaled)
+
+
+# LLM: 工具 schema 权重是原始估算值，这里先把“当前投影与目标预算的差”全部换算到原始空间，绝不把校准差值直接与原始权重加减。
+# 函数用途: 在同一原始空间里计算当前投影相对目标预算的超出量（可为负，表示仍有原始余量）。
+def raw_over_target_tokens(
+    *,
+    projected_tokens: int,
+    target_tokens: int,
+    calibration: CompactRequestCalibration | None = None,
+    raw_projected_tokens: int | None = None,
+) -> int:
+    if calibration is None:
+        return int(projected_tokens) - int(target_tokens)
+    observed_raw = int(calibration.raw_estimated_tokens or 0)
+    provider_input = int(calibration.provider_input_tokens or 0)
+    if observed_raw <= 0 or provider_input <= 0:
+        return int(projected_tokens) - int(target_tokens)
+    raw_target = max_raw_tokens_for_calibrated_budget(target_tokens, calibration)
+    if type(raw_projected_tokens) is int and raw_projected_tokens >= 0:
+        raw_current = raw_projected_tokens
+    else:
+        raw_current = max_raw_tokens_for_calibrated_budget(projected_tokens, calibration)
+    return raw_current - raw_target
+
+
 __all__ = [
     "CALIBRATION_SCOPE_CURRENT_RUN",
     "CALIBRATION_SCOPE_DURABLE_THREAD",
     "CALIBRATION_SCOPE_OWNER_RATIO",
     "CompactRequestCalibration",
     "calibrated_compact_request_tokens",
+    "max_raw_tokens_for_calibrated_budget",
+    "raw_over_target_tokens",
     "raw_token_excess",
 ]

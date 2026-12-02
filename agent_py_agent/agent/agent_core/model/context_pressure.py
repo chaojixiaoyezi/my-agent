@@ -545,13 +545,17 @@ def rebase_provider_context_observation(
     calibration: CompactRequestCalibration | None,
     raw_estimated_tokens: int,
     calibrated_tokens: int,
+    context_surface_fingerprint: str | None = None,
 ) -> bool:
     state = getattr(params, "live_archive_state", None)
     if not isinstance(state, dict) or calibration is None:
         return False
     raw = max(0, int(raw_estimated_tokens or 0))
     calibrated = max(0, int(calibrated_tokens or 0))
-    fingerprint = str(calibration.context_surface_fingerprint or "").strip()
+    fingerprint = str(
+        (context_surface_fingerprint if context_surface_fingerprint is not None else calibration.context_surface_fingerprint)
+        or ""
+    ).strip()
     if raw <= 0 or calibrated <= 0 or not fingerprint:
         return False
     state[_PROVIDER_CONTEXT_OBSERVATION_KEY] = {
