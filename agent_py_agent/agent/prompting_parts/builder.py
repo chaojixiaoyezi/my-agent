@@ -61,7 +61,7 @@ _SKILL_CATALOG_DEGRADED = "# Available Skills\n- catalog_state: degraded (skill_
 # 沟通节奏只交给主模型判断；不创建计时器、额外采样或机器完成门，也不要求逐工具重复说明。
 _ASSISTANT_PROGRESS_GUIDANCE = (
     "执行中沟通：复杂执行任务开始时，用一两句说明第一步；有新发现、调整方向或重要编辑、验证前，"
-    "简短说明已确认的发现和下一步。连续探索中，有正常模型采样机会时，以约 30–60 秒为软目标给出有信息的新进展；"
+    "简短说明已确认的发现和下一步，并在同一响应中发出下一步工具调用。"
     "不为汇报额外请求模型，不机械地每个工具前说一句，不重复空话。"
     "说明只能基于真实上下文，不把工具名、计时心跳或内部思考当作过程说明。"
     "仍有可推进的工作时，说明后在同一轮继续调用相应工具，不把进度句当作最终交付。"
@@ -639,33 +639,6 @@ def _resolve_prompt_file(root: Path, name: str) -> tuple[Path, str, bool]:
         if not workspace_path.is_file() or workspace_path.resolve(strict=False) == builtin.resolve(strict=False):
             return builtin, f"builtin:{_LEGACY_DEFAULT_PROMPT}", True
     return workspace_path, str(workspace_path.resolve(strict=False)), False
-
-
-# LLM: 调用方已完成来源解析；这里只读一次正文，缺少必需builtin资源仍抛异常，不缓存内容。
-# 函数用途: 共用去重列表和单文件入口的读取与错误处理。
-def _read_resolved_prompt_file(path: Path, source: str, required: bool) -> str | None:
-    is_builtin = source.startswith(_BUILTIN_PROMPT_PREFIX)
-    text: str | None = None
-    try:
-        if path.is_file():
-            text = path.read_text(encoding="utf-8")
-            if is_builtin:
-                with _BUILTIN_PROMPT_CACHE_LOCK:
-                    if len(_BUILTIN_PROMPT_TEXT_CACHE) >= _BUILTIN_PROMPT_CACHE_MAX_ENTRIES and source not in _BUILTIN_PROMPT_TEXT_CACHE:
-                        _BUILTIN_PROMPT_TEXT_CACHE.pop(next(iter(_BUILTIN_PROMPT_TEXT_CACHE)))
-                    _BUILTIN_PROMPT_TEXT_CACHE[source] = text
-    except OSError:
-        text = None
-
-    if text is None and is_builtin:
-        with _BUILTIN_PROMPT_CACHE_LOCK:
-            text = _BUILTIN_PROMPT_TEXT_CACHE.get(source)
-
-    if text is not None:
-        return f"# Prompt File: {source}\n" + text
-    if required:
-        raise FileNotFoundError(f"内置 prompt 资源不存在: {source} ({path})")
-    return None
 
 
 # LLM: 仅允许随包prompts目录下的相对路径，拒绝空路径、绝对路径或父目录逃逸。

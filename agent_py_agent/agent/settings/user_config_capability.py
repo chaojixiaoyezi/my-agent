@@ -273,6 +273,12 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
         validate=_non_negative_int,
         effect=EFFECT_IMMEDIATE,
     ),
+    "task_progress_auto_continue_max_retries": TunableSpec(
+        key="task_progress_auto_continue_max_retries",
+        describe="普通回合清单仍有可执行项时的轮内自动续跑次数（默认 3，0 关闭）",
+        validate=_non_negative_int,
+        effect=EFFECT_IMMEDIATE,
+    ),
     "technical_cutoff_continuation_max_count": TunableSpec(
         key="technical_cutoff_continuation_max_count",
         describe="宿主技术截断后单次任务最多允许的续跑片数（默认 3；0 = 不限制）",

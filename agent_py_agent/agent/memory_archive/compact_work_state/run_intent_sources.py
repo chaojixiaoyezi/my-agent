@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -12,12 +13,12 @@ from ...runtime_errors import DataCorruptionError, runtime_error_report
 from ...subagents.services.agent_run_state import read_agent_state_payload
 
 
-def compact_run_intent_payload(roots: list[Path]) -> dict[str, Any]:
+def compact_run_intent_payload(roots: list[Path], *, reader: Callable | None = None) -> dict[str, Any]:
     reference_roots: list[str] = []
     desired_outputs: list[str] = []
     load_errors: list[dict[str, Any]] = []
     for root in roots:
-        intent, load_error = _run_intent_from_task_json_report(root / "task.json")
+        intent, load_error = _run_intent_from_task_json_report(root / "task.json", reader=reader)
         if load_error:
             load_errors.append(load_error)
         reference_roots.extend(_payload_items(intent.get("reference_roots")))
@@ -28,10 +29,16 @@ def compact_run_intent_payload(roots: list[Path]) -> dict[str, Any]:
     return payload
 
 
-def _run_intent_from_task_json_report(path: Path) -> tuple[dict[str, Any], dict[str, Any] | None]:
+def _run_intent_from_task_json_report(path: Path, *, reader: Callable | None = None) -> tuple[dict[str, Any], dict[str, Any] | None]:
     if not path.exists():
         return {}, None
-    payload, load_error = _read_task_json_payload_report(path)
+    if reader is None:
+        payload, load_error = _read_task_json_payload_report(path)
+    else:
+        try:
+            payload, load_error = reader(path), None
+        except (OSError, ValueError) as exc:
+            payload, load_error = {}, _task_json_load_error(exc, path)
     if load_error:
         return {}, load_error
     intent = payload.get("run_intent") if isinstance(payload, dict) else None

@@ -106,6 +106,7 @@ class ToolLoopRepairCounters:
     # 背靠背「只思考截断」（零可见正文、零工具输出就顶到输出上限）的连续次数；任何别的响应都清零。
     #   不是累计预算，只用来识别同一轮里连续的无进展失控生成（见 _CONSECUTIVE_THINKING_ONLY_TRUNCATION_STOP_COUNT）。
     thinking_only_truncation_streak: int = 0
+    task_progress_auto_continuations: int = 0
 
 
 # LLM: 截断续跑与"分块写纠偏"是两件事：前者针对最终答复被输出上限截断，后者针对工具参数被截断。
@@ -1322,6 +1323,18 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
                 "continue" if receipt_action == "repair" else "break",
                 None if receipt_action == "repair" else receipt_response, [], request.counters,
             )
+        if response_text and not length_truncated and _continue_open_task_progress(request):
+            if _pack_closeout_cancelled(request):
+                return _cancelled_closeout_decision(request)
+            count = request.counters.task_progress_auto_continuations + 1
+            request.params.tool_context.append(
+                f"[task-progress-continue {count}]\n"
+                "本轮 task_progress 仍有待办或进行中项目。请从清单接着执行下一项，"
+                "用原 id 更新实际进度；工作完成或确实需要等待用户时再回复。"
+            )
+            return ToolLoopResponseDecision(
+                "continue", None, [], fast_replace(request.counters, task_progress_auto_continuations=count)
+            )
         # 交付出口（唯一）：若上一枪还有"已产生但没交付"的合法正文，按到达顺序无损并进这次交付；
         # 交付对象仍取自本轮，因此 final_prompt/final_response/usage 的来源同一。没有前导段落时
         # 原样返回 final_response（对象同一，零开销）。
@@ -1350,6 +1363,69 @@ def _no_tool_calls_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDec
         )
     final = protected_tool_marker_block_response(request.response.backend)
     return ToolLoopResponseDecision("break", final, [], request.counters)
+
+
+def _continue_open_task_progress(request: _NoToolCallsRequest) -> bool:
+    """只采纳本轮 Todo 代次，沿现有后台交接检查是否已经安排唤醒。"""
+    agent, params = request.agent, request.params
+    if (
+        not agent.config.enable_tools
+        or getattr(params, "context_scope", "default") not in {"default", "conversation"}
+        or getattr(request.response, "stop_reason", "") not in {"stop", "end_turn", "stop_sequence", "completed"}
+        or request.counters.task_progress_auto_continuations
+        >= getattr(agent.config, "task_progress_auto_continue_max_retries", 0)
+    ):
+        return False
+
+    from ...subagents.manager import creation_run_index
+    from ...subagents.services.persistence.run_index import SubagentRunIndexUnavailable
+    from ...task_progress import read_task_progress_report, task_progress_open_for_generation
+    from ..runtime.owner_roots import runtime_owner_root
+    from ..runtime.task_identity import progress_display_generation_id, progress_ledger_id
+    from .completion import _delegated_work_task_id
+
+    active = getattr(agent, "_current_run_params", None) or params
+    generation = progress_display_generation_id(agent, active)
+    ledger_id = progress_ledger_id(agent, active)
+    if not generation or not ledger_id:
+        return False
+    progress, error = read_task_progress_report(runtime_owner_root(agent), ledger_id)
+    if error or not task_progress_open_for_generation(progress, generation):
+        return False
+    task_id = _delegated_work_task_id(active)
+    try:
+        index = creation_run_index(getattr(agent, "subagents", None), repair_under_creation_guard=False)
+        if index is not None:
+            scopes = {task_id, str(getattr(active, "run_id", "") or ""), generation} - {""}
+            if index.active_counts(scopes, generation)[1]:
+                return False
+        return not _task_progress_has_process_wake(agent, active, task_id)
+    except SubagentRunIndexUnavailable:
+        # 后台权威暂不可读时沿原收口，避免与可能已排队的生命周期事件竞争。
+        return False
+
+
+def _task_progress_has_process_wake(agent: object, params: object, task_id: str) -> bool:
+    from ...conversation.process_events import (
+        _agent_process_root,
+        _record_owned_elsewhere,
+        process_completion_target,
+    )
+    from ...tooling.process_session_store import ProcessSessionStore
+
+    target = process_completion_target(agent, params)
+    if not target or not task_id or target["task_id"] != task_id:
+        return False
+    root = _agent_process_root(agent)
+    if root is None:
+        return False
+    report = ProcessSessionStore(root).list_pending_completion_records_report(task_id=task_id)
+    for record in report.records:
+        stored = record["completion_target"]
+        if (not record.get("stop_requested") and record.get("status") != "unknown"
+                and all(stored.get(key) == target[key] for key in ("store_root", "thread_id", "task_id"))):
+            return True
+    return any(not _record_owned_elsewhere(error, task_id, target["store_root"]) for error in report.load_errors)
 
 
 # LLM: 能力包 v2 块 3 的收尾核验：只在子代理交付闸没拦时运行，复用同一个返工通道（追加宿主提示后 continue）；

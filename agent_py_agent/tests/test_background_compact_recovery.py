@@ -503,12 +503,13 @@ def _http_with_live_summary(monkeypatch, *, backend: str, on_business, is_summar
     business, probes = _http(monkeypatch, backend=backend, on_business=on_business)
     original_post = http.post_json
     live_summary = (
-        "[compact-live-handoff.v1]\n"
-        "current_progress: 已完成先前工具材料核对，继续基于关键结论推进。\n"
-        "user_constraints: 保持原任务目标，仅基于已核对事实作答。\n"
-        f"completed: {completed}\n"
-        "failures: 无工具失败。\n"
-        "unresolved: 等待结合新请求继续输出最终结果。\n"
+        "[compact-live-handoff.v2]\n"
+        "user_requirements: 保持原任务目标，仅基于已核对事实作答。\n"
+        "key_files: none\n"
+        f"verified_results: {completed}\n"
+        "errors_and_side_effects: 无工具失败。\n"
+        "pending_user_requests: 等待结合新请求继续输出最终结果。\n"
+        "current_work: 已完成先前工具材料核对，继续基于关键结论推进。\n"
         "next_step: 直接继续当前任务。"
     )
 

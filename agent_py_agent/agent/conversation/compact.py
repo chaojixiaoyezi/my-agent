@@ -13,6 +13,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from copy import deepcopy
@@ -102,7 +103,11 @@ from .message_replay import (
     filtered_message_rows,
     message_rows_iterator,
 )
-from .message_selection import MessageSelectorFactory, select_message_snapshot
+from .message_selection import (
+    MessageSelectorFactory,
+    _SegmentedMessageSnapshotRows,
+    select_message_snapshot,
+)
 from .models import (
     ConversationCompactCommit,
     ConversationThread,
@@ -111,6 +116,7 @@ from .models import (
 )
 from .native_history import (
     CANONICAL_NATIVE_MESSAGES_METADATA_KEY,
+    CANONICAL_NATIVE_MESSAGES_SCHEMA,
     _row_turn_identity,
     canonical_native_messages_from_metadata,
     iter_provider_history_messages_from_rows,
@@ -481,6 +487,10 @@ def load_conversation_compact_source(
             if selector_factory is not None:
                 raise ValueError("Compact row selection requires scope")
             pending = _without_current_request_suffix(_uncompacted_conversation_rows(store, thread), exclude_request_id)
+            from .compact_summary_view import CompactSummaryView
+
+            view = CompactSummaryView(operation_evidence=thread.compact_operation_evidence or {})
+            pending = _fold_compact_tail(pending, view.folded_tool_result_messages())
             return ConversationCompactSource(thread, tuple(pending), runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}))
         from .compact_summary_view import (
             AppliedCompactContext,
@@ -511,6 +521,7 @@ def load_conversation_compact_source(
                 _compact_integrity_failures.pop(
                     (thread.thread_id, str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0)), None)
         pending = _without_current_request_suffix(selected, exclude_request_id)
+        pending = _fold_compact_tail(pending, view.folded_tool_result_messages())
         return ConversationCompactSource(
             thread, pending, runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}),
             compact_context=AppliedCompactContext(thread.thread_id, scope, view),
@@ -954,6 +965,7 @@ def _select_compact_partition(request, partitions, protected_suffix):
     for compact_rows, ordinary_tail in partitions:
         raise_if_compact_interrupted(request.interrupt_check)
         tail = concatenate_message_rows((ordinary_tail, protected_suffix))
+        tail = _fold_compact_tail(tail, _compact_tail_fold_ids(tail))
         projection = project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, '', tail, {}, {},
             request.policy.trigger_tokens, True, measure_only=True,
@@ -965,6 +977,100 @@ def _select_compact_partition(request, partitions, protected_suffix):
         if tokens + reserve <= request.policy.recovery_target_tokens:
             return compact_rows, ordinary_tail
     return partitions[-1]
+
+
+_COMPACT_VERBATIM_TOOL_RESULTS = 4
+
+
+class _FoldedCompactTailProjection:
+    def __iter__(self):
+        with closing(super().__iter__()) as rows:
+            for row in rows:
+                yield _fold_compact_tool_results(row) if row.message_id in self.folded_ids else row
+
+
+@dataclass(frozen=True, eq=False)
+class _FoldedCompactTail(_FoldedCompactTailProjection, MessageSnapshotRows):
+    folded_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, eq=False)
+class _FoldedSegmentedCompactTail(_FoldedCompactTailProjection, _SegmentedMessageSnapshotRows):
+    folded_ids: frozenset[str] = frozenset()
+
+
+def _compact_tail_fold_ids(rows: Sequence[MessageLogEntry]) -> frozenset[str]:
+    return frozenset(
+        row.message_id for row in rows
+        if row.role == "assistant" and row.metadata.get("turn_end_reason") == "completed"
+        and row.metadata.get("assistant_part_id", "final") == "final"
+        and _terminal_externalized_results(row)
+    )
+
+
+def _fold_compact_tail(rows: Sequence[MessageLogEntry], ids: frozenset[str]) -> Sequence[MessageLogEntry]:
+    if not ids:
+        return rows
+    if isinstance(rows, (_FoldedCompactTail, _FoldedSegmentedCompactTail)):
+        return replace(rows, folded_ids=rows.folded_ids | ids)
+    if type(rows) is _SegmentedMessageSnapshotRows:
+        return _FoldedSegmentedCompactTail(
+            **{item.name: getattr(rows, item.name) for item in fields(rows)}, folded_ids=ids,
+        )
+    if type(rows) is MessageSnapshotRows:
+        return _FoldedCompactTail(**{item.name: getattr(rows, item.name) for item in fields(rows)}, folded_ids=ids)
+    return tuple(_fold_compact_tool_results(row) if row.message_id in ids else row for row in rows)
+
+
+def _terminal_externalized_results(row: MessageLogEntry) -> dict:
+    metadata = row.metadata.get(TERMINAL_TOOL_FOLD_METADATA_KEY)
+    values = metadata.get("externalized_results") if isinstance(metadata, dict) else None
+    return values if isinstance(values, dict) else {}
+
+
+def _fold_compact_tool_results(row: MessageLogEntry) -> MessageLogEntry:
+    """只缩短已有可读外置件且配对唯一的旧结果，保留规范原始信封。"""
+    refs = _terminal_externalized_results(row)
+    envelope = row.metadata.get(CANONICAL_NATIVE_MESSAGES_METADATA_KEY)
+    if not refs or not isinstance(envelope, dict) or envelope.get("schema") != CANONICAL_NATIVE_MESSAGES_SCHEMA:
+        return row
+    messages = envelope.get("messages")
+    if not isinstance(messages, (list, tuple)):
+        return row
+    calls: Counter[str] = Counter()
+    results: Counter[str] = Counter()
+    pairs: list[tuple[int, int, str]] = []
+    for message_index, message in enumerate(messages):
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        for index, block in enumerate(message["content"]):
+            if not isinstance(block, dict):
+                continue
+            if message.get("role") == "assistant" and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                calls[block["id"]] += 1
+            if message.get("role") == "user" and block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                key = block["tool_use_id"]
+                results[key] += 1
+                if calls[key]:
+                    pairs.append((message_index, index, key))
+    projected = list(messages)
+    edited: dict[int, list] = {}
+    for message_index, index, key in pairs[:-_COMPACT_VERBATIM_TOOL_RESULTS]:
+        ref_row = refs.get(key)
+        ref = ref_row.get("artifact_ref") if isinstance(ref_row, dict) else None
+        block = projected[message_index]["content"][index]
+        if (calls[key] != 1 or results[key] != 1 or not isinstance(block.get("content"), str)
+                or not isinstance(ref, str) or not 0 < len(ref) <= 1024 or not ref.isprintable()):
+            continue
+        if message_index not in edited:
+            edited[message_index] = list(projected[message_index]["content"])
+        content = edited[message_index]
+        content[index] = {**content[index], "content": f"[Archive Ref: artifact_ref={ref}; read_artifact]"}
+    if not edited:
+        return row
+    for message_index, content in edited.items():
+        projected[message_index] = {**projected[message_index], "content": content}
+    return replace(row, metadata={**row.metadata, CANONICAL_NATIVE_MESSAGES_METADATA_KEY: {**envelope, "messages": projected}})
 
 
 # LLM: 对强行或承压压缩，历史失败回合（执行前崩溃且无助手文本）的超大原生信封只提取有界前缀（4000字符），
@@ -1410,6 +1516,10 @@ def _prepare_compact_candidate_summary(
     base_evidence = (request.compact_context.view.operation_evidence if request.compact_context is not None
                      else request.thread.compact_operation_evidence)
     evidence = _merge_compact_operation_evidence(base_evidence, compact_rows)
+    folded_ids = _compact_tail_fold_ids(retained_tail)
+    if folded_ids:
+        evidence["folded_tool_result_message_ids"] = sorted(folded_ids)
+        retained_tail = _fold_compact_tail(retained_tail, folded_ids)
     media_decision_box: list[CompactMediaDecision | None] = [media_decision]
     media_outcome: list[CompactMediaDecision] = []
     landmark_outcome: list[_LandmarkRebuild] = []
@@ -2273,10 +2383,17 @@ def _finish_summary(finish: _SummaryFinish, summary: str) -> str:
             # 机械回退也不能丢掉已经花请求换来的图中要点。
             summary = f"{summary}\n\n附件内容要点：\n{finish.media_digest}"
     trailing = _summary_trailing(finish, mechanical)
+    from ..memory_archive.compact_semantic_summary import render_tool_anchors
+
+    redactor = landmark_redactor(finish.agent, finish.call.thread_id)
+    evidence = finish.operation_evidence
+    anchors = render_tool_anchors(evidence.get("observed_tool_paths", [])[-5:], evidence.get("unresolved_tool_outputs", []))
+    if anchors:
+        trailing = f"\n\n{redactor(anchors)}{trailing}"
     options, semantic = landmark_options(finish.agent), semantic_summary_text(summary)
     source = landmark_source(
         finish.previous_summary, finish.foreground_rows,
-        redact=landmark_redactor(finish.agent, finish.call.thread_id),
+        redact=redactor,
     )
     rendered = render_landmarked_summary(semantic, source, options)
     if finish.call.landmark_outcome is not None:
@@ -2572,11 +2689,18 @@ def _merge_compact_operation_evidence(
     operation_count = _nonnegative_int(prior.get("operation_count"))
     counts = _operation_counts(prior.get("counts"))
     events = _operation_events(prior.get("events"))
+    failures = list(prior.get("unresolved_tool_outputs") or [])[-5:]
     for row in rows:
         if row.role != "assistant" or is_audit_background_transcript_entry(row):
             continue
         assistant_message_count += 1
         metadata = row.metadata if isinstance(row.metadata, dict) else {}
+        for item in _terminal_externalized_results(row).values():
+            if isinstance(item, dict) and isinstance(ref := item.get("artifact_ref"), str) and 0 < len(ref) <= 1024 and ref.isprintable():
+                code = item.get("error_code")
+                if isinstance(code, str) and 0 < len(code) <= 128 and code.isprintable():
+                    failures = [entry for entry in failures if isinstance(entry, dict) and entry.get("artifact_ref") != ref]
+                    failures = [*failures, {"artifact_ref": ref, "code": code}][-5:]
         raw = metadata.get("operation_verification")
         if (
             not isinstance(raw, dict)
@@ -2617,6 +2741,7 @@ def _merge_compact_operation_evidence(
         ),
         "events": events,
         "observed_tool_paths": merge_compact_tool_refs(prior.get("observed_tool_paths"), rows),
+        **({"unresolved_tool_outputs": failures} if failures else {}),
     }
 
 

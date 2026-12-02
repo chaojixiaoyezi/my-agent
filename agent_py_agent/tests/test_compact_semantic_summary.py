@@ -51,12 +51,13 @@ from agent_py_agent.tests._tool_runtime_harness import (
 )
 
 _SUMMARY_MARK = "[compact-semantic-summary]"
-_VALID_LIVE_SUMMARY = """[compact-live-handoff.v1]
-current_progress: 已读取状态文件并完成第一轮核对。
-user_constraints: 继续 /srv/project，不要重新找路径。
-completed: 保留 /srv/project 与 req_exact_123。
-failures: none
-unresolved: 仍需运行定向测试并核对输出。
+_VALID_LIVE_SUMMARY = """[compact-live-handoff.v2]
+user_requirements: 继续 /srv/project，不要重新找路径。
+key_files: none
+verified_results: 保留 /srv/project 与 req_exact_123。
+errors_and_side_effects: none
+pending_user_requests: 仍需运行定向测试并核对输出。
+current_work: 已读取状态文件并完成第一轮核对。
 next_step: 从当前检查点继续测试，不重复已完成读取。"""
 
 
@@ -1056,21 +1057,23 @@ def _seed(carried: list[dict[str, object]]) -> RuntimeToolLoopSeed:
 
 
 # ---------------------------------------------------------------------------
-# P1-1：超长 live 交接先按 v1 六段拟合、再复验；不再整体头裁把 failures/unresolved/next_step 丢掉
+# P1-1：超长 live 交接按七段拟合、再复验，保留错误、未决请求和下一步。
 # ---------------------------------------------------------------------------
 
-_V1_LABELS = ("current_progress:", "user_constraints:", "completed:", "failures:", "unresolved:", "next_step:")
+_HANDOFF_LABELS = ("user_requirements:", "key_files:", "verified_results:", "errors_and_side_effects:",
+                   "pending_user_requests:", "current_work:", "next_step:")
 
 
-# 函数用途: 生成一份合法、各段都在行首的超长 v1 交接；completed_chars/protected_chars 控制各段长度。
+# 函数用途: 生成一份合法、各段都在行首的超长交接。
 def _long_live_summary(*, completed_chars: int = 15_000, protected_chars: int = 200) -> str:
     return "\n".join([
-        "[compact-live-handoff.v1]",
-        "current_progress: 正在核对第 9 集分镜，" + "进度细节" * 300,
-        "user_constraints: 全权交给你；不要中途停；心疼积分。" + "约" * protected_chars,
-        "completed: " + "已完成镜头 /srv/drama/ep08/shot.mp4；" * (completed_chars // 30),
-        "failures: 审核拒绝 MODERATION_REJECTED shot-17，已标 blocked。" + "败" * protected_chars,
-        "unresolved: shot-17 需要用户授权替换素材。" + "悬" * protected_chars,
+        "[compact-live-handoff.v2]",
+        "user_requirements: 全权交给你；不要中途停；心疼积分。" + "约" * protected_chars,
+        "key_files: /srv/drama/ep08/shot.mp4",
+        "verified_results: " + "已完成镜头 /srv/drama/ep08/shot.mp4；" * (completed_chars // 30),
+        "errors_and_side_effects: 审核拒绝 MODERATION_REJECTED shot-17，已标 blocked。" + "败" * protected_chars,
+        "pending_user_requests: shot-17 需要用户授权替换素材。" + "悬" * protected_chars,
+        "current_work: 正在核对第 9 集分镜，" + "进度细节" * 300,
         "next_step: 继续生成 ep09 shot-18，再回到 shot-17。" + "下" * protected_chars,
     ])
 
@@ -1082,19 +1085,19 @@ def _live_summary_for(text: str, *, max_output_chars: int = 12_000) -> str:
         task_prompt="继续原任务", max_output_chars=max_output_chars))
 
 
-def test_long_valid_live_handoff_keeps_all_six_sections_within_limit() -> None:
+def test_long_valid_live_handoff_keeps_all_seven_sections_within_limit() -> None:
     original = _long_live_summary()
     assert len(original) > 17_000
     summary = _live_summary_for(original)
     assert summary.startswith(_SUMMARY_MARK)
     body = summary.split("\n", 1)[1]
     assert len(body) <= 12_000
-    positions = [body.find(label) for label in _V1_LABELS]
+    positions = [body.find(label) for label in _HANDOFF_LABELS]
     assert min(positions) >= 0 and positions == sorted(positions)
-    for label in ("user_constraints:", "failures:", "unresolved:", "next_step:"):
+    for label in ("user_requirements:", "errors_and_side_effects:", "pending_user_requests:", "next_step:"):
         line = next(row for row in original.splitlines() if row.startswith(label))
         assert line in body, label  # 受保护的四段逐字保留
-    assert "…[section clipped " in body.split("failures:", 1)[0]  # 只裁了 completed/current_progress
+    assert "…[section clipped " in body.split("errors_and_side_effects:", 1)[0]
 
 
 def test_oversized_protected_sections_shrink_after_completed_and_keep_next_step_last() -> None:
@@ -1102,14 +1105,13 @@ def test_oversized_protected_sections_shrink_after_completed_and_keep_next_step_
     assert len(original) > 16_000
     body = _live_summary_for(original).split("\n", 1)[1]
     assert len(body) <= 12_000
-    positions = [body.find(label) for label in _V1_LABELS]
+    positions = [body.find(label) for label in _HANDOFF_LABELS]
     assert min(positions) >= 0 and positions == sorted(positions)
-    for label in ("next_step:", "user_constraints:"):
+    for label in ("next_step:", "user_requirements:"):
         line = next(row for row in original.splitlines() if row.startswith(label))
         assert line in body, label
-    # 缩减顺序：completed、current_progress 到底后依次 unresolved、failures；user_constraints 与 next_step 最后才动。
-    unresolved = body.split("unresolved:", 1)[1].split("next_step:", 1)[0]
-    failures = body.split("failures:", 1)[1].split("unresolved:", 1)[0]
+    unresolved = body.split("pending_user_requests:", 1)[1].split("current_work:", 1)[0]
+    failures = body.split("errors_and_side_effects:", 1)[1].split("pending_user_requests:", 1)[0]
     assert "…[section clipped " in unresolved and "…[section clipped " in failures
     assert "MODERATION_REJECTED shot-17" in failures  # 裁剪保留段首
 
@@ -1122,10 +1124,10 @@ def test_short_valid_live_handoff_is_accepted_byte_identical() -> None:
 @pytest.mark.parametrize("shape", ["inline_labels", "duplicate_label"])
 def test_long_handoff_without_unique_line_start_labels_uses_mechanical_fallback(shape) -> None:
     if shape == "inline_labels":
-        text = ("[compact-live-handoff.v1] current_progress: 进行中 user_constraints: 保留 completed: "
-                + "已完成；" * 5_000 + " failures: none unresolved: 待核对 next_step: 继续")
+        text = ("[compact-live-handoff.v2] user_requirements: 保留 key_files: none verified_results: "
+                + "已完成；" * 5_000 + " errors_and_side_effects: none pending_user_requests: 待核对 current_work: 进行中 next_step: 继续")
     else:
-        text = _long_live_summary() + "\ncompleted: 重复的标签行"
+        text = _long_live_summary() + "\nverified_results: 重复的标签行"
     summary = _live_summary_for(text)
     assert summary.startswith("[compact-mechanical-fallback]")
     assert "provider_summary_section_fit_failed" in summary
@@ -1136,7 +1138,7 @@ def test_long_handoff_without_unique_line_start_labels_uses_mechanical_fallback(
 _PREVIOUS_NEXT_STEP = "next_step: 打开 reports/q3/summary.xlsx 核对合计行。"
 
 
-# 函数用途: 把超长 v1 交接的一段换成给定行（None 表示连标签整段删掉），经真实 live 摘要入口收尾，带上一代摘要。
+# 函数用途: 把超长交接的一段换成给定行（None 表示连标签整段删掉），经真实 live 摘要入口收尾，带上一代摘要。
 def _oversized_live_summary_with(label: str, replacement: str | None) -> str:
     lines = _long_live_summary().splitlines()
     index = next(position for position, row in enumerate(lines) if row.startswith(label))
@@ -1150,8 +1152,8 @@ def _oversized_live_summary_with(label: str, replacement: str | None) -> str:
 
 @pytest.mark.parametrize(("label", "replacement", "reason"), [
     ("next_step:", "next_step:", "provider_summary_section_fit_failed"),
-    ("failures:", "failures:  \t", "provider_summary_section_fit_failed"),
-    ("unresolved:", "unresolved:\n", "provider_summary_section_fit_failed"),
+    ("errors_and_side_effects:", "errors_and_side_effects:  \t", "provider_summary_section_fit_failed"),
+    ("pending_user_requests:", "pending_user_requests:\n", "provider_summary_section_fit_failed"),
     ("next_step:", None, "provider_invalid_summary_shape"),
 ])
 def test_oversized_handoff_with_a_blank_or_missing_section_keeps_the_previous_next_step(

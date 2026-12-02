@@ -207,15 +207,16 @@ def _record_large_write_calls(
 
 
 def _valid_live_handoff(label: str = "") -> str:
-    """Return the complete six-field live Compact schema used by production."""
+    """Return the complete live Compact schema used by production."""
 
     return (
-        "[compact-live-handoff.v1]\n"
-        f"current_progress: 摘要-{label or '当前'}；继续原项目；已恢复缺失用例。\n"
-        "user_constraints: 使用真实 rg=/opt/reference/rg，不重新寻找路径，保留现有实现。\n"
-        "completed: 已读取 checkpoint、核对结构化工具结果并确认已有写入。\n"
-        "failures: 旧摘要夹具不完整，已改用当前六字段交接合同。\n"
-        "unresolved: 仍需扩展剩余用例并运行定向测试。\n"
+        "[compact-live-handoff.v2]\n"
+        "user_requirements: 使用真实 rg=/opt/reference/rg，不重新寻找路径，保留现有实现。\n"
+        "key_files: none\n"
+        "verified_results: 已读取 checkpoint、核对结构化工具结果并确认已有写入。\n"
+        "errors_and_side_effects: 旧摘要夹具不完整，已更新。\n"
+        "pending_user_requests: 仍需扩展剩余用例并运行定向测试。\n"
+        f"current_work: 摘要-{label or '当前'}；继续原项目；已恢复缺失用例。\n"
         "next_step: 从现有 checkpoint 继续，不重复已完成读取和路径发现。"
     )
 

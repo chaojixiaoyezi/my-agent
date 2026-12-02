@@ -162,9 +162,14 @@ def _tool_record(*, turn_id="model-A-1", evidence="TASK_A_TOOL_EVIDENCE"):
 # 函数用途: 提供带可追踪材料的无网络活动回合摘要。
 def _live_summary():
     return (
-        "[compact-live-handoff.v1]\ncurrent_progress: TASK_A_TOOL_EVIDENCE\n"
-        "user_constraints: 保持原任务范围\ncompleted: 已读文件\nfailures: 无\n"
-        "unresolved: 继续核对\nnext_step: 检查下一项"
+        "[compact-live-handoff.v2]\n"
+        "user_requirements: 保持原任务范围\n"
+        "key_files: none\n"
+        "verified_results: 已读文件\n"
+        "errors_and_side_effects: 无\n"
+        "pending_user_requests: 继续核对\n"
+        "current_work: TASK_A_TOOL_EVIDENCE\n"
+        "next_step: 检查下一项"
     )
 
 

@@ -9,6 +9,7 @@ from pathlib import Path
 from typing import Any
 
 from ...common.value_parsing import dedupe_strings
+from ..compact import ScopedActivityReader
 from ..compact_tool_output_refs import tool_call_refs, tool_output_artifact_refs
 from ..schema import (
     RuntimeMemorySchemaOptions,
@@ -26,6 +27,7 @@ class WorkStateSnapshotRequest:
     now: str
     apply_id: str
     plan_id: str
+    scoped_activity_reader: ScopedActivityReader | None = None
 
 
 @dataclass(frozen=True)
@@ -83,7 +85,9 @@ def _base_snapshot(request: WorkStateSnapshotRequest, source_state: dict[str, An
         build_work_state_field_sources,
     )
 
-    field_sources = build_work_state_field_sources(WorkStateFieldSourceRequest(request.plan, source_state))
+    field_sources = build_work_state_field_sources(
+        WorkStateFieldSourceRequest(request.plan, source_state, request.scoped_activity_reader)
+    )
     # Current task/run facts are authoritative. Archive text is only a
     # fallback because it may contain a runner wrapper or an older turn.
     goal = field_sources.goal or source_state["goal"]

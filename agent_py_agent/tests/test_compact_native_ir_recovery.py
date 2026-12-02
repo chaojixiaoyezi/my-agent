@@ -215,12 +215,13 @@ def test_empty_transcript_native_ir_recovery_summarizes_full_result_once_and_sen
 # 函数用途: 让恢复摘要走真实模型摘要分支而非机械兜底，候选大小由真实摘要决定。
 def _live_handoff_text() -> str:
     return (
-        "[compact-live-handoff.v1]\n"
-        "current_progress: 已读取全部原始资料文件，并完成第一轮逐项核对，核对记录保存在工具账中。\n"
-        "user_constraints: 保留原始文件与已有记录，不改写任何资料，只输出核对结论。\n"
-        "completed: 多个原始资料文件均已通过 read_file 完整读取，读取结果已记录。\n"
-        "failures: 本轮没有工具失败。\n"
-        "unresolved: 还需要根据已读取的资料给出最终核对结论。\n"
+        "[compact-live-handoff.v2]\n"
+        "user_requirements: 保留原始文件与已有记录，不改写任何资料，只输出核对结论。\n"
+        "key_files: none\n"
+        "verified_results: 多个原始资料文件均已通过 read_file 完整读取，读取结果已记录。\n"
+        "errors_and_side_effects: 本轮没有工具失败。\n"
+        "pending_user_requests: 还需要根据已读取的资料给出最终核对结论。\n"
+        "current_work: 已读取全部原始资料文件，并完成第一轮逐项核对，核对记录保存在工具账中。\n"
         "next_step: 直接依据本摘要继续核对，不再重复读取同一批文件。"
     )
 

@@ -133,7 +133,7 @@ def rebind_task_progress_display_plan(
             "status": "generation_mismatch",
             "source_generation_id": source_generation,
         }
-    items = task_progress_display_items(source)
+    items = list(_task_progress_plan_items(source))
     item_ids = [
         str(item.get("id") or "").strip()
         for item in items
@@ -165,7 +165,7 @@ def rebind_task_progress_display_plan(
         }
     target_generation, _target_revision = task_progress_display_identity(written)
     target_items = {
-        str(item.get("id") or "") for item in task_progress_display_items(written)
+        str(item.get("id") or "") for item in _task_progress_plan_items(written)
     }
     if target_generation != generation or any(
         item_id not in target_items for item_id in item_ids
@@ -375,11 +375,11 @@ def with_task_progress_display_plan(
     values = item_ids if isinstance(item_ids, list | tuple) else ()
     selected = dedupe_strings(
         [
-            str(item).strip()[:128]
+            str(item).strip()
             for item in values
             if str(item or "").strip()
         ]
-    )[:_DISPLAY_PLAN_MAX_ITEM_COUNT]
+    )
     return {
         **dict(update),
         _DISPLAY_PLAN_UPDATE_KEY: {
@@ -398,12 +398,24 @@ def task_progress_display_items(progress: dict[str, Any]) -> list[dict[str, Any]
         progress,
         run_id=str(progress.get("run_id") or ""),
     )
-    items = [dict(item) for item in normalized.get("items", []) if isinstance(item, dict)]
-    plan = _normalize_display_plan(normalized.get(_DISPLAY_PLAN_KEY))
+    return [dict(item) for item in _task_progress_plan_items(normalized, limit=_DISPLAY_PLAN_MAX_ITEM_COUNT)]
+
+
+def task_progress_open_for_generation(progress: dict[str, Any], generation_id: str) -> bool:
+    """从已规范化的账本读取本代次全部明确登记的待办状态。"""
+    plan = progress.get(_DISPLAY_PLAN_KEY)
+    if not generation_id or not isinstance(plan, dict) or generation_id != plan.get("generation_id"):
+        return False
+    return any(item["status"] in {"pending", "in_progress"} for item in _task_progress_plan_items(progress))
+
+
+def _task_progress_plan_items(progress: dict[str, Any], *, limit: int | None = None):
+    plan = progress.get(_DISPLAY_PLAN_KEY)
     if not plan:
-        return items
-    selected_ids = set(plan["item_ids"])
-    return [item for item in items if str(item.get("id") or "") in selected_ids]
+        yield from progress["items"]
+        return
+    selected_ids = set(plan["item_ids"][:limit])
+    yield from (item for item in progress["items"] if item["id"] in selected_ids)
 
 
 # LLM: Surfaces need the opaque generation and monotonic plan revision only for
@@ -429,11 +441,11 @@ def _normalize_display_plan(value: object) -> dict[str, Any]:
     values = raw_ids if isinstance(raw_ids, list | tuple) else ()
     item_ids = dedupe_strings(
         [
-            str(item).strip()[:128]
+            str(item).strip()
             for item in values
             if str(item or "").strip()
         ]
-    )[:_DISPLAY_PLAN_MAX_ITEM_COUNT]
+    )
     try:
         revision = max(1, int(value.get("revision") or 1))
     except (TypeError, ValueError):
@@ -467,7 +479,7 @@ def _merge_display_plan(
         }
     merged_ids = dedupe_strings(
         [*current["item_ids"], *update["item_ids"]]
-    )[:_DISPLAY_PLAN_MAX_ITEM_COUNT]
+    )
     return {
         "generation_id": current["generation_id"],
         "revision": current["revision"] + (merged_ids != current["item_ids"]),
