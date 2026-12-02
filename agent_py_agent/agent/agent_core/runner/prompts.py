@@ -15,18 +15,23 @@ from ...settings.config import DEFAULT_DELEGATED_EXECUTION_PERSISTENCE
 from ...subagents import SubAgentExecutionContext
 from ...subagents.context_bundle import context_gate_prompt_lines
 from ...subagents.role_templates import (
+    CAPABILITY_REQUEST_TOOL,
     RECORD_LESSON_TOOL,
+    SHELL_SESSION_TOOLS,
     role_template_index_text,
     role_template_snapshot_for_role,
     template_for_role_identity,
 )
 from ...tooling.content_transport_policy import filesystem_text_mutation_rule
+from ...tooling.write_boundary import WRITE_TOOL_NAMES
 from ..orchestration.coordinator_policy import coordinator_execution_policy_lines
 from .prompt_context_summary import runner_context_summary_payload
 
 # 子代理默认 thought / plan 模板的权威位置；create_policy 派工链路只引用不复制。
 SUBAGENT_DEFAULT_THOUGHT = "根据父代理派工执行，并保留真实结果与引用。"
 SUBAGENT_DEFAULT_PLAN: tuple[str, ...] = ("理解目标", "执行任务", "核对真实结果", "交回结果和引用")
+# 本轮能直接落盘的工具：文件写工具、命令/终端会话和受控执行；快照里一个都没有就是只读运行。
+_WRITE_CAPABLE_TOOLS = frozenset({*WRITE_TOOL_NAMES, *SHELL_SESSION_TOOLS, "controlled_exec"})
 
 
 # LLM: 只保存宿主已采集的字符串；读取 refs 存在性和角色模板只发生在 prepare，不在纯 render 重读。
@@ -278,12 +283,7 @@ def _runner_execution_contract_lines(context: SubAgentExecutionContext) -> list[
         "- 检查与如实报告遵循 system 的验证纪律；宿主不会替你执行或裁定一套额外的机器验收。",
         "- 如果用户要求按钮、链接或图片不能失效，不要用 href=\"#\"、空锚点或不存在的 #id 假装可点击；"
         "页面内跳转必须指向真实存在的元素 id，按钮必须有真实交互或真实本地目标。",
-        "- 生成普通报告或中等长度文本时，优先用 write_file 的 content 字段完整写入。"
-        "生成长 CSS/JS/HTML、大段代码或长报告时，第一块用 mode=\"overwrite\"，后续使用 mode=\"append\" 分段写入。"
-        f"{filesystem_text_mutation_rule()}。PDF、XLSX、图片等二进制产物可用授权命令/脚本生成，"
-        "再用 write_file.data_base64 写入。",
-        "- write_file 会自动创建父目录；不要因为目标目录尚未创建就标记 BLOCKED。"
-        "普通输出路径按 workspace_root/path_access_mode 解析，只有危险目录或显式禁止路径才会被拒绝。",
+        *_write_guidance_lines(context),
         *read_ref_context_lines(context),
         *required_product_contract_lines(context),
         "- 需要当前工具目录之外的新工具、skill、MCP、网络或运行权限时，写 capability_request；"
@@ -303,6 +303,38 @@ def _runner_execution_contract_lines(context: SubAgentExecutionContext) -> list[
         lines.extend(_coordinator_execution_contract_lines())
     lines.extend(_a2a_handoff_lines(context))
     return lines
+
+
+# LLM: 写入指引只跟随本轮实际工具快照；角色模板 can_write、write_boundary/self_map 的写根都不是授权来源。
+#   只读运行不教写工具、不把写根当目标，写根事实仍原样留给宿主执行围栏；出路只列快照里真有的工具。
+# 函数用途: 有落盘工具时给原写入做法；快照没有任何落盘工具时说明只读，以及申请、委派或交回父级的出路。
+def _write_guidance_lines(context: SubAgentExecutionContext) -> list[str]:
+    tools = _snapshot_tool_names(context)
+    if tools & _WRITE_CAPABLE_TOOLS:
+        return [
+            "- 生成普通报告或中等长度文本时，优先用 write_file 的 content 字段完整写入。"
+            "生成长 CSS/JS/HTML、大段代码或长报告时，第一块用 mode=\"overwrite\"，后续使用 mode=\"append\" 分段写入。"
+            f"{filesystem_text_mutation_rule()}。PDF、XLSX、图片等二进制产物可用授权命令/脚本生成，"
+            "再用 write_file.data_base64 写入。",
+            "- write_file 会自动创建父目录；不要因为目标目录尚未创建就标记 BLOCKED。"
+            "普通输出路径按 workspace_root/path_access_mode 解析，只有危险目录或显式禁止路径才会被拒绝。",
+        ]
+    routes = []
+    if "create_subagents" in tools:
+        routes.append("按协调约定交给有写入工具的下级")
+    if CAPABILITY_REQUEST_TOOL in tools:
+        routes.append("先调用 capability_request 申请所需写入工具和精确路径，等待父级裁决")
+    routes.append("把应写入的内容和目标路径放进最终回复交回父级")
+    return [
+        "- 本轮工具快照只读：allowed_tools 里没有写文件、命令或终端类工具，不要调用快照外的工具。"
+        "write_boundary.allowed_write_roots 和 self_map 列出的写入根只是宿主执行围栏的记录，不是本轮可用的写入目标。"
+        f"目标确实需要写入时：{'；或'.join(routes)}。"
+    ]
+
+
+# 函数用途: 取本轮快照里的裸工具名（去掉 tool:action 动作上界），供写入指引按真实授权取舍。
+def _snapshot_tool_names(context: SubAgentExecutionContext) -> set[str]:
+    return {str(item or "").split(":", 1)[0].strip() for item in context.allowed_tools or []}
 
 
 # LLM: 只有本轮 allowed_tools 真含 record_lesson 时才渲染这一条软引导；它是可选提示，不是完成门，
@@ -515,6 +547,8 @@ def _current_role_template_lines(context: SubAgentExecutionContext) -> list[str]
             role_name = template.name_zh or role_name
     if not prompt:
         return []
+    if not _snapshot_tool_names(context) & _WRITE_CAPABLE_TOOLS:
+        prompt += "（本轮工具快照没有写入类工具：角色说明里的写文件和修改做法本轮不适用，按上面的只读约定处理。）"
     return [f"- 当前角色行为（{role_name}）：{prompt}"]
 
 
