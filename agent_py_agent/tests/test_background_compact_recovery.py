@@ -627,11 +627,10 @@ def test_active_archive_recovery_sends_selected_wire(tmp_path, monkeypatch, back
     assert len(sent_business) == 2 and len(sent_summaries) == 1 and len(business) == 3
     assert len(candidates) == 1
     candidate = candidates[0]
-    assert sum(isinstance(item, CompactionSummary) and item.source == "applied_compact"
-               for item in candidate.request_input.tool_ir_history) == (1 if detached else 0)
-    if not detached:
-        assert any("Earlier Conversation Summary" in str(message.get("content"))
-                   for message in candidate.request_input.provider_history_messages)
+    assert not any(isinstance(item, CompactionSummary) and item.source == "applied_compact"
+                   for item in candidate.request_input.tool_ir_history)
+    assert sum("Earlier Conversation Summary" in str(message.get("content"))
+               for message in candidate.request_input.provider_history_messages) == 1
     assert not any(isinstance(item, CompactionSummary) and item.source == "carried_tool_handoff"
                    for item in candidate.request_input.tool_ir_history)
     assert candidate.params.archive_tool_calls == archived

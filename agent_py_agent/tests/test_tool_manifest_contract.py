@@ -192,7 +192,7 @@ def test_discovery_full_output_survives_real_externalization(tmp_path):
         assert outcome.ok
         record = externalize_tool_output_record(ExternalizeToolOutputRequest(
             root=tmp_path, tool=name, call_id=f"{name}-{index}", output=outcome.output, ok=True,
-            result_envelope=outcome.result_envelope))
+            min_chars=512, result_envelope=outcome.result_envelope))
         assert record["output_externalized"] is True
         wrapper = json.loads(Path(record["output_path"]).read_text())
         if wrapper.get("artifact_format") == "blob_v1":

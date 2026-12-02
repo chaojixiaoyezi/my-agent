@@ -53,7 +53,6 @@ def _native_ir_attempt(
         tmp_path, backend=backend, detached=True, with_history=False,
         **({} if context_window_tokens is None else {"window": context_window_tokens}),
     )
-    request = replace(request, reason="session_task")
     agent.config.enable_tools = True
     agent.config.tool_output_preview_chars = 64
     agent.config.tool_output_externalize_min_chars = 10_000_000
@@ -71,8 +70,8 @@ def _native_ir_attempt(
         agent, store, partial(_run_params, request=request, agent=agent),
     )
     history = prepare_background_history_or_raise(agent, store, thread, request)
-    assert history.seed is None and not history.compact_source.messages
-    assert history.compact_context.scope.kind == "turn"
+    assert history.seed is not None and not history.compact_source.messages
+    assert history.compact_context.scope.kind == "task"
     recorded = []
     original_loop = loop_support._tool_loop_execute_params
 
