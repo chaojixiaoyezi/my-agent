@@ -7,6 +7,7 @@ from dataclasses import asdict
 from ..runtime_errors import DataCorruptionError
 from ..user_space import admin_channel_identity, owner_resolver
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+from .ask_surface import REQUEST_SURFACE_KEY, current_ask_surface
 
 REQUEST_OWNER_KEY = 'host_request_owner.v1'
 MANAGED_BUSINESS_INGRESS_KEY = "host_managed_business_ingress.v1"
@@ -35,8 +36,10 @@ def frozen_request_owner(payload: dict) -> OwnerIdentity | None:
 
 
 # LLM: 仅首次认证入口调用；纯队列替身无 Agent 不做身份裁决，生产宿主必须存在。已有冻结字段不能改绑。
-# 函数用途: 在原载荷添加准确 owner 与规范目录编号，不创建用户或会话。
+#   接入面与 owner 同时冻结：只取 /ask 入口按可信头绑定的值，正文自带的同名宿主键先被丢弃，未声明时不写键（旧载荷不变）。
+# 函数用途: 在原载荷添加准确 owner、规范目录编号与接入面，不创建用户或会话。
 def bind_request_owner(agent: object, payload: dict) -> dict:
+    payload = _with_request_surface(payload)
     if agent is None:
         return payload
     from .request_worker import _resolve_request_owner_identity
@@ -46,6 +49,18 @@ def bind_request_owner(agent: object, payload: dict) -> dict:
     if expected is not None and expected != encoded:
         raise DataCorruptionError('入站与 Gateway owner 归属不一致')
     return {**payload, REQUEST_OWNER_KEY: encoded, 'owner_id': resolve_owner_home(agent.home_paths.root, owner).owner_id}
+
+
+# LLM: 宿主键只能来自本次入口绑定；客户端正文里的同名键无论真假都丢弃，避免把自报值当成可信声明。
+# 函数用途: 按当前 /ask 绑定写入或移除请求载荷中的接入面宿主键。
+def _with_request_surface(payload: dict) -> dict:
+    surface = current_ask_surface()
+    if not surface and REQUEST_SURFACE_KEY not in payload:
+        return payload
+    prepared = {key: value for key, value in payload.items() if key != REQUEST_SURFACE_KEY}
+    if surface:
+        prepared[REQUEST_SURFACE_KEY] = surface
+    return prepared
 
 
 _BASE_OWNER_CHANNELS = frozenset({"local", "cli", "chat", "gateway-cli", "http"})

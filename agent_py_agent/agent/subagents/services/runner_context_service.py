@@ -16,6 +16,7 @@ from ...common.audit_activation import (
 )
 from ...common.value_parsing import text_or_sequence_strings
 from ...model_visible_refs import clean_path_contract_refs, is_non_model_visible_locator_root
+from ...tooling.mcp_surface import note_child_run_tool_surface
 from ...tooling.write_boundary import WRITE_TOOL_NAMES
 from ..context_bundle_refs import workspace_refs
 from ..controlled_exec_gateway import controlled_exec_grant_refs
@@ -304,6 +305,8 @@ class SubAgentRunnerContextService:
         task = self.manager.load(run_id)
         _apply_missing_paths(task, self.manager._build_work_order_paths(task.id, task.task_dir or None))
         self.manager.save(task)
+        # 本运行的工具快照按 canonical 记录里的接入面冻结；恢复或重启后的运行同样从落盘记录补绑。
+        note_child_run_tool_surface(task.id, task.parent_id, task.tool_surface)
         context = self.build_execution_context(run_id, max_cards=max_cards)
         Path(context.execution_context_json).write_text(
             json.dumps(asdict(context), ensure_ascii=False, indent=2),

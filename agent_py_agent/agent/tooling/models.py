@@ -1346,6 +1346,9 @@ class ToolRuntimeSnapshot:
     deferred_categories: tuple[str, ...] = ()
     default_deferral_enabled: bool = False
     owner_network_ceiling: tuple[bool, NetworkEgressPolicy | None] | None = None
+    # 宿主冻结的接入面（空串=通用接入面）及因接入面策略首轮直出的工具名；只影响展示，不进入权限或 snapshot_hash。
+    surface: str = ""
+    surface_eager_names: frozenset[str] = frozenset()
     _runtime_by_name: Mapping[str, ToolRuntime] = field(init=False, repr=False, compare=False)
 
     # LLM: 仅校验名称子集、不可变类型与原发现入口；有序加载/预载只是展示事实，不扩权或产生新注册代次。
@@ -1381,6 +1384,9 @@ class ToolRuntimeSnapshot:
                 raise ValueError("deferred tool presentation requires the original available tool_search")
         for runtime in self.runtimes:
             runtime.model_spec.assert_schema_hash()
+        if (type(self.surface) is not str or type(self.surface_eager_names) is not frozenset
+                or any(type(name) is not str for name in self.surface_eager_names)):
+            raise ValueError("tool runtime snapshot surface facts must be immutable strings")
         ceiling = self.owner_network_ceiling
         if ceiling is not None and (
             type(ceiling) is not tuple or len(ceiling) != 2 or type(ceiling[0]) is not bool
@@ -1452,6 +1458,8 @@ class ToolRuntimeSnapshot:
         _set_snapshot_catalog_specs(cloned, self.catalog_specs)
         _set_snapshot_deferred_categories(cloned, self.deferred_categories)
         _set_snapshot_default_deferral_enabled(cloned, self.default_deferral_enabled)
+        _set_snapshot_surface(cloned, self.surface)
+        _set_snapshot_surface_eager_names(cloned, self.surface_eager_names)
         _set_snapshot__runtime_by_name(cloned, self._runtime_by_name)
         return cloned
 
@@ -1489,6 +1497,8 @@ _set_snapshot_presentation_shortlist_names = slot_setter(ToolRuntimeSnapshot, "p
 _set_snapshot_catalog_specs = slot_setter(ToolRuntimeSnapshot, "catalog_specs")
 _set_snapshot_deferred_categories = slot_setter(ToolRuntimeSnapshot, "deferred_categories")
 _set_snapshot_default_deferral_enabled = slot_setter(ToolRuntimeSnapshot, "default_deferral_enabled")
+_set_snapshot_surface = slot_setter(ToolRuntimeSnapshot, "surface")
+_set_snapshot_surface_eager_names = slot_setter(ToolRuntimeSnapshot, "surface_eager_names")
 
 
 def _tool_runtime_snapshot_hash(

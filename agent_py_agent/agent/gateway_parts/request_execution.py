@@ -98,6 +98,7 @@ from ..settings.runtime_guard_config import runtime_guard_data
 from ..tooling import registry_workspace
 from ..tooling.delegated_scope import delegated_read_only_scope
 from ..tooling.mcp_client import sanitize_credentials
+from ..tooling.mcp_surface import bound_run_tool_surface, recorded_surface
 from ..tooling.operation_verification import public_operation_verification
 from ..user_space import approval_mode, operation_grants, owner_access
 from . import (
@@ -120,6 +121,7 @@ from .approval_session import (
     agent_tool_approval_session_cache,
     tool_approval_session_scope,
 )
+from .ask_surface import REQUEST_SURFACE_KEY
 from .audit_service import (
     AuditRequestCompletedParams,
     audit_request_completed,
@@ -2057,6 +2059,12 @@ def _handle_gateway_request(
     return finish_immediate_steps(_handle_gateway_request_steps(agent, request_path, refresh_lease=refresh_lease, worker_id=worker_id, park=False))
 
 
+# LLM: 接入面只读首次受理时由 request_owner_binding 冻结的宿主键；恢复或重放读同一落盘请求，缺失或坏值按通用接入面（只会更窄）。
+# 函数用途: 返回本次 Gateway 请求冻结的工具接入面。
+def _gateway_request_tool_surface(request: object) -> str:
+    return recorded_surface(request.get(REQUEST_SURFACE_KEY) if isinstance(request, dict) else "")
+
+
 def _handle_gateway_request_steps(
     agent: SimpleAgent,
     request_path: Path,
@@ -2121,10 +2129,11 @@ def _handle_gateway_request_steps(
                 _publish_gateway_turn_resumed(chunk_writer, context["request"], context["request_id"])
                 execution_context = {**context, "agent": agent}
                 try:
-                    if park:
-                        yield from _execute_gateway_request_body_steps(execution_context, chunk_writer)
-                    else:
-                        _execute_gateway_request_body(execution_context, chunk_writer)
+                    with bound_run_tool_surface(_gateway_request_tool_surface(context["request"])):
+                        if park:
+                            yield from _execute_gateway_request_body_steps(execution_context, chunk_writer)
+                        else:
+                            _execute_gateway_request_body(execution_context, chunk_writer)
                 finally:
                     context["provider_replay_allowed"] = execution_context.get("provider_replay_allowed", True)
                     context["provider_result_retry_plan"] = execution_context.get("provider_result_retry_plan")

@@ -377,6 +377,9 @@ class SubAgentTask:
     # 字段用途: 记下接替这个已结束子代理的新 run_id，供防重复接替和父级视图标出“已被取代”；放在末尾保留位置参数兼容性。
     superseded_by: str = ""
     workspace_ref_record: dict[str, object] | None = None
+    # LLM: 宿主在创建时从父运行冻结快照或 canonical 父记录写入，模型 attributes 与工具参数无权写；旧记录缺省为通用接入面。
+    # 字段用途: 记录本子代理继承的接入面，恢复或重启后按它重新收窄 MCP 目录；放在末尾保留位置参数兼容性。
+    tool_surface: str = ""
 
     def staged_workspace_outputs(self) -> list[dict[str, object]]:
         from .services.output_alignment import staged_output_manifest

@@ -1311,6 +1311,13 @@ tool_vector_search_enabled: true
 # - timeout：单次 tools/call 超时（秒，默认 60）；connect_timeout：握手/发现超时（秒，默认 30）。
 # - catalog_category：默认 mcp，继续由 tool_search 渐进披露；需要首轮直接可见的受控服务可用独立分类。
 #   该字段只改变模型工具目录，不授予权限，也不降低 effect/审批。
+# - allowed_surfaces / eager_surfaces：可选接入面策略，值是接入面标识列表（每项 1-64 位、小写字母开头、只含小写字母、数字、
+#   下划线或连字符；每个列表最多 32 项且不能重复）。写了 allowed_surfaces 时，只有列出的接入面能看到、搜索或调用该服务的工具，
+#   其它接入面（包括未声明的通用接入面、飞书与终端）都看不到；eager_surfaces 必须是 allowed_surfaces 的子集，
+#   在这些接入面上该服务的工具首轮直接可见，不需要 tool_search。两项都不写时行为与旧版完全一致；写错时整条服务按配置错误不启动。
+#   接入面由持有 Gateway 凭据的受信入口在 /ask 请求头 X-Surface 里声明，请求正文里的同名字段不算声明；
+#   主代理派出的子代理、孙代理继承同一接入面，模型无法设置或更换。策略只收窄可见性或提前展示，不授予权限，不改变 effect/审批。
+#   示例：mcp_servers: {"console_tools": {"command": "python3", "args": ["server.py"], "allowed_surfaces": ["console"], "eager_surfaces": ["console"]}}
 # - effect：未知工具默认 dangerous，会进入幂等与审批硬门。只有部署者可用 tool_effects
 #   逐工具显式声明 read_only / mutating / dangerous；不要根据 server 自报信息自动降级。
 # - tool_approvals：逐工具审批模式，只能等于或严于默认 dangerous（dangerous / mutating / always）；写 never 视为配置非法。

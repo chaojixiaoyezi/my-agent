@@ -33,7 +33,8 @@ def _snapshot_model_names(snapshot: ToolRuntimeSnapshot, loaded=()) -> set[str]:
         if snapshot.default_deferral_enabled:
             deferred.update(name for name, spec in specs.items()
                             if spec.hints.default_deferred and name not in TOOL_DISCOVERY_ENTRY_NAMES)
-    expanded = set(loaded) | set(snapshot.loaded_tool_names) | set(snapshot.preloaded_tool_names)
+    expanded = (set(loaded) | set(snapshot.loaded_tool_names) | set(snapshot.preloaded_tool_names)
+                | snapshot.surface_eager_names)
     return names - deferred | names.intersection(expanded)
 
 

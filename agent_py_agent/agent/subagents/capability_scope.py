@@ -213,6 +213,10 @@ def creation_tool_authority_snapshot(runtime_snapshot: Any) -> dict[str, object]
         enabled, egress = ceiling
         if not enabled or (egress is not None and egress.restricts):
             authority["network_ceiling"] = {"enabled": enabled, "egress": egress.to_record() if egress is not None else None}
+    # 父回合冻结的接入面随创建上限一起交给子代理；通用接入面不写此键，旧快照字节不变。
+    surface = getattr(runtime_snapshot, "surface", "")
+    if isinstance(surface, str) and surface:
+        authority["tool_surface"] = surface
     return authority
 
 

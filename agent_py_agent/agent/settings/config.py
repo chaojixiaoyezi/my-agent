@@ -308,6 +308,11 @@ class _ToolConfigFields:
     #                  catalog_category: mcp, default_effect: dangerous,
     #                  tool_effects: {tool_name: read_only|mutating|dangerous}}}
     # catalog_category 默认 mcp（渐进披露）；独立分类只改变模型目录，不改变授权或 effect。
+    # 可选接入面策略 allowed_surfaces / eager_surfaces：接入面标识列表（每项 1-64 位、小写字母开头的 [a-z0-9_-]，
+    # 每表最多 32 项且不重复）。写了 allowed_surfaces 时只有这些接入面能看到、搜索或调用该服务工具；eager_surfaces
+    # 须是其子集，这些接入面上该服务工具首轮直出、不经 tool_search。两项都不写时与旧行为一致；非法值整条服务不启动。
+    # 接入面由持 Gateway 凭据的受信入口在 /ask 的 X-Surface 头声明（未声明=通用接入面，飞书适配器与终端不发送），
+    # 子代理与孙代理继承同一接入面；策略只收窄可见性或提前展示，不授予权限，不改变 owner、effect、审批或幂等。
     # 未声明 effect 的 MCP 工具默认 dangerous；只有部署配置可逐工具降低风险，server 自报不授权。
     # 默认空 = 不连任何 server、不起任何子进程(零开销)。仅 stdio 传输(JSON-RPC over stdio)。
     mcp_servers: dict[str, Any] = field(default_factory=dict)

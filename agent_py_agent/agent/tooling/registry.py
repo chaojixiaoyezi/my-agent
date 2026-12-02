@@ -169,6 +169,8 @@ class CatalogRenderConfig:
     deferred_categories: list[str] = field(default_factory=list)
     # 本轮由工具自己声明默认收起的名字；目录给它们列“名字：一句用途”的索引。
     declared_deferred_names: frozenset[str] = frozenset()
+    # 本轮因接入面策略首轮直出的工具名；即使类别被折叠也留在直接名卡，不进折叠清单。
+    surface_eager_names: frozenset[str] = frozenset()
 
 
 # LLM: 单一宿主装配配置；defer仅延后实例连接，不清配置、不改变权限；凭据环境上界与 B5 来源/审批仍保持原身份。
@@ -309,6 +311,7 @@ def _read_live_bool(reader, source, fallback: bool) -> bool:
 # LLM: 目录与搜索共用请求快照；归档只投影规范工具名，动作令牌留在宿主权限里，不更新发现账或加载schema。
 # 函数用途: 为tool_search的catalog动作生成本人可见工具、不可用原因及执行边界。
 def tool_catalog_result(registry, snapshot, context=None) -> ToolHandlerOutcome:
+    from .mcp_surface import surface_policy_for
     from .self_context import registry_self_context
 
     self_context = registry_self_context(registry, snapshot, context)
@@ -319,9 +322,11 @@ def tool_catalog_result(registry, snapshot, context=None) -> ToolHandlerOutcome:
     if isinstance(payload.get("allowed_tools"), list):
         # B1-R3（PRO-MSG-030）：显式白名单原样进快照（执行授权仍以快照为准，不改）；只在模型可见的目录列表里去掉
         # 声明 hidden_when_unavailable 且本快照不可用的工具名。其它不可用工具照常列出并保留诊断。
+        # 接入面策略隐藏的服务工具即使出现在显式白名单里，也不在目录中露出名字。
         hidden = {name for name, tool in registry.tools.items()
-                  if getattr(type(tool), "hidden_when_unavailable", False) is True
-                  and name not in snapshot.available_tool_names}
+                  if (getattr(type(tool), "hidden_when_unavailable", False) is True
+                      and name not in snapshot.available_tool_names)
+                  or not surface_policy_for(getattr(getattr(tool, "client", None), "config", None), snapshot.surface)[0]}
         payload["allowed_tools"] = [name for name in payload["allowed_tools"]
                                     if ":" not in name and name not in hidden]
     payload["self_context"] = self_context
@@ -668,6 +673,7 @@ def _deferred_tool_projection(registry, snapshot, allowed_tools=None):
         specs = tuple(runtime.model_spec for runtime in snapshot.runtimes if runtime.exposure.model_visible
                       and _name_allowed_in_grants(runtime.model_spec.name, snapshot.allowed_tools)
                       and _name_allowed_in_grants(runtime.model_spec.name, allowed)
+                      and runtime.model_spec.name not in snapshot.surface_eager_names
                       and (runtime.model_spec.category in categories or runtime.model_spec.name in extra))
         indexed = tuple(_tool_search_index_spec(spec) for spec in specs)
         grouped = {'': list(zip(specs, indexed))}
@@ -805,7 +811,7 @@ def _ordered_model_visible_specs(registry: Any, snapshot: ToolRuntimeSnapshot, s
     deferred = set() if explicit_without_preload else set(registry.catalog_deferred_categories)
     loaded = ordered_tool_names(snapshot.loaded_tool_names if loaded_tool_names is None else loaded_tool_names)
     base = [spec for spec in specs if (spec.category not in deferred and spec.name not in extra_deferred)
-            or spec.name in snapshot.preloaded_tool_names]
+            or spec.name in snapshot.preloaded_tool_names or spec.name in snapshot.surface_eager_names]
     direct = {spec.name for spec in base}
     by_name = {spec.name: spec for spec in specs}
     return [*base, *(by_name[name] for name in loaded if name in by_name and name not in direct)]
@@ -1020,6 +1026,7 @@ class ToolRegistry:
     #   owner_scope_root 是本 run 的有效 owner 墙（由 path_access_policy.effective_owner_scope_root 算出）；
     #   不传时按注册表自己的墙。它只决定工具说明按哪种读取范围渲染，不改变 schema_hash、snapshot_hash 或任何授权。
     #   同时复制创建时类别/默认折叠策略，self_map不从后续可变注册表重建展示事实。
+    #   surface 缺省按宿主为本 run 绑定的接入面解析；接入面只隐藏 MCP 服务工具或让已授权工具首轮直出，不授予权限。
     # 函数用途: 固定一次 Agent run 可见、可搜、可调用及展示的工具事实，供全部工具表面复用。
     def runtime_snapshot(
         self,
@@ -1027,8 +1034,9 @@ class ToolRegistry:
         allowed_tools: list[str] | None = None,
         run_id: str = "",
         owner_scope_root: str | None = None,
+        surface: str | None = None,
     ) -> ToolRuntimeSnapshot:
-        return _registry_runtime_snapshot(self, allowed_tools, run_id, owner_scope_root)
+        return _registry_runtime_snapshot(self, allowed_tools, run_id, owner_scope_root, surface)
 
     # LLM: Lifecycle lock fences final close/reopen; do not hold prepare while stopping, since stop must interrupt blocked discovery.
     # 函数用途: 借用者只释放一次，所有者延迟到最后借用退出才关闭底层连接。
@@ -1138,7 +1146,8 @@ class ToolRegistry:
         extra_deferred, declared = _extra_deferred_names(self, snapshot, allowed_tools)
         return _render_registry_catalog_section(
             specs,
-            fast_replace(self._catalog_render_config(), declared_deferred_names=declared),
+            fast_replace(self._catalog_render_config(), declared_deferred_names=declared,
+                         surface_eager_names=snapshot.surface_eager_names),
             write_inline_max_chars=self._write_inline_max_chars(),
             tool_protocol=tool_protocol,
             presentation_deferred_names=extra_deferred,
@@ -1643,7 +1652,11 @@ def _issued_tool_authority(registry):
 
 # LLM: 保留原权限交集/禁用/可用性门；旧目录与业务叶grant归一为规范工具+持久化动作令牌，支持精确动作收窄，不连接客户端。
 # 函数用途: 在独立辅助函数里生成同一份工具事实快照，保持所有目录和执行入口一致。
-def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root):
+def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root, surface=None):
+    from .mcp_surface import resolve_run_tool_surface, surface_policy_for, validated_surface
+
+    surface = resolve_run_tool_surface(run_id) if surface is None else (validated_surface(surface) if surface else "")
+    surface_eager: set[str] = set()
     allowed = allowed_tool_set(allowed_tools)
     ceilings = action_ceilings(list(allowed)) if allowed is not None else {}
     regime = path_scope_regime(registry.owner_scope_root if owner_scope_root is None else owner_scope_root,
@@ -1663,6 +1676,13 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
             continue
         if allowed is not None and not _name_allowed_in_grants(name, allowed, ceilings):
             continue
+        # 接入面策略只读部署配置：不可见的服务工具整体不进本次快照（目录、搜索、不可用列表与执行都看不到它）。
+        surface_visible, surface_eager_tool = surface_policy_for(
+            getattr(getattr(tool, "client", None), "config", None), surface)
+        if not surface_visible:
+            continue
+        if surface_eager_tool:
+            surface_eager.add(name)
         spec = getattr(tool, "model_spec", None)
         exposure = getattr(tool, "exposure", None)
         # B1-R3：工具类显式声明 hidden_when_unavailable=True 时（结构属性，不看名字或原因文案），不可用就整体不进
@@ -1732,13 +1752,16 @@ def _registry_runtime_snapshot(registry, allowed_tools, run_id, owner_scope_root
             )
             runtime = fast_replace(runtime, model_spec=narrowed_spec)
         runtimes.append(runtime)
+    available_names = frozenset(runtime.model_spec.name for runtime in runtimes)
     return ToolRuntimeSnapshot(
         run_id=str(run_id or ""), runtimes=tuple(runtimes),
-        available_tool_names=frozenset(runtime.model_spec.name for runtime in runtimes),
+        available_tool_names=available_names,
         unavailable_tools=tuple(unavailable), allowed_tools=frozenset(allowed) if allowed is not None else None,
         owner_type=registry.owner_type, catalog_specs=tuple(catalog_specs), owner_network_ceiling=network_ceiling,
         deferred_categories=tuple(sorted(registry.catalog_deferred_categories)),
         default_deferral_enabled=True,
+        surface=surface,
+        surface_eager_names=available_names.intersection(surface_eager),
     )
 
 
@@ -2205,6 +2228,7 @@ def _render_registry_catalog_section(
             _filter_catalog_specs(specs, render_config.categories),
             render_config.deferred_categories,
             presentation_deferred_names=presentation_deferred_names,
+            direct_names=render_config.surface_eager_names,
         )
         entries = [
             "- 当前直接工具的名称、说明和参数 Schema 已通过原生工具通道提供；"
@@ -2425,7 +2449,8 @@ def render_catalog_entries(specs: list[ToolModelSpec], config: CatalogRenderConf
             "- retrieval_only：工具目录精简隐藏，请依赖 Recommended Tools；缺少工具时用 tool_search 加载。"
         ]
     primary, deferred = _split_deferred_specs(filtered, config.deferred_categories,
-                                             presentation_deferred_names=presentation_deferred_names)
+                                             presentation_deferred_names=presentation_deferred_names,
+                                             direct_names=config.surface_eager_names)
     if presentation_shortlist_names is not None:
         primary = [spec for spec in primary if spec.name in presentation_shortlist_names or spec.name in TOOL_DISCOVERY_ENTRY_NAMES]
     page = primary[config.offset : config.offset + max(0, config.limit)]
@@ -2448,14 +2473,17 @@ def _split_deferred_specs(
     deferred_categories: list[str],
     *,
     presentation_deferred_names: frozenset[str] | None = None,
+    direct_names: frozenset[str] = frozenset(),
 ) -> tuple[list[ToolModelSpec], list[ToolModelSpec]]:
     """渐进式披露:把 deferred category 的工具从主目录分出去(只在末尾留折叠清单)。"""
     if not deferred_categories and not presentation_deferred_names:
         return specs, []
     deferred_set = set(deferred_categories)
     names = presentation_deferred_names or frozenset()
-    primary = [spec for spec in specs if spec.category not in deferred_set and spec.name not in names]
-    deferred = [spec for spec in specs if spec.category in deferred_set or spec.name in names]
+    primary = [spec for spec in specs
+               if (spec.category not in deferred_set and spec.name not in names) or spec.name in direct_names]
+    deferred = [spec for spec in specs
+                if (spec.category in deferred_set or spec.name in names) and spec.name not in direct_names]
     return primary, deferred
 
 

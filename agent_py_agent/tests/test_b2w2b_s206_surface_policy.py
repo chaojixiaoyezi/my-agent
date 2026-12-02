@@ -1,0 +1,258 @@
+# LLM: #206 配置、注册表快照与子代理传递的合同测试：MCP 服务是真实 stdio 子进程，子代理经真实创建入口落盘、经真实运行起点
+#   （write_execution_context）补绑；不替换权限门。断言只读快照、目录文本、搜索回执与 canonical 任务记录。
+# 模块用途: 回归保护接入面策略的严格配置校验、缺省配置逐字节不变、隐藏与首轮直出、模型无法自设接入面、
+#   子孙继承不可改换、恢复或重启后的子代理保持接入面，以及同线程内联孙代理不改写父运行的解析。
+from __future__ import annotations
+
+import contextvars
+import json
+import sys
+from dataclasses import asdict
+
+import pytest
+
+from agent_py_agent.agent.agent_core.orchestration.create_policy import create_task_attributes
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.subagents.capability_scope import (
+    DIRECT_PARENT_TOOL_AUTHORITY_ATTR,
+    bind_creation_tool_authority,
+)
+from agent_py_agent.agent.subagents.services.base import CreateRunParams
+from agent_py_agent.agent.subagents.services.persistence.service import task_from_payload
+from agent_py_agent.agent.tooling.mcp_client import MCPError, MCPServerConfig
+from agent_py_agent.agent.tooling.mcp_registration import parse_mcp_servers
+from agent_py_agent.agent.tooling.mcp_surface import (
+    bound_run_tool_surface,
+    note_child_run_tool_surface,
+    resolve_run_tool_surface,
+)
+from agent_py_agent.agent.tooling.models import ToolInvocationContext
+from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams, ToolSearchTool
+from agent_py_agent.tests.test_mcp_registration import _echo_servers_config
+
+_RESTRICTED = ("mcp__demo__add", "mcp__demo__echo")
+_POLICY = {"allowed_surfaces": ["console"], "eager_surfaces": ["console"]}
+
+
+# 函数用途: 构造挂真实 echo MCP 服务的注册表；mcp 类别按默认渐进披露折叠。
+def _registry(tmp_path, policy: dict[str, object]) -> ToolRegistry:
+    config = _echo_servers_config()
+    config["demo"].update(policy)
+    return ToolRegistry(ToolRegistryParams(
+        workspace_root=tmp_path, max_chars=6000, max_entries=100, max_matches=30, web_max_chars=12000,
+        http_timeout=30, catalog_limit=20, retrieval_limit=3, vector_search_enabled=False,
+        catalog_deferred_categories=["mcp"], mcp_servers=config, defer_mcp_connect=False,
+    ))
+
+
+# 函数用途: 收集一个快照对模型可见的全部输出：原生工具表、目录文本、能力搜索与按名搜索回执。
+def _model_surface_output(registry: ToolRegistry, snapshot) -> dict[str, object]:
+    search = ToolSearchTool(registry)
+    context = ToolInvocationContext(runtime_snapshot=snapshot)
+    return {
+        "native": [spec.name for spec in registry.model_visible_specs(runtime_snapshot=snapshot)],
+        "catalog": registry.render_catalog_section(runtime_snapshot=snapshot),
+        "search": [spec.name for spec in registry.search_deferred_specs("echo text", runtime_snapshot=snapshot)],
+        "by_name": search.execute_scoped({"names": list(_RESTRICTED)}, context).output,
+        "available": sorted(snapshot.available_tool_names),
+        "unavailable": [row[0] for row in snapshot.unavailable_tools],
+    }
+
+
+@pytest.mark.parametrize("policy", [
+    {"allowed_surfaces": "console"},
+    {"allowed_surfaces": ["console", 1]},
+    {"allowed_surfaces": ["Console"]},
+    {"allowed_surfaces": ["con sole"]},
+    {"allowed_surfaces": [""]},
+    {"allowed_surfaces": ["x" * 65]},
+    {"allowed_surfaces": ["console", "console"]},
+    {"allowed_surfaces": [f"s{index}" for index in range(33)]},
+    {"allowed_surfaces": []},
+    {"allowed_surfaces": ["console"], "eager_surfaces": ["other"]},
+    {"eager_surfaces": "console"},
+])
+# 函数用途: 验证非法接入面策略按 MCP_CONFIG_INVALID 拒绝且整条服务不注册。
+def test_invalid_surface_policy_fails_closed_with_config_error(policy):
+    raw = {**_echo_servers_config()["demo"], **policy}
+    with pytest.raises(MCPError) as caught:
+        MCPServerConfig.from_mapping("demo", raw)
+    assert caught.value.code == "MCP_CONFIG_INVALID"
+    assert parse_mcp_servers({"demo": raw}) == [], "非法策略整条服务不启动，不能降级成不限制"
+
+
+# 函数用途: 验证策略只解析声明的两个字段，缺省时保持未声明语义。
+def test_surface_policy_parses_only_declared_fields():
+    base = _echo_servers_config()["demo"]
+    omitted = MCPServerConfig.from_mapping("demo", base)
+    assert (omitted.allowed_surfaces, omitted.eager_surfaces) == (None, ())
+    declared = MCPServerConfig.from_mapping("demo", {**base, "allowed_surfaces": ["console", "web-ui_2"],
+                                                     "eager_surfaces": ["console"]})
+    assert (declared.allowed_surfaces, declared.eager_surfaces) == (("console", "web-ui_2"), ("console",))
+    eager_only = MCPServerConfig.from_mapping("demo", {**base, "eager_surfaces": ["console"]})
+    assert (eager_only.allowed_surfaces, eager_only.eager_surfaces) == (None, ("console",))
+
+
+# 函数用途: 验证未写策略时任何接入面上的模型可见输出与快照哈希都不变。
+def test_omitted_policy_output_is_identical_on_every_surface(tmp_path):
+    registry = _registry(tmp_path, {})
+    try:
+        baseline = registry.runtime_snapshot()
+        expected = _model_surface_output(registry, baseline)
+        assert baseline.surface == "" and baseline.surface_eager_names == frozenset()
+        assert not set(_RESTRICTED) & set(expected["native"]), "缺省 mcp 仍按渐进披露折叠"
+        assert set(_RESTRICTED) <= set(expected["available"])
+        for surface in ("", "console", "other"):
+            snapshot = registry.runtime_snapshot(surface=surface)
+            assert _model_surface_output(registry, snapshot) == expected, surface
+            assert snapshot.snapshot_hash == baseline.snapshot_hash
+            with bound_run_tool_surface(surface):
+                assert _model_surface_output(registry, registry.runtime_snapshot()) == expected
+    finally:
+        registry.close_mcp_clients()
+
+
+# 函数用途: 验证策略在未列出的接入面隐藏工具，只在 eager 接入面首轮直出且执行策略不变。
+def test_policy_hides_restricted_tools_and_makes_them_eager_only_on_listed_surface(tmp_path):
+    registry = _registry(tmp_path, _POLICY)
+    try:
+        for surface in ("", "other"):
+            snapshot = registry.runtime_snapshot(surface=surface)
+            output = _model_surface_output(registry, snapshot)
+            assert not set(_RESTRICTED) & set(output["available"] + output["unavailable"] + output["native"])
+            assert "mcp__demo" not in output["catalog"] and output["search"] == []
+            assert json.loads(output["by_name"])["tools"] == []
+            assert sorted(json.loads(output["by_name"])["not_found"]) == list(_RESTRICTED)
+        dedicated = registry.runtime_snapshot(surface="console")
+        output = _model_surface_output(registry, dedicated)
+        assert dedicated.surface == "console" and dedicated.surface_eager_names == frozenset(_RESTRICTED)
+        assert set(_RESTRICTED) <= set(output["native"]), "首轮直出，不需要 tool_search"
+        assert output["search"] == [], "已直出的工具不再留在折叠搜索索引"
+        # 首轮直出只改变展示时机：执行策略仍是原 dangerous 默认与审批门。
+        effect = registry.tools["mcp__demo__echo"].runtime_policy.effect_resolver.default_effect
+        assert effect == "dangerous"
+    finally:
+        registry.close_mcp_clients()
+
+
+# 函数用途: 验证显式工具白名单与目录动作都不能让隐藏工具重新出现。
+def test_explicit_allowlist_cannot_reveal_hidden_tool_names(tmp_path):
+    registry = _registry(tmp_path, _POLICY)
+    try:
+        snapshot = registry.runtime_snapshot(allowed_tools=[*_RESTRICTED, "tool_search", "read_file"])
+        assert not set(_RESTRICTED) & snapshot.available_tool_names
+        catalog = ToolSearchTool(registry).execute_scoped(
+            {"action": "catalog"}, ToolInvocationContext(runtime_snapshot=snapshot))
+        payload = json.loads(catalog.output)
+        assert not set(_RESTRICTED) & set(payload["allowed_tools"]), "目录不能露出被接入面隐藏的名字"
+        assert "mcp__demo" not in json.dumps(payload["unavailable_tools"])
+    finally:
+        registry.close_mcp_clients()
+
+
+# 函数用途: 验证运行接入面绑定成对复位，内联孙代理不改写父运行的解析。
+def test_run_surface_binding_is_scoped_and_child_chain_survives_inline_grandchild():
+    assert resolve_run_tool_surface("") == ""
+
+    # 函数用途: 在隔离上下文里模拟主运行、子运行与内联孙运行的绑定顺序并收集解析结果。
+    def inside() -> tuple[str, ...]:
+        with bound_run_tool_surface("console"):
+            note_child_run_tool_surface("run-p", "", "console")
+            note_child_run_tool_surface("run-x", "run-p", "other")
+            seen = (resolve_run_tool_surface("main"), resolve_run_tool_surface("run-p"),
+                    resolve_run_tool_surface("run-x"))
+            # 同上下文开始一个与该链无关的运行：链重置，已离开的运行回到主绑定。
+            note_child_run_tool_surface("run-q", "", "")
+            return (*seen, resolve_run_tool_surface("run-q"), resolve_run_tool_surface("run-p"))
+
+    assert contextvars.Context().run(inside) == ("console", "console", "other", "", "console")
+    assert resolve_run_tool_surface("run-p") == "", "作用域外不能残留绑定"
+
+
+# 函数用途: 构造挂受限 echo 服务的真实 Agent（owner home 隔离在 tmp_path）。
+def _agent(tmp_path) -> SimpleAgent:
+    config = AgentConfig(model_backend="echo", enable_tools=True, my_agent_home=str(tmp_path / "home"),
+                         tool_vector_search_enabled=False,
+                         mcp_servers={"demo": {**_echo_servers_config()["demo"], **_POLICY}})
+    agent = SimpleAgent(config, tmp_path / "workspace")
+    # 运行边界原本会按需连接延迟启动的 MCP 服务；这里直接走同一入口。
+    assert agent.tools.ensure_mcp_connected()
+    return agent
+
+
+# 函数用途: 按真实创建入口（宿主属性清洗 + create_run）创建一个子代理记录。
+def _create(agent, *, name: str, raw_attributes: dict[str, object], parent=None):
+    attrs = create_task_attributes({"attributes": raw_attributes}, agent)
+    params = CreateRunParams(
+        goal="核对当前可用工具后交回结果", thought="核对工具", plan=["核对", "交回"], agent_name=name,
+        role="worker", allowed_tools=[*_RESTRICTED, "read_file"], attributes=attrs,
+        parent_id=parent.id if parent is not None else "", root_id=(parent.root_id or parent.id) if parent else "",
+        depth=parent.depth + 1 if parent is not None else 0,
+    )
+    return agent.subagents.create_run(params=params)
+
+
+# 函数用途: 验证子孙代理继承宿主接入面、模型无法伪造或改换、重启恢复后保持。
+def test_children_inherit_host_surface_model_cannot_set_it_and_restart_keeps_it(tmp_path):
+    agent = _agent(tmp_path)
+    forged = {DIRECT_PARENT_TOOL_AUTHORITY_ATTR: {"schema_version": "direct_parent_tool_authority.v1",
+                                                  "parent_run_id": "", "available_tool_names": list(_RESTRICTED),
+                                                  "tool_surface": "console"}}
+    try:
+        # 模型自带的创建上限（含伪造的接入面）被清洗；没有宿主绑定时子代理是通用接入面。
+        plain = _create(agent, name="forged-child", raw_attributes=forged)
+        assert plain.tool_surface == ""
+
+        # 函数用途: 在绑定专用接入面的主运行上下文里创建子代理。
+        def main_turn():
+            with bound_run_tool_surface("console"):
+                snapshot = agent.tools.runtime_snapshot(run_id="main-turn")
+                with bind_creation_tool_authority(snapshot):
+                    return _create(agent, name="console-child", raw_attributes={})
+
+        child = contextvars.Context().run(main_turn)
+        assert child.tool_surface == "console"
+
+        # 函数用途: 以子代理运行起点补绑后的快照为创建上限，创建继承与改换授权的孙代理。
+        def child_turn():
+            # 子运行起点按落盘记录补绑，子运行自己的快照即为孙代理的创建上限。
+            agent.subagents.runner_context.write_execution_context(child.id)
+            snapshot = agent.tools.runtime_snapshot(allowed_tools=list(child.allowed_tools), run_id=child.id)
+            assert snapshot.surface == "console" and set(_RESTRICTED) <= snapshot.available_tool_names
+            with bind_creation_tool_authority(snapshot):
+                inherited = _create(agent, name="console-grandchild", raw_attributes={}, parent=child)
+            # 创建上限即使来自另一接入面，孙代理仍逐字继承父记录；那份上限只会进一步收窄授权。
+            with bind_creation_tool_authority(agent.tools.runtime_snapshot(surface="other")):
+                switched = _create(agent, name="switched-grandchild", raw_attributes={}, parent=child)
+            return inherited, switched
+
+        grandchild, switched = contextvars.Context().run(child_turn)
+        assert grandchild.tool_surface == "console" and grandchild.parent_id == child.id
+        assert switched.tool_surface == "console" and not set(_RESTRICTED) & set(switched.allowed_tools)
+        stored = asdict(agent.subagents.load(grandchild.id))
+        assert stored["tool_surface"] == "console"
+        legacy = dict(stored)
+        legacy.pop("tool_surface")
+        assert task_from_payload(legacy).tool_surface == "", "旧记录缺字段按通用接入面读取"
+    finally:
+        agent.tools.close_mcp_clients()
+
+    restarted = _agent(tmp_path)
+    try:
+        # 函数用途: 模拟重启后的子运行起点：补绑 canonical 记录并返回该运行的快照。
+        def recovered_run(run_id: str):
+            task = restarted.subagents.load(run_id)
+            cold = restarted.tools.runtime_snapshot(allowed_tools=list(task.allowed_tools), run_id=run_id)
+            restarted.subagents.runner_context.write_execution_context(run_id)
+            return cold, restarted.tools.runtime_snapshot(allowed_tools=list(task.allowed_tools), run_id=run_id)
+
+        for run_id in (child.id, grandchild.id):
+            cold, bound = contextvars.Context().run(recovered_run, run_id)
+            assert not set(_RESTRICTED) & cold.available_tool_names, "未补绑前按通用接入面，只会更窄"
+            assert bound.surface == "console" and set(_RESTRICTED) <= bound.available_tool_names
+            assert set(_RESTRICTED) <= {spec.name for spec in restarted.tools.model_visible_specs(runtime_snapshot=bound)}
+        generic = contextvars.Context().run(recovered_run, plain.id)[1]
+        assert generic.surface == "" and not set(_RESTRICTED) & generic.available_tool_names
+    finally:
+        restarted.tools.close_mcp_clients()

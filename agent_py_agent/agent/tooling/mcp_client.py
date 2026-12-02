@@ -175,6 +175,10 @@ class MCPServerConfig:
     host_identity_mode: str = "off"
     # 只由宿主 MCP 注册层按本 Agent 的规范 owner 注入；from_mapping 不读取，配置、插件与模型都不能指定。
     host_identity_owner: OwnerHomeResult | None = field(default=None, repr=False)
+    # 部署者可选的接入面策略：allowed_surfaces 为 None 表示不限制（旧行为）；声明后只有列出的接入面能看到或搜索该服务工具。
+    # eager_surfaces 中的接入面首轮直出该服务工具。两者只收窄目录或改变展示时机，不授予权限，也不改变 effect/approval。
+    allowed_surfaces: tuple[str, ...] | None = None
+    eager_surfaces: tuple[str, ...] = ()
 
     # LLM: Parse deployment-owned structure only. Reject malformed catalog categories instead of
     # silently changing whether a server's tools are direct or deferred.
@@ -213,6 +217,7 @@ class MCPServerConfig:
             else _DEFAULT_TOOL_TIMEOUT_SECONDS
         )
         env = {str(k): str(v) for k, v in env_raw.items()}
+        allowed_surfaces, eager_surfaces = _configured_surface_policy(raw, server_name=name)
         return cls(
             name=name,
             command=command,
@@ -227,6 +232,8 @@ class MCPServerConfig:
                 raw.get("catalog_category", "mcp"),
                 server_name=name,
             ),
+            allowed_surfaces=allowed_surfaces,
+            eager_surfaces=eager_surfaces,
             default_effect=default_effect,
             tool_effects=tool_effects,
             tool_approvals=tool_approvals,
@@ -260,6 +267,20 @@ def _configured_catalog_category(value: object, *, server_name: str) -> str:
             code="MCP_CONFIG_INVALID",
         )
     return category
+
+
+# LLM: 接入面策略只能收窄目录或让已授权工具首轮直出；非法值整条服务按配置错误跳过（失败关闭），不降级成不限制。
+# 函数用途: 校验 MCP 服务的 allowed_surfaces / eager_surfaces 配置。
+def _configured_surface_policy(raw: dict, *, server_name: str) -> tuple[tuple[str, ...] | None, tuple[str, ...]]:
+    from .mcp_surface import SurfaceIdentifierError, validated_surface_policy
+
+    try:
+        return validated_surface_policy(raw.get("allowed_surfaces"), raw.get("eager_surfaces"))
+    except SurfaceIdentifierError as exc:
+        raise MCPError(
+            f"MCP server '{server_name}' 的接入面策略无效：{exc}。该服务未启动，请修正配置后重启 Gateway",
+            code="MCP_CONFIG_INVALID",
+        ) from None
 
 
 # LLM: 安全边界字段严格解析：只接受缺省或精确字符串 off / owner_readonly，大小写、空白、布尔都拒绝，整条服务不启动。

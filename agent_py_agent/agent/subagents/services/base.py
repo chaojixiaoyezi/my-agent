@@ -34,6 +34,7 @@ from ...path_access_policy import (
     recorded_delegable_scope,
 )
 from ...settings.thread_model_selection import PendingSubagentModelAdvice
+from ...tooling.mcp_surface import recorded_surface
 from ...tooling.registry_workspace import WorkspaceRef, read_workspace_ref
 from ..authorization_gate import (
     OperationRequest,
@@ -812,6 +813,7 @@ class SubAgentBaseService:
             host_channel_actor=_creation_actor_record(self.manager, params, parent_task),
             delegable_scope_record=prepared["delegable_scope"],
             workspace_ref_record=prepared.get("workspace_ref"),
+            tool_surface=_inherited_tool_surface(params, parent_task),
             initiating_request_id=(params.initiating_request_id
                                    or (parent_task.initiating_request_id if parent_task is not None else "")),
             **prepared["paths"],
@@ -896,6 +898,18 @@ def _task_attrs_for_create(manager: Any, params: CreateRunParams) -> dict[str, o
         except OSError:
             pass
     return {**attributes, **workspace_attrs}
+
+
+# LLM: 接入面只取宿主事实：有 canonical 父任务时逐字继承父记录（子孙不能改换或放宽）；根级子代理取宿主绑定的创建上限快照
+#   （create_task_attributes 已清除模型自带的同名属性）；两者都没有即通用接入面。落盘坏值按通用接入面处理，只会更窄。
+# 函数用途: 计算新子代理继承的接入面，供创建时写入 canonical 任务记录。
+def _inherited_tool_surface(params: CreateRunParams, parent_task: Any | None) -> str:
+    if parent_task is not None:
+        return recorded_surface(getattr(parent_task, "tool_surface", ""))
+    authority = (params.attributes or {}).get(DIRECT_PARENT_TOOL_AUTHORITY_ATTR)
+    if not isinstance(authority, dict) or authority.get("schema_version") != "direct_parent_tool_authority.v1":
+        return ""
+    return recorded_surface(authority.get("tool_surface", ""))
 
 
 def _task_permission_snapshot(manager: Any, params: CreateRunParams, parent_task: Any | None) -> dict[str, object]:
