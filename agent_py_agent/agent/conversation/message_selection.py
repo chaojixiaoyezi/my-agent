@@ -284,6 +284,7 @@ def select_message_snapshot(
     selected: deque[MessageRowAddress] = deque(maxlen=retain_limit if retain_limit > 0 else None)
 
     with path.open("rb", buffering=0) as handle:
+        candidates = []
         for item in index.entries:
             raise_if_compact_interrupted(interrupt_check)
             if item.is_display:
@@ -291,9 +292,12 @@ def select_message_snapshot(
             allowed = predicate(_SelectionRow(handle, item)) if predicate is not None else True
             if type(allowed) is not bool:
                 raise TypeError("canonical message selector must return bool")
-            if allowed and positions[item.message_id] > covered_end and item.message_id not in exclude_message_ids:
-                selected.append(item.address)
+            if allowed and positions[item.message_id] > covered_end:
+                candidates.append(item)
         raise_if_compact_interrupted(interrupt_check)
+        # 覆盖判定对全部候选只做一次精确交集：索引覆盖按共享前缀批量查询，不对每个热行重走根到叶。
+        covered = exclude_message_ids & frozenset(item.message_id for item in candidates)
+        selected.extend(item.address for item in candidates if item.message_id not in covered)
         if (identity != _file_identity(path) or index.identity != identity
                 or _prefix_hasher(handle, through).digest() != index.digest):
             raise DataCorruptionError("canonical message source changed during selection")
@@ -438,6 +442,7 @@ def _select_segmented_snapshot(path, thread_id, *, selector_factory, exclude_mes
         if predicate is not None and not callable(predicate):
             raise TypeError('canonical message selector must be callable')
         selected = deque(maxlen=retain_limit if retain_limit > 0 else None)
+        candidates = []
         for address in entries:
             raise_if_compact_interrupted(interrupt_check)
             reader.seek(address.offset)
@@ -448,8 +453,10 @@ def _select_segmented_snapshot(path, thread_id, *, selector_factory, exclude_mes
             allowed = predicate(row) if predicate is not None else True
             if type(allowed) is not bool:
                 raise TypeError('canonical message selector must return bool')
-            if allowed and positions[row.message_id] > covered_end and row.message_id not in exclude_message_ids:
-                selected.append(address)
+            if allowed and positions[row.message_id] > covered_end:
+                candidates.append((row.message_id, address))
+        covered = exclude_message_ids & frozenset(message_id for message_id, _ in candidates)
+        selected.extend(address for message_id, address in candidates if message_id not in covered)
         reader.cached = None
         if (_file_identity(path) != identity or _layout_digest(transcript_manifest(path)) != layout
                 or _surviving_source_digest(reader, gaps, interrupt_check) != digest.digest()):

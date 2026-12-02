@@ -470,45 +470,49 @@ def load_conversation_compact_source(
     interrupt_check: CompactInterruptCheck | None = None,
 ) -> ConversationCompactSource:
     from ..agent_core.runtime.context_compactor import runtime_compact_policy
+    from ..io.sqlite_scope import sqlite_connection_reuse
 
-    if scope is None:
-        if selector_factory is not None:
-            raise ValueError("Compact row selection requires scope")
-        pending = _without_current_request_suffix(_uncompacted_conversation_rows(store, thread), exclude_request_id)
-        return ConversationCompactSource(thread, tuple(pending), runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}))
-    from .compact_summary_view import (
-        AppliedCompactContext,
-        resolve_compact_summary_view,
-    )
+    # PROD-3：停泊的Gateway首片没有请求级SQLite作用域；本函数只做本地读，在同一作用域内每个库只开一条物理连接，
+    #   不为每个覆盖索引节点各自准入/打开/关闭连接；已有本线程作用域时并入原作用域。
+    with sqlite_connection_reuse():
+        if scope is None:
+            if selector_factory is not None:
+                raise ValueError("Compact row selection requires scope")
+            pending = _without_current_request_suffix(_uncompacted_conversation_rows(store, thread), exclude_request_id)
+            return ConversationCompactSource(thread, tuple(pending), runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}))
+        from .compact_summary_view import (
+            AppliedCompactContext,
+            resolve_compact_summary_view,
+        )
 
-    for attempt in range(2):
-        try:
-            view = resolve_compact_summary_view(agent, thread, scope)
-            selected = select_message_snapshot(
-                store.messages, thread.thread_id, selector_factory=selector_factory,
-                exclude_message_ids=view.source_message_ids, exclude_through_message_ids=view.legacy_message_end_ids,
-                interrupt_check=interrupt_check,
-            )
-            break
-        except OSError as exc:
-            if attempt or (not isinstance(exc, FileNotFoundError) and str(exc) not in (
-                'conversation compact checkpoint chain is incomplete',
-                'conversation compact checkpoint chain ended early',
-                'conversation compact pointer is incomplete',
-            ) and not _compact_integrity_failure_tripped(
-                thread, runtime_compact_policy(agent, thread=thread).failure_threshold,
-            )):
-                raise
-            thread = _reset_unreachable_compact_head(store, thread, reason=str(exc))
-    if _compact_integrity_failures:
-        with _compact_integrity_lock:
-            _compact_integrity_failures.pop(
-                (thread.thread_id, str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0)), None)
-    pending = _without_current_request_suffix(selected, exclude_request_id)
-    return ConversationCompactSource(
-        thread, pending, runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}),
-        compact_context=AppliedCompactContext(thread.thread_id, scope, view),
-    )
+        for attempt in range(2):
+            try:
+                view = resolve_compact_summary_view(agent, thread, scope)
+                selected = select_message_snapshot(
+                    store.messages, thread.thread_id, selector_factory=selector_factory,
+                    exclude_message_ids=view.source_message_ids, exclude_through_message_ids=view.legacy_message_end_ids,
+                    interrupt_check=interrupt_check,
+                )
+                break
+            except OSError as exc:
+                if attempt or (not isinstance(exc, FileNotFoundError) and str(exc) not in (
+                    'conversation compact checkpoint chain is incomplete',
+                    'conversation compact checkpoint chain ended early',
+                    'conversation compact pointer is incomplete',
+                ) and not _compact_integrity_failure_tripped(
+                    thread, runtime_compact_policy(agent, thread=thread).failure_threshold,
+                )):
+                    raise
+                thread = _reset_unreachable_compact_head(store, thread, reason=str(exc))
+        if _compact_integrity_failures:
+            with _compact_integrity_lock:
+                _compact_integrity_failures.pop(
+                    (thread.thread_id, str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0)), None)
+        pending = _without_current_request_suffix(selected, exclude_request_id)
+        return ConversationCompactSource(
+            thread, pending, runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}),
+            compact_context=AppliedCompactContext(thread.thread_id, scope, view),
+        )
 
 
 # LLM: 只重置合同列出的派生字段；同锁内比较观察到的head与代次，并发新head及所有非compact字段均保留。

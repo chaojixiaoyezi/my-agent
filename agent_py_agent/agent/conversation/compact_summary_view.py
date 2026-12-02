@@ -448,10 +448,15 @@ class _IndexedMessageCoverage(Set):
             return self.reference == other.reference and self.recent == other.recent and self.count == other.count
         return isinstance(other, Set) and len(self) == len(other) and all(item in self for item in other)
 
-    # LLM: 只遍历本轮候选，不枚举self累计覆盖；返回显式交集供调用方消费。
+    # LLM: 只遍历本轮候选，不枚举self累计覆盖；窗口外字符串候选一次按共享前缀批量精确查询（每个索引节点至多读一次，
+    #   不按候选逐个重走根到叶），其余候选仍走原 `in` 协议（窗口内为 O(1)）；结果与逐个 `in` 完全相同，坏节点照常抛错。
     # 函数用途: 用精确成员查询实现有界正向交集。
     def __and__(self, candidates):
-        return frozenset(item for item in candidates if item in self)
+        candidates = tuple(candidates)
+        misses = [item for item in candidates if isinstance(item, str) and item not in self.recent_set]
+        found = self.index.get_many(self.reference, misses) if misses else {}
+        return frozenset(item for item in candidates
+                         if (found[item] is True if item in found else item in self))
 
     # LLM: 普通set左操作数必须回调本接口，不能由C层近期槽位计算结果。
     # 函数用途: 保证候选集合在左侧时同样精确。
