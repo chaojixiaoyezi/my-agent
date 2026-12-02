@@ -214,3 +214,37 @@ def maintenance_fence(payload: dict) -> tuple[int, int]:
 def require_maintenance_fence(current: dict, expected: tuple[int, int]) -> None:
     if maintenance_fence(current) != expected:
         raise ValueError('MAINTENANCE_FENCE_CONFLICT')
+
+
+# LLM: 预览只读：沿原有界扫描主链用内存续点逐片走完一轮，按 action_id 合并各片动作、累加未整理会话数；不保存续点、
+#   不执行动作。游标不动且本片不是因时间耗尽空转（预算未记一条）时按无进展停下，如实保留 scan_partial；
+#   出错、法律保留或策略指纹变化即停，不把不同策略下的分片拼成一份计划。
+# 函数用途: 把一片 partial 的保留预览续扫到完成或无进展，返回合并后的只读计划。
+def complete_owner_retention_preview(home, first, *, config=None):
+    import time
+    from dataclasses import replace
+    from datetime import datetime, timezone
+
+    from ..memory_store.candidates import CandidateService
+    from ..memory_store.retention import MemoryRetentionService
+    from ..memory_store.retention_scan_budget import RetentionScanBudget
+
+    report, uncurated = first, first.uncurated_threads
+    actions = {action.action_id: action for action in first.actions}
+    service = MemoryRetentionService(home_paths=home, candidates=CandidateService(home.owner_memory_candidates_jsonl),
+                                     config=config)
+    now = datetime.now(timezone.utc)
+    while report.scan_partial and not report.errors and not report.legal_hold:
+        cursor, budget = report.scan_cursor, RetentionScanBudget.default(config)
+        step = service.plan(now=now, scan_budget=budget, scan_cursor=cursor)
+        if step.policy_fingerprint != first.policy_fingerprint:
+            break
+        if step.scan_partial and step.scan_cursor == cursor:
+            if budget.entries == 0 and time.monotonic() >= budget.deadline:
+                continue
+            break
+        actions.update((action.action_id, action) for action in step.actions)
+        uncurated += step.uncurated_threads
+        report = step
+    ordered = tuple(sorted(actions.values(), key=lambda item: (item.category, str(item.path))))
+    return replace(report, actions=ordered, uncurated_threads=uncurated)

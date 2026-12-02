@@ -7,7 +7,11 @@ from dataclasses import replace
 from typing import Any
 
 from ..agent.settings.defaults import default_config_int
-from ..agent.user_space.home_retention import apply_owner_retention, plan_owner_retention
+from ..agent.user_space.home_retention import (
+    apply_owner_retention,
+    complete_owner_retention_preview,
+    plan_owner_retention,
+)
 from ..agent.user_space.home_runtime_query import (
     DailyMemoryQuery,
     TaskWorkspaceQuery,
@@ -90,6 +94,7 @@ def _merge_retention_actions(actions, waiting, page):
 
 
 # LLM: 显式apply透传可信Agent配置并沿同一owner持久续点逐片完成；来源错误/法律保留不无限重试，回执保留所有已执行动作。
+#   预览同样走完有界扫描：首片沿原入口，partial 时以内存续点续扫并合并（不保存续点、不执行），无进展时如实报 partial。
 # 函数用途: 预览保留计划，或用有界扫描完成显式清理并汇总结果。
 def cmd_home_retention(args) -> int:
     agent = make_agent(args)
@@ -104,6 +109,8 @@ def cmd_home_retention(args) -> int:
         result = replace(result, actions=tuple(actions))
     else:
         result = plan_owner_retention(agent.home_paths, config=getattr(agent, "config", None))
+        if result.scan_partial:
+            result = complete_owner_retention_preview(agent.home_paths, result, config=getattr(agent, "config", None))
     payload = {"ok": True, "home": str(agent.home_paths.owner_home_dir), "retention": result.to_dict()}
     if getattr(args, "json", False):
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
@@ -275,6 +282,9 @@ def _print_home_retention(payload: dict[str, Any]) -> None:
     retention = payload["retention"]
     print("MY-AGENT HOME RETENTION")
     print(f"home={payload['home']} applied={retention['applied']} actions={len(retention['actions'])}")
+    # 有界扫描未走完时如实标 partial；零计数在报告 JSON 里省略，按 0 显示。
+    print(f"scan={'partial' if retention.get('scan_partial') else 'complete'} "
+          f"uncurated_threads={retention.get('uncurated_threads', 0)}")
     for action in retention["actions"]:
         print(f"- {action['status']} {action['category']}: {action['path']} ({action['reason']})")
 
