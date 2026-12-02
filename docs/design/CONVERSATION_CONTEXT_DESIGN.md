@@ -314,7 +314,7 @@ summary_text 保留，其它块原样；列表来源与可重放来源（`Compac
 - 形态优先级：`message_id` > `around_id` > `current_thread` > `query` > 浏览。显式锚点压过 `current_thread`，因为翻看本就限在锚点所属会话。
 
 **做法二：原话备份**（`conversation/compact_landmarks.py`）：
-- 预算按 token：min(`compact_landmark_max_tokens`=20000, max(500, 窗口 10%))，窗口越大留得越多。
+- 预算按 token：min(`compact_landmark_max_tokens`=4000, max(500, 窗口 10%))，窗口越大留得越多。
 - 每条带 `message_id`。先整条放入能放下的条目（用户原话优先、最新优先，短要求不会被更新的长消息挤掉），再用剩余预算把最新一条放不下的用户消息保留头尾，写明原长度与省略字数。
 - 放不下的用户消息编号列在 `omitted_user_messages` 行（最近 30 个加总数），跨代继承；超出 30 个的只计数（`earliest N not listed`），这个数逐代累加，总数不缩水。可选回查说明（`compact_recall_hint_enabled` 且本 agent 注册了 `session_search`）告诉模型按编号读回。
 - 头尾裁剪按整行 token（含 JSON 转义）折算保留字数：换行多的原文转义后更长，按原文折算会误以为整条放得下而把它整条丢掉。
@@ -327,7 +327,7 @@ summary_text 保留，其它块原样；列表来源与可重放来源（`Compac
 
 最初（`527bcdd99`）只在收缩能改变判定时才缩：会被拒而缩小后能回到上限以下，或缩到最小能达到目标。CI 暴露了这条规则的缺口：1.6 万窗口里候选约 1.43 万、离输入上限只有约 100 token，达不到目标就保留整段备份，压缩刚提交下一轮又要压缩；是否越过上限还取决于上下文里临时路径的长短，测试随路径长度确定性失败。改为超目标就缩之后，同一场景候选降到约 1.24 万，1.95 万窗口的后台用例从 1.45 万降到 1.22 万。大窗口候选通常远低于目标，不受影响。
 
-**配置**：`compact_landmark_max_tokens`（默认 20000，0 表示只留编号与回查说明）、`compact_recall_hint_enabled`（默认 true）。
+**配置**：`compact_landmark_max_tokens`（默认 4000，0 表示只留编号与回查说明）、`compact_recall_hint_enabled`（默认 true）。
 
 ## 压缩候选与预检同一校准口径（2026-09-28，分支 `claude/38-compact-calibration`）
 
