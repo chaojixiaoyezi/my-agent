@@ -879,7 +879,8 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
             return result
         raise DataCorruptionError('committed cold compact checkpoint is missing or invalid') from exc
     coverage_index = ImmutableJsonIndex(compact_root, ('evidence', thread.thread_id, 'indexes'))
-    coverage = _IndexedMessageCoverage(meta['recent_messages'], coverage_index, meta['messages'], meta['message_count'])
+    coverage = _IndexedMessageCoverage(meta['recent_messages'], coverage_index, meta['messages'], meta['message_count'],
+                                       thread.compact_checkpoint_id, meta.get('checkpoint_lineage'))
     count, cut = _first_rotation_blocker(storage, thread, path, cut, coverage, result)
     from .transcript_coverage_proof import publish_coverage_proof
 

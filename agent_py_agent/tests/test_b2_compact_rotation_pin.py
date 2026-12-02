@@ -286,3 +286,59 @@ def test_parseable_coverage_proof_corruption_falls_back_to_ordered_full_selectio
     for name, (counts, selected) in variants.items():
         assert selected == absent[1], name
         assert counts['selector'] == absent[0]['selector'], name
+
+
+def test_commit_extends_the_previous_coverage_proof_with_new_rows_only(compact_case, monkeypatch):
+    import json
+
+    from agent_py_agent.agent.conversation import compact_summary_view, transcript_coverage_proof
+    from agent_py_agent.agent.conversation.message_selection import message_position_index
+
+    case = compact_case
+    case.agent.conversation_store = case.store
+    case.agent.backend.max_tokens = 128
+    case.agent.prompts = SimpleNamespace(build=lambda prompt, *_a, **_k: prompt)
+    case.agent.config = SimpleNamespace(model_context_window_tokens=200_000, memory_compact_remote_enabled=False)
+    case.store.tasks.bind({'thread_id': case.thread_id, 'task_id': 'long-task', 'status': 'active'})
+    proof_path = case.root / 'compact' / 'evidence' / case.thread_id / '.transcript-coverage.v1.json'
+    per_generation, examined, rows, active = 24, [], [], [False]
+    real_publish = transcript_coverage_proof.publish_coverage_proof
+    real_subset = compact_summary_view._IndexedMessageCoverage.covered_subset
+
+    def publish(*args, **kwargs):
+        active[0] = True
+        try:
+            return real_publish(*args, **kwargs)
+        finally:
+            active[0] = False
+
+    def covered_subset(self, candidates, **kwargs):
+        candidates = tuple(candidates)
+        examined[-1] += len(candidates) if active[0] else 0
+        return real_subset(self, candidates, **kwargs)
+
+    monkeypatch.setattr(transcript_coverage_proof, 'publish_coverage_proof', publish)
+    monkeypatch.setattr(compact_summary_view._IndexedMessageCoverage, 'covered_subset', covered_subset)
+    for generation in range(1, 9):
+        metadata = {0: {'task_id': 'long-task'}} if generation == 1 else {}
+        rows = [*rows, *_append_rows(case, per_generation, metadata_by_row=metadata)]
+        if generation == 7:
+            # 可解析的单比特损坏：写方续接前同样完整校验，拒绝后对全部热行完整复核。
+            damaged = json.loads(proof_path.read_bytes())
+            damaged['uncovered'] = [damaged['uncovered'][0] ^ 1, *damaged['uncovered'][1:]]
+            proof_path.write_text(json.dumps(damaged, sort_keys=True, separators=(',', ':')) + '\n')
+        examined.append(0)
+        thread = _commit(case, rows, omitted=(5,))
+    assert thread.metadata['compact_transcript_maintenance']['error_type'] == 'task_pin'
+    proof = json.loads(proof_path.read_bytes())
+    index = message_position_index(case.store.storage.message_path(case.thread_id), proof['through'])
+    source = load_conversation_compact_source(case.agent, case.store, thread, exclude_request_id='current',
+                                              scope=THREAD_COMPACT_SCOPE)
+    coverage = source.compact_context.view.source_message_ids
+    # 续接得到的未覆盖分类与逐行精确 `in` 判定完全一致（被省略的第5行始终在列）。
+    expected = [entry.address.offset for entry in index.entries
+                if not entry.is_display and entry.message_id not in coverage]
+    assert proof['uncovered'] == expected and len(expected) == 1
+    # 稳态每次提交只复核新行与先前未覆盖行，不随被pin冻结的热历史增长；坏证明之后那一次完整复核。
+    assert max(examined[:6] + examined[7:]) <= per_generation + 1, examined
+    assert examined[6] > 6 * per_generation, examined
