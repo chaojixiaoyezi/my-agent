@@ -256,3 +256,96 @@ def test_children_inherit_host_surface_model_cannot_set_it_and_restart_keeps_it(
         assert generic.surface == "" and not set(_RESTRICTED) & generic.available_tool_names
     finally:
         restarted.tools.close_mcp_clients()
+
+
+# 函数用途: 验证宿主自起回合只按触发它的子代理 canonical 记录取接入面：全部一致才采用，不一致、读不出、
+#   不是子代理唤醒或只有唤醒元数据自报时都按通用接入面。
+def test_host_turn_surface_comes_only_from_agreeing_child_records(tmp_path):
+    from agent_py_agent.agent.conversation.models import WakeSignal
+    from agent_py_agent.agent.conversation.runtime import (
+        BackgroundRunRequest,
+        _batched_wake_signal,
+        _host_turn_tool_surface,
+    )
+
+    agent = _agent(tmp_path)
+    try:
+        # 函数用途: 在绑定专用接入面的主运行上下文里创建一个子代理。
+        def console_child(name: str):
+            with bound_run_tool_surface("console"):
+                with bind_creation_tool_authority(agent.tools.runtime_snapshot(run_id="main-turn")):
+                    return _create(agent, name=name, raw_attributes={})
+
+        first = contextvars.Context().run(console_child, "console-a")
+        second = contextvars.Context().run(console_child, "console-b")
+        generic = _create(agent, name="generic-c", raw_attributes={})
+        assert (first.tool_surface, second.tool_surface, generic.tool_surface) == ("console", "console", "")
+
+        # 函数用途: 按调度器的真实批量合并形状构造子代理生命周期唤醒请求。
+        def wake(*runs, reason: str = "subagent_runner_finished", metadata=None):
+            signals = tuple(WakeSignal(wake_signal_id=f"wake-{run.id}", thread_id="thread-s206", reason=reason,
+                                       source_agent_id=run.id, root_task_id="root-s206", metadata=dict(metadata or {}))
+                            for run in runs)
+            return BackgroundRunRequest(thread_id="thread-s206", task_id="root-s206", reason=reason,
+                                        wake_signal=_batched_wake_signal(signals).to_dict())
+
+        assert _host_turn_tool_surface(agent, wake(first)) == "console"
+        assert _host_turn_tool_surface(agent, wake(first, second)) == "console"
+        assert _host_turn_tool_surface(agent, wake(first, generic)) == "", "子代理接入面不一致按通用接入面"
+        assert _host_turn_tool_surface(agent, wake(generic, first)) == ""
+        assert _host_turn_tool_surface(agent, wake(first, reason="thread_goal_continue")) == ""
+        assert _host_turn_tool_surface(agent, wake(generic, metadata={"tool_surface": "console"})) == ""
+        missing = BackgroundRunRequest(thread_id="thread-s206", reason="subagent_runner_finished",
+                                       wake_signal={"source_agent_id": "subagent-missing"})
+        assert _host_turn_tool_surface(agent, missing) == "", "读不出的记录不能证明接入面"
+        fallback = BackgroundRunRequest(thread_id="thread-s206", reason="subagent_runner_finished",
+                                        wake_signal={"kind": "observation_fallback",
+                                                     "source_agent_ids": [first.id, generic.id]})
+        assert _host_turn_tool_surface(agent, fallback) == ""
+    finally:
+        agent.tools.close_mcp_clients()
+
+
+# 函数用途: 验证 /ask 插话在回合收口后排成的备用下一轮沿用原 /ask 首次受理时冻结的接入面：入口对账重排的是原回执里的
+#   prepared 请求（宿主键原样保留），不是从客户端值或插话正文重建。
+def test_ask_steer_backup_turn_keeps_the_frozen_surface(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import daemon_metadata
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+        bind_gateway_input_active_locked,
+        gateway_input_transition,
+        load_or_prepare_gateway_input_locked,
+        read_gateway_input_receipt,
+    )
+    from agent_py_agent.agent.gateway_parts.recovery import MAX_UNPLANNED_RESUME_COUNT
+    from agent_py_agent.tests.test_shutdown_turn_resume import _echo_agent, _gateway, _processing
+    from agent_py_agent.tests.test_turn_resume_limit import _REQUEST, _marker, _restart
+
+    agent = _echo_agent(tmp_path)
+    paths = _gateway(agent)
+    monkeypatch.setattr(daemon_metadata, "process_identity_is_live", lambda _identity: False)
+    store = agent.conversation_store
+    owner = agent.home_paths.owner_id
+    thread_id = store.threads.get_or_create({"canonical_user_id": owner}).thread_id
+    input_id, key = "gwreq-msg-steer-s206", "steer-s206"
+    store.guidance.append_once({
+        "message": "补充：再核对一次", "sender": owner, "target_type": "request", "target_id": _REQUEST,
+        "priority": "high", "delivery": "current_request",
+        "metadata": {"kind": "active_turn_user_input", "record_in_transcript": True, "expected_turn_id": _REQUEST,
+                     "channel_message_id": key, "gateway_input_request_id": input_id, "thread_id": thread_id},
+    }, dedupe_key=key)
+    prepared = {"id": input_id, "request_id": input_id, "kind": "ask", "goal": "补充：再核对一次", "user_id": owner,
+                "host_request_surface.v1": "console",
+                "metadata": {"client_input_digest": "digest-s206", "expected_turn_id": _REQUEST,
+                             "gateway_input_request_id": input_id, "message_id": key}}
+    with gateway_input_transition(paths, input_id):
+        receipt, _created = load_or_prepare_gateway_input_locked(
+            paths, request_id=input_id, client_input_digest="digest-s206", client_message_id=key,
+            guidance_dedupe_key=key, prepared_request=prepared)
+        bind_gateway_input_active_locked(paths, receipt, target_turn_id=_REQUEST, guidance_dedupe_key=key)
+    _processing(paths, _REQUEST, active_turn_recovery=_marker(MAX_UNPLANNED_RESUME_COUNT))
+
+    _restart(paths, agent)
+
+    assert read_gateway_input_receipt(paths, input_id).state == "queued", "插话按入口对账排成备用下一轮"
+    queued = json.loads((paths.inbox / f"{input_id}.json").read_text(encoding="utf-8"))
+    assert queued["host_request_surface.v1"] == "console", "备用下一轮沿用原 /ask 冻结的接入面"

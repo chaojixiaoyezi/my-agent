@@ -7,6 +7,7 @@ from __future__ import annotations
 
 import http.client
 import json
+import re
 import sys
 import threading
 import time
@@ -17,6 +18,10 @@ from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.backends.base import EchoBackend
 from agent_py_agent.agent.common import capacity_profile
+from agent_py_agent.agent.conversation import (
+    BackgroundMainAgentRuntime,
+    BackgroundMainAgentScheduler,
+)
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
@@ -51,6 +56,10 @@ _DEDICATED_CALLERS = {
     "dedicated-user": ("console", "user-d", "http"),
 }
 _CHILD, _GRANDCHILD = "surface-child", "surface-grandchild"
+# 宿主自起回合里派出的子代理与孙代理（名字互不为子串，按执行上下文里的 agent_name 精确区分）。
+_HOST_CHILD, _HOST_GRANDCHILD = "host-child", "host-grandchild"
+_AGENT_NAMES = (_HOST_GRANDCHILD, _HOST_CHILD, _GRANDCHILD, _CHILD)
+_AGENT_NAME_FIELD = re.compile(r'"agent_name":\s*"([^"]+)"')
 _ACTIVE_STATUSES = {"PLANNING", "PENDING", "RUNNING"}
 _DONE_RESULT = "[SUBAGENT_RESULT]\n" + json.dumps({
     "status": "DONE", "summary": "已核对工具。", "used_tools": [], "used_skills": [],
@@ -72,7 +81,10 @@ def _marked_server_script() -> str:
 def _agent_key(prompt: str) -> str:
     if "# SubAgent Runner Task" not in prompt:
         return ""
-    return next((name for name in (_GRANDCHILD, _CHILD) if name in prompt), "unknown-runner")
+    declared = _AGENT_NAME_FIELD.search(prompt)
+    if declared is not None and declared.group(1) in _AGENT_NAMES:
+        return declared.group(1)
+    return next((name for name in _AGENT_NAMES if name in prompt), "unknown-runner")
 
 
 # 类用途: 按运行身份回放脚本，并记录每次模型请求看到的原生工具名与消息。
@@ -205,11 +217,11 @@ def _search_payload(text: str) -> dict:
     return json.loads(text.split("\n", 1)[1])
 
 
-# 函数用途: 生成一次派出单个子代理的原生 create_subagents 调用。
-def _create_child(call_id: str, agent_name: str, tools: list[str]) -> list[dict[str, object]]:
+# 函数用途: 生成一次派出单个子代理的原生 create_subagents 调用（同一活动回合内派工去重按目标判定，续跑派工须换目标）。
+def _create_child(call_id: str, agent_name: str, tools: list[str],
+                  goal: str = "核对当前可用工具后交回结果") -> list[dict[str, object]]:
     return [{"id": call_id, "name": "create_subagents",
-             "input": {"items": [{"goal": "核对当前可用工具后交回结果", "agent_name": agent_name,
-                                  "allowed_tools": tools}]}}]
+             "input": {"items": [{"goal": goal, "agent_name": agent_name, "allowed_tools": tools}]}}]
 
 
 # 函数用途: 读取本测试派出的子代理记录（按名字）。
@@ -328,13 +340,124 @@ def test_untrusted_or_invalid_surface_declarations_never_widen(surface_gateway):
     assert not marker.exists()
 
 
-# 函数用途: 验证受信声明在首次受理时冻结进落盘请求，worker 按它绑定。
-def test_trusted_surface_is_frozen_into_the_queued_request(surface_gateway):
+# 函数用途: 验证受信声明在首次受理时冻结进落盘请求（普通与带 message_id 的幂等受理两条路径），worker 按它绑定。
+@pytest.mark.parametrize("metadata", [{}, {"message_id": "surface-idempotent-1"}], ids=["plain", "idempotent"])
+def test_trusted_surface_is_frozen_into_the_queued_request(surface_gateway, metadata):
     agent, paths, port, model, _marker = surface_gateway
-    status, body = _post_ask(port, _caller_headers(agent, "console", "user-d", "http"), {"goal": "列出可用工具"})
+    request = {"goal": "列出可用工具", **({"metadata": metadata} if metadata else {})}
+    status, body = _post_ask(port, _caller_headers(agent, "console", "user-d", "http"), request)
     assert status == 202, body
     queued, = paths.inbox.glob("*.json")
     # 首次受理即冻结；恢复或重放读同一落盘记录，worker 按它重新绑定。
     assert json.loads(queued.read_text(encoding="utf-8"))[REQUEST_SURFACE_KEY] == "console"
+    if metadata:
+        # 同一幂等输入换一个接入面重放：沿首次受理的回执，不改冻结值、不新增排队。
+        status, replay = _post_ask(port, _caller_headers(agent, "other", "user-d", "http"), request)
+        assert status == 202 and replay.get("request_id") == body.get("request_id"), replay
+        assert [path.name for path in paths.inbox.glob("*.json")] == [queued.name]
+        assert json.loads(queued.read_text(encoding="utf-8"))[REQUEST_SURFACE_KEY] == "console"
     _drain(agent, paths)
     assert set(_RESTRICTED) <= set(model.calls[""][0]["tools"])
+
+
+# 函数用途: 按生产 Gateway 循环的组装方式推进真实后台主代理调度器，直到主运行模型请求达到指定次数、指定运行都已
+#   发出请求并出现在任务列表里，且派出的运行都已收口（只看任务列表会被延后的索引发布提前放行）。
+def _tick_host_turns(agent, paths, model: _ScriptedModel, *, main_calls: int, run_names: tuple[str, ...] = (),
+                     timeout: float = 40.0) -> None:
+    store = agent.conversation_store
+    scheduler = BackgroundMainAgentScheduler({"runtime": BackgroundMainAgentRuntime(agent=agent, store=store),
+                                              "store": store})
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        scheduler.tick()
+        _drain(agent, paths)
+        with model.lock:
+            reached = (len(model.calls.get("", [])) >= main_calls
+                       and all(model.calls.get(name) for name in run_names))
+        runs = agent.subagents.list_runs()
+        if (reached and set(run_names) <= {task.agent_name for task in runs}
+                and not any(str(getattr(task.status, "value", task.status)) in _ACTIVE_STATUSES for task in runs)):
+            return
+        time.sleep(0.2)
+    raise AssertionError(f"宿主自起回合没有在限定时间内完成：主运行请求 {len(model.calls.get('', []))}/{main_calls}；"
+                         f"运行 {[(task.agent_name, str(getattr(task.status, 'value', task.status))) for task in runs]}")
+
+
+# 函数用途: 启动一轮会派出一个子代理的 /ask，等待子代理回报并收口，返回 /ask 回合结束时的主运行请求数。
+def _ask_and_let_child_report(agent, paths, port: int, model: _ScriptedModel, surface: str, host_turn) -> int:
+    model.scripts[""] = [_create_child("create-child", _CHILD, [*_RESTRICTED, "create_subagents"]), [], *host_turn]
+    status, body = _post_ask(port, _caller_headers(agent, surface, "user-h", "http"), {"goal": "派子代理后继续用工具"})
+    assert status == 202, body
+    _wait_for_calls(agent, paths, model, "", _CHILD)
+    _settle_runs(agent, paths)
+    assert len(model.calls[""]) == 2, "子代理回报前 /ask 回合只有两次主运行请求"
+    return 2
+
+
+_HOST_TURN = [
+    [{"id": "host-names", "name": "tool_search", "input": {"names": list(_RESTRICTED)}}],
+    [{"id": "host-direct", "name": "mcp__demo__echo", "input": {"text": "host turn"}}],
+]
+
+
+# 函数用途: 验证专用接入面会话里子代理回报后宿主自起的回合沿用子代理记录的接入面：每次请求都直出受限工具、
+#   tool_search 能找到、直呼真正执行；该回合再派的子代理与孙代理同样继承并首轮可见。
+def test_host_started_turn_after_child_reports_keeps_the_dedicated_surface(surface_gateway):
+    agent, paths, port, model, marker = surface_gateway
+    host_turn = [*_HOST_TURN, _create_child("create-host-child", _HOST_CHILD, [*_RESTRICTED, "create_subagents"],
+                                            goal="回报后继续用受限工具核对结果")]
+    model.scripts[_HOST_CHILD] = [_create_child("create-host-grandchild", _HOST_GRANDCHILD, list(_RESTRICTED),
+                                                goal="由续跑派出的子代理再委派核对")]
+    before = _ask_and_let_child_report(agent, paths, port, model, "console", host_turn)
+    assert _runs_by_name(agent)[_CHILD].tool_surface == "console"
+    _tick_host_turns(agent, paths, model, main_calls=before + 4, run_names=(_HOST_CHILD, _HOST_GRANDCHILD))
+
+    host_calls = model.calls[""][before:before + 4]
+    for call in host_calls:
+        assert set(_RESTRICTED) <= set(call["tools"]), call["tools"]
+    found = _search_payload(_tool_result(host_calls[1], "host-names"))
+    assert found["not_found"] == [] and sorted(tool["name"] for tool in found["tools"]) == sorted(_RESTRICTED)
+    assert "TOOL_UNAVAILABLE" not in json.dumps(host_calls[2]["messages"][-1], ensure_ascii=False)
+    assert marker.exists(), "宿主自起回合里的直呼必须真正执行到 MCP 服务"
+    runs = _runs_by_name(agent)
+    assert {_HOST_CHILD, _HOST_GRANDCHILD} <= set(runs), _tool_result(host_calls[3], "create-host-child")[:1200]
+    assert runs[_HOST_CHILD].tool_surface == "console" and runs[_HOST_GRANDCHILD].tool_surface == "console"
+    assert runs[_HOST_GRANDCHILD].parent_id == runs[_HOST_CHILD].id
+    for key in (_HOST_CHILD, _HOST_GRANDCHILD):
+        assert set(_RESTRICTED) <= set(model.calls[key][0]["tools"]), (key, model.calls[key][0]["tools"])
+
+
+# 函数用途: 对照组：通用接入面会话里子代理回报后宿主自起的回合仍是通用接入面，受限工具不注入、搜不到、直呼被拒且不执行。
+def test_host_started_turn_of_a_generic_conversation_stays_generic(surface_gateway):
+    agent, paths, port, model, marker = surface_gateway
+    before = _ask_and_let_child_report(agent, paths, port, model, "", list(_HOST_TURN))
+    assert _runs_by_name(agent)[_CHILD].tool_surface == ""
+    _tick_host_turns(agent, paths, model, main_calls=before + 3)
+
+    host_calls = model.calls[""][before:before + 3]
+    for call in host_calls:
+        assert not set(_RESTRICTED) & set(call["tools"]), call["tools"]
+    found = _search_payload(_tool_result(host_calls[1], "host-names"))
+    assert found["tools"] == [] and sorted(found["not_found"]) == sorted(_RESTRICTED)
+    refusal = json.dumps(host_calls[2]["messages"][-1], ensure_ascii=False)
+    assert "TOOL_UNAVAILABLE" in refusal and "outside the run snapshot" in refusal, refusal[-600:]
+    assert not marker.exists()
+
+
+# 函数用途: 验证 Gateway 重启后（新 Agent 实例、新 MCP 连接、新上下文）宿主自起回合仍按子代理落盘记录绑定接入面。
+def test_restarted_gateway_host_turn_binds_the_child_recorded_surface(surface_gateway, tmp_path):
+    agent, paths, port, model, marker = surface_gateway
+    before = _ask_and_let_child_report(agent, paths, port, model, "console", list(_HOST_TURN))
+    restarted = SimpleAgent(agent.config, tmp_path / "workspace")
+    restarted.backend = EchoBackend()
+    restarted._subagent_worker_backend_override = EchoBackend()
+    try:
+        _tick_host_turns(restarted, gateway_paths(restarted), model, main_calls=before + 3)
+        host_calls = model.calls[""][before:before + 3]
+        for call in host_calls:
+            assert set(_RESTRICTED) <= set(call["tools"]), call["tools"]
+        found = _search_payload(_tool_result(host_calls[1], "host-names"))
+        assert found["not_found"] == [] and sorted(tool["name"] for tool in found["tools"]) == sorted(_RESTRICTED)
+        assert marker.exists()
+    finally:
+        restarted.tools.close_mcp_clients()
