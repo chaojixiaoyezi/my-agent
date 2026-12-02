@@ -455,7 +455,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     signature = _source_signature(owner_root, domain)
     small = facts["domains"].get(domain) or {}
     saved = (checkpoint.get("domains") or {}).get(domain) or {}
-    staged_view = _valid_staged(saved, small.get("publish_seq"))
+    staged_view = _valid_staged(saved, small)
     durable_baseline = saved["caught_up"] if "caught_up" in saved else small.get("caught_up")
     preimage_pending = domain == "scheduler" and not facts.get("store_snapshot") and _store_present(owner_root)
     if (_covered(staged_view["progress"] if staged_view else small) and small.get("error") is None
@@ -477,7 +477,8 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         return {"domain": domain, "yielded": False, "error": retire_error, "segments": 0, "rows": 0, "complete": True}
     manifest = _load_manifest(owner_root)
     previous = dict(manifest["domains"].get(domain) or {})
-    staged = _valid_staged(saved, previous.get("publish_seq"))
+    staged = _valid_staged(saved, previous)
+    stale = _stale_open(domain, saved, staged, previous)
     effective = {**previous, **staged["progress"]} if staged else previous
     opened = [dict(item) for item in staged["open"]] if staged else []
     with _STATE_LOCK:
@@ -555,7 +556,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
             # 新开打开段（改名）之前先在检查点记下删除意图（路径不在段目录里才删）：改名之后、本片检查点写入之前崩溃时，下片把
             #   这个既不在暂存块也不在目录里的打开段删掉，重做的片分段不同也不留孤儿；本片照常写检查点时意图随之撤销。
             checkpoint_identity = _write_checkpoint(owner_root, {
-                **checkpoint, "unlink": [*(checkpoint.get("unlink") or []), *adopting]})
+                **checkpoint, "unlink": _with_intents(checkpoint.get("unlink"), [*stale, *adopting])})
         for part in new_parts:
             opened = _stage_part(owner_root, opened, part)
     except StorageMigrationError as exc:
@@ -594,7 +595,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     publish = False
     records: list[dict] = []
     checkpoint_updates: dict = {}
-    unlink = list(checkpoint.get("unlink") or [])
+    unlink = _with_intents(checkpoint.get("unlink"), stale)
     if error is None:
         changed = bool(opened) or any(previous.get(name) != progress.get(name) for name in _DURABLE_FIELDS)
         # 换代（相对暂存或清单的代次）立即发布：旧代暂存段里的行可能已不在热源里，不能留在未发布的暂存里。
@@ -628,7 +629,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                "complete": error is None and bool(result.get("complete"))}
     if error is not None:
         # 出错的片不记录本片新开的打开段：保留它们的删除意图，下片收尾时删掉。
-        unlink += [intent for intent in adopting if intent["path"] not in {item.get("path") for item in unlink}]
+        unlink = _with_intents(unlink, adopting)
         entry = {**previous, "state": previous.get("state", "detected"), "last_error": error}
         resume = None
         if not (_error_identity(previous.get("last_error")) != _error_identity(error) or snapshot_changed):
@@ -649,12 +650,12 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
         checkpoint_updates = {"staged": None, "caught_up": baseline}
     else:
         staged_changed = bool(new_parts) or any(effective.get(name) != progress.get(name) for name in _DURABLE_FIELDS)
-        if staged_changed or durable_baseline != baseline:
-            block = ({"base_seq": int(previous.get("publish_seq") or 0), "progress": progress, "open": opened}
-                     if changed else None)
+        if staged_changed or durable_baseline != baseline or stale:
+            block = ({"base_seq": int(previous.get("publish_seq") or 0), "base": _staged_base(previous),
+                      "progress": progress, "open": opened} if changed else None)
             checkpoint_identity = _write_checkpoint(owner_root, {
                 **_with_domain(checkpoint, domain, {"staged": block, "caught_up": baseline}), "cursor": _after(domain),
-                "revision": facts.get("revision"), "facts": facts})
+                "revision": facts.get("revision"), "facts": facts, "unlink": unlink})
         _note_quiet(key, (facts.get("revision"), checkpoint_identity), _after(domain), deltas)
         return receipt
 
@@ -909,6 +910,7 @@ def _facts_of(manifest: dict, identity: tuple | None) -> dict:
         if isinstance(record, dict):
             error = _error_identity(record.get("last_error"))
             domains[name] = {"source_highwater": record.get("source_highwater"), "snapshot_end": record.get("snapshot_end"),
+                             "source_generation": record.get("source_generation"),
                              "error": None if error is None else list(error), "caught_up": record.get("caught_up"),
                              "publish_seq": int(record.get("publish_seq") or 0)}
             if name == "runtime":
@@ -949,14 +951,44 @@ def _owner_facts(owner_root: Path, checkpoint: dict) -> dict:
     return facts
 
 
-# LLM: 暂存块以它所基于的清单发布序号为准：本域每次进度发布都整块消费暂存（封存全部打开段）并把序号加一，序号对不上即已发布。
+# LLM: 暂存块以它所基于的清单发布序号与本域已发布的代次、续点为准：本域每次进度发布都整块消费暂存（封存全部打开段）并把序号
+#   加一，序号对不上即已发布；代次或续点对不上说明别的写者（如回退期间的 78aee35b1，它不读检查点、也不动发布序号）推进过本域，
+#   暂存的区间可能已被它封存：暂存块作废、其打开段删掉，从清单续点继续，不重封。
 # 函数用途: 取检查点里某域仍有效的暂存块；无效或缺失时返回 None。
-def _valid_staged(saved: dict, publish_seq: object) -> dict | None:
+def _valid_staged(saved: dict, record: dict) -> dict | None:
     staged = saved.get("staged")
     if (not isinstance(staged, dict) or not isinstance(staged.get("progress"), dict)
-            or not isinstance(staged.get("open"), list) or staged.get("base_seq") != int(publish_seq or 0)):
+            or not isinstance(staged.get("open"), list)
+            or staged.get("base_seq") != int(record.get("publish_seq") or 0)
+            or staged.get("base") != _staged_base(record)):
         return None
     return staged
+
+
+# 函数用途: 返回暂存块所基于的本域已发布代次与续点。
+def _staged_base(record: dict) -> list:
+    return [record.get("source_generation"), record.get("source_highwater")]
+
+
+# 函数用途: 返回作废暂存块里不在段目录中的打开段的删除意图（暂存块有效或缺失时为空）。
+def _stale_open(domain: str, saved: dict, staged: dict | None, record: dict) -> list[dict]:
+    block = saved.get("staged")
+    if staged is not None or not isinstance(block, dict) or not isinstance(block.get("open"), list):
+        return []
+    listed = {item.get("relative_path") for item in record.get("sealed_segments", [])}
+    return [{"domain": domain, "path": item["path"], "seq": None} for item in block["open"]
+            if isinstance(item, dict) and isinstance(item.get("path"), str) and item["path"] not in listed]
+
+
+# 函数用途: 把一组删除意图并入已有意图（按路径去重）。
+def _with_intents(existing: object, extra: list[dict]) -> list:
+    merged = list(existing or [])
+    known = {item.get("path") for item in merged if isinstance(item, dict)}
+    for intent in extra:
+        if intent["path"] not in known:
+            merged.append(intent)
+            known.add(intent["path"])
+    return merged
 
 
 # 函数用途: 把一个段摘要接进打开段的摘要链。

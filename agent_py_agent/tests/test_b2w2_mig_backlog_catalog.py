@@ -298,6 +298,40 @@ def test_a_manifest_written_by_78aee35b1_is_migrated_forward_in_place(tmp_path):
     assert (errors, missing, duplicates) == ([], {"audit": 0}, 0)  # nothing re-archived: no row twice
 
 
+# LLM: 回退到 78aee35b1 再前移：回退期间旧版本从清单续点重封了已暂存的区间（它不读检查点、不动发布序号），前移后的编排器若沿用
+#   暂存块就会再封一次同一批行。暂存块记下所基于的已发布代次与续点，对不上即作废（打开段删掉），从清单续点继续。
+# 函数用途: 验证被回退期间的旧版本推进过的域不沿用过期暂存块：行不缺不重、冷档目录里没有孤儿。
+def test_a_staged_block_overtaken_by_a_rolled_back_writer_is_dropped_without_duplicates(tmp_path):
+    from agent_py_agent.agent.audit.migration_slices import advance_audit_archive_slice
+
+    root = _owner(tmp_path / "owner", runtime_rows=0, audit_lines=400)
+    expected = {"audit": _expected(root)["audit"]}
+    budget = {"max_rows": 16, "max_bytes": 1 << 20, "slice_seconds": 30.0, "cpu_budget": 1.0}
+    for _ in range(12):  # three audit visits stage 48 lines in an open segment; audit publishes nothing yet
+        sm.run_storage_migration_slice(root, now=_NOW, **budget)
+    assert json.loads(sm.checkpoint_path(root).read_text())["domains"]["audit"]["staged"]["open"]
+    record = sm.read_manifest(root)["domains"].get("audit", {})
+    state = {key: record[key] for key in ("source_generation", "snapshot_end", "source_highwater") if key in record}
+    for _ in range(5):  # the rolled-back build seals 80 lines from the published resume point, one slice at a time
+        result = advance_audit_archive_slice(root, state=state, max_rows=16, max_bytes=1 << 20,
+                                             deadline=float("inf"), should_yield=lambda: False)
+        state = {"source_generation": result["source_generation"], "snapshot_end": result["snapshot_end"],
+                 "source_highwater": result["source_highwater"]}
+        added = [{**item, "source_generation": result["source_generation"]} for item in result["new_segments"]]
+
+        def publish(data, added=added, state=state):
+            entry = data["domains"].get("audit", {})
+            data["domains"]["audit"] = {**entry, **state, "state": "copying",
+                                        "sealed_segments": [*entry.get("sealed_segments", []), *added]}
+        sm.update_manifest(root, publish)
+    _restart()  # forward again: a new process of this build
+    _drain(root, budget)
+    errors, missing, duplicates = _oracle(root, expected)
+    assert (errors, missing, duplicates) == ([], {"audit": 0}, 0)
+    listed = {item["relative_path"] for item in sm.read_manifest(root)["domains"]["audit"]["sealed_segments"]}
+    assert _archive_files(root) == listed
+
+
 # 函数用途: 写一个已追平的 owner：每个域一条已核验记录，审计域列出若干段（段文件不必存在：空闲片从不读段）。
 def _idle_owner(root: Path, segments: int) -> Path:
     listed = [{"relative_path": f"logs/audit/archive/2026-11/audit-{index:06d}.jsonl", "sha256": "0" * 64,
