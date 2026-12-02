@@ -53,8 +53,9 @@ _DISPLAY_USAGE_CACHE: OrderedDict[
 _DISPLAY_USAGE_LOCK = RLock()
 _QUOTA_LEDGER = '.owner-quota-ledger.json'
 _QUOTA_CONTROL_NAMES = (_QUOTA_LEDGER, _QUOTA_LOCK_BASENAME + '.lock')
-# 宿主运行时子树：Gateway/adapter服务队列、日志、心跳与工具遥测由宿主在准入外按各自生命周期写，模型工具只读，不计owner载荷。
-_QUOTA_RUNTIME_DIRS = frozenset({('workspace', 'runtime', 'services'), ('data', 'telemetry')})
+# 宿主运行时子树：Gateway/adapter服务队列、日志、心跳与工具遥测由宿主在准入外按各自生命周期写，模型工具只读，不计owner载荷；
+#   cache/owner_read_index 是 owner 读索引按来源的可丢弃重建分片（与下方单文件同口径，cache/ 整根对模型工具只读）。
+_QUOTA_RUNTIME_DIRS = frozenset({('workspace', 'runtime', 'services'), ('data', 'telemetry'), ('cache', 'owner_read_index')})
 # 宿主可丢弃读索引（local_storage.owner_read_index的cache库）及SQLite伴随文件，同样在准入外写入。
 _QUOTA_RUNTIME_FILES = frozenset(('cache', 'owner_read_index.sqlite3' + suffix) for suffix in ('', '-wal', '-shm', '-journal'))
 # 宿主在准入外维护的owner状态/治理/隔离元数据文件：照常计费，但不进目录摘要，
