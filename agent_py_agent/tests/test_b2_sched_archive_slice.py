@@ -124,9 +124,42 @@ def test_source_generation_changes_on_replacement_and_in_place_truncation(tmp_pa
     with _source(owner).open("r+b") as handle:  # 同inode、首行不变、原地截短：高水位边界失效
         handle.truncate(len(content) - 3)
     truncated = _slice(owner, state)
-    assert truncated["source_generation"].startswith(state["source_generation"] + ":")
+    assert truncated["source_generation"] != state["source_generation"]
+    assert truncated["source_generation"].rsplit(":", 1)[0] == state["source_generation"].rsplit(":", 1)[0]
     assert [segment["first_offset"] for segment in truncated["new_segments"]] == [0]
     assert truncated["source_highwater"] == content.index(b"\n") + 1 and not truncated["complete"]
+
+
+def test_replaced_source_of_same_length_keeps_both_generations_segments(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": "srun_a", "ended_at": _NOV}, {"run_id": "srun_b", "ended_at": _NOV}])
+    first = _commit({}, _slice(owner, {}))
+    content = _source(owner).read_bytes()
+    replacement = _source(owner).with_name("history.jsonl.new")
+    replacement.write_bytes(content.replace(b"srun_a", b"srun_z").replace(b"srun_b", b"srun_y"))
+    assert replacement.stat().st_size == len(content)
+    os.replace(replacement, _source(owner))
+    second = _slice(owner, first)
+    assert second["source_generation"] != first["source_generation"]
+    assert [segment["first_offset"] for segment in second["new_segments"]] == [0]
+    state = _commit(first, second)
+    paths = [segment["relative_path"] for segment in state["sealed_segments"]]
+    assert len(set(paths)) == 2  # 同期同偏移区间，两代段名不同
+    for segment in state["sealed_segments"]:  # 旧代封存段未被新代覆盖
+        assert hashlib.sha256((owner / segment["relative_path"]).read_bytes()).hexdigest() == segment["sha256"]
+
+
+def test_existing_segment_is_reused_when_identical_and_never_replaced_when_different(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": "srun_a", "ended_at": _NOV}])
+    sealed = _slice(owner, {})
+    again = _slice(owner, {})  # 未提交状态的重跑落到同一路径同一字节：复用
+    assert again["error"] is None and again["new_segments"] == sealed["new_segments"]
+    path = owner / sealed["new_segments"][0]["relative_path"]
+    path.write_bytes(b"foreign bytes\n")
+    conflict = _slice(owner, {})
+    assert conflict["error"]["code"] == "SCHEDULER_ARCHIVE_SEGMENT_CONFLICT"
+    assert conflict["new_segments"] == [] and path.read_bytes() == b"foreign bytes\n"
 
 
 def test_store_preimage_is_byte_exact_and_written_once(tmp_path):

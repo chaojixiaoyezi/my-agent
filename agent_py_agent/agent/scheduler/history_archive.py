@@ -40,6 +40,7 @@ def _period(record, fallback):
 
 
 # LLM: 代次只认同设备同inode且首行(最多4KiB)不变；追加不改变它，替换/改写首行会换代。原地截断或改写由高水位边界复核识别。
+#      新代次另带首见时的 mtime_ns，inode 被回收复用且首行相同的新文件也得到不同代次与段名标签。
 # 函数用途: 读取源的物理代次身份与当前长度。
 def _source_identity(handle):
     info = os.fstat(handle.fileno())
@@ -61,18 +62,29 @@ def _boundary_holds(handle, highwater, size):
     return handle.read(1) == b"\n"
 
 
-# LLM: 段文件先写同目录临时文件再fsync+rename+目录fsync；写后按字节回读核对摘要，核对不过不交付该段。
-# 函数用途: 发布一个已封存的月度分段并返回清单条目。
-def _seal_segment(owner_root, period, first, end, lines):
+# LLM: 只在本模块内把“同路径已有不同字节的封存段”映射成 SEGMENT_CONFLICT；从不覆盖或删除那个文件。
+# 类用途: 标记封存段路径冲突，令整片停止且不交付任何分段。
+class _SegmentConflict(OSError):
+    pass
+
+
+# LLM: 段名带源代次标签 sha256(代次)[:12]，换代后从偏移0重封也落不到旧代已封存段的路径上。同路径已有文件时绝不替换：
+#      字节相同直接复用(重放或崩溃后重跑同一区间)，字节不同即冲突。新段先写同目录临时文件再fsync+rename+目录fsync，
+#      写后按字节回读核对摘要，核对不过不交付该段。
+# 函数用途: 发布或复用一个已封存的月度分段，返回清单条目以及它是否由本片新建。
+def _seal_segment(owner_root, tag, period, first, end, lines):
     payload = b"".join(lines)
-    name = f"history-{first}-{end}.jsonl"
-    parts = (*_ARCHIVE_PARTS, period, name)
-    write_bytes_atomic_beneath(owner_root, parts, payload)
+    parts = (*_ARCHIVE_PARTS, period, f"history-{tag}-{first}-{end}.jsonl")
     digest = hashlib.sha256(payload).hexdigest()
-    if hashlib.sha256(read_bytes_beneath(owner_root, parts) or b"").hexdigest() != digest:
-        raise OSError("scheduler archive segment verification failed")
+    existing = read_bytes_beneath(owner_root, parts)
+    if existing is not None and existing != payload:
+        raise _SegmentConflict(f"archive segment exists with different bytes: {'/'.join(parts)}")
+    if existing is None:
+        write_bytes_atomic_beneath(owner_root, parts, payload)
+        if hashlib.sha256(read_bytes_beneath(owner_root, parts) or b"").hexdigest() != digest:
+            raise OSError("scheduler archive segment verification failed")
     return {"relative_path": "/".join(parts), "sha256": digest, "bytes": len(payload), "rows": len(lines),
-            "period": period, "first_offset": first, "end_offset": end}
+            "period": period, "first_offset": first, "end_offset": end}, existing is None
 
 
 # LLM: 迁移编排器调用的调度域单片：只读 data/scheduler/history.jsonl，按 run 记录原样(payload)+源偏移写入日期分段；
@@ -92,7 +104,7 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
     except OSError as exc:
         result["error"] = {"code": "SCHEDULER_ARCHIVE_SOURCE_UNREADABLE", "message": type(exc).__name__}
         return result
-    sealed = []
+    sealed, created = [], []
     try:
         with os.fdopen(descriptor, "rb") as handle:
             base, info = _source_identity(handle)
@@ -102,9 +114,10 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
             if same and _boundary_holds(handle, highwater, info.st_size):
                 generation, snapshot_end = previous, max(int(state.get("snapshot_end") or 0), info.st_size)
             else:
-                generation = base if not same else f"{base}:{info.st_mtime_ns}"
+                generation = f"{base}:{info.st_mtime_ns}"
                 highwater, snapshot_end = 0, info.st_size
             result.update(source_generation=generation, snapshot_end=snapshot_end, source_highwater=highwater)
+            tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
             handle.seek(highwater)
             position, period, first, lines = highwater, "", highwater, []
             while position < snapshot_end:
@@ -126,7 +139,9 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                     record = raw.decode("utf-8", "replace").rstrip("\r\n")
                 record_period = _period(record, period or "1970-01")
                 if lines and record_period != period:
-                    sealed.append(_seal_segment(owner_root, period, first, offset, lines))
+                    segment, made = _seal_segment(owner_root, tag, period, first, offset, lines)
+                    sealed.append(segment)
+                    created += [segment["relative_path"]] if made else []
                     lines = []
                 if not lines:
                     period, first = record_period, offset
@@ -134,18 +149,24 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                                          separators=(",", ":")) + "\n").encode("utf-8"))
                 result["rows"] += 1
             if lines:
-                sealed.append(_seal_segment(owner_root, period, first, position, lines))
+                segment, made = _seal_segment(owner_root, tag, period, first, position, lines)
+                sealed.append(segment)
+                created += [segment["relative_path"]] if made else []
             if _source_identity(handle)[0] != base or os.fstat(handle.fileno()).st_size < position:
                 raise BlockingIOError("scheduler history changed during archive slice")
     except (OSError, ValueError) as exc:
-        for segment in sealed:  # 未经源复核的分段不交付，也不留孤儿文件。
+        for relative in created:  # 本片新建且未交付的分段不留孤儿；复用的既有封存段一律不动。
             try:
-                unlink_file_beneath(owner_root, tuple(segment["relative_path"].split("/")))
+                unlink_file_beneath(owner_root, tuple(relative.split("/")))
             except OSError:
                 pass
-        result.update(new_segments=[], rows=0, bytes=0, error={
-            "code": "SCHEDULER_ARCHIVE_SOURCE_CHANGED" if isinstance(exc, BlockingIOError)
-            else "SCHEDULER_ARCHIVE_SLICE_FAILED", "message": type(exc).__name__})
+        if isinstance(exc, _SegmentConflict):
+            error = {"code": "SCHEDULER_ARCHIVE_SEGMENT_CONFLICT", "message": str(exc)}
+        elif isinstance(exc, BlockingIOError):
+            error = {"code": "SCHEDULER_ARCHIVE_SOURCE_CHANGED", "message": type(exc).__name__}
+        else:
+            error = {"code": "SCHEDULER_ARCHIVE_SLICE_FAILED", "message": type(exc).__name__}
+        result.update(new_segments=[], rows=0, bytes=0, error=error)
         return result
     result["new_segments"] = sealed
     result["source_highwater"] = position
