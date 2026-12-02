@@ -34,12 +34,59 @@ _COLUMNS = ("operation_id", "agent_run_id", "attempt_id", "attempt_generation", 
             "created_at", "updated_at")
 # 域状态（主控原样保存在 domains.runtime.domain_state）里“续点之下尚未封存”的行号表键名。
 _PENDING_KEY = "pending_rowids"
+# B2 wave 2：旧 NONE 库空闲重建（legacy_rebuild）换名后的连续性记录（owner 根下）：新物理代沿用旧代的封存覆盖。
+#   只在换名前已核对两边 (rowid, operation_id) 集合摘要一致时写出；旧版本不读取它。
+_CONTINUITY_NAME = "runtime.db.archive-continuity.json"
 
 
 # 函数用途: 返回 runtime.db 当前物理代的身份串；库不存在时是固定的“缺席”代。
 def runtime_archive_generation(owner_root: Path) -> str:
     identity = runtime_db_identity(runtime_db_path(owner_root))
     return "runtime.db:absent" if identity is None else f"runtime.db:{identity[0]}:{identity[1]}"
+
+
+# 函数用途: 读取重建连续性记录；不存在、读不出或结构不符时返回 None。
+def _continuity_record(owner_root: Path) -> dict | None:
+    try:
+        raw = read_bytes_beneath(Path(owner_root), (_CONTINUITY_NAME,))
+        record = json.loads(raw) if raw is not None else None
+    except (OSError, ValueError):
+        return None
+    if (not isinstance(record, dict) or not isinstance(record.get("previous"), str)
+            or not isinstance(record.get("current"), str) or not record["previous"] or not record["current"]):
+        return None
+    return record
+
+
+# LLM: 只有“清单记的代 == 记录里的旧代，且当前物理代 == 记录里的新代”才算同一行号空间；其他任何组合（再次换库、
+#   抢救换库、记录残留）都按换代处理，覆盖归零、从 0 重新封存。
+# 函数用途: 判断当前物理代是否经核验的重建延续了清单里记的旧代。
+def runtime_archive_continues(owner_root: Path, previous: object, current: str) -> bool:
+    if not isinstance(previous, str) or not previous or previous == current:
+        return False
+    record = _continuity_record(owner_root)
+    return record is not None and record["previous"] == previous and record["current"] == current
+
+
+# LLM: 换名之前落盘（同目录临时文件、fsync、改名、fsync 目录）；记录绑定副本的 inode，副本换名后即是新物理代。
+# 函数用途: 写出重建连续性记录。
+def write_runtime_archive_continuity(owner_root: Path, *, previous: str, current: str, rows: int, digest: int,
+                                     now: float) -> None:
+    payload = {"previous": previous, "current": current, "tool_operations_rows": rows,
+               "rowid_digest": str(digest), "recorded_at": now}
+    write_bytes_atomic_beneath(Path(owner_root), (_CONTINUITY_NAME,),
+                               json.dumps(payload, sort_keys=True).encode("utf-8"))
+
+
+# LLM: 记录指向的新代不是当前物理库（重建在换名前中断、或库后来又被换掉）即是残留；先删记录，再删副本，副本 inode 不会被复用到记录之后。
+# 函数用途: 删除已失效的重建连续性记录。
+def clear_stale_runtime_archive_continuity(owner_root: Path) -> None:
+    record = _continuity_record(owner_root)
+    path = Path(owner_root) / _CONTINUITY_NAME
+    if (record is None and not path.is_file()) or (record is not None
+                                                      and record["current"] == runtime_archive_generation(owner_root)):
+        return
+    path.unlink(missing_ok=True)
 
 
 # LLM: 与 history_retention 的 _PENDING_VERIFICATION_SQL 同一口径；只有不会再被改写的行才进冷档，否则冷热两份会不一致。
@@ -135,7 +182,9 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
 
     owner_root = Path(owner_root)
     generation = runtime_archive_generation(owner_root)
-    same = bool(generation) and state.get("source_generation") == generation
+    # B2 wave 2：旧库空闲重建换名后，经核验的连续性记录让新物理代接着旧代的续点与待补表，不重封已封存的行。
+    same = bool(generation) and (state.get("source_generation") == generation
+                                 or runtime_archive_continues(owner_root, state.get("source_generation"), generation))
     highwater = int(state.get("source_highwater") or 0) if same else 0
     snapshot_end = int(state.get("snapshot_end") or 0) if same else 0
     raw_state = state.get("domain_state")
@@ -277,8 +326,10 @@ def runtime_archive_sealed_coverage(owner_root: Path) -> tuple[int, frozenset[in
         return 0, frozenset()
     highwater = domain.get("source_highwater")
     unsealed = [] if domain.get("domain_state") is None else _pending_rowids(domain["domain_state"])
-    if (domain.get("source_generation") != runtime_archive_generation(owner_root) or type(highwater) is not int
-            or unsealed is None):
+    generation = runtime_archive_generation(owner_root)
+    if ((domain.get("source_generation") != generation
+         and not runtime_archive_continues(owner_root, domain.get("source_generation"), generation))
+            or type(highwater) is not int or unsealed is None):
         return 0, frozenset()
     return max(0, highwater), frozenset(unsealed)
 
