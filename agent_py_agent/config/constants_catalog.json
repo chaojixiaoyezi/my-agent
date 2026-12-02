@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1990,
+  "count": 1994,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -9116,6 +9116,30 @@
       "description": "追加见证的头尾历史核验窗口各为8 KiB，与领域writer的16 KiB总历史读预算对应。"
     },
     {
+      "name": "_DURATION_BUCKET_MAX_MS",
+      "file": "agent_py_agent/agent/local_storage/owner_read_index.py",
+      "value": 1000000000,
+      "unit": "毫秒",
+      "category": "比例阈值",
+      "description": "遥测耗时直方图覆盖的最大耗时（毫秒，约 11.6 天）；更大的值并入最高桶，报告值另受精确最大值约束。"
+    },
+    {
+      "name": "_DURATION_BUCKET_MIN_MS",
+      "file": "agent_py_agent/agent/local_storage/owner_read_index.py",
+      "value": 0.001,
+      "unit": "毫秒",
+      "category": "比例阈值",
+      "description": "遥测耗时直方图覆盖的最小正耗时（毫秒，写者三位小数精度）；更小的正值并入最低桶。"
+    },
+    {
+      "name": "_DURATION_BUCKET_RELATIVE_ERROR_PERCENT",
+      "file": "agent_py_agent/agent/local_storage/owner_read_index.py",
+      "value": 1,
+      "unit": "%",
+      "category": "比例阈值",
+      "description": "遥测耗时直方图的相对误差百分比：DDSketch 式 γ=(1+α)/(1−α) 对数分桶，持久化桶号依赖它，属于格式常量而非可调参数。"
+    },
+    {
       "name": "_INT64_MAX",
       "file": "agent_py_agent/agent/local_storage/owner_read_index.py",
       "value": 9223372036854775807,
@@ -13034,6 +13058,14 @@
       "unit": "秒",
       "category": "超时",
       "description": "MCP 单次 tools/call 超时 60 秒：正常工具调用足够，防止失控 server 占住线程。"
+    },
+    {
+      "name": "MCP_SURFACE_LIST_MAX_COUNT",
+      "file": "agent_py_agent/agent/tooling/mcp_surface.py",
+      "value": 32,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单个 MCP 服务的 allowed_surfaces / eager_surfaces 列表最多声明的接入面个数（配置格式上限）。"
     },
     {
       "name": "_MAX_MUTATING_CALL_COUNT",
