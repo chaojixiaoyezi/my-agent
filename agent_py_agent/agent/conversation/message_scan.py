@@ -880,31 +880,7 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
         raise DataCorruptionError('committed cold compact checkpoint is missing or invalid') from exc
     coverage_index = ImmutableJsonIndex(compact_root, ('evidence', thread.thread_id, 'indexes'))
     coverage = _IndexedMessageCoverage(meta['recent_messages'], coverage_index, meta['messages'], meta['message_count'])
-    task_pins = {}
-    count, position = 0, 0
-    with path.open('rb') as handle:
-        while handle.tell() < cut:
-            offset = handle.tell()
-            raw = handle.readline(cut - handle.tell())
-            entry = _message_from_line(raw, thread.thread_id, skip_blank=True)
-            if entry is None:
-                position += 1
-                continue
-            if _entry_has_task_pin(storage, thread, entry, task_pins):
-                task_id = next(str(entry.metadata[name]) for name in
-                               ('task_id', 'conversation_task_id', 'background_task_id')
-                               if task_pins.get(str(entry.metadata.get(name) or '')))
-                result['blocked'] = {'reason_code': 'task_pin', 'position': position, 'task_id': task_id}
-            elif entry.role in {'user', 'assistant'} and entry.message_id not in coverage:
-                from .models import is_audit_background_transcript_entry
-
-                if not is_audit_background_transcript_entry(entry):
-                    result['blocked'] = {'reason_code': 'uncovered', 'position': position, 'task_id': None}
-            if result['blocked'] is not None:
-                cut = offset
-                break
-            count += 1
-            position += 1
+    count, cut = _first_rotation_blocker(storage, thread, path, cut, coverage, result)
     if not cut or (cut < TRANSCRIPT_ROTATE_BYTES and count < TRANSCRIPT_ROTATE_ROWS):
         return result
     after = dict(before) if before else {
@@ -955,6 +931,46 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), json.dumps(after, sort_keys=True) + '\n')
     result['rotated_rows'] = count
     return result
+
+
+# LLM: 安全前缀合同不变：按行序首个阻塞行获胜——任务pin行（无论是否已覆盖）或未覆盖的可选user/assistant行，
+#   阻塞行及其后缀留热。首遍按序判pin并止于首个pin行；其前可选行的覆盖只做一次批量求交（共享前缀查索引、
+#   同一SQLite作用域），不逐行根到叶；行体只留轻量字段。
+# 函数用途: 返回冷转前缀内的消息行数与安全截断点，并在result中如实记录首个阻塞行。
+def _first_rotation_blocker(storage, thread, path, cut, coverage, result):
+    from bisect import bisect_left
+
+    from ..io.sqlite_scope import sqlite_connection_reuse
+    from .models import is_audit_background_transcript_entry
+
+    entry_offsets, selectable, task_pins, position = [], [], {}, 0
+    with path.open('rb') as handle:
+        while handle.tell() < cut:
+            offset = handle.tell()
+            raw = handle.readline(cut - handle.tell())
+            entry = _message_from_line(raw, thread.thread_id, skip_blank=True)
+            if entry is None:
+                position += 1
+                continue
+            if _entry_has_task_pin(storage, thread, entry, task_pins):
+                task_id = next(str(entry.metadata[name]) for name in
+                               ('task_id', 'conversation_task_id', 'background_task_id')
+                               if task_pins.get(str(entry.metadata.get(name) or '')))
+                result['blocked'] = {'reason_code': 'task_pin', 'position': position, 'task_id': task_id}
+                cut = offset
+                break
+            entry_offsets.append(offset)
+            if entry.role in {'user', 'assistant'} and not is_audit_background_transcript_entry(entry):
+                selectable.append((offset, position, entry.message_id))
+            position += 1
+    with sqlite_connection_reuse():
+        covered = coverage & frozenset(item[2] for item in selectable)
+    for offset, position, message_id in selectable:
+        if message_id not in covered:
+            result['blocked'] = {'reason_code': 'uncovered', 'position': position, 'task_id': None}
+            cut = offset
+            break
+    return bisect_left(entry_offsets, cut), cut
 
 
 # LLM: 原TaskLink及当前线程活动索引是任务生命周期事实；缺失/损坏/错线程均保守保留，不靠消息文字猜终态。
