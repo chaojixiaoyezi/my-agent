@@ -272,6 +272,12 @@ def _apply_status_fields(task, status_context, parsed) -> None:
         task.verification_status = normalize_verification_status(verification_status)
     if failure_type:
         task.failure_type = failure_type
+    elif task_has_status(task, TaskStatus.DONE):
+        # 无结构 DONE 走到这里时已没有需父级处理的申请（上面的 OPEN 门先返回 BLOCKED）；早先阻塞轮
+        # 留下的 blocker（含模型写的 blocked_reason）都已过期，与结构化 DONE 收口同一规则整列清空。
+        # 失败状态或显式失败类型不进这里，原阻塞保留。
+        task.blockers = []
+        _resolve_stale_capability_requests(task)
 
 
 def _apply_structured_failure_state(task, current_failure_type: str, parsed) -> None:
