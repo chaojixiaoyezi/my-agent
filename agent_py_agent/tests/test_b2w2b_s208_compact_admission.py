@@ -462,6 +462,65 @@ def test_pending_discovery_merges_at_boundary_within_cap_and_exposed_table_stays
         specs, first.thread.loaded_tool_names)
 
 
+# 函数用途: 摘要期间并发记录的待并入发现不在本次 CAS 锁内追加：提交的工具表等于准入实际计量过的选择表，
+#   并发名仍待并入，下一 Compact 边界再按同一准入并入。
+def test_pending_discovery_recorded_during_summary_waits_for_next_measured_boundary(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.tool_discovery import (
+        PENDING_DISCOVERED_TOOLS_KEY,
+        record_session_discovered_tools,
+    )
+
+    exposed = tuple(f"sample_read_{index:02d}" for index in range(30))
+    agent, store, thread, _snapshot, _specs = _agent_and_thread(
+        tmp_path, exposed, dict.fromkeys((*exposed, "early", "late"), 300))
+    params = SimpleNamespace(task_attributes={"conversation_thread_id": thread.thread_id})
+    assert record_session_discovered_tools(agent, ("early",), params=params, native=False)
+    calls = []
+
+    # 函数用途: 摘要替身：第一次摘要期间并发记录一个新的待并入发现，再交回固定摘要。
+    def summarize(_request):
+        if not calls:
+            assert record_session_discovered_tools(agent, ("late",), params=params, native=False)
+        calls.append(1)
+        return ModelResponse(text=_SUMMARY, backend="fake")
+
+    monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response", summarize)
+    measured = []
+    policy = runtime_compact_policy(agent, thread=thread)
+    from agent_py_agent.agent.conversation.compact import _compact_request_input_ceiling
+
+    ceiling = _compact_request_input_ceiling(agent, policy)
+    target_fit = policy.recovery_target_tokens - 1_000
+    for generation in (1, 2):
+        for index in range(4):
+            store.messages.append({"thread_id": thread.thread_id, "role": "user" if index % 2 == 0 else "assistant",
+                                   "content": f"gen {generation} turn {index} " + "w " * 200,
+                                   "message_id": f"g{generation}-m{index}"})
+
+        # 函数用途: 宿主投影器替身：原请求报告越线，候选报告装得下目标并记录计量用的工具表。
+        def projector(view):
+            if not view.is_candidate:
+                return ConversationCompactProjection(ceiling + 10_000, material=object())
+            if view.active_loaded_tool_names is not None:
+                measured.append(tuple(view.active_loaded_tool_names))
+            return ConversationCompactProjection(
+                target_fit, material=object(), effective_loaded_tool_names_applied=view.active_loaded_tool_names is not None)
+
+        result = prepare_conversation_context(agent, store, store.threads.load(thread.thread_id),
+                                              options=ConversationCompactOptions(
+                                                  force=True, request_projector=projector,
+                                                  provider_surface=ConversationCompactProviderSurface(
+                                                      "稳定前缀", None, "摘要系统")))
+        assert result.compacted and result.thread.compact_generation == generation
+        assert result.thread.loaded_tool_names == measured[-1]
+        if generation == 1:
+            assert result.thread.loaded_tool_names == (*exposed, "early")
+            assert all("late" not in names for names in measured)
+            assert result.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == ["late"]
+    assert result.thread.loaded_tool_names == (*exposed, "early", "late")
+    assert store.threads.load(thread.thread_id).metadata[PENDING_DISCOVERED_TOOLS_KEY] == []
+
+
 # 函数用途: 显式撤权仍移除工具：Compact 保留已暴露表后，授权快照撤掉其中一项，下一请求不再渲染它，其余顺序不变。
 def test_explicit_permission_revocation_still_removes_tool_after_compact(tmp_path, monkeypatch):
     from agent_py_agent.tests.test_compact_tool_adoption_b1 import (

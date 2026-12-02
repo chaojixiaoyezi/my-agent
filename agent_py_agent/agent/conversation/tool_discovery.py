@@ -416,23 +416,22 @@ def recent_used_tool_names_from_messages(messages: Iterable[object]) -> tuple[st
 #   是否装得下恢复目标；Compact 不对已暴露表做数量截断或体积删减。只有真正待并入的发现（缓存钉住期记录的待并入名、
 #   未暴露的显式 pins）在这一受控发现边界按同一数量规则并入：容量=上限减已暴露数，pins 必入，其余按近期使用与发现
 #   新近性择优，超出容量的待并入名不并入（仍留发现史可重搜）。权限撤销由渲染时的授权快照过滤，不在这里推断。
+#   admissible_pending 为锁外冻结、已随准入计量的待并入名；给定时锁内只并入其中仍待并入的名字，摘要期间并发记录的
+#   新待并入名留到下一边界，提交的工具表不超出准入实际计量过的那张。
 # 函数用途: 计算 Compact 提交后的工具表：已暴露表不变，只按剩余容量追加真正待并入的发现。
 def active_tools_for_compact(
     thread: object, *, recent_used_tool_names: tuple[str, ...] = (),
     max_active_discovered: int = MAX_SESSION_DISCOVERED_TOOLS,
     retained_used_tool_names: frozenset[str] = frozenset(),
+    admissible_pending: frozenset[str] | None = None,
 ) -> tuple[str, ...]:
     from ..tooling.tool_search_state import resolve_active_loaded_tool_names
 
-    exposed = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
-    metadata = dict(getattr(thread, "metadata", {}) or {})
-    history = normalized_loaded_tools([*metadata.get("discovered_tool_history", ()), *exposed])
-    known, shown = frozenset(history), frozenset(exposed)
-    pins = tuple(name for name in normalized_loaded_tools(metadata.get("pinned_tool_names", ()))
-                 if name in known and name not in shown)
-    pending = normalized_loaded_tools([
-        *pins, *(name for name in normalized_loaded_tools(metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ()))
-                 if name in known and name not in shown)])
+    exposed, history, pins, pending = _pending_compact_tools(thread)
+    if admissible_pending is not None:
+        pins = tuple(name for name in pins if name in admissible_pending)
+        pending = tuple(name for name in pending if name in admissible_pending)
+    shown = frozenset(exposed)
     if not pending:
         return exposed
     used = frozenset(retained_used_tool_names)
@@ -444,8 +443,30 @@ def active_tools_for_compact(
     return (*exposed, *(name for name in history if name in merged and name not in shown))
 
 
-# LLM: 调用方在CAS前调用；锁外冻结消息使用序列，返回的selector锁内只读最新线程（含并发记录的待并入名），无I/O、
-#   不估算 schema 体积。
+# LLM: 纯读取，不写状态：已暴露表、完整发现史、未暴露的显式 pins，以及真正待并入的名字（pins 在前，其余按发现史的
+#   新近性顺序）。Compact 选择、锁外冻结待并入集合与 CAS 内剩余待并入名共用这一口径。
+#   升级兼容：旧版钉住期发现只写发现史与版本、不写待并入键。只有 Compact 会把名字移出原生表，所以从未提交过 Compact
+#   的线程（代次 0）里，发现史中未暴露的名字只能是待并入发现，按待并入读出；首次提交后代次 ≥1，剩余的由 CAS 写进待并入键，
+#   这一翻译只发生一次。代次 ≥1 的旧状态无法区分待并入与此前 Compact 的有意移出，不翻译，避免每次 Compact 重新引入历史名。
+# 函数用途: 读出线程在 Compact 边界的已暴露表与待并入发现，供选择、冻结与 CAS 同源。
+def _pending_compact_tools(
+    thread: object,
+) -> tuple[tuple[str, ...], tuple[str, ...], tuple[str, ...], tuple[str, ...]]:
+    exposed = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
+    metadata = dict(getattr(thread, "metadata", {}) or {})
+    history = normalized_loaded_tools([*metadata.get("discovered_tool_history", ()), *exposed])
+    known, shown = frozenset(history), frozenset(exposed)
+    pins = tuple(name for name in normalized_loaded_tools(metadata.get("pinned_tool_names", ()))
+                 if name in known and name not in shown)
+    never_compacted = getattr(thread, "compact_generation", 0) == 0
+    marked = frozenset(normalized_loaded_tools(metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ())))
+    pending = normalized_loaded_tools([
+        *pins, *(name for name in history if name not in shown and (never_compacted or name in marked))])
+    return exposed, history, pins, pending
+
+
+# LLM: 调用方在CAS前调用；锁外冻结消息使用序列与当时的待并入名，返回的selector锁内只读最新线程，但只并入冻结时
+#   已待并入、随准入计量过的名字（摘要期间并发记录的待并入名留到下一边界），无I/O、不估算 schema 体积。
 # 函数用途: 给普通和live Compact共用保留窗口在用名，不把锁外准备散落到提交函数。
 def compact_tool_selector(
     thread: object, messages: Iterable[object], *, retained_used_tool_names: Iterable[str] = (),
@@ -453,9 +474,11 @@ def compact_tool_selector(
     from functools import partial
 
     recent = recent_used_tool_names_from_messages(messages)
-    # 使用证据在锁外冻结一次，随 selector 进 CAS，与锁内最新 pins/重搜合并后先于数量截断保护。
+    # 使用证据在锁外冻结一次，随 selector 进 CAS，与锁内最新 pins 合并后先于数量截断保护。
     used = frozenset(ordered_tool_names(list(retained_used_tool_names)))
-    return partial(active_tools_for_compact, recent_used_tool_names=recent, retained_used_tool_names=used)
+    admissible = frozenset(_pending_compact_tools(thread)[3])
+    return partial(active_tools_for_compact, recent_used_tool_names=recent, retained_used_tool_names=used,
+                   admissible_pending=admissible)
 
 
 # LLM: 准入保留提交前原表时 CAS 用它：锁内只返回冻结原表里仍在发现史中的名字，不按数量或体积改表；并发新发现
@@ -579,11 +602,11 @@ def compact_discovered_tools(
     baseline = set(loaded if baseline_loaded_tool_names is None else baseline_loaded_tool_names)
     concurrent = tuple(name for name in loaded if name not in baseline)
     committed = normalized_loaded_tools([*selected, *concurrent])
-    # 已并入原生表的待并入名在同一 CAS 内清除；未并入（容量已满或准入保留原表）的仍待下一边界。
-    pending = tuple(name for name in normalized_loaded_tools(metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ()))
-                    if name not in committed)
-    if pending:
+    # 已并入原生表的待并入名在同一 CAS 内清除；未并入（容量已满、准入保留原表或摘要期间才记录）的仍待下一边界。
+    #   代次 0 的旧版待并入发现在这里一次性写进待并入键（见 _pending_compact_tools）；pins 另有字段，不重复记。
+    _exposed, _history, pins, waiting = _pending_compact_tools(thread)
+    pending = tuple(name for name in waiting if name not in committed and name not in pins)
+    # CAS 调用方按 metadata.update 合并本结果，删键不会落盘；已有的待并入键全部并入后写成空表，从未有过就不新增。
+    if pending or PENDING_DISCOVERED_TOOLS_KEY in metadata:
         metadata[PENDING_DISCOVERED_TOOLS_KEY] = list(pending)
-    else:
-        metadata.pop(PENDING_DISCOVERED_TOOLS_KEY, None)
     return {"metadata": metadata, "loaded_tool_names": committed}
