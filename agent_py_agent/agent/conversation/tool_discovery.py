@@ -403,6 +403,7 @@ def recent_used_tool_names_from_messages(messages: Iterable[object]) -> tuple[st
 
 
 # LLM: 只在 Compact 提交前于锁外冻结；超出量按提交前工具表计量，权重与上下文计量同一 schema 估算，不含授权。
+#   同步保留冻结时的原始请求大小、恢复目标与校准事实，供锁内按演变后的原始增量直接前向核验是否装入目标。
 # 类用途: 携带一次 Compact 提交的容量事实，让锁内选择在投影超出恢复目标时按 schema 体积收缩已发现工具。
 @dataclass(frozen=True)
 class CompactToolBudget:
@@ -410,6 +411,9 @@ class CompactToolBudget:
     tool_schema_tokens: Mapping[str, int]
     baseline_loaded_tool_names: tuple[str, ...]
     retained_used_tool_names: frozenset[str] = frozenset()
+    baseline_raw_tokens: int | None = None
+    target_tokens: int = 0
+    calibration: object | None = None
 
 
 # LLM: CAS内纯计算；默认容量沿唯一32项常量，显式小限额和基线后重搜保护不变；pins须已发现，不扩权。
@@ -446,8 +450,28 @@ def active_tools_for_compact(
         return selected
     weights, baseline = budget.tool_schema_tokens, set(budget.baseline_loaded_tool_names)
     # 计量用的是提交前工具表；按数量选择新并入或移出的名字先折算进提交后投影。
-    over = (budget.over_target_tokens + sum(weights.get(name, 0) for name in selected if name not in baseline)
-            - sum(weights.get(name, 0) for name in baseline if name not in selected))
+    added_raw = sum(weights.get(name, 0) for name in selected if name not in baseline)
+    removed_raw = sum(weights.get(name, 0) for name in baseline if name not in selected)
+    if (type(budget.baseline_raw_tokens) is int and budget.baseline_raw_tokens >= 0
+            and type(budget.target_tokens) is int and budget.target_tokens > 0):
+        from .compact_calibration import calibrated_raw_tokens_fit_budget
+
+        evolving_raw = max(0, budget.baseline_raw_tokens + added_raw - removed_raw)
+        target = budget.target_tokens
+        calibration = budget.calibration
+        if calibrated_raw_tokens_fit_budget(evolving_raw, target_tokens=target, calibration=calibration):
+            return selected
+        return fit_active_loaded_tool_names(
+            selected, discovered_names=[*loaded, *history], recent_used_tool_names=recent_used_tool_names,
+            protected_tool_names={*pins, *used}, tool_schema_tokens=weights,
+            over_target_tokens=0,
+            baseline_loaded_tool_names=budget.baseline_loaded_tool_names,
+            raw_tokens=evolving_raw,
+            fits_raw_tokens=lambda raw: calibrated_raw_tokens_fit_budget(
+                raw, target_tokens=target, calibration=calibration,
+            ),
+        )
+    over = budget.over_target_tokens + added_raw - removed_raw
     if over <= 0:
         return selected
     return fit_active_loaded_tool_names(
@@ -459,10 +483,12 @@ def active_tools_for_compact(
 
 # LLM: 调用方在CAS前调用；锁外冻结消息使用序列和发现版本，返回的selector锁内只读最新线程，无I/O。
 #   传入 agent 与提交后投影时，仅当投影超出恢复目标或按数量选择会并入新名，才在锁外按当前注册表估算 schema 权重。
+#   带校准事实时，同步冻结预选前的原始请求估算、恢复目标与校准参数，供锁内逐点前向评估而不在非单调区间误判。
 # 函数用途: 给普通和live Compact共用并发基线及容量事实，不把锁外准备散落到提交函数。
 def compact_tool_selector(
     thread: object, messages: Iterable[object], *, agent: object = None, projected_tokens: int | None = None,
     target_tokens: int = 0, retained_used_tool_names: Iterable[str] = (),
+    calibration: object | None = None, raw_projected_tokens: int | None = None,
 ) -> Callable[[object], tuple[str, ...]]:
     from functools import partial
 
@@ -478,7 +504,25 @@ def compact_tool_selector(
         metadata = dict(getattr(thread, "metadata", {}) or {})
         names = normalized_loaded_tools([*loaded, *metadata.get("discovered_tool_history", ())])
         if names and (projected_tokens > target_tokens or not set(selected) <= set(loaded)):
-            budget = CompactToolBudget(projected_tokens - target_tokens, tool_schema_tokens(agent, names), loaded, used)
+            from .compact_calibration import raw_over_target_tokens
+
+            over_target = raw_over_target_tokens(
+                projected_tokens=projected_tokens, target_tokens=target_tokens,
+                calibration=calibration, raw_projected_tokens=raw_projected_tokens,
+            )
+            baseline_raw = (
+                raw_projected_tokens if (type(raw_projected_tokens) is int and raw_projected_tokens >= 0)
+                else (projected_tokens if calibration is None and projected_tokens >= 0 else None)
+            )
+            budget = CompactToolBudget(
+                over_target,
+                tool_schema_tokens(agent, names),
+                loaded,
+                used,
+                baseline_raw_tokens=baseline_raw,
+                target_tokens=target_tokens,
+                calibration=calibration,
+            )
     return partial(active_tools_for_compact, recent_used_tool_names=recent, baseline_discovery_revisions=revisions,
                    budget=budget, retained_used_tool_names=used)
 

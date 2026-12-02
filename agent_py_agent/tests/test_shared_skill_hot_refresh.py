@@ -911,3 +911,76 @@ def test_b1_private_root_edit_past_public_path_limit_invalidates_warm_cache(home
     _edit_in_place(target, "later")
     assert ws_desc() == {"zzz-live-skill": "later"}
 
+
+def _create_empty_files(directory: Path, count: int) -> None:
+    directory.mkdir(parents=True, exist_ok=True)
+    for index in range(count):
+        os.close(os.open(directory / f"r{index:05d}", os.O_CREAT | os.O_WRONLY, 0o600))
+
+
+def _assert_in_place_refresh_visible_via_skill_search(home, target: Path) -> None:
+    from agent_py_agent.agent.capability.skill_search_tool import SkillSearchTool
+
+    owner = ensure_owner_home(home.root, OwnerIdentity.provider_user("feishu", "ou_public_limit"))
+    owner_paths = home_paths_with_owner(home_paths(home.root), owner)
+    workspace = owner_paths.owner_home_dir / "workspace"
+    workspace.mkdir(parents=True, exist_ok=True)
+    service = SkillsService(
+        home_paths=owner_paths,
+        workspace_root=workspace,
+        policy_provider=lambda: resolve_effective_owner_policy(owner_paths),
+    )
+    tool = SkillSearchTool(SimpleNamespace(home_paths=owner_paths, current_skill_snapshot=service.snapshot_for))
+    skill_id = f"shared:{target.parent.name}"
+
+    assert skill_service._PROCESS_ROOT_CACHE_MAX_PATHS == 65536
+    first_receipt = refresh_shared_skill_index(home)
+    assert first_receipt["ok"] is True
+    first = tool.execute({"action": "get", "skill_id": skill_id})
+    assert first.ok is True
+    assert json.loads(first.output)["content_sha256"] == service.snapshot_for().resolve(skill_id).content_sha256
+
+    _edit_in_place(target, "v2")
+    second_receipt = refresh_shared_skill_index(home)
+    assert second_receipt["generation"] > first_receipt["generation"]
+
+    second = tool.execute({"action": "get", "skill_id": skill_id})
+    assert second.ok is True, second.output
+    assert "description: v2" in json.loads(second.output)["body"]
+    assert service._public_generation == second_receipt["generation"]
+    assert "description: v2" in service.snapshot_for(force_reload=True).read_body(skill_id)
+
+
+@pytest.mark.parametrize("variant", ["boundary_regular", "deep_regular_in_earlier_skill"])
+def test_b1_p1_regular_resources_at_public_path_limit_do_not_stale_skill_search(home, frozen_trust_window, variant):
+    shared = home.shared_skills_dir
+    if variant == "boundary_regular":
+        _create_empty_files(shared / "inert", 65533)
+        watched = None
+    else:
+        _write_skill(shared, "alpha", "earlier")
+        deep = shared / "alpha" / "d2" / "d3" / "d4" / "d5" / "d6" / "d7"
+        _create_empty_files(deep, 65536)
+        watched = deep / "r00000"
+    target = _write_skill(shared, "zeta", "v1")
+    _assert_in_place_refresh_visible_via_skill_search(home, target)
+    if watched is not None:
+        root = skill_service.SkillRoot(shared, "shared")
+        before = skill_service._root_signature_part(root, {}, None, validate=True)
+        watched.write_text("changed", encoding="utf-8")
+        after = skill_service._root_signature_part(root, {}, None, validate=True)
+        assert after != before
+
+
+def test_b1_p1_hidden_resources_in_earlier_skill_do_not_exhaust_discovery_budget(home, frozen_trust_window):
+    shared = home.shared_skills_dir
+    _write_skill(shared, "alpha", "earlier")
+    hidden = shared / "alpha" / ".hidden"
+    _create_empty_files(hidden, 65536)
+    target = _write_skill(shared, "zeta", "v1")
+    _assert_in_place_refresh_visible_via_skill_search(home, target)
+    root = skill_service.SkillRoot(shared, "shared")
+    before = skill_service._root_signature_part(root, {}, None, validate=True)
+    (hidden / "r00000").write_text("changed", encoding="utf-8")
+    after = skill_service._root_signature_part(root, {}, None, validate=True)
+    assert after != before

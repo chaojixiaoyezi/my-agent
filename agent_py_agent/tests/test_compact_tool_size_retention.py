@@ -262,3 +262,113 @@ def test_in_turn_adoption_only_removes_committed_pruning_and_keeps_turn_tools():
         assert original == container([*_HISTORY, "local_only"])  # 共享的原容器不被就地改写
         assert adopted.params.allowed_tools is allowed and adopted.params.tool_runtime_snapshot is snapshot
         assert adopted.host_state is over.host_state
+
+
+def test_calibrated_two_pass_reentry_and_crossing_convergence(monkeypatch):
+    from agent_py_agent.agent.conversation import tool_discovery
+    from agent_py_agent.agent.conversation.compact_calibration import (
+        CALIBRATION_SCOPE_CURRENT_RUN,
+        CALIBRATION_SCOPE_DURABLE_THREAD,
+        CALIBRATION_SCOPE_OWNER_RATIO,
+        CompactRequestCalibration,
+        calibrated_compact_request_tokens,
+    )
+
+    cal_cur = CompactRequestCalibration(
+        raw_estimated_tokens=400_000,
+        provider_input_tokens=100_000,
+        calibration_scope=CALIBRATION_SCOPE_CURRENT_RUN,
+    )
+    target = 122_880
+
+    # 1) 两遍优先级与重入保护：低于 400k 观测基线的候选 (335,737 -> cal 167,869 > 122,880)
+    #    第一遍先拒基线外重入 reentry_old，再按优先级从低到高删未钉住、未在用的基线 heavy_old、heavy_mid，
+    #    直到装入目标或无更多可删项；pins、retained_used 与高版本重搜 fresh 全部保留且顺序不变。
+    weights = {
+        "reentry_old": 8_000,
+        "pinned_big": 10_000,
+        "heavy_old": 45_000,
+        "heavy_mid": 45_000,
+        "used_big": 10_000,
+        "fresh_big": 10_000,
+        "keep": 500,
+    }
+    monkeypatch.setattr(
+        tool_discovery,
+        "tool_schema_tokens",
+        lambda _agent, names: {name: weights[name] for name in names if name in weights},
+    )
+    agent = SimpleNamespace(tools=SimpleNamespace(runtime_snapshot=lambda: None))
+    baseline = ("pinned_big", "heavy_old", "heavy_mid", "used_big", "fresh_big", "keep")
+    history = ("reentry_old", *baseline)
+    thread = SimpleNamespace(
+        loaded_tool_names=baseline,
+        metadata={
+            "discovered_tool_history": list(history),
+            "pinned_tool_names": ["pinned_big"],
+            "discovered_tool_revisions": {"fresh_big": 1},
+        },
+    )
+    sel = compact_tool_selector(
+        thread,
+        (),
+        agent=agent,
+        projected_tokens=calibrated_compact_request_tokens(335_737, cal_cur),
+        target_tokens=target,
+        retained_used_tool_names=("used_big",),
+        calibration=cal_cur,
+        raw_projected_tokens=335_737,
+    )
+    latest = SimpleNamespace(
+        loaded_tool_names=baseline,
+        metadata={
+            "discovered_tool_history": list(history),
+            "pinned_tool_names": ["pinned_big"],
+            "discovered_tool_revisions": {"fresh_big": 2},
+        },
+    )
+    # 335,737 - 45,000 - 45,000 = 245,737 -> ceil(245,737/2)=122,869 <= 122,880；reentry_old 不入表，keep 留存。
+    assert sel(latest) == ("pinned_big", "used_big", "fresh_big", "keep")
+
+    # 2) 跨越 400k 观测基线进入不可行缺口后再恢复：423,000 -> 398,968 (cal=199,484) -> 243,936 (cal=121,968)。
+    cross_weights = {"cross_a": 24_032, "cross_b": 70_000, "cross_c": 85_032, "extra": 2_000, "keep": 500}
+    monkeypatch.setattr(
+        tool_discovery,
+        "tool_schema_tokens",
+        lambda _agent, names: {name: cross_weights[name] for name in names if name in cross_weights},
+    )
+    cross_names = ("cross_a", "cross_b", "cross_c", "extra", "keep")
+    cross_thread = _thread(loaded=cross_names, history=cross_names, pins=("keep",))
+    cross_sel = compact_tool_selector(
+        cross_thread,
+        (),
+        agent=agent,
+        projected_tokens=123_000,
+        target_tokens=target,
+        calibration=cal_cur,
+        raw_projected_tokens=423_000,
+    )
+    assert cross_sel(cross_thread) == ("extra", "keep")
+
+    # 3) owner_ratio 与 durable_thread 口径同时继续按冻结前向语义收敛。
+    for scope, raw_proj in (
+        (CALIBRATION_SCOPE_OWNER_RATIO, 255_000),
+        (CALIBRATION_SCOPE_DURABLE_THREAD, 255_000),
+    ):
+        cal_scope = CompactRequestCalibration(
+            raw_estimated_tokens=400_000,
+            provider_input_tokens=100_000,
+            calibration_scope=scope,
+        )
+        proj_cal = calibrated_compact_request_tokens(raw_proj, cal_scope)
+        scope_sel = compact_tool_selector(
+            cross_thread,
+            (),
+            agent=agent,
+            projected_tokens=proj_cal,
+            target_tokens=target,
+            calibration=cal_scope,
+            raw_projected_tokens=raw_proj,
+        )
+        # 255,000 - 24,032 = 230,968 -> ceil(230,968/2) = 115,484 <= 122,880，只删 cross_a 即可装入。
+        assert scope_sel(cross_thread) == ("cross_b", "cross_c", "extra", "keep")

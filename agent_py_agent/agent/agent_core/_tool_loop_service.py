@@ -12,7 +12,7 @@ import uuid
 from collections.abc import Callable, Mapping
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar, copy_context
-from copy import deepcopy
+from copy import copy, deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -804,9 +804,12 @@ def _continue_after_compact_failure(agent, params, estimator, *, reason: str, fo
                                                estimate_tokens=estimator, require_progress=True)
     raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
     if calibration is not None:
-        raw = model_visible_context_snapshot(agent, params, prompt).raw_estimated_tokens
-        rebase_provider_context_observation(params, calibration=calibration, raw_estimated_tokens=raw,
-                                            calibrated_tokens=calibrated_compact_request_tokens(raw, calibration))
+        snapshot = model_visible_context_snapshot(agent, params, prompt)
+        rebase_provider_context_observation(
+            params, calibration=calibration, raw_estimated_tokens=snapshot.raw_estimated_tokens,
+            calibrated_tokens=calibrated_compact_request_tokens(snapshot.raw_estimated_tokens, calibration),
+            context_surface_fingerprint=snapshot.context_surface_fingerprint,
+        )
     already_latched = params.compact_degradation_latched
     if fresh_failure or not already_latched or params.compact_degraded_baseline_tokens <= 0:
         object.__setattr__(params, "compact_degraded_baseline_tokens", before)
@@ -1216,20 +1219,27 @@ def _apply_native_compact_plan(
             _emit_native_compact_superseded(params, plan)
             return 0
         raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
+        raw_before_trim = (
+            context_pressure.model_visible_context_snapshot(agent, params, plan.prompt).raw_estimated_tokens
+            if (plan.binding is not None and getattr(plan, "calibration", None) is not None and hasattr(plan, "prompt"))
+            else None
+        )
+        post_trim_tokens = _native_post_trim_tokens(
+            agent, params, plan, after_tokens, raw_after_tokens=raw_before_trim,
+        )
         _emit_native_compact_progress(
             params,
             phase="progress",
             stage="measuring",
             percent=65,
-            **_native_compact_progress_values(plan, after_tokens=after_tokens),
+            **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
         )
-        if after_tokens >= plan.trigger_tokens and (
-                after_tokens - _native_tool_trim_tokens(agent, params, plan, after_tokens) >= plan.trigger_tokens):
-            # 摘要或必须保留的最新往返（扣除提交时会删的可删工具 schema 后）连真实触发线都未降到：恢复原 IR，交给
+        if post_trim_tokens >= plan.trigger_tokens:
+            # 摘要或必须保留的最新往返（按提交时会生效的线程工具表重测并校准后）连真实触发线都未降到：恢复原 IR，交给
             # transcript Compact。恢复目标只是优选目标，低于触发线的有效候选必须提交，
             # 否则慢模型会重复烧摘要却永远不推进 canonical generation。
             _restore_native_compact_candidate(params, original_ir, original_tool_context)
-            _emit_native_compact_superseded(params, plan, after_tokens=after_tokens)
+            _emit_native_compact_superseded(params, plan, after_tokens=post_trim_tokens)
             return 0
         raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
         preserved_pairs = _native_tool_result_count(params)
@@ -1239,10 +1249,11 @@ def _apply_native_compact_plan(
                 phase="progress",
                 stage="checkpointing",
                 percent=82,
-                **_native_compact_progress_values(plan, after_tokens=after_tokens),
+                **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
             )
         commit = _commit_native_ir_generation(
             agent, params, plan, after_tokens=after_tokens,
+            post_trim_tokens=post_trim_tokens, raw_after_tokens=raw_before_trim,
         )
         if plan.binding is None:
             # 临时回合没有 canonical 提交；继续保持原内存事务及投影失败回滚。
@@ -1299,14 +1310,78 @@ def _apply_native_compact_plan(
                 **{**_native_compact_progress_values(plan), "generation": commit.generation})
 
 
+def _native_tool_selector(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    plan: _NativeCompactPlan,
+    after_tokens: int,
+    *,
+    raw_after_tokens: int | None = None,
+):
+    from ..conversation.live_tool_compact import live_tool_compact_selector
+    from ..conversation.tool_discovery import turn_held_tool_names
+
+    return live_tool_compact_selector(
+        agent, plan.binding, projected_tokens_after=after_tokens, policy=plan.policy,
+        turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
+        calibration=getattr(plan, "calibration", None),
+        raw_projected_tokens=raw_after_tokens,
+    )
+
+
+# LLM: 只在候选计量达到触发线时于提交前锁外预演一次，按提交时同一 selector 选中生效工具表后重测完整请求再按冻结校准折算；
+#   兼容未带 prompt 的直接调用测桩，先在原始空间扣除净删减权重再校准，绝不混减两个空间。
+# 函数用途: 返回按提交后会生效的线程工具表重测并校准后的完整请求大小，供原生触发线判断使用。
+def _native_post_trim_tokens(
+    agent: object,
+    params: ToolLoopExecuteParams,
+    plan: _NativeCompactPlan,
+    after_tokens: int,
+    *,
+    raw_after_tokens: int | None = None,
+) -> int:
+    if after_tokens < plan.trigger_tokens or plan.binding is None:
+        return after_tokens
+    from ..conversation.tool_discovery import (
+        adopt_committed_loop_tool_names,
+        compact_tool_trim_tokens,
+        normalized_loaded_tools,
+    )
+
+    selector = _native_tool_selector(agent, params, plan, after_tokens, raw_after_tokens=raw_after_tokens)
+    selected = selector(plan.binding.thread)
+    baseline = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()) or ())
+    if selected == baseline:
+        return after_tokens
+    if hasattr(plan, "prompt"):
+        preview_params = copy(params)
+        state = getattr(params, "live_archive_state", None)
+        object.__setattr__(preview_params, "live_archive_state", dict(state) if isinstance(state, dict) else {})
+        if isinstance(getattr(params, "_native_tools_memo", None), dict):
+            object.__setattr__(preview_params, "_native_tools_memo", {})
+        names = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=selected)
+        if names is None:
+            return after_tokens
+        object.__setattr__(preview_params, "loaded_tool_names", names)
+        post_raw = context_pressure.model_visible_context_snapshot(agent, preview_params, plan.prompt).raw_estimated_tokens
+        return compact_calibration.calibrated_compact_request_tokens(post_raw, getattr(plan, "calibration", None))
+    trim = compact_tool_trim_tokens(plan.binding.thread, selector)
+    calibration = getattr(plan, "calibration", None)
+    if calibration is not None and raw_after_tokens is not None:
+        return compact_calibration.calibrated_compact_request_tokens(max(0, raw_after_tokens - trim), calibration)
+    return max(0, after_tokens - trim)
+
+
 # LLM: 只在候选计量达到触发线时于提交前锁外预演一次，与 commit_live_tool_compact 同一 selector 与权重（同一份本回合
 #   持有的工具名）；临时回合没有线程提交、不会收缩工具表，记 0。获胜后 _adopt_native_compact_tool_table 让本回合真正采用。
-# 函数用途: 返回本次原生提交的工具选择会净去掉的 schema 权重，让触发线判断按提交后真正发送的工具表进行。
+# 函数用途: 返回本次原生提交的工具选择会净去掉的 schema 权重，供诊断与既有调用方读取。
 def _native_tool_trim_tokens(
     agent: object,
     params: ToolLoopExecuteParams,
     plan: _NativeCompactPlan,
     after_tokens: int,
+    *,
+    raw_after_tokens: int | None = None,
 ) -> int:
     if plan.binding is None:
         return 0
@@ -1316,6 +1391,8 @@ def _native_tool_trim_tokens(
     return live_tool_compact_trim_tokens(
         agent, plan.binding, projected_tokens_after=after_tokens, policy=plan.policy,
         turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
+        calibration=getattr(plan, "calibration", None),
+        raw_projected_tokens=raw_after_tokens,
     )
 
 
@@ -1378,9 +1455,13 @@ def _publish_native_compact_result(
         rebase_provider_context_observation,
     )
 
-    raw = model_visible_context_snapshot(agent, params, plan.prompt).raw_estimated_tokens
+    snapshot = model_visible_context_snapshot(agent, params, plan.prompt)
     if not rebase_provider_context_observation(
-        params, calibration=plan.calibration, raw_estimated_tokens=raw, calibrated_tokens=after_tokens,
+        params,
+        calibration=plan.calibration,
+        raw_estimated_tokens=snapshot.raw_estimated_tokens,
+        calibrated_tokens=after_tokens,
+        context_surface_fingerprint=snapshot.context_surface_fingerprint,
     ):
         invalidate_provider_context_observation(params)
     from ..memory_archive import estimate_tokens
@@ -1466,6 +1547,8 @@ def _commit_native_ir_generation(
     plan: _NativeCompactPlan,
     *,
     after_tokens: int,
+    post_trim_tokens: int | None = None,
+    raw_after_tokens: int | None = None,
 ) -> _NativeCompactCommit | None:
     if plan.binding is None:
         return None
@@ -1476,6 +1559,7 @@ def _commit_native_ir_generation(
     )
     from ..conversation.tool_discovery import turn_held_tool_names
 
+    committed_after_tokens = post_trim_tokens if post_trim_tokens is not None else after_tokens
     retained_refs = _native_tool_refs(params)
     retained_keys = {compact_tool_ref_key(ref) for ref in retained_refs}
     source_refs = tuple(
@@ -1493,7 +1577,7 @@ def _commit_native_ir_generation(
             source_tool_refs=source_refs,
             retained_tool_refs=retained_refs,
             projected_tokens_before=plan.before_tokens,
-            projected_tokens_after=after_tokens,
+            projected_tokens_after=committed_after_tokens,
             policy=plan.policy,
             request_id=params.request_id,
             attempt_id=params.attempt_id,
@@ -1503,12 +1587,15 @@ def _commit_native_ir_generation(
             ),
             forced=plan.forced,
             interrupt_check=lambda: _native_compact_interrupted(params),
+            tool_selector_projected_tokens=after_tokens,
+            tool_selector_raw_projected_tokens=raw_after_tokens,
+            tool_selector_calibration=getattr(plan, "calibration", None),
             after_checkpoint=lambda: _emit_native_compact_progress(
                 params,
                 phase="progress",
                 stage="committing",
                 percent=92,
-                **_native_compact_progress_values(plan, after_tokens=after_tokens),
+                **_native_compact_progress_values(plan, after_tokens=committed_after_tokens),
             ),
         ),
     )

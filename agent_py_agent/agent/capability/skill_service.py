@@ -691,16 +691,17 @@ def _skill_tree_state(
 
 # LLM: 每个目录在列名首末核同一stat；之后再变会使缓存下一次复核失效，不跟随目录符号链接。
 #   第二项在列名之前逐目录冻结：全部目录mtime已离开2秒窗口才为True，不能在使用时再判。
-#   在 Skill 目录之外与公开根发现保持同一边界：隐藏目录与超过 _MAX_SCAN_DEPTH 的目录只记自身 stat 不列名，
-#   路径数到 _PROCESS_ROOT_CACHE_MAX_PATHS 即停、单目录最多取剩余额度；含 SKILL.md 的目录及其后代(guard 扫描的
-#   全部资源，含隐藏与更深文件)仍完整列名，资源变化照常使签名失效。
+#   公开根发现路径额度（discovery_seen）只计入与 builtin_seed._scan_tree 同一遍历边界内的目录项
+#   （不计根自身、不计隐藏目录及超过 _MAX_SCAN_DEPTH 目录下的完整资源展开），避免 skill 内隐藏或深层资源
+#   挤占后续合法 skill 的发现额度；含 SKILL.md 的目录及其全部后代(guard 扫描的全部资源，含隐藏与更深文件)
+#   仍完整列名，资源变化照常使签名失效。
 # 函数用途: 获取不会把新增文件永久遗漏的确定性全目录元数据，变化时返回None供有界重扫。
 def _scan_skill_tree_stats(
     root: Path, *, best_effort: bool = False, path_limit: int | None = None,
 ) -> tuple[tuple[tuple, ...], bool] | None:
-    pending, signatures, settled = [(root, 0, False)], [], True
+    pending, signatures, settled, discovery_seen = [(root, 0, False, True)], [], True, 0
     while pending:
-        path, depth, complete = pending.pop()
+        path, depth, complete, in_discovery = pending.pop()
         before = _path_stat_signature(path)
         signatures.append(before)
         if len(before) < 7 or not stat.S_ISDIR(before[6]) or stat.S_ISLNK(before[-1]):
@@ -708,10 +709,13 @@ def _scan_skill_tree_stats(
         if not complete and (depth > _MAX_SCAN_DEPTH or (depth and path.name.startswith("."))):
             continue
         settled = settled and cache_entry_trustworthy(before[1])
-        budget = None if (complete or path_limit is None) else max(path_limit - len(signatures) - len(pending), 0)
+        remaining = (
+            None if (complete or not in_discovery or path_limit is None) else max(path_limit - discovery_seen, 0)
+        )
+        limit = None if remaining is None else (remaining + 1 if remaining else 0)
         try:
-            children = tuple(sorted(islice(
-                (p for p in path.iterdir() if not (p.name.endswith(".tmp") or p.name.startswith(".tmp"))), budget)))
+            listed = tuple(sorted(islice(
+                (p for p in path.iterdir() if not (p.name.endswith(".tmp") or p.name.startswith(".tmp"))), limit)))
         except FileNotFoundError:
             continue
         except OSError:
@@ -720,8 +724,15 @@ def _scan_skill_tree_stats(
             return None
         if not best_effort and _path_stat_signature(path) != before:
             return None
+        children = listed[:remaining] if remaining is not None else listed
+        if in_discovery:
+            discovery_seen += len(children)
         complete = complete or any(child.name == "SKILL.md" for child in children)
-        pending.extend((child, depth + 1, complete) for child in reversed(children))
+        child_discovery = in_discovery and depth < _MAX_SCAN_DEPTH
+        pending.extend(
+            (child, depth + 1, complete, child_discovery and not child.name.startswith("."))
+            for child in reversed(children)
+        )
     return tuple(signatures), settled
 
 

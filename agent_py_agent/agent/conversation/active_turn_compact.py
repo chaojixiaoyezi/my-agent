@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import inspect
 import uuid
 from collections.abc import Callable, Mapping
 from copy import deepcopy
@@ -307,10 +308,13 @@ def compact_carried_active_turn_archive(
 def _apply_request_calibration(
     plan: _ActiveTurnArchiveCompactPlan, request: ActiveTurnArchiveCompactRequest,
 ) -> _ActiveTurnArchiveCompactPlan:
-    before_tokens = calibrated_compact_request_tokens(plan.projected_tokens_before, request.calibration)
+    before_tokens = calibrated_compact_request_tokens(
+        plan.projected_tokens_before, getattr(request, "calibration", None),
+    )
     progress = {**plan.progress, "before_tokens": before_tokens}
-    if request.trigger_source:
-        progress["trigger_source"] = str(request.trigger_source)
+    trigger_source = getattr(request, "trigger_source", "")
+    if trigger_source:
+        progress["trigger_source"] = str(trigger_source)
     return replace(plan, projected_tokens_before=before_tokens, progress=progress)
 
 
@@ -382,11 +386,12 @@ def _execute_active_turn_compact(
         replacement, provider_compaction = _active_turn_replacement_summary(agent, plan, request)
         raise_if_compact_interrupted(request.interrupt_check)
         progress["_timing"].enter_stage("measuring")
-        replacement, projection = _project_with_live_carry(agent, plan, request, replacement, provider_compaction)
+        replacement, projected = _project_with_live_carry(agent, plan, request, replacement, provider_compaction)
+        projection = projected.projection if projected is not None else None
         # 接受门与提交记的是折算后的值；projection 本身保留原始纯投影，供宿主提交后改写本轮观测基线。
         after_tokens = (
-            calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
-            if projection is not None
+            projected.after_tokens
+            if projected is not None
             else estimate_tokens({
                 "compact_summary": replacement,
                 "retained_active_turn_tool_calls": plan.retained_records,
@@ -408,8 +413,12 @@ def _execute_active_turn_compact(
             percent=82,
             after_tokens=after_tokens,
         )
-        updated = _commit_active_turn_compact(agent, plan, request, replacement, after_tokens,
-                                              provider_compaction=provider_compaction)
+        updated = _commit_active_turn_compact(
+            agent, plan, request, replacement, after_tokens,
+            provider_compaction=provider_compaction,
+            selector_projected_tokens=projected.selector_projected_tokens if projected is not None else None,
+            selector_raw_tokens=projected.selector_raw_tokens if projected is not None else None,
+        )
     except (InterruptedError, ToolCancelled):
         _emit_progress(
             callback,
@@ -471,6 +480,24 @@ def _execute_active_turn_compact(
 #   冻结校准折算后的计量（无校准即原始投影），改判据要同步 compact._RejectedCandidates 的同一接受门。
 #   被拒时的保留 IR 取投影交回的实际发送 IR（没交回才按 sent_retained_ir 同一口径从计划保留区推出），固定开销走宿主只计量入口。
 # 函数用途: 在写任何检查点前校验完整请求，保留恰好获选的材料对象给同次发送。
+@dataclass(frozen=True)
+class _ProjectedActiveCandidate:
+    projection: ConversationCompactProjection
+    after_tokens: int
+    selector_projected_tokens: int
+    selector_raw_tokens: int
+
+
+def _supports_kwarg(fn: object, name: str) -> bool:
+    if not callable(fn):
+        return False
+    try:
+        parameters = inspect.signature(fn).parameters
+    except (TypeError, ValueError):
+        return False
+    return name in parameters or any(p.kind is inspect.Parameter.VAR_KEYWORD for p in parameters.values())
+
+
 def _capacity_facts_for_rejected_candidate(
     request: ActiveTurnArchiveCompactRequest,
     plan: _ActiveTurnArchiveCompactPlan,
@@ -478,6 +505,8 @@ def _capacity_facts_for_rejected_candidate(
     projection: ConversationCompactProjection,
     candidate_tokens: int,
     ceiling: int,
+    *,
+    effective_loaded_tool_names: tuple[str, ...] | None = None,
 ) -> CompactCapacityFacts:
     """为被容量或进展门拒绝的 active-turn 压缩候选构造统一计量。"""
     from .compact_tool_summary import retained_ir_facts, sent_retained_ir
@@ -488,12 +517,22 @@ def _capacity_facts_for_rejected_candidate(
         candidate_tokens=candidate_tokens,
         input_ceiling_tokens=ceiling,
         summary_tokens=estimate_tokens(replacement),
-        fixed_tokens=_active_turn_fixed_tokens(request, plan),
+        fixed_tokens=_active_turn_fixed_tokens(
+            request, plan, effective_loaded_tool_names=effective_loaded_tool_names,
+        ),
         retained_items=len(plan.retained_records),
         retained_ir_items=ir_items,
         retained_ir_tokens=ir_tokens,
         candidates_tried=1,
     )
+
+
+def _validated_active_projection(projection: object) -> ConversationCompactProjection:
+    if (not isinstance(projection, ConversationCompactProjection)
+            or type(projection.projected_tokens) is not int
+            or projection.projected_tokens < 0 or projection.material is None):
+        raise ConversationCompactError("完整恢复请求投影不可用", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
+    return projection
 
 
 def _project_active_turn_request(
@@ -502,36 +541,63 @@ def _project_active_turn_request(
     request: ActiveTurnArchiveCompactRequest,
     replacement: str,
     provider_compaction: dict[str, object] | None = None,
-) -> ConversationCompactProjection | None:
+) -> _ProjectedActiveCandidate | None:
     if request.request_projector is None:
         return None
     from .compact import _compact_request_input_ceiling
 
     # 服务端压缩记录随候选一起交给宿主投影器（只在有记录时传关键字，旧投影器/替身签名不变）。
     extra = {"provider_compaction": provider_compaction} if provider_compaction else {}
-    projection = request.request_projector(
-        replacement, plan.retained_records, max(0, int(plan.thread.compact_generation or 0)) + 1, **extra,
-    )
+    next_generation = max(0, int(plan.thread.compact_generation or 0)) + 1
+    projection = request.request_projector(replacement, plan.retained_records, next_generation, **extra)
     raise_if_compact_interrupted(request.interrupt_check)
-    if (not isinstance(projection, ConversationCompactProjection)
-            or type(projection.projected_tokens) is not int
-            or projection.projected_tokens < 0 or projection.material is None):
-        raise ConversationCompactError("完整恢复请求投影不可用", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
-    ceiling = _compact_request_input_ceiling(agent, plan.policy)
-    candidate_tokens = calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
-    if candidate_tokens > plan.policy.recovery_target_tokens:
-        # 与 transcript 接受门同一规则：按提交时同一 selector 预演会净去掉的工具 schema，再判上限与进展；
-        #   提交仍按原计量构造 selector，宿主在获胜后采用同一份删减（compact_request_recovery）。
-        from .live_tool_compact import live_tool_compact_trim_tokens
+    projection = _validated_active_projection(projection)
+    calibration = getattr(request, "calibration", None)
+    raw_before_trim = projection.projected_tokens
+    pre_trim_tokens = calibrated_compact_request_tokens(raw_before_trim, calibration)
+    candidate_tokens = pre_trim_tokens
+    after_tokens = pre_trim_tokens
+    effective_tools: tuple[str, ...] | None = None
+    if pre_trim_tokens > plan.policy.recovery_target_tokens:
+        # 与 transcript 接受门同一规则：按提交时同一 selector 预演有效工具表；支持按工具表重算完整请求的宿主投影器
+        #   直接重算再校准，兼容旧投影器则先在原始空间扣除净删减权重再校准，绝不混减两个空间。
+        from .live_tool_compact import live_tool_compact_selector
+        from .tool_discovery import compact_tool_trim_tokens, normalized_loaded_tools
 
-        candidate_tokens -= live_tool_compact_trim_tokens(
-            agent, plan.binding, projected_tokens_after=candidate_tokens, policy=plan.policy,
-            turn_tool_names=turn_held_tool_names(plan.visible_records))
+        selector = live_tool_compact_selector(
+            agent, plan.binding, projected_tokens_after=pre_trim_tokens, policy=plan.policy,
+            turn_tool_names=turn_held_tool_names(plan.visible_records),
+            calibration=calibration, raw_projected_tokens=raw_before_trim,
+        )
+        selected_tools = selector(plan.binding.thread)
+        baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
+        if selected_tools != baseline_tools:
+            effective_tools = selected_tools
+            trimmed = None
+            if _supports_kwarg(request.request_projector, "active_loaded_tool_names"):
+                trimmed = request.request_projector(
+                    replacement, plan.retained_records, next_generation, **extra,
+                    active_loaded_tool_names=selected_tools,
+                )
+                raise_if_compact_interrupted(request.interrupt_check)
+                trimmed = _validated_active_projection(trimmed)
+            if trimmed is not None and trimmed.effective_loaded_tool_names_applied:
+                projection = trimmed
+                candidate_tokens = calibrated_compact_request_tokens(trimmed.projected_tokens, calibration)
+                after_tokens = candidate_tokens
+            else:
+                trim = compact_tool_trim_tokens(plan.binding.thread, selector)
+                if trim:
+                    candidate_tokens = calibrated_compact_request_tokens(
+                        max(0, raw_before_trim - trim), calibration,
+                    )
+    ceiling = _compact_request_input_ceiling(agent, plan.policy)
     if candidate_tokens >= ceiling:
         raise ConversationCompactError(
             "完整恢复请求仍超出输入阈值或已知输出预留", code="COMPACT_CANDIDATE_TOO_LARGE",
             capacity=_capacity_facts_for_rejected_candidate(
                 request, plan, replacement, projection, candidate_tokens, ceiling,
+                effective_loaded_tool_names=effective_tools,
             ),
         )
     if request.projected_tokens_before is not None and candidate_tokens >= plan.projected_tokens_before:
@@ -541,9 +607,15 @@ def _project_active_turn_request(
             code="COMPACT_NO_PROGRESS",
             capacity=_capacity_facts_for_rejected_candidate(
                 request, plan, replacement, projection, candidate_tokens, ceiling,
+                effective_loaded_tool_names=effective_tools,
             ),
         )
-    return projection
+    return _ProjectedActiveCandidate(
+        projection=projection,
+        after_tokens=after_tokens,
+        selector_projected_tokens=pre_trim_tokens,
+        selector_raw_tokens=raw_before_trim,
+    )
 
 
 # LLM: 只在可计量路径（有 request_projector）且本次是本地语义交接（无服务端压缩项、非机械回退）时，先投影带上一代原话备份
@@ -556,7 +628,7 @@ def _project_with_live_carry(
     request: ActiveTurnArchiveCompactRequest,
     replacement: str,
     provider_compaction: dict[str, object] | None,
-) -> tuple[str, ConversationCompactProjection | None]:
+) -> tuple[str, _ProjectedActiveCandidate | None]:
     from ..memory_archive.compact_semantic_summary import (
         is_live_semantic_handoff,
         live_operation_facts_entry,
@@ -584,11 +656,20 @@ def _project_with_live_carry(
 def _active_turn_fixed_tokens(
     request: ActiveTurnArchiveCompactRequest,
     plan: _ActiveTurnArchiveCompactPlan,
+    *,
+    effective_loaded_tool_names: tuple[str, ...] | None = None,
 ) -> int | None:
     if request.fixed_request_projector is None:
         return None
     try:
-        projection = request.fixed_request_projector(max(0, int(plan.thread.compact_generation or 0)) + 1)
+        next_generation = max(0, int(plan.thread.compact_generation or 0)) + 1
+        if (effective_loaded_tool_names is not None
+                and _supports_kwarg(request.fixed_request_projector, "active_loaded_tool_names")):
+            projection = request.fixed_request_projector(
+                next_generation, active_loaded_tool_names=effective_loaded_tool_names,
+            )
+        else:
+            projection = request.fixed_request_projector(next_generation)
     except (InterruptedError, ToolCancelled):
         raise
     except Exception:
@@ -596,7 +677,7 @@ def _active_turn_fixed_tokens(
     if (not isinstance(projection, ConversationCompactProjection)
             or type(projection.projected_tokens) is not int or projection.projected_tokens < 0):
         return None
-    return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
+    return calibrated_compact_request_tokens(projection.projected_tokens, getattr(request, "calibration", None))
 
 
 # LLM: 有缓存分叉且来源全在主请求 IR 里时，摘要请求 = 主请求前缀（同 system/工具/之前历史/当前回合 IR 截到最后一个
@@ -635,7 +716,7 @@ def _active_turn_replacement_summary(
             max_output_chars=config.max_input_chars,
             interrupt_check=request.interrupt_check,
             provider_outcome=provider_outcome,
-            calibration=request.calibration,
+            calibration=getattr(request, "calibration", None),
             **_summary_source_material(plan, request, previous_summary),
         )
     )
@@ -838,6 +919,8 @@ def _commit_active_turn_compact(
     after_tokens: int,
     *,
     provider_compaction: dict[str, object] | None = None,
+    selector_projected_tokens: int | None = None,
+    selector_raw_tokens: int | None = None,
 ) -> ConversationThread:
     return commit_live_tool_compact(
         agent,
@@ -861,6 +944,9 @@ def _commit_active_turn_compact(
             ),
             forced=True,
             interrupt_check=request.interrupt_check,
+            tool_selector_projected_tokens=selector_projected_tokens,
+            tool_selector_raw_projected_tokens=selector_raw_tokens,
+            tool_selector_calibration=getattr(request, "calibration", None),
             after_checkpoint=lambda: _emit_progress(
                 request.progress_callback,
                 plan.progress,
