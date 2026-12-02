@@ -25,8 +25,9 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     execute_tool_operation,
 )
 
+_WORKTREE_ROOT = Path(__file__).resolve().parents[2]
 _ROLLBACK_SRC = Path(os.environ.get("MY_AGENT_ROLLBACK_SRC", "/private/tmp/upgrade_probe_astra/old_src"))
-_CLI_PATH = Path(__file__).resolve().parents[2] / "scripts" / "prepare_runtime_db_rollback.py"
+_CLI_PATH = _WORKTREE_ROOT / "scripts" / "prepare_runtime_db_rollback.py"
 _RECEIPT_KEYS = (
     "state",
     "owner",
@@ -66,6 +67,19 @@ def _legacy_probe(owner_home: Path, attempt_id: str, operation_id: str, *, mode:
     script = """
 import json, sys
 from pathlib import Path
+
+rollback_src = Path(sys.argv[5]).resolve()
+sys.path[:] = [
+    p for p in sys.path
+    if p not in ("", ".") and not ((Path(p).resolve() / "agent_py_agent").is_dir() and Path(p).resolve() != rollback_src)
+]
+sys.path.insert(0, str(rollback_src))
+
+import agent_py_agent
+assert Path(agent_py_agent.__file__).resolve().is_relative_to(rollback_src), (
+    f"agent_py_agent shadowed: {agent_py_agent.__file__} != {rollback_src}"
+)
+
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
@@ -142,9 +156,10 @@ except BaseException as exc:
     if hasattr(sys, "_is_gil_enabled") and not sys._is_gil_enabled():
         py_args.extend(["-X", "gil=0"])
     proc = subprocess.run(
-        [*py_args, "-c", script, str(owner_home), attempt_id, operation_id, mode],
+        [*py_args, "-c", script, str(owner_home), attempt_id, operation_id, mode, str(_ROLLBACK_SRC)],
         capture_output=True,
         text=True,
+        cwd=str(owner_home),
         env=env,
         timeout=30,
         check=True,
@@ -290,7 +305,7 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
         [sys.executable, str(_CLI_PATH), "--owner-home", str(owner_home)],
         capture_output=True,
         text=True,
-        env=_isolated_env(tmp_path, home_name="cli_preview"),
+        env=_isolated_env(tmp_path, home_name="cli_preview", pythonpath=_WORKTREE_ROOT),
         timeout=30,
         check=True,
     )
@@ -310,7 +325,7 @@ def test_preview_apply_and_legacy_3db9d1300_full_field_equality(tmp_path, prior_
         [sys.executable, str(_CLI_PATH), "--owner-home", str(owner_home), "--apply"],
         capture_output=True,
         text=True,
-        env=_isolated_env(tmp_path, home_name="cli_apply"),
+        env=_isolated_env(tmp_path, home_name="cli_apply", pythonpath=_WORKTREE_ROOT),
         timeout=30,
         check=True,
     )
