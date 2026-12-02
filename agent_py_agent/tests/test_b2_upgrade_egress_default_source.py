@@ -31,7 +31,10 @@ from agent_py_agent.agent.gateway_parts.network_egress_admin import (
     plan_default_egress_migration,
 )
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.owner_policy import owner_egress_record, read_owner_network_authority
+from agent_py_agent.agent.user_space.owner_policy import (
+    owner_egress_record,
+    read_owner_network_authority,
+)
 from agent_py_agent.agent.user_space.owner_resolver import (
     OwnerIdentity,
     ensure_owner_home,
