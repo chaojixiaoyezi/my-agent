@@ -236,7 +236,7 @@ def live_tool_compact_selector(
 
 
 # LLM: 只按消息身份定位线程压缩游标；游标不在近期窗口内（更早或尚未压缩）时整段近期行都在游标之后，只读无副作用。
-# 函数用途: 取近期行中提交后仍以原文留给模型的部分，供容量收缩判断哪些工具仍在保留窗口使用。
+# 函数用途: 取近期行中提交后仍以原文留给模型的部分，供待并入发现按保留窗口在用名优先并入。
 def _rows_after_compact_cursor(rows: list, thread: ConversationThread) -> list:
     cursor = str(getattr(thread, "compacted_through_message_id", "") or "")
     ids = [str(getattr(row, "message_id", "") or "") for row in rows]

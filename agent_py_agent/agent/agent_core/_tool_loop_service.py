@@ -1277,8 +1277,8 @@ def _apply_native_compact_plan(
 
     # 已赢得 CAS：同范围视图刷新与投影异常原样上抛，不回滚已提交历史，也不记作压缩失败。
     try:
-        # 先采用提交后的线程工具表，完成计量与发布事件看到下一请求真实发送的工具 schema。补带预算仍按采用前的
-        #   after_tokens 计（偏保守）：因工具收缩才被接受、计量达到触发线的候选，本次提交不补带方法引用。
+        # 先采用提交后的线程工具表，完成计量与发布事件看到下一请求真实发送的工具 schema。补带预算按采用前候选与
+        #   准入计量中较大者计（偏保守）：准入并入待并入发现使下一请求变大时，方法补带不借用这部分余量。
         _adopt_native_compact_tool_table(params, plan, commit)
         if params.compact_context is not None:
             from ..capability.method_carry import prepare_conversation_method_carry
@@ -1288,7 +1288,8 @@ def _apply_native_compact_plan(
                 provider_compaction=plan.provider_compaction,
                 agent=agent,
             )
-            prepare_conversation_method_carry(agent, params, budget_cap=plan.trigger_tokens - after_tokens)
+            prepare_conversation_method_carry(
+                agent, params, budget_cap=plan.trigger_tokens - max(after_tokens, post_trim_tokens))
         # 提交视图刷新和方法补带都改变发送材料，完成事件不能沿用候选的旧数字。
         after_tokens = _settled_native_compact_tokens(params, estimator, commit.generation)
         return _publish_native_compact_result(

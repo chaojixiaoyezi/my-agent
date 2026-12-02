@@ -338,6 +338,35 @@ def test_r3_native_candidate_between_target_and_trigger_commits_unchanged_table(
     assert preflight_context_pressure_response(SimpleNamespace(agent=agent, params=params, prompt=prompt)) is None
 
 
+# 函数用途: native 轨提交后方法补带的预算按准入计量与采用前候选中较大者扣除：准入的工具表（并入待并入发现）计量更大时，
+#   补带不能借用这部分余量把下一请求推过触发线。真实原生压缩、检查点、CAS 与方法补带；只把准入计量抬高 1,000。
+def test_native_method_carry_budget_uses_the_admitted_measurement(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability import method_carry
+    from agent_py_agent.tests.test_conversation_method_native_compact import _native_carry_fixture
+
+    fixture, _thread = _native_carry_fixture(tmp_path, monkeypatch, True)
+    caps, seen = [], {}
+    original_carry, original_admit = method_carry.prepare_conversation_method_carry, service._native_admitted_tool_table
+
+    # 函数用途: 记录方法补带收到的预算上限，再交给原入口。
+    def carry_spy(agent_, params_, *, budget_cap=None):
+        caps.append(budget_cap)
+        return original_carry(agent_, params_, budget_cap=budget_cap)
+
+    # 函数用途: 原准入照常裁决工具表，只把准入计量抬高 1,000（模拟并入待并入发现后的选择表更大）。
+    def admitted(agent_, params_, plan_, after_tokens):
+        tokens, kept = original_admit(agent_, params_, plan_, after_tokens)
+        seen.update(after=after_tokens, admitted=max(tokens, after_tokens) + 1_000, trigger=plan_.trigger_tokens)
+        return seen["admitted"], kept
+
+    monkeypatch.setattr(method_carry, "prepare_conversation_method_carry", carry_spy)
+    monkeypatch.setattr(service, "_native_admitted_tool_table", admitted)
+    service.build_tool_loop_prompt(fixture.agent, fixture.params)
+    assert seen and seen["admitted"] < seen["trigger"]
+    assert seen["trigger"] - seen["admitted"] in caps
+    assert seen["trigger"] - seen["after"] not in caps
+
+
 # ---------------------------------------------------------------------------------------------------------------
 # active-turn 轨：已暴露表（33 项）原样保留；原表越线则 CAS 前拒收、不推进代次，绝不删工具过门
 # ---------------------------------------------------------------------------------------------------------------

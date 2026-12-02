@@ -528,7 +528,7 @@ def admit_compact_tool_table(
 
 
 # LLM: 只读结构化归档记录的工具名（与活动回合缓存分叉同一读法），不看正文；无副作用。
-# 函数用途: 列出当前活动回合已调用过的工具名，供 Compact 容量收缩把它们当保留窗口在用而不删。
+# 函数用途: 列出当前活动回合已调用过的工具名，供 Compact 并入待并入发现时把它们当保留窗口在用名优先。
 def archived_tool_names(records: Iterable[object]) -> tuple[str, ...]:
     return ordered_tool_names([str(record.get("tool_name") or record.get("tool") or "").strip()
                                for record in records if isinstance(record, dict)])
@@ -583,7 +583,8 @@ def turn_held_tool_names(records: Iterable[object]) -> tuple[str, ...]:
     return ordered_tool_names([*archived_tool_names(rows), *ordered_carried_loaded_tool_names(rows)])
 
 
-# LLM: 仅在Compact CAS边界收缩；保留基线后新发现的成员及完整新近性历史，不能凭空新增工具。
+# LLM: 仅在Compact CAS边界提交：已暴露表不变，只追加准入计量过的待并入名；保留基线后并发进入原生表的成员及完整
+#   新近性历史，不能凭空新增工具。
 # 函数用途: 计算压缩提交后的线程 metadata 与活跃 loaded_tool_names 字段更新。
 def compact_discovered_tools(
     thread: object,
