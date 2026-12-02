@@ -279,7 +279,6 @@ def _record_background_owner_response(
         message_metadata=message_metadata,
         assistant_commentaries=assistant_commentaries,
         display_snapshot=display_snapshot,
-        audit_refs_settled=bool(frozen_retry is not None and frozen_retry.external_sent),
     ), withheld))
     # 多线 observer 接管该目标的冻结写入，单路线仍在 canonical 回执后结算。
     frozen_now = delivery_observer is None and gate.publish("frozen_retry", PublicationWrite(
@@ -413,7 +412,6 @@ def _freeze_pending_owner_delivery(
     if not (
         external_pending
         or canonical_pending
-        or audit_capacity_report_event(freeze.request)
     ):
         return False
     # 冻结成功与否必须来自 store 的真实写入结果：唤醒不存在/已不是 pending 时
@@ -651,7 +649,6 @@ def _commit_background_response(
     assistant_commentaries: tuple[str, ...] = (),
     display_snapshot: dict[str, object] | None = None,
     outbox_frozen: bool = False,
-    audit_refs_settled: bool = False,
 ) -> BackgroundDeliveryCommit:
     status = str(delivery_status or "").strip().lower()
     has_body = bool(str(committed_content or "").strip()) or bool(
@@ -719,19 +716,6 @@ def _commit_background_response(
         from .origin_notice_sync import commit_outbound_notice
 
         commit_outbound_notice(delivery.agent, delivery.store, request, delivery_context, message_entry)
-    if audit_refs_settled:
-        # 这次只是补本地落账：审计交付回执在真正外发成功时已经记过，绝不能重复记一遍。
-        pass
-    elif status == "sent":
-        _record_delivered_audit_refs(delivery.agent, receipt)
-    elif transcript_route and audit_finding_report_event(request):
-        # 本地会话追加本身就是交付回执，外发失败的路线不能冒用它登记审计成功。
-        _record_transcript_audit_refs(
-            delivery.agent,
-            evidence_refs,
-            message_entry=message_entry,
-            channel=delivery_context.channel,
-        )
     return BackgroundDeliveryCommit(
         content=committed_content,
         delivery_status=status,
@@ -794,47 +778,6 @@ def background_evidence_refs(
     )
 
 
-# LLM: 审计交付引用统一由载荷解析器裁决，准备层与交付层必须共用同一规则。
-# 函数用途: 从后台请求取得真正可登记为已交付的审计引用。
-def background_delivery_evidence_refs(
-    request: BackgroundDeliveryRequest,
-) -> tuple[str, ...]:
-    wake = request.wake_signal if isinstance(request.wake_signal, dict) else {}
-    return audit_finding_payload_delivery_refs(wake)
-
-
-# LLM: typed 引用优先；历史唤醒只接受与 watch_id 精确匹配的审计源引用，保留现存持久数据恢复合同。
-# 函数用途: 区分可登记交付的审计来源与仅供解释的普通证据，不扩大旧记录的交付权限。
-def audit_finding_payload_delivery_refs(
-    wake: dict[str, Any],
-) -> tuple[str, ...]:
-    metadata = wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
-    typed = metadata.get("delivery_evidence_refs")
-    if isinstance(typed, list):
-        refs = tuple(
-            dict.fromkeys(
-                str(item).strip() for item in typed if isinstance(item, str) and str(item).strip()
-            )
-        )
-        if refs:
-            return refs
-
-    # 老唤醒没有独立的交付字段，只能从精确 watch 范围恢复来源权限。
-    watch_id = str(metadata.get("watch_id") or "").strip()
-    refs = wake.get("evidence_refs")
-    if not watch_id or not isinstance(refs, list):
-        return ()
-    from ..ingestion.harvester import parse_audit_source_ref
-
-    selected: list[str] = []
-    for item in refs:
-        source_ref = str(item).strip() if isinstance(item, str) else ""
-        parsed = parse_audit_source_ref(source_ref)
-        if parsed is not None and parsed[0] == watch_id:
-            selected.append(source_ref)
-    return tuple(dict.fromkeys(selected))
-
-
 # LLM: 重投沿持久 wake 或 scheduler run 身份去重，不能使用本次新建的会话回合编号；缺身份时不编造键。
 # 函数用途: 为原投递和后续重投生成同一幂等键，供渠道及 canonical 消息共用。
 def background_delivery_idempotency_key(request: BackgroundDeliveryRequest) -> str:
@@ -847,51 +790,6 @@ def background_delivery_idempotency_key(request: BackgroundDeliveryRequest) -> s
     if scheduler_run_id:
         return f"scheduler-run:{scheduler_run_id}"
     return ""
-
-
-# LLM: 仅在真实外发成功后调用；写本 owner 审计交付账，缺来源或回执编号不补造成功事实。
-# 函数用途: 用外发回执把精确来源登记为已向用户报告。
-def _record_delivered_audit_refs(agent: object, receipt: object) -> None:
-    refs = tuple(getattr(receipt, "evidence_refs", ()) or ())
-    owner_home = str(
-        getattr(getattr(agent, "home_paths", None), "owner_home_dir", "") or ""
-    ).strip()
-    receipt_id = str(getattr(receipt, "receipt_id", "") or "").strip()
-    if not refs or not owner_home or not receipt_id:
-        return
-    from ..ingestion.harvester import record_audit_delivery_refs
-
-    record_audit_delivery_refs(
-        Path(owner_home),
-        refs,
-        receipt_id=receipt_id,
-        channel=str(getattr(receipt, "channel", "") or ""),
-    )
-
-
-# LLM: 只用于 canonical 本地交付面，必须先追加用户消息再用 message_id 写审计账；外发失败不得冒用。
-# 函数用途: 为没有外部发送回执的本地会话登记真实交付引用。
-def _record_transcript_audit_refs(
-    agent: object,
-    refs: tuple[str, ...],
-    *,
-    message_entry: object,
-    channel: str,
-) -> None:
-    owner_home = str(
-        getattr(getattr(agent, "home_paths", None), "owner_home_dir", "") or ""
-    ).strip()
-    message_id = str(getattr(message_entry, "message_id", "") or "").strip()
-    if not refs or not owner_home or not message_id:
-        return
-    from ..ingestion.harvester import record_audit_delivery_refs
-
-    record_audit_delivery_refs(
-        Path(owner_home),
-        refs,
-        receipt_id=message_id,
-        channel=str(channel or "internal"),
-    )
 
 
 # LLM: normal与required只对结构化回执候选复读原操作/信封/owner/目标及工作attempt；无候选不读取actor或调度来源，不免除后续正常投递的核权；通知轮不能替代工作身份，正文不作匹配。
@@ -945,41 +843,6 @@ def committed_source_replies(agent, request, context, deliveries, *, execution_i
     return tuple(verified)
 
 
-# LLM: 报告资格只读精确事件类型、schema、发现编号和交付引用；准备、投递和唤醒确认共用此判据。
-# 函数用途: 判断审计发现事件是否具有完整的用户报告事实。
-def audit_finding_report_event(request: BackgroundDeliveryRequest) -> bool:
-    if str(request.reason or "").strip().lower() != "audit_finding":
-        return False
-    wake = request.wake_signal if isinstance(request.wake_signal, dict) else {}
-    metadata = wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
-    return (
-        str(metadata.get("schema_version") or "") == "audit-finding-event.v1"
-        and metadata.get("requires_llm_report") is True
-        and bool(str(metadata.get("finding_id") or "").strip())
-        and bool(background_delivery_evidence_refs(request))
-    )
-
-
-# LLM: 容量报告仅接受现行 schema 与显式 alert/recovered 状态，不能解析正文或迁移旧标签。
-# 函数用途: 识别需要保留交付回执的审计容量通知。
-def audit_capacity_report_event(request: BackgroundDeliveryRequest) -> bool:
-    if str(request.reason or "").strip().lower() != "audit_capacity_alert":
-        return False
-    wake = request.wake_signal if isinstance(request.wake_signal, dict) else {}
-    metadata = wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
-    return (
-        str(metadata.get("schema_version") or "") == "audit-capacity-event.v2"
-        and bool(str(metadata.get("audit_id") or "").strip())
-        and str(metadata.get("capacity_state") or "").strip().lower() in {"alert", "recovered"}
-    )
-
-
-# LLM: 审计发现和容量报告保持原交付义务，只有真实提交才能确认，不能因静默投影吞掉通知。
-# 函数用途: 汇总审计类唤醒的严格交付判据，供统一确认入口使用。
-def audit_owner_report_event(request: BackgroundDeliveryRequest) -> bool:
-    return audit_finding_report_event(request) or audit_capacity_report_event(request)
-
-
 # LLM: 冻结载荷的读取必须 fail-closed：只接受本协议 schema、reason/task_id 与唤醒完全一致、
 # 且"有正文或有附件"的载荷（纯附件回复同样合法）。v1 只有正文，v2 才有整封 envelope。
 # 函数用途: 读取一条唤醒上已冻结的 owner 交付载荷，不匹配返回 None。
@@ -1015,47 +878,19 @@ def has_recoverable_owner_delivery(signal: WakeSignal | None) -> bool:
     return cached is not None and (cached.get('external_sent') is True or cached.get('canonical_pending') is True)
 
 
-# LLM: 成功回执、来源交付标志和回执编号缺一不可；审计发现还须精确覆盖本次来源，不能按正文相似去重。
+# LLM: 成功回执、来源交付标志和回执编号缺一不可，不按正文相似度去重。
 # 函数用途: 核验一条工具投递事实是否满足当前后台请求。
-def _delivery_satisfies_request(
-    request: BackgroundDeliveryRequest,
-    delivery: dict[str, object],
-) -> bool:
-    if (
-        str(delivery.get("delivery_status") or "").strip().lower() != "sent"
-        or delivery.get("source_owner_delivery") is not True
-        or not str(delivery.get("receipt_id") or "").strip()
-    ):
-        return False
-    reason = str(request.reason or "").strip().lower()
-    if reason != "audit_finding":
-        return True
-    if reason != "audit_finding" or not audit_finding_report_event(request):
-        return False
-    delivered_refs = tuple(
-        dict.fromkeys(
-            str(ref).strip()
-            for ref in (
-                delivery.get("evidence_refs")
-                if isinstance(delivery.get("evidence_refs"), list)
-                else []
-            )
-            if str(ref).strip()
-        )
-    )
-    required_refs = background_delivery_evidence_refs(request)
+def _delivery_satisfies_request(delivery: dict[str, object]) -> bool:
     return (
-        bool(str(delivery.get("content") or "").strip())
-        and len(delivered_refs) == len(required_refs)
-        and set(delivered_refs) == set(required_refs)
+        str(delivery.get("delivery_status") or "").strip().lower() == "sent"
+        and delivery.get("source_owner_delivery") is True
+        and bool(str(delivery.get("receipt_id") or "").strip())
     )
 
 
 # LLM: 原因标签只由结构化请求类型生成，供落账和展示使用，不在此修改生命周期。
 # 函数用途: 标注已由消息工具完成的交付来源，方便追溯重复发送问题。
 def message_tool_delivery_reason(request: BackgroundDeliveryRequest) -> str:
-    if str(request.reason or "").strip().lower() == "audit_finding":
-        return "audit_finding_report"
     if str(request.reason or "").strip().lower() == "scheduled_job_due":
         return "scheduled_message_tool_delivery"
     return "message_tool_delivery"
@@ -1153,8 +988,7 @@ class _OwnerDeliveryRoute:
     canonical_record: bool
 
 
-# LLM: 证据引用归属随工作片类型与重投状态而定：重投用冻结载荷里的原引用，
-#   审计报告片用审计引用，普通后台片用通用引用。调用点统一走这里，避免各算一套。
+# 重投沿用冻结载荷里的原证据引用。
 # 函数用途: 解析一条后台投递应携带的证据引用。
 def _background_evidence_refs_for(
     delivery: BackgroundDeliveryDependencies,
@@ -1163,8 +997,6 @@ def _background_evidence_refs_for(
 ) -> tuple[str, ...]:
     if frozen_retry is not None and frozen_retry.evidence_refs:
         return frozen_retry.evidence_refs
-    if audit_finding_report_event(request):
-        return background_delivery_evidence_refs(request)
     return background_evidence_refs(request)
 
 
@@ -1247,8 +1079,7 @@ def background_owner_delivery_committed(
         return bool(commit.persisted) or not canonical_record
     if status == "suppressed":
         # 投递层显式判定这是内部协议内容：交付义务归零，重投只会得到同样结论。
-        # 审计类唤醒沿用原有更严格判定，避免未上报的发现被静默吞掉。
-        return not audit_owner_report_event(request)
+        return True
     if _background_delivery_obligation(target=target, ownership=ownership):
         # 欠 owner 一次真实外发：canonical 记录只是安全网，不能替代送达。
         # 这里必须能"欠着不确认"，即使 adapter 当前不可用。

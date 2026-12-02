@@ -1,5 +1,4 @@
 # LLM: 会话控制保留原类型、参数语义和回执格式；插件只保留公共命名空间和原输入，参数与执行归共享插件服务。
-# /audit 准备轮为任务命令：参数冻结进 system_task，只有任务正文进入模型。
 # /admin、/approve 的密码只在 command.value 中，任何持久化之前经 persisted_control_command_text 脱敏。
 # /effort 的八档白名单取唯一换算表，TUI/IM 共用解析，不按模型名或展示文字扩大取值。
 # /dir和/fork只解析结构化参数，执行必须另由已认证owner调用工作区领域服务，不从路径授予管理员身份。
@@ -26,12 +25,6 @@ from ..common.fast_dataclass import fast_frozen
 from ..common.opaque_id import is_opaque_id
 from ..plugin_commands import plugin_namespace
 from ..runtime_db.operations import ATTEMPT_EFFECT_DISPOSITIONS
-from .authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-    CONVERSATION_CANCELLATION_SCOPE_ATTR,
-    CONVERSATION_WORK_KIND_ATTR,
-    CONVERSATION_WORK_NAME_ATTR,
-)
 from .channels import redact_host_absolute_paths
 
 ControlKind = Literal[
@@ -52,7 +45,6 @@ ControlKind = Literal[
     "steer",
     "stop",
     "goal",
-    "audit",
     "verbose",
     "recover",
     "model",
@@ -72,11 +64,10 @@ ControlKind = Literal[
     "team",
     "unsupported",
 ]
-TaskCommandKind = Literal["audit_prepare"]
 
-_AUDIT_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60}
-# 审计窗口最大 400 天（秒）：防止误传超大窗口拖垮查询。
-_AUDIT_WINDOW_MAX_SECONDS = 400 * 86400
+_DURATION_UNIT_SECONDS = {"d": 86400, "h": 3600, "m": 60}
+# 持续目标的时长限制为 400 天。
+_WORK_WINDOW_MAX_SECONDS = 400 * 86400
 # 任务工作名最多 64 字符：限制命令入参长度。
 _WORK_NAME_MAX_CHARS = 64
 
@@ -107,28 +98,6 @@ class ConversationControlCommand:
     recover_operation_disposition: str = field(default="", kw_only=True)
 
 
-# LLM: 显式会话控制协议；解析与渲染不从普通正文获得权限，修改须同步CLI和Gateway运输。
-# 类用途: 承载由显式斜杠命令产生的普通模型任务，不让任意正文获得控制权。
-@dataclass(frozen=True)
-class ConversationTaskCommand:
-    """One explicit slash command that launches an ordinary model turn."""
-
-    kind: TaskCommandKind
-    prompt: str = ""
-    attributes: dict[str, object] | None = None
-    valid: bool = True
-    usage: str = ""
-
-    # LLM: 显式会话控制协议；解析与渲染不从普通正文获得权限，修改须同步CLI和Gateway运输。
-    # 函数用途: 把已校验的任务命令转成请求载荷，不新增调用方身份。
-    def to_request_payload(self) -> dict[str, object]:
-        return {
-            "kind": self.kind,
-            "attributes": dict(self.attributes or {}),
-        }
-
-
-ConversationCommand = ConversationControlCommand | ConversationTaskCommand
 
 
 # LLM: /status 是显式控制面；上下文、匿名请求计时及子代理只取原数字事实，角色来自 owner，未知不补零。
@@ -169,7 +138,7 @@ class ConversationTaskStatus:
 @fast_frozen
 @dataclass(frozen=True, slots=True)
 class NamedConversationWorkStatus:
-    kind: Literal["audit", "goal"]
+    kind: Literal["goal"]
     name: str
     status: str
     elapsed_seconds: float = 0.0
@@ -262,7 +231,7 @@ def parse_conversation_command(
     *,
     reject_unknown_slash: bool = False,
     allow_scoped_stop: bool = False,
-) -> ConversationCommand | None:
+) -> ConversationControlCommand | None:
     raw = str(text or "").strip()
     # 旧写法都只返回迁移提示，不能作为普通模型任务。
     if re.match(r"^/delegate(?:\s|$)", raw, re.IGNORECASE):
@@ -354,8 +323,6 @@ def parse_conversation_command(
         return ConversationControlCommand(
             "deny", operation="deny", valid=not str(trailing or "").strip(), usage=_DENY_USAGE,
         )
-    if name == "audit":
-        return _audit_command(raw)
     if name == "verbose":
         value = str(trailing or "").strip().lower()
         return ConversationControlCommand(
@@ -381,34 +348,6 @@ def parse_conversation_command(
             usage=unavailable_command_message(name),
         )
     return None
-
-
-# LLM: /audit 只在入口解析一次，只有不作协议解析的任务正文可送给模型。
-# 函数用途:把保证档命令拆成普通任务正文和结构化运行属性，命令词本身不进入上下文。
-def parse_conversation_task_command(text: object) -> ConversationTaskCommand | None:
-    command = parse_conversation_command(text)
-    return command if isinstance(command, ConversationTaskCommand) else None
-
-
-# LLM: 运行时任务属性只投影自类型化命令载荷，不从自然语言重新推断。
-# 函数用途:校验系统任务载荷并生成允许进入 RunParams 的最小结构化属性。
-def conversation_task_attributes(system_task: object) -> dict[str, object]:
-    if not isinstance(system_task, dict):
-        return {}
-    kind = str(system_task.get("kind") or "").strip()
-    if kind != "audit_prepare":
-        return {}
-    raw_attributes = system_task.get("attributes")
-    raw_attributes = raw_attributes if isinstance(raw_attributes, dict) else {}
-    name = str(raw_attributes.get(CONVERSATION_WORK_NAME_ATTR) or "").strip()
-    if not name or len(name) > _WORK_NAME_MAX_CHARS:
-        return {}
-    return {
-        CONVERSATION_AUDIT_PREPARE_ATTR: True,
-        CONVERSATION_WORK_KIND_ATTR: "audit",
-        CONVERSATION_WORK_NAME_ATTR: name,
-        CONVERSATION_CANCELLATION_SCOPE_ATTR: "foreground",
-    }
 
 
 # LLM: 只解析明确的目标生命周期语法，目标正文仍是模型或用户文本，不参与协议解析。
@@ -855,82 +794,13 @@ def _owner_operation_recover_command(parts: list[str]) -> ConversationControlCom
 
 
 # LLM: 显式会话控制协议；解析与渲染不从普通正文获得权限，修改须同步CLI和Gateway运输。
-# 函数用途: 解析显式Audit命令和运行参数，保留任务正文与控制字段分界。
-def _audit_command(raw: str) -> ConversationCommand:
-    usage = (
-        "用法：/audit help；/audit 名称 prepare 内容；/audit 时长 名称 任务内容；"
-        "/audit 名称 status；/audit 名称 resume；/audit 名称 clear"
-    )
-    trailing = raw[len("/audit") :].strip()
-    if not trailing:
-        return ConversationControlCommand("audit", valid=False, usage=usage)
-    first, remainder = _split_head(trailing)
-    separator = bool(remainder)
-    if first.lower() == "help" and not remainder.strip():
-        return ConversationControlCommand("audit", operation="help")
-
-    duration_seconds, after_duration = _duration_prefix(trailing)
-    if duration_seconds is not None:
-        name, prompt = _split_head(after_duration)
-        valid = bool(name and prompt and len(name) <= _WORK_NAME_MAX_CHARS)
-        return ConversationControlCommand(
-            "audit",
-            value=prompt,
-            operation="start",
-            name=name,
-            duration_seconds=duration_seconds,
-            valid=valid,
-            usage=(
-                f"Audit 名称不能超过 {_WORK_NAME_MAX_CHARS} 个字符。"
-                if len(name) > _WORK_NAME_MAX_CHARS
-                else usage
-            ),
-        )
-
-    name = first.strip()
-    action, prompt = _split_head(remainder)
-    lowered_action = action.lower()
-    if separator and lowered_action in {"status", "clear", "resume"} and not prompt.strip():
-        return ConversationControlCommand(
-            "audit",
-            operation=lowered_action,
-            name=name,
-            valid=bool(name and len(name) <= _WORK_NAME_MAX_CHARS),
-            usage=usage,
-        )
-    if separator and lowered_action == "prepare":
-        prompt = prompt.strip()
-        return ConversationTaskCommand(
-            "audit_prepare",
-            prompt=prompt,
-            attributes={
-                CONVERSATION_AUDIT_PREPARE_ATTR: True,
-                CONVERSATION_WORK_KIND_ATTR: "audit",
-                CONVERSATION_WORK_NAME_ATTR: name,
-                CONVERSATION_CANCELLATION_SCOPE_ATTR: "foreground",
-            },
-            valid=bool(
-                name
-                and len(name) <= _WORK_NAME_MAX_CHARS
-                and prompt
-            ),
-            usage=(
-                f"Audit 名称不能超过 {_WORK_NAME_MAX_CHARS} 个字符。"
-                if len(name) > _WORK_NAME_MAX_CHARS
-                else usage
-            ),
-        )
-    return ConversationControlCommand("audit", valid=False, usage=usage)
-
-
-# LLM: 显式会话控制协议；解析与渲染不从普通正文获得权限，修改须同步CLI和Gateway运输。
 # 函数用途: 从命令前缀读取时长参数，不解释普通任务正文。
 def _duration_prefix(value: str) -> tuple[int | None, str]:
     match = re.match(r"^(\d+)\s*([dhm])(?:\s+|$)(.*)$", value, re.IGNORECASE | re.DOTALL)
     if match is None:
         return None, value
-    seconds = int(match.group(1)) * _AUDIT_UNIT_SECONDS[match.group(2).lower()]
-    return min(seconds, _AUDIT_WINDOW_MAX_SECONDS), str(match.group(3) or "").strip()
+    seconds = int(match.group(1)) * _DURATION_UNIT_SECONDS[match.group(2).lower()]
+    return min(seconds, _WORK_WINDOW_MAX_SECONDS), str(match.group(3) or "").strip()
 
 
 # LLM: 显式会话控制协议；解析与渲染不从普通正文获得权限，修改须同步CLI和Gateway运输。
@@ -1080,14 +950,7 @@ def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_
             if "subagent_running" in settings:
                 root_limit, owner_limit = settings["root_subagent_limit"], settings["owner_subagent_limit"]
                 lines.append(f"后台子代理：运行 {settings['subagent_running']}；等待/受阻 {settings.get('subagent_waiting', 0)}（待输入 {settings.get('subagent_waiting_input', 0)}）；每根上限 {root_limit or '不限'}；用户上限 {owner_limit or '不限'}")
-    audits = [item for item in status.durable_work or () if item.kind == "audit"]
     goals = [item for item in status.durable_work or () if item.kind == "goal"]
-    if audits:
-        lines.append("Audit：")
-        lines.extend(
-            f"- {item.name}｜{_duration_text(item.elapsed_seconds)}｜{item.status}"
-            for item in audits
-        )
     if goals:
         lines.append("Goal：")
         lines.extend(
@@ -1217,7 +1080,7 @@ def _workspace_control_command(raw: str) -> ConversationControlCommand | None:
 
 
 # 只把尾部参数交给专门解析函数的命令；名字互不重复，查表与原 if 链等价。新增这类命令时加在这里。
-_TRAILING_PARSERS: dict[str, Callable[[object], ConversationControlCommand | ConversationTaskCommand]] = {
+_TRAILING_PARSERS: dict[str, Callable[[object], ConversationControlCommand]] = {
     "users": _users_command,
     "goal": _goal_command,
     "recover": _recover_command,
@@ -1233,16 +1096,13 @@ _TRAILING_PARSERS: dict[str, Callable[[object], ConversationControlCommand | Con
 __all__ = [
     "ConversationControlCommand",
     "ConversationControlResult",
-    "ConversationTaskCommand",
     "ConversationTaskStatus",
     "NamedConversationWorkStatus",
     "control_command_carries_secret",
-    "conversation_task_attributes",
     "conversation_compact_interrupt_name",
     "conversation_request_interrupt_name",
     "parse_conversation_control",
     "parse_conversation_command",
-    "parse_conversation_task_command",
     "persisted_control_command_text",
     "render_conversation_task_status",
     "render_verbose_control",

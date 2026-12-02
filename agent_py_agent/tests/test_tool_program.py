@@ -137,8 +137,8 @@ def test_disabled_program_does_not_bypass_through_old_snapshot(tmp_path):
 
 @pytest.mark.parametrize('kind',['user','group'])
 def test_program_keeps_real_owner_wall_and_network_disable(tmp_path, kind):
+    from agent_py_agent.tests._credential_test_helpers import _active, _agent
     from agent_py_agent.tests.test_im_credentials_security_matrix import _formal_call
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
     agent=_agent(tmp_path, kind, full=True)
     _active(agent)
     foreign=_agent(tmp_path,'group' if kind=='user' else 'user')

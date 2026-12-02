@@ -323,40 +323,6 @@ def test_supervisor_single_owner_only_ticks_base(tmp_path) -> None:
     assert supervisor._owner_schedulers == {}
 
 
-def test_supervisor_periodically_recovers_base_and_active_owner_watches(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    from agent_py_agent.cli import gateway_loops
-
-    base_home = tmp_path / "owners" / "local" / "main"
-    scoped_home = tmp_path / "owners" / "providers" / "feishu" / "users" / "u1"
-    base = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=base_home))
-    scoped = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=scoped_home))
-
-    class Pool:
-        @staticmethod
-        def hard_agents():
-            return [scoped, scoped]
-
-    recovered: list[object] = []
-    monkeypatch.setattr(
-        gateway_loops,
-        "recover_active_audit_harvesters",
-        lambda agent: recovered.append(agent) or 1,
-    )
-    supervisor = object.__new__(gateway_loops._BackgroundMainSupervisor)
-    supervisor._base_agent = base
-    supervisor._owner_pool = Pool()
-    supervisor._watch_recovery_interval = 15.0
-    supervisor._next_watch_recovery_at = 0.0
-
-    assert supervisor._recover_active_watch_harvesters(now=100.0) == 2
-    assert recovered == [base, scoped]
-    assert supervisor._recover_active_watch_harvesters(now=114.9) == 0
-    assert supervisor._recover_active_watch_harvesters(now=115.0) == 2
-
-
 def test_blocked_base_tick_does_not_starve_scoped_owner_tick() -> None:
     """A long local/main goal cannot stop an IM owner from starting work."""
     from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor
@@ -422,7 +388,6 @@ def test_blocked_base_tick_does_not_starve_scoped_owner_tick() -> None:
     supervisor._next_owner_retire_at = 0.0
     supervisor._maybe_seed_wake_pending_owners = lambda: None
     supervisor._sync_owner_schedulers = lambda: None
-    supervisor._recover_active_watch_harvesters = lambda: None
     supervisor._run_due_curators = lambda: None  # curator 调度独立单测覆盖,这里只测 tick 编排
 
     try:
@@ -490,7 +455,6 @@ def test_blocked_thread_does_not_starve_sibling_thread_for_same_owner() -> None:
     supervisor._next_owner_retire_at = 0.0
     supervisor._maybe_seed_wake_pending_owners = lambda: None
     supervisor._sync_owner_schedulers = lambda: None
-    supervisor._recover_active_watch_harvesters = lambda: None
     supervisor._run_due_curators = lambda: None
 
     try:
@@ -688,7 +652,6 @@ def test_real_scheduler_runs_two_background_threads_for_same_owner(tmp_path) -> 
     )
     supervisor._maybe_seed_wake_pending_owners = lambda: None
     supervisor._sync_owner_schedulers = lambda: None
-    supervisor._recover_active_watch_harvesters = lambda: None
     supervisor._run_due_curators = lambda: None
     try:
         assert supervisor.tick() is False

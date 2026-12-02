@@ -31,8 +31,7 @@ from agent_py_agent.cli.chat_parts.gateway_client import poll_gateway_chunks
 @pytest.mark.parametrize("raw", [
     "/plugins", "/plugins@", "/plugins@Demo", '/plugins@demo run --path "a b" -- -x',
 ])
-@pytest.mark.parametrize("system_task", [None, {"kind": "audit_prepare"}])
-def test_plugin_input_is_rejected_before_request_allocation(tmp_path, monkeypatch, raw, system_task):
+def test_plugin_input_is_rejected_before_request_allocation(tmp_path, monkeypatch, raw):
     from agent_py_agent.agent.gateway_parts import request_client
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
@@ -41,7 +40,7 @@ def test_plugin_input_is_rejected_before_request_allocation(tmp_path, monkeypatc
     monkeypatch.setattr(request_client, "new_gateway_request_id", allocated)
     with pytest.raises(ValueError, match="系统命令"):
         submit_gateway_ask(
-            paths, params=GatewayAskParams(prompt=raw, system_task=system_task),
+            paths, params=GatewayAskParams(prompt=raw),
             on_request_allocated=allocated,
         )
     allocated.assert_not_called()
@@ -967,7 +966,6 @@ def test_plain_gateway_commentary_does_not_hide_terminal_response(
             prompt_files=[],
             show_prompt=False,
             inject=[],
-            system_task=None,
         ),
         agent=SimpleNamespace(config=SimpleNamespace(agent_name="agent")),
         args=SimpleNamespace(no_save=False, gateway_timeout=1),
@@ -1034,7 +1032,6 @@ def test_plain_gateway_user_stop_is_silent(
             prompt_files=[],
             show_prompt=False,
             inject=[],
-            system_task=None,
         ),
         agent=SimpleNamespace(config=SimpleNamespace(agent_name="agent")),
         args=SimpleNamespace(no_save=False, gateway_timeout=1),
@@ -1094,7 +1091,6 @@ def test_plain_local_user_stop_is_silent(monkeypatch):
             prompt_files=[],
             show_prompt=False,
             inject=[],
-            system_task=None,
             request_id="req-local-stop",
         ),
         agent=agent,

@@ -43,7 +43,6 @@ _BACKGROUND_WORK_TOOLS = (
     "write_file",
     "edit_file",
     *SHELL_SESSION_TOOLS,
-    "watch_stream",
     "task_progress",
     # 原生资产执行与独立审核仍由各工具的 owner/scope/effect 门授权；后台目录不能漏掉它们。
     "scripts",
@@ -66,12 +65,6 @@ DEFAULT_BACKGROUND_ALLOWED_TOOLS = (
 
 # 后台主代理默认目录补上计划管理；不加入全局“始终直出”豁免集合，前台仍保持原按需加载。
 _BACKGROUND_MANAGEMENT_TOOLS = ("schedule",)
-
-# 发现已经由生产方持久化；上报轮沿既有工具表增加主动投递，仍受 owner/task 和通道路由收紧。
-AUDIT_FINDING_ALLOWED_TOOLS = (
-    *DEFAULT_BACKGROUND_ALLOWED_TOOLS,
-    "send_message",
-)
 
 # 唤醒原因选择上下文标签，实际能力仍由 owner/task 策略收紧。
 SCHEDULED_BACKGROUND_ALLOWED_TOOLS = DEFAULT_BACKGROUND_ALLOWED_TOOLS
@@ -131,7 +124,6 @@ GOAL_SUBAGENTS_TERMINAL_ALLOWED_TOOLS = GOAL_SUBAGENTS_ACTIVE_ALLOWED_TOOLS
 # LLM: 仅保留给旧测试/调用方的授权候选并集；生产预载不得读取它，展示唯一入口为background_initially_presented_tools。
 BACKGROUND_CONTINUATION_REQUIRED_TOOLS = frozenset({
     *DEFAULT_BACKGROUND_ALLOWED_TOOLS,
-    *AUDIT_FINDING_ALLOWED_TOOLS,
     *SESSION_TASK_WAKE_ALLOWED_TOOLS,
     *GOAL_BACKGROUND_ALLOWED_TOOLS,
     *SUBAGENT_INTEGRATION_ALLOWED_TOOLS,
@@ -157,7 +149,6 @@ CONTROL_ACTION_DESCRIPTIONS = {
     "run_command": "运行 import/测试做交付前自检。",
     "process_session": "查询、有界等待或停止当前用户会话启动的后台命令。",
     "terminal_session": "在当前权限范围内启动、读取、输入或关闭交互终端。",
-    "watch_stream": "读取有持久游标和覆盖账的数据源；Audit 模式按完整记录和 ack/source_ref 对账。",
     "task_progress": "更新任务清单进展。",
     "resolve_capability_requests": "批准或拒绝子代理的能力申请,让它能继续干。",
     "list_pending_requests": "只读查看直属子代理还有哪些能力申请在等父级处理。",
@@ -280,7 +271,7 @@ def background_initially_presented_tools(request: BackgroundToolPolicyRequest) -
     allowed = frozenset(item for item in allowed_grants if ":" not in item)
     if "tool_search" not in allowed or CATALOG_ONLY_TOOL_GRANT in allowed_grants:
         return allowed
-    heavy = {"watch_stream", "schedule", "package_build", "package_install", "remember", "update_persona"}
+    heavy = {"schedule", "package_build", "package_install", "remember", "update_persona"}
     wake = request.wake_signal if isinstance(request.wake_signal, dict) else {}
     reason = str(request.reason or wake.get("reason") or "").strip().lower()
     raw_targets = [
@@ -292,8 +283,6 @@ def background_initially_presented_tools(request: BackgroundToolPolicyRequest) -
     targets = {item for item in normalize_tool_grants(raw_targets) if ":" not in item}
     if reason in heavy:
         targets.add(reason)
-    if reason in {"audit_finding", "audit_continue", "audit_source"}:
-        targets.add("watch_stream")
     if reason in SCHEDULED_WAKE_REASONS and reason not in PROGRESS_POLICY_WAKE_REASONS:
         targets.add("schedule")
     return (allowed - heavy) | (allowed & targets)
@@ -397,8 +386,6 @@ def _default_profile_for_request(
             return "thread_goal_subagents_terminal", GOAL_SUBAGENTS_TERMINAL_ALLOWED_TOOLS
     if reason == "thread_goal_continue":
         return "thread_goal", GOAL_BACKGROUND_ALLOWED_TOOLS
-    if reason == "audit_finding":
-        return "audit_finding", AUDIT_FINDING_ALLOWED_TOOLS
     if _is_subagent_lifecycle_wake(request):
         return "subagent_integration", SUBAGENT_INTEGRATION_ALLOWED_TOOLS
     # 会话间派活：目标会话要接单、干活、回报，必须拿到会话互通那组工具。

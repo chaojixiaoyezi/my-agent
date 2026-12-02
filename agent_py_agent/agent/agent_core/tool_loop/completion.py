@@ -2,8 +2,6 @@ from __future__ import annotations
 
 # LLM: 工具结果只驱动正常下一轮；本模块维护显式上下文转换和自然让出后的依赖等待，不因创建自动停工。
 # 模块用途: 处理工具轮收尾和模型阶段答复，共享安全执行事实投影，避免把派工误当成任务完成或强制等待。
-import json
-import time
 from concurrent.futures import CancelledError
 from dataclasses import dataclass
 from typing import ClassVar
@@ -12,13 +10,7 @@ from ...backends import ModelResponse
 from ...common.cancellation import ToolCancelled
 from ...conversation.active_turn_input import active_turn_user_input_texts
 from ...conversation.authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-    CONVERSATION_BACKGROUND_EVENT_REASON_ATTR,
     CONVERSATION_TASK_TURN_ACTIVE_ATTR,
-    CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
-    CONVERSATION_TURN_REQUEST_ID_ATTR,
-    CONVERSATION_WORK_KIND_ATTR,
-    CONVERSATION_WORK_NAME_ATTR,
 )
 from ...tooling.operation_verification import (
     build_operation_verification,
@@ -138,51 +130,6 @@ def _context_refresh_transition_response(
     )
 
 
-# LLM: 仅plain-final入口为仍有未完成采集窗口或未就绪监控源的命名Audit生成阶段回复；普通后台命令不再拦截plain-final。
-# 后台命令的完成唤醒由原managed_process_exited在当前回合正常收口后驱动下一轮，不把已回复回合标成unfinished阻断TaskLink收口。
-# 函数用途: 原命名Audit仍有结构化后台采集依赖时，允许回合自然让出并如实说明还在继续。
-def queue_interim_reply_for_active_named_work(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    *,
-    tool_rounds: int,
-) -> bool:
-    if str(getattr(params, "context_scope", "") or "") == "task_local":
-        return False
-    attrs = params.task_attributes if isinstance(params.task_attributes, dict) else {}
-    if attrs.get(CONVERSATION_AUDIT_PREPARE_ATTR) is True:
-        # A prepare command owns one ordinary foreground turn.  An already
-        # active Audit may coexist with that turn, but its background lifecycle
-        # must not replace the prepare result. ``queue_reply_for_audit_prepare``
-        # below owns the exact pending/published presentation facts.
-        return False
-    if str(attrs.get(CONVERSATION_BACKGROUND_EVENT_REASON_ATTR) or "").strip():
-        # The model is already answering one exact typed event. Replacing that
-        # answer with a generic "Audit is active" presentation round discards
-        # the event's authoritative facts.
-        return False
-    named_work = _active_named_audit_facts(agent, params)
-    if not named_work:
-        return False
-    wake_count = _active_wake_backed_process_count(agent, params)
-    facts = _interim_reply_facts(
-        agent,
-        params,
-        tool_rounds=tool_rounds,
-        wake_backed_process_count=wake_count,
-    )
-    continues = named_work.get("continues_without_more_user_input") is True or wake_count > 0
-    facts["reply_is_interim"] = continues
-    facts["task_continues_without_more_user_input"] = continues
-    facts["named_work"] = named_work
-    queue_natural_user_reply(
-        params,
-        kind="named_work_active" if continues else "named_work_incomplete",
-        facts=facts,
-    )
-    return True
-
-
 # LLM: Tool-round exhaustion is a typed unfinished state. The tool-bearing draft is never
 # delivered; a no-tools presentation turn writes one honest interim response from runtime facts.
 # 函数用途: 根代理达到工具轮上限时登记阶段回复，避免模型把未清账工作口头说成已完成。
@@ -206,298 +153,12 @@ def queue_interim_reply_for_tool_round_limit(
         "reason": "TOOL_ROUND_LIMIT_REACHED",
         "limit_reached": True,
     }
-    if named_work := _active_named_audit_facts(agent, params):
-        facts["named_work"] = named_work
     queue_natural_user_reply(
         params,
         kind="tool_round_limit",
         facts=facts,
     )
     return True
-
-
-# LLM: A prepare turn can inspect, test, and discuss without publishing a new
-# effective Audit revision.  A successful publish keeps the final answer from
-# that same tool-bearing model turn, as 会话运行时/长期助手 do.  A still-pending
-# prepare must be presented from the durable state so prose cannot falsely
-# claim publication; that presentation retains the current turn's bounded
-# tool history (see ``natural_user_reply_model_params``), so it cannot mistake
-# its reduced reply surface for evidence that no tool execution occurred.
-# 函数用途: 发布成功时保留同轮回复；未发布时用耐久状态纠正但保留本轮工具证据。
-def queue_reply_for_audit_prepare(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    *,
-    response: ModelResponse,
-    tool_rounds: int,
-) -> bool:
-    if str(getattr(params, "context_scope", "") or "") == "task_local":
-        return False
-    attrs = params.task_attributes if isinstance(params.task_attributes, dict) else {}
-    if (
-        attrs.get(CONVERSATION_AUDIT_PREPARE_ATTR) is not True
-        or attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is not True
-        or str(attrs.get(CONVERSATION_WORK_KIND_ATTR) or "").strip().lower() != "audit"
-    ):
-        return False
-    thread_id = str(attrs.get("conversation_thread_id") or "").strip()
-    task_id = str(attrs.get("conversation_task_id") or "").strip()
-    work_name = str(attrs.get(CONVERSATION_WORK_NAME_ATTR) or "").strip()
-    store = getattr(agent, "conversation_store", None)
-    if not thread_id or not task_id or not work_name or store is None:
-        return False
-    link = _matching_audit_prepare_link(store, thread_id, task_id, work_name)
-    if link is None:
-        return False
-    prepare_request_id = str(attrs.get(CONVERSATION_TURN_REQUEST_ID_ATTR) or "").strip()
-    pending = bool(str(getattr(link, "pending_prompt", "") or "").strip())
-    published = bool(
-        prepare_request_id
-        and not pending
-        and str(getattr(link, "effective_prepare_request_id", "") or "").strip()
-        == prepare_request_id
-    )
-    if not pending and not published:
-        return False
-    if published and str(getattr(response, "text", "") or "").strip():
-        response.runtime_status = "ok"
-        response.runtime_reason = "AUDIT_PREPARE_RESULT"
-        response.runtime_source = "conversation_task"
-        return False
-    publish_facts = _current_audit_publish_facts(params, prepare_request_id)
-    named_work = _audit_prepare_named_work(
-        link,
-        work_name=work_name,
-        pending=pending,
-        published=published,
-        publish_facts=publish_facts,
-    )
-    facts = _interim_reply_facts(agent, params, tool_rounds=tool_rounds)
-    # ``operation_verification`` is an audit trail of every mutating attempt,
-    # not the authoritative outcome of this named Audit revision.  A model may
-    # legitimately repair an invalid probe call and then publish a verified
-    # revision; presenting both the stale failed attempt and the durable
-    # published outcome as peer facts makes the wording phase misreport the
-    # repaired attempt as the final state.  Keep the full attempt ledger on the
-    # response/channel metadata, while this presentation phase reads the one
-    # typed outcome already projected below from the durable task link and the
-    # exact publish envelope.
-    facts.pop("operation_verification", None)
-    facts.update(
-        {
-            "reply_is_interim": False,
-            "task_continues_without_more_user_input": False,
-            "named_work": named_work,
-        }
-    )
-    queue_natural_user_reply(
-        params,
-        kind="audit_prepare_pending" if pending else "audit_prepare_result",
-        facts=facts,
-        # The ordinary tool-loop closeout is only an unverified presentation
-        # draft.  Audit publication already has one authoritative source: the
-        # durable link plus this exact turn's typed publish envelope.  Feeding
-        # the draft back into the no-tools presentation turn gives providers a
-        # second, conflicting source and can make them repeat a false
-        # "published" claim even while the durable state is still pending.
-        draft="",
-    )
-    return True
-
-
-def _matching_audit_prepare_link(
-    store: object,
-    thread_id: str,
-    task_id: str,
-    work_name: str,
-) -> object | None:
-    try:
-        link, error = store.tasks.link_report(thread_id, task_id)
-    except Exception:
-        return None
-    if (
-        error is not None
-        or link is None
-        or str(getattr(link, "work_kind", "") or "").strip().lower() != "audit"
-        or str(getattr(link, "work_name", "") or "").strip() != work_name
-    ):
-        return None
-    return link
-
-
-def _audit_prepare_named_work(
-    link: object,
-    *,
-    work_name: str,
-    pending: bool,
-    published: bool,
-    publish_facts: dict[str, object],
-) -> dict[str, object]:
-    source_bindings = tuple(getattr(link, "effective_source_bindings", ()) or ())
-    named_work: dict[str, object] = {
-        "work_kind": "audit",
-        "work_name": work_name,
-        "status": str(getattr(link, "status", "") or "preparing"),
-        "update_applied": published,
-        "effective_revision": max(
-            0,
-            int(getattr(link, "effective_revision", 0) or 0),
-        ),
-        "effective_source_count": len(source_bindings),
-        "effective_source_ids": [
-            str(item.get("source_id") or "")
-            for item in source_bindings
-            if isinstance(item, dict) and str(item.get("source_id") or "").strip()
-        ],
-    }
-    if pending:
-        named_work.update(
-            {
-                "pending_requirement_preserved": True,
-                "source_binding_change_applied": False,
-                "applied_source_probe_count": 0,
-                "applied_source_ids": [],
-                "publication_validation_status": "pending",
-                "source_access_verified": False,
-            }
-        )
-        return named_work
-    applied_source_probe_count = max(
-        0,
-        int(publish_facts.get("applied_source_probe_count") or 0),
-    )
-    named_work.update(
-        {
-            "source_binding_change_applied": bool(
-                publish_facts.get("source_binding_change_applied") is True
-            ),
-            "applied_source_probe_count": applied_source_probe_count,
-            "applied_source_ids": list(publish_facts.get("applied_source_ids") or []),
-            "publication_validation_status": str(
-                publish_facts.get("validation_status") or "not_required"
-            ),
-            # A source can only enter the durable binding set through a
-            # successful current-Audit watch probe.
-            "source_access_verified": bool(applied_source_probe_count > 0),
-        }
-    )
-    return named_work
-
-
-def _current_audit_publish_facts(
-    params: ToolLoopExecuteParams,
-    prepare_request_id: str,
-) -> dict[str, object]:
-    """Return host-owned source-change facts from this exact prepare turn."""
-
-    applied_source_ids: list[str] = []
-    source_probe_refs: set[str] = set()
-    validation_status = ""
-    for record in list(getattr(params, "archive_tool_calls", None) or []):
-        if not isinstance(record, dict) or record.get("ok") is not True:
-            continue
-        if str(record.get("tool") or "") != "publish_audit_update":
-            continue
-        record_request_id = str(record.get("request_id") or "").strip()
-        if prepare_request_id and record_request_id != prepare_request_id:
-            continue
-        parameters = record.get("parameters")
-        parameters = parameters if isinstance(parameters, dict) else {}
-        for ref in parameters.get("source_probe_refs") or []:
-            text = str(ref or "").strip()
-            if text:
-                source_probe_refs.add(text)
-        envelope = record.get("tool_result_envelope")
-        envelope = envelope if isinstance(envelope, dict) else {}
-        published = envelope.get("audit_publish")
-        published = published if isinstance(published, dict) else {}
-        published_validation = str(published.get("validation_status") or "").strip()
-        if published_validation:
-            validation_status = published_validation
-        for source_id in published.get("applied_source_ids") or []:
-            text = str(source_id or "").strip()
-            if text and text not in applied_source_ids:
-                applied_source_ids.append(text)
-    return {
-        "source_binding_change_applied": bool(source_probe_refs),
-        "applied_source_probe_count": len(source_probe_refs),
-        "applied_source_ids": applied_source_ids,
-        "validation_status": validation_status,
-    }
-
-
-def _active_named_audit_facts(
-    agent: object,
-    params: ToolLoopExecuteParams,
-) -> dict[str, object]:
-    task_id = _delegated_work_task_id(params)
-    attrs = params.task_attributes if isinstance(params.task_attributes, dict) else {}
-    thread_id = str(attrs.get("conversation_thread_id") or "").strip()
-    if not task_id or not thread_id:
-        return {}
-    store = getattr(agent, "conversation_store", None)
-    if store is None:
-        return {}
-    try:
-        link, error = store.tasks.link_report(thread_id, task_id)
-        if error is not None:
-            return (
-                {
-                    "task_id": task_id,
-                    "work_kind": "audit",
-                    "state_available": False,
-                    "continues_without_more_user_input": True,
-                }
-                if str(attrs.get(CONVERSATION_WORK_KIND_ATTR) or "").lower() == "audit"
-                else {}
-            )
-    except Exception:
-        return (
-            {
-                "task_id": task_id,
-                "work_kind": "audit",
-                "state_available": False,
-                "continues_without_more_user_input": True,
-            }
-            if str(attrs.get(CONVERSATION_WORK_KIND_ATTR) or "").lower() == "audit"
-            else {}
-        )
-    if (
-        link is None
-        or str(getattr(link, "status", "") or "").strip().lower() != "active"
-        or str(getattr(link, "work_kind", "") or "").strip().lower() != "audit"
-    ):
-        return {}
-    now = time.time()
-    try:
-        expires_at = float(getattr(link, "expires_at", 0.0) or 0.0)
-    except (TypeError, ValueError):
-        expires_at = 0.0
-    from ...ingestion.audit_state import (
-        audit_task_activation_facts,
-        audit_task_source_facts,
-        audit_task_summary_facts,
-        task_has_incomplete_watch,
-    )
-
-    sources_incomplete = task_has_incomplete_watch(agent, task_id, now=now)
-    activation = audit_task_activation_facts(agent, link, now=now)
-    activation_ready = activation.get("ready") is True
-    if expires_at <= now and not sources_incomplete and activation_ready:
-        return {}
-    return {
-        "task_id": task_id,
-        "work_kind": "audit",
-        "work_name": str(getattr(link, "work_name", "") or ""),
-        "state_available": True,
-        "expires_at": expires_at or None,
-        "collection_window_active": bool(expires_at > now),
-        "sources_incomplete": sources_incomplete,
-        "activation": activation,
-        "sources": audit_task_source_facts(agent, task_id, now=now),
-        "summary": audit_task_summary_facts(agent, task_id, now=now),
-        "continues_without_more_user_input": bool(expires_at > now or sources_incomplete),
-    }
 
 
 # LLM: 仅从当前请求归档及既有公开核验投影取表达事实；不得携带参数、正文、任意metadata、路径或内部引用，也不从pending输入推断成功。
@@ -796,9 +457,7 @@ def _bounded_reply_fact_text(value: object, limit: int) -> str:
 __all__ = [
     "ToolRoundCompletionRequest",
     "completion_response_after_tool_round",
-    "queue_interim_reply_for_active_named_work",
     "queue_interim_reply_for_tool_round_limit",
-    "queue_reply_for_audit_prepare",
     "task_local_wait_response_for_open_subagents",
     "turn_execution_reply_facts",
 ]

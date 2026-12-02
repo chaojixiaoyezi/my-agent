@@ -1199,7 +1199,6 @@ def _build_shell_tool_model_spec(
                 "Do not use rm/rmdir/unlink. Delete one text file with apply_patch; route directory or bulk deletion through task_trash.",
                 "Files written under /tmp inside the owner-scoped sandbox are kept in the task workspace .sandbox-tmp directory and survive across tool calls and requests; still keep final deliverables in the selected workspace, not in /tmp.",
                 "Do not run sleep or polling commands for subagent progress; end the turn and let the host lifecycle event resume the direct parent.",
-                "盯守/轮询数据流→用 watch_stream,禁自写轮询脚本(无游标持久/覆盖账目,实测误报泛滥)。",
                 *((_OWNER_SANDBOX_BOUNDARY_HINT,) if owner_sandbox_hint else ()),
             ),
             keywords=("shell", "command", "terminal", "bash", "cmd", "script"),

@@ -9,12 +9,6 @@ import pytest
 
 from agent_py_agent.agent.agent_core.subagent import run_flow
 from agent_py_agent.agent.agent_core.subagent.params import SubagentRunParams
-from agent_py_agent.agent.common.audit_activation import (
-    AUDIT_ATTR,
-    AUDIT_SOURCE_ID_ATTR,
-    AUDIT_SOURCE_WORKER_ATTR,
-    audit_lineage_task_id,
-)
 from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from agent_py_agent.agent.conversation.compact import ConversationContextUsage
 from agent_py_agent.agent.conversation.technical_continuation import (
@@ -22,39 +16,26 @@ from agent_py_agent.agent.conversation.technical_continuation import (
     user_input_yield_parked_task_id,
 )
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.ingestion.watch_tool import _audit_parent_open_error
 from agent_py_agent.agent.observability import gc_pause_meter
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli import gateway_loops as loops
 
-_AUDIT_ROOT = "audit-root-r06"
 
+def test_subagent_turn_uses_its_own_attempt_for_conversation_request(tmp_path, monkeypatch):
+    agent = SimpleAgent(
+        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
+        tmp_path / "workspace",
+    )
+    thread = agent.conversation_store.threads.get_or_create({"channel": "tui", "canonical_user_id": "main"})
+    task = agent.subagents.create_run(
+        goal="读取输入", thought="", plan=["read"],
+        attributes={"conversation_thread_id": thread.thread_id, CONVERSATION_REQUEST_ID_ATTR: "parent-request-1"},
+    )
+    observed = {}
 
-# 函数用途: 建一个带真实会话账本的 Agent，并在父会话上登记一条 active 的命名 Audit。
-def _agent_with_active_audit(tmp_path):
-    agent = SimpleAgent(AgentConfig(model_backend="echo", enable_tools=True, my_agent_home=str(tmp_path / "home")),
-                        tmp_path)
-    store = agent.conversation_store
-    thread = store.threads.get_or_create({"canonical_user_id": "local/main", "channel": "tui",
-                                          "channel_conversation_id": "audit-chat", "channel_user_id": "local-user",
-                                          "cwd": str(tmp_path)})
-    store.tasks.bind({"thread_id": thread.thread_id, "task_id": _AUDIT_ROOT, "goal": "持续研判来源",
-                      "status": "active", "work_kind": "audit", "work_name": "来源研判"})
-    return agent, thread
-
-
-# 函数用途: 直接进入 _run_and_finalize_subagent，在模型轮内记录当前谱系与父 Audit 复核结果，不调用模型。
-def _lineage_inside_child_turn(agent, monkeypatch, attributes, *, thread_id):
-    task = agent.subagents.create_run(goal="研判一条来源", thought="", plan=["read"], role="worker",
-                                      root_id=_AUDIT_ROOT,
-                                      attributes={"conversation_thread_id": thread_id, **attributes})
-    seen = {}
-
-    def model_turn(lifecycle, prompt, context, task_attributes, *, task, attempt_id):
-        lineage = audit_lineage_task_id(lifecycle.agent)
-        seen.update(lineage=lineage, attempt_id=attempt_id,
-                    request_id=task_attributes.get(CONVERSATION_REQUEST_ID_ATTR),
-                    parent_error=_audit_parent_open_error(lifecycle.agent, lineage))
+    def model_turn(_lifecycle, _prompt, _context, task_attributes, *, task, attempt_id):
+        observed["request_id"] = task_attributes[CONVERSATION_REQUEST_ID_ATTR]
+        observed["attempt_id"] = attempt_id
         return "child-result"
 
     def failed(params):
@@ -62,35 +43,10 @@ def _lineage_inside_child_turn(agent, monkeypatch, attributes, *, thread_id):
 
     monkeypatch.setattr(run_flow, "_run_subagent_model_turn", model_turn)
     lifecycle = SimpleNamespace(agent=agent, finalize_run=lambda params: params, handle_run_failure=failed)
-    bundle = run_flow.SubagentModelTurnBundle(SubagentRunParams(run_id=task.id), "attempt-r06-1", None, "研判")
+    bundle = run_flow.SubagentModelTurnBundle(SubagentRunParams(run_id=task.id), "attempt-1", None, "读取输入")
     finalized = run_flow._run_and_finalize_subagent(lifecycle, bundle)
     assert finalized.result == "child-result"
-    return seen
-
-
-# 函数用途: R06——来源工作者在本轮内仍以 Audit 根任务为谱系，开启来源时父任务复核通过。
-def test_audit_source_worker_keeps_the_named_audit_lineage_inside_its_turn(tmp_path, monkeypatch):
-    agent, thread = _agent_with_active_audit(tmp_path)
-    seen = _lineage_inside_child_turn(agent, monkeypatch, {
-        AUDIT_ATTR: True, AUDIT_SOURCE_WORKER_ATTR: True, AUDIT_SOURCE_ID_ATTR: "source-a",
-        CONVERSATION_REQUEST_ID_ATTR: _AUDIT_ROOT, "conversation_task_id": _AUDIT_ROOT,
-    }, thread_id=thread.thread_id)
-    assert seen["attempt_id"] == "attempt-r06-1"
-    assert seen["lineage"] == _AUDIT_ROOT
-    assert seen["request_id"] == _AUDIT_ROOT
-    assert seen["parent_error"] is None
-
-
-# 函数用途: R06——普通子代理与缺 Audit 根编号的子代理照旧以本次 attempt 作会话请求编号。
-@pytest.mark.parametrize("attributes", [
-    {CONVERSATION_REQUEST_ID_ATTR: "parent-request-1"},
-    {AUDIT_ATTR: True},
-    {AUDIT_ATTR: False, CONVERSATION_REQUEST_ID_ATTR: _AUDIT_ROOT},
-])
-def test_other_subagents_still_use_their_attempt_id(tmp_path, monkeypatch, attributes):
-    agent, thread = _agent_with_active_audit(tmp_path)
-    seen = _lineage_inside_child_turn(agent, monkeypatch, attributes, thread_id=thread.thread_id)
-    assert seen["request_id"] == seen["lineage"] == "attempt-r06-1"
+    assert observed == {"request_id": "attempt-1", "attempt_id": "attempt-1"}
 
 
 # 函数用途: R15——规划持续失败的 owner 只报一次错，下一次规划推迟到未来；之后到点重试并翻倍退避。

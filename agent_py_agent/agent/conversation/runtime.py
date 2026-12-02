@@ -9,7 +9,6 @@
 # 模块用途: 编排后台唤醒和工作片、共同工具回复槽与已外发补账恢复；actual未结保原来源与租约，不改模型/通知/历史及原权限主链。
 from __future__ import annotations
 
-import json
 import time
 from contextvars import ContextVar
 from dataclasses import field, replace
@@ -37,7 +36,6 @@ from ..settings.thread_model_selection import is_model_configuration_unavailable
 from ..tooling.mcp_surface import HOST_TOOL_SURFACE_KEY, bound_run_tool_surface, recorded_surface
 from . import background_claim
 from .authority import (
-    CONVERSATION_BACKGROUND_EVENT_REASON_ATTR,
     CONVERSATION_BACKGROUND_SUBAGENT_PHASE_ATTR,
     CONVERSATION_BACKGROUND_WAKE_SIGNAL_IDS_ATTR,
     CONVERSATION_BACKGROUND_WAKE_SNAPSHOT_IDS_ATTR,
@@ -52,16 +50,12 @@ from .authority import (
 from .background_context import (
     BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT,
     _has_plugin_zero_tool_goal,
-    is_narrow_audit_event,
     policy_snapshot_from_request,
 )
 from .background_delivery import (
     ROUTE_EXTERNAL,
     BackgroundDeliveryDependencies,
     _delivery_satisfies_request,
-    audit_finding_payload_delivery_refs,
-    audit_finding_report_event,
-    background_delivery_evidence_refs,
     background_delivery_idempotency_key,
     background_owner_delivery_committed,
     background_route_ownership,
@@ -214,90 +208,6 @@ _GOAL_SUBAGENTS_ACTIVE_PROMPT = (
     "alone cannot prove the goal complete."
 )
 
-_AUDIT_FINDING_REPORT_PROMPT = (
-    "One or more typed Audit findings requested an owner-facing report in this same "
-    "conversation. Use every finding row in the Active Wake Signal, including each "
-    "summary, identity, score, verdict, evidence_records, and evidence reference, as the facts for this "
-    "report. Write one natural, concise message that covers every included finding "
-    "and keeps their source identities distinct; do "
-    "not replace it with child counts, queue status, tool narration, or a generic "
-    "progress update. finding_id is an internal delivery and deduplication identity, "
-    "not a source-domain record identifier. Use identifiers from an inline complete "
-    "raw_event when present. When evidence_records marks a record reference-only, "
-    "inspect its exact source_ref before stating source-domain identifiers. The typed "
-    "report_scope is incremental; do not describe these rows as a whole-Audit or "
-    "whole-window total. You may inspect cited evidence or coordinate further work "
-    "when useful. Do not claim an investigation has started unless a real "
-    "investigation run exists. Other evidence_refs remain available as supporting "
-    "context but are not delivery receipts. Follow the runtime-provided owner "
-    "delivery contract exactly; do not substitute a different channel or output "
-    "path."
-)
-
-
-def _audit_finding_report_prompt(
-    *,
-    proactive_delivery_available: bool | None,
-    transcript_delivery_available: bool | None,
-) -> str:
-    """Render the one reporting contract that matches the resolved route."""
-
-    if proactive_delivery_available is True:
-        return (
-            _AUDIT_FINDING_REPORT_PROMPT
-            + " The resolved owner route supports proactive delivery. Call the exposed "
-            "send_message tool exactly once with the report text and every exact "
-            "metadata.delivery_evidence_refs from the Active Wake Signal. The tool "
-            "receipt is the only owner-facing output; keep final assistant text internal."
-        )
-    if transcript_delivery_available is True or (
-        transcript_delivery_available is None and proactive_delivery_available is False
-    ):
-        return (
-            _AUDIT_FINDING_REPORT_PROMPT
-            + " The resolved owner route is the conversation transcript and has no "
-            "proactive provider. Return the complete owner-facing report as the final "
-            "assistant text. No send_message tool is available in this turn."
-        )
-    if proactive_delivery_available is False and transcript_delivery_available is False:
-        return (
-            _AUDIT_FINDING_REPORT_PROMPT
-            + " The resolved route has no declared owner-delivery capability. Do not "
-            "claim that the report was delivered and do not substitute another channel. "
-            "Return no owner-facing report; the durable wake must remain retryable until "
-            "a declared route becomes available."
-        )
-    return (
-        _AUDIT_FINDING_REPORT_PROMPT
-        + " Use only the owner-delivery capability exposed in this turn: if "
-        "send_message is available, its typed receipt is authoritative; otherwise "
-        "return the complete report as final assistant text."
-    )
-
-
-_AUDIT_PROVIDER_QUOTA_PROMPT = (
-    "A typed Audit source-worker event says the configured model provider has "
-    "exhausted its usable account or plan quota. The source cursor, durable input, "
-    "and completed verdicts remain authoritative and must not be replayed or "
-    "discarded. Report this pause naturally to the user once, including that an "
-    "operator must restore quota or switch to an available model before resuming. "
-    "Do not claim automatic recovery, do not retry the same credential, and do not "
-    "describe internal tool or child-agent chatter."
-)
-
-
-_AUDIT_CAPACITY_REPORT_PROMPT = (
-    "A typed Audit capacity event resumed this same conversation. Use only the "
-    "Active Wake Signal's source count, active-worker count, pending count, oldest "
-    "pending age, ingest rate, processing rate, latency and alert/recovered state. "
-    "Report the capacity "
-    "condition naturally and concisely to the user. This is operational health, "
-    "not an attack verdict; do not infer event meaning, invent remediation already "
-    "performed, recommend duplicate workers when active workers are already shown, "
-    "or expose internal worker/tool narration."
-)
-
-
 # LLM: 后台提示只投影本轮冻结的 Goal 与事件；同线程其他目标不成为当前回合的派工需求。
 # 函数用途: 根据结构化唤醒生成说明，保留普通后台、目标续跑和子代理回报的既有分流。
 def background_prompt(
@@ -307,14 +217,8 @@ def background_prompt(
     other_goals: tuple[object, ...] = (),
     goal_subagent_phase: str = "",
     wake_signal: dict[str, Any] | None = None,
-    proactive_delivery_available: bool | None = None,
-    transcript_delivery_available: bool | None = None,
 ) -> str:
     normalized_reason = str(reason or "").strip().lower()
-    if normalized_reason == "subagent_runner_finished" and _wake_payload_is_audit_provider_quota(
-        wake_signal
-    ):
-        return _AUDIT_PROVIDER_QUOTA_PROMPT
     if normalized_reason == "scheduled_job_due":
         wake = wake_signal if isinstance(wake_signal, dict) else {}
         metadata = wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
@@ -351,13 +255,6 @@ def background_prompt(
         return ("当前会话先前启动的受管后台命令已结束，退出状态和日志引用在结构化唤醒事实中。"
                 "核对相关结果，向用户汇报；若原任务仍进行中则继续相关工作。"
                 "命令退出不等于任务验证通过，不重跑原命令，不重新开启已经结束或暂停的目标。")
-    if normalized_reason == "audit_finding":
-        return _audit_finding_report_prompt(
-            proactive_delivery_available=proactive_delivery_available,
-            transcript_delivery_available=transcript_delivery_available,
-        )
-    if normalized_reason == "audit_capacity_alert":
-        return _AUDIT_CAPACITY_REPORT_PROMPT
     if normalized_reason in SUBAGENT_LIFECYCLE_WAKE_REASONS:
         return _SUBAGENT_INTEGRATION_WAKE_PROMPT + f"\n唤醒原因:{reason}"
     if normalized_reason in SCHEDULED_WAKE_REASONS:
@@ -471,7 +368,6 @@ from .channels import (
     FakeDeliveryService,
     ReplyEnvelope,
     project_user_reply,
-    supports_transcript_delivery,
 )
 from .models import BackgroundDeliveryCommit, BackgroundMainAgentReport
 
@@ -825,7 +721,7 @@ def _complete_background_slice(
     request = plan.request
     verified = tuple(item for item in committed_source_replies(
         runtime.agent, request, plan.delivery_context, plan.message_tool_deliveries, execution_identity=plan.execution_identity)
-        if _delivery_satisfies_request(request, item))
+        if _delivery_satisfies_request(item))
     if verified:
         delivery_reason = message_tool_delivery_reason(request)
         commit = mirror_message_tool_deliveries(
@@ -1206,9 +1102,6 @@ class BackgroundMainAgentRuntime:
             self.agent,
             request,
             store=self.store,
-            resolved_channel=channel,
-            resolved_route_supports_proactive=route_supports_proactive,
-            resolved_route_supports_transcript=route_supports_transcript,
             user_reply_accepted=bool(reply_input_ids) or execution_result.user_reply_accepted,
         )
         from .technical_continuation import suppress_intermediate
@@ -1697,15 +1590,13 @@ def _invoke_background_main_agent_with_model(
     delivery_availability: tuple[bool | None, bool | None],
     *, completed_run_callback: Callable[[RunParams], None] | None = None,
 ) -> tuple[object, dict[str, object]]:
-    proactive_delivery_available, transcript_delivery_available = delivery_availability
+    proactive_delivery_available, _ = delivery_availability
     wake_prompt = background_prompt(
         request.reason,
         goal=goal_context.goal,
         other_goals=goal_context.other_goals,
         goal_subagent_phase=goal_context.subagent_phase,
         wake_signal=request.wake_signal,
-        proactive_delivery_available=proactive_delivery_available,
-        transcript_delivery_available=transcript_delivery_available,
     )
     user_prompt, continuation_injection, turn_trigger = _background_model_inputs(
         request,
@@ -1775,8 +1666,6 @@ def _session_task_turn_trigger(request: BackgroundRunRequest) -> object | None:
     return session_task_turn_trigger(request.wake_signal)
 
 
-# LLM: Detached Audit quota notices share a lifecycle reason for delivery but are not a slice
-# of the root task's active turn. The typed wake metadata, never message prose, owns this split.
 # 函数用途: 判断一条结构化唤醒是否应沿用原主任务的用户目标与工具历史。
 def _is_active_turn_lifecycle_continuation(
     request: BackgroundRunRequest,
@@ -1786,7 +1675,6 @@ def _is_active_turn_lifecycle_continuation(
         bool(str(task_objective or "").strip())
         and (str(request.reason or "").strip().lower() in SUBAGENT_LIFECYCLE_WAKE_REASONS
              or request.reason in {"task_input_resolved", USER_INPUT_YIELD_WAKE_REASON})
-        and not _wake_payload_is_audit_provider_quota(request.wake_signal)
     )
 
 
@@ -1798,13 +1686,9 @@ def _is_active_turn_lifecycle_continuation(
 # 这里只读结构化状态，正文/附件过滤与幂等仍归交付层；同步当前失败、能力完成和旧信封交错回归。
 # 函数用途: 决定后台模型回复是否进入用户会话；原开始快照不能吞掉长工作片已吸收结果后的最终汇报。
 def _background_delivery_decision(agent: object, request: BackgroundRunRequest, *,
-        store: ConversationStore | None = None, user_reply_accepted: bool = False,
-        resolved_channel: str | None = None, resolved_route_supports_proactive: bool | None = None,
-        resolved_route_supports_transcript: bool | None = None) -> tuple[bool, str]:
-    deliver, reason = _base_background_delivery_decision(agent, request, store=store,
-        resolved_channel=resolved_channel, resolved_route_supports_proactive=resolved_route_supports_proactive,
-        resolved_route_supports_transcript=resolved_route_supports_transcript)
-    # /btw、审计和取消保持原合同；仅用户回复被子代理等待抑制时才覆盖。
+        store: ConversationStore | None = None, user_reply_accepted: bool = False) -> tuple[bool, str]:
+    deliver, reason = _base_background_delivery_decision(agent, request, store=store)
+    # 仅在子代理等待抑制时，允许本轮已接收的用户输入覆盖交付决定。
     if not deliver and user_reply_accepted and reason in {
         "thread_goal_lifecycle_internal", "partial_subagent_success",
         "subagent_capability_request_open_internal", "subagent_capability_granted_internal",
@@ -1818,21 +1702,12 @@ def _base_background_delivery_decision(
     request: BackgroundRunRequest,
     *,
     store: ConversationStore | None = None,
-    resolved_channel: str | None = None,
-    resolved_route_supports_proactive: bool | None = None,
-    resolved_route_supports_transcript: bool | None = None,
 ) -> tuple[bool, str]:
     """Keep partial child integration internal and publish one fresh terminal turn."""
     task_status = _background_task_link_status(agent, request, store=store)
     reason = str(request.reason or "").strip().lower()
     wake = request.wake_signal if isinstance(request.wake_signal, dict) else {}
     metadata = wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
-    if _is_internal_audit_source_worker_lifecycle_metadata(
-        reason=reason,
-        root_task_id=str(wake.get("root_task_id") or request.task_id or ""),
-        metadata=metadata,
-    ):
-        return False, "audit_source_worker_lifecycle_internal"
     goal_status = _matching_goal_status(store, request)
     if goal_status == "complete":
         return True, "thread_goal_completion"
@@ -1841,7 +1716,7 @@ def _base_background_delivery_decision(
     if task_status in {"abandoned", "cancelled", "interrupted", "superseded"}:
         return False, f"task_{task_status}"
     # 用户问题在本轮被实际接收后，最初的后台唤醒原因不能吞掉模型答复。
-    # 取消、目标终态和窄范围审计限制仍由上面的原合同处理。
+    # 取消与目标终态由上面的原合同处理。
     task_completed = task_status == "completed"
     if reason == "thread_goal_continue":
         if task_completed:
@@ -1875,30 +1750,6 @@ def _base_background_delivery_decision(
         if task_completed:
             return True, "internal_scheduled_completion"
         return False, "internal_scheduled_continuation"
-    if reason == "audit_finding":
-        valid_report_event = audit_finding_report_event(request)
-        transcript_route = (
-            bool(
-                resolved_channel is not None
-                and supports_transcript_delivery(str(resolved_channel or ""))
-            )
-            if resolved_route_supports_transcript is None
-            else resolved_route_supports_transcript
-        )
-        if valid_report_event and transcript_route:
-            # 通道运行时's announce fallback and 会话运行时's local transcript commit
-            # share the same invariant: a model-authored reply still needs one
-            # durable owner-visible commit when no proactive provider exists.
-            # Real IM routes keep the message-tool receipt requirement below;
-            # only CLI/internal routes use the ordinary conversation append.
-            return True, "audit_finding_transcript"
-        if valid_report_event and resolved_route_supports_proactive is False:
-            return False, "audit_finding_delivery_unavailable"
-        return (
-            (False, "audit_finding_message_tool_only")
-            if valid_report_event
-            else (False, "audit_finding_not_reportable")
-        )
     if reason == "technical_cutoff_continue":
         related, state_error = _related_subagent_runs(agent, request.task_id)
         if state_error and state_error != "subagent_root_not_found":
@@ -2274,173 +2125,18 @@ def _wake_signal_should_skip(
     ) or _goal_wake_waits_for_child_event(agent, store, signal, lifecycle_reason)
 
 
-def _is_audit_source_worker_lifecycle_metadata(
-    *,
-    reason: str,
-    root_task_id: str,
-    metadata: object,
-) -> bool:
-    """Validate a machine-authored Audit source-worker lifecycle marker."""
-    if str(reason or "").strip().lower() != "subagent_runner_finished":
-        return False
-    if not isinstance(metadata, dict) or metadata.get("audit_source_worker") is not True:
-        return False
-    audit_id = str(metadata.get("audit_id") or "").strip()
-    source_id = str(metadata.get("source_id") or "").strip()
-    phase = str(metadata.get("audit_source_worker_phase") or "").strip().lower()
-    watch_id = str(metadata.get("watch_id") or "").strip()
-    worker_key = str(metadata.get("worker_key") or "").strip()
-    if not audit_id or audit_id != str(root_task_id or "").strip():
-        return False
-    if phase == "binding_pending":
-        return bool(source_id) and not watch_id and not worker_key
-    if phase not in {"", "bound"}:
-        return False
-    from ..common.audit_activation import audit_source_worker_key
-
-    return bool(watch_id) and worker_key == audit_source_worker_key(
-        audit_id,
-        watch_id,
-    )
+_LEGACY_AUDIT_EVENT_TYPES = frozenset({"audit_finding", "audit_capacity_alert"})
 
 
-def _is_audit_source_worker_quota_lifecycle_metadata(
-    *,
-    reason: str,
-    root_task_id: str,
-    metadata: object,
-) -> bool:
-    """Identify the one source-worker failure that needs owner notification."""
-    if not _is_audit_source_worker_lifecycle_metadata(
-        reason=reason,
-        root_task_id=root_task_id,
-        metadata=metadata,
-    ):
-        return False
-    from ..subagents.models import FailureType
-
+def _is_legacy_audit_event(event_type: str, metadata: object) -> bool:
     return (
-        str(metadata.get("failure_type") or "").strip()
-        == FailureType.PROVIDER_QUOTA_EXHAUSTED.value
+        str(event_type or "").strip().lower() in _LEGACY_AUDIT_EVENT_TYPES
+        or (isinstance(metadata, dict) and metadata.get("audit_source_worker") is True)
     )
 
 
-def _is_internal_audit_source_worker_lifecycle_metadata(
-    *,
-    reason: str,
-    root_task_id: str,
-    metadata: object,
-) -> bool:
-    """Identify lifecycle facts already owned by the Audit supervisor."""
-    if not _is_audit_source_worker_lifecycle_metadata(
-        reason=reason,
-        root_task_id=root_task_id,
-        metadata=metadata,
-    ) or not isinstance(metadata, dict):
-        return False
-    failure_type = str(metadata.get("failure_type") or "").strip()
-    from ..subagents.models import FailureType
-
-    # The durable Audit supervisor owns all source-worker lifecycle states.
-    # Owner-visible findings and aggregate capacity changes use separate typed
-    # events, so replaying a child BLOCKED/FAILED/DONE row through the model can
-    # only create stale progress chatter. Account quota remains owner-facing
-    # because it requires an explicit operator action.
-    return failure_type != FailureType.PROVIDER_QUOTA_EXHAUSTED.value
-
-
-def _wake_payload_is_audit_provider_quota(wake: object) -> bool:
-    if not isinstance(wake, dict):
-        return False
-    metadata = wake.get("metadata")
-    return _is_audit_source_worker_quota_lifecycle_metadata(
-        reason=str(wake.get("reason") or "subagent_runner_finished"),
-        root_task_id=str(wake.get("root_task_id") or ""),
-        metadata=metadata,
-    )
-
-
-def _legacy_audit_source_worker_lifecycle_task_matches(
-    agent: object,
-    signal: WakeSignal,
-) -> bool:
-    """Validate a pre-phase-marker wake against its durable source task.
-
-    Candidate upgrades can leave already-persisted binding-pending wakes whose
-    metadata predates ``audit_source_worker_phase``.  Do not trust the partial
-    wake marker alone and do not send it to the owner model: resolve the exact
-    child task id and validate its typed Audit attributes instead.
-    """
-
-    metadata = getattr(signal, "metadata", None)
-    if not isinstance(metadata, dict) or metadata.get("audit_source_worker") is not True:
-        return False
-    if str(metadata.get("audit_source_worker_phase") or "").strip():
-        return False
-    reason = str(getattr(signal, "reason", "") or "").strip().lower()
-    root_task_id = str(getattr(signal, "root_task_id", "") or "").strip()
-    audit_id = str(metadata.get("audit_id") or "").strip()
-    source_agent_id = str(getattr(signal, "source_agent_id", "") or "").strip()
-    if (
-        reason != "subagent_runner_finished"
-        or not root_task_id
-        or audit_id != root_task_id
-        or not source_agent_id
-    ):
-        return False
-    manager = getattr(agent, "subagents", None)
-    if manager is None:
-        return False
-    try:
-        task = manager.load(source_agent_id)
-    except Exception:
-        return False
-    attrs = getattr(task, "attributes", None)
-    from ..common.audit_activation import structured_audit_supervised_worker_attributes
-    from .authority import CONVERSATION_REQUEST_ID_ATTR
-
-    return bool(
-        structured_audit_supervised_worker_attributes(attrs)
-        and str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip() == root_task_id
-    )
-
-
-def _is_internal_audit_source_worker_lifecycle_signal(
-    signal: WakeSignal,
-    agent: object | None = None,
-) -> bool:
-    metadata = getattr(signal, "metadata", None)
-    reason = str(getattr(signal, "reason", "") or "")
-    root_task_id = str(getattr(signal, "root_task_id", "") or "")
-    if _is_internal_audit_source_worker_lifecycle_metadata(
-        reason=reason,
-        root_task_id=root_task_id,
-        metadata=metadata,
-    ):
-        return True
-    if agent is None or not _legacy_audit_source_worker_lifecycle_task_matches(
-        agent,
-        signal,
-    ):
-        return False
-    from ..subagents.models import FailureType
-
-    return (
-        str(metadata.get("failure_type") or "").strip()
-        != FailureType.PROVIDER_QUOTA_EXHAUSTED.value
-    )
-
-
-def _is_legacy_per_source_audit_capacity_signal(signal: WakeSignal) -> bool:
-    """Retire pre-aggregate capacity wakes already persisted by the candidate."""
-    if str(getattr(signal, "reason", "") or "").strip().lower() != "audit_capacity_alert":
-        return False
-    metadata = getattr(signal, "metadata", None)
-    return (
-        isinstance(metadata, dict)
-        and str(metadata.get("schema_version") or "") == "audit-capacity-event.v1"
-        and bool(str(metadata.get("watch_id") or "").strip())
-    )
+def _is_legacy_audit_wake(signal: WakeSignal) -> bool:
+    return _is_legacy_audit_event(signal.reason, signal.metadata)
 
 
 # LLM: Runtime lifecycle checks prefer the indexed root lookup that reloads exact canonical runs.
@@ -2620,10 +2316,6 @@ def _run_params(
         # a new task and recursively create a progress-watch task.  Scheduled
         # jobs already carry their own structured run identity.
         task_id=request.task_id or scheduler_run_id,
-        # /audit 保证档跨后台轮延续:后台唤醒轮的 prompt 是机器拼的、不带 /audit 词元,若主代理
-        # 在后台轮里新派判读子代理,继承需从结构化标志读——从 owner 已有的保证档 watch(持久棘轮)
-        # 反推本任务树在保证档,盖回 task_attributes,让新派子代理照样继承(治残留边界:委派发生在
-        # 后台轮时词元/前台 task_attributes 都不在)。owner 无保证档 watch 则不动(默认档不误开)。
         # 后台轮与前台轮必须携带同一份结构化会话任务引用。否则 FinalizationService
         # 不知道该关闭哪条 active task link，完成
         # 的任务会被定时 policy 反复叫醒。只在 request 有明确 task_id 时绑定，
@@ -3058,7 +2750,7 @@ def _registry_extension_tool_names(agent: object | None) -> list[str]:
 # LLM: Every durable wake keeps the original task identity and typed mode facts;
 # child lifecycle turns also freeze the pre-sampling tree phase so a stale
 # partial-progress turn cannot close a tree that settled while sampling.
-# 函数用途: 为后台续跑构造任务身份和子代理阶段快照，让工作区、事件与 Audit 账本延续同一任务。
+# 函数用途: 为后台续跑构造任务身份和子代理阶段快照，保留工作区和事件的原任务身份。
 def _background_task_attributes(
     thread_id: str,
     request: BackgroundRunRequest,
@@ -3080,10 +2772,6 @@ def _background_task_attributes(
     task_id = str(request.task_id or "").strip()
     lifecycle_reason = str(request.reason or "").strip().lower()
     _apply_internal_background_tool_budget(attributes, request, agent)
-    if is_narrow_audit_event(request.reason):
-        attributes[CONVERSATION_BACKGROUND_EVENT_REASON_ATTR] = (
-            str(request.reason or "").strip().lower()
-        )
     if thread_id and (task_id or scheduler_run_id or session_task_run_id or session_message_run_id):
         attributes["conversation_thread_id"] = str(thread_id).strip()
     _apply_background_wake_attributes(attributes, request, agent)
@@ -3095,10 +2783,6 @@ def _background_task_attributes(
     session_task_id = _session_task_id_from_wake(request)
     if session_task_id:
         attributes[CONVERSATION_SESSION_TASK_ID_ATTR] = session_task_id
-    if audit_finding_report_event(request):
-        attributes["background_delivery_evidence_refs"] = list(
-            background_delivery_evidence_refs(request)
-        )
     if task_id:
         # 过程和 final 由 background_delivery 提交，save=False 仅避免重复写回复；
         # 本片仍归属原线程，执行期间的 Compact 必须推进同一 canonical 代次。
@@ -3254,42 +2938,6 @@ def _apply_background_task_link_attributes(
         value = getattr(link, field, None)
         if value not in {None, ""}:
             attributes[attr_name] = value
-    if str(getattr(link, "work_kind", "") or "") == "audit":
-        _apply_background_audit_link_attributes(attributes, link, goal=goal)
-
-
-def _apply_background_audit_link_attributes(
-    attributes: dict[str, object],
-    link: object,
-    *,
-    goal: str,
-) -> None:
-    from ..common.audit_activation import (
-        AUDIT_ATTR,
-        AUDIT_DEADLINE_ATTR,
-        AUDIT_OBJECTIVE_ATTR,
-        AUDIT_RUN_EPOCH_ATTR,
-        AUDIT_SOURCE_BINDINGS_ATTR,
-        AUDIT_WINDOW_ATTR,
-    )
-
-    attributes[AUDIT_ATTR] = True
-    if goal:
-        attributes[AUDIT_OBJECTIVE_ATTR] = goal
-    duration = getattr(link, "duration_seconds", None)
-    if duration is not None:
-        attributes[AUDIT_WINDOW_ATTR] = int(duration)
-    expires_at = getattr(link, "expires_at", None)
-    if expires_at is not None and float(expires_at) > 0:
-        attributes[AUDIT_DEADLINE_ATTR] = float(expires_at)
-    attributes[AUDIT_RUN_EPOCH_ATTR] = max(
-        0,
-        int(getattr(link, "run_epoch", 0) or 0),
-    )
-    bindings = getattr(link, "effective_source_bindings", ()) or ()
-    attributes[AUDIT_SOURCE_BINDINGS_ATTR] = [
-        dict(item) for item in bindings if isinstance(item, dict)
-    ]
 
 
 # LLM: 写进 attributes["max_tool_rounds"] 的是“每片新增额度”，_run_params 随后由 _extend_background_slice_tool_budget
@@ -3564,6 +3212,10 @@ def _skip_pending_wake_signal(
     handled: set[str],
     attempted: set[str],
 ) -> bool:
+    if _is_legacy_audit_wake(signal):
+        scheduler._mark_signal(signal, current, handled)
+        attempted.add(signal.wake_signal_id)
+        return True
     from .input_dependencies import task_has_waiting_input
     if signal.reason not in {'task_input_resolved', 'incoming_channel_message', 'session_message'} and task_has_waiting_input(scheduler.runtime.agent, signal.root_task_id):
         return True
@@ -3583,10 +3235,6 @@ def _skip_pending_wake_signal(
         scheduler._recovery_guard.block_for_task(str(signal.root_task_id or "").strip())
         is not None
     ):
-        return True
-    if _reported_audit_finding_wake(scheduler, signal):
-        # Provider receipts are the delivery authority after a publish crash.
-        scheduler._mark_signal(signal, current, handled)
         return True
     from .process_events import process_completion_delivery_state
 
@@ -3665,15 +3313,6 @@ def _consume_wake_signal_batch(
             if member.wake_signal_id not in handled:
                 scheduler._mark_signal(member, current, handled)
     _reconcile_background_lifecycle(scheduler.runtime.agent, scheduler.store, execution_signal.thread_id)
-    if len(wake_batch) <= 1:
-        return
-    if _typed_audit_finding_signal(signal):
-        from .task_promotion import complete_named_audit_task_if_settled
-
-        complete_named_audit_task_if_settled(
-            scheduler.runtime.agent,
-            str(signal.root_task_id or "").strip(),
-        )
 
 
 def _defer_failed_wake_batch(
@@ -3693,136 +3332,13 @@ def _defer_failed_wake_batch(
         scheduler._wake_retry_after[member.wake_signal_id] = retry_at
 
 
-def _typed_audit_finding_signal(signal: WakeSignal) -> bool:
-    metadata = signal.metadata if isinstance(signal.metadata, dict) else {}
-    return (
-        str(signal.reason or "").strip().lower() == "audit_finding"
-        and str(metadata.get("schema_version") or "") == "audit-finding-event.v1"
-        and metadata.get("requires_llm_report") is True
-        and bool(str(metadata.get("finding_id") or "").strip())
-        and bool(_audit_finding_signal_delivery_refs(signal))
-    )
-
-
 # LLM: 冻结交付与原typed事件继续存活；定时wake交原服务准确结算run，不赋予终态任务重新工作资格。
 # 函数用途: 保留未完成交付和定时收口，避免只消费wake而丢回复或留下反复举起唤醒的queued运行。
 def _wake_survives_inactive_root(signal: WakeSignal) -> bool:
     return (
-        _typed_audit_finding_signal(signal)
-        or _is_scheduler_wake_signal(signal)
+        _is_scheduler_wake_signal(signal)
         or cached_owner_delivery(signal) is not None
     )
-
-
-# LLM: 调度与交付共用精确来源判据，不能将解释性 refs 或模型文字变成已报告证据。
-# 函数用途: 从持久唤醒提取可对账的审计交付引用。
-def _audit_finding_signal_delivery_refs(signal: WakeSignal) -> tuple[str, ...]:
-    return audit_finding_payload_delivery_refs(signal.to_dict())
-
-
-def _reported_audit_finding_wake(
-    scheduler: BackgroundMainAgentScheduler,
-    signal: WakeSignal,
-) -> bool:
-    if not _typed_audit_finding_signal(signal):
-        return False
-    agent = getattr(scheduler.runtime, "agent", None)
-    owner_home = str(
-        getattr(getattr(agent, "home_paths", None), "owner_home_dir", "") or ""
-    ).strip()
-    if not owner_home:
-        return False
-    from ..ingestion.harvester import audit_source_refs_reported
-
-    return audit_source_refs_reported(
-        Path(owner_home),
-        _audit_finding_signal_delivery_refs(signal),
-    )
-
-
-# LLM: 只合并同一 thread/task/audit/epoch；已有冻结交付的唤醒必须独立重投，不能再次采样模型。
-# 函数用途: 判断两个审计发现能否共享一次后台报告工作片，不改变各自持久身份。
-def _same_audit_finding_batch(primary: WakeSignal, sibling: WakeSignal) -> bool:
-    if not _typed_audit_finding_signal(primary) or not _typed_audit_finding_signal(sibling):
-        return False
-    if (
-        primary.thread_id != sibling.thread_id
-        or primary.root_task_id != sibling.root_task_id
-        or cached_owner_delivery(sibling) is not None
-    ):
-        return False
-    primary_metadata = primary.metadata if isinstance(primary.metadata, dict) else {}
-    sibling_metadata = sibling.metadata if isinstance(sibling.metadata, dict) else {}
-    primary_epoch = _nonnegative_int(primary_metadata.get("run_epoch"))
-    sibling_epoch = _nonnegative_int(sibling_metadata.get("run_epoch"))
-    primary_audit_id = str(primary_metadata.get("audit_id") or "").strip()
-    return (
-        bool(primary_audit_id)
-        and primary_audit_id == str(sibling_metadata.get("audit_id") or "").strip()
-        and primary_epoch >= 0
-        and primary_epoch == sibling_epoch
-    )
-
-
-def _nonnegative_int(value: object) -> int:
-    try:
-        return max(0, int(value or 0))
-    except (TypeError, ValueError):
-        return -1
-
-
-# LLM: 批次保留每条唤醒身份和完整载荷，沿既有条数与 token 预算准入；冻结交付不参与模型批次。
-# 函数用途: 从待处理审计发现选择有界的同范围批次，未入选项留在原队列。
-def _select_audit_finding_batch(
-    scheduler: BackgroundMainAgentScheduler,
-    primary: WakeSignal,
-    signals: list[WakeSignal],
-) -> tuple[WakeSignal, ...]:
-    """Take one bounded same-Audit mailbox batch without losing event identity.
-
-    会话运行时 drains pending inter-agent mail together and 终端交互 drains queued
-    commands of the same mode together.  Audit findings need the same queue
-    property, while 长期助手 producer identities and receipts still remain
-    one row per finding.  The existing background context budget bounds the
-    batch; this adds no Audit-specific semantic classification.
-    """
-
-    if not _typed_audit_finding_signal(primary) or cached_owner_delivery(primary) is not None:
-        return (primary,)
-    config = getattr(getattr(scheduler.runtime, "agent", None), "config", None)
-    item_limit = BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT
-    context_tokens = _agent_config_int(config, "background_context_max_total_tokens") or 8000
-    # Keep half the bounded background projection for the fixed prompt, exact
-    # source/task facts, and the model-authored report.  Whole wake envelopes
-    # are admitted or deferred; no finding is truncated across batches.
-    batch_token_budget = max(1024, context_tokens // 2)
-    from ..memory_archive.tokens import estimate_tokens
-
-    selected: list[WakeSignal] = [primary]
-    projected: list[dict[str, Any]] = [primary.to_dict()]
-    primary_seen = False
-    for candidate in signals:
-        if len(selected) >= max(1, item_limit):
-            break
-        if candidate.wake_signal_id == primary.wake_signal_id:
-            primary_seen = True
-            continue
-        if not primary_seen:
-            continue
-        if not _same_audit_finding_batch(primary, candidate):
-            continue
-        if _reported_audit_finding_wake(scheduler, candidate):
-            # A sibling may have a durable delivery receipt while its wake file
-            # is still pending after a crash.  Leave it for the outer loop to
-            # archive, but never include it in a new owner message.
-            continue
-        candidate_payload = candidate.to_dict()
-        next_projected = [*projected, candidate_payload]
-        if selected and estimate_tokens(next_projected) > batch_token_budget:
-            break
-        selected.append(candidate)
-        projected = next_projected
-    return tuple(selected)
 
 
 def _select_wake_batch(
@@ -3830,8 +3346,6 @@ def _select_wake_batch(
     primary: WakeSignal,
     signals: list[WakeSignal],
 ) -> tuple[WakeSignal, ...]:
-    if _typed_audit_finding_signal(primary):
-        return _select_audit_finding_batch(scheduler, primary, signals)
     if _successful_completion_signal(primary):
         return _select_successful_completion_batch(scheduler, primary, signals)
     return _select_same_reason_wake_batch(scheduler, primary, signals)
@@ -3840,7 +3354,7 @@ def _select_wake_batch(
 # LLM: This selector takes one bounded mailbox slice of typed DONE events from one
 # exact root. Deferred siblings remain durable and the conversation closeout gate
 # keeps the root active until later slices consume them; never acknowledge a wake
-# merely because the canonical child tree is terminal. Failures/Audit stay separate.
+# merely because the canonical child tree is terminal. Failures stay separate.
 # 函数用途: 按条数和提示预算读取一批成功完成信封，剩余信封留待后续后台轮。
 def _select_successful_completion_batch(
     scheduler: BackgroundMainAgentScheduler,
@@ -3903,7 +3417,7 @@ def _same_reason_wake_batch(primary: WakeSignal, sibling: WakeSignal) -> bool:
 
         if (primary.metadata or {}).get(SESSION_MESSAGE_KEY_FIELD) != (sibling.metadata or {}).get(SESSION_MESSAGE_KEY_FIELD):
             return False
-    return not _typed_audit_finding_signal(primary) and not _typed_audit_finding_signal(sibling)
+    return not _is_legacy_audit_wake(primary) and not _is_legacy_audit_wake(sibling)
 
 
 # LLM: 合批只收排在 primary 之后、同任务同原因的唤醒，条数上限 BACKGROUND_PENDING_WAKE_PROMPT_LIMIT_COUNT（常量），
@@ -3952,8 +3466,6 @@ def _select_same_reason_wake_batch(
 
 
 def _batched_wake_signal(signals: tuple[WakeSignal, ...]) -> WakeSignal:
-    if _typed_audit_finding_signal(signals[0]):
-        return _batched_audit_finding_signal(signals)
     return _batched_same_reason_wake_signal(signals)
 
 
@@ -3992,62 +3504,6 @@ def _batched_same_reason_wake_signal(signals: tuple[WakeSignal, ...]) -> WakeSig
     )
 
 
-def _batched_audit_finding_signal(signals: tuple[WakeSignal, ...]) -> WakeSignal:
-    primary = signals[0]
-    evidence_refs = tuple(
-        dict.fromkeys(ref for signal in signals for ref in signal.evidence_refs if ref)
-    )
-    delivery_evidence_refs = tuple(
-        dict.fromkeys(
-            ref for signal in signals for ref in _audit_finding_signal_delivery_refs(signal) if ref
-        )
-    )
-    finding_rows = [
-        {
-            "wake_signal_id": signal.wake_signal_id,
-            "summary": signal.summary,
-            "evidence_refs": list(signal.evidence_refs),
-            "delivery_evidence_refs": list(_audit_finding_signal_delivery_refs(signal)),
-            "source_agent_id": signal.source_agent_id,
-            "metadata": dict(signal.metadata or {}),
-            "created_at": signal.created_at,
-        }
-        for signal in signals
-    ]
-    metadata = dict(primary.metadata or {})
-    metadata["report_scope"] = "incremental"
-    metadata["delivery_evidence_refs"] = list(delivery_evidence_refs)
-    if len(signals) > 1:
-        metadata.update(
-            {
-                "finding_id": f"batch:{primary.wake_signal_id}",
-                "finding_count": len(signals),
-                "batched_wake_signal_ids": [signal.wake_signal_id for signal in signals],
-                "findings": finding_rows,
-            }
-        )
-    return WakeSignal(
-        wake_signal_id=primary.wake_signal_id,
-        thread_id=primary.thread_id,
-        observation_id=primary.observation_id,
-        urgency=primary.urgency,
-        severity=primary.severity,
-        reason=primary.reason,
-        source_agent_id=primary.source_agent_id,
-        parent_agent_id=primary.parent_agent_id,
-        root_task_id=primary.root_task_id,
-        summary=(
-            f"{len(signals)} 个同一 Audit 的待汇报发现。" if len(signals) > 1 else primary.summary
-        ),
-        evidence_refs=evidence_refs,
-        created_at=primary.created_at,
-        handled_at=primary.handled_at,
-        status=primary.status,
-        dedupe_key=primary.dedupe_key,
-        metadata=metadata,
-    )
-
-
 # LLM: 合批只读事件创建时间与配置，不能用同树活跃孩子阻挡已完成结果。
 #   就绪扫描与消费必须共用本入口；确认仍由实际采样信封的耐久回执负责。
 # 函数用途: 短暂合并连续完成通知，到期即可交父级，不等最慢的兄弟。
@@ -4063,8 +3519,7 @@ def _successful_completion_waiting_for_batch(
     return delay > 0 and 0 < created_at <= current < created_at + delay
 
 
-# LLM: Successful completion batching reads only reason, typed status and the
-# Audit worker marker; natural-language child output never enters this decision.
+# 成功子代理信封按结构化状态合批，排除旧版审计来源。
 # 函数用途: 判断一条 wake 是否是可与同树兄弟合并的普通成功完成事件。
 def _successful_completion_signal(signal: WakeSignal) -> bool:
     if str(signal.reason or "").strip().lower() != "subagent_runner_finished":
@@ -4072,7 +3527,7 @@ def _successful_completion_signal(signal: WakeSignal) -> bool:
     metadata = signal.metadata if isinstance(signal.metadata, dict) else {}
     return (
         str(metadata.get("status") or "").strip().upper() == "DONE"
-        and metadata.get("audit_source_worker") is not True
+        and not _is_legacy_audit_wake(signal)
     )
 
 
@@ -4228,14 +3683,19 @@ def _consume_observation_batches(
         if target_thread_id
         else observations_store.unhandled_requiring_main(limit=0)
     )
-    pending_observations = [
-        observation
-        for observation in pending_observations
-        if not _observation_waits_for_linked_wake(scheduler.store, observation)
-    ]
+    active_observations = []
+    retired_ids = []
+    for observation in pending_observations:
+        if _is_legacy_audit_event(observation.event_type, observation.metadata):
+            if observation_limit <= 0 or len(retired_ids) < observation_limit:
+                retired_ids.append(observation.observation_id)
+        elif not _observation_waits_for_linked_wake(scheduler.store, observation):
+            active_observations.append(observation)
+    if retired_ids:
+        observations_store.mark_handled(retired_ids, now=current)
     admitted = 0
     for (thread_id, task_id), thread_observations in observations_by_thread_and_task(
-        pending_observations
+        active_observations
     ).items():
         if target_thread_id and thread_id != target_thread_id:
             continue
@@ -4409,17 +3869,15 @@ def _ready_background_thread_ids(
     ready: list[str] = []
     seen: set[str] = set()
 
-    def append(thread_id: object, task_id: object = "") -> None:
+    def append(thread_id: object, task_id: object = "", *, retirement: bool = False) -> None:
         normalized = str(thread_id or "").strip()
         if not normalized or normalized in seen:
             return
         if limit > 0 and len(ready) >= limit:
             return
-        if not scheduler._supply_backoff.should_attempt(normalized, current):
-            return
-        if (
-            scheduler._recovery_guard.block_for_task(str(task_id or "").strip())
-            is not None
+        if not retirement and (
+            not scheduler._supply_backoff.should_attempt(normalized, current)
+            or scheduler._recovery_guard.block_for_task(str(task_id or "").strip()) is not None
         ):
             return
         seen.add(normalized)
@@ -4441,9 +3899,10 @@ def _ready_background_thread_ids(
         normalized = str(signal.thread_id or "").strip()
         if not normalized or normalized in seen:
             continue
-        if _wake_waits_this_tick(scheduler, signal, current):
+        retirement = _is_legacy_audit_wake(signal)
+        if not retirement and _wake_waits_this_tick(scheduler, signal, current):
             continue
-        append(normalized, signal.root_task_id)
+        append(normalized, signal.root_task_id, retirement=retirement)
         if limit > 0 and len(ready) >= limit:
             return tuple(ready)
     if limit > 0 and len(ready) >= limit:
@@ -4471,9 +3930,10 @@ def _ready_background_thread_ids(
         normalized = str(observation.thread_id or "").strip()
         if not normalized or normalized in seen:
             continue
-        if _observation_waits_for_linked_wake(scheduler.store, observation):
+        retirement = _is_legacy_audit_event(observation.event_type, observation.metadata)
+        if not retirement and _observation_waits_for_linked_wake(scheduler.store, observation):
             continue
-        append(normalized, observation.root_task_id)
+        append(normalized, observation.root_task_id, retirement=retirement)
     if limit > 0 and len(ready) >= limit:
         return tuple(ready)
     if deadline is not None and time.monotonic() >= deadline:
@@ -4483,12 +3943,15 @@ def _ready_background_thread_ids(
         due = [policy for policy in enabled if policy.next_due_at <= current]
     else:
         due = _gateway_due_progress_page(scheduler, current=current, deadline=deadline)
-    runnable, _suppressed = _runnable_due_policies(
+    runnable, suppressed = _runnable_due_policies(
         scheduler.store,
         due,
         now=current,
         agent=getattr(scheduler.runtime, "agent", None),
     )
+    for policy, reason in suppressed:
+        if reason in _LEGACY_AUDIT_POLICY_REASONS:
+            append(policy.thread_id, retirement=True)
     for policy in runnable:
         append(policy.thread_id, policy.task_id)
     return tuple(ready)
@@ -4999,8 +4462,7 @@ class _BackgroundSchedulerTickMixin:
             # EXEC-39(owner 拍板): 普通任务不自动续跑——字条只给有 active goal
             # 授权的任务补(goal 任务自动续跑合法, 与 _auto_resume_authorized
             # 同源); 普通任务只在模型自己 sleep 时短期待机, 不靠对账自动唤醒。
-            # audit 任务另有观察/audit 唤醒通道, goal_tick 会双重拉起主代理
-            # (H 批实锤: capacity wake 冻结回复被二次模型调用打破)。
+            # 旧审计任务保留记录，不能再补排续跑。
             # 已有 pending 字条的任务不重写到期时间——否则每 5min 对账都会把
             # 闹钟往后推, 永远不响(对账只补缺失, 不续命)。
             if active_input or task_has_waiting_input(agent, task_id):
@@ -5391,6 +4853,9 @@ def _execute_wake_signal(
             scheduler.scheduler_service.release(claim, now=now)
         return _WakeExecution(terminal=True)
     signal = refreshed
+    if _is_legacy_audit_wake(signal):
+        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
+        return _WakeExecution(terminal=True)
     redelivery = _redeliver_frozen_wake(scheduler, signal, now=now)
     if redelivery is not None:
         return redelivery
@@ -5421,9 +4886,6 @@ def _execute_wake_signal(
             clear_user_input_yield_parked(scheduler.store, signal.thread_id, str(signal.root_task_id or ""))
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
         return _WakeExecution(terminal=True)
-    if _is_legacy_per_source_audit_capacity_signal(signal):
-        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
-        return _WakeExecution(terminal=True)
     if signal.wake_signal_id in scheduler._quota_fallback_wakes:
         return _WakeExecution(_provider_quota_fallback_report(scheduler, signal, now=now), path=WAKE_ATTEMPT_PATH_QUOTA_FALLBACK)
     scheduler._pre_wake_capability_sweep(lifecycle_reason, signal)
@@ -5433,21 +4895,12 @@ def _execute_wake_signal(
             scheduler.scheduler_service.release(claim, now=now)
         return _WakeExecution(terminal=True)
     signal = refreshed
+    if _is_legacy_audit_wake(signal):
+        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
+        return _WakeExecution(terminal=True)
     redelivery = _redeliver_frozen_wake(scheduler, signal, now=now)
     if redelivery is not None:
         return redelivery
-    if _is_internal_audit_source_worker_lifecycle_signal(
-        signal,
-        scheduler.runtime.agent,
-    ):
-        from .task_promotion import complete_named_audit_task_if_settled
-
-        complete_named_audit_task_if_settled(
-            scheduler.runtime.agent,
-            str(signal.root_task_id or "").strip(),
-        )
-        scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
-        return _WakeExecution(terminal=True)
     if _retire_cancelled_task_wake(scheduler, signal, claim, now):
         return _WakeExecution(terminal=True)
     channel, target = resolve_background_route(
@@ -5836,13 +5289,6 @@ def _complete_wake_report(
         publish_pending(scheduler.runtime.agent, scheduler.store, str(signal.root_task_id or ""))
     elif lifecycle_reason == WAKE_REASON and report.goal_continuation_allowed:
         _ensure_goal_progress_wake_chain(scheduler, signal, now=now)
-    if lifecycle_reason in {"audit_finding", "audit_capacity_alert"}:
-        from .task_promotion import complete_named_audit_task_if_settled
-
-        complete_named_audit_task_if_settled(
-            scheduler.runtime.agent,
-            str(signal.root_task_id or "").strip(),
-        )
     if lifecycle_reason == "subagent_runner_finished" and report.goal_continuation_allowed and not cutoff_owns_next:
         _ensure_goal_progress_wake_chain(scheduler, signal, now=now)
     if scheduler.scheduler_service is not None:
@@ -5871,15 +5317,8 @@ def _provider_quota_fallback_report(
 ) -> BackgroundMainAgentReport:
     """Deliver one model-independent quota notice through the normal channel."""
     metadata = signal.metadata if isinstance(signal.metadata, dict) else {}
-    is_audit = _is_audit_source_worker_quota_lifecycle_metadata(
-        reason=str(signal.reason or ""),
-        root_task_id=str(signal.root_task_id or ""),
-        metadata=metadata,
-    )
-    work_name = _quota_audit_work_name(scheduler, signal) if is_audit else ""
-    subject = f"Audit“{work_name}”" if work_name else ("当前 Audit" if is_audit else "当前后台任务")
     content = (
-        f"{subject}因模型供应商额度耗尽已经暂停。已接收的数据、游标、已完成结果和待处理队列都已保留，"
+        "当前后台任务因模型供应商额度耗尽已经暂停。已接收的数据、游标、已完成结果和待处理队列都已保留，"
         "系统不会继续使用同一额度配置反复重试。请由管理员恢复额度或切换到可用模型后，再显式恢复运行。"
     )
     channel, target = resolve_background_route(
@@ -5909,17 +5348,6 @@ def _provider_quota_fallback_report(
         delivery_reason="provider_quota_system_fallback",
         wake_handled=wake_handled,
     )
-
-
-def _quota_audit_work_name(
-    scheduler: BackgroundMainAgentScheduler,
-    signal: WakeSignal,
-) -> str:
-    try:
-        link = scheduler.store.tasks.load(str(signal.root_task_id or ""))
-    except Exception:
-        link = None
-    return str(getattr(link, "work_name", "") or "").strip()
 
 
 def _channel_supports_proactive(
@@ -6801,6 +6229,12 @@ def _runnable_due_policies(
 def _progress_policy_suppression_reason(
     store, policy: ProgressPolicy, *, now: float, agent: object | None = None
 ) -> str:
+    if _is_legacy_child_watch_backstop_policy(policy):
+        return "child_watch_backstop_policy"
+    if _is_legacy_audit_root_poll_policy(policy):
+        return "audit_root_poll_policy"
+    if _is_legacy_audit_policy(store, policy):
+        return "legacy_audit_task_policy"
     from .input_dependencies import task_has_waiting_input
     if agent is not None and task_has_waiting_input(agent, policy.task_id):
         return "task_input_wait"
@@ -6808,12 +6242,6 @@ def _progress_policy_suppression_reason(
         return "removed_ordinary_task_resume_policy"
     if _is_removed_dispatch_supervision_policy(policy):
         return "removed_dispatch_supervision_policy"
-    if _is_legacy_child_watch_backstop_policy(policy):
-        return "child_watch_backstop_policy"
-    if _is_legacy_audit_root_poll_policy(policy):
-        return "audit_root_poll_policy"
-    if _is_running_durable_audit_root_policy(store, policy):
-        return "durable_audit_root_policy"
     if _subagent_runner_owns_task(agent, policy.task_id):
         return "subagent_runner_owned_policy"
     if _policy_task_link_is_terminal(store, policy):
@@ -6858,31 +6286,20 @@ def _is_legacy_audit_root_poll_policy(policy: ProgressPolicy) -> bool:
     )
 
 
-def _is_running_durable_audit_root_policy(store: object, policy: ProgressPolicy) -> bool:
-    """Retire coordinator polling once a named Audit has durable source workers.
-
-    Source workers, their leases, and their typed finding/capacity/lifecycle
-    events are the continuation mechanism for a running Audit.  A generic
-    root ``wait`` policy would only wake the owner model in parallel with that
-    mechanism.  Prepare-only Audits remain untouched: the run epoch, finite
-    window, and effective source bindings must all be present.
-    """
-
-    loader = getattr(getattr(store, 'tasks', None), 'load', None)
-    if not callable(loader):
+def _is_legacy_audit_policy(store: object, policy: ProgressPolicy) -> bool:
+    """只按原策略绑定的精确任务判定，兼容旧任务状态和字段。"""
+    loader = getattr(getattr(store, "tasks", None), "load", None)
+    if not callable(loader) or not policy.task_id:
         return False
     try:
-        link = loader(str(policy.task_id or "").strip())
-    except Exception:
+        link = loader(policy.task_id)
+    except (OSError, DataCorruptionError):
         return False
-    return bool(
+    return (
         link is not None
-        and str(getattr(link, "task_id", "") or "") == policy.task_id
-        and str(getattr(link, "work_kind", "") or "").strip().lower() == "audit"
-        and str(getattr(link, "status", "") or "").strip().lower() == "active"
-        and int(getattr(link, "run_epoch", 0) or 0) > 0
-        and int(getattr(link, "duration_seconds", 0) or 0) > 0
-        and bool(getattr(link, "effective_source_bindings", ()) or ())
+        and getattr(link, "task_id", "") == policy.task_id
+        and getattr(link, "thread_id", "") == policy.thread_id
+        and getattr(link, "work_kind", "") == "audit"
     )
 
 
@@ -7046,13 +6463,16 @@ def _retire_terminal_background_source(store: object, kwargs: dict) -> None:
 # 追赶窗口=任务多半已死/无可挽回)。这两类若继续 mark_progress_reported 续命,会被无限复活、
 # 每个间隔唤醒后台主代理发一次 LLM 进度汇报,占满 gateway worker(churn 根因)。
 # duplicate_policy 不退休(只是本轮去重,真身仍活),继续续命留作后备。
+_LEGACY_AUDIT_POLICY_REASONS = frozenset({
+    "child_watch_backstop_policy",
+    "audit_root_poll_policy",
+    "legacy_audit_task_policy",
+})
 _RETIRE_SUPPRESSION_REASONS = frozenset(
     {
         "terminal_task_link",
         "stale_missed_interval",
-        "child_watch_backstop_policy",
-        "audit_root_poll_policy",
-        "durable_audit_root_policy",
+        *_LEGACY_AUDIT_POLICY_REASONS,
         "removed_dispatch_supervision_policy",
         "removed_ordinary_task_resume_policy",
         "subagent_runner_owned_policy",

@@ -437,159 +437,6 @@ class TestLogicalIdToolsSelfConflictRegression:
         shared = set(a) & set(b)
         assert shared == {"logical:agent_run:r-1"}
 
-    def test_audit_publish_source_refs_are_logical_not_paths(self):
-        """audit publish：source_probe_refs/remove_source_ids 不再锁假写根。
-
-        修复前（无 parameter_kinds）：audit({source_probe_refs:[ws-1]}) →
-        workspace:{cwd}/ws-1（子）+ 缺省 None 兜底 workspace:{cwd}（父）→
-        父子自冲突，publish 永远调不通（真机实测互撞）。
-        """
-        from agent_py_agent.agent.conversation.audit_tools import PublishAuditUpdateTool
-        from agent_py_agent.agent.tooling.workspace_scopes import authoritative_workspace_scopes
-
-        tool = PublishAuditUpdateTool(MagicMock())
-        root = Path("/tmp/audit-publish")
-        scopes = authoritative_workspace_scopes(
-            workspace_root=root, write_boundary=None,
-            policy=tool.runtime_policy,
-            arguments={"source_probe_refs": ["ws-1"], "remove_source_ids": ["src-2"]},
-        )
-        assert not any(s.startswith("workspace:") for s in scopes)
-        assert "logical:source_probe:ws-1" in scopes
-        assert "logical:source:src-2" in scopes
-        assert len(scopes) == 2
-
-    def test_watch_stream_source_ids_are_logical_not_paths(self):
-        """watch_stream（audit_source 面）：watch_id/source_ref 不再锁假写根。"""
-        from agent_py_agent.agent.ingestion.watch_tool_spec import (
-            build_watch_stream_runtime_policy,
-        )
-        from agent_py_agent.agent.tooling.workspace_scopes import authoritative_workspace_scopes
-
-        root = Path("/tmp/watch-audit-source")
-        scopes = authoritative_workspace_scopes(
-            workspace_root=root, write_boundary=None,
-            policy=build_watch_stream_runtime_policy(surface="audit_source"),
-            arguments={"action": "verdict", "watch_id": "w-1", "source_ref": "src-1"},
-        )
-        assert not any(s.startswith("workspace:") for s in scopes)
-        assert "logical:watch:w-1" in scopes
-        assert "logical:watch:src-1" in scopes
-
-    def test_watch_stream_open_url_is_logical_not_path(self):
-        """watch_stream（ordinary 面）：open 的 url 不再锁假写根。"""
-        from agent_py_agent.agent.ingestion.watch_tool_spec import (
-            build_watch_stream_runtime_policy,
-        )
-        from agent_py_agent.agent.tooling.workspace_scopes import authoritative_workspace_scopes
-
-        root = Path("/tmp/watch-open")
-        scopes = authoritative_workspace_scopes(
-            workspace_root=root, write_boundary=None,
-            policy=build_watch_stream_runtime_policy(surface="ordinary"),
-            arguments={"action": "open", "url": "https://example.com/feed"},
-        )
-        assert not any(s.startswith("workspace:") for s in scopes)
-        assert "logical:watch:https://example.com/feed" in scopes
-
-    def test_watch_url_alias_adds_the_same_canonical_watch_scope_as_watch_id(self, tmp_path):
-        """同一 watch 的 URL/open 与 watch_id 写入口必须在 claim 前互斥。"""
-        from agent_py_agent.agent.ingestion.watch_state import watch_id_for
-        from agent_py_agent.agent.ingestion.watch_tool import WatchStreamTool
-        from agent_py_agent.agent.tooling.executor import _workspace_operation_scopes
-
-        owner_home = tmp_path / "owner"
-        agent = SimpleNamespace(
-            home_paths=SimpleNamespace(owner_home_dir=owner_home),
-            _current_run_params=None,
-        )
-        watch_tool = WatchStreamTool(agent)
-        url = "https://example.com/feed?cursor=<next>"
-        watch_id = watch_id_for(owner_home, "https://example.com/feed")
-
-        open_arguments = {"action": "open", "url": url}
-        request = SimpleNamespace(workspace_root=tmp_path, write_boundary=None)
-        open_scopes = _workspace_operation_scopes(
-            request,
-            SimpleNamespace(arguments=open_arguments),
-            SimpleNamespace(runtime_policy=watch_tool.runtime_policy, handler=watch_tool),
-        )
-        finding_tool = watch_tool
-        finding_scopes = _workspace_operation_scopes(
-            request,
-            SimpleNamespace(arguments={"watch_id": watch_id}),
-            SimpleNamespace(
-                runtime_policy=finding_tool.runtime_policy,
-                handler=finding_tool,
-            ),
-        )
-
-        canonical = f"logical:watch:{watch_id}"
-        assert canonical in open_scopes
-        assert canonical in finding_scopes
-        assert set(open_scopes) & set(finding_scopes) == {canonical}
-
-    def test_watch_url_alias_keeps_named_audit_identity_isolated(self, tmp_path):
-        """同 URL 的普通 watch 与命名 Audit watch 不能误归成同一资源。"""
-        from agent_py_agent.agent.common.audit_activation import (
-            AUDIT_ATTR,
-            AUDIT_SOURCE_BINDING_PENDING_ATTR,
-        )
-        from agent_py_agent.agent.conversation.authority import (
-            CONVERSATION_REQUEST_ID_ATTR,
-        )
-        from agent_py_agent.agent.ingestion.watch_state import watch_id_for
-        from agent_py_agent.agent.ingestion.watch_tool import WatchStreamTool
-
-        owner_home = tmp_path / "owner"
-        audit_id = "audit-1"
-        agent = SimpleNamespace(
-            home_paths=SimpleNamespace(owner_home_dir=owner_home),
-            _current_run_params=SimpleNamespace(
-                task_attributes={
-                    AUDIT_ATTR: True,
-                    AUDIT_SOURCE_BINDING_PENDING_ATTR: True,
-                    CONVERSATION_REQUEST_ID_ATTR: audit_id,
-                }
-            ),
-        )
-        tool = WatchStreamTool(agent)
-        arguments = {
-            "action": "open",
-            "url": "https://example.com/feed?cursor=<next>",
-        }
-
-        scopes = tool.effective_resource_scopes(arguments, None, tmp_path)
-        canonical_url = "https://example.com/feed"
-        audit_scope = f"logical:watch:{watch_id_for(owner_home, canonical_url, audit_id)}"
-        ordinary_scope = f"logical:watch:{watch_id_for(owner_home, canonical_url)}"
-
-        assert scopes == (audit_scope,)
-        assert ordinary_scope not in scopes
-
-    def test_watch_source_ref_alias_projects_its_embedded_watch_id(self, tmp_path):
-        """Audit source_ref 必须复用引用内的 watch_id，不能锁整段引用。"""
-        from agent_py_agent.agent.ingestion.watch_tool import WatchStreamTool
-
-        agent = SimpleNamespace(
-            home_paths=SimpleNamespace(owner_home_dir=tmp_path / "owner"),
-            _current_run_params=None,
-        )
-        tool = WatchStreamTool(agent)
-        watch_id = "ws-0123456789"
-
-        scopes = tool.effective_resource_scopes(
-            {
-                "action": "inspect",
-                "source_ref": f"audit://{watch_id}/candidate/12:0",
-            },
-            None,
-            tmp_path,
-        )
-
-        assert scopes == (f"logical:watch:{watch_id}",)
-
-
 class TestResourceDomainAliasingPerSeq266:
     """seq 266 复核反例：scope 必须是「同一底层资源」互斥，不是「参数名+原值」。
 
@@ -673,31 +520,6 @@ class TestResourceDomainAliasingPerSeq266:
             "首尾空格是同一目标（handler strip），scope 必须相同"
         )
 
-    def test_audit_publish_locks_audit_domain_not_refs(self):
-        # 反例 5：publish 锁 Audit 本体（audit:{task_id}），无 refs/不同 refs 也互斥。
-        from types import SimpleNamespace
-
-        from agent_py_agent.agent.conversation.audit_tools import PublishAuditUpdateTool
-
-        agent = SimpleNamespace(
-            _current_run_params=SimpleNamespace(
-                task_attributes={"conversation_task_id": "task-9"}
-            )
-        )
-        tool = PublishAuditUpdateTool(agent)
-        hook = getattr(tool, "effective_resource_scopes", None)
-        assert hook is not None, "audit publish 必须提供 effective_resource_scopes hook（seq 266 #4）"
-        root = Path("/tmp/audit-domain")
-        no_refs = hook({}, None, root)
-        with_refs = hook({"source_probe_refs": ["ws-1"]}, None, root)
-        assert set(no_refs) & set(with_refs), (
-            "同一 Audit 的无 refs/不同 refs 发布必须互斥"
-        )
-        assert any(s.startswith("audit:") for s in no_refs), (
-            "必须锁 audit 域，不能空锁"
-        )
-
-
 class TestResourceScopePolicyNormalizationPerSeq269:
     """seq 269 两个底层契约缺口：domains 规范化写回 + hook 失败 fail-closed。"""
 
@@ -750,7 +572,6 @@ class TestResourceScopePolicyNormalizationPerSeq269:
         # （ResourceScopeResolutionError 上抛拒绝执行），不能静默降级成无保护
         # 执行；BaseTool 有正式默认 hook（空元组），不做 getattr 半协议。
         from pathlib import Path
-        from types import SimpleNamespace
 
         import pytest
 
@@ -803,7 +624,6 @@ class TestResourceScopePolicyNormalizationPerSeq269:
         # handler 零执行、零副作用——仅函数级断言（_workspace_operation_scopes
         # 抛异常）不能证明执行器输出与零执行，入口级才闭环。
         from pathlib import Path
-        from types import SimpleNamespace
 
         from agent_py_agent.agent.tooling.action_policy import ActionDecision
         from agent_py_agent.agent.tooling.executor import _invoke_with_operation_policy
@@ -883,7 +703,6 @@ class TestResourceScopePolicyNormalizationPerSeq269:
         # 测试即崩），handler 正常执行——read_only 无副作用不取锁，不被 hook
         # 实现缺陷牵连。
         from pathlib import Path
-        from types import SimpleNamespace
 
         from agent_py_agent.agent.tooling.action_policy import ActionDecision
         from agent_py_agent.agent.tooling.executor import (

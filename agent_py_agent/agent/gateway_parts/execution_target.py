@@ -200,7 +200,7 @@ def _foreground_target(paths: GatewayPaths, claim: dict, thread_id: str, *, bloc
     if (not blocking or deadline is not None) and report.lock_busy:
         raise BlockingIOError('gateway execution target request is busy')
     payload = report.payload
-    if report.load_error or payload.get("id") != request_id:
+    if report.load_error or payload.get("id") != request_id or payload.get("system_task"):
         return None
     binding = payload.get("conversation_claim")
     if not isinstance(binding, dict) or any(binding.get(key) != value for key, value in {

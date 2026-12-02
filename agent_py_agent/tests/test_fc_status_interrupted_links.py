@@ -13,13 +13,12 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
-from agent_py_agent.agent.conversation import store_audits, store_tasks
-from agent_py_agent.agent.conversation.audit_lifecycle import resolve_exact_active_audit
+from agent_py_agent.agent.conversation import store_tasks
 from agent_py_agent.agent.conversation.background_idle_evidence import idle_activity_evidence
 from agent_py_agent.agent.conversation.background_team_lifecycle import BACKGROUND_IDENTITY_KEY
 from agent_py_agent.agent.conversation.business_contracts import BackgroundAgentIdentity
 from agent_py_agent.agent.conversation.models import MODEL_HIDDEN_THREAD_FIELDS, ConversationThread
-from agent_py_agent.agent.conversation.named_work import _select_named_audit
+from agent_py_agent.agent.conversation.named_work import _resolve_named_work_kind
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import control_service, request_context
@@ -347,28 +346,6 @@ def test_legacy_thread_becomes_idle_after_heal_and_stale_mark_is_removed(tmp_pat
 
 
 # 设计用例 8：Audit 从 interrupted 重开（准备或重新激活）先摘标记再写链接，之后仍在活动集且不再标记。
-@pytest.mark.parametrize("operation", ["reopen_prepare", "reactivate"])
-def test_audit_reopen_from_interrupted_releases_mark_before_link_write(tmp_path, monkeypatch, operation):
-    store, thread_id = _store(tmp_path)
-    siblings = _park(store, thread_id, 40)
-    audit = "gwreq-fc-audit"
-    store.tasks.bind({"thread_id": thread_id, "task_id": audit, "goal": "周报核对", "status": "active",
-                      "work_kind": "audit", "work_name": "weekly"})
-    assert store.tasks.update_status({"task_id": audit, "status": "interrupted", "expected_status": "active"})
-    assert store.threads.require(thread_id).interrupted_task_ids == (*siblings, audit)
-    observed = _record_mark_at_link_write(monkeypatch, store_audits, store, thread_id, audit)
-    if operation == "reopen_prepare":
-        link = store.audits.reopen_prepare({"task_id": audit, "prompt": "补充核对范围",
-                                            "prepare_request_id": "prepare-1"})
-        expected_status = "preparing"
-    else:
-        link = store.audits.reactivate({"task_id": audit, "goal": "周报核对", "duration_seconds": 600})
-        expected_status = "active"
-    assert link is not None and link.status == expected_status
-    assert observed == [False]
-    thread = store.threads.require(thread_id)
-    assert thread.active_task_ids == (*siblings, audit)
-    assert thread.interrupted_task_ids == siblings
 
 
 # 设计用例 9：前任线程 40 条已标记链接加 1 个活动根，/status 列出该根而不报读取预算缺口。
@@ -426,13 +403,13 @@ def test_blocked_link_is_never_marked_and_still_reports_running(tmp_path, monkey
 def test_membership_readers_still_see_marked_links_and_parking_keeps_recency(tmp_path):
     store, thread_id = _store(tmp_path)
     siblings = _park(store, thread_id, 40)
-    audit = "gwreq-fc-audit"
-    store.tasks.bind({"thread_id": thread_id, "task_id": audit, "goal": "周报核对", "status": "active",
-                      "work_kind": "audit", "work_name": "weekly"})
-    assert store.tasks.update_status({"task_id": audit, "status": "interrupted", "expected_status": "active"})
-    assert store.threads.require(thread_id).interrupted_task_ids == (*siblings, audit)
-    assert resolve_exact_active_audit(store, thread_id, "weekly").task_id == audit
-    assert _select_named_audit(store, thread_id, "weekly") == (audit, "")
+    goal = "gwreq-fc-goal"
+    store.tasks.bind({"thread_id": thread_id, "task_id": goal, "goal": "周报核对", "status": "active",
+                      "work_kind": "goal", "work_name": "weekly"})
+    assert store.tasks.update_status({"task_id": goal, "status": "interrupted", "expected_status": "active"})
+    assert store.threads.require(thread_id).interrupted_task_ids == (*siblings, goal)
+    store.goals.create({"thread_id": thread_id, "task_id": goal, "objective": "周报核对", "name": "weekly"})
+    assert _resolve_named_work_kind(store, thread_id, "weekly") == ("goal", "")
 
     bg_store = ConversationStore(tmp_path / "bg" / "conversations")
     home = SimpleNamespace(owner_id="local/alice", owner_kind="member", owner_provider="local",

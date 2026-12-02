@@ -3,9 +3,7 @@ from agent.command_catalog import system_slash_command_name
 from agent.conversation.control_commands import (
     ConversationControlResult,
     ConversationTaskStatus,
-    conversation_task_attributes,
     parse_conversation_control,
-    parse_conversation_task_command,
     render_conversation_task_status,
 )
 
@@ -91,7 +89,6 @@ def test_reserved_plugin_namespace_never_becomes_chat_or_stop(raw: str) -> None:
     command = parse_conversation_control(raw, reject_unknown_slash=True)
     assert command is not None
     assert command.kind == "plugins" and command.valid and command.value == raw
-    assert parse_conversation_task_command(raw) is None
 
 
 @pytest.mark.parametrize("raw", [
@@ -123,49 +120,12 @@ def test_core_command_body_boundaries_stay_unchanged(
     assert (command.kind, command.value, command.valid) == (kind, value, valid)
 
 
-def test_audit_prepare_strips_protocol_without_activating_guarantee() -> None:
-    command = parse_conversation_task_command("/audit 安全巡检 prepare 逐条检查这些来源")
-
-    assert command is not None and command.valid
-    assert command.prompt == "逐条检查这些来源"
-    assert conversation_task_attributes(command.to_request_payload()) == {
-        "conversation_audit_prepare": True,
-        "conversation_work_kind": "audit",
-        "conversation_work_name": "安全巡检",
-        "conversation_cancellation_scope": "foreground",
-    }
-    assert parse_conversation_task_command("/audit") is None
-    invalid = parse_conversation_control("/audit")
-    assert invalid is not None and invalid.valid is False
-
-
-def test_named_audit_and_goal_commands_have_exact_structured_selectors() -> None:
-    audit = parse_conversation_control(
-        "/audit 30d 安全巡检 逐条检查这五路来源"
-    )
-    audit_clear = parse_conversation_control("/audit 安全巡检 clear")
-    audit_status = parse_conversation_control("/audit 安全巡检 status")
-    audit_resume = parse_conversation_control("/audit 安全巡检 resume")
-    audit_help = parse_conversation_control("/audit help")
+def test_named_goal_commands_have_exact_structured_selectors() -> None:
     goal = parse_conversation_control(
         "/goal 7d 周报整理 整理并核对本周资料"
     )
     goal_clear = parse_conversation_control("/goal 周报整理 clear")
 
-    assert audit is not None and audit.valid and audit.value == "逐条检查这五路来源"
-    assert audit.kind == "audit" and audit.operation == "start"
-    assert audit.name == "安全巡检"
-    assert audit.duration_seconds == 30 * 86400
-    assert parse_conversation_task_command(
-        "/audit 30d 安全巡检 逐条检查这五路来源"
-    ) is None
-    assert audit_clear is not None and audit_clear.kind == "audit"
-    assert audit_clear.operation == "clear" and audit_clear.name == "安全巡检"
-    assert audit_status is not None and audit_status.operation == "status"
-    assert audit_status.name == "安全巡检"
-    assert audit_resume is not None and audit_resume.operation == "resume"
-    assert audit_resume.name == "安全巡检"
-    assert audit_help is not None and audit_help.operation == "help"
     assert goal is not None and goal.operation == "create"
     assert goal.name == "周报整理" and goal.duration_seconds == 7 * 86400
     assert goal.value == "整理并核对本周资料"

@@ -35,7 +35,6 @@ from agent_py_agent.agent.agent_core.orchestration.background.log_retention impo
     record_dispatch_log_exit,
     retire_dispatch_logs_slice,
 )
-from agent_py_agent.agent.agent_core.tool_loop import completion
 from agent_py_agent.agent.backends.tool_ir import UserTurn
 from agent_py_agent.agent.common.json_io import write_private_json_file_atomic_unlocked as write
 from agent_py_agent.agent.conversation import (
@@ -53,7 +52,6 @@ from agent_py_agent.agent.conversation import (
     compact_progress_pulse as module,
 )
 from agent_py_agent.agent.conversation.run_claim import detached_task_claim_scope_id
-from agent_py_agent.agent.ingestion.source_worker import audit_parent_reconcile_state
 from agent_py_agent.agent.local_storage import (
     LocalStore,
     maintenance,
@@ -581,9 +579,6 @@ _READERS = (
     "background_status",
     "background_link",
     "claim_scope",
-    "audit_prepare",
-    "audit_facts",
-    "audit_parent",
 )
 
 
@@ -595,9 +590,9 @@ def _case_exact_task(tmp_path, monkeypatch):
     target = store.tasks.bind(
         {
             "thread_id": thread.thread_id,
-            "task_id": "audit-target",
-            "work_kind": "audit",
-            "work_name": "exact-audit",
+            "task_id": "goal-target",
+            "work_kind": "goal",
+            "work_name": "exact-goal",
             "status": "active",
             "duration_seconds": 86400,
             "cancellation_scope": "detached",
@@ -632,35 +627,10 @@ def _call(reader, store, thread_id, task_id):
         return runtime._background_conversation_task_link(agent, thread_id, task_id)
     if reader == "claim_scope":
         return runtime._background_claim_scope_id(store, thread_id, task_id)
-    if reader == "audit_prepare":
-        return completion._matching_audit_prepare_link(store, thread_id, task_id, "exact-audit")
-    if reader == "audit_facts":
-        params = SimpleNamespace(
-            task_id=task_id,
-            task_attributes={
-                "conversation_thread_id": thread_id,
-                "conversation_task_id": task_id,
-                completion.CONVERSATION_WORK_KIND_ATTR: "audit",
-            },
-        )
-        return completion._active_named_audit_facts(agent, params)
-    return audit_parent_reconcile_state(agent, task_id)
+    raise AssertionError(f"unknown reader: {reader}")
 
 
-def _unavailable(reader, *, missing=False):
-    if reader == "audit_parent":
-        return False, "inactive" if missing else "unavailable"
-    if reader == "audit_facts":
-        return (
-            {}
-            if missing
-            else {
-                "task_id": "audit-target",
-                "work_kind": "audit",
-                "state_available": False,
-                "continues_without_more_user_input": True,
-            }
-        )
+def _unavailable(reader):
     return "" if reader in {"background_status", "claim_scope"} else None
 
 
@@ -674,10 +644,6 @@ def test_exact_task_readers_ignore_unrelated_history_and_only_load_target(
         assert result == "active"
     elif reader == "claim_scope":
         assert result == detached_task_claim_scope_id(thread.thread_id, target.task_id)
-    elif reader == "audit_facts":
-        assert result["state_available"] is True and result["task_id"] == target.task_id
-    elif reader == "audit_parent":
-        assert result == (True, "active")
     else:
         assert result == target
     assert calls and set(calls) == {target.task_id} and len(calls) <= 2
@@ -694,64 +660,38 @@ def test_exact_task_readers_keep_missing_and_corrupt_boundaries(
         path.unlink()
     else:
         path.write_text("{broken target", encoding="utf-8")
-    assert _call(reader, store, thread.thread_id, target.task_id) == _unavailable(
-        reader, missing=fault == "missing"
-    )
+    assert _call(reader, store, thread.thread_id, target.task_id) == _unavailable(reader)
 
 
-@pytest.mark.parametrize("reader", _READERS[:-1])
+@pytest.mark.parametrize("reader", _READERS)
 def test_exact_task_readers_reject_foreign_thread(tmp_path, monkeypatch, reader):
     store, _thread, target, _calls = _case_exact_task(tmp_path, monkeypatch)
     other = store.threads.create(canonical_user_id="other")
-    assert _call(reader, store, other.thread_id, target.task_id) == _unavailable(
-        reader, missing=True
-    )
+    assert _call(reader, store, other.thread_id, target.task_id) == _unavailable(reader)
 
 
-_ACTIVE_READERS = ("named_kind", "named_select", "exact_audit", "audit_conflict")
+def test_active_named_reader_excludes_terminal_history(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import named_work
 
-
-def _active_call(reader, store, thread_id, target):
-    from agent_py_agent.agent.conversation import audit_lifecycle, named_work
-
-    if reader == "named_kind":
-        return named_work._resolve_named_work_kind(store, thread_id, target.work_name)
-    if reader == "named_select":
-        return named_work._select_named_audit(store, thread_id, target.work_name)
-    if reader == "exact_audit":
-        return audit_lifecycle.resolve_exact_active_audit(store, thread_id, target.work_name)
-    return store.audits._active_named_work_conflict(target, target.task_id)
-
-
-@pytest.mark.parametrize("reader", _ACTIVE_READERS)
-def test_active_named_readers_exclude_terminal_history(tmp_path, monkeypatch, reader):
     store, thread, target, calls = _case_exact_task(tmp_path, monkeypatch)
-    result = _active_call(reader, store, thread.thread_id, target)
-    expected = {
-        "named_kind": ("audit", ""),
-        "named_select": (target.task_id, ""),
-        "exact_audit": target,
-        "audit_conflict": False,
-    }
-    assert result == expected[reader]
+    store.goals.create({
+        "thread_id": thread.thread_id,
+        "task_id": target.task_id,
+        "objective": "原有目标",
+        "name": target.work_name,
+    })
+    assert named_work._resolve_named_work_kind(store, thread.thread_id, target.work_name) == ("goal", "")
     assert calls == [target.task_id]
 
 
-@pytest.mark.parametrize("reader", _ACTIVE_READERS)
-def test_active_named_readers_reject_corrupt_active_link(tmp_path, monkeypatch, reader):
-    from agent_py_agent.agent.conversation.audit_lifecycle import AuditLifecycleError
-    from agent_py_agent.agent.runtime_errors import DataCorruptionError
+def test_active_named_reader_rejects_corrupt_active_link(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import named_work
 
     store, thread, target, _calls = _case_exact_task(tmp_path, monkeypatch)
     store.storage.task_path(target.task_id).write_text("{broken", encoding="utf-8")
-    if reader in {"named_kind", "named_select"}:
-        assert _active_call(reader, store, thread.thread_id, target) == (
-            "",
-            "CONVERSATION_TASK_STATE_UNAVAILABLE",
-        )
-    else:
-        with pytest.raises(AuditLifecycleError if reader == "exact_audit" else DataCorruptionError):
-            _active_call(reader, store, thread.thread_id, target)
+    assert named_work._resolve_named_work_kind(store, thread.thread_id, target.work_name) == (
+        "", "CONVERSATION_TASK_STATE_UNAVAILABLE",
+    )
 
 
 # === Source: agent_py_agent/tests/test_r8_fts_cold_discovery.py ===

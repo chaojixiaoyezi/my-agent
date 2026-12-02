@@ -18,15 +18,6 @@ from agent_py_agent.agent.agent_core.tool_ir_history import (
     summarized_runtime_fact_indexes,
 )
 from agent_py_agent.agent.common import agent_time
-from agent_py_agent.agent.common.audit_activation import (
-    AUDIT_ATTR,
-    AUDIT_SOURCE_ID_ATTR,
-    AUDIT_SOURCE_OWNER_HOME_ATTR,
-    AUDIT_SOURCE_WATCH_ID_ATTR,
-    AUDIT_SOURCE_WORKER_ATTR,
-    AUDIT_SOURCE_WORKER_KEY_ATTR,
-    audit_source_worker_key,
-)
 from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.prompting_parts.builder import (
@@ -274,17 +265,6 @@ def test_loop_support_and_tool_loop_freeze_clock_snapshot_across_rounds(tmp_path
     ws_snapshot = loop_support._workspace_context_snapshot(agent, normal_params)
     clk_snapshot = loop_support._clock_context_snapshot(agent, normal_params)
     assert clk_snapshot == "- current_local_time: 2026-11-15T10:00:01-08:00 (Sunday)"
-
-    audit_attrs = {
-        AUDIT_ATTR: True,
-        CONVERSATION_REQUEST_ID_ATTR: "audit-1",
-        AUDIT_SOURCE_WORKER_ATTR: True,
-        AUDIT_SOURCE_ID_ATTR: "src-1",
-        AUDIT_SOURCE_WATCH_ID_ATTR: "watch-1",
-        AUDIT_SOURCE_WORKER_KEY_ATTR: audit_source_worker_key("audit-1", "watch-1"),
-        AUDIT_SOURCE_OWNER_HOME_ATTR: str(tmp_path),
-    }
-    assert loop_support._clock_context_snapshot(agent, SimpleNamespace(task_attributes=audit_attrs)) == ""
 
     execute_params = ToolLoopExecuteParams(
         user_prompt="check frozen clock",

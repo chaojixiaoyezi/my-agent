@@ -469,7 +469,6 @@ def test_w16_plain_final_queues_background_interim_and_can_settle(tmp_path, monk
     from agent_py_agent.agent.backends import ModelResponse
 
     agent, params, _authority, _registry, _record = _w16_wake_fixture(tmp_path, monkeypatch)
-    assert not completion.queue_interim_reply_for_active_named_work(agent, params, tool_rounds=2)
     assert pending_natural_user_reply(params) is None
     assert completion.queue_interim_reply_for_tool_round_limit(agent, params, tool_rounds=2)
     phase = pending_natural_user_reply(params)
@@ -486,13 +485,9 @@ def test_w16_plain_final_queues_background_interim_and_can_settle(tmp_path, monk
 # LLM: 记录属于其它任务、线程或存储不能决定当前回合；未知/终态、关闭通知、子代理和无绑定也不制造自动续跑承诺。
 # 函数用途: 锁住后台依赖投影的归属和普通前台回合的原收口。
 @pytest.mark.parametrize("case", ["unarmed", "exited", "unknown", "other_task", "other_thread", "other_store",
-    "disabled", "child", "foreground_task", "event_reply", "prepare_reply"])
+    "disabled", "child", "foreground_task"])
 def test_w16_unrelated_or_unarmed_process_does_not_yield_foreground(tmp_path, monkeypatch, case):
     from agent_py_agent.agent.agent_core.tool_loop import completion
-    from agent_py_agent.agent.conversation.authority import (
-        CONVERSATION_AUDIT_PREPARE_ATTR,
-        CONVERSATION_BACKGROUND_EVENT_REASON_ATTR,
-    )
 
     changes = {"other_task": {"task_id": "task-other"}, "other_thread": {"thread_id": "thread-other"},
                "other_store": {"store_root": str(tmp_path / "foreign-conversations")}}.get(case)
@@ -504,11 +499,7 @@ def test_w16_unrelated_or_unarmed_process_does_not_yield_foreground(tmp_path, mo
         params.context_scope = "task_local"
     elif case == "foreground_task":
         params.task_id = "unrelated-foreground"
-    elif case == "event_reply":
-        params.task_attributes[CONVERSATION_BACKGROUND_EVENT_REASON_ATTR] = "managed_process_exited"
-    elif case == "prepare_reply":
-        params.task_attributes[CONVERSATION_AUDIT_PREPARE_ATTR] = True
-    assert not completion.queue_interim_reply_for_active_named_work(agent, params, tool_rounds=1)
+    assert completion._active_wake_backed_process_count(agent, params) == 0
     assert params.live_archive_state == {}
 
 

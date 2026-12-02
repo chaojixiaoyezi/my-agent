@@ -629,68 +629,6 @@ def test_tool_loop_archive_does_not_replace_owner_execution_cwd(tmp_path):
     assert str(service_cwd.resolve()) not in projected
 
 
-def test_audit_source_worker_uses_facts_only_workspace_snapshot(tmp_path):
-    from agent_py_agent.agent.common.audit_activation import (
-        AUDIT_ATTR,
-        AUDIT_SOURCE_ID_ATTR,
-        AUDIT_SOURCE_OWNER_HOME_ATTR,
-        AUDIT_SOURCE_WATCH_ID_ATTR,
-        AUDIT_SOURCE_WORKER_ATTR,
-        AUDIT_SOURCE_WORKER_KEY_ATTR,
-        audit_source_worker_key,
-    )
-    from agent_py_agent.agent.conversation.authority import (
-        CONVERSATION_REQUEST_ID_ATTR,
-    )
-
-    agent = SimpleAgent(
-        _text_agent_config(enable_tools=False, memory_path="memory.jsonl"),
-        tmp_path,
-    )
-    backend = MagicMock()
-    backend.name = "facts-only-backend"
-    backend.generate.return_value = ModelResponse(
-        text="当前来源研判完成",
-        backend=backend.name,
-    )
-    agent.backend = backend
-    agent.prompts.snapshot_workspace_context = MagicMock(
-        return_value="- current_local_date: 2026-08-01"
-    )
-    agent.prompts.snapshot_clock_context = MagicMock(
-        wraps=agent.prompts.snapshot_clock_context
-    )
-    agent.prompts.prepare_render_input = MagicMock(
-        wraps=agent.prompts.prepare_render_input
-    )
-    audit_id = "audit-facts-only"
-    watch_id = "ws-auth"
-    attrs = {
-        AUDIT_ATTR: True,
-        CONVERSATION_REQUEST_ID_ATTR: audit_id,
-        AUDIT_SOURCE_WORKER_ATTR: True,
-        AUDIT_SOURCE_ID_ATTR: "auth",
-        AUDIT_SOURCE_WATCH_ID_ATTR: watch_id,
-        AUDIT_SOURCE_WORKER_KEY_ATTR: audit_source_worker_key(
-            audit_id,
-            watch_id,
-        ),
-        AUDIT_SOURCE_OWNER_HOME_ATTR: str(tmp_path),
-    }
-
-    result = agent.run(
-        "研判当前来源",
-        save=False,
-        task_attributes=attrs,
-    )
-
-    assert result.response
-    agent.prompts.snapshot_workspace_context.assert_called_once_with(facts_only=True)
-    agent.prompts.snapshot_clock_context.assert_called_once_with(facts_only=True)
-    captured_request = agent.prompts.prepare_render_input.call_args.args[0]
-    assert captured_request.clock_context_override == ""
-
-
 @pytest.mark.xfail(reason="EXEC-31b: text 驱动 fake 待 native 适配")
 def test_tool_round_streams_tool_progress_chunks():
     """工具执行期间应向 chat/gateway chunk 流写入轻量进度，避免前台看起来卡死。"""

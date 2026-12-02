@@ -18,7 +18,6 @@ from .background_context import (
     background_task_scope_id,
     detached_task_rows,
     history_scope_selector_factory,
-    is_narrow_audit_event,
     load_context_bundle,
     task_scope_decision,
     tool_policy_request,
@@ -174,7 +173,7 @@ def project_background_history_seed(agent, prepared: BackgroundHistoryProjection
             compact_generation=max(0, int(prepared.thread.get("compact_generation", 0) or 0)),
             source=freeze_history_source(
                 rows, project_row=project_history_row,
-                select=partial(history_row_selected, current_request_id="", work_scope=None),
+                select=partial(history_row_selected, current_request_id=""),
                 # 后台原 messages 规则保留空正文行，文本解析与原具体种子逐项一致。
                 keep_empty_text=True,
             ),
@@ -235,20 +234,6 @@ def background_conversation_history_seed(
     thread_id = str(getattr(thread, "thread_id", "") or "").strip()
     if not thread_id:
         return BackgroundHistorySeedResult("unreadable", detail="thread identity unavailable")
-    # 窄范围审计事件（finding/capacity）是"一条结构化事件"，不是会话续接：
-    # 它们必须只看到事件事实与审计目标，不能把 owner 的旧聊天历史带进模型输入。
-    if is_narrow_audit_event(getattr(request, "reason", "")):
-        try:
-            from .compact_summary_view import resolve_compact_summary_view
-
-            scope = background_compact_scope(request)
-            application = AppliedCompactContext(thread.thread_id, scope, resolve_compact_summary_view(agent, thread, scope))
-        except Exception as exc:
-            return BackgroundHistorySeedResult(
-                "unreadable", load_errors=(runtime_error_report(exc, context="background_history.compact_scope"),),
-                detail=f"narrow compact scope failed: {type(exc).__name__}",
-            )
-        return _narrow_background_history(agent, thread, application)
     load_errors: list[dict[str, Any]] = []
     scope_state = BackgroundContextLoad(
         agent,

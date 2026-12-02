@@ -102,7 +102,7 @@ def _measure_load(case, monkeypatch):
         return real_prefix(handle, through)
 
     def selector_factory(_positions):
-        inner = partial(history_projection.history_row_selected, current_request_id='current', work_scope={})
+        inner = partial(history_projection.history_row_selected, current_request_id='current')
 
         def predicate(row):
             counts['selector'] += 1

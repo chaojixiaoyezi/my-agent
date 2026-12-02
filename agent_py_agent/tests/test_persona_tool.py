@@ -21,7 +21,6 @@ def _reset_persona_rate_limit():
     _reset_persona_update_rate_limit()
     yield
     _reset_persona_update_rate_limit()
-from agent_py_agent.agent.conversation.authority import CONVERSATION_AUDIT_PREPARE_ATTR
 from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
 
 
@@ -42,18 +41,6 @@ def test_update_persona_writes_user_file(tmp_path):
     result = UpdatePersonaTool(agent).execute({"target": "user", "content": "称呼:小王"})
     assert result.ok
     assert "称呼:小王" in user.read_text(encoding="utf-8")
-
-
-def test_update_persona_is_not_exposed_in_named_audit_prepare(tmp_path):
-    agent, _soul, _user, _agents = _agent_with_paths(tmp_path)
-    agent._current_run_params = SimpleNamespace(
-        task_attributes={CONVERSATION_AUDIT_PREPARE_ATTR: True}
-    )
-
-    availability = UpdatePersonaTool(agent).availability()
-
-    assert availability.available is False
-    assert "task-scoped" in availability.reason
 
 
 def test_update_persona_soul_uses_exact_approval_binding(tmp_path):

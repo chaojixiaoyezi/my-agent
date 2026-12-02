@@ -7,11 +7,11 @@ from agent_py_agent.agent.tooling.feishu_cloud_tool import FeishuCloudTool
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests import test_feishu_cloud_collaborator_authorization as collaborators
 from agent_py_agent.tests import test_feishu_cloud_tool as cloud
+from agent_py_agent.tests._credential_test_helpers import _active
 from agent_py_agent.tests._tool_runtime_harness import (
     _authority_attempt_id,
     execute_registry_test_call,
 )
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active
 
 cloud_server = cloud.cloud_server
 server = collaborators.server

@@ -13,10 +13,6 @@ import time
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..conversation.authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-    current_conversation_task_attributes,
-)
 from ..memory_store.security import scan_memory_content
 from ..tooling.models import (
     ApprovalPolicy,
@@ -24,7 +20,6 @@ from ..tooling.models import (
     EffectResolverPolicy,
     IdempotencyPolicy,
     ResourceScopePolicy,
-    ToolAvailability,
     ToolHandlerOutcome,
     ToolModelHints,
     ToolModelSpec,
@@ -221,14 +216,6 @@ class UpdatePersonaTool(BaseTool):
     # 函数用途: 绑定人格工具所属的当前Agent。
     def __init__(self, agent: SimpleAgent):
         self.agent = agent
-
-    def availability(self) -> ToolAvailability:
-        attributes = current_conversation_task_attributes(self.agent)
-        if attributes.get(CONVERSATION_AUDIT_PREPARE_ATTR) is True:
-            return ToolAvailability.unavailable(
-                "named Audit preparation is task-scoped and cannot mutate owner persona"
-            )
-        return ToolAvailability.ready()
 
     # LLM: AGENTS仍本人控制；显式不可学习的外部/自动来源不能把画像工具当真人人格确认，读入口及原合法用户写不变。
     # 函数用途: 查看或处理本人设定，先拒绝不可信事件及其后代对人格的修改。

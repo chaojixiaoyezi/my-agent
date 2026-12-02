@@ -9,7 +9,6 @@ from ...agent.agent_core.runtime.loop_models import RunParams
 from ...agent.concurrency.interrupt import register_interruptible
 from ...agent.conversation.control_commands import (
     conversation_request_interrupt_name,
-    conversation_task_attributes,
 )
 from ...agent.conversation.learning_source import LEARNING_SOURCE_KEY, user_dialogue_projection
 from ...agent.gateway_parts.response_renderer import (
@@ -26,10 +25,7 @@ from .tui_worker_paths import _model_length_error, _nonnegative_int
 def _worker_local_path(ctx: Any) -> tuple[str, bool, TuiTurnSummary]:
     from ...agent.conversation.input_media import input_media_root, validate_input_media
 
-    attrs = conversation_task_attributes(ctx.job.system_task)
-    if not ctx.job.system_task:
-        # direct TUI 是用户对话入口：当前回合来源固定为用户对话，只标本轮不追认历史；系统任务回合不标。
-        attrs = {**attrs, LEARNING_SOURCE_KEY: user_dialogue_projection()}
+    attrs = {LEARNING_SOURCE_KEY: user_dialogue_projection()}
     if ctx.job.input_media:
         refs = validate_input_media(ctx.job.input_media, root=input_media_root(ctx.cfg.agent),
                                     max_bytes=ctx.cfg.agent.config.input_media_max_bytes,
@@ -42,7 +38,7 @@ def _worker_local_path(ctx: Any) -> tuple[str, bool, TuiTurnSummary]:
         control.check_admission()
         result = ctx.cfg.agent.run(
             ctx.job.user,
-            params=RunParams(host_foreground_interactive=not bool(ctx.job.system_task), conversation_task_binding_callback=control),
+            params=RunParams(host_foreground_interactive=True, conversation_task_binding_callback=control),
             inject=ctx.turn_inject,
             prompt_files=ctx.job.prompt_files,
             save=ctx.job.save,

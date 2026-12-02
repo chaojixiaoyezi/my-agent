@@ -22,7 +22,7 @@ from agent_py_agent.agent.user_space.task_credentials import (
     credential_path,
     request_credential_card,
 )
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 
 
 # LLM: 本夹具使用实际owner/TaskLink/claim/HostActor，只替换卡运输和完整官方群成员响应；可供发现工具线复用。

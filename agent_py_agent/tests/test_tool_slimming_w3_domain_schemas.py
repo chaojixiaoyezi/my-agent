@@ -11,7 +11,6 @@ import pytest
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.assets.workflow_store import WorkflowDefinition, WorkflowStore
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.ingestion.watch_tool_spec import build_watch_stream_model_spec
 from agent_py_agent.agent.scheduler.delivery_policy import DELIVERY_SCHEMA
 from agent_py_agent.agent.scheduler.rules import RULES_SCHEMA
 from agent_py_agent.agent.scheduler.tool import build_schedule_tool_model_spec
@@ -43,7 +42,6 @@ _W3_TOOLS = (
     "tool_program",
     "feishu_cloud",
     "feishu_auth",
-    "watch_stream",
     "channel_messages",
     "scripts",
     "datasources",
@@ -125,13 +123,6 @@ def test_domain_nested_schemas_and_examples(tmp_path: Path) -> None:
                 ex for ex in spec.hints.examples if validate_tool_input(json.loads(ex), spec.input_schema).ok
             ]
             assert len(valid_examples) == len(spec.hints.examples), f"{name} has invalid example(s)"
-
-    # 验证各 watch_stream 运行表面嵌套 Schema 与示例均完整有效。
-    for surface in ("ordinary", "audit_binding", "audit_source", "audit_coordinator", "audit_prepare"):
-        watch_spec = build_watch_stream_model_spec(surface=surface)
-        assert _schema_gaps(watch_spec.input_schema) == []
-        for ex in watch_spec.hints.examples:
-            assert validate_tool_input(json.loads(ex), watch_spec.input_schema).ok
 
     # 验证关键嵌套结构未被删减，且只读共享模块常量未被原位污染。
     assert json.dumps(RULES_SCHEMA, sort_keys=True, ensure_ascii=False) == raw_rules_snapshot

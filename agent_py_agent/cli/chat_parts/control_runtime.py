@@ -424,7 +424,7 @@ def _conversation_task_status_from_body(value: object) -> ConversationTaskStatus
                 continue
             kind = str(row.get("kind") or "").strip().lower()
             name = str(row.get("name") or "").strip()
-            if kind not in {"audit", "goal"} or not name:
+            if kind != "goal" or not name:
                 continue
             durable_work.append(
                 NamedConversationWorkStatus(
@@ -603,7 +603,7 @@ def _execute_local_control(
             request_id=request_id,
             status=status,
         )
-    if command.kind in {"goal", "audit"}:
+    if command.kind == "goal":
         return ConversationControlResult(
             command.kind,
             False,
@@ -920,17 +920,6 @@ def _command_text(command: ConversationControlCommand) -> str:
         if command.name:
             return f"/goal {command.name} {operation}"
         return f"/goal {operation}"
-    if command.kind == "audit":
-        if command.operation == "start":
-            if command.duration_seconds is None or not command.name or not command.value:
-                return "/audit"
-            return (
-                f"/audit {_duration_token(command.duration_seconds)} "
-                f"{command.name} {command.value}"
-            )
-        if command.operation == "help":
-            return "/audit help"
-        return f"/audit {command.name} {command.operation}".rstrip()
     if command.kind == "verbose":
         return f"/verbose {command.value}".rstrip()
     if command.kind == "recover":

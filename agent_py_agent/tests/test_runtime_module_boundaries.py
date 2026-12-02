@@ -17,7 +17,6 @@ import pytest
     "from agent_py_agent.agent.conversation.store_threads import ThreadStore; import sys; assert callable(ThreadStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.conversation.store_messages import MessageStore; import sys; assert callable(MessageStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.conversation.store_tasks import TaskStore; import sys; assert callable(TaskStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
-    "from agent_py_agent.agent.conversation.store_audits import AuditStore; import sys; assert callable(AuditStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.conversation.store_goals import GoalStore; import sys; assert callable(GoalStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.conversation.store_observations import ObservationStore; import sys; assert callable(ObservationStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.conversation.store_wakes import WakeStore; import sys; assert callable(WakeStore); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",

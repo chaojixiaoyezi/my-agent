@@ -83,7 +83,6 @@ from ..conversation.control_commands import (
     ConversationControlCommand,
     ConversationControlResult,
     parse_conversation_control,
-    parse_conversation_task_command,
 )
 from ..conversation.goal_control import execute_agent_goal_control
 from ..conversation.message_stream import NoticeDisplayCapabilities
@@ -1322,75 +1321,30 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
     if server is None:
         handler._send_json(500, {"error": "server not initialized"})
         return
-    task_command = parse_conversation_task_command(goal)
-    if turn_input and task_command is not None:
-        _send_invalid_ask_arguments(handler, "活动输入只接受普通正文。请通过原任务入口发送任务命令。")
-        return
-    if read_only and task_command is not None:
-        _deny_delegated_http_control(handler)
-        return
-    if task_command is not None and not task_command.valid:
-        handler._send_json(
-            200,
-            {
-                "kind": task_command.kind,
-                "ok": False,
-                "message": task_command.usage,
-                "request_id": "",
-                "status": "control",
-                "disposition": "system_command",
-            },
-        )
-        return
-    if task_command is None:
-        command = parse_conversation_control(goal, reject_unknown_slash=True)
-        if command is not None:
-            if turn_input:
-                _send_invalid_ask_arguments(handler, "活动输入只接受普通正文。请通过 /control 发送控制命令。")
-                return
-            if read_only and not _delegated_control_allowed(command):
-                _deny_delegated_http_control(handler)
-                return
-            if not command.valid:
-                if server.agent is None:
-                    handler._send_json(500, {"error": "server control service not initialized"})
-                    return
-                payload = ConversationControlResult(
-                    command.kind,
-                    False,
-                    command.usage,
-                ).to_dict()
-                payload.update({"status": "control", "disposition": "system_command"})
-                handler._send_json(200, payload)
-                return
-            # goal优先于prompt；body.command不得覆盖/ask词法结果，原正文对象与handler路径均保持。
-            _dispatch_parsed_conversation_control(handler, server, {**body, 'command': goal},
-                                                  command, goal, user_id, channel, read_only=read_only)
+    command = parse_conversation_control(goal, reject_unknown_slash=True)
+    if command is not None:
+        if turn_input:
+            _send_invalid_ask_arguments(handler, "活动输入只接受普通正文。请通过 /control 发送控制命令。")
             return
-        request_id, client_input_digest = _http_idempotent_request_identity(
-            body,
-            goal=goal,
-            user_id=user_id,
-            channel=channel,
-        )
-        if request_id:
-            _handle_idempotent_ordinary_ask(
-                handler,
-                server,
-                body=body,
-                goal=goal,
-                user_id=user_id,
-                channel=channel,
-                request_id=request_id,
-                client_input_digest=client_input_digest,
-                allow_active_turn=(delivery_intent != "queue" and not read_only
-                                   and (turn_input or "workspace" not in body)),
-            )
+        if read_only and not _delegated_control_allowed(command):
+            _deny_delegated_http_control(handler)
             return
-    else:
-        body = dict(body)
-        body["system_task"] = task_command.to_request_payload()
-        goal = task_command.prompt
+        if not command.valid:
+            if server.agent is None:
+                handler._send_json(500, {"error": "server control service not initialized"})
+                return
+            payload = ConversationControlResult(
+                command.kind,
+                False,
+                command.usage,
+            ).to_dict()
+            payload.update({"status": "control", "disposition": "system_command"})
+            handler._send_json(200, payload)
+            return
+        # goal优先于prompt；body.command不得覆盖/ask词法结果，原正文对象与handler路径均保持。
+        _dispatch_parsed_conversation_control(handler, server, {**body, 'command': goal},
+                                              command, goal, user_id, channel, read_only=read_only)
+        return
     request_id, client_input_digest = _http_idempotent_request_identity(
         body,
         goal=goal,
@@ -1407,7 +1361,8 @@ def handle_ask(handler, server, request_id_factory: Callable[[], str], *, turn_i
             channel=channel,
             request_id=request_id,
             client_input_digest=client_input_digest,
-            allow_active_turn=False,
+            allow_active_turn=(delivery_intent != "queue" and not read_only
+                               and (turn_input or "workspace" not in body)),
         )
         return
     request_id = request_id_factory()
@@ -3178,9 +3133,6 @@ def _build_ask_request(context: _AskRequestContext) -> dict:
         payload["lane_queue_ms"] = queued_ms
     if "verbose_level" in context.body:
         payload["verbose_level"] = context.body["verbose_level"]
-    system_task = context.body.get("system_task")
-    if isinstance(system_task, dict):
-        payload["system_task"] = dict(system_task)
     if "workspace" in context.body:
         raw_workspace = context.body.get("workspace")
         payload["workspace"] = (
@@ -3240,7 +3192,8 @@ def _http_idempotent_request_identity(
         **identity,
         "goal": str(goal or ""),
         "metadata": canonical_metadata,
-        "system_task": body.get("system_task") if isinstance(body.get("system_task"), dict) else {},
+        # 保留普通请求的原摘要字节，旧版已受理的同 ID 请求可安全重放。
+        "system_task": {},
         "workspace": body.get("workspace") if isinstance(body.get("workspace"), dict) else {},
         "execution_options": GatewayAskExecutionOptions.from_payload(body).to_payload(include_chunk_replay=False),
     }

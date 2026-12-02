@@ -18,7 +18,7 @@ _LOGGER = logging.getLogger(__name__)
 
 from .. import runtime_errors
 from ..capability import pack_verification_hooks, skill_learning_host_feedback
-from ..common import audit_activation, hot_json, log_redaction
+from ..common import hot_json, log_redaction
 from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..conversation import (
@@ -126,17 +126,6 @@ def guarded_tool_call_result(runtime_request: ToolCallRuntimeRequest):
                 handler_executed=False, failure_stage=ToolFailureStage.RUNTIME_GATE.value,
                 next_action=str(denial.evidence["next_action"]),
             )
-    worker_scope = _audit_source_worker_tool_scope_result(
-        runtime_request.agent,
-        payload,
-    )
-    if worker_scope is not None:
-        apply_tool_execution_facts(
-            worker_scope,
-            failure_stage=ToolFailureStage.RUNTIME_GATE,
-            handler_executed=False,
-        )
-        return worker_scope
     if _one_shot_tool_call_is_duplicate(payload, request.params.one_shot_tool_calls):
         result = apply_tool_execution_facts(
             _duplicate_one_shot_result(payload),
@@ -159,27 +148,6 @@ def guarded_tool_call_result(runtime_request: ToolCallRuntimeRequest):
         )
         return stale_result
     return maybe_block_tool_agent_budget(ToolAgentBudgetStageRequest(runtime_request.agent, request, payload))
-
-
-def _audit_source_worker_tool_scope_result(
-    agent: object,
-    payload: object,
-) -> ToolHandlerOutcome | None:
-    """Recheck a source worker's least-privilege scope at the final tool seam."""
-    if not isinstance(payload, dict):
-        return None
-
-    attrs = audit_activation.current_audit_attributes(agent)
-    tool_name = str(payload.get("tool") or "").strip()
-    allowed_tools = audit_activation.audit_worker_tool_scope(attrs)
-    if not allowed_tools or tool_name in allowed_tools:
-        return None
-    return ToolHandlerOutcome(
-        tool_name,
-        False,
-        "Audit 来源工作者只能使用当前结构化阶段的最小工具集。",
-        error_code="TOOL_NOT_ALLOWED",
-    )
 
 
 def _business_scope_preflight(runtime_request):

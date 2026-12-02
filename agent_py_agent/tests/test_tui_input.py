@@ -609,10 +609,10 @@ def test_completion_menu_selects_first_without_editing_document() -> None:
     buffer.set_document(original, bypass_readonly=True)
     completions = [
         TuiCompletion(
-            "/audit",
+            "/goal",
             start_position=-1,
-            display="/audit",
-            display_meta="Show Audit command help",
+            display="/goal",
+            display_meta="Show goal status",
             kind="command",
         ),
         TuiCompletion(
@@ -631,7 +631,7 @@ def test_completion_menu_selects_first_without_editing_document() -> None:
     assert buffer.text == "/"
     assert buffer.complete_state.complete_index == 0
     assert content.get_line(0)[0][0] == "class:tui-completion-selected"
-    assert content.get_line(0)[0][1].startswith("  /audit")
+    assert content.get_line(0)[0][1].startswith("  /goal")
     assert "bg:" not in content.get_line(0)[0][0]
     assert content.get_line(1)[0][0] == "class:tui-completion"
 

@@ -1,5 +1,5 @@
 # LLM: 所有宿主 HTTP 出站目标都经此结构化闸；G6 仅依靠端口、本机探针事实，不能与私网授权合并。
-# 模块用途: 集中判定 DNS、私网及本机 Gateway 端口边界，任何放行调整都要同步覆盖 web_fetch/watch_stream。
+# 模块用途: 集中判定 DNS、私网及本机 Gateway 端口边界，任何放行调整都要同步覆盖 web_fetch。
 from __future__ import annotations
 
 import hashlib

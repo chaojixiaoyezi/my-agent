@@ -22,6 +22,23 @@ _RECOVERABLE_PREVIOUS_STATUSES = frozenset(
 )
 
 
+def is_retired_audit_run(task: object) -> bool:
+    """保留旧 /audit 子代理记录的读取，禁止将其按普通任务重新执行。"""
+    attrs = getattr(task, "attributes", None)
+    if not isinstance(attrs, dict):
+        return False
+    relation = attrs.get("audit_finding_relation")
+    return (
+        attrs.get("audit_guarantee") is True
+        or attrs.get("audit_source_worker") is True
+        or attrs.get("audit_source_binding_pending") is True
+        or (
+            isinstance(relation, dict)
+            and relation.get("schema_version") == "audit-finding-investigation.v1"
+        )
+    )
+
+
 def user_stopped_resume_eligibility(task: object) -> dict[str, object]:
     """Return a typed recovery decision; free-form task text never participates."""
 
@@ -29,6 +46,8 @@ def user_stopped_resume_eligibility(task: object) -> dict[str, object]:
     run_id = str(getattr(task, "id", "") or "").strip()
     previous_status = str(cancel.get("previous_status") or "").strip().upper()
     blockers: list[str] = []
+    if is_retired_audit_run(task):
+        blockers.append("retired_audit_run")
     if not task_status_in(getattr(task, "status", ""), {TaskStatus.CANCELLED.value}):
         blockers.append("status_not_cancelled")
     if str(getattr(task, "failure_type", "") or "").strip() != FailureType.CANCELLED.value:
@@ -83,6 +102,7 @@ def _has_open_capability_gap(task: object) -> bool:
 
 
 __all__ = [
+    "is_retired_audit_run",
     "user_stopped_resume_eligibility",
     "user_stopped_run_is_resumable",
 ]

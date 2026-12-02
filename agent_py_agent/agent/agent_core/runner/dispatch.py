@@ -1,5 +1,5 @@
 # LLM: 统一 runner 候选门禁和重试计数，并提供并发、启动速率、超时的解析辅助；部署重派上限消费传入的策略快照。
-#   候选判断只读取任务、心跳及必要的来源状态；本模块同时导出委托 worker 和派工记录的入口，实际启动可能有副作用。
+#   候选判断只读取任务、心跳及明确的任务归属；本模块同时导出委托 worker 和派工记录的入口，实际启动可能有副作用。
 # 模块用途: 决定哪些子代理 run 能启动或重跑、同时跑几个，并提供派工记录与 worker 启动入口。
 from __future__ import annotations
 
@@ -26,7 +26,7 @@ from ...subagents.models import (
     task_has_status,
     task_status_in,
 )
-from ...subagents.recovery_eligibility import user_stopped_run_is_resumable
+from ...subagents.recovery_eligibility import is_retired_audit_run, user_stopped_run_is_resumable
 from ...subagents.runner_session_liveness import has_fresh_runner_session
 from ...subagents.services.recovery.strategy import (
     SubagentRecoveryStrategyRequest,
@@ -305,7 +305,7 @@ def _is_dispatch_runner_candidate(
     effective_policy = candidate_policy(policy)
     if (recovery_count(task, "recovery_history_unknown_count") or 0) > 0:
         return False
-    if not _source_worker_dispatch_allowed(task):
+    if is_retired_audit_run(task):
         return False
     from ...subagents.direct_parent_lifecycle import parent_wait_blocks_dispatch
 
@@ -355,30 +355,6 @@ def _is_dispatch_runner_candidate(
     # 导致这类孤儿永不被续派、多子代理任务死循环卡死。正在启动中的 PENDING 已被本函数开头的
     # runner_launch_in_progress 排除,故这里只会捞起真正停滞的孤儿,不会重复派正在跑的。
     return task_status_in(task.status, {TaskStatus.PLANNING.value, TaskStatus.PENDING.value})
-
-
-# LLM: 普通任务直接放行；结构化 Audit 来源岗位必须读到 active 持久生命周期，读取异常也拒绝，不复活已清账工作。
-# 函数用途: 在统一候选入口核验来源 worker 是否仍有允许执行的持久工作。
-def _source_worker_dispatch_allowed(task: object) -> bool:
-    """Fail closed before every runner dispatch when a typed Audit source job
-    has no remaining durable work.
-
-    函数用途：在统一 runner 候选入口读取来源岗位的持久生命周期；已清账、已关闭
-    或状态不可读时一律不再启动，避免通用孤儿恢复器复活旧 Audit worker。
-    """
-    from ...common.audit_activation import (
-        structured_audit_source_worker_attributes,
-    )
-
-    attrs = getattr(task, "attributes", {}) or {}
-    if not structured_audit_source_worker_attributes(attrs):
-        return True
-    try:
-        from ...ingestion.source_worker import source_worker_lifecycle_state
-
-        return source_worker_lifecycle_state(task) == "active"
-    except Exception:
-        return False
 
 
 # LLM: 至少已有授权且不存在待父级处理的申请或开放缺口时，才按新授权时间或指定能力阻塞失败类型放行。

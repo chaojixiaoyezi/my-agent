@@ -9,15 +9,7 @@ import pytest
 from agent_py_agent.agent.agent_core.tool_call_archive_record import (
     _compact_result_envelope,
 )
-from agent_py_agent.agent.common.audit_activation import (
-    AUDIT_SOURCE_OPEN_ATTR,
-    AUDIT_SOURCE_WATCH_ID_ATTR,
-)
 from agent_py_agent.agent.contracts.tool_input_schema import normalize_tool_input
-from agent_py_agent.agent.ingestion.watch_tool_spec import (
-    build_watch_stream_model_spec,
-    build_watch_stream_runtime_policy,
-)
 from agent_py_agent.agent.tooling.artifact import ReadArtifactTool
 from agent_py_agent.agent.tooling.models import (
     BaseTool,
@@ -311,131 +303,6 @@ def test_trusted_context_binding_uses_first_present_ref_and_exact_condition() ->
         "source_ref": "registry.workspace_root",
     }
     assert "working_dir" not in read
-
-
-def test_audit_source_open_uses_host_selected_transport_without_model_rewrite(
-    tmp_path: Path,
-) -> None:
-    binding = {
-        "source_id": "source-a",
-        "url": "https://source.example.invalid/events",
-        "mode": "cursor",
-        "http_request": {
-            "method": "GET",
-            "cursor_binding": {
-                "location": "query",
-                "name": "position",
-                "initial": 0,
-            },
-        },
-        "record_list_field": "items",
-        "cursor_field": "next_position",
-    }
-    tool = _CaptureTool(
-        build_watch_stream_model_spec(surface="audit_binding"),
-        build_watch_stream_runtime_policy(surface="audit_binding"),
-    )
-
-    result = execute_canonical_test_call(
-        tmp_path,
-        tools={"watch_stream": tool},
-        tool_name="watch_stream",
-        arguments={"action": "open"},
-        operation_store_required=False,
-        trusted_run_context={
-            "task_attributes": {AUDIT_SOURCE_OPEN_ATTR: binding}
-        },
-        call_id="call-audit-source-open",
-    ).result
-
-    assert result.ok is True
-    assert {
-        name: tool.last_params[name]
-        for name in ("action", *binding)
-    } == {"action": "open", **binding}
-    sources = {
-        item["path"]: item
-        for item in result.metadata["input_sources"]
-    }
-    assert sources["$.action"]["source"] == "model_proposed"
-    for name in binding:
-        assert sources[f"$.{name}"] == {
-            "path": f"$.{name}",
-            "source": "trusted_context",
-            "source_ref": f"run_scope.task_attributes.audit_source_open.{name}",
-        }
-
-
-def test_audit_source_worker_uses_host_bound_watch_id_when_model_omits_it(
-    tmp_path: Path,
-) -> None:
-    tool = _CaptureTool(
-        build_watch_stream_model_spec(surface="audit_source"),
-        build_watch_stream_runtime_policy(surface="audit_source"),
-    )
-
-    result = execute_canonical_test_call(
-        tmp_path,
-        tools={"watch_stream": tool},
-        tool_name="watch_stream",
-        arguments={"action": "status"},
-        operation_store_required=False,
-        trusted_run_context={
-            "task_attributes": {AUDIT_SOURCE_WATCH_ID_ATTR: "ws-0123456789"}
-        },
-        call_id="call-audit-source-status",
-    ).result
-
-    assert result.ok is True
-    assert {
-        name: tool.last_params[name]
-        for name in ("action", "watch_id")
-    } == {
-        "action": "status",
-        "watch_id": "ws-0123456789",
-    }
-    sources = {
-        item["path"]: item
-        for item in result.metadata["input_sources"]
-    }
-    assert sources["$.watch_id"] == {
-        "path": "$.watch_id",
-        "source": "trusted_context",
-        "source_ref": "run_scope.task_attributes.audit_source_watch_id",
-    }
-
-
-@pytest.mark.parametrize(
-    "surface",
-    ["ordinary", "audit_prepare", "audit_coordinator"],
-)
-def test_non_source_watch_surfaces_do_not_inherit_source_worker_bindings(
-    surface: str,
-) -> None:
-    policy = build_watch_stream_runtime_policy(surface=surface)
-
-    assert dict(policy.input_policy.trusted_parameter_bindings) == {
-        "__network_access_mode": TrustedParameterBinding(
-            source_refs=("write_boundary.network_access_mode",), authority="host_authoritative"),
-    }
-
-
-def test_audit_source_binding_surface_has_only_its_required_host_facts() -> None:
-    first_open = build_watch_stream_runtime_policy(surface="audit_binding")
-    continuing = build_watch_stream_runtime_policy(surface="audit_source")
-
-    first_bindings = dict(first_open.input_policy.trusted_parameter_bindings)
-    continuing_bindings = dict(continuing.input_policy.trusted_parameter_bindings)
-    assert "watch_id" in first_bindings
-    assert "url" in first_bindings
-    expected_network = TrustedParameterBinding(
-        source_refs=("write_boundary.network_access_mode",), authority="host_authoritative")
-    assert first_bindings["__network_access_mode"] == expected_network
-    assert continuing_bindings == {
-        "watch_id": TrustedParameterBinding(
-            source_refs=("run_scope.task_attributes.audit_source_watch_id",), authority="host_authoritative"),
-        "__network_access_mode": expected_network,
-    }
 
 
 @pytest.mark.parametrize(

@@ -17,7 +17,7 @@ from ..models import (
     TaskStatus,
     task_status_in,
 )
-from ..recovery_eligibility import user_stopped_run_is_resumable
+from ..recovery_eligibility import is_retired_audit_run, user_stopped_run_is_resumable
 from ..task_control import task_control_blocks_execution
 from .recovery.strategy import (
     SubagentRecoveryStrategyRequest,
@@ -174,12 +174,14 @@ def _emit_capability_continuation_resumed_event(
 
 
 # LLM: 预留和激活在原写边界共用纯计数校验；坏账先于任何状态写入拒绝，用户停止只放宽终态，不覆盖坏账或准确attempt门。
-# 函数用途: 检查最新canonical是否仍允许启动；坏历史抛类型化冲突，原生命周期和来源工作者门继续生效。
+# 函数用途: 检查最新canonical是否仍允许启动；坏历史抛类型化冲突，原生命周期及旧 /audit 退役规则继续生效。
 def _assert_runner_attempt_start_allowed(
     task: SubAgentTask,
     *,
     resumable_user_stop: bool,
 ) -> None:
+    if is_retired_audit_run(task):
+        raise RuntimeConflictError(f"retired_audit_run: 旧 /audit 任务不能再启动：run_id={task.id}。可通过原任务记录查阅历史。")
     if recovery_count(task, "recovery_history_unknown_count"):
         raise RunnerRecoveryHistoryUnknownError(
             f"runner attempt requires recovery history review: run_id={task.id}"
@@ -196,24 +198,6 @@ def _assert_runner_attempt_start_allowed(
         raise RuntimeConflictError(
             f"runner attempt not allowed for terminal run: run_id={task.id} "
             f"status={task.status}"
-        )
-    attrs = getattr(task, "attributes", {}) or {}
-    from ...common.audit_activation import (
-        structured_audit_source_worker_attributes,
-    )
-
-    if not structured_audit_source_worker_attributes(attrs):
-        return
-    try:
-        from ...ingestion.source_worker import source_worker_lifecycle_state
-
-        lifecycle = source_worker_lifecycle_state(task)
-    except Exception:
-        lifecycle = "unavailable"
-    if lifecycle != "active":
-        raise RuntimeError(
-            f"runner attempt not allowed for Audit source lifecycle: "
-            f"run_id={task.id} lifecycle={lifecycle}"
         )
 
 

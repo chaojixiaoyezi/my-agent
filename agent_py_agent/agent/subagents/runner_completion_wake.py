@@ -21,6 +21,7 @@ from .models import (
     TaskStatus,
     task_status_in,
 )
+from .recovery_eligibility import is_retired_audit_run
 from .runner_completion_payload import completion_evidence_refs, completion_handoff_payload
 from .tool_failure_ledger import REPEATED_IDENTICAL_TOOL_FAILURE, ledger_tool_failure_halt
 
@@ -153,7 +154,7 @@ class RunnerCompletionNotifier:
                 self._project_blocked_attempt(task_id)
             else:
                 self.tasks.update_status({"task_id": task_id, "status": status})
-            if has_persisted_subagent_parent(self.load_task, task):
+            if is_retired_audit_run(task) or has_persisted_subagent_parent(self.load_task, task):
                 return "skipped"
             # 去重身份 = task + status + exact attempt（attempt 未知时保持既有 task+status 形态）。
             # 这样同一 attempt 的重复投递会被识别，而换代后的新 attempt 仍能正常通知父级。
@@ -166,25 +167,6 @@ class RunnerCompletionNotifier:
             root_task_id = str(getattr(task, "root_id", "") or task_id)
             metadata = _metadata(task, result, output_payload)
             evidence_refs = completion_evidence_refs(task, output_payload, metadata)
-            if _is_internal_audit_source_lifecycle(status, metadata):
-                # A bounded source-worker slice is a continuation of one durable
-                # logical worker, not a child completion that needs owner attention.
-                # Still publish a machine-only wake *after* the terminal task row is
-                # durable.  The background scheduler consumes this without a model
-                # turn and reruns the canonical root terminal gate.  Without this
-                # edge, the last source worker can reach its durable terminal state after the
-                # collector's earlier settle check and leave the root Audit stuck in
-                # "waiting for closeout" until an unrelated later request happens.
-                _raise_internal_audit_source_wake(
-                    self.wakes,
-                    thread=thread,
-                    task=task,
-                    task_id=task_id,
-                    root_task_id=root_task_id,
-                    status=status,
-                    metadata=metadata,
-                )
-                return "delivered"
             # Publish through the store's wake-first pair operation. Two separate writes let the
             # scheduler consume the observation in the tiny gap before its wake existed, causing
             # duplicate background turns and duplicate IM progress fragments.
@@ -248,39 +230,6 @@ class RunnerCompletionNotifier:
             report = runtime_error_report(save_exc, context="subagent_runner_completion_wake.record_error")
             report["run_id"] = str(getattr(task, "id", "") or getattr(result, "run_id", "") or "")
             _LOGGER.warning("subagent runner completion wake error could not be saved: %s", report)
-
-
-# LLM: 保留内部监督者原 reason/去重与信号顺序，只持有显式 WakeStore，不触碰 Audit 的其它合同。
-# 函数用途: 将原内部生命周期事实送到监督者队列，不创建面向用户的观察。
-def _raise_internal_audit_source_wake(
-    wakes: WakeStore,
-    *,
-    thread: Any,
-    task: Any,
-    task_id: str,
-    root_task_id: str,
-    status: str,
-    metadata: dict[str, object],
-) -> None:
-    """Wake the deterministic Audit supervisor without creating owner chatter."""
-
-    runner_attempts = max(0, int(getattr(task, "runner_attempts", 0) or 0))
-    ended_at = max(0, int(float(getattr(task, "ended_at", 0.0) or 0.0) * 1_000_000))
-    wakes.raise_signal(
-        {
-            "thread_id": thread.thread_id,
-            "urgency": "normal",
-            "reason": "subagent_runner_finished",
-            "source_agent_id": task_id,
-            "parent_agent_id": str(getattr(task, "parent_id", "") or ""),
-            "root_task_id": root_task_id,
-            "dedupe_key": (
-                f"audit-source-lifecycle:{task_id}:{status}:"
-                f"{runner_attempts}:{ended_at}"
-            ),
-            "metadata": metadata,
-        }
-    )
 
 
 # LLM: 摘要只由宿主结构化字段拼出；连续失败收口事实（授权阶段或同调用同失败）来自本 attempt 账本并只在 BLOCKED 时附带，
@@ -363,57 +312,13 @@ def _metadata(task: Any, result: Any, output_payload: dict[str, object]) -> dict
         payload["service_window_incomplete"] = True
         payload["service_window_remaining_seconds"] = int(remaining)
     attrs = getattr(task, "attributes", {}) or {}
-    from ..common.audit_activation import (
-        AUDIT_SOURCE_ID_ATTR,
-        AUDIT_SOURCE_WATCH_ID_ATTR,
-        AUDIT_SOURCE_WORKER_KEY_ATTR,
-        structured_audit_source_binding_attributes,
-        structured_audit_source_worker_attributes,
-        structured_audit_supervised_worker_attributes,
-    )
     from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 
     conversation_request_id = str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip()
     if conversation_request_id:
         payload[CONVERSATION_REQUEST_ID_ATTR] = conversation_request_id
 
-    if structured_audit_supervised_worker_attributes(attrs):
-        bound = structured_audit_source_worker_attributes(attrs)
-        binding_pending = structured_audit_source_binding_attributes(attrs)
-        payload.update(
-            {
-                # This lifecycle event is consumed by the deterministic Audit
-                # supervisor.  It is not a user report and must not wake the
-                # owner-facing model merely to narrate a slice rotation.
-                "audit_source_worker": True,
-                "audit_source_worker_phase": (
-                    "bound" if bound else "binding_pending" if binding_pending else ""
-                ),
-                "audit_id": str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or ""),
-                "source_id": str(attrs.get(AUDIT_SOURCE_ID_ATTR) or ""),
-                "watch_id": str(attrs.get(AUDIT_SOURCE_WATCH_ID_ATTR) or ""),
-                "worker_key": str(attrs.get(AUDIT_SOURCE_WORKER_KEY_ATTR) or ""),
-            }
-        )
     return payload
-
-
-def _is_internal_audit_source_lifecycle(
-    status: str,
-    metadata: dict[str, object],
-) -> bool:
-    """Keep mechanically recoverable Audit lifecycle facts out of owner chat."""
-    if metadata.get("audit_source_worker") is not True:
-        return False
-    del status
-    failure_type = str(metadata.get("failure_type") or "").strip()
-    from .models import FailureType
-
-    # Every source-worker terminal row is supervisor input, not owner content.
-    # Findings and aggregate capacity alerts have their own typed delivery
-    # events.  Account quota is the one exception because it requires an
-    # operator decision and has a dedicated owner-facing prompt/fallback.
-    return failure_type != FailureType.PROVIDER_QUOTA_EXHAUSTED.value
 
 
 # LLM: Service-window projection is advisory and fail-silent; it never changes

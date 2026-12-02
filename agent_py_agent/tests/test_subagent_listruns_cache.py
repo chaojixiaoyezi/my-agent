@@ -640,52 +640,6 @@ def test_selected_parent_wait_keeps_partial_load_and_raised_error_contract(tmp_p
     assert report["error_code"] == "PARENT_WAIT_LOAD_ERROR" and report["error_type"] == "OSError"
 
 
-# LLM: 空列表、已关闭和非Audit的真实_open_audit_watch拒绝均不应读取运行列表。
-# 函数用途: 验证没有打开Audit Watch时完全跳过快照扫描。
-@pytest.mark.parametrize("rows", [[], [{"audit_guarantee": True, "closed": True}], [{"audit_guarantee": False}]])
-def test_empty_audit_watch_scan_does_not_load_worker_runs(tmp_path, monkeypatch, rows):
-    from agent_py_agent.agent.ingestion import source_worker as module
-
-    reads = []
-    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path),
-                            subagents=SimpleNamespace(list_runs=lambda: reads.append(True) or []))
-    monkeypatch.setattr(module, "list_states", lambda home: rows)
-    report = module.reconcile_audit_source_workers(agent)
-    assert report["checked"] == 0 and report["workers"] == []
-    assert reads == []
-
-
-# LLM: 明确的空运行快照仍是有效快照；首个活跃watch才读，后续watch不能因空列表重复读取。
-# 函数用途: 验证延迟快照的调用顺序和空快照复用。
-def test_audit_watch_snapshot_is_lazy_and_empty_snapshot_is_reused(tmp_path, monkeypatch):
-    from agent_py_agent.agent.ingestion import source_worker as module
-
-    events, snapshots = [], []
-    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_home_dir=tmp_path),
-                            subagents=SimpleNamespace(list_runs=lambda: events.append("runs") or []))
-    monkeypatch.setattr(module, "list_states", lambda home: ["closed", "first", "second"])
-
-    # LLM: 只替换来源投影，记录扫描顺序；不赋予假watch任何执行权。
-    # 函数用途: 提供首个非空state之前的关闭来源。
-    def opened(home, row):
-        events.append(row)
-        return None if row == "closed" else SimpleNamespace(watch_id=row, audit_root_task_id="audit-root")
-
-    # LLM: 不创建或派发worker，只记录该来源收到的实际快照对象。
-    # 函数用途: 核对两个来源共享同一有效空列表。
-    def reconciled(agent, state, *, runs_snapshot=None):
-        snapshots.append(runs_snapshot)
-        return {}
-
-    monkeypatch.setattr(module, "_open_audit_watch", opened)
-    monkeypatch.setattr(module, "_reconcile_one_audit_source_worker", reconciled)
-    monkeypatch.setattr(module, "_record_source_reconcile_result", lambda *args: None)
-    report = module.reconcile_audit_source_workers(agent)
-    assert events == ["closed", "first", "second", "runs"]
-    assert snapshots == [[], []] and snapshots[0] is snapshots[1]
-    assert len(report["workers"]) == 2
-
-
 # LLM: predicate错误不是加载坏账；新旧选择路径须传播同一异常，并完成本轮逐文件核验和删除淘汰。
 # 函数用途: 防止筛选故障被伪装成健康空列表，也不让异常留下已删除的缓存任务。
 @pytest.mark.parametrize("entry", ["service_list", "service_report", "manager_list", "manager_report", "helper", "fake_helper"])

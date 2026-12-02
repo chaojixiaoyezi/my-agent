@@ -151,7 +151,6 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
         save=True,
         show_prompt=False,
         resume_context=None,
-        system_task=None,
         tool_approval=True,
         rich_transcript=True,
         tui_streaming=True,

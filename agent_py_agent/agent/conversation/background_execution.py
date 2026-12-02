@@ -18,7 +18,6 @@ from ..turn_end import result_turn_end_reason, should_continue_task
 from .agent_activity import BackgroundMainActivitySink
 from .background_compact_context import apply_background_compact_context
 from .background_context import (
-    is_narrow_audit_event,
     prepare_background_context,
     render_background_context,
 )
@@ -534,15 +533,11 @@ def _freeze_carry_completeness(run_params: RunParams, frozen: list[dict[str, str
 # LLM: 原生信封只进入当前 store/thread 的同一 transcript；与公开 final 按宿主回合编号去重，不发消息或修改 wake 生命周期。
 # 函数用途: 保存原生历史与explicit内部总结，静默或公开修复失败也保留原产出；写盘失败不冒充保存成功。
 def _persist_background_native_turn(store: ConversationStore, request: BackgroundExecutionRequest, result: object) -> None:
+    from .background_context import background_task_scope_id
     from .native_history import (
         CANONICAL_NATIVE_MESSAGES_METADATA_KEY,
         canonical_native_messages_envelope,
     )
-
-    # 窄范围审计事件不是普通会话续接，沿原隔离合同保存，不把内部事件写入用户模型历史。
-    if is_narrow_audit_event(request.reason):
-        return
-    from .background_context import background_task_scope_id
 
     native = canonical_native_messages_envelope(getattr(result, "canonical_native_messages", None))
     internal_result = str(getattr(result, "internal_response", "") or "")

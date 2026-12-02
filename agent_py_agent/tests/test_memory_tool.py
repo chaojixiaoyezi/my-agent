@@ -10,7 +10,6 @@ from agent_py_agent.agent.capability.memory_tool import (
     _normalize_tags,
     classify_memory_retention,
 )
-from agent_py_agent.agent.conversation.authority import CONVERSATION_AUDIT_PREPARE_ATTR
 from agent_py_agent.agent.conversation.learning_source import user_dialogue_projection
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings.config import AgentConfig
@@ -272,18 +271,6 @@ def test_remember_replace_and_remove_after_user_confirmation_use_exact_entry_id(
     assert {candidate.promotion_mode for candidate in candidates} == {"auto_eligible"}
     assert {candidate.status for candidate in candidates} == {"promoted"}
     assert agent.memory.all() == []
-
-
-def test_remember_is_not_exposed_in_named_audit_prepare(tmp_path):
-    agent = _agent_with_current_user(tmp_path)
-    agent._current_run_params = SimpleNamespace(
-        task_attributes={CONVERSATION_AUDIT_PREPARE_ATTR: True}
-    )
-
-    availability = RememberTool(agent).availability()
-
-    assert availability.available is False
-    assert "task-scoped" in availability.reason
 
 
 def test_remember_missing_content_errors(tmp_path):

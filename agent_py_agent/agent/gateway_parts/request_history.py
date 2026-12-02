@@ -52,7 +52,6 @@ from ..conversation.tool_context_window import (
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..tooling.operation_verification import public_operation_verification
 from ..turn_end import normalize_turn_end_reason, result_turn_end_reason
-from . import request_binding
 from .history_ledger import (
     GatewayHistoryLedger,
     HistoryIndexPending,
@@ -647,31 +646,6 @@ def verify_gateway_history_preparation(agent, request, conversation):
     ))
 
 
-def prepare_gateway_history_index(agent, request, conversation):
-    """罕见命名任务写入前的隔离预检；普通ask不调用此额外事务。"""
-    from . import request_context
-    from .request_errors import GatewayHistoryPreparationPending
-
-    store = agent.conversation_store
-    ledger = GatewayHistoryLedger(store)
-    try:
-        with ledger.read_connection() as ro_conn:
-            if ro_conn is not None and ledger.append_index_ready(
-                ro_conn, conversation.thread_id, read_only=True
-            ):
-                return
-    except HistoryLedgerChanged:
-        pass
-    with ledger.connection() as conn:
-        if ledger.append_index_ready(conn, conversation.thread_id):
-            return
-    if request_context._schedule_history_repair(store, conversation.thread_id):
-        raise GatewayHistoryPreparationPending(request, conversation.thread_id, {
-            "preflight_reason": "background_repair_pending",
-        })
-    raise HistoryIndexPending("GATEWAY_HISTORY_REPAIR_QUEUE_FULL: no task registration")
-
-
 # LLM: 助手正文、工具事实与来源metadata分别持久；公开正文不被投影改写，宿主学习来源不采信模型summary。
 # persisted in separate fields. The public body must stay unchanged while later model turns may
 # consume the bounded fold from metadata.
@@ -782,7 +756,6 @@ def append_gateway_conversation_message(
             "gateway_request_id": request_id,
             "delivery_artifacts": _metadata_artifact_refs(delivery_artifacts),
         }
-        entry_metadata.update(request_binding.gateway_message_work_scope(request))
         if role == "user":
             # 当前用户消息的消息级来源=回合冻结事实（显式不可学原样保留）；旧线程上下文无来源时
             # 只给本条补用户对话来源，不追认历史；后台/派活唤醒不经过本入口。
@@ -985,7 +958,6 @@ def _queue_gateway_conversation_repair(
         "gateway_repair_queued_at_ns": time.time_ns(),
         "delivery_artifacts": _metadata_artifact_refs(delivery_artifacts),
     }
-    repair_metadata.update(request_binding.gateway_message_work_scope(request))
     normalized_part_id = str(assistant_part_id or "final").strip() or "final"
     if role == "assistant":
         repair_metadata["assistant_part_id"] = normalized_part_id

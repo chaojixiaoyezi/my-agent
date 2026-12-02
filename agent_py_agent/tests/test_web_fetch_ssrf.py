@@ -321,12 +321,10 @@ def test_resolve_pin_returns_validated_ip_or_error() -> None:
 
 
 # LLM: 字面主机不能被注入解析器替换，真正连接必须 pin 到被审计的 canonical IP。
-# 函数用途: 测 web_fetch 与 watch_stream 的字面 IP pin 一致性。
+# 函数用途: 验证 web_fetch 固定字面 IP。
 @pytest.mark.parametrize(("host", "expected"), [("127.0.0.1", "127.0.0.1"), ("[::ffff:127.0.0.1]", "127.0.0.1"), ("2130706433", "127.0.0.1"), ("[::1]", "::1")])
-def test_literal_pin_does_not_consult_resolver(monkeypatch, host, expected):
-    from types import SimpleNamespace
+def test_literal_pin_does_not_consult_resolver(host, expected):
 
-    from agent_py_agent.agent.ingestion import watch_tool
 
     calls = []
 
@@ -337,12 +335,10 @@ def test_literal_pin_does_not_consult_resolver(monkeypatch, host, expected):
         return ("10.20.30.40",)
     tool = _tool(gateway_port=9000)
     tool.resolver = resolver
-    monkeypatch.setattr(watch_tool, "_default_network_resolver", resolver)
-    watch = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace(gateway_port=9000)))
     url = f"http://{host}:8000/page"
-    for pin in (tool._resolve_pin(url), watch_tool._resolve_watch_pin(watch, url, (), True)):
-        assert pin.error is None
-        assert pin.ip == expected
+    pin = tool._resolve_pin(url)
+    assert pin.error is None
+    assert pin.ip == expected
     assert calls == []
 
 
@@ -385,7 +381,7 @@ def test_cache_hit_rechecks_current_gateway_port(server, tmp_path, monkeypatch):
 
 
 # LLM: 配置与本次 watch 授权取并集，但 IP 网段放行不影响 Gateway 或元数据。
-# 函数用途: 覆盖两条网络入口的精确域名、通配符、IP 与 CIDR 格式。
+# 函数用途: 覆盖 web_fetch 的精确域名、通配符、IP 与 CIDR 格式。
 @pytest.mark.parametrize(("host", "entries", "allowed"), [
     ("git.corp.local", ("git.corp.local",), True),
     ("api.corp.local", ("*.corp.local",), True),
@@ -397,10 +393,8 @@ def test_cache_hit_rechecks_current_gateway_port(server, tmp_path, monkeypatch):
     ("192.168.0.50", ("192.168.0.0/24",), True),
     ("10.2.3.4", ("10.0.0.0/8",), True),
 ])
-def test_web_and_watch_share_private_allowlist(monkeypatch, host, entries, allowed):
-    from types import SimpleNamespace
+def test_web_fetch_private_allowlist(host, entries, allowed):
 
-    from agent_py_agent.agent.ingestion import watch_tool
 
     # LLM: 域名测试只用固定私网答案，不发真实 DNS 请求；非localhost域名解析到内网IP，localhost解析到回环IP。
     # 函数用途: 为两个真实安全入口提供同一解析事实。
@@ -408,31 +402,21 @@ def test_web_and_watch_share_private_allowlist(monkeypatch, host, entries, allow
         return ("127.0.0.1",) if target_host == "localhost" else ("10.1.2.3",)
     tool = WebFetchTool(max_chars=1000, timeout=5, resolver=resolver,
                         allowed_private_hosts=entries, allow_private_resolution=False)
-    monkeypatch.setattr(watch_tool, "_default_network_resolver", resolver)
-    config = SimpleNamespace(allowed_private_hosts=entries, gateway_port=None)
-    watch = SimpleNamespace(agent=SimpleNamespace(config=config))
-    settings = watch_tool._watch_network_safety_settings(watch, ("other.corp.local",), False)
-    assert settings.allowed_private_hosts == (*entries, "other.corp.local")
     url = f"http://{host}:8000/page"
-    for pin in (tool._resolve_pin(url), watch_tool._resolve_watch_pin(watch, url, (), False)):
-        assert (pin.error is None) is allowed
+    assert (tool._resolve_pin(url).error is None) is allowed
 
 
 # LLM: 构造接线不能先把裸字符串拆开或把整数转成授权 IP，破坏共享解析器的严格输入规则。
-# 函数用途: 测直接 web 构造及 watch 配置的无效授权输入不产生私网许可。
+# 函数用途: 验证 web_fetch 构造时的无效授权输入不产生私网许可。
 @pytest.mark.parametrize("entries", ["0.0.0.0", [0], {"0.0.0.0": True}])
-def test_network_constructors_reject_malformed_private_grants(monkeypatch, entries):
-    from types import SimpleNamespace
+def test_web_fetch_rejects_malformed_private_grants(entries):
 
-    from agent_py_agent.agent.ingestion import watch_tool
 
     tool = WebFetchTool(max_chars=1000, timeout=5, allowed_private_hosts=entries,
                         allow_private_resolution=False)
-    watch = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace(allowed_private_hosts=entries)))
-    for pin in (tool._resolve_pin("http://0.0.0.0:8000/"),
-                watch_tool._resolve_watch_pin(watch, "http://0.0.0.0:8000/", (), False)):
-        assert pin.error is not None
-        assert pin.error.error_code == "NETWORK_PRIVATE_HOST_BLOCKED"
+    pin = tool._resolve_pin("http://0.0.0.0:8000/")
+    assert pin.error is not None
+    assert pin.error.error_code == "NETWORK_PRIVATE_HOST_BLOCKED"
 
 
 # LLM: 缓存重定向的实际响应地址也须重查端口；首跳仍安全不能证明最终目标仍获授权。
@@ -470,24 +454,15 @@ def test_cached_redirect_rechecks_response_endpoint(server, tmp_path, monkeypatc
 @pytest.mark.parametrize("host", ["127.0.0.1", "localhost", "[::1]", "[::ffff:127.0.0.1]", "0.0.0.0"])
 @pytest.mark.parametrize("allow_resolution", [False, True])
 def test_default_gateway_port_survives_all_configurations(monkeypatch, configured, host, allow_resolution):
-    from types import SimpleNamespace
-
     from agent_py_agent.agent.attempt import sandbox
-    from agent_py_agent.agent.ingestion import watch_tool
-
     hosts = ("127.0.0.1", "localhost", "::1", "0.0.0.0", "127.0.0.0/8", "0.0.0.0/0")
     monkeypatch.setattr(sandbox, "gateway_bound_ports", lambda: ())
-    monkeypatch.setattr(watch_tool, "_default_network_resolver", lambda _host: ("127.0.0.1",))
     endpoint = GatewayEndpointConfig(configured_port=configured)
     settings = NetworkSafetySettings(allowed_private_hosts=hosts, allow_private_resolution=allow_resolution,
                                      gateway_endpoint=endpoint)
     url = f"http://{host}:8420/"
     error = _network_safety_error("web_fetch", url, lambda _host: ("127.0.0.1",), settings)
-    config = SimpleNamespace(allowed_private_hosts=hosts, gateway_port=configured)
-    watch = SimpleNamespace(agent=SimpleNamespace(config=config))
-    pin = watch_tool._resolve_watch_pin(watch, url, (), allow_resolution)
     assert error is not None and error.error_code == "NETWORK_GATEWAY_LOCAL_PORT_BLOCKED"
-    assert pin.error is not None and pin.error.error_code == "NETWORK_GATEWAY_LOCAL_PORT_BLOCKED"
 
 
 # LLM: 以真正配置/Agent/Registry/预检/HTTP传输验证默认授权接线，禁用环境私网总开关。
@@ -515,21 +490,15 @@ def test_configured_cidr_flows_through_agent_and_registry(server, tmp_path, monk
 # 函数用途: 测两入口不会把 :0 偷换成 :80，也不把可修的非法端口误报为未知错误。
 @pytest.mark.parametrize("port", ["0", "-1", "65536", "bad"])
 def test_explicit_zero_port_is_rejected_before_transport(port):
-    from types import SimpleNamespace
 
-    from agent_py_agent.agent.ingestion import watch_tool
 
     url = f"http://127.0.0.1:{port}/"
     tool = _tool(gateway_port=9000)
-    watch = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace(gateway_port=9000)))
     result = tool.execute({"url": url})
     assert not result.ok
     assert result.error_code == "TOOL_INVALID_ARGUMENTS"
     assert result.reported_error_code == "NETWORK_PORT_INVALID"
     assert result.result_envelope["network_safety_gate"]["findings"][0]["code"] == "NETWORK_PORT_INVALID"
-    pin = watch_tool._resolve_watch_pin(watch, url, (), True)
-    assert pin.error is not None and pin.error.error_code == "TOOL_INVALID_ARGUMENTS"
-    assert pin.error.reported_error_code == "NETWORK_PORT_INVALID"
 
 
 # LLM: extract模式必须共享同一resolved_by_host以拦截跨URL的公网转私网DNS重绑定，且临时上下文恢复不得固化动态provider旧快照。

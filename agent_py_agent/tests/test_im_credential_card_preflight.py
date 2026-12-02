@@ -7,8 +7,8 @@ import pytest
 from agent_py_agent.agent.agent_core.tool_runtime_ledger import write_boundary_with_runtime_ledger
 from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.tooling.task_credential_tool import RequestCredentialsTool
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
 
 
 # LLM: 本夹具显式测task私密卡，活动任务和宿主参数沿原接口；群共享默认与成员事实另有完整矩阵。

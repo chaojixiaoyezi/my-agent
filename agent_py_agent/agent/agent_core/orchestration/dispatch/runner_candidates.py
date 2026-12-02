@@ -8,7 +8,7 @@ from ....subagents.models import (
     known_failure_type,
     task_status_in,
 )
-from ....subagents.recovery_eligibility import user_stopped_run_is_resumable
+from ....subagents.recovery_eligibility import is_retired_audit_run, user_stopped_run_is_resumable
 from ....subagents.services.recovery.modes import is_rerun_mode, recovery_mode_from_protocol_value
 from ....subagents.services.recovery.strategy import recovery_count
 from ...runner.dispatch import (
@@ -108,7 +108,7 @@ def _included_recovery_runner_tasks(tasks: list, ctx: DispatchContext) -> list:
 # LLM: 显式include/typed rerun不是坏账覆盖授权；先核同源计数，再保留用户停止和原能力/终态门，不写状态。
 # 函数用途: 判断指定run能否显式恢复；不能把已识别的坏历史作为普通恢复候选。
 def _can_rerun_from_recovery_instruction(task: object) -> bool:
-    if recovery_count(task, "recovery_history_unknown_count"):
+    if is_retired_audit_run(task) or recovery_count(task, "recovery_history_unknown_count"):
         return False
     if user_stopped_run_is_resumable(task):
         return True

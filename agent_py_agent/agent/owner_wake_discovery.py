@@ -11,14 +11,8 @@
 永远无人消费,盯守中途停摆(u-mix-6 现场:policy enabled、next_due_at 过期 2 万秒,
 spool 攒 445 个候选没人读)。
 
-本模块把「哪些 owner 有待消费的调度事实」改为从磁盘直接发现(纯结构化信号:
-enabled 的 policy 文件存在 / wake_queue 待处理信号文件存在 / 在册未完成子代理 run /
-未盯完的 watch 快照),供后台循环周期性把这些 owner 种回活跃登记表——重启/逐出后
-自愈,登记表退化为热路径加速。
-
-后两项是宿主级重启停摆的补口径(真机实锤:重启后重新派发的子代理卡 PENDING 12 分钟
-不恢复、数据源游标冻死——PENDING run 不发 wake 信号,盯守 policy 又可能已被退休,
-只有这两样的 owner 对旧口径完全隐形,永不入表 → 名下 supervision/续派/唤醒全部不跑)。
+本模块从磁盘发现启用的进度策略、待处理唤醒信号和在册未完成的子代理或普通任务。
+后台循环用这些结构化事实恢复活跃 owner 登记表，使任务在重启或实例逐出后仍可续跑。
 
 分页发现使用可丢弃的临时SQLite排序投影：一次最多消费128个目录项，内存页缓存固定。
 首次尚未枚举完整时返回空准备页和非空续扫游标；完成后按身份键直接取limit+1。
@@ -27,7 +21,7 @@ enabled 的 policy 文件存在 / wake_queue 待处理信号文件存在 / 在�
 事实判定(``_owner_fact_kind``)同样按"结构化签名 + 时间边界"复用:签名覆盖 owner home
 下判定读取的路径；小目录和活跃状态每轮现读，大目录稳定终态复用最多60秒，
 历史消息复用最多1秒并始终检查最近32条和60秒内修改项；目录增删及链接原子替换立即失效;
-时间驱动的转变(policy 与 job 到点、策展 interval/退避/日终、watch 窗口关闭)由判定时算出的
+时间驱动的转变(policy 与 job 到点、策展 interval/退避/日终)由判定时算出的
 最近边界兜住,另有 ``_FACT_TTL_SECONDS`` 兜底。缓存只对"判定本身足够贵"的 owner 生效
 (见 ``_FACT_MIN_CACHED_SECONDS``):空/安静 owner 的判定比签名还便宜,为它们维护签名是负收益。
 缓存未命中、签名不可读或判定异常一律回退现读,判定逻辑本身没有第二份实现。
@@ -125,7 +119,7 @@ _SNAPSHOT_LOCK = threading.Lock()
 #      → 小目录/活跃文件的新增、删除和原地改写立即失效；大目录历史项由下面的
 #        _DirectoryProjection 有界复核，目录变更与链接原子替换不等待兜底时间;
 #   ② 未超过"最近一次可能因时间而改变结论的时刻"(policy 到期、job 到期、策展 interval/
-#      退避/日终、watch 窗口关闭、执行权锁过期重探),且未超过兜底 TTL。
+#      退避/日终、执行权锁过期重探),且未超过兜底 TTL。
 # 缓存只是投影:进程重启后为空;签名计算或读取异常一律回退现读,且绝不写缓存。
 # 兜底 TTL:只兜"签名没覆盖到的变化"(粗粒度时间戳文件系统上的同尺寸原地改写、改钟)。
 # 时间驱动的转变不靠它,而由判定时算出的最近边界收紧。取 600s 的理由:默认重扫间隔是
@@ -780,8 +774,8 @@ def _owner_fact_signature_or_none(owner_home: Path) -> str | None:
 def _evaluate_owner_fact_kind(owner_home: Path, deadlines: list[float]) -> str:
     """现读判定(唯一实现): 硬事实优先,其次软事实,都没有就是 none。
 
-    ``deadlines`` 收集"本次结论可能因时间而改变"的最早墙钟时刻(policy/job 到点、watch 窗口
-    关闭、策展 interval/退避/日终、执行权锁重探);调用方用它决定缓存有效期,传空列表即
+    ``deadlines`` 收集"本次结论可能因时间而改变"的最早墙钟时刻(policy/job 到点、
+    策展 interval/退避/日终、执行权锁重探);调用方用它决定缓存有效期,传空列表即
     "只按文件事实失效"。
     """
     if _owner_has_hard_facts(owner_home, deadline_out=deadlines):
@@ -852,7 +846,6 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
             (f"ledger:{root_name}", _dir_entries_signature(owner_home / root_name, "*/*/work/state.json"))
         )
     parts.append(("audit", _dir_entries_signature(owner_home / "audit", "*.jsonl")))
-    parts.append(("watch_state", _dir_entries_signature(owner_home / "watch_state", "*.json")))
     for relative in (
         "memory_policy.json",
         "memory/curator/state.json",
@@ -939,7 +932,6 @@ def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None 
         owner_has_pending_process_completions(owner_home)
         or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out)
         or _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
-        or _has_incomplete_watch_lane(owner_home, deadline_out=deadline_out)
         or _has_due_scheduler_fact(owner_home, deadline_out=deadline_out)
     )
 
@@ -2501,58 +2493,6 @@ def _has_unfinished_task_ledger(
     永不进池 → 任务停摆(真机:celery 复刻 RUNNING 6h 无人驱动,主代理会话停在闸门
     拦截处)。"""
     return bool(unfinished_task_ids(owner_home, deadline_out=deadline_out))
-
-
-def _has_incomplete_watch_lane(
-    owner_home: Path,
-    *,
-    deadline_out: list[float] | None = None,
-) -> bool:
-    """owner 名下是否有未盯完的 watch 路(未 close 且窗口未满或 spool 有未判完候选)——
-    与收口退休守卫/来源接管同一把尺(audit_state),命中即该 owner 需要被 tick。
-
-    LLM: 判定本身仍调 audit_state 的唯一权威口径;``deadline_out`` 只额外收集"窗口关闭"这一
-    时间边界(窗口内的 watch 会因为窗口走完而不再是硬事实),失败/不可读时按旧语义返回 False
-    且不写任何边界。"""
-    try:
-        from .ingestion.audit_state import owner_home_has_incomplete_watch
-
-        incomplete = owner_home_has_incomplete_watch(owner_home)
-    except Exception:
-        return False
-    if incomplete and deadline_out is not None:
-        # 只在"确实判活"时才算窗口关闭时刻:判定为假时不可能有"未来才开启的窗口"
-        # (窗口内一律判真),所以这里不为绝大多数 quiet owner 多读一次 watch 快照。
-        _add_deadline(deadline_out, _watch_window_deadline(owner_home))
-    return incomplete
-
-
-def _watch_window_deadline(owner_home: Path) -> float:
-    """最早的"watch 窗口关闭"墙钟时刻;无窗口/不可读/已关窗返回正无穷(不设边界)。
-
-    LLM: 只看窗口维度——spool 积压(backlog)是文件事实,由结构化签名覆盖,不在这里算时间边界。
-    """
-    if not (owner_home / "watch_state").is_dir():
-        return float("inf")  # 无 watch 快照目录:连一次 glob 都不做(绝大多数 owner 的形态)
-    try:
-        from .ingestion.watch_state import list_states
-
-        now = time.time()
-        deadlines = [
-            opened_at + window
-            for row in list_states(owner_home)
-            if not bool(row.get("closed"))
-            for window, opened_at in [
-                (
-                    int(row.get("watch_window_seconds") or 0),
-                    float(row.get("opened_at") or 0.0),
-                )
-            ]
-            if window > 0 and opened_at > 0 and now < opened_at + window
-        ]
-    except Exception:  # noqa: BLE001 额外边界不可读不影响判定本身
-        return float("inf")
-    return min(deadlines) if deadlines else float("inf")
 
 
 def _store_roots(owner_home: Path):

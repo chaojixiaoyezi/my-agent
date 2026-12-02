@@ -43,10 +43,8 @@ _CREATE_PARAMETERS = {
     "output_files": "可选目标产物，用于交付归属和协调提示；不是权限、完整写集或机器锁，提供时必须位于当前 workspace，同批可共享父级 task root",
     "artifact_refs": "已有交付物或参考产物引用",
     "replacement_for_run_ids": "新子代理要接管的旧 run_id",
-    "related_finding_id": "可选；把本次委派关联到当前会话中已经持久化的一个 Audit finding。程序只校验关系，是否调查和怎样调查仍由你决定",
     "long_running": "true 声明这是故意长期运行的守望/常驻任务(持续监控数小时~数天)；系统放开其上下文压缩续跑深度上限(无进展仍会熔断)。只在任务本质是持续盯守/常驻服务时声明",
     "service_window_seconds": "可选,配合 long_running:持续型任务的最短值守窗口(秒)。窗口未走完时子代理不会因'已产出一次成果'被系统提前收口;若仍提前退出,父代理会收到'窗口未走完'的结构化事实以便重派或接管。派盯守/常驻任务时把用户要求的守候时长写进来",
-    "audit_source_id": "仅当前命名 Audit 已发布结构化来源时使用；为这个叶子选择一个返回给你的精确 source_id。程序会把已验证的传输事实交给子代理，别把 URL 或 watch_id 重新写进任务步骤",
     "delegation_constraints": "可选结构化委托约束（累计子代理上限、禁止后代、精确读写集、允许工具、禁用动作），仅单调收窄父级权限",
 }
 _CREATE_PARAMETER_DETAILS = {
@@ -75,16 +73,6 @@ _CREATE_PARAMETER_DETAILS = {
     ),
     "replacement_for_run_ids": "用于结构化接管卡住或过时的旧 run。",
     "review_requirement_id": "本次独立审核的候选编号。它是查询线索；审核时由宿主另核真实身份、原任务和版本。",
-    "related_finding_id": (
-        "仅当你决定为一个已收到的 Audit finding 创建调查、复核或补证子代理时填写。"
-        "必须原样使用事件中的 finding_id；系统会验证 owner、会话、活跃 Audit 和真实 run，"
-        "并在工具结果的 finding_investigations 中返回 investigation_run_id 与真实状态。"
-    ),
-    "audit_source_id": (
-        "只在当前 Audit 的结构化 source_bindings 列表中选择一个原样 source_id。每个实际来源"
-        "创建一个叶子 item；子代理只需调用 watch_stream(action=open)，URL、请求体、游标位置"
-        "和文档引用由运行时从该绑定补入，禁止猜 watch_id。"
-    ),
     "covers": (
         "承接已有 Todo 时复制 items/coverage.targets 的 exact id，不要因为字段可选而漏掉；额外工作可省略。"
         "未知、已关闭或跨 item 重复 id 会整批拒绝。返工先对原 id 更新 in_progress、correction=true。"

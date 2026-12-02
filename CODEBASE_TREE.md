@@ -1,3 +1,10 @@
+## R9 #209 会话审计采集退役
+
+- `agent_py_agent/agent/conversation/runtime.py` 在原消费入口确认旧审计唤醒与观察，停用旧审计进度策略。
+- `agent_py_agent/agent/subagents/recovery_eligibility.py` 识别已退役的旧子代理记录以阻止恢复执行。
+- `agent_py_agent/tests/_credential_test_helpers.py` 为凭据及飞书回归提供临时 owner、HTTP 接收端、任务身份与私密输入夹具。
+- `agent_py_agent/tests/test_b3_w6_audit_retirement.py` 验证旧斜杠命令的拒绝与存量状态可安全共存。
+
 ## S2-W6 单进程 Gateway
 
 Gateway 在本进程使用有界线程池处理请求、等待工具结果和推进后台维护。下面是当前实现入口。旧章节所述的协调器、工作进程和接管实验仅供追溯原设计。
@@ -424,7 +431,6 @@ agent_py_agent/tests/
 |-- test_nw_w7_claims_runtimedb_and_wake_goal.py         # W7 认领心跳竞态防护、task_runs 重开与独立收口、批次去重及目标唤醒有界重试
 |-- test_nw_w8_config_pty_compact_and_tool_loop.py       # W8 五项可调/部署配置贯通、PTY 会话配额、运行事实增量游标与截断续写
 |-- test_nw37_r3_v13_compensation_and_archive.py         # R1-R3 v13 日志提交后补偿防护、同技能操作串行门、会话任务不完整扫描拒绝与终态跳过归档
-|-- test_nw37_r3_watch_state_read_and_binding.py         # R3 json_io 直读异常不误判缺失与监听状态合并采纳传输绑定及轮询周期
 `-- test_nw37_r3_claim_read_boundary.py                  # R3 认领续租遇到线程读取瞬态 I/O 异常走租约重试、不误判线程缺失中断
 ```
 
@@ -815,8 +821,6 @@ agent_py_agent/
     |   |-- transcript_index_gc.py        # W3 清理指向已删除会话或孤儿偏移量的转录二级索引条目
     |   |-- store_ledger_retention.py     # W4 已处理唤醒回执、归档记录与退役线程 guidance 账本的有界留存清理
     |   `-- session_task_retention.py     # W8 已完结并消费报告的 SessionTask 大载荷裁剪与子代理投影/转录留存车道
-    |-- ingestion/
-    |   `-- spool_maintenance.py          # W10 背压下可恢复保证缓冲池（Guarantee Spool）轮转与已发送回执分片维护
     |-- memory_archive/
     |   `-- tool_output_retention.py      # W9 Owner 根级超期工具大输出归档退役与已过期读取状态标记
     |-- memory_store/
@@ -2673,13 +2677,10 @@ B2 启动模式组件（不是实际 C/W ready 证明）：
 
 ```text
 |-- agent_py_agent/agent/auth/configuration.py # CLI/HTTP 共用原配置认证构造与启动拒绝
-|-- agent_py_agent/agent/ingestion/source_credentials.py # 原来源 fetch 的当前 owner/TaskCredential 授权
 |-- agent_py_agent/tests/test_gateway_auth_configuration.py # 实际生命周期零凭据及非法 IM 共享档拒绝
 |-- agent_py_agent/tests/test_gateway_header_ambiguity.py # 重复认证/身份头真实 HTTP 拒绝
 |-- agent_py_agent/tests/test_host_secret_environment_boundary.py # 准确 SecretRef 名冻结与真实命令环境
 |-- agent_py_agent/tests/test_owner_network_policy_integrity.py # 策略损坏及活实例主子孙网络封顶
-|-- agent_py_agent/tests/test_ingestion_secret_scope.py # 宿主秘密、同源跳转和回显原入口拒绝
-|-- agent_py_agent/tests/test_ingestion_task_credential_scope.py # 私人卡、任务/监控/子孙/恢复精确授权
 |-- docs/design/OWNER_NETWORK_POLICY_INTEGRITY.md # 当前文件与创建期权限交集边界
 |-- docs/design/WATCH_SOURCE_SECRET_AUTHORITY.md # 无新秘密账的来源凭据注入及恢复限制
 `-- docs/tasks/IM_SOURCE_SECRET_SECURITY_HANDOFF.md # 合成攻击与合法私人凭据回归证据
@@ -3638,7 +3639,6 @@ agent_py_agent/
 |   |   |-- task_run_closeout.py        # TaskRun唯一领域收口；准确输入退休仅cancelled执行账，未知和活动树保持
 |   |   |-- runtime_wake.py             # Count0/W共用原DB单行到期效果，quota与claim窗口保护
 |   |   |-- capability_selection_state.py # 原任务内的一次选包标记校验，不另建账
-|   |   |-- store_audits.py             # Audit 准备、发布修订、终态重开与运行代提交
 |   |   |-- store_guidance.py           # 插话入队、精确认领、权威回执查询与组件组装
 |   |   |-- session_messaging.py        # 会话间消息与派活的权限判定（纯函数，只读结构化身份与开关）
 |   |   |-- wake_poison.py              # 唤醒毒丸判定（纯函数）：尝试结果分类、同因连续段、总上限、两类退避与结案判定
@@ -3836,13 +3836,11 @@ agent_py_agent/
 |   |   |-- strict_json.py              # 包与安装表共用的唯一键、有限数及严格 UTF-8 JSON 读取
 |   |   |-- text_file_window.py          # 普通/按行/字符读取共用的有界编码索引、seek 游标和版本失效
 |   |   |-- file_version.py              # 观察版本与显式写前置条件；不建立任务锁或冒充内核 CAS
-|   |   |-- audit_activation.py        # 显式 `/audit` 前缀 -> guarantee/window 结构化激活
 |   |   `-- tool_output_paths.py       # Memory/工具共用的 owner/task 输出归档与索引路径权威
 |   |-- concurrency/                   # 重试/退避（jittered backoff）、锁、per-thread 协作中断
 |   |   `-- restart_gate.py            # 安全重启工具关口：排空时新副作用工具停在领取前，统计执行中工具数
 |   |-- owner_object_store.py          # scale owner PG/RLS manifest + versioned S3，Pod 盘只作缓存
 |   |-- scale_runtime.py               # scale role/release channel/S3 配置 fail-closed
-|   |-- continuous_monitor_entry.py    # 真实 wall-clock 异构来源 proof 长守入口
 |   |-- contracts/                     # 安全/协议/错误分类与格式校验合同；无旧任务质量 acceptance 判官
 |   |   |-- memory_vocabulary.py      # 候选和日记的持久枚举，供存储校验与 CLI 参数共用
 |   |   |-- skill_proposal_status.py   # Skill 提案持久状态，供业务校验与 CLI 参数共用
@@ -4998,7 +4996,6 @@ docs/
 - `agent_py_agent/tests/test_conversation_message_scan.py`：冻结尾界、页预算、迟到追加、坏行回滚与大历史低内存幂等验证。
 - `agent_py_agent/agent/conversation/store_messages.py`：`store.messages` 保持原 append-only 账本、幂等锁和字节游标；只通过显式能力校验线程及更新活动时间。
 - `agent_py_agent/agent/conversation/store_tasks.py`：`store.tasks` 保存原任务关联和线程活动索引，沿原顺序更新工作区投影并关闭终态进度；不建立第二套任务状态。
-- `agent_py_agent/agent/conversation/store_audits.py`：`store.audits` 直接实现 Audit 准备、发布和重启操作，共用 `tasks` 的命名锁、任务锁和索引更新；无旧方法转发。
 - `agent_py_agent/agent/conversation/store_guidance.py`：`store.guidance` 组装插话领域并提供入队、认领和查询；唯一外部写能力是注入消息幂等追加。
 - `agent_py_agent/agent/conversation/store_guidance_records.py`：插话回执及校验的唯一格式定义，保留显式旧数据迁移规则，不负责落盘。
 - `agent_py_agent/agent/conversation/store_guidance_ledger.py`：`guidance.ledger` 共用原目录与精确回合锁，读取回执并修复队列、回合及输入反查投影。

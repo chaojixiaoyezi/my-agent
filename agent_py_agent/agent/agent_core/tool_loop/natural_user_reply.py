@@ -64,7 +64,7 @@ def pending_natural_user_reply(params: ToolLoopExecuteParams) -> dict[str, objec
 #   提示词最尾；否则 MiniMax 等模型会把“写一句回执”错当成“重新执行原任务”，
 #   并再次吐出工具协议。结构化回复事实必须作为唯一末尾 UserTurn 进入
 #   native wire；CacheStructuredPrompt.canonical_user_turn 只是诊断副本，不能代替真实 messages。
-#   委派协调与 Audit 回执须保留原真实输入和执行证据，让 provider 正常确认投递；其它阶段保持薄视图。
+#   委派协调回执须保留原真实输入和执行证据，让 provider 正常确认投递；其它阶段保持薄视图。
 # 函数用途: 构造零工具的表达参数，保留需要确认的真实历史，不重新执行业务。
 def natural_user_reply_model_params(params: ToolLoopExecuteParams) -> ToolLoopExecuteParams:
     """Return a deliberately thin no-tools view for one user-facing model reply."""
@@ -74,8 +74,6 @@ def natural_user_reply_model_params(params: ToolLoopExecuteParams) -> ToolLoopEx
     guidance = _reply_guidance(phase)
     kind = str(phase.get("kind") or "")
     preserve_execution_evidence = kind in {
-        "audit_prepare_pending",
-        "audit_prepare_result",
         "subagents_active", "delegated_result", "delegated_failure",
     }
     return fast_replace(
@@ -369,14 +367,6 @@ def _reply_runtime_state(kind: str) -> tuple[str, str, str]:
         return "unfinished", "BACKGROUND_PROCESS_ACTIVE", "process_session_lifecycle"
     if kind == "delegated_failure":
         return "failed", "DELEGATED_WORK_FAILED", "im_delegation"
-    if kind == "named_work_active":
-        return "unfinished", "NAMED_WORK_ACTIVE", "conversation_task"
-    if kind in {"named_work_incomplete", "named_work_activation_incomplete"}:
-        return "unfinished", "NAMED_WORK_INCOMPLETE", "conversation_task"
-    if kind == "audit_prepare_pending":
-        return "ok", "AUDIT_PREPARE_PENDING", "conversation_task"
-    if kind == "audit_prepare_result":
-        return "ok", "AUDIT_PREPARE_RESULT", "conversation_task"
     return "ok", kind, "model_user_reply"
 
 
@@ -441,11 +431,6 @@ def _reply_guidance(phase: dict[str, object]) -> str:
         "应当说明工作会按当前要求自行继续。"
         "reply_is_interim=false 且 task_continues_without_more_user_input=false 表示这一轮已经结束，"
         "不得声称稍后会自动继续、正在后台启动或之后会自行回报。"
-        "如果 named_work 包含 Audit prepare 结果，只能按 update_applied、"
-        "source_binding_change_applied、applied_source_ids 和 effective_source_ids 陈述；"
-        "source_binding_change_applied=false 时不得声称本轮新增、更新或准备好了来源绑定。"
-        "source_access_verified=true 表示程序已经核对了本轮成功的真实来源探针并据此发布绑定；"
-        "此时不得声称没有访问、没有测试或无法测试该来源。"
         "turn_execution.presentation_only=true 表示当前只是在把已经发生的主轮事实写成用户回复，"
         "本表达轮故意没有工具，不能据此声称主轮没有工具或要求用户提供工具；"
         "tool_execution_observed=true 或 successful_operation_count>0 时，必须承认本轮已经发生了工具执行，"

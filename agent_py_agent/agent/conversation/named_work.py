@@ -56,16 +56,16 @@ class StopNamedWorkTool(BaseTool):
         hints=ToolModelHints(
             category="conversation",
             use_cases=(
-                "The user explicitly asks to stop or cancel an exact named Audit or Goal",
-                "用户说停止某个已命名的长期审计或目标",
+                "The user explicitly asks to stop or cancel an exact named Goal",
+                "用户说停止某个已命名的长期目标",
             ),
             avoid_when=(
                 "The user asks to stop only the current reply",
                 "The user did not identify an exact persistent work name",
             ),
-            keywords=("stop named audit", "stop named goal", "cancel persistent work", "停止命名审计", "取消命名目标"),
+            keywords=("stop named goal", "cancel persistent work", "取消命名目标"),
             default_deferred=True,
-            deferred_summary="停止或取消当前会话里点名的一个持续目标或审计",
+            deferred_summary="停止或取消当前会话里点名的一个持续目标",
         ),
     )
     runtime_policy = ToolRuntimePolicy(
@@ -168,11 +168,7 @@ def stop_named_conversation_work(
                 selected_name,
                 error_code=error_code,
             )
-        # LLM: Named-work closure and Audit source-open commit share the exact
-        # task transition guard.  Whichever transition wins first leaves one
-        # durable authority for the loser to observe; a late source cannot
-        # escape the watch-close snapshot after its parent was cancelled.
-        # 函数用途: 串行化命名任务终止与来源正式启用，堵住 clear 同时 open 的漏网子代理。
+        # 使用原任务锁同步更新终态与执行停止。
         with store.tasks.transition_guard(task_id):
             _cancel_task_projection(store, task_id)
             _disable_task_policies(store, task_id)
@@ -311,24 +307,8 @@ def _cancel_named_work_subagents_async(
                 task = agent.subagents.load(run_id)
             except Exception:
                 continue
-            is_audit_source = _is_audit_source_worker(task)
-            if kind == "audit":
-                if not _audit_worker_can_stop_after_clear(
-                    agent,
-                    task,
-                    task_id=task_id,
-                ):
-                    continue
-            # A source runner can finish after the watch is durably closed but
-            # before this asynchronous tree walk reaches it.  BLOCKED/DONE is
-            # therefore not an escape hatch from exact named Audit clear:
-            # typed source workers whose exact watch is closed are projected
-            # to CANCELLED even if their final model turn arrived late.
             if task_status_in(getattr(task, "status", ""), SUBAGENT_ENDED_STATUSES):
-                if kind != "audit" or not is_audit_source:
-                    continue
-                if str(getattr(task, "status", "") or "").upper() == "CANCELLED":
-                    continue
+                continue
             try:
                 cancel_subagent_task(
                     agent,
@@ -346,51 +326,6 @@ def _cancel_named_work_subagents_async(
         name=f"clear-named-work-{task_id}",
         daemon=True,
     ).start()
-
-
-def _is_audit_source_worker(task: object) -> bool:
-    from ..common.audit_activation import (
-        structured_audit_source_worker_attributes,
-    )
-
-    return structured_audit_source_worker_attributes(
-        getattr(task, "attributes", {}) or {}
-    )
-
-
-def _audit_worker_can_stop_after_clear(
-    agent: object,
-    task: object,
-    *,
-    task_id: str,
-) -> bool:
-    """Fail closed only for typed source workers whose exact watch is not closed."""
-    from ..common.audit_activation import (
-        AUDIT_SOURCE_WATCH_ID_ATTR,
-        structured_audit_source_worker_attributes,
-    )
-
-    attrs = getattr(task, "attributes", {}) or {}
-    if not structured_audit_source_worker_attributes(attrs):
-        return True
-    owner_home = str(
-        getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
-        or ""
-    ).strip()
-    watch_id = str(attrs.get(AUDIT_SOURCE_WATCH_ID_ATTR) or "").strip()
-    if not owner_home or not watch_id:
-        return False
-    from pathlib import Path
-
-    from ..ingestion.watch_state import load_state
-
-    state = load_state(Path(owner_home), watch_id)
-    return bool(
-        state is not None
-        and state.closed
-        and state.audit_guarantee
-        and state.audit_root_task_id == task_id
-    )
 
 
 def _append_interrupt_target(targets: list[str], seen: set[str], raw_name: object) -> None:
@@ -621,10 +556,7 @@ def active_task_runtime_interrupt_names(
     return tuple(targets)
 
 
-# LLM: This is the single runtime-stop path for one already-resolved durable
-# work id. Audit watches are closed before descendant discovery, preventing a
-# concurrent source-worker ensure from escaping the cancellation snapshot.
-# 函数用途: 在任务名称已经解析成稳定 task_id 后，按类型停止它的运行现场；Audit 会先关来源再取消整棵子代理树。
+# 停止动作只中断已解析工作及其活跃执行；旧审计资料由原 owner 保留。
 def stop_named_work_runtime(
     agent: object,
     *,
@@ -632,11 +564,11 @@ def stop_named_work_runtime(
     kind: str,
     spare_interrupt_name: str = "",
     spare_interrupt_names: Iterable[str] = (),
-) -> tuple[str, ...]:
+) -> None:
     selected_task = str(task_id or "").strip()
     selected_kind = str(kind or "").strip().lower()
     if not selected_task or selected_kind not in {"audit", "goal"}:
-        return ()
+        return
     spared = {
         clean
         for raw in (spare_interrupt_name, *spare_interrupt_names)
@@ -654,41 +586,10 @@ def stop_named_work_runtime(
         seen.add(target)
         interrupt_by_name(target)
     _interrupt_registry(agent, selected_task)
-    closed_watches = (
-        close_named_audit_watches(agent, selected_task)
-        if selected_kind == "audit"
-        else ()
-    )
     _cancel_named_work_subagents_async(
         agent,
         selected_task,
         kind=selected_kind,
-    )
-    return closed_watches
-
-
-# LLM: Audit watch selection is delegated to the ingestion ledger and uses only the exact typed root task id.
-# 函数用途: 命名 Audit 被停止时关闭它自己的数据流；原始 spool/archive 保留，不影响同用户其他 Audit。
-def close_named_audit_watches(
-    agent: object,
-    task_id: str,
-    *,
-    reason: str = "named_audit_clear",
-) -> tuple[str, ...]:
-    owner_home = str(
-        getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
-        or ""
-    ).strip()
-    if not owner_home or not str(task_id or "").strip():
-        return ()
-    from pathlib import Path
-
-    from ..ingestion.watch_state import close_audit_watches_for_task
-
-    return close_audit_watches_for_task(
-        Path(owner_home),
-        task_id,
-        reason=reason,
     )
 
 
@@ -719,7 +620,6 @@ __all__ = [
     "NamedWorkStopResult",
     "StopNamedWorkTool",
     "active_task_runtime_interrupt_names",
-    "close_named_audit_watches",
     "stop_named_work_runtime",
     "stop_named_conversation_work",
 ]

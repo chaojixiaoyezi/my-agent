@@ -179,8 +179,8 @@ def _media_tuple(value: object) -> tuple[dict, ...]:
     return tuple(dict(item) for item in value)
 
 
-# LLM: 参数保存执行快照和原用户输入运输事实；original_prompt必须与既有typed任务匹配，client_message_id只作幂等，不授owner/路由权。审批和富transcript仍显式opt-in。
-# 类用途: 描述一次请求及原始命令、会话、附件引用和交互能力，避免UI剥slash后丢失任务语义。
+# LLM: 参数保存执行快照和原用户输入运输事实；original_prompt必须与待提交正文一致，client_message_id只作幂等，不授owner/路由权。审批和富transcript仍显式opt-in。
+# 类用途: 描述一次请求及原始输入、会话、附件引用和交互能力。
 @dataclass
 class GatewayAskParams:
     prompt: str
@@ -196,7 +196,6 @@ class GatewayAskParams:
     channel_chat_type: str = ""
     channel_chat_id: str = ""
     agent: SimpleAgent | None = field(default=None, repr=False)
-    system_task: dict[str, object] | None = None
     interactive_approvals: bool = False
     rich_transcript: bool = False
     input_media: tuple[dict, ...] = ()
@@ -225,7 +224,7 @@ def submit_gateway_ask(
         from .request_http_client import submit_authenticated_ask
 
         return submit_authenticated_ask(paths, params, submit_request, on_request_allocated)
-    prompt, system_task = _normalized_gateway_prompt(params)
+    prompt = _normalized_gateway_prompt(params.prompt)
     request_id = new_gateway_request_id()
     payload = {
         "id": request_id,
@@ -253,8 +252,6 @@ def submit_gateway_ask(
     }
     if params.resume_context is not None:
         payload["resume_context"] = bool(params.resume_context)
-    if system_task:
-        payload["system_task"] = system_task
     workspace = gateway_request_workspace_payload(
         params.workspace_root,
         params.workspace_roots,
@@ -283,26 +280,18 @@ def submit_gateway_ask(
     return request_id, request_path, response_path
 
 
-# LLM: 普通自然语言不加载控制运行时；显式 slash 按公共判据校验，插件命名空间不能写入普通队列。
-# 函数用途: 规范正文及既有持续任务载荷，在创建请求前拒绝必须经命令入口处理的输入。
-def _normalized_gateway_prompt(params: GatewayAskParams) -> tuple[str, dict[str, object]]:
-    prompt = str(params.prompt or "").strip()
-    system_task = dict(params.system_task or {})
+# 函数用途: 在分配请求前拒绝必须交给控制入口的斜杠命令。
+def _normalized_gateway_prompt(value: str) -> str:
+    prompt = str(value or "").strip()
     if not prompt.startswith("/"):
-        return prompt, system_task
-    from ..command_catalog import system_slash_command_name
-    from ..conversation.control_commands import parse_conversation_task_command
+        return prompt
+    from ..command_catalog import system_slash_command_name, unavailable_command_message
 
-    if not system_task:
-        task_command = parse_conversation_task_command(prompt)
-        if task_command is not None:
-            if not task_command.valid:
-                raise ValueError(task_command.usage)
-            prompt = task_command.prompt
-            system_task = task_command.to_request_payload()
-    if system_slash_command_name(prompt):
+    if command_name := system_slash_command_name(prompt):
+        if command_name == "audit":
+            raise ValueError(unavailable_command_message(command_name))
         raise ValueError("系统命令不能作为普通 Gateway 请求提交，请使用对应控制入口")
-    return prompt, system_task
+    return prompt
 
 
 # LLM: 会话路由只读取 typed 参数和共享通道常量；session id 不得从 prompt 或 UI 文案推断。

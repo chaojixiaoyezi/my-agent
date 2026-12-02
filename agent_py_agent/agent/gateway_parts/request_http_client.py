@@ -5,7 +5,6 @@ from __future__ import annotations
 import json
 import urllib.error
 import urllib.request
-from dataclasses import replace
 from typing import TYPE_CHECKING
 
 from ..settings.config import AgentConfig
@@ -31,20 +30,17 @@ class GatewayAskSubmissionUnconfirmed(TimeoutError):
         )
 
 
-# LLM: raw来源必须与原typed任务解析完全一致；display_text和客户端system_task不能绕过服务端重解析。
-# 函数用途: 核原始用户输入运输事实，缺slash来源时明确拒绝而非静默丢任务属性。
+# 函数用途: 核对原始输入与待提交正文，避免客户端显示文案替代用户输入。
 def _original_ask_prompt(params: GatewayAskParams) -> str:
     from .request_client import _normalized_gateway_prompt
 
     raw = params.original_prompt if params.original_prompt is not None else params.prompt
     if not isinstance(raw, str):
         raise ValueError("Gateway原始输入必须是文字。")
-    prompt, actual = _normalized_gateway_prompt(replace(params, prompt=raw, system_task=None))
-    expected_prompt, _ = _normalized_gateway_prompt(params)
-    expected_task = dict(params.system_task or {})
-    if prompt != expected_prompt or (expected_task and actual != expected_task):
-        raise ValueError("Gateway任务命令缺少匹配的原始输入，请重新提交原命令。")
-    return raw.strip()
+    prompt = _normalized_gateway_prompt(raw)
+    if prompt != _normalized_gateway_prompt(params.prompt):
+        raise ValueError("Gateway 原始输入与待提交正文不一致，请重新提交原始输入。")
+    return prompt
 
 
 # LLM: 仅沿原params通道/会话/附件快照建立HTTP body；queue是明确新回合意图，权限、归属与实际C准备均留宿主。

@@ -404,8 +404,7 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="原状态、版本或目标与当前请求不一致；读取准确记录并保留已有执行事实，修正后由原入口继续，不补造状态或重放旧控制。",
     ) for code in (
-        "ASSET_REVISION_CONFLICT", "AUDIT_CURSOR_MISSING", "AUDIT_NO_PUBLISHED_SOURCES",
-        "AUDIT_SOURCE_IDENTITY_UNAVAILABLE", "AUDIT_SOURCE_WATCH_CLOSED", "EXPIRED_TARGET_TURN",
+        "ASSET_REVISION_CONFLICT", "AUDIT_CURSOR_MISSING", "EXPIRED_TARGET_TURN",
         "GATEWAY_REQUEST_IDENTITY_CONFLICT", "IDEMPOTENCY_CONFLICT", "IM_INTERACTION_ALREADY_HANDLED",
         "IM_INTERACTION_IN_PROGRESS", "PLUGIN_NOT_ENABLED", "PROCESS_SESSION_NOT_FOUND",
         "RESOURCE_NOT_FOUND", "SCHEDULER_MISFIRE_GRACE_EXPIRED", "SCHEDULER_TASK_UNAVAILABLE",
@@ -435,11 +434,10 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recovery_hint="原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
     ) for code in (
         "ADAPTER_MESSAGE_LOAD_ERROR", "AUDIT_CURSOR_LOCK_UNAVAILABLE", "AUDIT_GROUP_UNAVAILABLE",
-        "AUDIT_READ_FAILED", "AUDIT_SOURCE_WORKER_CREATE_FAILED", "BROKER_UNAVAILABLE",
+        "AUDIT_READ_FAILED", "BROKER_UNAVAILABLE",
         "CLIENT_HISTORY_LOAD_FAILED", "DATASOURCE_SCHEMA_FAILED", "DISPLAY_ARCHIVE_UNAVAILABLE",
         "DISPLAY_ARCHIVE_WRITE_FAILED", "GATEWAY_REQUEST_LOAD_ERROR", "GATEWAY_RESPONSE_LOAD_ERROR",
-        "GATEWAY_UNAVAILABLE", "HARVESTER_LEASE_UNAVAILABLE", "HARVESTER_LEASE_UNREADABLE",
-        "HOST_V2_REQUIRED", "IM_CONTROL_RESPONSE_INVALID", "IM_CONTROL_TRANSPORT_UNAVAILABLE",
+        "GATEWAY_UNAVAILABLE", "HOST_V2_REQUIRED", "IM_CONTROL_RESPONSE_INVALID", "IM_CONTROL_TRANSPORT_UNAVAILABLE",
         "IM_INTERACTION_HOST_UNAVAILABLE", "PARENT_WAIT_LOAD_ERROR", "SANDBOX_RESOURCE_GUARD_FAILED",
         "TOOL_REFERENCE_READ_FAILED", "WORKFLOW_CONCURRENCY_IDENTITY_UNAVAILABLE",
     )},
@@ -1582,7 +1580,7 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         retryable=False,
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
         recovery_hint=(
-            "名称同时匹配多个持久工作项；补充 kind=audit 或 kind=goal 后重试，"
+            "名称同时匹配多个持久工作项；明确选择要停止的工作种类后重试，"
             "不得批量停止或按自然语言猜测。"
         ),
     ),
@@ -1867,212 +1865,6 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recovery_hint=(
             "目标当前没有可消费消息的执行轮；先等待权威状态进入运行/待运行/可纠偏阻塞态，"
             "或通过既有恢复链路恢复后再发送。"
-        ),
-    ),
-    "AUDIT_SOURCE_WORKER_SYSTEM_MANAGED": ErrorContract(
-        code="AUDIT_SOURCE_WORKER_SYSTEM_MANAGED",
-        category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "不要重试通用取消，也不要重建同一来源；让 Audit 租约控制器接管。"
-            "只有精确命名 Audit clear 或父任务终止可以关闭该来源工作者。"
-        ),
-    ),
-    "AUDIT_PARENT_INACTIVE": ErrorContract(
-        code="AUDIT_PARENT_INACTIVE",
-        category="orchestration",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint=(
-            "命名 Audit 已停止或结束；不要重试来源 open，也不能复活旧工作者。"
-            "如需继续，应由用户启动或续接一个仍有效的命名 Audit。"
-        ),
-    ),
-    "AUDIT_PARENT_STATE_UNAVAILABLE": ErrorContract(
-        code="AUDIT_PARENT_STATE_UNAVAILABLE",
-        category="state",
-        retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint=(
-            "父 Audit 的结构化任务账暂时不可读；保持来源关闭并稍后重试，"
-            "不得绕过状态账直接采集或创建工作者。"
-        ),
-    ),
-    "AUDIT_SOURCE_TASK_CONTEXT_UNAVAILABLE": ErrorContract(
-        code="AUDIT_SOURCE_TASK_CONTEXT_UNAVAILABLE",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint=(
-            "当前来源叶子任务缺少创建时的完整来源说明；不要从 URL、旧 verdict 或兄弟来源"
-            "猜测任务。由 Audit 协调者用原来源资料重新建立这一条来源工作者。"
-        ),
-    ),
-    "AUDIT_PREPARE_SCOPE_REQUIRED": ErrorContract(
-        code="AUDIT_PREPARE_SCOPE_REQUIRED",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "publish_audit_update 只在当前精确命名的 /audit <name> prepare 轮次可用；"
-            "不要从普通聊天、其他 Audit 或自然语言名称猜测目标。"
-        ),
-    ),
-    "AUDIT_VALIDATION_EVIDENCE_INVALID": ErrorContract(
-        code="AUDIT_VALIDATION_EVIDENCE_INVALID",
-        category="state",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint=(
-            "validation_status=passed 必须引用当前 Audit 工作区内真实存在的文件，或当前 Audit "
-            "已登记且成功的外置工具产物；使用工具返回的原始路径或 artifact_ref，不能编造 call id。"
-        ),
-    ),
-    "AUDIT_UPDATE_CONFLICT": ErrorContract(
-        code="AUDIT_UPDATE_CONFLICT",
-        category="state",
-        retryable=True,
-        recommended_action=RecoveryAction.RETRY.value,
-        recovery_hint=(
-            "发布期间命名 Audit 状态发生并发变化；重新读取这一精确 Audit 的当前状态，"
-            "确认仍处于 prepare 后再重试一次，不得覆盖其他修订。"
-        ),
-    ),
-    "AUDIT_PREPARE_ALREADY_PUBLISHED": ErrorContract(
-        code="AUDIT_PREPARE_ALREADY_PUBLISHED",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "当前 prepare 轮次已经原子发布；不要在同一轮重复调用 publish_audit_update。"
-            "直接完成当前回复；若用户之后提出新变化，等待新的 /audit <name> prepare 轮次。"
-        ),
-    ),
-    "AUDIT_SOURCE_BINDINGS_INVALID": ErrorContract(
-        code="AUDIT_SOURCE_BINDINGS_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "source_bindings 只接受已经验证过的开放世界传输事实；按工具 Schema 修正结构、"
-            "source_id、URL 或游标绑定后，引用同一 Audit 的真实验证证据重试。"
-            "source_profile_ref 是可选的普通工作区资料，不是发布来源的硬门；"
-            "若填写则必须确实位于当前 Audit 工作区，不能借用另一个 Audit 的来源。"
-            "增量 HTTP 的请求游标位置属于 http_request.cursor_binding，也可以由 URL 中的"
-            "任意参数名=<next> 明确表达；cursor_field 只表示响应里的游标字段。"
-        ),
-    ),
-    "AUDIT_SOURCE_UPDATE_MODE_INVALID": ErrorContract(
-        code="AUDIT_SOURCE_UPDATE_MODE_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "source_update_mode 只能是 upsert 或 replace。逐个增加/更新来源用 upsert；"
-            "只有当前 source_probe_refs 明确代表完整有效来源集合时才用 replace。"
-        ),
-    ),
-    "AUDIT_SOURCE_PROBE_REFS_INVALID": ErrorContract(
-        code="AUDIT_SOURCE_PROBE_REFS_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_EVIDENCE_REFS.value,
-        recovery_hint=(
-            "source_probe_refs 只能使用当前精确命名 Audit 准备轮中，"
-            "watch_stream(action=open) 成功返回的原始 watch_id。"
-            "不要编造、修改、跨 Audit 复用或重复提交 watch_id；若探针状态不完整，"
-            "按现场请求重新 open，再原样提交返回编号。"
-        ),
-    ),
-    "AUDIT_SOURCE_BINDING_CONFLICT": ErrorContract(
-        code="AUDIT_SOURCE_BINDING_CONFLICT",
-        category="authorization",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "当前叶子已经按 source_id 绑定到一条已发布来源；只调用 watch_stream(action=open)，"
-            "让运行时补入传输参数，不要重写 URL、请求体、游标、来源编号或文档引用。"
-        ),
-    ),
-    "AUDIT_SOURCE_REBIND_REQUIRED": ErrorContract(
-        code="AUDIT_SOURCE_REBIND_REQUIRED",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint=(
-            "已运行来源的地址、推进方式或文件记录边界发生改变；不能让旧 source_id "
-            "静默继承旧游标。由 Audit 协调者保留旧来源记录，并用新 source_id 重新发布来源。"
-        ),
-    ),
-    "AUDIT_DELIVERY_REF_INVALID": ErrorContract(
-        code="AUDIT_DELIVERY_REF_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "当前判断没有绑定到仍有效的 pull 交付批次；重新 pull 剩余欠账，"
-            "原样使用新 delivery_ref 和 verdict_token 后再提交，不能猜测或复用旧引用。"
-        ),
-    ),
-    "AUDIT_VERDICT_IDENTITY_MODE_INVALID": ErrorContract(
-        code="AUDIT_VERDICT_IDENTITY_MODE_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "同一次 verdict 只能使用当前批 verdict_token，或统一使用显式 ack_id；"
-            "不能混合两种身份、同时携带或遗漏逐条身份。"
-        ),
-    ),
-    "AUDIT_VERDICT_SHAPE_INVALID": ErrorContract(
-        code="AUDIT_VERDICT_SHAPE_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "verdicts 必须是逐条对象数组，并满足工具 Schema 中的字段类型；"
-            "按当前 pull 返回的记录逐条修正结构后重交，不能提交批量默认值。"
-        ),
-    ),
-    "AUDIT_VERDICT_TOKEN_COVERAGE_INVALID": ErrorContract(
-        code="AUDIT_VERDICT_TOKEN_COVERAGE_INVALID",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "本次提交含重复或不属于当前 pull 的 verdict_token；"
-            "重新 pull 当前欠账，并只逐条原样复制同一批仍有效的 token。"
-        ),
-    ),
-    "AUDIT_EFFECTIVE_PROMPT_HOST_MARKER_FORBIDDEN": ErrorContract(
-        code="AUDIT_EFFECTIVE_PROMPT_HOST_MARKER_FORBIDDEN",
-        category="validation",
-        retryable=True,
-        recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
-        recovery_hint=(
-            "生效说明只能保存派生运行要求；移除宿主标题、用户原文区和生命周期区后，"
-            "在同一 prepare 轮重新发布。"
-        ),
-    ),
-    "AUDIT_RUN_EPOCH_MISMATCH": ErrorContract(
-        code="AUDIT_RUN_EPOCH_MISMATCH",
-        category="state",
-        retryable=False,
-        recommended_action=RecoveryAction.STOP.value,
-        recovery_hint=(
-            "当前来源工作者属于已被新一轮 Audit 取代的 run epoch；停止旧工作者，"
-            "不得重试旧游标或把旧结论写入当前轮。"
-        ),
-    ),
-    "AUDIT_SOURCE_WORKER_WORKSPACE_MIGRATION_PENDING": ErrorContract(
-        code="AUDIT_SOURCE_WORKER_WORKSPACE_MIGRATION_PENDING",
-        category="state",
-        retryable=True,
-        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint=(
-            "来源工作者仍在安全迁移到当前 Audit 工作区；保留现有 run 和账本，"
-            "等待其空闲后由运行时继续迁移，不要并发重建。"
         ),
     ),
     "OWNER_SCOPE_UNAVAILABLE": ErrorContract(

@@ -345,7 +345,6 @@ def _run_bound_subagent_worker(worker, params):
         worker,
         params.run_id,
         result,
-        timeout_seconds=params.timeout_seconds,
     )
     settle_resumable_worker_slice(worker, params.run_id, result, attempt_id=attempt_id, dry_run=params.dry_run)
     _continue_pending_run_after_session(worker, params.run_id, attempt_id=attempt_id)
@@ -703,19 +702,7 @@ def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *
 
     thread = threading.Thread(target=_target, daemon=True)
     thread.start()
-    try:
-        task = worker.subagents.load(params.run_id)
-    except (AttributeError, OSError, TypeError, ValueError):
-        task = None
-    if _uses_inactivity_timeout(task):
-        _join_until_inactive(
-            worker,
-            params.run_id,
-            thread,
-            idle_timeout_seconds=params.timeout_seconds,
-        )
-    else:
-        thread.join(params.timeout_seconds)
+    thread.join(params.timeout_seconds)
     if thread.is_alive():
         return _close_timed_out_worker(worker, params, attempt_id, thread, timeout_requested, interrupt_name)
     if "error" in payload:
@@ -756,85 +743,10 @@ def _record_original_timeout(worker, params, attempt_id):
     return result
 
 
-def _uses_inactivity_timeout(task: object) -> bool:
-    from ...common.audit_activation import (
-        structured_audit_supervised_worker_attributes,
-    )
-
-    return structured_audit_supervised_worker_attributes(
-        getattr(task, "attributes", {}) or {}
-    )
-
-
-def _join_until_inactive(
-    worker: object,
-    run_id: str,
-    thread: threading.Thread,
-    *,
-    idle_timeout_seconds: float,
-) -> None:
-    """Wait for one Audit attempt, timing out only after no real activity.
-
-    Model stream chunks and persisted successful tool progress are the two
-    authoritative activity sources.  Runner-session heartbeats are omitted:
-    they prove only that the host loop is alive, not that work is advancing.
-    """
-
-    idle_timeout = max(0.01, float(idle_timeout_seconds or 0.0))
-    poll_seconds = min(1.0, max(0.01, idle_timeout / 10.0))
-    last_activity = time.monotonic()
-    previous = _runner_activity_token(worker, run_id)
-    while thread.is_alive():
-        thread.join(poll_seconds)
-        if not thread.is_alive():
-            return
-        current = _runner_activity_token(worker, run_id)
-        if current != previous:
-            previous = current
-            last_activity = time.monotonic()
-            continue
-        if time.monotonic() - last_activity > idle_timeout:
-            # Close the tiny sample/check race: a stream chunk can arrive
-            # after the snapshot above but before the timeout comparison.
-            latest = _runner_activity_token(worker, run_id)
-            if latest != current:
-                previous = latest
-                last_activity = time.monotonic()
-                continue
-            return
-
-
-def _runner_activity_token(worker: object, run_id: str) -> tuple[object, ...]:
-    ledger = getattr(worker, "_model_call_ledger", None)
-    records = getattr(ledger, "records", None)
-    model_activity: tuple[tuple[object, ...], ...] = ()
-    if callable(records):
-        try:
-            model_activity = tuple(
-                (
-                    str(getattr(record, "call_id", "") or ""),
-                    str(getattr(record, "status", "") or ""),
-                    float(getattr(record, "last_activity_at", 0.0) or 0.0),
-                )
-                for record in records()
-                if not run_id or str(getattr(record, "run_id", "") or "") == run_id
-            )
-        except (AttributeError, TypeError, ValueError):
-            model_activity = ()
-    try:
-        task = worker.subagents.load(run_id)
-        tool_progress = float(getattr(task, "last_progress_at", 0.0) or 0.0)
-    except (AttributeError, OSError, TypeError, ValueError):
-        tool_progress = 0.0
-    return (model_activity, tool_progress)
-
-
 def _reconcile_timed_out_runner(
     worker,
     run_id: str,
     result: SubAgentRunnerResult,
-    *,
-    timeout_seconds: float = 0.0,
 ) -> SubAgentRunnerResult:
     """Make the authoritative timeout win after the session heartbeat stops."""
     if str(result.status or "").upper() != "TIMEOUT":
@@ -842,30 +754,6 @@ def _reconcile_timed_out_runner(
     task = worker.subagents.load(run_id)
     if str(task.status or "").upper() in {"ABANDONED", "CANCELLED", "TAKEN_OVER"} or task.takeover_by:
         return result
-    from ...common.audit_activation import (
-        structured_audit_source_binding_attributes,
-        structured_audit_source_worker_attributes,
-    )
-
-    if structured_audit_source_worker_attributes(
-        getattr(task, "attributes", {}) or {}
-    ):
-        return _reconcile_audit_source_worker_slice(
-            worker,
-            task,
-            result,
-            timeout_seconds=timeout_seconds,
-        )
-    if structured_audit_source_binding_attributes(
-        getattr(task, "attributes", {}) or {}
-    ):
-        binding_result = _reconcile_audit_source_binding_slice(
-            worker,
-            task,
-            result,
-        )
-        if binding_result is not None:
-            return binding_result
     now = time.time()
     task.status = "TIMEOUT"
     task.verification_status = result.verification_status or "UNVERIFIED"
@@ -882,116 +770,4 @@ def _reconcile_timed_out_runner(
     task.updated_at = now
     task.heartbeat_at = now
     worker.subagents.save(task)
-    return result
-
-
-# LLM: A timed-out Audit source runner loses its attempt and ephemeral lease,
-# while the durable watch, pending ACKs and stable worker task remain canonical.
-# 函数用途: 来源子代理卡死或工作片到期时原地续派；窗口已结束且欠账清零则结构化完成。
-def _reconcile_audit_source_worker_slice(
-    worker,
-    task,
-    result: SubAgentRunnerResult,
-    *,
-    timeout_seconds: float = 0.0,
-) -> SubAgentRunnerResult:
-    from ...ingestion.source_worker import (
-        record_source_worker_recovery,
-        source_worker_task_incomplete,
-    )
-    from ...subagents.process_control import reclaim_background_start
-
-    now = time.time()
-    incomplete = source_worker_task_incomplete(task, now=now)
-    progressed_at = float(getattr(task, "last_progress_at", 0.0) or 0.0)
-    # record_runner_result() writes runner_last_attempt_at at result time, so it
-    # cannot be reused as this attempt's start boundary here.  The timeout
-    # window is the execution boundary already enforced by the runner.  A
-    # successful tool progress event inside that window proves this was a
-    # bounded slice rotation; no such event means the slice actually stalled.
-    progress_boundary = now - max(0.0, float(timeout_seconds or 0.0))
-    recovery_reason = (
-        "slice_rotation"
-        if timeout_seconds > 0 and progressed_at >= progress_boundary
-        else "runner_timeout"
-    )
-    record_source_worker_recovery(task, reason=recovery_reason, now=now)
-    task.runner_active_attempt_id = ""
-    task.updated_at = now
-    task.failure_type = ""
-    task.runner_last_error = ""
-    if incomplete:
-        task.status = "PENDING"
-        task.verification_status = "UNVERIFIED"
-        task.ended_at = 0.0
-        reclaim_background_start(task)
-        result.ok = False
-        result.status = "PENDING"
-        result.verification_status = "UNVERIFIED"
-        result.message = "Audit source worker slice expired; durable work requeued"
-        log_status = "PENDING"
-    else:
-        task.status = "DONE"
-        task.verification_status = "VERIFIED"
-        task.ended_at = now
-        result.ok = True
-        result.status = "DONE"
-        result.verification_status = "VERIFIED"
-        result.message = "Audit source window complete and backlog settled"
-        log_status = "DONE"
-    worker.subagents.save(task)
-    worker.subagents.actions._append_task_work_log(
-        task,
-        f"audit_source_slice: status={log_status} reason={recovery_reason}",
-    )
-    return result
-
-
-def _reconcile_audit_source_binding_slice(
-    worker,
-    task,
-    result: SubAgentRunnerResult,
-) -> SubAgentRunnerResult | None:
-    """Retry the same pre-binding source run while its named Audit is active."""
-
-    from ...common.audit_activation import (
-        AUDIT_DEADLINE_ATTR,
-    )
-    from ...conversation.authority import CONVERSATION_REQUEST_ID_ATTR
-    from ...ingestion.source_worker import (
-        audit_parent_reconcile_state,
-        record_source_worker_recovery,
-    )
-    from ...subagents.process_control import reclaim_background_start
-
-    attrs = dict(getattr(task, "attributes", {}) or {})
-    now = time.time()
-    try:
-        deadline = float(attrs.get(AUDIT_DEADLINE_ATTR) or 0.0)
-    except (TypeError, ValueError):
-        deadline = 0.0
-    if deadline > 0 and now >= deadline:
-        return None
-    audit_id = str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip()
-    active, _state = audit_parent_reconcile_state(worker, audit_id)
-    if not active:
-        return None
-    record_source_worker_recovery(task, reason="runner_timeout", now=now)
-    task.runner_active_attempt_id = ""
-    task.status = "PENDING"
-    task.verification_status = "UNVERIFIED"
-    task.failure_type = ""
-    task.runner_last_error = ""
-    task.ended_at = 0.0
-    task.updated_at = now
-    reclaim_background_start(task)
-    result.ok = False
-    result.status = "PENDING"
-    result.verification_status = "UNVERIFIED"
-    result.message = "Audit source binding slice expired; same run requeued"
-    worker.subagents.save(task)
-    worker.subagents.actions._append_task_work_log(
-        task,
-        "audit_source_binding_slice: status=PENDING reason=runner_timeout",
-    )
     return result
