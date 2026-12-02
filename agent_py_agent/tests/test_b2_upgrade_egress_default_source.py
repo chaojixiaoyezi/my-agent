@@ -220,3 +220,19 @@ def test_migration_dry_run_then_apply_uses_cas_and_skips_explicit(home):
     assert read_owner_network_authority(home.root, moved.owner_id)[0].mode == "allowlist"
     assert explicit.owner_permissions_json.read_bytes() == explicit_bytes
     assert get_owner_network(home.root, group.owner_id)["source"] == "explicit"
+
+
+# LLM: 真实 Registry 装配必须把部署私网授权同时交给 web_search 与 web_fetch；只给 web_fetch 时检索预检仍按空集合拒绝。
+# 函数用途: 覆盖 Registry bootstrap 把同一份私网授权（静态元组或实时回调）交给两个网络工具。
+def test_registry_bootstrap_hands_private_allowlist_to_web_search(tmp_path):
+    from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
+
+    hosts = ("git.corp.local", "*.corp.local")
+    common = dict(workspace_root=tmp_path, max_chars=1000, max_entries=10, max_matches=10, web_max_chars=1000,
+                  http_timeout=5, catalog_limit=30, retrieval_limit=10, vector_search_enabled=False)
+    tools = ToolRegistry(ToolRegistryParams(**common, allowed_private_hosts=hosts)).tools
+    assert tools["web_search"].allowed_private_hosts == tools["web_fetch"].allowed_private_hosts == hosts
+    live = ["git.corp.local"]
+    tools = ToolRegistry(ToolRegistryParams(**common, allowed_private_hosts_provider=lambda: tuple(live))).tools
+    live.append("*.corp.local")  # 实时回调：装配之后的改动无需重建工具
+    assert tools["web_search"].allowed_private_hosts == hosts

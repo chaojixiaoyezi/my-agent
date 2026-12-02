@@ -136,11 +136,17 @@ def _register_network_tools(registry: Any, params: Any) -> None:
     from .remote_agent_push_tool import RemoteAgentPushTool
 
     registry.register(RemoteAgentPushTool(getattr(params, "remote_push_agent", None), timeout=params.http_timeout))
+    hosts_provider = getattr(params, "allowed_private_hosts_provider", None)
+    # web_search 与 web_fetch 用同一份部署私网授权（可为实时读取回调），预检与逐跳判定一致。
     registry.register(WebSearchTool(
         max_results=params.max_matches, timeout=params.http_timeout,
         gateway_endpoint_config=GatewayEndpointConfig(configured_port=getattr(params, "gateway_port", None)),
+        allowed_private_hosts=(
+            hosts_provider
+            if callable(hosts_provider)
+            else tuple(getattr(params, "allowed_private_hosts", None) or ())
+        ),
     ))
-    hosts_provider = getattr(params, "allowed_private_hosts_provider", None)
     owner_root = getattr(params, "artifact_root", None)
     registry.register(
         WebFetchTool(
