@@ -74,7 +74,7 @@ def published_append(path: Path):
     after = path_signature(path)
     if after is None:
         return
-    key = after[:2]
+    key, limit = after[:2], _max_runs()
     with _RUNS_LOCK:
         run = _RUNS.get(key)
         if (run is not None and before is not None and run.head == before
@@ -84,7 +84,7 @@ def published_append(path: Path):
         else:
             _RUNS[key] = _GenerationRun(after)
         _RUNS.move_to_end(key)
-        while len(_RUNS) > _max_runs():
+        while len(_RUNS) > limit:
             _RUNS.popitem(last=False)
 
 
@@ -92,7 +92,7 @@ def published_append(path: Path):
 #   cache_freshness 粗时间窗（之后任何改写必然换ctime）。其余（窗口内的未知改动）返回None，下次照旧完整重哈希。
 # 函数用途: 为一次完整校验过的文件代次签发可信锚点，必要时以它开启新链。
 def observe(signature, ctime_settled: bool):
-    key = signature[:2]
+    key, limit = signature[:2], _max_runs()
     with _RUNS_LOCK:
         run = _RUNS.get(key)
         if run is not None and run.head == signature:
@@ -103,7 +103,7 @@ def observe(signature, ctime_settled: bool):
         run = _GenerationRun(signature)
         _RUNS[key] = run
         _RUNS.move_to_end(key)
-        while len(_RUNS) > _max_runs():
+        while len(_RUNS) > limit:
             _RUNS.popitem(last=False)
         return GenerationAnchor(run, 0, signature)
 

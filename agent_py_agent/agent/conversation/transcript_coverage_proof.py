@@ -89,14 +89,15 @@ def _verified_proof(root, thread_id, index):
         hit = _VERIFIED.get(key)
     generation = getattr(index, 'generation', None)
     if (hit is not None and raw is not None and hit[0] == raw and generation is not None
-            and follow(hit[1], generation.signature) is not None):
+            and hit[2][0]['through'] <= index.through and follow(hit[1], generation.signature) is not None):
         return hit[2]
     result = _verify_proof_bytes(raw, thread_id, index)
     if result is not None and generation is not None:
+        limit = resident_transcripts()
         with _VERIFIED_LOCK:
             _VERIFIED.pop(key, None)
             _VERIFIED[key] = (raw, generation, result)
-            while len(_VERIFIED) > resident_transcripts():
+            while len(_VERIFIED) > limit:
                 _VERIFIED.popitem(last=False)
     return result
 
