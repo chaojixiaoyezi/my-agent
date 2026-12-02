@@ -58,6 +58,7 @@ from ..user_space.owner_quota import (
     OwnerQuotaExceeded,
     OwnerQuotaUnavailable,
 )
+from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 from .delivery_policy import normalize_delivery
 from .due_index import SchedulerClaimClock, SchedulerDueIndex, SchedulerDueIndexError
 from .event_effects import (
@@ -71,6 +72,8 @@ from .history_index import SchedulerHistoryIndex
 from .monitor_state import (
     adapt_definition_generations,
     definition_generation,
+    persisted_store,
+    restore_persisted_store,
     run_matches_definition,
     sync_definition_generations,
 )
@@ -151,10 +154,11 @@ def _history_read_error(exc):
 
 
 # LLM: 完整扫描后才能给负结果；可选谓词仅收紧本批匹配，不保存lifetime行或ID。
+#      start只由派生索引证明[0,start)已覆盖时传入，且必须是行首；负结果仍只对扫描区间成立。
 # 函数用途: 流式查询历史身份或合法终态，保留坏行诊断与读取失败关闭。
 def _history_membership_fallback(
     path: Path, requested: frozenset[str], *, allow_missing: bool,
-    accept: Callable[[dict[str, Any]], bool] | None = None,
+    accept: Callable[[dict[str, Any]], bool] | None = None, start: int = 0,
 ) -> frozenset[str]:
     try:
         try:
@@ -163,6 +167,8 @@ def _history_membership_fallback(
             if allow_missing:
                 return frozenset()
             raise
+        if start:
+            os.lseek(descriptor, start, os.SEEK_SET)
         found: set[str] = set()
         with os.fdopen(descriptor, "r", encoding="utf-8", newline=None) as handle:
             before = _history_fd_stamp(os.fstat(handle.fileno()))
@@ -1121,11 +1127,15 @@ class _SchedulerRunOperations:
             selected.append(run)
         return deepcopy(selected[:page_limit]), sorted(set(errors))
 
-    # LLM: 只供启动与原scheduler tick的有界维护，失败保留进度及不完整诊断，不妨碍其他原job判断。
-    # 函数用途: 推进一批旧历史回填，读history/effect时不做这项工作。
+    # LLM: 只供原scheduler后台拍与恢复拍的有界维护片(复用存储通道单片字节/墙钟预算)，构造与读路径不做；
+    #      失败保留持久游标及不完整诊断，不妨碍其他原job判断。
+    # 函数用途: 推进一个维护片的旧历史回填，读history/effect时不做这项工作。
     def maintain_history_index(self):
         try:
-            return self._history_index.backfill()
+            return self._history_index.maintain(
+                max_bytes=STORAGE_LANE_SLICE_BYTES,
+                deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0,
+            )
         except (OSError, ValueError) as exc:
             return {"complete": False, "rows": 0, "bytes": 0, "error": type(exc).__name__}
 
@@ -1790,7 +1800,8 @@ class _SchedulerStoreSupport:
     ) -> None:
         store["updated_at"] = time.time()
         history_rows = self._new_history_rows_unlocked(history_records or [])
-        store_blob = json.dumps(store, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
+        persisted = persisted_store(store)
+        store_blob = json.dumps(persisted, ensure_ascii=False, indent=2, sort_keys=True) + "\n"
         history_blob = "".join(
             json.dumps(record, ensure_ascii=False, sort_keys=True) + "\n" for record in history_rows
         )
@@ -1817,7 +1828,7 @@ class _SchedulerStoreSupport:
             # 历史账本是宿主数据：私有追加（0600 文件、0700 目录），内容逐字节不变（pw2）。
             self._history_index.append(history_rows)
             self._history_source_seen = True
-        write_json_file_atomic_unlocked(self.store_path, store)
+        write_json_file_atomic_unlocked(self.store_path, persisted)
         self._invalidate_store_payload()
         try:
             self._refresh_claim_clock(store, admission=admission)
@@ -1987,6 +1998,15 @@ class _SchedulerStoreSupport:
             found, complete = self._history_index.membership(requested)
             if complete and found <= requested and _history_file_stamp(self.history_path) == before:
                 return found
+            # 回填未完成：已覆盖前缀走索引点查，只顺扫未覆盖尾段，不再每拍整读history.jsonl。
+            covered = self._history_index.prefix_membership(requested)
+            if covered is not None:
+                found, start = covered
+                if requested - found:
+                    found = found | _history_membership_fallback(
+                        self.history_path, requested - found, allow_missing=False, start=start)
+                if found <= requested and _history_file_stamp(self.history_path) == before:
+                    return found
         index = self._history_read_index
         if index is not None and len(requested) <= 4096:
             try:
@@ -2361,8 +2381,8 @@ class SchedulerRepository(
                 self._history_read_index = OwnerReadIndex(home, owner_id=self.owner["id"])
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
         ensure_private_dir(self.root)
+        # 构造只建派生库与schema，不回填；回填由后台调度拍按片推进。
         self._history_index = SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
-        self.maintain_history_index()
 
     # LLM: 已冻结 dict 且无迁移时只读深复制；忙碌或首次冻结和显式来源迁移始终委托原 mixin 的锁/CAS/证明校验。
     # 函数用途: 避免 queued 运行每拍重复准备来源时取得原 owner 变更锁，并发写繁忙时退回加锁路径。
@@ -3800,7 +3820,7 @@ def validate_scheduler_store(payload, load_error, owner):
         raise SchedulerStateError("owner scheduler store identity mismatch", error_code="SCHEDULER_STORE_OWNER_MISMATCH")
     if not isinstance(store.get("jobs"), dict) or not isinstance(store.get("runs"), dict):
         raise SchedulerStateError("owner scheduler store jobs/runs must be objects", error_code="SCHEDULER_STORE_INVALID_CONTENT")
-    return store
+    return restore_persisted_store(store)
 
 
 # 同一规范解析器供原Repository和只读投影恢复复用，不创建执行宿主。

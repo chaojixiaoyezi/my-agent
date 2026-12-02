@@ -127,7 +127,9 @@ class SchedulerHistoryIndex:
     # 函数用途: 初始化可重建索引，不读取历史正文。
     def __init__(self, source: Path, owner: dict, parser, *, read_only: bool = False):
         self.source, self.owner, self.parser = Path(source), dict(owner), parser
-        self.path = self.source.with_suffix(".index.sqlite3")
+        # schema随文件名定版：旧版本仍打开原文件，本版本从不原地ALTER它，回滚后旧写者不会遇到多出的列。
+        self.path = self.source.with_suffix(".index.v2.sqlite3")
+        self.legacy_path = self.source.with_suffix(".index.sqlite3")
         if not read_only:
             self._install()
 
@@ -141,12 +143,8 @@ class SchedulerHistoryIndex:
             conn.execute("BEGIN IMMEDIATE")
             conn.execute("CREATE TABLE IF NOT EXISTS history_state (key TEXT PRIMARY KEY, payload TEXT NOT NULL)")
             conn.execute("CREATE TABLE IF NOT EXISTS history_rows (generation INTEGER, run_id TEXT, job_id TEXT, "
-                         "ended_at REAL, payload TEXT, position INTEGER, PRIMARY KEY(generation,run_id))")
-            columns = {row["name"] for row in conn.execute("PRAGMA table_info(history_rows)")}
-            for name, kind in (("line_offset", "INTEGER"), ("line_length", "INTEGER"),
-                               ("status", "TEXT"), ("trigger", "TEXT")):
-                if name not in columns:
-                    conn.execute(f"ALTER TABLE history_rows ADD COLUMN {name} {kind}")
+                         "ended_at REAL, payload TEXT, position INTEGER, line_offset INTEGER, line_length INTEGER, "
+                         "status TEXT, trigger TEXT, PRIMARY KEY(generation,run_id))")
             conn.execute("CREATE TABLE IF NOT EXISTS history_effects (generation INTEGER, run_id TEXT, payload TEXT, "
                          "position INTEGER, PRIMARY KEY(generation,run_id))")
             # 同一运行可能留下多条回执；精确匹配线程或领取代次时保留原行顺序。
@@ -187,17 +185,33 @@ class SchedulerHistoryIndex:
         return json.loads(row[0]) if row else {"generation": 1, "cursor": 0, "owner": self.owner,
                                               "stamp": [], "head": "", "tail": "", "errors": []}
 
-    # LLM: 回放前验证来源；退代只增加generation，不在热维护中删除整代历史索引。
+    # LLM: 回放前验证来源；纯追加沿已证明前缀续跑，改写/截断/替换才退代重放，旧代行由维护片有界清除。
     # 函数用途: 识别追加、替换或截断，避免旧投影覆盖新账本。
     def _prepare(self, state, snapshot):
         if state.get("line_index") and self._matches(state, snapshot):
             return state
-        # 本写者的追加在同一事务更新快照。外部变化与旧格式需要有界重放，以免保留中部改写后的旧定位。
+        if state.get("line_index") and self._extends(state, snapshot):
+            # 已索引前缀逐字节锚点未变：只换来源快照，游标、代次与已回填行全部保留。
+            # 外部写者(含回滚后的旧版)出现过，完成后重新核对一次旧派生遗留。
+            return {**state, **snapshot, "legacy_retired": False}
+        # 外部改写、截断、替换或旧格式需要从头有界重放，以免保留中部改写后的旧定位。
         return {**snapshot, "generation": state["generation"] + 1, "cursor": 0,
-                "owner": self.owner, "errors": [], "line_index": True, "rebuilt_at": time.time()}
+                "owner": self.owner, "errors": [], "line_index": True, "rebuilt_at": time.time(),
+                "stale": True}
 
     def _matches(self, state, snapshot):
         return state.get("owner") == self.owner and all(state.get(key) == value for key, value in snapshot.items())
+
+    # LLM: 同设备同inode且只增不减，且上次快照末尾4KiB与开头4KiB摘要在原长度处逐字节一致，才认作追加。
+    # 函数用途: 证明当前来源只是在已记录长度之后追加，不需要从头重放。
+    def _extends(self, state, snapshot):
+        old, new = state.get("stamp") or [], snapshot["stamp"]
+        if (state.get("owner") != self.owner or len(old) != 5 or len(new) != 5 or old[:2] != new[:2]
+                or new[2] < old[2] or state.get("cursor", 0) > old[2]):
+            return False
+        prefix = _snapshot(self.source, prefix=old[2])
+        return (prefix["stamp"][:2] == new[:2] and prefix["stamp"][2] >= old[2]
+                and prefix["head"] == state.get("head") and prefix["tail"] == state.get("tail"))
 
     def _complete(self, state, snapshot):
         size = snapshot["stamp"][2] if snapshot["stamp"] else 0
@@ -244,36 +258,59 @@ class SchedulerHistoryIndex:
                          position - length, length, str(run.get("status") or ""), str(run.get("trigger") or "")))
 
     # LLM: 正常追加持同一个源锁，原私有JSONL先发布，索引和进度后提交；间隙中止可由backfill补齐。
+    #      规范追加是提交点：之前的失败(链接/锁/快照)原样上抛且未写任何行；之后投影失败只回滚派生事务并告警，
+    #      不把已落盘的规范终态报成失败，滞后快照由下一维护片按追加续跑补齐。
     # 函数用途: 把终态追加与可重放进度关联，不让旧数据未回填阻止新run直接点查。
     def append(self, records):
         if not records:
             return
-        with locked_json_path(self.source), closing(self._connect()) as conn, conn:
+        with locked_json_path(self.source), closing(self._connect()) as conn:
             conn.execute("BEGIN IMMEDIATE")
-            seal_private_jsonl_tail_unlocked(self.source)
-            before = _snapshot(self.source)
-            state = self._prepare(self._state(conn), before)
-            start = before["stamp"][2] if before["stamp"] else 0
-            append_private_jsonl_records_unlocked(self.source, records)
-            position = start
-            for raw in records:
-                length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-                position += length
-                self._put_record(conn, state, raw, position, length)
-            if state["cursor"] == start and not state.get("pending"):
-                state["cursor"] = position
-            state.update(_snapshot(self.source))
-            self._save(conn, state)
+            try:
+                seal_private_jsonl_tail_unlocked(self.source)
+                before = _snapshot(self.source)
+                state = self._prepare(self._state(conn), before)
+                start = before["stamp"][2] if before["stamp"] else 0
+                append_private_jsonl_records_unlocked(self.source, records)
+            except BaseException:
+                conn.rollback()
+                raise
+            try:
+                position = start
+                for raw in records:
+                    length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+                    position += length
+                    self._put_record(conn, state, raw, position, length)
+                if state["cursor"] == start and not state.get("pending"):
+                    state["cursor"] = position
+                state.update(_snapshot(self.source))
+                self._save(conn, state)
+                conn.commit()
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                conn.rollback()
+                logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",
+                               len(records), self.path, type(exc).__name__)
 
     # LLM: 仅显式后台维护读取旧正文，每批最多256行/256KiB；部分长行保存有界片段，跨重启继续。
+    #      conn由同一维护片复用；每批仍是独立短事务并在批间释放源锁，退代遗留行每批最多清max_rows行。
     # 函数用途: 分批回填历史，原行与游标同事务发布，错误不使游标无进展。
-    def backfill(self, *, max_rows=256, max_bytes=262144):
-        with locked_json_path(self.source), closing(self._connect()) as conn, conn:
+    def backfill(self, *, max_rows=256, max_bytes=262144, conn=None):
+        if conn is None:
+            with closing(self._connect()) as owned:
+                return self.backfill(max_rows=max_rows, max_bytes=max_bytes, conn=owned)
+        with locked_json_path(self.source), conn:
             conn.execute("BEGIN IMMEDIATE")
             snapshot = _snapshot(self.source)
             state = self._prepare(self._state(conn), snapshot)
             size = snapshot["stamp"][2] if snapshot["stamp"] else 0
-            used, rows = 0, 0
+            used, rows, purged = 0, 0, 0
+            if state.get("stale"):
+                for table, key in (("history_rows", "generation,run_id"), ("history_effects", "generation,run_id"),
+                                   ("history_line_versions", "generation,run_id,position")):
+                    purged += conn.execute(f"DELETE FROM {table} WHERE ({key}) IN (SELECT {key} FROM {table} "
+                                           "WHERE generation<? LIMIT ?)", (state["generation"], max_rows)).rowcount
+                if not purged:
+                    state.pop("stale")
             pending = bytes.fromhex(state.pop("pending", ""))
             skipping = state.pop("skipping", False)
             if state["cursor"] < size:
@@ -309,7 +346,72 @@ class SchedulerHistoryIndex:
                 raise BlockingIOError("history changed during backfill")
             self._save(conn, state)
             return {"complete": state["cursor"] == size and not pending and not skipping,
-                    "rows": rows, "bytes": used, "cursor": state["cursor"]}
+                    "rows": rows, "bytes": used, "cursor": state["cursor"], "purged": purged,
+                    "legacy_retired": bool(state.get("legacy_retired"))}
+
+    # LLM: 调度后台拍内的有界维护片：同一连接连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
+    #      游标与退代清理进度都在索引库内持久，重启后续跑。完整且核验后才退役旧版派生遗留。
+    # 函数用途: 按调用方片预算推进回填与退代清理，不做整文件扫描。
+    def maintain(self, *, max_bytes, deadline):
+        total, result = {"complete": False, "rows": 0, "bytes": 0, "purged": 0, "rounds": 0}, {}
+        with closing(self._connect()) as conn:
+            while total["bytes"] < max_bytes and time.monotonic() < deadline:
+                result = self.backfill(conn=conn)
+                total["rounds"] += 1
+                for key in ("rows", "bytes", "purged"):
+                    total[key] += result[key]
+                total["complete"], total["cursor"] = result["complete"], result["cursor"]
+                if not result["bytes"] and not result["purged"]:
+                    break
+            if total["complete"] and not result.get("purged") and not result.get("legacy_retired"):
+                total["retired"] = self._retire_legacy(conn)
+        return total
+
+    # LLM: 只在v2投影完整且与当前来源快照逐项一致时执行一次；只退役旧版写者会拒绝的原地ALTER派生库
+    #      (含其-wal/-shm)及旧派生备份*.bak；旧版仍可写的6列库与规范history.jsonl原样保留。持源锁，旧版连接不在途。
+    # 函数用途: 清理旧派生索引遗留，使回滚后的旧版重建可写的索引而不是在多列表上崩溃。
+    def _retire_legacy(self, conn):
+        with locked_json_path(self.source), conn:
+            conn.execute("BEGIN IMMEDIATE")
+            state = self._state(conn)
+            if state.get("legacy_retired") or not self._complete(state, _snapshot(self.source)):
+                return []
+            names = []
+            if self._legacy_rejects_older_writer():
+                names += [self.legacy_path.name + suffix for suffix in ("", "-wal", "-shm", "-journal")]
+            prefix = self.legacy_path.name + "."
+            with os.scandir(self.source.parent) as entries:
+                names += sorted(entry.name for entry in entries
+                                if entry.name.startswith(prefix) and entry.name.endswith(".bak"))
+            retired = []
+            for name in names:
+                try:
+                    info = (self.source.parent / name).lstat()
+                except FileNotFoundError:
+                    continue
+                if stat.S_ISREG(info.st_mode):
+                    nofollow_fs.unlink_file_beneath(self.source.parent, (name,))
+                    retired.append(name)
+            state["legacy_retired"] = True
+            self._save(conn, state)
+        if retired:
+            logger.info("SCHEDULER_HISTORY_LEGACY_INDEX_RETIRED path=%s files=%s", self.source.parent, retired)
+        return retired
+
+    # LLM: 只读打开旧文件看列集合；打不开或无表时视为未知并保留原样。
+    # 函数用途: 判断旧派生库是否已被原地加列，旧版6值INSERT会在其上失败。
+    def _legacy_rejects_older_writer(self):
+        from ..io.sqlite_pool import open_budgeted_sqlite
+        try:
+            info = self.legacy_path.lstat()
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                return False
+            with closing(open_budgeted_sqlite(self.legacy_path, self.legacy_path.as_uri() + "?mode=ro",
+                                              uri=True, timeout=5)) as legacy:
+                columns = {row[1] for row in legacy.execute("PRAGMA table_info(history_rows)")}
+        except (OSError, sqlite3.Error):
+            return False
+        return bool(columns & {"line_offset", "line_length", "status", "trigger"})
 
     # LLM: 双排序索引覆盖有/无job两种页；B+1只在本页解码，不做SQL临时排序。
     # 函数用途: 构造可被EXPLAIN核验的索引分页语句。
@@ -417,31 +519,56 @@ class SchedulerHistoryIndex:
                     return frozenset(), False
                 if not targets:
                     return frozenset(), True
-                found: set[str] = set()
-                generation = state["generation"]
-                size = snapshot["stamp"][2]
-                chunk_size = 500
-                descriptor = _open_history_source(self.source)
-                with os.fdopen(descriptor, "rb") as handle:
-                    for offset in range(0, len(targets), chunk_size):
-                        batch = targets[offset : offset + chunk_size]
-                        placeholders = ",".join("?" for _ in batch)
-                        rows = conn.execute(
-                            "SELECT run_id,position,(SELECT line_length FROM history_line_versions AS v "
-                            "WHERE (v.generation,v.run_id,v.position)=(history_effects.generation,"
-                            "history_effects.run_id,history_effects.position)) AS line_length "
-                            f"FROM history_effects WHERE generation=? AND run_id IN ({placeholders})",
-                            (generation, *batch),
-                        )
-                        for row in rows:
-                            raw = self._read_line(handle, row["position"], row["line_length"], size)
-                            if not isinstance(raw, dict) or str(raw.get("run_id") or "") != row["run_id"]:
-                                return frozenset(), False
-                            found.add(row["run_id"])
-                    _verify_exact_source(self.source, handle, snapshot)
-                return frozenset(found), True
+                found = self._verified_members(conn, state, snapshot, targets)
+                return (frozenset(), False) if found is None else (found, True)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return frozenset(), False
+
+    # LLM: 索引未完成时只在本代投影等于或可证明为当前来源前缀时使用；命中逐行回读原文核验，
+    #      未覆盖区[起点,EOF)由调用方顺扫补齐，结果与整文件扫描一致而读量随剩余回填量收敛。
+    # 函数用途: 返回已覆盖前缀内的已验证命中集合与未覆盖区起点；不可用时返回None。
+    def prefix_membership(self, run_ids: Iterable[str]) -> tuple[frozenset[str], int] | None:
+        try:
+            targets = tuple(rid for rid in dict.fromkeys(str(item or "") for item in run_ids) if rid)
+            with locked_json_path(self.source), closing(self._connect(read_only=True)) as conn:
+                conn.execute("BEGIN")
+                snapshot = _snapshot(self.source)
+                state = self._state(conn)
+                if (not snapshot["stamp"] or not state.get("line_index") or state.get("skipping")
+                        or {"SCHEDULER_HISTORY_ROW_TOO_LARGE", "UnicodeDecodeError"}.intersection(state["errors"])
+                        or not (self._matches(state, snapshot) or self._extends(state, snapshot))):
+                    return None
+                start = state["cursor"] - len(bytes.fromhex(state.get("pending") or ""))
+                found = self._verified_members(conn, state, snapshot, targets) if targets else frozenset()
+                return None if found is None or start < 0 else (found, start)
+        except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
+            return None
+
+    # LLM: 每个命中按记录的末字节位置回读原行并比对run_id，最后复核来源身份未变。
+    # 函数用途: 在同一只读快照内分片核对run_id命中；任一行不一致返回None。
+    def _verified_members(self, conn, state, snapshot, targets):
+        found: set[str] = set()
+        size = snapshot["stamp"][2]
+        chunk_size = 500
+        descriptor = _open_history_source(self.source)
+        with os.fdopen(descriptor, "rb") as handle:
+            for offset in range(0, len(targets), chunk_size):
+                batch = targets[offset : offset + chunk_size]
+                placeholders = ",".join("?" for _ in batch)
+                rows = conn.execute(
+                    "SELECT run_id,position,(SELECT line_length FROM history_line_versions AS v "
+                    "WHERE (v.generation,v.run_id,v.position)=(history_effects.generation,"
+                    "history_effects.run_id,history_effects.position)) AS line_length "
+                    f"FROM history_effects WHERE generation=? AND run_id IN ({placeholders})",
+                    (state["generation"], *batch),
+                )
+                for row in rows:
+                    raw = self._read_line(handle, row["position"], row["line_length"], size)
+                    if not isinstance(raw, dict) or str(raw.get("run_id") or "") != row["run_id"]:
+                        return None
+                    found.add(row["run_id"])
+            _verify_exact_source(self.source, handle, snapshot)
+        return frozenset(found)
 
     def locate_terminals(self, run_ids, matches, *, parser):
         """定位每个运行最新的匹配终态，保留同一运行的历史回执顺序。"""

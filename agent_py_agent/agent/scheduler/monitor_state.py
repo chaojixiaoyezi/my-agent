@@ -13,6 +13,8 @@ _RUNTIME_FIELDS = frozenset({'next_run_at', 'last_run_at', 'last_run_status', 'l
     'run_count', 'consecutive_failures', 'backoff_until', 'precheck_checkpoint', 'result',
     'definition_generation', 'failure_streak'})
 _ACTION_FIELDS = frozenset({'prompt', 'schedule', 'execution', 'execution_target', 'precheck', 'postcheck', 'policy'})
+# 规则级失败串是运行计数而非规则定义；落盘收在监控顶层此键下，旧版本规则字段白名单不认识规则内的该字段。
+_RULE_FAILURE_STREAKS_KEY = 'rule_failure_streaks'
 _DEFINITION_FIELDS = ('schedule', 'prompt', 'use_llm', 'tool', 'execution', 'execution_target',
     'precheck', 'postcheck', 'policy', 'delivery', 'enabled', 'depends_on', 'condition', 'skill_refs',
     'misfire_grace_seconds', 'notification_binding')
@@ -158,6 +160,70 @@ def validate_monitor(job):
     for rule in job['rules']:
         if float(rule.get('next_run_at') or 0) < 0 or int(rule.get('run_count') or 0) < 0:
             raise ScheduleValidationError('监控运行字段无效')
+
+
+# LLM: 只在写 store.json 时调用，不改内存账本。规则内 failure_streak 是运行计数，移到监控顶层映射；本版本新增且
+#   取缺省值 None 的定义字段(规则 postcheck、job/规则 policy.on_failure)不落盘，读回时由下方还原为同一缺省值。旧版本的
+#   严格白名单(3db9d1300 拒绝未知规则/策略字段→SCHEDULER_JOB_INVALID，日志 actual_type=mappingproxy 只是冻结快照的
+#   类型)因此能接受本版本写出的账本；非缺省的新字段原样保留，旧版本对其失败关闭。
+# 函数用途: 生成回滚安全的落盘账本浅拷贝，无需改写的 job 原样复用。
+def persisted_store(store):
+    jobs = store.get('jobs')
+    if not isinstance(jobs, dict):
+        return store
+    return {**store, 'jobs': {identifier: _persisted_job(job) for identifier, job in jobs.items()}}
+
+
+def _persisted_definition(entry, *, rule):
+    policy = entry.get('policy')
+    drop_policy_default = isinstance(policy, dict) and 'on_failure' in policy and policy['on_failure'] is None
+    if not (drop_policy_default or rule and ('failure_streak' in entry
+                                             or 'postcheck' in entry and entry['postcheck'] is None)):
+        return entry
+    result = {k: v for k, v in entry.items()
+              if not rule or k != 'failure_streak' and not (k == 'postcheck' and v is None)}
+    if drop_policy_default:
+        result['policy'] = {k: v for k, v in policy.items() if k != 'on_failure'}
+    return result
+
+
+def _persisted_job(job):
+    if not isinstance(job, dict):
+        return job
+    result = _persisted_definition(job, rule=False)
+    rules = job.get('rules')
+    if isinstance(rules, list):
+        streaks = {str(item['id']): item['failure_streak'] for item in rules if isinstance(item, dict)
+                   and 'id' in item and item.get('failure_streak') is not None}
+        encoded = [_persisted_definition(item, rule=True) if isinstance(item, dict) else item for item in rules]
+        if streaks or any(new is not old for new, old in zip(encoded, rules, strict=True)):
+            result = {**{k: v for k, v in result.items() if k != _RULE_FAILURE_STREAKS_KEY}, 'rules': encoded}
+            if streaks:
+                result[_RULE_FAILURE_STREAKS_KEY] = streaks
+    return result
+
+
+# LLM: 读 store.json 后、校验前调用；顶层映射折回各规则(规则自身已有的值即回滚后旧版写入的优先)，缺省定义字段补回
+#   None，使内存形态与改动前逐键一致(定义代次按字典相等比较 policy)。未知形状原样留给原校验报告。
+# 函数用途: 把落盘形态原地还原成本版本内存中的 job/规则视图。
+def restore_persisted_store(store):
+    jobs = store.get('jobs')
+    for job in jobs.values() if isinstance(jobs, dict) else ():
+        if not isinstance(job, dict):
+            continue
+        rules = job.get('rules')
+        for entry in (job, *(rules if isinstance(rules, list) else ())):
+            if isinstance(entry, dict) and isinstance(entry.get('policy'), dict):
+                entry['policy'].setdefault('on_failure', None)
+        if not isinstance(rules, list):
+            continue
+        streaks = job.pop(_RULE_FAILURE_STREAKS_KEY, None)
+        for rule in rules:
+            if isinstance(rule, dict):
+                rule.setdefault('postcheck', None)
+                if isinstance(streaks, dict) and 'failure_streak' not in rule and str(rule.get('id')) in streaks:
+                    rule['failure_streak'] = streaks[str(rule.get('id'))]
+    return store
 
 
 # LLM: 对规则的修改仅影响未来预留；旧单任务显式迁移为 rule1 并保留时间、统计和 checkpoint，来源不可改绑。
