@@ -499,11 +499,15 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     if preimage_pending:
         snapshot, snapshot_error = _store_snapshot(owner_root, current)
     settled_signature = _source_signature(owner_root, domain)
+    # 页回收只在运行域入口里做，每片至多一片页数：入口报告本片之后仍有空闲页待回收（回收未完、库忙延期，或让步、到时而没做
+    #   回收时库里仍有空闲页）时本域不算追平，下次到访照常推进，直到一片回收完为止；否则保留期删掉的大量旧行腾出的页要等跨月才再回收。
+    reclaim_pending = error is None and (result or {}).get("reclaim_pending") is True
+    caught_up = error is None and _covered(merged) and not reclaim_pending
     with _STATE_LOCK:
         _STARTED.add((key, domain))
         _PAUSED[key] = stepped_yield
         _SOURCE_SIGNATURES[(key, domain)] = settled_signature
-        if error is None and _covered(merged):
+        if caught_up:
             _CAUGHT_UP[(key, domain)] = (settled_signature, _utc_month(current))
         else:
             _CAUGHT_UP.pop((key, domain), None)
@@ -513,12 +517,16 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     else:
         entry = merged
         changed = _domain_changed(previous, merged)
-        if _covered(merged):
+        if caught_up:
             # 追平基准随域记录落盘：只有推进过的片才会走到这里（追平后的域按到期才推进），不增加安静片的写入。
             baseline = {"signature": [None if part is None else list(part) for part in settled_signature],
                         "month": _utc_month(current)}
             changed = changed or previous.get("caught_up") != baseline
             entry = {**entry, "caught_up": baseline}
+        elif reclaim_pending and "caught_up" in entry:
+            # 回收未完：撤掉落盘基准，新进程到访时同样照常推进。
+            entry = {name: value for name, value in entry.items() if name != "caught_up"}
+            changed = True
     resume = None
     if (error is None and first_in_process and previous.get("source_generation") == result["source_generation"]
             and int(previous.get("source_highwater") or 0) > 0 and (rows or previous.get("state") != "verified")):

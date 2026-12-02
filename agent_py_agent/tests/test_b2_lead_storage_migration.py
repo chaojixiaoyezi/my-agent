@@ -833,3 +833,161 @@ def test_one_shot_cli_processes_archive_the_backlog_and_stay_quiet_once_caught_u
         one_shot_command()
     assert sum(1 for _ in archive.rglob("*.jsonl")) == segments
     assert sm.read_manifest(owner_root)["revision"] == manifest["revision"]
+
+
+# LLM: 页回收只在运行域入口里做，每片至多一片页数；追平后的域按到期才推进。保留期删掉大量旧行后，若回收一片就算追平，
+#   剩下的空闲页要等跨月才再回收一片。入口报告仍待回收（回收未完或库忙延期）时本域不算追平，下次到访照常推进；到期再推进
+#   而回收未完时撤掉落盘的追平基准，否则 WAL 检查点截短之后新进程按旧基准判为未到期，剩下的页又要等到跨月。
+# 函数用途: 验证运行域在空闲页回收完之前每次到访都推进，回收完才安静；回收未完时不留可让新进程安静的旧基准。
+def test_caught_up_runtime_keeps_stepping_until_its_freed_pages_are_released(tmp_path, monkeypatch):
+    freelist, calls = {"pages": 2500}, []
+    wal = tmp_path / "runtime.db-wal"
+    (tmp_path / "runtime.db").write_bytes(b"\0" * 4096)
+    wal.write_bytes(b"")
+
+    def runtime_step(owner_root, *, state, max_rows, max_bytes, deadline, should_yield):
+        calls.append(freelist["pages"])
+        before = freelist["pages"]
+        busy = len(calls) == 2  # the second visit finds the database busy
+        released = 0 if busy else min(before, 1024)
+        freelist["pages"] = before - released
+        facts = {"eligible_freelist_before": before, "pages_released": released, "configured_page_limit": 2048,
+                 "maximum_slice_pages": 1024, **({"deferred_reason": "busy"} if busy else {})}
+        return {"source_generation": "g", "snapshot_end": 10, "source_highwater": 10, "new_segments": [], "rows": 0,
+                "bytes": 0, "yielded": False, "complete": True, "error": None, "page_reclaim": facts,
+                "reclaim_pending": before > released}
+
+    def new_process():
+        for state in (sm._STARTED, sm._SOURCE_SIGNATURES, sm._PAUSED, sm._QUIET, sm._MANIFEST_CACHE, sm._CAUGHT_UP):
+            state.clear()
+
+    monkeypatch.setattr(sm, "_resolve", lambda domain: runtime_step if domain == "runtime" else None)
+    for _ in range(5):
+        _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
+    # 2500 -> 1476 (busy: nothing released) -> 1476 -> 452 -> 0; caught up only after the last release
+    assert calls == [2500, 1476, 1476, 452]
+    record = sm.read_manifest(tmp_path)["domains"]["runtime"]
+    assert record["state"] == "verified" and "caught_up" in record
+    new_process()  # a new process uses the stored baseline and stays quiet
+    _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
+    assert calls == [2500, 1476, 1476, 452]
+    freelist["pages"] = 1500  # retention freed more pages while the WAL grew by a full slice
+    wal.write_bytes(b"\0" * (1 << 20))
+    new_process()
+    _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
+    assert calls[4:] == [1500] and "caught_up" not in sm.read_manifest(tmp_path)["domains"]["runtime"]
+    wal.write_bytes(b"")  # a checkpoint truncated the WAL: measured from the old baseline nothing grew
+    new_process()
+    for _ in range(3):
+        _run_on(tmp_path, "runtime", now=_RUNTIME_NOW)
+    assert calls[4:] == [1500, 476] and "caught_up" in sm.read_manifest(tmp_path)["domains"]["runtime"]
+
+
+# 函数用途: 运行库里建一张临时表再删掉，给库留下空闲页（不动 tool_operations），返回空闲页数。
+def _free_runtime_pages(conn, pages):
+    conn.execute("CREATE TABLE scratch_pages(body BLOB)")
+    conn.executemany("INSERT INTO scratch_pages VALUES(?)", [(b"\1" * 3000,) for _ in range(pages)])
+    conn.commit()
+    conn.execute("DROP TABLE scratch_pages")
+    conn.commit()
+    return conn.execute("PRAGMA freelist_count").fetchone()[0]
+
+
+# LLM: Escort #3：真实运行域入口在页回收遇到库忙（另一连接持写锁、维护连接零等待）时照样带回收事实并报告仍待回收；
+#   让本域追平的那一片若回收被延期，本域不算追平，写锁释放后的下一次到访照常推进并回收，回收完才落盘追平基准。
+# 函数用途: 用真实运行域入口与真实写锁验证库忙延期的页回收不会让运行域提前追平。
+def test_busy_page_reclaim_on_the_covering_slice_keeps_the_runtime_domain_stepping(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+    from pathlib import Path
+
+    home, conn = _runtime_owner(tmp_path)
+    owner_root = Path(home.owner_home_dir)
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 2
+    freed = _free_runtime_pages(conn, 64)
+    assert freed > 0
+    real_resolve, receipts = sm._resolve, []
+
+    def recording(domain):
+        step = real_resolve(domain)
+        if domain != "runtime" or step is None:
+            return step
+
+        def runtime_step(root, **options):
+            receipts.append(step(root, **options))
+            return receipts[-1]
+        return runtime_step
+
+    monkeypatch.setattr(sm, "_resolve", recording)
+    with closing(sqlite3.connect(owner_root / "runtime.db", timeout=0)) as blocker:
+        blocker.execute("BEGIN IMMEDIATE")
+        assert _run_on(owner_root, "runtime", now=_RUNTIME_NOW)["rows"] == 40
+        record = sm.read_manifest(owner_root)["domains"]["runtime"]
+        assert record["source_highwater"] == record["snapshot_end"] and "caught_up" not in record
+        assert "runtime_page_reclaim" not in sm.read_manifest(owner_root).get("contract_observations", {})
+        busy = receipts[-1]
+        assert busy["error"] is None and busy.get("reclaim_pending") is True
+        assert busy["page_reclaim"]["deferred_reason"] == "busy" and busy["page_reclaim"]["pages_released"] == 0
+        assert busy["page_reclaim"]["eligible_freelist_before"] == freed
+        blocker.rollback()
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == freed
+    _run_on(owner_root, "runtime", now=_RUNTIME_NOW)  # the lock is gone: the next visit still steps and reclaims
+    released = receipts[-1]
+    assert len(receipts) == 2 and released.get("reclaim_pending") is False
+    assert released["page_reclaim"]["pages_released"] == freed and "deferred_reason" not in released["page_reclaim"]
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] == 0
+    manifest = sm.read_manifest(owner_root)
+    assert "caught_up" in manifest["domains"]["runtime"]
+    assert manifest["contract_observations"]["runtime_page_reclaim"]["pages_released"] == freed
+    _run_on(owner_root, "runtime", now=_RUNTIME_NOW)  # caught up now: quiet
+    assert len(receipts) == 2
+    conn.close()
+
+
+# LLM: 让步或到时而没做页回收的片按读快照里的可回收空闲页回报：库里有空闲页就仍待回收，已覆盖的运行域因此不会在这样一片上
+#   追平；没有空闲页时不待回收，不为此多推进一次。
+# 函数用途: 验证真实运行域入口在已覆盖的状态下让步或到时，只在库里有空闲页时报告仍待回收，且不带回收事实。
+@pytest.mark.parametrize("skipped_by", ["yield", "deadline"])
+def test_covered_runtime_slice_that_skips_page_reclaim_reports_free_pages_pending(tmp_path, skipped_by):
+    from agent_py_agent.agent.runtime_db import runtime_archive
+
+    home, conn = _runtime_owner(tmp_path, rows=3)
+
+    def step(state, *, skip):
+        return runtime_archive.advance_runtime_archive_slice(
+            home.owner_home_dir, state=state, max_rows=100, max_bytes=1 << 20,
+            deadline=time.monotonic() + (-1 if skip and skipped_by == "deadline" else 60),
+            should_yield=(lambda: True) if skip and skipped_by == "yield" else (lambda: False))
+
+    first = step({}, skip=False)
+    assert first["error"] is None and first["rows"] == 3 and first["complete"] and first.get("reclaim_pending") is False
+    state = {key: first[key] for key in ("source_generation", "snapshot_end", "source_highwater", "domain_state")}
+    quiet = step(state, skip=True)  # nothing is free: nothing to reclaim later
+    assert quiet["error"] is None and quiet["source_highwater"] == quiet["snapshot_end"] == 3
+    assert quiet.get("reclaim_pending") is False and "page_reclaim" not in quiet
+    assert _free_runtime_pages(conn, 8) > 0
+    skipped = step(state, skip=True)
+    assert skipped["error"] is None and skipped["source_highwater"] == skipped["snapshot_end"] == 3
+    assert skipped.get("reclaim_pending") is True and "page_reclaim" not in skipped
+    conn.close()
+
+
+# LLM: auto_vacuum=0 的旧库不能分片回收（需离线重建），有空闲页也从不待回收：回收片不带回收事实，让步或到时的片同样不待回收。
+# 函数用途: 验证真实运行域入口在非增量模式的库上从不报告仍待回收。
+def test_runtime_step_on_a_database_without_incremental_vacuum_never_reports_reclaim_pending(tmp_path):
+    from agent_py_agent.agent.runtime_db import runtime_archive
+
+    home, conn = _runtime_owner(tmp_path, rows=3)
+    conn.execute("PRAGMA auto_vacuum=NONE")
+    conn.execute("VACUUM")
+    assert conn.execute("PRAGMA auto_vacuum").fetchone()[0] == 0 and _free_runtime_pages(conn, 8) > 0
+    state = {}
+    for deadline in (60, 60, -1):
+        receipt = runtime_archive.advance_runtime_archive_slice(
+            home.owner_home_dir, state=state, max_rows=100, max_bytes=1 << 20, deadline=time.monotonic() + deadline,
+            should_yield=lambda: False)
+        assert receipt["error"] is None and receipt.get("reclaim_pending") is False and "page_reclaim" not in receipt
+        state = {key: receipt[key] for key in ("source_generation", "snapshot_end", "source_highwater", "domain_state")}
+    assert state["source_highwater"] == state["snapshot_end"] == 3
+    assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+    conn.close()

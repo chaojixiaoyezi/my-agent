@@ -227,6 +227,9 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                 highwater = rowid
                 if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
                     break
+        # 读快照里的可回收空闲页（只有增量模式的库能回收）：本片若不做页回收，据此回报是否仍待回收；只读两个 PRAGMA。
+        reclaimable = (int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2
+                       and int(conn.execute("PRAGMA freelist_count").fetchone()[0]) > 0)
     for period in sorted(groups):
         receipt["new_segments"].append(_seal_segment(owner_root, generation, period, sorted(groups[period])))
     receipt.update(snapshot_end=snapshot_end, source_highwater=highwater, domain_state={_PENDING_KEY: pending},
@@ -235,11 +238,16 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         return receipt
     # 热行删除只走 runtime_history 通道的删除合同（墓碑、代数高水位、活动 run 与 legal hold 校验），且只删清单已发布
     #   续点之下、不在待补表里的行；这里只做有界页回收，把删除腾出的空闲页还给文件系统。
+    # reclaim_pending 如实回报本片之后是否还有空闲页待回收，主控据此不把本域记为追平：让步或到时而没做回收时按读快照里的
+    #   可回收空闲页判断；做了回收时按回收前的空闲页是否多于本片释放的页判断。库忙延期的片释放 0 页，同样带回收事实并注明原因。
+    receipt["reclaim_pending"] = reclaimable
     if not receipt["yielded"] and time.monotonic() < deadline and not should_yield():
         facts = reclaim_runtime_pages_slice(owner_root)
-        if facts["eligible_freelist_before"] > 0 and "deferred_reason" not in facts:
+        receipt["reclaim_pending"] = facts["eligible_freelist_before"] > facts["pages_released"]
+        if facts["eligible_freelist_before"] > 0:
             receipt["page_reclaim"] = {key: facts[key] for key in (
-                "eligible_freelist_before", "pages_released", "configured_page_limit", "maximum_slice_pages")}
+                "eligible_freelist_before", "pages_released", "configured_page_limit", "maximum_slice_pages",
+                "deferred_reason") if key in facts}
     return receipt
 
 
