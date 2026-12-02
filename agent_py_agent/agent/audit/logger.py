@@ -19,7 +19,12 @@ from ..common.json_io import append_private_jsonl_records, path_thread_lock
 from ..common.nofollow_fs import ensure_private_dir
 from ..runtime_errors import runtime_error_report
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
-from .paths import audit_uses_daily_segments, resolve_audit_paths
+from .paths import (
+    audit_first_line_quarantine_dir,
+    audit_rotation_journal,
+    audit_uses_daily_segments,
+    resolve_audit_paths,
+)
 from .records import (
     AuditAction,
     AuditEntry,
@@ -71,6 +76,7 @@ def _redact_audit_details(details: dict) -> dict:
     return {key: _redact_audit_value(key, value) for key, value in (details or {}).items()}
 
 
+# 函数用途: 安全审计 timestamp 为有限数值时返回其 UTC 日期；无效首尾不能被猜成今天。
 def _audit_line_day(raw):
     """安全审计 timestamp 为有限数值；无效首尾不能被猜成今天。"""
     try:
@@ -190,7 +196,7 @@ class AuditLogger:
                     blocking=blocking,
                 ) as (parent, root):
                     _audit_parent_current(self._audit_file, root, parent)
-                    self._rotate_audit_if_due_unlocked(parent, self._audit_file.name)
+                    self._rotate_audit_if_due_unlocked(parent, self._audit_file.name, blocking=blocking)
                     flags = os.O_WRONLY | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW
                     try:
                         fd = os.open(self._audit_file.name, flags, 0o600, dir_fd=parent)
@@ -212,8 +218,13 @@ class AuditLogger:
             return
         append_private_jsonl_records(self._audit_file, [entry.to_dict()], sort_keys=False, blocking=blocking)
 
-    def _rotate_audit_if_due_unlocked(self, parent_fd, name):
-        """持原写入双锁后只读首尾有界窗口，以 rename 封存旧活动文件。"""
+    # LLM: 持原写入双锁后只读首尾有界窗口：活动文件首条有效记录早于今天（UTC 按日切分）或达到字节边界
+    #   （STORAGE_LANE_SLICE_BYTES，按字节切分）且尾行完整时，以 rename 封存为 audit-<末行日期>[.<序号>].jsonl。
+    #   改名前在同锁内先写轮转回执（卷名 + 原 dev/ino + 字节数）并 fsync，存储迁移的 audit 域据此先把被改名的前任
+    #   从已封高水位续封完再接新热文件（同一逻辑流、同一代次），改名不会让高水位之上的行离开迁移视野。
+    #   不带可信根的旧写者走另一把同名 .lock：改名期间也持有它，迟到的追加不会落进已登记字节数之后的卷尾。
+    # 函数用途: 按日与字节边界轮转规范 owner 安全审计活动文件，并写可续封的轮转回执。
+    def _rotate_audit_if_due_unlocked(self, parent_fd, name, *, blocking=True):
         if not audit_uses_daily_segments(self._audit_file, self._trusted_root):
             return
         from .query import _audit_regular
@@ -223,7 +234,7 @@ class AuditLogger:
         except FileNotFoundError:
             return
         _audit_regular(info)
-        if info.st_size < STORAGE_LANE_SLICE_BYTES:
+        if info.st_size == 0:
             return
         descriptor = os.open(name, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_NONBLOCK", 0), dir_fd=parent_fd)
         try:
@@ -234,11 +245,10 @@ class AuditLogger:
                 return
             if self._first_audit_day is None or self._first_audit_day[0] != identity:
                 head = os.pread(descriptor, 65536, 0)
-                day = _audit_line_day(head.split(b"\n", 1)[0]) if b"\n" in head else None
-                self._first_audit_day = (identity, day)
+                self._first_audit_day = (identity, self._first_valid_day(parent_fd, head, opened))
             first_day = self._first_audit_day[1]
             today = datetime.fromtimestamp(time.time(), tz=timezone.utc).date().isoformat()
-            if first_day is None or first_day >= today:
+            if opened.st_size < STORAGE_LANE_SLICE_BYTES and (first_day is None or first_day >= today):
                 return
             start = max(0, opened.st_size - 65536)
             tail = os.pread(descriptor, opened.st_size - start, start)
@@ -248,25 +258,101 @@ class AuditLogger:
             lines = tail[:-1].rsplit(b"\n", 1)
             if start and len(lines) == 1:
                 return
-            last_day = _audit_line_day(lines[-1])
-            if last_day is None:
+            # 卷名取末行日期；末行无有效时间时取今天（只会推迟、不会提前按日清理）。
+            segment = self._free_segment_name(parent_fd, _audit_line_day(lines[-1]) or today)
+            if segment is None:
                 return
-            current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
-            if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
-                opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
-            ):
-                return
-            for sequence in range(STORAGE_LANE_SLICE_ENTRIES):
-                suffix = f".{sequence}" if sequence else ""
-                segment = f"{self._audit_file.stem}-{last_day}{suffix}{self._audit_file.suffix}"
+            from contextlib import ExitStack
+
+            from ..common.json_io import _locked_file_path
+
+            with ExitStack() as legacy_writers:
                 try:
-                    os.stat(segment, dir_fd=parent_fd, follow_symlinks=False)
-                except FileNotFoundError:
-                    os.rename(name, segment, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
-                    self._first_audit_day = None
+                    legacy_writers.enter_context(_locked_file_path(self._audit_file, blocking=blocking))
+                except BlockingIOError:
                     return
+                current = os.stat(name, dir_fd=parent_fd, follow_symlinks=False)
+                if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
+                    opened.st_dev, opened.st_ino, opened.st_size, opened.st_mtime_ns,
+                ):
+                    return
+                self._append_rotation_receipt(parent_fd, segment, current)
+                os.rename(name, segment, src_dir_fd=parent_fd, dst_dir_fd=parent_fd)
+                os.fsync(parent_fd)
+                self._first_audit_day = None
         finally:
             os.close(descriptor)
+
+    # 函数用途: 返回该日期下第一个未占用的封存卷名（沿用 audit-<日期>[.<序号>].jsonl），全占用返回 None。
+    def _free_segment_name(self, parent_fd, day):
+        for sequence in range(STORAGE_LANE_SLICE_ENTRIES):
+            suffix = f".{sequence}" if sequence else ""
+            segment = f"{self._audit_file.stem}-{day}{suffix}{self._audit_file.suffix}"
+            try:
+                os.stat(segment, dir_fd=parent_fd, follow_symlinks=False)
+            except FileNotFoundError:
+                return segment
+        return None
+
+    # LLM: 首行无有效 timestamp 时不再永久挡住按日轮转：同一文件身份只留一次隔离回执（原字节 base64 + 摘要），
+    #   原文件不改写（迁移与旧版本照常读取），日期取窗口内第一条有效记录。
+    # 函数用途: 返回活动文件首条有效记录的 UTC 日期，首行不可解析时留一次隔离回执。
+    def _first_valid_day(self, parent_fd, head, info):
+        lines = head.split(b"\n")[:-1]
+        if not lines:
+            return None
+        day = _audit_line_day(lines[0])
+        if day is not None:
+            return day
+        self._quarantine_first_line(parent_fd, lines[0], info)
+        return next((found for found in map(_audit_line_day, lines[1:]) if found is not None), None)
+
+    # LLM: 回执按文件身份命名、排他创建，已存在即视为已隔离（跨进程只记一次）；目录在审计父目录下 no-follow 新建。
+    # 函数用途: 为不可解析的活动文件首行写一次性隔离回执。
+    def _quarantine_first_line(self, parent_fd, raw, info):
+        import base64
+        import hashlib
+
+        folder = audit_first_line_quarantine_dir(self._audit_file).name
+        try:
+            os.mkdir(folder, 0o700, dir_fd=parent_fd)
+        except FileExistsError:
+            pass
+        folder_fd = os.open(folder, os.O_RDONLY | os.O_NOFOLLOW | getattr(os, "O_DIRECTORY", 0), dir_fd=parent_fd)
+        try:
+            receipt = f"first-line-{info.st_dev}-{info.st_ino}.json"
+            try:
+                fd = os.open(receipt, os.O_WRONLY | os.O_CREAT | os.O_EXCL | os.O_NOFOLLOW, 0o600, dir_fd=folder_fd)
+            except FileExistsError:
+                return
+            payload = {"schema": "audit_first_line_quarantine.v1", "source": self._audit_file.name,
+                       "dev": info.st_dev, "ino": info.st_ino, "offset": 0, "bytes": len(raw),
+                       "sha256": hashlib.sha256(raw).hexdigest(), "raw_b64": base64.b64encode(raw).decode("ascii"),
+                       "recorded_at": time.time()}
+            try:
+                os.write(fd, (json.dumps(payload, sort_keys=True) + "\n").encode("utf-8"))
+                os.fsync(fd)
+            finally:
+                os.close(fd)
+            os.fsync(folder_fd)
+        finally:
+            os.close(folder_fd)
+
+    # LLM: 回执先于改名落盘（追加 + fsync）；崩溃在改名前只留一条未兑现回执，迁移端按卷是否存在且身份相符判断。
+    # 函数用途: 在审计目录的轮转回执账末尾追加一条（卷名、原文件 dev/ino、字节数）。
+    def _append_rotation_receipt(self, parent_fd, segment, info):
+        record = {"schema": "audit_rotation.v1", "volume": segment, "dev": info.st_dev, "ino": info.st_ino,
+                  "bytes": info.st_size, "rotated_at": time.time()}
+        journal = audit_rotation_journal(self._audit_file).name
+        fd = os.open(journal, os.O_RDWR | os.O_CREAT | os.O_APPEND | os.O_NOFOLLOW, 0o600, dir_fd=parent_fd)
+        try:
+            size = os.fstat(fd).st_size
+            # 上次追加中断留下的残行先以换行收尾，新回执独占一行（残行按无效回执跳过）。
+            lead = "\n" if size and os.pread(fd, 1, size - 1) != b"\n" else ""
+            os.write(fd, (lead + json.dumps(record, sort_keys=True) + "\n").encode("utf-8"))
+            os.fsync(fd)
+        finally:
+            os.close(fd)
 
     def _write_to_local_store(self, entry: AuditEntry) -> None:
         try:
@@ -464,14 +550,33 @@ _SHARED_LOGGERS: dict[str, AuditLogger] = {}
 _SHARED_LOGGERS_LOCK = threading.Lock()
 
 
+# LLM: 只有配置的审计文件恰为该 owner 的规范路径 <owner>/logs/audit/audit.jsonl 时才带可信根（根锚定锁、按日/字节轮转）；
+#   根取自 owner home 路径事实，不从配置路径反推，自定义路径保持旧行为；home 根或 owner 身份解析不出时同样不带根。
+# 函数用途: 返回该配置的规范 owner 根（审计文件不是规范路径时返回 None）。
+def _canonical_audit_root(config: object) -> Path | None:
+    from ..user_space.home_layout import home_paths
+    from ..user_space.home_root import configured_home_root
+    from ..user_space.owner_resolver import owner_identity_from_config, resolve_owner_home_location
+
+    try:
+        base = home_paths(configured_home_root(config))
+        owner = resolve_owner_home_location(base.root, owner_identity_from_config(config)).owner_home_dir
+    except (OSError, ValueError):
+        return None
+    root = Path(os.path.abspath(owner))
+    log_file = Path(os.path.abspath(resolve_audit_paths(config).log_file))
+    return root if log_file == root / "logs" / "audit" / "audit.jsonl" else None
+
+
 # LLM: 同一审计路径在进程内只保留一个 AuditLogger（按日分段等实例状态不分裂）；特权工具审计与管理员入口共用。
+#   生产写者经此取得规范 owner 根，按日与字节边界轮转（A11）；自定义路径不带根，行为不变。
 # 函数用途: 按 config.audit_log_path 取进程内共享的审计记录器。
 def shared_audit_logger(config: object) -> AuditLogger:
     key = str(getattr(config, "audit_log_path", "") or "")
     with _SHARED_LOGGERS_LOCK:
         logger = _SHARED_LOGGERS.get(key)
         if logger is None:
-            logger = AuditLogger(config)
+            logger = AuditLogger(config, root=_canonical_audit_root(config))
             _SHARED_LOGGERS[key] = logger
         return logger
 

@@ -72,6 +72,16 @@ def audit_segment_paths(log_file: Path) -> list[Path]:
     return [path for _key, path in sorted(found)]
 
 
+# 函数用途: 返回审计轮转回执账路径（隐藏名、无日期，不会被当作封存卷列出或清理）。
+def audit_rotation_journal(log_file: Path) -> Path:
+    return log_file.parent / f".{log_file.stem}-rotations{log_file.suffix}"
+
+
+# 函数用途: 返回不可解析首行的一次性隔离回执目录（审计目录下的子目录，非递归列卷时不可见）。
+def audit_first_line_quarantine_dir(log_file: Path) -> Path:
+    return log_file.parent / f".{log_file.stem}-quarantine"
+
+
 def audit_uses_daily_segments(log_file: Path, trusted_root: Path | None) -> bool:
     """仅规范 owner 安全审计开启轮转，自定义路径保留原行为。"""
     if trusted_root is None:
