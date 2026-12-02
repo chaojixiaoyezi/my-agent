@@ -20,7 +20,9 @@ from ..common.nofollow_fs import read_bytes_snapshot_beneath, read_tail_snapshot
 from ..subagents.models import TaskStatus, task_status_in, task_status_reason_code
 from .compact import ScopedActivityReader
 
+# 当前任务引导只读取末尾这段字节。
 _GUIDANCE_TAIL_BYTES = 64 * 1024
+# 当前范围内单份子代理状态的读取字节上限。
 _AGENT_STATE_MAX_BYTES = 1024 * 1024
 
 

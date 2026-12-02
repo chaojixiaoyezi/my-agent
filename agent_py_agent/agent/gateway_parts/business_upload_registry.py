@@ -49,7 +49,8 @@ _SEAL = object()
 _UPLOAD_REGISTRY_STEPS_COUNT = 4
 # 单条上传登记 JSONL 记录允许读取并解析的最大字节数（2 MiB）。
 _MAX_RECORD_BYTES = 2 * 1024 * 1024
-_HEAD_LIMIT = 1024
+# 原子上传登记提交头允许读取及预留的字节上限。
+_UPLOAD_REGISTRY_HEAD_MAX_BYTES = 1024
 _EMPTY_CHAIN = '0' * 64
 _MAX_OFFSET = (1 << 63) - 1
 _RETIRED_SCHEMA = 'business_upload_retirement.v1'
@@ -178,7 +179,7 @@ class _RegistrySource:
 
     def _load_head(self):
         identity = _stamp(self.head_fd)
-        if not 0 < identity[2] <= _HEAD_LIMIT:
+        if not 0 < identity[2] <= _UPLOAD_REGISTRY_HEAD_MAX_BYTES:
             raise _source_error('head_size')
         try:
             head = json.loads(_read(self.head_fd, 0, identity[2]))
@@ -541,7 +542,7 @@ class UploadRegistryPublication:
             return self.owner.joinpath(*parts), 0, len(payload), remove_tail
         row = json.dumps({'schema_version': _RETIRED_SCHEMA, 'artifact_id': record.artifact_id,
                           'sha256': record.sha256}, separators=(',', ':')).encode() + b'\n'
-        return self.segment_path, len(row), _HEAD_LIMIT, lambda: self.publish(row)
+        return self.segment_path, len(row), _UPLOAD_REGISTRY_HEAD_MAX_BYTES, lambda: self.publish(row)
 
     def _rebind(self, start):
         # 旧 EOF 末行若缺换行，其投影长度须重建。其它规范前缀直接保留原水位。

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1994,
+  "count": 1931,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -882,14 +882,6 @@
       "unit": "%",
       "category": "比例阈值",
       "description": "上一条用户消息那一路在融合排序里的权重占当前这一路的百分比：当前轮命中总排在只被上一轮命中的条目之前。"
-    },
-    {
-      "name": "_FINDING_EVIDENCE_INLINE_MAX_CHARS",
-      "file": "agent_py_agent/agent/agent_core/runtime/record_finding_tool.py",
-      "value": 12000,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "发现证据内联文本的最大字符数。"
     },
     {
       "name": "_MAX_CLAIM_CHARS",
@@ -2314,6 +2306,14 @@
       "unit": "个目录项",
       "category": "上限预算",
       "description": "文件观察每次扫描最多检查的目录条目数。"
+    },
+    {
+      "name": "FS_WATCH_MAX_OPEN_CURSORS",
+      "file": "agent_py_agent/agent/business_spaces/gap158_limits.py",
+      "value": 64,
+      "unit": "个游标",
+      "category": "上限预算",
+      "description": "进程内同时持有的目录游标上限。"
     },
     {
       "name": "FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER",
@@ -4532,14 +4532,6 @@
       "description": "子代理工具审批：同一时刻最多挂起 32 条审批，超出直接拒绝，防止积压。"
     },
     {
-      "name": "AGENT_TOOL_APPROVAL_POLL_SECONDS",
-      "file": "agent_py_agent/agent/conversation/agent_tool_approval.py",
-      "value": 0.05,
-      "unit": "秒",
-      "category": "其它",
-      "description": "子代理工具审批：轮询间隔 0.05 秒（20 次/秒），足够灵敏又不烧 CPU。"
-    },
-    {
       "name": "_PENDING_DISCOVERY_WINDOW_ROOTS_COUNT",
       "file": "agent_py_agent/agent/conversation/agent_tool_approval.py",
       "value": 128,
@@ -4562,14 +4554,6 @@
       "unit": "天",
       "category": "其它",
       "description": "子代理终态展示转录的默认保留天数；完整会话账本不由此入口删除。"
-    },
-    {
-      "name": "_MAX_SOURCE_PROBE_REFS_COUNT",
-      "file": "agent_py_agent/agent/conversation/audit_tools.py",
-      "value": 256,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "来源探测引用最多 256 个：限制审计输出体积。"
     },
     {
       "name": "AUXILIARY_CALL_FLOOR_SECONDS",
@@ -4900,6 +4884,14 @@
       "description": "强制收口移交。"
     },
     {
+      "name": "_COMPACT_VERBATIM_TOOL_RESULT_COUNT",
+      "file": "agent_py_agent/agent/conversation/compact.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "压缩保留段中最近的原生工具结果继续保留原文。"
+    },
+    {
       "name": "_EMPTY_RESPONSE_FALLBACK_MAX_CHARS",
       "file": "agent_py_agent/agent/conversation/compact.py",
       "value": 12000,
@@ -5068,14 +5060,6 @@
       "description": "工具引用清单最多保留 24 条：限制 compact 引用体积。"
     },
     {
-      "name": "_AUDIT_WINDOW_MAX_SECONDS",
-      "file": "agent_py_agent/agent/conversation/control_commands.py",
-      "value": 34560000,
-      "unit": "秒",
-      "category": "上限预算",
-      "description": "审计窗口最大 400 天（秒）：防止误传超大窗口拖垮查询。"
-    },
-    {
       "name": "_SETTING_VALUE_MAX_CHARS",
       "file": "agent_py_agent/agent/conversation/control_commands.py",
       "value": 500,
@@ -5090,6 +5074,14 @@
       "unit": "字符",
       "category": "上限预算",
       "description": "任务工作名最多 64 字符：限制命令入参长度。"
+    },
+    {
+      "name": "_WORK_WINDOW_MAX_SECONDS",
+      "file": "agent_py_agent/agent/conversation/control_commands.py",
+      "value": 34560000,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "持续目标的时长限制为 400 天。"
     },
     {
       "name": "ACTOR_HANDLER_BUDGET_MS",
@@ -5378,6 +5370,14 @@
       "unit": "条",
       "category": "其它",
       "description": "每个处理名额最多枚举16个目录项，跳过与非UUID名称同样消耗扫描预算。"
+    },
+    {
+      "name": "_GOAL_READ_HISTORY_COUNT",
+      "file": "agent_py_agent/agent/conversation/goal_progress_fuse.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "每个 Goal 最多保留最近有效观测的摘要，跨进程比较无需读取历史工具结果。"
     },
     {
       "name": "PENDING_REPLY_PAGE_SIZE",
@@ -6628,6 +6628,14 @@
       "description": ""
     },
     {
+      "name": "_UPLOAD_PRECHECK_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/business_artifacts_http.py",
+      "value": 524288,
+      "unit": "字节",
+      "category": "其它",
+      "description": "写入前只推进一小段旧账，使繁忙 owner 的密集短行也能在 ORI 事务期限内落下续作水位。"
+    },
+    {
       "name": "_ASSET_PROOF_LIMIT_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/business_asset_read.py",
       "value": 16,
@@ -6666,6 +6674,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "单条上传登记 JSONL 记录允许读取并解析的最大字节数（2 MiB）。"
+    },
+    {
+      "name": "_UPLOAD_REGISTRY_HEAD_MAX_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/business_upload_registry.py",
+      "value": 1024,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "原子上传登记提交头允许读取及预留的字节上限。"
     },
     {
       "name": "_UPLOAD_REGISTRY_STEPS_COUNT",
@@ -7274,14 +7290,6 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "终态回执单个不可变归档段允许累积的最大字节数。"
-    },
-    {
-      "name": "_APPROVAL_POLL_SECONDS",
-      "file": "agent_py_agent/agent/gateway_parts/permission_bridge.py",
-      "value": 0.05,
-      "unit": "秒",
-      "category": "其它",
-      "description": "审批轮询间隔 0.05 秒：及时看到用户批复，轮询成本可忽略。"
     },
     {
       "name": "PORTAL_USERNAME_MAX_CHARS",
@@ -8172,526 +8180,6 @@
       "description": "隔离唤醒列表最多列 30 条：列表有界，防止一次拉全量。"
     },
     {
-      "name": "_HEAD_DIGEST_BYTES",
-      "file": "agent_py_agent/agent/ingestion/continuous_monitor.py",
-      "value": 4096,
-      "unit": "字节",
-      "category": "其它",
-      "description": "校验增长文件增量游标时读取的头部摘要字节数。"
-    },
-    {
-      "name": "_CENSUS_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/engine.py",
-      "value": 50000,
-      "unit": "个",
-      "category": "其它",
-      "description": "普查账累计键数上限 5 万：防异常来源把账本撑爆。"
-    },
-    {
-      "name": "_COLD_START_PREPASS_MIN_COUNT",
-      "file": "agent_py_agent/agent/ingestion/engine.py",
-      "value": 64,
-      "unit": "个",
-      "category": "其它",
-      "description": "冷启动预扫最少 64 条：来源记录太少时先攒够再进入常规普查节奏。"
-    },
-    {
-      "name": "_RULE_HITS_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/engine.py",
-      "value": 256,
-      "unit": "个",
-      "category": "其它",
-      "description": "规则命中账的键数上限(规则条目数本身受 spec 解析上限约束,这里只防坏快照)。"
-    },
-    {
-      "name": "_SNAPSHOT_CENSUS_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/engine.py",
-      "value": 20000,
-      "unit": "个",
-      "category": "其它",
-      "description": "快照普查账键数上限 2 万：快照只保留有限来源，防止无限增长。"
-    },
-    {
-      "name": "_LITERAL_TEXT_CAP_CHARS",
-      "file": "agent_py_agent/agent/ingestion/field_profile.py",
-      "value": 48,
-      "unit": "字符",
-      "category": "其它",
-      "description": "字面文本字段最多保留 48 个字符的样本：足够判别高低基数，不放大存储。"
-    },
-    {
-      "name": "_MONOTONE_MIN_SAMPLE_COUNT",
-      "file": "agent_py_agent/agent/ingestion/field_profile.py",
-      "value": 16,
-      "unit": "个",
-      "category": "其它",
-      "description": "单调数判定最少需要 16 个样本：样本太少不轻易下\"单调递增\"结论。"
-    },
-    {
-      "name": "_MAX_ARRAY_SCAN_COUNT",
-      "file": "agent_py_agent/agent/ingestion/flatten.py",
-      "value": 16,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "数组最多扫描 16 个元素：数组只做抽样判别，不展开全部下标。"
-    },
-    {
-      "name": "_MAX_DEPTH",
-      "file": "agent_py_agent/agent/ingestion/flatten.py",
-      "value": 8,
-      "unit": "层",
-      "category": "上限预算",
-      "description": "嵌套深度最多 8 层：再深的结构按叶子收敛，防止递归压平被恶意深 JSON 打爆。"
-    },
-    {
-      "name": "_MAX_PAIR_COUNT",
-      "file": "agent_py_agent/agent/ingestion/flatten.py",
-      "value": 128,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "单事件最多压平 128 个键值对：超限丢弃多余字段，保证事件处理耗时可控。"
-    },
-    {
-      "name": "_INGEST_RATE_STALE_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/harvester.py",
-      "value": 30.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "摄入速率窗口超过 30 秒未更新即视为过期：停止用陈旧速率做反压判断。"
-    },
-    {
-      "name": "_INGEST_RATE_WINDOW_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/harvester.py",
-      "value": 10.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "摄入速率统计窗口 10 秒：滑动窗口内计数，识别瞬时洪泛。"
-    },
-    {
-      "name": "_LEASE_FRESH_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/harvester.py",
-      "value": 15.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "跨进程租约新鲜窗:超过即视为收割者已死,可接管。"
-    },
-    {
-      "name": "_MAX_ERROR_BACKOFF_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/harvester.py",
-      "value": 10.0,
-      "unit": "秒",
-      "category": "上限预算",
-      "description": "源连续失败时的最大退避(不放弃:源恢复即续,缺口由游标+账目如实体现)。"
-    },
-    {
-      "name": "_RECENT_PROCESSING_LATENCY_SAMPLE_LIMIT_COUNT",
-      "file": "agent_py_agent/agent/ingestion/harvester.py",
-      "value": 512,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "最近处理延迟样本最多保留 512 条：环形缓冲防无限增长，统计口径稳定。"
-    },
-    {
-      "name": "_SPOOL_ROTATE_BYTES",
-      "file": "agent_py_agent/agent/ingestion/harvester.py",
-      "value": 33554432,
-      "unit": "字节",
-      "category": "其它",
-      "description": "spool 轮转阈值:积压清零且文件超过此大小时换代,防数月长守涨盘。"
-    },
-    {
-      "name": "SOURCE_FETCH_TIMEOUT_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/puller.py",
-      "value": 15,
-      "unit": "秒",
-      "category": "超时",
-      "description": "一轮源抓取的时间预算，同时也是 watch_stream 单次 HTTP 抓取的超时（watch_tool 与 harvester 共用这一份）。"
-    },
-    {
-      "name": "_SKETCH_FIELD_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/signature.py",
-      "value": 14,
-      "unit": "个",
-      "category": "其它",
-      "description": "单事件签名最多计入 14 个字段：字段画像足够判别事件类型，再多只是噪声。"
-    },
-    {
-      "name": "_MAX_CHECKPOINT_BYTES",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 262144,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "检查点正文上限 256 KB：检查点只存游标等小状态。"
-    },
-    {
-      "name": "_MAX_CONTEXT_BYTES",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 262144,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单来源上下文正文上限 256 KB：控制内存占用。"
-    },
-    {
-      "name": "_MAX_INPUT_BYTES",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 16777216,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "单次拉取输入正文上限 16 MB：与采集源约定，超限截断。"
-    },
-    {
-      "name": "_MAX_OUTPUT_BYTES",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 16777216,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "适配器输出正文上限 16 MB：防源头数据爆炸撑爆下游。"
-    },
-    {
-      "name": "_MAX_RECORDS_PER_PAGE_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 100000,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "每页最多 10 万条记录：分页拉取的页大小上限。"
-    },
-    {
-      "name": "_MAX_SCRIPT_BYTES",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 262144,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "采集脚本正文上限 256 KB：防恶意超大脚本拖垮适配器。"
-    },
-    {
-      "name": "_TIMEOUT_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/source_adapter.py",
-      "value": 5.0,
-      "unit": "秒",
-      "category": "超时",
-      "description": "单次适配器调用超时 5 秒：卡死的来源快速失败，不让轮询线程被拖住。"
-    },
-    {
-      "name": "_MAX_AUDIT_SOURCE_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_binding.py",
-      "value": 256,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "单个绑定最多挂 256 个审计来源：防止绑定表无限膨胀。"
-    },
-    {
-      "name": "_MAX_BINDING_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_http.py",
-      "value": 32,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "每个来源最多 32 个绑定：防止绑定数量失控。"
-    },
-    {
-      "name": "_MAX_BODY_BYTES",
-      "file": "agent_py_agent/agent/ingestion/source_http.py",
-      "value": 1000000,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "响应体上限 1 MB：HTTP 采集源返回超大正文时截断，防内存被打爆。"
-    },
-    {
-      "name": "_MAX_PATH_DEPTH",
-      "file": "agent_py_agent/agent/ingestion/source_http.py",
-      "value": 16,
-      "unit": "层",
-      "category": "上限预算",
-      "description": "字段路径最多 16 层：嵌套过深的字段按叶子收敛，防递归爆栈。"
-    },
-    {
-      "name": "_QUERY_CHUNK_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_record_index.py",
-      "value": 400,
-      "unit": "个",
-      "category": "其它",
-      "description": "记录索引查询每批最多 400 条：分批取回防一次查询撑爆内存。"
-    },
-    {
-      "name": "_MATCH_VALUE_DISPLAY_CAP_CHARS",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 160,
-      "unit": "字符",
-      "category": "其它",
-      "description": "命中值展示最多 160 字符：展示裁剪，防输出刷屏。"
-    },
-    {
-      "name": "_MAX_CONTAINS_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 32,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "contains 条件最多 32 个：限制单规则复杂度。"
-    },
-    {
-      "name": "_MAX_FIELD_PATH_LEN_CHARS",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 200,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "字段路径最长 200 字符：超长路径按叶子处理，防路径空间爆炸。"
-    },
-    {
-      "name": "_MAX_IGNORE_FIELD_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 128,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "忽略字段最多 128 个：忽略列表有限，防配置爆炸。"
-    },
-    {
-      "name": "_MAX_NORMAL_VALUE_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 64,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "普通取值最多 64 个：基数画像只保留高频值。"
-    },
-    {
-      "name": "_MAX_TARGET_VALUE_COUNT",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 64,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "目标取值最多 64 个：target 列表有限，防规则体积失控。"
-    },
-    {
-      "name": "_MAX_VALUE_LEN_CHARS",
-      "file": "agent_py_agent/agent/ingestion/source_spec.py",
-      "value": 400,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "单个取值最长 400 字符：超长值不建画像，只记\"长文本\"标记。"
-    },
-    {
-      "name": "_MAX_FILE_RECORD_BYTES",
-      "file": "agent_py_agent/agent/ingestion/sources.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "合法记录完整保留；超过安全上限明确失败并停在原游标，绝不把一条切成多条或静默截短。"
-    },
-    {
-      "name": "SPOOL_MAINTENANCE_SLICE_BYTES",
-      "file": "agent_py_agent/agent/ingestion/spool_maintenance.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "其它",
-      "description": "背压期间 spool 维护单片最多复制的字节数。"
-    },
-    {
-      "name": "SPOOL_MAINTENANCE_SLICE_MS",
-      "file": "agent_py_agent/agent/ingestion/spool_maintenance.py",
-      "value": 50,
-      "unit": "毫秒",
-      "category": "其它",
-      "description": "背压期间 spool 维护单片墙钟预算毫秒数。"
-    },
-    {
-      "name": "_HEAD_CAP_TOKENS",
-      "file": "agent_py_agent/agent/ingestion/text_tokens.py",
-      "value": 48,
-      "unit": "tokens",
-      "category": "其它",
-      "description": "文本头部最多取 48 个 token：足够判别类型，不浪费上下文。"
-    },
-    {
-      "name": "_AUDITED_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 4096,
-      "unit": "个",
-      "category": "其它",
-      "description": "已审计键最多 4096 个：审计账上限，防坏快照撑爆。"
-    },
-    {
-      "name": "_AUDIT_BUCKET_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 5,
-      "unit": "秒",
-      "category": "其它",
-      "description": "审计统计分桶 5 秒：桶内计数，平滑突发。"
-    },
-    {
-      "name": "_AUDIT_WINDOW_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 60,
-      "unit": "秒",
-      "category": "其它",
-      "description": "审计统计窗口 60 秒：窗口内聚合判定，避免瞬时抖动。"
-    },
-    {
-      "name": "_FEATURE_MAJORITY_MIN_SUPPORT_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 8,
-      "unit": "个",
-      "category": "其它",
-      "description": "特征多数判定最少支持 8 条样本：证据不足不下结论，避免误判。"
-    },
-    {
-      "name": "_INBOX_LINE_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 4096,
-      "unit": "个",
-      "category": "其它",
-      "description": "收件箱行数上限 4096 行：防确认见闻账无限增长。"
-    },
-    {
-      "name": "_LEARNED_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 128,
-      "unit": "个",
-      "category": "其它",
-      "description": "已学习特征键最多 128 个：特征空间有限，防画像膨胀。"
-    },
-    {
-      "name": "_RETIRE_STALE_WINDOW_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 2,
-      "unit": "个",
-      "category": "其它",
-      "description": "过期窗口最多保留 2 个：窗口收敛后及时退役，防账本累积。"
-    },
-    {
-      "name": "_RING_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_feedback.py",
-      "value": 2048,
-      "unit": "个",
-      "category": "其它",
-      "description": "环形反馈账最多 2048 条：防内存无限增长，满则淘汰最老。"
-    },
-    {
-      "name": "_DIGEST_PATHS_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 96,
-      "unit": "个",
-      "category": "其它",
-      "description": "摘要字段路径最多 96 个：摘要体积有限，防失控。"
-    },
-    {
-      "name": "_DISTINCT_TRACK_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 48,
-      "unit": "个",
-      "category": "其它",
-      "description": "不同取值跟踪最多 48 个：基数画像只跟踪高频值。"
-    },
-    {
-      "name": "_JUDGMENT_NOTE_CAP_CHARS",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 2000,
-      "unit": "字符",
-      "category": "其它",
-      "description": "判断笔记最多 2000 字符：判读理由精简落盘。"
-    },
-    {
-      "name": "_SAMPLE_DEFAULT_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 200,
-      "unit": "个",
-      "category": "其它",
-      "description": "默认抽检样本 200 条：样本量足够统计又不过大。"
-    },
-    {
-      "name": "_SAMPLE_FETCH_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 15,
-      "unit": "秒",
-      "category": "其它",
-      "description": "抽检拉取窗口 15 秒：每次抽检只取近期记录。"
-    },
-    {
-      "name": "_SAMPLE_MAX_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 1000,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "最大抽检样本 1000 条：防超大来源抽检成本失控。"
-    },
-    {
-      "name": "_SAMPLE_MIN_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 20,
-      "unit": "个",
-      "category": "其它",
-      "description": "最小抽检样本 20 条：来源记录太少时先攒样本。"
-    },
-    {
-      "name": "_TARGET_SAMPLE_MIN_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 3,
-      "unit": "个",
-      "category": "其它",
-      "description": "target 频次拒错闸(§7.1):样本证据下,配为 target 的取值出现 >= 次数且 >= 占比即拒。"
-    },
-    {
-      "name": "_TARGET_SAMPLE_MIN_PERCENT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 2.0,
-      "unit": "%",
-      "category": "比例阈值",
-      "description": "目标取值最低占比 2%：证据不足时拒绝\"配为 target\"的判定。"
-    },
-    {
-      "name": "_TOP_VALUES_SHOWN_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 8,
-      "unit": "个",
-      "category": "其它",
-      "description": "高频值展示最多 8 个：判别视图只列头部值。"
-    },
-    {
-      "name": "_VALUE_DISPLAY_CAP_CHARS",
-      "file": "agent_py_agent/agent/ingestion/watch_learn.py",
-      "value": 80,
-      "unit": "字符",
-      "category": "其它",
-      "description": "单个值展示最多 80 字符：裁剪超长取值。"
-    },
-    {
-      "name": "_CONTENT_RULES_SHOWN_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_payloads.py",
-      "value": 32,
-      "unit": "个",
-      "category": "其它",
-      "description": "内容规则展示最多 32 条：判读视图只列规则头部。"
-    },
-    {
-      "name": "_EXEMPLAR_JSON_CAP_CHARS",
-      "file": "agent_py_agent/agent/ingestion/watch_payloads.py",
-      "value": 500,
-      "unit": "字符",
-      "category": "其它",
-      "description": "示例 JSON 最多 500 字符：示例只作展示，防超大示例刷屏。"
-    },
-    {
-      "name": "_OVERFLOW_SAMPLE_CAP_COUNT",
-      "file": "agent_py_agent/agent/ingestion/watch_payloads.py",
-      "value": 20,
-      "unit": "个",
-      "category": "其它",
-      "description": "溢出样本最多 20 条：溢出视图裁剪。"
-    },
-    {
-      "name": "_AUDIT_DEFAULT_BATCH_WAIT_SECONDS",
-      "file": "agent_py_agent/agent/ingestion/watch_tool.py",
-      "value": 15.0,
-      "unit": "秒",
-      "category": "其它",
-      "description": "审计批量默认等 15 秒再凑批：批量判定攒样本，减少单条判定抖动。"
-    },
-    {
-      "name": "_PER_RECORD_AUDIT_INITIAL_VERDICT_OUTPUT_TOKENS",
-      "file": "agent_py_agent/agent/ingestion/watch_tool.py",
-      "value": 64,
-      "unit": "tokens",
-      "category": "其它",
-      "description": "每条记录初始判定预留 64 tokens 输出：够放标记、分类、分数与简短理由。"
-    },
-    {
       "name": "_BASE_BACKOFF_MS",
       "file": "agent_py_agent/agent/ingress_queue.py",
       "value": 1000,
@@ -9554,6 +9042,22 @@
       "unit": "个",
       "category": "其它",
       "description": "压缩焦点里最多保留的工件引用条数；防止焦点上下文无限膨胀。"
+    },
+    {
+      "name": "_AGENT_STATE_MAX_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/compact_runtime_handoff.py",
+      "value": 1048576,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "当前范围内单份子代理状态的读取字节上限。"
+    },
+    {
+      "name": "_GUIDANCE_TAIL_BYTES",
+      "file": "agent_py_agent/agent/memory_archive/compact_runtime_handoff.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "当前任务引导只读取末尾这段字节。"
     },
     {
       "name": "_DEFAULT_MAX_INPUT_CHARS",
@@ -12234,14 +11738,6 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "S1：重做退避的上限；容量拒绝通常在数秒内随其它控制请求结束而解除。"
-    },
-    {
-      "name": "_AUDIT_SOURCE_PROFILE_INLINE_MAX_CHARS",
-      "file": "agent_py_agent/agent/subagents/context_bundle.py",
-      "value": 12000,
-      "unit": "字符",
-      "category": "上限预算",
-      "description": "审计来源内联展示的最大字符数；超长截断，防止把整段来源塞进上下文。"
     },
     {
       "name": "_CREATION_GENERATION_MAX_ENTRIES",

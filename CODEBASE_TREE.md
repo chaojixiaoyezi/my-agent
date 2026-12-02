@@ -1,3 +1,16 @@
+## R9 Batch 3 定向行为回归
+
+```text
+agent_py_agent/tests/
+|-- test_b3_w1_long_task.py           # 本代待办、尾部续作与停止交接
+|-- test_b3_w1_compact.py             # 七节交接、精确工作状态与历史折叠
+|-- test_b3_w2_memory_skill.py        # 第三击观察、内容版本、来源隔离和提案进度
+|-- test_b3_w3_durable_progress.py    # 工作流票据、脚本回收及 Goal 新进展
+|-- test_b3_w4_hotpaths.py            # 插件流、IM、审批和 Redis 名额
+|-- test_b3_w4_a01_upload_registry.py # 上传账的原子发布、备份恢复及权限分页
+`-- test_b3_w5_message_storage.py     # 轮转前缀续读、幂等追加和读写字节预算
+```
+
 ## R9 #209 会话审计采集退役
 
 - `agent_py_agent/agent/conversation/runtime.py` 在原消费入口确认旧审计唤醒与观察，停用旧审计进度策略。

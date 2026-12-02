@@ -93,7 +93,6 @@ from ..agent.gateway_parts.request_worker import (
     terminalize_unhandled_claimed_gateway_request,
 )
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
-from ..agent.ingestion.continuous_monitor import recover_active_audit_harvesters
 from ..agent.observability.concurrency_metrics import background_tick_inflight
 from ..agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
 from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
@@ -3640,12 +3639,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._wake_rescan_interval = float(getattr(self._base_agent.config, "background_owner_wake_rescan_seconds", BACKGROUND_OWNER_WAKE_RESCAN_SECONDS))
         self._next_wake_rescan_at = 0.0
         self._wake_discovery_cursor: OwnerWakeCursor | None = None
-        # Named Audit harvesters live inside the Gateway process. A clean
-        # restart reacquires only sources whose exact persisted parent Audit is
-        # still active. Ordinary turn-scoped watches never gain background
-        # authority merely because an old state file remains on disk.
-        self._watch_recovery_interval = 15.0
-        self._next_watch_recovery_at = 0.0
         # 后台记忆策展唤醒:节流扫描 + 独立 in-flight 去重(见 _run_due_curators)。
         self._next_curator_run_at = 0.0
         self._curator_async_enabled = True
@@ -3751,10 +3744,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 self._sync_owner_schedulers()
                 now = time.monotonic()
                 phases["sync"] = round(max(0.0, (now - cursor) * 1000))
-                cursor = now
-                self._recover_active_watch_harvesters()
-                now = time.monotonic()
-                phases["watch"] = round(max(0.0, (now - cursor) * 1000))
                 cursor = now
                 self._run_due_curators()
                 now = time.monotonic()
@@ -3937,68 +3926,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
                 self._owner_schedulers[key] = _build_background_scheduler(scoped_agent, self._channels)
-
-    # LLM: 盯守恢复只检查硬事实所有者代理，因为持久活动盯守本身就是登记表硬事实，仅有记忆整理的所有者不可能拥有它。
-    # 函数用途: 为当前确有盯守任务的 owner 恢复采集器，不唤醒纯记忆 owner。
-    def _recover_active_watch_harvesters(self, *, now: float | None = None) -> int:
-        """Reacquire active named-Audit collectors for active owner lanes.
-
-        The persisted cursor and cross-process lease remain authoritative.
-        Repeated calls are idempotent: a live local collector is reused, a live
-        foreign lease is left alone, and an expired lease is safely taken over.
-        """
-        current = time.monotonic() if now is None else float(now)
-        next_due = float(getattr(self, "_next_watch_recovery_at", 0.0) or 0.0)
-        if current < next_due:
-            return 0
-        interval = max(
-            1.0,
-            float(getattr(self, "_watch_recovery_interval", 15.0) or 15.0),
-        )
-        self._next_watch_recovery_at = current + interval
-        hard_snapshot = getattr(getattr(self, "_registry", None), "hard_snapshot", None)
-        if getattr(self, "_managed_owner_pool", None) is None and (
-            getattr(self, "_owner_pool", None) is not None
-            or (callable(hard_snapshot) and hard_snapshot())
-        ):
-            self._ensure_managed_owner_pool()
-        entries: list[tuple[object, object | None]] = [(self._base_agent, None)]
-        seen_agent_ids = {id(self._base_agent)}
-        for pool in _iter_loaded_owner_pools(self):
-            try:
-                for scoped in pool.hard_agents():
-                    if id(scoped) not in seen_agent_ids:
-                        seen_agent_ids.add(id(scoped))
-                        entries.append((scoped, pool))
-            except Exception as exc:
-                _print_gateway_loop_error(
-                    "gateway_watch_recovery.owner_pool",
-                    "watch-recovery",
-                    exc,
-                )
-        ensured = 0
-        seen: set[str] = set()
-        for agent, source_pool in entries:
-            owner_home = str(
-                getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
-                or ""
-            ).strip()
-            if not owner_home or owner_home in seen:
-                continue
-            seen.add(owner_home)
-            try:
-                with ExitStack() as stack:
-                    pin = getattr(source_pool, "pin", None) if source_pool is not None else None
-                    if callable(pin):
-                        stack.enter_context(pin(agent, touch=False))
-                    ensured += recover_active_audit_harvesters(agent)
-            except Exception as exc:
-                _print_gateway_loop_error(
-                    "gateway_watch_recovery.owner",
-                    owner_home,
-                    exc,
-                )
-        return ensured
 
     # LLM: 完成回收不受新任务节流影响；记忆策展与自学习都关闭时不得创建软 owner，运行中的 future 仍按原合同结束。
     #   自学习开启时即使 memory_curator_enabled=false 也要运转本车道，自动总结 Skill 请求才会被处理。

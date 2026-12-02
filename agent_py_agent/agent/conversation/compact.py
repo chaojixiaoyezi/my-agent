@@ -979,7 +979,8 @@ def _select_compact_partition(request, partitions, protected_suffix):
     return partitions[-1]
 
 
-_COMPACT_VERBATIM_TOOL_RESULTS = 4
+# 压缩保留段中最近的原生工具结果继续保留原文。
+_COMPACT_VERBATIM_TOOL_RESULT_COUNT = 4
 
 
 class _FoldedCompactTailProjection:
@@ -1055,7 +1056,7 @@ def _fold_compact_tool_results(row: MessageLogEntry) -> MessageLogEntry:
                     pairs.append((message_index, index, key))
     projected = list(messages)
     edited: dict[int, list] = {}
-    for message_index, index, key in pairs[:-_COMPACT_VERBATIM_TOOL_RESULTS]:
+    for message_index, index, key in pairs[:-_COMPACT_VERBATIM_TOOL_RESULT_COUNT]:
         ref_row = refs.get(key)
         ref = ref_row.get("artifact_ref") if isinstance(ref_row, dict) else None
         block = projected[message_index]["content"][index]
