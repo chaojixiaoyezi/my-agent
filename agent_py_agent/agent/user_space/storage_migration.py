@@ -9,7 +9,7 @@ import stat
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..common.json_io import (
@@ -20,6 +20,8 @@ from ..common.json_io import (
 
 # 清单相对 owner 根目录的位置；旧版本不读取该目录，回退后原布局保持有效。
 MANIFEST_PARTS = ("data", "storage-migration", "manifest.json")
+# owner 级推进锁的逻辑路径（实际锁文件为同名 .lock）：Gateway 线程与 CLI 维护入口跨进程互斥，同一 owner 同时只有一个推进者。
+_RUNNER_LOCK_PARTS = ("data", "storage-migration", "runner")
 MANIFEST_SCHEMA = "storage_migration.v1"
 # 各域推进次序：调度历史、运行库工具操作、审计日志、工具调用遥测。
 DOMAIN_ORDER = ("scheduler", "runtime", "audit", "tools")
@@ -377,10 +379,40 @@ def _merge_yield(observations: dict, deltas: dict, *, cpu_budget: float) -> None
 # LLM: 只有实质变化才重写清单：新段、覆盖/代次/状态/域自有状态变化、错误出现/变化/恢复、续跑回执、页回收、原像发布。
 #   其余（暂停片、无新数据的片、同一错误重复）只更新进程内检查点（游标与观测增量），并入下一次实质写入。
 # LLM: 墙钟包含片后节流睡眠，CPU 只计本线程，故 cpu/wall 即实际后台 CPU 份额。
+# LLM: 同一 owner 同一时刻只有一个推进者（Gateway 线程或 CLI 维护入口，可跨进程）：先非阻塞取 owner 级推进锁，拿不到即返回
+#   reason=busy；两个推进者从同一续点各跑一片会重复封段，并互相覆盖清单里的域记录。
 # 函数用途: 按预算推进一个 owner 的一片存储迁移，有实质变化时提交清单。
 def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
                                 cpu_budget: float, now: float | None = None) -> dict:
     owner_root = Path(owner_root)
+    with ExitStack() as held:
+        try:
+            held.enter_context(locked_json_path(owner_root.joinpath(*_RUNNER_LOCK_PARTS), blocking=False))
+        except BlockingIOError:
+            # 另一推进者（别的进程或线程）正在推进本 owner：本片让出，不读不写清单，也不计让步观测。
+            return {"domain": None, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": False,
+                    "reason": "busy"}
+        return _run_storage_migration_slice_locked(owner_root, max_rows=max_rows, max_bytes=max_bytes,
+                                                   slice_seconds=slice_seconds, cpu_budget=cpu_budget, now=now)
+
+
+# LLM: Gateway 线程与 CLI 维护入口共用同一份片预算：条数/字节/毫秒沿维护分片键，CPU 份额取 storage_migration_cpu_budget_percent；
+#   份额为 0 即关闭迁移（返回 None），调用方据此不推进。
+# 函数用途: 按已加载配置给出一片迁移的预算参数。
+def storage_migration_slice_budget(config: object) -> dict | None:
+    cpu_budget = max(0, min(100, int(getattr(config, "storage_migration_cpu_budget_percent", 0) or 0))) / 100.0
+    if cpu_budget <= 0:
+        return None
+    return {"max_rows": max(1, int(getattr(config, "retention_scan_slice_entries", 1) or 1)),
+            "max_bytes": max(1024, int(getattr(config, "retention_scan_slice_bytes", 1024) or 1024)),
+            "slice_seconds": max(1, int(getattr(config, "retention_scan_slice_ms", 1) or 1)) / 1000.0,
+            "cpu_budget": cpu_budget}
+
+
+# LLM: 持 owner 级推进锁时才进入；清单的读改写仍各自取清单锁。
+# 函数用途: 推进本 owner 一片迁移并按需发布清单。
+def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
+                                        cpu_budget: float, now: float | None) -> dict:
     key = str(owner_root)
     started_wall = time.monotonic()
     started_cpu = time.thread_time()

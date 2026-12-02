@@ -478,3 +478,131 @@ def test_gateway_controller_counts_only_sealed_progress_and_survives_slice_failu
     assert calls == [str(owners[0])] * 5 + [str(owners[1])]
     assert results == [True] * 6 + [False]
     assert printed == ["gateway_storage_migration.slice"]
+
+
+# 2027-01-15 UTC; the fixture operations are 400 days older (past both runtime retention windows).
+_RUNTIME_NOW = 1_800_000_000.0
+_DAY = 86400.0
+
+
+# 函数用途: 建一个带真实运行库的私有 owner：若干已结算的旧工具操作，可选一条一直停在 UNKNOWN 的操作。
+def _runtime_owner(tmp_path, *, rows=40, stuck=0):
+    import sqlite3
+
+    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    home = home_paths(tmp_path / "home")
+    home.owner_home_dir.mkdir(parents=True)
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy().to_dict()), encoding="utf-8")
+    RuntimeRepository(home.owner_home_dir / "runtime.db")
+    conn = sqlite3.connect(home.owner_home_dir / "runtime.db")
+    task_columns = {row[1]: "" for row in conn.execute("PRAGMA table_info(tasks)") if row[3] and row[4] is None}
+    task_columns.update(task_id="task", owner_id=home.owner_id, thread_id="")
+    conn.execute(f"INSERT INTO tasks({','.join(task_columns)}) VALUES({','.join('?' * len(task_columns))})",
+                 tuple(task_columns.values()))
+    for suffix, status in (("", "done"), ("2", "failed")):
+        conn.execute("INSERT INTO task_runs(task_run_id,task_id,status,created_at,updated_at) VALUES(?,?,?,1,2)",
+                     (f"tr{suffix}", "task", status))
+        conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,status,current_attempt_id,created_at,updated_at)"
+                     " VALUES(?,?,?,?,1,2)", (f"run{suffix}", f"tr{suffix}", status, f"attempt-run{suffix}"))
+        conn.execute("INSERT INTO agent_attempts(attempt_id,agent_run_id,attempt_generation,status,started_at,ended_at)"
+                     " VALUES(?,?,1,?,1,2)", (f"attempt-run{suffix}", f"run{suffix}", status))
+    _add_operations(conn, 1, rows, created=_RUNTIME_NOW - 400 * _DAY, stuck=stuck)
+    return home, conn
+
+
+# 函数用途: 追加若干工具操作（编号 start 起），stuck 号那一条停在 UNKNOWN、未结算。
+def _add_operations(conn, start, count, *, created, stuck=0, output_bytes=6000):
+    for index in range(start, start + count):
+        held = index == stuck
+        outcome = json.dumps({"schema": "managed_operation.v1", "args_hash": f"h{index}", "result": {
+            "ok": True, "output": "x" * output_bytes, "effect_outcome": "confirmed"}})
+        conn.execute("INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+                     "tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,settled_at,"
+                     "outcome_json,created_at,updated_at) VALUES(?,?,?,?,?,?,?,?,?,?,?,?,?)",
+                     (f"op-{index:04d}", "run2" if held else "run", "attempt-run2" if held else "attempt-run", 1,
+                      index, "shell", "", "UNKNOWN" if held else "SUCCEEDED", created + index,
+                      0.0 if held else created + index + 1, outcome, created + index, created + index + 2))
+    conn.commit()
+    return start + count
+
+
+# 函数用途: 读出清单里运行域已发布封存段中的全部操作号。
+def _sealed_operation_ids(owner_root, entry):
+    found = set()
+    for segment in entry.get("sealed_segments", []):
+        for line in (owner_root / segment["relative_path"]).read_bytes().splitlines():
+            record = json.loads(line)
+            found.add(record.get("payload", record)["operation_id"])
+    return found
+
+
+# LLM: B2-MIGRATION-04 (1)：没有 Gateway 的宿主只有 CLI 维护入口；它必须为本 owner 推进迁移，否则保留期门（无清单即覆盖为 0）
+#   永远关着、tool_operations 无界增长。推进之后保留通道照常移出旧行，且每一行仍在热库或已发布的封存段里（无损）。
+# 函数用途: 验证 CLI 维护入口推进迁移，运行库保留期随之重新打开且无损。
+def test_cli_maintenance_migrates_so_runtime_retention_reopens_without_a_gateway(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.runtime_db import history_retention as retention
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space import owner_maintenance
+    from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+    home, conn = _runtime_owner(tmp_path)
+    expected = {row[0] for row in conn.execute("SELECT operation_id FROM tool_operations")}
+    fields = AgentConfig.__dataclass_fields__
+    config = SimpleNamespace(**{key: fields[key].default for key in (
+        "storage_migration_cpu_budget_percent", "retention_scan_slice_entries", "retention_scan_slice_bytes",
+        "retention_scan_slice_ms")})
+    assert config.storage_migration_cpu_budget_percent > 0  # the packaged default keeps the retention gate closed
+    agent = SimpleNamespace(home_paths=home, config=config)
+    for _ in range(2 * len(sm.DOMAIN_ORDER)):
+        owner_maintenance.maybe_run_cli_owner_maintenance(agent, now=_RUNTIME_NOW)
+    owner_root = Path(home.owner_home_dir)
+    runtime = sm.read_manifest(owner_root)["domains"]["runtime"]
+    assert runtime["state"] == "verified" and runtime["source_highwater"] == runtime["snapshot_end"] > 0
+    for _ in range(40):
+        retention.maintain_runtime_history_lane(StorageLaneRequest(
+            kind="runtime_history", home=home, now=_RUNTIME_NOW, cursor={}, budget=StorageLaneBudget(None, None, None),
+            legal_hold=False, include_global_indexes=False, pressure=None, commit=None, config=config))
+    hot = {row[0] for row in conn.execute("SELECT operation_id FROM tool_operations")}
+    assert len(hot) <= 1  # the aged rows left the hot table (the table tail may stay)
+    assert expected <= hot | _sealed_operation_ids(owner_root, runtime)  # and every one of them is still readable
+    conn.close()
+
+
+# 函数用途: 验证份额为 0 时 CLI 维护入口不推进迁移，也不留下迁移目录。
+def test_cli_maintenance_leaves_the_migration_off_when_the_budget_is_zero(tmp_path):
+    from pathlib import Path
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.user_space import owner_maintenance
+
+    home, conn = _runtime_owner(tmp_path, rows=3)
+    conn.close()
+    agent = SimpleNamespace(home_paths=home, config=SimpleNamespace(storage_migration_cpu_budget_percent=0))
+    owner_maintenance.maybe_run_cli_owner_maintenance(agent, now=_RUNTIME_NOW)
+    assert not (Path(home.owner_home_dir) / "data" / "storage-migration").exists()
+
+
+# LLM: B2-MIGRATION-04：CLI 推进者与 Gateway 线程可能同时到同一 owner；第二个推进者（这里用另一个描述符持锁模拟另一进程）
+#   必须让出：不调用域入口、不读写清单；锁释放后照常推进。
+# 函数用途: 验证 owner 级推进锁让第二个推进者立即让出。
+def test_a_second_runner_on_the_same_owner_yields_without_stepping(tmp_path, monkeypatch):
+    fcntl = pytest.importorskip("fcntl")
+    source = _FakeSource(tmp_path, "scheduler", total=10, batch=10)
+    monkeypatch.setattr(sm, "_resolve", lambda domain: source if domain == "scheduler" else None)
+    lock_path = tmp_path / "data" / "storage-migration" / "runner.lock"
+    lock_path.parent.mkdir(parents=True)
+    descriptor = os.open(lock_path, os.O_RDWR | os.O_CREAT, 0o600)
+    try:
+        fcntl.flock(descriptor, fcntl.LOCK_EX)
+        receipt = _run(tmp_path)
+        assert receipt.get("reason") == "busy" and receipt["rows"] == 0 and receipt["segments"] == 0
+        assert source.calls == [] and not sm.manifest_path(tmp_path).exists()
+    finally:
+        os.close(descriptor)
+    assert _run(tmp_path)["rows"] == 10 and len(source.calls) == 1

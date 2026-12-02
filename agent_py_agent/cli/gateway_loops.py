@@ -2579,14 +2579,15 @@ def _start_storage_migration_loop(
 class _GatewayStorageMigrationController:
     # 函数用途: 绑定 owner 根目录、READY 事件与沿用维护分片预算的片参数。
     def __init__(self, context: GatewayRunContext) -> None:
+        from ..agent.user_space.storage_migration import storage_migration_slice_budget
+
         agent = _gateway_agent_from_context(context)
         config = getattr(agent, "config", None)
         self.owners_dir = getattr(getattr(agent, "home_paths", None), "owners_dir", None)
         self._ready_event = getattr(context, "cold_start_ready_event", None)
-        self.cpu_budget = max(0, min(100, int(getattr(config, "storage_migration_cpu_budget_percent", 0) or 0))) / 100.0
-        self._max_rows = max(1, int(getattr(config, "retention_scan_slice_entries", 1) or 1))
-        self._max_bytes = max(1024, int(getattr(config, "retention_scan_slice_bytes", 1024) or 1024))
-        self._slice_seconds = max(1, int(getattr(config, "retention_scan_slice_ms", 1) or 1)) / 1000.0
+        # 与 CLI 维护入口同源的片预算；份额为 0 时为 None，线程不启动。
+        self._budget = storage_migration_slice_budget(config)
+        self.cpu_budget = self._budget["cpu_budget"] if self._budget else 0.0
         self._idle_seconds = max(1.0, float(getattr(config, "owner_maintenance_scan_interval_seconds", 60.0) or 60.0))
         self._cursor: OwnerWakeCursor | None = None
         self._owner_idle_slices = 0
@@ -2615,8 +2616,8 @@ class _GatewayStorageMigrationController:
         target = page.targets[0]
         try:
             receipt = run_storage_migration_slice(
-                target.home_dir, max_rows=self._max_rows, max_bytes=self._max_bytes,
-                slice_seconds=self._slice_seconds, cpu_budget=self.cpu_budget,
+                target.home_dir, max_rows=self._budget["max_rows"], max_bytes=self._budget["max_bytes"],
+                slice_seconds=self._budget["slice_seconds"], cpu_budget=self._budget["cpu_budget"],
             )
         except Exception as exc:
             # 清单不可读/不可写等 owner 级故障：记一次并换下一个 owner；任何异常都不让迁移线程退出。
