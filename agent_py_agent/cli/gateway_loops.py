@@ -2439,7 +2439,9 @@ class _OwnerWakeHints:
 
 
 # 片预算用尽、仍有待续工作的通道延后原因（既有通道回执词表）；无原因的未完成同样是待续工作。
-_BUDGET_BOUND_REASONS = frozenset({"budget_exhausted", "budget", "byte_budget"})
+#   工具输出通道的主索引分片压缩与偏移页分片续建同样是本通道的待续工作；是否加速仍只看通道游标是否真的前进。
+_BUDGET_BOUND_REASONS = frozenset({"budget_exhausted", "budget", "byte_budget",
+                                   "tool_output_index_compaction", "tool_output_offset_pages"})
 # 不算推进的游标键（与 owner 维护进度摘要同一口径）：另有时刻键（*_at）；旧库改建回执是事实不是待办。
 _NON_PROGRESS_KEYS = frozenset({"maintenance_epoch", "pressure", "legacy_rebuild"})
 
