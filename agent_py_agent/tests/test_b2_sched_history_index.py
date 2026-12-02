@@ -116,9 +116,10 @@ def test_maintenance_slice_reuses_one_connection_within_byte_budget(tmp_path, mo
                         lambda path, *a, **k: (connects.append(Path(path).name), original(path, *a, **k))[1])
     monkeypatch.setattr(repository_module, "STORAGE_LANE_SLICE_BYTES", 600_000)
     monkeypatch.setattr(repository_module, "STORAGE_LANE_SLICE_MS", 60_000)
-    result = repo.maintain_history_index()
+    result = repo._advance_history_index_slice()
     assert result["rounds"] >= 3 and 600_000 <= result["bytes"] < 600_000 + 262_144
     assert connects.count(repo._history_index.path.name) == 1
+    assert repo.maintain_history_index()["rounds"] == 1  # 显式维护入口仍是恰好一批
 
 
 def test_incomplete_index_membership_scans_only_uncovered_tail(tmp_path, monkeypatch):

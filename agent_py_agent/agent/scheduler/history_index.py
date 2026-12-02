@@ -360,13 +360,13 @@ class SchedulerHistoryIndex:
                     "rows": rows, "bytes": used, "cursor": state["cursor"], "purged": purged,
                     "legacy_retired": bool(state.get("legacy_retired"))}
 
-    # LLM: 调度后台拍内的有界维护片：同一连接连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
-    #      游标与退代清理进度都在索引库内持久，重启后续跑。完整且核验后才退役旧版派生遗留。
+    # LLM: 调度后台拍内的有界维护片：同一连接至少一批、再按预算连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
+    #      游标与退代清理进度都在索引库内持久，重启后续跑。完整且核验后才退役旧版派生遗留。零预算即恰好一批。
     # 函数用途: 按调用方片预算推进回填与退代清理，不做整文件扫描。
     def maintain(self, *, max_bytes, deadline):
         total, result = {"complete": False, "rows": 0, "bytes": 0, "purged": 0, "rounds": 0}, {}
         with closing(self._connect()) as conn:
-            while total["bytes"] < max_bytes and time.monotonic() < deadline:
+            while not total["rounds"] or (total["bytes"] < max_bytes and time.monotonic() < deadline):
                 result = self.backfill(conn=conn)
                 total["rounds"] += 1
                 for key in ("rows", "bytes", "purged"):

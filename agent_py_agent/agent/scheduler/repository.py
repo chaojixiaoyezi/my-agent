@@ -753,7 +753,7 @@ class _SchedulerReservationOperations:
         limit: int = 32,
         cheap_checks: bool = True,
     ) -> list[dict[str, object]]:
-        self.maintain_history_index()
+        self._advance_history_index_slice()
         if self._foreign_asset_batch_visible():
             return []  # 批量修复在调度拍入口，预约本身不参与资产事务。
         current = _now(now)
@@ -1128,10 +1128,18 @@ class _SchedulerRunOperations:
             selected.append(run)
         return deepcopy(selected[:page_limit]), sorted(set(errors))
 
-    # LLM: 只供原scheduler后台拍与恢复拍的有界维护片(复用存储通道单片字节/墙钟预算)，构造与读路径不做；
-    #      失败保留持久游标及不完整诊断，不妨碍其他原job判断。
-    # 函数用途: 推进一个维护片的旧历史回填，读history/effect时不做这项工作。
+    # LLM: 显式维护入口保持原契约：每次恰好一批有界回填(≤256行/256KiB)，完整后才退役旧派生遗留；
+    #      构造、恢复与读路径都不做；失败保留持久游标及不完整诊断，不妨碍其他原job判断。
+    # 函数用途: 推进一批旧历史回填，读history/effect时不做这项工作。
     def maintain_history_index(self):
+        try:
+            return self._history_index.maintain(max_bytes=0, deadline=0.0)
+        except (OSError, ValueError) as exc:
+            return {"complete": False, "rows": 0, "bytes": 0, "error": type(exc).__name__}
+
+    # LLM: 只供原scheduler后台拍的维护片：复用存储通道单片字节/墙钟预算(8MiB/25ms)，同一连接多批，批间释放历史锁。
+    # 函数用途: 在调度后台拍内按片预算推进历史回填，不进入构造与启动恢复。
+    def _advance_history_index_slice(self):
         try:
             return self._history_index.maintain(
                 max_bytes=STORAGE_LANE_SLICE_BYTES,
@@ -1882,7 +1890,6 @@ class _SchedulerStoreSupport:
     def recover_interrupted_executions(self, *, now: float | None = None, job_id: str = '', expected_version: int | None = None) -> list[str]:
         from .recovery import recover_runs
 
-        self.maintain_history_index()
         reconciled = []
         if self._history_terminal_runs(self._store_snapshot(readonly=True), job_id=job_id):
             with self._mutation_scope() as (store, admission):
