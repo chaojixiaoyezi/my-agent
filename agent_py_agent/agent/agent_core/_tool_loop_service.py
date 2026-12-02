@@ -158,9 +158,7 @@ from .tool_loop.closeout import generate_tool_loop_closeout, unknown_outcome_run
 from .tool_loop.completion import (
     ToolRoundCompletionRequest,
     completion_response_after_tool_round,
-    queue_interim_reply_for_active_named_work,
     queue_interim_reply_for_tool_round_limit,
-    queue_reply_for_audit_prepare,
     task_local_wait_response_for_open_subagents,
 )
 from .tool_loop.deferred_schema_reload import reload_schema_after_blind_call
@@ -3015,25 +3013,6 @@ def execute_tool_loop_steps(agent, params: ToolLoopExecuteParams, *, park: bool 
                 # 子代理仍活跃只是状态/展示事实（agent tree/child 面板已在展示）：既不替换模型正文，
                 # 也不改写 turn-end。task_local 的等待由 completion.py 的 direct_child_wait marker
                 # + 子代理生命周期事件负责；主/子递归同规则。
-                if queue_interim_reply_for_active_named_work(
-                    agent,
-                    params,
-                    tool_rounds=tool_rounds,
-                ):
-                    from .tool_loop.response_decision import _finalize_assistant_delivery
-
-                    response_decision._finalize_assistant_delivery(params)
-                    continue
-                if queue_reply_for_audit_prepare(
-                    agent,
-                    params,
-                    response=final_response,
-                    tool_rounds=tool_rounds,
-                ):
-                    from .tool_loop.response_decision import _finalize_assistant_delivery
-
-                    response_decision._finalize_assistant_delivery(params)
-                    continue
                 # 会话运行时 式自然收口：模型看过本轮真实工具结果后给出 plain final，
                 # 当前 turn 就结束。operation/task_progress 继续作为审计和工作记忆，
                 # 不能据此覆盖正文、强制返工或另起后台续跑。

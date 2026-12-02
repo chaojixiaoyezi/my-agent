@@ -187,7 +187,7 @@ def test_discovery_full_output_survives_real_externalization(tmp_path):
     from agent_py_agent.agent.settings import AgentConfig
 
     registry = SimpleAgent(AgentConfig(enable_tools=True, memory_path=str(tmp_path / "m.jsonl")), str(tmp_path)).tools
-    for index, (name, params) in enumerate((("tool_search", {"action": "catalog"}), ("tool_search", {"names": ["watch_stream"]}))):
+    for index, (name, params) in enumerate((("tool_search", {"action": "catalog"}), ("tool_search", {"names": ["package_install"]}))):
         outcome = registry.tools[name].execute(params)
         assert outcome.ok
         record = externalize_tool_output_record(ExternalizeToolOutputRequest(

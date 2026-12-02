@@ -37,21 +37,20 @@ def _request(with_messages: bool = True) -> BackgroundContextPayloadRequest:
 
 
 # 函数用途: 以原准备结果形状构造一次待渲染的后台上下文。
-def _prepared(*, include_recent_messages: bool, narrow_audit_event: bool = False) -> PreparedBackgroundContext:
+def _prepared(*, include_recent_messages: bool) -> PreparedBackgroundContext:
     return PreparedBackgroundContext(payload=_request(), header=("[background-main-agent-context]",),
                                      control_policy={"mode": "test"}, control_actions=(), task_id="task-0",
-                                     narrow_audit_event=narrow_audit_event,
                                      include_recent_messages=include_recent_messages)
 
 
 def test_seeded_context_budget_ignores_unrendered_recent_messages():
-    seeded = background_rendered_payload_keys(include_recent_messages=False, narrow_audit_event=False)
+    seeded = background_rendered_payload_keys(include_recent_messages=False)
     payload = bounded_background_context_payload(_request(), rendered_keys=seeded)
     assert "messages" not in payload
     assert payload["_projection"]["shape_pass"] == 0 and payload["_projection"]["total_budget_applied"] is False
     assert len(payload["observations"]) == 12, "有种子时，不渲染的最近消息不能把观察挤掉"
     # 对照：同一材料在无种子时计入最近消息，总预算按原规则收缩。
-    unseeded = background_rendered_payload_keys(include_recent_messages=True, narrow_audit_event=False)
+    unseeded = background_rendered_payload_keys(include_recent_messages=True)
     shrunk = bounded_background_context_payload(_request(), rendered_keys=unseeded)
     assert "messages" in shrunk and shrunk["_projection"]["shape_pass"] > 0
 
@@ -63,8 +62,8 @@ def test_rendering_keeps_recent_messages_only_without_history_seed():
     assert "## Recent Messages" in unseeded and '"shape_pass": 0' not in unseeded
 
 
-@pytest.mark.parametrize(("include_recent_messages", "narrow_audit_event"), [(False, False), (True, False), (True, True)])
-def test_estimated_sections_equal_rendered_sections(monkeypatch, include_recent_messages, narrow_audit_event):
+@pytest.mark.parametrize("include_recent_messages", [False, True])
+def test_estimated_sections_equal_rendered_sections(monkeypatch, include_recent_messages):
     estimated = []
     original = context_budget.estimate_tokens
 
@@ -75,8 +74,7 @@ def test_estimated_sections_equal_rendered_sections(monkeypatch, include_recent_
         return original(value)
 
     monkeypatch.setattr(context_budget, "estimate_tokens", spy)
-    rendered = render_background_context(_prepared(include_recent_messages=include_recent_messages,
-                                                   narrow_audit_event=narrow_audit_event))
+    rendered = render_background_context(_prepared(include_recent_messages=include_recent_messages))
     titles = [line.removeprefix("## ") for line in rendered.splitlines() if line.startswith("## ")]
     rendered_keys = frozenset(_TITLE_KEYS[title] for title in titles if title in _TITLE_KEYS)
     assert estimated == [rendered_keys], "预算估算的节集合必须与实际渲染的节集合一致"

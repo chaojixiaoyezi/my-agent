@@ -529,17 +529,15 @@ def _http_with_live_summary(monkeypatch, *, backend: str, on_business, is_summar
 
 # LLM: 两种后台scope只改变原宿主请求和历史种子；工具来源仍是同一四元原归档，不伪造provider工具对。
 # 函数用途: 给活动归档的HTTP成功与失败验收准备真实后台执行入口。
-def _active_background(tmp_path, *, backend: str, narrow: bool):
+def _active_background(tmp_path, *, backend: str, detached: bool):
     agent, store, thread, request, _, sink = _background(
-        tmp_path, backend=backend, detached=narrow, with_history=False,
+        tmp_path, backend=backend, detached=detached, with_history=False,
     )
-    if narrow:
-        request = replace(request, reason="audit_finding")
     history = prepare_background_history_or_raise(agent, store, thread, request)
-    assert history.status == ("disabled" if narrow else "ready")
-    assert (history.seed is None) is narrow
+    assert history.status == "ready"
+    assert history.seed is not None
     assert not history.compact_source.messages
-    assert history.compact_context.scope.kind == ("turn" if narrow else "thread")
+    assert history.compact_context.scope.kind == ("task" if detached else "thread")
     archived = [{
         "call_id": "call-prior", "scoped_call_id": "run-prior:call-prior",
         "run_id": "run-prior", "attempt_id": "attempt-prior", "turn_id": "turn-prior",
@@ -557,10 +555,10 @@ def _active_background(tmp_path, *, backend: str, narrow: bool):
 
 
 @pytest.mark.parametrize("backend", ["anthropic_compatible", "openai_compatible"])
-@pytest.mark.parametrize("narrow", [False, True])
-def test_active_archive_recovery_sends_selected_wire(tmp_path, monkeypatch, backend, narrow):
+@pytest.mark.parametrize("detached", [False, True])
+def test_active_archive_recovery_sends_selected_wire(tmp_path, monkeypatch, backend, detached):
     agent, store, thread, request, execution, sink, history, archived = _active_background(
-        tmp_path, backend=backend, narrow=narrow,
+        tmp_path, backend=backend, detached=detached,
     )
     original_project = background_compact_recovery._project_background_active_candidate
     original_mixed = compact_request_recovery._project_mixed_recovery_material
@@ -630,8 +628,8 @@ def test_active_archive_recovery_sends_selected_wire(tmp_path, monkeypatch, back
     assert len(candidates) == 1
     candidate = candidates[0]
     assert sum(isinstance(item, CompactionSummary) and item.source == "applied_compact"
-               for item in candidate.request_input.tool_ir_history) == (1 if narrow else 0)
-    if not narrow:
+               for item in candidate.request_input.tool_ir_history) == (1 if detached else 0)
+    if not detached:
         assert any("Earlier Conversation Summary" in str(message.get("content"))
                    for message in candidate.request_input.provider_history_messages)
     assert not any(isinstance(item, CompactionSummary) and item.source == "carried_tool_handoff"
@@ -651,7 +649,7 @@ def test_active_archive_recovery_sends_selected_wire(tmp_path, monkeypatch, back
 ])
 def test_uncommitted_active_recovery_sends_no_restored_business(tmp_path, monkeypatch, failure):
     agent, store, thread, request, execution, sink, _, archived = _active_background(
-        tmp_path, backend="anthropic_compatible", narrow=True,
+        tmp_path, backend="anthropic_compatible", detached=True,
     )
     original_project = background_compact_recovery._project_background_active_candidate
     original_mixed = compact_request_recovery._project_mixed_recovery_material

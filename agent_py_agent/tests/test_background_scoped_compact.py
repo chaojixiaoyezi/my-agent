@@ -75,7 +75,7 @@ def background_case(tmp_path, monkeypatch):
     before = _append(case, "PRE_CREATION_EVIDENCE", now=50.0)
     store.tasks.bind({
         "thread_id": thread.thread_id, "task_id": "task-A", "goal": "持续核对资料",
-        "status": "active", "work_kind": "audit", "work_name": "saved-A",
+        "status": "active", "work_kind": "goal", "work_name": "saved-A",
         "cancellation_scope": "detached", "now": 100.0,
     })
     own = _append(case, "TASK_A_LATER_EVIDENCE", now=150.0, task_id="task-A")
@@ -250,10 +250,9 @@ def test_detached_transcript_source_commits_locally_and_preserves_global_project
     assert "UNRELATED_TASK_B_SECRET" not in rendered
 
 
-@pytest.mark.parametrize("reason,kind", [("scheduled_progress_report", "task"), ("audit_finding", "turn")])
-def test_scoped_active_compact_hides_only_with_its_applied_summary(background_case, monkeypatch, reason, kind):
+def test_scoped_active_compact_hides_only_with_its_applied_summary(background_case, monkeypatch):
     case = background_case
-    request = _request(case, reason=reason)
+    request = _request(case)
     global_thread = _global_compact(case)
     original_projection = _thread_projection(global_thread)
     before = prepare_background_history_or_raise(case.agent, case.store, global_thread, request)
@@ -284,7 +283,7 @@ def test_scoped_active_compact_hides_only_with_its_applied_summary(background_ca
     assert checkpoint["summary_base_checkpoint_id"] == ""
 
     after = refresh_background_history(case.agent, case.store, compacted.thread, before)
-    assert after.compact_context.scope.kind == kind
+    assert after.compact_context.scope.kind == "task"
     assert after.compact_context.view.checkpoint_id == compacted.thread.compact_checkpoint_id
     assert model_visible_active_turn_tool_calls(
         case.agent, attrs, records, compact_context=before.compact_context,
@@ -303,25 +302,10 @@ def test_scoped_active_compact_hides_only_with_its_applied_summary(background_ca
     assert "UNRELATED_TASK_B_SECRET" not in payload
     applied_summaries = [item for item in loop.tool_ir_history
                          if isinstance(item, CompactionSummary) and "TASK_A_TOOL_EVIDENCE" in item.text]
-    if kind == "turn":
-        assert before.seed is after.seed is None
-        assert after.status == "disabled" and after.seed is None
-        assert after.compact_source is not None and after.compact_source.messages == ()
-        assert after.compact_source.compact_context == after.compact_context
-        assert len(applied_summaries) == 1 and loop.provider_history_messages == []
-        next_event = prepare_background_history_or_raise(
-            case.agent, case.store, compacted.thread,
-            _request(case, reason=reason, turn_id="background-turn-next"),
-        )
-        assert next_event.seed is None and next_event.compact_context.view.summary == ""
-        assert model_visible_active_turn_tool_calls(
-            case.agent, attrs, records, compact_context=next_event.compact_context,
-        ) == records
-    else:
-        assert after.seed is not None and after.seed.compact_summary == _live_summary()
-        # 布局 B：有历史种子时应用摘要也只由当前 IR 承载、出站前置；prior 历史不再重复带摘要。
-        assert len(applied_summaries) == 1
-        assert not any("TASK_A_TOOL_EVIDENCE" in str(message) for message in loop.provider_history_messages)
+    assert after.seed is not None and after.seed.compact_summary == _live_summary()
+    # 有历史种子时，应用摘要由当前 IR 承载，先前历史不再放一份。
+    assert len(applied_summaries) == 1
+    assert not any("TASK_A_TOOL_EVIDENCE" in str(message) for message in loop.provider_history_messages)
 
 
 def test_background_overflow_refresh_retains_original_scope_bundle(background_case, monkeypatch):

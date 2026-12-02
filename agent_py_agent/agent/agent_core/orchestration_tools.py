@@ -72,7 +72,6 @@ from .orchestration.create_payload import (
 )
 from .orchestration.create_policy import (
     create_run_params,
-    prepare_audit_child_creation_scope,
 )
 from .orchestration.create_read_scope import (
     INPUT_PATH_NOT_VISIBLE_ERROR_CODE,
@@ -93,10 +92,6 @@ from .orchestration.dispatch_progress_seed import (
     DISPATCH_SEED_NOTE,
     dispatch_coverage_binding,
     seed_dispatch_task_progress,
-)
-from .orchestration.finding_relation import (
-    fence_inactive_audit_investigations,
-    prepare_audit_finding_relation,
 )
 from .orchestration.input_media_refs import SubagentInputMediaError
 from .orchestration.lifecycle import (
@@ -468,7 +463,7 @@ def execute_create_subagents_service(
     agent: SimpleAgent,
     params: dict[str, object],
 ) -> ToolHandlerOutcome:
-    """Create audit/runtime children without pretending an internal service call is a model tool call."""
+    """Create children through the runtime service without pretending an internal service call is a model tool call."""
 
     from ..subagents.services.persistence.owner_capacity import (
         bind_owner_reservation,
@@ -758,7 +753,6 @@ def _created_tasks_result(
     if replacement_records and not replacement_records_allow_start(replacement_records):
         return _replacement_record_failure_result(agent, resolutions, replacement_records)
     lifecycle = publish_created_subagents(CreatedSubagentLifecycleRequest(agent, tasks, request_params))
-    relation_fence = fence_inactive_audit_investigations(agent, tasks)
     payload = create_subagents_payload(
         CreateSubagentsPayloadInput(
             agent=agent,
@@ -770,8 +764,6 @@ def _created_tasks_result(
             conversation_bind_errors=lifecycle.conversation_bind_errors,
         )
     )
-    if relation_fence:
-        payload["finding_investigation_fence"] = relation_fence
     # 派工计划写入 task_progress 待办，供进度展示和续轮使用；note 同时进入工具结果。
     if seed := seed_dispatch_task_progress(agent, tasks):
         payload["task_progress_seed"] = {**seed, "note": DISPATCH_SEED_NOTE}
@@ -804,31 +796,13 @@ def _prepare_items(
         if not quota_outcome.effect_outcome:
             quota_outcome.effect_outcome = "not_started"
         return quota_outcome
-    related_items, relation_error = _items_with_finding_relations(agent, items)
-    if relation_error:
-        return ToolHandlerOutcome(
-            "create_subagents",
-            False,
-            relation_error,
-            error_code="TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-        )
-    capped = _items_with_parent_context(agent, related_items)
+    capped = _items_with_parent_context(agent, items)
     capped, skill_error = _items_with_skill_snapshot_refs(agent, capped)
     if skill_error:
         return ToolHandlerOutcome(
             "create_subagents",
             False,
             skill_error,
-            error_code="TOOL_INVALID_ARGUMENTS",
-            effect_outcome="not_started",
-        )
-    capped, audit_scope_error = _items_with_audit_child_scopes(agent, capped)
-    if audit_scope_error:
-        return ToolHandlerOutcome(
-            "create_subagents",
-            False,
-            audit_scope_error,
             error_code="TOOL_INVALID_ARGUMENTS",
             effect_outcome="not_started",
         )
@@ -958,7 +932,6 @@ def _created_items_result(request: CreatedItemsResultRequest) -> ToolHandlerOutc
         )
     payload_request = _items_payload_request(request.request_params, request.capped_items)
     lifecycle = publish_created_subagents(CreatedSubagentLifecycleRequest(request.agent, tasks, payload_request))
-    relation_fence = fence_inactive_audit_investigations(request.agent, tasks)
     payload = create_subagents_payload(
         CreateSubagentsPayloadInput(
             agent=request.agent,
@@ -970,8 +943,6 @@ def _created_items_result(request: CreatedItemsResultRequest) -> ToolHandlerOutc
             conversation_bind_errors=lifecycle.conversation_bind_errors,
         )
     )
-    if relation_fence:
-        payload["finding_investigation_fence"] = relation_fence
     payload["batch_mode"] = "items"
     # 单任务与 items 批量共用同一套进度账本和监督出口。
     if seed := seed_dispatch_task_progress(request.agent, tasks):
@@ -1131,23 +1102,6 @@ def _items_with_parent_context(agent: SimpleAgent, items: list[CreateSubagentIte
     ]
 
 
-def _items_with_finding_relations(
-    agent: SimpleAgent,
-    items: list[CreateSubagentItem],
-) -> tuple[list[CreateSubagentItem], str]:
-    related: list[CreateSubagentItem] = []
-    for item in items:
-        params, error = prepare_audit_finding_relation(
-            agent,
-            item.params,
-            goal=item.goal,
-        )
-        if error:
-            return [], error
-        related.append(CreateSubagentItem(goal=item.goal, params=params))
-    return related, ""
-
-
 def _items_with_skill_snapshot_refs(
     agent: SimpleAgent,
     items: list[CreateSubagentItem],
@@ -1159,19 +1113,6 @@ def _items_with_skill_snapshot_refs(
             return [], f"items[{index}] {error}"
         normalized.append(CreateSubagentItem(goal=item.goal, params=params))
     return normalized, ""
-
-
-def _items_with_audit_child_scopes(
-    agent: SimpleAgent,
-    items: list[CreateSubagentItem],
-) -> tuple[list[CreateSubagentItem], str]:
-    scoped: list[CreateSubagentItem] = []
-    for index, item in enumerate(items):
-        params, error = prepare_audit_child_creation_scope(agent, item.params)
-        if error:
-            return [], f"items[{index}] {error}"
-        scoped.append(CreateSubagentItem(goal=item.goal, params=params))
-    return scoped, ""
 
 
 # LLM: 派工只从父级当前快照铸造引用；模型 attributes 中的旧引用先删除，包固定整包摘要和激活代次，不展开私有成员。

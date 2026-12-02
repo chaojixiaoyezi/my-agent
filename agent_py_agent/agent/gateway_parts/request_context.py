@@ -42,7 +42,7 @@ from ..conversation.compact import (
 )
 from ..conversation.compact_projection import ConversationCompactSource
 from ..conversation.compact_provider_surface import ConversationCompactModelSurface
-from ..conversation.compact_scope import THREAD_COMPACT_SCOPE, CompactScope
+from ..conversation.compact_scope import THREAD_COMPACT_SCOPE
 from ..conversation.compact_summary_view import AppliedCompactContext, resolve_compact_summary_view
 from ..conversation.history_seed import ConversationHistorySource, freeze_history_source
 from ..conversation.learning_source import (
@@ -978,7 +978,7 @@ def gateway_conversation_context(
     with _measure_context_prep_step(steps, "history_source"):
         previous_turn = _PreviousUserTurnObserver()
         history_source = _gateway_history_source(
-            history_rows, inputs.request_id, request_binding.gateway_message_work_scope(inputs.request),
+            history_rows, inputs.request_id,
             parked_task_id=active_user_input_yield_parked_task_id(store, thread),
             observer=previous_turn,
         )
@@ -1249,16 +1249,13 @@ def _load_gateway_compact_context(
 ) -> tuple[object, object, int, dict[str, object], ConversationCompactSource | None, AppliedCompactContext]:
     """Prepare compact state and preserve the original thread on a reported failure."""
     try:
-        work_scope = request_binding.gateway_message_work_scope(inputs.request)
-        scoped_audit_prepare = history_projection.is_scoped_audit_prepare(work_scope)
-        scope = (CompactScope(kind="turn", task_id=str(work_scope.get("conversation_task_id") or ""),
-                              turn_id=inputs.request_id) if scoped_audit_prepare else THREAD_COMPACT_SCOPE)
+        scope = THREAD_COMPACT_SCOPE
         # LLM: 与_gateway_history_source共用唯一选择规则；显式force压缩保留同请求已完成检查点并由_without_current_request_suffix切尾部未提交user。
         # 函数用途: 让Compact来源与模型主种子逐ID一致，排除后台审计、非聊天及未完成本请求历史位置。
         def selector_factory(_positions):
             return partial(
                 history_projection.history_row_selected,
-                current_request_id="" if force else inputs.request_id, work_scope=work_scope,
+                current_request_id="" if force else inputs.request_id,
             )
 
         source = loaded if loaded is not None else load_conversation_compact_source(
@@ -1382,42 +1379,14 @@ def _gateway_named_work(
 ) -> tuple[dict[str, str], ...]:
     """Project only active user-visible names, never an implicit current objective."""
     try:
-        links, link_errors = store.tasks.active_report(thread_id)
         goals, goal_error = store.goals.list_report(thread_id)
     except Exception as exc:
         _degrade(load_errors, runtime_error_report(exc, context="gateway.conversation.named_work"))
         return ()
-    if link_errors:
-        for error in link_errors:
-            if isinstance(error, dict):
-                _degrade(load_errors, error)
-        return ()
     if goal_error is not None:
         _degrade(load_errors, goal_error)
         return ()
-    terminal_links = {
-        "abandoned",
-        "cancelled",
-        "channel_error",
-        "completed",
-        "done",
-        "failed",
-        "superseded",
-        "taken_over",
-        "timeout",
-    }
     items = [
-        {
-            "kind": "audit",
-            "name": str(getattr(link, "work_name", "") or "").strip(),
-            "status": str(getattr(link, "status", "") or "").strip().lower(),
-        }
-        for link in links
-        if str(getattr(link, "work_kind", "") or "").strip().lower() == "audit"
-        and str(getattr(link, "work_name", "") or "").strip()
-        and str(getattr(link, "status", "") or "").strip().lower() not in terminal_links
-    ]
-    items.extend(
         {
             "kind": "goal",
             "name": str(getattr(goal, "name", "") or "").strip(),
@@ -1426,7 +1395,7 @@ def _gateway_named_work(
         for goal in goals
         if str(getattr(goal, "name", "") or "").strip()
         and str(getattr(goal, "status", "") or "").strip().lower() != "complete"
-    )
+    ]
     return tuple(
         sorted(
             items,
@@ -1806,12 +1775,11 @@ def _gateway_recent_task_workspaces(
 def _gateway_history_source(
     history_rows: object,
     request_id: str,
-    work_scope: dict[str, object] | None,
     *,
     parked_task_id: str = "",
     observer: _PreviousUserTurnObserver | None = None,
 ) -> ConversationHistorySource:
-    select = partial(history_projection.history_row_selected, current_request_id=request_id, work_scope=work_scope,
+    select = partial(history_projection.history_row_selected, current_request_id=request_id,
                      parked_task_id=parked_task_id)
     return freeze_history_source(
         history_rows,

@@ -6,7 +6,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.gateway_parts.remote_push_service import RemotePushError
-from agent_py_agent.agent.ingestion.watch_tool import _source_network_allowed
 from agent_py_agent.agent.scheduler.source_authorization import (
     SourceAuthorityDenied,
     personal_source_revalidator,
@@ -45,7 +44,6 @@ def test_direct_consumers_follow_hot_owner_while_preserving_frozen_grants(case):
         with pytest.raises(FeishuOAuthError) as error:
             _assert_network(caller)
         assert error.value.reason_code == "NETWORK_DISABLED"
-        assert not _source_network_allowed(SimpleNamespace(agent=caller), None)
         with pytest.raises(SourceAuthorityDenied, match="EVENT_SOURCE_NETWORK_REVOKED"):
             rule()
 
@@ -54,14 +52,12 @@ def test_direct_consumers_follow_hot_owner_while_preserving_frozen_grants(case):
     assert_push_network(root, None)
     _assert_network(root)
     root_rule()
-    assert _source_network_allowed(SimpleNamespace(agent=root), None)
     assert_denied(child, child_rule)
     with pytest.raises(RemotePushError, match="REMOTE_AGENT_PUSH_NETWORK_DISABLED"):
         assert_push_network(root, SimpleNamespace(execution_permission_context={"network_enabled": False}))
     with pytest.raises(FeishuOAuthError) as error:
         _assert_network(root, invocation_mode="disabled")
     assert error.value.reason_code == "NETWORK_DISABLED"
-    assert not _source_network_allowed(None, SimpleNamespace(agent=root, network_enabled=False))
     with pytest.raises(SourceAuthorityDenied, match="EVENT_SOURCE_RULE_RETIRED"):
         personal_source_revalidator(root, repository, job, "", generation + 1, source)()
     set_network(False)
@@ -79,4 +75,3 @@ def test_managed_consumers_require_owner_identity_even_without_a_policy():
     repository = SimpleNamespace(get_job=lambda _job_id: job)
     with pytest.raises(SourceAuthorityDenied, match="EVENT_SOURCE_NETWORK_REVOKED"):
         personal_source_revalidator(orphan, repository, job, "", 1, {"subscriber_actor_id": "actor"})()
-    assert _source_network_allowed(SimpleNamespace(agent=orphan), None)

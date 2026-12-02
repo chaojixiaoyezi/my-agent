@@ -123,8 +123,6 @@ class PreparedBackgroundContext:
     header: tuple[str, ...]
     control_policy: dict[str, Any]
     control_actions: tuple[str, ...]
-    task_id: str
-    narrow_audit_event: bool
     include_recent_messages: bool
 
     # LLM: 复制嵌套事实以隔离原store/调用方后续修改；不读盘、不创建新持久快照。
@@ -152,13 +150,12 @@ def prepare_background_context(
         payload=payload, header=tuple(_context_header(request, thread)),
         control_policy=background_tool_policy_decision(getattr(agent, "config", None), request=policy_request).to_dict(),
         control_actions=tuple(background_control_action_lines(getattr(agent, "config", None), request=policy_request)),
-        task_id=task_id, narrow_audit_event=is_narrow_audit_event(getattr(request, "reason", "")),
         include_recent_messages=include_recent_messages,
     )
 
 
 # LLM: 后台上下文节表是"标题 → payload 键 → 缺省值"的唯一来源；渲染与预算估算都由它派生，估算的节必须等于渲染的节。
-# Recent Messages 只在没有历史种子（include_recent_messages）时渲染；审计窄事件只渲染唤醒、精确目标与错误。
+# Recent Messages 只在没有历史种子（include_recent_messages）时渲染。
 _BACKGROUND_SECTIONS: tuple[tuple[str, str, type], ...] = (
     ("Active Wake Signal", "active_wake_signal", dict),
     ("Subagent Completion Inputs", "subagent_completions", dict),
@@ -175,14 +172,11 @@ _BACKGROUND_SECTIONS: tuple[tuple[str, str, type], ...] = (
     ("Recovery Snapshot", "recovery_snapshot", dict),
     ("Agent Tree Snapshot", "agent_tree", dict),
 )
-_NARROW_AUDIT_KEYS = frozenset({"active_wake_signal", "tasks", "task_coverage", "load_errors"})
 
 
 # LLM: 只由结构化渲染开关决定，不看字段是否为空；预算与渲染共用这一结果。
 # 函数用途: 返回本次后台上下文将渲染的 payload 键集合。
-def background_rendered_payload_keys(*, include_recent_messages: bool, narrow_audit_event: bool) -> frozenset[str]:
-    if narrow_audit_event:
-        return _NARROW_AUDIT_KEYS
+def background_rendered_payload_keys(*, include_recent_messages: bool) -> frozenset[str]:
     return frozenset(key for _title, key, _empty in _BACKGROUND_SECTIONS if include_recent_messages or key != "messages")
 
 
@@ -190,7 +184,7 @@ def background_rendered_payload_keys(*, include_recent_messages: bool, narrow_au
 # 函数用途: 把完整后台段而非仅payload压入预算，必要事实超限时保留并明确标记。
 def render_background_context(prepared: PreparedBackgroundContext) -> str:
     keys = background_rendered_payload_keys(
-        include_recent_messages=prepared.include_recent_messages, narrow_audit_event=prepared.narrow_audit_event)
+        include_recent_messages=prepared.include_recent_messages)
     bounded = bounded_background_context_payload(
         prepared.payload, rendered_keys=keys,
         render_tokens=lambda payload: estimate_tokens(_render_background_projection(prepared, payload, keys)),
@@ -201,105 +195,16 @@ def render_background_context(prepared: PreparedBackgroundContext) -> str:
 # LLM: 预算候选与最终发送共用此格式化入口；只读prepared及已裁副本，不触发对账、计时、加载或外发。
 # 函数用途: 用完全相同的标题和控制说明渲染候选及最终后台段，防止估算面与发送面分叉。
 def _render_background_projection(prepared: PreparedBackgroundContext, bounded: dict, keys: frozenset[str]) -> str:
-    if prepared.narrow_audit_event:
-        # 审计发现或容量事件只投影当前权威事实与精确审计目标，防止无关历史干扰。
-        # 完整持久账仍可通过原工具读取，这里不修改它。
-        sections = [
-            ("Active Wake Signal", bounded.get("active_wake_signal") or {}),
-            (
-                "Audit Task Objective",
-                _audit_event_task_objective(
-                    bounded.get("tasks"),
-                    task_id=prepared.task_id,
-                    wake_signal=bounded.get("active_wake_signal"),
-                ),
-            ),
-            ("Task Coverage", bounded.get("task_coverage") or {}),
-            ("Runtime Load Errors", bounded.get("load_errors") or []),
-            (
-                "Background Context Projection",
-                bounded.get("_projection") or {},
-            ),
-            ("Control Action Policy", prepared.control_policy),
-        ]
-    else:
-        sections = [(title, bounded.get(key) or empty()) for title, key, empty in _BACKGROUND_SECTIONS if key in keys]
-        sections.extend([
-            ("Background Context Projection", bounded.get("_projection") or {}),
-            ("Control Action Policy", prepared.control_policy),
-        ])
+    sections = [(title, bounded.get(key) or empty()) for title, key, empty in _BACKGROUND_SECTIONS if key in keys]
+    sections.extend([
+        ("Background Context Projection", bounded.get("_projection") or {}),
+        ("Control Action Policy", prepared.control_policy),
+    ])
     lines = list(prepared.header)
     for title, payload in sections:
         lines.extend(["", f"## {title}", json_block(payload)])
     lines.extend(["", "## Available Control Actions", *prepared.control_actions, "[/background-main-agent-context]"])
     return "\n".join(lines)
-
-
-# LLM: 只识别既有结构化事件原因；此判据同时用于上下文与原生历史隔离，修改须联测两条入口。
-# 函数用途: 判断是否只应读取本次审计事实，避免把普通对话混进独立通知。
-def is_narrow_audit_event(reason: object) -> bool:
-    return str(reason or "").strip().lower() in {
-        "audit_finding",
-        "audit_capacity_alert",
-    }
-
-
-# LLM: 以 exact task_id 和 source_id 选择事实，不使用旧摘要推断归属；输出仅是投影。
-# 函数用途: 从已加载任务中提取当前审计事件的目标和来源绑定。
-def _audit_event_task_objective(
-    tasks: object,
-    *,
-    task_id: str,
-    wake_signal: object = None,
-) -> dict[str, object]:
-    """Project exact run and source facts without a stale cross-source summary."""
-
-    selected_id = str(task_id or "").strip()
-    if not selected_id:
-        return {}
-    for row in _dict_rows(tasks):
-        if str(row.get("task_id") or "").strip() != selected_id:
-            continue
-        projected = {
-            key: row[key]
-            for key in (
-                "task_id",
-                "work_kind",
-                "work_name",
-                "run_prompt",
-                "effective_revision",
-                "created_at",
-            )
-            if key in row
-        }
-        source_ids = _audit_event_source_ids(wake_signal)
-        bindings = [
-            dict(item)
-            for item in _dict_rows(row.get("effective_source_bindings"))
-            if str(item.get("source_id") or "").strip() in source_ids
-        ]
-        if bindings:
-            projected["active_source_bindings"] = bindings
-        return projected
-    return {"task_id": selected_id}
-
-
-# LLM: 来源身份只取本次唤醒的结构化 metadata，空值排除；不得解析描述或标题。
-# 函数用途: 归集事件及其发现条目携带的来源编号，供精确过滤使用。
-def _audit_event_source_ids(wake_signal: object) -> set[str]:
-    wake = dict(wake_signal) if isinstance(wake_signal, dict) else {}
-    metadata = wake.get("metadata") if isinstance(wake.get("metadata"), dict) else {}
-    source_ids = {
-        str(metadata.get("source_id") or "").strip(),
-    }
-    findings = metadata.get("findings") if isinstance(metadata.get("findings"), list) else []
-    for row in findings:
-        if not isinstance(row, dict):
-            continue
-        item_metadata = row.get("metadata") if isinstance(row.get("metadata"), dict) else {}
-        source_ids.add(str(item_metadata.get("source_id") or "").strip())
-    source_ids.discard("")
-    return source_ids
 
 
 # LLM: 维持原读取与进度对账顺序，返回唯一预算器的输入；task_runtime_state可能写账，错误保留供render展示。
@@ -319,30 +224,15 @@ def _prepare_context_payload(
     state = BackgroundContextLoad(
         agent, store, thread, task_id, config, policy_request, load_errors
     )
-    narrow_audit_event = is_narrow_audit_event(policy_request.reason)
-    visible_run_ids = [] if narrow_audit_event else _thread_active_task_ids(state)
-    agent_tree = {} if narrow_audit_event else _agent_tree_payload(state, visible_run_ids)
+    visible_run_ids = _thread_active_task_ids(state)
+    agent_tree = _agent_tree_payload(state, visible_run_ids)
     bundle = load_context_bundle(state) if context_bundle is None else deepcopy(context_bundle)
-    if narrow_audit_event:
-        bundle = _narrow_audit_event_bundle(bundle, task_id=task_id)
-    pending_wake_signals = [] if narrow_audit_event else _pending_wake_signals(state)
-    recovery_snapshot = (
-        {} if narrow_audit_event else _safe_recovery_snapshot(state, visible_run_ids)
+    pending_wake_signals = _pending_wake_signals(state)
+    recovery_snapshot = _safe_recovery_snapshot(state, visible_run_ids)
+    task_state = task_runtime_state(
+        agent=agent, store=store, thread_id=thread.thread_id, task_id=task_id, load_errors=load_errors,
     )
-    task_state = (
-        {}
-        if narrow_audit_event
-        else task_runtime_state(
-            agent=agent,
-            store=store,
-            thread_id=thread.thread_id,
-            task_id=task_id,
-            load_errors=load_errors,
-        )
-    )
-    subagent_completions = (
-        {} if narrow_audit_event else _background_subagent_completion_context(state)
-    )
+    subagent_completions = _background_subagent_completion_context(state)
     return BackgroundContextPayloadRequest(
         bundle=bundle,
         active_wake_signal=active_wake_signal,
@@ -393,38 +283,6 @@ def _background_subagent_completion_context(
         for issue in issues
     )
     return context
-
-
-# LLM: 窄事件先按 exact task 过滤再做预算，旧对话不能挤掉当前事件；不改原 bundle 或存储。
-# 函数用途: 为单次审计通知准备精简事实，普通任务仍沿完整会话入口。
-def _narrow_audit_event_bundle(
-    bundle: object,
-    *,
-    task_id: str,
-) -> dict[str, object]:
-    """Keep stale conversation prose out of one typed Audit event turn.
-
-    The total-context reducer budgets the full bundle before ``context_markdown``
-    chooses visible sections.  Merely hiding Recent Messages at render time can
-    therefore still shrink the current wake metadata.  Build the narrow bundle
-    before budgeting so current structured facts keep priority over history.
-    """
-
-    row = dict(bundle) if isinstance(bundle, dict) else {}
-    selected_id = str(task_id or "").strip()
-    tasks = [
-        item
-        for item in _dict_rows(row.get("tasks"))
-        if str(item.get("task_id") or "").strip() == selected_id
-    ]
-    return {
-        "thread": row.get("thread") or {},
-        "messages": [],
-        "tasks": tasks,
-        "channel_bindings": [],
-        "observations": [],
-        "guidance": [],
-    }
 
 
 # LLM: 有任务先延后正文，读取同次任务事实后按原范围补齐；不重读link，失败进入load_errors阻止缺历史继续。

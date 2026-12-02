@@ -13,15 +13,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
-from agent_py_agent.agent.common.audit_activation import (
-    AUDIT_ATTR,
-    AUDIT_SOURCE_ID_ATTR,
-    AUDIT_SOURCE_OWNER_HOME_ATTR,
-    AUDIT_SOURCE_WATCH_ID_ATTR,
-    AUDIT_SOURCE_WORKER_ATTR,
-    AUDIT_SOURCE_WORKER_KEY_ATTR,
-    audit_source_worker_key,
-)
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
@@ -133,30 +124,6 @@ def _lane_request(
     )
 
 
-def _source_attrs(owner_home: Path, *, audit_id: str, watch_id: str, worker_pid: int, heartbeat_at: float, run_id: str) -> dict[str, object]:
-    return {
-        AUDIT_ATTR: True,
-        CONVERSATION_REQUEST_ID_ATTR: audit_id,
-        AUDIT_SOURCE_WORKER_ATTR: True,
-        AUDIT_SOURCE_ID_ATTR: f"src-{watch_id}",
-        AUDIT_SOURCE_WATCH_ID_ATTR: watch_id,
-        AUDIT_SOURCE_WORKER_KEY_ATTR: audit_source_worker_key(audit_id, watch_id),
-        AUDIT_SOURCE_OWNER_HOME_ATTR: str(owner_home),
-        "runner_session": {
-            "schema_version": "runner_session_pool.v1",
-            "session_id": f"sess-{run_id}",
-            "run_id": run_id,
-            "worker_pid": worker_pid,
-            "in_process": False,
-            "status": "running",
-            "heartbeat_at": heartbeat_at,
-            "interval_seconds": 5.0,
-            "started_at": heartbeat_at - 10.0,
-            "ended_at": 0.0,
-        },
-    }
-
-
 def test_a02_supervision_isolates_corrupt_canonical_row_and_recovers_siblings(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
@@ -234,7 +201,6 @@ def test_a02_supervision_isolates_corrupt_canonical_row_and_recovers_siblings(
 
     revived_calls: list[list[str]] = []
     from agent_py_agent.agent.agent_core.orchestration.background import dispatch as bg_dispatch
-    from agent_py_agent.agent.ingestion import source_worker
 
     monkeypatch.setattr(
         bg_dispatch,
@@ -242,7 +208,6 @@ def test_a02_supervision_isolates_corrupt_canonical_row_and_recovers_siblings(
         lambda _agent, tasks, _params: revived_calls.append([str(t.id) for t in tasks])
         or {"status": "started", "run_ids": [str(t.id) for t in tasks]},
     )
-    monkeypatch.setattr(source_worker, "reconcile_audit_source_workers", lambda _agent: {})
 
     summary = capability_auto_sweep.supervise_stalled_orphans(_sweep_agent(tmp_path, manager, store))
     assert summary["orphans_revived"] == 1
@@ -251,74 +216,6 @@ def test_a02_supervision_isolates_corrupt_canonical_row_and_recovers_siblings(
     assert runtime_closeout.pending_closeout(manager.load(closeout_task.id)) is None
     assert int(summary["canonical_row_load_errors"]) >= 1
     assert corrupt_task.id in list(summary.get("canonical_row_load_error_ids") or [])
-
-
-def test_a02_reclaim_vetoes_shared_host_pid_when_canonical_row_unreadable(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
-) -> None:
-    store = ConversationStore(tmp_path / "conversations")
-    manager = SubAgentManager(
-        tmp_path / "subagents",
-        owner_id="test/nw2-w8-host-veto",
-        owner_home_dir=str(tmp_path / "owner"),
-        conversation_store=store,
-    )
-    monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda: None)
-    shared_pid = 424242
-    old_hb = time.time() - 3600.0
-    t_healthy = manager.create_run(goal="stalled healthy", thought="", plan=["run"], depth=1)
-    t_healthy.status = "RUNNING"
-    t_healthy.heartbeat_at = old_hb
-    t_healthy.updated_at = old_hb
-    t_healthy.attributes = _source_attrs(
-        tmp_path / "owner",
-        audit_id="audit-1",
-        watch_id="w-1",
-        worker_pid=shared_pid,
-        heartbeat_at=old_hb,
-        run_id=t_healthy.id,
-    )
-    manager.save(t_healthy)
-
-    t_corrupt = manager.create_run(goal="corrupt sibling", thought="", plan=["run"], depth=1)
-    t_corrupt.status = "RUNNING"
-    t_corrupt.heartbeat_at = time.time() + 1000.0
-    t_corrupt.updated_at = time.time() + 1000.0
-    t_corrupt.attributes = _source_attrs(
-        tmp_path / "owner",
-        audit_id="audit-2",
-        watch_id="w-2",
-        worker_pid=shared_pid,
-        heartbeat_at=time.time() + 1000.0,
-        run_id=t_corrupt.id,
-    )
-    manager.save(t_corrupt)
-
-    captured_host_pids: list[set[int]] = []
-    monkeypatch.setattr(
-        "agent_py_agent.agent.subagents.process_control.is_pid_alive",
-        lambda pid: pid == shared_pid,
-    )
-    monkeypatch.setattr(
-        capability_auto_sweep,
-        "_terminate_fully_stalled_source_hosts",
-        lambda pids: captured_host_pids.append(set(pids)) or {},
-    )
-    monkeypatch.setattr(
-        capability_auto_sweep,
-        "conversation_lifecycle_decisions",
-        lambda _agent, _tasks: {},
-    )
-
-    # First verify corrupt canonical sibling vetoes host termination.
-    (manager.workspace / t_corrupt.id / "task.json").write_text("{broken", encoding="utf-8")
-    agent = _sweep_agent(tmp_path, manager, store)
-    capability_auto_sweep._reclaim_dead_running_runs(agent)
-    assert captured_host_pids == [set()]
-
-    # Verify manager.py default select remains fail-closed on the same canonical damage.
-    with pytest.raises(SubagentRunIndexUnavailable):
-        managers.select_current_runs(manager, statuses=("RUNNING",))
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt", "generation"])

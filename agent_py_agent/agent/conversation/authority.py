@@ -27,7 +27,6 @@ CONVERSATION_CANCELLATION_SCOPE_ATTR = "conversation_cancellation_scope"
 # A typed background event may own the purpose of one continuation turn.
 # Presentation helpers must not replace that event with a generic named-work
 # receipt; the value comes from the scheduler, never from user/model prose.
-CONVERSATION_BACKGROUND_EVENT_REASON_ATTR = "conversation_background_event_reason"
 # A child-lifecycle continuation records the tree phase seen before its first
 # model sample.  Finalization uses this snapshot only as an event freshness
 # fence; it never judges whether the user's objective is good enough.
@@ -51,8 +50,6 @@ CONVERSATION_SESSION_TASK_ID_ATTR = "conversation_session_task_id"
 # A prepare turn is scoped to one exact durable Audit without activating its
 # long-running guarantee.  The stable id and workspace are injected by the
 # gateway after owner/thread-scoped resolution; user prose never supplies them.
-CONVERSATION_AUDIT_PREPARE_ATTR = "conversation_audit_prepare"
-CONVERSATION_TRANSIENT_WORKSPACE_ATTR = "conversation_transient_workspace"
 # The sticky workspace and the live task are deliberately different facts.
 # A completed/interrupted task may still own the directory inherited by the
 # next turn, but its terminal lifecycle must never become execution authority.
@@ -128,14 +125,11 @@ __all__ = [
     "CONVERSATION_WORK_NAME_ATTR",
     "CONVERSATION_WORK_DURATION_ATTR",
     "CONVERSATION_CANCELLATION_SCOPE_ATTR",
-    "CONVERSATION_BACKGROUND_EVENT_REASON_ATTR",
     "CONVERSATION_BACKGROUND_SUBAGENT_PHASE_ATTR",
     "CONVERSATION_BACKGROUND_WAKE_SIGNAL_IDS_ATTR",
     "CONVERSATION_BACKGROUND_WAKE_SNAPSHOT_IDS_ATTR",
     "CONVERSATION_ACTIVE_TURN_CARRY_INCOMPLETE_ATTR",
     "CONVERSATION_SESSION_TASK_ID_ATTR",
-    "CONVERSATION_AUDIT_PREPARE_ATTR",
-    "CONVERSATION_TRANSIENT_WORKSPACE_ATTR",
     "CONVERSATION_WORKSPACE_EXECUTION_RUNNING_ATTR",
     "CONVERSATION_WORKSPACE_EXECUTION_STATE_AVAILABLE_ATTR",
     "CONVERSATION_WORKSPACE_TASK_ID_ATTR",

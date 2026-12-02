@@ -224,7 +224,7 @@ def test_open_same_request_still_reuses_original_pending(tmp_path):
 @pytest.mark.parametrize("kind", ["user", "group"])
 def test_scoped_ordinary_owner_does_not_gain_host_or_foreign_roots(tmp_path, kind):
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-    from agent_py_agent.tests.test_ingestion_secret_scope import _agent
+    from agent_py_agent.tests._credential_test_helpers import _agent
 
     agent = _agent(tmp_path, kind)
     task = agent.subagents.create_run(goal="合成普通主体范围", thought="离线边界回归", plan=["检查既有目录"])

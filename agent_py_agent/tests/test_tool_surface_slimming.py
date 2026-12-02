@@ -152,46 +152,6 @@ def audit_parser_capture(monkeypatch):
     return captured
 
 
-# LLM: 调用真实发布来源caller再进入真实服务，旧顶层形状会在准备mock之前直接被拒。
-# 函数用途: 验证首次Audit来源派工的goal、source、资料与值守标记完整迁移。
-def test_published_audit_source_uses_canonical_items(audit_parser_capture):
-    from agent_py_agent.agent.ingestion.source_worker import _provision_published_audit_source
-
-    agent = SimpleNamespace(config=SimpleNamespace(enable_subagents=True))
-    result = _provision_published_audit_source(agent, {'source_id': 'source-a', 'source_profile_ref': 'profile.md', 'document_refs': ['doc.md']})
-    assert result['ok'], result
-    item = audit_parser_capture[0].params
-    assert item['audit_source_id'] == 'source-a' and item['role'] == 'worker' and item['long_running'] is True
-    assert item['context_manifest']['required_read_paths'] == ['profile.md', 'doc.md']
-    assert 'source-a' in item['goal']
-
-
-# LLM: 第二宿主构造入口使用真实WatchState/属性构造；引擎不用运行，创建在解析后截断。
-# 函数用途: 保留Audit父根谱系、精确scope及属性，不把它们移进公共模型schema。
-def test_audit_worker_constructor_keeps_host_lineage_and_exact_scope(tmp_path, audit_parser_capture):
-    from agent_py_agent.agent.agent_core.orchestration.tool_grants import subagent_allowed_tools
-    from agent_py_agent.agent.agent_core.orchestration_tools import execute_create_subagents_service
-    from agent_py_agent.agent.common.audit_activation import (
-        audit_source_worker_key,
-        audit_worker_tool_scope,
-    )
-    from agent_py_agent.agent.ingestion.config import IngestTuning
-    from agent_py_agent.agent.ingestion.source_worker import _source_worker_create_params
-    from agent_py_agent.agent.ingestion.watch_state import WatchState
-
-    agent = SimpleNamespace(config=SimpleNamespace(enable_subagents=True))
-    state = WatchState(watch_id='watch-a', owner_home=tmp_path, source_url='file:///input.jsonl',
-        source_id='source-a', tuning=IngestTuning(), engine=None, audit_root_task_id='audit-root')
-    params = _source_worker_create_params(agent, state, audit_source_worker_key('audit-root', 'watch-a'))
-    result = execute_create_subagents_service(agent, params)
-    assert result.ok, (result.error_code, result.output)
-    item = audit_parser_capture[0].params
-    assert item['parent_id'] == item['root_id'] == 'audit-root'
-    assert item['_exact_allowed_tools'] is True and item['_include_goal_file_hints'] is False
-    assert item['attributes'] and item['context_manifest'] and item['long_running'] is True
-    assert subagent_allowed_tools(item) == list(audit_worker_tool_scope(item['attributes']))
-
-
 # LLM: 仅解析回执内明确JSON参数，不补mode、不归一旧语法，保证提示本身可直接重放。
 # 函数用途: 提取历史工具给模型的下一跳调用示例。
 def hint_calls(hint):

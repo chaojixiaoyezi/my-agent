@@ -4,12 +4,12 @@ import json
 import pytest
 
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests._credential_test_helpers import _active
 from agent_py_agent.tests._tool_runtime_harness import (
     _authority_attempt_id,
     execute_registry_test_call,
 )
 from agent_py_agent.tests.test_feishu_cloud_tool import _agent, _call, _grant, cloud_server
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active
 
 _FIXTURES = (cloud_server,)
 

@@ -22,9 +22,6 @@ from ...conversation.active_turn_input import (
     active_turn_user_input_texts,
     merge_active_turn_user_inputs,
 )
-from ...conversation.authority import (
-    CONVERSATION_BACKGROUND_EVENT_REASON_ATTR,
-)
 from ...conversation.host_actor import checked_foreground_memory_scope
 from ...conversation.tool_discovery import BACKGROUND_PRESENTATION_ORDER_KEY, thread_loaded_tools
 from ...memory_archive import build_auto_resume_context
@@ -1036,7 +1033,6 @@ def _execute_runtime_loop(agent, params: RuntimeLoopParams):
 
 def _execute_runtime_loop_steps(agent, params: RuntimeLoopParams, *, park: bool):
     write_runtime_fact_start_if_enabled(agent, params)
-    audit_source_provision = _provision_audit_sources_before_model(agent, params)
     from ...tooling.models import ToolRuntimeSnapshot
     from ...tooling.runtime_contracts import ToolProtocolSnapshot
 
@@ -1088,7 +1084,6 @@ def _execute_runtime_loop_steps(agent, params: RuntimeLoopParams, *, park: bool)
         ),
     )
     loop_params = _with_stable_prompt_sections(agent, loop_params)
-    _queue_audit_source_provision_reply(loop_params, audit_source_provision)
     # 每个 run 独占本次参数与循环局部计数，同一 owner 的并发聊天或后台轮也不能共享。
     try:
         driver: ToolLoopDriver | None = getattr(agent, "_loop_driver", None)
@@ -1313,82 +1308,6 @@ def _tool_runtime_evidence(
                                or delivery.get("target_delivered") is True)),
         },
     }
-
-
-def _provision_audit_sources_before_model(
-    agent: object,
-    params: RuntimeLoopParams,
-) -> dict[str, object]:
-    """Reconcile the typed source-worker baseline before the root model runs."""
-    from ...ingestion.source_worker import provision_published_audit_source_workers
-
-    provision = provision_published_audit_source_workers(agent)
-    if not provision:
-        return {}
-    params.runtime_injections = [
-        *list(params.runtime_injections or []),
-        "# Audit Source Provisioning\n"
-        "The host has already reconciled the mandatory one-source/one-worker baseline "
-        "through the canonical create_subagents lifecycle. Coordinate or inspect these "
-        "workers; do not open sources in the root turn and do not duplicate source leaves.\n"
-        + json.dumps(provision, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-    ]
-    return provision
-
-
-def _queue_audit_source_provision_reply(
-    params: ToolLoopExecuteParams,
-    provision: dict[str, object],
-) -> None:
-    """Release a fully provisioned detached Audit before any root tool round."""
-    if not provision:
-        return
-    attrs = params.task_attributes if isinstance(params.task_attributes, dict) else {}
-    if str(attrs.get(CONVERSATION_BACKGROUND_EVENT_REASON_ATTR) or "").strip():
-        # This continuation exists to report one typed event. Provisioning can
-        # still reconcile workers above, but its generic activation receipt
-        # must not replace the event turn.
-        return
-    from ..tool_loop.natural_user_reply import queue_natural_user_reply
-
-    if str(provision.get("error_code") or "") == "AUDIT_NO_PUBLISHED_SOURCES":
-        queue_natural_user_reply(
-            params,
-            kind="named_work_activation_incomplete",
-            facts={
-                "reply_is_interim": False,
-                "task_continues_without_more_user_input": False,
-                "current_user_request": params.root_user_prompt or params.user_prompt,
-                "named_work": {
-                    "work_kind": "audit",
-                    "work_name": str(attrs.get("conversation_work_name") or ""),
-                    "status": "activation_incomplete",
-                    "activation": dict(provision),
-                },
-            },
-        )
-        return
-    required = max(0, int(provision.get("required") or 0))
-    ready = max(0, int(provision.get("ready") or 0))
-    if provision.get("ok") is not True or required <= 0 or ready != required:
-        return
-    queue_natural_user_reply(
-        params,
-        kind="named_work_active",
-        facts={
-            "reply_is_interim": True,
-            "task_continues_without_more_user_input": True,
-            "current_user_request": params.root_user_prompt or params.user_prompt,
-            "named_work": {
-                "work_kind": "audit",
-                "work_name": str(attrs.get("conversation_work_name") or ""),
-                "status": "active",
-                "source_provision": dict(provision),
-            },
-        },
-    )
-
-
 
 
 def _loop_attempt_id(agent, params: object) -> str:
@@ -1927,9 +1846,8 @@ def _background_preload_tool_names(params: object, attrs: dict) -> set[str]:
         wake = {"reason": trigger.reason, "wake_signal_id": trigger.wake_signal_id,
                 "source_agent_id": trigger.source_agent_id, "origin_request_ids": trigger.origin_request_ids}
     wake = wake if isinstance(wake, dict) else {}
-    reason = str(attrs.get(CONVERSATION_BACKGROUND_EVENT_REASON_ATTR) or (
-        trigger.reason if isinstance(trigger, TurnTrigger) else ""
-    ) or wake.get("reason") or ("thread_goal_continue" if attrs.get("thread_goal_id") else ""))
+    reason = str((trigger.reason if isinstance(trigger, TurnTrigger) else "")
+                 or wake.get("reason") or ("thread_goal_continue" if attrs.get("thread_goal_id") else ""))
     allowed = getattr(params, "allowed_tools", None)
     # 执行上界已由原wake构造方从持久线程核准；这里只保留该精确action的展示，
     # 不从attrs的controller标签扩权，后续仍与同一allowed_tools相交。
@@ -1995,12 +1913,6 @@ def _snapshot_prompt_context(
     snapshot = getattr(getattr(agent, "prompts", None), method_name, None)
     if not callable(snapshot):
         return default
-    from ...common.audit_activation import (
-        structured_audit_source_worker_attributes,
-    )
-
-    if structured_audit_source_worker_attributes(params.task_attributes):
-        return str(snapshot(facts_only=True) or "")
     return str(snapshot() or "")
 
 

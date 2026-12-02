@@ -5,7 +5,6 @@ from __future__ import annotations
 
 from queue import Full
 
-from ...agent.conversation.control_commands import parse_conversation_task_command
 from ...agent.conversation.models import new_id
 from .control_runtime import ChatControlExecution, ChatControlState, execute_chat_control
 from .plain_state import (
@@ -77,18 +76,12 @@ def _handle_shared_slash_command(cfg: PlainHandleCommandConfig) -> bool:
 def _plain_enqueue_job(params: PlainEnqueueParams) -> ChatJob:
     show_prompt, text = is_show_prompt_command(params.user)
     original_prompt = text
-    task_command = parse_conversation_task_command(text)
-    system_task: dict[str, object] = {}
-    if task_command is not None and task_command.valid:
-        text = task_command.prompt
-        system_task = task_command.to_request_payload()
     job = ChatJob(
         user=text,
         show_prompt=show_prompt,
         inject=list(params.runtime_inject_list),
         prompt_files=list(params.prompt_files),
         request_id=new_id("chat"),
-        system_task=system_task,
         original_prompt=original_prompt,
     )
     with params.state_lock:

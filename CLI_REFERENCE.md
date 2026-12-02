@@ -123,7 +123,9 @@ my-agent memory doctor --scope all --json
 
 - `/goal [目标]` 查看或开始当前会话持续目标；`/goal pause|resume` 暂停/恢复，`/goal edit <目标>` 修改目标但保留原任务和工作区，`/goal clear` 清除目标而不删除聊天及成果。
 - `/goal <时长> <名称> <任务>` 创建可并存的命名 Goal；`/goal <名称> clear` 只停止准确命名项。Goal 是当前会话的持续目标层，不是新 Agent；多个 Goal 不让普通聊天自动猜一个“当前目标”。
-- `/btw <内容>` 只纠偏当前运行任务一次，不永久追加 prompt、不传入下一任务；无列表模式，`/btw-clear` 已移除。`/status` 查看当前状态；普通 `/stop` 与 Gateway 服务停止不同，命名 Audit/Goal 须按准确范围停止。具体控制语法以当前 `/help` 为准。
+- `/btw <内容>` 只纠偏当前运行任务一次，不永久追加 prompt、不传入下一任务；无列表模式，`/btw-clear` 已移除。`/status` 查看当前状态；普通 `/stop` 与 Gateway 服务停止不同，命名 Goal 须按准确范围停止。具体控制语法以当前 `/help` 为准。
+
+- 旧版会话命令 `/audit` 及其子命令已退役。升级后输入该命令会收到不可用提示。可通过 `/help` 查看当前命令，通过 `audit_records` 查询操作审计。
 
 ## 插件命令入口
 

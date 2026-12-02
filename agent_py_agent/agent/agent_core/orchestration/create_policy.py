@@ -4,15 +4,13 @@
 from __future__ import annotations
 
 import json
-import math
-import time
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
 
 from ...capability.pack_tool_grant import pack_linked_tool_names
 from ...capability.skill_snapshot import SkillSnapshotError
-from ...common.value_parsing import TOOL_TEXT_LIST_OPTIONS, bool_value, string_list
+from ...common.value_parsing import TOOL_TEXT_LIST_OPTIONS, string_list
 from ...conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_REQUEST_ID_ATTR,
@@ -90,210 +88,6 @@ def create_run_params(
     return _create_run_params_from_build(
         CreateRunBuildRequest(agent, raw_params, goal, role_policy)
     )
-
-
-def prepare_audit_child_creation_scope(
-    agent: object,
-    raw_params: dict[str, object],
-) -> tuple[dict[str, object], str]:
-    """Narrow a direct Audit leaf before its first source binding.
-
-    会话运行时 applies an agent role before the child turn starts and 长期助手 builds
-    the child's inherited toolset before construction.  my-agent follows that
-    same lifecycle boundary here: an ordinary Audit leaf starts as a
-    least-privilege source-binding run, then ``watch_stream(open)`` atomically
-    adopts that same run as the durable source worker.  A validated finding
-    investigation and a real coordinator keep their ordinary task scope.
-    """
-
-    from ...common.audit_activation import (
-        AUDIT_ATTR,
-        AUDIT_OBJECTIVE_ATTR,
-        AUDIT_RUN_PROMPT_ATTR,
-        AUDIT_SOURCE_BINDING_PENDING_ATTR,
-        AUDIT_SOURCE_BINDING_TOOLS,
-        AUDIT_SOURCE_OPEN_ATTR,
-        attributes_request_audit,
-        audit_worker_slice_seconds,
-        current_audit_attributes,
-        structured_audit_source_worker_attributes,
-    )
-    from .finding_relation import structured_audit_finding_relation
-
-    attrs = (
-        dict(raw_params.get("attributes") or {})
-        if isinstance(raw_params.get("attributes"), dict)
-        else {}
-    )
-    # A model-proposed attributes object never owns a source binding.  The
-    # exact row below is resolved only from the current named Audit's published
-    # structured facts.
-    attrs.pop(AUDIT_SOURCE_OPEN_ATTR, None)
-    if structured_audit_source_worker_attributes(attrs) or structured_audit_finding_relation(attrs):
-        return raw_params, ""
-    current_attrs = current_audit_attributes(agent)
-    if not attributes_request_audit(current_attrs):
-        return raw_params, ""
-    role = str(raw_params.get("role") or "worker").strip() or "worker"
-    role_snapshot = role_template_snapshot_for_role(
-        role,
-        _role_template_dirs(agent),
-    )
-    if bool(role_snapshot.get("can_spawn_children")):
-        return raw_params, ""
-    audit_id = (
-        str(current_attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip()
-        if isinstance(current_attrs, dict)
-        else ""
-    )
-    if not audit_id:
-        return raw_params, "当前 Audit 缺少结构化任务编号，不能安全创建来源工作者。"
-
-    updated = dict(raw_params)
-    attrs[AUDIT_ATTR] = True
-    attrs[AUDIT_OBJECTIVE_ATTR] = str((current_attrs or {}).get(AUDIT_OBJECTIVE_ATTR) or "")
-    attrs[AUDIT_RUN_PROMPT_ATTR] = str((current_attrs or {}).get(AUDIT_RUN_PROMPT_ATTR) or "")
-    attrs[AUDIT_SOURCE_BINDING_PENDING_ATTR] = True
-    attrs[CONVERSATION_REQUEST_ID_ATTR] = audit_id
-    try:
-        published_bindings = _current_published_audit_bindings(
-            agent,
-            audit_id,
-            current_attrs,
-        )
-    except ValueError as exc:
-        return raw_params, str(exc)
-    binding_error = _apply_published_audit_binding(
-        agent,
-        raw_params,
-        current_attrs,
-        attrs,
-        audit_id,
-        published_bindings,
-    )
-    if binding_error:
-        return raw_params, binding_error
-    attrs["dynamic_timeout_seconds"] = audit_worker_slice_seconds(agent)
-    attrs.pop("skill_snapshot_refs", None)
-    for key in (*_OUTPUT_REF_ATTRIBUTE_FIELDS, "system_default_output_ref"):
-        attrs.pop(key, None)
-        updated.pop(key, None)
-    updated.update(
-        {
-            "attributes": attrs,
-            "role": "worker",
-            "allowed_tools": list(AUDIT_SOURCE_BINDING_TOOLS),
-            "allowed_skills": [],
-            "context_packs": [],
-            "extra_write_roots": [],
-            "acceptance_checks": [],
-            "long_running": True,
-            "_exact_allowed_tools": True,
-            "_include_goal_file_hints": False,
-        }
-    )
-    return updated, ""
-
-
-def _apply_published_audit_binding(
-    agent: object,
-    raw_params: dict[str, object],
-    current_attrs: dict[str, object],
-    attrs: dict[str, object],
-    audit_id: str,
-    published_bindings: list[dict[str, object]],
-) -> str:
-    """Attach one exact published source to a least-privilege Audit leaf."""
-
-    if not published_bindings:
-        return ""
-    from ...common.audit_activation import (
-        AUDIT_RUN_EPOCH_ATTR,
-        AUDIT_SOURCE_ID_ATTR,
-        AUDIT_SOURCE_OPEN_ATTR,
-        audit_source_work_scope_key,
-        audit_source_worker_key,
-        audit_watch_scope_id,
-    )
-    from ...ingestion.source_binding import audit_source_binding_by_id
-    from ...ingestion.watch_state import watch_id_for
-
-    source_id = str(raw_params.get("audit_source_id") or "").strip()
-    if not source_id:
-        available = [
-            str(item.get("source_id") or "").strip()
-            for item in published_bindings
-            if isinstance(item, dict) and str(item.get("source_id") or "").strip()
-        ]
-        return (
-            "当前 Audit 已发布结构化来源；每个叶子 item 必须用 audit_source_id 选择恰好一条。"
-            f" 可用 source_id: {available}"
-        )
-    binding = audit_source_binding_by_id(published_bindings, source_id)
-    if binding is None:
-        return f"audit_source_id 不属于当前 Audit: {source_id}"
-    owner_home = str(
-        getattr(getattr(agent, "home_paths", None), "owner_home_dir", "") or ""
-    ).strip()
-    if not owner_home:
-        return "当前 owner home 不可用，不能建立来源工作者。"
-    run_epoch = max(0, int(current_attrs.get(AUDIT_RUN_EPOCH_ATTR) or 0))
-    attrs[AUDIT_RUN_EPOCH_ATTR] = run_epoch
-    watch_id = watch_id_for(
-        Path(owner_home),
-        str(binding.get("url") or ""),
-        audit_watch_scope_id(audit_id, run_epoch),
-    )
-    worker_key = audit_source_worker_key(audit_id, watch_id)
-    attrs[AUDIT_SOURCE_ID_ATTR] = source_id
-    attrs[AUDIT_SOURCE_OPEN_ATTR] = binding
-    attrs["work_scope_key"] = audit_source_work_scope_key(worker_key, run_epoch)
-    return ""
-
-
-def _current_published_audit_bindings(
-    agent: object,
-    audit_id: str,
-    current_attrs: dict[str, object],
-) -> list[dict[str, object]]:
-    """Load the same typed bindings for foreground and background Audit turns.
-
-    Background wake turns can carry only the stable Audit id.  Falling back to
-    an unconstrained child in that case lets a coordinator recreate ordinary
-    workers from prose.  The durable named-task link is therefore the second
-    authoritative source after the current run snapshot; model text is never
-    consulted.
-    """
-
-    from ...common.audit_activation import AUDIT_SOURCE_BINDINGS_ATTR
-    from ...ingestion.source_binding import normalize_audit_source_bindings
-
-    raw = current_attrs.get(AUDIT_SOURCE_BINDINGS_ATTR)
-    if raw is None:
-        store = getattr(agent, "conversation_store", None)
-        loader = getattr(getattr(store, 'tasks', None), 'load', None)
-        if callable(loader):
-            try:
-                link = loader(audit_id)
-            except Exception as exc:
-                raise ValueError(
-                    "当前 Audit 的结构化来源状态不可读，不能安全创建来源工作者。"
-                ) from exc
-            if (
-                link is not None
-                and str(getattr(link, "task_id", "") or "").strip() == audit_id
-                and str(getattr(link, "work_kind", "") or "").strip().lower() == "audit"
-            ):
-                raw = list(getattr(link, "effective_source_bindings", ()) or ())
-    if raw is None:
-        return []
-    try:
-        normalized = normalize_audit_source_bindings(
-            list(raw) if isinstance(raw, (list, tuple)) else raw
-        )
-    except ValueError as exc:
-        raise ValueError("当前 Audit 的结构化来源状态无效，不能安全创建来源工作者。") from exc
-    return [dict(item) for item in normalized]
 
 
 # LLM: 结构化角色决定直属控制面，父快照收紧业务工具；旧目录请求先固定动作令牌，角色默认补工具不得放宽。
@@ -734,8 +528,6 @@ def create_task_attributes(raw_params: dict[str, object], agent=None) -> dict[st
             attrs["host_business_aggregate_owner_root"] = str(protected_owner)
     _inherit_conversation_request_id(attrs, agent)
     _add_current_task_workspace(attrs, agent)
-    _inherit_audit_guarantee(attrs, agent)
-    _clamp_service_window_to_audit_deadline(attrs)
     _bind_host_owned_selection(attrs, raw_params, agent)
     _bind_delegation_constraints(attrs, raw_params, agent)
     # 宿主由本次创建入口固定隐式联动边界，覆盖模型同名属性；后续仅授文档不能悄悄扩张只读/精确工具表。
@@ -921,103 +713,6 @@ def _inherit_conversation_request_id(attrs: dict[str, object], agent: object) ->
     request_id = inherited or str(getattr(current, "request_id", "") or "").strip()
     if request_id:
         attrs[CONVERSATION_REQUEST_ID_ATTR] = request_id
-
-
-def _inherit_audit_guarantee(attrs: dict[str, object], agent) -> None:
-    """/audit 契约沿 spawn 树结构化下传:父任务(主代理或上层子代理)处于保证档时,派出的
-    每个子代理 task.attributes 也带上保证档标志——委派做盯守的判读子代理/孙代理照样在保证档
-    (用户明确要"命令一加子代理也一样")。继承靠结构化 attributes、不靠 goal 文本是否恰好带
-    /audit 词元(真机缺口:子代理 goal 空、词元在 runner_prompt 里,靠文本必漏)。"""
-    from ...common.audit_activation import (
-        AUDIT_ATTR,
-        AUDIT_DEADLINE_ATTR,
-        AUDIT_OBJECTIVE_ATTR,
-        AUDIT_RUN_EPOCH_ATTR,
-        AUDIT_RUN_PROMPT_ATTR,
-        AUDIT_WINDOW_ATTR,
-        attributes_request_audit,
-    )
-
-    current = getattr(agent, "_current_run_params", None)
-    current_attrs = getattr(current, "task_attributes", None)
-    if attributes_request_audit(current_attrs):
-        attrs[AUDIT_ATTR] = True
-        if AUDIT_WINDOW_ATTR not in attrs:
-            window = current_attrs.get(AUDIT_WINDOW_ATTR)
-            if window:
-                attrs[AUDIT_WINDOW_ATTR] = window
-        if AUDIT_OBJECTIVE_ATTR not in attrs:
-            objective = current_attrs.get(AUDIT_OBJECTIVE_ATTR)
-            if isinstance(objective, str) and objective.strip():
-                attrs[AUDIT_OBJECTIVE_ATTR] = objective.strip()
-        if AUDIT_RUN_PROMPT_ATTR not in attrs:
-            run_prompt = current_attrs.get(AUDIT_RUN_PROMPT_ATTR)
-            if isinstance(run_prompt, str) and run_prompt.strip():
-                attrs[AUDIT_RUN_PROMPT_ATTR] = run_prompt.strip()
-        if AUDIT_DEADLINE_ATTR not in attrs:
-            deadline = current_attrs.get(AUDIT_DEADLINE_ATTR)
-            if deadline:
-                attrs[AUDIT_DEADLINE_ATTR] = deadline
-        if AUDIT_RUN_EPOCH_ATTR not in attrs:
-            attrs[AUDIT_RUN_EPOCH_ATTR] = max(
-                0,
-                int(current_attrs.get(AUDIT_RUN_EPOCH_ATTR) or 0),
-            )
-        return
-    try:
-        from ...runtime_context import current_task_attributes
-
-        runner_attrs = current_task_attributes(agent)
-        if attributes_request_audit(runner_attrs):
-            attrs[AUDIT_ATTR] = True
-            if AUDIT_WINDOW_ATTR not in attrs:
-                window = runner_attrs.get(AUDIT_WINDOW_ATTR)
-                if window:
-                    attrs[AUDIT_WINDOW_ATTR] = window
-            if AUDIT_OBJECTIVE_ATTR not in attrs:
-                objective = runner_attrs.get(AUDIT_OBJECTIVE_ATTR)
-                if isinstance(objective, str) and objective.strip():
-                    attrs[AUDIT_OBJECTIVE_ATTR] = objective.strip()
-            if AUDIT_RUN_PROMPT_ATTR not in attrs:
-                run_prompt = runner_attrs.get(AUDIT_RUN_PROMPT_ATTR)
-                if isinstance(run_prompt, str) and run_prompt.strip():
-                    attrs[AUDIT_RUN_PROMPT_ATTR] = run_prompt.strip()
-            if AUDIT_DEADLINE_ATTR not in attrs:
-                deadline = runner_attrs.get(AUDIT_DEADLINE_ATTR)
-                if deadline:
-                    attrs[AUDIT_DEADLINE_ATTR] = deadline
-            if AUDIT_RUN_EPOCH_ATTR not in attrs:
-                attrs[AUDIT_RUN_EPOCH_ATTR] = max(
-                    0,
-                    int(runner_attrs.get(AUDIT_RUN_EPOCH_ATTR) or 0),
-                )
-    except Exception:
-        pass
-
-
-def _clamp_service_window_to_audit_deadline(attrs: dict[str, object]) -> None:
-    """Keep a declared long-running descendant inside its inherited Audit window.
-
-    The model may choose a shorter service slice, but it cannot extend a child
-    beyond the named Audit deadline.  This is based only on typed attributes;
-    ordinary children and one-shot Audit investigations are unchanged.
-    """
-    if not bool_value(attrs.get("long_running"), default=False):
-        return
-    from ...common.audit_activation import AUDIT_DEADLINE_ATTR
-
-    try:
-        deadline = float(attrs.get(AUDIT_DEADLINE_ATTR) or 0.0)
-    except (TypeError, ValueError):
-        return
-    if deadline <= 0:
-        return
-    remaining = max(0, math.ceil(deadline - time.time()))
-    try:
-        declared = int(attrs.get("service_window_seconds") or 0)
-    except (TypeError, ValueError):
-        declared = 0
-    attrs["service_window_seconds"] = min(declared, remaining) if declared > 0 else remaining
 
 
 # LLM: 派工只把结构化交付引用的相对地址按真实 cwd 解析；绝对地址、URI 和正文不重定向，授权仍在创建门。

@@ -81,10 +81,8 @@ from .capability.task_references import (
     task_skill_references,
 )
 from .collaboration import CollaborationStore
-from .common.audit_activation import AUDIT_RUN_EPOCH_ATTR
 from .contracts.model_call_ledger import ModelCallLedger
 from .conversation import ConversationStore
-from .conversation.audit_tools import PublishAuditUpdateTool
 from .conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from .conversation.goal_tools import CreateGoalTool, GetGoalTool, UpdateGoalTool
 from .conversation.named_work import StopNamedWorkTool
@@ -100,7 +98,6 @@ from .delivery import (
 )
 from .extensions import load_extension_registry
 from .gateway_parts.channel_health import adapter_runtime_health
-from .ingestion.watch_tool import WatchStreamTool
 from .io.sqlite_pool import nonblocking_sqlite_checkout
 from .memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
 from .memory_archive.control_plane import query_tool_output_refs_for_runs
@@ -1055,7 +1052,7 @@ def _task_matches_audit_run_epoch(task: object, expected: int | None) -> bool:
     if not isinstance(attrs, dict):
         return expected == 0
     try:
-        observed = max(0, int(attrs.get(AUDIT_RUN_EPOCH_ATTR) or 0))
+        observed = max(0, int(attrs.get("audit_run_epoch") or 0))
     except (TypeError, ValueError):
         return False
     return observed == expected
@@ -1543,7 +1540,6 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     agent.tools.register(CreateGoalTool(agent))
     agent.tools.register(UpdateGoalTool(agent))
     agent.tools.register(StopNamedWorkTool(agent))
-    agent.tools.register(PublishAuditUpdateTool(agent))
     # skill 树第一期:skill_search 检索台(千级冷路,prompt 零索引成本)。
     agent.tools.register(SkillSearchTool(agent))
     from .capability.skill_feedback_tool import SkillFeedbackTool
@@ -1592,7 +1588,6 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     # NETWORK_PRIVATE_HOST_BLOCKED;不放松出站闸本身,只接通闸已内置的 allowed_private_hosts。
     # 高吞吐数据流盯守摄取层:代码层结构化预聚合/初筛/背压把 100+/s 压成候选批,主代理与
     # 所有 Agent 共用；游标和统计跨轮、跨重启持久，业务定性始终留给模型。
-    agent.tools.register(WatchStreamTool(agent))
     # 会话间消息:同一 owner 内的会话可以互发消息(第一期只开给管理员,判定在 conversation.session_messaging)。
     # 关闭时按结构化可用性判定直接不注册,模型工具列表里根本不出现它(不是"调用时才拒绝");
     # 注册在 enable_subagents 门控之前,不因子代理总开关关闭而消失。

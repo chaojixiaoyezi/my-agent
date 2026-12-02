@@ -15,7 +15,6 @@ from agent_py_agent.agent.capability.memory_tool import build_remember_model_spe
 from agent_py_agent.agent.capability.skill_search_tool import build_skill_search_model_spec
 from agent_py_agent.agent.contracts.error_taxonomy import classify_error, error_contract
 from agent_py_agent.agent.conversation.goal_tools import UpdateGoalTool
-from agent_py_agent.agent.ingestion.watch_tool_spec import build_watch_stream_model_spec
 from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError, validate_model
 from agent_py_agent.agent.settings.services import _normalize
 from agent_py_agent.agent.tooling import audit_records_tool as audit
@@ -39,8 +38,9 @@ from agent_py_agent.tests.ctxopt_c7_contract_snapshot import (
 # M01 review: request_credentials adds optional auth_config.body_encoding json|form plus description text (FC1, fa2e6ebf8).
 _SCHEMA_HASHES = {
     **_SCHEMA_HASHES,
-    'create_subagents': '78a392dbcee97fa6b2631a1832d62e19454c75f6bfb813c8c457587644233244',
-    'create_subagents_media': '74b41a075381266c3ae0f25faff043b87d21b2f78fd466a143e0b29af9ab139f',
+    # #209 只移除创建项中的 audit_source_id 与 related_finding_id。
+    'create_subagents': '871cb0a4bf5fbeb4ecd8f107e665143130821239b5e7026756b754f82a0ec0b8',
+    'create_subagents_media': '31f8bac680cc382eee0d0790501ba8757300858305b4be6aa968e6aa2911942b',
     'task_progress': 'c86032c3c99ec9d562d658b4b0e9503ee96974f4b6d98eaf309a2218c719b0d1',
     'remember': '124dda386030e5fe6c08600ad180abcc386c4ad62db770a3fd692569380f4aed',
     # M49 已发布的游标说明包含固定首查历史窗口及换代后的重查指引。
@@ -48,10 +48,6 @@ _SCHEMA_HASHES = {
     'request_credentials': '6ff4f8186220cb33fbd9bcfe882ad6e5a6e919cadf3d4fc7fbf0a725b3aa03e2',
     'update_goal': '390f15d94028bcccbf55e1a7532acc3ad803090bcdd2081f3ba5f259150ed680',
     'package_build': '0272c8997985e250c437530980369f6621b3c412b25e99ed688d46e40c7a209a',
-    'watch_ordinary': 'f5f02b0fd146c611935d2c72edc96bd1af3863327623acf009b81603718daf86',
-    'watch_audit_prepare': 'ca7e33908e3afe293dd5a9523d47dc5fb429db5e142cb4658a2e39df557ecce0',
-    'watch_audit_binding': '5779ff5c662606744de469600a72dfba5033d77adc6663655e1b5307830dbedd',
-    'watch_audit_source': '10ac093a7326198d63ae88cb625c9b8802e4709693f990c2ba79f2e0ce00c4b6',
 }
 # M01 review: request_credentials routes collected refs to run_command/browser-lite fill or configure+web_fetch (FC1).
 _DESCRIPTION_HASHES = {
@@ -72,8 +68,6 @@ def _specs():
              UpdateGoalTool.model_spec, PackageBuildTool.model_spec, PackageInstallTool.model_spec]
     result = {spec.name: spec for spec in specs}
     result['create_subagents_media'] = build_create_subagents_model_spec(input_media=True)
-    for surface in ('ordinary', 'audit_prepare', 'audit_binding', 'audit_source', 'audit_coordinator'):
-        result['watch_' + surface] = build_watch_stream_model_spec(surface=surface)
     return result
 
 
@@ -108,27 +102,14 @@ def _sha(value):
                                      separators=(',', ':')).encode()).hexdigest()
 
 
-# LLM: Only TOOL-10's two ordinary parameter descriptions are allowed to change.
-# 函数用途: 排除明示可改文案，保留所有动作和嵌套参数约束作比较。
-def _ordinary_schema(schema):
-    schema = deepcopy(schema)
-    for name in ('action', 'source_adapter'):
-        schema['properties'][name].pop('description', None)
-    return schema
-
-
 # LLM: Constants below were captured before editing the pristine 529f4dff tree.
 # 函数用途: 防止描述调整偷偷改动任何七项工具输入schema或Audit表面。
 @pytest.mark.parametrize('name', [
     'create_subagents', 'task_progress', 'skill_search', 'remember', 'audit_records',
-    'request_credentials', 'update_goal', 'package_build', 'package_install',
-    'create_subagents_media', 'watch_ordinary', 'watch_audit_prepare',
-    'watch_audit_binding', 'watch_audit_source', 'watch_audit_coordinator',
+    'request_credentials', 'update_goal', 'package_build', 'package_install', 'create_subagents_media',
 ])
 def test_input_contract_is_unchanged(name):
     schema = _specs()[name].input_schema
-    if name == 'watch_ordinary':
-        schema = _ordinary_schema(schema)
     if name in {'create_subagents', 'create_subagents_media'}:
         schema = _create_schema_legacy_view(schema)
     assert _sha(schema) == _SCHEMA_HASHES[name]
@@ -151,20 +132,6 @@ def test_packaging_is_explicit_and_not_a_skill_or_workflow(tool):
         assert '用户明确' in text
         for token in ('CAPABILITY.md', 'SKILL.md', 'workflows', 'scripts'):
             assert token in text
-
-
-# LLM: Ordinary text stays compact; published actions remain unchanged even on the older baseline.
-# 函数用途: 防止普通盯守继续携带整段Audit保证档说明，审计表面则保留原约束。
-def test_watch_descriptions_are_surface_specific():
-    ordinary = build_watch_stream_model_spec()
-    audit_spec = build_watch_stream_model_spec(surface='audit_binding')
-    adapter = ordinary.input_schema['properties']['source_adapter']['description']
-    assert '命名 Audit' in adapter and 'sha256' in adapter
-    assert 'record_keys' in adapter and 'checkpoint 必须是 JSON 对象' in adapter
-    assert len(ordinary.description) < 250
-    assert '每条完整记录' in audit_spec.description
-    assert 'verdict_token' in audit_spec.input_schema['properties']['verdicts']['description']
-    assert '保证档' not in ordinary.description
 
 
 # LLM: Topic collectors must supply definitions even when the source context is unavailable.
@@ -196,11 +163,10 @@ def test_audit_topics_return_field_glossary(monkeypatch, topic):
 
 
 # LLM: These deterministic denials require user/host intervention, never blind retry.
-# 函数用途: 保证四个真实错误码具有准确类别与非重试恢复提示。
+# 函数用途: 保证保留的错误码具有准确类别与非重试恢复提示。
 @pytest.mark.parametrize('code,category,fragment', [
     ('AGENTS_WRITE_USER_ONLY', 'permission', '/agents'),
     ('AGENTS_SOURCE_UNAVAILABLE', 'state', '来源'),
-    ('AUDIT_CONSUMER_CONTEXT_UNAVAILABLE', 'state', '来源'),
     ('NETWORK_DISABLED', 'permission', '网络'),
 ])
 def test_error_codes_are_known_non_retryable(code, category, fragment):

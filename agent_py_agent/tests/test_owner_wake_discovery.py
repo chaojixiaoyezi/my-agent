@@ -236,6 +236,22 @@ def test_owner_without_facts_or_missing_dirs_ignored(tmp_path) -> None:
     assert discover_wake_pending_owners(owners) == []
 
 
+def test_retired_watch_and_audit_directories_do_not_wake_owner(tmp_path):
+    owners = tmp_path / "owners"
+    home = _owner_home(owners, "feishu", "users", "u-retired")
+    watch = home / "watch_state" / "ws-old.json"
+    watch.parent.mkdir()
+    body = '{"schema_version":"watch-state.v1","watch_id":"ws-old","closed":false}'
+    watch.write_text(body, encoding="utf-8")
+    audit = home / "audits" / "old-audit" / "output" / "report.md"
+    audit.parent.mkdir(parents=True)
+    audit.write_text("历史报告", encoding="utf-8")
+
+    assert discover_wake_pending_owners(owners) == []
+    assert watch.read_text(encoding="utf-8") == body
+    assert audit.read_text(encoding="utf-8") == "历史报告"
+
+
 def test_due_or_queued_scheduler_fact_restores_owner_after_restart(tmp_path) -> None:
     owners = tmp_path / "owners"
     due = _owner_home(owners, "feishu", "users", "u-due")
@@ -527,52 +543,6 @@ def test_unfinished_task_ids_cross_workspace_and_dedupe(tmp_path) -> None:
     found = unfinished_task_ids(home)
 
     assert sorted(found) == ["req-a", "req-b"]
-
-
-def test_owner_with_incomplete_watch_lane_is_discovered(tmp_path) -> None:
-    import time
-
-    from agent_py_agent.agent.ingestion.watch_state import new_state, persist_state, state_dir
-
-    owners = tmp_path / "owners"
-    home = _owner_home(owners, "feishu", "users", "u-watch")
-    lane = new_state(home, "http://127.0.0.1:9/pull", {"watch_window_seconds": 600})
-    lane.opened_at = time.time() - 700.0  # 窗口已走完
-    lane.totals["spool_candidates"] = 4  # 未判积压(无 read.json = 0 acked)
-    persist_state(lane)
-
-    found = discover_wake_pending_owners(owners)
-
-    assert [(o.provider, o.owner_id) for o in found] == [("feishu", "u-watch")]
-
-
-def test_closed_or_drained_watch_lane_not_discovered(tmp_path) -> None:
-    import time
-
-    from agent_py_agent.agent.ingestion.watch_state import new_state, persist_state, state_dir
-
-    owners = tmp_path / "owners"
-    home = _owner_home(owners, "feishu", "users", "u-quiet")
-    drained = new_state(home, "http://127.0.0.1:8/pull", {"watch_window_seconds": 600})
-    drained.opened_at = time.time() - 700.0
-    persist_state(drained)  # 零积压 + 窗口走完
-    shut = new_state(home, "http://127.0.0.1:7/pull", {"watch_window_seconds": 600})
-    shut.closed = True
-    shut.totals["spool_candidates"] = 9
-    persist_state(shut)
-    (state_dir(home) / f"{shut.watch_id}.read.json").write_text(
-        json.dumps(
-            {
-                "read_seq": 9,
-                "candidates_consumed": 9,
-                "candidates_acked": 9,
-                "updated_at": time.time(),
-            }
-        ),
-        encoding="utf-8",
-    )  # close 只停采集；已落盘记录全部有 verdict 后才真正安静
-
-    assert discover_wake_pending_owners(owners) == []
 
 
 def _write_curator_state(

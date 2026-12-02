@@ -79,11 +79,6 @@ def observe_runner_activity(worker: Any, run_id: str) -> None:
     if not bool(config.subagent_activity_notices_enabled):
         return
     task = worker.subagents.load(run_id)
-    # 命名来源岗位已有专用活动监督，不能再叠加普通子代理提醒策略。
-    from ...common.audit_activation import structured_audit_supervised_worker_attributes
-
-    if structured_audit_supervised_worker_attributes(getattr(task, "attributes", {}) or {}):
-        return
     sample = runner_activity_sample(worker, task, wall=time.time(), monotonic=time.monotonic())
     if not sample:
         return

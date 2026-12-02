@@ -5,22 +5,10 @@ from __future__ import annotations
 import json
 from typing import TYPE_CHECKING
 
-from ..common.audit_activation import (
-    AUDIT_ATTR,
-)
 from ..common.value_parsing import non_negative_int
-from ..conversation import history_projection
-from ..conversation.authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-)
-from ..conversation.control_commands import (
-    conversation_task_attributes,
-)
 from ..conversation.models import (
     ConversationHistorySeed,
 )
-from ..ingestion.source_binding import public_audit_source_bindings
-from . import request_binding
 
 if TYPE_CHECKING:
     from . import request_context
@@ -28,44 +16,23 @@ if TYPE_CHECKING:
 _MAX_PROMPT_OPERATION_EVIDENCE_EVENTS = 4
 
 
-# LLM: 注入顺序保持用户显式 inject、会话上下文、Audit 准备和运行范围；原生历史另以 typed seed 传递。
 # 函数用途: 把已准备的结构化上下文渲染成当前模型输入，不重新读取会话或执行控制动作。
 def gateway_injections(request: dict, conversation: request_context.GatewayConversationContext) -> list[str]:
     items = [str(item) for item in request.get("inject", [])]
-    section = _conversation_prompt_section(
-        conversation,
-        work_scope=request_binding.gateway_message_work_scope(request),
-    )
-    audit_prepare_section = _audit_prepare_prompt_section(request)
-    audit_runtime_section = _audit_runtime_prompt_section(request)
-    return [
-        *items,
-        *([section] if section else []),
-        *([audit_prepare_section] if audit_prepare_section else []),
-        *([audit_runtime_section] if audit_runtime_section else []),
-    ]
+    section = _conversation_prompt_section(conversation)
+    if section:
+        items.append(section)
+    return items
 
 
-# LLM: Native seed uses the frozen applied view; Audit prepare may use only its exact turn summary,
-# never the thread summary. History travels as the context's read-only source and is resolved only at
-# the native/text preparation boundary; native runtime must not reload raw transcript or parse prose.
 # 函数用途: 把本轮已经裁定好的摘要和历史来源封装成模型运行时的只读会话种子。
 def gateway_conversation_history_seed(
     conversation: request_context.GatewayConversationContext,
-    *,
-    work_scope: dict[str, object] | None = None,
 ) -> ConversationHistorySeed | None:
     if not conversation.thread_id:
         return None
-    scoped_audit_prepare = history_projection.is_scoped_audit_prepare(work_scope)
-    scoped_compact = bool(
-        conversation.compact_context is not None
-        and conversation.compact_context.scope.kind == "turn"
-    )
     return ConversationHistorySeed(
-        compact_summary=(
-            "" if scoped_audit_prepare and not scoped_compact else str(conversation.compact_summary or "")
-        ),
+        compact_summary=str(conversation.compact_summary or ""),
         compact_generation=(conversation.compact_context.view.generation if conversation.compact_context is not None
                             else max(0, int(conversation.compact_generation or 0))),
         source=conversation.history_source,
@@ -73,129 +40,27 @@ def gateway_conversation_history_seed(
     )
 
 
-# LLM: 此段只解释 ingress 已保留的准备范围；发布与权限仍走原工具合同，正文不能替代 durable Audit 状态。
-# 函数用途: 向当前模型说明正在准备的命名工作及安全来源引用，不把准备讨论当成已发布修改。
-def _audit_prepare_prompt_section(request: dict) -> str:
-    task_attrs = conversation_task_attributes(request.get("system_task"))
-    if task_attrs.get(CONVERSATION_AUDIT_PREPARE_ATTR) is not True:
-        return ""
-    scope = request.get("conversation_audit_scope")
-    if not isinstance(scope, dict):
-        return ""
-    public = {
-        "name": str(scope.get("name") or ""),
-        "status": str(scope.get("status") or ""),
-        "effective_prompt": str(scope.get("effective_prompt") or ""),
-        "pending_prompt": str(scope.get("pending_prompt") or ""),
-        "effective_revision": int(scope.get("effective_revision") or 0),
-        "run_epoch": max(0, int(scope.get("run_epoch") or 0)),
-        "source_bindings": public_audit_source_bindings(scope.get("source_bindings")),
-    }
-    return "\n".join(
-        [
-            "# Current Audit Preparation Scope",
-            "- This turn belongs only to the exact Audit below and still uses the normal conversation and agent loop.",
-            "- Every requirement in this slash-command turn is scoped only to this named Audit. It is not an owner persona or long-term user-memory update; do not emit or apply persona/memory mutations from this turn.",
-            "- Answer questions, inspect documents, write probes, or run tests as the user asks.",
-            "- Do not claim that discussion or a successful test changed the running Audit.",
-            "- Only publish_audit_update can replace the effective Audit prompt; use it only when the user explicitly asks to apply the prepared change.",
-            "- Publication preserves this turn's pending_prompt verbatim as the business authority; effective_prompt is derived validation context and cannot override that user text.",
-            "- When verified source transports change, pass only the exact successful watch_id values returned by watch_stream(open) as source_probe_refs; the host copies the persisted transport facts. Omit source_probe_refs when only the judgment instructions change.",
-            "- Notes, scripts, tests, skills and documents may be created in this Audit workspace as ordinary Agent work. The host does not require a business-document template; source_profile_ref is optional.",
-            "- effective_prompt is durable operating context. Probe observations stay validation evidence unless the Agent deliberately turns a verified stable fact into an ordinary workspace note or instruction.",
-            json.dumps(public, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-        ]
-    )
-
-
-# LLM: Active Audit source ids come from the ingress-reserved durable link, not
-# from user prose or a model-rewritten URL.  This block exposes only the safe
-# dispatch handles needed by the ordinary root Agent; transport secrets and the
-# actual open parameters stay inside trusted tool completion.
-# 函数用途: 在 Audit 启动轮次告诉主代理有哪些已发布来源可派工，不让它重抄请求地址和游标。
-def _audit_runtime_prompt_section(request: dict) -> str:
-    task_attrs = conversation_task_attributes(request.get("system_task"))
-    if task_attrs.get(AUDIT_ATTR) is not True:
-        return ""
-    scope = request.get("conversation_audit_scope")
-    if not isinstance(scope, dict):
-        return ""
-    bindings = public_audit_source_bindings(scope.get("source_bindings"))
-    sources = [
-        {
-            "source_id": str(item.get("source_id") or ""),
-            "source_profile_ref": str(item.get("source_profile_ref") or ""),
-            "document_refs": [
-                str(ref) for ref in item.get("document_refs", []) or [] if str(ref or "").strip()
-            ],
-        }
-        for item in bindings
-        if str(item.get("source_id") or "").strip()
-    ]
-    if not sources:
-        return ""
-    public = {
-        "name": str(scope.get("name") or ""),
-        "effective_revision": int(scope.get("effective_revision") or 0),
-        "sources": sources,
-    }
-    return "\n".join(
-        [
-            "# Current Audit Runtime Scope",
-            "- The named Audit already has exact host-verified source transports.",
-            "- The host reconciles one direct leaf worker for each source_id below through the canonical create_subagents lifecycle before the root model turn.",
-            "- Coordinate or inspect those workers. Do not open sources from the root turn and do not create duplicate source leaves; additional investigation or summary workers remain your decision.",
-            "- Do not restate or guess URLs, request bodies, cursor fields, watch ids, or source transport parameters; the Tool Gateway supplies them after the source_id is selected.",
-            "- If the effective context contains derived notes and a verbatim user prepare section, the verbatim user section wins on business meaning; lifecycle state still comes from the host command state.",
-            json.dumps(public, ensure_ascii=False, sort_keys=True, separators=(",", ":")),
-        ]
-    )
-
-
-# LLM: 精确 ids/refs 是运行事实；Audit准备只能展示精确turn摘要与证据，不能带入全线程压缩内容。
-# 已结束历史与压缩摘要只经会话种子在原 native/text 准备边界提供，本节不渲染它们。
+# LLM: 历史与压缩摘要只经会话种子在原 native/text 准备边界提供。
 # 函数用途: 把同一 thread 的操作证据、直属子代理交付、近期产物和工作索引渲染成有边界的模型上下文。
-def _conversation_prompt_section(
-    conversation: request_context.GatewayConversationContext,
-    *,
-    work_scope: dict[str, object] | None = None,
-) -> str:
+def _conversation_prompt_section(conversation: request_context.GatewayConversationContext) -> str:
     if not conversation.thread_id:
         return ""
-    scoped_audit_prepare = history_projection.is_scoped_audit_prepare(work_scope)
-    scoped_compact = bool(
-        conversation.compact_context is not None
-        and conversation.compact_context.scope.kind == "turn"
-    )
     lines = [
         "# Conversation Context",
         f"- thread_id: {conversation.thread_id}",
     ]
-    if scoped_audit_prepare:
-        lines.extend(
-            [
-                "- This is an exact named Audit prepare turn in the same durable conversation.",
-                "- Global compact prose, sibling named-work operations, artifacts, and sticky workspace are not executable context for this Audit.",
-                "- Unscoped ordinary dialogue and rows attributed to this exact Audit remain visible below; the Current Audit Preparation Scope is authoritative.",
-            ]
-        )
-    _append_conversation_operation_evidence(
-        lines,
-        conversation,
-        scoped_audit_prepare=scoped_audit_prepare and not scoped_compact,
-    )
-    if not scoped_audit_prepare:
-        _append_subagent_completions_prompt(lines, conversation.subagent_completions)
-        _append_recent_artifacts_prompt(lines, conversation.recent_artifacts)
-        _append_recent_task_workspaces_prompt(lines, conversation.recent_task_workspaces)
-        _append_current_workspace_prompt(lines, conversation.workspace_task)
+    _append_conversation_operation_evidence(lines, conversation)
+    _append_subagent_completions_prompt(lines, conversation.subagent_completions)
+    _append_recent_artifacts_prompt(lines, conversation.recent_artifacts)
+    _append_recent_task_workspaces_prompt(lines, conversation.recent_task_workspaces)
+    _append_current_workspace_prompt(lines, conversation.workspace_task)
     if conversation.named_work:
         lines.extend(
             [
                 "## Named Persistent Work",
-                "- 下面 JSON 是当前会话仍未结束的命名 Audit/Goal，只提供名称与状态，不指定本轮要继续哪一项。",
+                "- 下面 JSON 是当前会话仍未结束的命名 Goal，只提供名称与状态，不指定本轮要继续哪一项。",
                 "- 用户明确要求停止其中一个精确名称时，调用 stop_named_work；不要改用普通任务列表或定时任务工具。",
-                "- /stop 暂停前台任务及其 Goal，不影响独立的后台 Audit；Esc 只中断当前轮。",
+                "- /stop 暂停前台任务及其 Goal；Esc 只中断当前轮。",
                 json.dumps(
                     list(conversation.named_work),
                     ensure_ascii=False,
@@ -204,7 +69,7 @@ def _conversation_prompt_section(
                 ),
             ]
         )
-    if conversation.thread_goal and not scoped_audit_prepare:
+    if conversation.thread_goal:
         goal = conversation.thread_goal
         from ..conversation.goal_prompting import active_goal_revision_ref
         from ..conversation.history_seed import history_source_provider_messages
@@ -266,16 +131,12 @@ def _append_subagent_completions_prompt(
     )
 
 
-# LLM: 只投影已有 Compact 和未压缩行的程序核验事实，精确 Audit 准备轮不继承其它范围的证据。
+# LLM: 只投影已有 Compact 和未压缩行的程序核验事实。
 # 函数用途: 向模型输入追加有界操作证据和原账本引用，保持摘要文字与实际工具事实分开。
 def _append_conversation_operation_evidence(
     lines: list[str],
     conversation: request_context.GatewayConversationContext,
-    *,
-    scoped_audit_prepare: bool,
 ) -> None:
-    if scoped_audit_prepare:
-        return
     if conversation.compact_operation_evidence:
         prompt_evidence = _prompt_operation_evidence(conversation.compact_operation_evidence)
         lines.extend(

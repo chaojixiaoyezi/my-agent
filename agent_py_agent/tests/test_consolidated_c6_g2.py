@@ -52,14 +52,6 @@ from agent_py_agent.agent.capability import CapabilityRouter
 from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.agent.capability.skill_learning_protection import learning_protection_for_agent
 from agent_py_agent.agent.common import json_io
-from agent_py_agent.agent.common.audit_activation import (
-    AUDIT_SOURCE_ID_ATTR,
-    AUDIT_SOURCE_OWNER_HOME_ATTR,
-    AUDIT_SOURCE_WATCH_ID_ATTR,
-    AUDIT_SOURCE_WORKER_ATTR,
-    AUDIT_SOURCE_WORKER_KEY_ATTR,
-    audit_source_worker_key,
-)
 from agent_py_agent.agent.conversation.agent_activity import conversation_agent_activity
 from agent_py_agent.agent.conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from agent_py_agent.agent.conversation.background_team_lifecycle import identity_outstanding
@@ -71,7 +63,6 @@ from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServerParams,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.ingestion import source_worker as source
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.io.sqlite_connection import TrackedSQLiteConnection, sqlite_error_details
 from agent_py_agent.agent.io.sqlite_scope import (
@@ -2138,8 +2129,6 @@ def test_hot_read_counts_depend_on_current_obligations_not_history(tmp_path, mon
     assert "owner:live" in learning_protection_for_agent(host)["protected_ids"]
     assert watch._watch_dispatch_input_state(host).has_inputs
     assert watch._watch_scoped_dispatch_params(host, DispatchParams(limit=1)).include_run_ids == ["live"]
-    assert [task.id for task in source._worker_runs_snapshot(host, audit_ids=("root",))] == ["live"]
-    assert source.audit_task_has_unreported_findings(host, "root") is False
     startup._detect_active_tasks(host, startup.ActiveWorkSummary())
     startup._detect_crashed_running_tasks(host, startup.ActiveWorkSummary())
     assert set(reads) == {"live"} and len(reads) <= 12
@@ -2170,7 +2159,7 @@ def test_identity_keeps_original_status_and_parent_resolution_predicates(tmp_pat
     assert ("request-obligation" if capability else "obligation") in refs
 
 
-@pytest.mark.parametrize("reader", ["idle", "watch", "identity", "startup", "findings"])
+@pytest.mark.parametrize("reader", ["idle", "watch", "identity", "startup"])
 def test_single_partial_index_preserves_unknown_before_normal_convergence(tmp_path, reader):
     manager = _selected_manager(tmp_path)
     host, thread = _host(tmp_path, manager)
@@ -2188,8 +2177,6 @@ def test_single_partial_index_preserves_unknown_before_normal_convergence(tmp_pa
         summary = startup.ActiveWorkSummary()
         startup._detect_crashed_running_tasks(host, summary)
         assert summary.detection_errors
-    else:
-        assert source.audit_task_has_unreported_findings(host, "root") is True
 
 
 def test_healthy_idle_does_not_hydrate_foreign_terminal_rows(tmp_path, monkeypatch):
@@ -2207,25 +2194,6 @@ def test_healthy_idle_does_not_hydrate_foreign_terminal_rows(tmp_path, monkeypat
     assert idle.idle_compact_busy_state(host, host.conversation_store, thread) == ""
     assert not watch._watch_dispatch_input_state(host).has_inputs
     assert reads == []
-
-
-def test_terminal_audit_findings_and_quota_workers_are_exact_candidates(tmp_path):
-    manager = _selected_manager(tmp_path)
-    attrs = {AUDIT_SOURCE_WORKER_ATTR: True, CONVERSATION_REQUEST_ID_ATTR: "audit",
-             AUDIT_SOURCE_ID_ATTR: "source", AUDIT_SOURCE_WATCH_ID_ATTR: "watch",
-             AUDIT_SOURCE_OWNER_HOME_ATTR: str(tmp_path),
-             AUDIT_SOURCE_WORKER_KEY_ATTR: audit_source_worker_key("audit", "watch")}
-    ledger = tmp_path / "findings.jsonl"
-    ledger.write_text('{"audit_finding": true, "requires_llm_report": true}\n')
-    _run(manager, "terminal-finding", "DONE", attributes=attrs, agent_run_findings_jsonl=str(ledger))
-    _run(manager, "quota", "BLOCKED", attributes=attrs, failure_type="provider_quota_exhausted")
-    _run(manager, "foreign", "DONE", root="foreign", thread="foreign")
-    host = SimpleNamespace(subagents=manager)
-    assert source.audit_task_has_unreported_findings(host, "audit") is True
-    assert {task.id for task in source._worker_runs_snapshot(host, audit_ids=("audit",))} == {"terminal-finding", "quota"}
-    assert source.resume_quota_blocked_source_workers(host, "audit") == 1
-    assert manager.load("quota").status == "PENDING"
-    assert manager.load("terminal-finding").status == "DONE"
 
 
 def test_startup_terminal_process_proof_uses_bounded_cursor_and_never_reopens(tmp_path, monkeypatch, record_property):

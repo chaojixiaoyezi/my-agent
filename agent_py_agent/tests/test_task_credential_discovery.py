@@ -96,8 +96,8 @@ def test_model_hints_describe_discovery_own_priority_and_no_failure_switch():
 
 @pytest.mark.parametrize('operation', ['list', 'find'])
 def test_original_registry_forwards_discovery_without_waiting_input(tmp_path, monkeypatch, discovery_tool, operation):
+    from agent_py_agent.tests._credential_test_helpers import _active, _agent
     from agent_py_agent.tests.test_im_credential_card_preflight import _invoke
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
     _tool, calls, expected = discovery_tool
     agent = _agent(tmp_path, 'group')
     _active(agent)
@@ -110,8 +110,8 @@ def test_original_registry_forwards_discovery_without_waiting_input(tmp_path, mo
 
 
 def test_original_tool_search_exposes_new_operations_only_with_current_authority(tmp_path):
+    from agent_py_agent.tests._credential_test_helpers import _active, _agent
     from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
     agent = _agent(tmp_path, 'group')
     _active(agent)
     current = agent._current_run_params
@@ -132,8 +132,8 @@ def test_fake_native_llm_discovers_then_queries_without_input_wait_or_new_card(t
     from dataclasses import replace
 
     from agent_py_agent.agent.backends import ModelResponse
+    from agent_py_agent.tests._credential_test_helpers import _active, _agent
     from agent_py_agent.tests.test_background_main_agent_runtime import _native_probe
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
     _tool, calls, expected = discovery_tool
     agent = _agent(tmp_path, 'group')
     _active(agent)
@@ -280,7 +280,7 @@ def test_explicit_request_scope_reaches_original_host_and_keeps_input_wait(tmp_p
 
 @pytest.mark.parametrize('operation', ['request', 'find'])
 def test_personal_source_cannot_select_or_discover_group_scope(tmp_path, operation):
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
+    from agent_py_agent.tests._credential_test_helpers import _active, _agent
     agent = _agent(tmp_path, 'user')
     _active(agent)
     params = {'operation': operation, 'url': 'https://example.com/api', 'access_scope': 'group'}
@@ -355,8 +355,8 @@ def test_other_owner_cannot_share_original_group_private_reference(tmp_path, kin
     from dataclasses import replace
 
     from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.tests._credential_test_helpers import _active, _agent
     from agent_py_agent.tests.test_group_shared_credentials import _group_case
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
     ctx = _group_case(tmp_path / 'source')
     reference = _old_task_credential(ctx)
     if kind == 'user':
@@ -407,7 +407,7 @@ def test_tool_catalog_distinguishes_reference_status_from_origin_discovery():
 @pytest.mark.parametrize('kind', ['group', 'user'])
 def test_saved_reference_status_remains_authorized_metadata_not_discovery(tmp_path, kind, monkeypatch):
     from agent_py_agent.agent.user_space.task_credentials import credential_path
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import (
+    from agent_py_agent.tests._credential_test_helpers import (
         _SECRET,
         _active,
         _agent,
@@ -440,7 +440,7 @@ def test_saved_reference_status_remains_authorized_metadata_not_discovery(tmp_pa
 def _cold_card_agent(tmp_path):
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _active
+    from agent_py_agent.tests._credential_test_helpers import _active
     agent = SimpleAgent(AgentConfig(model_backend='echo',enable_plugins=False,tool_vector_search_enabled=False,
         my_agent_home=str(tmp_path/'home'),my_agent_owner_provider='feishu',my_agent_owner_kind='group',
         my_agent_owner_id='oc_synthetic'),tmp_path/'workspace')

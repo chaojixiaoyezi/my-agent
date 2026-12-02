@@ -60,7 +60,6 @@ from ..conversation.control_commands import (
     session_task_interrupt_name,
 )
 from ..conversation.models import (
-    THREAD_TASK_LINK_INACTIVE_STATUSES,
     THREAD_TASK_LINK_NON_RESURRECTABLE_STATUSES,
     GuidanceEntry,
     new_id,
@@ -88,7 +87,6 @@ from ..user_space.owner_resolver import (
 from ..user_space.runtime_paths import runtime_paths_for_agent
 from . import io as gateway_io
 from . import request_active_index as active_index
-from .audit_control_service import AuditControlRequest, execute_audit_control_operation
 from .end_task_control import execute_end_task_control
 from .execution_control import (
     background_stop_guard,
@@ -571,8 +569,6 @@ def _dispatch_gateway_conversation_control(
         return execute_route_control(owner_agent, command, thread, actor_id=scope.user_id, channel=scope.channel)
     if command.kind == "goal":
         return _execute_goal_control(agent, command, scope)
-    if command.kind == "audit":
-        return _execute_audit_control(agent, paths, command, scope)
     if command.kind == "verbose":
         return _execute_verbose_control(agent, command, scope)
     if command.kind == "context":
@@ -1489,106 +1485,6 @@ def request_gateway_memory_curator_lifecycle(
     return request_memory_curator_for_session(owner_agent, event=event)
 
 
-# LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
-# 函数用途: 核定owner和线程后分派Audit控制，沿原生命周期执行。
-def _execute_audit_control(
-    base_agent: object,
-    paths: GatewayPaths,
-    command: ConversationControlCommand,
-    scope: GatewayControlScope,
-) -> ConversationControlResult:
-    """Resolve owner/thread authority, then delegate exact Audit lifecycle semantics."""
-    try:
-        owner_agent = _request_agent_for_scope(base_agent, scope)
-        store = owner_agent.conversation_store
-        pending = (
-            _pending_exact_audit_requests(paths, scope, command.name)
-            if command.operation == "clear"
-            else []
-        )
-        stopped_request_ids: list[str] = []
-        for record in pending:
-            request_id = _record_id(record)
-            marked, _failure = _mark_request_stopping(record, scope)
-            if not marked:
-                continue
-            stopped_request_ids.append(request_id)
-            interrupt_by_name(conversation_request_interrupt_name(request_id))
-            from ..conversation.task_resources import freeze_task_resources
-
-            with owner_agent.subagents.creation_guard():
-                resources = freeze_task_resources(owner_agent, None, request_id)
-            _cancel_request_execution(request_id, resources=resources)
-        thread = store.threads.get_or_create(
-            {
-                "canonical_user_id": scope.user_id,
-                "owner_id": str(
-                    getattr(getattr(owner_agent, "home_paths", None), "owner_id", "") or ""
-                ),
-                "owner_home": str(
-                    getattr(getattr(owner_agent, "home_paths", None), "owner_home_dir", "") or ""
-                ),
-                "channel": scope.channel,
-                "channel_conversation_id": scope.conversation_id,
-                "channel_user_id": scope.user_id,
-                **initial_verbose_settings(getattr(owner_agent, "config", None), scope.metadata, channel=scope.channel),
-                "title": "Audit",
-            }
-        )
-        result = execute_audit_control_operation(
-            AuditControlRequest(
-                owner_agent=owner_agent,
-                store=store,
-                thread=thread,
-                command=command,
-            )
-        )
-        if (
-            not result.ok
-            and command.operation == "clear"
-            and stopped_request_ids
-            and result.message == "没有找到这个 Audit。"
-        ):
-            return ConversationControlResult(
-                "audit",
-                True,
-                f"Audit“{command.name}”已停止。",
-                request_id=stopped_request_ids[0],
-            )
-        return result
-    except Exception:
-        return ConversationControlResult("audit", False, "Audit 状态暂时不可用，请稍后重试。")
-
-
-# LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
-# 函数用途: 查找当前Audit精确关联的待处理请求，不把其它任务纳入控制范围。
-def _pending_exact_audit_requests(
-    paths: GatewayPaths,
-    scope: GatewayControlScope,
-    name: str,
-) -> list[_GatewayRequestRecord]:
-    selected: list[_GatewayRequestRecord] = []
-    for folder in (paths.processing, paths.inbox):
-        for record in _matching_requests(folder, scope):
-            system_task = record.payload.get("system_task")
-            attributes = (
-                system_task.get("attributes")
-                if isinstance(system_task, dict)
-                and str(system_task.get("kind") or "") in {"audit", "audit_prepare"}
-                else None
-            )
-            if (
-                isinstance(attributes, dict)
-                and (
-                    not name
-                    or str(attributes.get("conversation_work_name") or "") == name
-                )
-                and not bool(record.payload.get("cancel_requested"))
-            ):
-                selected.append(record)
-    return selected
-
-
 def _ordinary_input_options_match(prepared: dict, processing: _GatewayRequestRecord | None) -> bool:
     from ..conversation.chat_style import CHAT_RESPONSE_STYLE_INJECT
     from .input_target_observation import active_text_options_match
@@ -2433,7 +2329,7 @@ def _active_control_target(
         # is still draining.  Keep controls on that exact request instead of
         # jumping to an unrelated stale task in the same conversation.
         return processing
-    return _active_conversation_task(base_agent, scope) or processing
+    return _active_conversation_task(base_agent, scope, ordinary_only=True) or processing
 
 
 # LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
@@ -2445,7 +2341,7 @@ def _linked_active_task_record(
     task_id: str,
 ) -> _GatewayRequestRecord | None:
     """Bind one live request to its exact durable task; cancelled same-id links may repair an unfinished stop."""
-    durable = _active_conversation_task(base_agent, scope, task_id=task_id)
+    durable = _active_conversation_task(base_agent, scope, task_id=task_id, ordinary_only=True)
     if durable is None:
         if task_id != _record_id(processing):
             return None
@@ -2453,7 +2349,8 @@ def _linked_active_task_record(
         store = owner.conversation_store
         thread = _control_stop_thread(store, scope)
         link = store.tasks.load(task_id)
-        if thread is None or link is None or link.thread_id != thread.thread_id or link.status != "cancelled":
+        if (thread is None or link is None or link.thread_id != thread.thread_id
+                or link.status != "cancelled" or getattr(link, "work_kind", "") == "audit"):
             return None
         durable = _GatewayRequestRecord(None, {
             **_scope_request_payload(scope), "id": task_id,
@@ -2474,7 +2371,8 @@ def _active_request(paths: GatewayPaths, scope: GatewayControlScope) -> _Gateway
     records = [
         record
         for record in _matching_requests(paths.processing, scope)
-        if not _request_is_detached(record) and _request_accepts_active_input(record)
+        if (not record.payload.get("system_task") and not _request_is_detached(record)
+            and _request_accepts_active_input(record))
     ]
     if len(records) != 1:
         # A scope has one active-turn authority. Multiple processing records
@@ -2534,6 +2432,7 @@ def _request_is_detached(record: _GatewayRequestRecord) -> bool:
     system_task = record.payload.get("system_task")
     if not isinstance(system_task, dict):
         return False
+    # 旧队列的独立 Audit 请求不能成为普通前台的插话目标。
     if str(system_task.get("kind") or "") == "audit":
         return True
     attributes = system_task.get("attributes")
@@ -5181,7 +5080,7 @@ def _gateway_task_status(
         permission_mode=facts["permission_mode"],
         im_task_status=facts["im_task_status"],
         verbose_level=verbose_level,
-        durable_work=_named_durable_statuses(owner_agent, paths, scope),
+        durable_work=_named_durable_statuses(owner_agent, scope),
         quarantined_wakes=_quarantined_wake_count(owner_agent),
         monitors=monitor_counts(owner_agent, scope) if owner_agent is not None else {"unavailable": True},
         model_timing=facts['model_timing'],
@@ -5275,82 +5174,17 @@ def _status_model_name(owner_agent: object, *, idle: bool, scope: GatewayControl
 # 函数用途: 整理具名耐久任务状态，供用户控制查询使用。
 def _named_durable_statuses(
     owner_agent: object,
-    paths: GatewayPaths,
     scope: GatewayControlScope,
 ) -> tuple[NamedConversationWorkStatus, ...]:
     try:
         store = owner_agent.conversation_store
-        thread = store.threads.resolve(
-            channel=scope.channel,
-            channel_conversation_id=scope.conversation_id,
-            channel_user_id=scope.user_id,
-        )
+        thread = _conversation_thread_for_scope(store, scope)
         if thread is None:
-            links, goals = [], []
-        else:
-            links, link_errors = store.tasks.active_report(thread.thread_id)
-            goals = store.goals.list(thread.thread_id)
-            if link_errors:
-                return ()
+            return ()
+        goals = store.goals.list(thread.thread_id)
     except Exception:
         return ()
-    now_value = time.time()
     items: list[NamedConversationWorkStatus] = []
-    seen: set[tuple[str, str]] = set()
-    for link in links:
-        if str(getattr(link, "work_kind", "") or "") != "audit":
-            continue
-        name = str(getattr(link, "work_name", "") or "").strip()
-        if not name:
-            continue
-        status = str(getattr(link, "status", "") or "").strip().lower()
-        if status in THREAD_TASK_LINK_INACTIVE_STATUSES:
-            continue
-        created_at = float(getattr(link, "created_at", 0.0) or 0.0)
-        started_at = thread_task_run_started_at(link, fallback=created_at)
-        audit_health = _audit_brief_health(owner_agent, link)
-        items.append(
-            NamedConversationWorkStatus(
-                kind="audit",
-                name=name,
-                status=(
-                    audit_health or "时长已到"
-                    if status == "active"
-                    and float(getattr(link, "expires_at", 0.0) or 0.0) > 0
-                    and float(getattr(link, "expires_at", 0.0) or 0.0) <= now_value
-                    else audit_health or _named_work_status_label(status)
-                ),
-                elapsed_seconds=max(
-                    0.0,
-                    now_value - (started_at or now_value),
-                ),
-            )
-        )
-        seen.add(("audit", name))
-    for record in _pending_exact_audit_requests(paths, scope, ""):
-        system_task = record.payload.get("system_task")
-        attributes = system_task.get("attributes") if isinstance(system_task, dict) else {}
-        name = (
-            str(attributes.get("conversation_work_name") or "").strip()
-            if isinstance(attributes, dict)
-            else ""
-        )
-        if not name or ("audit", name) in seen:
-            continue
-        created_at = _request_timestamp(record.payload)
-        items.append(
-            NamedConversationWorkStatus(
-                kind="audit",
-                name=name,
-                status=(
-                    "排队中"
-                    if record.path is not None and record.path.parent == paths.inbox
-                    else "运行中"
-                ),
-                elapsed_seconds=max(0.0, now_value - created_at) if created_at else 0.0,
-            )
-        )
-        seen.add(("audit", name))
     for goal in goals:
         name = str(getattr(goal, "name", "") or "").strip()
         status = str(getattr(goal, "status", "") or "").strip().lower()
@@ -5370,35 +5204,6 @@ def _named_durable_statuses(
             key=lambda item: (item.kind, item.name.casefold()),
         )
     )
-
-
-# LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
-# 函数用途: 从结构化Audit健康状态中只投影需要处理的摘要信息。
-def _audit_brief_health(owner_agent: object, link: object) -> str:
-    """Project only actionable Audit health into the compact global status."""
-    try:
-        from ..ingestion.audit_state import audit_task_source_facts
-
-        sources = audit_task_source_facts(
-            owner_agent,
-            str(getattr(link, "task_id", "") or ""),
-        )
-    except Exception:
-        return ""
-    if any(
-        isinstance(source.get("source_worker"), dict)
-        and source["source_worker"].get("state") == "awaiting_operator"
-        for source in sources
-    ):
-        return "额度暂停"
-    if any(
-        isinstance(source.get("capacity"), dict)
-        and isinstance(source["capacity"].get("capacity_alert"), dict)
-        and source["capacity"]["capacity_alert"].get("active") is True
-        for source in sources
-    ):
-        return "容量告警"
-    return ""
 
 
 # LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。

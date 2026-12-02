@@ -13,7 +13,6 @@ from dataclasses import dataclass
 from ...agent.concurrency.interrupt import register_interruptible
 from ...agent.conversation.control_commands import (
     conversation_request_interrupt_name,
-    conversation_task_attributes,
 )
 from ...agent.conversation.learning_source import LEARNING_SOURCE_KEY, user_dialogue_projection
 from ...agent.gateway_parts.response_renderer import (
@@ -78,7 +77,6 @@ def _plain_gateway_handle(
             show_prompt=ctx.job.show_prompt,
             resume_context=resume_context_override(ctx.args),
             chat_session_id=ctx.current_session_id,
-            system_task=ctx.job.system_task,
             original_prompt=getattr(ctx.job, "original_prompt", None),
             client_message_id=str(getattr(ctx.job, "client_message_id", "") or getattr(ctx.job, "request_id", "")),
         ),
@@ -132,15 +130,12 @@ def _plain_local_handle(ctx: PlainJobContext) -> tuple[str, bool]:
         preview_chars=_CHAT_COLLAPSE_PREVIEW_CHARS,
         committed_model_only=True,
     )
-    attrs = conversation_task_attributes(ctx.job.system_task)
-    if not ctx.job.system_task:
-        # plain direct 是用户对话入口：当前回合来源固定为用户对话，只标本轮不追认历史；系统任务回合不标。
-        attrs = {**attrs, LEARNING_SOURCE_KEY: user_dialogue_projection()}
+    attrs = {LEARNING_SOURCE_KEY: user_dialogue_projection()}
     with register_interruptible(conversation_request_interrupt_name(ctx.job.request_id)):
         ctx.local_run.check_admission()
         result = ctx.agent.run(
             ctx.job.user,
-            params=RunParams(host_foreground_interactive=not bool(ctx.job.system_task), conversation_task_binding_callback=ctx.local_run),
+            params=RunParams(host_foreground_interactive=True, conversation_task_binding_callback=ctx.local_run),
             inject=_turn_inject(ctx, include_history=True),
             prompt_files=ctx.job.prompt_files,
             save=not ctx.args.no_save,

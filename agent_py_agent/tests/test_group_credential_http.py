@@ -169,8 +169,8 @@ def test_monitor_and_its_child_reuse_group_key_from_different_original_task(tmp_
     from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
     from agent_py_agent.agent.conversation.host_actor import background_host_actor
     from agent_py_agent.agent.scheduler.service import SchedulerService
+    from agent_py_agent.tests._credential_test_helpers import _scheduled_execution
     from agent_py_agent.tests.test_im_credentials_security_matrix import _child
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import _scheduled_execution
 
     ctx = _group_case(tmp_path, actor='ou_actor_a')
     shared = _issue(ctx)

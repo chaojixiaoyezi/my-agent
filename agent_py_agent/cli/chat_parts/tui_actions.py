@@ -150,18 +150,12 @@ def _tui_enqueue_job(
     execution_options=None,
     inject_complete: bool = False,
 ) -> bool:
-    from ...agent.conversation.control_commands import parse_conversation_task_command
     from ...agent.conversation.models import new_id
 
     options = execution_options or _tui_execution_options(params)
     visible_text = str(display_text if display_text is not None else text)
     show_prompt, text = is_show_prompt_command(text)
     original_prompt = text
-    task_command = parse_conversation_task_command(text)
-    system_task: dict[str, object] = {}
-    if task_command is not None and task_command.valid:
-        text = task_command.prompt
-        system_task = task_command.to_request_payload()
     job = ChatJob(
         user=text,
         show_prompt=show_prompt,
@@ -169,7 +163,6 @@ def _tui_enqueue_job(
         cli_chat_style=options.cli_chat_style and options.cli_chat_style_projection_valid,
         prompt_files=list(options.prompt_files),
         request_id=new_id("chat"),
-        system_task=system_task,
         original_prompt=original_prompt,
         display_text=visible_text,
         save=options.save,
@@ -645,10 +638,9 @@ def _tui_submit_active_turn_input(
 ) -> bool:
     if not params.use_gateway:
         return False
-    from ...agent.conversation.control_commands import parse_conversation_task_command
 
     show_prompt, _ordinary_text = is_show_prompt_command(text)
-    if show_prompt or parse_conversation_task_command(text) is not None:
+    if show_prompt:
         return False
     runtime = _required_tui_runtime(params)
     expected_execution = runtime.execution_target()

@@ -296,7 +296,6 @@ def test_background_supervisor_tick_logs_slow_phases(monkeypatch, caplog) -> Non
     supervisor._maybe_seed_wake_pending_owners = lambda: clock.__setitem__(0, clock[0] + 0.05)
     supervisor._collect_finished_ticks = lambda: []
     supervisor._sync_owner_schedulers = lambda: clock.__setitem__(0, clock[0] + 1.2)
-    supervisor._recover_active_watch_harvesters = lambda: 0
     supervisor._run_due_curators = lambda: None
     supervisor._submit_ready_thread_ticks = lambda: None
 

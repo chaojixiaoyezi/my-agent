@@ -7,11 +7,6 @@ from dataclasses import dataclass, field
 from typing import TYPE_CHECKING
 
 from ..runtime_errors import runtime_error_report
-from .authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-    CONVERSATION_WORK_KIND_ATTR,
-    CONVERSATION_WORK_NAME_ATTR,
-)
 from .channels import project_user_reply
 from .models import is_audit_background_transcript_entry
 from .tool_context_window import conversation_message_with_terminal_tool_fold
@@ -29,45 +24,10 @@ class ConversationHistoryRow:
     metadata: dict[str, object] = field(default_factory=dict)
 
 
-# LLM: 准备轮隔离只由 typed 工作种类、名称和显式布尔标记决定；普通用户文本不参与判定。
-# 函数用途: 判断本次历史与输入是否需采用精确命名工作的准备范围。
-def is_scoped_audit_prepare(work_scope: object) -> bool:
-    scope = work_scope if isinstance(work_scope, dict) else {}
-    return (
-        scope.get(CONVERSATION_AUDIT_PREPARE_ATTR) is True
-        and str(scope.get(CONVERSATION_WORK_KIND_ATTR) or "").strip().lower() == "audit"
-        and bool(str(scope.get(CONVERSATION_WORK_NAME_ATTR) or "").strip())
-    )
-
-
-# LLM: 有确切 task_id 时按 ID 比较，缺失时只沿原结构化名称归属；不可把模型文字解释成范围授权。
-# 函数用途: 为准备轮排除兄弟命名工作的历史，普通对话和本项工作仍保留。
-def _history_row_visible_in_work_scope(
-    metadata: object,
-    work_scope: object,
-) -> bool:
-    """Hide only typed sibling Audit turns from an exact prepare projection."""
-
-    if not is_scoped_audit_prepare(work_scope):
-        return True
-    row = metadata if isinstance(metadata, dict) else {}
-    row_kind = str(row.get(CONVERSATION_WORK_KIND_ATTR) or "").strip().lower()
-    if row_kind != "audit":
-        return True
-    current = work_scope if isinstance(work_scope, dict) else {}
-    current_task_id = str(current.get("conversation_task_id") or "").strip()
-    row_task_id = str(row.get("conversation_task_id") or "").strip()
-    if current_task_id and row_task_id:
-        return row_task_id == current_task_id
-    current_name = str(current.get(CONVERSATION_WORK_NAME_ATTR) or "").strip()
-    row_name = str(row.get(CONVERSATION_WORK_NAME_ATTR) or "").strip()
-    return bool(current_name and row_name and row_name == current_name)
-
-
-# LLM: 唯一的单行选择规则：只看结构化 role、请求身份、Audit 投递标记与工作范围，不读正文判断；
+# LLM: 唯一的单行选择规则：只看结构化 role、请求身份和旧审计投递标记，不读正文判断；
 # Gateway/后台的具体投影与只读来源种子必须共用它，不能另抄一套选择算法。
 # 函数用途: 判断一条原始会话记录是否进入本轮模型历史。
-def history_row_selected(row: object, *, current_request_id: str, work_scope: dict[str, object] | None,
+def history_row_selected(row: object, *, current_request_id: str,
                          parked_task_id: str = "") -> bool:
     role = str(getattr(row, "role", "") or "").strip().lower()
     metadata = getattr(row, "metadata", None)
@@ -81,7 +41,6 @@ def history_row_selected(row: object, *, current_request_id: str, work_scope: di
         role not in {"user", "assistant"}
         or metadata.get("gateway_request_id") == current_request_id
         or (is_audit_background_transcript_entry(row) and not delivered)
-        or not _history_row_visible_in_work_scope(metadata, work_scope)
         # S11：为用户回合让出车道的定时执行还没写完，它的半程记录留给续跑，不进用户回合的历史，
         #   免得模型把别人的半截工作当成本轮要接着做的事。续跑结束撤下标记后照常可见。
         or (bool(parked_task_id) and metadata.get("task_id") == parked_task_id)
@@ -118,7 +77,6 @@ def conversation_history_rows(
     *,
     rows: object = None,
     token_budget: int = 0,
-    work_scope: dict[str, object] | None = None,
     preserve_complete: bool = False,
 ) -> tuple[ConversationHistoryRow, ...]:
     store = getattr(agent, "conversation_store", None)
@@ -149,7 +107,7 @@ def conversation_history_rows(
     candidates = [
         project_history_row(row)
         for row in message_rows
-        if history_row_selected(row, current_request_id=current_request_id, work_scope=work_scope)
+        if history_row_selected(row, current_request_id=current_request_id)
     ]
     if preserve_complete:
         return tuple(candidates)

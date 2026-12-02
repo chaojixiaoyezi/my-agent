@@ -49,10 +49,10 @@ from agent_py_agent.agent.user_space.task_credentials import (
     credential_path,
     request_credential_card,
 )
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
 from agent_py_agent.tests.golden.replayer import _shell_python
 from agent_py_agent.tests.test_im_progress_draft import Adapter
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
 
 _SM4_TEST_KEY_HEX = "0123456789abcdeffedcba9876543210"
 _SM4_TEST_IV_HEX = "fedcba98765432100123456789abcdef"

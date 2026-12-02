@@ -2,13 +2,10 @@ from __future__ import annotations
 
 """LLM: 运行路径验证与业务目录授权分离；旧 tasks 运行链接保持可恢复，新归档位于 runs。
 
-模块用途: 验证当前用户的宿主运行引用，Audit 继续使用单独的精确目录。
+模块用途: 验证当前用户的宿主运行引用，兼容旧审计工作区。
 """
 
-import re
 from pathlib import Path
-
-_STABLE_TASK_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 
 
 # LLM: 此根只供宿主运行身份与恢复使用，不能作为普通文件操作的权限白名单。
@@ -16,13 +13,6 @@ _STABLE_TASK_ID = re.compile(r"^[A-Za-z0-9_.-]+$")
 def durable_work_root(owner_home: str | Path, work_kind: str) -> Path:
     owner = Path(owner_home).expanduser().resolve(strict=False)
     return owner / ("audits" if str(work_kind or "").strip().lower() == "audit" else "runs")
-
-
-def audit_workspace_path(owner_home: str | Path, audit_id: str) -> Path:
-    stable_id = str(audit_id or "").strip()
-    if not stable_id or _STABLE_TASK_ID.fullmatch(stable_id) is None:
-        raise ValueError("audit id is not a stable path segment")
-    return durable_work_root(owner_home, "audit") / stable_id
 
 
 # LLM: 验证真实路径归属；包含旧归档根只为结构化历史兼容，不从目录正文或命名推断权限。
@@ -80,7 +70,6 @@ def canonical_task_root(owner_home: str | Path, task_path: str | Path) -> tuple[
 
 
 __all__ = [
-    "audit_workspace_path",
     "canonical_task_root",
     "durable_work_root",
     "validated_durable_work_path",

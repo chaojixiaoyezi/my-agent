@@ -278,7 +278,7 @@ def test_callback_precedes_one_post_unknown_keeps_same_id_without_file_fallback(
     assert not list(paths.inbox.glob("*.json"))
 
 
-def test_registration_error_or_missing_original_task_command_has_zero_post(tmp_path):
+def test_registration_error_has_zero_post(tmp_path):
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.gateway_parts.request_client import (
         GatewayAskParams,
@@ -298,43 +298,31 @@ def test_registration_error_or_missing_original_task_command_has_zero_post(tmp_p
             submit_request=lambda b: posts.append(b),
             on_request_allocated=fail,
         )
-    with pytest.raises(ValueError, match="原始输入"):
-        submit_gateway_ask(
-            paths,
-            params=GatewayAskParams(
-                prompt="任务正文", system_task={"kind": "audit_prepare", "attributes": {}}
-            ),
-            submit_request=lambda b: posts.append(b),
-        )
     assert posts == [] and not list(paths.inbox.glob("*.json"))
 
 
 @pytest.mark.parametrize(
     "raw",
-    ["/audit 安全巡检 prepare 逐条检查来源"],
+    ["逐条检查来源"],
 )
-def test_prepared_plain_job_transports_original_task_slash_and_server_reparses(
+def test_prepared_plain_job_preserves_entered_prompt(
     tmp_path, monkeypatch, raw
 ):
     import queue
     import threading
 
-    from agent_py_agent.agent.conversation.control_commands import parse_conversation_task_command
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
     from agent_py_agent.cli.chat_parts.plain import _plain_enqueue_job
     from agent_py_agent.cli.chat_parts.plain_state import PlainEnqueueParams
 
     job = _plain_enqueue_job(PlainEnqueueParams(raw, queue.Queue(), threading.Lock(), [0], [], []))
-    expected = parse_conversation_task_command(raw)
-    assert expected.valid and job.user == expected.prompt
-    assert job.original_prompt == raw and job.system_task == expected.to_request_payload()
+    assert job.user == raw and job.original_prompt == raw
     with _http_case(tmp_path, monkeypatch) as (agent, _gate, server):
         result = submit_chat_request(
             server.paths,
             ChatRequestContent(
                 prompt=job.user,
                 original_prompt=job.original_prompt,
-                system_task=job.system_task,
                 inject=[],
                 prompt_files=[],
                 save=True,
@@ -345,9 +333,8 @@ def test_prepared_plain_job_transports_original_task_slash_and_server_reparses(
             _client(agent, server),
         )
         stored = read_gateway_input_receipt(server.paths, result[0]).prepared_request
-        assert stored["system_task"] == expected.to_request_payload()
         assert (
-            stored["goal"] == expected.prompt
+            stored["goal"] == raw
             and frozen_request_owner(stored) == OwnerIdentity.local_main()
         )
 
@@ -542,7 +529,7 @@ def test_lost_response_reports_unconfirmed_without_changing_committed_host_reque
 
 @pytest.mark.parametrize(
     "raw",
-    ["/audit 安全巡检 prepare 逐条检查来源"],
+    ["逐条检查来源"],
 )
 def test_actual_tui_prepared_job_keeps_raw_command_separate_from_display(
     tmp_path, monkeypatch, raw
@@ -550,7 +537,6 @@ def test_actual_tui_prepared_job_keeps_raw_command_separate_from_display(
     import queue
     import threading
 
-    from agent_py_agent.agent.conversation.control_commands import parse_conversation_task_command
     from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
     from agent_py_agent.cli.chat_parts.tui_actions import _tui_enqueue_job
     from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
@@ -574,10 +560,8 @@ def test_actual_tui_prepared_job_keeps_raw_command_separate_from_display(
         job = params.jobs.get_nowait()
         assert job.original_prompt == raw and job.display_text == "仅供显示的摘要"
         result = _submit_new_gateway_job(params, job, [])
-        expected = parse_conversation_task_command(raw)
         receipt = read_gateway_input_receipt(server.paths, result[0])
-        assert receipt.prepared_request["goal"] == expected.prompt
-        assert receipt.prepared_request["system_task"] == expected.to_request_payload()
+        assert receipt.prepared_request["goal"] == raw
         assert frozen_request_owner(receipt.prepared_request) == OwnerIdentity.local_main()
 
 
@@ -607,38 +591,6 @@ def test_bad_gateway_credential_never_falls_back_to_local_queue(tmp_path, monkey
                 _client(agent, server),
             )
         assert {p: p.read_bytes() for p in server.paths.inbox.glob("*.json")} == before
-
-
-@pytest.mark.parametrize("damage", ["different_prompt", "different_task", "missing_raw"])
-def test_mismatched_original_command_rejects_before_callback_and_post(tmp_path, damage):
-    from agent_py_agent.agent.conversation.control_commands import parse_conversation_task_command
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.gateway_parts.request_client import (
-        GatewayAskParams,
-        submit_gateway_ask,
-    )
-
-    command = parse_conversation_task_command("/audit 检查 prepare 检查来源")
-    params = GatewayAskParams(
-        prompt=command.prompt,
-        system_task=command.to_request_payload(),
-        original_prompt="/audit 检查 prepare 检查来源",
-    )
-    if damage == "different_prompt":
-        params.prompt = "另一正文"
-    elif damage == "different_task":
-        params.system_task = {**params.system_task, "kind": "audit_other"}
-    else:
-        params.original_prompt = None
-    effects = []
-    with pytest.raises(ValueError, match="原始输入"):
-        submit_gateway_ask(
-            gateway_paths_from_root(tmp_path / "gateway"),
-            params=params,
-            submit_request=lambda body: effects.append("post"),
-            on_request_allocated=lambda rid: effects.append("allocated"),
-        )
-    assert effects == []
 
 
 def test_auto_digest_omission_keeps_original_formula_and_identity_alias():

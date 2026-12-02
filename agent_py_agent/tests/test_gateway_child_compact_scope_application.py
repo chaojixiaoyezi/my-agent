@@ -19,7 +19,6 @@ from agent_py_agent.agent.conversation.history_seed import (
     seed_text_messages,
 )
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
-from agent_py_agent.agent.gateway_parts.request_binding import gateway_message_work_scope
 from agent_py_agent.agent.gateway_parts.request_context import (
     GatewayConversationLoadRequest,
     gateway_conversation_context,
@@ -124,43 +123,3 @@ def test_child_thread_seed_ignores_latest_local_checkpoint(tmp_path):
     assert current.compact_generation == 1 and current.history_seed.compact_generation == 0
     assert current.compact_source is not None
     assert old.message_id in {row.message_id for row in current.compact_source.messages}
-
-
-def test_gateway_audit_prepare_does_not_inherit_thread_or_sibling_summary(tmp_path):
-    agent = _agent(tmp_path, context_tokens=1_000_000)
-    request = _request("ou_scope_audit")
-    initial = gateway_conversation_context(GatewayConversationLoadRequest(
-        agent, request, "create", "开始", defer_compact=True,
-    ))
-    store = agent.conversation_store
-    ordinary = store.messages.append({"thread_id": initial.thread_id, "role": "user", "content": "普通对话事实"})
-    _commit_row(agent, initial.thread_id, row=ordinary, summary="不属于本Audit的全线程摘要",
-                scope=THREAD_COMPACT_SCOPE, publish=True)
-    sibling = store.messages.append({
-        "thread_id": initial.thread_id, "role": "user", "content": "兄弟Audit隐私",
-        "metadata": {"conversation_work_kind": "audit", "conversation_work_name": "兄弟Audit",
-                     "conversation_task_id": "sibling-audit"},
-    })
-    audit_request = {
-        **request,
-        "system_task": {"kind": "audit_prepare", "attributes": {
-            "conversation_audit_prepare": True,
-            "conversation_work_kind": "audit",
-            "conversation_work_name": "当前Audit",
-        }},
-        "conversation_audit_scope": {"audit_id": "current-audit", "name": "当前Audit", "status": "preparing"},
-    }
-    loaded = gateway_conversation_context(GatewayConversationLoadRequest(
-        agent, audit_request, "audit-request", "准备", defer_compact=True,
-    ))
-    assert loaded.compact_context is not None
-    assert loaded.compact_context.scope == CompactScope(
-        kind="turn", task_id="current-audit", turn_id="audit-request",
-    )
-    assert loaded.compact_summary == ""
-    assert loaded.compact_source is not None
-    source_ids = {row.message_id for row in loaded.compact_source.messages}
-    assert ordinary.message_id in source_ids and sibling.message_id not in source_ids
-    seed = gateway_conversation_history_seed(loaded, work_scope=gateway_message_work_scope(audit_request))
-    assert seed is not None and seed.compact_summary == ""
-    assert "兄弟Audit隐私" not in str(seed_text_messages(seed))

@@ -110,7 +110,6 @@ def _submit_new_gateway_job(cfg: Any, job: Any, turn_inject: list[str]):
             show_prompt=job.show_prompt,
             resume_context=job.resume_context,
             chat_session_id=cfg.current_session_id,
-            system_task=job.system_task,
             original_prompt=getattr(job, "original_prompt", None),
             client_message_id=str(getattr(job, "client_message_id", "") or getattr(job, "request_id", "")),
             interactive_approvals=job.tool_approval,

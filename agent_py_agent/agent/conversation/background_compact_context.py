@@ -9,15 +9,10 @@ from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
 from .compact_summary_view import AppliedCompactContext
 
 
-# LLM: narrow 身份只能用宿主 conversation_turn_id；detached 必须保留原创建锚点和精确 lineage，不能猜最新任务。
+# 独立任务保留原创建锚点和准确的任务链。
 # 函数用途: 从一次读取的后台范围构造 Compact 范围，缺失必要身份直接拒绝准备。
 def background_compact_scope(request, decision=None) -> CompactScope:
-    from .background_context import is_narrow_audit_event
-
-    if is_narrow_audit_event(request.reason):
-        scope = CompactScope(kind="turn", task_id=request.task_id,
-                             turn_id=getattr(request, "conversation_turn_id", ""))
-    elif decision is not None and decision.managed_session:
+    if decision is not None and decision.managed_session:
         scope = CompactScope(kind="session_task", task_id=decision.task_id, task_ids=tuple(sorted(decision.task_ids)),
                              created_at=(decision.exact_link or {}).get("created_at", 0.0))
     elif decision is not None and decision.detached:

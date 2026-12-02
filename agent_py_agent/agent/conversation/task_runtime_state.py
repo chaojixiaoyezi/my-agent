@@ -98,14 +98,6 @@ def task_runtime_state(
         ]
         if closeout := task_progress_closeout_contract(open_display_ids):
             state["task_progress_closeout"] = closeout
-    if work_kind.strip().lower() == "audit":
-        from ..ingestion.audit_state import (
-            audit_task_source_facts,
-            audit_task_summary_facts,
-        )
-
-        state["audit_sources"] = audit_task_source_facts(agent, selected_id)
-        state["audit_summary"] = audit_task_summary_facts(agent, selected_id)
     return state
 
 

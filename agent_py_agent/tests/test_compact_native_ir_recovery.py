@@ -53,7 +53,7 @@ def _native_ir_attempt(
         tmp_path, backend=backend, detached=True, with_history=False,
         **({} if context_window_tokens is None else {"window": context_window_tokens}),
     )
-    request = replace(request, reason="audit_finding")
+    request = replace(request, reason="session_task")
     agent.config.enable_tools = True
     agent.config.tool_output_preview_chars = 64
     agent.config.tool_output_externalize_min_chars = 10_000_000

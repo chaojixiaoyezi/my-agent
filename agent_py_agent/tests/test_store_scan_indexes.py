@@ -1349,69 +1349,6 @@ def test_task_link_and_wake_cache_isolate_in_place_dict_mutations(tmp_path) -> N
     assert second_wakes[0].metadata == {"k": "original"}
 
 
-# LLM: 宿主PID存活否决必须看到全部任务，不能因局部缓存误回收执行者。
-# 函数用途: 验证死亡运行回收向宿主判据传入完整任务集合。
-def test_reclaim_dead_running_runs_passes_all_tasks_for_host_pid_veto(monkeypatch) -> None:
-    from types import SimpleNamespace
-
-    from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
-
-    stalled_running = SimpleNamespace(
-        id="run-stalled",
-        status="RUNNING",
-        heartbeat_at=1.0,
-        updated_at=1.0,
-        attributes={
-            "audit_source_worker": True,
-            "audit_source_watch_id": "w-1",
-            "audit_source_owner_home": "/tmp/owner",
-            "runner_session": {
-                "status": "running",
-                "worker_pid": 424242,
-                "in_process": False,
-                "heartbeat_at": 1.0,
-            },
-        },
-    )
-    pending_sibling = SimpleNamespace(
-        id="run-sibling",
-        status="PENDING",
-        heartbeat_at=9999999999.0,
-        updated_at=9999999999.0,
-        attributes={
-            "audit_source_worker": True,
-            "audit_source_watch_id": "w-2",
-            "audit_source_owner_home": "/tmp/owner",
-            "runner_session": {
-                "status": "running",
-                "worker_pid": 424242,
-                "in_process": False,
-                "heartbeat_at": 9999999999.0,
-            },
-        },
-    )
-    captured_host_pids: list[set[int]] = []
-    monkeypatch.setattr(
-        "agent_py_agent.agent.subagents.process_control.is_pid_alive",
-        lambda pid: pid == 424242,
-    )
-    monkeypatch.setattr(
-        capability_auto_sweep,
-        "_terminate_fully_stalled_source_hosts",
-        lambda pids: captured_host_pids.append(set(pids)) or {},
-    )
-    monkeypatch.setattr(
-        capability_auto_sweep,
-        "conversation_lifecycle_decisions",
-        lambda _agent, _tasks: {},
-    )
-    agent = SimpleNamespace(
-        subagents=SimpleNamespace(list_runs=lambda: [stalled_running, pending_sibling])
-    )
-    capability_auto_sweep._reclaim_dead_running_runs(agent)
-    assert captured_host_pids == [set()]
-
-
 # LLM: 包装真实from_dict及原转换器，只计数不模拟业务结果；ScanIndex读口保持原调用。
 # 函数用途: 为planner记忆化测试记录一次真实建模调用。
 def _planner_model_spy(monkeypatch, target, name):

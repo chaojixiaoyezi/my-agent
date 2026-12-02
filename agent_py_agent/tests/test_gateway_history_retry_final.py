@@ -342,9 +342,9 @@ def test_success_projection_does_not_hide_unrelated_or_unproven_rows(variation):
     assert not superseded_gateway_final(failed, completed_gateway_final_attempts([failed, completed]))
 
 
-@pytest.mark.parametrize(('historical_same_request', 'cancel_before_requeue', 'named_audit'),
-    [(False, False, False), (True, False, False), (False, True, False), (False, False, True)])
-def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, monkeypatch, historical_same_request, cancel_before_requeue, named_audit, record_property):
+@pytest.mark.parametrize(('historical_same_request', 'cancel_before_requeue'),
+    [(False, False), (True, False), (False, True)])
+def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, monkeypatch, historical_same_request, cancel_before_requeue, record_property):
     import json
     import time
 
@@ -376,15 +376,8 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
     assert json.loads(response.read_text())['ok']
     store = agent.conversation_store
     thread = store.threads.resolve(channel='chat', channel_conversation_id='cold-index', channel_user_id='local-agent')
-    system_task = {'kind': 'audit_prepare', 'attributes': {'conversation_audit_prepare': True,
-        'conversation_cancellation_scope': 'foreground', 'conversation_work_kind': 'audit',
-        'conversation_work_name': '冷索引准备'}} if named_audit else None
     request_id, request_path, response = submit_gateway_ask(paths, params=GatewayAskParams(
-        prompt='只回复一次', save=False, chat_session_id='cold-index', agent=agent, system_task=system_task))
-    if named_audit:
-        from agent_py_agent.agent.gateway_parts.io import update_json_file_atomic
-        update_json_file_atomic(request_path, lambda value: {**value, 'conversation_audit_scope': {'audit_id': 'forged'}},
-                                require_existing=True)
+        prompt='只回复一次', save=False, chat_session_id='cold-index', agent=agent))
     for index in range(1200):
         store.messages.append({'thread_id': thread.thread_id, 'role': 'user', 'content': f'旧消息 {index}',
             'metadata': {'gateway_request_id': request_id if historical_same_request and index == 1199 else f'old-{index}'}})
@@ -477,8 +470,6 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
         assert pending['deferred_reason'] == 'GATEWAY_HISTORY_INDEX_PENDING'
         assert _pending_request_entry_sort_key(_PendingGatewayRequest(paths.inbox / (request_id + '.json'), pending))[0] == 1
         assert not calls and not (paths.failed / (request_id + '.json')).exists()
-        if named_audit:
-            assert not [link for link in store.tasks.list(thread.thread_id) if link.work_name == '冷索引准备']
         deferred += 1
         assert pending['history_preparation_retry_count'] == deferred
         if previous_pending is not None:
@@ -524,10 +515,6 @@ def test_cold_gateway_index_defers_same_request_then_executes_once(tmp_path, mon
                for row in rows) == 1, '原请求只能提交一次助手结果'
     assert not (paths.inbox / (request_id + '.json')).exists()
     assert not (paths.processing / (request_id + '.json')).exists()
-    if named_audit:
-        links = [link for link in store.tasks.list(thread.thread_id) if link.work_name == '冷索引准备']
-        assert len(links) == 1
-        assert matched[0]['metadata']['conversation_task_id'] == links[0].task_id != 'forged'
 
 
 @pytest.mark.parametrize('failure', ['truncated', 'oversized', 'io', 'stalled'])

@@ -164,7 +164,6 @@ class ChatJob:
         "inject",
         "prompt_files",
         "request_id",
-        "system_task",
         "original_prompt",
         "display_text",
         "gateway_request_id",
@@ -181,7 +180,7 @@ class ChatJob:
         "completion_status",
     )
 
-    # LLM: display_text只显示；original_prompt保slash解析前输入而不授状态或权限，HTTP宿主仍重解析；request_id/system_task沿原执行合同。
+    # LLM: display_text只显示；original_prompt保slash解析前输入而不授状态或权限，HTTP宿主仍重解析；request_id 沿原执行合同。
     # 函数用途: 创建一条可由 plain 或 TUI worker 串行消费的聊天任务，冻结附件 refs。
     def __init__(
         self,
@@ -191,7 +190,6 @@ class ChatJob:
         inject: list[str],
         prompt_files: list[str],
         request_id: str,
-        system_task: dict[str, object] | None = None,
         original_prompt: str | None = None,
         display_text: str = "",
         gateway_request_id: str = "",
@@ -210,7 +208,6 @@ class ChatJob:
         self.inject = inject
         self.prompt_files = prompt_files
         self.request_id = request_id
-        self.system_task = dict(system_task or {})
         self.original_prompt = original_prompt
         self.display_text = str(display_text or user)
         self.gateway_request_id = str(gateway_request_id or "")

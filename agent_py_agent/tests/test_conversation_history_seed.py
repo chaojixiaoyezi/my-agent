@@ -129,7 +129,7 @@ def _source_seed(rows, rule, current_request_id):
     if rule in {"conversation", "background"}:
         source = freeze_history_source(
             rows, project_row=project_history_row,
-            select=partial(history_row_selected, current_request_id=current_request_id, work_scope=None),
+            select=partial(history_row_selected, current_request_id=current_request_id),
             keep_empty_text=rule == "background",
         )
     else:
@@ -306,7 +306,7 @@ def test_rows_native_drops_but_text_keeps_do_not_change_native_output(tmp_path, 
                                    "metadata": {"conversation_request_id": "turn-empty"}})
         rows = tuple(store.messages.recent(thread.thread_id, limit=0))
         source = freeze_history_source(rows, project_row=project_history_row, keep_empty_text=True,
-                                       select=partial(history_row_selected, current_request_id="", work_scope=None))
+                                       select=partial(history_row_selected, current_request_id=""))
     else:
         # child 规则不做选择：display 行进入冻结行，native 过滤它，text 也只保留 user/assistant。
         store.messages.append({"thread_id": thread.thread_id, "role": DISPLAY_CHECKPOINT_ROLE, "content": "显示检查点"})

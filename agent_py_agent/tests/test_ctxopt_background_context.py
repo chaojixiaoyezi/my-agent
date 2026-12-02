@@ -1,8 +1,6 @@
 """CTX-13：完整后台段计入标题和控制说明，必要事实即使超限也不伪装已满足预算。"""
 from dataclasses import replace
 
-import pytest
-
 from agent_py_agent.agent.conversation.background_context import (
     PreparedBackgroundContext,
     render_background_context,
@@ -16,7 +14,7 @@ from agent_py_agent.agent.memory_archive.tokens import estimate_tokens
 
 # LLM: 构造冻结的后台材料，不访问真实会话账或发送通知；所有引用可逐字核对。
 # 函数用途: 用可裁正文加固定控制开销复现整体超预算与引用被截断。
-def _prepared(*, narrow=False, maximum=2600):
+def _prepared(*, maximum=2600):
     ref = "/workspace/task/" + "long-report-name-" * 30 + ".md"
     payload = BackgroundContextPayloadRequest(
         bundle={"thread": {"thread_id": "thread-test"},
@@ -34,18 +32,16 @@ def _prepared(*, narrow=False, maximum=2600):
     return PreparedBackgroundContext(payload=payload, header=("[background-main-agent-context]", "后台控制事实" * 40),
                                      control_policy={"allowed_tools": ["read_file", "task_progress"]},
                                      control_actions=("- read_file: " + "使用当前权限读取已确认产物。" * 25,),
-                                     task_id="task-test", narrow_audit_event=narrow, include_recent_messages=True)
+                                     task_id="task-test", include_recent_messages=True)
 
 
-@pytest.mark.parametrize("narrow", [False, True])
-def test_background_context_total_budget_measures_actual_rendered_envelope(narrow):
-    prepared = _prepared(narrow=narrow)
+def test_background_context_total_budget_measures_actual_rendered_envelope():
+    prepared = _prepared()
     result = render_background_context(prepared)
     assert estimate_tokens(result) <= prepared.payload.budget.max_total_tokens
     ref = prepared.payload.active_wake_signal["evidence_refs"][0]
     assert ref in result and '"wake-test"' in result and '"LOAD_FAIL"' in result
-    if not narrow:
-        assert '"child-test"' in result and '"final_report_ref": "' + ref + '"' in result
+    assert '"child-test"' in result and '"final_report_ref": "' + ref + '"' in result
     assert render_background_context(prepared) == result
 
 
@@ -81,18 +77,14 @@ def test_background_context_keeps_real_task_link_refs_beyond_key_window():
         assert actual[key] == task[key]
 
 
-@pytest.mark.parametrize("audit", [False, True])
-def test_background_context_preserves_deep_refs_and_audit_task_path(audit):
+def test_background_context_preserves_deep_refs_and_task_path():
     from agent_py_agent.agent.conversation.context_budget import bounded_background_context_payload
 
     prepared = _prepared(maximum=200)
     ref = prepared.payload.active_wake_signal["evidence_refs"][0]
     state = {"task_id": "task-test", "task_path": ref,
              "layers": {"nested": {"checkpoint_ref": ref, "task_id": "deep-task"}}}
-    if audit:
-        state["work_kind"] = "audit"
     actual = bounded_background_context_payload(replace(prepared.payload, task_runtime_state=state))["task_runtime_state"]
     assert actual["task_path"] == ref
-    if not audit:
-        assert actual["layers"]["nested"]["checkpoint_ref"] == ref
-        assert actual["layers"]["nested"]["task_id"] == "deep-task"
+    assert actual["layers"]["nested"]["checkpoint_ref"] == ref
+    assert actual["layers"]["nested"]["task_id"] == "deep-task"

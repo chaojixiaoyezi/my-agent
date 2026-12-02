@@ -268,19 +268,6 @@ COMMAND_CATALOG = (
         conversation_suffix=r"(?:\s+(\S+))?\s*$",
     ),
     CommandSpec(
-        "audit",
-        "/audit help",
-        "查看 Audit 命令帮助",
-        help_variants=(
-            ("/audit <名称> prepare <内容>", "准备或修订一个 Audit"),
-            ("/audit <时长> <名称> <任务>", "启动一个 Audit"),
-            ("/audit <名称> status", "查看指定 Audit"),
-            ("/audit <名称> resume", "恢复因额度暂停的 Audit"),
-            ("/audit <名称> clear", "停止指定 Audit"),
-        ),
-        conversation_suffix=r"(?:\s|$)",
-    ),
-    CommandSpec(
         "skills",
         "/skills",
         "查看待确认的技能提案与自动总结的 Skill（IM 可用）",
@@ -476,7 +463,7 @@ def decode_slash_v1_input(raw: str) -> str:
     return "/" + names[name] + raw[match.end(1):] if name in names else raw
 
 
-# LLM: 只返回规范名和原捕获正文，不执行 shlex、路径转换或正文修饰；Goal/Audit 的语义仍归会话模块。
+# LLM: 只返回规范名和原捕获正文，不执行 shlex、路径转换或正文修饰；Goal 的语义仍归会话模块。
 # 函数用途: 按目录中的既有语法匹配会话命令，保留无空格 Compact、多行和显式别名行为。
 def match_conversation_command(raw: str) -> tuple[str, str | None] | None:
     raw = decode_slash_v1_input(raw)

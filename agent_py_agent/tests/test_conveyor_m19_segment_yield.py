@@ -119,7 +119,6 @@ def test_slow_gateway_tick_reports_segment_counters(monkeypatch, caplog):
     supervisor._collect_finished_ticks = list
     supervisor._next_owner_retire_at = float("inf")
     supervisor._sync_owner_schedulers = lambda: None
-    supervisor._recover_active_watch_harvesters = lambda: None
     supervisor._run_due_curators = lambda: None
     monkeypatch.setattr(loops, "restart_draining", lambda: False)
 

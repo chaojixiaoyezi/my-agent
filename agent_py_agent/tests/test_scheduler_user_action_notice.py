@@ -128,7 +128,7 @@ def real_notice_case(tmp_path, monkeypatch, kind='user', *, work='precheck'):
         BackgroundMainAgentScheduler,
     )
     from agent_py_agent.agent.tooling.web_fetch_runtime import RawResponseParts
-    from agent_py_agent.tests.test_ingestion_task_credential_scope import (
+    from agent_py_agent.tests._credential_test_helpers import (
         _active,
         _agent,
         _credential,

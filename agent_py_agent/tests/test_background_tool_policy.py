@@ -21,7 +21,7 @@ def test_generic_background_defers_heavy_tools_without_revoking_them():
     request = policy.BackgroundToolPolicyRequest(reason="subagent_runner_finished")
     allowed = frozenset(policy.background_allowed_tools(request=request))
     presented = initial(request)
-    heavy = {"watch_stream", "schedule", "package_build", "package_install", "remember", "update_persona"}
+    heavy = {"schedule", "package_build", "package_install", "remember", "update_persona"}
     assert heavy <= allowed
     assert not heavy.intersection(presented)
     assert "tool_search" in presented and presented <= allowed
@@ -41,7 +41,7 @@ def test_structured_targets_preload_but_prose_does_not():
 # LLM: 即便唤醒精确指定也不能绕过 owner 禁用项、任务白名单及主动投递边界。
 # 函数用途: 验证多 owner 和任务级减法仍是唯一授权上界。
 def test_targeted_preload_never_expands_owner_or_task_authorization():
-    request = policy.BackgroundToolPolicyRequest(reason="audit_finding", proactive_delivery_available=False,
+    request = policy.BackgroundToolPolicyRequest(reason="session_task", proactive_delivery_available=False,
         owner_policy=SimpleNamespace(disabled_tools=("package_install",)),
         policy_snapshot={"allowed_tools": ["tool_search", "read_file", "package_build", "package_install", "send_message"]},
         wake_signal={"tool_names": ["package_build", "package_install", "watch_stream", "send_message", "unknown"]})
@@ -51,7 +51,6 @@ def test_targeted_preload_never_expands_owner_or_task_authorization():
 # LLM: 只使用规范 reason 及目标持久状态，不能把模型文字当作目标或子代理事实。
 # 函数用途: 验证有状态唤醒保留相应控制入口。
 @pytest.mark.parametrize(("wake_request", "expected"), [
-    (policy.BackgroundToolPolicyRequest(reason="audit_finding"), {"watch_stream"}),
     (policy.BackgroundToolPolicyRequest(reason="scheduled_job_due"), {"schedule"}),
     (policy.BackgroundToolPolicyRequest(reason="thread_goal_continue", active_goal=True,
                                         goal_subagent_phase="subagents_active"),

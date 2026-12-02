@@ -1,4 +1,4 @@
-# LLM: 创建回执读canonical状态；解析独立items时尊重宿主关闭goal提示及Audit来源隔离，不从目标文字增加精确读取范围。
+# LLM: 创建回执读canonical状态；解析独立items时尊重宿主关闭goal提示，不从目标文字增加精确读取范围。
 # 模块用途: 组装子代理派工条目和父级回执，不替父级决定分工或等待时机。
 
 from __future__ import annotations
@@ -25,7 +25,6 @@ from .coordinator_policy import coordinator_parent_execution_scope
 from .create_constraints import created_tasks, dispatchable_tasks, reused_tasks
 from .dispatch.start_receipt import auto_start_accepted
 from .dispatch.state_contract import dispatch_state_contract_payload
-from .finding_relation import finding_investigation_payload
 
 
 @dataclass(frozen=True)
@@ -76,12 +75,6 @@ def create_subagents_payload(request: CreateSubagentsPayloadInput) -> dict[str, 
         auto_start,
         payload.get("current_turn_run_state"),
     )
-    investigations = finding_investigation_payload(
-        tasks,
-        payload["schedule_lifecycle"],
-    )
-    if investigations:
-        payload["finding_investigations"] = investigations
     payload["typed_envelope"] = subagent_schedule_envelope_from_payload(payload, tool="create_subagents").to_dict()
     return payload
 
@@ -398,7 +391,7 @@ def create_items_from_params(params: dict[str, object]) -> list[CreateSubagentIt
     raw_items = params.get("items")
     if not isinstance(raw_items, list) or not raw_items:
         return "create_subagents 必须提供非空items；一项也用items数组，每项自带非空goal。"
-    model_fields = {"goal", "role", "model", "effort", "allowed_tools", "allowed_skills", "covers", "description", "plan", "input_refs", "output_files", "artifact_refs", "persistent_goal", "agent_name", "tool_preset", "replacement_for_run_ids", "related_finding_id", "long_running", "service_window_seconds", "audit_source_id", "input_media_refs"}
+    model_fields = {"goal", "role", "model", "effort", "allowed_tools", "allowed_skills", "covers", "description", "plan", "input_refs", "output_files", "artifact_refs", "persistent_goal", "agent_name", "tool_preset", "replacement_for_run_ids", "long_running", "service_window_seconds", "input_media_refs"}
     if set(params) & model_fields:
         return "派工字段必须放在各自items内；整批说明只接受batch_summary，不广播顶层默认值。"
     items = raw_items
@@ -487,8 +480,8 @@ def _create_item_params(
     return merged
 
 
-# LLM: 顶层清单不广播；显式False或结构化Audit来源均禁止从goal抽路径，其余显式输入保持，纯参数合并无写入。
-# 函数用途: 合并当前item的必读资料，不让兄弟来源文件从目标文字进入精确读边界。
+# LLM: 顶层清单不广播；宿主显式关闭时禁止从goal抽路径，其余显式输入保持，纯参数合并无写入。
+# 函数用途: 合并当前item的必读资料，遵守宿主配置的目标文件提示边界。
 def _merge_item_required_read_paths(
     merged: dict[str, object],
     base_params: dict[str, object],
@@ -500,7 +493,7 @@ def _merge_item_required_read_paths(
             string_list(merged.get("required_read_paths"), TOOL_TEXT_LIST_OPTIONS),
             _item_manifest_required_read_paths(merged.get("context_manifest")),
             (_existing_goal_file_refs(goal, output_refs=params_output_refs(merged))
-             if merged.get("_include_goal_file_hints") is not False and not merged.get("audit_source_id") else []),
+             if merged.get("_include_goal_file_hints") is not False else []),
         ]
     )
     if refs:

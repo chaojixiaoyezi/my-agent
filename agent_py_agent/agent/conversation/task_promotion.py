@@ -15,7 +15,6 @@ from .authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_RUNTIME_WORKSPACE_ROOTS_ATTR,
     CONVERSATION_TASK_TURN_ACTIVE_ATTR,
-    CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
     CONVERSATION_WORK_DURATION_ATTR,
     CONVERSATION_WORK_KIND_ATTR,
     CONVERSATION_WORK_NAME_ATTR,
@@ -73,24 +72,6 @@ def promote_current_conversation_task(
     from ..runtime_context import current_subagent_run_id
 
     child_run_id = current_subagent_run_id(agent)
-    if attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is True and not child_run_id:
-        loader = getattr(getattr(store, 'tasks', None), 'load', None)
-        try:
-            transient = loader(task_id) if callable(loader) else None
-        except Exception:
-            transient = None
-        if (
-            transient is None
-            or str(getattr(transient, "thread_id", "") or "") != thread_id
-            or str(getattr(transient, "task_id", "") or "") != task_id
-        ):
-            return None
-        workspace = _selected_task_workspace(getattr(transient, "task_path", ""))
-        if workspace is None:
-            return None
-        _set_current_task_workspace(agent, attrs, workspace)
-        attrs[CONVERSATION_TASK_TURN_ACTIVE_ATTR] = True
-        return transient if _publish_current_request_task_binding(current, transient) else None
     if existing := _active_conversation_link(store, thread_id, task_id):
         attrs["conversation_task_id"] = existing.task_id
         # Child identity and cwd are separate structured facts.  A child verifies
@@ -1081,8 +1062,6 @@ def complete_current_conversation_task(
     store = getattr(agent, "conversation_store", None)
     if not task_id or not thread_id or store is None:
         return False
-    completed_work_kind = ""
-    audit_activation_ready = True
     try:
         with store.tasks.transition_guard(task_id):
             # `/goal` 的每一轮也会正常结束当前模型 turn，但“本轮有最终回复”不等于
@@ -1103,38 +1082,10 @@ def complete_current_conversation_task(
                 )
             ):
                 return False
-            completed_work_kind = (
-                str(getattr(link, "work_kind", "") or "").strip().lower()
-            )
-            if completed_work_kind == "audit":
-                try:
-                    expires_at = float(getattr(link, "expires_at", 0.0) or 0.0)
-                except (TypeError, ValueError):
-                    expires_at = 0.0
-                from ..ingestion.audit_state import (
-                    audit_task_activation_facts,
-                    task_has_incomplete_watch,
-                )
-                from ..ingestion.source_worker import audit_task_has_unreported_findings
-
-                if (
-                    expires_at > time.time()
-                    or task_has_incomplete_watch(agent, task_id)
-                    or audit_task_has_unreported_findings(agent, task_id)
-                    or _audit_owner_report_pending(store, task_id)
-                ):
-                    return False
-                audit_activation_ready = (
-                    audit_task_activation_facts(agent, link).get("ready") is True
-                )
             updated = store.tasks.update_status(
                 {
                     "task_id": task_id,
-                    "status": (
-                        "completed"
-                        if completed_work_kind != "audit" or audit_activation_ready
-                        else "failed"
-                    ),
+                    "status": "completed",
                     "expected_status": "active",
                 }
             )
@@ -1142,18 +1093,6 @@ def complete_current_conversation_task(
         return False
     if updated is None:
         return False
-    if completed_work_kind == "audit":
-        from .named_work import close_named_audit_watches
-
-        close_named_audit_watches(
-            agent,
-            task_id,
-            reason=(
-                "audit_window_settled"
-                if audit_activation_ready
-                else "audit_window_incomplete"
-            ),
-        )
     attrs["conversation_task_completed"] = True
     return True
 
@@ -1204,66 +1143,6 @@ def _active_background_wake_signal_ids(attrs: dict[str, object]) -> tuple[str, .
     if legacy and legacy not in selected:
         selected.insert(0, legacy)
     return tuple(dict.fromkeys(selected))
-
-
-def _audit_owner_report_pending(store: object, task_id: str) -> bool:
-    """Fail closed while an exact Audit owner event still awaits delivery."""
-
-    selected = str(task_id or "").strip()
-    if not selected:
-        return True
-    try:
-        wake_signals = store.wakes.pending(limit=0)
-        observations = store.observations.unhandled_requiring_main(limit=0)
-    except Exception:
-        return True
-    if any(
-        str(getattr(signal, "root_task_id", "") or "").strip() == selected
-        and str(getattr(signal, "reason", "") or "").strip().lower()
-        in {"audit_finding", "audit_capacity_alert"}
-        for signal in wake_signals
-    ):
-        return True
-    return any(
-        str(getattr(event, "root_task_id", "") or "").strip() == selected
-        and str(getattr(event, "event_type", "") or "").strip().lower()
-        in {"audit_finding", "audit_capacity_alert"}
-        for event in observations
-    )
-
-
-def complete_named_audit_task_if_settled(agent: object, task_id: str) -> bool:
-    """Reuse the canonical task terminal gate after host-owned Audit events."""
-
-    selected = str(task_id or "").strip()
-    store = getattr(agent, "conversation_store", None)
-    loader = getattr(getattr(store, 'tasks', None), 'load', None)
-    if not selected or not callable(loader):
-        return False
-    try:
-        link = loader(selected)
-    except Exception:
-        return False
-    if (
-        link is None
-        or str(getattr(link, "status", "") or "").strip().lower() != "active"
-        or str(getattr(link, "work_kind", "") or "").strip().lower() != "audit"
-    ):
-        return False
-    thread_id = str(getattr(link, "thread_id", "") or "").strip()
-    if not thread_id:
-        return False
-    return complete_current_conversation_task(
-        agent,
-        {
-            "conversation_thread_id": thread_id,
-            "conversation_task_id": selected,
-            "conversation_work_kind": "audit",
-            CONVERSATION_TASK_TURN_ACTIVE_ATTR: True,
-        },
-        source="background_main_agent",
-        current_task_id=selected,
-    )
 
 
 # LLM: Open-child authority comes from canonical subagent statuses and exact request lineage.
@@ -1332,7 +1211,6 @@ def _workspace_task_root(value: object) -> str:
 
 __all__ = [
     "complete_current_conversation_task",
-    "complete_named_audit_task_if_settled",
     "conversation_task_execution_state",
     "conversation_thread_execution_state",
     "promote_current_conversation_task",

@@ -28,7 +28,6 @@ from ..conversation.authority import (
     CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR,
     CONVERSATION_SESSION_TASK_ID_ATTR,
     CONVERSATION_TASK_TURN_ACTIVE_ATTR,
-    CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
     conversation_execution_cwd,
 )
 from ..user_space.home_indexes import publish_workspace_refs
@@ -477,12 +476,6 @@ def _sync_conversation_task_workspace(agent, run_params, task_id: str, task_root
         return
     attrs = getattr(run_params, "task_attributes", None)
     attrs = attrs if isinstance(attrs, dict) else {}
-    # Ingress has already bound transient named-work identity, path and lifecycle.
-    # Rebinding it from a generic run archive would reinterpret this turn's user
-    # prompt as durable configuration.  An Audit prepare draft remains pending
-    # until publish_audit_update commits it.
-    if attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is True:
-        return
     # 同一 thread 只有一份历史；只有结构化任务晋升已经给出 task_id 时才建立
     # thread↔task/workspace 运行关系。
     if str(attrs.get("conversation_task_id") or "").strip() != str(task_id):
@@ -806,7 +799,7 @@ def _main_task_delivery_output_dir(agent, params) -> Path | None:
     if getattr(params, "context_scope", "default") == "control_plane":
         return None
     task_id, thread_id = str(attrs.get("conversation_task_id") or ""), str(attrs.get("conversation_thread_id") or "")
-    if not task_id or not thread_id or attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is True:
+    if not task_id or not thread_id:
         return None
     link, error = store.tasks.link_report(thread_id, task_id)
     thread = store.threads.load(thread_id)

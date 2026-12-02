@@ -99,15 +99,13 @@ class FailureType(str, Enum):
     MISSING_EVIDENCE = "missing_evidence"
     # 宿主（Gateway）停机已关闭模型调用准入，这次 run 的新模型调用登记时被拒、请求没有发出（MODEL_CALL_ADMISSION_CLOSED）。
     # 不是任务失败也不是代码错误；不进自动重跑名单（本进程正在停机，重跑也只会再被拒），重启后也不会自动重跑，
-    # 父级按 recovery_decision 用同一 run 续派。例外：仍有持久工作的 Audit 来源被结果归并保持 PENDING 并留着这个原因，
-    # 停机进程里由自动派发入口按准入关门事实挡住，重启后照常接续。
+    # 父级按 recovery_decision 用同一 run 续派。
     MODEL_CALL_ADMISSION_CLOSED = "model_call_admission_closed"
     MODEL_ERROR = "model_error"
     NO_PROGRESS_FUSE = "no_progress_fuse"
     PERMISSION_BLOCKED = "permission_blocked"
     # 宿主（Gateway）优雅停机时这个 run 的执行器还在本进程里跑，随进程退出、没有返回结果；重启收尾凭执行器上的停机记号认出它。
     # 普通失败名单不包含它；仅宿主证实exact attempt停机收口且无未知效果、recovery_safe_resume为真时可同run接续。
-    # 准入关门仍不重跑；仍有持久工作的Audit来源沿原生命周期接续（见HOST_SHUTDOWN_FAILURE_TYPES）。
     HOST_SHUTDOWN_INTERRUPTED = "host_shutdown_interrupted"
     # Account/plan quota cannot be repaired by replaying the same provider
     # request.  Keep it distinct from transient overload so durable workers
@@ -146,12 +144,6 @@ RETRYABLE_RUNNER_FAILURE_TYPES = frozenset({
     # Backward compatibility for persisted BLOCKED results written before
     # incomplete work became a PENDING continuation state.
     FailureType.INCOMPLETE_DELIVERABLES.value,
-})
-# 宿主停机造成的失败类型：被准入拒绝的 run 和随进程退出的执行器。仍有持久工作的 Audit 来源被结果归并改回 PENDING 时
-# 留着这个原因不清空（runner_result_state._apply_status_fields），界面都显示“宿主停机中断”。
-HOST_SHUTDOWN_FAILURE_TYPES = frozenset({
-    FailureType.MODEL_CALL_ADMISSION_CLOSED.value,
-    FailureType.HOST_SHUTDOWN_INTERRUPTED.value,
 })
 PROVIDER_SUPPLY_FAILURE_TYPES = frozenset({
     FailureType.TRANSIENT_ERROR.value,
