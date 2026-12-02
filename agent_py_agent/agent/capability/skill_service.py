@@ -760,15 +760,14 @@ def _build_manifest(roots: tuple[SkillRoot, ...]) -> tuple[list[SkillManifestIte
 #   隐藏目录、路径数与条数，链接一律记 SKILL_PATH_ESCAPE；根本身无法枚举抛 _RootScanIncomplete(带 SKILL_READ_FAILED)，
 #   由服务按可重试结果处理，不静默为空、也不按健康签名缓存。根以下目录/条目枚举失败(遍历记 SKILL_READ_FAILED)时
 #   照常读完其余条目，再以 partial 抛出同一异常：结果可用但不缓存。单个 SKILL.md 正文/解析错误仍逐条隔离、可缓存。
+#   公开根不经 Path.is_dir() 预判（它把 EIO/EACCES 等吞成 False，会把暂时不可读的根当缺失并按健康签名缓存空清单），
+#   缺失/非目录由 _scan_tree 的 lstat 判定；私有根保留原 is_dir 预判。
 #   私有根仍按原 rglob 规则（owner不提前递归learned；原可见性、数量、路径拒绝保留）。
 #   keyed 给出时(服务内发现)私有目录按目录身份复用 previous 中未变的已备条目，并把本次的身份/条目登记进 keyed。
 # 函数用途: 单根发现确定性manifest，公开结果可进程共享，私有根仍独立读取。
 def _discover_root(
     root: SkillRoot, *, previous: dict | None = None, keyed: dict | None = None, tree_cache: dict | None = None,
 ) -> tuple[list[SkillManifestItem], list[SkillLoadError]]:
-    if not root.path.is_dir():
-        return [], []
-    resolved_root = root.path.resolve(strict=False)
     errors: list[SkillLoadError] = []
     unreadable: SkillLoadError | None = None
     if root.source in _PUBLIC_SKILL_SOURCES:
@@ -785,12 +784,15 @@ def _discover_root(
         unreadable = next((error for error in errors if error.code == "SKILL_READ_FAILED"), None)
         files = sorted(directory / "SKILL.md" for directory in directories)
     else:
+        if not root.path.is_dir():
+            return [], []
         files = [path for path in sorted(root.path.rglob("SKILL.md")) if _visible_skill_path(root.path, path)
                  and not (root.source == "owner" and root.path.name == "skills"
                           and path.relative_to(root.path).parts[0] == "learned")]
         if len(files) > _MAX_SKILLS_PER_ROOT_COUNT:
             errors.append(_error(root, root.path, "SKILL_ROOT_LIMIT", f"skill count exceeds {_MAX_SKILLS_PER_ROOT_COUNT}"))
             files = files[:_MAX_SKILLS_PER_ROOT_COUNT]
+    resolved_root = root.path.resolve(strict=False)
     items: list[SkillManifestItem] = []
     for path in files:
         item, error = _manifest_item(root, resolved_root, path, previous=previous, keyed=keyed, tree_cache=tree_cache)

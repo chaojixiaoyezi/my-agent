@@ -832,3 +832,46 @@ def test_b1_c3f_transient_subdirectory_scan_error_is_retried_not_cached(home, mo
         first = service.snapshot_for()
     assert failures and view(first) == (names - {"beta"}, ["SKILL_READ_FAILED"])
     assert [view(service.snapshot_for()) for _ in range(3)] == [(names, [])] * 3
+
+
+# LLM: Astra 1 20:10：公开根在发现开始时一次 stat/lstat EIO（签名已按健康状态读完），不能被吞错的 is_dir 预判当作
+#   "根缺失"返回 0 项 0 错并按健康签名缓存；须报 SKILL_READ_FAILED、不缓存，可信窗内下一次调用即恢复。
+# 函数用途: 锁定公开根发现不经吞错预判，一次性根 stat 失败可重试并自动恢复。
+def test_b1_public_root_stat_error_is_retried_not_cached_as_missing(home, monkeypatch, frozen_trust_window):
+    shared = home.shared_skills_dir
+    names = {"alpha", "beta", "gamma", "delta"}
+    for name in sorted(names):
+        _write_skill(shared, name, "d")
+    service = _owner_service(home, "ou_root_stat")
+    target = os.fspath(shared)
+    armed: list[bool] = []
+    fired: list[str] = []
+    real_discover, real_stat, real_lstat = skill_service._discover_root, os.stat, os.lstat
+
+    # 函数用途: 共享根发现开始时只武装一次故障（此时签名已读完）。
+    def arm_then_discover(root, **kwargs):
+        if os.fspath(root.path) == target and not armed:
+            armed.append(True)
+        return real_discover(root, **kwargs)
+
+    # 函数用途: 生成只对共享根路径失败一次（EIO）的 stat/lstat 替身。
+    def flaky(real):
+        def call(path, *args, **kwargs):
+            if armed and not fired and not isinstance(path, int) and os.fspath(path) == target:
+                fired.append(target)
+                raise OSError(errno.EIO, "fixture transient stat error", target)
+            return real(path, *args, **kwargs)
+        return call
+
+    # 函数用途: 返回快照里共享来源的技能名与共享来源错误码。
+    def view(snapshot):
+        return ({entry.name for entry in snapshot.enabled_entries() if entry.source == "shared"},
+                [error.code for error in snapshot.errors if error.source == "shared"])
+
+    with monkeypatch.context() as patch:
+        patch.setattr(skill_service, "_discover_root", arm_then_discover)
+        patch.setattr(os, "stat", flaky(real_stat))
+        patch.setattr(os, "lstat", flaky(real_lstat))
+        first = service.snapshot_for()
+    assert fired and view(first) == (set(), ["SKILL_READ_FAILED"])
+    assert [view(service.snapshot_for()) for _ in range(3)] == [(names, [])] * 3
