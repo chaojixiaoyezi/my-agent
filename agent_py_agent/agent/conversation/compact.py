@@ -606,7 +606,8 @@ def _prepare_compact_request(
             recent_operation_evidence=_recent_operation_evidence(pending),
         )
     )
-    if projected < _compact_request_input_ceiling(agent, policy) and not options.force:
+    # 闲置维护已按闲置水位（触发线 × 闲置百分比）准入，低于输入上限也压缩；仍走与阈值压缩同一保留尾部的分区。
+    if projected < _compact_request_input_ceiling(agent, policy) and not (options.force or options.idle_compact):
         return ConversationCompactResult(
             thread=current,
             messages=pending,
@@ -615,7 +616,7 @@ def _prepare_compact_request(
             compacted=False,
             recent_operation_evidence=_recent_operation_evidence(pending),
         )
-    if not pending and (options.force or compact_context is not None):
+    if not pending and (options.force or options.idle_compact or compact_context is not None):
         # The active Gateway turn is deliberately excluded from durable history
         # until its assistant reply commits.  A second pressure boundary in that
         # same turn can therefore have no additional completed transcript prefix
@@ -1040,7 +1041,7 @@ def _compact_pending(request: _CompactRunRequest) -> ConversationCompactResult:
 
 def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
     # LLM: 供应商施压后的重试必须一次替换全部已完成前缀；反复保护再压同一尾部只会产生检查点抖动，不能帮活动回合装下请求。
-    # 普通阈值压缩仍保护有界的完整回合。
+    # 普通阈值压缩与闲置压缩（不再带 force）同一策略，保护有界的近期完整回合。
     # 逻辑说明: 平时到 90% 时保留近期完整问答；供应商已报压力时一次压完旧段，避免同一尾部连压多代。
     # 随图摘要只对"窗口上限/供应商施压"的恢复关闭；options.force 本身（一次压完前缀）不构成禁用理由。
     media_decision = resolve_compact_media_policy(request.agent, forced=request.pressure_forced, thread=request.thread)

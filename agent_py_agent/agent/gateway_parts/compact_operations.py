@@ -661,9 +661,11 @@ def _compact_idle_candidate(agent, store, thread, *, now=None):
                 or bool(errors) or current_tail != marker
                 or bool(idle_compact_busy_state(agent, store, row)))
 
+    # 闲置压缩与普通阈值压缩同一保留近期完整回合的分区策略（#208 决策 2）：不传 force，idle_compact 本身准许低于
+    #   输入上限时压缩；活动代、消息指纹与短提交门照旧。
     try:
         compacted = prepare_conversation_context(agent, store, latest, options=ConversationCompactOptions(
-            force=True, idle_compact=True, expected_user_activity_generation=generation, expected_message_tail=marker,
+            idle_compact=True, expected_user_activity_generation=generation, expected_message_tail=marker,
             interrupt_check=interrupted, commit_guard=interrupted, trigger_source="idle"))
     except (IdleCompactActivityChanged, InterruptedError, ToolCancelled):
         return {**result, "reason": "activity_changed", "cas_aborted": True, "aborted_by_concurrent_activity": True}
