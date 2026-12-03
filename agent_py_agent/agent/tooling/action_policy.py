@@ -451,7 +451,7 @@ def _path_url_command_decision(
         *_string_values(getattr(agent_config, "allowed_private_hosts", None)),
         *_string_values(boundary.get("allowed_private_hosts")),
     )
-    payload = {"tool": request.call.tool_name, **request.call.arguments}
+    payload = {**request.call.arguments, "tool": request.call.tool_name}
     roots = list(request.workspace_roots) or [request.workspace_root]
     if "delegable_scope" in boundary:
         roots = list(dict.fromkeys([*roots, *frozen_tool_external_roots(boundary, request.owner_scope_root,

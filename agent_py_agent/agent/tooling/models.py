@@ -15,6 +15,7 @@ from typing import Any
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, slot_setter
 from ..common.log_redaction import redact_sensitive_text
+from ..contracts.file_write_policy import FileWritePolicy as FileWritePolicy
 from ..contracts.tool_execution_result import host_error_facts, source_effect_facts
 from ..contracts.tool_runtime_snapshot import (
     TOOL_DISCOVERY_ENTRY_NAMES as TOOL_DISCOVERY_ENTRY_NAMES,
@@ -651,24 +652,6 @@ class ToolParameterCondition:
         )
 
 
-# LLM: 每次执行沿同一冻结策略；条件晋升只追加到原布尔语义，不能改变授权、效果分类或工作区写权限。
-# 类用途: 声明文件写入目标及可计量的内联正文。
-@fast_frozen
-@dataclass(frozen=True, slots=True)
-class FileWritePolicy:
-    path_parameter: str = ""
-    patch_parameter: str = ""
-    streamed_content_parameter: str = ""
-
-    def __post_init__(self) -> None:
-        if bool(self.path_parameter) == bool(self.patch_parameter):
-            raise ValueError("file write policy requires exactly one path or patch parameter")
-        if self.streamed_content_parameter and not self.path_parameter:
-            raise ValueError("streamed file content requires a direct path parameter")
-        if self.streamed_content_parameter and self.streamed_content_parameter == self.path_parameter:
-            raise ValueError("streamed file content and path require distinct parameters")
-
-
 @fast_frozen
 @dataclass(frozen=True, slots=True)
 class CommandInputPolicy:
@@ -678,6 +661,7 @@ class CommandInputPolicy:
     cwd_parameter: str
 
 
+# LLM: 每次执行沿同一冻结策略；条件晋升只追加到原布尔语义，不能改变授权、效果分类或工作区写权限。
 # 类用途: 汇集工具的执行边界与可按结构化参数触发的持久任务绑定。
 @fast_frozen
 @dataclass(frozen=True, slots=True)

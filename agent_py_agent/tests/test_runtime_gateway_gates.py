@@ -30,6 +30,53 @@ def test_path_url_command_gate_blocks_escape_private_url_and_shell_operators(tmp
     assert passed.allowed is True
 
 
+@pytest.mark.parametrize("tool_name", ("write_file", "edit_file", "apply_patch"))
+def test_path_preflight_defers_builtin_write_targets_to_the_write_boundary(tmp_path: Path, tool_name: str):
+    workspace = _workspace_with_symlink_escape(tmp_path)
+
+    decision = _path_gate({"tool": tool_name, "path": "link"}, workspace)
+
+    assert decision.allowed is True
+
+
+def test_extension_write_policy_uses_canonical_tool_identity_for_path_preflight(tmp_path: Path, monkeypatch):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.contracts.file_write_policy import FileWritePolicy
+    from agent_py_agent.agent.tooling import action_policy
+    from agent_py_agent.tests._tool_runtime_harness import (
+        canonical_test_call,
+        make_test_model_spec,
+        make_test_runtime_policy,
+        runtime_snapshot_for_model_specs,
+    )
+
+    workspace = _workspace_with_symlink_escape(tmp_path)
+    spec = make_test_model_spec("extension_writer", input_schema={
+        "type": "object",
+        "properties": {"path": {"type": "string"}, "tool": {"type": "string"}},
+        "required": ["path", "tool"],
+        "additionalProperties": False,
+    })
+    policy = replace(make_test_runtime_policy("mutating"), file_write=FileWritePolicy(path_parameter="path"))
+    snapshot = runtime_snapshot_for_model_specs((spec,), policies={spec.name: policy})
+    call = canonical_test_call(snapshot, spec.name, {"path": "link", "tool": "request_label"})
+
+    def observe_gate(facts: PathUrlCommandFacts):
+        assert facts.payload["tool"] == call.tool_name
+        return evaluate_path_url_command_gate(facts)
+
+    monkeypatch.setattr(action_policy, "evaluate_path_url_command_gate", observe_gate)
+    decision = action_policy.ActionPolicy().decide(action_policy.ActionPolicyRequest(
+        call=call,
+        runtime_snapshot=snapshot,
+        workspace_root=workspace,
+        workspace_roots=(workspace,),
+    ))
+    assert decision.status == "deny"
+    assert decision.reason_codes == ("PATH_SYMLINK_ESCAPE_BLOCKED",)
+
+
 def test_path_url_command_gate_allows_only_declared_owner_scoped_file_url(tmp_path: Path):
     owner = tmp_path / "owners" / "user-a"
     owner.mkdir(parents=True)

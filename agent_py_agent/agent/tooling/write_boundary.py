@@ -14,11 +14,19 @@ prompt 里说'只能写这个目录'只是提醒，真正防止越界写文件�
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
-from types import MappingProxyType
 from typing import Any
 
+from ..contracts import file_write_policy
+from ..contracts.file_write_policy import FileWritePolicy
 from ..path_access_policy import HOST_FILE_DENIAL_CODES, PathAccessPolicy, data_root_from_boundary
-from .models import FileWritePolicy
+
+# 原导入入口复用同一份内置文件写声明。
+APPLY_PATCH_NAME = file_write_policy.APPLY_PATCH_NAME
+BUILTIN_FILE_WRITE_POLICIES = file_write_policy.BUILTIN_FILE_WRITE_POLICIES
+EDIT_FILE_NAME = file_write_policy.EDIT_FILE_NAME
+WRITE_FILE_NAME = file_write_policy.WRITE_FILE_NAME
+WRITE_TOOL_NAMES = file_write_policy.WRITE_TOOL_NAMES
+WRITE_TOOL_ORDER = file_write_policy.WRITE_TOOL_ORDER
 
 
 # LLM: 原边界的纯值投影；普通禁止根可被更具体授权覆盖，绝对保护不可覆盖，不能混成同一个 deny 列表。
@@ -28,17 +36,6 @@ class SandboxWriteProtection:
     absolute_paths: tuple[Path, ...] = ()
     denied_roots: tuple[Path, ...] = ()
 
-# 内置工具注册复用这些声明。未装配运行表的角色模板与路径探针沿用原展示顺序。
-WRITE_FILE_NAME = "write_file"
-EDIT_FILE_NAME = "edit_file"
-APPLY_PATCH_NAME = "apply_patch"
-BUILTIN_FILE_WRITE_POLICIES = MappingProxyType({
-    WRITE_FILE_NAME: FileWritePolicy(path_parameter="path", streamed_content_parameter="content"),
-    EDIT_FILE_NAME: FileWritePolicy(path_parameter="path"),
-    APPLY_PATCH_NAME: FileWritePolicy(patch_parameter="patch"),
-})
-WRITE_TOOL_ORDER = tuple(BUILTIN_FILE_WRITE_POLICIES)
-WRITE_TOOL_NAMES = frozenset(WRITE_TOOL_ORDER)
 # 写边界路径最多 4096 字符：超长路径拒绝，防异常输入。
 _MAX_BOUNDARY_PATH_CHARS = 4096
 _INTERNAL_OUTPUT_JSON_NAME = "output.json"

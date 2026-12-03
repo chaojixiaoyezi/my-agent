@@ -10,7 +10,7 @@ from urllib.parse import unquote, urlparse
 
 from ...common.value_parsing import text_value as _text
 from ...path_access_policy import PathAccessPolicy
-from ...tooling.write_boundary import WRITE_TOOL_NAMES
+from ..file_write_policy import WRITE_TOOL_NAMES
 from .command_policy import evaluate_command_policy
 from .models import GateDecision, GateFinding
 from .network_safety import (
