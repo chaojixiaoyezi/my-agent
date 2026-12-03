@@ -1583,8 +1583,9 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
             assert "bounded-cache-run-" not in rev_key
             assert isinstance(key_order, tuple)
 
-        original_space = on_agent.tools.tools["business_space"].model_spec
-        expected_identity = (original_space.name, original_space.schema_hash, ("spaces.get", "spaces.list"))
+        space_actions = ("spaces.get", "spaces.list")
+        original_space = on_agent.tools.tools["business_space"].model_spec_for_actions(frozenset(space_actions))
+        expected_identity = (original_space.name, original_space.schema_hash, space_actions)
         [space_order] = [key[3] for key in cache_keys if key[:3] == expected_identity]
         assert tuple(name for name, _ in space_order) == tuple(
             name for name in original_space.input_schema if name != EXCLUSIVE_ARGUMENT_GROUPS_KEY
