@@ -15,7 +15,7 @@ from threading import Lock
 from ..common.nofollow_fs import is_real_directory_within
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..user_space.directory_paging import directory_page
-from .maintenance import local_store_candidate_exists
+from .candidate_paths import local_store_database_candidate_exists
 
 # 与原owner维护轮询同一节流；不建立线程、队列或另一个重建checkpoint。
 FTS_UPGRADE_INTERVAL_SECONDS = 60
@@ -168,7 +168,7 @@ def _take_active_store(home, pending):
 
 def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     """只做固定数量路径事实检查，不打开数据库或枚举workspace。"""
-    if not any(local_store_candidate_exists(home, home / name, include_event_files=False) for name in _FIXED):
+    if not any(local_store_database_candidate_exists(home, home / name) for name in _FIXED):
         if not is_real_directory_within(home, home.joinpath(*_WORKSPACES)):
             return None
     saved = previous.get('local_store_fts_upgrade', {})
@@ -194,7 +194,7 @@ def _candidate(home, cursor, *, selected_only=False):
                 and not any(char in parts[3] for char in ('/', '\\', '\x00'))):
             raise ValueError('invalid FTS maintenance selection')
         path = home / selected
-        if local_store_candidate_exists(home, path, include_event_files=False):
+        if local_store_database_candidate_exists(home, path):
             return path
         cursor.pop('selected', None)
     if selected_only:
@@ -205,7 +205,7 @@ def _candidate(home, cursor, *, selected_only=False):
     for index in range(position, len(_FIXED)):
         cursor['fixed'] = index + 1
         path = home / _FIXED[index]
-        if local_store_candidate_exists(home, path, include_event_files=False):
+        if local_store_database_candidate_exists(home, path):
             cursor['selected'] = _FIXED[index]
             return path
     names, state, complete = directory_page(home, _WORKSPACES, cursor.get('directory', {}), 1,
@@ -217,7 +217,7 @@ def _candidate(home, cursor, *, selected_only=False):
         cursor['_discovery_complete'] = True
     for name in names:
         path = home.joinpath(*_WORKSPACES, name, 'local_store', 'local.db')
-        if local_store_candidate_exists(home, path, include_event_files=False):
+        if local_store_database_candidate_exists(home, path):
             cursor['selected'] = path.relative_to(home).as_posix()
             return path
     return None

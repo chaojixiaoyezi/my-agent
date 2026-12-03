@@ -29,9 +29,10 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 
 from ..common.json_io import _sync_parent_directory, locked_json_path
-from ..common.nofollow_fs import ensure_private_dir, is_real_directory_within, unlink_file_beneath
+from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
+from .candidate_paths import local_store_candidate_path_allowed
 from .event_segment_proofs import (
     EVENT_SEGMENT_VERIFY_KEY,
     EventSegmentCorrupt,
@@ -64,8 +65,7 @@ if TYPE_CHECKING:
 def local_store_candidate_exists(
     home: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False,
 ) -> bool:
-    if (not is_real_directory_within(home, path.parent) or path.is_symlink()
-            or (path.parent / "files").is_symlink()):
+    if not local_store_candidate_path_allowed(home, path):
         return False
     if include_event_files:
         event_path = path.parent / "events.jsonl"
