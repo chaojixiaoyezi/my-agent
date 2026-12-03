@@ -1,5 +1,6 @@
 """原处理代次恢复与终态投影预算的行为回归。"""
 
+import os
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -20,7 +21,12 @@ from agent_py_agent.agent.gateway_parts.request_continuation import (
     read_model_wait_closeout,
 )
 from agent_py_agent.agent.gateway_parts.request_ready_schema import ready_index_database
-from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
+from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import (
+    _old_birth,
+    _turn_lock,
+    _write_stop_fact,
+)
 
 
 @pytest.fixture
@@ -54,6 +60,29 @@ def _earlier_wait(paths, identity, epoch_delta=1, *, earlier_identity=None):
     return claim, payload
 
 
+def _legacy_wait(paths, identity, current_epoch, original_epoch):
+    claim = _claim(paths)
+    payload = io.read_json_snapshot(claim.path).payload
+    # 按旧写入器的七个字段构造，保留真实归档样本中的代次形状。
+    payload["model_wait_closeout"] = {
+        "schema_version": "gateway_model_wait_closeout.v1",
+        "request_id": claim.request_id,
+        "execution_attempt_id": claim.execution_attempt_id,
+        "lease_epoch": original_epoch,
+        "lease_owner": claim.lease_owner,
+        "model_call_id": "original-model-call",
+        "phase": "prepared",
+    }
+    attempt = f"gateway-attempt-{uuid4().hex}"
+    payload.update(
+        execution_attempt_id=attempt, lease_owner=attempt, lease_epoch=current_epoch,
+        lease_process={"worker": "C", "generation": "", "mode": "bridge"},
+        lease_process_identity=identity, lease_heartbeat_at=1,
+    )
+    io.write_json_file_atomic(claim.path, payload)
+    return claim, payload
+
+
 def _recover_page(paths, scan, *, startup=True, limit=128):
     params = recovery._RecoveryContext(time.time(), 2, 5, startup, None, None, planned_restart=startup)
     return recovery.recover_gateway_processing_slice(paths, scan, params, limit=limit, slice_ms=1000)
@@ -64,9 +93,14 @@ def _active_names(paths):
         return {row[0] for row in database.execute("SELECT name FROM active_members")}
 
 
-def test_seven_dead_original_waits_finish_in_bounded_pages(paths):
+@pytest.mark.parametrize("legacy", (False, True), ids=("modern", "historic"))
+def test_seven_dead_original_waits_finish_in_bounded_pages(paths, legacy):
     _, dead = _old_birth(True)
-    waits = [_earlier_wait(paths, dead, delta) for delta in (6, 5, 4, 4, 2, 5, 5)]
+    epochs = ((44, 40), (14, 10), (6, 1), (6, 1), (6, 1), (8, 2), (4, 2))
+    waits = [
+        _legacy_wait(paths, dead, current, original) if legacy else _earlier_wait(paths, dead, current - original)
+        for current, original in epochs
+    ]
     assert _active_names(paths) == {claim.path.name for claim, _ in waits}
     scan = recovery.ProcessingRecoveryScan()
     recovered = 0
@@ -91,8 +125,52 @@ def test_seven_dead_original_waits_finish_in_bounded_pages(paths):
             source["execution_attempt_id"], source["lease_epoch"],
         )
         assert canonical["turn_phase"] == "closed"
-        assert canonical["terminal_response"]["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
-        assert canonical["terminal_response"]["side_effect_state"] == "unknown"
+        assert canonical["status"] == "failed"
+        response = canonical["terminal_response"]
+        assert response["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
+        assert response["side_effect_state"] == "unknown"
+        if legacy:
+            assert response["interruption_reason"] == "earlier_model_wait_process_unconfirmed"
+            assert "无法确认较早模型调用的结果" in response["user_error"]
+        else:
+            assert response["interruption_reason"] == "previous_gateway_exit"
+
+
+def test_startup_retries_share_single_entry_pages_and_survive_the_phase_handoff(paths):
+    _, dead = _old_birth(True)
+    claims = {claim.path.name: claim for claim in (_claim(paths), _claim(paths))}
+    for claim in claims.values():
+        io.update_json_file_atomic(claim.path, lambda row: dict(row, lease_process_identity=dead))
+    # 使用与恢复流相同的真实目录顺序，避免假定文件系统按名称或写入顺序枚举。
+    scan = recovery.ProcessingRecoveryScan()
+    blocked, ready = [claims[path.name] for path in paths.processing.iterdir() if path.name in claims]
+    try:
+        with ThreadPoolExecutor(1) as pool, io.gateway_turn_transition(paths, blocked.request_id):
+            for _ in range(8):
+                first = pool.submit(_recover_page, paths, scan, limit=1).result(timeout=5)
+                if first.summary["checked"]:
+                    break
+            assert first.summary["requeued"] == 0 and first.summary["checked"] == 1 and scan.more
+            results = [
+                pool.submit(_recover_page, paths, scan, limit=1, startup=False).result(timeout=5)
+                for _ in range(10)
+            ]
+            assert all(result.summary["checked"] <= 1 and not result.load_errors for result in results)
+            assert sum(result.summary["requeued"] for result in results) == 1
+            assert blocked.path.exists() and not ready.path.exists() and scan.more
+        resumed = 0
+        for _ in range(8):
+            result = _recover_page(paths, scan, startup=False, limit=1)
+            resumed += result.summary["requeued"]
+            if not scan.more:
+                break
+        assert resumed == 1 and not scan.more
+    finally:
+        scan.close()
+    for claim in claims.values():
+        queued = io.read_json_snapshot(paths.inbox / claim.path.name).payload
+        assert queued["active_turn_recovery"]["cause"] == recovery.GATEWAY_SAFE_RESTART_CAUSE
+        assert queued["active_turn_recovery"]["unplanned_resume_count"] == 0
 
 
 def test_busy_turn_preserves_startup_recovery_context_for_next_page(paths):
@@ -116,7 +194,7 @@ def test_busy_turn_preserves_startup_recovery_context_for_next_page(paths):
 
 @pytest.mark.parametrize("fault", ["missing_attempt", "foreign_request", "foreign_owner", "future_epoch",
                                   "old_stop", "bad_marker", "live_process", "foreign_process", "unknown_birth",
-                                  "missing_earlier_birth", "live_earlier_process"])
+                                  "missing_earlier_birth", "missing_earlier_fingerprint", "live_earlier_process"])
 def test_earlier_wait_proof_preserves_unconfirmed_original(paths, fault):
     _, dead = _old_birth(True)
     earlier_identity = build_process_identity() if fault == "live_earlier_process" else None
@@ -142,6 +220,8 @@ def test_earlier_wait_proof_preserves_unconfirmed_original(paths, fault):
         original["lease_process_identity"] = dict(dead, start_time=None)
     elif fault == "missing_earlier_birth":
         marker.pop("lease_process_identity")
+    elif fault == "missing_earlier_fingerprint":
+        marker.pop("request_fingerprint")
     io.write_json_file_atomic(claim.path, original)
     before = claim.path.read_bytes()
     result = recovery.recover_gateway_processing_requests_report(paths, startup=True)
@@ -153,10 +233,60 @@ def test_earlier_wait_proof_preserves_unconfirmed_original(paths, fault):
         assert error["effect_outcome"] == "unknown"
 
 
-@pytest.mark.parametrize("winner", ["cancel", "reclaim", "model_wait", "terminal"])
-def test_dead_wait_recovery_cas_rechecks_actual_request_under_turn_lock(paths, monkeypatch, winner):
+@pytest.mark.parametrize("fault", ("extra_field", "malformed_attempt", "missing_fingerprint", "different_request",
+                                    "partial_fields", "explicit_missing", "live", "cancel", "stop_fence"))
+def test_legacy_wait_preserves_requests_without_exact_recovery_proof(paths, fault):
     _, dead = _old_birth(True)
-    claim, original = _earlier_wait(paths, dead)
+    claim, original = _legacy_wait(paths, dead, 44, 40)
+    marker = original["model_wait_closeout"]
+    if fault == "extra_field":
+        marker["reason"] = None
+    elif fault == "malformed_attempt":
+        original.update(execution_attempt_id="unproven", lease_owner="unproven")
+    elif fault == "missing_fingerprint":
+        original.pop("request_fingerprint")
+    elif fault == "different_request":
+        marker["request_id"] = "other-request"
+    elif fault == "partial_fields":
+        marker["request_fingerprint"] = original["request_fingerprint"]
+    elif fault == "explicit_missing":
+        marker.update(lease_process_identity=None, request_fingerprint=None)
+    elif fault == "live":
+        original["lease_process_identity"] = build_process_identity()
+    elif fault == "cancel":
+        original.update(cancel_requested=True, turn_phase="closing")
+    elif fault == "stop_fence":
+        original["tool_stop_fence"] = "original-stop"
+    io.write_json_file_atomic(claim.path, original)
+    before = claim.path.read_bytes()
+    result = recovery.recover_gateway_processing_requests_report(paths, startup=True)
+    assert result.summary["failed"] == result.summary["requeued"] == 0
+    assert claim.path.read_bytes() == before and not (paths.terminal / claim.path.name).exists()
+    if fault != "live":
+        [error] = result.load_errors
+        assert error["error_code"] == "GATEWAY_MODEL_WAIT_RECOVERY_UNCONFIRMED"
+
+
+def test_current_model_wait_writer_distinguishes_missing_evidence_from_historic_format(paths):
+    claim = _claim(paths)
+    io.update_json_file_atomic(claim.path, lambda row: {k: v for k, v in row.items() if k != "lease_process_identity"})
+    assert _record_model_wait(claim, "original-model-call", "prepared") == "recorded"
+    payload = io.read_json_snapshot(claim.path).payload
+    marker = payload["model_wait_closeout"]
+    assert marker["lease_process_identity"] is None and marker["request_fingerprint"] == payload["request_fingerprint"]
+    _, dead = _old_birth(True)
+    io.write_json_file_atomic(claim.path, dict(payload, lease_process_identity=dead))
+    result = recovery.recover_gateway_processing_requests_report(paths, startup=True)
+    assert result.summary["failed"] == result.summary["requeued"] == 0
+    assert result.load_errors[0]["reason"] == "model_wait_process_birth_identity_missing"
+    assert claim.path.exists() and not (paths.terminal / claim.path.name).exists()
+
+
+@pytest.mark.parametrize("legacy", (False, True), ids=("modern", "historic"))
+@pytest.mark.parametrize("winner", ["cancel", "reclaim", "model_wait", "terminal"])
+def test_dead_wait_recovery_cas_rechecks_actual_request_under_turn_lock(paths, monkeypatch, winner, legacy):
+    _, dead = _old_birth(True)
+    claim, original = _legacy_wait(paths, dead, 44, 40) if legacy else _earlier_wait(paths, dead)
     discovered, resume = Event(), Event()
     terminalize = recovery.terminalize_gateway_request_file
 
@@ -214,6 +344,24 @@ def test_work_pending_and_historic_terminal_restore_the_done_projection(paths, s
     assert not (paths.failed / canonical.name).exists() and not loose_chunk.exists()
     public = io.read_json_snapshot(io.gateway_response_path(paths, claim.request_id)).payload
     assert public["status"] == status and public["ok"] is (status == "done")
+
+
+@pytest.mark.skipif(os.name == "nt", reason="原回合文件锁清退需要 POSIX 目录 FD")
+def test_closed_work_pending_terminal_can_retire_drained_turn_sidecar(paths):
+    claim = _claim(paths)
+    response = {"id": claim.request_id, "status": "work_pending", "ok": False}
+    canonical = recovery.terminalize_gateway_request_file(
+        paths, claim.path, paths.done, claim.request_id, terminal_response=response,
+    )
+    original = canonical.read_bytes()
+    _, dead = _old_birth(True)
+    _write_stop_fact(paths, identity=dead)
+    sidecar = _turn_lock(paths, claim.request_id)
+    with standalone_lifecycle_guard(paths.root) as held, io.gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained and sidecar.exists()
+        with io.gateway_turn_transition(paths, claim.request_id):
+            assert io.retire_gateway_turn_transition(paths, claim.request_id)
+    assert not sidecar.exists() and canonical.read_bytes() == original
 
 
 def test_terminal_ack_and_cursor_wait_for_next_page_after_expired_marker_read(paths, monkeypatch):

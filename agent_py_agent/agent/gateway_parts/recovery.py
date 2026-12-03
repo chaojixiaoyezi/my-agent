@@ -18,6 +18,8 @@ processing liveness 直接读取 lease_service，不再经过 runtime 聚合层�
 
 import json
 import math
+import os
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -29,6 +31,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.json_io import check_io_deadline, locked_json_path
+from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
 from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_resume_limit_notice
 from ..io.bounded_directory import DirectoryCursor
 from ..runtime_errors import DataCorruptionError, runtime_error_report
@@ -77,6 +80,11 @@ _TERMINAL_CANDIDATES_CACHE: dict[
 ] = {}
 # 网关终态请求目录候选列表缓存的最大目录数。
 _TERMINAL_CANDIDATES_CACHE_MAX_COUNT = 32
+# 只缓存比较过的字节边界；进程更换或淘汰后由原待核索引重新取证。
+_CHUNK_COMPARE_BLOCK_BYTES = 64 * 1024
+_CHUNK_COMPARE_CACHE_MAX_COUNT = 128
+_CHUNK_COMPARE_GATE = threading.Lock()
+_CHUNK_COMPARE_PROGRESS: OrderedDict[tuple[Path, Path], tuple] = OrderedDict()
 _terminal_page_versions: ContextVar[tuple[tuple[str, int], ...]] = ContextVar("terminal_page_versions", default=())
 _ACTIVE_TURN_RECOVERY_SCHEMA = "gateway_active_turn_recovery.v1"
 GATEWAY_SAFE_RESTART_CAUSE = "gateway_safe_restart"
@@ -120,6 +128,8 @@ class ProcessingRecoveryScan:
         self._initial = True
         self._retry: OrderedDict[Path, None] = OrderedDict()
         self._startup_eof = False
+        self._retry_turn = False
+        self._startup_planned_restart: bool | None = None
 
     def close(self) -> None:
         with self._gate:
@@ -132,6 +142,20 @@ class ProcessingRecoveryScan:
             if not self._closed:
                 self._retry[path] = None
 
+    def recovery_context(self, context: _RecoveryContext) -> _RecoveryContext:
+        with self._gate:
+            if context.startup:
+                if self._startup_planned_restart is None:
+                    self._startup_planned_restart = context.planned_restart
+                return replace(context, planned_restart=self._startup_planned_restart)
+            if self._startup_planned_restart is None:
+                return context
+            if self._startup_eof and not self._retry:
+                self._startup_planned_restart = None
+                return context
+            # 首轮目录和它的忙项共享原启动裁决；接手调用仍用它自己的时间和操作预算。
+            return replace(context, startup=True, planned_restart=self._startup_planned_restart)
+
     def page(self, directory: Path, *, limit: int, deadline: float, startup: bool = False) -> Iterator[Path]:
         with self._gate:
             retries = len(self._retry)
@@ -142,18 +166,18 @@ class ProcessingRecoveryScan:
                 if self._closed:
                     return
                 path = None
-                # 满页或已穷尽时再轮转忙项，不让单个原回合阻挡首轮目录发现。
-                if startup and self._retry and (self._startup_eof or len(self._retry) >= limit):
-                    if not retries:
-                        return
+                # 页间也轮转，单条和耗尽预算的页都必须给目录发现一次机会。
+                if retries and self._retry and (self._startup_eof or self._retry_turn):
                     path, _ = self._retry.popitem(last=False)
                     retries -= 1
+                    self._retry_turn = False
                 elif not startup or not self._startup_eof:
                     entry = self._cursor.next_entry(directory)
                     self._initial = False
+                    self._retry_turn = True
                     if entry is None:
                         self._startup_eof = startup
-                        if not self._retry:
+                        if not retries:
                             return
                     elif entry.name.endswith(".json"):
                         path = directory / entry.name
@@ -297,7 +321,7 @@ def recover_gateway_processing_slice(
 ) -> GatewayProcessingRecoveryReport:
     """启动接班与周期维护复用原游标，忙项留在活跃目录等待下轮。"""
     deadline = time.monotonic() + slice_ms / 1000
-    context = replace(context, process_lease_observations={}, wait_for_terminal_turn=False)
+    context = replace(scan.recovery_context(context), process_lease_observations={}, wait_for_terminal_turn=False)
     entries = scan.page(paths.processing, limit=limit, deadline=deadline, startup=context.startup)
     return _recover_processing_paths(paths, entries, context, deadline=deadline,
                                      retry=scan.retry if context.startup else None)
@@ -647,7 +671,7 @@ class _ModelWaitRecoveryUnconfirmed(RuntimeError):
         super().__init__(f"模型等待无法按原领取恢复（{reason}），已保留原记录和模型调用证据。")
 
 
-def _model_wait_recovery_proof(payload: dict) -> dict:
+def _model_wait_recovery_proof(payload: dict) -> tuple[str, dict]:
     from .daemon_metadata import complete_process_identity, process_identity_is_live
     from .request_continuation import classify_model_wait_closeout_for_recovery
 
@@ -661,28 +685,40 @@ def _model_wait_recovery_proof(payload: dict) -> dict:
     if live is not False:
         reason = "current_process_alive" if live is True else "current_process_exit_unconfirmed"
         raise _ModelWaitRecoveryUnconfirmed(reason)
-    if generation == "earlier_verified":
+    if generation == "earlier_legacy":
+        # 较早预写只证明结果可能已产生。只用现领取认领本次未知收口，保留早代原字节。
+        request_id = marker["request_id"]
+        if (request_id != request_id.strip()
+                or str(payload.get("request_id", request_id)).strip() != request_id
+                or payload.get("request_fingerprint") != validated_gateway_request_fingerprint(payload, request_id)):
+            raise _ModelWaitRecoveryUnconfirmed("current_request_fingerprint_unconfirmed")
+        if (payload.get("cancel_requested") is True or payload.get("tool_stop_fence")
+                or payload.get("turn_phase", "open") != "open" or payload.get("status_phase") == "closing"):
+            raise _ModelWaitRecoveryUnconfirmed("current_turn_stop_or_closeout_present")
+    elif generation == "earlier_verified" or {"request_fingerprint", "lease_process_identity"} & marker.keys():
         if not payload.get("request_fingerprint") or marker.get("request_fingerprint") != payload["request_fingerprint"]:
             raise _ModelWaitRecoveryUnconfirmed("original_request_fingerprint_unconfirmed")
-        earlier_identity = complete_process_identity(marker.get("lease_process_identity"))
-        if earlier_identity is None:
-            raise _ModelWaitRecoveryUnconfirmed("earlier_process_birth_identity_missing")
-        earlier_live = process_identity_is_live(earlier_identity)
-        if earlier_live is not False:
-            reason = "earlier_process_alive" if earlier_live is True else "earlier_process_exit_unconfirmed"
-            raise _ModelWaitRecoveryUnconfirmed(reason)
+        marker_identity = complete_process_identity(marker.get("lease_process_identity"))
+        if marker_identity is None:
+            raise _ModelWaitRecoveryUnconfirmed("model_wait_process_birth_identity_missing")
+        if generation == "earlier_verified":
+            earlier_live = process_identity_is_live(marker_identity)
+            if earlier_live is not False:
+                reason = "earlier_process_alive" if earlier_live is True else "earlier_process_exit_unconfirmed"
+                raise _ModelWaitRecoveryUnconfirmed(reason)
+    if generation in ("earlier_verified", "earlier_legacy"):
         heartbeat = payload.get("lease_heartbeat_at")
         if type(heartbeat) not in (int, float) or not math.isfinite(heartbeat) or heartbeat <= 0:
             raise _ModelWaitRecoveryUnconfirmed("current_lease_heartbeat_missing")
-    return marker
+    return generation, marker
 
 
 def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
-    marker = _model_wait_recovery_proof(payload)
+    generation, marker = _model_wait_recovery_proof(payload)
     phase = marker["phase"]
     cancelled = payload.get("cancel_requested") is True
     stop_reason = marker.get("reason")
-    reason = "previous_gateway_exit"
+    reason = "earlier_model_wait_process_unconfirmed" if generation == "earlier_legacy" else "previous_gateway_exit"
     if cancelled:
         reason = "request_cancelled"
     elif phase == "stop" and stop_reason in ("request_cancelled", "gateway_shutdown") or phase == "timeout" and stop_reason == "provider_wall_deadline":
@@ -695,7 +731,11 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
         message = "原模型请求已超时，原执行进程已退出。请查看该会话中的已执行操作后再继续。"
     else:
         code, status = "ACTIVE_TURN_OUTCOME_UNCERTAIN", "failed"
-        message = "原执行进程在模型调用期间退出，无法确认本轮结果。请核对会话中的已执行操作后再继续。"
+        message = (
+            "后续领取的执行进程已退出，无法确认较早模型调用的结果。请核对会话中的已执行操作后再继续。"
+            if generation == "earlier_legacy"
+            else "原执行进程在模型调用期间退出，无法确认本轮结果。请核对会话中的已执行操作后再继续。"
+        )
     source = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent,
               "startup": context.startup}
     if context.startup or marker["lease_epoch"] != payload.get("lease_epoch"):
@@ -3306,39 +3346,134 @@ def repair_gateway_chunk_projection(
     paths: GatewayPaths,
     request_id: str,
     terminal_response: dict,
+    *,
+    turn_locked: bool = False,
 ) -> Path | None:
-    check_io_deadline(gateway_cleanup_deadline())
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
     source = gateway_chunk_path(paths, request_id)
     target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
-    if (target.parent.is_symlink() or projection_file_stamp(target) == "invalid"
-            or projection_file_stamp(source) == "invalid"):
-        raise DataCorruptionError("gateway chunk projection source or destination is not a single-link regular file")
-    if target.exists():
-        if source.exists() and not _same_gateway_chunk_file(source, target):
-            raise DataCorruptionError("gateway chunk projection conflicts with source stream")
-        if source.exists():
-            source.unlink()
+    source_version, target_version = versions = (_chunk_path_version(source), _chunk_path_version(target))
+    if source_version is None:
+        _forget_chunk_comparison(source, target)
+        if target_version is None:
+            return None
         release_moved_lock_sidecar(source)
         return target
-    if not source.exists():
-        return None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    source.replace(target)
+    if target_version is not None and not _same_gateway_chunk_file(source, target, versions, deadline):
+        raise DataCorruptionError("gateway chunk projection conflicts with source stream")
+    # 删除双副本须同时防迟到追加和归档清理；普通移动只与原追加串行。
+    check_io_deadline(deadline)
+    transition = (gateway_turn_transition(paths, request_id, blocking=deadline is None)
+                  if target_version is not None and not turn_locked else nullcontext())
+    with transition, locked_json_path(source, blocking=deadline is None):
+        _require_chunk_path_versions(source, target, versions)
+        check_io_deadline(deadline)
+        if target_version is not None:
+            source.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.replace(target)
+    _forget_chunk_comparison(source, target)
     release_moved_lock_sidecar(source)
     return target
 
 
-def _same_gateway_chunk_file(source: Path, target: Path) -> bool:
-    deadline = gateway_cleanup_deadline()
-    with source.open("rb") as left, target.open("rb") as right:
-        while True:
-            check_io_deadline(deadline)
-            block = left.read(64 * 1024)
-            check_io_deadline(deadline)
-            if block != right.read(64 * 1024):
-                return False
-            if not block:
-                return True
+@dataclass(frozen=True, slots=True)
+class _ChunkFileVersion:
+    identity: tuple[int, int, int, int]
+    size: int
+    modified: int
+    changed: int
+
+
+def _chunk_file_version(info, changed) -> _ChunkFileVersion:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DataCorruptionError("gateway chunk projection requires a single-link regular file")
+    if changed is None:
+        raise BlockingIOError("gateway chunk projection file change time is unavailable")
+    return _ChunkFileVersion(
+        (info.st_dev, info.st_ino, info.st_mode, info.st_nlink), info.st_size, info.st_mtime_ns, changed,
+    )
+
+
+def _chunk_path_version(path: Path) -> tuple[tuple[int, int], _ChunkFileVersion] | None:
+    try:
+        parent = path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or getattr(parent, "st_file_attributes", 0) & 0x400:
+            raise DataCorruptionError("gateway chunk projection requires an ordinary parent directory")
+        info, changed = file_identity_snapshot(path)
+    except FileNotFoundError:
+        return None
+    return (parent.st_dev, parent.st_ino), _chunk_file_version(info, changed)
+
+
+def _require_chunk_path_versions(source, target, versions) -> None:
+    if (_chunk_path_version(source), _chunk_path_version(target)) != versions:
+        raise BlockingIOError("gateway chunk projection source or destination changed during comparison")
+
+
+def _require_chunk_descriptor_version(handle, expected) -> None:
+    descriptor = handle.fileno()
+    info = os.fstat(descriptor)
+    if _chunk_file_version(info, file_descriptor_change_ns(descriptor, info)) != expected:
+        raise BlockingIOError("gateway chunk projection opened a different file version")
+
+
+def _open_chunk_for_compare(path):
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    return open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags))
+
+
+def _forget_chunk_comparison(source, target) -> None:
+    with _CHUNK_COMPARE_GATE:
+        _CHUNK_COMPARE_PROGRESS.pop((source, target), None)
+
+
+def _same_gateway_chunk_file(source: Path, target: Path, versions, deadline: float | None) -> bool:
+    left_version, right_version = (version[1] for version in versions)
+    if left_version.size != right_version.size:
+        _forget_chunk_comparison(source, target)
+        return False
+    key = source, target
+    with _CHUNK_COMPARE_GATE:
+        cached = _CHUNK_COMPARE_PROGRESS.get(key)
+        offset = cached[1] if cached is not None and cached[0] == versions else 0
+    matches = True
+    deferred = None
+    with _open_chunk_for_compare(source) as left, _open_chunk_for_compare(target) as right:
+        _require_chunk_descriptor_version(left, left_version)
+        _require_chunk_descriptor_version(right, right_version)
+        left.seek(offset)
+        right.seek(offset)
+        try:
+            while offset < left_version.size:
+                check_io_deadline(deadline)
+                length = min(_CHUNK_COMPARE_BLOCK_BYTES, left_version.size - offset)
+                block = left.read(length)
+                check_io_deadline(deadline)
+                if len(block) != length or block != right.read(length):
+                    matches = False
+                    break
+                offset += length
+        except BlockingIOError as error:
+            deferred = error
+        _require_chunk_descriptor_version(left, left_version)
+        _require_chunk_descriptor_version(right, right_version)
+        _require_chunk_path_versions(source, target, versions)
+    if matches and offset and deadline is not None:
+        with _CHUNK_COMPARE_GATE:
+            current = _CHUNK_COMPARE_PROGRESS.get(key)
+            if current is None or current[0] != versions or current[1] < offset:
+                _CHUNK_COMPARE_PROGRESS[key] = versions, offset
+            _CHUNK_COMPARE_PROGRESS.move_to_end(key)
+            if len(_CHUNK_COMPARE_PROGRESS) > _CHUNK_COMPARE_CACHE_MAX_COUNT:
+                _CHUNK_COMPARE_PROGRESS.popitem(last=False)
+    elif not matches:
+        _forget_chunk_comparison(source, target)
+    if deferred is not None:
+        raise deferred
+    return matches
 
 
 # LLM: This helper is the sole schema builder for a terminal request archive. The complete response
@@ -3823,7 +3958,7 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
     response = report.payload.get("terminal_response")
     if report.load_error is not None or not isinstance(response, dict):
         raise DataCorruptionError("canonical recovery response is unavailable")
-    repair_gateway_chunk_projection(paths, turn_id, response)
+    repair_gateway_chunk_projection(paths, turn_id, response, turn_locked=True)
     projection = gateway_terminal_response_projection(paths, turn_id, response)
     write_json_file_atomic(gateway_response_path(paths, turn_id), projection)
     append_gateway_history_once(paths, projection)
