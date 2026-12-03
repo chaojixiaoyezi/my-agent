@@ -32,7 +32,7 @@ def _prepared(*, maximum=2600):
     return PreparedBackgroundContext(payload=payload, header=("[background-main-agent-context]", "后台控制事实" * 40),
                                      control_policy={"allowed_tools": ["read_file", "task_progress"]},
                                      control_actions=("- read_file: " + "使用当前权限读取已确认产物。" * 25,),
-                                     task_id="task-test", include_recent_messages=True)
+                                     include_recent_messages=True)
 
 
 def test_background_context_total_budget_measures_actual_rendered_envelope():

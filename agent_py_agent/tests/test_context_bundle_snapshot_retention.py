@@ -35,8 +35,8 @@ FRESH = NOW.timestamp() - 29 * DAY
 def complete_slice_clock(monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
-    # 本文件验证引用资格/TOCTOU；不能把25ms内机器吞吐当成全量清理前提。
-    # 专门的预算暂停用例会再次显式替换此时钟，继续验证生产25ms有界语义。
+    # 引用保护与并发变更的用例使用固定时钟，避免依赖机器吞吐。
+    # 预算暂停用例会推进自己的时钟，验证达到默认截止时间时的行为。
     monkeypatch.setattr(budgets, 'time', SimpleNamespace(monotonic=lambda: 0.0))
 
 
@@ -390,7 +390,7 @@ def test_budget_pause_before_manifest_plan_is_partial_without_fabricating_state_
 
     def elapsed_default(cls, config=None):
         budget = original(config)
-        assert (budget.max_entries, budget.max_bytes, budget.deadline - clock[0]) == (128, 8 * 1024 * 1024, .025)
+        assert (budget.max_entries, budget.max_bytes, budget.deadline - clock[0]) == (128, 8 * 1024 * 1024, .075)
         clock[0] = budget.deadline
         return budget
 

@@ -389,7 +389,11 @@ def test_cancelled_run_keeps_phase_cleanup_receipt_and_launch_identity(tmp_path,
     assert _LAUNCH_ID.fullmatch(envelope['launch_id'])
     reclaim = envelope['credential_execution']
     assert reclaim['launch_id'] == envelope['launch_id'] and reclaim['effect_outcome'] == expected_effect
-    assert (reclaim['process_tree_reaped'], reclaim['scratch_cleaned'], reclaim['fd_closed']) == (True, True, True)
+    # 启动前没有进程树可回收，临时目录和凭据描述符仍需清理。
+    expect_reaped = moment == 'after_spawn'
+    assert reclaim['process_tree_reaped'] is expect_reaped
+    assert reclaim['cleanup_confirmed'] is expect_reaped
+    assert (reclaim['scratch_cleaned'], reclaim['fd_closed']) == (True, True)
 
 
 # LLM: S1-P1-02 取消已在途时，拆除阶段删除本次 manifest 遇一次模拟 I/O 错误（EIO）也不能把取消改判为配置失败：
