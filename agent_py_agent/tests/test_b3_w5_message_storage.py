@@ -7,10 +7,11 @@ import os
 import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
-from threading import Barrier
+from threading import Barrier, Event, local
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation import (
     ConversationStore,
     message_cursor,
@@ -21,6 +22,7 @@ from agent_py_agent.agent.conversation import (
 from agent_py_agent.agent.io.cursor_cache import CursorCache
 from agent_py_agent.agent.memory_store.curator_inputs import CuratorMessageSource, _collect_messages
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.tests.test_rework_r9_conversation_transcript_retention import (
     _owner,
     _rotated_conversation,
@@ -171,24 +173,194 @@ def test_rotated_append_reuses_verified_frontier_across_canonical_writes(tmp_pat
         assert not any(start == 0 and size > 1 for start, size in reads)
 
 
-def test_concurrent_retries_hold_original_commit_across_cache_eviction(tmp_path):
+def _pause_prepared_writers(monkeypatch, count, *, timeout=15):
+    ready, release, worker = Barrier(count + 1), Event(), local()
+    prepare = store_messages.prepare_message_dedupe
+
+    def pause(path, key):
+        observed = prepare(path, key)
+        if not getattr(worker, "prepared", False):
+            worker.prepared = True
+            ready.wait(timeout=timeout)
+            assert release.wait(timeout)
+        return observed
+
+    monkeypatch.setattr(store_messages, "prepare_message_dedupe", pause)
+    return ready, release
+
+
+def test_synchronized_distinct_dedupe_keys_commit_every_message(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="distinct-writers")
+    path = store.storage.message_path(thread.thread_id)
+    entries = []
+    for start in range(0, 36, 12):
+        with monkeypatch.context() as patch:
+            ready, release = _pause_prepared_writers(patch, 12)
+            with ThreadPoolExecutor(max_workers=12) as pool:
+                pending = [
+                    pool.submit(store.messages.append_once,
+                                {"thread_id": thread.thread_id, "role": "assistant", "content": str(number)},
+                                dedupe_key=f"key-{number}")
+                    for number in range(start, start + 12)
+                ]
+                try:
+                    ready.wait(timeout=15)
+                finally:
+                    release.set()
+                entries.extend(result.result(timeout=15) for result in pending)
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert len(rows) == len({row["message_id"] for row in rows}) == 36
+    assert {row["metadata"]["dedupe_key"]: row["content"] for row in rows} == {
+        f"key-{number}": str(number) for number in range(36)}
+    assert {row["message_id"] for row in rows} == {entry.message_id for entry in entries}
+
+
+def test_concurrent_retries_hold_original_commit_across_cache_eviction(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path)
     thread = store.threads.get_or_create({"canonical_user_id": "w5-owner"})
     request = {"thread_id": thread.thread_id, "role": "assistant", "content": "only one"}
-    ready = Barrier(6)
-
-    def append(_):
-        ready.wait(timeout=5)
-        return store.messages.append_once(request, dedupe_key="one")
-
-    with ThreadPoolExecutor(max_workers=6) as pool:
-        entries = tuple(pool.map(append, range(6)))
+    with monkeypatch.context() as patch:
+        ready, release = _pause_prepared_writers(patch, 12)
+        with ThreadPoolExecutor(max_workers=12) as pool:
+            pending = [pool.submit(store.messages.append_once, request, dedupe_key="one") for _ in range(12)]
+            try:
+                ready.wait(timeout=15)
+            finally:
+                release.set()
+            entries = tuple(result.result(timeout=15) for result in pending)
     assert len({entry.message_id for entry in entries}) == 1
     path = store.storage.message_path(thread.thread_id)
     with message_scan._DEDUPE_INDEX_LOCK:
         message_scan._DEDUPE_INDEX_CACHE.pop(str(path))
     assert store.messages.append_once(request, dedupe_key="one") == entries[0]
     assert path.read_bytes().count(b"\n") == 1
+
+
+@pytest.mark.parametrize("mutation", ["rewrite", "truncate", "replace"])
+def test_dedupe_discards_prepared_key_after_unregistered_mutation(tmp_path, monkeypatch, mutation):
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="stale-key")
+    path = store.storage.message_path(thread.thread_id)
+    request = {"thread_id": thread.thread_id, "role": "assistant", "content": "original"}
+    old = store.messages.append_once(request, dedupe_key="key")
+    ready, release = _pause_prepared_writers(monkeypatch, 1)
+    updated = {**request, "content": "new value", "metadata": {"dedupe_key": "key"}}
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(store.messages.append_once, updated, dedupe_key="key")
+        try:
+            ready.wait(timeout=15)
+            stamp = path.stat()
+            raw = path.read_bytes().replace(b'"dedupe_key": "key"', b'"dedupe_key": "old"')
+            if mutation == "rewrite":
+                path.write_bytes(raw)
+                os.utime(path, ns=(stamp.st_atime_ns, stamp.st_mtime_ns))
+            elif mutation == "truncate":
+                path.write_bytes(b"")
+            else:
+                replacement = path.with_suffix(".replacement")
+                replacement.write_bytes(raw)
+                replacement.replace(path)
+            canonical = store.messages.append(updated)
+        finally:
+            release.set()
+        assert pending.result(timeout=15) == canonical
+    assert canonical.message_id != old.message_id
+    rows = [json.loads(line) for line in path.read_bytes().splitlines()]
+    assert [row["message_id"] for row in rows if row["metadata"]["dedupe_key"] == "key"] == [canonical.message_id]
+
+
+def test_dedupe_prepares_again_after_rotation_changes_layout(tmp_path, monkeypatch):
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch, fault="replace")
+    first = json.loads(original.splitlines()[0])
+    request = {"thread_id": thread.thread_id, "role": first["role"], "content": first["content"]}
+    stamp = path.stat()
+    ready, release = _pause_prepared_writers(monkeypatch, 1)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(store.messages.append_once, request, dedupe_key="retention-0")
+        try:
+            ready.wait(timeout=15)
+            with locked_json_path(path):
+                rotation = message_scan.rotate_committed_transcript(
+                    store.storage, thread, compact_root=home.owner_compact_dir)
+            assert rotation["rotated_rows"] > 0 and path.stat().st_ino != stamp.st_ino
+        finally:
+            release.set()
+        assert pending.result(timeout=15).message_id == first["message_id"]
+    with message_scan.TranscriptReader(path) as reader:
+        assert reader.read() == original
+
+
+def test_dedupe_retries_when_cold_prefix_generation_changes(tmp_path, monkeypatch):
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch)
+    cold_row = json.loads(original.splitlines()[0])
+    request = {"thread_id": thread.thread_id, "role": cold_row["role"], "content": cold_row["content"]}
+    ready, resume = Event(), Event()
+    attempts = []
+    original_open = Path.open
+    prepare = store_messages.prepare_message_dedupe
+
+    class PausedRead:
+        def __init__(self, handle):
+            self.handle = handle
+
+        def __getattr__(self, name):
+            return getattr(self.handle, name)
+
+        def read(self, size):
+            block = self.handle.read(size)
+            if size >= 4096 and not ready.is_set():
+                ready.set()
+                assert resume.wait(15)
+            return block
+
+    def open_hot(target, *args, **kwargs):
+        handle = original_open(target, *args, **kwargs)
+        return PausedRead(handle) if target == path and args == ("rb",) and not ready.is_set() else handle
+
+    def track_prepare(*args):
+        observed = prepare(*args)
+        attempts.append(observed)
+        return observed
+
+    monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
+    monkeypatch.setattr(Path, "open", open_hot)
+    monkeypatch.setattr(store_messages, "prepare_message_dedupe", track_prepare)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(store.messages.append_once, request, dedupe_key="retention-0")
+        try:
+            assert ready.wait(15), "cold lookup did not start verifying the original prefix"
+            concurrent = store.messages.append({**request, "content": "concurrent"})
+        finally:
+            resume.set()
+        assert pending.result(timeout=15).message_id == cold_row["message_id"]
+    assert len(attempts) == 2 and attempts[0] is None and attempts[1] is not None
+    assert json.loads(path.read_bytes().splitlines()[-1])["message_id"] == concurrent.message_id
+
+
+def test_dedupe_fails_on_corrupted_cold_segment_without_retry(tmp_path, monkeypatch):
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch)
+    segment = path.parent / "archive" / thread.thread_id / "seg-00000000000000000001.jsonl"
+    with segment.open("r+b") as handle:
+        handle.write(b"!")
+    cold_row = json.loads(original.splitlines()[0])
+    request = {"thread_id": thread.thread_id, "role": cold_row["role"], "content": cold_row["content"]}
+    hot = path.read_bytes()
+    attempts = []
+    prepare = store_messages.prepare_message_dedupe
+
+    def track_prepare(*args):
+        attempts.append(args)
+        return prepare(*args)
+
+    monkeypatch.setattr(store_messages, "prepare_message_dedupe", track_prepare)
+    with pytest.raises(DataCorruptionError, match="canonical transcript segment digest or length mismatches"):
+        store.messages.append_once(request, dedupe_key="retention-0")
+    assert len(attempts) == 1
+    assert path.read_bytes() == hot
 
 
 def test_append_index_uses_normalized_persisted_key(tmp_path):
@@ -432,12 +604,66 @@ def test_message_lookup_reports_layout_change_with_opaque_record(tmp_path, monke
     assert str(tmp_path) not in str(detail) and "private" not in str(detail)
 
 
-def _append_from_process(root, thread_id, pipe):
+def _append_from_process(root, thread_id, pipe, announce_ready=False):
     store = ConversationStore(root)
     with pipe:
-        while pipe.recv():
-            row = store.messages.append({"thread_id": thread_id, "role": "assistant", "content": "concurrent"})
+        if announce_ready:
+            pipe.send(True)
+        while request := pipe.recv():
+            row = store.messages.append({"thread_id": thread_id, "role": "assistant", "content": "concurrent",
+                                         **(request if isinstance(request, dict) else {})})
             pipe.send(row.message_id)
+
+
+def test_dedupe_reconciles_canonical_cross_process_writes(tmp_path, monkeypatch):
+    from multiprocessing import get_context
+
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="cross-process-dedupe")
+    path = store.storage.message_path(thread.thread_id)
+    request = {"thread_id": thread.thread_id, "role": "assistant", "content": "concurrent"}
+    seed = store.messages.append({**request, "content": "prefix"})
+    ctx = get_context("spawn")
+    parent, child = ctx.Pipe()
+    writer = ctx.Process(target=_append_from_process, args=(store.storage.root, thread.thread_id, child, True))
+    writer.start()
+    child.close()
+    attempts = 0
+    prepare = store_messages.prepare_message_dedupe
+
+    def track_prepare(*args):
+        nonlocal attempts
+        attempts += 1
+        return prepare(*args)
+
+    monkeypatch.setattr(store_messages, "prepare_message_dedupe", track_prepare)
+    ready, release = _pause_prepared_writers(monkeypatch, 1, timeout=60)
+    try:
+        assert parent.poll(60) and parent.recv() is True
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            pending = pool.submit(store.messages.append_once, request, dedupe_key="cross-process")
+            try:
+                ready.wait(timeout=15)
+                parent.send(True)
+                assert parent.poll(30)
+                unrelated = parent.recv()
+                parent.send({"metadata": {"dedupe_key": "cross-process"}})
+                assert parent.poll(30)
+                committed = parent.recv()
+            finally:
+                release.set()
+            assert pending.result(timeout=15).message_id == committed
+    finally:
+        if writer.is_alive():
+            parent.send(False)
+        parent.close()
+        writer.join(10)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(10)
+    assert writer.exitcode == 0 and attempts == 1
+    assert [json.loads(line)["message_id"] for line in path.read_bytes().splitlines()] == [
+        seed.message_id, unrelated, committed]
 
 
 def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, monkeypatch):
@@ -524,7 +750,6 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
 
 def test_dedupe_rebuild_pages_release_message_lock_and_sqlite_writer(tmp_path, monkeypatch):
     from contextlib import contextmanager
-    from threading import Event, local
 
     from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
 
@@ -555,8 +780,6 @@ def test_dedupe_rebuild_pages_release_message_lock_and_sqlite_writer(tmp_path, m
                 held_connections.connection = None
 
     def watched_page(handle, end, key):
-        from agent_py_agent.agent.common.json_io import locked_json_path
-
         assert getattr(held_connections, "connection", None) is None
         with locked_json_path(path, blocking=False):
             assert handle.tell() < end
@@ -580,8 +803,42 @@ def test_dedupe_rebuild_pages_release_message_lock_and_sqlite_writer(tmp_path, m
         assert lookup.result(timeout=60) == row
     assert len(page_sizes) > 64 and max(page_sizes) <= 256
     assert len(path.read_bytes().splitlines()) == 16_402
+    # 如果竞争写入打断派生库的原代 CAS，下一次稳定查询完成索引修复。
+    assert store.messages.append_once(request, dedupe_key="key-16399").message_id == "legacy-16399"
     with message_scan._hot_dedupe_db(path, read_only=True) as db:
         slot, = db.execute("SELECT slot FROM dedupe_head").fetchone()
         assert db.execute("SELECT count(*) FROM dedupe_rows WHERE slot=?", (slot,)).fetchone() == (16_401,)
-    assert store.messages.append_once(request, dedupe_key="key-16399").message_id == "legacy-16399"
     assert store.messages.recent(thread.thread_id, limit=1) == [concurrent]
+
+
+def test_legacy_dedupe_keeps_verified_prefix_while_projected_rebuild_loses_cas(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
+
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="legacy-contention")
+    path = store.storage.message_path(thread.thread_id)
+    request = {"thread_id": thread.thread_id, "role": "assistant", "content": "legacy"}
+    first = store.messages.append_once(request, dedupe_key="first")
+    with path.open("ab") as handle:
+        for number in range(499):
+            row = {**first.to_dict(), "message_id": f"legacy-{number}",
+                   "metadata": {"dedupe_key": f"legacy-{number}"}}
+            handle.write((json.dumps(row) + "\n").encode())
+    transcript_derived_paths(path)[1].unlink()
+    added = []
+    page = message_scan._dedupe_address_page
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        def interleave_after_first_page(handle, end, key):
+            start = handle.tell()
+            result = page(handle, end, key)
+            if start == 0:
+                added.append(pool.submit(store.messages.append, {**request, "content": "concurrent"}).result(30))
+            return result
+
+        monkeypatch.setattr(message_scan, "_dedupe_address_page", interleave_after_first_page)
+        lookup = pool.submit(store.messages.append_once, request, dedupe_key="first")
+        assert lookup.result(60) == first
+    assert 1 <= len(added) <= 2
+    ids = [json.loads(line)["message_id"] for line in path.read_bytes().splitlines()]
+    assert ids == [first.message_id, *(f"legacy-{number}" for number in range(499)),
+                   *(entry.message_id for entry in added)]
