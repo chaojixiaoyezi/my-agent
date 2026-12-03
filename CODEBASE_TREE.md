@@ -3779,7 +3779,6 @@ agent_py_agent/
 |   |   |-- decision_reach_counts.py  # 决策点到达/未触发原因计数：进程内按小时累加，节流合并落 owner data/decision/reach_counts.json，原因码配大白话；Gateway 正常停止时补写尾巴
 |   |   |-- decision_model_call.py    # 实际决策 worker 复用原准入、身份头、HTTP 观察和唯一调用账；实验先算经验上界再预留
 |   |   |-- decision_audit.py         # 决策审计汇总：设置摘要与 model_usage 决策分区计数（时间窗、按会话明细），只读
-|   |   |-- decision_send_permit.py   # 实验单次发送许可：连接前复核绑定、撤销/期限、设置与连接后在原账锁内消费
 |   |   |-- tool_context_window.py    # text/native 共用的有界工具历史窗口与稳定前缀投影
 |   |   |-- tool_input_progress.py     # provider 大工具参数生成期的脱敏临时展示合同
 |   |   |-- agent_thread.py            # child/grandchild 独立 thread、逐 attempt transcript 与统一 Compact 适配
@@ -3930,7 +3929,6 @@ agent_py_agent/
 |   |-- contracts/                     # 安全/协议/错误分类与格式校验合同；无旧任务质量 acceptance 判官
 |   |   |-- memory_vocabulary.py      # 候选和日记的持久枚举，供存储校验与 CLI 参数共用
 |   |   |-- skill_proposal_status.py   # Skill 提案持久状态，供业务校验与 CLI 参数共用
-|   |   |-- model_call_budget.py       # 原模型调用账复用的显式实验输入预留、保守结算与同代拒绝
 |   |   |-- subagent_completion.py     # Gateway/后台续片共用的中立 child 完成信封与直属结果投影
 |   |   |-- tool_approval.py           # 工具审批 request/decision/binding 与跨层调用身份协议
 |   |   `-- tool_input_schema.py       # 工具参数有限 JSON Schema 纠正/完整校验与脱敏问题路径
@@ -4042,7 +4040,6 @@ agent_py_agent/
 |       |-- request_content.py         # 摘要分段前的文字完整性判断，非文本引用不冒充正文
 |       |-- request_scope.py           # 前台模型端点占用与后台单次预算；不保存正文和持久状态
 |       |-- gateway_request_limits.py  # 原 HTTP 请求的绝对期限、有限读取与严格 JSON 校验；许可请求须零重试/禁重定向/有期限
-|       |-- provider_send_gate.py      # 传输层发送许可接口：最终请求事实与 ProviderSendRefused，不读设置或账本
 |       |-- transport_timing.py        # HTTP 尝试分段计时（建连/代理隧道/TLS/发送/首字节/读正文），观察者显式开启才计，只量不改发送；复用连接记跳过建连
 |       |-- keepalive_transport.py     # 严格请求（决策调用）的长连接池与保活打开：与 urllib 同口径的代理/超时/守卫，只有干净读完才归还
 |       |-- bounded_call.py            # 从 Curator 迁出的唯一有界调用，保留未退出 worker/清理资源
