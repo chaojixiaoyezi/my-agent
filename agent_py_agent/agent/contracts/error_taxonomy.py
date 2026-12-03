@@ -179,6 +179,16 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="当前历史范围无法核验所请求记录；只使用当前范围检索返回的引用。需要其它记录时，由本人在已授权且范围合适的会话中查询。不能换ID、声明ticket、扩大scope或冒充owner绕过，不能据此判断记录是否存在。",
     ),
+    "GATEWAY_MODEL_WAIT_RECOVERY_UNCONFIRMED": ErrorContract(
+        code="GATEWAY_MODEL_WAIT_RECOVERY_UNCONFIRMED", category="execution", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="模型调用的执行结果待确认；核对原请求领取代次、执行进程身份与退出凭据，沿原请求对账。",
+    ),
+    "GATEWAY_TERMINAL_DURABILITY_PENDING": ErrorContract(
+        code="GATEWAY_TERMINAL_DURABILITY_PENDING", category="execution", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="终态持久确认或热副本退役尚未完成；读取原请求确认回执，修复读取故障后等待同一执行代次对账。",
+    ),
     "GATEWAY_HISTORY_INDEX_PENDING": ErrorContract(
         code="GATEWAY_HISTORY_INDEX_PENDING", category="resource", retryable=False,
         recommended_action=RecoveryAction.WAIT_FOR_LOCAL_PROGRESS.value,
@@ -487,6 +497,16 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         ('HOST_EXCLUSIVE_ROOT_REQUIRED', '宿主来源投影缺少可信规范数据根；由原宿主提供布局，不猜 HOME 或当前目录。'),
         ('HOST_EXCLUSIVE_SOURCE_INVALID', '宿主配置来源路径不合法；核对原来源引用，不能通过忽略保护路径继续执行。'),
     )},
+    "SCHEDULER_HISTORY_INDEX_PENDING": ErrorContract(
+        code="SCHEDULER_HISTORY_INDEX_PENDING", category="state", retryable=False,
+        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
+        recovery_hint="历史索引尚未验证当前来源，原运行继续保留；沿已保存的索引续点推进，再读取原运行状态。",
+    ),
+    "SCHEDULER_STORE_CHANGED": ErrorContract(
+        code="SCHEDULER_STORE_CHANGED", category="state", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="本次预约尚未开始，调度账本已经换代；保留候选，按当前账本复核身份和状态后重新准备预约。",
+    ),
     "SCHEDULER_HISTORY_READ_FAILED": ErrorContract(
         code="SCHEDULER_HISTORY_READ_FAILED", category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -2634,6 +2654,11 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="无法建立模型供应商连接；检查网络和服务状态，不要把连接失败当成任务完成。",
     ),
+    "PROVIDER_OFF_LIST_TOOL_REJECTED": ErrorContract(
+        code="PROVIDER_OFF_LIST_TOOL_REJECTED", category="model", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="工具尚未执行，供应商拒绝了表外名称；从原请求读取当前授权和工具发现回执，由宿主核准后加载原生定义。",
+    ),
     "PROVIDER_REQUEST_REJECTED": ErrorContract(
         code="PROVIDER_REQUEST_REJECTED",
         category="model",
@@ -3113,6 +3138,16 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         retryable=False,
         recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
         recovery_hint="compact 引用缺失；读取 checkpoint、summary、raw archive 做恢复，不要继续自动执行。",
+    ),
+    "COMPACT_GENERATION_CHANGED": ErrorContract(
+        code="COMPACT_GENERATION_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="候选尚未提交，同一会话已有更新的压缩代次；读取当前检查点和覆盖范围，再准备后续请求。",
+    ),
+    "COMPACT_REQUEST_PROJECTION_CHANGED": ErrorContract(
+        code="COMPACT_REQUEST_PROJECTION_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="候选与当前请求材料、工具表或授权不一致；读取当前检查点及已执行工具回执，以最新授权重建请求。",
     ),
     "COMPACT_TURN_ACTIVE": ErrorContract(
         code="COMPACT_TURN_ACTIVE",
@@ -11454,6 +11489,11 @@ ERROR_CONTRACTS.update({
         code="INPUT_RECEIPT_OWNER_BINDING_MISMATCH", category="data_corruption", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="回执字段 prepared_request.host_request_owner.v1 校验失败（归属不一致）；已消费的不需要重放，terminal_unknown 先用 audit_records message_lifecycle 核对，禁止原样重放。",
+    ),
+    "INPUT_RECEIPT_OWNER_STORE_UNSAFE": ErrorContract(
+        code="INPUT_RECEIPT_OWNER_STORE_UNSAFE", category="state", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="原 owner 会话库路径未通过身份核验；检查规范根、目录与链接，修复后沿原消息回执继续对账。",
     ),
     "INPUT_RECEIPT_PAYLOAD_DIGEST_MISMATCH": ErrorContract(
         code="INPUT_RECEIPT_PAYLOAD_DIGEST_MISMATCH", category="data_corruption", retryable=False,
