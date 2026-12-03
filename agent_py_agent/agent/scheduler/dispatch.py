@@ -4,9 +4,10 @@
 from __future__ import annotations
 
 import time
-from dataclasses import dataclass
-from heapq import nsmallest
+from dataclasses import dataclass, field
+from heapq import heappop, heappush, nsmallest
 
+from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
@@ -23,6 +24,8 @@ class SchedulerTickPage:
     deadline: float
     limit: int
     after: object = None
+    examined: int = field(default=0, init=False)
+    resume_phase: bool = field(default=False, init=False)
 
     def expired(self):
         return time.monotonic() >= self.deadline
@@ -42,6 +45,48 @@ class SchedulerTickPage:
             self.after = key
         if len(candidates) <= self.limit:
             self.after = None
+
+    def prepare_keys(self, rows, keys_for_row):
+        """检查有限个源行，保留尚未核验或提交的候选页。"""
+        if self.after is None:
+            self.after = _OrderedKeySweep(iter(rows))
+        sweep = self.after
+        if sweep.rows is not None:
+            for _ in range(STORAGE_LANE_SLICE_ENTRIES):
+                if self.expired():
+                    return None
+                row = next(sweep.rows, None)
+                if row is None:
+                    sweep.rows = None
+                    break
+                for key in keys_for_row(*row):
+                    heappush(sweep.keys, key)
+            if sweep.rows is not None:
+                return None
+        if not sweep.pending:
+            sweep.pending = [heappop(sweep.keys) for _ in range(min(self.limit, len(sweep.keys)))]
+        return sweep.pending
+
+    def prepared_keys(self, candidates):
+        for key in candidates:
+            if self.expired():
+                return
+            self.examined += 1
+            yield key
+
+    def complete_keys(self):
+        sweep = self.after
+        del sweep.pending[:self.examined]
+        if not sweep.keys and not sweep.pending:
+            self.after = None
+
+
+@dataclass
+class _OrderedKeySweep:
+    rows: object
+    keys: list = field(default_factory=list)
+    pending: list = field(default_factory=list)
+    draft: object = None
 
 
 class SchedulerTickProgress:
@@ -89,11 +134,15 @@ class SchedulerTickProgress:
                 else:
                     if name == "history":
                         self.history_pending = not result.get("complete", False)
+                    if page.resume_phase:
+                        return
                 finally:
                     self.after[name] = page.after
                 self.phase += 1
         if self.phase == len(operations):
             self.phase = 0
+            if not self.pending():
+                repo._release_tick_store_source()
 
 
 def _retry_cancellations(service, *, page=None):

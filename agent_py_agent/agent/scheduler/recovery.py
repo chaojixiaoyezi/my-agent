@@ -138,7 +138,7 @@ def recover_run_page(repository, *, current, page):
 
     if page.expired():
         return []
-    snapshot = repository._store_snapshot(readonly=True, include_clock=False)
+    snapshot = repository._tick_store_view()
     candidates = page.candidates(snapshot["runs"])
     if not candidates:
         if not page.expired():
@@ -149,7 +149,7 @@ def recover_run_page(repository, *, current, page):
     keys = candidates[:page.limit]
     if any(isinstance(snapshot["runs"][key], Mapping) and
            snapshot["runs"][key].get("status") in {"claimed", "running"} for key in keys):
-        snapshot = repository._with_claim_clock(snapshot, readonly=True)
+        snapshot = repository._with_claim_clock(snapshot)
     if page.expired():
         return []
     source = _history_file_stamp(repository.history_path)

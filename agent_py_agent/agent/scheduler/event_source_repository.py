@@ -99,30 +99,32 @@ class SchedulerEventSourceOperations:
         if page is not None and page.expired():
             return []
         current = time.time() if now is None else float(now)
-        snapshot = self._store_snapshot(readonly=True, asset_lock=False, include_clock=False)
+        source = None
         if page is None:
+            snapshot = self._store_snapshot(readonly=True, asset_lock=False, include_clock=False)
             if not any(state.get('pending') for job in self._valid_jobs(snapshot)[0]
                     if job['status'] == 'active' for state in (job.get('event_source_state') or {}).values()):
                 return []
         else:
-            if page.expired():
+            source = self._tick_store_source(asset_lock=False)
+            candidates = page.prepare_keys(source.store["jobs"].items(), _pending_event_keys)
+            if candidates is None:
                 return []
-            candidates = page.candidates(_pending_event_keys(snapshot["jobs"]))
             if not candidates:
-                page.after = None
+                page.complete_keys()
+                return []
+            active_runs = self._tick_active_runs(source, {job_id for job_id, _ in candidates})
+            if page.expired():
                 return []
 
         reserved = []
-        with self._mutation_scope(asset_lock=False) as (store, admission):
+        with self._mutation_scope(asset_lock=False, source=source) as (store, admission):
             if page is None:
                 event_jobs = [job for job in self._valid_jobs(store)[0] if job["status"] == "active"]
                 views = ((job["job_id"], view) for job in event_jobs for view in event_rule_views(job))
                 active_runs = self._runs_for_jobs(store, {job["job_id"] for job in event_jobs})
             else:
-                if page.expired():
-                    return []
-                views = self._event_views_page(store, page, candidates)
-                active_runs = self._runs_for_jobs(store, {job_id for job_id, _ in candidates[:page.limit]})
+                views = self._event_views_page(store, page.prepared_keys(candidates))
             active_jobs = {run["job_id"] for run in active_runs}
             active_rules = {(run["job_id"], run.get("rule_id") or "") for run in active_runs}
             for job_id, view in views:
@@ -148,16 +150,16 @@ class SchedulerEventSourceOperations:
                 active_jobs.add(job_id)
                 active_rules.add((job_id, key))
                 if len(reserved) >= max(1, limit):
-                    if page is not None:
-                        page.after = (job_id, key)
                     break
             if reserved:
                 self._write_store_unlocked(store, admission)
+        if page is not None:
+            page.complete_keys()
         return deepcopy(reserved)
 
-    def _event_views_page(self, store, page, candidates):
+    def _event_views_page(self, store, candidates):
         views = {}
-        for job_id, rule_id in page.keys(candidates):
+        for job_id, rule_id in candidates:
             if job_id not in views:
                 job, _error = self._parse_job(store["jobs"].get(job_id))
                 views[job_id] = (
@@ -178,15 +180,14 @@ class SchedulerEventSourceOperations:
         return error == '' and job is not None and event_run_current(job, run)
 
 
-def _pending_event_keys(jobs):
-    for job_id, job in jobs.items():
-        if not isinstance(job, Mapping) or job.get("status") != "active":
-            continue
-        states = job.get("event_source_state")
-        if isinstance(states, Mapping):
-            for rule_id, state in states.items():
-                if isinstance(state, Mapping) and state.get("active") and state.get("pending"):
-                    yield job_id, rule_id
+def _pending_event_keys(job_id, job):
+    if not isinstance(job, Mapping) or job.get("status") != "active":
+        return
+    states = job.get("event_source_state")
+    if isinstance(states, Mapping):
+        for rule_id, state in states.items():
+            if isinstance(state, Mapping) and state.get("active") and state.get("pending"):
+                yield job_id, rule_id
 
 
 # LLM: 本函数只读取原锁内的 job/view；重复冲突必须明确失败，不能因容量满或损坏而稳定忽略。
