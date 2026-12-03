@@ -8,6 +8,7 @@ from pathlib import Path
 
 from ..artifacts.registry import REGISTRY_RELATIVE_PATH, _record_from_payload
 from ..artifacts.registry_reader import latest_records_from_lines
+from ..common.json_io import jsonl_lines
 from ..common.nofollow_fs import open_readonly_file_beneath, read_bytes_beneath
 from .artifact_access import check_artifact_access
 from .business_contracts import BusinessExecutionContext
@@ -130,7 +131,9 @@ def task_artifact(store, owner_home, owner_id, artifact_id, version_ref=None, *,
     if len(raw) > _REGISTRY_BYTES:
         raise _error('HOST_NOT_READY', 'ARTIFACT_REGISTRY_READ_BUDGET', '当前任务登记簿超过单次只读预算，不能把截断记录当作最新版本。')
     try:
-        records, errors = latest_records_from_lines(root / REGISTRY_RELATIVE_PATH, raw.decode('utf-8').splitlines(), _record_from_payload)
+        records, errors = latest_records_from_lines(
+            root / REGISTRY_RELATIVE_PATH, jsonl_lines(raw.decode('utf-8')), _record_from_payload,
+        )
     except (OSError, ValueError, TypeError, UnicodeError) as error:
         raise _error('HOST_NOT_READY', 'ARTIFACT_REGISTRY_UNREADABLE', '原登记簿无法解析，修复后重试。') from error
     record = records.get(artifact_id)

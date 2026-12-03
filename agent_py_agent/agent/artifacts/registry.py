@@ -13,7 +13,6 @@ import hashlib
 import json
 import logging
 import os
-import re
 import sqlite3
 import time
 from collections.abc import Callable, Mapping
@@ -21,6 +20,7 @@ from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path
 from typing import Any
 
+from ..common.json_io import jsonl_line_count, jsonl_lines
 from ..common.nofollow_fs import (
     ManagedFileReadLimitExceeded,
     NoFollowPathError,
@@ -389,26 +389,18 @@ def bounded_registry_report(raw: bytes, *, max_rows: int = 1024, max_diagnostics
     return _bounded_registry_report(text, len(raw), max_rows, max_diagnostics)
 
 
-# 先数物理行，再解析；兼容splitlines的CRLF/Unicode换行，不先构造无限错误对象树。
-_REGISTRY_LINE_END = re.compile(r'\r\n|[\n\r\v\f\x1c-\x1e\x85\u2028\u2029]')
-
-
 def _bounded_registry_report(text, byte_count, max_rows, max_diagnostics):
     def budget_error(code, rows):
         return ArtifactRegistryReadReport(bytes_read=byte_count, rows_read=rows, errors=[{
             'error_code': code, 'coverage': 'partial', 'effect_outcome': 'not_started',
             'next_action': '登记读取或解析达到预算，未覆盖内容仍未知；核验原精确引用，不把截断当空或不存在。'}])
 
-    rows, end = 0, 0
-    for match in _REGISTRY_LINE_END.finditer(text):
-        rows, end = rows + 1, match.end()
-        if rows > max_rows:
-            return budget_error('ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED', rows)
-    rows += int(end < len(text))
+    # 原快照已有字节上限，先验证行预算再分配记录和诊断。
+    rows = jsonl_line_count(text)
     if rows > max_rows:
-        return budget_error('ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED', rows)
+        return budget_error('ARTIFACT_REGISTRY_ROW_BUDGET_EXCEEDED', max_rows + 1)
     records, errors = {}, []
-    for number, line in enumerate(text.splitlines(), 1):
+    for number, line in enumerate(jsonl_lines(text), 1):
         if not line.strip():
             continue
         try:
@@ -514,7 +506,7 @@ def artifact_metadata_record_exists(
         raise OSError("artifact registry cannot be scanned safely") from exc
     if text is None:
         return False
-    for line in text.splitlines():
+    for line in jsonl_lines(text):
         if not line.strip():
             continue
         try:

@@ -269,9 +269,19 @@ def jsonl_lines(text: str) -> tuple[str, ...]:
     return tuple(line[:-1] if line.endswith("\r") else line for line in lines)
 
 
+def jsonl_line_count(text: str) -> int:
+    """在分配记录和诊断对象前按 JSONL 物理 LF 边界计数。"""
+    return text.count("\n") + int(bool(text) and not text.endswith("\n"))
+
+
 # LLM: 读 JSONL 文件也必须走同一条边界规则；调用方拿到的是记录列表，不是"文本行"。
 # 函数用途: 读一个 JSONL 文件的记录列表（仅按 LF 切分）。
 def read_jsonl_text_lines(path: Path) -> tuple[str, ...]:
+    if isinstance(path, Path):
+        # 禁止通用换行转换，以免裸 CR 在进入 JSONL 解析器前已变成 LF。
+        with path.open(encoding="utf-8", newline="\n") as stream:
+            return jsonl_lines(stream.read())
+    # 冻结读视图已经持有原文字节，沿其受信入口消费。
     return jsonl_lines(path.read_text(encoding="utf-8"))
 
 

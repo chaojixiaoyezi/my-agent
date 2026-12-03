@@ -19,6 +19,7 @@ from ..artifacts.registry import (
 )
 from ..artifacts.registry_reader import latest_records_from_lines
 from ..common.directory_lock import locked_private_directory
+from ..common.json_io import jsonl_lines
 from ..common.nofollow_fs import (
     open_readonly_file_beneath,
     read_bytes_beneath,
@@ -82,7 +83,7 @@ def _registry_at(owner_home, relative_root, *, max_bytes=None):
             raise HostAPIError('HOST_NOT_READY', 503, message=(
                 f'业务媒体原登记簿超过{max_bytes}字节读取预算；请检查原登记源，不得当作不存在覆盖。'))
     try:
-        lines = raw.decode('utf-8').split('\n')
+        lines = jsonl_lines(raw.decode('utf-8'))
     except UnicodeDecodeError:
         raise HostAPIError('STORE_UNAVAILABLE', 503) from None
     records, errors = latest_records_from_lines(root / REGISTRY_RELATIVE_PATH,

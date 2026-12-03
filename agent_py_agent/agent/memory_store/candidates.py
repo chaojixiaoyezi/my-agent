@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.json_io import (
+    jsonl_lines,
     locked_json_path,
     read_jsonl_objects_report,
     write_private_text_file_atomic_unlocked,
@@ -2115,7 +2116,7 @@ def _read_cold_records(path: Path, name: str, *, missing_ok: bool = False) -> li
     try:
         descriptor = open_readonly_file_beneath(path.parent, ("candidates_archive", name))
         records, seen = [], set()
-        with os.fdopen(descriptor, "r", encoding="utf-8") as stream:
+        with os.fdopen(descriptor, "r", encoding="utf-8", newline="\n") as stream:
             for raw in stream:
                 if not raw.strip():
                     continue
@@ -2235,7 +2236,7 @@ def _cold_redaction_plan(path: Path, options: dict, staged: dict[str, str] | Non
     changes = {}
     staged = staged or {}
     for name in sorted(set(_cold_archive_names(path)) | staged.keys()):
-        records = ([json.loads(raw) for raw in staged[name].splitlines() if raw.strip()]
+        records = ([json.loads(raw) for raw in jsonl_lines(staged[name]) if raw.strip()]
                    if name in staged else _read_cold_records(path, name))
         replacements, changed = {}, False
         for envelope in records:

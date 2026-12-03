@@ -1931,6 +1931,16 @@ def test_jsonl_lines_only_split_on_physical_lf() -> None:
     assert jsonl_lines('{"a": 1}\r\n') == ('{"a": 1}',)
 
 
+def test_jsonl_file_read_preserves_bare_cr_within_physical_row(tmp_path):
+    from agent_py_agent.agent.common.json_io import read_jsonl_objects_report
+
+    path = tmp_path / "records.jsonl"
+    path.write_bytes(b'{"left":\r1}\r\n{"right":2}')
+    report = read_jsonl_objects_report(path)
+    assert not report.load_errors
+    assert report.records == [{"left": 1}, {"right": 2}]
+
+
 # LLM: 会话账本是子代理 transcript 的权威来源；带 Unicode 行分隔字符的正文必须能读回，
 # 且读取报告不能出现 load_errors（load_errors 会让 append_message_once 抛 DataCorruptionError）。
 # 函数用途: 验证带 NEL/U+2028/U+2029 的消息可写可读且不产生损坏报告。

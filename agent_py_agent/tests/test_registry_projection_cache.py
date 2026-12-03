@@ -270,6 +270,37 @@ def test_incremental_append_parses_only_new_lines_and_keeps_multi_root_warm(tmp_
     assert len(loads) == 1
 
 
+def test_jsonl_registry_paths_preserve_unicode_separators_and_physical_row_numbers(tmp_path):
+    name = "一\u0085二\u2028三\u2029四"
+    original = json.dumps({"artifact_id": "a", "metadata": {"display_name": name}}, ensure_ascii=False)
+    path = registry.registry_path(tmp_path)
+    path.parent.mkdir(parents=True)
+    path.write_bytes((original + "\r\n").encode("utf-8"))
+    first = registry.latest_artifact_records_report(tmp_path)
+    assert not first.errors and first.records["a"].metadata["display_name"] == name
+
+    latest = json.dumps({"artifact_id": "a", "metadata": {"display_name": name + "更新"}}, ensure_ascii=False)
+    with path.open("ab") as handle:
+        handle.write(latest.encode("utf-8"))  # 合法末行可以没有终止 LF。
+    updated = registry.latest_artifact_records_report(tmp_path)
+    assert not updated.errors and updated.records["a"].metadata["display_name"] == name + "更新"
+    identity = cache.trusted_root_identity(tmp_path)
+    raw = path.read_bytes().decode("utf-8")
+    assert cache.registry_projection(identity, raw) == cache.parse_registry_projection(raw)
+    bounded = registry.latest_artifact_records_report(tmp_path, max_bytes=2048, max_rows=2)
+    assert bounded.rows_read == 2 and not bounded.errors and bounded.records == updated.records
+    assert registry.artifact_metadata_record_exists(tmp_path, artifact_id="a",
+        required_metadata={"display_name": name})
+
+    with path.open("ab") as handle:
+        handle.write(b"\n{")
+    full = registry.latest_artifact_records_report(tmp_path)
+    bounded = registry.latest_artifact_records_report(tmp_path, max_bytes=2048, max_rows=3)
+    assert [error["line"] for error in full.errors] == [3]
+    assert [error["line"] for error in bounded.errors] == [3]
+    assert not bounded.records and bounded.rows_read == 3
+
+
 # LLM: 多root长路径identity与空投影容器必须计入_CACHE_BYTES，防止大量空或短账本根突破内存预算。
 # 函数用途: 验证多root键开销纳入LRU字节核算且空投影共享_EMPTY_PROXY。
 def test_multi_root_identity_cost_and_empty_proxy_reuse():

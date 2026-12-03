@@ -12,6 +12,7 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from types import MappingProxyType
 
+from ..common.json_io import jsonl_lines
 from ..common.mapping_types import is_structured_mapping
 from ..common.nofollow_fs import (
     _portable_directory,
@@ -19,7 +20,7 @@ from ..common.nofollow_fs import (
     open_directory_beneath,
 )
 
-PARSER_VERSION = 3
+PARSER_VERSION = 4
 # 产物登记表解析投影进程内LRU缓存的总字节预算上限
 CACHE_MAX_BYTES = 8 * 1024 * 1024
 _CACHE = OrderedDict()
@@ -140,10 +141,10 @@ def detached_payload(value):
     return _map_tree(value, freeze=False)
 
 
-# LLM: 一次splitlines和每非空行一次loads；坏行保留原异常构造参数，预聚合最新有效记录与诊断行。
+# LLM: 每个非空物理行只解析一次；坏行保留原异常构造参数，预聚合最新有效记录与诊断行。
 # 函数用途: 从完整raw生成不可变JSONL投影，并累计每行的实际结构字节。
 def parse_registry_projection(raw: str) -> RegistryProjection:
-    lines = raw.splitlines()
+    lines = jsonl_lines(raw)
     rows, latest, diagnostics = [], {}, []
     for number, line in enumerate(lines, 1):
         if not line.strip():
@@ -170,7 +171,7 @@ def parse_registry_projection(raw: str) -> RegistryProjection:
 # 函数用途: 只解析新增尾行并增量累加驻留字节，不重新遍历旧metadata。
 def _append_registry_projection(base: RegistryProjection, raw: str) -> RegistryProjection:
     suffix = raw[len(base.raw):]
-    lines = suffix.splitlines()
+    lines = jsonl_lines(suffix)
     if not lines:
         return base
     new_rows = []

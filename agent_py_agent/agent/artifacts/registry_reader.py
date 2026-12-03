@@ -6,7 +6,7 @@
 from __future__ import annotations
 
 import json
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -36,7 +36,7 @@ class RegistryReadContext:
 # 函数用途: 解析调用方已经安全读取的 JSONL 行，并返回每个 artifact_id 的最新记录和坏行诊断。
 def latest_records_from_lines(
     path: Path,
-    lines: list[str],
+    lines: Iterable[str],
     record_from_payload: Callable[[object], Any],
     *,
     initial_errors: list[dict[str, Any]] | None = None,

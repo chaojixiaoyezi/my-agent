@@ -424,14 +424,18 @@ def test_retention_combines_archive_and_redaction_in_the_same_month(tmp_path):
     service, aged, _ = terminal_case(tmp_path)
     service.compact_terminal_candidates()
     other = service.observe(replace(_user_observation(message_id="other"), subject_key="another.old"))
-    other = service.transition(other.candidate_id, "rejected", reviewer="test")
+    review_note = "一\u0085二\u2028三\u2029四"
+    other = service.transition(other.candidate_id, "rejected", reviewer="test", review_note=review_note)
     with service._locked_candidates():
         rows = service._load_unlocked()
         rows = [replace(row, updated_at=aged.updated_at) if row.candidate_id == other.candidate_id else row for row in rows]
         module._write_candidates_unlocked(service.path, rows, admission=module._NullAdmission())
     assert service.delete_terminal([aged.candidate_id]) == 1
     assert service.get(aged.candidate_id).content == ""
-    assert service.get(other.candidate_id).source_message_refs == other.source_message_refs
+    hydrated = service.get(other.candidate_id)
+    assert hydrated.cold_detail_ref
+    assert hydrated.source_message_refs == other.source_message_refs
+    assert hydrated.review_note == review_note
 
 
 # LLM: 每次回热/归档会留下旧不可变版本；正式硬删除必须扫描所有月份和旧版本而非只追当前ref。

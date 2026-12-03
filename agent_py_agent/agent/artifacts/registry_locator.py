@@ -7,7 +7,7 @@ import os
 from contextlib import contextmanager
 from pathlib import Path
 
-from ..common.json_io import locked_json_path
+from ..common.json_io import jsonl_lines, locked_json_path
 from ..common.nofollow_fs import (
     _portable_directory,
     _supports_dir_fd,
@@ -181,7 +181,7 @@ def discover(owner, store, owner_id):
             if len(raw) > _REGISTRY_DISCOVERY_MAX_BYTES:
                 raise ValueError('ARTIFACT_REGISTRY_READ_BUDGET')
             records, bad = latest_records_from_lines(root / REGISTRY_RELATIVE_PATH,
-                raw.decode('utf-8').splitlines(), _record_from_payload)
+                jsonl_lines(raw.decode('utf-8')), _record_from_payload)
             if bad:
                 raise ValueError('ARTIFACT_REGISTRY_UNREADABLE')
             publications.extend((root, record) for record in records.values() if record.run_id == run_id)
@@ -262,7 +262,7 @@ def discover_main(owner, store, owner_id, runtime=None):
             if len(raw) > _REGISTRY_DISCOVERY_MAX_BYTES:
                 raise ValueError('ARTIFACT_REGISTRY_READ_BUDGET')
             records, bad = latest_records_from_lines(root / REGISTRY_RELATIVE_PATH,
-                raw.decode('utf-8').splitlines(), _record_from_payload)
+                jsonl_lines(raw.decode('utf-8')), _record_from_payload)
             if bad:
                 raise ValueError('ARTIFACT_REGISTRY_UNREADABLE')
             publications.extend((root, record) for record in records.values()

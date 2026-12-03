@@ -84,7 +84,8 @@ def test_legacy_locator_progress_is_bounded_no_eof_rescan_and_new_highwater(tmp_
         (directory / 'task.json').write_text(json.dumps({'id': run_id, 'owner': 'local/main', 'agent_run_workspace_dir': str(root)}))
         if number == 0:
             (directory / 'task.json').write_text('{broken')
-        record = register_artifact(ArtifactRegistration(root, path, run_id=run_id, task_id='parent', agent_id='local/main'))
+        record = register_artifact(ArtifactRegistration(root, path, run_id=run_id, task_id='parent',
+            agent_id='local/main', metadata={'display_name': '原\u0085产\u2028物\u2029登记'}))
         records.append(record)
     # 模拟升级前登记：清除派生定位，不碰原registry或内容。
     with registry_locator.connection(owner) as db:
@@ -299,7 +300,7 @@ def test_main_registry_discovery_bounded_and_unproven_links_remain_unknown(backg
         db.execute("UPDATE agent_runs SET role='main' WHERE run_id=?", ('observed-' + task.task_id,))
         db.commit()
     record = register_artifact(ArtifactRegistration(root, path, run_id='observed-' + task.task_id,
-        task_id=task.task_id, agent_id=services.owner_id))
+        task_id=task.task_id, agent_id=services.owner_id, metadata={'display_name': '原\u0085产\u2028物\u2029登记'}))
     store = services.host.conversation_store
     source = SimpleNamespace(home=services.owner_home, store=store, owner=services.owner_id, repo=runtime)
     # 原主任务缺 TaskLink 时不可将现有子run登记当全量覆盖证明。

@@ -39,6 +39,7 @@ def _publish(services, task, *, artifact_id="", registry_root=None):
             mime_type="application/json",
             source="write_file",
             status="ready",
+            metadata={"display_name": "原\u0085产\u2028物\u2029登记"},
         )
     )
     store.tasks.bind(
