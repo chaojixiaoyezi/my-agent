@@ -18,13 +18,13 @@ from typing import Any, Literal
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, fast_replace, slot_setter
 from ..contracts.idempotency import operation_idempotency_key
+from ..contracts.tool_choice import ToolChoice, ToolChoiceMode
 from .input_schema import clone_json_value
 from .versioned_input_decoder import canonical_error_contract as error_contract
 
 SourceProtocol = Literal["native", "text"]
 ToolCapabilityStatus = Literal["supported", "unsupported", "unknown"]
 _TOOL_CAPABILITY_STATUSES = frozenset({"supported", "unsupported", "unknown"})
-ToolChoiceMode = Literal["auto", "required", "specific", "none"]
 ToolResultStatus = Literal[
     "succeeded",
     "failed",
@@ -45,52 +45,7 @@ _TOOL_RESULT_STATUSES = frozenset(
     }
 )
 _SOURCE_PROTOCOLS = frozenset({"native", "text"})
-_TOOL_CHOICE_MODES = frozenset({"auto", "required", "specific", "none"})
 _LIVE_PROMPT_PROJECTION_KEY = "live_prompt_projection"
-
-
-@fast_frozen
-@dataclass(frozen=True, slots=True)
-class ToolChoice:
-    """Provider-independent tool selection for one model turn."""
-
-    mode: ToolChoiceMode = "auto"
-    tool_name: str = ""
-    reason: str = ""
-
-    def __post_init__(self) -> None:
-        mode = str(self.mode or "").strip().lower()
-        name = str(self.tool_name or "").strip()
-        if mode not in _TOOL_CHOICE_MODES:
-            raise ValueError(f"invalid tool choice mode: {mode}")
-        if mode == "specific" and not name:
-            raise ValueError("specific tool choice requires tool_name")
-        if mode != "specific" and name:
-            raise ValueError(f"{mode} tool choice cannot carry tool_name")
-        _set_choice_mode(self, mode)
-        _set_choice_tool_name(self, name)
-        _set_choice_reason(self, str(self.reason or "").strip())
-
-    @classmethod
-    def auto(cls, reason: str = "") -> ToolChoice:
-        return cls("auto", reason=reason)
-
-    @classmethod
-    def required(cls, reason: str = "") -> ToolChoice:
-        return cls("required", reason=reason)
-
-    @classmethod
-    def specific(cls, tool_name: str, reason: str = "") -> ToolChoice:
-        return cls("specific", tool_name=tool_name, reason=reason)
-
-    @classmethod
-    def none(cls, reason: str = "") -> ToolChoice:
-        return cls("none", reason=reason)
-
-
-_set_choice_mode = slot_setter(ToolChoice, "mode")
-_set_choice_tool_name = slot_setter(ToolChoice, "tool_name")
-_set_choice_reason = slot_setter(ToolChoice, "reason")
 
 
 @fast_frozen

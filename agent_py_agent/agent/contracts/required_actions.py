@@ -11,9 +11,12 @@ import hashlib
 import json
 from collections.abc import Iterable
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
-from ..tooling.runtime_contracts import ToolCall, ToolChoice, ToolResult
+from .tool_choice import ToolChoice
+
+if TYPE_CHECKING:
+    from ..tooling.runtime_contracts import ToolCall, ToolResult
 
 _ACTION_STATUSES = frozenset(
     {
