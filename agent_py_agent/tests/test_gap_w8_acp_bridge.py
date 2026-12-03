@@ -16,6 +16,7 @@ from agent_py_agent.agent.business_spaces.v13_store import V13Store
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.gateway_parts.business_api import bind_business_context
 from agent_py_agent.agent.gateway_parts.business_api_v13 import V13Call
+from agent_py_agent.agent.settings.defaults import default_config_int
 from agent_py_agent.tests.test_gap_w2_intercept_actions import (
     native_owner_runtime as native_owner_runtime,
 )
@@ -154,6 +155,7 @@ def environment(tmp_path):
         host.config = SimpleNamespace(business_spaces_enabled=True, acp_bridge_enabled=True,
             acp_bridge_agents={'fake': {'command': [sys.executable, str(fixture), *flags],
                 'env_allowlist': [], 'display_name': '测试代理'}},
+            request_timeout=default_config_int('request_timeout'),
             tool_read_max_chars=131072, mcp_max_line_chars=1048576)
         host.capability_config = SimpleNamespace(tool_approval_timeout_seconds=5)
         clock = [1000.0]
@@ -252,6 +254,34 @@ def test_prompt_idempotency_cancel_and_completed_race(environment):
     wait_event(call, sid, 'turn_completed', turn_id=turn['turn_id'])
     result = call('cancel_turn', {'session_id': sid, 'turn_id': turn['turn_id']})
     assert result['state'] == 'completed'
+
+
+def test_inflight_duplicate_uses_current_request_timeout(environment, monkeypatch):
+    call, host, _ = environment()
+    call('catalog')
+    bridge = host._gap158_acp_bridge
+    execute = bridge._execute
+    waits = []
+    params = {'agent_id': 'fake', 'project_root': 'project'}
+    key = 'inflight-create-key'
+
+    def timeout_wait(timeout):
+        waits.append(timeout)
+        return False
+
+    def retry_before_receipt(invocation, action, store):
+        active = next(iter(bridge.operations.values()))
+        monkeypatch.setattr(active['done'], 'wait', timeout_wait)
+        host.config.request_timeout = 37
+        with pytest.raises(BusinessError) as error:
+            call('create', params, key=key)
+        assert error.value.code == 'OUTCOME_UNKNOWN'
+        return execute(invocation, action, store)
+
+    monkeypatch.setattr(bridge, '_execute', retry_before_receipt)
+    result = call('create', params, key=key)
+    assert call('create', params, key=key) == result
+    assert waits == [37]
 
 
 @pytest.mark.parametrize('decision,option', [('approved', 'allow'), ('denied', 'deny'), ('expired', None)])
@@ -689,7 +719,7 @@ class LoopbackTransport(MemoryTransport):
     def request(self, method, params, *, timeout, authority_check=None):
         if authority_check:
             authority_check()
-        self.requests.append((method, params))
+        self.requests.append((method, params, timeout))
         if method in ('session/new', 'session/load'):
             return {'sessionId': 'fake-session'}
         if method == 'session/set_mode':
@@ -745,8 +775,10 @@ def test_in_memory_bridge_sequence_retains_idempotency_and_live_ensure(environme
     assert not call('create', params)['created'] and len(launches) == 1
     sid = first['session']['session_id']
     assert call('config.set', {'session_id': sid, 'key': 'mode', 'value': 'code'})['state'] == 'pending_next_turn'
+    host.config.request_timeout = 41
     turn = prompt(call, sid, 'hello')
     wait_event(call, sid, 'turn_completed', turn_id=turn['turn_id'])
+    assert [timeout for method, _, timeout in launches[0].requests if method == 'session/prompt'] == [41]
     states = [item['data']['state'] for item in call('events', {'session_id': sid, 'after_seq': 0})['events']
               if item['kind'] == 'config_state' and 'state' in item['data']]
     assert states == ['pending_next_turn', 'command_ack', 'observed']

@@ -286,7 +286,7 @@ class AcpBridge:
                 active = {'done': threading.Event(), 'error': None}
                 self.operations[operation_key] = active
         if not creator:
-            if not active['done'].wait(getattr(self.host.config, 'request_timeout', 120)):
+            if not active['done'].wait(self.host.config.request_timeout):
                 raise BusinessError('OUTCOME_UNKNOWN')
             replay = self._replay(call, store, digest)
             if replay is not None:
@@ -654,7 +654,7 @@ class AcpBridge:
             self._apply_config(session, transport, generation, authority)
             # resource_link 是业务 DTO 的名字，ACP v1 的 wire 类型为 resource_link，同字段直接传递。
             response = transport.request('session/prompt', {'sessionId': acp_id,
-                'prompt': content}, timeout=getattr(self.host.config, 'request_timeout', 120),
+                'prompt': content}, timeout=self.host.config.request_timeout,
                 authority_check=authority)
             if type(response) is not dict or type(response.get('stopReason')) is not str:
                 raise MCPError('ACP 回合响应无效', code='MCP_PROTOCOL_ERROR')
@@ -856,7 +856,7 @@ class AcpBridge:
         except Exception as exc:
             raise BusinessError('PATH_OUTSIDE_WORKSPACE') from exc
         anchor, file_parts = target.anchor, target.parts[1:]
-        limit = getattr(self.host.config, 'tool_read_max_chars', 100000)
+        limit = self.host.config.tool_read_max_chars
         with locked_private_directory(self.owner_home, relative_parts=('data', 'business_v13'), lock_name='.acp-files.lock'), session.lock:
             if generation is not None and (getattr(session, 'generation', None) != generation or session.closing):
                 raise BusinessError('RESOURCE_NOT_FOUND')
