@@ -10,6 +10,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
+from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.tests.test_mega_business_api_actions import (  # noqa: F401
@@ -367,6 +368,16 @@ def test_managed_submit_refuses_before_receipt_or_queue(portal, scenario, code):
     status, result = _call(portal, "sessions.submit", params, **options)
     assert status in {400, 403} and result["error"]["code"] == code, result
     assert result["effect_outcome"] == "not_started"
+    if scenario == "disabled":
+        assert status == 403 and result["error"]["retryable"] is False
+        receipt = ToolResult(
+            call_id=result["request_id"], tool_name="sessions.submit", status="failed",
+            error_code=result["error"]["code"], effect_outcome=result["effect_outcome"],
+        ).to_dict()
+        assert receipt["error_category"] == "permission"
+        assert receipt["recommended_action"] == "report_blocker"
+        assert receipt["retryable"] is False
+        assert "管理员" in receipt["recovery_hint"]
     assert not list(server.paths.inbox.glob("*.json"))
     assert not list((server.paths.root / "input_receipts").glob("*.json"))
 

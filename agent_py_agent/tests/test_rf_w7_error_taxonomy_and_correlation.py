@@ -5,13 +5,14 @@ from __future__ import annotations
 import json
 import logging
 from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
 from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input as wait_input
-from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+from agent_py_agent.agent.contracts.error_taxonomy import _register_error_contracts, error_contract
 from agent_py_agent.agent.conversation.background_history_seed import (
     BackgroundHistoryUnavailableError,
 )
@@ -27,6 +28,24 @@ from agent_py_agent.tests.test_wake_attempt_wiring import (
 
 _SOURCE = {"context": "subagents.load_root_index", "error_type": "SubagentRunIndexUnavailable",
            "category": "runtime_error", "error_code": "INDEX_PARTIAL", "sqlite_error_code": 11}
+
+
+def test_duplicate_error_contract_rejects_whole_registration():
+    original = error_contract("USER_DISABLED")
+    conflict = replace(original, category="state", recommended_action="change_strategy")
+    other = error_contract("UNKNOWN_ERROR")
+    first, second = {original.code: original}, {other.code: other, conflict.code: conflict}
+    registry = {}
+
+    with pytest.raises(ValueError, match="USER_DISABLED"):
+        _register_error_contracts(registry, first, second)
+    assert registry == {}
+
+    _register_error_contracts(registry, first)
+    with pytest.raises(ValueError, match="USER_DISABLED"):
+        _register_error_contracts(registry, second)
+    assert registry == first
+    assert registry[original.code] is original
 
 
 def _history_error(count=17):

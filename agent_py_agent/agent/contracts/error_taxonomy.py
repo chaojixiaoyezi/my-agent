@@ -27,6 +27,7 @@
 from __future__ import annotations
 
 import re
+from collections.abc import Mapping
 from dataclasses import dataclass
 from enum import Enum
 
@@ -67,7 +68,25 @@ class ErrorContract:
     recovery_hint: str
 
 
-ERROR_CONTRACTS: dict[str, ErrorContract] = {
+def _register_error_contracts(
+    registry: dict[str, ErrorContract], *groups: Mapping[str, ErrorContract],
+) -> None:
+    """先核对整批声明，再登记，避免重复码覆盖或部分写入。"""
+    pending: dict[str, ErrorContract] = {}
+    for group in groups:
+        for code, contract in group.items():
+            if code in registry or code in pending:
+                raise ValueError(f"错误码重复登记：{code}")
+            if code != contract.code:
+                raise ValueError(f"错误码键与合同不一致：{code} != {contract.code}")
+            pending[code] = contract
+    registry.update(pending)
+
+
+ERROR_CONTRACTS: dict[str, ErrorContract] = {}
+
+
+_register_error_contracts(ERROR_CONTRACTS, {
     "BACKGROUND_ROOTS_CONTINUE": ErrorContract(
         code="BACKGROUND_ROOTS_CONTINUE", category="notice", retryable=False,
         recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
@@ -385,7 +404,8 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
                        "以tasks.assign交给它；确需新身份时，对已不再需要的助手执行background_agents.retire(disposition=drain，不取消在途任务)释放名额，"
                        "退役其它会话创建的助手前先征得用户确认。不转前台、换owner或停止无关任务绕过限制。"),
     ),
-    **{code: ErrorContract(
+}, {
+    code: ErrorContract(
         code=code, category="contract", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="原参数或能力声明不满足合同；核对结构化错误及准确schema，修正后沿原入口提交，不删约束、改身份或盲目重试。",
@@ -397,19 +417,22 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         "TEST_UNSUPPORTED", "WORKFLOW_CONCURRENCY_UNSUPPORTED",
         "WORKFLOW_FOREACH_AGENT_TASK_UNSUPPORTED", "WORKFLOW_INPUT_BUDGET_INVALID",
     )},
-    **{code: ErrorContract(
+{
+    code: ErrorContract(
         code=code, category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
         recovery_hint="原宿主拒绝当前调用范围；核对准确owner、能力及授权快照，沿原受控入口申请，不换工具、路径或身份绕过。",
     ) for code in (
         "BROKER_EXECUTION_DENIED", "BROKER_SCOPE_DENIED", "CAPABILITY_PATH_OUTSIDE_OWNER_SCOPE",
     )},
-    **{code: ErrorContract(
+{
+    code: ErrorContract(
         code=code, category="configuration", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
         recovery_hint="原安全控制所需凭据不可用；通过准确的宿主安全入口恢复，不在普通聊天收集秘密、借用其他账号或降级绕过。",
     ) for code in ("IM_CONTROL_CREDENTIAL_UNAVAILABLE", "LOCAL_CREDENTIAL_REQUIRED")},
-    **{code: ErrorContract(
+{
+    code: ErrorContract(
         code=code, category="state", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="原状态、版本或目标与当前请求不一致；读取准确记录并保留已有执行事实，修正后由原入口继续，不补造状态或重放旧控制。",
@@ -420,12 +443,14 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         "RESOURCE_NOT_FOUND", "SCHEDULER_MISFIRE_GRACE_EXPIRED", "SCHEDULER_TASK_UNAVAILABLE",
         "WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING",
     )},
-    **{code: ErrorContract(
+{
+    code: ErrorContract(
         code=code, category="resource", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="原资源或输入预算已达上限；核对当前用量与真实运行，按既有策略等待或缩小工作，不拆身份、修改策略或重放已开始业务。",
     ) for code in ("GATEWAY_HTTP_BUSY", "WORKFLOW_ANALYSIS_INPUT_OVER_BUDGET", "WORKFLOW_RUN_QUEUE_FULL")},
-    **{code: ErrorContract(
+{
+    code: ErrorContract(
         code=code, category="execution", retryable=False,
         recommended_action=RecoveryAction.MANUAL_REVIEW.value,
         recovery_hint="原执行、投递、写入或退出结果需要核实；沿准确调用读取原回执及实际状态，确认前不重放、补写成功或擅自释放资源。",
@@ -438,7 +463,8 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         "IM_INTERACTION_DISPATCH_UNCONFIRMED", "OUTCOME_UNKNOWN", "RUNNER_WORKER_EXIT_UNCONFIRMED",
         "SCRIPT_CLEANUP_ERROR", "TARGET_DELIVERY_IO_ERROR",
     )},
-    **{code: ErrorContract(
+{
+    code: ErrorContract(
         code=code, category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="原来源、宿主或可信读取不可用；保留待恢复工作并核对准确来源及原错误，不把未知当空数据、不补造身份或自动重放写入。",
@@ -451,6 +477,7 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         "IM_INTERACTION_HOST_UNAVAILABLE", "PARENT_WAIT_LOAD_ERROR", "SANDBOX_RESOURCE_GUARD_FAILED",
         "TOOL_REFERENCE_READ_FAILED", "WORKFLOW_CONCURRENCY_IDENTITY_UNAVAILABLE",
     )},
+{
     "VAPID_SUBJECT_REQUIRED": ErrorContract(
         code="VAPID_SUBJECT_REQUIRED", category="configuration", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
@@ -461,11 +488,13 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="文件或目录已变化，旧快照及分页游标失效；重新读取目标取得新快照，不重放旧游标或据旧结果执行写入。",
     ),
-    **{reason.value: ErrorContract(
+}, {
+    reason.value: ErrorContract(
         code=reason.value, category='state', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='恢复资格未获原权威事实确认；核对源版本、原尝试及交接引用，不解释文案、不重放未知操作，claim 时须重新校验。',
     ) for reason in RecoveryBlockReason},
+{
     'SCHEDULER_EXECUTION_TARGET_UNAVAILABLE': ErrorContract(
         code='SCHEDULER_EXECUTION_TARGET_UNAVAILABLE', category='state', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -486,7 +515,8 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint='当前定义已换代；旧运行仅收自身历史，不改新定义的启停、下一次时间、结果、检查点或退避，也不重放已开始的业务。',
     ),
-    **{code: ErrorContract(
+}, {
+    code: ErrorContract(
         code=code, category='contract', retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value, recovery_hint=hint,
     ) for code, hint in (
@@ -497,6 +527,7 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         ('HOST_EXCLUSIVE_ROOT_REQUIRED', '宿主来源投影缺少可信规范数据根；由原宿主提供布局，不猜 HOME 或当前目录。'),
         ('HOST_EXCLUSIVE_SOURCE_INVALID', '宿主配置来源路径不合法；核对原来源引用，不能通过忽略保护路径继续执行。'),
     )},
+{
     "SCHEDULER_HISTORY_INDEX_PENDING": ErrorContract(
         code="SCHEDULER_HISTORY_INDEX_PENDING", category="state", retryable=False,
         recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
@@ -4442,11 +4473,11 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.MANUAL_REVIEW.value,
         recovery_hint="本会话同时有多个等待确认的操作，系统不猜测目标；先用 /stop 收口当前回合，再重新发起。",
     ),
-}
+})
 
 
 # 2026-11-05：W1 统一登记能力包 MCP、构建与外部导入错误；恢复建议不授予启用、导入或自动重放权。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "PACK_MCP_DISABLED": ErrorContract(
         code="PACK_MCP_DISABLED", category="configuration", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -4522,7 +4553,7 @@ ERROR_CONTRACTS.update({
 
 # 2026-11-19：Conveyor M04 登记两个首次以结构化字段发出的码。L21：Goal 续跑被扣下是待核暂停状态，分类不授予自动续跑、重放或改写目标的权限；
 #   L22：嵌套 shell 拒绝只作 SANDBOX_UNAVAILABLE 的 inner_code，外码不变，分类不授予放宽执行环境的权限。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "GOAL_CONTINUATION_WITHHELD": ErrorContract(
         code="GOAL_CONTINUATION_WITHHELD", category="state", retryable=False,
         recommended_action=RecoveryAction.MANUAL_REVIEW.value,
@@ -4604,12 +4635,14 @@ __all__ = [
 # ---- 决策与审计控制（2026-09-25 决策线追加）：独立块，合并冲突时整块保留，不与上方表格交错 ----
 # LLM: 这三个码只由 user_config（自调等待时间越界）、audit_records（审计无权）、admin_controls（非管理员或越权写）产生；
 #   都是确定的权限/范围事实，不能靠换参数或重放绕过。改文案须同步对应工具与 test_decision_audit_controls。
-ERROR_CONTRACTS.update({
-    **{code: ErrorContract(code=code, category="state", retryable=False,
+_register_error_contracts(ERROR_CONTRACTS,
+{
+    code: ErrorContract(code=code, category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="最终回复的真实调用来源或用途不可验证，未作为公开回执采用；核对原 request/run/task/attempt 与调用账，不重放已执行工具或从正文补身份。")
        for code in ("MODEL_RESPONSE_PROVENANCE_MISSING", "MODEL_RESPONSE_PROVENANCE_MISMATCH",
                     "MODEL_RESPONSE_PURPOSE_MISMATCH")},
+{
     "BACKGROUND_RECEIPT_CONTRACT_INVALID": ErrorContract(
         code="BACKGROUND_RECEIPT_CONTRACT_INVALID", category="validation", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -4626,20 +4659,24 @@ ERROR_CONTRACTS.update({
         code="BACKGROUND_RECEIPT_CONTRACT_DISABLED", category="configuration", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="显式后台公开回执合同已被配置关闭，本次未进入业务执行；核对管理员开关或修改该任务的正式通知策略，不隐式发送原始收尾文本。"),
-    **{code: ErrorContract(code=code, category="permission", retryable=False,
+}, {
+    code: ErrorContract(code=code, category="permission", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="当前回合的宿主通道主体不可确认或与原来源冲突；本次未授权任务控制。核对准确原会话与根任务，不从模型属性补身份或改用管理员。")
        for code in ("CHANNEL_ACTOR_IDENTITY_REQUIRED", "CHANNEL_ACTOR_IDENTITY_INVALID",
                     "CHANNEL_ACTOR_IDENTITY_CONFLICT", "CHANNEL_ACTOR_SCOPE_MISMATCH")},
-    **{code: ErrorContract(code=code, category="permission", retryable=False,
+{
+    code: ErrorContract(code=code, category="permission", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="只允许准确原创建者管理；本群代清理还需要完整实时成员证明。查询失败不代表离开，不能改用名字、模型声明或其它owner绕过。")
        for code in ("SCHEDULER_MEMBERSHIP_UNAVAILABLE", "SCHEDULER_CURRENT_MEMBER_REQUIRED", "SCHEDULER_CREATOR_STILL_MEMBER")},
     # Skill迁移必须按稳定码与双端grant处理，不能用模型的成功文案替代真实提交。
-    **{code: ErrorContract(code=code, category="permission", retryable=False,
+{
+    code: ErrorContract(code=code, category="permission", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="核对当前owner、精确清单与双端本人确认；保留原引用查询，不换身份、路径或操作编号绕过权限/容量与一次复刻限制。")
        for code in ('SKILL_TRANSFER_ARGUMENTS_INVALID', 'SKILL_TRANSFER_CLONE_ALREADY_USED', 'SKILL_TRANSFER_DISABLED', 'SKILL_TRANSFER_GUARD_BLOCKED', 'SKILL_TRANSFER_MANIFEST_INVALID', 'SKILL_TRANSFER_MEMBERSHIP_UNAVAILABLE', 'SKILL_TRANSFER_MEMORY_MANIFEST_INVALID', 'SKILL_TRANSFER_MEMORY_NOT_EXPORTABLE', 'SKILL_TRANSFER_NAME_CONFLICT', 'SKILL_TRANSFER_NOT_AUTHORIZED', 'SKILL_TRANSFER_OPERATION_CONFLICT', 'SKILL_TRANSFER_OWNER_INVALID', 'SKILL_TRANSFER_PENDING_LIMIT', 'SKILL_TRANSFER_REFERENCE_INVALID', 'SKILL_TRANSFER_RESOURCE_INVALID', 'SKILL_TRANSFER_SECRET_BLOCKED', 'SKILL_TRANSFER_SNAPSHOT_INVALID', 'SKILL_TRANSFER_SOURCE_CHANGED', 'SKILL_TRANSFER_SOURCE_NOT_EXPORTABLE', 'SKILL_TRANSFER_TOO_LARGE', 'SKILL_TRANSFER_UNAVAILABLE')},
+{
     "SCHEDULER_NOT_AUTHORIZED": ErrorContract(
         code="SCHEDULER_NOT_AUTHORIZED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -4679,7 +4716,7 @@ ERROR_CONTRACTS.update({
 # ---- 子代理带图（第 14 条，2026-10-02 ef）：独立块，合并冲突时整块保留，不与上方表格交错 ----
 # LLM: 两个码只由 orchestration/input_media_refs.bind_subagent_input_media 产生，都是创建前整批 not_started；
 #   DISABLED 是结构化开关事实，INVALID 可按回执里的 invalid_media_refs 修正后重试。改文案须同步 test_subagent_input_media。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "SUBAGENT_INPUT_MEDIA_DISABLED": ErrorContract(
         code="SUBAGENT_INPUT_MEDIA_DISABLED",
         category="orchestration",
@@ -4706,7 +4743,7 @@ ERROR_CONTRACTS.update({
 # ---- learnpack 打包（2026-10-06 3a）：独立块，合并冲突时整块保留，不与上方表格交错 ----
 # LLM: 这些码只由 capability/package_build 与 tooling/package_build_tool 产生，失败时都没有写任何东西（not_started）。
 #   改文案须同步 test_package_build 与 test_package_build_tool。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "PACKAGE_BUILD_DECLARATION_INVALID": ErrorContract(
         code="PACKAGE_BUILD_DECLARATION_INVALID", category="tool", retryable=True,
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
@@ -4747,7 +4784,7 @@ ERROR_CONTRACTS.update({
 
 # ---- learnpack 安装（2026-10-06 3a）：独立块，合并冲突时整块保留 ----
 # LLM: 只由 tooling/package_install_tool 与 capability/learnpack_service 产生；改文案须同步 test_learnpack_install。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "PACKAGE_INSTALL_NOT_SELF_BUILT": ErrorContract(
         code="PACKAGE_INSTALL_NOT_SELF_BUILT", category="permission", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -4797,7 +4834,7 @@ ERROR_CONTRACTS.update({
 
 
 # LLM: 原通道、资源和调度入口的错误统一进既有分类表；恢复说明不授予权限，供应商未知写入不得自动重放。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "NETWORK_ACCESS_DISABLED": ErrorContract(
         code="NETWORK_ACCESS_DISABLED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
@@ -4806,17 +4843,20 @@ ERROR_CONTRACTS.update({
         code="CREDENTIAL_INPUT_CANCELLED", category="state", retryable=False,
         recommended_action=RecoveryAction.NONE.value,
         recovery_hint="原私人凭据输入已取消、过期或任务结束；不要继续使用旧引用，也不要在群里索取明文。"),
-    **{code: ErrorContract(code=code, category='validation', retryable=False,
+}, {
+    code: ErrorContract(code=code, category='validation', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value, recovery_hint=hint)
         for code, hint in (
             ('TOOL_PROGRAM_INVALID', '有限只读程序缺少原执行上下文或结构无效；不能直调handler、换身份或执行任意代码。'),
             ('TOOL_PROGRAM_INCOMPLETE', '程序有失败、取消、权限拒绝或预算缺口；核对calls与coverage，不能把空页或部分结果当完整成功。'),
         )},
+{
     "CREDENTIAL_INPUT_UNAVAILABLE": ErrorContract(
         code="CREDENTIAL_INPUT_UNAVAILABLE", category="configuration", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
         recovery_hint="凭据卡未完成；按安全诊断核查原任务、原群或本人私聊、加密和输入容量；不要把密码发成普通聊天消息。"),
-    **{code: ErrorContract(code=code, category=category, retryable=False,
+}, {
+    code: ErrorContract(code=code, category=category, retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value, recovery_hint=hint)
         for code, category, hint in (
             ('CREDENTIAL_TASK_NOT_ACTIVE', 'state', '原任务已结束或尚未活动，未发卡；只在原活动任务申请，不冒用其它任务。'),
@@ -4839,6 +4879,7 @@ ERROR_CONTRACTS.update({
             ('CHANNEL_CONTROL_PROVIDER_REJECTED', 'configuration', '平台明确拒绝原卡片；按provider_code核对字段格式或应用权限，未发送不等于运输未知。'),
             ('CHANNEL_CONTROL_AUTH_UNAVAILABLE', 'configuration', '宿主未取得发送卡片所需的通道认证；核对应用配置或认证服务，不借其它用户身份。'),
         )},
+{
     "CHANNEL_CONTROL_REJECTED": ErrorContract(
         code="CHANNEL_CONTROL_REJECTED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -4859,13 +4900,15 @@ ERROR_CONTRACTS.update({
         code="SCHEDULER_CONDITION_UNMET", category="state", retryable=False,
         recommended_action=RecoveryAction.NONE.value,
         recovery_hint="本轮规则的结构化依赖未完成、已过期或条件未满足，按计划跳过，不重试模型或补造依赖结果。"),
-    **{code: ErrorContract(code=code, category='state', retryable=False,
+}, {
+    code: ErrorContract(code=code, category='state', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='监控存储或控制不可验证；按诊断编号核查原账本，不能删除锁、换 owner 或重放已经开工的动作。')
        for code in ('SCHEDULER_STORE_UNREADABLE', 'SCHEDULER_STORE_INVALID_CONTENT', 'SCHEDULER_STORE_SCHEMA_MISMATCH',
                     'SCHEDULER_STORE_OWNER_MISMATCH', 'SCHEDULER_OWNER_MISMATCH', 'SCHEDULER_PERMISSION_DENIED',
                     'SCHEDULER_READ_ONLY', 'SCHEDULER_STORE_MISSING', 'SCHEDULER_RESOURCE_EXHAUSTED',
                     'SCHEDULER_CONTROL_FAILED', 'SCHEDULER_RUN_OUTCOME_UNKNOWN', 'SCHEDULER_CREATOR_UNRESOLVED')},
+{
     'SCHEDULER_STORE_BUSY': ErrorContract(code='SCHEDULER_STORE_BUSY', category='state', retryable=True,
         recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
         recovery_hint='只读快照持续变化，稍后重试同一查询；此事实不允许重新执行写控制或未知结果的运行。'),
@@ -4888,10 +4931,12 @@ ERROR_CONTRACTS.update({
         code="FEISHU_CLOUD_HTTP_ERROR", category="network", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="飞书云接口拒绝或未确认请求；核查应用权限、文档协作者、额度和原操作状态，未知写入先读回，不能重复追加。"),
-    **{code: ErrorContract(code=code, category='validation', retryable=False,
+}, {
+    code: ErrorContract(code=code, category='validation', retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint='供应商明确拒绝表格范围或工作表；核对准确sheet_id、range和values形状，再沿原任务修正参数，不误报资源权限。')
        for code in ('FEISHU_CLOUD_RANGE_INVALID', 'FEISHU_CLOUD_SHEET_NOT_FOUND')},
+{
     "FEISHU_CLOUD_RESPONSE_UNKNOWN": ErrorContract(
         code="FEISHU_CLOUD_RESPONSE_UNKNOWN", category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -4900,23 +4945,28 @@ ERROR_CONTRACTS.update({
         code="FEISHU_CLOUD_API_DENIED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
         recovery_hint="飞书 API 明确拒绝；请管理员核查应用接口权限和这份文档的协作者，不能改用其它 owner 的凭据绕过。"),
-    **{code: ErrorContract(code=code, category='permission', retryable=False,
+}, {
+    code: ErrorContract(code=code, category='permission', retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
         recovery_hint='无法证明当前本人或群的资源权限；核对准确文档、共享主体和操作权限，不借其它用户凭据或扩权。')
        for code in ('CLOUD_RESOURCE_PRINCIPAL_UNAVAILABLE', 'CLOUD_RESOURCE_PERMISSION_UNKNOWN',
                     'FEISHU_CLOUD_RESOURCE_FORBIDDEN', 'CLOUD_RESOURCE_RANGE_NOT_AUTHORIZED')},
-    **{code: ErrorContract(code=code, category='validation', retryable=False,
+{
+    code: ErrorContract(code=code, category='validation', retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint='资源映射或类型不可验证；核对准确来源和服务端返回，不用猜测编号继续写入。')
        for code in ('CLOUD_RESOURCE_MAPPING_INVALID', 'CLOUD_RESOURCE_TYPE_MISMATCH', 'FEISHU_CLOUD_RESOURCE_NOT_FOUND')},
-    **{code: ErrorContract(code=code, category='configuration', retryable=False,
+{
+    code: ErrorContract(code=code, category='configuration', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='宿主应用身份或接口 scope 不足；由管理员核查应用配置，不向模型提供秘密，不换其它 owner 绕过。')
        for code in ('FEISHU_CLOUD_SCOPE_REQUIRED', 'FEISHU_CLOUD_AUTH_INVALID')},
-    **{code: ErrorContract(code=code, category='network', retryable=False,
+{
+    code: ErrorContract(code=code, category='network', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='飞书接口限流、额度不足或暂不可用；先核对原操作。写结果未知时先读回，不自动重复追加。')
        for code in ('FEISHU_CLOUD_RATE_LIMITED', 'FEISHU_CLOUD_QUOTA_EXCEEDED', 'FEISHU_CLOUD_SERVICE_UNAVAILABLE')},
+{
     'FEISHU_CLOUD_REDIRECT_REFUSED': ErrorContract(code='FEISHU_CLOUD_REDIRECT_REFUSED', category='permission', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='带宿主认证的请求拒绝重定向；不得将 token 发往另一个地址，请管理员检查原官方入口。'),
@@ -4924,25 +4974,30 @@ ERROR_CONTRACTS.update({
 
 
 # LLM: 群授权门与事件登记的已知写前拒绝共享恢复合同；不能吞成 UNKNOWN_ERROR，也不因错误授予身份。
-ERROR_CONTRACTS.update({
-    **{code: ErrorContract(code=code, category='permission', retryable=False,
+_register_error_contracts(ERROR_CONTRACTS,
+{
+    code: ErrorContract(code=code, category='permission', retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
         recovery_hint='由当前群主或已核验邀请人使用 /group 明确授权；原群、实际操作者及能力范围必须一致，不借管理员或其它成员身份。停止取消仍走原入口。')
        for code in ('GROUP_AUTHORIZATION_REQUIRED', 'GROUP_AUTHORIZATION_NOT_AUTHORITY',
                     'GROUP_AUTHORIZATION_MEMBER_REQUIRED', 'GROUP_AUTHORIZATION_INVALID')},
-    **{code: ErrorContract(code=code, category='configuration', retryable=False,
+{
+    code: ErrorContract(code=code, category='configuration', retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='群授权、当前平台事实或部署配置不可核验；保留原任务与边界，请部署者检查，不自动放宽或关闭保护。')
        for code in ('GROUP_AUTHORIZATION_UNAVAILABLE', 'GROUP_AUTHORITY_UNAVAILABLE',
                     'EVENT_SOURCE_DISABLED', 'EVENT_SOURCE_UNAVAILABLE')},
-    **{code: ErrorContract(code=code, category='state', retryable=False,
+{
+    code: ErrorContract(code=code, category='state', retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint='原事件监控已经暂停、取消、更新或无法确认准确运行；本次副作用没有获准开始。读取原监控和执行状态，不自动重放或改用其它会话。')
        for code in ('SCHEDULER_EVENT_EFFECT_RETIRED', 'SCHEDULER_EFFECT_SOURCE_UNAVAILABLE')},
+{
     'GROUP_AUTHORIZATION_CONFLICT': ErrorContract(code='GROUP_AUTHORIZATION_CONFLICT', category='state', retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint='群授权版本已变化；重新 /group 查看准确状态后，由有权真人明确提交，不重放旧修改。'),
-    **{code: ErrorContract(code=code, category='permission', retryable=False,
+}, {
+    code: ErrorContract(code=code, category='permission', retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint='仅订阅当前群准确原消息证明的其他机器人；核对原引用、接收应用与来源类型。缺平台权限请部署者检查，不改用昵称、正文或其它 owner 绕过。')
        for code in ('EVENT_SOURCE_GROUP_REQUIRED', 'EVENT_SOURCE_SCOPE_UNVERIFIED', 'EVENT_SOURCE_SENDER_UNVERIFIED',
@@ -4952,32 +5007,34 @@ ERROR_CONTRACTS.update({
                     'FEISHU_SOURCE_MESSAGE_REQUIRED', 'FEISHU_OTHER_BOT_SOURCE_REQUIRED',
                     'FEISHU_BOT_GROUP_MEMBERSHIP_REQUIRED', 'FEISHU_GROUP_ROLES_UNVERIFIED',
                     'FEISHU_GROUP_MEMBERS_INCOMPLETE', 'FEISHU_OBSERVATION_SCOPE_MISMATCH', 'FEISHU_BOT_LOOP_SUPPRESSED')},
-})
+)
 
 
 # LLM: 推送错误由实际处理器证明未发送；专用禁网码保留permission分类，不归UNKNOWN或自动重复POST/借他人配置。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "REMOTE_AGENT_PUSH_NETWORK_DISABLED": ErrorContract(
         code="REMOTE_AGENT_PUSH_NETWORK_DISABLED", category="permission", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="当前任务或用户禁用网络，未发送远端推送；核对原宿主权限，不换入口、节点别名或他人身份绕过。"),
-    **{code: ErrorContract(code=code, category="permission", retryable=False,
+}, {
+    code: ErrorContract(code=code, category="permission", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="核对准确节点配置、Token范围和来源；不要放宽SSRF、借他人身份或把外部事件当作真人授权。")
        for code in ("REMOTE_PUSH_SOURCE_THREAD_DENIED", "REMOTE_PUSH_ENDPOINT_DENIED", "REMOTE_PUSH_REDIRECT_DENIED",
                     "REMOTE_PUSH_TOKEN_SCOPE_DENIED", "REMOTE_PUSH_SOURCE_IP_DENIED", "PERSONA_USER_REQUEST_REQUIRED")},
-    **{code: ErrorContract(code=code, category="configuration", retryable=False,
+{
+    code: ErrorContract(code=code, category="configuration", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="推送未确认接收；先核对原幂等键和远端节点状态，不自动重放POST，不展示凭据或远端错误正文。")
        for code in ("REMOTE_PUSH_UNAVAILABLE", "REMOTE_PUSH_ENDPOINT_NOT_CONFIGURED", "REMOTE_PUSH_ENDPOINT_INVALID",
                     "REMOTE_PUSH_HTTP_REJECTED", "REMOTE_PUSH_RECEIPT_INVALID", "REMOTE_PUSH_CONTEXT_TOO_LARGE",
                     "REMOTE_PUSH_SCHEMA_INVALID", "REMOTE_PUSH_TARGET_INVALID")},
-})
+)
 
 
 # ---- learnpack 打包提醒（2026-10-06 3a，第 6 步）：只出现在 package_build 成功回执的 warnings 里，不是失败码 ----
 # LLM: 只由 capability/learnpack_build_notes 产生，经 tooling/package_build_tool 放进回执 warnings；改文案须同步 test_learnpack_merge。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "PACKAGE_BUILD_VERSION_REUSED": ErrorContract(
         code="PACKAGE_BUILD_VERSION_REUSED", category="tool", retryable=True,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -5012,7 +5069,7 @@ ERROR_CONTRACTS.update({
 
 
 # 宿主回执中的来源、准确队列票据和执行体事实各自决定恢复动作。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     code: ErrorContract(code=code, category=category, retryable=retryable,
                         recommended_action=action.value, recovery_hint=hint)
     for code, category, retryable, action, hint in (
@@ -5050,7 +5107,7 @@ ERROR_CONTRACTS.update({
 
 # ---- learnpack "总结一下"（2026-10-06 3a）：独立块 ----
 # LLM: 只由 tooling/skill_summarize_tool 产生；改文案须同步 test_skill_summarize_tool。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "SKILL_LEARNING_DISABLED": ErrorContract(
         code="SKILL_LEARNING_DISABLED", category="configuration", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
@@ -5130,7 +5187,7 @@ ERROR_CONTRACTS.update({
 
 # LLM: e905跨域合同仅追加分类，不自动重试、迁移或授予确认权；真实触发点由各所属服务接线。
 # 配置用途: 统一新代存储、工具模式组合及候选待履约隔离的恢复口径。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "STORE_SCHEMA_NEWER": ErrorContract(
         code="STORE_SCHEMA_NEWER", category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -5149,7 +5206,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 只登记共享恢复合同；是否执行或重试仍由所属服务核对原操作事实。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "ARCHIVE_ENTRY_REJECTED": ErrorContract(
         code="ARCHIVE_ENTRY_REJECTED", category="contract", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -5188,7 +5245,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 注册编排、工作流与子代理边界合同错误码；统一恢复建议，不回退至 UNKNOWN_ERROR。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "DELEGATION_SCOPE_EXCEEDS_PARENT": ErrorContract(
         code="DELEGATION_SCOPE_EXCEEDS_PARENT", category="permission", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -5358,7 +5415,7 @@ ERROR_CONTRACTS.update({
 
 
 # 原业务服务明确签发的写前拒绝；未知或已提交副作用由调用边界使用原unknown合同。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "CAPABILITY_DENIED": ErrorContract(
         code="CAPABILITY_DENIED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
@@ -5386,7 +5443,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 原业务宿主已签发的领域码沿唯一工具分类表保留；不解析工具正文或按码后缀推断权限。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "SPACE_NOT_FOUND": ErrorContract(
         code="SPACE_NOT_FOUND", category="state", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -5454,7 +5511,7 @@ ERROR_CONTRACTS.update({
         recovery_hint="远端 MCP 工具返回错误，请先阅读远端错误文本定位原因；若为变更类远端工具，发起新调用前须先核实目标当前状态，禁止原样重复提交同一调用。"),
 })
 # LLM: BIZ-006 + PD-3 业务与运行时错误码全量闭环注册表，确保所有错误码均命中结构化契约而非 UNKNOWN_ERROR。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     'ACCOUNT_LOCKED': ErrorContract(
         code='ACCOUNT_LOCKED',
         category='state',
@@ -10348,13 +10405,6 @@ ERROR_CONTRACTS.update({
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint='运行时返回受控错误；请先读取错误详情确认权威状态并评估下一步处理方案。',
     ),
-    'USER_DISABLED': ErrorContract(
-        code='USER_DISABLED',
-        category='state',
-        retryable=False,
-        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
-        recovery_hint='目标状态、版本或条件已变化或存在冲突；请先重新读取最新权威状态再调整后续步骤，禁止原样重复提交。',
-    ),
     'USER_EXISTS': ErrorContract(
         code='USER_EXISTS',
         category='runtime',
@@ -11339,7 +11389,7 @@ ERROR_CONTRACTS.update({
 
 
 # 有界维护与恢复保留精确原因；分类不授予清理、重放或跨 owner 权限。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "ATTEMPT_UNKNOWN": ErrorContract(
         code="ATTEMPT_UNKNOWN", category="state", retryable=False,
         recommended_action=RecoveryAction.MANUAL_REVIEW.value,
@@ -11769,7 +11819,7 @@ ERROR_CONTRACTS.update({
 
 
 # LLM: 本人OAuth的结构化原因、停止控制入口与压缩交接校验原因只登记恢复口径；顶层错误码、effect事实与重放授权仍由原产生方决定。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "EXECUTION_SCOPE_INACTIVE": ErrorContract(
         code="EXECUTION_SCOPE_INACTIVE", category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
@@ -11823,7 +11873,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 分类不改变原操作效果。仅已确认未开始、且瞬时资源故障的调用可以按原意图重试。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "CHANNEL_ATTACHMENT_BUDGET_EXHAUSTED": ErrorContract(
         code="CHANNEL_ATTACHMENT_BUDGET_EXHAUSTED", category="resource", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -11972,7 +12022,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 各入口继续提供实际副作用和逐次重试事实，旧传输回执的专用重放判定由工作流自身监督。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "ADMIN_AUTHORITY_REQUIRED": ErrorContract(
         code="ADMIN_AUTHORITY_REQUIRED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
@@ -12396,7 +12446,7 @@ ERROR_CONTRACTS.update({
 })
 
 # #202 全局 MCP 身份凭据：只能解析绑定 owner 本人；越出唯一动作或指定目标时均未开始，不能换用身份凭据重试其它能力。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "HOST_IDENTITY_SCOPE_DENIED": ErrorContract(
         code="HOST_IDENTITY_SCOPE_DENIED", category="permission", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -12410,7 +12460,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 两个已在代码里返回、但此前未登记的码：线程追加锁忙（非阻塞历史修复让路）与全局索引单页压缩失败（主机级压缩器）。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "GATEWAY_HISTORY_THREAD_APPEND_BUSY": ErrorContract(
         code="GATEWAY_HISTORY_THREAD_APPEND_BUSY", category="resource", retryable=True,
         recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
@@ -12425,7 +12475,7 @@ ERROR_CONTRACTS.update({
 
 
 # WI #201：本人有效权限只读视图（self_map 权限分块 + GET /client/my-permissions）的拒绝与观测码。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "MY_PERMISSIONS_READ_ONLY": ErrorContract(
         code="MY_PERMISSIONS_READ_ONLY", category="permission", retryable=False,
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
@@ -12451,7 +12501,7 @@ ERROR_CONTRACTS.update({
 
 # #203 新 owner 网络默认模板管理（/admin/network-policies/defaults）与首次种子读取的错误码。拒绝类均未开始；
 # 写入未确认与审计待补记按回执 effect_outcome 区分，已生效的修改只允许原样重发同一请求补记审计。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID": ErrorContract(
         code="NEW_OWNER_NETWORK_DEFAULTS_REQUEST_INVALID", category="validation", retryable=False,
         recommended_action=RecoveryAction.REPAIR_TOOL_ARGUMENTS.value,
@@ -12505,7 +12555,7 @@ ERROR_CONTRACTS.update({
 })
 
 # 受信任门户统一认证（#204）：门户凭据、传输与账号核验各自给出可行动的恢复码；失败均未开始任何副作用。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "PORTAL_AUTH_REQUIRED": ErrorContract(
         code="PORTAL_AUTH_REQUIRED", category="permission", retryable=False,
         recommended_action=RecoveryAction.REQUEST_PERMISSION.value,
@@ -12589,25 +12639,28 @@ ERROR_CONTRACTS.update({
 })
 
 # 存储迁移编排（data/storage-migration）在维护节拍内记录的域级错误码；失败只停在本域原检查点，不删除原始来源。
-ERROR_CONTRACTS.update({
-    **{code: ErrorContract(code=code, category="storage", retryable=True,
+_register_error_contracts(ERROR_CONTRACTS,
+{
+    code: ErrorContract(code=code, category="storage", retryable=True,
         recommended_action=RecoveryAction.RETRY.value,
         recovery_hint="存储迁移本片读写失败（I/O 或快照未完成）；该域检查点不动，原始来源与已封存段保持原样，下一次维护节拍从原续点自动重试，不手工改写清单或段文件。")
        for code in ("STORAGE_MIGRATION_MANIFEST_UNREADABLE", "STORAGE_MIGRATION_SEAL_TIME_UNAVAILABLE",
                     "STORAGE_MIGRATION_STORE_SNAPSHOT_FAILED", "STORAGE_MIGRATION_SLICE_FAILED")},
-    **{code: ErrorContract(code=code, category="storage", retryable=False,
+{
+    code: ErrorContract(code=code, category="storage", retryable=False,
         recommended_action=RecoveryAction.MANUAL_REVIEW.value,
         recovery_hint="已封存迁移段的记录、内容或文件与其回执不一致或缺失；该段不作为已核验存档，相关退役暂停，原始来源保留。由宿主核对 data/storage-migration/manifest.json 与段文件后处理，不重复封存或删除来源。")
        for code in ("STORAGE_MIGRATION_SEGMENT_INVALID", "STORAGE_MIGRATION_SEGMENT_MISMATCH",
                     "STORAGE_MIGRATION_SEGMENT_CONFLICT", "STORAGE_MIGRATION_SEGMENT_MISSING")},
-    **{code: ErrorContract(code=code, category="state", retryable=False,
+{
+    code: ErrorContract(code=code, category="state", retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
         recovery_hint="该存储域在当前版本没有可用迁移入口，或迁移步骤结果不符合合同；该域保持原样不推进，其余域照常迁移。请上报宿主维护者，不手工推进检查点。")
        for code in ("STORAGE_MIGRATION_DOMAIN_UNAVAILABLE", "STORAGE_MIGRATION_STEP_INVALID")},
-})
+)
 
 # 离线 runtime.db 回退准备及通用存储/参数校验错误码；均保留权威状态与代际门，不自动盲目重放。
-ERROR_CONTRACTS.update({
+_register_error_contracts(ERROR_CONTRACTS, {
     "ACTIVE_WRITER_PRESENT": ErrorContract(
         code="ACTIVE_WRITER_PRESENT", category="resource", retryable=False,
         recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
