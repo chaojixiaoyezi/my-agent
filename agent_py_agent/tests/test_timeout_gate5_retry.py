@@ -43,7 +43,6 @@ def _agent(request_timeout: float = 0.05) -> SimpleNamespace:
     return SimpleNamespace(
         backend=SimpleNamespace(name="test", max_tokens=512),
         config=SimpleNamespace(request_timeout=request_timeout),
-        _current_subagent_run_id="",
     )
 
 
@@ -107,7 +106,6 @@ def _run(
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.05),
-        _current_subagent_run_id="",
     )
     response = generate_model_response(
         ModelGenerateParams(

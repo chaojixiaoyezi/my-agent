@@ -45,13 +45,13 @@ def delegated_case(tmp_path, monkeypatch, *, conversation_id='oc_a'):
 
 # LLM: attempt只经原公开create_attempt激活，不伪造数据库行；当前子身份必须与实际存档相符。
 # 函数用途: 将合成子/孙切换为当前执行者，不启动进程。
-def select_child(agent, child):
+def select_child(bind_test_subagent_run, agent, child):
     from agent_py_agent.agent.agent_core.subagent.run_flow import _subagent_model_run_params
 
     repo = agent.subagents.runtime_db
     record = repo.agent_run_for_run_id(child.id)
     attempt = repo.create_attempt(record['agent_run_id'], reuse_pending=True)
-    agent._current_subagent_run_id = child.id
+    bind_test_subagent_run(agent, child.id)
     iteration = SimpleNamespace(current=SimpleNamespace(injection='', history_seed=[], compact_context=None),
         carried_archive_tool_calls=[], carried_active_turn_user_inputs=[], runtime_rejected_actions=[], transcript_sink=None)
     agent._current_run_params = _subagent_model_run_params(context=agent.subagents.runner_context.build_execution_context(child.id),
@@ -61,7 +61,7 @@ def select_child(agent, child):
 
 
 @pytest.mark.parametrize('topic', [False, True])
-def test_delegate_root_child_grandchild_and_restore_use_single_original_input(tmp_path, monkeypatch, topic):
+def test_delegate_root_child_grandchild_and_restore_use_single_original_input(bind_test_subagent_run, tmp_path, monkeypatch, topic):
     from agent_py_agent.agent.conversation.store import ConversationStore
     from agent_py_agent.agent.subagents.services.hierarchy.scheduler import (
         HierarchyChildSpec,
@@ -75,12 +75,12 @@ def test_delegate_root_child_grandchild_and_restore_use_single_original_input(tm
     assert references_for_run(agent, actor) == refs
     child = agent.subagents.list_runs()[0]
     assert CONTEXT_KEY not in child.attributes and not agent._current_run_params.host_message_references
-    select_child(agent, child)
+    select_child(bind_test_subagent_run, agent, child)
     assert references_for_run(agent, actor) == refs
     result = agent.subagents.hierarchy.schedule_child_runs(params=HierarchyScheduleRequest(parent_run_id=child.id,
         child_specs=[HierarchyChildSpec(goal='合成孙', role='worker')], apply=True, requested_by=child.id))
     grandchild = agent.subagents.load(result.created_run_ids[0])
-    select_child(agent, grandchild)
+    select_child(bind_test_subagent_run, agent, grandchild)
     assert references_for_run(agent, actor) == refs
     # 原Gateway文件已GC仍只从持久根输入恢复；重开同一Store不是新引用账本。
     context.request_path.unlink()
@@ -90,13 +90,13 @@ def test_delegate_root_child_grandchild_and_restore_use_single_original_input(tm
 
 @pytest.mark.parametrize('corruption', ['new_gateway', 'stale_attempt', 'wrong_owner', 'wrong_root', 'forged_ref', 'wrong_actor'])
 @pytest.mark.parametrize('topic', [False, True])
-def test_original_context_rejects_unrelated_or_stale_execution(tmp_path, monkeypatch, corruption, topic):
+def test_original_context_rejects_unrelated_or_stale_execution(bind_test_subagent_run, tmp_path, monkeypatch, corruption, topic):
     from dataclasses import replace
 
     agent, actor, refs, task, _, _ = delegated_case(tmp_path, monkeypatch,
         conversation_id='oc_a:thread:future_topic' if topic else 'oc_a')
     child = agent.subagents.list_runs()[0]
-    record = select_child(agent, child)
+    record = select_child(bind_test_subagent_run, agent, child)
     current = agent._current_run_params
     if corruption == 'new_gateway':
         current.source, current.request_id = 'gateway', 'new-independent-input'
@@ -136,7 +136,7 @@ def test_delegated_replay_cannot_replace_original_reference_input(tmp_path, monk
 
 
 @pytest.mark.parametrize('topic', [False, True])
-def test_delegated_child_creates_nested_subscription_via_original_proof_path(tmp_path, monkeypatch, topic):
+def test_delegated_child_creates_nested_subscription_via_original_proof_path(bind_test_subagent_run, tmp_path, monkeypatch, topic):
     import json
 
     from agent_py_agent.agent.scheduler import event_source_tool as sources
@@ -144,7 +144,7 @@ def test_delegated_child_creates_nested_subscription_via_original_proof_path(tmp
 
     agent, _, refs, _, _, _ = delegated_case(tmp_path, monkeypatch,
         conversation_id='oc_a:thread:om_topic' if topic else 'oc_a')
-    select_child(agent, agent.subagents.list_runs()[0])
+    select_child(bind_test_subagent_run, agent, agent.subagents.list_runs()[0])
     seen = []
     monkeypatch.setattr(sources, 'group_authority_snapshot', lambda *_: {'provider': 'feishu', 'chat_id': 'oc_a',
         'app_id': 'cli_receiver', 'tenant_key': 'tenant', 'bot_is_member': True, 'members_complete': True})
@@ -168,7 +168,7 @@ def test_delegated_child_creates_nested_subscription_via_original_proof_path(tmp
 
 @pytest.mark.parametrize('generation', [1, 2])
 @pytest.mark.parametrize('fault', ['', 'root', 'parent', 'self_parent'])
-def test_business_main_role_cannot_skip_original_child_lineage(tmp_path, monkeypatch, generation, fault):
+def test_business_main_role_cannot_skip_original_child_lineage(bind_test_subagent_run, tmp_path, monkeypatch, generation, fault):
     from agent_py_agent.agent.subagents.services.hierarchy.scheduler import (
         HierarchyChildSpec,
         HierarchyScheduleRequest,
@@ -176,12 +176,12 @@ def test_business_main_role_cannot_skip_original_child_lineage(tmp_path, monkeyp
 
     agent, actor, refs, _, _, _ = delegated_case(tmp_path, monkeypatch)
     parent = agent.subagents.list_runs()[0]
-    select_child(agent, parent)
+    select_child(bind_test_subagent_run, agent, parent)
     for _ in range(generation):
         result = agent.subagents.hierarchy.schedule_child_runs(params=HierarchyScheduleRequest(parent_run_id=parent.id,
             child_specs=[HierarchyChildSpec(goal='合成main角色', role='main')], apply=True, requested_by=parent.id))
         parent = agent.subagents.load(result.created_run_ids[0])
-        select_child(agent, parent)
+        select_child(bind_test_subagent_run, agent, parent)
     assert parent.role == 'main'
     if not fault:
         assert references_for_run(agent, actor) == refs
@@ -198,10 +198,10 @@ def test_business_main_role_cannot_skip_original_child_lineage(tmp_path, monkeyp
         references_for_run(agent, actor)
 
 
-def test_nonempty_runtime_parent_missing_row_is_not_first_root_child(tmp_path, monkeypatch):
+def test_nonempty_runtime_parent_missing_row_is_not_first_root_child(bind_test_subagent_run, tmp_path, monkeypatch):
     agent, actor, _, task, _, _ = delegated_case(tmp_path, monkeypatch)
     child = agent.subagents.list_runs()[0]
-    select_child(agent, child)
+    select_child(bind_test_subagent_run, agent, child)
     assert child.parent_id == task.task_id
     repo = agent.subagents.runtime_db
     original_get = repo.get_agent_run
@@ -220,14 +220,14 @@ def test_nonempty_runtime_parent_missing_row_is_not_first_root_child(tmp_path, m
 
 
 @pytest.mark.parametrize('fault', ['wrong_bound_turn', 'wrong_stask_ref', 'terminal'])
-def test_root_reference_requires_exact_original_session_input(tmp_path, monkeypatch, fault):
+def test_root_reference_requires_exact_original_session_input(bind_test_subagent_run, tmp_path, monkeypatch, fault):
     from dataclasses import replace
 
     from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 
     agent, actor, _, task, _, _ = delegated_case(tmp_path, monkeypatch)
     child = agent.subagents.list_runs()[0]
-    select_child(agent, child)
+    select_child(bind_test_subagent_run, agent, child)
     if fault == 'wrong_stask_ref':
         link = agent.conversation_store.tasks.load(task.task_id)
         write_json_file_atomic(agent.conversation_store.storage.task_path(task.task_id),

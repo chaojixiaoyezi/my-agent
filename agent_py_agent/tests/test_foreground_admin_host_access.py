@@ -43,13 +43,13 @@ def test_background_sources_cannot_inherit_foreground(tmp_path, source):
     assert not is_foreground_admin_interactive(_agent(tmp_path), params=RunParams(host_foreground_interactive=True, source=source))
 
 
-def test_canonical_identity_child_and_exact_scope(tmp_path):
+def test_canonical_identity_child_and_exact_scope(bind_test_subagent_run, tmp_path):
     agent = _agent(tmp_path)
     params = RunParams(host_foreground_interactive=True)
     assert is_foreground_admin_interactive(agent, params=params)
-    agent._current_subagent_run_id = 'child'
+    bind_test_subagent_run(agent, 'child')
     assert not is_foreground_admin_interactive(agent, params=params)
-    agent._current_subagent_run_id = ''
+    bind_test_subagent_run(agent, '')
     assert not is_foreground_admin_interactive(agent, params=replace(params, turn_trigger=object()))
     assert not is_foreground_admin_interactive(agent, params=replace(params, write_boundary={'effective_permissions': {'read': True}}))
     agent.home_paths.owner_id = 'local/other'

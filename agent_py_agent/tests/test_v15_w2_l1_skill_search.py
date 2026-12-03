@@ -212,11 +212,11 @@ def test_loader_is_readonly_descriptor_only_and_workspace_wins(tmp_path, monkeyp
     ("control_plane", "", "", "owner-test"), ("default", "parent", "", "owner-test"),
     ("default", "", "child", "owner-test"), ("default", "", "", "other-owner"),
 ])
-def test_loader_rejects_fixed_inventory_before_io(tmp_path, monkeypatch, scope, parent, runner, owner):
+def test_loader_rejects_fixed_inventory_before_io(bind_test_subagent_run, tmp_path, monkeypatch, scope, parent, runner, owner):
     from agent_py_agent.agent.assets import monitor_adapter, workspace_assets
     agent = _surface(tmp_path)
     agent._current_run_params = SimpleNamespace(context_scope=scope, parent_id=parent, task_attributes={})
-    agent._current_subagent_run_id = runner
+    bind_test_subagent_run(agent, runner)
     agent._current_skill_snapshot = replace(agent.current_skill_snapshot(), owner_id=owner)
 
     # LLM: 所有固定资产入口都禁止调用，不靠空磁盘掩盖范围校验缺失。

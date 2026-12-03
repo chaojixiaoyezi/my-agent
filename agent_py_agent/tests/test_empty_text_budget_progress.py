@@ -155,7 +155,6 @@ class _LoopAgent(SimpleNamespace):
             ),
             prompts=prompts,
             root=str(root),
-            _current_subagent_run_id="",
         )
 
 

@@ -296,7 +296,6 @@ class _LoopAgent(types.SimpleNamespace):
                 model_truncation_thinking_downgrade=downgrade,
             ),
             prompts=prompts,
-            _current_subagent_run_id="",
         )
 
 

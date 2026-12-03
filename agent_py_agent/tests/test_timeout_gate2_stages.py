@@ -397,7 +397,6 @@ def test_wall_clock_guard_raises_wall_clock_stage(monkeypatch) -> None:
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.05),
-        _current_subagent_run_id="",
     )
     started = time.monotonic()
     with pytest.raises(ProviderTimeoutError) as err:
@@ -433,7 +432,6 @@ def test_stream_backend_delegates_to_transport_not_wall_guard() -> None:
     agent = SimpleNamespace(
         backend=_StreamOwnedBackend(),
         config=SimpleNamespace(request_timeout=0.01),
-        _current_subagent_run_id="",
     )
     response = generate_model_response(
         ModelGenerateParams(

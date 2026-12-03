@@ -186,11 +186,11 @@ def test_create_payload_includes_stable_operation_contract(dispatch_agent):
     assert second["created_run_ids"]
 
 
-def test_nested_create_payload_includes_current_turn_run_state(dispatch_agent):
+def test_nested_create_payload_includes_current_turn_run_state(bind_test_subagent_run, dispatch_agent):
     agent = dispatch_agent
     root = agent.subagents.create_run(goal="root", thought="root", plan=["root"])
     parent = agent.subagents.create_run(goal="parent", thought="parent", plan=["parent"], parent_id=root.id, root_id=root.id)
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
 
     payload = json.loads(CreateSubagentsTool(agent).execute({
         "items": [{"goal": "写条目卡片组件", "role": "worker"}],

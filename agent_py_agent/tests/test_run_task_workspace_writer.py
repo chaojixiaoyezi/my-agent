@@ -929,14 +929,14 @@ def test_task_promotion_publishes_same_delivery_contract_to_loop(tmp_path, monke
     assert projection.task_attributes == agent._current_run_params.task_attributes
 
 
-def test_child_uses_same_parent_task_output_without_changing_cwd(tmp_path):
+def test_child_uses_same_parent_task_output_without_changing_cwd(bind_test_subagent_run, tmp_path):
     from agent_py_agent.agent.agent_core.run_task_workspace_writer import (
         _host_delivery_contract,
     )
 
     agent, params, link, thread = _foreground_output_case(tmp_path)
     parent = _host_delivery_contract(agent, params)
-    agent._current_subagent_run_id = "child-run"
+    bind_test_subagent_run(agent, 'child-run')
     params.context_scope = "task_local"
     params.request_id = "child-attempt"
     params.task_attributes["conversation_execution_cwd"] = str(tmp_path / "explicit-project")
@@ -1028,7 +1028,7 @@ def test_ordinary_session_output_rejects_wrong_owner_target_or_exact_executor(tm
 
 
 @pytest.mark.parametrize('mismatch', [None, 'root_request', 'root', 'thread', 'attempt', 'terminal', 'transcript', 'origin_request'])
-def test_ordinary_session_child_reuses_only_canonical_parent_output(tmp_path, mismatch):
+def test_ordinary_session_child_reuses_only_canonical_parent_output(bind_test_subagent_run, tmp_path, mismatch):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.agent_core.run_task_workspace_writer import _host_delivery_contract
@@ -1041,7 +1041,7 @@ def test_ordinary_session_child_reuses_only_canonical_parent_output(tmp_path, mi
     record = SimpleNamespace(id='child-a', root_id=task.task_id, status='RUNNING', runner_active_attempt_id='attempt-a',
         attributes={'conversation_request_id': task.task_id, 'conversation_task_id': task.task_id,
                     'conversation_thread_id': task.target_thread_id})
-    agent._current_subagent_run_id = record.id
+    bind_test_subagent_run(agent, record.id)
     agent.subagents = SimpleNamespace(load=lambda run_id: record if run_id == record.id else None)
     def require_authority(request):
         if request.attempt_id != 'attempt-a' or record.status == 'CANCELLED':
@@ -1133,7 +1133,7 @@ def test_ordinary_session_output_contract_materializes_and_inherits_exact_root(t
     assert not denied.ok and not foreign.exists()
 
 
-def test_session_child_output_uses_real_execution_fence_not_lagging_runner_projection(tmp_path):
+def test_session_child_output_uses_real_execution_fence_not_lagging_runner_projection(bind_test_subagent_run, tmp_path):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.agent_core.run_task_workspace_writer import _host_delivery_contract
@@ -1154,7 +1154,7 @@ def test_session_child_output_uses_real_execution_fence_not_lagging_runner_proje
     record = SimpleNamespace(id='child-a', root_id=task.task_id, status='PENDING', runner_active_attempt_id='',
         attributes={'conversation_request_id': task.task_id, 'conversation_task_id': task.task_id,
                     'conversation_thread_id': task.target_thread_id})
-    agent._current_subagent_run_id = record.id
+    bind_test_subagent_run(agent, record.id)
     agent.subagents = SimpleNamespace(load=lambda run_id: record if run_id == record.id else None)
     agent.tools = SimpleNamespace(operation_store=ManagedOperationStore(repo))
     expected = _host_delivery_contract(agent, params)

@@ -82,7 +82,7 @@ _READ_SPEC = make_test_model_spec(
 
 # LLM: 假 agent 只需真实循环/生成层真正读取的字段：backend、config.request_timeout、
 #   config.enable_tools、config.max_tool_rounds、prompts（_render_tool_loop_prompt 读取）、
-#   root（产品记账写 blob/archive 时的 owner 根）、_current_subagent_run_id。
+#   root（产品记账写 blob/archive 时的 owner 根）。
 # 函数用途: 构造真实生成路径与真实工具轮循环所需的最小宿主外壳。
 class _FakeAgent(SimpleNamespace):
     __test__ = False
@@ -97,7 +97,6 @@ class _FakeAgent(SimpleNamespace):
             ),
             prompts=prompts,
             root=str(root),
-            _current_subagent_run_id="",
         )
 
 

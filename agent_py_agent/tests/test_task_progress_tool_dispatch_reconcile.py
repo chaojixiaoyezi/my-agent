@@ -119,13 +119,13 @@ def test_update_returns_canonical_done_child_state_in_same_call(tmp_path):
     assert payload["items"][0]["status"] == "done"
 
 
-def test_read_in_subagent_context_does_not_touch_parent_ledger(tmp_path):
+def test_read_in_subagent_context_does_not_touch_parent_ledger(bind_test_subagent_run, tmp_path):
     """子代理线程读账(读的是自己的账)→ 不跑父账对账,父账一字不动。"""
     home, task_root = _setup(tmp_path)
     _seed_coverage(home, ["注册登录"])
     _write_done_child(task_root, "sub-a", covers=["req-01"])
     agent = _agent(home, task_root)
-    agent._current_subagent_run_id = "sub-a"  # runner context: 当前线程在跑子代理
+    bind_test_subagent_run(agent, 'sub-a')  # runner context: 当前线程在跑子代理
 
     result = TaskProgressTool(agent).execute({"action": "read"})
 

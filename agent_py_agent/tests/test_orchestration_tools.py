@@ -195,15 +195,15 @@ def test_list_agents_is_read_only_current_tree_projection(tmp_path):
     assert child.id in {item["run_id"] for item in payload["nodes"]}
 
 
-def test_descendant_create_uses_same_public_tool_and_hierarchy_service():
+def test_descendant_create_uses_same_public_tool_and_hierarchy_service(bind_test_subagent_run):
     """孙代理继续调用 create_subagents，不需要知道内部 schedule 名称。"""
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 
     agent = SimpleNamespace(
-        _current_subagent_run_id="parent-child",
         config=SimpleNamespace(enable_subagents=True),
     )
+    bind_test_subagent_run(agent, 'parent-child')
     with patch(
         "agent_py_agent.agent.agent_core.orchestration_tools.execute_child_creation",
         return_value=ToolHandlerOutcome("create_subagents", True, "ok"),
@@ -223,15 +223,15 @@ def test_descendant_create_uses_same_public_tool_and_hierarchy_service():
     assert nested.call_args.kwargs["tool_name"] == "create_subagents"
 
 
-def test_descendant_batch_does_not_require_redundant_top_level_goal():
+def test_descendant_batch_does_not_require_redundant_top_level_goal(bind_test_subagent_run):
     """递归批量派工与根一致：items 自带目标时无需再复制一份总 goal。"""
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 
     agent = SimpleNamespace(
-        _current_subagent_run_id="parent-child",
         config=SimpleNamespace(enable_subagents=True),
     )
+    bind_test_subagent_run(agent, 'parent-child')
     with patch(
         "agent_py_agent.agent.agent_core.orchestration_tools.execute_child_creation",
         return_value=ToolHandlerOutcome("create_subagents", True, "ok"),
@@ -247,7 +247,7 @@ def test_descendant_batch_does_not_require_redundant_top_level_goal():
     ]
 
 
-def test_descendant_create_enforces_same_per_call_limit(tmp_path):
+def test_descendant_create_enforces_same_per_call_limit(bind_test_subagent_run, tmp_path):
     """递归创建不能用旧的不限量路径绕过每次最多 child 数。"""
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.core import SimpleAgent
@@ -262,7 +262,7 @@ def test_descendant_create_enforces_same_per_call_limit(tmp_path):
         tmp_path,
     )
     parent = agent.subagents.create_run(goal="父任务", thought="拆分", plan=["执行"])
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
 
     result = CreateSubagentsTool(agent).execute(
         {
@@ -280,7 +280,7 @@ def test_descendant_create_enforces_same_per_call_limit(tmp_path):
     assert agent.subagents.load(parent.id).child_ids == []
 
 
-def test_descendant_batch_respects_shared_owner_capacity_atomically(tmp_path):
+def test_descendant_batch_respects_shared_owner_capacity_atomically(bind_test_subagent_run, tmp_path):
     """孙代理派工与根代理共用 owner/会话槽位，超限时不能落盘部分批次。"""
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.core import SimpleAgent
@@ -297,7 +297,7 @@ def test_descendant_batch_respects_shared_owner_capacity_atomically(tmp_path):
     )
     agent.owner_policy = replace(agent.owner_policy, max_subagents=2, max_active_agents=3)
     parent = agent.subagents.create_run(goal="父任务", thought="拆分", plan=["执行"])
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
 
     result = CreateSubagentsTool(agent).execute(
         {

@@ -7,7 +7,7 @@ import os
 import sys
 import threading
 import webbrowser
-from contextlib import contextmanager, suppress
+from contextlib import ExitStack, contextmanager, suppress
 from datetime import datetime, timezone
 from functools import partial, wraps
 from pathlib import Path
@@ -18,6 +18,11 @@ from unittest.mock import MagicMock
 import pytest
 
 from agent_py_agent.agent.capability import CapabilityRouter, SkillsService
+from agent_py_agent.agent.runtime_context import (
+    bind_run_scope,
+    restore_current_subagent_context,
+    set_current_subagent_context,
+)
 from agent_py_agent.agent.subagents.models import SubAgentTask
 from agent_py_agent.agent.tooling import computer_use_macos, computer_use_x11
 from agent_py_agent.tests._desktop_open_guard import (
@@ -928,3 +933,21 @@ def db_conn_with_records(records: list[dict[str, Any]]) -> MagicMock:
     mock_result.fetchone.return_value = (len(records),)
     mock_conn.execute.return_value = mock_result
     return mock_conn
+
+
+@pytest.fixture
+def bind_test_subagent_run():
+    """用真实 runner 作用域安排测试身份，并在测试退出时逆序清理。"""
+    with ExitStack() as scopes:
+        def bind(agent, run_id, *, attempt_id=""):
+            if not run_id:
+                scopes.enter_context(bind_run_scope(agent, None))
+                return
+            attributes = getattr(agent, "_current_task_attributes", None)
+            previous = set_current_subagent_context(
+                agent, run_id=run_id, attempt_id=attempt_id,
+                task_attributes=attributes if isinstance(attributes, dict) else None,
+            )
+            scopes.callback(restore_current_subagent_context, agent, previous)
+
+        yield bind

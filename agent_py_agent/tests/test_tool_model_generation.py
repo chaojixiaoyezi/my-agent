@@ -660,7 +660,6 @@ def test_provider_boundary_commits_guidance_batch_before_backend_io(tmp_path) ->
         backend=backend,
         conversation_store=store,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
     params = replace(
         _tool_loop_params(),
@@ -694,7 +693,6 @@ def test_model_generate_enforces_request_timeout_when_backend_blocks(monkeypatch
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.01),
-        _current_subagent_run_id="",
     )
 
     started = time.monotonic()
@@ -773,7 +771,6 @@ def test_wall_clock_timeout_interrupts_provider_worker_and_closes_ledger(monkeyp
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.05),
-        _current_subagent_run_id="",
     )
     started = time.monotonic()
     error = None
@@ -818,7 +815,6 @@ def test_websocket_first_event_timeout_closes_call_and_ledger(tmp_path, monkeypa
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=10.0),
-            _current_subagent_run_id="",
         )
         started = time.monotonic()
         outcome: dict[str, object] = {}
@@ -860,7 +856,6 @@ def test_websocket_stream_idle_timeout_after_first_event_closes_call_and_ledger(
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=10.0),
-            _current_subagent_run_id="",
         )
         with pytest.raises(ProviderTimeoutError) as caught:
             generate_model_response(
@@ -894,7 +889,6 @@ def test_sse_first_event_timeout_closes_call_and_ledger(tmp_path, monkeypatch):
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=10.0),
-            _current_subagent_run_id="",
         )
         with pytest.raises(ProviderTimeoutError) as caught:
             generate_model_response(
@@ -928,7 +922,6 @@ def test_sse_stream_idle_timeout_after_first_event_closes_call_and_ledger(tmp_pa
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=10.0),
-            _current_subagent_run_id="",
         )
         with pytest.raises(ProviderTimeoutError) as caught:
             generate_model_response(
@@ -962,7 +955,6 @@ def test_wall_clock_abandonment_closes_real_sse_workers_before_return(tmp_path, 
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=0.05),
-            _current_subagent_run_id="",
         )
         started = time.monotonic()
         with pytest.raises(ProviderTimeoutError) as caught:
@@ -1003,7 +995,6 @@ def test_wall_clock_abandonment_closes_real_websocket_workers_before_return(tmp_
         agent = SimpleNamespace(
             backend=backend,
             config=SimpleNamespace(request_timeout=0.05),
-            _current_subagent_run_id="",
         )
         started = time.monotonic()
         with pytest.raises(ProviderTimeoutError) as caught:
@@ -1183,7 +1174,6 @@ def _start_blocked_websocket_send_call(monkeypatch, connection):
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10.0),
-        _current_subagent_run_id="",
     )
     outcome: dict[str, object] = {}
     caller = threading.Thread(
@@ -1241,7 +1231,6 @@ def test_stream_transport_idle_timeout_is_not_reapplied_as_total_wall_timeout():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0.01),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1337,7 +1326,6 @@ def test_model_generate_relays_named_task_interrupt_to_timeout_guard_thread():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=600),
-        _current_subagent_run_id="",
     )
     outcome: dict[str, object] = {}
 
@@ -1375,7 +1363,6 @@ def test_model_generate_aborts_streaming_write_file_content_over_inline_limit(mo
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1402,7 +1389,6 @@ def test_model_generate_allows_unclosed_write_below_stream_limit_constant(monkey
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
     params = _tool_loop_params()
 
@@ -1427,7 +1413,6 @@ def test_model_generate_uses_stream_limit_constant_for_unclosed_write(monkeypatc
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
     params = _tool_loop_params()
 
@@ -1453,7 +1438,6 @@ def test_model_generate_does_not_compact_from_plain_exception_text():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
 
     with pytest.raises(RuntimeError, match="context length"):
@@ -1472,7 +1456,6 @@ def test_model_generate_compacts_from_typed_provider_context_window_error():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
 
     params = _tool_loop_params()
@@ -1495,7 +1478,6 @@ def test_successful_model_generate_records_provider_context_observation() -> Non
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
     params = _tool_loop_params()
 
@@ -1522,7 +1504,6 @@ def test_model_generate_rejects_unclosed_long_write_after_full_response(monkeypa
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=0),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1548,7 +1529,6 @@ def test_model_generate_keeps_all_complete_streaming_tool_blocks():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1572,7 +1552,6 @@ def test_model_generate_does_not_strip_prose_to_promote_text_tool_block():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1597,7 +1576,6 @@ def test_model_generate_records_model_call_ledger_for_streaming_response():
             dynamic_timeout_min=1,
             dynamic_timeout_max=20,
         ),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1625,7 +1603,6 @@ def test_model_generate_keeps_literal_protocol_markers_inside_write_content():
     agent = SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=10),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1682,7 +1659,6 @@ def test_model_generate_applies_dynamic_timeout_to_backend_request():
             dynamic_timeout_min=1,
             dynamic_timeout_max=120,
         ),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(
@@ -1714,7 +1690,6 @@ def test_stream_model_uses_request_local_first_event_budget_without_backend_muta
             dynamic_timeout_max=10800,
             estimated_output_tokens_per_second=20,
         ),
-        _current_subagent_run_id="",
     )
 
     response = generate_model_response(

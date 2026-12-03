@@ -145,7 +145,7 @@ def test_execute_scoped_requester_identity_unproven_gate(integrated_agent: Simpl
 # -----------------------------------------------------------------------------
 
 
-def test_create_subagents_cumulative_limit_enforced_across_lifecycles(tmp_path: Path) -> None:
+def test_create_subagents_cumulative_limit_enforced_across_lifecycles(bind_test_subagent_run, tmp_path: Path) -> None:
     """max_cumulative_children=1 strictly enforces cumulative count; child termination does NOT free quota."""
     manager = SubAgentManager(tmp_path / "subagents")
     db_path = tmp_path / "runtime.db"
@@ -167,8 +167,8 @@ def test_create_subagents_cumulative_limit_enforced_across_lifecycles(tmp_path: 
             subagent_hierarchy_max_children_per_tool_call=0,
         ),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     create_tool = CreateSubagentsTool(agent)
@@ -199,7 +199,7 @@ def test_create_subagents_cumulative_limit_enforced_across_lifecycles(tmp_path: 
     assert payload2["error_code"] == "SUBAGENT_CUMULATIVE_LIMIT_EXCEEDED"
 
 
-def test_create_subagents_allow_descendants_forbidden(tmp_path: Path) -> None:
+def test_create_subagents_allow_descendants_forbidden(bind_test_subagent_run, tmp_path: Path) -> None:
     """When allow_descendants=False, CreateSubagentsTool rejects with SUBAGENT_DESCENDANTS_FORBIDDEN immediately."""
     manager = SubAgentManager(tmp_path / "subagents")
     parent = manager.create_run(goal="leaf worker", thought="p", plan=["p"], owner="test-owner")
@@ -213,8 +213,8 @@ def test_create_subagents_allow_descendants_forbidden(tmp_path: Path) -> None:
         runtime_db=None,
         config=SimpleNamespace(enable_subagents=True, max_subagents=5),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     create_tool = CreateSubagentsTool(agent)
@@ -227,7 +227,7 @@ def test_create_subagents_allow_descendants_forbidden(tmp_path: Path) -> None:
     assert json.loads(outcome.output)["error_code"] == "SUBAGENT_DESCENDANTS_FORBIDDEN"
 
 
-def test_create_subagents_exact_write_set_upper_bound_narrowing(tmp_path: Path) -> None:
+def test_create_subagents_exact_write_set_upper_bound_narrowing(bind_test_subagent_run, tmp_path: Path) -> None:
     """Child exact_write_set must be within parent write roots; broadening outside fails closed."""
     manager = SubAgentManager(tmp_path / "subagents")
     db_path = tmp_path / "runtime.db"
@@ -251,8 +251,8 @@ def test_create_subagents_exact_write_set_upper_bound_narrowing(tmp_path: Path) 
         runtime_db=repo,
         config=SimpleNamespace(enable_subagents=True, max_subagents=5, subagent_hierarchy_max_children_per_tool_call=0),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     create_tool = CreateSubagentsTool(agent)

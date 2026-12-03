@@ -131,7 +131,7 @@ class _FailThenAcceptBackend:
 def _generation_request(store: ConversationStore, backend: object, entry, timeout: float) -> ModelGenerateParams:
     assert store.guidance.claim_for_turn(entry, expected_turn_id="req-steer", attempt_id="attempt-1")
     agent = SimpleNamespace(backend=backend, conversation_store=store,
-                            config=SimpleNamespace(request_timeout=timeout), _current_subagent_run_id="")
+                            config=SimpleNamespace(request_timeout=timeout))
     params = replace(_generation_params(), request_id="req-steer", attempt_id="attempt-1",
                      live_archive_state={"_guidance_ack_ids": {entry.guidance_id},
                                          "_guidance_ack_entries": {entry.guidance_id: entry}})

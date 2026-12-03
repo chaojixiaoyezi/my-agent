@@ -1718,7 +1718,7 @@ def test_compact_continuation_rebuilt_one_shot_blocks_duplicate_subagent_creatio
     from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallExecuteParams
     from agent_py_agent.tests._tool_runtime_harness import canonical_history_call
 
-    agent = SimpleNamespace(_current_subagent_run_id="")
+    agent = SimpleNamespace()
     call = canonical_history_call(
         "create_subagents",
         {key: value for key, value in create_payload.items() if key != "tool"},

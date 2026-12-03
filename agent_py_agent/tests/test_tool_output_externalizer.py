@@ -945,8 +945,9 @@ def test_tool_loop_records_live_raw_archive_for_each_tool_result(tmp_path: Path)
     assert raw_records[-1]["request_id"] == "req-live"
 
 
-def test_tool_loop_externalizer_preserves_call_origin_over_current_subagent(tmp_path: Path) -> None:
-    agent = SimpleNamespace(root=tmp_path, _current_subagent_run_id="runner-42")
+def test_tool_loop_externalizer_preserves_call_origin_over_current_subagent(bind_test_subagent_run, tmp_path: Path) -> None:
+    agent = SimpleNamespace(root=tmp_path)
+    bind_test_subagent_run(agent, 'runner-42')
     params = _tool_loop_params(request_id="", run_id="", task_id="")
     large_output = "line\n" + ("x" * 250_000)
 

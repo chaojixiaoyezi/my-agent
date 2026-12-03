@@ -155,7 +155,7 @@ def test_start_record_native_accounting_matches_unified(tmp_path: Path) -> None:
     assert recorded == unified
 
 
-def test_start_record_persists_live_context_total_for_subagent(tmp_path: Path) -> None:
+def test_start_record_persists_live_context_total_for_subagent(bind_test_subagent_run, tmp_path: Path) -> None:
     """The exact child thread stores the same preflight total; run attributes no longer own it."""
     from dataclasses import replace
 
@@ -169,7 +169,7 @@ def test_start_record_persists_live_context_total_for_subagent(tmp_path: Path) -
     task.runner_active_attempt_id = "attempt-1"
     manager.save(task)
     agent.subagents = manager
-    agent._current_subagent_run_id = task.id
+    bind_test_subagent_run(agent, task.id)
     agent.conversation_store = ConversationStore(tmp_path / "conversations")
     thread = agent.conversation_store.threads.get_or_create({"canonical_user_id": "child", "channel_conversation_id": task.id})
     params = replace(_params(protocol="native", prompt=PROMPT), run_id=task.id, task_attributes={"agent_thread_id": thread.thread_id})

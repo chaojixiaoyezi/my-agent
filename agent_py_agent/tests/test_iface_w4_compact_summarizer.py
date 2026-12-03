@@ -543,10 +543,11 @@ def test_compact_tool_json_schema_does_not_expose_host_summarizer():
 
 
 @pytest.mark.parametrize("scope", ["subagent", "isolated", "task_local", "control_plane"])
-def test_existing_tool_permission_boundary_still_rejects_restricted_scopes(tmp_path, scope):
+def test_existing_tool_permission_boundary_still_rejects_restricted_scopes(bind_test_subagent_run, tmp_path, scope):
     agent, thread, _source, _rows = _case(tmp_path)
-    agent._current_subagent_run_id = "test-child" if scope == "subagent" else ""
     agent._current_task_attributes = {"context_scope": scope}
+    if scope == "subagent":
+        bind_test_subagent_run(agent, "test-child")
     tool = CompactPolicyTool(agent)
     outcome = tool.execute({"action": "set_thread", "trigger_percent": 80})
     assert outcome.error_code == "TOOL_PERMISSION_DENIED"

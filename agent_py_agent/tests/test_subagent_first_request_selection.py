@@ -896,8 +896,10 @@ def test_scheduler_grandchild_rechecks_ancestor_grant_on_first_request(tmp_path,
         attrs = {**create_task_attributes({}, agent), "conversation_thread_id": origin.thread_id}
         parent = agent.subagents.create_run(params=CreateRunParams(goal="检查材料", thought="", plan=[],
                                                                    allowed_tools=["read_file"], attributes=attrs))
-    with monkeypatch.context() as runner:
-        runner.setattr(agent, "_current_subagent_run_id", parent.id, raising=False)
+    from agent_py_agent.agent.action_protocol import RunScope
+    from agent_py_agent.agent.runtime_context import RunScopeBinding, bind_run_scope
+
+    with bind_run_scope(agent, RunScopeBinding(RunScope(run_id=parent.id), is_subagent=True)):
         attrs = {**create_task_attributes({}, agent), "conversation_thread_id": origin.thread_id}
     params = CreateRunParams(goal="读取提供的材料并给出结论", thought="", plan=[], parent_id=parent.id,
                              root_id=parent.id, depth=1, allowed_tools=["read_file"], attributes=attrs)

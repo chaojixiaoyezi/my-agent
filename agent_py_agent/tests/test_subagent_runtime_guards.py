@@ -73,7 +73,7 @@ def test_runner_recovery_rebinds_pending_user_guidance_to_new_attempt(tmp_path):
     assert recovery["dead_attempt_ids"] == [first_attempt]
 
 
-def test_stale_attempt_guard_blocks_abandoned_runner_tools(tmp_path):
+def test_stale_attempt_guard_blocks_abandoned_runner_tools(bind_test_subagent_run, tmp_path):
     manager = SubAgentManager(tmp_path / "subs")
     task = manager.create_run(
         goal="写一个文件",
@@ -85,9 +85,8 @@ def test_stale_attempt_guard_blocks_abandoned_runner_tools(tmp_path):
     manager.lifecycle.abandon_runner_attempt(task.id, prepared.runner_active_attempt_id, reason="timeout")
     agent = SimpleNamespace(
         subagents=manager,
-        _current_subagent_run_id=task.id,
-        _current_subagent_attempt_id=prepared.runner_active_attempt_id,
     )
+    bind_test_subagent_run(agent, task.id, attempt_id=prepared.runner_active_attempt_id)
 
     result = stale_subagent_attempt_result(agent, {"tool": "write_file", "path": "out.txt"})
 
@@ -100,15 +99,14 @@ def test_stale_attempt_guard_blocks_abandoned_runner_tools(tmp_path):
     assert "已被废弃或超时" in result.output
 
 
-def test_attempt_guard_blocks_when_runner_state_unreadable() -> None:
+def test_attempt_guard_blocks_when_runner_state_unreadable(bind_test_subagent_run) -> None:
     def broken_load(_run_id):
         raise RuntimeError("attempt ledger unreadable")
 
     agent = SimpleNamespace(
         subagents=SimpleNamespace(load=broken_load),
-        _current_subagent_run_id="run-1",
-        _current_subagent_attempt_id="attempt-1",
     )
+    bind_test_subagent_run(agent, 'run-1', attempt_id='attempt-1')
 
     result = stale_subagent_attempt_result(agent, {"tool": "write_file", "path": "out.txt"})
     message = stale_subagent_attempt_message(agent)
@@ -122,7 +120,7 @@ def test_attempt_guard_blocks_when_runner_state_unreadable() -> None:
     assert "attempt 状态读取失败" in message
 
 
-def test_attempt_guard_blocks_after_canonical_attempt_is_cleared(tmp_path):
+def test_attempt_guard_blocks_after_canonical_attempt_is_cleared(bind_test_subagent_run, tmp_path):
     manager = SubAgentManager(tmp_path / "subs")
     task = manager.create_run(goal="写一个文件", thought="模拟已收口轮次", plan=["write"])
     prepared = manager.lifecycle.prepare_runner_attempt(task.id)
@@ -131,9 +129,8 @@ def test_attempt_guard_blocks_after_canonical_attempt_is_cleared(tmp_path):
     manager.save(prepared)
     agent = SimpleNamespace(
         subagents=manager,
-        _current_subagent_run_id=task.id,
-        _current_subagent_attempt_id=attempt_id,
     )
+    bind_test_subagent_run(agent, task.id, attempt_id=attempt_id)
 
     result = stale_subagent_attempt_result(agent, {"tool": "write_file", "path": "out.txt"})
 
@@ -142,7 +139,7 @@ def test_attempt_guard_blocks_after_canonical_attempt_is_cleared(tmp_path):
     assert "已结束或不再活动" in result.output
 
 
-def test_stale_attempt_guard_stops_tool_loop_before_next_model_call(tmp_path):
+def test_stale_attempt_guard_stops_tool_loop_before_next_model_call(bind_test_subagent_run, tmp_path):
     manager = SubAgentManager(tmp_path / "subs")
     task = manager.create_run(
         goal="写一个文件",
@@ -156,9 +153,8 @@ def test_stale_attempt_guard_stops_tool_loop_before_next_model_call(tmp_path):
         config=SimpleNamespace(max_tool_rounds=0),
         backend=_ExplodingBackend(),
         subagents=manager,
-        _current_subagent_run_id=task.id,
-        _current_subagent_attempt_id=prepared.runner_active_attempt_id,
     )
+    bind_test_subagent_run(agent, task.id, attempt_id=prepared.runner_active_attempt_id)
 
     message = stale_subagent_attempt_message(agent)
     loop_result = execute_tool_loop(agent, _tool_loop_params("继续写文件"))

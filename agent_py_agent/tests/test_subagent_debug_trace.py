@@ -168,6 +168,7 @@ def test_subagent_debug_trace_records_task_creation_when_enabled(tmp_path):
 
 
 def test_runner_stage_trace_reports_current_run_load_error(
+    bind_test_subagent_run,
     caplog: pytest.LogCaptureFixture,
 ) -> None:
     """runner 追踪读不到当前 run 时要有 warning，不能静默丢掉心跳线索。"""
@@ -176,7 +177,8 @@ def test_runner_stage_trace_reports_current_run_load_error(
         def load(self, run_id: str):
             raise OSError("canonical state unavailable")
 
-    agent = SimpleNamespace(_current_subagent_run_id="run-1", subagents=BrokenSubagents())
+    agent = SimpleNamespace(subagents=BrokenSubagents())
+    bind_test_subagent_run(agent, 'run-1')
     request = RunnerModelStageTraceRequest(
         agent=agent, params=SimpleNamespace(), tool_rounds=1, prompt="hello"
     )
@@ -404,18 +406,19 @@ def test_subagent_debug_trace_records_runner_model_and_tool_stages(tmp_path):
     assert tool_finished["output_chars"] > 0
 
 
-def test_runner_stage_trace_refreshes_active_ancestor_heartbeats(tmp_path):
+def test_runner_stage_trace_refreshes_active_ancestor_heartbeats(bind_test_subagent_run, tmp_path):
     """孙级 runner 活动时刷新仍在执行的祖先 heartbeat，避免 nested dispatch 误接管活父级。"""
     manager = SubAgentManager(tmp_path / "subs", debug_trace_level=0)
     old = 10.0
     root, parent, child = _running_trace_hierarchy(manager, old)
 
-    _trace_child_tool_started(manager, root.id, child.id)
+    _trace_child_tool_started(bind_test_subagent_run, manager, root.id, child.id)
 
     _assert_ancestor_heartbeats_refreshed(manager, [child.id, parent.id, root.id], old)
 
 
 def test_runner_stage_trace_allows_main_task_parent_anchor(
+    bind_test_subagent_run,
     tmp_path, caplog: pytest.LogCaptureFixture
 ):
     """一级子代理挂在主任务 id 下时，不把主任务 id 当缺失的子代理父节点刷 warning。"""
@@ -435,13 +438,13 @@ def test_runner_stage_trace_allows_main_task_parent_anchor(
     manager.save(task)
 
     with caplog.at_level(logging.WARNING):
-        _trace_child_tool_started(manager, "gw-main-run", task.id)
+        _trace_child_tool_started(bind_test_subagent_run, manager, "gw-main-run", task.id)
 
     assert "runner_stage_trace.heartbeat.parent_load" not in caplog.text
     assert manager.load(task.id).heartbeat_at > 10.0
 
 
-def test_runner_stage_trace_persists_bounded_live_activity(tmp_path) -> None:
+def test_runner_stage_trace_persists_bounded_live_activity(bind_test_subagent_run, tmp_path) -> None:
     """离散模型/工具阶段写进 canonical state，且不落 prompt、response 或工具输出正文。"""
     from agent_py_agent.agent.agent_core.runner.stage_trace import (
         RunnerToolStageTraceRequest,
@@ -455,7 +458,8 @@ def test_runner_stage_trace_persists_bounded_live_activity(tmp_path) -> None:
     task.status = "RUNNING"
     task.runner_active_attempt_id = "attempt-child"
     manager.save(task)
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
 
     trace_runner_model_request_started(
         RunnerModelStageTraceRequest(
@@ -494,7 +498,7 @@ def test_runner_stage_trace_persists_bounded_live_activity(tmp_path) -> None:
     assert len(failed.attributes["recent_runtime_activity"]) <= 6
 
 
-def test_runner_stream_and_retry_activity_are_content_free(tmp_path) -> None:
+def test_runner_stream_and_retry_activity_are_content_free(bind_test_subagent_run, tmp_path) -> None:
     from agent_py_agent.agent.agent_core.runner.stage_trace import (
         RunnerModelStreamActivityTraceRequest,
         RunnerProviderRetryTraceRequest,
@@ -507,7 +511,8 @@ def test_runner_stream_and_retry_activity_are_content_free(tmp_path) -> None:
     task.status = "RUNNING"
     task.runner_active_attempt_id = "attempt-child"
     manager.save(task)
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
     params = SimpleNamespace(run_id=task.id)
 
     trace_runner_model_stream_active(
@@ -541,7 +546,7 @@ def test_runner_stream_and_retry_activity_are_content_free(tmp_path) -> None:
     assert "ProviderTransientError" in public
 
 
-def test_runner_stream_projection_is_throttled_per_model_phase(tmp_path, monkeypatch) -> None:
+def test_runner_stream_projection_is_throttled_per_model_phase(bind_test_subagent_run, tmp_path, monkeypatch) -> None:
     from agent_py_agent.agent.agent_core import tool_model_generation
     from agent_py_agent.agent.agent_core.tool_model_generation import (
         ModelGenerateParams,
@@ -555,9 +560,9 @@ def test_runner_stream_projection_is_throttled_per_model_phase(tmp_path, monkeyp
     manager.save(task)
     agent = SimpleNamespace(
         subagents=manager,
-        _current_subagent_run_id=task.id,
         root=tmp_path,
     )
+    bind_test_subagent_run(agent, task.id)
     params = SimpleNamespace(
         run_id=task.id,
         live_archive_state={"_current_model_turn_id": "turn-1"},
@@ -609,7 +614,7 @@ def _running_trace_hierarchy(manager: SubAgentManager, old: float):
     return root, parent, child
 
 
-def _trace_child_tool_started(manager: SubAgentManager, root_id: str, child_id: str) -> None:
+def _trace_child_tool_started(bind_test_subagent_run, manager: SubAgentManager, root_id: str, child_id: str) -> None:
     from types import SimpleNamespace
 
     from agent_py_agent.agent.agent_core.runner.stage_trace import (
@@ -618,7 +623,8 @@ def _trace_child_tool_started(manager: SubAgentManager, root_id: str, child_id: 
     )
     from agent_py_agent.tests._tool_runtime_harness import canonical_history_call
 
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=child_id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, child_id)
     trace_runner_tool_call_started(
         RunnerToolStageTraceRequest(
             agent=agent,

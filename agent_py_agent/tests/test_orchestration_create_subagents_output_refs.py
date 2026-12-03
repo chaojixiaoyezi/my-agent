@@ -692,7 +692,7 @@ def test_repair_goal_without_contract_keeps_different_targets_separate(tmp_path)
     assert first["created_run_ids"] != second["created_run_ids"]
 
 
-def test_nested_create_repair_contract_fields_are_persisted_to_child_context(tmp_path):
+def test_nested_create_repair_contract_fields_are_persisted_to_child_context(bind_test_subagent_run, tmp_path):
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
@@ -700,7 +700,7 @@ def test_nested_create_repair_contract_fields_are_persisted_to_child_context(tmp
     agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
     root = agent.subagents.create_run(goal="root", thought="root", plan=["root"])
     parent = agent.subagents.create_run(goal="parent", thought="parent", plan=["parent"], parent_id=root.id, root_id=root.id)
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
     result = CreateSubagentsTool(agent).execute(_repair_create_params("child-a", "a.xlsx"))
     payload = json.loads(result.output)
     task = agent.subagents.load(payload["created_run_ids"][0])
@@ -710,7 +710,7 @@ def test_nested_create_repair_contract_fields_are_persisted_to_child_context(tmp
     assert task.context_packs[0]["kind"] == "repair_contract"
 
 
-def test_nested_create_repair_contract_reuses_same_scope_with_reworded_goal(tmp_path):
+def test_nested_create_repair_contract_reuses_same_scope_with_reworded_goal(bind_test_subagent_run, tmp_path):
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
@@ -718,7 +718,7 @@ def test_nested_create_repair_contract_reuses_same_scope_with_reworded_goal(tmp_
     agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
     root = agent.subagents.create_run(goal="root", thought="root", plan=["root"])
     parent = agent.subagents.create_run(goal="parent", thought="parent", plan=["parent"], parent_id=root.id, root_id=root.id)
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
     tool = CreateSubagentsTool(agent)
 
     first = json.loads(tool.execute(_repair_create_params("child-a", "a.xlsx")).output)
@@ -732,7 +732,7 @@ def test_nested_create_repair_contract_reuses_same_scope_with_reworded_goal(tmp_
     assert second["pending_start_run_ids"] == [], second["auto_start"]
 
 
-def test_nested_create_without_idempotency_contract_does_not_reuse_by_goal_text(tmp_path):
+def test_nested_create_without_idempotency_contract_does_not_reuse_by_goal_text(bind_test_subagent_run, tmp_path):
     """LLM: Recursive create_subagents cannot use matching goal prose as a reuse key."""
     from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
     from agent_py_agent.agent.core import SimpleAgent
@@ -741,7 +741,7 @@ def test_nested_create_without_idempotency_contract_does_not_reuse_by_goal_text(
     agent = SimpleAgent(AgentConfig(model_backend="echo", subagent_workspace="subs"), tmp_path)
     root = agent.subagents.create_run(goal="root", thought="root", plan=["root"])
     parent = agent.subagents.create_run(goal="parent", thought="parent", plan=["parent"], parent_id=root.id, root_id=root.id)
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
     tool = CreateSubagentsTool(agent)
 
     first = json.loads(tool.execute({"items": [{

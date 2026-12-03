@@ -286,7 +286,6 @@ def test_event_executes_fake_model_and_delivers_only_to_original_topic_group(tmp
     # 前置委派创建片已经由fixture实际执行，只收掉它自己的待办；本测试只执行精确新srun，不代做模型业务。
     for signal in store.wakes.pending():
         store.wakes.mark_handled(signal.wake_signal_id)
-    agent._current_subagent_run_id = ''
     backend, channels = _Backend(), _RetryDelivery()
     monkeypatch.setattr(backend, 'probe_tool_capability', lambda: ProviderToolCapability(provider=backend.name,
         endpoint='local://scheduler-test', model='fake', stream=False, native_supported=True, evidence='test_probe'), raising=False)

@@ -143,7 +143,7 @@ def test_delegation_enforcement_report_native_recognized_and_unknown():
 # -----------------------------------------------------------------------------
 
 
-def test_cumulative_child_limit_rejects_after_child_terminated(tmp_path):
+def test_cumulative_child_limit_rejects_after_child_terminated(bind_test_subagent_run, tmp_path):
     """Cumulative limit=1: creating 1 child, then terminating/cancelling it still rejects a 2nd child."""
     manager = SubAgentManager(tmp_path)
     parent = manager.create_run(
@@ -167,8 +167,8 @@ def test_cumulative_child_limit_rejects_after_child_terminated(tmp_path):
         runtime_db=repo,
         config=SimpleNamespace(enable_subagents=True, max_subagents=10),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     # Before creating any child: cumulative count is 0, remaining slots = 1
@@ -232,7 +232,7 @@ def test_cumulative_child_limit_rejects_after_child_terminated(tmp_path):
     assert parsed_payload["error_code"] == "SUBAGENT_CUMULATIVE_LIMIT_EXCEEDED"
 
 
-def test_cumulative_limit_zero_rejects_atomically(tmp_path):
+def test_cumulative_limit_zero_rejects_atomically(bind_test_subagent_run, tmp_path):
     """When max_cumulative_children=0, creating even 1 child fails closed immediately."""
     manager = SubAgentManager(tmp_path)
     parent = manager.create_run(goal="p", thought="t", plan=["p"])
@@ -246,8 +246,8 @@ def test_cumulative_limit_zero_rejects_atomically(tmp_path):
         runtime_db=None,
         config=SimpleNamespace(enable_subagents=True, max_subagents=5),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     slots, limits = available_creation_slots(agent)
@@ -265,7 +265,7 @@ def test_cumulative_limit_zero_rejects_atomically(tmp_path):
 # -----------------------------------------------------------------------------
 
 
-def test_hierarchy_execute_child_creation_rejects_when_allow_descendants_false(tmp_path):
+def test_hierarchy_execute_child_creation_rejects_when_allow_descendants_false(bind_test_subagent_run, tmp_path):
     """When parent has allow_descendants=False, execute_child_creation rejects with SUBAGENT_DESCENDANTS_FORBIDDEN before preparation."""
     manager = SubAgentManager(tmp_path)
     parent = manager.create_run(goal="p", thought="t", plan=["p"])
@@ -279,8 +279,8 @@ def test_hierarchy_execute_child_creation_rejects_when_allow_descendants_false(t
         runtime_db=None,
         config=SimpleNamespace(enable_subagents=True, max_subagents=5),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     outcome = execute_child_creation(
@@ -295,7 +295,7 @@ def test_hierarchy_execute_child_creation_rejects_when_allow_descendants_false(t
     assert len(manager.load(parent.id).child_ids) == 0
 
 
-def test_hierarchy_execute_child_creation_rejects_when_remaining_depth_exhausted(tmp_path):
+def test_hierarchy_execute_child_creation_rejects_when_remaining_depth_exhausted(bind_test_subagent_run, tmp_path):
     """剩余代数为0时拒绝；绝对树深度不能替代已经逐代递减的余量。"""
     manager = SubAgentManager(tmp_path)
     parent = manager.create_run(goal="p", thought="t", plan=["p"])
@@ -311,8 +311,8 @@ def test_hierarchy_execute_child_creation_rejects_when_remaining_depth_exhausted
         runtime_db=None,
         config=SimpleNamespace(enable_subagents=True, max_subagents=5),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     outcome = execute_child_creation(
@@ -325,7 +325,7 @@ def test_hierarchy_execute_child_creation_rejects_when_remaining_depth_exhausted
     assert json.loads(outcome.output)["error_code"] == "SUBAGENT_DESCENDANTS_FORBIDDEN"
 
 
-def test_hierarchy_execute_child_creation_rejects_when_spawn_children_prohibited(tmp_path):
+def test_hierarchy_execute_child_creation_rejects_when_spawn_children_prohibited(bind_test_subagent_run, tmp_path):
     """When parent has 'spawn_children' in prohibited_actions, execute_child_creation rejects with SUBAGENT_DESCENDANTS_FORBIDDEN."""
     manager = SubAgentManager(tmp_path)
     parent = manager.create_run(goal="p", thought="t", plan=["p"])
@@ -339,8 +339,8 @@ def test_hierarchy_execute_child_creation_rejects_when_spawn_children_prohibited
         runtime_db=None,
         config=SimpleNamespace(enable_subagents=True, max_subagents=5),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
+    bind_test_subagent_run(agent, parent.id)
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
 
     outcome = execute_child_creation(
@@ -709,7 +709,7 @@ def test_orch06_a_action_policy_allows_create_subagents_constraints_and_rejects_
     assert "TOOL_INVALID_ARGUMENTS" in dec_invalid.reason_codes
 
 
-def test_orch06_b_runtimedb_delegations_fk_join_and_count(tmp_path):
+def test_orch06_b_runtimedb_delegations_fk_join_and_count(bind_test_subagent_run, tmp_path):
     """SubAgentManager + RuntimeRepository.record_run_creation persists granted_scope_json and counts via FK join."""
     from agent_py_agent.agent.agent_core.orchestration.create_constraints import (
         _persist_delegation_scope,
@@ -762,8 +762,8 @@ def test_orch06_b_runtimedb_delegations_fk_join_and_count(tmp_path):
     agent = SimpleNamespace(
         subagents=manager,
         runtime_db=repo,
-        _current_subagent_run_id=parent_task.id,
     )
+    bind_test_subagent_run(agent, parent_task.id)
     assert cumulative_created_child_count(agent, parent_task.id) == 1
 
 
@@ -863,7 +863,7 @@ def test_orch06_d_action_policy_blocks_prohibited_actions(tmp_path):
     assert "TOOL_PERMISSION_DENIED" in dec_patch.reason_codes
 
 
-def test_orch06_e_grandchild_inherits_parent_constraints(tmp_path):
+def test_orch06_e_grandchild_inherits_parent_constraints(bind_test_subagent_run, tmp_path):
     """Grandchild creation without explicit delegation_constraints inherits parent constraints."""
     from agent_py_agent.agent.agent_core.orchestration.create_policy import (
         _bind_delegation_constraints,
@@ -886,10 +886,10 @@ def test_orch06_e_grandchild_inherits_parent_constraints(tmp_path):
 
     agent = SimpleNamespace(
         subagents=manager,
-        _current_subagent_run_id=parent_task.id,
         _current_run_params=RunParams(task_attributes=parent_task.attributes, host_channel_actor=None),
         tools=None,
     )
+    bind_test_subagent_run(agent, parent_task.id)
     set_current_subagent_context(agent, run_id=parent_task.id, task_attributes=parent_task.attributes)
 
     # Grandchild params without explicit delegation_constraints

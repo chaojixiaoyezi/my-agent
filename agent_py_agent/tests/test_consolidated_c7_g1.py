@@ -2948,7 +2948,7 @@ _DECISION_ACTIONS = {
     "decision_models", "decision_probe",
 }
 _RESTRICTED_CONTEXTS = (
-    "runtime", "legacy", "task_local", "control_plane", "isolated", "agent_run_id", "combined",
+    "runtime", "runtime_missing_attempt", "task_local", "control_plane", "isolated", "agent_run_id", "combined",
 )
 
 
@@ -2990,18 +2990,15 @@ def _restricted_context(agent: SimpleNamespace, kind: str) -> Iterator[None]:
     )
     previous = None
     try:
-        if kind in {"runtime", "combined"}:
+        if kind in {"runtime", "runtime_missing_attempt", "combined"}:
             previous = runtime_context.set_current_subagent_context(
-                agent, run_id="child-run", attempt_id="child-attempt", task_attributes=attrs,
+                agent, run_id="child-run",
+                attempt_id="" if kind == "runtime_missing_attempt" else "child-attempt", task_attributes=attrs,
             )
-        elif kind == "legacy":
-            agent._current_subagent_run_id = "child-run"
         yield
     finally:
         if previous is not None:
             runtime_context.restore_current_subagent_context(agent, previous)
-        if kind == "legacy":
-            del agent._current_subagent_run_id
         agent._current_run_params = main_params
 
 

@@ -90,7 +90,6 @@ def _make_agent(tmp_path, store: ConversationStore, backend: object, clock: Simp
         session_id="session-1",
         root=tmp_path / "workspace",
         home_paths=SimpleNamespace(owner_home_dir=home_dir, owner_id="synthetic-owner"),
-        _current_subagent_run_id="",
     )
 
 

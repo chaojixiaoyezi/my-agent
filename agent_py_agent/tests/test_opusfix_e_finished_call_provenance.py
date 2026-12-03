@@ -195,7 +195,7 @@ def _drive(monkeypatch, tmp_path: Path):
     backend.request_stream_iter = transport
     # request_timeout=0 走直调路径：没有保护线程自己的保留句柄，结清后的窗口确定可复现。
     agent = SimpleNamespace(
-        backend=backend, prompts=_Prompts(), tools=_Registry(tools), root=str(tmp_path), _current_subagent_run_id="",
+        backend=backend, prompts=_Prompts(), tools=_Registry(tools), root=str(tmp_path),
         config=SimpleNamespace(request_timeout=0, enable_tools=True, max_tool_rounds=0),
         _model_call_ledger=busy.ledger,
     )

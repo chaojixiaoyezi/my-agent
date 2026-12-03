@@ -145,12 +145,12 @@ def test_delete_provider_needs_approval_while_saving_is_autonomous(tmp_path):
     assert "p1" in read_model_profiles(model_profiles_path(host.home_paths))["providers"]
 
 
-def test_tool_is_hidden_inside_subagent_runs(tmp_path):
+def test_tool_is_hidden_inside_subagent_runs(bind_test_subagent_run, tmp_path):
     host = _host(tmp_path)
-    host._current_subagent_run_id = "run-child-1"
+    bind_test_subagent_run(host, 'run-child-1')
     availability = ManageModelsTool(host).availability()
     assert availability.available is False and availability.error_code == "TOOL_UNAVAILABLE"
-    host._current_subagent_run_id = ""
+    bind_test_subagent_run(host, '')
     assert ManageModelsTool(host).availability().available is True
 
 

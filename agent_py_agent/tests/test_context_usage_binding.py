@@ -44,7 +44,7 @@ def _case(home):
     agent = SimpleNamespace(conversation_store=store,
         config=AgentConfig(my_agent_home=str(home)),
         backend=SimpleNamespace(name="offline", model_name="sampled-old-model", max_tokens=128),
-        _current_subagent_run_id="")
+        )
     params = replace(_tool_loop_params(), context_scope="conversation", request_id="request-a", run_id="run-a",
                      task_attributes={"conversation_thread_id": thread.thread_id})
     request = generation.ModelGenerateParams(agent, params, "完整合成上下文", 0)

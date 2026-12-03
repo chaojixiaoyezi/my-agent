@@ -104,7 +104,7 @@ _READ_SPEC = make_test_model_spec(
 
 # LLM: 假 agent 只需生成层/工具轮真正读取的字段：backend、config.request_timeout、
 #   config.enable_tools、config.max_tool_rounds、prompts（被 _render_tool_loop_prompt 读取）、
-#   root（产品记账路径写 blob/archive 时的 owner 根）、_current_subagent_run_id。
+#   root（产品记账路径写 blob/archive 时的 owner 根）。
 #   不要给测试塞真实 agent；任何产品字段缺失都应该在测试里显式暴露成 AttributeError。
 # 函数用途: 构造调用真实工具轮/生成路径所需的最小宿主外壳。
 class _FakeAgent(SimpleNamespace):
@@ -120,7 +120,6 @@ class _FakeAgent(SimpleNamespace):
             ),
             prompts=prompts,
             root=str(root),
-            _current_subagent_run_id="",
         )
 
 

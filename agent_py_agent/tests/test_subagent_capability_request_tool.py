@@ -22,7 +22,7 @@ from agent_py_agent.agent.subagents.services.hierarchy.scheduler import (
 )
 
 
-def _agent_with_current_run(tmp_path):
+def _agent_with_current_run(bind_test_subagent_run, tmp_path):
     manager = SubAgentManager(tmp_path / "subs")
     parent = manager.create_run(goal="root", thought="decide", plan=["delegate"])
     task = manager.create_run(
@@ -33,11 +33,13 @@ def _agent_with_current_run(tmp_path):
         root_id=parent.id,
         depth=1,
     )
-    return SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id), manager, task
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
+    return agent, manager, task
 
 
-def test_capability_request_tool_records_open_request(tmp_path):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+def test_capability_request_tool_records_open_request(bind_test_subagent_run, tmp_path):
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -65,7 +67,7 @@ def test_capability_request_tool_records_open_request(tmp_path):
     assert request.output_budget["stdout_bytes"] == 1024
 
 
-def test_capability_request_tool_canonicalizes_unique_parent_mcp_leaf_name(tmp_path):
+def test_capability_request_tool_canonicalizes_unique_parent_mcp_leaf_name(bind_test_subagent_run, tmp_path):
     """A user-natural short MCP name becomes the one exact parent registry name, never fuzzy."""
     manager = SubAgentManager(tmp_path / "subs")
     parent_id = "gateway-request-1"
@@ -76,7 +78,8 @@ def test_capability_request_tool_canonicalizes_unique_parent_mcp_leaf_name(tmp_p
         parent_id=parent_id,
         root_id=parent_id,
     )
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
     task.attributes[DIRECT_PARENT_TOOL_AUTHORITY_ATTR] = {
         "schema_version": "direct_parent_tool_authority.v1",
         "parent_run_id": task.parent_id,
@@ -106,7 +109,7 @@ def test_capability_request_tool_canonicalizes_unique_parent_mcp_leaf_name(tmp_p
     ]
 
 
-def test_capability_request_tool_does_not_guess_ambiguous_mcp_leaf_name(tmp_path):
+def test_capability_request_tool_does_not_guess_ambiguous_mcp_leaf_name(bind_test_subagent_run, tmp_path):
     """Two parent servers with the same leaf keep the short name unresolved and fail closed later."""
     manager = SubAgentManager(tmp_path / "subs")
     parent_id = "gateway-request-2"
@@ -117,7 +120,8 @@ def test_capability_request_tool_does_not_guess_ambiguous_mcp_leaf_name(tmp_path
         parent_id=parent_id,
         root_id=parent_id,
     )
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
     task.attributes[DIRECT_PARENT_TOOL_AUTHORITY_ATTR] = {
         "schema_version": "direct_parent_tool_authority.v1",
         "parent_run_id": task.parent_id,
@@ -144,7 +148,7 @@ def test_capability_request_tool_does_not_guess_ambiguous_mcp_leaf_name(tmp_path
     ]
 
 
-def test_capability_request_tool_moves_unique_mcp_leaf_out_of_generic_tools(tmp_path):
+def test_capability_request_tool_moves_unique_mcp_leaf_out_of_generic_tools(bind_test_subagent_run, tmp_path):
     """MiniMax may use requested_tools for a desktop short name; host canonicalization stays exact."""
     manager = SubAgentManager(tmp_path / "subs")
     parent_id = "gateway-request-3"
@@ -167,7 +171,8 @@ def test_capability_request_tool_moves_unique_mcp_leaf_out_of_generic_tools(tmp_
             }
         },
     )
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -186,8 +191,8 @@ def test_capability_request_tool_moves_unique_mcp_leaf_out_of_generic_tools(tmp_
     ]
 
 
-def test_capability_request_tool_scopes_cross_run_writes_to_current_runner(tmp_path):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+def test_capability_request_tool_scopes_cross_run_writes_to_current_runner(bind_test_subagent_run, tmp_path):
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     other = manager.create_run(goal="other", thought="separate", plan=["noop"])
 
     result = CapabilityRequestTool(agent).execute(
@@ -207,8 +212,8 @@ def test_capability_request_tool_scopes_cross_run_writes_to_current_runner(tmp_p
     assert manager.load(other.id).capability_requests == []
 
 
-def test_capability_request_tool_rejects_ignored_alias_without_structured_target(tmp_path):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+def test_capability_request_tool_rejects_ignored_alias_without_structured_target(bind_test_subagent_run, tmp_path):
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -224,9 +229,9 @@ def test_capability_request_tool_rejects_ignored_alias_without_structured_target
     assert manager.load(task.id).capability_requests == []
 
 
-def test_capability_request_tool_rejects_prose_only_tool_request(tmp_path):
+def test_capability_request_tool_rejects_prose_only_tool_request(bind_test_subagent_run, tmp_path):
     """模型在 prose 里说出工具名不构成权限目标，也不得写账或唤醒父级。"""
-    agent, manager, task = _agent_with_current_run(tmp_path)
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -243,8 +248,8 @@ def test_capability_request_tool_rejects_prose_only_tool_request(tmp_path):
     assert manager.load(task.id).capability_requests == []
 
 
-def test_capability_request_tool_does_not_parse_stringified_object_fields(tmp_path):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+def test_capability_request_tool_does_not_parse_stringified_object_fields(bind_test_subagent_run, tmp_path):
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -263,7 +268,7 @@ def test_capability_request_tool_does_not_parse_stringified_object_fields(tmp_pa
     assert manager.load(task.id).capability_requests == []
 
 
-def test_capability_request_tool_blocks_root_run_requests(tmp_path):
+def test_capability_request_tool_blocks_root_run_requests(bind_test_subagent_run, tmp_path):
     manager = SubAgentManager(tmp_path / "subs")
     root = manager.create_run(
         goal="root owns decisions",
@@ -271,7 +276,8 @@ def test_capability_request_tool_blocks_root_run_requests(tmp_path):
         plan=["delegate"],
         role="coordinator",
     )
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=root.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, root.id)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -287,8 +293,8 @@ def test_capability_request_tool_blocks_root_run_requests(tmp_path):
     assert manager.load(root.id).capability_requests == []
 
 
-def test_capability_request_tool_reports_typed_required_parameter_errors(tmp_path):
-    agent, _manager, _task = _agent_with_current_run(tmp_path)
+def test_capability_request_tool_reports_typed_required_parameter_errors(bind_test_subagent_run, tmp_path):
+    agent, _manager, _task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
 
     missing_problem = CapabilityRequestTool(agent).execute({})
 
@@ -300,7 +306,7 @@ def test_capability_request_tool_reports_typed_required_parameter_errors(tmp_pat
     assert details["expected_type"] == "string"
 
 
-def test_top_level_worker_can_request_capability(tmp_path):
+def test_top_level_worker_can_request_capability(bind_test_subagent_run, tmp_path):
     manager = SubAgentManager(tmp_path / "subs")
     task = manager.create_run(
         goal="top-level child needs network",
@@ -308,7 +314,8 @@ def test_top_level_worker_can_request_capability(tmp_path):
         plan=["request"],
         role="worker",
     )
-    agent = SimpleNamespace(subagents=manager, _current_subagent_run_id=task.id)
+    agent = SimpleNamespace(subagents=manager)
+    bind_test_subagent_run(agent, task.id)
 
     result = CapabilityRequestTool(agent).execute(
         {
@@ -473,9 +480,9 @@ def _request_through_operation_ledger(tmp_path, agent, arguments):
     return execution.result, store.get_tool_operation(owner_id="test-owner", run_id="test-run", operation_id="op-h4")
 
 
-def test_input_refusal_settles_operation_failed_not_unknown(tmp_path):
+def test_input_refusal_settles_operation_failed_not_unknown(bind_test_subagent_run, tmp_path):
     """C1 真实形态（2026-10-01）：只写 problem/needed_capability 的申请在写账前被拒，操作账必须是 failed，不是结果未知。"""
-    agent, manager, task = _agent_with_current_run(tmp_path)
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     result, record = _request_through_operation_ledger(tmp_path, agent, {
         "problem": "需要读取更多原文。", "needed_capability": "read_more", "capability_type": "tool",
         "expected_output": "能继续改编", "tried": ["read_file"], "evidence": ["缺少权限"],
@@ -487,14 +494,14 @@ def test_input_refusal_settles_operation_failed_not_unknown(tmp_path):
     assert manager.load(task.id).capability_requests == []
 
 
-def test_nested_capability_submission_resumes_waiting_direct_parent_without_grant(tmp_path, monkeypatch):
+def test_nested_capability_submission_resumes_waiting_direct_parent_without_grant(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
     from agent_py_agent.agent.subagents.direct_parent_lifecycle import (
         mark_parent_waiting_for_direct_children,
         parent_wait_blocks_dispatch,
     )
 
-    agent, manager, child = _agent_with_current_run(tmp_path)
+    agent, manager, child = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     parent = manager.load(child.parent_id)
     parent.status = 'PENDING'
     manager.save(parent)
@@ -514,14 +521,14 @@ def test_nested_capability_submission_resumes_waiting_direct_parent_without_gran
     assert manager.load(child.id).capability_grants == []
 
 
-def test_duplicate_nested_request_already_seen_does_not_restart_parent(tmp_path, monkeypatch):
+def test_duplicate_nested_request_already_seen_does_not_restart_parent(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
     from agent_py_agent.agent.subagents.direct_parent_lifecycle import (
         direct_child_capability_facts,
         mark_parent_waiting_for_direct_children,
     )
 
-    agent, manager, child = _agent_with_current_run(tmp_path)
+    agent, manager, child = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     parent = manager.load(child.parent_id)
     parent.status = 'PENDING'
     manager.save(parent)

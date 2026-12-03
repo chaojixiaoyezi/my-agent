@@ -118,7 +118,6 @@ def _worker(payload):
             enable_subagents=True, max_subagents=10, subagent_hierarchy_max_children_per_tool_call=0
         ),
         _current_run_params=RunParams(task_attributes=parent.attributes, host_channel_actor=None),
-        _current_subagent_run_id=parent.id,
     )
     set_current_subagent_context(agent, run_id=parent.id, task_attributes=parent.attributes)
     if payload.get("ready"):

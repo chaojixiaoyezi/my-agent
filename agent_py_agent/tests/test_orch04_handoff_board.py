@@ -1175,7 +1175,7 @@ def test_mailbox_payload_actor_cannot_forge_writer(
 
 
 @pytest.mark.parametrize("mode", ["root", "child", "unbound", "foreign", "conflicting_input"])
-def test_open_case_uses_canonical_run_origin_without_guessing(tmp_path: Path, mode: str) -> None:
+def test_open_case_uses_canonical_run_origin_without_guessing(bind_test_subagent_run, tmp_path: Path, mode: str) -> None:
     agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"),
                                     enable_subagents=True), tmp_path)
     owner = agent.home_paths.owner_id
@@ -1197,7 +1197,7 @@ def test_open_case_uses_canonical_run_origin_without_guessing(tmp_path: Path, mo
     agent._current_run_params = SimpleNamespace(run_id=root_id, task_id=root_id, task_attributes={
         "conversation_task_id": root_id, "conversation_thread_id": thread.thread_id})
     if mode == "child":
-        agent._current_subagent_run_id = child.id
+        bind_test_subagent_run(agent, child.id)
     tool = ManageHandoffBoardTool(agent=agent)
     service = tool._resolve_service()
     params: dict[str, object] = {"title": "scope-test"}

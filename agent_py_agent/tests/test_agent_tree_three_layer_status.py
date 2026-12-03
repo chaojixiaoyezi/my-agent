@@ -324,7 +324,7 @@ def test_main_agent_explicit_own_subtree_stays_in_current_task_workspace():
 
 
 
-def test_subagent_runner_can_only_inspect_own_subtree_even_with_root_params():
+def test_subagent_runner_can_only_inspect_own_subtree_even_with_root_params(bind_test_subagent_run):
     """子代理只读查树时，即使传 root_id，也应被限制到自己的子树。"""
 
     class _Manager:
@@ -340,10 +340,11 @@ def test_subagent_runner_can_only_inspect_own_subtree_even_with_root_params():
             )
 
     class _Agent:
-        _current_subagent_run_id = "child-1"
         subagents = _Manager()
 
-    payload = agent_tree_status_payload(_Agent(), {"root_id": "root-1", "scope": "root_tree"})
+    agent = _Agent()
+    bind_test_subagent_run(agent, "child-1")
+    payload = agent_tree_status_payload(agent, {"root_id": "root-1", "scope": "root_tree"})
 
     query = _Agent.subagents.seen_query
     assert query.run_id == "child-1"
@@ -352,7 +353,7 @@ def test_subagent_runner_can_only_inspect_own_subtree_even_with_root_params():
     assert payload["scope"] == "own_subtree"
 
 
-def test_agent_tree_reports_scope_conflict_when_runner_context_wins():
+def test_agent_tree_reports_scope_conflict_when_runner_context_wins(bind_test_subagent_run):
     """当前 runner 上下文覆盖显式外部 scope 时，不能静默吞掉冲突。"""
 
     class _Manager:
@@ -368,11 +369,12 @@ def test_agent_tree_reports_scope_conflict_when_runner_context_wins():
             )
 
     class _Agent:
-        _current_subagent_run_id = "child-1"
         subagents = _Manager()
 
+    agent = _Agent()
+    bind_test_subagent_run(agent, "child-1")
     payload = agent_tree_status_payload(
-        _Agent(),
+        agent,
         {"root_id": "foreign-root", "run_id": "foreign-child", "scope": "root_tree"},
     )
 

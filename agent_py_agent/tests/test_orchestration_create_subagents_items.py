@@ -17,7 +17,6 @@ def _agent(max_subagents: int = 10) -> MagicMock:
     mock_agent.home_paths = None
     mock_agent.root = None
     mock_agent._current_run_params = None
-    mock_agent._current_subagent_run_id = ""
     mock_agent.subagents.workspace = Path("/tmp/subs")
     mock_agent.subagents.list_runs.return_value = []
     return mock_agent
@@ -684,12 +683,12 @@ class TestCreateSubagentsItemsMode:
         created = mock_agent.subagents.create_run.call_args.kwargs["params"]
         assert created.attributes["covers"] == ["impl-core"]
 
-    def test_nested_create_uses_same_planned_delegation_preflight(self, tmp_path):
+    def test_nested_create_uses_same_planned_delegation_preflight(bind_test_subagent_run, self, tmp_path):
         """孙代理也可不绑定主计划；只有主动提供的错误 covers 才走原子拒绝。"""
         from agent_py_agent.agent.agent_core.orchestration_tools import _nested_create_params
 
         mock_agent = _planned_agent(tmp_path)
-        mock_agent._current_subagent_run_id = "parent-child"
+        bind_test_subagent_run(mock_agent, 'parent-child')
         _seed_plan(
             mock_agent,
             [{"id": "impl-core", "title": "实现核心", "status": "pending"}],

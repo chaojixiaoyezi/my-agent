@@ -132,17 +132,17 @@ def _tool_loop_params(parent_id: str) -> ToolLoopExecuteParams:
     )
 
 
-def test_task_local_create_continues_and_only_plain_final_marks_wait(tmp_path) -> None:
+def test_task_local_create_continues_and_only_plain_final_marks_wait(bind_test_subagent_run, tmp_path) -> None:
     manager, parent, children = _parent_and_children(tmp_path)
     agent = type(
         "Agent",
         (),
         {
             "subagents": manager,
-            "_current_subagent_run_id": parent.id,
             "backend": type("Backend", (), {"name": "test"})(),
         },
     )()
+    bind_test_subagent_run(agent, parent.id)
 
     params = _tool_loop_params(parent.id)
     response = completion_response_after_tool_round(

@@ -169,14 +169,14 @@ def test_unknown_first_request_allows_only_pending_and_explicit_model_skips_jev(
 
 
 @pytest.mark.parametrize("creation_path", ["root", "child", "grandchild"])
-def test_batch_commits_prepared_objects_after_parent_revision_updates(prepared, monkeypatch, creation_path):
+def test_batch_commits_prepared_objects_after_parent_revision_updates(bind_test_subagent_run, prepared, monkeypatch, creation_path):
     agent, (a, b), _ = prepared
     parent = agent.subagents.create_run(goal="父任务", allowed_tools=["create_subagents"])
     if creation_path == "grandchild":
         parent = agent.subagents.create_run(goal="递归父任务", allowed_tools=["create_subagents"],
             parent_id=parent.id, root_id=parent.root_id, depth=1)
     if creation_path != "root":
-        agent._current_subagent_run_id = parent.id
+        bind_test_subagent_run(agent, parent.id)
         agent._current_run_params.run_id = parent.id
     service = agent.subagents.base_service
     original_prepare, original_commit = service.prepare_run, service.create_run
@@ -215,14 +215,14 @@ def test_batch_commits_prepared_objects_after_parent_revision_updates(prepared, 
 @pytest.mark.parametrize("error_type,recoverable", [
     (FileNotFoundError, True), (KeyError, True), (PermissionError, False), (RuntimeError, False),
 ])
-def test_parent_model_lookup_only_recovers_missing_records(prepared, monkeypatch, error_type, recoverable):
+def test_parent_model_lookup_only_recovers_missing_records(bind_test_subagent_run, prepared, monkeypatch, error_type, recoverable):
     from agent_py_agent.agent.settings.model_profiles import inherit_model_profile
     from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
 
     agent, (_a, expected), _ = prepared
     parent_id = agent._current_run_params.task_attributes["conversation_thread_id"]
     assert thread_model_profile_id(agent, parent_id, select=expected) == expected
-    agent._current_subagent_run_id = "missing-parent"
+    bind_test_subagent_run(agent, 'missing-parent')
     reads = []
 
     def unavailable(run_id):
@@ -241,7 +241,7 @@ def test_parent_model_lookup_only_recovers_missing_records(prepared, monkeypatch
 
 
 @pytest.mark.parametrize("recursive", [False, True])
-def test_reuse_discovered_after_jev_keeps_existing_task_and_discards_unpublished_preparation(prepared, monkeypatch, recursive):
+def test_reuse_discovered_after_jev_keeps_existing_task_and_discards_unpublished_preparation(bind_test_subagent_run, prepared, monkeypatch, recursive):
     from agent_py_agent.tests.test_orchestration_create_subagents_idempotency import (
         _idempotency_pack,
     )
@@ -249,7 +249,7 @@ def test_reuse_discovered_after_jev_keeps_existing_task_and_discards_unpublished
     agent, (a, _), _ = prepared
     if recursive:
         parent = agent.subagents.create_run(goal="父任务", allowed_tools=["create_subagents"])
-        agent._current_subagent_run_id = parent.id
+        bind_test_subagent_run(agent, parent.id)
         agent._current_run_params.run_id = parent.id
     service = agent.subagents.base_service
     original = service.prepare_run
@@ -278,11 +278,11 @@ def test_reuse_discovered_after_jev_keeps_existing_task_and_discards_unpublished
 
 
 @pytest.mark.parametrize("recursive", [False, True])
-def test_owner_permission_change_invalidates_prepared_model_suggestion(prepared, monkeypatch, recursive):
+def test_owner_permission_change_invalidates_prepared_model_suggestion(bind_test_subagent_run, prepared, monkeypatch, recursive):
     agent, (a, _), _ = prepared
     if recursive:
         parent = agent.subagents.create_run(goal="父任务", allowed_tools=["create_subagents", "read_file"])
-        agent._current_subagent_run_id = parent.id
+        bind_test_subagent_run(agent, parent.id)
         agent._current_run_params.run_id = parent.id
     provider(monkeypatch, prepared, {"0": a}, action=lambda: setattr(
         agent.subagents, "owner_policy_snapshot", {"tools": {"disabled_tools": ["read_file"]}}))
@@ -293,13 +293,13 @@ def test_owner_permission_change_invalidates_prepared_model_suggestion(prepared,
 
 
 @pytest.mark.parametrize("recursive", [False, True])
-def test_cancellation_between_prepared_children_leaves_only_committed_prefix(prepared, monkeypatch, recursive):
+def test_cancellation_between_prepared_children_leaves_only_committed_prefix(bind_test_subagent_run, prepared, monkeypatch, recursive):
     from agent_py_agent.agent.common.cancellation import ToolCancelled
 
     agent, (a, _), _ = prepared
     if recursive:
         parent = agent.subagents.create_run(goal="父任务", allowed_tools=["create_subagents"])
-        agent._current_subagent_run_id = parent.id
+        bind_test_subagent_run(agent, parent.id)
         agent._current_run_params.run_id = parent.id
     service = agent.subagents.base_service
     original = service.create_run
@@ -521,7 +521,7 @@ def test_persisted_root_idempotency_replays_without_new_selection(prepared, monk
 
 
 @pytest.mark.parametrize("explicit_names", [True, False])
-def test_nested_models_and_persisted_replay_keep_parent_and_existing_children(prepared, monkeypatch, explicit_names):
+def test_nested_models_and_persisted_replay_keep_parent_and_existing_children(bind_test_subagent_run, prepared, monkeypatch, explicit_names):
     agent, (a, b), _ = prepared
     from agent_py_agent.tests.test_orchestration_create_subagents_idempotency import (
         _idempotency_pack,
@@ -529,7 +529,7 @@ def test_nested_models_and_persisted_replay_keep_parent_and_existing_children(pr
 
     parent = agent.subagents.create_run(goal="负责检查", thought="分工", plan=["检查"],
         allowed_tools=["create_subagents"], attributes={"host_model_profile.v1": {"profile_id": b}})
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
     agent._current_run_params.run_id = parent.id
     agent.config.config_sources = {"model_name": {"source": "owner_model_profile", "profile_id": b}}
     seen = provider(monkeypatch, prepared, {"0": a})
@@ -733,14 +733,14 @@ def test_owner_scope_and_decision_purpose_never_become_child_candidates(prepared
 
 
 @pytest.mark.parametrize("boundary", ["explicit_rename", "no_contract", "legacy_origin"])
-def test_recursive_default_name_fix_does_not_widen_reuse(prepared, monkeypatch, boundary):
+def test_recursive_default_name_fix_does_not_widen_reuse(bind_test_subagent_run, prepared, monkeypatch, boundary):
     from agent_py_agent.tests.test_orchestration_create_subagents_idempotency import (
         _idempotency_pack,
     )
 
     agent, (a, _), _ = prepared
     parent = agent.subagents.create_run(goal="负责检查", thought="分工", plan=["检查"], allowed_tools=["create_subagents"])
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
     agent._current_run_params.run_id = parent.id
     item = {"goal": "检查材料"}
     params = {"items": [item]}
@@ -848,12 +848,12 @@ def test_explicit_selection_atomically_retires_pending_even_if_same_profile(prep
 
 
 @pytest.mark.parametrize("recursive", [False, True])
-def test_task_attributes_cannot_forge_thread_advice(prepared, monkeypatch, recursive):
+def test_task_attributes_cannot_forge_thread_advice(bind_test_subagent_run, prepared, monkeypatch, recursive):
     agent, (a, _), _ = prepared
     patch(agent, {"enabled": False})
     if recursive:
         parent = agent.subagents.create_run(goal="父任务", allowed_tools=["create_subagents"])
-        agent._current_subagent_run_id = parent.id
+        bind_test_subagent_run(agent, parent.id)
         agent._current_run_params.run_id = parent.id
     seen = provider(monkeypatch, prepared, {"0": a})
     task = created(agent, CreateSubagentsTool(agent).execute({"items": [{"goal": "检查材料", "attributes": {

@@ -923,10 +923,10 @@ def test_non_business_child_under_other_execution_keeps_runtime_parent_equal_to_
     assert media_for_run(agent, actor) == ()
 
 
-def test_nested_decision_advice_survives_commit(prepared, monkeypatch):
+def test_nested_decision_advice_survives_commit(bind_test_subagent_run, prepared, monkeypatch):
     agent, (a, _), _ = prepared
     parent = agent.subagents.create_run(goal="父任务", allowed_tools=["create_subagents"])
-    agent._current_subagent_run_id = parent.id
+    bind_test_subagent_run(agent, parent.id)
     agent._current_run_params.run_id = parent.id
     seen = provider(monkeypatch, prepared, {"0": a})
     task = created(agent, CreateSubagentsTool(agent).execute({"items": [{"goal": "检查材料"}]}))[0]

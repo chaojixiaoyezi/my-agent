@@ -67,7 +67,6 @@ def _agent(backend: object) -> SimpleNamespace:
     return SimpleNamespace(
         backend=backend,
         config=SimpleNamespace(request_timeout=_TINY_REQUEST_TIMEOUT),
-        _current_subagent_run_id="",
     )
 
 
@@ -388,7 +387,6 @@ class _LoopAgent(SimpleNamespace):
                 max_tool_rounds=0,
             ),
             prompts=prompts,
-            _current_subagent_run_id="",
         )
 
 

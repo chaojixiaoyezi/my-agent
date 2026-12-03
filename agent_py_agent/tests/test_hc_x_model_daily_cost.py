@@ -69,7 +69,6 @@ def _agent(directory, owner, *, mode="daily"):
         config=AgentConfig(model_name=_MODEL, my_agent_owner_id=owner, local_cost_persistence=mode),
         home_paths=SimpleNamespace(system_metrics_dir=directory),
         backend=_CostBackend(),
-        _current_subagent_run_id="",
     )
 
 

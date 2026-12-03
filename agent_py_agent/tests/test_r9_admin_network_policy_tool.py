@@ -163,7 +163,7 @@ def test_bound_feishu_admin_in_group_cannot_use_network_policy_tool(tmp_path, mo
 
 
 @pytest.mark.parametrize("actor_kind", ["user", "group", "subagent", "unverified", "delegated"])
-def test_network_policy_cannot_be_called_outside_admin_foreground(tmp_path, actor_kind):
+def test_network_policy_cannot_be_called_outside_admin_foreground(bind_test_subagent_run, tmp_path, actor_kind):
     root = tmp_path / "home"
     main = ensure_owner_home(root)
     home = home_paths_with_owner(home_paths(root), main)
@@ -180,7 +180,7 @@ def test_network_policy_cannot_be_called_outside_admin_foreground(tmp_path, acto
         group = ensure_owner_home(root, OwnerIdentity.provider_group("feishu", "test-group"))
         agent.home_paths = home_paths_with_owner(home, group)
     if actor_kind == "subagent":
-        agent._current_subagent_run_id = "synthetic-child-run"
+        bind_test_subagent_run(agent, 'synthetic-child-run')
     with delegated_read_only_scope(actor_kind == "delegated"):
         for params in (_get(target), _update(target, digest)):
             denied = AdminControlsTool(agent).execute(params)
