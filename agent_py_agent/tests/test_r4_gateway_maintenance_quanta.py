@@ -111,6 +111,8 @@ def test_input_writer_busy_and_expired_budget_keep_receipts_for_next_slice(tmp_p
     with ThreadPoolExecutor(1) as readers, locked_json_path(index.path):
         result = readers.submit(inputs.reconcile_gateway_input_receipts, paths, object()).result(timeout=5)
     assert result["checked"] == 0 and result["deferred_busy"] == 1
+    index.refresh("receipt", inputs.gateway_input_receipt_path(paths, names[0]).parent)
+    before = dict(index.page("receipt"))
     dispatcher = object.__new__(loops._RequestDispatcher)
     dispatcher.paths = paths
     dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25,
@@ -131,9 +133,8 @@ def test_input_writer_busy_and_expired_budget_keep_receipts_for_next_slice(tmp_p
     summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
     assert summary["yielded"] and summary["checked"] == summary["consumed"] == summary["pending_ack"] == 1
     cursor_path = paths.root / "input_receipts/state/reconcile_cursor.json"
-    if cursor_path.exists():
-        assert json.loads(cursor_path.read_bytes()).get("last_name") != visits[0].name
-    assert visits[0].stem in {key for key, _ in index.page("receipt")}
+    assert json.loads(cursor_path.read_bytes())["last_name"] == visits[0].name
+    assert dict(index.page("receipt"))[visits[0].stem] == before[visits[0].stem]
     for _ in range(len(names) * 2):
         dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
         if not index.page("receipt") and index.caught_up("receipt"):

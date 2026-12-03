@@ -1186,6 +1186,9 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
                 if awaiting_ack:
                     summary["pending_ack"] += 1
                 if time_expired():
+                    if awaiting_ack:
+                        # 已完成源处理，原版本仍由 pending 索引保管，下一拍可先扫描下一个键。
+                        last_path = path
                     summary["yielded"] = True
                     break
                 summary["deferred_busy"] += 1

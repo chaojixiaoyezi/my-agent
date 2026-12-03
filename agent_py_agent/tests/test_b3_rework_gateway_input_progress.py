@@ -91,10 +91,14 @@ def test_busy_ack_retains_original_pending_version_and_allows_later_delivery(tmp
     assert publications == [queued]
 
 
-def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_path, monkeypatch):
+@pytest.mark.parametrize(("limit", "source_seconds", "pages"), [
+    (1, 0.027, (("a",), ("b",), ("c",))),
+    (3, 0.014, (("a", "b"), ("c", "a"))),
+])
+def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_path, monkeypatch, limit, source_seconds, pages):
     paths = _paths(tmp_path / "first")
     other = _paths(tmp_path / "other")
-    states = [("queued", name) for name in ("a", "b", "c")]
+    states = [("consumed" if limit == 1 and name == "a" else "queued", name) for name in ("a", "b", "c")]
     _write_receipts(paths, states)
     _write_receipts(other, states)
     index = RecoveryPendingIndex(paths.root)
@@ -102,7 +106,7 @@ def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_pa
     before = index.page("receipt")
     dispatcher = object.__new__(_RequestDispatcher)
     dispatcher.paths = paths
-    dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25, retention_scan_slice_entries=3))
+    dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25, retention_scan_slice_entries=limit))
     monotonic = time.monotonic()
     monkeypatch.setattr(time, "monotonic", lambda: monotonic)
     visits, cursor_budgets = [], []
@@ -113,7 +117,7 @@ def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_pa
         nonlocal monotonic
         result = reconcile(paths, agent, path, summary, **kwargs)
         visits.append(path)
-        monotonic += 0.014
+        monotonic += source_seconds
         return result
 
     def record_cursor_budget(path, payload, **kwargs):
@@ -123,19 +127,44 @@ def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_pa
 
     monkeypatch.setattr(inputs, "_reconcile_receipt_path", charge_source_io)
     monkeypatch.setattr(inputs, "write_json_file_atomic", record_cursor_budget)
-    summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
-    assert summary["yielded"] and summary["checked"] == summary["queued"] == 2
-    assert summary["pending_ack"] == 1 and summary["errors"] == 0
-    assert io.read_json_snapshot(_cursor(paths)).payload.get("last_name") == "a.json"
-    assert index.page("receipt") == before
-    assert not (paths.inbox / "c.json").exists()
+    for page_number, names in enumerate(pages):
+        visit_start = len(visits)
+        summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
+        assert summary["yielded"] and summary["errors"] == 0
+        assert summary["checked"] == len(names) == summary["queued"] + summary["consumed"]
+        assert tuple(path.stem for path in visits[visit_start:]) == names
+        assert io.read_json_snapshot(_cursor(paths)).payload.get("last_name") == f"{names[-1]}.json"
+        assert index.page("receipt") == before
+        if page_number == 0:
+            assert summary["pending_ack"] == 1 and not (paths.inbox / "c.json").exists()
 
-    summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
-    assert summary["yielded"] and summary["checked"] == summary["queued"] == 2
-    assert [path.stem for path in visits] == ["a", "b", "b", "c"]
     assert all(path.parent == paths.root / "input_receipts" for path in visits)
-    assert (paths.inbox / "c.json").is_file() and index.page("receipt") == before
+    assert (paths.inbox / "c.json").is_file()
     assert not list(other.inbox.glob("*.json")) and not _cursor(other).exists()
-    assert len(cursor_budgets) == 2
+    assert len(cursor_budgets) == len(pages)
     for blocking, remaining in cursor_budgets:
         assert blocking is False and remaining == pytest.approx(0.025)
+
+
+def test_source_expiry_before_first_settlement_does_not_advance_cursor(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _write_receipts(paths, [("queued", "a"), ("queued", "b")])
+    monotonic = time.monotonic()
+    deadline = monotonic + 0.025
+    read = inputs.read_gateway_input_receipt
+
+    def expire_before_read(*args, **kwargs):
+        nonlocal monotonic
+        monotonic += 0.027
+        return read(*args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: monotonic)
+        patch.setattr(inputs, "read_gateway_input_receipt", expire_before_read)
+        summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=1, deadline=deadline)
+    assert summary["yielded"] and summary["checked"] == summary["pending_ack"] == summary["errors"] == 0
+    assert not _cursor(paths).exists() and not list(paths.inbox.glob("*.json"))
+
+    summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=1)
+    assert summary["queued"] == 1 and (paths.inbox / "a.json").is_file()
+    assert io.read_json_snapshot(_cursor(paths)).payload["last_name"] == "a.json"
