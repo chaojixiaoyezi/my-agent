@@ -42,12 +42,12 @@ def test_production_package_excludes_tests_and_dev_harnesses():
 
     from package_boundary_policy import forbidden_distribution_member, is_dev_only_module
 
-    assert is_dev_only_module("agent_py_agent.agent.contracts.offline_tool_contract")
-    assert is_dev_only_module("agent_py_agent.cli.real_e2e_commands")
+    assert is_dev_only_module("agent_py_agent.agent.contracts.offline_example")
+    assert is_dev_only_module("agent_py_agent.agent.contracts.real_run_review")
     assert not is_dev_only_module("agent_py_agent.agent.contracts.tool_gate")
     assert forbidden_distribution_member("agent_py_agent/tests/test_runtime.py")
     assert forbidden_distribution_member(
-        "agent_py_agent/agent/contracts/offline_tool_contract.py"
+        "agent_py_agent/agent/contracts/real_run_review.py"
     )
     assert not forbidden_distribution_member("agent_py_agent/agent/contracts/tool_gate.py")
 
@@ -60,12 +60,12 @@ def test_distribution_boundary_checks_real_archive_members(tmp_path):
         archive.writestr("agent_py_agent/agent/runtime.py", "")
         archive.writestr("agent_py_agent/tests/test_runtime.py", "")
         archive.writestr(
-            "agent_py_agent/agent/contracts/offline_tool_contract.py",
+            "agent_py_agent/agent/contracts/real_run_review.py",
             "",
         )
 
     assert forbidden_members(wheel) == [
-        "agent_py_agent/agent/contracts/offline_tool_contract.py",
+        "agent_py_agent/agent/contracts/real_run_review.py",
         "agent_py_agent/tests/test_runtime.py",
     ]
 

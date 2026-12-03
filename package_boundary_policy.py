@@ -12,51 +12,12 @@ from pathlib import PurePosixPath
 
 _CONTRACT_PREFIX = "agent_py_agent.agent.contracts."
 
-# Developer-only acceptance matrices, fake/offline contracts, and review
-# harnesses. Generic runtime gates (tool/path/approval/state/artifact) are not
-# listed here and remain in the production distribution.
-DEV_ONLY_CONTRACT_MODULES = frozenset(
-    {
-        "activity_timeout",
-        "contract_layers",
-        "dry_run_mainline_contract",
-        "e2e_matrix",
-        "e2e_matrix_runner",
-        "failure_sample_capture",
-        "failure_sample_library_contract",
-        "live_llm_fake_tool_contract",
-        "llm_activation_readiness",
-        "long_task_recovery_contract",
-        "long_task_recovery_scenario",
-        "main_agent_auto_resume",
-        "main_agent_core_entrypoints",
-        "main_agent_foundation_contract_cases",
-        "main_agent_foundation_models",
-        "main_agent_foundation_research",
-        "main_agent_foundation_runner",
-        "medium_real_acceptance_runner",
-        "pre_real_task_validation",
-        "real_run_review",
-        "real_tool_dry_run_contract",
-        "run_trace_contract",
-        "runtime_config_contract",
-        "sample_neutrality",
-        "small_real_acceptance_gate",
-        "small_real_acceptance_probes",
-        "small_real_acceptance_runner",
-        "task_tree_ledger_contract",
-        "task_tree_scenario",
-        "tool_adapter_readiness_contract",
-    }
-)
-
-DEV_ONLY_MODULES = frozenset({"agent_py_agent.cli.real_e2e_commands"})
+# 保留仍有源码的开发专用审阅模块，并沿用离线合同的命名规则。
+DEV_ONLY_CONTRACT_MODULES = frozenset({"real_run_review"})
 
 
 def is_dev_only_module(module_name: str) -> bool:
     name = str(module_name or "").strip()
-    if name in DEV_ONLY_MODULES:
-        return True
     if not name.startswith(_CONTRACT_PREFIX):
         return False
     base = name.removeprefix(_CONTRACT_PREFIX).split(".", 1)[0]
@@ -83,7 +44,6 @@ def forbidden_distribution_member(member_name: str) -> bool:
 
 __all__ = [
     "DEV_ONLY_CONTRACT_MODULES",
-    "DEV_ONLY_MODULES",
     "forbidden_distribution_member",
     "is_dev_only_module",
 ]
