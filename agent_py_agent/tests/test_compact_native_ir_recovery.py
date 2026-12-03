@@ -165,8 +165,12 @@ def test_empty_transcript_native_ir_recovery_summarizes_full_result_once_and_sen
     monkeypatch.setattr(store.threads, "update_compact_state", commit)
     measured = []
     original_measure = recovery_core._full_request_tokens
-    monkeypatch.setattr(recovery_core, "_full_request_tokens",
-                        lambda *args: measured.append(original_measure(*args)) or measured[-1])
+    def measure(agent, frozen, *, params):
+        tokens = original_measure(agent, frozen, params=params)
+        measured.append(tokens)
+        return tokens
+
+    monkeypatch.setattr(recovery_core, "_full_request_tokens", measure)
 
     def on_http(wire, _number):
         if in_summary:

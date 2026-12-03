@@ -2071,15 +2071,14 @@ def _register_call_before_send(backend, prompt: str, state: _ModelGenerationStat
         raise ModelCallAbandonedError(state.call_id)
 
 
-# LLM: 发出前三步（子代理业务请求标记、发送前钩子、插话提交）保持原顺序，插话提交仍是网络 I/O 前最后一条本地语句，
-#   失败即 provider I/O 未开始；只在 _CallLiveness 复核通过时被调用。
-# 函数用途: 在真正发出请求前完成本次调用的登记与插话提交。
+# Gateway 在自己的采用事务前验证候选，child 在写 submitted 前验证。两者最后仍以实际 kwargs 核验。
 def _mark_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
 
     # 受管原代次在任何登记/插话提交前复核；失效时provider I/O未开始。
     require_agent_managed_owner_generation(state.agent, "model_generation")
-    model_selection.mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
     before_model_request_send(backend, prompt, state)
+    verify_compact_before_send(backend, prompt, state)
+    model_selection.mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
     mark_injected_turn_input_submitted(state.agent, state.params, provider_call_id=state.call_id)
 
 
@@ -2310,31 +2309,44 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     return result
 
 
-def _verify_committed_compact_tool_wire(backend, prompt, state, kwargs) -> None:
-    """提交才可携带展示凭据，首次物理发送前复核适配器的最终表。"""
-    from ..backends.base import native_request_wire_view
-    from ..conversation.compact_guard import ConversationCompactError
-    from .tool_request_projection import ToolLoopRequestProjection, native_compact_scope_key
+def verify_compact_before_send(backend, prompt, state, *, project_candidate=False):
+    """提交首请求或采用意图前复核；最后一次物理发送仍用实际 kwargs 独立核验。"""
+    from ..conversation.tool_discovery import committed_compact_proof
 
-    live = getattr(state.params, "live_archive_state", None)
-    surface = live.get("_admitted_compact_surface") if isinstance(live, dict) else None
-    if surface is None:
-        return
+    proof = committed_compact_proof(state.params)
+    if proof is None and not project_candidate:
+        return None
+    choice = (state.tool_choice or ToolChoice.auto()) if state.tools is not None else None
+    options = _provider_request_options(backend, state, forced=choice is not None and choice.mode != "auto")
+    if proof is None:
+        from .tool_request_projection import ToolLoopRequestProjection, bind_native_request_wire
+
+        projection = ToolLoopRequestProjection("ready", provider_prompt=prompt, system_instruction=state.system_instruction,
+                                               messages=state.messages, tools=state.tools, tool_choice=choice)
+        return bind_native_request_wire(state.agent, state.params, projection, request_options=options).wire_view
+    return _verify_committed_compact_tool_wire(backend, prompt, state, {
+        "tools": state.tools, "tool_choice": choice, "messages": state.messages, "request_options": options,
+    }, consume=False)
+
+
+def _verify_committed_compact_tool_wire(backend, prompt, state, kwargs, *, consume=True):
+    from ..backends.base import native_request_wire_view
+    from ..conversation.tool_discovery import (
+        committed_compact_proof,
+        verify_committed_compact_projection,
+    )
+    from .tool_request_projection import ToolLoopRequestProjection
+
+    if committed_compact_proof(state.params) is None:
+        return None
     wire = native_request_wire_view(
         backend, prompt, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice"),
         messages=kwargs.get("messages"), request_options=kwargs.get("request_options"),
     )
     projection = ToolLoopRequestProjection("ready", provider_prompt=prompt, system_instruction=state.system_instruction,
                                            messages=kwargs.get("messages"), wire_view=wire)
-    if (wire is None or wire.tools_digest != surface.chosen_wire_digest
-            or native_compact_scope_key(state.agent, state.params, projection) != surface.scope_key
-            or surface.still_current is not None and not surface.still_current()):
-        raise ConversationCompactError(
-            "COMPACT_REQUEST_PROJECTION_CHANGED：已提交摘要后的工具展示与本次发送不一致，"
-            "请求尚未发出。请按当前授权和模型重建请求，勿重放此前工具。",
-            code="COMPACT_REQUEST_PROJECTION_CHANGED",
-        )
-    live.pop("_admitted_compact_surface", None)
+    verify_committed_compact_projection(state.agent, state.params, projection, consume=consume)
+    return wire
 
 
 # LLM: 覆盖的清除不在物理调用层：每次物理尝试都清会让超时重试丢档、并误伤共享参数的其它用途

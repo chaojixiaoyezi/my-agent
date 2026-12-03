@@ -318,7 +318,7 @@ class PreparedCompactRecovery:
 
         if result.admitted_surface is None:
             material = _adopt_committed_tool_pruning(material, source, result, agent=agent)
-        bind_committed_compact_surface(material.params, result.admitted_surface)
+        bind_committed_compact_surface(material.params, result.admitted_surface, thread=result.thread, projection=material.projection)
         raw_tokens = result.request_projection.projected_tokens
         surface_fingerprint = None
         if material.projection is not None and material.projection.status == "ready":
@@ -427,6 +427,18 @@ class PreparedCompactRecovery:
 
 
 _ORIGINAL_PREPARE_CONVERSATION_CONTEXT = prepare_conversation_context
+
+
+def remember_adopted_compact_request(agent, source, target, prompt=None):
+    """选模 CAS 成功后，原恢复宿主的瞬断重试也必须复用已采用的请求。"""
+    from ..model_request_selection import _HOST
+
+    host = _HOST.get()
+    recovery = getattr(host, "compact_recovery", host)
+    if isinstance(recovery, PreparedCompactRecovery) and recovery.agent is agent:
+        saved = recovery.committed_request
+        if saved is not None and saved[0] is source:
+            recovery.committed_request = (target, saved[1] if prompt is None else prompt)
 
 
 # LLM: 冻结投影须完整；熔断open且原输入严格低于物理窗口时跳过可选摘要，不把触发线当硬容量；强制恢复仍在select拒绝。

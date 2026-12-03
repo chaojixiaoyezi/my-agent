@@ -13,7 +13,8 @@ from .agent_core.tool_request_capture import capture_tool_loop_request
 from .agent_core.tool_request_projection import (
     ToolLoopRequestInput,
     candidate_input_modality_decision,
-    project_tool_loop_request,
+    isolate_model_candidate,
+    prepare_adopted_model_request,
     text_request_capacity_known,
 )
 from .backends.base import ProviderRequestOptions
@@ -22,9 +23,10 @@ from .backends.request_scope import foreground_model_scope, provider_request_bud
 from .common.cancellation import ToolCancelled
 from .concurrency.interrupt import is_interrupted
 from .conversation import decision_service
+from .conversation.compact_guard import ConversationCompactError
+from .conversation.tool_discovery import committed_compact_thread_current
 from .gateway_parts.request_binding import GatewayActiveTurnTransition, gateway_runtime_authority
 from .memory_archive import estimate_tokens
-from .model_guidance import provider_system_instruction
 from .model_request_selection import ModelRequestSelectionRejected
 from .prompting_parts.builder import PromptBuilder, render_prepared_prompt
 from .settings.model_profiles import model_profile_generation, selected_model_config
@@ -69,18 +71,19 @@ class _PayloadSurface:
 # LLM: 原 schema 消费口径来自实际 backend builder，强制工具选择仅在实际 tools 参数存在时关思考；思考开关与档位
 #   与真实发送共用 request_reasoning_options，不生成替代载荷。
 # 函数用途: 构造与真实 generate 相同的纯 payload，用于准备与最后发送边界逐字核对。
-def _payload(backend: object, prompt: str, surface: _PayloadSurface) -> dict:
+def _payload(backend: object, prompt: str, surface: _PayloadSurface, *, request_options=None) -> dict:
     from .settings.reasoning_effort import request_reasoning_options
 
     projector = getattr(backend, "project_generate_payload", None)
     if not callable(projector):
         raise ValueError("provider_request_surface_unknown")
-    forced = surface.tools is not None and surface.choice.mode != "auto"
-    thinking_disabled, effort = request_reasoning_options(surface.agent, surface.params, backend, forced=forced)
+    if request_options is None:
+        forced = surface.tools is not None and surface.choice.mode != "auto"
+        thinking_disabled, effort = request_reasoning_options(surface.agent, surface.params, backend, forced=forced)
+        request_options = ProviderRequestOptions(system_instruction=surface.system,
+                                                 thinking_disabled=thinking_disabled, reasoning_effort=effort)
     value = projector(prompt, tools=surface.tools, tool_choice=surface.choice if surface.tools is not None else None,
-                      messages=surface.messages,
-                      request_options=ProviderRequestOptions(system_instruction=surface.system,
-                                                             thinking_disabled=thinking_disabled, reasoning_effort=effort))
+                      messages=surface.messages, request_options=request_options)
     if not isinstance(value, dict):
         raise ValueError("provider_request_surface_unknown")
     return value
@@ -119,6 +122,7 @@ class GatewayModelAdoption:
     prompt_input: object | None = field(default=None, repr=False)
     candidate: object | None = field(default=None, repr=False)
     candidate_params: object | None = field(default=None, repr=False)
+    baseline_params: object | None = field(default=None, repr=False)
     expected_payload: dict | None = field(default=None, repr=False)
     validation: dict = field(default_factory=dict)
     stack: ExitStack = field(default_factory=ExitStack, repr=False)
@@ -165,63 +169,56 @@ class GatewayModelAdoption:
             if modality.status != "applicable":
                 _record_retained(self, modality.reason_code, modality.as_dict())
                 return params, prompt
-            frozen_params = replace(params, tool_ir_history=deepcopy(params.tool_ir_history),
-                                    provider_history_messages=deepcopy(params.provider_history_messages),
-                                    tool_context=deepcopy(params.tool_context), live_archive_state=deepcopy(params.live_archive_state))
+            frozen_params = isolate_model_candidate(agent, params, prepared)
             candidate_params, payload, validation = call_with_deadline(
                 lambda: self._prepare(agent, frozen_params, prepared, dependencies), purpose="model", deadline=self.outcome.deadline,
                 resource_key=("gateway_model_probe", self.stage.owner_ref, self.generation.profile_id,
                               self.generation.catalog_generation, self.generation.shared_generation), optional=True,
             )
-            self.candidate, self.candidate_params = dependencies, candidate_params
+            self.candidate, self.candidate_params, self.baseline_params = dependencies, candidate_params, params
             self.expected_payload, self.validation = payload, validation
             self.stack.enter_context(model_dependencies_scope(agent, dependencies, thread_id=self.thread.thread_id, active=True))
             self.stack.enter_context(foreground_model_scope(agent.backend))
             return candidate_params, prompt
         except (InterruptedError, ToolCancelled):
             raise
-        except Exception:
+        except Exception as exc:
             self.stack.close()
             self.candidate = None
-            _record_retained(self, "candidate_validation_unavailable")
+            _record_retained(self, exc.code if isinstance(exc, ConversationCompactError) else "candidate_validation_unavailable")
             return params, prompt
 
     # LLM: provider 探针沿原 bounded budget；原 stage 身份冻结于车道，不改绑当前主 run；仅返回材料，无权采用或迟到提交。
     # 函数用途: 在独立候选依赖中核对工具、完整载荷与原压缩预检，不污染原参数的可变 IR/归档状态。
     def _prepare(self, agent: object, params: object, prepared: ToolLoopRequestInput, dependencies: object):
         from .agent_core.model.context_pressure import preflight_context_pressure_response
-        from .agent_core.native_tool_protocol import select_tool_protocol
         from .agent_core.tool_model_generation import ModelGenerateParams
 
         if not decision_service.decision_outcome_is_current(agent, self.observation.params, self.stage, self.outcome):
             raise ValueError("decision_changed")
         with model_dependencies_scope(agent, dependencies), provider_request_budget(self.outcome.deadline - time.monotonic()):
-            protocol = select_tool_protocol(agent, run_id=params.run_id, request_id=getattr(params, "request_id", ""))
-            candidate_params = replace(params, tool_protocol_snapshot=protocol)
-            candidate_input = replace(prepared, tool_protocol_snapshot=protocol,
-                                      system_instruction=provider_system_instruction(agent.backend))
-            projected = project_tool_loop_request(candidate_input)
-            if projected.status != "ready":
-                raise ValueError("history_modality_or_projection_unknown")
+            candidate_params, candidate_input, projected, payload = prepare_adopted_model_request(agent, params, prepared)
             projected_modality = candidate_input_modality_decision(
                 replace(candidate_input, tool_ir_history=(), provider_history_messages=tuple(projected.messages or ())),
                 dependencies.config.model_input_modalities,
             )
             if projected_modality.status != "applicable":
                 raise ValueError(projected_modality.reason_code)
-            # 原始非空工具面即使被 choice.none 隐藏，也决定真实发送包装是否关闭 thinking。
-            payload = _payload(agent.backend, projected.provider_prompt, _PayloadSurface(
-                list(candidate_input.native_tools) or None, projected.tool_choice, projected.messages,
-                projected.system_instruction, agent, candidate_params))
             validation = _capacity(dependencies.config, payload)
             if preflight_context_pressure_response(ModelGenerateParams(agent, candidate_params, projected.prompt, params.tool_rounds)):
                 raise ValueError("original_context_preflight_rejected")
-            return candidate_params, payload, {**validation, "provider_tool_support": protocol.capability.evidence,
+            return candidate_params, payload, {**validation, "provider_tool_support": candidate_params.tool_protocol_snapshot.capability.evidence,
                                                 "input_modality": projected_modality.as_dict()}
 
     # LLM: 只在精确候选首次发送前核对真实最终载荷；提交以后不得把 HTTP 错误当成局部拒绝，也不重新检查后续工具轮模型。
     # 函数用途: 最后复核候选并原子提交模型与发送意图，失败通知 caller 沿原模型一次执行。
     def before_send(self, backend: object, prompt: str, state: object) -> None:
+        from .agent_core.compact_request_recovery import remember_adopted_compact_request
+        from .agent_core.tool_model_generation import (
+            _provider_request_options,
+            verify_compact_before_send,
+        )
+
         if self.submitted or not self.matches(state.agent, state.params):
             return
         if not self.considered:
@@ -232,8 +229,14 @@ class GatewayModelAdoption:
         try:
             if state.params is not self.candidate_params or backend is not state.agent.backend:
                 raise ValueError("request_identity_changed")
-            payload = _payload(backend, prompt, _PayloadSurface(state.tools, state.tool_choice, state.messages,
-                                                                state.system_instruction, state.agent, state.params))
+            wire = verify_compact_before_send(backend, prompt, state, project_candidate=True)
+            if wire is not None:
+                payload = wire.payload
+            else:
+                forced = state.tools is not None and state.tool_choice.mode != "auto"
+                payload = _payload(backend, prompt, _PayloadSurface(state.tools, state.tool_choice, state.messages,
+                                   state.system_instruction, state.agent, state.params),
+                                   request_options=_provider_request_options(backend, state, forced=forced))
             if payload != self.expected_payload:
                 raise ValueError("provider_payload_changed")
             _capacity(self.candidate.config, payload)
@@ -248,6 +251,8 @@ class GatewayModelAdoption:
                 _record_commit_failure(self)
                 raise
             raise ModelRequestSelectionRejected("gateway_candidate_rejected_before_provider") from exc
+        remember_adopted_compact_request(state.agent, self.baseline_params, state.params)
+        self.baseline_params = None
         # 原线程 CAS 已确定采用，之后回执故障不能跨模型重发。
         try:
             self.observation.writer.record_adoption({"adopted": True, "status": "send_intent_uncertain",
@@ -264,7 +269,7 @@ class GatewayModelAdoption:
         if self.submitted or self.commit_uncertain or params is not self.candidate_params or not self.matches(agent, params):
             raise RuntimeError("不能回退已提交或其它请求的模型。")
         self.stack.close()
-        self.candidate = None
+        self.candidate = self.baseline_params = None
         _record_retained(self, "candidate_rejected_before_provider")
 
 
@@ -346,6 +351,7 @@ def _adopt_selection(adoption: GatewayModelAdoption, latest: object, state: obje
         raise InterruptedError("当前模型请求已停止。")
     authority = gateway_runtime_authority(context.request, context.request_id)
     if (not authority or any(authority.get(key) != getattr(state.params, key, None) for key in ("run_id", "task_id", "attempt_id"))
+            or not committed_compact_thread_current(state.params, latest)
             or time.monotonic() >= adoption.outcome.deadline
             or (latest.model_profile_id, latest.model_selection_revision, latest.compact_generation) !=
                (adoption.thread.model_profile_id, adoption.thread.model_selection_revision, adoption.thread.compact_generation)):

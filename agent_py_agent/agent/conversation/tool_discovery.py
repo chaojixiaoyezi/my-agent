@@ -4,7 +4,8 @@ from __future__ import annotations
 
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import TYPE_CHECKING
 
 from ..settings.reasoning_effort import run_thread_id
@@ -648,11 +649,158 @@ def admit_effective_compact_tools(
     return replace(admission, admission_thread=thread)
 
 
-def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None) -> None:
+@dataclass(eq=False)
+class _CompactSendPermit:
+    used: bool = False
+    lock: Lock = field(default_factory=Lock, repr=False)
+
+    def consume_once(self) -> bool:
+        with self.lock:
+            if self.used:
+                return False
+            self.used = True
+            return True
+
+
+@dataclass(frozen=True)
+class CommittedCompactProof:
+    surface: CompactSurfaceCAS
+    checkpoint: tuple[str, int, str, str] | None
+    authorized: Callable[[object], bool] | None
+    source_input_digest: str = ""
+    payload_digest: str = ""
+    # 原件与合法候选共享一次发送资格，候选被拒或探针超时均不消费。
+    permit: _CompactSendPermit = field(default_factory=_CompactSendPermit, repr=False, compare=False)
+
+    def __deepcopy__(self, memo):
+        # 原生 IR 恢复也会复制 live state；所有副本始终共用一次发送资格。
+        return self
+
+
+def _checkpoint_identity(thread) -> tuple:
+    from .compact_headroom import exposure_revision
+
+    return thread.thread_id, thread.compact_generation, thread.compact_checkpoint_id, exposure_revision(thread)
+
+
+def committed_compact_proof(params) -> CommittedCompactProof | None:
+    state = getattr(params, "live_archive_state", None)
+    return state.get("_admitted_compact_surface") if isinstance(state, dict) else None
+
+
+def _invalid_compact_authority(proof, params, thread) -> str:
+    if proof.permit.used:
+        return "该凭据已消费"
+    if proof.authorized is not None and not proof.authorized(params):
+        return "已提交来源或工具授权已变化"
+    if proof.surface.still_current is not None and not proof.surface.still_current():
+        return "模型协议、展示配置或能力证明已失效"
+    if proof.checkpoint is not None and _checkpoint_identity(thread) != proof.checkpoint:
+        return "线程的检查点、代次或工具曝光版本已变化"
+    return ""
+
+
+def committed_compact_thread_current(params, thread) -> bool:
+    proof = committed_compact_proof(params)
+    return proof is None or not _invalid_compact_authority(proof, params, thread)
+
+
+def require_committed_compact_thread(params, thread) -> None:
+    proof = committed_compact_proof(params)
+    if proof is not None and (reason := _invalid_compact_authority(proof, params, thread)):
+        raise _changed_compact_wire(reason)
+
+
+def _compact_authority(params):
+    permissions = _permission_check(params)
+    context = params.compact_context
+    history = params.conversation_history_seed
+    order = ordered_loop_loaded_tool_names(params)
+    identity = (params.run_id, params.request_id, params.attempt_id)
+
+    def matches(other):
+        return (permissions(other) and other.compact_context is context and other.conversation_history_seed is history
+                and (other.run_id, other.request_id, other.attempt_id) == identity
+                and ordered_loop_loaded_tool_names(other) == order)
+
+    return lambda other: matches(params) and (other is params or matches(other))
+
+
+def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None, *, thread=None, projection=None) -> None:
     """获胜后把一次性的表面凭据带到真正发请求的边界。"""
     state = getattr(params, "live_archive_state", None)
     if surface is not None and isinstance(state, dict):
-        state["_admitted_compact_surface"] = surface
+        state["_admitted_compact_surface"] = CommittedCompactProof(
+            surface, _checkpoint_identity(thread) if thread is not None else None,
+            _compact_authority(params) if thread is not None else None,
+            _payload_digest((projection.provider_prompt, projection.messages)) if projection is not None else "")
+
+
+def _payload_digest(payload) -> str:
+    import hashlib
+
+    from ..common import hot_json
+
+    return hashlib.sha256(hot_json.dumps(payload, ensure_ascii=False, compact=True).encode()).hexdigest()
+
+
+def _changed_compact_wire(reason):
+    from .compact_guard import ConversationCompactError
+
+    return ConversationCompactError(
+        f"COMPACT_REQUEST_PROJECTION_CHANGED：{reason}。"
+        "本次请求尚未发出，请按当前检查点和授权重建请求，勿重放此前工具。",
+        code="COMPACT_REQUEST_PROJECTION_CHANGED",
+    )
+
+
+def verify_committed_compact_projection(agent, params, projection, *, consume: bool = False) -> None:
+    """复核原件；仅紧邻物理发送的调用可消费共享资格。"""
+    from ..agent_core.tool_request_projection import native_compact_scope_key
+
+    proof = committed_compact_proof(params)
+    if proof is None:
+        return
+    wire, surface = projection.wire_view, proof.surface
+    if wire is None or wire.tools_digest != surface.chosen_wire_digest:
+        raise _changed_compact_wire("实际适配器未能复现已冻结的工具表")
+    if native_compact_scope_key(agent, params, projection) != surface.scope_key:
+        raise _changed_compact_wire("实际模型请求与冻结的 scope 不同")
+    latest = agent.conversation_store.threads.require(proof.checkpoint[0]) if proof.checkpoint else None
+    if reason := _invalid_compact_authority(proof, params, latest):
+        raise _changed_compact_wire(reason)
+    if proof.source_input_digest and _payload_digest((projection.provider_prompt, projection.messages)) != proof.source_input_digest:
+        raise _changed_compact_wire("原请求的提示或压缩后历史已变化")
+    if proof.payload_digest and _payload_digest(wire.payload) != proof.payload_digest:
+        raise _changed_compact_wire("目标模型的实际请求与冻结载荷不同")
+    if consume:
+        if not proof.permit.consume_once():
+            raise _changed_compact_wire("另一物理调用已消费该凭据")
+        params.live_archive_state.pop("_admitted_compact_surface", None)
+
+
+def rebind_committed_compact_projection(agent, params, projection, *, presentation) -> None:
+    """调用方已在原模型下核验过原件；仅在目标隔离副本上签发本次实际 wire 的凭据。"""
+    from ..agent_core.tool_request_projection import native_compact_scope_key
+
+    proof = committed_compact_proof(params)
+    if proof is None:
+        return
+    key = native_compact_scope_key(agent, params, projection)
+    if not key or proof.checkpoint is None or proof.authorized is None:
+        raise _changed_compact_wire("目标缺少可验证的 native wire 或原检查点")
+    if proof.permit.used or not proof.authorized(params):
+        raise _changed_compact_wire("原发送资格或工具授权已失效")
+    latest = agent.conversation_store.threads.require(proof.checkpoint[0])
+    if _checkpoint_identity(latest) != proof.checkpoint:
+        raise _changed_compact_wire("候选准备期间原检查点或工具曝光版本已变化")
+    current = _current_surface_check(agent, params, presentation=presentation)
+    if not current():
+        raise _changed_compact_wire("目标工具表的呈现证据在计量期间已失效")
+    surface = replace(proof.surface, scope_key=key, chosen_wire_digest=projection.wire_view.tools_digest,
+                      still_current=current)
+    params.live_archive_state["_admitted_compact_surface"] = replace(
+        proof, surface=surface, source_input_digest="", payload_digest=_payload_digest(projection.wire_view.payload))
 
 
 def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[str]) -> tuple[str, ...]:
@@ -700,37 +848,53 @@ def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[
             *(name for name in history if name in rediscoverable))
 
 
-def _current_surface_check(agent, params) -> Callable[[], bool]:
-    """固定 adapter、配置、授权快照和运行时失效代次；验证只读内存，不能在提交锁下刷新权限。"""
-    from ..agent_core.native_tool_protocol import effective_native_schema_settings
+def _permission_check(params) -> Callable[[object], bool]:
+    """当前授权快照、撤销代次、归档边界在跨模型时仍来自同一宿主。"""
+    import time
 
-    config = getattr(agent, "config", None)
-    backend = getattr(agent, "backend", None)
     snapshot = getattr(params, "tool_runtime_snapshot", None)
-    protocol = getattr(params, "tool_protocol_snapshot", None)
     source = getattr(params, "_capability_update_source", None)
     epoch = getattr(params, "_capability_update_epoch", None)
     expiry = getattr(params, "_capability_next_expiry", None)
-    presentation_settings = effective_native_schema_settings(agent, params)
     archive = getattr(params, "archive_tool_calls", None)
-    archive_count = len(archive) if archive is not None else 0
+    count = len(archive) if archive is not None else 0
     scope = getattr(params, "context_scope", None)
     allowed = getattr(params, "allowed_tools", None)
     authority = None if allowed is None else tuple(allowed)
 
-    def current() -> bool:
-        import time
-
-        return (getattr(agent, "config", None) is config and getattr(agent, "backend", None) is backend
-                and effective_native_schema_settings(agent, params) == presentation_settings
-                and getattr(params, "tool_runtime_snapshot", None) is snapshot
-                and getattr(params, "tool_protocol_snapshot", None) is protocol
-                and getattr(params, "context_scope", None) == scope
-                and getattr(params, "archive_tool_calls", None) is archive
-                and (archive is None or len(archive) == archive_count)
-                and (None if getattr(params, "allowed_tools", None) is None else tuple(params.allowed_tools)) == authority
+    def matches(other):
+        allowed = getattr(other, "allowed_tools", None)
+        return (getattr(other, "tool_runtime_snapshot", None) is snapshot
+                and getattr(other, "context_scope", None) == scope
+                and getattr(other, "archive_tool_calls", None) is archive
+                and (archive is None or len(archive) == count)
+                and (None if allowed is None else tuple(allowed)) == authority
+                and getattr(other, "_capability_update_source", None) is source
+                and getattr(other, "_capability_update_epoch", None) == epoch
                 and (source is None or (not source.closed and source.current()[0] == epoch))
                 and (not expiry or time.time() < expiry))
+    return matches
+
+
+def _current_surface_check(agent, params, *, presentation=None) -> Callable[[], bool]:
+    """仅比较已冻结的依赖、授权和展示证据，锁内复核不刷新权限或发探针。"""
+    from ..agent_core.native_tool_protocol import (
+        effective_native_schema_settings,
+        native_schema_presentation,
+    )
+
+    config, backend = getattr(agent, "config", None), getattr(agent, "backend", None)
+    protocol = getattr(params, "tool_protocol_snapshot", None)
+    settings = effective_native_schema_settings(agent, params)
+    if presentation is None:
+        presentation = native_schema_presentation(agent, params)
+    authorized = _permission_check(params)
+
+    def current() -> bool:
+        return (getattr(agent, "config", None) is config and getattr(agent, "backend", None) is backend
+                and getattr(params, "tool_protocol_snapshot", None) is protocol and authorized(params)
+                and effective_native_schema_settings(agent, params) == settings
+                and native_schema_presentation(agent, params) == presentation)
     return current
 
 
