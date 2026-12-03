@@ -1380,8 +1380,8 @@ def test_cjs_without_index_does_not_scan(tmp_path, monkeypatch):
     script.parent.mkdir(parents=True)
     script.write_text("console.log(1)")
     calls = []
-    import agent_py_agent.agent.subagents.static_site as static_site
-    monkeypatch.setattr(static_site, "run_static_site_check", lambda *args: calls.append(args))
+    from agent_py_agent.agent.contracts import static_site_check as static_site
+    monkeypatch.setattr(static_site, "check_static_site", lambda *args: calls.append(args))
     result = web.check_web_project_post_write(script, tmp_path)
     assert result.ok is True
     assert calls == []
@@ -1394,13 +1394,13 @@ def test_cjs_next_to_or_below_index_is_checked(tmp_path, monkeypatch):
     script.write_text("console.log(1)")
     (site / "index.html").write_text("<html>website</html>")
     calls = []
-    import agent_py_agent.agent.subagents.static_site as static_site
+    from agent_py_agent.agent.contracts import static_site_check as static_site
 
     def check(*args):
         calls.append(args)
-        return SimpleNamespace(validation_result={})
+        return static_site.StaticSiteCheckOutcome(static_site.StaticSiteCheckResult(str(site)), True, "")
 
-    monkeypatch.setattr(static_site, "run_static_site_check", check)
+    monkeypatch.setattr(static_site, "check_static_site", check)
     result = web.check_web_project_post_write(script, tmp_path)
     assert result.kind == "web_project"
     assert calls[0][0]["site_root"] == "site"

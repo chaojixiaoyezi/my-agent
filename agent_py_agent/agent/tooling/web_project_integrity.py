@@ -31,10 +31,10 @@ def check_web_project_post_write(path: Path, workspace_root: Path) -> ArtifactIn
         return ArtifactIntegrityDecision(ok=True)
     if _is_server_side_template_project(target, site_root):
         return ArtifactIntegrityDecision(ok=True)
-    from ..subagents.static_site import run_static_site_check
+    from ..contracts.static_site_check import check_static_site
 
-    record = run_static_site_check(_static_site_request(site_root, workspace), workspace)
-    return _web_project_decision(record.validation_result)
+    outcome = check_static_site(_static_site_request(site_root, workspace), workspace)
+    return _web_project_decision(outcome.result.to_dict())
 
 
 _TEMPLATE_MARKERS = ("{%", "{{")  # Jinja2/Django/Nunjucks/Handlebars 等模板/动态绑定语法

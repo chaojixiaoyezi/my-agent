@@ -575,6 +575,49 @@ def test_validate_artifact_static_site_contract_rejects_missing_required_files(t
     assert any(item.value == "app.js" for item in report.findings)
 
 
+def test_static_site_checker_port_reports_unexecuted_scan(tmp_path):
+    from agent_py_agent.agent.contracts.artifact_acceptance_models import ArtifactAcceptanceRequest
+    from agent_py_agent.agent.contracts.artifact_static_site_contract import (
+        validate_static_site_artifact,
+    )
+    from agent_py_agent.agent.contracts.static_site_check import (
+        StaticSiteCheckOutcome,
+        StaticSiteCheckResult,
+    )
+
+    site = tmp_path / "site"
+    site.mkdir()
+    calls = []
+
+    def checker(payload, workspace):
+        calls.append((payload, workspace))
+        return StaticSiteCheckOutcome(
+            StaticSiteCheckResult(str(site)),
+            executed=False,
+            error="站点扫描未执行",
+        )
+
+    report = validate_static_site_artifact(
+        ArtifactAcceptanceRequest(
+            path=site,
+            workspace_root=tmp_path,
+            validation_contract={"required_files": ["index.html"]},
+        ),
+        checker=checker,
+    )
+
+    assert calls == [({
+        "name": "artifact-static-site-check",
+        "validation_method": "static_site_check",
+        "site_root": "site",
+        "required_files": ["index.html"],
+    }, tmp_path.resolve())]
+    assert report.ok is False
+    assert [(item.code, item.message) for item in report.findings] == [
+        ("STATIC_SITE_CHECK_FAILED", "站点扫描未执行"),
+    ]
+
+
 def test_validate_artifact_rejects_path_outside_workspace(tmp_path: Path) -> None:
     from agent_py_agent.agent.contracts.artifact_acceptance import validate_artifact
     from agent_py_agent.agent.contracts.artifact_acceptance_models import ArtifactAcceptanceRequest

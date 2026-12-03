@@ -1,35 +1,42 @@
 
 from __future__ import annotations
 
+from collections.abc import Callable
 from pathlib import Path
 
-from ..subagents.static_site import run_static_site_check
 from .artifact_acceptance_models import (
     ArtifactAcceptanceReport,
     ArtifactAcceptanceRequest,
     ArtifactFinding,
 )
+from .static_site_check import StaticSiteCheckOutcome, check_static_site
+
+StaticSiteChecker = Callable[[dict[str, object], Path], StaticSiteCheckOutcome]
 
 
-def validate_static_site_artifact(request: ArtifactAcceptanceRequest) -> ArtifactAcceptanceReport:
+def validate_static_site_artifact(
+    request: ArtifactAcceptanceRequest,
+    *,
+    checker: StaticSiteChecker = check_static_site,
+) -> ArtifactAcceptanceReport:
     workspace = Path(request.workspace_root or request.path.parent).expanduser().resolve()
     path = Path(request.path).expanduser().resolve()
-    record = run_static_site_check(
+    outcome = checker(
         _static_site_test_payload(path, workspace, request.validation_contract or {}),
         workspace,
     )
-    findings = _static_site_findings(record.validation_result)
-    if not record.passed and not findings:
+    findings = _static_site_findings(outcome.result.to_dict())
+    if not outcome.passed and not findings:
         findings = [
             ArtifactFinding(
                 code="STATIC_SITE_CHECK_FAILED",
                 severity="hard",
-                message=record.error or "Static site check failed.",
+                message=outcome.error or "Static site check failed.",
                 location=str(path),
             )
         ]
     return ArtifactAcceptanceReport(
-        ok=record.passed,
+        ok=outcome.passed,
         artifact_ref=str(path),
         artifact_kind="web_project",
         findings=findings,
@@ -108,4 +115,4 @@ def _field_findings(field: str, code: str, values: list[object]) -> list[Artifac
     ]
 
 
-__all__ = ["validate_static_site_artifact"]
+__all__ = ["StaticSiteChecker", "validate_static_site_artifact"]

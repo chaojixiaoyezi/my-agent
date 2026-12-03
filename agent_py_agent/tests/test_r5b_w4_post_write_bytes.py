@@ -9,7 +9,8 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.subagents.static_site import validator
+from agent_py_agent.agent.contracts import static_site_check
+from agent_py_agent.agent.subagents.static_site import run_static_site_check
 from agent_py_agent.agent.tooling import web_project_integrity as web
 from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool
 
@@ -99,7 +100,7 @@ def test_meter_counts_raw_reads_below_all_text_and_parser_entry_points(tmp_path,
             assert stream.read(1) == "<"
         assert meter[page] > 1  # 证明计量包含实际缓冲预读，而非仅统计返回字符。
     elif method == "parser":
-        parser = validator.StaticSiteHTMLParser()
+        parser = static_site_check.StaticSiteHTMLParser()
         parser.feed(page.read_text())
         assert meter[page] == len(content)
     else:
@@ -180,7 +181,7 @@ def test_auto_html_byte_limit_marks_only_incomplete_coverage(tmp_path, monkeypat
     html = tmp_path / "index.html"
     _sparse_html(html, SMALL_TEXT_LIMIT + extra)
     meter = _measure_reads(monkeypatch, html)
-    record = validator.run_static_site_check(web._static_site_request(tmp_path, tmp_path), tmp_path)
+    record = run_static_site_check(web._static_site_request(tmp_path, tmp_path), tmp_path)
     assert record.validation_result["scan_incomplete"] is bool(extra)
     assert record.passed is (extra == 0)
     assert ("STATIC_SITE_SCAN_INCOMPLETE" in record.validation_result["warnings"]) is bool(extra)
@@ -202,8 +203,8 @@ def test_small_text_growth_after_stat_still_bounds_actual_reads_and_reports_part
         return original(path, mode, *args, **kwargs)
 
     monkeypatch.setattr(Path, "open", grow_before_read)
-    result = validator.StaticSiteCheckResult(str(tmp_path))
-    assert validator.small_text(script, scan_result=result) is None
+    result = static_site_check.StaticSiteCheckResult(str(tmp_path))
+    assert static_site_check.small_text(script, scan_result=result) is None
     assert result.scan_incomplete is True
     assert result.warnings == ["STATIC_SITE_SCAN_INCOMPLETE"]
     assert meter[script] == SMALL_TEXT_LIMIT + 1
@@ -242,7 +243,7 @@ def test_explicit_full_validation_still_reads_tail_and_finds_damage(tmp_path, mo
     assert auto.ok is True
     assert "STATIC_SITE_SCAN_INCOMPLETE" in auto.result_envelope["artifact_integrity"]["warning_codes"]
     meter = _measure_reads(monkeypatch, html)
-    record = validator.run_static_site_check({"site_root": "site", "require_complete_html": True}, tmp_path)
+    record = run_static_site_check({"site_root": "site", "require_complete_html": True}, tmp_path)
     assert record.passed is False
     assert record.validation_result["scan_incomplete"] is False
     assert "index.html:trailing_markup_after_html_close" in record.validation_result["html_structure_hits"]
