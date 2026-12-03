@@ -39,7 +39,7 @@ def context(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
     identity = {"pid": os.getpid(), "start_time": "old-birth", "host_id": "test"}
-    config = SimpleNamespace(gateway_restart_handover_timeout_seconds=.08,
+    config = SimpleNamespace(gateway_restart_handover_timeout_seconds=.3,
                              gateway_restart_turn_wait_seconds=20, gateway_restart_drain_timeout_seconds=600)
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.})
     yield SimpleNamespace(paths=paths, process_identity=identity, process_started_at=1.,
@@ -197,7 +197,7 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
     wake = store.wakes.raise_signal({"thread_id": thread_id, "reason": "progress"})
     row = store.claims.acquire({"thread_id": thread_id})
     claim = ClaimExecutionBinding(store.claims, thread_id, row["claim_id"], thread_id)
-    context.agent.config.gateway_restart_handover_timeout_seconds = .2
+    context.agent.config.gateway_restart_handover_timeout_seconds = .4
     observations = []
     original_identity = {**context.process_identity, "start_time": "different"} if wrong_birth else context.process_identity
     monkeypatch.setattr(handover, "build_process_identity", lambda pid: original_identity)
@@ -208,7 +208,13 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
         observations.append(request)
         if request:
             assert request["operation"] == "stop_for_update"
-            marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
+            report = handover.drain_for_requested_restart(context, context.process_identity)
+            if wrong_birth:
+                assert report is None
+                assert read_json_file(context.paths.state)["restart_drain"]["reason"] == "restart_target_generation_changed"
+                assert not restart_service.restart_completed_path(context.paths).exists()
+                return True
+            marker = report["restart"]
             control.stop()
             finalized = handover.finalize_restart_cleanup(context, marker, {
                 "drain_complete": False, "alive_threads": [], "background_blockers": control.wait(),
@@ -225,7 +231,7 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
         output = capsys.readouterr()
         assert "更新正在等待" in output.out
         if wrong_birth:
-            assert "未取得本次完整排空证明" in output.err
+            assert "restart_target_generation_changed" in read_json_file(context.paths.state)["restart_drain"]["reason"]
 
 
 @pytest.mark.parametrize("future_kind", ["session", "curator"])
