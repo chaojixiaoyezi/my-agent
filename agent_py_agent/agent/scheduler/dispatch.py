@@ -18,7 +18,7 @@ from .schedule import monitor_dispatch_after
 
 @dataclass
 class SchedulerTickPage:
-    """单阶段仅保留上一个已处理键；一次不可抢占的操作完成后才推进。"""
+    """单阶段保留处理键或续扫状态；一次不可抢占的操作完成后才推进。"""
 
     deadline: float
     limit: int
@@ -133,51 +133,82 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
     else:
         candidates = service.repository.dispatchable_run_page(page, now=current)
     for run in candidates:
-        if monitor_dispatch_after(run, owner_id=service.repository.owner['id'],
-                                  window_seconds=service.monitor_jitter_window_seconds) > current:
-            continue
-        if not service.repository.event_run_is_current(run):
-            service._fail_without_execution(run, 'EVENT_SOURCE_RETIRED', now=current, status='cancelled')
-            continue
-        if queue_expired(run, current):
-            service._fail_without_execution(run, "SCHEDULER_QUEUE_EXPIRED", now=current, status="skipped")
-            continue
-        skill_error = service._skill_reference_error(run)
-        if skill_error:
-            service._fail_without_execution(run, skill_error, now=current)
+        progress = page.after if page is not None else None
+        failure = progress.failure if progress is not None else None
+        if progress is None or progress.phase == "check":
+            if monitor_dispatch_after(run, owner_id=service.repository.owner['id'],
+                                      window_seconds=service.monitor_jitter_window_seconds) > current:
+                continue
+            if not service.repository.event_run_is_current(run):
+                failure = "EVENT_SOURCE_RETIRED", "cancelled"
+            elif queue_expired(run, current):
+                failure = "SCHEDULER_QUEUE_EXPIRED", "skipped"
+            elif skill_error := service._skill_reference_error(run):
+                failure = skill_error, "failed"
+            if progress is not None:
+                progress.phase, progress.failure = "admit", failure
+        if page is not None and page.expired():
+            break
+        guard = {"expected_queued": run} if progress is not None else {}
+        if failure is not None:
+            code, status = failure
+            service._fail_without_execution(run, code, now=current, status=status, **guard)
             continue
         try:
-            run = service.repository.admit_run_dispatch(str(run["run_id"]), now=current)
-            if run is None:
-                continue
-            from .execution import prepare_execution
+            if progress is None or progress.phase == "admit":
+                admitted = service.repository.admit_run_dispatch(str(run["run_id"]), now=current, **guard)
+                if admitted is None:
+                    continue
+                if progress is None:
+                    run = admitted
+                else:
+                    run = progress.prepared = admitted.run
+                    progress.phase, progress.job = "prepare", admitted.job
+                    if page.expired():
+                        break
 
-            run = prepare_execution(service, run, now=current)
-            signal = service.conversation_store.wakes.raise_signal(
-                {
-                    "thread_id": str(run["thread_id"]),
-                    # 定时执行本身就是这次后台工作的唯一根任务。只把 run_id
-                    # 放在 metadata 会让 BackgroundRunRequest 变成 taskless，
-                    # 于是模型刚派完子代理时调度器读不到仍为 active 的任务链接，
-                    # 误把第一片模型回复结算成 done。
-                    "root_task_id": str(run["run_id"]),
-                    "urgency": "normal",
-                    "reason": _SCHEDULER_WAKE_REASON,
-                    "summary": f"Scheduled job is ready: {run['name']}",
-                    "dedupe_key": f"scheduler-run:{run['run_id']}",
-                    "metadata": _wake_metadata(run),
-                    "now": current,
-                }
-            )
-            wake_id = str(getattr(signal, "wake_signal_id", "") or "")
+            if progress is None or progress.phase == "prepare":
+                from .execution import prepare_execution
+
+                guard = {"admitted_job": progress.job} if progress is not None else {}
+                prepared = prepare_execution(service, run, now=current, **guard)
+                if prepared is None:
+                    continue
+                run = prepared
+                if progress is not None:
+                    progress.prepared = run
+                signal = service.conversation_store.wakes.raise_signal(
+                    {
+                        "thread_id": str(run["thread_id"]),
+                        # 定时执行本身是后台工作的唯一根任务。
+                        "root_task_id": str(run["run_id"]),
+                        "urgency": "normal",
+                        "reason": _SCHEDULER_WAKE_REASON,
+                        "summary": f"Scheduled job is ready: {run['name']}",
+                        "dedupe_key": f"scheduler-run:{run['run_id']}",
+                        "metadata": _wake_metadata(run),
+                        "now": current,
+                    }
+                )
+                wake_id = str(getattr(signal, "wake_signal_id", "") or "")
+                if progress is not None:
+                    # 先保留原去重唤醒编号，下拍从原账本挂接点继续。
+                    progress.phase, progress.wake_id = "attach", wake_id
+                    if page.expired():
+                        break
+            else:
+                wake_id = progress.wake_id
+
             service.repository.attach_wake_signal(str(run["run_id"]), wake_id)
             if wake_id:
                 wake_ids.append(wake_id)
         except (KeyError, SchedulerNotFoundError):
             # 显式通知兜底已在prepare_execution经认证目标解析；其余缺失仍失败，不猜源线程。
-            service._fail_without_execution(run, "SCHEDULER_THREAD_UNAVAILABLE", now=current)
+            guard = {"expected_queued": run} if progress is not None else {}
+            service._fail_without_execution(run, "SCHEDULER_THREAD_UNAVAILABLE", now=current, **guard)
         except ValueError:
             if run.get('event_source') is None:
                 raise
-            service._fail_without_execution(run, 'EVENT_SOURCE_RETIRED', now=current, status='cancelled')
+            guard = {"expected_queued": run} if progress is not None else {}
+            service._fail_without_execution(run, 'EVENT_SOURCE_RETIRED', now=current, status='cancelled', **guard)
     return wake_ids
