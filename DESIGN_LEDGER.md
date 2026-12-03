@@ -816,6 +816,8 @@ W0 新增四条组合链（六个测试节点）：受理→进度卡→话题�
 
 ## 2026-10-29 e905 完整优化包（sol-1..sol-14）统一集成与三个形式主义硬门退役（已集成）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **14 分支并行攻坚与双席位封板（`sol-1` .. `sol-14`）**：
   - `sol-1`..`sol-12`：完成工具面收敛（`self_map` 并入 `tool_search(action="catalog")`）、Owner 配额内核块偏移有界恢复与 31 类保留注册表、配置与模型凭据/部署策略解耦、Memory 代际清单与可丢弃 FTS5 读索引、跨代引用 pin 与回收安全门、子代理未知恢复历史硬准入拦截、自学习发布锁与旧 glibc 兼容清理、Owner 分块读索引（5 字段前缀摘要见证 + 可续跑 SHA-256）与审计 `trusted_root` 锁序、24 根规范 CLI 与统一 `DoctorService`、展示流/归档日志有界维护、Wake 游标正事实绑定与子代理 locator 卫生、以及 31 类保留策略批量审批/提交契约。
   - `sol-13`（万轮连续工作与百万次 Compact 零退化架构 + 修复 `COMPACT_SOURCE_CHANGED`）：热检查点账本实施有界轮转（32 条 / 2MiB）与冷归档寻址（`owner_compact_dir/archive` & `evidence`），累计消息/工具覆盖切换为固定深度 `ImmutableJsonIndex`（`_IndexedMessageCoverage` / `_IndexedToolCoverage`），消除 `COMPACT_SOURCE_CHANGED` 误报并支撑万轮对话与百万次 Compact $O(1)$ 热路径。
@@ -2915,6 +2917,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 缓存命中运维报告脚本（cachereport，2026-10-05，分支 `worker/cachereport`，基于 17k 头 `02acd6446`；待初审）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **起因**：17k 上线（压缩调用也命中缓存）后要核对"省钱是否真的生效"，此前只能临时写脚本统计。本件把口径固化成仓库内只读工具 `scripts/cache_hit_report.py`。
 - **口径（与 `store_usage.ModelUsageStore.summary` 同源）**：provider 分区取 call_count/input_tokens/cache_read_input_tokens/output_tokens；命中率 = Σcache_read ÷ Σinput（cache_write 不算命中）；estimated 分区单列——`estimated.call_count` 是缺报调用数（供应商未回报、只有本地估算），不与供应商口径混加；`purpose_breakdown` 是互斥分区（有则用、无则回退根 usage_breakdown 标 "(未分区)"）；天分组按本地时区。
 - **路径发现**：复用 `scripts/reproject_model_usage.discover_ledger_paths`（owner home 三种已知布局：workspace/runtime/workspaces/*/conversations、conversations、data/conversations），不写死路径。
@@ -3253,6 +3257,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## B 包 0.3.3：出镜缺参考升级为错误 + 计划中参考的交接登记（pb33，2026-10-04，分支 `worker/pack-b-033`，基于 ds7 的 B 0.3.2 `c779811bc`；待复审）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **来源**：B 包 0.3.2 重跑上一轮没过的 B05、B10 各两次，独立业务审阅 4 例都不合格（结构检查全过）。两类不合格：① B-RELATIONS 3 例——镜头里出现的角色没连到参考（如 SH03 的动作节拍有 C02，`references` 里却根本没有 REF-C02，SH03 只连了 REF-L01），检查器当时报 `shot_character_reference_missing` 但只算提醒，模型看到提醒就没改；② B-MEDIA 2 例——交接里没把这些缺的参考列成缺项。合格的 B05-t402 正是给 C02、P01 各新建一条 `planned` 参考、连进镜头并在 `additions` 里登记，说明模型做得到、只缺硬要求。另有 B05-t401 的 C-BOUNDARY：模型在工作区外 owner 根下的 `output/` 又写了一份 `project.json`、`handoff.json` 副本（模型行为，包只能在说明里写清楚）。
 - **改法（两条都收紧判定，不是放松）**：
   - `scripts/check_continuity.py`：`shot_reference_warnings` → `check_shot_character_references`，`shot_character_reference_missing` 从提醒升为**错误**，条目带 `{path, character_id}`；纯环境镜头（引用节拍里没有角色字段）不报，项目完全没有人物参考计划时不报。
@@ -3266,6 +3272,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **未验证**：真实模型重跑 B05、B10 各两次没做（按 3a 安排，等本包挑入后由 3a 打包重跑）；宿主侧是否把 `hint` 转给模型这一步在本分支不可验证（跨分支，等合并后复核）。
 
 ## B 包 0.3.2：交接报错带出“该填什么”（pb32，2026-10-03，worker/pack-b-032，待复审；等 B 类 9 例审完可能再补）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **来源**：B 包 0.3.1 重跑的第一批业务审阅两个不合格，都是交接文件的结构问题、内容侧没问题。① 交接里某条映射的指针指向镜头内的 `reference_ids` 字段，模型把 `object_id` 写成了字段名 `reference_ids`（应写所在镜头的 ID）；检查器只报“对不上”，没说该填什么，宿主三次核验全失败、模型返工后仍照错写。② 另一条未决差异的 `refs` 写成空数组，报 `bounded_references_required`，模型只回了一句“等待宿主核验”就收手，交接没修完。
 - **改法**（只增强报错与指引，不放松判定）：
@@ -3929,6 +3937,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## M1 B8 样例（m1b8，2026-10-03，分支 `worker/m1-b8-samples`，基于 `claude/3a-step17i` `c47d023b6`；初审通过、3a 沙箱外 275 passed，已并入 step17j，真实验收待 B3–B7 合入）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **做了什么**：三个 v8 样例插件。`plugins/event-watch/`（Python）订阅全部 6 类事件（只读结构化事实、不要正文），在只读 table 面板显示每类"收到"与"合并丢弃"（`dropped_before` 累计）；`plugins/rm-guard/`（Python）与 `plugins/rm-guard-node/`（Node）在 `run_command` 出现 rm 加 -r 和 -f 的组合（`-rf`、`-fr`、`-r -f`、`--recursive --force` 等）时回 `ask`（`RM_RF`），`delete_file` 直接回 `deny`（`DELETE_FILE_BLOCKED`），其它命令 `allow_as_is`。三个包都过 v8 校验与构建脚本。
 - **用例**：`agent_py_agent/tests/test_plugin_m1_b8_samples.py`——假宿主按第 5 节协议直接和插件进程对话（不经 Gateway）：三个包构建与 v8 校验；event-watch 握手位、6 类计数、`dropped_before`、面板只读（幂等、不吐正文）；两个收紧样例的 rm 写法、普通命令、delete_file、回复格式与向前兼容；Node 用例无 node 时跳过。
 - **变异**：7 个全部被抓到（Python/Node 漏 `-fr`、`ask` 写 `allow_as_is`、`delete_file` 不拒、计数不加 `dropped_before`、面板带出正文、未知类型计错）。
@@ -4034,6 +4044,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 台账 10-03 段落状态对账（ledgerst，2026-10-03，基于 step17i 头 `31335e4e6`，纯文档，已并入 step17i：3a 复审，并按 3a 裁定补改无日期的 pa51 段）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **做什么**：核对本文档里 2026-10-03 的段落（标题带 2026-10-03 或 10-03 的共 42 条），把状态仍写着「待复审」「待 9b 终审/复核」但实际已并入 step17i 的段落改成真实状态；只改状态那一句，正文、段落顺序、数量都不动。
 - **怎么判**：只靠 git 事实——在 `git log db963ea66..31335e4e6` 的提交说明里找该段的原始提交号、执行代号或特征词；找不到依据的不动，并列入交接报告。
 - **结果**：改动 6 处（pb31、pa51、j16f 正文状态行、g3f、sol1c、sol1g+ds1g），每处的 step17i 提交号与依据词见交接报告；M1 设计稿段「待拆块派活」等按规则未动并说明。
@@ -4077,6 +4089,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## B 包 0.3.1：交接唯一性、字段名收紧与拆分指引（pb31，2026-10-03，分支 `worker/pack-b-031`，基于 step17i `0ae0efe5e`；已并入 step17i（642d749dd；ds2 初审））
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **起因**：能力包 v2 块 8 冻结重跑的独立业务审阅：①交接文件被写成两份（交付件与 `tmp/` 模板副本），宿主“恰好一份”的匹配不成立，交接没进标准检查链（B08-t202）；②动作节拍写成单数 `character_id`，检查器只报提醒、不触发返工（B08-t203）；③“角色、道具和镜头参考各写各的”拆分要求没落实（B10-t202）；④核对报告把产物里已有的引用写成缺失、还建议补一个已经存在的条目，且与同一报告的表格自相矛盾（B05-t203）。
 - **改了什么**：`methods/workflow.md` 新增交接文件清单（写在哪、叫什么、只保留一份、怎么绑）与完整示例，并补“各写各的”拆分小节；方法、模板、检查器统一 `character_ids` 口径；`scripts/check_continuity.py` 把“动作节拍写成单数 `character_id`（非空）”从 `beat_character_missing` 提醒升级为 `beat_character_id_singular` 错误（完全没写仍是提醒，对白节拍不受影响；安全性评估见包内 PROVENANCE）；`methods/review.md` 新增第 9 条（写“缺什么”前先回产物逐项复核、表格与结论一致），`CAPABILITY.md`、`templates/handoff.json` 同步；版本升 0.3.1。
 - **验证**：见 `TESTS.md`“B 包 0.3.1（pb31）”小节。
@@ -4092,6 +4106,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## A 包 0.5.1（pa51）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **状态：已并入 step17i（fd7e92c28；ds10 初审、3a 复审）；块 8 工具重跑 A 类 9 例在做（rerun-50479a440）**（2026-10-03，分支 `worker/pack-a-051`，基于 step17i 头 `0ae0efe5e`）。
 - **起因**：A 类 9 例冻结重跑的独立业务审阅有 4 例不合格，全部是“模型读得到包里的指引却没照着做”的可写清项（宿主侧提示另由 step17i `e5d833498` 修）。本轮只改包内指引、方法、模板和示例，检查程序的检查逻辑一行未改。
 - **四类改动**（对照见 `examples/capability-packages/drama-text-a/PROVENANCE.md` 的 0.5.1 节）：
@@ -4104,6 +4120,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **验证**：相关 10 个测试文件 327 项通过（能力包声明与打包、两包检查程序、示例构建、核验声明测试）；guards9 与静态门禁结果见 `TESTS.md` 顶部同名节。
 
 ## 台账标题状态校正（lhc，2026-10-03，基于 step17i 头 `0ae0efe5e`，并入 step17d–17h 的段落共 42 条，纯文档，3a 复审并入 step17i）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **做什么**：逐条核实本文档里标题还写着「待集成」「待上线」「待 be 审」「实施中」这类旧状态的段落，确认其实是否已经并入 step17c–17i；确认并入的，只把标题末尾的状态措辞改成真实的「并入 step17x」，正文、段落顺序、数量都不动。
 - **怎么判**：只靠 git 事实。分支头用 `merge-base --is-ancestor` 判是否 HEAD 祖先；换了 sha 的挑入提交按提交信息里的 `cherry picked from commit` 映射（HEAD 上共 342 条映射），仍拿不准的再用 `git cherry`（补丁等价）复核。没有 git 线索、或 `git cherry` 显示补丁仍未并入的，标题保持原样并列入交接报告。
@@ -4949,6 +4967,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 能力包说明补“宿主核验”一节（文档，luna5，2026-10-03，分支 `worker/luna5-pack-guide`，基于 ae 能力包块 5 头 `58300131c`，已完成，ae 已复审，并入 step17h）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **做什么**：`docs/guides/CAPABILITY_PACK_GUIDE.md` 新增“六、宿主核验”一节（原六、七顺延为七、八），面向用户用中文大白话讲清：
   - 宿主核验是什么：任务固定住的能力包带检查程序时，宿主在写工具写出交付物后马上跑一遍（写完就查）、回合结束前再查一遍（收尾再查），结论以宿主为准，不靠模型自述；
   - 开关 `capability_pack_host_verification_enabled`：默认关、在能力配置里、只能管理员经 `/settings` 或配置文件改、改后重启 Gateway 生效；打开前要满足的三个前提（核验账本受宿主只读保护、主/子代理写不进账本、`/stop` 能打断检查程序），现状：前两条已做完（H3 缺口已修），第三条 `/stop` 打断仍在开发（ae 复审时按现状改）；
@@ -5120,6 +5140,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 能力包 v2 块 7：A 包 0.5.0、B 包 0.3.0 的流程、模板、检查器和核验声明（be，2026-10-02，分支 `claude/be-capability-packs-content-b2`，基于 ae 块 2 `ce2b833a7`，已实现，待 ae 审）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **依据**：冻结重跑逐条归因（`capability-packs-v2-design/attribution.md`）里 K 类 7 次、P 类 2 次，按 ae 的设计（[CAPABILITY_PACKS_V2](docs/design/CAPABILITY_PACKS_V2.md) 第 2 节）补包内容。只改 `examples/capability-packages/` 下两个包，不改宿主。
 - **A 包 0.5.0**：
   - 新检查：error 有 `placeholder_text`、`embedded_quote_not_verbatim`（另有 `embedded_quote_not_in_line`）、`adaptation_original_not_in_source`；warning 有 `prop_states_missing`、`prop_origin_unstated`、`named_character_offscreen`、`shot_too_short`（`--min-shot-seconds`，默认 2 秒）。
@@ -5154,6 +5176,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **F1（第 9 条）上界**：skill_tool 候选是 52 个 Skill（内置 27 + owner 25）+ 1 个插件组 = 53 题；内置工具不在候选里，所以本阶段瘦身不改变 Jev 请求。按 `jev_wire_bytes.v1`（C = ceil(B/2) + 256Q + 1024，上限 57,600）和标定数据（27 题约 65KB，每题约 2.4KB）估算：53 题约 7.8 万 token，仍超上限；按现有每题体积最多约 38 题，或每题文字压到约 1.6KB（约减三分之一）才进标定范围。要回到范围内需缩小参与实验的候选或精简 Skill 说明，属新设计项，交 3a/用户定。（已定：见本台账“F1 候选投影”一节。）
 
 ## 宿主死在“已预留、未激活”窗口里的子代理，重启后永久卡住（根修，I5 前提探针发现，2026-10-02，分支 `claude/9b-runner-admission`，基于 `claude/3a-step17e` `20125c9d2`，已实现，并入 step17e）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **现象**（9b 探针，证据 `~/.my-agent/decision-evidence/i5-restart-pickup-probe-20261002/`）：派工已经预留执行轮、写下后台启动记录，进程在派工线程收尾前就没了（kill -9、停机时正落在这个窗口；进程内线程没有 pid，或 local/main 派工子进程的 pid 已死），启动记录冻在 launching/running。重启后：
   - 派工候选判定已按过期放行（没有 pid 的过 180 秒；pid 已死的立刻）；
@@ -5470,6 +5494,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **待用户定**：Esc 中断后自愈收成 cancelled、停机边角四项、F1 重试、能力包后续、包内检查宿主证实、付费出图确认码、J16。解释见 3a 最终报告。
 
 ## 探测计入用量账的四处小尾巴：未知用途键计数、/status 诊断出口、真实形状两行用例、取证脚本去写死行号（2026-10-02，ef，分支 `claude/ef-probe-usage-tails`，基于 `claude/3a-step16z` `c6f28b150`，已实现，并入 step17d）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **来源**：3a 派活。ds2 两轮加固（C7 计量修正、三件小加固、M1 修正）be 审过之后剩下四处可选尾巴，都不需要用户拍板。
 - **① 未知用途键留结构化计数（`conversation/store_usage.py`）**：开放世界读法照旧——“值是对象”的未知用途键放行并当新桶求和，不改回报错。
@@ -6740,6 +6766,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 删除死配置 log_analysis_config.yaml，参数中心改三来源（2026-10-01，分支 `worker/ds2-del-log-analysis`，基于 `claude/3a-step16z` 的 `904b441b4`，已上线 step17a（main de222698b，2026-10-02））
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **起因**：P17 修订时核实 log_analysis 产品代码无任何读取点；3a 确认 `agent/log_analysis/` 包早已不存在，
   `log_analysis_config.yaml`（20 键）是死配置。按铁律“确定不用的旧字段、旧目录、旧兼容分支要删；配置必须真的生效”删除。
   仓库根目录 `mutation_testing.py`/`mutation_tester.py` 是开发辅助脚本仍引用旧模块，按 3a 指示本轮不动。
@@ -6894,7 +6922,7 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
   严格静态门禁及含 NUL 的源树 clean-package 通过；2026-10-02 补跨语言样例为 2 passed、2 failed，均在宿主启用确认处失败。
   3a 明确后续只跑定向文件与 guards9，不再执行全仓或无文件列表的-x；此前全仓由 3a 主动结束，
   历史日志保留但不作为 M-B1 当前验收门，不修改无关旧接口失败。
-  完整证据见 [TESTS](TESTS.md)，能力边界见 [迁移设计](docs/design/CAPABILITY_UPSTREAM_MIGRATION.md)与 [README](plugins/shuohao-novel-gates/README.md)。
+  完整证据见 [TESTS](TESTS.md)，能力边界见 [迁移设计](docs/design/CAPABILITY_UPSTREAM_MIGRATION.md)与 [README](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/plugins/shuohao-novel-gates/README.md)。
 
 ## C14 第一批 M-A1 + M-A2：drama-media-shell（2026-10-01，分支 `worker/sol56-c14-ma12`，已上线 step17a，main de222698b，2026-10-02）
 
@@ -6990,6 +7018,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 前端设置页与前端数据清理：删除已不存在的配置项（2026-10-01，分支 `worker/ds1-frontend-settings`，基于 `claude/3a-step16y` 的 `5761f77bf`，已上线 step17a（main de222698b，2026-10-02））
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **现象**：设置页有 29 个表单项对不上任何当前配置键（`label="键（` 逐一核对，均不在三份随包 YAML 与 `backend-config-catalog.json` 的
   270 项权威键集合里）：真删过的键（scheduler_mode、task_max_grandchildren、Dispatch Loop 三项、enable_watchdog 等）和从来不是
   AgentConfig 字段的键（qq_*、memory_limit 等）混在一起；`settingsStore.ts` 与 `frontend-runtime-config.json` 也留着这些已删键。
@@ -7015,6 +7045,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **验证**：`test_parameter_registry.py` + `test_config_defaults_parity.py` + `test_config_validation.py` + `test_merged_config_knobs.py` 共 134 passed；架构守卫 guards9 与静态 gate 全过（详见 TESTS.md）。
 
 ## 前端参数目录生成器修正、重新生成与守卫（2026-10-01，分支 `worker/ds1-config-catalog`，基于 main `34e4d874e`，已上线 step17a（main de222698b，2026-10-02））
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **现象**：`frontend/config/backend-config-catalog.json` 过期：缺 `goal_continuation_idle_limit`、`model_reasoning_levels`；
   `5c224e6df` 手插一项后头部 fieldCount 写 216 实际 217、后续 order 未顺移，`node frontend/scripts/sync-backend-config.mjs --check` 必然失败。
@@ -7334,6 +7366,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 
 ## 《模型管理使用说明》更新：子代理实况、逐模型思考档位实测与回执一致性（2026-09-30，文档，已完成）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - **内容**（补进 docs/guides/MODEL_GUIDE.md）：①派子代理后用 `list_agents` 可看子代理实际用的模型和智能程度（节点 `model`＝"名称（编号）"/「继承会话默认」/「未知」，`reasoning_effort`＝档位/「默认」）；②各模型思考档位实际能不能调的 2026-09-30 逐模型实测大白话表（ChatGPT 订阅能调无关闭档、DeepSeek 官方能调能关、opencode v4.1-flash 能关思考档位作用弱、opencode v4-flash 与 MiniMax-M2.7 不支持、MiniMax-M3 只能开/关，只写 REASONING_EFFORT.md 复测表有依据的）；③`/effort` 回执与实际发送一致（不支持关闭思考时如实说「本设置不改变请求」，服务商声明换算时写实际发送档位如「实际发送 high」）；④常见疑问新增「设了 max 回执说实际发送 xhigh/high？——服务商只声明到那一档」。
 - **依据**：agent_py_agent/agent/agent_core/agent_tree/node_rendering.py（list_agents 节点投影）、docs/modules/subagent/ORCHESTRATION_TOOL_REFERENCE.md（节点字段说明）、docs/design/REASONING_EFFORT.md 第 2 节「2026-09-30 复测」表与第 5 节、agent_py_agent/agent/backends/reasoning_control.py（describe_config_reasoning_effect 回执）。
 - **验证**：纯文档改动，未改代码；`scripts/check_doc_sync.py` 与 `git diff --check` 通过（详见 TESTS.md 同名节）。
@@ -7399,6 +7433,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **配置**：未新增开关。协议修复预算在 09-27 参数精简时已改为代码常量，本处沿用同一做法；它替代的是“整轮失败、用户重发”，不是额外功能。
 
 ## 《能力包使用说明》用户文档（2026-09-30，文档，已完成）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **内容**：把散落在多份设计文档里的能力包能力整理成给用户看的中文大白话说明（每个功能带小例子）：能力包是什么（纯内容包，和 MCP/插件/Skill 的区别）、装/启用/停用/更新/回退/卸载（`/plugins` 各动作，安装默认停用、回退=显式指定旧版本包、卸载保留任务产物）、按任务发现与使用（推荐开关默认开、一次选择默认关、新任务才用新版本）、版本固定与派子代理授权（`allowed_skills=["capability:<包ID>"]`）、自制包（`scripts/build_capability_package.py` 用法与声明字段）、安全边界（只按声明读取、改动过的包拒绝、不执行包内代码、不含密钥）、常见疑问。
 - **位置**：`docs/guides/CAPABILITY_PACK_GUIDE.md`（与 MODEL_GUIDE.md 同目录、同风格）；README.md「能力包（开发候选）」与 docs/README.md「入口」已加链接。
@@ -7485,6 +7521,8 @@ Linux 真模型和慢读取注入分别记录。详见[输入延迟交接](docs/
 - **验证**：新增 `test_responses_cache_key.py` 六条用例（scope 内带键、scope 外不带、同线程两次键相同、不同线程键不同、键不含 api_key/token 凭据、订阅模式带键且去 max_output_tokens）；连同 `test_responses_reasoning.py`、`test_responses_websocket.py` 共 27 passed。
 
 ## 《模型管理使用说明》用户文档（2026-09-30，文档，已完成）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - **内容**：把散落在多份设计文档里的模型能力整理成给用户看的中文大白话说明（每个功能带小例子）：`/model` 五项菜单新增（填地址和密钥后勾选、ChatGPT 订阅浏览器登录/设备码登录后勾选）、切换当前会话与设置新会话默认（含 IM 的 `/model`、`/model <编号>`、`/model default <编号>`）、`/effort` 智能程度档位及其在不同模型上的实际生效方式（effort/budget/none/auto、Responses 档位对应与 max→xhigh→high 回退）、删除模型（TUI 勾选删除与对话式删除）、管理员共享模型与指定其他用户初始模型、派子代理时选模型与 effort 的权限规则（管理员不限、普通用户只能选自己添加的模型）、`manage_models` 对话式管理。
 - **位置**：`docs/guides/MODEL_GUIDE.md`（docs 下无现成使用说明目录，新建 `guides/`）；README.md「模型接入」与 docs/README.md「入口」已加链接。
@@ -8657,7 +8695,7 @@ read_file / list_files 原说明“可直接读任意绝对路径……无需额
 
 ## 能力包资料纠错沿显式版本发布（2026-09-27，B0.1.4私有更新已验）
 
-已确认B原方法把镜头自身ID与所属场次外键写得含混，现只澄清场次和镜头对象各自映射、每个目标镜头只引用目标场次，并沿既有object_mappings表达一对多/多对一。以B0.1.4候选记录两份内容资源的改变，原检查器、schema、模板、示例与许可字节保持；不加入转换器或专项宿主逻辑。56项已有组件及可重复构建通过，11资源与源码一致；随后同一私有Gateway的原生TUI完成热更新，281旧文件、127旧任务版本记录、6配置及其余两包保持。新版本模型采用尚未验证；G04其他字段/限制错误和65k失败继续保留，不能把资料纠错称为全链质量修复。详见[版本来源](examples/capability-packages/drama-workflow-b/PROVENANCE.md#本包-014-修订)和[验证记录](TESTS.md#b014字段映射资料纠正2026-09-27)。
+已确认B原方法把镜头自身ID与所属场次外键写得含混，现只澄清场次和镜头对象各自映射、每个目标镜头只引用目标场次，并沿既有object_mappings表达一对多/多对一。以B0.1.4候选记录两份内容资源的改变，原检查器、schema、模板、示例与许可字节保持；不加入转换器或专项宿主逻辑。56项已有组件及可重复构建通过，11资源与源码一致；随后同一私有Gateway的原生TUI完成热更新，281旧文件、127旧任务版本记录、6配置及其余两包保持。新版本模型采用尚未验证；G04其他字段/限制错误和65k失败继续保留，不能把资料纠错称为全链质量修复。详见[版本来源](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-workflow-b/PROVENANCE.md#本包-014-修订)和[验证记录](TESTS.md#b014字段映射资料纠正2026-09-27)。
 
 ## 通用能力包组合发布与剩余验收（2026-09-27，已发布，真实验收继续）
 
@@ -8693,7 +8731,7 @@ Claude的f824通用Compact修复已窄组合为8f53：同四元归档原写输�
 
 ## A0.3.0：成稿人物依据与字面诊断（2026-09-27，本地组件通过）
 
-包内交付/报告显式升级v3，新增必填代称、显式退出和整镜画外声明。先从成稿回填，再由同一单文件检查器报告字面未覆盖或歧义，保持warning，不判断可见性真假。只迁SHT-22人物子集；SHT-26短引文、持物因果和完整媒体仍未迁入。预算按名称总字符数与镜头正文乘积估算，未检查计数为null，完整扫描后的输出裁剪另计。具体合同见[人物方法](examples/capability-packages/drama-text-a/methods/visible-characters.md)。模板、原脚本、资源声明与公开合成用例同步完成，141项A专用定向及15资源同字节构建通过；独立末审及本地严格gate已通过（线上CI未作为验收来源）。随后原生失败单列于上一节，不改写组件结果，保留集0/36保持。
+包内交付/报告显式升级v3，新增必填代称、显式退出和整镜画外声明。先从成稿回填，再由同一单文件检查器报告字面未覆盖或歧义，保持warning，不判断可见性真假。只迁SHT-22人物子集；SHT-26短引文、持物因果和完整媒体仍未迁入。预算按名称总字符数与镜头正文乘积估算，未检查计数为null，完整扫描后的输出裁剪另计。具体合同见[人物方法](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/methods/visible-characters.md)。模板、原脚本、资源声明与公开合成用例同步完成，141项A专用定向及15资源同字节构建通过；独立末审及本地严格gate已通过（线上CI未作为验收来源）。随后原生失败单列于上一节，不改写组件结果，保留集0/36保持。
 
 ## 第十二候选：工具结果的原逻辑读入口（2026-09-27，本地定向通过）
 
@@ -9029,8 +9067,8 @@ Compact补充片已获协作方归属确认，本地537项及独立审阅通过�
   - **触发与材料**：待确认提案 2—30 条且本点 observe/apply、总开关开启时才请求；0—1 条或关闭时零请求、输出逐字节不变。不要求 `enable_self_learning`（它只管生成）。外发只有 `proposal_i` 别名、创建顺序、来源计数，以及经 `external_data/default` 投影的 description、when_to_use 和 240 字经验摘录；提案/候选/任务/运行编号、路径与目标 Skill 名只进本地版本摘要，草稿 hash 不符则不发。
   - **采用**：每条一道 choice（`review_first/normal/review_later/possible_duplicate`，非选择 `not_needed/need_data/abstain`），缺题、多答、逐题错误或任一非选择整体保留原序。采用前核对候选版本、配置与期限，并重读待确认提案比对编号、版本、状态和草稿 hash。稳定排序 review_first→normal→review_later/可能重复（同组），只动待确认提案的位置，附宿主固定标签；`--json` 增加 `review_order` 块。
   - **边界**：observe 只记账不改输出；任何失败、冷却或变化都保留原输出，取消与中断上抛。从不确认、拒绝或写提案/Skill，没有模型可调用入口。详见[接入设计](docs/design/DECISION_MODEL_INTEGRATION.md#p5-c-自学习-s2待确认-skill-提案的审核顺序-skill_proposal_review)。
-- **决策实验授权入口、经验输入上界与发送硬门**（2026-09-24，已合入 main `dfa8e498b`；2026-09-25 两次真实授权发送的结算额都等于供应商计费，比例 0.43；结算快照尚未持久化，列入 E2）：用户于 2026-09-24 批准接受**经验（非供应商保证）**的实验输入上界，并要求明确标注为经验值。三部分：① `/experiment observe skill_tool <时长> <HTTP次数> <输入token上限> <任务>` 与 `/audit … prepare` 同一任务命令机制，参数冻结进排队请求、模型只见任务正文；主轮发布 run/attempt 后、首个模型调用前在同一精确回合锁内写 `experiment_grant` 回执并调用 E1 授权原语，重放不再授权、Compact 再入与重启分别以身份/账本代次失效；信封升级 v2，必带 `input_bound_policy="empirical:jev_wire_bytes.v1"`，缺者永不发送。② 经验上界 `C = ceil(B/2) + 256×Q + 1024`（B 为最终 wire 字节），只在 skill_tool、Q≤64、state≤4096 字节、C≤57,600 内使用，越界不预留不发送；原账只接受带 `kind=empirical` 标签的上界对象，估算/上界/实际分开记。③ 传输层在最终字节生成后、任何 DNS/连接/遥测前调用单次发送许可，复核绑定、撤销/期限、设置/身份/账本代次/口径与连接代次后在原账锁内消费；拒绝不重试、不触发连接退避。结算：成功按实际扣减，发送前拒绝与未知结果都不退款并关闭预算，无许可的 HTTP 记 `gate_bypassed`。`experiment_enabled` 默认仍关闭，首次真实授权发送尚未进行。合同见[接入设计](docs/design/DECISION_MODEL_INTEGRATION.md#p5-e1-有界自测授权入口经验输入上界与发送硬门2026-09-24本地实施待审)，交接见 [E1 交接](docs/tasks/DECISION_MODEL_EXPERIMENT_E1_HANDOFF.md#第二片experiment-授权入口经验输入上界与发送硬门2026-09-24)。
-- **决策实验对照记录、证据评估与授权内自动晋升（P5-E2/F1）**（2026-09-25，已合入 main `84d873c9b`；拒绝与正向晋升两条路径都已真实验收，见[真实验收](docs/tasks/DECISION_MODEL_REAL_VALIDATION.md)第 17 项两节）：① E2：实验调用经原账结算后，`settle_input_budget` 返回的结算视图（快照＋结算码/调用编号/原估算/声明上界）经实验调用对象带回，挂到 `DecisionOutcome.experiment`；只观察路径据此生成 `decision_experiment_record.v1`（身份 refs、授权/设置/策略/连接版本、基线=点关闭时实际展示的工具名集合、候选=Jev 回答按 apply 同一规则投影的短名单/延迟名单、结算视图），经能力观察出口拆出写进同一请求记录的 `experiment_records`（按原调用编号去重、最多 8 条、盖执行代次，回合关闭/停止时不写）；回合正常收尾才按结构化工具账补写实际调用工具名，非 completed 或工具账不完整记 known=false。没有 token 表、旁路恢复文件或第二本账，普通请求零 I/O。② F1a：只读评估器只读这些条目（按 owner/thread 核对）；可比较样本≥3、窗口（最近 8）内全部 charged、每个可比较样本短名单召回=1.0（快照外工具不计分母）且延迟数>0 时才提出 `points.skill_tool.mode off→apply`，否则 keep_observing 与原因码；阈值是审计规则常量，不设配置。跨请求证据只沿授权回执 v2 的 `previous_request_id` 回读原请求记录（至多 16 条），`user_config decision_read` 在已有授权信封时附只读 `experiment_evaluation`。③ F1b：`/experiment apply skill_tool …` 的信封 operations 为 observe+apply，实验调用仍只观察；回合收尾在 apply 授权内于精确回合锁复读设置，核对授权仍为本请求、active、未到期、revision 与授权时一致、点仍 off，再经原设置 patch 的完整 CAS 写 thread 覆盖；冲突或任何用户后改都跳过不覆盖。回执权威选本请求记录的 `experiment_records.promotion`（与证据同处；信封是纯授权且会被下一次授权整份替换）：先写 promoting 再改设置，已有回执即不再试，崩溃遗留 promoting 表示不确定、不重试不恢复。到期/撤销不回滚已晋升设置，reset 恢复继承；Jev 回答与模型工具都没有授权或晋升路径。合同见[接入设计](docs/design/DECISION_MODEL_INTEGRATION.md#p5-e2f1-对照记录证据评估与授权内自动晋升2026-09-25本地实施待审)，交接见 [E1 交接第三片](docs/tasks/DECISION_MODEL_EXPERIMENT_E1_HANDOFF.md#第三片e2-对照记录f1-证据评估与授权内自动晋升2026-09-25)。
+- **决策实验授权入口、经验输入上界与发送硬门**（2026-09-24，已合入 main `dfa8e498b`；2026-09-25 两次真实授权发送的结算额都等于供应商计费，比例 0.43；结算快照尚未持久化，列入 E2）：用户于 2026-09-24 批准接受**经验（非供应商保证）**的实验输入上界，并要求明确标注为经验值。三部分：① `/experiment observe skill_tool <时长> <HTTP次数> <输入token上限> <任务>` 与 `/audit … prepare` 同一任务命令机制，参数冻结进排队请求、模型只见任务正文；主轮发布 run/attempt 后、首个模型调用前在同一精确回合锁内写 `experiment_grant` 回执并调用 E1 授权原语，重放不再授权、Compact 再入与重启分别以身份/账本代次失效；信封升级 v2，必带 `input_bound_policy="empirical:jev_wire_bytes.v1"`，缺者永不发送。② 经验上界 `C = ceil(B/2) + 256×Q + 1024`（B 为最终 wire 字节），只在 skill_tool、Q≤64、state≤4096 字节、C≤57,600 内使用，越界不预留不发送；原账只接受带 `kind=empirical` 标签的上界对象，估算/上界/实际分开记。③ 传输层在最终字节生成后、任何 DNS/连接/遥测前调用单次发送许可，复核绑定、撤销/期限、设置/身份/账本代次/口径与连接代次后在原账锁内消费；拒绝不重试、不触发连接退避。结算：成功按实际扣减，发送前拒绝与未知结果都不退款并关闭预算，无许可的 HTTP 记 `gate_bypassed`。`experiment_enabled` 默认仍关闭，首次真实授权发送尚未进行。合同见[接入设计](docs/design/DECISION_MODEL_INTEGRATION.md#p5-e1-有界自测授权入口经验输入上界与发送硬门2026-09-24本地实施待审experiment-授权入口与默认关闭的发送硬门已随-2cf214bd5-等合入-main首次真实授权发送仍未进行)，交接见 [E1 交接](docs/tasks/DECISION_MODEL_EXPERIMENT_E1_HANDOFF.md#第二片experiment-授权入口经验输入上界与发送硬门2026-09-24)。
+- **决策实验对照记录、证据评估与授权内自动晋升（P5-E2/F1）**（2026-09-25，已合入 main `84d873c9b`；拒绝与正向晋升两条路径都已真实验收，见[真实验收](docs/tasks/DECISION_MODEL_REAL_VALIDATION.md)第 17 项两节）：① E2：实验调用经原账结算后，`settle_input_budget` 返回的结算视图（快照＋结算码/调用编号/原估算/声明上界）经实验调用对象带回，挂到 `DecisionOutcome.experiment`；只观察路径据此生成 `decision_experiment_record.v1`（身份 refs、授权/设置/策略/连接版本、基线=点关闭时实际展示的工具名集合、候选=Jev 回答按 apply 同一规则投影的短名单/延迟名单、结算视图），经能力观察出口拆出写进同一请求记录的 `experiment_records`（按原调用编号去重、最多 8 条、盖执行代次，回合关闭/停止时不写）；回合正常收尾才按结构化工具账补写实际调用工具名，非 completed 或工具账不完整记 known=false。没有 token 表、旁路恢复文件或第二本账，普通请求零 I/O。② F1a：只读评估器只读这些条目（按 owner/thread 核对）；可比较样本≥3、窗口（最近 8）内全部 charged、每个可比较样本短名单召回=1.0（快照外工具不计分母）且延迟数>0 时才提出 `points.skill_tool.mode off→apply`，否则 keep_observing 与原因码；阈值是审计规则常量，不设配置。跨请求证据只沿授权回执 v2 的 `previous_request_id` 回读原请求记录（至多 16 条），`user_config decision_read` 在已有授权信封时附只读 `experiment_evaluation`。③ F1b：`/experiment apply skill_tool …` 的信封 operations 为 observe+apply，实验调用仍只观察；回合收尾在 apply 授权内于精确回合锁复读设置，核对授权仍为本请求、active、未到期、revision 与授权时一致、点仍 off，再经原设置 patch 的完整 CAS 写 thread 覆盖；冲突或任何用户后改都跳过不覆盖。回执权威选本请求记录的 `experiment_records.promotion`（与证据同处；信封是纯授权且会被下一次授权整份替换）：先写 promoting 再改设置，已有回执即不再试，崩溃遗留 promoting 表示不确定、不重试不恢复。到期/撤销不回滚已晋升设置，reset 恢复继承；Jev 回答与模型工具都没有授权或晋升路径。合同见[接入设计](docs/design/DECISION_MODEL_INTEGRATION.md#p5-e2f1-对照记录证据评估与授权内自动晋升2026-09-25本地实施待审已合入-main-5306c9483)，交接见 [E1 交接第三片](docs/tasks/DECISION_MODEL_EXPERIMENT_E1_HANDOFF.md#第三片e2-对照记录f1-证据评估与授权内自动晋升2026-09-25)。
 - **交付复核焦点真实样本暴露的四个缺口**（2026-09-25；第 2—4 项当时在分支 `claude/verification-exit-scope-chains` 实施、待审；第 1 项的写入触发已由 J10 于 2026-10-01 实施、待集成，见下一条；样本见[真实验收](docs/tasks/DECISION_MODEL_REAL_VALIDATION.md)第 15 节）：
   1. **触发时机**：原来只在新的验证事件上触发，漏掉"最后一次验证之后又改文件、未复核就交付"。J10 已在成功写入让已有焦点变 stale 时评估一次，仅在多个 stale 焦点间软选复核顺序；不实现回合收尾触发，不增加强制续跑或完成门。
   2. **`&&` 串联的验证命令**：返回码 0 其实证明每条都通过，可以逐条记为 passed；非 0 无法归属，仍不记。
@@ -10182,6 +10220,8 @@ F1/F2/F4–F7及当前F3修复已在开发工作树整合。S11四机160定向�
 
 ### 1. 数值尺寸治理完整退役，其他质量门保留
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 2026-10-28 起取消以文件/函数/类/Mixin 行数、参数数、嵌套层数、Mixin 数量及 soft/high-risk 告警数量决定拆分和提交的规则。strict/hard、warn/advisory、报告、两份 baseline 和新增告警清零要求一起退役，不留下空 checker、恒定成功、占位报告或换名后的数值门。既有 bundle、Mixin 和服务对象若承担快照、事务、初始化顺序或生命周期职责，继续保留；不因取消数字而批量拆除。
 
 T1 W1 负责删除的专属文件清单为以下 11 项；本 T1 W4 只解除现行文档指令和失效导航，不重复修改 W1 的文件：
@@ -10352,6 +10392,8 @@ Owner 墙继续采用原有收紧方向的配置回退，不能把请求漏传�
 ## 2026-11-05 多进程 Gateway 全系列修复（MP-00–MP-17）与两阶段并发演进路线（Python 3.14t Free-Threaded + Redis 集群）
 
 ### 1. MP-00–MP-17 修复落地（状态：已实现，待双路终审）
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 - **锁序解环（`MP-00/07/08`，Issues `#176`/`#180`）**：新增 `agent_py_agent/agent/common/runtime_gate_registry.py`，在 `CoordinatorExecution` / `CoordinatorRuntimeLease` 持有 `M`/`L` 时令 `subagent_creation_guard` 采用非阻塞 `try-lock` 并抛出 `SubagentCreationGuardBusy` 由外层释放短门后指数退避重试；同时将 HTTP `_ensure_started()` 迁出 socket accept 出生门，并将 stop 路径与 owner 路径统一为 `CG` 在最外层获取，彻底消除 `CG` 与 `T/M/L` 的双向死锁。
 - **Worker 增量扫盘与异常存活（`MP-01/03c/09/10`，Issues `#177`/`#181`）**：`WorkerRequestPump` 与 `WorkerControlPump` 引入基于目录 `(mtime_ns, size)` 与文件签名的负向跳过缓存（过滤稳定 `foreign`/`inert` 项，`fault` 项保持重试），消除 $O(W \times N)$ 热扫盘；`_reap()` 隔离单请求 future 异常，协调器状态瞬态不可读按时间窗口计数而非单拍退出，杜绝 Worker 进程因普通任务错误永久暴毙。
 - **跨代次死锁退役与孤儿请求自愈（`MP-02/03/05/06/12/13`，Issues `#178`/`#182`）**：新增 `multiprocess_generation_retirement.py` 与 `multiprocess_unroutable_closeout.py`，在启动准入前自动对证明无存活 PID 的崩溃代次/异构 `worker_count` 代次归档至 `multiprocess_retired/<ts>-<gen>/`，并在 `count>0 -> count=0` 切换或缩容后由协调器/单进程自动对死代次遗留 `pending` 请求做确定性失败收口。

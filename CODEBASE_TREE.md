@@ -1,3 +1,14 @@
+## R9 Batch 4 通用架构收敛
+
+```text
+agent_py_agent/agent/
+`-- common/
+    |-- derived_record_facts.py      # 派生记录只读元数据、保留范围与延期证明
+    `-- installation_maintenance.py # CLI 和业务运维共用的本地安装预检、升级与回退
+scripts/
+`-- runtime_ledger_evidence.py       # 定向运行验收共用的 SQLite 只读取证查询
+```
+
 ## R9 Batch 3 最终合流回归
 
 ```text
@@ -978,6 +989,8 @@ agent_py_agent/
 
 ## 2026-10-29 e905 sol-2：Round 1 局部代码地图（未完成整席接线）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - `agent_py_agent/agent/contracts/optimization_contracts.py`：R1 版本拒写、未知字段深复制往返合同；当前只有部分原写入口采用。
 - `agent_py_agent/agent/gateway_parts/io.py`、`runtime_db/schema.py`、`runtime_db/repository.py`：有界 no-follow JSON header 读取、原 SQLite 首写事务同锁核验；保留原物理连接工厂，不建立第二存储权威。
 - `agent_py_agent/agent/user_space/home_retention.py`：保留原延迟 Memory facade，新增 31 类元数据及显式 resolver 合同；没有全套生产 resolver。
@@ -1108,6 +1121,8 @@ agent_py_agent/
 既有接线：`conversation/store_threads.py` 保存前后关系和有限同通道解析；`scheduler/execution.py` 与 `notification_binding.py` 只迁移通知路由，不改执行来源；`scheduler/repository.py` 在原 job 保存 `delivery_outbox`，`delivery_policy.py` 认证实际 owner 绑定；`plugin_host/thread_settings_v2.py` 提供 Web 新会话，TUI 通过 `conversation_reset` 事件清空旧显示。该基线没有独立的 `scheduler/models.py`，继续使用现有字典模型与唯一 `delivery` 策略，不新建平行模型。
 
 ## 2026-10-28 Wave 9 B5：Responses会话连接复用
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 - `agent_py_agent/agent/backends/responses_ws_pool.py`：宿主会话/凭据/端点/provider隔离的Responses空闲连接LRU、主动TTL回收与服务端亲和状态；只为当前物理连接保存完整字节增量锚点，不持请求并发lease，不持久化凭据或正文。
 - `agent_py_agent/tests/test_wave9_astra_codex_cache_optimization.py`：多步工具增量、租约与池寿命解耦、脏连接、一次全量回退、跨owner/session/凭据隔离、HTTP/WS亲和头、reset/compaction失效、配置与usage，以及真实本机loopback WebSocket验证。
@@ -2218,6 +2233,8 @@ agent_py_agent/
 
 ### 2026-10-29 e905 sol-9：CLI 24 根与诊断收敛（开发分支，未部署）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 ```text
 |-- agent_py_agent/
 |   |-- cli/
@@ -2308,6 +2325,8 @@ agent_py_agent/
 ```
 
 ### Count0→N候选增量
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 ```text
 |-- agent_py_agent/agent/gateway_parts/standalone_stop.py # 原Count0正常停止writer的版本化真实来源
@@ -2647,7 +2666,9 @@ B2 启动模式组件（不是实际 C/W ready 证明）：
 
 ### e905 sol-9 CLI 与诊断（2026-10-29）
 
-- `cli/argv_compat_v1.py`：仅根输入解码旧路径并复用唯一规范树；业务参数不重解释，扩展不得借历史名字覆盖内置节点。24 根目录见 [CLI Reference](CLI_REFERENCE.md#24-个规范根)。
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
+- `cli/argv_compat_v1.py`：仅根输入解码旧路径并复用唯一规范树；业务参数不重解释，扩展不得借历史名字覆盖内置节点。当时有 24 个规范根。当前入口见 [CLI Reference](CLI_REFERENCE.md#28-个规范根)。
 - `agent/user_space/home_doctor.py::DoctorService`：承接已删除两份 CLI Doctor 的只读聚合；`cli/memory_admin_commands.py` 仅注入原工厂并格式化。all 的公共字段稳定保留两侧子键，不据值相等改形状。
 - `scripts/verify_optimization_removal.py` 与 manifest：负责结构证据、冻结合同与未完成分类；结构通过不代表真实业务通过。`audit_code_removal.py` 只委托此门。
 - 两个性能 Probe：只观察当前 parser 构建或隔离配置加载，不证明完整用户链路、跨机性能或部署。历史手册保留原文，当前用户入口和有效锚点在根手册维护。
@@ -4701,6 +4722,8 @@ docs/
 
 ### 关键文件说明
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 - `docs/tasks/IM_CREDENTIAL_LIVE_ENTRY_HANDOFF.md`：首次普通 Gateway 请求的 TaskLink/前台 claim 根因、原 promotion 与 typed scope 修复、独立 343 项回归及真实租户待验边界；两份新增入口与 scope 测试由此导航。
 - `conversation/host_actor.py`：认证入口专有字段、原主任务/子任务记录及不可变执行来源共用的发起人解析；普通模型属性不能授权。
 - `conversation/background_receipt_contract.py`、`agent_core/tool_loop/background_public_receipt.py`：仅任务显式选择时启用受管公开收口；内部结果和公开通知仍沿原执行与投递账本保存。
@@ -5486,6 +5509,8 @@ owner_resources只计算配置路径不签权；owner_services仅持原三对象
 
 ## 本机插话固定对账回归（154候选）
 
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
+
 `test_local_control_reconciliation_writer.py`保原callee结果与expected回执绑定；普通commit不能借结果内容跨过unknown，最终两OS包pyc必须实际执行。
 
 旧 W 心跳双读当时由以下测试验证：`agent_py_agent/tests/test_gateway_role_heartbeat_stability.py`，复用原P4/producer与受控物理端点，覆盖动态变化不永久隔离及静态/旧代来源继续拒绝；不是source-only或真实native证明。
@@ -5613,6 +5638,8 @@ agent_py_agent/
 - `test_supervisor_first_start.py`：公开parser与原make_agent的fresh启动父目录责任；Popen受控，不能替代真实角色生命周期。
 
 ## 旧拓扑已发表目录的回归记录
+
+本节保留当时的文件名和验收入口，相关归档路径以该阶段的 Git 树为准。
 
 `agent_py_agent/tests/test_generation_source_stable_names.py`：合成发表交错验证 generation 有限完整重读，不授关闭/来源权；默认 P6 与完整历史拒绝保持。
 
