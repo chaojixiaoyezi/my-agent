@@ -24,6 +24,8 @@ from agent_py_agent.agent.conversation.compact_provider_surface import (
 )
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.history_index import ensure_thread_history_indexed
+from agent_py_agent.agent.conversation.message_scan import transcript_manifest
+from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
 from agent_py_agent.agent.io.sqlite_pool import retire_idle_connections
 from agent_py_agent.agent.local_storage import LocalStore
 
@@ -85,13 +87,17 @@ def install_counters(monkeypatch, local, counts):
 
     def measured_connect(*args, **kwargs):
         counts['sqlite_connects'] += 1
-        counts['connect_paths'][str(args[0]).split('?')[0]] += 1
+        address = str(args[0])
+        database = address.split('?', 1)[0]
+        counts['connect_paths'][database] += 1
         frame = sys._getframe(1)
         names = []
         for _ in range(5):
             names.append(frame.f_code.co_name)
             frame = frame.f_back
         counts['connect_sites']['/'.join(names)] += 1
+        if names[-3:] == ['_hot_dedupe_db', '__enter__', 'rotate_committed_transcript']:
+            counts['rotation_connect_uris'][address] += 1
         return connect(*args, **kwargs)
 
     def measured_get(record_id):
@@ -118,7 +124,8 @@ def install_counters(monkeypatch, local, counts):
 
 
 def measure_compaction(agent, thread, monkeypatch, rows: int = 20_000):
-    counts = Counter(connect_sites=Counter(), connect_paths=Counter(), get_record_calls=0, retrieved_body_bytes=0, comparison_body_bytes=0)
+    counts = Counter(connect_sites=Counter(), connect_paths=Counter(), rotation_connect_uris=Counter(),
+                     get_record_calls=0, retrieved_body_bytes=0, comparison_body_bytes=0)
     install_counters(monkeypatch, agent.local_store, counts)
     install_scan_counters(monkeypatch, counts, rows)
     def summarize(_request):
@@ -195,24 +202,32 @@ def _assert_compaction_work_bounded(tmp_path, monkeypatch, count: int, min_sourc
     agent, thread, path = synthetic_case(tmp_path, count, tool_result_bytes=tool_result_bytes)
     # 提交后的冷转（f74d1161e）会把已覆盖历史移出热文件，来源大小必须在压缩前量取。
     source_bytes = path.stat().st_size
-    counts = measure_compaction(agent, thread, monkeypatch, rows=count)
+    with monkeypatch.context() as measurement:
+        counts = measure_compaction(agent, thread, measurement, rows=count)
     counts['rows'] = count
     counts['source_bytes'] = source_bytes
     counts['full_parse_equivalents'] = counts['canonical_json_calls'] / count
     print('COMPACTMEM_MEASUREMENT ' + json.dumps(counts, sort_keys=True))
     assert counts['source_bytes'] > min_source_bytes
+    # 只有已发表冷转才单独计本线程代次证明的物理连接，其他路径仍用原预算。
+    rotation_database = transcript_derived_paths(path)[1].absolute().as_uri()
+    rotation_connects = int(transcript_manifest(path) is not None)
+    expected_rotation_uris = {f'{rotation_database}?mode=rw': 1} if rotation_connects else {}
+    assert counts['rotation_connect_uris'] == expected_rotation_uris
+    connect_paths = dict(counts['connect_paths'])
+    assert connect_paths.pop(rotation_database, 0) == rotation_connects
     violations = {
         'full_parse_passes': counts['full_parse_passes'] > 44,
         'canonical_json_calls': counts['canonical_json_calls'] > count * 50,
         # local.db 原批次预算不变；两节点库各有ro/rw租约。准备与CAS提交是两段短作用域（网络摘要期间不持连接），
         #   线程列表投影每段一条连接，共两条。
-        'sqlite_connects': counts['connect_paths'][str(tmp_path / 'local.db')] > 1,
+        'sqlite_connects': connect_paths.get(str(tmp_path / 'local.db'), 0) > 1,
         'compact_sqlite_connects': any(
             (not path.endswith(('/indexes/.nodes.sqlite3', '/timeline/.nodes.sqlite3', '.jsonl.offsets.sqlite3', '/.threads-thread-list.sqlite3'))
              or calls > (1 if path.endswith('.jsonl.offsets.sqlite3') else 2))
-            for path, calls in counts['connect_paths'].items() if path != str(tmp_path / 'local.db')
+            for path, calls in connect_paths.items() if path != str(tmp_path / 'local.db')
         ),
-        'compact_database_count': len(counts['connect_paths']) > 5,
+        'compact_database_count': len(connect_paths) > 5,
         'get_record_calls': counts['get_record_calls'] > 0,
         # 峰值不随来源线性增长：来源的一半再加 4 MB 固定开销余量（小规模时解释器/索引的固定开销占大头）。
         'tracemalloc_peak': counts['tracemalloc_peak'] >= counts['source_bytes'] // 2 + 4_000_000,

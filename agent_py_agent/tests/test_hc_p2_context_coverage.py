@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import sqlite3
+import time
 from contextlib import closing
 
 import pytest
@@ -30,7 +31,14 @@ def test_complete_repair_between_freeze_and_append_cannot_hide_transcript_change
     with pytest.raises(GatewayHistoryPreparationPending) as withheld:
         request_execution._require_gateway_history_coverage(fixture.context, pending, deferred=True)
     assert withheld.value.retryable and not withheld.value.progressed
-    assert request_context.maintain_gateway_history_repairs(limit=4) >= 1
+    # 维护返回的是本轮领取的任务数，旧文件迁移和原文补交可能跨多个切片。
+    deadline = time.monotonic() + 5
+    store = fixture.agent.conversation_store
+    while (repair_state := request_context.history_repair_status(store, fixture.thread_id))["status"] != "ready":
+        assert repair_state["status"] in {"queued", "running", "backoff"}, repair_state
+        assert time.monotonic() < deadline, repair_state
+        if request_context.maintain_gateway_history_repairs(limit=4) == 0:
+            time.sleep(0.02)
     assert _transcript_count(fixture, repair) == 1
     with pytest.raises(GatewayHistoryPreparationPending) as changed:
         _append_user(fixture, frozen)
