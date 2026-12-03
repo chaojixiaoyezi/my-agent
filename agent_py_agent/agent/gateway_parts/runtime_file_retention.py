@@ -253,7 +253,7 @@ def _populate_rebuilt_index(paths, connection, position, bindings, *, budget, de
                 examined += cursor.get('last_scanned', 0)
                 name, offset, expected = (names[0] if names else ''), 0, None
             if name.endswith('.json') and not name.startswith('.'):
-                check_io_deadline(deadline)
+                # 本次准入只选一项，目录分页与随后的有界读取共同完成该项。
                 entry = os.stat(name, dir_fd=descriptor, follow_symlinks=False)
                 if stat.S_ISLNK(entry.st_mode):
                     raise DataCorruptionError('runtime_archive_symlink')
@@ -316,8 +316,10 @@ def _rebuild_index(paths, path, bindings, *, max_entries, max_bytes, deadline):
             )
             if _runtime_rebuild_generations(paths) != bindings:
                 raise DataCorruptionError('runtime_archive_directory_changed')
-            check_io_deadline(deadline)
+            complete = position['directory'] == len(_RUNTIME_DIRECTORIES)
+            # 扫描到期后只提交已核验的行、片段和位置，沿原草稿事务且不等待 SQLite 锁。
             with connection:
+                connection.execute('BEGIN')
                 if clear_fragment:
                     connection.execute('DELETE FROM draft_fragment')
                 if fragment:
@@ -330,14 +332,12 @@ def _rebuild_index(paths, path, bindings, *, max_entries, max_bytes, deadline):
                     if not inserted:
                         connection.execute('UPDATE files SET month=?,digest=? WHERE directory=? AND name=? AND month<?',
                                            (month, digest, directory, name, month))
-                connection.execute('INSERT OR REPLACE INTO draft VALUES(1,?,?)', (json.dumps(position), row_count))
-            complete = position['directory'] == len(_RUNTIME_DIRECTORIES)
-            if complete and time.monotonic() < deadline:
-                with connection:
-                    connection.execute('BEGIN')
+                if complete:
                     connection.execute('DROP TABLE draft_fragment')
                     connection.execute('DROP TABLE draft')
-            else:
+                else:
+                    connection.execute('INSERT OR REPLACE INTO draft VALUES(1,?,?)', (json.dumps(position), row_count))
+            if not complete:
                 pending = True
                 return False, examined, consumed
         published = False
