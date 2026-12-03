@@ -12,6 +12,7 @@
       "agent_py_agent.agent.adapter.feishu_group_events",
       "agent_py_agent.agent.adapter.feishu_message_history",
       "agent_py_agent.agent.adapter.feishu_observations",
+      "agent_py_agent.agent.adapter.feishu_password_card_control",
       "agent_py_agent.agent.adapter.feishu_profile",
       "agent_py_agent.agent.adapter.feishu_progress_card",
       "agent_py_agent.agent.adapter.feishu_provider_facts",
@@ -78,7 +79,6 @@
       "agent_py_agent.agent.agent_core.orchestration.dispatch.state_contract",
       "agent_py_agent.agent.agent_core.orchestration.dispatch.tool_helpers",
       "agent_py_agent.agent.agent_core.orchestration.dispatch_progress_seed",
-      "agent_py_agent.agent.agent_core.orchestration.git_progress_adapter",
       "agent_py_agent.agent.agent_core.orchestration.input_media_refs",
       "agent_py_agent.agent.agent_core.orchestration.lifecycle",
       "agent_py_agent.agent.agent_core.orchestration.management_continuity",
@@ -127,6 +127,7 @@
       "agent_py_agent.agent.agent_core.runtime.run_params",
       "agent_py_agent.agent.agent_core.runtime_mixin",
       "agent_py_agent.agent.agent_core.self_map_bootstrap",
+      "agent_py_agent.agent.agent_core.self_map_settings",
       "agent_py_agent.agent.agent_core.services.watch_service",
       "agent_py_agent.agent.agent_core.spawn_role_seed",
       "agent_py_agent.agent.agent_core.subagent.attempt_guard",
@@ -236,6 +237,7 @@
       "agent_py_agent.agent.backends.native_schema_presentation",
       "agent_py_agent.agent.backends.oauth",
       "agent_py_agent.agent.backends.openai_chat",
+      "agent_py_agent.agent.backends.output_limits",
       "agent_py_agent.agent.backends.provider_headers",
       "agent_py_agent.agent.backends.reasoning_control",
       "agent_py_agent.agent.backends.reply_diagnostics",
@@ -280,7 +282,6 @@
       "agent_py_agent.agent.capability.business_capabilities",
       "agent_py_agent.agent.capability.channel_message_target",
       "agent_py_agent.agent.capability.channel_message_tool",
-      "agent_py_agent.agent.capability.config",
       "agent_py_agent.agent.capability.decision_candidates",
       "agent_py_agent.agent.capability.decision_recommendation",
       "agent_py_agent.agent.capability.external_plugin_import",
@@ -325,9 +326,6 @@
       "agent_py_agent.agent.capability.persona_tool",
       "agent_py_agent.agent.capability.persona_version_ledger",
       "agent_py_agent.agent.capability.router",
-      "agent_py_agent.agent.capability.runtime_config_models",
-      "agent_py_agent.agent.capability.runtime_config_reload",
-      "agent_py_agent.agent.capability.self_install_switches",
       "agent_py_agent.agent.capability.self_map_memory",
       "agent_py_agent.agent.capability.self_map_skills",
       "agent_py_agent.agent.capability.session_history_read",
@@ -381,7 +379,6 @@
       "agent_py_agent.agent.command_declarations",
       "agent_py_agent.agent.common.capacity_profile",
       "agent_py_agent.agent.common.json_io",
-      "agent_py_agent.agent.common.managed_owner_generation",
       "agent_py_agent.agent.common.memory_headroom",
       "agent_py_agent.agent.common.sharded_dir_routing",
       "agent_py_agent.agent.common.subprocess_admission",
@@ -391,12 +388,9 @@
       "agent_py_agent.agent.contracts.artifact_acceptance",
       "agent_py_agent.agent.contracts.artifact_openers",
       "agent_py_agent.agent.contracts.artifact_staged_evidence",
-      "agent_py_agent.agent.contracts.effective_contract_snapshot",
       "agent_py_agent.agent.contracts.gates.skill_guard",
-      "agent_py_agent.agent.contracts.required_actions",
       "agent_py_agent.agent.contracts.staged_checkpoint",
-      "agent_py_agent.agent.contracts.tool_approval",
-      "agent_py_agent.agent.contracts.tool_manifest_contract",
+      "agent_py_agent.agent.contracts.storage_lane_budget",
       "agent_py_agent.agent.conversation.active_turn_compact",
       "agent_py_agent.agent.conversation.active_turn_input",
       "agent_py_agent.agent.conversation.agent_activity",
@@ -405,6 +399,7 @@
       "agent_py_agent.agent.conversation.agent_thread_store",
       "agent_py_agent.agent.conversation.agent_tool_approval",
       "agent_py_agent.agent.conversation.agent_transcript",
+      "agent_py_agent.agent.conversation.approval_transport",
       "agent_py_agent.agent.conversation.artifact_access",
       "agent_py_agent.agent.conversation.auxiliary_model_call",
       "agent_py_agent.agent.conversation.background_agent_quota",
@@ -530,6 +525,7 @@
       "agent_py_agent.agent.conversation.message_scan",
       "agent_py_agent.agent.conversation.message_selection",
       "agent_py_agent.agent.conversation.message_stream",
+      "agent_py_agent.agent.conversation.model_execution_scope",
       "agent_py_agent.agent.conversation.model_metrics",
       "agent_py_agent.agent.conversation.models",
       "agent_py_agent.agent.conversation.named_work",
@@ -542,6 +538,7 @@
       "agent_py_agent.agent.conversation.owner_usage_index",
       "agent_py_agent.agent.conversation.process_events",
       "agent_py_agent.agent.conversation.quoted_context",
+      "agent_py_agent.agent.conversation.reasoning_probe",
       "agent_py_agent.agent.conversation.registered_artifact_observation",
       "agent_py_agent.agent.conversation.required_user_action",
       "agent_py_agent.agent.conversation.route_mode",
@@ -755,7 +752,6 @@
       "agent_py_agent.agent.gateway_parts.status_projection",
       "agent_py_agent.agent.gateway_parts.status_publication",
       "agent_py_agent.agent.gateway_parts.status_rendering",
-      "agent_py_agent.agent.gateway_parts.steer_closeout_replay",
       "agent_py_agent.agent.gateway_parts.stop_convergence",
       "agent_py_agent.agent.gateway_parts.stream_approval",
       "agent_py_agent.agent.gateway_parts.stream_events",
@@ -1006,8 +1002,6 @@
       "agent_py_agent.agent.runtime_db.delivery_operations",
       "agent_py_agent.agent.runtime_db.executor_liveness",
       "agent_py_agent.agent.runtime_db.history_retention",
-      "agent_py_agent.agent.runtime_db.host_command_approval",
-      "agent_py_agent.agent.runtime_db.host_command_execution",
       "agent_py_agent.agent.runtime_db.host_commands",
       "agent_py_agent.agent.runtime_db.input_lifecycle",
       "agent_py_agent.agent.runtime_db.legacy_rebuild",
@@ -1070,12 +1064,11 @@
       "agent_py_agent.agent.scheduler.tool_work",
       "agent_py_agent.agent.session.manager",
       "agent_py_agent.agent.session_lock",
-      "agent_py_agent.agent.session_lock.admission",
-      "agent_py_agent.agent.session_lock.card_control",
       "agent_py_agent.agent.session_lock.feishu_cards",
       "agent_py_agent.agent.session_lock.service",
       "agent_py_agent.agent.session_lock.store",
       "agent_py_agent.agent.settings",
+      "agent_py_agent.agent.settings.auxiliary_model_selection",
       "agent_py_agent.agent.settings.config",
       "agent_py_agent.agent.settings.curator_profile",
       "agent_py_agent.agent.settings.decision_probe",
@@ -1104,10 +1097,8 @@
       "agent_py_agent.agent.settings.parameter_metadata",
       "agent_py_agent.agent.settings.parameter_registry",
       "agent_py_agent.agent.settings.reasoning_effort",
-      "agent_py_agent.agent.settings.reasoning_probe",
       "agent_py_agent.agent.settings.runtime_guard_config",
       "agent_py_agent.agent.settings.runtime_scope_config",
-      "agent_py_agent.agent.settings.self_map_settings",
       "agent_py_agent.agent.settings.services._normalize",
       "agent_py_agent.agent.settings.services.runtime_config_task",
       "agent_py_agent.agent.settings.shared_model_catalog",
@@ -1195,7 +1186,6 @@
       "agent_py_agent.agent.subagents.services.persistence.service",
       "agent_py_agent.agent.subagents.services.qa_role_contract",
       "agent_py_agent.agent.subagents.services.recovery.orchestrator",
-      "agent_py_agent.agent.subagents.services.recovery.strategy",
       "agent_py_agent.agent.subagents.services.rescue_policy",
       "agent_py_agent.agent.subagents.services.run_authority",
       "agent_py_agent.agent.subagents.services.runner_context_service",
@@ -1248,6 +1238,8 @@
       "agent_py_agent.agent.tooling.filesystem_read_file",
       "agent_py_agent.agent.tooling.gateway_restart_tool",
       "agent_py_agent.agent.tooling.gateway_status",
+      "agent_py_agent.agent.tooling.host_commands.approval",
+      "agent_py_agent.agent.tooling.host_commands.execution",
       "agent_py_agent.agent.tooling.host_read_policy",
       "agent_py_agent.agent.tooling.listen_scope",
       "agent_py_agent.agent.tooling.mcp_client",
@@ -1343,6 +1335,7 @@
       "agent_py_agent.agent.user_space.local_user_lifecycle",
       "agent_py_agent.agent.user_space.local_user_store",
       "agent_py_agent.agent.user_space.managed_dispatch_recovery",
+      "agent_py_agent.agent.user_space.managed_owner_generation",
       "agent_py_agent.agent.user_space.managed_owner_identity",
       "agent_py_agent.agent.user_space.managed_user_governance",
       "agent_py_agent.agent.user_space.new_owner_network_defaults",
@@ -1358,6 +1351,7 @@
       "agent_py_agent.agent.user_space.run_workspace",
       "agent_py_agent.agent.user_space.runtime_paths",
       "agent_py_agent.agent.user_space.self_map_paths",
+      "agent_py_agent.agent.user_space.session_admission",
       "agent_py_agent.agent.user_space.storage_lanes",
       "agent_py_agent.agent.user_space.storage_migration",
       "agent_py_agent.agent.user_space.task_credential_forms",
@@ -1624,10 +1618,6 @@
       "agent_py_agent.agent.capability.agents_source_repository"
     ],
     [
-      "agent_py_agent.agent.capability.config",
-      "agent_py_agent.agent.capability.runtime_config_reload"
-    ],
-    [
       "agent_py_agent.agent.capability.learnpack_service",
       "agent_py_agent.agent.capability.pack_commands"
     ],
@@ -1706,10 +1696,6 @@
     [
       "agent_py_agent.agent.capability_verification_manifest",
       "agent_py_agent.agent.capability_package_manifest"
-    ],
-    [
-      "agent_py_agent.agent.common.json_io",
-      "agent_py_agent.agent.conversation.store_io"
     ],
     [
       "agent_py_agent.agent.contracts.staged_checkpoint",
@@ -1918,10 +1904,6 @@
     [
       "agent_py_agent.agent.conversation.store_usage",
       "agent_py_agent.agent.conversation.usage_index"
-    ],
-    [
-      "agent_py_agent.agent.conversation.tool_approval_scope",
-      "agent_py_agent.agent.gateway_parts.private_approval_control"
     ],
     [
       "agent_py_agent.agent.conversation.transcript_generation",
@@ -2196,10 +2178,6 @@
       "agent_py_agent.agent.local_storage.shadow_rebuild"
     ],
     [
-      "agent_py_agent.agent.local_storage.records",
-      "agent_py_agent.agent.memory_store.retention_scan"
-    ],
-    [
       "agent_py_agent.agent.local_storage.schema",
       "agent_py_agent.agent.local_storage.shadow_rebuild"
     ],
@@ -2336,10 +2314,6 @@
       "agent_py_agent.agent.runtime_db.task_tree_retention"
     ],
     [
-      "agent_py_agent.agent.runtime_db.managed_operation_store",
-      "agent_py_agent.agent.tooling.tool_operation_coordinator"
-    ],
-    [
       "agent_py_agent.agent.runtime_db.operation_reconciliation_authority",
       "agent_py_agent.agent.runtime_db.managed_operation_store"
     ],
@@ -2420,10 +2394,6 @@
       "agent_py_agent.agent.scheduler.event_sources"
     ],
     [
-      "agent_py_agent.agent.session_lock.store",
-      "agent_py_agent.agent.session_lock.card_control"
-    ],
-    [
       "agent_py_agent.agent.settings.config",
       "agent_py_agent.agent.settings.live_switches"
     ],
@@ -2445,10 +2415,6 @@
     ],
     [
       "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.settings.model_scope"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
       "agent_py_agent.agent.settings.thread_model_selection"
     ],
     [
@@ -2458,14 +2424,6 @@
     [
       "agent_py_agent.agent.settings.shared_model_catalog",
       "agent_py_agent.agent.settings.model_profiles"
-    ],
-    [
-      "agent_py_agent.agent.settings.thread_model_selection",
-      "agent_py_agent.agent.gateway_parts.model_profile_service"
-    ],
-    [
-      "agent_py_agent.agent.settings.user_config_capability",
-      "agent_py_agent.agent.capability.runtime_config_reload"
     ],
     [
       "agent_py_agent.agent.settings.user_config_capability",
@@ -2774,44 +2732,8 @@
       "agent_py_agent.agent.agent_core.tool_loop.recovery"
     ],
     [
-      "agent_py_agent.agent.common.json_io",
-      "agent_py_agent.agent.conversation.store_io"
-    ],
-    [
-      "agent_py_agent.agent.common.managed_owner_generation",
-      "agent_py_agent.agent.plugin_host.errors"
-    ],
-    [
-      "agent_py_agent.agent.common.managed_owner_generation",
-      "agent_py_agent.agent.user_space.local_user_store"
-    ],
-    [
-      "agent_py_agent.agent.common.managed_owner_generation",
-      "agent_py_agent.agent.user_space.managed_user_governance"
-    ],
-    [
-      "agent_py_agent.agent.common.managed_owner_generation",
-      "agent_py_agent.agent.user_space.user_auth"
-    ],
-    [
-      "agent_py_agent.agent.contracts.artifact_static_site_contract",
-      "agent_py_agent.agent.subagents.static_site"
-    ],
-    [
-      "agent_py_agent.agent.contracts.gates.path_url_command",
-      "agent_py_agent.agent.tooling.write_boundary"
-    ],
-    [
-      "agent_py_agent.agent.contracts.required_actions",
-      "agent_py_agent.agent.tooling.runtime_contracts"
-    ],
-    [
       "agent_py_agent.agent.contracts.tool_approval",
       "agent_py_agent.agent.capability.config"
-    ],
-    [
-      "agent_py_agent.agent.contracts.tool_manifest_contract",
-      "agent_py_agent.agent.tooling.models"
     ],
     [
       "agent_py_agent.agent.conversation.active_turn_compact",
@@ -3323,10 +3245,6 @@
     ],
     [
       "agent_py_agent.agent.conversation.im_tool_approval",
-      "agent_py_agent.agent.gateway_parts.private_approval_control"
-    ],
-    [
-      "agent_py_agent.agent.conversation.im_tool_approval",
       "agent_py_agent.agent.gateway_parts.request_worker"
     ],
     [
@@ -3671,10 +3589,6 @@
     ],
     [
       "agent_py_agent.agent.conversation.tool_approval_scope",
-      "agent_py_agent.agent.gateway_parts.private_approval_control"
-    ],
-    [
-      "agent_py_agent.agent.conversation.tool_approval_scope",
       "agent_py_agent.agent.gateway_parts.request_binding"
     ],
     [
@@ -3696,10 +3610,6 @@
     [
       "agent_py_agent.agent.conversation.unbound_thread_store",
       "agent_py_agent.agent.gateway_parts.io"
-    ],
-    [
-      "agent_py_agent.agent.io.bounded_process_log",
-      "agent_py_agent.agent.tooling.process_pipe_pump"
     ],
     [
       "agent_py_agent.agent.io.readonly_sqlite",
@@ -3742,28 +3652,8 @@
       "agent_py_agent.agent.memory_archive._storage_dates"
     ],
     [
-      "agent_py_agent.agent.local_storage.event_segment_proofs",
-      "agent_py_agent.agent.user_space.storage_lanes"
-    ],
-    [
       "agent_py_agent.agent.local_storage.events",
       "agent_py_agent.agent.memory_archive._storage_dates"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.events",
-      "agent_py_agent.agent.user_space.storage_lanes"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.fts_upgrade",
-      "agent_py_agent.agent.user_space.directory_paging"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.fts_upgrade",
-      "agent_py_agent.agent.user_space.owner_maintenance"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.fts_upgrade",
-      "agent_py_agent.agent.user_space.storage_lanes"
     ],
     [
       "agent_py_agent.agent.local_storage.maintenance",
@@ -3774,24 +3664,8 @@
       "agent_py_agent.agent.memory_store.retention_scan"
     ],
     [
-      "agent_py_agent.agent.local_storage.maintenance",
-      "agent_py_agent.agent.user_space.owner_maintenance"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.maintenance",
-      "agent_py_agent.agent.user_space.storage_lanes"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.records",
-      "agent_py_agent.agent.conversation.workspace_paths"
-    ],
-    [
       "agent_py_agent.agent.local_storage.records",
       "agent_py_agent.agent.memory_store.retention_scan"
-    ],
-    [
-      "agent_py_agent.agent.local_storage.records",
-      "agent_py_agent.agent.user_space.home_layout_v2"
     ],
     [
       "agent_py_agent.agent.local_storage.tool_operations",
@@ -4027,10 +3901,6 @@
     ],
     [
       "agent_py_agent.agent.plugin_host.subagents_v2_handlers",
-      "agent_py_agent.agent.subagents.models"
-    ],
-    [
-      "agent_py_agent.agent.plugin_host.subagents_v2_handlers",
       "agent_py_agent.agent.subagents.services.agent_run_state"
     ],
     [
@@ -4060,50 +3930,6 @@
     [
       "agent_py_agent.agent.runtime_db.history_retention",
       "agent_py_agent.agent.user_space.storage_migration"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_approval",
-      "agent_py_agent.agent.conversation.agent_tool_approval"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_approval",
-      "agent_py_agent.agent.gateway_parts.private_approval_control"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_approval",
-      "agent_py_agent.agent.tooling.action_policy"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_approval",
-      "agent_py_agent.agent.tooling.executor"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_approval",
-      "agent_py_agent.agent.tooling.runtime_contracts"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_execution",
-      "agent_py_agent.agent.conversation.agent_tool_approval"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_execution",
-      "agent_py_agent.agent.tooling.executor"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_execution",
-      "agent_py_agent.agent.tooling.models"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_execution",
-      "agent_py_agent.agent.tooling.runtime_contracts"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.host_command_execution",
-      "agent_py_agent.agent.tooling.tool_operation_coordinator"
-    ],
-    [
-      "agent_py_agent.agent.runtime_db.managed_operation_store",
-      "agent_py_agent.agent.tooling.tool_operation_coordinator"
     ],
     [
       "agent_py_agent.agent.runtime_db.offline_generation_adoption",
@@ -4210,42 +4036,6 @@
       "agent_py_agent.agent.agent_core.tool_only_execution"
     ],
     [
-      "agent_py_agent.agent.session_lock.admission",
-      "agent_py_agent.agent.user_space.admin_channel_identity"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.admission",
-      "agent_py_agent.agent.user_space.home_layout"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.admission",
-      "agent_py_agent.agent.user_space.home_root"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.card_control",
-      "agent_py_agent.agent.user_space.interaction_actor_audit"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.card_control",
-      "agent_py_agent.agent.user_space.interaction_refs"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.card_control",
-      "agent_py_agent.agent.user_space.owner_resolver"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.store",
-      "agent_py_agent.agent.plugin_host.errors"
-    ],
-    [
-      "agent_py_agent.agent.session_lock.store",
-      "agent_py_agent.agent.user_space.local_user_store"
-    ],
-    [
-      "agent_py_agent.agent.settings.config",
-      "agent_py_agent.agent.user_space.home_root"
-    ],
-    [
       "agent_py_agent.agent.settings.decision_probe",
       "agent_py_agent.agent.conversation.auxiliary_model_call"
     ],
@@ -4266,44 +4056,12 @@
       "agent_py_agent.agent.user_space.group_authorization_context"
     ],
     [
-      "agent_py_agent.agent.settings.deployment_policy",
-      "agent_py_agent.agent.user_space.home_layout"
-    ],
-    [
-      "agent_py_agent.agent.settings.deployment_policy",
-      "agent_py_agent.agent.user_space.owner_access"
-    ],
-    [
-      "agent_py_agent.agent.settings.embedding_selection",
-      "agent_py_agent.agent.user_space.owner_access"
-    ],
-    [
-      "agent_py_agent.agent.settings.im_task_preferences",
-      "agent_py_agent.agent.conversation.channels"
-    ],
-    [
       "agent_py_agent.agent.settings.im_task_preferences",
       "agent_py_agent.agent.scheduler.schedule"
     ],
     [
-      "agent_py_agent.agent.settings.im_task_preferences",
-      "agent_py_agent.agent.user_space.home_layout"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_credentials",
-      "agent_py_agent.agent.user_space.home_layout"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_credentials",
-      "agent_py_agent.agent.user_space.owner_access"
-    ],
-    [
       "agent_py_agent.agent.settings.model_oauth",
       "agent_py_agent.agent.user_space.group_authorization_context"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.conversation.authority"
     ],
     [
       "agent_py_agent.agent.settings.model_profiles",
@@ -4315,35 +4073,11 @@
     ],
     [
       "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.user_space.approval_mode"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
       "agent_py_agent.agent.user_space.group_authorization_context"
     ],
     [
       "agent_py_agent.agent.settings.model_scope",
-      "agent_py_agent.agent.conversation.agent_activity"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_scope",
-      "agent_py_agent.agent.conversation.compact_threshold_policy"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_scope",
       "agent_py_agent.agent.user_space.approval_mode"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_scope",
-      "agent_py_agent.agent.user_space.owner_access"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_changes",
-      "agent_py_agent.agent.capability.config"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_changes",
-      "agent_py_agent.agent.capability.runtime_config_reload"
     ],
     [
       "agent_py_agent.agent.settings.parameter_changes",
@@ -4351,59 +4085,7 @@
     ],
     [
       "agent_py_agent.agent.settings.parameter_registry",
-      "agent_py_agent.agent.agent_core.model.call_runtime"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_registry",
-      "agent_py_agent.agent.capability.config"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_registry",
-      "agent_py_agent.agent.capability.runtime_config_reload"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_registry",
-      "agent_py_agent.agent.capability.self_install_switches"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_registry",
-      "agent_py_agent.agent.user_space.home_root"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_registry",
       "agent_py_agent.agent.user_space.new_owner_network_defaults"
-    ],
-    [
-      "agent_py_agent.agent.settings.reasoning_probe",
-      "agent_py_agent.agent.conversation.host_notices"
-    ],
-    [
-      "agent_py_agent.agent.settings.reasoning_probe",
-      "agent_py_agent.agent.user_space.approval_mode"
-    ],
-    [
-      "agent_py_agent.agent.settings.runtime_guard_config",
-      "agent_py_agent.agent.user_space.home_layout"
-    ],
-    [
-      "agent_py_agent.agent.settings.self_map_settings",
-      "agent_py_agent.agent.conversation.compact_threshold_policy"
-    ],
-    [
-      "agent_py_agent.agent.settings.self_map_settings",
-      "agent_py_agent.agent.tooling.self_map_registry"
-    ],
-    [
-      "agent_py_agent.agent.settings.self_map_settings",
-      "agent_py_agent.agent.tooling.self_map_remote_peers"
-    ],
-    [
-      "agent_py_agent.agent.settings.self_map_settings",
-      "agent_py_agent.agent.user_space.self_map_paths"
-    ],
-    [
-      "agent_py_agent.agent.settings.shared_model_catalog",
-      "agent_py_agent.agent.user_space.approval_mode"
     ],
     [
       "agent_py_agent.agent.settings.shared_model_catalog",
@@ -4411,31 +4093,7 @@
     ],
     [
       "agent_py_agent.agent.settings.thread_model_selection",
-      "agent_py_agent.agent.conversation.channels"
-    ],
-    [
-      "agent_py_agent.agent.settings.thread_model_selection",
-      "agent_py_agent.agent.conversation.decision_policy"
-    ],
-    [
-      "agent_py_agent.agent.settings.thread_model_selection",
-      "agent_py_agent.agent.gateway_parts.model_profile_service"
-    ],
-    [
-      "agent_py_agent.agent.settings.thread_model_selection",
       "agent_py_agent.agent.user_space.group_authorization_context"
-    ],
-    [
-      "agent_py_agent.agent.settings.user_config_capability",
-      "agent_py_agent.agent.capability.runtime_config_reload"
-    ],
-    [
-      "agent_py_agent.agent.settings.user_config_capability",
-      "agent_py_agent.agent.user_space.home_layout"
-    ],
-    [
-      "agent_py_agent.agent.settings.user_config_capability",
-      "agent_py_agent.agent.user_space.home_root"
     ],
     [
       "agent_py_agent.agent.settings.user_config_capability",

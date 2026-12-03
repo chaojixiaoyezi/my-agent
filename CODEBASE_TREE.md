@@ -17,6 +17,7 @@ agent_py_agent/agent/
 |   |-- tool_execution_result.py               # 已结算工具结果事实与验证
 |   `-- tool_runtime_snapshot.py               # 规范工具运行快照和稳定指纹
 |-- conversation/approval_transport.py        # 审批退役和传输错误分类
+|-- conversation/model_execution_scope.py     # 会话模型绑定、读取和执行状态的应用入口
 |-- conversation/reasoning_probe.py           # 推理档位检测的短任务、执行与回执
 |-- agent_core/self_map_settings.py            # 设置能力在 self_map 中的只读投影
 |-- io/process_pipe_pump.py                    # POSIX 子进程输出与唤醒泵
