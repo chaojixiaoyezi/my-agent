@@ -145,6 +145,13 @@ def test_field_policy_markers_require_literal_values(tmp_path, entry):
         _gate().run_gate(root)
 
 
+def test_config_source_parse_failure_cannot_skip_its_policy_fields(tmp_path):
+    config = "agent_py_agent/agent/settings/config.py"
+    root = _repo(tmp_path, **{config: "class AgentConfig(:\n"})
+    with pytest.raises(_gate().GateError, match="settings/config.py"):
+        _gate().run_gate(root)
+
+
 @pytest.mark.parametrize(("deployment", "tunable", "cli_writable"), [
     (True, False, False), (False, False, False), (True, True, False), (True, False, True),
 ])
@@ -155,7 +162,7 @@ def test_restart_boolean_is_checked_as_deployment_only(tmp_path, deployment, tun
     if tunable:
         metadata["settings_write"] = True
     root = _repo(tmp_path, **{
-        config: _FILES[config] + f"    topology_enabled: bool = field(default=True, metadata={metadata!r})\n",
+        config: textwrap.dedent(_FILES[config]) + f"    topology_enabled: bool = field(default=True, metadata={metadata!r})\n",
         yaml: _FILES[yaml] + "topology_enabled: true\n",
     })
     rules = _rules(root)

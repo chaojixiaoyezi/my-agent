@@ -329,7 +329,10 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     # ---- inventory of config bools ---------------------------------------------------------------
     cfg_fields: dict[str, dict] = {}
     for rel, classes in CONFIG_CLASSES.items():
-        for f in class_bool_fields(repo.tree(rel), classes):
+        tree = repo.tree(rel)
+        if tree is None:
+            raise GateError(f"cannot parse config field declarations in {rel}")
+        for f in class_bool_fields(tree, classes):
             f = {**f, "file": rel, "family": FAMILY[rel]}
             cfg_fields.setdefault(f["name"], f)
     if not cfg_fields:
