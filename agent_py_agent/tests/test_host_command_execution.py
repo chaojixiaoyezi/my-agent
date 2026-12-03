@@ -6,10 +6,10 @@ from dataclasses import replace
 
 import pytest
 
-from agent_py_agent.agent.runtime_db import host_command_execution as execution
 from agent_py_agent.agent.runtime_db.host_commands import HostCommandIdentity, HostCommandRequest
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling.executor import ToolExecutor, ToolExecutorRequest
+from agent_py_agent.agent.tooling.host_commands import execution
 from agent_py_agent.agent.tooling.models import (
     ToolExposure,
     ToolHandlerOutcome,

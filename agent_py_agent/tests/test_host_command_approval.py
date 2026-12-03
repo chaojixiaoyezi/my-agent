@@ -8,7 +8,7 @@ import pytest
 
 from agent_py_agent.agent.common.cancellation import CancellationToken
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalDecision
-from agent_py_agent.agent.runtime_db.host_command_execution import (
+from agent_py_agent.agent.tooling.host_commands.execution import (
     execute_host_command,
     query_host_command,
 )

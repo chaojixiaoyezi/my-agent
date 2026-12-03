@@ -11,10 +11,10 @@ from typing import TYPE_CHECKING
 from .common.cancellation import CancellationToken, bind_cancellation_token
 from .plugin_installation import PluginInstallation
 from .plugin_runtime import PluginMCPClient
-from .runtime_db.host_command_execution import execute_host_command
 from .runtime_db.host_commands import HostCommandBinding, HostCommandRequest
 from .runtime_db.repository import RuntimeRepository
 from .tooling.executor import ToolExecutorRequest
+from .tooling.host_commands.execution import execute_host_command
 from .tooling.models import ToolExposure, ToolRuntime, ToolRuntimeSnapshot
 from .tooling.runtime_contracts import ToolCall, tool_arguments_hash
 

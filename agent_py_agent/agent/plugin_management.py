@@ -63,7 +63,6 @@ from .plugin_sandbox import (
 from .plugin_sources import source_unauthorized_message
 from .plugin_update import PLUGIN_UPDATE_TOOL
 from .plugin_update_tool import PluginUpdateTool
-from .runtime_db.host_command_execution import execute_host_command, query_host_command
 from .runtime_db.host_commands import HostCommandIdentity, HostCommandRequest
 from .runtime_db.managed_operation_store import ManagedOperationStore
 from .runtime_db.operations import RuntimeConflictError
@@ -71,6 +70,7 @@ from .runtime_db.repository import RuntimeRepository
 from .runtime_db.schema import runtime_db_path
 from .tooling.delegated_scope import is_delegated_read_only
 from .tooling.executor import ToolExecutorRequest
+from .tooling.host_commands.execution import execute_host_command, query_host_command
 from .tooling.models import ToolAvailability, ToolExposure, ToolRuntime, ToolRuntimeSnapshot
 from .tooling.runtime_contracts import ToolCall, tool_arguments_hash
 from .user_space.owner_resolver import (

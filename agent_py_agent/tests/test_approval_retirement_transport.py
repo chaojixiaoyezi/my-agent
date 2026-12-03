@@ -8,7 +8,7 @@ from agent_py_agent.agent.contracts.tool_approval import (
     build_tool_approval_request,
 )
 from agent_py_agent.agent.conversation import agent_tool_approval as approval
-from agent_py_agent.agent.runtime_db.host_command_execution import execute_host_command
+from agent_py_agent.agent.tooling.host_commands.execution import execute_host_command
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
 from agent_py_agent.tests.test_approval_waiter_retirement import held_original_lock
 from agent_py_agent.tests.test_host_command_approval import approval_case

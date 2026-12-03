@@ -12,15 +12,15 @@ from agent_py_agent.agent.plugin_environment_process import (
     EnvironmentPreparationError,
     PluginEnvironmentOperation,
 )
-from agent_py_agent.agent.runtime_db.host_command_execution import (
-    execute_host_command,
-    query_host_command,
-)
 from agent_py_agent.agent.runtime_db.host_commands import HostCommandRequest
 from agent_py_agent.agent.runtime_db.operations import RuntimeConflictError
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.tooling.executor import ToolExecutorRequest
+from agent_py_agent.agent.tooling.host_commands.execution import (
+    execute_host_command,
+    query_host_command,
+)
 from agent_py_agent.agent.tooling.models import (
     ApprovalPolicy,
     BaseTool,

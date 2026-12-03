@@ -246,11 +246,11 @@ def test_unclaimed_launch_unknown_is_retained_by_stop_and_start(tmp_path, monkey
 
 
 def test_claimed_operation_revoked_before_send_records_failed_not_unknown(tmp_path, monkeypatch):
-    from agent_py_agent.agent.runtime_db.host_command_execution import execute_host_command
     from agent_py_agent.agent.runtime_db.host_commands import HostCommandRequest
     from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
     from agent_py_agent.agent.runtime_db.schema import runtime_db_path
     from agent_py_agent.agent.tooling.executor import ToolExecutorRequest
+    from agent_py_agent.agent.tooling.host_commands.execution import execute_host_command
     from agent_py_agent.agent.tooling.models import (
         ApprovalPolicy,
         ToolExposure,

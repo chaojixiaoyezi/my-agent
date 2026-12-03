@@ -9,7 +9,7 @@ from .plugin_disable_tool import PLUGIN_DISABLE_TOOL
 from .plugin_install_store import PluginInstallStore
 from .plugin_installation import PluginCommitReceipt
 from .plugin_removal import PLUGIN_REMOVE_TOOL
-from .runtime_db.host_command_execution import query_host_command
+from .tooling.host_commands.execution import query_host_command
 from .tooling.process_session_store import ProcessSessionStore, process_session_store_root
 
 

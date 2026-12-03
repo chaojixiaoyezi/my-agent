@@ -371,7 +371,7 @@ def test_production_plugin_context_injects_shared_deadline_into_host_command(tmp
 
 @pytest.mark.parametrize('seconds', [0,-1,True,'37'])
 def test_invalid_host_command_timeout_is_terminal_without_consumer_or_handler(tmp_path, seconds):
-    from agent_py_agent.agent.runtime_db.host_command_execution import execute_host_command
+    from agent_py_agent.agent.tooling.host_commands.execution import execute_host_command
     from agent_py_agent.tests.test_host_command_approval import approval_case
     repo,request,tool,prepare = approval_case(tmp_path)
     result=execute_host_command(repo,request,prepare,approval_timeout_seconds=seconds,

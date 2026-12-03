@@ -9,20 +9,28 @@ from collections.abc import Callable
 from contextlib import ExitStack
 from dataclasses import replace
 
-from ..common.strict_json import load_strict_json
-from ..local_storage.tool_operations import TOOL_OPERATION_TERMINAL_STATUSES
-from ..tooling.executor import ToolExecutor, ToolExecutorRequest
-from ..tooling.models import ToolHandlerOutcome
-from ..tooling.runtime_contracts import tool_arguments_hash
-from ..tooling.tool_operation_coordinator import replay_completed_tool_operation
-from .executor_liveness import attempt_executor, exited_attempt_facts, mark_exited_attempt_unknown
-from .host_command_approval import resolve_host_command_approval
-from .host_commands import HostCommandBinding, HostCommandIdentity, HostCommandRequest
-from .managed_operation_store import ManagedOperationStore
-from .operations import RuntimeConflictError
-from .repository import RuntimeRepository
+from ...local_storage.tool_operations import TOOL_OPERATION_TERMINAL_STATUSES
+from ...runtime_db.executor_liveness import (
+    attempt_executor,
+    exited_attempt_facts,
+    mark_exited_attempt_unknown,
+)
+from ...runtime_db.host_commands import (
+    HOST_COMMAND_NOT_STARTED_SCHEMA,
+    HostCommandBinding,
+    HostCommandIdentity,
+    HostCommandRequest,
+    read_host_command_unstarted_receipt,
+)
+from ...runtime_db.managed_operation_store import ManagedOperationStore
+from ...runtime_db.operations import RuntimeConflictError
+from ...runtime_db.repository import RuntimeRepository
+from ..executor import ToolExecutor, ToolExecutorRequest
+from ..models import ToolHandlerOutcome
+from ..runtime_contracts import tool_arguments_hash
+from ..tool_operation_coordinator import replay_completed_tool_operation
+from .approval import resolve_host_command_approval
 
-_UNSTARTED_SCHEMA = "host_command_not_started.v1"
 _LOGGER = logging.getLogger(__name__)
 
 
@@ -64,13 +72,13 @@ def _execute_host_binding(repo, binding, prepare, callbacks):
             try:
                 unstarted = _execute_host_tool_pipeline(repo, binding, prepare, callbacks, progress)
             except Exception as error:
-                from ..conversation.agent_tool_approval import approval_retirement_host_matches
+                from ...conversation.agent_tool_approval import approval_retirement_host_matches
 
                 if not approval_retirement_host_matches(error, binding):
                     raise
                 retirement_error = error
             if retirement_error is not None:
-                from ..conversation.agent_tool_approval import record_approval_retirement_host
+                from ...conversation.agent_tool_approval import record_approval_retirement_host
 
                 # ExitStack原资源清理已真正完成；仍在原executor/source里走no-tool-op CAS，绝不凭entered_executor猜未启动。
                 _settle_unstarted(repo, binding, "CANCELLED" if retirement_error.obligation.decision.decision == "cancelled"
@@ -83,7 +91,7 @@ def _execute_host_binding(repo, binding, prepare, callbacks):
                 _settle_unstarted(repo, binding, unstarted[0], state=unstarted[1])
                 unstarted = None
     except Exception as exc:  # noqa: BLE001 原纯退休未结不写普通finalize；其余沿原核账
-        from ..conversation.agent_tool_approval import find_approval_retirement_error
+        from ...conversation.agent_tool_approval import find_approval_retirement_error
 
         if find_approval_retirement_error(exc) is not None:
             raise
@@ -147,7 +155,7 @@ def _finalize_execution(repo: RuntimeRepository, binding: HostCommandBinding) ->
     else:
         attempt = repo.get_attempt(binding.attempt_id)
         if (attempt is not None and attempt["status"] in {"done", "failed", "cancelled"}
-                and _unstarted_receipt(repo, binding) is not None):
+                and read_host_command_unstarted_receipt(repo, binding) is not None):
             _close_task_run(repo, binding)
     facts = exited_attempt_facts(repo, binding.run_id, binding.attempt_id)
     if facts and facts["uncertain_effects"]:
@@ -206,7 +214,7 @@ def _settle_unstarted(
         agent_run_id=binding.agent_run_id, attempt_id=binding.attempt_id,
         expected_attempt_status="running", require_no_tool_operations=True, status="failed",
         payload={"host_command": {
-            "schema_version": _UNSTARTED_SCHEMA, "operation_id": binding.request.operation_id,
+            "schema_version": HOST_COMMAND_NOT_STARTED_SCHEMA, "operation_id": binding.request.operation_id,
             "state": state, "error_code": error_code,
             "handler_executed": False,
         }},
@@ -246,7 +254,7 @@ def query_host_command(repo: RuntimeRepository, identity: HostCommandIdentity) -
                 "result": result.result_envelope, "output": result.output,
                 "finalization_pending": (attempt is None or attempt["status"] not in {"done", "failed", "cancelled"}
                                          or not repo.get_task_run(binding.task_run_id)["closed_at"])}
-    rejection = _unstarted_receipt(repo, binding)
+    rejection = read_host_command_unstarted_receipt(repo, binding)
     if rejection is not None:
         return {**common, **rejection, "ok": False,
                 "finalization_pending": not repo.get_task_run(binding.task_run_id)["closed_at"]}
@@ -259,36 +267,3 @@ def query_host_command(repo: RuntimeRepository, identity: HostCommandIdentity) -
     else:
         state = "outcome_unknown"
     return {**common, "state": state, "ok": False}
-
-
-# LLM: 原完成事件仅能证明未启动；遇实际工具行调用方已优先读原 operation，损坏事件不能补成拒绝或成功。
-# 函数用途: 从原运行事件读取本请求唯一的前置拒绝事实。
-def _unstarted_receipt(repo: RuntimeRepository, binding: HostCommandBinding) -> dict | None:
-    with repo._runtime_connection() as conn:
-        rows = conn.execute(
-            "SELECT payload_json FROM runtime_events WHERE event_type='agent_run.completed' "
-            "AND agent_run_id=? AND attempt_id=?",
-            (binding.agent_run_id, binding.attempt_id),
-        ).fetchall()
-    if not rows:
-        return None
-    if len(rows) != 1:
-        raise RuntimeConflictError("宿主命令前置回执不唯一")
-    try:
-        envelope = load_strict_json(rows[0]["payload_json"])
-        if not isinstance(envelope, dict):
-            raise ValueError("完成事件不是对象")
-        payload = envelope.get("host_command")
-        if payload is None:
-            return None
-        if not isinstance(payload, dict):
-            raise ValueError("未启动回执不是对象")
-    except (TypeError, ValueError, RecursionError) as exc:
-        raise RuntimeConflictError("宿主命令前置回执损坏") from exc
-    if (payload.get("schema_version") != _UNSTARTED_SCHEMA
-            or payload.get("operation_id") != binding.request.operation_id
-            or payload.get("handler_executed") is not False
-            or payload.get("state") not in {"rejected", "approval_required"}
-            or not isinstance(payload.get("error_code"), str)):
-        raise RuntimeConflictError("宿主命令前置回执不完整")
-    return {"state": payload["state"], "error_code": payload["error_code"]}

@@ -16,6 +16,7 @@ from .run_creation import RunCreation, create_run_chain
 
 _IDENTITY_SCHEMA = "host_command_request.v1"
 _SCHEMA = "host_command_request.v2"
+HOST_COMMAND_NOT_STARTED_SCHEMA = "host_command_not_started.v1"
 EMPTY_CONTEXT_DIGEST = "0" * 64
 _EVENT = "host_command.registered"
 
@@ -192,3 +193,36 @@ def read_host_command_by_operation(
     except (TypeError, KeyError, ValueError, RecursionError) as exc:
         raise RuntimeConflictError("宿主命令的原操作引用不可读") from exc
     return read_host_command(conn, frozen)
+
+
+# LLM: 原完成事件仅能证明未启动；遇实际工具行调用方已优先读原 operation，损坏事件不能补成拒绝或成功。
+# 函数用途: 从原运行事件读取本请求唯一的前置拒绝事实。
+def read_host_command_unstarted_receipt(repo, binding: HostCommandBinding) -> dict | None:
+    with repo._runtime_connection() as conn:
+        rows = conn.execute(
+            "SELECT payload_json FROM runtime_events WHERE event_type='agent_run.completed' "
+            "AND agent_run_id=? AND attempt_id=?",
+            (binding.agent_run_id, binding.attempt_id),
+        ).fetchall()
+    if not rows:
+        return None
+    if len(rows) != 1:
+        raise RuntimeConflictError("宿主命令前置回执不唯一")
+    try:
+        envelope = load_strict_json(rows[0]["payload_json"])
+        if not isinstance(envelope, dict):
+            raise ValueError("完成事件不是对象")
+        payload = envelope.get("host_command")
+        if payload is None:
+            return None
+        if not isinstance(payload, dict):
+            raise ValueError("未启动回执不是对象")
+    except (TypeError, ValueError, RecursionError) as exc:
+        raise RuntimeConflictError("宿主命令前置回执损坏") from exc
+    if (payload.get("schema_version") != HOST_COMMAND_NOT_STARTED_SCHEMA
+            or payload.get("operation_id") != binding.request.operation_id
+            or payload.get("handler_executed") is not False
+            or payload.get("state") not in {"rejected", "approval_required"}
+            or not isinstance(payload.get("error_code"), str)):
+        raise RuntimeConflictError("宿主命令前置回执不完整")
+    return {"state": payload["state"], "error_code": payload["error_code"]}

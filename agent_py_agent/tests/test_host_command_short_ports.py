@@ -5,8 +5,9 @@ import json
 import pytest
 
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalDecision
-from agent_py_agent.agent.runtime_db import host_command_execution as execution
+from agent_py_agent.agent.runtime_db.host_commands import read_host_command_unstarted_receipt
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
+from agent_py_agent.agent.tooling.host_commands import execution
 from agent_py_agent.tests.test_host_command_approval import approval_case
 from agent_py_agent.tests.test_host_command_execution import case
 
@@ -73,7 +74,7 @@ def test_lost_claim_receipt_preserves_original_debt_and_prevents_reexecution(tmp
     binding = repo.find_host_command(request)
     assert result["state"] == "outcome_unknown" and tool.calls == 0
     assert execution._operation(repo, binding).operation_id == request.operation_id
-    assert execution._unstarted_receipt(repo, binding) is None
+    assert read_host_command_unstarted_receipt(repo, binding) is None
     assert repo.get_attempt(binding.attempt_id)["status"] == "unknown"
     assert not repo.get_task_run(binding.task_run_id)["closed_at"]
     with repo._runtime_connection() as conn:

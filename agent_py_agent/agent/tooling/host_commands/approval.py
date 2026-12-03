@@ -8,14 +8,14 @@ import time
 from collections.abc import Callable, Mapping
 from dataclasses import replace
 
-from ..contracts.tool_approval import (
+from ...contracts.tool_approval import (
     ToolApprovalDecision,
     approval_deadline,
     build_tool_approval_request,
 )
-from ..tooling.action_policy import ActionDecision
-from ..tooling.executor import ToolExecution, ToolExecutor, ToolExecutorRequest
-from ..tooling.runtime_contracts import ToolFailureFacts, ToolResult
+from ..action_policy import ActionDecision
+from ..executor import ToolExecution, ToolExecutor, ToolExecutorRequest
+from ..runtime_contracts import ToolFailureFacts, ToolResult
 
 
 # LLM: consumer 与可调期限由已鉴权宿主注入，有限正整数冻结原请求 expires_at；无人接收/非法答复写未启动终态，取消优先。
@@ -41,8 +41,8 @@ def resolve_host_command_approval(prepared: ToolExecutorRequest, execution: Tool
         decision = (raw if isinstance(raw, ToolApprovalDecision) else ToolApprovalDecision.from_mapping(raw)
                     if isinstance(raw, Mapping) else ToolApprovalDecision(request.permission_id, "unavailable"))
     except Exception as error:  # noqa: BLE001 普通运输失败仍原未启动；实际未结交原Future而非覆盖为拒绝
-        from ..conversation.agent_tool_approval import capture_approval_retirement_call
-        from ..gateway_parts.private_approval_control import raise_private_approval_transport_error
+        from ...conversation.agent_tool_approval import capture_approval_retirement_call
+        from ...gateway_parts.private_approval_control import raise_private_approval_transport_error
 
         capture_approval_retirement_call(error, request, execution)
         raise_private_approval_transport_error(error)

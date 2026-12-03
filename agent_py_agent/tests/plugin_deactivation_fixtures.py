@@ -12,12 +12,12 @@ from agent_py_agent.agent.plugin_activation_record import PluginActivation
 from agent_py_agent.agent.plugin_activation_ref import PluginActivationRef
 from agent_py_agent.agent.plugin_environment_plan import plan_plugin_environment
 from agent_py_agent.agent.plugin_environment_process import PluginEnvironmentOperation
-from agent_py_agent.agent.runtime_db.host_command_execution import execute_host_command
 from agent_py_agent.agent.runtime_db.host_commands import HostCommandRequest
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.tooling.background_process_launch import start_background_process
 from agent_py_agent.agent.tooling.executor import ToolExecutorRequest
+from agent_py_agent.agent.tooling.host_commands.execution import execute_host_command
 from agent_py_agent.agent.tooling.mcp_client import MCPStdioClient
 from agent_py_agent.agent.tooling.models import (
     ApprovalPolicy,

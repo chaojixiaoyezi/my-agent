@@ -6,12 +6,12 @@ import json
 import zipfile
 from dataclasses import replace
 
-from agent_py_agent.agent.runtime_db.host_command_execution import execute_host_command
 from agent_py_agent.agent.runtime_db.host_commands import HostCommandRequest
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.tooling.executor import ToolExecutorRequest
+from agent_py_agent.agent.tooling.host_commands.execution import execute_host_command
 from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryParams
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall, tool_arguments_hash
 from agent_py_agent.tests.plugin_wheel_fixtures import make_wheel
