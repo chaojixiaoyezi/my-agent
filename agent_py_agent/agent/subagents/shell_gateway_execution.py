@@ -27,7 +27,7 @@ from ..common.subprocess_admission import (
     global_subprocess_admission,
     record_lease_process_exit,
 )
-from ..tooling.process_pipe_pump import ProcessPipePump
+from ..io.process_pipe_pump import ProcessPipePump
 from ..tooling.process_registry import (
     capture_owned_process_birth,
     observe_owned_posix_root,

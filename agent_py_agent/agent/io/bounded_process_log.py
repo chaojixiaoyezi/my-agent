@@ -14,7 +14,7 @@ from pathlib import Path
 
 from ..common.json_io import write_private_json_file_atomic_unlocked
 from ..common.nofollow_fs import read_bytes_beneath
-from ..tooling.process_pipe_pump import ProcessPipePump
+from .process_pipe_pump import ProcessPipePump
 
 BOUNDED_STDIO_LIMIT_ENV = 'MY_AGENT_BOUNDED_STDIO_MAX_BYTES'
 BOUNDED_STDIO_PATH_ENV = 'MY_AGENT_BOUNDED_STDIO_PATH'

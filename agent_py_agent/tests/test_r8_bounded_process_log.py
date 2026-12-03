@@ -288,7 +288,9 @@ def test_native_handle_sync_cleanup_failure_still_releases_pipe_reader(tmp_path)
     script = '''
 import errno,os,threading
 from agent_py_agent.agent.io import bounded_process_log as module
-from agent_py_agent.agent.tooling import process_pipe_pump
+from agent_py_agent.agent.io import process_pipe_pump
+from agent_py_agent.agent.tooling.process_pipe_pump import ProcessPipePump
+assert ProcessPipePump is module.ProcessPipePump is process_pipe_pump.ProcessPipePump
 original=module._redirect_stdio
 original_pump=module.ProcessPipePump
 pumps=[]

@@ -7,8 +7,8 @@ import os
 import threading
 import time
 
+from ..io.process_pipe_pump import ProcessPipePump
 from .host_output_redaction import HostOutputRedaction, HostOutputStreamRedactor
-from .process_pipe_pump import ProcessPipePump
 
 # 进程输出捕获默认上限 4 MiB：防止后台进程刷屏把内存/磁盘打爆。
 DEFAULT_CAPTURE_BYTES = 4 * 1024 * 1024

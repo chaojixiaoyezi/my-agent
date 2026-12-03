@@ -184,7 +184,7 @@ def _pipes():
 # 函数用途: 验证空管道阻塞与显式停止唤醒共用一个selector。
 @pytest.mark.skipif(os.name != "posix", reason="POSIX selector contract")
 def test_idle_selector_blocks_until_wake(monkeypatch):
-    from agent_py_agent.agent.tooling import process_pipe_pump as pump
+    from agent_py_agent.agent.io import process_pipe_pump as pump
 
     proc, writers = _pipes()
     entered, timeouts = threading.Event(), []
@@ -216,7 +216,7 @@ def test_idle_selector_blocks_until_wake(monkeypatch):
 # 函数用途: 验证部分读取、EAGAIN和真实EOF分别处理。
 @pytest.mark.skipif(os.name != "posix", reason="POSIX nonblocking pipe contract")
 def test_partial_reads_and_eagain_are_not_eof(monkeypatch):
-    from agent_py_agent.agent.tooling import process_pipe_pump as pump
+    from agent_py_agent.agent.io import process_pipe_pump as pump
 
     proc, writers = _pipes()
     fd, original, calls = proc.stdout.fileno(), os.read, []
@@ -305,7 +305,7 @@ def test_windows_compatibility_branch_keeps_two_readers(monkeypatch):
 # LLM: 仅注入第二个wake FD初始化失败；无论失败与否都关闭测试自建FD，不污染后续测试。
 # 函数用途: 验证pump初始化异常不会泄漏已创建的自管道。
 def test_pump_initialization_failure_closes_wake_fds(monkeypatch):
-    from agent_py_agent.agent.tooling import process_pipe_pump as pump
+    from agent_py_agent.agent.io import process_pipe_pump as pump
 
     descriptors, calls, original_pipe = [], [], os.pipe
 
