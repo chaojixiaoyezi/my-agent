@@ -1365,8 +1365,8 @@ def test_named_bind_checks_only_active_members_after_long_terminal_history(tmp_p
         assert store.tasks.bind(request).task_id == 'new-named'
 
 
-@pytest.mark.parametrize('narrow', [False, True])
-def test_task_coverage_survives_real_budget_and_rendering(tmp_path, narrow):
+@pytest.mark.parametrize('include_recent_messages', [False, True])
+def test_task_coverage_survives_real_budget_and_rendering(tmp_path, include_recent_messages):
     from agent_py_agent.agent.conversation.background_context import (
         PreparedBackgroundContext,
         render_background_context,
@@ -1380,7 +1380,9 @@ def test_task_coverage_survives_real_budget_and_rendering(tmp_path, narrow):
     bundle, errors = store.context_bundle_report(thread.thread_id, required_task_ids=(ids[2],))
     assert not errors and bundle['tasks'][0]['task_id'] == ids[2]
     payload = BackgroundContextPayloadRequest(bundle, None, [], {}, budget=BackgroundContextBudget(max_total_tokens=1))
-    prepared = PreparedBackgroundContext(payload, (), {}, (), ids[2], narrow, False)
+    prepared = PreparedBackgroundContext(
+        payload, (), {}, (), include_recent_messages=include_recent_messages,
+    )
     rendered = render_background_context(prepared)
     assert 'Task Coverage' in rendered
     assert '"history_complete": false' in rendered and '"status": "window"' in rendered

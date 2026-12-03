@@ -151,10 +151,10 @@ def test_in_flight_independent_transcript_append_prevents_retirement(idle_worker
     original = store.messages._append_unlocked
     append_locked, release = Event(), Event()
 
-    def held(request):
+    def held(request, *, manifest):
         append_locked.set()
         assert release.wait(10)
-        return original(request)
+        return original(request, manifest=manifest)
 
     monkeypatch.setattr(store.messages, "_append_unlocked", held)
     with ThreadPoolExecutor(1) as pool:

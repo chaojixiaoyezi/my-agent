@@ -205,7 +205,7 @@ def _stub_prepared_background_context(**values):
             bundle={"thread": {"thread_id": thread.thread_id, "compact_generation": thread.compact_generation}},
             active_wake_signal=None, pending_wake_signals=[], agent_tree={},
         ),
-        header=(), control_policy={}, control_actions=(), task_id=values["request"].task_id,
+        header=(), control_policy={}, control_actions=(),
         include_recent_messages=False,
     )
 
@@ -2836,9 +2836,9 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
     link = store.tasks.bind(
         {
             "thread_id": thread.thread_id,
-            "task_id": "audit-1",
+            "task_id": "goal-1",
             "goal": "持续研判五个来源",
-            "work_kind": "audit",
+            "work_kind": "goal",
             "work_name": "五路监测",
             "cancellation_scope": "detached",
             "now": 12.0,
@@ -2850,7 +2850,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
             "role": "user",
             "content": "启动五路监测。",
             "channel": "feishu",
-            "metadata": {"gateway_request_id": "audit-1"},
+            "metadata": {"gateway_request_id": "goal-1"},
             "now": 12.25,
         }
     )
@@ -2860,7 +2860,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
             "role": "assistant",
             "content": "五路来源工作者已建立。",
             "channel": "feishu",
-            "metadata": {"task_id": "audit-1"},
+            "metadata": {"task_id": "goal-1"},
             "now": 12.5,
         }
     )
@@ -2868,7 +2868,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
         {
             "thread_id": thread.thread_id,
             "task_id": "ordinary-code-task",
-            "goal": "实现普通代码任务-不应进入 Audit",
+            "goal": "实现普通代码任务-不应进入独立目标",
             "now": 13.0,
         }
     )
@@ -2886,7 +2886,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
     guidance = store.guidance.append(
         {
             "target_type": "task",
-            "target_id": "audit-1",
+            "target_id": "goal-1",
             "message": "只给高置信发现发消息。",
             "metadata": {
                 "record_in_transcript": True,
@@ -2899,7 +2899,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
     store.progress.create(
         {
             "thread_id": thread.thread_id,
-            "task_id": "audit-1",
+            "task_id": "goal-1",
             "interval_seconds": 60,
             "route_channel": "feishu",
             "route_target": "chat-1",
@@ -2908,13 +2908,14 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
     )
 
     reports = scheduler.tick(now=77.0)
+    assert len(reports) == 1, (reports, scheduler.last_progress_policy_suppressed)
+    assert len(backend.provider_texts) == 1
     prompt = backend.provider_texts[0]
     rows = store.messages.recent(thread.thread_id, limit=0)
     guidance_row = next(
         row for row in rows if row.metadata.get("guidance_id") == guidance.guidance_id
     )
 
-    assert len(reports) == 1
     assert link.context_anchor_message_id
     assert "创建前约定：使用已确认的五个来源" in prompt
     assert "创建前安全摘要-银杏31" not in prompt
@@ -2926,7 +2927,7 @@ def test_detached_named_task_excludes_future_ordinary_turns_from_background_cont
     assert "LRU 缓存" not in prompt
     assert "红杉99" not in prompt
     assert "实现普通代码任务" not in prompt
-    assert guidance_row.metadata["task_id"] == "audit-1"
+    assert guidance_row.metadata["task_id"] == "goal-1"
 
 
 def test_removed_automatic_supervision_policy_is_retired_without_model_turn(
@@ -5527,7 +5528,7 @@ def test_scheduler_retires_legacy_audit_root_poll_without_model_turn(tmp_path) -
     assert retired is not None and retired.enabled is False
 
 
-def test_scheduler_retires_running_durable_audit_root_wait_without_model_turn(
+def test_scheduler_retires_legacy_audit_root_wait_without_model_turn(
     tmp_path,
 ) -> None:
     agent = SimpleAgent(
@@ -5595,7 +5596,7 @@ def test_scheduler_retires_running_durable_audit_root_wait_without_model_turn(
             "policy_id": policy.policy_id,
             "thread_id": thread.thread_id,
             "task_id": "audit-running",
-            "reason": "durable_audit_root_policy",
+            "reason": "legacy_audit_task_policy",
         }
     ]
     retired = store.progress.load(policy.policy_id)

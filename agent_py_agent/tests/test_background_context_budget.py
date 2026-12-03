@@ -15,7 +15,7 @@ from agent_py_agent.agent.conversation.context_budget import (
     bounded_background_context_payload,
 )
 
-_TITLE_KEYS = {title: key for title, key, _empty in _BACKGROUND_SECTIONS} | {"Audit Task Objective": "tasks"}
+_TITLE_KEYS = {title: key for title, key, _empty in _BACKGROUND_SECTIONS}
 
 
 # LLM: 与审阅时的纯函数实测同一构造：6 个任务、12 条观察，另有 40 条每条约 3.2 万字的最近消息。
@@ -39,7 +39,7 @@ def _request(with_messages: bool = True) -> BackgroundContextPayloadRequest:
 # 函数用途: 以原准备结果形状构造一次待渲染的后台上下文。
 def _prepared(*, include_recent_messages: bool) -> PreparedBackgroundContext:
     return PreparedBackgroundContext(payload=_request(), header=("[background-main-agent-context]",),
-                                     control_policy={"mode": "test"}, control_actions=(), task_id="task-0",
+                                     control_policy={"mode": "test"}, control_actions=(),
                                      include_recent_messages=include_recent_messages)
 
 
