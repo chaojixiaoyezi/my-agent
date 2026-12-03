@@ -30,6 +30,7 @@ agent_py_agent/agent/
 |   |-- config_field_metadata.py               # 配置字段校验、归类和生效元数据查询
 |   |-- connection_revision.py                 # 进程内模型连接版本摘要
 |   |-- new_owner_network_defaults.py          # 受管网络模板的默认值、读视图和同一分代文档解析
+|   |-- owner_configuration_guard.py           # 设置事务接收宿主授权的窄口与缺失拦截
 |   `-- owner_permission_config.py             # owner 工具权限策略读校验、默认文档和配置投影
 |-- tooling/host_commands/                    # 宿主命令的执行、审批与原回执
 `-- user_space/
