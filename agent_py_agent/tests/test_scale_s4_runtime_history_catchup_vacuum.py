@@ -452,7 +452,7 @@ def test_incremental_vacuum_finishes_page_budget_without_implicit_commit(databas
 def test_transaction_free_page_maintenance_still_checks_schema_generation(database, statement):
     _, repo, writer = database
     with repo._runtime_connection() as conn:
-        writer.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','2')")
+        writer.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','3')")
         writer.commit()
         with pytest.raises(StoreSchemaNewerError, match="STORE_SCHEMA_NEWER"):
             conn.execute(statement).fetchall()

@@ -21,6 +21,7 @@ import os
 import random
 import sqlite3
 import time
+from contextlib import closing
 from pathlib import Path
 
 import pytest
@@ -94,6 +95,11 @@ def _refs(repo):
                 dict(conn.execute("SELECT blob_ref, orphaned_at FROM tool_operation_result_blob_orphans").fetchall()))
 
 
+def _generation_metadata(conn):
+    return dict(conn.execute("SELECT key, value FROM metadata WHERE key IN "
+        "('schema_generation', 'tool_result_blob_generation_owner', 'tool_result_blob_prior_schema_generation')"))
+
+
 def _blob_path(home, ref):
     digest = ref.removeprefix("sha256:")
     return Path(home).joinpath(*blobs._parts(digest))
@@ -136,8 +142,21 @@ def test_small_results_stay_inline_and_large_ones_round_trip(tmp_path):
     assert path.stat().st_mtime > 1 and path.read_bytes() == blob.data
 
 
-def test_managed_settle_externalizes_large_results_and_replays_them(tmp_path):
+@pytest.mark.parametrize("generation", [None, "0", "1"])
+def test_managed_settle_externalizes_large_results_and_replays_them(tmp_path, generation):
     repo, store, attempt = _chain(tmp_path)
+    if generation is not None:
+        with closing(sqlite3.connect(repo.db_path)) as conn, conn:
+            conn.execute("INSERT INTO metadata VALUES ('schema_generation', ?)", (generation,))
+    repo = RuntimeRepository(repo.db_path)
+    store = ManagedOperationStore(repo)
+    # 旧代库先正常写入内联结果，只有首次实际提交外置结果才升代。
+    assert execute_tool_operation(_request(store, attempt, "op-small", _small)).ok
+    assert "externalized" not in json.loads(_outcome(repo, "op-small"))["result"]
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert _generation_metadata(conn) == ({} if generation is None else {"schema_generation": generation})
+    assert _refs(repo) == ({}, {})
+
     first = execute_tool_operation(_request(store, attempt, "op-big", _big))
     assert first.ok and first.output == BIG
     raw = _outcome(repo, "op-big")
@@ -145,14 +164,68 @@ def test_managed_settle_externalizes_large_results_and_replays_them(tmp_path):
     receipt = json.loads(raw)["result"]["externalized"]
     assert _refs(repo) == ({"op-big": receipt["ref"]}, {})
     assert _blob_path(repo.db_path.parent, receipt["ref"]).is_file()
-    record = store.get_tool_operation(owner_id="owner-a", run_id="run-a", operation_id="op-big")
+    reader = ManagedOperationStore(RuntimeRepository(repo.db_path, read_only=True))
+    record = reader.get_tool_operation(owner_id="owner-a", run_id="run-a", operation_id="op-big")
     assert record.result["output"] == BIG and "externalized" not in record.result
+    repo = RuntimeRepository(repo.db_path)
+    store = ManagedOperationStore(repo)
     replay = execute_tool_operation(_request(store, attempt, "op-big", _unexpected))
     assert replay.ok and replay.output == BIG and replay.handler_executed is False
-    # 不到阈值的结果仍内联，不登记引用。
-    assert execute_tool_operation(_request(store, attempt, "op-small", _small)).ok
-    assert "externalized" not in json.loads(_outcome(repo, "op-small"))["result"]
-    assert set(_refs(repo)[0]) == {"op-big"}
+    assert execute_tool_operation(_request(store, attempt, "op-big-next", _big)).ok
+    assert set(_refs(repo)[0]) == {"op-big", "op-big-next"}
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert _generation_metadata(conn) == {
+            "schema_generation": "2", "tool_result_blob_generation_owner": "tool_result_blob.v1",
+            "tool_result_blob_prior_schema_generation": generation if generation is not None else "absent",
+        }
+
+
+@pytest.mark.parametrize("entry", ["current_schema", "migrate_schema", "first_write"])
+def test_adopts_legacy_tool_result_blobs_from_the_original_reference(tmp_path, entry):
+    repo, store, attempt = _chain(tmp_path)
+    assert execute_tool_operation(_request(store, attempt, "op-existing-blob", _big)).ok
+    outcome = _outcome(repo, "op-existing-blob")
+    refs = _refs(repo)
+
+    # 模拟已经写入 blob、但尚未发布围栏的库，保留原结果及引用。
+    with closing(sqlite3.connect(repo.db_path)) as conn, conn:
+        conn.executemany("DELETE FROM metadata WHERE key=?", [(key,) for key in _generation_metadata(conn)])
+        if entry == "migrate_schema":
+            conn.execute("DELETE FROM metadata WHERE key='sqlite_schema_fingerprint'")
+        assert not _generation_metadata(conn)
+    if entry == "first_write":
+        repo.create_task(owner_id="owner-a", goal="同库首次写入")
+    else:
+        repo = RuntimeRepository(repo.db_path)
+
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert _generation_metadata(conn) == {
+            "schema_generation": "2", "tool_result_blob_generation_owner": "tool_result_blob.v1",
+            "tool_result_blob_prior_schema_generation": "absent",
+        }
+    assert _outcome(repo, "op-existing-blob") == outcome and _refs(repo) == refs
+    replay = execute_tool_operation(_request(ManagedOperationStore(repo), attempt, "op-existing-blob", _unexpected))
+    assert replay.ok and replay.output == BIG and replay.handler_executed is False
+
+
+def test_blob_generation_and_reference_roll_back_together(tmp_path):
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    _, blob = blobs.externalize_tool_result({"output": "atomic"}, min_chars=1)
+    assert blob is not None
+
+    with pytest.raises(RuntimeError, match="abort blob settlement"), blobs.locked_tool_result_blob_commit(tmp_path, blob):
+        with repo.transaction() as conn:
+            blobs.commit_tool_result_blob(conn, tmp_path, "op-aborted", blob, shard_locked=True)
+            assert _generation_metadata(conn)["schema_generation"] == "2"
+            assert conn.execute("SELECT blob_ref FROM tool_operation_result_blobs").fetchone()[0] == blob.ref
+            with closing(sqlite3.connect(repo.db_path)) as observer:
+                assert not _generation_metadata(observer)
+                assert not observer.execute("SELECT 1 FROM tool_operation_result_blobs").fetchone()
+            raise RuntimeError("abort blob settlement")
+
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        assert not _generation_metadata(conn)
+    assert _refs(repo) == ({}, {})
 
 
 @pytest.mark.parametrize("damage", ["missing", "corrupt"])

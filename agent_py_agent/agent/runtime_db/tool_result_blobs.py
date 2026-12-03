@@ -22,6 +22,7 @@ from typing import Any
 from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import read_bytes_beneath, write_bytes_atomic_beneath
 from ..settings.defaults import default_config_int
+from .schema import ensure_tool_result_blob_schema_generation
 
 TOOL_RESULT_BLOB_SCHEMA = "tool_result_blob.v1"
 # 回执里保留的 output 开头字符数：只给 blob 读不到时的占位和排障用，不参与还原。
@@ -155,6 +156,7 @@ def commit_tool_result_blob(
     *,
     shard_locked: bool = False,
 ) -> None:
+    ensure_tool_result_blob_schema_generation(conn)
     conn.execute(
         "INSERT INTO tool_operation_result_blobs(operation_id, blob_ref, bytes) VALUES (?, ?, ?) "
         "ON CONFLICT(operation_id) DO UPDATE SET blob_ref=excluded.blob_ref, bytes=excluded.bytes",

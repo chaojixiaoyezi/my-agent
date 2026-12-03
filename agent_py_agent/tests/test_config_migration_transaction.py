@@ -55,11 +55,13 @@ def test_storage_transaction_runtime_db_newer_generation_refuses_writer(tmp_path
     path = tmp_path / 'runtime.db'
     RuntimeRepository(path)
     with sqlite3.connect(path) as connection:
-        connection.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','2')")
-    with pytest.raises(StoreSchemaNewerError):
+        connection.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','3')")
+    with pytest.raises(StoreSchemaNewerError, match='STORE_SCHEMA_NEWER'):
         RuntimeRepository(path)
+    with pytest.raises(StoreSchemaNewerError, match='STORE_SCHEMA_NEWER'):
+        RuntimeRepository(path, read_only=True).get_task('missing')
     with sqlite3.connect(path) as connection:
-        assert connection.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()[0] == '2'
+        assert connection.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()[0] == '3'
 
 
 # LLM: 不仅update，原两种直接写入口也不能覆盖高代际；保留原锁和调用边界。
@@ -113,7 +115,7 @@ def test_runtime_generation_rechecked_after_borrow_before_first_write(tmp_path, 
     # 函数用途: 安排与旧写事务的确定性交错。
     def upgrade():
         with sqlite3.connect(path) as other:
-            other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation','2')")
+            other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation','3')")
 
     if entrance == 'create_task':
         # LLM: 包装真实借用，仅控制时序，不改变连接或读写返回。
@@ -177,7 +179,7 @@ def test_runtime_empty_statement_prefix_cannot_bypass_generation(tmp_path, api):
     repo = RuntimeRepository(path)
     with repo._runtime_connection() as conn:
         with sqlite3.connect(path) as other:
-            other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation','2')")
+            other.execute("INSERT OR REPLACE INTO metadata VALUES('schema_generation','3')")
         sql = "; /* leading empty statement */ UPDATE metadata SET value='1' WHERE key='schema_generation'"
         with pytest.raises(StoreSchemaNewerError):
             if api == 'cursor':
@@ -188,7 +190,7 @@ def test_runtime_empty_statement_prefix_cannot_bypass_generation(tmp_path, api):
                 conn.execute(sql)
         assert not conn.in_transaction
     with sqlite3.connect(path) as other:
-        assert other.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()[0] == '2'
+        assert other.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()[0] == '3'
 
 
 # LLM: 无法读取的前像不等于坏JSON；注入只影响目标open，真实锁与原子替换仍运行。

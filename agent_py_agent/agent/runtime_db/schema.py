@@ -645,19 +645,86 @@ def _table_has_column(conn: sqlite3.Connection, table: str, column: str) -> bool
         return False
 
 
+# 协议代际常数：1=全内联旧格式；2=外置 tool_result_blob.v1；当前库最高支持代际=2。
+RUNTIME_DB_SCHEMA_GENERATION_INLINE = 1
+RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS = 2
+RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION = RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS
+
+TOOL_RESULT_BLOB_GENERATION_OWNER_KEY = "tool_result_blob_generation_owner"
+TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY = "tool_result_blob_prior_schema_generation"
+TOOL_RESULT_BLOB_GENERATION_OWNER = "tool_result_blob.v1"
+
+
+def _read_runtime_schema_generation(
+    conn: sqlite3.Connection,
+    *,
+    metadata_present: bool | None = None,
+) -> tuple[bool, int, str | None]:
+    if metadata_present is None:
+        metadata_present = (
+            conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
+        )
+    if not metadata_present:
+        return False, 0, None
+    row = conn.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()
+    if row is None:
+        return True, 0, None
+    value = row[0]
+    if not isinstance(value, str) or not value.isdecimal():
+        raise ValueError('STORE_SCHEMA_INVALID')
+    generation = require_schema_generation(
+        {'schema_generation': int(value)},
+        supported=RUNTIME_DB_SUPPORTED_SCHEMA_GENERATION,
+    )
+    return True, generation, value
+
+
+def ensure_tool_result_blob_schema_generation(conn: sqlite3.Connection) -> bool:
+    """在当前写事务内原子发布 tool_result_blob.v1 代际围栏，返回本次是否首次升代。"""
+    metadata_present, generation, raw_value = _read_runtime_schema_generation(conn)
+    if not metadata_present:
+        raise ValueError('STORE_SCHEMA_INVALID')
+    if generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
+        return False
+    prior = "absent" if raw_value is None else str(generation)
+    conn.execute(
+        "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)",
+        (TOOL_RESULT_BLOB_PRIOR_GENERATION_KEY, prior),
+    )
+    conn.execute(
+        "INSERT OR IGNORE INTO metadata(key, value) VALUES (?, ?)",
+        (TOOL_RESULT_BLOB_GENERATION_OWNER_KEY, TOOL_RESULT_BLOB_GENERATION_OWNER),
+    )
+    conn.execute(
+        "INSERT INTO metadata(key, value) VALUES ('schema_generation', ?) "
+        "ON CONFLICT(key) DO UPDATE SET value=excluded.value",
+        (str(RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS),),
+    )
+    return True
+
+
+def _has_live_tool_result_blobs(conn: sqlite3.Connection) -> bool:
+    present = conn.execute(
+        "SELECT 1 FROM sqlite_master WHERE type='table' AND name='tool_operation_result_blobs'"
+    ).fetchone()
+    if present is None:
+        return False
+    return conn.execute("SELECT 1 FROM tool_operation_result_blobs LIMIT 1").fetchone() is not None
+
+
+def _adopt_tool_result_blob_generation_in_tx(conn: sqlite3.Connection) -> bool:
+    metadata_present, generation, _ = _read_runtime_schema_generation(conn)
+    if not metadata_present or generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS:
+        return False
+    if not _has_live_tool_result_blobs(conn):
+        return False
+    return ensure_tool_result_blob_schema_generation(conn)
+
+
 # LLM: metadata是原runtime.db唯一header；只查询，不建表，不将忙或坏库当代际0。先发R1到所有写者后才允许提升代际。
 # 函数用途: 每次借用可写连接前拒绝较新存储，旧库缺header按0处理。
 def require_runtime_schema_generation(conn: sqlite3.Connection, *, metadata_present: bool | None = None) -> None:
-    if metadata_present is None:
-        metadata_present = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='metadata'").fetchone() is not None
-    if not metadata_present:
-        return
-    row = conn.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()
-    if row is not None:
-        value = row[0]
-        if not isinstance(value, str) or not value.isdecimal():
-            raise ValueError('STORE_SCHEMA_INVALID')
-        require_schema_generation({'schema_generation': int(value)})
+    _read_runtime_schema_generation(conn, metadata_present=metadata_present)
 
 
 # LLM: 只包一次领域借用，不改变物理连接类型/缓存所有权；写锁与header核验同事务，拒绝隐式提交脚本绕过栅栏。
@@ -698,6 +765,7 @@ class RuntimeWriteFence:
                     health_metrics.SQLITE_DB_WRITE_WAIT.observe(health_metrics.monotonic() - asked, self._write_key)
             try:
                 require_runtime_schema_generation(self._connection)
+                _adopt_tool_result_blob_generation_in_tx(self._connection)
             except BaseException:
                 self._connection.rollback()
                 raise
@@ -915,23 +983,51 @@ class RuntimeSchemaMixin:
     def _install_runtime_schema(self, conn) -> bool:
         fingerprint = schema_fingerprint((_BASE_RUNTIME_SQL, _RUNTIME_MIGRATIONS, _RUNTIME_MIGRATION_SQL))
         if schema_is_current(conn, fingerprint):
-            return False
+            metadata_present, generation, _ = _read_runtime_schema_generation(conn)
+            if (not metadata_present or generation >= RUNTIME_DB_SCHEMA_GENERATION_TOOL_RESULT_BLOBS
+                    or not _has_live_tool_result_blobs(conn)):
+                return False
+            before_changes = conn.total_changes
+            owns_tx = not getattr(conn, "in_transaction", False)
+            if owns_tx:
+                conn.execute("BEGIN IMMEDIATE")
+            try:
+                adopted = _adopt_tool_result_blob_generation_in_tx(conn)
+                if owns_tx:
+                    conn.commit()
+                return adopted or conn.total_changes > before_changes
+            except BaseException:
+                if owns_tx and getattr(conn, "in_transaction", False):
+                    conn.rollback()
+                raise
         # LLM: 只在尚未建任何表的新库启用增量回收；存量库绝不在连接时转换（与 local.db 同口径）。
         if conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None:
             conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
+        before_changes = conn.total_changes
         conn.execute("BEGIN IMMEDIATE")
-        if schema_is_current(conn, fingerprint):
-            conn.rollback()
-            return False
-        new_database = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
-        self._execute_runtime_schema(conn, _BASE_RUNTIME_SQL)
-        self._apply_runtime_migrations(conn)
-        # 存量库只在明确维护窗口扫旧历史，新建空库可在原事务内直接建索引。
-        if new_database:
-            conn.execute(TOOL_OPERATION_EQUIVALENT_INDEX_SQL)
-        stamp_schema(conn, fingerprint)
-        conn.commit()
-        return True
+        try:
+            if schema_is_current(conn, fingerprint):
+                adopted = _adopt_tool_result_blob_generation_in_tx(conn)
+                if adopted or conn.total_changes > before_changes:
+                    conn.commit()
+                    return True
+                conn.rollback()
+                return False
+            new_database = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
+            self._execute_runtime_schema(conn, _BASE_RUNTIME_SQL)
+            self._apply_runtime_migrations(conn)
+            # 存量库只在明确维护窗口扫旧历史，新建空库可在原事务内直接建索引。
+            if new_database:
+                conn.execute(TOOL_OPERATION_EQUIVALENT_INDEX_SQL)
+            stamp_schema(conn, fingerprint)
+            if not new_database:
+                _adopt_tool_result_blob_generation_in_tx(conn)
+            conn.commit()
+            return True
+        except BaseException:
+            if getattr(conn, "in_transaction", False):
+                conn.rollback()
+            raise
 
     # LLM: 迁移只补当前代码仍消费的列；旧功能残表保留为惰性历史，不能在
     # 启动时做破坏性清库；迁移后索引也由声明 SQL 执行并进入完成摘要。
