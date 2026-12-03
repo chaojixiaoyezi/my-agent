@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1956,
+  "count": 1955,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4354,22 +4354,6 @@
       "unit": "个",
       "category": "上限预算",
       "description": "单个通道回执最多携带的错误条数。"
-    },
-    {
-      "name": "STORAGE_LANE_SLICE_BYTES",
-      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "其它",
-      "description": "每个存储通道单拍最多读取的字节数。"
-    },
-    {
-      "name": "STORAGE_LANE_SLICE_ENTRIES",
-      "file": "agent_py_agent/agent/contracts/storage_lane_budget.py",
-      "value": 128,
-      "unit": "条",
-      "category": "其它",
-      "description": "每个存储通道单拍最多检查的候选条数。"
     },
     {
       "name": "_ACTIVE_WORK_RECENT_SECONDS",
@@ -10100,22 +10084,6 @@
       "description": "过期会话回收前按后台整理游标往后探查可学习消息时，每页读取的会话行数。"
     },
     {
-      "name": "RETENTION_SCAN_SLICE_BYTES",
-      "file": "agent_py_agent/agent/memory_store/retention_scan_budget.py",
-      "value": 8388608,
-      "unit": "字节",
-      "category": "其它",
-      "description": "留存扫描单片最多读取的字节数。"
-    },
-    {
-      "name": "RETENTION_SCAN_SLICE_ENTRIES",
-      "file": "agent_py_agent/agent/memory_store/retention_scan_budget.py",
-      "value": 128,
-      "unit": "条",
-      "category": "其它",
-      "description": "留存扫描单片最多解析的候选条数。"
-    },
-    {
       "name": "RETIRED_THREAD_JOURNAL_PAGE_ROWS",
       "file": "agent_py_agent/agent/memory_store/retired_thread_journal.py",
       "value": 256,
@@ -11716,6 +11684,14 @@
       "description": "控制回执默认留存七天，实际部署值由同名配置项决定。"
     },
     {
+      "name": "DEFAULT_TOOL_READ_MAX_CHARS",
+      "file": "agent_py_agent/agent/settings/config_field_metadata.py",
+      "value": 16000,
+      "unit": "字符",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_CONFIG_PARSE_DIAGNOSTIC_LIMIT",
       "file": "agent_py_agent/agent/settings/config_io.py",
       "value": 32,
@@ -11756,12 +11732,28 @@
       "description": "模型单次回答的输出上限（含推理），所有模型统一 64K（用户 2026-09-27 要求）；随包 YAML 的 max_tokens 必须同值。"
     },
     {
+      "name": "DEFAULT_RETENTION_SCAN_SLICE_BYTES",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "DEFAULT_RETENTION_SCAN_SLICE_ENTRIES",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 128,
+      "unit": "条",
+      "category": "其它",
+      "description": "后台维护和留存通道共用的条数、字节数和毫秒预算。"
+    },
+    {
       "name": "DEFAULT_RETENTION_SCAN_SLICE_MS",
       "file": "agent_py_agent/agent/settings/defaults.py",
       "value": 75,
       "unit": "毫秒",
       "category": "其它",
-      "description": "后台维护和留存通道共用的默认协作片长，单位毫秒。"
+      "description": ""
     },
     {
       "name": "MODEL_OUTPUT_WINDOW_DIVISOR",

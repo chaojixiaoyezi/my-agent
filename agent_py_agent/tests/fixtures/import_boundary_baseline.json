@@ -1071,7 +1071,6 @@
       "agent_py_agent.agent.settings.auxiliary_model_selection",
       "agent_py_agent.agent.settings.config",
       "agent_py_agent.agent.settings.curator_profile",
-      "agent_py_agent.agent.settings.decision_probe",
       "agent_py_agent.agent.settings.decision_settings",
       "agent_py_agent.agent.settings.decision_settings_defaults",
       "agent_py_agent.agent.settings.decision_settings_projection",
@@ -2404,10 +2403,6 @@
     [
       "agent_py_agent.agent.settings.deployment_policy",
       "agent_py_agent.agent.settings.live_switches"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.settings.decision_probe"
     ],
     [
       "agent_py_agent.agent.settings.model_profiles",
@@ -4036,68 +4031,12 @@
       "agent_py_agent.agent.agent_core.tool_only_execution"
     ],
     [
-      "agent_py_agent.agent.settings.decision_probe",
-      "agent_py_agent.agent.conversation.auxiliary_model_call"
-    ],
-    [
-      "agent_py_agent.agent.settings.decision_probe",
-      "agent_py_agent.agent.conversation.decision_model_call"
-    ],
-    [
-      "agent_py_agent.agent.settings.decision_probe",
-      "agent_py_agent.agent.conversation.decision_policy"
-    ],
-    [
-      "agent_py_agent.agent.settings.decision_settings",
-      "agent_py_agent.agent.conversation.decision_policy"
-    ],
-    [
-      "agent_py_agent.agent.settings.decision_settings",
-      "agent_py_agent.agent.user_space.group_authorization_context"
-    ],
-    [
       "agent_py_agent.agent.settings.im_task_preferences",
       "agent_py_agent.agent.scheduler.schedule"
     ],
     [
-      "agent_py_agent.agent.settings.model_oauth",
-      "agent_py_agent.agent.user_space.group_authorization_context"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.conversation.decision_outcome_log"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.conversation.decision_reach_counts"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_profiles",
-      "agent_py_agent.agent.user_space.group_authorization_context"
-    ],
-    [
-      "agent_py_agent.agent.settings.model_scope",
-      "agent_py_agent.agent.user_space.approval_mode"
-    ],
-    [
       "agent_py_agent.agent.settings.parameter_changes",
       "agent_py_agent.agent.tooling.mcp_client"
-    ],
-    [
-      "agent_py_agent.agent.settings.parameter_registry",
-      "agent_py_agent.agent.user_space.new_owner_network_defaults"
-    ],
-    [
-      "agent_py_agent.agent.settings.shared_model_catalog",
-      "agent_py_agent.agent.user_space.owner_resolver"
-    ],
-    [
-      "agent_py_agent.agent.settings.thread_model_selection",
-      "agent_py_agent.agent.user_space.group_authorization_context"
-    ],
-    [
-      "agent_py_agent.agent.settings.user_config_capability",
-      "agent_py_agent.agent.user_space.new_owner_network_defaults"
     ],
     [
       "agent_py_agent.agent.tooling.action_policy",
