@@ -3670,7 +3670,7 @@ agent_py_agent/
 |   |   |-- main_activity.py            # 前台 typed chunk 到共用 main 数字/阶段的只读投影，不复制正文
 |   |   |-- foreground_transcript.py    # 前台公开过程复用会话 mapper，候选与 canonical final 精确交接
 |   |   |-- approval_session.py        # owner/thread/cwd/权限精确作用域的有界进程内工具审批缓存
-|   |   |-- owner_retention.py          # 有精确在途保护的空闲 owner 缓存回收
+|   |   |-- owner_retention.py          # 两池空闲 owner 分页摘除、单飞事实核验及堆回收
 |   |   |-- bounded_http_server.py     # 单 Gateway 固定 daemon worker、128 在途上限与过载 503 背压
 |   |   |-- loop_health.py             # 派发线程起止/每次 tick/逃逸异常/错误打印失败的进程内账本，心跳与 /status 共用一份快照
 |   |   |-- status_health.py           # S0-5 /status health 段：池账本/借出时长/停泊/SSE/GC/线程；FD 与 WAL 清点走 10 s 后台 ReadView
@@ -3804,7 +3804,7 @@ agent_py_agent/
 |   |   |-- background_goal.py          # 后台 Goal 异常结算与续跑裁决，只持有精确领域和回调能力
 |   |   |-- goal_progress_fuse.py       # Goal 续跑只按工具账、Goal/任务结构快照累计连续空片并复用 host notice 提示
 |   |   |-- background_routing.py       # 线程及 owner 投递地址的只读选择，不消费来源或执行发送
-|   |   |-- background_shutdown.py      # 原后台片的准确claim中断与物理退出/只读收口观察
+|   |   |-- background_shutdown.py      # 原后台片退出观察、重启预检及持久续跑交接
 |   |   |-- background_claim.py         # 后台执行领取、最终准入、共享心跳与精确 claim 结算
 |   |   |-- background_recovery.py      # 按次查询权威恢复阻断，只去重日志、不缓存执行资格
 |   |   |-- background_scheduling_view.py # 后台等待/阻塞的只读调度投影（原因码、唤醒引用、尝试计数、模型就绪），不领取不推进

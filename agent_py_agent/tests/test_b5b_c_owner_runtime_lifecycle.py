@@ -147,11 +147,13 @@ def test_pressure_evictions_trim_the_heap_on_their_own_interval(pressure, monkey
 # 函数用途: 锁定限频按上次归还时刻判，常规归还不会挡住压力下的归还。
 def test_a_normal_trim_does_not_hold_off_a_pressure_trim(monkeypatch):
     trims = _trim_probe(monkeypatch)
-    clock = iter([100.0, 116.0, 120.0])
-    monkeypatch.setattr(owner_retention.time, "monotonic", lambda: next(clock))
+    clock = [100.0]
+    monkeypatch.setattr(owner_retention.time, "monotonic", lambda: clock[0])
     supervisor = types.SimpleNamespace()
     owner_retention._trim_heap_after_release(supervisor, 600.0)
+    clock[0] = 116.0
     owner_retention._trim_heap_after_release(supervisor, owner_retention.OWNER_MEMORY_PRESSURE_TRIM_SECONDS)
+    clock[0] = 120.0
     owner_retention._trim_heap_after_release(supervisor, 600.0)
     assert trims == [0, 0]
 

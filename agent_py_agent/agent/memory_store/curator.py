@@ -30,6 +30,11 @@ from ..backends.provider_headers import provider_session_scope
 from ..common.json_io import read_json_object_report
 from ..common.log_redaction import redact_sensitive_text
 from ..contracts.diagnostics import redact_diagnostic_text
+from ..conversation.background_shutdown import (
+    BackgroundCommitRefused,
+    commit_transition_gate,
+    wait_for_curator_restart_decision,
+)
 from ..conversation.learning_source import projection_is_learnable
 from .candidate_models import (
     CandidateObservation,
@@ -1573,17 +1578,18 @@ class _CuratorExecutionMixin:
             finalize_date = _finalize_date(context.reason, self.timezone_name, started_at=context.started_at)
         state_commit = _success_commit(context, prepared, finished_at=finished_at, finalize_date=finalize_date,
                                        pending_dates=pending_dates)
+        request = CuratorBatchCommit(
+            run_record=run_record,
+            state_commit=state_commit,
+            daily_events=prepared.daily_events,
+            candidate_observations=prepared.candidates,
+            rejected_target_bindings=prepared.rejected_target_bindings,
+        )
         try:
-            committed = self.committer.commit(
-                CuratorBatchCommit(
-                    run_record=run_record,
-                    state_commit=state_commit,
-                    daily_events=prepared.daily_events,
-                    candidate_observations=prepared.candidates,
-                    rejected_target_bindings=prepared.rejected_target_bindings,
-                )
+            committed = commit_transition_gate(
+                lambda: self.committer.commit(request), owner="memory_curator", watermark=context.lease_id,
             )
-        except BoundedCallExitUnconfirmedError:
+        except (BoundedCallExitUnconfirmedError, BackgroundCommitRefused):
             raise
         except CuratorCommitRecoveryError:
             raise
@@ -2202,19 +2208,20 @@ class _CuratorRunMixin:
             retire_curator_lease,
         )
 
-        live_cfg = _context_config(self, context)
-        try:
-            with curator_lease_heartbeat(self.state_store, context.lease_id, _lease_seconds(live_cfg)):
-                options = {"precollected_batch": precollected_batch} if precollected_batch is not None else {}
-                result = self._execute(context, **options)
+        def release(result):
             release_curator_lease(self.state_store, context.lease_id)
             return result, int(context.route.get("remaining", 0) or 0)
-        except BoundedCallExitUnconfirmedError:
-            raise
-        except CuratorCommitRecoveryError as exc:
+
+        def settle(operation, *, deferred_result=None):
+            while True:
+                try:
+                    return commit_transition_gate(operation, owner="memory_curator", watermark=context.lease_id)
+                except BackgroundCommitRefused:
+                    if not wait_for_curator_restart_decision():
+                        return deferred_result or (self._result(status="not_due", reason=context.reason), 0)
+
+        def recovery_failure(exc):
             # 回滚未知时保留事务标识；常规失败写入会清租约且改写前镜像。
-            if lease_exception_metadata(exc).get("lease_heartbeat_stop_error_class"):
-                raise
             retire_curator_lease(self.state_store, context.lease_id)
             _LOGGER.warning(
                 "CURATOR_COMMIT_RECOVERY_FAILED error_type=%s effect_outcome=unknown "
@@ -2229,10 +2236,26 @@ class _CuratorRunMixin:
                 failure_code="CURATOR_COMMIT_RECOVERY_FAILED",
                 warnings=(_recovery_failure_warning(exc),),
             ), 0
+
+        live_cfg = _context_config(self, context)
+        try:
+            with curator_lease_heartbeat(self.state_store, context.lease_id, _lease_seconds(live_cfg)):
+                options = {"precollected_batch": precollected_batch} if precollected_batch is not None else {}
+                result = self._execute(context, **options)
+        except BoundedCallExitUnconfirmedError:
+            raise
+        except BackgroundCommitRefused:
+            return settle(lambda: release(self._result(status="not_due", reason=context.reason)))
+        except CuratorCommitRecoveryError as exc:
+            if lease_exception_metadata(exc).get("lease_heartbeat_stop_error_class"):
+                raise
+            return settle(lambda error=exc: recovery_failure(error))
         except Exception as exc:
             if lease_exception_metadata(exc).get("lease_heartbeat_stop_error_class"):
                 raise
-            return self._commit_failure(context, exc), 0
+            return settle(lambda error=exc: (self._commit_failure(context, error), 0))
+        committed = (result, int(context.route.get("remaining", 0) or 0)) if "committed_cursor" in context.route else None
+        return settle(lambda: release(result), deferred_result=committed)
 
     # LLM: 原端口/运输及物理退出未结只按 canonical 类型原样抛出，不能被 schema 分类赋予默认模型补跑资格；其余分组规则不变。
     #   用本组模型提取并校验；会话自己的模型在提取/校验阶段确定性失败（CURATOR_DEFAULT_FALLBACK_CODES）且不是默认组时，

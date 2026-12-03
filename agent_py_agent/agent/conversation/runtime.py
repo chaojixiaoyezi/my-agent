@@ -5596,6 +5596,7 @@ def _background_claim_dependencies(
         ),
         recovery_block=scheduler._recovery_guard.block_for_task,
         recovery_claim_scope=getattr(repository, "recovery_claim_scope", None),
+        restart_pending_wake=scheduler.store.wakes.pending_one,
         source_admission=partial(
             _background_wake_source_admission,
             scheduler.store.wakes.pending_one,

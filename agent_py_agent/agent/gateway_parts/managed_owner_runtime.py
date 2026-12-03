@@ -161,6 +161,7 @@ class ManagedOwnerPool:
         register_resident_owner_capacity(self._max)
         self._lock = threading.Lock()
         self._entries: OrderedDict[tuple, _Entry] = OrderedDict()
+        self._idle_scan: OrderedDict[tuple, None] = OrderedDict()
         self._by_agent: dict[int, _Entry] = {}
         self._building: dict[tuple, Future] = {}
 
@@ -276,18 +277,52 @@ class ManagedOwnerPool:
     def release_idle(self, seconds: float, *, busy=None) -> list:
         cutoff = time.monotonic() - seconds
         with self._lock:
-            candidates = [(key, entry) for key, entry in self._entries.items()
+            candidates = [(key, entry, entry.used_at) for key, entry in self._entries.items()
                           if not entry.pins and entry.used_at <= cutoff]
         released = []
-        for key, entry in candidates:
+        for key, entry, used_at in candidates:
             if callable(busy) and busy(entry.agent):
                 continue
-            with self._lock:
-                if self._entries.get(key) is entry and not entry.pins:
-                    self._retire_locked(key)
-                    released.append(entry)
-        self._close(released)
+            detached = self.detach_idle(key, entry, used_at)
+            if detached is not None:
+                released.append(detached)
+        self.close_idle(released)
         return [entry.agent for entry in released]
+
+    def idle_scan_count(self) -> int:
+        if not self._lock.acquire(blocking=False):
+            return 0
+        try:
+            return len(self._idle_scan)
+        finally:
+            self._lock.release()
+
+    def scan_idle(self, cutoff: float):
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._idle_scan:
+                return None
+            key = next(iter(self._idle_scan))
+            self._idle_scan.move_to_end(key)
+            entry = self._entries[key]
+            candidate = None if entry.pins or entry.used_at > cutoff else (key, entry, entry.used_at)
+            return key, candidate
+        finally:
+            self._lock.release()
+
+    def detach_idle(self, key, entry, used_at, *, blocking=True):
+        if not self._lock.acquire(blocking=blocking):
+            return None
+        try:
+            if self._entries.get(key) is not entry or entry.pins or entry.used_at != used_at:
+                return None
+            return self._retire_locked(key)
+        finally:
+            self._lock.release()
+
+    def close_idle(self, detached):
+        self._close(detached)
 
     # LLM: 交接只经调用方原提交门写入；本方法不构造Agent。
     # 函数用途: 为一个受管owner执行有界旧派单交接。
@@ -377,6 +412,7 @@ class ManagedOwnerPool:
                 surplus = _Entry(actual, agent, slot)
             else:
                 entry = self._entries[actual] = _Entry(actual, agent, slot)
+                self._idle_scan[actual] = None
                 self._by_agent[id(agent)] = entry
             entry.pins += 1
             result = entry.agent
@@ -444,6 +480,7 @@ class ManagedOwnerPool:
     # 函数用途: 将一个缓存条目标记为退役。
     def _retire_locked(self, key):
         entry = self._entries.pop(key)
+        self._idle_scan.pop(key, None)
         entry.retired = True
         if not entry.pins:
             self._by_agent.pop(id(entry.agent), None)

@@ -1834,7 +1834,7 @@ class _RequestDispatcher:
                 _annotate_segment_failure(exc, phase=phase, attempt=backoff.consecutive_failures + 1)
                 raise
 
-        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True, defer_sqlite_busy=True)
+        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True)
         if delay:
             return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
         from ..agent.gateway_parts.request_context import gateway_history_repair_due_seconds
@@ -1859,7 +1859,7 @@ class _RequestDispatcher:
     #   返回该段应额外推迟的秒数——只推迟这一段的下次到期，不碰派发轮询，也不置 tick_failed。
     # 函数用途: 跑一个后台修复段，记录段耗时与慢日志，返回它下次到期要额外等的秒数。
     def _run_segment(self, site: _LoopSite, backoff: LoopErrorBackoff, operation: Callable[[], object], *,
-                     lane: bool = False, defer_sqlite_busy: bool = False) -> float:
+                     lane: bool = False) -> float:
         started = time.monotonic()
         note_segment = loop_health.note_lane_segment if lane else loop_health.note_segment
         note_segment(site.context, None)
@@ -1870,7 +1870,7 @@ class _RequestDispatcher:
         except BackgroundCommitRefused:
             raise
         except Exception as exc:
-            if (defer_sqlite_busy and isinstance(exc, sqlite3.Error)
+            if (site is _HISTORY_REPAIR_SITE and isinstance(exc, sqlite3.Error)
                     and ((getattr(exc, "sqlite_errorcode", 0) or 0) & 255) == sqlite3.SQLITE_BUSY):
                 loop_health.note_loop_deferral(site.loop)
                 backoff.record_failure("history_repair_sqlite_busy")
@@ -3471,6 +3471,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         if self._shutdown_control.stopping:
             return
         executor = self._get_executor()
+        agents_by_lane = getattr(self, "_retire_agents_by_lane", None)
+        if agents_by_lane is None:
+            self._retire_agents_by_lane = agents_by_lane = {}
+            self._retire_lane_counts = {}
+        lane_counts = self._retire_lane_counts
         while not self._shutdown_control.stopping and available > 0 and any(rows for _key, _scheduler, rows in candidates):
             for owner_key, scheduler, rows in candidates:
                 if available <= 0:
@@ -3485,6 +3490,11 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
                     str(owner_key),
                     thread_id,
                 )
+                agent = getattr(getattr(scheduler, "runtime", None), "agent", None)
+                if agent is not None:
+                    agent_id = id(agent)
+                    agents_by_lane[lane_key] = agent_id
+                    lane_counts[agent_id] = lane_counts.get(agent_id, 0) + 1
                 available -= 1
 
     # LLM: 在途身份由所有者与线程联合确定；只检查所有者会把独立TUI会话当成同一执行，重新引入饥饿问题。
@@ -3495,6 +3505,10 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             for key in self._inflight
             if isinstance(key, tuple) and len(key) == 2 and key[0] == owner_key
         }
+
+    def _owner_retirement_busy(self, agent_id: int) -> bool:
+        # 只有主拍线程提交、收割和回收。工作线程完成 future，由下一主拍更新此有界投影。
+        return agent_id in getattr(self, "_retire_lane_counts", ())
 
     # LLM: 指标只统计真实会话模型车道，持久线程认领仍是跨进程防重复执行的最终边界。
     # LLM: 同一job携带本片停止观察，原claim后绑定；停止后不接新片，finally核原账而非另写终态。
@@ -3508,7 +3522,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         background_tick_inflight(1)
         try:
             repo = getattr(getattr(scheduler.runtime.agent, "subagents", None), "runtime_db", None)
-            with self._shutdown_control.observe(repo):
+            with self._shutdown_control.observe(repo, lane=(label, thread_id)):
                 return self._safe_thread_tick(scheduler, label, thread_id)
         except InterruptedError:
             return []
@@ -3532,6 +3546,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
     # 函数用途: 停止主会话与记忆策展线程池并关闭规划SQLite连接；不删除持久任务或记忆游标。
     def shutdown(self) -> None:
         from ..agent.conversation.wake_attempt_tracking import mark_inflight_attempts_stopping
+        from ..agent.gateway_parts.owner_retention import shutdown_owner_retirement
         from ..agent.io.sqlite_scope import _cleanup_preserving_error
 
         mark_inflight_attempts_stopping(now=time.time())
@@ -3551,6 +3566,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         self._owner_warmup_executor = None
         body_error = None
         try:
+            shutdown_owner_retirement(self)
             for executor in executors:
                 if executor is not None:
                     executor.shutdown(wait=False, cancel_futures=True)
@@ -3776,7 +3792,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     #   安全重启排空期间只回收已完成车道，不发现/提交新的会话或策展工作片，持久唤醒留给接班进程。
     # 函数用途: 推进后台调度、按需释放空闲用户缓存，并记录完成报告。
     def tick(self) -> bool:
-        from ..agent.gateway_parts.owner_retention import release_idle_owner_agents
+        from ..agent.gateway_parts.owner_retention import tick_owner_retirement
 
         self._maybe_write_heartbeat()
         draining = restart_draining()
@@ -3797,10 +3813,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             phases["collect"] = round(max(0.0, (now - cursor) * 1000))
             cursor = now
             if not draining:
-                if cursor >= self._next_owner_retire_at:
-                    release_idle_owner_agents(self)
-                    self._commit_tick_step(self._release_idle_managed_owner_agents, watermark="owner_retire")
-                    self._next_owner_retire_at = cursor + 5.0
+                self._commit_tick_step(
+                    lambda: tick_owner_retirement(self, slow_seconds=_DISPATCH_SEGMENT_SLOW_LOG_SECONDS),
+                    watermark="owner_retire",
+                )
                 now = time.monotonic()
                 phases["retire"] = round(max(0.0, (now - cursor) * 1000))
                 cursor = now
@@ -3843,11 +3859,19 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     # 函数用途: 收割已完成的维护future，保留异常和后续调度边界。
     def _collect_finished_ticks(self) -> list[object]:
         out: list[object] = []
+        agents_by_lane = getattr(self, "_retire_agents_by_lane", None)
         for key in list(self._inflight):
             future = self._inflight[key]
             if not getattr(future, "done", lambda: True)():
                 continue
             self._inflight.pop(key, None)
+            agent_id = agents_by_lane.pop(key, None) if agents_by_lane is not None else None
+            if agent_id is not None:
+                lane_counts = self._retire_lane_counts
+                if lane_counts[agent_id] == 1:
+                    del lane_counts[agent_id]
+                else:
+                    lane_counts[agent_id] -= 1
             out.extend(self._tick_result(future, key))
         return out
 
@@ -4119,12 +4143,27 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
     #   自动总结 Skill 在其后独立运行，两者失败互不影响。
     # 函数用途: 在策展车道里依次执行到期的记忆整理和待处理的自动总结 Skill。
     def _safe_run_curator(self, agent: object, label: str) -> object:
-        _recover_owner_feedback_reviews(agent, label)
-        if _curator_run_allowed(self, agent):
-            result = self._run_memory_curator(agent, label)
-        else:
-            result = _run_memory_curator_maintenance(agent, label)
-        _run_skill_learning(agent, label)
+        control = getattr(self, "_shutdown_control", None)
+        if control is not None and not control.admit_maintenance_stage():
+            return None
+        try:
+            with control.observe(None) if control is not None else nullcontext():
+                _recover_owner_feedback_reviews(agent, label)
+            if _curator_run_allowed(self, agent):
+                state = getattr(getattr(agent, "memory_curator", None), "state_store", None)
+                with control.observe_curator(id(agent), state) if control is not None else nullcontext():
+                    result = self._run_memory_curator(agent, label)
+            else:
+                with control.observe(None) if control is not None else nullcontext():
+                    result = _run_memory_curator_maintenance(agent, label)
+        except InterruptedError:
+            return None
+        try:
+            with control.observe(None) if control is not None else nullcontext():
+                _run_skill_learning(agent, label)
+        except InterruptedError:
+            # 正常内存维护可能已落账。本代禁止再领取新 Skill。
+            pass
         return result
 
     # LLM: 只有真正执行了一次 curator 事务才扣当日配额；异常只写诊断。
@@ -4206,34 +4245,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
             error_context="gateway_background_main.managed_owner_pool",
             component="background-main",
         )
-
-    # LLM: 与原普通空闲回收同条件：在途会话车道或持久硬事实仍在时保留；释放后同步清调度器与登记本旧版本。
-    # 函数用途: 释放空闲受管Agent及其共享容量名额。
-    def _release_idle_managed_owner_agents(self) -> int:
-        from ..agent.owner_wake_discovery import _owner_has_hard_facts
-
-        managed = getattr(self, "_managed_owner_pool", None)
-        seconds = float(getattr(getattr(self._base_agent, "config", None), "owner_agent_idle_seconds", 60.0))
-        if managed is None or seconds <= 0:
-            return 0
-        observed_at = time.monotonic()
-
-        # LLM: 无法确认持久事实时视为忙，不得误当空闲。
-        # 函数用途: 判断受管Agent是否仍有在途车道或持久后台工作。
-        def busy(agent: object) -> bool:
-            if self._active_threads_for_owner(id(agent)):
-                return True
-            home = getattr(getattr(agent, "home_paths", None), "owner_home_dir", None)
-            try:
-                return not home or _owner_has_hard_facts(Path(home))
-            except Exception:  # noqa: BLE001
-                return True
-
-        released = managed.release_idle(seconds, busy=busy)
-        for agent in released:
-            self._owner_schedulers.pop(id(agent), None)
-            self._registry.discard_idle(("local", "user", agent._managed_owner_generation.user_id), observed_at)
-        return len(released)
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
     # 函数用途: 惰性取得请求链共用的owner池，失败记录原诊断而不另造池。

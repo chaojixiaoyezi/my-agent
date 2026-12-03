@@ -126,8 +126,12 @@ def restart_startup_snapshot():
 
 
 def restart_budget_options(config):
+    from ..settings.config import GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS
+
     return {
         "mode": str(getattr(config, "gateway_restart_mode", "graceful")),
+        "handover_timeout_seconds": float(getattr(config, "gateway_restart_handover_timeout_seconds",
+                                                 GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS)),
         "fast_timeout_seconds": float(getattr(config, "gateway_restart_fast_timeout_seconds", 2.0)),
         "turn_wait_seconds": float(getattr(config, "gateway_restart_turn_wait_seconds", 300) or 0),
         "drain_timeout_seconds": float(getattr(config, "gateway_restart_drain_timeout_seconds", 600) or 0),
@@ -135,13 +139,14 @@ def restart_budget_options(config):
 
 
 def restart_receipt(*, operation="restart", mode="graceful", fast_timeout_seconds=2.0, turn_wait_seconds=0.0,
-                    drain_timeout_seconds=0.0, http_capacity=None):
+                    drain_timeout_seconds=0.0, http_capacity=None, handover_timeout_seconds=None):
     fast = mode == "fast" and operation == "restart"
     return {
         "mode": "fast" if fast else "drain",
         "phases": [{"name": name, "ms": 0, "status": "pending"} for name in _STARTUP_PHASES],
         "budgets": {"turn_wait_seconds": 0.0 if fast else max(0.0, float(turn_wait_seconds or 0.0)),
-                    "drain_seconds": float(fast_timeout_seconds if fast else drain_timeout_seconds or 0.0)},
+                    "drain_seconds": float(fast_timeout_seconds if fast else drain_timeout_seconds or 0.0),
+                    **({"handover_seconds": handover_timeout_seconds} if handover_timeout_seconds is not None else {})},
         "blockers": [],
         "http_capacity": dict(http_capacity or {}),
     }
@@ -168,8 +173,13 @@ def render_restart_receipt(receipt):
     budgets = receipt["budgets"]
     drain = budgets["drain_seconds"]
     budget_text = f"排空预算 {drain:g} 秒" if drain > 0 else "排空无固定时限"
+    if "handover_seconds" in budgets:
+        total = budgets["handover_seconds"]
+        budget_text = f"总排空预算 {total:g} 秒"
+        if 0 < drain < total:
+            budget_text += f"，工具排空阶段最多 {drain:g} 秒"
     mode = "快速模式" if receipt["mode"] == "fast" else "排空模式"
-    wait = budgets["turn_wait_seconds"]
+    wait = min(budgets["turn_wait_seconds"], budgets.get("handover_seconds", math.inf))
     phases = [f"{phase['name']} {phase['ms']:.1f} ms" if phase["status"] == "complete"
               else f"{phase['name']} {phase['status']}"
               for phase in receipt["phases"] if phase["status"] != "pending"]
@@ -374,6 +384,8 @@ def run_restart_drain(
     fast_timeout_seconds: float = 2.0,
     stop_requested: Callable[[], bool] = lambda: False,
     on_progress: Callable[[dict[str, object]], None] | None = None,
+    handover_timeout_seconds: float | None = None,
+    handover_deadline: float | None = None,
 ) -> dict[str, object]:
     request_id = str(request.get("request_id") or "")
     # fast 只适用于计划重启；旧 drain_timeout=0 仍然是不限等待。
@@ -382,10 +394,13 @@ def run_restart_drain(
         return {"ok": False, "reason": "invalid_restart_policy", "request_id": request_id,
                 "error_code": "GATEWAY_RESTART_POLICY_INVALID", "side_effect_state": "not_started",
                 "next_step": "设置 gateway_restart_mode=fast|graceful，fast_timeout_seconds 必须为正有限秒数"}
+    if handover_timeout_seconds is not None and handover_deadline is None:
+        handover_deadline = time.monotonic() + handover_timeout_seconds
     planned = request.get("restart_receipt") or {}
     receipt = restart_receipt(operation=request.get("operation") or "restart", mode=mode,
                               fast_timeout_seconds=fast_timeout_seconds, turn_wait_seconds=turn_wait_seconds,
-                              drain_timeout_seconds=drain_timeout_seconds, http_capacity=planned.get("http_capacity"))
+                              drain_timeout_seconds=drain_timeout_seconds, http_capacity=planned.get("http_capacity"),
+                              handover_timeout_seconds=handover_timeout_seconds)
 
     def finish(result, blockers=()):
         return {**result, "restart_receipt": receipt_with_blockers(receipt, blockers)}
@@ -393,10 +408,12 @@ def run_restart_drain(
     _set_phase("turn_wait", request_id)
     report = on_progress or (lambda _facts: None)
     deadline = time.monotonic() + (0.0 if fast else max(0.0, float(turn_wait_seconds or 0.0)))
+    if handover_deadline is not None:
+        deadline = min(deadline, handover_deadline)
     turns = int(active_turns())
     report({"phase": "turn_wait", "active_turns": turns})
     while turns > 0 and time.monotonic() < deadline and not stop_requested():
-        time.sleep(_POLL_SECONDS)
+        time.sleep(min(_POLL_SECONDS, max(0.0, deadline - time.monotonic())))
         turns = int(active_turns())
     if stop_requested():
         reset_restart_drain_state()
@@ -408,18 +425,26 @@ def run_restart_drain(
         reset_restart_drain_state()
         return finish({"ok": False, "reason": "stop_requested", "request_id": request_id})
     timeout = float(fast_timeout_seconds) if fast else float(drain_timeout_seconds or 0.0)
-    drained = wait_until_no_executing_tools(timeout if timeout > 0 else None)
+    if handover_deadline is None:
+        drained = wait_until_no_executing_tools(timeout if timeout > 0 else None)
+    else:
+        tool_deadline = min(handover_deadline, time.monotonic() + timeout) if timeout > 0 else handover_deadline
+        while True:
+            remaining = tool_deadline - time.monotonic()
+            drained = wait_until_no_executing_tools(min(_POLL_SECONDS, max(0.0, remaining)))
+            if drained or remaining <= 0 or stop_requested():
+                break
     if stop_requested():
         reset_restart_drain_state()
         return finish({"ok": False, "reason": "stop_requested", "request_id": request_id})
-    if not drained and (fast or not force_on_drain_timeout):
+    if not drained and (handover_deadline is not None or fast or not force_on_drain_timeout):
         executing = executing_tool_count()
         blockers = executing_tool_snapshot(limit=None)
         reset_restart_drain_state()
         return finish({"ok": False, "reason": "drain_timeout", "executing": executing, "request_id": request_id,
                 **({"error_code": "GATEWAY_RESTART_WRITES_UNSETTLED", "side_effect_state": "unknown",
                     "executing_tools": blockers,
-                    "next_step": "核对原工具操作回执后重新安排重启；不要重放未确认写入"} if fast else {})}, blockers)
+                    "next_step": "核对原工具操作回执后重新安排重启；不要重放未确认写入"} if fast or handover_deadline is not None else {})}, blockers)
     _set_phase("exiting", request_id)
     result = {"ok": True, "request_id": request_id, "active_turns_at_exit": turns}
     if fast:
@@ -461,6 +486,8 @@ def mark_restart_drained(
         marker.update(forced_after_drain_timeout=True, executing_tools_at_exit=int(executing_tools_at_exit),
                       executing_tools=snapshot,
                       unresolved_operation_refs=list(unresolved_operation_refs if unresolved_operation_refs is not None else snapshot))
+    elif unresolved_operation_refs is not None:
+        marker["unresolved_operation_refs"] = list(unresolved_operation_refs)
     if cleanup_result is not None:
         marker["cleanup_result"] = dict(cleanup_result)
     if old_process_identity is not None:
@@ -518,11 +545,14 @@ def consume_restart_marker(
     if old_pid <= 0 or old_pid_alive(old_pid):
         return None
     cleanup = marker.get("cleanup_result")
-    if isinstance(cleanup, dict) and (cleanup.get("status") not in {"clean_drain", "forced_after_drain_timeout", "safe_model_handoff"}
+    if isinstance(cleanup, dict) and (cleanup.get("status") not in {"clean_drain", "forced_after_drain_timeout", "safe_model_handoff", "safe_background_handoff"}
                                       or cleanup.get("handover_allowed") is not True):
         return None
     if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_model_handoff"
             and (marker.get("restart_mode") != "fast" or cleanup.get("predecessor_exit_required") is not True)):
+        return None
+    if (isinstance(cleanup, dict) and cleanup.get("status") == "safe_background_handoff"
+            and (cleanup.get("predecessor_exit_required") is not True or not marker.get("background_resume_refs"))):
         return None
     if consume:
         try:

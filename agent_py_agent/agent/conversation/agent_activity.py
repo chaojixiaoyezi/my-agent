@@ -12,6 +12,7 @@ import threading
 import time
 from dataclasses import dataclass, replace
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from ..agent_core.runtime.task_identity import task_path_progress_ledger_id
@@ -2189,6 +2190,64 @@ def _safe_float(value: object) -> float:
         return float(value or 0.0)
     except (TypeError, ValueError):
         return 0.0
+
+
+
+def open_readonly_subagent_activity(workspace: Path):
+    """为活动投影打开现有子代理存储，不安装索引或启动维护。"""
+    from ..subagents.services.persistence.service import SubAgentPersistenceService
+
+    return SubAgentPersistenceService(SimpleNamespace(workspace=workspace), read_only=True)
+
+
+def read_conversation_subagent_runs(
+    children, *, store, owner_id, request_ids, live_subagents, read_payload, workspace_absent, limit,
+):
+    """只读已绑定的子代理，索引选择有界且每个候选由调用方提供规范读取。"""
+    from ..common.opaque_id import is_opaque_id
+    from ..subagents.services.persistence.run_index import request_selection
+    from ..subagents.services.persistence.service import task_from_payload
+    from .authority import CONVERSATION_REQUEST_ID_ATTR
+
+    # 按当前执行身份点查索引，再用规范记录复核归属和成员关系。
+    direct = {link.task_id: payload for link, payload in live_subagents}
+    if not request_ids:
+        request_ids = tuple(dict.fromkeys(
+            identifier
+            for payload in direct.values()
+            for identifier in (payload.get("root_id"), payload["attributes"].get(CONVERSATION_REQUEST_ID_ATTR))
+            if isinstance(identifier, str) and identifier
+        ))
+    ids = set(direct)
+    selections = []
+    if request_ids and not workspace_absent:
+        owner = SimpleNamespace(conversation_store=store)
+        for request in request_ids:
+            scope_ids, request_key, epoch = request_selection(owner, request)
+            candidate_ids = children.run_index.request_ids(
+                scope_ids, request_key, epoch, limit=limit,
+            )
+            selections.append((scope_ids, request_key, epoch))
+            ids.update(candidate_ids)
+            if len(ids) > limit:
+                return None
+    runs = []
+    for run_id in ids:
+        if not is_opaque_id(run_id, kind="run_id"):
+            return None
+        payload = direct.get(run_id) or read_payload(run_id)
+        if payload is None or payload.get("owner") != owner_id:
+            return None
+        run = task_from_payload(payload)
+        if run_id not in direct:
+            attrs = run.attributes
+            lineage = {run.id, run.root_id, run.parent_id, attrs.get("conversation_task_id")}
+            if not any((lineage & scope_ids or attrs.get(CONVERSATION_REQUEST_ID_ATTR) == request_key)
+                       and (epoch is None or epoch == attrs.get("audit_run_epoch", 0))
+                       for scope_ids, request_key, epoch in selections):
+                return None
+        runs.append(run)
+    return runs
 
 
 __all__ = [

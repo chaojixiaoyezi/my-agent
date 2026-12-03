@@ -7,6 +7,7 @@ import errno
 import gc
 import hashlib
 import json
+import logging
 import math
 import os
 import re
@@ -19,6 +20,7 @@ import time
 import uuid
 from bisect import bisect_right
 from collections import OrderedDict, deque
+from concurrent.futures import Future
 from contextlib import ExitStack, closing
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
@@ -35,9 +37,16 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
+from ..concurrency import DurableDaemonThreadPoolExecutor
 from ..contracts.optimization_contracts import require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
 from ..runtime_errors import DataCorruptionError
+from ..settings.config import AgentConfig
+from ..user_space.storage_lanes import (
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
+    STORAGE_LANE_SLICE_MS,
+)
 from .request_client import supports_sealed_chunk_replay
 
 # S5-7 内存软闸：余量低于放行水位时，空闲至少这么久的非 pinned owner 可以提前按 LRU 逐出（秒）。
@@ -194,23 +203,31 @@ def _memory_pressure_candidates(gate, pool, seconds: float, examined: set) -> li
     return coldest[:OWNER_MEMORY_PRESSURE_SCAN_COUNT]
 
 
-# LLM: 只在本轮确实逐出空闲实例后执行；同一 supervisor 距上次归还不足 seconds 秒时跳过。按上次归还时刻判（B5B），
-#   不存“下次可归还时刻”：平时传 owner_agent_idle_seconds，内存压力下有提前逐出时传更短的
-#   OWNER_MEMORY_PRESSURE_TRIM_SECONDS，常规归还不会把压力下的归还再挡一整个空闲周期。
-#   非 Linux/glibc（无 malloc_trim）时连显式全量回收也跳过：那里它只是一次全停顿、不归还任何内存，循环引用留给自动
-#   回收；调用失败时静默跳过，回收结果与返回值不变，不读写任何业务状态。
-# 函数用途: 先回收被逐出实例的循环引用，再让 glibc 把各 arena 中已释放的整页还给系统（实测 10 个长任务后约 20 MB）。
-def _trim_heap_after_release(supervisor, seconds: float) -> None:
+def _trim_heap_after_release(supervisor, seconds: float) -> tuple[float, float]:
+    """按上次归还结束和实际耗时节流，缺少 glibc 时跳过堆归还。"""
     now = time.monotonic()
+    config = getattr(getattr(supervisor, "_base_agent", None), "config", None)
+    ratio = float(getattr(config, "owner_heap_trim_max_duty_ratio", AgentConfig.owner_heap_trim_max_duty_ratio))
     last = getattr(supervisor, "_last_heap_trim_at", None)
-    if last is not None and now - last < seconds:
-        return
-    supervisor._last_heap_trim_at = now
+    previous_duration = getattr(supervisor, "_last_heap_trim_duration", 0.0)
+    if ratio <= 0 or (last is not None and now - last < max(seconds, previous_duration / ratio)):
+        return 0.0, 0.0
     trim = _glibc_malloc_trim()
     if trim is None:
-        return
-    gc.collect()
-    trim(0)
+        return 0.0, 0.0
+    gc_end = now
+    try:
+        if getattr(config, "owner_heap_trim_full_gc", AgentConfig.owner_heap_trim_full_gc):
+            gc.collect()
+            gc_end = time.monotonic()
+        trim(0)
+    except Exception as exc:
+        _LOG.warning("GATEWAY_OWNER_HEAP_TRIM_FAILED error_type=%s", type(exc).__name__)
+    finally:
+        ended = time.monotonic()
+        supervisor._last_heap_trim_at = ended
+        supervisor._last_heap_trim_duration = ended - now
+    return (gc_end - now) * 1000, (ended - gc_end) * 1000
 
 
 # 函数用途: 返回 glibc 的 malloc_trim；非 Linux、musl（无此符号）或动态库加载失败时返回 None。
@@ -223,6 +240,215 @@ def _glibc_malloc_trim():
         return getattr(ctypes.CDLL(None), "malloc_trim", None)
     except OSError:
         return None
+
+
+# 从一次回收结束到下一次扫描至少相隔五秒。
+_OWNER_RETIRE_PERIOD_SECONDS = 5.0
+_LOG = logging.getLogger(__name__)
+
+
+@dataclass(frozen=True)
+class _OwnerIdleObservation:
+    pool: object
+    key: tuple
+    owner: tuple
+    agent: object
+    version: object
+    used_at: float
+    observed_at: float
+    early: bool
+
+
+@dataclass
+class _OwnerRetireMaintenance:
+    executor: DurableDaemonThreadPoolExecutor
+    future: Future | None = None
+    checking: bool = False
+    next_pool: int = 0
+    pressure_kept: OrderedDict = field(default_factory=OrderedDict)
+
+
+def _owner_retirement_busy(supervisor, agent_id):
+    future = supervisor._curator_inflight.get(agent_id)
+    busy = getattr(supervisor, "_owner_retirement_busy", None) or supervisor._active_threads_for_owner
+    return (future is not None and not future.done()) or busy(agent_id)
+
+
+def _scan_owner_retirement(supervisor, maintenance, seconds, started):
+    pools = (getattr(supervisor, "_owner_pool", None), getattr(supervisor, "_managed_owner_pool", None))
+    remaining = [pool.idle_scan_count() if pool is not None else 0 for pool in pools]
+    cutoff = started - min(seconds, OWNER_MEMORY_PRESSURE_IDLE_SECONDS)
+    deadline = started + STORAGE_LANE_SLICE_MS / 1000
+    observations = []
+    scanned_bytes = 0
+    for _ in range(min(sum(remaining), STORAGE_LANE_SLICE_ENTRIES)):
+        if time.monotonic() >= deadline or scanned_bytes >= STORAGE_LANE_SLICE_BYTES:
+            break
+        index = maintenance.next_pool
+        if not remaining[index]:
+            index = 1 - index
+        maintenance.next_pool = 1 - index
+        remaining[index] -= 1
+        pool = pools[index]
+        row = pool.scan_idle(started - seconds if index else cutoff)
+        if row is None:
+            remaining[index] = 0
+            if not any(remaining):
+                break
+            continue
+        key, candidate = row
+        scanned_bytes += sum(len(str(part).encode("utf-8", errors="surrogatepass")) for part in key)
+        if candidate is None or scanned_bytes > STORAGE_LANE_SLICE_BYTES:
+            continue
+        _, version, used_at = candidate
+        agent = version.agent if index else version
+        if _owner_retirement_busy(supervisor, id(agent)):
+            continue
+        owner = ("local", "user", key[0]) if index else key
+        observations.append(_OwnerIdleObservation(
+            pool, key, owner, agent, version, used_at, started, used_at > started - seconds,
+        ))
+    return observations
+
+
+def _verify_owner_retirement(observations, pressure_kept):
+    from ..owner_wake_discovery import _owner_has_hard_facts
+
+    started = time.monotonic()
+    regular = [candidate for candidate in observations if not candidate.early]
+    early = [candidate for candidate in observations if candidate.early]
+    gate = memory_admission_gate() if early else None
+    if gate is not None:
+        gate.refresh()
+    if gate is not None and gate.under_memory_pressure():
+        while pressure_kept:
+            first = next(iter(pressure_kept))
+            if started - pressure_kept[first] < OWNER_MEMORY_PRESSURE_RECHECK_SECONDS:
+                break
+            pressure_kept.popitem(last=False)
+        early = sorted((item for item in early if item.owner not in pressure_kept), key=lambda item: item.used_at)
+        regular.extend(early[:OWNER_MEMORY_PRESSURE_SCAN_COUNT])
+
+    releasable = []
+    for candidate in regular:
+        home = getattr(getattr(candidate.agent, "home_paths", None), "owner_home_dir", None)
+        try:
+            if home and not _owner_has_hard_facts(Path(home)):
+                releasable.append(candidate)
+                continue
+        except Exception:  # noqa: BLE001 读不到持久事实时保留实例
+            pass
+        if candidate.early:
+            pressure_kept[candidate.owner] = time.monotonic()
+    return releasable, gate, (time.monotonic() - started) * 1000
+
+
+def _detach_owner_retirement(supervisor, candidates, detached):
+    early = 0
+    for candidate in candidates:
+        if _owner_retirement_busy(supervisor, id(candidate.agent)):
+            continue
+        retired = None
+
+        def detach():
+            nonlocal retired
+            retired = candidate.pool.detach_idle(candidate.key, candidate.version, candidate.used_at, blocking=False)
+            return retired is not None
+
+        if supervisor._registry.discard_idle(candidate.owner, candidate.observed_at, detach=detach, blocking=False):
+            supervisor._owner_schedulers.pop(id(candidate.agent), None)
+            detached.setdefault(candidate.pool, []).append(retired)
+            early += candidate.early
+    candidates.clear()
+    return early
+
+
+def _finish_owner_retirement(supervisor, ready, detached, detach_stats, gate, facts_ms, seconds, slow_seconds):
+    ready.wait()
+    early, evict_ms = detach_stats
+    started = time.monotonic()
+    released = 0
+    for pool, entries in detached.items():
+        for entry in entries:
+            released += 1
+            try:
+                pool.close_idle([entry])
+            except Exception as exc:
+                _LOG.warning("GATEWAY_OWNER_RETIRE_CLOSE_FAILED error_type=%s detached=true", type(exc).__name__)
+        entries.clear()
+    # entries 已清空，避免下一段堆回收仍持有最后一个对象。
+    entry = None
+    evict_close_ms = evict_ms + (time.monotonic() - started) * 1000
+    gc_ms = trim_ms = 0.0
+    if early and gate is not None:
+        gate.note_owner_pressure_evictions(early)
+    if released:
+        interval = min(seconds, OWNER_MEMORY_PRESSURE_TRIM_SECONDS) if early else seconds
+        gc_ms, trim_ms = _trim_heap_after_release(supervisor, interval)
+    if facts_ms + evict_close_ms + gc_ms + trim_ms >= slow_seconds * 1000:
+        _LOG.warning(
+            "GATEWAY_OWNER_RETIRE_SLOW facts_ms=%.1f evict_close_ms=%.1f gc_ms=%.1f trim_ms=%.1f released=%d",
+            facts_ms, evict_close_ms, gc_ms, trim_ms, released,
+        )
+    return time.monotonic()
+
+
+def tick_owner_retirement(supervisor, *, slow_seconds: float) -> None:
+    """主拍只轮转分页与 CAS，深查、关闭和堆归还共享同一条单飞车道。"""
+    maintenance = getattr(supervisor, "_owner_retire_maintenance", None)
+    future = maintenance.future if maintenance is not None else None
+    now = time.monotonic()
+    config = getattr(supervisor._base_agent, "config", None)
+    seconds = float(getattr(config, "owner_agent_idle_seconds", 60.0))
+    if future is not None:
+        if not future.done():
+            return
+        maintenance.future = None
+        try:
+            result = future.result()
+        except Exception as exc:
+            _LOG.warning("GATEWAY_OWNER_RETIRE_FAILED phase=%s error_type=%s",
+                         "check" if maintenance.checking else "finish", type(exc).__name__)
+            supervisor._next_owner_retire_at = time.monotonic() + _OWNER_RETIRE_PERIOD_SECONDS
+            return
+        if maintenance.checking:
+            candidates, gate, facts_ms = result
+            # 先取得清理工位。提交失败时仍未摘除任何条目。
+            ready, detached, detach_stats = threading.Event(), {}, [0, 0.0]
+            maintenance.future = maintenance.executor.submit(
+                _finish_owner_retirement, supervisor, ready, detached, detach_stats, gate, facts_ms, seconds,
+                slow_seconds,
+            )
+            maintenance.checking = False
+            started = time.monotonic()
+            try:
+                if seconds > 0:
+                    detach_stats[0] = _detach_owner_retirement(supervisor, candidates, detached)
+            finally:
+                detach_stats[1] = (time.monotonic() - started) * 1000
+                ready.set()
+            return
+        supervisor._next_owner_retire_at = result + _OWNER_RETIRE_PERIOD_SECONDS
+    if seconds <= 0 or now < supervisor._next_owner_retire_at:
+        return
+    if maintenance is None:
+        maintenance = supervisor._owner_retire_maintenance = _OwnerRetireMaintenance(
+            DurableDaemonThreadPoolExecutor(max_workers=1, thread_name_prefix="bg-owner-retire"),
+        )
+    candidates = _scan_owner_retirement(supervisor, maintenance, seconds, now)
+    if candidates:
+        maintenance.checking = True
+        maintenance.future = maintenance.executor.submit(_verify_owner_retirement, candidates, maintenance.pressure_kept)
+    else:
+        supervisor._next_owner_retire_at = time.monotonic() + _OWNER_RETIRE_PERIOD_SECONDS
+
+
+def shutdown_owner_retirement(supervisor) -> None:
+    maintenance = getattr(supervisor, "_owner_retire_maintenance", None)
+    if maintenance is not None:
+        # 已摘除的受管实例持有共享容量租约，已提交的关闭必须收尾。
+        maintenance.executor.shutdown(wait=False, cancel_futures=maintenance.checking)
+        supervisor._owner_retire_maintenance = None
 
 
 _RECEIPT_MONTH_DIRECTORY = 'receipts-by-month'

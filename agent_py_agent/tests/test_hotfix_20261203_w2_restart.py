@@ -1,0 +1,367 @@
+"""后台重启须先核原持久来源，再给同代接班。"""
+import os
+import threading
+import time
+from concurrent.futures import Future
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.concurrency import restart_gate
+from agent_py_agent.agent.conversation.background_shutdown import (
+    BackgroundCommitRefused,
+    BackgroundShutdown,
+    commit_transition_gate,
+    observe_background_claim,
+)
+from agent_py_agent.agent.conversation.claim_execution_binding import (
+    ClaimExecutionBinding,
+    current_claim_execution,
+)
+from agent_py_agent.agent.conversation.models import BackgroundMainAgentReport, ConversationThread
+from agent_py_agent.agent.conversation.runtime import (
+    BackgroundMainAgentRuntime,
+    BackgroundMainAgentScheduler,
+)
+from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts import restart_service
+from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.memory_store.curator_lease import renew_curator_lease
+from agent_py_agent.agent.memory_store.curator_state import MemoryCuratorStateStore
+from agent_py_agent.cli import gateway_restart_handover as handover
+
+
+@pytest.fixture
+def context(tmp_path):
+    restart_service.reset_restart_drain_state()
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    identity = {"pid": os.getpid(), "start_time": "old-birth", "host_id": "test"}
+    config = SimpleNamespace(gateway_restart_handover_timeout_seconds=.08,
+                             gateway_restart_turn_wait_seconds=20, gateway_restart_drain_timeout_seconds=600)
+    write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.})
+    yield SimpleNamespace(paths=paths, process_identity=identity, process_started_at=1.,
+                          background_shutdown=BackgroundShutdown(),
+                          agent=SimpleNamespace(config=config, home_paths=SimpleNamespace(root=tmp_path)))
+    restart_service.reset_restart_drain_state()
+
+
+def _request(context, operation):
+    return restart_service.submit_restart_request(
+        context.paths, target_pid=os.getpid(), requester={}, reason="", cooldown_seconds=0,
+        operation=operation, config=context.agent.config,
+    )["request"]
+
+
+@pytest.mark.parametrize("operation", ["restart", "stop_for_update"])
+def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, operation):
+    store = ConversationStore(tmp_path / "conversations")
+    thread_id = "thread"
+    store.threads.write(ConversationThread(thread_id=thread_id, canonical_user_id="owner"))
+    wake = store.wakes.raise_signal({"thread_id": thread_id, "reason": "progress"})
+    row = store.claims.acquire({"thread_id": thread_id})
+    claim = ClaimExecutionBinding(store.claims, thread_id, row["claim_id"], thread_id)
+    owner_lane = ("owner", thread_id)
+    control = context.background_shutdown
+    future = Future()
+    control.bind(SimpleNamespace(_inflight={owner_lane: future}))
+    source = _request(context, operation)
+    with control.observe(None, lane=owner_lane):
+        observe_background_claim(claim, pending_wakes=((wake.wake_signal_id, store.wakes.pending_one),))
+        item = next(iter(control.slices))
+        started = time.monotonic()
+        marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
+        elapsed = time.monotonic() - started
+        assert .07 <= elapsed < .7
+        assert marker["request_id"] == source["request_id"]
+        assert marker["background_resume_refs"][0]["pending_wake"] == wake.wake_signal_id
+        assert marker["background_resume_refs"][0]["claim_id"] == claim.claim_id
+        assert not item.draining and not item.restart_parked
+        assert not future.done()
+        assert {row["reason"] for row in marker["unresolved_operation_refs"]} == {
+            "background_slice_running", "background_future_unsettled",
+        }
+        assert wake.wake_signal_id == store.wakes.pending_one(wake.wake_signal_id).wake_signal_id
+        assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False) is None
+        control.stop()
+        assert item.restart_parked and item.draining
+        final = handover.finalize_restart_cleanup(context, marker, {
+            "drain_complete": False, "background_blockers": control.wait(), "alive_threads": [],
+        })
+        assert final["status"] == "safe_background_handoff" and final["handover_allowed"]
+        assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
+        successor = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False)
+        assert successor["background_resume_refs"] == marker["background_resume_refs"]
+        assert "background_future_unsettled" in capsys.readouterr().err
+        store.claims.finish({"thread_id": thread_id, "claim_id": claim.claim_id, "status": "cancelled"})
+    reopened = ConversationStore(tmp_path / "conversations")
+    pending = reopened.wakes.pending_one(wake.wake_signal_id)
+    assert pending is not None and pending.thread_id == thread_id
+    restart_service.reset_restart_drain_state()
+    replayed = []
+
+    def complete_original_wake(request):
+        running = current_claim_execution()
+        assert running is not None and running.claim_id != claim.claim_id
+        assert request["wake_signal"].wake_signal_id == pending.wake_signal_id
+        replayed.append(running.claim_id)
+        return BackgroundMainAgentReport(
+            thread_id, "", request["reason"], "已续跑", "internal", "", request["now"],
+        )
+
+    runtime = BackgroundMainAgentRuntime(agent=SimpleNamespace(), store=reopened)
+    runtime.run_once = complete_original_wake
+    scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": reopened})
+    assert len(scheduler.tick_thread(thread_id)) == 1
+    assert scheduler.tick_thread(thread_id) == []
+    assert len(replayed) == 1
+    assert reopened.wakes.pending_one(wake.wake_signal_id) is None
+
+
+def test_hard_background_blocker_never_interrupts_live_slice(context):
+    control = context.background_shutdown
+    future = Future()
+    assert future.set_running_or_notify_cancel()
+    control.bind(SimpleNamespace(_curator_inflight={"original-curator": future}))
+    _request(context, "stop_for_update")
+    with control.observe(None, lane=("owner", "thread")):
+        item = next(iter(control.slices))
+        assert handover.drain_for_requested_restart(context, context.process_identity) is None
+        assert not item.draining and not item.restart_parked and not future.done()
+        assert not control.restart_paused and not restart_gate.tool_gate_closed()
+        assert not restart_service.restart_completed_path(context.paths).exists()
+        cancelled = read_json_file(context.paths.state)["restart_drain"]
+        assert cancelled["reason"] == "background_unsettled"
+        assert cancelled["service_cleanup_started"] is False
+
+
+def test_no_work_immediately_records_clean_handoff(context):
+    _request(context, "stop_for_update")
+    started = time.monotonic()
+    marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
+    assert time.monotonic() - started < .08
+    cleanup = handover.finalize_restart_cleanup(context, marker, {
+        "drain_complete": True, "background_blockers": [], "alive_threads": [],
+    })
+    assert cleanup["status"] == "clean_drain" and cleanup["handover_allowed"]
+
+
+def test_late_hard_blocker_refuses_prepared_handoff(context):
+    request = _request(context, "stop_for_update")
+    marker = restart_service.mark_restart_drained(
+        context.paths,
+        {**request, "background_resume_refs": [{"lane": "original", "pending_wake": "wake-id", "resume": True}]},
+        old_pid=os.getpid(), old_process_started_at=1., active_turns_at_exit=1,
+        old_process_identity=context.process_identity, cleanup_result={"status": "pending"},
+    )
+    cleanup = handover.finalize_restart_cleanup(context, marker, {
+        "drain_complete": False, "alive_threads": [],
+        "background_blockers": [{"reason": "background_operation_unsettled", "ref": "original"}],
+    })
+    assert not cleanup["handover_allowed"]
+    assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False) is None
+
+
+def test_running_writer_prevents_handoff_even_with_legacy_force(context):
+    release, writing = threading.Event(), threading.Event()
+
+    def writer():
+        with restart_gate.tool_execution_admission(label={"operation_id": "write-original"}):
+            writing.set()
+            assert release.wait(2.)
+
+    owner = threading.Thread(target=writer)
+    owner.start()
+    try:
+        assert writing.wait(1.)
+        context.agent.config.gateway_restart_force_on_drain_timeout = True
+        _request(context, "restart")
+        assert handover.drain_for_requested_restart(context, context.process_identity) is None
+        assert not restart_gate.tool_gate_closed()
+        drain = read_json_file(context.paths.state)["restart_drain"]
+        assert drain["reason"] == "drain_timeout"
+        assert not drain["service_cleanup_started"]
+    finally:
+        release.set()
+        owner.join(2.)
+
+
+@pytest.mark.parametrize("wrong_birth", [False, True])
+def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, capsys, monkeypatch, wrong_birth):
+    control = context.background_shutdown
+    store = ConversationStore(tmp_path / "conversations")
+    thread_id = "thread"
+    store.threads.write(ConversationThread(thread_id=thread_id, canonical_user_id="owner"))
+    wake = store.wakes.raise_signal({"thread_id": thread_id, "reason": "progress"})
+    row = store.claims.acquire({"thread_id": thread_id})
+    claim = ClaimExecutionBinding(store.claims, thread_id, row["claim_id"], thread_id)
+    context.agent.config.gateway_restart_handover_timeout_seconds = .2
+    observations = []
+    original_identity = {**context.process_identity, "start_time": "different"} if wrong_birth else context.process_identity
+    monkeypatch.setattr(handover, "build_process_identity", lambda pid: original_identity)
+
+    def predecessor_alive(pid):
+        assert pid == os.getpid()
+        request = restart_service.pending_restart_request(context.paths, pid=pid)
+        observations.append(request)
+        if request:
+            assert request["operation"] == "stop_for_update"
+            marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
+            control.stop()
+            finalized = handover.finalize_restart_cleanup(context, marker, {
+                "drain_complete": False, "alive_threads": [], "background_blockers": control.wait(),
+            })
+            assert finalized["handover_allowed"]
+        return False
+
+    monkeypatch.setattr(handover, "is_pid_alive", predecessor_alive)
+    with control.observe(None, lane=("owner", thread_id)):
+        observe_background_claim(claim, pending_wakes=((wake.wake_signal_id, store.wakes.pending_one),))
+        result = handover.safe_stop_for_update(context.agent, context.paths, os.getpid())
+        assert result == (2 if wrong_birth else 0)
+        assert len(observations) == 1
+        output = capsys.readouterr()
+        assert "更新正在等待" in output.out
+        if wrong_birth:
+            assert "未取得本次完整排空证明" in output.err
+
+
+@pytest.mark.parametrize("future_kind", ["session", "curator"])
+def test_queued_future_handoff_reselects_without_claiming_source(context, future_kind):
+    control = context.background_shutdown
+    future = Future()
+    if future_kind == "curator":
+        control.bind(SimpleNamespace(_curator_inflight={"curator-id": future}))
+    else:
+        control.bind(SimpleNamespace(_inflight={("owner", "thread"): future}))
+    _request(context, "stop_for_update")
+    marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
+    assert not future.done() and control.restart_paused
+    assert not control.admit_maintenance_stage()
+    with pytest.raises(InterruptedError):
+        with control.observe(None, lane=("owner", "thread")):
+            pytest.fail("排空后队列不得领取原来源")
+    with pytest.raises(InterruptedError):
+        with control.observe_curator("curator-id", None):
+            pytest.fail("排空后队列不得创建策展租约")
+    proof, = marker["background_resume_refs"]
+    assert proof["reselect_lane"] is True and proof["resume"] is True
+    assert "pending_wake" not in proof and "curator_lease_id" not in proof
+    result = handover.finalize_restart_cleanup(context, marker, {
+        "drain_complete": False, "alive_threads": [], "background_blockers": control.blockers(),
+    })
+    assert result["status"] == "safe_background_handoff"
+
+
+@pytest.mark.parametrize("wrong_identity", [False, True])
+def test_curator_handoff_requires_original_durable_lease(context, tmp_path, wrong_identity):
+    identity = build_process_identity()
+    assert identity["start_time"] is not None
+    if not wrong_identity:
+        context.process_identity = identity
+        write_json_file_atomic(context.paths.state, {
+            "pid": os.getpid(), "process_identity": identity, "started_at": 1.,
+        })
+    store = MemoryCuratorStateStore(tmp_path / "memory" / "curator" / "state.json")
+    _state, lease = store.acquire(reason="interval", config_revision="test", lease_seconds=60)
+    lease_id = lease["lease_id"]
+    renew_curator_lease(store, lease_id, 60)
+    original = store.restart_lease_snapshot()
+    control = context.background_shutdown
+    future = Future()
+    assert future.set_running_or_notify_cancel()
+    control.bind(SimpleNamespace(_curator_inflight={"curator-id": future}))
+    _request(context, "restart")
+    with control.observe_curator("curator-id", store):
+        report = handover.drain_for_requested_restart(context, context.process_identity)
+        assert store.restart_lease_snapshot() == original
+        if wrong_identity:
+            assert report is None and not control.restart_paused
+            return
+        proof, = report["restart"]["background_resume_refs"]
+        assert proof["curator_lease_id"] == lease_id
+        assert proof["curator_run_id"] == original.active_lease["run_id"]
+        assert proof["pending_generation"] == original.pending_reason_generations["interval"]
+        with pytest.raises(BackgroundCommitRefused):
+            commit_transition_gate(lambda: pytest.fail("已核策展续点后不得开始发布"),
+                                   owner="memory_curator", watermark=lease_id)
+        result = handover.finalize_restart_cleanup(context, report["restart"], {
+            "drain_complete": False, "alive_threads": [], "background_blockers": control.blockers(),
+        })
+        assert result["status"] == "safe_background_handoff"
+
+
+@pytest.mark.parametrize("raises", [False, True])
+@pytest.mark.parametrize("handoff_accepted", [False, True])
+def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
+    context, tmp_path, monkeypatch, raises, handoff_accepted,
+):
+    from agent_py_agent.agent.memory_store import curator as module
+    from agent_py_agent.agent.memory_store.curator_lease import release_curator_lease
+    from agent_py_agent.agent.memory_store.curator_models import MemoryCuratorConfig
+
+    store = MemoryCuratorStateStore(tmp_path / "memory" / "curator" / "state.json")
+    state, lease = store.acquire(reason="interval", config_revision="test", lease_seconds=60)
+    run = module._run_context("interval", state, lease)
+    run.route["_effective_config"] = MemoryCuratorConfig()
+    control = context.background_shutdown
+    future = Future()
+    control.bind(SimpleNamespace(_curator_inflight={"current": future}))
+    executing, release, awaiting_decision = threading.Event(), threading.Event(), threading.Event()
+    wrote_failure = []
+    original_wait = module.wait_for_curator_restart_decision
+
+    def wait_for_decision():
+        awaiting_decision.set()
+        return original_wait()
+
+    monkeypatch.setattr(module, "wait_for_curator_restart_decision", wait_for_decision)
+
+    def execute(_run, **_options):
+        executing.set()
+        assert release.wait(3)
+        if raises:
+            raise ValueError("provider response")
+        return SimpleNamespace(status="empty")
+
+    def commit_failure(_run, _exception):
+        wrote_failure.append(True)
+        release_curator_lease(store, run.lease_id)
+        return SimpleNamespace(status="failed")
+
+    curator = SimpleNamespace(state_store=store, _execute=execute, _commit_failure=commit_failure,
+                              _result=lambda **facts: SimpleNamespace(**facts))
+
+    def run_curator():
+        if future.set_running_or_notify_cancel():
+            try:
+                with control.observe_curator("current", store):
+                    result = module.MemoryCuratorService._run_leased(curator, run)
+                future.set_result(result)
+            except BaseException as exc:
+                future.set_exception(exc)
+
+    worker = threading.Thread(target=run_curator)
+    worker.start()
+    try:
+        assert executing.wait(3)
+        control.pause_for_restart(deadline=time.monotonic())
+        before = store.restart_lease_snapshot()
+        release.set()
+        assert awaiting_decision.wait(3)
+        assert not wrote_failure and store.restart_lease_snapshot() == before
+        if handoff_accepted:
+            control.stop()
+            assert future.result(3)[0].status == "not_due"
+            assert not wrote_failure and store.restart_lease_snapshot() == before
+        else:
+            control.resume_after_restart_cancel()
+            assert future.result(3)[0].status == ("failed" if raises else "empty")
+            assert bool(wrote_failure) == raises
+            assert not store.restart_lease_snapshot().active_lease
+    finally:
+        release.set()
+        control.stop()
+        worker.join(3)

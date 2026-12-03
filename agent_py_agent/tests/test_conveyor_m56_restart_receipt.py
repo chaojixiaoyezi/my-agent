@@ -387,7 +387,7 @@ def _start_cli(monkeypatch, paths, pid, on_tick):
 
 
 @pytest.mark.parametrize("outcome", ["successor_ready", "cancelled"])
-def test_unlimited_drain_keeps_the_terminal_restart_on_its_request(tmp_path, monkeypatch, capsys, outcome):
+def test_bounded_drain_keeps_the_terminal_restart_on_its_request(tmp_path, monkeypatch, capsys, outcome):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir(parents=True)
     current = {"pid": 4242}
@@ -396,8 +396,8 @@ def test_unlimited_drain_keeps_the_terminal_restart_on_its_request(tmp_path, mon
     monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: {"start_time": None})
 
     def tick(now):
-        if now < 5_000:
-            return  # a tool is still executing well past the former 3,720 s substitute
+        if now < 20:
+            return
         request = read_json_file(restart_service.restart_request_path(paths))
         if outcome == "cancelled":
             write_json_file_atomic(paths.state, {"status": "running", "pid": 4242, "restart_drain": {
@@ -410,7 +410,7 @@ def test_unlimited_drain_keeps_the_terminal_restart_on_its_request(tmp_path, mon
     clock = _start_cli(monkeypatch, paths, 4242, tick)
     code = gateway_restart_handover.safe_restart_from_cli(_admin_agent(), paths)
     captured = capsys.readouterr()
-    assert clock.now >= 5_000
+    assert clock.now >= 20
     assert "超时" not in captured.err
     if outcome == "cancelled":
         assert code == 2 and "排空已取消" in captured.err
@@ -418,7 +418,7 @@ def test_unlimited_drain_keeps_the_terminal_restart_on_its_request(tmp_path, mon
         assert code == 0 and "4242 → 5353" in captured.out
 
 
-def test_unlimited_drain_bounds_only_the_successor_phase(tmp_path, monkeypatch, capsys):
+def test_bounded_drain_has_independent_successor_phase(tmp_path, monkeypatch, capsys):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir(parents=True)
     alive = {"old": True}
@@ -427,7 +427,7 @@ def test_unlimited_drain_bounds_only_the_successor_phase(tmp_path, monkeypatch, 
     exited_at = {}
 
     def tick(now):
-        if now >= 6_000 and alive["old"]:
+        if now >= 18 and alive["old"]:
             alive["old"] = False
             exited_at["t"] = now
 
@@ -438,9 +438,9 @@ def test_unlimited_drain_bounds_only_the_successor_phase(tmp_path, monkeypatch, 
 
 
 @pytest.mark.parametrize("config, expected", [
-    ({"gateway_restart_turn_wait_seconds": 5, "gateway_restart_drain_timeout_seconds": 10}, 135.0),
+    ({"gateway_restart_turn_wait_seconds": 5, "gateway_restart_drain_timeout_seconds": 10}, 30.0),
     ({"gateway_restart_mode": "fast", "gateway_restart_turn_wait_seconds": 300,
-      "gateway_restart_drain_timeout_seconds": 0}, 122.0),
+      "gateway_restart_drain_timeout_seconds": 0}, 30.0),
 ])
 def test_finite_and_fast_budgets_still_time_out(tmp_path, monkeypatch, capsys, config, expected):
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -454,7 +454,7 @@ def test_finite_and_fast_budgets_still_time_out(tmp_path, monkeypatch, capsys, c
 
 
 @pytest.mark.parametrize("outcome", ["clean_exit", "cancelled"])
-def test_unlimited_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch, capsys, outcome):
+def test_bounded_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch, capsys, outcome):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir(parents=True)
     pid = 4242
@@ -464,7 +464,7 @@ def test_unlimited_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch,
     monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
 
     def tick(now):
-        if now < 5_000 or not alive["value"]:
+        if now < 20 or not alive["value"]:
             return
         request = read_json_file(restart_service.restart_request_path(paths))
         if outcome == "cancelled":
@@ -480,5 +480,30 @@ def test_unlimited_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch,
     clock = _start_cli(monkeypatch, paths, pid, tick)
     code = gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid)
     err = capsys.readouterr().err
-    assert clock.now >= 5_000 and "超时" not in err
+    assert clock.now >= 20 and "超时" not in err
     assert code == (0 if outcome == "clean_exit" else 2)
+    assert clock.now <= 30
+
+
+def test_offline_stop_keeps_absolute_budget_after_final_marker(tmp_path, monkeypatch, capsys):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    pid = 4242
+    identity = {"pid": pid, "start_time": 11.0}
+    monkeypatch.setattr(gateway_restart_handover, "is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
+
+    def tick(now):
+        if now < 20 or restart_service.restart_completed_path(paths).exists():
+            return
+        request = read_json_file(restart_service.restart_request_path(paths))
+        write_json_file_atomic(restart_service.restart_completed_path(paths), {
+            "request_id": request["request_id"], "old_pid": pid, "operation": "stop_for_update",
+            "old_process_identity": identity,
+            "cleanup_result": {"status": "clean_drain", "handover_allowed": True},
+        })
+
+    clock = _start_cli(monkeypatch, paths, pid, tick)
+    assert gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid) == 2
+    assert clock.now == 30
+    assert "等待排空超时" in capsys.readouterr().err

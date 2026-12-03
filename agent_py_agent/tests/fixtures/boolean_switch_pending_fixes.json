@@ -11,7 +11,6 @@
   "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|daemon_start_runners",
   "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|enable_gateway_memory_diagnostics",
   "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|gateway_per_user_owner_scoping",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|gateway_restart_force_on_drain_timeout",
   "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|plugin_process_sandbox",
   "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|protect_running_runtime",
   "A-HOOK|agent_py_agent/agent/settings/parameter_changes.py|reset_parameter|refresh_live_switches",

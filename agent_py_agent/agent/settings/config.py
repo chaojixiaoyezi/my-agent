@@ -56,6 +56,9 @@ from .user_config_capability import FEISHU_LOGIN_USERNAME_POLICIES
 # 后台资源报告每轮最多读入的已终结工作流运行条数。
 DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES = 256
 
+# 已封存的原恢复义务可用于到点交接，排空窗口最多三十秒。
+GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS = 30.0
+
 # 控制回执默认留存七天，实际部署值由同名配置项决定。
 _GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS = 7
 # 工作流正则在求值时读取的默认字符预算，与随包 YAML 一致。
@@ -697,6 +700,12 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     owner_agent_pool_max_agents: int = CAPACITY_AUTO
     # 空闲实例寿命；只回收无执行租用、无持久工作者，0 关闭，身份和会话不删除。
     owner_agent_idle_seconds: float = 60.0
+    # 回收车道默认交给 Python 自动 GC；需要时可显式启用完整回收。
+    owner_heap_trim_full_gc: bool = field(default=False, metadata={"effect": "restart_gateway"})
+    # 堆归还耗时最多占相邻两次维护间隔的比例。
+    owner_heap_trim_max_duty_ratio: float = field(
+        default=0.01, metadata={"bounds": (0, 1), "exclusive_minimum": True},
+    )
     # 代次戳始终记录；仅终态拒绝策略热切换，会话 Actor 数量则在启动时读取。
     owner_epoch_fence_enabled: bool = field(default=False, metadata={"range": "true|false", "effect": "immediate"})
     conversation_actor_workers: int = field(default=0, metadata={"bounds": (0, 64), "clamp": True})
@@ -729,12 +738,15 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     gateway_restart_mode: str = "fast"
     # 快速重启副作用关口的排空预算；不含新进程冷启动，超时保留未知操作，不盲目重放。
     gateway_restart_fast_timeout_seconds: float = field(default=2.0, metadata={"bounds": (0, None), "exclusive_minimum": True})
-    # 安全重启第一段：停领新请求后，等本进程在跑回合结束的上限秒数；超时后关闭工具关口，停在工具前的回合由接班进程续跑。
+    # 重启和离线更新的共享排空时限。新进程冷启动另计。
+    gateway_restart_handover_timeout_seconds: float = field(
+        default=GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS,
+        metadata={"bounds": (0, GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS), "exclusive_minimum": True},
+    )
+    # 停领新请求后等现有回合的阶段上限，受共享排空时限约束。
     gateway_restart_turn_wait_seconds: int = 300
-    # 安全重启第二段：等执行中的副作用工具归零的上限秒数，0=不限；超时后按 gateway_restart_force_on_drain_timeout 决定强制换进程或取消。
+    # 等执行中副作用工具归零的阶段上限，0 使用共享排空的剩余时间。
     gateway_restart_drain_timeout_seconds: int = 600
-    # 安全重启第二段等待超时后是否仍强制完成交接重启（默认 True，避免单个卡死工具无限期阻断每日维护重启；新进程启动恢复会自动核销未完成操作）。
-    gateway_restart_force_on_drain_timeout: bool = True
     # 两次安全重启之间的最短间隔秒数，0=不限；间隔内的请求直接返回冷却中。
     gateway_restart_cooldown_seconds: int = 30
     adapter_workspace: str = ""

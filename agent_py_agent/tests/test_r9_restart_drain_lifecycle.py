@@ -28,7 +28,7 @@ def context(tmp_path, monkeypatch):
     paths.root.mkdir(parents=True)
     identity = {'pid': os.getpid(), 'start_time': 'original', 'host_id': 'test'}
     config = SimpleNamespace(gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=.01,
-                             gateway_restart_force_on_drain_timeout=False)
+                             gateway_restart_force_on_drain_timeout=False, gateway_restart_handover_timeout_seconds=.08)
     result = SimpleNamespace(paths=paths, process_identity=identity, process_started_at=1.,
                              background_shutdown=BackgroundShutdown(),
                              agent=SimpleNamespace(config=config, home_paths=SimpleNamespace(root=tmp_path)))

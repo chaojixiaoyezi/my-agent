@@ -7,11 +7,13 @@ from __future__ import annotations
 
 import json
 import logging
+import math
 import os
 import sys
 import time
 from pathlib import Path
 
+from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..agent.gateway_parts import is_pid_alive, wait_for_pid_exit
 from ..agent.gateway_parts.daemon_control import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
@@ -73,6 +75,14 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     request_id = str(request.get("request_id") or "")
     background_shutdown = getattr(context, "background_shutdown", None)
     budgets = restart_budget_options(config)
+    timeout = budgets["handover_timeout_seconds"]
+    requested_at = request.get("requested_at")
+    elapsed = (max(0.0, time.time() - requested_at)
+               if type(requested_at) in (int, float) and math.isfinite(requested_at) else 0.0)
+    now = time.monotonic()
+    cleanup_deadline = now + max(0.0, timeout - elapsed)
+    # 在同一绝对预算内预留原收尾窗口。请求轮询消耗也计入这一代的排空时限。
+    deadline = max(now, cleanup_deadline - min(SHUTDOWN_WAIT_SECONDS, timeout / 10))
 
     # LLM: 仅合计前台准入与后台纯内存片计数，不把blockers/数据库/指标投影当生命周期权威。
     # 函数用途: 让后台发起重启的当前回合也能在开门阶段完成工具收尾。
@@ -94,8 +104,7 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
         request,
         active_turns=active_turns,
         **budgets,
-        force_on_drain_timeout=(str(request.get("operation") or "restart") == "restart"
-                                and bool(getattr(config, "gateway_restart_force_on_drain_timeout", True))),
+        handover_deadline=deadline,
         stop_requested=stop_requested,
         on_progress=progress,
     )
@@ -103,17 +112,30 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     if result.get("ok") and stop_requested():
         reset_restart_drain_state()
         result = {"ok": False, "reason": "stop_requested", "request_id": request_id}
-    # 仍在可逆阶段核原 future/claim/attempt；finished 不等于副作用已经结清。
-    # 调度器排空期间不再提交新工作；已越过其检查的迟到提交仍由最终 cleanup 拒绝交接。
-    if result.get("ok") and not result.get("forced_after_drain_timeout") and background_shutdown is not None:
+    if result.get("ok") and background_shutdown is not None:
+        blockers = []
         try:
-            blockers = background_shutdown.pause_for_restart()
+            blockers = background_shutdown.pause_for_restart(
+                deadline=deadline, cleanup_deadline=cleanup_deadline, stop_requested=stop_requested,
+            )
+            resume_refs = (background_shutdown.prepare_restart_resume(blockers, process_identity=process_identity)
+                           if blockers and not stop_requested() else [])
         except Exception as exc:
-            blockers = [{"reason": "background_drain_unreadable", "error_type": type(exc).__name__}]
-        if blockers:
+            blockers.append({"reason": "background_drain_unreadable", "error_type": type(exc).__name__})
+            resume_refs = []
+        if stop_requested():
+            reset_restart_drain_state()
+            result = {"ok": False, "reason": "stop_requested", "request_id": request_id}
+        elif blockers and not resume_refs:
             reset_restart_drain_state()
             result = {"ok": False, "reason": "background_unsettled", "request_id": request_id,
+                      "error_code": "GATEWAY_RESTART_BACKGROUND_RECOVERY_UNCONFIRMED",
+                      "side_effect_state": "not_started",
+                      "next_step": "核对所列后台操作或等待其结清后再重试；不要重放未知写入。",
                       "unresolved_operation_refs": blockers}
+        elif resume_refs:
+            receipt = receipt_with_blockers(receipt, blockers)
+            result.update(background_resume_refs=resume_refs, unresolved_operation_refs=blockers)
     if result.get("ok") and stop_requested():
         reset_restart_drain_state()
         result = {"ok": False, "reason": "stop_requested", "request_id": request_id}
@@ -139,7 +161,9 @@ def _mark_drained_restart(context, request: dict, result: dict) -> dict:
     receipt = result.get("restart_receipt") or request.get("restart_receipt")
     marker = mark_restart_drained(
         context.paths, {**request, **({"restart_receipt": receipt} if receipt else {}),
-                        **({"restart_mode": result["restart_mode"]} if "restart_mode" in result else {})}, old_pid=os.getpid(),
+                        **({"restart_mode": result["restart_mode"]} if "restart_mode" in result else {}),
+                        **({"background_resume_refs": result["background_resume_refs"]}
+                           if "background_resume_refs" in result else {})}, old_pid=os.getpid(),
         old_process_started_at=float(context.process_started_at or 0.0),
         active_turns_at_exit=int(result.get("active_turns_at_exit") or 0),
         forced_after_drain_timeout=bool(result.get("forced_after_drain_timeout")),
@@ -188,12 +212,12 @@ def _finalize_reference_sets(marker, cleanup, executing):
                 refs.append(row)
                 seen.add(identity)
     blockers, foreground, models = [], [], []
-    fast = marker.get("restart_mode") == "fast"
+    allow_model_continuation = marker.get("restart_mode") == "fast" or bool(marker.get("background_resume_refs"))
     for row in refs:
         reason = row.get("reason") if isinstance(row, dict) else None
         if reason == "foreground_turn_unsettled" and row.get("ref") == "gateway_admission":
             foreground.append(row)
-        elif fast and (reason == "model_call_retained"
+        elif allow_model_continuation and (reason == "model_call_retained"
                        or (reason == "bounded_call_retained" and row.get("purpose") == "model")):
             models.append(row)
         else:
@@ -217,12 +241,33 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict) -> dict:
               and marker.get("restart_mode") != "fast")
     settled = not cleanup.get("alive_threads") and not effective_background
     clean = not refs and (cleanup.get("drain_complete") is True or (bool(continuation) and settled))
-    allowed = (clean or forced) and not cleanup.get("cleanup_error")
-    status = ("forced_after_drain_timeout" if forced else "safe_model_handoff" if model_continuations else "clean_drain") if allowed else "incomplete"
+    background_resume = marker.get("background_resume_refs") or []
+    proven_lanes = {row["lane"] for row in background_resume if row.get("resume") is True and not row.get("curator")
+                    and (row.get("pending_wake") or row.get("reselect_lane") is True)}
+    proven_curators = {row["lane"] for row in background_resume if row.get("resume") is True and row.get("curator") is True
+                       and (row.get("curator_lease_id") or row.get("reselect_lane") is True)}
+    safe_background = bool(proven_lanes or proven_curators) and not cleanup.get("alive_threads") and all(
+        isinstance(row, dict) and (
+            (row.get("reason") in {"background_slice_running", "background_future_unsettled",
+                                   "background_model_worker_unsettled"} and row.get("ref") in proven_lanes)
+            or (row.get("reason") == "background_curator_future_unsettled" and row.get("ref") in proven_curators)
+        ) for row in refs
+    )
+    allowed = (clean or forced or safe_background) and not cleanup.get("cleanup_error")
+    status = "incomplete"
+    if allowed:
+        if forced:
+            status = "forced_after_drain_timeout"
+        elif safe_background:
+            status = "safe_background_handoff"
+        elif model_continuations:
+            status = "safe_model_handoff"
+        else:
+            status = "clean_drain"
     result = {**cleanup, "status": status, "handover_allowed": bool(allowed),
               "forced_after_drain_timeout": forced, "unresolved_operation_refs": refs,
               "continuation_refs": continuation,
-              **({"predecessor_exit_required": True} if model_continuations else {})}
+              **({"predecessor_exit_required": True} if model_continuations or safe_background else {})}
     identity = marker.get("old_process_identity")
     binding = ("request_id", "old_pid", "old_process_identity", "old_process_started_at")
 
@@ -279,6 +324,8 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict) -> dict:
         update_json_file_atomic(marker_path, publish)
         if not published:
             result.update(status="incomplete", handover_allowed=False, reason="restart_marker_changed")
+    if published and safe_background:
+        _report_background_handoff({**marker, "unresolved_operation_refs": [*refs, *model_continuations]})
     if not result["handover_allowed"]:
         home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
         notifications = append_restart_cancellation(marker, {"reason": "drain_incomplete", **receipt_fields}, home_root=home_root)
@@ -407,7 +454,10 @@ def safe_restart_from_cli(agent, paths) -> int | None:
     request_id = str((result.get("request") or {}).get("request_id") or "")
     receipt = result.get("restart_receipt") or restart_receipt(**restart_budget_options(config))
     print(f"已安排安全重启 request_id={request_id}。{render_restart_receipt(receipt)}", flush=True)
-    return _wait_for_cli_restart(paths, pid, request_id, _drain_wait_budget(receipt))
+    handover_budget = receipt["budgets"].get("handover_seconds")
+    return _wait_for_cli_restart(
+        paths, pid, request_id, _drain_wait_budget(receipt), separate_startup=handover_budget is not None,
+    )
 
 
 # LLM: 等待策略只从本次请求的有效回执推导：排空模式 drain_seconds=0 是“不限时排空”，返回 None，
@@ -415,6 +465,8 @@ def safe_restart_from_cli(agent, paths) -> int | None:
 # 函数用途: 计算终端等待排空阶段的总预算秒数，不限时返回 None。
 def _drain_wait_budget(receipt: dict) -> float | None:
     budgets = receipt["budgets"]
+    if "handover_seconds" in budgets:
+        return budgets["handover_seconds"]
     if receipt.get("mode") != "fast" and not budgets["drain_seconds"]:
         return None
     return budgets["turn_wait_seconds"] + budgets["drain_seconds"] + _STARTUP_WAIT_SECONDS
@@ -431,11 +483,11 @@ def _report_conflict(result: dict) -> None:
 # LLM: 新PID只是候选；出生身份由宿主取得，ready必须同时匹配原代次和本次request_id。
 # budget=None 时排空阶段不限时，仍观察取消/收尾失败；旧进程退出或新 PID 出现后进入独立的 120 秒接班就绪时限。
 # 函数用途: 复用控制入口同一就绪判据等待接班，取消/失败/缺引用均返回明确失败。
-def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | None) -> int:
+def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | None, *, separate_startup=False) -> int:
     deadline = None if budget is None else time.monotonic() + budget
+    observe_exit = deadline is None or separate_startup
     startup_deadline = None
-    while ((deadline is None or time.monotonic() < deadline)
-           and (startup_deadline is None or time.monotonic() < startup_deadline)):
+    while True:
         state = read_json_file(paths.state)
         drain = state.get("restart_drain") if isinstance(state.get("restart_drain"), dict) else {}
         if drain.get("request_id") == request_id and drain.get("phase") in {"cancelled", "cleanup_failed"}:
@@ -467,11 +519,13 @@ def _wait_for_cli_restart(paths, old_pid: int, request_id: str, budget: float | 
             if observation.state == "failed" or (state.get("pid") == new_pid and not state.get("restart_request_id")):
                 print("安全重启接班未通过同代就绪检查或缺少重启请求引用。", file=sys.stderr)
                 return 2
-        # 有限预算沿原合计时限；仅不限时排空需要在交接开始后另起接班时限。
-        if deadline is None and startup_deadline is None and ((new_pid and new_pid != old_pid)
-                                                              or not is_pid_alive(old_pid)):
-            startup_deadline = time.monotonic() + _STARTUP_WAIT_SECONDS
-        time.sleep(0.5)
+        now = time.monotonic()
+        if observe_exit and startup_deadline is None and ((new_pid and new_pid != old_pid) or not is_pid_alive(old_pid)):
+            startup_deadline = now + _STARTUP_WAIT_SECONDS
+        waiting_until = startup_deadline if startup_deadline is not None else deadline
+        if waiting_until is not None and now >= waiting_until:
+            break
+        time.sleep(0.5 if waiting_until is None else min(0.5, waiting_until - now))
     print("等待安全重启超时：Gateway 可能仍在排空，可用 my-agent gateway status 查看。", file=sys.stderr)
     return 2
 
@@ -502,32 +556,54 @@ def safe_stop_for_update(agent,paths,pid):
         return 2
     request_id=result['request']['request_id']
     receipt = result.get("restart_receipt") or restart_receipt(operation='stop_for_update', **restart_budget_options(agent.config))
-    budget = _drain_wait_budget(receipt)
+    budget = receipt.get('budgets', {}).get('handover_seconds')
+    if budget is None:
+        budget = _drain_wait_budget(receipt)
     deadline = None if budget is None else time.monotonic() + budget
     print('更新正在等待原回合和工具排空。' + render_restart_receipt(receipt), flush=True)
-    # 不限时排空只在原进程存活期间等待；进程退出、取消或收尾失败都会立即给出终局。
-    while deadline is None or time.monotonic() < deadline:
+    # 每次先核原代退出/取消，再按同一预算决定是否继续等待。
+    while True:
         state=read_json_file(paths.state)
         phase=state.get('restart_drain') or {}
         if phase.get('request_id')==request_id and phase.get('phase') in {'cancelled', 'cleanup_failed'}:
             _report_unsuccessful_drain({**phase, "restart_receipt": phase.get("restart_receipt") or state.get("restart_receipt")}, pid)
             return 2
-        if not is_pid_alive(pid):
-            # 退出事实不等于排空证明；只接受原请求/原 PID 的最终持久交接结果。
-            marker = read_json_file(restart_completed_path(paths))
-            cleanup = marker.get('cleanup_result') or {}
-            if (marker.get('request_id') == request_id and marker.get('old_pid') == pid
+        # 先核 PID 再读最终标记，避免先读到 pending、下一刻见 PID 已退而误拒。
+        alive = is_pid_alive(pid)
+        marker = read_json_file(restart_completed_path(paths))
+        cleanup = marker.get('cleanup_result') or {}
+        original = (marker.get('request_id') == request_id and marker.get('old_pid') == pid
                     and marker.get('operation') == 'stop_for_update'
                     and original_identity.get('start_time') is not None
                     and marker.get('old_process_identity') == original_identity
-                    and cleanup.get('status') == 'clean_drain' and cleanup.get('handover_allowed') is True):
+                    and cleanup.get('handover_allowed') is True)
+        safe_background = (cleanup.get('status') == 'safe_background_handoff'
+                           and cleanup.get('predecessor_exit_required') is True and marker.get('background_resume_refs'))
+        authorized = original and (cleanup.get('status') == 'clean_drain' or safe_background)
+        if not alive:
+            if authorized:
+                if safe_background:
+                    _report_background_handoff(marker)
                 return 0
             print('原进程已退出，但未取得本次完整排空证明，未更新。请用 my-agent gateway status 核验，'
                   '确认原进程退出后用 my-agent gateway start 恢复原版本；未知操作仍须沿原恢复流程处理。', file=sys.stderr)
             return 2
-        time.sleep(.25)
+        if deadline is None:
+            time.sleep(.25)
+            continue
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        time.sleep(min(.25, remaining))
     print('等待排空超时，未切换版本。请用 my-agent gateway status 核验当前实例。',file=sys.stderr)
     return 2
+
+
+def _report_background_handoff(marker: dict) -> None:
+    refs = marker.get("unresolved_operation_refs") or []
+    print(f"排空预算到期，以下未结后台工作沿原持久来源交接。"
+          f"request_id={marker.get('request_id')} blockers={json.dumps(refs, ensure_ascii=False)}",
+          file=sys.stderr, flush=True)
 
 
 def _report_unsuccessful_drain(drain: dict, pid: int) -> None:

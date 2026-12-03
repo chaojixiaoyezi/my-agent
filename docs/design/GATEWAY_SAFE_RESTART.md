@@ -152,9 +152,12 @@
 ### 6. 配置与开关
 
 - `gateway_restart_turn_wait_seconds`：第一段等回合自然结束的上限，参考 OpenClaw 默认 300 秒（Hermes 为 1800 秒安全阀）。
-- `gateway_restart_drain_timeout_seconds`：第二段只等执行中工具的上限，`0` 不限制，超时取消重启。
+- `gateway_restart_drain_timeout_seconds`：第二段只等执行中工具的阶段上限，`0` 只取消该阶段的单独限制。执行中的副作用工具未结清时取消重启。
+- `gateway_restart_handover_timeout_seconds`：回合、后台片与旧进程收尾共用的排空预算，默认 30 秒。接班进程的就绪另计。保存后重启 Gateway 生效。
+- 计划交接用剩余预算核对 HTTP 和插件关闭。关闭超时发布原进程的结构化阻塞，由它继续持有 PID 和清理责任。只有原关闭链退出后才释放旧实例。
+- 原 `gateway_restart_force_on_drain_timeout` 已退役。存量 YAML 仍可加载，可删除该键。交接依据本次可核实的原恢复义务，未知副作用继续保留待核实。
 - `enable_gateway_restart_tool`：是否给管理员代理注册 `restart_gateway`，默认开启。
-- 两项都写进 `agent_config.yaml` 中文注释与 `AgentConfig` 默认值。
+- 配置默认值与中文说明见 `AgentConfig` 和 `agent_config.yaml`。
 
 ### 7. 不做的事
 
@@ -251,12 +254,11 @@
 
 ## 2026-11-09 排空取消与不可逆收尾的边界
 
-原 Count0 排空在工具归零后、发表 drained 标记前，核同一 `BackgroundShutdown` 的原 future、执行片及准确 claim/attempt 操作责任。执行片 finished 不代表 operation 已结；UNKNOWN、未返回 future 或来源读取失败均撤销本次请求并重开原工具门，此时尚未调用后台 stop、关闭 HTTP 或停止服务循环。后续只能在原工作确实收尾后重新请求，不清账、不重放副作用。
+2026-12-03 更新：计划内重启和离线更新沿同一单调时钟预算等待前台回合、工具和后台片。排空期间停止接纳新工作，原片可在回合等待期收尾。后台预检先核原 future、执行片、claim、attempt 和操作账，全程不向原片发中断。无法确定写入责任、仍有提交、恢复来源无法读取，或仍有无法证明可续跑的后台片时，取消请求并恢复旧实例准入。
 
-调度循环在排空期间不再发起新工作，但已越过检查的提交或其它收尾错误仍可能在最后核收出现。因此前置核收不是最终 clean 证明，最终 cleanup 的原硬门保持。进入 cleanup 后无法承诺恢复旧服务；失败发表 `cleanup_failed` / `service_cleanup_started=true`，禁止接班。CLI 不再将其称为“原实例保持运行”，原 PID 消失也不单独授权离线更新：必须取得本次请求、原出生身份和 `stop_for_update` 的 clean_drain/handover_allowed 标记。
+到排空交接时，原会话片需有准确 claim、owner/会话车道、原待处理唤醒及已结清的写入责任。记忆整理需有同代仍在提取阶段的原租约与待处理原因代次。尚未启动的队列工作不曾领取业务来源，接班按原扫描重新选择。前置核验通过后先把准确阻塞清单和 `background_resume_refs` 写入原重启完成标记，再开始收尾。新实例在确认旧进程退出、最终 cleanup 允许交接后，通过原唤醒与租约恢复续跑。收尾遇到迟到的未知操作或其它硬阻塞时发表 `cleanup_failed`。离线更新要求请求号、旧 PID 和出生身份匹配，并取得 `clean_drain` 或 `safe_background_handoff`。应先用 `my-agent gateway status` 核验收尾失败，确认原进程退出后可用 `my-agent gateway start` 恢复原版本。UNKNOWN 副作用沿原证据合同处理。
 
-正式恢复路径是先用 `my-agent gateway status` 核验，确认原进程退出后通过 `my-agent gateway start` 恢复原版本。恢复服务不等于旧 UNKNOWN 操作已结清，操作仍沿原恢复与证据合同处理。该检查不强杀、不改变显式强制 restart 的原语义。
-
+旧安装的离线更新仍由当前已安装版本负责排空、核收和退场。首次从旧版本更新时使用该版本已有的安全停机协议，更新完成后的下一轮才执行上述交接策略。
 
 ### 已结束但未决执行片的日常复核
 

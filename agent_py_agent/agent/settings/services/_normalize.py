@@ -465,6 +465,7 @@ _RUNTIME_BOOL_FIELDS = (
     "enable_subagents", "enable_self_learning", "enable_self_map", "self_learning_include_background",
     "audit_enabled", "gateway_edge_identity_required", "owner_epoch_fence_enabled",
     "gateway_receipt_monthly_partitions",
+    "owner_heap_trim_full_gc",
 )
 
 

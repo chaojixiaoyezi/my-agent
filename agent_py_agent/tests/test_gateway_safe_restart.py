@@ -499,11 +499,9 @@ def test_restart_control_requires_admin_and_schedules_for_this_gateway(tmp_path)
     assert execute_restart_control(admin, None, command, paths=paths).message.startswith("已合并")
 
 
-# LLM: 显式关闭强制超时策略，继续验证原取消、开门与发起会话通知合同。
-# 函数用途: 验证非强制重启超时后仍正常服务并通知取消。
+# 执行中的副作用尚无退出证明时，超时仍打开准入并通知发起会话。
 def test_drain_timeout_cancels_restart_and_notifies_requester(tmp_path, monkeypatch):
-    agent = _agent(tmp_path, gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=1,
-                   gateway_restart_force_on_drain_timeout=False)
+    agent = _agent(tmp_path, gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=1)
     paths = gateway_paths(agent)
     paths.root.mkdir(parents=True, exist_ok=True)
     store = agent.conversation_store
@@ -777,12 +775,11 @@ def test_incident_background_slice_finishes_log_before_tool_drain(tmp_path, monk
     assert not worker.is_alive() and not errors
 
 
-# LLM: 长工具仍真实持有准入；restart按配置强制并保留计数，stop_for_update无论开关都必须取消。
-# 函数用途: 验证强制超时标记/事件透传、默认策略及离线更新的非强制边界。
-@pytest.mark.parametrize('operation,force,expected', [
-    ('restart', True, True), ('restart', None, True), ('restart', False, False), ('stop_for_update', True, False),
+# 真实工具未退时，旧强制配置也不能在计划内重启或更新中绕过原写入事实。
+@pytest.mark.parametrize('operation,force', [
+    ('restart', True), ('restart', None), ('restart', False), ('stop_for_update', True),
 ])
-def test_incident_handover_force_timeout_metadata(tmp_path, monkeypatch, operation, force, expected):
+def test_incident_handover_force_timeout_metadata(tmp_path, monkeypatch, operation, force):
     paths = _paths(tmp_path)
     config = SimpleNamespace(gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=.01)
     if force is not None:
@@ -804,15 +801,11 @@ def test_incident_handover_force_timeout_metadata(tmp_path, monkeypatch, operati
         assert entered.wait(2)
         result = handover.drain_for_requested_restart(context, {'pid': os.getpid()})
         assert restart_gate.executing_tool_count() == 1
-        if expected:
-            marker = read_json_file(service.restart_completed_path(paths))
-            assert result['restart'] == marker
-            assert marker['forced_after_drain_timeout'] is True and marker['executing_tools_at_exit'] == 1
-            assert restart_gate.tool_gate_closed() and service.restart_phase()['phase'] == 'exiting'
-        else:
-            assert result is None and not service.restart_completed_path(paths).exists()
-            assert not restart_gate.tool_gate_closed()
-            assert read_json_file(paths.state)['restart_drain']['reason'] == 'drain_timeout'
+        assert result is None and not service.restart_completed_path(paths).exists()
+        assert not restart_gate.tool_gate_closed()
+        drain = read_json_file(paths.state)['restart_drain']
+        assert drain['reason'] == 'drain_timeout' and drain['service_cleanup_started'] is False
+        assert drain['restart_receipt']['blockers']
     finally:
         release.set()
         worker.join(5)

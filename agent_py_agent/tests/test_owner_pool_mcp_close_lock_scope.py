@@ -106,14 +106,47 @@ def test_unrelated_owner_acquire_pin_and_publication_do_not_wait_on_evicted_mcp_
     assert not pool._pins
 
 
+class _ThreadOwnedLock:
+    """保留原锁的行为，并记录当前测试线程的持有深度。"""
+
+    def __init__(self, lock):
+        self._lock = lock
+        self._ownership = threading.local()
+
+    def acquire(self, *args, **kwargs):
+        acquired = self._lock.acquire(*args, **kwargs)
+        if acquired:
+            self._ownership.depth = getattr(self._ownership, "depth", 0) + 1
+        return acquired
+
+    def release(self):
+        self._lock.release()
+        self._ownership.depth -= 1
+
+    def held_by_current_thread(self):
+        return bool(getattr(self._ownership, "depth", 0))
+
+    def __enter__(self):
+        self.acquire()
+        return self
+
+    def __exit__(self, *_exc):
+        self.release()
+
+
 def test_repin_during_inflight_close_waits_for_close_event_and_reopens_after_close(tmp_path) -> None:
     close_entered = threading.Event()
     allow_close = threading.Event()
     pin_waiting = threading.Event()
     events: list[str] = []
 
+    def assert_lock_external():
+        assert not pool._mcp_lifecycle_lock.held_by_current_thread()
+        assert not pool._lock.held_by_current_thread()
+
     def on_close(agent):
         if agent.owner_id == "u1":
+            assert_lock_external()
             events.append("close_start")
             if events.count("close_start") == 1:
                 close_entered.set()
@@ -122,13 +155,12 @@ def test_repin_during_inflight_close_waits_for_close_event_and_reopens_after_clo
 
     def on_reopen(agent):
         if agent.owner_id == "u1":
-            assert pool._mcp_lifecycle_lock.acquire(blocking=False)
-            pool._mcp_lifecycle_lock.release()
-            assert pool._lock.acquire(blocking=False)
-            pool._lock.release()
+            assert_lock_external()
             events.append("reopen")
 
     pool, _ = _make_pool(tmp_path, max_agents=2, on_close=on_close, on_reopen=on_reopen)
+    pool._lock = _ThreadOwnedLock(pool._lock)
+    pool._mcp_lifecycle_lock = _ThreadOwnedLock(pool._mcp_lifecycle_lock)
     u1_owner = OwnerIdentity.provider_user("feishu", "u1")
     u1_agent = pool.get(u1_owner)
     pool.get(OwnerIdentity.provider_user("feishu", "u2"))

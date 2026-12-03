@@ -512,9 +512,7 @@ enable_memory_search_tool: true
 #   再让新的副作用工具停在开跑前、等执行中的工具跑完，然后换一个新进程接班；停在半路的回合由新进程自动续跑，
 #   重启完成后会给发起的会话发一条“重启已完成、不要再次重启”的通知。普通用户和群的代理没有这个工具。
 #   安排重启不会再弹审批：只有本机管理员的主会话能看到并调用该工具（子代理、普通用户和群都没有）；需要人工把关时把本项设为 false，改用终端 my-agent gateway restart 或 /restart。
-#   安排之后不会立刻换进程：先等在跑的回合，最多 gateway_restart_turn_wait_seconds 秒，到时没跑完的回合停在下一个
-#   副作用工具前、由新进程续跑；再等执行中的副作用工具跑完，最多 gateway_restart_drain_timeout_seconds 秒，超时就取消
-#   这次重启、不强杀。
+#   先在共享排空期限内等待回合和后台片。到点时报告未结项，只有存在可核实恢复标记的后台工作可移交。
 # - false：不注册该工具；需要重启时由管理员在终端执行 my-agent gateway restart 或使用 /restart。
 enable_gateway_restart_tool: true
 
@@ -689,6 +687,10 @@ owner_agent_pool_max_agents: auto
 # 身份、会话、记忆保存在磁盘；新消息按需重建。被动状态轮询不延长空闲时间。
 # 同时作为事件中心主题的空闲逐出时间。
 owner_agent_idle_seconds: 60.0
+# 默认由解释器回收循环引用。需要时可在维护车道显式做完整 GC，保存后重启 Gateway 生效。
+owner_heap_trim_full_gc: false
+# 堆归还允许占用的时间比例，范围大于 0 至 1，默认 0.01（1%）。
+owner_heap_trim_max_duty_ratio: 0.01
 # 是否启用 owner 激活代次栅栏。激活时代次总是加 1 并记录在认领上；true 时带旧代次的认领与终态写入被拒绝（STALE_OWNER_EPOCH），为迁移和故障转移做准备；false 时只记录不拦截。改文件后下一次终态写入即生效，不用重启。
 owner_epoch_fence_enabled: false
 # 会话 Actor 调度线程数，0~64。0 表示关闭，stop/steer/受理沿用原锁路径；大于 0 时每个会话一个邮箱，控制消息先于新提问处理。改动需重启 Gateway。
@@ -716,11 +718,11 @@ background_owner_wake_rescan_seconds: 120
 # CLI/TUI 等待 Gateway 就绪的最长秒数。TUI 会先显示连接状态再后台探测；默认 3 秒，
 # 避免 Gateway 未启动时让用户面对长时间空白或无响应。
 gateway_ready_timeout_seconds: 3
-# Gateway 安全重启（restart_gateway 工具、/restart）：
-# - gateway_restart_turn_wait_seconds：第一段，停领新请求后等在跑回合结束的上限秒数；超时后进入第二段，
-#   回合停在下一个副作用工具之前，由接班进程续跑。0 表示不等回合、直接进入第二段。
-# - gateway_restart_drain_timeout_seconds：第二段，等执行中的副作用工具跑完的上限秒数，0 表示不限；
-#   超时就取消这次重启、恢复正常服务，不强杀任何工具。
+# Gateway 安全重启（restart_gateway 工具、/restart）和离线更新共用排空期限。
+# 到期保留可核实的原恢复标记并报告剩余工作，新进程冷启动另计。保存后重启 Gateway 生效。
+gateway_restart_handover_timeout_seconds: 30.0
+# - gateway_restart_turn_wait_seconds 限制停领新请求后等待已有回合的阶段时间，0 直接进入下一段。
+# - gateway_restart_drain_timeout_seconds 限制等待执行中工具的阶段时间，0 使用共享排空期限的剩余量。
 # - gateway_restart_cooldown_seconds：两次安全重启之间的最短间隔秒数，0 表示不限。
 #   另有固定防循环：同一会话 10 分钟内最多安排 3 次重启。
 gateway_restart_turn_wait_seconds: 300
@@ -728,11 +730,8 @@ gateway_restart_turn_wait_seconds: 300
 gateway_restart_mode: fast
 # fast 副作用关口的排空预算秒数，必须为正数，不包含新进程冷启动；未知副作用保留原操作待核对。
 gateway_restart_fast_timeout_seconds: 2.0
-# 安全重启第二段最多等执行中的副作用工具跑完多少秒；0 表示不限。
-# 长任务多、希望重启更温和时可以调大。
+# 等待执行中工具的阶段上限，实际等待受共享排空期限约束。
 gateway_restart_drain_timeout_seconds: 600
-# 安全重启第二段等待超时后，是否仍强制交接换新进程（默认 true，防止极少数卡死工具导致每日定时重启连续失效；设为 false 则超时取消本次重启）。
-gateway_restart_force_on_drain_timeout: true
 # 两次安全重启 Gateway 之间必须间隔的最少秒数。
 # 用来防止反复重启形成死循环；冷却期内提交的重启请求会被直接拒绝并提示正在冷却。
 # 只有你觉得重启太频繁或希望更快地连续重启时才需要调整；写成 `0` 表示不设冷却间隔。

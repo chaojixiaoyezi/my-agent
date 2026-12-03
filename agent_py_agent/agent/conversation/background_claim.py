@@ -32,7 +32,7 @@ from .control_commands import (
     conversation_request_interrupt_name,
     session_task_interrupt_name,
 )
-from .models import BackgroundMainAgentReport
+from .models import BackgroundMainAgentReport, WakeSignal
 from .run_claim import ConversationRunClaimHeartbeat, conversation_claim_interrupt_name
 from .store_io import now
 from .wake_poison import (
@@ -99,6 +99,7 @@ class BackgroundClaimDependencies:
     pending_delivery: Callable[[dict], bool] | None = field(default=None, kw_only=True)
     after_slice: Callable[[str], None] | None = field(default=None, kw_only=True)
     failed_root_admission: Callable[[dict, dict], bool | None] | None = field(default=None, kw_only=True)
+    restart_pending_wake: Callable[[str], object] | None = field(default=None, kw_only=True)
 
 
 # LLM: 子代理归属必须来自调用方的 canonical 查询；此回执不调用主模型，也不替孩子续跑。
@@ -336,7 +337,10 @@ def run_with_heartbeat(
                 from .background_shutdown import observe_background_claim
                 from .claim_execution_binding import current_claim_execution
 
-                observe_background_claim(current_claim_execution())
+                signal = kwargs.get("wake_signal")
+                observe_background_claim(
+                    current_claim_execution(), pending_wakes=_restart_pending_wake_readers(dependencies, signal),
+                )
                 if is_interrupted():
                     raise InterruptedError("后台工作片已被中断")
                 return _run_once_with_bound_turn_check(dependencies, kwargs)
@@ -384,6 +388,18 @@ def run_with_heartbeat(
             from .claim_execution_binding import current_claim_execution
 
             finish_background_claim(current_claim_execution())
+
+
+def _restart_pending_wake_readers(dependencies, signal):
+    if dependencies.restart_pending_wake is None or not isinstance(signal, WakeSignal):
+        return ()
+    batch = signal.metadata.get("batched_wake_signal_ids")
+    ids = [signal.wake_signal_id]
+    if isinstance(batch, list):
+        ids.extend(batch)
+    if any(not isinstance(wake_id, str) or not wake_id or "/" in wake_id or "\\" in wake_id for wake_id in ids):
+        return ()
+    return tuple((wake_id, dependencies.restart_pending_wake) for wake_id in dict.fromkeys(ids))
 
 
 # LLM: 只在准入码属于 _SOURCE_FINISHED_ADMISSIONS 时调用 retire_source（与 terminal_task_link 同一条结案路径，不另起 mark_handled）；

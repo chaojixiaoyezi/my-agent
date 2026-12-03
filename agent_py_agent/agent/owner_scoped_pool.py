@@ -88,6 +88,8 @@ def _pool_make_room_locked(pool, *, hard: bool, extra: int = 1, exclude: tuple |
             return False, ready
         table, key, agent = victim
         table.pop(key)
+        if table is pool._hard_agents:
+            pool._idle_scan.pop(key, None)
         pool._last_used.pop(key, None)
         ready.extend(pool._retire_agent_locked(agent))
     return True, ready
@@ -135,6 +137,7 @@ def _pool_reload_owner_locked(pool, key: tuple, *, hard: bool) -> list[Any]:
             ready.extend(evicted)
         if replace:
             pool._hard_agents.pop(key, None)
+            pool._idle_scan.pop(key, None)
             pool._soft_agents.pop(key, None)
             pool._last_used.pop(key, None)
             ready.extend(pool._retire_agent_locked(existing))
@@ -339,6 +342,8 @@ class OwnerScopedAgentPool:
             channel_runtime_health_provider=channel_runtime_health_provider,
         )
         self._hard_agents: OrderedDict[tuple, Any] = OrderedDict()
+        # 扫描独立轮转，读取空闲候选不改变容量逐出的 LRU。
+        self._idle_scan: OrderedDict[tuple, None] = OrderedDict()
         self._soft_agents: OrderedDict[tuple, Any] = OrderedDict()
         self._lock = threading.Lock()
         self._mcp_lifecycle_lock = threading.RLock()
@@ -362,7 +367,7 @@ class OwnerScopedAgentPool:
             with self._mcp_lifecycle_lock:
                 ready = _pool_reload_owner_locked(self, key, hard=hard)
             self._close_retired_agents(ready)
-        hit = self._get_cached(key, hard=hard, pin=pin)
+        hit = self._get_cached(key, hard=hard, pin=pin, touch=touch)
         try:
             if hit is not None and _missing_owner_home(hit) is not None:
                 if pin:
@@ -378,7 +383,7 @@ class OwnerScopedAgentPool:
                             force_reload = True
                             logger.warning("OWNER_HOME_RECREATED owner=%s path=%s", key, missing_path)
                             ready = _pool_reload_owner_locked(self, key, hard=hard)
-                        hit = self._get_cached(key, hard=hard, pin=pin)
+                        hit = self._get_cached(key, hard=hard, pin=pin, touch=touch)
                         if hit is not None and _missing_owner_home(hit) is not None:
                             _restore_cached_owner_home(self, owner, hit)
                 finally:
@@ -388,9 +393,10 @@ class OwnerScopedAgentPool:
                 if not hard and not self._room_for_soft():
                     return None
                 hit = self._build_once(key, owner, hard=hard, pin=pin)
-            with self._lock:
                 if hit is not None and touch:
-                    self._last_used[key] = time.monotonic()
+                    with self._lock:
+                        if self._hard_agents.get(key) is hit or self._soft_agents.get(key) is hit:
+                            self._last_used[key] = time.monotonic()
             self._require_pool_owner(owner)
         except BaseException:
             if pin and hit is not None:
@@ -563,15 +569,52 @@ class OwnerScopedAgentPool:
     # LLM: 保留原时刻/身份CAS及pin拒绝条件；引用移除后统一判退役，MCP关闭不能持池锁。
     # 函数用途: 回收同一空闲版本并清理其MCP资源，防止与新消息争用。
     def evict_idle(self, key: tuple, agent: Any, touched_at: float) -> bool:
-        with self._lock:
+        if self.detach_idle(key, agent, touched_at) is None:
+            return False
+        self.close_idle([agent])
+        return True
+
+    def idle_scan_count(self) -> int:
+        if not self._lock.acquire(blocking=False):
+            return 0
+        try:
+            return len(self._idle_scan)
+        finally:
+            self._lock.release()
+
+    def scan_idle(self, cutoff: float):
+        """前进一个轮转位置，返回键与可进一步复核的对象版本。"""
+        if not self._lock.acquire(blocking=False):
+            return None
+        try:
+            if not self._idle_scan:
+                return None
+            key = next(iter(self._idle_scan))
+            self._idle_scan.move_to_end(key)
+            agent = self._hard_agents[key]
+            touched = self._last_used.get(key, 0.0)
+            candidate = None if touched > cutoff or self._pins.get(id(agent)) else (key, agent, touched)
+            return key, candidate
+        finally:
+            self._lock.release()
+
+    def detach_idle(self, key: tuple, agent: Any, touched_at: float, *, blocking=True) -> Any | None:
+        """在池锁内逐出同一版本，关闭由调用方在锁外交给维护车道。"""
+        if not self._lock.acquire(blocking=blocking):
+            return None
+        try:
             if (self._hard_agents.get(key) is not agent or self._pins.get(id(agent))
                     or self._last_used.get(key, 0.0) != touched_at):
-                return False
+                return None
             self._hard_agents.pop(key)
+            self._idle_scan.pop(key, None)
             self._last_used.pop(key, None)
-            ready = self._retire_agent_locked(agent)
-        self._close_retired_agents(ready)
-        return True
+            return agent
+        finally:
+            self._lock.release()
+
+    def close_idle(self, detached) -> None:
+        self._close_retired_agents(detached)
 
     # LLM: Read-only polling may inspect an already-loaded owner, but it must not
     # create, promote, or LRU-touch an Agent. Real ingress/control paths continue
@@ -593,12 +636,9 @@ class OwnerScopedAgentPool:
     def get_cached_only(self, owner: Any, *, hard: bool = True, touch: bool = True) -> Any | None:
         self._require_pool_owner(owner)
         key = (owner.provider, owner.owner_kind, owner.owner_id)
-        hit = self._get_cached(key, hard=hard)
+        hit = self._get_cached(key, hard=hard, touch=touch)
         if hit is None or _missing_owner_home(hit) is not None:
             return None
-        if touch:
-            with self._lock:
-                self._last_used[key] = time.monotonic()
         self._require_pool_owner(owner)
         return hit
 
@@ -611,29 +651,26 @@ class OwnerScopedAgentPool:
 
     # LLM: Cache lookup, soft promotion and optional lease transfer share one mutex acquisition, before any evictor can observe the result.
     # 函数用途: 命中缓存时同步登记租用，不留下get返回后再pin的空窗。
-    def _get_cached(self, key: tuple, *, hard: bool, pin: bool = False) -> Any | None:
+    def _get_cached(self, key: tuple, *, hard: bool, pin: bool = False, touch: bool = False) -> Any | None:
         with self._lock:
-            if hard:
-                existing = self._hard_agents.get(key)
-                if existing is not None:
-                    self._hard_agents.move_to_end(key)  # LRU touch
-                    return self._pin_result_locked(existing, pin=pin)
-                existing = self._soft_agents.pop(key, None)
-                if existing is not None:
-                    # 软 owner 重新以硬身份被请求 → 升级(软表删除,硬表登记)
-                    self._hard_agents[key] = existing
-                    self._hard_agents.move_to_end(key)
-                    return self._pin_result_locked(existing, pin=pin)
-                return None
-            existing = self._soft_agents.get(key)
-            if existing is not None:
-                self._soft_agents.move_to_end(key)
-                return self._pin_result_locked(existing, pin=pin)
-            existing = self._hard_agents.get(key)
-            if existing is not None:
-                self._hard_agents.move_to_end(key)  # 已硬不降级,只刷新活跃位置
-                return self._pin_result_locked(existing, pin=pin)
-            return None
+            primary = self._hard_agents if hard else self._soft_agents
+            secondary = self._soft_agents if hard else self._hard_agents
+            existing = primary.get(key)
+            if existing is None:
+                existing = secondary.get(key)
+                if existing is None:
+                    return None
+                if hard:
+                    secondary.pop(key)
+                    primary[key] = existing
+                    self._idle_scan[key] = None
+                else:
+                    primary = secondary
+            primary.move_to_end(key)
+            if touch:
+                # 访问与空闲摘除在同一把锁上裁决；避免目录校验期间沿用旧空闲时刻。
+                self._last_used[key] = time.monotonic()
+            return self._pin_result_locked(existing, pin=pin)
 
     # LLM: Caller must hold the pool mutex and retain this result in a cache table; no lifecycle IO or reopening is needed.
     # 函数用途: 在缓存仍持有对象时登记一个租用，供命中和构建发布共用。
@@ -666,6 +703,8 @@ class OwnerScopedAgentPool:
                     self._last_used[key] = time.monotonic()
                     target = self._hard_agents if hard else self._soft_agents
                     target[key] = agent
+                    if hard:
+                        self._idle_scan[key] = None
                     target.move_to_end(key)
                     # 同对象换键的旧引用不能导致仍在池的对象被关闭。
                     result = agent
@@ -848,15 +887,21 @@ class ActiveOwnerRegistry:
 
     # LLM: 只移除检查开始前的身份版本；新入站/持久唤醒登记优先，不被旧空闲扫描抹掉。
     # 函数用途: 释放空闲用户的后台轮询登记，磁盘身份和历史保留。
-    def discard_idle(self, key: tuple, touched_at: float) -> bool:
-        with self._lock:
+    def discard_idle(self, key: tuple, touched_at: float, *, detach=None, blocking=True) -> bool:
+        if not self._lock.acquire(blocking=blocking):
+            return False
+        try:
             if self._recorded_at.get(key, 0.0) > touched_at:
+                return False
+            if detach is not None and not detach():
                 return False
             self._hard.pop(key, None)
             self._soft.pop(key, None)
             self._recorded_at.pop(key, None)
             self._activity_at.pop(key, None)
             return True
+        finally:
+            self._lock.release()
 
     def snapshot(self) -> list[Any]:
         """全部在表 owner(硬先软后),按 LRU 活跃序。"""

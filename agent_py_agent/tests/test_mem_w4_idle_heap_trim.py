@@ -1,6 +1,6 @@
 from __future__ import annotations
 
-# LLM: MEM-W4 只在空闲 owner 实例确实被逐出后做一次 gc + glibc malloc_trim(0)，每个 owner_agent_idle_seconds 周期最多一次；
+# LLM: MEM-W4 只在空闲 owner 实例确实被逐出后进行 glibc 堆归还，显式全量 GC 由配置开启，每个 owner_agent_idle_seconds 周期最多一次；
 #   非 Linux 或无 malloc_trim 时静默跳过。回收数量、返回值与任何业务状态都不能因此改变。
 # 模块用途: 回归保护逐出后的堆归还时机、限频与失败安全（实测 10 个长任务逐出后再归还约 20 MB）。
 import ctypes
@@ -33,12 +33,15 @@ class _Probe:
 # 函数用途: 核对执行时机与按 owner_agent_idle_seconds 的限频。
 def test_trim_runs_once_per_idle_window(monkeypatch):
     probe = _Probe(monkeypatch)
-    clock = iter([100.0, 130.0, 161.0])
-    monkeypatch.setattr(owner_retention.time, "monotonic", lambda: next(clock))
-    supervisor = types.SimpleNamespace()
+    clock = [100.0]
+    monkeypatch.setattr(owner_retention.time, "monotonic", lambda: clock[0])
+    config = types.SimpleNamespace(owner_heap_trim_full_gc=True)
+    supervisor = types.SimpleNamespace(_base_agent=types.SimpleNamespace(config=config))
     owner_retention._trim_heap_after_release(supervisor, 60.0)
+    clock[0] = 130.0
     owner_retention._trim_heap_after_release(supervisor, 60.0)
     assert (probe.gc_calls, probe.trim_args) == (1, [0])
+    clock[0] = 161.0
     owner_retention._trim_heap_after_release(supervisor, 60.0)
     assert (probe.gc_calls, probe.trim_args) == (2, [0, 0])
 
@@ -76,7 +79,7 @@ def test_glibc_malloc_trim_lookup_on_this_platform():
         assert found is None or callable(found)
 
 
-# LLM: 端到端经过 release_idle_owner_agents：释放 0 个时不 gc/trim；释放 1 个时恰好一次，返回值不变。
+# LLM: 端到端经过 release_idle_owner_agents：释放 0 个时不 trim；释放 1 个时 trim 恰好一次且默认跳过显式 GC，返回值不变。
 # 函数用途: 核对回收入口只在确实逐出实例后触发堆归还。
 def test_release_idle_owner_agents_triggers_trim_only_after_eviction(monkeypatch):
     from agent_py_agent.agent import owner_wake_discovery
@@ -108,4 +111,4 @@ def test_release_idle_owner_agents_triggers_trim_only_after_eviction(monkeypatch
     assert (probe.gc_calls, probe.trim_args) == (0, [])
     supervisor._owner_pool = _Pool([(("web", "user", "u1"), agent, 1.0)])
     assert owner_retention.release_idle_owner_agents(supervisor) == 1
-    assert (probe.gc_calls, probe.trim_args) == (1, [0])
+    assert (probe.gc_calls, probe.trim_args) == (0, [0])

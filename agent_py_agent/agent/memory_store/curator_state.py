@@ -331,6 +331,10 @@ class MemoryCuratorStateStore:
     # LLM: read hook 便于测试注入，生产读取仍走同一严格 parser。
     # 函数用途: 在持锁临界区读取 state。
     def _load_unlocked(self) -> MemoryCuratorState:
+        return self.include_compact_wake(self.restart_lease_snapshot())
+
+    def restart_lease_snapshot(self) -> MemoryCuratorState:
+        """读取原原子状态与隔离标记，避免排空观察占用写锁；调用方不得用快照签发租约。"""
         # LLM: 损坏隔离哨兵存在时 fail-closed：load/request/acquire/commit 全部拒行,
         # 绝不写空 state、不接管 lease、不推进 cursor,等待人工恢复。
         if self._sentinel_path().exists():
@@ -349,7 +353,7 @@ class MemoryCuratorStateStore:
             raise CuratorStateCorruptError(
                 "memory curator state failed schema validation", error_class="schema_invalid"
             ) from exc
-        return self.include_compact_wake(state)
+        return state
 
     # LLM: 损坏 state 被原子 rename 到 quarantine/ 并写哨兵; 原文件保留为不可变副本
     # (含 cursor/lease/pending), 人工恢复可从副本取回权威游标, 绝不自动从头重跑。

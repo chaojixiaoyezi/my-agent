@@ -5001,8 +5001,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
 def _snapshot_status_details(home, store, thread, scope, config, path_config, *, active,
                              background_target, live_subagents, subagents_proven, thread_proven):
     """从已认证 owner 资源读取展示字段，某个存储失败时仍保留其余类别。"""
+    from ..conversation.agent_activity import open_readonly_subagent_activity
     from ..conversation.im_task_status import snapshot_im_task_status
-    from ..subagents.services.persistence.service import SubAgentPersistenceService
     from .schedule_control import snapshot_monitor_counts
 
     details = {"monitors": None, "model_name": None, "im_task_status": None, "durable_work": None, "subagents": None}
@@ -5021,7 +5021,7 @@ def _snapshot_status_details(home, store, thread, scope, config, path_config, *,
         pass
     try:
         workspace = Path(runtime_paths_for_agent(path_config, home.owner_home_dir, home)["subagent_workspace"])
-        children = SubAgentPersistenceService(SimpleNamespace(workspace=workspace), read_only=True)
+        children = open_readonly_subagent_activity(workspace)
         details["im_task_status"] = snapshot_im_task_status(home, config, store, children, thread, scope)
         request_ids = [_record_id(active), _record_id(active.linked_request) if active else ""]
         if background_target is not None:
@@ -5037,56 +5037,22 @@ def _snapshot_status_details(home, store, thread, scope, config, path_config, *,
 
 
 def _snapshot_subagent_counts(children, thread, home, request_ids, live_subagents, store):
-    from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
-    from ..subagents.services.persistence.run_index import request_selection
-    from ..subagents.services.persistence.service import task_from_payload
+    from ..conversation.agent_activity import read_conversation_subagent_runs
 
-    # 按当前执行身份点查索引，再用规范记录复核归属和成员关系。
-    direct = {link.task_id: payload for link, payload in live_subagents}
-    if not request_ids:
-        request_ids = tuple(dict.fromkeys(
-            identifier
-            for payload in direct.values()
-            for identifier in (payload.get("root_id"), payload["attributes"].get(CONVERSATION_REQUEST_ID_ATTR))
-            if isinstance(identifier, str) and identifier
-        ))
-    ids = set(direct)
-    selections = []
-    if request_ids and _spool_folder_absent(children.workspace) is not True:
-        owner = SimpleNamespace(conversation_store=store)
-        for request in request_ids:
-            scope_ids, request_key, epoch = request_selection(owner, request)
-            candidate_ids = children.run_index.request_ids(
-                scope_ids, request_key, epoch, limit=_STATUS_VIEW_MAX_TASK_LINKS,
-            )
-            selections.append((scope_ids, request_key, epoch))
-            ids.update(candidate_ids)
-            if len(ids) > _STATUS_VIEW_MAX_TASK_LINKS:
-                return None
-    if not ids:
-        return _SubagentStatusCounts(0, 0, 0, 0)
-    if thread is None:
-        return None
-    runs = []
-    for run_id in ids:
-        if not is_opaque_id(run_id, kind="run_id"):
+    def read_payload(run_id):
+        if thread is None:
             return None
-        payload = direct.get(run_id) or _read_status_subagent_canonical_payload(
+        return _read_status_subagent_canonical_payload(
             task_id=run_id, thread=thread, subagent_workspace=children.workspace,
             owner_home_dir=home.owner_home_dir, owner_id=home.owner_id, allow_unbound_thread=True,
         )
-        if payload is None or payload.get("owner") != home.owner_id:
-            return None
-        run = task_from_payload(payload)
-        if run_id not in direct:
-            attrs = run.attributes
-            lineage = {run.id, run.root_id, run.parent_id, attrs.get("conversation_task_id")}
-            if not any((lineage & scope_ids or attrs.get(CONVERSATION_REQUEST_ID_ATTR) == request_key)
-                       and (epoch is None or epoch == attrs.get("audit_run_epoch", 0))
-                       for scope_ids, request_key, epoch in selections):
-                return None
-        runs.append(run)
-    return _count_subagent_statuses(runs)
+
+    runs = read_conversation_subagent_runs(
+        children, store=store, owner_id=home.owner_id, request_ids=request_ids,
+        live_subagents=live_subagents, read_payload=read_payload,
+        workspace_absent=_spool_folder_absent(children.workspace) is True, limit=_STATUS_VIEW_MAX_TASK_LINKS,
+    )
+    return _count_subagent_statuses(runs) if runs is not None else None
 
 
 def _snapshot_task_status(state, facts, *, details):

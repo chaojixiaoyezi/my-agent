@@ -30,6 +30,7 @@ import time
 import traceback
 from collections.abc import Callable
 from contextlib import ExitStack
+from contextvars import copy_context
 from dataclasses import dataclass, replace
 from pathlib import Path
 
@@ -94,6 +95,7 @@ from ..agent.gateway_parts.recovery import (
     _RecoveryContext,
     recover_gateway_processing_slice,
 )
+from ..agent.gateway_parts.restart_service import _POLL_SECONDS as _RESTART_POLL_SECONDS
 from ..agent.gateway_parts.restart_service import measure_restart_startup, restart_startup_timing
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
 from ..agent.gateway_parts.standalone_stop import record_standalone_stop
@@ -575,6 +577,7 @@ class _GatewayHostStop(threading.Event):
         super().__init__()
         self.cancel_active = True
         self.planned_handover = False
+        self.pending_http_stop: threading.Thread | None = None
         self._dispatch_stop_lock = threading.Lock()
         self._dispatch_stop_callbacks: dict[object, Callable[[], None]] = {}
         self._snapshot_lock = threading.Lock()
@@ -810,7 +813,7 @@ def _join_gateway_loops(request: GatewayRunCleanupRequest) -> list[str]:
         "background": request.background_thread,
     }
     # 同一轮收尾共用预算，避免三个挂起循环把两秒放大为六秒。
-    deadline = time.monotonic() + 2.0
+    deadline = time.monotonic() + _gateway_cleanup_wait(request, _NONBLOCKING_DRAIN_SECONDS)
     for thread in threads.values():
         if thread.ident is None:
             # 未启动的线程（HTTP bind 失败时 heartbeat 线程还没 start）不能 join
@@ -845,7 +848,12 @@ _NONBLOCKING_DRAIN_SECONDS = 2.0
 #   等不到也照常收尾。取消与等待各在自己的 try 里：取消在前、内容与原来相同，执行器模块导入或等待出错都不能跳过取消。
 #   两步失败各走脱敏诊断，分别标记 gateway_decision_cancel_failed 与 gateway_decision_drain_failed，并继续收尾。
 # 函数用途: Gateway 停止时取消本进程在途的决策请求，并有界等待后台 observe 调用落账。
-def _cancel_active_decisions(_request: GatewayRunCleanupRequest) -> None:
+def _gateway_cleanup_wait(request, maximum):
+    background = getattr(getattr(request, "context", None), "background_shutdown", None)
+    return background.restart_cleanup_wait(maximum) if hasattr(background, "restart_cleanup_wait") else maximum
+
+
+def _cancel_active_decisions(request: GatewayRunCleanupRequest) -> None:
     try:
         from ..agent.conversation.decision_policy import cancel_active_decisions_for_shutdown
 
@@ -855,7 +863,7 @@ def _cancel_active_decisions(_request: GatewayRunCleanupRequest) -> None:
     try:
         from ..agent.conversation.decision_observe_nonblocking import wait_nonblocking_idle
 
-        wait_nonblocking_idle(_NONBLOCKING_DRAIN_SECONDS)
+        wait_nonblocking_idle(_gateway_cleanup_wait(request, _NONBLOCKING_DRAIN_SECONDS))
     except Exception as exc:  # noqa: BLE001 - 等待落账只是尽力而为，出错不能影响取消或中断收尾
         _print_gateway_loop_error("gateway_decision_drain_failed", "shutdown", exc)
 
@@ -882,7 +890,7 @@ def _flush_decision_reach_counts() -> None:
 # 函数用途: Gateway 停止时收尾三条循环、结清在途模型调用、清理 pid/停止请求并写出是否完整排空的状态。
 # 同时核对服务循环、后台片 finally 与物理模型退出，超预算仍保留未完成状态。
 # 函数用途: 汇总本次真实服务收尾，后台未退或未结时不能仅凭循环结束签排空。
-def _configure_owner_capacity_maintenance(context, *, running) -> bool:
+def _configure_owner_capacity_maintenance(context, *, running, timeout=_NONBLOCKING_DRAIN_SECONDS) -> bool:
     home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
     if home_root is None:
         return True
@@ -896,19 +904,70 @@ def _configure_owner_capacity_maintenance(context, *, running) -> bool:
         return True
     host = getattr(context.agent, "_owner_capacity_maintenance_host", None)
     return configure_owner_capacity_maintenance(home_root, running=False, host=host,
-                                                timeout=_NONBLOCKING_DRAIN_SECONDS)
+                                                timeout=timeout)
 
 
-def _join_owner_capacity_maintenance(context, alive_threads: list[str]) -> None:
-    if not _configure_owner_capacity_maintenance(context, running=False):
+def _join_owner_capacity_maintenance(request, alive_threads: list[str]) -> None:
+    if not _configure_owner_capacity_maintenance(request.context, running=False,
+                                                timeout=_gateway_cleanup_wait(request, _NONBLOCKING_DRAIN_SECONDS)):
         alive_threads.append("subagent-owner-capacity")
+
+
+def _stop_http_for_handover(
+    request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop,
+) -> dict[str, object] | None:
+    """给整条 HTTP 和插件停机链限时，超时后仍由原 Gateway 持有收尾责任。"""
+    started_at = time.monotonic()
+    no_handover_deadline = float("inf")
+    remaining = _gateway_cleanup_wait(request, no_handover_deadline)
+    if remaining == no_handover_deadline:
+        remaining = _NONBLOCKING_DRAIN_SECONDS
+    else:
+        # 给同一截止时间内的回执发布和已有轮询留出一个轮询间隔。
+        remaining -= min(_RESTART_POLL_SECONDS, remaining / 2)
+    deadline = started_at + remaining
+    finished_at = None
+    error_type = None
+
+    def stop_http():
+        nonlocal finished_at, error_type
+        try:
+            internal_wait = min(_NONBLOCKING_DRAIN_SECONDS, max(0.0, deadline - time.monotonic()))
+            request.http_server.stop(timeout=internal_wait)
+        except BaseException as exc:  # noqa: BLE001 - 后台异常必须交还原宿主，不能显示成停止成功。
+            error_type = type(exc).__name__
+        finally:
+            finished_at = time.monotonic()
+
+    # 插件关闭可能在进程退出与资源账写入之间等待，旧进程必须等原关闭链跑完。
+    worker = threading.Thread(target=copy_context().run, args=(stop_http,),
+                              name="gateway-http-handover-stop", daemon=False)
+    worker.start()
+    host_stop.pending_http_stop = worker
+    worker.join(timeout=max(0.0, deadline - time.monotonic()))
+    if worker.is_alive() or finished_at is None or finished_at > deadline:
+        reason = "http_shutdown_deadline_exceeded"
+    elif error_type is not None:
+        reason = "http_shutdown_failed"
+    else:
+        host_stop.pending_http_stop = None
+        return None
+    ref = {
+        "reason": reason,
+        "ref": "gateway_http_server.stop",
+        "side_effect_state": "unknown",
+        "next_step": "用 my-agent gateway status 核验原实例，确认原进程和插件资源结清后再启动 Gateway。",
+    }
+    if error_type is not None:
+        ref["error_type"] = error_type
+    print(f"[gateway-run] {reason} pid={request.pid} ref={ref['ref']} "
+          f"side_effect_state=unknown {ref['next_step']}", file=sys.stderr, flush=True)
+    return ref
 
 
 def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, object]:
     """Drain original loops and owned execution slices without cancelling durable tasks."""
     background = getattr(request.context, "background_shutdown", None)
-    if background is not None:
-        background.stop()
     stop_event = request.stop_event
     host_stop = stop_event if isinstance(stop_event, _GatewayHostStop) else None
     natural_drain = host_stop is not None and request.termination_status == "stopped" and not host_stop.planned_handover
@@ -917,11 +976,42 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         host_stop.begin(cancel_active=not natural_drain)
     else:
         stop_event.set()
+    if background is not None:
+        background.stop()
     _cancel_active_decisions(request)
     if request.http_server:
-        request.http_server.stop()
+        if host_stop is not None and host_stop.planned_handover:
+            http_ref = _stop_http_for_handover(request, host_stop)
+            if http_ref is not None:
+                # cleanup_error 同时约束旧的显式强制策略；关闭链未核清时不得发布接班许可。
+                return {
+                    "status": "cleanup", "pid": request.pid, "drain_complete": False,
+                    "cleanup_error": http_ref["reason"], "unresolved_operation_refs": [http_ref],
+                }
+        else:
+            request.http_server.stop()
+    return _finish_gateway_run_cleanup(request, host_stop, natural_drain=natural_drain)
+
+
+def _finish_deferred_http_stop(request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop) -> None:
+    worker = host_stop.pending_http_stop
+    if worker is not None:
+        # 未完成标记已由主线程发表，保留原 PID 和生命周期锁直到该关闭链返回。
+        worker.join()
+        host_stop.pending_http_stop = None
+        try:
+            _finish_gateway_run_cleanup(replace(request, termination_status="failed"),
+                                        host_stop, natural_drain=False)
+        except Exception as exc:  # noqa: BLE001 - 原排空失败回执已发表，单独记录后续清理异常。
+            _print_gateway_loop_error("gateway_deferred_cleanup_failed", "shutdown", exc)
+
+
+def _finish_gateway_run_cleanup(
+    request: GatewayRunCleanupRequest, host_stop: _GatewayHostStop | None, *, natural_drain: bool,
+) -> dict[str, object]:
+    background = getattr(request.context, "background_shutdown", None)
     alive_threads = _join_gateway_loops(request)
-    _join_owner_capacity_maintenance(request.context, alive_threads)
+    _join_owner_capacity_maintenance(request, alive_threads)
     background_blockers = background.wait() if background is not None else []
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
     from ..agent.conversation.background_shutdown import model_shutdown_blockers
@@ -1794,41 +1884,37 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     finally:
         if isinstance(stop_event, _GatewayHostStop):
             stop_event.planned_handover = termination_kind in {"planned_restart", "planned_update_stop"}
-        try:
-            cleanup_report = _cmd_gateway_run_cleanup(
-                GatewayRunCleanupRequest(
-                    context=run_context,
-                    pid=pid,
-                    stop_event=stop_event,
-                    heartbeat_thread=heartbeat_thread,
-                    request_thread=request_thread,
-                    background_thread=background_thread,
-                    http_server=http_server,
-                    termination_status=termination_status,
-                    termination_reason=termination_reason,
-                )
-            )
-        except Exception as exc:
-            # 清理自身失败不能沿显式强制策略放行；保留未知引用，仍进入最终incomplete裁决。
-            from ..agent.concurrency.restart_gate import executing_tool_snapshot
+        cleanup_request = GatewayRunCleanupRequest(
+            context=run_context, pid=pid, stop_event=stop_event, heartbeat_thread=heartbeat_thread,
+            request_thread=request_thread, background_thread=background_thread, http_server=http_server,
+            termination_status=termination_status, termination_reason=termination_reason,
+        )
+        with ExitStack() as shutdown:
+            if isinstance(stop_event, _GatewayHostStop) and stop_event.planned_handover:
+                shutdown.callback(_restore_gateway_signal_handlers, previous_signal_handlers)
+                shutdown.callback(_finish_deferred_http_stop, cleanup_request, stop_event)
+            try:
+                cleanup_report = _cmd_gateway_run_cleanup(cleanup_request)
+            except Exception as exc:
+                # 清理自身失败不能沿显式强制策略放行；保留未知引用，仍进入最终incomplete裁决。
+                from ..agent.concurrency.restart_gate import executing_tool_snapshot
 
-            stop_event.set()
-            termination_status, termination_reason, exit_code = "failed", "cleanup_failed", 2
-            cleanup_report = {"status": "cleanup", "pid": pid, "drain_complete": False,
-                "cleanup_error": type(exc).__name__, "alive_threads": [],
-                "unresolved_operation_refs": executing_tool_snapshot(limit=None)}
-        finally:
-            _restore_gateway_signal_handlers(previous_signal_handlers)
-    handover_result = finalize_restart_cleanup(run_context, planned_marker, cleanup_report) if planned_marker else None
-    if handover_result is not None:
-        cleanup_report = {**cleanup_report, "cleanup_result": handover_result}
-    if ((not bool(cleanup_report.get("drain_complete")) or
-            (handover_result is not None and not handover_result.get("handover_allowed")))
-            and not (handover_result and handover_result.get("handover_allowed"))):
-        _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)
-        exit_code = 2
-    if handover_result is not None and not handover_result.get("handover_allowed"):
-        exit_code = 2
+                stop_event.set()
+                termination_status, termination_reason, exit_code = "failed", "cleanup_failed", 2
+                cleanup_report = {"status": "cleanup", "pid": pid, "drain_complete": False,
+                    "cleanup_error": type(exc).__name__, "alive_threads": [],
+                    "unresolved_operation_refs": executing_tool_snapshot(limit=None)}
+            finally:
+                if not isinstance(stop_event, _GatewayHostStop) or not stop_event.planned_handover:
+                    _restore_gateway_signal_handlers(previous_signal_handlers)
+            handover_result = finalize_restart_cleanup(run_context, planned_marker, cleanup_report) if planned_marker else None
+            if handover_result is not None:
+                cleanup_report = {**cleanup_report, "cleanup_result": handover_result}
+            if (not cleanup_report.get("drain_complete") or handover_result is not None) and not (
+                handover_result and handover_result.get("handover_allowed")
+            ):
+                _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)
+                exit_code = 2
     if cleanup_report.get("surviving_background_sessions"):
         _record_surviving_background_sessions_state(paths, cleanup_report, context=run_context)
     if (termination_status == "stopped" and exit_code == 0 and cleanup_report.get("drain_complete")

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1960,
+  "count": 1962,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7356,6 +7356,14 @@
       "description": "所有者暂存目录逐月清理所用的最早月份序号。"
     },
     {
+      "name": "_OWNER_RETIRE_PERIOD_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/owner_retention.py",
+      "value": 5.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "从一次回收结束到下一次扫描至少相隔五秒。"
+    },
+    {
       "name": "_RECEIPT_MAX_FILE_BYTES",
       "file": "agent_py_agent/agent/gateway_parts/owner_retention.py",
       "value": 1048576,
@@ -11658,6 +11666,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "工作流 foreach 批和 DAG 节点共用的默认并发上限。"
+    },
+    {
+      "name": "GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS",
+      "file": "agent_py_agent/agent/settings/config.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "已封存的原恢复义务可用于到点交接，排空窗口最多三十秒。"
     },
     {
       "name": "_GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS",

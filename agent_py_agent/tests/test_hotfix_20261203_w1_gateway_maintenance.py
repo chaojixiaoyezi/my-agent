@@ -1,8 +1,10 @@
 """验证真实 Gateway 维护定时器会续推冷调度历史。"""
 
 import json
+import sqlite3
 import threading
 import time
+from contextlib import closing
 from types import SimpleNamespace
 
 import pytest
@@ -76,3 +78,26 @@ def test_cancel_retry_ceiling_uses_deployment_configuration(tmp_path):
     path.write_text("scheduler_cancel_retry_max_seconds: 0\n")
     assert load_config(path).scheduler_cancel_retry_max_seconds == AgentConfig().scheduler_cancel_retry_max_seconds
     assert parameter_registry()["scheduler_cancel_retry_max_seconds"].description
+
+
+
+def test_history_sqlite_busy_defers_without_a_dispatch_error(tmp_path, monkeypatch):
+    health = type(gateway_loops.loop_health)()
+    monkeypatch.setattr(gateway_loops, "loop_health", health)
+    dispatcher = gateway_loops._RequestDispatcher.__new__(gateway_loops._RequestDispatcher)
+    db_path = tmp_path / "history-projection.sqlite3"
+    with closing(sqlite3.connect(db_path)) as writer, closing(sqlite3.connect(db_path, timeout=0)) as competing:
+        writer.execute("BEGIN IMMEDIATE")
+
+        def write_projection():
+            competing.execute("BEGIN IMMEDIATE")
+
+        monkeypatch.setattr(gateway_loops, "_maintain_gateway_history_repairs", write_projection)
+        assert dispatcher._history_repair_step() > 0
+        backoff = dispatcher._history_backoff
+        first = backoff.delay()
+        assert dispatcher._history_repair_step() >= backoff.delay() > first > 0
+
+    snapshot = health.snapshot()
+    assert snapshot["loop_deferral_counts"]["dispatcher"] == 2
+    assert snapshot["dispatch_tick_errors"] == 0
