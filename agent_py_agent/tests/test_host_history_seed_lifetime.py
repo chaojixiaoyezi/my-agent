@@ -32,7 +32,7 @@ def _prepare_seed(agent, thread, host):
     if host == "gateway":
         context = request_context.GatewayConversationContext(
             thread_id=thread.thread_id,
-            history_source=request_context._gateway_history_source(source.messages, "current", None),
+            history_source=request_context._gateway_history_source(source.messages, "current"),
         )
         return request_prompt.gateway_conversation_history_seed(context)
     if host == "child":

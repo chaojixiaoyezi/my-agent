@@ -311,10 +311,10 @@ def test_the_parked_run_partial_rows_stay_out_of_the_user_turn_history():
                      conversation_request_id="background-turn-1"),
         _history_row("m3", "assistant", "上一次定时执行的结论。", task_id="srun_done"),
     ]
-    parked = request_context._gateway_history_source(rows, "gwreq-user", None, parked_task_id="srun_p")
+    parked = request_context._gateway_history_source(rows, "gwreq-user", parked_task_id="srun_p")
     assert [row.message_id for row in parked.rows] == ["m1", "m3"]
     # 没有停放标记（或续跑结束撤下标记）时，同一条记录照常进入历史。
-    plain = request_context._gateway_history_source(rows, "gwreq-user", None)
+    plain = request_context._gateway_history_source(rows, "gwreq-user")
     assert [row.message_id for row in plain.rows] == ["m1", "m2", "m3"]
     assert history_row_selected(rows[1], current_request_id="gwreq-user") is True
     assert history_row_selected(rows[1], current_request_id="gwreq-user", parked_task_id="srun_p") is False

@@ -174,7 +174,7 @@ def test_source_seed_resolves_identically_at_native_and_text_boundaries(tmp_path
 def test_three_host_builders_emit_source_seeds_equivalent_to_original_projection(tmp_path, monkeypatch):
     agent, thread, snapshot, memory = _history(tmp_path)
     gateway = request_prompt.gateway_conversation_history_seed(request_context.GatewayConversationContext(
-        thread_id=thread.thread_id, history_source=request_context._gateway_history_source(snapshot, CURRENT_REQUEST, None),
+        thread_id=thread.thread_id, history_source=request_context._gateway_history_source(snapshot, CURRENT_REQUEST),
     ))
     background = project_background_history_seed(
         agent, BackgroundHistoryProjection(thread.thread_id, TaskScopeDecision("", frozenset(), None, False), {}, 1),

@@ -401,11 +401,11 @@ def test_history_source_observer_reads_rows_once_and_keeps_the_selection(tmp_pat
         _row("m4", "assistant", "好的。", "req-1b"),
         _row("m5", "user", "那它数据库端口呢？", "req-2"),
     ))
-    plain = request_context._gateway_history_source(tuple(rows), "req-2", None)
+    plain = request_context._gateway_history_source(tuple(rows), "req-2")
     observer = request_context._PreviousUserTurnObserver()
     _CountingRows.iterations = 0
 
-    observed = request_context._gateway_history_source(rows, "req-2", None, observer=observer)
+    observed = request_context._gateway_history_source(rows, "req-2", observer=observer)
 
     assert _CountingRows.iterations == 1
     assert [row.message_id for row in observed.rows] == [row.message_id for row in plain.rows] == [
@@ -435,7 +435,7 @@ def test_frozen_previous_turn_carries_identity_and_skips_group_and_system_turns(
 
 def test_seed_carries_the_previous_turn_without_changing_seed_equality():
     turn = PreviousUserTurn(preview="上一条", owner_id="o", thread_id="t1", request_id="req-2")
-    source = request_context._gateway_history_source((_row("m1", "user", "上一条", "req-1"),), "req-2", None)
+    source = request_context._gateway_history_source((_row("m1", "user", "上一条", "req-1"),), "req-2")
     context = request_context.GatewayConversationContext(thread_id="t1", history_source=source,
                                                          previous_user_turn=turn)
 

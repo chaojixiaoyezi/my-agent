@@ -73,7 +73,7 @@ def test_preselected_seed_keeps_all_rows_and_native_envelope(tmp_path, monkeypat
         projection = BackgroundHistoryProjection(thread.thread_id, TaskScopeDecision("", frozenset(), None, False), {}, 1)
         seed = project_background_history_seed(agent, projection, rows, scope_applied=True)
     else:
-        source = request_context._gateway_history_source(rows, "", None)
+        source = request_context._gateway_history_source(rows, "")
         seed = request_prompt.gateway_conversation_history_seed(request_context.GatewayConversationContext(
             thread_id=thread.thread_id, history_source=source,
         ))

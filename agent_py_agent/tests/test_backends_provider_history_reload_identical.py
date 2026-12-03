@@ -109,7 +109,7 @@ def _reload_prior_messages(root, thread_id: str) -> list[dict]:
         config=SimpleNamespace(conversation_history_max_turns=20, conversation_history_max_chars=48_000),
     )
     rows = conversation_history_rows(agent, thread_id, "turn-N+1", [])
-    source = _gateway_history_source(rows, "turn-N+1", None)
+    source = _gateway_history_source(rows, "turn-N+1")
     return list(seed_provider_history_messages(SimpleNamespace(source=source)))
 
 

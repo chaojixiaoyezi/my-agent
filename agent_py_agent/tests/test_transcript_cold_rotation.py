@@ -51,7 +51,7 @@ def test_gateway_compact_source_matches_main_seed_projection(compact_case, noise
         inputs, case.store, case.store.threads.require(case.thread_id),
     )
     compact_source = loaded[4]
-    seed = request_context._gateway_history_source(compact_source.messages, 'current', None)
+    seed = request_context._gateway_history_source(compact_source.messages, 'current')
     actual_ids = tuple(row.message_id for row in compact_source.messages)
     seed_ids = tuple(row.message_id for row in seed.projected_rows())
     assert actual_ids == seed_ids == (rows[0].message_id, rows[-1].message_id)
@@ -71,7 +71,7 @@ def test_gateway_prefix_keeps_real_source_change_guard(compact_case, monkeypatch
     source = request_context._load_gateway_compact_context(
         inputs, case.store, case.store.threads.require(case.thread_id),
     )[4]
-    seed = request_context._gateway_history_source(source.messages, 'current', None)
+    seed = request_context._gateway_history_source(source.messages, 'current')
     rows = seed.projected_rows()
     history = prefixes.provider_history_messages_from_rows(rows)
     frozen = SimpleNamespace(provider_history_messages=history, tool_ir_history=())

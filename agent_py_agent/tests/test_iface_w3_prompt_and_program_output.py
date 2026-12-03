@@ -372,7 +372,11 @@ def test_first_request_candidate_reuses_materialized_contributions(tmp_path, mon
     seen, live = [], ['snapshot A']
     builder = _builder(tmp_path)
     protocol = make_test_protocol_snapshot()
-    agent = SimpleNamespace(prompts=builder, backend=SimpleNamespace(project_generate_payload=lambda: None))
+    def project_payload(_prompt, *, tools, tool_choice, messages, request_options):
+        assert not tools and tool_choice is None
+        return {"messages": messages}
+
+    agent = SimpleNamespace(prompts=builder, backend=SimpleNamespace(project_generate_payload=project_payload))
     params = ToolLoopExecuteParams(user_prompt='question', memories=[], runtime_injections=[], prompt_files=[],
         tool_catalog_section='', tool_recommendations_section='', tool_context=[], effective_on_chunk=None,
         allowed_tools=None, write_boundary=None, task_attributes=None, request_id='request', run_id='run',
@@ -394,7 +398,6 @@ def test_first_request_candidate_reuses_materialized_contributions(tmp_path, mon
         preparation.request_input = request_input
         live[0] = 'snapshot B'
         monkeypatch.setattr(native_tool_protocol, 'select_tool_protocol', lambda *args, **kwargs: protocol)
-        monkeypatch.setattr(native_tool_protocol, 'resolve_native_tools', lambda *args: [])
         monkeypatch.setattr(native_tool_protocol, 'model_turn_tool_choice', lambda *args: ToolChoice(mode='auto'))
         monkeypatch.setattr('agent_py_agent.agent.model_guidance.provider_system_instruction', lambda _: 'system')
         probe = SimpleNamespace(dependencies=SimpleNamespace(config=SimpleNamespace(model_input_modalities=['text'])),
@@ -403,6 +406,8 @@ def test_first_request_candidate_reuses_materialized_contributions(tmp_path, mon
         assert candidate.request_input.prompt_input.injection_fragments == frozen.injection_fragments
         assert 'snapshot A' in str(candidate.projected.messages)
         assert 'snapshot B' not in str(candidate.projected.messages)
+        assert 'snapshot A' in str(candidate.payload['messages'])
+        assert 'snapshot B' not in str(candidate.payload['messages'])
         assert seen == ['snapshot A'] and preparation.prompt_request.contributors == ()
     finally:
         model_selection._PREPARATION.reset(token)
