@@ -877,45 +877,6 @@ def _prepare_native_compact_plan(
         if limit == int(policy.trigger_tokens or 0)
         else max(1, limit - recent_tail_tokens)
     )
-    # 不可削减容量耗尽守卫：若线程/表面/参数与上次失败/不可达签名完全一致，直接走降级而不重烧摘要模型。
-    _pre_binding = None
-    if bool(getattr(policy, "allow_persistent_apply", False)):
-        from ..conversation.authority import conversation_transcript_is_authoritative
-        from ..conversation.compact_tool_admission import read_compact_capacity_exhaustion
-        from ..conversation.live_tool_compact import resolve_live_tool_compact_binding
-
-        if conversation_transcript_is_authoritative(params.task_attributes):
-            _pre_binding = resolve_live_tool_compact_binding(
-                agent, task_attributes=params.task_attributes, policy=policy, compact_context=params.compact_context,
-            )
-    _stored_exhaustion = (
-        read_compact_capacity_exhaustion(_pre_binding.thread)
-        if _pre_binding is not None
-        else (
-            params.live_archive_state.get("_native_compact_exhaustion")
-            if isinstance(params.live_archive_state, dict) else None
-        )
-    )
-    if isinstance(_stored_exhaustion, dict) and _stored_exhaustion.get("signature"):
-        _live_sig = _native_capacity_signature(
-            agent,
-            params,
-            policy=policy,
-            thread=_pre_binding.thread if _pre_binding is not None else None,
-            prompt=prompt,
-            trigger_tokens=limit,
-            recovery_target_tokens=recovery_target,
-            disposition=str(_stored_exhaustion.get("disposition") or ""),
-        )
-        if _live_sig == _stored_exhaustion.get("signature"):
-            if _stored_exhaustion.get("disposition") == "over_ceiling" or before_tokens >= limit:
-                from ..conversation.compact_guard import ConversationCompactError
-
-                raise ConversationCompactError(
-                    "native compact exhausted irreducible capacity floor",
-                    code="COMPACT_CANDIDATE_TOO_LARGE",
-                )
-            return None
     # 已完成会话前缀若已经吃掉恢复目标，删当前 turn 的工具往返也无法留出一段完整
     # 近期工作空间。交给 Gateway 的 transcript Compact 替换旧历史，不先烧 live
     # summary 再提交一个下一轮必然重压的薄 generation。
@@ -1238,12 +1199,6 @@ def _apply_native_compact_plan(
         plan.semantic_summary, plan.progress_generation, _plan_provider_compaction(plan),
     ) if plan.semantic_summary else None
     try:
-        from ..conversation.compact_tool_admission import (
-            CompactToolPlan,
-            CompactToolStateConflictError,
-            read_compact_capacity_exhaustion,
-        )
-
         raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
         timing = params.live_archive_state.get("_compact_progress_timing", {}).get("clock")
         if timing is not None:
@@ -1264,99 +1219,35 @@ def _apply_native_compact_plan(
             _emit_native_compact_superseded(params, plan)
             return 0
         raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-
-        current_plan = plan
-        max_tool_replans = 4
-        commit = None
-        kept_tools: tuple[str, ...] | None = None
-        post_trim_tokens = after_tokens
+        post_trim_tokens, kept_tools = _native_admitted_tool_table(agent, params, plan, after_tokens)
+        _emit_native_compact_progress(
+            params,
+            phase="progress",
+            stage="measuring",
+            percent=65,
+            **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
+        )
+        if post_trim_tokens >= plan.trigger_tokens:
+            # 摘要或必须保留的最新往返（按提交时会生效的线程工具表重测并校准后）连真实触发线都未降到：恢复原 IR，交给
+            # transcript Compact。恢复目标只是优选目标，低于触发线的有效候选必须提交，
+            # 否则慢模型会重复烧摘要却永远不推进 canonical generation。
+            _restore_native_compact_candidate(params, original_ir, original_tool_context)
+            _emit_native_compact_superseded(params, plan, after_tokens=post_trim_tokens)
+            return 0
+        raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
         preserved_pairs = _native_tool_result_count(params)
-        for attempt in range(max_tool_replans + 1):
-            headroom_plan: CompactToolPlan | None = None
-            tool_state: object | None = None
-            if _native_admitted_tool_table is _ORIGINAL_NATIVE_ADMITTED_TOOL_TABLE:
-                headroom_plan, tool_state = _native_admitted_tool_plan(agent, params, current_plan, after_tokens)
-                post_trim_tokens = headroom_plan.tokens
-                kept_tools = headroom_plan.loaded_tool_names
-            else:
-                post_trim_tokens, kept_tools = _native_admitted_tool_table(agent, params, current_plan, after_tokens)
-            if attempt == 0:
-                _emit_native_compact_progress(
-                    params,
-                    phase="progress",
-                    stage="measuring",
-                    percent=65,
-                    **_native_compact_progress_values(current_plan, after_tokens=post_trim_tokens),
-                )
-            if post_trim_tokens >= current_plan.trigger_tokens:
-                if isinstance(params.live_archive_state, dict):
-                    params.live_archive_state["_native_compact_exhaustion"] = _native_exhaustion_record(
-                        agent,
-                        params,
-                        policy=current_plan.policy,
-                        thread=current_plan.binding.thread if current_plan.binding is not None else None,
-                        prompt=getattr(current_plan, "prompt", ""),
-                        trigger_tokens=current_plan.trigger_tokens,
-                        recovery_target_tokens=current_plan.recovery_target_tokens,
-                        disposition="over_ceiling",
-                        tokens=post_trim_tokens,
-                    )
-                _restore_native_compact_candidate(params, original_ir, original_tool_context)
-                _emit_native_compact_superseded(params, current_plan, after_tokens=post_trim_tokens)
-                return 0
-            raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-            preserved_pairs = _native_tool_result_count(params)
-            if current_plan.binding is not None and attempt == 0:
-                _emit_native_compact_progress(
-                    params,
-                    phase="progress",
-                    stage="checkpointing",
-                    percent=82,
-                    **_native_compact_progress_values(current_plan, after_tokens=post_trim_tokens),
-                )
-            exhaustion_record: dict[str, object] | None = None
-            clear_exhaustion = False
-            if current_plan.binding is not None:
-                if headroom_plan is not None and headroom_plan.disposition == "target_unreachable":
-                    predicted_thread = replace(
-                        current_plan.binding.thread,
-                        compact_generation=current_plan.binding.thread.compact_generation + 1,
-                        loaded_tool_names=headroom_plan.loaded_tool_names,
-                    )
-                    exhaustion_record = _native_exhaustion_record(
-                        agent,
-                        params,
-                        policy=current_plan.policy,
-                        thread=predicted_thread,
-                        prompt=getattr(current_plan, "prompt", ""),
-                        trigger_tokens=current_plan.trigger_tokens,
-                        recovery_target_tokens=current_plan.recovery_target_tokens,
-                        disposition="target_unreachable",
-                        tokens=headroom_plan.tokens,
-                    )
-                elif read_compact_capacity_exhaustion(current_plan.binding.thread) is not None:
-                    clear_exhaustion = True
-            try:
-                commit = _commit_native_ir_generation(
-                    agent, params, current_plan, after_tokens=after_tokens,
-                    post_trim_tokens=post_trim_tokens, kept_loaded_tool_names=kept_tools,
-                    expected_tool_state=tool_state,
-                    capacity_exhaustion=exhaustion_record,
-                    clear_capacity_exhaustion=clear_exhaustion,
-                )
-                plan = current_plan
-                break
-            except CompactToolStateConflictError as conflict_exc:
-                if (current_plan.binding is None or conflict_exc.reason == "compact_generation_changed"
-                        or attempt >= max_tool_replans):
-                    raise
-                fresh_thread = current_plan.binding.store.threads.load(current_plan.binding.thread.thread_id)
-                if fresh_thread.compact_generation != current_plan.binding.thread.compact_generation:
-                    raise
-                current_plan = replace(
-                    current_plan,
-                    binding=replace(current_plan.binding, thread=fresh_thread),
-                )
+        if plan.binding is not None:
+            _emit_native_compact_progress(
+                params,
+                phase="progress",
+                stage="checkpointing",
+                percent=82,
+                **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
+            )
+        commit = _commit_native_ir_generation(
+            agent, params, plan, after_tokens=after_tokens,
+            post_trim_tokens=post_trim_tokens, kept_loaded_tool_names=kept_tools,
+        )
         if plan.binding is None:
             # 临时回合没有 canonical 提交；继续保持原内存事务及投影失败回滚。
             after_tokens = _settled_native_compact_tokens(params, estimator, 0)
@@ -1376,35 +1267,16 @@ def _apply_native_compact_plan(
             _emit_native_compact_superseded(params, plan)
             raise
         _restore_native_compact_candidate(params, original_ir, original_tool_context)
-        code = compact_exception_code(exc)
-        failure_exhaustion = None
-        if plan.binding is not None and code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_NO_PROGRESS"}:
-            failure_exhaustion = _native_exhaustion_record(
-                agent,
-                params,
-                policy=plan.policy,
-                thread=plan.binding.thread,
-                prompt=getattr(plan, "prompt", ""),
-                trigger_tokens=plan.trigger_tokens,
-                recovery_target_tokens=plan.recovery_target_tokens,
-                disposition="over_ceiling" if code == "COMPACT_CANDIDATE_TOO_LARGE" else "target_unreachable",
-                tokens=plan.before_tokens,
-            )
-        if failure_exhaustion is not None:
-            record_live_tool_compact_failure(plan.binding, exc, capacity_exhaustion=failure_exhaustion)
-        else:
-            record_live_tool_compact_failure(plan.binding, exc)
+        record_live_tool_compact_failure(plan.binding, exc)
         _emit_native_compact_failed(
             params,
             plan,
-            error_code=code,
+            error_code=compact_exception_code(exc),
         )
         raise
 
     # 已赢得 CAS：同范围视图刷新与投影异常原样上抛，不回滚已提交历史，也不记作压缩失败。
     try:
-        if isinstance(params.live_archive_state, dict):
-            params.live_archive_state.pop("_native_compact_exhaustion", None)
         # 先采用提交后的线程工具表，完成计量与发布事件看到下一请求真实发送的工具 schema。补带预算按采用前候选与
         #   准入计量中较大者计（偏保守）：准入并入待并入发现使下一请求变大时，方法补带不借用这部分余量。
         _adopt_native_compact_tool_table(params, plan, commit)
@@ -1420,15 +1292,6 @@ def _apply_native_compact_plan(
                 agent, params, budget_cap=plan.trigger_tokens - max(after_tokens, post_trim_tokens))
         # 提交视图刷新和方法补带都改变发送材料，完成事件不能沿用候选的旧数字。
         after_tokens = _settled_native_compact_tokens(params, estimator, commit.generation)
-        if hasattr(plan, "prompt"):
-            settled_snap = context_pressure.model_visible_context_snapshot(agent, params, plan.prompt)
-            context_pressure.rebase_provider_context_observation(
-                params,
-                calibration=getattr(plan, "calibration", None),
-                raw_estimated_tokens=settled_snap.raw_estimated_tokens,
-                calibrated_tokens=after_tokens,
-                context_surface_fingerprint=settled_snap.context_surface_fingerprint,
-            )
         return _publish_native_compact_result(
             agent, params, plan, dropped=dropped, after_tokens=after_tokens,
             preserved_pairs=preserved_pairs, canonical_generation=commit.generation,
@@ -1441,234 +1304,11 @@ def _apply_native_compact_plan(
                 **{**_native_compact_progress_values(plan), "generation": commit.generation})
 
 
-@dataclass(frozen=True)
-class _NativeCompactProjectionProof:
-    tokens: int
-    context_surface_fingerprint: str
-    effective_loaded_tool_names_applied: bool = True
-    admitted_loaded_tool_names: tuple[str, ...] = ()
-
-
-def _native_capacity_signature(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    *,
-    policy: object,
-    thread: object | None,
-    prompt: str,
-    trigger_tokens: int,
-    recovery_target_tokens: int,
-    disposition: str = "",
-) -> str:
-    import hashlib
-    import json
-
-    from ..conversation.compact_tool_admission import compute_compact_capacity_signature
-    from ..conversation.tool_discovery import (
-        eligible_cold_compact_tool_names,
-        explicit_pinned_tool_names,
-        ir_tool_names,
-        normalized_loaded_tools,
-        runtime_tool_surface_fingerprint,
-        turn_held_tool_names,
-    )
-    from ..tooling.tool_search_state import ordered_loop_loaded_tool_names
-
-    pins = explicit_pinned_tool_names(thread)
-    held = turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ())
-    ir_used = ir_tool_names(getattr(params, "tool_ir_history", None) or ())
-    protected = frozenset(normalized_loaded_tools([*pins, *held, *ir_used]))
-    loaded = (
-        normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()) or ())
-        if thread is not None
-        else ordered_loop_loaded_tool_names(params)
-    )
-    cold = eligible_cold_compact_tool_names(
-        agent, thread, loaded_tool_names=loaded, protected_tool_names=protected,
-    )
-    surface_fp = runtime_tool_surface_fingerprint(agent, thread=thread)
-    metadata = getattr(thread, "metadata", None) if thread is not None else None
-    revisions = metadata.get("discovered_tool_revisions") if isinstance(metadata, dict) else None
-    source_digest = hashlib.sha256(json.dumps({
-        "compact_generation": int(getattr(thread, "compact_generation", 0) or 0) if thread is not None else 0,
-        "call_ids": _native_tool_call_ids(params),
-        "ir_len": len(getattr(params, "tool_ir_history", ()) or ()),
-        "prompt": str(prompt or ""),
-    }, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()
-    ceiling = min(
-        int(trigger_tokens),
-        context_pressure.model_request_input_ceiling(agent, getattr(policy, "context_window_tokens", trigger_tokens)),
-    )
-    model_id = str(getattr(getattr(agent, "backend", None), "model", None) or getattr(getattr(agent, "config", None), "model", None) or "")
-    return compute_compact_capacity_signature(
-        track="native",
-        model_id=model_id,
-        context_window=int(getattr(policy, "context_window_tokens", trigger_tokens) or trigger_tokens),
-        recovery_target_tokens=int(recovery_target_tokens),
-        input_ceiling_tokens=ceiling,
-        runtime_surface_fingerprint=surface_fp,
-        loaded_tool_names=loaded,
-        pinned_tool_names=pins,
-        protected_tool_names=protected,
-        cold_tool_names=cold,
-        history_revisions=revisions if isinstance(revisions, dict) else None,
-        source_digest=source_digest,
-        disposition=disposition,
-    )
-
-
-def _native_exhaustion_record(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    *,
-    policy: object,
-    thread: object | None,
-    prompt: str,
-    trigger_tokens: int,
-    recovery_target_tokens: int,
-    disposition: str,
-    tokens: int,
-) -> dict[str, object]:
-    from ..conversation.compact_tool_admission import build_compact_capacity_exhaustion_record
-
-    ceiling = min(
-        int(trigger_tokens),
-        context_pressure.model_request_input_ceiling(agent, getattr(policy, "context_window_tokens", trigger_tokens)),
-    )
-    sig = _native_capacity_signature(
-        agent,
-        params,
-        policy=policy,
-        thread=thread,
-        prompt=prompt,
-        trigger_tokens=trigger_tokens,
-        recovery_target_tokens=recovery_target_tokens,
-        disposition=disposition,
-    )
-    return build_compact_capacity_exhaustion_record(
-        signature=sig,
-        disposition=disposition,
-        compact_generation=int(getattr(thread, "compact_generation", 0) or 0) if thread is not None else 0,
-        tokens=tokens,
-        target_tokens=recovery_target_tokens,
-        input_ceiling_tokens=ceiling,
-    )
-
-
-def _native_admitted_tool_plan(
-    agent: object,
-    params: ToolLoopExecuteParams,
-    plan: _NativeCompactPlan,
-    after_tokens: int,
-) -> tuple[object, object | None]:
-    from ..conversation.compact_tool_admission import CompactToolPlan
-    from ..conversation.tool_discovery import (
-        adopt_committed_loop_tool_names,
-        eligible_cold_compact_tool_names,
-        explicit_pinned_tool_names,
-        freeze_compact_tool_state,
-        ir_tool_names,
-        normalized_loaded_tools,
-        plan_compact_tool_headroom,
-        runtime_tool_surface_fingerprint,
-        turn_held_tool_names,
-    )
-    from ..tooling.tool_search_state import ordered_loop_loaded_tool_names
-
-    if plan.binding is None:
-        return (
-            CompactToolPlan(
-                baseline_loaded_tool_names=ordered_loop_loaded_tool_names(params),
-                loaded_tool_names=ordered_loop_loaded_tool_names(params),
-                tokens=after_tokens,
-                projection=None,
-                disposition="preserved",
-                measurements=0,
-            ),
-            None,
-        )
-
-    thread = plan.binding.thread
-    baseline = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()) or ())
-    pins = explicit_pinned_tool_names(thread)
-    held = turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ())
-    ir_used = ir_tool_names(getattr(params, "tool_ir_history", None) or ())
-    protected_set = frozenset(normalized_loaded_tools([*pins, *held, *ir_used]))
-    cold_tools = eligible_cold_compact_tool_names(
-        agent,
-        thread,
-        loaded_tool_names=baseline,
-        protected_tool_names=protected_set,
-    )
-    surface_fp = runtime_tool_surface_fingerprint(agent, thread=thread)
-    tool_state = freeze_compact_tool_state(
-        thread,
-        runtime_surface_fingerprint=surface_fp,
-        held_tool_names=(*held, *ir_used),
-    )
-
-    def measure(names: tuple[str, ...]) -> tuple[int, _NativeCompactProjectionProof] | None:
-        if not hasattr(plan, "prompt"):
-            return None
-        preview_params = copy(params)
-        state = getattr(params, "live_archive_state", None)
-        object.__setattr__(preview_params, "live_archive_state", dict(state) if isinstance(state, dict) else {})
-        if isinstance(getattr(params, "_native_tools_memo", None), dict):
-            object.__setattr__(preview_params, "_native_tools_memo", {})
-        current_loop = ordered_loop_loaded_tool_names(preview_params)
-        adopted = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=names)
-        if adopted is None and current_loop != names:
-            adopted = adopt_committed_loop_tool_names(preview_params, baseline=current_loop, committed=names) or names
-        if adopted is not None:
-            object.__setattr__(preview_params, "loaded_tool_names", adopted)
-        snap = context_pressure.model_visible_context_snapshot(agent, preview_params, plan.prompt)
-        tokens = compact_calibration.calibrated_compact_request_tokens(snap.raw_estimated_tokens, getattr(plan, "calibration", None))
-        return tokens, _NativeCompactProjectionProof(
-            tokens=tokens,
-            context_surface_fingerprint=snap.context_surface_fingerprint,
-            effective_loaded_tool_names_applied=True,
-            admitted_loaded_tool_names=names,
-        )
-
-    baseline_tokens = after_tokens
-    baseline_proof: _NativeCompactProjectionProof | None = None
-    if hasattr(plan, "prompt"):
-        measured_base = measure(baseline)
-        if measured_base is not None:
-            baseline_tokens, baseline_proof = measured_base
-            # Only override after_tokens if thread baseline differs from params's current loop tools.
-            if ordered_loop_loaded_tool_names(params) == baseline:
-                baseline_tokens = after_tokens
-                baseline_proof = _NativeCompactProjectionProof(
-                    tokens=after_tokens,
-                    context_surface_fingerprint=baseline_proof.context_surface_fingerprint,
-                    effective_loaded_tool_names_applied=True,
-                    admitted_loaded_tool_names=baseline,
-                )
-
-    ceiling = min(
-        int(plan.trigger_tokens),
-        context_pressure.model_request_input_ceiling(
-            agent, getattr(plan.policy, "context_window_tokens", plan.trigger_tokens),
-        ),
-    )
-    headroom_plan = plan_compact_tool_headroom(
-        baseline,
-        baseline_tokens=baseline_tokens,
-        baseline_projection=baseline_proof,
-        target_tokens=plan.recovery_target_tokens,
-        input_ceiling_tokens=ceiling,
-        measure=measure,
-        cold_tool_names=cold_tools,
-        protected_tool_names=protected_set,
-        interrupt_check=lambda: _native_compact_interrupted(params),
-    )
-    return headroom_plan, tool_state
-
-
-# LLM: 唯一最终请求准入（与 transcript、active-turn、live 同一 plan_compact_tool_headroom）：健康时原样保表保序，
-#   仅越线时从最冷、有效可延迟且未受保护的工具起逐一移除并重测完整请求；保留完整签名兼容测试桩与包装器。
-# 函数用途: 返回准入所选工具表下实际最终请求的校准计量，以及供 CAS 原样提交的冻结工具表。
+# LLM: 唯一最终请求准入（与 transcript、active-turn、live 同一 admit_compact_tool_table）：不论候选与触发线/恢复目标的
+#   关系，只要提交时的按数量选择会改变线程工具表，就在锁外按选择表采用到副本参数上重测完整请求并按冻结校准折算；
+#   没有 prompt 的直接调用测桩无法计入工具表，只认已计量的原表。临时回合没有线程提交、工具表不变。触发线接受门仍由
+#   调用方在 CAS 前判定，越线即恢复原 IR、不推进代次。
+# 函数用途: 返回准入所选工具表下实际最终请求的校准计量，以及保留原表时供 CAS 原样采用的冻结原表。
 def _native_admitted_tool_table(
     agent: object,
     params: ToolLoopExecuteParams,
@@ -1677,11 +1317,38 @@ def _native_admitted_tool_table(
 ) -> tuple[int, tuple[str, ...] | None]:
     if plan.binding is None:
         return after_tokens, None
-    headroom_plan, _tool_state = _native_admitted_tool_plan(agent, params, plan, after_tokens)
-    return headroom_plan.tokens, headroom_plan.loaded_tool_names
+    from ..conversation.live_tool_compact import live_tool_compact_selector
+    from ..conversation.tool_discovery import (
+        admit_compact_tool_table,
+        adopt_committed_loop_tool_names,
+        normalized_loaded_tools,
+        turn_held_tool_names,
+    )
 
+    selected = live_tool_compact_selector(
+        plan.binding, turn_tool_names=turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()),
+    )(plan.binding.thread)
+    baseline = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()) or ())
 
-_ORIGINAL_NATIVE_ADMITTED_TOOL_TABLE = _native_admitted_tool_table
+    def measure(names: tuple[str, ...]) -> tuple[int, None] | None:
+        if not hasattr(plan, "prompt"):
+            return None
+        preview_params = copy(params)
+        state = getattr(params, "live_archive_state", None)
+        object.__setattr__(preview_params, "live_archive_state", dict(state) if isinstance(state, dict) else {})
+        if isinstance(getattr(params, "_native_tools_memo", None), dict):
+            object.__setattr__(preview_params, "_native_tools_memo", {})
+        adopted = adopt_committed_loop_tool_names(preview_params, baseline=baseline, committed=names)
+        if adopted is not None:
+            object.__setattr__(preview_params, "loaded_tool_names", adopted)
+        raw = context_pressure.model_visible_context_snapshot(agent, preview_params, plan.prompt).raw_estimated_tokens
+        return compact_calibration.calibrated_compact_request_tokens(raw, getattr(plan, "calibration", None)), None
+
+    admission = admit_compact_tool_table(
+        selected, baseline, baseline_tokens=after_tokens, baseline_projection=None,
+        target_tokens=plan.recovery_target_tokens, measure=measure,
+    )
+    return admission.tokens, admission.kept_loaded_tool_names
 
 
 # LLM: 仅在原生 Compact CAS 获胜后调用（输掉或失败的 CAS 走不到这里）；与请求前恢复同一采用规则
@@ -1693,26 +1360,14 @@ def _adopt_native_compact_tool_table(
     plan: _NativeCompactPlan,
     commit: _NativeCompactCommit,
 ) -> None:
-    from ..conversation.tool_discovery import (
-        adopt_committed_loop_tool_names,
-        normalized_loaded_tools,
-    )
-    from ..tooling.tool_search_state import ordered_loop_loaded_tool_names
+    from ..conversation.tool_discovery import adopt_committed_loop_tool_names
 
-    committed = normalized_loaded_tools(getattr(commit.thread, "loaded_tool_names", ()) or ())
     names = adopt_committed_loop_tool_names(
         params, baseline=getattr(plan.binding.thread, "loaded_tool_names", ()) or (),
-        committed=committed,
+        committed=getattr(commit.thread, "loaded_tool_names", ()) or (),
     )
-    if names is None:
-        current_loop = ordered_loop_loaded_tool_names(params)
-        if current_loop != committed:
-            names = adopt_committed_loop_tool_names(params, baseline=current_loop, committed=committed) or committed
     if names is not None:
         object.__setattr__(params, "loaded_tool_names", names)
-        memo = getattr(params, "_native_tools_memo", None)
-        if isinstance(memo, dict):
-            memo.clear()
 
 
 # LLM: Rollback restores both provider IR and its mechanical guidance projection atomically from
@@ -1849,9 +1504,6 @@ def _commit_native_ir_generation(
     after_tokens: int,
     post_trim_tokens: int | None = None,
     kept_loaded_tool_names: tuple[str, ...] | None = None,
-    expected_tool_state: object | None = None,
-    capacity_exhaustion: dict[str, object] | None = None,
-    clear_capacity_exhaustion: bool = False,
 ) -> _NativeCompactCommit | None:
     if plan.binding is None:
         return None
@@ -1891,9 +1543,6 @@ def _commit_native_ir_generation(
             forced=plan.forced,
             interrupt_check=lambda: _native_compact_interrupted(params),
             kept_loaded_tool_names=kept_loaded_tool_names,
-            expected_tool_state=expected_tool_state,
-            capacity_exhaustion=capacity_exhaustion,
-            clear_capacity_exhaustion=clear_capacity_exhaustion,
             after_checkpoint=lambda: _emit_native_compact_progress(
                 params,
                 phase="progress",

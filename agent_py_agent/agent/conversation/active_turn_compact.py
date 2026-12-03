@@ -23,7 +23,6 @@ from .compact_guard import (
     CompactCapacityFacts,
     CompactInterruptCheck,
     ConversationCompactError,
-    compact_exception_code,
     compact_failure_progress_fields,
     raise_if_compact_interrupted,
 )
@@ -376,46 +375,11 @@ def _execute_active_turn_compact(
     plan: _ActiveTurnArchiveCompactPlan,
     request: ActiveTurnArchiveCompactRequest,
 ) -> ActiveTurnArchiveCompactResult:
-    from .compact import _compact_request_input_ceiling
-    from .compact_tool_admission import (
-        CompactToolPlan,
-        CompactToolStateConflictError,
-        read_compact_capacity_exhaustion,
-    )
     from .live_tool_compact import record_live_tool_compact_failure
-    from .tool_discovery import (
-        freeze_compact_tool_state,
-        normalized_loaded_tools,
-        runtime_tool_surface_fingerprint,
-        turn_held_tool_names,
-    )
 
     callback = request.progress_callback
     progress = plan.progress
     raise_if_compact_interrupted(request.interrupt_check)
-
-    stored_exhaustion = read_compact_capacity_exhaustion(plan.binding.thread)
-    if stored_exhaustion is not None:
-        live_sig = _active_turn_capacity_signature(
-            agent, plan, request, disposition=str(stored_exhaustion.get("disposition") or ""),
-        )
-        if live_sig == stored_exhaustion.get("signature"):
-            ceiling = _compact_request_input_ceiling(agent, plan.policy)
-            if stored_exhaustion.get("disposition") == "over_ceiling" and plan.projected_tokens_before >= ceiling:
-                raise ConversationCompactError(
-                    "完整恢复请求仍超出输入阈值或已知输出预留",
-                    code="COMPACT_CANDIDATE_TOO_LARGE",
-                )
-            if plan.projected_tokens_before < ceiling and stored_exhaustion.get("disposition") == "target_unreachable":
-                return ActiveTurnArchiveCompactResult(
-                    thread=plan.binding.thread,
-                    compacted=False,
-                    source_call_ids=plan.source_call_ids,
-                    retained_call_ids=plan.retained_call_ids,
-                    projected_tokens_before=plan.projected_tokens_before,
-                    projected_tokens_after=plan.projected_tokens_before,
-                )
-
     try:
         _emit_progress(callback, progress, phase="started", stage="preparing", percent=5)
         _emit_progress(callback, progress, phase="progress", stage="summarizing", percent=20)
@@ -423,101 +387,37 @@ def _execute_active_turn_compact(
         raise_if_compact_interrupted(request.interrupt_check)
         progress["_timing"].enter_stage("measuring")
         replacement, projected = _project_with_live_carry(agent, plan, request, replacement, provider_compaction)
-        current_plan = plan
-        max_tool_replans = 4
-        for attempt in range(max_tool_replans + 1):
-            projection = projected.projection if projected is not None else None
-            # 接受门与提交记的是折算后的值；projection 本身保留原始纯投影，供宿主提交后改写本轮观测基线。
-            after_tokens = (
-                projected.after_tokens
-                if projected is not None
-                else estimate_tokens({
-                    "compact_summary": replacement,
-                    "retained_active_turn_tool_calls": current_plan.retained_records,
-                })
-            )
-            if projected is not None:
-                kept_tools = projected.kept_loaded_tool_names
-                tool_state = projected.tool_state
-                tool_plan = projected.tool_plan if isinstance(projected.tool_plan, CompactToolPlan) else None
-            else:
-                kept_tools = normalized_loaded_tools(getattr(current_plan.binding.thread, "loaded_tool_names", ()))
-                tool_state = freeze_compact_tool_state(
-                    current_plan.binding.thread,
-                    runtime_surface_fingerprint=runtime_tool_surface_fingerprint(agent, thread=current_plan.binding.thread),
-                    held_tool_names=turn_held_tool_names(current_plan.visible_records),
-                )
-                tool_plan = None
-            ceiling = _compact_request_input_ceiling(agent, current_plan.policy)
-            exhaustion_record: dict[str, object] | None = None
-            if tool_plan is not None and tool_plan.disposition == "target_unreachable":
-                predicted_thread = replace(
-                    current_plan.binding.thread,
-                    compact_generation=current_plan.binding.thread.compact_generation + 1,
-                    loaded_tool_names=tool_plan.loaded_tool_names,
-                )
-                predicted_plan = replace(
-                    current_plan,
-                    thread=predicted_thread,
-                    binding=replace(current_plan.binding, thread=predicted_thread),
-                )
-                exhaustion_record = _active_turn_exhaustion_record(
-                    agent,
-                    predicted_plan,
-                    request,
-                    disposition="target_unreachable",
-                    tokens=tool_plan.tokens,
-                    ceiling=ceiling,
-                )
-            clear_exhaustion = (
-                exhaustion_record is None
-                and read_compact_capacity_exhaustion(current_plan.binding.thread) is not None
-            )
-            if attempt == 0:
-                _emit_progress(
-                    callback,
-                    progress,
-                    phase="progress",
-                    stage="measuring",
-                    percent=65,
-                    after_tokens=after_tokens,
-                )
-                _emit_progress(
-                    callback,
-                    progress,
-                    phase="progress",
-                    stage="checkpointing",
-                    percent=82,
-                    after_tokens=after_tokens,
-                )
-            try:
-                updated = _commit_active_turn_compact(
-                    agent, current_plan, request, replacement, after_tokens,
-                    provider_compaction=provider_compaction,
-                    kept_loaded_tool_names=kept_tools,
-                    expected_tool_state=tool_state,
-                    capacity_exhaustion=exhaustion_record,
-                    clear_capacity_exhaustion=clear_exhaustion,
-                )
-                plan = current_plan
-                break
-            except CompactToolStateConflictError as conflict_exc:
-                if conflict_exc.reason == "compact_generation_changed" or attempt >= max_tool_replans:
-                    raise
-                fresh_thread = current_plan.binding.store.threads.load(current_plan.thread.thread_id)
-                if fresh_thread.compact_generation != current_plan.thread.compact_generation:
-                    raise
-                current_plan = replace(
-                    current_plan,
-                    thread=fresh_thread,
-                    binding=replace(current_plan.binding, thread=fresh_thread),
-                )
-                plan = current_plan
-                if projected is not None:
-                    projected = _project_active_turn_request(
-                        agent, current_plan, request, replacement, provider_compaction=provider_compaction,
-                        replan=True,
-                    )
+        projection = projected.projection if projected is not None else None
+        # 接受门与提交记的是折算后的值；projection 本身保留原始纯投影，供宿主提交后改写本轮观测基线。
+        after_tokens = (
+            projected.after_tokens
+            if projected is not None
+            else estimate_tokens({
+                "compact_summary": replacement,
+                "retained_active_turn_tool_calls": plan.retained_records,
+            })
+        )
+        _emit_progress(
+            callback,
+            progress,
+            phase="progress",
+            stage="measuring",
+            percent=65,
+            after_tokens=after_tokens,
+        )
+        _emit_progress(
+            callback,
+            progress,
+            phase="progress",
+            stage="checkpointing",
+            percent=82,
+            after_tokens=after_tokens,
+        )
+        updated = _commit_active_turn_compact(
+            agent, plan, request, replacement, after_tokens,
+            provider_compaction=provider_compaction,
+            kept_loaded_tool_names=projected.kept_loaded_tool_names if projected is not None else None,
+        )
     except (InterruptedError, ToolCancelled):
         _emit_progress(
             callback,
@@ -541,22 +441,7 @@ def _execute_active_turn_compact(
                 percent=0,
             )
             raise
-        code = compact_exception_code(exc)
-        failure_exhaustion = None
-        if code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_NO_PROGRESS"}:
-            ceiling = _compact_request_input_ceiling(agent, plan.policy)
-            failure_exhaustion = _active_turn_exhaustion_record(
-                agent,
-                plan,
-                request,
-                disposition="over_ceiling" if code == "COMPACT_CANDIDATE_TOO_LARGE" else "target_unreachable",
-                tokens=plan.projected_tokens_before,
-                ceiling=ceiling,
-            )
-        if failure_exhaustion is not None:
-            record_live_tool_compact_failure(plan.binding, exc, capacity_exhaustion=failure_exhaustion)
-        else:
-            record_live_tool_compact_failure(plan.binding, exc)
+        record_live_tool_compact_failure(plan.binding, exc)
         _emit_progress(
             callback,
             progress,
@@ -598,10 +483,8 @@ def _execute_active_turn_compact(
 class _ProjectedActiveCandidate:
     projection: ConversationCompactProjection
     after_tokens: int
-    # 准入保留或选定下来的工具表；CAS 据此原样提交。
+    # 准入保留提交前原表时的冻结原表（CAS 原样保留）；None 表示 CAS 锁内重算同一按数量选择。
     kept_loaded_tool_names: tuple[str, ...] | None = None
-    tool_plan: object | None = None
-    tool_state: object | None = None
 
 
 def _supports_kwarg(fn: object, name: str) -> bool:
@@ -657,60 +540,27 @@ def _project_active_turn_request(
     request: ActiveTurnArchiveCompactRequest,
     replacement: str,
     provider_compaction: dict[str, object] | None = None,
-    *,
-    replan: bool = False,
 ) -> _ProjectedActiveCandidate | None:
     if request.request_projector is None:
         return None
-    from ..tooling.tool_search_state import ordered_carried_loaded_tool_names
     from .compact import _compact_request_input_ceiling
-    from .tool_discovery import (
-        admit_compact_tool_table,
-        eligible_cold_compact_tool_names,
-        explicit_pinned_tool_names,
-        freeze_compact_tool_state,
-        ir_tool_names,
-        normalized_loaded_tools,
-        runtime_tool_surface_fingerprint,
-    )
 
-    baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
     # 服务端压缩记录随候选一起交给宿主投影器（只在有记录时传关键字，旧投影器/替身签名不变）。
     extra = {"provider_compaction": provider_compaction} if provider_compaction else {}
-    initial_extra = (
-        {**extra, "active_loaded_tool_names": baseline_tools}
-        if replan and _supports_kwarg(request.request_projector, "active_loaded_tool_names")
-        else extra
-    )
     next_generation = max(0, int(plan.thread.compact_generation or 0)) + 1
-    projection = request.request_projector(replacement, plan.retained_records, next_generation, **initial_extra)
+    projection = request.request_projector(replacement, plan.retained_records, next_generation, **extra)
     raise_if_compact_interrupted(request.interrupt_check)
     projection = _validated_active_projection(projection)
     calibration = getattr(request, "calibration", None)
-    # 唯一最终请求准入（与 transcript/live/native 同一 plan_compact_tool_headroom）：健康时原样保表保序，
-    #   仅越线时从最冷、有效可延迟且未受保护的工具起逐一移除并重测完整请求，并冻结 CAS 工具状态。
-    pins = explicit_pinned_tool_names(plan.binding.thread)
-    held_all = turn_held_tool_names(plan.visible_records)
-    retained_held = turn_held_tool_names(plan.retained_records)
-    carried_retained = ordered_carried_loaded_tool_names(plan.retained_records)
-    retained_ir_used = ir_tool_names(plan.retained_ir_history)
-    protected_set = frozenset(normalized_loaded_tools([
-        *pins, *held_all, *retained_held, *carried_retained, *retained_ir_used,
-    ]))
-    cold_tools = eligible_cold_compact_tool_names(
-        agent,
-        plan.binding.thread,
-        loaded_tool_names=baseline_tools,
-        recent_used_tool_names=turn_held_tool_names(plan.source_records),
-        protected_tool_names=protected_set,
-    )
-    surface_fp = runtime_tool_surface_fingerprint(agent, thread=plan.binding.thread)
-    tool_state = freeze_compact_tool_state(
-        plan.binding.thread,
-        runtime_surface_fingerprint=surface_fp,
-        held_tool_names=held_all,
-    )
-    ceiling = _compact_request_input_ceiling(agent, plan.policy)
+    # 唯一最终请求准入（与 transcript/live/native 同一 admit_compact_tool_table）：提交选择只要改变工具表，就让宿主
+    #   投影器按选择表重算完整请求再按冻结校准折算，不看预选计量与恢复目标的关系；投影器不能计入工具表时只认原表。
+    from .live_tool_compact import live_tool_compact_selector
+    from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
+
+    selected_tools = live_tool_compact_selector(
+        plan.binding, turn_tool_names=turn_held_tool_names(plan.visible_records),
+    )(plan.binding.thread)
+    baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
 
     def measure(names: tuple[str, ...]) -> tuple[int, object] | None:
         if not _supports_kwarg(request.request_projector, "active_loaded_tool_names"):
@@ -725,23 +575,15 @@ def _project_active_turn_request(
         return calibrated_compact_request_tokens(selected.projected_tokens, calibration), selected
 
     admission = admit_compact_tool_table(
-        baseline_tools,
-        baseline_tools,
+        selected_tools, baseline_tools,
         baseline_tokens=calibrated_compact_request_tokens(projection.projected_tokens, calibration),
-        baseline_projection=projection,
-        target_tokens=plan.policy.recovery_target_tokens,
-        measure=measure,
-        input_ceiling_tokens=ceiling,
-        cold_tool_names=cold_tools,
-        protected_tool_names=protected_set,
-        interrupt_check=request.interrupt_check,
+        baseline_projection=projection, target_tokens=plan.policy.recovery_target_tokens, measure=measure,
     )
     projection = admission.projection
     candidate_tokens = admission.tokens
     after_tokens = candidate_tokens
-    tool_plan = admission.plan
-    chosen_tools = tool_plan.loaded_tool_names if tool_plan is not None else admission.loaded_tool_names
-    effective_tools = chosen_tools if chosen_tools != baseline_tools else None
+    effective_tools = admission.loaded_tool_names if admission.loaded_tool_names != baseline_tools else None
+    ceiling = _compact_request_input_ceiling(agent, plan.policy)
     if candidate_tokens >= ceiling:
         raise ConversationCompactError(
             "完整恢复请求仍超出输入阈值或已知输出预留", code="COMPACT_CANDIDATE_TOO_LARGE",
@@ -763,9 +605,7 @@ def _project_active_turn_request(
     return _ProjectedActiveCandidate(
         projection=projection,
         after_tokens=after_tokens,
-        kept_loaded_tool_names=chosen_tools,
-        tool_plan=tool_plan,
-        tool_state=tool_state,
+        kept_loaded_tool_names=admission.kept_loaded_tool_names,
     )
 
 
@@ -1062,95 +902,6 @@ def _with_previous_applied_summary(history, plan, request):
 # LLM: This helper forwards the frozen scope and summary base alongside the same interrupt check;
 # progress at 92% remains between checkpoint append and CAS.
 # 函数用途: 用冻结范围与摘要基础提交 active-turn Compact，并在恢复点后更新进度。
-def _active_turn_capacity_signature(
-    agent: object,
-    plan: _ActiveTurnArchiveCompactPlan,
-    request: ActiveTurnArchiveCompactRequest,
-    *,
-    disposition: str = "",
-) -> str:
-    import hashlib
-    import json
-
-    from ..tooling.tool_search_state import ordered_carried_loaded_tool_names
-    from .compact import _compact_request_input_ceiling
-    from .compact_tool_admission import compute_compact_capacity_signature
-    from .tool_discovery import (
-        eligible_cold_compact_tool_names,
-        explicit_pinned_tool_names,
-        ir_tool_names,
-        normalized_loaded_tools,
-        runtime_tool_surface_fingerprint,
-    )
-
-    ceiling = _compact_request_input_ceiling(agent, plan.policy)
-    thread = plan.binding.thread
-    pins = explicit_pinned_tool_names(thread)
-    protected = frozenset(normalized_loaded_tools([
-        *pins,
-        *turn_held_tool_names(plan.visible_records),
-        *turn_held_tool_names(plan.retained_records),
-        *ordered_carried_loaded_tool_names(plan.retained_records),
-        *ir_tool_names(plan.retained_ir_history),
-    ]))
-    loaded = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
-    cold = eligible_cold_compact_tool_names(
-        agent, thread, loaded_tool_names=loaded, protected_tool_names=protected,
-    )
-    surface_fp = runtime_tool_surface_fingerprint(agent, thread=thread)
-    metadata = getattr(thread, "metadata", None) or {}
-    revisions = metadata.get("discovered_tool_revisions") if isinstance(metadata, Mapping) else None
-    source_digest = hashlib.sha256(json.dumps({
-        "compact_generation": int(getattr(thread, "compact_generation", 0) or 0),
-        "source_call_ids": plan.source_call_ids,
-        "retained_call_ids": plan.retained_call_ids,
-        "task_prompt": str(getattr(request, "task_prompt", "") or ""),
-    }, ensure_ascii=True, separators=(",", ":"), sort_keys=True).encode("utf-8")).hexdigest()
-    calibration = getattr(request, "calibration", None)
-    cal_digest = ""
-    if calibration is not None:
-        cal_digest = f"{getattr(calibration, 'raw_estimated_tokens', '')}:{getattr(calibration, 'provider_input_tokens', '')}:{getattr(calibration, 'context_surface_fingerprint', '')}"
-    model_id = str(getattr(getattr(agent, "backend", None), "model", None) or getattr(getattr(agent, "config", None), "model", None) or "")
-    return compute_compact_capacity_signature(
-        track="active_turn",
-        model_id=model_id,
-        context_window=plan.policy.context_window_tokens,
-        recovery_target_tokens=plan.policy.recovery_target_tokens,
-        input_ceiling_tokens=ceiling,
-        runtime_surface_fingerprint=surface_fp,
-        loaded_tool_names=loaded,
-        pinned_tool_names=pins,
-        protected_tool_names=protected,
-        cold_tool_names=cold,
-        history_revisions=revisions if isinstance(revisions, Mapping) else None,
-        source_digest=source_digest,
-        calibration_digest=cal_digest,
-        disposition=disposition,
-    )
-
-
-def _active_turn_exhaustion_record(
-    agent: object,
-    plan: _ActiveTurnArchiveCompactPlan,
-    request: ActiveTurnArchiveCompactRequest,
-    *,
-    disposition: str,
-    tokens: int,
-    ceiling: int,
-) -> dict[str, object]:
-    from .compact_tool_admission import build_compact_capacity_exhaustion_record
-
-    sig = _active_turn_capacity_signature(agent, plan, request, disposition=disposition)
-    return build_compact_capacity_exhaustion_record(
-        signature=sig,
-        disposition=disposition,
-        compact_generation=int(getattr(plan.binding.thread, "compact_generation", 0) or 0),
-        tokens=tokens,
-        target_tokens=plan.policy.recovery_target_tokens,
-        input_ceiling_tokens=ceiling,
-    )
-
-
 def _commit_active_turn_compact(
     agent: object,
     plan: _ActiveTurnArchiveCompactPlan,
@@ -1160,9 +911,6 @@ def _commit_active_turn_compact(
     *,
     provider_compaction: dict[str, object] | None = None,
     kept_loaded_tool_names: tuple[str, ...] | None = None,
-    expected_tool_state: object | None = None,
-    capacity_exhaustion: dict[str, object] | None = None,
-    clear_capacity_exhaustion: bool = False,
 ) -> ConversationThread:
     return commit_live_tool_compact(
         agent,
@@ -1187,9 +935,6 @@ def _commit_active_turn_compact(
             forced=True,
             interrupt_check=request.interrupt_check,
             kept_loaded_tool_names=kept_loaded_tool_names,
-            expected_tool_state=expected_tool_state,
-            capacity_exhaustion=capacity_exhaustion,
-            clear_capacity_exhaustion=clear_capacity_exhaustion,
             after_checkpoint=lambda: _emit_progress(
                 request.progress_callback,
                 plan.progress,

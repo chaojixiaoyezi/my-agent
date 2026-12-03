@@ -8,11 +8,11 @@ from __future__ import annotations
 """
 
 import threading
+from collections import deque
+from copy import deepcopy
 from typing import TYPE_CHECKING, Any
 
 from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
-from ..tooling.input_schema import clone_json_value
-from ..tooling.schema_presentation import presentation_schema_hash, prune_unreachable_defs
 
 if TYPE_CHECKING:
     from ..tooling.models import ToolModelSpec
@@ -36,86 +36,92 @@ def _schema_key_order(value: Any) -> Any:
     return None
 
 
-# LLM: 仅依据真实后端适配器或协议快照是否原生支持开放式对象展示声明判定；绝不从模型名猜测，未知/严格方言一律退回 False。
-# 函数用途: 判断当前出站后端方言与模式是否支持紧凑展示 Schema。
-def backend_supports_schema_presentation(
-    backend: object,
-    *,
-    protocol_snapshot: object = None,
-) -> bool:
-    """Return True only when the active backend dialect safely supports compact open schemas."""
-
-    for surface in (protocol_snapshot, backend):
-        if surface is None:
-            continue
-        if bool(getattr(surface, "strict_tool_schemas", False)):
-            return False
-        if bool(getattr(surface, "tool_schema_strict_only", False)):
-            return False
-        mode_hint = str(getattr(surface, "tool_schema_mode", "") or "").strip().lower()
-        if mode_hint == "strict":
-            return False
-    if protocol_snapshot is not None:
-        snap_flag = getattr(protocol_snapshot, "supports_schema_presentation", None)
-        if isinstance(snap_flag, bool):
-            return snap_flag
-    if backend is None:
-        return False
-    backend_flag = getattr(backend, "supports_schema_presentation", None)
-    if isinstance(backend_flag, bool):
-        return backend_flag
-    from .anthropic import AnthropicCompatibleBackend
-    from .base import EchoBackend
-    from .openai_chat import OpenAICompatibleBackend
-
-    return isinstance(backend, (AnthropicCompatibleBackend, OpenAICompatibleBackend, EchoBackend))
-
-
-# LLM: 先assert再查(模式, hash, 键序)LRU缓存；miss还须核副本hash与键序，防校验后并发篡改污染旧槽，返回再深拷贝。
+# LLM: 先assert再查(hash,键序)LRU缓存；miss还须核副本hash与键序，防校验后并发篡改污染旧槽，返回再深拷贝。
 # 函数用途: 复用宿主扩展剥离结果并保持原始属性键顺序，每次返回可独立修改且不污染canonical或进程缓存。
-def tool_model_spec_to_input_schema(
-    spec: ToolModelSpec,
-    *,
-    catalog_mode: str = "full",
-    presentation_supported: bool = False,
-) -> dict[str, Any]:
-    """Return the provider-safe snapshotted schema after verifying its canonical hash."""
+def tool_model_spec_to_input_schema(spec: ToolModelSpec) -> dict[str, Any]:
+    """Return the provider-safe snapshotted schema after verifying its hash."""
 
     spec.assert_schema_hash()
-    mode = str(catalog_mode or "full").strip().lower()
-    use_presentation = (
-        mode == "compact"
-        and presentation_supported is True
-        and spec.presentation_input_schema is not None
-    )
-    selected_schema = spec.presentation_input_schema if use_presentation else spec.input_schema
-    assert selected_schema is not None
-    selected_hash = presentation_schema_hash(selected_schema) if use_presentation else spec.schema_hash
-    key_order = _schema_key_order(selected_schema)
-    cache_key = ("compact_pres" if use_presentation else "canonical", selected_hash, key_order)
+    cache_key = (spec.schema_hash, _schema_key_order(spec.input_schema))
     with _STRIPPED_SCHEMA_CACHE_LOCK:
         cached = _STRIPPED_SCHEMA_CACHE.pop(cache_key, None)
         if cached is not None:
             _STRIPPED_SCHEMA_CACHE[cache_key] = cached
         else:
-            cached = clone_json_value(selected_schema)
+            cached = deepcopy(spec.input_schema)
             from ..tooling.models import tool_schema_hash
 
-            recomputed_hash = presentation_schema_hash(cached) if use_presentation else tool_schema_hash(cached)
-            if recomputed_hash != selected_hash or _schema_key_order(cached) != key_order:
+            if tool_schema_hash(cached) != spec.schema_hash or _schema_key_order(cached) != cache_key[1]:
                 raise ValueError(f"tool input_schema mutated during provider snapshot: {spec.name}")
             _strip_host_schema_extensions(cached)
             cached = _prune_unreachable_defs(cached)
             while len(_STRIPPED_SCHEMA_CACHE) >= _STRIPPED_SCHEMA_CACHE_MAX_ENTRIES:
                 _STRIPPED_SCHEMA_CACHE.pop(next(iter(_STRIPPED_SCHEMA_CACHE)))
             _STRIPPED_SCHEMA_CACHE[cache_key] = cached
-    return clone_json_value(cached)
+    return deepcopy(cached)
 
 
-# LLM: 复用 tooling.schema_presentation 的无损本地引用闭包裁剪；保留此符号供历史单测与直调方兼容使用。
-# 函数用途: 裁剪 provider 工具输入 Schema 中不可达的根级 $defs/definitions；非常规或外部引用原样退回。
+# LLM: 严格核对普通 '#/$defs/<Name>' 指针，任何异常/跨指针形态即整包退回，确保绝不误删合法定义。
+# 函数用途: 收集单个节点内所有可解析到根 $defs 的本地引用名；遇到非普通引用或缺失目标返回 None。
+def _collect_plain_def_refs(node: Any, defs: dict[str, Any]) -> list[str] | None:
+    refs: list[str] = []
+    stack: list[Any] = [node]
+    while stack:
+        current = stack.pop()
+        if isinstance(current, dict):
+            if "$ref" in current:
+                raw_ref = current["$ref"]
+                if not isinstance(raw_ref, str) or not raw_ref.startswith("#/$defs/"):
+                    return None
+                target = raw_ref[8:]
+                if not target or "/" in target or "~" in target or target not in defs:
+                    return None
+                refs.append(target)
+            stack.extend(current.values())
+        elif isinstance(current, list):
+            stack.extend(current)
+    return refs
+
+
+# LLM: 仅保留从根 $defs 外部出发沿普通 '#/$defs/<Name>' 闭包可达的条目，空 $defs 直接移除以消除冗余上下文。
+# 函数用途: 裁剪 provider 工具输入 Schema 中不可达的根级 $defs；非安全引用形态下原样返回。
 def _prune_unreachable_defs(schema: dict[str, Any]) -> dict[str, Any]:
-    return prune_unreachable_defs(schema)
+    if not isinstance(schema, dict) or "$defs" not in schema:
+        return schema
+    defs = schema.get("$defs")
+    if not isinstance(defs, dict):
+        return schema
+
+    def_edges: dict[str, list[str]] = {}
+    for name, sub_schema in defs.items():
+        edges = _collect_plain_def_refs(sub_schema, defs)
+        if edges is None:
+            return schema
+        def_edges[name] = edges
+
+    root_without_defs = {key: value for key, value in schema.items() if key != "$defs"}
+    root_refs = _collect_plain_def_refs(root_without_defs, defs)
+    if root_refs is None:
+        return schema
+
+    reachable: set[str] = set()
+    queue = deque(root_refs)
+    while queue:
+        name = queue.popleft()
+        if name in reachable:
+            continue
+        reachable.add(name)
+        for dep in def_edges.get(name, ()):
+            if dep not in reachable:
+                queue.append(dep)
+
+    pruned_defs = {name: value for name, value in defs.items() if name in reachable}
+    out = dict(schema)
+    if pruned_defs:
+        out["$defs"] = pruned_defs
+    else:
+        out.pop("$defs", None)
+    return out
 
 
 # LLM: 用显式栈遍历整棵 schema 以支持嵌套对象声明；仅移除当前宿主拥有的互斥扩展，其它 x-* annotation 保持原行为。
@@ -136,30 +142,18 @@ def _stripped_schema_children(value: Any) -> list[Any]:
     return list(value) if isinstance(value, list) else []
 
 
-def tool_model_spec_to_anthropic_tool(
-    spec: ToolModelSpec,
-    *,
-    catalog_mode: str = "full",
-    presentation_supported: bool = False,
-) -> dict[str, Any]:
+def tool_model_spec_to_anthropic_tool(spec: ToolModelSpec) -> dict[str, Any]:
     """Render one provider definition without deriving or weakening its schema."""
 
     return {
         "name": spec.name,
         "description": str(spec.description or "").strip() or f"Tool {spec.name}",
-        "input_schema": tool_model_spec_to_input_schema(
-            spec,
-            catalog_mode=catalog_mode,
-            presentation_supported=presentation_supported,
-        ),
+        "input_schema": tool_model_spec_to_input_schema(spec),
     }
 
 
 def tool_model_specs_to_anthropic_tools(
     specs: list[ToolModelSpec],
-    *,
-    catalog_mode: str = "full",
-    presentation_supported: bool = False,
 ) -> list[dict[str, Any]]:
     """Render the ordered, duplicate-free model surface fixed by the run snapshot."""
 
@@ -169,18 +163,11 @@ def tool_model_specs_to_anthropic_tools(
         if spec.name in seen:
             raise ValueError(f"duplicate tool in provider surface: {spec.name}")
         seen.add(spec.name)
-        tools.append(
-            tool_model_spec_to_anthropic_tool(
-                spec,
-                catalog_mode=catalog_mode,
-                presentation_supported=presentation_supported,
-            )
-        )
+        tools.append(tool_model_spec_to_anthropic_tool(spec))
     return tools
 
 
 __all__ = [
-    "backend_supports_schema_presentation",
     "tool_model_spec_to_anthropic_tool",
     "tool_model_spec_to_input_schema",
     "tool_model_specs_to_anthropic_tools",

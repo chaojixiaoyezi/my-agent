@@ -951,10 +951,6 @@ class ThreadStore:
         expected_message_tail: dict[str, Any] | None = None,
         idle_compact: bool = False,
         compact_root: str | Path | None = None,
-        expected_tool_state: Any | None = None,
-        current_runtime_surface_fingerprint: str | None = None,
-        capacity_exhaustion: dict[str, Any] | None = None,
-        clear_capacity_exhaustion: bool = False,
     ) -> ConversationThread:
         """原子推进摘要检查点；获胜后可把精确覆盖的消息前缀无损移到冷段。"""
         if type(commit.publish_thread_view) is not bool:
@@ -965,7 +961,7 @@ class ThreadStore:
             raise ValueError("idle compact requires a canonical message tail marker")
         current = now if now is not None else time.time()
 
-        # LLM: 先检查generation与工具/表面CAS，再以同锁最新线程合并发现差集；局部摘要不成为全局权限。
+        # LLM: 先检查generation，再以同锁最新线程合并发现差集；局部摘要不成为全局权限。
         # 函数用途: 同锁提交唯一head；局部压缩保留全线程摘要时间和游标，防止其它任务跳过未覆盖原文。
         def apply(thread: ConversationThread) -> ConversationThread:
             if thread.compact_generation != expected_generation:
@@ -983,29 +979,11 @@ class ThreadStore:
                     if (previous.get("last_idle_compacted_activity_gen") == expected_user_activity_generation
                             and previous.get("message_tail") == expected_message_tail):
                         raise IdleCompactActivityChanged("conversation user activity already idle compacted")
-            from .compact_tool_admission import COMPACT_CAPACITY_EXHAUSTION_KEY
-            from .tool_discovery import assert_compact_tool_state, compact_discovered_tools
-
-            if expected_tool_state is not None:
-                fp = (
-                    expected_tool_state.runtime_surface_fingerprint
-                    if current_runtime_surface_fingerprint is None
-                    else current_runtime_surface_fingerprint
-                )
-                assert_compact_tool_state(thread, expected_tool_state, current_runtime_surface_fingerprint=fp)
+            from .tool_discovery import compact_discovered_tools
             # selector仅计算展示名，不允许I/O；旧tuple调用方维持原合同。
             active = active_tool_selector(thread) if active_tool_selector is not None else active_loaded_tool_names
-            tool_updates = compact_discovered_tools(
-                thread,
-                active,
-                baseline_loaded_tool_names=baseline_loaded_tool_names,
-                allow_concurrent_append=(expected_tool_state is None),
-            )
+            tool_updates = compact_discovered_tools(thread, active, baseline_loaded_tool_names=baseline_loaded_tool_names)
             metadata.update(tool_updates.pop("metadata", {}))
-            if capacity_exhaustion is not None:
-                metadata[COMPACT_CAPACITY_EXHAUSTION_KEY] = dict(capacity_exhaustion)
-            elif clear_capacity_exhaustion:
-                metadata.pop(COMPACT_CAPACITY_EXHAUSTION_KEY, None)
             metadata["last_compacted_user_activity_gen"] = metadata.get("user_activity_generation", 0)
             metadata.pop("last_compacted_message_tail", None)
             if expected_message_tail is not None:
@@ -1161,7 +1139,6 @@ class ThreadStore:
         now: float | None = None,
         expected_user_activity_generation: int | None = None,
         expected_message_tail: dict[str, Any] | None = None,
-        capacity_exhaustion: dict[str, Any] | None = None,
     ) -> ConversationThread:
         current = now if now is not None else time.time()
         guarded = expected_user_activity_generation is not None or expected_message_tail is not None
@@ -1176,18 +1153,12 @@ class ThreadStore:
                 if guarded:
                     raise IdleCompactActivityChanged("compact generation changed before idle failure recording")
                 return thread
-            metadata = dict(thread.metadata or {})
             if guarded:
-                activity = metadata.get("user_activity_generation", 0)
+                activity = (thread.metadata or {}).get("user_activity_generation", 0)
                 if type(activity) is not int or activity != expected_user_activity_generation:
                     raise IdleCompactActivityChanged("user activity changed before idle failure recording")
-            if capacity_exhaustion is not None:
-                from .compact_tool_admission import COMPACT_CAPACITY_EXHAUSTION_KEY
-
-                metadata[COMPACT_CAPACITY_EXHAUSTION_KEY] = dict(capacity_exhaustion)
             return replace(
                 thread,
-                metadata=metadata,
                 compact_consecutive_failures=thread.compact_consecutive_failures + 1,
                 compact_failure_updated_at=current,
                 compact_failure_code=str(failure_code or "COMPACT_FAILED"),

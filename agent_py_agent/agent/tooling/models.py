@@ -11,10 +11,7 @@ from dataclasses import dataclass, field
 from enum import Enum
 from pathlib import Path
 from types import MappingProxyType
-from typing import TYPE_CHECKING, Any
-
-if TYPE_CHECKING:
-    from .schema_details import CanonicalSchemaDetailSource
+from typing import Any
 
 from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, slot_setter
@@ -123,9 +120,6 @@ class ToolModelSpec:
     input_schema: dict[str, Any]
     schema_hash: str = ""
     hints: ToolModelHints = field(default_factory=ToolModelHints)
-    presentation_input_schema: dict[str, Any] | None = field(
-        default=None, kw_only=True, repr=False
-    )
 
     def __post_init__(self) -> None:
         name = str(self.name or "").strip()
@@ -141,16 +135,10 @@ class ToolModelSpec:
         supplied = str(self.schema_hash or "").strip()
         if supplied and supplied != digest:
             raise ValueError(f"tool schema_hash mismatch: {name}")
-        pres = self.presentation_input_schema
-        if pres is not None:
-            if not isinstance(pres, Mapping):
-                raise ValueError(f"tool presentation_input_schema must be an object: {name}")
-            pres = canonicalize_tool_input_schema(dict(pres))
         _set_spec_name(self, name)
         _set_spec_description(self, description)
         _set_spec_input_schema(self, schema)
         _set_spec_schema_hash(self, digest)
-        _set_spec_presentation_input_schema(self, pres)
 
     def assert_schema_hash(self) -> None:
         if tool_schema_hash(self.input_schema) != self.schema_hash:
@@ -262,7 +250,6 @@ _set_spec_name = slot_setter(ToolModelSpec, "name")
 _set_spec_description = slot_setter(ToolModelSpec, "description")
 _set_spec_input_schema = slot_setter(ToolModelSpec, "input_schema")
 _set_spec_schema_hash = slot_setter(ToolModelSpec, "schema_hash")
-_set_spec_presentation_input_schema = slot_setter(ToolModelSpec, "presentation_input_schema")
 
 
 def tool_schema_hash(schema: dict[str, Any]) -> str:
@@ -1493,16 +1480,6 @@ class ToolRuntimeSnapshot:
             runtime.model_spec.assert_schema_hash()
         return runtime
 
-    def schema_detail_source(
-        self,
-        tool_name: str,
-        *,
-        action: str | None = None,
-    ) -> CanonicalSchemaDetailSource | None:
-        from .schema_details import snapshot_schema_detail_source
-
-        return snapshot_schema_detail_source(self, tool_name, action=action)
-
 
 _set_snapshot_snapshot_hash = slot_setter(ToolRuntimeSnapshot, "snapshot_hash")
 _set_snapshot__runtime_by_name = slot_setter(ToolRuntimeSnapshot, "_runtime_by_name")
@@ -1719,14 +1696,6 @@ class BaseTool:
         context: ToolInvocationContext,
     ) -> ToolHandlerOutcome | None:
         _ = (params, context)
-        return None
-
-    def schema_detail_source(
-        self,
-        *,
-        action: str | None = None,
-    ) -> CanonicalSchemaDetailSource | None:
-        _ = action
         return None
 
     # LLM: 默认就绪避免为几十个纯本地工具写空检查；可选后端工具按结构化配置覆盖。

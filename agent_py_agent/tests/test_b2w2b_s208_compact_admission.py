@@ -123,8 +123,7 @@ def _tool_table_digest(specs, names) -> str:
 # 准入裁决矩阵（四轨共用的唯一裁决）
 # ---------------------------------------------------------------------------------------------------------------
 
-# 函数用途: ARCH_103K 策略更新：工具表健康时原样保留完整原生表（不按选择表重投也不促销待并入）；
-#   仅越线且存在冷可延迟候选时逐一卸载并按完整请求重测，跨校准拐点仍回保原表，无法计量拒用。
+# 函数用途: 工具表未变时不计量；选择表达标即采用；选择表未达标而原表达标、或选择表无法计量时保留原表；都未达标取较小者。
 def test_admission_rule_prefers_selection_then_legal_original_table():
     from agent_py_agent.agent.conversation.tool_discovery import admit_compact_tool_table
 
@@ -142,27 +141,21 @@ def test_admission_rule_prefers_selection_then_legal_original_table():
                                     measure=measure_with((1, "p1")))
     assert (same.tokens, same.loaded_tool_names, same.kept_loaded_tool_names, same.projection) == (90, base, None, "p0")
     assert calls == []
-    # 健康区间即使传入不同的 legacy sel 也必须原样保表且零重投。
-    healthy = admit_compact_tool_table(sel, base, baseline_tokens=90, baseline_projection="p0", target_tokens=100,
-                                       measure=measure_with((1, "p1")), input_ceiling_tokens=120, cold_tool_names=("a",))
-    assert (healthy.tokens, healthy.loaded_tool_names, healthy.kept_loaded_tool_names, healthy.projection) == (90, base, base, "p0")
-    assert calls == []
-    # 越线且标出冷工具 ("a",) 时，卸载 "a" 降到目标以下采用 ("b",)。
     fits = admit_compact_tool_table(sel, base, baseline_tokens=150, baseline_projection="p0", target_tokens=100,
-                                    measure=measure_with((99, "p1")), cold_tool_names=("a",))
+                                    measure=measure_with((99, "p1")))
     assert (fits.tokens, fits.loaded_tool_names, fits.kept_loaded_tool_names, fits.projection) == (99, sel, None, "p1")
     # R3-A 形状：删名跨过校准拐点后反而更大，原表达标 -> 保留原表。
     crossing = admit_compact_tool_table(sel, base, baseline_tokens=96, baseline_projection="p0", target_tokens=100,
-                                        measure=measure_with((198, "p1")), cold_tool_names=("a",))
+                                        measure=measure_with((198, "p1")))
     assert (crossing.tokens, crossing.loaded_tool_names, crossing.kept_loaded_tool_names) == (96, base, base)
     unknown = admit_compact_tool_table(sel, base, baseline_tokens=150, baseline_projection="p0", target_tokens=100,
-                                       measure=measure_with(None), cold_tool_names=("a",))
+                                       measure=measure_with(None))
     assert (unknown.tokens, unknown.kept_loaded_tool_names, unknown.projection) == (150, base, "p0")
     smaller = admit_compact_tool_table(sel, base, baseline_tokens=150, baseline_projection="p0", target_tokens=100,
-                                       measure=measure_with((140, "p1")), cold_tool_names=("a",))
+                                       measure=measure_with((140, "p1")))
     assert (smaller.tokens, smaller.loaded_tool_names) == (140, sel)
     larger = admit_compact_tool_table(sel, base, baseline_tokens=150, baseline_projection="p0", target_tokens=100,
-                                      measure=measure_with((160, "p1")), cold_tool_names=("a",))
+                                      measure=measure_with((160, "p1")))
     assert (larger.tokens, larger.kept_loaded_tool_names) == (150, base)
 
 
@@ -489,21 +482,21 @@ def test_pending_discovery_merges_at_boundary_within_cap_and_exposed_table_stays
     policy = runtime_compact_policy(agent, thread=thread)
     from agent_py_agent.agent.conversation.compact import _compact_request_input_ceiling
 
-    # ARCH_103K 策略更新：健康区间（<= recovery_target_tokens 且 < input_ceiling）必须原样保留原生 Block-1 完整工具表，
-    #   即使存在待并入发现也不强行促销进原生表，从而零代价保住 Block-1 KV 前缀缓存。
     ceiling = _compact_request_input_ceiling(agent, policy)
     first = _transcript_generation(agent, store, thread, 1, policy.recovery_target_tokens - 1_000, ceiling)
-    assert first.thread.loaded_tool_names == exposed
-    assert first.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == list(discovered)
+    assert first.thread.loaded_tool_names[:30] == exposed
+    assert len(first.thread.loaded_tool_names) == 32
+    merged = first.thread.loaded_tool_names[30:]
+    assert set(merged) < set(discovered)
+    assert first.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == [name for name in discovered if name not in merged]
     second = _transcript_generation(agent, store, thread, 2, policy.recovery_target_tokens - 1_000, ceiling)
-    assert second.thread.loaded_tool_names == exposed
-    assert second.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == list(discovered)
+    assert second.thread.loaded_tool_names == first.thread.loaded_tool_names
     assert _tool_table_digest(specs, second.thread.loaded_tool_names) == _tool_table_digest(
         specs, first.thread.loaded_tool_names)
 
 
-# 函数用途: ARCH_103K 策略更新：健康压缩零重投保原表；摘要期间并发记录的纯待并入发现不会冲突阻断，且完整保留在
-#   pending_discovered_tools 中，不在健康压缩时促销进 Block-1 原生工具表。
+# 函数用途: 摘要期间并发记录的待并入发现不在本次 CAS 锁内追加：提交的工具表等于准入实际计量过的选择表，
+#   并发名仍待并入，下一 Compact 边界再按同一准入并入。
 def test_pending_discovery_recorded_during_summary_waits_for_next_measured_boundary(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.tool_discovery import (
         PENDING_DISCOVERED_TOOLS_KEY,
@@ -517,7 +510,7 @@ def test_pending_discovery_recorded_during_summary_waits_for_next_measured_bound
     assert record_session_discovered_tools(agent, ("early",), params=params, native=False)
     calls = []
 
-    # 函数用途: 摘要替身：第一次摘要期间并发记录一个新的纯待并入发现，再交回固定摘要。
+    # 函数用途: 摘要替身：第一次摘要期间并发记录一个新的待并入发现，再交回固定摘要。
     def summarize(_request):
         if not calls:
             assert record_session_discovered_tools(agent, ("late",), params=params, native=False)
@@ -537,16 +530,14 @@ def test_pending_discovery_recorded_during_summary_waits_for_next_measured_bound
                                    "content": f"gen {generation} turn {index} " + "w " * 200,
                                    "message_id": f"g{generation}-m{index}"})
 
-        # 函数用途: 宿主投影器替身：原请求报告越线，候选报告装得下目标。
+        # 函数用途: 宿主投影器替身：原请求报告越线，候选报告装得下目标并记录计量用的工具表。
         def projector(view):
             if not view.is_candidate:
                 return ConversationCompactProjection(ceiling + 10_000, material=object())
             if view.active_loaded_tool_names is not None:
                 measured.append(tuple(view.active_loaded_tool_names))
             return ConversationCompactProjection(
-                target_fit, material=object(),
-                effective_loaded_tool_names_applied=view.active_loaded_tool_names is not None,
-                admitted_loaded_tool_names=view.active_loaded_tool_names)
+                target_fit, material=object(), effective_loaded_tool_names_applied=view.active_loaded_tool_names is not None)
 
         result = prepare_conversation_context(agent, store, store.threads.load(thread.thread_id),
                                               options=ConversationCompactOptions(
@@ -554,9 +545,13 @@ def test_pending_discovery_recorded_during_summary_waits_for_next_measured_bound
                                                   provider_surface=ConversationCompactProviderSurface(
                                                       "稳定前缀", None, "摘要系统")))
         assert result.compacted and result.thread.compact_generation == generation
-        assert result.thread.loaded_tool_names == exposed
-        assert measured == []
-    assert store.threads.load(thread.thread_id).metadata[PENDING_DISCOVERED_TOOLS_KEY] == ["early", "late"]
+        assert result.thread.loaded_tool_names == measured[-1]
+        if generation == 1:
+            assert result.thread.loaded_tool_names == (*exposed, "early")
+            assert all("late" not in names for names in measured)
+            assert result.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == ["late"]
+    assert result.thread.loaded_tool_names == (*exposed, "early", "late")
+    assert store.threads.load(thread.thread_id).metadata[PENDING_DISCOVERED_TOOLS_KEY] == []
 
 
 # 函数用途: 显式撤权仍移除工具：Compact 保留已暴露表后，授权快照撤掉其中一项，下一请求不再渲染它，其余顺序不变。

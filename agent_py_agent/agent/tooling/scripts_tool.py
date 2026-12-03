@@ -2,16 +2,12 @@
 # 模块用途: 暴露固化脚本管理、源评估与单次运行；schema与完整描述符构造复用所属纯模块。
 from __future__ import annotations
 
-import hashlib
-import inspect
 import json
 import os
-from collections.abc import Mapping
 from contextlib import nullcontext
-from dataclasses import asdict, dataclass, fields, is_dataclass, replace
+from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from ..assets import AssetPostCommitReadbackError, valid_skill_reference
 from ..assets.asset_dependents import (
@@ -30,11 +26,10 @@ from ..assets.revision_history import get_version, list_versions, materialize_sc
 from ..assets.script_store import ScriptStore
 from ..assets.version_diff import diff_versions, load_snapshot
 from ..assets.version_hook import version_operation
-from ..common import hot_json
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import open_directory_beneath
-from .input_schema import clone_json_value, validate_tool_input
+from .input_schema import validate_tool_input
 from .models import (
     ApprovalPolicy,
     BaseTool,
@@ -42,7 +37,6 @@ from .models import (
     IdempotencyPolicy,
     ResourceScopePolicy,
     ToolHandlerOutcome,
-    ToolModelSpec,
     ToolRuntimePolicy,
 )
 from .tool_spec import _spec
@@ -79,314 +73,6 @@ def _dispatch(tool, params, *, context=None):
 def _owner(home, backend):
     if backend is not None and Path(getattr(backend, 'owner_home', home)).absolute() != home:
         raise ValueError('注入后端Owner与工具Owner不一致')
-
-
-_DETAIL_DOC_POLICY_VERSION = "103k-detail-v1"
-
-
-@dataclass(frozen=True, slots=True)
-class SchemaDetailSourceRecord:
-    """W2 合并前的结构化 Schema 详情兜底记录；字段对齐 CanonicalSchemaDetailSource。"""
-
-    tool_name: str
-    action: str | None
-    schema: dict[str, Any]
-    conditional_constraints: dict[str, Any]
-    canonical_schema_hash: str
-    detail_source_hash: str
-    ready_actions: tuple[str, ...] = ()
-    examples: tuple[str, ...] = ()
-    guidance: dict[str, Any] = None  # type: ignore[assignment]
-
-    def __post_init__(self) -> None:
-        if self.guidance is None:
-            object.__setattr__(self, "guidance", {})
-
-
-def _declared_schema_actions(spec: ToolModelSpec) -> tuple[str, ...]:
-    action_prop = spec.input_schema.get("properties", {}).get("action", {})
-    if isinstance(action_prop, dict):
-        enum_vals = action_prop.get("enum")
-        if isinstance(enum_vals, list):
-            return tuple(item for item in enum_vals if isinstance(item, str))
-        const_val = action_prop.get("const")
-        if isinstance(const_val, str):
-            return (const_val,)
-    return ()
-
-
-def _action_matching_examples(spec: ToolModelSpec, action: str | None) -> tuple[str, ...]:
-    if action is None:
-        return tuple(spec.hints.examples)
-    matched: list[str] = []
-    for raw in spec.hints.examples:
-        try:
-            parsed = json.loads(raw)
-        except ValueError:
-            continue
-        if isinstance(parsed, dict) and parsed.get("action") == action:
-            matched.append(raw)
-    return tuple(matched)
-
-
-def _attach_presentation_schema(
-    spec: ToolModelSpec,
-    presentation_schema: Mapping[str, Any],
-) -> ToolModelSpec:
-    """当 W2 的 schema_presentation 可用时挂载展示元数据，绝不改变 canonical input_schema 或 schema_hash。"""
-    try:
-        from .schema_presentation import attach_schema_presentation
-    except ImportError:
-        return spec
-    return attach_schema_presentation(spec, presentation_schema=presentation_schema)
-
-
-def _slim_property_map(
-    canonical_props: Mapping[str, Any],
-    descriptions: Mapping[str, str],
-    *,
-    overrides: Mapping[str, Any] | None = None,
-) -> dict[str, Any]:
-    """保持根属性名、标量类型与约束完全不变，仅用精简说明与显式延迟子树覆盖展示视图。"""
-    override_map = overrides or {}
-    out: dict[str, Any] = {}
-    for key, raw_prop in canonical_props.items():
-        if key in override_map:
-            out[key] = clone_json_value(override_map[key])
-            continue
-        cloned = clone_json_value(raw_prop)
-        if isinstance(cloned, dict) and key in descriptions:
-            cloned["description"] = descriptions[key]
-        out[key] = cloned
-    return out
-
-
-def _build_canonical_detail_source(
-    spec: ToolModelSpec,
-    *,
-    action: str | None = None,
-    conditional_constraints: Mapping[str, Any],
-    guidance: Mapping[str, Any] | None = None,
-) -> Any:
-    """构造绑定当前规范快照与准确动作的冻结详情源；未知动作直接抛 ValueError。"""
-    spec.assert_schema_hash()
-    ready_actions = _declared_schema_actions(spec)
-    if action is not None:
-        if not isinstance(action, str) or not action or action not in ready_actions:
-            raise ValueError(f"unknown action for {spec.name}: {action!r}")
-
-    disclosed_schema = clone_json_value(spec.input_schema)
-    constraints_copy = clone_json_value(dict(conditional_constraints))
-    examples = _action_matching_examples(spec, action)
-    guidance_copy = clone_json_value(dict(guidance or {}))
-    guidance_copy.setdefault("description", spec.description)
-    guidance_copy.setdefault("use_cases", list(spec.hints.use_cases))
-    guidance_copy.setdefault("avoid_when", list(spec.hints.avoid_when))
-    guidance_copy.setdefault("examples", list(examples))
-
-    digest_payload = {
-        "doc_policy_version": _DETAIL_DOC_POLICY_VERSION,
-        "tool_name": spec.name,
-        "action": action,
-        "ready_actions": list(ready_actions),
-        "canonical_schema_hash": spec.schema_hash,
-        "conditional_constraints": constraints_copy,
-        "guidance": guidance_copy,
-    }
-    detail_hash = "sha256:" + hashlib.sha256(
-        hot_json.dumps(digest_payload, ensure_ascii=False, sort_keys=True, compact=True).encode("utf-8")
-    ).hexdigest()
-
-    candidate_fields: dict[str, Any] = {
-        "tool_name": spec.name,
-        "action": action,
-        "schema": disclosed_schema,
-        "conditional_constraints": constraints_copy,
-        "canonical_schema_hash": spec.schema_hash,
-        "detail_source_hash": detail_hash,
-        "ready_actions": ready_actions,
-        "examples": examples,
-        "guidance": guidance_copy,
-        "hints": spec.hints,
-        "description": spec.description,
-        "doc_policy_version": _DETAIL_DOC_POLICY_VERSION,
-        "policy_version": _DETAIL_DOC_POLICY_VERSION,
-    }
-    try:
-        from .schema_details import CanonicalSchemaDetailSource
-    except ImportError:
-        CanonicalSchemaDetailSource = None
-
-    if CanonicalSchemaDetailSource is not None:
-        sig = inspect.signature(CanonicalSchemaDetailSource)
-        accepts_kwargs = any(p.kind == inspect.Parameter.VAR_KEYWORD for p in sig.parameters.values())
-        kwargs = (
-            dict(candidate_fields)
-            if accepts_kwargs
-            else {k: v for k, v in candidate_fields.items() if k in sig.parameters}
-        )
-        return CanonicalSchemaDetailSource(**kwargs)
-
-    return SchemaDetailSourceRecord(
-        tool_name=spec.name,
-        action=action,
-        schema=disclosed_schema,
-        conditional_constraints=constraints_copy,
-        canonical_schema_hash=spec.schema_hash,
-        detail_source_hash=detail_hash,
-        ready_actions=ready_actions,
-        examples=examples,
-        guidance=guidance_copy,
-    )
-
-
-# LLM: scripts 与 workflows 共用唯一条件必填计算权威；保留原有列表顺序与 source_ref 切换逻辑，禁止在展示或详情里复制第二份映射。
-# 函数用途: 按工具名、动作与可选调用参数计算条件必填字段列表。
-def asset_action_conditional_requirements(
-    tool_name: str,
-    action: str,
-    params: Mapping[str, Any] | None = None,
-) -> list[str]:
-    if tool_name == 'workflows':
-        from ..workflows.business_scope import (
-            WORKFLOW_ACTION_FIELDS,
-            WORKFLOW_NO_CAS_ACTIONS,
-            WORKFLOW_READ_ACTIONS,
-        )
-
-        if action in WORKFLOW_ACTION_FIELDS:
-            req_fields, _opt_fields = WORKFLOW_ACTION_FIELDS[action]
-            required = list(req_fields)
-            if action not in WORKFLOW_READ_ACTIONS:
-                required.append('idempotency_key')
-            if action not in WORKFLOW_NO_CAS_ACTIONS:
-                required.append('expected_revision')
-            return required
-
-    key = 'script_id' if tool_name == 'scripts' else 'workflow_id'
-    required = [] if action in ('list', 'status', 'promote_draft') else [key]
-    if action == 'promote_draft':
-        required = ['draft_id']
-    if action in ('rollback',):
-        required += ['to_version', 'expected_revision']
-    if action == 'diff':
-        required += ['from_version']
-    if action in ('resume', 'inspect_run'):
-        required = ['workflow_run_id']
-    if action == 'register':
-        required += ['descriptor', 'code']
-    if action in ('save', 'draft'):
-        use_source_ref = (
-            tool_name == 'workflows'
-            and action == 'save'
-            and isinstance(params, Mapping)
-            and 'source_ref' in params
-        )
-        required += ['source_ref' if use_source_ref else 'definition']
-    if action in ('update_sources', 'record_candidate'):
-        required += ['source_id'] + (['candidate'] if action == 'record_candidate' else [])
-    if action in ('bind_skill', 'unbind_skill'):
-        required += ['step_id', 'skill_id']
-    return required
-
-
-def asset_action_conditional_constraints(
-    spec: ToolModelSpec,
-    *,
-    action: str | None = None,
-) -> dict[str, Any]:
-    """从同一运行校验权威与当前快照提取结构化条件规则（供 detail source 与测试共检）。"""
-    from ..contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
-
-    ready_actions = _declared_schema_actions(spec)
-    if action is not None:
-        if not isinstance(action, str) or not action or action not in ready_actions:
-            raise ValueError(f"unknown action for {spec.name}: {action!r}")
-        target_actions: tuple[str, ...] = (action,)
-    else:
-        target_actions = ready_actions
-
-    tool_name = spec.name
-    by_action: dict[str, Any] = {}
-    if tool_name == 'workflows':
-        from ..workflows.business_scope import (
-            WORKFLOW_ACTION_FIELDS,
-            WORKFLOW_NO_CAS_ACTIONS,
-            WORKFLOW_READ_ACTIONS,
-        )
-    else:
-        WORKFLOW_ACTION_FIELDS = {}
-        WORKFLOW_NO_CAS_ACTIONS = ()
-        WORKFLOW_READ_ACTIONS = ()
-
-    for act in target_actions:
-        if tool_name == 'workflows' and act in WORKFLOW_ACTION_FIELDS:
-            req_fields, opt_fields = WORKFLOW_ACTION_FIELDS[act]
-            idempotency_required = act not in WORKFLOW_READ_ACTIONS
-            expected_revision_required = act not in WORKFLOW_NO_CAS_ACTIONS
-            allowed_fields = ['action', *req_fields, *opt_fields]
-            if idempotency_required:
-                allowed_fields.append('idempotency_key')
-            if expected_revision_required:
-                allowed_fields.append('expected_revision')
-            if act in ('workflows.run', 'workflow_runs.resume'):
-                allowed_fields.append('concurrency_policy')
-            by_action[act] = {
-                'kind': 'business',
-                'required': asset_action_conditional_requirements(tool_name, act),
-                'optional': list(opt_fields),
-                'allowed_fields': allowed_fields,
-                'idempotency_required': idempotency_required,
-                'expected_revision_required': expected_revision_required,
-                'source_ref_allowed': False,
-            }
-            continue
-
-        rule: dict[str, Any] = {
-            'kind': 'local',
-            'required': asset_action_conditional_requirements(tool_name, act),
-        }
-        if tool_name == 'scripts':
-            rule['credential_ref_allowed'] = (act == 'run')
-            if act in ('register', 'update'):
-                rule['descriptor_kind'] = 'script'
-            if act == 'versions':
-                rule['limit_max'] = 50
-            if act in ('update_sources', 'record_candidate'):
-                rule['scope_key_rule'] = 'required_when_add_remove_or_active_candidate'
-        elif tool_name == 'workflows':
-            rule['source_ref_allowed'] = (act == 'save')
-            if act == 'save':
-                rule['required'] = ['workflow_id']
-                rule['required_alternatives'] = [
-                    {'when': 'using_definition', 'required': asset_action_conditional_requirements(tool_name, 'save')},
-                    {'when': 'using_source_ref', 'required': asset_action_conditional_requirements(tool_name, 'save', {'source_ref': {}})},
-                ]
-                rule['exclusive_argument_groups'] = [['definition', 'source_ref']]
-            if act in ('save', 'draft'):
-                rule['extension_fields_preserved'] = True
-            if act == 'versions':
-                rule['limit_max'] = 50
-            if act in ('run', 'resume'):
-                rule['concurrency_policy_values'] = ['allow', 'skip_if_running', 'queue']
-        by_action[act] = rule
-
-    exclusive_groups = clone_json_value(spec.input_schema.get(EXCLUSIVE_ARGUMENT_GROUPS_KEY) or [])
-    result: dict[str, Any] = {
-        'tool_name': tool_name,
-        'by_action': by_action,
-        'exclusive_argument_groups': exclusive_groups,
-    }
-    if tool_name == 'scripts':
-        result['credential_ref_allowed_actions'] = [act for act in target_actions if act == 'run']
-        result['descriptor_kind_constraint'] = 'omitted_or_script'
-    elif tool_name == 'workflows':
-        result['source_ref_allowed_actions'] = [act for act in target_actions if act == 'save']
-        result['local_vs_business_identifiers'] = {
-            'local_actions': ['workflow_id', 'workflow_run_id'],
-            'business_actions': ['workflow_ref', 'space_id', 'workflow_run_id'],
-        }
-    return result
 
 
 # LLM: JSON及显式Skill引用在claim前纯校验，不接触存储；目录ID与Skill来源引用采用各自合同。
@@ -439,10 +125,27 @@ def _validate(tool, params):
             'provided_kind': descriptor['kind']}, False, 'TOOL_INVALID_ARGUMENTS',
             effect_outcome='not_started',
             next_action='descriptor.kind 省略或固定填 "script"；工作流定义请改用 workflows 工具。')
+    key = 'script_id' if name == 'scripts' else 'workflow_id'
+    required = [] if action in ('list', 'status', 'promote_draft') else [key]
+    if action == 'promote_draft':
+        required = ['draft_id']
+    if action in ('rollback',):
+        required += ['to_version', 'expected_revision']
+    if action == 'diff':
+        required += ['from_version']
     if action == 'versions' and params.get('limit', 20) > 50:
         return _outcome(name, {'error': '版本列表limit必须为1至50'}, False, 'TOOL_INVALID_ARGUMENTS',
                         effect_outcome='not_started', next_action='将 limit 调整到 1 至 50 之间后再查询。')
-    required = asset_action_conditional_requirements(name, action, params)
+    if action in ('resume', 'inspect_run'):
+        required = ['workflow_run_id']
+    if action == 'register':
+        required += ['descriptor', 'code']
+    if action in ('save', 'draft'):
+        required += ['source_ref' if name == 'workflows' and action == 'save' and 'source_ref' in params else 'definition']
+    if action in ('update_sources', 'record_candidate'):
+        required += ['source_id'] + (['candidate'] if action == 'record_candidate' else [])
+    if action in ('bind_skill', 'unbind_skill'):
+        required += ['step_id', 'skill_id']
     if any(key not in params or params[key] is None or params[key] == '' for key in required):
         return _outcome(name, {'error': '缺少条件必填参数', 'required': required}, False, 'TOOL_INVALID_ARGUMENTS',
                         effect_outcome='not_started',
@@ -752,65 +455,6 @@ def _typed_descriptor_spec(spec):
     return replace(spec, input_schema=schema, hints=hints, schema_hash='')
 
 
-_SCRIPTS_COMPACT_DESCRIPTIONS: dict[str, str] = {
-    'action': 'Read: list/get/check_sources/versions/diff; Write: register/update/update_sources/record_candidate/rollback/promote_draft; Exec: run; delete.',
-    'expected_revision': 'Lock revision.',
-    'version': 'Target version.',
-    'from_version': 'Start version.',
-    'to_version': 'Target version.',
-    'limit': 'Max rows (1..50).',
-    'draft_id': 'Draft ID.',
-    'script_id': 'Script ID (not list/promote_draft).',
-    'code': 'Source code (stdout JSON).',
-    'entrypoint': 'Entrypoint.',
-    'interpreter': 'python3/bash/sh.',
-    'source_id': 'Data source ID.',
-    'scope_key': 'Scope list key.',
-    'inputs': 'Run stdin JSON.',
-    'query_scope': 'Scope patch.',
-    'candidate': 'Candidate eval.',
-    'add': 'Add items.',
-    'remove': 'Remove items.',
-    'override_data_sources': 'Run-only override.',
-    'timeout_seconds': 'Timeout (0..3600s).',
-    'credential_ref': 'Run-only credential ref (MY_AGENT_CREDENTIAL_FILE; invalid on other actions).',
-}
-
-
-def _compact_scripts_descriptor_skeleton() -> dict[str, Any]:
-    return {
-        'type': 'object',
-        'required': sorted(REQUIRED_DEFINITION_KEYS),
-        'properties': {
-            'name': {'type': 'string', 'minLength': 1, 'maxLength': 120, 'description': 'Display name.'},
-            'access_targets': {'type': 'array', 'description': 'Access targets (or []).'},
-            'data_sources': {'type': 'array', 'description': 'Data sources (or []).'},
-            'credential_refs': {'type': 'array', 'description': 'Credential refs (or []).'},
-            'io_contract': {'type': 'object', 'additionalProperties': True, 'description': 'IO contract (or {}).'},
-        },
-        'additionalProperties': True,
-        'description': (
-            'Descriptor (optional id/kind/summary/tags/metadata). '
-            'Full schema: tool_search schema_request pointer /properties/descriptor.'
-        ),
-    }
-
-
-def build_scripts_presentation_schema(canonical_schema: Mapping[str, Any] | None = None) -> dict[str, Any]:
-    """构造 scripts 的稳定紧凑展示 Schema，保留根契约并将 descriptor 详情延迟到 schema_request。"""
-    source = canonical_schema if canonical_schema is not None else ScriptsTool.model_spec.input_schema
-    schema = clone_json_value(dict(source))
-    schema.pop('$defs', None)
-    props = schema.get('properties')
-    if isinstance(props, dict):
-        schema['properties'] = _slim_property_map(
-            props,
-            _SCRIPTS_COMPACT_DESCRIPTIONS,
-            overrides={'descriptor': _compact_scripts_descriptor_skeleton()},
-        )
-    return schema
-
-
 # LLM: Store与runner均绑定同一个可信Owner；纯schema/descriptor沿共享构造器，execute不接收执行身份或任意命令。
 # 类用途: 为Agent提供脚本目录、管理、源评估和受控运行工具。
 class ScriptsTool(BaseTool):
@@ -859,24 +503,7 @@ class ScriptsTool(BaseTool):
             'credential_ref': {'type': 'string', 'pattern': '^cred_[0-9a-f]{32}$',
                 'description': '仅 action="run" 可选传入宿主凭据引用（同步脚本从 MY_AGENT_CREDENTIAL_FILE 单次打开只读读入内存，因 /dev/fd 描述符共享偏移量勿重复打开；其它动作不接受且不解密）。'}})
     model_spec = _typed_descriptor_spec(model_spec)
-    model_spec = _attach_presentation_schema(model_spec, build_scripts_presentation_schema(model_spec.input_schema))
     runtime_policy = _policy('scripts', ('list', 'get', 'check_sources', 'versions', 'diff'), ('run', 'delete'))
-
-    def schema_detail_source(
-        self,
-        *,
-        action: str | None = None,
-        model_spec: ToolModelSpec | None = None,
-    ) -> Any:
-        """返回与当前规范快照和动作绑定的完整只读 Schema 详情源，不访问 Store 或网络。"""
-        spec = model_spec if model_spec is not None else self.model_spec
-        constraints = asset_action_conditional_constraints(spec, action=action)
-        return _build_canonical_detail_source(
-            spec,
-            action=action,
-            conditional_constraints=constraints,
-            guidance={'detail_pointers': {'descriptor': '/properties/descriptor'}},
-        )
 
     # LLM: Store/runner和项目范围只由宿主注入；动态provider每次读取，模型参数不授予路径权限。
     # 函数用途: 固定Owner并保存显式领域依赖。

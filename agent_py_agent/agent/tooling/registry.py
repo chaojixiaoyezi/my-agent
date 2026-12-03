@@ -373,34 +373,6 @@ class ToolSearchTool(BaseTool):
                     "maximum": 20,
                     "description": "可选。query 搜索时最多返回多少个精简候选，默认 3。",
                 },
-                "schema_request": {
-                    "type": "object",
-                    "nullable": True,
-                    "description": "可选。只读查询已授权工具或具体动作/JSON Pointer 的完整规范与分页详情；与 query/names 互斥，不加载或置顶工具。",
-                    "required": ["tool_name"],
-                    "additionalProperties": False,
-                    "properties": {
-                        "tool_name": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "当前已授权快照内可见的工具精确名称。",
-                        },
-                        "action": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "可选，目标工具的精确动作名称。",
-                        },
-                        "pointer": {
-                            "type": "string",
-                            "description": "可选，RFC 6901 JSON Pointer（如 /properties/definition），默认空字符串表示根层。",
-                        },
-                        "cursor": {
-                            "type": "string",
-                            "minLength": 1,
-                            "description": "可选，上一页返回的版本绑定分页游标。",
-                        },
-                    },
-                },
             },
             "additionalProperties": False,
         },
@@ -467,53 +439,8 @@ class ToolSearchTool(BaseTool):
             if set(params) != {"action"}:
                 return _tool_search_invalid_arguments("catalog只接受action，不接受搜索参数")
             return tool_catalog_result(self.registry, snapshot, context)
-        if action != "search" or set(params) - {"action", "query", "names", "category", "limit", "schema_request"}:
+        if action != "search" or set(params) - {"action", "query", "names", "category", "limit"}:
             return _tool_search_invalid_arguments("未知动作或字段")
-        raw_schema_request = params.get("schema_request")
-        if "schema_request" in params and raw_schema_request is not None:
-            raw_query = params.get("query")
-            raw_names = params.get("names")
-            raw_category = params.get("category")
-            has_mixed_legacy = (
-                ("query" in params and raw_query is not None)
-                or ("names" in params and raw_names is not None)
-                or (isinstance(raw_category, str) and bool(raw_category.strip()))
-                or ("category" in params and raw_category is not None and not isinstance(raw_category, str))
-                or ("limit" in params and params.get("limit") is not None)
-            )
-            if has_mixed_legacy:
-                return _tool_search_invalid_arguments(
-                    "schema_request 不能与 query、names、category 或 limit 混用；请单独查询详情"
-                )
-            if not isinstance(raw_schema_request, dict):
-                return _tool_search_invalid_arguments("schema_request 必须是对象")
-            unknown_req = set(raw_schema_request) - {"tool_name", "action", "pointer", "cursor"}
-            if unknown_req:
-                return _tool_search_invalid_arguments(
-                    f"schema_request 包含未知字段: {', '.join(sorted(unknown_req))}"
-                )
-            tool_name = raw_schema_request.get("tool_name")
-            if not isinstance(tool_name, str) or not tool_name.strip():
-                return _tool_search_invalid_arguments("schema_request.tool_name 必须是非空字符串")
-            req_action = raw_schema_request.get("action")
-            if req_action is not None and (not isinstance(req_action, str) or not req_action.strip()):
-                return _tool_search_invalid_arguments("schema_request.action 若提供必须是非空字符串")
-            req_pointer = raw_schema_request.get("pointer", "")
-            if req_pointer is None:
-                req_pointer = ""
-            if not isinstance(req_pointer, str):
-                return _tool_search_invalid_arguments("schema_request.pointer 必须是字符串")
-            req_cursor = raw_schema_request.get("cursor")
-            if req_cursor is not None and (not isinstance(req_cursor, str) or not req_cursor.strip()):
-                return _tool_search_invalid_arguments("schema_request.cursor 若提供必须是非空字符串")
-            return _schema_detail_tool_result(
-                self.registry,
-                snapshot,
-                tool_name=tool_name.strip(),
-                action=req_action.strip() if isinstance(req_action, str) else None,
-                pointer=req_pointer,
-                cursor=req_cursor.strip() if isinstance(req_cursor, str) else None,
-            )
         query = params.get("query", "")
         if not isinstance(query, str) or ("query" in params and not query.strip()):
             return _tool_search_invalid_arguments("query 必须是非空字符串")
@@ -537,92 +464,6 @@ class ToolSearchTool(BaseTool):
             names=[name.strip() for name in names],
             category=category.strip(),
         )
-
-
-def _schema_detail_inline_budget(registry: Any) -> int:
-    """Derive inline schema detail token ceiling from caller's existing output budget."""
-    from ..memory_archive.tokens import estimate_tokens
-
-    live_config = getattr(getattr(registry, "_construction_params", None), "live_config", None)
-    preview_raw = getattr(live_config, "tool_output_preview_chars", None)
-    ext_min_raw = getattr(live_config, "tool_output_externalize_min_chars", None)
-    preview_chars = (
-        default_config_int("tool_output_preview_chars")
-        if preview_raw is None
-        else int(preview_raw)
-    )
-    ext_min_chars = (
-        default_config_int("tool_output_externalize_min_chars")
-        if ext_min_raw is None
-        else int(ext_min_raw)
-    )
-    if ext_min_chars == 0:
-        # 外部化阈值为 0 时由宿主结果归档通道整体外置；单条完整节点不切片直接返回。
-        return 1
-    if preview_chars <= 0:
-        return 0
-    chars_budget = preview_chars
-    if ext_min_chars > 0:
-        chars_budget = min(chars_budget, ext_min_chars - 1)
-    return max(1, int(estimate_tokens("x" * max(1, chars_budget))))
-
-
-# LLM: 仅输出专用 tool_schema_detail(inline_only=True) 信封，严禁复用 schema_reload/tool_search 加载载体，
-#   且不设 preserve_prompt_output=True，确保超限完整节点沿现有归档外置通道（read_artifact）交付。
-# 函数用途: 按当前授权快照与调用方预算只读返回规范参数详情页或结构化游标错误。
-def _schema_detail_tool_result(
-    registry: Any,
-    snapshot: ToolRuntimeSnapshot,
-    *,
-    tool_name: str,
-    action: str | None = None,
-    pointer: str = "",
-    cursor: str | None = None,
-) -> ToolHandlerOutcome:
-    from ..memory_archive.tokens import estimate_tokens
-    from .schema_details import SchemaDetailError, schema_detail
-
-    max_tokens = _schema_detail_inline_budget(registry)
-    try:
-        page = schema_detail(
-            snapshot,
-            tool_name=tool_name,
-            action=action,
-            pointer=pointer,
-            cursor=cursor,
-            max_tokens=max_tokens,
-            estimate_tokens=estimate_tokens,
-        )
-    except SchemaDetailError as exc:
-        return ToolHandlerOutcome(
-            "tool_search",
-            False,
-            hot_json.dumps(exc.to_dict(), ensure_ascii=False),
-            error_code=exc.error_code,
-        )
-    page_dict = page.to_dict()
-    envelope = {
-        "tool_schema_detail": {
-            "schema_name": "tool_schema_detail",
-            "schema_version": 1,
-            "inline_only": True,
-            "tool_name": page.tool_name,
-            "action": page.action,
-            "canonical_schema_hash": page.canonical_schema_hash,
-            "detail_source_hash": page.detail_source_hash,
-            "pointer": page.pointer,
-            "complete": page.complete,
-            "next_cursor": page.next_cursor,
-            "oversized": page.oversized,
-            "budget_exhausted": page.budget_exhausted,
-        }
-    }
-    return ToolHandlerOutcome(
-        "tool_search",
-        True,
-        hot_json.dumps(page_dict, ensure_ascii=False),
-        result_envelope=envelope,
-    )
 
 
 # LLM: 参数错误不产生加载信封或触发检索；所有调用入口共用此失败分类。
@@ -1762,32 +1603,19 @@ def _example_matches_actions(example: str, allowed_actions: frozenset[str]) -> b
 def _narrow_model_spec_for_actions(spec: ToolModelSpec, allowed_actions: frozenset[str]) -> ToolModelSpec:
     if spec.name == "tool_search" and allowed_actions == frozenset({"catalog"}):
         return _catalog_only_model_spec(spec)
-    from .schema_presentation import presentation_schema_hash
-
     action_tuple = tuple(sorted(allowed_actions))
-    rev_key = (
-        f"{spec.schema_hash}|{presentation_schema_hash(spec.presentation_input_schema)}"
-        if spec.presentation_input_schema is not None
-        else spec.schema_hash
-    )
-    cache_key = (spec.name, rev_key, action_tuple)
+    cache_key = (spec.name, spec.schema_hash, action_tuple)
     with _NARROWED_MODEL_SPEC_LOCK:
         cached = _NARROWED_MODEL_SPEC_CACHE.get(cache_key)
         if cached is not None and cached.description == spec.description:
             _NARROWED_MODEL_SPEC_CACHE.move_to_end(cache_key)
             return cached
     pruned_schema = _prune_schema_for_actions(spec.input_schema, allowed_actions)
-    pruned_presentation = (
-        _prune_schema_for_actions(spec.presentation_input_schema, allowed_actions)
-        if spec.presentation_input_schema is not None
-        else None
-    )
     kept_examples = tuple(ex for ex in spec.hints.examples if _example_matches_actions(ex, allowed_actions))
     narrowed = fast_replace(
         spec,
         schema_hash="",
         input_schema=pruned_schema,
-        presentation_input_schema=pruned_presentation,
         hints=fast_replace(spec.hints, examples=kept_examples),
     )
     with _NARROWED_MODEL_SPEC_LOCK:

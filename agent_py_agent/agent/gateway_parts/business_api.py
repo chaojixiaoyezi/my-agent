@@ -4,13 +4,11 @@ from __future__ import annotations
 import base64
 import hashlib
 import hmac
-import inspect
 import json
 import os
 import re
 import secrets
 import sqlite3
-from collections.abc import Mapping
 from contextlib import ExitStack, nullcontext
 from dataclasses import dataclass, field, replace
 from functools import lru_cache
@@ -2657,26 +2655,6 @@ def _annotate_business_schema(node, *, action_name: str | None = None):
     return updated
 
 
-_BUSINESS_DETAIL_DOC_POLICY_VERSION = 'business-detail-v1'
-
-
-@dataclass(frozen=True, slots=True)
-class _FallbackCanonicalSchemaDetailSource:
-    schema: dict[str, object]
-    conditional_constraints: dict[str, object]
-    canonical_schema_hash: str
-    detail_source_hash: str
-    tool_name: str = ''
-    action: str | None = None
-    ready_actions: tuple[str, ...] = ()
-    doc_policy_version: str = _BUSINESS_DETAIL_DOC_POLICY_VERSION
-
-
-@lru_cache(maxsize=8)
-def _detail_source_accepted_params(cls: type) -> frozenset[str]:
-    return frozenset(inspect.signature(cls).parameters)
-
-
 def _collect_local_def_refs(node, out: set[str]) -> None:
     if isinstance(node, dict):
         ref = node.get('$ref')
@@ -2691,23 +2669,6 @@ def _collect_local_def_refs(node, out: set[str]) -> None:
     elif isinstance(node, list):
         for item in node:
             _collect_local_def_refs(item, out)
-
-
-def _collect_reachable_local_defs(roots: list[object], raw_defs: Mapping[str, dict]) -> set[str]:
-    initial_refs: set[str] = set()
-    for node in roots:
-        _collect_local_def_refs(node, initial_refs)
-    reachable_defs: set[str] = set()
-    pending = list(initial_refs)
-    while pending:
-        def_name = pending.pop()
-        if def_name in reachable_defs or def_name not in raw_defs:
-            continue
-        reachable_defs.add(def_name)
-        nested: set[str] = set()
-        _collect_local_def_refs(raw_defs[def_name], nested)
-        pending.extend(name for name in nested if name not in reachable_defs)
-    return reachable_defs
 
 
 def _merge_common_field_shapes(shapes: list[dict], description: str) -> dict:
@@ -2726,75 +2687,14 @@ def _merge_common_field_shapes(shapes: list[dict], description: str) -> dict:
     return {'anyOf': distinct, 'description': description}
 
 
-def _adapt_business_action_schema(spec, *, raw_defs: dict[str, dict] | None = None, tool_name: str = ''):
+def _build_business_domain_model_spec(tool_name: str, specs: tuple):
     from copy import deepcopy
 
-    projected = _model_business_schema(spec.native_request_schema)
-    branch_defs = projected.pop('$defs', {})
-    if raw_defs is not None:
-        for def_name, def_val in branch_defs.items():
-            if def_name in raw_defs and raw_defs[def_name] != def_val:
-                raise ValueError(f'{tool_name} 共享定义冲突: {def_name}')
-            raw_defs[def_name] = def_val
-    branch = deepcopy(projected)
-    if spec.action == 'tasks.assign':
-        params_schema = branch['properties']['params']
-        params_schema['required'] = [key for key in params_schema['required'] if key != 'space_id']
-    annotated = _annotate_business_schema(branch, action_name=spec.action)
-    annotated['properties']['action'] = {
-        **annotated['properties']['action'],
-        'description': f'固定选择业务动作 {spec.action}。',
-    }
-    annotated['properties']['params'] = {
-        **annotated['properties']['params'],
-        'description': f'动作 {spec.action} 的闭合业务参数对象。',
-    }
-    return annotated, branch_defs
+    from ..tooling.models import ToolModelHints, ToolModelSpec
 
-
-def _build_business_domain_presentation_schema(
-    tool_name: str,
-    root_props: Mapping[str, dict],
-    root_required: list[str] | tuple[str, ...],
-    raw_defs: Mapping[str, dict],
-) -> dict[str, object]:
-    from copy import deepcopy
-
-    pres_props = deepcopy(dict(root_props))
-    pres_props['params'] = {
-        'type': 'object',
-        'additionalProperties': True,
-        'description': (
-            f'动作专属闭合参数对象（不可臆测为空对象）；具体必填字段、嵌套结构与约束须先通过 '
-            f'tool_search(schema_request={{"tool_name":"{tool_name}","action":"<action>"}}) 获取完整详情。'
-        ),
-    }
-    reachable_defs = _collect_reachable_local_defs([pres_props], raw_defs)
-    presentation: dict[str, object] = {
-        'type': 'object',
-        'properties': pres_props,
-        'required': list(root_required),
-        'additionalProperties': False,
-    }
-    if reachable_defs:
-        presentation['$defs'] = {
-            name: _annotate_business_schema(deepcopy(raw_defs[name]), action_name=None)
-            for name in sorted(reachable_defs)
-        }
-    return presentation
-
-
-def _attach_business_presentation_schema(spec, presentation_schema: Mapping[str, object]):
-    try:
-        from ..tooling.schema_presentation import attach_schema_presentation
-    except ImportError:
-        return spec
-    return attach_schema_presentation(spec, presentation_schema=presentation_schema)
-
-
-def _assemble_business_domain_schemas(tool_name: str, specs: tuple):
     if not specs:
         raise ValueError(f'{tool_name} 至少需要一个已就绪业务动作')
+    meta = _BUSINESS_DOMAIN_METADATA[tool_name]
     raw_defs: dict[str, dict] = {}
     branches: list[dict] = []
     req_id_shapes: list[dict] = []
@@ -2802,14 +2702,32 @@ def _assemble_business_domain_schemas(tool_name: str, specs: tuple):
     rev_shapes: list[dict] = []
 
     for spec in specs:
-        annotated, _ = _adapt_business_action_schema(spec, raw_defs=raw_defs, tool_name=tool_name)
-        props = annotated.get('properties', {})
+        projected = _model_business_schema(spec.native_request_schema)
+        branch_defs = projected.pop('$defs', {})
+        for def_name, def_val in branch_defs.items():
+            if def_name in raw_defs and raw_defs[def_name] != def_val:
+                raise ValueError(f'{tool_name} 共享定义冲突: {def_name}')
+            raw_defs[def_name] = def_val
+        branch = deepcopy(projected)
+        if spec.action == 'tasks.assign':
+            params_schema = branch['properties']['params']
+            params_schema['required'] = [key for key in params_schema['required'] if key != 'space_id']
+        props = branch.get('properties', {})
         if isinstance(props.get('request_id'), dict):
             req_id_shapes.append(props['request_id'])
         if isinstance(props.get('idempotency_key'), dict):
             idem_shapes.append(props['idempotency_key'])
         if isinstance(props.get('expected_revision'), dict):
             rev_shapes.append(props['expected_revision'])
+        annotated = _annotate_business_schema(branch, action_name=spec.action)
+        annotated['properties']['action'] = {
+            **annotated['properties']['action'],
+            'description': f'固定选择业务动作 {spec.action}。',
+        }
+        annotated['properties']['params'] = {
+            **annotated['properties']['params'],
+            'description': f'动作 {spec.action} 的闭合业务参数对象。',
+        }
         branches.append(annotated)
 
     action_names = [spec.action for spec in specs]
@@ -2844,10 +2762,21 @@ def _assemble_business_domain_schemas(tool_name: str, specs: tuple):
         if opt_field in root_props and all(opt_field in b.get('required', ()) for b in branches):
             root_required.append(opt_field)
 
-    from copy import deepcopy
+    initial_refs: set[str] = set()
+    _collect_local_def_refs(root_props, initial_refs)
+    _collect_local_def_refs(branches, initial_refs)
+    reachable_defs: set[str] = set()
+    pending = list(initial_refs)
+    while pending:
+        def_name = pending.pop()
+        if def_name in reachable_defs or def_name not in raw_defs:
+            continue
+        reachable_defs.add(def_name)
+        nested: set[str] = set()
+        _collect_local_def_refs(raw_defs[def_name], nested)
+        pending.extend(name for name in nested if name not in reachable_defs)
 
-    reachable_defs = _collect_reachable_local_defs([root_props, branches], raw_defs)
-    canonical_schema: dict[str, object] = {
+    schema: dict[str, object] = {
         'type': 'object',
         'properties': root_props,
         'required': root_required,
@@ -2855,193 +2784,11 @@ def _assemble_business_domain_schemas(tool_name: str, specs: tuple):
         'oneOf': branches,
     }
     if reachable_defs:
-        canonical_schema['$defs'] = {
+        schema['$defs'] = {
             name: _annotate_business_schema(deepcopy(raw_defs[name]), action_name=None)
             for name in sorted(reachable_defs)
         }
-    presentation_schema = _build_business_domain_presentation_schema(
-        tool_name,
-        root_props,
-        root_required,
-        raw_defs,
-    )
-    return action_names, canonical_schema, presentation_schema
 
-
-def _business_domain_presentation_schema(tool_name: str, specs: tuple) -> dict[str, object]:
-    _, _, presentation_schema = _assemble_business_domain_schemas(tool_name, specs)
-    return presentation_schema
-
-
-def _business_action_detail_schema(spec) -> dict[str, object]:
-    from copy import deepcopy
-
-    annotated, branch_defs = _adapt_business_action_schema(spec)
-    reachable_defs = _collect_reachable_local_defs([annotated], branch_defs)
-    if reachable_defs:
-        annotated['$defs'] = {
-            name: _annotate_business_schema(deepcopy(branch_defs[name]), action_name=None)
-            for name in sorted(reachable_defs)
-        }
-    return annotated
-
-
-def _business_action_conditional_constraints(spec) -> dict[str, object]:
-    rules: list[dict[str, object]] = [
-        {
-            'kind': 'envelope_requirements',
-            'action': spec.action,
-            'requires_idempotency': bool(spec.requires_idempotency),
-            'expected_revision_required': bool(spec.expected_revision_required),
-            'human_authorization_required': bool(getattr(spec, 'human_authorization_required', False)),
-            'effect': _business_action_effect(spec),
-        },
-        {
-            'kind': 'tree_limits',
-            'max_depth': 12,
-            'encoding': 'utf-8',
-        },
-        {
-            'kind': 'reject_identity_injection',
-            'target': 'params',
-            'allow_user_fields': bool(spec.action.startswith('users.')),
-            'workflow_definition': bool(spec.action in {'workflows.create', 'workflows.update'}),
-        },
-    ]
-    if spec.action == 'tasks.assign':
-        rules.append(
-            {
-                'kind': 'conditional_required_override',
-                'field_path': '/properties/params/properties/space_id',
-                'when': {'action': 'tasks.assign'},
-                'optional_in_request': True,
-                'omitted_default': 'selected_space_id',
-                'explicit_null': 'owner_unscoped',
-                'description': _BUSINESS_ACTION_FIELD_OVERRIDES[('tasks.assign', 'space_id')],
-            }
-        )
-    conditional_caps = getattr(spec, 'conditional_capabilities', None)
-    if isinstance(conditional_caps, Mapping) and conditional_caps:
-        rules.append(
-            {
-                'kind': 'conditional_capabilities',
-                'rules': {str(k): list(v) for k, v in sorted(conditional_caps.items())},
-            }
-        )
-    return {
-        'scope': 'action',
-        'action': spec.action,
-        'rules': rules,
-    }
-
-
-def _business_domain_conditional_constraints(tool_name: str, ready_specs: tuple) -> dict[str, object]:
-    rules: list[dict[str, object]] = [
-        {
-            'kind': 'domain_envelope',
-            'tool_name': tool_name,
-            'ready_actions': [spec.action for spec in ready_specs],
-        },
-        {
-            'kind': 'tree_limits',
-            'max_depth': 12,
-            'encoding': 'utf-8',
-        },
-        {
-            'kind': 'reject_identity_injection',
-            'target': 'params',
-            'note': 'forbidden host identity or raw credential keys in params',
-        },
-    ]
-    if any(spec.action == 'tasks.assign' for spec in ready_specs):
-        rules.append(
-            {
-                'kind': 'conditional_required_override',
-                'field_path': '/properties/params/properties/space_id',
-                'when': {'action': 'tasks.assign'},
-                'optional_in_request': True,
-                'omitted_default': 'selected_space_id',
-                'explicit_null': 'owner_unscoped',
-                'description': _BUSINESS_ACTION_FIELD_OVERRIDES[('tasks.assign', 'space_id')],
-            }
-        )
-    return {
-        'scope': 'domain',
-        'tool_name': tool_name,
-        'rules': rules,
-    }
-
-
-def _business_detail_source_hash(
-    *,
-    tool_name: str,
-    action: str | None,
-    schema: Mapping[str, object],
-    conditional_constraints: Mapping[str, object],
-    canonical_schema_hash: str,
-    ready_actions: tuple[str, ...],
-    doc_policy_version: str = _BUSINESS_DETAIL_DOC_POLICY_VERSION,
-) -> str:
-    from ..common import hot_json
-
-    payload = {
-        'tool_name': tool_name,
-        'action': action,
-        'canonical_schema_hash': canonical_schema_hash,
-        'ready_actions': list(ready_actions),
-        'doc_policy_version': doc_policy_version,
-        'conditional_constraints': dict(conditional_constraints),
-        'schema': schema,
-    }
-    digest = hashlib.sha256(
-        hot_json.dumps(payload, ensure_ascii=False, sort_keys=True, compact=True).encode('utf-8')
-    ).hexdigest()
-    return f'sha256:{digest}'
-
-
-def _build_canonical_detail_source(
-    *,
-    tool_name: str,
-    action: str | None,
-    schema: dict[str, object],
-    conditional_constraints: Mapping[str, object],
-    canonical_schema_hash: str,
-    ready_actions: tuple[str, ...],
-):
-    constraints_dict = dict(conditional_constraints)
-    detail_hash = _business_detail_source_hash(
-        tool_name=tool_name,
-        action=action,
-        schema=schema,
-        conditional_constraints=constraints_dict,
-        canonical_schema_hash=canonical_schema_hash,
-        ready_actions=ready_actions,
-        doc_policy_version=_BUSINESS_DETAIL_DOC_POLICY_VERSION,
-    )
-    try:
-        from ..tooling.schema_details import CanonicalSchemaDetailSource
-    except ImportError:
-        CanonicalSchemaDetailSource = _FallbackCanonicalSchemaDetailSource
-    all_kwargs = {
-        'schema': schema,
-        'conditional_constraints': constraints_dict,
-        'canonical_schema_hash': canonical_schema_hash,
-        'detail_source_hash': detail_hash,
-        'tool_name': tool_name,
-        'action': action,
-        'ready_actions': ready_actions,
-        'doc_policy_version': _BUSINESS_DETAIL_DOC_POLICY_VERSION,
-    }
-    accepted = _detail_source_accepted_params(CanonicalSchemaDetailSource)
-    filtered = {k: v for k, v in all_kwargs.items() if k in accepted}
-    return CanonicalSchemaDetailSource(**filtered)
-
-
-def _build_business_domain_model_spec(tool_name: str, specs: tuple):
-    from ..tooling.models import ToolModelHints, ToolModelSpec
-
-    action_names, schema, presentation_schema = _assemble_business_domain_schemas(tool_name, specs)
-    meta = _BUSINESS_DOMAIN_METADATA[tool_name]
     ready_set = set(action_names)
     examples = tuple(
         json.dumps(sample_req, ensure_ascii=False)
@@ -3051,7 +2798,7 @@ def _build_business_domain_model_spec(tool_name: str, specs: tuple):
     if not examples:
         examples = (json.dumps(_sample_business_request(specs[0]), ensure_ascii=False),)
 
-    spec = ToolModelSpec(
+    return ToolModelSpec(
         name=tool_name,
         description=str(meta['description']),
         input_schema=schema,
@@ -3065,7 +2812,6 @@ def _build_business_domain_model_spec(tool_name: str, specs: tuple):
             deferred_summary=str(meta['deferred_summary']),
         ),
     )
-    return _attach_business_presentation_schema(spec, presentation_schema)
 
 
 @lru_cache(maxsize=128)
@@ -3498,37 +3244,6 @@ class _RegisterBusinessToolsBusinessDomainTool(BaseTool):
         if not selected:
             return self.model_spec
         return _business_domain_model_spec(self._domain_name, selected)
-
-    def schema_detail_source(self, *, action: str | None = None):
-        from ..tooling.input_schema import clone_json_value
-
-        canonical_hash = self.model_spec.schema_hash
-        if action is None:
-            schema = clone_json_value(self.model_spec.input_schema)
-            constraints = _business_domain_conditional_constraints(self._domain_name, self._ready_specs)
-            return _build_canonical_detail_source(
-                tool_name=self._domain_name,
-                action=None,
-                schema=schema,
-                conditional_constraints=constraints,
-                canonical_schema_hash=canonical_hash,
-                ready_actions=self._ready_action_names,
-            )
-        if type(action) is not str or action not in self._specs_by_action:
-            raise ValueError(
-                f'动作 {action!r} 不在 {self._domain_name} 当前已就绪动作集合中'
-            )
-        spec = self._specs_by_action[action]
-        schema = _business_action_detail_schema(spec)
-        constraints = _business_action_conditional_constraints(spec)
-        return _build_canonical_detail_source(
-            tool_name=self._domain_name,
-            action=action,
-            schema=schema,
-            conditional_constraints=constraints,
-            canonical_schema_hash=canonical_hash,
-            ready_actions=self._ready_action_names,
-        )
 
     def validate_invocation(self, params, context):
         return _validate_business_invocation_request(
