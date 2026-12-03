@@ -114,7 +114,8 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
                 refused = control._restart_handoff_approved or control.stopping or item.draining or item.finished
             else:
                 phase = restart_phase()["phase"]
-                refused = (control.stopping or control.restart_paused or phase in {"tool_drain", "exiting"}
+                refused = (control.stopping or control.restart_paused or control._restart_handoff_approved
+                           or phase in {"tool_drain", "exiting"}
                            or (item is not None and (item.draining or item.finished))
                            or (phase == "turn_wait" and item is None and not _CURATOR_SLICE.get()))
             if refused:
@@ -267,6 +268,7 @@ class BackgroundSlice:
                 blockers.append(_unverified_wake({**identity, "pending_wake": readers[0][0]}, exc))
                 return []
 
+            scheduler_claim = scheduler_claims.get(claim.claim_id)
             for wake_id, reader in readers:
                 ref = {**identity, "pending_wake": wake_id, "scheduler_claim": None}
                 try:
@@ -278,7 +280,7 @@ class BackgroundSlice:
                     ref["reason"] = wake.reason
                     if wake.reason == "scheduled_job_due":
                         scheduler_proof = _restart_scheduler_proof(
-                            scheduler_claims.get(claim.claim_id), wake, runner_start, binding, deadline,
+                            scheduler_claim, wake, runner_start, binding, deadline,
                         )
                         if scheduler_proof is None:
                             blockers.append(_unverified_wake(ref, reason="background_restart_scheduler_unverified"))
@@ -287,7 +289,7 @@ class BackgroundSlice:
                 except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
                     blockers.append(_unverified_wake(ref, exc))
                     return []
-                refs.append(_RestartWakeProof(ref, reader, claim, self))
+                refs.append(_RestartWakeProof(ref, reader, claim, self, scheduler_claim))
         return refs
 
     def _restart_attempt_generation(self, claim, binding, task_id, runner_start):
@@ -366,6 +368,7 @@ class _RestartWakeProof:
     reader: Callable
     claim: object
     item: BackgroundSlice
+    scheduler_claim: tuple[object, Callable] | None
 
 
 def _restart_pending_wake(ref, reader, deadline):
@@ -630,7 +633,8 @@ class BackgroundShutdown:
 
     def _verify_restart_wake(self, proof, deadline, blockers):
         ref = proof.ref
-        if _restart_pending_wake(ref, proof.reader, deadline) is None:
+        wake = _restart_pending_wake(ref, proof.reader, deadline)
+        if wake is None:
             blockers.append(_unverified_wake(ref))
             return
         scope = nullcontext() if deadline is None else gateway_terminal_cleanup_scope(deadline=deadline)
@@ -645,6 +649,11 @@ class BackgroundShutdown:
                     proof.claim, binding, ref["task_id"], ref["runner_start_time"],
                 ) != ref["attempt_generation"])):
             blockers.append(_unverified_wake(ref, reason="background_restart_claim_unverified"))
+            return
+        if ref["scheduler_claim"] is not None and _restart_scheduler_proof(
+            proof.scheduler_claim, wake, ref["runner_start_time"], binding, deadline,
+        ) != ref["scheduler_claim"]:
+            blockers.append(_unverified_wake(ref, reason="background_restart_scheduler_unverified"))
 
     def resume_after_restart_cancel(self):
         """复原新片准入，保留原业务执行和持久来源。"""

@@ -36,17 +36,28 @@ def with_scheduled_work(dependencies, agent, service, claim, signal, *, now: flo
     # LLM: 原wake义务优先，只有新工作写started；通知的原TaskLink保持active到确认或明确结束，不另建任务。
     # 函数用途: 分离一次实际工作与其失败通知，重启后不重新执行失败业务。
     def run_work(kwargs):
+        from ..concurrency.interrupt import is_interrupted
+        from ..conversation.background_shutdown import (
+            check_background_admission,
+            commit_transition_gate,
+        )
         from ..conversation.required_user_action import required_notice
         from ..conversation.runtime import _run_request
         from .precheck import admit_prechecked_work
 
-        if required_notice(agent, _run_request(kwargs)) is not None:
+        request = _run_request(kwargs)
+        if required_notice(agent, request) is not None:
             return dependencies.run_once(kwargs)
+        check_background_admission()
+        mark_running = partial(service.repository.mark_run_running, claim.run_id, claim.claim_id, now=now)
         if claim.run.get("postcheck") and not claim.run.get("started_at") and "execution_root_ref" not in claim.run:
-            ref = _capture_execution_root(agent, service, claim.run, _run_request(kwargs))
-            service.repository.mark_run_running(claim.run_id, claim.claim_id, now=now, execution_root_ref=ref)
-        else:
-            service.repository.mark_run_running(claim.run_id, claim.claim_id, now=now)
+            ref = _capture_execution_root(agent, service, claim.run, request)
+            mark_running = partial(mark_running, execution_root_ref=ref)
+        # 开始记录与交接批准共用提交门，业务执行不持有该提交责任。
+        commit_transition_gate(mark_running, owner=request.thread_id, watermark=claim.run_id, settle=False)
+        if is_interrupted():
+            raise InterruptedError("定时任务在进入执行前已被中断")
+        check_background_admission()
         if claim.run.get('execution_target') is not None:
             try:
                 return execute_scheduled_target(agent, service, claim, signal, kwargs, notify=dependencies.run_once)
