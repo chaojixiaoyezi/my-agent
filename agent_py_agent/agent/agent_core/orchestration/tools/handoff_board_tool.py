@@ -43,7 +43,7 @@ from ....tooling.models import (
     ToolRuntimePolicy,
 )
 from ...runtime.owner_roots import runtime_owner_root
-from ..management_continuity import authoritative_self_principal
+from ..management_continuity import authoritative_self_principal, scoped_requester_proven
 
 if TYPE_CHECKING:
     from ....core import SimpleAgent
@@ -151,36 +151,6 @@ def build_manage_handoff_board_model_spec() -> ToolModelSpec:
     )
 
 
-# LLM: 校验 ToolInvocationContext 是否携带权威已证明请求方身份，对齐 031(2)。
-# 函数用途: 判断当前调用请求方是否已通过宿主身份证明。
-def _scoped_requester_proven(agent: object, context: object) -> bool:
-    if not isinstance(context, ToolInvocationContext) or context.runtime_snapshot is None:
-        return False
-    from ....runtime_context import current_subagent_run_id
-
-    try:
-        if current_subagent_run_id(agent):
-            principal, _warning = authoritative_self_principal(agent)
-            return bool(str(principal.run_id or "").strip())
-        run_params = getattr(agent, "_current_run_params", None)
-        if run_params is None:
-            return False
-        has_exec_id = any(
-            isinstance(value, str) and bool(value.strip())
-            for value in (
-                getattr(run_params, "run_id", None),
-                getattr(run_params, "task_id", None),
-                getattr(run_params, "request_id", None),
-            )
-        )
-        if not has_exec_id:
-            return False
-        principal, _warning = authoritative_self_principal(agent)
-        return bool(str(principal.run_id or "").strip())
-    except Exception:  # noqa: BLE001 - 身份证明异常一律失败关闭
-        return False
-
-
 # LLM: 未证明身份在任何交接板读取或写入前同步返回 TOOL_PERMISSION_DENIED + not_started。
 # 函数用途: 生成身份未证明时的标准化失败结果。
 def _unproven_requester_failure() -> ToolHandlerOutcome:
@@ -238,7 +208,7 @@ class ManageHandoffBoardTool(BaseTool):
         params: dict[str, object],
         context: ToolInvocationContext,
     ) -> ToolHandlerOutcome:
-        if not _scoped_requester_proven(self.agent, context):
+        if not scoped_requester_proven(self.agent, context):
             return _unproven_requester_failure()
         action = str(params.get("action") or "").strip().lower()
         principal, _ = authoritative_self_principal(self.agent)

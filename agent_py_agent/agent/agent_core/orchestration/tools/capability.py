@@ -52,9 +52,9 @@ from ....tooling.models import (
 from ....tooling.write_boundary import WRITE_TOOL_ORDER
 from ..management_continuity import (
     ManagedChildDenied,
-    authoritative_self_principal,
     authorize_managed_child,
     management_principals,
+    scoped_requester_proven,
 )
 from ..tool_specs import build_resolve_capability_requests_model_spec
 
@@ -128,7 +128,7 @@ class ResolveCapabilityRequestsTool(BaseTool):
         params: dict[str, object],
         context: ToolInvocationContext,
     ) -> ToolHandlerOutcome:
-        if not _scoped_requester_proven(self.agent, context):
+        if not scoped_requester_proven(self.agent, context):
             return _unproven_requester_capability_failure()
         return self.execute(params)
 
@@ -856,36 +856,6 @@ def _resolution_outcome(payload: dict[str, object]) -> ToolHandlerOutcome:
         error_code=error_code,
         effect_outcome="failed",
     )
-
-
-# LLM: 只信任当前线程的子代理 runner 上下文或带真实执行编号的 _current_run_params，且必须携带有效 ToolInvocationContext 快照；不从模型参数、工作目录或快照编号推断身份。
-# 函数用途: 判断注册表受权调用在进入能力申请裁决前是否具备已证明的请求方身份。
-def _scoped_requester_proven(agent: object, context: object) -> bool:
-    if not isinstance(context, ToolInvocationContext) or context.runtime_snapshot is None:
-        return False
-    from ....runtime_context import current_subagent_run_id
-
-    try:
-        if current_subagent_run_id(agent):
-            principal, _warning = authoritative_self_principal(agent)
-            return bool(str(principal.run_id or "").strip())
-        run_params = getattr(agent, "_current_run_params", None)
-        if run_params is None:
-            return False
-        has_exec_id = any(
-            isinstance(value, str) and bool(value.strip())
-            for value in (
-                getattr(run_params, "run_id", None),
-                getattr(run_params, "task_id", None),
-                getattr(run_params, "request_id", None),
-            )
-        )
-        if not has_exec_id:
-            return False
-        principal, _warning = authoritative_self_principal(agent)
-        return bool(str(principal.run_id or "").strip())
-    except Exception:  # noqa: BLE001 - 身份证明异常一律失败关闭
-        return False
 
 
 # LLM: 未证明身份在任何申请读取、授权落盘或唤醒前同步返回 TOOL_PERMISSION_DENIED + not_started，并保留 REQUESTER_IDENTITY_UNPROVEN 结构化原因。

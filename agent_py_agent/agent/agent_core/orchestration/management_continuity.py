@@ -17,6 +17,7 @@ from ...subagents.authorization_gate import (
     authorize_direct_child_operation,
     authorize_operation,
 )
+from ...tooling.models import ToolInvocationContext
 from .create_policy import current_orchestration_requester_run_id
 
 AUTHORITY_SELF = "self"
@@ -123,6 +124,35 @@ def authoritative_self_principal(agent: object) -> tuple[ManagementPrincipal, st
     except Exception:  # noqa: BLE001 - 读不出执行事实时不能信任提名
         return ManagementPrincipal(run_id=fallback), "SELF_TASK_UNPROVEN"
     return ManagementPrincipal(run_id=nominated), ""
+
+
+def scoped_requester_proven(agent: object, context: object) -> bool:
+    """按当前调用的快照和宿主执行事实证明请求方身份，具体操作仍由各工具授权。"""
+    if not isinstance(context, ToolInvocationContext) or context.runtime_snapshot is None:
+        return False
+    from ...runtime_context import current_subagent_run_id
+
+    try:
+        if current_subagent_run_id(agent):
+            principal, _warning = authoritative_self_principal(agent)
+            return bool(str(principal.run_id or "").strip())
+        run_params = getattr(agent, "_current_run_params", None)
+        if run_params is None:
+            return False
+        has_exec_id = any(
+            isinstance(value, str) and bool(value.strip())
+            for value in (
+                getattr(run_params, "run_id", None),
+                getattr(run_params, "task_id", None),
+                getattr(run_params, "request_id", None),
+            )
+        )
+        if not has_exec_id:
+            return False
+        principal, _warning = authoritative_self_principal(agent)
+        return bool(str(principal.run_id or "").strip())
+    except Exception:  # noqa: BLE001 - 身份证明异常一律失败关闭
+        return False
 
 
 # LLM: 只有自身不是子代理 runner、当前 RunParams 就是这次 scheduler run、后台领取租约仍在跑这次 run、

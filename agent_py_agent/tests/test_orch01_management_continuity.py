@@ -1026,6 +1026,94 @@ def _assert_unproven_requester_denied(result: object) -> None:
         assert envelope_details["error"]["reason"] == "REQUESTER_IDENTITY_UNPROVEN"
 
 
+@pytest.mark.parametrize("missing_proof", ["snapshot", "execution_ids", "unreadable_identity"])
+def test_registered_scoped_requesters_fail_closed_without_host_proof(case, monkeypatch, missing_proof):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.agent_core.orchestration import management_continuity
+    from agent_py_agent.agent.tooling.models import ToolInvocationContext
+    from agent_py_agent.agent.verification.repository import VerificationEvidenceRepository
+    from agent_py_agent.tests._tool_runtime_harness import (
+        _authority_attempt_id,
+        execute_registry_test_call,
+    )
+
+    _open_request(case, "req-proof", directory_only=True)
+    _foreground(case.agent, case.thread, case.parent_task_id)
+    registry = case.agent.tools
+    attempt_id = _authority_attempt_id(case.agent, case.parent_task_id)
+    verification = VerificationEvidenceRepository(case.agent.home_paths.owner_home_dir)
+    owner = case.agent.home_paths.owner_id
+    before_control = _control_plane_fact_bytes(case)
+    before_cases = case.agent.collaboration_store.list_cases()
+    before_requirements = verification.list_requirements(owner)
+
+    if missing_proof == "execution_ids":
+        case.agent._current_run_params = SimpleNamespace(
+            run_id="", task_id="", request_id=" ",
+            task_attributes={"conversation_task_id": case.parent_task_id},
+        )
+    elif missing_proof == "unreadable_identity":
+        def unreadable_requester(_agent):
+            raise OSError("host requester unavailable")
+
+        monkeypatch.setattr(management_continuity, "current_orchestration_requester_run_id", unreadable_requester)
+
+    calls = {
+        "send_guidance": {"target": case.child_id, "message": "缺少执行证明"},
+        "resolve_capability_requests": {"run_id": case.child_id, "request_id": "req-proof", "decision": "deny"},
+        "cancel_subagents": {"run_id": case.child_id},
+        "manage_handoff_board": {"action": "open_case", "title": "缺少执行证明", "actor_id": case.parent_task_id},
+        "manage_requirement_provenance": {
+            "action": "bind_requirement", "requirement_id": "req-proof", "input_version": "v1",
+            "task_id": case.parent_task_id, "author_principal_id": case.parent_task_id,
+        },
+    }
+    for name, params in calls.items():
+        if missing_proof == "snapshot":
+            # 正常执行器总会装配快照，缺快照只能在注册的 handler 边界注入。
+            outcome = registry.tools[name].execute_scoped(params, ToolInvocationContext(runtime_snapshot=None))
+        else:
+            outcome = execute_registry_test_call(
+                registry, name, params, run_id=case.parent_task_id, attempt_id=attempt_id, call_id=f"proof-{name}",
+            )
+            assert outcome.handler_executed is True, outcome.output
+        _assert_unproven_requester_denied(outcome)
+
+    assert _control_plane_fact_bytes(case) == before_control
+    assert case.agent.collaboration_store.list_cases() == before_cases
+    assert verification.list_requirements(owner) == before_requirements
+    assert _request_status(case, "req-proof") == "OPEN"
+    assert case.agent.subagents.load(case.child_id).status != TaskStatus.CANCELLED.value
+
+
+def test_registered_handoff_and_provenance_bind_the_host_requester(case):
+    from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_call
+
+    _foreground(case.agent, case.thread, case.parent_task_id)
+    case.agent._current_run_params.run_id = case.parent_task_id
+    call_context = {"run_id": case.parent_task_id, "register_with": case.agent}
+    board = execute_registry_test_call(
+        case.agent.tools, "manage_handoff_board",
+        {"action": "open_case", "title": "真实协作", "actor_id": "forged-actor"},
+        call_id="host-board", **call_context,
+    )
+    assert board.ok is True, board.output
+    assert json.loads(board.output)["case"]["created_by"] == case.parent_task_id
+
+    provenance = execute_registry_test_call(
+        case.agent.tools, "manage_requirement_provenance",
+        {"action": "bind_requirement", "requirement_id": "req-proof", "input_version": "v1",
+         "task_id": "forged-task", "author_principal_id": "forged-actor"},
+        call_id="host-provenance", **call_context,
+    )
+    assert provenance.ok is True, provenance.output
+    payload = json.loads(provenance.output)
+    assert payload["requirement"]["task_id"] == case.parent_task_id
+    assert payload["requirement"]["author_principal_id"] == case.parent_task_id
+    assert len(payload["scope_warnings"]) == 2
+
+
 # LLM: 为指定子代理打开一条目录或工具能力申请，供父级或协调子代理正向与负向测试复用。
 # 函数用途: 在任意指定子代理 run 上追加一条 OPEN 状态的能力申请。
 def _open_request_for_run(agent: SimpleAgent, run_id: str, request_id: str = "req-1", *, directory_only: bool = True) -> None:

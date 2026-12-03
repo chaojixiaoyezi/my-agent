@@ -41,7 +41,7 @@ from ....verification.requirement_provenance import (
     provenance_closeout_summary,
 )
 from ...runtime.owner_roots import runtime_owner_root
-from ..management_continuity import authoritative_self_principal
+from ..management_continuity import authoritative_self_principal, scoped_requester_proven
 
 if TYPE_CHECKING:
     from ....core import SimpleAgent
@@ -177,35 +177,6 @@ def build_manage_requirement_provenance_model_spec() -> ToolModelSpec:
     )
 
 
-# LLM: 校验调用上下文是否具备可信请求方执行身份（PRO-MSG-031(2)）。
-# 函数用途: 注册表调用边界检查请求方身份证明。
-def _scoped_requester_proven(agent: object, context: object) -> bool:
-    if not isinstance(context, ToolInvocationContext) or context.runtime_snapshot is None:
-        return False
-
-    try:
-        if current_subagent_run_id(agent):
-            principal, _warning = authoritative_self_principal(agent)
-            return bool(str(principal.run_id or "").strip())
-        run_params = getattr(agent, "_current_run_params", None)
-        if run_params is None:
-            return False
-        has_exec_id = any(
-            isinstance(value, str) and bool(value.strip())
-            for value in (
-                getattr(run_params, "run_id", None),
-                getattr(run_params, "task_id", None),
-                getattr(run_params, "request_id", None),
-            )
-        )
-        if not has_exec_id:
-            return False
-        principal, _warning = authoritative_self_principal(agent)
-        return bool(str(principal.run_id or "").strip())
-    except Exception:  # noqa: BLE001 - 身份证明异常一律失败关闭
-        return False
-
-
 # LLM: 未证明请求方身份时的统一拒绝结果（TOOL_PERMISSION_DENIED + not_started + REQUESTER_IDENTITY_UNPROVEN）。
 # 函数用途: 返回身份缺失失败闭合信封。
 def _unproven_requester_provenance_failure() -> ToolHandlerOutcome:
@@ -300,7 +271,7 @@ class RequirementProvenanceTool(BaseTool):
         params: dict[str, object],
         context: ToolInvocationContext,
     ) -> ToolHandlerOutcome:
-        if not _scoped_requester_proven(self.agent, context):
+        if not scoped_requester_proven(self.agent, context):
             return _unproven_requester_provenance_failure()
         principal, warning = authoritative_self_principal(self.agent)
         actor = str(principal.run_id or "").strip()
