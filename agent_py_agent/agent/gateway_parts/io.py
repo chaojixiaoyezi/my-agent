@@ -277,6 +277,8 @@ def read_json_file(path: Path) -> dict:
 # LLM: 热文件缺失时只查询已提交不可变段，不重建热文件；损坏归档不能洗成不存在。
 # 函数用途: 沿同一原JSON读口透明回读封存的请求或答复。
 def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blocking: bool = True, deadline: float | None = None) -> GatewayJsonReadReport:
+    if (cleanup_deadline := gateway_cleanup_deadline()) is not None:
+        deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
     try:
         if not path.exists():
@@ -328,7 +330,9 @@ def _transient_read_failure(exc: BaseException) -> bool:
 #   不回填、不重建。只用于写者一律原子替换的记录（读到旧版或新版，不会半截）；解析失败带 load_error 返回，
 #   由调用方决定是否退回加锁的 read_json_file_report。事务路径（读后改写）必须继续用加锁读。
 # 函数用途: 无副作用地读取一份 Gateway JSON 记录快照。
-def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None) -> GatewayJsonReadReport:
+def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", trusted_root: Path | None = None,
+                       deadline: float | None = None) -> GatewayJsonReadReport:
+    check_io_deadline(deadline)
     path = Path(os.path.abspath(path))
     root = Path(path.anchor) if trusted_root is None else Path(os.path.abspath(trusted_root))
     try:
@@ -345,6 +349,7 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
     except (OSError, ValueError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
                                      transient=_transient_read_failure(exc))
+    check_io_deadline(deadline)
     if raw is None:
         try:
             raw = lookup_gateway_receipt_bytes(path, no_repair=True)
@@ -353,12 +358,14 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
         except (OSError, ValueError, DataCorruptionError) as exc:
             return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
                                          transient=_transient_read_failure(exc))
+        check_io_deadline(deadline)
         if raw is None:
             return GatewayJsonReadReport({})
     try:
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+    check_io_deadline(deadline)
     if isinstance(payload, dict):
         return GatewayJsonReadReport(payload)
     return GatewayJsonReadReport({}, _gateway_json_load_error(
@@ -617,13 +624,14 @@ def _resolve_post_action_commit_seconds(
 
 
 @contextmanager
-def gateway_terminal_cleanup_scope():
+def gateway_terminal_cleanup_scope(*, deadline: float | None = None):
     """原终答落盘后，给写前登记和终态提交同一个独立期限，并在独立的收尾取消域里运行。
 
     S1-3：业务停止不再打断已留存终答的结算；2 s 期限仍是唯一上界，attempt 围栏由调用方原样持有。"""
     from ..concurrency.interrupt import interrupt_shield
 
-    with gateway_request_deadline_scope(2.0, cleanup=True) as record, interrupt_shield():
+    options = {} if deadline is None else {"enqueued_at": deadline}
+    with gateway_request_deadline_scope(2.0 if deadline is None else 0.0, cleanup=True, **options) as record, interrupt_shield():
         yield record
 
 
@@ -1116,7 +1124,7 @@ def gateway_terminal_references_drained(paths: GatewayPaths, request_id: str, ro
     """终态、原输入引用及尚待处理责任分别核证；错误和未知均保留。"""
     if not gateway_lock_writers_drained(paths):
         return False
-    if (row.get("status") not in {"cancelled", "completed", "done", "failed", "interrupted"}
+    if (row.get("status") not in {"cancelled", "completed", "done", "failed", "interrupted", "work_pending"}
             or any(row.get(key) for key in ("execution_unknown", "replay_pending", "outbox_pending",
                                            "delivery_pending", "unconsumed"))
             or any(os.path.lexists(folder / f"{request_id}.json") for folder in (paths.inbox, paths.processing))):

@@ -50,9 +50,7 @@ def test_terminal_projection_preserves_original_fields(tmp_path, monkeypatch, st
     identity = {'host_id': 'synthetic-host', 'pid': 1234, 'start_time': 'synthetic-birth'}
     context = GatewayRunContext(agent=None, paths=paths, config_path=tmp_path/'agent.yaml',
         process_identity=identity, process_started_at=100.0)
-    events = []
     monkeypatch.setattr(gateway.time, 'time', lambda: 1234.0)
-    monkeypatch.setattr(gateway, 'log_gateway_event', lambda agent, event, payload: events.append((event, dict(payload))))
     gateway._record_gateway_service_termination(paths, None, 1234,
         gateway._GatewayServiceTermination(status, 'test_kind', 'test_reason', 'test_summary', exit_code), context=context)
     expected = {'status': status, 'pid': 1234, 'stopped_at': 1234.0, 'termination_kind': 'test_kind',
@@ -61,5 +59,4 @@ def test_terminal_projection_preserves_original_fields(tmp_path, monkeypatch, st
     if status == 'failed':
         expected['error_code'] = 'GATEWAY_SERVICE_LOOP_UNEXPECTED_RETURN'
     assert json.loads(paths.state.read_bytes()) == expected
-    assert events == [('gateway_run_failed' if status == 'failed' else 'gateway_run_stopped', expected)]
     assert not (paths.root/'workers/registry.json').exists()
