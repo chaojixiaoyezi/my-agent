@@ -1,6 +1,6 @@
 # LLM: 能力参数沿真实加载器验证；已删除的授权过期旋钮不得在 schema 或构造入口复活。
 # 模块用途: 验证能力配置默认值、类型、退役字段与模板。
-"""Tests for capability/config.py: capability config loading, defaults, and permission control.
+"""能力参数的加载、默认值和权限回归。
 
 给人看的解释：
 测试能力配置模块：能力配置加载、默认值、权限控制。
@@ -254,3 +254,49 @@ def test_group_shared_credential_flag_does_not_coerce_invalid_values(tmp_path, i
     path.write_text('im_group_shared_credentials_enabled: ' + invalid + '\n')
     with pytest.raises(ValueError):
         load_capability_config(path)
+
+
+def test_legacy_capability_exports_share_canonical_classes_loader_and_cache(tmp_path, monkeypatch):
+    from agent_py_agent.agent import capability
+    from agent_py_agent.agent.capability import config as legacy_config
+    from agent_py_agent.agent.capability import runtime_config_models as legacy_models
+    from agent_py_agent.agent.capability import runtime_config_reload as legacy_reload
+    from agent_py_agent.agent.settings import (
+        capability_config,
+        capability_config_models,
+        capability_config_reload,
+    )
+
+    assert capability.CapabilityConfig is legacy_config.CapabilityConfig is capability_config.CapabilityConfig
+    assert legacy_config.load_capability_config is capability_config.load_capability_config
+    assert legacy_config.load_capability_config_report is capability_config.load_capability_config_report
+    assert legacy_reload.capability_config_for_agent is capability_config_reload.capability_config_for_agent
+    assert legacy_models.CapabilityConfigSnapshot is capability_config_models.CapabilityConfigSnapshot
+    assert legacy_models.CapabilityConfigReloadResult is capability_config_models.CapabilityConfigReloadResult
+    assert legacy_reload.load_capability_config_snapshot is capability_config_reload.load_capability_config_snapshot
+
+    path = tmp_path / "capability.yaml"
+    path.write_text("subagent_run_timeout: 56\n", encoding="utf-8")
+    parses = []
+    parser = capability_config.load_simple_yaml
+
+    def parse_once(config_path, **options):
+        parses.append(config_path)
+        return parser(config_path, **options)
+
+    monkeypatch.setattr(capability_config, "load_simple_yaml", parse_once)
+    parsed = legacy_config.load_capability_config(path)
+    snapshot = capability_config_reload.load_capability_config_snapshot(path)
+    assert type(snapshot) is legacy_models.CapabilityConfigSnapshot
+    assert snapshot.config == parsed and snapshot.config is not parsed
+    assert snapshot.config.subagent_run_timeout == 56
+    assert parses == [path]
+
+
+def test_bundled_capability_config_resolves_to_the_shipped_yaml():
+    from agent_py_agent.agent.capability import runtime_config_reload as legacy
+    from agent_py_agent.agent.settings import capability_config
+
+    shipped = SHIPPED_TEMPLATE.resolve()
+    assert capability_config.bundled_capability_config_path() == legacy.bundled_capability_config_path() == shipped
+    assert capability_config.load_capability_config() == legacy.load_capability_config(shipped)

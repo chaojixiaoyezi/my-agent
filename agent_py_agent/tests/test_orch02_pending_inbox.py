@@ -500,7 +500,7 @@ def test_b1_valid_partial_config_keeps_the_shipped_default(case, text):
 #   缺用户文件是正常情况（正向对照）。只重定向随包路径，解析器、加载器和开关读口都是真实实现。
 # 函数用途: 没有任何成功读取的来源时收件箱关闭。
 def test_b1_r2_no_successfully_read_source_fails_closed(case, monkeypatch, tmp_path):
-    from agent_py_agent.agent.capability import runtime_config_reload
+    from agent_py_agent.agent.settings import capability_config_reload as runtime_config_reload
 
     Path(case.agent.capability_config_path).unlink(missing_ok=True)
     fresh = _agent(case.config, case.workspace)

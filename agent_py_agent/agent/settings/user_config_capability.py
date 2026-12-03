@@ -15,7 +15,7 @@ from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit, urlunsplit
 
-from ..capability.config import CapabilityConfig
+from .capability_config import CapabilityConfig
 from .config import AgentConfig
 from .config_io import load_simple_yaml
 from .netns_egress_config import (
@@ -339,7 +339,7 @@ def read_config_fact(
     spec = parameter_registry().get(name)
     if spec is not None and name in NETNS_DEPLOYMENT_KEYS:
         return _netns_config_fact(spec, config, default_path=default_path)
-    from ..capability.runtime_config_reload import DEPLOYMENT_CAPABILITY_KEYS
+    from .capability_config_reload import DEPLOYMENT_CAPABILITY_KEYS
     if spec is not None and spec.source == "runtime_guard":
         return _guard_config_fact(spec, config)
     if spec is not None and name in DEPLOYMENT_CAPABILITY_KEYS:

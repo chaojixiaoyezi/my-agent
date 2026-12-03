@@ -5,7 +5,13 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any
 
-from .config import CapabilityConfig
+from ..settings.capability_config import CapabilityConfig
+from ..settings.capability_config_models import (
+    CapabilityConfigReloadResult as CapabilityConfigReloadResult,
+)
+from ..settings.capability_config_models import (
+    CapabilityConfigSnapshot as CapabilityConfigSnapshot,
+)
 
 
 @dataclass(frozen=True)
@@ -46,19 +52,3 @@ class CapabilityConfigPatchResult:
         payload = asdict(self)
         payload["config"] = asdict(self.config)
         return payload
-
-
-@dataclass(frozen=True)
-class CapabilityConfigSnapshot:
-    path: Path
-    config: CapabilityConfig
-    version: str
-    mtime_ns: int
-    size: int
-
-
-@dataclass(frozen=True)
-class CapabilityConfigReloadResult:
-    snapshot: CapabilityConfigSnapshot
-    changed: bool
-    message: str = ""

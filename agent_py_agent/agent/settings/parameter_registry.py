@@ -20,14 +20,14 @@ from dataclasses import MISSING, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
-from ..capability.config import CapabilityConfig
-from ..capability.runtime_config_reload import DEPLOYMENT_CAPABILITY_KEYS
 from ..common.capacity_profile import (
     AUTO_CAPACITY_KEYS,
     CAPACITY_AUTO,
     effective_capacity_value,
     is_capacity_auto,
 )
+from .capability_config import CapabilityConfig
+from .capability_config_reload import DEPLOYMENT_CAPABILITY_KEYS
 from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
 from .config_io import yaml_trailing_comment
 from .defaults import config_value_or_default, effective_max_output_tokens
@@ -343,7 +343,7 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
     if spec.source in {SOURCE_AGENT, SOURCE_MODEL_PROFILE}:
         return getattr(config, spec.key, spec.default) if config is not None else spec.default
     if spec.source == SOURCE_CAPABILITY:
-        from ..capability.runtime_config_reload import deployment_capability_config
+        from .capability_config_reload import deployment_capability_config
         if spec.key in DEPLOYMENT_CAPABILITY_KEYS:
             from types import SimpleNamespace
 
@@ -355,8 +355,7 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
                 return getattr(deployment_capability_config(SimpleNamespace(root=Path(root).expanduser())), spec.key)
             except (OSError, AttributeError, TypeError, ValueError):
                 return "unknown"
-        from ..capability.config import load_capability_config
-        from ..capability.runtime_config_reload import resolve_capability_config_path
+        from .capability_config import load_capability_config, resolve_capability_config_path
 
         path = resolve_capability_config_path(capability_path)
         try:

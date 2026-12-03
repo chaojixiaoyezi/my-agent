@@ -191,7 +191,7 @@ def _target(user_path: Path | None) -> Path:
 #   只由宿主 deployment policy 专用入口维护，参数中心不得写 owner 局部覆盖后假报已经生效。
 # 函数用途: 按参数来源给出实际写入目标（主配置=用户配置文件，capability=运行时读取的文件）。
 def _write_target(spec: ParameterSpec, paths: WritePaths) -> Path:
-    from ..capability.runtime_config_reload import DEPLOYMENT_CAPABILITY_KEYS
+    from .capability_config_reload import DEPLOYMENT_CAPABILITY_KEYS
     if spec.key in DEPLOYMENT_CAPABILITY_KEYS:
         raise ParameterChangeError("PARAMETER_SOURCE_READ_ONLY", "宿主部署配置只能由部署者维护，参数中心不写 owner 局部文件。")
     if spec.source == SOURCE_AGENT:
@@ -202,7 +202,7 @@ def _write_target(spec: ParameterSpec, paths: WritePaths) -> Path:
             raise ParameterChangeError("USER_CONFIG_MISSING",
                                        "当前进程没有 capability 配置的运行时路径，不能安全写入。")
         target = Path(path).expanduser()
-        from ..capability.runtime_config_reload import bundled_capability_config_path
+        from .capability_config import bundled_capability_config_path
 
         # 随包默认文件只读、永不被写（P18 验收：开发模式下 root 是仓库目录时旧第一候选就是随包默认）。
         if target.resolve() == bundled_capability_config_path().resolve():
@@ -379,7 +379,7 @@ def _render_number(spec: ParameterSpec, text: str) -> tuple[object, str]:
 def _effective(path: Path, key: str) -> object:
     source = getattr(parameter_registry().get(key), "source", SOURCE_AGENT)
     if source == SOURCE_CAPABILITY:
-        from ..capability.config import load_capability_config
+        from .capability_config import load_capability_config
 
         return getattr(load_capability_config(path), key)
     if source == SOURCE_RUNTIME_GUARD:

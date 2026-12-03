@@ -36,7 +36,7 @@ _FILES = {
                 "live": True, "effect": "immediate", "deployment": True, "cli_deployment_write": True,
             })
     """,
-    "agent_py_agent/agent/capability/config.py": """
+    "agent_py_agent/agent/settings/capability_config.py": """
         from dataclasses import dataclass, field
         @dataclass
         class CapabilityConfig:

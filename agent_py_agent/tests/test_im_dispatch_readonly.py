@@ -11,7 +11,6 @@ from zoneinfo import ZoneInfo
 
 import pytest
 
-from agent_py_agent.agent.capability import runtime_config_reload
 from agent_py_agent.agent.conversation.route_mode import set_route_mode
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import im_dispatch_policy
@@ -20,6 +19,7 @@ from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.scheduler.schedule import _canonical_zone_name
 from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.agent.settings import capability_config_reload as runtime_config_reload
 from agent_py_agent.agent.settings import im_task_preferences as preferences
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import (

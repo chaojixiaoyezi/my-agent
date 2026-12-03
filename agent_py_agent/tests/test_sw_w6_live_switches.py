@@ -17,9 +17,9 @@ import pytest
 
 from agent_py_agent.agent.audit.logger import AuditLogger, LogParams
 from agent_py_agent.agent.auth.manager import AuthManager
-from agent_py_agent.agent.capability import runtime_config_reload as capability
 from agent_py_agent.agent.common.cache_freshness import CACHE_TRUST_AGE_SECONDS
 from agent_py_agent.agent.common.continuation import finish_immediate_steps
+from agent_py_agent.agent.settings import capability_config_reload as capability
 from agent_py_agent.agent.settings import live_switches as live
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.runtime_guard_config import runtime_guard_policy

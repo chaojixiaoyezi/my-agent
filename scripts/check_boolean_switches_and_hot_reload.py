@@ -43,12 +43,12 @@ BASELINE_SCHEMA = "boolean_switch_pending_fixes.v1"
 CONFIG_CLASSES = {
     "agent_py_agent/agent/settings/config.py": (
         "AgentConfig", "_HomeProviderConfigFields", "_ToolConfigFields", "_RuntimeBudgetConfigFields"),
-    "agent_py_agent/agent/capability/config.py": ("CapabilityConfig",),
+    "agent_py_agent/agent/settings/capability_config.py": ("CapabilityConfig",),
     "agent_py_agent/agent/settings/deployment_policy.py": ("RuntimeGuardPolicy",),
 }
 FAMILY = {
     "agent_py_agent/agent/settings/config.py": "agent",
-    "agent_py_agent/agent/capability/config.py": "capability",
+    "agent_py_agent/agent/settings/capability_config.py": "capability",
     "agent_py_agent/agent/settings/deployment_policy.py": "runtime_guard",
 }
 YAML_FILES = {

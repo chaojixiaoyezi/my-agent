@@ -203,7 +203,7 @@ def test_model_can_view_switch_value_read_only(tmp_path):
 # LLM: spy仅观察原标准库YAML入口，真实临时文件驱动配置变化，不以墙钟阈值判断缓存有效。
 # 函数用途: 验证未变文件只解析一次，磁盘改动立即生效，返回告警及其它列表互不污染。
 def test_capability_stat_cache_is_fresh_and_returns_isolated_values(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import config as module
+    from agent_py_agent.agent.settings import capability_config as module
     path = tmp_path / 'capability.yaml'
     path.write_text('plugin_self_install_enabled: false\nobsolete_key: 1\nadmin_message_channels: ["feishu"]\n')
     parse = Mock(wraps=module.load_simple_yaml)
@@ -243,7 +243,7 @@ def test_capability_cache_invalidates_replacement_and_keeps_failures(tmp_path):
 # LLM: 锁内的miss装载须防并发重复解析；仅线程并发读取同一临时文件，不启动Gateway。
 # 函数用途: 验证配置缓存冷启动并发读与每个返回实例隔离。
 def test_capability_cache_serializes_concurrent_misses(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import config as module
+    from agent_py_agent.agent.settings import capability_config as module
     path = tmp_path / 'threaded.yaml'
     path.write_text('plugin_self_install_enabled: true\n')
     parse = Mock(wraps=module.load_simple_yaml)
@@ -259,7 +259,7 @@ def test_capability_cache_serializes_concurrent_misses(tmp_path, monkeypatch):
 # 函数用途: 验证能力配置缓存有64项上限，命中会刷新LRU顺序。
 @pytest.mark.parametrize('kind', ['capability'])
 def test_config_stat_caches_are_bounded_lru(tmp_path, monkeypatch, kind):
-    from agent_py_agent.agent.capability import config as capability
+    from agent_py_agent.agent.settings import capability_config as capability
     module, name, load = capability, '_CAPABILITY_CONFIG_CACHE', capability.load_capability_config
     cache = OrderedDict()
     monkeypatch.setattr(module, name, cache, raising=False)
@@ -311,7 +311,7 @@ def test_runtime_guard_raw_cache_is_fresh_and_isolated(tmp_path):
 # LLM: 没有旧文件时不探测随包源；随包路径函数本身也不再反复realpath。
 # 函数用途: 守住两个无需额外路径解析的热路径。
 def test_legacy_missing_fast_path_and_bundled_path_constant(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import runtime_config_reload as module
+    from agent_py_agent.agent.settings import capability_config_reload as module
     bundled = module.bundled_capability_config_path()
     with monkeypatch.context() as scoped:
         scoped.setattr(Path, 'resolve', Mock(side_effect=AssertionError('must not resolve on hot path')))
@@ -323,7 +323,7 @@ def test_legacy_missing_fast_path_and_bundled_path_constant(tmp_path, monkeypatc
 # LLM: 使用现行旧位置而不是任务旧稿里的另一条路径；相同/不同内容及两边修改均须及时反映。
 # 函数用途: 证明旧位置告警按两份文件的stat复用比较结果且立即失效。
 def test_legacy_warning_cache_avoids_repeated_content_reads(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import runtime_config_reload as module
+    from agent_py_agent.agent.settings import capability_config_reload as module
     legacy = tmp_path / 'agent_py_agent/config/capability_config.yaml'
     legacy.parent.mkdir(parents=True)
     legacy.write_text('old\n')
@@ -352,7 +352,7 @@ def test_legacy_warning_cache_avoids_repeated_content_reads(tmp_path, monkeypatc
 # LLM: 用真实软链接验证同inode早返；当前主机硬链接夹具报EPERM，不以该环境错误当产品分支失败。
 # 函数用途: 验证旧文件与随包目标同一实例时无需读两遍正文。
 def test_legacy_warning_same_inode_skips_reads(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import runtime_config_reload as module
+    from agent_py_agent.agent.settings import capability_config_reload as module
     legacy = tmp_path / 'agent_py_agent/config/capability_config.yaml'
     legacy.parent.mkdir(parents=True)
     bundled = tmp_path / 'bundled.yaml'
@@ -417,7 +417,7 @@ def test_gateway_gil_tuning_sets_real_interval():
 # LLM: 只替换本测试的内存cache，真实旧位置文件与目标仍按产品stat/比较逻辑读取。
 # 函数用途: 验证第三个缓存也受64项LRU上限约束。
 def test_legacy_warning_cache_is_bounded_lru(tmp_path, monkeypatch):
-    from agent_py_agent.agent.capability import runtime_config_reload as module
+    from agent_py_agent.agent.settings import capability_config_reload as module
     cache = OrderedDict()
     monkeypatch.setattr(module, '_LEGACY_WARNING_CACHE', cache)
     bundled = tmp_path / 'bundled.yaml'

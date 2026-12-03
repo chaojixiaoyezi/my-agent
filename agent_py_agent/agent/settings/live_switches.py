@@ -10,8 +10,8 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 
-from ..capability.config import CapabilityConfig
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from .capability_config import CapabilityConfig
 from .config import AgentConfig, load_config, normalize_agent_memory_config
 from .memory import MemorySettings
 from .parameter_metadata import metadata_keys
