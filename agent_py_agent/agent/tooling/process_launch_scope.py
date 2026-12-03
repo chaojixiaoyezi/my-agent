@@ -64,10 +64,11 @@ class ProcessLaunchScope:
         if termination.get('method') == 'identity_changed':
             self._tracking_failure = 'leader_identity_changed'
             return
-        for row in termination.get('unresolved_instances', ()):
+        instances = termination.get('unresolved_instances', ())
+        for row in instances:
             self._retain(row['pid'], row['birth_token'])
         # 终止回执明确知道某成员存在，却没有可核对的出生身份。
-        known = {pid for pid, _ in self._members}
+        known = {row['pid'] for row in instances}
         if any(pid != self.process.pid and pid not in known for pid in termination.get('unresolved_pids', ())):
             self._tracking_failure = 'observed_instance_identity_unavailable'
 

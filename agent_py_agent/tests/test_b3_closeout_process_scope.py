@@ -189,5 +189,7 @@ def test_original_scope_retains_missing_member_or_changed_leader(monkeypatch):
     assert scope.observe_exit(lambda: True).reason == 'leader_identity_changed'
 
     other_scope = ProcessLaunchScope(process, 'kernel:42:000001')
+    other_scope.retain_termination({'unresolved_instances': [{'pid': 202, 'birth_token': 'kernel:42:000002'}]})
+    # 同号旧成员的出生令牌不能给这次只返回 PID 的观察授权。
     other_scope.retain_termination({'unresolved_pids': [202]})
     assert other_scope.observe_exit(lambda: True).reason == 'observed_instance_identity_unavailable'
