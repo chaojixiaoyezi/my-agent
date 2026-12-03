@@ -85,6 +85,7 @@ from agent_py_agent.tests.plugin_enable_fixtures import confirm_legacy_enable, p
 from agent_py_agent.tests.test_plugin_event_display import decisions, info_message
 from agent_py_agent.tests.test_plugin_event_e2e import (
     _FIELDS,
+    _assert_gateway_turn_outcome,
     _Backend,
     _prepare_case,
     _reply_with_user_denial,
@@ -977,13 +978,13 @@ def _run_case(bundle, monkeypatch, spec):
     # 直接调请求处理函数不经 worker 的终态迁移：按产品同一个收尾函数结束原请求的会话执行车道，否则同会话下一轮要等租约约
     # 90 秒过期才领得到（GitHub 上按 60 秒超时判失败；CI 修复，2026-10-07）。
     _finish_gateway_conversation_claim(json.loads(processing.read_text()), request_id, agent.conversation_store)
-    assert response['ok'], response
     ran = spec.decision == 'approved' and spec.interactive
     assert tool.executions == int(ran) and agent.backend.calls == 2
     assert len(recorded) == 1
     execution = recorded[0]
     assert execution.call.arguments == spec.arguments
     assert execution.result.handler_executed is ran and execution.result.ok is ran
+    _assert_gateway_turn_outcome(response, execution, blocked_effect=None if ran else 'mutating')
     bundle.watch.executor.run_all()
     clients = [client for client in bundle.watch.clients if client.installation.manifest.plugin_id == 'rm-guard']
     assert len(clients) == 1, {'error_code': execution.result.error_code,
@@ -1025,6 +1026,9 @@ def _assert_no_tool_events(bundle):
     assert {event['type'] for event in events} == {'prompt_submitted', 'turn_started', 'turn_ended'}, (
         bundle.watch.hub.stats(str(bundle.owner.home_dir)))
     assert not any(event['type'] in {'tool_call_started', 'tool_call_finished'} for event in events)
+    ended = next(event['facts'] for event in events if event['type'] == 'turn_ended')
+    assert (ended['status'], ended['error_code'], ended['tool_calls']) == (
+        'failed', 'OPERATION_VERIFICATION_FAILED', 1)
     _assert_distinct_connections(bundle)
 
 
