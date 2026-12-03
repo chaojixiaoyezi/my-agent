@@ -449,9 +449,11 @@ class RuntimeGovernanceTool(BaseTool):
 
         current = getattr(self.agent, '_current_run_params', None)
         actor = getattr(current, 'host_channel_actor', None)
+        own = getattr(getattr(self.agent, 'home_paths', None), 'owner_id', None)
         return (
             params.get('action') in WRITES
             and params.get('admin_authorized') is True
+            and params.get('owner_id') in (None, '', own)
             and self._admin()
             and (actor is None or getattr(actor, 'channel', None) == 'feishu')
             and is_foreground_admin_interactive(self.agent, params=current)

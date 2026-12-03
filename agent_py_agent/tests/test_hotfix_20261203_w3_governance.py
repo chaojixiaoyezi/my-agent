@@ -1,15 +1,21 @@
 """验证前台治理授权和两个运维入口的实时计数。"""
 import json
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from dataclasses import replace
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.conversation.host_actor import HostChannelActor
+from agent_py_agent.agent.conversation.runtime_reconciliation import settle_runtime_stale_attempts
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.action_policy import ActionPolicyRequest, _approval_decision
 from agent_py_agent.agent.tooling.runtime_contracts import ToolCall
@@ -26,7 +32,10 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 )
 from agent_py_agent.cli import home_runtime_commands
 from agent_py_agent.tests._tool_runtime_harness import canonical_test_call
+from agent_py_agent.tests.test_f155_w9_runtime_reconciliation import _terminal_root
 from agent_py_agent.tests.test_runtime_db_recover_stale import _seed_run
+from agent_py_agent.tests.test_schedule_control import _agent
+from agent_py_agent.tests.test_w3_s13_governance_self_cleanup import _quarantined
 
 
 @pytest.fixture
@@ -126,3 +135,92 @@ def test_filtered_apply_does_not_settle_unrelated_attempt(agent, filters):
     assert 'settled_agent_run_ids' not in json.loads(outcome.output)
     assert repo.current_attempt(run)['status'] == 'unknown'
     assert json.loads(state.read_text()) == snapshot
+
+
+@pytest.mark.parametrize('action', ['reconcile_apply', 'quarantined_wakes_replay', 'quarantined_wakes_dismiss'])
+@pytest.mark.parametrize('cross_owner', [True, False])
+def test_governance_approval_gates_cross_owner_writes(agent, tmp_path, action, cross_owner):
+    target = _agent(tmp_path, group='oc_cross_owner') if cross_owner else agent
+    repo = target.subagents.runtime_db
+    task_run_id = _terminal_root(target, root='target-root')['task_run_id']
+    store = target.conversation_store
+    wake_id = _quarantined(store)
+    arguments = {'action': action, 'owner_id': target.home_paths.owner_id, 'admin_authorized': True}
+    if action == 'reconcile_apply':
+        arguments['limit'] = 10
+    else:
+        arguments['wake_signal_ids'] = [wake_id]
+
+    agent._current_run_params = RunParams(host_foreground_interactive=True)
+    snapshot = agent.tools.runtime_snapshot(run_id='admin-run')
+    registered = agent.subagents.runtime_db.record_run_creation(
+        owner_id=agent.home_paths.owner_id, goal='审批回归', conversation_task_id='admin-task',
+        thread_id='admin-thread', run_id=snapshot.run_id, role='assistant',
+    )
+    actual = agent.tools.execute_tool(
+        canonical_test_call(snapshot, 'runtime_governance', arguments, attempt_id=registered['attempt_id']),
+        write_boundary={'host_foreground_interactive': True},
+        runtime_snapshot=snapshot,
+    )
+
+    if cross_owner:
+        assert actual.decision.status == 'ask'
+        assert actual.result.handler_executed is False
+        assert repo.get_task_run(task_run_id)['closed_at'] == 0
+        assert store.wakes.pending_one(wake_id) is None
+        assert store.wakes.attempts.quarantined_count() == 1
+    else:
+        assert actual.result.ok, (actual.result.error_code, actual.result.metadata)
+        if action == 'reconcile_apply':
+            assert repo.get_task_run(task_run_id)['closed_at'] > 0
+        else:
+            assert store.wakes.attempts.quarantined_count() == 0
+            assert (store.wakes.pending_one(wake_id) is not None) == (action == 'quarantined_wakes_replay')
+
+
+def test_existing_runtime_scanner_waits_for_gateway_sqlite_writer(agent, monkeypatch):
+    repo = agent.subagents.runtime_db
+    scanning = Event()
+    original = RuntimeRepository._runtime_connect
+
+    def observe_begin(scanner):
+        conn = original(scanner)
+        if scanner.existing_only and scanner.db_path == repo.db_path:
+            conn.set_trace_callback(lambda sql: scanning.set() if sql == 'BEGIN IMMEDIATE' else None)
+        return conn
+
+    def release_after_scanner_blocks():
+        with closing(sqlite3.connect(repo.db_path)) as writer:
+            writer.execute('BEGIN IMMEDIATE')
+            writer_ready.set()
+            assert scanning.wait(5), '结清扫描没有执行 BEGIN IMMEDIATE'
+            assert not cleanup_done.wait(0.15), '结清扫描在写锁释放前提前返回'
+            writer.rollback()
+
+    def settle():
+        try:
+            return settle_runtime_stale_attempts(agent, days=1)
+        finally:
+            cleanup_done.set()
+
+    writer_ready, cleanup_done = Event(), Event()
+    original_recover = repo.recover_stale_attempts
+
+    def recover_then_contend():
+        result = original_recover()
+        writer_started.set()
+        assert writer_ready.wait(5)
+        return result
+
+    def hold():
+        assert writer_started.wait(5)
+        release_after_scanner_blocks()
+
+    writer_started = Event()
+    monkeypatch.setattr(RuntimeRepository, '_runtime_connect', observe_begin)
+    monkeypatch.setattr(repo, 'recover_stale_attempts', recover_then_contend)
+    with ThreadPoolExecutor(max_workers=2) as executor:
+        writer = executor.submit(hold)
+        report = executor.submit(settle)
+        writer.result(timeout=8)
+        assert report.result(timeout=8)['released_resource_lock_ids'] == []

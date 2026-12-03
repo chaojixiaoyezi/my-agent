@@ -846,12 +846,16 @@ class RuntimeRepository(
 ):
     """单 owner 权威库入口。每个 owner 一个实例（A.1）。"""
 
-    # LLM: ro与C的existing_only均不初始化/迁移；后者仅原库rw且锁忙立即报错，默认仍原schema/F1顺序。
+    # LLM: ro 与 existing_only 均不初始化或迁移；仅显式结清可为现存库写连接设置短忙等。
     # 函数用途: 打开唯一 owner 运行库，管理状态查询不会因读取而建立新账本。
-    def __init__(self, db_path: str | Path, *, instance_id: str = "", read_only: bool = False, existing_only: bool = False):
+    def __init__(
+        self, db_path: str | Path, *, instance_id: str = "", read_only: bool = False, existing_only: bool = False,
+        existing_write_busy_timeout_ms: int = 0,
+    ):
         self.db_path = Path(db_path)
         self.read_only = read_only
         self.existing_only = existing_only
+        self._existing_write_busy_timeout_ms = existing_write_busy_timeout_ms
         # R1-03：执行权锁 holder 身份（host-pid 实例级，跨进程天然互斥，
         # 同进程多次换代视为同一 worker 续跑——compact/账本续跑轮）。
         # instance_id 可选注入：测试模拟另一进程（同进程多实例 pid 相同，

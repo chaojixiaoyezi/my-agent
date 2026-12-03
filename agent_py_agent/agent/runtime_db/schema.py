@@ -1077,7 +1077,7 @@ class RuntimeSchemaMixin:
         for statement in statements:
             conn.execute(statement)
 
-    # LLM: ro和C existing_only都禁初始化/WAL切换；后者mode=rw不建缺库且busy_timeout=0，不在原C短门等SQL锁。
+    # LLM: ro 和 existing_only 都禁初始化和 WAL 切换；控制面短写默认零等待，显式结清可等待 SQLite 写锁。
     #   每次真实 connect 才设 PRAGMA；显式请求作用域内工厂跟踪游标，其余保持标准库连接。
     # 函数用途: 打开对应访问模式的物理连接，写模式沿既有 WAL 与外键设置。
     def _runtime_connect(self) -> sqlite3.Connection:
@@ -1085,7 +1085,9 @@ class RuntimeSchemaMixin:
         existing_only = getattr(self, "existing_only", False)
         mode = "ro" if read_only else "rw"
         address = self.db_path.resolve().as_uri() + "?mode=" + mode if read_only or existing_only else str(self.db_path)
-        timeout = 0.0 if existing_only else 30.0
+        busy_timeout_ms = 30000
+        if existing_only:
+            busy_timeout_ms = 0 if read_only else getattr(self, "_existing_write_busy_timeout_ms", 0)
         factory = sqlite_connection_factory()
         if (read_only or existing_only) and factory is TrackedSQLiteConnection:
             factory = _RuntimeReadConnection
@@ -1104,7 +1106,7 @@ class RuntimeSchemaMixin:
         def open_native():
             if shareable:
                 birth.append(parked_runtime_facts(self.db_path))
-            return sqlite3.connect(address, timeout=timeout, uri=read_only or existing_only, factory=factory, **options)
+            return sqlite3.connect(address, timeout=busy_timeout_ms / 1000, uri=read_only or existing_only, factory=factory, **options)
 
         conn = guarded_runtime_connect(
             self.db_path, open_native, admission_wait_seconds=0.0 if existing_only else None,
@@ -1123,7 +1125,7 @@ class RuntimeSchemaMixin:
                 _close_runtime_after_error(conn, error)
                 raise
         try:
-            conn.execute("PRAGMA busy_timeout=" + ("0" if existing_only else "30000"))
+            conn.execute(f"PRAGMA busy_timeout={busy_timeout_ms}")
             if not read_only and not existing_only:
                 try:
                     conn.execute("PRAGMA journal_mode=WAL")

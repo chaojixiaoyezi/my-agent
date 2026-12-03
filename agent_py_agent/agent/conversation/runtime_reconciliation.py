@@ -135,6 +135,7 @@ def _refresh_stale_attempt_count(agent, repo, remaining):
 
 def settle_runtime_stale_attempts(agent, *, days: float) -> dict[str, object]:
     """共用显式结清入口，沿原运行库证明检查并更新本机网关的计数投影。"""
+    from ..runtime_db.recovery_guard import RUNTIME_WRITE_BUSY_TIMEOUT_MS
     from ..runtime_db.repository import RuntimeRepository
 
     seconds = days * 86400.0
@@ -142,8 +143,11 @@ def settle_runtime_stale_attempts(agent, *, days: float) -> dict[str, object]:
         raise ValueError('older_than_days 必须是非负有限天数；请传 1.0 或省略该字段。')
     repo = agent.subagents.runtime_db
     repo.recover_stale_attempts()
-    # 单独的扫描实例持有本轮游标，Gateway 后台维护不会改写它。
-    scanner = RuntimeRepository(repo.db_path, instance_id=repo.instance_id, existing_only=True)
+    # 本轮游标与 Gateway 后台维护隔离。对当前库短暂等待写锁，保留原库代次核验。
+    scanner = RuntimeRepository(
+        repo.db_path, instance_id=repo.instance_id, existing_only=True,
+        existing_write_busy_timeout_ms=RUNTIME_WRITE_BUSY_TIMEOUT_MS,
+    )
     released = []
     while True:
         released.extend(scanner.cleanup_stale_resource_locks())
