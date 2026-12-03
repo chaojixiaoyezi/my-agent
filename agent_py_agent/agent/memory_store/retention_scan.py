@@ -1105,7 +1105,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.units = {}
         self.source_units = {}
         self.reading_unit = None
-        # 只在目录单元同步推进成员流期间为真：原生目录页取满页长，不按剩余条目预算缩页。
+        # 只在目录单元同步推进成员流期间为真：取满页长，不按剩余条目预算缩页。
         self.full_pages = False
         self.retired = []
         self.last_change = None
@@ -1568,6 +1568,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if verifying:
             self.post_scopes[path] = scope or self.contents["pass_token"]
 
+    def _directory_page_limit(self):
+        if self.full_pages:
+            return RETENTION_SCAN_SLICE_ENTRIES
+        return max(1, min(RETENTION_SCAN_SLICE_ENTRIES, self.budget.max_entries - self.budget.entries))
+
     def _directory_members(self, path, stamp):
         from ..user_space.directory_paging import _native_directory_supported, directory_page
 
@@ -1578,8 +1583,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if self._stamp(path) != stamp:
                     raise _PinReadChanged(11, "pin directory changed", str(path))
                 names, cursor, complete = directory_page(path.parent, (path.name,), cursor,
-                    RETENTION_SCAN_SLICE_ENTRIES if self.full_pages else max(1, min(RETENTION_SCAN_SLICE_ENTRIES,
-                        self.budget.max_entries - self.budget.entries)))
+                    self._directory_page_limit())
                 if (cursor.get("directory_identity") != [stamp[0], stamp[1]]
                         or self._stamp(path) != stamp):
                     raise _PinReadChanged(11, "pin directory changed", str(path))
@@ -1600,12 +1604,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             return
         # 非原生平台保留原枚举及nofollow成员语义；所有拥有者显式close，不依赖GC。
         with os.scandir(path) as members:
-            for index, member in enumerate(members, 1):
+            scanned = 0
+            for member in members:
+                scanned += 1
                 related = (path not in self.inventory or path == Path(self.home.owner_workspace_dir) / "runtime/workspaces"
                            or self._pin_related(path / member.name))
                 if related and (path not in self.thread_directories or member.name.endswith(".json")):
                     yield member.name, member.stat(follow_symlinks=False)
-                if index % RETENTION_SCAN_SLICE_ENTRIES == 0:
+                # 已交还的成员可能跨片，按当前预算决定何时为过滤掉的成员交还控制。
+                if scanned >= self._directory_page_limit():
+                    scanned = 0
                     yield None, None
 
     def _walk(self, root, *, recursive=True):

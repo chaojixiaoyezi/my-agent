@@ -1,7 +1,9 @@
 """W18：完整引用链逐片执行、代次失效和执行前关闭式保护。"""
 import hashlib
 import json
+import os
 import time
+from contextlib import contextmanager
 from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
@@ -15,6 +17,7 @@ from agent_py_agent.agent.memory_store.candidate_models import CandidateObservat
 from agent_py_agent.agent.memory_store.candidates import CandidateService
 from agent_py_agent.agent.memory_store.reference_pins import ReferencePinSnapshot
 from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+from agent_py_agent.agent.user_space import directory_paging
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 
 NOW = datetime.now(timezone.utc)
@@ -273,6 +276,51 @@ def test_unrelated_atomic_owner_writes_keep_four_entry_scan_progress(tmp_path):
             break
     else:
         pytest.fail('独立配额账本的原子写入持续抹掉有界引用进度')
+
+
+def test_portable_pin_inventory_checkpoints_filtered_entries_with_one_entry_budget(tmp_path, monkeypatch):
+    home = ensure_my_agent_home(tmp_path / "home")
+    workspace = Path(home.owner_workspace_dir) / "runtime/workspaces/test-workspace"
+    workspace.mkdir(parents=True)
+    entry_count = 128
+    for index in range(entry_count):
+        (workspace / f"unrelated-{index}.tmp").touch()
+
+    original = os.scandir
+    scanned = 0
+    closed = False
+
+    def entries(members):
+        nonlocal scanned
+        for member in members:
+            scanned += 1
+            yield member
+
+    @contextmanager
+    def tracked_scandir():
+        nonlocal closed
+        try:
+            with original(workspace) as members:
+                yield entries(members)
+        finally:
+            closed = True
+
+    monkeypatch.setattr(os, "scandir", lambda path: tracked_scandir() if path == workspace else original(path))
+    monkeypatch.setattr(directory_paging, "_native_directory_supported", lambda: False)
+    monkeypatch.setattr(scan.retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    config = SimpleNamespace(retention_scan_slice_entries=1)
+
+    for _ in range(entry_count + 64):
+        previous = scanned
+        errors = []
+        scan.current_retention_pins(home, (), errors, now=NOW, config=config)
+        assert not errors
+        assert scanned - previous <= 1
+        if closed:
+            assert scanned == entry_count
+            break
+    else:
+        pytest.fail("非原生目录扫描未续扫所有无关成员并关闭句柄")
 
 
 def test_new_workspace_is_still_a_relevant_inventory_generation(tmp_path):
