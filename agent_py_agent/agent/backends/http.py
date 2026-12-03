@@ -1202,8 +1202,19 @@ class HttpBackend(BaseBackend):
 
     def _verify_native_schema_memo(self, key, generation, native: ProviderToolCapability) -> ProviderToolCapability:
         """在原能力键内补充证据；被撤销的探针不能重装阳性。"""
+        # 同一端点的其它实例可能先发表过部分证明。复证以当前共享条目为准。
+        current, _ = self._install_memo_capability(key, revocation_generation=generation)
+        if current is None or not _schema_probe_due(current):
+            return current or native
+
+        def physical_probe():
+            if _capability_probe_key(self) != key:
+                return current
+            result = self._probe_native_schema_uncached(current)
+            return result if _capability_probe_key(self) == key else current
+
         def publish(result, error):
-            if not _probe_generation_current_locked(generation) or _capability_probe_entries.get(key) is not native:
+            if not _probe_generation_current_locked(generation) or _capability_probe_entries.get(key) is not current:
                 return
             if result is not None and error is None:
                 _capability_probe_entries[key] = result
@@ -1214,12 +1225,11 @@ class HttpBackend(BaseBackend):
 
         # 区分同一身份的两种在途工作，原路由及凭据失效同时撤销两类 flight。
         result = _single_flight_probe(
-            (*key, (generation, "schema")),
-            lambda: self._probe_native_schema_uncached(native), publish,
+            (*key, (generation, "schema")), physical_probe, publish,
             memo_identity=(key, generation), require_schema_evidence=True,
         )
         installed, _ = self._install_memo_capability(key, expected=result, revocation_generation=generation)
-        return installed or native
+        return installed or current
 
     def _probe_native_schema_uncached(self, native: ProviderToolCapability) -> ProviderToolCapability:
         from .request_scope import provider_request_budget

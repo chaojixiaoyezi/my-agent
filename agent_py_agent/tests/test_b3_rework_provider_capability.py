@@ -280,6 +280,9 @@ def test_transient_off_list_probe_revalidates_in_bounded_cooldown(tmp_path, monk
         agent = _agent(tmp_path, endpoint)
         try:
             physical = agent.backend._generate_capability_probe
+            observer = OpenAICompatibleBackend(agent.backend.config)
+            bare_capability = observer.probe_tool_capability()
+            assert bare_capability.native_supported and not bare_capability.schema_evidence
             missed_off_list = False
             now_offset = 0.0
 
@@ -298,6 +301,7 @@ def test_transient_off_list_probe_revalidates_in_bounded_cooldown(tmp_path, monk
                 assert presentation.shallow and not presentation.pin_inline
             assert provider.probes == ["native", "shallow"]
             now_offset = http._PROBE_SCHEMA_BUDGET_SECONDS + 1
+            agent.backend = observer
             snapshot, protocol = _snapshots(agent, run_id="after-cooldown")
             assert native_schema_presentation(agent, _params(snapshot, protocol)).pin_inline
             assert provider.probes == ["native", "shallow", "off_list"]
