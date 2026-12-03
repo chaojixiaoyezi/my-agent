@@ -101,12 +101,9 @@ def _wire(names, *, system="fixed", mark=False):
 
 def test_effective_reduction_must_preserve_payload_and_fixed_tool_cache_bytes():
     old = _wire(("fixed", "cold", "cold-last"), mark=True)
-    assert _wire_tools_removed_in_order(old, _wire(("fixed", "cold"), mark=True), {"cold-last"},
-                                        cold_names={"cold", "cold-last"})
-    assert not _wire_tools_removed_in_order(old, _wire(("fixed",), mark=True), {"cold", "cold-last"},
-                                            cold_names={"cold", "cold-last"})
-    assert not _wire_tools_removed_in_order(old, _wire(("fixed", "cold"), system="new", mark=True), {"cold-last"},
-                                            cold_names={"cold", "cold-last"})
+    assert _wire_tools_removed_in_order(old, _wire(("fixed", "cold"), mark=True), {"cold-last"})
+    assert _wire_tools_removed_in_order(old, _wire(("fixed",), mark=True), {"cold", "cold-last"})
+    assert not _wire_tools_removed_in_order(old, _wire(("fixed", "cold"), system="new", mark=True), {"cold-last"})
 
 
 def test_rediscoverable_order_protects_canonical_retained_tool_use(tmp_path, monkeypatch):

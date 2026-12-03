@@ -544,6 +544,7 @@ class CompactToolAdmission:
     projection: object | None = None
     admitted_surface: CompactSurfaceCAS | None = None
     headroom: HeadroomDecision | None = None
+    admission_thread: object | None = None
 
 
 # LLM: 四条 Compact 轨（transcript、active-turn、live、native）唯一的最终请求准入裁决；不估算、不读线程、不写状态。
@@ -570,6 +571,24 @@ def admit_compact_tool_table(
     return kept
 
 
+def compact_generation_superseded():
+    from .compact_guard import CompactSurfaceSupersededError
+
+    return CompactSurfaceSupersededError(
+        "COMPACT_GENERATION_CHANGED：压缩准备期间线程已提交新一代（generation changed），本候选未提交。"
+        "继续前请读取当前线程检查点和覆盖范围。",
+        code="COMPACT_GENERATION_CHANGED",
+    )
+
+
+def compact_admission_thread(store, source_thread):
+    """摘要来源代次仍冻结，准入只从同代最新线程读取实际工具展示。"""
+    latest = store.threads.require(source_thread.thread_id)
+    if latest.compact_generation != source_thread.compact_generation:
+        raise compact_generation_superseded()
+    return latest
+
+
 def admit_effective_compact_tools(
     agent, thread, *, baseline_tokens: int, baseline_projection, target_tokens: int, ceiling: int,
     selected: Callable[[], tuple[str, ...]], protected: Callable[[], Iterable[str]],
@@ -589,12 +608,8 @@ def admit_effective_compact_tools(
     params = getattr(baseline_projection, "wire_params", None)
     scope_key = getattr(baseline_projection, "wire_scope_key", "")
     if wire is not None and params is not None and scope_key:
-        cold_names: set[str] = set()
-
         def cold_order() -> tuple[str, ...]:
-            names = _rediscoverable_cold_order(agent, params, thread, wire, protected())
-            cold_names.update(names)
-            return names
+            return _rediscoverable_cold_order(agent, params, thread, wire, protected())
 
         def probe(names: tuple[str, ...]) -> MeasuredTable | None:
             measured = measure(names)
@@ -604,7 +619,7 @@ def admit_effective_compact_tools(
             current = getattr(projection, "wire_view", None)
             if (current is None or not projection.wire_scope_key
                     or not _wire_tools_removed_in_order(
-                    wire, current, set(baseline) - set(names), cold_names=cold_names)
+                    wire, current, set(baseline) - set(names))
                     or getattr(projection.wire_params, "tool_runtime_snapshot", None)
                     is not getattr(params, "tool_runtime_snapshot", None)):
                 return None
@@ -626,10 +641,11 @@ def admit_effective_compact_tools(
             )
             return CompactToolAdmission(
                 winner.calibrated_tokens, winner.names, None, winner.material, admitted_surface=surface,
-                headroom=replace(decision, baseline_scope_key=scope_key),
+                headroom=replace(decision, baseline_scope_key=scope_key), admission_thread=thread,
             )
-    return admit_compact_tool_table(selected(), baseline, baseline_tokens=baseline_tokens,
-                                    baseline_projection=baseline_projection, target_tokens=target_tokens, measure=measure)
+    admission = admit_compact_tool_table(selected(), baseline, baseline_tokens=baseline_tokens,
+                                         baseline_projection=baseline_projection, target_tokens=target_tokens, measure=measure)
+    return replace(admission, admission_thread=thread)
 
 
 def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None) -> None:
@@ -718,35 +734,31 @@ def _current_surface_check(agent, params) -> Callable[[], bool]:
     return current
 
 
-def _wire_tools_removed_in_order(baseline, candidate, removed: set[str], *, cold_names: set[str]) -> bool:
+def _wire_tools_removed_in_order(baseline, candidate, removed: set[str]) -> bool:
     from ..common import hot_json
 
-    expected = tuple(name for name in baseline.tool_names if name not in removed)
-    if candidate.tool_names != expected:
-        return False
-    # 末工具的原生 cache 断点随表尾移动。其他字段和键序必须逐字节相同。
-    def body(tool):
-        return {key: value for key, value in tool.items() if key != "cache_control"}
+    def wire_bytes(value):
+        return hot_json.dumps(value, ensure_ascii=False, compact=True)
 
-    if not candidate.tools or not baseline.tools:
-        return False
-    marker = baseline.tools[-1].get("cache_control")
-    if marker != candidate.tools[-1].get("cache_control"):
-        return False
-    if marker is not None and baseline.tool_names[-1] != expected[-1] and expected[-1] not in cold_names:
+    expected = tuple(name for name in baseline.tool_names if name not in removed)
+    if candidate.tool_names != expected or not baseline.tools:
         return False
     fixed_before = {key: value for key, value in baseline.payload.items() if key != "tools"}
     fixed_after = {key: value for key, value in candidate.payload.items() if key != "tools"}
-    if hot_json.dumps(fixed_before, ensure_ascii=False, compact=True) != hot_json.dumps(
-            fixed_after, ensure_ascii=False, compact=True):
+    if wire_bytes(fixed_before) != wire_bytes(fixed_after):
         return False
-    survivors = [body(tool) if index == len(baseline.tools) - 1 or name == expected[-1] else tool
-                 for index, (name, tool) in enumerate(zip(baseline.tool_names, baseline.tools, strict=True))
-                 if name not in removed]
-    next_tools = [*candidate.tools[:-1], body(candidate.tools[-1])]
-    return hot_json.dumps(survivors, ensure_ascii=False, compact=True) == hot_json.dumps(
-        next_tools, ensure_ascii=False, compact=True,
-    )
+    survivors = [tool for name, tool in zip(baseline.tool_names, baseline.tools, strict=True) if name not in removed]
+    next_tools = list(candidate.tools)
+    baseline_tail = baseline.tools[-1]
+    if baseline.tool_names[-1] in removed and "cache_control" in baseline_tail:
+        # 唯一的 Anthropic 尾断点可移动到新的表尾，其他描述符与新表尾正文逐字节比较。
+        if (not survivors or not next_tools or baseline_tail["cache_control"] != {"type": "ephemeral"}
+                or next_tools[-1].get("cache_control") != baseline_tail["cache_control"]
+                or any("cache_control" in tool for tool in baseline.tools[:-1])
+                or any("cache_control" in tool for tool in next_tools[:-1])):
+            return False
+        next_tools[-1] = {key: value for key, value in next_tools[-1].items() if key != "cache_control"}
+    return wire_bytes(survivors) == wire_bytes(next_tools)
 
 
 # LLM: 只读结构化归档记录的工具名（与活动回合缓存分叉同一读法），不看正文；无副作用。

@@ -305,6 +305,7 @@ class _CompactCandidate:
     kept_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
     admitted_surface: CompactSurfaceCAS | None = field(default=None, repr=False)
     headroom: HeadroomDecision | None = field(default=None, repr=False)
+    admission_thread: ConversationThread | None = field(default=None, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -778,7 +779,7 @@ def _execute_compact_request_steps(request: _CompactRunRequest, *, park: bool = 
     try:
         _emit_compact_progress(request, phase="started", stage="preparing", percent=5)
         result = (yield from _compact_pending_steps(request, park=True)) if park else _compact_pending(request)
-    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
+    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged, CompactSurfaceSupersededError):
         _emit_compact_progress(
             request,
             phase="superseded",
@@ -1218,7 +1219,7 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
                 )
             # 准入计量失败与候选构造失败同一记账（回退候选或原失败账），不另开错误通道。
             candidate = _with_admitted_tool_table(request, candidate)
-        except (InterruptedError, ToolCancelled):
+        except (InterruptedError, ToolCancelled, CompactSurfaceSupersededError):
             raise
         except Exception as exc:
             raise_if_compact_interrupted(request.interrupt_check)
@@ -1499,7 +1500,18 @@ def _commit_compact_candidate_or_record_failure(
     candidate: _CompactCandidate,
 ) -> ConversationCompactResult:
     try:
-        return _commit_compact_candidate(request, candidate)
+        try:
+            return _commit_compact_candidate(request, candidate)
+        except CompactSurfaceSupersededError as exc:
+            if request.idle_compact or exc.code != "COMPACT_REQUEST_PROJECTION_CHANGED":
+                raise
+            # 重新计量同一摘要，仅在最新工具展示仍通过容量与进展门时提交。
+            candidate = _with_admitted_tool_table(request, candidate, readmit=True)
+            if _accepted_tokens(candidate) >= min(
+                request.projected_tokens, _compact_request_input_ceiling(request.agent, request.policy),
+            ):
+                raise
+            return _commit_compact_candidate(request, candidate)
     except (InterruptedError, ToolCancelled, IdleCompactActivityChanged, CompactSurfaceSupersededError):
         raise
     except Exception as exc:
@@ -1908,8 +1920,9 @@ def _commit_compact_candidate(
     # 原CAS可能切换热inode；返回尾部须在切换前物化，不能在已提交后重放旧物理地址。
     retained_tail = tuple(candidate.retained_tail)
     surface = candidate.admitted_surface
-    selector = _compact_tool_selector(request, candidate, retained_tail) if surface is None else None
-    tool_selection = ({"active_loaded_tool_names": selector(request.thread), "active_tool_selector": selector}
+    tool_thread = candidate.admission_thread or request.thread
+    selector = _compact_tool_selector(request, candidate, retained_tail, thread=tool_thread) if surface is None else None
+    tool_selection = ({"active_loaded_tool_names": selector(tool_thread), "active_tool_selector": selector}
                       if selector is not None else {"admitted_surface": surface})
     from contextlib import nullcontext
 
@@ -1940,7 +1953,7 @@ def _commit_compact_candidate(
             expected_generation=request.thread.compact_generation,
             compact_root=_compact_root(request.agent, request.thread.thread_id),
             **tool_selection,
-            baseline_loaded_tool_names=tuple(request.thread.loaded_tool_names),
+            baseline_loaded_tool_names=tuple(tool_thread.loaded_tool_names),
             **({"expected_message_tail": request.expected_message_tail} if request.expected_message_tail is not None else {}),
             **({"expected_user_activity_generation": request.expected_user_activity_generation,
                 "idle_compact": True}
@@ -1968,6 +1981,7 @@ def _commit_compact_candidate(
 # 函数用途: 构造 transcript Compact 的工具表 selector，保留尾部与本轮工具来源里用过的工具受保护。
 def _compact_tool_selector(
     request: _CompactRunRequest, candidate: _CompactCandidate, retained_tail: Sequence[MessageLogEntry],
+    *, thread: ConversationThread,
 ) -> Callable[[object], tuple[str, ...]]:
     from functools import partial
 
@@ -1977,7 +1991,7 @@ def _compact_tool_selector(
         return partial(tool_discovery.unchanged_compact_tools, baseline=candidate.kept_loaded_tool_names)
     tool_source = candidate.tool_source
     return tool_discovery.compact_tool_selector(
-        request.thread, request.pending, retained_used_tool_names=(
+        thread, request.pending, retained_used_tool_names=(
             *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
             *tool_discovery.turn_held_tool_names(() if tool_source is None else (
                 *tool_source.source_records, *tool_source.retained_records)),
@@ -1990,22 +2004,30 @@ def _compact_tool_selector(
 #   完整请求时只认已计量的原表。本地估算路径不含工具 schema，两张表计量相同。返回候选的计量、投影与有效工具表即
 #   提交后下一请求的实际材料；超上限、未缩小等仍由候选循环原接受门在 CAS 前拒收。
 # 函数用途: 让接受门、回退择优、容量诊断与 CAS 都按提交后真正发送的工具表判断同一候选。
-def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
+def _with_admitted_tool_table(
+    request: _CompactRunRequest, candidate: _CompactCandidate, *, readmit: bool = False,
+) -> _CompactCandidate:
     from .tool_discovery import (
         admit_effective_compact_tools,
+        compact_admission_thread,
         normalized_loaded_tools,
         recent_used_tool_names_from_messages,
         turn_held_tool_names,
     )
 
+    raise_if_compact_interrupted(request.interrupt_check)
+    thread = compact_admission_thread(request.store, request.thread)
+    candidate = replace(candidate, admission_thread=thread, effective_loaded_tool_names=None,
+                        kept_loaded_tool_names=None, admitted_surface=None, headroom=None)
+
     def selected() -> tuple[str, ...]:
-        return _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))(request.thread)
+        return _compact_tool_selector(request, candidate, tuple(candidate.retained_tail), thread=thread)(thread)
 
     def protected() -> tuple[str, ...]:
         source = candidate.tool_source
         return (*recent_used_tool_names_from_messages(candidate.retained_tail),
                 *turn_held_tool_names(() if source is None else (*source.source_records, *source.retained_records)))
-    baseline = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
+    baseline = normalized_loaded_tools(thread.loaded_tool_names)
 
     def measure(names: tuple[str, ...]) -> tuple[int, object | None] | None:
         if request.request_projector is None:
@@ -2020,13 +2042,26 @@ def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCa
             provider_compaction=dict(candidate.provider_compaction or {}),
             active_loaded_tool_names=names,
         ))
+        raise_if_compact_interrupted(request.interrupt_check)
         if projection is None or not projection.effective_loaded_tool_names_applied:
             return None
         return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration), projection
 
+    baseline_tokens, baseline_projection = candidate.projected_tokens_after, candidate.request_projection
+    if readmit or baseline != normalized_loaded_tools(request.thread.loaded_tool_names):
+        current = measure(baseline)
+        if current is None or (getattr(baseline_projection, "wire_view", None) is not None
+                               and getattr(current[1], "wire_view", None) is None):
+            raise CompactSurfaceSupersededError(
+                "COMPACT_REQUEST_PROJECTION_CHANGED：无法计量最新工具展示，候选未提交。"
+                "请在当前工具和授权范围下重新准备请求。",
+                code="COMPACT_REQUEST_PROJECTION_CHANGED",
+            )
+        baseline_tokens, baseline_projection = current
+        candidate = replace(candidate, projected_tokens_after=baseline_tokens, request_projection=baseline_projection)
     admission = admit_effective_compact_tools(
-        request.agent, request.thread, baseline_tokens=candidate.projected_tokens_after,
-        baseline_projection=candidate.request_projection, target_tokens=request.policy.recovery_target_tokens,
+        request.agent, thread, baseline_tokens=baseline_tokens,
+        baseline_projection=baseline_projection, target_tokens=request.policy.recovery_target_tokens,
         ceiling=_compact_request_input_ceiling(request.agent, request.policy), selected=selected,
         protected=protected, measure=measure,
     )
