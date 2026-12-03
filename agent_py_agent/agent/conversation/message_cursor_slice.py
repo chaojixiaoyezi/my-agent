@@ -281,7 +281,8 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
             while not budget.exhausted() and len(rows) < limit and not (locate_only and phase == 'tail'):
                 start = handle.tell()
                 try:
-                    raw = _line(handle, budget, end=fence.source[2] if phase == "locate" else None)
+                    raw = (_line(handle, budget, end=fence.source[2]) if phase == "locate"
+                           else _line(handle, budget))
                 except MessageReadDeferred:
                     break
                 except _RecordOutsideBound:
