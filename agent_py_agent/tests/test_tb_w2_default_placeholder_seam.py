@@ -11,6 +11,7 @@ from uuid import uuid4
 import pytest
 
 from agent_py_agent.agent.conversation.execution_threads import ensure_execution_thread
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.conversation.new_session import new_session_result
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings.config import AgentConfig
@@ -19,10 +20,7 @@ from agent_py_agent.agent.settings.model_profiles import (
     model_profiles_path,
     read_model_profiles,
 )
-from agent_py_agent.agent.settings.model_scope import (
-    model_dependency_lifetime,
-    selected_model_scope,
-)
+from agent_py_agent.agent.settings.model_scope import model_dependency_lifetime
 from agent_py_agent.agent.settings.thread_model_selection import (
     thread_model_is_configured,
 )

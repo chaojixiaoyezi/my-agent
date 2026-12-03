@@ -1132,7 +1132,7 @@ class _RuntimeSteps:
 def _run_scoped_steps(agent, user_prompt: str, params: RunParams, *, park: bool):
     from ..backends.provider_headers import provider_runtime_scope
     from ..backends.request_scope import foreground_model_scope
-    from ..settings.model_scope import selected_model_scope
+    from ..conversation.model_execution_scope import selected_model_scope
 
     attrs = params.task_attributes or {}
     with provider_runtime_scope(agent, params), selected_model_scope(

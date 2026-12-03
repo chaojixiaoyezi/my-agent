@@ -7,8 +7,8 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.contracts.tool_approval import ToolApprovalWaitOptions
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.settings.config import AgentConfig
-from agent_py_agent.agent.settings.model_scope import selected_model_scope
 from agent_py_agent.agent.tooling.action_policy import ActionPolicy, ActionPolicyRequest
 from agent_py_agent.agent.user_space.approval_mode import (
     ApprovalModeError,

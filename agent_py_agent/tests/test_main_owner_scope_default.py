@@ -159,9 +159,9 @@ def test_explicit_full_access_can_see_external_and_other_owner_paths(
 
 @pytest.mark.parametrize("full,inherited", [(False, False), (True, False), (True, True)])
 def test_real_agent_model_scope_uses_shared_owner_policy_and_restores_tools(tmp_path, full, inherited):
+    from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
-    from agent_py_agent.agent.settings.model_scope import selected_model_scope
     from agent_py_agent.agent.user_space.approval_mode import execute_approval_mode_operation
 
     agent = SimpleAgent(AgentConfig(model_backend="echo"), tmp_path)

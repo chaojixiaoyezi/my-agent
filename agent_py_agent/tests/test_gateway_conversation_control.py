@@ -48,6 +48,7 @@ from agent_py_agent.agent.conversation.compact import (
 from agent_py_agent.agent.conversation.compact_checkpoint import committed_compact_checkpoint_chain
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE, CompactScope
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.conversation.runtime import (
     BackgroundRunRequest,
     _background_delivery_decision,
@@ -83,7 +84,6 @@ from agent_py_agent.agent.gateway_parts.request_history import persist_gateway_a
 from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
-from agent_py_agent.agent.settings.model_scope import selected_model_scope
 from agent_py_agent.agent.subagents.models import TaskStatus
 from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot

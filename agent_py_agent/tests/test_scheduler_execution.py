@@ -96,12 +96,14 @@ def test_repeated_materialization_preserves_compact_and_model_selection(tmp_path
 
 def test_fixed_and_inherited_model_policy_use_original_scope_and_latest_explicit_revision(tmp_path):
     from agent_py_agent.agent.agent_core.model.selection_refresh import refresh_selected_model
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        thread_model_execution_status,
+    )
     from agent_py_agent.agent.scheduler.execution import scheduled_model_scope
     from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
     from agent_py_agent.agent.settings.model_scope import (
         current_model_selection,
         model_dependency_lifetime,
-        thread_model_execution_status,
     )
     from agent_py_agent.tests.test_model_selection_history import _params
 

@@ -63,15 +63,15 @@ def test_shared_profile_reference_never_accepts_paths(value):
 
 
 def test_shared_selection_defaults_child_and_private_isolation(tmp_path):
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.agent.settings.model_profiles import (
         model_profiles_path,
         read_model_profiles,
         resolve_child_model_profile,
     )
-    from agent_py_agent.agent.settings.thread_model_selection import (
-        execute_local_model_operation,
-        thread_model_config,
-    )
+    from agent_py_agent.agent.settings.thread_model_selection import thread_model_config
     from agent_py_agent.tests.test_thread_model_selection import host_with_store
 
     admin = admin_host(tmp_path / "config")
@@ -149,7 +149,9 @@ def test_shared_probe_success_redacts_custom_header(tmp_path, monkeypatch):
 
 
 def test_corrupt_catalog_does_not_block_private_menu(tmp_path):
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.tests.test_thread_model_selection import host_with_store
 
     alice = host_with_store(tmp_path)
@@ -161,7 +163,9 @@ def test_corrupt_catalog_does_not_block_private_menu(tmp_path):
 
 
 def test_revoked_legacy_default_can_be_replaced_and_is_not_shown_as_default(tmp_path):
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.tests.test_thread_model_selection import host_with_store
 
     admin, alice = admin_host(tmp_path / "config"), host_with_store(tmp_path)

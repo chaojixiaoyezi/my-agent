@@ -45,12 +45,12 @@ from agent_py_agent.agent.conversation.compact_progress import (
     normalize_conversation_compact_progress,
 )
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import request_context, request_execution
 from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.recovery import _finish_gateway_conversation_claim
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.agent.settings.model_scope import selected_model_scope
 from agent_py_agent.tests import test_active_turn_compact_projection as active_turn_tests
 from agent_py_agent.tests._tool_runtime_harness import make_test_protocol_snapshot
 from agent_py_agent.tests.test_compact_capacity_facts import _transcript_case

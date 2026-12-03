@@ -8,14 +8,14 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.agent_core.model.call_runtime import model_call_ledger
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    selected_model_scope,
+    thread_model_execution_status,
+)
 from agent_py_agent.agent.gateway_parts import request_execution
 from agent_py_agent.agent.settings.model_profiles import (
     execute_model_profile_operation,
     selected_model_config,
-)
-from agent_py_agent.agent.settings.model_scope import (
-    selected_model_scope,
-    thread_model_execution_status,
 )
 from agent_py_agent.agent.tooling._filesystem_read import ReadFileTool
 from agent_py_agent.tests.test_gateway_model_adoption import actual_request, fake_http
@@ -101,7 +101,9 @@ def test_nested_profile_resolution_uses_deployment_defaults(tmp_path):
     original_temperature = host.config.temperature
     a, _ = add(host, model_name="A", temperature=0.12)
     b, _ = add(host, model_name="B")
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
 
     thread = execute_local_model_operation(host, "s", "select", {"profile_id": a})
     with selected_model_scope(host, thread_id=thread["thread_id"]):
@@ -117,7 +119,9 @@ def test_nested_profile_resolution_uses_deployment_defaults(tmp_path):
 
 def test_model_selection_time_is_bound_to_selection_transaction(tmp_path):
     host = host_with_store(tmp_path)
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
 
     row = execute_local_model_operation(host, "s", "select", {"profile_id": "default"})
     thread = host.conversation_store.threads.require(row["thread_id"])
@@ -179,7 +183,9 @@ def test_selection_adoption_clears_old_one_call_reasoning_override(tmp_path, mon
 
     host = host_with_store(tmp_path)
     monkeypatch.setattr(selection_refresh, "select_tool_protocol", lambda *args, **kwargs: None)
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     row = execute_local_model_operation(host, "reasoning", "select", {"profile_id": "default"})
     params = replace(_params(live_archive_state={}), task_attributes={"conversation_thread_id": row["thread_id"]})
     with selected_model_scope(host, thread_id=row["thread_id"]), model_dependency_lifetime(host):

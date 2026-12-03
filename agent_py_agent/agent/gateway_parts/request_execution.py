@@ -74,6 +74,7 @@ from ..conversation.host_notices import (
 
 # 前台回合的来源投影与来源键共用此模块（import 顺序按 ruff I001 整理）。
 from ..conversation.learning_source import LEARNING_SOURCE_KEY, thread_source_projection
+from ..conversation.model_execution_scope import selected_model_scope
 from ..conversation.quoted_context import gateway_message_references as _gateway_message_references
 from ..conversation.turn_resume_notice import PROVIDER_RESUME_LIMIT_NOTICE, turn_resumed_notice_text
 from ..gateway_compact_context import build_gateway_compact_load_request
@@ -83,7 +84,6 @@ from ..memory_archive.compact_tool_output_refs import CARRIED_RUNTIME_ONLY_FIELD
 from ..runtime_db.recovery_guard import is_retryable_projection_read
 from ..runtime_errors import DataCorruptionError, fallback_error_code
 from ..settings.model_profiles import capture_selected_model_read
-from ..settings.model_scope import selected_model_scope
 from ..settings.runtime_guard_config import runtime_guard_data
 from ..tooling import registry_workspace
 from ..tooling.delegated_scope import delegated_read_only_scope

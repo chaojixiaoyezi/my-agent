@@ -74,7 +74,9 @@ def test_blocked_configuration_read_does_not_hold_retry_lock():
 
 
 def test_planner_skips_unconfigured_lane_and_resumes_exact_thread(tmp_path, monkeypatch, capsys):
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.cli import gateway_loops
     from agent_py_agent.tests.test_model_profiles import add
     from agent_py_agent.tests.test_thread_model_selection import host_with_store
@@ -481,8 +483,10 @@ def test_lane_log_failure_does_not_change_pause(monkeypatch):
 
 
 def test_planner_pauses_environment_fault_and_resumes_on_model_change(tmp_path, monkeypatch, capsys):
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
     from agent_py_agent.cli import gateway_loops
     from agent_py_agent.tests.test_model_profiles import add
     from agent_py_agent.tests.test_thread_model_selection import host_with_store

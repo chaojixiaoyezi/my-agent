@@ -198,12 +198,14 @@ def test_m1_menu_selection_auto_closes_and_restores_typing(tmp_path, monkeypatch
 # LLM: 真实本地设置事务与线程文件，不把执行快照当作保存前置；保存后读取版本和时间。
 # 函数用途: 确保本地菜单保存是短路径，并给出可比较的持久回执。
 def test_m5_local_save_receipt_without_execution_snapshot(tmp_path, monkeypatch):
-    from agent_py_agent.agent.settings import model_scope
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation import model_execution_scope
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.tests.test_thread_model_selection import host_with_store
 
     host = host_with_store(tmp_path)
-    monkeypatch.setattr(model_scope, "thread_model_execution_status", lambda *args: (_ for _ in ()).throw(RuntimeError("snapshot busy")))
+    monkeypatch.setattr(model_execution_scope, "thread_model_execution_status", lambda *args: (_ for _ in ()).throw(RuntimeError("snapshot busy")))
     try:
         result = execute_local_model_operation(host, "fast-save", "select", {"profile_id": "default"})
     except RuntimeError:
@@ -299,15 +301,15 @@ def test_m7_reasoning_is_frozen_with_model_at_request_boundary(tmp_path):
     from dataclasses import replace
 
     from agent_py_agent.agent.agent_core.model.selection_refresh import refresh_selected_model
-    from agent_py_agent.agent.settings.model_scope import (
-        model_dependency_lifetime,
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
         selected_model_scope,
     )
+    from agent_py_agent.agent.settings.model_scope import model_dependency_lifetime
     from agent_py_agent.agent.settings.reasoning_effort import (
         run_reasoning_level,
         set_thread_reasoning_level,
     )
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
     from agent_py_agent.tests.test_model_selection_history import _params
     from agent_py_agent.tests.test_thread_model_selection import host_with_store
 

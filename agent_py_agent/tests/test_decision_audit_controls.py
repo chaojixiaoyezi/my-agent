@@ -22,11 +22,11 @@ from agent_py_agent.agent.contracts.model_call_ledger import (
 )
 from agent_py_agent.agent.contracts.tool_manifest_contract import tool_manifest_payload
 from agent_py_agent.agent.conversation import decision_reach_counts as reach_counts
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.settings.decision_settings_schema import POINTS
-from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 from agent_py_agent.agent.tooling.admin_controls_tool import AdminControlsTool
 from agent_py_agent.agent.user_space.owner_admin_controls import (
     OwnerAdminControlsError,

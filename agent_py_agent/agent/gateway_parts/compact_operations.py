@@ -26,6 +26,7 @@ from ..conversation.compact_threshold_policy import (
     compact_policy_scope,
     resolve_thread_compact_policy,
 )
+from ..conversation.model_execution_scope import selected_model_scope
 from ..conversation.models import THREAD_TASK_LINK_INACTIVE_STATUSES
 from ..conversation.run_claim import user_input_turn_on_lane
 from ..conversation.store_threads import IdleCompactActivityChanged
@@ -33,7 +34,6 @@ from ..io.bounded_directory import DirectoryCursor
 from ..local_storage.owner_read_index import OwnerReadIndex, pending_projection_changes
 from ..settings.config_layers import compact_idle_parameters
 from ..settings.defaults import default_config_int
-from ..settings.model_scope import selected_model_scope
 from ..user_space.directory_paging import directory_page
 from .background_resource_report import session_background_processes
 

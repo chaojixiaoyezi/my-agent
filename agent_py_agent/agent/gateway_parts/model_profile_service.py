@@ -131,7 +131,7 @@ def handle_client_models(handler, server) -> None:
 # LLM: 状态只复用已加载的同 owner Agent；冷查询保持轻量，不初始化后端，也不把其他用户的活动映射过来。
 # 函数用途: 为模型菜单附加当前选择、待采用及最近请求状态。
 def _model_execution_snapshot(base_agent, scope, config_host, thread_id: str) -> dict:
-    from ..settings.model_scope import thread_model_execution_status
+    from ..conversation.model_execution_scope import thread_model_execution_status
     from .request_worker import _resolve_loaded_request_agent_for_owner
 
     owner = resolve_gateway_scope_owner(base_agent, scope)

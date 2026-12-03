@@ -10,8 +10,8 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.settings.model_profiles import model_profiles_path, read_model_profiles
-from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 from agent_py_agent.cli.chat_parts import tui_model_menu
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 from agent_py_agent.cli.chat_parts.tui_ui_setup import make_tui_app

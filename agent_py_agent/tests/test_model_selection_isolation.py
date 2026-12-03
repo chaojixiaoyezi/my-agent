@@ -201,7 +201,7 @@ def test_connection_rotation_keeps_active_snapshot_but_rejects_old_calibration(t
         model_visible_context_snapshot,
         record_provider_context_observation,
     )
-    from agent_py_agent.agent.settings.model_scope import selected_model_scope
+    from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
     from agent_py_agent.tests.test_context_pressure_native_trigger import _params
 
     fixture = actual_request(tmp_path, mode="disabled")

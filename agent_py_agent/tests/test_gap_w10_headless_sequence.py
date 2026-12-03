@@ -5,9 +5,9 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.conversation.models import ChannelBinding
 from agent_py_agent.agent.gateway_parts.execution_target import GatewayExecutionTarget
-from agent_py_agent.agent.settings.model_scope import selected_model_scope
 from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
 from agent_py_agent.agent.subagents.services.lifecycle import SetStatusParams
 from agent_py_agent.cli.chat_parts import tui_actions

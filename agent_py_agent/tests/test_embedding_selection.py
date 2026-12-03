@@ -21,6 +21,7 @@ from agent_py_agent.agent.capability.model_profile_tool import (
 from agent_py_agent.agent.contracts.error_taxonomy import error_contract
 from agent_py_agent.agent.contracts.recovery import RecoveryAction
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.gateway_parts import http_handlers, model_profile_service
 from agent_py_agent.agent.settings import embedding_selection
 from agent_py_agent.agent.settings.config import load_config
@@ -33,7 +34,6 @@ from agent_py_agent.agent.settings.model_profiles import (
 )
 from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError
 from agent_py_agent.agent.settings.parameter_changes import parameter_history
-from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 from agent_py_agent.cli.chat_parts import tui_model_menu
 from agent_py_agent.cli.chat_parts.control_runtime import _command_text
 

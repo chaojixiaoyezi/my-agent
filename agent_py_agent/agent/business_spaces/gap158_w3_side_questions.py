@@ -16,12 +16,12 @@ from ..conversation.auxiliary_model_call import (
     AuxiliaryModelCallRequest,
     generate_auxiliary_model_response,
 )
+from ..conversation.model_execution_scope import selected_model_scope
 from ..plugin_host.errors import HostAPIError
 from ..settings.model_profiles import selected_model_config
 from ..settings.model_scope import (
     model_dependencies_scope,
     prepare_model_dependencies,
-    selected_model_scope,
 )
 from .v13_store import _page_rows, v13_store_for
 

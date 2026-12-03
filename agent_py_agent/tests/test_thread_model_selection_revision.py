@@ -7,13 +7,13 @@ from dataclasses import replace
 
 import pytest
 
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.settings.thread_model_selection import (
     SUBAGENT_MODEL_ADVICE_KEY,
-    execute_local_model_operation,
     thread_model_profile_id,
 )
 from agent_py_agent.tests.test_model_profiles import add

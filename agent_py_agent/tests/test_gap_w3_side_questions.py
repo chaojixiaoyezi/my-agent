@@ -314,7 +314,8 @@ def test_bounded_pagination_pruning_and_ring_restart_overflow(w3_api, monkeypatc
 
 
 def test_fresh_context_and_explicit_profile_do_not_leak(w3_api, monkeypatch):
-    from agent_py_agent.agent.settings.model_scope import _BINDINGS, selected_model_scope
+    from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
+    from agent_py_agent.agent.settings.model_scope import _BINDINGS
     from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
     from agent_py_agent.tests.test_model_profiles import add
 
@@ -346,7 +347,7 @@ def test_auxiliary_backend_accepts_side_question(w3_api):
         AuxiliaryModelCallRequest,
         generate_auxiliary_model_response,
     )
-    from agent_py_agent.agent.settings.model_scope import selected_model_scope
+    from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 
     api = w3_api
     with selected_model_scope(api.agent, thread_id=api.tid, active=False, initialize_thread=False):

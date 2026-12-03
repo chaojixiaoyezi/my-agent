@@ -5,6 +5,7 @@ from uuid import uuid4
 
 import pytest
 
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.settings.model_profiles import (
     ModelProfileError,
     execute_model_profile_operation,
@@ -16,10 +17,7 @@ from agent_py_agent.agent.settings.shared_model_catalog import (
     set_shared_profile,
     shared_catalog_path,
 )
-from agent_py_agent.agent.settings.thread_model_selection import (
-    execute_local_model_operation,
-    thread_model_config,
-)
+from agent_py_agent.agent.settings.thread_model_selection import thread_model_config
 from agent_py_agent.tests.test_model_profiles import Host, add
 from agent_py_agent.tests.test_shared_model_catalog import admin_host
 from agent_py_agent.tests.test_thread_model_selection import host_with_store

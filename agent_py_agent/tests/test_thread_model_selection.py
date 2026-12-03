@@ -8,6 +8,10 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    execute_local_model_operation,
+    selected_model_scope,
+)
 from agent_py_agent.agent.conversation.models import ConversationThread
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import request_context
@@ -19,10 +23,9 @@ from agent_py_agent.agent.settings.model_profiles import (
     model_profiles_path,
     read_model_profiles,
 )
-from agent_py_agent.agent.settings.model_scope import active_thread_model_name, selected_model_scope
+from agent_py_agent.agent.settings.model_scope import active_thread_model_name
 from agent_py_agent.agent.settings.thread_model_selection import (
     default_model_profile_id,
-    execute_local_model_operation,
     thread_model_config,
     thread_model_fingerprint,
     thread_model_profile_id,

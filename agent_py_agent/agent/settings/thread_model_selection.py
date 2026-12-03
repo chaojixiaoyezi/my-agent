@@ -76,42 +76,6 @@ def default_model_profile_id_for_home(home_paths: object) -> str:
     return read_model_profiles(model_profiles_path(home_paths))["selected"]
 
 
-# LLM: 本地 TUI 复用 chat/local-agent 正式身份；只有查看附带执行状态，保存回执不依赖该慢观察。
-#   向量模型三个操作（embedding_list/select/off）是全局设置，不属于会话，交给 settings.embedding_selection，与 Gateway 同一入口。
-# 函数用途: 用本地 session_id 进入与 Gateway 相同的会话模型管理逻辑。
-def execute_local_model_operation(agent: object, session_id: str, operation: str, payload: dict) -> dict:
-    from ..contracts.local_channel import LOCAL_AGENT_USER_ID, LOCAL_CHAT_CHANNEL
-    from .auxiliary_model_selection import (
-        AUXILIARY_MODEL_OPERATIONS,
-        execute_auxiliary_model_operation,
-    )
-    from .embedding_selection import EMBEDDING_OPERATIONS, execute_embedding_operation
-    from .model_profiles import execute_model_profile_operation
-
-    if operation in EMBEDDING_OPERATIONS:
-        return execute_embedding_operation(agent, operation, payload)
-    if operation in AUXILIARY_MODEL_OPERATIONS:
-        return execute_auxiliary_model_operation(agent, operation, payload)
-    store = getattr(agent, "conversation_store", None)
-    if store is None or not str(session_id).strip():
-        raise ModelProfileError("模型选择需要可用的本地会话存储与会话编号。")
-    home = agent.home_paths
-    thread = store.threads.get_or_create({
-        "canonical_user_id": LOCAL_AGENT_USER_ID, "channel": LOCAL_CHAT_CHANNEL,
-        "channel_conversation_id": session_id, "channel_user_id": LOCAL_AGENT_USER_ID,
-        "owner_id": getattr(home, "owner_id", ""),
-        "owner_home": str(getattr(home, "owner_home_dir", "")), "title": "会话设置",
-    })
-    from .model_scope import thread_model_execution_status
-
-    result = execute_model_profile_operation(agent, operation, payload, thread_id=thread.thread_id)
-    if operation == "list":
-        result["model_execution"] = thread_model_execution_status(agent, thread.thread_id)
-    if operation == "select":
-        result.update(adoption_status="pending")
-    return result
-
-
 # LLM: 调用方必须先用认证 channel binding 解析 thread；再次校验宿主 owner 防止误传其他用户的 store/thread。
 # 函数用途: 拒绝跨用户会话引用；旧记录缺 owner 字段保持由已认证存储边界约束。
 def _require_owner(agent: object, thread: object) -> None:

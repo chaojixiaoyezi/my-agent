@@ -5,12 +5,12 @@ import math
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from ..conversation.model_execution_scope import thread_model_execution_status
 from ..conversation.session_tasks import SESSION_TASK_TERMINAL_STATUSES
 from ..llm_scale import hot_path
 from ..plugin_host.errors import HostAPIError
 from ..settings.config_io import load_simple_yaml
 from ..settings.model_profiles import ModelProfileError, selected_model_config
-from ..settings.model_scope import thread_model_execution_status
 from ..settings.parameter_changes import ChangeOrigin, WritePaths, reset_parameter, set_parameter
 from ..settings.parameter_registry import parameter_registry
 from ..settings.thread_model_selection import default_model_profile_id, thread_model_profile_id

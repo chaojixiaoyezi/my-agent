@@ -1904,7 +1904,7 @@ def _execute_context_control(
         owner_agent = _request_agent_for_scope(base_agent, scope)
         store = owner_agent.conversation_store
         thread = _conversation_thread_for_scope(store, scope)
-        from ..settings.model_scope import selected_model_scope
+        from ..conversation.model_execution_scope import selected_model_scope
 
         with selected_model_scope(owner_agent, thread_id=thread.thread_id if thread else "", active=False):
             usage = inspect_conversation_context(owner_agent, store, thread)
@@ -2049,7 +2049,7 @@ def _execute_registered_compact_control(
         from ..backends.provider_headers import provider_runtime_scope
         from ..conversation.compact import load_conversation_compact_source
         from ..conversation.compact_scope import THREAD_COMPACT_SCOPE
-        from ..settings.model_scope import selected_model_scope
+        from ..conversation.model_execution_scope import selected_model_scope
 
         with (
             gateway_slow_control_action_scope(config=getattr(owner_agent, "config", None)),

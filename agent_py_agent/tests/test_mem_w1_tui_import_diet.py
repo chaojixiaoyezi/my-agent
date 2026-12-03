@@ -26,6 +26,7 @@ _SERVER_ONLY_MODULES = (
     "agent_py_agent.agent.capability",
     "agent_py_agent.agent.memory_archive",
     "agent_py_agent.agent.settings.model_profiles",
+    "agent_py_agent.agent.conversation.model_execution_scope",
     "agent_py_agent.agent.settings.thread_model_selection",
 )
 
@@ -71,7 +72,7 @@ def test_tui_transcript_schema_matches_server_constant():
 # LLM: Gateway 瘦客户端只发认证请求；本地模式抛出的 ModelProfileError 仍要映射成固定 ok=False 文案。
 # 函数用途: 核对模型菜单在两种模式下的返回值与错误映射不变。
 def test_model_menu_request_keeps_gateway_and_local_error_semantics(monkeypatch):
-    from agent_py_agent.agent.settings import thread_model_selection
+    from agent_py_agent.agent.conversation import model_execution_scope
     from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError
 
     class _GatewayClient:
@@ -87,7 +88,7 @@ def test_model_menu_request_keeps_gateway_and_local_error_semantics(monkeypatch)
     def _raise(*_args, **_kwargs):
         raise ModelProfileError("模型配置结构无效。")
 
-    monkeypatch.setattr(thread_model_selection, "execute_local_model_operation", _raise)
+    monkeypatch.setattr(model_execution_scope, "execute_local_model_operation", _raise)
     assert tui_model_menu._request_data_sync(object(), "s1", "list", {}) == {"ok": False, "message": "模型配置结构无效。"}
 
 

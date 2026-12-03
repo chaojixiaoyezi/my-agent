@@ -4,12 +4,12 @@ from contextvars import copy_context
 
 import pytest
 
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.settings.model_profiles import selected_model_config
 from agent_py_agent.agent.settings.model_scope import (
     active_thread_model_name,
     model_dependencies_scope,
     prepare_model_dependencies,
-    selected_model_scope,
 )
 from agent_py_agent.tests.test_model_profiles import Host, add
 

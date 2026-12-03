@@ -112,7 +112,7 @@ def _request_data_sync(agent, session_id: str, operation: str, payload: dict) ->
             return agent.request_models(session_id=session_id, operation=operation, payload={
                 **payload, "metadata": {**(payload.get("metadata") or {}),
                     "client_capabilities": {"tui_streaming": True}}})
-        from ...agent.settings.thread_model_selection import execute_local_model_operation
+        from ...agent.conversation.model_execution_scope import execute_local_model_operation
 
         return execute_local_model_operation(agent, session_id, operation, payload)
     except ModelProfileError as exc:

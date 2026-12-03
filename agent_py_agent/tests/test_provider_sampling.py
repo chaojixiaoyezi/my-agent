@@ -14,6 +14,7 @@ from agent_py_agent.agent.backends.sampling import (
     uses_deepseek_flash_sampling,
     validate_top_p,
 )
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.settings.config import AgentConfig, normalize_agent_config
 from agent_py_agent.agent.settings.model_profiles import (
@@ -22,7 +23,7 @@ from agent_py_agent.agent.settings.model_profiles import (
     selected_model_config,
 )
 from agent_py_agent.agent.settings.model_provider_schema import migrate_v1
-from agent_py_agent.agent.settings.model_scope import _profile_backend, selected_model_scope
+from agent_py_agent.agent.settings.model_scope import _profile_backend
 from agent_py_agent.agent.settings.services.runtime_config_task import (
     apply_task_runtime_config_overlay,
 )

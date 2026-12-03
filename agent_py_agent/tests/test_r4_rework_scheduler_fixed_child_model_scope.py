@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.create_policy import create_task_attributes
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.conversation.runtime import _run_params, _run_request
 from agent_py_agent.agent.runtime_context import (
     restore_current_subagent_context,
@@ -16,7 +17,6 @@ from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.agent.settings.decision_settings_schema import CHILD_MODEL_CANDIDATES_KEY
 from agent_py_agent.agent.settings.model_profiles import ModelProfileError
 from agent_py_agent.agent.settings.model_scope import current_model_selection
-from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 from agent_py_agent.agent.subagents.manager import SubAgentManager
 from agent_py_agent.tests.test_decision_settings import patch
 from agent_py_agent.tests.test_model_profiles import add

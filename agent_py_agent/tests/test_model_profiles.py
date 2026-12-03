@@ -15,6 +15,10 @@ import pytest
 
 from agent_py_agent.agent.agent_core.model.context_window import resolve_model_context_window_tokens
 from agent_py_agent.agent.backends import get_backend
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    execute_local_model_operation,
+    selected_model_scope,
+)
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.gateway_parts import model_control_cards as cards
 from agent_py_agent.agent.settings.config import AgentConfig
@@ -41,14 +45,11 @@ from agent_py_agent.agent.settings.model_provider_schema import (
     validate_model,
     validate_provider,
 )
-from agent_py_agent.agent.settings.model_scope import ModelScopedAttribute, selected_model_scope
+from agent_py_agent.agent.settings.model_scope import ModelScopedAttribute
 from agent_py_agent.agent.settings.services.runtime_config_task import (
     apply_task_runtime_config_overlay,
 )
-from agent_py_agent.agent.settings.thread_model_selection import (
-    execute_local_model_operation,
-    thread_model_config,
-)
+from agent_py_agent.agent.settings.thread_model_selection import thread_model_config
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.cli.chat_parts import tui_provider_menu as tui
 

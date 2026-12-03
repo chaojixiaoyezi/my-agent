@@ -773,13 +773,13 @@ def execution_run(agent, request) -> dict | None:
 # 函数用途: 为后台执行绑定原模型依赖，并将模型选择来源与实际执行线程分开记录。
 @contextmanager
 def scheduled_model_scope(agent, thread, request):
+    from ..conversation.model_execution_scope import selected_model_scope
     from ..settings.model_profiles import selected_model_config
     from ..settings.model_scope import (
         ModelSelectionSnapshot,
         model_dependencies_scope,
         model_selection_snapshot,
         prepare_model_dependencies,
-        selected_model_scope,
     )
     from ..settings.thread_model_selection import _require_owner
 

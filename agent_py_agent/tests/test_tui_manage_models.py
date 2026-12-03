@@ -8,6 +8,7 @@ from prompt_toolkit.application import create_app_session
 from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
+from agent_py_agent.agent.conversation.model_execution_scope import execute_local_model_operation
 from agent_py_agent.agent.settings import model_provider_network as network
 from agent_py_agent.agent.settings.model_profiles import (
     execute_model_profile_operation,
@@ -15,7 +16,6 @@ from agent_py_agent.agent.settings.model_profiles import (
     read_model_profiles,
 )
 from agent_py_agent.agent.settings.shared_model_catalog import initial_profile_key
-from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 from agent_py_agent.cli.chat_parts.tui_ui_setup import make_tui_app
 from agent_py_agent.tests.test_thread_model_selection import host_with_store

@@ -9,6 +9,10 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.orchestration.background import dispatch
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    execute_local_model_operation,
+    selected_model_scope,
+)
 from agent_py_agent.agent.gateway_model_adoption import GatewayModelAdoption
 from agent_py_agent.agent.gateway_model_observation import GatewayModelObservation
 from agent_py_agent.agent.settings.model_profiles import (
@@ -20,9 +24,7 @@ from agent_py_agent.agent.settings.model_scope import (
     current_model_selection,
     model_dependencies_scope,
     prepare_model_dependencies,
-    selected_model_scope,
 )
-from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 from agent_py_agent.tests.test_model_profiles import add
 from agent_py_agent.tests.test_thread_model_selection import host_with_store
 

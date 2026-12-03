@@ -928,6 +928,7 @@ def test_host_compact_batch_scope_and_global_authority(governance):
 # 函数用途: 核预检与主回合共享冻结比例，不因管理员中途更改而漂移。
 def test_outer_model_scope_freezes_preflight_policy(conversation, tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.runtime.context_compactor import runtime_compact_policy
+    from agent_py_agent.agent.conversation import model_execution_scope
     from agent_py_agent.agent.settings import model_scope
     from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
 
@@ -943,9 +944,9 @@ def test_outer_model_scope_freezes_preflight_policy(conversation, tmp_path, monk
     agent.conversation_store = store
     agent.home_paths = SimpleNamespace(owner_home_dir=tmp_path, config_dir=tmp_path / "config")
     thread_model_profile_id(agent, row.thread_id)
-    monkeypatch.setattr(model_scope, "selected_model_config", lambda a, **_: a.config)
-    monkeypatch.setattr(model_scope, "prepare_model_dependencies", lambda a, c, **_: model_scope.ModelScopeDependencies(a, (("config", c),)))
-    with model_scope.selected_model_scope(agent, thread_id=row.thread_id):
+    monkeypatch.setattr(model_execution_scope, "selected_model_config", lambda a, **_: a.config)
+    monkeypatch.setattr(model_execution_scope, "prepare_model_dependencies", lambda a, c, **_: model_scope.ModelScopeDependencies(a, (("config", c),)))
+    with model_execution_scope.selected_model_scope(agent, thread_id=row.thread_id):
         assert runtime_compact_policy(agent, thread=row).trigger_percent == 80
         agent.config.memory_compact_trigger_percent = 90
         assert runtime_compact_policy(agent, thread=row).trigger_percent == 80

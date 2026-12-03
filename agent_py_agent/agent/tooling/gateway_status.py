@@ -185,7 +185,7 @@ class GatewayStatusTool(BaseTool):
         current = getattr(self.agent, "_current_run_params", None)
         thread_id = str((getattr(current, "task_attributes", None) or {}).get("conversation_thread_id") or "")
         if thread_id:
-            from ..settings.model_scope import thread_model_execution_status
+            from ..conversation.model_execution_scope import thread_model_execution_status
 
             snapshot["model_selection"] = thread_model_execution_status(self.agent, thread_id)
             last = (snapshot["model_selection"] or {}).get("last_request") if isinstance(snapshot["model_selection"], dict) else None

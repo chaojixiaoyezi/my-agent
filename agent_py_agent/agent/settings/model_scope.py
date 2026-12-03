@@ -10,10 +10,10 @@ import time
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from copy import copy
-from dataclasses import asdict, dataclass, field, replace
+from dataclasses import asdict, dataclass, field
+from typing import TypedDict
 
 from .defaults import config_value_or_default
-from .model_profiles import selected_model_config
 
 _BINDINGS: ContextVar[dict | None] = ContextVar("model_profile_bindings", default=None)
 _CACHE_LOCK = threading.Lock()
@@ -26,6 +26,31 @@ def active_thread_model_name(agent: object, thread_id: str) -> str:
     with _CACHE_LOCK:
         rows = getattr(agent, "_model_profile_live_names", {}).get(thread_id, {})
         return next(reversed(rows.values()), "") if rows else ""
+
+
+class ActiveModelSelection(TypedDict):
+    model_name: str
+    backend: str
+    profile_id: str
+    selection_revision: int | None
+    explicit_revision: int | None
+    adopted_at: float | None
+    selection_source: str | None
+    selection_thread_id: str
+    scheduler_run_id: str | None
+
+
+def active_thread_model_selection(agent: object, thread_id: str) -> ActiveModelSelection | None:
+    """复制最近仍在活动的会话绑定，用于状态投影。"""
+    with _CACHE_LOCK:
+        rows: dict[object, ActiveModelSelection] = getattr(agent, "_model_profile_live_selections", {}).get(thread_id, {})
+        return next(reversed(rows.values())).copy() if rows else None
+
+
+def bound_model_thread_id(agent: object) -> str | None:
+    """读取当前执行上下文的绑定线程。空串表示已绑定但未指定会话。"""
+    row = (_BINDINGS.get() or {}).get(id(agent))
+    return row[3] if row is not None and row[0] is agent else None
 
 
 # LLM: 未进入作用域时保持原 instance 属性语义；作用域只覆盖工作片依赖，不替换存储和执行身份。
@@ -304,89 +329,3 @@ def activate_model_dependencies(agent: object, dependencies: ModelScopeDependenc
         raise RuntimeError("当前执行片没有可绑定的模型依赖范围。")
     lifetime.stack.enter_context(model_dependencies_scope(agent, dependencies, thread_id=thread_id, active=True))
     lifetime.stack.enter_context(foreground_model_scope(agent.backend))
-
-
-# LLM: 执行默认沿原模型迁移；initialize_thread=False只读旧空选择并借默认模型，不写线程或宣称已采用版本。
-# 函数用途: 绑定同源模型/压缩快照；只读维护可先核容量，退出恢复依赖，不新建MCP。
-@contextmanager
-def selected_model_scope(agent: object, *, inherited: bool = False, thread_id: str = "", active: bool = True,
-                         initialize_thread: bool = True):
-    bound = (_BINDINGS.get() or {}).get(id(agent))
-    # 隐式依赖读取和同线程重入保留冻结对象；显式跨线程必须新建一层并用 token 恢复。
-    if (not isinstance(getattr(type(agent), "config", None), ModelScopedAttribute)
-            or bound is not None and bound[0] is agent and (not thread_id or bound[3] == thread_id)):
-        yield
-        return
-    from .thread_model_selection import (
-        _require_owner,
-        default_model_profile_id,
-        thread_model_profile_id,
-    )
-
-    selection = None
-    if thread_id and not inherited:
-        if initialize_thread:
-            thread_model_profile_id(agent, thread_id)
-        thread = agent.conversation_store.threads.load(thread_id)
-        if thread is None:
-            from .model_profiles import ModelProfileError
-
-            raise ModelProfileError("当前模型选择所属会话已不存在。")
-        _require_owner(agent, thread)
-        model_config = selected_model_config(agent, profile_id=thread.model_profile_id or default_model_profile_id(agent))
-        if thread.model_profile_id:
-            selection = model_selection_snapshot(thread, model_config)
-    else:
-        model_config = agent.config if inherited else selected_model_config(agent)
-    dependencies = prepare_model_dependencies(agent, model_config, inherited=inherited)
-    assert dependencies is not None
-    dependencies = replace(dependencies, selection=selection)
-    with model_dependencies_scope(agent, dependencies, thread_id=thread_id, active=active), ExitStack() as stack:
-        if selection is not None:
-            from ..conversation.compact_threshold_policy import compact_policy_scope
-
-            stack.enter_context(compact_policy_scope(agent, thread))
-        yield
-
-
-# LLM: 状态只投影 canonical 选择与活动依赖；定时继承读原会话，固定策略不等待会话选模，实际请求版本仍在调用账。
-# 函数用途: 展示执行来源、绑定模型与待采用版本；跨线程读取不改配置，bound 不声称供应商已收到。
-def thread_model_execution_status(agent: object, thread_id: str) -> dict:
-    from ..conversation.agent_activity import main_activity_metadata
-    from .model_selection_status import latest_thread_model_call
-    from .thread_model_selection import _require_owner
-
-    thread = agent.conversation_store.threads.load(thread_id)
-    if thread is None:
-        return {"state": "unavailable", "reason_code": "THREAD_NOT_FOUND"}
-    _require_owner(agent, thread)
-    with _CACHE_LOCK:
-        rows = getattr(agent, "_model_profile_live_selections", {}).get(thread_id, {})
-        bound = dict(next(reversed(rows.values()))) if rows else None
-    selected = {"profile_id": thread.model_profile_id, "revision": thread.model_selection_revision,
-                "source": thread.model_selection_source, "selected_at": thread.model_selection_selected_at}
-    pending = None
-    if bound is not None and bound.get("selection_source") == "scheduler_fixed":
-        selected = {"profile_id": bound["profile_id"], "revision": bound["selection_revision"],
-                    "source": "scheduler_fixed", "selected_at": None}
-        pending = False
-    elif bound is not None and bound["explicit_revision"] is not None:
-        source_id = bound.get("selection_thread_id") or thread_id
-        source = thread if source_id == thread_id else agent.conversation_store.threads.load(source_id)
-        if source is not None:
-            _require_owner(agent, source)
-            selected = {"profile_id": source.model_profile_id, "revision": source.model_selection_revision,
-                        "source": source.model_selection_source, "selected_at": source.model_selection_selected_at}
-            pending = source.model_selection_last_explicit_revision > bound["explicit_revision"]
-    last_request = latest_thread_model_call(agent, thread_id)
-    activity = main_activity_metadata(agent, thread_id, task_id=str((last_request or {}).get("task_id") or ""),
-                                     bound_at=float((bound or {}).get("adopted_at") or 0)) if bound else {}
-    return {
-        "thread_id": thread_id,
-        "selected": selected,
-        "bound": bound,
-        "pending": pending,
-        "pending_reason": "next_request_boundary" if pending else "",
-        "activity": activity,
-        "last_request": last_request,
-    }

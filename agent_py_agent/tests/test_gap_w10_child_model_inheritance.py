@@ -15,6 +15,7 @@ import pytest
 from agent_py_agent.agent.agent_core.orchestration.create_policy import create_task_attributes
 from agent_py_agent.agent.agent_core.subagent.model_selection import canonical_subagent_model_scope
 from agent_py_agent.agent.conversation.agent_thread import ensure_subagent_thread
+from agent_py_agent.agent.conversation.model_execution_scope import selected_model_scope
 from agent_py_agent.agent.settings.model_profiles import (
     ModelProfileError,
     execute_model_profile_operation,
@@ -25,7 +26,6 @@ from agent_py_agent.agent.settings.model_profiles import (
 from agent_py_agent.agent.settings.model_scope import (
     model_dependencies_scope,
     prepare_model_dependencies,
-    selected_model_scope,
 )
 from agent_py_agent.tests.test_decision_subagent import prepared  # noqa: F401
 from agent_py_agent.tests.test_model_profiles import Host, add
@@ -37,7 +37,9 @@ def family(tmp_path, monkeypatch):
     monkeypatch.setattr("agent_py_agent.agent.backends.get_backend", lambda kind, cfg: SimpleNamespace(model_name=cfg.model_name))
     host = host_with_store(tmp_path)
     explicit, default, later = [add(host, model_name=name)[0] for name in ("parent", "default", "later")]
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
 
     tid = execute_local_model_operation(host, "parent-session", "select", {"profile_id": explicit})["thread_id"]
     host._current_run_params = SimpleNamespace(task_attributes={"conversation_thread_id": tid})

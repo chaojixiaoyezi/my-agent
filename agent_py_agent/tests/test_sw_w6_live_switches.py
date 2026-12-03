@@ -624,8 +624,10 @@ def test_run_start_does_not_prepare_tools_for_scoped_restriction(tmp_path, monke
 # LLM: 真实管理入口只写隔离目录中的离线档案与会话选择，不替换模型解析或配置刷新。
 # 函数用途: 为投影回归保存并选中可由正常Agent回合使用的Echo模型。
 def _select_live_switch_echo_profile(agent):
+    from agent_py_agent.agent.conversation.model_execution_scope import (
+        execute_local_model_operation,
+    )
     from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
-    from agent_py_agent.agent.settings.thread_model_selection import execute_local_model_operation
 
     profile_id = str(uuid4())
     added = execute_model_profile_operation(agent, "add", {"profile_id": profile_id, "profile": {
