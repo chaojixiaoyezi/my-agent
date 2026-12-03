@@ -1910,9 +1910,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
 
     # 生产入口已发射并有独立恢复动作的错误。
     ErrorContract(
-        code="EVENT_SOURCE_BACKPRESSURE", category="resource", retryable=False,
-        recommended_action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION.value,
-        recovery_hint="事件源积压达到限额；核查原源队列与消费游标，等待容量后恢复。",
+        code="EVENT_SOURCE_BACKPRESSURE", category="resource", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="当前订阅批次的待处理队列或去重回执已满，本次未登记或排入新事件。"
+                      "保留原请求的 message_id、ingress_id、正文及已有的 source_owner_cursor，有界退避重投。"
+                      "已受理或达到重投上限时停止重投，按原编号核对回执。",
     ),
     ErrorContract(
         code="EVENT_SOURCE_INDEX_EPOCH_CHANGED", category="state", retryable=False,

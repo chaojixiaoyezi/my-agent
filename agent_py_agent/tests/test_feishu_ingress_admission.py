@@ -15,6 +15,8 @@ from agent_py_agent.agent.adapter.feishu_mentions import bot_mention_decision
 from agent_py_agent.agent.adapter.feishu_ws import FeishuWsClient
 from agent_py_agent.agent.adapter.manager import ChannelManager, GatewayAskSubmission
 from agent_py_agent.agent.adapter.protocol import FeishuEventDisposition, FeishuRetryableEventError
+from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+from agent_py_agent.agent.contracts.recovery import RecoveryAction
 
 
 # LLM: 人类样本显式携带官方sender_type=user；负例须主动移除/更改，不让fixture默认覆盖未知或bot身份。
@@ -104,16 +106,29 @@ def test_ws_inflight_claim_is_exclusive_and_uncommitted():
     assert len(seen) == 1
 
 
-def test_rejected_ingress_callback_is_retryable_not_seen_done():
-    accepted, seen = [False], []
-    adapter = _adapter(lambda message: seen.append(message) or accepted[0])
+def test_rejected_ingress_callback_is_retryable_not_seen_done(tmp_path):
+    manager = ChannelManager(delivery_state_dir=tmp_path / 'transport')
+    adapter = _adapter(manager.route_message)
     client = FeishuWsClient(app_id='synthetic', app_secret='synthetic', on_payload=adapter._handle_feishu_event)
     event = _sdk(_payload())
-    with pytest.raises(FeishuRetryableEventError, match='FEISHU_INGRESS_UNAVAILABLE'):
+    store = manager._delivery_worker.store
+    try:
+        with pytest.raises(FeishuRetryableEventError, match='FEISHU_INGRESS_UNAVAILABLE') as failed:
+            client._handle_event(event)
+        assert not client._inflight_ids and not client._seen_ids
+        assert store.records() == []
+        contract = error_contract(failed.value.reason_code)
+        assert contract.code == failed.value.reason_code and contract.retryable is True
+        assert contract.recommended_action == RecoveryAction.RETRY_AFTER_BACKOFF.value
+        assert 'message_id' in contract.recovery_hint
+
+        manager.register_adapter(adapter)
         client._handle_event(event)
-    accepted[0] = True
-    client._handle_event(event)
-    assert len(seen) == 2
+        client._handle_event(event)
+        assert client._seen_ids == {'om_synthetic'}
+        assert [record.provider_message_id for record in store.records()] == ['om_synthetic']
+    finally:
+        store.close()
 
 
 def test_callback_exception_after_original_ingress_accept_reuses_same_row_once():
@@ -132,11 +147,13 @@ def test_callback_exception_after_original_ingress_accept_reuses_same_row_once()
     adapter._get_tenant_access_token = lambda: None
     client = FeishuWsClient(app_id='synthetic', app_secret='synthetic', on_payload=adapter._handle_feishu_event)
     event = _sdk(_payload())
-    with pytest.raises(FeishuRetryableEventError):
+    with pytest.raises(FeishuRetryableEventError, match='FEISHU_INGRESS_UNAVAILABLE'):
         client._handle_event(event)
+    assert not client._inflight_ids and not client._seen_ids
+    original, = manager._delivery_worker.store.records()
     client._handle_event(event)
     rows = manager._delivery_worker.store.records()
-    assert len(rows) == 1
+    assert [row.ingress_id for row in rows] == [original.ingress_id]
     submitted = []
     manager._submit_gateway_payload = lambda _body, message: submitted.append(message.message_id) or GatewayAskSubmission('gw_test')
     manager._delivery_worker._process_record(rows[0], time.time())

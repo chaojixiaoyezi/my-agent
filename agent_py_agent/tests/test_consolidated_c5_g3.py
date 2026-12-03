@@ -27,6 +27,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import Mock
+from urllib.error import HTTPError
 
 import pytest
 
@@ -40,6 +41,8 @@ from agent_py_agent.agent.agent_core.orchestration.create_policy import create_r
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.common.global_write_commit import GlobalWriteCommitUnavailable
+from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+from agent_py_agent.agent.contracts.recovery import RecoveryAction
 from agent_py_agent.agent.conversation import (
     ConversationStore,
 )
@@ -604,8 +607,8 @@ def test_promotion_failure_does_not_publish_first_or_final_page_cursor(tmp_path,
 
 # === Source: agent_py_agent/tests/test_r9_feishu_user_event_sources.py ===
 
-def user_schedule():
-    value = schedule()
+def user_schedule(*, capacity=16):
+    value = schedule(capacity=capacity)
     value['source'].update(app_id='receiver', chat_id='group', sender_type='user', sender_id_type='open_id',
         sender_ids=['member'], proofs=[{'sender_id': 'member', 'source_message_id': 'source-message'}])
     return normalize_event_schedule(value)
@@ -624,10 +627,10 @@ def user_read(token, path, **kwargs):
     return result
 
 
-def repo_with_job(tmp_path):
+def repo_with_job(tmp_path, *, capacity=16):
     repo = SchedulerRepository(tmp_path / 'scheduler', owner_provider='feishu', owner_kind='group', owner_id='feishu/groups/group')
     job = repo.create_job(SchedulerJobCreateRequest(name='指定成员', prompt='按原条件研判', thread_id='thread-source',
-        schedule=user_schedule(), creator={'channel': 'feishu', 'actor_id': 'owner'}, source_request_id='synthetic',
+        schedule=user_schedule(capacity=capacity), creator={'channel': 'feishu', 'actor_id': 'owner'}, source_request_id='synthetic',
         delivery={'mode': 'origin', 'reply_policy': 'explicit'}))[0]
     return repo, job
 
@@ -707,7 +710,7 @@ def test_real_observation_http_probe_register_replay_and_lease_release(tmp_path,
     paths = gateway_paths(base)
     base.scheduler_repository.due_index.mark_source_discovery_complete()
     owner = resolve_owner_home(base.home_paths.root, OwnerIdentity.provider_group('feishu', 'group'))
-    repo, job = repo_with_job(tmp_path)
+    repo, job = repo_with_job(tmp_path, capacity=1)
     owner.scheduler_dir.mkdir(parents=True, exist_ok=True)
     (owner.scheduler_dir / 'store.json').write_bytes(repo.store_path.read_bytes())
     scoped = host()
@@ -735,12 +738,29 @@ def test_real_observation_http_probe_register_replay_and_lease_release(tmp_path,
         body = observation()
         assert transport.submit_channel_observation(manager, body, probe_only=True)['reason_code'] == 'EVENT_SOURCE_INTEREST_ONLY'
         assert repo.get_job(job['job_id'])['event_source_state']['']['pending'] == []
+        previous = {**body, 'message_id': 'previous-message', 'ingress_id': 'previous-ingress'}
+        assert repo.accept_source_event(previous)['status'] == 'accepted'
+        before = repo.store_path.read_bytes()
+        with pytest.raises(HTTPError) as rejected:
+            transport.submit_channel_observation(manager, body)
+        with rejected.value as response:
+            assert response.code == 503
+            receipt = json.load(response)
+        assert receipt == {'status': 'retryable', 'reason_code': 'EVENT_SOURCE_BACKPRESSURE'}
+        assert repo.store_path.read_bytes() == before
+        contract = error_contract(receipt['reason_code'])
+        assert contract.code == receipt['reason_code'] and contract.retryable is True
+        assert contract.recommended_action == RecoveryAction.RETRY_AFTER_BACKOFF.value
+        assert all(field in contract.recovery_hint for field in ('message_id', 'ingress_id', 'source_owner_cursor'))
+        assert repo.reserve_event_runs()[0]['event_batch'] == [previous]
         assert transport.submit_channel_observation(manager, body)['reason_code'] == 'EVENT_SOURCE_REGISTERED'
         assert transport.submit_channel_observation(manager, body)['reason_code'] == 'EVENT_SOURCE_DUPLICATE'
+        pending = repo.get_job(job['job_id'])['event_source_state']['']['pending']
+        assert [(row['message_id'], row['ingress_id']) for row in pending] == [(body['message_id'], body['ingress_id'])]
         monkeypatch.setattr(facts, '_read', lambda *_a, **_kw: (_ for _ in ()).throw(OSError('synthetic')))
         with pytest.raises(OSError):
             transport.submit_channel_observation(manager, body)
-        assert leases == ['open', 'close'] * 4
+        assert leases == ['open', 'close'] * 5
     finally:
         server.stop()
 

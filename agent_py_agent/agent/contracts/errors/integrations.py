@@ -1060,9 +1060,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         recovery_hint="飞书群租户身份无法确认；核对当前应用和原群的可信租户绑定。",
     ),
     ErrorContract(
-        code="FEISHU_INGRESS_UNAVAILABLE", category="state", retryable=False,
-        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint="飞书入站处理器未就绪；查看原网关和应用事件接收状态，按原事件标识核对重试。",
+        code="FEISHU_INGRESS_UNAVAILABLE", category="state", retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="入站处理未返回明确受理回执，运输未标记完成，入站记录或业务动作可能已产生。"
+                      "确认尚未受理时，只由飞书以同一 message_id 有界退避重投。"
+                      "已受理、效果未明或达到重投上限时，按原编号核对入站和效果回执，勿手工补发。",
     ),
     ErrorContract(
         code="FEISHU_PROVIDER_HTTP_REJECTED", category="network", retryable=False,
