@@ -10,6 +10,7 @@ import threading
 from collections import OrderedDict
 from pathlib import Path
 
+from ..settings.parameter_metadata import metadata_keys
 from .config import (
     CapabilityConfig,
     _config_stat_key,
@@ -24,17 +25,8 @@ _LEGACY_WARNING_CACHE_LOCK = threading.RLock()
 # 旧能力配置告警去重缓存的最大条目数。
 _LEGACY_WARNING_CACHE_MAX_SIZE = 64
 
-DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS = frozenset({
-    "command_approval_filter_enabled", "target_scope_policy_enabled",
-})
-DEPLOYMENT_CAPABILITY_KEYS = DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS | frozenset({
-    "owner_default_permission_mode", "tool_approval_timeout_seconds", "feishu_cli_backend_enabled",
-    "feishu_user_oauth_enabled", "feishu_oauth_redirect_uri", "feishu_oauth_scopes",
-    "im_model_cards_enabled",
-    "im_group_authorization_required", "feishu_bot_subscriptions_enabled",
-    "feishu_user_subscriptions_enabled",
-    "feishu_cloud_verify_sheet_writes_enabled",
-})
+DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS = metadata_keys(CapabilityConfig, "action_policy")
+DEPLOYMENT_CAPABILITY_KEYS = metadata_keys(CapabilityConfig, "host_capability")
 
 
 # LLM: 部署边界只读共享home的配置，owner局部快照不得覆盖；坏配置向上传递，调用方必须失败关闭。

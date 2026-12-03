@@ -285,25 +285,12 @@ def test_strategy_invalid_bounds_never_commit(tmp_path, key, value):
     assert path.read_bytes() == before and not changes.ledger_path(path).exists()
 
 
-# LLM: 开关门禁只接受可静态解析的宿主集合；元数据相等性不能替代字面量约束，集合不能随新增字段自动扩权。
-# 函数用途: 分别锁定宿主容量键的静态名单和部署诊断键的只读元数据。
-def test_host_capacity_keys_are_static_and_match_schema():
+def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
     from agent_py_agent.agent.settings.parameter_registry import (
         _HOST_CAPACITY_KEYS,
         DEPLOYMENT_ONLY_KEYS,
     )
 
-    source = Path(__file__).resolve().parents[1] / "agent" / "settings" / "parameter_registry.py"
-    tree = ast.parse(source.read_text(encoding="utf-8"))
-    declaration = next(node.value for node in tree.body if isinstance(node, ast.Assign)
-                       and any(isinstance(target, ast.Name) and target.id == "_HOST_CAPACITY_KEYS"
-                               for target in node.targets))
-    assert isinstance(declaration, ast.Call)
-    assert isinstance(declaration.func, ast.Name) and declaration.func.id == "frozenset"
-    assert len(declaration.args) == 1 and not declaration.keywords
-    assert isinstance(declaration.args[0], ast.Set)
-    assert all(isinstance(item, ast.Constant) and isinstance(item.value, str)
-               for item in declaration.args[0].elts)
     expected = {
         "gateway_http_listen_backlog", "gateway_http_max_request_workers",
         "gateway_http_max_outstanding_requests", "gateway_http_socket_timeout_seconds",
@@ -324,6 +311,9 @@ def test_host_capacity_keys_are_static_and_match_schema():
         "storage_migration_cpu_budget_percent",
     }
     assert expected == _HOST_CAPACITY_KEYS
+    assert _HOST_CAPACITY_KEYS <= DEPLOYMENT_ONLY_KEYS
+    assert all(parameter_registry()[key].tier == "deployment" and not parameter_registry()[key].writable
+               for key in _HOST_CAPACITY_KEYS)
     diagnostics = {"gateway_exec_stall_seconds", "gateway_exec_stall_cpu_cores"}
     assert diagnostics <= DEPLOYMENT_ONLY_KEYS - _HOST_CAPACITY_KEYS
     assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == expected | diagnostics

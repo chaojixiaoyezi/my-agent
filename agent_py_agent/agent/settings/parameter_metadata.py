@@ -8,29 +8,170 @@
 from __future__ import annotations
 
 import json
+import math
 import re
+from collections.abc import Callable, Mapping
 from dataclasses import fields
 from functools import lru_cache
 from pathlib import Path
 
-from ..backends.reasoning_control import (
-    REASONING_CONTROLS,
-    REASONING_LEVELS,
-    REASONING_UPDATE_ITEM_MODES,
-)
-from ..backends.structured_output_mode import STRUCTURED_OUTPUT_MODES
 from ._memory_coercion import _FIELDS as MEMORY_FIELDS
 from ._memory_coercion import COMPACT_RECOVERY_PERCENT_RANGE, COMPACT_TRIGGER_PERCENT_RANGE
-from .config import AgentConfig
-from .live_switches import LIVE_SWITCH_KEYS
 from .netns_egress_config import (
     NETNS_AUDIT_FLUSH_RANGE,
     NETNS_COMMAND_TIMEOUT_RANGE,
     NETNS_DEPLOYMENT_KEYS,
     NETNS_GATEWAY_PORT_DROP_MODES,
 )
-from .services._normalize import GatewayFieldsService
-from .services.runtime_tool_field_specs import TOOL_INT_FIELDS
+
+FEISHU_LOGIN_USERNAME_POLICIES = ("required", "on_unlock", "optional")
+
+
+def metadata_keys(config_type: type, name: str, value: object = True) -> frozenset[str]:
+    """投影同一个字段声明中的标记，不从展示分类推导写权限。"""
+    return frozenset(item.name for item in fields(config_type) if item.metadata.get(name) == value)
+
+
+def field_metadata(config_type: type, key: str) -> Mapping[str, object]:
+    return config_type.__dataclass_fields__[key].metadata
+
+
+@lru_cache(maxsize=32)
+def normalized_bounds(config_type: type, group: str) -> tuple[tuple[str, tuple], ...]:
+    """字段保留原归一顺序，使并行告警和跨字段规则的先后不漂移。"""
+    members = sorted(
+        (item for item in fields(config_type) if item.metadata.get("normalize_group", (None,))[0] == group),
+        key=lambda item: item.metadata["normalize_group"][1],
+    )
+    return tuple((item.name, item.metadata["bounds"]) for item in members)
+
+
+_STRICT_INT = re.compile(r"-?[0-9]+")
+
+
+def _parse_strict_int(value: object) -> int | None:
+    if isinstance(value, bool):
+        return None
+    text = str(value).strip() if value is not None else ""
+    if not _STRICT_INT.fullmatch(text):
+        return None
+    return int(text)
+
+
+# LLM: 与配置解析同一口径校验有界整数（拒绝布尔、小数与下划线字面量），接受即按原值生效。
+# 函数用途: 生成闭环策略天/秒/上限等整数参数的范围校验器。
+def _int_within(
+    low: int,
+    high: int | None = None,
+    *,
+    message: str,
+) -> Callable[[object], tuple[bool, str, object]]:
+    def validate(value: object) -> tuple[bool, str, object]:
+        number = _parse_strict_int(value)
+        if number is None or number < low or (high is not None and number > high):
+            return False, message, 0
+        return True, "", number
+
+    return validate
+
+
+# LLM: 策略模式等封闭枚举校验，去空白并统一小写，不猜自然语言近似词。
+# 函数用途: 生成枚举字符串校验器（如 observe/autonomous）。
+def _choice(choices: tuple[str, ...]) -> Callable[[object], tuple[bool, str, object]]:
+    allowed = frozenset(choices)
+    label = "/".join(choices)
+
+    def validate(value: object) -> tuple[bool, str, object]:
+        if not isinstance(value, str):
+            return False, f"必须是 {label}", ""
+        normalized = value.strip().lower()
+        if normalized not in allowed:
+            return False, f"必须是 {label}", ""
+        return True, "", normalized
+
+    return validate
+
+
+# LLM: 每个百分比项按自己的有效范围校验，范围取自配置解析的同一常量；接受的值必须原样生效，不能再被运行时夹取成别的值。
+# 函数用途: 生成一个只接受 [low, high] 内整数百分比的校验函数，供自助修改白名单使用。
+def _percent_within(bounds: tuple[int, int]) -> Callable[[object], tuple[bool, str, object]]:
+    low, high = bounds
+    return _int_within(low, high, message=f"必须是 {low}~{high} 之间的整数百分比")
+
+
+# LLM: 参数中心校验/展示辅助；不越过专用写入与授权，修改须同步参数工具测试。
+# 函数用途: 校验参数为正整数，不让布尔值冒充数量。
+def _positive_int(value: object) -> tuple[bool, str, object]:
+    return _int_within(1, None, message="必须是正整数")(value)
+
+
+# LLM: 与配置解析（_memory_coercion 的 int 字段，下限 0、无上限）和运行时 compact_trigger_max_tokens 同一口径：
+#   接受的值必须原样生效，所以只拒非整数和负数，不另设上限；0 表示不封顶。
+# 函数用途: 校验一次自助修改提交的非负整数（比如压缩触发线的绝对 token 上限）。
+def _non_negative_int(value: object) -> tuple[bool, str, object]:
+    return _int_within(0, None, message="必须是 0 或正整数（0 表示不封顶）")(value)
+
+
+# LLM: 参数中心校验/展示辅助；不越过专用写入与授权，修改须同步参数工具测试。
+# 函数用途: 校验参数是非空文字，保留原用户输入的语义。
+def _non_empty_text(value: object) -> tuple[bool, str, object]:
+    text = str(value or "").strip()
+    if not text:
+        return False, "不能为空", ""
+    return True, "", text
+
+
+# LLM: 纯整数范围工厂，和AgentConfig同界；0关闭独立池，拒绝布尔/小数，不启动或重配资源；S5-A 起也接受 auto（§2.2 派生）。
+# 函数用途: 为控制车道和流池生成保存时的有界容量校验。
+def _pool_capacity_within(maximum: int) -> Callable[[object], tuple[bool, str, object]]:
+    # LLM: 只返回校验结果，保存后仍须重启；非法输入不被当作零值启用或关闭；auto 原样返回，由配置边界归一。
+    # 函数用途: 检查本次提交是 auto 或允许范围内的非负整数。
+    def validate(value: object) -> tuple[bool, str, object]:
+        if isinstance(value, str) and value.strip().lower() == "auto":
+            return True, "", "auto"
+        try:
+            number = int(str(value).strip())
+        except (TypeError, ValueError):
+            return False, f"必须是 auto 或 0~{maximum}之间的整数（0关闭独立池）", 0
+        if not 0 <= number <= maximum:
+            return False, f"必须是 auto 或 0~{maximum}之间的整数（0关闭独立池）", 0
+        return True, "", number
+
+    return validate
+
+
+# LLM: 数字序列仅表示非负有限间隔；拒绝布尔、文本元素及嵌套结构，不把它变成命令或地址配置。
+# 函数用途: 归一列表、元组或JSON数字数组；仅正式YAML及原历史回滚可解析旧加载器留下的数字标量文本。
+def _non_negative_numbers(value: object, *, yaml_scalars: bool = False) -> tuple[bool, str, object]:
+    try:
+        if isinstance(value, str):
+            value = json.loads(value)
+        if yaml_scalars and isinstance(value, (list, tuple)):
+            value = [json.loads(number) if isinstance(number, str) else number for number in value]
+        if not isinstance(value, (list, tuple)) or any(
+            type(number) not in (int, float) or not math.isfinite(number) or number < 0 for number in value
+        ):
+            raise ValueError
+        return True, "", list(value)
+    except (ValueError, TypeError, OverflowError, RecursionError):
+        return False, "必须是非负有限数字列表，不能含布尔、文本或嵌套结构", []
+
+
+# 凭据名只按键名最后的完整片段认：input_media_token_reserve 里的 token 是计数单位，max_tokens 是复数，都不是凭据。
+# 常见缩写与组合（DB_PASS、MYSQL_PWD、SSH_PRIVATE_KEY、AWS_SECRET_ACCESS_KEY、BASIC_AUTH）同样按完整末尾片段认；
+# 2026-09-27 核对登记表：补上这些写法没有新命中任何参数（auth_enabled、access_mode 不以它们结尾），边界分类不变。
+_CREDENTIAL_SUFFIXES = (
+    "api_key", "secret", "password", "token", "cookie", "cookies", "credential", "credentials", "encrypt_key",
+    "pass", "passwd", "pwd", "private_key", "secret_key", "access_key", "auth",
+)
+
+# LLM: 参数中心登记表、聊天 /settings、user_config 与命令行 my-agent config get 共用这一条凭据判定，不再各自维护名单；
+#   键名等于凭据名或以 `_凭据名` 结尾才算（完整片段，不按子串）；退休字段没有回显例外。改规则须同步 test_parameter_registry 的脱敏用例。
+# 函数用途: 判断一个配置键是不是凭据（回显、记账都必须脱敏，也永远是安全边界）。
+def is_credential_key(key: object) -> bool:
+    text = str(key or "")
+    return any(text == name or text.endswith("_" + name) for name in _CREDENTIAL_SUFFIXES)
+
 
 _PACKAGE = Path(__file__).resolve().parents[2]
 _DEFINITION = _PACKAGE / "agent" / "settings" / "config.py"
@@ -39,14 +180,12 @@ _REFERENCE = re.compile(r"\.([A-Za-z_]\w*)|[\"']([A-Za-z_]\w*)[\"']")
 # 定义/规范化/登记类文件（P8 验收后修订，2026-10-02）：这些文件只是声明、校验或登记字段，
 #   不是真正消费方——P18 验收发现约 50 个键的“读取方”落在 _memory_coercion、_normalize、
 #   user_config_capability、model_provider_schema 上（如 memory_compact_auto_trigger_percent 显示
-#   user_config_capability，实际是 context_compactor）。排除后读取方才是实际消费方。runtime_tool_field_specs 是工具与会话类
-#   整数配置的范围表（供规范化校验），同属登记类（CI 修复，2026-10-07：它和真实消费方各引用 1 次时打平，取哪个看遍历顺序）。
+#   user_config_capability，实际是 context_compactor）。排除后读取方才是实际消费方。
 _DEFINITION_EXCLUDED = frozenset({
     _PACKAGE / "agent" / "settings" / "_memory_coercion.py",
     _PACKAGE / "agent" / "settings" / "config_sources.py",
     _PACKAGE / "agent" / "settings" / "runtime_scope_config.py",
     _PACKAGE / "agent" / "settings" / "services" / "_normalize.py",
-    _PACKAGE / "agent" / "settings" / "services" / "runtime_tool_field_specs.py",
     _PACKAGE / "agent" / "settings" / "user_config_capability.py",
     _PACKAGE / "agent" / "settings" / "model_provider_schema.py",
     # 离线迁移读取输入字段，不是这些配置的业务消费方。
@@ -91,45 +230,6 @@ def unit_for_key(key: str) -> str:
 # ---------------------------------------------------------------------------
 # 范围：从现有规范化/校验规格收集（键 → 展示文本），与 normalize 链同一组常量。
 # ---------------------------------------------------------------------------
-
-# 其它 Service 的整数/浮点范围（ModelFields、Subagent 组），来源是 settings/services/_normalize.py 的字面量。
-_EXTRA_INT_RANGES = {
-    "netns_audit_flush_max_events": NETNS_AUDIT_FLUSH_RANGE,
-    "request_timeout": (1, 600),
-    "max_tokens": (1, None),
-    "model_context_window_tokens": (1, None),
-    "memory_top_k": (0, None),
-    "max_subagents": (0, None),
-    "max_background_agents": (0, None),
-    "subagent_hierarchy_max_children_per_tool_call": (0, None),
-    "subagent_takeover_chain_max_depth": (0, None),
-    "subagent_debug_trace_level": (0, 5),
-    "dynamic_timeout_min": (10, None),
-    "dynamic_timeout_max": (60, None),
-    "feishu_callback_port": (1024, 65535),
-    "feishu_webhook_max_body_bytes": (1, None),
-    "background_process_settled_ttl_seconds": (0, None),
-}
-_EXTRA_FLOAT_RANGES = {
-    "netns_command_timeout_seconds": NETNS_COMMAND_TIMEOUT_RANGE,
-    "estimated_output_tokens_per_second": (1.0, None),
-    "top_p": (0.0, 1.0),
-}
-# 枚举选择（choices）范围：与 _normalize.py 的 _apply_choice_field 同一组枚举。
-_CHOICES = {
-    "netns_gateway_port_drop_mode": NETNS_GATEWAY_PORT_DROP_MODES,
-    "scale_owner_snapshot_mode": ("full", "delta_compat", "delta"),
-    "model_backend": ("", "echo", "anthropic_compatible", "openai_compatible", "openai_responses"),
-    "model_reasoning_effort": REASONING_LEVELS,
-    "model_reasoning_control": REASONING_CONTROLS,
-    "model_reasoning_update_items": REASONING_UPDATE_ITEM_MODES,
-    "model_structured_output": STRUCTURED_OUTPUT_MODES,
-    "log_level": ("debug", "info", "warning", "error", "critical"),
-    "access_mode": ("restricted", "workspace-write", "full-access"),
-    "tool_catalog_mode": ("compact", "full", "retrieval_only", "off"),
-    "path_access_mode": ("normal", "full"),
-}
-
 
 # LLM: memory 的 _FIELDS 自带类型与范围；kind=choice 转枚举，compact_*_percent 用与运行时同源的百分比常量，
 #   其余 int 用 min/max。只读，返回一个稳定的展示文本表。
@@ -179,14 +279,22 @@ def _range_text(min_value: object, max_value: object) -> str:
 # 函数用途: 返回参数登记表用的完整范围文本表（键 → 范围/枚举），推不出的键不在表里。
 @lru_cache(maxsize=1)
 def ranges() -> dict[str, str]:
-    merged: dict[str, str] = {**{key: _range_text(lo, hi) for key, lo, hi in TOOL_INT_FIELDS},
-                             **{key: _range_text(lo, hi) for key, lo, hi in GatewayFieldsService._INT_FIELD_SPECS},
-                             **{key: _range_text(lo, hi) for key, lo, hi in GatewayFieldsService._FLOAT_FIELD_SPECS},
-                             **{key: _range_text(lo, hi) for key, (lo, hi) in _EXTRA_INT_RANGES.items()},
-                             **{key: _range_text(lo, hi) for key, (lo, hi) in _EXTRA_FLOAT_RANGES.items()},
-                             **_memory_range_texts()}
-    for key, choices in _CHOICES.items():
-        merged[key] = "|".join(choices)
+    from .config import AgentConfig
+
+    merged = {}
+    for item in fields(AgentConfig):
+        if not item.metadata.get("catalog_range"):
+            continue
+        if "choices" in item.metadata:
+            merged[item.name] = "|".join(item.metadata["choices"])
+        else:
+            merged[item.name] = _range_text(*item.metadata["bounds"])
+    merged.update({
+        "netns_audit_flush_max_events": _range_text(*NETNS_AUDIT_FLUSH_RANGE),
+        "netns_command_timeout_seconds": _range_text(*NETNS_COMMAND_TIMEOUT_RANGE),
+        "netns_gateway_port_drop_mode": "|".join(NETNS_GATEWAY_PORT_DROP_MODES),
+    })
+    merged.update(_memory_range_texts())
     return {key: text for key, text in merged.items() if text}
 
 
@@ -202,6 +310,9 @@ def ranges() -> dict[str, str]:
 # 函数用途: 扫描主要读取方，为恒开兼容字段保留诚实标注的定义来源。
 @lru_cache(maxsize=1)
 def field_readers() -> dict[str, tuple[str, str]]:
+    from .config import AgentConfig
+    from .live_switches import LIVE_SWITCH_KEYS
+
     snapshot = _PACKAGE / "config" / "parameter_readers.json"
     if snapshot.is_file():
         payload = json.loads(snapshot.read_text(encoding="utf-8"))

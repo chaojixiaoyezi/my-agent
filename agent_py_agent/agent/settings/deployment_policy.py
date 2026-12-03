@@ -87,9 +87,23 @@ class RuntimeGuardPolicy(_PolicyNode):
     repeat_fail_threshold: int = field(default=10, metadata={"description": "相同工具连续失败后提示换策略的次数阈值"})
     readonly_no_progress_threshold: int = field(default=3, metadata={"description": "只读工具重复无进展后的策略提示阈值"})
     repeated_success_hint_threshold: int = field(default=5, metadata={"description": "重复成功但未推进任务时的提示次数"})
-    terminal_block_enabled: bool = field(default=False, metadata={"description": "是否对反复失败的终端调用实施阻断"})
+    terminal_block_enabled: bool = field(
+        default=False,
+        metadata={
+            "description": "是否对反复失败的终端调用实施阻断",
+            "effect": 'immediate',
+            "live": True,
+        },
+    )
     repeated_failure_halt_threshold: int = field(default=15, metadata={"description": "重复失败触发停机保护的次数阈值"})
-    hard_failure_halt_enabled: bool = field(default=False, metadata={"description": "是否启用硬失败停机保护"})
+    hard_failure_halt_enabled: bool = field(
+        default=False,
+        metadata={
+            "description": "是否启用硬失败停机保护",
+            "effect": 'immediate',
+            "live": True,
+        },
+    )
     hard_failure_halt_threshold: int = field(default=15, metadata={"description": "硬失败触发停机保护的次数阈值"})
     tool_rate_window_seconds: int = field(default=60, metadata={"description": "单工具调用频率统计窗口秒数"})
     tool_rate_max_calls: int = field(default=60, metadata={"description": "单工具在统计窗口内允许的调用次数，0不限制"})

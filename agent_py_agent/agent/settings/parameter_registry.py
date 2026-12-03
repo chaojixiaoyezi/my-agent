@@ -20,6 +20,7 @@ from dataclasses import MISSING, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
+from ..capability.config import CapabilityConfig
 from ..capability.runtime_config_reload import DEPLOYMENT_CAPABILITY_KEYS
 from ..common.capacity_profile import (
     AUTO_CAPACITY_KEYS,
@@ -30,14 +31,11 @@ from ..common.capacity_profile import (
 from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
 from .config_io import yaml_trailing_comment
 from .defaults import effective_max_output_tokens
-from .live_switches import AUTH_LIVE_SWITCH_KEYS, LIVE_SWITCH_KEYS
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
-from .parameter_metadata import _range_text, field_readers, ranges, unit_for_key
+from .parameter_metadata import _range_text, field_readers, metadata_keys, ranges, unit_for_key
 from .user_config_capability import (
     BOUNDARY_KEYS,
-    EFFECT_AUTH_PIPELINE,
     EFFECT_GATEWAY_RESTART,
-    EFFECT_IMMEDIATE,
     TUNABLE_KEYS,
     is_credential_key,
     packaged_config_path,
@@ -55,78 +53,11 @@ RUNTIME_GUARD_SOURCE_TEXT = (
     "宿主 config/deployment_policy.json（未配置时用 Python 默认）；"
     "由完整宿主管理员经部署策略专用入口维护，不接受 owner/task/run YAML 覆盖"
 )
-# 359 决策表的 deployment_only，按 v2 显式把 gateway_user_inflight_limit 留在高级管理员层。
-# 原表 99 项减这一项得到 98；不擅自迁移另一项来凑总数。运行时不依赖任务目录或生成副本。
-# 宿主容量键保持显式字面量以供静态门禁解析；测试核对配置元数据，新增字段不得自动扩大权限集合。
-_HOST_CAPACITY_KEYS = frozenset({
-    "gateway_http_listen_backlog", "gateway_http_max_request_workers", "gateway_http_max_outstanding_requests",
-    "gateway_http_socket_timeout_seconds", "gateway_http_queue_timeout_seconds",
-    "curator_daily_quota", "retention_scan_slice_entries", "retention_scan_slice_bytes", "retention_scan_slice_ms",
-    "storage_migration_cpu_budget_percent",
-    "memory_reference_pin_chunk_bytes",
-    "gateway_receipt_monthly_partitions",
-    "gateway_receipt_staging_retention_days",
-    "gateway_receipt_staging_max_entries",
-    "gateway_receipt_staging_max_bytes",
-    "gateway_inbox_owner_pending_limit",
-    "gateway_inbox_global_pending_limit",
-    "gateway_inbox_owner_pending_max_bytes",
-    "gateway_inbox_global_pending_max_bytes",
-    # 60TUI-W1：SQLite 每库连接上限按宿主 FD 预算截断，只由部署者配置。
-    "sqlite_connections_per_db",
-})
-# 新 owner 网络默认模板只由管理员 /admin/network-policies/defaults 维护（宿主文档），参数中心、/settings 与模型均只读。
-DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | NETNS_DEPLOYMENT_KEYS | NEW_OWNER_NETWORK_TEMPLATE_KEYS | frozenset({
-    # 持久记录容量与可执行命令目录仅由部署者配置，不向模型开放资源或进程边界。
-    "gateway_control_operation_retention_days", "gateway_stop_late_proof_window_seconds",
-    "llm_call_records_max_rows", "acp_bridge_agents", "background_dispatch_log_max_bytes",
-    "workflow_condition_max_subject_chars",
-    "workflow_foreach_max_parallel",
-    "model_http_max_idle_connections", "scale_owner_snapshot_mode", "gateway_edge_identity_required",
-    "gateway_event_hub_ring_events", "gateway_event_fallback_poll_seconds", "conversation_actor_workers",
-    "owner_epoch_fence_enabled", "background_owner_wake_rescan_seconds",
-    "background_report_settled_sample_entries",
-    "max_background_agents", "max_background_agents_per_user",
-    "workspace_root", "my_agent_home", "execution_mode", "my_agent_owner_provider", "my_agent_owner_kind",
-    "my_agent_owner_id", "workspace_task_path_template", "memory_path", "local_store_path", "local_store_files_dir",
-    "local_store_events_path", "self_dev_worktree", "protect_running_runtime",
-    "subagent_workspace", "subagent_role_template_dirs", "self_learning_global_daily_limit", "user_id", "auth_enabled",
-    "admin_user_id", "skill_guard_max_files", "skill_guard_max_size_kb", "model_speed_profile_path",
-    "gateway_worker_idle_retire_seconds", "gateway_exec_stall_seconds", "gateway_exec_stall_cpu_cores",
-    "gateway_workspace", "gateway_stop_timeout", "gateway_request_timeout",
-    "gateway_global_inflight_limit", "gateway_owner_inflight_limit", "enable_gateway_memory_diagnostics",
-    "gateway_processing_timeout_seconds", "gateway_request_max_attempts",
-    "background_idle_owner_max_backoff_seconds", "background_owner_workers",
-    "background_threads_per_owner", "background_admin_threads_per_owner",
-    "owner_agent_pool_max_agents", "owner_agent_idle_seconds", "input_media_max_bytes",
-    "owner_heap_trim_full_gc", "owner_heap_trim_max_duty_ratio",
-    "input_media_max_files", "input_image_max_pixels", "owner_maintenance_scan_interval_seconds",
-    "gateway_ready_timeout_seconds", "gateway_restart_turn_wait_seconds", "gateway_restart_drain_timeout_seconds",
-    "gateway_restart_handover_timeout_seconds",
-    "gateway_restart_mode", "gateway_restart_fast_timeout_seconds",
-    "gateway_restart_cooldown_seconds", "gateway_port",
-    "gateway_per_user_owner_scoping", "admin_channel_identity_enabled", "gateway_bind_host", "gateway_auth_token",
-    "local_cost_persistence",
-    "adapter_workspace", "feishu_app_id", "feishu_app_secret", "feishu_verification_token", "feishu_encrypt_key",
-    "feishu_callback_port", "feishu_webhook_max_body_bytes", "feishu_connection_mode", "feishu_ws_proxy", "qq_app_id", "qq_app_secret", "session_workspace",
-    "conversation_workspace", "background_claim_ttl_seconds", "collaboration_workspace",
-    "scheduler_cancel_retry_max_seconds",
-    "collaboration_auto_dispatch_max_runners", "audit_enabled", "audit_log_path", "daemon_mutate_state",
-    "daemon_start_runners", "daemon_runner_instruction", "lease_stale_without_heartbeat_seconds", "log_level",
-    "extension_plugins", "provider_max_concurrent_requests", "gateway_llm_inflight_limit", "responses_ws_idle_ttl_seconds",
-    "responses_ws_max_idle_connections", "plugin_process_sandbox", "shell_sandbox_hide_user_home", "plugin_tool_gate_timeout_ms",
-    "max_parallel_tool_calls_per_owner", "pty_session_idle_timeout_minutes",
-    "pty_max_sessions", "pty_max_sessions_per_owner", "owner_default_permission_mode",
-    "tool_shell_demote_after_seconds", "tool_shell_demoted_nice",
-    "tool_approval_timeout_seconds", "feishu_cli_backend_enabled", "feishu_user_oauth_enabled", "feishu_oauth_redirect_uri",
-    "feishu_oauth_scopes", "im_model_cards_enabled", "im_group_authorization_required", "feishu_bot_subscriptions_enabled",
-    "feishu_user_subscriptions_enabled",
-    "process_session_wait_slice_seconds", "max_parallel_tool_calls_global", "feishu_cloud_verify_sheet_writes_enabled",
-    "decision_agent_timeout_min_seconds", "decision_agent_timeout_max_seconds", "session_pair_hourly_limit",
-})
-STRUCTURED_PARAMETER_KEYS = frozenset({"tool_catalog_categories", "tool_catalog_deferred_categories", "runner_timeout_by_role", "runner_role_limits", "mcp_servers"})
-# 展示策略由通道在首发时冻结；不是实时改变已经发出的 text/card，也不授予执行权。
-_CHANNEL_PRESENTATION_KEYS = frozenset({"im_topic_aggregation_enabled", "im_progress_cards_enabled"})
+# 权限及展示投影由配置字段声明，调用方仍使用原有入口。
+_HOST_CAPACITY_KEYS = metadata_keys(AgentConfig, "host_capacity")
+DEPLOYMENT_ONLY_KEYS = metadata_keys(AgentConfig, "deployment") | metadata_keys(CapabilityConfig, "deployment")
+STRUCTURED_PARAMETER_KEYS = metadata_keys(AgentConfig, "structured_writer")
+_CHANNEL_PRESENTATION_KEYS = metadata_keys(AgentConfig, "channel_presentation")
 # 键名按下划线切成记号，命中任一记号即为安全边界：凭据、权限与审批、管理员、访问与信任名单、网络与外部地址、端口、
 # 请求头与回调、环境变量、锁（含飞书私聊闲置锁定这类访问控制时长）。宁可多拦：边界项只是模型不能改，用户仍可在宿主入口或配置文件里改。
 _BOUNDARY_TOKENS = frozenset({
@@ -143,49 +74,12 @@ _TARGET_TOKENS = frozenset({
     "worktree", "worktrees", "command", "commands", "server", "servers", "plugin", "plugins", "extension", "extensions",
     "app", "provider", "prompt", "prompts", "instruction", "audit", "owner",
 })
-# 记号规则覆盖不到、但会改变模型流量去向、请求协议、执行权威链、工具可用性、写入保护、特权动作频率、审计记录保留期
-# 或桌面控制的键，以及加载器写入的内部元数据（不是用户参数）。
-# 收紧超时是整数，不会命中 plugin 指向记号；显式登记才能防止模型自行放大征询预算。
-_BOUNDARY_NAMES = _HOST_CAPACITY_KEYS | frozenset({
-    # 会新增模型请求、持久写入、工具执行或出站操作的开关不得由模型自行开启。
-    "openai_compat_gateway_enabled", "llm_call_records_enabled", "side_questions_enabled",
-    "custom_tools_enabled", "notify_delivery_enabled", "ops_remote_update_enabled",
-    "acp_bridge_enabled", "web_terminal_enabled",
-    "max_background_agents", "max_background_agents_per_user",
-    "api_base", "api_key", "model_backend", "computer_use_enabled", "computer_use_observation_enabled", "execution_mode",
-    "user_id", "system_prompt",
-    # 物理请求资源上限由部署者设置；模型不能把0当作绕过共享并发额度的开关。
-    "provider_max_concurrent_requests", "gateway_llm_inflight_limit",
-    "gateway_user_inflight_limit",
-    "enable_tools", "enable_gateway_restart_tool", "enable_model_profile_tool", "enable_self_map", "gateway_restart_cooldown_seconds",
-    "daemon_mutate_state", "daemon_start_runners",
-    "config_layers", "config_sources", "config_warnings", "memory_config_warnings", "protect_running_runtime",
-    "plugin_tool_gate_timeout_ms",
-    # ptyleak：PTY 空闲兜底阈值及活跃容量上限属于资源保护边界，模型不可调整，只能由部署者修改配置。
-    "pty_session_idle_timeout_minutes", "pty_max_sessions", "pty_max_sessions_per_owner",
-    # B7：M 线事件插件总开关是安全边界，只能用户经 /settings 改；显式列名，不靠键名记号猜。
-    "plugin_events_enabled",
-    # 包内 MCP 可执行服务只由用户开启，不能让模型扩大执行边界。
-    "capability_pack_mcp_enabled",
-    # 包服务驻留期限是资源安全边界，只由用户调整。
-    "capability_pack_mcp_idle_stop_seconds",
-    # 老插件权限：老格式新授权默认收紧也是安全边界，只能用户经 /settings 改。
-    "plugin_legacy_sandbox_default",
-    # 规则来源及网络读取由用户控制；模型不能关闭规则来源或自行开启URL加载。
-    "agents_source_enabled", "agents_source_network_enabled",
-    # 业务开关不能由模型自助开启；快照开关同样不能绕过宿主的提示来源策略。
-    "business_spaces_enabled", "prompt_runtime_snapshots_enabled",
-})
-# 常用参数：/settings 默认只列这些，user_config 的搜索结果也标出来，方便先推荐。这是封闭的产品决策名单（2026-09-27 配置分类
-# 的 common 层：99% 的用户只会碰到它们），不是开放世界的类型识别；其余参数仍可用 /settings all、search、show 查到和修改。
-# 守卫见 test_parameter_registry：名单里的键必须存在、不能是安全边界项、必须有说明（过渡期例外单独登记）。顺序即展示顺序。
-COMMON_KEYS = (
-    "max_tokens", "request_timeout", "model_reasoning_effort",
-    "memory_compact_trigger_percent", "conversation_history_max_turns", "memory_top_k", "memory_curator_enabled",
-    "enable_self_learning", "enable_subagents", "max_subagents",
-    "tool_shell_timeout", "tool_http_timeout",
-    "timezone", "tui_mouse_capture_default",
-)
+_BOUNDARY_NAMES = metadata_keys(AgentConfig, "security_boundary") | metadata_keys(CapabilityConfig, "security_boundary")
+# 常用参数的字段次序属于展示策略。
+COMMON_KEYS = tuple(item.name for item in sorted(
+    (item for item in fields(AgentConfig) if "common_order" in item.metadata),
+    key=lambda item: item.metadata["common_order"],
+))
 _CATEGORIES = (
     (("netns_",), "宿主出站"),
     (("max_background_agents", "background_agent_idle_retire_hours"), "后台主Agent"),
@@ -277,34 +171,11 @@ def classify_safety(key: str, value_type: str = "") -> str:
     return SAFETY_BOUNDARY if set(key.split("_")) & tokens else SAFETY_FREE
 
 
-# LLM: P17 起主配置之外的参数默认按安全边界（授权、权限、路径、执行权威链、运行时门、审批、白名单、执行开关、audit
-#   相关一律不能由模型改），只有这里的显式名单按“能力相关的数值上限/纯展示开关”逐键放行并写明理由；宁严勿松，
-#   拿不准的键名宁可按边界拒绝，不要猜着放行。列表值本来就拒绝聊天写入，不影响边界分类。
-# 常量用途: capability_config.yaml 里可以由模型/聊天修改的键与理由（每个键必须有一句人话理由）。
+# 能力配置默认只读，逐字段记录普通写权限例外及理由。
 _EXTRA_FREE_KEYS: dict[str, str] = {
-    "enable_capability_package_recommendations": "只控制展示相关能力包摘要，不授予能力、不执行资源",
-    "capability_package_selection_max_input_tokens": "选包请求的输入预算上限（0 不设独立配额），纯数量",
-    "capability_candidate_limit": "推荐/选包共用的候选数上限，纯数量",
-    "capability_bundle_max_tokens": "装配入口的 token 预算（0 仍受模型窗口限制），纯数量",
-    "subagent_heartbeat_timeout": "心跳停滞检查秒数（0 关闭），纯超时",
-    "subagent_run_timeout": "任务超时秒数（0 关闭），纯超时",
-    "subagent_no_progress_attempt_limit": "无进展熔断次数（0 关闭），纯次数",
-    "subagent_stream_activity_projection_enabled": "只写时间/阶段/字符计数、不保存正文的展示投影开关",
-    "subagent_stream_activity_interval_seconds": "流活动投影最小间隔秒数，纯间隔",
-    "subagent_activity_notices_enabled": "阶段提醒开关（复用心跳、不调模型、不判失败）",
-    "subagent_first_token_notice_seconds": "首 token 提醒秒数（0 关闭），纯超时",
-    "subagent_stream_idle_notice_seconds": "流静默提醒秒数（0 关闭），纯超时",
-    "subagent_tool_wait_notice_seconds": "长工具提醒秒数（0 关闭），纯超时",
+    item.name: item.metadata["capability_write_reason"]
+    for item in fields(CapabilityConfig) if "capability_write_reason" in item.metadata
 }
-
-
-# LLM: 主配置沿用键名记号判定；其余来源默认边界，只有 _EXTRA_FREE_KEYS 显式名单放行。新来源键的 writable
-#   只由这份安全等级与 BOUNDARY_KEYS/TUNABLE_KEYS 决定，不看说明文字。
-# 函数用途: 按参数来源给安全等级（capability/runtime_guard 默认边界）。
-def _safety_for(source: str, key: str, value_type: str) -> str:
-    if source == SOURCE_AGENT:
-        return classify_safety(key, value_type)
-    return SAFETY_FREE if key in _EXTRA_FREE_KEYS else SAFETY_BOUNDARY
 
 
 # LLM: 与 /settings、user_config、命令行 my-agent config get 的回显脱敏同一条判定（user_config_capability.is_credential_key），
@@ -376,7 +247,7 @@ def _runtime_guard_specs() -> dict[str, ParameterSpec]:
             key=item.name, default=getattr(defaults, item.name), value_type=_value_type(getattr(defaults, item.name), item.type),
             description=item.metadata.get("description", ""), category=category_for(item.name),
             safety=SAFETY_BOUNDARY, masked=False,
-            effect=EFFECT_IMMEDIATE if item.name in LIVE_SWITCH_KEYS else EFFECT_GATEWAY_RESTART,
+            effect=item.metadata.get("effect", EFFECT_GATEWAY_RESTART),
             common=False, unit=unit_for_key(item.name), source=SOURCE_RUNTIME_GUARD,
         )
         for item in fields(RuntimeGuardPolicy) if item.init
@@ -388,9 +259,6 @@ def _runtime_guard_specs() -> dict[str, ParameterSpec]:
 #   生效时机默认报"重启 Gateway"；唯一现读名单 CAPABILITY_FRESH_SWITCH_KEYS 内的键如实报"马上生效"。
 # 函数用途: 从 CapabilityConfig 与随包 YAML 生成 capability 来源的参数登记。
 def _capability_specs() -> dict[str, ParameterSpec]:
-    from ..capability.config import CapabilityConfig
-    from ..capability.self_install_switches import CAPABILITY_FRESH_SWITCH_KEYS
-
     path = _packaged_extra_config_path(SOURCE_CAPABILITY)
     descriptions = _descriptions_from_lines(path.read_text(encoding="utf-8").splitlines())
     specs: dict[str, ParameterSpec] = {}
@@ -403,9 +271,9 @@ def _capability_specs() -> dict[str, ParameterSpec]:
         specs[item.name] = ParameterSpec(
             key=item.name, default=default, value_type=value_type,
             description=descriptions.get(item.name, ""), category=category_for(item.name),
-            safety=_safety_for(SOURCE_CAPABILITY, item.name, value_type),
+            safety=SAFETY_FREE if item.name in _EXTRA_FREE_KEYS else SAFETY_BOUNDARY,
             masked=is_masked(item.name),
-            effect=EFFECT_IMMEDIATE if item.name in CAPABILITY_FRESH_SWITCH_KEYS else EFFECT_GATEWAY_RESTART,
+            effect=item.metadata.get("effect", EFFECT_GATEWAY_RESTART),
             common=False, unit=unit_for_key(item.name), source=SOURCE_CAPABILITY,
         )
     return specs
@@ -426,21 +294,16 @@ def parameter_registry() -> dict[str, ParameterSpec]:
             item.default_factory() if item.default_factory is not MISSING else None)
         value_type = _value_type(default, item.type)
         owner_module, reader = readers.get(item.name, ("", ""))
-        value_range = _range_text(*item.metadata["bounds"]) if "bounds" in item.metadata else range_texts.get(item.name, "")
-        if "choices" in item.metadata:
+        value_range = range_texts.get(item.name, "")
+        if "bounds" in item.metadata and not item.metadata.get("yaml_only_bounds"):
+            value_range = _range_text(*item.metadata["bounds"])
+        if "choices" in item.metadata and not item.metadata.get("yaml_only_choices"):
             value_range = "|".join(item.metadata["choices"])
-        if item.name in AUTH_LIVE_SWITCH_KEYS:
-            default_effect = EFFECT_AUTH_PIPELINE
-        elif item.name in LIVE_SWITCH_KEYS:
-            default_effect = EFFECT_IMMEDIATE
-        else:
-            tunable = TUNABLE_KEYS.get(item.name)
-            default_effect = tunable.effect if tunable is not None else EFFECT_GATEWAY_RESTART
         registry[item.name] = ParameterSpec(
             key=item.name, default=default, value_type=value_type,
             description=descriptions.get(item.name, ""), category=category_for(item.name),
             safety=classify_safety(item.name, value_type), masked=is_masked(item.name),
-            effect=item.metadata.get("effect", default_effect),
+            effect=item.metadata.get("effect", EFFECT_GATEWAY_RESTART),
             common=item.name in COMMON_KEYS,
             unit=item.metadata.get("unit", unit_for_key(item.name)),
             range=item.metadata.get("range", value_range),
@@ -510,10 +373,11 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
 
 # 加载器写进 AgentConfig 的元数据（配置文件路径、来源、分层、告警），不是用户参数：/settings 的列表与计数、参数搜索都不列出。
 # 只是不显示——字段本身不删，登记表里仍保留（/settings show 仍能查看，仍是安全边界）。
-LOADER_METADATA_KEYS = frozenset({"config_path", "config_sources", "config_layers", "config_warnings", "memory_config_warnings"})
+LOADER_METADATA_KEYS = metadata_keys(AgentConfig, "list_hidden_loader")
+
 # 由别的正式入口写入、用户不该手填的配置值（如 /model 登录生成的 OAuth 运行引用）：列表与搜索不列，避免诱导手改；
 # 字段与登记照旧，/settings show 仍能查看，安全等级不变。参数减量收口（2026-10-01）时定。
-MANAGED_ELSEWHERE_KEYS = frozenset({"model_auth_ref"})
+MANAGED_ELSEWHERE_KEYS = metadata_keys(AgentConfig, "list_hidden_managed")
 
 
 # LLM: 列表视图（/settings 默认与全部视图的总数、分类清单，user_config 的可改数量，参数搜索）统一用这份：

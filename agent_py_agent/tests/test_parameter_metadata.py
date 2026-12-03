@@ -5,7 +5,7 @@
 来源：三线收口 P8（设计目标 1，见 docs/design/PARAMETER_CENTER.md 第 2 节）。
 推导规则：
 - 单位：按键名结尾后缀（_seconds/_ms/_chars/_bytes/_tokens/_percent 等），推不出留空；
-- 范围：从现有规范化/校验规格取（_memory_coercion._FIELDS、runtime_tool_field_specs.TOOL_INT_FIELDS、
+- 范围：从现有规范化/校验规格取（_memory_coercion._FIELDS、AgentConfig 字段级范围及类型校验、
   settings/services/_normalize.py 的 Service 规格与枚举），没有校验的留空；
 - 读取方：与 test_config_field_readers 同一套属性访问/字符串键引用扫描；归属模块取主要读取方的顶层模块。
 展示：/settings show 与 user_config 的 view/search 只在有值时显示这四项。
@@ -207,3 +207,32 @@ def test_user_config_view_metadata_only_when_present():
     assert with_unit["unit"] == "秒"
     plain = _spec_view(registry["agent_name"], None)
     assert "unit" not in plain and "range" not in plain
+
+
+def test_live_registry_effects_follow_the_schema_and_source():
+    from dataclasses import fields
+
+    from agent_py_agent.agent.capability.config import CapabilityConfig
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.settings.deployment_policy import RuntimeGuardPolicy
+    from agent_py_agent.agent.settings.live_switches import AUTH_LIVE_SWITCH_KEYS, LIVE_SWITCH_KEYS
+
+    registry = parameter_registry()
+    expected_live = set()
+    for cls in (AgentConfig, CapabilityConfig, RuntimeGuardPolicy):
+        for item in fields(cls):
+            if item.metadata.get("live"):
+                expected_live.add(item.name)
+            if item.name in registry and "effect" in item.metadata:
+                assert registry[item.name].effect == item.metadata["effect"]
+    assert expected_live == LIVE_SWITCH_KEYS
+    assert {
+        "auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
+        "gateway_edge_identity_required",
+    } == AUTH_LIVE_SWITCH_KEYS
+    assert all(registry[key].effect == "auth_pipeline" and not registry[key].user_editable
+               for key in AUTH_LIVE_SWITCH_KEYS)
+
+
+def test_removed_cli_audit_setting_has_no_range_projection():
+    assert "cli_audit_cleanup_days" not in ranges()

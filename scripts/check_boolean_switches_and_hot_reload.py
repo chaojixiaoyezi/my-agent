@@ -3,9 +3,9 @@
 
 Binary Law (opus-boolean-switch-binary-law-audit, anchor main@09114315c):
   State A  a real runtime policy toggle: config field + shipped YAML key + parameter_registry entry,
-           declared in settings/live_switches.py:LIVE_SWITCH_KEYS, registry effect "immediate", refreshed
-           by refresh_live_switches() at the hook points, never frozen at construction time.
-           Deployment-tier toggles are additionally declared in DEPLOY_LIVE_SWITCH_KEYS; they stay
+           classified by its field metadata, refreshed by refresh_live_switches() at the hook points,
+           never frozen at construction time. Registry display reflects the declared effect.
+           Deployment-tier toggles are projected from the same field metadata; they stay
            writable only by the deployment file / `my-agent config set` (CLI_DEPLOYMENT_WRITABLE_KEYS),
            never by /settings or the model.
            Explicitly restart-bound deployment settings follow their declared startup effect
@@ -15,7 +15,7 @@ Binary Law (opus-boolean-switch-binary-law-audit, anchor main@09114315c):
            fast value, and production callers never pass the slow value.
 
 Exit codes: 0 clean (or only baselined violations), 1 new violations / baseline misuse, 2 gate cannot
-resolve a declaration it needs (declarations must stay static literals).
+resolve a field policy it needs (policy markers in dataclass metadata must stay literal).
 
 Usage:
   python3 scripts/check_boolean_switches_and_hot_reload.py            # CI / pre-push (baseline aware)
@@ -32,7 +32,6 @@ import json
 import os
 import re
 import sys
-from bisect import bisect_left
 from collections.abc import Callable
 from dataclasses import dataclass
 from pathlib import Path
@@ -57,10 +56,8 @@ YAML_FILES = {
     "capability": "agent_py_agent/config/capability_config.yaml",
 }
 LIVE_MODULE = "agent_py_agent/agent/settings/live_switches.py"
-REGISTRY = "agent_py_agent/agent/settings/parameter_registry.py"
 CHANGES = "agent_py_agent/agent/settings/parameter_changes.py"
 UCC = "agent_py_agent/agent/settings/user_config_capability.py"
-CAP_RELOAD = "agent_py_agent/agent/capability/runtime_config_reload.py"
 
 # Closed State-B config switches (AgentConfig family + ToolRegistryParams). Each must disappear from the
 # dataclass, the shipped YAML, the registry key lists and every production read.
@@ -175,16 +172,10 @@ def slow_named(name: str) -> bool:
     return name in SLOW_NAMES or bool(parts & SLOW_TOKENS) or {"full", "scan"} <= parts
 
 
-LiteralBinding = tuple[int, ast.expr | tuple[str, str] | None]
-
-
 class Repo:
     def __init__(self, root: Path):
         self.root = root
         self._trees: dict[str, ast.Module | None] = {}
-        self._bindings: dict[str, dict[str, list[LiteralBinding]]] = {}
-        self._literals: dict[tuple[str, str, int], set[str] | None] = {}
-        self._resolving: set[tuple[str, str, int]] = set()
 
     def exists(self, rel: str) -> bool:
         return (self.root / rel).is_file()
@@ -208,86 +199,6 @@ class Repo:
             out.extend(f"{prefix}/{name}" for name in files if name.endswith(".py"))
         return sorted(out)
 
-    def _module_bindings(self, rel: str) -> dict[str, list[LiteralBinding]]:
-        if rel in self._bindings:
-            return self._bindings[rel]
-        bindings: dict[str, list[LiteralBinding]] = {}
-        self._bindings[rel] = bindings
-        tree = self.tree(rel)
-        if tree is None:
-            return bindings
-        for i, node in enumerate(tree.body):
-            if isinstance(node, ast.ImportFrom):
-                source = None
-                package = Path(rel).parent.parts
-                if node.module and 0 < node.level <= len(package):
-                    prefix = package[:len(package) - node.level + 1]
-                    source = Path(*prefix, *node.module.split(".")).with_suffix(".py").as_posix()
-                for alias in node.names:
-                    bound = (source, alias.name) if source and alias.name != "*" else None
-                    bindings.setdefault(alias.asname or alias.name, []).append((i, bound))
-            elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
-                targets = node.targets if isinstance(node, ast.Assign) else [node.target]
-                for target in targets:
-                    if isinstance(target, ast.Name):
-                        bindings.setdefault(target.id, []).append((i, node.value))
-        return bindings
-
-    def resolve_literal(self, rel: str, name: str, before: int | None = None) -> set[str] | None:
-        bindings = self._module_bindings(rel).get(name)
-        if not bindings:
-            return None
-        # 本地表达式只可引用当前赋值之前的绑定，模块导入读取对方的最终绑定。
-        index = len(bindings) - 1 if before is None else bisect_left(bindings, before, key=lambda b: b[0]) - 1
-        if index < 0:
-            return None
-        position, bound = bindings[index]
-        key = (rel, name, position)
-        if key in self._resolving:
-            return None
-        if key not in self._literals:
-            self._resolving.add(key)
-            try:
-                if isinstance(bound, tuple):
-                    result = self.resolve_literal(*bound)
-                else:
-                    result = _resolve_literal(bound, lambda ref: self.resolve_literal(rel, ref, position))
-                self._literals[key] = result
-            finally:
-                self._resolving.remove(key)
-        return self._literals[key]
-
-
-def module_literal(repo: Repo, rel: str, name: str) -> set[str]:
-    if repo.tree(rel) is None:
-        raise GateError(f"cannot parse {rel}")
-    resolved = repo.resolve_literal(rel, name)
-    if resolved is None:
-        raise GateError(f"{rel}:{name} must stay a static literal (frozenset/set/dict/tuple of str, or | of such)")
-    return resolved.copy()
-
-
-def _resolve_literal(node: ast.expr | None, lookup: Callable[[str], set[str] | None]) -> set[str] | None:
-    if node is None:
-        return None
-    if isinstance(node, ast.Dict):
-        keys = [k.value for k in node.keys if isinstance(k, ast.Constant) and isinstance(k.value, str)]
-        return set(keys) if len(keys) == len(node.keys) else None
-    if isinstance(node, (ast.Set, ast.List, ast.Tuple)):
-        vals = [e.value for e in node.elts if isinstance(e, ast.Constant) and isinstance(e.value, str)]
-        return set(vals) if len(vals) == len(node.elts) else None
-    if isinstance(node, ast.Call) and isinstance(node.func, ast.Name) and node.func.id in {"frozenset", "set", "tuple", "dict"}:
-        if not node.args:
-            return set()
-        return _resolve_literal(node.args[0], lookup)
-    if isinstance(node, ast.BinOp) and isinstance(node.op, ast.BitOr):
-        left, right = _resolve_literal(node.left, lookup), _resolve_literal(node.right, lookup)
-        return None if left is None or right is None else left | right
-    if isinstance(node, ast.Name):
-        return lookup(node.id)
-    return None
-
-
 def class_bool_fields(tree: ast.Module | None, class_names: tuple[str, ...]) -> list[dict]:
     if tree is None:
         return []
@@ -299,30 +210,43 @@ def class_bool_fields(tree: ast.Module | None, class_names: tuple[str, ...]) -> 
     ]
 
 
+_BOOLEAN_POLICY_MARKERS = ("host_only", "live", "effect", "deployment", "host_capability",
+                           "cli_deployment_write", "settings_write", "read_on_use")
+
+
+def _boolean_policy(node: ast.expr, *, key: str) -> dict:
+    if not isinstance(node, ast.Dict) or not all(isinstance(item, ast.Constant) for item in node.keys):
+        raise GateError(f"{key}: dataclass policy requires a literal metadata mapping")
+    metadata = {tag.value: value for tag, value in zip(node.keys, node.values, strict=True)}
+    result = {"tunable": "tunable_validate" in metadata}
+    for name in _BOOLEAN_POLICY_MARKERS:
+        value = metadata.get(name)
+        if value is None:
+            continue
+        required_type = str if name == "effect" else bool
+        if not isinstance(value, ast.Constant) or type(value.value) is not required_type:
+            raise GateError(f"{key}: dataclass metadata {name} requires a literal {required_type.__name__}")
+        result[name] = value.value
+    return result
+
+
 def _bool_fields(node: ast.ClassDef) -> list[dict]:
     out = []
     for item in node.body:
         if not (isinstance(item, ast.AnnAssign) and isinstance(item.target, ast.Name)):
             continue
         ann = ast.unparse(item.annotation)
-        default, host_only, restart_required = None, False, False
         value = item.value
-        if isinstance(value, ast.Call) and getattr(value.func, "id", "") == "field":
-            for kw in value.keywords:
-                if kw.arg == "default" and isinstance(kw.value, ast.Constant):
-                    default = kw.value.value
-                if kw.arg == "metadata":
-                    host_only = "host_only" in ast.unparse(kw.value)
-                    if isinstance(kw.value, ast.Dict) and all(isinstance(key, ast.Constant) for key in kw.value.keys):
-                        metadata = {key.value: item for key, item in zip(kw.value.keys, kw.value.values, strict=True)}
-                        effect = metadata.get("effect")
-                        restart_required = isinstance(effect, ast.Constant) and effect.value == "restart_gateway"
-        elif isinstance(value, ast.Constant):
-            default = value.value
-        if ann in {"bool", "bool | None", "Optional[bool]"} or isinstance(default, bool):
-            out.append({"class": node.name, "name": item.target.id, "line": item.lineno,
-                        "annotation": ann, "default": default, "host_only": host_only,
-                        "restart_required": restart_required})
+        options = {kw.arg: kw.value for kw in value.keywords} if (
+            isinstance(value, ast.Call) and getattr(value.func, "id", "") == "field"
+        ) else {}
+        default = options.get("default", value)
+        default = default.value if isinstance(default, ast.Constant) else None
+        if ann not in {"bool", "bool | None", "Optional[bool]"} and not isinstance(default, bool):
+            continue
+        policy = _boolean_policy(options["metadata"], key=f"{node.name}.{item.target.id}") if "metadata" in options else {}
+        out.append({"class": node.name, "name": item.target.id, "line": item.lineno,
+                    "annotation": ann, "default": default, **policy})
     return out
 
 
@@ -415,22 +339,25 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     state_a = {k for k in cfg_fields if k not in state_b_present}
 
     live_declared = repo.exists(LIVE_MODULE)
-    live_keys = module_literal(repo, LIVE_MODULE, "LIVE_SWITCH_KEYS") if live_declared else set()
-    deploy_live = module_literal(repo, LIVE_MODULE, "DEPLOY_LIVE_SWITCH_KEYS") if live_declared else set()
+    live_keys = {key for key, row in cfg_fields.items() if row.get("live")}
     scan_live = live_keys if live_declared else set(state_a)
-
-    deployment_only = module_literal(repo, REGISTRY, "DEPLOYMENT_ONLY_KEYS")
-    deploy_cap = module_literal(repo, CAP_RELOAD, "DEPLOYMENT_CAPABILITY_KEYS")
-    tunable = module_literal(repo, UCC, "TUNABLE_KEYS")
-    usb = module_literal(repo, UCC, "USER_SETTINGS_BOUNDARY_KEYS")
-    cli_writable = module_literal(repo, CHANGES, "CLI_DEPLOYMENT_WRITABLE_KEYS")
+    deploy_tier = {
+        key for key, row in cfg_fields.items() if key in state_a and
+        (row["family"] == "agent" and row.get("deployment")
+         or row["family"] == "capability" and row.get("host_capability")
+         or row["family"] == "runtime_guard")
+    }
+    deploy_live = live_keys & deploy_tier
+    tunable = {key for key, row in cfg_fields.items() if row.get("tunable")}
+    usb = {key for key, row in cfg_fields.items() if row.get("settings_write")}
+    cli_writable = {key for key, row in cfg_fields.items() if row.get("cli_deployment_write")}
     restart_only = set()
     live_or_session_writable = live_keys | deploy_live | tunable | usb
     for k in sorted(state_a):
         f = cfg_fields[k]
-        if not f["restart_required"]:
+        if f.get("effect") != "restart_gateway":
             continue
-        if f["family"] == "agent" and k in deployment_only and k not in live_or_session_writable:
+        if f["family"] == "agent" and k in deploy_tier and k not in live_or_session_writable:
             restart_only.add(k)
         else:
             add("A-RESTART-SCOPE", f["file"], f["class"], k,
@@ -449,9 +376,14 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     for family, keys in shipped_keys.items():
         for k in sorted(keys & STATE_B_CONFIG_KEYS.keys()):
             add("B-YAML", YAML_FILES[family], "<yaml>", k, "State-B key shipped in YAML")
-    if not _registry_wired(repo):
-        add("A-REGISTRY-EFFECT", REGISTRY, "parameter_registry", "LIVE_SWITCH_KEYS",
-            "no registry function maps LIVE_SWITCH_KEYS to EFFECT_IMMEDIATE")
+    for k in sorted(live_keys):
+        field = cfg_fields[k]
+        if field["family"] == "capability" and not field.get("read_on_use"):
+            continue
+        effects = {"immediate", "auth_pipeline"} if field["family"] == "agent" else {"immediate"}
+        if field.get("effect") not in effects:
+            add("A-REGISTRY-EFFECT", field["file"], field["class"], k,
+                "live field must declare its actual immediate or conditional effect")
     for rel, func in HOOKS:
         if not _hook_present(repo, rel, func):
             add("A-HOOK", rel, func or "<module>", HOOK_NAME, f"{HOOK_NAME}() not called here")
@@ -468,21 +400,14 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
         f = cfg_fields[k]
         if k not in live_keys and k not in restart_only:
             add("A-UNCLASSIFIED", f["file"], f["class"], k, "State-A bool not declared in LIVE_SWITCH_KEYS")
-        if f["host_only"]:
+        if f.get("host_only"):
             add("A-UNREGISTERED", f["file"], f["class"], k, "host_only bool is invisible to parameter_registry")
         if f["family"] in shipped_keys and k not in shipped_keys[f["family"]]:
             add("A-YAML", YAML_FILES[f["family"]], "<yaml>", k, "State-A bool missing from shipped YAML")
-    for k in sorted(live_keys - set(cfg_fields)):
-        add("A-LIVE-STALE", LIVE_MODULE, "LIVE_SWITCH_KEYS", k, "declared live key is not a config bool field")
     for k in sorted(live_keys & state_b_present):
         add("A-LIVE-STALE", LIVE_MODULE, "LIVE_SWITCH_KEYS", k, "State-B switch declared live")
-    deploy_tier = {k for k in state_a if (cfg_fields[k]["family"] == "agent" and k in deployment_only)
-                   or (cfg_fields[k]["family"] == "capability" and k in deploy_cap)
-                   or cfg_fields[k]["family"] == "runtime_guard"}
     for k in sorted(deploy_tier - deploy_live - restart_only):
         add("A-DEPLOY-SET", cfg_fields[k]["file"], cfg_fields[k]["class"], k, "deployment-tier bool not in DEPLOY_LIVE_SWITCH_KEYS")
-    for k in sorted(deploy_live - deploy_tier):
-        add("A-DEPLOY-SET", LIVE_MODULE, "DEPLOY_LIVE_SWITCH_KEYS", k, "declared deploy-live but not deployment-tier")
     for k in sorted(deploy_live & (tunable | usb)):
         add("A-DEPLOY-WRITER", UCC, "TUNABLE_KEYS|USER_SETTINGS_BOUNDARY_KEYS", k, "deploy-live bool writable by /settings or the model")
     for k in sorted(k for k in deploy_tier - restart_only if cfg_fields[k]["family"] == "agent" and k not in cli_writable):
@@ -619,19 +544,6 @@ def _scan_modconsts(rel: str, tree: ast.Module, add) -> None:
                 if isinstance(t, ast.Name) and t.id.isupper() and (MODCONST_RE.search(t.id) or fast_named(t.id.lower())):
                     if (rel, t.id) not in MODCONST_ALLOWLIST:
                         add("B-MODCONST", rel, "<module>", t.id, f"module-level bool switch constant = {value.value} (line {node.lineno})")
-
-
-def _registry_wired(repo: Repo) -> bool:
-    tree = repo.tree(REGISTRY)
-    if tree is None:
-        return False
-    for node in ast.walk(tree):
-        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
-            names = {n.id for n in ast.walk(node) if isinstance(n, ast.Name)} | {
-                n.attr for n in ast.walk(node) if isinstance(n, ast.Attribute)}
-            if "LIVE_SWITCH_KEYS" in names and "EFFECT_IMMEDIATE" in names:
-                return True
-    return False
 
 
 def _hook_present(repo: Repo, rel: str, func: str | None) -> bool:

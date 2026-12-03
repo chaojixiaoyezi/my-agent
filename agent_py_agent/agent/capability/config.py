@@ -39,128 +39,408 @@ class CapabilityConfig:
     决策关闭由 mode=off 表达，不把零解释为无限等待。"""
 
     # my-agent 经 user_config decision_patch 自调决策等待时间的上下限（整数秒）；0 表示该侧不限制，用户菜单修改不受限。
-    decision_agent_timeout_min_seconds: int = 1
-    decision_agent_timeout_max_seconds: int = 30
+    decision_agent_timeout_min_seconds: int = field(default=1, metadata={"deployment": True})
+    decision_agent_timeout_max_seconds: int = field(default=30, metadata={"deployment": True})
     # 会话间消息与派活（第一期只开给管理员）。判定只读结构化 owner_kind 与这些开关，不看文本。
     # 管理员（owner_kind=main，含 IM 绑定管理员私聊）之间的会话发消息开关；默认开。
-    session_messaging_admin_enabled: bool = True
+    session_messaging_admin_enabled: bool = field(default=True, metadata={"live": True})
     # 本机管理员可以主动发送到自己绑定身份的渠道；空列表关闭，不授权任意用户或群。
     admin_message_channels: list[str] = field(default_factory=lambda: ["feishu"])
-    im_scheduled_tasks_background: bool = True
-    im_task_delegation_enabled: bool = True
+    im_scheduled_tasks_background: bool = field(default=True, metadata={"live": True})
+    im_task_delegation_enabled: bool = field(default=True, metadata={"live": True})
     # 部署默认只决定是否逐次确认；用户显式选择优先，不改变文件、网络、资源授权。
-    owner_default_permission_mode: str = "auto"
+    owner_default_permission_mode: str = field(
+        default="auto",
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "boundary_reason": '部署默认确认策略；仅部署者修改，模型不能扩大自身执行策略',
+            "choices": ("ask", "auto"),
+        },
+    )
     # 交互审批的绝对截止；续租、卡片或换代不得延长，0 不表示无限。
-    tool_approval_timeout_seconds: int = 1800
+    tool_approval_timeout_seconds: int = field(
+        default=1800,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "boundary_reason": '工具确认绝对截止；模型不能延长或关闭保护',
+            "bounds": (1, None),
+            "strict_int_error": '必须为正整数。',
+            "allow_digit_text": True,
+        },
+    )
     # 命令审批过滤默认关闭；关闭时保留原 ActionPolicy 判断，不额外执行策略。
-    command_approval_filter_enabled: bool = field(default=False, kw_only=True)
+    command_approval_filter_enabled: bool = field(
+        default=False,
+        kw_only=True,
+        metadata={
+            "effect": 'immediate',
+            "host_capability": True,
+            "action_policy": True,
+            "live": True,
+            "read_on_use": True,
+            "boundary_reason": '共享部署的命令审批过滤开关；仅部署者修改',
+        },
+    )
     # 目标范围策略默认关闭；开关本身不授予文件、网络或目标访问权限。
-    target_scope_policy_enabled: bool = field(default=False, kw_only=True)
+    target_scope_policy_enabled: bool = field(
+        default=False,
+        kw_only=True,
+        metadata={
+            "effect": 'immediate',
+            "host_capability": True,
+            "action_policy": True,
+            "live": True,
+            "read_on_use": True,
+            "boundary_reason": '共享部署的目标范围约束开关；仅部署者修改',
+        },
+    )
     # 飞书云操作使用随包受控 CLI 后端；关闭时沿原宿主 HTTP，不开放模型裸 CLI。
-    feishu_cli_backend_enabled: bool = True
+    feishu_cli_backend_enabled: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '决定宿主飞书请求后端；模型不能自行切换执行后端',
+            "strict_bool": True,
+        },
+    )
     # 本人 OAuth 只使用此部署回调及 scopes；空回调明确未配置，不借管理员登录。
-    feishu_user_oauth_enabled: bool = True
-    feishu_oauth_redirect_uri: str = ""
-    feishu_oauth_scopes: list[str] = field(default_factory=lambda: list(DEFAULT_FEISHU_OAUTH_SCOPES))
+    feishu_user_oauth_enabled: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '本人OAuth功能的部署开关，模型不能自行启用',
+            "strict_bool": True,
+        },
+    )
+    feishu_oauth_redirect_uri: str = field(
+        default="",
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "boundary_reason": 'OAuth准确回调地址，模型不能修改认证去向',
+        },
+    )
+    feishu_oauth_scopes: list[str] = field(
+        default_factory=lambda: list(DEFAULT_FEISHU_OAUTH_SCOPES),
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "boundary_reason": '部署允许申请的本人飞书授权范围，模型不能扩权',
+        },
+    )
     # 无 TUI 的主子代理工具审批发到原发起人的私人卡片；具体批准仍回原请求/claim/attempt。
-    im_tool_approvals_enabled: bool = True
+    im_tool_approvals_enabled: bool = field(default=True, metadata={"live": True})
     # 原群/本人私聊任务凭据卡及宿主 HTTP 引用注入；可先收集后配置认证，不把密码交给模型或 shell。
-    im_task_credentials_enabled: bool = True
+    im_task_credentials_enabled: bool = field(default=True, metadata={"live": True})
     # 新填凭据提交后的默认有效秒数；0 持续使用到认证拒绝或撤销，不改变卡片填写期限。
-    im_task_credentials_ttl_seconds: int = 0
+    im_task_credentials_ttl_seconds: int = field(
+        default=0,
+        metadata={
+            "bounds": (60, 31536000),
+            "strict_int_error": '必须为0或60秒到一年的整数。',
+            "allow_zero": True,
+        },
+    )
     # 新群卡默认供本群助手复用；实际填写人优先自己的账号，撤销后才恢复群公共账号，不改变个人凭据。
-    im_group_shared_credentials_enabled: bool = True
+    im_group_shared_credentials_enabled: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "strict_bool": True,
+        },
+    )
     # 认证明确被拒时沿原任务向原来源提醒用户；不改变正常巡检静默，也不自动收集新密码。
-    background_user_action_notice_enabled: bool = True
+    background_user_action_notice_enabled: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "strict_bool": True,
+        },
+    )
     # IM 模型选择与原发起人私人配置卡；仅改变本 owner 目录，不允许普通用户发布全机模型。
-    im_model_cards_enabled: bool = True
+    im_model_cards_enabled: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '私人模型配置卡的部署开关；模型不能自行启用密钥输入控制面',
+        },
+    )
     # 群新建/恢复监控与持久配置，须由当前群主或已证邀请人明确授权；停用不受此门限制。
-    im_group_authorization_required: bool = True
+    im_group_authorization_required: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '群能力显式授权的部署安全边界；模型不能关闭或绕过',
+            "strict_bool": True,
+        },
+    )
     # 仅订阅准确机器人身份的群消息，沿原调度账本运行；没有订阅时不增加模型调用或轮询。
-    feishu_bot_subscriptions_enabled: bool = True
+    feishu_bot_subscriptions_enabled: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '群机器人消息订阅的部署安全边界；模型不能自行扩大接收范围',
+            "strict_bool": True,
+        },
+    )
     # 指定群成员订阅仍须原群授权和官方消息/成员核验。
-    feishu_user_subscriptions_enabled: bool = True
+    feishu_user_subscriptions_enabled: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '群成员消息订阅的部署安全边界；模型不能自行扩大接收范围',
+            "strict_bool": True,
+        },
+    )
     # 默认开放只读历史入口；用户身份仍须本人OAuth和平台权限，和事件订阅相互独立。
-    feishu_chat_history_enabled: bool = True
+    feishu_chat_history_enabled: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "strict_bool": True,
+        },
+    )
     # 跨owner投递/一次复刻仍需双端真人确认精确清单，不能复制权限或秘密。
-    skill_transfers_enabled: bool = True
+    skill_transfers_enabled: bool = field(
+        default=True,
+        metadata={
+            "effect": 'immediate',
+            "live": True,
+            "read_on_use": True,
+            "boundary_reason": '跨owner内容导出/接收控制面开关；模型不能自行启用或代替双端本人确认',
+        },
+    )
     # 有限只读工具计划，内部调用继续原权限/审计/取消，默认按需加载；关闭不影响普通工具批次。
-    tool_program_enabled: bool = True
+    tool_program_enabled: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "strict_bool": True,
+        },
+    )
     # 协调代理的只读未决申请收件箱；关闭后下一轮起模型看不到也调不了（同一进程内现读生效），不影响 resolve_capability_requests 裁决。
-    orchestration_pending_inbox_enabled: bool = True
+    orchestration_pending_inbox_enabled: bool = field(
+        default=True,
+        metadata={
+            "effect": 'immediate',
+            "live": True,
+            "read_on_use": True,
+            "strict_bool": True,
+        },
+    )
     # 收件箱每页默认条数；0 表示不另设限制，仍受单页硬上限 200 约束。
     orchestration_pending_inbox_page_limit: int = 50
     # 进展观察可选读取的 git 仓库（绝对路径、须在工作区根内、无符号链接、归本用户）；空列表=不观察 git。
     orchestration_git_progress_repos: list[str] = field(default_factory=list)
     # 子代理进展 git 观察总开关，默认关；关着时即使登记了仓库也不启动任何 git 进程。只接受 true/false，下一轮现读生效。
-    orchestration_git_progress_enabled: bool = False
+    orchestration_git_progress_enabled: bool = field(
+        default=False,
+        metadata={
+            "effect": 'immediate',
+            "live": True,
+            "read_on_use": True,
+            "strict_bool": True,
+        },
+    )
     # list_agents 一次最多给多少个子代理做进展分类；0 表示用默认 20，负数或非整数按配置错误处理（不会变成不限）。
-    orchestration_progress_check_child_limit: int = 0
+    orchestration_progress_check_child_limit: int = field(
+        default=0,
+        metadata={
+            "bounds": (0, None),
+            "strict_int_error": '必须为非负整数；0 表示默认 20。',
+        },
+    )
     # 后台过程等待默认30秒交回控制；0不加工作片限制，仍受工具协议600秒与取消边界约束。
-    process_session_wait_slice_seconds: int = 30
+    process_session_wait_slice_seconds: int = field(
+        default=30,
+        metadata={
+            "deployment": True,
+            "bounds": (0, 600),
+            "strict_int_error": '必须为0到600的整数。',
+        },
+    )
     # 整机跨owner安全阀，仅宿主注入或main配置可覆盖；普通owner私有同名键不影响整机；0不限，可设32或64。
-    max_parallel_tool_calls_global: int = 0
+    max_parallel_tool_calls_global: int = field(
+        default=0,
+        metadata={
+            "deployment": True,
+            "bounds": (0, None),
+            "strict_int_error": '必须为非负整数。',
+        },
+    )
     # 云资源工具使用宿主凭据；准确许可或当前可信用户/群的实时协作者权限决定资源范围。
-    feishu_cloud_tools_enabled: bool = True
+    feishu_cloud_tools_enabled: bool = field(default=True, metadata={"live": True})
     # 表格写入后用相同身份和后端只读核验一次，未知/不一致不自动重放写入。
-    feishu_cloud_verify_sheet_writes_enabled: bool = True
+    feishu_cloud_verify_sheet_writes_enabled: bool = field(
+        default=True,
+        metadata={
+            "deployment": True,
+            "host_capability": True,
+            "live": True,
+            "boundary_reason": '云表格写后核验的部署策略；模型不能关闭核验后声称已验证',
+        },
+    )
     # 新增云端只读权限查询；只核对真实 owner 对应的准确成员，不继承管理员应用的资源范围。
-    feishu_cloud_collaborator_authorization_enabled: bool = True
-    public_capability_packages_enabled: bool = True
+    feishu_cloud_collaborator_authorization_enabled: bool = field(default=True, metadata={"live": True})
+    public_capability_packages_enabled: bool = field(default=True, metadata={"live": True})
     # 普通用户（owner_kind=user）发消息开关；默认关，做用户隔离时再打开。
-    session_messaging_user_enabled: bool = False
+    session_messaging_user_enabled: bool = field(default=False, metadata={"live": True})
     # 管理员（owner_kind=main）之间的会话派任务开关；默认开。
-    session_task_admin_enabled: bool = True
+    session_task_admin_enabled: bool = field(default=True, metadata={"live": True})
     # 派活链深度上限：由对端任务触发的任务会沿着 origin_task_id 链累计，超过就拒绝；0 表示不限制。
     session_task_max_chain_depth: int = 4
     # 每对会话（发送会话, 接收会话）每小时的消息上限；任务回报与取消通知也计入；0 表示不限制。
-    session_pair_hourly_limit: int = 60
-    enable_capability_package_recommendations: bool = True
-    enable_capability_package_selection: bool = False
+    session_pair_hourly_limit: int = field(default=60, metadata={"deployment": True})
+    enable_capability_package_recommendations: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "capability_write_reason": '只控制展示相关能力包摘要，不授予能力、不执行资源',
+        },
+    )
+    enable_capability_package_selection: bool = field(
+        default=False,
+        metadata={
+            "effect": 'immediate',
+            "settings_write": True,
+            "live": True,
+            "read_on_use": True,
+            "boundary_reason": '决定模型能否在新任务里一次选择能力包（C16：开不开由用户决定）；仅用户经 /settings 修改，模型不能改',
+        },
+    )
     # 会话方法沿用只记主会话成功读取，压缩后按原授权带回入口及资料清单；用户开关现读。
-    conversation_method_carry_enabled: bool = True
-    capability_package_selection_max_input_tokens: int = 3000
-    capability_candidate_limit: int = 5
-    capability_bundle_max_tokens: int = 3000
-    subagent_heartbeat_timeout: int = 0
-    subagent_run_timeout: int = 0
-    subagent_no_progress_attempt_limit: int = 4
+    conversation_method_carry_enabled: bool = field(
+        default=True,
+        metadata={
+            "effect": 'immediate',
+            "settings_write": True,
+            "live": True,
+            "read_on_use": True,
+            "boundary_reason": '决定是否往模型提示里带本会话在用的方法（用户决定）',
+        },
+    )
+    capability_package_selection_max_input_tokens: int = field(
+        default=3000,
+        metadata={
+            "capability_write_reason": '选包请求的输入预算上限（0 不设独立配额），纯数量',
+        },
+    )
+    capability_candidate_limit: int = field(default=5, metadata={"capability_write_reason": '推荐/选包共用的候选数上限，纯数量'})
+    capability_bundle_max_tokens: int = field(default=3000, metadata={"capability_write_reason": '装配入口的 token 预算（0 仍受模型窗口限制），纯数量'})
+    subagent_heartbeat_timeout: int = field(default=0, metadata={"capability_write_reason": '心跳停滞检查秒数（0 关闭），纯超时'})
+    subagent_run_timeout: int = field(default=0, metadata={"capability_write_reason": '任务超时秒数（0 关闭），纯超时'})
+    subagent_no_progress_attempt_limit: int = field(default=4, metadata={"capability_write_reason": '无进展熔断次数（0 关闭），纯次数'})
     # 仅显式产物合同子代理：连续只读调用到此次数提醒一次；写尝试或阶段产物更新清零，0 关闭提醒。
-    subagent_readonly_stall_hint_calls: int = field(default=30, kw_only=True)
+    subagent_readonly_stall_hint_calls: int = field(
+        default=30,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "strict_int_error": '必须为非负整数；0 关闭对应只读空转观察。',
+        },
+    )
     # 同一只读连续段到此次数阻塞交直属父级；0 关闭熔断，不改变工具授权或模型路由。
-    subagent_readonly_stall_halt_calls: int = field(default=80, kw_only=True)
+    subagent_readonly_stall_halt_calls: int = field(
+        default=80,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "strict_int_error": '必须为非负整数；0 关闭对应只读空转观察。',
+        },
+    )
     # 慢模型流式活动投影：只写时间、阶段和字符计数，不保存正文。
-    subagent_stream_activity_projection_enabled: bool = True
+    subagent_stream_activity_projection_enabled: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "capability_write_reason": '只写时间/阶段/字符计数、不保存正文的展示投影开关',
+        },
+    )
     # 同一模型流阶段写 canonical child state 的最小间隔，避免逐 token 落盘。
-    subagent_stream_activity_interval_seconds: int = 15
+    subagent_stream_activity_interval_seconds: int = field(default=15, metadata={"capability_write_reason": '流活动投影最小间隔秒数，纯间隔'})
     # 使用既有 runner 心跳做阶段化提醒；不改变执行超时、终态或重试，关闭时不产生提醒。
-    subagent_activity_notices_enabled: bool = True
+    subagent_activity_notices_enabled: bool = field(
+        default=True,
+        metadata={
+            "live": True,
+            "capability_write_reason": '阶段提醒开关（复用心跳、不调模型、不判失败）',
+        },
+    )
     # 首 token/退避后长期无事件、已开始流的静默、长工具分别提醒；0 关闭相应阶段提醒。
-    subagent_first_token_notice_seconds: int = 600
-    subagent_stream_idle_notice_seconds: int = 180
-    subagent_tool_wait_notice_seconds: int = 900
+    subagent_first_token_notice_seconds: int = field(default=600, metadata={"capability_write_reason": '首 token 提醒秒数（0 关闭），纯超时'})
+    subagent_stream_idle_notice_seconds: int = field(default=180, metadata={"capability_write_reason": '流静默提醒秒数（0 关闭），纯超时'})
+    subagent_tool_wait_notice_seconds: int = field(default=900, metadata={"capability_write_reason": '长工具提醒秒数（0 关闭），纯超时'})
     # 执行器已退出且这一轮无结果时，默认给直属父级附结构化接替提示。
-    subagent_takeover_hint_enabled: bool = True
+    subagent_takeover_hint_enabled: bool = field(default=True, metadata={"settings_write": True, "live": True})
     # 派子代理时允许按 media_ref 把本会话附件交给子代理（第 14 条）：会改变模型看到的工具说明与本轮附件清单，默认关闭。
-    subagent_input_media_enabled: bool = False
-    workflow_auto_dispatch_reviewers: bool = True
+    subagent_input_media_enabled: bool = field(default=False, metadata={"settings_write": True, "live": True})
+    workflow_auto_dispatch_reviewers: bool = field(
+        default=True,
+        metadata={
+            "effect": 'immediate',
+            "live": True,
+            "read_on_use": True,
+            "strict_bool": True,
+        },
+    )
     # 能力包宿主核验：宿主自动运行钉住包里声明的原版检查程序；执行包内代码属于安全边界，默认关闭。
-    capability_pack_host_verification_enabled: bool = False
+    capability_pack_host_verification_enabled: bool = field(
+        default=False,
+        metadata={
+            "settings_write": True,
+            "live": True,
+            "boundary_reason": '决定宿主是否自动运行能力包里的检查程序（执行包内代码，属于安全边界）；仅用户经 /settings 修改，模型不能改',
+        },
+    )
     # 能力包自动装（learnpack）：她自己打好的能力包不经确认直接装；关着时给用户一行确认。默认关，仅管理员 /settings 可改。
-    capability_pack_self_install_enabled: bool = False
+    capability_pack_self_install_enabled: bool = field(
+        default=False,
+        metadata={
+            "effect": 'immediate',
+            "settings_write": True,
+            "live": True,
+            "read_on_use": True,
+            "self_install": True,
+            "boundary_reason": '决定她能否不经确认自己装上她做的能力包（learnpack，装不装由用户决定）；仅用户经 /settings 修改，模型不能改',
+        },
+    )
     # 插件自动装（learnpack）：她自己造的插件不经确认直接装并启用；包里的宿主检查程序也跟它走。默认关，仅管理员可改。
-    plugin_self_install_enabled: bool = False
+    plugin_self_install_enabled: bool = field(
+        default=False,
+        metadata={
+            "effect": 'immediate',
+            "settings_write": True,
+            "live": True,
+            "read_on_use": True,
+            "self_install": True,
+            "boundary_reason": '决定她能否不经确认自己装上并启用她造的插件（插件会运行程序，装不装由用户决定）；仅用户经 /settings 修改，模型不能改',
+        },
+    )
     # action_candidate 决策点采用建议后，宿主自动执行一次只凭候选编号的动作（如 click_candidate）；会替用户点击，默认关闭。
-    action_candidate_auto_execute_enabled: bool = False
+    action_candidate_auto_execute_enabled: bool = field(default=False, metadata={"settings_write": True, "live": True})
     # 失败自省自动拆分：should_split + 拆分建议存在时自动 split_task 重新派工。
     # 默认关闭——拆分会创建新任务并改变原任务状态，需用户显式开启。
-    subagent_failure_auto_split_enabled: bool = False
+    subagent_failure_auto_split_enabled: bool = field(default=False, metadata={"live": True})
     # 失败自省自动拆分的最大深度；0 表示不限制（统一约定）。
     subagent_failure_split_max_depth: int = 2
     capability_grant_max_skills: int = 0
     capability_grant_max_tools: int = 0
     # 加载时累积的告警（已删/未知键等）；只用于诊断展示，不参与路由判断。
-    config_warnings: list[str] = field(default_factory=list)
+    config_warnings: list[str] = field(default_factory=list, metadata={"security_boundary": True, "list_hidden_loader": True})
 
 
 def _coerce_bool(value: object, default: bool) -> bool:
@@ -187,6 +467,21 @@ def _coerce_int(value: object, default: int) -> int:
     return default
 
 
+def _strict_capability_int(field_name, value, metadata):
+    error = metadata["strict_int_error"]
+    if metadata.get("allow_digit_text"):
+        if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).isdigit():
+            raise ValueError(f"{field_name} {error}")
+        value = int(value)
+    lower, upper = metadata["bounds"]
+    if type(value) is not int or (
+        not (metadata.get("allow_zero") and value == 0)
+        and (value < lower or upper is not None and value > upper)
+    ):
+        raise ValueError(f"{field_name} {error}")
+    return value
+
+
 # LLM: 安全开关（含群历史）、期限及整机额度严格校验；群历史只接受真 bool，未知值不能打开读取能力。
 # 函数用途: 按唯一dataclass归一配置，非法安全参数或整机额度明确拒绝加载，保持YAML默认一致。
 def _coerce_capability_value(field_name: str, value: object) -> object:
@@ -194,44 +489,16 @@ def _coerce_capability_value(field_name: str, value: object) -> object:
 
     自建 yaml 里带引号的标量按 YAML 语义是字符串(qq_app_id: "190…" 等纯数字 ID 必须保字符串),
     普通策略按 dataclass 类型归一；新增审批和认证部署边界严格校验，未知值不能静默打开能力。"""
-    if field_name in {"subagent_readonly_stall_hint_calls", "subagent_readonly_stall_halt_calls"}:
-        if type(value) is not int or value < 0:
-            raise ValueError(f"{field_name} 必须为非负整数；0 关闭对应只读空转观察。")
-        return value
-    if field_name == "im_task_credentials_ttl_seconds":
-        if type(value) is not int or (value != 0 and not 60 <= value <= 31536000):
-            raise ValueError("im_task_credentials_ttl_seconds 必须为0或60秒到一年的整数。")
-        return value
-    if field_name == "owner_default_permission_mode":
-        if not isinstance(value, str) or value not in {"ask", "auto"}:
-            raise ValueError("owner_default_permission_mode 必须为 ask 或 auto。")
-        return value
-    if field_name == "orchestration_progress_check_child_limit":
-        if type(value) is not int or value < 0:
-            raise ValueError("orchestration_progress_check_child_limit 必须为非负整数；0 表示默认 20。")
-        return value
-    if field_name == "process_session_wait_slice_seconds":
-        if type(value) is not int or not 0 <= value <= 600:
-            raise ValueError("process_session_wait_slice_seconds 必须为0到600的整数。")
-        return value
-    if field_name == "max_parallel_tool_calls_global":
-        if type(value) is not int or value < 0:
-            raise ValueError("max_parallel_tool_calls_global 必须为非负整数。")
-        return value
-    if field_name == "tool_approval_timeout_seconds":
-        if isinstance(value, bool) or not isinstance(value, (str, int)) or not str(value).isdigit() or int(value) <= 0:
-            raise ValueError("tool_approval_timeout_seconds 必须为正整数。")
-        return int(value)
-    if field_name in {"feishu_cli_backend_enabled", "feishu_user_oauth_enabled", "tool_program_enabled",
-                      "background_user_action_notice_enabled", "im_group_shared_credentials_enabled",
-                      "im_group_authorization_required", "feishu_bot_subscriptions_enabled",
-                      "feishu_user_subscriptions_enabled", "feishu_chat_history_enabled",
-                      "orchestration_pending_inbox_enabled", "orchestration_git_progress_enabled",
-                      "workflow_auto_dispatch_reviewers"}:
+    item = CapabilityConfig.__dataclass_fields__[field_name]
+    if "strict_int_error" in item.metadata:
+        return _strict_capability_int(field_name, value, item.metadata)
+    if "choices" in item.metadata and (not isinstance(value, str) or value not in item.metadata["choices"]):
+        raise ValueError(f"{field_name} 必须为 {' 或 '.join(item.metadata['choices'])}。")
+    if item.metadata.get("strict_bool"):
         if not isinstance(value, bool):
             raise ValueError(f"{field_name} 必须为布尔值，不能以未知配置打开能力。")
         return value
-    default = CapabilityConfig.__dataclass_fields__[field_name].default
+    default = item.default
     if isinstance(default, bool):
         return _coerce_bool(value, default)
     if isinstance(default, int):

@@ -28,41 +28,30 @@ def _gate():
 
 _FILES = {
     "agent_py_agent/agent/settings/config.py": """
-        from dataclasses import dataclass
+        from dataclasses import dataclass, field
         @dataclass
         class AgentConfig:
-            stream_enabled: bool = True
-            audit_enabled: bool = True
+            stream_enabled: bool = field(default=True, metadata={"live": True, "effect": "immediate"})
+            audit_enabled: bool = field(default=True, metadata={
+                "live": True, "effect": "immediate", "deployment": True, "cli_deployment_write": True,
+            })
     """,
     "agent_py_agent/agent/capability/config.py": """
-        from dataclasses import dataclass
+        from dataclasses import dataclass, field
         @dataclass
         class CapabilityConfig:
-            tool_program_enabled: bool = True
+            tool_program_enabled: bool = field(default=True, metadata={"live": True})
     """,
     "agent_py_agent/agent/settings/deployment_policy.py": """
-        from dataclasses import dataclass
+        from dataclasses import dataclass, field
         @dataclass
         class RuntimeGuardPolicy:
-            terminal_block_enabled: bool = False
+            terminal_block_enabled: bool = field(default=False, metadata={"live": True, "effect": "immediate"})
     """,
     "agent_py_agent/config/agent_config.yaml": "stream_enabled: true\naudit_enabled: true\n",
     "agent_py_agent/config/capability_config.yaml": "tool_program_enabled: true\n",
-    "agent_py_agent/agent/settings/parameter_registry.py": """
-        from .live_switches import LIVE_SWITCH_KEYS
-        DEPLOYMENT_ONLY_KEYS = frozenset({"audit_enabled"})
-        EFFECT_IMMEDIATE = "immediate"
-        def parameter_registry(name):
-            return EFFECT_IMMEDIATE if name in LIVE_SWITCH_KEYS else "restart_gateway"
-    """,
-    "agent_py_agent/agent/capability/runtime_config_reload.py": "DEPLOYMENT_CAPABILITY_KEYS = frozenset()\n",
-    "agent_py_agent/agent/settings/user_config_capability.py": """
-        TUNABLE_KEYS = {"max_tokens": None}
-        USER_SETTINGS_BOUNDARY_KEYS = frozenset({"agents_source_enabled"})
-    """,
     "agent_py_agent/agent/settings/parameter_changes.py": """
         from .live_switches import refresh_live_switches
-        CLI_DEPLOYMENT_WRITABLE_KEYS = frozenset({"audit_enabled"})
         def set_parameter():
             refresh_live_switches()
         def reset_parameter():
@@ -77,8 +66,6 @@ _FILES = {
     "agent_py_agent/agent/auth/manager.py": "def authenticate(cfg):\n    refresh_live_switches(cfg)\n",
     "agent_py_agent/cli/daemon.py": "def tick(cfg):\n    refresh_live_switches(cfg)\n",
     "agent_py_agent/agent/settings/live_switches.py": """
-        DEPLOY_LIVE_SWITCH_KEYS = frozenset({"audit_enabled", "terminal_block_enabled"})
-        LIVE_SWITCH_KEYS = frozenset({"stream_enabled", "tool_program_enabled"}) | DEPLOY_LIVE_SWITCH_KEYS
         def refresh_live_switches(config=None):
             return frozenset()
     """,
@@ -130,75 +117,32 @@ def test_clean_synthetic_repo_has_no_violations(tmp_path):
     ("agent_py_agent/agent/feature.py",
      "class Backend:\n    def __init__(self, config):\n        self.stream = config.stream_enabled\n",
      ("A-SNAP", "stream_enabled")),
-    ("agent_py_agent/agent/settings/user_config_capability.py",
-     "TUNABLE_KEYS = {'audit_enabled': None}\nUSER_SETTINGS_BOUNDARY_KEYS = frozenset()\n",
+    ("agent_py_agent/agent/settings/config.py",
+     _FILES["agent_py_agent/agent/settings/config.py"].replace('"deployment": True', '"deployment": True, "settings_write": True'),
      ("A-DEPLOY-WRITER", "audit_enabled")),
-    ("agent_py_agent/agent/settings/live_switches.py",
-     "DEPLOY_LIVE_SWITCH_KEYS = frozenset({'audit_enabled', 'terminal_block_enabled'})\n"
-     "LIVE_SWITCH_KEYS = frozenset({'tool_program_enabled'}) | DEPLOY_LIVE_SWITCH_KEYS\n",
+    ("agent_py_agent/agent/settings/config.py",
+     _FILES["agent_py_agent/agent/settings/config.py"].replace(
+         'field(default=True, metadata={"live": True, "effect": "immediate"})', 'True', 1),
      ("A-UNCLASSIFIED", "stream_enabled")),
     ("agent_py_agent/agent/agent_core/runtime_mixin.py", "def _run_once_with_params(agent):\n    return None\n",
      ("A-HOOK", "refresh_live_switches")),
-    ("agent_py_agent/agent/settings/parameter_registry.py",
-     "DEPLOYMENT_ONLY_KEYS = frozenset({'audit_enabled'})\n", ("A-REGISTRY-EFFECT", "LIVE_SWITCH_KEYS")),
+    ("agent_py_agent/agent/settings/config.py",
+     _FILES["agent_py_agent/agent/settings/config.py"].replace(', "effect": "immediate"', '', 1),
+     ("A-REGISTRY-EFFECT", "stream_enabled")),
 ])
 def test_each_rule_catches_a_new_violation(tmp_path, rel, text, expected):
     assert expected in _rules(_repo(tmp_path, **{rel: text}))
 
 
-def test_declarations_must_stay_static_literals(tmp_path):
-    root = _repo(tmp_path, **{"agent_py_agent/agent/settings/live_switches.py":
-                              "LIVE_SWITCH_KEYS = build()\nDEPLOY_LIVE_SWITCH_KEYS = frozenset()\n"})
-    with pytest.raises(_gate().GateError):
-        _gate().run_gate(root)
-
-
-@pytest.mark.parametrize(("declaration", "expected"), [
-    ('static_keys = ("audit_enabled",)\nKEYS = frozenset(static_keys)\n', {"audit_enabled", "local"}),
-    ('KEYS = frozenset({"audit_enabled"})\nKEYS = build()\n', None),
-    ('from .parameter_registry import DEPLOYMENT_ONLY_KEYS as KEYS\n', None),
+@pytest.mark.parametrize("entry", [
+    '"live": build()', '"deployment": "true"', '"effect": select_timing()',
+    '"settings_write": 1', '"cli_deployment_write": read_flag()',
 ])
-def test_imported_deployment_key_declaration_is_still_static(tmp_path, declaration, expected):
-    registry = "agent_py_agent/agent/settings/parameter_registry.py"
-    root = _repo(tmp_path, **{
-        registry: "from .host_keys import KEYS as HOST_KEYS\nDEPLOYMENT_ONLY_KEYS = HOST_KEYS | frozenset({'local'})\n",
-        "agent_py_agent/agent/settings/host_keys.py": declaration,
-    })
-    gate = _gate()
-    if expected is not None:
-        assert gate.module_literal(gate.Repo(root), registry, "DEPLOYMENT_ONLY_KEYS") == expected
-    else:
-        with pytest.raises(gate.GateError, match="must stay a static literal"):
-            gate.module_literal(gate.Repo(root), registry, "DEPLOYMENT_ONLY_KEYS")
-
-
-def test_sibling_literal_aliases_share_the_binding_at_the_point_of_assignment(tmp_path):
-    settings = "agent_py_agent/agent/settings/"
-    root = _repo(tmp_path, **{
-        settings + "base_keys.py": """
-            KEYS = {'first'}
-            BEFORE = KEYS
-            KEYS = {'second'}
-        """,
-        settings + "left_keys.py": """
-            from .base_keys import BEFORE, KEYS
-            LEFT = BEFORE | KEYS
-        """,
-        settings + "right_keys.py": """
-            from .base_keys import KEYS
-            RIGHT = KEYS | {'right'}
-        """,
-        settings + "combined_keys.py": """
-            from .left_keys import LEFT
-            from .right_keys import RIGHT
-            COMBINED = LEFT | RIGHT
-            ONLY_LEFT = LEFT
-        """,
-    })
-    gate = _gate()
-    repo = gate.Repo(root)
-    assert gate.module_literal(repo, settings + "combined_keys.py", "COMBINED") == {"first", "second", "right"}
-    assert gate.module_literal(repo, settings + "combined_keys.py", "ONLY_LEFT") == {"first", "second"}
+def test_field_policy_markers_require_literal_values(tmp_path, entry):
+    config = "agent_py_agent/agent/settings/config.py"
+    root = _repo(tmp_path, **{config: _FILES[config].replace('"live": True, "effect": "immediate"', entry, 1)})
+    with pytest.raises(_gate().GateError, match="AgentConfig.stream_enabled"):
+        _gate().run_gate(root)
 
 
 @pytest.mark.parametrize(("deployment", "tunable", "cli_writable"), [
@@ -207,20 +151,12 @@ def test_sibling_literal_aliases_share_the_binding_at_the_point_of_assignment(tm
 def test_restart_boolean_is_checked_as_deployment_only(tmp_path, deployment, tunable, cli_writable):
     config = "agent_py_agent/agent/settings/config.py"
     yaml = "agent_py_agent/config/agent_config.yaml"
-    registry = "agent_py_agent/agent/settings/parameter_registry.py"
-    user_config = "agent_py_agent/agent/settings/user_config_capability.py"
-    changes = "agent_py_agent/agent/settings/parameter_changes.py"
+    metadata = {"effect": "restart_gateway", "deployment": deployment, "cli_deployment_write": cli_writable}
+    if tunable:
+        metadata["settings_write"] = True
     root = _repo(tmp_path, **{
-        config: _FILES[config].replace("import dataclass", "import dataclass, field").replace(
-            "audit_enabled: bool = True", 'audit_enabled: bool = True\n'
-            '            topology_enabled: bool = field(default=True, metadata={"effect": "restart_gateway"})'),
+        config: _FILES[config] + f"    topology_enabled: bool = field(default=True, metadata={metadata!r})\n",
         yaml: _FILES[yaml] + "topology_enabled: true\n",
-        registry: _FILES[registry].replace('"audit_enabled"', '"audit_enabled", "topology_enabled"')
-        if deployment else _FILES[registry],
-        user_config: _FILES[user_config].replace('"max_tokens": None', '"max_tokens": None, "topology_enabled": None')
-        if tunable else _FILES[user_config],
-        changes: _FILES[changes].replace('"audit_enabled"', '"audit_enabled", "topology_enabled"')
-        if cli_writable else _FILES[changes],
     })
     rules = _rules(root)
     if deployment and not tunable:

@@ -37,9 +37,8 @@ from ..netns_egress_config import (
     parse_netns_setting_text,
     validate_netns_setting,
 )
-from ..user_config_capability import FEISHU_LOGIN_USERNAME_POLICIES, is_credential_key
+from ..parameter_metadata import field_metadata, is_credential_key, normalized_bounds
 from ._coercion import CoercionService
-from .runtime_tool_field_specs import TOOL_INT_FIELDS
 
 # ---------------------------------------------------------------------------
 # shared coercion helpers (canonical versions, was duplicated across files)
@@ -70,10 +69,10 @@ def describe_raw_value(key: object, value: object) -> str:
 def _apply_int_fields(
     out: dict[str, object],
     defaults: object,
-    specs: tuple[tuple[str, int | None, int | None], ...],
+    group: str,
 ) -> list[str]:
     warnings: list[str] = []
-    for key, min_val, max_val in specs:
+    for key, (min_val, max_val) in normalized_bounds(type(defaults), group):
         if not hasattr(defaults, key):
             continue
         value, warn = CoercionService.coerce_int(
@@ -101,10 +100,10 @@ def _apply_bool_fields(
 def _apply_float_fields(
     out: dict[str, object],
     defaults: object,
-    specs: tuple[tuple[str, float | None, float | None], ...],
+    group: str,
 ) -> list[str]:
     warnings: list[str] = []
-    for key, min_val, max_val in specs:
+    for key, (min_val, max_val) in normalized_bounds(type(defaults), group):
         value, warn = CoercionService.coerce_float(
             key, out.get(key), getattr(defaults, key),
             min_val=min_val, max_val=max_val,
@@ -118,8 +117,8 @@ def _apply_choice_field(
     out: dict[str, object],
     defaults: object,
     key: str,
-    choices: tuple[str, ...],
 ) -> list[str]:
+    choices = field_metadata(type(defaults), key)["choices"]
     value, warn = CoercionService.coerce_choice(key, out.get(key), getattr(defaults, key), choices)
     out[key] = value
     return [warn] if warn else []
@@ -224,8 +223,7 @@ class ModelFieldsService:
     def normalize(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
         out = dict(data)
         warnings = _apply_choice_field(
-            out, defaults, "model_backend",
-            ("", "echo", "anthropic_compatible", "openai_compatible", "openai_responses"),
+            out, defaults, 'model_backend',
         )
         # 主模型池按部署字段元数据夹取；不改变已有整数旋钮的越界回默认语义。
         key = "model_http_max_idle_connections"
@@ -237,25 +235,16 @@ class ModelFieldsService:
             warnings.append(f"{key}: expected {bounds[0]}..{bounds[1]}, got {capacity}; clamped to {out[key]}")
         warnings.extend(_apply_int_fields(
             out, defaults,
-            (
-                ("request_timeout", 1, 600),
-                ("max_tokens", 1, None),
-                ("provider_max_concurrent_requests", 0, None),
-                ("gateway_llm_inflight_limit", 0, 4096),
-                ("responses_ws_idle_ttl_seconds", 0, None),
-                ("responses_ws_max_idle_connections", 0, 256),
-                ("model_http_max_idle_connections", 0, 256),  # bounds：与字段元数据一致。
-                ("model_context_window_tokens", 1, None),
-            ),
+            'model_int',
         ))
         warnings.extend(_apply_bool_fields(out, defaults, ("reasoning_control_auto_probe",)))
         # 智能程度档位与控制方式取值与 backends/reasoning_control 一致；非法值告警并回默认。
-        warnings.extend(_apply_choice_field(out, defaults, "model_reasoning_effort", REASONING_LEVELS))
-        warnings.extend(_apply_choice_field(out, defaults, "model_reasoning_control", REASONING_CONTROLS))
-        warnings.extend(_apply_choice_field(out, defaults, "model_thinking_requirement", THINKING_REQUIREMENTS))
-        warnings.extend(_apply_choice_field(out, defaults, "model_reasoning_update_items", REASONING_UPDATE_ITEM_MODES))
+        warnings.extend(_apply_choice_field(out, defaults, 'model_reasoning_effort'))
+        warnings.extend(_apply_choice_field(out, defaults, 'model_reasoning_control'))
+        warnings.extend(_apply_choice_field(out, defaults, 'model_thinking_requirement'))
+        warnings.extend(_apply_choice_field(out, defaults, 'model_reasoning_update_items'))
         # 结构化输出方式取值与 backends/structured_output_mode 一致；非法值告警并回默认。
-        warnings.extend(_apply_choice_field(out, defaults, "model_structured_output", STRUCTURED_OUTPUT_MODES))
+        warnings.extend(_apply_choice_field(out, defaults, 'model_structured_output'))
         warnings.extend(_normalize_temperature(out, defaults))
         try:
             out["top_p"] = validate_top_p(out.get("top_p", defaults.top_p))
@@ -291,39 +280,12 @@ def _normalize_clamped_numeric_fields(out: dict[str, object], defaults: object) 
 
 
 class GatewayFieldsService:
-    _INT_FIELD_SPECS = (
-        ("gateway_stop_timeout", 1, None),
-        ("gateway_request_timeout", 1, None),
-        ("gateway_user_inflight_limit", 1, None),
-        ("gateway_global_inflight_limit", 1, None),
-        ("gateway_http_control_lane_workers", 0, 128),
-        ("gateway_native_stream_max", 0, 16384),
-        ("gateway_event_hub_ring_events", 0, 65536),
-        ("conversation_actor_workers", 0, 64),
-        ("background_owner_wake_rescan_seconds", 30, 86400),
-        ("gateway_processing_timeout_seconds", 30, None),
-        ("gateway_request_max_attempts", 0, None),
-        ("gateway_port", 0, 65535),
-        # 三项并发容量共用正整数范围，参数中心元数据也从此表推导。
-        ("background_owner_workers", 1, None),
-        ("background_threads_per_owner", 1, None),
-        ("background_admin_threads_per_owner", 1, None),
-        ("input_media_max_bytes", 1, None),
-        ("input_media_max_files", 1, None),
-        ("input_image_max_pixels", 1, None),
-    )
-    _FLOAT_FIELD_SPECS = (
-        ("gateway_event_fallback_poll_seconds", 0.0, 60.0),
-        ("owner_agent_idle_seconds", 0.0, None),
-        ("background_idle_owner_max_backoff_seconds", 0.0, None),
-    )
-
     @staticmethod
     def normalize(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
         out = dict(data)
         warnings = _normalize_clamped_numeric_fields(out, defaults)
-        warnings.extend(_apply_int_fields(out, defaults, GatewayFieldsService._INT_FIELD_SPECS))
-        warnings.extend(_apply_float_fields(out, defaults, GatewayFieldsService._FLOAT_FIELD_SPECS))
+        warnings.extend(_apply_int_fields(out, defaults, 'gateway_int'))
+        warnings.extend(_apply_float_fields(out, defaults, 'gateway_float'))
         return out, warnings
 
 
@@ -400,15 +362,17 @@ class AdapterFieldsService:
 
         v, w = CoercionService.coerce_int(
             "feishu_callback_port", out.get("feishu_callback_port"),
-            defaults.feishu_callback_port, min_val=1024, max_val=65535,
+            defaults.feishu_callback_port, min_val=field_metadata(type(defaults), "feishu_callback_port")["bounds"][0],
+            max_val=field_metadata(type(defaults), "feishu_callback_port")["bounds"][1],
         )
         apply("feishu_callback_port", v, w)
         v, w = CoercionService.coerce_int(
             "feishu_webhook_max_body_bytes", out.get("feishu_webhook_max_body_bytes"),
-            defaults.feishu_webhook_max_body_bytes, min_val=1,
+            defaults.feishu_webhook_max_body_bytes,
+            min_val=field_metadata(type(defaults), "feishu_webhook_max_body_bytes")["bounds"][0],
         )
         apply("feishu_webhook_max_body_bytes", v, w)
-        warnings.extend(_apply_float_fields(out, defaults, (("im_stream_heartbeat_seconds", 0.0, 120.0),)))
+        warnings.extend(_apply_float_fields(out, defaults, 'adapter_float'))
 
         for key in ("qq_app_id", "qq_app_secret"):
             env_key = key.upper()
@@ -481,15 +445,15 @@ def _normalize_runtime_bools(out: dict[str, object], defaults: object) -> list[s
 # LLM: 运行策略只读显式枚举，维护缺省observe、快照缺省full，非法值告警且不推进部署迁移。
 # 函数用途: 规范日志级别、自学维护和owner快照策略，返回可追踪的配置告警。
 def _normalize_runtime_choices(out: dict[str, object], defaults: object) -> list[str]:
-    maintenance_warnings = _apply_choice_field(out, defaults, "self_learning_maintenance_mode", ("observe","autonomous"))
-    maintenance_warnings.extend(_apply_choice_field(out, defaults, "scale_owner_snapshot_mode", ("full", "delta_compat", "delta")))
-    maintenance_warnings.extend(_apply_choice_field(out, defaults, "gateway_restart_mode", ("fast", "graceful")))
+    maintenance_warnings = _apply_choice_field(out, defaults, 'self_learning_maintenance_mode')
+    maintenance_warnings.extend(_apply_choice_field(out, defaults, 'scale_owner_snapshot_mode'))
+    maintenance_warnings.extend(_apply_choice_field(out, defaults, 'gateway_restart_mode'))
     maintenance_warnings.extend(_apply_choice_field(
-        out, defaults, "feishu_login_username_policy", FEISHU_LOGIN_USERNAME_POLICIES,
+        out, defaults, 'feishu_login_username_policy',
     ))
     value, warn = CoercionService.coerce_choice(
         "log_level", out.get("log_level"), defaults.log_level,
-        choices=("debug", "info", "warning", "error", "critical"),
+        choices=field_metadata(type(defaults), 'log_level')["choices"],
     )
     out["log_level"] = value
     return maintenance_warnings + ([warn] if warn else [])
@@ -509,7 +473,7 @@ class RuntimeBoolFieldsService:
 # ---------------------------------------------------------------------------
 
 def _normalize_tool_int_fields(out: dict[str, object], defaults: object) -> list[str]:
-    return _apply_int_fields(out, defaults, TOOL_INT_FIELDS)
+    return _apply_int_fields(out, defaults, 'tool_int')
 
 
 # LLM: 工具、插件、显式后台回执和群引用附件共用布尔转换与默认；新增开关同时检查 YAML、原启动入口和配置回归，不在加载时取资源。
@@ -541,7 +505,7 @@ def _normalize_tool_catalog_fields(out: dict[str, object], defaults: object) -> 
     warnings: list[str] = []
     mode, warn = CoercionService.coerce_choice(
         "tool_catalog_mode", out.get("tool_catalog_mode"), defaults.tool_catalog_mode,
-        choices=("compact", "full", "retrieval_only", "off"),
+        choices=field_metadata(type(defaults), 'tool_catalog_mode')["choices"],
     )
     out["tool_catalog_mode"] = mode
     _append_warning(warnings, warn)
@@ -578,7 +542,7 @@ def _normalize_path_access_fields(out: dict[str, object], defaults: object) -> l
     roots = _normalize_string_list(out.get("path_dangerous_roots", defaults.path_dangerous_roots))
     out["path_dangerous_roots"] = roots or list(defaults.path_dangerous_roots)
     warnings.extend(_apply_choice_field(
-        out, defaults, "sandbox_full_access_other_owner_homes", ("read_only", "isolate")))
+        out, defaults, 'sandbox_full_access_other_owner_homes'))
     return warnings
 
 
@@ -588,7 +552,7 @@ def _normalize_command_access_mode(out: dict[str, object], defaults: object) -> 
     normalized_raw = str(raw).strip().lower().replace("_", "-") if raw is not None else ""
     mode, warn = CoercionService.coerce_choice(
         "access_mode", normalized_raw, defaults.access_mode,
-        choices=("restricted", "workspace-write", "full-access"),
+        choices=field_metadata(type(defaults), 'access_mode')["choices"],
     )
     out["access_mode"] = mode
     _append_warning(warnings, warn)
@@ -646,12 +610,7 @@ class SubagentBasicFieldsService:
         out = dict(data)
         warnings = _apply_int_fields(
             out, defaults,
-            (
-                ("memory_top_k", 0, None),
-                ("max_subagents", 0, None),
-                ("subagent_hierarchy_max_children_per_tool_call", 0, None),
-                ("subagent_takeover_chain_max_depth", 0, None),
-            ),
+            'subagent_basic',
         )
         out["subagent_allowed_tools"] = _normalize_string_list(
             out.get("subagent_allowed_tools", defaults.subagent_allowed_tools)
@@ -668,18 +627,14 @@ class SubagentAdvancedFieldsService:
         out = dict(data)
         warnings = _apply_int_fields(
             out, defaults,
-            (
-                ("subagent_debug_trace_level", 0, 5),
-                ("dynamic_timeout_min", 10, None),
-                ("dynamic_timeout_max", 60, None),
-            ),
+            'subagent_advanced',
         )
         for name in ("estimated_output_tokens_per_second",):
             value, warn = CoercionService.coerce_float(
                 name,
                 out.get(name),
                 getattr(defaults, name),
-                min_val=1.0,
+                min_val=field_metadata(type(defaults), name)["bounds"][0],
             )
             out[name] = value
             _append_warning(warnings, warn)
@@ -694,35 +649,6 @@ class SubagentAdvancedFieldsService:
 # ---------------------------------------------------------------------------
 # Timeout (was _normalize_timeout_fields.py)
 # ---------------------------------------------------------------------------
-
-_TIMEOUT_INT_FIELDS = (
-    ("lease_stale_without_heartbeat_seconds", 30, None),
-    ("scheduler_cancel_retry_max_seconds", 1, None),
-    ("gateway_ready_timeout_seconds", 1, None),
-    ("gateway_restart_turn_wait_seconds", 0, None),
-    ("gateway_restart_drain_timeout_seconds", 0, None),
-    ("gateway_restart_cooldown_seconds", 0, None),
-    ("self_learning_min_tool_rounds", 1, None),
-    ("self_learning_daily_limit", 0, None),
-    ("self_learning_global_daily_limit", 0, None),
-    ("self_learning_max_skills", 0, None),
-    ("self_learning_recommended_limit", 0, None),
-    ("self_learning_recommended_explore_percent", 0, 100),
-    ("self_learning_merge_similarity_percent", 0, 100),
-    ("self_learning_cool_seconds", 0, None),
-    ("self_learning_archive_seconds", 0, None),
-    ("self_learning_evict_seconds", 0, None),
-    ("self_learning_keep_versions", 0, None),
-    ("self_learning_timeout_seconds", 10, None),
-    ("runner_failure_retry_limit", 0, None),
-    ("background_context_max_total_tokens", 0, None),
-    ("background_claim_ttl_seconds", 1, None),
-    ("skill_guard_max_files", 0, None),
-    ("skill_guard_max_size_kb", 0, None),
-    ("collaboration_auto_dispatch_max_runners", 0, None),
-    ("background_process_settled_ttl_seconds", 0, None),
-)
-
 
 def _normalize_runner_timeout_seconds(value: object, default: object) -> tuple[str, str | None]:
     key = "runner_timeout_seconds"
@@ -763,15 +689,7 @@ class TimeoutFieldsService:
     @staticmethod
     def normalize(data: dict[str, object], defaults: object) -> tuple[dict[str, object], list[str]]:
         out = dict(data)
-        warnings = []
-        for key, min_val, max_val in _TIMEOUT_INT_FIELDS:
-            value, warn = CoercionService.coerce_int(
-                key, out.get(key), getattr(defaults, key),
-                min_val=min_val, max_val=max_val,
-            )
-            out[key] = value
-            if warn:
-                warnings.append(warn)
+        warnings = _apply_int_fields(out, defaults, "timeout_int")
         value, warn = _normalize_runner_timeout_seconds(
             out.get("runner_timeout_seconds"),
             defaults.runner_timeout_seconds,
@@ -790,7 +708,8 @@ class TimeoutFieldsService:
 # 函数用途: 列出集中声明且需要范围校验的数值参数。
 @cache
 def _central_numeric_fields(config_cls: type) -> tuple:
-    return tuple(item for item in fields(config_cls) if "bounds" in item.metadata)
+    return tuple(item for item in fields(config_cls)
+                 if "bounds" in item.metadata and not item.metadata.get("yaml_only_bounds"))
 
 
 # LLM: 直接构造和YAML归一共用纯数值判据，拒绝bool/非有限float，不为开放上限另设隐藏天花板。

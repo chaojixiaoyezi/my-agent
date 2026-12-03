@@ -10,87 +10,29 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 
-from ..capability.runtime_config_reload import DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS
+from ..capability.config import CapabilityConfig
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from .config import AgentConfig, load_config, normalize_agent_memory_config
 from .memory import MemorySettings
+from .parameter_metadata import metadata_keys
 from .runtime_guard_config import RuntimeGuardPolicy, runtime_guard_policy
 
 _MISSING = object()
 
-SELF_LEARNING_LIVE_POLICY_KEYS = frozenset({
-    "enable_self_learning",
-    "self_learning_maintenance_mode",
-    "self_learning_max_skills",
-    "self_learning_recommended_limit",
-    "self_learning_recommended_explore_percent",
-    "self_learning_merge_similarity_percent",
-    "self_learning_keep_versions",
-    "self_learning_cool_seconds",
-    "self_learning_archive_seconds",
-    "self_learning_evict_seconds",
-    "memory_lesson_archive_days",
-    "user_profile_dream_entry_threshold",
-    "user_profile_dream_token_threshold",
-})
-
-DEPLOY_LIVE_SWITCH_KEYS = DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS | frozenset({
-    "gateway_edge_identity_required", "owner_epoch_fence_enabled",
-    "gateway_receipt_monthly_partitions",
-    "admin_channel_identity_enabled", "audit_enabled", "auth_enabled",
-    "daemon_mutate_state", "daemon_start_runners", "enable_gateway_memory_diagnostics",
-    "feishu_bot_subscriptions_enabled", "feishu_cli_backend_enabled",
-    "feishu_user_subscriptions_enabled", "feishu_cloud_verify_sheet_writes_enabled", "feishu_user_oauth_enabled",
-    "gateway_per_user_owner_scoping",
-    "hard_failure_halt_enabled", "im_group_authorization_required", "im_model_cards_enabled",
-    "protect_running_runtime", "terminal_block_enabled",
-})
-LIVE_SWITCH_KEYS = frozenset({
-    "acp_bridge_enabled",
-    "action_candidate_auto_execute_enabled", "agents_source_enabled", "agents_source_network_enabled",
-    "anthropic_prompt_cache_enabled", "assistant_progress_updates_enabled", "auto_save_memory",
-    "background_process_listen_scope_enforce", "background_process_notifications",
-    "background_public_receipt_contract_enabled", "background_user_action_notice_enabled",
-    "business_spaces_enabled", "capability_pack_host_verification_enabled", "capability_pack_mcp_enabled",
-    "capability_pack_self_install_enabled", "compact_recall_hint_enabled",
-    "computer_use_enabled", "computer_use_observation_enabled", "conversation_method_carry_enabled",
-    "conversation_terminal_tool_fold_enabled", "custom_tools_enabled", "decision_skip_records_enabled",
-    "enable_capability_package_recommendations", "enable_capability_package_selection",
-    "enable_file_syntax_diagnostics", "enable_gateway_restart_tool", "enable_memory_search_tool",
-    "enable_model_profile_tool", "enable_plugins", "enable_self_learning", "enable_self_map",
-    "enable_subagents", "enable_tools", "feishu_chat_history_enabled",
-    "feishu_cloud_collaborator_authorization_enabled", "feishu_cloud_tools_enabled",
-    "feishu_group_require_bot_mention", "feishu_image_input_enabled", "feishu_quoted_media_enabled",
-    "feishu_quoted_text_enabled", "feishu_session_lock_enabled", "force_compact_trigger_percent",
-    "foreground_unknown_auto_recover", "home_context_enabled", "im_group_shared_credentials_enabled",
-    "im_progress_cards_enabled", "im_scheduled_tasks_background", "im_task_credentials_enabled",
-    "im_task_delegation_enabled", "im_tool_approvals_enabled", "im_topic_aggregation_enabled",
-    "llm_call_records_enabled",
-    "memory_compact_remote_enabled", "memory_compact_semantic_summary_enabled", "memory_curator_enabled",
-    "memory_hook_enabled", "memory_rule_notices_enabled", "memory_semantic_recall",
-    "model_truncation_thinking_downgrade", "notify_delivery_enabled", "openai_compat_gateway_enabled",
-    "ops_remote_update_enabled", "orchestration_git_progress_enabled", "orchestration_pending_inbox_enabled", "plugin_events_enabled", "plugin_legacy_sandbox_default",
-    "plugin_self_install_enabled", "prompt_runtime_snapshots_enabled", "public_capability_packages_enabled",
-    "query_zero_result_review_enabled", "reasoning_control_auto_probe", "run_task_workspace_enabled",
-    "self_learning_include_background", "session_messaging_admin_enabled", "session_messaging_user_enabled",
-    "session_task_admin_enabled", "shell_sandbox_boundary_facts",
-    "side_questions_enabled", "skill_transfers_enabled", "stream_enabled", "subagent_activity_notices_enabled",
-    "subagent_failure_auto_split_enabled", "subagent_input_media_enabled",
-    "subagent_stream_activity_projection_enabled", "subagent_takeover_hint_enabled",
-    "task_progress_closeout_guidance_enabled", "technical_cutoff_continuation_enabled",
-    "tool_discovery_cache_pin_enabled", "tool_wait_input_reply_enabled",
-    "tool_output_externalize_on_low_headroom", "tool_program_enabled", "tool_vector_search_enabled",
-    "tui_follow_gateway_upgrade", "tui_mouse_capture_default", "web_terminal_enabled", "workflow_auto_dispatch_reviewers",
-}) | DEPLOY_LIVE_SWITCH_KEYS
-
+SELF_LEARNING_LIVE_POLICY_KEYS = metadata_keys(AgentConfig, "live_policy", "self_learning")
+_AGENT_LIVE_KEYS = metadata_keys(AgentConfig, "live")
+_CAPABILITY_LIVE_KEYS = metadata_keys(CapabilityConfig, "live")
+_GUARD_KEYS = metadata_keys(RuntimeGuardPolicy, "live")
+LIVE_SWITCH_KEYS = _AGENT_LIVE_KEYS | _CAPABILITY_LIVE_KEYS | _GUARD_KEYS
+DEPLOY_LIVE_SWITCH_KEYS = (
+    (_AGENT_LIVE_KEYS & metadata_keys(AgentConfig, "deployment"))
+    | (_CAPABILITY_LIVE_KEYS & metadata_keys(CapabilityConfig, "host_capability"))
+    | _GUARD_KEYS
+)
+_LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | metadata_keys(AgentConfig, "live_policy", "runtime")
+AUTH_LIVE_SWITCH_KEYS = metadata_keys(AgentConfig, "effect", "auth_pipeline")
 _BACKGROUND_IDLE_POLICY_KEY = "background_agent_idle_retire_hours"
-_LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | frozenset({
-    _BACKGROUND_IDLE_POLICY_KEY, "feishu_login_username_policy",
-})
 
-AUTH_LIVE_SWITCH_KEYS = frozenset({"auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
-                                   "gateway_edge_identity_required"})
-_GUARD_KEYS = frozenset({"terminal_block_enabled", "hard_failure_halt_enabled"})
 _MEMORY_KEYS = (LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS) & frozenset(item.name for item in fields(MemorySettings))
 _LOCK = threading.RLock()
 _AUTH_PIPELINE_PRESENT = threading.Event()

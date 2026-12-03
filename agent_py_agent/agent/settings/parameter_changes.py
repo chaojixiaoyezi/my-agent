@@ -26,6 +26,7 @@ from ..common.json_io import (
     read_jsonl_objects_report,
     write_private_text_file_atomic_unlocked,
 )
+from .config import AgentConfig
 from .config_io import (
     parse_scalar,
     render_config_change,
@@ -38,6 +39,7 @@ from .live_switches import (
     live_config_write_scope,
     refresh_live_switches,
 )
+from .parameter_metadata import metadata_keys
 from .parameter_registry import (
     SOURCE_AGENT,
     SOURCE_CAPABILITY,
@@ -61,16 +63,7 @@ from .user_config_capability import (
 )
 
 # CLI 与内层写服务共享此边界；进入作用域不能放行其他 SOURCE_AGENT 安全项。
-CLI_DEPLOYMENT_WRITABLE_KEYS = frozenset({
-    "gateway_edge_identity_required", "owner_epoch_fence_enabled",
-    "gateway_receipt_monthly_partitions",
-    "admin_channel_identity_enabled", "audit_enabled", "auth_enabled",
-    "daemon_mutate_state", "daemon_start_runners", "enable_gateway_memory_diagnostics",
-    "gateway_per_user_owner_scoping", "plugin_process_sandbox", "protect_running_runtime",
-    "shell_sandbox_hide_user_home",
-    "feishu_app_id", "feishu_app_secret", "feishu_verification_token",
-    "feishu_encrypt_key", "feishu_callback_port",
-})
+CLI_DEPLOYMENT_WRITABLE_KEYS = metadata_keys(AgentConfig, "cli_deployment_write")
 LEDGER_NAME = "settings-changes.jsonl"
 # 设置修改台账最多保留 500 条：超限轮转，防 JSONL 无限增长。
 _MAX_LEDGER_RECORD_COUNT = 500
