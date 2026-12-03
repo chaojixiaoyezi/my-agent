@@ -363,7 +363,15 @@ def test_post_commit_error_closes_committed_compaction_without_rollback(tmp_path
         committed["ir"], committed["context"] = list(case.params.tool_ir_history), list(case.params.tool_context)
         raise failure
 
-    monkeypatch.setattr(service, "_refresh_native_compact_context" if point == "refresh" else "record_conversation_compact_generation", fail)
+    if point == "refresh":
+        monkeypatch.setattr(service, "_refresh_native_compact_context", fail)
+    else:
+        settled = service._settled_native_compact_tokens
+
+        def fail_final_projection(params, _estimator, canonical_generation):
+            return settled(params, fail, canonical_generation)
+
+        monkeypatch.setattr(service, "_settled_native_compact_tokens", fail_final_projection)
     with caplog.at_level(logging.INFO), pytest.raises(failure_type) as caught:
         service.build_tool_loop_prompt(case.agent, case.params)
     assert caught.value is failure
@@ -460,10 +468,11 @@ def test_sibling_churn_never_reports_replacement_or_fails_canonical_writes(tmp_p
     before = _fd_count()
     started = time.monotonic()
     deadline = started + 2.0
+    minimum_cycles = 3
 
     def transitions():
         number = 0
-        while time.monotonic() < deadline:
+        while number < minimum_cycles or time.monotonic() < deadline:
             record = _record(f'run-{number:05d}', number + 1)
             try:
                 store.create_run(record)
@@ -478,7 +487,7 @@ def test_sibling_churn_never_reports_replacement_or_fails_canonical_writes(tmp_p
 
     def churn():
         number = 0
-        while time.monotonic() < deadline:
+        while number < minimum_cycles or time.monotonic() < deadline:
             sibling = home / 'data' / f'sibling-{number % 4}.tmp'
             try:
                 sibling.write_bytes(b'sibling')
@@ -500,7 +509,7 @@ def test_sibling_churn_never_reports_replacement_or_fails_canonical_writes(tmp_p
     assert time.monotonic() - started >= 2.0
     assert failures == []
     assert projection == []
-    assert len(written) >= 3 and len(cycles) >= 3
+    assert len(written) >= minimum_cycles and len(cycles) >= minimum_cycles
     assert _fd_count() == before
     runs = store.list_runs(status='succeeded', limit=len(written))
     assert sorted(run.workflow_run_id for run in runs) == sorted(written)

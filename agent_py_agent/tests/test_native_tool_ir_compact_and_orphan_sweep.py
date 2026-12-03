@@ -2336,8 +2336,12 @@ def test_projection_failure_preserves_native_commit_boundary(
     original_context = list(params.tool_context)
     committed = {}
     failure = failure_type("post-commit projection failed")
+    record_generation = service.record_conversation_compact_generation
 
-    def fail_projection(_params, generation, *, canonical):
+    def fail_projection(projection_params, generation, *, canonical):
+        if projection_params is not params:
+            return record_generation(projection_params, generation, canonical=canonical)
+        assert not committed
         assert canonical is persistent and generation == 1
         assert store.threads.load(thread.thread_id).compact_generation == int(persistent)
         committed["ir"] = list(params.tool_ir_history)
@@ -2396,9 +2400,11 @@ def test_post_commit_context_refresh_failure_keeps_committed_history(tmp_path, m
     original_ir = list(params.tool_ir_history)
     committed, published = {}, []
     failure = failure_type("post-commit context refresh failed")
+    record_generation = service.record_conversation_compact_generation
 
     def fail_refresh(refresh_params, refreshed_thread, **kwargs):
         summary, source_refs = kwargs["summary"], kwargs["source_refs"]
+        assert not committed
         assert refresh_params is params and source_refs
         assert refreshed_thread.compact_generation == 1
         assert store.threads.load(thread.thread_id).compact_generation == 1
@@ -2406,9 +2412,13 @@ def test_post_commit_context_refresh_failure_keeps_committed_history(tmp_path, m
         committed["context"] = list(params.tool_context)
         raise failure
 
+    def observe_projection(projection_params, generation, *, canonical):
+        if projection_params is params:
+            published.append(generation)
+        return record_generation(projection_params, generation, canonical=canonical)
+
     monkeypatch.setattr(service, "_refresh_native_compact_context", fail_refresh)
-    monkeypatch.setattr(service, "record_conversation_compact_generation",
-                        lambda *args, **kwargs: published.append(args))
+    monkeypatch.setattr(service, "record_conversation_compact_generation", observe_projection)
     with pytest.raises(failure_type) as caught:
         build_tool_loop_prompt(agent, params)
     assert caught.value is failure

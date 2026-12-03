@@ -355,9 +355,9 @@ def test_native_method_carry_budget_uses_the_admitted_measurement(tmp_path, monk
 
     # 函数用途: 原准入照常裁决工具表，只把准入计量抬高 1,000（模拟并入待并入发现后的选择表更大）。
     def admitted(agent_, params_, plan_, after_tokens):
-        tokens, kept = original_admit(agent_, params_, plan_, after_tokens)
-        seen.update(after=after_tokens, admitted=max(tokens, after_tokens) + 1_000, trigger=plan_.trigger_tokens)
-        return seen["admitted"], kept
+        admission = original_admit(agent_, params_, plan_, after_tokens)
+        seen.update(after=after_tokens, admitted=max(admission.tokens, after_tokens) + 1_000, trigger=plan_.trigger_tokens)
+        return replace(admission, tokens=seen["admitted"])
 
     monkeypatch.setattr(method_carry, "prepare_conversation_method_carry", carry_spy)
     monkeypatch.setattr(service, "_native_admitted_tool_table", admitted)
@@ -495,26 +495,25 @@ def test_pending_discovery_merges_at_boundary_within_cap_and_exposed_table_stays
         specs, first.thread.loaded_tool_names)
 
 
-# 函数用途: 摘要期间并发记录的待并入发现不在本次 CAS 锁内追加：提交的工具表等于准入实际计量过的选择表，
-#   并发名仍待并入，下一 Compact 边界再按同一准入并入。
-def test_pending_discovery_recorded_during_summary_waits_for_next_measured_boundary(tmp_path, monkeypatch):
+# 摘要期间发现的新工具可以参与本轮计量。计量期间新发现的工具留到下一次 Compact，提交的工具表始终与实际计量一致。
+def test_pending_discovery_recorded_during_admission_waits_for_next_measured_boundary(tmp_path, monkeypatch):
     from agent_py_agent.agent.conversation.tool_discovery import (
         PENDING_DISCOVERED_TOOLS_KEY,
         record_session_discovered_tools,
     )
 
-    exposed = tuple(f"sample_read_{index:02d}" for index in range(30))
+    exposed = tuple(f"sample_read_{index:02d}" for index in range(29))
     agent, store, thread, _snapshot, _specs = _agent_and_thread(
-        tmp_path, exposed, dict.fromkeys((*exposed, "early", "late"), 300))
+        tmp_path, exposed, dict.fromkeys((*exposed, "early", "during_summary", "late"), 300))
     params = SimpleNamespace(task_attributes={"conversation_thread_id": thread.thread_id})
     assert record_session_discovered_tools(agent, ("early",), params=params, native=False)
-    calls = []
+    summarized = []
 
-    # 函数用途: 摘要替身：第一次摘要期间并发记录一个新的待并入发现，再交回固定摘要。
+    # 首次摘要期间写入的发现应进入同代最新的准入快照。
     def summarize(_request):
-        if not calls:
-            assert record_session_discovered_tools(agent, ("late",), params=params, native=False)
-        calls.append(1)
+        if not summarized:
+            assert record_session_discovered_tools(agent, ("during_summary",), params=params, native=False)
+        summarized.append(1)
         return ModelResponse(text=_SUMMARY, backend="fake")
 
     monkeypatch.setattr(compact_request_budget, "generate_auxiliary_model_response", summarize)
@@ -535,6 +534,8 @@ def test_pending_discovery_recorded_during_summary_waits_for_next_measured_bound
             if not view.is_candidate:
                 return ConversationCompactProjection(ceiling + 10_000, material=object())
             if view.active_loaded_tool_names is not None:
+                if not measured:
+                    assert record_session_discovered_tools(agent, ("late",), params=params, native=False)
                 measured.append(tuple(view.active_loaded_tool_names))
             return ConversationCompactProjection(
                 target_fit, material=object(), effective_loaded_tool_names_applied=view.active_loaded_tool_names is not None)
@@ -547,10 +548,10 @@ def test_pending_discovery_recorded_during_summary_waits_for_next_measured_bound
         assert result.compacted and result.thread.compact_generation == generation
         assert result.thread.loaded_tool_names == measured[-1]
         if generation == 1:
-            assert result.thread.loaded_tool_names == (*exposed, "early")
+            assert result.thread.loaded_tool_names == (*exposed, "early", "during_summary")
             assert all("late" not in names for names in measured)
             assert result.thread.metadata[PENDING_DISCOVERED_TOOLS_KEY] == ["late"]
-    assert result.thread.loaded_tool_names == (*exposed, "early", "late")
+    assert result.thread.loaded_tool_names == (*exposed, "early", "during_summary", "late")
     assert store.threads.load(thread.thread_id).metadata[PENDING_DISCOVERED_TOOLS_KEY] == []
 
 

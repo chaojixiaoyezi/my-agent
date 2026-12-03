@@ -279,8 +279,13 @@ def test_released_history_does_not_shrink_the_recorded_before_size(tmp_path, mon
     fixture = _history_request(tmp_path, history_repeat=3000)
     measured = []
     original_measure = recovery_core._full_request_tokens
-    monkeypatch.setattr(recovery_core, "_full_request_tokens",
-                        lambda *args: measured.append(original_measure(*args)) or measured[-1])
+
+    def measure(agent, frozen, *, params=None):
+        tokens = original_measure(agent, frozen, params=params)
+        measured.append(tokens)
+        return tokens
+
+    monkeypatch.setattr(recovery_core, "_full_request_tokens", measure)
     seen = []
 
     def on_business(wire):

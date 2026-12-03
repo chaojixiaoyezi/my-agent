@@ -2,6 +2,8 @@
 # 模块用途: 验证兼容集合、有序发现恢复、线程历史及显式边界活跃选择。
 """工具发现的恢复投影不依赖执行循环、模型文字或其他 owner 状态。"""
 
+import pytest
+
 from agent_py_agent.agent.tooling.tool_search_state import pending_carried_loaded_tool_names
 
 
@@ -62,7 +64,8 @@ def test_active_selection_keeps_pins_and_recent_without_mutating_history():
 
 # LLM: 真实线程往返及原子更新保留独立完整历史；读取不得跨 parent/child 线程借状态。
 # 函数用途: 验证新发现顺序跨重读保留，元数据不被别的字段更新覆盖。
-def test_thread_discovery_retains_ordered_history_in_metadata(tmp_path):
+@pytest.mark.parametrize("delivery", [None, "native_reload", "inline"], ids=["legacy", "native", "inline"])
+def test_thread_discovery_retains_ordered_history_in_metadata(tmp_path, delivery):
     from dataclasses import replace
     from types import SimpleNamespace
 
@@ -80,11 +83,25 @@ def test_thread_discovery_retains_ordered_history_in_metadata(tmp_path):
     agent = SimpleNamespace(conversation_store=store)
     params = SimpleNamespace(task_attributes={"conversation_thread_id": thread.thread_id})
     for names in (["z", "a"], ["c", "a"]):
-        persist_discovered_tools(agent, params, {"tool_round": 1, "tool_result_envelope": {"tool_search": {"loaded_tool_names": names}}})
+        search = {"loaded_tool_names": names}
+        if delivery is not None:
+            search["schema_delivery"] = delivery
+        persist_discovered_tools(agent, params, {
+            "tool": "tool_search", "tool_round": 1, "tool_result_envelope": {"tool_search": search},
+        })
     restored = store.threads.load(thread.thread_id)
-    assert restored.loaded_tool_names == ("z", "a", "c")
-    assert restored.metadata == {"kept": 7, "discovered_tool_history": ["z", "c", "a"],
-                                 "discovered_tool_revisions": {"z": 1, "a": 2, "c": 2}}
+    expected_metadata = {
+        "kept": 7,
+        "discovered_tool_history": ["z", "c", "a"],
+        "discovered_tool_revisions": {"z": 1, "a": 2, "c": 2},
+        "discovery_exposure_epoch": 2,
+    }
+    expected_loaded = ("z", "a", "c")
+    if delivery == "inline":
+        expected_loaded = ()
+        expected_metadata["pending_discovered_tools"] = ["z", "a", "c"]
+    assert restored.loaded_tool_names == expected_loaded
+    assert restored.metadata == expected_metadata
 
 
 # LLM: 有序使用序列按旧到新表达真实使用时序，选择最近使用者但不重排最终发现前缀。

@@ -138,12 +138,17 @@ def test_p2a_automatic_open_circuit_noop_respects_window(monkeypatch, tokens, ex
     import time
 
     from agent_py_agent.agent.agent_core import compact_request_recovery as recovery
+    from agent_py_agent.agent.agent_core.tool_request_projection import (
+        ToolLoopRequestInput,
+        ToolLoopRequestProjection,
+    )
 
     policy = SimpleNamespace(trigger_tokens=900, context_window_tokens=1000, failure_threshold=3, failure_cooldown_seconds=600)
     thread = SimpleNamespace(compact_consecutive_failures=3, compact_failure_updated_at=time.time())
     source = SimpleNamespace(policy=policy, thread=thread, messages=("history",))
     host = SimpleNamespace(agent=SimpleNamespace(config=SimpleNamespace()), source=source, calibration=None)
-    monkeypatch.setattr(recovery, "project_tool_loop_request", lambda _: SimpleNamespace(status="ready"))
+    projection = ToolLoopRequestProjection(status="ready", messages=[{"role": "user", "content": "history"}])
+    monkeypatch.setattr(recovery, "project_tool_loop_request", lambda _: projection)
     monkeypatch.setattr(recovery, "compact_request_source_supported", lambda *a, **k: True)
     monkeypatch.setattr(recovery, "projected_model_context_components", lambda *a, **k: (tokens, {}))
-    assert recovery._automatic_recovery_noop(host, object(), None) is expected
+    assert recovery._automatic_recovery_noop(host, ToolLoopRequestInput(), None) is expected

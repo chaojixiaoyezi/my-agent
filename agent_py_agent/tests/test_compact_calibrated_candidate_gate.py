@@ -28,7 +28,6 @@ from agent_py_agent.agent.agent_core import tool_model_generation
 from agent_py_agent.agent.agent_core.model.context_pressure import (
     _provider_calibrated_context_tokens,
     preflight_context_pressure_response,
-    projected_model_context_components,
 )
 from agent_py_agent.agent.agent_core.runtime.context_compactor import runtime_compact_policy
 from agent_py_agent.agent.backends import http
@@ -554,25 +553,24 @@ def _gateway_case(tmp_path, monkeypatch, *, ratio):
     monkeypatch.setattr(compact_module, "_summarize", lambda *args, **kwargs: _SUMMARY_TEXT)
     befores, candidates = [], []
     original_before = recovery._full_request_tokens
-    original_project = recovery._project_mixed_recovery_material
+    original_project = recovery._candidate_projection
 
     # LLM: 捕获真实完整请求计量后原样返回，不调整数值来制造场景成立。
     # 函数用途: 记录恢复前完整请求的原始大小。
-    def full_request_tokens(*args):
-        value = original_before(*args)
+    def full_request_tokens(agent_, frozen, *, params=None):
+        value = original_before(agent_, frozen, params=params)
         befores.append(value)
         return value
 
-    # LLM: 调用原混合恢复投影，只记录结构化候选视图的真实完整请求大小，不替换投影材料。
-    # 函数用途: 捕获被测Gateway恢复链构造的候选计量。
-    def project(*args):
-        value = original_project(*args)
-        if args[1].is_candidate:
-            candidates.append(projected_model_context_components(value.projection)[0])
+    # 只有候选走实际发送适配器的计量。原请求视图沿用此前记录的完整大小。
+    def project(agent_, material, tokens=None):
+        value = original_project(agent_, material, tokens)
+        if tokens is None:
+            candidates.append(value.projected_tokens)
         return value
 
     monkeypatch.setattr(recovery, "_full_request_tokens", full_request_tokens)
-    monkeypatch.setattr(recovery, "_project_mixed_recovery_material", project)
+    monkeypatch.setattr(recovery, "_candidate_projection", project)
     raws = _calibrated_provider(monkeypatch, ratio)
     business = _fake_provider_http(monkeypatch)
     return SimpleNamespace(
