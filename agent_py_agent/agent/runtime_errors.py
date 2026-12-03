@@ -27,6 +27,7 @@ from .contracts.model_call_ledger import (
     find_model_call_admission_error,
 )
 from .runtime_db.operations import RuntimeConflictError, RuntimeExecutionBusyError
+from .runtime_db.run_cancellation import RuntimeCancellationConflict
 
 # 错误文本最多回 300 字符：超长截断，防错误信息撑爆回执。
 _MAX_ERROR_TEXT_CHARS = 300
@@ -81,7 +82,7 @@ def fallback_error_code(exc: BaseException) -> str:
         return "PROVIDER_TIMEOUT"
     if is_provider_transient_error(exc):
         return "TRANSIENT_ERROR"
-    if isinstance(exc, RuntimeConflictError):
+    if isinstance(exc, (RuntimeConflictError, RuntimeCancellationConflict)):
         return "RUNTIME_CONFLICT"
     return "UNKNOWN_ERROR"
 
@@ -270,6 +271,34 @@ def runtime_error_report(exc: BaseException, *, context: str = "") -> dict[str, 
 
     if isinstance(exc, ProjectionReadUnavailableError):
         return _sqlite_operational_report(exc, context=context)
+    if isinstance(exc, PermissionError):
+        from .subagents.authorization_gate import AuthorizationError
+
+        if isinstance(exc, AuthorizationError):
+            return _report(
+                exc,
+                _template(
+                    "authorization",
+                    "当前请求未获目标操作授权；请核对 owner、父子关系及原执行权记录。",
+                    "subagent authorization refused",
+                    recoverable=False,
+                ),
+                context=context,
+            ) | {"error_code": "PERMISSION_DENIED"}
+    if isinstance(exc, (RuntimeConflictError, RuntimeCancellationConflict)):
+        report = _report(
+            exc,
+            _template(
+                "state_conflict",
+                "原执行身份或状态已变化；请核对原 run 与 attempt 的当前状态后再处理。",
+                "runtime state changed or could not be confirmed",
+                recoverable=False,
+            ),
+            context=context,
+        ) | {"error_code": "RUNTIME_CONFLICT"}
+        if isinstance(exc, RuntimeCancellationConflict):
+            report["reason_code"] = exc.reason
+        return report
     if isinstance(exc, (OSError, UnicodeError, ValueError)):
         return _report(
             exc,

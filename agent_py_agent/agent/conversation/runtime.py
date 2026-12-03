@@ -4029,7 +4029,7 @@ class _BackgroundSchedulerThreadLaneMixin:
         resume_kwargs = {} if deadline is None else {"deadline": deadline}
         operations = [
             ("process_completions", lambda: reconcile_process_completions(self.runtime.agent)),
-            ("collaboration_cases", lambda: self._process_collaboration_cases(now=current)),
+            ("collaboration_cases", lambda: self._process_collaboration_cases(now=current, **resume_kwargs)),
         ]
         if include_orphan_supervision:
             operations.extend((("ledger_gc", lambda: self._maybe_gc_ledger(now=current)),
@@ -4176,14 +4176,14 @@ class _BackgroundSchedulerTickMixin:
         except Exception:  # noqa: BLE001 - 增强维护失败不阻断正常调度
             return
 
-    def _process_collaboration_cases(self, *, now: float) -> None:
+    def _process_collaboration_cases(self, *, now: float, deadline: float | None = None) -> None:
         if self.collaboration_store is None:
             return
         from ..collaboration import CollaborationCoordinator
 
         CollaborationCoordinator(
             store=self.collaboration_store, conversation_store=self.store
-        ).tick(now=now)
+        ).tick(now=now, deadline=deadline)
 
     def _reclaim_orphaned_attempts(self, *, now: float) -> None:
         """R1-03 孤儿 attempt 兜底：锁过期超宽限且 run 非终态 → 按矩阵收口。

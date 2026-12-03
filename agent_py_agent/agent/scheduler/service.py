@@ -151,6 +151,7 @@ class SchedulerService:
         skill_snapshot_provider: Callable[[], Any] | None = None,
         follow_up: Any | None = None,
         cancellation_handler: Callable[[dict], Any] | None = None,
+        cancel_retry_config_provider: Callable[[], Any] | None = None,
         monitor_pool: Any | None = None,
         monitor_jitter_window_seconds: int = 30,
         read_bytes_provider: Callable[[], int] | None = None,
@@ -161,6 +162,7 @@ class SchedulerService:
         self.skill_snapshot_provider = skill_snapshot_provider
         self.follow_up = follow_up
         self.cancellation_handler = cancellation_handler
+        self.cancel_retry_config_provider = cancel_retry_config_provider
         self.read_bytes_provider = read_bytes_provider
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()

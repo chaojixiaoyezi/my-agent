@@ -6,6 +6,7 @@ import logging
 import os
 import sqlite3
 import stat
+import time
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 from sqlite3 import OperationalError
@@ -68,6 +69,12 @@ class CollaborationHistoryIndex:
                         case_id TEXT PRIMARY KEY, payload TEXT NOT NULL, status TEXT NOT NULL, created REAL NOT NULL
                     );
                     CREATE INDEX IF NOT EXISTS cases_status ON cases(status,case_id);
+                    CREATE INDEX IF NOT EXISTS cases_tick_order
+                        ON cases(created,case_id) WHERE status='open';
+                    CREATE TABLE IF NOT EXISTS case_tick_checks (
+                        case_id TEXT PRIMARY KEY, next_due REAL,
+                        urgent_min INTEGER NOT NULL, normal_min INTEGER NOT NULL
+                    );
                     CREATE TABLE IF NOT EXISTS requests (
                         seq INTEGER PRIMARY KEY AUTOINCREMENT, case_id TEXT NOT NULL, request_id TEXT NOT NULL,
                         payload TEXT NOT NULL, eligible INTEGER NOT NULL, priority TEXT NOT NULL, created REAL NOT NULL,
@@ -259,11 +266,14 @@ class CollaborationHistoryIndex:
     # LLM: 原no-follow及访问锁不变；重装种子先提交，随后业务BEGIN和回滚不影响初始化。
     # 函数用途: 提供一次原子事务，拒绝索引、sidecar 或父目录身份被替换。
     @contextmanager
-    def connect(self):
+    def connect(self, *, deadline=None, blocking=True):
         from ..io.sqlite_pool import open_budgeted_sqlite
-        with locked_json_path(self.root / ".history-access"):
+        timeout = 5 if blocking else 0
+        if deadline is not None:
+            timeout = max(0, deadline - time.monotonic())
+        with locked_json_path(self.root / ".history-access", blocking=blocking, deadline_s=deadline):
             if not nofollow_fs._supports_dir_fd():
-                with self._connect_portable() as db:
+                with self._connect_portable(timeout=timeout) as db:
                     yield db
                 return
             with ExitStack() as resources:
@@ -282,7 +292,7 @@ class CollaborationHistoryIndex:
                     os.fchmod(descriptor, 0o600)
                     pinned.append((path, descriptor))
                 _verify_files(self.root, root_fd, pinned)
-                db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+                db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
                 try:
                     db.execute("PRAGMA foreign_keys=ON")
                     _verify_files(self.root, root_fd, pinned)
@@ -299,7 +309,7 @@ class CollaborationHistoryIndex:
     # LLM: 便携路径仅POSIX收紧权限并先关闭种子FD；重装先提交，避免业务BEGIN嵌套和回滚撤销种子。
     # 函数用途: 为无dir_fd平台保留外键、提交、回滚与连接关闭合同。
     @contextmanager
-    def _connect_portable(self):
+    def _connect_portable(self, *, timeout):
         from ..io.sqlite_pool import open_budgeted_sqlite
         root_info = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
         pinned = []
@@ -318,7 +328,7 @@ class CollaborationHistoryIndex:
             finally:
                 os.close(descriptor)
         _verify_files(self.root, root_info, pinned)
-        db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=5)
+        db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
         try:
             db.execute("PRAGMA foreign_keys=ON")
             _verify_files(self.root, root_info, pinned)
@@ -438,6 +448,43 @@ class CollaborationHistoryIndex:
             row = db.execute("SELECT signature FROM case_files WHERE case_id=?", (case_id,)).fetchone()
             return row[0] if row else None
 
+    def tick_page(self, *, now, limits, limit, deadline):
+        """按持久游标读取固定数量的开放 case，不读取规范正文。"""
+        with self.connect(deadline=deadline) as db:
+            cursor = db.execute("SELECT value FROM meta WHERE key='case_tick_cursor'").fetchone()
+            after = tuple(json.loads(cursor[0])) if cursor and cursor[0] != "null" else None
+            boundary = "AND (c.created,c.case_id)>(?,?)" if after is not None else ""
+            rows = db.execute(
+                "SELECT c.created,c.case_id,f.signature,d.case_id IS NOT NULL,"
+                "t.case_id IS NULL OR t.urgent_min!=? OR t.normal_min!=? OR (t.next_due IS NOT NULL AND t.next_due<=?) "
+                "FROM cases c INDEXED BY cases_tick_order "
+                "LEFT JOIN case_files f ON f.case_id=c.case_id "
+                "LEFT JOIN dirty d ON d.case_id=c.case_id "
+                "LEFT JOIN case_tick_checks t ON t.case_id=c.case_id "
+                f"WHERE c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
+                (*limits, now, *(after or ()), limit),
+            ).fetchall()
+            partial = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone() != ("1",)
+            dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
+        return cursor, rows, partial, dirty
+
+    def save_tick_progress(self, *, previous, cursor, checks, limits):
+        """仅对未变化的规范版本登记判断结果，游标更新只接受原快照。"""
+        # 到期后仍可无等待地提交已完成页；锁忙时保留旧游标，下一轮重读。
+        with self.connect(blocking=False) as db:
+            db.executemany(
+                "INSERT OR REPLACE INTO case_tick_checks "
+                "SELECT f.case_id,?,?,? FROM case_files f JOIN cases c ON c.case_id=f.case_id "
+                "WHERE f.case_id=? AND f.signature=? AND c.status='open' "
+                "AND NOT EXISTS(SELECT 1 FROM dirty d WHERE d.case_id=f.case_id)",
+                [(next_due, *limits, case_id, signature) for case_id, signature, next_due in checks],
+            )
+            encoded = json.dumps(cursor)
+            if previous is None:
+                db.execute("INSERT OR IGNORE INTO meta VALUES ('case_tick_cursor',?)", (encoded,))
+            else:
+                db.execute("UPDATE meta SET value=? WHERE key='case_tick_cursor' AND value=?", (encoded, previous[0]))
+
     # LLM: 索引未结标记先于 canonical 写；旧已发表事实只能增强，首次写失败不可释放已知旧 case。
     # 函数用途: 耐久标记一个 case 的投影正在更新。
     def mark_dirty(self, case_id, *, published):
@@ -466,6 +513,7 @@ class CollaborationHistoryIndex:
             if evidence is not None:
                 self._put_evidence(db, evidence)
             db.execute("INSERT OR REPLACE INTO case_files VALUES (?,?)", (case_id, signature))
+            db.execute("DELETE FROM case_tick_checks WHERE case_id=?", (case_id,))
             db.execute("DELETE FROM dirty WHERE case_id=?", (case_id,))
 
     # LLM: case 原状态仍按字面 open 匹配；关闭时清热路由，重开时按保留的请求/回应恢复，不删除历史身份。
@@ -530,6 +578,7 @@ class CollaborationHistoryIndex:
             if errors:
                 db.execute("INSERT INTO case_errors VALUES (?,?)", (case.case_id, _encode(errors)))
             db.execute("INSERT OR REPLACE INTO case_files VALUES (?,?)", (case.case_id, signature))
+            db.execute("DELETE FROM case_tick_checks WHERE case_id=?", (case.case_id,))
             db.execute("DELETE FROM dirty WHERE case_id=?", (case.case_id,))
 
     # LLM: 首写尚未发表需耐久 published=0 且 canonical 缺失共同证明；旧已发表缺失一直保持未知。

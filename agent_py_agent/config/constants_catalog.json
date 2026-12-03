@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1958,
+  "count": 1960,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11372,6 +11372,14 @@
       "description": "墙钟相对单调钟多走超过此秒数时只提示可能暂停，并重置缺失确认；不能据此判断执行者死亡。"
     },
     {
+      "name": "_PHASE_MAX_RETRY_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/dispatch.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "重试",
+      "description": "失败相位的退避和相同阻塞诊断最多每 30 秒重试或记录一次。"
+    },
+    {
       "name": "_HISTORY_REPORT_CACHE_MAX_BYTES",
       "file": "agent_py_agent/agent/scheduler/event_effects.py",
       "value": 16777216,
@@ -11922,6 +11930,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "S1：重做退避的上限；容量拒绝通常在数秒内随其它控制请求结束而解除。"
+    },
+    {
+      "name": "_STOP_FAILURE_LOG_COUNT",
+      "file": "agent_py_agent/agent/subagents/cancellation.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "其它",
+      "description": "仅保留最近 1024 条停止失败签名，避免去重表随历史运行无限增长。"
     },
     {
       "name": "_CREATION_GENERATION_MAX_ENTRIES",

@@ -696,6 +696,7 @@ class SubagentAdvancedFieldsService:
 
 _TIMEOUT_INT_FIELDS = (
     ("lease_stale_without_heartbeat_seconds", 30, None),
+    ("scheduler_cancel_retry_max_seconds", 1, None),
     ("gateway_ready_timeout_seconds", 1, None),
     ("gateway_restart_turn_wait_seconds", 0, None),
     ("gateway_restart_drain_timeout_seconds", 0, None),

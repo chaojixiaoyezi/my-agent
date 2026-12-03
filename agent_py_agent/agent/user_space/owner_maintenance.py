@@ -7,13 +7,15 @@ from __future__ import annotations
 import hashlib
 import importlib
 import json
+import logging
 import os
+import sqlite3
 import time
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.json_io import (
@@ -30,7 +32,12 @@ from ..memory_store.candidate_index_repair import (
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
 from .home_layout import MyAgentHomePaths
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
-from .storage_lanes import STORAGE_LANE_SLICE_MS
+from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
+
+if TYPE_CHECKING:
+    from ..scheduler.history_index import SchedulerHistoryCheckpoint
+
+_logger = logging.getLogger(__name__)
 
 # 维护任务默认每天跑一次：过期内容清理按天为粒度足够，又不会频繁打扰 owner 目录。
 _DEFAULT_INTERVAL_SECONDS = 86_400
@@ -228,6 +235,76 @@ def _write_local_fts_projection(path, previous, projection):
     write_json_file_atomic_unlocked(path, payload)
     refresh_owner_quota_host_rows(path.parent.parent, ('data', ''))
     return OwnerMaintenanceResult(True, 'index_maintenance')
+
+
+@dataclass(frozen=True)
+class SchedulerHistoryMaintenance:
+    checkpoint: SchedulerHistoryCheckpoint
+    progressed: bool
+    logged_at: float | None
+    error: str = ""
+
+    @property
+    def status(self) -> dict[str, bool | int]:
+        return self.checkpoint.status
+
+    @property
+    def history_pending(self) -> bool:
+        return not self.checkpoint.complete
+
+
+def advance_scheduler_history_slice(
+    home: MyAgentHomePaths, *, previous: SchedulerHistoryMaintenance | None = None,
+    log_interval_seconds: float, now: float | None = None,
+) -> SchedulerHistoryMaintenance:
+    """独立于留存开关和调度相位追赶大欠账，续点只保存在历史投影库。"""
+    from ..common.managed_owner_generation import require_managed_owner_generation
+    from ..scheduler.history_index import SchedulerHistoryCheckpoint, SchedulerHistoryIndex
+    from ..scheduler.repository import _SchedulerRecordParsing
+
+    require_managed_owner_generation("request_admission")
+    parser = _SchedulerRecordParsing()
+    parser.owner = {"provider": home.owner_provider or "local", "kind": home.owner_kind or "main",
+                    "id": home.owner_id or "local/main"}
+    index = SchedulerHistoryIndex(home.owner_scheduler_history_jsonl, parser.owner, parser._parse_run, read_only=True)
+    deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+    checkpoint = previous.checkpoint if previous else SchedulerHistoryCheckpoint(False, 0, 0, 0)
+    progressed, error = False, ""
+    try:
+        before = checkpoint = index.checkpoint(deadline=deadline)
+        if before.needs_catch_up(STORAGE_LANE_SLICE_BYTES):
+            if before.generation == 0:
+                index._install(deadline=deadline)
+            result = index.maintain(max_bytes=STORAGE_LANE_SLICE_BYTES, deadline=deadline, io_deadline=deadline)
+            if result["rounds"]:
+                checkpoint = SchedulerHistoryCheckpoint(
+                    complete=result["complete"], cursor=result["cursor"], size=result["size"],
+                    generation=result["generation"], rebuilt_at=result["rebuilt_at"], stale=result["stale"],
+                )
+        progressed = ((checkpoint.generation, checkpoint.cursor) > (before.generation, before.cursor)
+                      or previous is not None and (checkpoint.generation, checkpoint.cursor) >
+                      (previous.checkpoint.generation, previous.checkpoint.cursor))
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        error = getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+        # 争用或读取失败不发表完整覆盖；保留最后已观察的续点供诊断。
+        checkpoint = SchedulerHistoryCheckpoint(
+            False, checkpoint.cursor, checkpoint.size, checkpoint.generation, checkpoint.rebuilt_at, checkpoint.stale,
+        )
+
+    current = time.monotonic() if now is None else now
+    logged_at = previous.logged_at if previous else None
+    changed = (previous is None or checkpoint.generation != previous.checkpoint.generation
+               or checkpoint.complete != previous.checkpoint.complete)
+    pending = not checkpoint.complete
+    if ((pending and (changed or logged_at is None or current - logged_at >= log_interval_seconds))
+            or (not pending and previous and previous.history_pending)):
+        _logger.info(
+            "SCHEDULER_HISTORY_INDEX_%s generation=%d cursor=%d size=%d rebuilt_at=%s owner=%s error=%s",
+            "PENDING" if pending else "COMPLETE", checkpoint.generation, checkpoint.cursor, checkpoint.size,
+            checkpoint.rebuilt_at, parser.owner["id"], error,
+        )
+        logged_at = current
+    return SchedulerHistoryMaintenance(checkpoint, progressed, logged_at, error)
 
 
 def owner_maintenance_due(owner_home: str | Path, *, now: float | None = None) -> bool:

@@ -105,6 +105,7 @@ DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | NETNS_DEPLOYMENT_KEYS | NEW_OWNER_N
     "adapter_workspace", "feishu_app_id", "feishu_app_secret", "feishu_verification_token", "feishu_encrypt_key",
     "feishu_callback_port", "feishu_webhook_max_body_bytes", "feishu_connection_mode", "feishu_ws_proxy", "qq_app_id", "qq_app_secret", "session_workspace",
     "conversation_workspace", "background_claim_ttl_seconds", "collaboration_workspace",
+    "scheduler_cancel_retry_max_seconds",
     "collaboration_auto_dispatch_max_runners", "audit_enabled", "audit_log_path", "daemon_mutate_state",
     "daemon_start_runners", "daemon_runner_instruction", "lease_stale_without_heartbeat_seconds", "log_level",
     "extension_plugins", "provider_max_concurrent_requests", "gateway_llm_inflight_limit", "responses_ws_idle_ttl_seconds",

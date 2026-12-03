@@ -12,7 +12,11 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..concurrency.interrupt import interrupt_by_name
-from ..tooling.process_registry import _birth_token_matches, capture_process_birth_token
+from ..tooling.process_registry import (
+    _birth_token_matches,
+    _process_instance_terminated,
+    capture_process_birth_token,
+)
 from .process_control import is_pid_alive
 from .runner_session_liveness import (
     has_fresh_runner_session,
@@ -34,6 +38,7 @@ class FrozenRunnerStop:
     run_id: str = ""
     attempt_id: str = ""
     session_id: str = ""
+    authority_absent: bool = False
 
 
 # LLM: 每个 worker 都登记 exact attempt 名；旧 batch 线程不是执行身份，不能回退中断共享或换代线程。
@@ -47,10 +52,17 @@ def signal_runner_attempt(run_id: str, attempt_id: str) -> str:
 # LLM: 调用者持 creation guard；整个有限批次也可能启动接续后代，因此 launch 不证明进程树排他。
 # 函数用途: 冻结原宿主的独占身份，缺身份或共享时不交付可升级的 PID 与 birth token。
 def freeze_runner_stop(task: object, tasks: list, closed_run_ids: set[str], *, kill_process: bool,
-                       tools_exit_confirmed: bool = False) -> FrozenRunnerStop:
+                       tools_exit_confirmed: bool = False,
+                       orphan_attempt_id: str | None = None) -> FrozenRunnerStop:
     session = runner_session_of(task)
     # 超时只表示需重核；原停止回执仍绑定同attempt时保留身份，不能当成无宿主。
-    if not has_fresh_runner_session(task) and not runner_session_matches_stop(task, session):
+    # 缺权威时仍核对文件层已经发表的原实例。心跳过期不能把原 PID 降级成未曾启动。
+    exact_orphan_session = (orphan_attempt_id and session.get("run_id") == task.id
+                            and session.get("attempt_id") == orphan_attempt_id and session.get("session_id"))
+    if orphan_attempt_id is not None:
+        if not exact_orphan_session:
+            session = {}
+    elif not has_fresh_runner_session(task) and not runner_session_matches_stop(task, session):
         session = {}
     if not session or session.get("in_process") is not False:
         return FrozenRunnerStop({"status": "no_pid"})
@@ -71,7 +83,7 @@ def freeze_runner_stop(task: object, tasks: list, closed_run_ids: set[str], *, k
         return FrozenRunnerStop({"status": "identity_unavailable", "pid": pid})
     siblings = []
     for candidate in tasks:
-        if candidate.id in closed_run_ids:
+        if candidate.id == task.id or candidate.id in closed_run_ids:
             continue
         other = (getattr(candidate, "attributes", {}) or {}).get("background_start") or {}
         other_session = runner_session_of(candidate)
@@ -90,7 +102,8 @@ def freeze_runner_stop(task: object, tasks: list, closed_run_ids: set[str], *, k
     return FrozenRunnerStop({"status": "cooperative_requested", "pid": pid}, pid, birth,
                             float(interval), not tools_exit_confirmed,
                             str(attrs.get('canonical_state_ref') or ''), str(task.id),
-                            str(session.get('attempt_id') or ''), str(session.get('session_id') or ''))
+                            str(session.get('attempt_id') or ''), str(session.get('session_id') or ''),
+                            orphan_attempt_id is not None)
 
 
 def _original_tools_exit_confirmed(stop: FrozenRunnerStop, diagnostics: dict | None = None) -> bool:
@@ -113,8 +126,10 @@ def _original_tools_exit_confirmed(stop: FrozenRunnerStop, diagnostics: dict | N
                                    proof_next_action='核对原规范会话文件；缺失只能保留未确认责任，禁止据worker消失宣称工具已退出')
             return False
         payload = json.loads(raw)
-        session = (payload.get('attributes') or {}).get('runner_session') or {}
-        receipt = ((payload.get('attributes') or {}).get('cancel_subagents') or {}).get('stop_receipt') or {}
+        attrs = payload.get('attributes') or {}
+        session = attrs.get('runner_session') or {}
+        stop_key = 'orphan_stop_pending' if stop.authority_absent else 'cancel_subagents'
+        receipt = (attrs.get(stop_key) or {}).get('stop_receipt') or {}
         ended = session.get('ended_at')
         if diagnostics is not None:
             diagnostics['proof_session_status'] = session.get('status')
@@ -138,13 +153,16 @@ def _original_tools_exit_confirmed(stop: FrozenRunnerStop, diagnostics: dict | N
 
 # LLM: 共用原出生比较兼容旧locale，原生复核失败仍是未知；只读观察不授整树信号权限，不把未知算退出。
 # 函数用途: 核对冻结宿主是否退出或确被新实例替换，同实例与无法观察分开报告。
-def cleanup_runner_stop(stop: FrozenRunnerStop) -> dict[str, object]:
+def cleanup_runner_stop(stop: FrozenRunnerStop, *, strict_exit: bool = False) -> dict[str, object]:
     report = dict(stop.report)
     if not stop.pid:
         return report
     if stop.cleanup_unconfirmed:
         report['tools_exit_confirmed'] = False
     if not is_pid_alive(stop.pid):
+        # 通用探活接口会把部分系统错误映射为 False；缺权威时必须有独立的正向退出事实。
+        if strict_exit and not _process_instance_terminated(stop.pid, stop.birth_token):
+            return {**report, "host_exited": False, "identity_confirmed": False}
         if stop.cleanup_unconfirmed:
             report['tools_exit_confirmed'] = _original_tools_exit_confirmed(stop, report)
         return {**report, "status": "exited", "host_exited": True}

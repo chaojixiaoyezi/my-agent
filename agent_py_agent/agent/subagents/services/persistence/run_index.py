@@ -2824,6 +2824,9 @@ def _stop_obligation_state(task) -> tuple[int, float]:
     if attrs is not None and not isinstance(attrs, dict):
         return 1, 0.0
     attrs = attrs or {}
+    # 缺权威的逻辑取消已发表，物理退出、工具或 PTY 仍待同代确认。
+    if "orphan_stop_pending" in attrs:
+        return 1, 0.0
     raw_history = attrs.get("runner_session_history")
     if raw_history is not None and not isinstance(raw_history, list):
         return 1, 0.0

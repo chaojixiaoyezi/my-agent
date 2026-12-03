@@ -47,6 +47,14 @@ class AuthorizationError(PermissionError):
     """授权门拒绝。语义与 load 的 FileNotFoundError 区分：存在但无权。"""
 
 
+class SubagentAuthorityMissing(AuthorizationError):
+    """同 owner、同任务树的文件记录存在，但 RuntimeDB 缺少 AgentRun。"""
+
+    def __init__(self, operation: str, run_id: str) -> None:
+        super().__init__(f"{operation}: 权威记录缺失: {run_id}")
+        self.run_id = run_id
+
+
 @dataclass(frozen=True)
 class OperationRequest:
     """一次受门操作的请求上下文。
@@ -192,9 +200,7 @@ def _authorize_runtime_authority(
         return
     agent_run = repo.agent_run_for_run_id(run_id)
     if agent_run is None:
-        raise AuthorizationError(
-            f"{request.operation}: 权威记录缺失: {run_id}"
-        )
+        raise SubagentAuthorityMissing(request.operation, run_id)
     agent_run_id = str(agent_run["agent_run_id"] or "").strip()
     # 1. TaskRun 权威存在。
     task_run = repo.get_task_run(str(agent_run["task_run_id"] or "").strip())

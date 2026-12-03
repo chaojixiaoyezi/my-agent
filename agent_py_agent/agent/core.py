@@ -690,6 +690,7 @@ class SimpleAgent(
             ),
             follow_up=_scheduler_follow_up_policy(self),
             cancellation_handler=lambda run: cancel_scheduled_task(self, self.scheduler_repository, run),
+            cancel_retry_config_provider=lambda: self.config,
             read_bytes_provider=lambda: self.config.retention_scan_slice_bytes,
         )
         with measure_restart_startup("db_open"):
@@ -913,7 +914,11 @@ class SimpleAgent(
         self, request_id: str, *, reason: str, related_request_ids: tuple[str, ...] = (),
         created_before: float | None = None,
     ):
-        from .subagents.authorization_gate import OperationRequest, authorize_operation
+        from .subagents.authorization_gate import (
+            OperationRequest,
+            SubagentAuthorityMissing,
+            authorize_operation,
+        )
         from .subagents.cancellation import (
             CancelSubagentTaskRequest,
             prepare_subagent_stops_for_cleanup,
@@ -926,17 +931,24 @@ class SimpleAgent(
                 for identity in identities:
                     targets.extend(self.subagent_run_ids_for_request(identity))
             requests = []
+            owner_id = str(getattr(self.home_paths, "owner_id", "") or "").strip()
             for run_id in dict.fromkeys(targets):
-                target = None
-                if created_before is not None:
-                    target = self.subagents.load(run_id)
-                    if max(float(target.created_at or 0.0), float(target.runner_last_attempt_at or 0.0)) > created_before:
-                        continue
-                requests.append(CancelSubagentTaskRequest(
+                target = self.subagents.load(run_id)
+                if created_before is not None and max(
+                    float(target.created_at or 0.0), float(target.runner_last_attempt_at or 0.0),
+                ) > created_before:
+                    continue
+                authority_absent = False
+                try:
                     authorize_operation(self.subagents, OperationRequest(
-                        operation="cancel", run_id=run_id,
-                        requester_owner=str(getattr(self.home_paths, "owner_id", "") or ""),
-                    ), target=target), reason, source="conversation_control",
+                        operation="cancel", run_id=run_id, requester_owner=owner_id,
+                    ), target=target)
+                except SubagentAuthorityMissing as exc:
+                    if not owner_id or target.owner != owner_id or target.id != exc.run_id:
+                        raise
+                    authority_absent = True
+                requests.append(CancelSubagentTaskRequest(
+                    target, reason, source="conversation_control", authority_absent=authority_absent,
                 ))
             return prepare_subagent_stops_for_cleanup(self, requests)
 

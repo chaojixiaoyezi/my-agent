@@ -12,6 +12,7 @@ import stat
 import time
 from collections.abc import Iterable
 from contextlib import ExitStack, closing
+from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 
@@ -136,6 +137,26 @@ def _verify_exact_source(path, handle, snapshot):
 
 # LLM: 索引只有查询和重放进度；原owner/schema解析器仍是行可信度裁决，所有连接均短借用并关闭。
 # 类用途: 按run_id点查及job/时间顺序分页，按有界批次重建旧JSONL。
+@dataclass(frozen=True)
+class SchedulerHistoryCheckpoint:
+    """只读投影进度，调度准入仍使用原历史证明。"""
+
+    complete: bool
+    cursor: int
+    size: int
+    generation: int
+    rebuilt_at: float = 0.0
+    stale: bool = False
+
+    @property
+    def status(self) -> dict[str, bool | int]:
+        return {"complete": self.complete, "cursor": self.cursor,
+                "size": self.size, "generation": self.generation}
+
+    def needs_catch_up(self, slice_bytes: int) -> bool:
+        return not self.complete and (self.stale or self.size - self.cursor > slice_bytes)
+
+
 class SchedulerHistoryIndex:
     # LLM: 只建本owner同目录的投影；SQLite文件私有创建，拒绝链接及非常规文件。
     # 函数用途: 初始化可重建索引，不读取历史正文。
@@ -215,7 +236,7 @@ class SchedulerHistoryIndex:
         # 外部改写、截断、替换或旧格式需要从头有界重放，以免保留中部改写后的旧定位。
         return {**snapshot, "generation": state["generation"] + 1, "cursor": 0,
                 "owner": self.owner, "errors": [], "line_index": True, "rebuilt_at": time.time(),
-                "stale": True}
+                "stale": True, "rebuilding": True}
 
     def _matches(self, state, snapshot):
         return state.get("owner") == self.owner and all(state.get(key) == value for key, value in snapshot.items())
@@ -235,6 +256,31 @@ class SchedulerHistoryIndex:
         size = snapshot["stamp"][2] if snapshot["stamp"] else 0
         return (state.get("line_index") and self._matches(state, snapshot) and state["cursor"] == size
                 and not state.get("pending") and not state.get("skipping"))
+
+    def checkpoint(self, *, deadline=None) -> SchedulerHistoryCheckpoint:
+        """只读取来源锚点和持久续点。索引不存在时保持只读，等待维护车道安装。"""
+        check_io_deadline(deadline)
+        snapshot = _snapshot(self.source)
+        stamp = snapshot["stamp"]
+        try:
+            with closing(self._connect(read_only=True, **_deadline_options(deadline))) as conn:
+                # 创建文件与事务建表之间可以被另一线程读到。
+                has_state = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' "
+                                         "AND name='history_state'").fetchone()
+                state = self._state(conn) if has_state else {}
+        except FileNotFoundError:
+            state = {}
+        size = stamp[2] if stamp else 0
+        if not stamp:
+            # 已见过规范历史的仓库仍沿原准入规则等待来源恢复。
+            return SchedulerHistoryCheckpoint(not state.get("stamp"), 0, 0, state.get("generation", 0))
+        complete = bool(self._complete(state, snapshot))
+        same_prefix = state.get("line_index") and (self._matches(state, snapshot) or self._extends(state, snapshot))
+        return SchedulerHistoryCheckpoint(
+            complete, state.get("cursor", 0) if same_prefix else 0, size, state.get("generation", 0),
+            rebuilt_at=state.get("rebuilt_at", 0.0),
+            stale=bool(not same_prefix or state.get("stale") or state.get("rebuilding")),
+        )
 
     @staticmethod
     def _read_raw_line(handle, position, length, size, *, meter=None, require_newline=False):
@@ -345,8 +391,9 @@ class SchedulerHistoryIndex:
         return state, start, position
 
     def _save_append(self, conn, state, start, position):
-        if state["cursor"] == start and not state.get("pending"):
+        if state["cursor"] == start and not state.get("pending") and not state.get("skipping"):
             state["cursor"] = position
+            state.pop("rebuilding", None)
         state.update(_snapshot(self.source))
         self._save(conn, state)
         conn.commit()
@@ -413,9 +460,13 @@ class SchedulerHistoryIndex:
             state["pending"], state["skipping"] = pending.hex(), skipping
             if _snapshot(self.source) != snapshot:
                 raise BlockingIOError("history changed during backfill")
+            complete = state["cursor"] == size and not pending and not skipping
+            if complete:
+                state.pop("rebuilding", None)
             self._save(conn, state)
-            return {"complete": state["cursor"] == size and not pending and not skipping,
-                    "rows": rows, "bytes": used, "cursor": state["cursor"], "purged": purged,
+            return {"complete": complete, "rows": rows, "bytes": used, "cursor": state["cursor"], "purged": purged,
+                    "size": size, "generation": state["generation"], "rebuilt_at": state.get("rebuilt_at", 0.0),
+                    "stale": bool(state.get("stale") or state.get("rebuilding")),
                     "legacy_retired": bool(state.get("legacy_retired"))}
 
     # LLM: 调度后台拍内的有界维护片：同一连接至少一批、再按预算连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
@@ -427,11 +478,23 @@ class SchedulerHistoryIndex:
         backfill_options = {} if io_deadline is None else {"deadline": io_deadline}
         with closing(self._connect(**options)) as conn:
             while not total["rounds"] or (total["bytes"] < max_bytes and time.monotonic() < deadline):
-                result = self.backfill(conn=conn, **backfill_options)
+                if io_deadline is not None:
+                    if time.monotonic() >= io_deadline:
+                        break
+                    remaining_bytes = max_bytes - total["bytes"]
+                    try:
+                        result = self.backfill(conn=conn, max_bytes=min(262144, remaining_bytes), **backfill_options)
+                    except BlockingIOError:
+                        if not total["rounds"] or time.monotonic() < io_deadline:
+                            raise
+                        break  # 已提交的批次仍是有效续点。
+                else:
+                    result = self.backfill(conn=conn, **backfill_options)
                 total["rounds"] += 1
                 for key in ("rows", "bytes", "purged"):
                     total[key] += result[key]
-                total["complete"], total["cursor"] = result["complete"], result["cursor"]
+                total.update({key: result[key] for key in
+                              ("complete", "cursor", "size", "generation", "rebuilt_at", "stale") if key in result})
                 if not result["bytes"] and not result["purged"]:
                     break
             if (total["complete"] and not result.get("purged") and not result.get("legacy_retired")

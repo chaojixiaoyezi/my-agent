@@ -3,11 +3,14 @@
 # 模块用途: 组合原 scheduler 派发步骤并在唤醒前收口退休事件，避免服务类增长为第二执行器。
 from __future__ import annotations
 
+import logging
 import time
+from collections import OrderedDict
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 
 from ..assets import AssetLockBusy
+from ..common.cancellation import ToolCancelled
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
     SchedulerHistoryIndexPending,
@@ -17,6 +20,10 @@ from .repository import (
     scheduler_tick_deadline,
 )
 from .schedule import monitor_dispatch_after
+
+_LOGGER = logging.getLogger(__name__)
+# 失败相位的退避和相同阻塞诊断最多每 30 秒重试或记录一次。
+_PHASE_MAX_RETRY_SECONDS = 30.0
 
 
 @dataclass
@@ -85,6 +92,7 @@ class _OrderedKeySweep:
     pending: list = field(default_factory=list)
     inputs: object = None
     draft: object = None
+    reservation_limit: int | None = None
 
 
 class SchedulerTickProgress:
@@ -94,9 +102,15 @@ class SchedulerTickProgress:
         self.phase = 0
         self.after = {}
         self.history_pending = False
+        self._phase_waits = {}
+        self._held_log_at = {}
+        self.cancel_retries = OrderedDict()
 
     def pending(self):
-        return bool(self.phase or any(key is not None for key in self.after.values()) or self.history_pending)
+        return bool(
+            self.phase or self._phase_waits or self.history_pending
+            or any(key is not None for key in self.after.values())
+        )
 
     def run(self, service, *, now, deadline, limit, notify):
         repo = service.repository
@@ -104,7 +118,7 @@ class SchedulerTickProgress:
             ("asset", lambda page: repo.recover_pending_asset_batch()),
             ("history", lambda page: repo._advance_history_index_slice(deadline=deadline)),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
-            ("cancel", lambda page: _retry_cancellations(service, page=page)),
+            ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
             ("due", lambda page: repo.reserve_due_runs(now=now, limit=limit, page=page)),
             ("event", lambda page: repo.reserve_event_runs(now=now, limit=limit, page=page)),
@@ -114,20 +128,33 @@ class SchedulerTickProgress:
         with scheduler_tick_deadline(deadline):
             while self.phase < len(operations) and time.monotonic() < deadline:
                 name, operation = operations[self.phase]
+                retry_at, interval = self._phase_waits.get(name, (0.0, 0.0))
+                if time.monotonic() < retry_at:
+                    self.phase += 1
+                    continue
                 page = SchedulerTickPage(deadline, max(1, min(16, limit)), self.after.get(name))
                 try:
                     result = operation(page)
                 except SchedulerHistoryIndexPending:
-                    # 索引下一拍推进自己的持久位置；其它阶段仍可处理不依赖此证明的事实。
+                    # 历史下次推进持久位置，其余阶段仍能处理不依赖该证明的事实。
                     self.history_pending = True
-                except (AssetLockBusy, SchedulerStoreBusyError):
-                    # 本片取锁或来源变化时保留当前阶段和未消费的候选。
-                    return
-                except SchedulerStateError as exc:
-                    if exc.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED":
-                        self.phase = 0
+                    self._phase_waits.pop(name, None)
+                except ToolCancelled:
                     raise
+                except (AssetLockBusy, SchedulerStoreBusyError) as exc:
+                    # 锁等待已有片预算，保留原续点，允许下一轮立即重新取锁。
+                    self._log_held(name, exc, code="SCHEDULER_STORE_BUSY", retry_seconds=0.0)
+                except Exception as exc:
+                    delay = min(_PHASE_MAX_RETRY_SECONDS, max(1.0, interval * 2))
+                    self._phase_waits[name] = (time.monotonic() + delay, delay)
+                    self._log_held(name, exc, code="SCHEDULER_PHASE_FAILED", retry_seconds=delay)
+                    if isinstance(exc, SchedulerStateError) and exc.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED":
+                        self._phase_waits.pop("asset", None)
+                        self.phase = 0
+                        return
                 else:
+                    self._phase_waits.pop(name, None)
+                    self._held_log_at.pop(name, None)
                     if name == "history":
                         self.history_pending = not result.get("complete", False)
                     if page.resume_phase:
@@ -141,7 +168,30 @@ class SchedulerTickProgress:
                 repo._release_tick_store_source()
 
 
-def _retry_cancellations(service, *, page=None):
+    def _log_held(self, phase, exc, *, code, retry_seconds):
+        current = time.monotonic()
+        reason = getattr(exc, "error_code", None) or getattr(exc, "reason_code", None) or code
+        previous, next_log_at = self._held_log_at.get(phase, (None, 0.0))
+        signature = (reason, type(exc).__name__)
+        if signature == previous and current < next_log_at:
+            return
+        self._held_log_at[phase] = (signature, current + _PHASE_MAX_RETRY_SECONDS)
+        _LOGGER.warning(
+            "SCHEDULER_TICK_HELD phase=%s reason_code=%s error_type=%s next_retry_s=%.1f "
+            "effect_outcome=recheck_persisted_state next_action=retry_phase_from_saved_progress",
+            phase, reason, type(exc).__name__, retry_seconds,
+        )
+
+
+@dataclass(frozen=True)
+class _CancelRetry:
+    requested_at: object
+    attempted_at: float
+    attempts: int
+    delay: float
+
+
+def _retry_cancellations(service, *, page=None, retries=None):
     from .control import capture_cancel_confirmation
 
     if service.cancellation_handler is None:
@@ -149,19 +199,61 @@ def _retry_cancellations(service, *, page=None):
     repo = service.repository
     if page is None:
         for run in repo.pending_cancellation_runs():
-            service.cancellation_handler(run)
+            if run.get("cancel_cleanup_confirmed") is not True:
+                service.cancellation_handler(run)
         return
     if page.after is not None and page.after.draft is not None:
+        if page.expired():
+            page.resume_phase = True
+            return
         proof = page.after.draft
         repo.record_cancel_cleanup(proof.run["run_id"], confirmed=True, proof=proof)
         page.after.draft = None
         page.examined = 1
         page.complete_keys()
-        return
+        page.examined = 0
+        if page.after is None or page.expired():
+            return
+
+    from ..settings.config import AgentConfig
+    from ..subagents.cancellation import subagent_stop_retry_logging
+
+    provider = service.cancel_retry_config_provider
+    config = provider() if provider is not None else AgentConfig
+    maximum = max(1.0, float(config.scheduler_cancel_retry_max_seconds))
+    initial = min(maximum, max(1.0, float(config.orphan_supervision_interval_seconds)))
+    # 退避只跟踪近期尝试，终态或已删除 run 的记录随时间有界退场。
+    forget_before = time.monotonic() - 2 * maximum
+    for _ in range(STORAGE_LANE_SLICE_ENTRIES):
+        if not retries or next(iter(retries.values())).attempted_at > forget_before or page.expired():
+            break
+        retries.popitem(last=False)
+
     for run in repo.pending_cancellation_run_page(page):
-        with capture_cancel_confirmation() as receipts:
-            service.cancellation_handler(run)
+        if page.expired():
+            page.resume_phase = True
+            return
+        run_id = run["run_id"]
+        requested_at = run.get("cancel_requested_at")
+        current = time.monotonic()
+        previous = retries.get(run_id)
+        if previous is not None and previous.requested_at != requested_at:
+            previous = None
+        if previous is not None and current < previous.attempted_at + min(previous.delay, maximum):
+            continue
+        attempts = 1 if previous is None else previous.attempts + 1
+        delay = initial if previous is None else min(maximum, previous.delay * 2)
+        with capture_cancel_confirmation() as receipts, subagent_stop_retry_logging(attempts=attempts, next_retry_s=delay):
+            if page.expired():
+                page.resume_phase = True
+                return
+            try:
+                service.cancellation_handler(run)
+            finally:
+                retries[run_id] = _CancelRetry(requested_at, time.monotonic(), attempts, delay)
+                retries.move_to_end(run_id)
         if receipts:
+            retries.pop(run_id)
             page.after.draft = receipts[0]
             page.resume_phase = True
             return
@@ -227,6 +319,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                     run = progress.prepared = admitted.run
                     progress.phase, progress.job = "prepare", admitted.job
                     if page.expired():
+                        page.resume_phase = True
                         break
 
             if progress is None or progress.phase == "prepare":
@@ -257,6 +350,7 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
                     # 先保留原去重唤醒编号，下拍从原账本挂接点继续。
                     progress.phase, progress.wake_id = "attach", wake_id
                     if page.expired():
+                        page.resume_phase = True
                         break
             else:
                 wake_id = progress.wake_id

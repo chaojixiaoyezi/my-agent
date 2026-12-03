@@ -182,6 +182,7 @@ class GatewayLoopHealth:
         self._loop_errors: dict[str, int] = {}
         self._last_loop_errors: dict[str, dict] = {}
         self._loop_deferrals: dict[str, int] = {}
+        self._scheduler_history_index: dict[str, bool | int] | None = None
         self._print_failures = 0
         self._last_print_failure: dict = {}
         self._bg_tick_started_monotonic = 0.0
@@ -324,6 +325,10 @@ class GatewayLoopHealth:
             self._stall_reported = stalled
             return first
 
+    def note_scheduler_history_index(self, status: dict[str, bool | int]) -> None:
+        with self._lock:
+            self._scheduler_history_index = dict(status)
+
     # LLM: 保留原epoch展示键，新增单调起止及在途位供生产判定；字段同锁取样，dict字段返回副本。
     # 函数用途: 返回可直接并入心跳/状态载荷的扁平快照（副本）。
     def snapshot(self) -> dict:
@@ -356,6 +361,9 @@ class GatewayLoopHealth:
                 "last_dispatch_tick_error": dict(self._last_loop_errors.get("dispatcher", {})),
                 "loop_error_counts": dict(self._loop_errors),
                 "loop_deferral_counts": dict(self._loop_deferrals),
+                **({"scheduler_history_index": dict(self._scheduler_history_index),
+                    "history_pending": not self._scheduler_history_index["complete"]}
+                   if self._scheduler_history_index is not None else {}),
                 "last_loop_errors": {loop: dict(record) for loop, record in self._last_loop_errors.items()},
                 "loop_error_print_failures": self._print_failures,
                 "last_loop_error_print_failure": dict(self._last_print_failure),

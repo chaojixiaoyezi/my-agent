@@ -175,8 +175,8 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
         )
     monkeypatch.setattr(
         store,
-        "_prepare_history_read",
-        lambda: [{"case_id": dirty_case.case_id, "error": "simulated_recovery_deferred"}],
+        "_start_history_maintenance",
+        lambda **kwargs: None,
     )
 
     loaded_ids.clear()
@@ -190,16 +190,17 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
 
     # Corrupt index -> logs COLLABORATION_INDEX_UNAVAILABLE and returns [] with zero fallback scan.
     caplog.clear()
-    monkeypatch.setattr(
-        store,
-        "_prepare_history_read",
-        lambda: (_ for _ in ()).throw(sqlite3.OperationalError("index unavailable")),
-    )
-    with caplog.at_level(logging.WARNING, logger="agent_py_agent.agent.collaboration.coordinator"):
-        assert coordinator.tick(now=160.0) == []
+    with monkeypatch.context() as index_fault:
+        index_fault.setattr(
+            store.history_index,
+            "tick_page",
+            lambda **kwargs: (_ for _ in ()).throw(sqlite3.OperationalError("index unavailable")),
+        )
+        with caplog.at_level(logging.WARNING, logger="agent_py_agent.agent.collaboration.coordinator"):
+            assert coordinator.tick(now=160.0) == []
     assert any("COLLABORATION_INDEX_UNAVAILABLE" in rec.message for rec in caplog.records)
 
-    # Restore _prepare_history_read and verify per-case load error logs COLLABORATION_CASE_DEFERRED.
+    # Verify per-case load error logs COLLABORATION_CASE_DEFERRED after restoring the index.
     case_three = store.open_case(
         {
             "thread_id": thread.thread_id,
@@ -212,7 +213,6 @@ def test_nw01_coordinator_tick_queries_index_only_open_non_dirty_cases(
         }
     )
     caplog.clear()
-    monkeypatch.setattr(store, "_prepare_history_read", lambda: [])
 
     def flaky_load_case(case_id: str):
         if case_id == case_three.case_id:

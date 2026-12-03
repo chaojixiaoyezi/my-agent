@@ -621,17 +621,17 @@ class _SchedulerJobOperations:
         with self._mutation_scope(source=source) as (store, admission):
             run, _error = self._parse_run(store["runs"].get(run_id))
             if proof is not None:
-                if proof.run["owner"] != self.owner or proof.run["run_id"] != run_id:
+                if confirmed is not True or proof.run["owner"] != self.owner or proof.run["run_id"] != run_id:
                     return
                 job_id = proof.run["job_id"]
-                job, _error = self._parse_job(store["jobs"].get(job_id))
-                if job is None or run_id not in job.get("cancel_pending_run_ids", ()):
-                    return
                 if proof.active:
-                    if run is None or any(run.get(key) != proof.run.get(key) for key in _CANCEL_CLEANUP_IDENTITY):
+                    # 活跃原行上的取消代次仍可复核；旧 job 墓碑可能已经被清除。
+                    if (run is None or not run.get("cancel_requested_at") or run.get("cancel_cleanup_confirmed") is True
+                            or any(run.get(key) != proof.run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)):
                         return
                 else:
-                    if run_id in store["runs"]:
+                    job, _error = self._parse_job(store["jobs"].get(job_id))
+                    if job is None or run_id not in job.get("cancel_pending_run_ids", ()) or run_id in store["runs"]:
                         return
                     def matches(terminal):
                         return all(terminal.get(key) == proof.run.get(key) for key in _CANCEL_CLEANUP_IDENTITY)
@@ -693,7 +693,8 @@ class _SchedulerJobOperations:
             raw = store["runs"].get(run_id)
             run, _error = self._parse_run(raw)
             if not job_id:
-                if run is not None and run["run_id"] == run_id and run.get("cancel_requested_at"):
+                if (run is not None and run["run_id"] == run_id and run.get("cancel_requested_at")
+                        and run.get("cancel_cleanup_confirmed") is not True):
                     yield deepcopy(run)
                 continue
             parsed = next(self._cancellation_job_rows(store, job_ids=(job_id,)), None)
@@ -894,7 +895,7 @@ class _SchedulerReservationOperations:
     def _reserve_due_page(self, page, *, current, limit):
         def plan_reservations(store, candidates, active_runs):
             views = self._due_job_views_page(store, candidates, current)
-            return self._reserve_due_views(store, views, active_runs, current, limit)
+            return self._reserve_due_views(store, views, active_runs, current, page.after.reservation_limit or limit)
 
         return self._reserve_tick_page(
             page,
@@ -970,6 +971,19 @@ class _SchedulerReservationOperations:
             # 原候选、运行编号与编码可重用，历史来源必须重新证明。
             sweep.draft = replace(plan, history=None)
             raise
+        except (OwnerQuotaExceeded, OwnerQuotaUnavailable) as exc:
+            # 配额拒绝发生在历史和主账写入之前。保留未消费的键，当前扫描切为逐条提交。
+            if (not plan.skipped or len(plan.skipped) + len(plan.reserved) <= 1
+                    or isinstance(exc, OwnerQuotaUnavailable) and exc.reason_code != "reconciliation_pending"):
+                raise
+            sweep.draft = None
+            sweep.reservation_limit = 1
+            _LOGGER.info(
+                "SCHEDULER_MISFIRE_BATCH_SPLIT entries=%d error_type=%s "
+                "effect_outcome=not_started next_action=retry_one_reservation_at_a_time",
+                len(plan.skipped) + len(plan.reserved), type(exc).__name__,
+            )
+            return []
         page.examined = plan.examined
         sweep.draft = None
         page.complete_keys()
@@ -3275,7 +3289,7 @@ def _cancellation_keys(job_id, key, row, runs):
     if not isinstance(row, Mapping):
         return
     if not job_id:
-        if row.get("cancel_requested_at"):
+        if row.get("cancel_requested_at") and row.get("cancel_cleanup_confirmed") is not True:
             yield key, ""
     else:
         pending = row.get("cancel_pending_run_ids")

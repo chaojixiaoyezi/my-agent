@@ -1,12 +1,13 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
+from sqlite3 import OperationalError
 from typing import TYPE_CHECKING
 
+from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
 from .models import CaseDecision, new_decision_id
-
-logger = logging.getLogger(__name__)
 from .request_status import (
     CollaborationRequestStatus,
     is_blocked_request_status,
@@ -17,6 +18,8 @@ from .request_status import (
     request_has_required_evidence,
 )
 from .store import CollaborationStore
+
+logger = logging.getLogger(__name__)
 
 if TYPE_CHECKING:
     from ..conversation import ConversationStore
@@ -59,37 +62,37 @@ class CollaborationCoordinator:
         self.conversation_store = conversation_store
         self.policy = policy or CollaborationCoordinatorPolicy()
 
-    def tick(self, *, now: float) -> list[CaseDecision]:
-        decisions: list[CaseDecision] = []
+    def tick(self, *, now: float, deadline: float | None = None) -> list[CaseDecision]:
+        local_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
+        if time.monotonic() >= deadline:
+            return []
+        limits = (self.policy.urgent_min_evidence_packets, self.policy.normal_min_evidence_packets)
+        index = self.store.history_index
         try:
-            errors = self.store._prepare_history_read()
-            with self.store.history_index.connect() as db:
-                db.execute("BEGIN")
-                open_case_ids = [
-                    str(row[0])
-                    for row in db.execute(
-                        "SELECT c.case_id FROM cases c "
-                        "WHERE c.status = 'open' "
-                        "AND NOT EXISTS (SELECT 1 FROM dirty d WHERE d.case_id = c.case_id) "
-                        "ORDER BY c.created, c.case_id"
-                    )
-                ]
-                meta_row = db.execute("SELECT value FROM meta WHERE key = 'cases_complete'").fetchone()
-                partial = meta_row is None or str(meta_row[0]) != "1"
-                dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
+            previous, rows, partial, dirty = index.tick_page(
+                now=now, limits=limits, limit=STORAGE_LANE_SLICE_ENTRIES, deadline=deadline,
+            )
         except Exception as exc:  # noqa: BLE001
             logger.warning("COLLABORATION_INDEX_UNAVAILABLE error_type=%s", type(exc).__name__)
-            return decisions
+            return []
 
-        if errors or partial or dirty:
-            logger.warning(
-                "COLLABORATION_INDEX_DEFERRED error_count=%d partial=%s dirty=%s",
-                len(errors),
-                partial,
-                dirty,
-            )
+        if partial or dirty:
+            logger.warning("COLLABORATION_INDEX_DEFERRED partial=%s dirty=%s", partial, dirty)
+            # 规范文件的修复交给原维护线程，准备拍不执行一整页修复。
+            self.store._start_history_maintenance(needs_work=True)
 
-        for case_id in open_case_ids:
+        decisions: list[CaseDecision] = []
+        checks = []
+        cursor = None
+        for created, case_id, signature, case_dirty, due in rows:
+            if time.monotonic() >= deadline:
+                if cursor is None:
+                    return decisions
+                break
+            cursor = (created, case_id)
+            if case_dirty or not due:
+                continue
             try:
                 case = self.store.load_case(case_id)
             except Exception as exc:  # noqa: BLE001
@@ -101,9 +104,9 @@ class CollaborationCoordinator:
                 continue
             if case.status != "open":
                 continue
-            # 单 case 局部 I/O 异常仅延迟当前 case，避免阻断同批次健康 case；非 OSError 仍继续上抛。
+            # 单 case I/O 出错留到下一遍；程序错误沿原调用边界继续上抛。
             try:
-                decision = self._tick_case(case, now=now)
+                decision, next_due = self._tick_case(case, now=now)
             except OSError as exc:
                 logger.warning(
                     "COLLABORATION_CASE_DEFERRED case_id=%s error_type=%s",
@@ -113,22 +116,33 @@ class CollaborationCoordinator:
                 continue
             if decision is not None:
                 decisions.append(decision)
+            else:
+                checks.append((case_id, signature, next_due))
+        else:
+            if len(rows) < STORAGE_LANE_SLICE_ENTRIES:
+                cursor = None
+                if previous in (None, ("null",)) and not checks:
+                    return decisions
+        try:
+            index.save_tick_progress(previous=previous, cursor=cursor, checks=checks, limits=limits)
+        except (OSError, OperationalError) as exc:
+            logger.warning("COLLABORATION_TICK_PROGRESS_DEFERRED error_type=%s", type(exc).__name__)
         return decisions
 
-    def _tick_case(self, case, *, now: float) -> CaseDecision | None:
+    def _tick_case(self, case, *, now: float) -> tuple[CaseDecision | None, float | None]:
         if not case.thread_id:
-            return None
-        _mark_expired_requests(self.store, case.case_id, now=now)
+            return None, None
+        next_due = _mark_expired_requests(self.store, case.case_id, now=now)
         status = self.store.case_status(case.case_id)
+        if not _should_close_case(case.priority, status, self.policy, now, next_due=next_due):
+            return None, now if status.get("load_errors") else next_due
         evidence = self.store.case_evidence(case.case_id)
-        if not _should_close_case(case.priority, status, self.policy, now):
-            return None
         context = _close_context(case, status, evidence, store=self.store)
         wake_signal_id = self._raise_case_observation(case, context, now=now)
         decision = _case_close_decision(case, context, wake_signal_id, now)
         self.store.append_decision(decision)
         self.store.update_case_status(case.case_id, status="closed", now=now)
-        return decision
+        return decision, None
 
     def _raise_case_observation(self, case, context: dict, *, now: float) -> str:
         observation = self.conversation_store.observations.append({'thread_id': case.thread_id, 'event_type': "collaboration_case_closed", 'summary': context["summary"], 'urgency': case.priority, 'source_agent_id': case.created_by, 'root_task_id': case.task_id, 'evidence_refs': context["evidence_refs"], 'requires_main_agent': True, 'requires_llm_report': True, 'now': now, 'metadata': context["metadata"]})
@@ -138,7 +152,7 @@ class CollaborationCoordinator:
         return wake.wake_signal_id
 
 
-def _should_close_case(priority, status, policy, now: float) -> bool:
+def _should_close_case(priority, status, policy, now: float, *, next_due: float | None) -> bool:
     if bool(status.get("ready_for_main_agent")):
         return True
     evidence_count = int(status.get("evidence_count") or 0)
@@ -149,21 +163,18 @@ def _should_close_case(priority, status, policy, now: float) -> bool:
     )
     if evidence_count >= max(0, min_evidence):
         return True
-    requests = [
-        item
-        for item in status.get("requests", [])
-        if isinstance(item, dict)
-    ]
-    deadlines = [_float(item.get("deadline_at")) for item in requests]
-    deadlines = [item for item in deadlines if item > 0]
-    return bool(deadlines and min(deadlines) <= now)
+    return next_due is not None and next_due <= now
 
 
-def _mark_expired_requests(store: CollaborationStore, case_id: str, *, now: float) -> None:
+def _mark_expired_requests(store: CollaborationStore, case_id: str, *, now: float) -> float | None:
+    next_due = None
     evidence_sources_by_request = _evidence_sources_by_request(store, store.case_evidence(case_id))
     for request in store.case_requests(case_id):
         deadline = _float(request.deadline_at)
-        if deadline <= 0 or deadline > now:
+        if not deadline > 0:
+            continue
+        next_due = deadline if next_due is None else min(deadline, next_due)
+        if deadline > now:
             continue
         if (
             is_blocked_request_status(request.status)
@@ -190,6 +201,7 @@ def _mark_expired_requests(store: CollaborationStore, case_id: str, *, now: floa
                     "missing_responder_agent_ids": missing_responders,
                 }
             }})
+    return next_due
 
 
 def _evidence_sources_by_request(store: CollaborationStore, evidence) -> dict[str, set[str]]:

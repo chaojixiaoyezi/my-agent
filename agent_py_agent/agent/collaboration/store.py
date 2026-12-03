@@ -240,8 +240,8 @@ class CollaborationBaseStore:
 
     # LLM: 每实例至多一个后台迁移，健康库立即返回；启动不是覆盖完成证明。
     # 函数用途: 自动调度旧 case 的生产迁移，不在 hot miss 中同步枚举。
-    def _start_history_maintenance(self):
-        if self.history_index.coverage()["complete"]:
+    def _start_history_maintenance(self, *, needs_work=False):
+        if not needs_work and self.history_index.coverage()["complete"]:
             return
         with self._history_worker_lock:
             if self._history_worker is not None and self._history_worker.is_alive():

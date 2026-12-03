@@ -13,6 +13,7 @@ import logging
 import math
 import os
 import random
+import sqlite3
 import sys
 import threading
 import time
@@ -125,6 +126,7 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home,
     resolve_owner_home_location,
 )
+from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 from .gateway_lane_retry import BackgroundLaneRetry
 from .gateway_loop_backoff import (
     GATEWAY_IDLE_BACKOFF_JITTER_PERCENT,
@@ -469,7 +471,10 @@ _CONNECTION_BUDGET_LOG_TOP_DB_COUNT = 8
 # LLM: 单一 tick 的后台循环（维护、调度器到期、孤儿恢复）统一节奏：成功等 interval 并清零退避，出错记账、限流打印、
 #   等 max(interval, 退避)；异常绝不逃出，循环只随 stop_event 退出。新增后台循环必须走这里，不要自己 while+sleep。
 # 函数用途: 按统一的退避/限流节奏跑一个后台循环直到 stop_event 置位。
-def _run_loop_with_backoff(stop_event: threading.Event, tick: Callable[[], object], site: _LoopSite) -> None:
+def _run_loop_with_backoff(
+    stop_event: threading.Event, tick: Callable[[], object], site: _LoopSite, *,
+    success_wait: Callable[[], float] | None = None,
+) -> None:
     backoff = LoopErrorBackoff()
     while not stop_event.is_set():
         try:
@@ -479,7 +484,7 @@ def _run_loop_with_backoff(stop_event: threading.Event, tick: Callable[[], objec
             stop_event.wait(_wait_after_loop_error(backoff, site.interval))
             continue
         backoff.record_success()
-        stop_event.wait(site.interval)
+        stop_event.wait(site.interval if success_wait is None else success_wait())
 
 
 # LLM: 非正常退出记入 loop_health（/status 与心跳可见）和容错诊断输出；正常停止只更新健康账本。
@@ -1829,7 +1834,7 @@ class _RequestDispatcher:
                 _annotate_segment_failure(exc, phase=phase, attempt=backoff.consecutive_failures + 1)
                 raise
 
-        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True)
+        delay = self._run_segment(_HISTORY_REPAIR_SITE, backoff, maintain, lane=True, defer_sqlite_busy=True)
         if delay:
             return max(_LOCK_SIDECAR_SLICE_PAUSE_SECONDS, delay)
         from ..agent.gateway_parts.request_context import gateway_history_repair_due_seconds
@@ -1854,7 +1859,7 @@ class _RequestDispatcher:
     #   返回该段应额外推迟的秒数——只推迟这一段的下次到期，不碰派发轮询，也不置 tick_failed。
     # 函数用途: 跑一个后台修复段，记录段耗时与慢日志，返回它下次到期要额外等的秒数。
     def _run_segment(self, site: _LoopSite, backoff: LoopErrorBackoff, operation: Callable[[], object], *,
-                     lane: bool = False) -> float:
+                     lane: bool = False, defer_sqlite_busy: bool = False) -> float:
         started = time.monotonic()
         note_segment = loop_health.note_lane_segment if lane else loop_health.note_segment
         note_segment(site.context, None)
@@ -1865,7 +1870,12 @@ class _RequestDispatcher:
         except BackgroundCommitRefused:
             raise
         except Exception as exc:
-            _note_loop_tick_error(site, exc, backoff)
+            if (defer_sqlite_busy and isinstance(exc, sqlite3.Error)
+                    and ((getattr(exc, "sqlite_errorcode", 0) or 0) & 255) == sqlite3.SQLITE_BUSY):
+                loop_health.note_loop_deferral(site.loop)
+                backoff.record_failure("history_repair_sqlite_busy")
+            else:
+                _note_loop_tick_error(site, exc, backoff)
             return backoff.delay()
         else:
             backoff.record_success()
@@ -2534,7 +2544,11 @@ class _HintedStopWait:
 def _run_hinted_controller(controller, stop_event, site):
     hints = getattr(controller, "_wake_hints", None)
     if hints is None:
-        _run_loop_with_backoff(stop_event, controller.tick, site)
+        wait = getattr(controller, "_scheduler_history_wait", None)
+        if wait is None:
+            _run_loop_with_backoff(stop_event, controller.tick, site)
+        else:
+            _run_loop_with_backoff(stop_event, controller.tick, site, success_wait=wait)
         return
     event = controller._wake_event
 
@@ -2573,6 +2587,13 @@ def _run_hinted_controller(controller, stop_event, site):
                 hints.note_maintenance(("local", "main", "main"), controller._base_home.owner_home_dir, not_before=not_before)
         except Exception:
             hints._hint_failures += 1
+        publish_history = getattr(controller, "_publish_scheduler_history_continuation", None)
+        if publish_history is not None:
+            try:
+                # 留存策略读失败时，冷调度历史仍沿独立定时器推进。
+                publish_history(hints)
+            except Exception:
+                hints._hint_failures += 1
         return result
 
     _run_loop_with_backoff(_HintedStopWait(stop_event, event, hints.backstop, hints._closed_event), tick, fast_replace(site, interval=hints.backstop))
@@ -5141,6 +5162,10 @@ class _GatewayOwnerMaintenanceController:
         self._discovery_turn = True
         self._base_yield = False
         self._base_idle_first = False
+        self._scheduler_history_observed = OrderedDict()
+        self._scheduler_history_scoped = OrderedDict()
+        self._scheduler_history_base_catchup = False
+        self._next_scheduler_history_owner_scan = 0.0
         self._idle_compact_cursor: dict = {}
         self._cold_settled_ttl = max(0, int(getattr(context, "cold_start_settled_ttl_seconds", 0) or 0))
         self._cold_settled_state: dict[str, object] = {}
@@ -5236,14 +5261,22 @@ class _GatewayOwnerMaintenanceController:
         try:
             return self._tick_maintenance(now=now)
         except BackgroundCommitRefused:
+            self._scheduler_history_base_catchup = False
+            getattr(self, "_scheduler_history_scoped", {}).clear()
             return _maintenance_summary([], 0)
 
     def _tick_maintenance(self, *, now: float | None = None) -> dict[str, int]:
+        started = time.monotonic()
+        if self._scheduler_history_needs_wake() and started < self._next_scheduler_history_owner_scan:
+            self._resume_scheduler_history()
+            return _maintenance_summary([], 0)
+        self._next_scheduler_history_owner_scan = started + getattr(self, "interval", 0)
         if not getattr(self, "_cold_settled_done", True):
             self._advance_cold_settled_sweep()
         self._commit_base_maintenance(
             lambda: _cleanup_loaded_runtime_safety(self._base_agent), watermark="runtime_safety",
         )
+        self._advance_base_scheduler_history()
         if _startup_grace_active(self):
             return _maintenance_summary([], 0)
         current = float(now if now is not None else time.time())
@@ -5457,6 +5490,7 @@ class _GatewayOwnerMaintenanceController:
                     getattr(self, "_shutdown_control", None), maintain, owner=identity.owner_id, watermark="retention",
                 )
                 reports.append(report)
+            self._advance_scoped_scheduler_history(identity, key)
         except BackgroundCommitRefused:
             raise
         except Exception as exc:
@@ -5482,6 +5516,78 @@ class _GatewayOwnerMaintenanceController:
             not_before = current + max(self.interval, FTS_UPGRADE_INTERVAL_SECONDS) if budget is not None and budget.exhausted() else None
             hints.note_maintenance((identity.provider, identity.owner_kind, identity.owner_id),
                                    owner_home, not_before=not_before)
+
+    def _advance_scheduler_history(self, home, *, publish_status=False) -> bool:
+        from ..agent.user_space.owner_maintenance import advance_scheduler_history_slice
+
+        observations = self._scheduler_history_observed
+        key = home.owner_home_dir
+        previous = observations.pop(key, None)
+        progress = advance_scheduler_history_slice(
+            home, previous=previous, log_interval_seconds=self.interval,
+        )
+        observations[key] = progress
+        if len(observations) > _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
+            observations.popitem(last=False)
+        if publish_status:
+            loop_health.note_scheduler_history_index(progress.status)
+        hints = getattr(self, "_wake_hints", None)
+        if hints is not None and progress.checkpoint.complete and (
+            progress.progressed or previous is not None and previous.history_pending
+        ):
+            hints.events["scheduler_due"].set()
+        return progress.progressed and progress.checkpoint.needs_catch_up(STORAGE_LANE_SLICE_BYTES)
+
+    def _advance_base_scheduler_history(self) -> None:
+        home = getattr(self, "_base_home", None)
+        if getattr(home, "owner_scheduler_history_jsonl", None) is not None:
+            self._scheduler_history_base_catchup = self._commit_base_maintenance(
+                lambda: self._advance_scheduler_history(home, publish_status=True),
+                watermark="scheduler_history_index",
+            )
+
+    def _advance_scoped_scheduler_history(self, identity, key) -> None:
+        owner = resolve_owner_home(self._base_home.root, identity)
+        if not owner.scheduler_history_jsonl.is_file():
+            self._scheduler_history_scoped.pop(key, None)
+            return
+        scoped_home = home_paths_with_owner(self._base_home, owner)
+        catching_up = _commit_gateway_background(
+            getattr(self, "_shutdown_control", None),
+            lambda: self._advance_scheduler_history(scoped_home),
+            owner=identity.owner_id, watermark="scheduler_history_index",
+        )
+        # 每个续片机会轮到队尾，已登记的大欠账不会被刚发现的 owner 挤掉。
+        self._scheduler_history_scoped.pop(key, None)
+        if catching_up and len(self._scheduler_history_scoped) < _OWNER_MAINTENANCE_PRIORITY_OWNERS_COUNT:
+            self._scheduler_history_scoped[key] = identity
+
+    def _resume_scheduler_history(self) -> None:
+        """快续片只遍历已登记的积压，普通维护仍沿原扫描节奏。"""
+        if self._scheduler_history_base_catchup:
+            self._advance_base_scheduler_history()
+        if self._scheduler_history_scoped:
+            key, identity = next(iter(self._scheduler_history_scoped.items()))
+            try:
+                self._advance_scoped_scheduler_history(identity, key)
+            except BackgroundCommitRefused:
+                raise
+            except Exception as exc:
+                self._scheduler_history_scoped.pop(key, None)
+                _print_gateway_loop_error("gateway_owner_maintenance.scheduler_history_index", "/".join(key), exc)
+
+    def _scheduler_history_needs_wake(self) -> bool:
+        return bool(getattr(self, "_scheduler_history_base_catchup", False)
+                    or getattr(self, "_scheduler_history_scoped", {}))
+
+    def _scheduler_history_wait(self) -> float:
+        return (min(self.interval, STORAGE_LANE_SLICE_MS / 1000)
+                if self._scheduler_history_needs_wake() else self.interval)
+
+    def _publish_scheduler_history_continuation(self, hints) -> None:
+        if self._scheduler_history_needs_wake():
+            pause = max(STORAGE_LANE_SLICE_MS / 1000, hints._continuation_pause or 0)
+            hints.timer.schedule(("scheduler-history", "maintenance"), time.time() + pause)
 
 
 # LLM: 摘要只打印、不落盘，没有持久化读取方。failed 只算整次被拒（apply_outcome=refused，即 retention 用

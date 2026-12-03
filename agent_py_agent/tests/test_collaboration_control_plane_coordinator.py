@@ -249,6 +249,14 @@ def _owner_two_case_handoff_fixture(tmp_path: Path):
     }
 
 
+def _prepare_until_case_closes(env: dict, case, *, now: float) -> None:
+    # 一片可以在处理完首个 case 后到期；多调用几片验证真实续点。
+    for _ in range(4):
+        env["scheduler"].prepare_tick(now=now)
+        if env["store"].load_case(case.case_id).status == "closed":
+            return
+
+
 def _assert_case_a_deferred_and_case_b_closed(env: dict, caplog: pytest.LogCaptureFixture, *, now: float) -> None:
     store = env["store"]
     conversation = env["conversation"]
@@ -337,12 +345,12 @@ def test_scheduler_prepare_tick_defers_chmod_unreadable_handoff_and_recovers(
     try:
         handoff_path_a.chmod(0o000)
         with caplog.at_level(logging.WARNING, logger="agent_py_agent.agent.collaboration.coordinator"):
-            env["scheduler"].prepare_tick(now=30.0)
+            _prepare_until_case_closes(env, env["case_b"], now=30.0)
         _assert_case_a_deferred_and_case_b_closed(env, caplog, now=30.0)
     finally:
         handoff_path_a.chmod(0o600)
 
-    env["scheduler"].prepare_tick(now=31.0)
+    _prepare_until_case_closes(env, env["case_a"], now=31.0)
     _assert_case_a_recovered(env, now=31.0)
 
 
@@ -364,11 +372,11 @@ def test_scheduler_prepare_tick_defers_handoff_read_eio_and_recovers(
     monkeypatch.setattr(collab_store_common_mod, "read_text_lines_cached", flaky_read_text_lines_cached)
 
     with caplog.at_level(logging.WARNING, logger="agent_py_agent.agent.collaboration.coordinator"):
-        env["scheduler"].prepare_tick(now=30.0)
+        _prepare_until_case_closes(env, env["case_b"], now=30.0)
     _assert_case_a_deferred_and_case_b_closed(env, caplog, now=30.0)
 
     io_error_active["active"] = False
-    env["scheduler"].prepare_tick(now=31.0)
+    _prepare_until_case_closes(env, env["case_a"], now=31.0)
     _assert_case_a_recovered(env, now=31.0)
 
 
