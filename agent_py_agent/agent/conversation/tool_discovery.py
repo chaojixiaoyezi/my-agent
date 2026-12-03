@@ -17,6 +17,7 @@ from ..tooling.tool_search_state import (
 )
 
 if TYPE_CHECKING:
+    from .compact_guard import CompactRecoveryFacts
     from .compact_headroom import CompactSurfaceCAS, HeadroomDecision
 
 # 线程 metadata 键：缓存钉住期已发现、尚未进入原生工具表的名字（只在下一受控发现边界并入）。
@@ -653,12 +654,20 @@ def admit_effective_compact_tools(
 class _CompactSendPermit:
     used: bool = False
     lock: Lock = field(default_factory=Lock, repr=False)
+    attempt: _CompactPhysicalAttempt | None = field(default=None, repr=False)
+    retry_ready: bool = False
+    completed: bool = False
 
-    def consume_once(self) -> bool:
+    def current_call_id(self):
+        with self.lock:
+            return self.attempt.call_id if self.attempt is not None else ""
+
+    def consume_once(self, attempt=None) -> bool:
         with self.lock:
             if self.used:
                 return False
             self.used = True
+            self.attempt = attempt
             return True
 
 
@@ -671,10 +680,31 @@ class CommittedCompactProof:
     payload_digest: str = ""
     # 原件与合法候选共享一次发送资格，候选被拒或探针超时均不消费。
     permit: _CompactSendPermit = field(default_factory=_CompactSendPermit, repr=False, compare=False)
+    recovery_facts: CompactRecoveryFacts | None = field(default=None, repr=False, compare=False)
 
     def __deepcopy__(self, memo):
         # 原生 IR 恢复也会复制 live state；所有副本始终共用一次发送资格。
         return self
+
+
+@dataclass(frozen=True, eq=False)
+class _CompactPhysicalAttempt:
+    """一份已采用请求的只读发送凭据。源件、其它执行或已返回的旧 worker 均不能替换它。"""
+    proof: CommittedCompactProof
+    params: object
+    host: object
+    identity: tuple
+    call_id: str
+    payload_digest: str
+    number: int
+
+    def finish(self, *, retry: bool) -> None:
+        permit = self.proof.permit
+        with permit.lock:
+            if permit.attempt is self:
+                permit.retry_ready = retry
+                if not retry:
+                    permit.attempt = None
 
 
 def _checkpoint_identity(thread) -> tuple:
@@ -688,27 +718,32 @@ def committed_compact_proof(params) -> CommittedCompactProof | None:
     return state.get("_admitted_compact_surface") if isinstance(state, dict) else None
 
 
-def _invalid_compact_authority(proof, params, thread) -> str:
-    if proof.permit.used:
-        return "该凭据已消费"
+def _compact_authority_change(proof, params, thread):
     if proof.authorized is not None and not proof.authorized(params):
-        return "已提交来源或工具授权已变化"
+        return "AUTHORIZATION_CHANGED", "已提交来源或工具授权已变化"
     if proof.surface.still_current is not None and not proof.surface.still_current():
-        return "模型协议、展示配置或能力证明已失效"
-    if proof.checkpoint is not None and _checkpoint_identity(thread) != proof.checkpoint:
-        return "线程的检查点、代次或工具曝光版本已变化"
-    return ""
+        return "SURFACE_CHANGED", "模型协议、展示配置或能力证明已失效"
+    if proof.checkpoint is not None:
+        current = _checkpoint_identity(thread) if thread is not None else ()
+        if current[:3] != proof.checkpoint[:3]:
+            return "CHECKPOINT_CHANGED", "线程的检查点或代次已变化"
+        if current != proof.checkpoint:
+            return "EXPOSURE_CHANGED", "线程的工具曝光版本已变化"
+    return None
 
 
 def committed_compact_thread_current(params, thread) -> bool:
     proof = committed_compact_proof(params)
-    return proof is None or not _invalid_compact_authority(proof, params, thread)
+    return proof is None or (not proof.permit.used and not _compact_authority_change(proof, params, thread))
 
 
 def require_committed_compact_thread(params, thread) -> None:
     proof = committed_compact_proof(params)
-    if proof is not None and (reason := _invalid_compact_authority(proof, params, thread)):
-        raise _changed_compact_wire(reason)
+    if proof is not None:
+        if proof.permit.used:
+            raise _changed_compact_wire("该首次发送资格已消费")
+        if change := _compact_authority_change(proof, params, thread):
+            raise _changed_compact_wire(change[1])
 
 
 def _compact_authority(params):
@@ -726,14 +761,16 @@ def _compact_authority(params):
     return lambda other: matches(params) and (other is params or matches(other))
 
 
-def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None, *, thread=None, projection=None) -> None:
+def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None, *, thread=None, projection=None,
+                                   recovery_facts=None) -> None:
     """获胜后把一次性的表面凭据带到真正发请求的边界。"""
     state = getattr(params, "live_archive_state", None)
     if surface is not None and isinstance(state, dict):
         state["_admitted_compact_surface"] = CommittedCompactProof(
             surface, _checkpoint_identity(thread) if thread is not None else None,
             _compact_authority(params) if thread is not None else None,
-            _payload_digest((projection.provider_prompt, projection.messages)) if projection is not None else "")
+            _payload_digest((projection.provider_prompt, projection.messages)) if projection is not None else "",
+            recovery_facts=recovery_facts)
 
 
 def _payload_digest(payload) -> str:
@@ -754,29 +791,121 @@ def _changed_compact_wire(reason):
     )
 
 
-def verify_committed_compact_projection(agent, params, projection, *, consume: bool = False) -> None:
-    """复核原件；仅紧邻物理发送的调用可消费共享资格。"""
+def _compact_send_error(previous, code, reason):
+    if previous is None:
+        return _changed_compact_wire(reason)
+    from .compact_guard import ConversationCompactError
+
+    code = "COMPACT_RETRY_" + code
+    error = ConversationCompactError(
+        f"{code}：{reason}。前一次已尝试调用供应商，结果待核实，本次重传未发出。"
+        "请先核实前次调用回执，再按当前检查点与授权重建请求。",
+        code=code, recovery_facts=previous.proof.recovery_facts,
+    )
+    error.details = {"previous_call_id": previous.call_id, "logical_call_id": previous.identity[0],
+                     "previous_attempted": True, "previous_physical_attempts": previous.number,
+                     "side_effect_state": "unknown", "next_request_sent": False}
+    error.provider_retry_eligible = False
+    error.retryable = False
+    return error
+
+
+def require_compact_binding(params, expected):
+    proof = committed_compact_proof(params)
+    if expected is not None and proof is not expected:
+        permit = expected.permit
+        with permit.lock:
+            previous = permit.attempt
+        if previous is not None and previous.proof is expected and previous.params is params:
+            previous.finish(retry=False)
+        raise _compact_send_error(previous, "IDENTITY_CHANGED", "已准备的物理请求丢失或替换了绑定凭据")
+    return proof
+
+
+def verify_committed_compact_projection(agent, params, projection, *, consume=False, identity=(), call_id="", host=None,
+                                        expected_proof=None, previous_call_id=""):
+    """首发消费共享资格，重试逐次核验实际 wire。读线程、构造摘要和供应商 I/O 均在短锁外。"""
     from ..agent_core.tool_request_projection import native_compact_scope_key
 
-    proof = committed_compact_proof(params)
+    proof = require_compact_binding(params, expected_proof)
     if proof is None:
-        return
+        return None
+    permit = proof.permit
+    with permit.lock:
+        previous = permit.attempt
+        if permit.used:
+            if previous is None:
+                raise _changed_compact_wire("该首次发送资格已消费")
+            if (previous.proof is not proof or previous.params is not params or previous.host is not host
+                    or previous.identity != identity or not call_id):
+                raise _compact_send_error(previous, "IDENTITY_CHANGED", "当前执行、候选或逻辑调用与首发身份不同")
+            if not permit.retry_ready or previous.call_id != previous_call_id or previous.call_id == call_id:
+                raise _compact_send_error(previous, "ATTEMPT_CONFLICT", "前次调用尚未释放、物理编号已用或已有更新的调用")
+
     wire, surface = projection.wire_view, proof.surface
-    if wire is None or wire.tools_digest != surface.chosen_wire_digest:
-        raise _changed_compact_wire("实际适配器未能复现已冻结的工具表")
-    if native_compact_scope_key(agent, params, projection) != surface.scope_key:
-        raise _changed_compact_wire("实际模型请求与冻结的 scope 不同")
-    latest = agent.conversation_store.threads.require(proof.checkpoint[0]) if proof.checkpoint else None
-    if reason := _invalid_compact_authority(proof, params, latest):
-        raise _changed_compact_wire(reason)
-    if proof.source_input_digest and _payload_digest((projection.provider_prompt, projection.messages)) != proof.source_input_digest:
-        raise _changed_compact_wire("原请求的提示或压缩后历史已变化")
-    if proof.payload_digest and _payload_digest(wire.payload) != proof.payload_digest:
-        raise _changed_compact_wire("目标模型的实际请求与冻结载荷不同")
-    if consume:
-        if not proof.permit.consume_once():
-            raise _changed_compact_wire("另一物理调用已消费该凭据")
-        params.live_archive_state.pop("_admitted_compact_surface", None)
+    latest = agent.conversation_store.threads.load(proof.checkpoint[0]) if proof.checkpoint else None
+    change = _compact_authority_change(proof, params, latest)
+    digest = ""
+    if change is None:
+        if wire is None or wire.tools_digest != surface.chosen_wire_digest:
+            change = "SURFACE_CHANGED", "实际适配器未能复现已冻结的工具表"
+        elif native_compact_scope_key(agent, params, projection) != surface.scope_key:
+            change = "SCOPE_CHANGED", "实际模型请求与冻结的作用域不同"
+        elif proof.source_input_digest and _payload_digest((projection.provider_prompt, projection.messages)) != proof.source_input_digest:
+            change = "PAYLOAD_CHANGED", "原请求的提示或压缩后历史已变化"
+        else:
+            expected = previous.payload_digest if previous else proof.payload_digest
+            if expected or consume:
+                digest = _payload_digest(wire.payload)
+                if expected and digest != expected:
+                    change = "PAYLOAD_CHANGED", "实际业务载荷与首发冻结摘要不同"
+    if change:
+        if previous is not None:
+            previous.finish(retry=False)
+        raise _compact_send_error(previous, *change)
+    if not consume:
+        return None
+
+    if not call_id or not identity or not identity[0]:
+        raise _compact_send_error(previous, "IDENTITY_CHANGED", "物理调用或逻辑调用缺少账本身份")
+    attempt = _CompactPhysicalAttempt(proof, params, host, identity, call_id, digest, previous.number + 1 if previous else 1)
+    if previous is None:
+        if not permit.consume_once(attempt):
+            raise _changed_compact_wire("另一物理调用已消费该首次发送资格")
+    else:
+        with permit.lock:
+            if permit.attempt is not previous or not permit.retry_ready:
+                raise _compact_send_error(previous, "ATTEMPT_CONFLICT", "另一物理调用已取得或结束本次重试")
+            permit.attempt = attempt
+            permit.retry_ready = False
+    return attempt
+
+
+def finish_compact_response(params, call_id, *, retry):
+    """只有对应物理调用的响应能开放断流重试，或释放本轮材料给后续正常工具轮。"""
+    proof = committed_compact_proof(params)
+    if proof is not None:
+        permit = proof.permit
+        with permit.lock:
+            attempt = permit.attempt
+            if attempt is not None and attempt.params is params and attempt.call_id == call_id:
+                permit.retry_ready = retry
+                if not retry:
+                    permit.attempt = None
+                    permit.completed = True
+                    if committed_compact_proof(params) is proof:
+                        params.live_archive_state.pop("_admitted_compact_surface")
+
+
+def retire_compact_retry(params):
+    """宿主结束这次恢复或收到取消时撤销重试资格，保留已消费标记以拒绝迟到的副本。"""
+    proof = committed_compact_proof(params)
+    if proof is not None:
+        with proof.permit.lock:
+            attempt = proof.permit.attempt
+            if attempt is not None and attempt.params is params:
+                proof.permit.attempt = None
+                proof.permit.retry_ready = False
 
 
 def rebind_committed_compact_projection(agent, params, projection, *, presentation) -> None:

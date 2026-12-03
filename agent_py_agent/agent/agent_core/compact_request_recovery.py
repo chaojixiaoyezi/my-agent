@@ -46,6 +46,12 @@ from ..conversation.compact_projection import (
 from ..conversation.compact_provider_surface import ConversationCompactProviderSurface
 from ..conversation.compact_request_budget import CompactAttemptExhausted
 from ..conversation.compact_tool_summary import sent_retained_ir
+from ..conversation.tool_discovery import (
+    CommittedCompactProof,
+    committed_compact_proof,
+    require_compact_binding,
+    retire_compact_retry,
+)
 from ..prompting_parts.builder import PromptBuilder, PromptRenderInput, render_prepared_prompt
 from ..prompting_parts.cache_layout import prompt_cache_layout
 from ..prompting_parts.runtime_injection import replace_runtime_injection_text
@@ -114,6 +120,7 @@ class PreparedCompactRecovery:
     # LLM: 已提交候选的（参数, prompt）；只供仍拿着渲染时原参数对象的后续尝试（瞬断重试）复用，换参数对象或回合结束即失效。
     # 字段用途: 让重试发送与首次尝试相同的已提交恢复请求，而不是压缩前的旧请求。
     committed_request: tuple[object, str] | None = field(default=None, repr=False)
+    committed_proof: CommittedCompactProof | None = field(default=None, repr=False)
     # LLM: select 卸掉主请求历史前为回合中归档摘要取出的缓存前缀（ActiveTurnCacheFork）；只给本次摘要用，用完即清。
     active_cache_fork: object | None = field(default=None, repr=False)
 
@@ -318,7 +325,11 @@ class PreparedCompactRecovery:
 
         if result.admitted_surface is None:
             material = _adopt_committed_tool_pruning(material, source, result, agent=agent)
-        bind_committed_compact_surface(material.params, result.admitted_surface, thread=result.thread, projection=material.projection)
+        if result.admitted_surface is not None:
+            bind_committed_compact_surface(
+                material.params, result.admitted_surface, thread=result.thread, projection=material.projection,
+                recovery_facts=_recovery_budget_facts(self, params, before_tokens, committed=True),
+            )
         raw_tokens = result.request_projection.projected_tokens
         surface_fingerprint = None
         if material.projection is not None and material.projection.status == "ready":
@@ -332,21 +343,43 @@ class PreparedCompactRecovery:
         self.host_state = material.host_state
         self.committed = True
         self.committed_thread = result.thread
-        self.committed_request = (material.params, material.projection.prompt)
+        self.remember_request(material.params, material.projection.prompt)
         if self.on_commit is not None:
             self.on_commit(result.thread.compact_generation)
         return self.committed_request
 
-    # LLM: 已提交后，凡传入渲染时记录的那份原参数对象（按对象身份，不按请求 ID）都命中同一候选，覆盖瞬断重试。
-    # 传入别的参数对象即清除：成功后循环改用候选参数，下一工具轮必然清除；宿主随回合作用域结束释放，不能跨请求复用。
-    # 同轮重跑分支（空响应修复、插话取代）由 _model_turn_or_retry 先换成候选参数，不会再拿原参数进来。
-    # 函数用途: 让重试直接复用已提交的恢复请求，不在旧参数上重建、回收或注入插话。
+    def remember_request(self, params, prompt):
+        self.committed_request = (params, prompt)
+        self.committed_proof = committed_compact_proof(params)
+
     def committed_selection(self, agent: object, params: object) -> tuple[object, str] | None:
+        """瞬断交还原件和证明，已明确结束的采样只向宿主交接一次已采用参数。"""
         if self.committed_request is None or agent is not self.agent:
             return None
-        if params is not self.render_params:
-            self.committed_request = None
+        saved, _ = self.committed_request
+        token = getattr(saved, "cancellation_token", None)
+        cancelled = token is not None and token.cancelled
+        completed = self.committed_proof is not None and self.committed_proof.permit.completed
+        if (params is not self.render_params and not cancelled and not completed and self.committed_proof is not None
+                and self.committed_proof.permit.current_call_id()):
+            # 并发查询不能替仍有物理尝试的原宿主结束重试。
             return None
+        if params is not self.render_params or cancelled or completed:
+            # 原调用的空响应或插话修复需要接走已采用参数，随后按新输入重建。
+            selected = self.committed_request if completed and params is self.render_params else None
+            self.committed_request = None
+            self.committed_proof = None
+            retire_compact_retry(saved)
+            if cancelled:
+                token.raise_if_cancelled()
+            return selected
+        try:
+            require_compact_binding(saved, self.committed_proof)
+        except ConversationCompactError:
+            # 错误收尾会再查一次已提交选择；交还原错误及前次外发事实。
+            self.committed_request = None
+            self.committed_proof = None
+            raise
         return self.committed_request
 
     # LLM: 自动阈值判定的类入口只做转发（测试按此名旁听/替换）；判定本身在模块函数 _automatic_recovery_noop，读同一冻结校准。
@@ -438,7 +471,7 @@ def remember_adopted_compact_request(agent, source, target, prompt=None):
     if isinstance(recovery, PreparedCompactRecovery) and recovery.agent is agent:
         saved = recovery.committed_request
         if saved is not None and saved[0] is source:
-            recovery.committed_request = (target, saved[1] if prompt is None else prompt)
+            recovery.remember_request(target, saved[1] if prompt is None else prompt)
 
 
 # LLM: 冻结投影须完整；熔断open且原输入严格低于物理窗口时跳过可选摘要，不把触发线当硬容量；强制恢复仍在select拒绝。
@@ -633,25 +666,31 @@ def _restore_optional_preflight(recovery, params, frozen, before_tokens: int, ex
 
 
 
-def _recovery_failure(recovery, params, before_tokens: int, exc: Exception) -> ConversationCompactError:
-    """结构化预算沿原异常报告传播；只描述本次未发送，不抹掉已经发生的工具执行。"""
+def _recovery_budget_facts(recovery, params, before_tokens, *, committed=False):
+    """冻结本次恢复的原始预算，供提交前失败和已提交后的重传回执共用。"""
     from ..backends.tool_ir import ToolResult
 
-    code = compact_exception_code(exc)
-    capacity = exc.capacity if isinstance(exc, ConversationCompactError) else None
     policy = recovery.source.policy
     window = policy.context_window_tokens
     physical = model_request_input_ceiling(recovery.agent, window)
     requested_output = getattr(recovery.agent.backend, "max_tokens", None)
-    facts = CompactRecoveryFacts(
+    return CompactRecoveryFacts(
         current_tokens=calibrated_compact_request_tokens(before_tokens, getattr(recovery, "calibration", None)),
         trigger_tokens=policy.trigger_tokens, recovery_target_tokens=policy.recovery_target_tokens,
         context_window_tokens=window, physical_input_ceiling_tokens=physical,
         known_output_reserve_tokens=window - physical,
         requested_output_tokens=requested_output if type(requested_output) is int and requested_output >= 0 else None,
         prior_tool_results=sum(isinstance(item, ToolResult) for item in params.tool_ir_history),
-        pressure_forced=bool(recovery.force),
+        pressure_forced=bool(recovery.force), compact_committed=committed,
     )
+
+
+def _recovery_failure(recovery, params, before_tokens: int, exc: Exception) -> ConversationCompactError:
+    """结构化预算沿原异常报告传播；只描述本次未发送，不抹掉已经发生的工具执行。"""
+    code = compact_exception_code(exc)
+    capacity = exc.capacity if isinstance(exc, ConversationCompactError) else None
+    facts = _recovery_budget_facts(recovery, params, before_tokens)
+    window, physical = facts.context_window_tokens, facts.physical_input_ceiling_tokens
     if code == "COMPACT_CANDIDATE_TOO_LARGE":
         candidate = str(capacity.candidate_tokens) if isinstance(capacity, CompactCapacityFacts) else "未知"
         if not isinstance(capacity, CompactCapacityFacts):

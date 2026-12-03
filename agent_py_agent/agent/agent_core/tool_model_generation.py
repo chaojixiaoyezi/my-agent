@@ -18,7 +18,11 @@ from queue import Empty, Queue
 from threading import Event, Lock, local
 
 from ..backends import ModelResponse, ProviderRequestOptions, tool_ir
-from ..backends.errors import ProviderTimeoutError
+from ..backends.errors import (
+    ProviderRequestRejectedError,
+    ProviderResponseError,
+    ProviderTimeoutError,
+)
 from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.provider_backoff import provider_logical_call_id, register_provider_logical_success
 from ..backends.reply_diagnostics import remember_model_call
@@ -26,7 +30,7 @@ from ..backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from ..backends.tool_ir import AssistantTurn, ToolResult
 from ..capability import runtime_config_reload
 from ..capability.config import CapabilityConfig
-from ..common.cancellation import raise_if_cancelled
+from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.managed_owner_generation import require_agent_managed_owner_generation
 from ..common.mapping_types import is_mapping
@@ -40,6 +44,12 @@ from ..concurrency.work_item_pool import MODEL_CALL_POOL, WorkItemHandle, regist
 from ..conversation import background_shutdown, input_media
 from ..conversation.context_usage import capture_context_usage_binding
 from ..conversation.model_metrics import publish_model_metrics
+from ..conversation.tool_discovery import (
+    CommittedCompactProof,
+    committed_compact_proof,
+    finish_compact_response,
+    retire_compact_retry,
+)
 from ..io.sqlite_scope import release_idle_scope_connections
 from ..llm_scale import hot_path
 from ..model_guidance import provider_system_instruction
@@ -337,6 +347,9 @@ class _ModelGenerationState:
     # guard 与 worker 共享的"是否仍是当前调用"事实；放弃后 worker 不再提交插话或发出请求。
     liveness: _CallLiveness = field(default_factory=_CallLiveness)
     token_budget: RequestTokenBudget | None = None
+    logical_call_id: str = ""
+    compact_proof: CommittedCompactProof | None = field(default=None, repr=False, compare=False)
+    compact_previous_call_id: str = ""
 
 
 # LLM: 工具模型轮先按可选真实 child 范围冻结输入，再沿原 IR/preflight/调用/用量路径；冻结未知不改变有效模型。
@@ -385,6 +398,9 @@ def _generate_model_response_steps(request: ModelGenerateParams, *, park: bool):
         response, final_state = yield from _generate_or_recover_context_pressure_steps(request, state, park=park)
         _record_run_cost(request, response)  # 审计 #19/#2:真实 USD 成本累计到 owner/run 维度
         response = _finish_model_generation(request, final_state, response)
+        if committed_compact_proof(request.params) is not None:
+            finish_compact_response(request.params, final_state.call_id, retry=_stream_incomplete_retryable(
+                ModelTurnRequest(request.prompt, response, request.params)))
         # 外层仍可重试断流/上下文恢复；物理失败或超时本身不是逻辑组关闭证明。
         if managed_call_id:
             # 持久失败期仍可重放同一调用。只在原接纳路径确认成功后压实账本。
@@ -1000,6 +1016,7 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
     remember_native_schema_presentation(request.params, surface)
     tool_choice = model_turn_tool_choice(request.params, tools)
     _remember_model_turn_tool_choice(request.params, tool_choice)
+    proof = committed_compact_proof(request.params)
     return _ModelGenerationState(
         agent=request.agent,
         params=request.params,
@@ -1007,6 +1024,9 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
         ledger=ledger,
         call_id=call_id,
         tool_rounds=request.tool_rounds,
+        logical_call_id=request.logical_call_id,
+        compact_proof=proof,
+        compact_previous_call_id=proof.permit.current_call_id() if proof is not None else "",
         first_token_timeout_seconds=first_token_estimate.timeout_seconds,
         on_chunk=on_chunk,
         retry_sink=request.params.effective_on_chunk,
@@ -2292,8 +2312,22 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     # S3-3：模型等待期间不占本线程作用域缓存的空闲 SQLite 连接；流式回调里的写入照常按需重开。
     release_idle_scope_connections()
     try:
-        _verify_committed_compact_tool_wire(backend, prompt, state, kwargs)
-        result = backend.generate(prompt, **kwargs)
+        attempt = _verify_committed_compact_tool_wire(backend, prompt, state, kwargs)
+        try:
+            result = backend.generate(prompt, **kwargs)
+        except (InterruptedError, ToolCancelled):
+            if attempt is not None:
+                attempt.finish(retry=False)
+            raise
+        except (ProviderRequestRejectedError, ProviderResponseError):
+            # 明确拒绝或已返回的响应可沿原策略重新组装；其后的纠正请求是新的业务输入。
+            if attempt is not None:
+                finish_compact_response(state.params, state.call_id, retry=False)
+            raise
+        except Exception:
+            if attempt is not None:
+                attempt.finish(retry=True)
+            raise
     except ProviderTimeoutError as exc:
         if exc.stage != "wall_clock" and workflow_provider_remaining(getattr(state, "params", None)) == 0:
             raise ProviderTimeoutError("The read-only workflow deadline expired during model execution.",
@@ -2311,9 +2345,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
 
 def verify_compact_before_send(backend, prompt, state, *, project_candidate=False):
     """提交首请求或采用意图前复核；最后一次物理发送仍用实际 kwargs 独立核验。"""
-    from ..conversation.tool_discovery import committed_compact_proof
-
-    proof = committed_compact_proof(state.params)
+    proof = getattr(state, "compact_proof", None) or committed_compact_proof(state.params)
     if proof is None and not project_candidate:
         return None
     choice = (state.tool_choice or ToolChoice.auto()) if state.tools is not None else None
@@ -2331,22 +2363,29 @@ def verify_compact_before_send(backend, prompt, state, *, project_candidate=Fals
 
 def _verify_committed_compact_tool_wire(backend, prompt, state, kwargs, *, consume=True):
     from ..backends.base import native_request_wire_view
-    from ..conversation.tool_discovery import (
-        committed_compact_proof,
-        verify_committed_compact_projection,
-    )
+    from ..conversation.tool_discovery import verify_committed_compact_projection
     from .tool_request_projection import ToolLoopRequestProjection
 
-    if committed_compact_proof(state.params) is None:
+    expected = getattr(state, "compact_proof", None)
+    if expected is None and committed_compact_proof(state.params) is None:
         return None
+    token = getattr(state.params, "cancellation_token", None)
+    if token is not None and token.cancelled:
+        retire_compact_retry(state.params)
+        token.raise_if_cancelled()
     wire = native_request_wire_view(
         backend, prompt, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice"),
         messages=kwargs.get("messages"), request_options=kwargs.get("request_options"),
     )
     projection = ToolLoopRequestProjection("ready", provider_prompt=prompt, system_instruction=state.system_instruction,
                                            messages=kwargs.get("messages"), wire_view=wire)
-    verify_committed_compact_projection(state.agent, state.params, projection, consume=consume)
-    return wire
+    params = state.params
+    identity = (state.logical_call_id, state.tool_rounds, params.run_id, params.request_id, params.task_id, params.attempt_id)
+    attempt = verify_committed_compact_projection(state.agent, params, projection, consume=consume,
+                                                 identity=identity, call_id=state.call_id,
+                                                 host=_MODEL_REQUEST_SELECTION_HOST.get(), expected_proof=expected,
+                                                 previous_call_id=state.compact_previous_call_id)
+    return attempt if consume else wire
 
 
 # LLM: 覆盖的清除不在物理调用层：每次物理尝试都清会让超时重试丢档、并误伤共享参数的其它用途
