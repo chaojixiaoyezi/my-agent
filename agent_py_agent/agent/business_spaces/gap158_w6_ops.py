@@ -18,8 +18,8 @@ from ..common.json_io import read_json_object_report
 from ..common.nofollow_fs import open_private_lock_beneath, split_existing_anchor
 from ..conversation.business_access import BusinessError
 from ..gateway_parts.restart_service import hosting_gateway_pid, submit_restart_request
-from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_MS
 from ..plugin_host.errors import HostAPIError
+from ..settings.defaults import config_value_or_default
 from ..user_space.storage_lanes import (
     LANE_BINDINGS,
     StorageLaneBudget,
@@ -311,9 +311,9 @@ def _gc_receipt(call, kind, dry_run):
     if policy.load_error is not None or type(policy.payload.get('legal_hold', False)) is not bool:
         raise HostAPIError('HOST_NOT_READY', 503)
     hold = policy.payload.get('legal_hold', False)
-    entries = getattr(config, 'retention_scan_slice_entries', 128)
-    size = getattr(config, 'retention_scan_slice_bytes', 8388608)
-    milliseconds = getattr(config, 'retention_scan_slice_ms', RETENTION_SCAN_SLICE_MS)
+    entries = config_value_or_default(config, 'retention_scan_slice_entries')
+    size = config_value_or_default(config, 'retention_scan_slice_bytes')
+    milliseconds = config_value_or_default(config, 'retention_scan_slice_ms')
     if any(type(value) is not int or value <= 0 for value in (entries, size, milliseconds)):
         raise HostAPIError('HOST_NOT_READY', 503)
     budget = StorageLaneBudget(entries, size, time.monotonic() + milliseconds / 1000)

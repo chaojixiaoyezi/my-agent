@@ -61,6 +61,8 @@ from .config_sources import (
 from .defaults import (
     DEFAULT_COMMAND_ACCESS_MODE,
     DEFAULT_MODEL_MAX_TOKENS,
+    DEFAULT_RETENTION_SCAN_SLICE_BYTES,
+    DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
     DEFAULT_RETENTION_SCAN_SLICE_MS,
 )
 from .deployment_policy import RuntimeGuardPolicy
@@ -861,7 +863,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         },
     )
     retention_scan_slice_entries: int = field(
-        default=128,
+        default=DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
         metadata={
             "bounds": (1, None),
             "unit": "条",
@@ -872,7 +874,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         },
     )
     retention_scan_slice_bytes: int = field(
-        default=8388608,
+        default=DEFAULT_RETENTION_SCAN_SLICE_BYTES,
         metadata={
             "bounds": (1024, None),
             "model_read_only": True,
