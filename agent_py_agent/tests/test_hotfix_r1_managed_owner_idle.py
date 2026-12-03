@@ -8,6 +8,8 @@ from agent_py_agent.agent.gateway_parts import owner_retention
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import ManagedOwnerPool
 from agent_py_agent.agent.owner_scoped_pool import OwnerScopedAgentPool, PoolCapacityExceededError
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.cli import gateway_loops
+from agent_py_agent.cli.gateway_loops import GatewayRunContext
 from agent_py_agent.tests.test_gw_stress_remediation_cold_owner import managed_host  # noqa: F401
 
 
@@ -43,7 +45,7 @@ def test_managed_owner_idle_retirement_after_scheduler_sync(managed_host, monkey
         if activity == "touch":
             assert managed.get_cached_only(owner, touch=True) is agent
         elif activity == "pin":
-            assert leases.enter_context(managed.pin(agent)) is agent
+            assert leases.enter_context(managed.pin(agent, touch=False)) is agent
 
         # 下一拍消费原回收证明。真活动或现有租约应保住实例，单纯轮询则释放共享槽位。
         owner_retention.tick_owner_retirement(supervisor, slow_seconds=1)
@@ -59,3 +61,52 @@ def test_managed_owner_idle_retirement_after_scheduler_sync(managed_host, monkey
             assert id(agent) in supervisor._owner_schedulers
             with pytest.raises(PoolCapacityExceededError):
                 shared.get(ordinary_owner)
+
+
+@pytest.mark.parametrize("poller", ["orphan", "curator", "both"])
+def test_passive_maintenance_releases_managed_shared_slot(managed_host, monkeypatch, poller):  # noqa: F811
+    supervisor = managed_host.supervisor
+    owner = managed_host.owners["alice"]
+    ordinary = OwnerIdentity.provider_user("test", "ordinary")
+    base = supervisor._base_agent
+    base.config.owner_agent_idle_seconds = 2
+    root = base.home_paths.root
+    shared = supervisor._owner_pool = OwnerScopedAgentPool(base.config, root, max_agents=1)
+    managed = supervisor._managed_owner_pool = ManagedOwnerPool(
+        root, host_options=base.config, shared_pool=shared, max_agents=1,
+    )
+    context = GatewayRunContext(agent=base, paths=base.home_paths, config_path=root / "config.yaml")
+    reconciler = gateway_loops._GatewayOrphanReconciler(context)
+    reconciler._owner_pool = shared
+    reconciler._managed_owner_pool = managed
+    assert supervisor._registry.record(owner)
+    agent = managed.get(owner)
+    with pytest.raises(PoolCapacityExceededError):
+        shared.get(ordinary)
+
+    now = time.monotonic() + 3
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    owner_retention.tick_owner_retirement(supervisor, slow_seconds=1)
+    maintenance = supervisor._owner_retire_maintenance
+    facts, _, _ = maintenance.future.result(timeout=5)
+    assert [candidate.agent for candidate in facts] == [agent]
+
+    if poller in ("orphan", "both"):
+        assert reconciler.interval > 0
+        reports = reconciler.tick()
+        report = next(item for item in reports if item["owner"] == "local/user/alice")
+        assert not any(report.get(key) for key in ("running_reclaimed", "watch_respawned", "orphans_revived"))
+    if poller in ("curator", "both"):
+        gateway_loops._pin_loaded_curator_agent(supervisor, agent, shared)
+        try:
+            assert id(agent) in supervisor._curator_pin_stacks
+            assert agent.memory_curator.run_if_due().status == "not_due"
+            with pytest.raises(PoolCapacityExceededError):
+                shared.get(ordinary)
+        finally:
+            gateway_loops._release_curator_pin(supervisor, id(agent))
+
+    owner_retention.tick_owner_retirement(supervisor, slow_seconds=1)
+    maintenance.future.result(timeout=5)
+    assert managed.peek(owner) is None
+    assert shared.get(ordinary) is not None

@@ -5931,7 +5931,7 @@ class _GatewayOrphanReconciler:
         with ExitStack() as stack:
             acquire_pinned = getattr(target_pool, "acquire_pinned", None)
             if target_pool is managed and callable(acquire_pinned):
-                scoped = stack.enter_context(acquire_pinned(owner))
+                scoped = stack.enter_context(acquire_pinned(owner, touch=False))
             else:
                 scoped = target_pool.get(owner, touch=False)
                 pin = getattr(target_pool, "pin", None)

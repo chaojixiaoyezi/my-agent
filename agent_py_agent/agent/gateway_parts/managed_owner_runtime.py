@@ -173,10 +173,13 @@ class ManagedOwnerPool:
     # LLM: 租用在命中或发布的同一池锁内登记，退出必归还；归属复核失败也先归还再抛出。
     # 函数用途: 原子取得并租用准确当前代次的受管Agent。
     @contextmanager
-    def acquire_pinned(self, owner, *, force_reload: bool = False, hard: bool = True, resident_only: bool = False):
+    def acquire_pinned(
+        self, owner, *, force_reload: bool = False, hard: bool = True,
+        resident_only: bool = False, touch: bool = True,
+    ):
         if force_reload:
             self._retire_user(managed_local_user_id(self._root, owner))
-        agent = self._acquire(owner, build=not resident_only)
+        agent = self._acquire(owner, build=not resident_only, touch=touch)
         if agent is None:
             yield None
             return
@@ -185,7 +188,7 @@ class ManagedOwnerPool:
                 self._refresh_background_idle_policy(agent)
             yield agent
         finally:
-            self._release(agent)
+            self._release(agent, touch=touch)
 
     def _refresh_background_idle_policy(self, agent) -> None:
         from ..settings.config import AgentConfig
@@ -213,7 +216,7 @@ class ManagedOwnerPool:
     # LLM: 兼容原池查询口；返回前已归还本次租用，执行方必须另经acquire_pinned或pin。
     # 函数用途: 取得受管Agent并保持缓存，不持有租用。
     def get(self, owner, *, hard: bool = True, touch: bool = True, force_reload: bool = False):
-        with self.acquire_pinned(owner, force_reload=force_reload) as agent:
+        with self.acquire_pinned(owner, force_reload=force_reload, touch=touch) as agent:
             return agent
 
     # LLM: RC3：后台拍热分支专用，与 _acquire 同口径核当前受管账号代次（同时退役旧代次）；缓存无当前代即返回 None，
@@ -237,7 +240,7 @@ class ManagedOwnerPool:
         try:
             yield agent
         finally:
-            self._release(agent)
+            self._release(agent, touch=touch)
 
     # LLM: 只读快照，不续期、不构造。
     # 函数用途: 返回当前缓存的受管Agent，供原后台调度器同步。
