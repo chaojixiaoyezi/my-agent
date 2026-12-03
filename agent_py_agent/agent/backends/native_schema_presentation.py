@@ -17,10 +17,10 @@ from .tool_schema import tool_model_spec_to_anthropic_tool
 if TYPE_CHECKING:
     from ..tooling.models import ToolModelSpec, ToolRuntimeSnapshot
 
-_COMBINATIONS = {"allOf", "anyOf", "oneOf", "if", "then", "else", "not"}
-_UNRESOLVED = {"$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$recursiveRef", "$recursiveAnchor"}
-_TOP_LEVEL_CONSTRAINTS = {"type", "nullable", "enum", "const", "required"}
-_TYPES = {"array", "boolean", "integer", "null", "number", "object", "string"}
+_COMBINATIONS = frozenset(("allOf", "anyOf", "oneOf", "if", "then", "else", "not"))
+_UNRESOLVED = frozenset(("$id", "$anchor", "$dynamicAnchor", "$dynamicRef", "$recursiveRef", "$recursiveAnchor"))
+_TOP_LEVEL_CONSTRAINTS = frozenset(("type", "nullable", "enum", "const", "required"))
+_TYPES = frozenset(("array", "boolean", "integer", "null", "number", "object", "string"))
 
 
 @dataclass(frozen=True, slots=True)
