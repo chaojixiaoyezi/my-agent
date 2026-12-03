@@ -1369,7 +1369,8 @@ def _native_admitted_tool_table(
 
     measured = measure(latest)
     baseline_projection = measured[1] if measured and measured[1].wire_view is not None else None
-    baseline_tokens = measured[0] if measured is not None else after_tokens
+    # 无适配器线载荷且线程工具表未变时，保留候选归约同口径的原计量。
+    baseline_tokens = measured[0] if measured is not None and (baseline_projection is not None or latest != baseline) else after_tokens
     return admit_effective_compact_tools(
         agent, thread, baseline_tokens=baseline_tokens, baseline_projection=baseline_projection,
         target_tokens=plan.recovery_target_tokens, ceiling=_native_candidate_input_ceiling(agent, plan),
