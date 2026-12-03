@@ -113,7 +113,7 @@ def test_unrecognized_sender_receipts_remain_unknown(tmp_path, surface, result):
 
 @pytest.mark.parametrize("mode", ["missing", "service_error", "decision_error"])
 def test_panel_lock_unavailable_denies_action(mode, monkeypatch):
-    from agent_py_agent.agent.session_lock import admission
+    from agent_py_agent.agent.user_space import session_admission as admission
 
     def unavailable(*args, **kwargs):
         raise OSError("simulated I/O error")

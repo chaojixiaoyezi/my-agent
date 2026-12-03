@@ -196,7 +196,10 @@ def test_handle_password_action_dispatch(tmp_path):
 def _signed_password_action(adapter,norm):
     value=norm.get('value') or {}
     if str(value.get('session_lock_action') or '').startswith('pwd_'):
-        from agent.session_lock.card_control import bind_password_card, prepare_password_card
+        from agent.adapter.feishu_password_card_control import (
+            bind_password_card,
+            prepare_password_card,
+        )
         mode={'pwd_set':'set','pwd_unlock':'unlock','pwd_change':'change'}.get(value['session_lock_action'],'unlock')
         key=(value['user_id'],mode)
         cache=getattr(adapter,'_test_password_cards',{})

@@ -520,7 +520,7 @@ def test_personal_dm_session_lock_gate(tmp_path) -> None:
         password_cards_sent = []
         adapter._send_password_card = lambda uid, mode: password_cards_sent.append((uid, mode))
 
-        from agent_py_agent.agent.session_lock import admission
+        from agent_py_agent.agent.user_space import session_admission as admission
         monkeypatch.setattr(
             admission,
             "check_session_admission",

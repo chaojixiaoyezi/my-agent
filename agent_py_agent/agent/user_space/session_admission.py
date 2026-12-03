@@ -4,15 +4,15 @@ from __future__ import annotations
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..session_lock.service import DEFAULT_IDLE_SECONDS, UnlockService
+from ..session_lock.store import SessionLockStore
 from ..settings.config import AgentConfig, _coerce_choice_config
 from ..settings.live_switches import refresh_live_switches
 from ..settings.user_config_capability import FEISHU_LOGIN_USERNAME_POLICIES
-from ..user_space.admin_channel_identity import (
+from .admin_channel_identity import (
     AdminIdentityStoreError,
     list_admin_channel_identities,
 )
-from .service import DEFAULT_IDLE_SECONDS, UnlockService
-from .store import SessionLockStore
 
 
 @dataclass(frozen=True)
@@ -69,8 +69,8 @@ def admission_from_config(config, user_id: str, *, is_group: bool = False) -> Se
     if is_group:
         return SessionAdmission(True)
     try:
-        from ..user_space.home_layout import resolve_my_agent_home
-        from ..user_space.home_root import configured_home_root
+        from .home_layout import resolve_my_agent_home
+        from .home_root import configured_home_root
 
         refresh_live_switches(config)
         enabled = str(getattr(config, 'feishu_session_lock_enabled', True)).lower() not in {'false', '0', 'off', 'no'}

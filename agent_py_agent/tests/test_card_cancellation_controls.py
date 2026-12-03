@@ -5,12 +5,15 @@ import pytest
 
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.feishu_card import apply_card_action, build_persona_confirm_card
+from agent_py_agent.agent.adapter.feishu_password_card_control import (
+    bind_password_card,
+    prepare_password_card,
+)
 from agent_py_agent.agent.capability import persona_pending
 from agent_py_agent.agent.common.json_io import read_json_object_report
 from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
-from agent_py_agent.agent.session_lock.card_control import bind_password_card, prepare_password_card
 from agent_py_agent.agent.session_lock.feishu_cards import build_password_card
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
 from agent_py_agent.tests.test_background_tool_approval import background

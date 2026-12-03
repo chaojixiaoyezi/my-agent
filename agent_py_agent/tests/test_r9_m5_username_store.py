@@ -160,6 +160,26 @@ def test_local_record_symlink_and_feishu_db_symlink_fail_closed(tmp_path):
     assert err.value.code == "STORE_UNAVAILABLE"
 
 
+def test_symlinked_registry_directory_rejects_both_writers(tmp_path):
+    store = SessionLockStore(_db(tmp_path))
+    original = store.write_credentials("ou_user", password_hash="hash", record_activity=True)
+    activity = store.last_activity("ou_user")
+    redirected = tmp_path / "redirected"
+    redirected.mkdir()
+    (tmp_path / "local_users").symlink_to(redirected, target_is_directory=True)
+
+    with pytest.raises(CredentialUpdateError) as err:
+        store.write_credentials("ou_user", login_username="shared", password_hash="next", record_activity=True)
+    assert err.value.code == "STORE_UNAVAILABLE"
+    assert store.credential_snapshot("ou_user") == original
+    assert store.last_activity("ou_user") == activity
+
+    with pytest.raises(HostAPIError) as err:
+        LocalUserLifecycle(LocalUserStore(tmp_path)).create("shared", idempotency_key="create-shared")
+    assert (err.value.code, err.value.status) == ("STORE_UNAVAILABLE", 503)
+    assert list(redirected.iterdir()) == []
+
+
 def test_concurrent_cross_namespace_creators_have_exactly_one_winner(tmp_path):
     store = SessionLockStore(_db(tmp_path))
     lifecycle = LocalUserLifecycle(LocalUserStore(tmp_path))

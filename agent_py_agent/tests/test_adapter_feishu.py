@@ -26,8 +26,11 @@ from agent_py_agent.agent.adapter.feishu import (
     _feishu_msg_api_with_retry,
     _send_feishu_file,
 )
+from agent_py_agent.agent.adapter.feishu_password_card_control import (
+    bind_password_card,
+    prepare_password_card,
+)
 from agent_py_agent.agent.adapter.protocol import IncomingMessage, OutgoingMessage
-from agent_py_agent.agent.session_lock.card_control import bind_password_card, prepare_password_card
 
 
 class TestFeishuSignatureVerification:

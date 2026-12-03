@@ -9,6 +9,7 @@ import uuid
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from ..session_lock.feishu_cards import PASSWORD_MODE_ACTIONS, password_card_username_field
 from ..user_space.interaction_actor_audit import (
     interaction_actor_text,
     interaction_audit_host,
@@ -16,22 +17,6 @@ from ..user_space.interaction_actor_audit import (
 )
 from ..user_space.interaction_refs import sign_interaction_reference, verify_interaction_reference
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
-from .feishu_cards import PASSWORD_MODE_ACTIONS, password_card_username_field
-
-_COLUMNS={'card_nonce':"TEXT NOT NULL DEFAULT ''",'card_mode':"TEXT NOT NULL DEFAULT ''",
-    'card_status':"TEXT NOT NULL DEFAULT ''",'card_expires_at':'REAL NOT NULL DEFAULT 0',
-    'card_message_id':"TEXT NOT NULL DEFAULT ''",'card_chat_id':"TEXT NOT NULL DEFAULT ''",'card_actor_json':"TEXT NOT NULL DEFAULT '{}'"}
-
-
-# LLM: 原数据库事务内显式迁移同一行UI字段，不另造授权表；既有密码/活跃数据保持不变。
-# 函数用途: 兼容已有会话锁数据库，使每张输入卡有独立nonce和终态。
-def initialize_card_columns(conn):
-    conn.execute('BEGIN IMMEDIATE')
-    existing={row[1] for row in conn.execute('PRAGMA table_info(private_chat_locks)')}
-    for name,definition in _COLUMNS.items():
-        if name not in existing:
-            conn.execute('ALTER TABLE private_chat_locks ADD COLUMN '+name+' '+definition)
-    conn.commit()
 
 
 # LLM: 锁名只来自稳定user哈希，覆盖开卡/回执/提交/取消，服务内短SQL另开连接不会和长SQLite写锁互锁。
@@ -84,7 +69,7 @@ def bind_password_card(adapter,payload,receipt):
 # LLM: SDK身份、MAC及真实卡回执先核对；取消可过期且只退休本nonce，提交与取消同锁，不能取消已完成密码动作。
 # 函数用途: 处理密码卡一次明确动作，密码值仅瞬时交原服务，不落状态/审计/回复。
 def resolve_password_card(adapter, norm, value, *, require_username=False, require_username_if_unbound=False):
-    from .feishu_cards import PasswordActionOutcome, password_action_outcome
+    from ..session_lock.feishu_cards import PasswordActionOutcome, password_action_outcome
     actor=str(norm.get('operator_open_id') or '')
     decision='cancel' if value.get('session_lock_action')=='pwd_cancel' else 'submit'
     payload=verify_interaction_reference(Path(adapter.my_agent_home),str(value.get('reference') or ''),

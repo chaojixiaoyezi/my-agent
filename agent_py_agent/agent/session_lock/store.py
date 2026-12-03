@@ -21,7 +21,7 @@ from dataclasses import dataclass, field
 from pathlib import Path
 
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
-from ..plugin_host.errors import HostAPIError
+from ..common.rooted_json_lock import locked_rooted_json_path
 
 logger = logging.getLogger(__name__)
 
@@ -41,6 +41,15 @@ _LOGIN_USERNAME = re.compile(r"[A-Za-z0-9][A-Za-z0-9._-]{1,31}")
 _RESERVED_USERNAMES = frozenset({
     "admin", "main", "root", "system", "local", "feishu", "websoc", "apagent", "auditor", "ingest",
 })
+_CARD_COLUMNS = {
+    "card_nonce": "TEXT NOT NULL DEFAULT ''",
+    "card_mode": "TEXT NOT NULL DEFAULT ''",
+    "card_status": "TEXT NOT NULL DEFAULT ''",
+    "card_expires_at": "REAL NOT NULL DEFAULT 0",
+    "card_message_id": "TEXT NOT NULL DEFAULT ''",
+    "card_chat_id": "TEXT NOT NULL DEFAULT ''",
+    "card_actor_json": "TEXT NOT NULL DEFAULT '{}'",
+}
 _CREDENTIAL_COLUMNS = {
     "login_username": "TEXT",
     "username_revision": "INTEGER NOT NULL DEFAULT 0",
@@ -153,11 +162,9 @@ class SessionLockStore:
     # 函数用途: 初始化原数据库并迁移卡片生命周期字段，会写数据库。
     def _init(self) -> None:
         # 连接中的缺库修复也使用同一把锁，先连接再持锁避免首次创建时重入死锁。
-        from .card_control import _COLUMNS as card_columns
-
         with self._connect() as conn, self._init_lock:
             columns = {row[1] for row in conn.execute("PRAGMA table_info(private_chat_locks)")}
-            if not (columns.issuperset(card_columns) and columns.issuperset(_CREDENTIAL_COLUMNS) and conn.execute(
+            if not (columns.issuperset(_CARD_COLUMNS) and columns.issuperset(_CREDENTIAL_COLUMNS) and conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='index' AND name=?", (_USERNAME_INDEX,),
             ).fetchone()):
                 self._install(conn)
@@ -167,8 +174,12 @@ class SessionLockStore:
     def _install(self, conn) -> None:
         conn.execute("PRAGMA journal_mode=WAL")
         conn.executescript(_SCHEMA)
-        from .card_control import initialize_card_columns
-        initialize_card_columns(conn)
+        conn.execute("BEGIN IMMEDIATE")
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(private_chat_locks)")}
+        for name, definition in _CARD_COLUMNS.items():
+            if name not in columns:
+                conn.execute(f"ALTER TABLE private_chat_locks ADD COLUMN {name} {definition}")
+        conn.commit()
         conn.execute("BEGIN IMMEDIATE")
         columns = {row[1] for row in conn.execute("PRAGMA table_info(private_chat_locks)")}
         for name, definition in _CREDENTIAL_COLUMNS.items():
@@ -450,13 +461,11 @@ def _verify_existing_db(root: Path) -> None:
 @contextmanager
 def _lock_local_username(root: Path, name: str):
     # 绑定别名与本地用户创建共用同一跨进程锁；探测文件名即可，避免读取账号内容。
-    from ..user_space.local_user_store import LocalUserStore
-
-    store = LocalUserStore(root)
+    root = root.resolve()
     filename = f"{name}.json"
     try:
-        with store.locked(("local_users", filename)):
-            parent = open_directory_beneath(store.root, ("local_users",), require_dir_fd=True)
+        with locked_rooted_json_path(root, ("local_users", filename)):
+            parent = open_directory_beneath(root, ("local_users",), require_dir_fd=True)
             try:
                 try:
                     os.stat(filename, dir_fd=parent, follow_symlinks=False)
@@ -467,9 +476,9 @@ def _lock_local_username(root: Path, name: str):
             finally:
                 os.close(parent)
             yield
-    except HostAPIError as exc:
+    except OSError:
         raise CredentialUpdateError(
-            "STORE_UNAVAILABLE", "无法核验本地账号目录（%s），请联系管理员检查存储后重试。" % exc.code,
+            "STORE_UNAVAILABLE", "无法核验本地账号目录（STORE_UNAVAILABLE），请联系管理员检查存储后重试。",
         ) from None
 
 

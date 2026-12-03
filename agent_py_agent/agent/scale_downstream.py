@@ -325,7 +325,7 @@ class ScaleAgentPool:
         if not conversation_id or not channel_user_id:
             raise ValueError("规模飞书会话缺 conversation_id/channel_user_id，拒绝运行")
         is_group = message.owner_kind == "group"
-        from .session_lock.admission import admission_from_config
+        from .user_space.session_admission import admission_from_config
 
         admission = admission_from_config(getattr(self, '_base_config', agent.config),
             channel_user_id, is_group=is_group)

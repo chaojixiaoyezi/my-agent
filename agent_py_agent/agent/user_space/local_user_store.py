@@ -8,13 +8,12 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
-from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
-    ensure_private_dir,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..common.rooted_json_lock import directory_identity, locked_rooted_json_path
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
 from .owner_resolver import OwnerIdentity, resolve_owner_home
@@ -232,13 +231,7 @@ class LocalUserStore:
     @contextmanager
     def locked(self, parts):
         try:
-            ensure_private_dir(self.root)
-            parent = self.root.joinpath(*parts[:-1])
-            ensure_private_dir(parent, canonical_root=self.root)
-            before = self.directory_identity(parts[:-1])
-            with locked_json_path(self.root.joinpath(*parts)):
-                if self.directory_identity(parts[:-1]) != before:
-                    raise HostAPIError("STORE_UNAVAILABLE", 503)
+            with locked_rooted_json_path(self.root, parts):
                 yield
         except OSError as exc:
             raise HostAPIError("STORE_UNAVAILABLE", 503) from exc
@@ -246,12 +239,7 @@ class LocalUserStore:
     # LLM: 以严格dir_fd打开完整链，返回真实目录dev/inode；不跟随链接或创建目录。
     # 函数用途: 绑定用户物化目录身份，检测删除重建或调包。
     def directory_identity(self, parts):
-        descriptor = open_directory_beneath(self.root, parts, require_dir_fd=True)
-        try:
-            info = os.fstat(descriptor)
-            return [info.st_dev, info.st_ino]
-        finally:
-            os.close(descriptor)
+        return list(directory_identity(self.root, parts))
 
     # LLM: 注册表enabled还需原目录身份和独立维护状态共同允许。
     # 函数用途: 在执行边界读取当前有效用户并核对修订。

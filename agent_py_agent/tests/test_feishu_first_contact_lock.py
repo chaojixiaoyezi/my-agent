@@ -32,7 +32,7 @@ def test_repeated_messages_without_setting_password_never_dispatch(tmp_path):
 # LLM: 操作身份来自可信平台字段，表单值仅由密码服务验证；失败不产生认证、续送或回显。
 # 函数用途: 在测试里模拟首设/解锁卡提交，保留对应用户的真实身份检查。
 def submit(adapter, action="pwd_set", password="Abcd1234", operator="ou_new_user"):
-    from agent_py_agent.agent.session_lock.card_control import (
+    from agent_py_agent.agent.adapter.feishu_password_card_control import (
         bind_password_card,
         prepare_password_card,
     )

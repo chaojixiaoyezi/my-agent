@@ -6,13 +6,13 @@ from threading import Event, Thread
 from types import SimpleNamespace
 
 import pytest
-from agent.adapter.feishu_ws import _card_action_key
-from agent.session_lock import service as service_module
-from agent.session_lock.card_control import (
+from agent.adapter.feishu_password_card_control import (
     bind_password_card,
     prepare_password_card,
     resolve_password_card,
 )
+from agent.adapter.feishu_ws import _card_action_key
+from agent.session_lock import service as service_module
 from agent.session_lock.feishu_cards import PASSWORD_MODE_ACTIONS, build_password_card
 from agent.session_lock.service import UNLOCK_MAX_FAILURES_COUNT, UnlockService
 from agent.session_lock.store import SessionLockStore

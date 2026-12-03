@@ -574,8 +574,8 @@ def _password_card_action(
         expected_user = str(value.get("user_id") or "").strip()
         if not operator or operator != expected_user:
             return True, _password_operator_mismatch_response()
-        from ..session_lock.admission import username_setup_exempt
-        from ..session_lock.card_control import resolve_password_card
+        from ..user_space.session_admission import username_setup_exempt
+        from .feishu_password_card_control import resolve_password_card
 
         _refresh_feishu_live_config(adapter)
         action = value.get("session_lock_action")
@@ -634,7 +634,7 @@ def _refresh_feishu_live_config(adapter: Any) -> None:
 
 
 def feishu_session_admission(adapter: Any, user_id: str, *, is_group: bool = False):
-    from ..session_lock import admission
+    from ..user_space import session_admission as admission
 
     if not is_group:
         _refresh_feishu_live_config(adapter)
@@ -662,7 +662,7 @@ def session_password_card_mode(status) -> str | None:
 
 
 def _account_disposition(adapter: Any, user_id: str, argument: str) -> FeishuEventDisposition:
-    from ..session_lock.admission import username_setup_exempt
+    from ..user_space.session_admission import username_setup_exempt
 
     def reply(text: str) -> FeishuEventDisposition:
         token = adapter._get_tenant_access_token()
@@ -864,7 +864,7 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
 # LLM: 密码卡发送失败只能影响 onboarding/解锁提示，不得抛异常破坏 adapter 消息循环。
 # 函数用途: 构造并发送设置或解锁密码卡，返回飞书是否接收成功。
 def _password_card_username_field(adapter: Any, user_id: str, mode: str, current: str | None) -> str:
-    from ..session_lock.admission import username_setup_exempt
+    from ..user_space.session_admission import username_setup_exempt
 
     if username_setup_exempt(getattr(adapter, "my_agent_home", None) or None, user_id):
         return "none"
@@ -880,8 +880,8 @@ def _password_card_username_field(adapter: Any, user_id: str, mode: str, current
 
 def _send_session_password_card(adapter: Any, user_id: str, mode: str, *, require_username: bool = False) -> bool:
     try:
-        from ..session_lock.card_control import bind_password_card, prepare_password_card
         from ..session_lock.feishu_cards import build_password_card
+        from .feishu_password_card_control import bind_password_card, prepare_password_card
         current = adapter._unlock.store.login_username(user_id)
         username_field = _password_card_username_field(adapter, user_id, mode, current)
         if require_username and username_field == "optional":

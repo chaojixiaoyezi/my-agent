@@ -135,7 +135,7 @@ def test_stale_claim_epoch_has_no_component_commit_right(tmp_path):
 def test_local_and_scale_read_same_store_and_recheck_before_business(tmp_path, monkeypatch):
     from agent_py_agent.agent.observability.tracing import TraceContext
     from agent_py_agent.agent.scale_downstream import ScaleAgentPool, ScaleMessage
-    from agent_py_agent.agent.session_lock import admission
+    from agent_py_agent.agent.user_space import session_admission as admission
 
     config = SimpleNamespace(my_agent_home=str(tmp_path), feishu_session_lock_enabled=True,
         feishu_personal_idle_lock_seconds=60)
@@ -225,8 +225,8 @@ def test_refresh_waiters_have_bounded_wait_and_provider_runs_without_cache_lock(
 
 @pytest.mark.parametrize('configured', ['', '~/.w5-lock'])
 def test_scale_admission_uses_canonical_environment_and_expanded_home(tmp_path, monkeypatch, configured):
-    from agent_py_agent.agent.session_lock.admission import admission_from_config
     from agent_py_agent.agent.session_lock.store import SessionLockStore
+    from agent_py_agent.agent.user_space.session_admission import admission_from_config
 
     monkeypatch.setenv('HOME', str(tmp_path))
     monkeypatch.setenv('MY_AGENT_HOME', str(tmp_path / 'env-root'))
