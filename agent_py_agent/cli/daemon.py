@@ -11,13 +11,17 @@ daemon 是'前台常驻调度器'：按间隔循环跑父代理 dispatch。
 import json
 import sys
 from dataclasses import dataclass
+from typing import TYPE_CHECKING
 
 from ..agent.agent_core.orchestration.dispatch.params import DispatchExecutionPlan, WatchParams
 from ..agent.capability.config import load_capability_config
 from ..agent.core import SimpleAgent
-from ..agent.settings.live_switches import refresh_live_switches
+from ..agent.settings.live_switches import read_refreshed_live_config, refresh_live_switches
 from .common import int_arg_or_default, make_agent, make_capability_router
 from .models import DaemonOptions
+
+if TYPE_CHECKING:
+    from ..agent.settings.config import AgentConfig
 
 # 参数减量第 3 批 B 组（2026-09-27）：前台 daemon 的默认策略不再是配置项（原 daemon_planner / daemon_interval / daemon_max_runners /
 # daemon_limit / daemon_max_cycles / daemon_max_cards / daemon_probe / daemon_reviewer），值不变，命令行 flag 仍优先；
@@ -71,7 +75,7 @@ def cmd_daemon(args) -> int:
         report = agent.watch_subagents(
             router,
             capability_config,
-            params=_daemon_watch_params(options),
+            params=_daemon_watch_params(options, agent.config, args),
         )
     except KeyboardInterrupt:
         print("\ndaemon stopped by Ctrl+C")
@@ -89,7 +93,25 @@ def cmd_daemon(args) -> int:
     return 0
 
 
-def _daemon_watch_params(options: DaemonOptions) -> WatchParams:
+def _daemon_watch_params(options: DaemonOptions, config: AgentConfig, args) -> WatchParams:
+    apply_override = getattr(args, "apply", None)
+    start_override = getattr(args, "start_runners", None)
+
+    def refresh_execution_plan(previous: DispatchExecutionPlan) -> DispatchExecutionPlan:
+        # 同源配置可能已被其它消费者采用；以本次重读成功为准，读取失败才保留上一轮计划。
+        snapshot = read_refreshed_live_config(config, "daemon_mutate_state", "daemon_start_runners")
+        if snapshot is None:
+            return previous
+        mutate_state, start_runners = _daemon_execution_switches(
+            bool(snapshot.values["daemon_mutate_state"]), bool(snapshot.values["daemon_start_runners"]),
+            apply_override, start_override,
+        )
+        return DispatchExecutionPlan.from_parts(
+            mutate_state=mutate_state,
+            start_runners=start_runners,
+            max_runners=previous.max_runners,
+        )
+
     return WatchParams(
         execution_plan=DispatchExecutionPlan.from_parts(
             mutate_state=options.mutate_state,
@@ -109,6 +131,9 @@ def _daemon_watch_params(options: DaemonOptions) -> WatchParams:
         max_cycles=options.max_cycles,
         advance=True,
         force_lock=options.force_lock,
+        refresh_execution_plan=(
+            refresh_execution_plan if apply_override is None or start_override is None else None
+        ),
     )
 
 
@@ -147,17 +172,24 @@ def _resolve_daemon_max_runners(value: object) -> int:
         raise ValueError("--max-runners 必须是整数或 auto。") from exc
 
 
+def _daemon_execution_switches(
+    configured_apply: bool, configured_start: bool, apply_override: bool | None, start_override: bool | None,
+) -> tuple[bool, bool]:
+    return (
+        configured_apply if apply_override is None else apply_override,
+        configured_start if start_override is None else start_override,
+    )
+
+
 # LLM: 只有 daemon_mutate_state / daemon_start_runners / daemon_runner_instruction 还从配置读；其余默认值是本模块常量，
 #   命令行 flag 一律优先。改这里要同步 test_startup_commands 与 CLI_REFERENCE 的 daemon 表。
 # 函数用途: 把配置里的安全开关、代码默认值和命令行参数合并成 daemon 运行选项。
 def _resolve_daemon_options(agent: SimpleAgent, args) -> DaemonOptions:
 
     cfg = agent.config
-    mutate_state = cfg.daemon_mutate_state if getattr(args, "apply", None) is None else args.apply
-    start_runners = (
-        cfg.daemon_start_runners
-        if getattr(args, "start_runners", None) is None
-        else args.start_runners
+    mutate_state, start_runners = _daemon_execution_switches(
+        cfg.daemon_mutate_state, cfg.daemon_start_runners,
+        getattr(args, "apply", None), getattr(args, "start_runners", None),
     )
     planner = DAEMON_PLANNER if getattr(args, "planner", None) is None else args.planner
     if start_runners and not mutate_state:

@@ -2,6 +2,7 @@
 # 模块用途: 集中声明执行计划、调度范围及每轮启动参数，避免各入口重新解释身份。
 from __future__ import annotations
 
+from collections.abc import Callable
 from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from typing import Any
@@ -126,6 +127,10 @@ class WatchParams(DispatchParams):
     advance: bool = False
     force_lock: bool = False
     stop_file: str | Path | None = None
+    # 宿主可在每轮开始前按当前权威状态更新执行计划。
+    refresh_execution_plan: Callable[[DispatchExecutionPlan], DispatchExecutionPlan] | None = field(
+        default=None, repr=False, compare=False, kw_only=True,
+    )
 
     # LLM: 持续观察不能重用一次性接纳身份，Python 宿主入口与 CLI 采用同一限制。
     # 函数用途: 拒绝将固定启动批次放进 watch 循环，防止下一周期误领旧轮。
@@ -164,10 +169,12 @@ def merge_watch_params(
     return _replace_bundle(params, WATCH_PARAM_KEYS, overrides or {})
 
 
-def dispatch_params_from_watch(params: WatchParams) -> DispatchParams:
-    return DispatchParams(
-        **{key: getattr(params, key) for key in DISPATCH_PARAM_KEYS}
-    )
+def dispatch_params_from_watch(
+    params: WatchParams, *, execution_plan: DispatchExecutionPlan | None = None,
+) -> DispatchParams:
+    options = {key: getattr(params, key) for key in DISPATCH_PARAM_KEYS}
+    options["execution_plan"] = execution_plan or params.execution_plan
+    return DispatchParams(**options)
 
 
 def _replace_bundle(params, allowed_keys: tuple[str, ...], updates: dict[str, Any]):

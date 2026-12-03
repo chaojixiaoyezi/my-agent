@@ -515,25 +515,37 @@ def refresh_live_switches(config=None, *, path=None, force=False) -> frozenset[s
 
 
 def refresh_live_config(config) -> bool:
-    """同步重读真实绑定的来源，只更新此配置对象。"""
+    """同步重读真实绑定的来源，返回此配置对象是否有更新。"""
+    result = read_refreshed_live_config(config)
+    return result.changed if result is not None else False
+
+
+@dataclass(frozen=True)
+class RefreshedLiveConfig:
+    changed: bool
+    values: dict[str, object]
+
+
+def read_refreshed_live_config(config, *keys: str) -> RefreshedLiveConfig | None:
+    """从真实绑定同步重读配置，只更新此对象。成功时返回同一代次的指定生效值。"""
     with _LOCK:
         binding = getattr(config, "_live_switch_binding", None)
         if (not isinstance(binding, _ConfigBinding) or binding.config() is not config
                 or binding.raw_path != config.config_path):
-            return False
+            return None
         source = binding.source
     _usable_snapshot(source, frozenset(), force=True)
     with _LOCK:
         if getattr(config, "_live_switch_binding", None) is not binding or config.config_path != binding.raw_path:
-            return False
+            return None
         # 等锁期间可能已发布更新的代次，只采用当前快照。
         snapshot = source.snapshot
         if (_binding_failure(config, snapshot) is not None
                 or any(item.severity == "error" for item in snapshot.fresh.config_parse_diagnostics)):
-            return False
+            return None
         changed = set()
         _apply_binding(config, binding, snapshot, {}, force=True, changed=changed)
-        return bool(changed)
+        return RefreshedLiveConfig(bool(changed), {key: getattr(config, key) for key in keys})
 
 
 # LLM: 纯读、无锁、无 IO；与 _apply_snapshot 判定一致：守卫对象与代次、来源元数据身份都未变，且开关已安定，

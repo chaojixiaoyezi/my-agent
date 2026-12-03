@@ -4,6 +4,8 @@
 """
 from __future__ import annotations
 
+import json
+from argparse import ArgumentParser
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -121,6 +123,98 @@ class TestCmdDaemon:
         assert call_kwargs["params"].advance is True
         assert call_kwargs["params"].max_runners == 2
         assert "apply" not in call_kwargs
+
+
+@pytest.mark.parametrize(
+    ("initial", "changed", "flags", "expected_attempts", "expected_dry_runs"),
+    [
+        pytest.param((True, True), (True, False), (), (1, 0), [False, False], id="disable-start"),
+        pytest.param((True, True), "preapplied", (), (1, 0), [False, False], id="preapplied-disable-start"),
+        pytest.param((True, True), (False, True), (), (1, 0), [False, True], id="disable-apply"),
+        pytest.param((False, False), (True, True), (), (0, 1), [True, False], id="enable-both"),
+        pytest.param((False, False), (True, True), ("--no-start-runners",), (0, 0), [True, False], id="explicit-no-start"),
+        pytest.param((True, False), (True, True), ("--dry-run",), (0, 0), [True, True], id="explicit-dry-run"),
+        pytest.param((True, True), (False, False), ("--apply", "--start-runners"), (1, 1), [False, False], id="explicit-apply-start"),
+        pytest.param((False, False), "malformed", (), (0, 0), [True, True], id="invalid-config"),
+        pytest.param((False, False), None, (), (0, 0), [True, True], id="missing-config"),
+    ],
+)
+def test_daemon_reloads_dispatch_plan_between_real_rounds(
+    tmp_path, monkeypatch, initial, changed, flags, expected_attempts, expected_dry_runs,
+):
+    from agent_py_agent.agent.agent_core import parameters
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.settings.live_switches import refresh_live_switches
+    from agent_py_agent.cli import daemon
+    from agent_py_agent.cli.subcommands_gateway import add_daemon_subcommand
+
+    config_path = tmp_path / "agent.yaml"
+    capability_path = tmp_path / "capability.yaml"
+    capability_path.write_text("tool_program_enabled: false\n", encoding="utf-8")
+
+    def write_config(mutate: bool, start: bool):
+        config_path.write_text(
+            "model_backend: echo\nrunner_timeout_seconds: 'off'\n"
+            f"daemon_mutate_state: {str(mutate).lower()}\n"
+            f"daemon_start_runners: {str(start).lower()}\n",
+            encoding="utf-8",
+        )
+
+    write_config(*initial)
+    monkeypatch.setenv("MY_AGENT_HOME", str(tmp_path / "home"))
+    workspace = tmp_path / "workspace"
+    workspace.mkdir()
+    agent = SimpleAgent(load_config(config_path), workspace, defer_mcp_connect=True)
+    tasks = [agent.subagents.create_run(goal="第一轮本地任务")]
+    repo = agent.subagents.runtime_db
+
+    def read_attempts(task):
+        run = repo.agent_run_for_run_id(task.id)
+        return repo.attempts_for_run(run["agent_run_id"])
+
+    initial_attempts = [read_attempts(tasks[0])]
+
+    def between_rounds(_interval, _stop_path):
+        assert agent.subagents.load(tasks[0].id).runner_attempts == expected_attempts[0]
+        tasks.append(agent.subagents.create_run(goal="第二轮本地任务"))
+        initial_attempts.append(read_attempts(tasks[-1]))
+        if changed is None:
+            config_path.unlink()
+        elif changed == "preapplied":
+            write_config(True, False)
+            assert "daemon_start_runners" in refresh_live_switches(agent.config, force=True)
+        elif changed == "malformed":
+            write_config(True, True)
+            with config_path.open("a", encoding="utf-8") as config_file:
+                config_file.write('daemon_runner_instruction: "unterminated\n')
+            assert any(item.severity == "error" for item in load_config(config_path).config_parse_diagnostics)
+            assert {"daemon_mutate_state", "daemon_start_runners"} <= refresh_live_switches(agent.config, force=True)
+        else:
+            write_config(*changed)
+        return False
+
+    parser = ArgumentParser()
+    add_daemon_subcommand(parser.add_subparsers(required=True))
+    args = parser.parse_args([
+        "daemon", "--capability-config", str(capability_path), "--no-planner", "--no-probe",
+        "--interval", "0", "--max-cycles", "2", *flags,
+    ])
+    monkeypatch.setattr(daemon, "make_agent", lambda _args: agent)
+    monkeypatch.setattr(parameters, "_sleep_with_stop", between_rounds)
+    assert daemon.cmd_daemon(args) == 0
+
+    report_path = agent.subagents.workspace / "subagent_dispatch_watch_report.json"
+    report = json.loads(report_path.read_text(encoding="utf-8"))
+    assert [(item["cycle"], item["dry_run"]) for item in report["records"]] == list(enumerate(expected_dry_runs, start=1))
+    assert report["dry_run"] is all(expected_dry_runs)
+    assert tuple(agent.subagents.load(task.id).runner_attempts for task in tasks) == expected_attempts
+    for task, before, count in zip(tasks, initial_attempts, expected_attempts, strict=True):
+        after = read_attempts(task)
+        if count:
+            assert sum(bool(row["ended_at"]) for row in after) == count
+        else:
+            assert after == before
 
 
 def test_startup_recovery_preserves_active_task_detection_errors() -> None:

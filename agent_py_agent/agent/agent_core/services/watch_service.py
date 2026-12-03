@@ -30,6 +30,7 @@ from ...subagents.services.dispatch.params import (
 from ..orchestration.dispatch.lock import _DispatchWatchLock
 from ..orchestration.dispatch.no_progress import DispatchNoProgressTracker, dispatch_made_progress
 from ..orchestration.dispatch.params import (
+    DispatchExecutionPlan,
     DispatchParams,
     DispatchRuntimePolicy,
     WatchParams,
@@ -92,6 +93,7 @@ class WatchLoopParams:
 @dataclass(frozen=True)
 class WatchCycleBuildParams:
     loop: WatchLoopParams
+    execution_plan: DispatchExecutionPlan
     cycle: int
     last_dispatch_had_changes: bool
     idle_record_already_written: bool
@@ -155,7 +157,7 @@ def watch_subagents(
     agent._reset_dispatch_rounds()
 
     with _DispatchWatchLock(lock_path, force=params.force_lock) as lock:
-        cycle = _run_watch_cycles(
+        cycle, dry_run = _run_watch_cycles(
             agent,
             records,
             WatchLoopParams(
@@ -171,7 +173,7 @@ def watch_subagents(
         )
         write_watch_stopped(agent, cycle, lock_path, lock.token)
 
-    report = agent.subagents.dispatch.build_dispatch_watch_report(records, dry_run=params.preview_only)
+    report = agent.subagents.dispatch.build_dispatch_watch_report(records, dry_run=dry_run)
     return agent.subagents.dispatch.write_dispatch_watch_report(report)
 
 
@@ -321,9 +323,12 @@ def _run_watch_cycles(
     agent,
     records: list,
     loop: WatchLoopParams,
-) -> int:
+) -> tuple[int, bool]:
     cycle = 0
     state = WatchLoopState()
+    execution_plan = loop.params.execution_plan
+    refresh_execution_plan = loop.params.refresh_execution_plan
+    dry_run = True
     config_snapshot = initial_watch_config_snapshot(agent, loop.cfg, loop.router)
     while loop.params.max_cycles == 0 or cycle < loop.params.max_cycles:
         if loop.stop_path and loop.stop_path.exists():
@@ -333,9 +338,13 @@ def _run_watch_cycles(
             WatchRuntimeConfigRequest(agent, loop.cfg, loop.router, config_snapshot)
         )
         config_snapshot = runtime.snapshot
+        if refresh_execution_plan is not None:
+            execution_plan = refresh_execution_plan(execution_plan)
+        dry_run = dry_run and execution_plan.preview_only
         cycle_params = _watch_cycle_params(
             WatchCycleBuildParams(
                 loop=loop,
+                execution_plan=execution_plan,
                 cycle=cycle,
                 last_dispatch_had_changes=state.last_dispatch_had_changes,
                 idle_record_already_written=state.idle_record_written,
@@ -351,7 +360,7 @@ def _run_watch_cycles(
         state.idle_record_written = _next_idle_record_state(state, result)
         if result.stop_watch:
             break
-    return cycle
+    return cycle, dry_run if cycle else execution_plan.preview_only
 
 
 def _next_idle_record_state(state: WatchLoopState, result: WatchCycleResult) -> bool:
@@ -367,7 +376,7 @@ def _watch_cycle_params(request: WatchCycleBuildParams) -> RunSingleWatchCyclePa
     params = request.loop.params
     return RunSingleWatchCycleParams(
         cycle=request.cycle, lock_path=loop.lock_path, stop_path=loop.stop_path, router=request.router, cfg=request.cfg,
-        dispatch_params=dispatch_params_from_watch(params),
+        dispatch_params=dispatch_params_from_watch(params, execution_plan=request.execution_plan),
         active_interval=loop.active_interval, idle_interval=loop.idle_interval,
         max_consecutive=loop.max_consecutive, last_dispatch_had_changes=request.last_dispatch_had_changes,
         idle_record_already_written=request.idle_record_already_written,
