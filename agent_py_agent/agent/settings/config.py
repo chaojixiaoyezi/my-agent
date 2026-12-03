@@ -2273,6 +2273,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "security_boundary": True,
             "cli_deployment_write": True,
             "live": True,
+            "require_valid_live_boolean": True,
         },
     )
     daemon_start_runners: bool = field(
@@ -2283,6 +2284,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "security_boundary": True,
             "cli_deployment_write": True,
             "live": True,
+            "require_valid_live_boolean": True,
         },
     )
     daemon_runner_instruction: str = field(default="", metadata={"deployment": True})
@@ -2528,6 +2530,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     config_warnings: list[str] = field(default_factory=list, metadata={"security_boundary": True, "list_hidden_loader": True})
     # 只由正式loader产生，不能从YAML注入；config_warnings保留原字符串API供旧消费者展示。
     config_parse_diagnostics: list[ConfigParseDiagnostic] = field(default_factory=list, metadata={"host_only": True})
+    # 只保存本代文件校验失败的字段名，replace 保留此来源事实。
+    invalid_live_boolean_keys: tuple[str, ...] = field(default=(), repr=False, kw_only=True, metadata={"host_only": True})
     config_path: str = field(default="", metadata={"list_hidden_loader": True})
     config_sources: dict[str, dict[str, object]] = field(
         default_factory=dict,
@@ -2748,6 +2752,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
 # 函数用途: 把 YAML 中的新 owner 网络模板值还原为 JSON 对象。
 # 新 owner 网络默认模板只由管理员接口写入，配置文件保留随包默认。
 NEW_OWNER_NETWORK_TEMPLATE_KEYS = metadata_keys(AgentConfig, "network_template")
+_VALIDATED_LIVE_BOOLEAN_KEYS = metadata_keys(AgentConfig, "require_valid_live_boolean")
 
 
 def _template_yaml_value(value: object) -> object:
@@ -2805,6 +2810,10 @@ def load_config(config_path: str | Path) -> AgentConfig:
     config = AgentConfig(**effective.values)
     config.config_path = resolved_path
     config.config_parse_diagnostics = diagnostics
+    config.invalid_live_boolean_keys = tuple(
+        key for key in sorted(_VALIDATED_LIVE_BOOLEAN_KEYS & raw_keys)
+        if raw[key] is None or _coerce_bool_config(key, raw[key], getattr(config, key))[1] is not None
+    )
     config.config_warnings = [*config_warnings, *(format_config_parse_diagnostic(item) for item in diagnostics)]
     config.config_sources = effective.sources
     config.config_layers = list(effective.layers)

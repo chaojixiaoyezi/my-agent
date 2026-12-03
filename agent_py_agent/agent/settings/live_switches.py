@@ -524,10 +524,11 @@ def refresh_live_config(config) -> bool:
 class RefreshedLiveConfig:
     changed: bool
     values: dict[str, object]
+    invalid_boolean_keys: frozenset[str] = frozenset()
 
 
 def read_refreshed_live_config(config, *keys: str) -> RefreshedLiveConfig | None:
-    """从真实绑定同步重读配置，只更新此对象。成功时返回同一代次的指定生效值。"""
+    """同步重读同一代次。所需字段校验失败时仅返回字段名，不应用该计划的候选配置。"""
     with _LOCK:
         binding = getattr(config, "_live_switch_binding", None)
         if (not isinstance(binding, _ConfigBinding) or binding.config() is not config
@@ -543,6 +544,9 @@ def read_refreshed_live_config(config, *keys: str) -> RefreshedLiveConfig | None
         if (_binding_failure(config, snapshot) is not None
                 or any(item.severity == "error" for item in snapshot.fresh.config_parse_diagnostics)):
             return None
+        invalid_keys = frozenset(snapshot.fresh.invalid_live_boolean_keys).intersection(keys)
+        if invalid_keys:
+            return RefreshedLiveConfig(False, {}, invalid_keys)
         changed = set()
         _apply_binding(config, binding, snapshot, {}, force=True, changed=changed)
         return RefreshedLiveConfig(bool(changed), {key: getattr(config, key) for key in keys})
@@ -659,11 +663,14 @@ def _apply_binding(config, binding: _ConfigBinding, snapshot: _LiveSnapshot, che
 # 函数用途: 记录绑定对当前快照的安定状态。
 def _settle(binding: _ConfigBinding, snapshot: _LiveSnapshot) -> None:
     fresh = snapshot.fresh
-    settled = all(_same_live_value(previous, getattr(fresh, key, _MISSING)) for key, previous in binding.applied.items())
+    invalid_keys = fresh.invalid_live_boolean_keys
+    settled = all(key in invalid_keys or _same_live_value(previous, getattr(fresh, key, _MISSING))
+                  for key, previous in binding.applied.items())
     binding.settled_revision = snapshot.generation if settled else None
     binding.pending = () if settled else tuple(
         key for key, previous in binding.applied.items()
-        if (value := getattr(fresh, key, _MISSING)) is not _MISSING and not _same_live_value(previous, value))
+        if key not in invalid_keys
+        and (value := getattr(fresh, key, _MISSING)) is not _MISSING and not _same_live_value(previous, value))
     binding.pending_revision = snapshot.generation
 
 
@@ -687,7 +694,8 @@ def _apply_switches(config, binding, fresh) -> set[str]:
     file_sources = ({}, *fresh.config_layers)
     updates = {
         key: fresh_value for key, previous in binding.applied.items()
-        if config.config_sources.get(key, {}) in file_sources
+        if key not in fresh.invalid_live_boolean_keys
+        and config.config_sources.get(key, {}) in file_sources
         and _same_live_value(getattr(config, key, _MISSING), previous)
         and (fresh_value := getattr(fresh, key, _MISSING)) is not _MISSING
         and not _same_live_value(fresh_value, previous)

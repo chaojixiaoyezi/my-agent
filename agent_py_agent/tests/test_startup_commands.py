@@ -135,6 +135,17 @@ class TestCmdDaemon:
         pytest.param((False, False), (True, True), ("--no-start-runners",), (0, 0), [True, False], id="explicit-no-start"),
         pytest.param((True, False), (True, True), ("--dry-run",), (0, 0), [True, True], id="explicit-dry-run"),
         pytest.param((True, True), (False, False), ("--apply", "--start-runners"), (1, 1), [False, False], id="explicit-apply-start"),
+        pytest.param((True, False), (True, "flase"), (), (0, 0), [False, False], id="invalid-start"),
+        pytest.param(
+            (True, False), "preapplied-invalid-start", (), (0, 0), [False, False], id="preapplied-invalid-start",
+        ),
+        pytest.param((False, False), ("flase", True), (), (0, 0), [True, True], id="invalid-apply"),
+        pytest.param(
+            (True, False), (False, "flase"), ("--no-start-runners",), (0, 0), [False, True], id="override-invalid-start",
+        ),
+        pytest.param(
+            (False, False), ("flase", True), ("--apply",), (0, 1), [False, False], id="override-invalid-apply",
+        ),
         pytest.param((False, False), "malformed", (), (0, 0), [True, True], id="invalid-config"),
         pytest.param((False, False), None, (), (0, 0), [True, True], id="missing-config"),
     ],
@@ -153,7 +164,7 @@ def test_daemon_reloads_dispatch_plan_between_real_rounds(
     capability_path = tmp_path / "capability.yaml"
     capability_path.write_text("tool_program_enabled: false\n", encoding="utf-8")
 
-    def write_config(mutate: bool, start: bool):
+    def write_config(mutate: bool | str, start: bool | str):
         config_path.write_text(
             "model_backend: echo\nrunner_timeout_seconds: 'off'\n"
             f"daemon_mutate_state: {str(mutate).lower()}\n"
@@ -184,6 +195,11 @@ def test_daemon_reloads_dispatch_plan_between_real_rounds(
         elif changed == "preapplied":
             write_config(True, False)
             assert "daemon_start_runners" in refresh_live_switches(agent.config, force=True)
+        elif changed == "preapplied-invalid-start":
+            write_config(False, "flase")
+            refreshed = refresh_live_switches(agent.config, force=True)
+            assert "daemon_mutate_state" in refreshed
+            assert "daemon_start_runners" not in refreshed
         elif changed == "malformed":
             write_config(True, True)
             with config_path.open("a", encoding="utf-8") as config_file:
@@ -215,6 +231,62 @@ def test_daemon_reloads_dispatch_plan_between_real_rounds(
             assert sum(bool(row["ended_at"]) for row in after) == count
         else:
             assert after == before
+
+
+@pytest.mark.parametrize(
+    ("configured", "updated", "overrides", "expected_start", "error"),
+    [
+        pytest.param(
+            ("true", "flase"), None, (None, None), None,
+            "CONFIG_BOOLEAN_INVALID: daemon_start_runners", id="invalid-start",
+        ),
+        pytest.param(
+            ("flase", "true"), None, (None, None), None,
+            "CONFIG_BOOLEAN_INVALID: daemon_mutate_state", id="invalid-apply",
+        ),
+        pytest.param(
+            ("true", '"unterminated'), None, (None, None), None, "CONFIG_PARSE_SCALAR", id="malformed",
+        ),
+        pytest.param(("flase", "flase"), None, (True, True), True, "", id="explicit-override"),
+        pytest.param(("on", "off"), None, (None, None), False, "", id="accepted-aliases"),
+        pytest.param(("true", "false"), ("true", "true"), (None, None), True, "", id="latest-validated-file"),
+    ],
+)
+def test_daemon_validates_initial_execution_switches(
+    tmp_path, monkeypatch, capsys, configured, updated, overrides, expected_start, error,
+):
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.settings.live_switches import register_live_config
+    from agent_py_agent.cli import daemon
+
+    config_path = tmp_path / "agent.yaml"
+
+    def write_config(mutate, start):
+        config_path.write_text(
+            f"daemon_mutate_state: {mutate}\ndaemon_start_runners: {start}\n", encoding="utf-8",
+        )
+
+    write_config(*configured)
+    args = _daemon_args(tmp_path)
+    args.apply, args.start_runners = overrides
+    agent = _daemon_agent(tmp_path)
+    agent.config = load_config(config_path)
+    if updated:
+        register_live_config(agent.config)
+        write_config(*updated)
+    monkeypatch.setattr(daemon, "make_agent", lambda _args: agent)
+    monkeypatch.setattr(daemon, "load_capability_config", lambda _path: MagicMock())
+    monkeypatch.setattr(daemon, "make_capability_router", lambda *_args: MagicMock())
+
+    if error:
+        assert daemon.cmd_daemon(args) == 2
+        agent.watch_subagents.assert_not_called()
+        assert error in capsys.readouterr().err
+    else:
+        assert daemon.cmd_daemon(args) == 0
+        plan = agent.watch_subagents.call_args.kwargs["params"].execution_plan
+        assert plan.mutate_state is True
+        assert plan.start_runners is expected_start
 
 
 def test_startup_recovery_preserves_active_task_detection_errors() -> None:

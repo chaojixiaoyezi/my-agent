@@ -16,7 +16,11 @@ from typing import TYPE_CHECKING
 from ..agent.agent_core.orchestration.dispatch.params import DispatchExecutionPlan, WatchParams
 from ..agent.capability.config import load_capability_config
 from ..agent.core import SimpleAgent
-from ..agent.settings.live_switches import read_refreshed_live_config, refresh_live_switches
+from ..agent.settings.live_switches import (
+    read_refreshed_live_config,
+    refresh_live_switches,
+    register_live_config,
+)
 from .common import int_arg_or_default, make_agent, make_capability_router
 from .models import DaemonOptions
 
@@ -54,8 +58,9 @@ def cmd_daemon(args) -> int:
 
     agent = make_agent(args)
     try:
-        refresh_live_switches(agent.config)
+        register_live_config(agent.config)
         options = _resolve_daemon_options(agent, args)
+        refresh_live_switches(agent.config)
     except ValueError as exc:
         print(str(exc), file=sys.stderr)
         return 2
@@ -97,15 +102,25 @@ def _daemon_watch_params(options: DaemonOptions, config: AgentConfig, args) -> W
     apply_override = getattr(args, "apply", None)
     start_override = getattr(args, "start_runners", None)
 
+    file_keys = _daemon_file_switch_keys(apply_override, start_override)
+    reported_invalid_keys: frozenset[str] = frozenset()
+
     def refresh_execution_plan(previous: DispatchExecutionPlan) -> DispatchExecutionPlan:
-        # 同源配置可能已被其它消费者采用；以本次重读成功为准，读取失败才保留上一轮计划。
-        snapshot = read_refreshed_live_config(config, "daemon_mutate_state", "daemon_start_runners")
+        nonlocal reported_invalid_keys
+        # 以本次同代重读为准；任一未被 CLI 覆盖的字段校验失败时保留整个上一轮计划。
+        snapshot = read_refreshed_live_config(config, *file_keys)
         if snapshot is None:
             return previous
-        mutate_state, start_runners = _daemon_execution_switches(
-            bool(snapshot.values["daemon_mutate_state"]), bool(snapshot.values["daemon_start_runners"]),
-            apply_override, start_override,
-        )
+        invalid_keys = snapshot.invalid_boolean_keys
+        if invalid_keys and invalid_keys != reported_invalid_keys:
+            print(_daemon_invalid_boolean_message(invalid_keys, "沿用上一轮执行计划。"), file=sys.stderr)
+        reported_invalid_keys = invalid_keys
+        if invalid_keys:
+            return previous
+        mutate_state = snapshot.values.get("daemon_mutate_state", apply_override)
+        start_runners = snapshot.values.get("daemon_start_runners", start_override)
+        if type(mutate_state) is not bool or type(start_runners) is not bool:
+            return previous
         return DispatchExecutionPlan.from_parts(
             mutate_state=mutate_state,
             start_runners=start_runners,
@@ -131,9 +146,7 @@ def _daemon_watch_params(options: DaemonOptions, config: AgentConfig, args) -> W
         max_cycles=options.max_cycles,
         advance=True,
         force_lock=options.force_lock,
-        refresh_execution_plan=(
-            refresh_execution_plan if apply_override is None or start_override is None else None
-        ),
+        refresh_execution_plan=refresh_execution_plan if file_keys else None,
     )
 
 
@@ -172,13 +185,16 @@ def _resolve_daemon_max_runners(value: object) -> int:
         raise ValueError("--max-runners 必须是整数或 auto。") from exc
 
 
-def _daemon_execution_switches(
-    configured_apply: bool, configured_start: bool, apply_override: bool | None, start_override: bool | None,
-) -> tuple[bool, bool]:
-    return (
-        configured_apply if apply_override is None else apply_override,
-        configured_start if start_override is None else start_override,
+def _daemon_file_switch_keys(apply_override: bool | None, start_override: bool | None) -> tuple[str, ...]:
+    return tuple(
+        key for key, override in (("daemon_mutate_state", apply_override), ("daemon_start_runners", start_override))
+        if override is None
     )
+
+
+def _daemon_invalid_boolean_message(keys: frozenset[str], effect: str) -> str:
+    fields = "、".join(sorted(keys))
+    return f"CONFIG_BOOLEAN_INVALID: {fields} 的值无法解析为布尔值。{effect}请在部署 YAML 中将这些字段改为 true 或 false。"
 
 
 # LLM: 只有 daemon_mutate_state / daemon_start_runners / daemon_runner_instruction 还从配置读；其余默认值是本模块常量，
@@ -187,10 +203,30 @@ def _daemon_execution_switches(
 def _resolve_daemon_options(agent: SimpleAgent, args) -> DaemonOptions:
 
     cfg = agent.config
-    mutate_state, start_runners = _daemon_execution_switches(
-        cfg.daemon_mutate_state, cfg.daemon_start_runners,
-        getattr(args, "apply", None), getattr(args, "start_runners", None),
-    )
+    apply_override = getattr(args, "apply", None)
+    start_override = getattr(args, "start_runners", None)
+    file_keys = _daemon_file_switch_keys(apply_override, start_override)
+    values = {key: getattr(cfg, key) for key in file_keys}
+    snapshot = read_refreshed_live_config(cfg, *file_keys) if file_keys else None
+    if file_keys:
+        invalid_keys = (
+            snapshot.invalid_boolean_keys if snapshot is not None
+            else frozenset(cfg.invalid_live_boolean_keys).intersection(file_keys)
+        )
+        if invalid_keys:
+            raise ValueError(_daemon_invalid_boolean_message(invalid_keys, "本次未开始派工。"))
+        # 本次文件重读不可用时，仍可使用 Agent 加载时已经核实的值。
+        if snapshot is None:
+            error = next((item for item in cfg.config_parse_diagnostics if item.severity == "error"), None)
+            if error is not None:
+                raise ValueError(
+                    f"{error.code}: 部署 YAML 第 {error.line} 行解析失败。"
+                    "本次未开始派工。请修正该行后重新启动 daemon。"
+                )
+    if snapshot is not None:
+        values = snapshot.values
+    mutate_state = values.get("daemon_mutate_state", apply_override)
+    start_runners = values.get("daemon_start_runners", start_override)
     planner = DAEMON_PLANNER if getattr(args, "planner", None) is None else args.planner
     if start_runners and not mutate_state:
         raise ValueError("daemon_start_runners / --start-runners 必须和 daemon_mutate_state / --apply 一起使用。")
