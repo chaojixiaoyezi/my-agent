@@ -56,8 +56,8 @@ def _assert_first_correction(result, record, manager, task, expected):
     assert validate_tool_input(details["example"], spec.input_schema).ok
 
 
-def test_constraints_list_has_a_structured_first_correction(tmp_path):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+def test_constraints_list_has_a_structured_first_correction(bind_test_subagent_run, tmp_path):
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     result, record = _request_through_operation_ledger(tmp_path, agent, {
         "problem": "读取任务记录", "requested_tools": ["read_file"], "constraints": [_PRIVATE],
     })
@@ -83,17 +83,17 @@ def test_constraints_list_has_a_structured_first_correction(tmp_path):
     pytest.param([_PRIVATE, "fixture-other"], _ROOT_LIST, id="D10"),
 ])
 def test_reported_constraint_shapes_get_a_structured_first_correction(
-    tmp_path, constraints, expected,
+    bind_test_subagent_run, tmp_path, constraints, expected,
 ):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     result, record = _request_through_operation_ledger(tmp_path, agent, {
         "problem": "读取任务记录", "requested_tools": ["read_file"], "constraints": constraints,
     })
     _assert_first_correction(result, record, manager, task, expected)
 
 
-def test_corrected_open_constraints_do_not_bypass_authorization(tmp_path):
-    agent, manager, task = _agent_with_current_run(tmp_path)
+def test_corrected_open_constraints_do_not_bypass_authorization(bind_test_subagent_run, tmp_path):
+    agent, manager, task = _agent_with_current_run(bind_test_subagent_run, tmp_path)
     arguments = {"problem": "需要能访问合成外部服务", "capability_type": "mcp",
                  "requested_mcp_tools": ["mcp__synthetic_service__read"],
                  "constraints": {"service": [_PRIVATE]}}

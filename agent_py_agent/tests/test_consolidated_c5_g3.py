@@ -903,7 +903,7 @@ def _runtime_parent_run_id(agent, task) -> str:
     return repo.get_agent_run(parent_agent_run_id)["run_id"] if parent_agent_run_id else ""
 
 
-def test_non_business_child_under_other_execution_keeps_runtime_parent_equal_to_canonical_parent(tmp_path, monkeypatch):
+def test_non_business_child_under_other_execution_keeps_runtime_parent_equal_to_canonical_parent(bind_test_subagent_run, tmp_path, monkeypatch):
     agent, params, _, _, _, _ = media_case(tmp_path, monkeypatch)
     actor = agent._current_run_params.host_channel_actor
     prepare_delegated_execution(agent, params)
@@ -919,7 +919,7 @@ def test_non_business_child_under_other_execution_keeps_runtime_parent_equal_to_
     assert manual.parent_id == run_params.parent_id
     for task in agent.subagents.list_runs():
         assert _runtime_parent_run_id(agent, task) == task.parent_id
-    select_child(agent, manual)
+    select_child(bind_test_subagent_run, agent, manual)
     assert media_for_run(agent, actor) == ()
 
 

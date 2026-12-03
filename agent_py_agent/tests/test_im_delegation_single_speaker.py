@@ -398,7 +398,7 @@ def test_failed_actual_handoff_never_samples_success_ack(tmp_path, monkeypatch):
 
 
 def test_actual_child_missing_root_is_unknown_but_ordinary_child_stays_ordinary(
-    tmp_path, monkeypatch
+    bind_test_subagent_run, tmp_path, monkeypatch
 ):
     from agent_py_agent.agent.conversation.im_delegation_delivery import (
         current_delegated_delivery_task,
@@ -409,7 +409,7 @@ def test_actual_child_missing_root_is_unknown_but_ordinary_child_stays_ordinary(
     agent, params, _, _, source = runtime_fixture(tmp_path, monkeypatch)
     prepare_delegated_execution(agent, params)
     child = agent.subagents.list_runs()[0]
-    select_child(agent, child)
+    select_child(bind_test_subagent_run, agent, child)
     with monkeypatch.context() as patch:
         patch.setattr(agent.conversation_store.tasks, "load", lambda *_: None)
         with pytest.raises(DataCorruptionError):

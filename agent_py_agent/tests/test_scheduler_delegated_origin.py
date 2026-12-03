@@ -10,7 +10,7 @@ from agent_py_agent.tests.test_host_message_context import delegated_case, selec
 
 # LLM: 复用原G1与typed actor夹具，只在临时owner中建计划，不用attrs伪造根身份。
 # 函数用途: 在真实委派孩子中创建隔离计划，返回原聊天和工作来源供迁移合同核验。
-def delegated_plan(tmp_path, monkeypatch, *, owner_kind='group', depth=1, mode='isolated', event=False):
+def delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch, *, owner_kind='group', depth=1, mode='isolated', event=False):
     from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
     from agent_py_agent.agent.conversation.im_delegation import prepare_delegated_execution
     from agent_py_agent.agent.core import SimpleAgent
@@ -37,11 +37,11 @@ def delegated_plan(tmp_path, monkeypatch, *, owner_kind='group', depth=1, mode='
             host_channel_actor=actor, host_message_references=refs, task_attributes={'conversation_thread_id': source.thread_id})
     elif depth:
         child = agent.subagents.list_runs()[0]
-        select_child(agent, child)
+        select_child(bind_test_subagent_run, agent, child)
         if depth > 1:
             created = agent.subagents.hierarchy.schedule_child_runs(params=HierarchyScheduleRequest(parent_run_id=child.id,
                 child_specs=[HierarchyChildSpec(goal='合成孙工作', allowed_tools=['schedule'])], apply=True, requested_by=child.id))
-            select_child(agent, agent.subagents.load(created.created_run_ids[0]))
+            select_child(bind_test_subagent_run, agent, agent.subagents.load(created.created_run_ids[0]))
     args = {'action': 'create', 'name': '合成来源合同', 'prompt': '合成工作',
         'schedule_kind': 'every', 'every_seconds': 600, 'execution': {'mode': mode}}
     if event:
@@ -79,18 +79,18 @@ def queued_run(case, *, legacy=False, event=False):
     return repo.reserve_manual_run(case.job['job_id'])
 
 
-def test_delegated_child_creates_job_with_exact_original_chat_source(tmp_path, monkeypatch):
-    case = delegated_plan(tmp_path, monkeypatch)
+def test_delegated_child_creates_job_with_exact_original_chat_source(bind_test_subagent_run, tmp_path, monkeypatch):
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch)
     assert case.job['source_thread_id'] == case.source.thread_id
     assert case.job['source_task_id'] == case.task.task_id
     plan = case.agent.conversation_store.threads.require(case.job['thread_id'])
     assert plan.metadata['host_execution_origin.v1']['source_thread_id'] == case.source.thread_id
 
 
-def test_legacy_delegated_job_prepares_queued_run_with_explicit_origin_migration(tmp_path, monkeypatch):
+def test_legacy_delegated_job_prepares_queued_run_with_explicit_origin_migration(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler.execution import prepare_execution
 
-    case = delegated_plan(tmp_path, monkeypatch)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch)
     repo = case.agent.scheduler_repository
     run = queued_run(case, legacy=True)
     prepared = prepare_execution(case.agent.scheduler_service, run, now=run['dispatch_after'])
@@ -104,10 +104,10 @@ def test_legacy_delegated_job_prepares_queued_run_with_explicit_origin_migration
 @pytest.mark.parametrize('owner_kind', ['main', 'user', 'group'])
 @pytest.mark.parametrize('depth', [-1, 0, 1, 2])
 @pytest.mark.parametrize('mode', ['followup', 'isolated'])
-def test_direct_delegate_child_and_grandchild_claim_original_owner_topic(tmp_path, monkeypatch, owner_kind, depth, mode):
+def test_direct_delegate_child_and_grandchild_claim_original_owner_topic(bind_test_subagent_run, tmp_path, monkeypatch, owner_kind, depth, mode):
     from agent_py_agent.agent.conversation.host_actor import background_host_actor
 
-    case = delegated_plan(tmp_path, monkeypatch, owner_kind=owner_kind, depth=depth, mode=mode)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch, owner_kind=owner_kind, depth=depth, mode=mode)
     run = queued_run(case)
     service = case.agent.scheduler_service
     service.enqueue_ready_runs(now=run['dispatch_after']+1)
@@ -123,12 +123,12 @@ def test_direct_delegate_child_and_grandchild_claim_original_owner_topic(tmp_pat
 
 @pytest.mark.parametrize('legacy', [False, True])
 @pytest.mark.parametrize('restart', [False, True])
-def test_event_from_real_delegate_grandchild_claims_after_restart_without_replacing_job(tmp_path, monkeypatch, legacy, restart):
+def test_event_from_real_delegate_grandchild_claims_after_restart_without_replacing_job(bind_test_subagent_run, tmp_path, monkeypatch, legacy, restart):
     from agent_py_agent.agent.conversation.store import ConversationStore
     from agent_py_agent.agent.scheduler.repository import SchedulerRepository
     from agent_py_agent.agent.scheduler.service import SchedulerService
 
-    case = delegated_plan(tmp_path, monkeypatch, depth=2, event=True)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch, depth=2, event=True)
     run = queued_run(case, legacy=legacy, event=True)
     repo = case.agent.scheduler_repository
     before = repo.get_job(case.job['job_id'])
@@ -149,8 +149,8 @@ def test_event_from_real_delegate_grandchild_claims_after_restart_without_replac
 
 
 @pytest.mark.parametrize('fault', ['owner', 'topic', 'actor', 'missing', 'cycle', 'reverse'])
-def test_new_plan_bad_host_or_origin_rejected_without_scheduler_write(tmp_path, monkeypatch, fault):
-    case = delegated_plan(tmp_path, monkeypatch)
+def test_new_plan_bad_host_or_origin_rejected_without_scheduler_write(bind_test_subagent_run, tmp_path, monkeypatch, fault):
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch)
     store = case.agent.conversation_store
     work = store.threads.require(case.task.target_thread_id)
     if fault == 'owner':
@@ -175,11 +175,11 @@ def test_new_plan_bad_host_or_origin_rejected_without_scheduler_write(tmp_path, 
 
 @pytest.mark.parametrize('fault', ['owner', 'all_foreign_home', 'topic', 'actor', 'cycle', 'reverse', 'missing',
     'plan_actor', 'source_task', 'run_source', 'frozen_context', 'claimed', 'claim_released', 'started', 'paused', 'cancelled'])
-def test_legacy_origin_migration_rejects_bad_proof_or_nonqueued_without_write(tmp_path, monkeypatch, fault):
+def test_legacy_origin_migration_rejects_bad_proof_or_nonqueued_without_write(bind_test_subagent_run, tmp_path, monkeypatch, fault):
     from agent_py_agent.agent.scheduler.execution import prepare_execution
     from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
 
-    case = delegated_plan(tmp_path, monkeypatch)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch)
     run = queued_run(case, legacy=True)
     repo, threads = case.agent.scheduler_repository, case.agent.conversation_store.threads
     work = threads.require(case.task.target_thread_id)
@@ -226,10 +226,10 @@ def test_legacy_origin_migration_rejects_bad_proof_or_nonqueued_without_write(tm
     assert not case.agent.conversation_store.threads.load(run['thread_id'])
 
 
-def test_migration_reentry_keeps_exact_context_and_one_wake(tmp_path, monkeypatch):
+def test_migration_reentry_keeps_exact_context_and_one_wake(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler.execution import prepare_execution
 
-    case = delegated_plan(tmp_path, monkeypatch)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch)
     run = queued_run(case, legacy=True)
     prepared = prepare_execution(case.agent.scheduler_service, run, now=run['dispatch_after'])
     before = case.agent.scheduler_repository.store_path.read_bytes()
@@ -242,10 +242,10 @@ def test_migration_reentry_keeps_exact_context_and_one_wake(tmp_path, monkeypatc
 
 
 @pytest.mark.parametrize('change', ['claim', 'pause', 'creator', 'source'])
-def test_before_context_cas_race_cannot_migrate_a_changed_ledger(tmp_path, monkeypatch, change):
+def test_before_context_cas_race_cannot_migrate_a_changed_ledger(bind_test_subagent_run, tmp_path, monkeypatch, change):
     from agent_py_agent.agent.scheduler.execution import prepare_execution
 
-    case = delegated_plan(tmp_path, monkeypatch)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch)
     run = queued_run(case, legacy=True)
     repo = case.agent.scheduler_repository
     original, saved = repo.prepare_run_context, []
@@ -272,7 +272,7 @@ def test_before_context_cas_race_cannot_migrate_a_changed_ledger(tmp_path, monke
 
 
 @pytest.mark.parametrize('legacy', [False, True])
-def test_event_executes_fake_model_and_delivers_only_to_original_topic_group(tmp_path, monkeypatch, legacy):
+def test_event_executes_fake_model_and_delivers_only_to_original_topic_group(bind_test_subagent_run, tmp_path, monkeypatch, legacy):
     from agent_py_agent.agent.conversation import (
         BackgroundMainAgentRuntime,
         BackgroundMainAgentScheduler,
@@ -280,7 +280,7 @@ def test_event_executes_fake_model_and_delivers_only_to_original_topic_group(tmp
     from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
     from agent_py_agent.tests.test_scheduler_runtime import _Backend, _RetryDelivery
 
-    case = delegated_plan(tmp_path, monkeypatch, depth=2, event=True)
+    case = delegated_plan(bind_test_subagent_run, tmp_path, monkeypatch, depth=2, event=True)
     run = queued_run(case, legacy=legacy, event=True)
     agent, store = case.agent, case.agent.conversation_store
     # 前置委派创建片已经由fixture实际执行，只收掉它自己的待办；本测试只执行精确新srun，不代做模型业务。
@@ -291,6 +291,7 @@ def test_event_executes_fake_model_and_delivers_only_to_original_topic_group(tmp
         endpoint='local://scheduler-test', model='fake', stream=False, native_supported=True, evidence='test_probe'), raising=False)
     channels.status = 'sent'
     agent.backend = backend
+    bind_test_subagent_run(agent, "")
     runtime = BackgroundMainAgentRuntime(agent=agent, store=store, channels=channels)
     scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': store, 'scheduler_service': agent.scheduler_service})
     scheduler.tick(now=run['dispatch_after']+1)

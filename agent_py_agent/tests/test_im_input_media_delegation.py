@@ -113,7 +113,7 @@ def test_disabled_media_delegation_fails_before_session_task_or_child_is_created
     assert not agents[0].subagents.list_runs()
 
 
-def test_root_media_survives_request_gc_but_manual_child_does_not_inherit_unrequested_images(tmp_path, monkeypatch):
+def test_root_media_survives_request_gc_but_manual_child_does_not_inherit_unrequested_images(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.orchestration.create_policy import create_run_params
     from agent_py_agent.agent.conversation.host_message_context import media_for_run
     from agent_py_agent.agent.conversation.im_delegation import prepare_delegated_execution
@@ -137,7 +137,7 @@ def test_root_media_survives_request_gc_but_manual_child_does_not_inherit_unrequ
         assert media_for_run(agent, actor) == (ref,)
         raw = {'goal': '不请求原图的孩子'}
         manual = agent.subagents.create_run(params=create_run_params(agent, raw, raw['goal'], ['read_file']))
-    select_child(agent, manual)
+    select_child(bind_test_subagent_run, agent, manual)
     assert not media_for_run(agent, actor)
 
 
@@ -156,7 +156,7 @@ def test_host_event_media_reaches_provider_and_remains_media_for_model_selection
 
 
 @pytest.mark.parametrize('fault', ['new_gateway', 'stale_attempt', 'wrong_owner', 'forged_attrs'])
-def test_media_current_authority_and_new_request_isolation(tmp_path, monkeypatch, fault):
+def test_media_current_authority_and_new_request_isolation(bind_test_subagent_run, tmp_path, monkeypatch, fault):
     from agent_py_agent.agent.conversation.host_message_context import media_for_run
     from agent_py_agent.agent.conversation.im_delegation import prepare_delegated_execution
     from agent_py_agent.tests.test_host_message_context import select_child
@@ -165,7 +165,7 @@ def test_media_current_authority_and_new_request_isolation(tmp_path, monkeypatch
     actor = agent._current_run_params.host_channel_actor
     prepare_delegated_execution(agent, params)
     child = agent.subagents.list_runs()[0]
-    record = select_child(agent, child)
+    record = select_child(bind_test_subagent_run, agent, child)
     if fault == 'new_gateway':
         current = agent._current_run_params
         current.source, current.request_id = 'gateway', 'independent-new-request'
@@ -276,7 +276,7 @@ def test_native_protocol_and_explicit_visual_modalities_are_separate_determinist
         assert native_loop(agent, protocol=protocol).task_attributes['input_media']
 
 
-def test_grandchild_only_gets_explicit_parent_subset_and_later_disabled_gate_rejects(tmp_path, monkeypatch):
+def test_grandchild_only_gets_explicit_parent_subset_and_later_disabled_gate_rejects(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.hierarchy_tools import _hierarchy_child_spec
     from agent_py_agent.agent.agent_core.orchestration.input_media_refs import (
         SubagentInputMediaError,
@@ -290,12 +290,12 @@ def test_grandchild_only_gets_explicit_parent_subset_and_later_disabled_gate_rej
     agent, params, _, _, _, ref = media_case(tmp_path, monkeypatch)
     prepare_delegated_execution(agent, params)
     child = agent.subagents.list_runs()[0]
-    select_child(agent, child)
+    select_child(bind_test_subagent_run, agent, child)
     spec = _hierarchy_child_spec(agent, {'goal': '孙代理看图', 'input_media_refs': [ref['sha256']]}, tool_name='create_subagents')
     result = agent.subagents.hierarchy.schedule_child_runs(params=HierarchyScheduleRequest(parent_run_id=child.id,
         child_specs=[spec], apply=True, requested_by=child.id))
     grandchild = agent.subagents.load(result.created_run_ids[0])
-    select_child(agent, grandchild)
+    select_child(bind_test_subagent_run, agent, grandchild)
     assert media_for_run(agent, agent._current_run_params.host_channel_actor) == (ref,)
     assert native_loop(agent).tool_ir_history[0].media == (ref,)
     _enable_input_media(agent, False)

@@ -200,7 +200,7 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
         request_id=bundle.active_attempt_id,
         attempt_id=bundle.active_attempt_id,
         session_id=str(task_attributes.get("conversation_thread_id") or ""),
-        task_id=bundle.context.root_id or options.run_id,
+        task_id=task_for_attrs.root_id or options.run_id,
         run_id=options.run_id,
         parent_run_id=task_for_attrs.parent_id,
         root_run_id=task_attributes["root_run_id"],

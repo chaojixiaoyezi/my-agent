@@ -280,7 +280,7 @@ def test_im_parent_narrow_snapshot_cannot_gain_schedule_from_coding_defaults(tmp
     assert 'process_session' not in child.allowed_tools  # run_command依赖闭包仍不能越过父快照。
 
 
-def test_real_group_child_schedule_visibility_does_not_bypass_actor_grant(tmp_path, monkeypatch):
+def test_real_group_child_schedule_visibility_does_not_bypass_actor_grant(bind_test_subagent_run, tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler.tool import ScheduleTool
     from agent_py_agent.tests.test_group_authorization import (
         grant_synthetic_group_monitor_capability,
@@ -295,7 +295,7 @@ def test_real_group_child_schedule_visibility_does_not_bypass_actor_grant(tmp_pa
     prepare_delegated_execution(agent, params)
     child = agent.subagents.list_runs()[0]
     assert 'schedule' in agent.subagents.runner_context.build_execution_context(child.id).allowed_tools
-    select_child(agent, child)
+    select_child(bind_test_subagent_run, agent, child)
     raw = {'provider': 'feishu', 'chat_id': 'oc_a', 'app_id': 'app_synthetic', 'tenant_key': 'tenant_synthetic',
         'owner_id': 'ou_fixture_owner', 'member_ids': ['ou_a', 'ou_fixture_owner'],
         'members_complete': True, 'bot_is_member': True}
