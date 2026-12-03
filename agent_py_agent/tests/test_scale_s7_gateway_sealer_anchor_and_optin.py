@@ -32,6 +32,7 @@ from agent_py_agent.agent.gateway_parts.recovery import (
     _terminal_gateway_request_payload,
     mark_gateway_terminal_projection_complete,
 )
+from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
 from agent_py_agent.agent.gateway_parts.response_renderer import (
     read_gateway_terminal_envelope_report,
     read_gateway_terminal_response_file,
@@ -41,9 +42,12 @@ from agent_py_agent.cli import gateway_client
 
 
 # 函数用途: 用原产品builder准备一个已结算、可封存的终态（同test_gateway_receipt_archive._settled）。
-def _settled(paths, key='request-a', *, completed_at=1):
+def _settled(paths, key='request-a', *, completed_at=1, sealed_chunk_replay=False):
     response = {'id': key, 'ok': True, 'status': 'done', 'ended_at': completed_at, 'output': 'answer'}
-    payload = _terminal_gateway_request_payload(key, {'id': key, 'user_id': 'alice', 'prompt': 'hello'}, response)
+    submitted = {'id': key, 'user_id': 'alice', 'prompt': 'hello'}
+    if sealed_chunk_replay:
+        submitted.update(GatewayAskExecutionOptions(sealed_chunk_replay=True).to_payload())
+    payload = _terminal_gateway_request_payload(key, submitted, response)
     write_json_file_atomic(paths.terminal / f'{key}.json', payload)
     write_json_file_atomic(paths.done / f'{key}.json', payload)
     write_json_file_atomic(paths.responses / f'{key}.json', response)
@@ -309,10 +313,16 @@ def test_sealer_resumes_past_oversized_record_without_prefix_rescan_loop(tmp_pat
         archive._RECEIPT_SCANS.clear()
 
 
-def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(tmp_path, monkeypatch):
+@pytest.mark.parametrize('sealed_chunk_replay', [True, False], ids=['replayable', 'legacy'])
+def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(
+    tmp_path, monkeypatch, sealed_chunk_replay,
+):
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
     original = archive.seal_gateway_receipts_slice
 
@@ -324,7 +334,7 @@ def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(tmp
     monkeypatch.setattr(archive, '_receipt_scan_entries', _sorted_scan)
     home = ensure_my_agent_home(tmp_path / 'home')
     paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
-    _settled(paths, 'a-oversize')
+    _settled(paths, 'a-oversize', sealed_chunk_replay=sealed_chunk_replay)
     chunk = paths.done / 'a-oversize.chunks.jsonl'
     line = b'{"kind":"progress","text":"' + b'x' * 2000 + b'"}\n'
     chunk.write_bytes(line * (archive._RECEIPT_MAX_FILE_BYTES // len(line) + 5))
@@ -344,24 +354,41 @@ def test_owner_lane_persists_deferred_requests_across_sliced_terminal_passes(tmp
     assert state['maintenance_partial'] is False
     gt_cursor = state['storage_maintenance']['cursors']['gateway_terminal']
     assert gt_cursor['complete'] is True and gt_cursor['errors'] == []
-    assert [item['request_id'] for item in gt_cursor['deferred_requests']] == ['a-oversize']
+    assert [(item['request_id'], item['reason']) for item in gt_cursor['deferred_requests']] == [
+        ('a-oversize', 'source_exceeds_read_limit'),
+    ]
+    assert (paths.terminal / 'a-oversize.json').is_file() and chunk.is_file()
     assert all(archive.gateway_terminal_exists(paths, f'b-tail-{idx}.json') for idx in range(3))
     assert not outbox_path.exists() and (paths.root / 'archive/client_outbox/197001/empty.json').is_file()
 
-    # 下一日周期若大 chunk 已缩小，应自动封存并清空 deferred_requests。
-    chunk.write_bytes(b'{"kind":"progress","text":"small"}\n')
-    for tick in range(8):
-        result = run_owner_retention_if_due(home, now=2_086_401 + tick, include_global_indexes=False,
-                                            quota_max_entries=4096, quota_max_ms=1000)
-        if not result.ran:
-            break
-        state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
-        if not state['maintenance_partial']:
-            break
+    # 下一周期缩小 chunk，并通过正常停机事实确认上一代写者已退出。
+    small_chunk = b'{"kind":"progress","text":"small"}\n'
+    chunk.write_bytes(small_chunk)
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    with standalone_lifecycle_guard(paths.root) as lifecycle, gateway_lock_retirement_scope(paths, lifecycle) as drained:
+        assert drained
+        for tick in range(8):
+            result = run_owner_retention_if_due(home, now=2_086_401 + tick, include_global_indexes=False,
+                                                quota_max_entries=4096, quota_max_ms=1000)
+            if not result.ran:
+                break
+            state = json.loads((home.owner_data_dir / 'maintenance.json').read_text())
+            if not state['maintenance_partial']:
+                break
     assert state['maintenance_partial'] is False
-    assert state['storage_maintenance']['cursors']['gateway_terminal']['deferred_requests'] == []
+    deferred = state['storage_maintenance']['cursors']['gateway_terminal']['deferred_requests']
+    if sealed_chunk_replay:
+        assert deferred == []
+        assert not chunk.exists()
+    else:
+        assert [(item['request_id'], item['reason']) for item in deferred] == [
+            ('a-oversize', 'chunk_reader_drain_unconfirmed'),
+        ]
+        assert chunk.read_bytes() == small_chunk
     assert not (paths.terminal / 'a-oversize.json').exists()
     assert archive.gateway_terminal_exists(paths, 'a-oversize.json')
+    assert archive.lookup_sealed_receipt(paths, chunk.relative_to(paths.root).as_posix()) == small_chunk
 
 
 # 函数用途: 带本机凭据发一次本机GET并解析JSON。
