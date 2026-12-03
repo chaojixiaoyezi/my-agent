@@ -279,6 +279,16 @@ class OwnerQuotaExceeded(RuntimeError):
         )
 
 
+class RetainedCopyHeadroom(RuntimeError):
+    """热源仍在时，后台副本的峰值会进入留给前台的配额空间。"""
+
+    def __init__(self, projection: OwnerQuotaProjection, ceiling_bytes: int):
+        self.projection = projection
+        self.ceiling_bytes = ceiling_bytes
+        super().__init__(f"后台副本延后：预计峰值 {projection.projected_bytes} 字节超过后台上限 "
+                         f"{ceiling_bytes} 字节，owner 配额 {projection.max_bytes} 字节")
+
+
 # LLM: 准入只做128项/10ms有界鲜活核对，不把展示缓存或后台旧账当成封闭写域证明。
 # 类用途: 在原owner锁内预留增长，退出时按实际字节结算，包括失败后的部分写入。
 class OwnerQuotaAdmission:
@@ -315,7 +325,7 @@ class OwnerQuotaAdmission:
     # LLM: 原 owner 锁内预留并按实际差额结算；永久资产独享实例配置的比例余量与待对账累计额度，观察失效仍拒绝增长。
     # 函数用途: 计算本批增长并在写入前持久预留。
     def check(self, changes: Iterable[OwnerQuotaChange], *, bounded_control_growth_bytes: int = 0,
-              staging_bytes: int = 0, reclaimable: bool = False) -> OwnerQuotaProjection | None:
+              staging_bytes: int = 0, reclaimable: bool = False, retained_copy: bool = False) -> OwnerQuotaProjection | None:
         """计入替换前同时占用的暂存字节；可重建投影使用常规容量上限。"""
         _check_quota_cancelled()
         if not self.enabled:
@@ -323,8 +333,9 @@ class OwnerQuotaAdmission:
         if type(staging_bytes) is not int or staging_bytes < 0:
             raise ValueError("quota staging_bytes must be a non-negative integer")
         relevant = _normalized_owner_changes(self._enforcer.owner_root, changes)
-        bounded_host_control = not reclaimable and _is_bounded_host_control_admission(self._enforcer.owner_root, relevant)
-        permanent_only = not reclaimable and _permanent_only_changes(self._enforcer.owner_root, relevant)
+        ordinary = not (reclaimable or retained_copy)
+        bounded_host_control = ordinary and _is_bounded_host_control_admission(self._enforcer.owner_root, relevant)
+        permanent_only = ordinary and _permanent_only_changes(self._enforcer.owner_root, relevant)
         headroom = self._enforcer.max_bytes * self._enforcer.permanent_headroom_percent // 100 if permanent_only else 0
         if not relevant:
             return None
@@ -443,6 +454,10 @@ class OwnerQuotaAdmission:
             projected_bytes=max(0, used - replaced + final),
             max_bytes=self._enforcer.max_bytes,
         )
+        if retained_copy and peak_growth > 0:
+            ceiling = projection.max_bytes * self._enforcer.pressure_critical_percent // 100
+            if used + peak_growth > ceiling:
+                raise RetainedCopyHeadroom(OwnerQuotaProjection(used, used + peak_growth, projection.max_bytes), ceiling)
         if not bounded_host_control and peak_growth > 0 and used + peak_growth > projection.max_bytes + headroom:
             raise OwnerQuotaExceeded(OwnerQuotaProjection(used, used + peak_growth, projection.max_bytes))
         rebased = None
