@@ -1307,8 +1307,15 @@ def _fixed_request_tokens(
     *,
     active_loaded_tool_names: tuple[str, ...] | None = None,
 ) -> int | None:
+    if request.request_projector is None:
+        return _projected_context_tokens(request.agent, "", (), request.current_prompt)
+    projection = _fixed_request_projection(request, active_loaded_tool_names)
+    return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration) if projection else None
+
+
+def _fixed_request_projection(request, active_loaded_tool_names):
     try:
-        projection = project_compact_request(request.request_projector, ConversationCompactView(
+        return project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, "", (), {}, {},
             request.policy.trigger_tokens, True, retained_tool_records=(), retained_ir_history=(), measure_only=True,
             active_loaded_tool_names=active_loaded_tool_names,
@@ -1317,9 +1324,6 @@ def _fixed_request_tokens(
         raise
     except Exception:
         return None
-    if projection is not None:
-        return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
-    return _projected_context_tokens(request.agent, "", (), request.current_prompt)
 
 
 # LLM: 只在候选循环里累计被输入上限拒掉的候选，立即取出计量数字、不持有候选对象（其中的完整请求材料要随候选释放）；
@@ -1334,6 +1338,7 @@ class _RejectedCandidates:
     smallest_effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
     smallest_headroom: HeadroomDecision | None = field(default=None, repr=False)
     smallest_surface: CompactSurfaceCAS | None = field(default=None, repr=False)
+    fixed_projection: ConversationCompactProjection | None = field(default=None, repr=False)
 
     # LLM: 接受门与候选循环原判据一致：完整下一请求 ≥ 输入上限即拒绝；候选计量已在 _measure_candidate 按宿主冻结的
     #   校准折算（无校准即原始投影）。只读候选的计量与摘要文本；摘要 token 用与会话估算同一 estimate_tokens 口径，
@@ -1384,14 +1389,14 @@ class _RejectedCandidates:
     def capacity(self) -> CompactCapacityFacts | None:
         if self.smallest is None:
             return None
-        return replace(
-            self.smallest,
-            candidates_tried=self.count,
-            fixed_tokens=_fixed_request_tokens(
-                self.request,
-                active_loaded_tool_names=self.smallest_effective_loaded_tool_names,
-            ),
-        )
+        request = self.request
+        if request.request_projector is None:
+            fixed_tokens = _projected_context_tokens(request.agent, "", (), request.current_prompt)
+        else:
+            self.fixed_projection = _fixed_request_projection(request, self.smallest_effective_loaded_tool_names)
+            fixed_tokens = (calibrated_compact_request_tokens(self.fixed_projection.projected_tokens, request.calibration)
+                            if self.fixed_projection is not None else None)
+        return replace(self.smallest, candidates_tried=self.count, fixed_tokens=fixed_tokens)
 
 
     def floor_proof(self) -> FloorProof | None:
@@ -1406,16 +1411,8 @@ class _RejectedCandidates:
         floor_key = fixed_floor_surface_key(request.thread, decision.baseline_scope_key, request.calibration)
 
         def measure(names: tuple[str, ...]) -> EmptyFloor | None:
-            try:
-                projection = project_compact_request(request.request_projector, ConversationCompactView(
-                    request.thread.thread_id, request.thread.compact_generation + 1, "", (), {}, {},
-                    request.policy.trigger_tokens, True, retained_tool_records=(), retained_ir_history=(),
-                    measure_only=True, active_loaded_tool_names=names,
-                ))
-            except (InterruptedError, ToolCancelled):
-                raise
-            except Exception:
-                return None
+            projection = (self.fixed_projection if names == self.smallest_effective_loaded_tool_names
+                          else _fixed_request_projection(request, names))
             return projected_empty_floor(projection, floor_key)
 
         return prove_fixed_floor(decision, ceiling=capacity.input_ceiling_tokens, measure_empty=measure,
