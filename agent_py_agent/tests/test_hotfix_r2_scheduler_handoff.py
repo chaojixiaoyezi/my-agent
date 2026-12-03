@@ -204,3 +204,43 @@ def test_finalize_rechecks_original_scheduler_claim(restart_context, scheduled_s
                 } in persisted["unresolved_operation_refs"]
         assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _: False) is None
     assert case.store.wakes.pending_one(case.wake.wake_signal_id) is not None
+
+
+@pytest.mark.parametrize("phase", ["prepare", "finalize"])
+def test_missing_thread_retains_original_wake_and_incomplete_proof(restart_context, tmp_path, phase):
+    context = restart_context
+    control = context.background_shutdown
+    store = ConversationStore(tmp_path / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "owner", "channel": "local"})
+    thread_id = thread.thread_id
+    wake = store.wakes.raise_signal({"thread_id": thread_id, "reason": "progress"})
+    row = store.claims.acquire({"thread_id": thread_id})
+    claim = ClaimExecutionBinding(store.claims, thread_id, row["claim_id"], thread_id)
+    deadline = time.monotonic() + 5
+    with control.observe(None, lane=("owner", thread_id)):
+        observe_background_claim(claim, pending_wakes=((wake.wake_signal_id, store.wakes.pending_one),))
+        blockers = control.blockers()
+        lane = blockers[0]["ref"]
+        expected = {"reason": "background_restart_wake_unverified", "ref": lane, "claim_id": claim.claim_id,
+                    "pending_wake": wake.wake_signal_id, "error_type": "KeyError"}
+        if phase == "finalize":
+            proofs = _approve(control, deadline=deadline)
+            marker = _persist_pending_restart(context, proofs)
+            assert marker["cleanup_result"]["status"] == "pending"
+        store.storage.thread_path(thread_id).unlink()
+        original_claim = store.storage.background_claim_path(thread_id)
+        assert read_json_file(original_claim)["claim_id"] == claim.claim_id
+        assert store.wakes.pending_one(wake.wake_signal_id) is not None
+        if phase == "prepare":
+            assert control.prepare_restart_resume(blockers, deadline=deadline) == []
+            assert expected in blockers
+            return
+        control.stop()
+        result = handover.finalize_restart_cleanup(context, marker, {
+            "drain_complete": False, "alive_threads": [], "background_blockers": control.blockers(),
+        }, proof_deadline=deadline)
+    persisted = read_json_file(restart_service.restart_completed_path(context.paths))
+    assert persisted["cleanup_result"]["status"] == result["status"] == "incomplete"
+    assert persisted["cleanup_result"]["handover_allowed"] is False
+    assert expected in persisted["unresolved_operation_refs"]
+    assert expected in result["unresolved_operation_refs"]

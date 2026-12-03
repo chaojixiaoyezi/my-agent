@@ -264,7 +264,7 @@ class BackgroundSlice:
                     conversation_root=str(storage.root.resolve()),
                     runtime_authority=binding, attempt_generation=generation,
                 )
-            except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
+            except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 blockers.append(_unverified_wake({**identity, "pending_wake": readers[0][0]}, exc))
                 return []
 
@@ -286,7 +286,7 @@ class BackgroundSlice:
                             blockers.append(_unverified_wake(ref, reason="background_restart_scheduler_unverified"))
                             return []
                         ref["scheduler_claim"] = scheduler_proof
-                except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
+                except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                     blockers.append(_unverified_wake(ref, exc))
                     return []
                 refs.append(_RestartWakeProof(ref, reader, claim, self, scheduler_claim))
@@ -627,7 +627,7 @@ class BackgroundShutdown:
                 continue
             try:
                 self._verify_restart_wake(proof, deadline, blockers)
-            except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
+            except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 blockers.append(_unverified_wake(ref, exc))
         return blockers
 
