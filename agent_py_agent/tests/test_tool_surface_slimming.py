@@ -340,24 +340,37 @@ def test_catalog_archive_omits_internal_action_grants(agent):
     assert 'tool_search:catalog' in snapshot.allowed_tools
 
 
-# LLM: 模型派Audit叶时宿主禁用提示在后续准备层才出现，规范解析必须提前按结构化source_id挡住goal文件提示。
-# 函数用途: 显式False和Audit来源均不从自然语言扩大required_read_paths，普通派工仍保留原提示行为。
-@pytest.mark.parametrize('scope', [{'_include_goal_file_hints': False}, {'audit_source_id': 'source-a'}, {}])
-def test_item_goal_path_hints_respect_structured_scope(tmp_path, scope):
+# 目标中的普通路径只作提示，显式来源才进入创建前的可见性预检。
+@pytest.mark.parametrize(('disable_hints', 'declare_artifact', 'expect_hint'), [
+    pytest.param(True, False, False, id='host-disabled'),
+    pytest.param(False, True, False, id='declared-artifact'),
+    pytest.param(False, False, True, id='ordinary-goal'),
+])
+def test_item_goal_path_hints_respect_structured_scope(tmp_path, disable_hints, declare_artifact, expect_hint):
     from agent_py_agent.agent.agent_core.orchestration.create_payload import (
         create_items_from_params,
     )
+    from agent_py_agent.agent.agent_core.runner.ref_fields import (
+        explicit_input_refs,
+        params_output_refs,
+    )
 
     own = tmp_path / 'own.md'
-    sibling = tmp_path / 'sibling.md'
+    goal_path = tmp_path / 'mentioned.md'
     own.write_text('own')
-    sibling.write_text('sibling')
-    items = create_items_from_params({'items': [{'goal': f'参考 {sibling}',
-        'context_manifest': {'required_read_paths': [str(own)]}, **scope}]})
+    goal_path.write_text('mentioned')
+    raw_item = {'goal': f'参考 {goal_path}', 'context_manifest': {'required_read_paths': [str(own)]}}
+    if disable_hints:
+        raw_item['_include_goal_file_hints'] = False
+    if declare_artifact:
+        raw_item['artifact_refs'] = [str(goal_path)]
+
+    items = create_items_from_params({'items': [raw_item]})
     assert not isinstance(items, str), items
-    refs = items[0].params['required_read_paths']
-    assert str(own) in refs
-    assert (str(sibling) in refs) is (not scope)
+    item = items[0].params
+    assert item['required_read_paths'] == ([str(own), str(goal_path)] if expect_hint else [str(own)])
+    assert explicit_input_refs(item) == [str(own)]
+    assert params_output_refs(item) == ([str(goal_path)] if declare_artifact else [])
 
 
 # LLM: 必经真实预设合并、创建策略和正式角色归一；只读旧grant不能被read_only/coding默认发现工具冲宽。
