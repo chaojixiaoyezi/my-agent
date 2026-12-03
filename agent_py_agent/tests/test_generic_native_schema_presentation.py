@@ -182,7 +182,7 @@ def test_canonical_contract_rejects_remote_reference():
         })
 
 
-def test_frozen_evidence_modes_and_pending_reload(tmp_path, monkeypatch):
+def test_frozen_evidence_modes_and_required_choice(tmp_path, monkeypatch):
     backend = _backend(AnthropicCompatibleBackend)
     native = ProviderToolCapability(backend.name, backend._tool_endpoint(), backend.model_name,
                                     backend.stream_enabled, True, "listed-native-probe")
@@ -215,16 +215,11 @@ def test_frozen_evidence_modes_and_pending_reload(tmp_path, monkeypatch):
         with native_tool_presentation_scope(agent, uncacheable):
             found = search.execute_scoped({"names": [specification.name]}, ToolInvocationContext(fresh))
         assert found.result_envelope["tool_search"]["schema_delivery"] == "native_reload"
-    initial = _view(backend, resolve_native_tools(agent, params))
     for allowed in (["read_file"], ["read_file", "tool_search:catalog"]):
         projected_params = SimpleNamespace(**{**vars(params), "allowed_tools": allowed})
         assert not native_schema_presentation(agent, projected_params).shallow
         visible = resolve_native_tools(agent, projected_params)
         assert all("嵌套约束请用" not in descriptor["description"] for descriptor in visible)
-    params.live_archive_state["native_schema_reload_for_off_list"] = True
-    assert not native_schema_presentation(agent, params).shallow
-    assert _view(backend, resolve_native_tools(agent, params)).tools_digest != initial.tools_digest
-    del params.live_archive_state["native_schema_reload_for_off_list"]
     params.live_archive_state["tool_choice"] = ToolChoice.required()
     assert not native_schema_presentation(agent, params).shallow
     backend.stream_enabled = True

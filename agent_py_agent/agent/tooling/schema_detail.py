@@ -187,9 +187,7 @@ def _source_for(snapshot: ToolRuntimeSnapshot, name: str) -> _FrozenSchemaSource
     sink = bytearray()
     root, weight = _index_schema(tool_model_spec_to_input_schema(spec), sink)
     data = bytes(sink)
-    grants = None if snapshot.allowed_tools is None else sorted(snapshot.allowed_tools)
-    scope_id = hashlib.sha256(_encode((snapshot.snapshot_hash, snapshot.surface, grants))).hexdigest()
-    source = _FrozenSchemaSource(weakref.ref(snapshot), spec.schema_hash, scope_id,
+    source = _FrozenSchemaSource(weakref.ref(snapshot), spec.schema_hash, snapshot.schema_detail_scope_id,
                                  "sha256:" + hashlib.sha256(data).hexdigest(), data, root)
     if not _DETAIL_SOURCE_CACHE.put(key, source, len(data) + weight):
         raise OverflowError("schema detail index exceeds the current cache budget")

@@ -21,6 +21,7 @@ from dataclasses import dataclass
 from typing import Any
 
 from ..common import hot_json
+from ..common.cancellation import ToolCancelled
 from ..common.fast_dataclass import fast_replace
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import wait_interruptibly
@@ -34,6 +35,7 @@ from . import gateway_helpers
 from .base import (
     BackendOptions,
     BaseBackend,
+    ModelResponse,
     ProviderOffListToolRejected,
     ProviderRequestOptions,
     _utc_now_iso,
@@ -42,6 +44,7 @@ from .errors import (
     ProviderConfigurationError,
     ProviderRecoverableError,
     ProviderRequestRejectedError,
+    ProviderRequestShapeInvalidError,
 )
 from .gateway_helpers import (
     GatewayRequest,
@@ -58,6 +61,8 @@ from .stream_parsers import STREAM_RECEIPT_STATUS, StreamProgress, remember_deco
 
 # 探针只缓存成功证据；短暂失败允许之后重试，但单次探测有界。
 _PROBE_MAX_ATTEMPT_COUNT = 3
+_PROBE_SCHEMA_BUDGET_SECONDS = 30.0
+_PROBE_TOOL_NAME = "my_agent_capability_probe"
 
 # LLM: 进程内计数器：记录“没有绑定记账范围”的工具能力探测尝试，只读出口经 GET /status 的 usage_accounting 段
 #   投影（gateway_parts/http_handlers._usage_accounting_diagnostics），线上非零就说明有探测没进用量账。
@@ -343,6 +348,7 @@ def _single_flight_probe(
     publish: Callable[[ProviderToolCapability | None, BaseException | None], None] | None = None,
     *,
     memo_identity: tuple[tuple[object, ...], tuple[int, _CapabilityValidity]] | None = None,
+    require_schema_evidence: bool = False,
 ) -> ProviderToolCapability:
     while True:
         with _capability_probe_lock:
@@ -351,7 +357,7 @@ def _single_flight_probe(
                 memo_key, generation = memo_identity
                 if _probe_generation_current_locked(generation):
                     cached = _capability_probe_entries.get(memo_key)
-                    if cached is not None:
+                    if cached is not None and (not require_schema_evidence or not _schema_probe_due(cached)):
                         _capability_probe_entries.move_to_end(memo_key)
                         return cached
             flight = _capability_probe_flights.get(key)
@@ -394,6 +400,12 @@ def _lookup_capability_probe_memo(
         if entry is not None:
             _capability_probe_entries.move_to_end(key)
         return entry, generation
+
+
+def _schema_probe_due(capability: ProviderToolCapability) -> bool:
+    return not capability.schema_evidence or (
+        capability.schema_retry_not_before > 0 and time.monotonic() >= capability.schema_retry_not_before
+    )
 
 
 def _record_capability_probe_miss_reason_locked(
@@ -628,6 +640,18 @@ def _fail_probe_call(scope: object | None, call_id: str, exc: BaseException) -> 
     from ..agent_core.model.call_runtime import record_model_call_failed
 
     record_model_call_failed(scope.ledger, call_id, exc)
+
+
+def _capability_probe_tool(*, shallow: bool = False) -> dict[str, Any]:
+    properties = {"nonce": {"type": "string", "description": "Copy the nonce from the user request exactly."}}
+    if shallow:
+        properties["detail"] = {"type": "object"}
+    return {
+        "name": _PROBE_TOOL_NAME,
+        "description": "Internal protocol capability probe with no host-side effect.",
+        "input_schema": {"type": "object", "properties": properties, "required": list(properties),
+                         "additionalProperties": False},
+    }
 
 
 # LLM: 限流开启后 collector 提前返回也必须关流归还名额；默认关闭保持原收尾，list 等无 close 的替身不动作。
@@ -1114,45 +1138,184 @@ class HttpBackend(BaseBackend):
             off_list_calls=off_list_calls, schema_evidence=evidence,
         )
         with _capability_probe_lock:
-            self._native_schema_evidence = (key, generation, _capability_probe_generation, proof)
+            logical_key = _logical_probe_identity(key)
+            validity = _capability_validity_tokens.get(logical_key)
+            if validity is None:
+                validity = _capability_validity_tokens[logical_key] = _CapabilityValidity()
+            self._native_schema_evidence = (key, generation, validity, proof)
 
     def native_schema_evidence_is_current(self, capability: ProviderToolCapability) -> bool:
         key = _capability_probe_key(self)
         generation = _probe_revocation_generation(key[-1])
         with _capability_probe_lock:
-            attachment = getattr(self, "_native_schema_evidence", None)
-            if (attachment is None or attachment[:3] != (key, generation, _capability_probe_generation)
-                    or not _probe_generation_current_locked(generation)):
-                return False
-            proof = attachment[3]
-            return (capability.schema_dialect, capability.strict_schema, capability.shallow_schema,
-                    capability.off_list_calls, capability.schema_evidence) == (
-                       proof.schema_dialect, proof.strict_schema, proof.shallow_schema,
-                       proof.off_list_calls, proof.schema_evidence)
+            proof = self._deployment_schema_proof_locked(key, generation)
+            if proof is not None:
+                return (capability.schema_dialect, capability.strict_schema, capability.shallow_schema,
+                        capability.off_list_calls, capability.schema_evidence) == (
+                           proof.schema_dialect, proof.strict_schema, proof.shallow_schema,
+                           proof.off_list_calls, proof.schema_evidence)
+            validity = getattr(self, "_provider_tool_capability_validity", None)
+            return (getattr(self, "_provider_tool_capability_cache", None) is capability
+                    and getattr(self, "_provider_tool_capability_memo_key", None) == key
+                    and getattr(self, "_provider_tool_capability_revocation", None) is generation[1]
+                    and _probe_generation_current_locked(generation)
+                    and validity is not None and not validity.revoked_reason)
 
-    def probe_tool_protocol_snapshot(self, *, run_id: str) -> ToolProtocolSnapshot | ProviderToolCapability:
+    def _deployment_schema_proof_locked(self, key, generation) -> ProviderToolCapability | None:
+        attachment = getattr(self, "_native_schema_evidence", None)
+        if (attachment is not None and attachment[:2] == (key, generation)
+                and not attachment[2].revoked_reason and _probe_generation_current_locked(generation)):
+            return attachment[3]
+        return None
+
+    def probe_tool_protocol_snapshot(
+        self, *, run_id: str, verify_schema: bool = False,
+    ) -> ToolProtocolSnapshot | ProviderToolCapability:
         """以同一端点、传输和代次冻结原生探针及独立部署证明。"""
         key = _capability_probe_key(self)
         generation = _probe_revocation_generation(key[-1])
         capability = self.probe_tool_capability()
         if not isinstance(capability, ProviderToolCapability) or not capability.native_supported:
             return capability
+        with _capability_probe_lock:
+            deployment_proof = self._deployment_schema_proof_locked(key, generation)
+        if (verify_schema and deployment_proof is None and self.native_schema_dialect in {"messages", "chat"}
+                and _schema_probe_due(capability) and key == _capability_probe_key(self)):
+            capability = self._verify_native_schema_memo(key, generation, capability)
         current_key = _capability_probe_key(self)
         with _capability_probe_lock:
             if key != current_key or not _probe_generation_current_locked(generation):
                 return fast_replace(capability, native_supported=False, evidence="probe_revocation_generation_changed",
-                                    shallow_schema="unknown", off_list_calls="unknown", schema_evidence="")
-            attachment = getattr(self, "_native_schema_evidence", None)
-            if attachment is not None and attachment[:3] == (key, generation, _capability_probe_generation):
-                proof = attachment[3]
+                                    shallow_schema="unknown", off_list_calls="unknown", schema_evidence="",
+                                    schema_retry_not_before=0.0)
+            proof = self._deployment_schema_proof_locked(key, generation)
+            if proof is not None:
                 capability = fast_replace(capability, schema_dialect=proof.schema_dialect,
                                           strict_schema=proof.strict_schema, shallow_schema=proof.shallow_schema,
-                                          off_list_calls=proof.off_list_calls, schema_evidence=proof.schema_evidence)
-            else:
+                                          off_list_calls=proof.off_list_calls, schema_evidence=proof.schema_evidence,
+                                          schema_retry_not_before=0.0)
+            elif not capability.schema_evidence:
                 capability = fast_replace(capability, schema_dialect=self.native_schema_dialect,
                                           strict_schema=False, shallow_schema="unknown", off_list_calls="unknown",
                                           schema_evidence="")
             return ToolProtocolSnapshot(run_id, "native", capability)
+
+    def _verify_native_schema_memo(self, key, generation, native: ProviderToolCapability) -> ProviderToolCapability:
+        """在原能力键内补充证据；被撤销的探针不能重装阳性。"""
+        def publish(result, error):
+            if not _probe_generation_current_locked(generation) or _capability_probe_entries.get(key) is not native:
+                return
+            if result is not None and error is None:
+                _capability_probe_entries[key] = result
+                _capability_probe_entries.move_to_end(key)
+            elif isinstance(error, ProviderConfigurationError):
+                _publish_capability_probe_locked(key, None, error, revocation_generation=generation,
+                                                 oauth=is_mapping(getattr(self, "auth_ref", None)))
+
+        # 区分同一身份的两种在途工作，原路由及凭据失效同时撤销两类 flight。
+        result = _single_flight_probe(
+            (*key, (generation, "schema")),
+            lambda: self._probe_native_schema_uncached(native), publish,
+            memo_identity=(key, generation), require_schema_evidence=True,
+        )
+        installed, _ = self._install_memo_capability(key, expected=result, revocation_generation=generation)
+        return installed or native
+
+    def _probe_native_schema_uncached(self, native: ProviderToolCapability) -> ProviderToolCapability:
+        from .request_scope import provider_request_budget
+
+        dialect = self.native_schema_dialect
+        shallow_nonce = secrets.token_hex(8)
+        shallow_args = {"nonce": shallow_nonce, "detail": {"nested_nonce": shallow_nonce}}
+        descriptor = _capability_probe_tool(shallow=True)
+        shallow_prompt = (f"Call {_PROBE_TOOL_NAME} exactly once with nonce {shallow_nonce}. "
+                          f"Pass these exact arguments: {hot_json.dumps(shallow_args)}. Do not answer in prose.")
+        shallow: ToolCapabilityStatus = native.shallow_schema
+        off_list: ToolCapabilityStatus = "unknown"
+        retry_not_before = 0.0
+        with provider_request_budget(_PROBE_SCHEMA_BUDGET_SECONDS):
+            try:
+                if shallow != "supported":
+                    shallow = self._observe_schema_probe(shallow_prompt, descriptor, _PROBE_TOOL_NAME, shallow_args)
+                if shallow == "supported":
+                    nonce = secrets.token_hex(8)
+                    unlisted = f"my_agent_unlisted_probe_{nonce}"
+                    args = {"nonce": nonce}
+                    history_id = "toolu_schema_probe_previous"
+                    prompt = (f"Call {unlisted} exactly once with nonce {nonce}. "
+                              f"Pass these exact arguments: {hot_json.dumps(args)}. Do not answer in prose.")
+                    # 同次验证合成的脱表调用和结果历史；不向工具注册表派发。
+                    messages = [
+                        {"role": "user", "content": "Internal no-op transport check."},
+                        {"role": "assistant", "content": [{"type": "tool_use", "id": history_id,
+                          "name": unlisted, "input": {"nonce": shallow_nonce}}]},
+                        {"role": "user", "content": [
+                            {"type": "tool_result", "tool_use_id": history_id, "content": "Synthetic no-op."},
+                            {"type": "text", "text": prompt},
+                        ]},
+                    ]
+                    off_list = self._observe_schema_probe(prompt, descriptor, unlisted, args, messages=messages)
+            except InterruptedError:
+                raise
+            except (ProviderRecoverableError, RequestBudgetExceeded, TimeoutError):
+                retry_not_before = time.monotonic() + _PROBE_SCHEMA_BUDGET_SECONDS
+        return fast_replace(native, schema_dialect=dialect, shallow_schema=shallow, off_list_calls=off_list,
+                            schema_evidence="live_schema_nonce_probe", schema_retry_not_before=retry_not_before)
+
+    def _observe_schema_probe(self, prompt, descriptor, name, expected, *, messages=None) -> ToolCapabilityStatus:
+        try:
+            response = self._generate_capability_probe(
+                prompt, descriptor, messages=messages, cache_miss_reason="native_schema_verification",
+            )
+        except ProviderRequestShapeInvalidError:
+            return "unsupported"
+        except ProviderRequestRejectedError as exc:
+            if exc.status_code in (400, 422):
+                return "unsupported"
+            raise
+        if not isinstance(response, ModelResponse):
+            return "unknown"
+        blocks = response.tool_use_blocks
+        if (response.runtime_status == "ok" and not response.truncated and not response.tool_protocol_violations
+                and len(blocks) == 1 and isinstance(block := blocks[0], dict)
+                and isinstance(block.get("id"), str) and block["id"].strip()
+                and block.get("name") == name and block.get("input") == expected):
+            return "supported"
+        return "unknown"
+
+    def _generate_capability_probe(
+        self, prompt: str, descriptor: dict[str, Any], *,
+        messages: list[dict[str, Any]] | None = None, cache_miss_reason: str,
+    ) -> ModelResponse:
+        from ..llm_scale.hot_path import global_llm_admission_slot
+        from .request_scope import provider_request_timeout
+
+        # 探针沿原请求额度和记账路径；候选工具从不进入宿主工具执行链。
+        with global_llm_admission_slot(wait_timeout=provider_request_timeout(30)):
+            wait_interruptibly(0)
+            provider_request_timeout(30)
+            scope = current_probe_accounting()
+            call_id = _start_probe_call(scope, self, prompt, cache_miss_reason=cache_miss_reason)
+            if scope is None:
+                _count_unaccounted_probe_attempt()
+            probe_marker = _physical_probe_marker.set(True)
+            try:
+                response = self.generate(
+                    prompt, tools=[descriptor], tool_choice=ToolChoice.auto("native_capability_probe"),
+                    request_options=ProviderRequestOptions(
+                        is_probe=True,
+                        thinking_disabled=getattr(scope, "thinking_disabled", False),
+                        reasoning_effort=getattr(scope, "reasoning_effort", ""),
+                    ),
+                    **({"messages": messages} if messages is not None else {}),
+                )
+            except Exception as exc:
+                _fail_probe_call(scope, call_id, exc)
+                raise
+            finally:
+                _physical_probe_marker.reset(probe_marker)
+            _finish_probe_call(scope, call_id, response)
+            return response
 
     # LLM: Caller holds `_provider_tool_capability_lock`; probe the ordinary auto tool-choice
     # surface, not forced-call or reasoning-disable support. Only a matching nonce proves support.
@@ -1168,73 +1331,24 @@ class HttpBackend(BaseBackend):
         evidence = ""
         for _attempt in range(1, _PROBE_MAX_ATTEMPT_COUNT + 1):
             nonce = secrets.token_hex(8)
-            probe_tool = {
-                "name": "my_agent_capability_probe",
-                "description": "Internal protocol capability probe with no host-side effect.",
-                "input_schema": {
-                    "type": "object",
-                    "properties": {
-                        "nonce": {
-                            "type": "string",
-                            "description": "Copy the nonce from the user request exactly.",
-                        }
-                    },
-                    "required": ["nonce"],
-                    "additionalProperties": False,
-                },
-            }
-            prompt = (
-                "Call my_agent_capability_probe exactly once with nonce "
-                f"{nonce}. Do not answer in prose."
-            )
-            from ..llm_scale.hot_path import global_llm_admission_slot
-            from .request_scope import provider_request_timeout
-
-            # 探针在协议准备阶段调用，不在普通generate的持槽区；仅真实运输领同一进程名额。
-            # 缓存/单飞仍归外层，等待不冒充供应商尝试，拿槽后重核原停止与剩余预算。
-            with global_llm_admission_slot(wait_timeout=provider_request_timeout(30)):
-                wait_interruptibly(0)
-                provider_request_timeout(30)
-                scope = current_probe_accounting()
-                call_id = _start_probe_call(scope, self, prompt, cache_miss_reason=cache_miss_reason)
-                if scope is None:
-                    # 未绑定账本的真实探测仍保留原诊断计数，排队失败不增加它。
-                    _count_unaccounted_probe_attempt()
-                # RC1：传输包装见到本标记即只上抛拒绝，共享结论交当前 flight 收尾在比较保护下提交。
-                probe_marker = _physical_probe_marker.set(True)
-                try:
-                    response = self.generate(
-                        prompt,
-                        tools=[probe_tool],
-                        tool_choice=ToolChoice.auto("native_capability_probe"),
-                        request_options=ProviderRequestOptions(
-                            is_probe=True,
-                            thinking_disabled=getattr(scope, 'thinking_disabled', False),
-                            reasoning_effort=getattr(scope, 'reasoning_effort', ''),
-                        ),
-                    )
-                except InterruptedError as exc:
-                    _fail_probe_call(scope, call_id, exc)
-                    raise
-                except (ProviderRecoverableError, ProviderConfigurationError) as exc:
-                    _fail_probe_call(scope, call_id, exc)
-                    # 保留供应商失败分类，让调用方处理配置、额度和网络，不能改成能力不足。
-                    raise
-                except Exception as exc:
-                    _fail_probe_call(scope, call_id, exc)
-                    # 本地确定性异常(解析/配置错)重试无意义, 立即落 evidence。
-                    code = str(getattr(exc, "error_code", "") or "").strip().upper()
-                    suffix = f":{code}" if code else ""
-                    evidence = f"live_probe_failed:{type(exc).__name__}{suffix}"
-                    break
-                finally:
-                    _physical_probe_marker.reset(probe_marker)
-                _finish_probe_call(scope, call_id, response)
+            prompt = f"Call {_PROBE_TOOL_NAME} exactly once with nonce {nonce}. Do not answer in prose."
+            try:
+                response = self._generate_capability_probe(
+                    prompt, _capability_probe_tool(), cache_miss_reason=cache_miss_reason,
+                )
+            except (InterruptedError, ToolCancelled, ProviderRecoverableError, ProviderConfigurationError):
+                raise
+            except Exception as exc:
+                # 本地确定性异常不重试；记录可安全展示的类型与错误码。
+                code = str(getattr(exc, "error_code", "") or "").strip().upper()
+                suffix = f":{code}" if code else ""
+                evidence = f"live_probe_failed:{type(exc).__name__}{suffix}"
+                break
             blocks = list(getattr(response, "tool_use_blocks", None) or ())
             supported = any(
                 isinstance(block, dict)
                 and str(block.get("id") or "").strip()
-                and str(block.get("name") or "") == "my_agent_capability_probe"
+                and str(block.get("name") or "") == _PROBE_TOOL_NAME
                 and isinstance(block.get("input"), dict)
                 and str(block["input"].get("nonce") or "") == nonce
                 for block in blocks

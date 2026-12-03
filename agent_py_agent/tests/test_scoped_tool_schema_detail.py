@@ -19,8 +19,8 @@ from agent_py_agent.tests._tool_runtime_harness import (
 class UnfamiliarTool(BaseTool):
     runtime_policy = make_test_runtime_policy()
 
-    def __init__(self, schema):
-        self.model_spec = make_test_model_spec("detail_probe_new", input_schema=schema)
+    def __init__(self, schema, *, name="detail_probe_new"):
+        self.model_spec = make_test_model_spec(name, input_schema=schema)
         self.executions = 0
 
     def execute(self, params):
@@ -129,6 +129,37 @@ def test_cursor_revocation_and_order_identity(prepared):
     assert schema_detail.read_schema_detail(changed_snapshot, args, page_bytes=1400).error_code == "CURSOR_SOURCE_CHANGED"
     scope_change = replace(snapshot, run_id="another-run", snapshot_hash="")
     assert schema_detail.read_schema_detail(scope_change, args, page_bytes=1400).error_code == "CURSOR_SOURCE_CHANGED"
+    surface_change = replace(snapshot, surface="other-surface")
+    assert schema_detail.read_schema_detail(surface_change, args, page_bytes=1400).error_code == "CURSOR_SOURCE_CHANGED"
+    other_grants = replace(snapshot, allowed_tools=snapshot.allowed_tools | {"extra_scope_grant"})
+    assert schema_detail.read_schema_detail(other_grants, args, page_bytes=1400).error_code == "CURSOR_SOURCE_CHANGED"
+
+
+@pytest.mark.parametrize("count", [15, 32, 66])
+def test_detail_sources_share_one_authorized_scope_encoding(prepared, monkeypatch, count):
+    agent, _, _ = prepared
+    names = [f"detail_scope_{index}" for index in range(count - 1)]
+    for name in names:
+        agent.tools.register(UnfamiliarTool({
+            "type": "object", "properties": {"data": {"type": "string", "description": "要求" * 1024}},
+        }, name=name))
+    scope_encodings = []
+    encode = schema_detail.hot_json.dumps
+
+    def count_scope(value, **kwargs):
+        if (isinstance(value, tuple) and len(value) == 3 and isinstance(value[0], str)
+                and value[0].startswith("sha256:") and isinstance(value[2], list)):
+            scope_encodings.append(value)
+        return encode(value, **kwargs)
+
+    monkeypatch.setattr(schema_detail.hot_json, "dumps", count_scope)
+    grants = ["tool_search", *names]
+    snapshot = agent.tools.runtime_snapshot(allowed_tools=grants, run_id=f"detail-scope-{count}")
+    clone = snapshot.with_presentation(loaded_tool_names=tuple(names))
+    for target in (snapshot, clone, snapshot):
+        for name in names:
+            assert schema_detail.schema_detail_source_available(target, name, page_bytes=1400)
+    assert scope_encodings == [(snapshot.snapshot_hash, snapshot.surface, sorted(grants))]
 
 
 def test_catalog_and_mixed_argument_restrictions(prepared):

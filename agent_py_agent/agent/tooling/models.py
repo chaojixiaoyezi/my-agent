@@ -1345,6 +1345,7 @@ class ToolRuntimeSnapshot:
     surface_eager_names: frozenset[str] = frozenset()
     _runtime_by_name: Mapping[str, ToolRuntime] = field(init=False, repr=False, compare=False)
     _unavailable_tool_names: frozenset[str] = field(init=False, repr=False, compare=False)
+    schema_detail_scope_id: str = field(init=False, repr=False, compare=False)
 
     # LLM: 仅校验名称子集、不可变类型与原发现入口；有序加载/预载只是展示事实，不扩权或产生新注册代次。
     # 函数用途: 在创建快照或宿主替换展示投影时拒绝越界名称和无法找回的额外折叠。
@@ -1395,6 +1396,10 @@ class ToolRuntimeSnapshot:
         _set_snapshot_snapshot_hash(self, digest)
         _set_snapshot__runtime_by_name(self, MappingProxyType(index))
         _set_snapshot__unavailable_tool_names(self, frozenset(unavailable_names))
+        # 每个详情源复用本授权范围；保留原游标的范围材料和编码。
+        grants = None if self.allowed_tools is None else sorted(self.allowed_tools)
+        detail_scope = hot_json.dumps((digest, self.surface, grants), ensure_ascii=False, compact=True)
+        _set_snapshot_schema_detail_scope_id(self, hashlib.sha256(detail_scope.encode("utf-8")).hexdigest())
 
     def with_presentation(
         self,
@@ -1458,6 +1463,7 @@ class ToolRuntimeSnapshot:
         _set_snapshot_surface_eager_names(cloned, self.surface_eager_names)
         _set_snapshot__runtime_by_name(cloned, self._runtime_by_name)
         _set_snapshot__unavailable_tool_names(cloned, self._unavailable_tool_names)
+        _set_snapshot_schema_detail_scope_id(cloned, self.schema_detail_scope_id)
         return cloned
 
     @property
@@ -1483,6 +1489,7 @@ class ToolRuntimeSnapshot:
 
 _set_snapshot__unavailable_tool_names = slot_setter(ToolRuntimeSnapshot, "_unavailable_tool_names")
 _set_snapshot_snapshot_hash = slot_setter(ToolRuntimeSnapshot, "snapshot_hash")
+_set_snapshot_schema_detail_scope_id = slot_setter(ToolRuntimeSnapshot, "schema_detail_scope_id")
 _set_snapshot__runtime_by_name = slot_setter(ToolRuntimeSnapshot, "_runtime_by_name")
 _set_snapshot_run_id = slot_setter(ToolRuntimeSnapshot, "run_id")
 _set_snapshot_owner_network_ceiling = slot_setter(ToolRuntimeSnapshot, "owner_network_ceiling")
