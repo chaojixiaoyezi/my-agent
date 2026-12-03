@@ -7,7 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.local_storage import records
+from agent_py_agent.agent.memory_store import retention_scan
 from agent_py_agent.agent.user_space import owner_maintenance as om
 
 
@@ -68,7 +68,7 @@ def test_stateless_canonical_task_root_contributes_no_ids(tmp_path):
     owner = tmp_path.resolve()
     root = owner / "tasks" / "2026-11-07" / "red-alert-web"
     (root / "src").mkdir(parents=True)
-    assert records._derived_owner_pin_ids(SimpleNamespace(owner_home_dir=owner), _pins(root)) == set()
+    assert retention_scan._derived_owner_pin_ids(SimpleNamespace(owner_home_dir=owner), _pins(root)) == set()
 
 
 def test_task_root_with_work_but_missing_state_still_refuses(tmp_path):
@@ -76,4 +76,4 @@ def test_task_root_with_work_but_missing_state_still_refuses(tmp_path):
     root = owner / "tasks" / "2026-11-07" / "half-written"
     (root / "work").mkdir(parents=True)
     with pytest.raises(FileNotFoundError):
-        records._derived_owner_pin_ids(SimpleNamespace(owner_home_dir=owner), _pins(root))
+        retention_scan._derived_owner_pin_ids(SimpleNamespace(owner_home_dir=owner), _pins(root))

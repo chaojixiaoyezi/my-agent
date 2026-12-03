@@ -201,11 +201,12 @@ def _curator_due_state(tmp_path, instant):
     ('Asia/Shanghai','2026-10-19T15:00:00+00:00'),
 ])
 def test_curator_due_time_discovery_matches_consumer_server_local_day(tmp_path,monkeypatch,zone,instant_text):
-    from agent_py_agent.agent.memory_store.curator import _daily_finalize_due, _localized_now
+    from agent_py_agent.agent.memory_store.curator_due import daily_finalize_due, localized_now
+
     instant = datetime.fromisoformat(instant_text)
     state = _curator_due_state(tmp_path,instant)
     with _curator_clock(monkeypatch,instant,zone) as explicit_zone:
-        expected = _daily_finalize_due(state,_localized_now(instant,explicit_zone),23)
+        expected = daily_finalize_due(state, localized_now(instant, explicit_zone), 23)
         assert _has_pending_memory_curator_work(tmp_path) is expected
 
 

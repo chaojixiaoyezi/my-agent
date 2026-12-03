@@ -137,9 +137,7 @@ def test_create_subagents_scoped_handler_binds_and_resets_parent_authority(monke
 
 def test_unrelated_open_runs_do_not_consume_current_root_session_slots():
     """其它 TUI 的可恢复旧任务不能永久堵住当前根任务的 会话运行时 式会话槽。"""
-    from agent_py_agent.agent.agent_core.orchestration_tools import (
-        _available_creation_slots,
-    )
+    from agent_py_agent.agent.agent_core.orchestration.capacity import available_creation_slots
 
     unrelated = [
         SimpleNamespace(id=f"old-{index}", status="PENDING")
@@ -159,7 +157,7 @@ def test_unrelated_open_runs_do_not_consume_current_root_session_slots():
         subagent_run_ids_for_request=lambda _task_id: [],
     )
 
-    slots, details = _available_creation_slots(agent)
+    slots, details = available_creation_slots(agent)
 
     assert slots == 4
     assert details["session_active"] == 0
@@ -168,9 +166,7 @@ def test_unrelated_open_runs_do_not_consume_current_root_session_slots():
 
 def test_default_root_session_exposes_eight_slots_without_second_batch_cap():
     """默认只由八个会话槽位收口，不再先用隐藏的四个单次槽位拒绝整批。"""
-    from agent_py_agent.agent.agent_core.orchestration_tools import (
-        _available_creation_slots,
-    )
+    from agent_py_agent.agent.agent_core.orchestration.capacity import available_creation_slots
     from agent_py_agent.agent.settings import AgentConfig
 
     agent = SimpleNamespace(
@@ -183,7 +179,7 @@ def test_default_root_session_exposes_eight_slots_without_second_batch_cap():
         subagent_run_ids_for_request=lambda _task_id: [],
     )
 
-    slots, details = _available_creation_slots(agent)
+    slots, details = available_creation_slots(agent)
 
     assert slots == 8
     assert details["session_cap"] == 8

@@ -22,6 +22,7 @@ import pytest
 
 from agent_py_agent.agent.gateway_parts import supervisor as sv
 from agent_py_agent.agent.gateway_parts.daemon_control import RunningPidReport
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 
 
 # LLM: 监护状态入口复用正式CLI配置解析；真实YAML固定UTF-8，不给生产增加dummy路径兼容。
@@ -222,7 +223,7 @@ def test_read_gateway_heartbeat_report_invalid_json(supervisor_instance, tmp_pat
 
 # ── 健康检测测试 ──────────────────────────────────────────────────────────
 
-@patch.object(sv, "get_running_pid", return_value=None)
+@patch.object(sv, "get_running_pid_report", return_value=RunningPidReport(None))
 def test_is_gateway_healthy_no_pid(mock_get_pid, supervisor_instance):
     """测试无 PID 文件时网关不健康。"""
     mock_paths = MagicMock()
@@ -232,22 +233,27 @@ def test_is_gateway_healthy_no_pid(mock_get_pid, supervisor_instance):
 
     result = supervisor_instance._is_gateway_healthy()
     assert result is False
+    mock_get_pid.assert_called_once_with(mock_paths.pid, cleanup_stale=False)
+
+
+def _write_gateway_health_records(paths, *, started_at, updated_at):
+    """写入匹配同一 Gateway 角色、进程和启动时间的健康检查记录。"""
+    identity = {"host_id": "test-host", "pid": 12345, "start_time": "12345"}
+    record = {**identity, "kind": "my-agent-gateway"}
+    state = {"pid": 12345, "process_identity": identity, "started_at": started_at, "status": "running"}
+    heartbeat = {"pid": 12345, "started_at": started_at, "updated_at": updated_at, "status": "running",
+                 "dispatcher_alive": True, "dispatcher_state": "running"}
+    for path, payload in ((paths.pid, record), (paths.state, state), (paths.heartbeat, heartbeat)):
+        path.write_text(json.dumps(payload), encoding="utf-8")
 
 
 # LLM: 使用UTF-8真实状态文件与替身身份检查，不能把有心跳本身当作就绪。
 # 函数用途: 验证同代状态与新鲜dispatcher心跳同时成立时健康。
 def test_is_gateway_healthy_with_heartbeat(supervisor_instance, tmp_path):
     """测试有心跳且未过期时网关健康。"""
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     paths = gateway_paths_from_root(tmp_path)
     now = time.time()
-    identity = {"host_id": "test-host", "pid": 12345, "start_time": "12345"}
-    paths.pid.write_text(json.dumps({**identity, "kind": "my-agent-gateway"}), encoding="utf-8")
-    paths.state.write_text(json.dumps({"pid": 12345, "process_identity": identity,
-                                      "started_at": now - 20, "status": "running"}), encoding="utf-8")
-    paths.heartbeat.write_text(json.dumps({"pid": 12345, "started_at": now - 20,
-        "updated_at": now - 10, "status": "running", "dispatcher_alive": True, "dispatcher_state": "running"}), encoding="utf-8")
-    from types import SimpleNamespace
+    _write_gateway_health_records(paths, started_at=now - 20, updated_at=now - 10)
 
     supervisor_instance._paths = paths
     supervisor_instance._agent = SimpleNamespace(config=SimpleNamespace())
@@ -258,37 +264,36 @@ def test_is_gateway_healthy_with_heartbeat(supervisor_instance, tmp_path):
     assert result is True
 
 
-@patch.object(sv, "get_running_pid", return_value=12345)
-@patch.object(sv, "is_pid_alive", return_value=False)
-def test_is_gateway_healthy_pid_dead(mock_alive, mock_get_pid, supervisor_instance):
-    """测试 PID 存在但进程已死时网关不健康。"""
-    mock_paths = MagicMock()
-    mock_paths.pid = Path("/pid")
-    mock_paths.heartbeat = Path("/nonexistent")
-    supervisor_instance._paths = mock_paths
+@patch.object(sv, "get_running_pid_report", return_value=RunningPidReport(None))
+def test_is_gateway_healthy_pid_dead(mock_get_pid, supervisor_instance, tmp_path):
+    """测试 PID 记录存在但进程已死时网关不健康。"""
+    paths = gateway_paths_from_root(tmp_path)
+    now = time.time()
+    _write_gateway_health_records(paths, started_at=now - 20, updated_at=now - 10)
+    supervisor_instance._paths = paths
 
     result = supervisor_instance._is_gateway_healthy()
     assert result is False
+    mock_get_pid.assert_called_once_with(paths.pid, cleanup_stale=False)
+    assert paths.pid.is_file()
+    assert supervisor_instance._last_health_load_errors[0]["reason"] == "gateway_role_or_pid_unconfirmed"
 
 
 def test_is_gateway_healthy_stale_heartbeat(supervisor_instance, tmp_path):
-    """测试心跳过期时网关不健康。"""
-    heartbeat_file = tmp_path / "stale_heartbeat.json"
-    heartbeat_data = {"updated_at": time.time() - 100}  # 100秒前，超过30秒超时
-    heartbeat_file.write_text(json.dumps(heartbeat_data), encoding="utf-8")
+    """测试同一代网关的心跳过期时网关不健康。"""
+    paths = gateway_paths_from_root(tmp_path)
+    now = time.time()
+    age = supervisor_instance.heartbeat_timeout + 1
+    _write_gateway_health_records(paths, started_at=now - age - 1, updated_at=now - age)
+    supervisor_instance._paths = paths
 
-    # 直接设置 _paths 和 _agent，避免调用 _resolve_agent_and_paths
-    mock_paths = MagicMock()
-    mock_paths.pid = Path("/pid")
-    mock_paths.heartbeat = heartbeat_file
-    supervisor_instance._paths = mock_paths
-    supervisor_instance._agent = MagicMock()  # 设置 agent 避免重新解析
-
-    with patch.object(sv, "get_running_pid", return_value=12345), \
-         patch.object(sv, "is_pid_alive", return_value=True), \
-         patch("agent_py_agent.agent.gateway_parts.supervisor.time.time", return_value=time.time()):
+    with patch.object(sv, "get_running_pid_report", return_value=RunningPidReport(12345)), \
+         patch.object(sv, "process_identity_is_live", return_value=True), \
+         patch.object(sv.time, "time", return_value=now):
         result = supervisor_instance._is_gateway_healthy()
+
     assert result is False
+    assert supervisor_instance._last_health_load_errors[0]["reason"] == "gateway_heartbeat_not_running"
 
 
 def test_is_gateway_healthy_bad_heartbeat_is_not_startup_phase(supervisor_instance, tmp_path):
@@ -313,7 +318,7 @@ def test_is_gateway_healthy_bad_heartbeat_is_not_startup_phase(supervisor_instan
 
 # ── 适配器健康检测测试 ─────────────────────────────────────────────────────
 
-@patch.object(sv, "get_running_pid", return_value=None)
+@patch.object(sv, "get_running_pid_report", return_value=RunningPidReport(None))
 def test_check_adapter_health_no_pid(mock_get_pid, supervisor_instance):
     """测试无适配器 PID 时返回不健康。"""
     mock_paths = MagicMock()
@@ -322,6 +327,7 @@ def test_check_adapter_health_no_pid(mock_get_pid, supervisor_instance):
 
     result = supervisor_instance._check_adapter_health()
     assert result is False
+    mock_get_pid.assert_called_once_with(mock_paths.adapter_pid)
 
 
 @patch.object(sv, "get_running_pid_report", return_value=RunningPidReport(12345))

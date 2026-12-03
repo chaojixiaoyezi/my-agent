@@ -278,7 +278,7 @@ def test_workspace_write_cannot_escape_owner_root_before_quota_check(tmp_path: P
 
 
 def test_max_active_agents_caps_main_plus_live_subagents() -> None:
-    from agent_py_agent.agent.agent_core.orchestration_tools import _available_creation_slots
+    from agent_py_agent.agent.agent_core.orchestration.capacity import available_creation_slots
 
     agent = SimpleNamespace(
         config=SimpleNamespace(
@@ -292,7 +292,7 @@ def test_max_active_agents_caps_main_plus_live_subagents() -> None:
         ),
     )
 
-    slots, details = _available_creation_slots(agent)
+    slots, details = available_creation_slots(agent)
 
     assert slots == 0
     assert details["active_agent_cap"] == 2

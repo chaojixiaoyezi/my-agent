@@ -8,9 +8,9 @@ from __future__ import annotations
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
-from agent_py_agent.agent.agent_core.runner.dispatch import (
+from agent_py_agent.agent.agent_core.runner.dispatch_record import (
     RunnerDispatchRecordParams,
-    _runner_dispatch_record,
+    runner_dispatch_record,
 )
 from agent_py_agent.agent.subagents.models import SubAgentRunnerResult
 
@@ -44,7 +44,7 @@ def test_runner_dispatch_record_carries_created_child_summary():
     ]
     agent.subagents.dispatch.make_dispatch_record.side_effect = lambda *, params: params
 
-    record = _runner_dispatch_record(
+    record = runner_dispatch_record(
         RunnerDispatchRecordParams(
             agent=agent,
             run_id="root",
@@ -75,7 +75,7 @@ def test_runner_dispatch_record_marks_partial_success_children():
     ]
     agent.subagents.dispatch.make_dispatch_record.side_effect = lambda *, params: params
 
-    record = _runner_dispatch_record(
+    record = runner_dispatch_record(
         RunnerDispatchRecordParams(
             agent=agent,
             run_id="root",
@@ -108,7 +108,7 @@ def test_runner_dispatch_record_does_not_mark_handled_terminal_children_unfinish
     ]
     agent.subagents.dispatch.make_dispatch_record.side_effect = lambda *, params: params
 
-    record = _runner_dispatch_record(
+    record = runner_dispatch_record(
         RunnerDispatchRecordParams(
             agent=agent,
             run_id="root",
@@ -131,7 +131,7 @@ def test_runner_dispatch_record_surfaces_child_load_error():
     agent.subagents.load.side_effect = ValueError("child ledger broken")
     agent.subagents.dispatch.make_dispatch_record.side_effect = lambda *, params: params
 
-    record = _runner_dispatch_record(
+    record = runner_dispatch_record(
         RunnerDispatchRecordParams(
             agent=agent,
             run_id="root",
