@@ -9,7 +9,7 @@ from .models import (
     SubAgentExecutionContext,
 )
 from .runner_rendering_context_packs import render_context_packs_section
-from .runner_result_rendering import render_runner_result_markdown
+from .runner_result_rendering import render_runner_result_markdown as render_runner_result_markdown
 
 
 def _render_execution_context_header(context):

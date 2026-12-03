@@ -822,7 +822,6 @@ _ASSET_RECORDS_LOCK_WAIT_SECONDS = 0.02
 # LLM: 仅退休已过期的自动演进DRAFT；集合锁有界等待，重读核对状态/版本/族指纹，COMMITTED与用户草稿永不触碰。
 # 函数用途: 删除一个到期自动提炼草稿并返回释放的JSON字节数；锁忙抛BlockingIOError，不满足条件返回0。
 def retire_expired_extraction_draft(owner_home: Path, proposal_id: str, *, now: datetime, expected_revision: int) -> int:
-    import stat
     import time
 
     safe_asset_id(proposal_id)

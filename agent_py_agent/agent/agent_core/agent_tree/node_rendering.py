@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import asdict
-from typing import Any
 
 from ...model_visible_refs import current_model_ref, current_model_ref_list, current_model_text
 from ...runtime_errors import runtime_error_report

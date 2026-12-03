@@ -8,7 +8,7 @@ import os
 import sqlite3
 import stat
 from collections.abc import Mapping
-from contextlib import closing, contextmanager, nullcontext
+from contextlib import closing, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import replace

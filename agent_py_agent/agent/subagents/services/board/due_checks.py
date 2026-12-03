@@ -24,7 +24,6 @@ from ...models import (
     task_status_reason_code,
 )
 from ...policies import (
-    ACTION_CLASSIFY_BLOCKER,
     ACTION_INSPECT_CHANNEL_PROBE,
     ACTION_RECOVER_CHILD_AFTER_PARENT_TIMEOUT,
     ACTION_RECOVER_COORDINATOR_LEADERSHIP,

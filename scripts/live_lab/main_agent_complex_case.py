@@ -3,7 +3,6 @@ from __future__ import annotations
 
 """main-agent complex E2E cases."""
 
-import json
 import textwrap
 from pathlib import Path
 

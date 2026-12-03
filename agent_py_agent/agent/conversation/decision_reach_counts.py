@@ -24,7 +24,7 @@ from ..common.json_io import (
     write_json_file_atomic_unlocked,
 )
 from . import decision_point_limits as limits
-from .decision_outcome_log import RESULT_UNRECORDED, result_category_label
+from .decision_outcome_log import result_category_label
 
 SCHEMA = "decision_reach.v1"
 CALLED = "called"

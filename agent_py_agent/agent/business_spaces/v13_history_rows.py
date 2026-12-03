@@ -10,7 +10,7 @@ import json
 import re
 from collections.abc import MutableMapping
 
-from ..common.nofollow_fs import list_names_beneath, read_bytes_beneath, write_bytes_atomic_beneath
+from ..common.nofollow_fs import list_names_beneath, read_bytes_beneath
 from ..conversation.business_access import BusinessError
 
 

@@ -28,7 +28,6 @@ from ..common.nofollow_fs import (
 from ..conversation.channels import (
     project_host_paths_for_channel,
     redact_structured_identifiers,
-    supports_transcript_delivery,
 )
 from ..conversation.compact_progress import normalize_conversation_compact_progress
 from ..conversation.context_usage import public_context_usage_identity
@@ -40,7 +39,6 @@ from .stream_approval import StreamApproval, StreamApprovalRequestOptions
 from .stream_events import (
     active_turn_input_event,
     begin_thinking_flush,
-    cancel_thinking_flush_timer,
     claim_deferred_closeout,
     close_writer_sinks_now,
     complete_thinking_flush,

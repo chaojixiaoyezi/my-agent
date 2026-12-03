@@ -17,7 +17,7 @@ from ...agent.memory_routing import (
     resolve_required_paths,
     validate_routes,
 )
-from ...agent.user_space.home_layout import DEFAULT_ROUTE_INDEX, resolve_route_index_target
+from ...agent.user_space.home_layout import resolve_route_index_target
 
 # 参数减量第 3 批：memory-route 默认条数不再是配置项，--limit 仍优先。
 # memory-route 默认最多返回 5 条，--limit 优先

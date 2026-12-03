@@ -2,8 +2,6 @@
 # 模块用途: 组织派工与观察周期，连接原候选、执行及收尾服务。
 from __future__ import annotations
 
-import json
-
 """SimpleAgent parent-dispatch and watch-loop orchestration."""
 
 from collections.abc import Mapping

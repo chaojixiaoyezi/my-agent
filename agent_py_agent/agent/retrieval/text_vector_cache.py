@@ -35,7 +35,6 @@ from __future__ import annotations
 import hashlib
 import json
 import math
-import os
 import threading
 from array import array
 from collections.abc import Callable, Iterable, Mapping

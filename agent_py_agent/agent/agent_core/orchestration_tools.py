@@ -44,9 +44,6 @@ from ..tooling.models import (
 )
 from .hierarchy_tools import execute_child_creation
 from .orchestration.capacity import (
-    available_creation_slots as _available_creation_slots,
-)
-from .orchestration.capacity import (
     checked_creation_capacity as _checked_creation_capacity,
 )
 from .orchestration.capacity import (
@@ -86,7 +83,6 @@ from .orchestration.decision_subagent import (
 )
 from .orchestration.delegation_constraints import (
     DelegationConstraintError,
-    extract_delegation_constraints,
 )
 from .orchestration.dispatch_progress_seed import (
     DISPATCH_SEED_NOTE,
@@ -111,8 +107,10 @@ from .orchestration.replacements import (
 from .orchestration.shared_context import append_parent_shared_context
 from .orchestration.tool_grants import (
     CODING_SUBAGENT_TOOLS,
-    READ_ONLY_SUBAGENT_TOOLS,
     subagent_allowed_tools,
+)
+from .orchestration.tool_grants import (
+    READ_ONLY_SUBAGENT_TOOLS as READ_ONLY_SUBAGENT_TOOLS,
 )
 from .orchestration.tool_specs import build_create_subagents_model_spec
 from .orchestration.tools.cancel import (

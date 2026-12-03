@@ -26,7 +26,6 @@ from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .io import (
     GatewayJsonReadReport,
     gateway_response_path,
-    read_json_file_report,
     read_json_snapshot,
     validated_gateway_request_fingerprint,
 )

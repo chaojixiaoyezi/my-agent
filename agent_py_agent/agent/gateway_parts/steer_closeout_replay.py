@@ -14,10 +14,6 @@ from dataclasses import dataclass
 from typing import Literal
 
 from ..conversation.host_notices import host_notice, queue_host_notice
-from ..conversation.store_guidance_recovery import (
-    CLOSEOUT_REPLAY_QUEUED,
-    CLOSEOUT_REPLAY_UNAVAILABLE,
-)
 from ..conversation.turn_resume_notice import STEER_CLOSEOUT_UNAVAILABLE_NOTICE
 
 # 宿主提示来源与原因码：同一条插话的“没被处理”提示在同一会话只保留最新一条。

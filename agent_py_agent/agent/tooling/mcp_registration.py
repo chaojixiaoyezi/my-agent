@@ -571,7 +571,7 @@ def register_mcp_servers(
             if transport is not None:
                 disconnect_failed_mcp_transport(client, transport)
             continue
-        except Exception as exc:  # 兜底：连接路径任何意外异常都不许崩主流程。
+        except Exception:  # 兜底：连接路径任何意外异常都不许崩主流程。
             logger.exception("MCP server '%s' 连接出现未预期异常，跳过", config.name)
             if transport is not None:
                 disconnect_failed_mcp_transport(client, transport)

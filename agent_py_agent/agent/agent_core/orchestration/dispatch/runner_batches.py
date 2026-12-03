@@ -26,7 +26,6 @@ from ...runner.gate import (
 from ..run_scope import remembered_orchestration_run_ids
 from .collaboration_candidates import (
     collaboration_candidate_limit,
-    collaboration_request_runner_candidates,
     collaboration_request_runner_candidates_report,
 )
 from .conversation_lifecycle_gate import conversation_lifecycle_decisions

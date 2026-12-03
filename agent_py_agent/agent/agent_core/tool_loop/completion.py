@@ -301,7 +301,6 @@ def _delegated_work_facts(agent: object, params: ToolLoopExecuteParams) -> dict[
     if not task_id:
         return {}
     try:
-        from ...subagents.manager import SubAgentManager
         from ...subagents.models import normalize_task_status
 
         run_ids = {

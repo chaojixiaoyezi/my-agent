@@ -2,7 +2,6 @@
 # 模块用途: 将任务/Goal/交互与正式记忆/注册制品组装为生产观察端口。
 from __future__ import annotations
 
-import hashlib
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -18,8 +17,8 @@ from .conversations import BoundCursor, digest
 from .errors import HostAPIError
 from .goals import GoalAdapter
 from .interactions import InteractionAdapter, ResponseTickets
-from .memory import MemoryReadService, _owner_bytes
-from .schemas import canonical_json, strict_json, thaw
+from .memory import MemoryReadService
+from .schemas import canonical_json, thaw
 from .tasks import TaskAdapter
 
 

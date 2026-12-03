@@ -24,7 +24,7 @@ from ..tooling.models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
-from .goal_binding import goal_binding, goal_tool_target
+from .goal_binding import goal_tool_target
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent

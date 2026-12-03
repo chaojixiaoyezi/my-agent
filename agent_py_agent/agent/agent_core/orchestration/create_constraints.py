@@ -30,7 +30,6 @@ from ...subagents.services.contract_identity import (
     idempotency_contract_identity_from_context_packs,
     repair_contract_identity_from_context_packs,
 )
-from ..runner.ref_fields import params_output_refs
 from .create_context import (
     is_relative_to,
     normalized_write_root,

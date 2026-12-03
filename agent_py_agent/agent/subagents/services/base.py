@@ -52,7 +52,7 @@ from .persistence.model_normalizers import (
 from .run_authority import write_create_run_authority
 
 if TYPE_CHECKING:
-    from ..models import ContextManifest, QualityContract, SubAgentCard
+    from ..models import SubAgentCard
 
 
 # LLM: CreateRunParams is the sole normalized creation contract shared by root
@@ -659,7 +659,7 @@ class SubAgentBaseService:
                 exc._run_authority_not_committed = False
                 exc._thread_rollback_failed = True
                 exc._thread_rollback_error = rollback_exc
-            except Exception as attr_exc:
+            except Exception:
                 raise RuntimeError("subagent thread rollback failed") from rollback_exc
 
     def _delete_new_agent_thread_and_goal(

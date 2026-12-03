@@ -21,7 +21,6 @@ from .skill_learning_publish import (
     CODE_EVIDENCE_INCOMPLETE,
     CODE_LIMIT_REACHED,
     CODE_NOT_LEARNED,
-    CODE_USER_MODIFIED,
     SkillLearningGateError,
     _cfg_lookup,
     _historical_adoptions,

@@ -16,7 +16,7 @@ from .artifact_acceptance_models import (
 )
 from .artifact_capabilities import artifact_capability
 from .artifact_collection_contract import collection_contract_findings
-from .artifact_html_contract import html_contract_findings, record_resource_ref
+from .artifact_html_contract import html_contract_findings
 from .artifact_html_refs import image_ref_findings, scan_html_refs
 from .artifact_openers import (
     JsonView,

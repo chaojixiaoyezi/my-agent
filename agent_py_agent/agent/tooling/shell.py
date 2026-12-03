@@ -7,12 +7,10 @@
 from __future__ import annotations
 
 import contextlib
-import hashlib
 import json
 import logging
 import os
 import re
-import shlex
 import subprocess
 import sys
 import threading
@@ -49,7 +47,6 @@ from ..attempt.sandbox import SandboxFactory, SandboxHostPolicy, sandbox_hides_h
 from ..common.cancellation import (
     ToolCancelled,
     cancellation_requested,
-    current_cancellation_token,
     register_cancellation_callback,
 )
 from ..common.nofollow_fs import ensure_private_dir

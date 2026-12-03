@@ -26,7 +26,6 @@ from .requirement_provenance import (
     IndependentReviewRecord,
     ObservationScopeHonestyError,
     RequirementProvenanceRecord,
-    SelfReviewForbiddenError,
     StaleInputVersionError,
     normalize_path,
     path_intersects,

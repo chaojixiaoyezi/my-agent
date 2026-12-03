@@ -12,11 +12,9 @@ import time
 from copy import deepcopy
 from dataclasses import replace
 from hashlib import sha256
-from pathlib import Path
 from urllib.parse import urlsplit
 
 from ..capability.skills import split_skill_frontmatter
-from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import list_names_beneath, open_directory_beneath, read_bytes_beneath
 from . import canonical_skill_name, safe_asset_id, skill_asset_id
 from .delivery_contracts import MAX_BUNDLE_BYTES, AssetDeliveryError

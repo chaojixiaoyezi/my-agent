@@ -16,7 +16,6 @@ import sqlite3
 import stat
 import threading
 from collections import OrderedDict
-from contextlib import closing
 from datetime import datetime, timezone
 from pathlib import Path
 

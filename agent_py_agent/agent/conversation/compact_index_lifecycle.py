@@ -111,10 +111,8 @@ def _recover_chain(work, root, thread, stores):
 
 def _migrate_files(work, root, tid, stores):
     from .hamt_reachability import (
-        HAMT_SWEEP_GRACE_SECONDS,
         _bounded_read,
         _Directory,
-        _quarantine_one,
         _regular,
     )
 

@@ -329,9 +329,10 @@ def _jwt_segment(value: object) -> bytes:
 # 函数用途: 确认SIWC验签原语可用，不读取凭据或联网。
 def require_siwc_verifier() -> None:
     try:
-        from cryptography.exceptions import InvalidSignature
-        from cryptography.hazmat.primitives import hashes
-        from cryptography.hazmat.primitives.asymmetric import padding, rsa
+        from cryptography.exceptions import InvalidSignature as InvalidSignature
+        from cryptography.hazmat.primitives import hashes as hashes
+        from cryptography.hazmat.primitives.asymmetric import padding as padding
+        from cryptography.hazmat.primitives.asymmetric import rsa as rsa
     except ImportError:
         raise ModelProfileError("Continue with ChatGPT 需要已有的 secrets 验签组件；请安装 my-agent[secrets] 后重试，未采用本次登录凭据。") from None
 

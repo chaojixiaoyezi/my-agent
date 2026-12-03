@@ -41,7 +41,6 @@ from ..agent.auth.configuration import (
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
 )
-from ..agent.auth.middleware import AuthMiddleware
 from ..agent.gateway_parts import (
     GatewayPaths,
     gateway_paths,
@@ -53,7 +52,9 @@ from ..agent.gateway_parts import (
     terminate_pid,
     wait_for_gateway_running,
     wait_for_pid_exit,
-    write_json_file,
+)
+from ..agent.gateway_parts import (
+    write_json_file as write_json_file,
 )
 from ..agent.gateway_parts.background_resource_report import (
     DEFAULT_BACKGROUND_STOP_TIMEOUT_SECONDS,
@@ -63,7 +64,6 @@ from ..agent.gateway_parts.background_resource_report import (
     list_running_background_processes,
     stop_background_processes,
 )
-from ..agent.gateway_parts.client_credentials import gateway_client_credentials
 from ..agent.gateway_parts.daemon_control import (
     build_process_identity,
     get_running_pid,

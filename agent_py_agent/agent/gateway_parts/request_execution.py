@@ -34,7 +34,6 @@ from ..backends.provider_backoff import check_provider_retry_start, provider_ret
 from ..command_catalog import system_slash_command_name, unavailable_command_message
 from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_replace
-from ..concurrency.interrupt import is_interrupted
 from ..contracts import model_call_ledger
 from ..conversation import (
     agent_tool_approval,

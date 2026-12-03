@@ -28,7 +28,7 @@ from ..backends.errors import (
     is_provider_usage_limit_error,
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
-from ..concurrency.interrupt import is_interrupted
+from ..concurrency.interrupt import is_interrupted as is_interrupted
 from ..runtime_errors import compact_error_message, fallback_error_code
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
 from ..settings.runtime_guard_config import runtime_guard_int
@@ -370,14 +370,13 @@ from ..agent_core.runtime.loop_models import RunParams
 from ..runtime_errors import DataCorruptionError
 from .channels import (
     PROACTIVE_PUSH_CHANNELS,
-    ChannelAttachment,
     DeliveryContext,
     DeliveryServiceProtocol,
     FakeDeliveryService,
     ReplyEnvelope,
-    project_user_reply,
 )
-from .models import BackgroundDeliveryCommit, BackgroundMainAgentReport
+from .models import BackgroundDeliveryCommit as BackgroundDeliveryCommit
+from .models import BackgroundMainAgentReport
 
 
 # LLM: 执行片的会话编号由宿主分配，不能复用稳定 task/wake ID；同片 Compact 仍沿原编号，外发重投保留冻结 metadata。

@@ -20,13 +20,15 @@ from ..common import cache_capacity
 from ..conversation.agent_activity import _MAIN_ACTIVITY_LIVE_PHASES
 from ..plugin_channel import (
     ERROR_BACKOFF_SECONDS,
-    IDLE_CLOSE_SECONDS,
     REQUEST_TIMEOUT_SECONDS,
     ChannelCall,
     ChannelConnection,
     PluginChannelPool,
     PluginChannelRevoked,
     RetireScope,
+)
+from ..plugin_channel import (
+    IDLE_CLOSE_SECONDS as IDLE_CLOSE_SECONDS,
 )
 from .protocol import (
     DISPLAY_EXTENSION,
@@ -179,7 +181,7 @@ class PluginDisplayService:
                     "error": "插件未启用或没有这个面板"}
         activation_id = row.activation.activation_id
         conn_key = (context.owner_key, activation_id)
-        connection = self._pool.acquire(context.owner_key, row, context.now)
+        self._pool.acquire(context.owner_key, row, context.now)
         slot = self._slot(conn_key)
         topics = project_topics(context.activity, panel.topics, context.sessions)
         digest = _digest(topics)

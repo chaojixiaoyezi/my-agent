@@ -120,7 +120,6 @@ def _owner_memory_and_session_paths(inputs: _OwnerRuntimePathInputs) -> dict[str
 
 def _owner_workspace_runtime_paths(inputs: _OwnerRuntimePathInputs) -> dict[str, Path]:
     config = inputs.config
-    owner_home = inputs.owner_home
     root = inputs.root
     runtime_root = inputs.runtime_root
     local_store_dir = runtime_root / "local_store"

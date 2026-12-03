@@ -54,7 +54,6 @@ from .plugin_runtime_facts import (
 from .plugin_sandbox import (
     PLUGIN_GATEWAY_PORT_ISOLATION_ERROR_CODE,
     PluginInterpreterPaths,
-    PluginV8Sandbox,
     host_source_arguments,
     plugin_sandbox_problem,
     plugin_v8_sandbox_options,

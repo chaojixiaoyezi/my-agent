@@ -13,7 +13,6 @@ import time
 from dataclasses import dataclass, replace
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
 
 from ..agent_core.runtime.task_identity import task_path_progress_ledger_id
 from ..contracts.diagnostics import redact_diagnostic_text

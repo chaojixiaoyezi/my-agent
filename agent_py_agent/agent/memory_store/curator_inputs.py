@@ -13,7 +13,6 @@ from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
-from typing import Any
 
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..conversation.learning_source import derive_source_projection, projection_is_learnable

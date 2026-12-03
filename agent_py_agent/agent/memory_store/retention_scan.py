@@ -14,7 +14,7 @@ import secrets
 import sqlite3
 import stat
 import threading
-import time
+import time as time
 from bisect import bisect_left
 from collections import Counter, OrderedDict
 from collections.abc import MutableSet
@@ -34,7 +34,7 @@ from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signatu
 from ..common.derived_record_facts import derived_run_keys, derived_terminal_expired
 from ..common.json_io import locked_json_path, read_json_object_report, read_jsonl_objects_report
 from ..common.log_redaction import redact_sensitive_text
-from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
+from ..common.nofollow_fs import read_bytes_beneath
 from ..conversation.hamt_reachability import _Directory, _regular
 from ..conversation.models import ConversationThread
 from ..conversation.store_io import (
@@ -64,7 +64,6 @@ from .candidates import (
     CandidateService,
     CandidateStoreCorruptError,
     _hydrate_candidate,
-    _is_binding_tombstone,
     _validate_cold_envelope,
     candidate_retention_eligible,
 )

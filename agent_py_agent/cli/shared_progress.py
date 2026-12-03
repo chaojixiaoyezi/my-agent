@@ -2,7 +2,6 @@ from __future__ import annotations
 
 """Shared progress helpers for CLI status surfaces."""
 
-import json
 import time
 from dataclasses import asdict, is_dataclass
 from pathlib import Path

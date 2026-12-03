@@ -25,7 +25,6 @@ from ..common.nofollow_fs import ManagedFileReadLimitExceeded, NoFollowPathError
 from ..conversation.channels import (
     project_message_paths_for_channel,
     project_user_reply,
-    redact_host_absolute_paths,
 )
 from ..delivery import (
     ChannelAttachment,

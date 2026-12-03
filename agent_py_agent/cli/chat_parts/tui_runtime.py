@@ -28,7 +28,7 @@ from ...agent.conversation.model_metrics import newer_model_metrics, public_mode
 from ...agent.conversation.tool_input_progress import ToolInputProgressEventProjector
 from ...agent.conversation.turn_resume_notice import turn_resumed_notice_text
 from ...agent.gateway_parts.response_renderer import StreamEventDisposition
-from .tui_events import JournalAppendResult, TuiEvent, TuiEventSequencer
+from .tui_events import JournalAppendResult, TuiEventSequencer
 from .tui_identity_window import TuiIdentityWindow
 from .tui_permission_queue import (
     ExternalTuiPermissionOwner,

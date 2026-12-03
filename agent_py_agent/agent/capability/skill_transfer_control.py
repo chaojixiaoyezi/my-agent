@@ -8,7 +8,6 @@ from ..conversation.channels import supports_transcript_delivery
 from ..conversation.control_commands import ConversationControlResult
 from ..conversation.host_actor import HostActorError
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
-from ..user_space.owner_resolver import OwnerIdentity
 from .skill_learning_store import SkillLearningStoreError
 from .skill_transfer import (
     accept_transfer,

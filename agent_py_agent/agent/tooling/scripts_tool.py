@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import json
-import os
 from contextlib import nullcontext
 from dataclasses import asdict, fields, is_dataclass, replace
 from datetime import datetime, timezone
@@ -28,7 +27,6 @@ from ..assets.version_diff import diff_versions, load_snapshot
 from ..assets.version_hook import version_operation
 from ..common.cancellation import ToolCancelled
 from ..common.json_io import locked_json_path
-from ..common.nofollow_fs import open_directory_beneath
 from .input_schema import validate_tool_input
 from .models import (
     ApprovalPolicy,

@@ -33,7 +33,6 @@ from .io import (
     release_moved_lock_sidecar,
     write_json_file_atomic,
 )
-from .lease_service import is_heartbeat_alive_for_request
 from .logging import GatewayIndexPayloadOptions, _index_gateway_payload
 from .paths import GatewayPaths, gateway_paths
 from .recovery import (
@@ -43,11 +42,7 @@ from .recovery import (
 from .request_ready_index import move_pending_request, payload_provider_backoff_fields
 from .standalone_sources import require_standalone_request
 from .status_rendering import (
-    GatewayRunningReport,
-    gateway_running,
-    gateway_running_report,
-    render_gateway_status,
-    wait_for_gateway_running,
+    render_gateway_status as render_gateway_status,
 )
 
 _CLAIM_MODES = frozenset({"queue_worker", "inline_direct"})

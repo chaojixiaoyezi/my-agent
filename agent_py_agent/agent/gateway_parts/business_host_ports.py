@@ -5,7 +5,6 @@ from __future__ import annotations
 import inspect
 import json
 import os
-import stat
 from collections import OrderedDict
 from collections.abc import Callable, Mapping
 from functools import partial

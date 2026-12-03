@@ -7,7 +7,7 @@ from __future__ import annotations
 from copy import deepcopy
 from pathlib import Path
 
-from ...common.opaque_id import OpaqueIdError, validate_opaque_id
+from ...common.opaque_id import OpaqueIdError
 from ...memory_archive.task_workspace import (
     TaskWorkspacePaths,
     ensure_subagent_task_workspace,

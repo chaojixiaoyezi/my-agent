@@ -12,13 +12,7 @@ from dataclasses import asdict
 from typing import Any
 
 from ._memory_coercion import (
-    _MISSING,
     _build_memory_settings_dict,
-    _coerce_bool,
-    _coerce_choice,
-    _coerce_int,
-    _lookup,
-    _warn,
 )
 from ._memory_types import MemoryConfigWarning, MemorySettings
 

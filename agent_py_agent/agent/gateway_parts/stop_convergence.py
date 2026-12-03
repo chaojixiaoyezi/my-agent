@@ -2198,7 +2198,6 @@ def _owner_missing_proofs(agent, scope, manifest, acted, causes) -> list[tuple[s
     from ..common.fast_dataclass import fast_replace
     from ..concurrency.interrupt import is_interruptible_registered
     from ..conversation.control_commands import (
-        conversation_request_interrupt_name,
         session_task_interrupt_name,
     )
     from ..conversation.run_claim import conversation_claim_interrupt_name

@@ -9,7 +9,6 @@ from __future__ import annotations
 owner archive 根目录解析在 `memory_archive_roots.py`，输出渲染在 `memory_archive_rendering.py`。
 """
 
-import json
 from typing import Any
 
 from ..agent.agent_core.runtime.owner_roots import runtime_owner_root

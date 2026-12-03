@@ -3,7 +3,6 @@
 # 模块用途: 在工具执行前检查参数范围，不从用户正文产生授权，也不替代网络连接时的永久禁止项。
 from __future__ import annotations
 
-import ipaddress
 from collections.abc import Collection, Iterable, Mapping
 from dataclasses import dataclass, field
 from pathlib import Path

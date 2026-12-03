@@ -14,9 +14,6 @@ from ..gateway_parts.io import (
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .goal_clock import GoalClockGroup
 from .goal_progress_fuse import (
-    FUSE_METADATA_KEY,
-    NO_PROGRESS_REASON_CODE,
-    next_idle_slice_count,
     record_goal_continuation_fuse,
     reset_goal_continuation_fuse,
 )

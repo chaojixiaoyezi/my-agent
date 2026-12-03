@@ -9,7 +9,6 @@ import logging
 import math
 import os
 import shutil
-import signal
 import stat
 import subprocess
 import sys

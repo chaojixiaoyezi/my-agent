@@ -8,7 +8,6 @@ from collections.abc import Callable
 from concurrent.futures import as_completed
 from dataclasses import dataclass, field
 from functools import partial
-from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ...concurrency import DurableDaemonThreadPoolExecutor
@@ -20,11 +19,12 @@ from ...subagents.models import (
     failure_type_from_task_status,
     task_status_in,
 )
-from .timeout_policy import get_task_timeout, resolve_runner_config
+from .timeout_policy import get_task_timeout
+from .timeout_policy import resolve_runner_config as resolve_runner_config
 
 if TYPE_CHECKING:
     from ...core import SimpleAgent
-    from ...subagents.models import SubAgentRunnerResult, SubAgentTask
+    from ...subagents.models import SubAgentRunnerResult
 
 
 # ---------------------------------------------------------------------------

@@ -20,9 +20,6 @@ from ._context_paths import (
     _resolve_root,
 )
 from ._context_reading import (
-    _build_injected_section,
-    _finish_receipt,
-    _new_receipt,
     _read_authority_file,
 )
 from .loader import load_memory_routes

@@ -72,7 +72,6 @@ def format_task_list(tasks: list[dict]) -> str:
     lines = ["任务列表："]
 
     for task in tasks[:20]:  # 最多显示 20 个
-        status_symbol = _TASK_STATUS_EMOJI.get(task["status"], "❓")
         goal_preview = task["goal"][:80] + "..." if len(task["goal"]) > 80 else task["goal"]
         task_id = task["task_id"]
 

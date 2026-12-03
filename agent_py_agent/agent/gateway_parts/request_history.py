@@ -2,7 +2,6 @@
 # 模块用途: 保存或原样补交本轮会话记录，索引只是投影；错误与停止不伪造用户答复，改动需联测上下文读取。
 from __future__ import annotations
 
-import copy
 import errno
 import hashlib
 import inspect

@@ -8,7 +8,6 @@ from __future__ import annotations
 import contextlib
 import contextvars
 import errno
-import json
 import logging
 import os
 import random

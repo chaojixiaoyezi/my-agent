@@ -68,9 +68,6 @@ from .curator_commit import (
     CuratorCommitRecoveryError,
 )
 from .curator_due import (
-    daily_finalize_due as _daily_finalize_due,
-)
-from .curator_due import (
     interval_elapsed,
 )
 from .curator_due import (

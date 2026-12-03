@@ -23,7 +23,6 @@ from ..conversation.channels import (
     project_message_paths_for_channel,
     project_user_reply,
     redact_delivery_context_identifiers,
-    redact_host_absolute_paths,
     supports_transcript_delivery,
 )
 from .attachment_content import VerifiedAttachmentContent, verify_attachment_content

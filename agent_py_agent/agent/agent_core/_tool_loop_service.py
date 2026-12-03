@@ -4003,7 +4003,6 @@ def _record_successful_tool(loop_params, result) -> None:
 # 函数用途: 记录一次工具调用、更新运行事实，并把安全结果及可忽略的可选建议续入下一轮模型上下文。
 def _record_tool_call(agent, record: ToolCallRecordParams) -> None:
 
-    payload = record.payload
     settle_required_action(
         record.params.effective_contract_snapshot,
         record.call,

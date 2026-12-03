@@ -33,12 +33,12 @@ from ...subagents.services.recovery.strategy import (
     _no_progress_fuse,
     recovery_count,
 )
-from .dispatch_record import RunnerDispatchRecordParams
-from .dispatch_record import runner_dispatch_record as _runner_dispatch_record
-from .worker import RunSubagentWorkerParams, _run_subagent_worker
+from .dispatch_record import RunnerDispatchRecordParams as RunnerDispatchRecordParams
+from .worker import RunSubagentWorkerParams as RunSubagentWorkerParams
+from .worker import _run_subagent_worker as _run_subagent_worker
 
 if TYPE_CHECKING:
-    from ..core import SimpleAgent
+    pass
 
 
 # LLM: runner_retry_limit 是普通失败后还能自动重跑几次（0 = 不重跑）；只有调度入口按配置

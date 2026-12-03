@@ -9,9 +9,6 @@ if TYPE_CHECKING:
 
 from typing import Any
 
-from agent_py_agent.agent.capability import CapabilityRouter
-from agent_py_agent.agent.capability.config import CapabilityConfig
-
 from ....subagents.models import (
     SubAgentCapabilityRouteOptions,
     SubAgentDueCheckOptions,
@@ -23,7 +20,7 @@ from .refs import candidate_ids_kwargs, dispatch_scope_tasks
 from .runner_selection import scoped_runner_tasks
 
 if TYPE_CHECKING:
-    from agent_py_agent.agent.core import SimpleAgent
+    pass
 
 _CAPABILITY_ROUTE_ACTIONS = {
     "WOULD_GRANT": "would_grant",

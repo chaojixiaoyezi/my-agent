@@ -1,29 +1,23 @@
 # LLM: 唯一owner来源仓库，提交回调仅供受信宿主注入；nonce→来源锁及CAS/正文/意图保持同源。
 # 模块用途: 管理默认和显式本地来源的安全加载及受授权写入；URL由独立传输模块加载，不授予额外权限。
-import json
-import math
 import time
 from dataclasses import replace
 from hashlib import sha256
 from pathlib import Path
 
-from ..path_access_policy import PathAccessPolicy, owner_home_containing
-from ._agents_contract_fields import AgentsContractError, require_digest, require_text
+from ..path_access_policy import PathAccessPolicy
+from ._agents_contract_fields import AgentsContractError, require_text
 from .agents_source_contract import (
     AgentsSourceSnapshot,
     _validate_locator,
     validate_source_snapshot,
 )
 from .agents_source_files import (
-    AGENTS_CONTROL_MAX_BYTES,
     AGENTS_SOURCE_MAX_BYTES,
-    read_descriptor,
     read_source_bytes,
-    replace_descriptor_text,
     source_configuration_lock,
-    source_descriptor,
 )
-from .agents_source_limits import AGENTS_WRITE_MAX_CHARS, enforce_agents_write_limit
+from .agents_source_limits import AGENTS_WRITE_MAX_CHARS
 from .agents_source_load_contract import AgentsSourceLoadResult, validate_source_load
 from .agents_source_processes import source_process_boundary
 from .agents_write_contract import validate_write_authorization, write_intent_digest

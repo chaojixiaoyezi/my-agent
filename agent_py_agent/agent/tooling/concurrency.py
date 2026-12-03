@@ -14,7 +14,6 @@ from typing import Any
 from .input_schema import normalize_tool_input, validate_tool_input
 from .models import (
     ToolRuntimeSnapshot,
-    resource_scopes_for_runtime_policy,
     tool_effect_for_runtime_policy,
 )
 from .runtime_contracts import ToolCall

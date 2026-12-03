@@ -10,22 +10,23 @@ import threading
 # Public symbols used by chat CLI tests and helpers. Import the renderer leaf directly; importing
 # chat_parts.__init__ would eagerly load Gateway adapters and duplicate the TUI/plain runtime.
 from .chat_parts.renderer import (
-    BLUE,
-    BOLD,
-    COLLAPSE_PREVIEW_CHARS,
-    COLLAPSE_PREVIEW_LINE_COUNT,
-    CYAN,
-    GRAY,
-    GREEN,
-    RESET,
-    YELLOW,
-    collapse_response_text,
-    progress_bar,
-    startup_banner,
-    terminal_rule,
+    COLLAPSE_PREVIEW_CHARS as COLLAPSE_PREVIEW_CHARS,
 )
-from .models import ChatJob
-from .thinking_spinner import ThinkingSpinner
+from .chat_parts.renderer import (
+    COLLAPSE_PREVIEW_LINE_COUNT as COLLAPSE_PREVIEW_LINE_COUNT,
+)
+from .chat_parts.renderer import (
+    collapse_response_text as collapse_response_text,
+)
+from .chat_parts.renderer import (
+    progress_bar as progress_bar,
+)
+from .chat_parts.renderer import (
+    startup_banner as startup_banner,
+)
+from .chat_parts.renderer import (
+    terminal_rule as terminal_rule,
+)
 
 # LLM: Keep module import lightweight. Every helper below preserves the former public patch point
 # while importing its implementation only when that path is actually used.

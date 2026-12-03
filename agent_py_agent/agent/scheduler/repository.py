@@ -15,7 +15,6 @@ the durable pre-admission pattern used by 通道运行时 and 长期助手.
 """
 
 import errno
-import functools
 import hashlib
 import json
 import logging
@@ -44,7 +43,6 @@ from ..common.cancellation import ToolCancelled
 from ..common.heartbeat import process_start_time, start_time_relation
 from ..common.json_io import (
     locked_json_path,
-    read_jsonl_objects_report,
     write_json_file_atomic_unlocked,
     write_text_file_atomic_unlocked,
 )
@@ -1947,7 +1945,6 @@ class _SchedulerStoreSupport:
     @contextmanager
     def _owned_store_write(self, *, asset_lock=True):
         """Lock quota before the scheduler authority to keep one lock order."""
-        from contextlib import nullcontext
 
         from ..assets import asset_root_lock, asset_root_lock_held
 

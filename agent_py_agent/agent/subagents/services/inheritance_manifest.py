@@ -9,7 +9,6 @@ from __future__ import annotations
 
 import time
 from dataclasses import asdict, is_dataclass
-from typing import Any
 
 from ..model_task import InheritanceManifest, SubAgentTask
 

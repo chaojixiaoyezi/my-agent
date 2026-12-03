@@ -5,8 +5,7 @@ from __future__ import annotations
 import re
 import xml.etree.ElementTree as ET
 from html import unescape
-from pathlib import Path
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZipFile
 
 # ---- XLSX 读取（原 artifact_xlsx_reader.py 并入）----
 _SHEET_NS = "{http://schemas.openxmlformats.org/spreadsheetml/2006/main}"

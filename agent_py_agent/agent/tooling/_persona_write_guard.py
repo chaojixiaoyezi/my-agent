@@ -126,7 +126,6 @@ def _persona_approval_write_error(target: Path, protected_root: Path | None = No
     if target.name not in _PERSONA_FILE_NAMES:
         return ""
     is_current_owner_file = root is not None and resolved.parent == root
-    parts = resolved.parts
     is_known_owner_file = _legacy_owner_persona_file(resolved)
     if not is_current_owner_file and not is_known_owner_file:
         return ""

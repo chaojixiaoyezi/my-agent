@@ -27,7 +27,6 @@ from ..agent.gateway_parts import (
     log_gateway_payload,
     print_gateway_response,
     submit_gateway_ask,
-    wait_for_gateway_response,
     wait_for_gateway_running,
 )
 from ..agent.gateway_parts.io import STREAM_CHUNK_READ_MAX_BYTES

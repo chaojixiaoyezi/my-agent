@@ -12,7 +12,6 @@ from ..backends.provider_headers import provider_runtime_scope, request_headers
 from .model_oauth_schema import CHATGPT_CATALOG_CLIENT_VERSION, SIWC_BASE
 from .model_provider_schema import (
     ModelProfileError,
-    resolved_model,
     validate_model,
     validate_provider,
     validate_reasoning_levels,

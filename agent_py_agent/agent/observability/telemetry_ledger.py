@@ -33,7 +33,6 @@ from agent_py_agent.agent.common.nofollow_fs import (
     write_bytes_atomic_beneath,
 )
 
-from ..common.log_redaction import redact_sensitive_value
 from ..local_storage.owner_read_index import (
     _APPEND_WITNESS_FULL_PREFIX_BYTES,
     _OWNER_INDEX_MAX_PAGE_ROWS,

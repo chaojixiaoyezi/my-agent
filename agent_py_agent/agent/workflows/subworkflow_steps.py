@@ -6,7 +6,6 @@ bounded depth enforcement, pinned revision verification, and observable parent/c
 from __future__ import annotations
 
 import contextvars
-import json
 import time
 import uuid
 from typing import Any
@@ -24,7 +23,6 @@ from .business_scope import workflow_state
 from .models import StepExecutionRecord, WorkflowRunRecord
 from .pinned_definitions import (
     PinnedDefinitionError,
-    freeze_execution_definition,
     resolve_definition,
 )
 from .run_store import _concurrency_settled, replace_run_record

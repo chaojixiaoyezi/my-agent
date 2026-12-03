@@ -8,7 +8,6 @@ import csv
 import hashlib
 import io
 import os
-import stat
 import zipfile
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath

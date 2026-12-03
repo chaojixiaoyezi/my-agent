@@ -17,8 +17,9 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..common.nofollow_fs import ensure_private_dir
-from .adapter_late import _record_late_pending, check_late_responses
-from .io import read_json_file, read_json_file_report, write_json_file_atomic
+from .adapter_late import _record_late_pending
+from .adapter_late import check_late_responses as check_late_responses
+from .io import read_json_file_report, write_json_file_atomic
 from .logging import _report_gateway_side_effect_error
 from .paths import AdapterPaths, GatewayPaths
 from .recovery import _archive_gateway_request

@@ -77,7 +77,6 @@ class GatewayStartOptions:
 # 函数用途: 只在 Gateway 真正构造运行上下文时才加载后台停机观察（TUI 只用 ChatJob，不应加载 runtime_db/scheduler）。
 def _new_background_shutdown() -> BackgroundShutdown:
     from ..agent.conversation.background_shutdown import BackgroundShutdown
-    from ..agent.gateway_parts.recovery import ProcessingRecoveryScan
 
     return BackgroundShutdown()
 

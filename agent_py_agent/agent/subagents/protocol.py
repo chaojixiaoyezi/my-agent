@@ -11,7 +11,7 @@ LLM: TaskEnvelope 只承载执行与权限事实；不得恢复 acceptance
 from dataclasses import asdict, dataclass
 from dataclasses import field as dataclass_field
 
-from ..model_visible_refs import current_model_ref, current_model_ref_list, current_model_text
+from ..model_visible_refs import current_model_ref, current_model_text
 from .model_capabilities import capability_request_counts_as_open
 from .models import SubAgentTask
 from .protocol_write_contract import build_write_contract

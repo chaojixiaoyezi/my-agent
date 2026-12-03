@@ -7,7 +7,7 @@ import logging
 import threading
 import time
 from collections.abc import Callable, Iterator
-from contextlib import ExitStack, contextmanager, nullcontext
+from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field, replace
 from functools import partial
 from pathlib import Path
@@ -669,7 +669,6 @@ def _run_subagent_worker_interruptibly(
 # 函数用途: 为有时间预算的子代理启动准确身份的执行线程，到期按原合同收口。
 def _run_subagent_worker_with_timeout(worker, params: RunSubagentWorkerParams, *, attempt_id: str):
     from ...concurrency.interrupt import (
-        interrupt_by_name,
         register_interruptible,
         set_interrupt,
     )

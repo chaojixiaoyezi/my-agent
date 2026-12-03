@@ -16,7 +16,6 @@ import shutil
 import sqlite3
 import tempfile
 import time
-from collections.abc import Mapping
 from datetime import datetime, timezone
 from pathlib import Path
 from uuid import uuid4

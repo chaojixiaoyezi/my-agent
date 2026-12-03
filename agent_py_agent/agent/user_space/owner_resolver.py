@@ -25,7 +25,6 @@ from .owner_policy_seed_payloads import (
     default_tool_policy_payload,
 )
 from .persona_templates import (
-    AGENTS_TEMPLATE,
     SOUL_TEMPLATE,
     USER_TEMPLATE,
     persona_templates_for_owner,

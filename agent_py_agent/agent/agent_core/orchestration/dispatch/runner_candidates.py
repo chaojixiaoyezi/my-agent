@@ -15,7 +15,6 @@ from ...runner.dispatch import (
     RunnerCandidatePolicy,
     _dispatch_runner_candidates,
     _is_dispatch_runner_candidate,
-    _runner_retry_reason,
 )
 from .params import DispatchContext
 from .runner_selection import requested_include_ids

@@ -20,13 +20,10 @@ from ..common.nofollow_fs import read_bytes_beneath
 from ..common.runtime_manifest import strip_free_threaded_tracemalloc
 from ..common.strict_json import load_strict_json
 from .daemon_control import (
-    GATEWAY_SERVICE_RESTART_EXIT_CODE,
     RunningPidReport,
-    get_running_pid,
     get_running_pid_report,
     read_pid_file,
     read_pid_record_report,
-    read_runtime_status,
     remove_pid_file_if_owned,
     write_targeted_gateway_stop_request,
 )

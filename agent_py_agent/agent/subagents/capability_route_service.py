@@ -21,7 +21,6 @@ from ..runtime_errors import runtime_error_report
 from .capability_scope import (
     CapabilityPathScopeDecision,
     escalation_chain,
-    existing_delete_trash_grant,
     gap_attempted_tools,
     request_scope_snapshot,
     resolve_capability_scope_path,

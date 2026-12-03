@@ -10,7 +10,7 @@ to write advisory evidence must never change the underlying tool result.
 """
 
 import logging
-import sqlite3
+import sqlite3 as sqlite3
 import time
 from dataclasses import asdict, dataclass, field, replace
 from pathlib import Path

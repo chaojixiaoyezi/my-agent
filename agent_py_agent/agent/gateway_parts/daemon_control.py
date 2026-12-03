@@ -12,7 +12,6 @@ import time
 from contextlib import nullcontext
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Optional
 
 from ..common.heartbeat import _start_fingerprint, start_time_relation
 from ..runtime_errors import runtime_error_report
@@ -20,10 +19,8 @@ from .daemon_metadata import (
     _build_pid_record,
     _darwin_kernel_birth_format,
     _flocked_sidecar,
-    _get_process_start_time,
     _process_start_observation,
     _read_json_file,
-    _scope_hash,
     _utc_now_iso,
     _write_json_file,
     build_process_identity,
@@ -31,16 +28,22 @@ from .daemon_metadata import (
     process_host_id,
     process_identity_is_live,
 )
+from .daemon_metadata import (
+    _get_process_start_time as _get_process_start_time,
+)
+from .daemon_metadata import (
+    _scope_hash as _scope_hash,
+)
 from .process_control import is_pid_alive as _is_pid_alive
 from .process_control import wait_for_pid_exit as _wait_for_pid_exit
-from .runtime_status import WriteRuntimeStatusParams, read_runtime_status, write_runtime_status
+from .runtime_status import WriteRuntimeStatusParams as WriteRuntimeStatusParams
+from .runtime_status import read_runtime_status as read_runtime_status
+from .runtime_status import write_runtime_status as write_runtime_status
 from .scoped_locks import (
-    _get_lock_dir,
-    _get_scope_lock_path,
-    _release_lock_if_stale,
-    acquire_scoped_lock,
-    release_all_scoped_locks,
-    release_scoped_lock,
+    acquire_scoped_lock as acquire_scoped_lock,
+)
+from .scoped_locks import (
+    release_scoped_lock as release_scoped_lock,
 )
 
 _PID_IDENTITY_UNVERIFIABLE = "GATEWAY_PID_IDENTITY_UNVERIFIABLE"

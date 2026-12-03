@@ -8,9 +8,7 @@ from __future__ import annotations
 """
 
 import time
-import uuid
 from dataclasses import replace
-from typing import Any
 
 from ..subagents.models import SUBAGENT_FAILED_RESULT_STATUSES, TaskStatus, task_status_in
 from .control_plane_codec import (
@@ -18,7 +16,6 @@ from .control_plane_codec import (
     TASK_ROLLUP_UPSERT_SQL,
     agent_run_from_row,
     agent_run_values,
-    json_dumps,
     task_rollup_from_row,
     task_rollup_values,
 )

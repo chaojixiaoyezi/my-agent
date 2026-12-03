@@ -5,7 +5,6 @@ import json
 from dataclasses import dataclass
 from datetime import date
 from pathlib import Path
-from typing import Any
 
 from ..common.value_parsing import sequence_strings
 from .artifact_acceptance_models import ArtifactFinding

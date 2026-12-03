@@ -3,7 +3,6 @@ from __future__ import annotations
 
 import time
 
-from ...models import SubAgentTask
 from . import context as hctx
 from .schedule_idempotency import (
     ScheduledChildResolution,
@@ -15,7 +14,6 @@ from .scheduled_role import scheduled_child_agent_name, scheduled_child_role
 from .scheduler_models import (
     HierarchyResultBuildRequest,
     HierarchyScheduledItem,
-    HierarchyScheduleRequest,
     HierarchyScheduleResult,
 )
 from .write_policy import ChildWriteRootRequest, requested_child_write_roots

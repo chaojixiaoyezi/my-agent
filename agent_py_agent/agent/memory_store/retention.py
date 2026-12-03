@@ -8,7 +8,7 @@ from __future__ import annotations
 import inspect
 from dataclasses import replace
 from datetime import datetime, timezone
-from pathlib import Path, PurePath, PureWindowsPath
+from pathlib import Path, PurePath
 
 from ..common.json_io import locked_json_path
 from .candidate_ledger import candidate_records_directory

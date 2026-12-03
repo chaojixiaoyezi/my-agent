@@ -51,11 +51,13 @@ from .user_config_capability import (
     BOUNDARY_KEYS,
     EFFECT_IMMEDIATE,
     TUNABLE_KEYS,
-    USER_SETTINGS_BOUNDARY_KEYS,
     _non_negative_numbers,
     effect_text,
     mask_value,
     packaged_config_path,
+)
+from .user_config_capability import (
+    USER_SETTINGS_BOUNDARY_KEYS as USER_SETTINGS_BOUNDARY_KEYS,
 )
 
 # CLI 与内层写服务共享此边界；进入作用域不能放行其他 SOURCE_AGENT 安全项。

@@ -7,7 +7,6 @@
 # 模块用途: 把目标任务回合的正常结束变成发送方可见的结构化回报。
 from __future__ import annotations
 
-import time
 from dataclasses import dataclass
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError

@@ -61,7 +61,6 @@ def _apply_takeover_run(service, action, task, ctx: ActionHandlerContext):
 
 
 def _apply_explicit_reassign(service, action, task, ctx: ActionHandlerContext):
-    from ...reports import ActionApplyRecord
 
     take_over_by = ctx.take_over_by
     if not take_over_by:

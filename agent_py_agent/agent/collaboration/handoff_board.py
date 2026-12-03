@@ -28,7 +28,6 @@ from .models import (
     CollaborationCase,
     EvidencePacket,
     HandoffBoardItem,
-    new_decision_id,
     new_handoff_item_id,
 )
 

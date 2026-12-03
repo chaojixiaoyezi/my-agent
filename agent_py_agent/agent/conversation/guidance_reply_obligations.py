@@ -2,7 +2,7 @@
 from __future__ import annotations
 
 import os
-import sqlite3
+import sqlite3 as sqlite3
 from contextlib import closing
 
 from ..common.nofollow_fs import open_private_lock_beneath

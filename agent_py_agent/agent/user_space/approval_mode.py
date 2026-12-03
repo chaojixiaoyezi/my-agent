@@ -8,7 +8,6 @@ from dataclasses import replace
 from pathlib import Path
 
 from ..common.json_io import (
-    locked_json_path,
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )

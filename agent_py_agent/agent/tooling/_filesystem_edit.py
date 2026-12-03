@@ -309,7 +309,6 @@ def _replaced_context_preview(before: str, after: str, new_text: str, count: int
         pos = sum(len(line) for line in after.splitlines(True)[:first[3]]) if count and first else -1
         if pos < 0:
             return ""
-        start = after.rfind("\n", 0, max(pos - 1, 0)) + 1
         end_line = after.count("\n", 0, pos + len(new_text))
         lines = after.split("\n")
         head = max(0, end_line - 8)

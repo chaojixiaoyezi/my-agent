@@ -7,7 +7,7 @@ from dataclasses import fields
 from pathlib import Path
 from typing import Any
 
-from .config_layers import ConfigLayer, EffectiveConfig, compact_policy_percent, merge_config_layers
+from .config_layers import ConfigLayer, EffectiveConfig, merge_config_layers
 
 INTERNAL_RUNTIME_CONFIG_FIELDS = frozenset({
     "_capacity_resolution",

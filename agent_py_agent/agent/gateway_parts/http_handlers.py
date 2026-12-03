@@ -76,7 +76,6 @@ from ..conversation.channels import (
     host_paths_visible_to_viewer,
     project_host_paths_for_channel,
     project_user_reply,
-    redact_host_absolute_paths,
 )
 from ..conversation.continuation_refs import read_continuation_projection
 from ..conversation.control_commands import (

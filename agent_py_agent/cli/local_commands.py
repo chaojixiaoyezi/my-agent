@@ -11,7 +11,6 @@ from __future__ import annotations
 """
 
 import json
-from typing import Any
 
 from ..agent.agent_core.cli_run_conversation import (
     CliRunConversationPersistenceError,
@@ -20,10 +19,10 @@ from ..agent.backends import ProviderConfigurationError, ProviderRecoverableErro
 from .common import format_local_time, int_arg_or_default, make_agent, resume_context_override
 from .delivery_contracts import delivery_contract_from_file
 from .local_repair_commands import (
-    build_local_doctor_report,
-    cmd_local_doctor,
-    cmd_local_rebuild,
-    rebuild_local_store,
+    cmd_local_doctor as cmd_local_doctor,
+)
+from .local_repair_commands import (
+    cmd_local_rebuild as cmd_local_rebuild,
 )
 from .models import LocalSearchOptions, TimelineOptions
 from .run_output import (

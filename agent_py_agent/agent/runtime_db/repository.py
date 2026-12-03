@@ -138,7 +138,7 @@ from .recovery_guard import (
     sqlite_attempt_busy_timeout,
 )
 from .run_creation import RunCreation, create_run_chain
-from .schema import RuntimeSchemaMixin, RuntimeWriteFence, runtime_db_identity, runtime_db_path
+from .schema import RuntimeSchemaMixin, RuntimeWriteFence, runtime_db_identity
 
 _SKILL_REFERENCE_FIELDS = ("skill_snapshot_refs", "skill_refs", "scheduler_skill_refs", "allowed_skills")
 _SKILL_REFERENCE_REVISION = "skill_protection_revision"
@@ -1478,7 +1478,7 @@ class RuntimeRepository(
         函数用途: 把崩溃且进程死亡被证实的悬挂 run/attempt 收敛为 unknown 终态，
         返回被调和（归 unknown）的 agent_run_id 列表。
         """
-        from .operations import AGENT_RUN_TERMINAL_STATUSES as _TERMINAL
+        from .operations import AGENT_RUN_TERMINAL_STATUSES as _TERMINAL  # noqa: F401
 
         current = time.time() if now is None else now
         recovered: list[str] = []

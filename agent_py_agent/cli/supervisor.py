@@ -11,7 +11,6 @@ from __future__ import annotations
 2. start-all 子命令：一键启动 gateway + 所有通道适配器
 """
 
-import argparse
 import json
 import os
 import re
@@ -27,8 +26,9 @@ from ..agent.common.runtime_manifest import (
     refuse_free_threaded_tracemalloc,
     strip_free_threaded_tracemalloc,
 )
-from ..agent.gateway_parts import gateway_paths, gateway_running
-from ..agent.gateway_parts.daemon_control import get_running_pid, get_running_pid_report
+from ..agent.gateway_parts import gateway_paths
+from ..agent.gateway_parts import gateway_running as gateway_running
+from ..agent.gateway_parts.daemon_control import get_running_pid_report
 from ..agent.gateway_parts.io import write_json_file_atomic
 from ..agent.gateway_parts.paths import GatewayPaths
 from ..agent.gateway_parts.supervisor import (

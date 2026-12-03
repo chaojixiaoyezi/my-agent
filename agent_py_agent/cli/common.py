@@ -24,20 +24,23 @@ from typing import TYPE_CHECKING
 from ..agent.settings import load_config
 from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
 from .bootstrap import (
-    DEFAULT_CAPABILITY_CONFIG,
-    DEFAULT_CONFIG,
-    ROOT,
-    add_resume_context_switches,
-    configure_stdio,
+    DEFAULT_CAPABILITY_CONFIG as DEFAULT_CAPABILITY_CONFIG,
+)
+from .bootstrap import (
+    DEFAULT_CONFIG as DEFAULT_CONFIG,
+)
+from .bootstrap import (
+    ROOT as ROOT,
 )
 from .workspace_resolution import (
     config_with_owner_permission_mode,
-    explicit_workspace_root,
     explicit_workspace_roots,
     owner_home_workspace_root,
-    resolve_workspace_root,
     resolve_workspace_roots,
     validate_requested_workspace_roots,
+)
+from .workspace_resolution import (
+    resolve_workspace_root as resolve_workspace_root,
 )
 
 CHAT_PROMPT = "你> "

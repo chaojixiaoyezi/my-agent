@@ -15,7 +15,9 @@ from .agent_core.tool_request_projection import (
     candidate_input_modality_decision,
     isolate_model_candidate,
     prepare_adopted_model_request,
-    text_request_capacity_known,
+)
+from .agent_core.tool_request_projection import (
+    text_request_capacity_known as text_request_capacity_known,
 )
 from .backends.base import ProviderRequestOptions
 from .backends.bounded_call import call_with_deadline

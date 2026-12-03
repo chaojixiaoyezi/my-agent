@@ -25,7 +25,6 @@ from ..common.nofollow_fs import (
     _supports_dir_fd,
     list_names_beneath,
     open_directory_beneath,
-    open_readonly_file_beneath,
     read_bytes_beneath,
     unlink_file_beneath,
     write_bytes_atomic_beneath,

@@ -13,7 +13,6 @@ import json
 import os
 import socket
 import uuid
-from collections.abc import Callable
 from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from itertools import islice

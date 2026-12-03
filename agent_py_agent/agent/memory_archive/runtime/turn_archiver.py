@@ -4,7 +4,6 @@
 
 from __future__ import annotations
 
-from collections.abc import Iterable
 from dataclasses import dataclass, field
 from pathlib import Path
 from typing import Any
@@ -16,12 +15,9 @@ from .event_builders import (
     EventIdentity,
     MessageContext,
     ToolCallContext,
-    _content_hash,
-    _event_id,
     _message_event,
     _normalize_archive_level,
     _normalize_tool_call,
-    _preview,
     _tool_event,
 )
 

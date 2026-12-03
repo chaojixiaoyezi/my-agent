@@ -669,7 +669,6 @@ def _discard_stage_group(target: Path, token) -> None:
 
 def compact_index_page(target: Path, *, cursor: dict, budget, commit_transition=None) -> dict:
     """分拍物理压缩；SQLite 仅保存可丢弃的扫描暂存，原 JSONL 始终是权威。"""
-    import sqlite3
     from contextlib import closing
 
     from ..io.sqlite_pool import open_budgeted_sqlite

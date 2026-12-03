@@ -34,7 +34,6 @@ from .operations import (
     OUTBOX_DEAD_LETTER,
     OUTBOX_FAILED,
     OUTBOX_IN_FLIGHT,
-    OUTBOX_PENDING,
     RuntimeConflictError,
 )
 

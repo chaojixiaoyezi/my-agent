@@ -12,11 +12,12 @@ from ..capability.runtime_config_reload import (
 )
 from ..user_space.feishu_cloud_authorization import (
     CLOUD_OPERATIONS,
-    FEISHU_CLOUD_OPERATIONS,
     READ_ACTIONS,
-    WRITE_ACTIONS,
     authorize_cloud_resource,
     resolve_cloud_resource,
+)
+from ..user_space.feishu_cloud_authorization import (
+    WRITE_ACTIONS as WRITE_ACTIONS,
 )
 from ..user_space.feishu_sheet_authorization import authorize_sheet_write
 from ..user_space.feishu_sheet_verification import verify_sheet_write

@@ -123,7 +123,7 @@ from .status_projection import (
     public_model_metrics,
     public_model_timing,
 )
-from .status_rendering import render_background_roots, snapshot_status_model_name
+from .status_rendering import snapshot_status_model_name
 from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,

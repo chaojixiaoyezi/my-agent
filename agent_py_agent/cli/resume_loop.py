@@ -426,7 +426,6 @@ def run_manual_resume(
     save: bool = False,
     delivery_contract: object = None,
 ) -> CliResumeOutcome:
-    from pathlib import Path as _Path
 
     from ..agent.agent_core.runtime.loop_models import RunParams
     from ..agent.agent_core.runtime.run_params import run_params_with_request_id

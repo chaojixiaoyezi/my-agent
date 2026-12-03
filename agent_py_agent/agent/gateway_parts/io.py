@@ -42,7 +42,6 @@ from ..common.json_io import (
 )
 from ..common.logical_reference_ids import GATEWAY_REQUEST_ID_PREFIX
 from ..common.nofollow_fs import (
-    ensure_private_dir,
     open_directory_beneath,
     open_private_lock_beneath_tightened,
     read_bytes_beneath,

@@ -1,8 +1,6 @@
 
 from __future__ import annotations
 
-from typing import Any
-
 from .recovery import RecoveryAction, RecoveryEnvelopeRequest, recovery_envelope_from_gate_payload
 
 

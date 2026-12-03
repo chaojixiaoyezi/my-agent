@@ -1699,7 +1699,6 @@ class BusinessObservationService:
         events, coverage = [], 'unknown'
         native_execution = 'executions' not in self.readers
         limit = params.get('limit', 50)
-        filter_space = (params.get('filter') or {}).get('space_id')
         scan_limit = max(50, limit)
         if self.runtime is not None and generation != 'unavailable':
             with self.runtime._runtime_connection() as conn:

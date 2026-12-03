@@ -6,7 +6,6 @@ import copy
 import hashlib
 import json
 import logging
-import os
 import threading
 import uuid
 from collections.abc import Callable, Iterable
@@ -83,7 +82,6 @@ from .models import (
 )
 from .store_io import (
     LEDGER_ARCHIVE_DIR,
-    archive_ledger_file,
     now,
     safe_file_stem,
 )

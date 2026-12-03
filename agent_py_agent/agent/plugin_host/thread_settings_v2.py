@@ -21,7 +21,7 @@ from ..conversation.transcript_position_index import (
     transcript_derived_paths,
     transcript_derived_stamp,
 )
-from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
+from ..gateway_parts.io import update_json_file_atomic
 from ..settings.model_profiles import model_profiles_path, read_model_profiles
 from ..user_space.approval_mode import execute_approval_mode_operation
 from ..user_space.home_layout import home_paths as root_paths

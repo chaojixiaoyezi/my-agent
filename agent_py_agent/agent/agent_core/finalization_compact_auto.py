@@ -99,7 +99,6 @@ def compact_auto_cycle_fields(agent, ctx: FinalizeContext, token_ledger: dict[st
         from ._finalization_service import _request_memory_curator
 
         _request_memory_curator(agent, "pre_compact")
-    suggestion = cycle["suggestion"]
     trigger_payload = dict(cycle.get("trigger", {}))
     auto_continue = _should_auto_continue_after_cycle(ctx, trigger_payload, cycle)
     status = str(cycle["status"])

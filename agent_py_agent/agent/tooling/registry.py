@@ -33,7 +33,6 @@ from ..contracts.tool_manifest_contract import tool_manifest_payload
 from ..memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
 from ..path_access_policy import effective_owner_scope_root, path_scope_regime
 from ..settings.defaults import default_config_int
-from .artifact import ReadArtifactTool
 from .asset_delivery_tool import register_asset_delivery_tool
 from .audit_group_tools import register_audit_group_tools
 from .content_transport_policy import (
@@ -58,15 +57,13 @@ from .models import (
     ToolRuntimeSnapshot,
 )
 from .registry_auth import (
-    CATALOG_ONLY_TOOL_GRANT,
     action_ceilings,
     allowed_tool_set,
-    normalize_tool_grants,
     snapshot_search_can_load,
 )
 from .registry_bootstrap import build_tool_retriever, register_base_tools
 from .registry_workspace import effective_registry_cwd, workspace_ref_from_boundary
-from .runtime_contracts import ToolCall, ToolResult
+from .runtime_contracts import ToolCall
 from .schema_detail import (
     read_schema_detail,
     schema_detail_page_budget,

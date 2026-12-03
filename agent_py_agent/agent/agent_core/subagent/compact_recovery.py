@@ -2,7 +2,6 @@
 # 模块用途: 在child真实恢复准备后投影其历史和第一个宿主注入片段，再继续同次工具循环。
 from __future__ import annotations
 
-from dataclasses import replace
 from functools import partial
 
 from ...conversation.agent_thread import project_agent_thread_context

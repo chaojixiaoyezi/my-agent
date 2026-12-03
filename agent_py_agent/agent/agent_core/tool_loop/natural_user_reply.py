@@ -9,7 +9,6 @@ from ...backends.tool_ir import AssistantTurn, UserTurn
 from ...common import hot_json
 from ...common.fast_dataclass import fast_replace
 from ...conversation.user_visible_text import (
-    contains_internal_protocol,
     sanitize_user_visible_text,
 )
 from ...tooling.runtime_contracts import ToolCall, ToolContentBlock, ToolResult

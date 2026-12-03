@@ -30,8 +30,6 @@ from .interaction_refs import interaction_key, sign_interaction_reference
 from .owner_quota import OwnerQuotaChange
 from .owner_resolver import owner_identity_from_config
 from .task_credential_groups import (
-    discover_group_credentials,
-    discover_owner_credentials,
     new_credential_access_scope,
 )
 from .task_credential_schema import (

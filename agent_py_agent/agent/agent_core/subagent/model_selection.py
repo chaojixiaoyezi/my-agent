@@ -154,7 +154,6 @@ def refresh_first_request_prompt(agent: object, params: object, prepared_input: 
 # LLM: 原 PromptBuilder 接完整request（含线程人格事实）；首请求记录仍只对原资格生效，自定义renderer保持旧调用。
 # 函数用途: 用真实准备层冻结主/子/后台人格，首请求可选留档，不重复采集 Goal/文件/Skill。
 def render_first_request_prompt(agent: object, params: object, request: object) -> str:
-    preparation = first_request_preparation(agent, params)
     builder = agent.prompts
     if not isinstance(builder, PromptBuilder) or type(builder).build is not PromptBuilder.build:
         return builder.build(request.user_prompt, request.memories, inject=request.inject,

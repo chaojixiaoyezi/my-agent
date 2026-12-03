@@ -12,21 +12,21 @@ import sys
 from collections.abc import Callable
 
 from .renderer import (
-    BLUE,
+    BLUE as BLUE,
+)
+from .renderer import (
     BOLD,
-    COLLAPSE_PREVIEW_CHARS,
-    COLLAPSE_PREVIEW_LINE_COUNT,
     CYAN,
     GRAY,
-    GREEN,
     RESET,
-    YELLOW,
-    collapse_response_text,
-    color_text,
-    progress_bar,
     strip_ansi,
-    style_text,
     supports_ansi,
+)
+from .renderer import (
+    collapse_response_text as collapse_response_text,
+)
+from .renderer import (
+    style_text as style_text,
 )
 
 # 会话运行时 风格 TUI 的辅助色(会话运行时s.md: 品牌/marker 用 magenta)

@@ -43,8 +43,6 @@ from ..conversation.business_observability import (
     observation_request,
     public_result_refs,
     runtime_history_archived,
-    runtime_source_revision,
-    source_after,
 )
 from ..conversation.decision_audit import decision_usage_summary
 from ..conversation.display_archive import (
@@ -1490,7 +1488,7 @@ class _OwnerReaders:
             discover_registered,
             registered_artifact,
         )
-        from ..conversation.task_artifact_observation import _error, _read_source, task_artifact
+        from ..conversation.task_artifact_observation import _error, task_artifact
 
         if params['artifact_id'].startswith('wfart-'):
             from ..conversation.workflow_artifact_observation import workflow_artifact

@@ -9,9 +9,8 @@ import os
 import sys
 import time
 import uuid
-from collections.abc import Callable, Mapping
+from collections.abc import Callable
 from contextvars import copy_context
-from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from functools import partial
 from queue import Empty, Queue

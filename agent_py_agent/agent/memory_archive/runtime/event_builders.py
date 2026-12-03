@@ -11,8 +11,7 @@ compact and recovery can reproduce the live model projection without copying
 an arbitrary result envelope or granting archived data new authority.
 """
 
-from collections.abc import Mapping
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any
 
 from ..models import RawMemoryEvent
@@ -23,11 +22,13 @@ from ._event_utils import (
     _first_bool,
     _first_text,
     _normalize_archive_level,
-    _normalize_tool_call,
     _preview,
     _stable_display_json,
     _summarize_text,
     _tool_status,
+)
+from ._event_utils import (
+    _normalize_tool_call as _normalize_tool_call,
 )
 
 

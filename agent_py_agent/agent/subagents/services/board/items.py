@@ -19,9 +19,7 @@ from ...model_capabilities import capability_request_counts_as_open
 from ...models import (
     SubAgentBoardOptions,
     SubAgentTask,
-    TaskStatus,
     task_has_failure_status,
-    task_has_status,
     task_status_reason_code,
 )
 from ...policies import (

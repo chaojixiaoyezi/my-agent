@@ -46,7 +46,7 @@ from .daemon_metadata import (
     complete_process_identity,
     process_host_id,
 )
-from .io import gateway_request_counts, read_json_file_report, read_json_snapshot
+from .io import gateway_request_counts, read_json_snapshot
 from .paths import GatewayPaths, gateway_chunk_path
 from .process_control import is_pid_alive
 

@@ -34,7 +34,6 @@ from ..agent.user_space.runtime_paths import (
 )
 from .workspace_resolution import (
     config_with_owner_permission_mode,
-    explicit_workspace_root,
     explicit_workspace_roots,
     owner_home_workspace_root,
     resolve_workspace_roots,

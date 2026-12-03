@@ -11,7 +11,6 @@ from typing import TYPE_CHECKING
 from ....conversation.session_messaging import (
     SESSION_IDENTITY_UNAVAILABLE,
     SESSION_KIND_TASK,
-    SESSION_MESSAGE_HOST_EVENT_MARKER,
     SessionMessagingRequest,
     decide_session_messaging,
     session_target_owner_identity,

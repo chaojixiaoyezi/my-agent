@@ -7,12 +7,11 @@ from __future__ import annotations
 避免小任务和大任务用同一个超时时间。
 """
 
-import math
 from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..model_speed import SpeedProfile, load_speed_profile
+from ..model_speed import load_speed_profile
 
 if TYPE_CHECKING:
     from ..settings import AgentConfig

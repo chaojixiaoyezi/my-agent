@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import stat
 from contextlib import contextmanager
 from dataclasses import asdict
-from pathlib import Path
 from uuid import uuid4
 
 from .io.sqlite_scope import (

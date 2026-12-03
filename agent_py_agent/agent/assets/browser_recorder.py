@@ -5,7 +5,6 @@ from __future__ import annotations
 import ast
 import ipaddress
 import json
-import os
 import re
 from collections.abc import Mapping, Sequence
 from dataclasses import asdict, dataclass, field

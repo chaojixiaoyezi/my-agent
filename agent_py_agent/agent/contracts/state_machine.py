@@ -252,7 +252,6 @@ def recovery_decision(facts: RunStateFacts) -> RecoveryDecision:
         return protocol_decision
     status = normalize_status(facts.status)
     channel = normalize_channel(facts.channel_status)
-    reason = waiting_reason(facts)
     if status in PAUSED_STATES:
         # 暂停只等显式恢复：不派工、不修通道、不接管，也不新建 run。
         return RecoveryDecision(RecoveryAction.WAIT, False, _STATUS_REASON_BY_STATE[status])

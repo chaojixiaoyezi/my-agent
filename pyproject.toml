@@ -155,7 +155,6 @@ select = ["E", "F", "I", "UP", "B", "SIM", "C4"]
 ignore = [
   "E501",   # line length — handled by formatter/editor
   "E402",   # module-level import not at top — historical, many intentional
-  "F841",   # unused variable — historical debt
   "SIM105", # suppressible exception — historical try/except patterns
   "B007",   # unused loop variable — historical
   "SIM108", # if-else-block vs ternary — readability preference
@@ -171,9 +170,14 @@ ignore = [
   "B905",   # zip without strict — historical
   "F402",   # import shadowed by loop var — historical
   "UP031",  # printf string formatting — historical
-  "F401",   # unused import — historical re-exports in __init__.py
 ]
 
 [tool.ruff.lint.per-file-ignores]
+# 测试夹具和包入口允许为运行器或兼容命名空间导入公开对象。
+"agent_py_agent/tests/**" = ["F401", "F841"]
+"**/__init__.py" = ["F401"]
+# #209 的运行保留边界由各自模块维护。
+"agent_py_agent/agent/agent_core/services/watch_service.py" = ["F401"]
+"agent_py_agent/agent/gateway_parts/request_audit_records.py" = ["F401"]
 # 真实压力脚本故意保留 f-string 形态，便于同组 prompt 后续插入轮次变量。
 "scripts/live_lab/main_agent_limit_cases.py" = ["F541"]

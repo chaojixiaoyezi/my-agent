@@ -43,7 +43,6 @@ from .io import (
     append_gateway_history_once,
     gateway_cleanup_deadline,
     gateway_request_deadline_scope,
-    gateway_request_fingerprint,
     gateway_response_path,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,

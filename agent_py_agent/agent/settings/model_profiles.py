@@ -33,9 +33,11 @@ from .model_provider_schema import (
     resolved_model,
     validate_catalog_generation,
     validate_model,
-    validate_model_profile,
     validate_provider,
     validate_provider_id,
+)
+from .model_provider_schema import (
+    validate_model_profile as validate_model_profile,
 )
 from .shared_model_catalog import (
     initial_profile_key,

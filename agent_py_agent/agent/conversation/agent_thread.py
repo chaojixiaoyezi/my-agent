@@ -6,7 +6,7 @@ from __future__ import annotations
 import json
 from collections.abc import Callable
 from dataclasses import dataclass, field, replace
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING
 
 from ..settings.reasoning_effort import child_reasoning_level
 from ..settings.thread_model_selection import PendingSubagentModelAdvice

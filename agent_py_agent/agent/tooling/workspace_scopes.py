@@ -8,7 +8,6 @@ ActionPolicy（审计记录）与 concurrency（当前轮调度投影）共用�
 资源仍可在 executor 进入 operation-store 前保留。
 """
 
-import json
 from pathlib import Path
 
 from .models import resource_scopes_for_runtime_policy
