@@ -1139,7 +1139,8 @@ def test_native_gateway_maintenance_tick_compacts_idle_thread(tmp_path, monkeypa
     row = agent.conversation_store.threads.record_user_activity(context.thread_id, now=100.0)
     monkeypatch.setattr(idle, "inspect_conversation_context", lambda *_: SimpleNamespace(projected_tokens=650000, context_window_tokens=1000000))
     controller = _GatewayOwnerMaintenanceController(SimpleNamespace(agent=agent))
-    controller._startup_started_at = 0
+    # 本例从启动保护期结束后开始，避免用宿主的单调时钟起点推断保护期已过。
+    controller._startup_started_at = None
     controller.tick(now=7400.0)
     updated = agent.conversation_store.threads.require(row.thread_id)
     assert updated.compact_generation == 1 and agent.backend.calls == 1
