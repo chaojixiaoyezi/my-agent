@@ -280,7 +280,22 @@ def _text_run_id(value: object) -> str:
     return value.strip()
 
 
+def current_conversation_task_attributes(agent: object) -> dict[str, object]:
+    """Return the current structured task scope for a main or delegated turn."""
+
+    current = getattr(agent, "_current_run_params", None)
+    attributes = getattr(current, "task_attributes", None)
+    if isinstance(attributes, dict):
+        return attributes
+    try:
+        delegated = current_task_attributes(agent)
+    except (AttributeError, ImportError, RuntimeError):
+        delegated = None
+    return delegated if isinstance(delegated, dict) else {}
+
+
 __all__ = [
+    "current_conversation_task_attributes",
     "RunScopeBinding",
     "ThreadLocalAgentAttribute",
     "bind_run_scope",

@@ -7,6 +7,8 @@ from __future__ import annotations
 
 from collections.abc import Mapping
 
+from ..runtime_context import current_conversation_task_attributes
+
 CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR = "conversation_transcript_authoritative"
 CONVERSATION_REQUEST_ID_ATTR = "conversation_request_id"
 # delegated agent 的模型 transcript thread 与父 conversation thread 严格分离；后者仍拥有
@@ -76,22 +78,6 @@ def conversation_transcript_is_authoritative(attributes: object) -> bool:
         isinstance(attributes, Mapping)
         and attributes.get(CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR) is True
     )
-
-
-def current_conversation_task_attributes(agent: object) -> dict[str, object]:
-    """Return the current structured task scope for a main or delegated turn."""
-
-    current = getattr(agent, "_current_run_params", None)
-    attributes = getattr(current, "task_attributes", None)
-    if isinstance(attributes, dict):
-        return attributes
-    try:
-        from ..runtime_context import current_task_attributes
-
-        delegated = current_task_attributes(agent)
-    except (AttributeError, ImportError, RuntimeError):
-        delegated = None
-    return delegated if isinstance(delegated, dict) else {}
 
 
 # LLM: Gateway 的相对路径起点来自可信会话 cwd 或 canonical owner home，不从 task 归档或正文推导。

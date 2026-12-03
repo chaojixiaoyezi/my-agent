@@ -675,8 +675,7 @@ def _scheduler_fixed_profile(task: object) -> str:
 # LLM: 递归 runner 的会话链接仍拥有根工作目录，选模先取已登记直接父线程；主轮和预检才使用会话链接，标签仅作诊断。
 # 函数用途: 返回当前父会话的 canonical 编号；脱离会话或调度固定绑定保留原继承路径。
 def _inheritance_parent(agent: object, *, require_run_identity: bool = False) -> tuple[str, str]:
-    from ..conversation.authority import current_conversation_task_attributes
-    from ..runtime_context import current_subagent_run_id
+    from ..runtime_context import current_conversation_task_attributes, current_subagent_run_id
     from .model_scope import current_model_selection
 
     run_id = current_subagent_run_id(agent)
