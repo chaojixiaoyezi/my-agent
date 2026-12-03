@@ -13,7 +13,7 @@ from collections.abc import Callable
 from functools import partial
 from urllib.parse import urlsplit
 
-from ..user_space.owner_access import is_complete_local_admin_owner
+from ..contracts.owner_access import is_complete_local_admin_owner
 from .config_io import load_simple_yaml
 from .model_profiles import (
     capture_selected_model_read,

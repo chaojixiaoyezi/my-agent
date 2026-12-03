@@ -8,7 +8,9 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.contracts import owner_access as owner_facts
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
+from agent_py_agent.agent.user_space import approval_mode, owner_access
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_access import resolve_owner_scope_and_access
 
@@ -36,6 +38,33 @@ def _agent(home, *, shell_access_mode: str = ""):
 
 def _config(access_mode: str = "workspace-write"):
     return types.SimpleNamespace(access_mode=access_mode)
+
+
+def test_owner_access_public_exports_share_the_same_predicates():
+    assert owner_access.resolve_owner_scope_and_access is owner_facts.resolve_owner_scope_and_access
+    assert owner_access.is_local_admin_owner is owner_facts.is_local_admin_owner
+    assert owner_access.is_complete_local_admin_owner is owner_facts.is_complete_local_admin_owner
+    assert approval_mode.is_permission_admin is owner_facts.is_permission_admin
+
+
+@pytest.mark.parametrize(
+    ("tags", "workspace_admin", "complete_admin", "permission_admin"),
+    [
+        ({}, True, False, False),
+        ({"owner_provider": "local", "owner_kind": "main"}, True, False, True),
+        ({"owner_provider": " Local ", "owner_kind": "MAIN", "owner_id": "local/main"}, True, True, False),
+        ({"owner_provider": "local", "owner_kind": "main", "owner_id": False}, True, False, True),
+        ({"owner_provider": "local", "owner_kind": "main", "owner_id": "local/main"}, True, True, True),
+        ({"owner_provider": "feishu", "owner_kind": "main", "owner_id": "local/main"}, False, False, False),
+    ],
+)
+def test_namespace_tags_keep_workspace_and_management_authority_distinct(
+    tags, workspace_admin, complete_admin, permission_admin,
+):
+    owner = types.SimpleNamespace(**tags)
+    assert owner_facts.is_local_admin_owner(owner) is workspace_admin
+    assert owner_facts.is_complete_local_admin_owner(owner) is complete_admin
+    assert owner_facts.is_permission_admin(owner) is permission_admin
 
 
 def test_local_main_defaults_to_owner_home_workspace_only(tmp_path, monkeypatch) -> None:

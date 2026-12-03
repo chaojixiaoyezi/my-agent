@@ -256,7 +256,7 @@ def _profile_generation(agent: object, profile_id: str, *, initialize: bool) -> 
 # LLM: 普通 read/off 不写；只有宿主已确认增强启用才传 initialize，旧 shared 非管理员未知须 retain；先快照后解析配置再 guard。
 # 函数用途: 返回可持久化的模型版本，必要时自动迁移本 owner 旧目录；默认部署模型无可证明目录版本。
 def model_profile_generation(agent: object, profile_id: str, *, initialize: bool = False) -> ModelProfileGeneration | None:
-    from ..user_space.approval_mode import is_permission_admin
+    from ..contracts.owner_access import is_permission_admin
 
     if profile_id == "default":
         return None
@@ -473,7 +473,7 @@ def execute_model_profile_operation(
 def _model_selection_projection(
     agent: object, data: dict, thread_id: str, *, blocking: bool = True, read_only: bool = False,
 ) -> dict:
-    from ..user_space.approval_mode import is_permission_admin
+    from ..contracts.owner_access import is_permission_admin
 
     result = public_model_profiles(data, agent.config)
     result["inventory_status"] = {"private": "complete", "shared": "complete"}
@@ -594,7 +594,7 @@ def _default_for_owner(agent: object) -> str:
 # LLM: owner默认只读原admin/initial共享引用；不从配置或模型正文重判身份，旧Agent入口委托此唯一纯叶。
 # 函数用途: 为显式home保留管理员部署默认和普通用户初始共享模型的原选择规则。
 def _default_for_owner_for_home(home_paths: object) -> str:
-    from ..user_space.approval_mode import is_permission_admin
+    from ..contracts.owner_access import is_permission_admin
 
     if is_permission_admin(home_paths):
         return "default"
@@ -625,7 +625,7 @@ def _resolved_profile_for_home(home_paths: object, data: dict, selected: str, *,
 #   和按名匹配都不算），想用管理员开放的模型就省略 model 继承父级（父级会话本来就能用）。权限只看宿主 owner 身份。
 # 函数用途: 找到子代理的生成模型；普通用户只认自己的模型，决策、未知或越权配置在创建前拒绝。
 def resolve_child_model_profile(agent: object, model: object) -> str:
-    from ..user_space.approval_mode import is_permission_admin
+    from ..contracts.owner_access import is_permission_admin
 
     if not isinstance(model, str) or not model.strip():
         raise ModelProfileError("子代理 model 请填写 /model 中已新增的模型名称或配置编号；省略则继承父级。")

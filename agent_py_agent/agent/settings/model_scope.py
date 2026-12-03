@@ -185,7 +185,7 @@ def prepare_model_dependencies(agent: object, model_config: object, *, inherited
         "prompts": prompts,
     }
     if isinstance(getattr(type(agent), "tools", None), ModelScopedAttribute):
-        from ..user_space.owner_access import resolve_owner_scope_and_access
+        from ..contracts.owner_access import resolve_owner_scope_and_access
 
         owner_root, access = resolve_owner_scope_and_access(agent.home_paths, config, getattr(agent, "owner_policy", None))
         values["tools"] = agent.tools.with_access_policy(

@@ -11,6 +11,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
+from ..contracts.owner_access import is_permission_admin as is_permission_admin
 from ..contracts.tool_approval import (
     ToolApprovalDecision,
     ToolApprovalRequest,
@@ -53,12 +54,6 @@ def _policy(home: object) -> dict:
 def read_approval_mode(home: object) -> str:
     mode = read_permission_mode(home)
     return "auto" if mode in {"auto", "full-access"} else "ask"
-
-
-# LLM: 管理员身份只认可信解析后的 local/main，空身份、同名 admin 和其他 provider 一律不能提权。
-# 函数用途: 判断是否允许展示并选择 Full Access。
-def is_permission_admin(home: object) -> bool:
-    return getattr(home, "owner_provider", None) == "local" and getattr(home, "owner_kind", None) == "main"
 
 
 # LLM: 宿主默认只从共享 home/config 的 capability 文件读取；普通 owner 的局部配置不能扩大默认审批权限。

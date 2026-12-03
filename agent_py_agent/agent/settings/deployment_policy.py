@@ -519,7 +519,7 @@ def update_deployment_policy(*, trusted_host_paths: MyAgentHomePaths, expected_r
         serialize_private_json_no_newline,
         write_private_json_file_atomic_unlocked,
     )
-    from ..user_space.owner_access import is_complete_local_admin_owner
+    from ..contracts.owner_access import is_complete_local_admin_owner
     from .live_switches import live_config_write_scope
 
     path = deployment_policy_path(trusted_host_paths)

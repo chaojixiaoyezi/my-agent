@@ -11,7 +11,7 @@ from types import SimpleNamespace
 from uuid import UUID, uuid4
 
 from ..common.json_io import locked_json_path, write_json_file_atomic_unlocked
-from ..user_space.approval_mode import is_permission_admin
+from ..contracts.owner_access import is_permission_admin
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from .model_provider_schema import ModelProfileError, resolved_model, validate_catalog_generation
 
