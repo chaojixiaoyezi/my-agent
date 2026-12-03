@@ -425,13 +425,10 @@ def wait_for_predecessor_exit(after_pid: int) -> bool:
     return bool(wait_for_pid_exit(after_pid, PREDECESSOR_EXIT_WAIT_SECONDS))
 
 
-# LLM: 在启动恢复之前调用一次；返回的标记决定恢复是否按“计划内重启”处理（不加等待延迟、续跑优先）。
-# 函数用途: 消费上一次安全重启的完成标记；没有或过期时返回 None。
-def take_restart_marker(paths) -> dict[str, object] | None:
+def take_restart_marker(paths, *, consume: bool = False) -> dict[str, object] | None:
+    """启动先只读识别原交接标记，交给 setup 核收后按同一记录消费。"""
     with measure_restart_startup("epoch_transfer"):
-        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
-        if marker is None or (marker.get("cleanup_result") or {}).get("status") != "safe_background_handoff":
-            marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive)
+        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=consume)
     if marker is None:
         mark_restart_startup_phase("epoch_transfer", "not_applicable")
     return marker

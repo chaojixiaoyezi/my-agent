@@ -1,3 +1,4 @@
+import errno
 import json
 import os
 import subprocess
@@ -7,6 +8,7 @@ from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
 from http.server import BaseHTTPRequestHandler
+from pathlib import Path
 from threading import Barrier, Event, Thread
 from types import SimpleNamespace
 
@@ -153,7 +155,8 @@ def test_c128_restart_receipt(tmp_path):
             loop.join(timeout=5)
 
 
-def test_private_gateway_startup_records_independent_phase_times(tmp_path, monkeypatch):
+@pytest.mark.parametrize("first_marker_eio", [False, True], ids=["clean", "safe-background-first-read-eio"])
+def test_private_gateway_startup_records_independent_phase_times(tmp_path, monkeypatch, first_marker_eio):
     home = tmp_path / "home"
     # 本用例在 pytest 进程内执行真实关停，标志仅适用于本次临时宿主。
     monkeypatch.setattr(decision_policy, "_HOST_SHUTDOWN", False)
@@ -173,15 +176,56 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
 
     paths = cold_gateway_paths(frozen_gateway_arguments(args))
     paths.root.mkdir(parents=True, exist_ok=True)
-    old = subprocess.Popen([sys.executable, "-c", "pass"])
-    assert old.wait(timeout=5) == 0
-    args.after_pid = old.pid
-    marker = restart_service.mark_restart_drained(
-        paths, {"request_id": "private-restart", "restart_mode": "fast",
-                "restart_receipt": restart_service.restart_receipt(mode="fast")},
-        old_pid=old.pid, old_process_started_at=0.0, active_turns_at_exit=0,
-        cleanup_result={"status": "clean_drain", "handover_allowed": True},
+    from agent_py_agent.agent.conversation import background_restart_recovery
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import (
+        build_process_identity,
+        complete_process_identity,
     )
+
+    with subprocess.Popen([sys.executable, "-c", "import sys; sys.stdin.read()"], stdin=subprocess.PIPE) as old:
+        old_identity = build_process_identity(old.pid)
+        assert old.communicate(timeout=5)[0] is None and old.returncode == 0
+        args.after_pid = old.pid
+    if first_marker_eio and complete_process_identity(old_identity) is None:
+        pytest.skip("宿主未提供可核对的进程出生身份")
+
+    request = {"request_id": "private-restart", "restart_mode": "fast",
+               "restart_receipt": restart_service.restart_receipt(mode="fast")}
+    cleanup = {"status": "clean_drain", "handover_allowed": True}
+    if first_marker_eio:
+        request["background_resume_refs"] = [{"lane": "base", "resume": True, "reselect_lane": True}]
+        cleanup.update(status="safe_background_handoff", predecessor_exit_required=True)
+    marker = restart_service.mark_restart_drained(
+        paths, request, old_pid=old.pid, old_process_started_at=0.0, active_turns_at_exit=0,
+        cleanup_result=cleanup, old_process_identity=old_identity,
+    )
+    marker_path = restart_service.restart_completed_path(paths)
+    marker_trace = []
+    if first_marker_eio:
+        read_bytes, unlink = Path.read_bytes, Path.unlink
+        recover = background_restart_recovery.recover_background_handoff
+
+        def read_marker_once_with_error(path):
+            if path == marker_path and not marker_trace:
+                marker_trace.append("read_eio")
+                raise OSError(errno.EIO, "原交接标记瞬时读取错误")
+            return read_bytes(path)
+
+        def recover_before_unlink(agent, exact_marker):
+            assert exact_marker == marker and marker_path.exists()
+            marker_trace.append("recover")
+            result = recover(agent, exact_marker)
+            assert not result["rejected"]
+            return result
+
+        def track_unlink(path, *args, **kwargs):
+            if path == marker_path:
+                marker_trace.append("consume")
+            return unlink(path, *args, **kwargs)
+
+        monkeypatch.setattr(Path, "read_bytes", read_marker_once_with_error)
+        monkeypatch.setattr(Path, "unlink", track_unlink)
+        monkeypatch.setattr(background_restart_recovery, "recover_background_handoff", recover_before_unlink)
     paths.processing.mkdir(parents=True, exist_ok=True)
     request_id = "gwreq-inflight"
     write_json_file_atomic(paths.processing / f"{request_id}.json", {
@@ -204,6 +248,9 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
 
     def bind_ephemeral(agent, actual_paths, port):
         assert port == 0 and actual_paths.root == paths.root
+        if first_marker_eio:
+            assert marker_trace == ["read_eio", "recover", "consume"]
+            assert not marker_path.exists()
         server = start_http_server(port, actual_paths, params=GatewayHTTPServerParams(agent=agent, bind_host="127.0.0.1"))
         listener["port"] = server.server.server_address[1]
         return server

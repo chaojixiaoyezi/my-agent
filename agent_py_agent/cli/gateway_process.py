@@ -96,7 +96,12 @@ from ..agent.gateway_parts.recovery import (
     recover_gateway_processing_slice,
 )
 from ..agent.gateway_parts.restart_service import _POLL_SECONDS as _RESTART_POLL_SECONDS
-from ..agent.gateway_parts.restart_service import measure_restart_startup, restart_startup_timing
+from ..agent.gateway_parts.restart_service import (
+    COMPLETED_SCHEMA,
+    consume_restart_marker,
+    measure_restart_startup,
+    restart_startup_timing,
+)
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
 from ..agent.gateway_parts.standalone_stop import record_standalone_stop
 
@@ -504,21 +509,23 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         raise RuntimeError(f"gateway already running pid={existing_pid}")
     _ensure_recovery_dirs(paths)
     restart_marker = take_restart_marker(paths) if restart_marker is _UNSET_RESTART_MARKER else restart_marker
-    if restart_marker and (restart_marker.get("cleanup_result") or {}).get("status") == "safe_background_handoff":
-        from ..agent.conversation.background_restart_recovery import recover_background_handoff
-        from ..agent.gateway_parts.restart_service import consume_restart_marker
-
+    if restart_marker and restart_marker.get("schema") == COMPLETED_SCHEMA:
         # 接班恢复成功前保留原标记。未结清时不能先让通用死亡恢复把运行标为 unknown。
         with measure_restart_startup("epoch_transfer"):
-            resume = recover_background_handoff(agent, restart_marker)
-            if resume["rejected"]:
-                logging.getLogger(__name__).warning(
-                    "GATEWAY_BACKGROUND_HANDOFF_REJECTED request_id=%.96r count=%d reasons=%s",
-                    restart_marker.get("request_id"), len(resume["rejected"]),
-                    sorted({item["reason"] for item in resume["rejected"]}),
+            if (restart_marker.get("cleanup_result") or {}).get("status") == "safe_background_handoff":
+                from ..agent.conversation.background_restart_recovery import (
+                    recover_background_handoff,
                 )
+
+                resume = recover_background_handoff(agent, restart_marker)
+                if resume["rejected"]:
+                    logging.getLogger(__name__).warning(
+                        "GATEWAY_BACKGROUND_HANDOFF_REJECTED request_id=%.96r count=%d reasons=%s",
+                        restart_marker.get("request_id"), len(resume["rejected"]),
+                        sorted({item["reason"] for item in resume["rejected"]}),
+                    )
             if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=restart_marker) is None:
-                raise RuntimeError("后台交接标记变更，未启动通用恢复。请核对本次接班标记和原 Gateway 进程。")
+                raise RuntimeError("交接标记变更或原进程未退出，尚未启动通用恢复。请核对本次接班标记和原 Gateway 进程。")
     startup = getattr(context, "startup_recovery", None)
     scan = startup.scan if startup is not None else ProcessingRecoveryScan()
     config = agent.config

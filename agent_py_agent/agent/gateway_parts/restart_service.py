@@ -621,7 +621,13 @@ def consume_restart_marker(
     expected_marker: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     path = restart_completed_path(paths)
-    marker = read_json_file_report(path).payload or {}
+    report = read_json_file_report(path)
+    if not consume and report.transient:
+        # 只读首检只重试瞬时 I/O。任何输入都不会将重试变成消费。
+        report = read_json_file_report(path)
+    if isinstance(report.source_error, OSError) and not isinstance(report.source_error, FileNotFoundError):
+        raise report.source_error
+    marker = report.payload or {}
     if marker.get("schema") != COMPLETED_SCHEMA or (expected_marker is not None and marker != expected_marker):
         return None
     old_pid = int(marker.get("old_pid") or 0)
@@ -644,7 +650,7 @@ def consume_restart_marker(
                 if raw is None or json.loads(raw) != marker:
                     return None
                 path.unlink()
-        except (OSError, ValueError):
+        except (FileNotFoundError, ValueError):
             return None
     current = time.time() if now is None else float(now)
     if current - float(marker.get("drained_at") or 0.0) > MARKER_MAX_AGE_SECONDS:
