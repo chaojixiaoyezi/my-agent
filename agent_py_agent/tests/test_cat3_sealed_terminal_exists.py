@@ -43,8 +43,17 @@ def sealed(tmp_path):
     for folder, body in ((paths.terminal, canonical), (paths.done, canonical), (paths.responses, response)):
         write_json_file_atomic(folder / f'{key}.json', body)
     recovery.mark_gateway_terminal_projection_complete(paths, key, response)
-    result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)
-    assert result['sealed_requests'] == 1 and not result['errors'], result
+    # 归档发表与热件退役可跨片，实际退役完成后才使用这份 fixture。
+    archived = 0
+    resume_after = ''
+    for _ in range(5):
+        result = archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000, resume_after=resume_after)
+        assert not result['errors'], result
+        archived += result['archived_requests']
+        if result['sealed_requests']:
+            break
+        resume_after = result['resume_after']
+    assert archived == result['sealed_requests'] == 1, result
     assert not (paths.terminal / f'{key}.json').exists()
     return SimpleNamespace(paths=paths, key=key, original=original, canonical=canonical, response=response,
                            index=paths.root / 'archive' / 'receipts-index.sqlite3')
@@ -260,12 +269,25 @@ def test_execution_target_does_not_project_sealed_foreground(sealed, corrupt):
 def test_interrupted_queue_move_does_not_restore_terminal_request(sealed, corrupt):
     path = _processing(sealed, status='pending')
     payload = read_json_file_report(path).payload
+    before = path.read_bytes()
     context = recovery._RecoveryContext(time.time() + 1000, 3, 10, True, None, None)
     if corrupt:
         _corrupt_index(sealed)
-    with pytest.raises(DataCorruptionError):
-        recovery._finish_interrupted_queue_move(sealed.paths, path, payload, context)
-    assert path.exists() and not (sealed.paths.inbox / path.name).exists()
+        with pytest.raises(recovery._TerminalConfirmationError) as caught:
+            recovery._finish_interrupted_queue_move(sealed.paths, path, payload, context)
+        error = caught.value
+        assert error.phase == 'canonical_presence'
+        assert error.canonical == sealed.paths.terminal / path.name
+        assert (error.attempt_id, error.lease_epoch) == (payload['execution_attempt_id'], payload['lease_epoch'])
+        assert isinstance(error.source, DataCorruptionError)
+        assert error.__cause__ is error.source
+        assert str(error.source).startswith('GATEWAY_ARCHIVE_INDEX_CORRUPT:')
+        assert error.diagnostic()['terminal_published'] is None
+    else:
+        with pytest.raises(DataCorruptionError, match='interrupted queue move conflicts with pending or terminal request'):
+            recovery._finish_interrupted_queue_move(sealed.paths, path, payload, context)
+    assert path.read_bytes() == before
+    assert not (sealed.paths.inbox / path.name).exists()
 
 
 @pytest.mark.parametrize('corrupt', [False, True])
