@@ -68,6 +68,10 @@ class _ReceiptScan:
         self.staged = []
         self.finished = False
         self.anchor = seeking
+        self.reopened = None
+        self.checkpoint_generation = None
+        self.confirm_directory_end = False
+        self.retired_in_pass = False
 
     def __next__(self):
         if self.pending is not None:
@@ -85,15 +89,22 @@ def _receipt_scan_entries(directory):
     if generation is None:
         return
     cookie = ''
+    block_generation = generation
+    confirm_end = False
     while True:
+        # 缓冲尾部持有原目录项。只有用旧内核位置打开下一块时，目录项删改才可能让游标越过未见条目。
+        opens_block = not cookie or not json.loads(cookie)['tail']
         names, cookie, complete = directory_page(directory, cookie)
         current = directory_generation(directory)
         if current is None or generation[:2] != current[:2]:
             raise BlockingIOError('gateway_archive_terminal_directory_generation_changed')
+        if opens_block:
+            confirm_end |= block_generation != current
+            block_generation = current
         for name in names:
             yield directory / name
         if complete:
-            return
+            return confirm_end
 
 
 # LLM: 按候选版本复核在途及磁盘硬事实，异常保留实例；登记与池均重检时刻，不能擦除并发新消息。
@@ -221,6 +232,15 @@ _RECEIPT_PARTITION_MONTH = re.compile(r'[0-9]{4}(?:0[1-9]|1[0-2])')
 _RECEIPT_STAGING_DIRECTORY = 'receipt-locator-staging'
 _RECEIPT_STAGING_FILE = 'unpublished.sqlite3'
 _RECEIPT_STAGING_NAMES = (_RECEIPT_STAGING_FILE + '-journal', _RECEIPT_STAGING_FILE)
+# Gateway 服务目录不计入 owner 配额。未完成的捕获放在计费的 owner 数据边界。
+_RECEIPT_CAPTURE_DIRECTORY = ('data', 'gateway-receipt-staging')
+_RECEIPT_CAPTURE_PLAN = 'progress.json'
+_RECEIPT_CAPTURE_TEMP = 'writing'
+_RECEIPT_PUBLICATION_INTENT = ('archive', 'receipts-publication.json')
+# 规范终态、三份投影、结算标记及三份流记录。
+_RECEIPT_CAPTURE_MEMBERS = tuple(f'member-{index}' for index in range(8))
+_RECEIPT_PENDING_TERMINAL_FIELDS = ('execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending',
+                                    'unconsumed')
 # 所有者暂存目录逐月清理所用的最早月份序号。
 _FIRST_STAGING_MONTH = 1970 * 12
 
@@ -1005,9 +1025,7 @@ def _aged_archived_terminal(row, request_id, before):
             and row.get('turn_phase') == 'closed'
             and row.get('status') in ('done', 'completed', 'work_pending', 'failed', 'cancelled', 'interrupted')
             and type(completed) in (int, float) and math.isfinite(completed) and 0 < completed < before
-            and not any(row.get(key) for key in (
-                'execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending', 'unconsumed',
-            )))
+            and not any(row.get(key) for key in _RECEIPT_PENDING_TERMINAL_FIELDS))
 
 
 # 仅供发布前按单条记录隔离超大源文件，不得用于掩盖段发表、索引或系统调用错误。
@@ -1021,6 +1039,10 @@ class _ReceiptSourceDeferred(Exception):
 
 class _ReceiptRetirementConflict(Exception):
     """已发表删除意图与当前来源或定位不再一致。"""
+
+
+class _ReceiptCaptureChanged(DataCorruptionError):
+    """派生暂存正文已丢失或换代，规范源仍可重新捕获。"""
 
 
 def _optional_receipt_paths(paths, canonical):
@@ -1039,9 +1061,13 @@ def _snapshot_generation(snapshot):
 
 
 def _receipt_generation(paths, parts):
+    return _receipt_generation_at(paths.root, parts)
+
+
+def _receipt_generation_at(root, parts):
     parents = []
     try:
-        directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True, observations=parents)
+        directory = open_directory_beneath(root, parts[:-1], require_dir_fd=True, observations=parents)
     except FileNotFoundError:
         return None
     try:
@@ -1126,6 +1152,254 @@ def _receipt_members(paths, canonical):
     return members
 
 
+def _receipt_generation_from_json(value):
+    return (tuple(map(tuple, value[0])), value[1], value[2]) if value is not None else None
+
+
+def _write_receipt_capture_leaf(directory, name, body):
+    # 固定临时名。中断最多留下一个可回收草稿，下一次仍沿同一目录 FD 处理。
+    descriptor = os.open(_RECEIPT_CAPTURE_TEMP, os.O_CREAT | os.O_EXCL | os.O_WRONLY | os.O_NOFOLLOW,
+                         0o600, dir_fd=directory)
+    with os.fdopen(descriptor, 'wb') as stream:
+        stream.write(body)
+        stream.flush()
+        os.fsync(stream.fileno())
+    _receipt_leaf_generation(directory, name, ())
+    os.replace(_RECEIPT_CAPTURE_TEMP, name, src_dir_fd=directory, dst_dir_fd=directory)
+
+
+@dataclass(frozen=True)
+class _StagedReceiptBody:
+    root: Path
+    parts: tuple[str, ...]
+    size: int
+    digest: str
+    generation: tuple
+
+    def __len__(self):
+        return self.size
+
+    def read(self):
+        try:
+            snapshot = read_bytes_snapshot_beneath(self.root, self.parts, max_bytes=_RECEIPT_MAX_FILE_BYTES,
+                                                   require_dir_fd=True)
+        except (FileNotFoundError, ManagedFileReadLimitExceeded) as error:
+            raise _ReceiptCaptureChanged('gateway_archive_capture_body_changed') from error
+        if (snapshot is None or _snapshot_generation(snapshot) != self.generation
+                or len(snapshot.content) != self.size or hashlib.sha256(snapshot.content).hexdigest() != self.digest):
+            raise _ReceiptCaptureChanged('gateway_archive_capture_body_changed')
+        return snapshot.content
+
+
+def _captured_receipt_bytes(body):
+    return body.read() if isinstance(body, _StagedReceiptBody) else body
+
+
+def _captured_receipt_digest(body):
+    return body.digest if isinstance(body, _StagedReceiptBody) else hashlib.sha256(body).hexdigest()
+
+
+class _ReceiptCaptureCheckpoint:
+    """原归档锁下一个 owner 保留一个请求。成员正文按叶追加，进度页仅写小型身份与证明。"""
+
+    def __init__(self, paths, owner_root, config):
+        self.paths, self.owner_root, self.config = paths, owner_root, config
+        self.state = {}
+        self.generation = None
+
+    def load(self):
+        try:
+            snapshot = read_bytes_snapshot_beneath(self.owner_root, (*_RECEIPT_CAPTURE_DIRECTORY, _RECEIPT_CAPTURE_PLAN),
+                                                   max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
+        except (FileNotFoundError, ManagedFileReadLimitExceeded):
+            return
+        self.generation = _snapshot_generation(snapshot)
+        if snapshot is not None:
+            try:
+                state = json.loads(snapshot.content)
+                if isinstance(state, dict) and require_schema_generation(state) == 1:
+                    self.state = state
+            except (ValueError, UnicodeDecodeError):
+                return
+
+    def _root_identity(self):
+        gateway = directory_generation(self.paths.root)
+        owner = directory_generation(self.owner_root)
+        return [list(owner[:2]), list(gateway[:2])] if gateway is not None and owner is not None else None
+
+    def progress(self):
+        request, bodies = self.state.get('request'), self.state.get('bodies')
+        proof = self.state.get('archive_proof', {})
+        records = proof.get('records', {}) if isinstance(proof, dict) else None
+        if not isinstance(request, str) or not isinstance(bodies, dict) or not isinstance(records, dict):
+            return None
+        return {'request': request, 'captured_members': len(bodies),
+                'verified_members': len(records),
+                'fingerprint': hashlib.sha256(json.dumps(self.state, sort_keys=True).encode()).hexdigest()}
+
+    def restore(self, locator, retirements, before):
+        state = self.state
+        name = state.get('request')
+        if (state.get('roots') != self._root_identity() or not isinstance(name, str)
+                or not name.endswith('.json') or Path(name).name != name):
+            return None, None
+        canonical = self.paths.terminal / name
+        try:
+            observed = _receipt_members(self.paths, canonical)
+            bundle = (_read_receipt_retirement(self.paths, retirements, canonical)
+                      if state.get('retirement') else _ReceiptBundle(canonical, members=observed))
+            members = {relative: _receipt_generation_from_json(value)
+                       for relative, value in state['members'].items()}
+            if (bundle is None or bundle.members != members or not _receipt_retirement_current(bundle, observed)
+                    or observed[canonical.relative_to(self.paths.root).as_posix()] is None):
+                return canonical, None
+            bundle.row = state.get('terminal')
+            if bundle.retirement is None:
+                for relative, leaf in zip(members, _RECEIPT_CAPTURE_MEMBERS):
+                    body = state['bodies'].get(relative)
+                    if body is not None and members[relative] is not None:
+                        size, digest = body
+                        parts = (*_RECEIPT_CAPTURE_DIRECTORY, leaf)
+                        generation = _receipt_generation_at(self.owner_root, parts)
+                        if (generation is None or type(size) is not int or not 0 <= size <= _RECEIPT_MAX_FILE_BYTES
+                                or not isinstance(digest, str) or not re.fullmatch(r'[a-f0-9]{64}', digest)):
+                            return canonical, None
+                        bundle.captured[relative] = _StagedReceiptBody(self.owner_root, parts, size, digest, generation)
+                if bundle.weight > _RECEIPT_MAX_SEGMENT_BYTES // 2:
+                    return canonical, None
+                if canonical.relative_to(self.paths.root).as_posix() not in bundle.captured:
+                    return canonical, None
+                if not _receipt_source_eligible(self.paths, bundle, before):
+                    return canonical, None
+            proof = state.get('archive_proof')
+            if locator is not None and proof:
+                bundle.archive_generation = tuple(map(_receipt_generation_from_json, proof['generation']))
+                bundle.records = {relative: tuple(row) for relative, row in proof['records'].items()
+                                  if relative in members and members[relative] is not None}
+                bundle.segments = {segment: _receipt_generation_from_json(generation)
+                                   for segment, generation in proof['segments'].items()}
+                if not self._proof_matches_sources(bundle) or not _receipt_archive_proof_current(
+                        self.paths, locator, bundle, _receipt_archive_generation(self.paths)):
+                    bundle.discard_archive_proof()
+        except (AttributeError, DataCorruptionError, IndexError, KeyError, TypeError, ValueError):
+            # 暂存是可再建的前像，格式损坏时保留原件并让后续扫描重新读取。
+            return canonical, None
+        return canonical, bundle
+
+    @staticmethod
+    def _proof_matches_sources(bundle):
+        if {row[0] for row in bundle.records.values()} != set(bundle.segments):
+            return False
+        if bundle.retirement is not None:
+            return all(bundle.retirement['records'].get(relative) == list(row)
+                       for relative, row in bundle.records.items())
+        return all(relative in bundle.captured and _captured_receipt_digest(bundle.captured[relative]) == row[3]
+                   for relative, row in bundle.records.items())
+
+    def save(self, bundle):
+        from ..user_space.owner_quota import (
+            OwnerQuotaChange,
+            OwnerQuotaLockContention,
+            OwnerQuotaUnavailable,
+            RetainedCopyHeadroom,
+            owner_quota_enforcer_from_policy,
+        )
+
+        state, writes, keep = {}, {}, set()
+        if bundle is not None:
+            members = json.loads(json.dumps(bundle.members))
+            prefix = {'schema_generation': 1, 'request': bundle.canonical.name, 'roots': self._root_identity(),
+                      'members': members, 'retirement': bundle.retirement is not None}
+            same_source = all(self.state.get(key) == value for key, value in prefix.items())
+            prior = self.state.get('bodies', {}) if same_source else {}
+            bodies = {}
+            if bundle.retirement is None:
+                for relative, leaf in zip(members, _RECEIPT_CAPTURE_MEMBERS):
+                    if relative in bundle.captured:
+                        keep.add(leaf)
+                        body_info = prior.get(relative)
+                        if body_info is None:
+                            body = bundle.captured[relative]
+                            body_info = [len(body), _captured_receipt_digest(body)]
+                            writes[leaf] = _captured_receipt_bytes(body)
+                        bodies[relative] = body_info
+            state = {**prefix, 'bodies': bodies}
+            if bundle.row is not None:
+                # 只保留准入需要的小型结构字段，冷恢复不反复打开大型终态正文。
+                state['terminal'] = {field: bundle.row.get(field) for field in (
+                    'id', 'schema_version', 'turn_phase', 'status', 'completed_at',
+                )}
+                state['terminal'].update((field, bool(bundle.row.get(field)))
+                                         for field in _RECEIPT_PENDING_TERMINAL_FIELDS)
+                if supports_sealed_chunk_replay(bundle.row):
+                    state['terminal']['client_capabilities'] = {
+                        'chunk_replay_protocol': bundle.row['client_capabilities']['chunk_replay_protocol'],
+                    }
+            if bundle.archive_generation and bundle.records:
+                state['archive_proof'] = json.loads(json.dumps({'generation': bundle.archive_generation,
+                                                               'records': bundle.records, 'segments': bundle.segments}))
+            keep.add(_RECEIPT_CAPTURE_PLAN)
+            if state != self.state:
+                writes[_RECEIPT_CAPTURE_PLAN] = json.dumps(state, separators=(',', ':')).encode()
+        directory_path = self.owner_root.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)
+        removals = []
+        try:
+            directory = open_directory_beneath(self.owner_root, _RECEIPT_CAPTURE_DIRECTORY, require_dir_fd=True)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                removals = [name for name in (_RECEIPT_CAPTURE_TEMP, _RECEIPT_CAPTURE_PLAN, *_RECEIPT_CAPTURE_MEMBERS)
+                            if name not in keep and _receipt_leaf_generation(directory, name, ()) is not None]
+            finally:
+                os.close(directory)
+        if not (writes or removals):
+            return None
+        changes = [OwnerQuotaChange(directory_path / name, None) for name in removals]
+        if writes and _RECEIPT_CAPTURE_TEMP not in removals:
+            changes.append(OwnerQuotaChange(directory_path / _RECEIPT_CAPTURE_TEMP, None))
+        changes.extend(OwnerQuotaChange(directory_path / name, len(body)) for name, body in writes.items())
+        try:
+            gate = owner_quota_enforcer_from_policy(self.owner_root, config=self.config)
+            with gate.admission(blocking=False) as admission:
+                admission.check(changes, retained_copy=bool(writes), reclaimable=not writes,
+                                staging_bytes=sum(map(len, writes.values())))
+                self._commit(writes, removals)
+        except RetainedCopyHeadroom:
+            return 'retained_copy_headroom'
+        except OwnerQuotaLockContention:
+            return 'owner_quota_busy'
+        except OwnerQuotaUnavailable as error:
+            return error.reason_code or 'owner_quota_unavailable'
+        self.state = state
+        self.generation = _receipt_generation_at(self.owner_root, (*_RECEIPT_CAPTURE_DIRECTORY, _RECEIPT_CAPTURE_PLAN))
+        return None
+
+    def _commit(self, writes, removals):
+        directory = open_directory_beneath(self.owner_root, _RECEIPT_CAPTURE_DIRECTORY, create=bool(writes),
+                                           mode=0o700, require_dir_fd=True)
+        try:
+            plan = writes.get(_RECEIPT_CAPTURE_PLAN)
+            bodies = {name: body for name, body in writes.items() if name != _RECEIPT_CAPTURE_PLAN}
+            # 改写任何旧成员前先取消旧检查点的可见性。热原件及段仍由原归档协议保留。
+            if any(_receipt_leaf_generation(directory, name, ()) is not None for name in bodies):
+                if _receipt_leaf_generation(directory, _RECEIPT_CAPTURE_PLAN, ()) is not None:
+                    os.unlink(_RECEIPT_CAPTURE_PLAN, dir_fd=directory)
+                    os.fsync(directory)
+            for name in removals:
+                if _receipt_leaf_generation(directory, name, ()) is not None:
+                    os.unlink(name, dir_fd=directory)
+            for name, body in bodies.items():
+                _write_receipt_capture_leaf(directory, name, body)
+            if bodies:
+                os.fsync(directory)
+            if plan is not None:
+                _write_receipt_capture_leaf(directory, _RECEIPT_CAPTURE_PLAN, plan)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+
+
 def _capture_receipt_bundle(paths, bundle, before, deadline):
     from .io import validated_gateway_request_fingerprint
 
@@ -1188,7 +1462,83 @@ def _publish_first_flat_locator(paths, rows):
         temporary.unlink(missing_ok=True)
 
 
-def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_locator=False):
+def _recover_unpublished_receipt_rows(existing, encoded, groups):
+    """只认当前热前像逐字节完整覆盖的悬空请求组，保留原段物理位置。"""
+    offset, recovered, seen = 0, [], set()
+    while offset < len(existing):
+        first_end = existing.find(b'\n', offset, offset + 2 * _RECEIPT_MAX_FILE_BYTES)
+        try:
+            key = json.loads(existing[offset:first_end])['request_id'] if first_end != -1 else None
+            start, end, rows = groups[key]
+        except (KeyError, TypeError, ValueError) as error:
+            raise DataCorruptionError('gateway_archive_unindexed_segment_source_unconfirmed') from error
+        if key in seen or not existing.startswith(encoded[start:end], offset):
+            raise DataCorruptionError('gateway_archive_unindexed_segment_source_unconfirmed')
+        seen.add(key)
+        recovered.extend((relative, segment, position - start + offset, length, digest)
+                         for relative, segment, position, length, digest in rows)
+        offset += end - start
+    if not recovered:
+        raise DataCorruptionError('gateway_archive_unindexed_segment_empty')
+    return recovered
+
+
+def _read_receipt_publication_intent(paths, sequence):
+    raw = read_bytes_beneath(paths.root, _RECEIPT_PUBLICATION_INTENT, max_bytes=_RECEIPT_MAX_FILE_BYTES,
+                             require_dir_fd=True)
+    if raw is None:
+        return None
+    intent = json.loads(raw)
+    require_schema_generation(intent)
+    if intent['sequence'] != sequence:
+        return None
+    name = _receipt_segment_parts(intent['segment'])[-1]
+    if int(_RECEIPT_SEGMENT_NAME.fullmatch(name)[1]) != sequence:
+        raise DataCorruptionError('gateway_archive_publication_intent_sequence_conflict')
+    return intent
+
+
+def _recover_planned_receipt_rows(paths, existing, intent, before):
+    from .io import try_gateway_turn_transition
+
+    if hashlib.sha256(existing).hexdigest() != intent['sha256']:
+        raise DataCorruptionError('gateway_archive_unindexed_segment_digest_changed')
+    rows, members_seen, terminal_rows = [], {}, {}
+    offset = 0
+    for line in existing.splitlines(keepends=True):
+        if not line.endswith(b'\n') or len(line) > 2 * _RECEIPT_MAX_FILE_BYTES:
+            raise DataCorruptionError('gateway_archive_unindexed_segment_record_invalid')
+        record = json.loads(line)
+        require_schema_generation(record)
+        key, relative, digest = record['request_id'], record['path'], record['digest']
+        if not isinstance(key, str) or not key or Path(key).name != key or key in ('.', '..'):
+            raise DataCorruptionError('gateway_archive_unindexed_segment_request_invalid')
+        members = members_seen.setdefault(key, set())
+        if relative in members:
+            raise DataCorruptionError('gateway_archive_unindexed_segment_member_repeated')
+        members.add(relative)
+        terminal = paths.terminal / f'{key}.json'
+        if relative == terminal.relative_to(paths.root).as_posix():
+            terminal_rows[key] = json.loads(base64.b64decode(record['body'], validate=True))
+        rows.append((relative, intent['segment'], offset, len(line), digest))
+        offset += len(line)
+    if not rows or not (set(members_seen) == set(terminal_rows) == set(intent['sources'])):
+        raise DataCorruptionError('gateway_archive_unindexed_segment_members_incomplete')
+    # 这一页在第一次发表时已受原件条数与段上限约束。重试沿原来的精确分区和页边界收尾。
+    for key, saved in intent['sources'].items():
+        members = {relative: _receipt_generation_from_json(value) for relative, value in saved.items()}
+        bundle = _ReceiptBundle(paths.terminal / f'{key}.json', row=terminal_rows[key], members=members)
+        with try_gateway_turn_transition(paths, key) as acquired:
+            if not acquired:
+                raise BlockingIOError(errno.EAGAIN, 'gateway_archive_unindexed_segment_source_busy')
+            if (members_seen[key] != {relative for relative, value in members.items() if value is not None}
+                    or _receipt_members(paths, bundle.canonical) != members
+                    or not _receipt_source_eligible(paths, bundle, before)):
+                raise DataCorruptionError('gateway_archive_unindexed_segment_source_changed')
+    return rows
+
+
+def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_time=None, certify_locator=False):
     manifest_path = paths.root / 'archive' / 'receipts-manifest.json'
     manifest = _read_receipt_manifest(paths) or {'schema_generation': 1, 'next_seq': 1, 'segment_count': 0}
     sequence = manifest['next_seq']
@@ -1196,16 +1546,26 @@ def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_loc
         raise DataCorruptionError('gateway_archive_sequence_invalid')
     month = datetime.fromtimestamp(partition_time, timezone.utc).strftime('%Y%m') if partition_time is not None else ''
     ranges = _receipt_partition_ranges(manifest, sequence)
-    if month != (ranges[-1][1] if ranges else ''):
-        manifest['partition_ranges'] = [*ranges, [sequence, month]]
     segment = _receipt_segment_name(sequence, month)
     parts = _receipt_segment_parts(segment)
-    try:
+    intent = _read_receipt_publication_intent(paths, sequence)
+    existing = None
+    if intent is not None:
+        original_parts = _receipt_segment_parts(intent['segment'])
+        existing = read_bytes_beneath(paths.root, original_parts, max_bytes=_RECEIPT_MAX_SEGMENT_BYTES,
+                                      require_dir_fd=True)
+        if existing is not None:
+            segment, parts = intent['segment'], original_parts
+            month = parts[-2] if len(parts) > 2 else ''
+        else:
+            intent = None
+    if existing is None:
         existing = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_SEGMENT_BYTES, require_dir_fd=True)
-    except FileNotFoundError:
-        existing = None
-    encoded, index_rows = bytearray(), []
+    if month != (ranges[-1][1] if ranges else ''):
+        manifest['partition_ranges'] = [*ranges, [sequence, month]]
+    encoded, index_rows, groups = bytearray(), [], {}
     for key, bundle in bundles:
+        start, first_row = len(encoded), len(index_rows)
         for relative, body in bundle:
             digest = hashlib.sha256(body).hexdigest()
             record = {'schema_generation': 1, 'path': relative, 'request_id': key, 'digest': digest,
@@ -1213,11 +1573,24 @@ def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_loc
             line = (json.dumps(record, ensure_ascii=False, separators=(',', ':')) + '\n').encode()
             index_rows.append((relative, segment, len(encoded), len(line), digest))
             encoded.extend(line)
+        groups[key] = (start, len(encoded), index_rows[first_row:])
     if len(encoded) > _RECEIPT_MAX_SEGMENT_BYTES:
         raise ValueError('gateway_receipt_segment_budget_exceeded')
+    recovering = existing is not None
     if existing is not None and existing != bytes(encoded):
-        raise DataCorruptionError('gateway_archive_unindexed_segment_conflict')
+        if intent is not None and source_proof is not None:
+            index_rows = _recover_planned_receipt_rows(paths, existing, intent, source_proof[0])
+        else:
+            index_rows = _recover_unpublished_receipt_rows(existing, encoded, groups)
+        encoded = existing
     if existing is None:
+        if source_proof is not None:
+            intent = {'schema_generation': 1, 'sequence': sequence, 'segment': segment,
+                      'sha256': hashlib.sha256(encoded).hexdigest(), 'sources': source_proof[1]}
+            ledger = json.dumps(intent, separators=(',', ':')).encode()
+            if len(ledger) > _RECEIPT_MAX_FILE_BYTES:
+                raise ValueError('gateway_archive_publication_intent_budget_exceeded')
+            write_bytes_atomic_beneath(paths.root, _RECEIPT_PUBLICATION_INTENT, ledger)
         write_bytes_atomic_beneath(paths.root, parts, bytes(encoded))
     published = read_bytes_snapshot_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_SEGMENT_BYTES, require_dir_fd=True)
     if published is None or published.content != encoded:
@@ -1228,6 +1601,9 @@ def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_loc
     first_flat = not witnessed and sequence == 1
     connection = None if first_flat else _receipt_index(paths, writable=True)
     try:
+        if recovering and connection is not None and any(_receipt_locator_row(connection, relative) is not None
+                                                         for relative, *_ in index_rows):
+            raise DataCorruptionError('gateway_archive_unindexed_segment_locator_conflict')
         manifest['segment_count'] = manifest.get('segment_count', 0) + 1
         manifest['last_segment'] = {'name': segment, 'bytes': len(encoded), 'records': len(index_rows),
                                    'sha256': hashlib.sha256(encoded).hexdigest()}
@@ -1243,6 +1619,7 @@ def _publish_receipt_segment(paths, bundles, *, partition_time=None, certify_loc
     finally:
         if connection is not None:
             connection.close()
+    # 只保留最后一份固定位置的发表意图。manifest 前移后旧意图自然失效，下次发表原子替换。
     return _receipt_archive_generation(paths), segment, _snapshot_generation(published), index_rows
 
 
@@ -1254,6 +1631,11 @@ def _receipt_archive_generation(paths):
 def _receipt_locator_row(locator, relative):
     with closing(locator.execute(_RECEIPT_ROW_SQL, (relative,))) as cursor:
         return cursor.fetchone()
+
+
+def _receipt_has_locator_rows(locator, bundle):
+    return locator is not None and any(_receipt_locator_row(locator, relative) is not None
+                                       for relative in bundle.captured)
 
 
 def _receipt_archive_proof_current(paths, locator, bundle, archive_generation):
@@ -1304,7 +1686,7 @@ def _read_receipt_retirement(paths, retirements, canonical):
     if (set(members) != paths_allowed or set(records) != present or terminal not in present
             or not targets or targets[-1] != terminal or not set(targets) <= present):
         raise DataCorruptionError('gateway_archive_retirement_members_invalid')
-    generations = {relative: (tuple(map(tuple, value[0])), value[1], value[2]) if value is not None else None
+    generations = {relative: _receipt_generation_from_json(value)
                    for relative, value in members.items()}
     return _ReceiptBundle(canonical, members=generations, retirement=plan)
 
@@ -1315,7 +1697,7 @@ def _publish_receipt_retirements(paths, locator, retirements, cleanup):
         if bundle.retirement is not None:
             continue
         records = {relative: _receipt_locator_row(locator, relative) for relative in bundle.captured}
-        if any(row is None or hashlib.sha256(bundle.captured[relative]).hexdigest() != row[3]
+        if any(row is None or _captured_receipt_digest(bundle.captured[relative]) != row[3]
                for relative, row in records.items()):
             raise DataCorruptionError('gateway_archive_retirement_source_not_committed')
         terminal = bundle.canonical.relative_to(paths.root).as_posix()
@@ -1384,7 +1766,8 @@ def _bundle_already_sealed(paths, locator, bundle, deadline):
             bundle.segments[row[0]] = _receipt_generation(paths, parts)
         # 单条记录有既定 2 MiB 上限；本拍已准入，不在摘要算完后丢掉工作。
         sealed = _read_sealed_receipt_row(paths, relative, row, deadline=None)
-        if bundle.retirement is None and sealed != value:
+        if (bundle.retirement is None
+                and (len(sealed) != len(value) or _captured_receipt_digest(value) != row[3])):
             return False
         bundle.records[relative] = row
     return True
@@ -1501,21 +1884,31 @@ def _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, 
                 retirements.executemany('DELETE FROM retirements WHERE request_id=?', ((key,) for key in finalized))
 
 
-def _receipt_publishable_prefix(paths, scan, before, deadline, resumed):
+def _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_loose, result):
     from .io import try_gateway_turn_transition
 
-    if not resumed:
-        ready, scan.staged = scan.staged, []
-        return ready
     ready, examined = [], 0
     for bundle in scan.staged:
         if time.monotonic() >= deadline:
             break
+        try:
+            with try_gateway_turn_transition(paths, bundle.key) as acquired:
+                if (acquired and _receipt_source_eligible(paths, bundle, before)
+                        and _receipt_members(paths, bundle.canonical) == bundle.members):
+                    # 暂存可以跨进程。只以原归档锁内当前段、定位和逐成员正文裁决是否已发表。
+                    if not _receipt_has_locator_rows(locator, bundle):
+                        ready.append(bundle)
+                    elif _bundle_already_sealed(paths, locator, bundle, deadline):
+                        if remove_loose:
+                            scan.cleanup.append(bundle)
+                    else:
+                        _receipt_deferral(result, bundle.key, bundle.canonical.relative_to(paths.root).as_posix(),
+                                          'receipt_archive_coverage_conflict')
+        except BlockingIOError:
+            if time.monotonic() >= deadline:
+                break
+            raise
         examined += 1
-        with try_gateway_turn_transition(paths, bundle.key) as acquired:
-            if (acquired and _receipt_source_eligible(paths, bundle, before)
-                    and _receipt_members(paths, bundle.canonical) == bundle.members):
-                ready.append(bundle)
     del scan.staged[:examined]
     return ready
 
@@ -1534,7 +1927,8 @@ def _bind_published_receipt_proof(publishing, publication):
 def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128, max_ms: float = 50,
                                 max_bytes: int = 4 * 1_048_576, remove_loose: bool = True, rebuild_only: bool = False,
                                 resume_after: str = '', partition_time: float | None = None,
-                                staging_time: float | None = None, deadline: float | None = None) -> dict:
+                                staging_time: float | None = None, deadline: float | None = None,
+                                owner_root: Path | None = None, quota_config=None) -> dict:
     """先恢复已提交段的索引，再按原目录锚点发现、封存及退休有界回执页。"""
     if (type(max_entries) is not int or max_entries < 1 or type(max_bytes) is not int or max_bytes < 1
             or type(max_ms) not in (int, float) or not math.isfinite(max_ms) or max_ms <= 0
@@ -1546,7 +1940,12 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
     deadline = local_deadline if deadline is None else min(local_deadline, deadline)
     if time.monotonic() >= deadline:
         return result
-    if not paths.terminal.is_dir() and not (paths.root / 'archive' / 'receipts-manifest.json').exists():
+    owner_root = paths.root if owner_root is None else Path(owner_root)
+    if not paths.root.absolute().is_relative_to(owner_root.absolute()):
+        raise ValueError('gateway_archive_capture_owner_root_mismatch')
+    checkpoint = _ReceiptCaptureCheckpoint(paths, owner_root, quota_config)
+    if (not paths.terminal.is_dir() and not (paths.root / 'archive' / 'receipts-manifest.json').exists()
+            and not os.path.lexists(owner_root.joinpath(*_RECEIPT_CAPTURE_DIRECTORY))):
         return {**result, 'complete': True, 'resume_after': ''}
     anchor = paths.root / 'archive' / 'receipts-maintenance'
     with locked_json_path(anchor, blocking=False), ExitStack() as resources:
@@ -1564,51 +1963,113 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     return result
                 raise
         if rebuild_only or not paths.terminal.is_dir():
+            if not paths.terminal.is_dir():
+                reason = checkpoint.save(None)
+                if reason:
+                    return {**result, 'continuation_deferred_reason': reason}
             return {**result, 'complete': True, 'resume_after': ''}
         identity = str(paths.root.absolute())
         with _RECEIPT_SCANS_LOCK:
             scan = _RECEIPT_SCANS.pop(identity, None)
-        if scan is None:
-            scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), resume_after)
         examined, removed = [], set()
-        resumed_publication = bool(scan.staged)
         try:
+            checkpoint.load()
+            if scan is not None and scan.checkpoint_generation != checkpoint.generation:
+                scan.close()
+                scan = None
             retirements = None
             retirement_exists = os.path.lexists(anchor.parent / _RECEIPT_RETIREMENT_DB)
+            if remove_loose and retirement_exists:
+                retirements = resources.enter_context(closing(_open_receipt_retirements(paths)))
+            if scan is None:
+                scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), resume_after)
+                canonical, bundle = checkpoint.restore(locator, retirements, before)
+                if bundle is not None:
+                    scan.reopened = canonical.name
+                    if bundle.retirement is not None:
+                        scan.cleanup.append(bundle)
+                    else:
+                        scan.pending, scan.source = canonical, bundle
+                else:
+                    # 重捕获时必须重写失效叶，不能凭旧进度页跳过原已记账的成员。
+                    checkpoint.state = {}
             if not remove_loose:
                 scan.cleanup.clear()
-            elif retirement_exists:
-                retirements = resources.enter_context(closing(_open_receipt_retirements(paths)))
             if scan.cleanup and not scan.staged and scan.cleanup[0].retirement is not None:
                 _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, result, removed)
+            resumed_publication = bool(scan.staged)
             if not (scan.cleanup or scan.staged or scan.finished):
                 _discover_receipt_bundles(paths, locator, retirements, scan, before, max_entries, max_bytes, deadline,
                                           remove_loose, result, examined)
-            publishing = (_receipt_publishable_prefix(paths, scan, before, deadline, resumed_publication)
-                          if scan.staged and time.monotonic() < deadline else [])
-            if publishing:
-                bundles = [(bundle.key, list(bundle.captured.items())) for bundle in publishing]
-                if partition_time is None and staging_time is None:
-                    publication = _publish_receipt_segment(paths, bundles)
+            publishing = []
+            if scan.staged and time.monotonic() < deadline:
+                if resumed_publication:
+                    publishing = _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_loose, result)
                 else:
-                    publication = _publish_receipt_segment(paths, bundles, partition_time=partition_time,
+                    # 本片发现已在同一归档锁中核完整来源和 locator。跨片候选才需要重新领取这些证明。
+                    publishing, scan.staged = scan.staged, []
+            published_now = set()
+            if publishing:
+                bundles = [(bundle.key, [(relative, _captured_receipt_bytes(body))
+                                         for relative, body in bundle.captured.items()]) for bundle in publishing]
+                source_proof = before, {bundle.key: bundle.members for bundle in publishing}
+                if partition_time is None and staging_time is None:
+                    publication = _publish_receipt_segment(paths, bundles, source_proof)
+                else:
+                    publication = _publish_receipt_segment(paths, bundles, source_proof, partition_time=partition_time,
                                                            certify_locator=staging_time is not None)
-                result['archived_requests'] = len(bundles)
+                result['archived_requests'] = len(publishing)
+                if publication is not None:
+                    published_paths = {row[0] for row in publication[3]}
+                    terminal_parent = paths.terminal.relative_to(paths.root)
+                    result['archived_requests'] = sum(Path(relative).parent == terminal_parent
+                                                      for relative in published_paths)
+                    committed, deferred = [], []
+                    for bundle in publishing:
+                        terminal = bundle.canonical.relative_to(paths.root).as_posix()
+                        (committed if terminal in published_paths else deferred).append(bundle)
+                    scan.staged[:0] = deferred
+                    publishing = committed
                 if remove_loose:
                     _bind_published_receipt_proof(publishing, publication)
                     scan.cleanup.extend(publishing)
-            if scan.cleanup and not scan.staged and time.monotonic() < deadline:
+                    if publication is not None:
+                        published_now = {bundle.key for bundle in publishing}
+            if scan.cleanup and (published_now or not scan.staged and time.monotonic() < deadline):
                 if locator is None:
                     locator = resources.enter_context(closing(_receipt_index(paths, writable=True)))
                 if retirements is None:
                     retirements = resources.enter_context(closing(_open_receipt_retirements(paths)))
+                # 发表已准入这一有界页。立即发稳原退役账，避免到期时再为已发表回执写一套副本。
                 _publish_receipt_retirements(paths, locator, retirements, scan.cleanup)
-                _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, result, removed)
+                if not scan.staged and time.monotonic() < deadline:
+                    _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, result, removed)
             pending = bool(scan.staged or scan.cleanup or scan.pending is not None)
-            result['complete'] = scan.finished and not scan.seeking and not pending
-            if not pending:
+            scan.retired_in_pass |= bool(removed)
+            if scan.finished and scan.confirm_directory_end and not pending and scan.retired_in_pass:
+                # APFS 等文件系统的旧位置在退役 unlink 后可能提前 EOF。另启有界确认，不能把旧锚点当已覆盖。
+                scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), '')
+                result['directory_confirmation_pending'] = True
+            elif not pending:
                 scan.anchor = next((name for name in reversed(examined) if name not in removed), scan.anchor)
+            result['complete'] = scan.finished and not scan.seeking and not pending
             result['resume_after'] = '' if scan.finished and not pending else scan.seeking or scan.anchor
+            unfinished = next((bundle for bundle in (
+                scan.cleanup[0] if scan.cleanup else None,
+                scan.staged[0] if scan.staged else None,
+                scan.source,
+            ) if bundle is not None and bundle.key not in published_now
+                               and (bundle.captured or bundle.retirement is not None)), None)
+            reason = checkpoint.save(unfinished)
+            progress = checkpoint.progress()
+            if progress is not None:
+                result['continuation'] = progress
+            if reason:
+                result.update(complete=False, continuation_deferred_reason=reason)
+                # 未准入的内存高水位不能成为下一拍的恢复权威。
+                scan.close()
+                return result
+            scan.checkpoint_generation = checkpoint.generation
             if not scan.finished or pending:
                 with _RECEIPT_SCANS_LOCK:
                     _RECEIPT_SCANS[identity] = scan
@@ -1618,11 +2079,25 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
             else:
                 scan.close()
         except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
-            scan.close()
+            if scan is not None:
+                scan.close()
             raise
+        except _ReceiptCaptureChanged:
+            if scan is not None:
+                scan.close()
+            reason = checkpoint.save(None)
+            result.update(complete=False, resume_after=resume_after,
+                          continuation_deferred_reason=reason or 'receipt_capture_body_changed')
         except Exception as exc:
-            scan.close()
-            result['errors'].append({'error_type': type(exc).__name__, 'side_effects_unknown': True})
+            if scan is not None:
+                scan.close()
+            error = {'error_type': type(exc).__name__, 'side_effects_unknown': True,
+                     'next_action': 'check receipt source and archive publication before retrying maintenance'}
+            if isinstance(exc, DataCorruptionError):
+                error['reason'] = str(exc)
+            elif isinstance(exc, OSError):
+                error['errno'] = exc.errno
+            result['errors'].append(error)
             result.update(complete=False, resume_after=resume_after)
     return result
 
@@ -1639,17 +2114,23 @@ def _discover_receipt_bundles(paths, locator, retirements, scan, before, max_ent
         if (scan.staged or scan.cleanup) and time.monotonic() >= discovery_deadline:
             break
         try:
+            pending = scan.pending is not None
             entry = next(scan)
-        except StopIteration:
+        except StopIteration as exhausted:
             scan.finished = True
+            scan.confirm_directory_end = exhausted.value is True
             scan.close()
             break
-        if scan.seeking:
+        if scan.seeking and not pending:
             resume_entries += 1
             if entry.name == scan.seeking:
                 scan.seeking = ''
             continue
         seen_entries += 1
+        if not pending and entry.name == scan.reopened:
+            scan.reopened = None
+            examined.append(entry.name)
+            continue
         if not entry.name.endswith('.json'):
             examined.append(entry.name)
             continue
@@ -1674,10 +2155,17 @@ def _discover_receipt_bundles(paths, locator, retirements, scan, before, max_ent
                     scan.cleanup.append(retirement)
                     examined.append(entry.name)
                     continue
-                if not _capture_receipt_bundle(paths, bundle, before, deadline):
+                if (not _capture_receipt_bundle(paths, bundle, before, deadline)
+                        or _receipt_members(paths, canonical) != bundle.members):
                     examined.append(entry.name)
                     continue
-                already_sealed = _bundle_already_sealed(paths, locator, bundle, deadline)
+                has_locator_rows = _receipt_has_locator_rows(locator, bundle)
+                already_sealed = has_locator_rows and _bundle_already_sealed(paths, locator, bundle, deadline)
+                if has_locator_rows and not already_sealed:
+                    _receipt_deferral(result, bundle.key, canonical.relative_to(paths.root).as_posix(),
+                                      'receipt_archive_coverage_conflict')
+                    examined.append(entry.name)
+                    continue
         except _ReceiptSourceDeferred as deferred:
             _receipt_deferral(result, deferred.request_id, deferred.relative, deferred.reason)
             examined.append(entry.name)

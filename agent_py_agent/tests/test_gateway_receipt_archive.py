@@ -2,10 +2,16 @@
 # 模块用途: 验证终态分段可回读、欠账保护、预算和提交前原件保留。
 from __future__ import annotations
 
+import base64
+import errno
+import hashlib
 import json
+import sqlite3
+import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack
+from contextlib import ExitStack, closing, contextmanager
 from functools import partial
+from multiprocessing import get_context
 from threading import Event
 
 import pytest
@@ -154,6 +160,44 @@ def test_gateway_receipt_archive_small_budget_progresses(tmp_path):
     assert all(read_json_file(paths.responses / f'{key}.json')['id'] == key for key in ('one', 'two', 'three'))
 
 
+def test_gateway_receipt_archive_rechecks_native_eof_after_own_unlink(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    first = _settled_show_prompt(paths, 'first', 'first prompt', 50)
+    second = _settled_show_prompt(paths, 'second', 'second prompt', 60)
+    expected = _receipt_members_bytes(paths, (*first, *second))
+    read_page = archive.directory_page
+    split_cookie = json.dumps({'offset': 1, 'tail': ''})
+    split = stale_eof = False
+
+    def eof_after_retiring_first_page(directory, cookie='', **options):
+        nonlocal split, stale_eof
+        if directory == paths.terminal:
+            if not split:
+                names, _, _ = read_page(directory, cookie, **options)
+                assert first[0].name in names and second[0].name in names
+                split = True
+                return (first[0].name,), split_cookie, False
+            if cookie == split_cookie:
+                assert not stale_eof and not first[0].exists() and second[0].exists()
+                stale_eof = True
+                return (), json.dumps({'offset': 2, 'tail': ''}), True
+        return read_page(directory, cookie, **options)
+
+    monkeypatch.setattr(archive, 'directory_page', eof_after_retiring_first_page)
+    clock = time.monotonic()
+    monkeypatch.setattr(time, 'monotonic', lambda: clock)
+    cursor, retired = '', 0
+    for _ in range(8):
+        report = _sealer()(paths, before=100, max_entries=1, max_ms=25, resume_after=cursor)
+        assert report['errors'] == []
+        cursor = report['resume_after']
+        retired += report['sealed_requests']
+        if report['complete']:
+            break
+    assert stale_eof and report['complete'] and retired == 2
+    _assert_receipts_retired(paths, expected)
+
+
 # LLM: 发布段失败时原件与投影必须保留，不能先unlink再尝试写归档。
 # 函数用途: 验证备份/索引未成功提交前无破坏性删除。
 def test_gateway_receipt_archive_failed_segment_write_keeps_loose(tmp_path, monkeypatch):
@@ -247,7 +291,7 @@ def test_gateway_receipt_archive_rejects_staged_publication_after_a_newer_seal(t
     assert archive.lookup_sealed_receipt(paths, 'responses/request-a.json') == newest
 
 
-def _settled_show_prompt(paths, request_id, compiled_prompt, estimate):
+def _settled_show_prompt(paths, request_id, compiled_prompt, estimate, *, completed_at=1):
     from agent_py_agent.agent.agent_core.models import AgentRunResult
     from agent_py_agent.agent.gateway_parts.request_execution import _update_response_from_result
 
@@ -255,7 +299,7 @@ def _settled_show_prompt(paths, request_id, compiled_prompt, estimate):
     final = 'x' * 2048
     result = AgentRunResult(compiled_prompt, final, 'fixture-model', 0, model_response=final,
                             prompt_token_estimate=estimate, model_output_tokens=683)
-    response = {'id': request_id, 'ok': True, 'status': 'done', 'ended_at': 1}
+    response = {'id': request_id, 'ok': True, 'status': 'done', 'ended_at': completed_at}
     _update_response_from_result(response, result, submitted)
     assert response['prompt'] == compiled_prompt
     terminal = _terminal_gateway_request_payload(request_id, submitted, response)
@@ -265,6 +309,258 @@ def _settled_show_prompt(paths, request_id, compiled_prompt, estimate):
         write_json_file_atomic(path, body)
     mark_gateway_terminal_projection_complete(paths, request_id, response)
     return (*members, archive._optional_receipt_paths(paths, members[0])[3])
+
+
+def _receipt_members_bytes(paths, members):
+    return {path.relative_to(paths.root).as_posix(): path.read_bytes() for path in members}
+
+
+def _assert_receipts_retired(paths, originals):
+    for relative, body in originals.items():
+        assert not (paths.root / relative).exists(), relative
+        assert archive.lookup_sealed_receipt(paths, relative) == body, relative
+
+
+def _charge_receipt_slice(scope, operation, cost_ms):
+    # 只在原操作成功返回后计时，让验证与发表仍经过真实文件和锁。
+    now = time.monotonic()
+    observed = []
+    original = getattr(archive, operation)
+
+    def charge(*args, **kwargs):
+        nonlocal now
+        outcome = original(*args, **kwargs)
+        if outcome is not None:
+            if operation == '_read_receipt_source':
+                observed.append(args[2])
+            elif operation == '_read_sealed_receipt_row':
+                observed.append(args[1])
+            now += cost_ms / 1000
+        return outcome
+
+    scope.setattr(time, 'monotonic', lambda: now)
+    scope.setattr(archive, operation, charge)
+    return observed
+
+
+@pytest.mark.parametrize('owner_count,slice_ms', [(33, 25), (500, 75)])
+@pytest.mark.parametrize('already_archived', [False, True], ids=['capture', 'verify'])
+def test_gateway_receipt_archive_rotating_owners_keep_member_progress(
+    tmp_path, monkeypatch, owner_count, slice_ms, already_archived,
+):
+    owners, originals = [], []
+    # 33 根保留 --show-prompt 大件负载，500 根用小件验证大量 owner 的续跑。
+    body = 'abc' * (750 * 1024 // 3) if owner_count == 33 else 'small prompt'
+    for index in range(owner_count):
+        paths = gateway_paths_from_root(tmp_path / f'owner-{index:03d}' / 'gateway')
+        members = _settled_show_prompt(paths, 'show-prompt', f'{index} {body}', 256_000)
+        owners.append(paths)
+        originals.append(_receipt_members_bytes(paths, members))
+        if already_archived:
+            report = _sealer()(paths, before=100, max_ms=1000, remove_loose=False)
+            assert report['archived_requests'] == 1 and report['errors'] == []
+
+    operation = '_read_sealed_receipt_row' if already_archived else '_read_receipt_source'
+    first_root = str(owners[0].root.absolute())
+    reports = [{'resume_after': '', 'complete': False} for _ in owners]
+    sealed, archived = [0] * owner_count, [0] * owner_count
+    with monkeypatch.context() as scope:
+        _charge_receipt_slice(scope, operation, slice_ms // 3 + 1)
+        for rotation in range(8):
+            for index, paths in enumerate(owners):
+                if reports[index]['complete']:
+                    continue
+                report = _sealer()(paths, before=100, max_ms=slice_ms, resume_after=reports[index]['resume_after'])
+                assert report['errors'] == [], (index, report)
+                reports[index] = report
+                sealed[index] += report['sealed_requests']
+                archived[index] += report['archived_requests']
+                if rotation == 0:
+                    assert not report['complete'] and sealed[index] == archived[index] == 0
+                    if index == 0:
+                        assert first_root in archive._RECEIPT_SCANS
+            if rotation == 0:
+                assert first_root not in archive._RECEIPT_SCANS and len(archive._RECEIPT_SCANS) <= 32
+            if all(report['complete'] for report in reports):
+                break
+    assert sum(sealed) == owner_count, (rotation, sum(sealed), reports[0])
+    assert all(report['complete'] for report in reports)
+    assert set(sealed) == {1} and set(archived) == {int(not already_archived)}
+    for paths, expected in zip(owners, originals, strict=True):
+        assert len(list(paths.receipt_archive.glob('receipts-seg-*.jsonl'))) == 1
+        _assert_receipts_retired(paths, expected)
+
+
+def _receipt_slice_process(root, connection):
+    paths = gateway_paths_from_root(root)
+    with connection:
+        while connection.poll(45):
+            command = connection.recv()
+            if command is None:
+                return
+            operation, cost_ms, options = command
+            with pytest.MonkeyPatch.context() as scope:
+                observed = _charge_receipt_slice(scope, operation, cost_ms) if operation else []
+                report = _sealer()(paths, **options)
+            connection.send((report, observed))
+
+
+@contextmanager
+def _spawn_receipt_worker(paths):
+    spawn = get_context('spawn')
+    parent, child = spawn.Pipe()
+    process = spawn.Process(target=_receipt_slice_process, args=(paths.root, child))
+
+    def call(operation=None, cost_ms=0, **options):
+        parent.send((operation, cost_ms, {'before': 100, **options}))
+        assert parent.poll(30), f'归档工作进程 {process.pid} 未返回切片结果'
+        return parent.recv()
+
+    with parent, child:
+        process.start()
+        child.close()
+        try:
+            yield process.pid, call
+        finally:
+            if process.is_alive():
+                parent.send(None)
+                process.join(5)
+            if process.is_alive():
+                process.kill()
+                process.join(5)
+            exit_code = process.exitcode
+            process.close()
+    assert exit_code == 0
+
+
+@pytest.mark.parametrize('transition', ['loose', 'source', 'new_member', 'archived', 'segment', 'locator'])
+def test_gateway_receipt_archive_reopens_member_progress_after_process_exit(tmp_path, transition):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    members = _settled_show_prompt(paths, 'show-prompt', 'older prompt', 100)
+    archived = transition in {'archived', 'segment', 'locator'}
+    if archived:
+        report = _sealer()(paths, before=100, max_ms=1000, remove_loose=False)
+        assert report['archived_requests'] == 1 and report['errors'] == []
+    operation = '_read_sealed_receipt_row' if archived else '_read_receipt_source'
+    with _spawn_receipt_worker(paths) as (first_pid, first_slice):
+        first, first_members = first_slice(operation, 14, max_ms=25)
+    assert len(first_members) == 2
+    assert not first['complete'] and first['errors'] == []
+    assert first['sealed_requests'] == first['archived_requests'] == 0
+
+    if transition == 'source':
+        previous = _receipt_members_bytes(paths, members)
+        _settled_show_prompt(paths, 'show-prompt', 'newer prompt', 101)
+        assert _receipt_members_bytes(paths, members) != previous
+    elif transition == 'new_member':
+        # 新出现的备选投影不改变原有终态、成功投影及回复的证明。
+        missing = paths.failed / members[0].name
+        write_json_file_atomic(missing, read_json_file(members[0]))
+        members = (*members, missing)
+    elif transition in {'segment', 'locator'}:
+        replaced = (next(paths.receipt_archive.glob('receipts-seg-*.jsonl')) if transition == 'segment'
+                    else paths.receipt_archive / 'receipts-index.sqlite3')
+        replacement = replaced.with_suffix('.replacement')
+        replacement.write_bytes(replaced.read_bytes())
+        replacement.replace(replaced)
+    expected = _receipt_members_bytes(paths, members)
+
+    sealed = published = 0
+    resumed_members = []
+    with _spawn_receipt_worker(paths) as (second_pid, next_slice):
+        assert second_pid != first_pid
+        report = first
+        for _ in range(8):
+            report, checked = next_slice(operation, 14, max_ms=25, resume_after=report['resume_after'])
+            assert report['errors'] == []
+            if not (report['archived_requests'] or report['sealed_requests']):
+                resumed_members.extend(checked)
+            sealed += report['sealed_requests']
+            published += report['archived_requests']
+            if report['complete']:
+                break
+    assert report['complete'] and sealed == 1 and published == int(not archived)
+    overlap = set(first_members).intersection(resumed_members)
+    if transition in {'loose', 'archived'}:
+        assert not overlap, (first_members, resumed_members)
+    else:
+        assert overlap == set(first_members), (first_members, resumed_members)
+    assert len(list(paths.receipt_archive.glob('receipts-seg-*.jsonl'))) == 1
+    _assert_receipts_retired(paths, expected)
+
+
+def test_gateway_receipt_archive_reopened_proof_cannot_retire_after_segment_conflict(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    members = _settled_show_prompt(paths, 'show-prompt', 'archived prompt', 100)
+    expected = _receipt_members_bytes(paths, members)
+    published = _sealer()(paths, before=100, max_ms=1000, remove_loose=False)
+    assert published['archived_requests'] == 1 and published['errors'] == []
+    with _spawn_receipt_worker(paths) as (_, first_slice):
+        first, verified = first_slice('_read_sealed_receipt_row', 14, max_ms=25)
+    assert len(verified) == 2 and not first['complete'] and first['errors'] == []
+
+    segment, = paths.receipt_archive.glob('receipts-seg-*.jsonl')
+    untouched = segment.read_bytes()
+    lines = untouched.splitlines(keepends=True)
+    first_row = json.loads(lines[0])
+    assert first_row['path'] in verified
+    broken = b'0' * 64
+    digest = first_row['digest'].encode()
+    assert digest != broken
+    lines[0] = lines[0].replace(digest, broken, 1)
+    segment.write_bytes(b''.join(lines))
+    with _spawn_receipt_worker(paths) as (_, next_slice):
+        conflict, _ = next_slice('_read_sealed_receipt_row', 0, max_ms=75, resume_after=first['resume_after'])
+        assert conflict['archived_requests'] == conflict['sealed_requests'] == 0
+        assert [error['error_type'] for error in conflict['errors']] == ['DataCorruptionError']
+        assert _receipt_members_bytes(paths, members) == expected
+        assert list(paths.receipt_archive.glob('receipts-seg-*.jsonl')) == [segment]
+
+        segment.write_bytes(untouched)
+        recovered, _ = next_slice('_read_sealed_receipt_row', 0, max_ms=75, resume_after=conflict['resume_after'])
+        assert recovered['archived_requests'] == 0 and recovered['sealed_requests'] == 1
+        assert recovered['errors'] == []
+    _assert_receipts_retired(paths, expected)
+
+
+@pytest.mark.parametrize('partition_time', [None, 1_720_000_000], ids=['flat', 'monthly'])
+def test_gateway_receipt_archive_cross_process_handoff_publishes_once(tmp_path, partition_time):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    members = _settled_show_prompt(paths, 'show-prompt', 'shared prompt', 100)
+    expected = _receipt_members_bytes(paths, members)
+    with _spawn_receipt_worker(paths) as (pid_a, slice_a):
+        staged, _ = slice_a('_capture_receipt_bundle', 26, max_ms=25, partition_time=partition_time)
+        assert staged['archived_requests'] == staged['sealed_requests'] == 0
+        assert not staged['complete'] and staged['errors'] == []
+        with _spawn_receipt_worker(paths) as (pid_b, slice_b):
+            assert pid_b != pid_a
+            published, _ = slice_b('_publish_receipt_segment', 26, max_ms=25, partition_time=partition_time)
+            assert published['archived_requests'] == 1 and published['sealed_requests'] == 0
+            assert not published['complete'] and published['errors'] == []
+        assert _receipt_members_bytes(paths, members) == expected
+        segment, = paths.receipt_archive.rglob('receipts-seg-*.jsonl')
+        published_bytes = segment.read_bytes()
+        retired, _ = slice_a('_read_sealed_receipt_row', 0, max_ms=75, resume_after=staged['resume_after'],
+                             partition_time=partition_time)
+        assert retired['archived_requests'] == 0 and retired['sealed_requests'] == 1, retired
+        assert retired['errors'] == []
+
+    assert list(paths.receipt_archive.rglob('receipts-seg-*.jsonl')) == [segment]
+    assert segment.read_bytes() == published_bytes
+    segment_ref = segment.relative_to(paths.receipt_archive).as_posix()
+    manifest = json.loads((paths.receipt_archive / 'receipts-manifest.json').read_text())
+    assert manifest['segment_count'] == 1 and manifest['next_seq'] == 2
+    assert manifest['last_segment']['name'] == segment_ref
+    assert manifest['last_segment']['sha256'] == hashlib.sha256(published_bytes).hexdigest()
+    records = [json.loads(line) for line in published_bytes.splitlines()]
+    assert len(records) == len(expected)
+    assert {row['path']: base64.b64decode(row['body']) for row in records} == expected
+    index = paths.receipt_archive / 'receipts-index.sqlite3'
+    with closing(sqlite3.connect(f'{index.as_uri()}?mode=ro', uri=True)) as connection:
+        rows = connection.execute('SELECT path, segment, digest FROM receipts').fetchall()
+    assert set(rows) == {(relative, segment_ref, hashlib.sha256(body).hexdigest())
+                         for relative, body in expected.items()}
+    _assert_receipts_retired(paths, expected)
 
 
 def test_gateway_receipt_archive_converges_at_25ms_for_show_prompt_backlog(tmp_path):
@@ -373,7 +669,7 @@ def test_gateway_receipt_archive_reuses_only_current_generation_proofs(tmp_path,
         assert all(path.read_bytes() == body for path, body in kept.items())
     else:
         assert sealed == 1 and all(not path.exists() for path in kept)
-        assert verified.count(canonical_rel) == (1 if transition == 'steady' else 2)
+        assert verified.count(canonical_rel) == (1 if transition in {'steady', 'restart'} else 2)
 
 
 def test_gateway_receipt_archive_resumes_after_follower_unlink_interruption(tmp_path, monkeypatch):
@@ -448,15 +744,196 @@ def isolated_owner_retention_projections(monkeypatch):
         snapshot.close()
 
 
-def _owner_maintenance_slices(home, now, **budget):
+def _owner_maintenance_slices(home, now, *, stop_when_idle=False, **budget):
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
     from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
 
     # 先推进原留存证明，再观察目标通道回执，保留原单拍时间预算。
     for tick in range(len(LANE_BINDINGS)):
         current = now + tick
-        assert run_owner_retention_if_due(home, now=current, include_global_indexes=False, **budget).ran
+        result = run_owner_retention_if_due(home, now=current, include_global_indexes=False, **budget)
+        if stop_when_idle and result.status == 'not_due':
+            break
+        assert result.ran
         yield json.loads((home.owner_data_dir / 'maintenance.json').read_text()), current
+
+
+def test_owner_receipt_archive_recovers_orphan_when_cutoff_advances(
+    tmp_path, monkeypatch, isolated_owner_retention_projections,
+):
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+    from agent_py_agent.agent.user_space.storage_lanes import LANE_BINDINGS
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    root = runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace']
+    paths = gateway_paths_from_root(root)
+    now = 2_000_000
+    cutoff = now - 7 * 86400
+    advance = len(LANE_BINDINGS) + 1
+    early = _settled_show_prompt(paths, 'early', 'eligible at first attempt', 50, completed_at=cutoff - 20)
+    late = _settled_show_prompt(paths, 'late', 'eligible after cutoff advances', 60, completed_at=cutoff + advance)
+    expected = _receipt_members_bytes(paths, (*early, *late))
+    original_write = archive.write_bytes_atomic_beneath
+    injected = []
+
+    def fail_manifest_once(root, parts, content, **options):
+        if parts[-1] == 'receipts-manifest.json' and not injected:
+            injected.append(parts)
+            raise OSError(errno.EIO, 'injected manifest write interruption')
+        return original_write(root, parts, content, **options)
+
+    monkeypatch.setattr(archive, 'write_bytes_atomic_beneath', fail_manifest_once)
+    # 所有时间点通过原维护入口换算七天阈值，首次失败后仍使用自然推进的阈值。
+    clock = time.monotonic()
+    monkeypatch.setattr(time, 'monotonic', lambda: clock)
+    bounds = {'quota_max_ms': 1000, 'quota_max_entries': 4096}
+    for state, tick in _owner_maintenance_slices(home, now, **bounds):
+        receipt = state['storage_maintenance']['cursors'].get('gateway_terminal', {})
+        if injected:
+            assert [error['error_type'] for error in receipt['errors']] == ['OSError']
+            break
+    assert len(injected) == 1 and tick < now + advance
+    orphan, = paths.receipt_archive.glob('receipts-seg-*.jsonl')
+    assert {json.loads(line)['request_id'] for line in orphan.read_bytes().splitlines()} == {'early'}
+    assert not (paths.receipt_archive / 'receipts-manifest.json').exists()
+    assert _receipt_members_bytes(paths, (*early, *late)) == expected
+
+    for state, _ in _owner_maintenance_slices(home, now + advance + 1, **bounds):
+        receipt = state['storage_maintenance']['cursors'].get('gateway_terminal', {})
+        assert receipt.get('errors', []) == []
+        if not early[0].exists() and not late[0].exists():
+            break
+    _assert_receipts_retired(paths, expected)
+    segments = list(paths.receipt_archive.glob('receipts-seg-*.jsonl'))
+    manifest = json.loads((paths.receipt_archive / 'receipts-manifest.json').read_text())
+    assert manifest['segment_count'] == len(segments) and manifest['next_seq'] == len(segments) + 1
+    raws = [json.loads(line) for segment in segments for line in segment.read_bytes().splitlines()]
+    assert len(raws) == len(expected)
+    assert {row['path']: base64.b64decode(row['body']) for row in raws} == expected
+
+
+def test_gateway_receipt_archive_recovers_original_publish_page_after_budget_and_month_change(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    first_month, next_month = 1_735_603_200, 1_735_776_000
+    early = _settled_show_prompt(paths, 'early', 'first eligible request', 50)
+    second = _settled_show_prompt(paths, 'second', 'another eligible request', 60)
+    late = _settled_show_prompt(paths, 'late', 'eligible in the next month', 70, completed_at=101)
+    members = (*early, *second, *late)
+    expected = _receipt_members_bytes(paths, members)
+    original_write = archive.write_bytes_atomic_beneath
+
+    def fail_manifest(root, parts, content, **options):
+        if parts[-1] == 'receipts-manifest.json':
+            raise OSError(errno.EIO, 'injected manifest write interruption')
+        return original_write(root, parts, content, **options)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(archive, 'write_bytes_atomic_beneath', fail_manifest)
+        report = _sealer()(paths, before=100, max_entries=128, max_ms=1000, partition_time=first_month)
+    assert [error['error_type'] for error in report['errors']] == ['OSError']
+    assert report['sealed_requests'] == report['archived_requests'] == 0
+    orphan, = paths.receipt_archive.rglob('receipts-seg-*.jsonl')
+    orphan_body = orphan.read_bytes()
+    assert orphan.parent.name == '202412'
+    assert {json.loads(line)['request_id'] for line in orphan_body.splitlines()} == {'early', 'second'}
+    assert _receipt_members_bytes(paths, members) == expected
+
+    sealed = published = 0
+    for _ in range(16):
+        report = _sealer()(paths, before=102, max_entries=1, max_ms=75,
+                           partition_time=next_month, resume_after=report['resume_after'])
+        assert report['errors'] == []
+        sealed += report['sealed_requests']
+        published += report['archived_requests']
+        if report['complete'] and sealed == 3:
+            break
+    assert report['complete'] and sealed == published == 3
+    assert orphan.read_bytes() == orphan_body
+    segments = list(paths.receipt_archive.rglob('receipts-seg-*.jsonl'))
+    assert len(segments) == 2 and {segment.parent.name for segment in segments} == {'202412', '202501'}
+    manifest = json.loads((paths.receipt_archive / 'receipts-manifest.json').read_text())
+    assert manifest['segment_count'] == 2 and manifest['next_seq'] == 3
+    records = [json.loads(line) for segment in segments for line in segment.read_bytes().splitlines()]
+    assert len(records) == len(expected)
+    assert {row['path']: base64.b64decode(row['body']) for row in records} == expected
+    _assert_receipts_retired(paths, expected)
+
+
+def test_owner_receipt_archive_defers_staging_growth_at_quota_and_resumes(
+    tmp_path, monkeypatch, isolated_owner_retention_projections,
+):
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_quota import (
+        OwnerQuotaChange,
+        owner_logical_usage_bytes,
+        owner_quota_enforcer_from_policy,
+    )
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    owner = home.owner_home_dir
+    paths = gateway_paths_from_root(runtime_paths_for_agent(None, owner, home)['gateway_workspace'])
+    config = AgentConfig(retention_scan_slice_ms=40)
+    assert (config.gateway_receipt_staging_retention_days, config.gateway_receipt_staging_max_entries,
+            config.gateway_receipt_staging_max_bytes) == (0, 0, 0)
+    members = _settled_show_prompt(paths, 'show-prompt', 'abc' * (750 * 1024 // 3), 256_000)
+    expected = _receipt_members_bytes(paths, members)
+    write_json_file_atomic(owner / 'quota.json', {'max_disk_mb': 16})
+    gate = owner_quota_enforcer_from_policy(owner, config=config)
+    staging = owner / 'data' / 'gateway-receipt-staging'
+
+    def checkpoint_files():
+        return {path: path.read_bytes() for path in staging.rglob('*') if path.is_file() and path.stat().st_size}
+
+    observed = _charge_receipt_slice(monkeypatch, '_read_receipt_source', 41)
+    bounds = {'config': config, 'quota_max_ms': 1000, 'quota_max_entries': 4096, 'stop_when_idle': True}
+    now = 2_000_000
+    for state, tick in _owner_maintenance_slices(home, now, **bounds):
+        receipt = state['storage_maintenance']['cursors'].get('gateway_terminal', {})
+        assert receipt.get('errors', []) == []
+        if checkpoint := checkpoint_files():
+            break
+    else:
+        pytest.fail('40 ms 切片耗尽后没有留下 owner 暂存检查点')
+    assert observed == [members[0].relative_to(paths.root).as_posix()]
+    ledger = owner / '.owner-quota-ledger.json'
+    before_padding = owner_logical_usage_bytes(owner, exact=True)
+    assert json.loads(ledger.read_text())['used_bytes'] >= sum(map(len, checkpoint.values()))
+    padding = owner / 'quota-padding'
+    size = gate.max_bytes - before_padding - 256 * 1024
+    with gate.reserve([OwnerQuotaChange(padding, size)]), padding.open('wb') as file:
+        file.truncate(size)
+
+    next_due = tick + 1
+    for _ in range(3):
+        for state, deferred_at in _owner_maintenance_slices(home, next_due, **bounds):
+            receipt = state['storage_maintenance']['cursors'].get('gateway_terminal', {})
+            assert receipt.get('errors', []) == [] and receipt.get('archived_requests', 0) == 0
+            assert checkpoint_files() == checkpoint
+            assert _receipt_members_bytes(paths, members) == expected
+            if receipt.get('continuation_deferred_reason') == 'retained_copy_headroom':
+                assert not receipt['complete']
+                break
+        else:
+            pytest.fail('真实 owner 配额未延后增长中的回执暂存')
+        # 无进展的维护正常等到压力重试周期，保留同一配额限制。
+        next_due = deferred_at + 300
+    assert not list(paths.receipt_archive.glob('receipts-seg-*.jsonl'))
+
+    with gate.reserve([OwnerQuotaChange(padding, None)]):
+        padding.unlink()
+    for state, _ in _owner_maintenance_slices(home, next_due, **bounds):
+        receipt = state['storage_maintenance']['cursors'].get('gateway_terminal', {})
+        assert receipt.get('errors', []) == []
+        if not (paths.receipt_archive / 'receipts-manifest.json').exists():
+            assert observed.count(members[0].relative_to(paths.root).as_posix()) == 1
+        if not members[0].exists():
+            break
+    assert not checkpoint_files()
+    assert json.loads(ledger.read_text())['reservations'] == {}
+    _assert_receipts_retired(paths, expected)
 
 
 # LLM: 从真实默认owner维护入口观察账本与归档；读口切换已闭合：非legal_hold封存后删除原件，legal_hold不封存也不删除。

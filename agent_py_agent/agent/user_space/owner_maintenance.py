@@ -1918,7 +1918,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         max_ms = min(lane_ms, (budget['deadline'] - time.monotonic()) * 1000)
         if max_ms <= 0:
             return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
-        from ..gateway_parts.owner_retention import GatewayReceiptStagingRetention
+        from ..gateway_parts.owner_retention import (
+            _RECEIPT_CAPTURE_DIRECTORY,
+            GatewayReceiptStagingRetention,
+        )
         staging = GatewayReceiptStagingRetention(
             getattr(config, 'gateway_receipt_staging_retention_days', 0),
             getattr(config, 'gateway_receipt_staging_max_entries', 0),
@@ -1981,7 +1984,10 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         archive = paths.root / 'archive'
         manifest = archive / 'receipts-manifest.json'
         safe_archive = (_real_owner_directory(home, archive) and manifest.is_file() and not manifest.is_symlink())
-        if not (safe_terminal or safe_archive):
+        # 活跃续点独立于可选 locator 草稿清理。终态目录被删时仍沿原锁清掉已失效的计费副本。
+        safe_capture = (_real_owner_directory(home, archive)
+                        and _real_owner_directory(home, home.owner_home_dir.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)))
+        if not (safe_terminal or safe_archive or safe_capture):
             runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
                                'deferred_reason': 'no_safe_gateway_terminal'},
@@ -1998,7 +2004,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 paths, before=now - 7 * 86400, max_entries=budget['items'],
                 max_bytes=budget['bytes'], max_ms=max_ms, remove_loose=True,
                 rebuild_only=not safe_terminal, resume_after=str(cursor.get('resume_after') or ''),
-                deadline=budget['deadline'], **options,
+                deadline=budget['deadline'], owner_root=home.owner_home_dir, quota_config=config, **options,
             )
         except GatewayArchiveCoveragePending as exc:
             return {'cursor': {**cursor, 'complete': False, 'deferred_reason': 'receipt_locator_rebuild_pending'},
@@ -2013,6 +2019,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     'deferred_requests': list(deferred_by_id.values()),
                     'resume_after': report['resume_after'],
                     'reader_cutover_required': False, 'archived_requests': report['archived_requests']}
+        if report.get('continuation_deferred_reason'):
+            position['continuation_deferred_reason'] = report['continuation_deferred_reason']
+        if report.get('continuation'):
+            position['continuation'] = report['continuation']
+        if report.get('directory_confirmation_pending'):
+            position['directory_confirmation_pending'] = True
         if cursor.get('archive_turn_lock_after'):
             position['archive_turn_lock_after'] = cursor['archive_turn_lock_after']
         runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
