@@ -233,6 +233,7 @@ class SkillLearningRunResult:
     skill_name: str = ""
     request_key: str = ""
     evolution_notices: tuple[dict, ...] = field(default=(), kw_only=True)
+    source_errno: int | None = field(default=None, kw_only=True)
     effect_outcome: str = field(default="", kw_only=True)
     reason: str = field(default="", kw_only=True)
 
@@ -366,10 +367,11 @@ class SkillLearningService:
             raise SkillLearningGateError("SKILL_PROPOSAL_SOURCE_MISSING") from exc
         except (OSError, CandidateStoreCorruptError, ValueError) as exc:
             reason = "source_lock_busy" if isinstance(exc, BlockingIOError) else type(exc).__name__
+            source_error = exc if isinstance(exc, OSError) else exc.__cause__
             raise SkillLearningStoreError(
                 CODE_SOURCE_UNREADABLE,
                 f"候选 {cid} 的来源无法读取（{reason}）；请核对原候选存储后重试此键。",
-                detail={"candidate_id": str(cid), "reason": reason},
+                detail={"candidate_id": str(cid), "reason": reason, "errno": getattr(source_error, "errno", None)},
             ) from exc
         if (
             current.content_redacted_at
@@ -395,6 +397,10 @@ class SkillLearningService:
                 info = source.lstat()
             except FileNotFoundError:
                 stamps.append(None)
+            except OSError as exc:
+                # 同一不可读代次只按维护节拍重验；恢复可遍历后，正常指纹立即唤醒原键。
+                stamps.append({"status": "unresolved", "reason": type(exc).__name__,
+                               "errno": exc.errno, "effect_outcome": "not_started"})
             else:
                 stamps.append([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
         return stamps
@@ -826,11 +832,12 @@ class SkillLearningService:
                 event = replace(
                     _request_event("quarantined", CODE_SOURCE_UNREADABLE, request),
                     effect_outcome=str(quarantined["effect_outcome"]), reason=str(quarantined["reason"]),
+                    source_errno=quarantined.get("source_errno"),
                 )
                 self.store.quarantine_source(path, request, event)
                 return SkillLearningRunResult(
                     event.event, event.code, request_key=event.request_key,
-                    effect_outcome=event.effect_outcome, reason=event.reason,
+                    effect_outcome=event.effect_outcome, reason=event.reason, source_errno=event.source_errno,
                 )
         completed = self.store.reconcile_lesson_completion(request)
         if completed is not None:
@@ -1361,20 +1368,22 @@ class SkillLearningService:
         updated = {**request, "source_read_attempts": attempts}
         key = str(request["request_key"])
         reason = str(exc.detail.get("reason") or type(exc.__cause__).__name__)
+        source_errno = exc.detail.get("errno")
         stage = request.get("stage")
         effect = "not_started" if stage == 0 else "unknown" if stage in {"draft_pending", "merge_inflight"} else "committed"
         if attempts < MAX_REQUEST_ATTEMPT_COUNT:
             self.store.rewrite_request(path, updated, expected=request)
             return SkillLearningRunResult(
-                STATUS_RETRY, exc.code, request_key=key, effect_outcome=effect, reason=reason,
+                STATUS_RETRY, exc.code, request_key=key, effect_outcome=effect, reason=reason, source_errno=source_errno,
             )
         event = replace(
             _request_event("quarantined", exc.code, request),
-            reason=reason, effect_outcome=effect,
+            reason=reason, effect_outcome=effect, source_errno=source_errno,
         )
         self.store.quarantine_source(path, updated, event)
         self.store.append_event(event)
-        return SkillLearningRunResult(event.event, event.code, request_key=key, effect_outcome=effect, reason=reason)
+        return SkillLearningRunResult(event.event, event.code, request_key=key, effect_outcome=effect, reason=reason,
+                                      source_errno=source_errno)
 
     # LLM: 模型或确定性演进失败沿原attempts有界重试；错误码保留载体，短T保护重写与终账，撤权不消费源。
     # 函数用途: 对失败请求持久化进度或可追溯终态，让后续FIFO继续。

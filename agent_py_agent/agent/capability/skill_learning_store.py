@@ -290,6 +290,7 @@ class SkillLearningEvent:
     reason: str = ""
     carrier: str = ""
     effect_outcome: str = field(default="", kw_only=True)
+    source_errno: int | None = field(default=None, kw_only=True)
 
     # LLM: event_id/时间落盘时生成，reason最多200字；只为有载体的新晋升附carrier，保留旧事件形状。
     # 函数用途: 转成写入 ledger.jsonl 的一行。
@@ -308,6 +309,7 @@ class SkillLearningEvent:
             "reason": self.reason[:200],
             **({'carrier':self.carrier} if self.carrier else {}),
             **({'effect_outcome': self.effect_outcome} if self.effect_outcome else {}),
+            **({'source_errno': self.source_errno} if self.source_errno is not None else {}),
         }
 
 

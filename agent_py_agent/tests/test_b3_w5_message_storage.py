@@ -14,6 +14,7 @@ import pytest
 from agent_py_agent.agent.conversation import (
     ConversationStore,
     message_cursor,
+    message_cursor_slice,
     message_scan,
     store_messages,
 )
@@ -36,8 +37,8 @@ def stable_files(monkeypatch):
     monkeypatch.setattr(message_scan.transcript_generation, "ctime_settled", lambda signature: True)
     monkeypatch.setattr("agent_py_agent.agent.conversation.message_cursor_slice.cache_entry_trustworthy",
                         lambda timestamp: True)
-    monkeypatch.setattr(message_cursor, "_MESSAGE_CURSORS", CursorCache(512))
-    monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(32))
+    monkeypatch.setattr(message_cursor, "_MESSAGE_CURSORS", CursorCache(message_cursor._MESSAGE_CURSOR_CACHE_MAX_COUNT))
+    monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
 
 
 def _count_reads(path, monkeypatch):
@@ -101,6 +102,55 @@ def test_canonical_append_and_retry_read_only_new_or_target_row(tmp_path, monkey
         index = message_scan._DEDUPE_INDEX_CACHE[str(path)]
         assert index.scanned_offset == path.stat().st_size
         assert index.prefix.digest() == hashlib.sha256(path.read_bytes()).digest()
+
+
+def test_interleaved_append_once_keeps_bounded_io_through_eviction(tmp_path, monkeypatch, stable_files):
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="owner")
+    request = {"thread_id": thread.thread_id, "role": "assistant", "content": "x" * 8192}
+    first = store.messages.append_once(request, dedupe_key="first")
+    for i in range(96):
+        store.messages.append_once(request, dedupe_key=f"seed-{i}")
+    path = store.storage.message_path(thread.thread_id)
+    assert 800_000 < path.stat().st_size < 850_000
+    peers = []
+    for i in range(64):
+        peer = store.threads.create(canonical_user_id=f"peer-{i}")
+        small = {"thread_id": peer.thread_id, "role": "assistant", "content": "peer"}
+        peers.append((small, store.messages.append_once(small, dedupe_key="peer")))
+    reads = _count_reads(path, monkeypatch)
+    for i in range(6):
+        for small, original in peers:
+            assert store.messages.append_once(small, dedupe_key="peer").message_id == original.message_id
+        assert str(path) not in message_scan._DEDUPE_INDEX_CACHE
+        reads.clear()
+        assert store.messages.append_once(request, dedupe_key="first") == first
+        assert sum(size for _, size in reads) < 10_000
+        reads.clear()
+        size = path.stat().st_size
+        added = store.messages.append_once(request, dedupe_key=f"new-{i}")
+        assert sum(size for _, size in reads) < 10_000 and path.stat().st_size > size
+        assert store.messages.append_once(request, dedupe_key=f"new-{i}") == added
+    assert path.read_bytes().count(b"\n") == 103
+
+
+def test_durable_dedupe_rebuilds_after_restoring_older_index(tmp_path, monkeypatch, stable_files):
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="restore")
+    request = {"thread_id": thread.thread_id, "role": "assistant", "content": "old"}
+    first = store.messages.append_once(request, dedupe_key="first")
+    path = store.storage.message_path(thread.thread_id)
+    index = path.with_name("." + path.name + ".dedupe.sqlite3")
+    backup = index.read_bytes()
+    second = store.messages.append_once({**request, "content": "committed"}, dedupe_key="second")
+    stale = index.with_suffix(".restored")
+    stale.write_bytes(backup)
+    stale.replace(index)
+    with message_scan._DEDUPE_INDEX_LOCK:
+        message_scan._DEDUPE_INDEX_CACHE.pop(str(path), None)
+    assert store.messages.append_once({**request, "content": "committed"}, dedupe_key="second") == second
+    assert store.messages.append_once(request, dedupe_key="first") == first
+    assert len(path.read_bytes().splitlines()) == 2
 
 
 def test_rotated_append_reuses_verified_frontier_across_canonical_writes(tmp_path, monkeypatch, stable_files):
@@ -175,6 +225,90 @@ def test_frontier_verification_resumes_with_fixed_small_slice(tmp_path, monkeypa
             break
         assert result.partial
     assert [row.message_id for row in received] == [rows[-1]["message_id"]]
+
+
+@pytest.mark.parametrize("legacy", [False, True])
+def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, monkeypatch, stable_files, legacy):
+    from agent_py_agent.tests import test_rework_r9_conversation_transcript_retention as rotation
+
+    class RowBodies:
+        def __radd__(self, prefix):
+            return prefix + "x" * {"row-0:": 1_200_000, "row-1:": 9_531_720, "row-2:": 12}[prefix]
+
+    monkeypatch.setattr(rotation, "ROWS", 3)
+    monkeypatch.setattr(rotation, "ROW_BODY", RowBodies())
+    home, _ = _owner(tmp_path)
+    store, thread, path, _ = _rotated_conversation(home, monkeypatch)
+    hot = path.read_bytes().splitlines(keepends=True)
+    target, expected = (json.loads(raw)["message_id"] for raw in hot[-2:])
+    manifest_path = path.with_suffix(".manifest.json")
+    state = json.loads(manifest_path.read_bytes())
+    assert 9_500_000 < state["hot_frontier"]["bytes"] < 10_000_000
+    # 旧读取器按这三个字段逐字比较，升级不能改变其完整 SHA 或清单身份。
+    assert state["hot_frontier"] == {"bytes": sum(map(len, hot)), "lines": len(hot),
+                                     "sha256": hashlib.sha256(b"".join(hot)).hexdigest()}
+    if legacy:
+        del state["frontier_chunks_v1"]
+        manifest_path.write_text(json.dumps(state))
+    peers = []
+    for i in range(256):
+        peer = store.threads.create(canonical_user_id=f"peer-{i}")
+        entry = store.messages.append({"thread_id": peer.thread_id, "role": "user", "content": "peer"})
+        small = store.storage.message_path(peer.thread_id)
+        raw = small.read_bytes()
+        proof = {"bytes": len(raw), "lines": 1, "sha256": hashlib.sha256(raw).hexdigest()}
+        peers.append((small, entry, proof))
+
+    for attempt in range(20):
+        budget = RetentionScanBudget.default()
+        result = store.messages.after_slice_report(thread.thread_id, after_message_id=target, limit=1,
+                                                  budget=message_scan_budget(budget))
+        assert not result.load_errors
+        if result.rows:
+            assert [message.message_id for message in result.rows] == [expected]
+            assert attempt > 0
+            break
+        assert result.partial
+        if attempt == 0 and not legacy:
+            # 丢弃进程读片状态，第二片只能由落盘的分块证据恢复。
+            with message_scan._hot_dedupe_db(path, read_only=True) as db:
+                offset, = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone()
+                assert 0 < offset <= budget.size
+            fresh = message_scan._PendingReads()
+            monkeypatch.setattr(message_cursor_slice, "_pending_reads", fresh)
+            store = ConversationStore(store.storage.root)
+        for small, entry, proof in peers:
+            with small.open("rb") as handle:
+                assert message_scan._transcript_prefix_matches(
+                    handle, {"rotation_id": small.stem, "hot_frontier": proof}, path=small)
+            page = store.messages.after_slice_report(entry.thread_id, limit=1, budget=message_scan_budget(RetentionScanBudget.default()))
+            assert [row.message_id for row in page.rows] == [entry.message_id]
+        assert all(key[0] != str(path) for key in message_scan._TRANSCRIPT_FRONTIERS._items)
+    else:
+        pytest.fail("跨 256 个会话的公平轮转一直未返回原消费 ID 之后的消息")
+
+
+def test_damaged_frontier_checkpoint_rechecks_original_sha_before_reporting_corruption(tmp_path, monkeypatch, stable_files):
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch)
+    rows = [json.loads(line) for line in original.splitlines()]
+    def read():
+        return store.messages.after_slice_report(thread.thread_id, after_message_id=rows[-2]["message_id"], limit=1,
+                                                 budget=message_scan_budget(_budget(8192)))
+    assert read().partial
+    with message_scan._hot_dedupe_db(path) as db:
+        assert db.execute("UPDATE frontier SET chain=zeroblob(32) WHERE slot=0").rowcount == 1
+    monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
+    monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
+    for _ in range(2 * path.stat().st_size // 8192 + 30):
+        result = read()
+        assert not result.load_errors
+        if result.rows:
+            assert result.rows[0].message_id == rows[-1]["message_id"]
+            break
+        assert result.partial
+    else:
+        pytest.fail("损坏的派生水位阻止了对原始 SHA-256 的复核")
 
 
 def message_scan_budget(budget):

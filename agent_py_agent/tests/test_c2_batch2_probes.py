@@ -14,10 +14,9 @@ from agent_py_agent.tests.test_compact_scoped_checkpoint import compact_case as 
 ])
 def test_background_preload_uses_real_policy(reason, required):
     from agent_py_agent.agent.agent_core.runtime import loop_support as loop
+    from agent_py_agent.agent.agent_core.runtime.turn_trigger import TurnTrigger
 
-    loaded = loop._background_preload_tool_names(SimpleNamespace(turn_trigger=None), {
-        loop.CONVERSATION_BACKGROUND_EVENT_REASON_ATTR: reason,
-    })
+    loaded = loop._background_preload_tool_names(SimpleNamespace(turn_trigger=TurnTrigger("lifecycle_wake", reason=reason)), {})
     assert required <= loaded
 
 

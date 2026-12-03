@@ -4,6 +4,8 @@ from __future__ import annotations
 
 import os
 import queue
+import subprocess
+import sys
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -156,6 +158,57 @@ def test_progress_subscriber_reads_new_bytes_once_even_through_idle(tmp_path, mo
     event, position, pending = streams.request_progress(paths, facts, position, reader=cold)
     assert event is None and not pending
     assert sum(reads) - before == chunk.stat().st_size
+
+
+def test_progress_cross_process_canonical_appends_read_each_frame_once(tmp_path, monkeypatch):
+    paths, chunk, facts = _new_progress(tmp_path)
+    original = progress_reader.open_request_progress
+    reads = []
+
+    @contextmanager
+    def measured(*args, **kwargs):
+        with original(*args, **kwargs) as handle:
+            yield _MeasuredProgress(handle, reads)
+
+    monkeypatch.setattr(progress_reader, "open_request_progress", measured)
+    child = """from pathlib import Path
+import sys
+from agent_py_agent.agent.gateway_parts.stream_writer import write_chunk_event
+for number in sys.stdin:
+    write_chunk_event(Path(sys.argv[1]), {"kind": "assistant_commentary", "text": number.strip() + "x" * 4096})
+    print("committed", flush=True)
+"""
+    flags = [] if getattr(sys, "_is_gil_enabled", lambda: True)() else ["-X", "gil=0"]
+    args = [sys.executable, "-B", "-S", "-P", *flags, "-c", child, str(chunk)]
+    child_env = {**os.environ, "PYTHONPATH": os.pathsep.join(filter(None, sys.path))}
+    reader = streams.RequestProgressReader(paths, "stream")
+    position = {}
+    with subprocess.Popen(args, stdin=subprocess.PIPE, stdout=subprocess.PIPE, text=True, env=child_env) as writer:
+        try:
+            for number in range(256):
+                print(number, file=writer.stdin, flush=True)
+                assert writer.stdout.readline().strip() == "committed"
+                event, position, _ = streams.request_progress(paths, facts, position, reader=reader)
+                assert event[1]["text"] == str(number) + "x" * 4096
+                if number in (63, 127, 255):
+                    assert sum(reads) == chunk.stat().st_size
+            # 中段改写后接一次规范追加，不能用新代凭据为旧前缀背书。
+            with chunk.open("r+b") as handle:
+                handle.seek(2048)
+                handle.write(b"y")
+            print(256, file=writer.stdin, flush=True)
+            assert writer.stdout.readline().strip() == "committed"
+            with pytest.raises(HostAPIError) as error:
+                streams.request_progress(paths, facts, position, reader=reader)
+            assert error.value.code == "CURSOR_EXPIRED"
+        finally:
+            writer.stdin.close()
+            try:
+                writer.wait(timeout=10)
+            except subprocess.TimeoutExpired:
+                writer.kill()
+                writer.wait()
+        assert writer.returncode == 0
 
 
 @pytest.mark.parametrize("mutation", ["replace", "truncate", "prefix_edit", "edit_then_append"])

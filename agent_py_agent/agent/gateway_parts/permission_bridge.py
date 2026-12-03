@@ -7,7 +7,7 @@ import hashlib
 import random
 import threading
 import time
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
@@ -28,7 +28,7 @@ def wake_approval_path(path: Path) -> None:
 
 @contextmanager
 def approval_wait_wake(
-    cancellation_token: object | None, *paths: Path, request_scope: tuple[Path, str] | None = None,
+    cancellation_token: object | None, paths: Sequence[Path], *, request_scope: tuple[Path, str] | None = None,
 ):
     """通知只用于唤醒，原决定、消费者租约和取消仍各自复核。"""
     wake = threading.Event()
@@ -115,7 +115,7 @@ def wait_for_gateway_permission_decision(
     mode_decision_provider = options.mode_decision_provider
     target = gateway_permission_decision_path(chunk_path, request)
     deadline = approval_deadline(request)
-    with approval_wait_wake(cancellation_token, target, chunk_path, request_scope=(chunk_path, request.request_id)) as wake:
+    with approval_wait_wake(cancellation_token, (target, chunk_path), request_scope=(chunk_path, request.request_id)) as wake:
         while True:
             wake.clear()
             stopped = approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed)

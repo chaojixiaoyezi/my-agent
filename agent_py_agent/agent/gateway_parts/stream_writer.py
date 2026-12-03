@@ -8,19 +8,22 @@ import json
 import os
 import threading
 import time
-import weakref
-from collections import OrderedDict
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
 from ..common.agent_time import now as display_now
-from ..common.json_io import append_private_text, append_private_text_unlocked, locked_json_path
+
+# 进度正文与代次凭据在同一原文件锁下发表。
+from ..common.json_io import append_private_text_unlocked as append_private_text
+from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
     file_descriptor_change_ns,
-    open_readonly_file_beneath,
+    file_identity_snapshot,
+    open_private_lock_beneath,
 )
 from ..conversation.channels import (
     project_host_paths_for_channel,
@@ -59,83 +62,53 @@ _CHUNK_STREAM_FLUSH_INTERVAL_SECONDS = 0.08
 _CHUNK_STREAM_FLUSH_CHARS = 128
 
 
-class _ProgressAppendAuthority:
-    """只为在读的流记录有界写端见证，标记连续的同代追加。"""
-
-    def __init__(self) -> None:
-        self._lock = threading.Lock()
-        self._stamps = OrderedDict()
-
-    def generation(self, stamp):
-        with self._lock:
-            return self._stamps.get(stamp)
-
-    def appended(self, before, after, appended_bytes):
-        if after is None:
-            return
-        if before is None and after[2] != appended_bytes:
-            return
-        if before is not None and (before[:2] != after[:2] or before[2] + appended_bytes != after[2]):
-            return
-        with self._lock:
-            generation = self._stamps.get(before) or object()
-            for stamp in (before, after):
-                if stamp is not None:
-                    self._stamps[stamp] = generation
-                    self._stamps.move_to_end(stamp)
-            while len(self._stamps) > 128:
-                self._stamps.popitem(last=False)
-
-
-_progress_append_lock = threading.Lock()
-_progress_append_authorities = weakref.WeakValueDictionary()
-
-
-def watch_chunk_appends(chunk_path: Path) -> _ProgressAppendAuthority:
-    chunk_path = chunk_path.absolute()
-    with _progress_append_lock:
-        authority = _progress_append_authorities.get(chunk_path)
-        if authority is None:
-            authority = _ProgressAppendAuthority()
-            _progress_append_authorities[chunk_path] = authority
-        return authority
-
-
 def chunk_file_stamp(fd, info):
-    change_ns = file_descriptor_change_ns(fd, info)
-    if change_ns is None:
+    return _chunk_stamp(info, file_descriptor_change_ns(fd, info))
+
+
+def _chunk_stamp(info, change_ns):
+    if change_ns is None or info.st_nlink != 1:
         return None
     return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, change_ns)
 
 
 def _chunk_stamp_for_append(path):
     try:
-        fd = open_readonly_file_beneath(path.parent, (path.name,))
+        return _chunk_stamp(*file_identity_snapshot(path))
     except OSError:
         return None
-    try:
-        return chunk_file_stamp(fd, os.fstat(fd))
-    finally:
-        os.close(fd)
+
+
+def _publish_chunk_witness(path, before, after, length):
+    from .progress_reader import progress_append_generation, progress_append_witness_bytes
+
+    if after is None or (before is None and after[2] != length) or (
+        before is not None and (before[:2] != after[:2] or before[2] + length != after[2])
+    ):
+        return
+    generation = progress_append_generation(path, before) or uuid.uuid4().hex
+    record = progress_append_witness_bytes(generation, after)
+    # 复用随原流退役的私有锁文件。保留 Windows 锁定的第一个字节，不替换锁 inode。
+    fd = open_private_lock_beneath(path.parent, (path.name + ".lock",))
+    with os.fdopen(fd, "r+b") as handle:
+        handle.seek(1)
+        handle.write(record)
+        handle.truncate()
 
 
 def _append_chunk_with_witness(path, line, still_current):
-    with _progress_append_lock:
-        authority = _progress_append_authorities.get(path.absolute())
-    if authority is None:
-        if still_current is None:
-            append_private_text(path, line)
-        else:
-            append_private_text(path, line, still_current=still_current)
-        return
     ensure_private_dir(path.parent)
     with locked_json_path(path):
         if still_current is not None and not still_current():
             return
         before = _chunk_stamp_for_append(path)
-        append_private_text_unlocked(path, line)
+        append_private_text(path, line)
         after = _chunk_stamp_for_append(path)
-        authority.appended(before, after, len(line.replace("\n", os.linesep).encode("utf-8")))
+        try:
+            _publish_chunk_witness(path, before, after, len(line.replace("\n", os.linesep).encode("utf-8")))
+        except OSError:
+            # 正文已提交；提示仍应发送，读方在缺少匹配凭据时核原字节。
+            pass
 
 
 # LLM: Gateway execution 只调用 writer 的显式 typed 接口；普通 callable/IM sink 没有该能力时保持静默而不写自然语言 fallback。

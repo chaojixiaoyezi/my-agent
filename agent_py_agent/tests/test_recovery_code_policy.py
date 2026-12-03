@@ -58,6 +58,38 @@ def test_unknown_code_fails_closed_to_blocked():
     assert envelope.actions[0]["recommended_action"] == RecoveryAction.REPORT_BLOCKER.value
 
 
+def test_skill_learning_gates_preserve_specific_recovery_actions():
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+
+    for code, action in {
+        "SKILL_LEARNING_DISABLED": RecoveryAction.REQUEST_USER_INPUT,
+        "SKILL_PROPOSAL_SOURCE_UNREADABLE": RecoveryAction.REPORT_BLOCKER,
+        "SKILL_PROPOSAL_SOURCE_MISSING": RecoveryAction.REPORT_BLOCKER,
+        "SKILL_CARRIER_INELIGIBLE": RecoveryAction.CHANGE_STRATEGY,
+    }.items():
+        contract = error_contract(code)
+        assert (contract.code, contract.retryable, contract.recommended_action) == (code, False, action.value)
+
+
+def test_batch3_uncertain_effects_and_read_only_backoff_preserve_concrete_codes():
+    from agent_py_agent.agent.contracts.error_taxonomy import error_contract
+
+    groups = {
+        (RecoveryAction.MANUAL_REVIEW, False): (
+            "SKILL_LEARNING_REQUEST_CORRUPT", "REVIEW_DISPATCH_CHILD_STATUS_UNKNOWN", "REVIEW_DISPATCH_HISTORY_LIMIT",
+            "WORKFLOW_QUEUE_TICKET_UNCONFIRMED", "WORKFLOW_QUEUE_START_EFFECT_UNCONFIRMED",
+            "WORKFLOW_QUEUE_RECOVERY_UNAVAILABLE", "SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED"),
+        (RecoveryAction.REPORT_BLOCKER, False): ("SKILL_LEARNING_CONFIG_UNAVAILABLE", "WORKFLOW_QUEUE_AUTHORIZATION_CHANGED"),
+        (RecoveryAction.REQUEST_USER_INPUT, False): ("SKILL_LEARNING_OBSERVE_ONLY",),
+        (RecoveryAction.CHANGE_STRATEGY, False): ("REVIEW_PENDING_BINDING_STALE", "WORKFLOW_QUEUED_INITIAL_START_CANNOT_BE_REPLACED"),
+        (RecoveryAction.RETRY_AFTER_BACKOFF, True): ("SKILL_PROPOSAL_INDEX_BUSY", "SKILL_PROPOSAL_INDEX_WARMING"),
+    }
+    for (action, retryable), codes in groups.items():
+        for code in codes:
+            contract = error_contract(code)
+            assert (contract.code, contract.retryable, contract.recommended_action) == (code, retryable, action.value)
+
+
 def test_missing_authority_and_uncertain_side_effects_never_auto_retry():
     from agent_py_agent.agent.contracts.error_taxonomy import error_contract
 
