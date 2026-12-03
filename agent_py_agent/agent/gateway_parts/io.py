@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import TextIOBase
 from pathlib import Path
 from typing import Literal
@@ -98,6 +98,7 @@ class GatewayJsonReadReport:
     durability_pending: bool = False
     # LLM: B5A：读取因暂时性故障失败（见 _transient_read_failure）时置位，稍后重读可能成功；load_error 照常给出。
     transient: bool = False
+    source_error: Exception | None = field(default=None, compare=False, repr=False)
 
 
 # LLM: Gateway 指纹包含 owner、会话、提示、任务及不可变媒体引用等执行选项，不含可变租约/状态/投影；以调用方文件名 ID 覆盖正文别名，修改须联查幂等入队。
@@ -298,9 +299,10 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         # LLM: BlockingIOError/InterruptedError 都是 OSError 子类，必须在下面的 catch-all 之前单独
         #   识别：锁忙（含身份核对重试耗尽）要保持“可重试的锁失败”语义，调用方按锁失败处理，
         #   不能当成数据损坏；load_error 仍带上诊断，其余只认 load_error 的调用方行为不变。
-        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True)
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True, source_error=exc)
     except (OSError, DataCorruptionError, json.JSONDecodeError, UnicodeDecodeError) as exc:
-        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
+                                     transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if isinstance(payload, dict):
         return GatewayJsonReadReport(payload)
@@ -322,7 +324,10 @@ _TRANSIENT_READ_ERRNOS = frozenset({errno.EIO, errno.EINTR, errno.EAGAIN, errno.
 # LLM: B5A：暂时性只认上面的 errno 与无跟随读取的原子替换竞争（写者正在替换这份原件）；正文损坏、权限、路径校验失败都不是。
 # 函数用途: 判断一次原件读取失败是否为暂时性（稍后重读可能成功）。
 def _transient_read_failure(exc: BaseException) -> bool:
-    return (getattr(exc, "errno", None) in _TRANSIENT_READ_ERRNOS
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError
+
+    return (isinstance(exc, BlockingIOError) or getattr(exc, "errno", None) in _TRANSIENT_READ_ERRNOS
+            or (isinstance(exc, ProjectionReadUnavailableError) and exc.retryable)
             or (isinstance(exc, nofollow_fs.NoFollowPathError) and exc.transient_open_race))
 
 
@@ -348,28 +353,30 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
         raw = None
     except (OSError, ValueError) as exc:
         return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
-                                     transient=_transient_read_failure(exc))
+                                     lock_busy=isinstance(exc, BlockingIOError),
+                                     transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if raw is None:
         try:
             raw = lookup_gateway_receipt_bytes(path, no_repair=True)
         except BlockingIOError as exc:
-            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True)
+            return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True,
+                                         source_error=exc)
         except (OSError, ValueError, DataCorruptionError) as exc:
             return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context),
-                                         transient=_transient_read_failure(exc))
+                                         transient=_transient_read_failure(exc), source_error=exc)
         check_io_deadline(deadline)
         if raw is None:
             return GatewayJsonReadReport({})
     try:
         payload = json.loads(raw)
     except (ValueError, UnicodeDecodeError) as exc:
-        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context))
+        return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), source_error=exc)
     check_io_deadline(deadline)
     if isinstance(payload, dict):
         return GatewayJsonReadReport(payload)
-    return GatewayJsonReadReport({}, _gateway_json_load_error(
-        path, ValueError(f"gateway JSON root is {type(payload).__name__}, expected object"), context))
+    error = ValueError(f"gateway JSON root is {type(payload).__name__}, expected object")
+    return GatewayJsonReadReport({}, _gateway_json_load_error(path, error, context), source_error=error)
 
 
 # 函数用途: 按已知 Gateway 队列/response 布局求规范文件所属 Gateway 根，非已知布局返回 None。
@@ -398,6 +405,8 @@ def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = True) -> bytes
 def _gateway_json_load_error(path: Path, exc: BaseException, context: str) -> dict:
     report = runtime_error_report(exc, context=context)
     report["path"] = str(path)
+    if type(code := getattr(exc, "errno", None)) is int:
+        report["errno"] = code
     return report
 
 

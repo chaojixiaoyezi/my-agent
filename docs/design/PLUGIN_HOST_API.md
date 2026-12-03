@@ -31,7 +31,7 @@ v2 的写入和控制能力使用独立权限，`"read"` 仍只授予读权限�
 
 ## v2 会话请求终态
 
-具备相应权限的插件通过 `/plugin-host/v2/call` 轮询会话请求，也可通过 `/plugin-host/v2/stream` 订阅。同一份 Gateway 规范终态决定 `request.state`、`terminal.status` 和流中的终态事件。
+具备相应权限的插件通过 `/plugin-host/v2/call` 轮询会话请求，也可通过 `/plugin-host/v2/stream` 订阅。同一份 Gateway 规范终态决定 `request.state`、`terminal.status` 和流中的终态事件。正常封存后，这些状态及 revision 继续从同一规范记录读取。历史回执沿 Gateway 原判据解释待续与核验失败。
 
 - `succeeded`、`failed`、`cancelled` 沿用原公开状态。`interrupted` 保留原 `INTERRUPTED` 错误码，适用于已中断的请求。
 - `work_pending` 表示前台回合已关闭且后台工作待续。针对该请求再次取消会返回原终态，定向插话返回 `409 REQUEST_NOT_RUNNING`。`resources_stopped` 为 `null` 时，资源退出仍待核实。

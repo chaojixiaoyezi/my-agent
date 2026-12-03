@@ -59,7 +59,7 @@ def _limit_compare_reads(monkeypatch, source):
 
     monkeypatch.setattr(recovery.time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(recovery, "_open_chunk_for_compare", open_timed)
-    return offsets
+    return offsets, clock
 
 
 @pytest.mark.parametrize("different_last_chunk", (False, True))
@@ -73,12 +73,13 @@ def test_terminal_projector_resumes_ten_mib_comparison_in_25ms_pages(
             handle.seek(-2, 2)
             handle.write(b"!")
     original_target = target.read_bytes()
-    offsets = _limit_compare_reads(monkeypatch, source)
+    offsets, clock = _limit_compare_reads(monkeypatch, source)
     index = RecoveryPendingIndex(paths.root)
 
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=25) == (0, [])
     assert source.exists() and index.page("terminal")
     for _ in range(15):
+        clock[0] += 5
         projected, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=25)
         if projected or errors:
             break
@@ -99,7 +100,7 @@ def test_terminal_projector_resumes_ten_mib_comparison_in_25ms_pages(
 def test_compare_restarts_after_same_size_prefix_edit_with_restored_mtime(duplicate_stream, monkeypatch, changed_side):
     paths, canonical, _, source, target = duplicate_stream
     original_canonical = canonical.read_bytes()
-    offsets = _limit_compare_reads(monkeypatch, source)
+    offsets, clock = _limit_compare_reads(monkeypatch, source)
     assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=25) == (0, [])
     assert offsets[-1] > 0
     changed = source if changed_side == "source" else target
@@ -110,6 +111,7 @@ def test_compare_restarts_after_same_size_prefix_edit_with_restored_mtime(duplic
     assert changed.stat().st_size == original.st_size
     assert changed.stat().st_mtime_ns == original.st_mtime_ns
     offsets.clear()
+    clock[0] += 1
     projected, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=25)
     assert projected == 0 and [error["error_type"] for error in errors] == ["DataCorruptionError"]
     assert offsets == [0]

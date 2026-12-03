@@ -393,15 +393,15 @@ def test_dispatch_resumes_original_admission_context_and_wake_attachment(tmp_pat
     job = _create(repo, thread.thread_id, name="slow durable dispatch")
     run_id = repo.reserve_manual_run(job["job_id"], now=900)["run_id"]
     clock = [runtime.time.monotonic()]
-    load = repo._load_store_unlocked
+    load = repo._with_claim_clock
 
-    def slow_load(**kwargs):
-        result = load(**kwargs)
+    def slow_load(*args, **kwargs):
+        result = load(*args, **kwargs)
         clock[0] += 0.030
         return result
 
     monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
-    monkeypatch.setattr(repo, "_load_store_unlocked", slow_load)
+    monkeypatch.setattr(repo, "_with_claim_clock", slow_load)
 
     after = None
 
@@ -425,3 +425,238 @@ def test_dispatch_resumes_original_admission_context_and_wake_attachment(tmp_pat
     assert repo.get_active_run(run_id)["wake_signal_id"] == pending.wake_signal_id
     assert store.wakes.pending() == [pending]
     assert after is None
+
+
+def _due_backlog(root):
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+    from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+
+    conversations, thread, _repo = _setup(root / "conversation")
+    options = {
+        "owner_provider": "feishu", "owner_kind": "user", "owner_id": "user-1",
+        "due_index": SchedulerDueIndex(root / "due.sqlite3"),
+    }
+    repository = SchedulerRepository(root / "owner" / "data" / "scheduler", **options)
+    template = _create(repository, thread.thread_id, name="overdue periodic job")
+    with repository._mutation_scope() as (state, admission):
+        state["jobs"].clear()
+        for index in range(2500):
+            job_id = f"job_{index:032x}"
+            state["jobs"][job_id] = {**template, "job_id": job_id, "source_request_id": job_id}
+        repository._write_store_unlocked(state, admission)
+    return conversations, repository, options
+
+
+def test_due_backlog_reserves_and_attaches_real_wakes_on_cold_and_warm_slices(tmp_path, monkeypatch):
+    import json
+
+    from agent_py_agent.agent.assets import AssetLockBusy
+    from agent_py_agent.agent.scheduler import repository as repository_module
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRepository,
+        SchedulerStoreBusyError,
+    )
+    from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
+
+    for warm in (False, True):
+        conversations, seed, options = _due_backlog(tmp_path / str(warm))
+        assert seed.store_path.stat().st_size > 4 * 1024 * 1024
+        assert options["due_index"].next_due_at() == 1000
+        repository = SchedulerRepository(seed.root, **options)
+        service = SchedulerService(repository, conversation_store=conversations)
+        repository._release_tick_store_source()
+        if warm:
+            repository._tick_store_source()
+
+        parse = repository._load_store_from_bytes_unlocked
+        keys = repository_module._raw_due_rule_keys
+        decodes, inspected = [], []
+
+        def record_load(raw):
+            decodes.append(len(raw))
+            return parse(raw)
+
+        def record_keys(job_id, row, now):
+            inspected.append(job_id)
+            return keys(job_id, row, now)
+
+        with monkeypatch.context() as observation:
+            observation.setattr(repository, "_load_store_from_bytes_unlocked", record_load)
+            observation.setattr(repository_module, "_raw_due_rule_keys", record_keys)
+            committed = set()
+            for _ in range(96):
+                previous = len(inspected)
+                try:
+                    service.prepare_tick_slice(
+                        now=1000, deadline=runtime.time.monotonic() + 1, limit=16, notify=lambda: None,
+                    )
+                except (AssetLockBusy, SchedulerStoreBusyError):
+                    # 使用真实截止时间，机器抢占导致的短暂锁忙由同一续点重试。
+                    pass
+                assert len(inspected) - previous <= STORAGE_LANE_SLICE_ENTRIES
+                runs = json.loads(repository.store_path.read_bytes())["runs"]
+                committed.update(row["job_id"] for row in runs.values())
+                pending = conversations.wakes.pending()
+                attached = [wake for wake in pending
+                            if runs[wake.root_task_id]["wake_signal_id"] == wake.wake_signal_id]
+                if len(committed) >= 32 and attached:
+                    break
+        assert len(committed) >= 32
+        assert attached and len({wake.root_task_id for wake in pending}) == len(pending)
+        assert len(committed) == len(runs)
+        assert len(inspected) >= 2500
+        assert len(decodes) <= (0 if warm else 1)
+
+
+def test_due_draft_retains_page_on_contention_and_rechecks_cancellation_and_insert(tmp_path, monkeypatch):
+    from threading import Event, Thread
+
+    import pytest
+
+    from agent_py_agent.agent.assets import AssetLockBusy
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRepository,
+        SchedulerStoreBusyError,
+        scheduler_tick_deadline,
+    )
+
+    store, thread, repo = _setup(tmp_path)
+    first, second = sorted(
+        (_create(repo, thread.thread_id, name=name) for name in ("cancelled", "surviving")),
+        key=lambda job: job["job_id"],
+    )
+    base = runtime.time.monotonic()
+    original_encode = repo._encode_store_write
+    clock = [base]
+
+    def slow_encode(state):
+        result = original_encode(state)
+        clock[0] += 0.030
+        return result
+
+    with monkeypatch.context() as slow:
+        slow.setattr(runtime.time, "monotonic", lambda: clock[0])
+        slow.setattr(repo, "_encode_store_write", slow_encode)
+        page = SchedulerTickPage(base + 0.025, limit=16)
+        with scheduler_tick_deadline(page.deadline):
+            assert repo.reserve_due_runs(now=1000, limit=16, page=page) == []
+        assert page.resume_phase and page.after.draft is not None
+    after = page.after
+    prepared = [row["run_id"] for row in after.draft.reserved]
+    assert not repo.queued_runs(now=1000)
+
+    held, release = Event(), Event()
+
+    def lock_store():
+        with locked_json_path(repo.store_path):
+            held.set()
+            assert release.wait(5)
+
+    worker = Thread(target=lock_store)
+    worker.start()
+    try:
+        assert held.wait(5)
+        page = SchedulerTickPage(runtime.time.monotonic() + 0.025, 16, after)
+        with scheduler_tick_deadline(page.deadline), pytest.raises(SchedulerStoreBusyError) as blocked:
+            repo.reserve_due_runs(now=1000, limit=16, page=page)
+        assert blocked.value.error_code == "SCHEDULER_STORE_BUSY"
+        assert [row["run_id"] for row in after.draft.reserved] == prepared
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+
+    other = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    other.pause_job(first["job_id"], expected_version=first["version"], now=999)
+    inserted = _create(other, thread.thread_id, name="new due")
+    page = SchedulerTickPage(runtime.time.monotonic() + 1, 16, after)
+    with scheduler_tick_deadline(page.deadline), pytest.raises(SchedulerStoreBusyError) as changed:
+        repo.reserve_due_runs(now=1000, limit=16, page=page)
+    assert changed.value.error_code == "SCHEDULER_STORE_CHANGED"
+    assert page.after is after and after.draft is None
+
+    page = SchedulerTickPage(runtime.time.monotonic() + 1, 16, after)
+    with scheduler_tick_deadline(page.deadline):
+        reserved = repo.reserve_due_runs(now=1000, limit=16, page=page)
+    assert [row["job_id"] for row in reserved] == [second["job_id"]]
+    assert all(row["run_id"] not in prepared for row in reserved)
+
+    service = SchedulerService(other, conversation_store=store)
+    for _ in range(48):
+        try:
+            service.prepare_tick_slice(now=1000, deadline=runtime.time.monotonic() + 1, limit=16, notify=lambda: None)
+        except (AssetLockBusy, SchedulerStoreBusyError):
+            pass
+        if len(store.wakes.pending()) == 2:
+            break
+    wakes = store.wakes.pending()
+    assert {wake.metadata["scheduler_job_id"] for wake in wakes} == {second["job_id"], inserted["job_id"]}
+    assert any(wake.root_task_id == reserved[0]["run_id"] for wake in wakes)
+
+
+def _compete_due_process(root, rendezvous, receipts):
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRepository,
+        SchedulerStoreBusyError,
+    )
+
+    repo = SchedulerRepository(root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    locked = repo._owned_store_write
+
+    @contextmanager
+    def synchronize(*, asset_lock=True):
+        # 两个进程在同一代、同一车道都准备成功后，才允许竞争原文件锁。
+        rendezvous.wait(10)
+        with locked(asset_lock=asset_lock) as admission:
+            yield admission
+
+    repo._owned_store_write = synchronize
+    page = SchedulerTickPage(runtime.time.monotonic() + 15, 1)
+    try:
+        runs = repo.reserve_due_runs(now=1000, limit=1, page=page)
+        receipts.put(("reserved", [run["run_id"] for run in runs]))
+    except SchedulerStoreBusyError as exc:
+        receipts.put(("deferred", exc.error_code))
+
+    # 必须在两个预约的锁作用域都退出后，才实际尝试领取。
+    queued, = repo.queued_runs(now=1000)
+    rendezvous.wait(10)
+    repo._owned_store_write = locked
+    claim = repo.claim_run(queued["run_id"], lease_seconds=30, now=1001)
+    receipts.put(("claim", claim["claim_id"] if claim else ""))
+
+
+def test_competing_due_drafts_and_claims_share_canonical_cas_across_processes(tmp_path):
+    import multiprocessing
+
+    _store, thread, repo = _setup(tmp_path)
+    job = _create(repo, thread.thread_id, name="one due lane")
+    context = multiprocessing.get_context("spawn")
+    rendezvous = context.Barrier(2)
+    receipts = context.Queue()
+    processes = [context.Process(target=_compete_due_process, args=(repo.root, rendezvous, receipts))
+                 for _ in range(2)]
+    for process in processes:
+        process.start()
+    try:
+        outcomes = [receipts.get(timeout=20) for _ in range(4)]
+    finally:
+        for process in processes:
+            process.join(5)
+            if process.is_alive():
+                process.terminate()
+                process.join(5)
+        receipts.close()
+        receipts.join_thread()
+    assert [process.exitcode for process in processes] == [0, 0]
+    reserved, = [value for kind, value in outcomes if kind == "reserved"]
+    assert len(reserved) == 1
+    assert [value for kind, value in outcomes if kind == "deferred"] == ["SCHEDULER_STORE_CHANGED"]
+    active = repo.get_active_run(reserved[0])
+    assert active["job_id"] == job["job_id"] and active["status"] == "claimed"
+    assert [value for kind, value in outcomes if kind == "claim" and value] == [active["claim_id"]]

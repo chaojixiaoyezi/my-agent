@@ -1,4 +1,5 @@
-"""输入回执对账在确认锁争用与源预算耗尽时仍保存有界进度。"""
+"""验证输入回执的有限对账、错误分流和热区快速路径。"""
+import errno
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -38,6 +39,9 @@ def test_busy_ack_retains_original_pending_version_and_allows_later_delivery(tmp
     index.refresh("receipt", first.parent)
     original_version = dict(index.page("receipt"))["a"]
     original_receipt = first.read_bytes()
+    # 线程实际持锁，源预算冻结以隔离宿主调度抖动。
+    monotonic = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic)
     settled, held, release = Event(), Event(), Event()
     publications = []
     reconcile = inputs._reconcile_receipt_path
@@ -168,3 +172,133 @@ def test_source_expiry_before_first_settlement_does_not_advance_cursor(tmp_path,
     summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=1)
     assert summary["queued"] == 1 and (paths.inbox / "a.json").is_file()
     assert io.read_json_snapshot(_cursor(paths)).payload["last_name"] == "a.json"
+
+
+@pytest.mark.parametrize("folder", ["inbox", "processing"])
+def test_hot_input_never_opens_the_terminal_locator(tmp_path, monkeypatch, folder):
+    paths = _paths(tmp_path)
+    payload = _valid_receipt_dict("a", state="queued")
+    receipt = inputs.gateway_input_receipt_path(paths, "a")
+    io.write_json_file_atomic(receipt, payload)
+    hot_file = getattr(paths, folder) / receipt.name
+    io.write_json_file_atomic(hot_file, payload["prepared_request"])
+    lookups = []
+    find_terminal = inputs.gateway_terminal_exists
+
+    def observe_lookup(paths, name):
+        lookups.append(name)
+        return find_terminal(paths, name)
+
+    monkeypatch.setattr(inputs, "gateway_terminal_exists", observe_lookup)
+    summary = inputs.reconcile_gateway_input_receipts(paths, object())
+    assert summary["queued"] == 1 and summary["errors"] == 0
+    assert lookups == [] and io.read_json_snapshot(hot_file).payload == payload["prepared_request"]
+
+
+def test_terminal_lookup_still_checks_whether_a_hot_request_appeared(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    io.write_json_file_atomic(paths.terminal / "a.json", {"id": "a", "status": "done"})
+    find_terminal = inputs.gateway_terminal_exists
+
+    def publish_hot_during_lookup(paths, name):
+        terminal_exists = find_terminal(paths, name)
+        assert terminal_exists
+        prepared = _valid_receipt_dict("a", state="queued")["prepared_request"]
+        io.write_json_file_atomic(paths.processing / name, prepared)
+        return terminal_exists
+
+    monkeypatch.setattr(inputs, "gateway_terminal_exists", publish_hot_during_lookup)
+    assert not inputs._terminal_request_without_hot(paths, "a")
+
+
+@pytest.mark.parametrize(("lookup_number", "reason", "expire", "expected_cursor"), [
+    (1, "projection_read_deadline", True, "a.json"),
+    (2, "projection_read_deadline", True, "b.json"),
+    (1, "projection_read_deadline", False, "b.json"),
+    (1, "projection_path_access_denied", True, "b.json"),
+])
+def test_receipt_projection_deadline_keeps_source_or_ack_obligation(
+        tmp_path, monkeypatch, lookup_number, reason, expire, expected_cursor):
+    paths = _paths(tmp_path)
+    _write_receipts(paths, [("consumed", "a"), ("terminal_unknown", "b"), ("queued", "c")])
+    terminal = paths.terminal / "b.json"
+    io.write_json_file_atomic(terminal, {"id": "b", "status": "done"})
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("receipt", paths.root / "input_receipts")
+    pending_before = index.page("receipt")
+    source = inputs.gateway_input_receipt_path(paths, "b")
+    contents = source.read_bytes()
+    monotonic = time.monotonic()
+    lookup_count = 0
+    find_terminal = inputs.gateway_terminal_exists
+
+    def fail_one_lookup(paths, name):
+        nonlocal lookup_count, monotonic
+        if name == terminal.name:
+            lookup_count += 1
+            if lookup_count == lookup_number:
+                if expire:
+                    monotonic += 0.027
+                raise inputs.ProjectionReadUnavailableError(
+                    "test locator observation", reason=reason, retryable=reason == "projection_read_deadline",
+                )
+        return find_terminal(paths, name)
+
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic)
+    monkeypatch.setattr(inputs, "gateway_terminal_exists", fail_one_lookup)
+    summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=2, deadline=monotonic + 0.025)
+    deferral = expire and reason == "projection_read_deadline"
+    if deferral:
+        assert summary["yielded"] and not summary["last_error"]
+        assert summary["errors"] == 0 and summary["pending_ack"] == (lookup_number == 2)
+        inputs.raise_if_input_reconcile_unsettled(summary)
+    else:
+        assert summary["errors"] == 1
+        with pytest.raises(inputs.GatewayInputReconcileUnsettledError):
+            inputs.raise_if_input_reconcile_unsettled(summary)
+        assert summary["last_error"]["reason"] == reason
+    assert io.read_json_snapshot(_cursor(paths)).payload["last_name"] == expected_cursor
+    assert index.page("receipt") == pending_before[1:]
+    assert summary["quarantined"] == 0 and source.read_bytes() == contents
+    assert not (paths.inbox / "c.json").exists()
+
+    summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=2, deadline=monotonic + 0.025)
+    assert summary["errors"] == 0 and (paths.inbox / "c.json").is_file()
+    assert index.page("receipt") == pending_before[-1:]
+
+
+def test_initial_receipt_read_lock_defers_and_preserves_the_original_version(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _write_receipts(paths, [("consumed", "a"), ("queued", "b")])
+    first = inputs.gateway_input_receipt_path(paths, "a")
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("receipt", first.parent)
+    pending_before = index.page("receipt")
+    monotonic = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: monotonic)
+    held, release = Event(), Event()
+
+    def hold_receipt_lock():
+        with shared_json_file_lock(first):
+            held.set()
+            assert release.wait(5)
+
+    with ThreadPoolExecutor(1) as locker:
+        worker = locker.submit(hold_receipt_lock)
+        try:
+            assert held.wait(5)
+            with pytest.raises(BlockingIOError) as caught:
+                inputs.read_gateway_input_receipt(paths, "a", blocking=False)
+            summary = inputs.reconcile_gateway_input_receipts(paths, object(), deadline=time.monotonic() + 1)
+            assert summary["deferred_busy"] == 1 and summary["queued"] == 1
+            assert summary["errors"] == summary["pending_ack"] == summary["quarantined"] == 0
+            assert caught.value.errno == errno.EBUSY
+            assert index.page("receipt") == pending_before
+            assert (paths.inbox / "b.json").is_file() and not worker.done()
+        finally:
+            release.set()
+        worker.result(timeout=5)
+
+    summary = inputs.reconcile_gateway_input_receipts(paths, object(), deadline=time.monotonic() + 1)
+    assert summary["consumed"] == 1 and summary["errors"] == 0
+    assert index.page("receipt") == pending_before[1:]

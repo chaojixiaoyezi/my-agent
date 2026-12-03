@@ -8,9 +8,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event, local
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation import (
     ConversationStore,
@@ -35,10 +37,9 @@ def _budget(size):
 
 @pytest.fixture
 def stable_files(monkeypatch):
-    # 控制粗时间保护窗口，仍使用真实 FD、inode、mtime 和实际 ChangeTime 核对每片。
-    monkeypatch.setattr(message_scan.transcript_generation, "ctime_settled", lambda signature: True)
-    monkeypatch.setattr("agent_py_agent.agent.conversation.message_cursor_slice.cache_entry_trustworthy",
-                        lambda timestamp: True)
+    # 快进各读取路径共用的可信时钟，仍按真实 FD、inode、mtime 和 ChangeTime 核对每片。
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(
+        time=lambda: time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS + 1))
     monkeypatch.setattr(message_cursor, "_MESSAGE_CURSORS", CursorCache(message_cursor._MESSAGE_CURSOR_CACHE_MAX_COUNT))
     monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
 
@@ -399,6 +400,47 @@ def test_frontier_verification_resumes_with_fixed_small_slice(tmp_path, monkeypa
     assert [row.message_id for row in received] == [rows[-1]["message_id"]]
 
 
+def test_frontier_resumes_only_after_fresh_hot_source_settles(tmp_path, monkeypatch):
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch, fault="final_write")
+    target, expected = [json.loads(line) for line in original.splitlines()[-2:]]
+    hot = path.read_bytes()
+    assert hot != original and json.loads(hot.splitlines()[-1]) == expected
+    source = message_scan._optional_hot_source(path)
+    assert source is not None and source[-1] is not None
+    changed_at = max(source[3], source[4], source[-1]) / 1_000_000_000
+    now = changed_at + 1.999
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: now))
+
+    def read():
+        return store.messages.after_slice_report(
+            thread.thread_id, after_message_id=target["message_id"], limit=1,
+            budget=message_scan_budget(_budget(20_000)))
+
+    assert not message_scan._settled_hot_source(source)
+    for _ in range(3):
+        young = read()
+        assert young.partial and not young.rows and not young.load_errors
+        assert message_scan._optional_hot_source(path) == source
+
+    now = changed_at + 2.001
+    assert message_scan._settled_hot_source(source)
+    # 前缀核验和末条读取仍各用原 20,000 字节片，可信后可以在同一源上续做。
+    for _ in range(3):
+        recovered = read()
+        assert not recovered.load_errors
+        if recovered.rows:
+            break
+        assert recovered.partial
+    else:
+        pytest.fail("跨过可信窗口后，真实冷转布局未在三个读片内恢复末条")
+    assert not recovered.partial
+    assert [(row.message_id, row.content) for row in recovered.rows] == [
+        (expected["message_id"], expected["content"]),
+    ]
+    assert message_scan._optional_hot_source(path) == source and path.read_bytes() == hot
+
+
 @pytest.mark.parametrize("legacy", [False, True])
 def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, monkeypatch, stable_files, legacy):
     from agent_py_agent.tests import test_rework_r9_conversation_transcript_retention as rotation
@@ -431,24 +473,31 @@ def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, mo
         proof = {"bytes": len(raw), "lines": 1, "sha256": hashlib.sha256(raw).hexdigest()}
         peers.append((small, entry, proof))
 
+    checkpoint_restarted = False
+    scanned_bytes = 0
     for attempt in range(20):
         budget = RetentionScanBudget.default()
         result = store.messages.after_slice_report(thread.thread_id, after_message_id=target, limit=1,
                                                   budget=message_scan_budget(budget))
+        scanned_bytes += budget.size
         assert not result.load_errors
         if result.rows:
             assert [message.message_id for message in result.rows] == [expected]
             assert attempt > 0
+            assert legacy or checkpoint_restarted
             break
         assert result.partial
-        if attempt == 0 and not legacy:
-            # 丢弃进程读片状态，第二片只能由落盘的分块证据恢复。
+        if not legacy and not checkpoint_restarted:
+            # 真实时间片可能先让步，等原派生库发表实际水位再清除进程状态。
             with message_scan._hot_dedupe_db(path, read_only=True) as db:
-                offset, = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone()
-                assert 0 < offset <= budget.size
-            fresh = message_scan._PendingReads()
-            monkeypatch.setattr(message_cursor_slice, "_pending_reads", fresh)
-            store = ConversationStore(store.storage.root)
+                table = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='frontier'").fetchone()
+                frontier = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone() if table else None
+            if frontier is not None:
+                offset, = frontier
+                assert 0 < offset <= scanned_bytes
+                monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
+                store = ConversationStore(store.storage.root)
+                checkpoint_restarted = True
         for small, entry, proof in peers:
             with small.open("rb") as handle:
                 assert message_scan._transcript_prefix_matches(
@@ -689,7 +738,7 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
     monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
-    writer = ctx.Process(target=_append_from_process, args=(store.storage.root, thread.thread_id, child))
+    writer = ctx.Process(target=_append_from_process, args=(store.storage.root, thread.thread_id, child, True))
     writer.start()
     child.close()
     entries = []
@@ -710,6 +759,8 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
 
     progress, offsets = [], []
     try:
+        # 子进程启动与初始化完成后才开始给每次追加计时。
+        assert parent.poll(60) and parent.recv() is True, "canonical writer process did not become ready"
         for _ in range(36):
             append()
             result = store.messages.after_slice_report(

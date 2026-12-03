@@ -232,6 +232,9 @@ def provider_retry_event(
         retry["final"] = True
         retry["error_code"] = error_code
         text = gateway_client_error_message(error_code)
+    elif retry["error_type"] == "ProviderRetryBlocked":
+        wait = f"，预计 {wait_seconds:g} 秒后继续" if wait_seconds else ""
+        text = f"正在等待同端点共享退避放行{wait}（{layer} {retry_attempt}/{retry_total}）"
     else:
         text = (
             f"模型服务暂时不可用，{wait_seconds:g} 秒后自动重连"

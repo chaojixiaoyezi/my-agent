@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.gateway_parts.recovery import _terminal_gateway_request_payload
 from agent_py_agent.agent.plugin_host import action_specs, composition, requests, streams
 from agent_py_agent.agent.plugin_host.contracts import HostDomainPorts, decode_call
 from agent_py_agent.agent.plugin_host.conversations import workspace_changes
@@ -23,11 +24,14 @@ def event(kind, data):
             "created_at": "2026-10-27T08:00:00Z", "data": data}
 
 
-# LLM: 规范终态样本只用于纯投影测试，不伪装真实执行。
-# 函数用途: 构造带准确请求身份的终态样本。
 def terminal_row(**extra):
-    return {"id": "plugin-request-one", "status": "done", "completed_at": 1793088000,
-            "terminal_response": {"id": "plugin-request-one", "ok": True}, **extra}
+    """用规范写入器构造内层省略 status 的旧终态样本。"""
+    request_id = "plugin-request-one"
+    return _terminal_gateway_request_payload(
+        request_id,
+        extra,
+        {"id": request_id, "ok": True, "ended_at": 1793088000},
+    )
 
 
 def test_workflow_resume_receipt_kind_uses_same_prepared_digest_and_owner(request_case):

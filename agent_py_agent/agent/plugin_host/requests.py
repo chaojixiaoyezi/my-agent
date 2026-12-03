@@ -10,9 +10,15 @@ from datetime import datetime, timezone
 from ..common.nofollow_fs import read_bytes_beneath
 from ..common.opaque_id import validate_opaque_id
 from ..gateway_parts import input_delivery_service as inputs
-from ..gateway_parts.io import validated_gateway_request_fingerprint
+from ..gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN, terminal_confirmation_path
+from ..gateway_parts.io import lookup_gateway_receipt_bytes, validated_gateway_request_fingerprint
 from ..gateway_parts.request_owner_binding import frozen_request_owner
+from ..gateway_parts.response_renderer import (
+    project_gateway_terminal_outcome,
+    validate_gateway_terminal_envelope_report,
+)
 from ..runtime_errors import DataCorruptionError
+from .action_specs import action_spec
 from .contracts import project_request_state as project_request_state
 from .errors import HostAPIError
 from .schemas import GATEWAY_TO_PLUGIN_TERMINAL_STATE
@@ -23,18 +29,30 @@ _MAX_RECORD_BYTES = 4 * 1024 * 1024
 
 # LLM: 同一次只读快照不建锁/索引、不跟随链接；上限不截断后冒充完整JSON。
 # 函数用途: 严格读取一份宿主原账，明确区分缺失和损坏。
-def _read_record(paths, parts):
+def _read_record(paths, parts, *, sealed=False, allow_missing_path=False):
     try:
-        raw = read_bytes_beneath(paths.root, parts, max_bytes=_MAX_RECORD_BYTES,
-                                 require_dir_fd=True, snapshot_retries=2)
+        if sealed:
+            raw = lookup_gateway_receipt_bytes(paths.root.joinpath(*parts), no_repair=True)
+        else:
+            raw = read_bytes_beneath(paths.root, parts, max_bytes=_MAX_RECORD_BYTES,
+                                     require_dir_fd=True, snapshot_retries=2)
+    except (OSError, ValueError, DataCorruptionError) as error:
+        if not sealed and allow_missing_path and isinstance(error, FileNotFoundError):
+            return None
+        message = ("封存回执定位或校验暂不可用。请核对归档状态后查询原请求。"
+                   if sealed else "请求记录无法读取。请核对宿主存储后查询原请求。")
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message=message) from error
+    try:
         if raw is None:
             return None
+        if len(raw) > _MAX_RECORD_BYTES:
+            raise ValueError("record exceeds read limit")
         row = json.loads(raw, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
         if type(row) is not dict or not row:
             raise ValueError("invalid record")
         return row
-    except (OSError, ValueError, UnicodeError) as error:
-        raise HostAPIError("STORE_UNAVAILABLE", 503) from error
+    except (ValueError, RecursionError) as error:
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message="请求记录格式无效。请核对原记录后查询原请求。") from error
 
 
 # LLM: 存储JSON中的重复键也不能静默覆盖原身份。
@@ -77,19 +95,68 @@ def _read_receipt(paths, request_id, expected_owner, installation_ref):
 
 # LLM: 只接受与原input完整摘要一致的请求，不从responses/done/failed推断执行结局。
 # 函数用途: 读取同一请求的当前claim或规范终态。
-def _read_execution(paths, receipt):
-    name = receipt.request_id + ".json"
-    for folder in ("terminal", "processing", "pending"):
+def _read_execution(paths, receipt, *, observe_hot_when_archive_pending=False):
+    request_id = receipt.request_id
+    name = request_id + ".json"
+    terminal_path = paths.terminal / name
+    terminal_parts = terminal_path.relative_to(paths.root).parts
+    # 封存可能在松散文件的两次身份检查之间移走叶；只在原路径缺失时查询封存键。
+    row = _read_record(paths, terminal_parts, allow_missing_path=True)
+    loose = row is not None
+    archive_pending = None
+    if not loose:
+        try:
+            row = _read_record(paths, terminal_parts, sealed=True)
+        except HostAPIError as error:
+            if not observe_hot_when_archive_pending or not isinstance(error.__cause__, BlockingIOError):
+                raise
+            archive_pending = error
+    if row is not None:
+        _require_matching_request(receipt, row)
+        if (row.get("turn_phase") != "closed"
+                or validate_gateway_terminal_envelope_report(row, request_id=request_id).load_error is not None):
+            raise DataCorruptionError("terminal envelope invalid")
+        token = row.get(TERMINAL_COMMIT_TOKEN)
+        if TERMINAL_COMMIT_TOKEN in row and (type(token) is not str or not token):
+            raise DataCorruptionError("terminal durability token invalid")
+        if loose and token:
+            # 归档发布在移走松散原件之前。同一确认标记可能在两次读取之间完成封存。
+            marker_parts = terminal_confirmation_path(terminal_path).relative_to(paths.root).parts
+            marker = _read_record(paths, marker_parts, allow_missing_path=True)
+            if marker is None:
+                marker = _read_record(paths, marker_parts, sealed=True)
+            if not marker or marker.get("request_id") != request_id or marker.get(TERMINAL_COMMIT_TOKEN) != token:
+                # 已经看到终态发布过程，确认之前也不能再对同请求的旧热片派发控制。
+                return {}, ""
+        return row, "terminal"
+    for folder in ("processing", "pending"):
         row = _read_record(paths, ("requests", folder, name))
-        if row is None:
-            continue
-        if row.get("id") != receipt.request_id or not inputs._prepared_input_matches(receipt, row):
-            raise DataCorruptionError("request identity changed")
-        validated_gateway_request_fingerprint(row, receipt.request_id)
-        if folder == "terminal" and row.get("schema_version") != "gateway_terminal_request.v1":
-            raise DataCorruptionError("terminal schema invalid")
-        return row, folder
+        if row is not None:
+            _require_matching_request(receipt, row)
+            validated_gateway_request_fingerprint(row, request_id)
+            if archive_pending is not None and (
+                receipt.state == "terminal_unknown" or _execution_unknown(row)
+                or not any(_hot_request_states(receipt, row, folder))
+            ):
+                raise archive_pending
+            return row, folder
+    if archive_pending is not None:
+        raise archive_pending
     return {}, ""
+
+
+def _require_matching_request(receipt, row):
+    if row.get("id") != receipt.request_id or not inputs._prepared_input_matches(receipt, row):
+        raise DataCorruptionError("request identity changed")
+
+
+def _terminal_error_code(code):
+    # 原canonical writer用空字符串表示无错误，其他falsey类型仍是坏数据。
+    if type(code) is str and code == "":
+        return None
+    if code is not None and (type(code) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code)):
+        raise DataCorruptionError("terminal error code invalid")
+    return code
 
 
 # LLM: 原canonical完整response决定终态，用量只取同请求已记录数值；未知/资源停止不补零或猜成功。
@@ -98,20 +165,24 @@ def _terminal_view(row):
     response = row.get("terminal_response")
     if type(response) is not dict or response.get("id") != row["id"]:
         raise DataCorruptionError("terminal response missing")
-    status = GATEWAY_TO_PLUGIN_TERMINAL_STATE.get(row.get("status"))
+    raw_status, ok = row.get("status"), response.get("ok")
+    status = GATEWAY_TO_PLUGIN_TERMINAL_STATE.get(raw_status)
+    response_status = response.get("status", "done" if ok is True else "failed")
     stamp = row.get("completed_at")
     if (status is None or type(stamp) not in (float, int) or not math.isfinite(stamp)
-            or status == "succeeded" and response.get("ok") is not True):
+            or response_status != raw_status
+            or type(ok) is not bool or row.get("ok") is not ok
+            or status != "interrupted" and ok != (status == "succeeded")):
         raise DataCorruptionError("terminal status invalid")
-    if status == "work_pending" and (row.get("turn_phase") != "closed"
-            or response.get("status") != status or response.get("ok") is not False):
-        raise DataCorruptionError("work_pending terminal requires a closed turn and matching pending response")
-    code = row.get("error_code")
-    # 原canonical writer用空字符串表示无错误；不能把其他falsey类型当成空值。
-    if type(code) is str and code == "":
-        code = None
-    if code is not None and (type(code) is not str or not re.fullmatch(r"[A-Z][A-Z0-9_]{0,63}", code)):
-        raise DataCorruptionError("terminal error code invalid")
+    if status == "work_pending" and response.get("turn_phase", "closed") != "closed":
+        raise DataCorruptionError("pending response is not closed")
+    code = _terminal_error_code(row.get("error_code"))
+    if "error_code" in response and _terminal_error_code(response["error_code"]) != code:
+        raise DataCorruptionError("terminal error code conflicts with response")
+    # 用同一核心判据解释历史成功信封里保存的待续或核验失败证明，原记录仍供 revision 和计量使用。
+    projected = project_gateway_terminal_outcome({**response, "status": response_status, "error_code": code})
+    status = GATEWAY_TO_PLUGIN_TERMINAL_STATE[projected["status"]]
+    code = _terminal_error_code(projected["error_code"])
     return {"terminal_id": row["id"], "status": status,
             "completed_at": datetime.fromtimestamp(stamp, timezone.utc).isoformat().replace("+00:00", "Z"),
             "result_message_ids": [], "error_code": code,
@@ -160,14 +231,19 @@ def _execution_unknown(row):
             and observation.get("request_id") == row.get("id"))
 
 
-# LLM: 这里只映射原claim存在与显式阶段；空文件/丢失队列仍unknown，不制造waiting进度。
-# 函数用途: 把原输入和当前执行观察组装为最小公开状态。
-def _request_facts(receipt, provenance, row, folder):
-    terminal = _terminal_view(row) if folder == "terminal" else None
+def _hot_request_states(receipt, row, folder):
     claim_state = "running" if folder == "processing" and row.get("execution_attempt_id") and row.get("lease_epoch") else ""
     receipt_state = "queued" if folder == "pending" and receipt.state == "queued" else ""
     if receipt_state and row.get("admission_wait_reason"):
         receipt_state = "admission_wait"
+    return receipt_state, claim_state
+
+
+# LLM: 这里只映射原claim存在与显式阶段；空文件/丢失队列仍unknown，不制造waiting进度。
+# 函数用途: 把原输入和当前执行观察组装为最小公开状态。
+def _request_facts(receipt, provenance, row, folder):
+    terminal = _terminal_view(row) if folder == "terminal" else None
+    receipt_state, claim_state = _hot_request_states(receipt, row, folder)
     cancel = row.get("cancel_requested") is True
     state = project_request_state(receipt_state=receipt_state, claim_state=claim_state,
         cancellation_requested=cancel, canonical_terminal=terminal,
@@ -179,18 +255,23 @@ def _request_facts(receipt, provenance, row, folder):
 # LLM: 只能由授权领域适配器提供owner/安装与原路径；这是事实reader，不是完整poll/公开读取入口。
 # 函数用途: 只读原input、队列、canonical并返回最小状态事实，不创建任何目录或锁文件。
 def read_request_facts(paths, request_id, *, expected_owner, installation_ref):
+    facts, _ = _read_request_observation(paths, request_id, expected_owner=expected_owner, installation_ref=installation_ref)
+    return facts
+
+
+def _read_request_observation(paths, request_id, *, expected_owner, installation_ref, observe_hot_when_archive_pending=False):
     try:
         validate_opaque_id(request_id, kind="plugin_request")
     except ValueError as error:
         raise HostAPIError("INVALID_SCHEMA") from error
     try:
         receipt, provenance = _read_receipt(paths, request_id, expected_owner, installation_ref)
-        row, folder = _read_execution(paths, receipt)
-        return _request_facts(receipt, provenance, row, folder)
+        row, folder = _read_execution(paths, receipt, observe_hot_when_archive_pending=observe_hot_when_archive_pending)
+        return _request_facts(receipt, provenance, row, folder), row
     except HostAPIError:
         raise
     except (DataCorruptionError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RecursionError) as error:
-        raise HostAPIError("STORE_UNAVAILABLE", 503) from error
+        raise HostAPIError("STORE_UNAVAILABLE", 503, message="请求原始记录或执行身份校验失败。请核对原请求回执。") from error
 
 
 # LLM: 宿主端口只解析已验证上下文；原input/canonical继续是唯一请求权威。
@@ -229,14 +310,14 @@ class RequestDomain:
     # LLM: 请求归属先核原回执owner/install，再核当前thread范围和kind权限；chat不包含execute。
     # 函数用途: 获取当前调用可见的准确请求事实。
     def facts(self, authorized, context, paths, store):
-        facts = read_request_facts(paths, authorized.call.payload["request_id"],
-            expected_owner=context.identity, installation_ref=authorized.binding.installation_ref)
+        # 只读观察可保留已核热状态；缺归档覆盖时，控制与执行路径仍须等待终态权威。
+        facts, row = _read_request_observation(paths, authorized.call.payload["request_id"],
+            expected_owner=context.identity, installation_ref=authorized.binding.installation_ref,
+            observe_hot_when_archive_pending=action_spec(authorized.call.action).mode in {"read", "stream"})
         required = "chat" if facts["kind"] == "chat" else "execute"
         if required not in authorized.binding.capabilities:
             raise HostAPIError("CAPABILITY_DENIED", 403)
         self.conversation.require_thread(store, facts["thread_id"], authorized, context)
-        receipt, _ = _read_receipt(paths, facts["request_id"], context.identity, authorized.binding.installation_ref)
-        row, _ = _read_execution(paths, receipt)
         facts["revision"] = request_revision(row)
         return facts
 

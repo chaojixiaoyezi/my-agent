@@ -94,7 +94,7 @@ def _active_names(paths):
 
 
 @pytest.mark.parametrize("legacy", (False, True), ids=("modern", "historic"))
-def test_seven_dead_original_waits_finish_in_bounded_pages(paths, legacy):
+def test_seven_dead_original_waits_finish_in_bounded_pages(paths, legacy, monkeypatch):
     _, dead = _old_birth(True)
     epochs = ((44, 40), (14, 10), (6, 1), (6, 1), (6, 1), (8, 2), (4, 2))
     waits = [
@@ -102,6 +102,9 @@ def test_seven_dead_original_waits_finish_in_bounded_pages(paths, legacy):
         for current, original in epochs
     ]
     assert _active_names(paths) == {claim.path.name for claim, _ in waits}
+    # 本例只核七种原领取身份及页上限，实际短片时钟另有专项回归。
+    tick = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: tick)
     scan = recovery.ProcessingRecoveryScan()
     recovered = 0
     try:
@@ -364,7 +367,7 @@ def test_closed_work_pending_terminal_can_retire_drained_turn_sidecar(paths):
     assert not sidecar.exists() and canonical.read_bytes() == original
 
 
-def test_terminal_ack_and_cursor_wait_for_next_page_after_expired_marker_read(paths, monkeypatch):
+def test_terminal_ack_waits_but_visit_advances_after_expired_marker_read(paths, monkeypatch):
     claim = _claim(paths)
     response = {"id": claim.request_id, "status": "done", "ok": True}
     canonical = recovery.terminalize_gateway_request_file(
@@ -379,7 +382,6 @@ def test_terminal_ack_and_cursor_wait_for_next_page_after_expired_marker_read(pa
     deadline = time.monotonic() + 1
 
     cursor = paths.root / "projection_state" / "terminal_cursor.json"
-    before = cursor.read_bytes() if cursor.exists() else None
     page = {}
     with monkeypatch.context() as patch:
         def expire_after_read(*args, **kwargs):
@@ -392,8 +394,8 @@ def test_terminal_ack_and_cursor_wait_for_next_page_after_expired_marker_read(pa
         assert recovery.repair_gateway_terminal_projections(paths, agent=None, deadline=deadline, page_report=page) == (0, [])
     assert page["budget_exhausted"] and page["scan_pending"]
     assert index.page("terminal") == (key,)
-    assert (cursor.read_bytes() if cursor.exists() else None) == before
-    assert recovery.repair_gateway_terminal_projections(paths, agent=None, deadline=time.monotonic() + 1) == (0, [])
+    assert io.read_json_snapshot(cursor).payload["last_name"] == canonical.name
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None) == (0, [])
     assert not index.page("terminal") and canonical.is_file()
 
 

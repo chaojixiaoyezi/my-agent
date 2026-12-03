@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1953,
+  "count": 1955,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7588,6 +7588,14 @@
       "description": "网关终态请求目录候选列表缓存的最大目录数。"
     },
     {
+      "name": "_TERMINAL_CURSOR_CHECKPOINT_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 0.01,
+      "unit": "秒",
+      "category": "其它",
+      "description": "终态页的后置预算只允许发表访问游标，不能补做业务结算。"
+    },
+    {
       "name": "_TERMINAL_MARKER_AUDIT_CACHE_MAX_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/recovery.py",
       "value": 8192,
@@ -7602,6 +7610,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "只节流可重建投影；启动和每小时完整复核兜住原位改写，规范终态与结算仍逐条核验。"
+    },
+    {
+      "name": "_TERMINAL_RETRY_CACHE_MAX_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "重试",
+      "description": "退避仅为调度提示；精确版本仍由原待核索引持久保存。"
     },
     {
       "name": "_INPROC_AUDIT_MAX_CURSORS",

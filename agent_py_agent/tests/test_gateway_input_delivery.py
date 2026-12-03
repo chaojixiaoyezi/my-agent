@@ -1,14 +1,16 @@
 """回执批扫只恢复未收敛项，每批仅在退出时提交一次扫描位置。"""
 from __future__ import annotations
 
+import errno
 import json
 from dataclasses import replace
+from pathlib import Path
 
 import pytest
 
 from agent_py_agent.agent.backends.bounded_call import BoundedCallExitUnconfirmedError
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import GatewayJsonReadReport, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 
@@ -29,6 +31,33 @@ def _receipts(tmp_path, states):
         write_json_file_atomic(delivery.gateway_input_receipt_path(paths, request_id), receipt.to_dict())
         assert delivery.read_gateway_input_receipt(paths, request_id) == receipt
     return paths
+
+
+def test_receipt_read_preserves_reported_lock_errno(tmp_path, monkeypatch):
+    paths = _receipts(tmp_path, ["consumed"])
+    report = GatewayJsonReadReport({}, {"errno": errno.EAGAIN}, lock_busy=True)
+    monkeypatch.setattr(delivery, "read_json_file_report", lambda *_args, **_kwargs: report)
+    with pytest.raises(BlockingIOError) as caught:
+        delivery.read_gateway_input_receipt(paths, "receipt-000", blocking=False)
+    assert caught.value.errno == errno.EAGAIN
+
+
+def test_receipt_read_disk_fault_is_still_reported_as_io_error(tmp_path, monkeypatch):
+    paths = _receipts(tmp_path, ["consumed"])
+    fault_path = delivery.gateway_input_receipt_path(paths, "receipt-000")
+    read = Path.read_bytes
+
+    def fail_receipt_read(path):
+        if path == fault_path:
+            raise OSError(errno.EIO, "test receipt read failure")
+        return read(path)
+
+    monkeypatch.setattr(Path, "read_bytes", fail_receipt_read)
+    summary = delivery.reconcile_gateway_input_receipts(paths, object())
+    assert summary["errors"] == 1 and summary["deferred_busy"] == summary["quarantined"] == 0
+    with pytest.raises(delivery.GatewayInputReconcileUnsettledError):
+        delivery.raise_if_input_reconcile_unsettled(summary)
+    assert summary["last_error"]["reason_code"] == "INPUT_RECEIPT_IO_UNAVAILABLE"
 
 
 # LLM: spy仍调用原子游标writer，不替换真实读取或状态机；同时记录提交时序和真实文件写次数。

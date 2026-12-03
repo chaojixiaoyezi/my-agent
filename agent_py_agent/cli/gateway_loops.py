@@ -1921,7 +1921,11 @@ class _RequestDispatcher:
             startup.requeued += report.summary["requeued"]
             startup.failed += report.summary["failed"]
         if is_startup or self._processing_recovery_scan.more:
-            self._recover_throttle.continue_scan()
+            delay = self._processing_recovery_scan.confirmation_delay()
+            if delay is None:
+                self._recover_throttle.continue_scan()
+            else:
+                self._recover_throttle.continue_scan(delay)
 
     # 满页表示仍有待核积压，启动完整核对后沿原游标继续扫描。
     def _project_terminals_once(self) -> None:
@@ -6074,9 +6078,9 @@ class _RecoverThrottle:
     def remaining(self) -> float:
         return max(0.0, self._next_at - time.monotonic())
 
-    def continue_scan(self) -> None:
+    def continue_scan(self, delay: float = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS) -> None:
         """已有目录页待读取时复用正常派发间隔，整轮结束后恢复租约扫描节奏。"""
-        self._next_at = min(self._next_at, time.monotonic() + GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
+        self._next_at = min(self._next_at, time.monotonic() + delay)
 
 
 # LLM: 心跳文件写入循环：节奏是 lease_service.GATEWAY_HEARTBEAT_INTERVAL_SECONDS（至少 1 秒），写失败只记日志不退出；
