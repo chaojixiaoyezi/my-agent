@@ -4,7 +4,7 @@ import json
 import logging
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import Mock
+from unittest.mock import Mock, call
 
 import pytest
 
@@ -16,12 +16,14 @@ from agent_py_agent.agent.scheduler.delivery_policy import (
     ScheduleDeliveryTargetUnauthorized,
     available_delivery_targets,
 )
+from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
 from agent_py_agent.agent.scheduler.repository import SchedulerStateError
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.user_space import capability_requests as requests
 from agent_py_agent.agent.user_space import temporary_grants as grants
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_quota import OwnerQuotaUnavailable
+from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
 
 def _agent_case(tmp_path):
@@ -92,13 +94,20 @@ def test_next_construction_retries_after_operator_removes_bad_store(tmp_path, ca
 
 @pytest.mark.parametrize('exception', [SchedulerStateError('private text'), OwnerQuotaUnavailable('private text')])
 def test_prepare_contains_recovery_error_after_creator_migration(monkeypatch, caplog, exception):
-    migrate = Mock()
-    monkeypatch.setattr(creator_migration, 'migrate_monitor_creators', migrate)
-    repository = SimpleNamespace(recover_interrupted_executions=Mock(side_effect=exception))
+    startup = Mock()
+    startup.recover.side_effect = exception
+    monkeypatch.setattr(creator_migration, 'migrate_monitor_creators', startup.migrate)
+    monkeypatch.setattr(recovery, 'time', SimpleNamespace(monotonic=lambda: 10.0))
+    repository = SimpleNamespace(recover_interrupted_executions=startup.recover)
+    conversation_store = object()
     with caplog.at_level(logging.WARNING):
-        recovery.prepare_repository(repository, object(), now=123)
-    migrate.assert_called_once()
-    repository.recover_interrupted_executions.assert_called_once_with(now=123)
+        progress = recovery.prepare_repository(repository, conversation_store, now=123)
+    page = SchedulerTickPage(deadline=10.0 + STORAGE_LANE_SLICE_MS / 1000, limit=16)
+    assert startup.mock_calls == [
+        call.migrate(repository, conversation_store, now=123),
+        call.recover(now=123, page=page),
+    ]
+    assert progress.after['recover'] is None and not progress.history_pending
     assert 'phase=prepare' in caplog.text and type(exception).__name__ in caplog.text
     assert 'private text' not in caplog.text
 

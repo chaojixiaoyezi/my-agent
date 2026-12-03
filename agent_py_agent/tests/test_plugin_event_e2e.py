@@ -155,6 +155,23 @@ def _prepare_case(agent, monkeypatch, case):
     return tool, recorded, client_events
 
 
+def _assert_gateway_turn_outcome(result, execution, *, blocked_effect=None):
+    if blocked_effect is None:
+        assert (result['ok'], result['status'], result.get('error_code', '')) == (True, 'done', '')
+        return
+    assert (result['ok'], result['status'], result['error_code'], result['effect_outcome']) == (
+        False, 'failed', 'OPERATION_VERIFICATION_FAILED', 'not_started')
+    verification = result['operation_verification']
+    assert (verification['schema'], verification['status'], verification['operation_count']) == (
+        'operation_verification.v1', 'failed', 1)
+    operation, = verification['operations']
+    assert (operation['tool'], operation['call_id'], operation['effect'], operation['verification_status']) == (
+        execution.call.tool_name, execution.call.call_id, blocked_effect, 'not_started')
+    assert (operation['error_code'], operation['failure_stage'], operation['handler_executed'],
+            operation['effect_outcome']) == (
+        execution.result.error_code, 'authorization', False, 'not_started')
+
+
 @pytest.mark.parametrize('case', ['normal', 'type_invalid', 'policy_denied', 'user_denied'])
 def test_six_events_reach_handshake_plugin_on_real_gateway_turn(gateway, monkeypatch, case):
     agent, paths, server, _observed = gateway
@@ -176,12 +193,14 @@ def test_six_events_reach_handshake_plugin_on_real_gateway_turn(gateway, monkeyp
         path = paths.processing / path.name
         path.write_text(json.dumps(request))
         result = _handle_gateway_request(agent, path)
-        assert result['ok'], json.dumps(result, ensure_ascii=False)
         assert agent.backend.calls >= 2
         rejected = case != 'normal'
         assert tool.executions == (0 if rejected else 1)
         assert len(recorded) == 1
         _assert_canonical_result(recorded[0], client_events, case)
+        _assert_gateway_turn_outcome(
+            result, recorded[0], blocked_effect='dangerous' if case == 'policy_denied' else None,
+        )
         command = parse_conversation_control('/verbose on', reject_unknown_slash=True)
         receipt = execute_gateway_control_operation(agent, paths, command,
             GatewayControlScope(user_id='admin', channel='chat', conversation_id='e2e-thread',
@@ -198,7 +217,8 @@ def test_six_events_reach_handshake_plugin_on_real_gateway_turn(gateway, monkeyp
         _assert_v2_thread_refs(events, rejected)
         assert 'private-marker' not in json.dumps(events)
         ended = next(event['facts'] for event in events if event['type'] == 'turn_ended')
-        assert ended['status'] == 'done' and ended['tool_calls'] == 1
+        assert (ended['request_id'], ended['status'], ended['error_code'], ended['tool_calls']) == (
+            request_id, result['status'], result.get('error_code', ''), 1)
     finally:
         harness.hub.close()
 

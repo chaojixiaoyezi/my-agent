@@ -16,6 +16,7 @@ from agent_py_agent.agent.runtime_db.managed_operation_store import AuthorityCon
 from agent_py_agent.agent.runtime_db.operations import RuntimeConflictError
 from agent_py_agent.agent.tooling import process_session_store
 from agent_py_agent.agent.tooling.mcp_client import MCPError
+from agent_py_agent.agent.tooling.process_cleanup_evidence import validate_cleanup_reference
 from agent_py_agent.agent.tooling.process_registry import _process_instance_terminated
 from agent_py_agent.agent.tooling.process_session_cleanup import ProcessSessionCleanup
 from agent_py_agent.tests.plugin_deactivation_fixtures import activation_component
@@ -136,17 +137,43 @@ def test_cleanup_unknown_keeps_revoked_state_and_original_resource_evidence(tmp_
 
     service = installed_manager(tmp_path)
     with activation_component(service, tmp_path, preparation=False) as state:
-        store = process_session_store.ProcessSessionStore(state["client"].connection().binding.managed.hosted.store_root)
+        hosted = state["client"].connection().binding.managed.hosted
+        store = process_session_store.ProcessSessionStore(hosted.store_root)
+        session_id = hosted.record["session_id"]
+        initial = store.load(session_id)
+        assert initial.load_error is None and initial.record["status"] == "running"
         original = plugin_deactivation.stop_process_session
+        selected_sessions = []
+
         def unconfirmed(store, selected):
+            selected_sessions.append(selected["session_id"])
             cleaned = original(store, selected)
             return ProcessSessionCleanup(cleaned.record, False, cleaned.terminations)
-        monkeypatch.setattr(plugin_deactivation, "stop_process_session", unconfirmed)
-        result = service.command("/plugins disable sample-peek", revision=service.catalog().revision, request_id="disable")
-        assert result["state"] == "outcome_unknown"
-        assert service.installations.snapshot()[0].activation.phase == "revoked"
-        assert len(store.list_records()[0]) == 1
-        monkeypatch.setattr(plugin_deactivation, "stop_process_session", original)
+
+        with monkeypatch.context() as fault:
+            fault.setattr(plugin_deactivation, "stop_process_session", unconfirmed)
+            result = service.command("/plugins disable sample-peek", revision=service.catalog().revision,
+                                     request_id="disable")
+        assert result["state"] == "outcome_unknown" and result["ok"] is False
+        assert "cleanup_consumption" not in result
+        assert selected_sessions == [session_id]
+        revoked = service.installations.snapshot()[0]
+        assert not revoked.enabled and revoked.activation.phase == "revoked"
+        assert revoked.activation_id == initial.record["activation_scope"]["activation_id"]
+        # 用原句柄读取精确证据，避免有界目录投影暂不可用时把空投影误判为证据已删除。
+        retained = store.load(session_id)
+        assert retained.load_error is None and retained.record["stop_requested"] is True
+        for key in ("session_id", "activation_scope", "pid", "pid_birth_token", "child_pid", "child_pid_birth_token"):
+            assert retained.record[key] == initial.record[key]
+
         retry = service.command("/plugins disable sample-peek", revision=service.catalog().revision, request_id="retry")
         assert retry["state"] == "succeeded" and retry["details"]["cleanup_confirmed"]
-        assert service.command("/plugins status disable", revision="", request_id="query")["state"] == "outcome_unknown"
+        assert retry["details"]["released"] and retry["cleanup_consumption"] == {"state": "consumed", "count": 1}
+        reference, = retry["details"]["release"]["resources"]
+        validate_cleanup_reference(reference)
+        assert reference["session_id"] == session_id
+        assert reference["revision"] >= retained.record["revision"]
+        consumed = store.load(session_id)
+        assert consumed.load_error is None and consumed.record == {}
+        receipt = service.command("/plugins status disable", revision="", request_id="query")
+        assert receipt["state"] == "outcome_unknown" and receipt["operation_id"] == result["operation_id"]
