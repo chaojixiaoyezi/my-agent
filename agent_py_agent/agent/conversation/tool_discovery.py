@@ -436,12 +436,21 @@ def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[
 def recent_used_tool_names_from_messages(messages: Iterable[object]) -> tuple[str, ...]:
     from .native_history import iter_provider_history_messages_from_rows
 
-    recent = []
-    for message in iter_provider_history_messages_from_rows(messages):
+    return refresh_discovery_recency((), list(_provider_tool_use_names(iter_provider_history_messages_from_rows(messages))))
+
+
+def _provider_tool_use_names(messages: Iterable[object]) -> Iterable[str]:
+    """从保留的原生助手回执读真正的工具引用，忽略用户或外部输出里的同名字段。"""
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
         content = message.get("content")
-        if message.get("role") == "assistant" and isinstance(content, list):
-            recent.extend(block.get("name") for block in content if block.get("type") == "tool_use")
-    return refresh_discovery_recency((), recent)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (isinstance(block, dict) and block.get("type") == "tool_use"
+                    and isinstance(name := block.get("name"), str)):
+                yield name
 
 
 # LLM: CAS内纯计算（#208 决策 3）：已暴露、仍在发现史内的有序工具表原样保留（内容与顺序都不变），不论是否超过32项、
@@ -651,6 +660,8 @@ def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[
     excluded.update(normalized_loaded_tools(state.get(BACKGROUND_PRESENTATION_ORDER_KEY, ())))
     excluded.update(getattr(snapshot, "preloaded_tool_names", ()) or ())
     excluded.update(getattr(snapshot, "surface_eager_names", ()) or ())
+    excluded.update(_provider_tool_use_names(getattr(params, "provider_history_messages", None) or ()))
+
     from ..backends.tool_ir import AssistantTurn
 
     for turn in getattr(params, "tool_ir_history", None) or ():

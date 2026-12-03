@@ -11,7 +11,10 @@ from agent_py_agent.agent.conversation.compact_headroom import (
     admit_compact_headroom,
     prove_fixed_floor,
 )
-from agent_py_agent.agent.conversation.tool_discovery import _wire_tools_removed_in_order
+from agent_py_agent.agent.conversation.tool_discovery import (
+    _rediscoverable_cold_order,
+    _wire_tools_removed_in_order,
+)
 
 
 def _table(names, tokens):
@@ -104,3 +107,23 @@ def test_effective_reduction_must_preserve_payload_and_fixed_tool_cache_bytes():
                                             cold_names={"cold", "cold-last"})
     assert not _wire_tools_removed_in_order(old, _wire(("fixed", "cold"), system="new", mark=True), {"cold-last"},
                                             cold_names={"cold", "cold-last"})
+
+
+def test_rediscoverable_order_protects_canonical_retained_tool_use(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_compactcall_websocket import _setup
+
+    agent, thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
+    snapshot = agent.tools.runtime_snapshot()
+    retained, cold = "read_file", "write_file"
+    assert all(snapshot.runtime(name) is not None for name in (retained, cold))
+    params = SimpleNamespace(
+        tool_runtime_snapshot=snapshot,
+        provider_history_messages=[
+            {"role": "user", "content": [{"type": "tool_use", "name": cold}]},
+            {"role": "assistant", "content": [{"type": "tool_use", "name": retained}]},
+        ],
+    )
+    current = SimpleNamespace(loaded_tool_names=(retained, cold), metadata={
+        **thread.metadata, "discovered_tool_history": [retained, cold],
+    })
+    assert _rediscoverable_cold_order(agent, params, current, _wire(("tool_search", retained, cold)), ()) == (cold,)
