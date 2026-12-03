@@ -683,7 +683,7 @@ class TestCreateSubagentsItemsMode:
         created = mock_agent.subagents.create_run.call_args.kwargs["params"]
         assert created.attributes["covers"] == ["impl-core"]
 
-    def test_nested_create_uses_same_planned_delegation_preflight(bind_test_subagent_run, self, tmp_path):
+    def test_nested_create_uses_same_planned_delegation_preflight(self, bind_test_subagent_run, tmp_path):
         """孙代理也可不绑定主计划；只有主动提供的错误 covers 才走原子拒绝。"""
         from agent_py_agent.agent.agent_core.orchestration_tools import _nested_create_params
 
