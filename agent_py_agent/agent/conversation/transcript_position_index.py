@@ -69,10 +69,11 @@ def transcript_derived_stamp(path: Path) -> os.stat_result | None:
 
 
 @contextmanager
-def quiesce_transcript_derived(*hot_paths: Path):
+def quiesce_transcript_derived(hot_path: Path, related_hot: Path | None = None):
     """持规范消息锁调用。原 SQLite 锁守住搬移、撤回和删除，所有托管连接已关闭。"""
     from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 
+    hot_paths = (hot_path,) if related_hot is None else (hot_path, related_hot)
     with ExitStack() as locks:
         for hot in hot_paths:
             members = transcript_derived_paths(hot)
