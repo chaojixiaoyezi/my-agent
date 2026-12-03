@@ -38,6 +38,7 @@
       "ref": "two",
       "session": "second",
       "text": "fixture-question",
+      "expected_status": "work_pending",
       "release_provider_after_child": "parent-closeout",
       "wait": "completed"
     },

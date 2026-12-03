@@ -16,10 +16,14 @@ ID_NAMESPACES = {name: name for name in (
 )}
 ID_NAMESPACES.update({"previous_request_id": "request_id", "previous_execution_attempt_id": "execution_attempt_id",
                       "predecessor_thread_id": "thread_id", "input_request_id": "request_id", "child_id": "run_id"})
-TERMINAL = frozenset({"done", "failed", "cancelled", "completed", "succeeded", "interrupted"})
+TERMINAL = frozenset({"done", "failed", "cancelled", "completed", "succeeded", "interrupted", "work_pending"})
 ACTIVE = frozenset({"running", "processing", "started"})
 TIMESTAMP_KEYS = frozenset({"at", "timestamp", "created_at", "updated_at", "started_at", "finished_at", "heartbeat_at"})
 GENERATED_LABEL = re.compile(r"gwreq-msg-[0-9a-f]{32}|gateway-attempt-[0-9a-f]{32}|tool_operation:[0-9a-f]{32}|thread-[0-9a-f]{16}|wake-[0-9a-f]{16}|(?:agentrun|taskrun|attempt|subagent)-[0-9]+-[0-9a-f]+")
+CAPABILITY_PROBE_PROMPT = re.compile(
+    r"Call my_agent_capability_probe exactly once with nonce (?P<nonce>[0-9a-f]{16})\."
+    r"(?: Pass these exact arguments: (?P<arguments>\{[^\n]*\})\.)? Do not answer in prose\."
+)
 
 
 _RUNTIME_POSITIVE_BYTES = "runtime_positive_bytes"
@@ -88,6 +92,24 @@ def normalize(trace):
             maps[namespace][key] = f"{namespace}#{len(maps[namespace]) + 1}"
         return maps[namespace][key]
 
+    def probe_text(value):
+        """保留原始探针正文的形状，只改精确参数中同一随机标识的引用。"""
+        match = CAPABILITY_PROBE_PROMPT.fullmatch(value)
+        if match is None:
+            return value
+        nonce = match["nonce"]
+        stable = identity("probe_nonce", nonce)
+        if (arguments := match["arguments"]) is not None:
+            try:
+                exact = json.loads(arguments) == {"nonce": nonce, "detail": {"nested_nonce": nonce}}
+            except json.JSONDecodeError:
+                exact = False
+            if exact:
+                start, end = match.span("arguments")
+                value = value[:start] + arguments.replace(json.dumps(nonce), json.dumps(stable)) + value[end:]
+        start, end = match.span("nonce")
+        return value[:start] + stable + value[end:]
+
     # LLM: Collect timestamps before conversion so reversing finish/start cannot keep the same normal form.
     # 函数用途: Gather all instants in one source/session without reordering events.
     def collect(value, stream, key=""):
@@ -111,7 +133,7 @@ def normalize(trace):
 
     # LLM: 日期只在本事件声明的fixture根路径内处理；源码日期、伪根文本与普通文件名保持可比较。
     # 函数用途: Preserve provider prompt text while making its generated labels repeatable.
-    def text(value, event, *, tool_header=False, runtime_measurements=False):
+    def text(value, event, *, tool_header=False, runtime_measurements=False, capability_probe=False):
         root = event.get("fixture_root")
         if root:
             value = re.sub(r"(?<![\w/.-])((?:/private)?" + re.escape(root) + r")(/[^\s\"'<>\\]*)", fixture_dates, value)
@@ -130,7 +152,7 @@ def normalize(trace):
         # Header identities have already been visited before nested provider bodies.
         for namespace, mapping in list(maps.items()):
             for (_type, original), stable in list(mapping.items()):
-                if namespace != "fixture_root" and original and len(original) > 8:
+                if namespace not in {"fixture_root", "probe_nonce"} and original and len(original) > 8:
                     value = value.replace(original, stable)
         value = GENERATED_LABEL.sub(lambda match: identity("embedded_id", match.group()), value)
         # 裁剪可能只留下子代理目录的时间戳前缀；只归一该路径末段，不吞掉其它数字文件名。
@@ -162,7 +184,8 @@ def normalize(trace):
                     lambda match: "[timestamp#1..timestamp#2]" if float(match.group()) > 0 else
                     "[timestamp#2..timestamp#1]" if float(match.group()) < 0 else "[timestamp#1..timestamp#1]", header)
             value = header + separator + payload
-        value = re.sub(r"(?<=nonce )[0-9a-f]{16}", lambda match: identity("probe_nonce", match.group()), value)
+        if capability_probe:
+            value = probe_text(value)
         # Rendered workspace / # Current Time clock snapshots are independent metadata substreams, not lifecycle clocks.
         # 生产端使用 %Z 或 ISO8601+时区偏移 (Weekday)；旧基线已替换日期但仍带时区或星期，也须归入同一幂等表示。
         value = re.sub(
@@ -186,15 +209,19 @@ def normalize(trace):
 
     # LLM: Nested values keep all epoch/state/count fields; only declared volatile identity/time fields change.
     # 函数用途: Recursively normalize a complete event without deleting payload fields.
-    def visit(value, stream, event, key="", *, tool_header=False, runtime_measurements=False):
+    def visit(value, stream, event, key="", *, tool_header=False, runtime_measurements=False, capability_probe=False):
         if isinstance(value, dict):
-            actual_tool = value.get("role") == "tool" and any(value is message for message in event.get("body", {}).get("messages", []))
-            actual_runtime = (event.get("source") == "provider" and event.get("kind") == "model_request"
-                              and value.get("role") == "user"
-                              and any(value is message for message in event.get("body", {}).get("messages", []))
-                              and str(value.get("content") or "").startswith("# Runtime Injection\n# Conversation Context\n"))
+            role = value.get("role")
+            actual_message = role in ("tool", "user") and any(value is message for message in event.get("body", {}).get("messages", []))
+            actual_tool = actual_message and role == "tool"
+            actual_model_user = (actual_message and role == "user" and event.get("source") == "provider"
+                                 and event.get("kind") == "model_request")
+            actual_runtime = (actual_model_user and str(value.get("content") or "")
+                              .startswith("# Runtime Injection\n# Conversation Context\n"))
             return {name: visit(child, stream, event, name, tool_header=actual_tool and name == "content",
-                                runtime_measurements=actual_runtime and name == "content") for name, child in value.items()}
+                                runtime_measurements=actual_runtime and name == "content",
+                                capability_probe=actual_model_user and event.get("is_probe") is True and name == "content")
+                    for name, child in value.items()}
         if isinstance(value, list):
             return [visit(child, stream, event, key) for child in value]
         if key in ID_NAMESPACES:
@@ -202,7 +229,8 @@ def normalize(trace):
         if key in TIMESTAMP_KEYS and value is not None:
             return ordinals[stream][_instant(value)]
         if isinstance(value, str) and key != "body_hash":
-            return text(value, event, tool_header=tool_header, runtime_measurements=runtime_measurements)
+            return text(value, event, tool_header=tool_header, runtime_measurements=runtime_measurements,
+                        capability_probe=capability_probe)
         return value
 
     result = []

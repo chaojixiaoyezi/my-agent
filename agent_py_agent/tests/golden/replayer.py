@@ -199,6 +199,23 @@ def _hold_background_main_ticks():
         yield
 
 
+@contextmanager
+def _before_child_dispatch_gate(release_path, timeout, poll):
+    """固定创建回执的观察时点，放行后仍由原 worker 完成派工及收口。"""
+    from unittest.mock import patch
+
+    from agent_py_agent.agent.agent_core.orchestration.background import dispatch
+
+    run_worker = dispatch._background_dispatch_worker_inner
+
+    def wait_then_dispatch(request):
+        wait_until(release_path.is_file, timeout, poll)
+        return run_worker(request)
+
+    with patch.object(dispatch, "_background_dispatch_worker_inner", wait_then_dispatch):
+        yield
+
+
 def _gateway_main():
     """在真实 Gateway 入口前安装测试日历，重启也从同一启动参数恢复。"""
     import runpy
@@ -207,21 +224,26 @@ def _gateway_main():
     gate_path = sys.argv.pop(1)
     gate_alias = sys.argv.pop(1)
     hold_background_main = sys.argv.pop(1) == "hold"
+    dispatch_release, timeout, poll = (sys.argv.pop(1) for _ in range(3))
     with ExitStack() as gates:
         gates.enter_context(_gateway_calendar(calendar_day))
         if gate_path:
             gates.enter_context(_before_model_post_gate(gate_path, gate_alias))
         if hold_background_main:
             gates.enter_context(_hold_background_main_ticks())
+        if dispatch_release:
+            gates.enter_context(_before_child_dispatch_gate(Path(dispatch_release), float(timeout), float(poll)))
         runpy.run_module("agent_py_agent", run_name="__main__", alter_sys=True)
 
 
 class ReplayGatewayProcess(GatewayProcess):
-    def __init__(self, root, provider, parameters, overrides=None, *, before_model_post_alias="", hold_background_main=False):
+    def __init__(self, root, provider, parameters, overrides=None, *, before_model_post_alias="",
+                 hold_background_main=False, hold_child_dispatch=False):
         super().__init__(root, provider, parameters, overrides)
         self.before_model_post = Path(root) / "before-model-post.json" if before_model_post_alias else None
         self.before_model_post_alias = before_model_post_alias
         self.hold_background_main = hold_background_main
+        self.child_dispatch_release = Path(root) / "child-dispatch-release" if hold_child_dispatch else None
         from agent_py_agent.tests.support.ci_authenticated_gateway import seed_gateway_credential
 
         # 回放宿主先沿正式生成入口准备私有凭据，客户端不能仅凭匿名/status成功推断它已存在。
@@ -233,7 +255,9 @@ class ReplayGatewayProcess(GatewayProcess):
         calendar_day = self.parameters["calendar_day"]
         bootstrap = "from agent_py_agent.tests.golden.replayer import _gateway_main; _gateway_main()"
         return [command[0], "-c", bootstrap, calendar_day, str(self.before_model_post or ""),
-                self.before_model_post_alias, "hold" if self.hold_background_main else "", *command[3:]]
+                self.before_model_post_alias, "hold" if self.hold_background_main else "",
+                str(self.child_dispatch_release or ""), str(self.parameters["condition_seconds"]),
+                str(self.parameters["poll_seconds"]), *command[3:]]
 
 
 class Replayer:
@@ -316,7 +340,7 @@ class Replayer:
         if step.get("wait") == "completed":
             child_phase = step.get("release_provider_after_child")
             with self._parent_closeout_after_committed_child(request_id, child_phase) if child_phase else nullcontext():
-                terminal = self.complete(alias)
+                terminal = self.complete(alias, work_pending=step.get("expected_status") == "work_pending")
                 if child_phase:
                     assert terminal["capability_closeout"]["acknowledged"] is True, terminal
         elif step.get("wait") == "provider_request":
@@ -345,7 +369,7 @@ class Replayer:
 
     # LLM: Acknowledgement is not exit; canonical terminal capability closeout is verified separately.
     # 函数用途: Read completion, record the terminal fence, and deliver a deduplicated fake adapter receipt.
-    def complete(self, alias, *, cancelled=False, uncertain=False):
+    def complete(self, alias, *, cancelled=False, uncertain=False, work_pending=False):
         request_id = self.aliases[alias]
         self.observe_start(request_id)
         row = wait_until(lambda: self.payload(request_id, terminal=True), self.bounds["condition_seconds"], self.bounds["poll_seconds"])
@@ -356,6 +380,9 @@ class Replayer:
             assert sum(not record["is_probe"] for record in self.provider.records) == state["provider_count_before"] + 1
         self.recorder.provider(self.provider, **self.fence(row))
         closeout = row.get("capability_closeout")
+        response = row["terminal_response"]
+        delivery = response.get("response") if row.get("ok") else None
+        foreground = {}
         if cancelled:
             assert closeout and closeout.get("acknowledged") is True, row
             if "shell_pid" in state:
@@ -368,10 +395,30 @@ class Replayer:
                 proof_kind="canonical_capability_and_exact_pid_absent" if "shell_pid" in state else "canonical_capability_closeout")
             self.last_stopped = {**self.fence(row), "edge": edge}
         elif uncertain:
-            response = row["terminal_response"]
             assert row["status"] == "failed" and row["ok"] is False, row
             assert response["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN", response
             assert response["side_effect_state"] == "unknown", response
+        elif work_pending:
+            flags = {"foreground_ended": True, "work_pending": True}
+            assert row["status"] == response["status"] == "work_pending" and row["ok"] is response["ok"] is False, row
+            assert row["turn_phase"] == response["turn_phase"] == "closed", row
+            assert row["foreground_work"] == response["foreground_work"] == {**flags, "wakeable_root": request_id}, row
+
+            def committed_result():
+                code, result = json_request(self.gateway.base_url, f"/result/{request_id}",
+                    headers=self.gateway.headers(), timeout=self.bounds["probe_seconds"])
+                if code == 202:
+                    assert (result["request_id"], result["status"], result["status_phase"]) == (request_id, "waiting", "closing"), result
+                    return None
+                assert code == 200 and result["status"] == "work_pending" and result["ok"] is False, result
+                return result
+
+            public = wait_until(committed_result, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            assert public["foreground_work"] == row["foreground_work"] and not public["error"], public
+            delivery = public["channel_delivery"]["content"]
+            assert delivery == response["response"], public
+            self.recorder.raw("foreground_result", public)
+            foreground = {"foreground_work": flags}
         else:
             assert row["status"] == "done" and row.get("ok") is True, row
         self.recorder.raw("terminal_file", row)
@@ -392,15 +439,15 @@ class Replayer:
             self.recorder.event("client", "input_disposition", **self.fence(row), input_request_id=input_id,
                 input_state=receipt["input_state"], delivery_status=receipt["delivery_status"])
         self.recorder.session_and_tools(self.gateway.home, self.gateway.paths(), self.fence(row))
-        response = row.get("terminal_response", {})
         self.recorder.event("queue", "attempt_terminal", **self.fence(row), state=row["status"],
             disposition="committed", response=response.get("response"), ok=row.get("ok"),
             tool_calls=response.get("tool_calls", 0), tool_rounds=response.get("tool_rounds", 0),
-            attempts=row.get("attempts", 0), closeout_acknowledged=bool(closeout and closeout.get("acknowledged")))
-        if row.get("ok") and str(response.get("response") or "").strip() and request_id not in self.delivered:
+            attempts=row.get("attempts", 0), closeout_acknowledged=bool(closeout and closeout.get("acknowledged")),
+            **foreground)
+        if delivery and delivery.strip() and request_id not in self.delivered:
             self.delivered.add(request_id)
             receipt_id = hashlib.sha256((request_id + ":fixture-im").encode()).hexdigest()
-            outbox = {"request_id": request_id, "receipt_id": receipt_id, "content": response.get("response"), "effect_kind": "im_send"}
+            outbox = {"request_id": request_id, "receipt_id": receipt_id, "content": delivery, "effect_kind": "im_send"}
             (self.root / "evidence" / f"outbox-{len(self.delivered)}.json").write_text(json.dumps(outbox))
             self.recorder.raw("fake_adapter_outbox", outbox)
             self.recorder.event("adapter", "effect", **self.fence(row), receipt_id=receipt_id, effect_kind="im_send", count=1)
@@ -545,6 +592,7 @@ class Replayer:
                 return any(row.get("gate_name") == phase and row.get("waiting") for row in self.provider.records)
 
         wait_until(provider_held, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        assert self.gateway.child_dispatch_release is not None
         [index_path] = self.gateway.home.rglob(SubagentRunIndex.filename)
         index = SubagentRunIndex(index_path.parent, read_only=True)
 
@@ -570,6 +618,7 @@ class Replayer:
             assert self.payload(request_id, terminal=True) is None and provider_held()
             self.provider.release_phase(phase)
             yield
+        self.gateway.child_dispatch_release.touch(exist_ok=False)
 
     # LLM: Child status comes from canonical task-local storage, not from a tool's accepted response.
     # 函数用途: Wait for the actual spawned child to close and record its durable terminal result.
@@ -787,7 +836,9 @@ class Replayer:
             self.gateway = ReplayGatewayProcess(self.root / "gateway", self.provider, self.bounds,
                                                 self.scenario.get("config", {}),
                                                 before_model_post_alias=before_model_post[0] if before_model_post else "",
-                                                hold_background_main=self.scenario.get("hold_background_main", False))
+                                                hold_background_main=self.scenario.get("hold_background_main", False),
+                                                hold_child_dispatch=any(step.get("release_provider_after_child")
+                                                                        for step in self.scenario["steps"]))
             self.recorder.gateway_origin = self.gateway.base_url
             self.provider.replacements = {"OWNER_HOME": str(self.gateway.home / "owners" / "local" / "main"),
                                           "PYTHON": _shell_python()}

@@ -330,6 +330,36 @@ def provider_message_trace(content, role="user"):
     return [{"source": "provider", "seq": 1, "body": body, "body_hash": hashlib.sha256(wire).hexdigest()}]
 
 
+def test_capability_probe_nonce_normalizes_only_exact_observed_arguments():
+    def probe(nonce, *, nested_nonce=None, include_detail=True):
+        prompt = f"Call my_agent_capability_probe exactly once with nonce {nonce}."
+        if include_detail:
+            arguments = {"nonce": nonce, "detail": {"nested_nonce": nested_nonce or nonce}}
+            prompt += f" Pass these exact arguments: {json.dumps(arguments)}."
+        trace = provider_message_trace(prompt + " Do not answer in prose.")
+        trace[0].update(kind="model_request", is_probe=True)
+        return trace
+
+    first, second = "00e893ab36d88b3f", "19cb4bc568ee2be9"
+    original = probe(first, include_detail=False) + probe(second)
+    before = copy.deepcopy(original)
+    normalized = normalize(original)
+    assert normalized == normalize(probe(second, include_detail=False) + probe(first))
+    normalized_body = normalized[1]["body"]
+    assert normalized_body["messages"][0]["content"].count("probe_nonce#2") == 3
+    assert normalized[1]["body_hash"] != original[1]["body_hash"]
+    assert normalize(normalized) == normalized
+    assert original == before
+    assert normalize(probe(first, include_detail=False) + probe(second, nested_nonce=first)) != normalized
+
+    business = provider_message_trace(f'Trace nonce {second}. {{"nonce": "{second}"}}')
+    business[0].update(kind="model_request", is_probe=False)
+    assert normalize(original + business)[-1] == business[0]
+    corrupted = [{**original[1], "body_hash": normalized[1]["body_hash"]}]
+    with pytest.raises(AssertionError, match="provider content/hash mismatch"):
+        normalize(corrupted)
+
+
 @pytest.mark.parametrize("suffix", ["", '"', r'\"', " ", "\n", "\\"])
 def test_clipped_subagent_directory_prefix_is_stable_before_body_hashing(suffix):
     """截断的目录时间戳不参与快照比较，正文哈希仍须先核对，归一之后保持幂等。"""
