@@ -8,9 +8,11 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from pathlib import Path
 from threading import Barrier, Event, local
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common import cache_freshness
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation import (
     ConversationStore,
@@ -35,10 +37,9 @@ def _budget(size):
 
 @pytest.fixture
 def stable_files(monkeypatch):
-    # 控制粗时间保护窗口，仍使用真实 FD、inode、mtime 和实际 ChangeTime 核对每片。
-    monkeypatch.setattr(message_scan.transcript_generation, "ctime_settled", lambda signature: True)
-    monkeypatch.setattr("agent_py_agent.agent.conversation.message_cursor_slice.cache_entry_trustworthy",
-                        lambda timestamp: True)
+    # 快进各读取路径共用的可信时钟，仍按真实 FD、inode、mtime 和 ChangeTime 核对每片。
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(
+        time=lambda: time.time() + cache_freshness.CACHE_TRUST_AGE_SECONDS + 1))
     monkeypatch.setattr(message_cursor, "_MESSAGE_CURSORS", CursorCache(message_cursor._MESSAGE_CURSOR_CACHE_MAX_COUNT))
     monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
 
@@ -397,6 +398,47 @@ def test_frontier_verification_resumes_with_fixed_small_slice(tmp_path, monkeypa
             break
         assert result.partial
     assert [row.message_id for row in received] == [rows[-1]["message_id"]]
+
+
+def test_frontier_resumes_only_after_fresh_hot_source_settles(tmp_path, monkeypatch):
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch, fault="final_write")
+    target, expected = [json.loads(line) for line in original.splitlines()[-2:]]
+    hot = path.read_bytes()
+    assert hot != original and json.loads(hot.splitlines()[-1]) == expected
+    source = message_scan._optional_hot_source(path)
+    assert source is not None and source[-1] is not None
+    changed_at = max(source[3], source[4], source[-1]) / 1_000_000_000
+    now = changed_at + 1.999
+    monkeypatch.setattr(cache_freshness, "time", SimpleNamespace(time=lambda: now))
+
+    def read():
+        return store.messages.after_slice_report(
+            thread.thread_id, after_message_id=target["message_id"], limit=1,
+            budget=message_scan_budget(_budget(20_000)))
+
+    assert not message_scan._settled_hot_source(source)
+    for _ in range(3):
+        young = read()
+        assert young.partial and not young.rows and not young.load_errors
+        assert message_scan._optional_hot_source(path) == source
+
+    now = changed_at + 2.001
+    assert message_scan._settled_hot_source(source)
+    # 前缀核验和末条读取仍各用原 20,000 字节片，可信后可以在同一源上续做。
+    for _ in range(3):
+        recovered = read()
+        assert not recovered.load_errors
+        if recovered.rows:
+            break
+        assert recovered.partial
+    else:
+        pytest.fail("跨过可信窗口后，真实冷转布局未在三个读片内恢复末条")
+    assert not recovered.partial
+    assert [(row.message_id, row.content) for row in recovered.rows] == [
+        (expected["message_id"], expected["content"]),
+    ]
+    assert message_scan._optional_hot_source(path) == source and path.read_bytes() == hot
 
 
 @pytest.mark.parametrize("legacy", [False, True])
