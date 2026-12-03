@@ -321,6 +321,72 @@ def _assert_receipts_retired(paths, originals):
         assert archive.lookup_sealed_receipt(paths, relative) == body, relative
 
 
+def test_gateway_receipt_archive_rechecks_earlier_source_before_same_slice_publication(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    first = _settled_show_prompt(paths, 'request-a', 'old prompt A', 100)
+    second = _settled_show_prompt(paths, 'request-b', 'stable prompt B', 100)
+    old_first = _receipt_members_bytes(paths, first)
+    expected_second = _receipt_members_bytes(paths, second)
+    capture_bundle = archive._capture_receipt_bundle
+    read_page = archive.directory_page
+    observed, updated = [], {}
+
+    def ordered_terminal_page(directory, cookie='', **options):
+        names, position, complete = read_page(directory, cookie, **options)
+        if directory == paths.terminal:
+            names = tuple(sorted(names))
+        return names, position, complete
+
+    def update_first():
+        with gateway_turn_transition(paths, 'request-a'):
+            members = _settled_show_prompt(paths, 'request-a', 'current prompt A', 101)
+            return _receipt_members_bytes(paths, members)
+
+    def interleave(paths, bundle, before, deadline):
+        if bundle.key == 'request-b':
+            assert observed == ['request-a']
+            # B 已进入真实请求锁，另一执行方此时获取 A 的锁并改写 A 全套原件。
+            updated.update(pool.submit(update_first).result(timeout=15))
+        captured = capture_bundle(paths, bundle, before, deadline)
+        assert captured
+        observed.append(bundle.key)
+        return captured
+
+    clock = time.monotonic()
+    monkeypatch.setattr(time, 'monotonic', lambda: clock)
+    with ThreadPoolExecutor(max_workers=1) as pool, monkeypatch.context() as scope:
+        scope.setattr(archive, 'directory_page', ordered_terminal_page)
+        scope.setattr(archive, '_capture_receipt_bundle', interleave)
+        report = _sealer()(paths, before=100, max_entries=2, max_ms=75)
+    assert observed == ['request-a', 'request-b'] and updated != old_first
+    assert report['errors'] == []
+    assert report['archived_requests'] == report['sealed_requests'] == 1, report
+    assert _receipt_members_bytes(paths, first) == updated
+    assert all(archive.lookup_sealed_receipt(paths, relative) is None for relative in updated)
+    segment, = paths.receipt_archive.glob('receipts-seg-*.jsonl')
+    assert {json.loads(line)['request_id'] for line in segment.read_bytes().splitlines()} == {'request-b'}
+    _assert_receipts_retired(paths, expected_second)
+
+    published = retired = 0
+    for _ in range(8):
+        report = _sealer()(paths, before=100, max_entries=2, max_ms=75, resume_after=report['resume_after'])
+        assert report['errors'] == []
+        published += report['archived_requests']
+        retired += report['sealed_requests']
+        if report['complete']:
+            break
+    assert report['complete'] and published == retired == 1, report
+    segments = list(paths.receipt_archive.glob('receipts-seg-*.jsonl'))
+    assert len(segments) == 2
+    records = [json.loads(line) for segment in segments for line in segment.read_bytes().splitlines()]
+    expected = {**updated, **expected_second}
+    assert len(records) == len(expected)
+    assert {row['path']: base64.b64decode(row['body']) for row in records} == expected
+    _assert_receipts_retired(paths, expected)
+
+
 def _charge_receipt_slice(scope, operation, cost_ms):
     # 只在原操作成功返回后计时，让验证与发表仍经过真实文件和锁。
     now = time.monotonic()
@@ -758,8 +824,9 @@ def _owner_maintenance_slices(home, now, *, stop_when_idle=False, **budget):
         yield json.loads((home.owner_data_dir / 'maintenance.json').read_text()), current
 
 
+@pytest.mark.parametrize('legacy_orphan', [False, True], ids=['tracked', 'legacy'])
 def test_owner_receipt_archive_recovers_orphan_when_cutoff_advances(
-    tmp_path, monkeypatch, isolated_owner_retention_projections,
+    tmp_path, monkeypatch, isolated_owner_retention_projections, legacy_orphan,
 ):
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
     from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
@@ -795,9 +862,13 @@ def test_owner_receipt_archive_recovers_orphan_when_cutoff_advances(
             break
     assert len(injected) == 1 and tick < now + advance
     orphan, = paths.receipt_archive.glob('receipts-seg-*.jsonl')
-    assert {json.loads(line)['request_id'] for line in orphan.read_bytes().splitlines()} == {'early'}
+    orphan_body = orphan.read_bytes()
+    assert {json.loads(line)['request_id'] for line in orphan_body.splitlines()} == {'early'}
     assert not (paths.receipt_archive / 'receipts-manifest.json').exists()
     assert _receipt_members_bytes(paths, (*early, *late)) == expected
+    if legacy_orphan:
+        # 老版本没有发表意图，保留同一物理段和全部源件，沿当前维护入口恢复。
+        (paths.receipt_archive / 'receipts-publication.json').unlink()
 
     for state, _ in _owner_maintenance_slices(home, now + advance + 1, **bounds):
         receipt = state['storage_maintenance']['cursors'].get('gateway_terminal', {})
@@ -805,6 +876,7 @@ def test_owner_receipt_archive_recovers_orphan_when_cutoff_advances(
         if not early[0].exists() and not late[0].exists():
             break
     _assert_receipts_retired(paths, expected)
+    assert orphan.read_bytes() == orphan_body
     segments = list(paths.receipt_archive.glob('receipts-seg-*.jsonl'))
     manifest = json.loads((paths.receipt_archive / 'receipts-manifest.json').read_text())
     assert manifest['segment_count'] == len(segments) and manifest['next_seq'] == len(segments) + 1

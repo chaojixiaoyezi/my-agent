@@ -72,6 +72,7 @@ class _ReceiptScan:
         self.checkpoint_generation = None
         self.confirm_directory_end = False
         self.retired_in_pass = False
+        self.publication_recheck = False
 
     def __next__(self):
         if self.pending is not None:
@@ -1120,13 +1121,16 @@ class _ReceiptBundle:
         self.segments.clear()
 
 
+def _receipt_source_in_flight(paths, canonical):
+    return os.path.lexists(paths.inbox / canonical.name) or os.path.lexists(paths.processing / canonical.name)
+
+
 def _receipt_source_eligible(paths, bundle, before):
     from .recovery import _terminal_projection_marker_matches
 
     canonical = bundle.canonical
     return (_aged_archived_terminal(bundle.row, bundle.key, before)
-            and not os.path.lexists(paths.inbox / canonical.name)
-            and not os.path.lexists(paths.processing / canonical.name)
+            and not _receipt_source_in_flight(paths, canonical)
             and (bundle.partial or _terminal_projection_marker_matches(paths, canonical)))
 
 
@@ -1406,7 +1410,7 @@ def _capture_receipt_bundle(paths, bundle, before, deadline):
     check_io_deadline(deadline)
     canonical = bundle.canonical
     if not bundle.members:
-        if os.path.lexists(paths.inbox / canonical.name) or os.path.lexists(paths.processing / canonical.name):
+        if _receipt_source_in_flight(paths, canonical):
             return False
         relative = canonical.relative_to(paths.root).as_posix()
         snapshot = _read_receipt_source(paths, bundle.key, relative)
@@ -1498,9 +1502,10 @@ def _read_receipt_publication_intent(paths, sequence):
     return intent
 
 
-def _recover_planned_receipt_rows(paths, existing, intent, before):
+def _recover_planned_receipt_rows(paths, existing, intent, source_proof):
     from .io import try_gateway_turn_transition
 
+    before, guarded_sources, publication_turns = source_proof
     if hashlib.sha256(existing).hexdigest() != intent['sha256']:
         raise DataCorruptionError('gateway_archive_unindexed_segment_digest_changed')
     rows, members_seen, terminal_rows = [], {}, {}
@@ -1528,13 +1533,12 @@ def _recover_planned_receipt_rows(paths, existing, intent, before):
     for key, saved in intent['sources'].items():
         members = {relative: _receipt_generation_from_json(value) for relative, value in saved.items()}
         bundle = _ReceiptBundle(paths.terminal / f'{key}.json', row=terminal_rows[key], members=members)
-        with try_gateway_turn_transition(paths, key) as acquired:
-            if not acquired:
-                raise BlockingIOError(errno.EAGAIN, 'gateway_archive_unindexed_segment_source_busy')
-            if (members_seen[key] != {relative for relative, value in members.items() if value is not None}
-                    or _receipt_members(paths, bundle.canonical) != members
-                    or not _receipt_source_eligible(paths, bundle, before)):
-                raise DataCorruptionError('gateway_archive_unindexed_segment_source_changed')
+        if key not in guarded_sources and not publication_turns.enter_context(try_gateway_turn_transition(paths, key)):
+            raise BlockingIOError(errno.EAGAIN, 'gateway_archive_unindexed_segment_source_busy')
+        if (members_seen[key] != {relative for relative, value in members.items() if value is not None}
+                or _receipt_members(paths, bundle.canonical) != members
+                or not _receipt_source_eligible(paths, bundle, before)):
+            raise DataCorruptionError('gateway_archive_unindexed_segment_source_changed')
     return rows
 
 
@@ -1579,7 +1583,7 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
     recovering = existing is not None
     if existing is not None and existing != bytes(encoded):
         if intent is not None and source_proof is not None:
-            index_rows = _recover_planned_receipt_rows(paths, existing, intent, source_proof[0])
+            index_rows = _recover_planned_receipt_rows(paths, existing, intent, source_proof)
         else:
             index_rows = _recover_unpublished_receipt_rows(existing, encoded, groups)
         encoded = existing
@@ -1884,7 +1888,8 @@ def _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, 
                 retirements.executemany('DELETE FROM retirements WHERE request_id=?', ((key,) for key in finalized))
 
 
-def _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_loose, result):
+def _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_loose, result, publication_turns,
+                                *, fresh):
     from .io import try_gateway_turn_transition
 
     ready, examined = [], 0
@@ -1892,12 +1897,24 @@ def _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_l
         if time.monotonic() >= deadline:
             break
         try:
-            with try_gateway_turn_transition(paths, bundle.key) as acquired:
-                if (acquired and _receipt_source_eligible(paths, bundle, before)
-                        and _receipt_members(paths, bundle.canonical) == bundle.members):
-                    # 暂存可以跨进程。只以原归档锁内当前段、定位和逐成员正文裁决是否已发表。
-                    if not _receipt_has_locator_rows(locator, bundle):
+            with ExitStack() as source_turn:
+                acquired = source_turn.enter_context(try_gateway_turn_transition(paths, bundle.key))
+                if not acquired:
+                    reason = 'receipt_publication_turn_busy'
+                elif (_receipt_source_in_flight(paths, bundle.canonical)
+                      or _receipt_members(paths, bundle.canonical) != bundle.members):
+                    reason = 'receipt_publication_source_changed'
+                else:
+                    reason = None
+                if reason is not None:
+                    # 原游标已越过此条，不能让被替换的热原件落在下一拍锚点之前。
+                    scan.publication_recheck = True
+                    _receipt_deferral(result, bundle.key, bundle.canonical.relative_to(paths.root).as_posix(), reason)
+                elif fresh or _receipt_source_eligible(paths, bundle, before):
+                    # 本片 locator 证明仍受同一个归档锁保护。跨片候选按当前归档覆盖重新裁决。
+                    if fresh or not _receipt_has_locator_rows(locator, bundle):
                         ready.append(bundle)
+                        publication_turns.enter_context(source_turn.pop_all())
                     elif _bundle_already_sealed(paths, locator, bundle, deadline):
                         if remove_loose:
                             scan.cleanup.append(bundle)
@@ -2001,23 +2018,22 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
             if not (scan.cleanup or scan.staged or scan.finished):
                 _discover_receipt_bundles(paths, locator, retirements, scan, before, max_entries, max_bytes, deadline,
                                           remove_loose, result, examined)
-            publishing = []
-            if scan.staged and time.monotonic() < deadline:
-                if resumed_publication:
-                    publishing = _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_loose, result)
-                else:
-                    # 本片发现已在同一归档锁中核完整来源和 locator。跨片候选才需要重新领取这些证明。
-                    publishing, scan.staged = scan.staged, []
+            with ExitStack() as publication_turns:
+                publishing = (_receipt_publishable_prefix(
+                    paths, locator, scan, before, deadline, remove_loose, result, publication_turns,
+                    fresh=not resumed_publication,
+                ) if scan.staged and time.monotonic() < deadline else [])
+                if publishing:
+                    bundles = [(bundle.key, [(relative, _captured_receipt_bytes(body))
+                                             for relative, body in bundle.captured.items()]) for bundle in publishing]
+                    source_proof = before, {bundle.key: bundle.members for bundle in publishing}, publication_turns
+                    if partition_time is None and staging_time is None:
+                        publication = _publish_receipt_segment(paths, bundles, source_proof)
+                    else:
+                        publication = _publish_receipt_segment(paths, bundles, source_proof, partition_time=partition_time,
+                                                               certify_locator=staging_time is not None)
             published_now = set()
             if publishing:
-                bundles = [(bundle.key, [(relative, _captured_receipt_bytes(body))
-                                         for relative, body in bundle.captured.items()]) for bundle in publishing]
-                source_proof = before, {bundle.key: bundle.members for bundle in publishing}
-                if partition_time is None and staging_time is None:
-                    publication = _publish_receipt_segment(paths, bundles, source_proof)
-                else:
-                    publication = _publish_receipt_segment(paths, bundles, source_proof, partition_time=partition_time,
-                                                           certify_locator=staging_time is not None)
                 result['archived_requests'] = len(publishing)
                 if publication is not None:
                     published_paths = {row[0] for row in publication[3]}
@@ -2046,14 +2062,16 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, result, removed)
             pending = bool(scan.staged or scan.cleanup or scan.pending is not None)
             scan.retired_in_pass |= bool(removed)
-            if scan.finished and scan.confirm_directory_end and not pending and scan.retired_in_pass:
-                # APFS 等文件系统的旧位置在退役 unlink 后可能提前 EOF。另启有界确认，不能把旧锚点当已覆盖。
-                scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), '')
+            if scan.publication_recheck or (scan.finished and scan.confirm_directory_end and scan.retired_in_pass):
+                # 源换代或 APFS 退役后的提前 EOF 都可能让旧游标越过热原件。确认一律从目录头重新分片。
                 result['directory_confirmation_pending'] = True
+                if not pending:
+                    scan = _ReceiptScan(_receipt_scan_entries(paths.terminal), '')
             elif not pending:
                 scan.anchor = next((name for name in reversed(examined) if name not in removed), scan.anchor)
             result['complete'] = scan.finished and not scan.seeking and not pending
-            result['resume_after'] = '' if scan.finished and not pending else scan.seeking or scan.anchor
+            result['resume_after'] = ('' if scan.publication_recheck or scan.finished and not pending
+                                      else scan.seeking or scan.anchor)
             unfinished = next((bundle for bundle in (
                 scan.cleanup[0] if scan.cleanup else None,
                 scan.staged[0] if scan.staged else None,
@@ -2086,7 +2104,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
             if scan is not None:
                 scan.close()
             reason = checkpoint.save(None)
-            result.update(complete=False, resume_after=resume_after,
+            result.update(complete=False, resume_after='' if scan is not None and scan.publication_recheck else resume_after,
                           continuation_deferred_reason=reason or 'receipt_capture_body_changed')
         except Exception as exc:
             if scan is not None:
@@ -2098,7 +2116,7 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
             elif isinstance(exc, OSError):
                 error['errno'] = exc.errno
             result['errors'].append(error)
-            result.update(complete=False, resume_after=resume_after)
+            result.update(complete=False, resume_after='' if scan is not None and scan.publication_recheck else resume_after)
     return result
 
 
