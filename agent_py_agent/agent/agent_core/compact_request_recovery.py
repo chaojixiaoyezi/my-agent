@@ -65,7 +65,9 @@ from .tool_request_capture import capture_tool_loop_request
 from .tool_request_projection import (
     ToolLoopRequestInput,
     ToolLoopRequestProjection,
+    bind_native_request_wire,
     compact_request_source_supported,
+    native_compact_scope_key,
     project_tool_loop_request,
 )
 
@@ -204,7 +206,14 @@ class PreparedCompactRecovery:
         # 摘要期间不再驻留旧请求；仅同步解绑同请求登记的能力刷新别名，任意replace视图与其它请求不受影响。
         # 解绑前先按自动判定同一口径量一次完整旧请求，作为 checkpoint 与进度里的“压缩前”大小：解绑后的冻结输入
         # 已不含历史，再量只剩系统提示和工具（2026-09-26 真机记成 35,915，实际约 31.3 万）。
-        before_tokens = _full_request_tokens(agent, frozen)
+        before_tokens = _full_request_tokens(agent, frozen, params=params)
+        if not self.force and (proof := _matching_recovery_floor(self, params, frozen)) is not None:
+            error = ConversationCompactError(
+                "COMPACT_CANDIDATE_TOO_LARGE：当前固定工具展示已占满输入上限。"
+                "本次未发送。减少已固定工具或调整到有足够输入窗口的模型后再继续。",
+                code="COMPACT_CANDIDATE_TOO_LARGE", fixed_floor_proof=proof,
+            )
+            raise _recovery_failure(self, params, before_tokens, error)
         history_digest = _continuation_history_digest(self, frozen, before_tokens)
         summary_surface, tool_source = _transcript_summary_surface(self, frozen, tool_source)
         self.active_cache_fork = None if source.messages else _active_turn_cache_fork(prompt, frozen)
@@ -241,7 +250,7 @@ class PreparedCompactRecovery:
                         baseline=getattr(source.thread, "loaded_tool_names", ()) or (),
                         committed=view.active_loaded_tool_names,
                     )
-                measured = _measure_only_projection(material, view, handoff_max_chars)
+                measured = _measure_only_projection(agent, material, view, handoff_max_chars)
                 return replace(measured, effective_loaded_tool_names_applied=True) if view.active_loaded_tool_names is not None else measured
             material = _project_mixed_recovery_material(material, view, handoff_max_chars)
             if source.compact_context is not None:
@@ -257,7 +266,7 @@ class PreparedCompactRecovery:
                     committed=view.active_loaded_tool_names,
                 )
             # 原请求视图的材料来自已解绑历史的冻结输入，计量改用解绑前的完整大小；候选照常按自身投影计量。
-            projected = _candidate_projection(material, None if view.is_candidate else before_tokens)
+            projected = _candidate_projection(agent, material, None if view.is_candidate else before_tokens)
             return replace(projected, effective_loaded_tool_names_applied=True) if view.active_loaded_tool_names is not None else projected
 
         try:
@@ -305,11 +314,16 @@ class PreparedCompactRecovery:
                 or agent.backend is not backend or agent.config is not config):
             raise ConversationCompactError("压缩后的请求材料不一致", code="COMPACT_REQUEST_PROJECTION_CHANGED")
         material = _committed_recovery_material(agent, source, result, material)
-        material = _adopt_committed_tool_pruning(material, source, result, agent=agent)
+        from ..conversation.tool_discovery import bind_committed_compact_surface
+
+        if result.admitted_surface is None:
+            material = _adopt_committed_tool_pruning(material, source, result, agent=agent)
+        bind_committed_compact_surface(material.params, result.admitted_surface)
         raw_tokens = result.request_projection.projected_tokens
         surface_fingerprint = None
         if material.projection is not None and material.projection.status == "ready":
-            raw_tokens, _ = projected_model_context_components(material.projection, media_token_reserve=media_token_reserve())
+            if result.admitted_surface is None:
+                raw_tokens, _ = projected_model_context_components(material.projection, media_token_reserve=media_token_reserve())
             surface_fingerprint = request_projection_surface_fingerprint(agent, material.projection)
         _rebase_recovery_observation(
             material, self.calibration, raw_tokens, context_surface_fingerprint=surface_fingerprint,
@@ -381,7 +395,7 @@ class PreparedCompactRecovery:
                     baseline=getattr(self.source.thread, "loaded_tool_names", ()) or (),
                     committed=active_loaded_tool_names,
                 )
-            projected = _candidate_projection(material)
+            projected = _candidate_projection(self.agent, material)
             return replace(projected, effective_loaded_tool_names_applied=True) if active_loaded_tool_names is not None else projected
 
         cache_fork, self.active_cache_fork = self.active_cache_fork, None
@@ -422,7 +436,9 @@ _ORIGINAL_PREPARE_CONVERSATION_CONTEXT = prepare_conversation_context
 def _automatic_recovery_noop(recovery, frozen: ToolLoopRequestInput, tool_source) -> bool:
     from ..conversation.compact import _compact_request_input_ceiling
 
-    projection = project_tool_loop_request(frozen)
+    projection = bind_native_request_wire(
+        recovery.agent, getattr(recovery, "render_params", None), project_tool_loop_request(frozen),
+    )
     if projection.status != "ready":
         raise ConversationCompactError("完整请求投影未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
     if not compact_request_source_supported(frozen, media_policy=configured_media_policy(recovery.agent)):
@@ -536,8 +552,7 @@ def _restore_optional_preflight(recovery, params, frozen, before_tokens: int, ex
                         and exc.code == "COMPACT_CANDIDATE_TOO_LARGE"
                         and isinstance(exc.capacity, CompactCapacityFacts)
                         and exc.capacity.input_ceiling_tokens > 0
-                        and (exc.capacity.fixed_tokens is None
-                             or exc.capacity.fixed_tokens < exc.capacity.input_ceiling_tokens))
+                        and exc.fixed_floor_proof is None)
     allowed, reason = compact_failure_is_degradable(exc, degrade_eligible=capacity_failure)
     if not allowed:
         return False
@@ -646,17 +661,35 @@ def _recovery_failure(recovery, params, before_tokens: int, exc: Exception) -> C
     else:
         message = (f"压缩未提交：{code}（{type(exc).__name__}）；"
                    "本次业务请求未发送，已消费工具保留且不重放；请按具体原因修正后再继续")
-    error = ConversationCompactError(message, code=code, capacity=capacity, recovery_facts=facts)
+    error = ConversationCompactError(
+        message, code=code, capacity=capacity, recovery_facts=facts,
+        fixed_floor_proof=exc.fixed_floor_proof if isinstance(exc, ConversationCompactError) else None,
+    )
     if isinstance(exc, CompactAttemptExhausted):
         error.attempt_facts = exc.attempt_facts
     return error
+
+
+def _matching_recovery_floor(recovery, params, frozen):
+    from ..conversation.compact import _compact_request_input_ceiling
+    from ..conversation.compact_guard import matching_floor_proof, stored_fixed_floor_proof
+    from ..conversation.compact_headroom import fixed_floor_surface_key
+
+    proof = stored_fixed_floor_proof(recovery.source.thread)
+    if proof is None:
+        return None
+    projection = bind_native_request_wire(recovery.agent, params, project_tool_loop_request(frozen))
+    scope_key = native_compact_scope_key(recovery.agent, params, projection)
+    surface = fixed_floor_surface_key(recovery.source.thread, scope_key, recovery.calibration)
+    ceiling = _compact_request_input_ceiling(recovery.agent, recovery.source.policy)
+    return proof if matching_floor_proof(proof, surface_key=surface, ceiling=ceiling) else None
 
 
 # LLM: 宿主边界唯一的观测冻结点：按冻结请求的完整投影算稳定表面指纹（与预检 request_projection_surface_fingerprint
 #   同源），再按 fingerprint/代次取可用观测。只在 select 里调用一次；投影未知时不冻结（None），后续按原始口径。
 # 函数用途: 在冻结完整请求后取得本次恢复适用的校准事实。
 def _frozen_recovery_calibration(agent, params, frozen) -> CompactRequestCalibration | None:
-    projection = project_tool_loop_request(frozen)
+    projection = bind_native_request_wire(agent, params, project_tool_loop_request(frozen))
     if projection.status != "ready":
         return None
     return frozen_compact_request_calibration(
@@ -682,11 +715,14 @@ def _rebase_recovery_observation(
 # LLM: 两个恢复入口的候选计量共用：默认按完整投影 + 已知媒体预留计量（原请求视图由调用方传入解绑前大小），并附上
 #   候选实际发送材料里的原生 IR（sent_retained_ir 口径）；这份 IR 只供失败诊断，不参与接受门或提交。
 # 函数用途: 把一个候选材料包装成计量结果，同时交回它实际要发送的保留 IR。
-def _candidate_projection(material, tokens: int | None = None) -> ConversationCompactProjection:
+def _candidate_projection(agent, material, tokens: int | None = None) -> ConversationCompactProjection:
     if tokens is None:
+        material = replace(material, projection=bind_native_request_wire(agent, material.params, material.projection))
         tokens, _ = projected_model_context_components(material.projection, media_token_reserve=media_token_reserve())
     return ConversationCompactProjection(
         tokens, material, retained_ir_history=sent_retained_ir(material.params.tool_ir_history),
+        wire_view=material.projection.wire_view, wire_params=material.params,
+        wire_scope_key=native_compact_scope_key(agent, material.params, material.projection),
     )
 
 
@@ -714,7 +750,7 @@ def _active_fixed_projector(recovery, params, frozen):
             retained_tool_records=(), retained_ir_history=(), measure_only=True,
             active_loaded_tool_names=active_loaded_tool_names,
         )
-        measured = _measure_only_projection(material, view, max_chars)
+        measured = _measure_only_projection(recovery.agent, material, view, max_chars)
         return replace(measured, effective_loaded_tool_names_applied=True) if active_loaded_tool_names is not None else measured
 
     return measure
@@ -727,7 +763,7 @@ _MEASURE_ONLY_MATERIAL = ("compact_measure_only",)
 # LLM: 失败诊断专用：在宿主已投影的空摘要材料上，按视图替换工具交接（measure_only 放宽空摘要），再按与候选同一
 #   口径（完整投影 + 已知媒体预留）计量；不经过候选替换入口、不参与接受门，交回的只有计量和不可提交的占位。
 # 函数用途: 计量“空摘要、无保留”那一版完整请求的 token 数，作为压缩失败时的实测固定开销。
-def _measure_only_projection(material, view, max_chars) -> ConversationCompactProjection:
+def _measure_only_projection(agent, material, view, max_chars) -> ConversationCompactProjection:
     params, prepared = material.params, material.request_input
     if view.retained_tool_records is not None:
         from .compact_active_projection import replace_recovery_active_tools
@@ -736,18 +772,25 @@ def _measure_only_projection(material, view, max_chars) -> ConversationCompactPr
             params, prepared, compact_context=params.compact_context, retained_records=view.retained_tool_records,
             max_chars=max_chars, retained_ir_history=view.retained_ir_history, measure_only=True,
         )
-    projection = project_tool_loop_request(prepared)
+    from ..memory_archive import estimate_tokens
+
+    projection = bind_native_request_wire(agent, params, project_tool_loop_request(prepared))
     if projection.status != "ready":
         raise ConversationCompactError("固定开销投影未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
     tokens, _ = projected_model_context_components(projection, media_token_reserve=media_token_reserve())
-    return ConversationCompactProjection(tokens, _MEASURE_ONLY_MATERIAL)
+    wire = projection.wire_view
+    # 原 estimator 的 JSON 长度和顶层开销单调增加。只证明候选都含有的固定工具子集，
+    # 空摘要产生的其它消息、包装与服务端压缩项只作为诊断计量。
+    fixed_tool_tokens = estimate_tokens({"tools": list(wire.tools)}) if wire is not None and wire.tools else None
+    return ConversationCompactProjection(tokens, _MEASURE_ONLY_MATERIAL, wire_view=wire,
+                                         fixed_tool_tokens=fixed_tool_tokens)
 
 
 # LLM: 与 _automatic_noop 同一口径（完整冻结投影 + 已知媒体预留）量完整旧请求；只在决定摘要后、解绑历史前调用一次，
 #   结果只写 checkpoint/进度的“压缩前”大小，不参与是否压缩的判定。投影未知时按原结构化错误拒绝。
 # 函数用途: 返回压缩前完整请求的估算 token 数，供强制与自动两条恢复路径共用。
-def _full_request_tokens(agent: object, frozen: ToolLoopRequestInput) -> int:
-    projection = project_tool_loop_request(frozen)
+def _full_request_tokens(agent: object, frozen: ToolLoopRequestInput, *, params=None) -> int:
+    projection = bind_native_request_wire(agent, params, project_tool_loop_request(frozen))
     if projection.status != "ready":
         raise ConversationCompactError("完整请求投影未知", code="COMPACT_REQUEST_PROJECTION_UNKNOWN")
     tokens, _ = projected_model_context_components(projection, media_token_reserve=media_token_reserve())

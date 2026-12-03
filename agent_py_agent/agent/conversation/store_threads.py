@@ -11,7 +11,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from dataclasses import dataclass, fields, replace
+from dataclasses import asdict, dataclass, fields, replace
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
@@ -25,6 +25,7 @@ from ..gateway_parts.io import (
     write_json_file_atomic,
 )
 from ..runtime_errors import DataCorruptionError, runtime_error_report
+from .compact_headroom import CompactSurfaceCAS, FloorProof, exposure_revision
 from .models import (
     ChannelBinding,
     ConversationCompactCommit,
@@ -951,6 +952,7 @@ class ThreadStore:
         expected_message_tail: dict[str, Any] | None = None,
         idle_compact: bool = False,
         compact_root: str | Path | None = None,
+        admitted_surface: CompactSurfaceCAS | None = None,
     ) -> ConversationThread:
         """原子推进摘要检查点；获胜后可把精确覆盖的消息前缀无损移到冷段。"""
         if type(commit.publish_thread_view) is not bool:
@@ -959,6 +961,8 @@ class ThreadStore:
             raise ValueError("idle compact requires a user activity generation")
         if idle_compact and not isinstance(expected_message_tail, dict):
             raise ValueError("idle compact requires a canonical message tail marker")
+        if admitted_surface is not None and (active_tool_selector is not None or active_loaded_tool_names is not None):
+            raise ValueError("certified Compact surface cannot be combined with another tool selection")
         current = now if now is not None else time.time()
 
         # LLM: 先检查generation，再以同锁最新线程合并发现差集；局部摘要不成为全局权限。
@@ -981,9 +985,30 @@ class ThreadStore:
                         raise IdleCompactActivityChanged("conversation user activity already idle compacted")
             from .tool_discovery import compact_discovered_tools
             # selector仅计算展示名，不允许I/O；旧tuple调用方维持原合同。
-            active = active_tool_selector(thread) if active_tool_selector is not None else active_loaded_tool_names
-            tool_updates = compact_discovered_tools(thread, active, baseline_loaded_tool_names=baseline_loaded_tool_names)
+            if admitted_surface is not None:
+                if (admitted_surface.generation != thread.compact_generation
+                        or admitted_surface.baseline_names != thread.loaded_tool_names
+                        or admitted_surface.exposure_revision != exposure_revision(thread)
+                        or (admitted_surface.still_current is not None and not admitted_surface.still_current())
+                        or not admitted_surface.scope_key or not admitted_surface.chosen_wire_digest):
+                    from .compact_guard import ConversationCompactError
+
+                    raise ConversationCompactError(
+                        "COMPACT_REQUEST_PROJECTION_CHANGED：工具展示或线程活动已更新，候选未提交。"
+                        "下一次请求须按当前线程与授权快照重新计量。",
+                        code="COMPACT_REQUEST_PROJECTION_CHANGED",
+                    )
+                active = admitted_surface.chosen_names
+                baseline = admitted_surface.baseline_names
+                selected_names = frozenset(active)
+                if active != tuple(name for name in baseline if name in selected_names):
+                    raise ValueError("certified Compact surface must preserve the baseline order")
+            else:
+                active = active_tool_selector(thread) if active_tool_selector is not None else active_loaded_tool_names
+                baseline = baseline_loaded_tool_names
+            tool_updates = compact_discovered_tools(thread, active, baseline_loaded_tool_names=baseline)
             metadata.update(tool_updates.pop("metadata", {}))
+            metadata.pop("compact_over_ceiling", None)
             metadata["last_compacted_user_activity_gen"] = metadata.get("user_activity_generation", 0)
             metadata.pop("last_compacted_message_tail", None)
             if expected_message_tail is not None:
@@ -1139,6 +1164,9 @@ class ThreadStore:
         now: float | None = None,
         expected_user_activity_generation: int | None = None,
         expected_message_tail: dict[str, Any] | None = None,
+        fixed_floor_proof: FloorProof | None = None,
+        expected_exposure_revision: str = "",
+
     ) -> ConversationThread:
         current = now if now is not None else time.time()
         guarded = expected_user_activity_generation is not None or expected_message_tail is not None
@@ -1157,8 +1185,15 @@ class ThreadStore:
                 activity = (thread.metadata or {}).get("user_activity_generation", 0)
                 if type(activity) is not int or activity != expected_user_activity_generation:
                     raise IdleCompactActivityChanged("user activity changed before idle failure recording")
+            metadata = thread.metadata
+            if (fixed_floor_proof is not None and failure_code == "COMPACT_CANDIDATE_TOO_LARGE"
+                    and fixed_floor_proof.lower_bound >= fixed_floor_proof.ceiling > 0
+                    and expected_exposure_revision == exposure_revision(thread)):
+                metadata = {**metadata, "compact_over_ceiling": {
+                    "schema": "compact_over_ceiling.v1", **asdict(fixed_floor_proof),
+                }}
             return replace(
-                thread,
+                thread, metadata=metadata,
                 compact_consecutive_failures=thread.compact_consecutive_failures + 1,
                 compact_failure_updated_at=current,
                 compact_failure_code=str(failure_code or "COMPACT_FAILED"),

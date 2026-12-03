@@ -103,6 +103,7 @@ _OWNERS = {
 @pytest.mark.parametrize("owner", sorted(_OWNERS))
 def test_deferred_tool_is_found_loaded_and_executed_in_one_search(tmp_path, monkeypatch, owner):
     chain, wire = _chain(tmp_path, monkeypatch, _Setup(owner=_OWNERS[owner]))
+    chain.agent.config.tool_discovery_cache_pin_enabled = False
     chain.ask("A", _PROMPT)
 
     assert len(wire.calls) == 3, wire.calls
@@ -117,6 +118,7 @@ def test_deferred_tool_is_found_loaded_and_executed_in_one_search(tmp_path, monk
 
 def test_blind_call_of_a_deferred_tool_gets_its_schema_on_the_next_request(tmp_path, monkeypatch):
     chain, wire = _chain(tmp_path, monkeypatch, _Setup(_BLIND_THEN_RETRY))
+    chain.agent.config.tool_discovery_cache_pin_enabled = False
     chain.ask("A", _PROMPT)
 
     assert len(wire.calls) == 3, wire.calls

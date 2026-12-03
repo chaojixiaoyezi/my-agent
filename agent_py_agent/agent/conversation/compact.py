@@ -47,6 +47,15 @@ from .compact_guard import (
     record_compact_failure,
     record_compact_vision_failure,
 )
+from .compact_headroom import (
+    CompactSurfaceCAS,
+    EmptyFloor,
+    FloorProof,
+    HeadroomDecision,
+    fixed_floor_surface_key,
+    projected_empty_floor,
+    prove_fixed_floor,
+)
 from .compact_landmarks import (
     LandmarkOptions,
     LandmarkSource,
@@ -176,6 +185,7 @@ class ConversationCompactResult:
     compacted: bool = False
     recent_operation_evidence: dict[str, object] | None = None
     request_projection: ConversationCompactProjection | None = field(default=None, repr=False)
+    admitted_surface: CompactSurfaceCAS | None = field(default=None, kw_only=True, repr=False)
 
 
 # LLM: 此只读投影必须与自动预检使用同一计量器和压缩策略；界面命令只负责渲染，不得以缓存展示文字替代真实投影。
@@ -292,6 +302,8 @@ class _CompactCandidate:
     effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
     # 准入保留提交前原表（按数量选择的表未被采用）时记冻结原表，CAS 据此原样保留；None 表示 CAS 锁内重算同一选择。
     kept_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
+    admitted_surface: CompactSurfaceCAS | None = field(default=None, repr=False)
+    headroom: HeadroomDecision | None = field(default=None, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -1251,16 +1263,19 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
     error = ConversationCompactError(
         "conversation compact candidate did not fit the input trigger and known output reserve",
         code="COMPACT_CANDIDATE_TOO_LARGE", capacity=rejected.capacity(),
+        fixed_floor_proof=rejected.floor_proof(),
     )
     with sqlite_connection_scope(enabled=True):
-        _record_request_compact_failure(request, code=error.code)
+        _record_request_compact_failure(request, code=error.code, floor_proof=error.fixed_floor_proof)
     raise error
 
 
 # LLM: 闲置失败与成功提交共用车道闸→消息锁→线程锁；闸内复核用户在场、取消与commit_guard，再传冻结基线到原存储CAS。
 #   普通压缩只用nullcontext，不取车道闸或增加新CAS；联测闲置用户先赢/失败先赢及容量熔断回归。
 # 函数用途: 把失败的最终复核与记账放进原短车道闸，防止迟到或恢复中的用户登记插入失败计数。
-def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -> None:
+def _record_request_compact_failure(
+    request: _CompactRunRequest, *, code: str, floor_proof: FloorProof | None = None,
+) -> None:
     raise_if_compact_interrupted(request.interrupt_check)
     from contextlib import nullcontext
 
@@ -1278,7 +1293,8 @@ def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -
         raise_if_compact_interrupted(request.interrupt_check)
         if user_present or request.commit_guard is not None and request.commit_guard():
             raise IdleCompactActivityChanged("conversation user activity changed before idle failure recording")
-        record_compact_failure(request.store, request.thread, code=code, now=request.attempted_at, **expected)
+        record_compact_failure(request.store, request.thread, code=code, now=request.attempted_at,
+                               **expected, **({"fixed_floor_proof": floor_proof} if floor_proof is not None else {}))
 
 
 # LLM: 固定开销是“空摘要、无任何保留”那一版完整下一请求的实测值：有宿主投影器时走它的“只计量、不提交”入口
@@ -1316,6 +1332,8 @@ class _RejectedCandidates:
     smallest: CompactCapacityFacts | None = None
     count: int = 0
     smallest_effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
+    smallest_headroom: HeadroomDecision | None = field(default=None, repr=False)
+    smallest_surface: CompactSurfaceCAS | None = field(default=None, repr=False)
 
     # LLM: 接受门与候选循环原判据一致：完整下一请求 ≥ 输入上限即拒绝；候选计量已在 _measure_candidate 按宿主冻结的
     #   校准折算（无校准即原始投影）。只读候选的计量与摘要文本；摘要 token 用与会话估算同一 estimate_tokens 口径，
@@ -1329,6 +1347,11 @@ class _RejectedCandidates:
             return True
         self.smallest = self._capacity(candidate, ceiling)
         self.smallest_effective_loaded_tool_names = candidate.effective_loaded_tool_names
+        self.smallest_surface = candidate.admitted_surface
+        if candidate.headroom is not None:
+            self.smallest_headroom = replace(candidate.headroom, chosen=replace(candidate.headroom.chosen, material=None))
+        else:
+            self.smallest_headroom = None
         return True
 
     # LLM: 保留 IR 取本候选实际要发送的材料（宿主投影交回的 retained_ir_history）；投影器没给出时按同一口径
@@ -1369,6 +1392,34 @@ class _RejectedCandidates:
                 active_loaded_tool_names=self.smallest_effective_loaded_tool_names,
             ),
         )
+
+
+    def floor_proof(self) -> FloorProof | None:
+        """失败后独立计量每个可达表，仅输出已有证明的固定量。"""
+        surface, decision, capacity = self.smallest_surface, self.smallest_headroom, self.smallest
+        request = self.request
+        if (self.count != 1 or surface is None or decision is None or capacity is None
+                or (surface.still_current is not None and not surface.still_current())
+                or request.request_projector is None):
+            return None
+
+        floor_key = fixed_floor_surface_key(request.thread, decision.baseline_scope_key, request.calibration)
+
+        def measure(names: tuple[str, ...]) -> EmptyFloor | None:
+            try:
+                projection = project_compact_request(request.request_projector, ConversationCompactView(
+                    request.thread.thread_id, request.thread.compact_generation + 1, "", (), {}, {},
+                    request.policy.trigger_tokens, True, retained_tool_records=(), retained_ir_history=(),
+                    measure_only=True, active_loaded_tool_names=names,
+                ))
+            except (InterruptedError, ToolCancelled):
+                raise
+            except Exception:
+                return None
+            return projected_empty_floor(projection, floor_key)
+
+        return prove_fixed_floor(decision, ceiling=capacity.input_ceiling_tokens, measure_empty=measure,
+                                 calibration=request.calibration)
 
 
 def _commit_or_reject_trigger_fallback(
@@ -1858,7 +1909,10 @@ def _commit_compact_candidate(
             rows.validate()
     # 原CAS可能切换热inode；返回尾部须在切换前物化，不能在已提交后重放旧物理地址。
     retained_tail = tuple(candidate.retained_tail)
-    selector = _compact_tool_selector(request, candidate, retained_tail)
+    surface = candidate.admitted_surface
+    selector = _compact_tool_selector(request, candidate, retained_tail) if surface is None else None
+    tool_selection = ({"active_loaded_tool_names": selector(request.thread), "active_tool_selector": selector}
+                      if selector is not None else {"admitted_surface": surface})
     from contextlib import nullcontext
 
     from .run_claim import user_input_turn_gate
@@ -1887,8 +1941,7 @@ def _commit_compact_candidate(
             ),
             expected_generation=request.thread.compact_generation,
             compact_root=_compact_root(request.agent, request.thread.thread_id),
-            active_loaded_tool_names=selector(request.thread),
-            active_tool_selector=selector,
+            **tool_selection,
             baseline_loaded_tool_names=tuple(request.thread.loaded_tool_names),
             **({"expected_message_tail": request.expected_message_tail} if request.expected_message_tail is not None else {}),
             **({"expected_user_activity_generation": request.expected_user_activity_generation,
@@ -1905,6 +1958,7 @@ def _commit_compact_candidate(
         trigger_tokens=request.policy.trigger_tokens,
         compacted=True,
         request_projection=candidate.request_projection,
+        admitted_surface=candidate.admitted_surface,
         recent_operation_evidence=_recent_operation_evidence(
             retained_tail
         ),
@@ -1939,9 +1993,20 @@ def _compact_tool_selector(
 #   提交后下一请求的实际材料；超上限、未缩小等仍由候选循环原接受门在 CAS 前拒收。
 # 函数用途: 让接受门、回退择优、容量诊断与 CAS 都按提交后真正发送的工具表判断同一候选。
 def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
-    from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
+    from .tool_discovery import (
+        admit_effective_compact_tools,
+        normalized_loaded_tools,
+        recent_used_tool_names_from_messages,
+        turn_held_tool_names,
+    )
 
-    selected = _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))(request.thread)
+    def selected() -> tuple[str, ...]:
+        return _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))(request.thread)
+
+    def protected() -> tuple[str, ...]:
+        source = candidate.tool_source
+        return (*recent_used_tool_names_from_messages(candidate.retained_tail),
+                *turn_held_tool_names(() if source is None else (*source.source_records, *source.retained_records)))
     baseline = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
 
     def measure(names: tuple[str, ...]) -> tuple[int, object | None] | None:
@@ -1961,11 +2026,16 @@ def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCa
             return None
         return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration), projection
 
-    admission = admit_compact_tool_table(
-        selected, baseline, baseline_tokens=candidate.projected_tokens_after,
-        baseline_projection=candidate.request_projection,
-        target_tokens=request.policy.recovery_target_tokens, measure=measure,
+    admission = admit_effective_compact_tools(
+        request.agent, request.thread, baseline_tokens=candidate.projected_tokens_after,
+        baseline_projection=candidate.request_projection, target_tokens=request.policy.recovery_target_tokens,
+        ceiling=_compact_request_input_ceiling(request.agent, request.policy), selected=selected,
+        protected=protected, measure=measure,
     )
+    if admission.admitted_surface is not None:
+        return replace(candidate, projected_tokens_after=admission.tokens, request_projection=admission.projection,
+                       effective_loaded_tool_names=admission.loaded_tool_names,
+                       admitted_surface=admission.admitted_surface, headroom=admission.headroom)
     if admission.kept_loaded_tool_names is not None:
         return replace(candidate, kept_loaded_tool_names=admission.kept_loaded_tool_names)
     if admission.loaded_tool_names == baseline:
