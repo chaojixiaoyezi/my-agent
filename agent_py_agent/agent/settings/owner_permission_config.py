@@ -3,9 +3,10 @@
 from __future__ import annotations
 
 from dataclasses import replace
+from json import JSONDecodeError
 from pathlib import Path
 
-from ..common.json_io import read_json_object_report
+from ..common.value_parsing import decode_json_document
 from ..contracts.owner_access import is_permission_admin
 
 APPROVAL_MODES = {
@@ -25,10 +26,15 @@ class ApprovalModeError(ValueError):
 # 函数用途: 读取本用户原有工具策略，保留其他字段，不创建文件。
 def read_owner_tool_policy(home: object) -> dict:
     path = Path(home.owner_tool_policy_json)
-    report = read_json_object_report(path, context="owner.approval_mode")
-    if report.load_error is not None:
+    try:
+        payload = decode_json_document(path.read_bytes())
+    except FileNotFoundError:
+        payload = {}
+    except (OSError, JSONDecodeError, UnicodeDecodeError):
+        raise ApprovalModeError("工具审批配置无法读取，未放宽权限。") from None
+    if not isinstance(payload, dict):
         raise ApprovalModeError("工具审批配置无法读取，未放宽权限。")
-    data = report.payload if path.exists() else default_tool_policy_payload()
+    data = payload if path.exists() else default_tool_policy_payload()
     mode = data.get("permission_mode", "ask")
     if data.get("schema_version") != "tool-policy.v1" or not isinstance(mode, str) or mode not in APPROVAL_MODES:
         raise ApprovalModeError("工具审批配置无效，未放宽权限。")

@@ -31,6 +31,7 @@ from .nofollow_fs import (
     open_private_lock_beneath_tightened,
     split_existing_anchor,
 )
+from .value_parsing import decode_json_document
 
 _CHMOD_CAN_NOFOLLOW = os.chmod in os.supports_follow_symlinks
 
@@ -157,11 +158,7 @@ def read_json_object_report(
 
     try:
         # 3.14t：二进制一次读完再解析，不为每次读取新建 TextIOWrapper（_PyCodec_Lookup 驻留互斥锁热点）。
-        text = path.read_bytes().decode()
-        # 与原 UTF-8 文本读统一换行，保留坏 JSON 的行列位置和 BOM 拒绝行为。
-        if "\r" in text:
-            text = text.replace("\r\n", "\n").replace("\r", "\n")
-        payload = json.loads(text)
+        payload = decode_json_document(path.read_bytes())
         if parse_nested_string and isinstance(payload, str):
             payload = json.loads(payload)
     except FileNotFoundError:

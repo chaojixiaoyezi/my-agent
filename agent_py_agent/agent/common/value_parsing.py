@@ -5,6 +5,14 @@ import json
 from dataclasses import dataclass
 
 
+def decode_json_document(content: bytes) -> object:
+    """按既有文本读取规则解码 UTF-8 JSON，保留换行和错误位置语义。"""
+    text = content.decode()
+    if "\r" in text:
+        text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return json.loads(text)
+
+
 @dataclass(frozen=True)
 class StringListOptions:
     parse_json_list: bool = False
