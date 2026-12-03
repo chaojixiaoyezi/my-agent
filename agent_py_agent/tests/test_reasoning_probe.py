@@ -15,12 +15,12 @@ from uuid import uuid4
 
 import pytest
 
+from agent_py_agent.agent.conversation import reasoning_probe as probe
 from agent_py_agent.agent.conversation.control_commands import parse_conversation_control
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.control_service import execute_gateway_conversation_control
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.settings import load_config
-from agent_py_agent.agent.settings import reasoning_probe as probe
 from agent_py_agent.agent.settings.config import AgentConfig, normalize_agent_config
 from agent_py_agent.agent.settings.model_profiles import (
     execute_model_profile_operation,

@@ -280,7 +280,7 @@ def test_gateway_save_skips_execution_snapshot(model_gateway, monkeypatch, route
 
 
 def test_effort_save_without_provider_probe_when_disabled(model_gateway, monkeypatch):
-    from agent_py_agent.agent.settings import reasoning_probe
+    from agent_py_agent.agent.conversation import reasoning_probe
 
     server, agent, _ = model_gateway
     agent.config.reasoning_control_auto_probe = False

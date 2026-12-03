@@ -2221,7 +2221,7 @@ def _stop_targeted_manual_compact(
 
 
 # LLM: 智能程度是会话线程设置（reasoning_effort），命令文本不进入模型轮；set 只写本线程字段，default 清除回落全局默认。
-#   检测相关（set 时的自动检测、probe、revert）全交给 settings/reasoning_probe.effort_probe_lines，先执行再渲染，
+#   检测相关（set 时的自动检测、probe、revert）全交给 conversation/reasoning_probe.effort_probe_lines，先执行再渲染，
 #   回执里的“当前模型效果”因此反映撤销之后的状态。检测在后台跑，这里不等网络。回执按当前会话模型的结构化控制方式
 #   说明实际效果，xhigh/ultra 降档与发送共用唯一表；模型不支持时如实说明不改变请求。查看时末尾附八档提示（IM 没有菜单）。
 # 函数用途: 查看或设置本会话的智能程度、检测或撤销检测写入，并说明在当前模型上怎样生效。
@@ -2231,8 +2231,8 @@ def _execute_effort_control(
     scope: GatewayControlScope,
 ) -> ConversationControlResult:
     from ..backends.reasoning_control import describe_level_choices
+    from ..conversation.reasoning_probe import effort_probe_lines, read_effort_probe_view
     from ..plugin_host.errors import HostAPIError
-    from ..settings.reasoning_probe import effort_probe_lines, read_effort_probe_view
     from ..settings.thread_model_selection import thread_model_config
     from ..tooling.delegated_scope import is_delegated_read_only
 

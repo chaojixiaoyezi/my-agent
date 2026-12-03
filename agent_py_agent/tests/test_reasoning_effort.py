@@ -69,7 +69,7 @@ def test_control_resolution_uses_declaration_then_verified_hosts(declared, base,
 
 
 def test_openai_responses_auto_control_does_not_start_probe(tmp_path, monkeypatch):
-    from agent_py_agent.agent.settings import reasoning_probe as probe
+    from agent_py_agent.agent.conversation import reasoning_probe as probe
     from agent_py_agent.tests.test_reasoning_probe import _agent, _run
 
     agent, _profile = _agent(tmp_path, base="https://api.openai.com/v1", model_backend="openai_responses")

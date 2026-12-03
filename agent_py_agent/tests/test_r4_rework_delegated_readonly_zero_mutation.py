@@ -8,6 +8,7 @@ from uuid import uuid4
 
 import pytest
 
+from agent_py_agent.agent.conversation import reasoning_probe
 from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.gateway_parts import model_control_cards
 from agent_py_agent.agent.gateway_parts.control_service import (
@@ -15,7 +16,6 @@ from agent_py_agent.agent.gateway_parts.control_service import (
     resolve_gateway_scope_owner,
 )
 from agent_py_agent.agent.gateway_parts.model_profile_service import _scoped_model_host
-from agent_py_agent.agent.settings import reasoning_probe
 from agent_py_agent.agent.settings.model_profiles import model_profiles_path, selected_model_config
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore

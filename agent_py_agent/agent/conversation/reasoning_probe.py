@@ -29,10 +29,9 @@ from ..backends.reasoning_control import (
     resolved_reasoning_control,
 )
 from ..common.json_io import locked_json_path, read_json_object, write_json_file_atomic_unlocked
-from ..conversation.host_notices import clear_host_notices, host_notice, queue_host_notice
-from .defaults import effective_max_output_tokens
-from .model_profiles import ModelProfileError, model_profiles_path, selected_model_config
-from .parameter_changes import (
+from ..settings.defaults import effective_max_output_tokens
+from ..settings.model_profiles import ModelProfileError, model_profiles_path, selected_model_config
+from ..settings.parameter_changes import (
     ChangeOrigin,
     ProfileFieldChange,
     WritePaths,
@@ -40,7 +39,7 @@ from .parameter_changes import (
     set_parameter,
     set_profile_field,
 )
-from .reasoning_probe_judge import (
+from ..settings.reasoning_probe_judge import (
     MEASURE_REASONING,
     PROBE_LEVELS,
     PROBE_ROUND_COUNT,
@@ -52,9 +51,10 @@ from .reasoning_probe_judge import (
     output_token_count,
     reasoning_token_count,
 )
-from .shared_model_catalog import shared_profile_key
-from .thread_model_selection import thread_model_profile_id
-from .user_config_capability import user_config_path
+from ..settings.shared_model_catalog import shared_profile_key
+from ..settings.thread_model_selection import thread_model_profile_id
+from ..settings.user_config_capability import user_config_path
+from .host_notices import clear_host_notices, host_notice, queue_host_notice
 
 # 与 2026-09-26 实测同一道题（答案 64），需要几步推理；只要最后的数字，答案部分很短，token 差别主要来自思考。
 PROBE_PROMPT = "请计算：1 到 2000 中，既是 3 的倍数、各位数字之和又能被 7 整除的整数有多少个？最后只写出这个数字。"
@@ -188,7 +188,7 @@ def current_record(agent: object, target: ProbeTarget) -> dict | None:
 
 def read_effort_probe_view(agent: object, thread: object | None) -> tuple[object | None, list[str]]:
     """受托查询只展示所选档案的检测结果，不确认原会话的宿主通知。"""
-    from .thread_model_selection import read_thread_model_profile_id
+    from ..settings.thread_model_selection import read_thread_model_profile_id
 
     profile_id = read_thread_model_profile_id(agent, thread)
     try:

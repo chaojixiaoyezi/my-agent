@@ -26,6 +26,7 @@ from agent_py_agent.agent.adapter.manager import (
 )
 from agent_py_agent.agent.backends import get_backend
 from agent_py_agent.agent.backends.base import EchoBackend, ModelResponse
+from agent_py_agent.agent.conversation import reasoning_probe as probe
 from agent_py_agent.agent.conversation.background_context import _minimal_context_bundle
 from agent_py_agent.agent.conversation.background_transcript import (
     read_background_transcript_events,
@@ -61,7 +62,6 @@ from agent_py_agent.agent.gateway_parts.http_handlers import (
 from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
 from agent_py_agent.agent.gateway_parts.request_history import GatewayAssistantTurn
 from agent_py_agent.agent.gateway_parts.stream_writer import write_host_notice_events
-from agent_py_agent.agent.settings import reasoning_probe as probe
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.cli.chat_parts.tui_block_renderer import TuiRenderContext, _render_block
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime, TuiTurnEventAdapter

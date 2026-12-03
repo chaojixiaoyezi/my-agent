@@ -21,7 +21,6 @@ from ..conversation.self_map_context import register_context_section
 from ..conversation.self_map_work import register_work_section
 from ..memory_archive.tokens import estimate_tokens
 from ..plugin_self_map import register_install_sections
-from ..settings.self_map_settings import register_setting_sections
 from ..tooling.datasources_tool import DatasourcesTool
 from ..tooling.runtime_governance_tool import RuntimeGovernanceTool
 from ..tooling.scripts_tool import ScriptsTool
@@ -35,6 +34,7 @@ from ..user_space.self_map_paths import register_path_sections
 from ..workflows.analysis_input_budget import AnalysisInputBudgetError, apply_prompt_input_budget
 from ..workflows.analysis_isolation import resolve_analysis_isolation
 from ..workflows.models import redact_bearer_values
+from .self_map_settings import register_setting_sections
 
 
 # LLM: 此处只读正式Chat后端的既有包装声明，不调用backend、不改共享模式或schema；fallback没有该前缀。

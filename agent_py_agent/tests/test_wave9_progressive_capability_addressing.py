@@ -348,7 +348,7 @@ def test_settings_nonadmin_fields_are_cropped(make_agent, monkeypatch, kind):
     agent = make_agent(kind=kind, memory_compact_trigger_percent=69)
     thread = owner_thread(agent, 'own-settings')
     agent._current_run_params = RunParams(task_attributes={'conversation_thread_id': thread.thread_id})
-    monkeypatch.setattr('agent_py_agent.agent.settings.self_map_settings.listed_parameters', lambda: pytest.fail('admin parameter inventory'))
+    monkeypatch.setattr('agent_py_agent.agent.agent_core.self_map_settings.listed_parameters', lambda: pytest.fail('admin parameter inventory'))
     value = _read(agent, 'settings')
     policy = next(row for row in value['items'] if row['id'] == 'compact_policy')
     assert policy['trigger_percent'] == 69 and 'admin_default_percent' not in policy

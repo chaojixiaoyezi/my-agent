@@ -2,12 +2,12 @@
 # 模块用途: 登记模型库存和有效配置元数据，普通用户只开放原 decision-only 面。
 from dataclasses import replace
 
+from ..settings.defaults import config_value_or_default
+from ..settings.model_profiles import execute_model_profile_operation
+from ..settings.parameter_registry import SOURCE_AGENT, listed_parameters
+from ..settings.shared_model_catalog import shared_profile_key
 from ..tooling.self_map_registry import SectionDescriptor, SectionProjection, map_item, next_read
 from ..user_space.self_map_paths import location_items
-from .defaults import config_value_or_default
-from .model_profiles import execute_model_profile_operation
-from .parameter_registry import SOURCE_AGENT, listed_parameters
-from .shared_model_catalog import shared_profile_key
 
 
 # LLM: 设置领域统一登记固定用途，压缩专项不进入原总览，schema不维护第二份编号清单。
@@ -23,8 +23,8 @@ def register_setting_sections(registry):
 # 函数用途: 只读显示当前owner/线程的四层比例、强制开关及闲置压缩设置。
 def settings_projection(context):
     from ..conversation.compact_threshold_policy import resolve_thread_compact_policy
+    from ..settings.config_layers import compact_idle_parameters
     from ..tooling.self_map_remote_peers import restricted_owner_scope
-    from .config_layers import compact_idle_parameters
 
     if restricted_owner_scope(context):
         return SectionProjection((), source="restricted child/isolated scope")

@@ -22,8 +22,8 @@ import pytest
 from agent_py_agent.agent import plugin_activation_ref as activation
 from agent_py_agent.agent import plugin_runtime
 from agent_py_agent.agent.conversation import input_media, input_media_images
+from agent_py_agent.agent.conversation import reasoning_probe as probe
 from agent_py_agent.agent.session_lock import service as session_lock
-from agent_py_agent.agent.settings import reasoning_probe as probe
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.settings.defaults import context_window_or_default
 from agent_py_agent.agent.tooling import web_fetch_runtime as web
