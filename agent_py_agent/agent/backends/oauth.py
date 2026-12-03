@@ -9,6 +9,7 @@ from .gateway_request_limits import remaining_deadline_seconds
 from .http import (
     StreamCall,
     StreamCallOptions,
+    request_retry_backoff_seconds,
     stream_call_deadline,
     stream_call_parts,
     stream_call_timeout,
@@ -82,7 +83,7 @@ class _OAuthMixin:
             timeout=stream_call_timeout(self.request_timeout, deadline),
             connect_timeout=self.connect_timeout, first_event_timeout=options.first_event_timeout_seconds,
             deadline=deadline, allow_redirects=False,
-            retry_backoff_seconds=self._request_retry_backoff_seconds(),
+            retry_backoff_seconds=request_retry_backoff_seconds(self),
             provider_max_concurrent_requests=self.provider_max_concurrent_requests,
             backoff_profile=self.provider_backoff_profile())
         if isinstance(self, OpenAIResponsesBackend) and self.auth_ref["mode"] != "chatgpt":
