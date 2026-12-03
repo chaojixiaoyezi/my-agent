@@ -67,3 +67,46 @@ def test_delete_thread_removes_its_position_sidecar_only(case):  # noqa: F811
     assert case.service.delete_thread({"thread_id": other.thread_id})["deleted"] is True
     assert not storage.message_path(other.thread_id).exists()
     assert os.path.islink(sidecars[other.thread_id]) and outside.read_bytes() == b"not owned\n"
+
+
+def test_delete_thread_wins_against_a_late_display_checkpoint(case, monkeypatch):  # noqa: F811
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Event
+
+    import pytest
+
+    from agent_py_agent.agent.conversation.display_checkpoint import display_checkpoint_metadata
+    from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
+
+    store, tid = case.store, case.thread.thread_id
+    hot = store.storage.message_path(tid)
+    store.messages.append({"thread_id": tid, "role": "user", "content": "original"})
+    family = transcript_derived_paths(hot)
+    for member in (family[0], *family[2:]):
+        member.write_bytes(b"derived")
+    expected_request = f"bg-main:{tid}:original"
+    metadata = display_checkpoint_metadata(thread_id=tid, task_id="", request_id=expected_request,
+        kind="system_message", phase="completed", block_id=f"{expected_request}:one", payload={"text": "late"})
+    assert metadata is not None
+
+    prechecked, resume = Event(), Event()
+    require = store.messages._require_thread
+
+    def require_with_barrier(thread_id):
+        thread = require(thread_id)
+        if not prechecked.is_set():
+            prechecked.set()
+            assert resume.wait(30)
+        return thread
+
+    monkeypatch.setattr(store.messages, "_require_thread", require_with_barrier)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        future = pool.submit(store.messages.append_display_checkpoint, tid, metadata)
+        try:
+            assert prechecked.wait(30)
+            assert case.service.delete_thread({"thread_id": tid})["deleted"]
+        finally:
+            resume.set()
+        with pytest.raises(KeyError):
+            future.result(timeout=30)
+    assert not hot.exists() and not any(member.exists() for member in family)

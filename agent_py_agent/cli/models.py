@@ -11,6 +11,7 @@ from __future__ import annotations
 子代理命令先把 argparse namespace 收成这里的 options，再调用业务层。
 """
 
+from collections.abc import Callable
 from concurrent.futures import Future
 from dataclasses import dataclass, field
 from pathlib import Path
@@ -18,6 +19,7 @@ from typing import TYPE_CHECKING, Any
 
 if TYPE_CHECKING:
     from ..agent.conversation.background_shutdown import BackgroundShutdown
+    from ..agent.gateway_parts.recovery import ProcessingRecoveryScan
     from ..agent.observability.gateway_exec_stall import ExecStallWatch
 from ..agent.gateway_parts.status_rendering import GatewayReadiness as _GatewayReadiness
 
@@ -75,6 +77,7 @@ class GatewayStartOptions:
 # 函数用途: 只在 Gateway 真正构造运行上下文时才加载后台停机观察（TUI 只用 ChatJob，不应加载 runtime_db/scheduler）。
 def _new_background_shutdown() -> BackgroundShutdown:
     from ..agent.conversation.background_shutdown import BackgroundShutdown
+    from ..agent.gateway_parts.recovery import ProcessingRecoveryScan
 
     return BackgroundShutdown()
 
@@ -87,6 +90,18 @@ class GatewayExecDiagnostics:
     def public_status(self) -> dict:
         watch = self.watch
         return watch.public_status() if watch is not None else {}
+
+
+@dataclass
+class GatewayStartupRecovery:
+    """同代启动恢复的游标和进度，由 setup 交给唯一恢复车道。"""
+
+    scan: ProcessingRecoveryScan
+    planned_restart: bool = False
+    pending: bool = False
+    requeued: int = 0
+    failed: int = 0
+    ready_callback: Future[Callable[[], None]] = field(default_factory=Future, repr=False)
 
 
 # LLM: This immutable value follows one exact Gateway process generation from setup through
@@ -107,6 +122,7 @@ class GatewayRunContext:
     exec_diagnostics: GatewayExecDiagnostics = field(default_factory=GatewayExecDiagnostics, compare=False, repr=False)
     # 仅运送本代监听器的提交函数。禁用 HTTP 或停止车道时保留独立的原关闭维护车道。
     stop_lane_binding: Future = field(default_factory=Future, compare=False, repr=False)
+    startup_recovery: GatewayStartupRecovery | None = field(default=None, compare=False, repr=False)
 
     @property
     def config(self):

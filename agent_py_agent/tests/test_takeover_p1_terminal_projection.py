@@ -247,8 +247,9 @@ def test_real_gateway_client_reads_all_terminal_phases_and_waiting_separately(tm
         original["metadata"] = identity
         request_id = original["id"]
         original["request_fingerprint"] = gateway_request_fingerprint(original, request_id)
-        write_json_file_atomic(paths.terminal / (request_id + ".json"), original)
-        rows.append(original)
+        path = paths.terminal / (request_id + ".json")
+        write_json_file_atomic(path, original)
+        rows.append((original, path, path.read_bytes()))
     write_json_file_atomic(paths.inbox / "replay-w50.json", {
         "id": "replay-w50", "status": "pending", "status_phase": "waiting",
         "user_id": identity["user_id"], "metadata": identity,
@@ -264,13 +265,19 @@ def test_real_gateway_client_reads_all_terminal_phases_and_waiting_separately(tm
             gateway_request_identity=lambda: identity,
             gateway_network_headers=lambda: GatewayClientCredentials(agent.home_paths.root).headers(),
         ), f"http://127.0.0.1:{port}")
-        for original in rows:
+        for original, path, before in rows:
             status, result = client.request_json("GET", f"/result/{original['id']}")
             response = original["terminal_response"]
             assert status == 200, result
-            assert result["status"] == response["status"]
-            assert result["status_phase"] == response["status_phase"]
-            assert result["status_message"] == response["status_message"]
+            if response.get("foreground_work"):
+                assert result["status"] == result["status_phase"] == "work_pending"
+                assert result["ok"] is False and result["turn_phase"] == "closed"
+                assert result["error_code"] == result["error"] == ""
+            else:
+                assert result["status"] == response["status"]
+                assert result["status_phase"] == response["status_phase"]
+                assert result["status_message"] == response["status_message"]
+            assert path.read_bytes() == before
         status, waiting = client.request_json("GET", "/result/replay-w50")
         assert status == 202 and waiting["status_phase"] == "waiting"
     finally:

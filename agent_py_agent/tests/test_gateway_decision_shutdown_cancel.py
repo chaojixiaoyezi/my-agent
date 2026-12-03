@@ -143,7 +143,8 @@ def _cleanup_request(monkeypatch, order, *, cancel):
     monkeypatch.setattr(gateway_process, "remove_gateway_stop_request_if_owned", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(gateway_process, "_gateway_context_process_identity", lambda _context: "identity")
     monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", lambda *_args, **_kwargs: order.append("heartbeat"))
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda _agent, name, payload: events.append((name, payload)))
+    monkeypatch.setattr(gateway_process, "_print_gateway_loop_error", lambda name, _worker, error:
+                        events.append((name, {"error_type": type(error).__name__})))
     monkeypatch.setattr(decision_policy, "cancel_active_decisions_for_shutdown", cancel)
 
     class StopEvent(threading.Event):
@@ -165,7 +166,7 @@ def test_gateway_cleanup_cancels_decisions_after_the_stop_event_and_before_http(
     request, events = _cleanup_request(monkeypatch, order, cancel=lambda: order.append("cancel_decisions") or 0)
     report = gateway_process._cmd_gateway_run_cleanup(request)
     assert order[:3] == ["stop_event", "cancel_decisions", "http_stop"] and report["drain_complete"]
-    assert [name for name, _payload in events] == ["gateway_run_cleanup"]
+    assert events == []
 
 
 def test_gateway_cleanup_survives_a_failing_decision_module(monkeypatch):
@@ -215,7 +216,7 @@ def test_gateway_cleanup_flushes_pending_reach_counts_after_draining(monkeypatch
     assert order.index("http_stop") < order.index("flush_reach") < order.index("heartbeat") and report["drain_complete"]
     stored = json.loads(path.read_text(encoding="utf-8"))["hours"]
     assert [row["planning"]["todo_count"] for row in stored.values()] == [3] and reasons() == ({"todo_count": 3}, 0)
-    assert [name for name, _payload in events] == ["gateway_run_cleanup"]
+    assert events == []
 
 
 def test_gateway_cleanup_survives_a_failing_reach_flush(monkeypatch):

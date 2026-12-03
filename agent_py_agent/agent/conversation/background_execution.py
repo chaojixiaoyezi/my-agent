@@ -609,9 +609,7 @@ def _run_background_recovery_attempt(execution, prompt, params, history, context
         # 可能涉及已经发生的工具副作用，必须继续由原执行账核实，不能据相同错误码自动重试。
         # 已实测的固定地板超过本轮真实策略门时，重试相同摘要不可能改善；不能只因未写入就持续占车道。
         fixed_floor_blocked = (exc.code == "COMPACT_CANDIDATE_TOO_LARGE" and exc.capacity is not None
-                               and exc.capacity.fixed_tokens is not None and exc.recovery_facts is not None
-                               and exc.capacity.fixed_tokens >= min(exc.recovery_facts.trigger_tokens,
-                                                                    exc.recovery_facts.physical_input_ceiling_tokens))
+                               and exc.fixed_floor_proof is not None)
         if (not recovering and recovery is not None and recovery.consumed
                 and recovery.resolved_input is None and not recovery.committed and not fixed_floor_blocked
                 and exc.code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_CIRCUIT_OPEN"}):

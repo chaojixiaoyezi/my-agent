@@ -287,7 +287,7 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
     ),
     "tool_discovery_cache_pin_enabled": TunableSpec(
         key="tool_discovery_cache_pin_enabled",
-        describe="工具发现时保持本缓存段的原生工具表不变，新定义随结果给出并在下次压缩并入；默认关闭",
+        describe="工具发现默认保留当前缓存段的原生工具表，支持按名调用的协议可在下次压缩前使用工具结果中的定义",
         # 布尔解析与拒绝仍交给 parameter_changes 的统一标量校验，不复制另一份合法取值表。
         validate=lambda value: (True, "", value),
         effect=EFFECT_IMMEDIATE,

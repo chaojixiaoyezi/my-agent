@@ -144,11 +144,14 @@ def _gateway_timeout(cfg: Any) -> float:
 # 函数用途: 把 Gateway response 转为统一终态；不把坏工具参数前的半句话当正常完成，也不丢掉该段正文。
 def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, TuiTurnSummary]:
     from ...agent.gateway_parts.response_renderer import (
+        OPERATION_VERIFICATION_FAILED,
         current_context_token_estimate,
         is_silent_user_stop,
+        project_gateway_result_for_delivery,
     )
     from ...agent.memory_archive.tokens import estimate_tokens
 
+    response = project_gateway_result_for_delivery(response)
     # 接回的排队请求没有本地接受时钟，完成计时须保留 Gateway 的结构化时间。
     gateway_timing = {
         key: response[key]
@@ -164,7 +167,8 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
                 + str(response.get("prompt") or "")
                 + "\n===== RESPONSE ====="
             )
-    if not response.get("ok"):
+    work_pending = response.get("status") == "work_pending"
+    if not response.get("ok") and not work_pending:
         from ...agent.gateway_parts.request_errors import (
             gateway_client_error_message,
             gateway_model_response_error_projection,
@@ -176,16 +180,18 @@ def _gateway_outcome(ctx: Any, response: dict[str, Any]) -> tuple[str, bool, Tui
         )
         if not response.get("user_error") and error == gateway_client_error_message(None):
             error += _public_failure_diagnostics(response)
-        text = str(response.get("response") or "") if gateway_model_response_error_projection(response) else ""
+        show_reply = response.get("error_code") == OPERATION_VERIFICATION_FAILED or gateway_model_response_error_projection(response)
+        text = str(response.get("response") or "") if show_reply else ""
         return text, False, TuiTurnSummary(response_text=text, ok=False, error=error, gateway_timing=gateway_timing)
     text = str(response.get("response") or "")
     context_tokens = current_context_token_estimate(response)
     with ctx.cfg.state_lock:
         ctx.cfg.last_token_estimate_ref[0] = context_tokens
-    error = _model_length_error(response)
+    error = "" if work_pending else _model_length_error(response)
     summary = TuiTurnSummary(
         response_text=text,
-        ok=not error,
+        ok=not work_pending and not error,
+        work_pending=work_pending,
         error=error,
         context_tokens=context_tokens,
         output_tokens=estimate_tokens(text) if text else 0,

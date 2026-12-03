@@ -566,7 +566,7 @@ def _worker_owner_context(config, params):
 
 # LLM: Inspect optional keyword support before calling; never retry after a constructor raises an internal TypeError.
 # 函数用途: 给真实Agent延迟MCP，旧构造器不接收新选项时保持兼容且不重复执行失败的构造。
-def _construct_worker(simple_agent_cls, params, config, *, defer_mcp_connect: bool = True):
+def _construct_worker(simple_agent_cls, params, config):
     from ...tooling.registry import ToolRegistry
 
     options = {}
@@ -575,12 +575,18 @@ def _construct_worker(simple_agent_cls, params, config, *, defer_mcp_connect: bo
     except (TypeError, ValueError):
         parameters = {}
     optional = parameters.get("defer_mcp_connect")
-    if ((optional is not None and optional.kind is not inspect.Parameter.POSITIONAL_ONLY)
-            or any(value.kind is inspect.Parameter.VAR_KEYWORD for value in parameters.values())):
-        options["defer_mcp_connect"] = defer_mcp_connect
+    accepts_defer = optional is not None and optional.kind in (
+        inspect.Parameter.POSITIONAL_OR_KEYWORD, inspect.Parameter.KEYWORD_ONLY,
+    )
+    if optional is None or optional.kind is not inspect.Parameter.POSITIONAL_ONLY:
+        accepts_defer = accepts_defer or any(
+            value.kind is inspect.Parameter.VAR_KEYWORD for value in parameters.values()
+        )
+    if accepts_defer:
+        options["defer_mcp_connect"] = True
     worker = simple_agent_cls(config, params.root, **options)
     tools = getattr(worker, "tools", None)
-    if defer_mcp_connect and isinstance(tools, ToolRegistry):
+    if isinstance(tools, ToolRegistry):
         tools.defer_declared_mcp_start()
     return worker
 

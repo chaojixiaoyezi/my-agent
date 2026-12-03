@@ -20,6 +20,7 @@ from .compact_checkpoint import (
 )
 from .compact_guard import (
     CompactInterruptCheck,
+    CompactSurfaceSupersededError,
     ConversationCompactCircuitOpenError,
     ConversationCompactError,
     compact_circuit_is_open,
@@ -27,6 +28,7 @@ from .compact_guard import (
     raise_if_compact_interrupted,
     record_compact_failure,
 )
+from .compact_headroom import CompactSurfaceCAS
 from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
 from .compact_summary_view import AppliedCompactContext
 from .compact_tool_identity import compact_tool_ref_key, compact_tool_refs
@@ -72,6 +74,7 @@ class LiveToolCompactCommitRequest:
     turn_tool_names: tuple[str, ...] = ()
     # 最终请求准入保留提交前原表时的冻结原表（CAS 原样保留）；None 表示 CAS 锁内重算准入时同一按数量选择。
     kept_loaded_tool_names: tuple[str, ...] | None = None
+    admitted_surface: CompactSurfaceCAS | None = None
 
 
 # LLM: Only a policy-approved transcript-authoritative turn may persist a live-tool Compact.
@@ -172,7 +175,10 @@ def commit_live_tool_compact(
     # Check after the durable candidate exists but before it receives live authority. An orphan
     # checkpoint is recoverable evidence; advancing generation after /stop is not.
     raise_if_compact_interrupted(request.interrupt_check)
-    if request.kept_loaded_tool_names is not None:
+    selector = None
+    if request.admitted_surface is not None:
+        tool_selection = {"admitted_surface": request.admitted_surface}
+    elif request.kept_loaded_tool_names is not None:
         from functools import partial
 
         from .tool_discovery import unchanged_compact_tools
@@ -180,6 +186,8 @@ def commit_live_tool_compact(
         selector = partial(unchanged_compact_tools, baseline=request.kept_loaded_tool_names)
     else:
         selector = _live_tool_selector(binding, request.turn_tool_names)
+    if selector is not None:
+        tool_selection = {"active_tool_selector": selector, "active_loaded_tool_names": selector(binding.thread)}
     updated = binding.store.threads.update_compact_state(
         binding.thread.thread_id,
         commit=ConversationCompactCommit(
@@ -201,8 +209,7 @@ def commit_live_tool_compact(
             publish_thread_view=binding.scope.kind == "thread",
         ),
         expected_generation=binding.thread.compact_generation,
-        active_loaded_tool_names=selector(binding.thread),
-        active_tool_selector=selector,
+        **tool_selection,
         baseline_loaded_tool_names=tuple(binding.thread.loaded_tool_names),
     )
     from .compact_checkpoint import wake_compact_curator
@@ -284,13 +291,15 @@ def record_live_tool_compact_failure(
     binding: LiveToolCompactBinding | None,
     exc: BaseException,
 ) -> None:
-    if binding is None or isinstance(exc, (InterruptedError, ToolCancelled)):
+    if binding is None or isinstance(exc, (InterruptedError, ToolCancelled, CompactSurfaceSupersededError)):
         return
+    floor = exc.fixed_floor_proof if isinstance(exc, ConversationCompactError) else None
     record_compact_failure(
         binding.store,
         binding.thread,
         code=compact_exception_code(exc),
         now=time.time(),
+        **({"fixed_floor_proof": floor} if floor is not None else {}),
     )
 
 

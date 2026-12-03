@@ -216,7 +216,11 @@ from .request_worker import (
     admin_private_host_paths,
     private_channel_identity,
 )
-from .response_renderer import read_gateway_terminal_envelope_report
+from .response_renderer import (
+    OPERATION_VERIFICATION_FAILED,
+    project_gateway_result_for_delivery,
+    read_gateway_terminal_envelope_report,
+)
 from .status_model_summary import status_model_summary
 from .stream_events import workflow_step_event
 from .workspace_scope import (
@@ -706,7 +710,7 @@ def _send_archived_terminal_result(
 def _archived_result_body(server, access: _ResultAccessContext, terminal_response: dict) -> dict:
     if not _all_user_access(access):
         return _public_result(terminal_response)
-    result = dict(terminal_response)
+    result = dict(project_gateway_result_for_delivery(terminal_response))
     projection = _continuation_result_projection(getattr(server, "agent", None), access.request_id)
     if projection:
         result["continuation"] = projection
@@ -1030,6 +1034,7 @@ _PUBLIC_RESULT_FIELDS = (
     "kind",
     "ok",
     "status",
+    "turn_phase",
     "status_phase",
     "status_message",
     "updated_at",
@@ -1070,8 +1075,16 @@ _PUBLIC_RESULT_FIELDS = (
 # 本用户的提示（IM 适配层渲染在正文前），同样公开。
 # 函数用途: 保留客户端需要的状态/正文/计数，同时移除路径、lease、prompt 和内部错误细节。
 def _public_result(result: dict) -> dict[str, object]:
+    result = project_gateway_result_for_delivery(result)
     # 操作核验只转发已清洗的公开投影，不在 HTTP 层重建 call、路径或副作用引用。
     public = {key: result[key] for key in _PUBLIC_RESULT_FIELDS if key in result}
+    if result.get("status") == "work_pending":
+        public["error"] = ""
+        work = result.get("foreground_work")
+        if isinstance(work, dict) and work.get("foreground_ended") is True and work.get("work_pending") is True:
+            public["foreground_work"] = {"foreground_ended": True, "work_pending": True}
+    if result.get("error_code") == OPERATION_VERIFICATION_FAILED:
+        public.update({key: result[key] for key in ("category", "retryable", "effect_outcome", "next_action") if key in result})
     reason = result.get("interruption_reason")
     if isinstance(reason, str) and reason in {
         "request_cancelled", "gateway_shutdown", "provider_wall_deadline", "previous_gateway_exit",

@@ -26,6 +26,12 @@ from .compact_guard import (
     compact_failure_progress_fields,
     raise_if_compact_interrupted,
 )
+from .compact_headroom import (
+    CompactSurfaceCAS,
+    fixed_floor_surface_key,
+    projected_empty_floor,
+    prove_fixed_floor,
+)
 from .compact_progress import (
     COMPACT_AUTHORITY_CONVERSATION,
     COMPACT_SOURCE_ACTIVE_TURN,
@@ -60,6 +66,7 @@ class ActiveTurnArchiveCompactResult:
     request_projection: ConversationCompactProjection | None = None
     uncertain_call_count: int = 0
     source_resolution: str = "not_evaluated"
+    admitted_surface: CompactSurfaceCAS | None = None
 
 
 # LLM: 同一临时来源包含归档与原生IR精确分区；完整正文和四元ref同进同退，未知或重复旧记录留在retained。
@@ -417,6 +424,7 @@ def _execute_active_turn_compact(
             agent, plan, request, replacement, after_tokens,
             provider_compaction=provider_compaction,
             kept_loaded_tool_names=projected.kept_loaded_tool_names if projected is not None else None,
+            admitted_surface=projected.admitted_surface if projected is not None else None,
         )
     except (InterruptedError, ToolCancelled):
         _emit_progress(
@@ -470,6 +478,7 @@ def _execute_active_turn_compact(
         projected_tokens_before=plan.projected_tokens_before,
         projected_tokens_after=after_tokens,
         request_projection=projection,
+        admitted_surface=projected.admitted_surface if projected is not None else None,
         uncertain_call_count=unknown,
         source_resolution="uncertain" if unknown else "complete",
     )
@@ -485,6 +494,7 @@ class _ProjectedActiveCandidate:
     after_tokens: int
     # 准入保留提交前原表时的冻结原表（CAS 原样保留）；None 表示 CAS 锁内重算同一按数量选择。
     kept_loaded_tool_names: tuple[str, ...] | None = None
+    admitted_surface: CompactSurfaceCAS | None = None
 
 
 def _supports_kwarg(fn: object, name: str) -> bool:
@@ -505,7 +515,7 @@ def _capacity_facts_for_rejected_candidate(
     candidate_tokens: int,
     ceiling: int,
     *,
-    effective_loaded_tool_names: tuple[str, ...] | None = None,
+    fixed_projection: ConversationCompactProjection | None,
 ) -> CompactCapacityFacts:
     """为被容量或进展门拒绝的 active-turn 压缩候选构造统一计量。"""
     from .compact_tool_summary import retained_ir_facts, sent_retained_ir
@@ -516,8 +526,9 @@ def _capacity_facts_for_rejected_candidate(
         candidate_tokens=candidate_tokens,
         input_ceiling_tokens=ceiling,
         summary_tokens=estimate_tokens(replacement),
-        fixed_tokens=_active_turn_fixed_tokens(
-            request, plan, effective_loaded_tool_names=effective_loaded_tool_names,
+        fixed_tokens=(
+            calibrated_compact_request_tokens(fixed_projection.projected_tokens, request.calibration)
+            if fixed_projection is not None else None
         ),
         retained_items=len(plan.retained_records),
         retained_ir_items=ir_items,
@@ -540,6 +551,7 @@ def _project_active_turn_request(
     request: ActiveTurnArchiveCompactRequest,
     replacement: str,
     provider_compaction: dict[str, object] | None = None,
+    *, diagnose_failure: bool = True,
 ) -> _ProjectedActiveCandidate | None:
     if request.request_projector is None:
         return None
@@ -555,11 +567,12 @@ def _project_active_turn_request(
     # 唯一最终请求准入（与 transcript/live/native 同一 admit_compact_tool_table）：提交选择只要改变工具表，就让宿主
     #   投影器按选择表重算完整请求再按冻结校准折算，不看预选计量与恢复目标的关系；投影器不能计入工具表时只认原表。
     from .live_tool_compact import live_tool_compact_selector
-    from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
+    from .tool_discovery import admit_effective_compact_tools, normalized_loaded_tools
 
-    selected_tools = live_tool_compact_selector(
-        plan.binding, turn_tool_names=turn_held_tool_names(plan.visible_records),
-    )(plan.binding.thread)
+    def selected_tools() -> tuple[str, ...]:
+        return live_tool_compact_selector(
+            plan.binding, turn_tool_names=turn_held_tool_names(plan.visible_records),
+        )(plan.binding.thread)
     baseline_tools = normalized_loaded_tools(getattr(plan.binding.thread, "loaded_tool_names", ()))
 
     def measure(names: tuple[str, ...]) -> tuple[int, object] | None:
@@ -574,39 +587,62 @@ def _project_active_turn_request(
             return None
         return calibrated_compact_request_tokens(selected.projected_tokens, calibration), selected
 
-    admission = admit_compact_tool_table(
-        selected_tools, baseline_tools,
+    ceiling = _compact_request_input_ceiling(agent, plan.policy)
+    admission = admit_effective_compact_tools(
+        agent, plan.binding.thread, selected=selected_tools,
         baseline_tokens=calibrated_compact_request_tokens(projection.projected_tokens, calibration),
         baseline_projection=projection, target_tokens=plan.policy.recovery_target_tokens, measure=measure,
+        ceiling=ceiling, protected=lambda: turn_held_tool_names(plan.visible_records),
     )
     projection = admission.projection
     candidate_tokens = admission.tokens
     after_tokens = candidate_tokens
     effective_tools = admission.loaded_tool_names if admission.loaded_tool_names != baseline_tools else None
-    ceiling = _compact_request_input_ceiling(agent, plan.policy)
-    if candidate_tokens >= ceiling:
-        raise ConversationCompactError(
-            "完整恢复请求仍超出输入阈值或已知输出预留", code="COMPACT_CANDIDATE_TOO_LARGE",
-            capacity=_capacity_facts_for_rejected_candidate(
-                request, plan, replacement, projection, candidate_tokens, ceiling,
-                effective_loaded_tool_names=effective_tools,
-            ),
-        )
-    if request.projected_tokens_before is not None and candidate_tokens >= plan.projected_tokens_before:
+    over_ceiling = candidate_tokens >= ceiling
+    no_progress = request.projected_tokens_before is not None and candidate_tokens >= plan.projected_tokens_before
+    if over_ceiling or no_progress:
+        capacity = None
+        floor = None
+        if diagnose_failure:
+            fixed = _active_turn_fixed_projection(request, plan, effective_loaded_tool_names=effective_tools)
+            capacity = _capacity_facts_for_rejected_candidate(
+                request, plan, replacement, projection, candidate_tokens, ceiling, fixed_projection=fixed,
+            )
+            if over_ceiling:
+                floor = _active_floor_proof(plan, request, admission, ceiling, fixed)
+        if over_ceiling:
+            raise ConversationCompactError(
+                "完整恢复请求仍超出输入阈值或已知输出预留", code="COMPACT_CANDIDATE_TOO_LARGE",
+                capacity=capacity, fixed_floor_proof=floor,
+            )
         raise ConversationCompactError(
             f"压缩后请求体未缩小（before={plan.projected_tokens_before}, candidate={candidate_tokens}），"
             "已中止提交且未修改原会话历史与检查点；请保留原文继续或扩展保留边界后重试。",
-            code="COMPACT_NO_PROGRESS",
-            capacity=_capacity_facts_for_rejected_candidate(
-                request, plan, replacement, projection, candidate_tokens, ceiling,
-                effective_loaded_tool_names=effective_tools,
-            ),
+            code="COMPACT_NO_PROGRESS", capacity=capacity,
         )
     return _ProjectedActiveCandidate(
         projection=projection,
         after_tokens=after_tokens,
         kept_loaded_tool_names=admission.kept_loaded_tool_names,
+        admitted_surface=admission.admitted_surface,
     )
+
+
+def _active_floor_proof(plan, request, admission, ceiling, fixed_projection):
+    surface, decision = admission.admitted_surface, admission.headroom
+    projector = request.fixed_request_projector
+    if (surface is None or decision is None or not _supports_kwarg(projector, "active_loaded_tool_names")
+            or (surface.still_current is not None and not surface.still_current())):
+        return None
+    floor_key = fixed_floor_surface_key(plan.binding.thread, decision.baseline_scope_key, request.calibration)
+
+    def measure(names):
+        projection = (fixed_projection if names == admission.loaded_tool_names
+                      else _active_turn_fixed_projection(request, plan, effective_loaded_tool_names=names))
+        raise_if_compact_interrupted(request.interrupt_check)
+        return projected_empty_floor(projection, floor_key)
+
+    return prove_fixed_floor(decision, ceiling=ceiling, measure_empty=measure, calibration=request.calibration)
 
 
 # LLM: 只在可计量路径（有 request_projector）且本次是本地语义交接（无服务端压缩项、非机械回退）时，先投影带上一代原话备份
@@ -634,7 +670,9 @@ def _project_with_live_carry(
         )
     if carried != replacement:
         try:
-            return carried, _project_active_turn_request(agent, plan, request, carried, provider_compaction)
+            return carried, _project_active_turn_request(
+                agent, plan, request, carried, provider_compaction, diagnose_failure=False,
+            )
         except ConversationCompactError as exc:
             if exc.code not in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_NO_PROGRESS"}:
                 raise
@@ -644,12 +682,12 @@ def _project_with_live_carry(
 # LLM: 固定开销是宿主“只计量、不提交”入口（fixed_request_projector）在“空摘要、无保留”形态下的实测值；只在候选
 #   真被拒时算一次。没有入口或投影异常时返回 None（字段缺失），不写 0、不盖住原失败；用户中断必须继续上抛。
 # 函数用途: 按预计代次实测一次与保留内容无关的固定请求开销，测不出就如实缺失。
-def _active_turn_fixed_tokens(
+def _active_turn_fixed_projection(
     request: ActiveTurnArchiveCompactRequest,
     plan: _ActiveTurnArchiveCompactPlan,
     *,
     effective_loaded_tool_names: tuple[str, ...] | None = None,
-) -> int | None:
+) -> ConversationCompactProjection | None:
     if request.fixed_request_projector is None:
         return None
     try:
@@ -668,7 +706,7 @@ def _active_turn_fixed_tokens(
     if (not isinstance(projection, ConversationCompactProjection)
             or type(projection.projected_tokens) is not int or projection.projected_tokens < 0):
         return None
-    return calibrated_compact_request_tokens(projection.projected_tokens, getattr(request, "calibration", None))
+    return projection
 
 
 # LLM: 有缓存分叉且来源全在主请求 IR 里时，摘要请求 = 主请求前缀（同 system/工具/之前历史/当前回合 IR 截到最后一个
@@ -911,6 +949,7 @@ def _commit_active_turn_compact(
     *,
     provider_compaction: dict[str, object] | None = None,
     kept_loaded_tool_names: tuple[str, ...] | None = None,
+    admitted_surface: CompactSurfaceCAS | None = None,
 ) -> ConversationThread:
     return commit_live_tool_compact(
         agent,
@@ -935,6 +974,7 @@ def _commit_active_turn_compact(
             forced=True,
             interrupt_check=request.interrupt_check,
             kept_loaded_tool_names=kept_loaded_tool_names,
+            admitted_surface=admitted_surface,
             after_checkpoint=lambda: _emit_progress(
                 request.progress_callback,
                 plan.progress,

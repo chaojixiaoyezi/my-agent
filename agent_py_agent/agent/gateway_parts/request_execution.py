@@ -410,10 +410,15 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
         for key in ("declared_file_delivery", "foreground_work"):
             if isinstance(evidence.get(key), dict):
                 response[key] = evidence[key]
+    verification = getattr(result, "operation_verification", None)
+    if response_renderer.gateway_operation_verification_failed(verification):
+        response["operation_verification"] = verification
     response.update(gateway_model_response_error_projection(result))
 
     if response_renderer.is_silent_user_stop(result):
         _apply_cancelled_gateway_response(response, delivery=public_delivery)
+    else:
+        response.update(response_renderer.project_gateway_result_for_delivery(response))
 
 
 # LLM: 续跑回合（gateway_request_is_active_turn_recovery，只认 recovery 写下的结构化标记）在最终结果 channel_delivery.host_notices
@@ -1819,6 +1824,8 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
     response["updated_at"] = ended_at
     if response.get("status") in {"cancelled", "interrupted"}:
         response.update(status_phase="interrupted", status_message="已停止")
+    elif response.get("status") == "work_pending" or response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
+        pass  # 冻结投影已按实际前台结果填入状态和文案。
     elif response.get("ok") is True:
         response.update(status_phase="completed", status_message="已完成")
     else:
@@ -2479,6 +2486,9 @@ def _gateway_client_supports_rich_transcript(request: object) -> bool:
 # LLM: 停止只中断当前请求，持久任务仍可恢复；保留已提交工具历史，并沿原交付协议抑制正文。
 # 函数用途: 将当前响应设为已中断，向客户端报告用户停止的实际状态。
 def _apply_cancelled_gateway_response(response: dict, *, delivery: dict | None = None) -> None:
+    if response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
+        for key in ("user_error", "category", "retryable", "effect_outcome", "next_action"):
+            response.pop(key, None)
     response.update(
         {
             "ok": True,

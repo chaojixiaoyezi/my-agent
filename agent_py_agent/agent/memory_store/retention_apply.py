@@ -31,6 +31,7 @@ from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_dir
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
+from ..conversation.transcript_position_index import quiesce_transcript_derived
 from ..conversation.usage_index import UsageIndex
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
@@ -800,10 +801,30 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
     if pins is None or trash_payload_pinned(pins, action.path, []):
         return replace(action, status="state_changed")
     tombstone = read_json_object_report(action.path / "tombstone.json", context="memory_retention.trash")
-    if tombstone.load_error is not None or (tombstone.payload.get("category") == "conversation"
-            and not curator_dependency_proof_current(pins, read_live_extraction_switch(home, config))):
+    if tombstone.load_error is not None:
         return replace(action, status="state_changed")
-    shutil.rmtree(action.path)
+    with ExitStack() as locks:
+        if tombstone.payload.get("category") == "conversation":
+            if not curator_dependency_proof_current(pins, read_live_extraction_switch(home, config)):
+                return replace(action, status="state_changed")
+            source = tombstone.payload.get("source_path")
+            if not isinstance(source, str):
+                return replace(action, status="state_changed")
+            thread = Path(source)
+            if thread.suffix != ".json" or thread.parent.name != "threads" or thread.stem in {"", ".", ".."}:
+                return replace(action, status="state_changed")
+            owner = Path(home.owner_home_dir)
+            if thread.is_relative_to(owner):
+                hot = thread.parent.parent / "messages" / thread.with_suffix(".jsonl").name
+                _assert_safe_target(hot, (owner,))
+                locks.enter_context(locked_json_path(hot, blocking=False))
+                locks.enter_context(locked_file_transition(thread, blocking=False))
+            archived = action.path / "payload" / "messages" / thread.with_suffix(".jsonl").name
+            _assert_safe_target(archived, (action.path,))
+            locks.enter_context(quiesce_transcript_derived(archived))
+            if not _authority_still_eligible(action):
+                return replace(action, status="state_changed")
+        shutil.rmtree(action.path)
     return replace(action, status="deleted")
 
 
@@ -924,6 +945,7 @@ def _trash_conversation(
             return replace(action, status="state_changed")
         for path in action.related_paths:
             _assert_safe_target(path, (root,))
+        locks.enter_context(quiesce_transcript_derived(messages))
         bindings_path = root / "channel_bindings.json"
         latest_path = root / "user_latest_threads.json"
         bindings = _read_index(bindings_path)
@@ -1007,8 +1029,10 @@ def _restore_curator_conversation(home, action, pins, *, config):
     thread = Path("threads") / f"{action.record_id}.json"
     payload = action.path / "payload"
     with ExitStack() as locks:
-        locks.enter_context(locked_json_path(root / "messages" / f"{action.record_id}.jsonl"))
+        hot = root / "messages" / f"{action.record_id}.jsonl"
+        locks.enter_context(locked_json_path(hot))
         locks.enter_context(locked_file_transition(root / thread))
+        locks.enter_context(quiesce_transcript_derived(hot, payload / "messages" / hot.name))
         tombstone = action.path / "tombstone.json"
         report = read_json_object_report(tombstone, context="memory_retention.curator_restore")
         current = read_live_extraction_switch(home, config)

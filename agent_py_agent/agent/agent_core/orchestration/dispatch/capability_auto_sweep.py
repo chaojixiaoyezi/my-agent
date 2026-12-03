@@ -973,7 +973,7 @@ def _reconcile_direct_parent_waits(agent: Any) -> dict[str, object]:
         return result
 
 
-# LLM: C4 接替提示开关只读唯一 capability 快照（capability_config_for_agent，缺省值与 YAML 同为关）；读不到配置按关闭处理。
+# LLM: 接替提示读取原 capability 快照。随包默认开启，已选配置不可读时按关闭处理。
 #   改动同步 test_subagent_takeover_hint.py。
 # 函数用途: 判断执行器退出收口时要不要给直属父级附结构化接替提示。
 def _takeover_hint_enabled(agent: Any) -> bool:

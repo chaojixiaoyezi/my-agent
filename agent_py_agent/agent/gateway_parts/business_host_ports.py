@@ -465,22 +465,6 @@ def build_default_business_space_reference_resolver(host: Any) -> Callable[[str,
     return space_reference_resolver
 
 
-# LLM: 判定目标宿主是否启用了原生业务宿主端口装配。
-# 函数用途: 检查显式开关覆盖并回退至配置，支持 _business_host_ports_wired 与 config.business_host_ports_enabled。
-def is_business_host_ports_enabled(target: Any) -> bool:
-    if target is None:
-        return False
-    explicit = getattr(target, 'business_host_ports_enabled', None)
-    if explicit is False:
-        return False
-    if explicit is True:
-        return True
-    if getattr(target, '_business_host_ports_wired', False):
-        return True
-    config = getattr(target, 'config', None)
-    return bool(getattr(config, 'business_host_ports_enabled', False))
-
-
 def build_default_business_workflow_reference_reader(host: Any) -> Callable[[str], dict[str, Any]]:
     """沿唯一引用读口检查清理阻断项，保留公开的 task 类型名称。"""
     from ..workflows.reference_sources import build_workflow_reference_reader

@@ -230,7 +230,7 @@ def _bounded_position(position: _Position, size: int, light_bytes: int):
 # LLM: dev/ino绑定且完整旧前缀改变即重建；LRU锁内无I/O，文件数与行数按常驻容量推导，仍受16MiB预算约束。
 #   缓存代次可信且经本进程已登记纯追加接到当前代次（尾锚一致）时不重哈希旧前缀，只解析/续哈希新尾；否则完整重哈希旧前缀。
 # 函数用途: 单遍解析新增字节，保留轻量地址和物理行号，供选择和精确ID定位共用。
-def message_position_index(path: Path, through: int, interrupt_check=None) -> _PositionIndex:
+def message_position_index(path: Path, through: int, interrupt_check=None, *, message_locked=False) -> _PositionIndex:
     with path.open("rb") as handle:
         stat = os.fstat(handle.fileno())
         identity = stat.st_dev, stat.st_ino
@@ -279,7 +279,8 @@ def message_position_index(path: Path, through: int, interrupt_check=None) -> _P
         if generation is None:
             generation = observe(signature, settled)
         if through >= TRANSCRIPT_ROTATE_BYTES and not errors and number == len(entries):
-            persisted = _persist_positions(path, identity, entries, through, digest, persisted)
+            persisted = _persist_positions(path, identity, entries, through, digest, persisted, signature,
+                                           message_locked=message_locked)
         result = _PositionIndex(identity, through, digest.digest(), _dedupe_tail_anchor(handle, through),
                                 tuple(entries), by_id, tuple(errors), number, size, light_bytes, digest, generation,
                                 persisted)
@@ -318,7 +319,7 @@ def _load_persisted_positions(path, handle, identity, through, entries):
 # LLM: 只持久化首尾相接、无空行/坏行、单一线程身份的前缀；已有干净持久状态时只校验并追加新行（O(新行)），
 #   否则整份重写一次。派生写失败不影响本次结果。
 # 函数用途: 把本次位置索引写入/续写持久位置索引，返回新的持久状态。
-def _persist_positions(path, identity, entries, through, digest, persisted):
+def _persist_positions(path, identity, entries, through, digest, persisted, signature, *, message_locked):
     if not entries or (persisted is not None and persisted[1] == through):
         return persisted
     thread_id = entries[0].thread_id
@@ -336,7 +337,7 @@ def _persist_positions(path, identity, entries, through, digest, persisted):
     rows = [(item.address.offset, item.address.length, item.address.digest, item.message_id, item.is_display)
             for item in entries[done:]]
     return persist_positions(path, identity, thread_id, rows, through, len(entries), digest.hexdigest(),
-                             persisted if done else None)
+                             persisted if done else None, signature, message_locked=message_locked)
 
 
 # LLM: 边界三元组（热inode/完整尾界/清单）读不一致或尾界读失败时，在冷转写方持有的同一把消息写锁下重读一致边界；

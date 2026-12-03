@@ -4231,7 +4231,7 @@ def _conversation_actions(
                         authority_path=thread_path,
                         authority_status=thread.status,
                         authority_fingerprint=file_fingerprint(thread_path),
-                        source_fingerprint=paths_fingerprint(related),
+                        source_fingerprint=paths_fingerprint(related, transcript_hot=root / "messages" / f"{thread.thread_id}.jsonl"),
                         record_id=thread.thread_id,
                         cutoff_timestamp=action_cutoff,
                         related_paths=related,
@@ -4598,7 +4598,10 @@ def _conversation_ledger_member_paths(active: Path, errors: list[MemoryRetention
 # 函数用途: 返回一个会话 canonical 转写本的完整常规文件集合：热文件、清单、暂存段、archive/<thread>/ 下全部冷段与索引节点。
 def _transcript_member_paths(messages_dir: Path, thread_id: str, errors: list[MemoryRetentionError]) -> list[Path]:
     from ..conversation.message_scan import transcript_manifest
-    from ..conversation.transcript_position_index import positions_name
+    from ..conversation.transcript_position_index import (
+        transcript_derived_paths,
+        transcript_derived_stamp,
+    )
     from ..runtime_errors import DataCorruptionError
 
     hot = messages_dir / f"{thread_id}.jsonl"
@@ -4617,10 +4620,7 @@ def _transcript_member_paths(messages_dir: Path, thread_id: str, errors: list[Me
             stage = messages_dir / f".{thread_id}.jsonl.rotation-{sequence}.stage"
             if _regular_member_exists(stage):
                 members.append(stage)
-        # 热转写本的持久位置索引（派生点文件）随会话一起搬，不留无人认领的孤儿。
-        positions = messages_dir / positions_name(hot)
-        if _regular_member_exists(positions):
-            members.append(positions)
+        members.extend(path for path in transcript_derived_paths(hot) if transcript_derived_stamp(path) is not None)
     except (DataCorruptionError, OSError, ValueError, KeyError, TypeError) as exc:
         errors.append(
             MemoryRetentionError(
@@ -5054,7 +5054,34 @@ def valid_fingerprint(value: object) -> bool:
 
 # LLM: 同一FD读前/读后身份须相同且绑定原路径；非阻塞nofollow打开防FIFO替换挂起，不漂白读错。
 # 函数用途: 用64KiB块计算稳定普通文件的SHA256，分别返回missing或unreadable。
+def _transcript_sqlite_fingerprint(path: Path, *, plan=False) -> str | None:
+    if path.parent.name != "messages" or ".dedupe.sqlite3" not in path.name:
+        return None
+    from ..conversation.transcript_position_index import (
+        transcript_derived_hot,
+        transcript_derived_paths,
+        transcript_derived_stamp,
+    )
+
+    hot = transcript_derived_hot(path)
+    if hot is None or path not in transcript_derived_paths(hot)[1:]:
+        return None
+    try:
+        info = transcript_derived_stamp(path)
+    except OSError:
+        return "unreadable"
+    if info is None:
+        return "missing"
+    identity = (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_nlink, info.st_mtime_ns)
+    if plan:
+        identity += (info.st_ctime_ns,)
+    return hashlib.sha256(repr(identity).encode("ascii")).hexdigest()
+
+
 def file_fingerprint(path: Path) -> str:
+    observed = _transcript_sqlite_fingerprint(path)
+    if observed is not None:
+        return observed
     try:
         with _fingerprint_source(path) as source:
             before = os.fstat(source.fileno())
@@ -5143,14 +5170,41 @@ def _tree_member_material(root: Path, item: Path) -> str:
 
 # LLM: 多路径摘要仅组合真实有效文件hash；任何坏成员都使外层无效。
 # 函数用途: 安全计算一组精确文件的稳定指纹。
-def paths_fingerprint(paths: tuple[Path, ...], *, member_fingerprints: dict[Path, str] | None = None) -> str:
+def paths_fingerprint(paths: tuple[Path, ...], *, member_fingerprints: dict[Path, str] | None = None,
+                      transcript_hot: Path | None = None) -> str:
+    if transcript_hot is not None:
+        from ..common.json_io import locked_json_path
+        from ..conversation.transcript_position_index import transcript_derived_paths
+
+        sqlite_members = set(transcript_derived_paths(transcript_hot)[1:]).intersection(paths)
+        try:
+            lock_path = transcript_hot.with_name(transcript_hot.name + ".lock")
+            if sqlite_members and _regular_member_exists(lock_path):
+                with locked_json_path(transcript_hot, blocking=False):
+                    sqlite_identities = {
+                        path: _transcript_sqlite_fingerprint(path, plan=True) for path in sqlite_members
+                    }
+            else:
+                # 只读计划不创建新锁。执行仍在真实消息锁及 SQLite 排它门内复核。
+                sqlite_identities = {
+                    path: _transcript_sqlite_fingerprint(path, plan=True) for path in sqlite_members
+                }
+                if sqlite_members and _regular_member_exists(lock_path):
+                    return "unreadable"
+        except OSError:
+            return "unreadable"
+    else:
+        # 执行方已持原消息锁。非 SQLite 成员的指纹仍按原完整字节计算。
+        sqlite_identities = {path: value for path in paths
+                             if (value := _transcript_sqlite_fingerprint(path, plan=True)) is not None}
     material = []
     for path in sorted(paths, key=str):
-        digest = file_fingerprint(path)
+        sqlite_digest = sqlite_identities.get(path)
+        digest = file_fingerprint(path) if sqlite_digest is None else sqlite_digest
         if not valid_fingerprint(digest):
             return "unreadable"
         if member_fingerprints is not None:
-            member_fingerprints[path] = digest
+            member_fingerprints[path] = digest if sqlite_digest is None else file_fingerprint(path)
         material.append(f"{path}:{digest}")
     return hashlib.sha256("\n".join(material).encode("utf-8")).hexdigest()
 

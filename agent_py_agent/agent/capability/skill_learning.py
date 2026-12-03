@@ -534,11 +534,7 @@ class SkillLearningService:
             if focus is not None:
                 outcome = self._enqueue_requested(ctx, material, focus)
             else:
-                request = build_learning_request(
-                    ctx,
-                    live_settings.min_tool_rounds,
-                    include_background=live_settings.include_background,
-                )
+                request = build_learning_request(ctx, live_settings.min_tool_rounds)
                 outcome = "ineligible" if request is None else self._enqueue(request)
         finally:
             if material is not None and material.get("thread_id"):

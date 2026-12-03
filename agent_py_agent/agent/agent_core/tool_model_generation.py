@@ -734,6 +734,22 @@ def _generate_or_recover_context_pressure_steps(
     except Exception as exc:
         record_model_call_failed(state.ledger, state.call_id, exc)
         publish_model_metrics(request.agent, request.params, pending=False)
+        if _activate_rejected_off_list_tool(request, state, exc):
+            retry_request = _freeze_model_request_budget(request)
+            preflight = preflight_context_pressure_response(retry_request)
+            if preflight:
+                return preflight, state
+            retry_state = _start_model_generation(retry_request)
+            try:
+                response = yield from _generate_with_wall_timeout_steps(
+                    retry_request, retry_state, retry_state.first_token_timeout_seconds, park=park,
+                )
+            except Exception as retry_exc:
+                record_model_call_failed(retry_state.ledger, retry_state.call_id, retry_exc)
+                publish_model_metrics(request.agent, request.params, pending=False)
+                _trace_model_failure(retry_request, retry_exc)
+                raise
+            return response, retry_state
         if is_context_window_error(exc):
             return (
                 context_pressure_response(
@@ -746,6 +762,47 @@ def _generate_or_recover_context_pressure_steps(
             )
         _trace_model_failure(request, exc)
         raise
+
+
+def _activate_rejected_off_list_tool(request, state, exc: BaseException) -> bool:
+    """仅结构化未执行的脱表拒绝可改表重发。已执行或不明的原工具往返留给原收口。"""
+    from ..backends.base import ProviderOffListToolRejected
+    from ..conversation.tool_discovery import (
+        discovery_cache_pinned,
+        record_session_discovered_tools,
+    )
+    from ._tool_loop_service import _activate_loop_tool_names
+
+    params = request.params
+    live = getattr(params, "live_archive_state", None)
+    if (not isinstance(exc, ProviderOffListToolRejected) or exc.side_effect_state != "not_started"
+            or not isinstance(live, dict) or live.get("native_schema_reload_for_off_list") is True
+            or not discovery_cache_pinned(request.agent, params)):
+        return False
+    name = exc.tool_name
+    if (name not in live.get("inline_discovered_tools", ())
+            or any(tool.get("name") == name for tool in state.tools or ())):
+        return False
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    runtime = snapshot.runtime(name) if snapshot is not None else None
+    allowed = getattr(params, "allowed_tools", None)
+    if (runtime is None or not runtime.availability.available or not runtime.exposure.model_visible
+            or (allowed is not None and name not in allowed)
+            or (snapshot.allowed_tools is not None and name not in snapshot.allowed_tools)):
+        return False
+    for row in getattr(params, "archive_tool_calls", ()) or ():
+        if not isinstance(row, dict) or (row.get("tool_name") or row.get("tool")) != name:
+            continue
+        if row.get("handler_executed") is not False or row.get("effect_outcome") != "not_started":
+            return False
+    raise_if_cancelled()
+    _check_runner_model_admission(request._runner_admission)
+    if is_interrupted():
+        return False
+    record_session_discovered_tools(request.agent, (name,), params=params, native=True)
+    live["native_schema_reload_for_off_list"] = True
+    _activate_loop_tool_names(params, (name,))
+    return True
 
 
 # LLM: 物理超时重试与模型轮共用guidance投递判据；保留当前IR配对、调用次数和原物理账本，不移动pre-I/O提交边。
@@ -2220,6 +2277,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     # S3-3：模型等待期间不占本线程作用域缓存的空闲 SQLite 连接；流式回调里的写入照常按需重开。
     release_idle_scope_connections()
     try:
+        _verify_committed_compact_tool_wire(backend, prompt, state, kwargs)
         result = backend.generate(prompt, **kwargs)
     except ProviderTimeoutError as exc:
         if exc.stage != "wall_clock" and workflow_provider_remaining(getattr(state, "params", None)) == 0:
@@ -2234,6 +2292,33 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     if not isinstance(liveness, _CallLiveness) or liveness._stop_fence is None or liveness.accepting():
         remember_model_call(getattr(state, "params", None), result, kwargs)
     return result
+
+
+def _verify_committed_compact_tool_wire(backend, prompt, state, kwargs) -> None:
+    """提交才可携带展示凭据，首次物理发送前复核适配器的最终表。"""
+    from ..backends.base import native_request_wire_view
+    from ..conversation.compact_guard import ConversationCompactError
+    from .tool_request_projection import ToolLoopRequestProjection, native_compact_scope_key
+
+    live = getattr(state.params, "live_archive_state", None)
+    surface = live.get("_admitted_compact_surface") if isinstance(live, dict) else None
+    if surface is None:
+        return
+    wire = native_request_wire_view(
+        backend, prompt, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice"),
+        messages=kwargs.get("messages"), request_options=kwargs.get("request_options"),
+    )
+    projection = ToolLoopRequestProjection("ready", provider_prompt=prompt, system_instruction=state.system_instruction,
+                                           messages=kwargs.get("messages"), wire_view=wire)
+    if (wire is None or wire.tools_digest != surface.chosen_wire_digest
+            or native_compact_scope_key(state.agent, state.params, projection) != surface.scope_key
+            or surface.still_current is not None and not surface.still_current()):
+        raise ConversationCompactError(
+            "COMPACT_REQUEST_PROJECTION_CHANGED：已提交摘要后的工具展示与本次发送不一致，"
+            "请求尚未发出。请按当前授权和模型重建请求，勿重放此前工具。",
+            code="COMPACT_REQUEST_PROJECTION_CHANGED",
+        )
+    live.pop("_admitted_compact_surface", None)
 
 
 # LLM: 覆盖的清除不在物理调用层：每次物理尝试都清会让超时重试丢档、并误伤共享参数的其它用途

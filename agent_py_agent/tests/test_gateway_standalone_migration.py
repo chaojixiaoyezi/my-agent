@@ -80,7 +80,6 @@ def stopped_home(tmp_path, monkeypatch):
     cleanup={"drain_complete":True,"alive_threads":[],"interrupted_model_calls":0,
              "host_shutdown_executors":0,"surviving_background_sessions":[]}
     with standalone_lifecycle_guard(paths.root) as held:
-        monkeypatch.setattr(gateway_process, "log_gateway_event", lambda *_: None)
         gateway_process._record_gateway_service_termination(paths, None, os.getpid(),
             gateway_process._GatewayServiceTermination("stopped", "planned_stop", "fixture", "", 0), context=context)
         fact=record_standalone_stop(context, held, cleanup)

@@ -110,7 +110,7 @@ def public_model_text(text: object, *, max_chars: int, delivery_channel: str, id
         identifiers,
         channel=delivery_channel,
         preserve_host_paths=preserve_host_paths,
-    ).strip()
+    )
     if max_chars <= 0 or len(content) <= max_chars:
         return content
     head = max_chars * 2 // 3

@@ -228,23 +228,21 @@ def test_host_drain_observes_original_work_before_settling_model_ledger(
         terminal_committed.set()
         return []
 
-    def settle(registered_request, *, drain_complete):
-        assert registered_request is request
-        assert stop_event.is_set() and drain_complete is (not unfinished)
+    def settle():
+        assert stop_event.is_set()
         order.append("settle")
         return 0
 
     monkeypatch.setattr(gateway_process, "_join_gateway_loops", join)
     monkeypatch.setattr(gateway_process, "_settle_interrupted_model_calls", settle)
     monkeypatch.setattr(gateway_process, "_cancel_active_decisions", lambda _request: None)
-    monkeypatch.setattr(gateway_process, "_mark_host_shutdown_executors", lambda _request: 0)
+    monkeypatch.setattr(gateway_process, "_mark_host_shutdown_executors", lambda: 0)
     monkeypatch.setattr(gateway_process, "_record_surviving_background_sessions", lambda _request: 0)
-    monkeypatch.setattr(gateway_process, "_flush_decision_reach_counts", lambda _request: None)
+    monkeypatch.setattr(gateway_process, "_flush_decision_reach_counts", lambda: None)
     monkeypatch.setattr(gateway_process, "remove_pid_file_if_owned", lambda _path: None)
     monkeypatch.setattr(gateway_process, "remove_gateway_stop_request_if_owned", lambda *args, **kwargs: None)
     monkeypatch.setattr(gateway_process, "_gateway_context_process_identity", lambda _context: {})
     monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", lambda *args, **kwargs: None)
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda *args: None)
     monkeypatch.setattr(restart_gate, "executing_tool_snapshot", lambda **kwargs: [])
     monkeypatch.setattr(background_shutdown, "model_shutdown_blockers", lambda: [])
     monkeypatch.setattr(request_worker, "admission", SimpleNamespace(snapshot=lambda: {"total": int(unfinished)}))

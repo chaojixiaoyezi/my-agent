@@ -1381,7 +1381,7 @@ def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
         return None
 
 
-def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
+def _darwin_process_tree_snapshot(root_pid: int, *, deadline: float | None = None) -> tuple[dict[int, str], bool]:
     """仅查选定父/独立组；关系与微秒身份同拍复核，失败不回退全机ps或借TTL授信。"""
     from ..common import process_identity as native
 
@@ -1445,7 +1445,13 @@ def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
                     break
                 queued.add(pid)
                 pending.append((pid, -root_pid, root_birth))
+    if deadline is not None:
+        # 有界实时快照先处理组长，预算耗尽时仍可认证已读取的原成员。
+        pending.append(pending.pop(0))
     while pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            complete = False
+            break
         pid, parent, parent_birth = pending.pop()
         if pid in seen:
             continue
@@ -1729,7 +1735,10 @@ def _process_instance_terminated(pid: int, birth_token: str) -> bool:
             return False
     if _process_is_zombie(pid):
         return True
-    current = capture_process_birth_token(pid) if birth_token else ""
+    if birth_token.startswith("kernel:"):
+        current = capture_owned_process_birth(pid)
+    else:
+        current = capture_process_birth_token(pid) if birth_token else ""
     try:
         return bool(birth_token and current and not _birth_token_matches(pid, birth_token, current))
     except (OSError, subprocess.TimeoutExpired, ValueError):

@@ -56,7 +56,8 @@ def test_exact_batch_is_ordered_scoped_and_reports_every_failure(registry):
         {"names": ["workflows", "scripts", "workflows", "offline_probe", "manage_models", "unknown"]}, snapshot)
     assert result.ok
     receipt = json.loads(result.output)
-    assert result.result_envelope["tool_search"] == {"loaded_tool_names": ["workflows", "scripts"]}
+    assert result.result_envelope["tool_search"] == {"loaded_tool_names": ["workflows", "scripts"],
+                                                     "schema_delivery": "native_reload"}
     assert receipt["not_found"] == ["manage_models", "unknown"]
     assert receipt["unavailable"][0]["error_code"] == "TOOL_UNAVAILABLE"
     assert receipt["unavailable"][0]["reason"] == "not connected"

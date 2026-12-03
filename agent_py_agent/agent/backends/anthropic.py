@@ -145,6 +145,7 @@ class AnthropicCompatibleBackend(HttpBackend):
     """适配 Anthropic 风格的 `/v1/messages` 接口。"""
 
     name = "anthropic_compatible"
+    native_schema_dialect = "messages"
     supports_tool_input_progress = True
     supports_thinking_completion = True
 

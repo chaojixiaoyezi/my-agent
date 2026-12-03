@@ -1493,22 +1493,23 @@ def native_business_context(handler, server):
         host.business_operation_store = getattr(getattr(base, 'tools', None), 'operation_store', None)
         from ..workflows.native_governance import current_workflow_author
         host.business_review_author_provider = lambda: current_workflow_author(base)
-        for key in ('business_projection', 'business_reference_reader', 'business_active_references',
-                    'business_governance', 'business_background', 'business_capabilities', 'business_subscriptions',
+        # 先取装配标记，再投影端口，避免把装配中的旧端口标为就绪。
+        for key in ('_business_host_ports_wired', 'business_projection', 'business_reference_reader',
+                    'business_active_references', 'business_governance', 'business_background',
+                    'business_capabilities', 'business_subscriptions',
                     'business_context_provider', 'workflow_engine_factory', 'workflow_agent_steps', 'subagents',
                     'business_v13_providers', 'business_v13_clock',
                     'business_space_reference_resolver', 'business_workflow_reference_reader',
-                    'task_business_context', '_business_host_ports_wired',
-                    'business_content_authorizer'):
+                    'task_business_context', 'business_content_authorizer'):
             if hasattr(base, key):
                 setattr(host, key, getattr(base, key))
         # 同一Owner才复用基座已登记的owner绑定工作流引擎；其它Owner缺端口时如实未就绪。
         port_source = workflow_port_source(base)
         engine_factory, context_provider = workflow_run_ports(base, port_source)
         host.workflow_engine_factory, host.business_context_provider = engine_factory, context_provider
+    elif getattr(base, '_business_host_ports_wired', False):
+        from .business_host_ports import wire_business_host_ports
 
-    from .business_host_ports import is_business_host_ports_enabled, wire_business_host_ports
-    if is_business_host_ports_enabled(base):
         wire_business_host_ports(host)
 
     def check(action, facts):
@@ -1581,8 +1582,10 @@ def native_business_context(handler, server):
     if cache is None:
         cache = server._business_services = {}
     key = (home.owner_id, str(home.owner_home_dir))
+    ports_wired = getattr(host, '_business_host_ports_wired', False)
     if (key not in cache or cache[key].host.config is not base.config
             or cache[key].complete_host_wired != wired
+            or getattr(cache[key].host, '_business_host_ports_wired', False) != ports_wired
             or getattr(cache[key].host, 'business_operation_store', None) is not getattr(host, 'business_operation_store', None)
             or cache[key].spaces.enabled != bool(getattr(base.config, 'business_spaces_enabled', False))
             or getattr(getattr(getattr(cache[key].host, 'conversation_store', None), 'storage', None), 'root', None)
@@ -2185,14 +2188,12 @@ def _local_native_approval_paths(host):
 def _local_business_services(host):
     lock = vars(host).setdefault('_local_business_services_lock', RLock())
     with lock:
-        from .business_host_ports import is_business_host_ports_enabled, wire_business_host_ports
-        if is_business_host_ports_enabled(host):
-            wire_business_host_ports(host)
         store = getattr(host, 'conversation_store', None)
         storage = getattr(store, 'storage', None)
         root = getattr(storage, 'root', None)
         key = (host.home_paths.owner_id, Path(host.home_paths.owner_home_dir).resolve(),
             bool(getattr(host.config, 'business_spaces_enabled', False)),
+            getattr(host, '_business_host_ports_wired', False),
             Path(root).resolve() if root is not None else None)
         sources = (host.config, store, storage, getattr(store, 'session_tasks', None),
             getattr(store, 'threads', None), *(getattr(host, name, None) for name in (

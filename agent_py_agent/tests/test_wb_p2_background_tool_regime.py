@@ -253,6 +253,9 @@ def test_policy_catalog_depends_on_thread_regime_not_wake_reason(active_goal, ph
 #   前缀照常命中；名字照记进线程发现史并按版本在下次 Compact 并入。关闭钉住时的粘性行为由 test_cache_sticky_turn_preloads 锁住。
 # 函数用途: 锁住前台回合预载遵守 tool_discovery_cache_pin_enabled。
 def test_pinned_foreground_authoring_preload_waits_for_compact(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_generic_pin_discovery_wire import _declare_chat_evidence
+
+    _declare_chat_evidence(monkeypatch)
     chain, simulator, scenario = _environment(tmp_path, monkeypatch)
     chain.agent.config.tool_discovery_cache_pin_enabled = True
     starts = []

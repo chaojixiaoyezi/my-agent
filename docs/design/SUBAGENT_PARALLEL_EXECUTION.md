@@ -136,7 +136,9 @@ Audit 来源岗位的专门 metadata 与内部 wake 留在原位，不借这次�
 
 三个时间项的 `0` 表示关闭该阶段提醒，不是执行超时。供应商安排的退避时间不算静默。
 
-执行器退出后的接替提示（C4，2026-10-02）另有开关 `subagent_takeover_hint_enabled`，默认 `false`：
+R9 Batch 3 收口将执行器退出后的接替提示 `subagent_takeover_hint_enabled` 默认改为 `true`。
+执行器仍在运行或已正常交付时均不生成接替提示。
+
 - 打开后，宿主证实子代理执行器已退出、这一轮没有结果时（`executor_recovery.recover_exited_runner`），给直属父级的完成通知里
   附 `takeover_hint`：哪个 run、退出原因码、是否有未确认的工具效果，以及“在 `create_subagents` 里用 `replacement_for_run_ids`
   声明接替”的结构化写法。

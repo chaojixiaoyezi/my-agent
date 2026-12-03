@@ -6,12 +6,13 @@
 from __future__ import annotations
 
 import json
+import logging
 import os
 import sys
 import time
 from pathlib import Path
 
-from ..agent.gateway_parts import is_pid_alive, log_gateway_event, wait_for_pid_exit
+from ..agent.gateway_parts import is_pid_alive, wait_for_pid_exit
 from ..agent.gateway_parts.daemon_control import (
     GATEWAY_SERVICE_RESTART_EXIT_CODE,
     build_process_identity,
@@ -88,12 +89,7 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
 
     def progress(facts: dict[str, object]) -> None:
         _publish_drain_state(paths, {**facts, "request_id": request_id})
-        log_gateway_event(agent, "gateway_restart_draining", {**facts, "request_id": request_id})
 
-    log_gateway_event(agent, "gateway_restart_requested", {
-        "request_id": request_id, "reason": request.get("reason"),
-        "requester_kind": (request.get("requester") or {}).get("kind"),
-    })
     result = run_restart_drain(
         request,
         active_turns=active_turns,
@@ -132,9 +128,7 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
                                      "unresolved_operation_refs": result.get("unresolved_operation_refs", []),
                                      "restart_receipt": result["restart_receipt"]})
         home_root = getattr(getattr(agent, "home_paths", None), "root", None)
-        notified = append_restart_cancellation(request, result, home_root=home_root)
-        log_gateway_event(agent, "gateway_restart_cancelled", {**result,
-            "requesters_notified": notified.get("written", 0), "notification_results": notified["notification_results"]})
+        append_restart_cancellation(request, result, home_root=home_root)
         return None
     return _mark_drained_restart(context, request, {**result, "restart_receipt": receipt})
 
@@ -155,13 +149,6 @@ def _mark_drained_restart(context, request: dict, result: dict) -> dict:
         cleanup_result={"status": "pending"},
         old_process_identity=dict(getattr(context, "process_identity", {}) or {}),
     )
-    log_gateway_event(context.agent, "gateway_restart_drained", {
-        "request_id": str(request.get("request_id") or ""), "active_turns_at_exit": marker.get("active_turns_at_exit"),
-        **({"forced_after_drain_timeout": True,
-            "executing_tools_at_exit": int(marker.get("executing_tools_at_exit") or 0),
-            **({"executing_tools": list(marker.get("executing_tools"))} if marker.get("executing_tools") else {})}
-           if marker.get("forced_after_drain_timeout") else {}),
-    })
     return {"summary": "safe restart drained", "restart": marker}
 
 
@@ -299,10 +286,10 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict) -> dict:
         _update_owned_state(context.paths.state, update_state)
         update_json_file_atomic(marker_path, lambda current: {
             **current, "cleanup_result": result, "unresolved_operation_refs": refs, **receipt_fields} if same_marker(current) else current)
-        # marker换代也必须保留旧请求的原审计事件，不覆盖新代文件来补旧回执。
-        log_gateway_event(context.agent, "gateway_restart_cleanup_failed", {
-            "request_id": marker.get("request_id"), "old_process_identity": identity,
-            "cleanup_result": result, "notification_results": notifications["notification_results"]})
+        logging.getLogger(__name__).warning(
+            "gateway_restart_cleanup_failed request_id=%.96r reason=%.96r",
+            marker.get("request_id"), result.get("reason"),
+        )
     return {**result, **receipt_fields}
 
 
@@ -330,18 +317,16 @@ def service_manager_restarts_gateway() -> bool:
 # LLM: 只在计划内安全重启完成收尾之后调用；spawn 与 start_files 由调用方传入，保证与 gateway start 同一套启动命令和 pid 记录。
 # 函数用途: 托管时返回 75 交给服务管理器；否则拉起带 --after-pid 的接班进程并写入它的 pid 记录，返回旧进程退出码。
 def hand_over_to_successor(context: GatewayRunContext, *, pid: int, command: list[str], spawn, write_start_files) -> int:
-    agent = context.agent
     if service_manager_restarts_gateway():
-        log_gateway_event(agent, "gateway_restart_handover", {"old_pid": pid, "mode": "service_manager"})
         return GATEWAY_SERVICE_RESTART_EXIT_CODE
     successor_command = [*command, "--after-pid", str(pid)]
     try:
         process = spawn(successor_command)
     except OSError as exc:
-        log_gateway_event(agent, "gateway_restart_handover_failed", {"old_pid": pid, "error_type": type(exc).__name__})
+        logging.getLogger(__name__).warning("gateway_restart_handover_failed old_pid=%d error_type=%s",
+                                           pid, type(exc).__name__)
         return 2
     write_start_files(process.pid, successor_command)
-    log_gateway_event(agent, "gateway_restart_handover", {"old_pid": pid, "new_pid": process.pid, "mode": "successor"})
     return 0
 
 
@@ -364,9 +349,9 @@ def take_restart_marker(paths) -> dict[str, object] | None:
 
 
 # LLM: 在启动恢复之后调用；续跑通知写进发起会话的持久唤醒，由后台调度按原 owner/thread 权限处理。
-# 函数用途: 记录重启完成事件并通知发起会话“重启已完成、不要再次重启”。
+# 函数用途: 记录重启完成回执并通知发起会话“重启已完成、不要再次重启”。
 def announce_restart_completed(agent, marker: dict[str, object], *, requeued: int,
-                               paths=None, expected_generation=None) -> dict:
+                               paths=None, expected_generation=None, recovery_pending: bool = False) -> dict:
     if paths is None:
         from ..agent.gateway_parts.paths import gateway_paths
 
@@ -379,7 +364,8 @@ def announce_restart_completed(agent, marker: dict[str, object], *, requeued: in
         mark_restart_startup_phase("listener_ready", "not_ready")
     planned = marker.get("restart_receipt") or restart_receipt(mode=marker.get("restart_mode") or "graceful")
     completed = {**planned, **restart_startup_snapshot(), "http_capacity": capacity,
-                 "requeued_requests": requeued}
+                 "requeued_requests": requeued,
+                 **({"processing_recovery_pending": True} if recovery_pending else {})}
     receipt = {"ready_observation": observation.ready_observation,
                "cleanup_result": dict(marker.get("cleanup_result") or {}), "notification_results": [],
                "restart_receipt": completed}
@@ -388,15 +374,6 @@ def announce_restart_completed(agent, marker: dict[str, object], *, requeued: in
     home_root = getattr(getattr(agent, "home_paths", None), "root", None)
     continuations = append_restart_continuations({**marker, "restart_receipt": completed}, home_root=home_root)
     receipt["notification_results"] = continuations["notification_results"]
-    log_gateway_event(agent, "gateway_restart_completed", {
-        "request_id": marker.get("request_id"),
-        "old_pid": marker.get("old_pid"),
-        "new_pid": os.getpid(),
-        "requeued_requests": requeued,
-        "continuations_written": continuations.get("written", 0),
-        "continuations_skipped": continuations.get("skipped", []),
-        **receipt,
-    })
     return receipt
 
 

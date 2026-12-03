@@ -4035,7 +4035,7 @@ class _BackgroundSchedulerThreadLaneMixin:
             operations.extend((("ledger_gc", lambda: self._maybe_gc_ledger(now=current)),
                                ("orphan_supervision", lambda: _maybe_supervise_orphans(self, current))))
         operations.extend((
-            ("scheduler_runs", lambda: self._enqueue_scheduler_runs(now=current)),
+            ("scheduler_runs", lambda: self._enqueue_scheduler_runs(now=current, **resume_kwargs)),
             ("orphaned_attempts", lambda: self._reclaim_orphaned_attempts(now=current)),
             ("task_resume_wakes", lambda: self._enqueue_unfinished_task_resume_wakes(now=current, **resume_kwargs)),
             ("learning_wakes", self._repair_completed_task_learning_wakes),
@@ -4093,7 +4093,9 @@ class _BackgroundSchedulerThreadLaneMixin:
 
     def gateway_ready_planning_incomplete(self) -> bool:
         cursor = getattr(self, "_gateway_ready_wake_cursor", None)
-        return ((cursor is not None and not cursor.done)
+        scheduler_pending = getattr(getattr(self, "scheduler_service", None), "tick_slice_pending", None)
+        return ((callable(scheduler_pending) and scheduler_pending())
+                or (cursor is not None and not cursor.done)
                 or getattr(self, "_gateway_ready_observations_incomplete", False)
                 or bool(getattr(self, "_gateway_ready_progress_names", ()))
                 or bool(getattr(self, "_gateway_ready_progress_position", None)))
@@ -4610,7 +4612,7 @@ class _BackgroundSchedulerTickMixin:
 
     # LLM: 每拍调用原service的统一读取路径；事件预留、取消恢复和通知继续由主线dispatch逐拍执行。
     # 函数用途: 对账等待运行并预留当前到期计划；内容缓存不决定是否已经到期。
-    def _enqueue_scheduler_runs(self, *, now: float) -> None:
+    def _enqueue_scheduler_runs(self, *, now: float, deadline: float | None = None) -> None:
         if self.scheduler_service is None:
             return
         from ..assets import AssetLockBusy
@@ -4626,15 +4628,20 @@ class _BackgroundSchedulerTickMixin:
         self._scheduler_storage_wait = wait
         if not wait.ready(now):
             return
-        try:
-            self.scheduler_service.reconcile_waiting_runs(now=now)
-            self.scheduler_service.enqueue_ready_runs(
-                now=now,
-                limit=PENDING_WAKE_CONSUME_LIMIT_COUNT,
-            )
+        def notify():
             if agent is not None:
                 from ..business_spaces.gap158_w6_notify import resume_notifications
                 resume_notifications(agent, now=now)
+
+        try:
+            if deadline is None:
+                self.scheduler_service.reconcile_waiting_runs(now=now)
+                self.scheduler_service.enqueue_ready_runs(now=now, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT)
+                notify()
+            else:
+                self.scheduler_service.prepare_tick_slice(
+                    now=now, deadline=deadline, limit=PENDING_WAKE_CONSUME_LIMIT_COUNT, notify=notify,
+                )
         except (OwnerQuotaUnavailable, SchedulerStoreBusyError, AssetLockBusy) as exc:
             if isinstance(exc, OwnerQuotaUnavailable):
                 reason = exc.reason_code or "owner_quota_unavailable"

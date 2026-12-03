@@ -114,19 +114,21 @@ def test_every_fitted_state_stays_compact(seed):
 
 def test_stop_with_200_retained_calls_then_restart_twice(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
-    events = []
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda _agent, name, payload: events.append((name, payload)))
     write_json_file_atomic(paths.state, {"status": "running", "pid": os.getpid()})
     for _ in range(2):
         # 停机：200 条保留的模型调用 + 200 个执行中工具 + 143 个未结前台回合。
-        gateway_process._record_gateway_drain_failure(paths, None, os.getpid(), _cleanup(200))
+        context = SimpleNamespace(process_identity={"pid": os.getpid()}, process_started_at=0.0)
+        gateway_process._record_gateway_drain_failure(
+            paths, None, os.getpid(), {**_cleanup(200), "shutdown_mode": "host_drain"}, context=context,
+        )
         assert paths.state.stat().st_size < _LEGACY_READER_BYTES
         state = json.loads(paths.state.read_text())
         assert state["error_code"] == "GATEWAY_DRAIN_INCOMPLETE"
         assert ref_count(state["cleanup_result"]["background_blockers"]) == 250
         _assert_no_detail_rows(state["cleanup_result"]["background_blockers"])
-        # 完整明细仍在事件里。
-        assert len(events[-1][1]["cleanup_result"]["background_blockers"]) == 250
+        # 失败明细留在同代持久证明。
+        proof = json.loads((paths.root / state["drain_proof"]["ref"]).read_text())
+        assert len(proof["background_blockers"]) == 250
         # 重启：单进程来源门与代次退役（原 16 KiB 读者）都能读回本代状态。
         with standalone_lifecycle_guard(paths.root) as lifecycle:
             require_standalone_sources(paths, lifecycle)
@@ -176,7 +178,6 @@ def test_restart_handover_projects_state_and_keeps_full_marker_proof(tmp_path, m
     marker = service.mark_restart_drained(paths, {"request_id": "original", "restart_mode": mode},
         old_pid=os.getpid(), old_process_started_at=1.0, active_turns_at_exit=1,
         old_process_identity=identity, cleanup_result={"status": "pending"})
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *args: None)
     monkeypatch.setattr(handover, "append_restart_cancellation", lambda *args, **kwargs: {"notification_results": []})
     foreground = {"reason": "foreground_turn_unsettled", "ref": "gateway_admission", "count": 1}
     blockers = _retained(200)
@@ -272,7 +273,6 @@ def test_successor_starting_state_projects_marker_cleanup(tmp_path, monkeypatch)
     identity = {"pid": os.getpid(), "instance_id": "original"}
     context = SimpleNamespace(paths=paths, process_identity=identity, agent=SimpleNamespace())
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.0})
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *args: None)
     result = handover.finalize_restart_cleanup(context, _drained_marker(paths, identity, "fast"), {
         "drain_complete": False, "alive_threads": [], "background_blockers": _retained(200),
         "unresolved_operation_refs": []})
@@ -280,11 +280,10 @@ def test_successor_starting_state_projects_marker_cleanup(tmp_path, monkeypatch)
     successor = service.consume_restart_marker(paths, old_pid_alive=lambda pid: False)
     assert len(successor["cleanup_result"]["continuation_refs"]) == 200  # 完成标记保留完整证明
     # 接班 setup：恢复入口替身，只验证 starting 写口本身。
-    monkeypatch.setattr(gateway_process, "recover_gateway_processing_requests",
-                        lambda *args, **kwargs: {"requeued": 0, "failed": 0})
+    monkeypatch.setattr(gateway_process, "recover_gateway_processing_slice",
+                        lambda *args, **kwargs: SimpleNamespace(summary={"requeued": 0, "failed": 0}, load_errors=[]))
     monkeypatch.setattr(gateway_process, "_recover_gateway_stale_attempts",
                         lambda agent: {"count": 0, "error": None, "unidentified": []})
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda *args: None)
     agent = SimpleNamespace(config=SimpleNamespace(gateway_request_max_attempts=3, gateway_processing_timeout_seconds=60.0),
                             subagents=SimpleNamespace(workspace=tmp_path / "subagents"))
     gateway_process._cmd_gateway_run_setup(agent, paths, restart_marker=successor)
@@ -307,7 +306,6 @@ def test_cancelled_handover_projects_96_notifications_and_keeps_full_marker(tmp_
     context = SimpleNamespace(paths=paths, process_identity=identity, agent=SimpleNamespace())
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.0})
     rows = _notification_rows(96)
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *args: None)
     monkeypatch.setattr(handover, "append_restart_cancellation", lambda *args, **kwargs: {"notification_results": rows})
     result = handover.finalize_restart_cleanup(context, _drained_marker(paths, identity, "graceful"), {
         "drain_complete": False, "alive_threads": [], "background_blockers": _retained(200),
@@ -342,7 +340,6 @@ def test_handover_refuses_oversized_merge_and_missing_state_without_writing(tmp_
     paths = _paths(tmp_path)
     identity = {"pid": os.getpid(), "instance_id": "original"}
     context = SimpleNamespace(paths=paths, process_identity=identity, agent=SimpleNamespace())
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *args: None)
     monkeypatch.setattr(handover, "append_restart_cancellation", lambda *args, **kwargs: {"notification_results": []})
 
     def finalize():

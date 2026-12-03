@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterable, Mapping
 
 
@@ -10,12 +11,22 @@ from collections.abc import Iterable, Mapping
 # 函数用途: 组合根准备旧调度账本，使服务第一次读取就有准确归属和已死运行结算。
 def prepare_repository(repository, conversation_store, *, now: float) -> None:
     from ..user_space.owner_quota import OwnerQuotaUnavailable
+    from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
     from .creator_migration import migrate_monitor_creators
-    from .repository import SchedulerStateError
+    from .dispatch import SchedulerTickPage
+    from .repository import (
+        SchedulerHistoryIndexPending,
+        SchedulerStateError,
+        scheduler_tick_deadline,
+    )
 
     try:
         migrate_monitor_creators(repository, conversation_store, now=now)
-        repository.recover_interrupted_executions(now=now)
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+        with scheduler_tick_deadline(deadline):
+            repository.recover_interrupted_executions(now=now, page=SchedulerTickPage(deadline, 16))
+    except SchedulerHistoryIndexPending:
+        return  # 冷历史由准备拍推进原 SQLite 游标，构造不整段读历史。
     except (SchedulerStateError, OwnerQuotaUnavailable) as exc:
         logging.getLogger(__name__).warning(
             "SCHEDULER_STARTUP_MIGRATION_DEFERRED phase=prepare error=%s code=%s",
@@ -116,6 +127,71 @@ def settle_dead_run(
         terminal["recovered_claim_id"] = str(run.get("claim_id") or "")
     repository._record_terminal_unlocked(store, run, terminal, now=float(terminal.get("ended_at") or current))
     return terminal
+
+
+def recover_run_page(repository, *, current, page):
+    """逐键核验旧终态与失效领取；进程身份探测在原写锁外。"""
+    from .event_effects import _history_file_stamp
+    from .repository import _resolve_expired_claim
+
+    if page.expired():
+        return []
+    snapshot = repository._store_snapshot(readonly=True, include_clock=False)
+    candidates = page.candidates(snapshot["runs"])
+    if not candidates:
+        if not page.expired():
+            page.after = None
+        return []
+    if page.expired():
+        return []
+    keys = candidates[:page.limit]
+    if any(isinstance(snapshot["runs"][key], Mapping) and
+           snapshot["runs"][key].get("status") in {"claimed", "running"} for key in keys):
+        snapshot = repository._with_claim_clock(snapshot, readonly=True)
+    if page.expired():
+        return []
+    source = _history_file_stamp(repository.history_path)
+    terminals = repository._history_terminal_runs(snapshot, run_ids=keys)
+    if _history_file_stamp(repository.history_path) != source:
+        return []
+    recovered = []
+    for key in page.keys(candidates):
+        raw = snapshot["runs"][key]
+        legacy_unknown = isinstance(raw, Mapping) and raw.get("status") == "unknown"
+        run, _error = repository._parse_run(raw, terminal=legacy_unknown)
+        if run is None or run["run_id"] != key:
+            continue
+        terminal = terminals.get(key)
+        resolved = None if terminal is not None or legacy_unknown else _resolve_expired_claim(run, current)
+        if terminal is None and not legacy_unknown and (resolved is None or resolved is run):
+            continue
+        if page.expired():
+            break
+        with repository._mutation_scope() as (store, admission):
+            current_run, _error = repository._parse_run(store["runs"].get(key), terminal=legacy_unknown)
+            if _history_file_stamp(repository.history_path) != source:
+                # 历史来源代次变化时，保留未提交的键；重新核验后续跑。
+                break
+            if current_run != run:
+                continue
+            if terminal is not None:
+                if legacy_unknown:
+                    settle_dead_run(repository, store, run, current=current, terminal_by_run=terminals)
+                else:
+                    repository._apply_history_terminal_unlocked(store, key, terminal)
+                history = []
+            elif legacy_unknown or resolved["status"] == "unknown":
+                history = [settle_dead_run(repository, store, run, current=current, terminal_by_run={})]
+            else:
+                store["runs"][key] = resolved
+                history = []
+            repository._write_store_unlocked(store, admission, history_records=history)
+            recovered.append(key)
+        if history:
+            # 本片追加改变历史代次，其余候选下片重新核验。
+            page.after = key
+            break
+    return recovered
 
 
 # LLM: expired/dead 由原 _resolve_expired_claim 决定；queued 可新领，running 只结算 unknown；无候选不写锁或配额。

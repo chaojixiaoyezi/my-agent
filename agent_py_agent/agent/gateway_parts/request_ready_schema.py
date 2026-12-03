@@ -73,6 +73,9 @@ def initialize_ready_index(db: sqlite3.Connection) -> None:
     if version != 0:
         raise ValueError(f"unsupported Gateway ready schema version {version}")
     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+    # Python 的 SQLite 在首条 DML 前不会自动开启事务；首次建表和版本发布需要一起提交。
+    if not db.in_transaction:
+        db.execute("BEGIN IMMEDIATE")
     db.execute("""CREATE TABLE IF NOT EXISTS requests(
         name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
         rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,

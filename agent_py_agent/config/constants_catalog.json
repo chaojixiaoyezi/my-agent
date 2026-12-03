@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1938,
+  "count": 1949,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5628,6 +5628,22 @@
       "description": "活动会话转录中可冷转前缀达到此消息行数时触发轮转。"
     },
     {
+      "name": "_DEDUPE_PAGE_BYTES",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 262144,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_DEDUPE_PAGE_ROWS",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 256,
+      "unit": "行",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_FRONTIER_CHUNK_BYTES",
       "file": "agent_py_agent/agent/conversation/message_scan.py",
       "value": 4096,
@@ -6378,6 +6394,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "同时保留独立宽限证明的线程数上限，避免串行等待七天且保持游标有界。"
+    },
+    {
+      "name": "_TRANSCRIPT_ORPHAN_GRACE_SECONDS",
+      "file": "agent_py_agent/agent/conversation/transcript_index_gc.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "WAKE_POISON_BACKOFF_BASE_SECONDS",
@@ -7778,6 +7802,22 @@
       "unit": "条",
       "category": "其它",
       "description": "就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。"
+    },
+    {
+      "name": "_READY_TIMED_PAGE",
+      "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
+      "value": 4,
+      "unit": "",
+      "category": "其它",
+      "description": "一个有截止时间的切片为每个来源留位置，候选合并后装入一个短写批次。"
+    },
+    {
+      "name": "_READY_WRITE_BATCH",
+      "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
+      "value": 16,
+      "unit": "",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "REQUEST_TIMELINE_MAX_ENTRIES",
@@ -12740,6 +12780,38 @@
       "description": "插件安装快照及缺失环境提示缓存各自最多保留的条数。"
     },
     {
+      "name": "_LIVE_SAMPLE_INTERVAL",
+      "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
+      "value": 0.02,
+      "unit": "",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "_MAX_EXIT_CHECKS",
+      "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
+      "value": 64,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_MAX_SCOPE_INSTANCES",
+      "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
+      "value": 8192,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_SCOPE_PROBE_SECONDS",
+      "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
+      "value": 0.01,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "_FIREWALL_NOT_RUNNING",
       "file": "agent_py_agent/agent/tooling/process_network_status.py",
       "value": 252,
@@ -13154,6 +13226,22 @@
       "unit": "秒",
       "category": "超时",
       "description": "helper一次性自检超时（秒）：只在本进程首次发现时执行，不让坏二进制阻塞后续命令。"
+    },
+    {
+      "name": "_DETAIL_INDEX_MAX_ENTRY_BYTES",
+      "file": "agent_py_agent/agent/tooling/schema_detail.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
+      "name": "_DETAIL_MIN_PAGE_BYTES",
+      "file": "agent_py_agent/agent/tooling/schema_detail.py",
+      "value": 1024,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "OBSERVATION_SCREENSHOT_MAX_BYTES",

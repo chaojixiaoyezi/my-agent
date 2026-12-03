@@ -192,6 +192,8 @@ class FailureHandoff:
     recommended_next_action: str = ""
     auto_rescue: bool = False
     created_at: float = 0.0
+    error_code: str = ""
+    error_details: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -380,6 +382,9 @@ class SubAgentTask:
     # LLM: 宿主在创建时从父运行冻结快照或 canonical 父记录写入，模型 attributes 与工具参数无权写；旧记录缺省为通用接入面。
     # 字段用途: 记录本子代理继承的接入面，恢复或重启后按它重新收窄 MCP 目录；放在末尾保留位置参数兼容性。
     tool_surface: str = ""
+    # 最近一次正式结果的宿主错误证据。错误码与调度用的 failure_type 各有独立语义。
+    error_code: str = ""
+    error_details: dict[str, object] = field(default_factory=dict)
 
     def staged_workspace_outputs(self) -> list[dict[str, object]]:
         from .services.output_alignment import staged_output_manifest

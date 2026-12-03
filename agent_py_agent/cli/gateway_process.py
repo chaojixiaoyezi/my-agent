@@ -48,8 +48,6 @@ from ..agent.gateway_parts import (
     gateway_running,
     hang_diagnostics,
     is_pid_alive,
-    log_gateway_event,
-    recover_gateway_processing_requests,
     tail_lines,
     terminate_pid,
     wait_for_gateway_running,
@@ -89,6 +87,13 @@ from ..agent.gateway_parts.io import (
     update_json_file_atomic,
     write_json_file_atomic,
 )
+from ..agent.gateway_parts.recovery import (
+    ProcessingRecoveryScan,
+    _ensure_recovery_dirs,
+    _non_negative_int,
+    _RecoveryContext,
+    recover_gateway_processing_slice,
+)
 from ..agent.gateway_parts.restart_service import measure_restart_startup, restart_startup_timing
 from ..agent.gateway_parts.standalone_lifecycle import record_standalone_stop_observation
 from ..agent.gateway_parts.standalone_stop import record_standalone_stop
@@ -102,6 +107,7 @@ from ..agent.gateway_parts.status_rendering import (
     wait_for_gateway_readiness,
 )
 from ..agent.runtime_errors import runtime_error_report
+from ..agent.settings.config import AgentConfig
 from .common import ROOT, make_agent, make_lightweight_cli_agent_context
 from .gateway_host_guard import mark_hosting_gateway_process, refuse_stopping_hosting_gateway
 from .gateway_loops import (
@@ -109,6 +115,7 @@ from .gateway_loops import (
     _gateway_heartbeat_loop,
     _gateway_request_loop,
     _print_gateway_loop_error,
+    _report_processing_recovery_failures,
     _write_gateway_heartbeat,
 )
 from .gateway_restart_handover import (
@@ -133,6 +140,7 @@ from .models import (
     GatewayRunCleanupRequest,
     GatewayRunContext,
     GatewayStartOptions,
+    GatewayStartupRecovery,
     GatewayThreadsRequest,
 )
 
@@ -294,6 +302,7 @@ def _gateway_run_context_from_args(request: _GatewayRunBuildRequest) -> GatewayR
         log_start_offset_bytes=_gateway_log_size(request.paths.log),
         process_identity=build_process_identity(),
         process_started_at=time.time(),
+        startup_recovery=GatewayStartupRecovery(ProcessingRecoveryScan()),
     )
 
 
@@ -322,6 +331,7 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
     paths = context.paths
     agent = context.agent
     config = agent.config
+    startup = getattr(context, "startup_recovery", None)
     return {
         "status": status,
         "pid": pid,
@@ -330,6 +340,7 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
         "task_continuation": "owner_scoped_event_driven",
         "requeued_requests": request.requeued,
         "failed_processing_requests": request.failed,
+        **({"processing_recovery_pending": True} if startup is not None and startup.pending else {}),
         "user_inflight_limit": max(1, int(getattr(config, "gateway_user_inflight_limit", 50) or 50)),
         "global_inflight_limit": max(1, int(getattr(config, "gateway_global_inflight_limit", 500) or 500)),
         "config_path": str(context.config_path),
@@ -346,40 +357,6 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
         "runtime_prefix": sys.prefix,
         "build_identity": get_build_identity(),
     }
-
-
-
-# LLM: The structured event mirrors the same lifecycle identity as _build_run_state; it may add
-# event-only fields but must not invent a different endpoint, model or log offset.
-# 函数用途: 生成 Gateway 运行事件载荷，供审计日志记录本次生命周期的同一组事实。
-def _build_run_payload(request: GatewayThreadsRequest, pid: int, extra: dict | None = None) -> dict:
-    context = request.context
-    agent = context.agent
-    config = agent.config
-    payload = {
-        "status": "running",
-        "pid": pid,
-        "gateway_workspace": str(context.paths.root),
-        "subagent_workspace": str(agent.subagents.workspace) if agent is not None else "",
-        "task_continuation": "owner_scoped_event_driven",
-        "requeued_requests": request.requeued,
-        "failed_processing_requests": request.failed,
-        "user_inflight_limit": max(1, int(getattr(config, "gateway_user_inflight_limit", 50) or 50)),
-        "global_inflight_limit": max(1, int(getattr(config, "gateway_global_inflight_limit", 500) or 500)),
-        "config_path": str(context.config_path),
-        "model_name": str(getattr(config, "model_name", "") or ""),
-        "http_bind_host": str(
-            getattr(config, "gateway_bind_host", "127.0.0.1") or "127.0.0.1"
-        ),
-        "http_port": request.http_port,
-        "http_capacity": _http_capacity(request),
-        "log_start_offset_bytes": max(0, int(context.log_start_offset_bytes or 0)),
-        "process_identity": dict(context.process_identity or {}),
-        "started_at": float(context.process_started_at or time.time()),
-    }
-    if extra:
-        payload.update(extra)
-    return payload
 
 
 
@@ -523,18 +500,36 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
     existing_pid = get_running_pid(paths.pid)
     if existing_pid and existing_pid != pid:
         raise RuntimeError(f"gateway already running pid={existing_pid}")
-    for path in (paths.inbox, paths.processing, paths.done, paths.failed, paths.responses):
-        path.mkdir(parents=True, exist_ok=True)
+    _ensure_recovery_dirs(paths)
     restart_marker = take_restart_marker(paths) if restart_marker is _UNSET_RESTART_MARKER else restart_marker
-    with measure_restart_startup("request_continuation"):
-        recovery = recover_gateway_processing_requests(
-            paths,
-            startup=True,
-            max_attempts=agent.config.gateway_request_max_attempts,
-            timeout_seconds=agent.config.gateway_processing_timeout_seconds,
-            agent=agent,
-            planned_restart=restart_marker is not None,
-        )
+    startup = getattr(context, "startup_recovery", None)
+    scan = startup.scan if startup is not None else ProcessingRecoveryScan()
+    config = agent.config
+    planned_restart = restart_marker is not None
+    try:
+        with measure_restart_startup("request_continuation"):
+            report = recover_gateway_processing_slice(
+                paths, scan, _RecoveryContext(
+                    time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
+                    max(1, int(config.gateway_processing_timeout_seconds or 1)), True, agent, None,
+                    planned_restart=planned_restart,
+                ),
+                limit=getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries),
+                slice_ms=getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
+            )
+    except BaseException:
+        scan.close()
+        raise
+    finally:
+        if startup is None:
+            scan.close()
+    _report_processing_recovery_failures(report.load_errors)
+    recovery = report.summary
+    if startup is not None:
+        startup.planned_restart = planned_restart
+        startup.pending = scan.more
+        startup.requeued = recovery["requeued"]
+        startup.failed = recovery["failed"]
     requeued = recovery["requeued"]
     attempt_recovery = _recover_gateway_stale_attempts(agent)
     from ..agent.gateway_parts.gateway_state_bounds import fit_or_refuse
@@ -547,6 +542,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         "subagent_workspace": str(agent.subagents.workspace),
         "requeued_requests": requeued,
         "failed_processing_requests": recovery["failed"],
+        **({"processing_recovery_pending": True} if startup is not None and startup.pending else {}),
         "recovered_stale_attempts": attempt_recovery["count"],
         "stale_attempt_recovery_error": attempt_recovery["error"],
         "unidentified_stale_attempts": len(attempt_recovery["unidentified"]),
@@ -556,28 +552,7 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
     })
     write_pid_record(paths.pid, process_identity=starting["process_identity"], started_at=starting["started_at"])
     write_json_file_atomic(paths.state, starting)
-    if attempt_recovery["count"] or attempt_recovery["error"] or attempt_recovery["unidentified"]:
-        log_gateway_event(
-            agent,
-            "gateway_stale_attempts_reconciled",
-            attempt_recovery,
-        )
     print(f"[gateway-run] status=starting pid={pid}", flush=True)
-    log_gateway_event(
-        agent,
-        "gateway_run_started",
-        {
-            "status": "starting",
-            "pid": pid,
-            "gateway_workspace": str(paths.root),
-            "subagent_workspace": str(agent.subagents.workspace),
-            "requeued_requests": requeued,
-            "failed_processing_requests": recovery["failed"],
-            "recovered_stale_attempts": attempt_recovery["count"],
-            "stale_attempt_recovery_error": attempt_recovery["error"],
-            "unidentified_stale_attempts": len(attempt_recovery["unidentified"]),
-        },
-    )
     return requeued, pid
 
 
@@ -707,17 +682,34 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
             state = {**_build_run_state(request, pid), **_restart_state_fields(restart_marker)}
             if not _commit_gateway_state(paths, state, context=context, pid=pid, replace=True):
                 raise RuntimeError("gateway startup generation changed")
+        startup = getattr(context, "startup_recovery", None)
+        recovery_pending = startup is not None and startup.pending
+        receipt = None
         if restart_marker is not None:
-            receipt = announce_restart_completed(agent, restart_marker, requeued=request.requeued,
-                paths=paths, expected_generation=context.process_identity)
+            receipt = announce_restart_completed(
+                agent, restart_marker, requeued=request.requeued, paths=paths,
+                expected_generation=context.process_identity,
+                **({"recovery_pending": True} if recovery_pending else {}),
+            )
             if receipt is not None:
                 _commit_gateway_state(paths, receipt, context=context, pid=pid)
+        if recovery_pending:
+            def publish_recovery_completion():
+                summary = {"processing_recovery_pending": False, "requeued_requests": startup.requeued,
+                           "failed_processing_requests": startup.failed}
+                if receipt is not None and "restart_receipt" in receipt:
+                    summary["restart_receipt"] = {
+                        **receipt["restart_receipt"], "requeued_requests": startup.requeued,
+                        "processing_recovery_pending": False,
+                    }
+                _commit_gateway_state(paths, summary, context=context, pid=pid)
+
+            startup.ready_callback.set_result(publish_recovery_completion)
     except BaseException:
         # HTTP单次启动失败时仍收回已出生的循环；完成通知只能在本代ready之后调用。
         _cmd_gateway_run_cleanup(GatewayRunCleanupRequest(context, pid, stop_event, heartbeat_thread,
             request_thread, background_thread, http_server, termination_status="failed", termination_reason="startup_failed"))
         raise
-    log_gateway_event(agent, "gateway_run_running", _build_run_payload(request, pid))
     print(
         "[gateway-run] "
         f"status=running pid={pid} inflight_limits=user:{max(1, int(getattr(agent.config, 'gateway_user_inflight_limit', 50) or 50))}"
@@ -786,12 +778,7 @@ def _start_gateway_http(agent, paths, http_port: int) -> GatewayHTTPServer | Non
     if http_port <= 0:
         return None
     config = agent.config
-    if (
-        agent is not None
-        and bool(getattr(config, "business_spaces_enabled", False))
-        and getattr(agent, "business_host_ports_enabled", None) is not False
-        and getattr(config, "business_host_ports_enabled", True) is not False
-    ):
+    if bool(getattr(config, "business_spaces_enabled", False)):
         from ..agent.gateway_parts.business_host_ports import wire_business_host_ports
 
         wire_business_host_ports(agent)
@@ -834,32 +821,17 @@ def _join_gateway_loops(request: GatewayRunCleanupRequest) -> list[str]:
 
 # LLM: 排空窗口之后才结清：先关闭本进程模型调用准入（停机准入栅栏），再把仍在途的调用由唯一账本按同一原因码记 failed
 #   （用量按缺报）；关门后排空没收住的 worker 再登记新调用会被拒绝（MODEL_CALL_ADMISSION_CLOSED），不会留下新的在途调用。
-#   有在途调用才写结构化事件 gateway_model_calls_interrupted（只含身份/用途/时长字段，不含正文）；账本模块出错只记
-#   异常类型事件 gateway_model_call_settlement_failed，不能中断收尾。覆盖本进程全部账本（构造即登记：Gateway agent、
+#   调用明细由原模型账本保留；失败走容错进程诊断。覆盖本进程全部账本（构造即登记：Gateway agent、
 #   进程内 runner worker、owner 池作用域 agent 等）；local/main 子进程 runner 各自收口。
 # 函数用途: Gateway 停止时关闭模型调用准入，给还没结清的前台/后台模型调用留下"被中断、未结算"的事实，返回条数。
-def _settle_interrupted_model_calls(request: GatewayRunCleanupRequest, *, drain_complete: bool) -> int:
-    agent = request.context.agent
+def _settle_interrupted_model_calls() -> int:
     try:
         from ..agent.agent_core.model.call_runtime import settle_open_model_calls_for_shutdown
 
         interrupted = settle_open_model_calls_for_shutdown()
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因账本模块出错而中断
-        log_gateway_event(agent, "gateway_model_call_settlement_failed", {"error_type": type(exc).__name__})
+        _print_gateway_loop_error("gateway_model_call_settlement_failed", "shutdown", exc)
         return 0
-    if interrupted:
-        log_gateway_event(
-            agent,
-            "gateway_model_calls_interrupted",
-            {
-                "status": "cleanup",
-                "pid": request.pid,
-                "termination_status": request.termination_status,
-                "drain_complete": drain_complete,
-                "count": len(interrupted),
-                "calls": list(interrupted),
-            },
-        )
     return len(interrupted)
 
 
@@ -871,40 +843,40 @@ _NONBLOCKING_DRAIN_SECONDS = 2.0
 # LLM: 决策线停机第一步：只取消本进程内登记的在途决策句柄，让等待中的可选增强立即回到原方案；随后最多等
 #   _NONBLOCKING_DRAIN_SECONDS 让 observe 后台执行器把刚被取消的调用写完结果行与用量（被取消的调用不再等网络，通常几毫秒），
 #   等不到也照常收尾。取消与等待各在自己的 try 里：取消在前、内容与原来相同，执行器模块导入或等待出错都不能跳过取消。
-#   两步出错都只记异常类型（不记异常正文），分别是 gateway_decision_cancel_failed 与 gateway_decision_drain_failed，不能中断收尾。
+#   两步失败各走脱敏诊断，分别标记 gateway_decision_cancel_failed 与 gateway_decision_drain_failed，并继续收尾。
 # 函数用途: Gateway 停止时取消本进程在途的决策请求，并有界等待后台 observe 调用落账。
-def _cancel_active_decisions(request: GatewayRunCleanupRequest) -> None:
+def _cancel_active_decisions(_request: GatewayRunCleanupRequest) -> None:
     try:
         from ..agent.conversation.decision_policy import cancel_active_decisions_for_shutdown
 
         cancel_active_decisions_for_shutdown()
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因可选决策模块出错而中断
-        log_gateway_event(request.context.agent, "gateway_decision_cancel_failed", {"error_type": type(exc).__name__})
+        _print_gateway_loop_error("gateway_decision_cancel_failed", "shutdown", exc)
     try:
         from ..agent.conversation.decision_observe_nonblocking import wait_nonblocking_idle
 
         wait_nonblocking_idle(_NONBLOCKING_DRAIN_SECONDS)
     except Exception as exc:  # noqa: BLE001 - 等待落账只是尽力而为，出错不能影响取消或中断收尾
-        log_gateway_event(request.context.agent, "gateway_decision_drain_failed", {"error_type": type(exc).__name__})
+        _print_gateway_loop_error("gateway_decision_drain_failed", "shutdown", exc)
 
 
 # LLM: 决策线停机收尾：排空之后把本进程还没落盘的决策点到达计数写出（平时每个 owner 最多每分钟合并一次，这里补上尾巴）。
 #   写盘失败由计数模块自己记日志并把计数放回；这里只挡模块级异常，记异常类型事件 gateway_decision_reach_flush_failed，
 #   不能中断收尾。只接在正常停止路径上，不注册 atexit：测试进程不受影响，异常退出仍会丢上次合并之后还没写盘的计数。
 # 函数用途: Gateway 正常停止时把决策点诊断计数的尾巴写盘（写文件副作用）。
-def _flush_decision_reach_counts(request: GatewayRunCleanupRequest) -> None:
+def _flush_decision_reach_counts() -> None:
     try:
         from ..agent.conversation.decision_reach_counts import flush_decision_reach_counts
 
         flush_decision_reach_counts()
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因诊断计数模块出错而中断
-        log_gateway_event(request.context.agent, "gateway_decision_reach_flush_failed", {"error_type": type(exc).__name__})
+        _print_gateway_loop_error("gateway_decision_reach_flush_failed", "shutdown", exc)
 
 
 # LLM: 停止收尾顺序固定：先置停止事件，再取消本进程在途决策（并最多等 2 秒让 observe 后台执行器落账），再停 HTTP 与
 #   收三条循环，排空窗口后关闭模型调用准入并把仍在途的模型调用记成被停机中断（只记结构化事实，不猜用量），给本进程仍在跑的
 #   子代理执行器打停机记号，再把决策点到达计数的尾巴落盘，
-#   最后清 pid/停止请求并写心跳与收尾事件；
+#   最后清 pid/停止请求并写心跳与收尾日志；
 #   决策取消、账本结清或计数落盘出错只记异常类型事件，不能中断后续清理。改动须同步 test_gateway_decision_shutdown_cancel.py、
 #   test_gateway_model_call_shutdown_settlement.py 与 Gateway 停止相关回归。
 # 函数用途: Gateway 停止时收尾三条循环、结清在途模型调用、清理 pid/停止请求并写出是否完整排空的状态。
@@ -966,12 +938,12 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         unresolved_refs.append(unidentified_ref)
     # 先核原前台、后台及工具职责。逻辑账结清后仍保留物理模型 handle，继续作为排空阻塞。
     drain_complete = not alive_threads and not background_blockers and not unresolved_refs
-    interrupted_model_calls = _settle_interrupted_model_calls(request, drain_complete=drain_complete)
+    interrupted_model_calls = _settle_interrupted_model_calls()
     background_blockers.extend(model_shutdown_blockers())
     drain_complete = drain_complete and not background_blockers
-    host_shutdown_executors = _mark_host_shutdown_executors(request)
+    host_shutdown_executors = _mark_host_shutdown_executors()
     surviving_background_sessions = _record_surviving_background_sessions(request)
-    _flush_decision_reach_counts(request)
+    _flush_decision_reach_counts()
     paths = request.context.paths
     try:
         remove_pid_file_if_owned(paths.pid)
@@ -1003,11 +975,6 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
         "surviving_background_sessions": surviving_background_sessions,
         "updated_at": time.time(),
     }
-    log_gateway_event(
-        request.context.agent,
-        "gateway_run_cleanup",
-        cleanup_payload,
-    )
     print(
         "[gateway-run] "
         f"status={request.termination_status} pid={request.pid} "
@@ -1023,13 +990,13 @@ def _cmd_gateway_run_cleanup(request: GatewayRunCleanupRequest) -> dict[str, obj
 #   host_shutdown_interrupted 收口，不再笼统记成 runner_error。出错只记异常类型事件 gateway_executor_shutdown_mark_failed，
 #   不能中断收尾。改事件名或字段同步 test_gateway_model_call_shutdown_settlement.py。
 # 函数用途: Gateway 停止时给本进程在跑的子代理执行器打上停机记号，返回打上的个数（写各自运行库）。
-def _mark_host_shutdown_executors(request: GatewayRunCleanupRequest) -> int:
+def _mark_host_shutdown_executors() -> int:
     try:
         from ..agent.runtime_db.executor_liveness import mark_in_process_executors_host_shutdown
 
         return mark_in_process_executors_host_shutdown()
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因停机记号出错而中断
-        log_gateway_event(request.context.agent, "gateway_executor_shutdown_mark_failed", {"error_type": type(exc).__name__})
+        _print_gateway_loop_error("gateway_executor_shutdown_mark_failed", "shutdown", exc)
         return 0
 
 
@@ -1044,25 +1011,13 @@ def _record_surviving_background_sessions(request: GatewayRunCleanupRequest) -> 
 
         rows = surviving_background_sessions(agent)
     except Exception as exc:  # noqa: BLE001 - 停止收尾不能因后台会话目录出错而中断
-        log_gateway_event(agent, "gateway_background_sessions_scan_failed", {"error_type": type(exc).__name__})
+        _print_gateway_loop_error("gateway_background_sessions_scan_failed", "shutdown", exc)
         return 0
-    if rows:
-        log_gateway_event(
-            agent,
-            "gateway_background_sessions_surviving",
-            {
-                "status": "cleanup",
-                "pid": request.pid,
-                "termination_status": request.termination_status,
-                "count": len(rows),
-                "sessions": list(rows),
-            },
-        )
     return len(rows)
 
 
 # LLM: 停机 state 已由 termination 记录写好；这里只把停机后仍存活的后台会话数并进 state.json 供 my-agent status 投影，
-#   不改 status/termination 字段，不写会话明细（明细在 gateway_background_sessions_surviving 事件里）。
+#   保留原 status/termination 字段；会话详情由原后台会话命令读取。
 # 函数用途: 把"停机后还有 N 条后台进程在跑"写进 Gateway 状态文件。
 def _record_surviving_background_sessions_state(paths: GatewayPaths, cleanup: dict[str, object], *, context=None) -> None:
     payload = {
@@ -1429,10 +1384,7 @@ def _record_gateway_service_termination(
         payload["error_code"] = "GATEWAY_SERVICE_LOOP_UNEXPECTED_RETURN"
     if context is not None:
         payload.update(_gateway_termination_identity_fields(paths, context))
-    if not _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True):
-        return
-    event = "gateway_run_failed" if failed else "gateway_run_stopped"
-    log_gateway_event(agent, event, payload)
+    _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True)
 
 
 # LLM: 身份只取捕获的context，不从旧文件补造；诊断公告仅在原state同PID/完整身份时继承，直到实际注销。
@@ -1504,8 +1456,7 @@ def _record_gateway_drain_failure(
             "status": "durable", "ref": _GATEWAY_DRAIN_PROOF_NAME, "refs_digest": digest,
             "sha256": hashlib.sha256(serialized).hexdigest(),
         }
-    if _commit_gateway_state(paths, payload, context=context, pid=pid, drain_proof=drain_proof):
-        log_gateway_event(agent, "gateway_run_failed", payload)
+    _commit_gateway_state(paths, payload, context=context, pid=pid, drain_proof=drain_proof)
 
 
 # LLM: 发布沿原状态路径原子替换，事件语义不变，不签排空完成。
@@ -1514,8 +1465,7 @@ def _record_gateway_run_interrupted(paths, agent, pid: int, *, context: GatewayR
     payload = {"status": "interrupted", "pid": pid, "stopped_at": time.time()}
     if context is not None:
         payload.update(_gateway_termination_identity_fields(paths, context))
-    if _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True):
-        log_gateway_event(agent, "gateway_run_interrupted", payload)
+    _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True)
 
 
 # LLM: 错误沿原事件口记录，state原子发布避免读者观察半截JSON。
@@ -1524,8 +1474,7 @@ def _record_gateway_run_failed(paths, agent, pid: int, exc: Exception, *, contex
     payload = {"status": "failed", "pid": pid, "error": str(exc), "updated_at": time.time()}
     if context is not None:
         payload.update(_gateway_termination_identity_fields(paths, context))
-    if _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True):
-        log_gateway_event(agent, "gateway_run_failed", payload)
+    _commit_gateway_state(paths, payload, context=context, pid=pid, replace=True)
 
 
 # ---------------------------------------------------------------------------
@@ -1765,7 +1714,13 @@ def _run_standalone_gateway(args, lifecycle) -> int:
         print(str(exc), file=sys.stderr)
         return 2
     restart_marker = take_restart_marker(paths)
-    requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
+    startup = getattr(run_context, "startup_recovery", None)
+    try:
+        requeued, pid = _cmd_gateway_run_setup(agent, paths, context=run_context, restart_marker=restart_marker)
+    except BaseException:
+        if startup is not None:
+            startup.scan.close()
+        raise
     cold_settled_ttl = _resolve_cold_start_settled_sweep_ttl(
         agent,
         args=args,
@@ -1780,10 +1735,15 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     http_port = getattr(agent.config, "gateway_port", 0) or 0
     try:
         stop_event, heartbeat_thread, request_thread, background_thread, http_server = _cmd_gateway_run_threads(
-            GatewayThreadsRequest(context=run_context, requeued=requeued, failed=0, http_port=http_port),
+            GatewayThreadsRequest(
+                context=run_context, requeued=requeued,
+                failed=startup.failed if startup is not None else 0, http_port=http_port,
+            ),
             **({"restart_marker": restart_marker} if restart_marker is not None else {}),
         )
     except Exception as exc:
+        if startup is not None:
+            startup.scan.close()
         if cold_ready_event is not None:
             cold_ready_event.set()
         _record_gateway_run_failed(paths, agent, pid, exc, context=run_context)
@@ -1877,7 +1837,6 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             record_standalone_stop_observation(lifecycle, run_context, cleanup_report)
             record_standalone_stop(run_context, lifecycle, cleanup_report)
         except Exception as stop_obs_exc:
-            log_gateway_event(agent, "gateway_stop_observation_failed", {"error": str(stop_obs_exc)})
             logging.getLogger(__name__).warning("gateway stop observation failed: %s", stop_obs_exc)
     if termination_kind == "planned_restart" and exit_code == 0 and handover_result and handover_result.get("handover_allowed"):
         command = _gateway_start_command(_gateway_start_options_from_args(args, workspace_root=agent.root))
@@ -1951,18 +1910,8 @@ def cmd_gateway_stop(args) -> int:
     if stop_payload is None:
         print(f"gateway stop target unavailable pid={pid}", file=sys.stderr)
         return 2
-    log_gateway_event(
-        agent,
-        "gateway_stop_requested",
-        {"status": "stop_requested", "pid": pid, "reason": args.reason or "user stop", "updated_at": time.time()},
-    )
     timeout = args.timeout if args.timeout is not None else agent.config.gateway_stop_timeout
     if wait_for_pid_exit(pid, timeout):
-        log_gateway_event(
-            agent,
-            "gateway_stopped",
-            {"status": "stopped", "pid": pid, "updated_at": time.time()},
-        )
         print(f"gateway stopped pid={pid}")
         return _report_background_processes(args, agent, background)
     if args.kill and _force_kill_gateway(agent, paths, pid):
@@ -2216,7 +2165,15 @@ def run_cold_start_settled_sweep_step(
         "updated_at": time.time(),
     }
     state["sweep_summary"] = sweep_summary
-    log_gateway_event(agent, "gateway_settled_background_sweep", sweep_summary)
+    try:
+        print(
+            "[gateway-settled-background-sweep] " + json.dumps(
+                {"ttl_seconds": resolved_ttl, **totals, "error_count": len(errors)}, sort_keys=True,
+            ),
+            flush=True,
+        )
+    except Exception as exc:
+        _print_gateway_loop_error("gateway_settled_background_sweep_log_failed", "maintenance", exc)
     return True
 
 
@@ -2263,11 +2220,6 @@ def _force_kill_gateway(agent, paths: GatewayPaths, pid: int) -> bool:
     if not wait_for_pid_exit(pid, 5):
         return False
     write_json_file_atomic(paths.state, {"status": "killed", "pid": pid, "stopped_at": time.time()})
-    log_gateway_event(
-        agent,
-        "gateway_killed",
-        {"status": "killed", "pid": pid, "updated_at": time.time()},
-    )
     try:
         paths.pid.unlink()
     except OSError:

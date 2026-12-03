@@ -182,17 +182,11 @@ class ToolModelSpec:
     def render_catalog_entry(
         self,
         *,
-        include_examples: bool = True,
         max_chars: int = 0,
     ) -> str:
         params = "、".join(self.parameter_descriptions) or "无"
-        example = (
-            f"\n  示例：{self.hints.examples[0]}"
-            if include_examples and self.hints.examples
-            else ""
-        )
         rendered = (
-            f"- {self.name} [{self.category}]：{self.description}\n  关键参数：{params}{example}"
+            f"- {self.name} [{self.category}]：{self.description}\n  关键参数：{params}"
         )
         return _truncate_rendered_tool_entry(
             rendered,
@@ -1350,6 +1344,7 @@ class ToolRuntimeSnapshot:
     surface: str = ""
     surface_eager_names: frozenset[str] = frozenset()
     _runtime_by_name: Mapping[str, ToolRuntime] = field(init=False, repr=False, compare=False)
+    _unavailable_tool_names: frozenset[str] = field(init=False, repr=False, compare=False)
 
     # LLM: 仅校验名称子集、不可变类型与原发现入口；有序加载/预载只是展示事实，不扩权或产生新注册代次。
     # 函数用途: 在创建快照或宿主替换展示投影时拒绝越界名称和无法找回的额外折叠。
@@ -1399,6 +1394,7 @@ class ToolRuntimeSnapshot:
             raise ValueError("tool runtime snapshot hash mismatch")
         _set_snapshot_snapshot_hash(self, digest)
         _set_snapshot__runtime_by_name(self, MappingProxyType(index))
+        _set_snapshot__unavailable_tool_names(self, frozenset(unavailable_names))
 
     def with_presentation(
         self,
@@ -1461,6 +1457,7 @@ class ToolRuntimeSnapshot:
         _set_snapshot_surface(cloned, self.surface)
         _set_snapshot_surface_eager_names(cloned, self.surface_eager_names)
         _set_snapshot__runtime_by_name(cloned, self._runtime_by_name)
+        _set_snapshot__unavailable_tool_names(cloned, self._unavailable_tool_names)
         return cloned
 
     @property
@@ -1470,6 +1467,9 @@ class ToolRuntimeSnapshot:
         # 快照构造时已逐个核对 schema hash；这里每轮被读十余次，不再重复整份规范化哈希（S3）。
         # 按名查找 runtime() 与转换成供应商 Schema 时仍各自重核，原地篡改照旧在使用前被拒。
         return tuple(runtime.model_spec for runtime in self.runtimes)
+
+    def tool_unavailable_in_scope(self, name: str) -> bool:
+        return name in self._unavailable_tool_names and (self.allowed_tools is None or name in self.allowed_tools)
 
     def runtime(self, name: str) -> ToolRuntime | None:
         key = str(name or "").strip()
@@ -1481,6 +1481,7 @@ class ToolRuntimeSnapshot:
         return runtime
 
 
+_set_snapshot__unavailable_tool_names = slot_setter(ToolRuntimeSnapshot, "_unavailable_tool_names")
 _set_snapshot_snapshot_hash = slot_setter(ToolRuntimeSnapshot, "snapshot_hash")
 _set_snapshot__runtime_by_name = slot_setter(ToolRuntimeSnapshot, "_runtime_by_name")
 _set_snapshot_run_id = slot_setter(ToolRuntimeSnapshot, "run_id")

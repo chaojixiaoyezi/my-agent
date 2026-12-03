@@ -78,7 +78,7 @@ def client_inflight_projection(
         processing = [record for record in processing_records
                       if _request_matches_scope(record.payload, scope)
                       and allowed(record) and str(record.payload.get("status") or "processing")
-                      not in {"done", "failed", "cancelled", "stopped", "interrupted"}]
+                      not in {"done", "failed", "cancelled", "stopped", "interrupted", "work_pending"}]
         # 原 helper 是开放回合权威；它排除 closing/stopping，但发现接口必须继续展示停止中。
         live_paths = {record.path for record in _live_window_requests(processing, scope)}
         active = [record for record in processing if record.path in live_paths
@@ -299,7 +299,7 @@ def client_inflight_index(
             active = [record for record in processing
                       if _request_matches_scope(record.payload, scope) and bound(record)
                       and str(record.payload.get("status") or "processing")
-                      not in {"done", "failed", "cancelled", "stopped", "interrupted"}
+                      not in {"done", "failed", "cancelled", "stopped", "interrupted", "work_pending"}
                       and (_request_accepts_active_input(record)
                            or record.payload.get("control_status") == "stopping"
                            or record.payload.get("cancel_requested") is True

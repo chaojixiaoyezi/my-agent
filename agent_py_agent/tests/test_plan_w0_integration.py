@@ -263,7 +263,6 @@ def test_restart_under_load_preserves_request_and_foreground_handoff(tmp_path, m
     identity = {"pid": os.getpid(), "start_time": "w0-predecessor", "host_id": "fixture"}
     context = GatewayRunContext(agent, paths, tmp_path / "agent.yaml",
         process_identity=identity, process_started_at=900.0)
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *_args: None)
     request = restart_service.submit_restart_request(paths, target_pid=os.getpid(),
         requester={"thread_id": handoff_ref["thread_id"],
                    "conversation_store_root": str(agent.conversation_store.storage.root)},

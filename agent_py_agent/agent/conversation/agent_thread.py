@@ -28,6 +28,7 @@ from .tool_context_window import (
     build_conversation_terminal_tool_fold,
     conversation_message_with_terminal_tool_fold,
 )
+from .user_visible_text import sanitize_user_visible_text
 
 if TYPE_CHECKING:
     from ..capability.subagent_entry_authority import SubagentEntryInitialization
@@ -298,7 +299,7 @@ def append_subagent_thread_result(
         {
             "thread_id": thread.thread_id,
             "role": "assistant",
-            "content": str(getattr(result, "response", "") or ""),
+            "content": sanitize_user_visible_text(getattr(result, "response", "")).content,
             "channel": _AGENT_THREAD_CHANNEL,
             "metadata": metadata,
         },
@@ -321,31 +322,34 @@ def _append_subagent_thread_commentaries(
     if not isinstance(values, (list, tuple)):
         return
     for index, content in enumerate(values, start=1):
-        text = str(content or "").strip()
-        if not text:
-            continue
-        commentary_metadata = _agent_turn_metadata(task, attempt_id)
-        commentary_metadata["conversation_request_id"] = turn_id or attempt_id
-        commentary_metadata.update(
-            {
-                "assistant_part_id": f"commentary:{index}",
-                "process": True,
-            }
-        )
-        agent.conversation_store.messages.append_once(
-            {
-                "thread_id": thread_id,
-                "role": "assistant",
-                "content": text,
-                "channel": _AGENT_THREAD_CHANNEL,
-                "metadata": commentary_metadata,
-            },
-            dedupe_key=_agent_message_dedupe_key(
-                task,
-                turn_id or attempt_id,
-                f"assistant-commentary-{index}",
-            ),
-        )
+        text = sanitize_user_visible_text(content).content
+        if text:
+            append_subagent_thread_commentary(agent, task, thread_id=thread_id, attempt_id=attempt_id,
+                turn_id=turn_id, index=index, text=text)
+
+
+def append_subagent_thread_commentary(
+    agent: object,
+    task: object,
+    *,
+    thread_id: str,
+    attempt_id: str,
+    turn_id: str,
+    index: int,
+    text: str,
+    publication_id: str = "",
+) -> MessageLogEntry:
+    """同一次公开过程发布使用会话账返回的消息 ID 关联展示。"""
+    selected_turn = turn_id or attempt_id
+    metadata = {**_agent_turn_metadata(task, attempt_id), "conversation_request_id": selected_turn,
+                "assistant_part_id": f"commentary:{index}", "process": True}
+    key_part = (f"assistant-commentary:{attempt_id}:{publication_id}" if publication_id
+                else f"assistant-commentary-{index}")
+    return agent.conversation_store.messages.append_once(
+        {"thread_id": thread_id, "role": "assistant", "content": text, "channel": _AGENT_THREAD_CHANNEL,
+         "metadata": metadata},
+        dedupe_key=_agent_message_dedupe_key(task, selected_turn, key_part),
+    )
 
 
 # LLM: Project cwd is inherited from structured manager/task workspace facts. Internal agent

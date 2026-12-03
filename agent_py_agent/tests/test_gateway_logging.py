@@ -106,24 +106,6 @@ class TestLogGatewayPayload:
         assert '"task_path": "/owner/tasks/log-tool"' in kwargs["content"]
 
 
-class TestLogGatewayEvent:
-    """测试 log_gateway_event() 函数。"""
-
-    def test_event_logged(self, tmp_path: Path):
-        """事件被正确记录。"""
-        from agent_py_agent.agent.gateway_parts.logging import log_gateway_event
-
-        mock_agent = MagicMock()
-        payload = {"status": "running", "pid": 12345}
-
-        log_gateway_event(mock_agent, "gateway_start", payload)
-
-        mock_agent.local_store.log_record.assert_called_once()
-        call_kwargs = mock_agent.local_store.log_record.call_args[1]
-        assert call_kwargs["source_type"] == "gateway_event"
-        assert "gateway_start" in call_kwargs["title"]
-
-
 class TestIndexGatewayPayload:
     """测试 _index_gateway_payload() 函数。"""
 

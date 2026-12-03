@@ -728,8 +728,12 @@ def test_script_tree_coverage_controls_admission_and_credential_receipt(tmp_path
     assert len(observed) >= 1 and module._script_group_gone(observed[0]) is True
     assert result.exit_code is not None
     telemetry = runner._last_credential_telemetry
-    assert telemetry['process_tree_reaped'] is complete
-    assert telemetry['cleanup_confirmed'] is complete
+    darwin = sys.platform == 'darwin'
+    assert telemetry['process_tree_reaped'] is (complete and not darwin)
+    assert telemetry['cleanup_confirmed'] is (complete and not darwin)
+    if darwin:
+        assert result.process_cleanup_observation['tree_coverage'] == 'unverified'
+        assert result.process_cleanup_observation['admission_scope_state'] == 'closed_empty'
     if complete:
         assert result.ok is natural_exit
         assert result.error_code == ('' if natural_exit else 'SCRIPT_TIMEOUT')
@@ -749,6 +753,12 @@ def test_script_tree_coverage_controls_admission_and_credential_receipt(tmp_path
     receipt = cleanup['termination']
     assert receipt['confirmed'] is False and receipt['unresolved_pids'] == []
     assert receipt['tree_observation_complete'] is False
+    if darwin:
+        assert gate.snapshot()['unconfirmed'] == 0
+        with gate.slot(owner_key='next', timeout_seconds=0) as lease:
+            assert lease.state == 'active'
+            lease.exit_confirmed = True
+        return
     assert gate.snapshot()['unconfirmed'] == 1
     lease, = gate._late_exit.values()
     assert lease.exit_probe() is False

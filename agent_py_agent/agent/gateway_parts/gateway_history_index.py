@@ -865,7 +865,9 @@ def _expired_history_body(body: str, cutoff: float) -> bool:
         payload = json.loads(body)
     except (ValueError, TypeError, RecursionError):
         return False
-    if not isinstance(payload, dict) or payload.get("status") not in ("done", "failed", "cancelled", "interrupted"):
+    if not isinstance(payload, dict) or payload.get("status") not in ("done", "work_pending", "failed", "cancelled", "interrupted"):
+        return False
+    if payload["status"] == "work_pending" and payload.get("turn_phase") != "closed":
         return False
     ended = payload.get("ended_at")
     try:

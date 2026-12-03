@@ -55,6 +55,7 @@ _REPLACED_SOURCES = ("applied_compact", "carried_tool_handoff")
 def _listen(monkeypatch):
     seen = SimpleNamespace(candidates=[], measured=[], failures=[], failed_in=[], callee=[])
     original_mixed = recovery._project_mixed_recovery_material
+    original_candidate = recovery._candidate_projection
     original_measure = recovery._measure_only_projection
     original_callee = active_projection.replace_recovery_active_tools
 
@@ -64,8 +65,15 @@ def _listen(monkeypatch):
             seen.candidates.append((view, value))
         return value
 
-    def measure(material, view, max_chars):
-        value = original_measure(material, view, max_chars)
+    def candidate(agent, material, tokens=None):
+        value = original_candidate(agent, material, tokens)
+        if tokens is None:
+            view, _mixed_material = seen.candidates[-1]
+            seen.candidates[-1] = (view, value.material)
+        return value
+
+    def measure(agent, material, view, max_chars):
+        value = original_measure(agent, material, view, max_chars)
         seen.measured.append((view, value))
         return value
 
@@ -81,6 +89,7 @@ def _listen(monkeypatch):
         return seen.failures[-1]
 
     monkeypatch.setattr(recovery, "_project_mixed_recovery_material", mixed)
+    monkeypatch.setattr(recovery, "_candidate_projection", candidate)
     monkeypatch.setattr(recovery, "_measure_only_projection", measure)
     monkeypatch.setattr(active_projection, "replace_recovery_active_tools", callee)
     for module in (compact, active_turn_compact):

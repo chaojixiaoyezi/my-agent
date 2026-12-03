@@ -263,7 +263,30 @@ def maintain_thread_index_lane(request):
     from .store_threads import ThreadStore
 
     state = dict(request.cursor)
+    errors = []
     budget = _LaneBudget(request.budget)
+
+    def receipt(*, complete=False):
+        outcome = {
+            "cursor": {} if complete else state, "complete": complete,
+            "items": budget.entries, "bytes": budget.size,
+        }
+        if errors:
+            outcome["errors"] = errors
+        return outcome
+
+    def defer(exc, *, side_effects):
+        errors.append({
+            "code": "THREAD_INDEX_MAINTENANCE_DEFERRED", "error_type": type(exc).__name__,
+            "message": str(exc), "side_effects": side_effects,
+            "next_action": "保留游标，下一维护片重试；不修改canonical线程。",
+        })
+        return receipt()
+
+    def skip_refused(root, exc):
+        outcome = _skip_refused_root(state, root, budget, exc)
+        return {**outcome, "errors": [*errors, *outcome["errors"]]}
+
     if budget.exhausted():
         return {"cursor": state, "complete": False, "items": 0, "bytes": 0}
     owner = Path(request.home.owner_home_dir)
@@ -273,14 +296,21 @@ def maintain_thread_index_lane(request):
         state["direct_done"] = True
     configured = getattr(getattr(request, "config", None), "conversation_workspace", "")
     if root is None and configured and not state.get("configured_done"):
-        try:
-            root = str(Path(configured).expanduser().absolute().relative_to(owner.absolute()))
-        except ValueError:
-            return {"cursor": state, "complete": False, "items": budget.entries, "bytes": budget.size,
-                    "errors": [{"code": "THREAD_INDEX_CONFIG_SCOPE_MISMATCH",
-                                "message": "conversation_workspace不在当前owner目录内；请核对该owner的路径配置。",
-                                "side_effects": "not_started"}]}
         state["configured_done"] = True
+        try:
+            relative = Path(configured).expanduser().absolute().relative_to(owner.absolute())
+        except ValueError:
+            relative = None
+        if relative is None or ".." in relative.parts:
+            # 在任何目录探测之前拒绝越界配置；当前片仍可发现本 owner 的规范工作区。
+            errors.append({
+                "code": "THREAD_INDEX_CONFIG_SCOPE_MISMATCH",
+                "message": "conversation_workspace不在当前owner目录内。",
+                "side_effects": "not_started",
+                "next_action": "将 conversation_workspace 改为当前 owner 目录内的规范路径，下一完整轮次重新核验。",
+            })
+        else:
+            root = str(relative)
     if root is None:
         workspace = Path(request.home.owner_workspace_dir).relative_to(owner)
         parts = (*workspace.parts, "runtime", "workspaces")
@@ -291,38 +321,35 @@ def maintain_thread_index_lane(request):
         if names:
             root = str(Path(*parts, names[0], "conversations"))
         elif done:
-            return {"cursor": {}, "complete": True, "items": budget.entries, "bytes": budget.size}
+            return receipt(complete=True)
     if root is not None and not budget.exhausted():
         # 相对路径来源只有本模块的规范发现器；恢复游标不授予越界或链接目录读取权。
         import os
 
         from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+        state["root"] = root
         try:
             descriptor = open_directory_beneath(owner, Path(root).parts, require_dir_fd=False)
         except (FileNotFoundError, NotADirectoryError):
             state.pop("root", None)
         except NoFollowPathError as exc:
-            return _skip_refused_root(state, root, budget, exc)
+            return skip_refused(root, exc)
+        except OSError as exc:
+            return defer(exc, side_effects="not_started")
         else:
             os.close(descriptor)
             threads = ThreadStore(ConversationStorage(owner / root, initialize=False))
-            state["root"] = root
             try:
                 outcome = request.run_write(lambda: ThreadReadIndex(threads).maintain(budget=budget))
             except NoFollowPathError as exc:
-                return _skip_refused_root(state, root, budget, exc)
+                return skip_refused(root, exc)
             except (OSError, ValueError, sqlite3.Error) as exc:
-                return {"cursor": state, "complete": False, "items": budget.entries, "bytes": budget.size,
-                        "errors": [{"code": "THREAD_INDEX_MAINTENANCE_DEFERRED", "error_type": type(exc).__name__,
-                                    "message": str(exc), "side_effects": "projection_only",
-                                    "next_action": "保留游标，下一维护片重试；不修改canonical线程。"}]}
+                return defer(exc, side_effects="projection_only")
             if outcome["coverage"] == "complete" or outcome.get("pass_complete"):
                 state.pop("root", None)
-            else:
-                state["root"] = root
     elif root is not None:
         state["root"] = root
-    return {"cursor": state, "complete": False, "items": budget.entries, "bytes": budget.size}
+    return receipt()
 
 
 def scheduled_thread_terminal_proof(home, thread, cutoff, *, max_bytes=1048576, deadline=None, scan_budget=None):

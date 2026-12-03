@@ -227,7 +227,7 @@ def test_one_item_budget_prepares_and_finishes_transcript_gc(compact_case, monke
     orphan = index._save({"entries": {"one-item-budget": True}})
     namespace = path.parent.joinpath(*index.parts)
     target = aged(namespace / orphan["ref"]["ref"])
-    max_slices = sum(1 for _ in namespace.iterdir()) + 4
+    max_slices = sum(1 for _ in namespace.iterdir()) + sum(1 for _ in path.parent.iterdir()) + 4
     request = request_for(home_for(case), kind="conversation_messages", items=1)
     first = maintain_transcript_index_lane(request)
     assert first["items"] == 1 and first["cursor"]["thread"] == case.thread_id
@@ -292,3 +292,69 @@ def test_full_name_window_preserves_root_and_reaches_later_thread(
         if later["cursor"].get("pending"):
             break
     assert [entry["tid"] for entry in later["cursor"]["pending"]] == [later_tid]
+
+
+def test_derived_orphans_resume_workspace_and_message_pages(tmp_path):
+    import os
+    import sqlite3
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.conversation.transcript_index_gc import maintain_transcript_index_lane
+    from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
+
+    home = home_for(SimpleNamespace(root=tmp_path))
+    dirs = [tmp_path / "conversations"] + [
+        tmp_path / "workspace/runtime/workspaces" / f"scope-{n:03}" / "conversations" for n in range(41)]
+    for root in dirs:
+        (root / "messages").mkdir(parents=True)
+        (root / "threads").mkdir()
+    for n in range(1060):
+        hot = dirs[n % len(dirs)] / "messages" / f"older-{n}.jsonl"
+        member = transcript_derived_paths(hot)[n % 5]
+        member.write_bytes(b"derived")
+        aged(member)
+    blocked = dirs[-1] / "messages" / "blocked.jsonl"
+    blocked_sidecar = transcript_derived_paths(blocked)[0]
+    blocked_sidecar.write_bytes(b"blocked")
+    aged(blocked_sidecar)
+    active = dirs[-1] / "messages" / "active.jsonl"
+    active.write_bytes(b"active")
+    active_members = transcript_derived_paths(active)
+    for member in active_members:
+        member.write_bytes(b"active")
+        aged(member)
+    recent = transcript_derived_paths(dirs[-1] / "messages" / "recent.jsonl")[0]
+    recent.write_bytes(b"recent")
+    unsafe = transcript_derived_paths(dirs[-1] / "messages" / "unsafe.jsonl")[0]
+    os.symlink(recent, unsafe)
+    busy = dirs[-1] / "messages" / "busy.jsonl"
+    db_path = transcript_derived_paths(busy)[1]
+    db = sqlite3.connect(db_path)
+    try:
+        db.execute("CREATE TABLE busy (id INTEGER)")
+        db.execute("BEGIN IMMEDIATE")
+        aged(db_path)
+        request = request_for(home, kind="conversation_messages", items=31)
+        held = maintain_transcript_index_lane(replace(request, legal_hold=True))
+        assert held["deleted_items"] == 0
+        cursor, removed, errors = {}, 0, []
+        with locked_json_path(blocked):
+            for _ in range(1200):
+                receipt = maintain_transcript_index_lane(replace(request, cursor=cursor))
+                validate_lane_receipt(receipt)
+                assert receipt["items"] <= 31
+                removed += receipt["deleted_items"]
+                errors.extend(receipt["errors"])
+                # 续点只用序列化的回执状态。
+                cursor = json.loads(json.dumps(receipt["cursor"]))
+                if receipt["complete"]:
+                    break
+            else:
+                pytest.fail(f"paged root and member traversal did not complete: removed={removed}, "
+                            f"scope={cursor.get('scope')}, deferred={receipt.get('deferred_reason')}")
+        assert removed == 1060
+        assert any(error["code"] == "transcript_derived_orphan_unreadable" for error in errors)
+        assert blocked_sidecar.exists() and db_path.exists()
+        assert recent.exists() and unsafe.is_symlink() and all(member.exists() for member in active_members)
+    finally:
+        db.close()

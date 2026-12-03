@@ -32,6 +32,7 @@ from ..delivery import ChannelAdapterRegistry, DeliveryService, ReplyEnvelope
 from ..delivery.service import ChannelDeliveryContext as DeliveryContext
 from ..gateway_parts.client_credentials import GatewayClientCredentials, gateway_client_credentials
 from ..gateway_parts.local_client_token import LocalClientCredentialError
+from ..gateway_parts.response_renderer import OPERATION_VERIFICATION_FAILED
 from ..user_space.home_layout import home_paths
 from .base import BaseChannelAdapter
 from .delivery import (
@@ -1139,9 +1140,13 @@ class _GatewayReplyPollClient:
         try:
             with open_authenticated_request(req, timeout=5) as resp:
                 body = json.loads(resp.read().decode("utf-8", "replace"))
-            if resp.status == 200 and body.get("ok"):
+            if resp.status == 200 and (body.get("ok") or body.get("status") == "work_pending"):
                 return _reply_text_with_host_notices(body)
             if resp.status == 200 and "error" in body:
+                if body.get("error_code") == OPERATION_VERIFICATION_FAILED:
+                    text = _reply_text_with_host_notices(body)
+                    if text:
+                        return f"{text}\n\n错误: {body['error']}"
                 return f"错误: {body.get('error', 'unknown')}"
             time.sleep(interval)
             return None

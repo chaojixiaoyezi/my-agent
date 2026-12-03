@@ -4236,6 +4236,13 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
         recovery_hint="工具调用被某个运行时门拦下；查看 findings 看具体原因,换等价工具/换参数继续,不要因单次被拦就放弃整个任务。",
     ),
+    "OPERATION_VERIFICATION_FAILED": ErrorContract(
+        code="OPERATION_VERIFICATION_FAILED",
+        category="execution",
+        retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="核对原请求的逐项操作核验和副作用回执，只在确认安全后处理尚未完成的单项，勿重发整个请求。",
+    ),
     # —— 模型/上下文 ——
     "MODEL_CONTEXT_WINDOW_EXCEEDED": ErrorContract(
         code="MODEL_CONTEXT_WINDOW_EXCEEDED",

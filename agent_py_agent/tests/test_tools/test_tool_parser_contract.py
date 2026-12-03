@@ -156,7 +156,6 @@ def test_tool_catalog_uses_configured_categories_offset_and_notice():
             catalog_limit=1,
             catalog_offset=1,
             catalog_categories=["filesystem"],
-            catalog_include_examples=False,
             retrieval_limit=3,
             vector_search_enabled=False,
             shell_tool_timeout=30,
@@ -175,8 +174,8 @@ def test_tool_catalog_uses_configured_categories_offset_and_notice():
     assert "原生工具通道" in catalog
 
 
-def test_tool_model_spec_catalog_entry_includes_first_example():
-    """LLM: Compact catalog entries should show tool-specific JSON when examples are available."""
+def test_tool_model_spec_examples_only_appear_in_detail():
+    """目录简表省略示例，按名详情提供同一声明中的示例。"""
     spec = make_test_model_spec(
         "schedule_child_subagents",
         category="orchestration",
@@ -195,5 +194,5 @@ def test_tool_model_spec_catalog_entry_includes_first_example():
 
     entry = spec.render_catalog_entry()
 
-    assert "示例" in entry
-    assert '"children":[]' in entry
+    assert "示例" not in entry
+    assert '"children":[]' in spec.render_detail_entry()

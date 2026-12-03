@@ -20,20 +20,23 @@ from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool, WriteF
 from agent_py_agent.agent.tooling.content_transport_policy import FileSourceContent
 from agent_py_agent.agent.tooling.models import ApprovalPolicy
 from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
-from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
+from agent_py_agent.tests._tool_runtime_harness import (
+    execute_canonical_test_call,
+    execute_registry_test_call,
+)
 
 
-@pytest.mark.parametrize("raw, expected", [(False, False), (True, True), ("false", False), ("true", True), ("bad-value", False)])
+@pytest.mark.parametrize("raw, expected", [(False, False), (True, True), ("false", False), ("true", True), ("bad-value", True)])
 def test_file_syntax_switch_is_normalized(raw, expected):
     config, warnings = normalize_agent_config({"enable_file_syntax_diagnostics": raw})
     assert config["enable_file_syntax_diagnostics"] is expected
     assert any("enable_file_syntax_diagnostics" in warning for warning in warnings) == (raw == "bad-value")
 
 
-def test_shipped_yaml_and_dataclass_disable_observation():
+def test_shipped_yaml_and_dataclass_enable_observation():
     path = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
-    assert AgentConfig().enable_file_syntax_diagnostics is False
-    assert load_config(path).enable_file_syntax_diagnostics is False
+    assert AgentConfig().enable_file_syntax_diagnostics is True
+    assert load_config(path).enable_file_syntax_diagnostics is True
 
 
 @pytest.mark.parametrize("syntax, recall, skipped, expected", [
@@ -58,18 +61,38 @@ def test_observation_switches_are_independent_after_yaml_load(tmp_path, syntax, 
     assert config.compact_landmark_max_tokens == 1200
 
 
-@pytest.mark.parametrize("configured", ['"false"', "true"])
-def test_loaded_config_reaches_all_registered_file_tools(tmp_path, configured):
+@pytest.mark.parametrize(("configured", "enabled"), [(None, True), ('"false"', False), ("true", True)])
+def test_loaded_config_reaches_all_registered_file_tools(tmp_path, configured, enabled):
     config_path = tmp_path / "agent.yaml"
-    config_path.write_text(f"enable_file_syntax_diagnostics: {configured}\n", encoding="utf-8")
+    config_path.write_text(
+        "" if configured is None else f"enable_file_syntax_diagnostics: {configured}\n", encoding="utf-8",
+    )
     config = load_config(config_path)
     config.my_agent_home = str(tmp_path / "home")
     config.enable_subagents = False
     config.enable_plugins = False
     config.home_context_enabled = False
     agent = SimpleAgent(config, tmp_path)
-    assert {agent.tools.tools[name].enable_file_syntax_diagnostics
-            for name in ("write_file", "edit_file", "apply_patch")} == {configured == "true"}
+    calls = (
+        ("write_file", {"path": "write.json", "content": "{\n"}, "write.json"),
+        ("edit_file", {"path": "edit.json", "old_string": "{}", "new_string": "{"}, "edit.json"),
+        ("apply_patch", {"patch": "*** Begin Patch\n*** Add File: patch.json\n+{\n*** End Patch"}, "patch.json"),
+    )
+    root = Path(agent.effective_workspace_root)
+    (root / "edit.json").write_text("{}\n", encoding="utf-8")
+    try:
+        for name, arguments, filename in calls:
+            assert agent.tools.tools[name].enable_file_syntax_diagnostics is enabled
+            result = execute_registry_test_call(agent.tools, name, arguments, register_with=agent)
+            assert result.ok, result.output
+            assert (root / filename).read_bytes() == b"{\n"
+            detail = result.metadata["handler_details"]
+            assert ("syntax_diagnostics" in detail) is enabled
+            if enabled:
+                observations = detail["syntax_diagnostics"]["observations"]
+                assert len(observations) == 1 and observations[0]["status"] == "invalid"
+    finally:
+        agent.tools.close_mcp_clients()
 
 
 # LLM: 测试来源只返回明确字节，不执行脚本；后续必须经过 canonical ToolExecutor 才能断言权限或操作重放。
@@ -181,7 +204,7 @@ class SyntaxAwareBackend:
 
 @pytest.mark.parametrize("repair", [True, False])
 def test_fake_llm_receives_feedback_and_keeps_completion_authority(tmp_path, repair):
-    config = AgentConfig(my_agent_home=str(tmp_path / "home"), enable_file_syntax_diagnostics=True,
+    config = AgentConfig(my_agent_home=str(tmp_path / "home"),
                          enable_plugins=False, enable_subagents=False, home_context_enabled=False,
                          max_tool_rounds=4, auto_save_memory=False)
     agent = SimpleAgent(config, tmp_path)

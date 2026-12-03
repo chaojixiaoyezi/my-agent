@@ -47,14 +47,18 @@ def tool_model_spec_to_input_schema(spec: ToolModelSpec) -> dict[str, Any]:
         cached = _STRIPPED_SCHEMA_CACHE.pop(cache_key, None)
         if cached is not None:
             _STRIPPED_SCHEMA_CACHE[cache_key] = cached
-        else:
-            cached = deepcopy(spec.input_schema)
-            from ..tooling.models import tool_schema_hash
+    if cached is None:
+        from ..tooling.models import tool_schema_hash
 
-            if tool_schema_hash(cached) != spec.schema_hash or _schema_key_order(cached) != cache_key[1]:
-                raise ValueError(f"tool input_schema mutated during provider snapshot: {spec.name}")
-            _strip_host_schema_extensions(cached)
-            cached = _prune_unreachable_defs(cached)
+        cached = deepcopy(spec.input_schema)
+        if tool_schema_hash(cached) != spec.schema_hash or _schema_key_order(cached) != cache_key[1]:
+            raise ValueError(f"tool input_schema mutated during provider snapshot: {spec.name}")
+        _strip_host_schema_extensions(cached)
+        cached = _prune_unreachable_defs(cached)
+        with _STRIPPED_SCHEMA_CACHE_LOCK:
+            previous = _STRIPPED_SCHEMA_CACHE.pop(cache_key, None)
+            if previous is not None:
+                cached = previous
             while len(_STRIPPED_SCHEMA_CACHE) >= _STRIPPED_SCHEMA_CACHE_MAX_ENTRIES:
                 _STRIPPED_SCHEMA_CACHE.pop(next(iter(_STRIPPED_SCHEMA_CACHE)))
             _STRIPPED_SCHEMA_CACHE[cache_key] = cached

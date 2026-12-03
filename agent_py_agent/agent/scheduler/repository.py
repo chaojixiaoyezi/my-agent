@@ -28,6 +28,7 @@ import uuid
 from collections import OrderedDict
 from collections.abc import Callable, Iterator, Mapping
 from contextlib import ExitStack, contextmanager, nullcontext
+from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
@@ -126,6 +127,8 @@ _ASSET_LOCK_WAIT_SECONDS = 2.0
 def _run_bounded_asset_tick(repo, op_name: str, operation: Callable[[], list[Any]]) -> list[Any]:
     from ..assets import AssetLockBusy, bounded_asset_locks
 
+    if _SCHEDULER_TICK_DEADLINE.get() is not None:
+        return operation()
     try:
         with bounded_asset_locks(time.monotonic() + _ASSET_LOCK_WAIT_SECONDS):
             return operation()
@@ -279,6 +282,33 @@ def _asset_batch_pending_error() -> SchedulerStateError:
                                error_code='SCHEDULER_ASSET_RECOVERY_REQUIRED',
                                details={"effect_outcome": "not_started", "asset_batch_pending": True,
                                         "next_action": "等调度后台拍恢复资产批量后再查询或预约"})
+
+
+class SchedulerHistoryIndexPending(SchedulerStateError):
+    """本拍无法验证历史覆盖，原任务责任留在账本内。"""
+
+    def __init__(self):
+        super().__init__(
+            "调度历史索引尚未覆盖当前来源，保留原运行等待后续核验。",
+            error_code="SCHEDULER_HISTORY_INDEX_PENDING",
+            details={"effect_outcome": "not_started", "next_action": "沿原历史索引续点推进后重新核验。"},
+        )
+
+
+_SCHEDULER_TICK_DEADLINE = ContextVar("scheduler_tick_deadline", default=None)
+
+
+@contextmanager
+def scheduler_tick_deadline(deadline):
+    """预算沿原取锁和历史读取调用链传播；显式调用保留原默认。"""
+    from ..assets import bounded_asset_locks
+
+    token = _SCHEDULER_TICK_DEADLINE.set(deadline)
+    try:
+        with bounded_asset_locks(deadline):
+            yield
+    finally:
+        _SCHEDULER_TICK_DEADLINE.reset(token)
 
 
 class SchedulerNotFoundError(SchedulerRepositoryError):
@@ -605,9 +635,46 @@ class _SchedulerJobOperations:
                     result.append(deepcopy(run))
         return result
 
-    def _cancellation_job_rows(self, store):
+    def pending_cancellation_run_page(self, page):
+        if page.expired():
+            return
+        store = self._store_snapshot(readonly=True, include_clock=False)
+        runs = store["runs"]
+        cancel_jobs = {
+            job_id: job.get("cancel_pending_run_ids")
+            for job_id, job in store["jobs"].items()
+            if isinstance(job, Mapping) and isinstance(job.get("cancel_pending_run_ids"), (list, tuple))
+            and job["cancel_pending_run_ids"]
+        }
+        keys = {
+            (run_id, "") for run_id, run in runs.items()
+            if isinstance(run, Mapping) and run.get("cancel_requested_at")
+        }
+        keys.update((run_id, job_id) for job_id, pending in cancel_jobs.items()
+                    for run_id in pending if isinstance(run_id, str) and (run_id, "") not in keys)
+        for run_id, job_id in page.keys(keys):
+            if not job_id:
+                run, _error = self._parse_run(runs[run_id])
+                if run is not None and run["run_id"] == run_id:
+                    yield run
+                continue
+            parsed = next(self._cancellation_job_rows(store, job_ids=(job_id,)), None)
+            if parsed is not None:
+                run = self.get_active_run(run_id, include_clock=False)
+                if run is None:
+                    rows, errors = self._history_index.read(run_id=run_id, deadline=page.deadline)
+                    if not rows and errors:
+                        raise SchedulerHistoryIndexPending()
+                    if rows:
+                        run, _error = self._parse_run(rows[0], terminal=True)
+                if run is not None and run["run_id"] == run_id and run["job_id"] == job_id:
+                    yield run
+
+    def _cancellation_job_rows(self, store, *, job_ids=None):
         """取消引用只消费同 owner 合法 job；坏记录留在原账，不授权也不阻断健康条目。"""
-        for position, (identifier, raw) in enumerate(store['jobs'].items()):
+        jobs = store["jobs"]
+        rows = jobs.items() if job_ids is None else ((key, jobs.get(key)) for key in job_ids)
+        for position, (identifier, raw) in enumerate(rows):
             try:
                 job, error = self._parse_job(raw)
             except (AttributeError, KeyError):
@@ -739,11 +806,12 @@ class _SchedulerReservationOperations:
         now: float | None = None,
         limit: int = 32,
         cheap_checks: bool = True,
+        page=None,
     ) -> list[dict[str, object]]:
         return _run_bounded_asset_tick(
             self,
             "reserve_due_runs",
-            lambda: self._reserve_due_runs_bounded(now=now, limit=limit, cheap_checks=cheap_checks),
+            lambda: self._reserve_due_runs_bounded(now=now, limit=limit, cheap_checks=cheap_checks, page=page),
         )
 
     def _reserve_due_runs_bounded(
@@ -752,39 +820,61 @@ class _SchedulerReservationOperations:
         now: float | None = None,
         limit: int = 32,
         cheap_checks: bool = True,
+        page=None,
     ) -> list[dict[str, object]]:
-        self._advance_history_index_slice()
+        if page is None:
+            self._advance_history_index_slice()
+        elif page.expired():
+            return []
         if self._foreign_asset_batch_visible():
             return []  # 批量修复在调度拍入口，预约本身不参与资产事务。
         current = _now(now)
         if not self._cheap_due_candidates_exist(now=current):
             return []
-        if not _snapshot_due_candidates_exist(self, now=current, asset_lock=False):
-            return []
+        if page is None:
+            if not _snapshot_due_candidates_exist(self, now=current, asset_lock=False):
+                return []
+        else:
+            snapshot = self._store_snapshot(readonly=True, asset_lock=False, include_clock=False)
+            if page.expired():
+                return []
+            candidates = page.candidates(_raw_due_rule_keys(snapshot["jobs"], current))
+            if not candidates:
+                page.after = None
+                return []
         reserved: list[dict[str, object]] = []
         skipped: list[dict[str, object]] = []
         with self._mutation_scope(asset_lock=False) as (store, admission):
-            reconciled = self._reconcile_history_runs_unlocked(store)
-            active_runs, _run_errors = self._valid_runs(store)
+            # 有预算的旧终态由独立恢复页推进，预约不再重复全扫同一历史。
+            reconciled = self._reconcile_history_runs_unlocked(store) if page is None else []
+            if page is None:
+                active_runs, _run_errors = self._valid_runs(store)
+            else:
+                if page.expired():
+                    return []
+                active_runs = self._runs_for_jobs(store, {job_id for _, job_id, _ in candidates[:page.limit]})
             active_jobs = {str(run["job_id"]) for run in active_runs}
             active_rules = {
                 (str(run["job_id"]), str(run.get("rule_id") or ""))
                 for run in active_runs
             }
-            jobs, _errors = self._valid_jobs(store)
-            due = sorted(
-                (
-                    job
-                    for job in jobs
-                    if job["status"] == "active"
-                    and float(job.get("next_run_at") or 0.0) > 0
-                    and float(job["next_run_at"]) <= current
-                    and float(job.get("backoff_until") or 0.0) <= current
-                ),
-                key=lambda job: (float(job["next_run_at"]), str(job["job_id"])),
-            )
-            from .monitor_state import due_rule_views
-            due = [view for job in due for view in due_rule_views(job, current)]
+            if page is None:
+                jobs, _errors = self._valid_jobs(store)
+                due = sorted(
+                    (
+                        job
+                        for job in jobs
+                        if job["status"] == "active"
+                        and float(job.get("next_run_at") or 0.0) > 0
+                        and float(job["next_run_at"]) <= current
+                        and float(job.get("backoff_until") or 0.0) <= current
+                    ),
+                    key=lambda job: (float(job["next_run_at"]), str(job["job_id"])),
+                )
+                from .monitor_state import due_rule_views
+                due = [view for job in due for view in due_rule_views(job, current)]
+            else:
+                due = self._due_job_views_page(store, page, candidates, current)
             selected = 0
             max_selected = max(1, int(limit or 1))
             for job in due:
@@ -834,6 +924,22 @@ class _SchedulerReservationOperations:
         return deepcopy(reserved)
 
 
+    def _due_job_views_page(self, store, page, candidates, now):
+        from .monitor_state import due_rule_views
+
+        views = {}
+        for _, job_id, rule_id in page.keys(candidates):
+            if job_id not in views:
+                job, _error = self._parse_job(store["jobs"].get(job_id))
+                views[job_id] = (
+                    {str(view.get("rule_id") or ""): view for view in due_rule_views(job, now)}
+                    if job is not None and job["job_id"] == job_id and _raw_job_due(job, now) else {}
+                )
+            view = views[job_id].get(rule_id)
+            if view is not None:
+                yield view
+
+
 # LLM: 执行状态与历史仍由同一 owner 账本及 claim CAS 管理；预留职责在独立组合类中，不新增存储或权限。
 # 类用途: 提供原运行的队列查询、领取、执行、收尾及历史读取操作。
 class _SchedulerRunOperations:
@@ -869,6 +975,20 @@ class _SchedulerRunOperations:
         rows.sort(key=lambda run: (float(run["scheduled_for"]), str(run["run_id"])))
         return deepcopy(rows[: max(1, int(limit or 1))])
 
+    def dispatchable_run_page(self, page, *, now):
+        if page.expired():
+            return
+        hit = self._cheap_projection_hit()
+        if hit is not None and not any(dispatch_after <= now for dispatch_after, _, _ in hit.queued_keys):
+            page.after = None
+            return
+        store = self._store_snapshot(readonly=True, include_clock=False)
+        if page.expired():
+            return
+        ready = {_run_order(run): run for run in _ready_job_runs(self._valid_runs(store)[0], now)}
+        for key in page.keys(ready):
+            yield ready[key]
+
     # LLM: 只读候选每车道一条，先排除被活动同车道阻挡的积压再限量，不能挤掉别的job或规则；最终派发仍须原事务CAS。
     # 函数用途: 按当前时间选择不互相重叠的排队候选，避免同job/同rule积压造成队首阻塞。
     def dispatchable_queued_runs(self, *, now: float | None = None, limit: int = 64, cheap_checks: bool = True) -> list[dict[str, object]]:
@@ -876,10 +996,10 @@ class _SchedulerRunOperations:
 
     # LLM: 只解冻选中的run，严格沿用原schema和owner验证；不复制未命中的账本行。
     # 函数用途: 从不可变快照取得一个活跃run的独立可变副本。
-    def get_active_run(self, run_id: str) -> dict[str, object] | None:
+    def get_active_run(self, run_id: str, *, include_clock: bool = True) -> dict[str, object] | None:
         """Return one nonterminal run without exposing the mutable store object."""
 
-        store = self._store_snapshot(readonly=True)
+        store = self._store_snapshot(readonly=True, include_clock=include_clock)
         run, _error = self._parse_run(store["runs"].get(str(run_id or "")))
         return deepcopy(run) if run is not None else None
 
@@ -1139,13 +1259,19 @@ class _SchedulerRunOperations:
 
     # LLM: 只供原scheduler后台拍的维护片：复用存储通道单片字节/墙钟预算(8MiB/25ms)，同一连接多批，批间释放历史锁。
     # 函数用途: 在调度后台拍内按片预算推进历史回填，不进入构造与启动恢复。
-    def _advance_history_index_slice(self):
+    def _advance_history_index_slice(self, *, deadline=None):
         try:
+            if deadline is not None:
+                if time.monotonic() >= deadline:
+                    return {"complete": False, "rows": 0, "bytes": 0}
+                if self._tick_history_is_new():
+                    return {"complete": True, "rows": 0, "bytes": 0}
             return self._history_index.maintain(
                 max_bytes=STORAGE_LANE_SLICE_BYTES,
-                deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0,
+                deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0 if deadline is None else deadline,
+                **({"io_deadline": deadline} if deadline is not None else {}),
             )
-        except (OSError, ValueError) as exc:
+        except (OSError, ValueError, sqlite3.Error) as exc:
             return {"complete": False, "rows": 0, "bytes": 0, "error": type(exc).__name__}
 
     # LLM: 只读健康投影不参与执行裁决；完整现读快照不取写锁，job/run 损坏均报告 degraded，读取失败标记 unavailable。
@@ -1260,6 +1386,14 @@ class _SchedulerWaitingRunOperations:
             hit = self._store_projection_unlocked(_probe_store_bytes(self.store_path))
         return [deepcopy(row) for row in hit.waiting_rows], list(hit.errors)
 
+    def waiting_run_id_page(self, page):
+        if page.expired():
+            return
+        store = self._store_snapshot(readonly=True, include_clock=False)
+        runs = store["runs"]
+        keys = (key for key, run in runs.items() if isinstance(run, Mapping) and run.get("status") == "waiting")
+        yield from page.keys(keys)
+
     # LLM: A model slice may legitimately yield after spawning durable child work. Preserve the
     # scheduler run as waiting without a live process claim; queued dispatch must never reclaim it.
     # 函数用途: 主代理已派工但任务仍未终结时，把定时执行停在等待后续事件状态而不是误记完成。
@@ -1307,6 +1441,12 @@ class _SchedulerWaitingRunOperations:
             run = self._require_run(store, run_id)
             if str(run.get("status") or "") != "waiting":
                 raise SchedulerConflictError("scheduler run is not waiting for task completion")
+            if _SCHEDULER_TICK_DEADLINE.get() is not None:
+                recorded = self._history_terminal_runs(store, run_id=run_id).get(run_id)
+                if recorded is not None:
+                    self._apply_history_terminal_unlocked(store, run_id, recorded)
+                    self._write_store_unlocked(store, admission)
+                    return deepcopy(recorded)
             terminal = _terminal_run_payload(run, result, now=current)
             self._record_terminal_unlocked(store, run, terminal, now=current)
             self._write_store_unlocked(store, admission, history_records=[terminal])
@@ -1431,7 +1571,8 @@ class _SchedulerStoreSupport:
             return False
         if not regular_file_exists_beneath(home, (_BATCH_FILE,)):
             return False
-        with self.quota_enforcer.admission(), asset_root_lock(home):
+        quota_options = {} if _SCHEDULER_TICK_DEADLINE.get() is None else {"blocking": False}
+        with self.quota_enforcer.admission(**quota_options), asset_root_lock(home):
             pass
         self._invalidate_store_payload()
         _drop_store_projection(self.waiting_projection_cache_key())
@@ -1516,14 +1657,26 @@ class _SchedulerStoreSupport:
 
         from ..assets import asset_root_lock, asset_root_lock_held
 
-        with self.quota_enforcer.admission() as admission:
+        deadline = _SCHEDULER_TICK_DEADLINE.get()
+        quota_options = {} if deadline is None else {"blocking": False}
+        lock_options = {} if deadline is None else {"deadline_s": deadline}
+        with self.quota_enforcer.admission(**quota_options) as admission, ExitStack() as locks:
             home = self.root.parent.parent
-            scope = (asset_root_lock(home) if asset_lock and self.root.parts[-2:] == ('data', 'scheduler')
-                and not asset_root_lock_held(home) else nullcontext())
-            with scope, locked_json_path(self.store_path):
-                if not asset_lock and self._foreign_asset_batch_visible():
-                    raise _asset_batch_pending_error()
-                yield self._load_store_unlocked(recover=False), admission
+            if asset_lock and self.root.parts[-2:] == ('data', 'scheduler') and not asset_root_lock_held(home):
+                locks.enter_context(asset_root_lock(home))
+            try:
+                locks.enter_context(locked_json_path(self.store_path, **lock_options))
+            except BlockingIOError as exc:
+                if deadline is None:
+                    raise
+                raise SchedulerStoreBusyError(
+                    "调度账本锁繁忙，本次变更尚未开始。",
+                    error_code="SCHEDULER_STORE_BUSY",
+                    details={"effect_outcome": "not_started", "next_action": "保留调度续点，退避后重新读取。"},
+                ) from exc
+            if not asset_lock and self._foreign_asset_batch_visible():
+                raise _asset_batch_pending_error()
+            yield self._load_store_unlocked(recover=False), admission
 
     def _with_claim_clock(self, store: Mapping[str, Any], *, readonly: bool = False) -> Mapping[str, Any]:
         # 缓存只保存原始 JSON，跨进程续租不会被旧缓存盖掉。
@@ -1841,7 +1994,8 @@ class _SchedulerStoreSupport:
             source_changed = self.due_index.prepare_source_jobs(self.due_owner, source_jobs, job_ids=source_changed_job_ids)
         if history_rows:
             # 历史账本是宿主数据：私有追加（0600 文件、0700 目录），内容逐字节不变（pw2）。
-            self._history_index.append(history_rows)
+            deadline = _SCHEDULER_TICK_DEADLINE.get()
+            self._history_index.append(history_rows, **({"deadline": deadline} if deadline is not None else {}))
             self._history_source_seen = True
         if preimage_pending:
             capture_store_preimage(self.root)
@@ -1887,9 +2041,13 @@ class _SchedulerStoreSupport:
 
     # LLM: 先对账已持久终态，再沿原死亡判定迁移unknown；不重放副作用，不追加已有历史。
     # 函数用途: 启动或周期清理旧备份和明确死亡的领取，显式控制仍沿原job版本校验。
-    def recover_interrupted_executions(self, *, now: float | None = None, job_id: str = '', expected_version: int | None = None) -> list[str]:
-        from .recovery import recover_runs
+    def recover_interrupted_executions(
+        self, *, now: float | None = None, job_id: str = '', expected_version: int | None = None, page=None,
+    ) -> list[str]:
+        from .recovery import recover_run_page, recover_runs
 
+        if page is not None:
+            return recover_run_page(self, current=_now(now), page=page)
         reconciled = []
         if self._history_terminal_runs(self._store_snapshot(readonly=True), job_id=job_id):
             with self._mutation_scope() as (store, admission):
@@ -1913,6 +2071,15 @@ class _SchedulerStoreSupport:
             if error:
                 errors.append(error)
         return runs, sorted(set(errors))
+
+    def _runs_for_jobs(self, store, job_ids):
+        runs = []
+        for raw in store["runs"].values():
+            if isinstance(raw, Mapping) and isinstance(raw.get("job_id"), str) and raw["job_id"] in job_ids:
+                run, _error = self._parse_run(raw)
+                if run is not None:
+                    runs.append(run)
+        return runs
 
     def _valid_jobs(self, store: dict[str, Any]) -> tuple[list[dict[str, object]], list[str]]:
         jobs: list[dict[str, object]] = []
@@ -2001,10 +2168,23 @@ class _SchedulerStoreSupport:
             store["runs"].pop(run_id, None)
         return cancelled
 
+    def _tick_history_is_new(self):
+        try:
+            self.history_path.lstat()
+        except FileNotFoundError as exc:
+            if self._history_source_seen:
+                raise SchedulerHistoryIndexPending() from exc
+            return True
+        except OSError as exc:
+            raise _history_read_error(exc) from exc
+        self._history_source_seen = True
+        return False
+
     # 同一来源代次内只读本批命中行；落后或不可用时沿用规范去重的后备校验。
     def _history_membership_unlocked(self, requested: frozenset[str]) -> frozenset[str]:
         if not requested:
             return frozenset()
+        deadline = _SCHEDULER_TICK_DEADLINE.get()
         before = _history_file_stamp(self.history_path)
         source_missing = before is None and self._history_source_seen
         if source_missing:
@@ -2012,9 +2192,14 @@ class _SchedulerStoreSupport:
                 self.owner["id"], self.history_path)
         elif before is not None:
             self._history_source_seen = True
-            found, complete = self._history_index.membership(requested)
+            options = {} if deadline is None else {"deadline": deadline}
+            found, complete = self._history_index.membership(requested, **options)
             if complete and found <= requested and _history_file_stamp(self.history_path) == before:
                 return found
+        if deadline is not None:
+            if self._tick_history_is_new():
+                return frozenset()
+            raise SchedulerHistoryIndexPending()
         index = self._history_read_index
         if index is not None and len(requested) <= 4096:
             try:
@@ -2066,12 +2251,18 @@ class _SchedulerStoreSupport:
         return found
 
     def _locate_history_terminals_unlocked(self, run_ids, matches, *, allow_missing, check_membership=False):
+        deadline = _SCHEDULER_TICK_DEADLINE.get()
+        if deadline is not None and self._tick_history_is_new():
+            return {}
+        options = {} if deadline is None else {"deadline": deadline}
         try:
-            terminals = self._history_index.locate_terminals(run_ids, matches, parser=self._parse_run)
+            terminals = self._history_index.locate_terminals(run_ids, matches, parser=self._parse_run, **options)
         except BlockingIOError as exc:
             raise _history_read_error(exc) from exc
         if terminals is not None:
             return terminals
+        if deadline is not None:
+            raise SchedulerHistoryIndexPending()
         requested = frozenset(run_ids)
         if check_membership:
             requested = self._history_membership_unlocked(requested)
@@ -2090,14 +2281,25 @@ class _SchedulerStoreSupport:
         return terminals
 
     # 只采纳同一运行、任务及已验证来源线程的终态回执。
-    def _history_terminal_runs(self, store, *, job_id: str = '', run_id: str = '') -> dict[str, dict]:
-        runs = {str(run['run_id']): run for run in self._valid_runs(store)[0]
-            if (not job_id or run['job_id'] == job_id) and (not run_id or run['run_id'] == run_id)}
+    def _history_terminal_runs(self, store, *, job_id: str = '', run_id: str = '', run_ids=None) -> dict[str, dict]:
+        if run_id or run_ids is not None:
+            candidates = (run_id,) if run_id else run_ids
+            runs = {}
+            for candidate in candidates:
+                raw = store["runs"].get(candidate)
+                legacy_unknown = run_ids is not None and isinstance(raw, Mapping) and raw.get("status") == "unknown"
+                run, _error = self._parse_run(raw, terminal=legacy_unknown)
+                if run is not None and run["run_id"] == candidate and (not job_id or run["job_id"] == job_id):
+                    runs[candidate] = run
+        else:
+            runs = {str(run['run_id']): run for run in self._valid_runs(store)[0] if not job_id or run['job_id'] == job_id}
         if not runs:
             return {}
         def matches(terminal):
             original = runs[str(terminal['run_id'])]
             if terminal['job_id'] != original['job_id']:
+                return False
+            if original["status"] == "unknown" and terminal.get("claim_epoch", 0) != original.get("claim_epoch", 0):
                 return False
             return terminal.get('thread_id') == original.get('thread_id') or terminal.get('thread_fallback') == {
                 'reason': 'source_thread_unavailable', 'original_thread_id': original.get('origin_thread_id'),
@@ -2111,14 +2313,17 @@ class _SchedulerStoreSupport:
     def _reconcile_history_runs_unlocked(self, store, *, job_id: str = '', run_id: str = '') -> list[str]:
         terminals = self._history_terminal_runs(store, job_id=job_id, run_id=run_id)
         for identifier, terminal in terminals.items():
-            run = store['runs'][identifier]
-            job, _error = self._parse_job(store['jobs'].get(str(run['job_id'])))
-            ended = float(terminal.get('ended_at') or terminal.get('updated_at') or 0.0)
-            if job is not None and float(job.get('last_run_at') or 0.0) <= ended:
-                self._record_terminal_unlocked(store, run, terminal, now=ended)
-            else:
-                store['runs'].pop(identifier, None)
+            self._apply_history_terminal_unlocked(store, identifier, terminal)
         return list(terminals)
+
+    def _apply_history_terminal_unlocked(self, store, identifier, terminal):
+        run = store['runs'][identifier]
+        job, _error = self._parse_job(store['jobs'].get(str(run['job_id'])))
+        ended = float(terminal.get('ended_at') or terminal.get('updated_at') or 0.0)
+        if job is not None and float(job.get('last_run_at') or 0.0) <= ended:
+            self._record_terminal_unlocked(store, run, terminal, now=ended)
+        else:
+            store['runs'].pop(identifier, None)
 
     # LLM: 保留原dict谓词与同批重复语义，不复制lifetime集合，不推断终态或授权。
     # 函数用途: 仅请求本批run_id并剔除规范历史已持久化的记录。
@@ -2468,6 +2673,9 @@ class SchedulerRepository(
             run = self._require_run(store, run_id)
             if run["status"] != "queued" or _job_run_blocker(self, store, run) is not None:
                 return None
+            if _SCHEDULER_TICK_DEADLINE.get() is not None and self._reconcile_history_runs_unlocked(store, run_id=run_id):
+                self._write_store_unlocked(store, admission)
+                return None
             if not run.get("dispatch_admitted"):
                 run = {**run, "dispatch_admitted": True, "updated_at": _now(now)}
                 store["runs"][run_id] = run
@@ -2484,7 +2692,7 @@ def _run_holds_job(run):
 # LLM: 复合规则按(job_id, rule_id)分车道，单规则job按(job_id, "")互斥；与_job_has_active_run粒度完全一致。
 # 函数用途: 返回一条调度运行的单飞互斥车道键。
 def _run_lane_key(run):
-    return str(run["job_id"]), str(run.get("rule_id") or "")
+    return str(run.get("job_id") or ""), str(run.get("rule_id") or "")
 
 
 # LLM: 只比较同车道，绝不以owner串行化或跨独立rule误拦；旧多wake按原时间/ID选唯一候选，正在执行的记录始终优先。
@@ -2492,8 +2700,9 @@ def _run_lane_key(run):
 def _job_run_blocker(repository, store, run):
     lane = _run_lane_key(run)
     peers = [parsed for raw in store["runs"].values()
-             if (parsed := repository._parse_run(raw)[0]) is not None
-             and _run_lane_key(parsed) == lane and parsed["run_id"] != run["run_id"]]
+             if isinstance(raw, Mapping) and _run_lane_key(raw) == lane
+             and (parsed := repository._parse_run(raw)[0]) is not None
+             and parsed["run_id"] != run["run_id"]]
     active = [peer for peer in peers if peer["status"] != "queued"]
     if active:
         return min(active, key=_run_order)
@@ -2973,6 +3182,29 @@ def _job_sort_time(job) -> float:
     except (TypeError, ValueError):
         return 1e30
     return value if math.isfinite(value) else 1e30
+
+
+def _raw_job_due(row, now):
+    if not isinstance(row, Mapping) or row.get("status") != "active":
+        return False
+    try:
+        return 0 < float(row.get("next_run_at") or 0) <= now and float(row.get("backoff_until") or 0) <= now
+    except (TypeError, ValueError):
+        return False
+
+
+def _raw_due_rule_keys(jobs, now):
+    for job_id, job in jobs.items():
+        if not _raw_job_due(job, now):
+            continue
+        next_run = float(job["next_run_at"])
+        rules = job.get("rules")
+        if rules is None:
+            yield next_run, job_id, ""
+        elif isinstance(rules, (list, tuple)):
+            for rule in rules:
+                if isinstance(rule, Mapping) and isinstance(rule.get("id"), str):
+                    yield next_run, job_id, rule["id"]
 
 
 def _select_waiting_runs(runs: list[dict[str, object]]) -> list[dict[str, object]]:

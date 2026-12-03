@@ -26,7 +26,6 @@ if TYPE_CHECKING:
 class CollaborationCoordinatorPolicy:
     urgent_min_evidence_packets: int = 1
     normal_min_evidence_packets: int = 2
-    deadline_closes_case: bool = True
 
 
 @dataclass(frozen=True)
@@ -150,8 +149,6 @@ def _should_close_case(priority, status, policy, now: float) -> bool:
     )
     if evidence_count >= max(0, min_evidence):
         return True
-    if not policy.deadline_closes_case:
-        return False
     requests = [
         item
         for item in status.get("requests", [])

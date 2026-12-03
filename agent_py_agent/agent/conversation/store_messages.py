@@ -32,8 +32,8 @@ from .message_scan import (
     TranscriptReader,
     cold_message_lookup,
     complete_message_offset,
-    find_message_dedupe,
     message_source_changed,
+    prepare_message_dedupe,
     published_message_append,
     read_message_page,
     recover_transcript_transition,
@@ -618,6 +618,7 @@ class MessageStore:
         # 私有追加：0600/0700，存量宽权限消息账本下次写入即收紧；内容逐字节不变。
         path = self.storage.message_path(thread.thread_id)
         with locked_json_path(path):
+            self._require_thread(thread.thread_id)
             manifest = recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
             with published_message_append(path, entry, manifest=manifest):
@@ -636,34 +637,46 @@ class MessageStore:
             raise ValueError("thread_id and dedupe_key are required")
         path = self.storage.message_path(thread_id)
         transition = path.with_name(f".{path.name}.append-once")
-        with locked_file_transition(transition), locked_json_path(path):
-            manifest = recover_transcript_transition(path)
-            _seal_torn_jsonl_tail(path)
+        for _ in range(3):
             try:
-                existing = find_message_dedupe(path, key, persist=True)
+                observed = prepare_message_dedupe(path, key)
             except DataCorruptionError:
                 raise
             except Exception as exc:
                 raise DataCorruptionError("conversation transcript is unreadable",
                                           record_family="conversation.messages", invariant="decodable_dedupe_transcript",
                                           record_key=f"thread:{thread_id}") from exc
-            if existing is not None:
-                if existing.role != str(request.get("role") or "") or existing.content != str(
-                    request.get("content") or ""
-                ):
-                    raise DataCorruptionError(
-                        f"conversation message dedupe key reused with different input: {key}"
-                    )
-                return existing
-            metadata = request.get("metadata")
-            request = {
-                **request,
-                "metadata": {
-                    **(metadata if isinstance(metadata, dict) else {}),
-                    "dedupe_key": key,
-                },
-            }
-            entry = self._append_unlocked(request, manifest=manifest, dedupe_key_checked=key)
+            if observed is None:
+                continue
+            with locked_file_transition(transition), locked_json_path(path):
+                if not observed.source_is_current(path):
+                    continue
+                manifest = recover_transcript_transition(path)
+                _seal_torn_jsonl_tail(path)
+                if not observed.is_current(path, manifest):
+                    continue
+                existing = observed.existing
+                if existing is not None:
+                    if existing.role != str(request.get("role") or "") or existing.content != str(
+                        request.get("content") or ""
+                    ):
+                        raise DataCorruptionError(
+                            f"conversation message dedupe key reused with different input: {key}"
+                        )
+                    return existing
+                metadata = request.get("metadata")
+                request = {
+                    **request,
+                    "metadata": {
+                        **(metadata if isinstance(metadata, dict) else {}),
+                        "dedupe_key": key,
+                    },
+                }
+                entry = self._append_unlocked(request, manifest=manifest, dedupe_key_checked=key)
+                break
+        else:
+            raise ConversationHistoryChanged(
+                "TRANSCRIPT_DEDUPE_SOURCE_CHANGED: append not_started; retry with the original dedupe key")
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 

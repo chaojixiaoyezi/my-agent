@@ -43,7 +43,11 @@ from ..native_tool_protocol import (
     resolve_native_tools,
 )
 from ..runtime.context_compactor import runtime_compact_policy
-from ..tool_request_projection import ToolLoopRequestProjection, compact_request_source_supported
+from ..tool_request_projection import (
+    ToolLoopRequestProjection,
+    bind_native_request_wire,
+    compact_request_source_supported,
+)
 from .context_calibration_carry import read_owner_ratio, record_owner_ratio
 from .usage import provider_visible_input_token_usage
 
@@ -794,28 +798,40 @@ def _model_visible_context_components(
     # LLM: 闭包只保留本次key的输入，等待期间不重新取可变params的消息集合。
     # 函数用途: 延迟执行同键的昂贵组件计量。
     def compute():
-        return _estimate_visible_components(params, (projection, history, guidance, already_forwarded), fingerprint)
+        return _estimate_visible_components(agent, params, (projection, history, guidance, already_forwarded), fingerprint)
     return memo.evaluate(key, compute) if memo is not None else compute()
 
 
 # LLM: 延迟native消息投影到冷miss，计算使用生成key的同一输入；只有纯计量结果进入memo。
 # 函数用途: 沿原组件估算器计算一次可见上下文。
-def _estimate_visible_components(params, prepared, fingerprint):
+def _estimate_visible_components(agent, params, prepared, fingerprint):
     projection, history, guidance, already_forwarded = prepared
     native = projection.messages is not None
     if native:
-        from ..tool_ir_history import project_native_provider_messages
-
-        messages = project_native_provider_messages(
-            history, prior_messages=getattr(params, "provider_history_messages", None),
-            tool_context=getattr(params, "tool_context", None), forwarded_guidance=already_forwarded, copy_prior=False,
-        )
-        projection = fast_replace(projection, messages=messages)
+        projection = _complete_live_wire_projection(agent, params, projection, history, already_forwarded)
     current, components = projected_model_context_components(
         projection, pending_runtime_guidance=guidance, media_token_reserve=media_token_reserve() if native else 0,
     )
     protocol = "native" if native else "text"
     return protocol, current, components, fingerprint
+
+
+def project_live_native_request(agent: object, params: object, prompt: str) -> ToolLoopRequestProjection:
+    """轮内候选按当前完整待发消息和同一适配器取得展示证明。"""
+    projection, history, _guidance, forwarded = _model_visible_request_projection(
+        agent, params, prompt, bind_surface=False,
+    )
+    return _complete_live_wire_projection(agent, params, projection, history, forwarded)
+
+
+def _complete_live_wire_projection(agent, params, projection, history, forwarded):
+    from ..tool_ir_history import project_native_provider_messages
+
+    messages = project_native_provider_messages(
+        history, prior_messages=getattr(params, "provider_history_messages", None),
+        tool_context=getattr(params, "tool_context", None), forwarded_guidance=forwarded, copy_prior=False,
+    )
+    return bind_native_request_wire(agent, params, fast_replace(projection, messages=messages, wire_view=None))
 
 
 # LLM: 与完整计量共用准备入口和稳定指纹；空messages只是native标志，不读取或转换prior历史，不触发token估算。
@@ -827,7 +843,7 @@ def _model_visible_surface_fingerprint(agent: object, params: object | None, pro
 
 # LLM: 仅冻结轻量提示/工具事实和浅IR列表；真实消息清扫延迟到memo未命中，和发送共用原引导、ToolChoice及动态状态来源。
 # 函数用途: 复用同轮prompt/IR纯投影后准备请求表面，工具选择与动态引导仍每次获取。
-def _model_visible_request_projection(agent: object, params: object | None, prompt: object):
+def _model_visible_request_projection(agent: object, params: object | None, prompt: object, *, bind_surface=True):
     system_instruction = provider_system_instruction(getattr(agent, "backend", None))
     if not native_tool_use_active(params):
         projection = ToolLoopRequestProjection(
@@ -853,8 +869,10 @@ def _model_visible_request_projection(agent: object, params: object | None, prom
     tools = tools_for_choice(available_tools, choice)
     projection = ToolLoopRequestProjection(
         "ready", provider_prompt=projected_prompt, system_instruction=system_instruction,
-        messages=[], tools=tools or None, tool_choice=choice,
+        messages=[], tools=tools or None, tool_choice=choice, available_tools=tuple(available_tools or ()),
     )
+    if bind_surface:
+        projection = bind_native_request_wire(agent, params, projection)
     return projection, history, guidance, already_forwarded
 
 
@@ -1017,6 +1035,24 @@ def _context_estimate_key(params, projection, history, guidance, forwarded, surf
 def request_projection_surface_fingerprint(agent: object, projection: ToolLoopRequestProjection) -> str:
     native = projection.messages is not None
     provider_prompt = projection.provider_prompt
+    if projection.wire_view is not None:
+        wire = projection.wire_view
+        payload = wire.payload
+        layout = prompt_cache_layout(provider_prompt)
+        stable_prompt = (
+            (layout.stable_prefix, layout.stable_user_prefix) if layout is not None else provider_prompt
+        )
+        fingerprint = {
+            **_tokenizer_identity_payload(agent, "native"),
+            "system": payload.get("system", projection.system_instruction),
+            "instructions": payload.get("instructions"),
+            "adjunct": stable_prompt,
+            "tools_digest": wire.tools_digest,
+            "choice": payload.get("tool_choice"),
+            "parallel_tool_calls": payload.get("parallel_tool_calls"),
+            "cache_key": payload.get("prompt_cache_key"),
+        }
+        return hashlib.sha256(hot_json.dumps(fingerprint, ensure_ascii=False, compact=True).encode()).hexdigest()
     return _stable_context_surface_fingerprint(
         agent,
         protocol="native" if native else "text",
@@ -1055,9 +1091,22 @@ def projected_model_context_components(
     }
     media_weight = 0
     if native:
+        wire = projection.wire_view
+        messages = projection.messages
         tools = projection.tools or []
-        payload.update(messages=projection.messages, tools=tools)
-        message_weight = estimate_tokens(projection.messages) if projection.messages else 0
+        if wire is not None:
+            provider_payload = wire.payload
+            tools = list(wire.tools)
+            messages = provider_payload.get("messages", provider_payload.get("input", ()))
+            # 发送适配器已把 system 和 prompt 放进 provider 的实际字段，计量时只算一次。
+            payload = {key: provider_payload[key] for key in
+                       ("system", "instructions", "messages", "input", "tools", "tool_choice", "parallel_tool_calls")
+                       if key in provider_payload}
+            fixed_prompt = {key: value for key, value in payload.items() if key in ("system", "instructions")}
+            weights["prompt_tokens"] = estimate_tokens(fixed_prompt) if fixed_prompt else 0
+        else:
+            payload.update(messages=messages, tools=tools)
+        message_weight = estimate_tokens(messages) if messages else 0
         guidance_weight = (
             min(message_weight, estimate_tokens(pending_runtime_guidance)) if pending_runtime_guidance else 0
         )

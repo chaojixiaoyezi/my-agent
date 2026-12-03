@@ -17,6 +17,7 @@ from ...common.owner_write_errors import ToolWriteContextUnavailable
 from ...concurrency.interrupt import is_interrupted
 from ...conversation.agent_thread import (
     AgentThreadTurnInput,
+    append_subagent_thread_commentary,
     append_subagent_thread_result,
     ensure_subagent_thread,
     prepare_subagent_thread_turn,
@@ -311,7 +312,7 @@ def _run_subagent_conversation_turn(
     thread = ensure_subagent_thread(getattr(agent, "subagents", None), task)
     if thread is None:
         raise RuntimeError("subagent ConversationStore is unavailable")
-    transcript_sink = _open_subagent_transcript_sink(agent, task, thread, conversation_turn_id)
+    transcript_sink = _open_subagent_transcript_sink(agent, task, thread, turn)
     compact_progress = (
         transcript_sink.write_conversation_compact_progress
         if transcript_sink is not None
@@ -521,7 +522,7 @@ def _compact_subagent_overflowing_turn(
 # LLM: Public display setup is explicitly best effort and must remain separate from
 # child authority. Keep the stable request identity tied to the exact run/attempt.
 # 函数用途: 为本次子代理尝试建立公开过程流；展示存储不可用时安静降级，不中断真实任务。
-def _open_subagent_transcript_sink(agent, task: object, current, attempt_id: str):
+def _open_subagent_transcript_sink(agent, task: object, current, turn: AgentThreadTurnInput):
     from ...conversation.agent_transcript import (
         append_agent_transcript_event,
         begin_agent_transcript_turn,
@@ -537,9 +538,11 @@ def _open_subagent_transcript_sink(agent, task: object, current, attempt_id: str
             request_id=begin_agent_transcript_turn(
                 agent,
                 run_id=run_id,
-                attempt_id=attempt_id,
+                attempt_id=turn.turn_id or turn.attempt_id,
             ),
             event_writer=append_agent_transcript_event,
+            child_commentary_writer=partial(append_subagent_thread_commentary, agent, task,
+                thread_id=current.thread_id, attempt_id=turn.attempt_id, turn_id=turn.turn_id),
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         return None

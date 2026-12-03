@@ -6,15 +6,16 @@ import json
 import math
 import os
 import stat
+from contextlib import ExitStack
 from pathlib import Path
 
 from ..common.json_io import locked_json_path
+from ..common.nofollow_fs import unlink_file_beneath
 from ..user_space.storage_lanes import (
     STORAGE_LANE_CURSOR_MAX_BYTES,
     StorageLaneRequest,
     lane_cycle_generation,
     lane_directory_entry,
-    owner_conversation_roots,
 )
 from .hamt_reachability import (
     HAMT_MARK_MAX_NODES,
@@ -28,6 +29,12 @@ from .hamt_reachability import (
     mark_reachable_nodes,
 )
 from .message_scan import transcript_manifest
+from .transcript_position_index import (
+    quiesce_transcript_derived,
+    transcript_derived_hot,
+    transcript_derived_paths,
+    transcript_derived_stamp,
+)
 
 # 同时保留独立宽限证明的线程数上限，避免串行等待七天且保持游标有界。
 TRANSCRIPT_INDEX_PENDING_MAX_COUNT = 48
@@ -129,14 +136,13 @@ def _try_thread(work, messages, tid, pending, *, discovered=False):
 
 # LLM: 旧单线程字典只迁移形状，不重置 marked_at；root 必须匹配本所有者本次发现的规范消息根。
 # 函数用途: 读取有界且按会话根区分身份的待清扫证明。
-def _pending_rows(work, cursor, roots):
+def _pending_rows(work, cursor, runtime):
     home = work.request.home
-    root_keys = [str(root.relative_to(home.owner_home_dir)) for root in roots]
     rows = cursor.get("pending", [])
     if isinstance(rows, dict):
         index = cursor["root_index"]
-        if index < len(root_keys):
-            rows = [{**rows, "root": root_keys[index]}]
+        if index == 0:
+            rows = [{**rows, "root": "conversations"}]
         else:
             rows = []
             work.skip("pending_root_gone")
@@ -164,7 +170,7 @@ def _pending_rows(work, cursor, roots):
             work.skip("pending_invalid")
             continue
         seen.add((root, tid))
-        if root not in root_keys:
+        if not _valid_conversation_root(root, runtime):
             work.skip("pending_root_gone")
             continue
         try:
@@ -197,6 +203,147 @@ def _append_pending(work, cursor, pending, row):
     return True
 
 
+
+_TRANSCRIPT_ORPHAN_GRACE_SECONDS = 24 * 60 * 60
+
+
+def _workspace_runtime(home):
+    try:
+        return (*Path(home.owner_workspace_dir).relative_to(home.owner_home_dir).parts, "runtime", "workspaces")
+    except ValueError:
+        return None
+
+
+def _valid_name(value):
+    return (isinstance(value, str) and value not in {"", ".", ".."}
+            and not any(part in value for part in ("/", "\\", "\x00")))
+
+
+def _valid_conversation_root(value, runtime):
+    if value == "conversations":
+        return True
+    if not isinstance(value, str) or runtime is None:
+        return False
+    parts = Path(value).parts
+    return (len(parts) == len(runtime) + 2 and parts[:-2] == runtime
+            and _valid_name(parts[-2]) and parts[-1] == "conversations")
+
+
+def _next_conversation(work, cursor, runtime):
+    owner = Path(work.request.home.owner_home_dir)
+    if cursor["root_index"] == 0:
+        return owner / "conversations"
+    if runtime is None:
+        return None
+    while "scope" not in cursor:
+        if work.exhausted():
+            raise _BudgetExceeded("workspace scope discovery")
+        name, resume, visited, complete = lane_directory_entry(
+            owner, runtime, cursor.get("scope_directory", {}), require_dir_fd=os.name != "nt")
+        work.items += visited
+        if complete:
+            return None
+        cursor["scope_directory"] = resume
+        if _valid_name(name):
+            scope = owner.joinpath(*runtime, name)
+            try:
+                _owner_path(work.request.home, scope)
+            except (FileNotFoundError, NotADirectoryError):
+                continue
+            except OSError:
+                work.error("transcript_scope_incomplete", str(scope.relative_to(owner)))
+                continue
+            cursor["scope"] = name
+    return owner.joinpath(*runtime, cursor["scope"], "conversations")
+
+
+def _finish_conversation(cursor):
+    cursor.pop("thread", None)
+    cursor.pop("scope", None)
+    cursor.pop("derived_directory", None)
+    cursor.pop("derived_candidate", None)
+    cursor.pop("archive_done", None)
+    cursor.setdefault("scope_directory", {})
+    cursor.update(root_index=1, after="", directory={})
+
+
+def _exists(path):
+    try:
+        path.lstat()
+        return True
+    except FileNotFoundError:
+        return False
+
+
+def _derived_orphan_proof(hot, thread, cutoff):
+    if _exists(hot) or _exists(thread) or _exists(hot.with_suffix(".manifest.json")):
+        return {}
+    proof = {}
+    for member in transcript_derived_paths(hot):
+        info = transcript_derived_stamp(member)
+        if info is None:
+            continue
+        if info.st_mtime >= cutoff:
+            return {}
+        proof[member] = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+    return proof
+
+
+def _try_derived_orphan(work, hot):
+    owner = Path(work.request.home.owner_home_dir)
+    thread = hot.parent.parent / "threads" / f"{hot.stem}.json"
+    cutoff = work.request.now - _TRANSCRIPT_ORPHAN_GRACE_SECONDS
+    try:
+        if _exists(thread.parent):
+            _owner_path(work.request.home, thread.parent)
+        proof = _derived_orphan_proof(hot, thread, cutoff)
+        if not proof:
+            return
+        with ExitStack() as locks:
+            locks.enter_context(locked_json_path(hot, blocking=False, birth_commit=work.request.run_write))
+            if _exists(thread.parent):
+                _owner_path(work.request.home, thread.parent)
+                locks.enter_context(locked_json_path(thread, blocking=False, birth_commit=work.request.run_write))
+            locks.enter_context(quiesce_transcript_derived(hot))
+            if _derived_orphan_proof(hot, thread, cutoff) != proof:
+                work.skip("transcript_derived_changed")
+                return
+            for member, identity in proof.items():
+                work.request.run_write(lambda member=member: unlink_file_beneath(owner, member.relative_to(owner).parts))
+                work.deleted += 1
+                work.freed += identity[2]
+    except BlockingIOError:
+        work.skip("transcript_derived_busy")
+    except (OSError, ValueError):
+        work.error("transcript_derived_orphan_unreadable", str(hot.relative_to(owner)))
+
+
+def _sweep_derived(work, cursor, messages):
+    owner = Path(work.request.home.owner_home_dir)
+    parts = messages.relative_to(owner).parts
+    while not work.exhausted():
+        candidate = cursor.pop("derived_candidate", None)
+        if candidate is None:
+            name, resume, visited, complete = lane_directory_entry(
+                owner, parts, cursor.get("derived_directory", {}), require_dir_fd=os.name != "nt")
+            if complete:
+                return True
+            work.items += visited
+            cursor["derived_directory"] = resume
+            hot = transcript_derived_hot(messages / name) if _valid_name(name) else None
+            if hot is None:
+                continue
+            if work.exhausted():
+                cursor["derived_candidate"] = hot.name
+                return False
+        elif _valid_name(candidate) and candidate.endswith(".jsonl"):
+            hot = messages / candidate
+            work.items += 1
+        else:
+            continue
+        _try_derived_orphan(work, hot)
+    return False
+
 # LLM: pending 独立计时，等待项不占据发现续点；轮次完成与宽限/逐线程错误分开表达。
 # 函数用途: 对本所有者各规范会话根执行一个可续跑的消息索引维护片。
 def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
@@ -209,6 +356,16 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
     }
     if request.cursor.get("scan_incomplete") is True:
         cursor["scan_incomplete"] = True
+    for field in ("scope_directory", "derived_directory"):
+        if isinstance(request.cursor.get(field), dict):
+            cursor[field] = request.cursor[field]
+    for field in ("scope", "derived_candidate"):
+        if _valid_name(request.cursor.get(field)):
+            cursor[field] = request.cursor[field]
+    if request.cursor.get("archive_done") is True:
+        cursor["archive_done"] = True
+    if cursor["root_index"] and "scope_directory" not in cursor and "scope" not in cursor:
+        cursor["root_index"] = 0
     tid = request.cursor.get("thread")
     if isinstance(tid, str) and tid and Path(tid).name == tid and tid not in {".", ".."}:
         cursor["thread"] = tid
@@ -220,15 +377,11 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
     if request.budget.exhausted():
         return work.receipt(cursor, False, "budget_exhausted")
     try:
-        roots = owner_conversation_roots(request.home)
-        pending = _pending_rows(work, cursor, roots)
+        runtime = _workspace_runtime(request.home)
+        pending = _pending_rows(work, cursor, runtime)
         cursor["pending"] = pending
         if "after" in request.cursor and "directory" not in request.cursor:
             cursor["root_index"] = 0
-        messages_by_root = {
-            str(root.relative_to(request.home.owner_home_dir)): root / "messages"
-            for root in roots
-        }
         processed = set()
         resume = work.sweep_state and work.sweep_state["namespace"]
         ordered = sorted(pending, key=lambda row: (
@@ -244,7 +397,7 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
             if work._allowance_used and work.exhausted():
                 return work.receipt(cursor, False, "budget_exhausted")
             phase_two_ran = True
-            messages = messages_by_root[row["root"]]
+            messages = Path(request.home.owner_home_dir) / row["root"] / "messages"
             status, replacement = _try_thread(work, messages, row["tid"], row)
             if status in {"lock_busy", "budget_exhausted"}:
                 return work.receipt(cursor, False, status)
@@ -253,26 +406,23 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
                 pending.remove(row)
             elif work.sweep_state is not None:
                 return work.receipt(cursor, False, "budget_exhausted")
-        while cursor["root_index"] < len(roots):
-            conversation = roots[cursor["root_index"]]
+        while (conversation := _next_conversation(work, cursor, runtime)) is not None:
             try:
                 messages = _owner_path(request.home, conversation / "messages")
             except FileNotFoundError:
-                cursor.pop("thread", None)
-                cursor.update(root_index=cursor["root_index"] + 1, after="", directory={})
+                _finish_conversation(cursor)
                 continue
             except OSError:
                 work.error("transcript_index_incomplete", "messages")
                 cursor["scan_incomplete"] = True
                 work.sweep_state = None
-                cursor.pop("thread", None)
-                cursor.update(root_index=cursor["root_index"] + 1, after="", directory={})
+                _finish_conversation(cursor)
                 continue
             root_key = str(conversation.relative_to(request.home.owner_home_dir))
             known = processed | {(row["root"], row["tid"]) for row in pending}
             archive = messages / "archive"
             parts = archive.relative_to(request.home.owner_home_dir).parts
-            while True:
+            while not cursor.get("archive_done"):
                 if (work.items or work._allowance_used) and work.exhausted():
                     return work.receipt(cursor, False, "budget_exhausted")
                 tid = cursor.get("thread")
@@ -281,6 +431,8 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
                         Path(request.home.owner_home_dir), parts, cursor["directory"], require_dir_fd=os.name != "nt",
                     )
                     if complete:
+                        cursor["archive_done"] = True
+                        cursor["directory"] = {}
                         break
                     work.items += visited
                     cursor["directory"] = resume
@@ -302,7 +454,10 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
                 if work.sweep_state is not None:
                     return work.receipt(cursor, False, "budget_exhausted")
                 cursor.pop("thread", None)
-            cursor.update(root_index=cursor["root_index"] + 1, after="", directory={})
+            if not _sweep_derived(work, cursor, messages):
+                return work.receipt(cursor, False, "budget_exhausted")
+            _finish_conversation(cursor)
+        cursor.pop("scope_directory", None)
         covered = not cursor.pop("scan_incomplete", False)
         cursor.update(root_index=0, after="", directory={}, cycle_generation=lane_cycle_generation(cursor, wrapped=covered))
         if not pending:
@@ -310,6 +465,8 @@ def maintain_transcript_index_lane(request: StorageLaneRequest) -> dict:
         return work.receipt(
             cursor, True, "reachability_incomplete" if work.errors or not covered else ""
         )
+    except _BudgetExceeded:
+        return work.receipt(cursor, False, "budget_exhausted")
     except BlockingIOError:
         work.skip("lock_busy")
         return work.receipt(cursor, False, "lock_busy")
