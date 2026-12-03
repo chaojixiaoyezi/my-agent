@@ -173,7 +173,7 @@ def test_running_writer_prevents_handoff_even_with_legacy_force(context):
     def writer():
         with restart_gate.tool_execution_admission(label={"operation_id": "write-original"}):
             writing.set()
-            assert release.wait(2.)
+            assert release.wait(10.)
 
     owner = threading.Thread(target=writer)
     owner.start()
@@ -188,7 +188,8 @@ def test_running_writer_prevents_handoff_even_with_legacy_force(context):
         assert not drain["service_cleanup_started"]
     finally:
         release.set()
-        owner.join(2.)
+        owner.join(5.)
+    assert not owner.is_alive()
 
 
 @pytest.mark.parametrize("wrong_birth", [False, True])

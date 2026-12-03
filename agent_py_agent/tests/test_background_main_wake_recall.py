@@ -12,6 +12,7 @@ from __future__ import annotations
 import hashlib
 import sqlite3
 import threading
+import time
 from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -251,6 +252,15 @@ def test_wake_summary_delivered_to_feishu(tmp_path) -> None:
 
 # ---------- 端到端:后台值守 tick scoped owner 并投递(断裂A + B) ----------
 
+def _drive_background_ticks(supervisor, observed, *, timeout=15):
+    deadline = time.monotonic() + timeout
+    while time.monotonic() < deadline:
+        if observed(supervisor.tick()):
+            return True
+        time.sleep(.01)
+    return False
+
+
 def test_supervisor_ticks_scoped_owner_wake_and_delivers(tmp_path) -> None:
     from agent_py_agent.agent.gateway_parts.request_worker import _owner_pool
     from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor
@@ -291,15 +301,13 @@ def test_supervisor_ticks_scoped_owner_wake_and_delivers(tmp_path) -> None:
     supervisor = _BackgroundMainSupervisor(context)
     adapter = _RecordingFeishuAdapter()
     _register_recording_adapter(supervisor._channels, adapter)  # 替身,免真发飞书
-    supervisor.tick()  # 提交 owner tick(整合已并行化:每 owner 的 tick 丢线程池异步跑,不阻塞)
-    import concurrent.futures as _cf
-
-    _cf.wait(list(supervisor._inflight.values()), timeout=15)  # 等后台 owner tick 真跑完(生产靠多轮 tick 异步收割)
-    ran = supervisor.tick()  # 下一轮 tick 收割完成的 owner 整合报告
-
-    assert ran is True  # 收割到 owner 整合报告
-    assert not scoped.conversation_store.wakes.pending()  # 断裂A:scoped owner 唤醒被消费
-    assert adapter.sent and adapter.sent[0][0] == "ou_open_id_1"  # 断裂B:汇总主动外呼到该飞书用户
+    try:
+        # 规划按拍续进，等真实 owner 报告被收割。
+        assert _drive_background_ticks(supervisor, bool)
+        assert not scoped.conversation_store.wakes.pending()
+        assert adapter.sent and adapter.sent[0][0] == "ou_open_id_1"
+    finally:
+        supervisor.shutdown()
 
 
 def test_supervisor_single_owner_only_ticks_base(tmp_path) -> None:
@@ -583,7 +591,7 @@ def test_real_scheduler_runs_two_background_threads_for_same_owner(tmp_path) -> 
     from agent_py_agent.cli.models import GatewayRunContext
 
     first_started = threading.Event()
-    release_first = threading.Event()
+    release_models = threading.Event()
     second_started = threading.Event()
 
     class BlockingFirstBackend:
@@ -597,11 +605,8 @@ def test_real_scheduler_runs_two_background_threads_for_same_owner(tmp_path) -> 
             with self._lock:
                 self._calls += 1
                 call = self._calls
-            if call == 1:
-                first_started.set()
-                release_first.wait(5)
-            else:
-                second_started.set()
+            (first_started if call == 1 else second_started).set()
+            assert release_models.wait(20)
             return ModelResponse(text=f"background-{call}", backend=self.name)
 
     agent = SimpleAgent(
@@ -654,12 +659,10 @@ def test_real_scheduler_runs_two_background_threads_for_same_owner(tmp_path) -> 
     supervisor._sync_owner_schedulers = lambda: None
     supervisor._run_due_curators = lambda: None
     try:
-        assert supervisor.tick() is False
-        assert first_started.wait(1)
-        assert second_started.wait(1)
+        assert _drive_background_ticks(supervisor, lambda _: first_started.is_set() and second_started.is_set())
         assert len(supervisor._active_threads_for_owner("base")) == 2
     finally:
-        release_first.set()
+        release_models.set()
         supervisor.shutdown()
 
 
