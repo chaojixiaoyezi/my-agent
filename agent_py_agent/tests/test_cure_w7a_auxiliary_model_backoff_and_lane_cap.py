@@ -27,6 +27,7 @@ from agent_py_agent.agent.memory_store.curator_state import (
     CuratorSuccessCommit,
     MemoryCuratorStateStore,
 )
+from agent_py_agent.agent.settings.auxiliary_model_selection import AUXILIARY_MODEL_OPERATIONS
 from agent_py_agent.agent.settings.curator_profile import (
     auxiliary_profile_cooldown_remaining,
     clear_auxiliary_profile_cooldown,
@@ -34,9 +35,6 @@ from agent_py_agent.agent.settings.curator_profile import (
     record_auxiliary_profile_failure,
 )
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
-from agent_py_agent.agent.settings.thread_model_selection import (
-    AUXILIARY_MODEL_OPERATIONS,
-)
 from agent_py_agent.cli.gateway_lane_retry import (
     _MAX_HEADLESS_CONSECUTIVE_RETRY_COUNT,
     BackgroundLaneRetry,
