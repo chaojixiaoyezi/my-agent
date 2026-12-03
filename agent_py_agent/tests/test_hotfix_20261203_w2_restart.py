@@ -89,8 +89,10 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
         assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False) is None
         control.stop()
         assert item.restart_parked and item.draining
+        # 这个 future 和 observe 均在本线程构造，不会自行退出。直接观察原阻塞，
+        # 保留本次用例给最终证明的时间；真实关闭等待由其他回归覆盖。
         final = handover.finalize_restart_cleanup(context, marker, {
-            "drain_complete": False, "background_blockers": control.wait(), "alive_threads": [],
+            "drain_complete": False, "background_blockers": control.blockers(), "alive_threads": [],
         }, proof_deadline=report["final_proof_deadline"])
         assert final["status"] == "safe_background_handoff" and final["handover_allowed"]
         assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
@@ -221,7 +223,7 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
             marker = report["restart"]
             control.stop()
             finalized = handover.finalize_restart_cleanup(context, marker, {
-                "drain_complete": False, "alive_threads": [], "background_blockers": control.wait(),
+                "drain_complete": False, "alive_threads": [], "background_blockers": control.blockers(),
             }, proof_deadline=report["final_proof_deadline"])
             assert finalized["handover_allowed"], finalized["unresolved_operation_refs"]
         return wrong_birth
