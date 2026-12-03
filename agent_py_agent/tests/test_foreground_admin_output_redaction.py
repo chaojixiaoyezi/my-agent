@@ -3,6 +3,7 @@ import subprocess
 import sys
 from dataclasses import dataclass, field
 
+from agent_py_agent.agent.settings.defaults import default_config_int
 from agent_py_agent.agent.settings.secret_ref import (
     HostCredentialSnapshot,
     configured_credential_snapshot,
@@ -38,6 +39,20 @@ def test_snapshot_sources_are_declared_bounded_private(tmp_path, monkeypatch):
     source.write_text('x' * 65)
     large = configured_credential_snapshot(Config('file:' + str(source)))
     assert large.unavailable_sources[0].reason_code == 'CREDENTIAL_SOURCE_TOO_LARGE'
+
+
+def test_partial_credential_schema_uses_tool_read_bound(tmp_path):
+    @dataclass
+    class CredentialSchema:
+        credential: str = field(metadata={"secret_ref": True})
+
+    source = tmp_path / "secret"
+    source.write_text("x" * (default_config_int("tool_read_max_chars") + 1))
+    snapshot = configured_credential_snapshot(CredentialSchema(f"file:{source}"))
+    assert snapshot.coverage == "partial"
+    assert snapshot.secret_values == ()
+    assert snapshot.declared_source_paths == (source.resolve(),)
+    assert snapshot.unavailable_sources[0].reason_code == "CREDENTIAL_SOURCE_TOO_LARGE"
 
 
 def test_every_stream_split_and_original_coordinate_window():

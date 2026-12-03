@@ -8,6 +8,8 @@ from collections.abc import Callable, Mapping
 from dataclasses import fields
 from functools import lru_cache
 
+DEFAULT_TOOL_READ_MAX_CHARS = 16_000
+
 FEISHU_LOGIN_USERNAME_POLICIES = ("required", "on_unlock", "optional")
 
 

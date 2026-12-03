@@ -18,6 +18,8 @@ from collections.abc import Mapping
 from dataclasses import dataclass, field, fields, is_dataclass, replace
 from pathlib import Path
 
+from .config_field_metadata import DEFAULT_TOOL_READ_MAX_CHARS
+
 _ENV_PREFIX = "env:"
 _FILE_PREFIX = "file:"
 
@@ -151,7 +153,7 @@ def configured_credential_snapshot(config: object) -> HostCredentialSnapshot:
     values, unavailable, paths = set(), [], set()
     if not is_dataclass(config) or isinstance(config, type):
         return HostCredentialSnapshot(snapshot_error_code="CREDENTIAL_SNAPSHOT_UNAVAILABLE")
-    limit = max(1, int(getattr(config, "tool_read_max_chars", 100000)))
+    limit = max(1, int(getattr(config, "tool_read_max_chars", DEFAULT_TOOL_READ_MAX_CHARS)))
     sources = getattr(config, "config_sources", {}) or {}
     for item in fields(config):
         if not (item.metadata.get("secret_ref") or item.metadata.get("credential_environment_source")):

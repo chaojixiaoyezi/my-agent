@@ -41,6 +41,7 @@ from ..path_access_policy import (
 from ._memory_coercion import COMPACT_RECOVERY_PERCENT_RANGE
 from .config_diagnostics import ConfigParseDiagnostic
 from .config_field_metadata import (
+    DEFAULT_TOOL_READ_MAX_CHARS,
     FEISHU_LOGIN_USERNAME_POLICIES,
     _choice,
     _int_within,
@@ -433,7 +434,7 @@ class _ToolConfigFields:
     # 工具上下文保留条数与 PTL 自救重试次数已降为读取点旁的具名常量
     # （DEFAULT_MICROCOMPACT_KEEP_RECENT_COUNT / DEFAULT_PTL_RETRY_MAX_COUNT），不再是配置项（2026-09-28 参数减量）。
     tool_read_max_chars: int = field(
-        default=16_000,
+        default=DEFAULT_TOOL_READ_MAX_CHARS,
         metadata={
             "tunable_description": '单次读文件返回的最大字符数',
             "tunable_validate": _positive_int,
