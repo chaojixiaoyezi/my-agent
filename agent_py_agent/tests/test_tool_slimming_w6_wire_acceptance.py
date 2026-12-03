@@ -47,6 +47,7 @@ from agent_py_agent.agent.gateway_parts.business_api import (
 )
 from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_action_spec
 from agent_py_agent.agent.gateway_parts.business_artifacts_http import upload_artifact
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -156,7 +157,7 @@ def _make_business_agent(
     )
     agent = SimpleAgent(config, ws)
     if business_spaces_enabled:
-        agent.config.business_host_ports_enabled = True
+        wire_business_host_ports(agent)
         agent.business_operation_store = agent.tools.operation_store
         agent.business_approval_decider = lambda req_body, actor=None: {
             "approval_id": req_body["approval_id"],

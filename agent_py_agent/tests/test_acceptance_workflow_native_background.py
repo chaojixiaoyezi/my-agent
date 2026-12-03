@@ -12,6 +12,7 @@ from agent_py_agent.agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
 )
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     ToolOperationAuthorityRequest,
@@ -30,8 +31,7 @@ def authority(agent, params):
 
 def test_native_waiting_real_background_completion_and_resume(wire, monkeypatch):
     agent, client = wire
-    # 原宿主装配开关；不直接注入后台端口或改canonical任务。
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     add_echo_profile(agent)
     from agent_py_agent.agent.conversation.background_agents import BackgroundAgentService
     from agent_py_agent.agent.conversation.session_task_dispatch import SessionTaskDispatchError
@@ -171,7 +171,7 @@ def test_native_unknown_dispatch_reconciles_same_task_without_redispatch(wire, m
     from agent_py_agent.agent.workflows.agent_steps import WorkflowAgentSteps
 
     agent, client = wire
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     add_echo_profile(agent)
     space = client.call('spaces.create', {'name': 'unknown-dispatch'})['data']['space_id']
     calls = []
@@ -228,7 +228,7 @@ def test_native_waiting_cancellation_uses_real_exit_proof(wire, monkeypatch, run
     from agent_py_agent.agent.agent_core import _tool_loop_service as model_loop
 
     agent, client = wire
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     add_echo_profile(agent)
     reached, release, exited = Event(), Event(), Event()
     identities, generations = [], []
@@ -331,7 +331,7 @@ def test_native_cancel_host_lease_rejects_drift_before_mutation(wire, monkeypatc
     from agent_py_agent.agent.plugin_host.errors import HostAPIError
 
     agent, client = wire
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     add_echo_profile(agent)
     space = client.call('spaces.create', {'name': 'lease-guards'})['data']['space_id']
     definition = flow('lease-guards', [{'step_id': 'work', 'name': 'work', 'mode': 'agent_task',
@@ -383,10 +383,9 @@ def test_native_cancel_host_lease_rejects_drift_before_mutation(wire, monkeypatc
     assert agent.conversation_store.session_tasks.require(task_id) == task
 
 
-def test_native_background_explicit_disabled_host_ports_stays_unavailable(wire):
-    """完整宿主重用服务入口仍尊重显式关闭，不由HTTP投影自动打开执行端口。"""
+def test_native_background_unmounted_host_ports_stays_unavailable(wire):
+    """完整宿主重用服务入口时，HTTP 投影不为未挂载的宿主开放执行端口。"""
     agent, client = wire
-    agent.business_host_ports_enabled = False
     space = client.call('spaces.create', {'name': 'native-disabled'})['data']['space_id']
     definition = flow('native-disabled', [{'step_id': 'work', 'name': 'work', 'mode': 'agent_task',
         'on_error': 'fail', 'config': {'instruction': 'Synthetic disabled execution.'}}])

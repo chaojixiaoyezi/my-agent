@@ -107,23 +107,25 @@ class GatewayBusinessDomain:
         host.business_approval_decider = self.approve
         # 共享服务必须另行按owner绑定；绝不把main的Agent/执行器或跨owner业务实例复制进来。
         if getattr(getattr(base, 'home_paths', None), 'owner_id', None) == scoped_home.owner_id:
-            for name in ('business_reference_reader', 'business_active_references', 'business_governance',
-                         'business_background', 'business_capabilities', 'business_projection', 'business_subscriptions',
+            # 先取装配标记，再投影端口，避免把装配中的旧端口标为就绪。
+            for name in ('_business_host_ports_wired', 'business_reference_reader', 'business_active_references',
+                         'business_governance', 'business_background', 'business_capabilities',
+                         'business_projection', 'business_subscriptions',
                          'business_context_provider', 'workflow_engine_factory', 'workflow_agent_steps',
                          'business_space_reference_resolver', 'business_workflow_reference_reader',
-                         'task_business_context', '_business_host_ports_wired'):
+                         'task_business_context'):
                 if hasattr(base, name):
                     setattr(host, name, getattr(base, name))
-        from ..gateway_parts.business_host_ports import (
-            is_business_host_ports_enabled,
-            wire_business_host_ports,
-        )
-        if is_business_host_ports_enabled(base):
+        elif getattr(base, '_business_host_ports_wired', False):
+            from ..gateway_parts.business_host_ports import wire_business_host_ports
+
             wire_business_host_ports(host)
         key = (scoped_home.owner_id, str(scoped_home.owner_home_dir))
         services = self._services.get(key)
+        ports_wired = getattr(host, '_business_host_ports_wired', False)
         if (services is None or services.host.config is not base.config
                 or services.complete_host_wired != wired
+                or getattr(services.host, '_business_host_ports_wired', False) != ports_wired
                 or getattr(services.host, 'business_subscriptions', None) != getattr(host, 'business_subscriptions', None)
                 or services.spaces.enabled != bool(getattr(base.config, 'business_spaces_enabled', False))):
             services = BusinessServices(host)

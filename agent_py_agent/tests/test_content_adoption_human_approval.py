@@ -11,6 +11,7 @@ from agent_py_agent.agent.contracts.tool_approval import (
     build_tool_approval_request,
 )
 from agent_py_agent.agent.gateway_parts.business_api import local_business_context
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -34,7 +35,7 @@ def upload(agent, tmp_path, sid):
 
 
 def setup_adoption(agent, tmp_path):
-    agent.config.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     context, services = local_business_context(agent, model=True)
     actor = services.actor(context)
     sid = services.spaces.create({'name': '采用测试'}, actor=actor, idempotency_key='content-space-key')['space_id']

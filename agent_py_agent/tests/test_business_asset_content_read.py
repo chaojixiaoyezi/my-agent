@@ -15,6 +15,7 @@ from agent_py_agent.agent.gateway_parts.business_artifacts_http import (
     artifact_content,
     upload_artifact,
 )
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.tests.test_business_asset_version_freeze import approve
 from agent_py_agent.tests.test_business_model_tools import agent as agent
@@ -23,7 +24,7 @@ from agent_py_agent.tests.test_business_model_tools import agent as agent
 @pytest.fixture
 def material(agent, tmp_path, request):
     data = getattr(request, 'param', b'nonce-only-in-formal-upload\nvalue=137\n')
-    agent.config.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     context, services = api.local_business_context(agent, model=True)
     actor = services.actor(context)
     sid = services.spaces.create({'name': '正式正文测试'}, actor=actor, idempotency_key='reader-space-key-0001')['space_id']

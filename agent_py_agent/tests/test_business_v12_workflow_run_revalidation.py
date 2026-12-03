@@ -20,6 +20,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.conversation.business_context import resolve_workflow_run_context
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.workflows import concurrency_policy
 from agent_py_agent.agent.workflows import engine as workflow_engine
 from agent_py_agent.agent.workflows import run_store as workflow_run_store
@@ -938,7 +939,7 @@ def test_native_initial_202_cold_owner_maintenance(native, change, monkeypatch):
 
     server, agent = native
     if change == 'agent-step':
-        agent.business_host_ports_enabled = True
+        wire_business_host_ports(agent)
         add_echo_profile(agent)
     _policy_ports(agent, 'queue')
     home = agent.home_paths.owner_home_dir
@@ -981,6 +982,7 @@ import json
 import sys
 from pathlib import Path
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
@@ -990,7 +992,7 @@ root, workspace, space, change = sys.argv[1:]
 agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True, business_spaces_enabled=True,
                                memory_path='memory.jsonl', my_agent_home=root), Path(workspace))
 if change == 'agent-step':
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
 _policy_ports(agent, 'queue')
 server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
                            params=GatewayHTTPServerParams(agent=agent))

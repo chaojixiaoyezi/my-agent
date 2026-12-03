@@ -33,7 +33,7 @@ def tool(world, actor=None):
         register=lambda t: registered.__setitem__(t.model_spec.name, t),
     )
     host = SimpleNamespace(
-        config=SimpleNamespace(business_spaces_enabled=True, business_host_ports_enabled=False),
+        config=SimpleNamespace(business_spaces_enabled=True),
         home_paths=SimpleNamespace(
             owner_id=world.owner,
             owner_provider='local',

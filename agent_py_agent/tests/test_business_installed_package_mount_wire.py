@@ -34,12 +34,8 @@ def install_content(agent, name='mount-proof', *, enabled=True):
 
 
 def test_normal_http_installed_catalog_preview_and_apply_share_original_package(native):  # noqa: F811
-    from agent_py_agent.agent.gateway_parts.business_host_ports import (
-        is_business_host_ports_enabled,
-    )
-
     entry = install_content(native[1])
-    assert not is_business_host_ports_enabled(native[1])
+    assert not getattr(native[1], '_business_host_ports_wired', False)
     installation = native[1].home_paths.owner_home_dir / 'data/plugins/installations.json'
     before = installation.read_bytes()
     client = client_for(native, 'mount-proof')

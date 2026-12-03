@@ -15,7 +15,6 @@ from agent_py_agent.agent.gateway_parts.business_host_ports import (
     build_default_business_workflow_reference_reader,
     build_default_task_business_context,
     build_default_workflow_agent_steps,
-    is_business_host_ports_enabled,
     wire_business_host_ports,
 )
 from agent_py_agent.tests.test_business_v12_background_scheduling import (  # noqa: F401 - pytest fixture
@@ -24,12 +23,16 @@ from agent_py_agent.tests.test_business_v12_background_scheduling import (  # no
     ok,
 )
 from agent_py_agent.tests.test_business_v12_workflow_receipts import definition
+from agent_py_agent.tests.test_plugin_host_gateway_composition import (
+    production_call,
+    production_host,  # noqa: F401 - pytest fixture
+)
 
 
 # LLM: 验证 G4 原生动作就绪：未接线时不可用，接线后 spaces.archive + interfaces.* + assets.* 完整就绪。
 # 函数用途: 测试 G4 原生就绪状态与 allowed_actions / system.capabilities 的同步。
 def test_g4_native_host_ports_readiness_and_archive(native):  # noqa: F811
-    server, agent = native
+    _, agent = native
     space = ok(native, 'spaces.create', {'name': 'g4-space'}, idempotency_key='g4-space-create-00001')
     sid = space['space_id']
 
@@ -41,11 +44,8 @@ def test_g4_native_host_ports_readiness_and_archive(native):  # noqa: F811
     status, payload = call(native, 'interfaces.list', {'space_id': sid})
     assert status == 503 and payload['error']['code'] == 'HOST_NOT_READY'
 
-    # 2. 注入 WS-A1 原生业务端口
+    # 2. 重新请求时，现有服务必须识别真实接线变化。
     wire_business_host_ports(agent)
-    # 重置 services 缓存让新注入的端口生效
-    if hasattr(server, '_business_services'):
-        server._business_services.clear()
 
     supported_after = set(ok(native, 'system.capabilities')['supported_actions'])
     allowed_after = set(ok(native, 'spaces.get', {'space_id': sid})['allowed_actions'])
@@ -70,6 +70,44 @@ def test_g4_native_host_ports_readiness_and_archive(native):  # noqa: F811
     archive_res = ok(native, 'spaces.archive', {'space_id': sid}, idempotency_key='g4-space-archive-00001', expected_revision=space['revision'])
     assert archive_res['space']['state'] == 'archived'
     assert archive_res['blockers'] == []
+
+
+def test_plugin_business_ports_follow_mount_without_borrowing_other_owner(production_host):  # noqa: F811
+    from agent_py_agent.agent.plugin_host import composition
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner
+    from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
+
+    server, token, owner, _ = production_host
+    base = SimpleNamespace(config=AgentConfig(business_spaces_enabled=True),
+        home_paths=home_paths_with_owner(home_paths(owner.root), owner))
+    server.agent = base
+    domain = composition.business_port(server.plugin_host.composition.ports)
+    space = production_call(production_host, 'business.spaces.create', {'name': '安装者空间'},
+        key='ports-projection-space')
+    request = {'schema': 'plugin_host_call.v2', 'action': 'business.interfaces.list',
+        'payload': {'space_id': space['space_id']}}
+    status, payload = http_request(server, token, request)
+    assert status == 503 and payload['error']['code'] == 'HOST_NOT_READY'
+
+    wire_business_host_ports(base)
+    listed = production_call(production_host, request['action'], request['payload'])
+    assert listed['items'] == []
+
+    production_call(production_host, 'users.local.create', {'user_id': 'alice'},
+        key='ports-projection-user', status=201)
+    alice_space = production_call(production_host, 'business.spaces.create', {'name': '账户空间'},
+        user='alice', key='ports-projection-owner-space')
+    assert production_call(production_host, request['action'], {'space_id': alice_space['space_id']},
+        user='alice')['items'] == []
+    [other] = [services.host for services in domain._services.values() if services.owner_id != owner.owner_id]
+    assert other._business_host_ports_wired is True
+    assert other.business_capabilities.host is other
+    assert other.business_space_reference_resolver is not base.business_space_reference_resolver
+    assert other.workflow_agent_steps.background_service.host is other
+    status, payload = http_request(server, token, {**request, 'as_user': {'user_id': 'alice'}})
+    assert status == 404 and payload['error']['code'] == 'SPACE_NOT_FOUND'
 
 
 # LLM: 验证 BIZ-003 与 V03-06：包引用解析、挂载、以及 spaces.usage.list executed 阶段。
@@ -289,11 +327,9 @@ def test_biz_012_workflow_reference_reader_and_recycle(native, monkeypatch):  # 
     assert m_res['executed'] is False and m_res['reason'] == 'retention_not_safe'
 
 
-# LLM: 验证宿主端口装配时序解耦与网关生产默认装配机制。
-# 函数用途: 验证 wire_business_host_ports 在 conversation_store 注入前调用仍可动态绑定任务，
-# 以及网关基于 config.business_host_ports_enabled 自动装配端口且支持 explicit False 覆盖。
-def test_business_host_ports_wiring_order_and_production_default(native, monkeypatch):  # noqa: F811
-    server, agent = native
+def test_business_host_ports_wiring_order_and_production_default(native):  # noqa: F811
+    """端口可先于会话库显式装配，本地读取按实际挂载结果报告就绪。"""
+    _, agent = native
 
     # 1. 验证 wire_business_host_ports 在 conversation_store 注入前调用：
     # 模拟在 conversation_store 挂载前即完成宿主接线
@@ -323,36 +359,20 @@ def test_business_host_ports_wiring_order_and_production_default(native, monkeyp
     assert cov['coverage'] == 'complete'
     assert any(b['kind'] == 'task' and b['ref'] == 'task-delayed-01' for b in cov['blockers'])
 
-    # 2. 验证生产网关 business_api / business_actions 默认装配无需手动设置 host.business_host_ports_enabled = True
-    # 宿主本身未显式设置 business_host_ports_enabled (值为 None)
-    prod_host = SimpleNamespace(
-        home_paths=agent.home_paths,
-        config=SimpleNamespace(business_host_ports_enabled=True, business_spaces_enabled=True),
-    )
-    assert getattr(prod_host, 'business_host_ports_enabled', None) is None
-    # 但根据 config.business_host_ports_enabled = True，判定为已启用
-    assert is_business_host_ports_enabled(prod_host) is True
-
-    # 验证显式 override: 当 host.business_host_ports_enabled = False 时，即使 config 为 True 也禁用
-    disabled_host = SimpleNamespace(
-        home_paths=agent.home_paths,
-        config=SimpleNamespace(business_host_ports_enabled=True, business_spaces_enabled=True),
-        business_host_ports_enabled=False,
-    )
-    assert is_business_host_ports_enabled(disabled_host) is False
-
-    # 3. 验证通过网关 API / _local_business_services 真实消费，无需显式在 base 上打开关
     from agent_py_agent.agent.gateway_parts import business_api as api
-    gateway_host = SimpleNamespace(
+
+    host = SimpleNamespace(
         home_paths=agent.home_paths,
-        config=SimpleNamespace(business_host_ports_enabled=True, business_spaces_enabled=True),
+        config=SimpleNamespace(business_spaces_enabled=True),
         conversation_store=agent.conversation_store,
     )
-    # 模拟 _local_business_services 自动触发 wire_business_host_ports
-    api._local_business_services(gateway_host)
-    assert gateway_host._business_host_ports_wired is True
-    assert gateway_host.business_capabilities is not None
-    assert gateway_host.business_workflow_reference_reader is not None
+    assert not api._local_business_services(host).ready('interfaces.list')
+    assert not getattr(host, '_business_host_ports_wired', False)
+    wire_business_host_ports(host)
+    services = api._local_business_services(host)
+    assert services.ready('interfaces.list')
+    assert services.capabilities.host is host
+    assert host.business_workflow_reference_reader is not None
 
 
 # LLM: 验证真实能力包 dict 记录、ConversationStore 代理身份与 WorkflowStore 定义引用解析。
@@ -556,7 +576,6 @@ def test_gateway_startup_wiring_and_biz_004_governance_guard(native, monkeypatch
     fake_agent = SimpleNamespace(
         config=SimpleNamespace(
             business_spaces_enabled=True,
-            business_host_ports_enabled=True,
             gateway_bind_host='127.0.0.1',
         ),
         home_paths=agent.home_paths,
@@ -585,7 +604,6 @@ def test_gateway_startup_wiring_and_biz_004_governance_guard(native, monkeypatch
     fake_agent_disabled = SimpleNamespace(
         config=SimpleNamespace(
             business_spaces_enabled=False,
-            business_host_ports_enabled=True,
             gateway_bind_host='127.0.0.1',
         ),
         home_paths=agent.home_paths,
