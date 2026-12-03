@@ -12,6 +12,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core._runtime_params import ToolLoopExecuteParams
+from agent_py_agent.agent.agent_core._tool_loop_service import _load_discovered_tools
 from agent_py_agent.agent.agent_core.native_tool_protocol import (
     native_schema_presentation,
     native_schema_request_scope,
@@ -23,7 +24,7 @@ from agent_py_agent.agent.agent_core.runtime.loop_models import RuntimeContextRe
 from agent_py_agent.agent.agent_core.runtime.loop_support import _tool_snapshots_for_run
 from agent_py_agent.agent.backends import http
 from agent_py_agent.agent.backends.anthropic import AnthropicCompatibleBackend
-from agent_py_agent.agent.backends.base import BackendOptions
+from agent_py_agent.agent.backends.base import BackendOptions, native_request_wire_view
 from agent_py_agent.agent.backends.errors import (
     ProviderQuotaExhaustedError,
     ProviderRequestShapeInvalidError,
@@ -36,6 +37,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.live_switches import refresh_live_switches, register_live_config
 from agent_py_agent.agent.tooling.models import ToolInvocationContext
+from agent_py_agent.agent.tooling.runtime_contracts import ToolChoice
 from agent_py_agent.tests.test_session_task_real_chain import (
     RealChain,
     _agent_config,
@@ -184,6 +186,13 @@ def _params(snapshot, protocol):
     )
 
 
+def _wire(agent, surface):
+    view = native_request_wire_view(agent.backend, "展示检查", tools=surface.materialize(),
+                                    messages=None, tool_choice=ToolChoice.auto(), request_options=None)
+    assert view is not None
+    return view
+
+
 @pytest.mark.parametrize(("shallow", "off_list", "expected"),
                          [("reject", "allow", ("unsupported", "unknown")),
                           ("flat", "allow", ("unknown", "unknown")),
@@ -330,12 +339,13 @@ def test_live_policy_reprojects_new_request_and_preserves_sent_search(tmp_path):
                 detail = search.execute_scoped({"schema_request": {"name": spec.name}}, context)
             assert found.result_envelope["tool_search"]["schema_delivery"] == "inline"
             assert len(detail.output.encode("utf-8")) > 2048
+            _load_discovered_tools(params, {"tool": "tool_search", "tool_result_envelope": found.result_envelope})
 
             with native_schema_request_scope(agent, params):
                 full = resolve_native_tool_surface(agent, params)
                 assert full is not None and not full.presentation.shallow and not full.presentation.pin_inline
                 assert full.presentation.page_bytes == 2048 and full.ordered_names == initial.ordered_names
-                assert full.materialize() != initial.materialize()
+                assert _wire(agent, full).tools_digest != _wire(agent, initial).tools_digest
                 params.live_archive_state["_current_model_turn_id"] = "sent-2"
                 remember_native_schema_presentation(params, full)
             with native_tool_presentation_scope(agent, params, turn_id="sent-2"):
@@ -343,6 +353,11 @@ def test_live_policy_reprojects_new_request_and_preserves_sent_search(tmp_path):
                 detail = search.execute_scoped({"schema_request": {"name": spec.name}}, context)
             assert found.result_envelope["tool_search"]["schema_delivery"] == "native_reload"
             assert len(detail.output.encode("utf-8")) <= 2048
+            _load_discovered_tools(params, {"tool": "tool_search", "tool_result_envelope": found.result_envelope})
+            with native_schema_request_scope(agent, params):
+                expanded = resolve_native_tool_surface(agent, params)
+                assert expanded is not None
+                assert _wire(agent, expanded).tool_names == (*full.ordered_names, "schedule")
 
             path.write_text("tool_discovery_cache_pin_enabled: true\n")
             assert "tool_discovery_cache_pin_enabled" in refresh_live_switches(agent.config, force=True)
@@ -350,7 +365,17 @@ def test_live_policy_reprojects_new_request_and_preserves_sent_search(tmp_path):
             agent.config.tool_output_preview_chars = 4000
             with native_schema_request_scope(agent, params):
                 restored = resolve_native_tool_surface(agent, params)
-            assert restored is not None and restored.presentation.pin_inline
-            assert restored.materialize() == initial.materialize()
+                assert restored is not None and restored.presentation.pin_inline
+                params.live_archive_state["_current_model_turn_id"] = "sent-3"
+                remember_native_schema_presentation(params, restored)
+            assert tuple(restored.materialize()[:-1]) == tuple(initial.materialize())
+            pending = min((item for item in snapshot.specs if item.name not in restored.ordered_names),
+                          key=lambda item: len(json.dumps(item.input_schema))).name
+            with native_tool_presentation_scope(agent, params, turn_id="sent-3"):
+                found = search.execute_scoped({"names": [pending]}, context)
+            assert found.result_envelope["tool_search"]["schema_delivery"] == "inline"
+            _load_discovered_tools(params, {"tool": "tool_search", "tool_result_envelope": found.result_envelope})
+            next_surface = resolve_native_tool_surface(agent, params)
+            assert next_surface is not None and _wire(agent, next_surface).tools_digest == _wire(agent, restored).tools_digest
         finally:
             agent.tools.close_mcp_clients()
