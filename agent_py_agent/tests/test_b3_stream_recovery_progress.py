@@ -110,7 +110,7 @@ def test_slow_terminal_leaves_exact_pending_version_and_healthy_successor_projec
         assert io.read_json_snapshot(cursor).payload["last_name"] == first.name
     assert index.page("terminal")[0] == first_version
     for _ in range(30 if real_clock else 1):
-        projected, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, limit=2, slice_ms=25)
+        projected, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, limit=1, slice_ms=25)
         assert not errors
         if all(key != successor.stem for key, _ in index.page("terminal")):
             break
@@ -126,10 +126,26 @@ def test_slow_terminal_leaves_exact_pending_version_and_healthy_successor_projec
     assert list(paths.inbox.glob("*.json")) == list(paths.processing.glob("*.json")) == []
 
     if real_clock:
-        # 真实墙钟只核仍被阻断时健康后继的前进；后续完整补交由可控时钟区分业务阶段与宿主调度。
+        # 真实墙钟核仍被阻断时健康后继的前进；回绕与第二次退避使用确定性时钟。
         return
+    assert io.read_json_snapshot(cursor).payload["last_name"] == successor.name
+    if not slow_success:
+        # 游标已在后继。仍在退避中的首键被回绕访问，但不再次执行结算。
+        retry = recovery._TERMINAL_RETRY[first]
+        assert retry[0] == first_version[1] and retry[1] == 1
+        assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=2, slice_ms=25) == (0, [])
+        assert io.read_json_snapshot(cursor).payload["last_name"] == first.name
+        assert recovery._TERMINAL_RETRY[first] == retry and calls.count(first.stem) == 1
+        clock[0] = retry[2] + 0.001
+        assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=2, slice_ms=25) == (0, [])
+        version, attempt, next_retry = recovery._TERMINAL_RETRY[first]
+        assert version == first_version[1] and attempt == 2 and calls.count(first.stem) == 2
+        assert next_retry - clock[0] == pytest.approx(0.5)
+        assert index.page("terminal") == (first_version,)
+        clock[0] = next_retry + 0.001
+    else:
+        clock[0] += 0.27
     blocked = slow_success
-    clock[0] += 0.27
     # 最后一拍仍限时；其余展示分步有界补交。
     _, errors = recovery.repair_gateway_terminal_projections(paths, agent=None, limit=2, slice_ms=25)
     assert not errors and not index.page("terminal")
@@ -142,6 +158,130 @@ def test_slow_terminal_leaves_exact_pending_version_and_healthy_successor_projec
         assert dead_checks == [first.stem]
     assert [path.read_bytes() for path in (first, successor)] == canonical_bytes
     assert list(paths.inbox.glob("*.json")) == list(paths.processing.glob("*.json")) == []
+
+
+@pytest.mark.parametrize("stage", ("refresh", "known-key-audit"))
+@pytest.mark.parametrize("real_clock", (False, True), ids=("controlled", "real-25ms"))
+def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
+    paths, monkeypatch, stage, real_clock,
+):
+    stable = _terminalize(paths, _claim(paths, "a-known"), ok=True)
+    recovery._project_recovered_terminal_response(paths, stable.stem, True)
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None) == (0, [])
+    index = RecoveryPendingIndex(paths.root)
+    assert not index.page("terminal")
+    dispatcher = object.__new__(gateway_loops._RequestDispatcher)
+    dispatcher.paths, dispatcher.bootstrap_agent = paths, None
+    dispatcher._terminal_projection_startup = True
+    clock = [time.monotonic()]
+    if not real_clock:
+        monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+
+    original_refresh = RecoveryPendingIndex.refresh
+    original_audit = recovery._terminal_marker_audit_matches
+    delays = []
+    inject = True
+
+    def delay():
+        started = time.monotonic()
+        if real_clock:
+            time.sleep(0.030)
+        else:
+            clock[0] += 0.030
+        delays.append(time.monotonic() - started)
+
+    def refresh(*args, **kwargs):
+        result = original_refresh(*args, **kwargs)
+        if inject:
+            delay()
+        return result
+
+    def audit(*args, **kwargs):
+        result = original_audit(*args, **kwargs)
+        if inject:
+            delay()
+        return result
+
+    if stage == "refresh":
+        monkeypatch.setattr(RecoveryPendingIndex, "refresh", refresh)
+    else:
+        monkeypatch.setattr(recovery, "_terminal_marker_audit_matches", audit)
+
+    def unexpected_settlement(*_args, **_kwargs):
+        pytest.fail("已投影的终态只需按版本确认")
+
+    monkeypatch.setattr(recovery, "_recover_and_release_actor", unexpected_settlement)
+    cursor = paths.root / "projection_state" / "terminal_cursor.json"
+    initial_scan_at = io.read_json_snapshot(cursor).payload["full_scan_at"]
+    ticks = []
+    for sequence in range(12 if real_clock else 3):
+        # 每拍都有一个排在新待核条目前的已知键，保证原审计实际进入慢点。
+        known = _terminalize(paths, _claim(paths, f"r-{sequence}-known"), ok=True)
+        recovery._project_recovered_terminal_response(paths, known.stem, True)
+        known_version = dict(index.page("terminal"))[known.stem]
+        assert recovery._ack_terminal_projection(paths, known, index, known_version)
+        item = _terminalize(paths, _claim(paths, f"r-{sequence}-recorded"), ok=True)
+        recovery._project_recovered_terminal_response(paths, item.stem, True)
+        version = dict(index.page("terminal"))[item.stem]
+        previous_delays = len(delays)
+        dispatcher._project_terminals_once()
+        # 墙钟下，宿主可能在进入待测阶段前就耗尽时间。本组只统计确实发生发现超时的拍。
+        if real_clock and len(delays) == previous_delays:
+            continue
+        visit = io.read_json_snapshot(cursor).payload
+        ticks.append((item.stem, version, dict(index.page("terminal")), visit))
+        if len(ticks) == 3:
+            break
+    assert len(ticks) == len(delays) == 3 and all(delay > 0.025 for delay in delays)
+    assert all(key not in pending for key, _version, pending, _visit in ticks), ticks
+    assert dispatcher._projection_page_deferred and dispatcher._terminal_projection_startup
+    if not real_clock:
+        assert all(visit["last_name"] == f"{key}.json" and visit["settlement_pending"]
+                   and visit["full_scan_at"] == initial_scan_at for key, _version, _pending, visit in ticks)
+
+    inject = False
+    for _ in range(12 if real_clock else 4):
+        dispatcher._project_terminals_once()
+        if io.read_json_snapshot(cursor).payload["caught_up"]:
+            break
+    assert not dispatcher._terminal_projection_startup
+    assert io.read_json_snapshot(cursor).payload["caught_up"] and not index.page("terminal")
+
+
+def test_busy_terminal_discovery_keeps_recorded_ack_and_visit(paths, monkeypatch):
+    canonical = _terminalize(paths, _claim(paths, "recorded-during-discovery-contention"), ok=True)
+    recovery._project_recovered_terminal_response(paths, canonical.stem, True)
+    index = RecoveryPendingIndex(paths.root)
+    assert index.page("terminal")[0][0] == canonical.stem
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+
+    def busy_refresh(index, *_args, **_kwargs):
+        assert time.monotonic() < index.deadline
+        raise BlockingIOError(errno.EBUSY, "受控发现写锁争用")
+
+    monkeypatch.setattr(RecoveryPendingIndex, "refresh", busy_refresh)
+    page = {}
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None, full_scan=True, slice_ms=25,
+                                                       page_report=page) == (0, [])
+    assert page["selected"] == 1 and page["scan_pending"] and page["discovery_pending"]
+    assert not page.get("budget_exhausted") and not index.page("terminal")
+    cursor = io.read_json_snapshot(paths.root / "projection_state" / "terminal_cursor.json").payload
+    assert cursor["last_name"] == canonical.name and cursor["settlement_pending"]
+    assert not cursor["caught_up"] and cursor["full_scan_at"] == 0.0
+
+
+def test_terminal_projection_discovers_legacy_row_after_index_deletion(paths, monkeypatch):
+    canonical = _terminalize(paths, _claim(paths, "legacy-terminal"), ok=True)
+    recovery._project_recovered_terminal_response(paths, canonical.stem, True)
+    index = RecoveryPendingIndex(paths.root)
+    assert index.page("terminal")[0][0] == canonical.stem
+    index.path.unlink()
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    page = {}
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None, slice_ms=25, page_report=page) == (0, [])
+    assert page["selected"] == 1 and not index.page("terminal")
 
 
 def test_startup_retries_exact_durability_confirmation_without_repeating_sync(paths, monkeypatch):
