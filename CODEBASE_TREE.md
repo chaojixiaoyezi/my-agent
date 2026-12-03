@@ -1,3 +1,12 @@
+## R9 Batch 3 流式返工 Wave 2B
+
+```text
+agent_py_agent/tests/
+`-- test_upgrade_runtime_archive_quota.py  # 旧 runtime.db 在配额临界水位延期归档、续点和计费复核
+```
+
+Gateway 运行目录的 `archive/receipts-retirement.sqlite3` 记录已封存源文件的分批退役责任。该记录绑定原请求和归档定位，重启继续核对当前原件，保护活动请求。
+
 ## R9 Batch 3 滚动保驾护航复修回归
 
 ```text

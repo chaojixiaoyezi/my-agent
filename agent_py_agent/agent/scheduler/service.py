@@ -165,7 +165,7 @@ class SchedulerService:
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
-        prepare_repository(repository, conversation_store, now=time.time())
+        self._tick_progress = prepare_repository(repository, conversation_store, now=time.time())
 
     # LLM: queued run仍是唯一durable root，便宜检查仅透传给现行dispatch读取；取消、事件和恢复顺序不变。
     # 函数用途: 先沿持久意图重试准确取消并复核已死亡领取，再预留到期执行；仅新 queued 会唤醒，不重跑已开工的未知结果。
@@ -495,12 +495,13 @@ class SchedulerService:
             return None
         task_status = str(getattr(link, "status", "") or "").strip().lower()
         terminal_status = scheduler_terminal_status_for_task(task_status)
-        if terminal_status is None:
-            return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if run.get('cancel_requested_at'):
             from .active_run_closeout import _task_execution_claim_live_or_unknown
-            if not run.get('cancel_cleanup_confirmed') or _task_execution_claim_live_or_unknown(self, run):
+            if (terminal_status is None or not run.get('cancel_cleanup_confirmed')
+                    or _task_execution_claim_live_or_unknown(self, run)):
                 return None
+        if terminal_status is None:
+            return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
         error_code = "" if terminal_status == "done" else f"SCHEDULED_TASK_{task_status.upper()}"
@@ -513,7 +514,7 @@ class SchedulerService:
             error_code=error_code,
             error_message="" if terminal_status == "done" else f"scheduled task ended as {task_status}",
             now=now,
-            _writer=lambda result: self.repository.finish_waiting_run(selected, result),
+            _writer=lambda result: self.repository.finish_waiting_run(selected, result, expected_waiting=run),
         )
 
     # LLM: Gateway restart and missed lifecycle notifications converge by scanning only scheduler

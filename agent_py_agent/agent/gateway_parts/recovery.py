@@ -26,7 +26,6 @@ import time
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
@@ -89,7 +88,6 @@ _CHUNK_COMPARE_BLOCK_BYTES = 64 * 1024
 _CHUNK_COMPARE_CACHE_MAX_COUNT = 128
 _CHUNK_COMPARE_GATE = threading.Lock()
 _CHUNK_COMPARE_PROGRESS: OrderedDict[tuple[Path, Path], tuple] = OrderedDict()
-_terminal_page_versions: ContextVar[tuple[tuple[str, int], ...]] = ContextVar("terminal_page_versions", default=())
 # 终态页的后置预算只允许发表访问游标，不能补做业务结算。
 _TERMINAL_CURSOR_CHECKPOINT_SECONDS = 0.010
 # 退避仅为调度提示；精确版本仍由原待核索引持久保存。
@@ -1622,36 +1620,43 @@ def _terminal_marker_audit_matches(paths, canonical: Path, now: float) -> bool:
     return True
 
 
-# LLM: 缓存只留至多128个pending候选，目录发现与已知文件审计均按持久位置推进，不作全量glob或排序。
-#   S5-1c：已确认行的审计改走 _terminal_marker_audit_matches（stat指纹节流+每小时完整复核，停放到期即唤醒）。
-# 函数用途: 从部分索引领取一页终态责任，并保留本页确切版本供CAS确认。
-def _sorted_terminal_candidates(
-    terminal_dir: Path,
-    directory_stamp: tuple[int, int] | None,
-    *, after: str = "", limit: int = 128, force: bool = False, paths: GatewayPaths | None = None,
-    index: RecoveryPendingIndex | None = None,
-) -> tuple[tuple[Path, ...], tuple[str, ...]]:
-    root = terminal_dir.parents[1] if terminal_dir.parent.name == "requests" else terminal_dir.parent
-    index = index if index is not None else RecoveryPendingIndex(root)
-    audited = index.refresh("terminal", terminal_dir, force=force)
-    if paths is not None:
+def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex, *, force: bool) -> bool:
+    """推进一页目录发现和已知投影复核。到期时原索引保留待核责任。"""
+    try:
+        check_io_deadline(index.deadline)
+        audited = index.refresh("terminal", paths.terminal, force=force)
         now = time.time()
         for key, version, pending in audited:
             check_io_deadline(index.deadline)
-            if not pending and not _terminal_marker_audit_matches(paths, terminal_dir / f"{key}.json", now):
+            if not pending and not _terminal_marker_audit_matches(paths, paths.terminal / f"{key}.json", now):
                 index.wake("terminal", key, version)
-    check_io_deadline(index.deadline)
-    page = index.page("terminal", after=after, limit=limit)
-    _terminal_page_versions.set(page)
-    candidates = tuple(terminal_dir / f"{key}.json" for key, _version in page)
-    names = tuple(item.name for item in candidates)
-    if directory_stamp is not None:
-        if len(_TERMINAL_CANDIDATES_CACHE) >= _TERMINAL_CANDIDATES_CACHE_MAX_COUNT and terminal_dir not in _TERMINAL_CANDIDATES_CACHE:
-            _TERMINAL_CANDIDATES_CACHE.pop(next(iter(_TERMINAL_CANDIDATES_CACHE)), None)
-        _TERMINAL_CANDIDATES_CACHE[terminal_dir] = (directory_stamp, candidates, names)
-    else:
+        check_io_deadline(index.deadline)
+    except (BlockingIOError, ProjectionReadUnavailableError) as exc:
+        if index.deadline is None or not _retryable_recovery_io(exc):
+            raise
+        return False
+    return True
+
+
+def _recorded_terminal_page(index: RecoveryPendingIndex, *, after: str, limit: int) -> tuple[tuple[str, int], ...]:
+    try:
+        return index.page("terminal", after=after, limit=limit)
+    except ProjectionReadUnavailableError as exc:
+        # 冷启动仍走原刷新初始化/修复，已存在的索引不必先做这一步。
+        if exc.reason not in {"projection_file_missing", "projection_permission_repair_required", "schema_unavailable"}:
+            raise
+        return ()
+
+
+def _cache_terminal_candidates(
+    terminal_dir: Path, directory_stamp: tuple[int, int] | None, candidates: tuple[Path, ...],
+) -> None:
+    if directory_stamp is None:
         _TERMINAL_CANDIDATES_CACHE.pop(terminal_dir, None)
-    return candidates, names
+        return
+    if len(_TERMINAL_CANDIDATES_CACHE) >= _TERMINAL_CANDIDATES_CACHE_MAX_COUNT and terminal_dir not in _TERMINAL_CANDIDATES_CACHE:
+        _TERMINAL_CANDIDATES_CACHE.pop(next(iter(_TERMINAL_CANDIDATES_CACHE)), None)
+    _TERMINAL_CANDIDATES_CACHE[terminal_dir] = (directory_stamp, candidates, tuple(item.name for item in candidates))
 
 
 # LLM: marker核验与确认均在原canonical路径锁内；writer先拿同一锁再登记，不能确认尚未发布的新写前责任。
@@ -1753,9 +1758,9 @@ def _repair_gateway_terminal_projection_page(
     except BlockingIOError:
         if deadline is None:
             raise
-        return _terminal_page_deferred(page_report)
+        return _terminal_page_deferred(page_report, deadline)
     if cursor_report.lock_busy and deadline is not None:
-        return _terminal_page_deferred(page_report)
+        return _terminal_page_deferred(page_report, deadline)
     cursor = cursor_report.payload if cursor_report.load_error is None else None
     cursor = cursor if isinstance(cursor, dict) else {}
     persisted_name = str(cursor.get("last_name") or "")
@@ -1772,26 +1777,31 @@ def _repair_gateway_terminal_projection_page(
     if not math.isfinite(last_full_scan_at):
         last_full_scan_at = 0.0
     full_due = full_scan or now_epoch - last_full_scan_at >= _TERMINAL_PROJECTION_FULL_RESCAN_SECONDS
-    # RF-W3：阶段计时（candidates/read/settle/ack/cursor）只在段守卫的收集作用域内生效，不改投影、确认与游标语义。
+    after = Path(previous).stem if previous else ""
+    page_limit = max(1, int(limit or 1))
+    discovery_pending = True
     with segment_stage("candidates"):
         try:
-            selected, _names = _sorted_terminal_candidates(
-                paths.terminal, directory_stamp, after=Path(previous).stem if previous else "",
-                limit=max(1, int(limit or 1)), force=full_due, paths=paths, index=index,
-            )
+            # 限时车道先处理已登记版本；无待核项时，保留发现后同拍处理的路径。
+            pending = _recorded_terminal_page(index, after=after, limit=page_limit) if deadline is not None else ()
+            if not pending:
+                discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
+                if discovery_pending:
+                    return _terminal_page_deferred(page_report, deadline)
+                pending = index.page("terminal", after=after, limit=page_limit)
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:
             if deadline is None or not _retryable_recovery_io(exc) or time.monotonic() < deadline:
                 raise
-            return _terminal_page_deferred(page_report)
-    versions = dict(_terminal_page_versions.get())
+            return _terminal_page_deferred(page_report, deadline)
+    selected = tuple((paths.terminal / f"{key}.json", version) for key, version in pending)
+    _cache_terminal_candidates(paths.terminal, directory_stamp, tuple(path for path, _version in selected))
     settlement_pending = False
     last_name = previous if selected else ""
     budget_exhausted = False
-    for canonical in selected:
+    for canonical, version in selected:
         if deadline is not None and time.monotonic() >= deadline:
             budget_exhausted = True
             break
-        version = versions[canonical.stem]
         # 访问位置只决定下一拍从哪里看；精确版本一直待核，直至原确认 CAS 成功。
         last_name = canonical.name
         if deadline is not None and not _terminal_retry_due(canonical, version):
@@ -1886,6 +1896,10 @@ def _repair_gateway_terminal_projection_page(
         else:
             _defer_terminal_projection(canonical, version)
             settlement_pending = True
+    if discovery_pending:
+        with segment_stage("candidates"):
+            discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
+        budget_exhausted = budget_exhausted or (deadline is not None and time.monotonic() >= deadline)
     runnable_pending = True
     quarantined = cursor.get("quarantined", 0)
     quarantined = quarantined if type(quarantined) is int and quarantined >= 0 else 0
@@ -1893,7 +1907,8 @@ def _repair_gateway_terminal_projection_page(
         try:
             check_io_deadline(deadline)
             drained, quarantined = index.terminal_work_state()
-            runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
+            runnable_pending = (discovery_pending or not drained or settlement_pending
+                                or any(not error.get("quarantined") for error in errors))
         except (BlockingIOError, ProjectionReadUnavailableError) as exc:
             if deadline is None or not _retryable_recovery_io(exc):
                 raise
@@ -1901,7 +1916,7 @@ def _repair_gateway_terminal_projection_page(
         state = _TerminalProjectionCursor(
             last_name=last_name,
             directory_stamp=directory_stamp,
-            full_scan_at=now_epoch if full_due else last_full_scan_at,
+            full_scan_at=now_epoch if full_due and not discovery_pending else last_full_scan_at,
             caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
             # 投影可运行队列排空不能核销隔离中的原业务欠账。
             settlement_pending=runnable_pending or quarantined > 0,
@@ -1921,14 +1936,17 @@ def _repair_gateway_terminal_projection_page(
     if page_report is not None:
         page_report["selected"] = len(selected)
         page_report["scan_pending"] = runnable_pending or budget_exhausted
+        page_report["discovery_pending"] = discovery_pending
         if budget_exhausted:
             page_report["budget_exhausted"] = True
     return projected, errors
 
 
-def _terminal_page_deferred(page_report) -> tuple[int, list[dict]]:
+def _terminal_page_deferred(page_report, deadline: float | None) -> tuple[int, list[dict]]:
     if page_report is not None:
-        page_report.update(selected=0, scan_pending=True, budget_exhausted=True)
+        page_report.update(selected=0, scan_pending=True, discovery_pending=True)
+        if deadline is not None and time.monotonic() >= deadline:
+            page_report["budget_exhausted"] = True
     return 0, []
 
 

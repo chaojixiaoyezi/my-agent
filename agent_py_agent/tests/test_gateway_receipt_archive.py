@@ -215,6 +215,219 @@ def test_gateway_receipt_archive_rechecks_active_after_publication(tmp_path, mon
     assert (paths.responses / 'request-a.json').exists()
 
 
+def test_gateway_receipt_archive_rejects_staged_publication_after_a_newer_seal(tmp_path, monkeypatch):
+    import time
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    _settled(paths, output='older')
+    capture = archive._capture_receipt_bundle
+    now = time.monotonic()
+
+    def capture_then_expire(*args):
+        nonlocal now
+        result = capture(*args)
+        now += 0.026
+        return result
+
+    with monkeypatch.context() as scope:
+        scope.setattr(time, 'monotonic', lambda: now)
+        scope.setattr(archive, '_capture_receipt_bundle', capture_then_expire)
+        staged = _sealer()(paths, before=100, max_ms=25)
+    assert staged['archived_requests'] == 0 and not staged['complete']
+    root = str(paths.root.absolute())
+    original_scan = archive._RECEIPT_SCANS.pop(root)
+    _settled(paths, output='newer')
+    newest = (paths.responses / 'request-a.json').read_bytes()
+    replacement = _sealer()(paths, before=100, max_ms=1000)
+    assert replacement['sealed_requests'] == 1 and not replacement['errors']
+
+    archive._RECEIPT_SCANS[root] = original_scan
+    resumed = _sealer()(paths, before=100, max_ms=25)
+    assert resumed['archived_requests'] == 0 and resumed['errors'] == []
+    assert archive.lookup_sealed_receipt(paths, 'responses/request-a.json') == newest
+
+
+def _settled_show_prompt(paths, request_id, compiled_prompt, estimate):
+    from agent_py_agent.agent.agent_core.models import AgentRunResult
+    from agent_py_agent.agent.gateway_parts.request_execution import _update_response_from_result
+
+    submitted = {'id': request_id, 'user_id': 'alice', 'prompt': 'Summarize', 'include_prompt': True}
+    final = 'x' * 2048
+    result = AgentRunResult(compiled_prompt, final, 'fixture-model', 0, model_response=final,
+                            prompt_token_estimate=estimate, model_output_tokens=683)
+    response = {'id': request_id, 'ok': True, 'status': 'done', 'ended_at': 1}
+    _update_response_from_result(response, result, submitted)
+    assert response['prompt'] == compiled_prompt
+    terminal = _terminal_gateway_request_payload(request_id, submitted, response)
+    members = (paths.terminal / f'{request_id}.json', paths.done / f'{request_id}.json',
+               paths.responses / f'{request_id}.json')
+    for path, body in zip(members, (terminal, terminal, response), strict=True):
+        write_json_file_atomic(path, body)
+    mark_gateway_terminal_projection_complete(paths, request_id, response)
+    return (*members, archive._optional_receipt_paths(paths, members[0])[3])
+
+
+def test_gateway_receipt_archive_converges_at_25ms_for_show_prompt_backlog(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    expected = {}
+    bundle_sizes = []
+    compiled = 'abc' * (750 * 1024 // 3)
+    for index in range(1000):
+        key = f'request-{index:04d}'
+        if index % 100 == 99:
+            members = _settled_show_prompt(paths, key, compiled, 256_000)
+            raw = {path.relative_to(paths.root).as_posix(): path.read_bytes() for path in members}
+            assert all(len(body) < archive._RECEIPT_MAX_FILE_BYTES for body in raw.values())
+            bundle_sizes.append(sum(map(len, raw.values())))
+            expected.update(raw)
+        else:
+            _settled(paths, key)
+    assert all(2_300_000 < size < 2_400_000 for size in bundle_sizes)
+
+    cursor, sealed = '', 0
+    for ticks in range(1, 2501):
+        report = _sealer()(paths, before=100, max_ms=25, resume_after=cursor)
+        assert report['errors'] == []
+        sealed += report['sealed_requests']
+        cursor = report['resume_after']
+        if report['complete']:
+            break
+    assert report['complete'] and sealed == 1000, (ticks, sealed, report)
+    assert not list(paths.terminal.glob('*.json'))
+    assert all(not (paths.root / relative).exists() and archive.lookup_sealed_receipt(paths, relative) == body
+               for relative, body in expected.items())
+    print(f'{sealed} original bundles retired in {ticks} 25ms slices; large bundle sizes {bundle_sizes}')
+
+
+@pytest.mark.parametrize('transition',
+                         ['steady', 'restart', 'manifest', 'segment', 'locator', 'source', 'new_member', 'processing'])
+def test_gateway_receipt_archive_reuses_only_current_generation_proofs(tmp_path, monkeypatch, transition):
+    import os
+    import time
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.gateway_parts.io import try_gateway_turn_transition
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    members = _settled_show_prompt(paths, 'show-prompt', 'abc' * (750 * 1024 // 3), 256_000)
+    kept = {path: path.read_bytes() for path in members}
+    published = _sealer()(paths, before=100, max_ms=1000, remove_loose=False)
+    assert published['archived_requests'] == 1 and published['complete'] and published['errors'] == []
+    now = time.monotonic()
+    monkeypatch.setattr(time, 'monotonic', lambda: now)
+    original_verify = archive._read_sealed_receipt_row
+    verified = []
+
+    def verify_then_expire(paths, relative, row, *, deadline):
+        nonlocal now
+        value = original_verify(paths, relative, row, deadline=deadline)
+        if row is not None:
+            verified.append(relative)
+            now += 0.026
+        return value
+
+    monkeypatch.setattr(archive, '_read_sealed_receipt_row', verify_then_expire)
+    report = _sealer()(paths, before=100, max_ms=25)
+    assert report['archived_requests'] == 0 and report['sealed_requests'] == 0 and report['errors'] == []
+    assert not report['complete'] and len(verified) == 1
+    with locked_json_path(paths.root / 'archive' / 'receipts-maintenance', blocking=False):
+        with try_gateway_turn_transition(paths, 'show-prompt') as acquired:
+            assert acquired
+    assert all(path.read_bytes() == body for path, body in kept.items())
+
+    if transition == 'restart':
+        archive._RECEIPT_SCANS.pop(str(paths.root.absolute())).close()
+    elif transition in {'manifest', 'segment', 'locator'}:
+        directory = paths.root / 'archive'
+        if transition == 'segment':
+            replaced = next(directory.glob('receipts-seg-*.jsonl'))
+        else:
+            replaced = directory / ('receipts-manifest.json' if transition == 'manifest' else 'receipts-index.sqlite3')
+        replacement = replaced.with_suffix('.replacement')
+        replacement.write_bytes(replaced.read_bytes())
+        os.replace(replacement, replaced)
+    elif transition == 'new_member':
+        paths.failed.mkdir(exist_ok=True)
+        (paths.failed / 'show-prompt.chunks.jsonl').write_bytes(b'{"text": "late"}\n')
+    elif transition == 'source':
+        canonical = members[0]
+        original_stat = canonical.stat()
+        replacement = canonical.with_suffix('.replacement')
+        replacement.write_bytes(kept[canonical])
+        os.utime(replacement, ns=(original_stat.st_atime_ns, original_stat.st_mtime_ns))
+        os.replace(replacement, canonical)
+    elif transition == 'processing':
+        write_json_file_atomic(paths.processing / 'show-prompt.json', {'id': 'show-prompt'})
+
+    sealed = 0
+    for _ in range(12):
+        report = _sealer()(paths, before=100, max_ms=25, resume_after=report['resume_after'])
+        assert report['errors'] == []
+        sealed += report['sealed_requests']
+        if report['complete']:
+            break
+    assert report['complete']
+    canonical_rel = members[0].relative_to(paths.root).as_posix()
+    if transition in {'source', 'new_member', 'processing'}:
+        assert sealed == 0 and verified == [canonical_rel]
+        assert all(path.read_bytes() == body for path, body in kept.items())
+    else:
+        assert sealed == 1 and all(not path.exists() for path in kept)
+        assert verified.count(canonical_rel) == (1 if transition == 'steady' else 2)
+
+
+def test_gateway_receipt_archive_resumes_after_follower_unlink_interruption(tmp_path, monkeypatch):
+    import os
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    members = _settled_show_prompt(paths, 'show-prompt', 'abc' * (750 * 1024 // 3), 256_000)
+    originals = {path: path.read_bytes() for path in members}
+    original_unlink = os.unlink
+    response_directory = (paths.responses.stat().st_dev, paths.responses.stat().st_ino)
+
+    def interrupt(name, *, dir_fd=None):
+        if name == 'show-prompt.json' and dir_fd is not None:
+            parent = os.fstat(dir_fd)
+            if (parent.st_dev, parent.st_ino) == response_directory:
+                raise OSError('injected follower unlink interruption')
+        return original_unlink(name, dir_fd=dir_fd)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(os, 'unlink', interrupt)
+        interrupted = _sealer()(paths, before=100, max_ms=1000)
+    assert interrupted['archived_requests'] == 1 and interrupted['sealed_requests'] == 0
+    assert [error['error_type'] for error in interrupted['errors']] == ['OSError']
+    assert not members[1].exists()
+    assert all(path.read_bytes() == originals[path] for path in (members[0], *members[2:]))
+    assert all(archive.lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == body
+               for path, body in originals.items())
+
+    # 冷启动仅见原段、locator 与持久意图。活跃保护在下一次获取原 T 后仍然生效。
+    processing = paths.processing / 'show-prompt.json'
+    _settled(paths, 'unrelated')
+    write_json_file_atomic(processing, {'id': 'show-prompt'})
+    for _ in range(20):
+        protected = _sealer()(paths, before=100, max_ms=25)
+        assert protected['errors'] == []
+        if protected['complete']:
+            break
+    assert protected['complete']
+    assert not (paths.terminal / 'unrelated.json').exists()
+    assert members[0].read_bytes() == originals[members[0]]
+    processing.unlink()
+
+    retired = 0
+    for _ in range(20):
+        resumed = _sealer()(paths, before=100, max_ms=25)
+        assert resumed['archived_requests'] == 0 and resumed['errors'] == []
+        retired += resumed['sealed_requests']
+        if resumed['complete']:
+            break
+    assert resumed['complete'] and retired == 1
+    assert all(not path.exists() and archive.lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == body
+               for path, body in originals.items())
+
+
 @pytest.fixture
 def isolated_owner_retention_projections(monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan
@@ -574,6 +787,7 @@ def test_gateway_receipt_archive_publish_error_preserves_all_with_deferred_prese
 
 def test_owner_maintenance_advances_runtime_phases_past_deferred_oversized_receipt(tmp_path, monkeypatch):
     import os
+    import time
 
     from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
     from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -606,6 +820,9 @@ def test_owner_maintenance_advances_runtime_phases_past_deferred_oversized_recei
         yield from rows
 
     monkeypatch.setattr(archive, '_receipt_scan_entries', ordered_entries)
+    # 此处核对 owner 车道顺序与状态收口。真实 25 ms 吞吐另由千条回执用例覆盖。
+    tick_clock = time.monotonic()
+    monkeypatch.setattr(time, 'monotonic', lambda: tick_clock)
     state = {}
     # 同一绝对截止可能把定位提交与原件复核拆在两拍。每条各给两拍，
     # 另外保留超大件、两个运行时目录与最终结算的原有拍数。
@@ -765,6 +982,7 @@ def test_input_reconcile_expired_after_settle_keeps_version_pending(tmp_path, mo
     key = 'input-budget-proof'
     receipt = delivery.gateway_input_receipt_path(paths, key)
     write_json_file_atomic(receipt, _valid_receipt_dict(key))
+    canonical_bytes = receipt.read_bytes()
     recovery = RecoveryPendingIndex(paths.root)
     recovery.refresh('receipt', receipt.parent)
     pending = recovery.page('receipt')
@@ -787,7 +1005,9 @@ def test_input_reconcile_expired_after_settle_keeps_version_pending(tmp_path, mo
         assert report['checked'] == report['consumed'] == report['pending_ack'] == 1
         assert report['yielded'] and report['deferred_busy'] == report['errors'] == 0
         assert recovery.page('receipt') == pending
+        assert receipt.read_bytes() == canonical_bytes
         cursor = paths.root / 'input_receipts' / 'state' / 'reconcile_cursor.json'
         assert json.loads(cursor.read_bytes())['last_name'] == f'{key}.json'
         resumed = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=now + 0.025)
-    assert resumed['pending_ack'] == 0 and recovery.page('receipt') == ()
+    assert resumed['checked'] == 1 and resumed['pending_ack'] == 0 and recovery.page('receipt') == ()
+    assert receipt.read_bytes() == canonical_bytes

@@ -163,15 +163,17 @@ def settle_stale_waiting(
     code = _stale_settlement_code(facts, unreadable_for / grace)
     if not _absence_confirmed(run_id, code, current):
         return None
-    if not code or not _block_task(service, run, code, now=current):
+    if not code or service.repository.get_active_run(run_id, include_clock=False) != run:
+        return None
+    if not _block_task(service, run, code, now=current):
         return None
     try:
-        return service.repository.finish_waiting_run(str(run["run_id"]), SchedulerRunFinish(
+        return service.repository.finish_waiting_run(run_id, SchedulerRunFinish(
             status="failed", response=str(run.get("response") or ""),
             delivery_status=str(run.get("delivery_status") or ""),
             delivery_reason=str(run.get("delivery_reason") or ""),
             error_code=code, error_message="scheduled task was waiting without readable follow-up work", now=current,
-        ))
+        ), expected_waiting=run)
     except (SchedulerConflictError, SchedulerNotFoundError):
         return None
 

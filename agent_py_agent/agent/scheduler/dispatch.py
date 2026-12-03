@@ -5,13 +5,15 @@ from __future__ import annotations
 
 import time
 from dataclasses import dataclass, field
-from heapq import heappop, heappush, nsmallest
+from heapq import heappop, heappush
 
+from ..assets import AssetLockBusy
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
     SchedulerStateError,
+    SchedulerStoreBusyError,
     scheduler_tick_deadline,
 )
 from .schedule import monitor_dispatch_after
@@ -30,38 +32,25 @@ class SchedulerTickPage:
     def expired(self):
         return time.monotonic() >= self.deadline
 
-    def candidates(self, keys):
-        after = self.after
-        return nsmallest(self.limit + 1, (key for key in keys if after is None or key > after))
-
-    def keys(self, keys):
-        if self.expired():
-            return
-        candidates = self.candidates(keys)
-        for key in candidates[:self.limit]:
-            if self.expired():
-                return
-            yield key
-            self.after = key
-        if len(candidates) <= self.limit:
-            self.after = None
-
-    def prepare_keys(self, rows, keys_for_row):
-        """检查有限个源行，保留尚未核验或提交的候选页。"""
+    def prepare_keys(self, load_rows, keys_for_row):
+        """在冷读前登记续点。扫描只读同一代，消费前由各权威入口复核。"""
         if self.after is None:
-            self.after = _OrderedKeySweep(iter(rows))
+            self.after = _OrderedKeySweep()
         sweep = self.after
-        if sweep.rows is not None:
+        if not sweep.scan_complete:
+            if sweep.rows is None:
+                sweep.rows = iter(load_rows())
             for _ in range(STORAGE_LANE_SLICE_ENTRIES):
                 if self.expired():
                     return None
                 row = next(sweep.rows, None)
                 if row is None:
                     sweep.rows = None
+                    sweep.scan_complete = True
                     break
                 for key in keys_for_row(*row):
                     heappush(sweep.keys, key)
-            if sweep.rows is not None:
+            if not sweep.scan_complete:
                 return None
         if not sweep.pending:
             sweep.pending = [heappop(sweep.keys) for _ in range(min(self.limit, len(sweep.keys)))]
@@ -74,18 +63,27 @@ class SchedulerTickPage:
             self.examined += 1
             yield key
 
+    def consume_keys(self, candidates):
+        """逐键消费以便异常保留正在执行的义务。"""
+        for key in self.prepared_keys(tuple(candidates)):
+            yield key
+            self.complete_keys()
+            self.examined = 0
+
     def complete_keys(self):
         sweep = self.after
         del sweep.pending[:self.examined]
-        if not sweep.keys and not sweep.pending:
+        if sweep.scan_complete and not sweep.keys and not sweep.pending:
             self.after = None
 
 
 @dataclass
 class _OrderedKeySweep:
-    rows: object
+    rows: object = None
+    scan_complete: bool = False
     keys: list = field(default_factory=list)
     pending: list = field(default_factory=list)
+    inputs: object = None
     draft: object = None
 
 
@@ -117,18 +115,16 @@ class SchedulerTickProgress:
             while self.phase < len(operations) and time.monotonic() < deadline:
                 name, operation = operations[self.phase]
                 page = SchedulerTickPage(deadline, max(1, min(16, limit)), self.after.get(name))
-                start_key = page.after
                 try:
                     result = operation(page)
                 except SchedulerHistoryIndexPending:
-                    if name in {"due", "event"}:
-                        page.after = start_key
                     # 索引下一拍推进自己的持久位置；其它阶段仍可处理不依赖此证明的事实。
                     self.history_pending = True
-                except Exception as exc:
-                    if name in {"due", "event"}:
-                        page.after = start_key
-                    if isinstance(exc, SchedulerStateError) and exc.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED":
+                except (AssetLockBusy, SchedulerStoreBusyError):
+                    # 本片取锁或来源变化时保留当前阶段和未消费的候选。
+                    return
+                except SchedulerStateError as exc:
+                    if exc.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED":
                         self.phase = 0
                     raise
                 else:
@@ -146,12 +142,29 @@ class SchedulerTickProgress:
 
 
 def _retry_cancellations(service, *, page=None):
+    from .control import capture_cancel_confirmation
+
     if service.cancellation_handler is None:
         return
-    candidates = (service.repository.pending_cancellation_runs() if page is None
-                  else service.repository.pending_cancellation_run_page(page))
-    for run in candidates:
-        service.cancellation_handler(run)
+    repo = service.repository
+    if page is None:
+        for run in repo.pending_cancellation_runs():
+            service.cancellation_handler(run)
+        return
+    if page.after is not None and page.after.draft is not None:
+        proof = page.after.draft
+        repo.record_cancel_cleanup(proof.run["run_id"], confirmed=True, proof=proof)
+        page.after.draft = None
+        page.examined = 1
+        page.complete_keys()
+        return
+    for run in repo.pending_cancellation_run_page(page):
+        with capture_cancel_confirmation() as receipts:
+            service.cancellation_handler(run)
+        if receipts:
+            page.after.draft = receipts[0]
+            page.resume_phase = True
+            return
 
 
 # LLM: 原服务唯一入口委托到此；经queued_runs(exclude_active_lanes=True)按同job/rule车道筛选候选，job级准入在prepare/wake前原子提交。

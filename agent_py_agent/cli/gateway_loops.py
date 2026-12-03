@@ -1944,6 +1944,7 @@ class _RequestDispatcher:
                 page_report=page, slice_ms=slice_ms, deadline=deadline,
             )
             self._projection_busy_deferral_streak = 0
+            self._terminal_projection_startup = startup and bool(page.get("discovery_pending"))
         except BlockingIOError:
             # 忙时不覆盖游标、不占用写者；下一拍仍沿原责任处理。
             self._terminal_projection_startup = startup
