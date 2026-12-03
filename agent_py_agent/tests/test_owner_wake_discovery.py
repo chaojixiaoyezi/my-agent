@@ -241,15 +241,27 @@ def test_retired_watch_and_audit_directories_do_not_wake_owner(tmp_path):
     home = _owner_home(owners, "feishu", "users", "u-retired")
     watch = home / "watch_state" / "ws-old.json"
     watch.parent.mkdir()
-    body = '{"schema_version":"watch-state.v1","watch_id":"ws-old","closed":false}'
-    watch.write_text(body, encoding="utf-8")
+    # 旧版会把尚在采集窗口内的记录认作待执行工作。
+    body = json.dumps({
+        "schema_version": "watch-stream-state.v1",
+        "watch_id": "ws-old",
+        "opened_at": time.time() - 10,
+        "watch_window_seconds": 3600,
+        "closed": False,
+    }).encode()
+    watch.write_bytes(body)
     audit = home / "audits" / "old-audit" / "output" / "report.md"
     audit.parent.mkdir(parents=True)
-    audit.write_text("历史报告", encoding="utf-8")
+    report = "历史报告".encode()
+    audit.write_bytes(report)
 
     assert discover_wake_pending_owners(owners) == []
-    assert watch.read_text(encoding="utf-8") == body
-    assert audit.read_text(encoding="utf-8") == "历史报告"
+    registry = ActiveOwnerRegistry(max_owners=4)
+    page = seed_registry_page_from_disk(registry, owners)
+    assert page.scanned == 1 and page.seeded == 0
+    assert not registry.snapshot()
+    assert watch.read_bytes() == body
+    assert audit.read_bytes() == report
 
 
 def test_due_or_queued_scheduler_fact_restores_owner_after_restart(tmp_path) -> None:
