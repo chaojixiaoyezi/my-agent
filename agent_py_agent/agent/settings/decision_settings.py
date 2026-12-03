@@ -9,7 +9,6 @@ from copy import deepcopy
 from dataclasses import replace
 
 from ..common.json_io import locked_json_path
-from ..user_space.group_authorization_context import group_capability_guard
 from .decision_settings_projection import decision_profile, decision_settings_projection
 from .decision_settings_schema import (
     CHILD_MODEL_CANDIDATES_KEY,
@@ -24,6 +23,7 @@ from .decision_settings_schema import (
 )
 from .model_profiles import _save_profiles, model_profiles_path, read_model_profiles
 from .model_provider_schema import ModelProfileError
+from .owner_configuration_guard import OwnerConfigurationGuard, owner_configuration_guard
 from .thread_model_selection import _require_owner
 
 
@@ -186,11 +186,13 @@ def _execute_transaction(context: object, operation: str, payload: dict, thread_
 # LLM: 手动群覆盖先过群配置门并持策略锁到原 CAS 提交；read 保持免新增授权，通知仍在锁外。
 # 函数用途: 共用设置事务；保存并记账后，在文件锁和群策略锁外调用宿主的提交回调。
 def execute_decision_settings_operation(context: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True,
-                                        model_origin: bool = False, on_commit: Callable[[object, dict], None] | None = None) -> dict:
+                                        model_origin: bool = False, on_commit: Callable[[object, dict], None] | None = None,
+                                        configuration_guard: OwnerConfigurationGuard | None = None) -> dict:
     scope = _validate_request(context, operation, payload, thread_id)
     if type(blocking) is not bool or not blocking and operation != "read":
         raise ModelProfileError("非阻塞选项仅供宿主读取决策设置。")
-    guard = group_capability_guard(context, "assistant.configure", thread_id=thread_id) if operation != "read" else nullcontext()
+    guard = (owner_configuration_guard(context, configuration_guard, thread_id=thread_id)
+             if operation != "read" else nullcontext())
     with guard:
         result = _execute_transaction(context, operation, payload, thread_id, scope, blocking, model_origin=model_origin)
     result = _record_settings_operation(context, operation, payload, result)

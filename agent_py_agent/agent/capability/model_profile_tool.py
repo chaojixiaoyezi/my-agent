@@ -44,6 +44,7 @@ from ..tooling.models import (
     ToolRuntimePolicy,
 )
 from ..user_space.group_authorization import GroupAuthorizationError
+from ..user_space.group_authorization_context import group_configuration_guard
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
@@ -365,6 +366,7 @@ class ManageModelsTool(BaseTool):
             with model_profile_write_check(catalog_write_check(self.agent)):
                 result = execute_model_profile_operation(
                     self.agent, request.operation, request.payload, thread_id=thread_id,
+                    configuration_guard=group_configuration_guard,
                 )
         except GroupAuthorizationError as exc:
             return _err(str(exc), exc.error_code, effect_outcome="not_started")

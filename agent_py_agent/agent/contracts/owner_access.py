@@ -2,6 +2,27 @@
 
 from __future__ import annotations
 
+_GROUP_AUTHORIZATION_ERRORS = {
+    'GROUP_AUTHORIZATION_REQUIRED': '尚未获得这项群能力授权，请由当前群主或已核验邀请人使用 /group 明确授权。',
+    'GROUP_AUTHORIZATION_UNAVAILABLE': '群授权记录不可读取或已损坏，未放宽权限。',
+    'GROUP_AUTHORITY_UNAVAILABLE': '无法核验当前群主、机器人及完整成员，请检查飞书权限后重试。',
+    'GROUP_AUTHORIZATION_NOT_AUTHORITY': '只有当前群主或已核验且仍在群内的邀请人能授予或撤销群能力。',
+    'GROUP_AUTHORIZATION_CONFLICT': '群授权版本已经变化，请重新查看 /group 后重试。',
+    'GROUP_AUTHORIZATION_INVALID': '群授权参数或可信发起人范围无效。',
+    'GROUP_AUTHORIZATION_MEMBER_REQUIRED': '当前发起人或授权目标不在原群，未执行这项群操作。',
+}
+
+
+# LLM: 拒绝只返回固定码与说明，不携带原策略、成员响应或底层异常正文。
+# 类用途: 向工具、人工控制与卡片统一报告可定位的群授权拒绝。
+class GroupAuthorizationError(ValueError):
+    # LLM: code来自本模块合同；diagnostics只由provider.safe_diagnostics生成，不抄异常正文或平台响应。
+    # 函数用途: 构造固定群授权错误及其安全诊断，不改变策略或业务状态。
+    def __init__(self, code: str, *, diagnostics=None):
+        self.error_code = code
+        self.diagnostics = dict(diagnostics or {})
+        super().__init__(_GROUP_AUTHORIZATION_ERRORS[code])
+
 
 # LLM: 只有结构化 local/main 与显式 Full Access 能解除 owner 墙；主工具组装与冷管理入口必须共用此裁决。
 # 函数用途: 统一裁决 owner 硬边界和命令权限档位，供工作区、文件工具、Shell 与 Gateway 共用。
@@ -63,6 +84,7 @@ def _narrower_access_mode(requested: str, owner_policy: str) -> str:
 
 
 __all__ = [
+    "GroupAuthorizationError",
     "is_complete_local_admin_owner",
     "is_local_admin_owner",
     "is_permission_admin",

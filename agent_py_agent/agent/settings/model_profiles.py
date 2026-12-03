@@ -19,7 +19,6 @@ from pathlib import Path
 from uuid import UUID, uuid4
 
 from ..common.json_io import locked_json_path
-from ..user_space.group_authorization_context import group_capability_guard
 from .model_provider_schema import (
     SCHEMA,
     ModelProfileError,
@@ -38,6 +37,7 @@ from .model_provider_schema import (
 from .model_provider_schema import (
     validate_model_profile as validate_model_profile,
 )
+from .owner_configuration_guard import OwnerConfigurationGuard, owner_configuration_guard
 from .shared_model_catalog import (
     initial_profile_key,
     public_shared_profiles,
@@ -317,7 +317,7 @@ class ModelSelectionConflict(ModelProfileError):
         self.field = field
 
 
-def _select_model(agent, payload, thread_id, *, blocking, selection_authority_check):
+def _select_model(agent, payload, thread_id, *, blocking, selection_authority_check, configuration_guard):
     from .thread_model_selection import thread_model_profile_id
 
     if not thread_id:
@@ -336,7 +336,7 @@ def _select_model(agent, payload, thread_id, *, blocking, selection_authority_ch
         raise ModelSelectionConflict("expected_thread_id", expected_thread, thread_id)
 
     path = model_profiles_path(agent.home_paths)
-    with group_capability_guard(agent, "assistant.configure", thread_id=thread_id, blocking=blocking):
+    with owner_configuration_guard(agent, configuration_guard, thread_id=thread_id, blocking=blocking):
         # 目录与线程保持原加锁顺序；锁内完成条件核验及原线程 CAS，不进行网络操作。
         # 卡片冻结的是完整目录。将其版本检查放在选择原事务内，只获取一次目录锁。
         lock_scope = profile_id if selection_authority_check is None else "default"
@@ -357,7 +357,8 @@ def _select_model(agent, payload, thread_id, *, blocking, selection_authority_ch
             else:
                 # 旧线程在首次无条件选择前沿原语义物化默认。
                 thread_model_profile_id(agent, thread_id, blocking=blocking)
-            thread_model_profile_id(agent, thread_id, select=profile_id, expected_revision=expected_revision, blocking=blocking)
+            thread_model_profile_id(agent, thread_id, select=profile_id, expected_revision=expected_revision,
+                                    blocking=blocking, configuration_guard=configuration_guard)
             return _model_selection_projection(agent, data, thread_id, blocking=blocking)
 
 
@@ -368,6 +369,7 @@ def _select_model(agent, payload, thread_id, *, blocking, selection_authority_ch
 def execute_model_profile_operation(
     agent: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True, read_only: bool = False,
     selection_authority_check: Callable[[], None] | None = None,
+    configuration_guard: OwnerConfigurationGuard | None = None,
 ) -> dict:
     lock_options = {} if blocking else {"blocking": False}
     if read_only and operation not in {"list", "decision_models", "auth_status", "auth_parameters"}:
@@ -383,7 +385,7 @@ def execute_model_profile_operation(
     path = model_profiles_path(agent.home_paths)
     if operation == "select":
         return _select_model(agent, payload, thread_id, blocking=blocking,
-                             selection_authority_check=selection_authority_check)
+                             selection_authority_check=selection_authority_check, configuration_guard=configuration_guard)
     if thread_id and operation != "list":
         from .thread_model_selection import _require_owner, thread_model_profile_id
 
@@ -403,17 +405,18 @@ def execute_model_profile_operation(
                      "auth_browser_start", "auth_browser_complete"}:
         from .model_oauth import execute_oauth
 
-        return execute_oauth(agent, operation, payload, read_only=read_only)
+        return execute_oauth(agent, operation, payload, read_only=read_only, configuration_guard=configuration_guard)
     if operation in {"discover", "probe"}:
         from .model_provider_network import execute_provider_network
 
         return execute_provider_network(agent, read_model_profiles(path), operation, payload)
     from .model_provider_operations import mutate_profiles
 
+    guard = owner_configuration_guard(agent, configuration_guard, thread_id=thread_id, blocking=blocking)
     path.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
     path.parent.chmod(0o700)
     added = None
-    with group_capability_guard(agent, "assistant.configure", thread_id=thread_id, **lock_options), locked_json_path(path, **lock_options):
+    with guard, locked_json_path(path, **lock_options):
         data = read_model_profiles(path)
         check = _WRITE_CHECK.get()
         before = deepcopy(data) if check is not None else None

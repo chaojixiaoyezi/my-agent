@@ -191,6 +191,11 @@ def group_capability_guard(agent, capability: str, *, thread_id: str = '', actor
             _ACTIVE_LEASES.reset(token)
 
 
+def group_configuration_guard(agent: object, *, thread_id: str = '', blocking: bool = True):
+    """给宿主已认证的设置入口装配原配置能力、身份核验与策略锁。"""
+    return group_capability_guard(agent, 'assistant.configure', thread_id=thread_id, blocking=blocking)
+
+
 # LLM: 最终写入只消费同owner/当前执行身份租约；配置租约不含grant或provider权，不能借其获监控能力。
 # 函数用途: 保持原配置目标和监控事务的身份边界，不从路径或名称猜授权。
 def require_group_mutation_lease(home, capability: str) -> None:

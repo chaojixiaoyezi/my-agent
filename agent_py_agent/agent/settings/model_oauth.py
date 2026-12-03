@@ -5,11 +5,11 @@ from __future__ import annotations
 import hmac
 import time
 from contextlib import nullcontext
+from functools import partial
 from pathlib import Path
 from uuid import uuid4
 
 from ..common.json_io import locked_json_path
-from ..user_space.group_authorization_context import group_capability_guard
 from .model_oauth_schema import (
     SIWC_CLIENT,
     chatgpt_callback_uri,
@@ -29,6 +29,7 @@ from .model_oauth_wire import (
     start_device,
 )
 from .model_provider_schema import ModelProfileError, validate_provider_id
+from .owner_configuration_guard import OwnerConfigurationGuard, owner_configuration_guard
 
 BROWSER_OPERATIONS = frozenset({"auth_browser_start", "auth_browser_complete"})
 
@@ -66,10 +67,10 @@ def _projection(auth: dict, *, reveal_code: bool = False) -> dict:
 
 # LLM: 手动 OAuth 网络返回后重新查询群授权并持策略锁提交原 CAS；迟到结果、撤权及旧请求不能写回。
 # 函数用途: 在配置未变且请求仍有效时提交登录状态。
-def _commit(path: Path, provider_id: str, binding: str, attempt: str, update: dict, *, agent) -> dict:
+def _commit(path: Path, provider_id: str, binding: str, attempt: str, update: dict, *, configuration_guard) -> dict:
     from .model_profiles import _save_profiles
 
-    with group_capability_guard(agent, "assistant.configure"), locked_json_path(path):
+    with configuration_guard(), locked_json_path(path):
         data, row = _provider(path, provider_id)
         if not row["enabled"] or oauth_binding(row) != binding or row["auth"].get("pending", {}).get("id") != attempt:
             raise ModelProfileError("登录已取消或配置已变化，迟到结果未保存。")
@@ -97,20 +98,23 @@ def _invalidate_previous_probe_generation(path, provider_id, binding, auth):
 
 # LLM: 手动写阶段持群能力锁；读取/取消免新增 grant，自动 refresh 不走此手动入口；每服务商一个请求，网络不持文件锁。
 # 函数用途: 执行用户明确选择的认证动作；空闲不会自行登录或调用模型。
-def execute_oauth(agent: object, operation: str, payload: dict, *, read_only: bool = False) -> dict:
+def execute_oauth(
+    agent: object, operation: str, payload: dict, *, read_only: bool = False,
+    configuration_guard: OwnerConfigurationGuard | None = None,
+) -> dict:
     from .model_profiles import _save_profiles, model_profiles_path
 
     path = model_profiles_path(agent.home_paths)
     provider_id = validate_provider_id(payload.get("provider_id"))
+    guard = partial(owner_configuration_guard, agent, configuration_guard)
     if operation in BROWSER_OPERATIONS:
-        return _browser_login(path, provider_id, operation, payload, agent=agent)
+        return _browser_login(path, provider_id, operation, payload, agent=agent, configuration_guard=guard)
     if operation == "auth_logout":
-        return _logout(path, provider_id, agent=agent)
-    guard = (nullcontext() if operation in {"auth_status", "auth_parameters", "auth_cancel"}
-             else group_capability_guard(agent, "assistant.configure"))
+        return _logout(path, provider_id, configuration_guard=guard)
+    metadata_guard = nullcontext() if operation in {"auth_status", "auth_parameters", "auth_cancel"} else guard()
     # 文件以原子替换提交，受托查询直接读已提交版本，避免为读取创建锁文件。
     metadata_lock = nullcontext() if read_only and operation in {"auth_status", "auth_parameters"} else locked_json_path(path)
-    with guard, metadata_lock:
+    with metadata_guard, metadata_lock:
         data, row = _provider(path, provider_id)
         auth = row["auth"]
         binding = oauth_binding(row)
@@ -155,23 +159,24 @@ def execute_oauth(agent: object, operation: str, payload: dict, *, read_only: bo
             execute_oauth(agent, "auth_cancel", {"provider_id": provider_id, "attempt_id": attempt})
             raise
         pending["next_poll_at"] = time.time() + pending["interval"]
-        return _commit(path, provider_id, binding, attempt, {"pending": pending}, agent=agent)
+        return _commit(path, provider_id, binding, attempt, {"pending": pending}, configuration_guard=guard)
     status, fields = poll_device(auth, pending)
     if status == "connected":
-        return _commit(path, provider_id, binding, attempt, {**fields, "generation": uuid4().hex, "pending": None}, agent=agent)
+        return _commit(path, provider_id, binding, attempt, {**fields, "generation": uuid4().hex, "pending": None},
+                       configuration_guard=guard)
     pending["interval"] += 5 if status == "slow_down" else 0
     pending["next_poll_at"] = time.time() + pending["interval"]
-    return _commit(path, provider_id, binding, attempt, {"pending": pending}, agent=agent)
+    return _commit(path, provider_id, binding, attempt, {"pending": pending}, configuration_guard=guard)
 
 
 # LLM: 浏览器登录与设备码共用唯一 pending 槽位和 _commit 的 CAS：开始只写本次 PKCE 等待状态（不联网），完成时锁内核对
 #   请求编号、期限与 state，锁外兑换一次授权码，再按配置绑定和请求编号提交；state 不符不清等待状态，伪造回调不能打断真实登录。
 #   只支持已启用的 ChatGPT 订阅服务商；通用 OAuth 仍走设备码。改动须同步 test_model_oauth 的浏览器登录用例。
 # 函数用途: 处理 TUI 发起的 ChatGPT 浏览器登录的开始与完成两步；会写 owner 私有模型目录，完成时向授权服务器换一次令牌。
-def _browser_login(path: Path, provider_id: str, operation: str, payload: dict, *, agent) -> dict:
+def _browser_login(path: Path, provider_id: str, operation: str, payload: dict, *, agent, configuration_guard) -> dict:
     from .model_profiles import _save_profiles
 
-    with group_capability_guard(agent, "assistant.configure"), locked_json_path(path):
+    with configuration_guard(), locked_json_path(path):
         data, row = _provider(path, provider_id)
         auth = row["auth"]
         if not row["enabled"] or auth["mode"] != "chatgpt":
@@ -213,9 +218,10 @@ def _browser_login(path: Path, provider_id: str, operation: str, payload: dict, 
                 and error.reason == "authorization_code_invalid"):
             # 仅保留本次登记元数据，不采用身份或令牌；原CAS同时保护取消及后来发起的登录。
             _commit(path, provider_id, binding, pending["id"],
-                    {"client_id": pending["issued_client_id"], "pending": None}, agent=agent)
+                    {"client_id": pending["issued_client_id"], "pending": None}, configuration_guard=configuration_guard)
         raise
-    return _commit(path, provider_id, binding, pending["id"], {**fields, "generation": uuid4().hex, "pending": None}, agent=agent)
+    return _commit(path, provider_id, binding, pending["id"], {**fields, "generation": uuid4().hex, "pending": None},
+                   configuration_guard=configuration_guard)
 
 
 # LLM: 只比结构化字段：请求编号、期限、state（常量时间比较）和授权码形状；不解析网页或错误文字。
@@ -289,15 +295,15 @@ def _clear_tokens(auth: dict) -> None:
 
 # LLM: 撤销网络在配置锁外；重进锁核对原登记、会话代次与pending编号，迟到退出不能删掉用户后来发起的新登录。
 # 函数用途: 尝试撤销远端会话后本地退出；撤销未确认也清令牌并提示到ChatGPT设置断开。
-def _logout(path: Path, provider_id: str, *, agent) -> dict:
+def _logout(path: Path, provider_id: str, *, configuration_guard) -> dict:
     from .model_profiles import _save_profiles
 
-    with group_capability_guard(agent, "assistant.configure"), locked_json_path(path):
+    with configuration_guard(), locked_json_path(path):
         _data, row = _provider(path, provider_id)
         auth = dict(row["auth"])
         expected = (oauth_binding(row), auth.get("generation"), auth.get("pending", {}).get("id"))
     confirmed = revoke_session(auth)
-    with group_capability_guard(agent, "assistant.configure"), locked_json_path(path):
+    with configuration_guard(), locked_json_path(path):
         data, row = _provider(path, provider_id)
         current = row["auth"]
         if expected != (oauth_binding(row), current.get("generation"), current.get("pending", {}).get("id")):

@@ -1,5 +1,7 @@
 """真实设置/人格写入口的群授权回归；仅临时原账与合成 provider，无网络或真实凭据。"""
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Event
 from uuid import uuid4
 
 import pytest
@@ -12,11 +14,16 @@ from agent_py_agent.agent.settings.decision_settings import execute_decision_set
 from agent_py_agent.agent.settings.model_profiles import (
     execute_model_profile_operation,
     model_profiles_path,
+    read_model_profiles,
 )
+from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError
 from agent_py_agent.agent.settings.thread_model_selection import thread_model_profile_id
 from agent_py_agent.agent.user_space.approval_mode import execute_approval_mode_operation
 from agent_py_agent.agent.user_space.group_authorization import GroupAuthorizationError
-from agent_py_agent.agent.user_space.group_authorization_context import group_capability_guard
+from agent_py_agent.agent.user_space.group_authorization_context import (
+    group_capability_guard,
+    group_configuration_guard,
+)
 from agent_py_agent.tests.test_group_authorization import _allow, _case
 from agent_py_agent.tests.test_model_profiles import profile
 
@@ -29,25 +36,45 @@ def test_group_model_write_and_selection_need_no_extra_monitor_grant(tmp_path):
     assert thread_model_profile_id(agent, source.thread_id) == 'default'
     model_id = str(uuid4())
     payload = {'profile_id': model_id, 'profile': profile()}
-    assert execute_model_profile_operation(agent, 'add', payload, thread_id=source.thread_id)['ok']
-    assert thread_model_profile_id(agent, source.thread_id, select=model_id) == model_id
+    assert execute_model_profile_operation(agent, 'add', payload, thread_id=source.thread_id,
+        configuration_guard=group_configuration_guard)['ok']
+    assert thread_model_profile_id(agent, source.thread_id, select=model_id,
+        configuration_guard=group_configuration_guard) == model_id
     agent._current_run_params.host_channel_actor = replace(actor, actor_id='ou_member')
-    assert thread_model_profile_id(agent, source.thread_id, select='default') == 'default'
+    assert thread_model_profile_id(agent, source.thread_id, select='default',
+        configuration_guard=group_configuration_guard) == 'default'
 
 
 def test_group_decision_patch_and_reset_both_gate_original_cas(tmp_path):
     agent, source, actor, raw, _calls = _case(tmp_path)
     current = execute_decision_settings_operation(agent, 'read', {}, thread_id=source.thread_id)
     payload = {'changes': {'enabled': True}, 'expected_revision': current['revision']}
-    saved = execute_decision_settings_operation(agent, 'patch', payload, thread_id=source.thread_id)
+    saved = execute_decision_settings_operation(agent, 'patch', payload, thread_id=source.thread_id,
+        configuration_guard=group_configuration_guard)
     agent._current_run_params.host_channel_actor = replace(actor, actor_id='ou_member')
     reset = execute_decision_settings_operation(agent, 'reset', {'fields': ['enabled'], 'expected_revision': saved['revision']},
-        thread_id=source.thread_id)
+        thread_id=source.thread_id, configuration_guard=group_configuration_guard)
     assert reset['revision'] != saved['revision']
     assert execute_decision_settings_operation(agent, 'read', {}, thread_id=source.thread_id)['revision'] == reset['revision']
     with pytest.raises(ValueError):
         execute_decision_settings_operation(agent, 'reset', {'fields': ['enabled'], 'expected_revision': saved['revision']},
-            thread_id=source.thread_id)
+            thread_id=source.thread_id, configuration_guard=group_configuration_guard)
+
+
+def test_group_settings_fail_closed_without_host_configuration_guard(tmp_path):
+    agent, source, _, _, calls = _case(tmp_path)
+    current = execute_decision_settings_operation(agent, 'read', {}, thread_id=source.thread_id)
+    catalog = model_profiles_path(agent.home_paths)
+    with pytest.raises(GroupAuthorizationError) as caught:
+        execute_model_profile_operation(agent, 'add', {'profile_id': str(uuid4()), 'profile': profile()})
+    assert caught.value.error_code == 'GROUP_AUTHORIZATION_UNAVAILABLE'
+    assert caught.value.effect_outcome == 'not_started'
+    with pytest.raises(GroupAuthorizationError) as caught:
+        execute_decision_settings_operation(agent, 'patch', {'changes': {'enabled': True},
+            'expected_revision': current['revision']}, thread_id=source.thread_id)
+    assert caught.value.error_code == 'GROUP_AUTHORIZATION_UNAVAILABLE'
+    assert caught.value.effect_outcome == 'not_started'
+    assert not catalog.exists() and calls == []
 
 
 def test_group_approval_policy_write_reuses_original_lock_and_preserves_grants(tmp_path):
@@ -205,7 +232,7 @@ def test_manual_oauth_rechecks_after_network_and_does_not_hold_policy_lock(tmp_p
     from agent_py_agent.tests.test_model_oauth import setup
 
     agent, _source, actor, raw, _calls = _case(tmp_path)
-    setup(agent)
+    setup(agent, configuration_guard=group_configuration_guard)
     _allow(agent, raw, actor, subject=actor.actor_id)
     def network(_auth):
         block = read_group_authorization(agent.home_paths)[1]
@@ -214,10 +241,69 @@ def test_manual_oauth_rechecks_after_network_and_does_not_hold_policy_lock(tmp_p
         return {'device_code': 'synthetic-device', 'user_code': 'ABCD', 'verification_uri': 'https://example.test',
             'interval': 1, 'expires_at': 9999999999}
     monkeypatch.setattr(model_oauth, 'start_device', network)
-    assert execute_model_profile_operation(agent, 'auth_start', {'provider_id': 'account'})['ok']
+    assert execute_model_profile_operation(agent, 'auth_start', {'provider_id': 'account'},
+        configuration_guard=group_configuration_guard)['ok']
     import json
     data = json.loads(model_profiles_path(agent.home_paths).read_text())
     assert data['providers']['account']['auth']['pending']['device_code'] == 'synthetic-device'
+
+
+def test_group_oauth_cancellation_during_network_preserves_original_cas(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings import model_oauth
+    from agent_py_agent.tests.test_model_oauth import setup
+
+    agent, _, _, _, calls = _case(tmp_path)
+    setup(agent, configuration_guard=group_configuration_guard)
+    request_started, request_return = Event(), Event()
+    path = model_profiles_path(agent.home_paths)
+
+    def network(_auth):
+        request_started.set()
+        assert request_return.wait(5)
+        return {'device_code': 'synthetic-device', 'user_code': 'ABCD', 'verification_uri': 'https://example.test',
+            'interval': 1, 'expires_at': 9999999999}
+
+    monkeypatch.setattr(model_oauth, 'start_device', network)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        pending = worker.submit(execute_model_profile_operation, agent, 'auth_start', {'provider_id': 'account'},
+            configuration_guard=group_configuration_guard)
+        try:
+            assert request_started.wait(5)
+            # 请求仍在网络阶段时，应能立即进入同一 owner 的策略锁并取消本次登录。
+            with group_configuration_guard(agent, blocking=False):
+                attempt = read_model_profiles(path)['providers']['account']['auth']['pending']['id']
+                response = execute_model_profile_operation(agent, 'auth_cancel',
+                    {'provider_id': 'account', 'attempt_id': attempt})
+                assert response['ok']
+        finally:
+            request_return.set()
+        with pytest.raises(ModelProfileError, match='登录已取消或配置已变化'):
+            pending.result(timeout=5)
+    assert 'pending' not in read_model_profiles(path)['providers']['account']['auth']
+    assert calls == []
+
+
+def test_group_oauth_checks_original_actor_after_network(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.host_actor import HostActorError
+    from agent_py_agent.agent.settings import model_oauth
+    from agent_py_agent.tests.test_model_oauth import setup
+
+    agent, _, actor, _, calls = _case(tmp_path)
+    setup(agent, configuration_guard=group_configuration_guard)
+
+    def network(_auth):
+        agent._current_run_params.host_channel_actor = replace(actor, conversation_id='oc_other')
+        return {'device_code': 'synthetic-device', 'user_code': 'ABCD', 'verification_uri': 'https://example.test',
+            'interval': 1, 'expires_at': 9999999999}
+
+    monkeypatch.setattr(model_oauth, 'start_device', network)
+    with pytest.raises(HostActorError) as caught:
+        execute_model_profile_operation(agent, 'auth_start', {'provider_id': 'account'},
+            configuration_guard=group_configuration_guard)
+    assert caught.value.error_code == 'CHANNEL_ACTOR_SCOPE_MISMATCH'
+    auth = read_model_profiles(model_profiles_path(agent.home_paths))['providers']['account']['auth']
+    assert set(auth['pending']) == {'id'}
+    assert calls == []
 
 
 def test_persona_repository_parent_root_cannot_hide_actual_group_target(tmp_path):

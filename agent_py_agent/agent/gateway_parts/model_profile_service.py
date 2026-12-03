@@ -27,7 +27,6 @@ from ..settings.embedding_selection import (
 from ..settings.model_profiles import (
     ModelProfileError,
     ModelSelectionConflict,
-    execute_model_profile_operation,
 )
 from ..tooling.delegated_scope import is_delegated_read_only
 from ..user_space.group_authorization import GroupAuthorizationError
@@ -273,7 +272,7 @@ def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocki
             raise ModelSelectionConflict("channel_binding", thread_id, None)
         if resolved.thread_id != thread_id:
             raise ModelSelectionConflict("thread_id", thread_id, resolved.thread_id)
-        result = execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
+        result = execute_conversation_model_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
         return {**result, "selection_binding": selector}
 
 

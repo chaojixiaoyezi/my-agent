@@ -30,15 +30,16 @@ def host(tmp_path, owner="alice"):
         owner_provider="local", owner_kind="user", owner_id=owner), config=AgentConfig())
 
 
-def setup(host, mode="oauth_device"):
+def setup(host, mode="oauth_device", *, configuration_guard=None):
     config = {"mode": mode} if mode == "chatgpt" else {"mode": mode, "client_id": "public-client",
         "device_url": "https://login.example.test/device", "token_url": "https://login.example.test/token", "scope": "models offline_access"}
     base = CHATGPT_BASE if mode == "chatgpt" else "https://api.example.test/v1"
     execute_model_profile_operation(host, "save_provider", {"provider_id": "account", "provider": {
-        "display_name": "本人账号", "api_base": base, "auth": config}})
+        "display_name": "本人账号", "api_base": base, "auth": config}}, configuration_guard=configuration_guard)
     key = str(uuid4())
     execute_model_profile_operation(host, "save_model", {"profile_id": key, "profile": {"provider_id": "account",
-        "model_name": "explicit-model", "model_backend": "openai_responses", "model_context_window_tokens": 128000}})
+        "model_name": "explicit-model", "model_backend": "openai_responses", "model_context_window_tokens": 128000}},
+        configuration_guard=configuration_guard)
     return key
 
 

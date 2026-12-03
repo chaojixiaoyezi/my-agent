@@ -24,6 +24,7 @@ from ..settings.model_profiles import (
     read_model_profiles,
 )
 from ..settings.model_provider_schema import validate_input_modalities
+from ..user_space.group_authorization_context import group_configuration_guard
 from ..user_space.interaction_refs import interaction_key, sign_interaction_reference
 from ..user_space.owner_resolver import OwnerIdentity, home_paths_with_owner, resolve_owner_home
 from .owner_conversation_store import owner_conversation_store
@@ -304,7 +305,8 @@ def _selection_submit(base, host, owner, row, operation, fields, *, blocking=Tru
     if operation == 'select':
         execute_model_profile_operation(
             host, operation, {'profile_id': profile_id, 'expected_revision': row['selection_revision']},
-            thread_id=row['thread_id'], selection_authority_check=lambda: _require_current(host, row), **lock_options,
+            thread_id=row['thread_id'], selection_authority_check=lambda: _require_current(host, row),
+            configuration_guard=group_configuration_guard, **lock_options,
         )
     else:
         # LLM: 原目录锁内再核对卡版本；默认设置不重入同一目录锁。
@@ -312,7 +314,8 @@ def _selection_submit(base, host, owner, row, operation, fields, *, blocking=Tru
         def check(before, after):
             _require_current(host, row)
         with model_profile_write_check(check):
-            execute_model_profile_operation(host, operation, {'profile_id': profile_id}, thread_id=row['thread_id'], **lock_options)
+            execute_model_profile_operation(host, operation, {'profile_id': profile_id}, thread_id=row['thread_id'],
+                                            configuration_guard=group_configuration_guard, **lock_options)
     return {'ok': True, 'message': '模型选择已保存；下一次模型请求采用新选择。'}
 
 
@@ -362,5 +365,5 @@ def _save_model_form(host, row, fields, *, blocking=True):
     with model_profile_write_check(check):
         execute_model_profile_operation(host, 'save_profile' if row['profile_id'] else 'add',
                                         {'profile_id': profile_id, 'profile': form, 'editing': bool(row['profile_id'])},
-                                        thread_id=row['thread_id'], **lock_options)
+                                        thread_id=row['thread_id'], configuration_guard=group_configuration_guard, **lock_options)
     return {'ok': True, 'message': '模型配置已保存；请重新打开 /model 选择。'}

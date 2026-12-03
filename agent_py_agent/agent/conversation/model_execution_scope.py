@@ -17,6 +17,7 @@ from ..settings.model_scope import (
     model_selection_snapshot,
     prepare_model_dependencies,
 )
+from ..user_space.group_authorization_context import group_configuration_guard
 
 _DECISION_SETTINGS_OPERATIONS = {
     "decision_read": "read",
@@ -153,7 +154,7 @@ def manage_decision_settings(
         on_commit = decision_policy.notify_decision_settings_changed
     return execute_decision_settings_operation(
         agent, operation, payload, thread_id=thread_id, blocking=blocking, model_origin=model_origin,
-        on_commit=on_commit,
+        on_commit=on_commit, configuration_guard=group_configuration_guard,
     )
 
 
@@ -176,6 +177,7 @@ def execute_conversation_model_operation(
 
     return execute_model_profile_operation(
         agent, operation, payload, thread_id=thread_id, blocking=blocking, read_only=read_only,
+        configuration_guard=group_configuration_guard,
     )
 
 

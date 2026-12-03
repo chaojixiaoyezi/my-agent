@@ -14,6 +14,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_private_json_file_atomic_unlocked,
 )
+from ..contracts.owner_access import GroupAuthorizationError as GroupAuthorizationError
 from ..conversation.host_actor import HostChannelActor
 from .owner_policy_seed_payloads import default_tool_policy_payload
 
@@ -21,26 +22,6 @@ GROUP_CAPABILITIES = frozenset({'monitors.create'})
 _LEGACY_CAPABILITIES = GROUP_CAPABILITIES | {'assistant.configure'}
 GROUP_AUTHORIZATION_FIELD = 'group_authorization'
 _SCHEMA = 'group-authorization.v1'
-_ERRORS = {
-    'GROUP_AUTHORIZATION_REQUIRED': '尚未获得这项群能力授权，请由当前群主或已核验邀请人使用 /group 明确授权。',
-    'GROUP_AUTHORIZATION_UNAVAILABLE': '群授权记录不可读取或已损坏，未放宽权限。',
-    'GROUP_AUTHORITY_UNAVAILABLE': '无法核验当前群主、机器人及完整成员，请检查飞书权限后重试。',
-    'GROUP_AUTHORIZATION_NOT_AUTHORITY': '只有当前群主或已核验且仍在群内的邀请人能授予或撤销群能力。',
-    'GROUP_AUTHORIZATION_CONFLICT': '群授权版本已经变化，请重新查看 /group 后重试。',
-    'GROUP_AUTHORIZATION_INVALID': '群授权参数或可信发起人范围无效。',
-    'GROUP_AUTHORIZATION_MEMBER_REQUIRED': '当前发起人或授权目标不在原群，未执行这项群操作。',
-}
-
-
-# LLM: 拒绝只返回固定码与说明，不携带原策略、成员响应或底层异常正文。
-# 类用途: 向工具、人工控制与卡片统一报告可定位的群授权拒绝。
-class GroupAuthorizationError(ValueError):
-    # LLM: code来自本模块合同；diagnostics只由provider.safe_diagnostics生成，不抄异常正文或平台响应。
-    # 函数用途: 构造固定群授权错误及其安全诊断，不改变策略或业务状态。
-    def __init__(self, code: str, *, diagnostics=None):
-        self.error_code = code
-        self.diagnostics = dict(diagnostics or {})
-        super().__init__(_ERRORS[code])
 
 
 # LLM: 对象由宿主 adapter 官方查询生成；成员必须是完整真人 open_id，不能用模型声明或 tenant token 的在群状态代替真人。

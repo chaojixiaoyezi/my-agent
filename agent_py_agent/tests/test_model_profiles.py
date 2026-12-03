@@ -72,9 +72,10 @@ def profile(**values):
             "model_context_window_tokens": 96000, **values}
 
 
-def add(host, **values):
+def add(host, *, configuration_guard=None, **values):
     profile_id = str(uuid4())
-    result = execute_model_profile_operation(host, "add", {"profile_id": profile_id, "profile": profile(**values)})
+    result = execute_model_profile_operation(host, "add", {"profile_id": profile_id, "profile": profile(**values)},
+                                             configuration_guard=configuration_guard)
     return profile_id, result
 
 

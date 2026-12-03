@@ -15,6 +15,7 @@ from ..settings.parameter_changes import ChangeOrigin, WritePaths, reset_paramet
 from ..settings.parameter_registry import parameter_registry
 from ..settings.thread_model_selection import default_model_profile_id, thread_model_profile_id
 from ..settings.user_config_capability import user_config_path
+from ..user_space.group_authorization_context import group_configuration_guard
 
 
 def _owner_settings_path(call):
@@ -188,7 +189,8 @@ def set_task_override(call):
             raise HostAPIError('REVISION_CONFLICT', 409)
         try:
             selected = thread_model_profile_id(agent, thread.thread_id,
-                select=call.params['model_profile_id'], expected_revision=expected)
+                select=call.params['model_profile_id'], expected_revision=expected,
+                configuration_guard=group_configuration_guard)
         except ModelProfileError as error:
             latest = agent.conversation_store.threads.load(thread.thread_id)
             if latest is not None and latest.model_selection_revision != expected:

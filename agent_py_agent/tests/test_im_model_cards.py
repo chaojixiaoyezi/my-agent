@@ -18,6 +18,7 @@ from agent_py_agent.agent.settings.model_profiles import (
     model_profiles_path,
     read_model_profiles,
 )
+from agent_py_agent.agent.user_space.group_authorization_context import group_configuration_guard
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_model_profiles import Host, add
@@ -282,7 +283,7 @@ def test_actual_catalog_stays_outside_owner_file_and_shell_reads(tmp_path, monke
     from agent_py_agent.agent.path_access_policy import PathAccessPolicy
     from agent_py_agent.tests.test_host_files_access import _registry, _shell
     base, _, _, host, _ = setup(tmp_path, monkeypatch, group=group)
-    add(host, api_key='synthetic-catalog-secret')
+    add(host, api_key='synthetic-catalog-secret', configuration_guard=group_configuration_guard)
     catalog = model_profiles_path(host.home_paths)
     monkeypatch.setenv('MY_AGENT_HOME', str(base.home_paths.root))
     policy = PathAccessPolicy.from_values(mode='full', owner_scope_root=host.home_paths.owner_home_dir,
@@ -365,7 +366,7 @@ def test_selection_and_private_form_scope_comes_from_original_owner(tmp_path, mo
 
 def test_group_default_changes_only_original_group_future_threads(tmp_path, monkeypatch):
     base, _, scope, host, thread = setup(tmp_path, monkeypatch, group=True)
-    profile_id, _ = add(host, model_name='group-default')
+    profile_id, _ = add(host, model_name='group-default', configuration_guard=group_configuration_guard)
     original_selection = host.conversation_store.threads.load(thread.thread_id).model_profile_id
     model_profile_service.execute_model_text_control(base, parse_conversation_control('/model'), scope)
     assert submit(base, callback(base, decision='set_default', fields={'profile_id': profile_id}))['ok']

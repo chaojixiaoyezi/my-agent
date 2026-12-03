@@ -8,7 +8,6 @@ from contextlib import nullcontext
 from dataclasses import asdict, dataclass, replace
 
 from ..backends.errors import ModelNotConfiguredError
-from ..user_space.group_authorization_context import group_capability_guard
 from .model_profiles import (
     ModelProfileError,
     model_profiles_path,
@@ -16,6 +15,7 @@ from .model_profiles import (
     selected_model_config,
 )
 from .model_provider_schema import ModelProfileGeneration
+from .owner_configuration_guard import OwnerConfigurationGuard, owner_configuration_guard
 
 SUBAGENT_MODEL_ADVICE_KEY = "host_subagent_model_advice.v1"
 # 模型指纹摘要的连接字段（生成连接版本摘要那一组，另加模型名与会话头）：密钥、接口地址、协议、模型名、请求头或登录代次
@@ -100,7 +100,10 @@ def read_thread_model_profile_id(agent: object, thread, *, owner_default: str | 
 
 # LLM: 显式群选择先持原策略锁到canonical thread CAS；C在外层原T门内仅非阻塞抢锁，不新增授权/热改在途运行片。
 # 函数用途: 读取或显式设置模型与覆盖事实；只在实际换模型时清除校准，不增加自动采用或确认流程。
-def thread_model_profile_id(agent: object, thread_id: str, *, select: str | None = None, expected_revision: int | None = None, blocking: bool = True) -> str:
+def thread_model_profile_id(
+    agent: object, thread_id: str, *, select: str | None = None, expected_revision: int | None = None,
+    blocking: bool = True, configuration_guard: OwnerConfigurationGuard | None = None,
+) -> str:
     store = agent.conversation_store
     thread = store.threads.load(thread_id)
     if thread is None:
@@ -137,7 +140,8 @@ def thread_model_profile_id(agent: object, thread_id: str, *, select: str | None
         )
 
     lock_options = {} if blocking else {"blocking": False}
-    guard = group_capability_guard(agent, "assistant.configure", thread_id=thread_id, **lock_options) if select is not None else nullcontext()
+    guard = (owner_configuration_guard(agent, configuration_guard, thread_id=thread_id, blocking=blocking)
+             if select is not None else nullcontext())
     with guard:
         return store.threads.update_atomic(thread_id, update, **lock_options).model_profile_id
 
