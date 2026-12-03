@@ -155,10 +155,10 @@ def import_legacy_owner_configuration(home_paths, *, agent_values: dict, capabil
                                       environ: Mapping, expected_generation: str | None) -> dict:
     from uuid import NAMESPACE_URL, uuid5
 
+    from ..common.home_paths import MyAgentHomePaths
     from ..common.json_io import locked_json_path
     from ..common.nofollow_fs import ensure_private_dir
     from ..contracts.owner_access import is_complete_local_admin_owner
-    from ..user_space.home_layout import MyAgentHomePaths
     from .model_profiles import _save_profiles, model_profiles_path, read_model_profiles
     from .model_provider_schema import ModelProfileError, validate_catalog_generation
 

@@ -1,7 +1,7 @@
-"""Canonical v2 owner path, directory, and seed projections."""
+"""v2 Home 初始化目录与种子清单。"""
 
-# LLM: 本模块是 v2 路径及种子投影；插件权威沿 owner data，不新增自动启用种子，已移除旧目录不可恢复。
-# 模块用途: 生成 owner v2 目录、文件路径和首次初始化种子清单。
+# LLM: 插件权威沿 owner data，不新增自动启用种子，已移除旧目录不可恢复。
+# 模块用途: 生成 owner v2 目录与首次初始化种子清单，保留路径投影入口。
 
 from __future__ import annotations
 
@@ -10,6 +10,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from ..common.home_paths import owner_root_path_fields, v2_home_path_fields
 from .owner_policy_seed_payloads import (
     default_memory_policy_payload,
     default_permissions_payload,
@@ -26,16 +27,6 @@ from .persona_templates import (
 )
 
 HOME_SCHEMA_VERSION = "my-agent-home.v2"
-
-
-def v2_home_path_fields(home: Path) -> dict[str, Path]:
-    return {
-        **_shared_path_fields(home),
-        **_owner_path_fields(home),
-        **_identity_path_fields(home),
-        **_global_index_path_fields(home),
-        **_system_path_fields(home),
-    }
 
 
 def v2_home_directories(paths: Any) -> tuple[Path, ...]:
@@ -188,144 +179,9 @@ def v2_seed_jsons(paths: Any) -> tuple[tuple[Path, dict[str, object]], ...]:
     )
 
 
-def _shared_path_fields(home: Path) -> dict[str, Path]:
-    shared_dir = home / "shared"
-    shared_indexes_dir = shared_dir / "indexes"
-    return {
-        "shared_dir": shared_dir,
-        "shared_builtin_dir": shared_dir / "builtin",
-        "shared_skills_dir": shared_dir / "skills",
-        "shared_optional_skills_dir": shared_dir / "optional_skills",
-        "shared_role_templates_dir": shared_dir / "role_templates",
-        "shared_policy_templates_dir": shared_dir / "policy_templates",
-        "shared_scripts_dir": shared_dir / "scripts",
-        "shared_indexes_dir": shared_indexes_dir,
-        "shared_indexes_skills_jsonl": shared_indexes_dir / "skills.jsonl",
-        "shared_indexes_role_templates_jsonl": shared_indexes_dir / "role_templates.jsonl",
-    }
-
-
-def _owner_path_fields(home: Path) -> dict[str, Path]:
-    owners_dir = home / "owners"
-    return {
-        "owners_dir": owners_dir,
-        "local_owners_dir": owners_dir / "local",
-        **_owner_root_path_fields(owners_dir / "local" / "main"),
-    }
-
-
 def owner_retention_view(owner_root: Path) -> SimpleNamespace:
     """从可信 owner 根读取路径布局，供只读引用扫描使用。"""
-    return SimpleNamespace(**_owner_root_path_fields(owner_root))
-
-
-def _owner_root_path_fields(owner_home_dir: Path) -> dict[str, Path]:
-    return {
-        "owner_home_dir": owner_home_dir,
-        "owner_soul_md": owner_home_dir / "SOUL.md",
-        "owner_user_md": owner_home_dir / "USER.md",
-        "owner_agents_md": owner_home_dir / "AGENTS.md",
-        "owner_memory_md": owner_home_dir / "memory.md",
-        "owner_memory_hot_md": owner_home_dir / "memory-hot.md",
-        "owner_permissions_json": owner_home_dir / "permissions.json",
-        "owner_quota_json": owner_home_dir / "quota.json",
-        "owner_retention_json": owner_home_dir / "retention.json",
-        "owner_memory_policy_json": owner_home_dir / "memory_policy.json",
-        "owner_skill_policy_json": owner_home_dir / "skill_policy.json",
-        "owner_tool_policy_json": owner_home_dir / "tool_policy.json",
-        "owner_sessions_dir": owner_home_dir / "sessions",
-        **_owner_memory_path_fields(owner_home_dir / "memory"),
-        **_owner_workspace_path_fields(owner_home_dir),
-    }
-
-
-# LLM: This mapping is the sole owner Memory layout contract consumed by HomePaths and composition root wiring.
-# 函数用途: 返回 Candidate、Daily、long-term、lesson、routing 与 Curator 的规范路径字段。
-def _owner_memory_path_fields(owner_memory_dir: Path) -> dict[str, Path]:
-    return {
-        "owner_memory_dir": owner_memory_dir,
-        "owner_memory_daily_dir": owner_memory_dir / "daily",
-        "owner_memory_lessons_dir": owner_memory_dir / "lessons",
-        "owner_memory_routing_dir": owner_memory_dir / "routing",
-        "owner_memory_routing_index_md": owner_memory_dir / "routing" / "INDEX.md",
-        "owner_memory_candidates_jsonl": owner_memory_dir / "candidates.jsonl",
-        "owner_memory_ops_jsonl": owner_memory_dir / "ops.jsonl",
-        "owner_memory_long_term_dir": owner_memory_dir / "long_term",
-        "owner_memory_long_term_jsonl": owner_memory_dir / "long_term" / "memory.jsonl",
-        "owner_memory_curator_dir": owner_memory_dir / "curator",
-        "owner_memory_curator_state_json": owner_memory_dir / "curator" / "state.json",
-        "owner_memory_curator_runs_dir": owner_memory_dir / "curator" / "runs",
-    }
-
-
-# LLM: 与 owner_resolver 的可信 owner 投影保持同一布局；这里只声明路径，不创建插件目录或安装状态。
-#   自学习 Skill 提案目录只在首次生成提案时创建，且名字不能是 Curator 迁移会清理的 learning_drafts。
-# 函数用途: 生成 owner 工作与控制数据的规范位置，插件不会随业务工作区变化迁移。
-def _owner_workspace_path_fields(owner_home_dir: Path) -> dict[str, Path]:
-    owner_data_dir = owner_home_dir / "data"
-    scheduler_dir = owner_data_dir / "scheduler"
-    return {
-        "owner_tasks_dir": owner_home_dir / "tasks",
-        "owner_runs_dir": owner_home_dir / "runs",
-        "owner_agents_dir": owner_home_dir / "agents",
-        "owner_compact_dir": owner_home_dir / "compact",
-        "owner_workspace_dir": owner_home_dir / "workspace",
-        "owner_artifacts_dir": owner_home_dir / "artifacts",
-        "owner_audit_dir": owner_home_dir / "audit",
-        "owner_data_dir": owner_data_dir,
-        "owner_plugins_dir": owner_data_dir / "plugins",
-        "owner_artifact_backups_dir": owner_data_dir / "artifact_backups",
-        "owner_skill_proposals_dir": owner_data_dir / "skill_proposals",
-        "owner_skill_learning_dir": owner_data_dir / "skill_learning",
-        "owner_decision_outcomes_jsonl": owner_data_dir / "decision" / "outcomes.jsonl",
-        "owner_decision_reach_counts_json": owner_data_dir / "decision" / "reach_counts.json",
-        # 上下文校准比值缓存（按分词身份，只有数字）：context_calibration_carry 唯一读写。
-        "owner_context_calibration_json": owner_data_dir / "context" / "calibration.json",
-        "owner_scheduler_dir": scheduler_dir,
-        "owner_scheduler_store_json": scheduler_dir / "store.json",
-        "owner_scheduler_history_jsonl": scheduler_dir / "history.jsonl",
-        "owner_logs_dir": owner_home_dir / "logs",
-        "owner_cache_dir": owner_home_dir / "cache",
-        "owner_tmp_dir": owner_home_dir / "tmp",
-        "owner_trash_dir": owner_home_dir / "trash",
-        "owner_capability_requests_dir": owner_home_dir / "capability_requests",
-        "owner_temporary_grants_dir": owner_home_dir / "temporary_grants",
-        "owner_audit_log_jsonl": owner_home_dir / "audit_log.jsonl",
-    }
-
-
-def _identity_path_fields(home: Path) -> dict[str, Path]:
-    identity_dir = home / "identity"
-    return {
-        "identity_dir": identity_dir,
-        "canonical_users_dir": identity_dir / "canonical_users",
-        "linked_identities_jsonl": identity_dir / "linked_identities.jsonl",
-        "provider_identity_dir": identity_dir / "provider_identity",
-    }
-
-
-def _global_index_path_fields(home: Path) -> dict[str, Path]:
-    global_index_dir = home / "global_index"
-    return {
-        "global_index_dir": global_index_dir,
-        "global_index_owners_jsonl": global_index_dir / "owners.jsonl",
-        "global_index_active_tasks_jsonl": global_index_dir / "active_tasks.jsonl",
-        "global_index_active_runs_jsonl": global_index_dir / "active_runs.jsonl",
-        "global_index_active_agents_jsonl": global_index_dir / "active_agents.jsonl",
-    }
-
-
-def _system_path_fields(home: Path) -> dict[str, Path]:
-    system_dir = home / "system"
-    return {
-        "system_dir": system_dir,
-        "system_schema_version_json": system_dir / "schema_version.json",
-        "system_config_dir": system_dir / "config",
-        "system_audit_dir": system_dir / "audit",
-        "system_metrics_dir": system_dir / "metrics",
-        "system_doctor_dir": system_dir / "doctor",
-        "system_backups_dir": system_dir / "backups",
-    }
+    return SimpleNamespace(**owner_root_path_fields(owner_root))
 
 
 def _schema_version_payload() -> dict[str, object]:

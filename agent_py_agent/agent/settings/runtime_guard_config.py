@@ -6,7 +6,7 @@ import copy
 import time
 from pathlib import Path
 
-from ..user_space.home_layout import MyAgentHomePaths, home_paths
+from ..common.home_paths import MyAgentHomePaths, home_paths
 from .deployment_policy import (
     DeploymentPolicyError,
     RuntimeGuardPolicy,
