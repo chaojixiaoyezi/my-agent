@@ -1370,10 +1370,8 @@ def test_dispatch_checkpoint_and_in_flight_label_do_not_create_deferred_authorit
 
 
 def test_host_business_error_survives_durable_replay_without_second_execution(tmp_path):
-    from agent_py_agent.agent.tooling.tool_operation_coordinator import (
-        _complete_terminal_result,
-        _result_from_record,
-    )
+    from agent_py_agent.agent.local_storage.tool_operations import has_complete_terminal_tool_result
+    from agent_py_agent.agent.tooling.tool_operation_coordinator import _result_from_record
 
     facts = {'source': 'business_host', 'code': 'SPACE_NAME_CONFLICT', 'http_status': 409,
              'next_action': '改用不同名称；不要原样重试。'}
@@ -1384,7 +1382,7 @@ def test_host_business_error_survives_durable_replay_without_second_execution(tm
     call = _call('run-1', 'call-host-error', 7)
     first = _execute(registry, call)
     record = store.get_tool_operation(owner_id='owner-a', run_id='run-1', operation_id=call.operation_id)
-    assert record.result['host_error'] == facts and _complete_terminal_result(record)
+    assert record.result['host_error'] == facts and has_complete_terminal_tool_result(record)
     reopened = LocalStore(tmp_path / 'local.db', enable_fts=False)
     replay_tool = _CountingTool()
     replay = _execute(_registry(tmp_path, reopened, replay_tool), call)
@@ -1393,8 +1391,8 @@ def test_host_business_error_survives_durable_replay_without_second_execution(tm
     assert not replay.retryable and replay_tool.calls == 0 and tool.calls == 1
     assert '; error_code=SPACE_NAME_CONFLICT;' in replay.render_for_prompt().splitlines()[0]
     old = replace(record, result={key: value for key, value in record.result.items() if key != 'host_error'})
-    assert _complete_terminal_result(old) and _result_from_record(old).host_error == {}
+    assert has_complete_terminal_tool_result(old) and _result_from_record(old).host_error == {}
     for bad in ({**facts, 'source': 'provider'}, {**facts, 'retryable': True},
                 {**facts, 'http_status': True}, {**facts, 'code': 'FAKE; injected=true'}):
         corrupt = replace(record, result={**record.result, 'host_error': bad})
-        assert not _complete_terminal_result(corrupt)
+        assert not has_complete_terminal_tool_result(corrupt)

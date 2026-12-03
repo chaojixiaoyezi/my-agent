@@ -40,6 +40,11 @@ from ..contracts.effect_settlement import (
     classify_effect_settlement,
     operation_status_for_settlement,
 )
+from ..contracts.tool_execution_result import (
+    TOOL_EXECUTION_RESULT_SCHEMA,
+    host_error_facts,
+    source_effect_facts,
+)
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import sqlite_connection_reuse
 from ..local_storage import (
@@ -55,7 +60,10 @@ from ..local_storage import (
     ToolOperationReopenRequest,
     new_tool_operation_holder,
 )
-from ..local_storage.tool_operations import TOOL_OPERATION_TERMINAL_STATUSES
+from ..local_storage.tool_operations import (
+    TOOL_OPERATION_TERMINAL_STATUSES,
+    has_complete_terminal_tool_result,
+)
 from ..runtime_db.managed_operation_store import (
     AuthorityContextMissing,
     RuntimeConflictError,
@@ -69,11 +77,8 @@ from .models import (
     ToolOperationReconciliation,
     ToolOperationSettlementContext,
     apply_tool_execution_facts,
-    host_error_facts,
-    source_effect_facts,
 )
 
-_RESULT_SCHEMA = "tool_execution_result.v1"
 # 工具操作租约最短 900 秒：低于此值没有并发保护意义。
 _MINIMUM_LEASE_SECONDS = 900
 # 工具操作租约宽限 300 秒：操作即将超时前给收尾机会。
@@ -1319,7 +1324,7 @@ def _result_payload(
         else result.effect_outcome
     )
     return {
-        "schema_version": _RESULT_SCHEMA,
+        "schema_version": TOOL_EXECUTION_RESULT_SCHEMA,
         "result_ref": _operation_result_ref(result),
         "tool": result.tool,
         "ok": result.ok,
@@ -1357,7 +1362,7 @@ def _operation_result_ref(result: ToolHandlerOutcome) -> str:
 # 函数用途: 将保存的工具结果还原为展示对象，保留诊断但不改变原记录。
 def _result_from_record(record: ToolOperationRecord) -> ToolHandlerOutcome:
     payload = record.result if isinstance(record.result, dict) else {}
-    if payload.get("schema_version") != _RESULT_SCHEMA:
+    if payload.get("schema_version") != TOOL_EXECUTION_RESULT_SCHEMA:
         return _operation_error(
             record.tool,
             "TOOL_OPERATION_OUTCOME_UNKNOWN",
@@ -1428,7 +1433,7 @@ def replay_completed_tool_operation(record: ToolOperationRecord) -> ToolHandlerO
         return _operation_error(
             record.tool, "TOOL_OPERATION_OUTCOME_UNKNOWN", "原操作尚无可重放的确定结果，请核对原操作状态。",
         )
-    if not _complete_terminal_result(record):
+    if not has_complete_terminal_tool_result(record):
         return _operation_error(
             record.tool, "TOOL_OPERATION_OUTCOME_UNKNOWN", "原操作结果不完整或与终态不符，请核对原操作记录。",
         )
@@ -1457,50 +1462,6 @@ def replay_completed_tool_operation(record: ToolOperationRecord) -> ToolHandlerO
     apply_tool_execution_facts(result, handler_executed=False,
                                failure_stage="" if result.ok else ToolFailureStage.EFFECT_RECONCILIATION)
     return result
-
-
-# LLM: 正式结果必须保留核心字段与严格类型；只检查持久协议，不能从工具正文补齐丢失事实。
-# 函数用途: 拒绝截断、错误类型和相互矛盾的终态结果，同时接纳原未启动取消回执。
-def _complete_terminal_result(record: ToolOperationRecord) -> bool:
-    payload = record.result
-    if not isinstance(payload, dict) or payload.get("schema_version") != _RESULT_SCHEMA:
-        return False
-    required = {"tool": str, "ok": bool, "output": str, "handler_executed": bool}
-    if any(type(payload.get(key)) is not kind for key, kind in required.items()):
-        return False
-    if payload["tool"] != record.tool or payload["ok"] != (record.status == TOOL_OPERATION_SUCCEEDED):
-        return False
-    strings = ("result_ref", "call_id", "error_code", "reported_error_code", "error_category",
-               "recommended_action", "recovery_hint", "effect_outcome", "effect_source_ref",
-               "failure_stage", "next_action")
-    if any(key in payload and not isinstance(payload[key], str) for key in strings):
-        return False
-    if "next_action" in payload and len(payload["next_action"]) > 2048:
-        return False
-    if "result_envelope" in payload and not isinstance(payload["result_envelope"], dict):
-        return False
-    if "source_effect" in payload and (not isinstance(payload["source_effect"], dict)
-            or source_effect_facts(payload["source_effect"]) != payload["source_effect"]):
-        return False
-    if "host_error" in payload and (not isinstance(payload["host_error"], dict)
-            or host_error_facts(payload["host_error"]) != payload["host_error"]):
-        return False
-    if "retryable" in payload and type(payload["retryable"]) is not bool:
-        return False
-    if "duration_ms" in payload and type(payload["duration_ms"]) not in (int, float):
-        return False
-    allowed_effects = (
-        {"", "none", "committed"}
-        if record.status == TOOL_OPERATION_SUCCEEDED
-        else {"", "not_started", "failed"}
-    )
-    if payload.get("effect_outcome", "") not in allowed_effects:
-        return False
-    if record.status == "cancelled" and (
-        payload.get("effect_outcome") != "not_started" or payload["handler_executed"]
-    ):
-        return False
-    return True
 
 
 def _operation_error(

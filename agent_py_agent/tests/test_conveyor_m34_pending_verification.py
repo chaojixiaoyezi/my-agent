@@ -397,14 +397,14 @@ def test_abandoned_manual_verification_still_replays_unknown(runtime):
 
 
 def test_unreplayable_manual_result_fails_closed_without_state_change(runtime, monkeypatch):
-    from agent_py_agent.agent.tooling import tool_operation_coordinator
+    from agent_py_agent.agent.local_storage import tool_operations
 
     run = _run(runtime, "run-isolated")
     op_id = "tool_operation:guarded"
     _insert_operations(runtime, [(op_id, run, "UNKNOWN", 0, {"args_hash": "original"})])
     before = dict(runtime.get_operation(op_id))
     # 确定性错误用例：模拟读口合同与写出结果漂移。
-    monkeypatch.setattr(tool_operation_coordinator, "_complete_terminal_result", lambda _record: False)
+    monkeypatch.setattr(tool_operations, "matches_tool_execution_result", lambda *_args, **_fields: False)
 
     outcome = _settle(runtime, op_id, "recorded")
     assert outcome == {"settled": False, "reason": "operation_result_not_replayable"}

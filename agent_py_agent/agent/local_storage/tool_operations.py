@@ -20,6 +20,7 @@ from dataclasses import dataclass, field, replace
 from typing import Any
 
 from ..common.heartbeat import process_start_time, start_time_matches
+from ..contracts.tool_execution_result import matches_tool_execution_result
 
 TOOL_OPERATION_RUNNING = "running"
 TOOL_OPERATION_SUCCEEDED = "succeeded"
@@ -99,6 +100,16 @@ class ToolOperationRecord:
     attempt_id: str = ""
     first_dispatch_at: float | None = None
     component_receipts: list[dict[str, Any]] = field(default_factory=list)
+
+
+def has_complete_terminal_tool_result(record: ToolOperationRecord) -> bool:
+    """按原操作行的工具和终态校验已持久的工具结果。"""
+    return record.status in TOOL_OPERATION_TERMINAL_STATUSES and matches_tool_execution_result(
+        record.result,
+        tool=record.tool,
+        expected_ok=record.status == TOOL_OPERATION_SUCCEEDED,
+        require_unstarted=record.status == TOOL_OPERATION_CANCELLED,
+    )
 
 
 @dataclass(frozen=True)

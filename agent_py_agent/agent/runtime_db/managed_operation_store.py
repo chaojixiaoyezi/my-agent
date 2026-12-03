@@ -46,6 +46,7 @@ from ..contracts.effect_settlement import (
     SETTLEMENT_NOT_STARTED,
     operation_status_for_settlement,
 )
+from ..contracts.tool_execution_result import TOOL_EXECUTION_RESULT_SCHEMA
 from ..io.sqlite_connection import sqlite_error_details
 from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..local_storage.tool_operations import (
@@ -66,6 +67,7 @@ from ..local_storage.tool_operations import (
     ToolOperationStateError,
     checked_component_receipts,
     checked_first_dispatch_at,
+    has_complete_terminal_tool_result,
     merge_tool_operation_dispatch,
     tool_operation_host_id,
 )
@@ -955,10 +957,10 @@ def _manual_verification_payload(payload, row, disposition: str) -> str:
         return OP_UNKNOWN
     recorded = disposition == "recorded"
     # 账本状态沿结算词表（applied/not_started），result 用协调器终态词表（committed/not_started + handler_executed），
-    # 与 tool_operation_coordinator._complete_terminal_result 的读口合同一致。
+    # 与原终态重放共用持久结果校验。
     effect = SETTLEMENT_APPLIED if recorded else SETTLEMENT_NOT_STARTED
     payload["result"] = {
-        "schema_version": "tool_execution_result.v1", "tool": row["operation_type"],
+        "schema_version": TOOL_EXECUTION_RESULT_SCHEMA, "tool": row["operation_type"],
         "ok": recorded, "handler_executed": recorded,
         "effect_outcome": "committed" if recorded else SETTLEMENT_NOT_STARTED,
         "output": "管理员已核实原操作生效。" if recorded else "管理员已核实原操作没有生效。",
@@ -971,8 +973,6 @@ def _manual_verification_payload(payload, row, disposition: str) -> str:
 # LLM: 生产者/消费者同一合同：人工核对写出的终态结果先用重放读口自己的校验核一遍，UNKNOWN（abandoned）不产生终态结果。
 # 函数用途: 判断即将提交的人工核对结果能否被 replay_completed_tool_operation 接受。
 def _manual_result_replayable(row, payload, status: str, owner_id: str) -> bool:
-    from ..tooling.tool_operation_coordinator import _complete_terminal_result
-
     if status == OP_UNKNOWN:
         return True
     try:
@@ -981,7 +981,7 @@ def _manual_result_replayable(row, payload, status: str, owner_id: str) -> bool:
                          result=_json_payload(payload.get("result")))
     except (ToolOperationStateError, TypeError, ValueError):
         return False
-    return record.status in TOOL_OPERATION_TERMINAL_STATUSES and _complete_terminal_result(record)
+    return has_complete_terminal_tool_result(record)
 
 
 # LLM: 当前活跃恢复者按owner/root/tool/args核验，跨attempt只增原操作代数和只读标记，执行attempt保持不变。

@@ -17,6 +17,7 @@ from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen, slot_setter
 from ..common.log_redaction import redact_sensitive_text
 from ..contracts.gates.network_safety import NetworkEgressPolicy
+from ..contracts.tool_execution_result import host_error_facts, source_effect_facts
 from ..retrieval.embedding import EmbeddingProvider, cosine
 from ..retrieval.embedding_usage import counted_as, embedding_input_type
 from ..workspace_read_context import WorkspaceReadContext
@@ -806,43 +807,6 @@ def resource_scopes_for_runtime_policy(
                     scopes.append(f"{domain}:{text}")
     scopes.extend(str(item).strip() for item in additional_scopes if str(item).strip())
     return tuple(dict.fromkeys(scopes))
-
-
-def host_error_facts(value: object) -> dict[str, Any]:
-    """校验宿主公开错误的独立展示事实；不接收权限、重试或副作用控制字段。"""
-    if not isinstance(value, dict) or not value:
-        return {}
-    code, status = value.get('code'), value.get('http_status')
-    if (set(value) - {'source', 'code', 'http_status', 'next_action'}
-            or value.get('source') != 'business_host'
-            or not isinstance(code, str) or not re.fullmatch(r'[A-Z][A-Z0-9_]{0,127}', code)
-            or type(status) is not int or not 400 <= status <= 599
-            or 'next_action' in value and (not isinstance(value['next_action'], str)
-                or len(value['next_action']) > 2048)):
-        return {}
-    return dict(value)
-
-
-def source_effect_facts(value: object) -> dict[str, Any]:
-    """受信宿主回执的有界展示旁证；不授予执行、重试或副作用收敛权限。"""
-    if not isinstance(value, dict) or not value:
-        return {}
-    try:
-        valid_ids = (isinstance(value.get('request_id'), str)
-                     and 0 < len(value['request_id'].encode('utf-8')) <= 128
-                     and (value.get('operation_id') is None or (isinstance(value['operation_id'], str)
-                          and 0 < len(value['operation_id'].encode('utf-8')) <= 128)))
-    except UnicodeError:
-        return {}
-    if (set(value) != {'source', 'action', 'request_id', 'operation_id', 'effect_outcome'}
-            or value.get('source') != 'business_host'
-            or not isinstance(value.get('effect_outcome'), str)
-            or value['effect_outcome'] not in {'committed', 'running'}
-            or not isinstance(value.get('action'), str)
-            or not re.fullmatch(r'[a-z][a-z0-9_.]{0,127}', value['action'])
-            or not valid_ids):
-        return {}
-    return dict(value)
 
 
 @dataclass
