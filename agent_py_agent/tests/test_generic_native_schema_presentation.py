@@ -1,14 +1,18 @@
 from __future__ import annotations
 
 import json
+from concurrent.futures import ThreadPoolExecutor
 from dataclasses import replace
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core import native_tool_protocol
 from agent_py_agent.agent.agent_core.native_tool_protocol import (
     native_schema_presentation,
     native_tool_presentation_scope,
+    resolve_native_tool_surface,
     resolve_native_tools,
 )
 from agent_py_agent.agent.backends import http
@@ -230,6 +234,34 @@ def test_frozen_evidence_modes_and_required_choice(tmp_path, monkeypatch):
     params.tool_protocol_snapshot = ToolProtocolSnapshot("run", "native", strict)
     assert not native_schema_presentation(agent, params).shallow
     agent.tools.close_mcp_clients()
+
+
+def test_equivalent_concurrent_cold_render_publishes_one_surface(tmp_path, monkeypatch):
+    backend = _backend(OpenAICompatibleBackend)
+    capability = ProviderToolCapability(backend.name, backend._tool_endpoint(), backend.model_name,
+                                        backend.stream_enabled, True, "listed-native-probe")
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "owner")), tmp_path)
+    agent.backend = backend
+    try:
+        snapshot = agent.tools.runtime_snapshot(run_id="concurrent-schema")
+        params = SimpleNamespace(tool_runtime_snapshot=snapshot, _native_tools_memo={},
+                                 tool_protocol_snapshot=ToolProtocolSnapshot("concurrent-schema", "native", capability))
+        first = agent.tools.model_visible_specs(runtime_snapshot=snapshot)[0]
+        simultaneous = Barrier(2, timeout=10)
+        render = native_tool_protocol.render_presented_tool
+
+        def contend(spec, **kwargs):
+            if spec is first:
+                simultaneous.wait()
+            return render(spec, **kwargs)
+
+        monkeypatch.setattr(native_tool_protocol, "render_presented_tool", contend)
+        with ThreadPoolExecutor(max_workers=2) as workers:
+            left = workers.submit(resolve_native_tool_surface, agent, params)
+            right = workers.submit(resolve_native_tool_surface, agent, params)
+            assert left.result(timeout=15) is right.result(timeout=15)
+    finally:
+        agent.tools.close_mcp_clients()
 
 
 def test_only_typed_pre_response_http_rejection_proves_not_started(monkeypatch):

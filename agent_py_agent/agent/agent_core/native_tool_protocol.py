@@ -11,6 +11,7 @@ from contextlib import AbstractContextManager, contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import Any
 
 from ..backends.native_schema_presentation import NativeSchemaPresentation, render_presented_tool
@@ -149,6 +150,9 @@ def _live_schema_settings(agent: object) -> _SchemaRequestSettings:
 @contextmanager
 def native_schema_request_scope(agent: object, params: object) -> Iterator[None]:
     """本次请求的发送、重试与估算共用同一展示配置；后续逻辑请求重新读取。"""
+    if _scoped_schema_settings(agent, params) is not None:
+        yield
+        return
     identity = _schema_request_identity(params)
     token = _REQUEST_SCHEMA_SETTINGS.set((agent, identity, _live_schema_settings(agent)))
     try:
@@ -158,8 +162,27 @@ def native_schema_request_scope(agent: object, params: object) -> Iterator[None]
 
 
 def _schema_request_identity(params: object) -> object:
+    run_id = getattr(params, "run_id", None)
+    request_id = getattr(params, "request_id", None)
+    if run_id and request_id:
+        return (run_id, request_id, getattr(params, "attempt_id", None))
     memo = getattr(params, "_native_tools_memo", None)
     return memo if isinstance(memo, dict) else params
+
+
+def _scoped_schema_settings(agent: object, params: object) -> _SchemaRequestSettings | None:
+    active = _REQUEST_SCHEMA_SETTINGS.get()
+    if active is None or active[0] is not agent:
+        return None
+    identity = _schema_request_identity(params)
+    if active[1] is identity or (isinstance(identity, tuple) and active[1] == identity):
+        return active[2]
+    return None
+
+
+def effective_native_schema_settings(agent: object, params: object) -> _SchemaRequestSettings:
+    """读取本逻辑请求冻结的展示配置，未进入请求时直接读当前值。"""
+    return _scoped_schema_settings(agent, params) or _live_schema_settings(agent)
 
 
 def native_schema_presentation(agent: object, params: object) -> NativeSchemaPresentation:
@@ -175,9 +198,7 @@ def native_schema_presentation(agent: object, params: object) -> NativeSchemaPre
     ):
         return NativeSchemaPresentation(dialect, capability.strict_schema)
 
-    active = _REQUEST_SCHEMA_SETTINGS.get()
-    configured = (active[2] if active is not None and active[0] is agent and active[1] is _schema_request_identity(params)
-                  else _live_schema_settings(agent))
+    configured = effective_native_schema_settings(agent, params)
     page_bytes = configured.page_bytes
     choice = model_turn_tool_choice(params, None)
     if choice.mode != "auto" and not (choice.mode == "specific" and choice.tool_name == "tool_search"):
@@ -233,6 +254,15 @@ class NativeToolSurface:
         return deepcopy(self._tools)
 
 
+def _matching_native_tool_surface(memo, presentation, specs, snapshot) -> NativeToolSurface | None:
+    cached = memo.get("entry") if isinstance(memo, dict) else None
+    if (isinstance(cached, NativeToolSurface) and cached.presentation == presentation and cached._snapshot is snapshot
+            and len(cached._specs) == len(specs)
+            and all(left is right for left, right in zip(cached._specs, specs, strict=True))):
+        return cached
+    return None
+
+
 # LLM: 原生工具只投影同一快照；发现名读取循环有序状态而非set排序，通用授权文字不重复追加，权限仍逐轮过滤。
 # 函数用途: 给模型生成本轮可用的原生工具和精确参数，避免每个工具再复制整段系统规则。
 def resolve_native_tools(agent: object, params: object) -> list[dict[str, Any]] | None:
@@ -263,10 +293,7 @@ def resolve_native_tool_surface(agent: object, params: object) -> NativeToolSurf
     )
     presentation = native_schema_presentation(agent, params)
     memo = getattr(params, "_native_tools_memo", None)
-    cached = memo.get("entry") if isinstance(memo, dict) else None
-    if (isinstance(cached, NativeToolSurface) and cached.presentation == presentation and cached._snapshot is snapshot
-            and len(cached._specs) == len(specs)
-            and all(left is right for left, right in zip(cached._specs, specs, strict=True))):
+    if (cached := _matching_native_tool_surface(memo, presentation, specs, snapshot)) is not None:
         return cached
     can_show_detail = presentation.shallow and any(spec.name == "tool_search" for spec in specs)
     tools = []
@@ -284,7 +311,11 @@ def resolve_native_tool_surface(agent: object, params: object) -> NativeToolSurf
         ))
     surface = NativeToolSurface(presentation, tuple(tool["name"] for tool in tools), tuple(specs), tools, snapshot)
     if isinstance(memo, dict):
-        memo["entry"] = surface
+        # 冷构建可以并发；只在发表时合并同一表面，供后续数值估算共享缓存身份。
+        with memo.setdefault("surface_publish_lock", Lock()):
+            if (cached := _matching_native_tool_surface(memo, presentation, specs, snapshot)) is not None:
+                return cached
+            memo["entry"] = surface
     return surface
 
 
@@ -312,6 +343,7 @@ def _declared_capability(
 
 __all__ = [
     "ToolProtocolSelectionError",
+    "effective_native_schema_settings",
     "model_turn_tool_choice",
     "native_schema_presentation",
     "native_schema_request_scope",

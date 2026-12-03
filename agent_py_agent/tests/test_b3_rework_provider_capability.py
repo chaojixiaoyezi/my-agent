@@ -5,6 +5,7 @@ import re
 import threading
 import time
 from contextlib import contextmanager
+from dataclasses import replace
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 from types import SimpleNamespace
 
@@ -317,6 +318,11 @@ def test_live_policy_reprojects_new_request_and_preserves_sent_search(tmp_path):
                 agent.config.tool_catalog_mode = "full"
                 agent.config.tool_output_preview_chars = 2048
                 assert resolve_native_tool_surface(agent, params) is initial
+                projected = replace(params, _native_tools_memo={})
+                with native_schema_request_scope(agent, projected):
+                    preview = resolve_native_tool_surface(agent, projected)
+                    assert preview is not None and preview.presentation == initial.presentation
+                    assert preview.materialize() == initial.materialize()
                 params.live_archive_state["_current_model_turn_id"] = "sent-1"
                 remember_native_schema_presentation(params, initial)
             with native_tool_presentation_scope(agent, params, turn_id="sent-1"):
