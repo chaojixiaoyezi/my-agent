@@ -86,11 +86,11 @@ def commit_background_slice(operation, *, owner, watermark=None, settle=True):
     """只有同代已观察的后台片接入本地提交门。"""
     if _CURRENT.get() is None:
         return operation()
-    return commit_transition_gate(operation, owner=owner, watermark=watermark, settle=settle)
+    return commit_transition_gate(operation, owner=owner, watermark=watermark, settle=settle, background_closeout=True)
 
 
 def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None,
-                           settle: bool = True) -> object:
+                           settle: bool = True, background_closeout: bool = False) -> object:
     """在原控制器登记同步提交责任，门关闭时在正文执行前拒绝。"""
     from ..gateway_parts.restart_service import restart_draining, restart_phase
 
@@ -101,7 +101,7 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
         if restart_draining():
             raise BackgroundCommitRefused(owner, watermark)
         return operation()
-    scope = _active_slice_commit(item) if item is not None and settle else None
+    scope = _active_slice_commit(item) if item is not None and settle and background_closeout else None
     if scope is not None and scope.admitted:
         return operation()
 
@@ -109,13 +109,14 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
     def register():
         token = object()
         with control.lock:
-            if item is not None:
+            if item is not None and background_closeout:
                 # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
                 refused = control._restart_handoff_approved or control.stopping or item.draining or item.finished
             else:
                 phase = restart_phase()["phase"]
                 refused = (control.stopping or control.restart_paused or phase in {"tool_drain", "exiting"}
-                           or (phase == "turn_wait" and not _CURATOR_SLICE.get()))
+                           or (item is not None and (item.draining or item.finished))
+                           or (phase == "turn_wait" and item is None and not _CURATOR_SLICE.get()))
             if refused:
                 raise BackgroundCommitRefused(owner, watermark)
             control._committing[token] = owner

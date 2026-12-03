@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1962,
+  "count": 1963,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4762,6 +4762,14 @@
       "unit": "个后台片",
       "category": "上限预算",
       "description": "新提交只公平复核少量旧片；最终 shutdown 仍核全体原责任。"
+    },
+    {
+      "name": "_RESTART_SLICE_EXIT_WAIT_SECONDS",
+      "file": "agent_py_agent/agent/conversation/background_shutdown.py",
+      "value": 0.25,
+      "unit": "秒",
+      "category": "其它",
+      "description": "交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。"
     },
     {
       "name": "BACKGROUND_TRANSCRIPT_DELTA_FLUSH_CHARS",

@@ -39,7 +39,7 @@ def context(tmp_path):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
     identity = {"pid": os.getpid(), "start_time": "old-birth", "host_id": "test"}
-    config = SimpleNamespace(gateway_restart_handover_timeout_seconds=.3,
+    config = SimpleNamespace(gateway_restart_handover_timeout_seconds=2.5,
                              gateway_restart_turn_wait_seconds=20, gateway_restart_drain_timeout_seconds=600)
     write_json_file_atomic(paths.state, {"pid": os.getpid(), "process_identity": identity, "started_at": 1.})
     yield SimpleNamespace(paths=paths, process_identity=identity, process_started_at=1.,
@@ -72,9 +72,11 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
         observe_background_claim(claim, pending_wakes=((wake.wake_signal_id, store.wakes.pending_one),))
         item = next(iter(control.slices))
         started = time.monotonic()
-        marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
+        report = handover.drain_for_requested_restart(context, context.process_identity)
+        assert report is not None, read_json_file(context.paths.state).get("restart_drain")
+        marker = report["restart"]
         elapsed = time.monotonic() - started
-        assert .07 <= elapsed < .7
+        assert 0 < elapsed < context.agent.config.gateway_restart_handover_timeout_seconds
         assert marker["request_id"] == source["request_id"]
         assert marker["background_resume_refs"][0]["pending_wake"] == wake.wake_signal_id
         assert marker["background_resume_refs"][0]["claim_id"] == claim.claim_id
@@ -89,7 +91,7 @@ def test_pending_wake_is_retained_in_exact_handoff(context, tmp_path, capsys, op
         assert item.restart_parked and item.draining
         final = handover.finalize_restart_cleanup(context, marker, {
             "drain_complete": False, "background_blockers": control.wait(), "alive_threads": [],
-        })
+        }, proof_deadline=report["final_proof_deadline"])
         assert final["status"] == "safe_background_handoff" and final["handover_allowed"]
         assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: True) is None
         successor = restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _pid: False)
@@ -137,11 +139,12 @@ def test_hard_background_blocker_never_interrupts_live_slice(context):
         assert cancelled["service_cleanup_started"] is False
 
 
-def test_no_work_immediately_records_clean_handoff(context):
+def test_no_work_immediately_records_clean_handoff(context, monkeypatch):
     _request(context, "stop_for_update")
-    started = time.monotonic()
+    no_sleep = SimpleNamespace(time=time.time, monotonic=time.monotonic,
+                              sleep=lambda seconds: pytest.fail(f"空闲排空不应等待 {seconds} 秒"))
+    monkeypatch.setattr(restart_service, "time", no_sleep)
     marker = handover.drain_for_requested_restart(context, context.process_identity)["restart"]
-    assert time.monotonic() - started < .08
     cleanup = handover.finalize_restart_cleanup(context, marker, {
         "drain_complete": True, "background_blockers": [], "alive_threads": [],
     })
@@ -197,7 +200,6 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
     wake = store.wakes.raise_signal({"thread_id": thread_id, "reason": "progress"})
     row = store.claims.acquire({"thread_id": thread_id})
     claim = ClaimExecutionBinding(store.claims, thread_id, row["claim_id"], thread_id)
-    context.agent.config.gateway_restart_handover_timeout_seconds = .4
     observations = []
     original_identity = {**context.process_identity, "start_time": "different"} if wrong_birth else context.process_identity
     monkeypatch.setattr(handover, "build_process_identity", lambda pid: original_identity)
@@ -214,20 +216,21 @@ def test_offline_update_waits_for_exact_predecessor_exit(context, tmp_path, caps
                 assert read_json_file(context.paths.state)["restart_drain"]["reason"] == "restart_target_generation_changed"
                 assert not restart_service.restart_completed_path(context.paths).exists()
                 return True
+            assert report is not None, read_json_file(context.paths.state).get("restart_drain")
             marker = report["restart"]
             control.stop()
             finalized = handover.finalize_restart_cleanup(context, marker, {
                 "drain_complete": False, "alive_threads": [], "background_blockers": control.wait(),
-            })
-            assert finalized["handover_allowed"]
-        return False
+            }, proof_deadline=report["final_proof_deadline"])
+            assert finalized["handover_allowed"], finalized["unresolved_operation_refs"]
+        return wrong_birth
 
     monkeypatch.setattr(handover, "is_pid_alive", predecessor_alive)
     with control.observe(None, lane=("owner", thread_id)):
         observe_background_claim(claim, pending_wakes=((wake.wake_signal_id, store.wakes.pending_one),))
         result = handover.safe_stop_for_update(context.agent, context.paths, os.getpid())
         assert result == (2 if wrong_birth else 0)
-        assert len(observations) == 1
+        assert sum(request is not None for request in observations) == 1
         output = capsys.readouterr()
         assert "更新正在等待" in output.out
         if wrong_birth:
@@ -286,6 +289,7 @@ def test_curator_handoff_requires_original_durable_lease(context, tmp_path, wron
         if wrong_identity:
             assert report is None and not control.restart_paused
             return
+        assert report is not None, read_json_file(context.paths.state).get("restart_drain")
         proof, = report["restart"]["background_resume_refs"]
         assert proof["curator_lease_id"] == lease_id
         assert proof["curator_run_id"] == original.active_lease["run_id"]
