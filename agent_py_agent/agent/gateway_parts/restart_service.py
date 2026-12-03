@@ -544,6 +544,7 @@ def mark_restart_drained(
     unresolved_operation_refs: list[dict[str, object]] | None = None,
     cleanup_result: dict[str, object] | None = None,
     old_process_identity: dict[str, object] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, object]:
     now = time.time()
     marker = {
@@ -565,13 +566,14 @@ def mark_restart_drained(
         marker["cleanup_result"] = dict(cleanup_result)
     if old_process_identity is not None:
         marker["old_process_identity"] = dict(old_process_identity)
-    write_json_file_atomic(restart_completed_path(paths), marker)
-    _remove_restart_request(paths, request)
+    write_json_file_atomic(restart_completed_path(paths), marker, deadline=deadline)
     update_json_file_atomic(
         restart_state_path(paths),
         lambda state: {**state, "schema": STATE_SCHEMA, "last_drained_at": now,
                        "last_request_id": str(request.get("request_id") or "")},
+        deadline=deadline,
     )
+    _remove_restart_request(paths, request)
     return marker
 
 
@@ -581,7 +583,11 @@ def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], resu
 
     def update(current):
         nonlocal cancelled
-        if current.get("status") not in {"pending", "cancelled"} or not _same_restart_request(current, request):
+        reversible_statuses = {"pending", "cancelled"}
+        if request.get("status") == "cleanup_started":
+            # 主循环持有本次收尾准入，但尚未退出服务循环。初始标记失败时仍可撤销。
+            reversible_statuses.add("cleanup_started")
+        if current.get("status") not in reversible_statuses or not _same_restart_request(current, request):
             return current
         cancelled = True
         return {**current, "status": "cancelled", "cancel_reason": result.get("reason")}

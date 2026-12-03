@@ -1882,12 +1882,14 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     cleanup_report: dict[str, object] = {}
     planned_marker = None
     final_proof_deadline = None
+    restart_publish_deadline = None
     try:
         report = _run_gateway_service_loop(run_context, memory_tracing=memory_tracing)
         termination = _classify_gateway_service_return(run_context, report)
         if isinstance(report, dict):
             planned_marker = report.get("restart")
             final_proof_deadline = report.get("final_proof_deadline")
+            restart_publish_deadline = report.get("restart_publish_deadline")
         termination_kind = termination.kind
         termination_status = termination.status
         termination_reason = termination.reason
@@ -1934,13 +1936,15 @@ def _run_standalone_gateway(args, lifecycle) -> int:
                     _restore_gateway_signal_handlers(previous_signal_handlers)
             handover_result = (finalize_restart_cleanup(
                 run_context, planned_marker, cleanup_report, proof_deadline=final_proof_deadline,
+                publish_deadline=restart_publish_deadline,
             ) if planned_marker else None)
             if handover_result is not None:
                 cleanup_report = {**cleanup_report, "cleanup_result": handover_result}
             if (not cleanup_report.get("drain_complete") or handover_result is not None) and not (
                 handover_result and handover_result.get("handover_allowed")
             ):
-                _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)
+                if not (handover_result and handover_result.get("reason") == "restart_marker_publish_deadline"):
+                    _record_gateway_drain_failure(paths, agent, pid, handover_result or cleanup_report, context=run_context)
                 exit_code = 2
     if cleanup_report.get("surviving_background_sessions"):
         _record_surviving_background_sessions_state(paths, cleanup_report, context=run_context)

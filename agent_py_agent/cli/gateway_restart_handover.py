@@ -10,8 +10,10 @@ import logging
 import os
 import sys
 import time
+from contextlib import nullcontext
 from pathlib import Path
 
+from ..agent.common.json_io import check_io_deadline
 from ..agent.conversation.background_shutdown import SHUTDOWN_WAIT_SECONDS
 from ..agent.gateway_parts import is_pid_alive, wait_for_pid_exit
 from ..agent.gateway_parts.daemon_control import (
@@ -28,6 +30,7 @@ from ..agent.gateway_parts.gateway_state_bounds import (
     ref_count,
 )
 from ..agent.gateway_parts.io import (
+    gateway_terminal_cleanup_scope,
     read_json_file,
     read_json_file_report,
     update_json_file_atomic,
@@ -158,10 +161,27 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
         checked, refusal = admit_restart_request(paths, request, process_identity=process_identity,
                                                   budget=timeout, begin_cleanup=True)
         if checked is not None:
-            report = _mark_drained_restart(context, checked, {**result, "restart_receipt": receipt})
-            report["final_proof_deadline"] = final_proof_deadline
-            return report
-        result = {"reason": refusal}
+            try:
+                with gateway_terminal_cleanup_scope(deadline=cleanup_deadline):
+                    report = _mark_drained_restart(
+                        context, checked, {**result, "restart_receipt": receipt}, deadline=cleanup_deadline,
+                    )
+            except OSError as error:
+                # 仍在服务循环。原工作准入可复原，pending 标记没有接班权。
+                request = checked
+                result = {
+                    "reason": "restart_marker_unavailable",
+                    "error_code": "GATEWAY_RESTART_MARKER_UNAVAILABLE",
+                    "error_type": type(error).__name__,
+                    "side_effect_state": "not_started",
+                    "next_step": "核对交接标记的存储和占用者。原实例继续服务，确认恢复后再提交重启或更新。",
+                }
+            else:
+                report["final_proof_deadline"] = final_proof_deadline
+                report["restart_publish_deadline"] = hard_deadline
+                return report
+        else:
+            result = {"reason": refusal}
     _cancel_reversible_restart(context, request, result, receipt)
     return None
 
@@ -191,7 +211,7 @@ def _cancel_reversible_restart(context, request, result, receipt):
 
 # LLM: 只复用原完成标记写者；强制超时事实同样传给持久标记和事件，不启动进程，不清理未退工具。
 # 函数用途: 保存排空交接结果并生成主循环的重启结束报告。
-def _mark_drained_restart(context, request: dict, result: dict) -> dict:
+def _mark_drained_restart(context, request: dict, result: dict, *, deadline: float | None = None) -> dict:
     receipt = result.get("restart_receipt") or request.get("restart_receipt")
     marker = mark_restart_drained(
         context.paths, {**request, **({"restart_receipt": receipt} if receipt else {}),
@@ -206,6 +226,7 @@ def _mark_drained_restart(context, request: dict, result: dict) -> dict:
         unresolved_operation_refs=result.get("unresolved_operation_refs"),
         cleanup_result={"status": "pending"},
         old_process_identity=dict(getattr(context, "process_identity", {}) or {}),
+        deadline=deadline,
     )
     return {"summary": "safe restart drained", "restart": marker}
 
@@ -218,9 +239,9 @@ class _StateNotOwned(Exception):
 
 # LLM: updater 抛出的非本代/超预算拒写只表示本次不落盘（原文件逐字节保留、缺失时不新建）；其它异常照常上抛。
 # 函数用途: 执行一次可被拒绝的 state 原子更新。
-def _update_owned_state(path, updater) -> None:
+def _update_owned_state(path, updater, **options) -> None:
     try:
-        update_json_file_atomic(path, updater)
+        update_json_file_atomic(path, updater, **options)
     except (_StateNotOwned, GatewayStateOversized):
         pass
 
@@ -263,7 +284,8 @@ def _finalize_reference_sets(marker, cleanup, executing):
 
 # LLM: 原服务cleanup之后、spawn之前裁决；只更新同request/旧代标记，所有等待已在调用方锁外完成；关口前停住的前台回合只入continuation_refs，不豁免其它阻塞。
 # 函数用途: 区分正常排空、续跑交接、明确强制与意外未排空，把未确认责任完整交给接班回执，停在关口前的回合交接班续跑。
-def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_deadline: float | None = None) -> dict:
+def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_deadline: float | None = None,
+                             publish_deadline: float | None = None) -> dict:
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
 
     refs, continuation, model_continuations, effective_background = _finalize_reference_sets(
@@ -329,7 +351,7 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
         fields = {"restart_request_id": marker.get("request_id"), "cleanup_result": project_gateway_state_lists(result),
                   "forced_after_drain_timeout": forced, "unresolved_operation_refs": project_refs(refs), **receipt_fields}
         if not result["handover_allowed"]:
-            fields["restart_drain"] = {"phase": "cleanup_failed", "reason": "drain_incomplete",
+            fields["restart_drain"] = {"phase": "cleanup_failed", "reason": result.get("reason") or "drain_incomplete",
                                        "service_cleanup_started": True,
                                        "request_id": marker.get("request_id")}
         # C1：最终合并结果按写预算核对；超限在 updater 内抛出，原文件逐字节保留，交接按未完成处理。
@@ -342,37 +364,69 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_dead
         return fitted
 
     marker_path = restart_completed_path(context.paths)
-    if not same_marker(read_json_file(marker_path)):
-        result.update(status="incomplete", handover_allowed=False, reason="restart_marker_changed")
-    # 持原生命周期锁先完成state的同代提交；此时磁盘marker仍pending，异常退出不能产生接班许可。
-    _update_owned_state(context.paths.state, update_state)
-    if not owned:
-        result.update(status="incomplete", handover_allowed=False,
-                      reason="gateway_state_oversized" if refused else "gateway_generation_changed")
     published = False
+
     def publish(current):
         nonlocal published
+        if not same_marker(current):
+            return current
         state = read_json_file(context.paths.state)
-        # 读回核对比较同一投影；marker 仍写完整 result 作为交接证明。
-        if (not same_marker(current) or not same_state(state)
-                or state.get("cleanup_result") != project_gateway_state_lists(result)):
+        # 标记 CAS 与最终替换共用原期限，避免在等待任一把锁之后补发许可。
+        check_io_deadline(publish_deadline)
+        if not same_state(state) or state.get("cleanup_result") != project_gateway_state_lists(result):
             return current
         published = True
         return {**current, "cleanup_result": result, "unresolved_operation_refs": refs, **receipt_fields}
-    if result["handover_allowed"]:
-        # 可消费标记是最后一步；不用“先允许、稍后回滚”跨过崩溃窗口。
-        update_json_file_atomic(marker_path, publish)
-        if not published:
-            result.update(status="incomplete", handover_allowed=False, reason="restart_marker_changed")
+
+    scope = (nullcontext() if publish_deadline is None
+             else gateway_terminal_cleanup_scope(deadline=publish_deadline))
+    try:
+        with scope:
+            # 磁盘 marker 此时仍 pending，只有最后一笔 CAS 才授予接班。
+            _update_owned_state(context.paths.state, update_state, deadline=publish_deadline)
+            if not owned:
+                result.update(status="incomplete", handover_allowed=False,
+                              reason="gateway_state_oversized" if refused else "gateway_generation_changed")
+            if result["handover_allowed"]:
+                update_json_file_atomic(marker_path, publish, deadline=publish_deadline, require_existing=True)
+                if not published:
+                    result.update(status="incomplete", handover_allowed=False, reason="restart_marker_changed")
+    except OSError as error:
+        if publish_deadline is None and not isinstance(error, FileNotFoundError):
+            raise
+        published = False
+        expired = publish_deadline is not None and time.monotonic() >= publish_deadline
+        reason = "restart_marker_publish_deadline" if expired else "restart_marker_publish_failed"
+        result.update(status="incomplete", handover_allowed=False, reason=reason, error_type=type(error).__name__)
+
     if published and safe_background:
         _report_background_handoff({**marker, "unresolved_operation_refs": [*refs, *model_continuations]})
     if not result["handover_allowed"]:
-        home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
-        notifications = append_restart_cancellation(marker, {"reason": "drain_incomplete", **receipt_fields}, home_root=home_root)
-        result["notification_results"] = notifications["notification_results"]
-        _update_owned_state(context.paths.state, update_state)
-        update_json_file_atomic(marker_path, lambda current: {
-            **current, "cleanup_result": result, "unresolved_operation_refs": refs, **receipt_fields} if same_marker(current) else current)
+        if publish_deadline is None or time.monotonic() < publish_deadline:
+            home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
+            notifications = append_restart_cancellation(
+                marker, {"reason": "drain_incomplete", **receipt_fields}, home_root=home_root,
+            )
+            result["notification_results"] = notifications["notification_results"]
+
+        def record_failure(current):
+            if not same_marker(current):
+                return current
+            return {**current, "cleanup_result": result, "unresolved_operation_refs": refs, **receipt_fields}
+
+        if publish_deadline is None:
+            _update_owned_state(context.paths.state, update_state)
+            update_json_file_atomic(marker_path, record_failure)
+        else:
+            # 超时后只尝试落拒绝回执，不再无界等待同一把锁。无法写入的 marker 保持 pending。
+            for path, updater in ((context.paths.state, update_state), (marker_path, record_failure)):
+                try:
+                    _update_owned_state(path, updater, blocking=False, require_existing=True)
+                except OSError as error:
+                    logging.getLogger(__name__).warning(
+                        "gateway_restart_cleanup_failure_write_deferred request_id=%.96r record=%s error=%s",
+                        marker.get("request_id"), path.name, type(error).__name__,
+                    )
         logging.getLogger(__name__).warning(
             "gateway_restart_cleanup_failed request_id=%.96r reason=%.96r",
             marker.get("request_id"), result.get("reason"),
