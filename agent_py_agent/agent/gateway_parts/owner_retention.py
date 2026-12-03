@@ -866,9 +866,14 @@ def sealed_receipt_exists(paths, relative: str) -> bool:
 # 函数用途: 原件优先判断终态存在；原件缺失时才查同一 Gateway 的封存索引。
 def gateway_terminal_exists(paths, name: str) -> bool:
     check_io_deadline(_receipt_read_deadline())
-    if (paths.terminal / name).is_file():
-        return True
-    return sealed_receipt_exists(paths, str((paths.terminal / name).relative_to(paths.root)))
+    canonical = paths.terminal / name
+    try:
+        info = canonical.lstat()
+    except FileNotFoundError:
+        return sealed_receipt_exists(paths, str(canonical.relative_to(paths.root)))
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DataCorruptionError("规范终态存在性要求原单链接普通文件")
+    return True
 
 
 def _loose_terminal_chunks(paths, request_id):
