@@ -13,9 +13,10 @@ from ..path_access_policy import (
     persona_path_is_protected,
     persona_protected_paths,
 )
+from .models import ToolRuntimePolicy
+from .write_boundary import file_write_paths
 
 _PERSONA_FILE_NAMES = frozenset({"SOUL.md", "USER.md", "AGENTS.md"})
-_PERSONA_MUTATING_TOOLS = frozenset({"write_file", "edit_file", "apply_patch", "run_command", "terminal_session"})
 
 
 # LLM: root来自宿主home_paths；保护投影不可用必须向调用方报告，不能只剩三份默认文件。
@@ -38,51 +39,27 @@ def _resolved_tool_path(raw_path: str, workspace_root: Path | None) -> Path:
     return candidate.resolve(strict=False)
 
 
-def _patch_target_paths(patch: str, workspace_root: Path | None) -> tuple[Path, ...]:
-    markers = (
-        "*** Add File: ",
-        "*** Update File: ",
-        "*** Delete File: ",
-        "*** Move to: ",
-    )
-    targets: list[Path] = []
-    for line in patch.splitlines():
-        marker = next((item for item in markers if line.startswith(item)), "")
-        if not marker:
-            continue
-        raw_path = line.removeprefix(marker).strip()
-        if raw_path:
-            targets.append(_resolved_tool_path(raw_path, workspace_root))
-    return tuple(targets)
-
-
 # LLM: 文本预识别只给恢复提示，安全执行仍依赖通用路径门和平台沙箱；补丁目的路径与原路径都检查。
 # 函数用途: 从基础工具的结构参数识别对人格控制域、本地来源或其父目录的修改。
 def _payload_mentions_persona_path(
+    policy: ToolRuntimePolicy,
     payload: dict[str, Any],
     protected: tuple[Path, ...],
     *,
     workspace_root: Path | None,
 ) -> bool:
-    tool_name = str(payload.get("tool") or "").strip()
-    if tool_name in {"write_file", "edit_file"}:
-        raw_path = str(payload.get("path") or "").strip()
-        if not raw_path:
-            return False
-        candidate = _resolved_tool_path(raw_path, workspace_root)
-        return persona_path_is_protected(candidate, protected)
-    if tool_name == "apply_patch":
-        patch = str(payload.get("patch") or "")
-        return any(persona_path_is_protected(path, protected) for path in _patch_target_paths(patch, workspace_root))
-    if tool_name in {"run_command", "terminal_session"}:
-        command = str(payload.get("command") or "")
-        working_dir = str(payload.get("working_dir") or "").strip()
-        if any(str(path) in command for path in protected):
+    for raw_path in file_write_paths(policy.file_write, payload):
+        if raw_path.strip() and persona_path_is_protected(_resolved_tool_path(raw_path.strip(), workspace_root), protected):
             return True
-        cwd = _resolved_tool_path(working_dir or ".", workspace_root)
-        if any(cwd == path.parent and path.name in command for path in protected):
-            return True
-    return False
+    command_input = policy.command_input
+    if command_input is None:
+        return False
+    command = str(payload.get(command_input.command_parameter) or "")
+    if any(str(path) in command for path in protected):
+        return True
+    working_dir = str(payload.get(command_input.cwd_parameter) or "").strip()
+    cwd = _resolved_tool_path(working_dir or ".", workspace_root)
+    return any(cwd == path.parent and path.name in command for path in protected)
 
 
 # LLM: 只做晋升前重定向；坏配置拒绝基础写入，不能把未知任意名来源当普通业务文件。
@@ -91,17 +68,18 @@ def _persona_runtime_redirect_error(
     agent: object,
     payload: dict[str, Any],
     *,
+    policy: ToolRuntimePolicy,
     workspace_root: Path | None = None,
 ) -> str:
     """晋升任务前识别当前 owner 人格写入，让专用工具错误不被工作区选择闸覆盖。"""
-    tool_name = str(payload.get("tool") or "").strip()
-    if tool_name not in _PERSONA_MUTATING_TOOLS:
+    if not (policy.writes_files or policy.executes_commands):
         return ""
     try:
         protected = _current_owner_persona_paths(agent)
     except (AgentsSourceProtectionError, OSError, RuntimeError):
         return "AGENTS来源保护无法安全核验；本次未执行基础写入。请由宿主修复来源配置或文件身份。"
     if not protected or not _payload_mentions_persona_path(
+        policy,
         payload,
         protected,
         workspace_root=workspace_root,

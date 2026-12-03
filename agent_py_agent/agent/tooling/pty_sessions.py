@@ -37,6 +37,7 @@ from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
 from .models import (
     BaseTool,
+    CommandInputPolicy,
     EffectResolverPolicy,
     IdempotencyPolicy,
     OutputPolicy,
@@ -1185,6 +1186,7 @@ class TerminalSessionTool(BaseTool):
         ),
         promotes_task=True,
         mutates_workspace=True,
+        command_input=CommandInputPolicy("command", "working_dir"),
     )
 
     def __init__(self, shell_tool: ShellTool):

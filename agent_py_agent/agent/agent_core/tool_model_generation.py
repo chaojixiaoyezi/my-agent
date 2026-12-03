@@ -1411,6 +1411,7 @@ def _recover_unclosed_long_write_response(request: ModelGenerateParams, response
     abort = long_write_response_abort(
         text,
         max_inline_content_chars=MAX_INLINE_WRITE_CONTENT_CHARS,
+        runtime_snapshot=request.params.tool_runtime_snapshot,
     )
     if abort is None:
         return response
@@ -1432,6 +1433,7 @@ def _build_tool_boundary_chunk_filter(
         _model_visible_chunk_callback(request.params, model_call_id),
         max_inline_content_chars=MAX_INLINE_WRITE_CONTENT_CHARS,
         bypass=native_tool_use_active(request.params),
+        runtime_snapshot=request.params.tool_runtime_snapshot,
     )
 
 

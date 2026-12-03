@@ -14,9 +14,11 @@ prompt 里说'只能写这个目录'只是提醒，真正防止越界写文件�
 from collections.abc import Iterable
 from dataclasses import dataclass
 from pathlib import Path
+from types import MappingProxyType
 from typing import Any
 
 from ..path_access_policy import HOST_FILE_DENIAL_CODES, PathAccessPolicy, data_root_from_boundary
+from .models import FileWritePolicy
 
 
 # LLM: 原边界的纯值投影；普通禁止根可被更具体授权覆盖，绝对保护不可覆盖，不能混成同一个 deny 列表。
@@ -26,11 +28,16 @@ class SandboxWriteProtection:
     absolute_paths: tuple[Path, ...] = ()
     denied_roots: tuple[Path, ...] = ()
 
-# LLM: Every file-mutation capability snapshot and write-scope consumer must
-# reuse this canonical order/set; duplicating partial lists previously hid
-# edit_file from child agents while the executor already authorized it.
-# 常量用途: 统一文件写工具的展示顺序与成员集合，避免主代理、子代理和权限门各维护一份后漂移。
-WRITE_TOOL_ORDER = ("write_file", "edit_file", "apply_patch")
+# 内置工具注册复用这些声明。未装配运行表的角色模板与路径探针沿用原展示顺序。
+WRITE_FILE_NAME = "write_file"
+EDIT_FILE_NAME = "edit_file"
+APPLY_PATCH_NAME = "apply_patch"
+BUILTIN_FILE_WRITE_POLICIES = MappingProxyType({
+    WRITE_FILE_NAME: FileWritePolicy(path_parameter="path", streamed_content_parameter="content"),
+    EDIT_FILE_NAME: FileWritePolicy(path_parameter="path"),
+    APPLY_PATCH_NAME: FileWritePolicy(patch_parameter="patch"),
+})
+WRITE_TOOL_ORDER = tuple(BUILTIN_FILE_WRITE_POLICIES)
 WRITE_TOOL_NAMES = frozenset(WRITE_TOOL_ORDER)
 # 写边界路径最多 4096 字符：超长路径拒绝，防异常输入。
 _MAX_BOUNDARY_PATH_CHARS = 4096
@@ -209,16 +216,18 @@ def validate_write_boundary(
     path_access_mode: str = "normal",
     path_dangerous_roots: list[str] | None = None,
     write_boundary: dict[str, object] | None,
+    file_write: FileWritePolicy | None = None,
 ) -> str:
 
-    if tool_name not in WRITE_TOOL_NAMES or write_boundary is None:
+    file_write = file_write or BUILTIN_FILE_WRITE_POLICIES.get(tool_name)
+    if file_write is None or write_boundary is None:
         return ""
 
     if not isinstance(params, dict):
         return "写入被阻止: 工具参数必须是 JSON 对象。"
     enforces_scope = _boundary_enforces_write_scope(write_boundary)
 
-    raw_paths = declared_write_paths(tool_name, params)
+    raw_paths = file_write_paths(file_write, params)
     if not raw_paths:
         return ""
 
@@ -289,18 +298,17 @@ def _boundary_enforces_write_scope(write_boundary: dict[str, object]) -> bool:
 def declared_write_paths(tool_name: str, params: dict[str, Any]) -> list[str]:
     """Return only paths explicitly declared by a filesystem mutation call."""
 
-    if tool_name == "write_file":
-        raw_path = params.get("path")
+    return file_write_paths(BUILTIN_FILE_WRITE_POLICIES.get(tool_name), params)
+
+
+def file_write_paths(policy: FileWritePolicy | None, params: dict[str, Any]) -> list[str]:
+    if policy is None:
+        return []
+    if policy.path_parameter:
+        raw_path = params.get(policy.path_parameter)
         return [str(raw_path)] if raw_path is not None else []
-    if tool_name == "edit_file":
-        raw_path = params.get("path")
-        return [str(raw_path)] if raw_path is not None else []
-    if tool_name == "apply_patch":
-        patch = params.get("patch")
-        if not isinstance(patch, str):
-            return []
-        return _patch_declared_paths(patch)
-    return []
+    patch = params.get(policy.patch_parameter)
+    return _patch_declared_paths(patch) if isinstance(patch, str) else []
 
 
 def _patch_declared_paths(patch: str) -> list[str]:

@@ -488,7 +488,7 @@ def _promote_conversation_task_for_work_tool(
     runtime_request: ToolCallRuntimeRequest,
 ) -> ToolHandlerOutcome | None:
     """在工具网关唯一执行缝隙按 ToolRuntimePolicy 晋升任务。"""
-    tool_name = str(runtime_request.payload.get("tool") or "").strip()
+    tool_name = runtime_request.call.tool_name
     snapshot = runtime_request.request.params.tool_runtime_snapshot
     runtime = snapshot.runtime(tool_name) if snapshot is not None else None
     if runtime is None or not tool_promotes_task(runtime.runtime_policy, runtime_request.call.arguments):
@@ -497,7 +497,8 @@ def _promote_conversation_task_for_work_tool(
     handler_root = getattr(runtime.handler, "workspace_root", None)
     persona_error = _persona_write_guard._persona_runtime_redirect_error(
         runtime_request.agent,
-        runtime_request.payload,
+        runtime_request.call.arguments,
+        policy=runtime.runtime_policy,
         workspace_root=(
             Path(handler_root).expanduser().resolve(strict=False)
             if handler_root

@@ -78,7 +78,11 @@ from .models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
-from .write_boundary import build_write_forbidden_response
+from .write_boundary import (
+    BUILTIN_FILE_WRITE_POLICIES,
+    WRITE_FILE_NAME,
+    build_write_forbidden_response,
+)
 
 _WRITE_FILE_USE_CASES = [
     "新建代码文件、配置文件、文档或二进制产物",
@@ -157,6 +161,7 @@ class WriteFileTool(FileSystemTool):
         input_policy=ToolInputPolicy(internal_parameters=("__run_scope",)),
         promotes_task=True,
         mutates_workspace=True,
+        file_write=BUILTIN_FILE_WRITE_POLICIES[WRITE_FILE_NAME],
     )
 
     # LLM: 来源resolver/schema成对注入；原身份由executor注入，冷装配仅迁移有界微型旧事实集，不做历史全扫。
@@ -181,7 +186,7 @@ class WriteFileTool(FileSystemTool):
         ]
         prepare_run_intent_locators(self.workspace_root, fact_roots=self.runtime_fact_roots)
         self.model_spec = ToolModelSpec(
-            name="write_file",
+            name=WRITE_FILE_NAME,
             description=("原子写入或覆盖完整文件；支持文本 content 或二进制 data_base64，缺失父目录会自动创建。"
                          + ("复制已有脚本、模板或资源时优先原样传入 skill_search 返回的完整 source_ref，不经 content 手抄；三种内容输入互斥，复制不执行。" if self.source_resolver else "")),
             input_schema={

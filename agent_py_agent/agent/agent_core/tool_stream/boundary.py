@@ -35,6 +35,8 @@ from ...common import hot_json
 from ...tooling.content_transport_policy import (
     MAX_INLINE_WRITE_CONTENT_CHARS,
 )
+from ...tooling.models import ToolRuntimeSnapshot
+from ...tooling.write_boundary import WRITE_FILE_NAME
 from .write_abort import (
     LongToolContentStreamAbort,
     long_write_stream_abort,
@@ -72,6 +74,7 @@ class ToolBoundaryChunkFilter:
     on_chunk: Callable[[str], None] | None
     max_inline_content_chars: int = MAX_INLINE_WRITE_CONTENT_CHARS
     bypass: bool = False  # native 直通：不解析 text 协议标记，全量转发
+    runtime_snapshot: ToolRuntimeSnapshot | None = field(default=None, kw_only=True)
     _forwarded: int = 0
     _closed: bool = False
     cut_detected: bool = field(default=False, init=False)
@@ -106,6 +109,7 @@ class ToolBoundaryChunkFilter:
             max_chars=self.max_inline_content_chars,
             start_info=_open_tool_start(self._text),
             first_end_marker=self._next_close,
+            runtime_snapshot=self.runtime_snapshot,
         )
         if abort is not None:
             raise abort
@@ -297,13 +301,16 @@ def _open_tool_start(text: str) -> tuple[int, str] | None:
     return (last, _TEXT_OPEN) if last is not None else None
 
 
-def long_write_response_abort(text: str, *, max_inline_content_chars: int) -> LongToolContentStreamAbort | None:
+def long_write_response_abort(
+    text: str, *, max_inline_content_chars: int, runtime_snapshot: ToolRuntimeSnapshot | None = None,
+) -> LongToolContentStreamAbort | None:
     """统一 parser 视图的长写中止判定（final 侧；filter 每 feed 内联同逻辑）。"""
     return long_write_stream_abort(
         text,
         max_chars=max_inline_content_chars,
         start_info=_open_tool_start(text),
         first_end_marker=lambda cursor: _next_close_from_scan(scan_text_blocks(text), cursor),
+        runtime_snapshot=runtime_snapshot,
     )
 
 
@@ -317,13 +324,17 @@ def _next_close_from_scan(
 
 
 def long_write_abort_response(exc: LongToolContentStreamAbort, *, backend: str) -> ModelResponse:
+    recovery = (
+        "请把内容分成更小的完整 write_file 调用，第一块用 overwrite，后续块用 append"
+        if exc.tool == WRITE_FILE_NAME
+        else f"请把 {exc.content_parameter} 缩短到上限以内，再重新提交完整的 {exc.tool} 调用"
+    )
     return _protocol_violation_response(
         backend=backend,
         code="TOOL_INLINE_CONTENT_STREAM_ABORTED",
         detail=(
-            f"{exc.tool}.content inline content streaming exceeded {exc.limit} chars; "
-            "没有执行任何写入。请把内容分成更小的完整 write_file 调用，"
-            "第一块用 overwrite，后续块用 append"
+            f"{exc.tool}.{exc.content_parameter} inline content streaming exceeded {exc.limit} chars; "
+            f"没有执行任何写入。{recovery}"
         ),
         evidence={
             "source_tool": exc.tool,

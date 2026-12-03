@@ -649,6 +649,32 @@ class ToolParameterCondition:
 
 
 # LLM: 每次执行沿同一冻结策略；条件晋升只追加到原布尔语义，不能改变授权、效果分类或工作区写权限。
+# 类用途: 声明文件写入目标及可计量的内联正文。
+@fast_frozen
+@dataclass(frozen=True, slots=True)
+class FileWritePolicy:
+    path_parameter: str = ""
+    patch_parameter: str = ""
+    streamed_content_parameter: str = ""
+
+    def __post_init__(self) -> None:
+        if bool(self.path_parameter) == bool(self.patch_parameter):
+            raise ValueError("file write policy requires exactly one path or patch parameter")
+        if self.streamed_content_parameter and not self.path_parameter:
+            raise ValueError("streamed file content requires a direct path parameter")
+        if self.streamed_content_parameter and self.streamed_content_parameter == self.path_parameter:
+            raise ValueError("streamed file content and path require distinct parameters")
+
+
+@fast_frozen
+@dataclass(frozen=True, slots=True)
+class CommandInputPolicy:
+    """声明受基础命令路径保护的命令正文及工作目录参数。"""
+
+    command_parameter: str
+    cwd_parameter: str
+
+
 # 类用途: 汇集工具的执行边界与可按结构化参数触发的持久任务绑定。
 @fast_frozen
 @dataclass(frozen=True, slots=True)
@@ -671,12 +697,30 @@ class ToolRuntimePolicy:
     promotes_task_when: tuple[ToolParameterCondition, ...] = ()
     # 宿主生命周期控制可豁免排空计数，但不能作为受托只读操作。
     allow_delegated_read_only: bool = True
+    file_write: FileWritePolicy | None = None
+    command_input: CommandInputPolicy | None = None
+
+    @property
+    def writes_files(self) -> bool:
+        return self.file_write is not None
+
+    @property
+    def streams_file_content(self) -> bool:
+        return bool(self.file_write and self.file_write.streamed_content_parameter)
+
+    @property
+    def executes_commands(self) -> bool:
+        return self.command_input is not None
 
     # LLM: 条件必须不可变且均为宿主构造；空集合维持原 promotes_task 开关，不作为真命题自动晋升。
     # 函数用途: 验证条件集合并拒绝同参数的矛盾重复定义。
     def __post_init__(self) -> None:
         if type(self.allow_delegated_read_only) is not bool:
             raise ValueError("allow_delegated_read_only must be a boolean")
+        if self.file_write is not None and not isinstance(self.file_write, FileWritePolicy):
+            raise ValueError("file_write must be a FileWritePolicy")
+        if self.command_input is not None and not isinstance(self.command_input, CommandInputPolicy):
+            raise ValueError("command_input must be a CommandInputPolicy")
         conditions = self.promotes_task_when
         if not isinstance(conditions, tuple) or any(not isinstance(item, ToolParameterCondition) for item in conditions):
             raise ValueError("task promotion conditions must be an immutable tuple")
@@ -1149,6 +1193,24 @@ def _validate_parameter_scoped_policies(
             _validate_runtime_default(model_spec, condition.field, condition.value)
         elif model_spec.input_schema["properties"][condition.field].get("type") != "string":
             raise ValueError(f"task promotion requires a string parameter: {model_spec.name}.{condition.field}")
+    file_write = runtime_policy.file_write
+    command_input = runtime_policy.command_input
+    if file_write is None and command_input is None:
+        return
+    parameters: list[tuple[str, str]] = []
+    if file_write:
+        fields = (file_write.path_parameter, file_write.patch_parameter, file_write.streamed_content_parameter)
+        parameters.extend((name, "file write") for name in fields if name)
+    if command_input:
+        parameters.extend(((command_input.command_parameter, "command input"),
+                           (command_input.cwd_parameter, "command working directory")))
+        effect_command = runtime_policy.effect_resolver.command_parameter
+        if effect_command and effect_command != command_input.command_parameter:
+            raise ValueError(f"command input and effect resolver require the same parameter: {model_spec.name}")
+    for name, purpose in parameters:
+        _require_public_input_parameter(model_spec, public_names, name, purpose)
+        if model_spec.input_schema["properties"][name].get("type") != "string":
+            raise ValueError(f"{purpose} requires a string parameter: {model_spec.name}.{name}")
 
 
 # LLM: snapshot 构造是 policy 引用字段的唯一 fail-closed 入口；新增策略必须在此校验它们来自同一 schema。

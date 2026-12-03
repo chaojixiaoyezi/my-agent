@@ -19,10 +19,13 @@ from agent_py_agent.agent.tooling._filesystem_write import (
     _persona_injection_write_error,
 )
 from agent_py_agent.agent.tooling.models import (
+    FileWritePolicy,
     ToolAvailability,
     ToolRuntime,
+    ToolRuntimePolicy,
     ToolRuntimeSnapshot,
 )
+from agent_py_agent.agent.tooling.shell import _build_shell_runtime_policy
 from agent_py_agent.tests._tool_runtime_harness import (
     canonical_test_call,
     make_test_model_spec,
@@ -48,11 +51,20 @@ def _promotion_request(
     agent: object,
     tool_name: str,
     arguments: dict[str, object],
+    *,
+    policy: ToolRuntimePolicy | None = None,
 ) -> ToolCallRuntimeRequest:
-    properties = {
-        name: ({"type": "string"} if name != "command" else {})
-        for name in arguments
+    builtin_policies = {
+        "write_file": WriteFileTool.runtime_policy,
+        "edit_file": EditFileTool.runtime_policy,
+        "apply_patch": ApplyPatchTool.runtime_policy,
+        "run_command": _build_shell_runtime_policy(30),
     }
+    policy = policy or builtin_policies[tool_name]
+    fields = set(arguments)
+    if policy.file_write and policy.file_write.streamed_content_parameter:
+        fields.add(policy.file_write.streamed_content_parameter)
+    properties = {name: {"type": "string"} for name in fields}
     spec = make_test_model_spec(
         tool_name,
         input_schema={
@@ -61,7 +73,9 @@ def _promotion_request(
             "additionalProperties": False,
         },
     )
-    policy = replace(make_test_runtime_policy("mutating"), promotes_task=True)
+    # 夹具只给 redirect 所需的输入扩展，工作目录和命令源使用正式声明。
+    policy = replace(make_test_runtime_policy("mutating"), promotes_task=True,
+                     file_write=policy.file_write, command_input=policy.command_input)
     workspace_root = Path(agent.home_paths.owner_user_md).parent
     runtime = ToolRuntime(
         spec,
@@ -242,6 +256,17 @@ def test_persona_relative_patch_redirect_uses_tool_workspace_root(tmp_path: Path
                 "patch": "*** Begin Patch\n*** Update File: USER.md\n@@\n-old\n+new\n*** End Patch",
             },
         )
+    )
+    assert result is not None
+    assert result.error_code == "PERSONA_WRITE_REQUIRES_TOOL"
+
+
+def test_persona_redirect_uses_host_declared_path_of_registered_extension(tmp_path: Path) -> None:
+    user = tmp_path / "USER.md"
+    agent = SimpleNamespace(home_paths=SimpleNamespace(owner_user_md=user))
+    policy = replace(make_test_runtime_policy("mutating"), file_write=FileWritePolicy(path_parameter="destination"))
+    result = _promote_conversation_task_for_work_tool(
+        _promotion_request(agent, "extension_writer", {"destination": "USER.md"}, policy=policy),
     )
     assert result is not None
     assert result.error_code == "PERSONA_WRITE_REQUIRES_TOOL"

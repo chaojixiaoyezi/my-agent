@@ -39,11 +39,12 @@ from .models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
+from .write_boundary import BUILTIN_FILE_WRITE_POLICIES, EDIT_FILE_NAME
 
 
 def _build_edit_file_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
-        name="edit_file",
+        name=EDIT_FILE_NAME,
         description="把已有文本文件里的 old_string 精确替换成 new_string。改几行时首选；成功后返回实际修改处的新片段。空白容错需要显式 allow_fuzzy=true，字符串和正则中的空白可能有语义，默认不放宽。",
         input_schema={
             "type": "object",
@@ -102,6 +103,7 @@ class EditFileTool(FileSystemTool):
         resource_scopes=ResourceScopePolicy(parameter_names=("path",)),
         promotes_task=True,
         mutates_workspace=True,
+        file_write=BUILTIN_FILE_WRITE_POLICIES[EDIT_FILE_NAME],
     )
 
     def __init__(

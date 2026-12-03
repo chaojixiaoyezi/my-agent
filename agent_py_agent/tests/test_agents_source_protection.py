@@ -93,9 +93,12 @@ def test_runtime_redirect_includes_source_and_persona_control(protected):
     p = protected
     agent = SimpleNamespace(home_paths=SimpleNamespace(
         owner_soul_md=p.home / "SOUL.md", owner_user_md=p.home / "USER.md", owner_agents_md=p.home / "AGENTS.md"))
+    policy = WriteFileTool.runtime_policy
     for target in ("docs/rules.bin", "persona/agents_source.json"):
-        assert _persona_runtime_redirect_error(agent, {"tool": "write_file", "path": target}, workspace_root=p.home)
-    assert not _persona_runtime_redirect_error(agent, {"tool": "write_file", "path": "docs/output.txt"}, workspace_root=p.home)
+        assert _persona_runtime_redirect_error(agent, {"path": target}, policy=policy, workspace_root=p.home)
+    assert not _persona_runtime_redirect_error(
+        agent, {"path": "docs/output.txt"}, policy=policy, workspace_root=p.home,
+    )
 
 
 def test_linux_overlay_covers_source_and_control_after_writable_root(protected):

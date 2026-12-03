@@ -34,6 +34,7 @@ from .models import (
     ToolModelSpec,
     ToolRuntimePolicy,
 )
+from .write_boundary import APPLY_PATCH_NAME, BUILTIN_FILE_WRITE_POLICIES
 
 # 缺上下文预览最多 4000 字符：控制补丁回执体积。
 _MAX_MISSING_CONTEXT_PREVIEW_CHARS = 4_000
@@ -71,7 +72,7 @@ class PatchApplyError(OSError):
 # 函数用途: 构建 apply_patch 的模型说明，讲清多文件补丁语法和少量局部修改的更合适入口。
 def _build_apply_patch_model_spec() -> ToolModelSpec:
     return ToolModelSpec(
-        name="apply_patch",
+        name=APPLY_PATCH_NAME,
         description=(
         "应用结构化文本补丁。每个文件头必须写成 *** Update File: <相对路径> "
             "（冒号后一个空格），Update 的每个正文行必须以 +、- 或一个真实空格开头。"
@@ -133,6 +134,7 @@ class ApplyPatchTool(FileSystemTool):
         idempotency_policy=IdempotencyPolicy("operation"),
         promotes_task=True,
         mutates_workspace=True,
+        file_write=BUILTIN_FILE_WRITE_POLICIES[APPLY_PATCH_NAME],
     )
 
     def __init__(

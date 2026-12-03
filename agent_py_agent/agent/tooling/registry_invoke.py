@@ -41,6 +41,7 @@ from ..user_space.owner_quota import OwnerQuotaChange, OwnerQuotaExceeded, Owner
 from .controlled_exec import ControlledExecToolRequest, execute_controlled_exec_tool
 from .models import (
     BaseTool,
+    FileWritePolicy,
     ToolFailureStage,
     ToolHandlerOutcome,
     ToolInvocationContext,
@@ -61,9 +62,9 @@ from .runtime_boundary import (
 from .workspace_read_scope import build_workspace_read_context
 from .workspace_write_scope import build_workspace_write_context
 from .write_boundary import (
+    BUILTIN_FILE_WRITE_POLICIES,
     RUNTIME_INSTALL_ROOTS_KEY,
-    WRITE_TOOL_NAMES,
-    declared_write_paths,
+    file_write_paths,
     validate_write_boundary,
     write_boundary_error_code,
 )
@@ -71,15 +72,15 @@ from .write_boundary import (
 # 异常信息最多回 500 字符：超长截断，防堆栈撑爆反馈。
 _MAX_EXCEPTION_MESSAGE_CHARS = 500
 # package_build（learnpack）按目录读文件打包，相对 source_dir 必须和读写文件工具落在同一个本轮执行目录。
-_BOUNDARY_FILESYSTEM_TOOL_NAMES = WRITE_TOOL_NAMES | {
+_BOUNDARY_FILE_READ_TOOL_NAMES = frozenset({
     "find_files",
     "list_files",
     "package_build",
     "read_file",
     "search_text",
-}
+})
 _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES = frozenset({"run_command", "terminal_session", "lsp"})
-_BOUNDARY_CONTEXT_TOOL_NAMES = _BOUNDARY_FILESYSTEM_TOOL_NAMES | _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES
+_BOUNDARY_CONTEXT_TOOL_NAMES = _BOUNDARY_FILE_READ_TOOL_NAMES | _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES
 
 
 # LLM: 每次调用冻结权限及独立宿主owner身份；缺失身份兼容旧调用，两份非空身份不一致必须在handler前拒绝，不能修改共享handler。
@@ -155,14 +156,28 @@ def _write_boundary_denied(
         path_access_mode=request.path_access_mode,
         path_dangerous_roots=request.path_dangerous_roots,
         write_boundary=request.write_boundary,
+        file_write=_request_file_write_policy(request),
     )
     if not boundary_error:
         return None
     return ToolHandlerOutcome(request.tool_name, False, boundary_error, error_code=write_boundary_error_code(boundary_error))
 
 
+def _request_file_write_policy(request: RegistryToolInvokeRequest) -> FileWritePolicy | None:
+    runtime = request.runtime
+    if runtime is None and request.runtime_snapshot is not None:
+        runtime = request.runtime_snapshot.runtime(request.tool_name)
+    if runtime is not None and runtime.runtime_policy.file_write is not None:
+        return runtime.runtime_policy.file_write
+    return BUILTIN_FILE_WRITE_POLICIES.get(request.tool_name)
+
+
+def _uses_boundary_context(request: RegistryToolInvokeRequest) -> bool:
+    return request.tool_name in _BOUNDARY_CONTEXT_TOOL_NAMES or _request_file_write_policy(request) is not None
+
+
 def frozen_tool_path_refusal(tool_name, arguments, boundary, workspace_root, owner_scope, *,
-                            run_id: str = "", attempt_id: str = ""):
+                            run_id: str = "", attempt_id: str = "", file_write: FileWritePolicy | None = None):
     """启动前复核已记录身份；确认等待期间替换的根也不能进入 handler。"""
     scope = recorded_delegable_scope(boundary.get("delegable_scope"), owner_scope=owner_scope)
     if scope is None:
@@ -172,7 +187,7 @@ def frozen_tool_path_refusal(tool_name, arguments, boundary, workspace_root, own
     shell = tool_name in _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES
     cwd = effective_registry_cwd(workspace_root, boundary)
     paths = ([arguments.get("working_dir") or arguments.get("cwd") or str(cwd)] if shell
-             else declared_write_paths(tool_name, arguments))
+             else file_write_paths(file_write or BUILTIN_FILE_WRITE_POLICIES.get(tool_name), arguments))
     for value in paths:
         if not isinstance(value, str) or not value.strip():
             continue
@@ -192,7 +207,7 @@ def frozen_tool_path_refusal(tool_name, arguments, boundary, workspace_root, own
 def _delegable_tool_boundary(request):
     boundary = request.write_boundary or {}
     scope = recorded_delegable_scope(boundary.get("delegable_scope"), owner_scope=request.owner_scope_root)
-    if scope is None or request.tool_name not in _BOUNDARY_CONTEXT_TOOL_NAMES:
+    if scope is None or not _uses_boundary_context(request):
         return request
     if request.tool_name == "terminal_session" and request.arguments.get("action") in {"close", "resize"}:
         return request
@@ -270,14 +285,19 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
             handler_executed=False,
         )
     boundary = request.write_boundary or {}
-    if "workspace_ref" in boundary and request.tool_name in _BOUNDARY_CONTEXT_TOOL_NAMES:
+    if "workspace_ref" in boundary and _uses_boundary_context(request):
         workspace = workspace_ref_from_boundary(boundary)
+        paths = (
+            file_write_paths(_request_file_write_policy(request), request.arguments)
+            if request.tool_name not in BUILTIN_FILE_WRITE_POLICIES
+            else []
+        )
         raw_path = (request.arguments.get("working_dir") or request.arguments.get("cwd")
                     or request.arguments.get("path") or request.arguments.get("directory"))
-        path = (workspace.root / Path(raw_path).expanduser()
-                if workspace is not None and isinstance(raw_path, str) else None)
-        if workspace is None or not workspace.is_current() or (
-                path is not None and workspace.includes_replaced_root(path)):
+        if workspace is None or not workspace.is_current() or any(
+            workspace.includes_replaced_root(workspace.root / Path(path).expanduser())
+            for path in paths or ([raw_path] if isinstance(raw_path, str) else [])
+        ):
             return apply_tool_execution_facts(
                 structured_tool_error(request.tool_name, "工作目录已变化",
                     "请重新确认工作目录并在新请求中执行。", error_code="PATH_OUTSIDE_WORKSPACE"),
@@ -286,7 +306,8 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
     if "delegable_scope" in boundary:
         refusal = frozen_tool_path_refusal(request.tool_name, request.arguments, boundary,
                                            request.workspace_root, request.owner_scope_root,
-                                           run_id=request.run_id, attempt_id=request.attempt_id)
+                                           run_id=request.run_id, attempt_id=request.attempt_id,
+                                           file_write=_request_file_write_policy(request))
         if refusal is not None:
             message = "已冻结的写根不可用。请在任务输出目录准备文件，由父级核验后应用到原目标。"
             return apply_tool_execution_facts(
@@ -435,16 +456,19 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
 
 
 def _file_path_receipt(request, tool, params) -> dict:
-    if request.tool_name not in _BOUNDARY_FILESYSTEM_TOOL_NAMES or not hasattr(tool, "resolve_path"):
+    file_write = _request_file_write_policy(request)
+    if file_write is None and request.tool_name not in _BOUNDARY_FILE_READ_TOOL_NAMES:
         return {}
-    paths = declared_write_paths(request.tool_name, params)
+    resolver = getattr(tool, "resolve_write_path" if file_write else "resolve_path", None)
+    if resolver is None:
+        return {}
+    paths = file_write_paths(file_write, params)
     if not paths:
         raw = params.get("path") or params.get("source_dir") or params.get("directory") or "."
         if not isinstance(raw, str):
             return {}
         paths = [raw]
     try:
-        resolver = tool.resolve_write_path if request.tool_name in WRITE_TOOL_NAMES else tool.resolve_path
         resolved = [str(resolver(path)) for path in paths]
     except (OSError, RuntimeError, ValueError):
         return {}
@@ -617,7 +641,7 @@ def _request_local_tool_for_invocation(
         if request.tool_name == "terminal_session"
         else None
     )
-    needs_workspace_copy = request.tool_name in _BOUNDARY_CONTEXT_TOOL_NAMES and (
+    needs_workspace_copy = _uses_boundary_context(request) and (
         hasattr(tool, "workspace_root") or hasattr(terminal_shell, "workspace_root")
     )
     needs_network_copy = hasattr(tool, "allowed_private_hosts") or hasattr(
@@ -835,7 +859,7 @@ def _is_same_path(left: Path, right: Path) -> bool:
 # Keep the low-level filesystem tools aligned with the current task workspace roots.
 def _workspace_roots_for_invocation(request: RegistryToolInvokeRequest) -> list[Path] | None:
     roots = _normalized_roots(request.workspace_root, request.workspace_roots)
-    if request.tool_name not in _BOUNDARY_CONTEXT_TOOL_NAMES or not isinstance(request.write_boundary, dict):
+    if not _uses_boundary_context(request) or not isinstance(request.write_boundary, dict):
         return roots
     # LLM: 文件写工具绝不能把 allowed_read_roots 当可写 workspace。进程工具可以把
     #   只读根作为 cwd/输入，但真实写权限仍只由传给 bwrap 的 write roots 决定。
@@ -848,7 +872,7 @@ def _workspace_roots_for_invocation(request: RegistryToolInvokeRequest) -> list[
         "task_output_dir",
         "task_work_dir",
     ]
-    if request.tool_name not in WRITE_TOOL_NAMES:
+    if _request_file_write_policy(request) is None:
         keys[:0] = ["allowed_read_roots", "owner_workspace_dir"]
     for key in keys:
         _append_boundary_roots(roots, request.write_boundary.get(key), request.workspace_root)

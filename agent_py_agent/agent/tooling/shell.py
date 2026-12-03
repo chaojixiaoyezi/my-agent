@@ -69,6 +69,7 @@ from .listen_scope import DEFAULT_LISTEN_SCOPE, LISTEN_SCOPES, normalize_listen_
 from .models import (
     ApprovalPolicy,
     BaseTool,
+    CommandInputPolicy,
     EffectResolverPolicy,
     IdempotencyPolicy,
     OutputPolicy,
@@ -1214,11 +1215,12 @@ def _build_shell_tool_model_spec(
 # 生命周期/返回 session 的方式，不能再声明为 uncontained 而制造虚假授权。
 # 函数用途: 构造 run_command 的唯一运行时策略；后台命令也保留完整沙箱和危险命令拦截。
 def _build_shell_runtime_policy(default_timeout: int) -> ToolRuntimePolicy:
+    command_input = CommandInputPolicy("command", "working_dir")
     return ToolRuntimePolicy(
         effect_resolver=EffectResolverPolicy(
             default_effect="dangerous",
             strategy="command",
-            command_parameter="command",
+            command_parameter=command_input.command_parameter,
             by_parameter=(("run_in_background", (("true", "dangerous"),)),),
         ),
         # 开放局域网是可被用户长期允许的一类操作：审批面板多出"长期允许"，自主模式不擅自放行未授权的 lan。
@@ -1255,6 +1257,7 @@ def _build_shell_runtime_policy(default_timeout: int) -> ToolRuntimePolicy:
         ),
         promotes_task=True,
         mutates_workspace=True,
+        command_input=command_input,
     )
 
 

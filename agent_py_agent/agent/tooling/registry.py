@@ -1055,6 +1055,10 @@ class ToolRegistry:
     def current_disabled_tool_names(self) -> set[str]:
         return _issued_tool_authority(self)[0]
 
+    def tools_where(self, predicate: Callable[[ToolRuntimePolicy], bool]) -> frozenset[str]:
+        """返回符合已登记策略的名称；本轮可调用性仍由运行快照决定。"""
+        return frozenset(name for name, tool in self.tools.copy().items() if predicate(tool.runtime_policy))
+
     # LLM: 快照先做硬权限交集，再做无副作用可用性检查；检查异常按不可用 fail-closed。
     #   owner_scope_root 是本 run 的有效 owner 墙（由 path_access_policy.effective_owner_scope_root 算出）；
     #   不传时按注册表自己的墙。它只决定工具说明按哪种读取范围渲染，不改变 schema_hash、snapshot_hash 或任何授权。

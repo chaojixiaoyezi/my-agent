@@ -41,6 +41,13 @@ def test_tool_boundary_allows_default_write_file_past_inline_recommendation() ->
     boundary("A" * (MAX_INLINE_WRITE_CONTENT_CHARS + 1))
 
 
+@pytest.mark.parametrize("tool,field", [("edit_file", "new_string"), ("apply_patch", "patch")])
+def test_only_declared_inline_file_content_controls_stream_abort(tool: str, field: str) -> None:
+    boundary = ToolBoundaryChunkFilter(None, max_inline_content_chars=5)
+    boundary(f'[TOOL_CALL]\n{{"tool":"{tool}","path":"result.txt","{field}":"')
+    boundary("A" * 30)
+
+
 def test_tool_boundary_aborts_write_file_at_expanded_streaming_threshold() -> None:
     boundary = ToolBoundaryChunkFilter(None, max_inline_content_chars=12_000)
     boundary('[TOOL_CALL]\n{"tool":"write_file","path":"scripts/collect.py","content":"')

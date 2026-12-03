@@ -10,8 +10,11 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.models import (
     BaseTool,
+    FileWritePolicy,
     KeywordToolSearchProvider,
+    ToolHandlerOutcome,
     ToolModelHints,
+    ToolRuntime,
     ToolSearchHit,
     _score_keyword_token,
 )
@@ -24,6 +27,7 @@ from agent_py_agent.agent.tooling.registry import (
 from agent_py_agent.tests._tool_runtime_harness import (
     execute_registry_test_call,
     make_test_model_spec,
+    make_test_runtime_policy,
 )
 
 
@@ -228,6 +232,84 @@ def _controlled_exec_grant(root: Path) -> dict[str, object]:
         "output_budget": {"stdout_bytes": 200, "stderr_bytes": 200},
         "risk_level": "low",
     }
+
+
+def test_tools_where_derives_builtin_facets_without_granting_tools(registry) -> None:
+    assert registry.tools_where(lambda policy: policy.writes_files) == {"write_file", "edit_file", "apply_patch"}
+    assert registry.tools_where(lambda policy: policy.streams_file_content) == {"write_file"}
+    assert registry.tools_where(lambda policy: policy.executes_commands) == {"run_command", "terminal_session"}
+    snapshot = registry.runtime_snapshot(allowed_tools=["read_file"])
+    assert snapshot.runtime("write_file") is None
+
+
+class _DeclaredWriter(BaseTool):
+    model_spec = make_test_model_spec("extension_writer", input_schema={
+        "type": "object",
+        "properties": {"destination": {"type": "string"}, "body": {"type": "string"}},
+        "required": ["destination", "body"],
+        "additionalProperties": False,
+    })
+    runtime_policy = replace(
+        make_test_runtime_policy("mutating"),
+        file_write=FileWritePolicy(path_parameter="destination", streamed_content_parameter="body"),
+    )
+
+    def __init__(self) -> None:
+        self.calls = 0
+
+    def execute(self, params: dict[str, object]) -> ToolHandlerOutcome:
+        self.calls += 1
+        return ToolHandlerOutcome(self.model_spec.name, True, "called")
+
+
+def test_registered_file_writer_uses_declaration_for_task_write_boundary(tmp_path: Path) -> None:
+    registry = _dry_run_registry(tmp_path)
+    writer = _DeclaredWriter()
+    registry.register(writer)
+    assert writer.model_spec.name in registry.tools_where(lambda policy: policy.writes_files)
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    for destination, ok in (("outside.txt", False), ("allowed/result.txt", True)):
+        result = execute_registry_test_call(
+            registry, writer.model_spec.name, {"destination": destination, "body": "payload"},
+            allowed_tools=[writer.model_spec.name], write_boundary={"allowed_write_roots": [str(allowed)]},
+            call_id=f"call-{ok}",
+        )
+        assert result.ok is ok
+        if not ok:
+            assert result.error_code == "WRITE_FORBIDDEN"
+            assert result.effect_outcome == "not_started"
+            assert writer.calls == 0
+    assert writer.calls == 1
+
+
+def test_runtime_rejects_file_target_absent_from_public_schema() -> None:
+    writer = _DeclaredWriter()
+    malformed = replace(writer.runtime_policy, file_write=FileWritePolicy(path_parameter="private_destination"))
+    with pytest.raises(ValueError, match="extension_writer.private_destination"):
+        ToolRuntime(writer.model_spec, malformed, writer)
+
+
+def test_open_ended_file_writing_policy_controls_stream_and_final_abort(tmp_path: Path) -> None:
+    from agent_py_agent.agent.agent_core.tool_stream import (
+        LongToolContentStreamAbort,
+        ToolBoundaryChunkFilter,
+        long_write_response_abort,
+    )
+
+    registry = _dry_run_registry(tmp_path)
+    writer = _DeclaredWriter()
+    registry.register(writer)
+    snapshot = registry.runtime_snapshot(allowed_tools=[writer.model_spec.name])
+    text = '[TOOL_CALL]\n{"tool":"extension_writer","destination":"result.txt","body":"some content'
+    boundary = ToolBoundaryChunkFilter(None, max_inline_content_chars=5, runtime_snapshot=snapshot)
+    with pytest.raises(LongToolContentStreamAbort) as caught:
+        boundary(text)
+    final = long_write_response_abort(text, max_inline_content_chars=5, runtime_snapshot=snapshot)
+    assert final is not None
+    for abort in (caught.value, final):
+        assert (abort.tool, abort.path, abort.content_parameter) == ("extension_writer", "result.txt", "body")
+    assert writer.calls == 0
 
 
 def test_real_tool_dry_run_accepts_actual_read_only_and_dry_run_wrapper_results(tmp_path: Path) -> None:

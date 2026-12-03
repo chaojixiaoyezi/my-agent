@@ -3,15 +3,16 @@ from __future__ import annotations
 
 import json
 import re
+from collections.abc import Callable
 from dataclasses import dataclass
+from functools import lru_cache
 
 from ...common.fast_dataclass import fast_frozen
 from ...tooling.content_transport_policy import streaming_inline_write_abort_limit
+from ...tooling.models import ToolRuntimeSnapshot
+from ...tooling.write_boundary import BUILTIN_FILE_WRITE_POLICIES
 
-_WRITE_TOOL_NAMES = frozenset({"write_file"})
-_JSON_TOOL_RE = re.compile(r'"tool"\s*:\s*"(?P<tool>write_file)"')
-_JSON_PATH_RE = re.compile(r'"(?:path|target_path)"\s*:\s*"(?P<path>(?:\\.|[^"\\]){0,240})"')
-_JSON_CONTENT_RE = re.compile(r'"content"\s*:\s*"')
+_JSON_TOOL_RE = re.compile(r'"tool"\s*:\s*"(?P<tool>(?:\\.|[^"\\])+)"')
 
 
 @fast_frozen
@@ -21,18 +22,21 @@ class LongToolContentAbortPayload:
     path: str
     chars: int
     limit: int
+    content_parameter: str = "content"
 
 
 class LongToolContentStreamAbort(RuntimeError):
     def __init__(self, payload: LongToolContentAbortPayload) -> None:
         RuntimeError.__init__(
             self,
-            f"{payload.tool}.content inline content streaming exceeded {payload.limit} chars for {payload.path or '<unknown>'}"
+            f"{payload.tool}.{payload.content_parameter} inline content streaming exceeded "
+            f"{payload.limit} chars for {payload.path or '<unknown>'}"
         )
         self.tool = payload.tool
         self.path = payload.path
         self.chars = payload.chars
         self.limit = payload.limit
+        self.content_parameter = payload.content_parameter
 
 
 def long_write_stream_abort(
@@ -40,7 +44,8 @@ def long_write_stream_abort(
     *,
     max_chars: int | None,
     start_info: tuple[int, str] | None,
-    first_end_marker: callable,
+    first_end_marker: Callable[[int], tuple[int, str] | None],
+    runtime_snapshot: ToolRuntimeSnapshot | None = None,
 ) -> LongToolContentStreamAbort | None:
     if start_info is None:
         return None
@@ -49,37 +54,40 @@ def long_write_stream_abort(
         return None
     raw = text[start + len(marker) :]
     tool = _json_tool(raw)
-    if tool not in _WRITE_TOOL_NAMES:
+    runtime = runtime_snapshot.runtime(tool) if runtime_snapshot is not None else None
+    # 无权执行的内置调用仍需要原流式资源保护，工具执行只由本轮快照授权。
+    builtin_policy = BUILTIN_FILE_WRITE_POLICIES.get(tool)
+    policy = runtime.runtime_policy.file_write if runtime is not None else builtin_policy
+    if policy is None or not policy.streamed_content_parameter:
         return None
-    limit = _streaming_write_abort_limit(tool, max_chars)
-    content_start = _content_value_start(raw)
-    if content_start is None:
+    content_parameter = policy.streamed_content_parameter
+    content = re.search(_json_key_pattern(content_parameter) + r'"', raw)
+    if content is None:
         return None
-    content_chars = _streamed_json_string_chars(raw[content_start:])
+    limit = streaming_inline_write_abort_limit(max_chars)
+    content_chars = _streamed_json_string_chars(raw[content.end():])
     if content_chars <= limit:
         return None
     return LongToolContentStreamAbort(
         LongToolContentAbortPayload(
             tool=tool,
-            path=_json_path(raw),
+            path=_json_path(raw, policy.path_parameter, legacy_alias=policy is builtin_policy),
             chars=content_chars,
             limit=limit,
+            content_parameter=content_parameter,
         )
     )
 
 
-def _streaming_write_abort_limit(_tool: str, max_chars: int | None) -> int:
-    return streaming_inline_write_abort_limit(max_chars)
-
-
 def _json_tool(raw: str) -> str:
     match = _JSON_TOOL_RE.search(raw)
-    return match.group("tool") if match is not None else ""
+    return _decode_json_string(match.group("tool")) if match is not None else ""
 
 
-def _content_value_start(raw: str) -> int | None:
-    match = _JSON_CONTENT_RE.search(raw)
-    return match.end() if match is not None else None
+@lru_cache(maxsize=128)
+def _json_key_pattern(*parameters: str) -> str:
+    keys = "|".join(re.escape(json.dumps(name, ensure_ascii=False)) for name in parameters)
+    return rf"(?:{keys})\s*:\s*"
 
 
 def _streamed_json_string_chars(text: str) -> int:
@@ -99,14 +107,19 @@ def _streamed_json_string_chars(text: str) -> int:
     return count
 
 
-def _json_path(raw: str) -> str:
-    match = _JSON_PATH_RE.search(raw)
-    if match is None:
-        return ""
+def _json_path(raw: str, parameter: str, *, legacy_alias: bool) -> str:
+    parameters = (parameter, "target_path") if legacy_alias else (parameter,)
+    match = re.search(_json_key_pattern(*parameters) + r'"(?P<path>(?:\\.|[^"\\]){0,240})"', raw)
+    return _decode_json_string(match.group("path")) if match is not None else ""
+
+
+def _decode_json_string(value: str) -> str:
+    if "\\" not in value:
+        return value
     try:
-        return json.loads(f'"{match.group("path")}"')
+        return json.loads(f'"{value}"')
     except json.JSONDecodeError:
-        return match.group("path")
+        return value
 
 
 __all__ = [
