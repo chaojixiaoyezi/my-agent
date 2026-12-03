@@ -310,7 +310,7 @@ def test_auth_manager_bound_config_uses_startup_value_and_legacy_setter_still_wo
     manager = AuthManager(config=config)
     live.register_live_config(config)
     _write(path, "auth_enabled: false\ngateway_per_user_owner_scoping: false\n")
-    assert manager.authenticate("chat", "other").can_access_all_users is False
+    assert manager.authenticate("feishu", "other").can_access_all_users is False
     assert manager.authorize(SimpleNamespace(can=lambda action: False), "READ") is False
     assert manager.auth_enabled is True
     legacy = AuthManager(auth_enabled=False)
