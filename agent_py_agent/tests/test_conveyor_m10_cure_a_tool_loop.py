@@ -13,6 +13,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.action_protocol import RunScope
 from agent_py_agent.agent.agent_core.tool_loop import (
     model_turn,
     natural_user_reply,
@@ -21,7 +22,7 @@ from agent_py_agent.agent.agent_core.tool_loop import (
 )
 from agent_py_agent.agent.common import fast_dataclass
 from agent_py_agent.agent.common.fast_dataclass import fast_replace
-from agent_py_agent.agent.runtime_context import ThreadLocalAgentAttribute
+from agent_py_agent.agent.runtime_context import RunScopeBinding, ThreadLocalAgentAttribute
 
 _DTO_CASES = {
     round_execution.ToolCallRecordParams: (
@@ -41,8 +42,8 @@ _DTO_CASES = {
         {"phase": "finished", "started_at": 1.25, "result": "result"},
     ),
     round_execution._ParallelThreadContext: (
-        ((("_current_user_prompt", "prompt"),), "run", "attempt", None),
-        {"task_attributes": {"thread": "test"}},
+        ((("_current_user_prompt", "prompt"),), RunScopeBinding(RunScope(run_id="run", attempt_id="attempt"))),
+        {"run_binding": RunScopeBinding(RunScope(run_id="next"))},
     ),
     response_decision.ToolLoopRepairCounters: (
         (),
@@ -208,7 +209,9 @@ def g1_case_parallel_thread_context():
     cls = round_execution._ParallelThreadContext
     prompt = "prompt"
     transient_values = (("_current_user_prompt", prompt),)
-    return lambda: fast_replace(cls(transient_values, "run", "attempt", None), subagent_attempt_id="next_attempt")
+    current = RunScopeBinding(RunScope(run_id="run", attempt_id="attempt"))
+    next_binding = RunScopeBinding(RunScope(run_id="run", attempt_id="next_attempt"))
+    return lambda: fast_replace(cls(transient_values, current), run_binding=next_binding)
 
 
 def g1_case_tool_loop_repair_counters():

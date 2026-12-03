@@ -108,12 +108,10 @@ from ...conversation.channels import INTERNAL_SIGNAL_PREFIXES, project_user_repl
 from ...io.sqlite_scope import release_idle_scope_connections
 from ...memory_archive import estimate_tokens
 from ...runtime_context import (
+    RunScopeBinding,
     ThreadLocalAgentAttribute,
-    current_subagent_attempt_id,
-    current_subagent_run_id,
-    current_task_attributes,
-    restore_current_subagent_context,
-    set_current_subagent_context,
+    bind_run_scope,
+    snapshot_run_scope,
 )
 from ...tooling.action_policy import ActionDecision
 from ...tooling.concurrency import ToolConcurrencyDescriptor, describe_tool_concurrency
@@ -1007,9 +1005,7 @@ def _rejected_approval_execution(
 @dataclass(frozen=True, slots=True)
 class _ParallelThreadContext:
     transient_values: tuple[tuple[str, object], ...]
-    subagent_run_id: str
-    subagent_attempt_id: str
-    task_attributes: dict[str, object] | None
+    run_binding: RunScopeBinding | None
 
 
 # LLM: 本装配点在该调用的 Compact 查询之后才读原快照、工作根和写边界；这些只是调度事实，不替代 ActionPolicy 授权。
@@ -1273,19 +1269,10 @@ def _owned_serial_call(request, work, context, emit_started, queued, promoted):
 # 函数用途: 在已捕获的宿主身份下调用函数，临时安装Agent属性与runner上下文。
 def run_with_parallel_thread_context(agent, context, invoke):
     restore_values = _install_parallel_thread_context(agent, context)
-    previous_runner: dict[str, object] | None = None
-    if context.subagent_run_id:
-        previous_runner = set_current_subagent_context(
-            agent,
-            run_id=context.subagent_run_id,
-            attempt_id=context.subagent_attempt_id,
-            task_attributes=context.task_attributes,
-        )
     try:
-        return invoke()
+        with bind_run_scope(agent, context.run_binding):
+            return invoke()
     finally:
-        if previous_runner is not None:
-            restore_current_subagent_context(agent, previous_runner)
         _restore_parallel_thread_context(agent, restore_values)
 
 
@@ -1322,16 +1309,9 @@ def _capture_parallel_thread_context(agent: object) -> _ParallelThreadContext:
     agent_type = type(agent)
     for name, read in _PARALLEL_THREAD_ATTRIBUTE_READERS.items():
         descriptor = _read_parallel_thread_attribute(read, agent_type)
-        if (isinstance(descriptor, ThreadLocalAgentAttribute)
-                and _read_parallel_thread_attribute(read, agent) is not _MISSING_PARALLEL_THREAD_ATTRIBUTE):
-            values.append((name, read(agent)))
-    attrs = current_task_attributes(agent)
-    return _ParallelThreadContext(
-        tuple(values),
-        current_subagent_run_id(agent),
-        current_subagent_attempt_id(agent),
-        dict(attrs) if isinstance(attrs, dict) else None,
-    )
+        if isinstance(descriptor, ThreadLocalAgentAttribute):
+            values.append((name, _read_parallel_thread_attribute(read, agent)))
+    return _ParallelThreadContext(tuple(values), snapshot_run_scope(agent))
 
 
 def _install_parallel_thread_context(
@@ -1341,9 +1321,13 @@ def _install_parallel_thread_context(
     previous: list[tuple[str, bool, object]] = []
     for name, value in context.transient_values:
         read = _PARALLEL_THREAD_ATTRIBUTE_READERS[name]
-        existed = _read_parallel_thread_attribute(read, agent) is not _MISSING_PARALLEL_THREAD_ATTRIBUTE
-        previous.append((name, existed, _read_parallel_thread_attribute(read, agent, None)))
-        setattr(agent, name, value)
+        old_value = _read_parallel_thread_attribute(read, agent)
+        existed = old_value is not _MISSING_PARALLEL_THREAD_ATTRIBUTE
+        previous.append((name, existed, old_value))
+        if value is not _MISSING_PARALLEL_THREAD_ATTRIBUTE:
+            setattr(agent, name, value)
+        elif existed:
+            delattr(agent, name)
     return tuple(previous)
 
 

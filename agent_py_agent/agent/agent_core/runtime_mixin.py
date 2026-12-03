@@ -18,12 +18,13 @@ import os
 import sys
 import time
 from contextlib import contextmanager, nullcontext
-from contextvars import Context, copy_context
+from contextvars import Context
 from dataclasses import dataclass, field, fields, replace
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
+from ..action_protocol import RunScope
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.authority import conversation_transcript_is_authoritative
 from ..conversation.background_shutdown import (
@@ -31,6 +32,15 @@ from ..conversation.background_shutdown import (
     commit_background_slice,
 )
 from ..conversation.task_run_closeout import settle_terminal_task_run
+from ..runtime_context import (
+    RunScopeBinding,
+    RuntimeStepScope,
+    bind_run_scope,
+    current_run_scope,
+    current_subagent_run_id,
+    current_task_attributes,
+    run_scope_for_owner,
+)
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
 from ..settings.live_switches import refresh_live_switches
@@ -113,22 +123,49 @@ def current_prompt_scope(agent, user_prompt: str, params: RunParams | None = Non
         had_current_skills,
         previous_current_skills,
     )
-    try:
-        agent._current_user_prompt = user_prompt
-        if params is not None:
-            agent._current_run_params = params
-        agent._current_skill_snapshot = _turn_skill_snapshot(agent)
-        freeze_conversation_methods(agent)
-        from ..conversation.compact_threshold_policy import compact_policy_scope
+    attributes = getattr(params, "task_attributes", None)
+    thread_id = attributes.get("conversation_thread_id") if isinstance(attributes, dict) else None
+    binding = (
+        bind_run_scope(agent, _prompt_run_binding(agent, params, thread_id))
+        if isinstance(params, RunParams)
+        else nullcontext()
+    )
+    with binding:
+        try:
+            agent._current_user_prompt = user_prompt
+            if params is not None:
+                agent._current_run_params = params
+            agent._current_skill_snapshot = _turn_skill_snapshot(agent)
+            freeze_conversation_methods(agent)
+            from ..conversation.compact_threshold_policy import compact_policy_scope
 
-        attributes = getattr(params, "task_attributes", None) or {}
-        thread_id = attributes.get("conversation_thread_id") if isinstance(attributes, dict) else None
-        store = getattr(agent, "conversation_store", None)
-        thread = store.threads.load(thread_id) if store is not None and thread_id else None
-        with compact_policy_scope(agent, thread) if thread is not None else nullcontext():
-            yield
-    finally:
-        _restore_current_prompt(agent, snapshot)
+            store = getattr(agent, "conversation_store", None)
+            thread = store.threads.load(thread_id) if store is not None and thread_id else None
+            with compact_policy_scope(agent, thread) if thread is not None else nullcontext():
+                yield
+        finally:
+            _restore_current_prompt(agent, snapshot)
+
+
+def _prompt_run_binding(agent, params: RunParams, thread_id: object) -> RunScopeBinding:
+    """以已登记的当前参数绑定身份，子代理沿同一 runner 保留谱系。"""
+    runner = current_run_scope(agent)
+    subagent = bool(runner and params.run_id and current_subagent_run_id(agent) == params.run_id)
+    origin = runner if subagent else RunScope(agent_kind="root_agent")
+    scope = replace(
+        origin,
+        request_id=params.request_id,
+        attempt_id=params.attempt_id,
+        session_id=thread_id if isinstance(thread_id, str) else "",
+        task_id=params.task_id,
+        run_id=params.run_id,
+        root_run_id=origin.root_run_id or params.continuation_root_run_id or params.run_id,
+    )
+    return RunScopeBinding(
+        run_scope_for_owner(agent, scope),
+        is_subagent=subagent,
+        task_attributes=current_task_attributes(agent) if subagent else None,
+    )
 
 
 # LLM: 主回合提示/续跑辅助入口；保留原身份、上下文恢复及工具执行事实，联测自动续跑。
@@ -237,13 +274,12 @@ class SimpleAgentRuntimeMixin:
 
     def run_steps(self, user_prompt: str, *, params: RunParams | None = None):
         """为宿主创建逐步运行入口。等待完成后串行 send/throw，放弃时 close。"""
-        from ..runtime_context import RuntimeStepScope
-
         resolved = run_params_from_values(params)
+        scope = RuntimeStepScope(self)
         return _RuntimeSteps(
             _run_scoped_steps(self, user_prompt, resolved, park=True),
-            copy_context(),
-            RuntimeStepScope(self),
+            scope.capture_context(),
+            scope,
         )
 
     # LLM: 直接消费原run/准备/循环结果，身份不从response猜补；active inputs/证据/native仅沿原时点浅复制。
@@ -532,8 +568,6 @@ def _bind_main_agent_authority(agent, params: RunParams, *, _task_guard_held: bo
     LOCAL_UNMANAGED（无 repo）/无 run 上下文/子代理上下文 → 原样返回，
     投影 id 行为不变。
     """
-    from ..runtime_context import current_subagent_run_id
-
     if current_subagent_run_id(agent):
         return params  # 子代理 runner：登记链已由 create_run + prepare_runner_attempt 建立
     subagents = getattr(agent, "subagents", None)
@@ -1090,6 +1124,7 @@ class _RuntimeSteps:
                     return callback(*args)
             finally:
                 if self._steps.gi_frame is None:
+                    self._scope.close()
                     self._scope = None
                     self._context = Context()
 

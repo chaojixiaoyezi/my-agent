@@ -1,23 +1,51 @@
-# LLM: 当前 runner 身份是线程本地临时事实，Tooling、Conversation 与 core 共用此唯一入口；持久身份仍以原任务/会话账为准。
-# 模块用途: 隔离同一 Agent 并发执行时的当前任务属性和 runner 身份，退出作用域时清理，避免跨线程串状态。
 from __future__ import annotations
 
-"""Thread-local transient runtime state for a shared Agent instance.
-
-LLM: Durable task identity belongs to structured stores; this module contains only scoped in-process state and
-must clean it when a scope or agent ends.
-
-模块用途: 为不同运行层提供同一份当前线程的临时身份、任务属性和 runner 参数，不代替持久任务记录。
-"""
+"""共享 Agent 的临时执行身份、属性与显式跨线程交接。"""
 
 import threading
 import weakref
 from contextlib import contextmanager
-from contextvars import ContextVar
+from contextvars import Context, ContextVar, Token, copy_context
+from dataclasses import dataclass, replace
 from pathlib import Path
+
+from .action_protocol import RunScope
+from .contracts.runtime_ports import OwnerHomePort
 
 _LOCAL = threading.local()
 _STEP_CONTEXT: ContextVar[bool] = ContextVar("runtime_step_context")
+_RUN_BINDINGS: ContextVar[dict[int, _RunBinding] | None] = ContextVar("run_scope", default=None)
+
+
+@dataclass(frozen=True, slots=True)
+class RunScopeBinding:
+    """结构化身份与 runner 临时任务属性，供执行线程之间显式交接。"""
+
+    scope: RunScope
+    is_subagent: bool = False
+    task_attributes: dict[str, object] | None = None
+
+
+@dataclass(slots=True)
+class _RunBinding:
+    agent_reference: weakref.ReferenceType[object] | object | None
+    owner: weakref.ReferenceType[threading.Thread | RuntimeStepScope]
+    state: RunScopeBinding | None
+
+    def agent(self) -> object | None:
+        value = self.agent_reference
+        return value() if isinstance(value, weakref.ReferenceType) else value
+
+    def retire(self) -> None:
+        # 复制出去的 Context 可能活得更长。退出后立即解除原身份和任务属性的引用。
+        self.agent_reference = None
+        self.state = None
+
+
+@dataclass(frozen=True, slots=True)
+class _RunScopeToken:
+    binding: _RunBinding
+    token: Token[dict[int, _RunBinding] | None]
 
 
 class RuntimeStepScope:
@@ -26,7 +54,19 @@ class RuntimeStepScope:
     def __init__(self, agent):
         self.agent = agent
         self.attributes = {}
-        self.runner = dict(_agent_context(agent))
+        self._inherited: _RunBinding | None = None
+
+    def capture_context(self) -> Context:
+        """只把创建时的同一 Agent 身份显式交给可停泊的执行步。"""
+        context = copy_context()
+        snapshot = snapshot_run_scope(self.agent)
+        self._inherited = context.run(_set_run_binding, self.agent, snapshot, self).binding
+        return context
+
+    def close(self) -> None:
+        if self._inherited is not None:
+            self._inherited.retire()
+            self._inherited = None
 
     @contextmanager
     def activate(self):
@@ -111,121 +151,121 @@ class ThreadLocalAgentAttribute:
         values.pop(key, None)
 
 
-# LLM: Prefer weak identity storage; reads do not create empty entries.
-# 函数用途: 读取或创建当前线程里该代理的 runner 上下文。
-def _agent_context(agent, *, create: bool = False) -> dict[str, object]:
-    scope = active_runtime_step_scope(agent)
-    if scope is not None:
-        return scope.runner
-    weak_contexts = getattr(_LOCAL, "weak_contexts", None)
-    if not isinstance(weak_contexts, weakref.WeakKeyDictionary):
-        weak_contexts = weakref.WeakKeyDictionary()
-        _LOCAL.weak_contexts = weak_contexts
+def _binding_owner(agent: object) -> threading.Thread | RuntimeStepScope:
+    return active_runtime_step_scope(agent) or threading.current_thread()
+
+
+def _set_run_binding(
+    agent: object,
+    state: RunScopeBinding | None,
+    owner: threading.Thread | RuntimeStepScope,
+) -> _RunScopeToken:
+    bindings = {
+        key: binding for key, binding in (_RUN_BINDINGS.get() or {}).items()
+        if binding.agent() is not None and binding.owner() is not None
+    }
     try:
-        context = weak_contexts.get(agent)
+        reference = weakref.ref(agent)
     except TypeError:
-        return _fallback_agent_context(agent, create=create)
-    if isinstance(context, dict):
-        return context
-    if not create:
-        return {}
-    context = {}
-    weak_contexts[agent] = context
-    return context
+        reference = agent
+    binding = _RunBinding(reference, weakref.ref(owner), state)
+    bindings[id(agent)] = binding
+    return _RunScopeToken(binding, _RUN_BINDINGS.set(bindings))
 
 
-# LLM: Non-weakrefable adapters use a strong identity row that restore must remove, preventing id reuse.
-# 函数用途: 兼容 SimpleNamespace 等不能弱引用的测试或适配对象。
-def _fallback_agent_context(agent, *, create: bool) -> dict[str, object]:
-    """Support non-weakrefable test/adaptor objects without allowing object-id reuse."""
-    contexts = getattr(_LOCAL, "fallback_contexts", None)
-    if not isinstance(contexts, dict):
-        contexts = {}
-        _LOCAL.fallback_contexts = contexts
-    key = id(agent)
-    row = contexts.get(key)
-    if isinstance(row, tuple) and len(row) == 2 and row[0] is agent and isinstance(row[1], dict):
-        return row[1]
-    if not create:
-        return {}
-    context: dict[str, object] = {}
-    # Keep a strong identity reference until restore clears the scoped context.
-    contexts[key] = (agent, context)
-    return context
+def _current_run_binding(agent: object) -> _RunBinding | None:
+    bindings = _RUN_BINDINGS.get()
+    binding = bindings.get(id(agent)) if bindings is not None else None
+    # 3.14t 默认把 Context 复制给新线程。继承来的一行只有原执行线程或显式恢复的执行步可读。
+    if binding is not None and binding.owner() is _binding_owner(agent) and binding.agent() is agent:
+        return binding
+    return None
 
 
-# LLM: Snapshot-before-set enables nested runner scopes without mutating another worker's context.
-# 函数用途: 在当前线程进入一个 runner 上下文，并返回可恢复的旧快照。
+def current_run_scope(agent: object) -> RunScope | None:
+    """返回当前实际执行切片绑定的身份。"""
+    binding = _current_run_binding(agent)
+    return binding.state.scope if binding is not None and binding.state is not None else None
+
+
+@contextmanager
+def bind_run_scope(agent: object, state: RunScopeBinding | None):
+    """临时安装当前身份，并在正常返回、异常或取消时恢复外层。"""
+    previous = _set_run_binding(agent, state, _binding_owner(agent))
+    try:
+        yield
+    finally:
+        _restore_run_binding(previous)
+
+
+def run_scope_for_owner(agent: OwnerHomePort, scope: RunScope) -> RunScope:
+    """将当前 Agent 的规范 owner 布局带入临时执行身份。"""
+    home = getattr(agent, "home_paths", None)
+    return replace(
+        scope,
+        owner_type=_text_run_id(getattr(home, "owner_kind", "")),
+        owner_id=_text_run_id(getattr(home, "owner_id", "")),
+    )
+
+
+def snapshot_run_scope(agent: OwnerHomePort) -> RunScopeBinding | None:
+    """为跨线程边界显式冻结身份及任务属性快照。"""
+    binding = _current_run_binding(agent)
+    state = binding.state if binding is not None else None
+    if binding is None and (run_id := current_subagent_run_id(agent)):
+        attrs = current_task_attributes(agent)
+        scope = RunScope(run_id=run_id, attempt_id=current_subagent_attempt_id(agent))
+        state = RunScopeBinding(run_scope_for_owner(agent, scope), True, attrs)
+    if state is not None and state.task_attributes is not None:
+        return replace(state, task_attributes=dict(state.task_attributes))
+    return state
+
+
+def _restore_run_binding(previous: _RunScopeToken) -> None:
+    _RUN_BINDINGS.reset(previous.token)
+    previous.binding.retire()
+
+
 def set_current_subagent_context(
-    agent,
+    agent: OwnerHomePort,
     *,
     run_id: str,
     attempt_id: str = "",
-    task_attributes: dict | None = None,
-) -> dict[str, object]:
-    """Set the active runner context for the current thread only."""
-    context = _agent_context(agent, create=True)
-    previous = dict(context)
-    context["run_id"] = str(run_id or "").strip()
-    context["attempt_id"] = str(attempt_id or "").strip()
-    context["task_attributes"] = task_attributes
-    return previous
+    task_attributes: dict[str, object] | None = None,
+) -> _RunScopeToken:
+    """为既有调用者显式绑定 runner，新入口可用 bind_run_scope 自动清理。"""
+    scope = RunScope(run_id=_text_run_id(run_id), attempt_id=_text_run_id(attempt_id))
+    state = RunScopeBinding(run_scope_for_owner(agent, scope), True, task_attributes)
+    return _set_run_binding(agent, state, _binding_owner(agent))
 
 
-# LLM: Restore removes empty weak/fallback rows so neither memory nor object-id state survives the scope.
-# 函数用途: 退出 runner scope 时恢复旧值，无旧值则完整清理身份记录。
-def restore_current_subagent_context(agent, previous: dict[str, object]) -> None:
-    """Restore a thread-local runner context snapshot."""
-    scope = active_runtime_step_scope(agent)
-    if scope is not None:
-        scope.runner = dict(previous)
-        return
-    weak_contexts = getattr(_LOCAL, "weak_contexts", None)
-    try:
-        if isinstance(weak_contexts, weakref.WeakKeyDictionary):
-            if previous:
-                weak_contexts[agent] = dict(previous)
-            else:
-                weak_contexts.pop(agent, None)
-            return
-    except TypeError:
-        pass
-    contexts = getattr(_LOCAL, "fallback_contexts", None)
-    if not isinstance(contexts, dict):
-        return
-    if previous:
-        contexts[id(agent)] = (agent, dict(previous))
-    else:
-        contexts.pop(id(agent), None)
+def restore_current_subagent_context(agent: object, previous: _RunScopeToken) -> None:
+    """恢复当前 Agent 的 runner 身份。"""
+    if previous.binding.agent() is not agent:
+        raise ValueError("当前 Agent 与 runner 绑定的 Agent 不一致。")
+    _restore_run_binding(previous)
 
 
-# LLM: Prefer the scoped runner value; legacy attributes are read-only compatibility for direct adapters.
-# 函数用途: 读取当前线程的子代理 run id。
-def current_subagent_run_id(agent) -> str:
-    context = _agent_context(agent)
-    value = context.get("run_id")
-    if value is not None:
-        return _text_run_id(value)
+def current_subagent_run_id(agent: object) -> str:
+    binding = _current_run_binding(agent)
+    if binding is not None:
+        state = binding.state
+        return state.scope.run_id if state is not None and state.is_subagent else ""
     return _text_run_id(getattr(agent, "_current_subagent_run_id", ""))
 
 
-# LLM: Attempt identity follows the same thread-local precedence as the run identity.
-# 函数用途: 读取当前线程的 runner attempt id。
-def current_subagent_attempt_id(agent) -> str:
-    context = _agent_context(agent)
-    value = context.get("attempt_id")
-    if value is not None:
-        return _text_run_id(value)
+def current_subagent_attempt_id(agent: object) -> str:
+    binding = _current_run_binding(agent)
+    if binding is not None:
+        state = binding.state
+        return state.scope.attempt_id if state is not None and state.is_subagent else ""
     return _text_run_id(getattr(agent, "_current_subagent_attempt_id", ""))
 
 
-# LLM: Structured task attributes are scoped facts; never infer them from the current prompt.
-# 函数用途: 读取当前 runner 绑定的结构化任务属性。
-def current_task_attributes(agent) -> dict | None:
-    context = _agent_context(agent)
-    if "task_attributes" in context:
-        value = context.get("task_attributes")
-        return value if isinstance(value, dict) else None
+def current_task_attributes(agent: object) -> dict[str, object] | None:
+    binding = _current_run_binding(agent)
+    if binding is not None and binding.state is not None and binding.state.is_subagent:
+        return binding.state.task_attributes
     value = getattr(agent, "_current_task_attributes", None)
     return value if isinstance(value, dict) else None
 
@@ -252,10 +292,15 @@ def _text_run_id(value: object) -> str:
 
 
 __all__ = [
+    "RunScopeBinding",
     "ThreadLocalAgentAttribute",
+    "bind_run_scope",
+    "current_run_scope",
     "current_subagent_attempt_id",
     "current_subagent_run_id",
     "current_task_attributes",
     "restore_current_subagent_context",
+    "run_scope_for_owner",
     "set_current_subagent_context",
+    "snapshot_run_scope",
 ]

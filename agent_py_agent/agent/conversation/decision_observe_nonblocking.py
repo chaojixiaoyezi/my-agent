@@ -20,7 +20,8 @@ from contextvars import Context
 from dataclasses import dataclass, replace
 from types import SimpleNamespace
 
-from ..runtime_context import restore_current_subagent_context, set_current_subagent_context
+from ..action_protocol import RunScope
+from ..runtime_context import RunScopeBinding, bind_run_scope, run_scope_for_owner
 from . import decision_point_limits as limits
 from .decision_outcome_log import append_decision_outcome, decision_outcome_row
 
@@ -34,8 +35,8 @@ _RUNNING = False
 
 
 # LLM: 发起线程在登记在途决策之后构造。send 只收绝对期限并返回 DecisionOutcome，内部已把异常与取消映射成结果，不得抛出；
-#   release 注销在途登记，执行器保证每条恰好调用一次。identity 是 set_current_subagent_context 的关键字参数
-#   （run_id 取阶段身份），usage_request_id 是这次调用独立的用量范围编号。
+#   release 注销在途登记，执行器保证每条恰好调用一次。identity 保存发起线程的 attempt 及任务属性快照；
+#   run 和 task 取阶段身份，usage_request_id 是这次调用独立的用量范围编号。
 # 类用途: 装着一次后台 observe 调用需要的全部结构化事实与回调。
 @dataclass(frozen=True)
 class NonblockingObserve:
@@ -154,11 +155,20 @@ def _run(job: NonblockingObserve) -> None:
 # 函数用途: 以发起时捕获的身份执行原发送与复核，返回结构化结果。
 def _execute(job: NonblockingObserve, deadline: float) -> object:
     try:
-        previous = set_current_subagent_context(job.agent, **job.identity)
-        try:
+        scope = RunScope(
+            request_id=job.usage_request_id,
+            run_id=job.stage.run_id,
+            attempt_id=job.identity["attempt_id"],
+            task_id=job.stage.task_id,
+            session_id=job.stage.thread_id,
+        )
+        binding = RunScopeBinding(
+            run_scope_for_owner(job.agent, scope),
+            is_subagent=True,
+            task_attributes=job.identity["task_attributes"],
+        )
+        with bind_run_scope(job.agent, binding):
             return job.send(deadline)
-        finally:
-            restore_current_subagent_context(job.agent, previous)
     finally:
         job.release()
 

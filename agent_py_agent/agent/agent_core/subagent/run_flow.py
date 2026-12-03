@@ -12,6 +12,7 @@ from dataclasses import dataclass, replace
 from functools import partial
 from pathlib import Path
 
+from ...action_protocol import RunScope
 from ...backends.bounded_call import BoundedCallExitUnconfirmedError
 from ...common.owner_write_errors import ToolWriteContextUnavailable
 from ...concurrency.interrupt import is_interrupted
@@ -29,7 +30,7 @@ from ...conversation.authority import (
 )
 from ...conversation.compact_progress import COMPACT_TRIGGER_PREFLIGHT
 from ...conversation.host_actor import task_host_actor
-from ...runtime_context import restore_current_subagent_context, set_current_subagent_context
+from ...runtime_context import RunScopeBinding, bind_run_scope, run_scope_for_owner
 from ...subagents.context_bundle_refs import runtime_task_attributes
 from ...turn_end import result_turn_end_reason
 from ..runtime.loop_models import RunParams, RuntimeContextRequest
@@ -195,44 +196,48 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
             CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR: True,
         }
     )
-    previous_context = set_current_subagent_context(
-        agent,
-        run_id=options.run_id,
+    scope = RunScope(
+        request_id=bundle.active_attempt_id,
         attempt_id=bundle.active_attempt_id,
-        task_attributes=task_attributes,
+        session_id=str(task_attributes.get("conversation_thread_id") or ""),
+        task_id=bundle.context.root_id or options.run_id,
+        run_id=options.run_id,
+        parent_run_id=task_for_attrs.parent_id,
+        root_run_id=task_attributes["root_run_id"],
+        depth=task_for_attrs.depth,
+        agent_kind="grandchild_agent" if task_for_attrs.depth > 1 else "child_agent",
     )
-
-    try:
-        result = _run_subagent_model_turn(
-            lifecycle,
-            bundle.prompt,
-            bundle.context,
-            task_attributes,
-            task=task_for_attrs,
-            attempt_id=bundle.active_attempt_id,
-        )
-    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
-        raise
-    except Exception as exc:
-        from ...conversation.agent_tool_approval import find_approval_retirement_error
-        from ...gateway_parts.request_errors import request_resource_exit_unconfirmed
-
-        if request_resource_exit_unconfirmed(exc):
-            raise
-        if find_approval_retirement_error(exc) is not None:
-            _settle_subagent_approval_retirement(lifecycle, bundle, exc)
-            raise
-        return lifecycle.handle_run_failure(
-            SubagentRunFailureParams(
-                options.run_id,
-                bundle.active_attempt_id,
-                exc,
-                bundle.context,
+    binding = RunScopeBinding(run_scope_for_owner(agent, scope), True, task_attributes)
+    with bind_run_scope(agent, binding):
+        try:
+            result = _run_subagent_model_turn(
+                lifecycle,
                 bundle.prompt,
+                bundle.context,
+                task_attributes,
+                task=task_for_attrs,
+                attempt_id=bundle.active_attempt_id,
             )
-        )
-    finally:
-        restore_current_subagent_context(agent, previous_context)
+        except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+            raise
+        except Exception as exc:
+            from ...conversation.agent_tool_approval import find_approval_retirement_error
+            from ...gateway_parts.request_errors import request_resource_exit_unconfirmed
+
+            if request_resource_exit_unconfirmed(exc):
+                raise
+            if find_approval_retirement_error(exc) is not None:
+                _settle_subagent_approval_retirement(lifecycle, bundle, exc)
+                raise
+            return lifecycle.handle_run_failure(
+                SubagentRunFailureParams(
+                    options.run_id,
+                    bundle.active_attempt_id,
+                    exc,
+                    bundle.context,
+                    bundle.prompt,
+                )
+            )
 
     return lifecycle.finalize_run(
         SubagentFinalizeParams(
