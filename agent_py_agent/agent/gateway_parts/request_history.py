@@ -63,11 +63,12 @@ from .history_ledger import (
 from .io import (
     read_json_file_report,
 )
-from .request_errors import (
-    UserReplyUnavailableError,
-    gateway_model_response_error_projection,
+from .request_errors import UserReplyUnavailableError
+from .response_renderer import (
+    gateway_operation_verification_failed,
+    is_silent_user_stop,
+    project_gateway_run_terminal_outcome,
 )
-from .response_renderer import gateway_operation_verification_failed, is_silent_user_stop
 from .stream_writer import BufferedChunkStreamWriter
 
 if TYPE_CHECKING:
@@ -139,8 +140,14 @@ class GatewayAssistantTurn:
     end_reason: str = ""
     display_snapshot: dict | None = None
     host_notices: tuple[dict[str, str], ...] = ()
+    gateway_status: str = ""
 
-    # LLM: 成功时只消费显示片原冻结时钟；失败与repair不新计时，不改原生内容或推断缺失reason。
+    def permits_empty_content(self) -> bool:
+        """允许写入已知终态的原生历史，公开正文仍为空。"""
+        return (self.gateway_status in {"work_pending", "failed", "interrupted"}
+                or self.end_reason in {"max-tokens", "error", "aborted", "interrupted"})
+
+    # LLM: 只消费显示片原冻结时钟；终态展示与原生结束原因独立，repair使用同一个冻结包。
     # 函数用途: 为正常落账与延迟补交生成同一份元数据；显示快照复制后传出，避免调用方污染原包。
     def metadata(self) -> dict[str, object]:
         metadata: dict[str, object] = {}
@@ -151,8 +158,16 @@ class GatewayAssistantTurn:
         if self.display_snapshot:
             from ..conversation.background_history import completed_display_snapshot
 
+            display_status = {
+                "done": "failed" if self.end_reason == "max-tokens" else "completed",
+                "failed": "failed",
+                "interrupted": "interrupted",
+                "work_pending": "unfinished",
+            }.get(self.gateway_status, "")
             metadata["background_transcript_request_id"] = self.display_snapshot["request_id"]
-            metadata["background_display_turn"] = completed_display_snapshot(self.display_snapshot, self.end_reason)
+            metadata["background_display_turn"] = completed_display_snapshot(
+                self.display_snapshot, self.end_reason, display_status=display_status,
+            )
         if self.host_notices:
             metadata["host_notices"] = [dict(row) for row in self.host_notices]
         return metadata
@@ -170,19 +185,11 @@ def persist_gateway_assistant_result(
     host_notices: tuple[HostNotice, ...] = (),
 ):
     if is_silent_user_stop(result):
-        persist_gateway_partial_result(context, conversation, result)
+        persist_gateway_partial_result(context, conversation, result, gateway_status="interrupted")
         result.channel_delivery = silent_user_stop_delivery()
         return result
     verification = getattr(result, "operation_verification", None)
-    operation_failed = gateway_operation_verification_failed(verification)
-    typed_failure = operation_failed or bool(gateway_model_response_error_projection(result))
     delivery_projection = project_user_reply(str(getattr(result, "response", "") or ""), finalized=True)
-    if delivery_projection.internal_signal and not typed_failure:
-        raise _unavailable_reply_error(context, conversation, result, "任务只返回了运行时内部信号，没有生成可交付给用户的回复")
-    if not delivery_projection.content and not typed_failure:
-        persist_gateway_partial_result(context, conversation, result, end_reason="error")
-        _persist_gateway_assistant_commentaries(context, conversation, result)
-        raise _unavailable_reply_error(context, conversation, result, "模型没有生成可安全交付的自然回复")
     channel_delivery = delivery_projection.to_dict()
     # 整条最终回复走整条消息出口：对外通道脱敏过宿主绝对路径时末尾附一次说明（之后投递服务不会再附）。
     public_content = redact_structured_identifiers(
@@ -196,15 +203,22 @@ def persist_gateway_assistant_result(
         preserve_host_paths=gateway_request_preserves_host_paths(context.request),
     )
     channel_delivery["content"] = public_content
+    channel_delivery["operation_verification"] = public_operation_verification(verification)
+    outcome = project_gateway_run_terminal_outcome(result, public_response=public_content, channel_delivery=channel_delivery)
+    if outcome["status"] == "done":
+        if delivery_projection.internal_signal:
+            raise _unavailable_reply_error(context, conversation, result, "任务只返回了运行时内部信号，没有生成可交付给用户的回复")
+        if not delivery_projection.content:
+            persist_gateway_partial_result(context, conversation, result, end_reason="error", gateway_status="failed")
+            _persist_gateway_assistant_commentaries(context, conversation, result)
+            raise _unavailable_reply_error(context, conversation, result, "模型没有生成可安全交付的自然回复")
     channel_delivery["artifacts"] = _metadata_artifact_refs(
         getattr(result, "delivery_artifacts", None)
     )
-    operation_verification = public_operation_verification(verification)
     terminal_tool_fold = build_conversation_terminal_tool_fold(
         context.agent,
         getattr(result, "archive_tool_calls", None),
     )
-    channel_delivery["operation_verification"] = operation_verification
     if getattr(result, "pack_verifications", None):
         # 能力包宿主核验事实只来自核验账本；不进公开投影白名单，只随本轮交付记录保存。
         channel_delivery["pack_verifications"] = result.pack_verifications
@@ -217,14 +231,15 @@ def persist_gateway_assistant_result(
     if not commentaries_persisted:
         result.conversation_persist_degraded = True
         result.conversation_persist_error = "assistant commentary append deferred for repair"
-    notices = () if operation_failed else tuple(
+    notices = () if gateway_operation_verification_failed(verification) else tuple(
         notice.to_dict() for notice in _take_host_notices(context, conversation, host_notices)
     )
     if notices:
         channel_delivery["host_notices"] = list(notices)
     assistant_turn = GatewayAssistantTurn(
         native_messages=getattr(result, "canonical_native_messages", None),
-        end_reason="error" if operation_failed and not public_content else result_turn_end_reason(result),
+        end_reason=result_turn_end_reason(result),
+        gateway_status=outcome["status"],
         display_snapshot=context.on_chunk.prepare_display_history() if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
         host_notices=notices,
     )
@@ -297,12 +312,13 @@ def _take_host_notices(
 # LLM: 回调在异常栈退出前使用宿主冻结的 owner/thread/request；不重新取当前会话，不发频道消息，也不调模型。
 #   已确定USER_REPLY_UNAVAILABLE时显式携原host error结束事实，避免completed空carrier被原追加门拒绝；不改provider终态。
 # 函数用途: 将中断、异常或空公开回复前的原生历史写进原会话；原final幂等和repair不变，不生成替代正文。
-def persist_gateway_partial_result(context, conversation, result, *, end_reason: str = "") -> None:
+def persist_gateway_partial_result(context, conversation, result, *, end_reason: str = "", gateway_status: str = "") -> None:
     if not getattr(result, "canonical_native_messages", None):
         return
     turn = GatewayAssistantTurn(
         native_messages=result.canonical_native_messages,
         end_reason=end_reason or result_turn_end_reason(result),
+        gateway_status=gateway_status,
         display_snapshot=context.on_chunk.prepare_display_history()
         if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
     )
@@ -732,7 +748,7 @@ def append_gateway_conversation_message(
 
     empty_terminal = (
         role == "assistant" and assistant_part_id == "final"
-        and assistant_turn is not None and assistant_turn.end_reason in {"max-tokens", "error", "aborted", "interrupted"}
+        and assistant_turn is not None and assistant_turn.permits_empty_content()
     )
     if not conversation.thread_id or (not content and not empty_terminal):
         return not conversation.thread_id
@@ -950,7 +966,7 @@ def _queue_gateway_conversation_repair(
     root = getattr(getattr(store, "storage", None), "root", None)
     empty_terminal = (
         role == "assistant" and assistant_part_id == "final"
-        and assistant_turn is not None and assistant_turn.end_reason in {"max-tokens", "error", "aborted", "interrupted"}
+        and assistant_turn is not None and assistant_turn.permits_empty_content()
     )
     if not root or not conversation.thread_id or (not content and not empty_terminal):
         return

@@ -125,6 +125,30 @@ def gateway_operation_verification_failed(verification: Any) -> bool:
     )
 
 
+def project_gateway_run_terminal_outcome(result: object, *, public_response: str, channel_delivery: dict) -> dict:
+    """用同一原生结果判定历史提交和 Gateway 响应的终态。"""
+    response = {
+        "ok": True,
+        "status": "done",
+        "response": public_response,
+        "runtime_status": str(getattr(result, "runtime_status", "ok") or "ok"),
+        "runtime_reason": str(getattr(result, "runtime_reason", "") or ""),
+        "runtime_source": str(getattr(result, "runtime_source", "") or ""),
+        "turn_end_reason": str(getattr(result, "turn_end_reason", "") or ""),
+        "channel_delivery": channel_delivery,
+    }
+    evidence = getattr(result, "tool_runtime_evidence", None)
+    if isinstance(evidence, dict) and isinstance(evidence.get("foreground_work"), dict):
+        response["foreground_work"] = evidence["foreground_work"]
+    verification = getattr(result, "operation_verification", None)
+    if gateway_operation_verification_failed(verification):
+        response["operation_verification"] = verification
+    if is_silent_user_stop(result):
+        return response  # 停止仍由原控制响应出口提交。
+    response.update(gateway_model_response_error_projection(result))
+    return project_gateway_result_for_delivery(response)
+
+
 def project_gateway_terminal_outcome(response: dict) -> dict:
     """解释本轮冻结证据，供原终态生产和旧回执展示使用。"""
     if response.get("status") not in ("done", "completed") or response.get("ok") is not True or response.get("error_code"):
@@ -154,7 +178,9 @@ def project_gateway_terminal_outcome(response: dict) -> dict:
             "user_error": f"操作核验失败。{effect_message}{contract.recovery_hint}",
         }
     work = response.get("foreground_work")
-    if isinstance(work, dict) and work.get("foreground_ended") is True and work.get("work_pending") is True:
+    root = work.get("wakeable_root") if isinstance(work, dict) else None
+    if (isinstance(root, str) and root and root == root.strip()
+            and work.get("foreground_ended") is True and work.get("work_pending") is True):
         return {
             **response, "ok": False, "status": "work_pending", "turn_phase": "closed",
             "status_phase": "work_pending", "status_message": "前台回合结束，后台工作待续",
