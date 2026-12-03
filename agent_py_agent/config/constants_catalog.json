@@ -1284,18 +1284,18 @@
       "description": "未闭合工具开始标记的最大个数，防流解析失配。"
     },
     {
-      "name": "_REVIEW_DISPATCH_ACTIVE_CHILD_LIMIT",
+      "name": "_REVIEW_DISPATCH_MAX_ACTIVE_CHILD_COUNT",
       "file": "agent_py_agent/agent/agent_core/workflow_review_dispatch.py",
       "value": 128,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
       "description": "派工准入时只读原 TaskRun 内这一页现役直属运行，超界时保留未覆盖事实。"
     },
     {
-      "name": "_REVIEW_DISPATCH_BATCH_LIMIT",
+      "name": "_REVIEW_DISPATCH_MAX_BATCH_COUNT",
       "file": "agent_py_agent/agent/agent_core/workflow_review_dispatch.py",
       "value": 32,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
       "description": "每次最多对账这么多批评审；达到单次预算后由原任务持久续扫。"
     },
@@ -5633,7 +5633,7 @@
       "value": 262144,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "触发分片让出的累计读取字节数，也是追加后同步核对的字节上限。"
     },
     {
       "name": "_DEDUPE_PAGE_ROWS",
@@ -5641,7 +5641,7 @@
       "value": 256,
       "unit": "行",
       "category": "其它",
-      "description": ""
+      "description": "每页最多扫描的规范消息行数，也是单批清除过期索引的行数上限。"
     },
     {
       "name": "_FRONTIER_CHUNK_BYTES",
@@ -5676,12 +5676,12 @@
       "description": "单个消息文件去重索引最多保留的幂等键数量。"
     },
     {
-      "name": "_PENDING_READ_LIMIT",
+      "name": "_PENDING_READ_MAX_ENTRIES",
       "file": "agent_py_agent/agent/conversation/message_scan.py",
       "value": 256,
-      "unit": "",
+      "unit": "条",
       "category": "上限预算",
-      "description": "每个待续读片只保存两个清单摘要及一份位置，不保存消息正文或打开的文件。"
+      "description": "待续读片的条数上限。每条只保存两个清单摘要及一份位置。"
     },
     {
       "name": "_PENDING_READ_TTL_SECONDS",
@@ -6401,7 +6401,7 @@
       "value": 86400,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "消息、线程和清单均已缺失时，派生文件删除前仍须达到的最小年龄。"
     },
     {
       "name": "WAKE_POISON_BACKOFF_BASE_SECONDS",
@@ -7561,7 +7561,7 @@
       "value": 128,
       "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "进程内最多保留这么多对文件的分块比较进度。"
     },
     {
       "name": "_HISTORY_PREPARATION_RETRY_LIMIT",
@@ -7844,26 +7844,26 @@
       "description": "读原件不持写锁，留出短 CAS、提交及发表后复核的时间。"
     },
     {
-      "name": "_READY_TIMED_PAGE",
+      "name": "_READY_TIMED_PAGE_ENTRIES",
       "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
       "value": 4,
-      "unit": "",
+      "unit": "条",
       "category": "其它",
-      "description": "一个有截止时间的切片为每个来源留位置，候选合并后装入一个短写批次。"
+      "description": "有截止时间的切片从每个就绪候选来源最多读取的条数。"
     },
     {
-      "name": "_READY_WRITE_BATCH",
+      "name": "_READY_WRITE_BATCH_ENTRIES",
       "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
       "value": 16,
-      "unit": "",
+      "unit": "条",
       "category": "其它",
-      "description": ""
+      "description": "单次发表的候选条数上限，也限制进程内保留的延期观察。"
     },
     {
-      "name": "_BACKOFF_MIGRATION_PAGE",
+      "name": "_BACKOFF_MIGRATION_PAGE_ROWS",
       "file": "agent_py_agent/agent/gateway_parts/request_ready_schema.py",
       "value": 256,
-      "unit": "",
+      "unit": "行",
       "category": "比例阈值",
       "description": "以原 requests 主键作迁移边界，每次写锁最多拷贝这一页。新写入由同库触发器同步。"
     },
@@ -12860,28 +12860,28 @@
       "description": "插件安装快照及缺失环境提示缓存各自最多保留的条数。"
     },
     {
-      "name": "_LIVE_SAMPLE_INTERVAL",
+      "name": "_LIVE_SAMPLE_INTERVAL_SECONDS",
       "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
       "value": 0.02,
-      "unit": "",
+      "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "原组长存活期间，两次后代关系采样之间的最短间隔。"
     },
     {
-      "name": "_MAX_EXIT_CHECKS",
+      "name": "_MAX_EXIT_CHECK_COUNT",
       "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
       "value": 64,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "存活采样期间，每次最多复核这么多个已登记实例的退出状态。"
     },
     {
-      "name": "_MAX_SCOPE_INSTANCES",
+      "name": "_MAX_SCOPE_INSTANCE_COUNT",
       "file": "agent_py_agent/agent/tooling/process_launch_scope.py",
       "value": 8192,
-      "unit": "",
+      "unit": "个",
       "category": "上限预算",
-      "description": ""
+      "description": "一次启动最多保留的已观测进程实例数。"
     },
     {
       "name": "_SCOPE_PROBE_SECONDS",
@@ -12889,7 +12889,7 @@
       "value": 0.01,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "进程范围观察的单次限时，复核旧实例时分出其中一半。"
     },
     {
       "name": "_FIREWALL_NOT_RUNNING",
@@ -13313,7 +13313,7 @@
       "value": 33554432,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "单个工具定义的详情索引与编码片段共用这个字节上限。"
     },
     {
       "name": "_DETAIL_MIN_PAGE_BYTES",
@@ -13321,7 +13321,7 @@
       "value": 1024,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "一页至少要容纳详情回执与可续读的位置标记。"
     },
     {
       "name": "OBSERVATION_SCREENSHOT_MAX_BYTES",
