@@ -1,6 +1,6 @@
-from __future__ import annotations
-
 """共享 Agent 的临时执行身份、属性与显式跨线程交接。"""
+
+from __future__ import annotations
 
 import threading
 import weakref
@@ -173,19 +173,19 @@ def _set_run_binding(
     return _RunScopeToken(binding, _RUN_BINDINGS.set(bindings))
 
 
-def _current_run_binding(agent: object) -> _RunBinding | None:
+def _current_run_state(agent: object) -> RunScopeBinding | None:
     bindings = _RUN_BINDINGS.get()
     binding = bindings.get(id(agent)) if bindings is not None else None
     # 3.14t 默认把 Context 复制给新线程。继承来的一行只有原执行线程或显式恢复的执行步可读。
     if binding is not None and binding.owner() is _binding_owner(agent) and binding.agent() is agent:
-        return binding
+        return binding.state
     return None
 
 
 def current_run_scope(agent: object) -> RunScope | None:
     """返回当前实际执行切片绑定的身份。"""
-    binding = _current_run_binding(agent)
-    return binding.state.scope if binding is not None and binding.state is not None else None
+    state = _current_run_state(agent)
+    return state.scope if state is not None else None
 
 
 @contextmanager
@@ -208,14 +208,9 @@ def run_scope_for_owner(agent: OwnerHomePort, scope: RunScope) -> RunScope:
     )
 
 
-def snapshot_run_scope(agent: OwnerHomePort) -> RunScopeBinding | None:
+def snapshot_run_scope(agent: object) -> RunScopeBinding | None:
     """为跨线程边界显式冻结身份及任务属性快照。"""
-    binding = _current_run_binding(agent)
-    state = binding.state if binding is not None else None
-    if binding is None and (run_id := current_subagent_run_id(agent)):
-        attrs = current_task_attributes(agent)
-        scope = RunScope(run_id=run_id, attempt_id=current_subagent_attempt_id(agent))
-        state = RunScopeBinding(run_scope_for_owner(agent, scope), True, attrs)
+    state = _current_run_state(agent)
     if state is not None and state.task_attributes is not None:
         return replace(state, task_attributes=dict(state.task_attributes))
     return state
@@ -247,25 +242,19 @@ def restore_current_subagent_context(agent: object, previous: _RunScopeToken) ->
 
 
 def current_subagent_run_id(agent: object) -> str:
-    binding = _current_run_binding(agent)
-    if binding is not None:
-        state = binding.state
-        return state.scope.run_id if state is not None and state.is_subagent else ""
-    return _text_run_id(getattr(agent, "_current_subagent_run_id", ""))
+    state = _current_run_state(agent)
+    return state.scope.run_id if state is not None and state.is_subagent else ""
 
 
 def current_subagent_attempt_id(agent: object) -> str:
-    binding = _current_run_binding(agent)
-    if binding is not None:
-        state = binding.state
-        return state.scope.attempt_id if state is not None and state.is_subagent else ""
-    return _text_run_id(getattr(agent, "_current_subagent_attempt_id", ""))
+    state = _current_run_state(agent)
+    return state.scope.attempt_id if state is not None and state.is_subagent else ""
 
 
 def current_task_attributes(agent: object) -> dict[str, object] | None:
-    binding = _current_run_binding(agent)
-    if binding is not None and binding.state is not None and binding.state.is_subagent:
-        return binding.state.task_attributes
+    state = _current_run_state(agent)
+    if state is not None and state.is_subagent:
+        return state.task_attributes
     value = getattr(agent, "_current_task_attributes", None)
     return value if isinstance(value, dict) else None
 
