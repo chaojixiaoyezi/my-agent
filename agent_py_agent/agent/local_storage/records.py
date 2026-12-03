@@ -70,9 +70,14 @@ _DERIVED_FILE_CLEANUP_MAX_BYTES = 8 * 1024 * 1024
 
 # LLM: 只认结构化终态与通知事实；未知/缺状态不推断结束，BLOCKED明确不在终态集合。
 # 函数用途: 判断派生快照已结束且没有待收口、待通知工作。
-def derived_record_terminal(metadata: dict[str, Any]) -> bool:
+def derived_record_terminal(metadata: dict[str, Any], *, source_type: str | None = None) -> bool:
     status = metadata.get("status")
-    return (isinstance(status, str) and status.strip().casefold() in _DERIVED_TERMINAL_STATUSES
+    if not isinstance(status, str):
+        return False
+    # Gateway 前台回合可在后台工作仍登记时封存；原关联和通知判据继续保护活跃工作。
+    closed_gateway_turn = (source_type == "gateway_request" and status == "work_pending"
+                           and metadata.get("turn_phase") == "closed")
+    return ((closed_gateway_turn or status.strip().casefold() in _DERIVED_TERMINAL_STATUSES)
             and not _derived_notification_pending(metadata))
 
 
@@ -123,8 +128,8 @@ def _derived_timestamp(value):
 
 # LLM: 创建时间不是终态证明；只取完成/更新字段最新者，缺可信时间才用mtime，坏时间保守保留。
 # 函数用途: 判断可信终态是否已离开重建保留窗，不改变归档本身。
-def derived_terminal_expired(metadata, cutoff, fallback_timestamp=None):
-    if not derived_record_terminal(metadata):
+def derived_terminal_expired(metadata, cutoff, fallback_timestamp=None, *, source_type: str | None = None):
+    if not derived_record_terminal(metadata, source_type=source_type):
         return False
     values = [metadata.get(key) for key in ("completed_at", "finished_at", "ended_at", "terminated_at", "settled_at",
                                           "closed_at", "updated_at", "recorded_at", "timestamp")]
@@ -975,9 +980,7 @@ def _derived_referenced(row, metadata, plan):
 # LLM: 九类来源一律要求明确终态，包括gateway_event；缺状态与挂起事实都保留。
 # 函数用途: 判断记录状态是否可信，不在这里应用年龄条件。
 def _derived_state_safe(row, metadata):
-    if metadata is None or _derived_notification_pending(metadata):
-        return False
-    return derived_record_terminal(metadata)
+    return metadata is not None and derived_record_terminal(metadata, source_type=row["source_type"])
 
 
 # LLM: 路径压缩合并结构化运行/根/父/任务/请求关联；近期非终态也保护整组，不水合正文。
@@ -1016,7 +1019,7 @@ def _derived_row_expired(row, metadata, cutoff):
     row_times = [_derived_timestamp(row[key]) for key in ("created_at", "updated_at")]
     if any(stamp is None or stamp >= cutoff for stamp in row_times):
         return False
-    return derived_terminal_expired(metadata, cutoff, row["updated_at"])
+    return derived_terminal_expired(metadata, cutoff, row["updated_at"], source_type=row["source_type"])
 
 
 # LLM: 按(updated_at,id)递增，只有合格候选占max_delete配额；全部过滤用正式字段，不依赖正文。

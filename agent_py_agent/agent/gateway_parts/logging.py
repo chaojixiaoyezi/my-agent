@@ -17,7 +17,11 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ..local_storage.diagnostics import local_store_stage
-from ..local_storage.records import DERIVED_RECORD_TTL_SECONDS, derived_terminal_expired
+from ..local_storage.records import (
+    DERIVED_RECORD_TTL_SECONDS,
+    _derived_notification_pending,
+    derived_terminal_expired,
+)
 from ..runtime_errors import runtime_error_report
 
 if TYPE_CHECKING:
@@ -126,6 +130,12 @@ def _gateway_payload_metadata(context: _GatewayPayloadRenderContext) -> dict:
         "request_path": str(context.request_path or payload.get("request_file", "")),
         "response_path": str(context.response_path or ""),
     }
+    if isinstance(turn_phase := payload.get("turn_phase"), str):
+        metadata["turn_phase"] = turn_phase
+        if "completed_at" in payload:
+            metadata["completed_at"] = payload["completed_at"]
+        if _derived_notification_pending(payload):
+            metadata["completion_notice_pending"] = True
     conversation_runtime = _gateway_conversation_runtime(
         payload,
         request_id=context.request_id,
@@ -202,7 +212,9 @@ def _gateway_rebuild_expired(payload, options):
             mtimes.append(path.stat().st_mtime)
         except OSError:
             continue
-    return derived_terminal_expired(payload, time.time() - DERIVED_RECORD_TTL_SECONDS, max(mtimes, default=None))
+    return derived_terminal_expired(
+        payload, time.time() - DERIVED_RECORD_TTL_SECONDS, max(mtimes, default=None), source_type="gateway_request",
+    )
 
 
 def _report_gateway_side_effect_error(operation: str, request_id: str, exc: Exception) -> None:

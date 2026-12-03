@@ -201,6 +201,52 @@ def test_gateway_rebuild_obeys_original_terminal_age(tmp_path, monkeypatch, stat
     assert bool(ids(store)) is admitted
 
 
+@pytest.mark.parametrize("bounded", [False, True])
+def test_gateway_closed_foreground_projection_expires_only_without_pending_authority(tmp_path, monkeypatch, bounded):
+    from agent_py_agent.agent.gateway_parts import logging
+
+    store = LocalStore(tmp_path / "local.db")
+    agent = SimpleNamespace(local_store=store)
+    terminal = {"status": "work_pending", "turn_phase": "closed", "completed_at": CUTOFF - 100}
+    payloads = {
+        "expired": terminal,
+        "older-unproven": {"status": "work_pending", "completed_at": CUTOFF - 100},
+        "open": {**terminal, "turn_phase": "open"},
+        "unregistered-phase": {**terminal, "turn_phase": "CLOSED"},
+        "pending-notice": {**terminal, "notification": {"notification_status": "pending"}},
+        "active-owner-work": {**terminal, "conversation_runtime": {"task_id": "active-task"}},
+        "owner-ref": terminal,
+    }
+    for request_id, payload in payloads.items():
+        logging.log_gateway_payload(agent, {"id": request_id, "kind": "ask", **payload},
+                                    event_type="gateway_request_completed")
+    gateway_rows = {item.source_id: item for item in store.list_recent(source_type="gateway_request")}
+    old_worker = record(store, "other-domain", metadata=terminal)
+    active_worker = record(store, "active-task:child", metadata={"status": "running", "root_task_id": "active-task"})
+    legacy_event = record(store, "gateway_event", source="gateway_event", metadata=terminal)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE records SET created_at=?,updated_at=? WHERE source_type='gateway_request'",
+                     (CUTOFF - 100, CUTOFF - 100))
+    assert gateway_rows["expired"].metadata["turn_phase"] == "closed"
+    assert gateway_rows["pending-notice"].metadata["completion_notice_pending"] is True
+
+    deleted = []
+    for _ in range(25 if bounded else 1):
+        result = prune(store, before=CUTOFF, protected_source_ids=["owner-ref"],
+                       **({"max_scan": 3} if bounded else {}))
+        deleted.extend(result["deleted_ids"])
+        if not result.get("partial"):
+            break
+    assert deleted == [gateway_rows["expired"].id]
+    assert ids(store) == ({item.id for key, item in gateway_rows.items() if key != "expired"}
+                          | {old_worker.id, active_worker.id, legacy_event.id})
+
+    monkeypatch.setattr(logging, "time", SimpleNamespace(time=lambda: NOW))
+    original_ids = ids(store)
+    assert logging._index_gateway_payload(agent, {"id": "expired", **terminal}) is False
+    assert ids(store) == original_ids, "旧终态经重建不能复生"
+
+
 def test_gateway_rebuild_uses_file_mtime_only_when_payload_has_no_time(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import logging
 
