@@ -10,6 +10,7 @@ from copy import copy
 from dataclasses import dataclass, field, fields, is_dataclass
 from functools import lru_cache
 from operator import attrgetter
+from typing import TYPE_CHECKING
 
 from ...backends import ModelResponse, is_provider_context_window_error
 from ...backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
@@ -47,9 +48,15 @@ from ..tool_request_projection import (
     ToolLoopRequestProjection,
     bind_native_request_wire,
     compact_request_source_supported,
+    native_request_wire_options,
 )
 from .context_calibration_carry import read_owner_ratio, record_owner_ratio
 from .usage import provider_visible_input_token_usage
+
+if TYPE_CHECKING:
+    from ...backends.base import ProviderRequestOptions
+    from ...tooling.runtime_contracts import ToolChoice
+    from ..native_tool_protocol import NativeToolSurface
 
 # 压缩或续发后输入须不超过物理输入上限的这个百分比，才算"本轮续发装得下"（给下一次工具结果与估算误差留余量）。
 COMPACT_CONTINUATION_FIT_PERCENT = 92
@@ -786,64 +793,88 @@ def _model_visible_context_components(
     params: object | None,
     prompt: object,
 ) -> tuple[str, int, dict[str, int], str]:
-    projection, history, guidance, already_forwarded = _model_visible_request_projection(agent, params, prompt)
-    fingerprint = request_projection_surface_fingerprint(agent, projection)
-    state = getattr(params, "live_archive_state", None)
     from .context_estimate_cache import estimate_memo_for
 
+    projection, history, guidance, forwarded = _live_request_sources(agent, params, prompt)
+    state = getattr(params, "live_archive_state", None)
     memo = estimate_memo_for(params) if isinstance(state, dict) else None
-    key = _context_estimate_key(params, projection, history, guidance, already_forwarded, fingerprint) if memo is not None else None
+    surface = _native_estimate_surface(agent, params, projection) if memo is not None else None
+    if surface is None:
+        projection = _with_resolved_live_tools(agent, params, projection)
+        fingerprint = request_projection_surface_fingerprint(agent, bind_native_request_wire(agent, params, projection))
+        surface_key = fingerprint
+    else:
+        surface_key = surface.key
+    key = _context_estimate_key(params, projection, history, guidance, forwarded, surface_key) if memo is not None else None
     if memo is not None and key is None:
         memo.forget_estimate()
-    # LLM: 闭包只保留本次key的输入，等待期间不重新取可变params的消息集合。
-    # 函数用途: 延迟执行同键的昂贵组件计量。
+
     def compute():
-        return _estimate_visible_components(agent, params, (projection, history, guidance, already_forwarded), fingerprint)
+        if surface is None:
+            return _estimate_visible_components(agent, params, (projection, history, guidance, forwarded), fingerprint)
+        prepared = _with_live_tools(projection, surface.tools.materialize(), surface.choice)
+        request_fingerprint = _estimate_surface_fingerprint(agent, params, prepared, memo, surface)
+        return _estimate_visible_components(agent, params, (prepared, history, guidance, forwarded),
+                                            request_fingerprint, request_options=surface.options)
+
     return memo.evaluate(key, compute) if memo is not None else compute()
 
 
-# LLM: 延迟native消息投影到冷miss，计算使用生成key的同一输入；只有纯计量结果进入memo。
-# 函数用途: 沿原组件估算器计算一次可见上下文。
-def _estimate_visible_components(agent, params, prepared, fingerprint):
+def _estimate_visible_components(agent, params, prepared, fingerprint, **wire_options):
     projection, history, guidance, already_forwarded = prepared
     native = projection.messages is not None
     if native:
-        projection = _complete_live_wire_projection(agent, params, projection, history, already_forwarded)
+        projection = _complete_live_wire_projection(agent, params, projection, history, already_forwarded, **wire_options)
     current, components = projected_model_context_components(
         projection, pending_runtime_guidance=guidance, media_token_reserve=media_token_reserve() if native else 0,
     )
-    protocol = "native" if native else "text"
-    return protocol, current, components, fingerprint
+    return "native" if native else "text", current, components, fingerprint
 
 
 def project_live_native_request(agent: object, params: object, prompt: str) -> ToolLoopRequestProjection:
     """轮内候选按当前完整待发消息和同一适配器取得展示证明。"""
-    projection, history, _guidance, forwarded = _model_visible_request_projection(
-        agent, params, prompt, bind_surface=False,
-    )
-    return _complete_live_wire_projection(agent, params, projection, history, forwarded)
+    projection, history, _guidance, forwarded = _live_request_sources(agent, params, prompt)
+    return _complete_live_wire_projection(agent, params, _with_resolved_live_tools(agent, params, projection),
+                                          history, forwarded)
 
 
-def _complete_live_wire_projection(agent, params, projection, history, forwarded):
+def _complete_live_wire_projection(agent, params, projection, history, forwarded, **wire_options):
     from ..tool_ir_history import project_native_provider_messages
 
     messages = project_native_provider_messages(
         history, prior_messages=getattr(params, "provider_history_messages", None),
         tool_context=getattr(params, "tool_context", None), forwarded_guidance=forwarded, copy_prior=False,
     )
-    return bind_native_request_wire(agent, params, fast_replace(projection, messages=messages, wire_view=None))
+    return bind_native_request_wire(agent, params, fast_replace(projection, messages=messages, wire_view=None),
+                                    **wire_options)
 
 
-# LLM: 与完整计量共用准备入口和稳定指纹；空messages只是native标志，不读取或转换prior历史，不触发token估算。
-# 函数用途: 给压缩校准只取稳定展示面，保持与完整请求的校准身份逐字一致。
 def _model_visible_surface_fingerprint(agent: object, params: object | None, prompt: object) -> str:
-    projection, _history, _guidance, _forwarded = _model_visible_request_projection(agent, params, prompt)
-    return request_projection_surface_fingerprint(agent, projection)
+    from .context_estimate_cache import estimate_memo_for
+
+    projection, _history, _guidance, _forwarded = _live_request_sources(agent, params, prompt)
+    memo = estimate_memo_for(params)
+    surface = _native_estimate_surface(agent, params, projection) if memo is not None else None
+    if surface is None:
+        prepared = _with_resolved_live_tools(agent, params, projection)
+        return request_projection_surface_fingerprint(agent, bind_native_request_wire(agent, params, prepared))
+    if (fingerprint := memo.native_surface_fingerprint(surface.key)) is not None:
+        return fingerprint
+    prepared = _with_live_tools(projection, surface.tools.materialize(), surface.choice)
+    return _estimate_surface_fingerprint(agent, params, prepared, memo, surface)
 
 
-# LLM: 仅冻结轻量提示/工具事实和浅IR列表；真实消息清扫延迟到memo未命中，和发送共用原引导、ToolChoice及动态状态来源。
-# 函数用途: 复用同轮prompt/IR纯投影后准备请求表面，工具选择与动态引导仍每次获取。
-def _model_visible_request_projection(agent: object, params: object | None, prompt: object, *, bind_surface=True):
+def _estimate_surface_fingerprint(agent, params, projection, memo, surface):
+    fingerprint = memo.native_surface_fingerprint(surface.key)
+    if fingerprint is None:
+        bound = bind_native_request_wire(agent, params, projection, request_options=surface.options)
+        fingerprint = request_projection_surface_fingerprint(agent, bound)
+        if bound.wire_view is not None:
+            memo.remember_native_surface_fingerprint(surface.key, fingerprint)
+    return fingerprint
+
+
+def _live_request_sources(agent: object, params: object | None, prompt: object):
     system_instruction = provider_system_instruction(getattr(agent, "backend", None))
     if not native_tool_use_active(params):
         projection = ToolLoopRequestProjection(
@@ -864,16 +895,83 @@ def _model_visible_request_projection(agent: object, params: object | None, prom
         getattr(params, "tool_context", None),
         set(already_forwarded),
     )
-    available_tools = resolve_native_tools(agent, params)
-    choice = model_turn_tool_choice(params, available_tools)
-    tools = tools_for_choice(available_tools, choice)
     projection = ToolLoopRequestProjection(
-        "ready", provider_prompt=projected_prompt, system_instruction=system_instruction,
-        messages=[], tools=tools or None, tool_choice=choice, available_tools=tuple(available_tools or ()),
+        "ready", provider_prompt=projected_prompt, system_instruction=system_instruction, messages=[],
     )
-    if bind_surface:
-        projection = bind_native_request_wire(agent, params, projection)
     return projection, history, guidance, already_forwarded
+
+
+def _with_resolved_live_tools(agent, params, projection):
+    if projection.messages is None:
+        return projection
+    available = resolve_native_tools(agent, params)
+    return _with_live_tools(projection, available, model_turn_tool_choice(params, available))
+
+
+def _with_live_tools(projection, available, choice):
+    tools = tools_for_choice(available, choice)
+    return fast_replace(projection, tools=tools or None, tool_choice=choice, available_tools=tuple(available or ()))
+
+
+@dataclass(frozen=True, slots=True)
+class _NativeEstimateSurface:
+    key: tuple
+    tools: NativeToolSurface
+    choice: ToolChoice
+    options: ProviderRequestOptions | None
+
+
+def _native_estimate_surface(agent, params, projection):
+    """以冻结工具修订与真实路由选项核身份，命中前不生成工具字典或运输载荷。"""
+    if projection.messages is None:
+        return None
+
+    from ...backends.anthropic import AnthropicCompatibleBackend
+    from ...backends.openai_chat import OpenAICompatibleBackend
+    from ...backends.responses import OpenAIResponsesBackend, _session_cache_key
+    from ..native_tool_protocol import resolve_native_tool_surface
+
+    backend = getattr(agent, "backend", None)
+    kind = type(backend)
+    if kind is not OpenAIResponsesBackend and callable(getattr(backend, "project_native_request_payload", None)):
+        return None
+    if kind is AnthropicCompatibleBackend:
+        cache_route = backend.prompt_cache_enabled
+        projector = backend.project_generate_payload
+    elif kind is OpenAICompatibleBackend:
+        cache_route = backend._session_cache_key()
+        projector = backend.project_generate_payload
+    elif kind is OpenAIResponsesBackend and _auth_mode(getattr(backend, "auth_ref", None)) != "chatgpt":
+        cache_route = _session_cache_key().get("prompt_cache_key")
+        projector = backend.project_native_request_payload
+    else:
+        # 自定义运输和 OAuth/WS 的发送结构需要实时核验，沿原投影口径。
+        return None
+    surface = resolve_native_tool_surface(agent, params)
+    if surface is None:
+        return None
+    layout = prompt_cache_layout(projection.provider_prompt)
+    stable_prompt = ((layout.stable_prefix, layout.stable_user_prefix)
+                     if layout is not None else projection.provider_prompt)
+    prompt_key = _context_value_fingerprint((projection.system_instruction, stable_prompt))
+    if prompt_key is None:
+        return None
+    names = ([{"name": name} for name in surface.ordered_names]
+             if getattr(params, "effective_contract_snapshot", None) is not None else None)
+    choice = model_turn_tool_choice(params, names)
+    options = native_request_wire_options(
+        backend, agent, params, projection.system_instruction, choice if surface.ordered_names else None,
+    )
+    option_key = (options.thinking_disabled, options.reasoning_effort, options.max_output_tokens) if options else ()
+    key = (
+        _context_memo_scope(params), surface, choice.mode, choice.tool_name,
+        backend, getattr(projector, "__func__", projector), _tokenizer_identity_key(agent, "native"),
+        backend.native_schema_dialect,
+        backend.stream_enabled, cache_route, backend.model_request_capabilities,
+        backend.thinking_requirement, backend.reasoning_control, backend.reasoning_levels,
+        backend.max_tokens, backend.request_output_ceiling(), option_key, prompt_key,
+    )
+    return _NativeEstimateSurface(key, surface, choice, options)
 
 
 # LLM: 冷计算只复制一份IR快照；命中必须按完整typed结构==同时核对输入和缓存输出，hash相同不能证明IR相同。
@@ -1016,7 +1114,8 @@ def _context_estimate_key(params, projection, history, guidance, forwarded, surf
             or len(forwarded) > _CONTEXT_MEMO_KEY_MAX_NODES):
         return None
     scope = _context_memo_scope(params)
-    sources = (scope, str(projection.provider_prompt or ""), history, guidance,
+    sources = (scope, str(projection.provider_prompt or ""), prompt_cache_layout(projection.provider_prompt),
+               history, guidance,
                getattr(params, "provider_history_messages", None) if native else None,
                getattr(params, "tool_context", None) if native else None, tuple(sorted(forwarded)))
     try:
