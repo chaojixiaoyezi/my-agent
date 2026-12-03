@@ -12,6 +12,9 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 
 from agent_py_agent.agent.conversation import decision_reach_counts as reach_counts
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    execute_conversation_model_operation,
+)
 from agent_py_agent.agent.settings.decision_settings import (
     execute_decision_settings_operation as settings,
 )
@@ -239,11 +242,11 @@ def test_pipe_point_rows_show_recent_reach_from_the_real_decision_read(tmp_path,
             reach_counts.note_decision_reach(gateway.host, "recall", reason)
         original = gateway.request_models
 
-        # 函数用途: 读取走原 execute_model_profile_operation（真实 TUI/Gateway 的 decision_read 口径），其余沿用 stub。
+        # 函数用途: 读取走会话模型入口（真实 TUI/Gateway 的 decision_read 口径），其余沿用 stub。
         def request_models(*, session_id, operation, payload):
             if operation == "decision_read":
                 gateway.calls.append((operation, payload))
-                return execute_model_profile_operation(gateway.host, operation, payload)
+                return execute_conversation_model_operation(gateway.host, operation, payload)
             return original(session_id=session_id, operation=operation, payload=payload)
 
         gateway.request_models = request_models
