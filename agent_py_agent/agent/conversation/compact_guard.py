@@ -93,6 +93,10 @@ class ConversationCompactError(RecoverableRuntimeError):
         self.fixed_floor_proof = fixed_floor_proof
 
 
+class CompactSurfaceSupersededError(ConversationCompactError):
+    """获得候选后展示事实已推进。当前尝试让位，不积累熔断失败。"""
+
+
 def local_compact_recovery_exhausted(*, capacity: CompactCapacityFacts | None = None,
                                      recovery_facts: CompactRecoveryFacts | None = None) -> ConversationCompactError:
     """宿主共同的局部收敛后再溢出终点；保留原预算，后续是否真的发送必须重新核实。"""

@@ -7,8 +7,12 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation.compact_guard import ConversationCompactError
+from agent_py_agent.agent.conversation.compact_guard import CompactSurfaceSupersededError
 from agent_py_agent.agent.conversation.compact_headroom import CompactSurfaceCAS, exposure_revision
+from agent_py_agent.agent.conversation.live_tool_compact import (
+    LiveToolCompactBinding,
+    record_live_tool_compact_failure,
+)
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.tool_discovery import record_session_discovered_tools
@@ -57,8 +61,9 @@ def test_effective_surface_rejects_concurrent_change_without_advancing_checkpoin
             ))
         winner = store.threads.require(thread.thread_id)
         concurrent.set()
-        with pytest.raises(ConversationCompactError, match="工具展示或线程活动已更新"):
+        with pytest.raises(CompactSurfaceSupersededError, match="工具展示或线程活动已更新") as superseded:
             future.result(3)
+    record_live_tool_compact_failure(LiveToolCompactBinding(store, thread), superseded.value)
     assert store.threads.require(thread.thread_id) == winner
     assert winner.compact_generation == thread.compact_generation
 

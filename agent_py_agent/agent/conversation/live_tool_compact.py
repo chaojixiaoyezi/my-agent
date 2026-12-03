@@ -20,6 +20,7 @@ from .compact_checkpoint import (
 )
 from .compact_guard import (
     CompactInterruptCheck,
+    CompactSurfaceSupersededError,
     ConversationCompactCircuitOpenError,
     ConversationCompactError,
     compact_circuit_is_open,
@@ -290,7 +291,7 @@ def record_live_tool_compact_failure(
     binding: LiveToolCompactBinding | None,
     exc: BaseException,
 ) -> None:
-    if binding is None or isinstance(exc, (InterruptedError, ToolCancelled)):
+    if binding is None or isinstance(exc, (InterruptedError, ToolCancelled, CompactSurfaceSupersededError)):
         return
     floor = exc.fixed_floor_proof if isinstance(exc, ConversationCompactError) else None
     record_compact_failure(

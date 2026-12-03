@@ -37,6 +37,7 @@ from .compact_checkpoint import (
 from .compact_guard import (
     CompactCapacityFacts,
     CompactInterruptCheck,
+    CompactSurfaceSupersededError,
     ConversationCompactCircuitOpenError,
     ConversationCompactError,
     compact_circuit_is_open,
@@ -1499,7 +1500,7 @@ def _commit_compact_candidate_or_record_failure(
 ) -> ConversationCompactResult:
     try:
         return _commit_compact_candidate(request, candidate)
-    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
+    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged, CompactSurfaceSupersededError):
         raise
     except Exception as exc:
         _record_request_compact_failure(request, code=compact_exception_code(exc))

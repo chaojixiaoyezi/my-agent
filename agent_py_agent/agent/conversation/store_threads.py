@@ -991,9 +991,9 @@ class ThreadStore:
                         or admitted_surface.exposure_revision != exposure_revision(thread)
                         or (admitted_surface.still_current is not None and not admitted_surface.still_current())
                         or not admitted_surface.scope_key or not admitted_surface.chosen_wire_digest):
-                    from .compact_guard import ConversationCompactError
+                    from .compact_guard import CompactSurfaceSupersededError
 
-                    raise ConversationCompactError(
+                    raise CompactSurfaceSupersededError(
                         "COMPACT_REQUEST_PROJECTION_CHANGED：工具展示或线程活动已更新，候选未提交。"
                         "下一次请求须按当前线程与授权快照重新计量。",
                         code="COMPACT_REQUEST_PROJECTION_CHANGED",
