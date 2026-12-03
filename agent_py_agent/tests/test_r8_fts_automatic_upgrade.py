@@ -11,6 +11,7 @@ import pytest
 from agent_py_agent.agent.local_storage import LocalStore, maintenance
 from agent_py_agent.agent.local_storage.fts_upgrade import fts_upgrade_tick_scope
 from agent_py_agent.agent.local_storage.search import FTS_ROWID_ALIGNED_KEY
+from agent_py_agent.agent.user_space.directory_paging import directory_page
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
@@ -166,7 +167,7 @@ def test_source_rejection_preserves_original_identity_and_no_completion(tmp_path
 
     home, store, items = _legacy(tmp_path)
     rejected = deny_fts_transaction_commit(monkeypatch)
-    report = advance_upgrade(home.owner_home_dir, {}, 1000)
+    report = advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert (report['status'], report['error_type'], report['complete'], report['progressed']) == (
         'unknown', 'DatabaseError', False, False)
     assert rejected == [store.db_path]
@@ -374,8 +375,8 @@ def test_workspace_discovery_uses_one_persistent_page_not_full_listing(tmp_path,
         pytest.fail('projection discovery must not enumerate all workspaces')
     monkeypatch.setattr(Path, 'iterdir', forbidden)
     assert next_upgrade_at(home.owner_home_dir, {}, 1000) == 0
-    first = advance_upgrade(home.owner_home_dir, {}, 1000)
-    second = advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': first}, 1061)
+    first = advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
+    second = advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': first}, 1061, directory_page=directory_page)
     assert first['status'] == second['status'] == 'discovery'
     assert first['cursor']['directory']['last_scanned'] == 1
     assert second['cursor']['directory']['last_scanned'] == 1
@@ -508,7 +509,7 @@ def test_projection_slice_does_not_modify_cached_business_connection_timeout(tmp
     with sqlite_connection_scope(True):
         with store._connection() as conn:
             assert conn.execute('PRAGMA busy_timeout').fetchone()[0] == 30_000
-        advance_upgrade(home.owner_home_dir, {}, 1000)
+        advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
         with store._connection() as conn:
             assert conn.execute('PRAGMA busy_timeout').fetchone()[0] == 30_000
 

@@ -25,6 +25,7 @@ from ..contracts.storage_lane_budget import (
 from ..contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_MS as STORAGE_LANE_SLICE_MS,
 )
+from ..contracts.storage_lane_budget import lane_cycle_generation as lane_cycle_generation
 from .directory_paging import directory_page
 
 if TYPE_CHECKING:
@@ -44,7 +45,7 @@ LANE_BINDINGS: dict[str, str] = {
     "display_archives": "conversation.display_archive_maintenance:maintain_display_archives_lane",
     "conversation_ledgers": "conversation.store_ledger_retention:maintain_conversation_ledgers_lane",
     "process_sessions": "tooling.process_session_retention:maintain_process_sessions_lane",
-    "local_events": "local_storage.maintenance:maintain_local_events_lane",
+    "local_events": "user_space.owner_maintenance:maintain_owner_local_events_lane",
     "subagents": "subagents.services.persistence.locator_hygiene:maintain_subagents_lane",
     "session_task_payloads": "conversation.session_task_retention:maintain_session_task_payloads_lane",
     "tool_outputs": "memory_archive.tool_output_retention:maintain_owner_tool_outputs_lane",
@@ -290,8 +291,3 @@ def lane_directory_entry(
     names, resume, complete = directory_page(root, parts, position, 1, require_dir_fd=require_dir_fd)
     # 便携后端的重放也消耗访问预算，即使本次没有产出名称。
     return (names[0] if names else None), resume, resume.get("last_scanned", 0), complete
-
-
-def lane_cycle_generation(cursor: dict, *, wrapped: bool = False) -> int:
-    generation = cursor.get("cycle_generation", 0)
-    return (generation if _nonnegative_int(generation) else 0) + int(wrapped)

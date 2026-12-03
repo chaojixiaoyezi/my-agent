@@ -229,7 +229,7 @@ def test_q15_classic_db_and_lane_recheck_legal_hold_before_destructive_commit(tm
         pressure=None,
         commit=None,
     )
-    lane_receipt = validate_lane_receipt(maintenance.maintain_local_events_lane(req))
+    lane_receipt = validate_lane_receipt(owner_maintenance.maintain_owner_local_events_lane(req))
     assert lane_receipt["deferred_reason"] == "legal_hold"
     assert seg.is_file()
     with store._connection() as conn:

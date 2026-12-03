@@ -21,6 +21,7 @@ from agent_py_agent.agent.local_storage.events import (
 )
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
 from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_maintenance import maintain_owner_local_events_lane
 from agent_py_agent.agent.user_space.storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
     StorageLaneBudget,
@@ -244,14 +245,14 @@ def test_lane_applies_audit_days_and_legal_hold_vetoes_every_delete(tmp_path):
     _insert(store, [(f"aged-{index}", old) for index in range(3)] + [("fresh", now)])
     segment = _seal(store, "2020-01-01.jsonl", [_line("aged-x", "2020-01-01T00:00:00Z")], identity="")
     _policy(home, audit_days=90, legal_hold=True)
-    held = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    held = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now)))
     with store._connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 4
     assert held["deferred_reason"] == "legal_hold" and segment.exists()
     _policy(home, audit_days=90)
     cursor = {}
     for _ in range(8):
-        result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now, cursor=cursor)))
+        result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now, cursor=cursor)))
         cursor = result["cursor"]
         if result["complete"]:
             break
@@ -265,7 +266,7 @@ def test_lane_without_a_readable_policy_keeps_count_only_retention(tmp_path):
     store = LocalStore(home.owner_data_dir / "local_store" / "local.db", enable_fts=False)
     _insert(store, [("ancient", 1.0)])
     segment = _seal(store, "2020-01-01.jsonl", [_line("ancient-x", "2020-01-01T00:00:00Z")], identity="")
-    result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home)))
+    result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home)))
     with store._connection() as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
     assert segment.exists() and not result["errors"]
@@ -286,7 +287,7 @@ def test_lane_expires_quarantined_segments_after_regular_segments_drain(tmp_path
     now = created + 93 * _DAY_SECONDS
     cursor = {}
     for _ in range(8):
-        result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now, cursor=cursor)))
+        result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now, cursor=cursor)))
         cursor = result["cursor"]
         if result["complete"]:
             break
@@ -307,7 +308,7 @@ def test_task_hold_vetoes_local_events_deletion_on_every_entry(tmp_path):
     aged = _seal(store, "2020-01-01.jsonl", [_line("aged-x", "2020-01-01T00:00:00Z")], identity="")
     proven = _seal(store, "2026-11-20.jsonl", [_line("gone-a", now), _line("gone-b", now)])
     _policy(home, audit_days=90, legal_hold_task_ids=("task-held",))
-    held = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    held = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now)))
     assert held["complete"] and held["deferred_reason"] == "legal_hold_task"
     assert _maintain_local_store_events(home, now=now) == {"executed": False, "reason": "legal_hold_task"}
     with store._connection() as conn:
@@ -318,7 +319,7 @@ def test_task_hold_vetoes_local_events_deletion_on_every_entry(tmp_path):
     assert _maintain_local_store_events(home, now=now)["executed"] and not proven.exists()
     cursor = {}
     for _ in range(8):
-        result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now, cursor=cursor)))
+        result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now, cursor=cursor)))
         cursor = result["cursor"]
         if result["complete"]:
             break
@@ -337,10 +338,10 @@ def test_unreadable_policy_vetoes_local_events_deletion_but_a_missing_one_does_n
     proven = _seal(store, "2026-11-20.jsonl", [_line("gone-a", now), _line("gone-b", now)])
     home.owner_retention_json.parent.mkdir(parents=True, exist_ok=True)
     home.owner_retention_json.write_text("{broken", encoding="utf-8")
-    refused = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    refused = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now)))
     assert not refused["complete"] and refused["deferred_reason"] == "retention_not_safe"
     assert _maintain_local_store_events(home, now=now) == {"executed": False, "reason": "retention_not_safe"}
     assert proven.exists()
     home.owner_retention_json.unlink()
-    result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, now=now)))
+    result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, now=now)))
     assert result.get("deferred_reason") != "retention_not_safe" and not proven.exists()

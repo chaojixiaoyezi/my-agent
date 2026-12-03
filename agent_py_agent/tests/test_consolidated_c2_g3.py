@@ -790,19 +790,18 @@ def test_current_only_discovery_is_eight_pages_and_stops_at_complete_directory(t
         return connect(*args, **kwargs)
 
     monkeypatch.setattr(sqlite_scope, 'connect_projection_sqlite', opened)
-    original = upgrade.directory_page
+    original = directory_page
 
     def page(*args, **kwargs):
         calls.append(1)
         return original(*args, **kwargs)
 
-    monkeypatch.setattr(upgrade, 'directory_page', page)
     previous = {}
     sizes = []
     for turn in range(3):
         before = len(calls)
         with upgrade.fts_upgrade_tick_scope(deadline=1002, max_steps=50):
-            report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1000+61*turn)
+            report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1000+61*turn, directory_page=page)
         sizes.append(len(calls)-before)
         previous = {'local_store_fts_upgrade': report}
     assert sizes == [8, 8, 5]  # 最后一页是原生EOF，不回绕扫描第一库。
@@ -817,7 +816,7 @@ def test_slow_first_cold_page_does_not_receive_another_slice(tmp_path, monkeypat
     proxy = SimpleNamespace(**vars(time))
     proxy.monotonic = lambda: clock.now
     monkeypatch.setattr(upgrade, 'time', proxy)
-    original = upgrade.directory_page
+    original = directory_page
     calls = []
 
     def slow(*args, **kwargs):
@@ -826,9 +825,8 @@ def test_slow_first_cold_page_does_not_receive_another_slice(tmp_path, monkeypat
         clock.now += .030
         return result
 
-    monkeypatch.setattr(upgrade, 'directory_page', slow)
     with upgrade.fts_upgrade_tick_scope(deadline=clock.now + 0.025):
-        result = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+        result = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=slow)
     assert result['status'] == 'budget_exhausted' and calls == [1]
     assert len(result['cursor']['pending']) == 1
     assert result['catchup']['steps'] == 1
@@ -850,9 +848,9 @@ def test_multiple_owners_share_global_steps_and_cold_deadline(tmp_path, monkeypa
 
     monkeypatch.setattr(upgrade, '_advance_upgrade_slice', observe)
     with upgrade.fts_upgrade_tick_scope(deadline=1002, max_steps=10) as budget:
-        a = upgrade.advance_upgrade(first.owner_home_dir, {}, 1000)
-        b = upgrade.advance_upgrade(second.owner_home_dir, {}, 1000)
-        assert upgrade.advance_upgrade(first.owner_home_dir, {}, 1000) is None
+        a = upgrade.advance_upgrade(first.owner_home_dir, {}, 1000, directory_page=directory_page)
+        b = upgrade.advance_upgrade(second.owner_home_dir, {}, 1000, directory_page=directory_page)
+        assert upgrade.advance_upgrade(first.owner_home_dir, {}, 1000, directory_page=directory_page) is None
     assert a['catchup']['cold_pages'] == 8 and b['catchup']['cold_pages'] == 2
     assert budget.remaining_steps == 0
     assert len(deadlines) == 10 and set(deadlines) == {1000.075}
@@ -864,11 +862,14 @@ def test_unknown_database_or_no_cursor_progress_yields_without_more_cold_io(tmp_
     first = _names(home)[0]
     path = home.owner_home_dir / 'workspace/runtime/workspaces' / first / 'local_store/local.db'
     path.write_bytes(b'not a sqlite database')
-    report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+    report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert report['status'] == 'unknown' and report['catchup']['steps'] == 1
-    monkeypatch.setattr(upgrade, 'directory_page', lambda *args, **kwargs: ([], {}, False))
+
+    def no_progress_page(*_args, **_kwargs):
+        return [], {}, False
+
     previous = {'local_store_fts_upgrade': {'cursor': {'fixed': 3}, 'next_at': 0}}
-    report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1061)
+    report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1061, directory_page=no_progress_page)
     assert report['status'] == 'discovery' and report['catchup']['steps'] == 1
     assert not report['discovery_advanced']
 
@@ -889,7 +890,7 @@ def test_empty_workspace_discovery_uses_eight_pages_without_sqlite(tmp_path, mon
         raise AssertionError('empty workspace must not open SQLite')
 
     monkeypatch.setattr(sqlite_scope, 'connect_projection_sqlite', forbidden)
-    result = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+    result = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert result['status'] == 'discovery'
     assert result['catchup']['cold_pages'] == 8
     assert result['catchup']['steps'] == 8
@@ -910,8 +911,7 @@ def test_current_hot_or_pending_slot_does_not_borrow_cold_pages(tmp_path, monkey
     def forbidden(*args, **kwargs):
         pytest.fail('hot/pending opportunity must not start a cold discovery burst')
 
-    monkeypatch.setattr(upgrade, 'directory_page', forbidden)
-    report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1000)
+    report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1000, directory_page=forbidden)
     assert report['selection'] == selection and report['status'] == 'current'
     assert report['catchup']['steps'] == 1 and report['catchup']['cold_pages'] == 0
 

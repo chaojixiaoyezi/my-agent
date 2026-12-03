@@ -83,6 +83,7 @@ from agent_py_agent.agent.subagents.services.recovery.orchestrator import (
     RecoveryOrchestrationRequest,
 )
 from agent_py_agent.agent.tooling.package_build_tool import PackageBuildTool
+from agent_py_agent.agent.user_space.directory_paging import directory_page
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 from agent_py_agent.tests.test_cpack_w4_import_synthesis import put
@@ -1119,16 +1120,16 @@ def test_owner_step_cap_and_nested_global_budget_are_not_reset(tmp_path, monkeyp
     calls = []
     monkeypatch.setattr(upgrade, '_advance_upgrade_slice', _fake_step(calls))
     with upgrade.fts_upgrade_tick_scope(deadline=time.monotonic() + 20) as budget:
-        report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+        report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
         assert report['catchup']['steps'] == upgrade.FTS_UPGRADE_CATCHUP_MAX_STEPS_COUNT
         assert budget.remaining_steps == 4096 - 1024
     calls.clear()
     with upgrade.fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=3) as outer:
         with upgrade.fts_upgrade_tick_scope(deadline=time.monotonic() + 20):
-            report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+            report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
         assert report['catchup']['steps'] == len(calls) == 3
         assert outer.remaining_steps == 0
-        assert upgrade.advance_upgrade(home.owner_home_dir, {}, 1000) is None
+        assert upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page) is None
     assert upgrade.current_tick_budget() is None
 
 
@@ -1138,7 +1139,7 @@ def test_no_progress_and_deferred_stop_the_burst(tmp_path, monkeypatch, status):
     home, _, _ = _home(tmp_path)
     calls = []
     monkeypatch.setattr(upgrade, '_advance_upgrade_slice', _fake_step(calls, status, False))
-    report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+    report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert report['catchup']['steps'] == len(calls) == 1
     assert report['status'] == status
     assert report['next_at'] == 1060
@@ -1153,17 +1154,17 @@ def test_owner_and_global_deadlines_are_shared_without_restarting_clock(tmp_path
     monkeypatch.setattr(upgrade, '_advance_upgrade_slice',
         _fake_step(calls, advance=lambda: setattr(clock, 'now', clock.now + 0.6)))
     with upgrade.fts_upgrade_tick_scope(deadline=1004):
-        first = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+        first = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
         assert first['catchup']['steps'] == 4
         assert calls[0] == pytest.approx(1000.075)
         assert set(calls[1:]) == {1002.0}
         calls.clear()
         second_started = clock.now
-        second = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+        second = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
         assert second['catchup']['steps'] == 3
         assert calls[0] == pytest.approx(second_started + .075)
         assert set(calls[1:]) == {1004.0}
-        assert upgrade.advance_upgrade(home.owner_home_dir, {}, 1000) is None
+        assert upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page) is None
 
 
 @pytest.mark.usefixtures('fts_slice_clock')
@@ -1202,7 +1203,7 @@ def test_business_writer_progresses_between_real_slices(tmp_path, monkeypatch):
         state = {}
         for turn in range(8):
             maintenance_now = 1000 + turn * 61
-            report = upgrade.advance_upgrade(home.owner_home_dir, state, maintenance_now)
+            report = upgrade.advance_upgrade(home.owner_home_dir, state, maintenance_now, directory_page=directory_page)
             state = {'local_store_fts_upgrade': report}
             if ready.is_set():
                 break
@@ -1216,7 +1217,10 @@ def test_business_writer_progresses_between_real_slices(tmp_path, monkeypatch):
             value = conn.execute("SELECT value FROM metadata WHERE key='records_fts_rowid_aligned'").fetchone()
         if value is not None and value[0] == 'true':
             break
-        report = upgrade.advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': report}, maintenance_now + 61 + turn * 61)
+        report = upgrade.advance_upgrade(
+            home.owner_home_dir, {'local_store_fts_upgrade': report}, maintenance_now + 61 + turn * 61,
+            directory_page=directory_page,
+        )
     assert {row.id for row in store._search_fts('betweenstepsneedle', limit=5,
         source_type=None, visibility=None)} == {items[0].id}
     assert store.get_record(items[1].id) is None
@@ -1240,18 +1244,23 @@ def test_elapsed_slice_keeps_partial_job_and_resumes_under_fresh_budget(tmp_path
     with monkeypatch.context() as patch:
         patch.setattr(upgrade, '_advance_upgrade_slice', expire_after_real_slice)
         with upgrade.fts_upgrade_tick_scope(deadline=clock.now + .025, max_steps=10) as budget:
-            partial = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+            partial = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
             assert partial['status'] == 'partial' and partial['complete'] is False
             assert partial['cursor']['pending'] == ['data/local_store/local.db']
             assert budget.remaining_steps == 9 and clock.now > budget.deadline
-            assert upgrade.advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': partial}, 1061) is None
+            assert upgrade.advance_upgrade(
+                home.owner_home_dir, {'local_store_fts_upgrade': partial}, 1061, directory_page=directory_page,
+            ) is None
     with store._connection() as conn:
         job_id = conn.execute('SELECT job_id FROM maintenance_fts_job').fetchone()[0]
         assert conn.execute("SELECT value FROM metadata WHERE key='records_fts_rowid_aligned'").fetchone()[0] == 'false'
     report = partial
     for turn in range(20):
         with upgrade.fts_upgrade_tick_scope(deadline=clock.now + .025, max_steps=1):
-            report = upgrade.advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': report}, 1061 + turn * 61)
+            report = upgrade.advance_upgrade(
+                home.owner_home_dir, {'local_store_fts_upgrade': report}, 1061 + turn * 61,
+                directory_page=directory_page,
+            )
         if report['complete']:
             break
     assert report['complete']
@@ -1410,7 +1419,9 @@ def test_closed_copied_budget_cannot_restart_catchup(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail('closed copied budget must not enter a new slice')
     monkeypatch.setattr(upgrade, '_advance_upgrade_slice', forbidden)
-    assert captured.run(lambda: upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)) is None
+    assert captured.run(
+        lambda: upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page),
+    ) is None
 
 
 @pytest.mark.usefixtures('fts_slice_clock')
@@ -1419,7 +1430,7 @@ def test_current_receipt_also_discharges_manifest_delta_and_map(tmp_path, monkey
     report = None
     for turn in range(20):
         report = upgrade.advance_upgrade(home.owner_home_dir,
-            {'local_store_fts_upgrade': report} if report else {}, 1000 + turn * 61)
+            {'local_store_fts_upgrade': report} if report else {}, 1000 + turn * 61, directory_page=directory_page)
         if report['status'] == 'current' and report['complete']:
             break
     assert report['status'] == 'current' and report['complete']
@@ -1450,15 +1461,16 @@ def test_recent_legacy_store_precedes_cold_workspace_discovery(tmp_path, monkeyp
     def cold_page(*args, **kwargs):
         pages.append(True)
         return ['cold-first'], {}, False
-    monkeypatch.setattr(upgrade, 'directory_page', cold_page)
     LocalStore(hot.db_path)
     with upgrade.fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
-        report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+        report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=cold_page)
     assert report['store'] == hot.db_path.relative_to(home.owner_home_dir).as_posix()
     assert pages == [] and report['status'] in {'partial', 'complete'}
     assert {row.id for row in hot.search('hothintneedle')} == {item.id}
     # 提示不改变60秒节流，不让新消息把下一拍变成热自旋。
-    assert upgrade.advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': report}, 1001) is None
+    assert upgrade.advance_upgrade(
+        home.owner_home_dir, {'local_store_fts_upgrade': report}, 1001, directory_page=cold_page,
+    ) is None
 
 
 @pytest.mark.usefixtures('fts_slice_clock')
@@ -1472,13 +1484,12 @@ def test_hot_hint_turn_keeps_cold_discovery_and_original_shared_budget(tmp_path,
     def cold_page(*args, **kwargs):
         pages.append(True)
         return ['cold'], {}, False
-    monkeypatch.setattr(upgrade, 'directory_page', cold_page)
     previous = {}
     selected = []
     for turn in range(4):
         upgrade.note_active_store(hot.db_path)
         with upgrade.fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1) as budget:
-            report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1000 + 61 * turn)
+            report = upgrade.advance_upgrade(home.owner_home_dir, previous, 1000 + 61 * turn, directory_page=cold_page)
         assert budget.remaining_steps == 0
         selected.append(report['store'])
         previous = {'local_store_fts_upgrade': report}
@@ -1504,7 +1515,7 @@ def test_hot_hint_cannot_select_other_owner_or_bypass_revoked_commit(tmp_path, m
         return original_connect(path, read_only=read_only, timeout=timeout)
     monkeypatch.setattr(sqlite_scope, 'connect_projection_sqlite', connect)
     rejected = deny_fts_transaction_commit(monkeypatch)
-    report = upgrade.advance_upgrade(first.owner_home_dir, {}, 1000)
+    report = upgrade.advance_upgrade(first.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert (report['selection'], report['store']) == ('hot', local.db_path.relative_to(first.owner_home_dir).as_posix())
     assert (report['status'], report['error_type'], report['complete'], report['progressed']) == (
         'unknown', 'DatabaseError', False, False)
@@ -1525,7 +1536,7 @@ def test_hot_hint_source_symlink_is_not_opened(tmp_path, monkeypatch):
     def forbidden(*args, **kwargs):
         pytest.fail('revoked hinted path must not open SQLite')
     monkeypatch.setattr(LocalStore, '_init_schema', forbidden)
-    report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+    report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert report['scope'] == 'discovery_page' and 'store' not in report
 
 
@@ -1615,7 +1626,7 @@ def test_consumed_hot_hint_keeps_selected_store_when_slice_expires(tmp_path, mon
         patch.setattr(maintenance, '_local_events_alignment_needed', check)
         patch.setattr(LocalStore, '__init__', initialize)
         with upgrade.fts_upgrade_tick_scope(deadline=clock.now + .025):
-            report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+            report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000, directory_page=directory_page)
     assert report['store'] == relative and report['status'] == 'budget_exhausted'
     assert report['cursor']['pending'] == [relative], 'consumed hot hint must retain its canonical candidate'
     assert upgrade._take_active_store(home.owner_home_dir, ()) is None
@@ -1629,7 +1640,10 @@ def test_consumed_hot_hint_keeps_selected_store_when_slice_expires(tmp_path, mon
         patch.setattr(upgrade, 'time', resumed_clock)
         patch.setattr(maintenance, 'time', resumed_clock)
         for turn in range(3):
-            report = upgrade.advance_upgrade(home.owner_home_dir, {'local_store_fts_upgrade': report}, 1061 + turn * 61)
+            report = upgrade.advance_upgrade(
+                home.owner_home_dir, {'local_store_fts_upgrade': report}, 1061 + turn * 61,
+                directory_page=directory_page,
+            )
             if report['complete']:
                 break
     assert report['complete']

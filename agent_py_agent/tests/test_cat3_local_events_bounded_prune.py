@@ -16,7 +16,9 @@ from agent_py_agent.agent.local_storage.events import (
     write_event_segment_manifest_unlocked,
 )
 from agent_py_agent.agent.local_storage.search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
+from agent_py_agent.agent.user_space.directory_paging import directory_page
 from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_maintenance import maintain_owner_local_events_lane
 from agent_py_agent.agent.user_space.storage_lanes import (
     STORAGE_LANE_SLICE_BYTES,
     StorageLaneBudget,
@@ -85,7 +87,7 @@ def test_every_catchup_write_deletes_at_most_five_thousand_events(tmp_path, monk
     monkeypatch.setattr(maintenance, '_delete_prunable_events', measured)
     cursor = {}
     for _ in range(40):
-        result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, cursor)))
+        result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, cursor)))
         cursor = result['cursor']
         if result['complete']:
             break
@@ -143,7 +145,7 @@ def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path)
     _sealed(store, segment, _line('expired', created_at=1,
                                   padding='x' * (window - len(_line('expired', created_at=1, padding='')))))
     store.events_path.write_bytes(_line('untouched-active'))
-    result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home, size=window)))
+    result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, size=window)))
     assert not segment.exists(), result
     assert result['bytes'] == window
     assert store.events_path.read_bytes() == _line('untouched-active')
@@ -152,9 +154,9 @@ def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path)
     with store._connection() as conn:
         live_id = conn.execute('SELECT event_id FROM events ORDER BY seq DESC LIMIT 1').fetchone()[0]
     _sealed(store, segment, _line(live_id, created_at=time.time()))
-    result = validate_lane_receipt(maintenance.maintain_local_events_lane(_request(home)))
+    result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home)))
     assert segment.exists() and not result['deleted_items'], result
-    finished = validate_lane_receipt(maintenance.maintain_local_events_lane(
+    finished = validate_lane_receipt(maintain_owner_local_events_lane(
         _request(home, result['cursor']),
     ))
     assert finished['complete'] and finished['cycle_generation'] == 1, finished
@@ -237,7 +239,7 @@ def test_lane_aligns_existing_fts_in_multiple_bounded_steps(tmp_path, monkeypatc
     previous, progress = {}, []
     for turn in range(100):
         with fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):
-            result = advance_upgrade(home.owner_home_dir, previous, 1000 + turn * 61)
+            result = advance_upgrade(home.owner_home_dir, previous, 1000 + turn * 61, directory_page=directory_page)
         previous = {'local_store_fts_upgrade': result}
         progress.append(result)
         if _meta(store, FTS_ROWID_ALIGNED_KEY) == 'true':

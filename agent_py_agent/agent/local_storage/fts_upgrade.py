@@ -11,10 +11,10 @@ from contextvars import ContextVar
 from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
+from typing import Protocol
 
 from ..common.nofollow_fs import is_real_directory_within
 from ..io.sqlite_scope import sqlite_connection_scope
-from ..user_space.directory_paging import directory_page
 from .candidate_paths import local_store_database_candidate_exists
 
 # 与原owner维护轮询同一节流；不建立线程、队列或另一个重建checkpoint。
@@ -27,6 +27,12 @@ FTS_UPGRADE_CATCHUP_MAX_STEPS_COUNT = 1024
 FTS_UPGRADE_CATCHUP_MAX_MS = 2000
 # 原维护整拍跨owner共享的最大有界片数，防止各owner重复获得整拍额度。
 FTS_UPGRADE_TICK_MAX_STEPS_COUNT = 4096
+
+
+class DirectoryPage(Protocol):
+    def __call__(
+        self, root: Path, parts: tuple[str, ...], cursor: dict, limit: int, /, *, require_dir_fd: bool,
+    ) -> tuple[list[str], dict, bool]: ...
 
 
 @dataclass
@@ -180,7 +186,7 @@ def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     return max(float(due), 0.0)
 
 
-def _candidate(home, cursor, *, selected_only=False):
+def _candidate(home, cursor, *, directory_page: DirectoryPage, selected_only=False):
     """最多核三个固定库和一个目录项；游标仅负责发现，job仍在原库内。"""
     cursor.pop('_discovery_complete', None)
     selected = cursor.pop('selected', None)
@@ -231,7 +237,9 @@ def _retain_pending_store(cursor, relative):
 
 
 @sqlite_connection_scope(enabled=False)
-def _advance_upgrade_slice(home, previous, now, *, deadline=None, resume_only=False, cold_only=False):
+def _advance_upgrade_slice(
+    home, previous, now, *, directory_page: DirectoryPage, deadline=None, resume_only=False, cold_only=False,
+):
     """一拍一个原job；独立短连接不借用或改动业务缓存连接的等待策略。"""
     from copy import deepcopy
 
@@ -279,7 +287,7 @@ def _advance_upgrade_slice(home, previous, now, *, deadline=None, resume_only=Fa
     before_discovery = (cursor.get('fixed', 0), cursor.get('directory', {}))
     selection = 'pending'
     if pending and (resume_only or not discover):
-        path = _candidate(home, {'selected': pending.pop(0)})
+        path = _candidate(home, {'selected': pending.pop(0)}, directory_page=directory_page)
         cursor['discover_next'] = True
     else:
         try:
@@ -288,11 +296,11 @@ def _advance_upgrade_slice(home, previous, now, *, deadline=None, resume_only=Fa
             hinted = None
         if hinted is not None:
             selection = 'hot'
-            path = _candidate(home, {'selected': hinted}, selected_only=True)
+            path = _candidate(home, {'selected': hinted}, directory_page=directory_page, selected_only=True)
             cursor['hot_next'] = False
         else:
             selection = 'cold'
-            path = _candidate(home, cursor)
+            path = _candidate(home, cursor, directory_page=directory_page)
             cursor['hot_next'] = True
         cursor['discover_next'] = False
     cursor['pending'] = pending
@@ -401,7 +409,7 @@ def _advance_upgrade_slice(home, previous, now, *, deadline=None, resume_only=Fa
 
 
 @sqlite_connection_scope(enabled=False)
-def advance_upgrade(home, previous, now):
+def advance_upgrade(home, previous, now, *, directory_page: DirectoryPage):
     """原调度一拍内有限追赶；只续已核owner路径，每个SQLite/业务锁在单片末释放。"""
     due = next_upgrade_at(home, previous, now)
     if due is None or now < due:
@@ -418,7 +426,7 @@ def advance_upgrade(home, previous, now):
         if time.monotonic() >= deadline or (budget is not None and not budget.reserve()):
             break
         attempts += 1
-        result = _advance_upgrade_slice(home, working, now,
+        result = _advance_upgrade_slice(home, working, now, directory_page=directory_page,
                                         deadline=discovery_deadline if step == 0 or cold_followup else deadline,
                                         resume_only=step > 0 and not cold_followup, cold_only=cold_followup)
         if result is None:

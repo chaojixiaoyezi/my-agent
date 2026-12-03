@@ -36,6 +36,7 @@ from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 
 if TYPE_CHECKING:
     from ..scheduler.history_index import SchedulerHistoryCheckpoint
+    from .storage_lanes import StorageLaneRequest
 
 _logger = logging.getLogger(__name__)
 
@@ -208,8 +209,17 @@ def _owner_pressure(home) -> dict | None:
 # 正式LocalStore默认启用FTS；结构维护沿同一owner根和写门，不复活已退役的上层性能开关。
 def _advance_local_fts_projection(home, previous, current):
     from ..local_storage.fts_upgrade import advance_upgrade
+    from .directory_paging import directory_page
 
-    return advance_upgrade(home.owner_home_dir, previous, current)
+    return advance_upgrade(home.owner_home_dir, previous, current, directory_page=directory_page)
+
+
+def maintain_owner_local_events_lane(request: StorageLaneRequest) -> dict:
+    """将 owner 目录勘查能力接入原 LocalStore 事件维护入口。"""
+    from ..local_storage.maintenance import maintain_local_events_lane
+    from .storage_lanes import _real_directory, lane_directory_entry
+
+    return maintain_local_events_lane(request, workspace_exists=_real_directory, directory_entry=lane_directory_entry)
 
 
 def _read_fts_maintenance_state(path):

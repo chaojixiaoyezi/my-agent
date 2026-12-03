@@ -1,4 +1,4 @@
-"""存储通道的共用预算值，不依赖调度和所有者策略。"""
+"""存储通道的共用预算与轮次计量。"""
 
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
 
@@ -10,3 +10,9 @@ STORAGE_LANE_SLICE_BYTES = 8 * 1024 * 1024
 STORAGE_LANE_SLICE_MS = DEFAULT_RETENTION_SCAN_SLICE_MS
 # 单个通道回执最多携带的错误条数。
 STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT = 16
+
+
+def lane_cycle_generation(cursor: dict, *, wrapped: bool = False) -> int:
+    """从原游标读取非负整数轮次，跨轮边界时递增。"""
+    generation = cursor.get("cycle_generation", 0)
+    return (generation if type(generation) is int and generation >= 0 else 0) + int(wrapped)

@@ -34,7 +34,7 @@ def _store(home, scope="a"):
 
 
 def _lane(request):
-    function = getattr(maintenance, "maintain_local_events_lane", None)
+    function = storage_lanes.resolve_storage_lane("local_events")
     assert callable(function), "W6 must provide the real local-events lane"
     return validate_lane_receipt(function(request))
 

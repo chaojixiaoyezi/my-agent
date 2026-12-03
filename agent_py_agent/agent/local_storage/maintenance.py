@@ -20,13 +20,14 @@ import sqlite3
 import stat
 import time
 import uuid
+from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from itertools import islice
 from pathlib import Path
 from types import EllipsisType
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, Protocol
 
 from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
@@ -59,6 +60,13 @@ from .search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
 
 if TYPE_CHECKING:
     from ..user_space.storage_lanes import StorageLaneRequest
+
+
+class DirectoryEntry(Protocol):
+    def __call__(
+        self, root: Path, parts: tuple[str, ...], cursor: dict, /, *, require_dir_fd: bool,
+    ) -> tuple[str | None, dict, int, bool]: ...
+
 
 # LLM: 缺库的事件目录只归固定 local.db 候选，不能给 legacy sqlite3 误建新库。
 # 函数用途: 发现真实数据库、活动事件文件或显式纳入的只含封存段目录。
@@ -638,9 +646,8 @@ def _local_events_advance(
     return deleted_db, deleted_jsonl, scanned_bytes, vacuum, after, segments_pending
 
 
-def _local_events_database_page(request, cursor, budget, receipt):
+def _local_events_database_page(request, cursor, budget, receipt, *, workspace_exists, directory_entry):
     from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
-    from ..user_space.storage_lanes import _real_directory, lane_directory_entry
 
     home = Path(request.home.owner_home_dir)
     fixed = ("data/local_store.sqlite3", "data/local_store/local.db", "local_store/local.db")
@@ -656,10 +663,10 @@ def _local_events_database_page(request, cursor, budget, receipt):
             fixed_candidate = True
         else:
             fixed_candidate = False
-            if not _real_directory(home, parts):
+            if not workspace_exists(home, parts):
                 return None, True
             try:
-                scope, position, visited, complete = lane_directory_entry(
+                scope, position, visited, complete = directory_entry(
                     home, parts, cursor.get("directory", {}), require_dir_fd=os.name != "nt",
                 )
             except (OSError, ValueError) as exc:
@@ -774,15 +781,18 @@ def _local_events_write_gate(request, policy_gate):
 # LLM: owner发现器是唯一路径来源；空闲预检不构造Store，实际维护只沿LocalStore原_local_write写门。
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
 # 函数用途: 每片轮转一个库，追平事件与JSONL后回收页，返回严格领域回执。
-def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
+def maintain_local_events_lane(
+    request: StorageLaneRequest, *,
+    workspace_exists: Callable[[Path, tuple[str, ...]], bool], directory_entry: DirectoryEntry,
+) -> dict:
     from ..contracts.storage_lane_budget import (
         STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
         STORAGE_LANE_SLICE_MS,
+        lane_cycle_generation,
     )
     from ..local_storage import LocalStore
-    from ..user_space.storage_lanes import lane_cycle_generation
 
     generation = lane_cycle_generation(request.cursor)
     cursor = {"cycle_generation": generation}
@@ -809,7 +819,9 @@ def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
     if budget.exhausted():
         return {**receipt, "deferred_reason": "budget_exhausted"}
     prior = dict(cursor)
-    db_path, complete = _local_events_database_page(request, cursor, budget, receipt)
+    db_path, complete = _local_events_database_page(
+        request, cursor, budget, receipt, workspace_exists=workspace_exists, directory_entry=directory_entry,
+    )
     if complete:
         generation = lane_cycle_generation(cursor, wrapped=True)
         return {**receipt, "cursor": {"cycle_generation": generation}, "cycle_generation": generation,
