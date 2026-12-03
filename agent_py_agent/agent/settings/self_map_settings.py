@@ -4,6 +4,7 @@ from dataclasses import replace
 
 from ..tooling.self_map_registry import SectionDescriptor, SectionProjection, map_item, next_read
 from ..user_space.self_map_paths import location_items
+from .defaults import config_value_or_default
 from .model_profiles import execute_model_profile_operation
 from .parameter_registry import SOURCE_AGENT, listed_parameters
 from .shared_model_catalog import shared_profile_key
@@ -113,7 +114,7 @@ def _model_item(row, default_selected, credentials=None):
 def _current_model(context):
     config = context.agent.config
     return map_item("current", getattr(config, "model_name", "") or "当前模型", fields={"kind": "resolved_current", "entry_type": "alias",
-                    "capability": "agentic", "input_modalities": list(getattr(config, "model_input_modalities", ()) or ()),
+                    "capability": "agentic", "input_modalities": list(config_value_or_default(config, "model_input_modalities") or ()),
                     "endpoint_observed": "not_verified", "model_context_window_tokens": getattr(config, "model_context_window_tokens", None)})
 
 

@@ -7,6 +7,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 
 from ..settings.config_layers import compact_admin_forced, resolve_compact_trigger_policy
+from ..settings.defaults import config_value_or_default
 
 _TURN_COMPACT_POLICY = ContextVar("turn_compact_policy", default=None)
 
@@ -22,7 +23,7 @@ def resolve_thread_compact_policy(agent, thread=None, *, use_frozen=True):
     admin = getattr(config, "memory_compact_trigger_percent", 80)
     forced = compact_admin_forced(config)
     user = {}
-    source = (getattr(config, "config_sources", None) or {}).get("memory_compact_trigger_percent", {})
+    source = (config_value_or_default(config, "config_sources") or {}).get("memory_compact_trigger_percent", {})
     if type(source.get("compact_admin_default_percent")) is int:
         user["default_trigger_percent"] = admin
         admin = source["compact_admin_default_percent"]

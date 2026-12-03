@@ -5,6 +5,7 @@ from __future__ import annotations
 from typing import Any
 
 from ..settings.defaults import (
+    config_value_or_default,
     configured_context_window_tokens,
     configured_max_output_tokens,
     effective_max_output_tokens,
@@ -72,7 +73,7 @@ def get_backend(name: str, config: Any | None = None) -> BaseBackend:
             getattr(config, "model_reasoning_control", "auto"), config.api_base, name,
         ),
         thinking_requirement=getattr(config, "model_thinking_requirement", "auto"),
-        reasoning_levels=tuple(getattr(config, "model_reasoning_levels", ()) or ()),
+        reasoning_levels=tuple(config_value_or_default(config, "model_reasoning_levels") or ()),
         reasoning_update_items=str(getattr(config, "model_reasoning_update_items", "auto") or "auto"),
         structured_output=resolved_structured_output(
             getattr(config, "model_structured_output", "auto"), config.api_base, name,
@@ -102,7 +103,7 @@ def get_backend(name: str, config: Any | None = None) -> BaseBackend:
         )
     # 连接、认证和采样仍用冻结options；只有已声明的live开关按请求读取同一个config。
     backend.config = config
-    sources = getattr(config, "config_sources", None) or {}
+    sources = config_value_or_default(config, "config_sources") or {}
     source = sources.get("model_name", {})
     profile_id = str(source.get("profile_id") or "")
     # 继承同一部署或共享档案的 owner 共用真实线路；只有本人目录的档案带本人发行者。

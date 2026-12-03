@@ -13,6 +13,7 @@ from typing import Any
 
 from ..backends.errors import ProviderConfigurationError, ProviderRecoverableError
 from ..backends.request_content import is_local_media_block
+from ..settings.defaults import config_value_or_default
 from .native_history import canonical_native_messages_from_metadata
 
 logger = logging.getLogger(__name__)
@@ -70,7 +71,7 @@ class VisionFact:
 # 函数用途: 取当前模型能否看图的结构化事实；可能触发一次进程内缓存的真实探针请求。
 def vision_capability_fact(agent: object) -> VisionFact:
     declared = [str(item or "").strip().lower() for item in
-                (getattr(getattr(agent, "config", None), "model_input_modalities", None) or ())]
+                (config_value_or_default(getattr(agent, "config", None), "model_input_modalities") or ())]
     declared = [item for item in declared if item]
     if declared:
         return VisionFact("image" in declared, "declared")
@@ -91,7 +92,7 @@ def vision_capability_fact(agent: object) -> VisionFact:
 # 函数用途: 判断声明是否明确排除了冻结前缀实际包含的媒体模态。
 def declared_prefix_media_unsupported(agent: object, messages: Iterable[dict[str, Any]]) -> bool:
     declared = {str(item or "").strip().lower() for item in
-                (getattr(getattr(agent, "config", None), "model_input_modalities", None) or ())}
+                (config_value_or_default(getattr(agent, "config", None), "model_input_modalities") or ())}
     declared.discard("")
     if not declared:
         return False

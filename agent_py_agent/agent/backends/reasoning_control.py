@@ -344,7 +344,7 @@ def describe_level_choices() -> str:
 def describe_config_reasoning_effect(level: str, config: object) -> str:
     from types import SimpleNamespace
 
-    from ..settings.defaults import effective_max_output_tokens
+    from ..settings.defaults import config_value_or_default, effective_max_output_tokens
     from .errors import ProviderModelCapabilityError
     from .model_request_capabilities import (
         resolve_model_request_capabilities,
@@ -356,7 +356,7 @@ def describe_config_reasoning_effect(level: str, config: object) -> str:
     control = resolved_reasoning_control(getattr(config, "model_reasoning_control", "auto"),
                                          getattr(config, "api_base", ""), backend)
     protocol = _PROTOCOLS.get(backend.strip().lower(), "")
-    levels = tuple(getattr(config, "model_reasoning_levels", ()) or ())
+    levels = tuple(config_value_or_default(config, "model_reasoning_levels") or ())
     # 回执与出站共用能力裁决，不再把必需思考的off说成已关闭；这里只读，不改用户设置。
     try:
         capability = resolve_model_request_capabilities(

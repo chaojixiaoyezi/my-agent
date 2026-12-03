@@ -79,10 +79,11 @@ def runtime_paths_for_config(config) -> dict[str, Path]:
 # 函数用途: 先核实构造入口可创建的目录，其余绑定继续使用现存目录及宿主隔离规则，与Gateway服务端保持同一权限合同。
 def validate_requested_workspace_roots(config, roots: list[Path], *, initializing: bool = False) -> None:
     from ..agent.conversation.workspace_context import validate_workspace_directory
+    from ..agent.settings.defaults import config_value_or_default
 
     owner_home = owner_home_workspace_root(config)
-    provider = str(getattr(config, "my_agent_owner_provider", "") or "local").strip().lower()
-    owner_kind = str(getattr(config, "my_agent_owner_kind", "") or "main").strip().lower()
+    provider = str(config_value_or_default(config, "my_agent_owner_provider") or "local").strip().lower()
+    owner_kind = str(config_value_or_default(config, "my_agent_owner_kind") or "main").strip().lower()
     is_admin = provider in {"", "local"} and owner_kind in {"", "main"}
     access = str(getattr(config, "access_mode", "") or "").strip().lower().replace("_", "-")
     for root in roots:

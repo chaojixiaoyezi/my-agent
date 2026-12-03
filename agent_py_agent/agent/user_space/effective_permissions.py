@@ -12,6 +12,7 @@ from pathlib import Path
 
 from ..common.nofollow_fs import NoFollowPathError
 from ..contracts.gates.network_safety import PERMANENT_BLOCKED_HOSTS, PERMANENT_BLOCKED_NETWORKS
+from ..settings.defaults import config_value_or_default
 from .owner_access import is_complete_local_admin_owner, resolve_owner_scope_and_access
 from .owner_policy import (
     _dict_value,
@@ -153,7 +154,7 @@ def _permissions_sections(home: object) -> tuple[dict[str, object], dict[str, ob
 # LLM: 宿主全局内网授权只在本人出站模式为 open/public_only 且网络开启时参与裁决；不适用时普通用户只见数量。
 # 函数用途: 汇总本人可见的 allowed_private_hosts 授权，不读取其它 owner 或网络。
 def _private_hosts_section(config: object, network: dict[str, object], admin: bool) -> dict[str, object]:
-    raw = getattr(config, "allowed_private_hosts", None) or ()
+    raw = config_value_or_default(config, "allowed_private_hosts") or ()
     hosts = list(dict.fromkeys(item for item in raw if isinstance(item, str) and item))
     applies = network.get("enabled") is True and network.get("effective_mode") in {"open", "public_only"}
     visible = admin or applies

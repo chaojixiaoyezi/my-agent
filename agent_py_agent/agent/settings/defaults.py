@@ -95,6 +95,14 @@ def default_config_value(key: str) -> Any:
     return getattr(default_agent_config(), key)
 
 
+def config_value_or_default(config: object, key: str) -> Any:
+    """读取配置项，仅在属性缺失时读取规范默认值。"""
+    try:
+        return getattr(config, key)
+    except AttributeError:
+        return default_config_value(key)
+
+
 def default_config_int(key: str, *, minimum: int | None = None) -> int:
     value = int(default_config_value(key))
     return max(minimum, value) if minimum is not None else value

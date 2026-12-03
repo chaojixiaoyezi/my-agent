@@ -37,6 +37,7 @@ def _write_tool_audit(config: object, tool: str, payload: dict, result: object) 
     if logger is None:
         return
     from ..audit.records import AuditStatus, LogParams
+    from ..settings.defaults import config_value_or_default
 
     ok = bool(getattr(result, "ok", False))
     from ..tooling.input_facts import tool_input_facts
@@ -65,8 +66,8 @@ def _write_tool_audit(config: object, tool: str, payload: dict, result: object) 
         )
     logger.log(LogParams(
         action="TOOL_EXECUTE",
-        user_id=str(getattr(config, "my_agent_owner_id", "") or "main"),
-        channel=str(getattr(config, "my_agent_owner_kind", "") or "main"),
+        user_id=str(config_value_or_default(config, "my_agent_owner_id") or "main"),
+        channel=str(config_value_or_default(config, "my_agent_owner_kind") or "main"),
         target_type=tool,
         target_id=_tool_target(tool, payload),
         status=AuditStatus.SUCCESS if ok else AuditStatus.ERROR,

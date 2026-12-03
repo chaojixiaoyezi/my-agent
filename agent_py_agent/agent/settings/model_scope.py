@@ -12,6 +12,7 @@ from contextvars import ContextVar
 from copy import copy
 from dataclasses import asdict, dataclass, field, replace
 
+from .defaults import config_value_or_default
 from .model_profiles import selected_model_config
 
 _BINDINGS: ContextVar[dict | None] = ContextVar("model_profile_bindings", default=None)
@@ -73,7 +74,7 @@ def _profile_backend(agent: object, config: object):
         "temperature", "top_p", "stream_enabled", "anthropic_prompt_cache_enabled", "request_timeout",
         "model_reasoning_control", "model_reasoning_levels", "model_structured_output", "model_reasoning_update_items",
     )]
-    sources = getattr(config, "config_sources", None) or {}
+    sources = config_value_or_default(config, "config_sources") or {}
     values.extend((getattr(config, "my_agent_owner_provider", ""), getattr(config, "my_agent_owner_id", ""),
                    sources.get("model_name", {})))
     key = hashlib.sha256(json.dumps(values, sort_keys=True).encode()).hexdigest()
@@ -130,7 +131,7 @@ def current_model_selection(agent: object) -> ModelSelectionSnapshot | None:
 # LLM: thread 必须已由原 owner 校验；普通请求明确记同一选择来源线程，调度可替换来源，不重新选模或写状态。
 # 函数用途: 从已读取的会话选择建立请求采用快照，避免实际请求账留下可确定却空白的来源。
 def model_selection_snapshot(thread: object, config: object) -> ModelSelectionSnapshot:
-    source = (getattr(config, "config_sources", None) or {}).get("model_name", {})
+    source = (config_value_or_default(config, "config_sources") or {}).get("model_name", {})
     return ModelSelectionSnapshot(
         thread.thread_id, thread.model_profile_id, str(source.get("profile_id") or "default"), thread.model_selection_revision,
         thread.model_selection_last_explicit_revision, thread.model_selection_selected_at, time.time(),
@@ -143,7 +144,7 @@ def model_selection_snapshot(thread: object, config: object) -> ModelSelectionSn
 def model_selection_metadata(agent: object) -> dict:
     selection = current_model_selection(agent)
     config = getattr(agent, "config", None)
-    source = (getattr(config, "config_sources", None) or {}).get("model_name", {})
+    source = (config_value_or_default(config, "config_sources") or {}).get("model_name", {})
     if selection is None or selection.resolved_profile_id != str(source.get("profile_id") or "default"):
         return {}
     return asdict(selection)
@@ -220,7 +221,7 @@ def model_dependencies_scope(agent: object, dependencies: ModelScopeDependencies
             if projections is None:
                 projections = agent._model_profile_live_selections = {}
             facts = model_selection_metadata(agent)
-            source = (getattr(dependencies.config, "config_sources", None) or {}).get("model_name", {})
+            source = (config_value_or_default(dependencies.config, "config_sources") or {}).get("model_name", {})
             projections.setdefault(thread_id, {})[display_key] = {
                 "model_name": dependencies.config.model_name,
                 "backend": dependencies.config.model_backend,

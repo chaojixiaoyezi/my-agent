@@ -24,7 +24,9 @@ from __future__ import annotations
 
 from dataclasses import fields
 from pathlib import Path
+from types import SimpleNamespace
 
+from agent_py_agent.agent.settings import defaults as config_defaults
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 
 _PACKAGED = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
@@ -88,3 +90,20 @@ def test_packaged_config_has_no_retired_model_decision_or_control_keys():
     assert not set(capability) & (capability_decision | {"capability_grant_expires_after_task"})
     assert not _PACKAGED.with_name("runtime_guard_config.yaml").exists()
     assert "cli_audit_cleanup_days" not in {item.name for item in fields(AgentConfig)}
+
+
+def test_runtime_config_reader_uses_the_schema_default_for_missing_fields():
+    missing = SimpleNamespace()
+    canonical = AgentConfig()
+    assert config_defaults.config_value_or_default(missing, "my_agent_owner_id") == canonical.my_agent_owner_id
+    assert config_defaults.config_value_or_default(None, "model_input_modalities") == canonical.model_input_modalities
+
+
+def test_runtime_config_reader_keeps_present_values_without_loading_defaults(monkeypatch):
+    def unexpected_default():
+        raise AssertionError("读取已存在的配置值时不能构造默认配置")
+
+    monkeypatch.setattr(config_defaults, "default_agent_config", unexpected_default)
+    for value in (None, False, 0, "", [], {}):
+        config = SimpleNamespace(model_input_modalities=value)
+        assert config_defaults.config_value_or_default(config, "model_input_modalities") is value

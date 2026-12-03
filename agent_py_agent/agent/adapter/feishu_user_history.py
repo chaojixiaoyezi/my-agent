@@ -34,7 +34,7 @@ class UserHistoryIdentity:
         if getattr(home, 'owner_kind', '') == 'group':
             raise ChannelMessageHistoryError('FEISHU_USER_AUTH_REQUIRED')
         if (getattr(capability_config_for_agent(self.agent), 'feishu_chat_history_enabled', False) is not True
-                or getattr(deployment_capability_config(home), 'feishu_chat_history_enabled', False) is not True):
+                or deployment_capability_config(home).feishu_chat_history_enabled is not True):
             raise ChannelMessageHistoryError('CHANNEL_MESSAGES_DISABLED')
         if not resolve_effective_owner_policy(home).network_enabled:
             raise ChannelMessageHistoryError('NETWORK_DISABLED')

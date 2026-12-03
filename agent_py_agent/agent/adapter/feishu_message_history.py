@@ -90,7 +90,7 @@ def current_history_chat(agent):
     try:
         runtime, deployment = capability_config_for_agent(agent), deployment_capability_config(home)
         if (getattr(runtime, "feishu_chat_history_enabled", False) is not True
-                or getattr(deployment, "feishu_chat_history_enabled", False) is not True):
+                or deployment.feishu_chat_history_enabled is not True):
             raise ChannelMessageHistoryError("CHANNEL_MESSAGES_DISABLED")
         if not resolve_effective_owner_policy(home).network_enabled:
             raise ChannelMessageHistoryError("NETWORK_DISABLED")

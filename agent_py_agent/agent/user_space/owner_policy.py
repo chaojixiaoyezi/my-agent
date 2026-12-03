@@ -35,6 +35,7 @@ from ..contracts.gates.network_safety import (
     resolve_network_egress_policy,
     validate_network_egress,
 )
+from ..settings.defaults import config_value_or_default
 from ..settings.netns_egress_config import netns_config_record
 from .home_layout import MyAgentHomePaths
 from .owner_access import is_local_admin_owner
@@ -359,7 +360,7 @@ def owner_egress_record(agent: object, policy: NetworkEgressPolicy | None, *,
     if isinstance(home_root, Path) and home_root.is_absolute():
         record["host_root"] = str(home_root)
     config = getattr(agent, "config", None)
-    hosts = getattr(config, "allowed_private_hosts", None) or ()
+    hosts = config_value_or_default(config, "allowed_private_hosts") or ()
     record["private_grants"] = list(dict.fromkeys(item for item in hosts if isinstance(item, str) and item))
     if (settings := netns_config_record(config)) is not None:
         record["netns_config"] = settings

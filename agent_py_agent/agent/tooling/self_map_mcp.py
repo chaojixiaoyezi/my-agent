@@ -1,5 +1,6 @@
 # LLM: 管理员读取原 MCP 元数据接缝，其它身份仅从授权规格取服务；不联机、不显示配置秘密。
 # 模块用途: 登记 MCP 配置、连接和发布状态；配置与本机 transport 观测分别计数。
+from ..settings.defaults import config_value_or_default
 from .mcp_registration import mcp_server_facts
 from .self_map_registry import (
     SELF_MAP_UNKNOWN_OBSERVATION,
@@ -22,7 +23,7 @@ def mcp_projection(context):
     specs = public_catalog_specs(context)
     services = {spec.hints.provider_id[4:] for spec in specs if spec.hints.provider_id.startswith("mcp:")}
     rows = {row["server"]: _public_fact(row) for row in mcp_server_facts(context.agent.tools)} if context.admin else {}
-    configured = set((getattr(context.agent.config, "mcp_servers", None) or {}).keys()) if context.admin else set()
+    configured = set((config_value_or_default(context.agent.config, "mcp_servers") or {}).keys()) if context.admin else set()
     if context.admin:
         services.update(rows)
         services.update(configured)
