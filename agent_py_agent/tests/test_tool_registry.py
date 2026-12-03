@@ -438,7 +438,9 @@ def test_declared_extension_target_respects_explicit_owner_wall(tmp_path) -> Non
 
 
 @pytest.mark.parametrize("replace_at", ["before_request", "while_pending", "after_policy", "unchanged"])
-@pytest.mark.parametrize("target_kind", ["primary", "secondary_absolute", "secondary_relative", "secondary_alias"])
+@pytest.mark.parametrize("target_kind", [
+    "primary", "secondary_absolute", "secondary_relative", "secondary_alias", "secondary_traversal",
+])
 def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, replace_at, target_kind) -> None:
     project = tmp_path / "project"
     project.mkdir()
@@ -452,11 +454,17 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
     registry.register(writer)
     name = writer.model_spec.name
     snapshot = registry.runtime_snapshot(run_id="test-run")
-    target = target_root / "result.txt"
+    allowed_root = target_root
+    if target_kind == "secondary_traversal":
+        allowed_root = tmp_path / "external"
+        allowed_root.mkdir()
+    target = allowed_root / "result.txt"
     if target_kind == "secondary_absolute":
         destination = str(target)
     elif target_kind == "secondary_relative":
         destination = str(Path("..") / target_root.name / target.name)
+    elif target_kind == "secondary_traversal":
+        destination = str(Path("..") / target_root.name / ".." / allowed_root.name / target.name)
     elif target_kind == "secondary_alias":
         alias = project / "alias"
         try:
@@ -468,7 +476,7 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
         destination = target.name
     call = canonical_test_call(snapshot, name, {"destination": destination})
     workspace = freeze_workspace_ref(project, roots=(target_root,))
-    boundary = {"workspace_ref": workspace.to_record(), "allowed_write_roots": [str(target_root)]}
+    boundary = {"workspace_ref": workspace.to_record(), "allowed_write_roots": [str(allowed_root)]}
 
     def replace_project(_call=None):
         target_root.rename(original)

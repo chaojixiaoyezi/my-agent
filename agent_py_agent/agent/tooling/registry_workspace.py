@@ -38,12 +38,13 @@ class WorkspaceRef:
 
     def includes_replaced_root(self, path: Path) -> bool:
         """同时核对声明路径和真实目标所涉及的附加根。"""
-        roots = tuple(root for root in self.roots if root != self.root)
+        roots = set(self.roots) - {self.root}
         if not roots:
             return False
         # 归并声明路径中的 .. 时保留原始前缀，也避免同名替换链接把冻结根带出真实目标。
         normalized = Path(os.path.normpath(path))
         declared_roots = {root for root in roots if path.is_relative_to(root) or normalized.is_relative_to(root)}
+        declared_roots.update(_exited_workspace_roots(path, roots - declared_roots))
         if any(self.identity_for(root) is None for root in declared_roots):
             return True
         try:
@@ -64,6 +65,26 @@ class WorkspaceRef:
             return expected if (info.st_dev, info.st_ino) == expected else None
         except (OSError, ValueError):
             return None
+
+
+def _exited_workspace_roots(path: Path, roots: set[Path]) -> set[Path]:
+    """找出声明路径在归并 .. 时离开的冻结根，不访问文件系统。"""
+    parts = path.parts
+    if not roots or ".." not in parts or not path.is_absolute():
+        return set()
+    known = {tuple(map(os.path.normcase, root.parts)): root for root in roots}
+    depths = {len(key) for key in known}
+    prefix = [os.path.normcase(path.anchor)]
+    exited: set[Path] = set()
+    for part in parts[1:]:
+        if part != "..":
+            prefix.append(os.path.normcase(part))
+        elif len(prefix) > 1:
+            # 路径离开此目录时才弹出它，仍保留的前缀已由最终词法路径核对。
+            if len(prefix) in depths and (root := known.get(tuple(prefix))) is not None:
+                exited.add(root)
+            prefix.pop()
+    return exited
 
 
 def _workspace_id(root: Path, identity: tuple[int, int]) -> str:
