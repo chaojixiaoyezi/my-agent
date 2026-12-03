@@ -270,3 +270,49 @@ def test_actual_runtime_closeout_cannot_publish_after_handoff(tmp_path, monkeypa
     assert control.verify_restart_resume(refs) == []
     assert store.wakes.pending_one(wake.wake_signal_id) is not None
     assert not channels.adapter("feishu").sent_messages
+
+
+def test_restart_pause_between_scheduler_and_conversation_claim_returns_original_lease(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation import runtime as runtime_module
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+    from agent_py_agent.agent.settings import AgentConfig
+
+    now = time.time()
+    agent = SimpleAgent(AgentConfig(enable_tools=False, orphan_supervision_interval_seconds=0), tmp_path)
+    store, repository, service = agent.conversation_store, agent.scheduler_repository, agent.scheduler_service
+    thread = store.threads.get_or_create({"canonical_user_id": "owner", "channel": "internal"})
+    repository.create_job(SchedulerJobCreateRequest(
+        name="排空领取", prompt="本轮不应开工", thread_id=thread.thread_id, source_task_id="",
+        schedule={"kind": "every", "every_seconds": 300, "anchor_at": now, "timezone": "UTC"},
+        misfire_grace_seconds=60, skill_refs=[], source_request_id="restart-lease", now=now - 1,
+    ))
+    service.enqueue_ready_runs(now=now)
+    wake, = store.wakes.pending()
+    run_id = wake.metadata["scheduler_run_id"]
+    control = BackgroundShutdown()
+    runtime = BackgroundMainAgentRuntime(agent=agent, store=store)
+    scheduler = BackgroundMainAgentScheduler({"runtime": runtime, "store": store, "scheduler_service": service})
+    original_claim = runtime_module._claim_scheduler_wake
+    claimed = []
+
+    def pause_after_claim(*args, **kwargs):
+        state = original_claim(*args, **kwargs)
+        assert state.claim is not None
+        assert repository.get_active_run(run_id)["status"] == "claimed"
+        claimed.append(state.claim.claim_id)
+        tick = time.monotonic()
+        control.pause_for_restart(deadline=tick, cleanup_deadline=tick + 1)
+        return state
+
+    monkeypatch.setattr(runtime_module, "_claim_scheduler_wake", pause_after_claim)
+    with control.observe(agent.subagents.runtime_db, lane=("owner", thread.thread_id)):
+        assert scheduler.tick_thread(thread.thread_id, now=now) == []
+    assert len(claimed) == 1
+    assert store.wakes.pending_one(wake.wake_signal_id) is not None
+    assert store.claims.load(thread.thread_id) == {}
+    run = repository.get_active_run(run_id)
+    assert run["status"] == "queued"
+    assert not run["claim_id"] and not run["started_at"]
+    history, errors = repository.history(limit=10)
+    assert history == [] and errors == []

@@ -40,6 +40,10 @@ _RESTART_SLICE_EXIT_WAIT_SECONDS = 0.25
 _FINISHED_RECHECK_LIMIT = 8
 
 
+class BackgroundAdmissionClosed(InterruptedError):
+    """排空期间原后台片不再取得下一份执行租约。"""
+
+
 class BackgroundCommitRefused(RuntimeError):
     """当前代已停止接纳提交，调用方保留原续作位置。"""
 
@@ -815,7 +819,7 @@ def model_shutdown_blockers():
 def check_background_admission():
     item = _CURRENT.get()
     if item is not None and (item.owner.stopping or item.owner.restart_paused or item.draining):
-        raise InterruptedError('Gateway已停止接纳新的后台claim')
+        raise BackgroundAdmissionClosed('Gateway已停止接纳新的后台claim')
 
 
 def current_slice_stopping() -> bool:

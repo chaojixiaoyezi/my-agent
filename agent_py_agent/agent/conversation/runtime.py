@@ -89,6 +89,7 @@ from .background_routing import (
     resolve_background_route,
 )
 from .background_shutdown import (
+    BackgroundAdmissionClosed,
     BackgroundCommitRefused,
     background_slice_commit_scope,
     commit_background_slice,
@@ -4769,6 +4770,11 @@ class _BackgroundSchedulerWakeMixin:
             if execution.terminal:
                 return None
             report = execution.report
+        except BackgroundAdmissionClosed:
+            # 调度器可能已领取，原会话执行权尚未开始。交回这一代领取，保留同一 wake。
+            if claim_state.claim is not None:
+                self.scheduler_service.release(claim_state.claim, now=now)
+            return None
         except BackgroundCommitRefused:
             if claim_state.claim is not None and not current_slice_restart_parked():
                 self.scheduler_service.release(claim_state.claim, now=now)
