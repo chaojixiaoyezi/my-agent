@@ -1912,7 +1912,7 @@ CONTRACTS: tuple[ErrorContract, ...] = (
     ErrorContract(
         code="EVENT_SOURCE_BACKPRESSURE", category="resource", retryable=True,
         recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
-        recovery_hint="当前订阅批次的待处理队列或去重回执已满，本次未登记或排入新事件。"
+        recovery_hint="待处理队列或去重回执已满，发生背压的 owner 这一段未登记或排入新事件。"
                       "保留原请求的 message_id、ingress_id、正文及已有的 source_owner_cursor，有界退避重投。"
                       "已受理或达到重投上限时停止重投，按原编号核对回执。",
     ),
