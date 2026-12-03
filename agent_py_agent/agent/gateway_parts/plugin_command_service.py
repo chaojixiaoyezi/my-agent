@@ -110,9 +110,9 @@ def _action_name(text: str) -> str:
 # LLM: 使用原认证中间件裁决角色；无认证模式仅在显式关闭 auth 且监听及对端均为本机时授权，不信任正文 user/channel。
 # 函数用途: 固定管理请求的操作者和权限，并按原 owner 与线程路径组装冷服务。
 def _management(handler, server, body: dict) -> PluginManagement:
+    from ..auth.configuration import _is_loopback_host
     from ..auth.middleware import _handler_peer_ip, _is_loopback_peer
     from .http_handlers import _gateway_control_scope, _request_channel
-    from .http_service import _is_loopback_host
 
     base = server.agent
     middleware = getattr(handler, "_auth_middleware", None)
