@@ -11689,7 +11689,7 @@
       "value": 16000,
       "unit": "字符",
       "category": "上限预算",
-      "description": ""
+      "description": "工具读取及凭据扫描可处理的默认字符数上限。"
     },
     {
       "name": "_CONFIG_PARSE_DIAGNOSTIC_LIMIT",
@@ -11737,7 +11737,7 @@
       "value": 8388608,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "后台维护和留存通道单片可读的默认字节数。"
     },
     {
       "name": "DEFAULT_RETENTION_SCAN_SLICE_ENTRIES",
@@ -11745,7 +11745,7 @@
       "value": 128,
       "unit": "条",
       "category": "其它",
-      "description": "后台维护和留存通道共用的条数、字节数和毫秒预算。"
+      "description": "后台维护和留存通道单片可检查的默认条数。"
     },
     {
       "name": "DEFAULT_RETENTION_SCAN_SLICE_MS",
@@ -11753,7 +11753,7 @@
       "value": 75,
       "unit": "毫秒",
       "category": "其它",
-      "description": ""
+      "description": "后台维护和留存通道单片的默认墙钟预算，单位毫秒。"
     },
     {
       "name": "MODEL_OUTPUT_WINDOW_DIVISOR",

@@ -7,9 +7,11 @@ from functools import lru_cache
 from typing import Any
 
 DEFAULT_COMMAND_ACCESS_MODE = "workspace-write"
-# 后台维护和留存通道共用的条数、字节数和毫秒预算。
+# 后台维护和留存通道单片可检查的默认条数。
 DEFAULT_RETENTION_SCAN_SLICE_ENTRIES = 128
+# 后台维护和留存通道单片可读的默认字节数。
 DEFAULT_RETENTION_SCAN_SLICE_BYTES = 8 * 1024 * 1024
+# 后台维护和留存通道单片的默认墙钟预算，单位毫秒。
 DEFAULT_RETENTION_SCAN_SLICE_MS = 75
 # 模型单次回答的输出上限（含推理），所有模型统一 64K（用户 2026-09-27 要求）；随包 YAML 的 max_tokens 必须同值。
 DEFAULT_MODEL_MAX_TOKENS = 65_536

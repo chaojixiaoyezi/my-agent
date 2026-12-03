@@ -8,6 +8,7 @@ from collections.abc import Callable, Mapping
 from dataclasses import fields
 from functools import lru_cache
 
+# 工具读取及凭据扫描可处理的默认字符数上限。
 DEFAULT_TOOL_READ_MAX_CHARS = 16_000
 
 FEISHU_LOGIN_USERNAME_POLICIES = ("required", "on_unlock", "optional")
