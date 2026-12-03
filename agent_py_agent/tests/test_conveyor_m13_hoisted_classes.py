@@ -10,7 +10,7 @@ _HOISTED_CLASSES = {
     "agent.owner_snapshot_files": ("_WindowsApiInfo", "_WindowsFdModeBasicInfo"),
     "agent.tooling.audit_requests_topic": ("_ScopeOwnersCandidateOwners",),
     "agent.capability.asset_evolution_routes": ("_LiftEvolutionLiteralsLift",),
-    "agent.capability.skill_learning": ("_AdoptCommittedLessonsIsolatedCommittedProposalProxy",),
+    "agent.capability.skill_learning": (),
     "agent.capability.asset_evolution": ("_EvolutionFamilyFingerprintNormalize",),
     "agent.memory_store.daily": ("_QuotaAdmissionContext",),
     "agent.memory_store.candidates": ("_QuotaAdmissionContext",),

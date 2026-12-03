@@ -607,25 +607,34 @@ def test_stage_b_v2_2_three_channels_one_strike_per_task_and_third_strike_rollba
     assert hurt() == 2
     assert store.load_registry().skills[name].maintenance.get("uses_since_hurt", 0) == 0
 
-    # 任务 3：主会话反馈记第 3 击，立即回滚到已证明有效的 v1，不再记第 4 击。
+    # 任务 3：主会话反馈记第 3 击。观察模式先保留原版，自主模式回滚到已证明有效的 v1。
     _activate_main_turn(agent, tmp_path, run_id="run-3", task_id="task-3", request_id="req-3", prev_claim=claim)
     _record_delivery(store, v2, task_id="task-3")
     agent._current_skill_snapshot = agent.skills_service.snapshot_for(force_reload=True)
+    body_before_third_strike = store.skill_path(name).read_bytes()
     agent.config.self_learning_maintenance_mode = third_strike_mode
     third = tool.execute({"action": "ineffective", "skill_id": f"owner:{name}"})
     assert third.ok, third.output
+    # 自主维护回滚后可以清理旧激活的回执，第三击必须在清理前核实。
+    assert hurt() == 3
     if third_strike_mode == "observe":
         assert third.result_envelope["skill_feedback"]["code"] == "THIRD_STRIKE_PENDING"
         pending = store.load_registry().skills[name]
         assert pending.sha256 == v2.sha256 and pending.maintenance["pending_third_strike"]
+        maintain_learning(store, mode="observe", config_provider=lambda: agent.config)
+        observed = store.load_registry().skills[name]
+        assert observed.revision == v2.revision and observed.sha256 == v2.sha256
+        assert observed.maintenance["pending_third_strike"] == pending.maintenance["pending_third_strike"]
+        assert store.skill_path(name).read_bytes() == body_before_third_strike
+        assert hurt() == 3
         agent.config.self_learning_maintenance_mode = "autonomous"
-        maintain_learning(store, mode="autonomous", config_provider=lambda: agent.config)
+        maintain_learning(store, mode="autonomous", config_provider=lambda: agent.config, batch_ms=5_000)
     else:
         assert third.result_envelope["skill_feedback"]["code"] == "ROLLED_BACK"
-    assert hurt() == 3
     current = store.load_registry().skills[name]
     assert current.version == 1 and current.sha256 == v1.sha256
     assert current.maintenance["activation_id"] != identity["activation_id"]  # 回滚产生新的激活身份
+    assert current.maintenance["hurt_count"] == 0 and "pending_third_strike" not in current.maintenance
     assert name not in store.load_registry().blocked_names
 
 
