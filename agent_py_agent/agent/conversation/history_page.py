@@ -1,4 +1,4 @@
-# LLM: 历史页仅倒读同一canonical JSONL，共用store_io完整LF尾界；游标不进入模型、执行状态或Compact，不改正文。
+# LLM: 历史页仅倒读同一canonical JSONL，共用物理LF尾界；游标不进入模型、执行状态或Compact，不改正文。
 #   普通工作片合页，超长工作片按记录边界分段。
 # 模块用途: 按页读取会话（限制每次记录数与累计字节），为历史显示和精确请求原文查找提供分页；调用方自行按结构化身份筛选。
 
@@ -10,10 +10,10 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from ..common.json_io import complete_jsonl_end
 from ..runtime_errors import DataCorruptionError
 from .message_scan import MessageReadDeferred, TranscriptReader, transcript_manifest
 from .models import MessageLogEntry
-from .store_io import complete_jsonl_end
 
 
 # LLM: 显示分组只依据持久身份字段；正文、时间和任务名称不得成为分组依据。

@@ -640,8 +640,7 @@ class _CompactIndexPageSourceIdentity:
 #   这段字节不稳定，不能算进锁外扫描的前缀，只能在提交阶段的锁内原样接上。锁内只做 stat 与有界倒读，持锁极短。
 # 函数用途: 在共享追加锁内记下源文件身份与完整行前缀长度，作为分拍压缩的源代次；文件不存在返回 None。
 def _complete_lines_generation(target: Path) -> list[int] | None:
-    from ..common.json_io import locked_json_path
-    from ..conversation.store_io import complete_jsonl_end
+    from ..common.json_io import complete_jsonl_end, locked_json_path
 
     with locked_json_path(target):
         try:

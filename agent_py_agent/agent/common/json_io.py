@@ -18,7 +18,7 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Protocol
+from typing import Any, BinaryIO, Protocol
 
 from ..observability.gateway_exec_stall import mark_wait, restore_wait
 from . import cache_freshness, text_file_window
@@ -272,6 +272,22 @@ def jsonl_lines(text: str) -> tuple[str, ...]:
 def jsonl_line_count(text: str) -> int:
     """在分配记录和诊断对象前按 JSONL 物理 LF 边界计数。"""
     return text.count("\n") + int(bool(text) and not text.endswith("\n"))
+
+
+def complete_jsonl_end(handle: BinaryIO, size: int) -> int:
+    """在已打开的描述符上分块倒读，返回快照内最后一个物理 LF 后的字节偏移。"""
+    position = size
+    while position:
+        step = min(position, 65536)
+        position -= step
+        handle.seek(position)
+        block = handle.read(step)
+        if len(block) != step:
+            raise OSError("canonical transcript truncated during snapshot")
+        index = block.rfind(b"\n")
+        if index >= 0:
+            return position + index + 1
+    return 0
 
 
 # LLM: 读 JSONL 文件也必须走同一条边界规则；调用方拿到的是记录列表，不是"文本行"。
@@ -659,7 +675,6 @@ def append_private_jsonl_records_unlocked(path: Path, records: list[dict[str, ob
 # LLM: 调用方持原锁；缺失/链接不动，其余打开错误原样上抛；完整对象补LF，半行先0600留档再截回末个LF刷盘。
 # 函数用途: 与 store_messages._seal_torn_jsonl_tail 同算法封住崩溃残尾；按大小预记偏移的调用方须先封再量。
 def seal_private_jsonl_tail_unlocked(path: Path, *, before_repair: Callable[[int, Path | None, int], None] | None = None) -> str:
-    from ..conversation.store_io import complete_jsonl_end
     try:
         handle = os.fdopen(os.open(path, os.O_RDWR | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_BINARY", 0)), "r+b", buffering=0)
     except FileNotFoundError:

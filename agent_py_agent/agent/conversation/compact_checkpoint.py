@@ -18,6 +18,7 @@ from typing import TYPE_CHECKING
 from ..common.json_io import (
     _sync_parent_directory,
     append_private_jsonl_records_unlocked,
+    complete_jsonl_end,
     locked_json_path,
 )
 from ..common.nofollow_fs import (
@@ -31,7 +32,7 @@ from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
 from .compact_tool_identity import compact_tool_refs
 from .message_replay import message_rows_iterator
 from .models import ConversationThread, MessageLogEntry
-from .store_io import _touch_node, complete_jsonl_end
+from .store_io import _touch_node
 
 logger = logging.getLogger(__name__)
 

@@ -15,7 +15,11 @@ from itertools import takewhile
 from pathlib import Path
 from typing import Any, TypeVar
 
-from ..common.json_io import append_private_jsonl_records_unlocked, locked_json_path
+from ..common.json_io import (
+    append_private_jsonl_records_unlocked,
+    complete_jsonl_end,
+    locked_json_path,
+)
 from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
 from ..gateway_parts import request_event_hub
 from ..gateway_parts.io import (
@@ -45,7 +49,6 @@ from .models import (
     new_id,
 )
 from .store_io import (
-    complete_jsonl_end,
     iter_jsonl_tail_lines,
     json_row,
     jsonl_error,

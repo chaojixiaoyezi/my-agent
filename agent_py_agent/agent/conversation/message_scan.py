@@ -21,7 +21,7 @@ from uuid import uuid4
 from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
-from ..common.json_io import locked_json_path
+from ..common.json_io import complete_jsonl_end, locked_json_path
 from ..common.nofollow_fs import (
     NoFollowPathError,
     file_descriptor_change_ns,
@@ -32,7 +32,7 @@ from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
 from . import transcript_generation
 from .display_checkpoint import is_display_checkpoint
 from .models import MessageLogEntry
-from .store_io import ImmutableIndexNodeMissing, complete_jsonl_end
+from .store_io import ImmutableIndexNodeMissing
 from .transcript_position_index import transcript_derived_paths
 
 logger = logging.getLogger(__name__)
