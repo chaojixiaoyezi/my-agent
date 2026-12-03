@@ -262,7 +262,7 @@ def test_script_lease_late_probe_waits_for_original_group_and_known_descendants(
     monkeypatch.setattr(script_runner, '_script_group_gone', lambda pid: disappearance['group'])
     monkeypatch.setattr(registry_module, '_process_instance_terminated',
                         lambda pid, birth: (pid, birth) == (71, 'original') and disappearance['descendant'])
-    cleanup = {'termination': {'unresolved_pids': [71],
+    cleanup = {'termination': {'tree_observation_complete': True, 'unresolved_pids': [71],
                                'unresolved_instances': [{'pid': 71, 'birth_token': 'original'}]}}
     script_runner._record_script_lease_exit(lease, process, cleanup)
     assert not lease.exit_confirmed and not lease.exit_probe()

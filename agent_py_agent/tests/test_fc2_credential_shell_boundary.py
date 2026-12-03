@@ -9,6 +9,7 @@ import shlex
 import shutil
 import stat
 import subprocess
+import sys
 import threading
 import time
 import uuid
@@ -1081,7 +1082,12 @@ def test_registered_scripts_action_run_with_credential_ref_and_artifact_gate(tmp
         env_data = run_ok.result_envelope
         assert env_data["output_data"]["digest"] == hashlib.sha256(card_secret.encode()).hexdigest()
         assert "[REDACTED]" in env_data["output_data"]["echo_check"]
-        assert env_data["credential_execution"]["cleanup_confirmed"] is True
+        credential_cleanup = env_data["credential_execution"]
+        assert credential_cleanup["fd_closed"] and credential_cleanup["scratch_cleaned"]
+        assert credential_cleanup["process_tree_reaped"] is (sys.platform != "darwin")
+        assert credential_cleanup["cleanup_confirmed"] is (sys.platform != "darwin")
+        if sys.platform == "darwin":
+            assert env_data["process_cleanup_observation"]["admission_scope_state"] == "closed_empty"
         _assert_zero_secret_hits(run_ok.output, (card_secret,))
         _assert_zero_secret_hits(env_data, (card_secret,))
         published_dir = Path(env_data["output_dir"])
