@@ -35,6 +35,7 @@ from ..common.fd_wait import fd_ready
 from ..common.process_spawn import SpawnPopen
 from ..concurrency.daemon_executor import DurableDaemonThreadPoolExecutor
 from ..contracts.gates.command_policy import evaluate_command_policy
+from ..io.process_pipe_pump import watch_native_reads
 from .models import (
     BaseTool,
     CommandInputPolicy,
@@ -51,7 +52,6 @@ from .models import (
     ToolRuntimePolicy,
     TrustedParameterBinding,
 )
-from .process_pipe_pump import watch_native_reads
 from .process_registry import (
     ProcessTerminationReceipt,
     terminate_process_tree,
