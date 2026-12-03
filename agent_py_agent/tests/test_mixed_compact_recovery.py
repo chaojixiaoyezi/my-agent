@@ -143,11 +143,11 @@ def test_preflight_mixed_recovery_reaches_healthy_target_with_retired_runtime_fa
     seen, initial_tokens = [], []
     original_projection = recovery_core._candidate_projection
 
-    def observe(material, override=None):
-        value = original_projection(material, override)
+    def observe(model_agent, material, tokens=None):
+        value = original_projection(model_agent, material, tokens)
         seen.append(value)
-        if override is not None:
-            initial_tokens.append(override)
+        if tokens is not None:
+            initial_tokens.append(tokens)
         return value
 
     monkeypatch.setattr(recovery_core, "_candidate_projection", observe)
