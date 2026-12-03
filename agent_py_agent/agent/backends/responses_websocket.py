@@ -9,7 +9,6 @@
 #   （TLS/升级握手，response.create 还没发出）照 SSE 归 first_event，交给回合层退避重试，不落 provider_declared；
 #   回复完成前断开（含发送 response.create 时断开，阶段 send_request）抛可恢复的 ProviderTransientError（文本带阶段、
 #   连接/发送后秒数和关闭码，供排查），交给上层模型重试；不让库的原始关闭异常漏到上层。
-#   实验发送许可不支持（拒绝发送）。
 #   与官方 Codex 一致不主动发心跳 ping，只自动回应服务端 ping（09-30 审计：49 次里 2 次在 23–24 秒中途断开，紧跟客户端
 #   第 20 秒的 ping）。改动须同步 test_responses_websocket。
 #   recv的2秒超时只作兜底，取消仍由当前物理连接close_socket即时唤醒；干净终态先归还请求租约再回会话池。
@@ -124,8 +123,6 @@ def iter_responses_websocket(request: GatewayRequest, *, provider_id: str = "", 
 
 def _iter_responses_websocket(request: GatewayRequest, *, provider_id: str, idle_ttl_seconds: float,
                               max_idle: int) -> Iterator[str]:
-    if request.send_permit is not None:
-        raise ValueError("WebSocket 传输不支持实验发送许可，未发送请求。")
     if "previous_response_id" in request.payload:
         raise ValueError("previous_response_id 只能由本次会话连接的完整历史锚点生成。")
     check_current_provider_retry_start()

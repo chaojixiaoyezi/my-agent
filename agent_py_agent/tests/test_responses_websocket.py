@@ -1,6 +1,6 @@
 """ChatGPT 订阅 Responses 的 WebSocket 传输：订阅账号走 WebSocket、其它登录走 SSE；事件原样交给 collect_response；
 握手失败沿 HTTP 同一分类与重试；握手阶段的超时（TLS/升级握手，response.create 还没发出）照 SSE 归 first_event 并交给
-回合层退避重试；中途断开是可恢复错误；空闲超时、用户停止、发送许可拒绝。网络全部用假连接。"""
+回合层退避重试；中途断开是可恢复错误；覆盖空闲超时与用户停止。网络全部用假连接。"""
 import importlib
 import json
 import sys
@@ -208,18 +208,6 @@ def test_transient_handshake_consumes_request_retry_schedule(monkeypatch, schedu
         list(ws.iter_responses_websocket(request(retry_backoff_seconds=schedule, max_retries=max_retries)))
     assert len(attempts) == len(expected_waits) + 1
     assert waits == expected_waits
-
-
-def test_send_permit_is_refused_before_any_connection(monkeypatch):
-    import time
-
-    monkeypatch.setattr(ws, "_connect", lambda req: pytest.fail("有发送许可时不能建连"))
-    from types import SimpleNamespace
-
-    permit = SimpleNamespace(admit=lambda attempt: None)
-    permitted = request(send_permit=permit, max_retries=0, allow_redirects=False, deadline=time.monotonic() + 30)
-    with pytest.raises(ValueError, match="WebSocket 传输不支持实验发送许可"):
-        list(ws.iter_responses_websocket(permitted))
 
 
 def test_only_the_subscription_login_uses_websocket(tmp_path, monkeypatch):

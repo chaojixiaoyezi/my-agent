@@ -3,7 +3,7 @@
 #   16 线程与 128 线程两档、每档共 3 秒计时：计时切成 3 个 16→128→128→16 块（每片 0.5 秒），取各块吞吐比的中位数，
 #   要求它 ≥ 0.8。共享主机的负载漂移与短时尖峰在相邻片上近似相同，被块内对称排列与块间中位数抵消。
 #   GIL 开启（含 3.11、3.12、3.14 默认构建）时跳过。
-#   CASES 只追加不删除：每个 Cure-A 模块把它转换的类型以“零参可调用工厂”登记进来。
+#   每个 Cure-A 模块把仍在使用的类型以“零参可调用工厂”登记进 CASES。
 # 模块用途: 提供 G1 门禁测试与其子进程驱动（python -X gil=0 -m agent_py_agent.tests.ft.test_ft_lock_wait_gate <工厂>）。
 from __future__ import annotations
 
@@ -112,7 +112,6 @@ CASES: list[tuple[str, str]] = [
     ('agent_py_agent.tests.test_conveyor_m08_cure_a_providers.g1_case_provider_model_metadata', 'provider_model_metadata'),
     ('agent_py_agent.tests.test_conveyor_m08_cure_a_providers.g1_case_provider_metadata_options', 'provider_metadata_options'),
     ('agent_py_agent.tests.test_conveyor_m08_cure_a_providers.g1_case_request_token_budget', 'request_token_budget'),
-    ('agent_py_agent.tests.test_conveyor_m08_cure_a_providers.g1_case_provider_send_attempt', 'provider_send_attempt'),
     ('agent_py_agent.tests.test_conveyor_m09_cure_a_tool_dtos.g1_trusted_parameter_binding', 'm09_trusted_parameter_binding'),
     ('agent_py_agent.tests.test_conveyor_m09_cure_a_tool_dtos.g1_tool_model_hints', 'm09_tool_model_hints'),
     ('agent_py_agent.tests.test_conveyor_m09_cure_a_tool_dtos.g1_tool_model_spec', 'm09_tool_model_spec'),

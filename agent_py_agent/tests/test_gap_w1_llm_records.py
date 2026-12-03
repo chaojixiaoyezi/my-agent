@@ -4,6 +4,7 @@ from __future__ import annotations
 import json
 import sqlite3
 import threading
+from contextlib import closing
 from dataclasses import replace
 from itertools import combinations
 from types import SimpleNamespace
@@ -176,6 +177,23 @@ def test_sink_redacts_nested_metadata_bounds_utf8_and_converts_monotonic(tmp_pat
     assert len(huge.encode()) <= records._limits.LLM_RECORDS_METADATA_MAX_BYTES
     assert json.loads(huge)['safe'] == 'ok'
     assert list(host.home_paths.owner_home_dir.iterdir()) == [runtime_db_path(host.home_paths.owner_home_dir)]
+
+
+def test_reader_preserves_retired_decision_experiment_metadata(tmp_path):
+    host = _host(tmp_path)
+    records.make_record_sink(host)(_record(status='failed', error_code='DECISION_SEND_REFUSED'))
+    old_metadata = {'purpose': 'decision', 'input_budget_state': 'reserved', 'send_permit': {'state': 'issued'}}
+    old_json = json.dumps(old_metadata)
+    db_path = runtime_db_path(host.home_paths.owner_home_dir)
+    with closing(sqlite3.connect(db_path)) as conn, conn:
+        conn.execute('UPDATE llm_call_records SET metadata_json=? WHERE call_id=?', (old_json, 'call-1'))
+
+    item, = records.execute(_call(host))['items']
+    assert item['error_code'] == 'DECISION_SEND_REFUSED'
+    assert item['metadata'] == old_metadata
+    with closing(sqlite3.connect(db_path)) as conn:
+        stored_json = conn.execute('SELECT metadata_json FROM llm_call_records WHERE call_id=?', ('call-1',)).fetchone()
+    assert stored_json == (old_json,)
 
 
 @pytest.mark.parametrize(('status', 'error_type', 'expected'), [

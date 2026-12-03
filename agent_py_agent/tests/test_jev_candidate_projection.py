@@ -1,4 +1,4 @@
-"""发给 Jev 的能力候选投影：白名单字段、按转义字节从前往后截、截断计数，以及 jev_wire_bytes.v1 标定下的最坏情况。"""
+"""验证 Jev 能力候选的字段白名单、转义字节上限和实际请求窗口。"""
 import copy
 import json
 
@@ -7,15 +7,15 @@ import pytest
 from agent_py_agent.agent.backends.decision_protocol import DecisionBinding, DecisionRequest
 from agent_py_agent.agent.backends.gateway_helpers import gateway_request_body
 from agent_py_agent.agent.backends.typesafe_decision_wire import (
-    jev_empirical_input_bound,
+    JEV_REQUEST_CONTEXT_TOKENS,
     typesafe_payload,
+    validate_typesafe_request_window,
 )
 from agent_py_agent.agent.capability import decision_recommendation as module
 from agent_py_agent.agent.capability.decision_candidates import (
     SELECTION_INSTRUCTIONS,
     selection_questions,
 )
-from agent_py_agent.agent.contracts.model_call_budget import ModelCallBudgetError
 from agent_py_agent.tests.test_decision_capability_consumer import provider
 from agent_py_agent.tests.test_decision_capability_consumer import surface as surface  # noqa: F401
 from agent_py_agent.tests.test_tool_presentation_projection import (
@@ -94,8 +94,7 @@ def test_provider_member_tools_are_capped_and_counted_like_any_other_field():
     assert projection["truncated"]["description"] == {"fields": 1, "bytes": _wire_bytes(long) - 180}
 
 
-# 标定依据：53 题、state 撑到 4096 字节上限、每题三段文字按上限填满汉字、ref 很长也不上线时，经验上界仍不超过 57,600。
-def test_worst_case_53_questions_fit_jev_wire_bytes_v1_and_54_are_still_refused():
+def test_full_53_candidate_projection_fits_native_request_window():
     text = {field: "满" * (cap // 6) for field, cap in _CAPS.items()}
     rows = [_skill(i, ref="workspace:" + "r" * 200, **text) for i in range(53)]
     questions, projection = selection_questions(rows)
@@ -105,12 +104,8 @@ def test_worst_case_53_questions_fit_jev_wire_bytes_v1_and_54_are_still_refused(
     assert 4096 - 6 < len(gateway_request_body(state)) <= 4096
     binding = DecisionBinding("skill_tool", "owner", "operation", "policy", "candidate")
     payload = typesafe_payload(DecisionRequest(binding, state, questions), "jev-1.13.0")
-    bound = jev_empirical_input_bound(gateway_request_body(payload), payload, point="skill_tool")
-    assert bound.questions == 53 and bound.tokens <= 57_600, bound
-    more, _ = selection_questions(rows + [_skill(53, **text)])
-    bigger = typesafe_payload(DecisionRequest(binding, state, more), "jev-1.13.0")
-    with pytest.raises(ModelCallBudgetError, match="input_bound_out_of_calibration"):
-        jev_empirical_input_bound(gateway_request_body(bigger), bigger, point="skill_tool")
+    assert len(payload["questions"]) == len(rows)
+    validate_typesafe_request_window(payload, JEV_REQUEST_CONTEXT_TOKENS)
 
 
 def test_real_request_sends_shared_instructions_once_and_keeps_host_only_keys_local(surface, monkeypatch):  # noqa: F811

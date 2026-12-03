@@ -19,7 +19,6 @@ from agent_py_agent.agent.backends.provider_backoff import (
     ProviderRetryBlocked,
     ProviderRetryBudgetExpired,
 )
-from agent_py_agent.agent.backends.provider_send_gate import ProviderSendRefused
 from agent_py_agent.agent.backends.request_budget import RequestBudgetExceeded
 from agent_py_agent.agent.llm_scale import model_pricing
 from agent_py_agent.agent.observability.metrics import (
@@ -67,8 +66,7 @@ def _budget_error() -> RequestBudgetExceeded:
     return RequestBudgetExceeded(reason="input_overflow", input_tokens=9, output_ceiling=1, context_window_tokens=8)
 
 
-@pytest.mark.parametrize("error", [ProviderRetryBlocked(3.0), ProviderRetryBudgetExpired(), _budget_error(),
-                                   ProviderSendRefused("permit_missing")])
+@pytest.mark.parametrize("error", [ProviderRetryBlocked(3.0), ProviderRetryBudgetExpired(), _budget_error()])
 def test_pre_send_rejection_types(error: BaseException) -> None:
     assert llm_metrics.is_pre_send_rejection(error)
 

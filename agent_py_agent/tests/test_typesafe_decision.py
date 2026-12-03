@@ -150,7 +150,7 @@ def test_native_adapter_over_real_local_http_records_exact_request_and_response(
         # LLM: 保留实际请求体和路径供断言，返回固定测试响应，不执行请求中的任何内容。
         # 函数用途: 为一次 Jev 协议组合测试提供本地成功响应。
         def do_POST(self):
-            body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+            body = self.rfile.read(int(self.headers["Content-Length"]))
             captured.append((self.path, body, self.headers["Authorization"]))
             encoded = json.dumps(response()).encode()
             self.send_response(200)
@@ -172,7 +172,8 @@ def test_native_adapter_over_real_local_http_records_exact_request_and_response(
             f"http://127.0.0.1:{server.server_port}/v1", "local-test-key", "jev-test"))
         request = DecisionRequest(binding(), {"input": "中文原始材料"}, questions())
         result = backend.decide(request, deadline=time.monotonic() + 2)
-        assert captured == [("/v1/systemone", request.payload("jev-test"), "Bearer local-test-key")]
+        expected_body = json.dumps(request.payload("jev-test")).encode("utf-8")
+        assert captured == [("/v1/systemone", expected_body, "Bearer local-test-key")]
         assert result.usage == {"input_tokens": 120, "output_tokens": 30}
         assert result.answers[0].value == "model-a"
     finally:

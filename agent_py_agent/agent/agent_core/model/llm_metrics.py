@@ -73,7 +73,7 @@ def record_llm_call(
         pass  # 埋点绝不影响 LLM 调用(审计 #19,热路径稳定性第一)
 
 
-# LLM: 只认契约写明"本次未发起请求"的本地拒绝类型：共享退避窗口未放行、供应商重试期限已到、发送许可拒绝、
+# LLM: 只认契约写明"本次未发起请求"的本地拒绝类型：共享退避窗口未放行、供应商重试期限已到、
 #   请求 token 预算无法容纳。其余异常（含取消、超时、传输错误）一律仍按 error 计，宁可多算错误也不藏上游故障。
 #   类型判定只说明"最后这次没发"；同一次调用里更早的物理尝试是否已失败，由调用方另行确认。
 # 函数用途: 判断一次失败的模型调用是否是发送前的本地拒绝（不是供应商/上游错误）。
@@ -81,10 +81,9 @@ def is_pre_send_rejection(error: BaseException | None) -> bool:
     if error is None:
         return False
     from ...backends.provider_backoff import ProviderRetryBlocked, ProviderRetryBudgetExpired
-    from ...backends.provider_send_gate import ProviderSendRefused
     from ...backends.request_budget import RequestBudgetExceeded
 
-    return isinstance(error, (ProviderRetryBlocked, ProviderRetryBudgetExpired, ProviderSendRefused, RequestBudgetExceeded))
+    return isinstance(error, (ProviderRetryBlocked, ProviderRetryBudgetExpired, RequestBudgetExceeded))
 
 
 def _record_tokens(metrics: _LlmMetrics, labels: dict, response: object) -> None:

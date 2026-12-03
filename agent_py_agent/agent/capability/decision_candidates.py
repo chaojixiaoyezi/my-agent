@@ -9,9 +9,8 @@ import json
 from ..backends.decision_protocol import DecisionInputError, decision_json
 from ..tooling.models import TOOL_DISCOVERY_ENTRY_NAMES
 
-# 发给 Jev 的候选文字按请求体实际编码（json.dumps 默认转义，一个汉字 6 字节）计字节，按 jev_wire_bytes.v1 倒推：
-#   53 题、state 不超过 4096 字节、每题三段文字都按上限填满汉字时 C = ceil(B/2) + 256×53 + 1024 = 57,204 ≤ 57,600。
-#   题数更多或插件工具很多时仍由经验上界拒发（input_bound_out_of_calibration），不外推。
+# 候选文字按请求体编码后的字节数截断（默认 JSON 转义，一个汉字占 6 字节）。
+# Jev 请求的整包和单题输入窗口由决策传输适配器检查。
 # Jev 候选名称上限 96 字节：约 16 个汉字或 96 个英文字符，插件组内工具名同用。
 _JEV_CANDIDATE_NAME_MAX_BYTES = 96
 # Jev 候选说明上限 180 字节：约 30 个汉字，插件组内每个工具的说明同用。

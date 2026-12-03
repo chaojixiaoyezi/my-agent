@@ -16,15 +16,9 @@ from typing import Any
 
 from ..backends.transport_timing import PROGRESS_STATUS
 from ..common.fast_dataclass import fast_frozen, fast_replace
-from .model_call_budget import (
-    ModelCallBudgetError,
-    ModelCallInputBudget,
-    ModelCallInputBudgetMethods,
-    ModelCallInputBudgetState,
-)
 from .model_call_latency import MODEL_LATENCY_FIELDS, model_call_latency_facts
 
-# LLM: 本模块是调用、累计用量及显式输入预留的唯一事实源；drain 仅读原弱集/记录/保留令牌，不把逻辑终态当物理退出，普通调用和首个终态保持。
+# LLM: 本模块是调用和累计用量的事实源；drain 仅读原弱集、记录与保留令牌以观察物理退出。
 # 模块用途: 记录模型调用、真实用量与计时和传输事实，按 request/run 统计，并为宿主退出观察提供原对象快照。
 
 # 门槛2 终审边界②(steward seq1622-2): stage 合同单一事实源下沉到账本层。
@@ -538,12 +532,10 @@ def model_call_purpose(record: ModelCallRecord) -> str:
     return "auxiliary" if record.metadata.get("auxiliary") is True else "main"
 
 
-# LLM: 用途分区和显式输入预算附着原 scope 容器；普通累计守原 LRU 配额，预算仅在固定期限前额外保留，不建另一事实源。
-# 类用途: 在原累计账内维护用途总量或宿主显式创建的输入预算。
+# 类用途: 在同一个 scope 内维护累计值和用途分区。
 @dataclass
 class _ModelCallAggregate(_ModelCallTotals):
     retry_logical_call_ids: dict[tuple[str, str], str] = field(default_factory=dict)
-    input_budget: ModelCallInputBudgetState | None = None
     usage_scope_id: str = field(default_factory=lambda: uuid.uuid4().hex)
     purpose_totals: dict[str, _ModelCallTotals] = field(default_factory=lambda: {name: _ModelCallTotals() for name in _PURPOSE_BUCKETS})
 
@@ -708,11 +700,9 @@ class _ModelCallAdmissionRegistry:
 _ADMISSION_REGISTRY = _ModelCallAdmissionRegistry()
 
 
-# LLM: ledger 是唯一调用事实源；显式预算原语不接普通调用，HTTP 观察不充当发送硬门，保留仍沿原 worker 生命周期。
-#   构造即登记进进程准入表（_register_ledger_admission），停机关门后 started 拒绝新调用。
+# LLM: 构造时登记进进程准入表，停机关门后 started 拒绝新调用。
 # 类用途: 线程安全地登记调用及用途用量，并保留仍有物理观察来源的准确记录，避免迟到响应重新打开终态。
-class ModelCallLedger(ModelCallInputBudgetMethods):
-    # LLM: 普通 scope 保持原有界 LRU；实例代次只用于拒绝旧实验重建余额，初始化不建立任何实验容器。
+class ModelCallLedger:
     # 函数用途: 初始化原调用账、累计统计和保留令牌集合，不另建执行池或记账入口。
     def __init__(
         self,
@@ -730,25 +720,6 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
         self._lock = threading.RLock()
         self.ledger_id = uuid.uuid4().hex
         self._admission_ref = _register_ledger_admission(self)
-
-    # LLM: 仅宿主明确新授权建立原累计容器；同编号绝不重置，异进程代次拒绝，普通调用不进入此方法。
-    # 函数用途: 在原模型账中登记固定预算；丢失账本后的旧授权不能重新使用。
-    def begin_input_budget(self, limits: ModelCallInputBudget) -> dict:
-        if not isinstance(limits, ModelCallInputBudget) or limits.ledger_id != self.ledger_id:
-            raise ModelCallBudgetError("budget_ledger_mismatch")
-        with self._lock:
-            key = ("input_budget", limits.budget_id)
-            aggregate = self._scope_aggregates.get(key)
-            if aggregate is not None:
-                if aggregate.input_budget is None or aggregate.input_budget.limits != limits:
-                    raise ModelCallBudgetError("budget_conflict")
-                return aggregate.input_budget.snapshot(float(self.context.now()))
-            if float(self.context.now()) >= limits.deadline:
-                raise ModelCallBudgetError("budget_expired")
-            state = ModelCallInputBudgetState(limits)
-            self._scope_aggregates[key] = _ModelCallAggregate(input_budget=state)
-            self._trim_scope_aggregates()
-            return state.snapshot(float(self.context.now()))
 
     # LLM: 只保留已经存在的 call；caller 和 worker 可各持令牌，各自 finally 释放，worker 总量沿原 bounded 准入限制。
     # 函数用途: 立即为准确调用登记一个保留句柄，避免正常裁剪先于逻辑收尾或物理退出。
@@ -1134,20 +1105,14 @@ class ModelCallLedger(ModelCallInputBudgetMethods):
         self._trim_scope_aggregates()
         return tuple(aggregates)
 
-    # LLM: 普通 scope 保持原 LRU；原输入预算在固定期限前保留，包括撤销态，避免裁剪后同编号重建额度。
-    #   有保留令牌的调用、以及还没结束（started/first_token）的调用，所属 request/run 的累计容器都不淘汰：
+    # LLM: 有保留令牌和仍活跃的调用保留所属 request/run 的累计容器：
     #   否则长调用收尾时会落进一个新建的空容器，这次请求的用量与状态计数就丢了。
-    # 函数用途: 清理历史累计容器，同时保留物理调用来源、进行中调用及尚未过期的显式预算原账。
+    # 函数用途: 清理历史累计容器，同时保留物理调用来源和进行中调用。
     def _trim_scope_aggregates(self) -> None:
         max_scopes = max(2, max(1, int(self.options.max_records)) * 2)
         if len(self._scope_aggregates) <= max_scopes:
             return
-        budgets = {key: aggregate.input_budget for key, aggregate in self._scope_aggregates.items()
-                   if aggregate.input_budget is not None}
-        keep = set(tuple(key for key in self._scope_aggregates if key not in budgets)[-max_scopes:])
-        if budgets:
-            now = float(self.context.now())
-            keep.update(key for key, budget in budgets.items() if now < budget.limits.deadline)
+        keep = set(tuple(self._scope_aggregates)[-max_scopes:])
         for call_id in self._retained_calls:
             keep.update(_model_call_scope_keys(self._require_record(call_id)))
         keep.update(_live_open_scope_keys(self._records, float(self.context.now()), self.options.open_call_stale_seconds))

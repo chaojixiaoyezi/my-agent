@@ -21,9 +21,8 @@ _STRICT_JSON_MAX_DEPTH = 64
 
 
 # LLM: 仅校验新增显式限制，不重解释既有普通模型配置；发网前统一拒绝布尔、非有限数、溢出数和非法计数。
-# 带 send_permit 的请求必须零重试、禁止重定向并有绝对期限，许可须可调用 admit；无许可请求不受影响。
-# 池须有 checkout/checkin；只有显式允许重试的池可使用普通请求策略，发送许可仍保持严格限制。
-# 函数用途: 检查严格 HTTP 信封，避免无效 deadline、重试值或放宽的许可请求导致意外发送。
+# 池须有 checkout/checkin；只有显式允许重试的池可使用普通请求策略。
+# 函数用途: 检查严格 HTTP 信封，避免无效期限、重试次数和连接池策略导致意外发送。
 def validate_request_limits(request: GatewayRequest) -> None:
     deadline = request.deadline
     if deadline is not None:
@@ -39,10 +38,6 @@ def validate_request_limits(request: GatewayRequest) -> None:
     response_bytes = request.max_response_bytes
     if response_bytes is not None and (type(response_bytes) is not int or response_bytes < 1):
         raise ValueError("max_response_bytes 必须是大于等于 1 的整数")
-    permit = getattr(request, "send_permit", None)
-    if permit is not None and (not callable(getattr(permit, "admit", None)) or request.max_retries != 0
-                               or request.allow_redirects is not False or deadline is None):
-        raise ValueError("带发送许可的请求必须零重试、禁止重定向并有绝对期限")
     pool = getattr(request, "connection_pool", None)
     if pool is not None:
         if not callable(getattr(pool, "checkout", None)) or not callable(getattr(pool, "checkin", None)):

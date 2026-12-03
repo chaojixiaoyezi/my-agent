@@ -37,10 +37,6 @@ from agent_py_agent.agent.backends.openai_chat import (
     _OpenAIGenerateRequest,
     _StreamObservers,
 )
-from agent_py_agent.agent.backends.provider_send_gate import (
-    ProviderSendAttempt,
-    ProviderSendRefused,
-)
 from agent_py_agent.agent.backends.request_budget import RequestBudgetExceeded, RequestTokenBudget
 from agent_py_agent.agent.backends.responses import OpenAIResponsesBackend, _GenerationObserver
 from agent_py_agent.agent.backends.responses_wire import _CollectedResponse, message_items
@@ -77,10 +73,6 @@ def g1_case_provider_metadata_options():
 
 def g1_case_request_token_budget():
     return lambda: RequestTokenBudget(128, 512, 8192, 2048, True)
-
-
-def g1_case_provider_send_attempt():
-    return lambda: ProviderSendAttempt("POST", "https://example.invalid", "digest", "model", 0)
 
 
 def _hash_outcome(instance):
@@ -134,13 +126,6 @@ def _hash_outcome(instance):
              "safety_tokens": 2048, "shared_window": True},
             {"server_managed_output": True},
             id="request-token-budget",
-        ),
-        pytest.param(
-            ProviderSendAttempt,
-            {"method": "POST", "url": "https://example.invalid", "body_sha256": "digest",
-             "model": "model", "attempt": 0},
-            {"attempt": 1},
-            id="provider-send-attempt",
         ),
     ],
 )
@@ -207,7 +192,6 @@ def test_provider_dto_matches_plain_dataclass(cls, required, updates, monkeypatc
         (AnthropicCompatibleBackend, HttpBackend),
         (OpenAIResponsesBackend, OpenAICompatibleBackend),
         (_CollectedResponse, dict),
-        (ProviderSendRefused, RuntimeError),
         (RequestBudgetExceeded, ValueError),
     ],
 )

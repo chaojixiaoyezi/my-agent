@@ -321,12 +321,6 @@ def test_all_pools_require_both_callables(retrying, missing):
                  allow_redirects=False, deadline=time.monotonic() + 1)
 
 
-def test_main_pool_does_not_relax_send_permit_requirements():
-    with pytest.raises(ValueError, match="发送许可"):
-        _request(SimpleNamespace(url="http://127.0.0.1"), transport.main_connection_pool(4),
-                 send_permit=SimpleNamespace(admit=lambda attempt: None))
-
-
 @pytest.mark.parametrize("name", ["openai_compatible", "anthropic_compatible", "openai_responses"])
 def test_factory_wires_capacity_and_reuses_the_registry_object(name):
     config = AgentConfig()

@@ -31,7 +31,6 @@ from ..backends.errors import (
 from ..backends.gateway_helpers import provider_attempt_observer
 from ..backends.gateway_request_limits import remaining_deadline_seconds
 from ..backends.provider_headers import provider_runtime_scope
-from ..backends.provider_send_gate import ProviderSendRefused
 from ..concurrency.interrupt import InterruptHandle, is_interrupted
 from ..contracts.model_call_ledger import (
     TIMEOUT_STAGES,
@@ -235,13 +234,10 @@ def _record_error(
 
 
 # LLM: 分类依据异常类型及 bounded 固定 reason，不解析错误文案、URL 或模型正文，不产生重试或恢复动作。
-# 发送许可拒绝单独成码，账本据此与供应商失败区分，且不进入连接退避。
 # 函数用途: 为决策失败生成可安全落账的错误代码。
 def _error_code(exc: BaseException) -> str:
     if isinstance(exc, (InterruptedError, KeyboardInterrupt, SystemExit)):
         return "DECISION_CANCELLED"
-    if isinstance(exc, ProviderSendRefused):
-        return "DECISION_SEND_REFUSED"
     if isinstance(exc, BoundedCallBusyError):
         return "DECISION_RESOURCE_BUSY" if exc.reason == "resource_busy" else "DECISION_CAPACITY_EXHAUSTED"
     if isinstance(exc, DecisionInputError):

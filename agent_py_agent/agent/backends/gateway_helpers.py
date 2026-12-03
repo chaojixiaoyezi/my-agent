@@ -61,7 +61,6 @@ from .provider_backoff import (
     provider_first_event_callback,
     provider_transport_scope,
 )
-from .provider_send_gate import provider_send_attempt
 from .request_scope import ProviderLease, acquire_provider_request, release_provider_response
 from .transport_timing import (
     PROGRESS_STATUS,
@@ -213,8 +212,6 @@ class GatewayRequest:
     # 空序列沿用锚点退避，显式序列只属于这一请求，不改变严格零重试。
     retry_backoff_seconds: tuple[float, ...] = ()
     max_response_bytes: int | None = None
-    # 实验发送许可：存在时每次物理发送前由 _gateway_request_attempt 硬门复核；None 保持原请求合同与字节。
-    send_permit: Any | None = field(default=None, repr=False, compare=False)
     # 长连接池（keepalive_transport.KeepAlivePool）：存在时复用已建好的连接，只允许零重试、禁止重定向、有绝对期限的严格请求；
     # None 保持原 urllib 路径（每次新建连接、Connection: close），字节与行为不变。
     connection_pool: Any | None = field(default=None, repr=False, compare=False)
@@ -1033,7 +1030,7 @@ class _ProviderOpenAdmission:
             lease.release()
 
 
-# LLM: 名额申请在 started、发送许可和分段计时之前；队列失败没有物理尝试，发送前拒绝与重试出口均归还本票据。
+# LLM: 名额申请在 started 和分段计时之前；队列失败没有物理尝试，发送前拒绝与重试出口均归还本票据。
 # 函数用途: 只在配置非零时先排队，再执行原 HTTP 尝试；成功响应继续持有同一名额。
 def _gateway_admitted_attempt(request: GatewayRequest, attempt: int, last_attempt: int):
     lease = acquire_provider_request(request, _emit_provider_queue)
@@ -1050,16 +1047,12 @@ def _gateway_admitted_attempt(request: GatewayRequest, attempt: int, last_attemp
 
 
 # LLM: 每次物理 open 都发布观察事实；显式重试合并无定位 400 与网络重试，严格错误正文也不能绕过 deadline/大小上限。
-# 带发送许可时，硬门位于最终字节与期限复核之后、started 遥测与任何 DNS/连接之前，不包 try/except。
 # 观察者开启分段计时时，计时器在 started 前创建（建连阶段从此刻起算），每个尝试事件附当时的阶段快照。
 # Responses可选响应头观察者只接收宿主响应头；失败不改变请求或重试，默认None保持其它协议不变。
 # 函数用途: 在准入完成后发送一次连接及响应头请求，登记真实失败或有限退避，不重放半截正文。
 def _gateway_request_attempt(request: GatewayRequest, attempt: int, last_attempt: int, *, provider_lease=None):
     remaining_deadline_seconds(request.deadline)
     req = _urllib_request(request)
-    if request.send_permit is not None:
-        # 许可拒绝抛 ProviderSendRefused（不属于下面的网络异常族）；观察者抛错也无法越过这一步。
-        request.send_permit.admit(provider_send_attempt(req, request.payload, attempt))
     attempt_id = f"provider-http:{time.time_ns()}:{attempt + 1}"
     base_event = {
         "attempt_id": attempt_id,

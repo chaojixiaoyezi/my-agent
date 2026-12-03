@@ -395,7 +395,7 @@ def test_silent_input_control_requires_exact_source_and_reason(reason, source, s
 
 @pytest.mark.parametrize('failure', ['cancelled_response', 'budget', 'code_error'])
 def test_input_expression_does_not_reinterpret_control_budget_or_code_failure(tmp_path, failure):
-    from agent_py_agent.agent.contracts.model_call_budget import ModelCallBudgetError
+    from agent_py_agent.agent.backends.request_budget import RequestBudgetExceeded
 
     world = _queued_input(tmp_path, 'user')
     generate = world.backend.generate
@@ -406,7 +406,8 @@ def test_input_expression_does_not_reinterpret_control_budget_or_code_failure(tm
         response = generate(prompt, on_chunk, **kwargs)
         if world.backend.calls == 2:
             if failure == 'budget':
-                raise ModelCallBudgetError('synthetic_budget_rejected')
+                raise RequestBudgetExceeded(reason='input_overflow', input_tokens=9, output_ceiling=1,
+                                            context_window_tokens=8)
             if failure == 'code_error':
                 raise RuntimeError('synthetic code failure')
             return ModelResponse(text='', backend=world.backend.name, runtime_status='cancelled',
