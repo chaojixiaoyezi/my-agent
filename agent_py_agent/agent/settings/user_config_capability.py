@@ -29,6 +29,7 @@ from .netns_egress_config import (
     NetnsEgressConfigError,
     netns_env_source,
 )
+from .new_owner_network_defaults import NETWORK_DEFAULTS_DOCUMENT, template_config_value
 
 # 生效时机（如实报告，不夸大）
 EFFECT_NEXT_SESSION = "next_session"
@@ -447,11 +448,6 @@ def _deployment_config_fact(spec: object, config: object | None) -> dict[str, ob
 #   值按 #195 network 块的 JSON 写法展示（与管理接口、agent_config.yaml 同一写法）；展示路径用模板，不暴露宿主私有位置。
 # 函数用途: 投影新 owner 网络默认模板的生效值、来源和唯一写入口。
 def _network_template_config_fact(spec: object, config: object | None) -> dict[str, object]:
-    from ..user_space.new_owner_network_defaults import (
-        NETWORK_DEFAULTS_DOCUMENT,
-        template_config_value,
-    )
-
     effective, source = template_config_value(config, spec.key)
 
     def shown(value: object) -> str:

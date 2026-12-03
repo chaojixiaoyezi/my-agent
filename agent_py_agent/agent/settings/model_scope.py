@@ -14,6 +14,7 @@ from dataclasses import asdict, dataclass, field
 from typing import TypedDict
 
 from .defaults import config_value_or_default
+from .owner_permission_config import permission_config
 
 _BINDINGS: ContextVar[dict | None] = ContextVar("model_profile_bindings", default=None)
 _CACHE_LOCK = threading.Lock()
@@ -187,8 +188,6 @@ def _raw_instance_backend(agent: object):
 def prepare_model_dependencies(agent: object, model_config: object, *, inherited: bool = False) -> ModelScopeDependencies | None:
     if not isinstance(getattr(type(agent), "config", None), ModelScopedAttribute):
         return None
-    from ..user_space.approval_mode import permission_config
-
     config = permission_config(model_config, agent.home_paths, inherited=inherited)
     prompts = copy(agent.prompts)
     prompts.config = config

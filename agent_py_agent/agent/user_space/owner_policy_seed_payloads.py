@@ -4,6 +4,9 @@ from __future__ import annotations
 
 """Owner 权限、配额、Memory retention、Skill 与工具策略默认值。"""
 
+from ..settings.owner_permission_config import default_tool_policy_payload
+
+
 # LLM: 权限 seed 只定义通用边界，不从提示词或用户正文推导例外。
 # 函数用途: 返回新 owner 的默认文件、网络、shell 和子代理权限。
 def default_permissions_payload() -> dict[str, object]:
@@ -75,15 +78,6 @@ def default_skill_policy_payload() -> dict[str, object]:
         "enabled_sources": ["owner", "workspace", "shared", "builtin"],
         "enabled_shared_skills": [],
         "disabled_skills": [],
-    }
-
-
-# LLM: 禁用表和可选 permission_mode 同属唯一 owner 工具策略；无选择时保持部署行为，模式只能由用户控制入口设置。
-# 函数用途: 返回新用户的默认工具策略，不赋予全权限或自动取消本人确认。
-def default_tool_policy_payload() -> dict[str, object]:
-    return {
-        "schema_version": "tool-policy.v1",
-        "disabled_tools": [],
     }
 
 

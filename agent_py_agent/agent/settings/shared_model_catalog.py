@@ -12,7 +12,6 @@ from uuid import UUID, uuid4
 
 from ..common.json_io import locked_json_path, write_json_file_atomic_unlocked
 from ..contracts.owner_access import is_permission_admin
-from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from .model_provider_schema import ModelProfileError, resolved_model, validate_catalog_generation
 
 _SCHEMA = "shared_model_catalog.v2"
@@ -72,9 +71,8 @@ def _read_catalog(home: object) -> dict:
 def _admin_profiles_path(home: object) -> Path:
     from .model_profiles import model_profiles_path
 
-    owner = resolve_owner_home(home.root, OwnerIdentity.local_main())
-    identity = SimpleNamespace(config_dir=home.config_dir, owner_provider=owner.identity.provider,
-                               owner_kind=owner.identity.owner_kind, owner_id=owner.owner_id)
+    identity = SimpleNamespace(config_dir=home.config_dir, owner_provider="local",
+                               owner_kind="main", owner_id="local/main")
     return model_profiles_path(identity)
 
 

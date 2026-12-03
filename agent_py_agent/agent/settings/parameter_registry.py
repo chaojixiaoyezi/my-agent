@@ -33,6 +33,7 @@ from .config_field_metadata import metadata_keys
 from .config_io import yaml_trailing_comment
 from .defaults import config_value_or_default, effective_max_output_tokens
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
+from .new_owner_network_defaults import template_config_value
 from .parameter_metadata import _range_text, field_readers, ranges, unit_for_key
 from .user_config_capability import (
     BOUNDARY_KEYS,
@@ -338,8 +339,6 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
             return "unknown"
         return getattr(snapshot, spec.key.removeprefix("netns_"))
     if spec.key in NEW_OWNER_NETWORK_TEMPLATE_KEYS:
-        from ..user_space.new_owner_network_defaults import template_config_value
-
         return template_config_value(config, spec.key)[0]
     if spec.source in {SOURCE_AGENT, SOURCE_MODEL_PROFILE}:
         return getattr(config, spec.key, spec.default) if config is not None else spec.default
