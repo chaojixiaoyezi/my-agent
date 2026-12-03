@@ -607,8 +607,9 @@ def test_owner_maintenance_advances_runtime_phases_past_deferred_oversized_recei
 
     monkeypatch.setattr(archive, '_receipt_scan_entries', ordered_entries)
     state = {}
-    # 每个终态可独占一片，另外留出超大件、两个运行时目录和最终结算各一片。
-    for tick in range(len(followers) + 4):
+    # 同一绝对截止可能把定位提交与原件复核拆在两拍。每条各给两拍，
+    # 另外保留超大件、两个运行时目录与最终结算的原有拍数。
+    for tick in range(2 * len(followers) + 4):
         result = run_owner_retention_if_due(home, now=2_000_000 + tick, include_global_indexes=False,
                                             quota_max_entries=4096, quota_max_ms=1000)
         assert result.ran
