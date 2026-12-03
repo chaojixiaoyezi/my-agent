@@ -30,7 +30,7 @@ from ..common.capacity_profile import (
 )
 from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
 from .config_io import yaml_trailing_comment
-from .defaults import effective_max_output_tokens
+from .defaults import config_value_or_default, effective_max_output_tokens
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
 from .parameter_metadata import _range_text, field_readers, metadata_keys, ranges, unit_for_key
 from .user_config_capability import (
@@ -433,7 +433,7 @@ def _compact_output_reserve(config: object) -> dict[str, object]:
     safe = _ConfigWithValue(_ConfigWithValue(config, "api_key", ""), "model_auth_ref", {})
     backend = get_backend(str(getattr(config, "model_backend", "") or ""), safe)
     # 只保留是否由服务端管理输出这一公开事实，不读取或复制凭据引用。
-    if (getattr(config, "model_auth_ref", None) or {}).get("mode") == "chatgpt":
+    if (config_value_or_default(config, "model_auth_ref") or {}).get("mode") == "chatgpt":
         backend.auth_ref = {"mode": "chatgpt"}
     return {
         "basis": "configuration_preview",

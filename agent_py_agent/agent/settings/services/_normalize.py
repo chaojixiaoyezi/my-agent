@@ -18,14 +18,7 @@ import re
 from dataclasses import fields
 from functools import cache
 
-from ...backends.model_request_capabilities import THINKING_REQUIREMENTS
-from ...backends.reasoning_control import (
-    REASONING_CONTROLS,
-    REASONING_LEVELS,
-    REASONING_UPDATE_ITEM_MODES,
-)
 from ...backends.sampling import validate_top_p
-from ...backends.structured_output_mode import STRUCTURED_OUTPUT_MODES
 from ...path_access_policy import normalize_path_access_mode
 from ..defaults import default_agent_config
 from ..model_provider_schema import ModelProfileError, parse_temperature

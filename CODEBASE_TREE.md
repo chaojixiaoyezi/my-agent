@@ -1,3 +1,12 @@
+## R9 Batch 4 配置、工具与生命周期合同
+
+```text
+agent_py_agent/agent/contracts/
+`-- errors/                   # 按域维护错误码、处置动作和引导，统一拒绝重复码
+```
+
+配置字段元数据生成参数回执、写入权限、校验与生效时机。`error_taxonomy.py` 保留原公共读取入口。`protocol_status.py` 是子代理生命周期状态的权威。`tooling/models.py` 的声明驱动已注册工具的写范围、审批前核验和流式中止。
+
 ## R9 Batch 4 通用架构收敛
 
 ```text
