@@ -1,5 +1,5 @@
 # LLM: 使用临时队列与替身worker校验准入容量和公平性，不启动真实Gateway；显式配置不被默认值覆盖。
-# 模块用途: 回归同会话串行、单用户与全局容量及缺省50的兼容边界。
+# 模块用途: 回归同会话串行、单用户与全局容量及配置缺省。
 """三层准入(同会话顺序 + 每用户小坑 + 全局大坑)及派发公平性。"""
 
 from __future__ import annotations
@@ -11,6 +11,7 @@ from pathlib import Path
 import pytest
 from agent.gateway_parts import request_worker as rw
 from agent.gateway_parts.paths import GatewayPaths
+from agent.settings.defaults import default_agent_config
 
 
 def _paths(tmp_path: Path) -> GatewayPaths:
@@ -185,8 +186,6 @@ class TestDispatchPending:
         assert rw.dispatch_pending_requests(paths, limits, submit) == 1
         assert submitted[-1][0] == "r1"
 
-    # LLM: 缺省和非法字段统一50/500，显式上限仍按配置消费。
-    # 函数用途: 防止单用户默认回退悄悄变回8。
     def test_limits_from_config_defaults_and_bad_values(self):
         class Cfg:
             gateway_user_inflight_limit = 8
@@ -200,7 +199,10 @@ class TestDispatchPending:
             gateway_global_inflight_limit = 0
 
         fallback = rw.AdmissionLimits.from_config(Bad())
-        assert (fallback.user_inflight, fallback.global_inflight) == (50, 500)
+        defaults = default_agent_config()
+        assert (fallback.user_inflight, fallback.global_inflight) == (
+            defaults.gateway_user_inflight_limit, defaults.gateway_global_inflight_limit
+        )
 
 
 if __name__ == "__main__":

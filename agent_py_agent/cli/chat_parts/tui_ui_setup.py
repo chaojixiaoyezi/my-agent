@@ -11,6 +11,7 @@ from typing import Any
 from prompt_toolkit.mouse_events import MouseButton, MouseEventType
 
 from ...agent.common.opaque_id import validate_opaque_id
+from ...agent.settings.defaults import config_value_or_default
 from .plugin_command_client import PluginCommandClient
 from .rendering import set_tui_output_sink
 from .tui_block_renderer import TuiRenderContext
@@ -105,7 +106,7 @@ def _make_render_context_factory(
     interaction: TuiInteractionState,
     transcript_state: TuiTranscriptModeState,
 ):
-    agent_name = str(getattr(params.agent.config, "agent_name", "my-agent") or "my-agent")
+    agent_name = str(config_value_or_default(params.agent.config, "agent_name") or "my-agent")
     root = getattr(params.agent, "root", "")
     try:
         workspace = str(Path(root)) if root else ""
@@ -545,7 +546,7 @@ def _prepare_tui_app_parts(params: MakeTuiAppParams) -> _TuiAppParts:
     )
     transcript_state = TuiTranscriptModeState(runtime.store.invalidate)
     title_controller = TuiTerminalTitleController(
-        str(getattr(params.agent.config, "agent_name", "my-agent") or "my-agent")
+        str(config_value_or_default(params.agent.config, "agent_name") or "my-agent")
     )
     history_file = _tui_input_history_path(params)
     history_file.parent.mkdir(parents=True, exist_ok=True)

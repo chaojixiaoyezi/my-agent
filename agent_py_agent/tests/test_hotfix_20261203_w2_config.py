@@ -1,8 +1,24 @@
 """后台回收与重启交接读取实际部署配置。"""
 
+from types import SimpleNamespace
+
 from agent_py_agent.agent.gateway_parts.restart_service import restart_budget_options
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
 from agent_py_agent.agent.settings.parameter_registry import parameter_registry
+
+
+def test_restart_partial_config_uses_schema_mode_and_preserves_zero_waits():
+    config = SimpleNamespace(gateway_restart_turn_wait_seconds=0, gateway_restart_drain_timeout_seconds=0)
+    options = restart_budget_options(config)
+    defaults = AgentConfig()
+    assert options == {
+        "mode": defaults.gateway_restart_mode,
+        "handover_timeout_seconds": defaults.gateway_restart_handover_timeout_seconds,
+        "fast_timeout_seconds": defaults.gateway_restart_fast_timeout_seconds,
+        "turn_wait_seconds": 0,
+        "drain_timeout_seconds": 0,
+    }
+    assert restart_budget_options(None)["mode"] == "graceful"
 
 
 def test_hotfix_deployment_values_are_loaded_and_applied(tmp_path):

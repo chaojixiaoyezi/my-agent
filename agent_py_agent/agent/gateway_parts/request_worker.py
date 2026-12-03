@@ -670,7 +670,7 @@ _ADMISSION_WAIT_REFRESH_SECONDS = 30.0
 _ADMISSION_WAIT_FIELDS = ("admission_wait_at", "admission_wait_reason", "admission_wait_count")
 
 
-# LLM: 沿原公开配置读取Owner容量，手工构造时的零值保留旧组件兼容性，缺省用户容量为50。
+# 手工构造时的 owner 零值表示不单独限制 owner 数。
 # 类用途: 保存当前扫描使用的准入上限，不新增用户配置键。
 @fast_frozen
 @dataclass(frozen=True, slots=True, weakref_slot=True)
@@ -680,19 +680,20 @@ class AdmissionLimits:
     owner_inflight: int = 0
     pool_can_acquire: Callable[[dict], bool] | None = field(default=None, compare=False, repr=False)
 
-    # LLM: 显式owner上限优先，单用户缺省/坏值统一50；原池容量预检只是只读提示，不增加执行权。
-    # 函数用途: 优先读取用户配置的活跃owner上限，再用实例预算兜底并绑定真实池预检。
     @classmethod
     def from_config(cls, config: object, *, agent: object | None = None) -> AdmissionLimits:
-        configured = _positive_int(getattr(config, "gateway_owner_inflight_limit", 0), 0)
-        if configured <= 0:
-            configured = _positive_int(getattr(config, "owner_agent_pool_max_agents", 64), 64)
+        """显式 owner 上限优先，零值沿用 owner 池的容量。"""
+        from ..settings.defaults import config_value_or_default, default_config_int
+
+        def limit(key: str) -> int:
+            value = _positive_int(config_value_or_default(config, key), 0)
+            return value or default_config_int(key)
+
+        owner_inflight = _positive_int(config_value_or_default(config, "gateway_owner_inflight_limit"), 0)
         return cls(
-            user_inflight=_positive_int(getattr(config, "gateway_user_inflight_limit", 50), 50),
-            global_inflight=_positive_int(
-                getattr(config, "gateway_global_inflight_limit", 500), 500
-            ),
-            owner_inflight=configured,
+            user_inflight=limit("gateway_user_inflight_limit"),
+            global_inflight=limit("gateway_global_inflight_limit"),
+            owner_inflight=owner_inflight or limit("owner_agent_pool_max_agents"),
             pool_can_acquire=partial(_request_pool_has_capacity, agent) if agent is not None else None,
         )
 

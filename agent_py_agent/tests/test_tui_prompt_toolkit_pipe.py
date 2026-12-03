@@ -15,6 +15,7 @@ from prompt_toolkit.input import create_pipe_input
 from prompt_toolkit.output import DummyOutput
 from prompt_toolkit.output.vt100 import Vt100_Output
 
+from agent_py_agent.agent.settings.defaults import default_config_value
 from agent_py_agent.cli.chat_parts.tui_agent_navigation import TuiAgentNavigationState
 from agent_py_agent.cli.chat_parts.tui_params import MakeTuiAppParams
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
@@ -72,6 +73,16 @@ def _app_params(
         tui_runtime=runtime,
         agent_navigation=agent_navigation,
     )
+
+
+def test_tui_title_and_render_context_use_configured_name(tmp_path) -> None:
+    params = _app_params(tmp_path, TuiRuntime("agent-name"))
+    del params.agent.config.agent_name
+    for expected in (default_config_value("agent_name"), "显式名称"):
+        parts = _prepare_tui_app_parts(params)
+        assert parts.title_controller.agent_name == expected
+        assert parts.transcript_view.provider.context_factory(80).agent_name == expected
+        params.agent.config.agent_name = "显式名称"
 
 
 def test_tui_input_history_lives_in_owner_session_not_project(tmp_path) -> None:

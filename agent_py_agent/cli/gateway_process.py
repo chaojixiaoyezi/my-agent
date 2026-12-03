@@ -95,6 +95,7 @@ from ..agent.gateway_parts.recovery import (
     _RecoveryContext,
     recover_gateway_processing_slice,
 )
+from ..agent.gateway_parts.request_worker import AdmissionLimits
 from ..agent.gateway_parts.restart_service import _POLL_SECONDS as _RESTART_POLL_SECONDS
 from ..agent.gateway_parts.restart_service import (
     measure_restart_startup,
@@ -336,6 +337,7 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
     paths = context.paths
     agent = context.agent
     config = agent.config
+    limits = AdmissionLimits.from_config(config)
     startup = getattr(context, "startup_recovery", None)
     return {
         "status": status,
@@ -346,8 +348,8 @@ def _build_run_state(request: GatewayThreadsRequest, pid: int, status: str = "ru
         "requeued_requests": request.requeued,
         "failed_processing_requests": request.failed,
         **({"processing_recovery_pending": True} if startup is not None and startup.pending else {}),
-        "user_inflight_limit": max(1, int(getattr(config, "gateway_user_inflight_limit", 50) or 50)),
-        "global_inflight_limit": max(1, int(getattr(config, "gateway_global_inflight_limit", 500) or 500)),
+        "user_inflight_limit": limits.user_inflight,
+        "global_inflight_limit": limits.global_inflight,
         "config_path": str(context.config_path),
         "model_name": str(getattr(config, "model_name", "") or ""),
         "http_bind_host": str(
@@ -731,11 +733,11 @@ def _cmd_gateway_run_threads(request: GatewayThreadsRequest, *, restart_marker=N
         _cmd_gateway_run_cleanup(GatewayRunCleanupRequest(context, pid, stop_event, heartbeat_thread,
             request_thread, background_thread, http_server, termination_status="failed", termination_reason="startup_failed"))
         raise
+    limits = AdmissionLimits.from_config(agent.config)
     print(
         "[gateway-run] "
-        f"status=running pid={pid} inflight_limits=user:{max(1, int(getattr(agent.config, 'gateway_user_inflight_limit', 50) or 50))}"
-        f"/global:{max(1, int(getattr(agent.config, 'gateway_global_inflight_limit', 500) or 500))} "
-        f"http_port={http_port}",
+        f"status=running pid={pid} inflight_limits=user:{limits.user_inflight}"
+        f"/global:{limits.global_inflight} http_port={http_port}",
         flush=True,
     )
     ready_event = getattr(context, "cold_start_ready_event", None)

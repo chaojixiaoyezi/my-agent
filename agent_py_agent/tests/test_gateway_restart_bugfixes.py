@@ -12,6 +12,7 @@ from agent_py_agent.agent.backends import rejection_diagnostics as diagnostics
 from agent_py_agent.agent.backends.responses_ws_pool import ResponsesSessionPool
 from agent_py_agent.agent.conversation import ConversationStore, background_context, store_threads
 from agent_py_agent.agent.gateway_parts import request_worker
+from agent_py_agent.agent.settings.defaults import default_agent_config
 from agent_py_agent.cli import gateway_process
 
 
@@ -39,11 +40,13 @@ def test_real_multivalue_headers(operation):
         pool.close()
 
 
-# LLM: 显式小上限不被新默认覆盖；缺失和无效配置采用同一50回退。
-# 函数用途: 保证配置缺省不会再把第九个会话卡住。
-def test_admission_default_fallback_is_fifty():
-    for config in [SimpleNamespace(), SimpleNamespace(gateway_user_inflight_limit="invalid")]:
-        assert request_worker.AdmissionLimits.from_config(config).user_inflight == 50
+def test_admission_defaults_match_capacity_config():
+    defaults = default_agent_config()
+    for config in (SimpleNamespace(), SimpleNamespace(gateway_user_inflight_limit="invalid")):
+        limits = request_worker.AdmissionLimits.from_config(config)
+        assert limits.user_inflight == defaults.gateway_user_inflight_limit
+        assert limits.global_inflight == defaults.gateway_global_inflight_limit
+        assert limits.owner_inflight == defaults.owner_agent_pool_max_agents
     assert request_worker.AdmissionLimits.from_config(SimpleNamespace(gateway_user_inflight_limit=8)).user_inflight == 8
 
 

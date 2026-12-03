@@ -130,15 +130,16 @@ def restart_startup_snapshot():
 
 
 def restart_budget_options(config):
-    from ..settings.config import GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS
+    from ..settings.defaults import config_value_or_default
 
+    # 无配置的调用无法确认已启用快速交接，按排空模式规划。
+    mode = "graceful" if config is None else config_value_or_default(config, "gateway_restart_mode")
     return {
-        "mode": str(getattr(config, "gateway_restart_mode", "graceful")),
-        "handover_timeout_seconds": float(getattr(config, "gateway_restart_handover_timeout_seconds",
-                                                 GATEWAY_RESTART_HANDOVER_LIMIT_SECONDS)),
-        "fast_timeout_seconds": float(getattr(config, "gateway_restart_fast_timeout_seconds", 2.0)),
-        "turn_wait_seconds": float(getattr(config, "gateway_restart_turn_wait_seconds", 300) or 0),
-        "drain_timeout_seconds": float(getattr(config, "gateway_restart_drain_timeout_seconds", 600) or 0),
+        "mode": str(mode),
+        "handover_timeout_seconds": float(config_value_or_default(config, "gateway_restart_handover_timeout_seconds")),
+        "fast_timeout_seconds": float(config_value_or_default(config, "gateway_restart_fast_timeout_seconds")),
+        "turn_wait_seconds": float(config_value_or_default(config, "gateway_restart_turn_wait_seconds") or 0),
+        "drain_timeout_seconds": float(config_value_or_default(config, "gateway_restart_drain_timeout_seconds") or 0),
     }
 
 
