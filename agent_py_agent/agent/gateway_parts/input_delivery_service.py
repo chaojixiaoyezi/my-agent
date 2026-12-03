@@ -16,6 +16,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -708,8 +709,10 @@ def _closeout_replay_receipts(conversation_store: object, turn_id: str) -> list[
 # 函数用途: 查找普通消息对应的 guidance 回执并校验入口、客户端消息和精确回合完全一致。
 def gateway_input_guidance_binding(
     receipt: GatewayInputReceipt,
-    conversation_store: object,
+    conversation_store: object | None,
 ) -> tuple[object, str] | None:
+    if conversation_store is None:
+        return None
     guidance = None
     recovered_turn_id = ""
     if receipt.guidance_dedupe_key:
@@ -863,11 +866,13 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
     return "terminal_unknown"
 
 
-def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object) -> bool:
+def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object | None) -> bool:
     """以原线程的历史账核对独立请求的用户消息。旧插话状态仍保留 rejected。"""
     from ..io.readonly_sqlite import readonly_sqlite_connection
     from .history_ledger import GatewayHistoryLedger
 
+    if store is None:
+        return False
     metadata = receipt.prepared_request["metadata"]
     path = GatewayHistoryLedger(store).path
     if not path.is_file():
@@ -1521,8 +1526,8 @@ def _is_settled_terminal_unknown(paths: GatewayPaths, agent: object, receipt: Ga
         return True
     try:
         with ExitStack() as leases:
-            scoped = _resolve_receipt_owner(paths, agent, receipt, leases)
-            binding = gateway_input_guidance_binding(receipt, scoped.conversation_store)
+            store = _resolve_receipt_conversation_store(paths, agent, receipt, leases)
+            binding = gateway_input_guidance_binding(receipt, store)
     except BlockingIOError:
         if gateway_cleanup_deadline() is not None:
             raise
@@ -1532,13 +1537,43 @@ def _is_settled_terminal_unknown(paths: GatewayPaths, agent: object, receipt: Ga
     return binding is None or str(getattr(binding[0], "status", "") or "") != "pending"
 
 
-def _resolve_receipt_owner(paths: GatewayPaths, agent: object, receipt: GatewayInputReceipt, leases: ExitStack):
-    from .request_worker import _resolve_request_agent
+def _resolve_receipt_conversation_store(paths: GatewayPaths, agent: object, receipt: GatewayInputReceipt, leases: ExitStack):
+    from ..io.verified_read_cache import resolve_directory_cached
+    from ..plugin_host.owner_context import require_unmanaged_pool_owner
+    from ..user_space.owner_resolver import (
+        home_paths_with_owner,
+        owner_identity_from_config,
+        resolve_owner_home,
+    )
+    from .owner_conversation_store import owner_conversation_store
+    from .request_worker import _resolve_request_agent, _resolve_request_owner_identity
 
     record = receipt.prepared_request
     if MANAGED_BUSINESS_INGRESS_KEY in record:
-        return _resolve_request_agent(agent, record, leases, managed_paths=paths)
-    return _resolve_request_agent(agent, record)
+        return _resolve_request_agent(agent, record, leases, managed_paths=paths).conversation_store
+    owner = _resolve_request_owner_identity(agent, record)
+    config = getattr(agent, "config", None)
+    if owner == owner_identity_from_config(config):
+        return agent.conversation_store
+
+    # 对账只需要原会话账本。若在扫描期限内启动冷 Agent，前台会共用同一个可能过期的构造 Future。
+    home_root = agent.home_paths.root
+    try:
+        require_unmanaged_pool_owner(config, owner, home_root=home_root)
+    except HostAPIError as error:
+        raise _receipt_corruption(error.message, error.code, "prepared_request", receipt.state) from error
+    home = home_paths_with_owner(agent.home_paths, resolve_owner_home(home_root, owner))
+    store = owner_conversation_store(agent, home, initialize=False)
+    root = store.storage.root
+    if resolve_directory_cached(root) == root:
+        try:
+            if stat.S_ISDIR(root.lstat().st_mode):
+                return store
+        except FileNotFoundError:
+            # 缺失的会话库没有可读取的插话。避免 guidance 查询创建冷 owner 的锁目录。
+            return None
+    raise _receipt_corruption("原 owner 会话库路径不是规范目录，请核实目录和链接后重试对账",
+                              "INPUT_RECEIPT_OWNER_STORE_UNSAFE", "prepared_request", receipt.state)
 
 
 def _settle_unavailable_managed_receipt(paths, agent, receipt, error, *, busy_skip):
@@ -1603,11 +1638,11 @@ def _reconcile_unsettled_receipt(
     effective_busy_skip = busy_skip or _periodic_reconcile_busy_skip.get()
     with ExitStack() as leases:
         try:
-            scoped = _resolve_receipt_owner(paths, agent, receipt, leases)
+            store = _resolve_receipt_conversation_store(paths, agent, receipt, leases)
         except OwnerScopeUnavailableError as error:
             state = _settle_unavailable_managed_receipt(paths, agent, receipt, error, busy_skip=effective_busy_skip)
         else:
-            state = _reconcile_bound_input(paths, scoped.conversation_store, receipt, busy_skip=effective_busy_skip)
+            state = _reconcile_bound_input(paths, store, receipt, busy_skip=effective_busy_skip)
     if state in summary:
         summary[state] += 1
     if state == "terminal_unknown":

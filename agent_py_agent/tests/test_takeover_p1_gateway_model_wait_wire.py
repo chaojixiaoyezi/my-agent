@@ -214,6 +214,14 @@ class _GatewayWire:
                               "monotonic_ns": time.monotonic_ns()}), flush=True)
         return code, result
 
+    def control_status(self, owner, operation, *, timeout=5):
+        observer = NetworkGatewayObserver(SimpleNamespace(
+            config=SimpleNamespace(gateway_request_timeout=timeout),
+            gateway_request_identity=lambda: {"user_id": owner, "channel": "feishu"},
+            gateway_network_headers=lambda: {"X-Gateway-Token": self.token, "X-Conversation-Id": owner},
+        ), f"http://127.0.0.1:{self.port}")
+        return observer.request_json("GET", f"/control-status/{operation}")
+
     def ask(self, owner, prompt, *, timeout=5):
         client_message_id = f"wire-{uuid4().hex}"
         request_id, _ = http_input_identity(user_id=owner, channel="feishu", conversation_id=owner,
@@ -336,6 +344,9 @@ def _serve_gateway(agent, tmp_path):
         agent=agent, auth_middleware=_build_gateway_auth_middleware(agent.config),
     ))
     server.start()
+    # 与 Gateway 进程启动一致，把 HTTP 停止车道交给后台停止义务调度器。
+    router = getattr(server.server, "_lanes", None)
+    context.stop_lane_binding.set_result(router if router and router._stop_executor else None)
     loop.start()
     token = GatewayClientCredentials(agent.home_paths.root).headers()["X-Gateway-Token"]
     try:
@@ -452,8 +463,16 @@ def test_gateway_stop_while_model_endpoint_held_fences_late_tool(tmp_path, monke
             "metadata": {"message_id": "wire-stop", "expected_turn_id": turn},
         })
         assert status in (200, 202), receipt
-        assert receipt.get("ok") is not False, receipt
+        pending_operation = None
+        if receipt.get("ok") is False:
+            assert status == 202 and receipt.get("control_state") == "stop_convergence_pending", receipt
+            pending_operation = receipt.get("operation_id")
+            assert isinstance(pending_operation, str) and pending_operation, receipt
         closeout = client.wait_model_closeout("wire-a", turn)
+        if pending_operation:
+            status, observed = client.control_status("wire-a", pending_operation)
+            assert status == 200 and observed.get("operation_id") == pending_operation, observed
+            assert observed.get("control_state") in {"stop_convergence_pending", "completed"}, observed
         assert closeout["status_phase"] == "closing", closeout
         assert closeout["model_wait_closeout"]["phase"] == "stop", closeout
         assert closeout["model_wait_closeout"]["error_code"] == "INTERRUPTED", closeout

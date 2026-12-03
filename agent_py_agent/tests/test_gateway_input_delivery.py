@@ -60,6 +60,90 @@ def test_receipt_read_disk_fault_is_still_reported_as_io_error(tmp_path, monkeyp
     assert summary["last_error"]["reason_code"] == "INPUT_RECEIPT_IO_UNAVAILABLE"
 
 
+@pytest.mark.parametrize("owner_state", ["missing", "existing", "invalid", "linked"])
+def test_bounded_reconcile_leaves_cold_owner_construction_to_worker(tmp_path, owner_state):
+    from dataclasses import asdict
+    from time import monotonic
+
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.input_identity import http_input_identity
+    from agent_py_agent.agent.gateway_parts.owner_conversation_store import owner_conversation_store
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_requests
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        home_paths_with_owner,
+        resolve_owner_home,
+    )
+
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), prompt_files=[],
+                         gateway_per_user_owner_scoping=True, enable_subagents=False, enable_self_learning=False)
+    agent = SimpleAgent(config, tmp_path)
+    paths = gateway_paths(agent)
+    owner = OwnerIdentity.provider_user("feishu", "cold-user")
+    home = resolve_owner_home(agent.home_paths.root, owner)
+    scoped_home = home_paths_with_owner(agent.home_paths, home)
+    cold_store = owner_conversation_store(agent, scoped_home, initialize=owner_state == "existing")
+    if owner_state in {"invalid", "linked"}:
+        root = cold_store.storage.root
+        root.parent.mkdir(parents=True)
+        if owner_state == "invalid":
+            root.write_text("不是目录", encoding="utf-8")
+        else:
+            foreign = tmp_path / "foreign"
+            foreign.mkdir()
+            root.symlink_to(foreign, target_is_directory=True)
+
+    message_id = "cold-owner-input"
+    request_id, _ = http_input_identity(user_id="cold-user", channel="feishu", conversation_id="cold-user",
+                                        message_id=message_id)
+    prepared = {
+        "id": request_id, "request_id": request_id, "kind": "ask", "goal": "验证冷 owner 对账",
+        "user_id": "cold-user", "owner_id": home.owner_id, REQUEST_OWNER_KEY: asdict(owner),
+        "conversation": {"channel": "feishu", "channel_conversation_id": "cold-user",
+                         "channel_user_id": "cold-user", "canonical_user_id": "cold-user"},
+        "metadata": {"client_input_digest": "cold-input-digest", "message_id": message_id},
+    }
+    if owner_state == "existing":
+        cold_store.guidance.append_once({
+            "message": prepared["goal"], "sender": "cold-user", "target_type": "request",
+            "target_id": "original-turn", "priority": "high", "delivery": "current_request",
+            "metadata": {"expected_turn_id": "original-turn", "gateway_input_request_id": request_id,
+                         "channel_message_id": message_id},
+        }, dedupe_key="cold-input-guidance")
+        cold_store.guidance.mark_status("cold-input-guidance", "rejected")
+    with delivery.gateway_input_transition(paths, request_id):
+        receipt, created = delivery.load_or_prepare_gateway_input_locked(
+            paths, request_id=request_id, client_input_digest="cold-input-digest", client_message_id=message_id,
+            guidance_dedupe_key="cold-input-guidance", prepared_request=prepared,
+        )
+    assert created and receipt.state == "pending"
+
+    summary = delivery.reconcile_gateway_input_receipts(paths, agent, deadline=monotonic() + 5)
+    assert getattr(agent, "_owner_pool", None) is None
+    if owner_state in {"invalid", "linked"}:
+        assert summary["errors"] == 1 and summary["last_error"]["reason_code"] == "INPUT_RECEIPT_OWNER_STORE_UNSAFE"
+        assert delivery.read_gateway_input_receipt(paths, request_id) == receipt
+        assert not (paths.inbox / f"{request_id}.json").exists()
+        if owner_state == "linked":
+            assert list(foreign.iterdir()) == []
+        return
+    if owner_state == "missing":
+        assert not scoped_home.owner_home_dir.exists()
+    assert summary["queued"] == 1 and summary["errors"] == 0
+    queued = delivery.read_gateway_input_receipt(paths, request_id)
+    assert queued.state == "queued"
+    if owner_state == "existing":
+        assert queued.target_turn_id == "original-turn"
+    assert _process_gateway_requests(agent, paths) == 1
+    terminal = json.loads((paths.terminal / f"{request_id}.json").read_bytes())
+    assert terminal["owner_id"] == home.owner_id
+    assert terminal["terminal_response"]["error_code"] == "MODEL_NOT_CONFIGURED"
+    assert agent._owner_pool.peek(owner).conversation_store.storage.root == cold_store.storage.root
+
+
 # LLM: spy仍调用原子游标writer，不替换真实读取或状态机；同时记录提交时序和真实文件写次数。
 # 函数用途: 观察游标提交发生在全部已扫描回执之后，且每批只有一次。
 def _observe_cursor(monkeypatch):

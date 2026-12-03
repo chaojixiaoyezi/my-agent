@@ -3,11 +3,7 @@
 import hashlib
 import json
 from time import monotonic
-from types import SimpleNamespace
 
-from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer
-from agent_py_agent.cli import gateway_loops
-from agent_py_agent.cli.chat_parts.gateway_client import NetworkGatewayObserver
 from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
     _FREE,
     _HELD,
@@ -16,40 +12,6 @@ from agent_py_agent.tests.test_takeover_p1_gateway_model_wait_wire import (
     _gateway,
     _until,
 )
-
-
-def _control_status(client, owner, operation, *, timeout=5):
-    observer = NetworkGatewayObserver(SimpleNamespace(
-        config=SimpleNamespace(gateway_request_timeout=timeout),
-        gateway_request_identity=lambda: {"user_id": owner, "channel": "feishu"},
-        gateway_network_headers=lambda: {"X-Gateway-Token": client.token, "X-Conversation-Id": owner},
-    ), f"http://127.0.0.1:{client.port}")
-    return observer.request_json("GET", f"/control-status/{operation}")
-
-
-def _bind_stop_lane_like_gateway_process(monkeypatch):
-    # 与 gateway_process.py:701-704 对齐：HTTP 启动后把停止车道路由器写入 context.stop_lane_binding。
-    orig_context = gateway_loops.GatewayRunContext
-    orig_start = GatewayHTTPServer.start
-    pending = []
-
-    def create_context(*args, **kwargs):
-        context = orig_context(*args, **kwargs)
-        pending.append(context)
-        return context
-
-    def start_and_bind(server):
-        result = orig_start(server)
-        router = getattr(getattr(server, "server", None), "_lanes", None)
-        bound = router if router and router._stop_executor else None
-        for context in pending:
-            if not context.stop_lane_binding.done():
-                context.stop_lane_binding.set_result(bound)
-        pending.clear()
-        return result
-
-    monkeypatch.setattr(gateway_loops, "GatewayRunContext", create_context)
-    monkeypatch.setattr(GatewayHTTPServer, "start", start_and_bind)
 
 
 def _control(client, owner, command, message_id, *, expected_turn_id=None, expect_ok=True):
@@ -67,7 +29,7 @@ def _control(client, owner, command, message_id, *, expected_turn_id=None, expec
             remaining = 18 - (monotonic() - start)
             if remaining <= 0:
                 return None
-            status, observed = _control_status(client, owner, operation, timeout=remaining)
+            status, observed = client.control_status(owner, operation, timeout=remaining)
             return (status, observed) if status == 200 and observed.get("control_state") == "completed" else None
 
         code, result = _until(settled, message_id, seconds=max(0, 18 - (monotonic() - start)))
@@ -80,7 +42,6 @@ def _control(client, owner, command, message_id, *, expected_turn_id=None, expec
 def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypatch):
     owner = "wire-a"
     initializing = monotonic()
-    _bind_stop_lane_like_gateway_process(monkeypatch)
     with _gateway(tmp_path, monkeypatch) as (client, backend):
         print(json.dumps({"stage": "gateway_and_profiles_ready", "seconds": monotonic() - initializing}))
         turn = client.ask(owner, _HELD, timeout=18)
@@ -104,7 +65,7 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
         stop_op = stop_res["operation_id"]
 
         def pending_on_held_turn():
-            status, observed = _control_status(client, owner, stop_op, timeout=5)
+            status, observed = client.control_status(owner, stop_op)
             if status != 200 or observed.get("control_state") != "stop_convergence_pending":
                 return None
             pending = observed.get("details", {}).get("convergence", {}).get("pending", [])
@@ -118,7 +79,7 @@ def test_steer_closeout_and_new_thread_continue_through_http(tmp_path, monkeypat
             remaining = 18 - (monotonic() - stop_start)
             if remaining <= 0:
                 return None
-            status, observed = _control_status(client, owner, stop_op, timeout=remaining)
+            status, observed = client.control_status(owner, stop_op, timeout=remaining)
             return (status, observed) if status == 200 and observed.get("control_state") == "completed" else None
 
         done_code, done_res = _until(stop_settled, "p2-stop", seconds=max(0, 18 - (monotonic() - stop_start)))
@@ -237,11 +198,26 @@ def test_replay_recovers_after_gateway_dies_between_queue_and_guidance_mark(tmp_
             ).hexdigest()[:24]
             # S1-4（D-4）：首次 stop POST 在 HTTP 期限内等待退出证明收敛；本例注入的崩溃点（重放入队）正落在这段
             #   等待里，应答可能随进程一起丢失（code 0）。停止回执与停止义务在执行前已落盘，不影响下面的重放恢复。
+            stop_deadline = monotonic() + _WAIT_SECONDS
             code, stopped = client.request(owner, "POST", "/control", {
                 "command": "/stop", "conversation_id": owner,
                 "metadata": {"message_id": "p2-crash-stop", "expected_turn_id": original},
-            }, timeout=18)
+            }, timeout=_WAIT_SECONDS)
             assert code in (0, 200, 202), (code, stopped)
+
+            # 202 prepared 只证明停止义务已登记。等原尝试的取消标记后再放行模型，防止取消送达前消费插话。
+            def cancellation_delivered_or_gateway_exited():
+                if host.exitcode is not None:
+                    assert host.exitcode == 73, stopped
+                    return True
+                current = client.processing(original)
+                return (current.get("cancel_requested") is True
+                        and current.get("execution_attempt_id") == processing["execution_attempt_id"]
+                        and current.get("lease_epoch") == processing["lease_epoch"])
+
+            if not cancellation_delivered_or_gateway_exited():
+                _until(cancellation_delivered_or_gateway_exited, f"原回合取消送达或注入崩溃 ({code}, {stopped})",
+                       seconds=max(0, stop_deadline - monotonic()))
             backend.allow_followup.set()
             backend.release_endpoint("p2-crash-stop-accepted")
             host.join(timeout=_START_SECONDS)

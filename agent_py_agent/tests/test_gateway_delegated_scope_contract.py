@@ -484,7 +484,24 @@ def test_delegated_model_reads_but_cannot_dispatch_write_handler(tmp_path, monke
                 status, accepted = _post(server, agent, "/ask", message)
                 assert status == 202, accepted
                 terminal = _terminal(server, agent, accepted["request_id"])
-            assert terminal["ok"], terminal
+            assert not terminal["ok"] and terminal["status"] == "failed", terminal
+            assert terminal["error_code"] == "OPERATION_VERIFICATION_FAILED", terminal
+            assert terminal["effect_outcome"] == "not_started" and terminal["response"] == "fixture-complete", terminal
+            public_verification = terminal["channel_delivery"]["operation_verification"]
+            assert public_verification["operation_count"] == public_verification["counts"]["not_started"] == 2
+            assert {(group["tool"], group["status"], group["count"]) for group in public_verification["groups"]} == {
+                ("write_file", "not_started", 1), (probe_name, "not_started", 1),
+            }
+            terminal_path = paths.terminal / f"{accepted['request_id']}.json"
+            verification = json.loads(terminal_path.read_bytes())["terminal_response"]["operation_verification"]
+            assert verification["operation_count"] == verification["counts"]["not_started"] == 2
+            operations = {operation["call_id"]: operation for operation in verification["operations"]}
+            assert set(operations) == {"denied-write", "denied-default"}
+            for call_id, tool in (("denied-write", "write_file"), ("denied-default", probe_name)):
+                operation = operations[call_id]
+                assert operation["tool"] == tool and operation["handler_executed"] is False, operation
+                assert operation["error_code"] == "DELEGATED_SCOPE_DENIED", operation
+                assert operation["effect_outcome"] == operation["verification_status"] == "not_started", operation
             model_requests = [row["body"] for row in provider.records if not row["is_probe"]]
             assert len(model_requests) == 2
             returned_tools = [row for row in model_requests[-1]["messages"] if row["role"] == "tool"]
@@ -509,7 +526,7 @@ def test_delegated_model_reads_but_cannot_dispatch_write_handler(tmp_path, monke
             tool_results = [row["payload"] for row in events if row["event_type"] == "tool_completed"]
             assert any(row.get("tool") == "read_file" and row.get("handler_executed") is True for row in tool_results)
             writes = [row for row in tool_results if row.get("tool") == "write_file"]
-            assert all(row.get("error_code") == "DELEGATED_SCOPE_DENIED"
+            assert writes and all(row.get("error_code") == "DELEGATED_SCOPE_DENIED"
                        and row.get("handler_executed") is False for row in writes)
 
 
