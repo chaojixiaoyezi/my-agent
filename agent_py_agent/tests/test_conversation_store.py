@@ -30,32 +30,33 @@ def _opt7_dedupe_row(key, *, content="正文", role="user"):
                        ensure_ascii=False) + "\n").encode("utf-8")
 
 
-# LLM: 使用真实append_once入口，只替换本扫描模块的JSON命名空间统计实际解析次数。
-# 函数用途: 验证50次追加按尾增量解析，首条键遇迟到重复仍返回原消息且热未命中不重解析。
 def test_opt7_dedupe_append_once_uses_incremental_watermark(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path / "conversations")
     thread = store.threads.get_or_create({"canonical_user_id": "owner-opt7"})
-    parsed = []
+    parsed_message_ids = []
+    parse_message = message_scan._dedupe_message_from_line
 
-    # LLM: 保持真实JSON解析及异常，只计扫描器处理的行，不能把调用替身当性能结果。
-    # 函数用途: 记录增量路径实际解析了多少行。
-    def loads(text):
-        parsed.append(1)
-        return json.loads(text)
+    # 只统计实际解析的规范消息行。SQLite 的追加代次证明也使用 JSON。
+    def observe_message(line):
+        entry = parse_message(line)
+        if entry is not None:
+            parsed_message_ids.append(entry.message_id)
+        return entry
 
-    monkeypatch.setattr(message_scan, "json", SimpleNamespace(loads=loads))
+    monkeypatch.setattr(message_scan, "_dedupe_message_from_line", observe_message)
     rows = [store.messages.append_once({"thread_id": thread.thread_id, "role": "user", "content": f"正文 {index}"},
                                        dedupe_key=f"key-{index}") for index in range(50)]
     store.messages.append({"thread_id": thread.thread_id, "role": "user", "content": "迟到的同键不同内容",
                            "metadata": {"dedupe_key": "key-0"}})
+    assert parsed_message_ids == [], "canonical appends must reuse the validated transcript prefix"
     replay = store.messages.append_once({"thread_id": thread.thread_id, "role": "user", "content": "正文 0"},
                                         dedupe_key="key-0")
     assert replay == rows[0]
-    assert len(parsed) <= 60, "append_once must not reparse the validated transcript prefix"
-    before = len(parsed)
+    assert parsed_message_ids == [rows[0].message_id], "replay must decode only the original matching row"
+
     path = store.storage.message_path(thread.thread_id)
     assert message_scan.find_message_dedupe(path, "missing") is None
-    assert len(parsed) == before
+    assert parsed_message_ids == [rows[0].message_id], "a warm miss must not decode any transcript rows"
 
 
 # LLM: 缓存先实际建立；W1可封印完整JSON缺换行，旧版仍拒绝；中段改写位于尾锚之外，任何版本均不得吞错。

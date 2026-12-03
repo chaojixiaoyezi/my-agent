@@ -230,8 +230,13 @@ def test_dedupe_match_does_not_hide_later_corruption(conversation, bad_suffix):
         if os.name == 'posix':
             assert sidecars[0].stat().st_mode & 0o777 == 0o600
     else:
-        with pytest.raises(DataCorruptionError, match="unreadable"):
+        with pytest.raises(DataCorruptionError, match=r"^TRANSCRIPT_DEDUPE_READ_FAILED: .*append not_started") as caught:
             store.messages.append_once(request, dedupe_key="same")
+        error = caught.value
+        assert error.record_family == "conversation.messages"
+        assert error.record_key == f"thread:{tid}"
+        assert error.invariant == "decodable_dedupe_transcript"
+        assert error.__cause__ is not None
         assert path.read_bytes() == before
 
 
