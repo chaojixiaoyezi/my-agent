@@ -5,6 +5,7 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.gateway_parts import business_api as api
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
 
 
@@ -983,14 +984,10 @@ def test_submit_existing_controller_refusal_has_no_new_controller_mutation(backg
 
 @pytest.mark.parametrize('project', ['workflow-is-not-project', '../other-owner', '/private/other-owner'])
 def test_submit_project_ref_is_readonly_preflight_before_controller_or_task(background_http, project):
+    server, agent = background_http
+    wire_business_host_ports(agent)
     params, _agent = create_background(background_http)
-    server, _ = background_http
     services = next(item for item in server._business_services.values() if item.owner_id.endswith('/business-alice'))
-    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
-
-    wire_business_host_ports(services.host)
-    services.spaces.reference_resolver = services.host.business_space_reference_resolver
-    services.host.business_spaces_catalog = services.spaces
     _, view = background_call(background_http, 'controllers.get')
     controller = view['data']['agent_id']
     assert services.host.conversation_store.threads.load(controller) is None
@@ -1008,14 +1005,10 @@ def test_submit_project_ref_is_readonly_preflight_before_controller_or_task(back
 
 
 def test_submit_real_project_and_original_frozen_replay(background_http):
+    server, agent = background_http
+    wire_business_host_ports(agent)
     params, _agent = create_background(background_http)
-    server, _ = background_http
     services = next(item for item in server._business_services.values() if item.owner_id.endswith('/business-alice'))
-    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
-
-    wire_business_host_ports(services.host)
-    services.spaces.reference_resolver = services.host.business_space_reference_resolver
-    services.host.business_spaces_catalog = services.spaces
     project = services.owner_home / 'projects' / 'real-project'
     project.mkdir(parents=True)
     body = {'space_id': params['space_id'], 'instruction': '合法项目派活', 'project_ref': 'real-project'}
@@ -1030,13 +1023,11 @@ def test_submit_real_project_and_original_frozen_replay(background_http):
 
 def test_project_permission_change_at_canonical_factory_preserves_partial_unknown(background_http, monkeypatch):
     from agent_py_agent.agent.conversation.business_access import BusinessError
-    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 
+    server, agent = background_http
+    wire_business_host_ports(agent)
     params, _agent = create_background(background_http)
-    server, _ = background_http
     services = next(item for item in server._business_services.values() if item.owner_id.endswith('/business-alice'))
-    wire_business_host_ports(services.host)
-    services.spaces.reference_resolver = services.host.business_space_reference_resolver
     (services.owner_home / 'projects' / 'real-project').mkdir(parents=True)
     original = services.spaces.reference
     calls = []

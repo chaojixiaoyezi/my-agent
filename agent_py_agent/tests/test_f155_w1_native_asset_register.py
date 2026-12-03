@@ -5,6 +5,7 @@ import pytest
 
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.conversation.business_assets import BusinessAssetService
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 
 
 @pytest.mark.parametrize('code', ['HOST_NOT_READY', 'STORE_UNAVAILABLE', 'SPACE_SCOPE_MISMATCH'])
@@ -46,11 +47,10 @@ _FIXTURES = (background_http, isolated_home, sampled_owner)
 
 
 def test_native_registration_real_client_http(background_http, sampled_owner, monkeypatch):
+    _, agent = background_http
+    wire_business_host_ports(agent)
     services, task, runtime, parent = sampled_owner
     _, _, record = publish_child(services, task, runtime, parent)
-    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
-    wire_business_host_ports(services.host)
-    services.spaces.reference_resolver = services.host.business_space_reference_resolver
     from agent_py_agent.agent.conversation import registered_artifact_observation
     def forbidden_hash(*args, **kwargs):
         raise AssertionError('登记只核元数据，不能读取并hash正文')
@@ -67,12 +67,11 @@ def test_native_registration_real_client_http(background_http, sampled_owner, mo
 def test_workflow_registration_real_client_http(background_http):
     import hashlib
 
-    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
     from agent_py_agent.tests.test_workflow_business_artifact_download import archived
 
-    services, task, _, artifact_id, _, raw = archived(background_http)
-    wire_business_host_ports(services.host)
-    services.spaces.reference_resolver = services.host.business_space_reference_resolver
+    _, agent = background_http
+    wire_business_host_ports(agent)
+    _, task, _, artifact_id, _, raw = archived(background_http)
     result = client_for(background_http).call('assets.register', {
         'space_id': task.metadata['business_context']['space_id'], 'name': '工作流原生产物',
         'kind': 'document', 'artifact_ref': {'artifact_id': artifact_id,

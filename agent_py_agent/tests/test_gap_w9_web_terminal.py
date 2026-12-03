@@ -501,15 +501,13 @@ def test_start_raises_after_registration_is_unknown_and_replay_cannot_spawn(env,
 
 
 def test_native_context_leases_exact_owner_host_and_releases_it(env, registered_slice, monkeypatch):
-    from agent_py_agent.agent.gateway_parts import control_service, http_handlers
+    from agent_py_agent.agent.gateway_parts import http_handlers
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
     from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
     owner = OwnerIdentity.local_main()
     server = SimpleNamespace(agent=env.host, paths=gateway_paths_from_root(env.root / 'gateway'))
     handler = SimpleNamespace(headers={}, client_address=('127.0.0.1', 12345))
     monkeypatch.setattr(http_handlers, '_request_channel', lambda h: ('alice', 'local'))
-    monkeypatch.setattr(http_handlers, '_gateway_control_scope', lambda *args, **kwargs: object())
-    monkeypatch.setattr(control_service, 'resolve_gateway_scope_owner', lambda *args: owner)
     events = []
 
     def complete(server, actual, stack):
@@ -520,6 +518,7 @@ def test_native_context_leases_exact_owner_host_and_releases_it(env, registered_
 
     monkeypatch.setattr(api, 'owner_complete_host', complete)
     context, services = api.native_business_context(handler, server)
+    assert events == []
     assert not hasattr(context.host, 'workspace') and not hasattr(context.host, 'tools')
     request = {'action': 'web_terminal.grant', 'request_id': uuid4().hex,
         'idempotency_key': 'native-' + uuid4().hex,

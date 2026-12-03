@@ -703,18 +703,14 @@ def _passive_call(host, monkeypatch):
     """走真实 HTTP 上下文装配函数；只替换入站身份，不监听端口或租用 Agent。"""
     # W0 尚未合入，仅在夹具按原静态加载器装配切片；真实鉴权、领域实现和信封均不替换。
     from agent_py_agent.agent.gateway_parts import business_api_v13 as v13
-    from agent_py_agent.agent.gateway_parts import control_service, http_handlers
+    from agent_py_agent.agent.gateway_parts import http_handlers
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
     name = 'agent_py_agent.agent.gateway_parts.business_api_v13_gap158_w5'
     names = v13.V13_SLICE_MODULES
     tables = v13._load_registry(names if name in names else (*names, name))
     for key, value in zip(('_ACTIONS', 'ALIASES', 'V13_DEFS', 'JOB_KINDS', 'COLLECTIONS'), tables):
         monkeypatch.setattr(v13, key, value)
-    identity = OwnerIdentity.local_main()
     monkeypatch.setattr(http_handlers, '_request_channel', lambda _handler: ('test-user', 'feishu'))
-    monkeypatch.setattr(http_handlers, '_gateway_control_scope', lambda *_args, **_kwargs: object())
-    monkeypatch.setattr(control_service, 'resolve_gateway_scope_owner', lambda *_args: identity)
     monkeypatch.setattr(api, 'owner_complete_host', lambda *_args: pytest.fail('不得为上传创建或借用 Agent'))
     server = SimpleNamespace(agent=host, paths=gateway_paths_from_root(host.home_paths.root / 'gateway'))
     context, services = api.native_business_context(SimpleNamespace(), server)
