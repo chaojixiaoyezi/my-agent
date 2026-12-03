@@ -498,14 +498,14 @@ self_learning_timeout_seconds: 180
 # - false：不注册该工具，模型目录只能通过 TUI /model 手动维护。
 enable_model_profile_tool: true
 
-# 主模型只读检索长期记忆（默认关闭）：
+# 主模型只读检索长期记忆（默认开启）：
 # - true：主会话代理多一个 memory_search 工具。自动召回漏掉某个事实时，它可以按当前用户和本轮适用范围
 #   自己查一次正式长期记忆，拿到条目编号、类型、更新时间和最多 300 字的正文摘录，并看到这次走的是语义还是关键词检索。
 #   只读：不写、不删、不改记忆，结果不进自动召回，也不算一次“被用到”。开了语义召回时，每次调用多一次查询嵌入，
 #   范围内还没缓存过的条目也会顺带嵌入一次。子代理回合和记忆总闸关闭时不可用。
-# - false：不注册该工具，主模型只能看到自动召回注入的记忆。
+# - false：该工具在当前运行中不可用，主模型只能看到自动召回注入的记忆。
 # 只能由你经 /settings 或配置文件修改，模型不能自己打开；改后重启 Gateway 生效。
-enable_memory_search_tool: false
+enable_memory_search_tool: true
 
 # 代理自助安排 Gateway 安全重启（默认开启）：
 # - true：本机管理员的主会话代理可用 restart_gateway 工具安排重启。Gateway 先停领新请求、等在跑的回合结束，
@@ -1170,9 +1170,9 @@ tool_output_externalize_on_low_headroom: true
 # read_file 工具最多返回多少字符，避免单次结果太长
 tool_read_max_chars: 16000
 
-# 默认关闭；开启后，write_file/edit_file/apply_patch 沿原回执反馈有界 JSON 语法观察。
+# 默认开启，write_file/edit_file/apply_patch 沿原回执反馈有界 JSON 语法观察。
 # 不拦截分块或故意无效的文本，不自动修复、不扫描目录，也不决定任务是否完成。
-enable_file_syntax_diagnostics: false
+enable_file_syntax_diagnostics: true
 
 # list_files 工具最多列出多少条结果
 tool_list_max_entries: 200
@@ -1288,14 +1288,11 @@ tool_catalog_deferred_categories: ["collaboration", "web", "vision", "meta", "mc
 # 工具检索不改缓存段内的原生工具表（缓存钉住）。工具定义位于提示最前部（DeepSeek 实测、Anthropic 文档的缓存顺序
 # 均为 tools → system → messages），中途用 tool_search 加载新工具会让整段提示缓存作废：2026-11-07 四窗口实测
 # 每次重读 17万～35万 token，占全部未命中的约 26%。
-# - true：本缓存段内不改原生工具表；新工具的完整参数定义随 tool_search 结果给出，模型直接按名调用；
-#   下次 Compact 时（前缀本来就重建）并入原生工具表。权限和可调用范围不变。
-# - false：保持旧行为，加载后的下一次请求立刻带上新工具的原生定义。
+# - true（默认）：支持按名调用的协议在当前缓存段保留原生工具表，模型可根据 tool_search 结果按名调用。
+#   仍获授权的新工具可在下次 Compact 时并入原生工具表。需要原生工具定义的协议按其能力装载。
+# - false：工具发现后在下一次请求中装载新工具的原生定义。
 # 保存后由现有布尔开关刷新入口同步到运行配置，无需重建工具注册表。
-tool_discovery_cache_pin_enabled: false
-
-# 工具目录条目是否带示例；默认关闭以控制每轮上下文，完整示例仍可通过 tool_search(action=catalog) 读取。
-tool_catalog_include_examples: false
+tool_discovery_cache_pin_enabled: true
 
 # 每次注入 prompt 的“工具详细说明”条数已固定为代码常量（agent/core.TOOL_RETRIEVAL_LIMIT，2026-09-28 参数减量）。
 

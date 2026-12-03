@@ -256,7 +256,7 @@ class _ToolConfigFields:
     # （DEFAULT_MICROCOMPACT_KEEP_RECENT_COUNT / DEFAULT_PTL_RETRY_MAX_COUNT），不再是配置项（2026-09-28 参数减量）。
     tool_read_max_chars: int = 16_000
     # 三种原生文件修改工具反馈有界 JSON 语法观察；不拦分块写入，不决定任务完成。
-    enable_file_syntax_diagnostics: bool = False
+    enable_file_syntax_diagnostics: bool = True
     tool_list_max_entries: int = 200
     tool_search_max_matches: int = 50
     tool_web_max_chars: int = 100_000
@@ -287,18 +287,14 @@ class _ToolConfigFields:
     stream_enabled: bool = True
     tool_catalog_mode: str = "compact"
     tool_catalog_categories: list[str] = field(default_factory=list)
-    # Default prompt catalog stays compact: examples and long parameter notes
-    # 完整目录和示例可经 tool_search(action="catalog") 或推荐工具详情查看。
-    tool_catalog_include_examples: bool = False
     # 渐进式披露:这些 category 仍注册，但不进初始模型 schema；通过 tool_search 加载。
     # 递归代理和持续目标控制属于主链，orchestration/goal 默认首轮直出；显式 allowed_tools 的
     # 结构化后台/runner profile 仍保持全量直出。[] 恢复全量。
     tool_catalog_deferred_categories: list[str] = field(
         default_factory=lambda: ["collaboration", "web", "vision", "meta", "mcp"]
     )
-    # 打开后 tool_search/盲调补表不在缓存段内改原生工具表（换工具表会让整段提示缓存作废），新工具定义随工具结果给出、
-    # 模型按名调用，下次 Compact 时并入原生工具表；默认关，验收通过后再改默认值。
-    tool_discovery_cache_pin_enabled: bool = False
+    # 默认在同一缓存段内保留原生工具表。支持按名调用的协议可在 Compact 前使用工具结果中的定义。
+    tool_discovery_cache_pin_enabled: bool = True
     # 推荐区和 tool_search 的检索容量已降为 agent/core.py 的具名常量 TOOL_RETRIEVAL_LIMIT_COUNT（2026-09-28 参数减量）。
     # 工具语义检索开关；向量来自与记忆语义召回共用的嵌入服务 embedding_*（没配模型时只走关键词）。
     tool_vector_search_enabled: bool = True
@@ -622,8 +618,8 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     self_learning_timeout_seconds: int = 180
     # 主会话代理可用 manage_models 工具直接增删改切 owner 模型目录；关闭后只能用 TUI /model 手动配置。
     enable_model_profile_tool: bool = True
-    # 主模型可用 memory_search 只读检索本人正式长期记忆（自动召回漏掉时自查）；默认关，关着不注册该工具。
-    enable_memory_search_tool: bool = False
+    # 主模型默认可发现 memory_search，只读检索本人正式长期记忆。关闭开关后，该工具不可用。
+    enable_memory_search_tool: bool = True
     # 本机管理员主代理可用 restart_gateway 工具安排 Gateway 安全重启（先排空再换进程）；关闭后不注册该工具。
     enable_gateway_restart_tool: bool = True
     # TUI 发现 Gateway 换了安装（runtime_prefix 不同）且自身空闲时在同一终端原地换成同版客户端（同会话、不退出全屏）；关闭后只在 footer 提示。

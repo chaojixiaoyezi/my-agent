@@ -32,9 +32,8 @@ from agent_py_agent.tests._tool_runtime_harness import execute_registry_test_cal
 PERSONAL = {"scope_type": "personal", "scope_key": "personal"}
 
 
-def _agent(tmp_path: Path, *, enabled: bool = True, **kw) -> SimpleAgent:
-    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), prompt_files=[],
-                         enable_memory_search_tool=enabled, **kw)
+def _agent(tmp_path: Path, **kw) -> SimpleAgent:
+    config = AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home"), prompt_files=[], **kw)
     return SimpleAgent(config, tmp_path / "repo")
 
 
@@ -54,18 +53,19 @@ def _digest(path: Path) -> str:
 
 
 # LLM: 只更新开关的运行时门控合同，关闭时 canonical 执行仍必须在 handler 前拒绝。
-# 函数用途: 验证默认关闭时快照不放行记忆检索，并报告准确原因。
+# 函数用途: 验证显式关闭时快照不放行记忆检索，并报告准确原因。
 def test_switch_off_keeps_tool_out_of_runtime_snapshot(tmp_path):
-    agent = _agent(tmp_path, enabled=False)
-    assert AgentConfig().enable_memory_search_tool is False
+    agent = _agent(tmp_path, enable_memory_search_tool=False)
     snapshot = agent.tools.runtime_snapshot()
     assert "memory_search" not in snapshot.available_tool_names
     assert ("memory_search", "TOOL_UNAVAILABLE", "disabled by enable_memory_search_tool") in snapshot.unavailable_tools
+    search = execute_registry_test_call(agent.tools, "tool_search", {"names": ["memory_search"]}, register_with=agent)
+    assert search.ok and search.metadata["handler_details"]["tool_search"]["loaded_tool_names"] == []
     result = execute_registry_test_call(agent.tools, "memory_search", {"query": "端口"})
     assert result.ok is False and result.error_code == "TOOL_NOT_IN_RUNTIME_SNAPSHOT"
 
 
-def test_switch_on_registers_read_only_tool_with_closed_schema(tmp_path):
+def test_default_discovery_registers_deferred_read_only_tool_with_closed_schema(tmp_path):
     agent = _agent(tmp_path)
     tool = agent.tools.tools["memory_search"]
     assert isinstance(tool, MemorySearchTool)
@@ -73,7 +73,15 @@ def test_switch_on_registers_read_only_tool_with_closed_schema(tmp_path):
     assert tool.runtime_policy.effect_resolver.by_parameter == ()
     schema = tool.model_spec.input_schema
     assert schema["additionalProperties"] is False and set(schema["properties"]) == {"query", "limit", "kind", "project"}
-    assert "memory_search" in agent.tools.runtime_snapshot(run_id="r").available_tool_names
+    snapshot = agent.tools.runtime_snapshot(run_id="r")
+    assert "memory_search" in snapshot.available_tool_names
+    assert "memory_search" not in {spec.name for spec in agent.tools.model_visible_specs(runtime_snapshot=snapshot)}
+
+    search = execute_registry_test_call(agent.tools, "tool_search", {"names": ["memory_search"]}, register_with=agent)
+    assert search.ok, search.output
+    assert search.metadata["handler_details"]["tool_search"]["loaded_tool_names"] == ["memory_search"]
+    entry_id = _remember(agent, "社区图书借阅服务使用8080端口")
+    assert [entry["entry_id"] for entry in _call(agent, {"query": "端口"})["entries"]] == [entry_id]
 
 
 def test_write_parameters_are_rejected_before_the_handler_runs(tmp_path):
@@ -194,6 +202,8 @@ def test_unavailable_when_auto_recall_is_suppressed(tmp_path, monkeypatch):
         snapshot = agent.tools.runtime_snapshot(run_id="r")
         assert "memory_search" not in snapshot.available_tool_names
         assert ("memory_search", "TOOL_UNAVAILABLE") in {item[:2] for item in snapshot.unavailable_tools}
+        result = execute_registry_test_call(agent.tools, "memory_search", {"query": "端口"})
+        assert result.ok is False and result.error_code == "TOOL_NOT_IN_RUNTIME_SNAPSHOT"
     monkeypatch.setattr(agent, "_current_run_params",
                         SimpleNamespace(context_scope="default", task_id="", task_attributes={}), raising=False)
     assert agent.tools.tools["memory_search"].availability().available is True
@@ -203,11 +213,11 @@ def test_unavailable_when_auto_recall_is_suppressed(tmp_path, monkeypatch):
 
 def test_switch_is_a_boundary_the_model_cannot_flip(tmp_path):
     spec = parameter_registry()["enable_memory_search_tool"]
-    assert spec.default is False and spec.writable is False
+    assert spec.default is True and spec.writable is False
     assert "enable_memory_search_tool" in USER_SETTINGS_BOUNDARY_KEYS
     user_config = tmp_path / "user.yaml"
     user_config.write_text("", encoding="utf-8")
-    report = set_parameter("enable_memory_search_tool", True, paths=WritePaths(user_path=user_config),
+    report = set_parameter("enable_memory_search_tool", False, paths=WritePaths(user_path=user_config),
                            origin=ChangeOrigin("model"))
     assert report["ok"] is False and report["code"] == "PARAMETER_BOUNDARY"
     assert user_config.read_text(encoding="utf-8") == ""

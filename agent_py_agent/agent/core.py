@@ -1560,7 +1560,7 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     # 长期记忆写入:记"需要时才想起"的具体事实/事件到 owner memory(对标 长期助手 memory_tool)。
     agent.tools.register(RememberTool(agent))
     # 长期记忆只读检索:自动召回漏掉时主模型自己按当前 owner 与范围查一次(P5-A 缺口 2);
-    # 开关默认关；仍登记实现，每轮快照把关闭的工具标记为不可用。
+    # 每轮快照读取可用性开关，关闭时保留实现登记并标为不可用。
     agent.tools.register(MemorySearchTool(agent), live_gate="enable_memory_search_tool")
     # 人格文件写入:用户表达长期人设/画像/称呼/工作约定时,直接落 SOUL/USER/AGENTS.md(每轮注入,
     # 真正塑造每次交互)。区别于 remember——人设走这个,不进 memory(否则模型惯性把称呼/偏好塞进记忆)。
