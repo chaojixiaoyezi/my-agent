@@ -143,7 +143,6 @@ from .request_errors import (
     ActiveTurnOutcomeUncertainError,
     ConversationPersistenceError,
     SystemCommandRoutingError,
-    gateway_model_response_error_projection,
     gateway_request_load_error_response,
 )
 from .request_pack_verification_notice import queue_pack_verification_notice
@@ -345,9 +344,6 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
     )
     response.update(
         {
-            "ok": True,
-            "status": "done",
-            "response": public_response,
             "backend": result.backend,
             "used_memories": result.used_memories,
             "tool_rounds": result.tool_rounds,
@@ -392,33 +388,23 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
             "memory_resume_context_matches": result.memory_resume_context_matches,
             "memory_resume_context_token_estimate": result.memory_resume_context_token_estimate,
             "memory_resume_context_error": result.memory_resume_context_error,
-            "runtime_status": str(getattr(result, "runtime_status", "ok") or "ok"),
-            "runtime_reason": str(getattr(result, "runtime_reason", "") or ""),
-            "runtime_source": str(getattr(result, "runtime_source", "") or ""),
-            "turn_end_reason": str(getattr(result, "turn_end_reason", "") or ""),
             "conversation_persist_degraded": bool(
                 getattr(result, "conversation_persist_degraded", False)
             ),
             "conversation_persist_error": str(
                 getattr(result, "conversation_persist_error", "") or ""
             ),
-            "channel_delivery": public_delivery,
         }
     )
     evidence = getattr(result, "tool_runtime_evidence", None)
-    if isinstance(evidence, dict):
-        for key in ("declared_file_delivery", "foreground_work"):
-            if isinstance(evidence.get(key), dict):
-                response[key] = evidence[key]
-    verification = getattr(result, "operation_verification", None)
-    if response_renderer.gateway_operation_verification_failed(verification):
-        response["operation_verification"] = verification
-    response.update(gateway_model_response_error_projection(result))
+    if isinstance(evidence, dict) and isinstance(evidence.get("declared_file_delivery"), dict):
+        response["declared_file_delivery"] = evidence["declared_file_delivery"]
+    response.update(response_renderer.project_gateway_run_terminal_outcome(
+        result, public_response=public_response, channel_delivery=public_delivery,
+    ))
 
     if response_renderer.is_silent_user_stop(result):
         _apply_cancelled_gateway_response(response, delivery=public_delivery)
-    else:
-        response.update(response_renderer.project_gateway_result_for_delivery(response))
 
 
 # LLM: 续跑回合（gateway_request_is_active_turn_recovery，只认 recovery 写下的结构化标记）在最终结果 channel_delivery.host_notices

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1949,
+  "count": 1953,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7548,6 +7548,22 @@
       "description": "能力收口停放的封顶秒数，与终态投影每小时完整复核同频。"
     },
     {
+      "name": "_CHUNK_COMPARE_BLOCK_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "只缓存比较过的字节边界；进程更换或淘汰后由原待核索引重新取证。"
+    },
+    {
+      "name": "_CHUNK_COMPARE_CACHE_MAX_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/recovery.py",
+      "value": 128,
+      "unit": "个",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_HISTORY_PREPARATION_RETRY_LIMIT",
       "file": "agent_py_agent/agent/gateway_parts/recovery.py",
       "value": 16,
@@ -7804,6 +7820,14 @@
       "description": "就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。"
     },
     {
+      "name": "_READY_PUBLISH_RESERVE_SECONDS",
+      "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
+      "value": 0.005,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "读原件不持写锁，留出短 CAS、提交及发表后复核的时间。"
+    },
+    {
       "name": "_READY_TIMED_PAGE",
       "file": "agent_py_agent/agent/gateway_parts/request_ready_index.py",
       "value": 4,
@@ -7818,6 +7842,14 @@
       "unit": "",
       "category": "其它",
       "description": ""
+    },
+    {
+      "name": "_BACKOFF_MIGRATION_PAGE",
+      "file": "agent_py_agent/agent/gateway_parts/request_ready_schema.py",
+      "value": 256,
+      "unit": "",
+      "category": "比例阈值",
+      "description": "以原 requests 主键作迁移边界，每次写锁最多拷贝这一页。新写入由同库触发器同步。"
     },
     {
       "name": "REQUEST_TIMELINE_MAX_ENTRIES",

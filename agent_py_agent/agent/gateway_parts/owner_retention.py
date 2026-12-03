@@ -426,8 +426,9 @@ def _append_rebuilt_segment(connection, paths, segment, *, byte_limit, offset, g
             source.seek(offset)
             prefix = connection.execute('SELECT MIN(offset) FROM rebuild_fragment').fetchone()[0]
             rows, consumed, fragment, clear_prefix = [], 0, b'', False
-            while len(rows) < 128 and offset + consumed < before.st_size:
-                if time.monotonic() >= deadline or consumed >= byte_limit:
+            while len(rows) < 128 and offset + consumed < before.st_size and consumed < byte_limit:
+                # 调用方已准入本页，首条有界读取可以完成；时限只阻止开始下一条。
+                if consumed and time.monotonic() >= deadline:
                     break
                 start = offset + consumed
                 line_start = start if prefix is None else prefix
@@ -465,10 +466,9 @@ def _append_rebuilt_segment(connection, paths, segment, *, byte_limit, offset, g
         os.close(directory)
 
 
-def _verify_rebuilt_manifest_tail(paths, manifest, segment, generation, length, records, deadline):
+def _verify_rebuilt_manifest_tail(paths, manifest, segment, generation, length, records):
     from ..common.nofollow_fs import open_readonly_file_beneath
 
-    check_io_deadline(deadline)
     parts = _receipt_segment_parts(segment)
     with os.fdopen(open_readonly_file_beneath(paths.root, parts), 'rb') as source:
         before = os.fstat(source.fileno())
@@ -530,7 +530,8 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
     retain_draft = False
     publish_legacy_witness = False
     try:
-        connection = open_budgeted_sqlite(temporary, timeout=min(0.05, max(0.0, deadline - time.monotonic())))
+        # 私有草稿沿原维护锁单写；超过扫描时限后只收尾已验证的有界页，SQLite 不等待争用。
+        connection = open_budgeted_sqlite(temporary, timeout=0.0)
         try:
             number, position = _prepare_rebuild_progress(connection, fingerprint, sequence)
             offset, generation, records, first_path = position
@@ -545,8 +546,6 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
                     connection, paths, segment, offset=offset, generation=generation,
                     byte_limit=min(max_bytes - consumed, _RECEIPT_MAX_SEGMENT_BYTES), deadline=deadline,
                 )
-                if end == offset or time.monotonic() >= deadline:
-                    break
                 consumed += end - offset
                 records += len(rows)
                 if rows and not first_path:
@@ -568,12 +567,12 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
                                        (offset, generation, records, first_path))
             retain_draft = number < sequence or time.monotonic() >= deadline
             if not retain_draft:
+                # 最后一段的 SHA 校验是单独准入的有界工作，校验完沿原发表流程收尾。
                 if count:
                     selected = bisect_right(start_keys, count) - 1
                     month = ranges[selected][1] if selected >= 0 else ''
                     segment = _receipt_segment_name(count, month)
-                    _verify_rebuilt_manifest_tail(paths, manifest, segment, generation, offset, records, deadline)
-                check_io_deadline(deadline)
+                    _verify_rebuilt_manifest_tail(paths, manifest, segment, generation, offset, records)
                 if explicit_stage and first_path and 'locator_path' not in manifest['last_segment']:
                     manifest['last_segment']['locator_path'] = first_path
                     publish_legacy_witness = True
@@ -582,7 +581,6 @@ def _rebuild_receipt_index(paths, index, *, corrupt_identity=None, staging_time=
                 current = _read_receipt_manifest(paths)
                 if hashlib.sha256(json.dumps(current, sort_keys=True).encode()).hexdigest() != fingerprint:
                     raise DataCorruptionError('gateway_archive_draft_manifest_changed')
-                check_io_deadline(deadline)
                 with connection:
                     connection.execute('BEGIN')
                     connection.execute('DROP TABLE rebuild_fragment')

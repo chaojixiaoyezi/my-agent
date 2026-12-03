@@ -11,6 +11,7 @@ import stat
 import threading
 import time
 import uuid
+from collections import OrderedDict
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
@@ -38,6 +39,11 @@ from .request_active_index import (
     wake_active_index,
 )
 from .request_ready_schema import (
+    ReadyBackoffSource,
+    advance_backoff_migration,
+    ready_backoff_state,
+)
+from .request_ready_schema import (
     has_backoff_extension as _has_backoff_extension,
 )
 from .request_ready_schema import (
@@ -53,6 +59,8 @@ _PAGE = 128
 # 一个有截止时间的切片为每个来源留位置，候选合并后装入一个短写批次。
 _READY_TIMED_PAGE = 4
 _READY_WRITE_BATCH = 16
+# 读原件不持写锁，留出短 CAS、提交及发表后复核的时间。
+_READY_PUBLISH_RESERVE_SECONDS = 0.005
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
 # S4-5d：本进程就绪索引留下脏行（确认失败、搬运没登记上）时的唤醒钩子，按待派发目录登记；维护车道空载退避时靠它立即醒来。
 _DIRTY_WAKERS: dict[str, tuple[Callable[[], None], ...]] = {}
@@ -62,12 +70,42 @@ _COALESCED_LOCK = threading.Lock()
 _COALESCED_NAMES: dict[str, dict[str, _ReadyHint]] = {}
 _COALESCED_WAKE_PENDING: set[str] = set()
 _COALESCE_SCOPE = threading.local()
+# 只保留一次短批容量的越时观察。取出时仍要核对行快照、原件版本和当前终态。
+_DEFERRED_OBSERVATIONS: OrderedDict[tuple[str, str], _DeferredObservation] = OrderedDict()
 
 
 @dataclass(frozen=True, eq=False)
 class _ReadyHint:
     retry_publication: bool = False
     retry_admission: bool = False
+
+
+@dataclass(frozen=True)
+class _DeferredObservation:
+    row: tuple | None
+    stamp: str
+    payload: dict | None
+
+
+def _retain_deferred_observations(inbox: Path, observations: dict[str, _DeferredObservation]) -> None:
+    if not observations:
+        return
+    with _COALESCED_LOCK:
+        for name, observation in observations.items():
+            key = (str(inbox), name)
+            _DEFERRED_OBSERVATIONS[key] = observation
+            _DEFERRED_OBSERVATIONS.move_to_end(key)
+        while len(_DEFERRED_OBSERVATIONS) > _READY_WRITE_BATCH:
+            _DEFERRED_OBSERVATIONS.popitem(last=False)
+    enqueue_coalesced_ready_names(inbox, tuple(observations), wake=False)
+
+
+def _take_deferred_observation(inbox: Path, name: str, row: tuple | None, stamp: str) -> _DeferredObservation | None:
+    with _COALESCED_LOCK:
+        observation = _DEFERRED_OBSERVATIONS.pop((str(inbox), name), None)
+    if observation is not None and observation.row == row and observation.stamp == stamp:
+        return observation
+    return None
 
 
 def _has_ready_waker(inbox: Path) -> bool:
@@ -594,6 +632,7 @@ class _ReadyDeadline:
     deadline: float | None
     phase: str = "snapshot"
     interrupted: bool = False
+    observations: dict[str, _DeferredObservation] = field(default_factory=dict)
 
     def expired(self) -> bool:
         return self.deadline is not None and time.monotonic() >= self.deadline
@@ -657,6 +696,7 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
         deferred = budget.deferral(error)
         if deferred is None:
             raise
+        _retain_deferred_observations(inbox, budget.observations)
         if on_deferred is not None:
             on_deferred(deferred)
         elif deadline is None and deferred.reason == "contention" and budget.phase != "initialize":
@@ -667,10 +707,13 @@ def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
 
 def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
                      has_hints: bool, limit: int):
+    page = None
     if db_path.exists():
         with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-            if db.execute("PRAGMA user_version").fetchone() == (3,) and _has_backoff_extension(db):
-                return _ready_page_rows(db, current, now, has_hints, limit)
+            if db.execute("PRAGMA user_version").fetchone() == (3,):
+                page = _ready_page_rows(db, current, now, has_hints, limit)
+                if _has_backoff_extension(db):
+                    return (*page, False)
 
     # 主文件出生早于 schema 提交；正常读路径不借写连接。
     budget.check("initialize")
@@ -678,9 +721,14 @@ def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: f
         with budget.sql(db):
             _initialize(db)
             budget.check()
+            budget.check("migration")
+            migrating = advance_backoff_migration(db)
+            budget.check()
     budget.check("snapshot")
+    if page is not None:
+        return (*page, migrating)
     with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
-        return _ready_page_rows(db, current, now, has_hints, limit)
+        return (*_ready_page_rows(db, current, now, has_hints, limit), migrating)
 
 
 def _ready_page_rows(db: sqlite3.Connection, current: str, now: float, has_hints: bool, limit: int):
@@ -764,25 +812,61 @@ def _observe_ready_batch(inbox: Path, budget: _ReadyDeadline, names: tuple[str, 
                          hints: dict[str, _ReadyHint]):
     observations = {}
     unobserved = set()
-    for name in names:
+    slowest = 0.0
+    for count, name in enumerate(names):
         budget.check("observe")
+        started = time.monotonic() if budget.deadline is not None else None
+        if started is not None and started + slowest + _READY_PUBLISH_RESERVE_SECONDS >= budget.deadline:
+            return observations, unobserved, count
         path = inbox / projection_key(name)
         row = rows.get(name)
         before = projection_file_stamp(path)
         hint = hints.get(name)
-        if (row is not None and not row[2] and row[3] is not None and row[4] == row[0] and row[1] == before
-                and not (hint and hint.retry_publication)):
-            continue
-        budget.check()
-        observed = _observe(inbox, path, before)
-        if observed is None:
-            unobserved.add(name)
-            observations[name] = None
-            continue
-        budget.check()
-        terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
-        observations[name] = (*observed, terminal)
-    return observations, unobserved
+        unchanged = (row is not None and not row[2] and row[3] is not None and row[4] == row[0]
+                     and row[1] == before and not (hint and hint.retry_publication))
+        if not unchanged:
+            budget.check()
+            deferred = _take_deferred_observation(inbox, name, row, before) if started is not None else None
+            if deferred is None:
+                try:
+                    observed = _observe(inbox, path, before)
+                except BlockingIOError as error:
+                    if started is None or budget.deferral(error) is None:
+                        raise
+                    observed = None
+                deferred = _DeferredObservation(row, before, observed[1] if observed is not None else None)
+            if started is not None:
+                budget.observations[name] = deferred
+            if deferred.payload is None:
+                unobserved.add(name)
+                observations[name] = None
+            else:
+                budget.check()
+                terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
+                observations[name] = (deferred.stamp, deferred.payload, terminal)
+        if started is not None:
+            slowest = max(slowest, time.monotonic() - started)
+    return observations, unobserved, len(names)
+
+
+def _checkpoint_prefix(names: tuple[str, ...], processed: set[str], previous: str, limit: int) -> tuple[str, bool]:
+    for name in names:
+        if name not in processed:
+            return previous, False
+        previous = name
+    return (previous, False) if len(names) == limit else ("", True)
+
+
+def _next_ready_checkpoints(sweep, discovered, directory_names, audit, audit_names, dirty, processed, limit, now):
+    # 目录 cookie 是整页的内核位置。半页先提交行，下拍按已发表的版本略过前缀再续读。
+    next_sweep = discovered if all(name in processed for name in directory_names) else sweep
+    next_name, next_at, dirty_after = audit
+    if next_at <= now:
+        next_name, completed = _checkpoint_prefix(audit_names, processed, next_name, limit)
+        if completed:
+            next_at = now + 30
+    dirty_after, _ = _checkpoint_prefix(dirty, processed, dirty_after, limit)
+    return next_sweep, (next_name, next_at, dirty_after)
 
 
 def _confirm_ready_batch(inbox: Path, budget: _ReadyDeadline, applied: dict, ready_names: set,
@@ -827,19 +911,21 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     limit = _PAGE if budget.deadline is None else _READY_TIMED_PAGE
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
-    sweep, audit, dirty, audit_names, settled = _read_ready_page(db_path, budget, current, now, bool(hints), limit)
+    sweep, audit, dirty, audit_names, settled, migrating = _read_ready_page(
+        db_path, budget, current, now, bool(hints), limit,
+    )
     if settled:
-        if on_settled is not None:
+        if not migrating and on_settled is not None:
             on_settled(float(audit[1]))
-        return False
+        return migrating
 
     stamp, cookie, complete = sweep
     if (complete and stamp != current) or not stamp:
         stamp, cookie, complete = current, "", False
     budget.check("discover")
     found, next_cookie, eof = directory_page(inbox, cookie, limit=limit) if not complete else ((), cookie, True)
-    names = tuple(dict.fromkeys((*hints, *dirty, *audit_names,
-                                *(name for name in found if name.endswith(".json") and _valid_leaf(name)))))
+    directory_names = tuple(name for name in found if name.endswith(".json") and _valid_leaf(name))
+    names = tuple(dict.fromkeys((*hints, *dirty, *audit_names, *directory_names)))
     rows = {}
     if names:
         budget.check("snapshot")
@@ -849,40 +935,52 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                     WHERE name IN ({','.join('?' for _ in names)})""", names)}
     acknowledged = set()
     unresolved = set()
+    processed = set()
     changed = False
     vacuum_due = False
-    covered = False
+    next_sweep = sweep
     next_audit_at = audit[1]
     try:
         for offset in range(0, max(1, len(names)), _READY_WRITE_BATCH):
             batch_names = names[offset:offset + _READY_WRITE_BATCH]
-            observations, unobserved = _observe_ready_batch(inbox, budget, batch_names, rows, hints)
+            observations, unobserved, count = _observe_ready_batch(inbox, budget, batch_names, rows, hints)
+            visited = batch_names[:count]
+            partial = count < len(batch_names)
+            processed.update(visited)
             budget.check("discover")
             latest = _inbox_stamp(inbox)
             covered = eof and latest == stamp
-            final_batch = offset + _READY_WRITE_BATCH >= len(names)
-            next_sweep = (latest, "", False) if eof and not covered else (stamp, next_cookie, covered)
-            next_name = audit_names[-1] if len(audit_names) == limit else ""
-            next_audit_at = (now if next_name else now + 30) if audit[1] <= now else audit[1]
-            next_dirty = dirty[-1] if len(dirty) == limit else ""
-            next_audit = (next_name if audit[1] <= now else audit[0], next_audit_at, next_dirty)
-            # 检查点和已观察到的最后一批同时提交。先登记未观察到的条目，防止跨过后丢失提示。
+            discovered = (latest, "", False) if eof and not covered else (stamp, next_cookie, covered)
+            final_batch = partial or offset + _READY_WRITE_BATCH >= len(names)
+            # 暂不可读的条目可随发表事务登记为 dirty；未访问和 CAS 失败的条目仍留在原游标之后。
             unresolved.update(unobserved)
             if unobserved:
                 enqueue_coalesced_ready_names(inbox, tuple(unobserved), wake=False)
-            checkpoint = final_batch and (next_sweep != sweep or next_audit != audit)
-            if observations or checkpoint:
+            next_audit = audit
+            if final_batch:
+                next_sweep, next_audit = _next_ready_checkpoints(
+                    sweep, discovered, directory_names, audit, audit_names, dirty, processed, limit, now,
+                )
+                next_audit_at = next_audit[1]
+            if observations or next_sweep != sweep or next_audit != audit:
                 budget.check("publish")
                 with private_projection_connection(db_path, blocking=False, deadline=budget.deadline) as db:
                     with budget.sql(db):
                         db.execute("BEGIN IMMEDIATE")
                         applied, ready_names, deferred, raced = _publish_ready_batch(
                             db, inbox, budget, rows, observations, hints, now)
-                        if checkpoint:
+                        processed.difference_update(raced)
+                        if final_batch:
+                            if raced:
+                                next_sweep, next_audit = _next_ready_checkpoints(
+                                    sweep, discovered, directory_names, audit, audit_names, dirty, processed, limit, now,
+                                )
+                                next_audit_at = next_audit[1]
                             budget.check("checkpoint")
                             audit_advanced = _write_ready_checkpoint(db, sweep, next_sweep, audit, next_audit)
-                            vacuum_due = audit_advanced and covered and not next_name
+                            vacuum_due = audit_advanced and next_sweep[2] and next_audit_at > now
                         budget.check("commit")
+                budget.observations.clear()
                 if raced:
                     enqueue_coalesced_ready_names(inbox, tuple(raced), wake=False)
                 stale = _confirm_ready_batch(inbox, budget, applied, ready_names, deferred,
@@ -891,7 +989,9 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                     enqueue_coalesced_ready_names(inbox, tuple(stale), wake=False)
                 unresolved.update(stale | raced)
                 changed |= bool(applied)
-            acknowledged.update(name for name in batch_names if name not in unresolved)
+            acknowledged.update(name for name in visited if name not in unresolved)
+            if partial:
+                break
     finally:
         coalesced_remain = _ack_coalesced_ready_names(inbox, hints, acknowledged)
 
@@ -903,7 +1003,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                 db.execute("BEGIN IMMEDIATE")
                 db.execute("PRAGMA incremental_vacuum(8)").fetchall()
 
-    remaining = not covered or bool(dirty or audit[2] or audit_names or unresolved) or coalesced_remain
+    remaining = (migrating or partial or not next_sweep[2] or bool(dirty or audit[2] or audit_names or unresolved)
+                 or coalesced_remain)
     if on_settled is not None and not remaining and not changed and not hints:
         on_settled(float(next_audit_at))
     return remaining
@@ -964,15 +1065,16 @@ def _provider_backoff_row_deferred(
 def _select_gated_deadline_rows(
     db: sqlite3.Connection,
     *,
+    source: ReadyBackoffSource,
     current: float,
     deadline_bound: tuple[float, float, int, float, str],
     selected_by_name: dict[str, tuple],
     capacity: int,
 ) -> tuple[float, float, int, float, str] | None:
-    """按 requests_backoff_deadline 键集分页 O(log N + page) 拉取已到硬截止期的退避请求。"""
+    """按退避期限索引键集分页，拉取已到硬截止期的退避请求。"""
     if len(selected_by_name) >= capacity:
         exists = db.execute(
-            """SELECT 1 FROM requests
+            f"""SELECT 1 FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                  AND retry_deadline>0 AND retry_deadline<=?
                  AND (retry_deadline, due, rank, queued, name)>(?,?,?,?,?)
@@ -981,8 +1083,8 @@ def _select_gated_deadline_rows(
         ).fetchone()
         return deadline_bound if exists is not None else None
     fetched = db.execute(
-        """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-           FROM requests
+        f"""SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+           FROM {source}
            WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
              AND retry_deadline>0 AND retry_deadline<=?
              AND (retry_deadline, due, rank, queued, name)>(?,?,?,?,?)
@@ -1004,6 +1106,7 @@ def _select_gated_deadline_rows(
 def _select_gated_route_rows(
     db: sqlite3.Connection,
     *,
+    source: ReadyBackoffSource,
     current: float,
     route_bound: tuple[str, float, int, float, str],
     blocked_keys: set[str],
@@ -1012,14 +1115,14 @@ def _select_gated_route_rows(
     capacity: int,
     accept_row: Callable[[tuple], bool],
 ) -> tuple[tuple[str, float, int, float, str] | None, float | None]:
-    """按 requests_backoff_route_due 有界松散跳扫并携带独立续扫游标，永不饿死 128 条之后的健康尾线路。"""
+    """按线路索引有界跳扫，使用独立游标继续枚举后续健康线路。"""
     cur_key, cur_due, cur_rank, cur_queued, cur_name = route_bound
     wake_hint: float | None = None
 
     if len(selected_by_name) >= capacity:
         if cur_key and cur_due < math.inf and cur_key not in blocked_keys:
             more_in_route = db.execute(
-                """SELECT 1 FROM requests
+                f"""SELECT 1 FROM {source}
                    WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                      AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
                    ORDER BY due, rank, queued, name LIMIT 1""",
@@ -1030,7 +1133,7 @@ def _select_gated_route_rows(
                     wake_hint = current + PROVIDER_HALF_OPEN_POLL_SECONDS
                 return route_bound, wake_hint
         more_routes = db.execute(
-            """SELECT 1 FROM requests
+            f"""SELECT 1 FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
                ORDER BY backoff_key LIMIT 1""",
             (cur_key,),
@@ -1040,8 +1143,8 @@ def _select_gated_route_rows(
     # A) 若上一页停在某条可用线路（健康或半开待枚举）内部，先续完该线路剩余成熟行。
     if cur_key and cur_due < math.inf and cur_key not in blocked_keys:
         fetched = db.execute(
-            """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-               FROM requests
+            f"""SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+               FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                  AND backoff_key=? AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
                ORDER BY due, rank, queued, name LIMIT ?""",
@@ -1067,7 +1170,7 @@ def _select_gated_route_rows(
     routes_seen = 0
     while routes_seen < _PAGE:
         next_key_row = db.execute(
-            """SELECT backoff_key FROM requests
+            f"""SELECT backoff_key FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
                ORDER BY backoff_key LIMIT 1""",
             (route_cursor,),
@@ -1082,8 +1185,8 @@ def _select_gated_route_rows(
         if len(selected_by_name) >= capacity:
             return (route_cursor, math.inf, 0, math.inf, ""), wake_hint
         fetched = db.execute(
-            """SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
-               FROM requests
+            f"""SELECT name, stamp, due, rank, queued, backoff_key, retry_deadline, backoff_revision, revision
+               FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                  AND backoff_key=? AND due<=?
                ORDER BY due, rank, queued, name LIMIT ?""",
@@ -1106,7 +1209,7 @@ def _select_gated_route_rows(
         routes_seen += 1
 
     more_routes = db.execute(
-        """SELECT 1 FROM requests
+        f"""SELECT 1 FROM {source}
            WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision AND backoff_key>?
            ORDER BY backoff_key LIMIT 1""",
         (route_cursor,),
@@ -1117,6 +1220,7 @@ def _select_gated_route_rows(
 def _probe_blocked_routes_wake(
     db: sqlite3.Connection,
     *,
+    source: ReadyBackoffSource,
     current: float,
     blocked_open: dict[str, float],
     blocked_keys: tuple[str, ...],
@@ -1128,7 +1232,7 @@ def _probe_blocked_routes_wake(
     earliest: float | None = None
     for key in sorted(blocked_keys, key=_base_wake):
         if db.execute(
-            """SELECT 1 FROM requests
+            f"""SELECT 1 FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                  AND backoff_key=? AND due<=?
                ORDER BY due, rank, queued, name LIMIT 1""",
@@ -1139,7 +1243,7 @@ def _probe_blocked_routes_wake(
 
     if earliest is not None:
         deadline_row = db.execute(
-            """SELECT retry_deadline FROM requests
+            f"""SELECT retry_deadline FROM {source}
                WHERE dirty=0 AND backoff_key<>'' AND backoff_revision=revision
                  AND retry_deadline>0 AND retry_deadline>?
                ORDER BY retry_deadline LIMIT 1""",
@@ -1183,14 +1287,15 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     priority = []
     blocked = set()
     pins = {}
-    has_backoff_cols = False
     route_next: tuple[str, float, int, float, str] | None = None
     deadline_next: tuple[float, float, int, float, str] | None = None
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
         if db.execute("PRAGMA user_version").fetchone() == (0,):
             # 主文件可先出生；没有已提交 schema 时保留待对账状态。
             return ReadySelection((), True, None)
-        has_backoff_cols = _has_backoff_extension(db)
+        state = ready_backoff_state(db)
+        backoff_source = state if state in ("requests", "ready_backoff_rows") else None
+        has_backoff_cols = backoff_source is not None
         extra_cols = ", backoff_key, retry_deadline, backoff_revision, revision" if has_backoff_cols else ""
         join_extra_cols = (
             ", request.backoff_key, request.retry_deadline, request.backoff_revision, request.revision"
@@ -1199,10 +1304,10 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
         future, = db.execute("SELECT MIN(due) FROM requests WHERE dirty=0 AND due>?", (current,)).fetchone()
         audit_at, = db.execute("SELECT next_at FROM audit WHERE id=1").fetchone()
         wake_at = audit_at if future is None else min(future, audit_at)
-        if has_backoff_cols and gated_mode:
+        if backoff_source is not None and gated_mode:
             if bound is not None:
-                # 普通请求、已取消、已终态或旧版 v3 写入走 requests_plain_due 局部索引。
-                rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM requests
+                # 普通请求、已取消、已终态或旧版 v3 写入走普通到期项的局部索引。
+                rows = db.execute(f"""SELECT name, stamp, due, rank, queued{extra_cols} FROM {backoff_source}
                     WHERE dirty=0 AND (backoff_key='' OR backoff_revision<>revision)
                       AND due<=? AND (due, rank, queued, name)>(?,?,?,?)
                     ORDER BY due, rank, queued, name LIMIT ?""",
@@ -1223,7 +1328,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     (rank, current, _PAGE)))
             if blocked_keys:
                 blocked_wake = _probe_blocked_routes_wake(
-                    db, current=current, blocked_open=blocked_open, blocked_keys=blocked_keys,
+                    db, source=backoff_source, current=current, blocked_open=blocked_open, blocked_keys=blocked_keys,
                 )
                 if blocked_wake is not None:
                     wake_at = min(wake_at, blocked_wake)
@@ -1269,10 +1374,11 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                     accepted_priority_ranks.add(rank)
             owners_next = _include_ready_prefix(heads, selected_by_name, capacity=_PAGE // 2, predicate=_accept_row)
             queue_next = _include_ready_prefix(rows, selected_by_name, capacity=_PAGE, predicate=_accept_row)
-            if gated_mode:
+            if backoff_source is not None and gated_mode:
                 if deadline_bound is not None:
                     deadline_next = _select_gated_deadline_rows(
                         db,
+                        source=backoff_source,
                         current=current,
                         deadline_bound=deadline_bound,
                         selected_by_name=selected_by_name,
@@ -1281,6 +1387,7 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
                 if route_bound is not None:
                     route_next, half_open_wake = _select_gated_route_rows(
                         db,
+                        source=backoff_source,
                         current=current,
                         route_bound=route_bound,
                         blocked_keys=blocked_key_set,

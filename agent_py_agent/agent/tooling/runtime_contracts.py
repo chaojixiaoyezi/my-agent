@@ -110,6 +110,8 @@ class ProviderToolCapability:
     shallow_schema: ToolCapabilityStatus = field(default="unknown", kw_only=True)
     off_list_calls: ToolCapabilityStatus = field(default="unknown", kw_only=True)
     schema_evidence: str = field(default="", kw_only=True)
+    # 仅同进程能力 memo 使用；端点瞬时故障后可复验，避免每个新 run 都发探针。
+    schema_retry_not_before: float = field(default=0.0, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self) -> None:
         provider = str(self.provider or "").strip()

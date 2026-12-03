@@ -41,15 +41,35 @@ class SchedulerRunPreparation:
     def check_run_claim(self, run_id: str, claim_id: str) -> None:
         self._require_claim(self._store_snapshot(), run_id, claim_id)
 
+    def _queued_preparation_run(self, store, run_id, expected_queued, expected_job):
+        """复核原准入取得的排队事实和来源定义，防止跨拍变更污染唤醒。"""
+        from .event_sources import event_run_current
+
+        run, _error = self._parse_run(store["runs"].get(run_id))
+        if run is None or run["status"] != "queued" or run != expected_queued:
+            return None
+        job, _error = self._parse_job(store["jobs"].get(run["job_id"]))
+        if run.get("event_source") is not None and (job is None or not event_run_current(job, run)):
+            raise ValueError("事件订阅已停止或更新")
+        return run if job == expected_job else None
+
     # LLM: 旧origin双引用须属原quota owner_root，queued且claim_epoch=0/未start/未冻异源才同次迁移；不覆盖job/source_task或复活终态。
     # 函数用途: 原store一次保存来源快照及合法旧work的old/new证明，竞争领取或终态拒绝，重放沿同一已冻结结果。
-    def prepare_run_context(self, run_id: str, context: dict, *, origin_migration: dict | None = None) -> dict:
+    def prepare_run_context(
+        self, run_id: str, context: dict, *, origin_migration: dict | None = None,
+        expected_queued=None, expected_job=None,
+    ) -> dict | None:
         from .repository import SchedulerConflictError
 
         with self._mutation_scope() as (store, admission):
-            run, _error = self._parse_run(store["runs"].get(run_id))
-            if run is None:
-                raise SchedulerConflictError("定时执行不存在")
+            if expected_queued is None:
+                run, _error = self._parse_run(store["runs"].get(run_id))
+                if run is None:
+                    raise SchedulerConflictError("定时执行不存在")
+            else:
+                run = self._queued_preparation_run(store, run_id, expected_queued, expected_job)
+                if run is None:
+                    return None
             if run.get("execution_context") is not None:
                 if origin_migration is not None and (
                         run.get('origin_thread_id') != origin_migration['to_thread_id']

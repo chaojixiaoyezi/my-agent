@@ -7,10 +7,12 @@ import logging
 import os
 import sqlite3
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import Mock
 
 import pytest
 
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as retention
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
@@ -597,7 +599,8 @@ def test_cold_directory_disappearance_during_rebuild_never_publishes_empty_index
     assert not _rebuild_temporary_files(paths)
 
 
-def test_missing_sidecar_locator_advances_inside_large_cold_file(tmp_path, monkeypatch, runtime_index_link):
+@pytest.mark.parametrize('slow', [False, True], ids=['entry-byte-budget', 'elapsed-time-budget'])
+def test_missing_sidecar_locator_advances_inside_large_cold_file(tmp_path, monkeypatch, runtime_index_link, slow):
     from contextlib import closing
 
     paths = gateway_paths_from_root(tmp_path / 'gateway')
@@ -605,7 +608,7 @@ def test_missing_sidecar_locator_advances_inside_large_cold_file(tmp_path, monke
     hot = paths.root / kind / (key + '.json')
     write_json_file_atomic(hot, {
         'schema_version': 'tui_active_input_outbox.v3', 'entries': {}, 'updated_at': 1,
-        'annotation': 'original data ' * 700,
+        'annotation': 'original data ' * (24_000 if slow else 700),
     })
     original = hot.read_bytes()
     assert not any(report['errors'] for report in _archive(paths, kind))
@@ -614,26 +617,51 @@ def test_missing_sidecar_locator_advances_inside_large_cold_file(tmp_path, monke
     _remove_family(index)
     observations = []
     read = retention._read_rebuild_leaf
+    directory_page = retention.directory_page
+    clock = SimpleNamespace(now=0.0)
+    byte_limit = 32 * 1024 if slow else 512
+
+    def observe_directory(root, parts, cursor, limit):
+        page = directory_page(root, parts, cursor, limit)
+        clock.now += 0.030
+        return page
 
     def observe_page(paths, parts, descriptor, entry, offset, allowance):
         with closing(sqlite3.connect(draft, timeout=0.0)) as contender:
             contender.execute('BEGIN IMMEDIATE')
             contender.rollback()
         observations.append(offset)
-        return read(paths, parts, descriptor, entry, offset, allowance)
+        raw = read(paths, parts, descriptor, entry, offset, allowance)
+        if slow:
+            clock.now += 0.030
+        return raw
 
     monkeypatch.setattr(retention, '_read_rebuild_leaf', observe_page)
+    if slow:
+        monkeypatch.setattr(retention, 'directory_page', observe_directory)
+        clock_view = Mock(wraps=retention.time, monotonic=lambda: clock.now)
+        monkeypatch.setattr(retention, 'time', clock_view)
+        monkeypatch.setattr(json_io, 'time', clock_view)
     for _ in range(100):
         report = retention.archive_terminal_slice(paths, directory=kind, before=100, max_entries=1,
-                                                  max_bytes=512, max_ms=1000)
-        assert not report['errors'] and report['bytes'] <= 512, report
+                                                  max_bytes=byte_limit, max_ms=25 if slow else 1000)
+        assert not report['errors'] and report['bytes'] <= byte_limit, report
         if report['complete']:
             break
         if not index.exists():
             assert draft.exists()
+            if slow:
+                with closing(sqlite3.connect(draft)) as connection:
+                    position, = connection.execute('SELECT position FROM draft WHERE id=1').fetchone()
+                    leaf = json.loads(position).get('leaf')
+                    fragment_size, = connection.execute('SELECT SUM(LENGTH(raw)) FROM draft_fragment').fetchone()
+                    if leaf is not None:
+                        assert leaf[2] == fragment_size == observations[-1] + byte_limit
+                    else:
+                        assert fragment_size is None
     else:
         pytest.fail('durable sidecar cursor did not finish')
-    assert observations == list(range(0, len(original), 512))
+    assert observations == list(range(0, len(original), byte_limit))
     cold = retention.lookup_runtime_file(paths, kind, key + '.json')
     assert cold.read_bytes() == original
     assert len(runtime_index_link) == 1 and not draft.exists()

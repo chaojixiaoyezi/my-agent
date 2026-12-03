@@ -134,7 +134,6 @@ def exposure_revision(thread: object) -> str:
     value = (
         getattr(thread, "loaded_tool_names", ()), discovery,
         metadata.get("pending_discovered_tools", ()), metadata.get("pinned_tool_names", ()),
-        metadata.get("user_activity_generation", 0),
     )
     return hashlib.sha256(json.dumps(value, ensure_ascii=False, default=str,
                                      separators=(",", ":")).encode()).hexdigest()

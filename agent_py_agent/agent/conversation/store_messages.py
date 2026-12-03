@@ -626,8 +626,6 @@ class MessageStore:
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
-    # LLM: 原幂等锁内先恢复布局并封口，再核完整历史、dedupe_key与内容；完整行损坏仍拒绝，不放宽身份核对。
-    # 函数用途: 在原幂等锁内核对 dedupe_key 与输入内容，只首次追加消息并刷新活动时间。
     def append_once(self, request: dict, *, dedupe_key: str) -> MessageLogEntry:
         """Append one transcript event exactly once across retries and process restarts."""
         request = _sanitize_message_request_for_turn(self.storage.root, request)
@@ -643,15 +641,20 @@ class MessageStore:
             except DataCorruptionError:
                 raise
             except Exception as exc:
-                raise DataCorruptionError("conversation transcript is unreadable",
-                                          record_family="conversation.messages", invariant="decodable_dedupe_transcript",
-                                          record_key=f"thread:{thread_id}") from exc
+                raise DataCorruptionError(
+                    f"TRANSCRIPT_DEDUPE_READ_FAILED: {type(exc).__name__} during canonical dedupe preparation; "
+                    "append not_started; verify transcript availability and format before retrying the original key",
+                    record_family="conversation.messages",
+                    invariant="decodable_dedupe_transcript",
+                    record_key=f"thread:{thread_id}",
+                ) from exc
             if observed is None:
                 continue
             with locked_file_transition(transition), locked_json_path(path):
-                if not observed.source_is_current(path):
+                observed = observed.reconcile(path, key)
+                if observed is None:
                     continue
-                manifest = recover_transcript_transition(path)
+                manifest = recover_transcript_transition(path, prepared=observed)
                 _seal_torn_jsonl_tail(path)
                 if not observed.is_current(path, manifest):
                     continue

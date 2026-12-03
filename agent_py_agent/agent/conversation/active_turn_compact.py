@@ -22,6 +22,7 @@ from .compact_checkpoint import committed_live_tool_compact_source_refs
 from .compact_guard import (
     CompactCapacityFacts,
     CompactInterruptCheck,
+    CompactSurfaceSupersededError,
     ConversationCompactError,
     compact_failure_progress_fields,
     raise_if_compact_interrupted,
@@ -383,6 +384,7 @@ def _execute_active_turn_compact(
     request: ActiveTurnArchiveCompactRequest,
 ) -> ActiveTurnArchiveCompactResult:
     from .live_tool_compact import record_live_tool_compact_failure
+    from .tool_discovery import compact_admission_thread
 
     callback = request.progress_callback
     progress = plan.progress
@@ -393,40 +395,48 @@ def _execute_active_turn_compact(
         replacement, provider_compaction = _active_turn_replacement_summary(agent, plan, request)
         raise_if_compact_interrupted(request.interrupt_check)
         progress["_timing"].enter_stage("measuring")
-        replacement, projected = _project_with_live_carry(agent, plan, request, replacement, provider_compaction)
-        projection = projected.projection if projected is not None else None
-        # 接受门与提交记的是折算后的值；projection 本身保留原始纯投影，供宿主提交后改写本轮观测基线。
-        after_tokens = (
-            projected.after_tokens
-            if projected is not None
-            else estimate_tokens({
+        superseded = None
+        for readmit in (False, True):
+            raise_if_compact_interrupted(request.interrupt_check)
+            tool_thread = compact_admission_thread(plan.binding.store, plan.thread)
+            admission_plan = replace(plan, binding=replace(plan.binding, thread=tool_thread))
+            if readmit:
+                try:
+                    projected = _project_active_turn_request(
+                        agent, admission_plan, request, replacement, provider_compaction, readmit=True,
+                    )
+                except ConversationCompactError as exc:
+                    if exc.code in {"COMPACT_CANDIDATE_TOO_LARGE", "COMPACT_NO_PROGRESS"}:
+                        raise superseded from exc
+                    raise
+            else:
+                replacement, projected = _project_with_live_carry(
+                    agent, admission_plan, request, replacement, provider_compaction,
+                )
+            projection = projected.projection if projected is not None else None
+            # 接受门与提交使用校准后的值，下一请求用同一份原始投影。
+            after_tokens = (projected.after_tokens if projected is not None else estimate_tokens({
                 "compact_summary": replacement,
                 "retained_active_turn_tool_calls": plan.retained_records,
-            })
-        )
-        _emit_progress(
-            callback,
-            progress,
-            phase="progress",
-            stage="measuring",
-            percent=65,
-            after_tokens=after_tokens,
-        )
-        _emit_progress(
-            callback,
-            progress,
-            phase="progress",
-            stage="checkpointing",
-            percent=82,
-            after_tokens=after_tokens,
-        )
-        updated = _commit_active_turn_compact(
-            agent, plan, request, replacement, after_tokens,
-            provider_compaction=provider_compaction,
-            kept_loaded_tool_names=projected.kept_loaded_tool_names if projected is not None else None,
-            admitted_surface=projected.admitted_surface if projected is not None else None,
-        )
-    except (InterruptedError, ToolCancelled):
+            }))
+            _emit_progress(callback, progress, phase="progress", stage="measuring", percent=65,
+                           after_tokens=after_tokens)
+            _emit_progress(callback, progress, phase="progress", stage="checkpointing", percent=82,
+                           after_tokens=after_tokens)
+            try:
+                updated = _commit_active_turn_compact(
+                    agent, admission_plan, request, replacement, after_tokens,
+                    provider_compaction=provider_compaction,
+                    kept_loaded_tool_names=projected.kept_loaded_tool_names if projected is not None else None,
+                    admitted_surface=projected.admitted_surface if projected is not None else None,
+                )
+            except CompactSurfaceSupersededError as exc:
+                if readmit or exc.code != "COMPACT_REQUEST_PROJECTION_CHANGED":
+                    raise
+                superseded = exc
+            else:
+                break
+    except (InterruptedError, ToolCancelled, CompactSurfaceSupersededError):
         _emit_progress(
             callback,
             progress,
@@ -551,7 +561,7 @@ def _project_active_turn_request(
     request: ActiveTurnArchiveCompactRequest,
     replacement: str,
     provider_compaction: dict[str, object] | None = None,
-    *, diagnose_failure: bool = True,
+    *, diagnose_failure: bool = True, readmit: bool = False,
 ) -> _ProjectedActiveCandidate | None:
     if request.request_projector is None:
         return None
@@ -560,9 +570,6 @@ def _project_active_turn_request(
     # 服务端压缩记录随候选一起交给宿主投影器（只在有记录时传关键字，旧投影器/替身签名不变）。
     extra = {"provider_compaction": provider_compaction} if provider_compaction else {}
     next_generation = max(0, int(plan.thread.compact_generation or 0)) + 1
-    projection = request.request_projector(replacement, plan.retained_records, next_generation, **extra)
-    raise_if_compact_interrupted(request.interrupt_check)
-    projection = _validated_active_projection(projection)
     calibration = getattr(request, "calibration", None)
     # 唯一最终请求准入（与 transcript/live/native 同一 admit_compact_tool_table）：提交选择只要改变工具表，就让宿主
     #   投影器按选择表重算完整请求再按冻结校准折算，不看预选计量与恢复目标的关系；投影器不能计入工具表时只认原表。
@@ -587,10 +594,23 @@ def _project_active_turn_request(
             return None
         return calibrated_compact_request_tokens(selected.projected_tokens, calibration), selected
 
+    if readmit or baseline_tools != normalized_loaded_tools(plan.thread.loaded_tool_names):
+        current = measure(baseline_tools)
+        if current is None or (readmit and current[1].wire_view is None):
+            raise CompactSurfaceSupersededError(
+                "COMPACT_REQUEST_PROJECTION_CHANGED：无法计量最新工具展示，候选未提交。"
+                "请在当前工具和授权范围下重新准备请求。",
+                code="COMPACT_REQUEST_PROJECTION_CHANGED",
+            )
+        baseline_tokens, projection = current
+    else:
+        projection = request.request_projector(replacement, plan.retained_records, next_generation, **extra)
+        raise_if_compact_interrupted(request.interrupt_check)
+        projection = _validated_active_projection(projection)
+        baseline_tokens = calibrated_compact_request_tokens(projection.projected_tokens, calibration)
     ceiling = _compact_request_input_ceiling(agent, plan.policy)
     admission = admit_effective_compact_tools(
-        agent, plan.binding.thread, selected=selected_tools,
-        baseline_tokens=calibrated_compact_request_tokens(projection.projected_tokens, calibration),
+        agent, plan.binding.thread, selected=selected_tools, baseline_tokens=baseline_tokens,
         baseline_projection=projection, target_tokens=plan.policy.recovery_target_tokens, measure=measure,
         ceiling=ceiling, protected=lambda: turn_held_tool_names(plan.visible_records),
     )

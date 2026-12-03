@@ -36,11 +36,13 @@ def prepare_repository(repository, conversation_store, *, now: float) -> None:
 
 # LLM: 开始前失败仍先领取原 claim 再关闭精确 TaskLink，终态只走原 repository CAS；不能代替已开跑死亡的 unknown。
 # 函数用途: 结算排队过期或执行准备失败，释放原任务车道，不新建或重放工作。
-def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str) -> None:
+def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str, expected_queued=None) -> None:
     from .execution import close_unstarted_task
     from .repository import SchedulerRunFinish
 
-    claimed = service.repository.claim_run(str(run.get("run_id") or ""), lease_seconds=30, now=now)
+    claimed = service.repository.claim_run(
+        str(run.get("run_id") or ""), lease_seconds=30, now=now, expected_queued=expected_queued,
+    )
     if claimed is None:
         return
     close_unstarted_task(service, claimed, now=now)

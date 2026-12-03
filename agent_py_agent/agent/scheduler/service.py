@@ -586,8 +586,9 @@ class SchedulerService:
         *,
         now: float,
         status: str = "failed",
+        expected_queued: dict[str, object] | None = None,
     ) -> None:
-        fail_unstarted(self, run, error_code, now=now, status=status)
+        fail_unstarted(self, run, error_code, now=now, status=status, expected_queued=expected_queued)
 
 
 # LLM: 来源仅由持久scheduler run构造；定时唤醒不可学习，模型字段不能覆盖，保留main的任务/权限元数据。

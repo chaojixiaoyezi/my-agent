@@ -988,7 +988,7 @@ def _terminate(process, *, birth=None, deadline=None):
 
 
 def _cleanup_process(process, *, birth=None, require_tree_coverage: bool = False, scope=None):
-    """保留即时清理回执，Darwin 额外核实准入承担的原组及已观察实例。"""
+    """分别核实即时清理回执及准入承担的原组和已观察实例。"""
     deadline = time.monotonic() + 0.5
     group_only = not require_tree_coverage and os.name == 'posix' and process.returncode is not None
     facts = {'pid': process.pid, 'birth_token': birth or '', 'tree_observation_complete': False}
@@ -1004,13 +1004,13 @@ def _cleanup_process(process, *, birth=None, require_tree_coverage: bool = False
             tree_confirmed, termination = _terminate(process, birth=birth, deadline=deadline)
             if termination is not None:
                 facts['termination'] = termination
-                if scope is None:
-                    facts['tree_observation_complete'] = termination.get('tree_observation_complete') is True
-                else:
+                if scope is not None:
                     scope.retain_termination(termination)
+                if scope is not None and scope.platform == 'darwin':
                     termination['observed_tree_snapshot_complete'] = termination.get('tree_observation_complete') is True
                     termination['observed_instances_confirmed'] = termination.get('confirmed') is True
                     termination.update(confirmed=False, tree_observation_complete=False)
+                facts['tree_observation_complete'] = termination.get('tree_observation_complete') is True
             process.wait(timeout=max(0.0, deadline - time.monotonic()))
             if os.name == 'posix':
                 group_gone = _script_group_gone(process.pid)
@@ -1021,7 +1021,7 @@ def _cleanup_process(process, *, birth=None, require_tree_coverage: bool = False
         facts.update(exception_type=type(exc).__name__, errno=getattr(exc, 'errno', None),
                      message=str(exc))
     if scope is not None:
-        scope.initial_exit = scope.observe_exit(lambda: group_gone)
+        scope.initial_exit = scope.observe_exit(lambda: group_gone, deadline=deadline)
         if tree_confirmed and scope.initial_exit.state == 'closed_empty' and 'exception_type' not in facts:
             return {}
         facts.update(admission_scope_state=scope.initial_exit.state, admission_scope_reason=scope.initial_exit.reason)
@@ -1031,7 +1031,7 @@ def _cleanup_process(process, *, birth=None, require_tree_coverage: bool = False
     if group_only:
         facts.setdefault('message', '仍可观察到原组号' if group_gone is False else '无法核实原进程组退出')
         next_action = '核实原进程组及本次操作副作用；不要向已回收组长的组号发送终止信号'
-    elif scope is not None:
+    elif scope is not None and scope.platform == 'darwin':
         facts.setdefault('message', '原组或已观察实例尚未确认退出' if tree_confirmed
                          else '本次清理未能核实原组和已观察实例的退出结果')
         next_action = '核实原组及本次已观察的进程实例，并确认操作副作用后再决定是否重试'
@@ -1109,7 +1109,7 @@ def _recheck_before_launch(cred_lease: ScriptCredentialLease | None, capture: di
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
 #   T7-03: spawn+轮询+进程组回收整段持有前台子进程准入名额（仅 Gateway 托管生效，CLI 立即放行且期限不变），
 #   排队时间计入脚本期限；排队耗尽期限按未启动的 SCRIPT_TIMEOUT 交回，排队中取消照常抛 ToolCancelled（未启动）；
-#   Darwin 按原组和已观察实例归还名额，凭据回执仍要求完整树证明。Q-04：拿到名额后、Popen 之前先跑 prelaunch_check。
+#   Darwin/Linux 按原组和已观察实例归还名额，凭据回执仍要求原清理证明。Q-04：拿到名额后、Popen 之前先跑 prelaunch_check。
 # 函数用途: 真正启动脚本并返回退出码、输出及超时或输出超限标记。
 def _execute(command, folder, environment, input_json, timeout, capture, *, cred_file=None, cred_redaction=None):
     # 连同数据源/守卫/继承环境与 argv 一起检查；不能截断环境或误报进程已启动。
@@ -1167,7 +1167,9 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                     birth, natural_exit = '', False
                     try:
                         birth = capture_owned_process_birth(process.pid)
-                        if os.name == 'posix' and sys.platform == 'darwin':
+                        # Linux 只绑定本次启动的精确 procfs 身份，弱文本指纹不能补建准入范围。
+                        if os.name == 'posix' and (sys.platform == 'darwin'
+                                or sys.platform == 'linux' and birth.startswith('proc:')):
                             scope = ProcessLaunchScope(process, birth)
                         while not (natural_exit := (
                                 observe_owned_posix_root(process) is True if os.name == 'posix'
@@ -1193,14 +1195,16 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                             }
                         else:
                             cleanup = _cleanup_process(process, birth=birth, require_tree_coverage=True, scope=scope)
-                            capture['process_tree_reaped'] = scope is None and cleanup == {}
-                            if scope is not None:
+                            darwin_scope = scope is not None and scope.platform == 'darwin'
+                            capture['process_tree_reaped'] = not darwin_scope and cleanup == {}
+                            if scope is not None and (darwin_scope or cleanup):
                                 observation = scope.initial_exit
+                                complete = cleanup.get('tree_observation_complete', False)
                                 capture['process_cleanup_observation'] = {
                                     'leader_exited': process.returncode is not None,
                                     'tree_reaped': False,
-                                    'tree_observation_complete': False,
-                                    'tree_coverage': 'unverified',
+                                    'tree_observation_complete': complete,
+                                    'tree_coverage': 'verified' if complete else 'unverified',
                                     'containment_capability': scope.capability,
                                     'admission_scope_state': observation.state,
                                     'admission_scope_reason': observation.reason,

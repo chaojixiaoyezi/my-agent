@@ -11,8 +11,13 @@ import pytest
 from agent_py_agent.agent.adapter.delivery import PendingGatewayReply
 from agent_py_agent.agent.adapter.manager import _GatewayReplyPollClient
 from agent_py_agent.agent.agent_core.models import AgentRunResult
+from agent_py_agent.agent.conversation.background_history import background_display_turn_from_row
 from agent_py_agent.agent.gateway_parts import audit_service, request_execution
 from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
+from agent_py_agent.agent.gateway_parts.control_service import (
+    GatewayControlScope,
+    resolve_gateway_scope_agent,
+)
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.owner_retention import (
     lookup_sealed_receipt,
@@ -40,6 +45,8 @@ from agent_py_agent.cli.chat_parts.gateway_client import (
     submit_chat_request,
 )
 from agent_py_agent.cli.chat_parts.plain_handlers import PlainJobContext, _plain_gateway_handle
+from agent_py_agent.cli.chat_parts.tui_block_renderer import TuiRenderContext, render_tui_snapshot
+from agent_py_agent.cli.chat_parts.tui_markdown import fragments_text
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
 from agent_py_agent.cli.chat_parts.tui_worker_paths import _gateway_outcome
 from agent_py_agent.cli.turn_completion import TurnClock
@@ -60,16 +67,17 @@ _VERIFICATION = {
 }
 
 
-def _client(gateway, *, user="local-agent"):
+def _client(gateway, *, user="local-agent", channel="chat"):
     return SimpleNamespace(
         config=SimpleNamespace(gateway_auth_token=gateway.token, agent_name="test", gateway_request_timeout=12),
-        gateway_request_identity=lambda: {"user_id": user, "channel": "chat"},
+        gateway_request_identity=lambda: {"user_id": user, "channel": channel},
         gateway_request_workspace=dict,
     )
 
 
-def _observer(gateway, *, user="local-agent"):
-    return NetworkGatewayObserver(_client(gateway, user=user), f"http://127.0.0.1:{gateway.server.server.server_address[1]}")
+def _observer(gateway, *, user="local-agent", channel="chat"):
+    return NetworkGatewayObserver(_client(gateway, user=user, channel=channel),
+                                  f"http://127.0.0.1:{gateway.server.server.server_address[1]}")
 
 
 def _reply_poll(gateway, request_id, *, user="local-agent"):
@@ -79,17 +87,24 @@ def _reply_poll(gateway, request_id, *, user="local-agent"):
     return client.poll_response(PendingGatewayReply(request_id, "chat", user, "test-reply"), interval=0)
 
 
-def _controlled_result(monkeypatch, *, text, work=None, verification=None):
+def _controlled_result(monkeypatch, *, text, work=None, verification=None, **runtime_fields):
+    native = [{"role": "assistant", "content": [{"type": "text", "text": text}]}]
+
     def run(_context, _prompt, conversation, *, observer, park=True):
         yield from ()
         return AgentRunResult(
-            prompt="", response=text, backend="echo", used_memories=0, turn_end_reason="natural",
+            prompt="", response=text, backend="echo", used_memories=0,
+            turn_end_reason=runtime_fields.get("turn_end_reason", "completed"),
+            runtime_status=runtime_fields.get("runtime_status", "ok"),
+            runtime_reason=runtime_fields.get("runtime_reason", ""),
+            runtime_source=runtime_fields.get("runtime_source", ""),
             operation_verification=verification,
             tool_runtime_evidence={"foreground_work": work} if work is not None else None,
-            canonical_native_messages=[{"role": "assistant", "content": [{"type": "text", "text": text}]}],
+            canonical_native_messages=native,
         ), conversation
 
     monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact_steps", run)
+    return native
 
 
 def test_live_work_pending_ends_plain_and_tui_foreground_and_delivers_to_im(startup_gateway, monkeypatch, capsys):
@@ -174,6 +189,118 @@ def test_live_marker_only_preserves_original_operation_and_native_record(startup
     status, body = _observer(gateway).request_json("GET", f"/result/{request_id}")
     assert status == 200 and body["ok"] is False and body["error_code"] == OPERATION_VERIFICATION_FAILED
     assert "勿重发整个请求" in _reply_poll(gateway, request_id)
+
+
+@pytest.mark.parametrize(("text", "work", "verification", "terminal", "runtime"), [
+    pytest.param(_REPLY, None, None, ("done", "completed", ""), {}, id="ordinary"),
+    pytest.param(_REPLY, _WORK, None, ("work_pending", "unfinished", ""), {}, id="pending-prose"),
+    pytest.param("", _WORK, None, ("work_pending", "unfinished", ""), {}, id="pending-empty"),
+    pytest.param(_MARKER, _WORK, None, ("work_pending", "unfinished", ""), {}, id="pending-marker"),
+    pytest.param(_REPLY, _WORK, _VERIFICATION, ("failed", "failed", OPERATION_VERIFICATION_FAILED), {}, id="operation-prose"),
+    pytest.param("", _WORK, _VERIFICATION, ("failed", "failed", OPERATION_VERIFICATION_FAILED), {}, id="operation-empty"),
+    pytest.param(_MARKER, _WORK, _VERIFICATION, ("failed", "failed", OPERATION_VERIFICATION_FAILED), {}, id="operation-marker"),
+    pytest.param(_MARKER, _WORK, _VERIFICATION, ("failed", "failed", "MODEL_EMPTY_RESPONSE"),
+                 {"runtime_status": "error", "runtime_source": "model_provider", "runtime_reason": "MODEL_EMPTY_RESPONSE",
+                  "turn_end_reason": "error"}, id="provider-error"),
+    pytest.param(_MARKER, _WORK, _VERIFICATION, ("interrupted", "interrupted", "INTERRUPTED"),
+                 {"runtime_status": "cancelled", "runtime_reason": "user_stop", "turn_end_reason": "aborted"}, id="stop"),
+])
+def test_live_and_closed_replay_share_rich_terminal_status(startup_gateway, monkeypatch, text, work, verification, terminal, runtime):
+    gateway = startup_gateway
+    expected_status, display_status, error_code = terminal
+    native = _controlled_result(monkeypatch, text=text, work=work, verification=verification, **runtime)
+    session_id = "rich-terminal-session"
+    identity = {"user": "terminal-owner", "channel": "feishu"}
+    request_id, _, _ = submit_chat_request(
+        gateway.paths, agent=_client(gateway, **identity),
+        content=ChatRequestContent(
+            "请核对本轮状态", [], [], True, False, None,
+            chat_session_id=session_id, client_message_id="rich-terminal", rich_transcript=True,
+        ),
+    )
+    assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="rich-terminal") == 1
+    observer = _observer(gateway, **identity)
+    status, response = observer.request_json("GET", f"/result/{request_id}")
+    assert status == 200 and response["status"] == expected_status
+    assert response["error_code"] == error_code
+    public_text = "" if text == _MARKER else text
+    assert response["response"] == response["channel_delivery"]["content"] == public_text
+    if expected_status == "work_pending":
+        assert response["ok"] is False and response["turn_phase"] == "closed"
+        assert response["foreground_work"] == {"foreground_ended": True, "work_pending": True}
+    else:
+        assert "foreground_work" not in response
+
+    live = TuiRuntime(session_id)
+    live.begin_turn(request_id)
+    ctx = SimpleNamespace(job=SimpleNamespace(show_prompt=False),
+                          cfg=SimpleNamespace(state_lock=threading.Lock(), last_token_estimate_ref=[0]))
+    _, _, summary = _gateway_outcome(ctx, response)
+    live.complete_turn(request_id, summary)
+    assert live.store.snapshot().status.completion["status"] == display_status
+
+    canonical = json.loads((gateway.paths.terminal / f"{request_id}.json").read_bytes())
+    assert canonical["status"] == expected_status
+    bucket = gateway.paths.failed if expected_status == "failed" else gateway.paths.done
+    assert (bucket / f"{request_id}.json").is_file()
+    assert not (gateway.paths.processing / f"{request_id}.json").exists()
+    if work is not None:
+        assert canonical["terminal_response"]["foreground_work"] == work
+    if verification is not None:
+        assert canonical["terminal_response"]["operation_verification"] == verification
+    thread_id = canonical["conversation_claim"]["thread_id"]
+    scope = GatewayControlScope(user_id=identity["user"], channel=identity["channel"], conversation_id=session_id)
+    store = resolve_gateway_scope_agent(gateway.host, scope).conversation_store
+    final = store.messages.recent(thread_id, limit=0)[-1]
+    assert final.role == "assistant" and final.content == public_text
+    assert final.metadata["turn_end_reason"] == runtime.get("turn_end_reason", "completed")
+    assert final.metadata["canonical_native_messages"]["messages"] == native
+    rich = background_display_turn_from_row(final)
+    assert rich and rich["gateway_request_id"] == request_id
+    persisted_timing, = [row for row in rich["events"] if row["payload"].get("source_kind") == "turn_timing"]
+    assert persisted_timing["payload"]["display"]["status"] == display_status
+
+    status, history = observer.request_json("POST", "/client/history", {"conversation_id": session_id, "limit": 2})
+    assert status == 200 and history["ok"] is True
+    replay_timing, = [row for row in history["display_events"] if row["payload"].get("source_kind") == "turn_timing"]
+    assert replay_timing["payload"] == persisted_timing["payload"]
+    reopened = TuiRuntime(session_id)
+    reopened.publish_recovered_history((), display_events=history["display_events"])
+    frame = render_tui_snapshot(reopened.store.snapshot(), TuiRenderContext(width=180))
+    lines = [fragments_text(line) for line in frame.transcript_lines]
+    label = {"completed": "完成于", "unfinished": "未完成于", "failed": "失败于", "interrupted": "已中断于"}[display_status]
+    assert sum(f" · {label} " in line for line in lines) == 1
+    public = json.dumps([response, history], ensure_ascii=False)
+    for private in (_MARKER, "wakeable_root", _WORK["wakeable_root"], "operation-test-internal", "canonical_native_messages"):
+        assert private not in public
+    outsider = _observer(gateway, user="other-owner", channel=identity["channel"])
+    denied, result = outsider.request_json("GET", f"/result/{request_id}")
+    assert denied == 403 and "response" not in result
+    status, other_history = outsider.request_json("POST", "/client/history", {"conversation_id": session_id})
+    assert status == 200 and not other_history["display_events"]
+
+
+@pytest.mark.parametrize(("text", "work", "expected_status"), [
+    pytest.param("", None, "failed", id="empty"),
+    pytest.param(_MARKER, None, "failed", id="marker"),
+    pytest.param(_MARKER, {"foreground_ended": True, "work_pending": True}, "failed", id="missing-root"),
+    pytest.param("", {**_WORK, "wakeable_root": "  "}, "failed", id="blank-root"),
+    pytest.param(_REPLY, {**_WORK, "wakeable_root": False}, "done", id="non-string-root"),
+])
+def test_live_empty_reply_requires_a_proven_terminal_outcome(startup_gateway, monkeypatch, text, work, expected_status):
+    gateway = startup_gateway
+    _controlled_result(monkeypatch, text=text, work=work)
+    identity = {"user": "terminal-owner", "channel": "feishu"}
+    request_id, _, _ = submit_chat_request(
+        gateway.paths, agent=_client(gateway, **identity),
+        content=ChatRequestContent("请核对本轮状态", [], [], True, False, None, chat_session_id="no-work-proof"),
+    )
+    assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="no-work-proof") == 1
+    status, response = _observer(gateway, **identity).request_json("GET", f"/result/{request_id}")
+    assert status == 200 and response["status"] == expected_status
+    assert response["response"] == (_REPLY if expected_status == "done" else "")
+    assert response["error_code"] == ("USER_REPLY_UNAVAILABLE" if expected_status == "failed" else "")
+    assert "foreground_work" not in response
 
 
 @pytest.mark.parametrize("sealed", [False, True], ids=["hot", "sealed"])

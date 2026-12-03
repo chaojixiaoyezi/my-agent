@@ -536,14 +536,18 @@ def reply_to_pending_input(request):
     reply_ids = tuple(identity for identity in input_ids if identity in accepted)
     if not reply_ids:
         return False
-    response.text = sanitize_user_visible_text(response.text).content
+    reply_text = sanitize_user_visible_text(response.text).content
     key = hashlib.sha256(json.dumps([agent.home_paths.owner_id, thread_id, reply_task_id, reply_ids]).encode()).hexdigest()
-    message = store.messages.append_once({'thread_id': thread_id, 'role': 'assistant', 'content': response.text,
+    message = store.messages.append_once({'thread_id': thread_id, 'role': 'assistant', 'content': reply_text,
         'metadata': {'reply_is_interim': True, 'user_reply_input_ids': list(reply_ids),
                      'task_id': original.task_id, 'run_id': original.run_id, 'model_call_id': calls[-1]}},
         dedupe_key='active-tool-input-reply:' + key)
-    stamp_response_provenance(params, model_call_ledger(agent), calls[-1], response)
-    delivered = commit_visible_response(params, response, boundary='tools', canonical_message_id=message.message_id)
+    # 一个正式消息 ID 对应一次完整展示，保留原响应的逐段数据供调用侧使用。
+    display_response = copy.copy(response)
+    display_response.text = message.content
+    display_response.assistant_content_blocks = []
+    stamp_response_provenance(params, model_call_ledger(agent), calls[-1], display_response)
+    delivered = commit_visible_response(params, display_response, boundary='tools', canonical_message_id=message.message_id)
     thread = store.threads.require(thread_id)
     bindings = {binding.channel for binding in thread.channel_bindings}
     local_transport = source_channels == {'chat'} or (source_channels == {''} and bindings == {'chat'})

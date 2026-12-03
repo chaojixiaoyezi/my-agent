@@ -26,7 +26,7 @@ def _commit(store, thread, surface):
     )
 
 
-@pytest.mark.parametrize("mutation", ["expose", "tail_rediscovered", "pin", "revoke", "activity"])
+@pytest.mark.parametrize("mutation", ["expose", "tail_rediscovered", "pin", "revoke"])
 def test_effective_surface_rejects_concurrent_change_without_advancing_checkpoint(tmp_path, mutation):
     store = ConversationStore(tmp_path)
     agent = SimpleNamespace(conversation_store=store)
@@ -53,15 +53,11 @@ def test_effective_surface_rejects_concurrent_change_without_advancing_checkpoin
             store.threads.update_atomic(thread.thread_id, lambda current: replace(
                 current, metadata={**current.metadata, "pinned_tool_names": ["first"]},
             ))
-        elif mutation == "revoke":
-            authorized = False
         else:
-            store.threads.update_atomic(thread.thread_id, lambda current: replace(
-                current, metadata={**current.metadata, "user_activity_generation": 1},
-            ))
+            authorized = False
         winner = store.threads.require(thread.thread_id)
         concurrent.set()
-        with pytest.raises(CompactSurfaceSupersededError, match="工具展示或线程活动已更新") as superseded:
+        with pytest.raises(CompactSurfaceSupersededError, match="工具展示或授权范围已更新") as superseded:
             future.result(3)
     record_live_tool_compact_failure(LiveToolCompactBinding(store, thread), superseded.value)
     assert store.threads.require(thread.thread_id) == winner

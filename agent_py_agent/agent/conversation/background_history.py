@@ -66,7 +66,7 @@ class BackgroundTurnHistory:
                                 "completed_at": time.time() if completed_at is None else completed_at}
             self._complete = True
 
-    # LLM: 时间随快照复制；只有canonical成功提交才可把冻结时间投影为成功事件，不重置原时钟。
+    # LLM: 时间随快照复制；由已知的提交终态决定计时展示，不重置原时钟。
     # 函数用途: 导出完整块快照供最终消息 metadata 保存，不让调用方改写 sink 内部历史。
     def snapshot(self) -> dict:
         with self._lock:
@@ -79,22 +79,24 @@ class BackgroundTurnHistory:
             }
 
 
-# LLM: 仅成功canonical提交调用；复用纯领域formatter，无冻结时间、未完快照或失败不补造成功块。
-# 函数用途: 将本工作片已冻结的领域计时幂等加入原显示快照，供实时轮询与磁盘回放共用。
-def completed_display_snapshot(snapshot: dict, end_reason: str) -> dict:
+# LLM: Gateway可提供显式显示终态；未提供时，只有原生完成才有计时块。未完快照或未知时标不补造。
+# 函数用途: 将本工作片已冻结的领域计时幂等加入原显示快照，供磁盘回放使用。
+def completed_display_snapshot(snapshot: dict, end_reason: str, *, display_status: str = "") -> dict:
     value = copy.deepcopy(snapshot)
     duration, ended = value.get("duration_s"), value.get("completed_at")
     request = value.get("request_id")
-    if (end_reason != "completed" or value.get("complete") is not True or not isinstance(request, str)
+    status = display_status or ("completed" if end_reason == "completed" else "")
+    if (not status or value.get("complete") is not True or not isinstance(request, str)
             or not request or type(duration) not in (int, float) or type(ended) not in (int, float)
             or not math.isfinite(duration) or duration < 0 or not math.isfinite(ended) or ended <= 0):
         return value
-    display = {"logical_id": request, "status": "completed", "elapsed_seconds": duration,
+    display = {"logical_id": request, "status": status, "elapsed_seconds": duration,
                "completed_at": ended, "source": "host_monotonic"}
     if not (text := render_turn_timing(display)):
         return value
     event = {"request_id": request, "block_id": f"{request}:completion", "kind": "system_message", "phase": "completed",
-             "payload": {"text": text, "source_kind": "turn_timing", "title": "回合完成", "display": display}}
+             "payload": {"text": text, "source_kind": "turn_timing",
+                         "title": "回合完成" if status == "completed" else "回合结束", "display": display}}
     value["events"] = [item for item in value.get("events", []) if item.get("block_id") != event["block_id"]] + [event]
     return value
 

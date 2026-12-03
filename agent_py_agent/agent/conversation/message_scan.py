@@ -11,7 +11,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from dataclasses import dataclass, replace
 from json import dumps
 from pathlib import Path
@@ -466,7 +466,7 @@ def _hot_fence_locked(path, handle, layout):
         if (row is not None and row[2:] == (dumps(source), dumps(layout))
                 and isinstance(row[0], str) and len(row[0]) == 32):
             origin = json.loads(row[1])
-            if isinstance(origin, list) and len(origin) == len(source):
+            if isinstance(origin, list) and (len(origin) == len(source) or not origin and layout is None):
                 return replace(fence, lineage=row[0], origin=tuple(origin))
     except (OSError, sqlite3.Error, ValueError, TypeError):
         pass
@@ -519,7 +519,11 @@ def _advance_hot_generation(conn, before, after, layout):
         token, origin = current[:2]
     else:
         token = uuid4().hex
-        origin = dumps(before if _settled_hot_source(before) and before[5:7] == after[5:7] else after)
+        if before is None and layout is None:
+            # 空源首次经规范写口创建，没有旧前缀；转录轮转另有布局代次，不能冒用该证明。
+            origin = dumps(())
+        else:
+            origin = dumps(before if _settled_hot_source(before) and before[5:7] == after[5:7] else after)
     conn.execute("INSERT OR REPLACE INTO hot_generation VALUES (1,?,?,?,?)",
                  (token, origin, dumps(after), encoded_layout))
     return HotReadFence(after, token, tuple(json.loads(origin)))
@@ -636,15 +640,66 @@ def _advance_hot_dedupe(path, before, after, key, address, layout):
 
 @dataclass(frozen=True)
 class PreparedMessageDedupe:
-    source: tuple | None
+    fence: HotReadFence | None
+    manifest_stamp: tuple | None
     manifest: dict | None
     existing: MessageLogEntry | None
+    complete: bool = True
 
-    def source_is_current(self, path):
-        return self.source == _optional_hot_source(path)
+    @property
+    def source(self):
+        return self.fence.source if self.fence is not None else None
+
+    @property
+    def verified_layout(self):
+        if (self.complete and self.manifest is not None and "hot_frontier" in self.manifest
+                and self.manifest.get("hot_identity") == list(self.source[:2])):
+            return self.manifest
 
     def is_current(self, path, manifest):
-        return self.source_is_current(path) and self.manifest == manifest
+        return self.source == _optional_hot_source(path) and self.manifest == manifest
+
+    def reconcile(self, path, key):
+        """消息锁内只接续规范写口发表的纯追加；未知代次回锁外重新准备。"""
+        if self.manifest_stamp != _hot_manifest_stamp(path):
+            return None
+        source = _optional_hot_source(path)
+        if source == self.source:
+            return self
+        if not self.complete or not _plain_hot_source(source):
+            return None
+        layout = self.manifest.get("rotation_id") if self.manifest else None
+        with _open_hot_transcript(path, path.parent) as handle:
+            try:
+                current = _hot_fence_locked(path, handle, layout)
+                if self.fence is None:
+                    extends_prefix = current.trusted and current.origin == ()
+                else:
+                    extends_prefix = current.accepts(self.fence.source, self.fence.lineage)
+                if not extends_prefix or current.manifest_stamp != self.manifest_stamp:
+                    return None
+                existing = self.existing
+                if existing is None:
+                    start = self.source[2] if self.source is not None else 0
+                    usable, address = _projected_dedupe(path, current.source, key)
+                    if usable and address is not None:
+                        if address[0] < start or address[1] > _DEDUPE_PAGE_BYTES:
+                            return None
+                        existing = _indexed_dedupe_message(handle, key, address)
+                        usable = existing is not None
+                    if not usable:
+                        if current.source[2] - start > _DEDUPE_PAGE_BYTES:
+                            return None
+                        handle.seek(start)
+                        _, existing = _dedupe_address_page(handle, current.source[2], key)
+                        if handle.tell() != current.source[2]:
+                            return None
+                latest = _metadata_hot_fence(path, handle)
+                if (latest.source, latest.manifest_stamp) == (current.source, current.manifest_stamp):
+                    return replace(self, fence=current, existing=existing)
+            except MessageReadDeferred:
+                return None
+        return None
 
 
 def _optional_hot_source(path):
@@ -655,7 +710,19 @@ def _optional_hot_source(path):
 
 
 def prepare_message_dedupe(path, key):
-    """冻结布局。规范行扫描与冷段点查均在消息锁外，提交方重验完整代次。"""
+    """冻结布局。规范行扫描与冷段点查均在消息锁外，提交方重验代次。"""
+    try:
+        with ExitStack() as snapshot:
+            return _prepare_message_dedupe(path, key, snapshot)
+    except DataCorruptionError as error:
+        if (error.record_family == "conversation.messages" and error.record_key == f"thread:{path.stem}"
+                and error.invariant in {"stable_source_during_prefix_verification",
+                                        "stable_layout_during_snapshot_open"}):
+            return None
+        raise
+
+
+def _prepare_message_dedupe(path, key, snapshot):
     manifest_stamp = _hot_manifest_stamp(path)
     manifest = transcript_manifest(path) if manifest_stamp is not None else None
     with locked_json_path(path):
@@ -665,21 +732,21 @@ def prepare_message_dedupe(path, key):
         if source is None:
             if manifest is not None:
                 raise FileNotFoundError(path)
-            return PreparedMessageDedupe(None, None, None)
+            return PreparedMessageDedupe(None, manifest_stamp, None, None)
         if not _plain_hot_source(source):
             raise DataCorruptionError("canonical dedupe source must be a regular single-link file")
-        with _open_hot_transcript(path, path.parent) as handle:
-            try:
-                fence = _hot_fence_locked(path, handle, manifest.get("rotation_id") if manifest else None)
-            except MessageReadDeferred:
-                return None
-            if fence.source != source:
-                return None
-            if source[2]:
-                handle.seek(source[2] - 1)
-                if handle.read(1) != b"\n":
-                    # 先交回原 writer 修复半行，再按修复后的真实代次重新选择。
-                    return PreparedMessageDedupe(source, manifest, None)
+        handle = snapshot.enter_context(_open_hot_transcript(path, path.parent))
+        try:
+            fence = _hot_fence_locked(path, handle, manifest.get("rotation_id") if manifest else None)
+        except MessageReadDeferred:
+            return None
+        if fence.source != source:
+            return None
+        if source[2]:
+            handle.seek(source[2] - 1)
+            if handle.read(1) != b"\n":
+                # 先交回原 writer 修复半行，再按修复后的真实代次重新选择。
+                return PreparedMessageDedupe(fence, manifest_stamp, manifest, None, complete=False)
         with _DEDUPE_INDEX_LOCK:
             index = _DEDUPE_INDEX_CACHE.get(str(path))
             if (index is not None and index.trusted and index.source == source
@@ -692,34 +759,37 @@ def prepare_message_dedupe(path, key):
             transcript_generation.observe(source[:5], True)
         if not usable and (fence.trusted or _generation_anchor(source) is not None):
             usable, address = _projected_dedupe(path, source, key)
-    try:
-        cold = cold_message_lookup(path, f'dedupe:{key}') if manifest else None
-    except (ImmutableIndexNodeMissing, TranscriptColdSegmentMissing):
-        cold = None
-        logger.warning('TRANSCRIPT_COLD_LAYER_MISSING thread=%s op=dedupe', path.stem)
-    row = None
-    if not usable or address is not None:
-        with _open_hot_transcript(path, path.parent) as handle:
-            if _descriptor_generation(handle) != source:
+    cold = None
+    if manifest is not None:
+        with TranscriptReader(path) as reader:
+            if (reader.manifest != manifest or reader.opened_source[:2] != source[:2]
+                    or reader.opened_source[2] < source[2]):
                 return None
-            if address is not None:
-                row = _indexed_dedupe_message(handle, key, address)
-                usable = row is not None
-            if not usable:
-                handle.seek(0)
-                while handle.tell() < source[2]:
-                    start = handle.tell()
-                    try:
-                        rows, found = _dedupe_address_page(handle, source[2], key)
-                    except DataCorruptionError:
-                        if _optional_hot_source(path) != source:
-                            return None
-                        raise
-                    if row is None:
-                        row = found
-                    if not _rebuild_hot_dedupe(path, handle, source, start, handle.tell(), rows):
-                        return None
-    return PreparedMessageDedupe(source, manifest, cold[0] if cold is not None else row)
+            try:
+                cold = cold_message_lookup(path, f'dedupe:{key}', reader=reader)
+            except (ImmutableIndexNodeMissing, TranscriptColdSegmentMissing):
+                logger.warning('TRANSCRIPT_COLD_LAYER_MISSING thread=%s op=dedupe', path.stem)
+    row = None
+    if address is not None:
+        row = _indexed_dedupe_message(handle, key, address)
+        usable = row is not None
+    if not usable:
+        handle.seek(0)
+        rebuilding = True
+        while handle.tell() < source[2]:
+            start = handle.tell()
+            try:
+                rows, found = _dedupe_address_page(handle, source[2], key)
+            except DataCorruptionError:
+                if _optional_hot_source(path) != source:
+                    return None
+                raise
+            if row is None:
+                row = found
+            if rebuilding:
+                # 派生索引失去原代 CAS 后停止写页；仍读完已固定的规范前缀，提交时再核追加链。
+                rebuilding = _rebuild_hot_dedupe(path, handle, source, start, handle.tell(), rows)
+    return PreparedMessageDedupe(fence, manifest_stamp, manifest, cold[0] if cold is not None else row)
 
 
 def find_message_dedupe(path: Path, key: str) -> MessageLogEntry | None:
@@ -1251,8 +1321,8 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
     from ..common.nofollow_fs import read_bytes_beneath
 
     base, parts = _transcript_base(path, root)
-    raw = read_bytes_beneath(base, (*parts, path.with_suffix('.manifest.json').name), max_bytes=65536,
-                             require_dir_fd=root is not None)
+    manifest_parts = (*parts, path.with_suffix('.manifest.json').name)
+    raw = read_bytes_beneath(base, manifest_parts, max_bytes=65536, require_dir_fd=root is not None)
     if raw is None:
         return None
     try:
@@ -1263,23 +1333,27 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
             _validate_transcript_manifest(state['before'], path)
             _validate_transcript_manifest(state['after'], path)
             with _open_hot_transcript(path, root) as handle:
-                stamp = os.fstat(handle.fileno())
+                source = _descriptor_generation(handle)
                 if 'old_frontier' in state or 'rotation_id' in state['after']:
                     old = _transcript_prefix_matches(handle, state['before'], frontier=state['old_frontier'],
                                                      path=path, read_budget=read_budget)
                     new = _transcript_prefix_matches(handle, state['after'], path=path, read_budget=read_budget)
                     if old == new:
+                        if (_descriptor_generation(handle) != source or read_bytes_beneath(
+                                base, manifest_parts, max_bytes=65536, require_dir_fd=root is not None) != raw):
+                            raise message_source_changed(path.stem, 'pending transcript changed during selection',
+                                                         invariant='stable_layout_during_snapshot_open')
                         raise ValueError('pending transcript frontiers do not select a unique generation')
                     state = state['before'] if old else state['after']
                 else:
-                    identity = [stamp.st_dev, stamp.st_ino]
+                    identity = list(source[:2])
                     if identity == state['old_identity']:
                         state = state['before']
                     elif identity == state['new_identity']:
                         state = state['after']
                     else:
                         raise ValueError('legacy pending transcript lacks a portable integrity frontier')
-                if (stamp.st_dev, stamp.st_ino) != _hot_transcript_identity(path, root):
+                if source[:2] != _hot_transcript_identity(path, root):
                     raise message_source_changed(path.stem, 'pending transcript replaced during selection',
                                                  invariant='stable_layout_during_snapshot_open')
         _validate_transcript_manifest(state, path)
@@ -1290,7 +1364,7 @@ def transcript_manifest(path: Path, *, root: Path | None = None, read_budget=Non
 
 # LLM: writer必须已持原消息锁；内容校验后更新物理观察，正常读不写；prepared只完成被前缀选中的布局。
 # 函数用途: 在后续追加前收口冷热转换并平滑更新设备观察，不覆盖迟到追加。
-def recover_transcript_transition(path: Path):
+def recover_transcript_transition(path: Path, *, prepared: PreparedMessageDedupe | None = None):
     from ..common.nofollow_fs import read_bytes_beneath, write_text_atomic_beneath
 
     name = path.with_suffix('.manifest.json').name
@@ -1298,6 +1372,10 @@ def recover_transcript_transition(path: Path):
     if raw is None:
         return
     state = _manifest_chunk_witness(json.loads(raw), encode=False)
+    verified = prepared.verified_layout if prepared is not None else None
+    if verified is not None and state == verified:
+        # 提交方已在锁外验证此前缀，持锁后接续的代次只允许追加。
+        return state
     selected = transcript_manifest(path)
     pending = state.get('phase') == 'prepared'
     if selected is None:
@@ -1367,6 +1445,11 @@ class TranscriptReader:
                         self.opened_source = self.opened_fence.source
                     if not _transcript_prefix_matches(self.hot, self.manifest, path=path, read_budget=read_budget,
                                                       opened_fence=self.opened_fence):
+                        if (_descriptor_generation(self.hot) != self.opened_source
+                                or self.opened_source[:2] != _hot_transcript_identity(path, root)
+                                or manifest() != self.manifest):
+                            raise message_source_changed(path.stem, 'canonical transcript changed during verification',
+                                                         invariant='stable_source_during_prefix_verification')
                         raise DataCorruptionError('canonical hot transcript prefix mismatches')
                     # OPT-O5：有清单时前缀核对要读热文件内容，读后须再核一次路径身份；无清单时它只 fstat 已开句柄、
                     #   不碰路径，再核一次就是与上面同一观测点的重复。

@@ -1,3 +1,14 @@
+## R9 Batch 3 滚动保驾护航复修回归
+
+```text
+agent_py_agent/tests/
+|-- test_b3_rework_compact_supersession.py  # 摘要期间前台活动、工具曝光让位及有序工具表核验
+|-- test_b3_rework_context_wire_cache.py    # 真实适配器的组包、容量估算与表面摘要复用
+|-- test_b3_rework_gateway_chunk_resume.py # 双流比较续点、文件换代与原副本保留
+|-- test_b3_rework_gateway_input_progress.py # 回执确认竞争、预算到期与独立输入投递
+`-- test_b3_rework_provider_capability.py  # 默认路径的独立能力取证、降级与热切换
+```
+
 ## R9 Batch 3 收口实现和回归
 
 ```text

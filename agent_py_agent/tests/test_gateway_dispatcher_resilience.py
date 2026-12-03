@@ -660,10 +660,10 @@ def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_
     entered, release, claim_done = threading.Event(), threading.Event(), threading.Event()
     directory_page = request_ready_index.directory_page
 
-    def hold_legacy_page(*args):
+    def hold_legacy_page(directory, cookie, *, limit):
         entered.set()
         assert release.wait(10)
-        return directory_page(*args)
+        return directory_page(directory, cookie, limit=limit)
 
     monkeypatch.setattr(request_ready_index, "directory_page", hold_legacy_page)
 

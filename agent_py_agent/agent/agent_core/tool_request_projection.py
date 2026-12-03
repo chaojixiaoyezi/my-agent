@@ -96,7 +96,21 @@ class ToolLoopRequestProjection:
     available_tools: tuple[dict[str, Any], ...] | None = field(default=None, kw_only=True, repr=False)
 
 
-def bind_native_request_wire(agent, params, projection: ToolLoopRequestProjection) -> ToolLoopRequestProjection:
+_UNRESOLVED_WIRE_OPTIONS = object()
+
+
+def native_request_wire_options(backend, agent, params, system_instruction, choice):
+    """沿实际发送入口读取本次同一组宿主选项。"""
+    from .tool_model_generation import _provider_request_options
+
+    state = SimpleNamespace(agent=agent, params=params, system_instruction=system_instruction,
+                            first_token_timeout_seconds=0.0)
+    return _provider_request_options(backend, state, forced=choice is not None and choice.mode != "auto")
+
+
+def bind_native_request_wire(
+    agent, params, projection: ToolLoopRequestProjection, *, request_options=_UNRESOLVED_WIRE_OPTIONS,
+) -> ToolLoopRequestProjection:
     """用实际发送适配器冻结完整候选；未知或需展开媒体的表面保留原计量。"""
     from dataclasses import replace
 
@@ -104,7 +118,6 @@ def bind_native_request_wire(agent, params, projection: ToolLoopRequestProjectio
     from ..backends.errors import ProviderModelCapabilityError, ProviderRequestShapeInvalidError
     from ..backends.request_budget import RequestBudgetExceeded
     from ..backends.request_content import classify_nontext_content
-    from .tool_model_generation import _provider_request_options
 
     if projection.messages is None or projection.status != "ready":
         return projection
@@ -116,12 +129,11 @@ def bind_native_request_wire(agent, params, projection: ToolLoopRequestProjectio
         return projection
     tools = list(projection.available_tools) if projection.available_tools is not None else projection.tools
     choice = projection.tool_choice if tools else None
-    state = SimpleNamespace(agent=agent, params=params, system_instruction=projection.system_instruction,
-                            first_token_timeout_seconds=0.0)
-    options = _provider_request_options(backend, state, forced=choice is not None and choice.mode != "auto")
+    if request_options is _UNRESOLVED_WIRE_OPTIONS:
+        request_options = native_request_wire_options(backend, agent, params, projection.system_instruction, choice)
     try:
         wire = native_request_wire_view(backend, projection.provider_prompt or "", tools=tools or None, tool_choice=choice,
-                         messages=projection.messages, request_options=options)
+                         messages=projection.messages, request_options=request_options)
     except (ProviderModelCapabilityError, ProviderRequestShapeInvalidError, RequestBudgetExceeded):
         return projection
     return replace(projection, wire_view=wire) if wire is not None else projection

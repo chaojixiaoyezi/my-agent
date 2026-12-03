@@ -1187,7 +1187,7 @@ def _apply_native_compact_plan(
     estimator: Callable[[], int],
     plan: _NativeCompactPlan,
 ) -> int:
-    from ..conversation.compact_guard import compact_exception_code
+    from ..conversation.compact_guard import CompactSurfaceSupersededError, compact_exception_code
     from ..conversation.live_tool_compact import record_live_tool_compact_failure
     from .tool_ir_history import applied_compact_summary_item
 
@@ -1216,38 +1216,43 @@ def _apply_native_compact_plan(
         if not dropped:
             _emit_native_compact_superseded(params, plan)
             return 0
-        raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-        admission = _native_admitted_tool_table(agent, params, plan, after_tokens)
-        post_trim_tokens = admission.tokens
-        _emit_native_compact_progress(
-            params,
-            phase="progress",
-            stage="measuring",
-            percent=65,
-            **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
-        )
-        if post_trim_tokens >= _native_candidate_input_ceiling(agent, plan):
-            # 摘要或必须保留的最新往返（按提交时会生效的线程工具表重测并校准后）连真实触发线都未降到：恢复原 IR，交给
-            # transcript Compact。恢复目标只是优选目标，低于触发线的有效候选必须提交，
-            # 否则慢模型会重复烧摘要却永远不推进 canonical generation。
-            _restore_native_compact_candidate(params, original_ir, original_tool_context)
-            _emit_native_compact_superseded(params, plan, after_tokens=post_trim_tokens)
-            return 0
-        raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
-        preserved_pairs = _native_tool_result_count(params)
-        if plan.binding is not None:
+        superseded = None
+        for readmit in (False, True):
+            raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
+            admission = _native_admitted_tool_table(agent, params, plan, after_tokens)
+            post_trim_tokens = admission.tokens
             _emit_native_compact_progress(
-                params,
-                phase="progress",
-                stage="checkpointing",
-                percent=82,
+                params, phase="progress", stage="measuring", percent=65,
                 **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
             )
-        commit = _commit_native_ir_generation(
-            agent, params, plan, after_tokens=after_tokens,
-            post_trim_tokens=post_trim_tokens, kept_loaded_tool_names=admission.kept_loaded_tool_names,
-            admitted_surface=admission.admitted_surface,
-        )
+            if readmit and (admission.admitted_surface is None
+                            or post_trim_tokens >= _native_candidate_input_ceiling(agent, plan)):
+                # 真竞争后只接受重新证明能发送的同一摘要。
+                raise superseded
+            if post_trim_tokens >= _native_candidate_input_ceiling(agent, plan):
+                # 恢复目标是优选，达到真实触发线才废弃当前候选。
+                _restore_native_compact_candidate(params, original_ir, original_tool_context)
+                _emit_native_compact_superseded(params, plan, after_tokens=post_trim_tokens)
+                return 0
+            raise_if_compact_interrupted(lambda: _native_compact_interrupted(params))
+            preserved_pairs = _native_tool_result_count(params)
+            if plan.binding is not None:
+                _emit_native_compact_progress(
+                    params, phase="progress", stage="checkpointing", percent=82,
+                    **_native_compact_progress_values(plan, after_tokens=post_trim_tokens),
+                )
+            try:
+                commit = _commit_native_ir_generation(
+                    agent, params, plan, after_tokens=after_tokens,
+                    post_trim_tokens=post_trim_tokens, kept_loaded_tool_names=admission.kept_loaded_tool_names,
+                    admitted_surface=admission.admitted_surface, tool_thread=admission.admission_thread,
+                )
+            except CompactSurfaceSupersededError as exc:
+                if readmit or exc.code != "COMPACT_REQUEST_PROJECTION_CHANGED":
+                    raise
+                superseded = exc
+            else:
+                break
         if plan.binding is None:
             # 临时回合没有 canonical 提交；继续保持原内存事务及投影失败回滚。
             after_tokens = _settled_native_compact_tokens(params, estimator, 0)
@@ -1255,7 +1260,7 @@ def _apply_native_compact_plan(
                 agent, params, plan, dropped=dropped, after_tokens=after_tokens,
                 preserved_pairs=preserved_pairs, canonical_generation=0,
             )
-    except InterruptedError:
+    except (InterruptedError, CompactSurfaceSupersededError):
         _restore_native_compact_candidate(params, original_ir, original_tool_context)
         _emit_native_compact_superseded(params, plan)
         raise
@@ -1320,6 +1325,7 @@ def _native_admitted_tool_table(
         CompactToolAdmission,
         admit_effective_compact_tools,
         adopt_committed_loop_tool_names,
+        compact_admission_thread,
         normalized_loaded_tools,
         turn_held_tool_names,
     )
@@ -1327,14 +1333,16 @@ def _native_admitted_tool_table(
 
     if plan.binding is None:
         return CompactToolAdmission(after_tokens, ())
-    thread = plan.binding.thread
-    baseline = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()) or ())
+    thread = compact_admission_thread(plan.binding.store, plan.binding.thread)
+    binding = replace(plan.binding, thread=thread)
+    baseline = normalized_loaded_tools(plan.binding.thread.loaded_tool_names)
+    latest = normalized_loaded_tools(thread.loaded_tool_names)
 
     def protected() -> tuple[str, ...]:
         return turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ())
 
     def selected() -> tuple[str, ...]:
-        return live_tool_compact_selector(plan.binding, turn_tool_names=protected())(thread)
+        return live_tool_compact_selector(binding, turn_tool_names=protected())(thread)
 
     def measure(names: tuple[str, ...]) -> tuple[int, object] | None:
         if not hasattr(plan, "prompt"):
@@ -1359,9 +1367,10 @@ def _native_admitted_tool_table(
         )
         return compact_calibration.calibrated_compact_request_tokens(raw, getattr(plan, "calibration", None)), projection
 
-    measured = measure(baseline)
+    measured = measure(latest)
     baseline_projection = measured[1] if measured and measured[1].wire_view is not None else None
-    baseline_tokens = measured[0] if baseline_projection is not None else after_tokens
+    # 无适配器线载荷且线程工具表未变时，保留候选归约同口径的原计量。
+    baseline_tokens = measured[0] if measured is not None and (baseline_projection is not None or latest != baseline) else after_tokens
     return admit_effective_compact_tools(
         agent, thread, baseline_tokens=baseline_tokens, baseline_projection=baseline_projection,
         target_tokens=plan.recovery_target_tokens, ceiling=_native_candidate_input_ceiling(agent, plan),
@@ -1530,6 +1539,7 @@ def _commit_native_ir_generation(
     post_trim_tokens: int | None = None,
     kept_loaded_tool_names: tuple[str, ...] | None = None,
     admitted_surface=None,
+    tool_thread=None,
 ) -> _NativeCompactCommit | None:
     if plan.binding is None:
         return None
@@ -1546,9 +1556,10 @@ def _commit_native_ir_generation(
     source_refs = tuple(
         ref for ref in plan.before_tool_refs if compact_tool_ref_key(ref) not in retained_keys
     )
+    binding = replace(plan.binding, thread=tool_thread) if tool_thread is not None else plan.binding
     updated_thread = commit_live_tool_compact(
         agent,
-        plan.binding,
+        binding,
         LiveToolCompactCommitRequest(
             summary=plan.semantic_summary,
             provider_compaction=plan.provider_compaction,
@@ -2572,7 +2583,16 @@ def next_tool_loop_model_response(
 def next_tool_loop_model_response_steps(
     agent, params: ToolLoopExecuteParams, tool_rounds: int, *, park: bool = True,
 ):
+    from .native_tool_protocol import native_schema_request_scope
 
+    # 摘要候选的真实适配器载荷与首次发送必须使用同一请求内的工具展示配置。
+    with native_schema_request_scope(agent, params):
+        return (yield from _prepare_and_send_tool_loop_request_steps(agent, params, tool_rounds, park=park))
+
+
+def _prepare_and_send_tool_loop_request_steps(
+    agent, params: ToolLoopExecuteParams, tool_rounds: int, *, park: bool,
+):
     def request_steps(
         agent_arg,
         model_params_arg: ToolLoopExecuteParams,
@@ -2859,7 +2879,7 @@ def _execute_scoped_tool_call(agent, request: ToolCallExecuteParams):
     trace_runner_tool_call_started(runtime_request.trace_request)
     from .native_tool_protocol import native_tool_presentation_scope
 
-    with native_tool_presentation_scope(agent, request.params):
+    with native_tool_presentation_scope(agent, request.params, turn_id=call.turn_id):
         return execute_traced_tool_call(runtime_request)
 
 

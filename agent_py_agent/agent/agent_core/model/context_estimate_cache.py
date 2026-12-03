@@ -19,6 +19,7 @@ class ContextEstimateMemo:
         self._prompt_revision = 0
         self._inflight = {}
         self._prompt_projection = None
+        self._native_surface = None
         self._inline_batch = None
         self._inline_pending = {}
         self._prompt_timings = None
@@ -33,6 +34,7 @@ class ContextEstimateMemo:
             self._prompt_revision += 1
             self._last = None
             self._prompt_projection = None
+            self._native_surface = None
             self._inline_batch = None
             self._inline_pending.clear()
             self._prompt_timings = None
@@ -82,6 +84,18 @@ class ContextEstimateMemo:
         with self._lock:
             if not self._closed and revision == self._prompt_revision:
                 self._prompt_projection = projection
+
+    def native_surface_fingerprint(self, key):
+        with self._lock:
+            if self._native_surface is not None and self._native_surface[0] == key:
+                return self._native_surface[1]
+        return None
+
+    def remember_native_surface_fingerprint(self, key, fingerprint):
+        # 一个稳定表面可跨历史变化复用，只保留最近的适配器实测摘要。
+        with self._lock:
+            if not self._closed:
+                self._native_surface = key, fingerprint
 
     # LLM: 批次取原模型turn身份，预算变动不丢未提交预留；只按真实IR中已提交的call_id结算，同调用重试不重复扣。
     # 函数用途: 原子结算同批内联占用并预留本条结果，新批次显式重置。

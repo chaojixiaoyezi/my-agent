@@ -6,6 +6,7 @@ import contextvars
 import heapq
 import itertools
 import logging
+import re
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
@@ -43,6 +44,11 @@ _OWNER_COMPLETED_BURST = 2
 _logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
 _MODEL_WAIT_CLOSEOUT_SCHEMA = "gateway_model_wait_closeout.v1"
+_LEGACY_PREPARED_FIELDS = frozenset({
+    "schema_version", "request_id", "execution_attempt_id", "lease_epoch",
+    "lease_owner", "model_call_id", "phase",
+})
+_STANDALONE_ATTEMPT_ID = re.compile(r"gateway-attempt-[0-9a-f]{32}")
 
 
 def _claim_matches(claim: GatewayClaim, row: dict) -> bool:
@@ -93,6 +99,10 @@ def classify_model_wait_closeout_for_recovery(row: dict) -> tuple[str, dict | No
             and type(epoch) is int and type(attempt) is str and attempt and attempt == owner
             and record["execution_attempt_id"] == record["lease_owner"] != attempt
             and record["lease_epoch"] < epoch):
+        if (record.keys() == _LEGACY_PREPARED_FIELDS
+                and _STANDALONE_ATTEMPT_ID.fullmatch(attempt)
+                and _STANDALONE_ATTEMPT_ID.fullmatch(record["execution_attempt_id"])):
+            return "earlier_legacy", record
         return "earlier_verified", record
     return "unconfirmed", None
 
@@ -116,11 +126,10 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
         from .daemon_metadata import complete_process_identity
 
         record = dict(marker)
-        identity = complete_process_identity(row.get("lease_process_identity"))
+        # 保留现行字段的存在性。缺证是本代事实，不能在后来被识别为历史格式。
+        record["lease_process_identity"] = complete_process_identity(row.get("lease_process_identity"))
         fingerprint = row.get("request_fingerprint")
-        if identity is not None and isinstance(fingerprint, str) and fingerprint:
-            record["lease_process_identity"] = identity
-            record["request_fingerprint"] = fingerprint
+        record["request_fingerprint"] = fingerprint if isinstance(fingerprint, str) and fingerprint else None
         if phase == "stop":
             record["reason"] = "gateway_shutdown" if shutdown and row.get("cancel_requested") is not True else "request_cancelled"
         elif phase == "timeout":

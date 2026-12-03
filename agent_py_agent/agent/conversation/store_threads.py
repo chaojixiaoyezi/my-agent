@@ -965,13 +965,15 @@ class ThreadStore:
             raise ValueError("certified Compact surface cannot be combined with another tool selection")
         current = now if now is not None else time.time()
 
+        from .tool_discovery import compact_discovered_tools, compact_generation_superseded
+
         # LLM: 先检查generation，再以同锁最新线程合并发现差集；局部摘要不成为全局权限。
         # 函数用途: 同锁提交唯一head；局部压缩保留全线程摘要时间和游标，防止其它任务跳过未覆盖原文。
         def apply(thread: ConversationThread) -> ConversationThread:
             if thread.compact_generation != expected_generation:
                 if idle_compact:
                     raise IdleCompactActivityChanged("conversation user activity or compact generation superseded idle summary")
-                raise RuntimeError("conversation compact generation changed while summary was being prepared")
+                raise compact_generation_superseded()
             metadata = dict(thread.metadata or {})
             if expected_user_activity_generation is not None:
                 if (type(expected_user_activity_generation) is not int
@@ -983,7 +985,6 @@ class ThreadStore:
                     if (previous.get("last_idle_compacted_activity_gen") == expected_user_activity_generation
                             and previous.get("message_tail") == expected_message_tail):
                         raise IdleCompactActivityChanged("conversation user activity already idle compacted")
-            from .tool_discovery import compact_discovered_tools
             # selector仅计算展示名，不允许I/O；旧tuple调用方维持原合同。
             if admitted_surface is not None:
                 if (admitted_surface.generation != thread.compact_generation
@@ -994,7 +995,7 @@ class ThreadStore:
                     from .compact_guard import CompactSurfaceSupersededError
 
                     raise CompactSurfaceSupersededError(
-                        "COMPACT_REQUEST_PROJECTION_CHANGED：工具展示或线程活动已更新，候选未提交。"
+                        "COMPACT_REQUEST_PROJECTION_CHANGED：工具展示或授权范围已更新，候选未提交。"
                         "下一次请求须按当前线程与授权快照重新计量。",
                         code="COMPACT_REQUEST_PROJECTION_CHANGED",
                     )

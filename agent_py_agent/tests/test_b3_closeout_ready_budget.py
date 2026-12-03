@@ -2,6 +2,8 @@
 
 import errno
 import sqlite3
+import subprocess
+import sys
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
@@ -12,6 +14,7 @@ import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import request_ready_index as ready
+from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.tests.test_takeover_l03_request_ready_index import _paths, _payload, _write
 
 
@@ -297,3 +300,279 @@ def test_real_io_failure_is_not_classified_as_contention(tmp_path, monkeypatch):
             on_deferred=lambda _item: pytest.fail("I/O error mislabeled as contention"),
         )
     assert raised.value.errno == errno.EIO
+
+
+@pytest.mark.parametrize("source", ["directory", "dirty", "audit"])
+def test_timed_reconciliation_commits_only_the_observed_prefix(tmp_path, monkeypatch, source):
+    paths = _paths(tmp_path)
+    _settle(paths.inbox)
+    names = [f"work-{index}.json" for index in range(4)]
+    db = ready._database(paths.inbox)
+    for name in names:
+        target = paths.inbox / name
+        payload = _payload(target.stem)
+        if source == "directory":
+            _write(target, payload)
+        else:
+            with ready.pending_ready_change(target, payload):
+                _write(target, payload)
+    if source != "directory":
+        _settle(paths.inbox)
+        if source == "dirty":
+            _sql(db, "UPDATE requests SET dirty=1")
+        else:
+            _sql(db, "UPDATE requests SET history_wait=NULL")
+            _sql(db, "UPDATE audit SET next_at=0")
+    else:
+        # 原生 limit 也计入 '.' / '..'；这一页读满四个测试文件后仍须守住原 cookie。
+        cookie = ""
+        directory_page = ready.directory_page
+
+        def scan_four_files(inbox, cookie, *, limit):
+            return directory_page(inbox, cookie, limit=limit + 2)
+
+        monkeypatch.setattr(ready, "directory_page", scan_four_files)
+        _sql(db, "UPDATE sweep SET stamp=?,cookie=?,complete=0", (ready._inbox_stamp(paths.inbox), cookie))
+
+    tick = [time.monotonic() + 30]
+    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    observe = ready._observe
+    reads, notifications = [], []
+
+    def observe_slowly(inbox, path, stamp):
+        result = observe(inbox, path, stamp)
+        reads.append(path.name)
+        tick[0] += 0.008
+        return result
+
+    def wake():
+        with locked_json_path(db, blocking=False):
+            notifications.append({name for name, in _sql(
+                db, "SELECT name FROM requests WHERE dirty=0 AND history_wait=0",
+            )})
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ready, "_observe", observe_slowly)
+        for page in range(3):
+            ready.reconcile_ready_slice(paths.inbox, deadline=tick[0] + 0.025, on_ready=wake)
+            if page == 0:
+                assert len(reads) == 2
+                assert notifications == [set(reads)]
+                if source == "directory":
+                    assert _sql(db, "SELECT cookie FROM sweep") == [(cookie,)]
+                else:
+                    column = "dirty_after" if source == "dirty" else "name"
+                    assert _sql(db, f"SELECT {column} FROM audit") == [(reads[-1],)]
+            if notifications[-1] == set(names):
+                break
+
+    assert sorted(reads) == names
+    assert notifications[-1] == set(names)
+    assert {path.name for path, _ in ready.select_ready_requests(paths.inbox).candidates} == set(names)
+
+
+@pytest.mark.parametrize("interruption", ["slow", "busy", "changed_stamp", "changed_revision"])
+def test_interrupted_observation_rechecks_saved_prefix_and_reaches_later_names(tmp_path, monkeypatch, interruption):
+    paths = _paths(tmp_path)
+    _settle(paths.inbox)
+    targets = [paths.inbox / f"work-{index}.json" for index in range(3)]
+    names = tuple(path.name for path in targets)
+    for path in targets:
+        _write(path, _payload(path.stem))
+    db = ready._database(paths.inbox)
+    tick = [time.monotonic() + 30]
+    monkeypatch.setattr(ready, "time", SimpleNamespace(time=time.time, monotonic=lambda: tick[0]))
+    observe = ready._observe
+    reads, notifications, deferrals = [], [], []
+    should_interrupt = True
+
+    def observe_with_late_name(inbox, path, stamp):
+        reads.append(path.name)
+        result = observe(inbox, path, stamp)
+        if path == targets[1] and should_interrupt:
+            tick[0] += 0.027
+            if interruption == "busy":
+                raise BlockingIOError(errno.EAGAIN, "source read timed out")
+        return result
+
+    def step(**options):
+        return ready.reconcile_ready_slice(paths.inbox, deadline=tick[0] + 0.025, on_deferred=deferrals.append,
+                                           on_ready=lambda: notifications.append(_sql(
+                                               db, "SELECT name FROM requests WHERE dirty=0 AND due=0 ORDER BY name",
+                                           )), **options)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ready, "_observe", observe_with_late_name)
+        assert step(stale_names=names)
+        assert reads == list(names[:2])
+        assert deferrals == [ready.ReadyReconcileDeferral("observe", "deadline")]
+        assert notifications == [] and _sql(db, "SELECT name FROM requests") == []
+        if interruption == "changed_stamp":
+            _write(targets[0], _payload(targets[0].stem, due=time.time() + 600))
+        if interruption == "changed_revision":
+            _sql(db, "INSERT INTO requests(name,revision) VALUES(?, 'new-writer')", (names[0],))
+        step()
+        expected = [(name,) for name in names if (interruption, name) not in {
+            ("busy", names[1]), ("changed_stamp", names[0]),
+        }]
+        assert notifications == [expected]
+        assert reads.count(names[0]) == (2 if interruption.startswith("changed_") else 1)
+        assert reads.count(names[1]) == reads.count(names[2]) == 1
+        if interruption == "changed_revision":
+            assert _sql(db, "SELECT revision FROM requests WHERE name=?", (names[0],)) == [("new-writer",)]
+        if interruption == "busy":
+            assert _sql(db, "SELECT dirty FROM requests WHERE name=?", (names[1],)) == [(1,)]
+            should_interrupt = False
+            step()
+            expected = [(name,) for name in names]
+            assert notifications[-1] == expected
+    assert [path.name for path, _ in ready.select_ready_requests(paths.inbox).candidates] == [
+        name for name, in expected
+    ]
+
+
+def _seed_plain_v3(db, inbox_stamp, future):
+    # 旧版 v3（7b8e2ff12）原表形状与显式列写入，完全不经过当前初始化器。
+    with closing(sqlite3.connect(db)) as connection, connection:
+        connection.executescript("""
+            PRAGMA auto_vacuum=INCREMENTAL;
+            CREATE TABLE requests(name TEXT PRIMARY KEY, stamp TEXT, due REAL NOT NULL DEFAULT 0,
+                rank INTEGER NOT NULL DEFAULT 1, queued REAL NOT NULL DEFAULT 0,
+                conversation TEXT NOT NULL DEFAULT '', pin INTEGER NOT NULL DEFAULT 0,
+                pin_thread TEXT NOT NULL DEFAULT '', pin_attempt TEXT NOT NULL DEFAULT '',
+                pin_epoch TEXT NOT NULL DEFAULT '0', owner TEXT NOT NULL DEFAULT '',
+                revision TEXT NOT NULL, dirty INTEGER NOT NULL DEFAULT 1, history_wait INTEGER);
+            CREATE INDEX requests_due ON requests(due, rank, queued, name) WHERE dirty=0;
+            CREATE INDEX requests_conversation_pin ON requests(conversation, rank, queued, name) WHERE dirty=0 AND pin=1;
+            CREATE INDEX requests_dirty ON requests(name) WHERE dirty=1;
+            CREATE INDEX requests_owner_due ON requests(owner, rank, due, queued, name) WHERE dirty=0;
+            CREATE INDEX requests_history_wait ON requests(name) WHERE dirty=0 AND history_wait=1;
+            CREATE TABLE owner_heads(owner TEXT NOT NULL, rank INTEGER NOT NULL, name TEXT NOT NULL,
+                due REAL NOT NULL, queued REAL NOT NULL, PRIMARY KEY(owner, rank));
+            CREATE INDEX owner_heads_due ON owner_heads(due, rank, queued, name);
+            CREATE INDEX owner_heads_priority ON owner_heads(rank, due, queued, name);
+            CREATE TABLE sweep(id INTEGER PRIMARY KEY CHECK(id=1), stamp TEXT NOT NULL,
+                cookie TEXT NOT NULL, complete INTEGER NOT NULL);
+            CREATE TABLE audit(id INTEGER PRIMARY KEY CHECK(id=1), name TEXT NOT NULL,
+                next_at REAL NOT NULL, dirty_after TEXT NOT NULL);
+            PRAGMA user_version=3;
+        """)
+        connection.execute("INSERT INTO sweep VALUES(1,?,'',1)", (inbox_stamp,))
+        connection.execute("INSERT INTO audit VALUES(1,'',?,'')", (future,))
+        connection.execute("""WITH RECURSIVE seq(n) AS (VALUES(0) UNION ALL SELECT n+1 FROM seq WHERE n<99999)
+            INSERT INTO requests(name,due,queued,owner,revision,dirty,history_wait)
+            SELECT printf('old-%06d.json',n),?,n,printf('["local","user","owner-%04d"]',n/20),
+                   printf('old-%06d',n),0,0 FROM seq""", (future,))
+        connection.execute("""INSERT INTO owner_heads SELECT owner,rank,name,due,queued FROM requests
+                              WHERE queued % 20 = 0""")
+
+
+def test_legacy_v3_migration_resumes_under_real_25ms_deadline(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    db = ready._database(paths.inbox)
+    future = time.time() + 3600
+    owner = '["local","user","owner-0000"]'
+    first, second = [paths.inbox / f"old-{index:06d}.json" for index in range(2)]
+    for position, target in enumerate((first, second), 1):
+        _write(target, _payload(target.stem, user_id="owner-0000", created_at=position))
+    _seed_plain_v3(db, ready._inbox_stamp(paths.inbox), future)
+    for target in (first, second):
+        _sql(db, "UPDATE requests SET stamp=?,due=0 WHERE name=?", (ready.projection_file_stamp(target), target.name))
+    _sql(db, "UPDATE owner_heads SET due=0 WHERE owner=?", (owner,))
+    deferrals = []
+
+    def step():
+        return ready.reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 0.025, on_deferred=deferrals.append)
+
+    assert [path for path, _ in ready.select_ready_requests(paths.inbox).candidates] == [first, second]
+    for _ in range(8):
+        assert step()
+        if _sql(db, "SELECT name FROM sqlite_schema WHERE name='ready_backoff_migration'"):
+            break
+    before, = _sql(db, "SELECT after_name FROM ready_backoff_migration")
+    assert before[0] > second.name
+    assert 0 < _sql(db, "SELECT count(*) FROM ready_backoff_rows")[0][0] <= 256
+    assert _sql(db, "SELECT name FROM ready_schema_ext") == [("backoff_v3_building",)]
+    assert [path for path, _ in ready.select_ready_requests(paths.inbox).candidates] == [first, second]
+
+    # 让真实 SQLite 中止一页，并核对游标、锁和连接。下一进程沿同一持久检查点续跑。
+    advance = ready.advance_backoff_migration
+    interrupted = []
+    tick = [time.monotonic() + 30]
+
+    def interrupted_migration(connection):
+        def expire(statement):
+            if "INSERT OR IGNORE INTO ready_backoff_rows" in statement:
+                tick[0] += 0.025
+
+        interrupted.append(connection)
+        connection.set_trace_callback(expire)
+        try:
+            return advance(connection)
+        finally:
+            connection.set_trace_callback(None)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(ready, "time", SimpleNamespace(time=lambda: time.time(), monotonic=lambda: tick[0]))
+        patch.setattr(ready, "advance_backoff_migration", interrupted_migration)
+        assert ready.reconcile_ready_slice(paths.inbox, deadline=tick[0] + 0.025, on_deferred=deferrals.append)
+    assert deferrals[-1] == ready.ReadyReconcileDeferral("migration", "deadline", sqlite3.SQLITE_INTERRUPT)
+    assert _sql(db, "SELECT after_name FROM ready_backoff_migration") == [before]
+    with locked_json_path(db, blocking=False), pytest.raises(sqlite3.ProgrammingError, match="closed"):
+        interrupted[0].execute("SELECT 1")
+
+    # 前缀已有投影，回滚到旧结构的当前写入仍改变该行，删除也覆盖回填区以外的名字。
+    _sql(db, "UPDATE requests SET revision='legacy-write',queued=3 WHERE name=?", (second.name,))
+    _sql(db, "DELETE FROM requests WHERE name='old-099999.json'")
+    _sql(db, "INSERT INTO requests(name,revision,dirty,due) VALUES('before-prefix.json','legacy-insert',0,?)", (future,))
+    assert _sql(db, "SELECT revision,queued FROM ready_backoff_rows WHERE name=?", (second.name,)) == [("legacy-write", 3.0)]
+
+    discard_budgeted_writer(db)
+    subprocess.run([sys.executable, "-B", "-c", """
+import sys
+import time
+from pathlib import Path
+from agent_py_agent.agent.gateway_parts.request_ready_index import reconcile_ready_slice
+for _ in range(12):
+    reconcile_ready_slice(Path(sys.argv[1]), deadline=time.monotonic() + 0.025)
+""", str(paths.inbox)], check=True, timeout=60)
+    resumed, = _sql(db, "SELECT after_name FROM ready_backoff_migration")
+    assert resumed > before
+
+    route = "route-a"
+    now = time.time()
+    backoff = _payload(first.stem, user_id="owner-0000", due=now + 120, active_turn_recovery={
+        "schema_version": "gateway_active_turn_recovery.v1", "request_id": first.stem,
+        "provider_backoff_key": route, "provider_admission_deferred": True,
+        "provider_retry_deadline_at": now + 60,
+    })
+    with ready.pending_ready_change(first, backoff):
+        _write(first, backoff)
+    assert _sql(db, "SELECT after_name FROM ready_backoff_migration") == [resumed]
+    assert _sql(db, "SELECT name FROM owner_heads WHERE owner=?", (owner,)) == [(second.name,)]
+
+    for _ in range(1000):
+        if not step():
+            break
+    else:
+        pytest.fail(f"25 ms migration failed to settle: {deferrals[-5:]}")
+    assert _sql(db, "PRAGMA user_version") == [(3,)]
+    assert _sql(db, "SELECT name FROM ready_schema_ext") == [("backoff_v3",)]
+    assert _sql(db, "SELECT count(*) FROM requests") == [(100_000,)]
+    assert _sql(db, "SELECT count(*) FROM ready_backoff_rows") == [(100_000,)]
+    assert _sql(db, "SELECT count(*) FROM owner_heads") == [(5000,)]
+    assert _sql(db, "SELECT name FROM owner_heads WHERE owner=?", (owner,)) == [(second.name,)]
+    assert _sql(db, """SELECT count(*) FROM (
+        SELECT name,stamp,due,rank,queued,dirty,backoff_key,retry_deadline,backoff_revision,revision FROM requests
+        EXCEPT SELECT name,stamp,due,rank,queued,dirty,backoff_key,retry_deadline,backoff_revision,revision
+        FROM ready_backoff_rows)""") == [(0,)]
+    monkeypatch.setattr(ready, "provider_backoff_active_routes", lambda **_: {route: (now + 300, False, True, 1, False)})
+    future_page = ready.select_ready_requests(paths.inbox, now=now)
+    assert [path for path, _ in future_page.candidates] == [second]
+    assert future_page.next_due == now + 60
+    assert {path for path, _ in ready.select_ready_requests(paths.inbox, now=now + 60).candidates} == {first, second}
+    cancelled = {**backoff, "cancel_requested": True}
+    with ready.pending_ready_change(first, cancelled):
+        _write(first, cancelled)
+    assert _sql(db, "SELECT name FROM owner_heads WHERE owner=?", (owner,)) == [(first.name,)]
+    assert [path for path, _ in ready.select_ready_requests(paths.inbox, now=now).candidates] == [first, second]

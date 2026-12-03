@@ -753,7 +753,8 @@ def test_script_tree_coverage_controls_admission_and_credential_receipt(tmp_path
     receipt = cleanup['termination']
     assert receipt['confirmed'] is False and receipt['unresolved_pids'] == []
     assert receipt['tree_observation_complete'] is False
-    if darwin:
+    if sys.platform in {'darwin', 'linux'}:
+        assert result.process_cleanup_observation['containment_capability'] == f'{sys.platform}_pgid_and_observed_descendants'
         assert gate.snapshot()['unconfirmed'] == 0
         with gate.slot(owner_key='next', timeout_seconds=0) as lease:
             assert lease.state == 'active'

@@ -4,10 +4,14 @@ from __future__ import annotations
 import os
 import sqlite3
 import threading
+from contextlib import closing
 from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.gateway_parts import owner_retention as archive
 from agent_py_agent.agent.gateway_parts.io import (
@@ -310,3 +314,61 @@ def test_owner_maintenance_resumes_after_locator_loss_in_lock_retirement(tmp_pat
         else:
             pytest.fail('原维护车道未在有界轮次内恢复封存定位器')
         assert _rows(index) == rows and _cold_bytes(paths) == cold
+
+
+def test_receipt_locator_commits_each_slow_page_at_default_deadline(tmp_path, monkeypatch):
+    from agent_py_agent.tests.test_gateway_receipt_archive import _settled
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    for key in ('first', 'second'):
+        _settled(paths, key, output='archived reply\n' * 16_384)
+        assert archive.seal_gateway_receipts_slice(paths, before=100, max_ms=1000)['sealed_requests'] == 1
+    index = paths.root / 'archive/receipts-index.sqlite3'
+    expected_rows, source_bytes = _rows(index), _cold_bytes(paths)
+    _damage(index)
+    clock = SimpleNamespace(now=0.0)
+    clock_view = Mock(wraps=archive.time, monotonic=lambda: clock.now)
+    monkeypatch.setattr(archive, 'time', clock_view)
+    monkeypatch.setattr(json_io, 'time', clock_view)
+    read = archive._append_rebuilt_segment
+    verify = archive._verify_rebuilt_manifest_tail
+    offsets, verified = {}, []
+
+    def slow_page(connection, paths, segment, *, byte_limit, offset, generation, deadline):
+        assert offset == offsets.get(segment, 0)
+        page = read(connection, paths, segment, byte_limit=byte_limit, offset=offset,
+                    generation=generation, deadline=deadline)
+        offsets[segment] = page[1]
+        clock.now += 0.030
+        return page
+
+    def slow_tail(paths, manifest, segment, generation, length, records):
+        verify(paths, manifest, segment, generation, length, records)
+        verified.append(segment)
+        clock.now += 0.030
+
+    monkeypatch.setattr(archive, '_append_rebuilt_segment', slow_page)
+    monkeypatch.setattr(archive, '_verify_rebuilt_manifest_tail', slow_tail)
+    byte_limit = 64 * 1024
+    for _ in range(64):
+        before = sum(offsets.values())
+        try:
+            archive.seal_gateway_receipts_slice(paths, before=100, max_ms=25,
+                                                max_bytes=byte_limit, rebuild_only=True)
+        except archive.GatewayArchiveCoveragePending as pending:
+            assert not index.exists()
+            assert 0 < pending.consumed_bytes == sum(offsets.values()) - before <= byte_limit
+            draft, = (index.parent / 'receipt-locator-staging').glob('*/*.sqlite3')
+            with closing(sqlite3.connect(draft)) as connection:
+                offset, records = connection.execute(
+                    'SELECT next_offset, records FROM rebuild_segment_progress WHERE id=1',
+                ).fetchone()
+                assert offset in {0, list(offsets.values())[-1]}
+                assert records <= connection.execute('SELECT COUNT(*) FROM receipts').fetchone()[0]
+        else:
+            break
+    else:
+        pytest.fail('完成的冷段页未在 25 ms 维护周期内提交或发布')
+    assert offsets == {name: len(raw) for name, raw in source_bytes.items() if name.endswith('.jsonl')}
+    assert verified == [next(reversed(offsets))]
+    assert _rows(index) == expected_rows and _cold_bytes(paths) == source_bytes

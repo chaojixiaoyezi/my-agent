@@ -260,3 +260,168 @@ def test_paged_death_recovery_never_requeues_started_run_or_repeats_terminal(tmp
     assert not errors
     assert {row["run_id"]: row["status"] for row in rows} == {first: "unknown", second: "unknown"}
     assert len(repo.history_path.read_text().splitlines()) == 2
+
+
+def test_dispatch_sweep_resumes_large_canonical_backlog_during_inserts(tmp_path, monkeypatch):
+    import json
+
+    from agent_py_agent.agent.common.json_io import write_text_file_atomic_unlocked
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.repository import _reserved_run
+    from agent_py_agent.agent.user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
+
+    _store, thread, repo = _setup(tmp_path)
+    template = _create(repo, thread.thread_id, name="dispatch backlog")
+    new_job_ids = [f"job_new_{index}" for index in range(3)]
+    with repo._mutation_scope() as (state, _admission):
+        jobs, runs = state["jobs"], state["runs"]
+        for index in range(1500):
+            job_id = f"job_{index:032x}"
+            job = {**template, "job_id": job_id, "name": f"dispatch backlog {index}",
+                   "source_request_id": job_id}
+            run = _reserved_run(job, trigger="manual", scheduled_for=900 - index % 13,
+                                dispatch_after=902, now=900)
+            jobs[job_id], runs[run["run_id"]] = job, run
+        for job_id in new_job_ids:
+            jobs[job_id] = {**template, "job_id": job_id, "source_request_id": job_id}
+        # 兼容的紧凑格式，真实解析与原写事务均消费同一份规范 JSON。
+        write_text_file_atomic_unlocked(repo.store_path, json.dumps(state, sort_keys=True))
+    expected = sorted((row["scheduled_for"], row["run_id"]) for row in runs.values())
+    assert repo.store_path.stat().st_size > 3_500_000
+
+    clock = [runtime.time.monotonic()]
+    snapshot = repo._store_snapshot
+    parse_run = repo._parse_run
+    page_reads = []
+    page_parses = []
+    reading_page = False
+
+    def record_snapshot(**kwargs):
+        result = snapshot(**kwargs)
+        if reading_page:
+            page_reads.append(result["updated_at"])
+            if len(page_reads) == 1:
+                clock[0] += 0.030
+        return result
+
+    def slow_parse(raw, **kwargs):
+        result = parse_run(raw, **kwargs)
+        if reading_page:
+            clock[0] += 0.006
+            page_parses.append(result[0]["run_id"])
+        return result
+
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(repo, "_store_snapshot", record_snapshot)
+    monkeypatch.setattr(repo, "_parse_run", slow_parse)
+
+    def read_page(after):
+        nonlocal reading_page
+        page = SchedulerTickPage(clock[0] + 0.025, limit=16, after=after)
+        reading_page = True
+        try:
+            batch = list(repo.dispatchable_run_page(page, now=930))
+        finally:
+            reading_page = False
+        return batch, page.after
+
+    batch, after = read_page(None)
+    assert batch == [] and after is not None
+    inserted = []
+    observed = []
+    for iteration in range(len(expected)):
+        if iteration < len(new_job_ids):
+            run = repo.reserve_manual_run(new_job_ids[iteration], now=870 + iteration)
+            inserted.append(run["run_id"])
+        parsed = len(page_parses)
+        batch, after = read_page(after)
+        assert len(batch) <= 16
+        assert len(page_parses) - parsed <= 5
+        observed.extend((row["scheduled_for"], row["run_id"]) for row in batch)
+        if after is None:
+            break
+    assert observed == expected
+    assert len(page_reads) == 1
+    assert len(page_parses) == len(expected)
+
+    for _ in range(1 + len(expected) // STORAGE_LANE_SLICE_ENTRIES):
+        batch, after = read_page(after)
+        if batch:
+            break
+    assert [row["run_id"] for row in batch[:3]] == inserted
+    assert len(page_reads) == 2
+
+
+def test_paged_dispatch_cas_refuses_late_waiting_run_and_stale_preflight_failure(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage, _dispatch_queued_runs
+
+    store, thread, repo = _setup(tmp_path)
+    service = SchedulerService(repo, conversation_store=store)
+    for error in ("", "SCHEDULER_SKILL_NOT_AVAILABLE"):
+        job = _create(repo, thread.thread_id, name=f"claim during preparation {error}")
+        queued = repo.reserve_manual_run(job["job_id"], now=900)
+
+        def park_during_preflight(run):
+            assert run["run_id"] == queued["run_id"]
+            claim = repo.claim_run(run["run_id"], lease_seconds=30, now=905)
+            repo.park_run_waiting(claim["run_id"], claim["claim_id"], now=906)
+            return error
+
+        monkeypatch.setattr(service, "_skill_reference_error", park_during_preflight)
+        page = SchedulerTickPage(runtime.time.monotonic() + 1.0, 16)
+        assert not _dispatch_queued_runs(service, now=950, limit=16, page=page)
+        live = repo.get_active_run(queued["run_id"])
+        assert live["status"] == "waiting" and live["claim_epoch"] == 1
+        assert not live["wake_signal_id"]
+    assert not store.wakes.pending()
+    assert not repo.history()[0]
+
+
+def test_dispatch_resumes_original_admission_context_and_wake_attachment(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage, _dispatch_queued_runs
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRunFinish,
+        scheduler_tick_deadline,
+    )
+
+    store, thread, repo = _setup(tmp_path)
+    service = SchedulerService(repo, conversation_store=store)
+    completed = _create(repo, thread.thread_id, name="older completed run")
+    old_run = repo.reserve_manual_run(completed["job_id"], now=900)
+    claim = repo.claim_run(old_run["run_id"], lease_seconds=30, now=905)
+    repo.finish_run(old_run["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=906))
+    job = _create(repo, thread.thread_id, name="slow durable dispatch")
+    run_id = repo.reserve_manual_run(job["job_id"], now=900)["run_id"]
+    clock = [runtime.time.monotonic()]
+    load = repo._load_store_unlocked
+
+    def slow_load(**kwargs):
+        result = load(**kwargs)
+        clock[0] += 0.030
+        return result
+
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(repo, "_load_store_unlocked", slow_load)
+
+    after = None
+
+    def dispatch_slice():
+        nonlocal after
+        page = SchedulerTickPage(clock[0] + 0.025, limit=16, after=after)
+        with scheduler_tick_deadline(page.deadline):
+            result = _dispatch_queued_runs(service, now=950, limit=16, page=page)
+        after = page.after
+        return result
+
+    assert dispatch_slice() == []
+    assert repo.get_active_run(run_id)["dispatch_admitted"]
+    assert not store.wakes.pending()
+    assert dispatch_slice() == []
+    pending, = store.wakes.pending()
+    assert pending.root_task_id == run_id
+    assert repo.get_active_run(run_id)["execution_context"]
+    assert not repo.get_active_run(run_id)["wake_signal_id"]
+    assert dispatch_slice() == [pending.wake_signal_id]
+    assert repo.get_active_run(run_id)["wake_signal_id"] == pending.wake_signal_id
+    assert store.wakes.pending() == [pending]
+    assert after is None

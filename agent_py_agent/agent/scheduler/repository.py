@@ -32,6 +32,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
+from heapq import heappop, heappush
 from pathlib import Path
 from types import MappingProxyType
 from typing import Any
@@ -59,7 +60,11 @@ from ..user_space.owner_quota import (
     OwnerQuotaExceeded,
     OwnerQuotaUnavailable,
 )
-from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
+from ..user_space.storage_lanes import (
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
+    STORAGE_LANE_SLICE_MS,
+)
 from .delivery_policy import normalize_delivery
 from .due_index import SchedulerClaimClock, SchedulerDueIndex, SchedulerDueIndexError
 from .event_effects import (
@@ -978,16 +983,48 @@ class _SchedulerRunOperations:
     def dispatchable_run_page(self, page, *, now):
         if page.expired():
             return
-        hit = self._cheap_projection_hit()
-        if hit is not None and not any(dispatch_after <= now for dispatch_after, _, _ in hit.queued_keys):
-            page.after = None
-            return
-        store = self._store_snapshot(readonly=True, include_clock=False)
-        if page.expired():
-            return
-        ready = {_run_order(run): run for run in _ready_job_runs(self._valid_runs(store)[0], now)}
-        for key in page.keys(ready):
-            yield ready[key]
+        sweep = page.after
+        if sweep is None:
+            hit = self._cheap_projection_hit()
+            if hit is not None and not hit.queued_keys:
+                return
+            store = self._store_snapshot(readonly=True, include_clock=False)
+            sweep = page.after = _DispatchRunSweep(now, iter(store["runs"].items()))
+
+        delivered = 0
+        for _ in range(STORAGE_LANE_SLICE_ENTRIES):
+            if page.expired() or delivered == page.limit:
+                return
+            if sweep.rows is not None:
+                item = next(sweep.rows, None)
+                if item is not None:
+                    sweep.record(self, *item)
+                    continue
+                sweep.rows = None
+
+            if not sweep.queued:
+                page.after = None
+                return
+            key, lane, dispatch_after, raw = sweep.queued[0]
+            if (lane in sweep.busy or sweep.admitted.get(lane, key) != key
+                    or dispatch_after > now):
+                sweep.advance()
+                continue
+            if sweep.prepared is None:
+                sweep.prepared, _error = self._parse_run(raw)
+                if sweep.prepared is None:
+                    heappop(sweep.queued)
+                    continue
+                if page.expired():
+                    return
+            yield sweep.prepared
+            # 消费者异常时保留当前候选，下一拍仍由原 CAS 判断能否派发。
+            sweep.busy.add(lane)
+            sweep.advance()
+            delivered += 1
+            if not sweep.queued:
+                page.after = None
+                return
 
     # LLM: 只读候选每车道一条，先排除被活动同车道阻挡的积压再限量，不能挤掉别的job或规则；最终派发仍须原事务CAS。
     # 函数用途: 按当前时间选择不互相重叠的排队候选，避免同job/同rule积压造成队首阻塞。
@@ -1043,16 +1080,23 @@ class _SchedulerRunOperations:
         *,
         lease_seconds: int,
         now: float | None = None,
+        expected_queued: Mapping[str, object] | None = None,
     ) -> dict[str, object] | None:
         current = _now(now)
+        history = self._dispatch_history_proof(run_id, expected_queued)
         with self._mutation_scope() as (store, admission):
-            if self._reconcile_history_runs_unlocked(store, run_id=run_id):
+            run = None
+            if expected_queued is not None:
+                run, _error = self._parse_run(store["runs"].get(run_id))
+                if run is None or run["status"] != "queued" or run != expected_queued:
+                    return None
+            if self._reconcile_dispatch_history_unlocked(store, run_id, history):
                 self._write_store_unlocked(store, admission)
                 return None
-            raw = store["runs"].get(run_id)
-            run, _error = self._parse_run(raw)
             if run is None:
-                return None
+                run, _error = self._parse_run(store["runs"].get(run_id))
+                if run is None:
+                    return None
             resolved = _resolve_expired_claim(run, current)
             if resolved is None:
                 return None
@@ -2325,6 +2369,25 @@ class _SchedulerStoreSupport:
         else:
             store['runs'].pop(identifier, None)
 
+    def _dispatch_history_proof(self, run_id, expected_queued):
+        """在本拍的大账本解码前点查历史，事务内再核对来源代次和排队快照。"""
+        if expected_queued is None or _SCHEDULER_TICK_DEADLINE.get() is None:
+            return None
+        source = _history_file_stamp(self.history_path)
+        terminals = self._history_terminal_runs({"runs": {run_id: expected_queued}}, run_id=run_id)
+        return source, terminals.get(run_id)
+
+    def _reconcile_dispatch_history_unlocked(self, store, run_id, proof):
+        if proof is None:
+            return bool(self._reconcile_history_runs_unlocked(store, run_id=run_id))
+        source, terminal = proof
+        if _history_file_stamp(self.history_path) != source:
+            raise SchedulerHistoryIndexPending()
+        if terminal is None:
+            return False
+        self._apply_history_terminal_unlocked(store, run_id, terminal)
+        return True
+
     # LLM: 保留原dict谓词与同批重复语义，不复制lifetime集合，不推断终态或授权。
     # 函数用途: 仅请求本批run_id并剔除规范历史已持久化的记录。
     def _new_history_rows_unlocked(
@@ -2612,8 +2675,11 @@ class SchedulerRepository(
 
     # LLM: 已冻结 dict 且无迁移时只读深复制；忙碌或首次冻结和显式来源迁移始终委托原 mixin 的锁/CAS/证明校验。
     # 函数用途: 避免 queued 运行每拍重复准备来源时取得原 owner 变更锁，并发写繁忙时退回加锁路径。
-    def prepare_run_context(self, run_id: str, context: dict, *, origin_migration: dict | None = None) -> dict:
-        if origin_migration is None:
+    def prepare_run_context(
+        self, run_id: str, context: dict, *, origin_migration: dict | None = None,
+        expected_queued=None, expected_job=None,
+    ) -> dict | None:
+        if origin_migration is None and expected_queued is None:
             try:
                 run, _error = self._parse_run(self._store_snapshot(readonly=True)["runs"].get(run_id))
             except SchedulerStateError as exc:
@@ -2622,13 +2688,21 @@ class SchedulerRepository(
                 run = None
             if run is not None and isinstance(run.get("execution_context"), dict):
                 return deepcopy(run)
-        return super().prepare_run_context(run_id, context, origin_migration=origin_migration)
+        return super().prepare_run_context(
+            run_id, context, origin_migration=origin_migration,
+            expected_queued=expected_queued, expected_job=expected_job,
+        )
 
     # LLM: 只在未领取queued且原来源确已缺失时记录兜底；不改job/source/creator，终态和已经开工的运行不能迁移。
     # 函数用途: 原子冻结独立执行线程及缺失来源标记。
-    def prepare_thread_fallback(self, run_id, context, marker):
+    def prepare_thread_fallback(self, run_id, context, marker, *, expected_queued=None, expected_job=None):
         with self._mutation_scope() as (store, admission):
-            run = self._require_run(store, run_id)
+            if expected_queued is None:
+                run = self._require_run(store, run_id)
+            else:
+                run = self._queued_preparation_run(store, run_id, expected_queued, expected_job)
+                if run is None:
+                    return None
             if run.get('thread_fallback') == marker:
                 return deepcopy(run)
             if (run['status'] != 'queued' or run.get('claim_id') or run.get('claim_epoch')
@@ -2661,26 +2735,40 @@ class SchedulerRepository(
     # 函数用途: 为活跃运行挂接唤醒信号，幂等重放不取变更锁也不清空已有信号。
     def attach_wake_signal(self, run_id: str, wake_signal_id: str) -> dict[str, object] | None:
         normalized_wake_id = str(wake_signal_id or "")
-        unchanged = _attached_wake_snapshot(self, run_id, normalized_wake_id)
-        if unchanged is not None:
-            return unchanged
+        if _SCHEDULER_TICK_DEADLINE.get() is None:
+            unchanged = _attached_wake_snapshot(self, run_id, normalized_wake_id)
+            if unchanged is not None:
+                return unchanged
+        elif not normalized_wake_id:
+            return None
         return super().attach_wake_signal(run_id, normalized_wake_id)
 
     # LLM: 必须在物化线程/发wake之前持久占job额度；崩溃后同run幂等重试，其它run延后且不杀当前执行。
     # 函数用途: 原子准入一条排队运行，拒绝同job已在途的第二条。
-    def admit_run_dispatch(self, run_id: str, *, now: float | None = None) -> dict | None:
+    def admit_run_dispatch(
+        self, run_id: str, *, now: float | None = None,
+        expected_queued: Mapping[str, object] | None = None,
+    ) -> dict | _DispatchAdmission | None:
+        history = self._dispatch_history_proof(run_id, expected_queued)
         with self._mutation_scope() as (store, admission):
-            run = self._require_run(store, run_id)
+            if expected_queued is None:
+                run = self._require_run(store, run_id)
+            else:
+                run, _error = self._parse_run(store["runs"].get(run_id))
+                if run != expected_queued:
+                    return None
             if run["status"] != "queued" or _job_run_blocker(self, store, run) is not None:
                 return None
-            if _SCHEDULER_TICK_DEADLINE.get() is not None and self._reconcile_history_runs_unlocked(store, run_id=run_id):
+            if _SCHEDULER_TICK_DEADLINE.get() is not None and self._reconcile_dispatch_history_unlocked(store, run_id, history):
                 self._write_store_unlocked(store, admission)
                 return None
+            job = self._require_job(store, str(run["job_id"])) if expected_queued is not None else None
             if not run.get("dispatch_admitted"):
                 run = {**run, "dispatch_admitted": True, "updated_at": _now(now)}
                 store["runs"][run_id] = run
                 self._write_store_unlocked(store, admission)
-            return deepcopy(run)
+            frozen = deepcopy(run)
+            return frozen if job is None else _DispatchAdmission(frozen, deepcopy(job))
 
 
 # LLM: queued带原wake或派发准入标记代表dispatched；claimed/running/waiting均未终结，不能靠时间猜完成。
@@ -2718,6 +2806,62 @@ def _job_run_blocker(repository, store, run):
 # 函数用途: 在升级遗留多份派发记录中选择确定的先行者。
 def _run_order(run):
     return float(run["scheduled_for"]), str(run["run_id"])
+
+
+@dataclass(frozen=True)
+class _DispatchAdmission:
+    run: dict
+    job: dict
+
+
+@dataclass
+class _DispatchRunSweep:
+    """同一原账本快照的续扫位置和轻量有序候选，跨拍写入留到下一轮发现。"""
+
+    cutoff: float
+    rows: Iterator[tuple[str, object]] | None
+    queued: list[tuple[tuple[float, str], tuple[str, str], float, Mapping]] = field(default_factory=list)
+    busy: set[tuple[str, str]] = field(default_factory=set)
+    admitted: dict[tuple[str, str], tuple[float, str]] = field(default_factory=dict)
+    prepared: dict | None = None
+    phase: str = "check"
+    failure: tuple[str, str] | None = None
+    job: dict | None = None
+    wake_id: str = ""
+
+    def advance(self):
+        heappop(self.queued)
+        self.prepared = None
+        self.phase = "check"
+        self.failure = None
+        self.job = None
+        self.wake_id = ""
+
+    def record(self, repository, run_id, raw):
+        if not isinstance(raw, Mapping) or raw.get("run_id") != run_id:
+            return
+        status = str(raw.get("status") or "")
+        if status not in _ACTIVE_RUN_STATUSES:
+            return
+        lane = _run_lane_key(raw)
+        holds_lane = _run_holds_job(raw)
+        # 占用事实须先验证，坏行不得阻塞同车道。普通排队行到实际消费时再解冻校验。
+        if holds_lane and repository._parse_run(raw)[0] is None:
+            return
+        if status != "queued":
+            self.busy.add(lane)
+            return
+        try:
+            key = _run_order(raw)
+            dispatch_after = float(raw.get("dispatch_after") or 0.0)
+        except (KeyError, TypeError, ValueError):
+            return
+        if not math.isfinite(key[0]) or not math.isfinite(dispatch_after):
+            return
+        if holds_lane:
+            self.admitted[lane] = min(key, self.admitted.get(lane, key))
+        if dispatch_after <= self.cutoff:
+            heappush(self.queued, (key, lane, dispatch_after, raw))
 
 
 # LLM: 只读单快照按车道线性建阻挡集合，排序沿原时间/ID；已准入queued优先于同车道未准入旧行，不授执行权。

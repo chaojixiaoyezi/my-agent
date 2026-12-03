@@ -227,6 +227,89 @@ def test_child_canonical_commentary_replayed_across_calls_displays_once(child):
             if event["kind"] == "assistant_completed"] == [row.message_id]
 
 
+@pytest.mark.parametrize("parts", [
+    ("开始核对。", "保留第二份材料，并引用 `</think>`。"),
+    ("同一段可见文字。", "同一段可见文字。"),
+    ("开始核对。\n\n", "保留第二份材料。"),
+])
+def test_tool_wait_native_parts_keep_one_complete_commentary_in_tui_history(tmp_path, parts):
+    from agent_py_agent.agent.agent_core.tool_loop.tool_wait_input import reply_to_pending_input
+    from agent_py_agent.agent.backends.assistant_messages import response_messages
+    from agent_py_agent.agent.backends.base import ModelResponse
+    from agent_py_agent.agent.backends.responses_wire import collect_response, response_fields
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+    from agent_py_agent.tests.test_assistant_message_phases import _message
+    from agent_py_agent.tests.test_runtime_guidance import _tool_loop_params
+
+    # 空终态 output 走生产收集器，保留 done 事件的真实编号与内容。
+    frames = [{"type": "response.output_item.done", "output_index": index,
+               "item": _message(part, "commentary", message_id=f"msg-{index}")}
+              for index, part in enumerate(parts, start=2)]
+    frames.append({"type": "response.completed", "response": {"status": "completed", "output": []}})
+    response = ModelResponse(backend="fake_responses", **response_fields(
+        collect_response(map(json.dumps, frames), None, None), "test-model"))
+    assert [(row["message_id"], row["output_index"], row["text"]) for row in response_messages(response)] == [
+        ("msg-2", 2, parts[0]), ("msg-3", 3, parts[1]),
+    ]
+
+    class Backend:
+        name = "fake_responses"
+
+        def generate(self, prompt, **kwargs):
+            return response
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")), tmp_path / "work")
+    agent.backend = Backend()
+    store = agent.conversation_store
+    parent = store.threads.get_or_create({"channel": "chat", "channel_conversation_id": "wait-reply",
+                                          "channel_user_id": "local"})
+    task = SimpleNamespace(id="test-child", agent_thread_id="thread-test-child",
+                           attributes={"conversation_thread_id": parent.thread_id})
+    child = ensure_subagent_thread(agent.subagents, task)
+    turn = AgentThreadTurnInput("核对", "attempt-one", "attempt-one-goal-1")
+    sink = _open_subagent_transcript_sink(agent, task, child, turn)
+
+    def publish_twice(payload):
+        sink.commit_model_response(payload)
+        sink.commit_model_response(payload)
+
+    params = _tool_loop_params(task_attributes={"conversation_thread_id": parent.thread_id},
+                              effective_on_chunk=SimpleNamespace(commit_model_response=publish_twice))
+    store.guidance.append_once({"target_type": "agent_run", "target_id": params.run_id,
+        "message": "现在进展如何？", "metadata": {"kind": "active_turn_user_input",
+            "thread_id": parent.thread_id, "expected_turn_id": params.request_id}}, dedupe_key="wait-reply-native")
+    assert reply_to_pending_input(SimpleNamespace(agent=agent, params=params))
+    assert [row["text"] for row in response_messages(response)] == list(parts)
+    replies = [row for row in store.messages.recent(parent.thread_id, limit=20)
+               if row.role == "assistant" and row.metadata.get("reply_is_interim")]
+    assert len(replies) == 1 and replies[0].content == "".join(parts)
+
+    live = read_agent_transcript_events(agent, run_id=task.id, after=0)["events"]
+    history = store.messages.history_page_report(child.thread_id)
+    assert not history.errors
+    recovered = conversation_history_display_events(history.rows)
+    block_id = f"{sink.request_id}:assistant:{replies[0].message_id}"
+    expected = (block_id, replies[0].message_id, replies[0].content)
+    for events in (live, display_checkpoint_events(history.rows), recovered):
+        assert [(event["block_id"], event["payload"]["canonical_message_id"], event["payload"]["text"])
+                for event in events if event["kind"] == "assistant_completed"] == [expected]
+
+    runtime = TuiRuntime("tool-wait-commentary")
+    runtime.publish_conversation_reset(child.thread_id)
+    assert runtime.publish_background_transcript_events(live) > 0
+    for mode in ("live", "history"):
+        if mode == "history":
+            runtime = TuiRuntime("reloaded-tool-wait-commentary")
+            runtime.publish_conversation_reset(child.thread_id)
+            runtime.publish_recovered_history([], display_events=recovered)
+        assert [(block.block_id, block.text, block.metadata["process"])
+                for block in runtime.store.snapshot().stable_blocks if block.role == "assistant"] == [
+            (block_id, replies[0].content, True),
+        ]
+
+
 def test_indented_node_example_survives_committed_stream_and_display_history(child):
     agent, task, thread = child
     code = "    [节点:main:after-tools:1:0123456789abcdef0123456789abcdef]"
