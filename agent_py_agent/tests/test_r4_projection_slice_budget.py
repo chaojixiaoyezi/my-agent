@@ -74,35 +74,41 @@ def test_slow_terminal_settlement_resumes_at_the_last_attempted_canonical(tmp_pa
         write_json_file_atomic(paths.responses / name, doc['terminal_response'])
         originals[canonical] = doc, canonical.read_bytes(), projection
 
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal, force=True)
+    original_pending = index.page("terminal")
+    order = sorted(originals)
+    assert [key for key, _ in original_pending] == [canonical.stem for canonical in order]
+
     now = [time.monotonic()]
-    original_clock = time
-    class Clock:
-        def monotonic(self):
-            return now[0]
-
-        def __getattr__(self, key):
-            return getattr(original_clock, key)
-
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
     settle = recovery._recover_and_release_actor
+    settles = []
 
-    def slow(*args, **kwargs):
+    def slow(paths, canonical, *args, **kwargs):
+        settles.append(canonical)
         try:
-            return settle(*args, **kwargs)
+            return settle(paths, canonical, *args, **kwargs)
         finally:
             now[0] += 0.030
 
-    monkeypatch.setattr(recovery, 'time', Clock())
     monkeypatch.setattr(recovery, '_recover_and_release_actor', slow)
     cursor = paths.root / 'projection_state' / 'terminal_cursor.json'
-    for n, canonical in enumerate(sorted(originals), 1):
+    for canonical in order:
         assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (1, [])
         progress = read_json_file_report(cursor).payload
         assert progress['last_name'] == canonical.name
-        assert progress['caught_up'] == (n == len(originals))
+        # 原结算已落盘，本片到期时保留索引确认责任。
+        assert not progress['caught_up'] and index.page("terminal") == original_pending
     for canonical, (doc, unchanged, projection) in originals.items():
         assert canonical.read_bytes() == unchanged
         _assert_display(json.loads(projection.read_bytes()), doc)
         assert recovery._terminal_projection_marker_matches(paths, canonical)
+
+    now[0] = max(recovery._TERMINAL_RETRY[canonical][2] for canonical in order)
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (0, [])
+    assert settles == order
+    assert not index.page("terminal") and read_json_file_report(cursor).payload['caught_up']
 
 
 @contextmanager
@@ -168,6 +174,7 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
     entered = threading.Event()
     holder = threading.get_ident()
     index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal, force=True)
     canonical = paths.terminal / f"{turn_ids[0]}.json"
     first_ticket = []
 
@@ -195,6 +202,9 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
         monkeypatch.setattr(recovery, "read_json_file_report", observed_canonical_read)
         holder_scope = _hold_canonical_reader(canonical, monkeypatch)
 
+    now = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: now[0])
+
     def tick():
         return recovery.repair_gateway_terminal_projections(paths, agent=agent, limit=16, slice_ms=25)
 
@@ -211,6 +221,14 @@ def test_busy_turn_keeps_its_ticket_while_the_same_slice_projects_a_healthy_turn
         cursor = read_json_file_report(paths.root / "projection_state" / "terminal_cursor.json").payload
         assert cursor["last_name"] == "replay-w02.json" and not cursor["caught_up"]
 
+    # 锁已释放，原待核版本仍须等到退避截止才能重试。
+    version, _, retry_at = recovery._TERMINAL_RETRY[canonical]
+    assert version == first_ticket[0] and retry_at > now[0]
+    assert tick() == (0, [])
+    assert index.page("terminal") == ((turn_ids[0], version),)
+    assert not _marker_path(paths, turn_ids[0]).exists()
+
+    now[0] = retry_at
     assert tick() == (1, [])
     assert not index.page("terminal")
     for canonical, original in originals.items():
