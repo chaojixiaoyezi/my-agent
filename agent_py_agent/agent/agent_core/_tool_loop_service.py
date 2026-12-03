@@ -2583,7 +2583,16 @@ def next_tool_loop_model_response(
 def next_tool_loop_model_response_steps(
     agent, params: ToolLoopExecuteParams, tool_rounds: int, *, park: bool = True,
 ):
+    from .native_tool_protocol import native_schema_request_scope
 
+    # 摘要候选的真实适配器载荷与首次发送必须使用同一请求内的工具展示配置。
+    with native_schema_request_scope(agent, params):
+        return (yield from _prepare_and_send_tool_loop_request_steps(agent, params, tool_rounds, park=park))
+
+
+def _prepare_and_send_tool_loop_request_steps(
+    agent, params: ToolLoopExecuteParams, tool_rounds: int, *, park: bool,
+):
     def request_steps(
         agent_arg,
         model_params_arg: ToolLoopExecuteParams,

@@ -47,7 +47,7 @@ def _backend():
     ))
 
 
-@pytest.mark.parametrize("mutation", ["user_activity", "discovery_during_summary", "discovery_at_cas"])
+@pytest.mark.parametrize("mutation", ["user_activity", "discovery_during_summary", "discovery_at_cas", "live_catalog_after_commit"])
 def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, monkeypatch, mutation):
     agent, thread, prior = _prepare_run(tmp_path, False)
     agent.backend = _backend()
@@ -56,6 +56,10 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
         provider=agent.backend.name, endpoint="https://anthropic.example.test", model="fixture",
         stream=False, native_supported=True, evidence="fake_transport",
     )
+    if mutation == "live_catalog_after_commit":
+        agent.backend.bind_native_schema_evidence(
+            shallow_schema="supported", off_list_calls="supported", strict=False, evidence="verified_test_endpoint",
+        )
     store = agent.conversation_store
     deferred = next(spec.category for spec in agent.tools.specs() if spec.name == "write_file")
     agent.tools.catalog_deferred_categories = [deferred]
@@ -82,7 +86,8 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
             return {"stop_reason": "end_turn", "content": [{"type": "text", "text": _SUMMARY}]}
         generation = store.threads.require(thread.thread_id).compact_generation
         business.append((generation, request.payload))
-        if generation == 0:
+        post_compact = sum(current > 0 for current, _payload in business)
+        if generation == 0 or (mutation == "live_catalog_after_commit" and post_compact == 1):
             assert len(business) <= 8
             return {"stop_reason": "tool_use", "content": [{
                 "type": "tool_use", "id": f"read-{len(business)}", "name": "read_file", "input": {"path": "fixture.txt"},
@@ -91,7 +96,9 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
 
     def read(_params):
         executed.append(True)
-        return ToolHandlerOutcome(tool="read_file", ok=True, output="细节合成行。" * 10_000)
+        output = ("补充内容" if store.threads.require(thread.thread_id).compact_generation
+                  else "细节合成行。" * 10_000)
+        return ToolHandlerOutcome(tool="read_file", ok=True, output=output)
 
     def discover():
         record_session_discovered_tools(agent, ("write_file",), params=attributes)
@@ -101,6 +108,9 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
         def write_conversation_compact_progress(self, value):
             if mutation == "discovery_at_cas" and value["stage"] == "committing" and not exposures:
                 discover()
+            if mutation == "live_catalog_after_commit" and value["phase"] == "completed":
+                assert agent.config.tool_catalog_mode == "compact"
+                agent.config.tool_catalog_mode = "full"
             return super().write_conversation_compact_progress(value)
 
     sink = Sink()
@@ -108,30 +118,40 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
     monkeypatch.setattr(http, "post_json", send)
     monkeypatch.setattr(agent.tools.tools["read_file"], "execute", read)
     params = replace(_run_params(agent, thread, prior, []), on_chunk=sink)
-    with ThreadPoolExecutor(max_workers=1) as pool:
-        future = pool.submit(agent.run, "本轮要求", params=params)
-        try:
-            assert entered.wait(10) or future.result(1)
-            if mutation == "discovery_during_summary":
-                discover()
-            result = preflight_gateway_conversation(GatewayConversationLoadRequest(
-                agent, {"conversation": {"thread_id": thread.thread_id}}, "next-request", "等当前轮结束继续",
-            ))
-            assert result.thread_id == thread.thread_id and not result.load_errors
-            assert store.threads.require(thread.thread_id).metadata["last_user_activity_request_id"] == "next-request"
-        finally:
-            release.set()
-        completed = future.result(15)
+    if mutation == "live_catalog_after_commit":
+        release.set()
+        completed = agent.run("本轮要求", params=params)
+    else:
+        with ThreadPoolExecutor(max_workers=1) as pool:
+            future = pool.submit(agent.run, "本轮要求", params=params)
+            try:
+                if not entered.wait(30):
+                    pytest.fail(f"摘要请求未抵达：{future.result(timeout=1)}")
+                if mutation == "discovery_during_summary":
+                    discover()
+                result = preflight_gateway_conversation(GatewayConversationLoadRequest(
+                    agent, {"conversation": {"thread_id": thread.thread_id}}, "next-request", "等当前轮结束继续",
+                ))
+                assert result.thread_id == thread.thread_id and not result.load_errors
+                assert store.threads.require(thread.thread_id).metadata["last_user_activity_request_id"] == "next-request"
+            finally:
+                release.set()
+            completed = future.result(30)
     assert completed.response == "完成", ([(gen, len(w.get("tools", ()))) for gen, w in business], sink.progress_rows)
     assert len(summaries) == 1 and executed
     assert business[-1][0] == 1
+    if mutation == "live_catalog_after_commit":
+        resumed, next_logical = [wire for generation, wire in business if generation == 1]
+        assert any("嵌套约束请用" in tool["description"] for tool in resumed["tools"])
+        assert all("嵌套约束请用" not in tool["description"] for tool in next_logical["tools"])
     assert ("write_file" in {tool["name"] for tool in business[-1][1]["tools"]}) == bool(exposures)
     assert sum(row["stage"] == "committing" for row in sink.progress_rows) == 1 + (mutation == "discovery_at_cas")
     assert sink.progress_rows[-1]["phase"] == "completed"
     assert all(row["phase"] != "failed" for row in sink.progress_rows)
     current = store.threads.require(thread.thread_id)
     assert current.compact_generation == 1 and current.compact_consecutive_failures == 0
-    assert current.metadata["last_user_activity_request_id"] == "next-request"
+    if mutation != "live_catalog_after_commit":
+        assert current.metadata["last_user_activity_request_id"] == "next-request"
     checkpoint, = committed_compact_checkpoint_chain(agent, current)
     assert checkpoint["source_tool_call_ids"]
     assert not any(item.get("name") == "write_file" for _generation, payload in business for message in payload["messages"]

@@ -702,6 +702,8 @@ def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[
 
 def _current_surface_check(agent, params) -> Callable[[], bool]:
     """固定 adapter、配置、授权快照和运行时失效代次；验证只读内存，不能在提交锁下刷新权限。"""
+    from ..agent_core.native_tool_protocol import effective_native_schema_settings
+
     config = getattr(agent, "config", None)
     backend = getattr(agent, "backend", None)
     snapshot = getattr(params, "tool_runtime_snapshot", None)
@@ -709,8 +711,7 @@ def _current_surface_check(agent, params) -> Callable[[], bool]:
     source = getattr(params, "_capability_update_source", None)
     epoch = getattr(params, "_capability_update_epoch", None)
     expiry = getattr(params, "_capability_next_expiry", None)
-    pin = getattr(config, "tool_discovery_cache_pin_enabled", None)
-    catalog = getattr(config, "tool_catalog_mode", None)
+    presentation_settings = effective_native_schema_settings(agent, params)
     archive = getattr(params, "archive_tool_calls", None)
     archive_count = len(archive) if archive is not None else 0
     scope = getattr(params, "context_scope", None)
@@ -721,8 +722,7 @@ def _current_surface_check(agent, params) -> Callable[[], bool]:
         import time
 
         return (getattr(agent, "config", None) is config and getattr(agent, "backend", None) is backend
-                and getattr(config, "tool_discovery_cache_pin_enabled", None) == pin
-                and getattr(config, "tool_catalog_mode", None) == catalog
+                and effective_native_schema_settings(agent, params) == presentation_settings
                 and getattr(params, "tool_runtime_snapshot", None) is snapshot
                 and getattr(params, "tool_protocol_snapshot", None) is protocol
                 and getattr(params, "context_scope", None) == scope
