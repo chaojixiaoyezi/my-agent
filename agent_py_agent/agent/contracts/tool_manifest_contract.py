@@ -12,13 +12,12 @@ run snapshot passed to this module.
 from typing import Any
 
 from .error_taxonomy import error_contract, tool_failure_taxonomy
+from .tool_runtime_snapshot import ToolRuntimeSnapshot
 
 
 # LLM: manifest 只能投影同一 run 的 ToolRuntimeSnapshot；禁止接收 dict/spec 并猜测已删除字段。
 # 函数用途: 将不可变工具运行快照转成目录、归档和诊断共用的机器清单。
 def tool_manifest_payload(snapshot: object) -> dict[str, object]:
-    from ..tooling.models import ToolRuntimeSnapshot
-
     if not isinstance(snapshot, ToolRuntimeSnapshot):
         raise TypeError("tool manifest requires ToolRuntimeSnapshot")
     # snapshot.runtimes 已经是本 run 的 owner、allowlist 与 availability 交集。
