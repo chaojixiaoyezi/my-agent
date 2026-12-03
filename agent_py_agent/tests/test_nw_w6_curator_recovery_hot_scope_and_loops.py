@@ -571,7 +571,7 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
         assert managed.gauges()["cached"] == 0
 
         # ---- 2) curator soft owner 经 managed_pool 物化、执行期持 pin 防 release_idle 逐出，结束后卸 pin 逐出 ----
-        cold_calls: list[object] = []
+        cold_calls: list[tuple[object, str]] = []
         supervisor._registry.record(alice, hard=False)
         monkeypatch.setattr(gateway_loops, "_cold_curator_precheck", lambda _sup, owner: ("due", True))
         monkeypatch.setattr(gateway_loops, "_curator_run_allowed", lambda _sup, agent: True)
@@ -600,14 +600,19 @@ def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monk
             soft_agent_ids=soft_ids,
             pool=None,
         )
-        assert started.wait(timeout=10)
-        # 在途期间必须持有 pin：主动触发 release_idle 也绝不能把正在执行的 alice 逐出。
-        assert managed.gauges()["pinned"] >= 1
-        assert managed.release_idle(0, busy=lambda _a: False) == []
+        try:
+            assert started.wait(timeout=10)
+            # 在途期间必须持有 pin：主动触发 release_idle 也绝不能把正在执行的 alice 逐出。
+            assert managed.gauges()["pinned"] >= 1
+            assert managed.release_idle(0, busy=lambda _a: False) == []
 
-        release_worker.set()
-        for future in list(supervisor._curator_inflight.values()):
-            future.result(timeout=10)
+            (curator_agent, _owner_id), = cold_calls
+            # 工作线程可以先发出 started，提交方随后才在同一把锁内登记 Future。
+            with gateway_loops._curator_state_lock(supervisor):
+                future = supervisor._curator_inflight[id(curator_agent)]
+        finally:
+            release_worker.set()
+        future.result(timeout=10)
 
         gateway_loops._retire_finished_curators(supervisor, soft_ids, pool=None)
         assert supervisor._curator_inflight == {}
