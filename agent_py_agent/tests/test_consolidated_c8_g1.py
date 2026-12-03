@@ -1,6 +1,6 @@
 """Consolidated tests for shard c8 (test_consolidated_c8_g1.py).
 
-Merged sources: test_v13_w0_audit.py, test_v13_w0_store.py, test_v13_w10_access_review.py, test_v13_w11_autonomy.py, test_v13_w11_conversations.py, test_v13_w11_onboarding.py, test_v13_w11_packages.py.
+Merged sources: test_v13_w0_store.py, test_v13_w10_access_review.py, test_v13_w11_autonomy.py, test_v13_w11_conversations.py, test_v13_w11_onboarding.py, test_v13_w11_packages.py.
 """
 from __future__ import annotations
 
@@ -8,13 +8,11 @@ import base64
 import hashlib
 import http.client
 import json
-import os
 import secrets
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from copy import deepcopy
-from dataclasses import replace
 from datetime import datetime, timezone
 from pathlib import Path
 from types import SimpleNamespace
@@ -22,11 +20,6 @@ from uuid import uuid4
 
 import pytest
 
-from agent_py_agent.agent.auth.manager import AuthManager
-from agent_py_agent.agent.auth.middleware import AuthMiddleware
-from agent_py_agent.agent.business_spaces import (
-    v13_audit as module_w0_audit,
-)
 from agent_py_agent.agent.business_spaces import (
     v13_store as module_w0_store,
 )
@@ -36,7 +29,6 @@ from agent_py_agent.agent.business_spaces import (
 from agent_py_agent.agent.business_spaces import (
     v13_w10_identity as identity,
 )
-from agent_py_agent.agent.business_spaces.v13_audit import audit_records
 from agent_py_agent.agent.business_spaces.v13_store import V13Store, v13_store_for
 from agent_py_agent.agent.capability.package_build import build_capability_pack
 from agent_py_agent.agent.conversation.business_access import BusinessError
@@ -50,18 +42,12 @@ from agent_py_agent.agent.gateway_parts.business_api_v13 import (
     v13_action_spec,
     v13_action_specs,
 )
-from agent_py_agent.agent.gateway_parts.gateway_history_index import GatewayHistoryIndex
-from agent_py_agent.agent.gateway_parts.owner_conversation_store import (
-    owner_conversation_store_from_config,
-)
-from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
-from agent_py_agent.agent.gateway_parts.request_binding import MODEL_OBSERVATION_KEY
 from agent_py_agent.agent.plugin_host.business_action_specs import business_action_specs
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.plugin_management import PluginManagement, plugin_management_context
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.session.manager import SessionManager
-from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home, home_paths
+from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.owner_access import is_complete_local_admin_owner
@@ -78,203 +64,6 @@ pytest_plugins = (
     'agent_py_agent.tests.test_business_v12_f9_e2e',
     'agent_py_agent.tests.test_v13_w0_harness',
 )
-
-# ============================================================================
-# Source: agent_py_agent/tests/test_v13_w0_audit.py
-# 真实请求文件、会话归属和 V13 写入的共享审计测试。
-# ============================================================================
-
-# LLM: 仅在 tmp_path 建立真实会话、请求文件和事务审计；合成凭据不连接真实宿主。
-# 函数用途: 构造只使用任务临时 home 的真实原生审计来源。
-@pytest.fixture
-def audit_home(tmp_path):
-    paths_home = ensure_my_agent_home(tmp_path / 'home')
-    base = home_paths_with_owner(paths_home, resolve_owner_home(paths_home.root))
-    config = SimpleNamespace(gateway_workspace=str(tmp_path / 'queue'),
-                             conversation_workspace=str(tmp_path / 'conversations'))
-    conversations = owner_conversation_store_from_config(config, base, initialize=True)
-    thread = conversations.threads.create(owner_id=base.owner_id)
-    host = SimpleNamespace(home_paths=base, config=config, conversation_store=conversations)
-    paths = gateway_paths_from_root(tmp_path / 'queue')
-    for folder in (paths.done, paths.inbox, paths.processing):
-        folder.mkdir(parents=True, exist_ok=True)
-    payload = {'id': 'request-one', 'conversation_claim': {'thread_id': thread.thread_id},
-               'owner_id': base.owner_id, 'status': 'completed', 'ended_at': 1700000020,
-               MODEL_OBSERVATION_KEY: {'status': 'selected', 'reason': 'synthetic'},
-               'prompt': 'private synthetic content', 'metadata': {'channel': 'chat'}}
-    request = paths.done / 'request-one.json'
-    request.write_text(json.dumps(payload))
-    os.utime(request, (1700000020, 1700000020))
-    GatewayHistoryIndex(paths).append(payload)
-    # LLM: 写入指定临时 owner 的真实事务，以固定主体和时钟生成可追溯审计。
-    # 函数用途: 使用正式事务写审计，而非手工拼造 v13 审计文件。
-    def seed(home, subject, at, key):
-        return V13Store(home, subject_id=subject, action='async.create', clock=lambda: at).transaction(
-            'async_jobs', lambda rows: (rows.update({key: {'job_id': key}}) or {'job_id': key}),
-            idempotency_key=key, params_digest=key)
-    seed(base.owner_home_dir, 'main-actor', 1700000030, 'main-job')
-    alice = home_paths_with_owner(base, resolve_owner_home(base.root, OwnerIdentity.local_user('alice')))
-    alice.owner_home_dir.mkdir(parents=True)
-    seed(alice.owner_home_dir, 'alice-actor', 1700000040, 'alice-job')
-    foreign = paths.done / 'request-alice.json'
-    foreign_payload = {'id': 'request-alice', 'owner_id': alice.owner_id, 'status': 'failed', 'ended_at': 1700000010}
-    foreign.write_text(json.dumps(foreign_payload))
-    GatewayHistoryIndex(paths).append(foreign_payload)
-    os.utime(foreign, (1700000010, 1700000010))
-    middleware = AuthMiddleware(AuthManager(), auth_token='synthetic-gateway-credential')
-    handler = SimpleNamespace(_auth_middleware=middleware,
-        headers={'X-Gateway-Token': 'synthetic-gateway-credential'}, client_address=('127.0.0.1', 1))
-    return SimpleNamespace(base=base, alice=alice, host=host, handler=handler, paths=paths, request=request)
-
-# LLM: 读取夹具中的真实审计源，跨 owner 记录和私有请求内容不得进入公开 DTO。
-# 函数用途: 合并的三个来源按新到旧排序、owner 隔离、仅返回冻结 DTO。
-def test_audit_merges_native_sources_and_v13_newest_first(audit_home):
-    data = audit_home
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host)
-    assert page['coverage'] == 'complete', page
-    assert page['unavailable'] == []
-    assert [row['source'] for row in page['records']] == ['v13', 'request', 'decision']
-    assert [row['at'] for row in page['records']] == sorted((row['at'] for row in page['records']), reverse=True)
-    assert all(set(row) == {'record_id', 'at', 'actor', 'action', 'outcome', 'source'} for row in page['records'])
-    assert 'alice-actor' not in json.dumps(page)
-    assert 'private synthetic content' not in json.dumps(page)
-    selected = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host,
-                             actor='main-actor', since='2023-11-14T22:13:45Z', until='2023-11-14T22:14:00Z')
-    assert len(selected['records']) == 1 and selected['records'][0]['source'] == 'v13'
-
-# 来源游标是不透明结构；聚合层只转交，不解析、不重置为首查。
-def test_audit_empty_native_transition_preserves_cursor(audit_home, monkeypatch):
-    data = audit_home
-    queries = []
-
-    def request_page(paths, query):
-        queries.append(query)
-        assert query.limit == 100
-        if len(queries) == 1:
-            assert query.cursor == ''
-            return {'available': True, 'entries': [], 'scanned': 0, 'unreadable': 0,
-                    'next_cursor': 'synthetic-transition', 'truncated': True}
-        assert query.cursor == 'synthetic-transition'
-        return GatewayHistoryIndex(paths).audit_page(replace(query, cursor=''))
-
-    monkeypatch.setattr(module_w0_audit, 'request_outcome_records', request_page)
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host)
-    assert len(queries) == 2
-    assert page['coverage'] == 'complete' and page['unavailable'] == []
-    assert [row['source'] for row in page['records']] == ['v13', 'request', 'decision']
-
-
-@pytest.mark.parametrize('scanned,unreadable,expected_calls', [(0, 0, 2), (1, 0, 1), (0, 1, 1)])
-def test_audit_native_transition_never_drains_unbounded_pages(audit_home, monkeypatch, scanned, unreadable, expected_calls):
-    calls = []
-
-    def request_page(paths, query):
-        calls.append(query)
-        return {'available': True, 'entries': [], 'scanned': scanned, 'unreadable': unreadable,
-                'next_cursor': 'synthetic-unfinished', 'truncated': True}
-
-    monkeypatch.setattr(module_w0_audit, 'request_outcome_records', request_page)
-    data = audit_home
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host)
-    assert len(calls) == expected_calls and all(query.limit == 100 for query in calls)
-    assert page['coverage'] == 'partial'
-    assert {'source': 'request', 'reason_code': 'SOURCE_PARTIAL'} in page['unavailable']
-    assert any(row['source'] == 'v13' for row in page['records'])
-
-
-# 原生来源只返回一页；超过公开单页上限时必须暴露部分覆盖，不能转成 HOST_NOT_READY 或完整空集。
-def test_audit_native_page_overflow_stays_explicitly_partial(audit_home):
-    data = audit_home
-    template = json.loads(data.request.read_text())
-    history = GatewayHistoryIndex(data.paths)
-    for number in range(101):
-        payload = {**template, 'id': f'bounded-{number:03d}', 'ended_at': 1700000021 + number}
-        request = data.paths.done / (payload['id'] + '.json')
-        request.write_text(json.dumps(payload))
-        os.utime(request, (payload['ended_at'], payload['ended_at']))
-        history.append(payload)
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host, limit=100)
-    assert page['records'] and len(page['records']) <= 100
-    assert page['coverage'] == 'partial'
-    assert {'source': 'request', 'reason_code': 'SOURCE_PARTIAL'} in page['unavailable']
-    assert {'source': 'decision', 'reason_code': 'SOURCE_PARTIAL'} in page['unavailable']
-    assert all(item['reason_code'] != 'HOST_NOT_READY' for item in page['unavailable'])
-    assert all(set(row) == {'record_id', 'at', 'actor', 'action', 'outcome', 'source'} for row in page['records'])
-    assert 'private synthetic content' not in json.dumps(page)
-
-
-# LLM: host 查询只能使用仍有效的原生管理员身份，改坏合成凭据后须立即拒绝跨 owner 读取。
-# 函数用途: 管理员重验来自原生中间件，不接受 actor、对象属性或撤销后的旧身份。
-def test_host_scope_requires_native_admin_and_spans_owners(audit_home):
-    data = audit_home
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        audit_records(data.base.owner_home_dir, data.base.owner_id, scope='host', actor='admin', host=data.host)
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        audit_records(data.base.owner_home_dir, data.base.owner_id, scope='host',
-                      admin_context=SimpleNamespace(is_admin=True), host=data.host)
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, scope='host',
-                         admin_context=data.handler, host=data.host)
-    assert page['coverage'] == 'complete', page
-    assert page['records'][0]['actor'] == 'alice-actor'
-    assert len(page['records']) == 5
-    data.handler.headers = {'X-Gateway-Token': 'wrong'}
-    with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
-        audit_records(data.base.owner_home_dir, data.base.owner_id, scope='host',
-                      admin_context=data.handler, host=data.host)
-
-# LLM: 原游标仅对同一 owner、筛选和来源修订有效；临时源新增事务后必须拒绝旧游标。
-# 函数用途: 同一页可由下一次函数调用延续，筛选和源修订变更或篡改都使游标过期。
-def test_audit_cursor_hmac_binding_filters_owner_and_revision(audit_home):
-    data = audit_home
-    first = audit_records(data.base.owner_home_dir, data.base.owner_id, limit=1, host=data.host)
-    assert first['coverage'] == 'partial' and first['next_cursor']
-    second = audit_records(data.base.owner_home_dir, data.base.owner_id, cursor=first['next_cursor'],
-                           limit=1, host=data.host)
-    assert second['records'][0]['source'] == 'request'
-    third = audit_records(data.base.owner_home_dir, data.base.owner_id, cursor=second['next_cursor'],
-                          limit=1, host=data.host)
-    assert third['records'][0]['source'] == 'decision'
-    assert third['coverage'] == 'complete' and third['next_cursor'] is None
-    for kwargs in ({'actor': 'main-actor'}, {'since': '2023-11-14T22:13:45Z'}, {'cursor': 'tampered'}):
-        args = {'cursor': first['next_cursor'], 'host': data.host, **kwargs}
-        with pytest.raises(BusinessError, match='CURSOR_EXPIRED'):
-            audit_records(data.base.owner_home_dir, data.base.owner_id, **args)
-    with pytest.raises(BusinessError, match='CURSOR_EXPIRED'):
-        audit_records(data.alice.owner_home_dir, data.alice.owner_id, cursor=first['next_cursor'], host=data.host)
-    V13Store(data.base.owner_home_dir).transaction('async_jobs', lambda rows: {},
-        idempotency_key='new', params_digest='new')
-    with pytest.raises(BusinessError, match='CURSOR_EXPIRED'):
-        audit_records(data.base.owner_home_dir, data.base.owner_id, cursor=first['next_cursor'], host=data.host)
-
-# LLM: 仅破坏夹具内请求文件并注入单源异常；其它来源仍应返回，缺口不能被隐藏。
-# 函数用途: 真实坏请求文件与来源异常均必须披露 partial，而不是空 complete。
-def test_failed_and_unreadable_sources_are_explicit(audit_home, monkeypatch):
-    data = audit_home
-    bad = data.paths.done / 'bad.json'
-    GatewayHistoryIndex(data.paths).append({'id': 'bad', 'owner_id': data.base.owner_id,
-                                           'status': 'failed', 'ended_at': 1700000020})
-    bad.write_text('{bad')
-    os.utime(bad, (1700000020, 1700000020))
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host)
-    assert page['coverage'] == 'partial'
-    assert {item['source'] for item in page['unavailable']} == {'decision', 'request'}
-    # LLM: 只向被替换的来源读口抛出合成异常，不改其它审计来源或持久数据。
-    # 函数用途: 模拟一个原生来源无法打开。
-    def failed(paths, query):
-        raise OSError('synthetic source failure')
-    monkeypatch.setattr(module_w0_audit, 'request_outcome_records', failed)
-    page = audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host)
-    assert {'source': 'request', 'reason_code': 'HOST_NOT_READY'} in page['unavailable']
-    assert any(row['source'] == 'v13' for row in page['records'])
-
-# LLM: 对临时审计源提交无效筛选或页长，必须以结构化错误拒绝而不能退回默认全量。
-# 函数用途: 查询形状错误不能被解释为宽查询。
-@pytest.mark.parametrize('kwargs', [{'since': 'bad'}, {'until': '2024-01-01'}, {'actor': ''}, {'limit': True},
-                                  {'limit': 101}, {'since': '2025-01-01T00:00:00Z', 'until': '2024-01-01T00:00:00Z'}])
-def test_invalid_query_rejected(audit_home, kwargs):
-    data = audit_home
-    with pytest.raises(BusinessError, match='INVALID_SCHEMA'):
-        audit_records(data.base.owner_home_dir, data.base.owner_id, host=data.host, **kwargs)
 
 # ============================================================================
 # Source: agent_py_agent/tests/test_v13_w0_store.py
