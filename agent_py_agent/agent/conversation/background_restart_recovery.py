@@ -9,6 +9,7 @@ from ..common.heartbeat import start_fingerprint_is_valid
 from ..common.opaque_id import is_opaque_id
 from ..gateway_parts.daemon_metadata import complete_process_identity, process_identity_is_live
 from ..gateway_parts.restart_service import COMPLETED_SCHEMA
+from ..runtime_db.recovery_guard import RUNTIME_WRITE_BUSY_TIMEOUT_MS
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
@@ -219,7 +220,9 @@ def _recover_ref(agent, ref: dict, runner_pid: int, request_id: str) -> str:
                 return "background_runtime_path_changed"
         except FileNotFoundError:
             return "background_runtime_missing"
-        repo = RuntimeRepository(db_path, existing_only=True)
+        repo = RuntimeRepository(
+            db_path, existing_only=True, existing_write_busy_timeout_ms=RUNTIME_WRITE_BUSY_TIMEOUT_MS,
+        )
         reason = repo.recover_background_restart_attempt(
             authority, owner_id=home.owner_id, thread_id=thread_id, generation=ref["attempt_generation"], runner_pid=runner_pid,
             runner_start_time=ref["runner_start_time"], request_id=request_id,
