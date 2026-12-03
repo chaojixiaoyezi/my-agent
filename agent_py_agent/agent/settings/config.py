@@ -30,6 +30,7 @@ from ..backends.reasoning_control import (
 )
 from ..backends.structured_output_mode import STRUCTURED_OUTPUT_MODES
 from ..common.capacity_profile import CAPACITY_AUTO
+from ..common.configured_home import ConfiguredHomeSnapshot
 from ..path_access_policy import (
     DEFAULT_DANGEROUS_PATH_ROOTS,
     DEFAULT_PATH_ACCESS_MODE,
@@ -37,7 +38,6 @@ from ..path_access_policy import (
     PATH_ACCESS_MODE_NORMAL,
     configured_host_source_paths,
 )
-from ..user_space.home_root import ConfiguredHomeSnapshot
 from ._memory_coercion import COMPACT_RECOVERY_PERCENT_RANGE
 from .config_diagnostics import ConfigParseDiagnostic
 from .config_io import format_config_parse_diagnostic, load_simple_yaml, parse_scalar

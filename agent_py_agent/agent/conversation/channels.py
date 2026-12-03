@@ -9,30 +9,27 @@ from dataclasses import dataclass, field, replace
 from enum import Enum
 from typing import Protocol
 
+from ..contracts.local_channel import (
+    LOCAL_AGENT_USER_ID as LOCAL_AGENT_USER_ID,
+)
+from ..contracts.local_channel import (
+    LOCAL_CHAT_CHANNEL as LOCAL_CHAT_CHANNEL,
+)
+from ..contracts.local_channel import (
+    LOCAL_CHAT_SOURCE as LOCAL_CHAT_SOURCE,
+)
+from ..contracts.local_channel import (
+    TRANSCRIPT_DELIVERY_CHANNELS as TRANSCRIPT_DELIVERY_CHANNELS,
+)
+from ..contracts.local_channel import (
+    supports_transcript_delivery as supports_transcript_delivery,
+)
 from .user_visible_text import sanitize_user_visible_text
 
 # 内置默认支持"主动外呼"的通道。纯路由 helper 和 FakeDeliveryService 用它保持历史默认；生产
 # DeliveryService 以 registry capabilities 为权威，因此新增 IM 通过注册 proactive 能力扩展，不改此常量。
 # internal/chat/gateway-cli 没有主动能力，不会外发。
 PROACTIVE_PUSH_CHANNELS = frozenset({"feishu"})
-LOCAL_CHAT_CHANNEL = "chat"
-LOCAL_CHAT_SOURCE = "cli_chat"
-LOCAL_AGENT_USER_ID = "local-agent"
-
-# LLM: 本地会话路由的交付提交是权威 transcript append，不能按“未注册 IM”
-# 处理。真实富 TUI 使用独立的 ``tui`` channel 身份，它和 CLI/chat 一样由
-# ConversationStore 交付；未知外部通道仍不在此集合中并保持 fail-closed。
-# 常量用途: 声明由 Gateway/CLI/TUI 的权威会话库直接承诺的路由能力。
-TRANSCRIPT_DELIVERY_CHANNELS = frozenset(
-    {"", "internal", "local", "cli", "terminal", "chat", "tui", "gateway-cli", "http"}
-)
-
-
-# LLM: 本地 transcript 能力只读程序声明的通道事实，不从模型正文、目标或
-# adapter 建立失败推断。
-# 函数用途: 判断一个路由是否可以用本地权威会话追加作为真实交付回执。
-def supports_transcript_delivery(channel: str) -> bool:
-    return str(channel or "").strip().lower() in TRANSCRIPT_DELIVERY_CHANNELS
 
 
 # LLM: 本机私有交互通道＝"交付正文就是给这台机器的 owner 自己看的"，文件也都在他自己盘上。

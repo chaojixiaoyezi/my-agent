@@ -10,7 +10,7 @@ from pathlib import Path
 from zoneinfo import ZoneInfo
 
 from ..common.json_io import read_json_object_report
-from ..conversation.channels import supports_transcript_delivery
+from ..contracts.local_channel import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
 from ..user_space.home_layout import MyAgentHomePaths
 

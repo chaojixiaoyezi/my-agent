@@ -401,8 +401,8 @@ def _netns_config_fact(spec: object, config: object | None, *, default_path: Pat
 # LLM: 只认实际运行配置中的宿主根；无可信来源报 unknown，不查 owner 同名 YAML，不把缺省说成显式 JSON。
 # 函数用途: 生成 typed 守卫的来源、显式值及默认值事实。
 def _guard_config_fact(spec: object, config: object | None) -> dict[str, object]:
+    from ..common.configured_home import configured_home_root
     from ..user_space.home_layout import home_paths
-    from ..user_space.home_root import configured_home_root
     from .deployment_policy import DeploymentPolicyError
     from .runtime_guard_config import runtime_guard_policy
 
@@ -427,7 +427,7 @@ def _guard_config_fact(spec: object, config: object | None) -> dict[str, object]
 #   未知来源不得回落 owner 局部值，展示路径用模板，不向普通用户泄露宿主私有位置。
 # 函数用途: 投影宿主部署字段的实际生效值与只读来源，区分 unknown 和随包默认。
 def _deployment_config_fact(spec: object, config: object | None) -> dict[str, object]:
-    from ..user_space.home_root import configured_home_root
+    from ..common.configured_home import configured_home_root
     from .parameter_registry import running_value
     effective = running_value(spec, config)
     known = effective != "unknown"

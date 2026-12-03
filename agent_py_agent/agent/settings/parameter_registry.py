@@ -347,7 +347,7 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
         if spec.key in DEPLOYMENT_CAPABILITY_KEYS:
             from types import SimpleNamespace
 
-            from ..user_space.home_root import configured_home_root
+            from ..common.configured_home import configured_home_root
             try:
                 root = configured_home_root(config) if config is not None else None
                 if not root or not Path(root).expanduser().is_absolute():
@@ -427,8 +427,8 @@ def _reasoning_effect(config: object) -> str:
 def _compact_output_reserve(config: object) -> dict[str, object]:
     from types import SimpleNamespace
 
-    from ..agent_core.model.call_runtime import compact_summary_output_reserve_tokens
     from ..backends.factory import get_backend
+    from ..backends.output_limits import compact_summary_output_reserve_tokens
 
     safe = _ConfigWithValue(_ConfigWithValue(config, "api_key", ""), "model_auth_ref", {})
     backend = get_backend(str(getattr(config, "model_backend", "") or ""), safe)
