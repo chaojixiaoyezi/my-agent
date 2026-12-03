@@ -1526,13 +1526,11 @@ class _CuratorExecutionMixin:
         extra_warnings = (*extra_warnings, *_message_read_warnings(batch))
         target_day = context.route.get("finalize_date")
         more_groups = bool(target_day and context.route.get("remaining"))
-        if batch.date_backlog or batch.message_scan_partial or batch.audit_scan_partial or more_groups:
-            # 通过原reason代次保留续办义务；成功只提交本批确已读取的其它线程，不签全部扫描完成。
-            self.state_store.request(context.reason)
-            if batch.message_scan_partial:
-                extra_warnings = (*extra_warnings, *_message_scan_warnings(batch))
-            if batch.audit_scan_partial:
-                extra_warnings = (*extra_warnings, "audit_scan_partial")
+        needs_continuation = batch.date_backlog or batch.message_scan_partial or batch.audit_scan_partial or more_groups
+        if batch.message_scan_partial:
+            extra_warnings = (*extra_warnings, *_message_scan_warnings(batch))
+        if batch.audit_scan_partial:
+            extra_warnings = (*extra_warnings, "audit_scan_partial")
         outputs = _prepare_outputs(
             context, batch, extraction, owner=self.dependencies.identity.owner_id
         )
@@ -1585,16 +1583,19 @@ class _CuratorExecutionMixin:
             candidate_observations=prepared.candidates,
             rejected_target_bindings=prepared.rejected_target_bindings,
         )
-        try:
-            committed = commit_transition_gate(
-                lambda: self.committer.commit(request), owner="memory_curator", watermark=context.lease_id,
-            )
-        except (BoundedCallExitUnconfirmedError, BackgroundCommitRefused):
-            raise
-        except CuratorCommitRecoveryError:
-            raise
-        except Exception as exc:
-            raise CuratorBatchCommitError("curator batch commit failed") from exc
+
+        def commit():
+            # 用原待办原因保留余下输入，续办代次与游标推进同过重启提交门。
+            if needs_continuation:
+                self.state_store.request(context.reason)
+            try:
+                return self.committer.commit(request)
+            except (BoundedCallExitUnconfirmedError, BackgroundCommitRefused, CuratorCommitRecoveryError):
+                raise
+            except Exception as exc:
+                raise CuratorBatchCommitError("curator batch commit failed") from exc
+
+        committed = commit_transition_gate(commit, owner="memory_curator", watermark=context.lease_id)
         context.route["committed_cursor"] = _cursor_payload(
             prepared.cursor.per_thread_cursors,
             prepared.cursor.last_audit_event_id,
