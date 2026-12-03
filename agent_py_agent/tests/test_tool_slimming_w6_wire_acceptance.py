@@ -32,6 +32,7 @@ from agent_py_agent.agent.contracts.tool_approval import (
     ToolApprovalDecision,
     build_tool_approval_request,
 )
+from agent_py_agent.agent.contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
 from agent_py_agent.agent.conversation.background_tool_policy import (
     BackgroundToolPolicyRequest,
     background_tool_policy_decision,
@@ -1577,9 +1578,20 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         with registry_module._NARROWED_MODEL_SPEC_LOCK:
             cache_keys = list(registry_module._NARROWED_MODEL_SPEC_CACHE.keys())
         assert len(cache_keys) <= registry_module._NARROWED_MODEL_SPEC_MAX_ENTRIES
-        for tool_key, rev_key, act_tuple in cache_keys:
+        for tool_key, rev_key, act_tuple, key_order in cache_keys:
             assert isinstance(tool_key, str) and isinstance(rev_key, str) and isinstance(act_tuple, tuple)
             assert "bounded-cache-run-" not in rev_key
+            assert isinstance(key_order, tuple)
+
+        original_space = on_agent.tools.tools["business_space"].model_spec
+        expected_identity = (original_space.name, original_space.schema_hash, ("spaces.get", "spaces.list"))
+        [space_order] = [key[3] for key in cache_keys if key[:3] == expected_identity]
+        assert tuple(name for name, _ in space_order) == tuple(
+            name for name in original_space.input_schema if name != EXCLUSIVE_ARGUMENT_GROUPS_KEY
+        )
+        assert tuple(name for name, _ in dict(space_order)["properties"]) == tuple(
+            original_space.input_schema["properties"]
+        )
     finally:
         off_agent.tools.close_mcp_clients()
         on_agent.tools.close_mcp_clients()
