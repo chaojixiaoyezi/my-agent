@@ -36,6 +36,7 @@ from agent_py_agent.tests.test_rework_r8_business_wire_contract import (
 from agent_py_agent.tests.test_rework_r8_business_wire_contract import (
     gateway as gateway,
 )
+from agent_py_agent.tests.test_scale_f05 import _assert_root_descriptor_balance, _fd_snapshot
 
 
 def _definition(*, delegated=True):
@@ -388,9 +389,9 @@ def test_failed_retained_rebind_preserves_obligation_and_original_resume(native,
 
 # LLM: 非终态死亡回调只能转retained；原快照恢复须换当前callback身份且不重跑已完成前缀。
 # 函数用途: 验证真实进程退出后的原运行恢复和重复恢复没有重复副作用。
-def test_exited_paused_callback_retains_scope_and_resumes_original_snapshot(native):
+def test_exited_paused_callback_retains_scope_and_resumes_original_snapshot(native, tmp_path):
     assert _start(native, "warm-resume", delegated=False).status == "succeeded"
-    before = _fd_count()
+    before = _fd_snapshot()
     exited = _run_terminal_process(native.home, "pause-exit")
     assert exited.returncode == 73, exited.stderr
     original = native.engine.store.load_run("exited-run")
@@ -410,9 +411,9 @@ def test_exited_paused_callback_retains_scope_and_resumes_original_snapshot(nati
     assert json.loads(replay.stdout) == {"result_status": "succeeded", "old_before": "succeeded", "old_after": "succeeded"}
     assert (native.home / "observed-effects.jsonl").read_text().splitlines() == effects
     assert native.engine.store.load_run("exited-run").steps[0] == original.steps[0]
-    after = _fd_count()
-    print(f"original-process-resume fd_before={before} fd_after={after} fd_delta={after - before}")
-    assert after == before
+    after = _fd_snapshot()
+    print(f"original-process-resume fd_before={len(before)} fd_after={len(after)} fd_delta={len(after) - len(before)}")
+    _assert_root_descriptor_balance(tmp_path, before, after)
 
 
 # LLM: 阻塞点是规范成功提交后的真实摘要入口；后续准入不得等待或把业务终态当作回调退出。

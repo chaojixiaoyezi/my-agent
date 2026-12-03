@@ -148,7 +148,7 @@ def test_real_creation_service_avoids_history_and_survives_restart(tmp_path, mon
         if fd_delta:
             print("wire_fd_delta=" + json.dumps({"history": history, "active": active,
                   "before": before_fds, "after": after_fds}, sort_keys=True))
-        _assert_creation_balances_descriptors(root, before_fds, after_fds)
+        _assert_root_descriptor_balance(root, before_fds, after_fds)
         before = available_creation_slots(agent)
         restarted = SimpleAgent(config, root)
         assert available_creation_slots(restarted) == before
@@ -297,7 +297,7 @@ def _fd_snapshot():
     return result
 
 
-def _assert_creation_balances_descriptors(root, before, after):
+def _assert_root_descriptor_balance(root, before, after):
     """允许其它测试的闲置连接被回收，本轮根内所有目标的描述符数必须保持一致。"""
     previous, current = Counter(before.values()), Counter(after.values())
     root = root.resolve()
