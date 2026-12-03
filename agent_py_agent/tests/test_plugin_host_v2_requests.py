@@ -341,8 +341,14 @@ def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(r
     recovery.mark_gateway_terminal_projection_complete(paths, request_id, response, settlement_pending=False)
     relative = target.relative_to(paths.root)
     original = target.read_bytes()
+    seal_calls = 0
 
     def seal():
+        nonlocal seal_calls
+        # 封存器也会检查同一终态的文件身份，先标记触发再进入归档。
+        if seal_calls:
+            return
+        seal_calls += 1
         result = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
         assert result["sealed_requests"] == 1 and result["errors"] == []
         assert not target.exists()
@@ -368,6 +374,7 @@ def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(r
 
         monkeypatch.setattr(requests, "read_bytes_beneath", seal_after_terminal_bytes)
     facts = read_request_facts(paths, request_id, expected_owner=owner, installation_ref="install-one")
+    assert seal_calls == 1
     assert facts["state"] == "succeeded" and facts["terminal"]["status"] == "succeeded"
     assert lookup_sealed_receipt(paths, relative.as_posix()) == original
 
