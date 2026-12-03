@@ -622,9 +622,12 @@ class _AssetQueueArbiter:
                 thread.start()
                 self._thread = thread
             pending = self._tickets.setdefault(scope, {})
-            pending.setdefault(call.ticket['nonce'], call)
-            if len(pending) == 1:
-                self._wake_locked(scope)
+            nonce = call.ticket['nonce']
+            # 重复注册保留原回调和已安排的探测，新票到达可能补齐原 FIFO 队首。
+            if nonce in pending:
+                return
+            pending[nonce] = call
+            self._wake_locked(scope)
 
     def executing(self, scope, callback):
         with self._changed:
