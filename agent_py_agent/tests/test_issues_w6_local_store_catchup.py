@@ -9,6 +9,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.contracts import storage_lane_budget
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
 from agent_py_agent.agent.local_storage import LocalStore, maintenance
 from agent_py_agent.agent.user_space import storage_lanes
@@ -326,7 +327,7 @@ def test_commit_source_oserror_propagates_same_exception(tmp_path, monkeypatch):
 def test_confirmed_prune_counts_survive_later_vacuum_io_error(tmp_path, monkeypatch):
     monkeypatch.setattr(maintenance, "STEADY_STATE_EVENTS_KEEP_LAST", 1)
     # 这是裁剪已提交后再遇IO错误的合同；25ms预算耗尽由相邻测试单独覆盖。
-    monkeypatch.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 60_000)
+    monkeypatch.setattr(storage_lane_budget, "STORAGE_LANE_SLICE_MS", 60_000)
     home = home_paths(tmp_path / "home")
     store = _store(home)
     for _ in range(3):

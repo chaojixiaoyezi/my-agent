@@ -270,7 +270,7 @@ class LocalStoreMaintenanceMixin:
     # LLM: SQL已提交；段尾只读在门外，封存段unlink沿C原_local_write，活动文件永不改写。
     # 函数用途: 保留原整数接口，返回本拍整段删除数。
     def _prune_event_jsonl(self, target_ids: set[str]) -> int:
-        from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
+        from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES
         return _event_jsonl_step(self, target_ids, STORAGE_LANE_SLICE_BYTES)["removed_segments"]
 
     # LLM: 原钩子只在真正准备时消耗；大单文档仅一次有上限单行重试，不跳过正文或CAS。
@@ -625,7 +625,7 @@ def _local_events_advance(
             backlog = max(0, backlog - result["deleted_db"])
             receipt.update(deleted_items=deleted_db, bytes=scanned_bytes, backlog=backlog)
             if result.get('errors'):
-                from ..user_space.storage_lanes import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
+                from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
                 receipt['errors'] = (receipt['errors'] + result['errors'])[:STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]
                 break
             if not result["partial"] and result["deleted_db"] == 0:
@@ -640,11 +640,8 @@ def _local_events_advance(
 
 
 def _local_events_database_page(request, cursor, budget, receipt):
-    from ..user_space.storage_lanes import (
-        STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
-        _real_directory,
-        lane_directory_entry,
-    )
+    from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
+    from ..user_space.storage_lanes import _real_directory, lane_directory_entry
 
     home = Path(request.home.owner_home_dir)
     fixed = ("data/local_store.sqlite3", "data/local_store/local.db", "local_store/local.db")
@@ -779,14 +776,14 @@ def _local_events_write_gate(request, policy_gate):
 #   游标额外保存一个布尔cycle_pending，跨DB证明本轮全部空闲；不另建维护状态或配额账。
 # 函数用途: 每片轮转一个库，追平事件与JSONL后回收页，返回严格领域回执。
 def maintain_local_events_lane(request: StorageLaneRequest) -> dict:
-    from ..local_storage import LocalStore
-    from ..user_space.storage_lanes import (
+    from ..contracts.storage_lane_budget import (
         STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
         STORAGE_LANE_SLICE_MS,
-        lane_cycle_generation,
     )
+    from ..local_storage import LocalStore
+    from ..user_space.storage_lanes import lane_cycle_generation
 
     generation = lane_cycle_generation(request.cursor)
     cursor = {"cycle_generation": generation}
@@ -1022,7 +1019,7 @@ def _event_jsonl_step(store, targets, max_bytes, *, age_before=None, commit_gate
 #   不可读或隔离失败的段置 complete=False、单独计入 failed_segments 并记录重验位置，ok 维持有库分支既有口径。
 # 函数用途: 推进一拍封存段删除证明，返回原分步回执结构（另含按龄删除数、隔离数与操作失败数）。
 def _expire_event_segments(store, max_bytes, *, age_before: float | None = None, commit_gate=None) -> dict:
-    from ..user_space.storage_lanes import (
+    from ..contracts.storage_lane_budget import (
         STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
         STORAGE_LANE_SLICE_ENTRIES,
     )
@@ -1200,7 +1197,7 @@ def _quarantine_event_segment(path, reason, write, result) -> bool:
 
 
 def _append_segment_error(result, code, name):
-    from ..user_space.storage_lanes import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
+    from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
 
     if len(result["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:
         result["errors"].append({"code": code, "path": name})

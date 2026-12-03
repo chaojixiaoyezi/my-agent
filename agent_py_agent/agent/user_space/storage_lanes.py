@@ -13,7 +13,18 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
-from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
+from ..contracts.storage_lane_budget import (
+    STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
+)
+from ..contracts.storage_lane_budget import (
+    STORAGE_LANE_SLICE_BYTES as STORAGE_LANE_SLICE_BYTES,
+)
+from ..contracts.storage_lane_budget import (
+    STORAGE_LANE_SLICE_ENTRIES as STORAGE_LANE_SLICE_ENTRIES,
+)
+from ..contracts.storage_lane_budget import (
+    STORAGE_LANE_SLICE_MS as STORAGE_LANE_SLICE_MS,
+)
 from .directory_paging import directory_page
 
 if TYPE_CHECKING:
@@ -23,14 +34,6 @@ T = TypeVar("T")
 
 # 单个存储通道游标序列化后的最大字节数，超限视为非法回执。
 STORAGE_LANE_CURSOR_MAX_BYTES = 16384
-# 每个存储通道单拍最多检查的候选条数。
-STORAGE_LANE_SLICE_ENTRIES = 128
-# 每个存储通道单拍最多读取的字节数。
-STORAGE_LANE_SLICE_BYTES = 8 * 1024 * 1024
-# 每个存储通道单拍墙钟预算毫秒数。
-STORAGE_LANE_SLICE_MS = DEFAULT_RETENTION_SCAN_SLICE_MS
-# 单个通道回执最多携带的错误条数。
-STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT = 16
 # 所有者留存覆盖项允许的最大天数。
 OWNER_RETENTION_OVERRIDE_MAX_DAYS = 3650
 

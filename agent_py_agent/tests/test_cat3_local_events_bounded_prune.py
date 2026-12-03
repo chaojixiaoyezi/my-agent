@@ -224,16 +224,16 @@ def test_lane_aligns_existing_fts_in_multiple_bounded_steps(tmp_path, monkeypatc
         conn.execute('INSERT OR REPLACE INTO metadata VALUES(?, ?)', (FTS_ROWID_ALIGNED_KEY, 'false'))
         conn.commit()
         assert not fts_rowid_aligned(conn)
+    from agent_py_agent.agent.contracts import storage_lane_budget
     from agent_py_agent.agent.local_storage.fts_upgrade import (
         FTS_UPGRADE_CATCHUP_MAX_MS,
         advance_upgrade,
         fts_upgrade_tick_scope,
     )
-    from agent_py_agent.agent.user_space import storage_lanes
 
     # 独立验证每拍的行数/步数，调度等待不应耗尽冷发现默认的 25ms。
-    monkeypatch.setattr(storage_lanes, 'STORAGE_LANE_SLICE_MS', FTS_UPGRADE_CATCHUP_MAX_MS)
-    monkeypatch.setattr(storage_lanes, 'STORAGE_LANE_SLICE_ENTRIES', 3)
+    monkeypatch.setattr(storage_lane_budget, 'STORAGE_LANE_SLICE_MS', FTS_UPGRADE_CATCHUP_MAX_MS)
+    monkeypatch.setattr(storage_lane_budget, 'STORAGE_LANE_SLICE_ENTRIES', 3)
     previous, progress = {}, []
     for turn in range(100):
         with fts_upgrade_tick_scope(deadline=time.monotonic() + 20, max_steps=1):

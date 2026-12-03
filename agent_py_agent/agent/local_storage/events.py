@@ -25,8 +25,8 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
 from ..memory_archive._storage_dates import _coerce_datetime, _date_key
-from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
 from .diagnostics import local_store_stage
 from .models import LocalStoreEvent, LocalTimelineItem
 

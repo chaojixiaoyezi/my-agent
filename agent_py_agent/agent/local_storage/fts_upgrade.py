@@ -235,7 +235,7 @@ def _advance_upgrade_slice(home, previous, now, *, deadline=None, resume_only=Fa
     """一拍一个原job；独立短连接不借用或改动业务缓存连接的等待策略。"""
     from copy import deepcopy
 
-    from ..user_space.storage_lanes import (
+    from ..contracts.storage_lane_budget import (
         STORAGE_LANE_SLICE_BYTES,
         STORAGE_LANE_SLICE_ENTRIES,
         STORAGE_LANE_SLICE_MS,
@@ -409,7 +409,7 @@ def advance_upgrade(home, previous, now):
     budget = current_tick_budget()
     deadline = min(time.monotonic() + FTS_UPGRADE_CATCHUP_MAX_MS / 1000,
                    budget.deadline if budget is not None else float('inf'))
-    from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+    from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 
     discovery_deadline = min(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
     cold_followup, cold_pages = False, 0
