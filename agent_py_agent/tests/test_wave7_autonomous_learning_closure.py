@@ -1396,10 +1396,9 @@ def test_r2_uncommitted_version_removed_and_different_retry_succeeds(tmp_path, m
     assert store.read_version(event.skill_name, revision) == store.skill_path(event.skill_name).read_text()
 
 
-# LLM: 两次真实负反馈触发自动回退，在保存登记时失败；随后不同内容更新须可使用同一未提交revision。
-# 函数用途: 负反馈回退的版本与正文一起撤回，不留下不可变版本冲突。
 @pytest.mark.parametrize('legacy_registry', [False, True])
 def test_r2_failed_trial_rollback_cleans_uncommitted_version(learned, monkeypatch, legacy_registry):
+    """第三击回滚的登记提交失败后保留反馈，恢复试用正文并清理未提交版本。"""
     _, store = learned
     stable = store.load_registry().skills['csv-cleaner']
     with store.state_lock():
@@ -1436,30 +1435,61 @@ def test_r2_failed_trial_rollback_cleans_uncommitted_version(learned, monkeypatc
         raw['skills'][trial.name].pop('revision')
         store.registry_path.write_text(json.dumps(raw))
     before = store.load_registry()
+    before_trial = before.skills[trial.name]
+    assert before_trial.maintenance['hurt_count'] == 2
     previous = store.skill_path(trial.name).read_text()
+    stable_text = store.read_version(stable.name, stable.version)
+    assert stable_text is not None
+    rollback_revision = trial.revision + 1
     original = store.save_registry
-    state = {'raised': False}
+    commit_attempts = []
 
-    # LLM: 放行 pending_operation 预写并在最终提交登记时模拟一次 I/O 失败，随后放行 rollback 恢复原登记。
-    # 函数用途: 命中自动回退的最终登记失败窗口。
+    # 第三击检查点先持久化。故障只注入已准备且目标正文已落盘的回滚事务提交。
     def fail_registry(registry):
-        if registry.pending_operation is not None or state['raised']:
+        persisted = store.load_registry()
+        pending = persisted.pending_operation
+        if registry.pending_operation is not None or pending is None:
             return original(registry)
-        assert store.read_version(trial.name, trial.revision + 1) == store.read_version(stable.name, stable.version)
-        state['raised'] = True
+        assert (pending['kind'], pending['phase'], pending['reason_code']) == (
+            'rollback', 'prepared', 'third_strike_rollback',
+        )
+        assert (pending['expected_revision'], pending['expected_sha256']) == (trial.revision, trial.sha256)
+        committed = registry.skills[trial.name]
+        assert committed.last_operation_id == pending['operation_id']
+        assert (committed.revision, committed.sha256) == (rollback_revision, stable.sha256)
+        assert store.skill_path(trial.name).read_text() == stable_text
+        assert store.read_version(trial.name, rollback_revision) == stable_text
+        commit_attempts.append(persisted)
         raise OSError('trial registry unavailable')
 
-    monkeypatch.setattr(store, 'save_registry', fail_registry)
-    with pytest.raises(OSError, match='trial registry unavailable'):
+    with monkeypatch.context() as patch, pytest.raises(OSError, match='trial registry unavailable'):
+        patch.setattr(store, 'save_registry', fail_registry)
         observe_learning(store, trial.name, sha256=trial.sha256, task_id='third', outcome='ineffective',
                          source=LearningObservationSource(authority='host', receipt_id='third'))
-    assert store.load_registry() == before
+    assert len(commit_attempts) == 1
+    recovered = store.load_registry()
+    assert recovered == replace(commit_attempts[0], pending_operation=None)
+    recovered_trial = recovered.skills[trial.name]
+    assert (recovered_trial.version, recovered_trial.revision, recovered_trial.sha256) == (
+        trial.version, trial.revision, trial.sha256,
+    )
+    assert recovered_trial.maintenance['hurt_count'] == 3
+    assert recovered_trial.maintenance['pending_third_strike'] == {
+        'sha256': trial.sha256,
+        'revision': trial.revision,
+        'incarnation_id': before_trial.maintenance['incarnation_id'],
+        'activation_id': before_trial.maintenance['activation_id'],
+        'strike_epoch': before_trial.maintenance['strike_epoch'] + 1,
+        'receipt_id': 'third',
+    }
     assert store.skill_path(trial.name).read_text() == previous
-    assert store.read_version(trial.name, trial.revision + 1) is None
-    monkeypatch.setattr(store, 'save_registry', original)
+    assert store.read_version(trial.name, rollback_revision) is None
     retry = PublishRequest(replace(decision(), decision='update', body=BODY + '\n改进后重新核对。'),
                            expected_revision=trial.revision, expected_sha256=trial.sha256)
-    assert publish_learned_skill(store, retry).version == trial.revision + 1
+    assert publish_learned_skill(store, retry).version == rollback_revision
+    published_text = store.read_version(trial.name, rollback_revision)
+    assert published_text == store.skill_path(trial.name).read_text()
+    assert published_text not in (stable_text, previous)
 
 
 # LLM: 直接调用发布入口绕过上游必填过滤，以真实frontmatter读回证明发布器自己也拒绝空说明。
