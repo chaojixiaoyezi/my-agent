@@ -6,7 +6,7 @@ import importlib.util
 import json
 import os
 import sys
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from dataclasses import replace
 
 import pytest
@@ -279,7 +279,7 @@ def test_sqlite_connection_rejects_actual_open_path_replacement(tmp_path, monkey
         conn.execute('CREATE TABLE canonical(value)')
     foreign = tmp_path / 'foreign'
     foreign.mkdir()
-    with sqlite3.connect(foreign / filename) as conn:
+    with closing(sqlite3.connect(foreign / filename)) as conn, conn:
         conn.execute('CREATE TABLE private(value)')
         conn.execute("INSERT INTO private VALUES('untouched')")
     foreign_bytes = (foreign / filename).read_bytes()
@@ -303,16 +303,24 @@ def test_sqlite_connection_rejects_actual_open_path_replacement(tmp_path, monkey
 
     fd_dir = '/proc/self/fd' if sys.platform == 'linux' else '/dev/fd'
     before = len(os.listdir(fd_dir))
+    # 父目录复位后，库叶可以保持原身份，但打开窗口仍须通过目录代次校验。
+    errors = (PermissionError, BlockingIOError) if replacement == 'parent' else PermissionError
+    diagnostic = 'DATASOURCE_SQLITE_PATH_REPLACED'
+    if replacement == 'parent':
+        diagnostic += '|WORKFLOW_PROJECTION_SQLITE_OPEN_WITNESS_CHANGED'
     with monkeypatch.context() as point:
         point.setattr(sqlite3, 'connect', replaced)
-        with pytest.raises(PermissionError, match='DATASOURCE_SQLITE_PATH_REPLACED'):
+        with pytest.raises(errors, match=diagnostic):
             with index_connection(tmp_path / 'owner', filename):
                 pytest.fail('replaced SQLite connection was exposed')
     assert len(os.listdir(fd_dir)) == before
     assert (foreign / filename).read_bytes() == foreign_bytes
-    assert len(opened) == 1
-    with pytest.raises(sqlite3.ProgrammingError, match='closed'):
-        opened[0].execute('SELECT 1')
+    assert 1 <= len(opened) <= (3 if replacement == 'parent' else 1)
+    for connection in opened:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed'):
+            connection.execute('SELECT 1')
+    with index_connection(tmp_path / 'owner', filename) as conn:
+        assert conn.execute('SELECT value FROM canonical').fetchall() == []
 
 
 # LLM: 数据库与所有附属叶在准入时均拒绝符号链接，不能借投影读取越过 Owner 根。
@@ -333,33 +341,24 @@ def test_sqlite_index_rejects_linked_database_or_sidecar(tmp_path, suffix):
     assert foreign.read_bytes() == b'private bytes'
 
 
-# LLM: 此用例仅覆盖多链接元数据的准入分支；不把模拟 stat 结果称为实际硬链接 IO 验证。
-# 函数用途: 在禁止建立硬链接的执行环境中保留链接数拒绝条件的定向回归。
+# LLM: 库和各附属叶使用真实硬链接，经过生产入口的链接数拒绝分支。
+# 函数用途: 验证硬链接阻断以及拒绝后外部文件的身份与字节保持。
 @pytest.mark.parametrize('suffix', ['', '-wal', '-shm', '-journal'])
-def test_sqlite_index_rejects_multiple_link_metadata(tmp_path, monkeypatch, suffix):
-    from pathlib import Path
-
+def test_sqlite_index_rejects_multiple_link_metadata(tmp_path, suffix):
     from agent_py_agent.agent.workflows.run_list_index import index_connection
     home = tmp_path / 'owner'
     data = home / 'data'
     data.mkdir(parents=True)
+    foreign = tmp_path / 'foreign'
+    foreign.write_bytes(b'private bytes')
     target = data / ('workflow_run_index.sqlite3' + suffix)
-    target.write_bytes(b'private bytes')
-    lstat = Path.lstat
-
-    def observed(path, *args, **kwargs):
-        result = lstat(path, *args, **kwargs)
-        if path == target:
-            fields = list(result)
-            fields[3] = 2
-            return os.stat_result(fields)
-        return result
-
-    monkeypatch.setattr(Path, 'lstat', observed)
-    with pytest.raises(ValueError, match='单链接普通文件'):
+    os.link(foreign, target)
+    assert target.stat().st_nlink == 2 and target.samefile(foreign)
+    with pytest.raises(ValueError, match='拒绝链接或非普通单链接 SQLite 文件'):
         with index_connection(home, 'workflow_run_index.sqlite3'):
             pytest.fail('multiple-link metadata was accepted')
-    assert target.read_bytes() == b'private bytes'
+    assert target.stat().st_nlink == 2 and target.samefile(foreign)
+    assert foreign.read_bytes() == b'private bytes'
 
 
 # LLM: 原子写在重命名前真实退出仅留下未发表临时叶；它没有授权阻塞已有运行列表。
