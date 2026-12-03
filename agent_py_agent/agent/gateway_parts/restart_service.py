@@ -28,6 +28,7 @@ from ..concurrency.restart_gate import (
 from .daemon_metadata import complete_process_identity
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES, project_refs, ref_count
 from .io import (
+    _transient_read_failure,
     read_json_file_report,
     update_json_file_atomic,
     write_json_file_atomic,
@@ -615,6 +616,18 @@ def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], resu
     return True
 
 
+def _read_restart_marker(path: Path) -> dict[str, object] | None:
+    try:
+        # lstat 只把真正缺失视为空，不让 Path.exists 吞掉首读的 EIO。
+        path.lstat()
+        with locked_json_path(path):
+            raw = read_bytes_beneath(path.parent, (path.name,))
+            marker = json.loads(raw) if raw is not None else None
+    except (FileNotFoundError, ValueError):
+        return None
+    return marker if isinstance(marker, dict) else None
+
+
 # LLM: 新进程启动时、启动恢复之前调用一次；只在旧进程号已不存活且标记未超过 MARKER_MAX_AGE_SECONDS 时返回标记
 # （证明是刚排空完的计划内重启）；默认仍按原时点删除标记。内部consume=False复用同一判据只读预检，不授计划重启权。
 # 函数用途: 默认消费原完成标记；不支持B4的协调者可只读确认并保留标记，不能先删除再拒绝。
@@ -627,13 +640,13 @@ def consume_restart_marker(
     expected_marker: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     path = restart_completed_path(paths)
-    report = read_json_file_report(path)
-    if not consume and report.transient:
+    try:
+        marker = _read_restart_marker(path) or {}
+    except OSError as error:
+        if consume or not _transient_read_failure(error):
+            raise
         # 只读首检只重试瞬时 I/O。任何输入都不会将重试变成消费。
-        report = read_json_file_report(path)
-    if isinstance(report.source_error, OSError) and not isinstance(report.source_error, FileNotFoundError):
-        raise report.source_error
-    marker = report.payload or {}
+        marker = _read_restart_marker(path) or {}
     if marker.get("schema") != COMPLETED_SCHEMA or (expected_marker is not None and marker != expected_marker):
         return None
     old_pid = int(marker.get("old_pid") or 0)

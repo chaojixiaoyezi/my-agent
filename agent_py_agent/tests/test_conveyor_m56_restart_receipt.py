@@ -155,7 +155,7 @@ def test_c128_restart_receipt(tmp_path):
             loop.join(timeout=5)
 
 
-@pytest.mark.parametrize("first_marker_eio", [False, True], ids=["clean", "safe-background-first-read-eio"])
+@pytest.mark.parametrize("first_marker_eio", [None, "read", "stat"], ids=["clean", "marker-read-eio", "marker-stat-eio"])
 def test_private_gateway_startup_records_independent_phase_times(tmp_path, monkeypatch, first_marker_eio):
     home = tmp_path / "home"
     # 本用例在 pytest 进程内执行真实关停，标志仅适用于本次临时宿主。
@@ -202,14 +202,24 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
     marker_path = restart_service.restart_completed_path(paths)
     marker_trace = []
     if first_marker_eio:
-        read_bytes, unlink = Path.read_bytes, Path.unlink
+        lstat, unlink = Path.lstat, Path.unlink
+        read_bytes = restart_service.read_bytes_beneath
         recover = background_restart_recovery.recover_background_handoff
 
-        def read_marker_once_with_error(path):
-            if path == marker_path and not marker_trace:
+        def maybe_fail_marker_access(stage):
+            if first_marker_eio == stage and not marker_trace:
                 marker_trace.append("read_eio")
                 raise OSError(errno.EIO, "原交接标记瞬时读取错误")
-            return read_bytes(path)
+
+        def lstat_with_fault(path):
+            if path == marker_path:
+                maybe_fail_marker_access("stat")
+            return lstat(path)
+
+        def read_with_fault(root, parts, **options):
+            if Path(root).joinpath(*parts) == marker_path:
+                maybe_fail_marker_access("read")
+            return read_bytes(root, parts, **options)
 
         def recover_before_unlink(agent, exact_marker):
             assert exact_marker == marker and marker_path.exists()
@@ -223,7 +233,8 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
                 marker_trace.append("consume")
             return unlink(path, *args, **kwargs)
 
-        monkeypatch.setattr(Path, "read_bytes", read_marker_once_with_error)
+        monkeypatch.setattr(Path, "lstat", lstat_with_fault)
+        monkeypatch.setattr(restart_service, "read_bytes_beneath", read_with_fault)
         monkeypatch.setattr(Path, "unlink", track_unlink)
         monkeypatch.setattr(background_restart_recovery, "recover_background_handoff", recover_before_unlink)
     paths.processing.mkdir(parents=True, exist_ok=True)

@@ -479,10 +479,14 @@ def wait_for_predecessor_exit(after_pid: int) -> bool:
     return bool(wait_for_pid_exit(after_pid, PREDECESSOR_EXIT_WAIT_SECONDS))
 
 
-def take_restart_marker(paths, *, consume: bool = False) -> dict[str, object] | None:
-    """启动先只读识别原交接标记，交给 setup 核收后按同一记录消费。"""
+def take_restart_marker(paths, *, consume: bool = True) -> dict[str, object] | None:
+    """只读识别原标记。后台交接总是留到 setup，其他标记按同一记录消费。"""
     with measure_restart_startup("epoch_transfer"):
-        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=consume)
+        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
+        if (consume and marker is not None
+                and (marker.get("cleanup_result") or {}).get("status") != "safe_background_handoff"):
+            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=marker) is None:
+                raise RuntimeError("交接标记已变更，尚未启动通用恢复。请核对原 Gateway 的交接状态。")
     if marker is None:
         mark_restart_startup_phase("epoch_transfer", "not_applicable")
     return marker
