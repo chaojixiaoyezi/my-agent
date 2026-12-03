@@ -196,14 +196,10 @@ class _BlockingThenDyingDispatcher:
 
 # 线程里的 SystemExit 是本用例故意制造的"线程被杀"，pytest 的线程异常钩子会告警，这里明确忽略。
 @pytest.mark.filterwarnings("ignore::pytest.PytestUnhandledThreadExceptionWarning")
-def test_dispatcher_death_is_visible_in_heartbeat_and_status(tmp_path, monkeypatch) -> None:
+def test_dispatcher_death_is_visible_in_heartbeat_and_status(tmp_path, monkeypatch, capsys) -> None:
     paths = _paths(tmp_path)
     dispatcher = _BlockingThenDyingDispatcher()
     monkeypatch.setattr(gateway_loops, "_RequestDispatcher", lambda context, paths: dispatcher)
-    events: list[tuple[str, dict]] = []
-    monkeypatch.setattr(
-        gateway_loops, "log_gateway_event", lambda agent, event_type, payload: events.append((event_type, payload))
-    )
     agent = SimpleNamespace(subagents=SimpleNamespace(workspace=str(tmp_path / "sub")), config=SimpleNamespace())
     stop_event = threading.Event()
     thread = threading.Thread(
@@ -227,8 +223,8 @@ def test_dispatcher_death_is_visible_in_heartbeat_and_status(tmp_path, monkeypat
     assert snapshot["dispatcher_alive"] is False and snapshot["dispatcher_state"] == "exited"
     assert snapshot["dispatcher_exit_error"]["type"] == "SystemExit"
     assert snapshot["dispatcher_exit_error"]["context"] == "gateway_request_loop.run"
-    assert [event_type for event_type, _ in events] == ["gateway_request_loop_exited"]
-    assert events[0][1]["stage"] == "gateway_request_loop.run" and events[0][1]["dispatcher_alive"] is False
+    diagnostic = capsys.readouterr().err
+    assert "[gateway-loop-error]" in diagnostic and "gateway_request_loop.run" in diagnostic
 
     # 进程还在（state=running），/status 直接读进程内账本，报出派发已死
     paths.state.write_text(
@@ -255,7 +251,6 @@ def test_dispatcher_shutdown_error_is_recorded_with_shutdown_stage(tmp_path, mon
             raise RuntimeError("executor shutdown failed")
 
     monkeypatch.setattr(gateway_loops, "_RequestDispatcher", lambda context, paths: _Dispatcher())
-    monkeypatch.setattr(gateway_loops, "log_gateway_event", lambda agent, event_type, payload: None)
     monkeypatch.setattr(sys, "stderr", _FailingStderr(failures=0))
 
     gateway_loops._gateway_request_loop(SimpleNamespace(agent=None), paths, stop_event)  # Exception 按原语义吞掉
@@ -428,11 +423,16 @@ def _stall_case(tmp_path, monkeypatch):
     (proc / "task" / "1" / "wchan").write_text("futex_wait\n", encoding="utf-8")
     monkeypatch.setattr(hang_diagnostics, "_PROC_ROOT", proc.parent)
     monkeypatch.setattr(hang_diagnostics.faulthandler, "dump_traceback", lambda **kw: kw["file"].write("synthetic stack\n"))
-    events = []
-    monkeypatch.setattr(gateway_loops, "log_gateway_event", lambda agent, event, data: events.append((event, data)))
     agent = SimpleNamespace(config=SimpleNamespace(), subagents=SimpleNamespace(workspace=str(tmp_path / "sub")))
     loop_health.mark_started()
-    return _paths(tmp_path), agent, clock, events
+    return _paths(tmp_path), agent, clock
+
+
+def _stall_records(paths):
+    if not paths.log.exists():
+        return []
+    return [json.loads(line.partition(" ")[2]) for line in paths.log.read_text().splitlines()
+            if line.startswith("[gateway-dispatcher-stalled] ")]
 
 
 # LLM: 公开起止接口造样；不能只按alive或旧完成时间判死。
@@ -444,7 +444,7 @@ def _stall_case(tmp_path, monkeypatch):
     (990, 995, 3, ""), (1100, 1090, 0, ""),
 ])
 def test_dispatcher_stall_heartbeat_boundaries(tmp_path, monkeypatch, started, finished, pending, reason):
-    paths, agent, clock, events = _stall_case(tmp_path, monkeypatch)
+    paths, agent, clock = _stall_case(tmp_path, monkeypatch)
     actions = [(started, loop_health.mark_tick_started), (finished, lambda: loop_health.mark_tick_finished(0))]
     for stamp, action in sorted(actions, key=lambda entry: entry[0]):
         if stamp > 0:
@@ -459,16 +459,16 @@ def test_dispatcher_stall_heartbeat_boundaries(tmp_path, monkeypatch, started, f
     assert heartbeat["dispatcher_state"] == ("stalled" if reason else "running")
     assert heartbeat["dispatcher_alive"] is True
     assert heartbeat.get("dispatcher_stall_reason", "") == reason
-    assert len(events) == bool(reason)
+    assert len(_stall_records(paths)) == bool(reason)
     if reason:
-        assert events[0][1]["wchan_top"] == [{"wchan": "futex_wait", "count": 1}]
+        assert _stall_records(paths)[0]["wchan_top"] == [{"wchan": "futex_wait", "count": 1}]
         assert reason in paths.log.read_text(encoding="utf-8")
 
 
 # LLM: Event保持真实在途，推进时钟而非sleep；恢复后下一次卡死须再次采集。
 # 函数用途: 验证阻塞tick每个episode只记录一次。
 def test_wedged_dispatcher_captures_once_per_episode(tmp_path, monkeypatch):
-    paths, agent, clock, events = _stall_case(tmp_path, monkeypatch)
+    paths, agent, clock = _stall_case(tmp_path, monkeypatch)
     entered, release = threading.Event(), threading.Event()
     dispatcher = _ScriptedTick(["idle"])
 
@@ -487,7 +487,7 @@ def test_wedged_dispatcher_captures_once_per_episode(tmp_path, monkeypatch):
         clock[0] += 120
         for _ in range(2):
             gateway_loops._write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
-        assert len(events) == 1
+        assert len(_stall_records(paths)) == 1
         assert json.loads(paths.heartbeat.read_text(encoding="utf-8")).get("dispatcher_stalled") is True
     finally:
         release.set()
@@ -499,7 +499,7 @@ def test_wedged_dispatcher_captures_once_per_episode(tmp_path, monkeypatch):
     loop_health.mark_tick_started()
     clock[0] += 120
     gateway_loops._write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
-    assert len(events) == 2
+    assert len(_stall_records(paths)) == 2
 
 
 # LLM: 只包派发tick，不包worker、idle等待或退避；BaseException也须撤销。
@@ -531,7 +531,7 @@ def test_dispatch_tick_watchdog_lifetime(monkeypatch, error):
 # LLM: 退出态优先于旧tick；诊断失败不能杀心跳。
 # 函数用途: 检查采集失败仍发布stalled，以及退出后不误报。
 def test_dispatcher_stall_capture_failure_keeps_heartbeat(tmp_path, monkeypatch):
-    paths, agent, clock, _events = _stall_case(tmp_path, monkeypatch)
+    paths, agent, clock = _stall_case(tmp_path, monkeypatch)
     loop_health.mark_tick_started()
     clock[0] += 120
 
@@ -575,7 +575,7 @@ def test_first_dispatch_tick_has_watchdog_before_signal_install(tmp_path, monkey
 # 函数用途: 覆盖向前跳、完成后倒拨、在途倒拨三种校时。
 @pytest.mark.parametrize("case", ["forward", "completed_rollback", "wedged_rollback"])
 def test_dispatcher_stall_uses_monotonic_progress(tmp_path, monkeypatch, case):
-    paths, agent, wall, _events = _stall_case(tmp_path, monkeypatch)
+    paths, agent, wall = _stall_case(tmp_path, monkeypatch)
     monotonic = [500.0]
     health_module.time.monotonic = lambda: monotonic[0]
     loop_health.mark_tick_started()
@@ -599,7 +599,7 @@ def test_dispatcher_stall_uses_monotonic_progress(tmp_path, monkeypatch, case):
 # 函数用途: 验证卡死、饥饿、空闲、未启动和退出的HTTP/心跳五字段完全同口径。
 @pytest.mark.parametrize("case", ["tick_wedged", "pending_starved", "idle", "not_started", "exited"])
 def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkeypatch, case):
-    paths, agent, clock, events = _stall_case(tmp_path, monkeypatch)
+    paths, agent, clock = _stall_case(tmp_path, monkeypatch)
     loop_health.mark_tick_started()
     if case in {"pending_starved", "idle"}:
         loop_health.mark_tick_finished(0)
@@ -619,7 +619,7 @@ def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkey
     server = SimpleNamespace(paths=paths)
     sample_status_once(handler, server)
     sample_status_once(handler, server)
-    assert events == []
+    assert _stall_records(paths) == []
     gateway_loops._write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
     heartbeat = json.loads(paths.heartbeat.read_text(encoding="utf-8"))
     stalled = case in {"tick_wedged", "pending_starved"}
@@ -631,7 +631,7 @@ def test_status_and_heartbeat_share_dispatcher_stall_projection(tmp_path, monkey
         assert body.get("dispatcher_state") == heartbeat["dispatcher_state"] == expected_state
         assert body.get("dispatcher_stalled") is heartbeat["dispatcher_stalled"] is stalled
         assert {key: body.get(key) for key in keys} == {key: heartbeat[key] for key in keys}
-    assert len(events) == int(stalled)
+    assert len(_stall_records(paths)) == int(stalled)
 
 
 def test_loop_health_error_records_are_redacted() -> None:
@@ -717,7 +717,12 @@ def test_background_ready_writer_recovers_dirty_and_preserves_legacy_not_before(
     (paths.inbox / "later.json").write_text(json.dumps(later))
     dispatcher = _stub_dispatcher(paths, [], threading.Event())
     dispatcher._scan_gate.ready_reconcile_in_background = True
-    dispatcher._ready_index_lane_step(())
+    for _ in range(35):
+        dispatcher._ready_index_lane_step(())
+        candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
+        if (any(path.name == "later.json" for path, _ in candidate.candidates)
+                and read_json_file(paths.inbox / "later.json").get("admission_wait_reason") == "retry_backoff"):
+            break
     assert request_ready_index.select_ready_requests(paths.inbox).candidates == ((dirty, replacement),)
     candidate = request_ready_index.select_ready_requests(paths.inbox, now=due + 1)
     assert any(path.name == "later.json" and payload["not_before_at"] == due for path, payload in candidate.candidates)
@@ -737,29 +742,35 @@ def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, 
     reconcile = request_ready_index.reconcile_ready_slice
     dispatch = gateway_loops.dispatch_pending_requests
 
-    def ready_busy(*args, **kwargs):
-        raise BlockingIOError("ready projection lock busy")
+    def ready_busy(*args, on_deferred, **kwargs):
+        on_deferred(request_ready_index.ReadyReconcileDeferral("test", "contention", None))
+        return True
+
+    def ready_failed(*args, **kwargs):
+        raise OSError("ready projection read failed")
 
     def dispatch_failed(*args, **kwargs):
         raise RuntimeError("foreground dispatch failed")
 
     monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", ready_busy)
     # R5-F04：首次预期非阻塞争用记入 deferral 计数，不刷 [gateway-loop-error] 也不污染派发健康。
-    assert dispatcher._ready_index_lane_step(()) > 0
+    first_delay = dispatcher._ready_index_lane_step(())
+    assert first_delay > 0
     first_busy = loop_health.snapshot()
     assert first_busy["dispatch_tick_errors"] == 0
     assert first_busy["last_dispatch_tick_error"] == {}
     assert first_busy["loop_deferral_counts"] == {"ready-index": 1}
     assert first_busy["loop_error_counts"] == {}
 
-    # 连续争用越过首次推迟阈值后记入 ready-index 循环错误，仍不污染派发计数。
-    assert dispatcher._ready_index_lane_step(()) > 0
+    # 连续争用提高本车道等待，真实 I/O 错误另记。
+    assert dispatcher._ready_index_lane_step(()) > first_delay
     ready_only = loop_health.snapshot()
     assert ready_only["dispatch_tick_errors"] == 0
     assert ready_only["last_dispatch_tick_error"] == {}
-    assert ready_only["loop_error_counts"] == {"ready-index": 1}
-    assert ready_only["last_loop_errors"]["ready-index"]["context"] == "gateway_ready_index.reconcile"
+    assert ready_only["loop_error_counts"] == {}
+    assert ready_only["loop_deferral_counts"] == {"ready-index": 2}
 
+    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", ready_failed)
     monkeypatch.setattr(gateway_loops, "dispatch_pending_requests", dispatch_failed)
     retry_delay = gateway_loops._guarded_dispatch_tick(dispatcher)
     assert retry_delay > 0
@@ -771,16 +782,18 @@ def test_ready_index_errors_do_not_replace_foreground_dispatch_health(tmp_path, 
     snapshot = loop_health.snapshot()
     assert snapshot["dispatch_tick_errors"] == 1
     assert snapshot["last_dispatch_tick_error"] == front_error
-    assert snapshot["loop_error_counts"] == {"ready-index": 2, "dispatcher": 1}
+    assert snapshot["loop_error_counts"] == {"ready-index": 1, "dispatcher": 1}
     assert snapshot["last_loop_errors"]["dispatcher"] == front_error
-    assert snapshot["last_loop_errors"]["ready-index"]["type"] == "BlockingIOError"
+    assert snapshot["last_loop_errors"]["ready-index"]["type"] == "OSError"
     assert not claims and (paths.inbox / "legacy-after-retry.json").exists()
 
     monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", reconcile)
     monkeypatch.setattr(gateway_loops, "dispatch_pending_requests", dispatch)
     assert not stop.wait(max(retry_delay, ready_delay))
-    dispatcher._ready_index_lane_step(())
-    assert gateway_loops._guarded_dispatch_tick(dispatcher) == 0
+    for _ in range(35):
+        dispatcher._ready_index_lane_step(())
+        if gateway_loops._guarded_dispatch_tick(dispatcher) == 0:
+            break
     assert claims == ["legacy-after-retry"]
     assert (paths.processing / "legacy-after-retry.json").exists()
     assert loop_health.snapshot()["last_dispatch_tick_error"] == front_error

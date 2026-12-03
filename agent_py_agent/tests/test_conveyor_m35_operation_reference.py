@@ -17,7 +17,9 @@ from agent_py_agent.tests.test_acceptance_workflow_native_ports import (  # noqa
 
 
 def _enable_business_tool(agent, *, allowed_action=None):
-    agent.config.business_host_ports_enabled = True
+    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
+
+    wire_business_host_ports(agent)
     agent.business_operation_store = agent.tools.operation_store
     business_api.register_business_tools(agent)
     agent._current_run_params.allowed_tools.append("business_space")

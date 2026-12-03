@@ -820,8 +820,6 @@ def test_incident_termination_retains_diagnostics_until_cleanup_finishes(inciden
     monkeypatch.setattr(signal, "signal", lambda sig, handler: usr1_restores.append(handler)
                         if sig == getattr(signal, "SIGUSR1", None) and handler is signal.SIG_DFL else None)
     monkeypatch.setattr(gp.faulthandler, "enable", lambda **k: None)
-    log_event = MagicMock()
-    monkeypatch.setattr(gp, "log_gateway_event", log_event)
     context = SimpleNamespace(process_identity=case.identity, process_started_at=1)
     previous = gp._install_gateway_signal_handlers(case.paths, case.identity)
     successor_state = {
@@ -848,10 +846,8 @@ def test_incident_termination_retains_diagnostics_until_cleanup_finishes(inciden
             assert state["pid"] == 12345 and state["process_identity"] == case.identity
             assert state["started_at"] == context.process_started_at
             assert state["status"] == ("stopped" if mode == "normal" else mode)
-            log_event.assert_called_once()
         else:
             assert state == successor_state
-            log_event.assert_not_called()
         sv._capture_unresponsive_gateway_diagnostics(case.supervisor, 12345, case.identity)
         assert ((signal.SIGUSR1, 12345) in case.events) is same_generation
         assert usr1_restores == []

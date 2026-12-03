@@ -680,7 +680,7 @@ def test_gateway_stop_settled_only_stops_settled_preserves_active_and_lists_unkn
 
 
 def test_background_process_settled_ttl_seconds_registered_in_parameter_registry_and_sweeps_cold_start_only(
-    tmp_path: Path,
+    capsys, tmp_path: Path,
 ) -> None:
     yaml_path = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
     yaml_text = yaml_path.read_text(encoding="utf-8")
@@ -771,7 +771,6 @@ def test_background_process_settled_ttl_seconds_registered_in_parameter_registry
             pid=young_proc.pid, birth_token=young_birth, child_pid=young_proc.pid, child_birth=young_birth,
         )
 
-        events: list[tuple[str, dict[str, object]]] = []
         gw_root = tmp_path / "gw"
         gw_paths = SimpleNamespace(
             root=gw_root,
@@ -848,7 +847,6 @@ def test_background_process_settled_ttl_seconds_registered_in_parameter_registry
                 stack.enter_context(patch("agent_py_agent.cli.gateway_process._restore_gateway_signal_handlers"))
                 stack.enter_context(patch("agent_py_agent.cli.gateway_process.record_standalone_stop_observation"))
                 stack.enter_context(patch("agent_py_agent.cli.gateway_process.record_standalone_stop"))
-                stack.enter_context(patch("agent_py_agent.cli.gateway_process.log_gateway_event", side_effect=lambda _a, name, event_data: events.append((name, event_data))))
                 try:
                     assert _run_standalone_gateway(args, object()) == 0
                 finally:
@@ -869,7 +867,7 @@ def test_background_process_settled_ttl_seconds_registered_in_parameter_registry
         # 1. TTL=0 -> no sweep
         _run_gateway(0, restart_marker=None, after_pid=0)
         assert store.load("bg-old-settled").record["status"] == "running"
-        assert not [e for e in events if e[0] == "gateway_settled_background_sweep"]
+        assert "[gateway-settled-background-sweep]" not in capsys.readouterr().out
 
         # 2. Restart marker present -> no sweep even with TTL=300
         _run_gateway(300, restart_marker={"request_id": "req-1"}, after_pid=0)
@@ -885,10 +883,11 @@ def test_background_process_settled_ttl_seconds_registered_in_parameter_registry
         assert young_proc.poll() is None
         assert store.load("bg-old-settled").record["status"] in PROCESS_TERMINAL_STATUSES
         assert store.load("bg-young-settled").record["status"] == "running"
-        sweep_events = [event_data for name, event_data in events if name == "gateway_settled_background_sweep"]
-        assert len(sweep_events) == 1
-        assert sweep_events[0]["stopped"] == 1
-        assert sweep_events[0]["deferred_settled"] == 1
+        summaries = [json.loads(line.partition(" ")[2]) for line in capsys.readouterr().out.splitlines()
+                     if line.startswith("[gateway-settled-background-sweep] ")]
+        assert len(summaries) == 1
+        assert summaries[0]["stopped"] == 1
+        assert summaries[0]["deferred_settled"] == 1
     finally:
         for proc in procs:
             if proc.poll() is None:
@@ -1349,7 +1348,6 @@ def test_cold_start_settled_sweep_step_paginates_handles_errors_and_yields_on_st
     assert frozen_ctx.cold_start_settled_ttl_seconds == 300  # type: ignore[attr-defined]
     assert frozen_ctx.cold_start_ready_event is ready_ev  # type: ignore[attr-defined]
 
-    events: list[tuple[str, dict[str, object]]] = []
     visited: list[str] = []
 
     def _fake_freeze(owner_home: str | Path, **_kwargs):
@@ -1369,35 +1367,32 @@ def test_cold_start_settled_sweep_step_paginates_handles_errors_and_yields_on_st
 
     with (
         patch("agent_py_agent.cli.gateway_process.freeze_settled_leftover_processes", side_effect=_fake_freeze),
-        patch("agent_py_agent.cli.gateway_process.log_gateway_event", side_effect=lambda _a, name, event_data: events.append((name, event_data))),
     ):
         state: dict[str, object] = {}
         stop_ev = threading.Event()
         assert run_cold_start_settled_sweep_step(fake_agent, state, ttl_seconds=300, max_owners_per_tick=2, slice_ms=0, stop_event=stop_ev) is False
         assert len(visited) == 2
-        assert events == []
+        assert "sweep_summary" not in state
 
         assert run_cold_start_settled_sweep_step(fake_agent, state, ttl_seconds=300, max_owners_per_tick=2, slice_ms=0, stop_event=stop_ev) is False
         assert len(visited) == 4
-        assert events == []
+        assert "sweep_summary" not in state
 
         stop_ev.set()
         assert run_cold_start_settled_sweep_step(fake_agent, state, ttl_seconds=300, max_owners_per_tick=2, slice_ms=0, stop_event=stop_ev) is False
         assert len(visited) == 4
-        assert events == []
+        assert "sweep_summary" not in state
 
         stop_ev.clear()
         assert run_cold_start_settled_sweep_step(fake_agent, state, ttl_seconds=300, max_owners_per_tick=2, slice_ms=0, stop_event=stop_ev) is True
         assert len(visited) == 5
-        assert len(events) == 1
-        assert events[0][0] == "gateway_settled_background_sweep"
-        assert events[0][1]["stopped"] == 4
-        assert events[0][1]["settled"] == 4
-        assert len(events[0][1]["errors"]) == 1
-        assert events[0][1]["errors"][0]["error_type"] == "RuntimeError"
+        summary = state["sweep_summary"]
+        assert summary["stopped"] == 4 and summary["settled"] == 4
+        assert len(summary["errors"]) == 1
+        assert summary["errors"][0]["error_type"] == "RuntimeError"
 
 
-def test_owner_maintenance_controller_interval_zero_runs_one_shot_cold_sweep_and_exits(tmp_path: Path) -> None:
+def test_owner_maintenance_controller_interval_zero_runs_one_shot_cold_sweep_and_exits(tmp_path: Path, capsys) -> None:
     """ASTRA-F4: when scan interval is 0 and cold sweep TTL>0, controller waits on ready_event, runs sweep once, and exits."""
     owner_home = (tmp_path / "owners" / "local" / "main").resolve()
     owner_home.mkdir(parents=True)
@@ -1420,7 +1415,6 @@ def test_owner_maintenance_controller_interval_zero_runs_one_shot_cold_sweep_and
     _attach_cold_start_settled_intent(ctx, ttl_seconds=300, ready_event=ready_event)
 
     freeze_called = threading.Event()
-    events: list[tuple[str, dict[str, object]]] = []
 
     def _fake_freeze(_home: str | Path, **_kwargs):
         freeze_called.set()
@@ -1429,7 +1423,6 @@ def test_owner_maintenance_controller_interval_zero_runs_one_shot_cold_sweep_and
     stop_event = threading.Event()
     with (
         patch("agent_py_agent.cli.gateway_process.freeze_settled_leftover_processes", side_effect=_fake_freeze),
-        patch("agent_py_agent.cli.gateway_process.log_gateway_event", side_effect=lambda _a, name, event_data: events.append((name, event_data))),
     ):
         thread = _start_owner_maintenance_loop(ctx, stop_event)
         assert thread is not None
@@ -1439,7 +1432,7 @@ def test_owner_maintenance_controller_interval_zero_runs_one_shot_cold_sweep_and
             assert freeze_called.wait(timeout=5)
             thread.join(timeout=5)
             assert not thread.is_alive()
-            assert [name for name, _ in events] == ["gateway_settled_background_sweep"]
+            assert capsys.readouterr().out.count("[gateway-settled-background-sweep] ") == 1
         finally:
             stop_event.set()
             ready_event.set()

@@ -91,7 +91,8 @@ def _cleanup_request(monkeypatch, order, agent):
     monkeypatch.setattr(gateway_process, "remove_gateway_stop_request_if_owned", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(gateway_process, "_gateway_context_process_identity", lambda _context: "identity")
     monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", lambda *_args, **_kwargs: order.append("heartbeat"))
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda _agent, name, payload: events.append((name, payload)))
+    monkeypatch.setattr(gateway_process, "_print_gateway_loop_error", lambda name, _worker, error:
+                        events.append((name, {"error_type": type(error).__name__})))
     monkeypatch.setattr(decision_policy, "cancel_active_decisions_for_shutdown", lambda: 0)
     http = SimpleNamespace(stop=lambda: order.append("http_stop"))
     context = SimpleNamespace(paths=SimpleNamespace(pid="pid", stop_request="stop"), agent=agent, process_started_at=0.0)
@@ -115,13 +116,10 @@ def test_gateway_cleanup_records_interrupted_calls_after_the_drain_window(monkey
     report = gateway_process._cmd_gateway_run_cleanup(request)
     assert order == ["http_stop", "settle", "heartbeat"], "停 HTTP、收完循环之后才结清，再写心跳"
     assert report["interrupted_model_calls"] == 1 and report["drain_complete"] is True
-    assert [name for name, _payload in events] == ["gateway_model_calls_interrupted", "gateway_run_cleanup"]
-    payload = events[0][1]
-    assert (payload["count"], payload["drain_complete"], payload["pid"], payload["status"]) == (1, True, 7, "cleanup")
-    assert payload["calls"][0]["call_id"] == "curator"
-    assert payload["calls"][0]["error_code"] == MODEL_CALL_INTERRUPTED_ERROR_CODE
-    assert model_call_ledger(agent).records()[0].status == "failed"
-    assert events[1][1]["interrupted_model_calls"] == 1
+    assert events == []
+    record = model_call_ledger(agent).records()[0]
+    assert record.call_id == "curator" and record.status == "failed"
+    assert record.error_code == MODEL_CALL_INTERRUPTED_ERROR_CODE
 
 
 def test_gateway_cleanup_without_open_calls_writes_no_extra_event(monkeypatch):
@@ -131,10 +129,10 @@ def test_gateway_cleanup_without_open_calls_writes_no_extra_event(monkeypatch):
     ledger.finished(ModelCallFinishParams(call_id="done", output_tokens=3, provider_usage_reported=True))
     request, events = _cleanup_request(monkeypatch, [], agent)
     report = gateway_process._cmd_gateway_run_cleanup(request)
-    assert report["interrupted_model_calls"] == 0 and [name for name, _payload in events] == ["gateway_run_cleanup"]
+    assert report["interrupted_model_calls"] == 0 and events == []
     bare_request, bare_events = _cleanup_request(monkeypatch, [], object())
     assert gateway_process._cmd_gateway_run_cleanup(bare_request)["interrupted_model_calls"] == 0
-    assert [name for name, _payload in bare_events] == ["gateway_run_cleanup"], "没有账本的 agent 不新建账本、不写事件"
+    assert bare_events == [], "没有账本的 agent 不新建账本、不写事件"
 
 
 def test_gateway_cleanup_survives_a_failing_settlement(monkeypatch):
@@ -148,7 +146,6 @@ def test_gateway_cleanup_survives_a_failing_settlement(monkeypatch):
     assert report["interrupted_model_calls"] == 0 and "heartbeat" in order
     failed = [payload for name, payload in events if name == "gateway_model_call_settlement_failed"]
     assert failed == [{"error_type": "RuntimeError"}], "只记异常类型，不记异常正文"
-    assert [name for name, _payload in events][-1] == "gateway_run_cleanup"
 
 
 # 函数用途: 进程内 runner worker 的最小启动参数（只用来走一遍 _attach_worker_runtime）。
@@ -197,7 +194,7 @@ def test_tracked_ledgers_are_weak_and_vanish_with_their_agent():
     assert settle_open_model_calls_for_shutdown() == ()
 
 
-def test_gateway_cleanup_reports_runner_worker_calls_in_the_same_event(monkeypatch):
+def test_gateway_cleanup_settles_runner_worker_and_owner_calls(monkeypatch):
     from agent_py_agent.agent.agent_core.runner.worker import _attach_worker_runtime
 
     agent = SimpleNamespace()
@@ -210,9 +207,10 @@ def test_gateway_cleanup_reports_runner_worker_calls_in_the_same_event(monkeypat
     report = gateway_process._cmd_gateway_run_cleanup(request)
 
     assert report["interrupted_model_calls"] == 2
-    calls = events[0][1]["calls"]
-    assert sorted((call["call_id"], call["run_id"]) for call in calls) == [
-        ("curator", "memory-curator-run-1"), ("worker-call", "subagent-3")]
+    assert events == []
+    calls = model_call_ledger(agent).records() + model_call_ledger(worker).records()
+    assert sorted((call.call_id, call.run_id, call.status) for call in calls) == [
+        ("curator", "memory-curator-run-1", "failed"), ("worker-call", "subagent-3", "failed")]
 
 
 # 函数用途: 列出账本里还没有终态的调用编号（停机结清之后必须为空）。
@@ -243,7 +241,7 @@ def test_started_after_settlement_is_rejected_and_nothing_stays_open(monkeypatch
     worker.join(5)
 
     assert report["interrupted_model_calls"] == 1
-    assert [call["call_id"] for call in events[0][1]["calls"]] == ["visible-before-shutdown"]
+    assert events == []
     error = outcome["error"]
     assert error.error_code == ledger_module.MODEL_CALL_ADMISSION_CLOSED_ERROR_CODE == "MODEL_CALL_ADMISSION_CLOSED"
     assert error.closure.error_code == MODEL_CALL_INTERRUPTED_ERROR_CODE
@@ -546,7 +544,7 @@ def test_gateway_cleanup_marks_in_process_executors_after_settlement(monkeypatch
     report = gateway_process._cmd_gateway_run_cleanup(request)
 
     assert order.index("settle") < order.index("mark") < order.index("heartbeat"), "先关门结清，再打记号，最后写心跳"
-    assert report["host_shutdown_executors"] == 2 and events[-1][1]["host_shutdown_executors"] == 2
+    assert report["host_shutdown_executors"] == 2 and events == []
 
 
 def test_gateway_cleanup_survives_a_failing_executor_mark(monkeypatch):

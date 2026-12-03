@@ -152,7 +152,6 @@ def test_handoff_preserves_model_refs_and_rejects_unknown_operations(tmp_path, m
     marker = service.mark_restart_drained(paths, {"request_id": "original", "restart_mode": "fast"},
         old_pid=os.getpid(), old_process_started_at=1.0, active_turns_at_exit=1,
         old_process_identity=identity, cleanup_result={"status": "pending"})
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *args: None)
     monkeypatch.setattr(handover, "append_restart_cancellation", lambda *args, **kwargs: {"notification_results": []})
     foreground = {"reason": "foreground_turn_unsettled", "ref": "gateway_admission", "count": 1}
     result = handover.finalize_restart_cleanup(context, marker, {
@@ -211,7 +210,6 @@ r=service.run_restart_drain({'request_id':'original'},active_turns=lambda:1,
 marker=service.mark_restart_drained(paths,{'request_id':'original','restart_mode':r['restart_mode']},
  old_pid=os.getpid(),old_process_started_at=1.0,active_turns_at_exit=1,
  old_process_identity=identity,cleanup_result={'status':'pending'})
-handover.log_gateway_event=lambda *a:None
 result=handover.finalize_restart_cleanup(context,marker,{'drain_complete':False,'alive_threads':[],
  'background_blockers':model_shutdown_blockers(),
  'unresolved_operation_refs':[{'reason':'foreground_turn_unsettled','ref':'gateway_admission','count':1}]})

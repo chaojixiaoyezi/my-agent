@@ -573,18 +573,6 @@ def test_r2_gateway_event_requires_explicit_terminal_status(tmp_path, status):
     assert prune(store, before=CUTOFF)["deleted_ids"] == ([item.id] if status else [])
 
 
-# LLM: 事件名只能来自显式宿主终态集合，不能把任意包含completed的字符串当完成。
-# 函数用途: 在事件写入时保存可用于TTL判定的明确终态。
-@pytest.mark.parametrize(("event", "expected"), [("gateway_request_completed", "completed"),
-    ("gateway_request_failed", "failed"), ("gateway_start", ""), ("not_completed", "")])
-def test_r2_gateway_event_writer_projects_known_terminal_event(tmp_path, event, expected):
-    from agent_py_agent.agent.gateway_parts.logging import log_gateway_event
-
-    store = LocalStore(tmp_path / "local.db")
-    log_gateway_event(SimpleNamespace(local_store=store, store_event_mirror_enabled=True), event, {})
-    assert store.list_recent()[0].metadata["status"] == expected
-
-
 # LLM: 用真实大于默认软预算的正文测试流式hash；禁止read_bytes以免偷读整文件。
 # 函数用途: 保证超大单文件每轮仍能前进，同时不放开后续文件预算。
 def test_r2_oversized_blob_is_streamed_and_one_blob_makes_progress(tmp_path, monkeypatch):
@@ -939,25 +927,6 @@ def test_h08_pending_task_projection_is_not_expired(tmp_path, monkeypatch, locat
     assert not projections._task_projection_expired(task)
     projections.rebuild_derived_projections(manager, task.id)
     assert ids(manager.local_store)
-
-
-# LLM: 不启用时连local_store属性也不访问；配置和显式属性均可启用，属性False优先。
-# 函数用途: 验证Gateway事件镜像默认关闭且开关不会误关原请求日志路径。
-@pytest.mark.parametrize(("attribute", "configured", "enabled"), [
-    (None, False, False), (False, True, False), (True, False, True), (None, True, True)])
-def test_holistic_gateway_event_mirror_gate(attribute, configured, enabled):
-    from agent_py_agent.agent.gateway_parts import logging
-
-    calls = []
-    agent = SimpleNamespace(config=SimpleNamespace(store_event_mirror_enabled=configured),
-        local_store=SimpleNamespace(log_record=lambda **kwargs: calls.append(kwargs)))
-    if attribute is not None:
-        agent.store_event_mirror_enabled = attribute
-    logging.log_gateway_event(agent, "gateway_request_completed", {"id": "synthetic"})
-    assert bool(calls) is enabled
-    if enabled:
-        assert calls[0]["source_type"] == "gateway_event"
-        assert calls[0]["metadata"]["status"] == "completed"
 
 
 def _case_fd_snapshot(tmp_path, snapshot=None):

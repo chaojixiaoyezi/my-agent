@@ -1,11 +1,11 @@
-# 模块用途: 镜像Gateway记录并输出安全失败诊断，诊断失败绝不覆盖原执行异常。
+# 模块用途: 维护 Gateway 请求的检索投影，索引故障保留独立诊断。
 
 from __future__ import annotations
 
-"""mirrors gateway lifecycle and request payloads into LocalStore with non-fatal errors.
+"""Projects Gateway request payloads into LocalStore for search.
 
 文件队列是 gateway 的事实源，LocalStore 是方便搜索和排查的索引。
-这个文件负责把请求、响应、生命周期事件写进索引；索引失败会报告，但不会弄坏主请求。
+请求和响应进入检索投影，索引失败会报告，但不会弄坏主请求。
 side-effect 错误统一输出 runtime_error_report JSON。
 """
 
@@ -19,9 +19,6 @@ from typing import TYPE_CHECKING
 from ..local_storage.diagnostics import local_store_stage
 from ..local_storage.records import DERIVED_RECORD_TTL_SECONDS, derived_terminal_expired
 from ..runtime_errors import runtime_error_report
-from ..settings.config import AgentConfig
-
-_STORE_EVENT_MIRROR_ENABLED_DEFAULT = getattr(AgentConfig, "store_event_mirror_enabled", False)
 
 if TYPE_CHECKING:
     from ..core import SimpleAgent
@@ -157,43 +154,6 @@ def _gateway_conversation_runtime(
     if request_id:
         result["request_id"] = request_id
     return result
-
-
-# LLM: 事件镜像沿AgentConfig缺省且默认关闭，显式agent属性优先于config；关闭时不触Store，原终态映射不变。
-# 函数用途: 仅按原开关保存网关事件及TTL时间，不改变独立请求日志入口。
-def log_gateway_event(agent: SimpleAgent, event_type: str, payload: dict) -> None:
-
-    try:
-        if not getattr(agent, "store_event_mirror_enabled",
-                       getattr(getattr(agent, "config", None), "store_event_mirror_enabled",
-                               _STORE_EVENT_MIRROR_ENABLED_DEFAULT)):
-            return
-        created_at = time.time()
-        source_id = f"{event_type}:{created_at:.6f}"
-        agent.local_store.log_record(
-            source_type="gateway_event",
-            source_id=source_id,
-            title=f"Gateway event {event_type}",
-            content=json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True),
-            metadata={
-                "event_type": event_type,
-                "status": _gateway_event_status(event_type, payload),
-                "pid": int(payload.get("pid", 0) or 0),
-                "created_at": created_at,
-                "recorded_at": created_at,
-            },
-            event_type=event_type,
-        )
-    except Exception as exc:
-        _report_gateway_side_effect_error("log_gateway_event", str(payload.get("id", event_type)), exc)
-
-
-# LLM: 精确事件名映射而非子串匹配，ok或无错误不是终态证明，冲突时保留payload原状态。
-# 函数用途: 给已确认的完成/失败事件补齐状态，保留其它事件未知状态。
-def _gateway_event_status(event_type, payload):
-    known = {"gateway_request_completed": "completed", "gateway_request_failed": "failed",
-             "gateway_request_cancelled": "cancelled", "gateway_stopped": "stopped"}
-    return str(payload.get("status") or known.get(event_type, ""))
 
 
 # LLM: 重建只更新派生索引；老于30天的可信终态不回填，不碰canonical归档或正常实时日志。

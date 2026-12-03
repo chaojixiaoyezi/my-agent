@@ -115,18 +115,29 @@ def test_input_writer_busy_and_expired_budget_keep_receipts_for_next_slice(tmp_p
     dispatcher.paths = paths
     dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25,
                                                                        retention_scan_slice_entries=3))
-    clock = [1.0]
+    clock = [time.monotonic()]
     original = inputs._reconcile_receipt_path
+    visits = []
+
     def visit(*args, **kwargs):
-        clock[0] += 0.031
-        return original(*args, **kwargs)
-    monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        result = original(*args, **kwargs)
+        visits.append(args[2])
+        if len(visits) == 1:
+            clock[0] += 0.031
+        return result
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(inputs, "_reconcile_receipt_path", visit)
-    for name in names:
-        summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
-        assert summary["yielded"] and summary["checked"] == summary["consumed"] == 1
-        cursor = json.loads((paths.root / "input_receipts/state/reconcile_cursor.json").read_bytes())
-        assert cursor["last_name"] == name + ".json"
+    summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
+    assert summary["yielded"] and summary["checked"] == summary["consumed"] == summary["pending_ack"] == 1
+    cursor_path = paths.root / "input_receipts/state/reconcile_cursor.json"
+    if cursor_path.exists():
+        assert json.loads(cursor_path.read_bytes()).get("last_name") != visits[0].name
+    assert visits[0].stem in {key for key, _ in index.page("receipt")}
+    for _ in range(len(names) * 2):
+        dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
+        if not index.page("receipt") and index.caught_up("receipt"):
+            break
     assert not index.page("receipt") and index.caught_up("receipt")
 
 

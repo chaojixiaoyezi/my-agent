@@ -288,18 +288,11 @@ def test_undelivered_reply_stays_pending_and_redelivers_without_model_turn(tmp_p
     assert final_rows[0].metadata["conversation_request_id"] == native_request
 
 
-def test_background_report_log_carries_real_delivery_facts(tmp_path, monkeypatch) -> None:
+def test_background_report_log_carries_real_delivery_facts(capsys) -> None:
     """后台报告日志必须能回答“答复到底出没出去、落在哪里”。"""
     from agent_py_agent.agent.conversation.models import BackgroundMainAgentReport
     from agent_py_agent.cli import gateway_loops
 
-    agent, _backend = _agent(tmp_path)
-    captured: list[tuple[str, dict]] = []
-    monkeypatch.setattr(
-        gateway_loops,
-        "log_gateway_event",
-        lambda _agent, name, payload: captured.append((name, payload)),
-    )
     report = BackgroundMainAgentReport(
         thread_id="thread-a",
         task_id="task-a",
@@ -317,18 +310,16 @@ def test_background_report_log_carries_real_delivery_facts(tmp_path, monkeypatch
         route_ownership="undeclared",
     )
 
-    gateway_loops._record_background_main_reports(agent, [report])
+    gateway_loops._record_background_main_reports([report])
 
-    assert [name for name, _payload in captured] == ["gateway_background_main_reported"]
-    payload = captured[0][1]
-    assert payload["delivery_status"] == "not_applicable"
-    assert payload["delivery_reason"] == "non_subagent_completion"
-    assert payload["wake_handled"] is True
-    assert payload["commit_kind"] == "canonical_record"
-    assert payload["message_id"] == "msg-1"
-    assert payload["route_ownership"] == "undeclared"
-    assert payload["response_chars"] == len("阶段汇报正文")
-    assert json.loads(json.dumps(payload, ensure_ascii=False))["task_status"] == "active"
+    line = capsys.readouterr().out
+    assert line.startswith("[gateway-background-main] ")
+    assert "delivery='not_applicable'" in line
+    assert "delivery_reason='non_subagent_completion'" in line
+    assert "wake_handled=True" in line
+    assert "commit='canonical_record'" in line and "message='msg-1'" in line
+    assert "route='undeclared'" in line and "task_status='active'" in line
+    assert f"chars={len(report.response)}" in line and report.response not in line
 
 
 def test_old_implementation_would_have_lost_the_reply(tmp_path) -> None:

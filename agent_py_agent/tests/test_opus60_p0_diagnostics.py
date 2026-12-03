@@ -80,14 +80,12 @@ def test_sigusr1_dump_goes_to_dedicated_file_not_stderr(tmp_path, capsys):
 
 def test_background_main_stall_record(tmp_path, many_threads, monkeypatch):
     paths = SimpleNamespace(root=tmp_path, log=tmp_path / "gateway.log")
-    events = []
-    monkeypatch.setattr(gateway_loops, "log_gateway_event", lambda agent, name, payload: events.append(name))
     health = {"background_main_stalled": True, "background_main_stall_reason": "tick_wedged",
               "background_main_progress_age_s": 130.0, "background_main_stall_timeout_s": 120.0}
-    gateway_loops._record_background_main_stall(paths, None, health, many_threads.ident)
+    gateway_loops._record_background_main_stall(paths, health, many_threads.ident)
     log_lines = paths.log.read_text(encoding="utf-8").splitlines()
     assert len(log_lines) == 1 and log_lines[0].startswith("[gateway-background-main-stalled] ")
-    assert events == ["gateway_background_main_stalled"]
+    assert json.loads(log_lines[0].partition(" ")[2])["reason"] == "tick_wedged"
     if getattr(sys, "_is_gil_enabled", lambda: True)():
         assert "[stalled-thread-first] Thread fake-dispatcher" in _dump_text(tmp_path)
     else:
@@ -166,28 +164,27 @@ def test_gil_free_automatic_stall_captures_only_the_observer(tmp_path, monkeypat
 
     monkeypatch.setattr(sys, "_is_gil_enabled", lambda: False, raising=False)
     monkeypatch.setattr(sys, "_current_frames", forbidden)
-    events = []
-    monkeypatch.setattr(gateway_loops, "log_gateway_event", lambda _agent, name, payload: events.append((name, payload)))
     paths = SimpleNamespace(root=tmp_path, log=tmp_path / "gateway.log")
     release = threading.Event()
     worker = threading.Thread(target=release.wait)
     worker.start()
     try:
         if lane == "dispatcher":
-            gateway_loops._record_dispatcher_stall(paths, None, {"dispatcher_stall_reason": "tick_wedged",
+            gateway_loops._record_dispatcher_stall(paths, {"dispatcher_stall_reason": "tick_wedged",
                                                   "dispatcher_thread_ident": worker.ident})
         else:
-            gateway_loops._record_background_main_stall(paths, None, {"background_main_stall_reason": "tick_wedged"},
+            gateway_loops._record_background_main_stall(paths, {"background_main_stall_reason": "tick_wedged"},
                                                        worker.ident)
         record = json.loads(_dump_text(tmp_path))
+        facts = json.loads(paths.log.read_text().partition(" ")[2])
         assert reads == [] and record["thread_dump_scope"] == "observer_thread" and record["dumped_threads"] == 1
         assert record["stalled_thread_ident"] == worker.ident != record["observer_thread_ident"] == threading.get_ident()
-        assert {"status", "wchan_top", "pressure"} <= record.keys() and "observer_stack" not in events[0][1]
+        assert {"status", "wchan_top", "pressure"} <= record.keys() and "observer_stack" not in facts
         assert any(site[1] == f"_record_{lane}_stall" and site[2] > 0 for site in record["observer_stack"])
         assert str(tmp_path) not in json.dumps(record)
         if os.name == "posix":
             assert (tmp_path / hang_diagnostics.GATEWAY_HANG_DUMP_FILENAME).stat().st_mode & 0o777 == 0o600
-        assert events[0][1]["sigusr1_sent"] is False and events[0][1]["dumped_threads"] == 1
+        assert facts["sigusr1_sent"] is False and facts["dumped_threads"] == 1
     finally:
         release.set()
         worker.join(5)

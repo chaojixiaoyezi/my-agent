@@ -179,7 +179,9 @@ def test_accepted_version_lands_from_parent_closeout(agent, tmp_path):
         memory_path="memory.jsonl", execution_mode="local_unmanaged",
         business_spaces_enabled=True,
     ), agent.root)
-    restarted.config.business_host_ports_enabled = True
+    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
+
+    wire_business_host_ports(restarted)
     register_business_tools(restarted)
     assert restarted.home_paths.owner_id == child.owner
     assert restarted.subagents.load(child.id).output_dir == child.output_dir
@@ -277,8 +279,9 @@ def _assets(agent, contents):
     from io import BytesIO
 
     from agent_py_agent.agent.gateway_parts.business_artifacts_http import upload_artifact
+    from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 
-    agent.config.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     context, services = local_business_context(agent, model=True)
     actor = services.actor(context)
     sid = services.spaces.create({"name": "暂存采用"}, actor=actor, idempotency_key="m28-staged-space-key")["space_id"]

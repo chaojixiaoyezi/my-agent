@@ -323,7 +323,8 @@ def test_reconcile_inputs_once_passes_should_yield_callback(tmp_path, monkeypatc
 
     captured: list[object] = []
 
-    def fake_reconcile(paths_, agent_, *, limit=64, should_yield=None):
+    def fake_reconcile(paths_, agent_, *, limit=64, should_yield=None, deadline=None):
+        assert deadline == pytest.approx(100.025)
         captured.append((paths_, agent_, limit, should_yield))
         assert should_yield() is False
         _enqueue(paths_, "req-yield-trigger", "user-a")
@@ -372,8 +373,8 @@ def _write_consumed_receipt(paths, request_id: str) -> None:
 def test_claim_at_tick_start_does_not_cause_spurious_reconcile_yield(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
-    # 固定派发器的单调时钟，单独验证收件箱变化是否触发让出。
-    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: 100.0, time=time.time))
+    # 对账与派发共用单调时钟，单独验证收件箱变化是否触发让出。
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
     paths = _paths(tmp_path)
     _enqueue(paths, "req-claimed-at-start", "user-a")
     _write_consumed_receipt(paths, "gwreq-msg-w8-1")
