@@ -151,6 +151,7 @@ class _RecoveryObservation:
     ready: bool = False
     store: dict | None = None
     records: list | None = None
+    patch: object = None
     encoding: object = None
     append_proof: tuple | None = None
 
@@ -216,6 +217,7 @@ def _recover_key(repository, key, current, page):
         sweep.draft = None
         return True, False
     if observation.encoding is None and not page.expired():
+        observation.patch = observation.source.patch(observation.store, {observation.run["job_id"]})
         observation.encoding = repository._encode_store_write(observation.store)
     if observation.records and observation.append_proof is None and not page.expired():
         observation.append_proof = repository._prove_new_history_rows(observation.records)
@@ -223,20 +225,25 @@ def _recover_key(repository, key, current, page):
         return False, False
     try:
         with repository._owned_store_write() as admission:
-            repository._check_tick_write_source(observation.source)
+            source = repository._current_tick_write_source(observation.source)
+            store, encoding = observation.store, observation.encoding
+            if source is not observation.source:
+                store = observation.patch.rebase(observation.source, source)
             if _history_file_stamp(repository.history_path) != observation.history[0]:
                 raise SchedulerHistoryIndexPending()
             if observation.run["status"] in {"claimed", "running"}:
-                runs = {"runs": {key: observation.source.store["runs"][key]}}
+                runs = {"runs": {key: source.store["runs"][key]}}
                 latest = repository._with_claim_clock(runs)["runs"][key]
                 parsed, _error = repository._parse_run(latest)
                 if parsed != observation.run:
                     # 同代续租仍优先，保留本键并按当前领取重新观察。
                     sweep.draft = None
                     return False, False
+            if source is not observation.source:
+                encoding = repository._encode_store_write(store)
             repository._write_store_unlocked(
-                observation.store, admission, history_records=observation.records,
-                prepared=observation.encoding, history_proof=observation.append_proof,
+                store, admission, history_records=observation.records,
+                prepared=encoding, history_proof=observation.append_proof,
             )
     except SchedulerHistoryIndexPending:
         if _history_file_stamp(repository.history_path) != observation.history[0]:

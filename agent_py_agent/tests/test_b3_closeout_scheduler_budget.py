@@ -659,3 +659,209 @@ def test_competing_due_drafts_and_claims_share_canonical_cas_across_processes(tm
     active = repo.get_active_run(reserved[0])
     assert active["job_id"] == job["job_id"] and active["status"] == "claimed"
     assert [value for kind, value in outcomes if kind == "claim" and value] == [active["claim_id"]]
+
+
+def test_cold_wait_cancel_and_recovery_publish_pending_before_first_key(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRepository,
+        scheduler_tick_deadline,
+    )
+
+    store, thread, repo = _setup(tmp_path)
+    waiting = _waiting_run(repo, thread, name="cold waiting")
+    job = _create(repo, thread.thread_id, name="cold cancel")
+    cancelled = repo.reserve_manual_run(job["job_id"], now=900)["run_id"]
+    repo.cancel_job_runs(job["job_id"], expected_version=repo.get_job(job["job_id"])["version"])
+    for phase, expected in (("waiting", [waiting]), ("cancel", [cancelled]), ("recover", [])):
+        cold = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+        clock = [runtime.time.monotonic()]
+        decodes = []
+        original = cold._load_store_from_bytes_unlocked
+
+        def slow_decode(raw):
+            decodes.append(len(raw))
+            result = original(raw)
+            clock[0] += 0.030
+            return result
+
+        with monkeypatch.context() as controlled:
+            controlled.setattr(runtime.time, "monotonic", lambda: clock[0])
+            controlled.setattr(cold, "_load_store_from_bytes_unlocked", slow_decode)
+
+            def collect(page):
+                with scheduler_tick_deadline(page.deadline):
+                    if phase == "waiting":
+                        return list(cold.waiting_run_id_page(page))
+                    if phase == "cancel":
+                        return [item["run_id"] for item in cold.pending_cancellation_run_page(page)]
+                    return cold.recover_interrupted_executions(now=950, page=page)
+
+            initial = SchedulerTickPage(clock[0] + 0.025, 16)
+            assert collect(initial) == []
+            assert initial.after is not None and initial.examined == 0
+            resumed = SchedulerTickPage(clock[0] + 0.025, 16, initial.after)
+            assert collect(resumed) == expected
+            assert resumed.after is None
+            assert len(decodes) == 1
+
+    cold = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    original = cold._load_store_from_bytes_unlocked
+    clock = [runtime.time.monotonic()]
+    with monkeypatch.context() as controlled:
+        controlled.setattr(runtime.time, "monotonic", lambda: clock[0])
+        controlled.setattr(cold, "_load_store_from_bytes_unlocked", slow_decode)
+        service = SchedulerService(cold, conversation_store=store)
+        assert service.tick_slice_pending()
+        assert service._tick_progress.after["recover"] is not None
+        service.prepare_tick_slice(now=950, deadline=clock[0] + 0.025, limit=16, notify=lambda: None)
+        assert service._tick_progress.after["recover"] is None
+
+
+def test_paged_recovery_revalidates_late_claim_clock_renewal(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler import repository as scheduler_repository
+    from agent_py_agent.agent.scheduler.dispatch import SchedulerTickPage
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRepository,
+        scheduler_tick_deadline,
+    )
+
+    _store, thread, repo = _setup(tmp_path)
+    job = _create(repo, thread.thread_id, name="keep renewed generation")
+    run = repo.reserve_manual_run(job["job_id"], now=900)
+    run_id = run["run_id"]
+    claim = repo.claim_run(run_id, lease_seconds=30, now=905)
+    repo.mark_run_running(run_id, claim["claim_id"], now=906)
+    clock = [runtime.time.monotonic()]
+    recovery_pid_checks = []
+    seen = repo._claim_store_generation()
+
+    def slow_dead(pid):
+        recovery_pid_checks.append(pid)
+        clock[0] += 0.030
+        return "dead"
+
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    monkeypatch.setattr(scheduler_repository, "_process_state", slow_dead)
+    page = SchedulerTickPage(clock[0] + 0.025, 16)
+    with scheduler_tick_deadline(page.deadline):
+        assert not repo.recover_interrupted_executions(now=950, page=page)
+    assert len(recovery_pid_checks) == 1
+
+    other = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    assert other.heartbeat_run(run_id, claim["claim_id"], lease_seconds=90, now=951)
+    assert seen == repo._claim_store_generation()
+    for _ in range(4):
+        page = SchedulerTickPage(clock[0] + 0.025, 16, page.after)
+        with scheduler_tick_deadline(page.deadline):
+            assert not repo.recover_interrupted_executions(now=952, page=page)
+    assert len(recovery_pid_checks) == 1
+    assert repo.get_active_run(run_id)["claim_expires_at"] == 1041
+    assert not repo.history_path.exists()
+
+
+def test_bounded_history_canonical_lock_and_expired_projection_resume(tmp_path, monkeypatch, caplog):
+    import json
+    from threading import Event, Thread
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+
+    store, thread, repo = _setup(tmp_path)
+    job = _create(repo, thread.thread_id, name="skipped after slice")
+    service = SchedulerService(repo, conversation_store=store)
+    before = repo.store_path.read_bytes()
+    clock = [runtime.time.monotonic()]
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: clock[0])
+    original = repo._new_history_rows_unlocked
+    held, release = Event(), Event()
+
+    def holder():
+        with locked_json_path(repo.history_path):
+            held.set()
+            assert release.wait(5)
+
+    worker = Thread(target=holder)
+
+    def acquire_after_proof(records):
+        rows = original(records)
+        if not worker.is_alive():
+            worker.start()
+            assert held.wait(5)
+        return rows
+
+    def tick():
+        service.prepare_tick_slice(now=1100, deadline=clock[0] + 0.025, limit=16, notify=lambda: None)
+
+    try:
+        with monkeypatch.context() as controlled:
+            controlled.setattr(repo, "_new_history_rows_unlocked", acquire_after_proof)
+            tick()
+        assert held.is_set() and service.tick_slice_pending()
+        plan = service._tick_progress.after["due"].draft
+        assert plan.skipped[0]["job_id"] == job["job_id"]
+        expected_id = plan.skipped[0]["run_id"]
+        assert repo.store_path.read_bytes() == before and not repo.history_path.exists()
+    finally:
+        release.set()
+        if worker.ident is not None:
+            worker.join(5)
+    assert not worker.is_alive()
+
+    replace_source = repo._history_index._append_bounded
+
+    def append_after_deadline(records, deadline, expected_source):
+        clock[0] += 0.030
+        assert clock[0] >= deadline
+        return replace_source(records, deadline, expected_source)
+
+    with monkeypatch.context() as controlled:
+        controlled.setattr(repo._history_index, "_append_bounded", append_after_deadline)
+        tick()
+    canonical = [json.loads(line) for line in repo.history_path.read_text().splitlines()]
+    assert [(row["run_id"], row["status"]) for row in canonical] == [(expected_id, "skipped")]
+    assert repo.store_path.read_bytes() != before
+    assert not store.wakes.pending()
+    assert any("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended" in r.message for r in caplog.records)
+    assert not any(r.exc_info for r in caplog.records)
+
+    reopened = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    receipt = reopened._advance_history_index_slice(deadline=clock[0] + 0.025)
+    assert receipt["complete"] and receipt["cursor"] == repo.history_path.stat().st_size
+    rows, errors = reopened.history()
+    assert [row["run_id"] for row in rows] == [expected_id] and not errors
+    assert len(repo.history_path.read_text().splitlines()) == 1
+
+
+def test_waiting_closeout_loses_to_late_cancel_before_mutation(tmp_path, monkeypatch):
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerRepository,
+        scheduler_tick_deadline,
+    )
+
+    store, thread, repo = _setup(tmp_path)
+    run_id = _waiting_run(repo, thread, name="preserve late cancel")
+    run = repo.get_active_run(run_id)
+    store.tasks.bind({"thread_id": thread.thread_id, "task_id": run_id, "goal": "wait for result"})
+    store.tasks.update_status({"task_id": run_id, "status": "completed", "now": 915})
+    service = SchedulerService(repo, conversation_store=store)
+    other = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    original = repo.finish_waiting_run
+    interleavings = []
+
+    def cancel_at_commit(*args, **kwargs):
+        job_id = run["job_id"]
+        with scheduler_tick_deadline(None):
+            cancelled = other.cancel_job_runs(job_id, expected_version=other.get_job(job_id)["version"])
+        interleavings.append(cancelled["cancel_pending_run_ids"])
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(repo, "finish_waiting_run", cancel_at_commit)
+    with scheduler_tick_deadline(runtime.time.monotonic() + 0.025):
+        assert service.reconcile_waiting_run(run_id, now=920, include_clock=False) is None
+    assert interleavings == [[run_id]]
+    still_waiting = other.get_active_run(run_id)
+    assert still_waiting["status"] == "waiting" and still_waiting["cancel_requested_at"]
+    assert not still_waiting.get("cancel_cleanup_confirmed")
+    assert other.get_job(run["job_id"])["cancel_pending_run_ids"] == [run_id]
+    assert not other.history_path.exists()

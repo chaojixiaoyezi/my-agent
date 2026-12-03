@@ -7,11 +7,13 @@ import time
 from dataclasses import dataclass, field
 from heapq import heappop, heappush
 
+from ..assets import AssetLockBusy
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES
 from .repository import (
     SchedulerHistoryIndexPending,
     SchedulerNotFoundError,
     SchedulerStateError,
+    SchedulerStoreBusyError,
     scheduler_tick_deadline,
 )
 from .schedule import monitor_dispatch_after
@@ -118,8 +120,11 @@ class SchedulerTickProgress:
                 except SchedulerHistoryIndexPending:
                     # 索引下一拍推进自己的持久位置；其它阶段仍可处理不依赖此证明的事实。
                     self.history_pending = True
-                except Exception as exc:
-                    if isinstance(exc, SchedulerStateError) and exc.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED":
+                except (AssetLockBusy, SchedulerStoreBusyError):
+                    # 本片取锁或来源变化时保留当前阶段和未消费的候选。
+                    return
+                except SchedulerStateError as exc:
+                    if exc.error_code == "SCHEDULER_ASSET_RECOVERY_REQUIRED":
                         self.phase = 0
                     raise
                 else:
@@ -137,12 +142,29 @@ class SchedulerTickProgress:
 
 
 def _retry_cancellations(service, *, page=None):
+    from .control import capture_cancel_confirmation
+
     if service.cancellation_handler is None:
         return
-    candidates = (service.repository.pending_cancellation_runs() if page is None
-                  else service.repository.pending_cancellation_run_page(page))
-    for run in candidates:
-        service.cancellation_handler(run)
+    repo = service.repository
+    if page is None:
+        for run in repo.pending_cancellation_runs():
+            service.cancellation_handler(run)
+        return
+    if page.after is not None and page.after.draft is not None:
+        proof = page.after.draft
+        repo.record_cancel_cleanup(proof.run["run_id"], confirmed=True, proof=proof)
+        page.after.draft = None
+        page.examined = 1
+        page.complete_keys()
+        return
+    for run in repo.pending_cancellation_run_page(page):
+        with capture_cancel_confirmation() as receipts:
+            service.cancellation_handler(run)
+        if receipts:
+            page.after.draft = receipts[0]
+            page.resume_phase = True
+            return
 
 
 # LLM: 原服务唯一入口委托到此；经queued_runs(exclude_active_lanes=True)按同job/rule车道筛选候选，job级准入在prepare/wake前原子提交。
