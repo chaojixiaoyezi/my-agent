@@ -473,24 +473,31 @@ def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, mo
         proof = {"bytes": len(raw), "lines": 1, "sha256": hashlib.sha256(raw).hexdigest()}
         peers.append((small, entry, proof))
 
+    checkpoint_restarted = False
+    scanned_bytes = 0
     for attempt in range(20):
         budget = RetentionScanBudget.default()
         result = store.messages.after_slice_report(thread.thread_id, after_message_id=target, limit=1,
                                                   budget=message_scan_budget(budget))
+        scanned_bytes += budget.size
         assert not result.load_errors
         if result.rows:
             assert [message.message_id for message in result.rows] == [expected]
             assert attempt > 0
+            assert legacy or checkpoint_restarted
             break
         assert result.partial
-        if attempt == 0 and not legacy:
-            # 丢弃进程读片状态，第二片只能由落盘的分块证据恢复。
+        if not legacy and not checkpoint_restarted:
+            # 真实时间片可能先让步，等原派生库发表实际水位再清除进程状态。
             with message_scan._hot_dedupe_db(path, read_only=True) as db:
-                offset, = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone()
-                assert 0 < offset <= budget.size
-            fresh = message_scan._PendingReads()
-            monkeypatch.setattr(message_cursor_slice, "_pending_reads", fresh)
-            store = ConversationStore(store.storage.root)
+                table = db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='frontier'").fetchone()
+                frontier = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone() if table else None
+            if frontier is not None:
+                offset, = frontier
+                assert 0 < offset <= scanned_bytes
+                monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
+                store = ConversationStore(store.storage.root)
+                checkpoint_restarted = True
         for small, entry, proof in peers:
             with small.open("rb") as handle:
                 assert message_scan._transcript_prefix_matches(
