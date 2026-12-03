@@ -172,9 +172,9 @@ def _managed_record(request, session_id, host, child, **changes):
     }
 
 
-def _maintain(home, now, *, cursor=None, max_items=None, write=None):
+def _maintain(home, now, *, cursor=None, max_items=None, deadline=None, write=None):
     return retention.maintain_process_sessions_lane(StorageLaneRequest(
-        "process_sessions", home, now, cursor or {}, StorageLaneBudget(max_items, None, None),
+        "process_sessions", home, now, cursor or {}, StorageLaneBudget(max_items, None, deadline),
         False, write is not None, None, write,
     ))
 
@@ -346,7 +346,8 @@ def test_reaping_advances_when_enumerating_the_directory_takes_whole_slices(auth
     now = time.time()
     cursor, previous, reap_slices, result = None, None, 0, {}
     for _ in range(60):
-        result = _maintain(home, now, cursor=cursor)
+        # 每片只能枚举约 25 项，保留目录扫描耗尽本片时间的场景。
+        result = _maintain(home, now, cursor=cursor, deadline=clock.now + 0.025)
         assert not result["errors"], result
         cursor = result["cursor"]
         if result["complete"]:

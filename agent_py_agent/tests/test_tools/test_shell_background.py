@@ -611,7 +611,8 @@ def test_w16_unrelated_record_error_preserves_verified_wake_count(tmp_path, monk
 @pytest.mark.parametrize("kind,expected", [
     ("background_process_active", ("unfinished", "BACKGROUND_PROCESS_ACTIVE", "process_session_lifecycle")),
     ("subagents_active", ("unfinished", "SUBAGENTS_ACTIVE", "subagent_lifecycle")),
-    ("named_work_active", ("unfinished", "NAMED_WORK_ACTIVE", "conversation_task")),
+    # 旧审计回执种类不再触发专用等待状态。
+    ("named_work_active", ("ok", "named_work_active", "model_user_reply")),
     ("background_update", ("ok", "background_update", "model_user_reply")),
 ])
 def test_w16fix_background_reply_runtime_state(kind, expected):
