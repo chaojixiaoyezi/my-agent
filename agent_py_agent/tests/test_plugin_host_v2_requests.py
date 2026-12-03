@@ -42,7 +42,7 @@ def test_unknown_execution_must_not_be_reported_succeeded():
 
 # LLM: 规范终态优先于取消标记和运输未知。
 # 函数用途: 验证所有终态由原权威记录决定。
-@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
+@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled", "interrupted", "work_pending"])
 def test_canonical_terminal_wins(status):
     assert project_request_state(receipt_state="queued", claim_state="running",
         cancellation_requested=True, canonical_terminal={"status": status},
@@ -199,6 +199,25 @@ def test_reader_tracks_claim_cancel_and_canonical_terminal(request_case):
     assert final["state"] == "cancelled" and final["terminal"]["status"] == "cancelled"
     assert final["terminal"]["resources_stopped"] is None
     assert final["terminal"]["usage"] == {"input_tokens": None, "output_tokens": None}
+
+
+@pytest.mark.parametrize("field,value", [("turn_phase", "closing"), ("status", "done"), ("ok", True)])
+def test_request_reader_requires_consistent_closed_work_pending(request_case, field, value):
+    paths, owner, payload = request_case
+    request_id = payload["id"]
+    name = request_id + ".json"
+    claim = claim_request(paths, paths.inbox / name)
+    assert claim is not None
+    row = json.loads(claim.path.read_bytes())
+    response = {"id": request_id, "status": "work_pending", "ok": False, "turn_phase": "closed"}
+    terminal = recovery._terminal_gateway_request_payload(request_id, row, response)
+    evidence = terminal if field == "turn_phase" else terminal["terminal_response"]
+    evidence[field] = value
+    write_json_file_atomic(paths.terminal / name, terminal)
+
+    with pytest.raises(HostAPIError) as caught:
+        read_request_facts(paths, request_id, expected_owner=owner, installation_ref="install-one")
+    assert caught.value.code == "STORE_UNAVAILABLE" and caught.value.status == 503
 
 
 # LLM: 元数据范围检查不是授权替身；未通过owner/安装检查不能暴露资源。

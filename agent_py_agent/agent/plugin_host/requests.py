@@ -15,6 +15,7 @@ from ..gateway_parts.request_owner_binding import frozen_request_owner
 from ..runtime_errors import DataCorruptionError
 from .contracts import project_request_state as project_request_state
 from .errors import HostAPIError
+from .schemas import GATEWAY_TO_PLUGIN_TERMINAL_STATE
 
 # 单条插件会话请求或回执 JSON 记录的最大读取字节数（4 MiB）。
 _MAX_RECORD_BYTES = 4 * 1024 * 1024
@@ -97,11 +98,14 @@ def _terminal_view(row):
     response = row.get("terminal_response")
     if type(response) is not dict or response.get("id") != row["id"]:
         raise DataCorruptionError("terminal response missing")
-    status = {"done": "succeeded", "succeeded": "succeeded", "failed": "failed", "cancelled": "cancelled"}.get(row.get("status"))
+    status = GATEWAY_TO_PLUGIN_TERMINAL_STATE.get(row.get("status"))
     stamp = row.get("completed_at")
     if (status is None or type(stamp) not in (float, int) or not math.isfinite(stamp)
             or status == "succeeded" and response.get("ok") is not True):
         raise DataCorruptionError("terminal status invalid")
+    if status == "work_pending" and (row.get("turn_phase") != "closed"
+            or response.get("status") != status or response.get("ok") is not False):
+        raise DataCorruptionError("work_pending terminal requires a closed turn and matching pending response")
     code = row.get("error_code")
     # 原canonical writer用空字符串表示无错误；不能把其他falsey类型当成空值。
     if type(code) is str and code == "":

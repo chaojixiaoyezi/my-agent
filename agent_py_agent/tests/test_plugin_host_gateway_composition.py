@@ -352,6 +352,83 @@ def test_production_gateway_owner_conversation_and_execution(production_host):
     assert not (host[2].workspace_dir / "hello.txt").exists()
 
 
+@pytest.mark.parametrize("gateway_status,ok", [("work_pending", False), ("interrupted", True), ("interrupted", False)])
+def test_plugin_reads_closed_foreground_outcome_over_http(production_host, gateway_status, ok):
+    from contextlib import closing
+    from http.client import HTTPConnection
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        _commit_gateway_terminal_request,
+        _terminal_gateway_request_payload,
+        gateway_terminal_projection_folder,
+    )
+    from agent_py_agent.agent.gateway_parts.response_renderer import (
+        project_gateway_terminal_outcome,
+    )
+    from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
+
+    server, token, owner, _ = production_host
+    thread = production_call(production_host, "conversations.threads.create", {}, key="terminal_thread_0001", status=201)
+    thread_id = thread["thread_id"]
+    queued = production_call(production_host, "conversations.messages.send", {"thread_id": thread_id, "text": "继续原任务"},
+                             key="terminal_message_001", status=202)
+    request_id = queued["request_id"]
+    resources = server.plugin_host.composition.ports.observations.services.resources
+    context = SimpleNamespace(owner_home=owner)
+    paths = resources.paths_for(context)
+    store = resources.store_for(context)
+    store.tasks.bind({"thread_id": thread_id, "task_id": request_id, "goal": "继续原任务"})
+    name = request_id + ".json"
+    claim = claim_request(paths, paths.inbox / name)
+    assert claim is not None
+    row = json.loads(claim.path.read_bytes())
+    response = {"id": request_id, "status": "interrupted", "ok": ok, "error_code": "INTERRUPTED",
+                "interruption_reason": "request_cancelled" if ok else "gateway_shutdown"}
+    if gateway_status == "work_pending":
+        response = project_gateway_terminal_outcome({"id": request_id, "status": "done", "ok": True,
+            "foreground_work": {"wakeable_root": request_id, "foreground_ended": True, "work_pending": True}})
+    assert response["status"] == gateway_status and response["ok"] is ok
+    terminal = _terminal_gateway_request_payload(request_id, row, response)
+    _commit_gateway_terminal_request(paths, claim.path, gateway_terminal_projection_folder(paths, response), request_id, terminal)
+    original = (paths.terminal / name).read_bytes()
+
+    target = {"request_id": request_id}
+    polled = production_call(production_host, "conversations.requests.poll", target)
+    facts = polled["request"]
+    assert facts["state"] == facts["terminal"]["status"] == gateway_status
+    assert facts["terminal"]["error_code"] == (None if gateway_status == "work_pending" else "INTERRUPTED")
+    assert facts["terminal"]["resources_stopped"] is None
+    assert [event["kind"] for event in polled["events"]] == ["terminal"]
+    assert polled["events"][0]["data"] == facts["terminal"]
+    replay = production_call(production_host, "conversations.requests.poll", {**target, "event_cursor": polled["event_cursor"]})
+    assert replay["events"] == [] and replay["request"] == facts
+
+    cancelled = production_call(production_host, "conversations.requests.cancel",
+                                {**target, "expected_revision": facts["revision"]}, key="terminal_cancel_0001")
+    assert cancelled == facts and cancelled["cancel_requested"] is False
+    assert not list((paths.root / "control_operations").glob("*.json"))
+    status, denied = http_request(server, token, {"schema": "plugin_host_call.v2", "action": "conversations.requests.interject",
+        "payload": {**target, "thread_id": thread_id, "message": "不要排入已关闭的回合", "mode": "steer"}})
+    assert status == 409 and denied["error"]["code"] == "REQUEST_NOT_RUNNING"
+    assert not store.guidance.pending(target_type="thread", target_id=thread_id)
+    observed = production_call(production_host, "tasks.get", {"task_id": request_id})
+    assert observed.get("task", observed)["task_id"] == request_id
+
+    with closing(HTTPConnection("127.0.0.1", server.server.server_address[1], timeout=10)) as client:
+        stream = {"schema": "plugin_host_call.v2", "action": "conversations.requests.stream", "payload": target}
+        client.request("POST", "/plugin-host/v2/stream", json.dumps(stream),
+                       {"Content-Type": "application/json", "X-Plugin-Host-Token": token})
+        received = client.getresponse()
+        assert received.status == 200 and received.getheader("Content-Type").startswith("text/event-stream")
+        lines = received.read().splitlines()
+    assert b"event: error" not in lines
+    event, = (json.loads(line.removeprefix(b"data: ")) for line in lines if line.startswith(b"data: "))
+    assert event["kind"] == "terminal" and event["data"] == facts["terminal"]
+    assert (paths.terminal / name).read_bytes() == original
+
+
 # LLM: 轻量启动不是空组合的信号，显式测试空组合仍由原fixture自行注入。
 # 函数用途: 守住仅state路径的默认生产会话入口。
 @pytest.mark.parametrize("production_host", [{"lightweight": True}], indirect=True)
