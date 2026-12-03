@@ -2,7 +2,6 @@
 from __future__ import annotations
 
 from collections.abc import Iterable
-from dataclasses import dataclass
 
 from ...tooling.output_projection import project_tool_output_body
 from ..runner.ref_fields import _file_refs_from_value, _normalize_file_ref
@@ -23,12 +22,6 @@ _SHARED_CONTEXT_SOURCE_TOOLS = frozenset({
     "search_text",
     "list_files",
 })
-
-
-@dataclass(frozen=True)
-class _SharedPackBounds:
-    max_preview_chars: int
-    max_output_bytes: int
 
 
 def append_parent_shared_context(agent: object, raw_params: dict[str, object]) -> dict[str, object]:
