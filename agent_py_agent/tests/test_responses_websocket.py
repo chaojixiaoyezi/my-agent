@@ -210,22 +210,24 @@ def test_transient_handshake_consumes_request_retry_schedule(monkeypatch, schedu
     assert waits == expected_waits
 
 
-def test_only_the_subscription_login_uses_websocket(tmp_path, monkeypatch):
-    for mode, expected in (("chatgpt", "websocket"), ("oauth_device", "sse")):
-        alice = host(tmp_path / mode)
-        key = setup(alice, mode)
-        login(alice, monkeypatch)
-        execute_model_profile_operation(alice, "set_default", {"profile_id": key})
-        config = selected_model_config(alice)
-        config.stream_enabled = True
-        backend = get_backend(config.model_backend, config)
-        used = []
-        monkeypatch.setattr(ws, "_connect", lambda req: used.append(("websocket", req)) or FakeConnection(completed_events()))
-        monkeypatch.setattr("agent_py_agent.agent.backends.http.post_stream_iter",
-                            lambda req: used.append(("sse", req)) or iter(completed_events()))
-        response = backend.generate("你好")
-        assert response.text == "完整回复" and [kind for kind, _ in used] == [expected]
-        assert used[0][1].headers["Authorization"] == "Bearer private-access"
+@pytest.mark.parametrize(("mode", "expected"), [("chatgpt", "websocket"), ("oauth_device", "sse")])
+def test_only_the_subscription_login_uses_websocket(tmp_path, monkeypatch, mode, expected):
+    alice = host(tmp_path / mode)
+    key = setup(alice, mode)
+    login(alice, monkeypatch)
+    execute_model_profile_operation(alice, "set_default", {"profile_id": key})
+    config = selected_model_config(alice)
+    config.stream_enabled = True
+    config.model_retry_backoff_seconds = [0.0, 7.0]
+    backend = get_backend(config.model_backend, config)
+    used = []
+    monkeypatch.setattr(ws, "_connect", lambda req: used.append(("websocket", req)) or FakeConnection(completed_events()))
+    monkeypatch.setattr("agent_py_agent.agent.backends.http.post_stream_iter",
+                        lambda req: used.append(("sse", req)) or iter(completed_events()))
+    response = backend.generate("你好")
+    assert response.text == "完整回复" and [kind for kind, _ in used] == [expected]
+    assert used[0][1].headers["Authorization"] == "Bearer private-access"
+    assert used[0][1].retry_backoff_seconds == (0.0, 7.0)
 
 
 

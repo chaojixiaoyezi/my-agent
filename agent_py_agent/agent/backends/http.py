@@ -1590,6 +1590,11 @@ class HttpBackend(BaseBackend):
             _credential_fingerprint(self),
         ))
 
+    def _request_retry_backoff_seconds(self) -> tuple[float, ...]:
+        """将当前配置冻结进 HTTP 或 OAuth 请求信封。"""
+        config = getattr(self, "config", None)
+        return tuple(getattr(config, "model_retry_backoff_seconds", ()) or ())
+
     def _gateway_request(
         self,
         call: StreamCall | str,
@@ -1616,8 +1621,7 @@ class HttpBackend(BaseBackend):
             timeout=stream_call_timeout(self.request_timeout, deadline),
             connect_timeout=self.connect_timeout,
             first_event_timeout=options.first_event_timeout_seconds,
-            # 按本次配置冻结退避序列；空值保持原传输默认，不热改共享后端。
-            retry_backoff_seconds=tuple(getattr(getattr(self, "config", None), "model_retry_backoff_seconds", ()) or ()),
+            retry_backoff_seconds=self._request_retry_backoff_seconds(),
             deadline=deadline,
             connection_pool=pool,
             provider_max_concurrent_requests=getattr(self, "provider_max_concurrent_requests", 0),
