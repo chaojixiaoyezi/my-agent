@@ -263,6 +263,7 @@ def _finish_conversation(cursor):
     cursor.pop("derived_directory", None)
     cursor.pop("derived_candidate", None)
     cursor.pop("archive_done", None)
+    cursor.setdefault("scope_directory", {})
     cursor.update(root_index=1, after="", directory={})
 
 
