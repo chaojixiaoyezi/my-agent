@@ -352,13 +352,15 @@ def test_paths_write_scope_channel_credentials_and_owner_identity_stay_boundary(
 
 
 def test_corrected_descriptions_say_what_the_code_does():
-    """注释错位曾让 additional_write_roots 拿到 prompt_files 的说明；lease_stale 实际管审计来源采集 worker，不是 Gateway 租约。"""
+    """验证可写根与 prompt 文件的说明归属，以及子代理容量陈旧阈值的用途。"""
     registry = parameter_registry()
     roots = registry["additional_write_roots"].description
     assert "可写根" in roots and "prompt" not in roots
     assert "prompt 文件" in registry["prompt_files"].description
     lease = registry["lease_stale_without_heartbeat_seconds"].description
-    assert "审计来源采集 worker" in lease and "租约" in lease and "Gateway" not in lease
+    assert "子代理容量维护" in lease and "runner 心跳" in lease
+    assert "capacity_residual_unsupervised" in lease
+    assert "审计来源采集 worker" not in lease and "Gateway" not in lease
 
 
 # LLM: 所有磁盘事实仅写 pytest 临时目录；显式 revision 用来确认测试没有把内存赋值误作持久修改。
