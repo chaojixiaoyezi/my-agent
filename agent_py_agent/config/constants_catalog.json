@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1931,
+  "count": 1938,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -1282,6 +1282,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "未闭合工具开始标记的最大个数，防流解析失配。"
+    },
+    {
+      "name": "_REVIEW_DISPATCH_ACTIVE_CHILD_LIMIT",
+      "file": "agent_py_agent/agent/agent_core/workflow_review_dispatch.py",
+      "value": 128,
+      "unit": "",
+      "category": "上限预算",
+      "description": "派工准入时只读原 TaskRun 内这一页现役直属运行，超界时保留未覆盖事实。"
+    },
+    {
+      "name": "_REVIEW_DISPATCH_BATCH_LIMIT",
+      "file": "agent_py_agent/agent/agent_core/workflow_review_dispatch.py",
+      "value": 32,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每次最多对账这么多批评审；达到单次预算后由原任务持久续扫。"
     },
     {
       "name": "_DISCOVERY_MAX_RECORDS",
@@ -5612,6 +5628,22 @@
       "description": "活动会话转录中可冷转前缀达到此消息行数时触发轮转。"
     },
     {
+      "name": "_FRONTIER_CHUNK_BYTES",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "其它",
+      "description": "分块证明只保存固定大小的摘要；原 SHA-256 和行数仍随轮转清单一起封印。"
+    },
+    {
+      "name": "_HOT_INDEX_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 67108864,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "每个热分卷的派生 SQLite 页数换算为最多 64 MiB，超限回到规范 JSONL 核验。"
+    },
+    {
       "name": "_MAX_DEDUPE_INDEX_FILES",
       "file": "agent_py_agent/agent/conversation/message_scan.py",
       "value": 64,
@@ -5626,6 +5658,22 @@
       "unit": "个",
       "category": "上限预算",
       "description": "单个消息文件去重索引最多保留的幂等键数量。"
+    },
+    {
+      "name": "_PENDING_READ_LIMIT",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 256,
+      "unit": "",
+      "category": "上限预算",
+      "description": "每个待续读片只保存两个清单摘要及一份位置，不保存消息正文或打开的文件。"
+    },
+    {
+      "name": "_PENDING_READ_TTL_SECONDS",
+      "file": "agent_py_agent/agent/conversation/message_scan.py",
+      "value": 300,
+      "unit": "秒",
+      "category": "其它",
+      "description": "已放弃的读片在后续访问时有界释放，正式消息和消费 ID 的生命周期独立。"
     },
     {
       "name": "_TRANSCRIPT_SEGMENT_BYTES",
@@ -7330,6 +7378,14 @@
       "unit": "个",
       "category": "其它",
       "description": "锚点间隔行数：读 200 行时最多回退 63 行重新扫描（进度行 KB 级，最多几十 KB）。"
+    },
+    {
+      "name": "_CHUNK_WITNESS_LIMIT_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/progress_reader.py",
+      "value": 512,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "进度锁中的可丢弃追加凭据只含一代文件指纹和校验和，固定读取上界。"
     },
     {
       "name": "_MAX_FILE_ANCHOR_COUNT",
