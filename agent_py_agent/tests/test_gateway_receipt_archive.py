@@ -30,17 +30,25 @@ def _sealer():
 
 # LLM: 终态、投影和结算marker均由原产品builder构造；附带真实旧chunk文件。
 # 函数用途: 在临时目录准备一个已完成并可复核的请求。
-def _settled(paths, key='request-a', *, completed_at=1, pending=False, sealed_chunk_replay=False):
-    response = {'id': key, 'ok': True, 'status': 'done', 'ended_at': completed_at, 'output': 'answer'}
+def _settled(paths, key='request-a', *, completed_at=1, pending=False, sealed_chunk_replay=False,
+             status='done', output='answer', owner_id=None):
+    from agent_py_agent.agent.gateway_parts.recovery import gateway_terminal_projection_folder
+
+    response = {'id': key, 'ok': status == 'done', 'status': status, 'ended_at': completed_at, 'output': output}
+    if status == 'work_pending':
+        response['turn_phase'] = 'closed'
     submitted = {'id': key, 'user_id': 'alice', 'prompt': 'hello'}
+    if owner_id is not None:
+        submitted['owner_id'] = owner_id
     if sealed_chunk_replay:
         submitted.update(GatewayAskExecutionOptions(sealed_chunk_replay=True).to_payload())
     payload = _terminal_gateway_request_payload(key, submitted, response)
     write_json_file_atomic(paths.terminal / f'{key}.json', payload)
-    write_json_file_atomic(paths.done / f'{key}.json', payload)
+    folder = gateway_terminal_projection_folder(paths, response)
+    write_json_file_atomic(folder / f'{key}.json', payload)
     write_json_file_atomic(paths.responses / f'{key}.json', response)
     mark_gateway_terminal_projection_complete(paths, key, response, settlement_pending=pending)
-    chunk = paths.done / f'{key}.chunks.jsonl'
+    chunk = folder / f'{key}.chunks.jsonl'
     chunk.write_bytes(b'{"event":"delta","text":"answer"}\n')
     return payload, response, chunk
 
@@ -667,3 +675,112 @@ def test_owner_maintenance_fatal_publish_error_still_blocks_runtime_phases(
     assert state['maintenance_partial'] is True
     assert (paths.terminal / 'ordinary-a.json').exists()
     assert input_path.exists() and outbox_path.exists()
+
+
+def test_legacy_flat_receipt_rebuild_resumes_within_large_record(tmp_path, monkeypatch):
+    import sqlite3
+    from contextlib import closing
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    _settled(paths, output='original answer ' * 500)
+    assert _sealer()(paths, before=100, max_ms=1000)['sealed_requests'] == 1
+    index = paths.root / 'archive' / 'receipts-index.sqlite3'
+    segment = index.parent / 'receipts-seg-000000000001.jsonl'
+    raw = archive.lookup_sealed_receipt(paths, 'responses/request-a.json')
+    frozen = segment.read_bytes()
+    index.unlink()
+    read_offsets = []
+    read = archive._append_rebuilt_segment
+
+    def observe_reads(connection, *args, **kwargs):
+        assert not connection.in_transaction
+        stage = connection.execute('PRAGMA database_list').fetchone()[2]
+        with closing(sqlite3.connect(stage, timeout=0)) as contender:
+            contender.execute('BEGIN IMMEDIATE')
+            contender.rollback()
+        read_offsets.append(kwargs['offset'])
+        return read(connection, *args, **kwargs)
+
+    monkeypatch.setattr(archive, '_append_rebuilt_segment', observe_reads)
+    for _ in range(128):
+        try:
+            _sealer()(paths, before=100, max_entries=1, max_bytes=1024, max_ms=1000, rebuild_only=True)
+            break
+        except archive.GatewayArchiveCoveragePending as pending:
+            assert not index.exists()
+            assert 0 < pending.consumed_bytes <= 1024
+    else:
+        pytest.fail('legacy locator rebuild did not finish')
+    assert len(read_offsets) > 3 and read_offsets == sorted(set(read_offsets))
+    assert archive.lookup_sealed_receipt(paths, 'responses/request-a.json') == raw
+    assert segment.read_bytes() == frozen
+
+
+@pytest.mark.parametrize('sealed,protection', [
+    (False, ''), (True, ''),
+    (False, 'delivery_pending'),
+    (False, 'other_owner'), (True, 'other_owner'),
+    (False, 'active_input'), (True, 'active_input'),
+])
+def test_closed_work_pending_ref_uses_original_receipt_protections(tmp_path, sealed, protection):
+    import time
+
+    from agent_py_agent.agent.gateway_parts.input_delivery_service import read_gateway_input_receipt
+    from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
+    from agent_py_agent.tests.test_r8_input_turn_retention import _case, _sweep
+
+    paths, receipt, ref = _case(tmp_path, terminal=False)
+    key = receipt.target_turn_id
+    canonical = paths.terminal / (key + '.json')
+    row, response, _ = _settled(
+        paths, key, status='work_pending', completed_at=time.time() - 10 * 86400,
+        owner_id='local/another' if protection == 'other_owner' else None,
+    )
+    if protection == 'delivery_pending':
+        row['delivery_pending'] = True
+        write_json_file_atomic(canonical, row)
+    if protection == 'active_input':
+        write_json_file_atomic(paths.processing / (receipt.request_id + '.json'), {'id': receipt.request_id})
+    original = canonical.read_bytes()
+    if sealed:
+        report = _sealer()(paths, before=time.time() - 7 * 86400, max_ms=1000)
+        assert report['sealed_requests'] == 1 and not canonical.exists()
+        assert lookup_sealed_receipt(paths, canonical.relative_to(paths.root).as_posix()) == original
+    _sweep(paths)
+    assert ref.exists() == bool(protection)
+    assert ref.with_name(ref.name + '.lock').exists() == bool(protection)
+    assert read_gateway_input_receipt(paths, receipt.request_id) == receipt
+    assert response['status'] == 'work_pending' and response['ok'] is False
+
+
+def test_input_reconcile_expired_after_settle_keeps_version_pending(tmp_path, monkeypatch):
+    import time
+
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+    from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+    from agent_py_agent.tests.test_pp1118_w2_receipt_diagnostics import _valid_receipt_dict
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    key = 'input-budget-proof'
+    write_json_file_atomic(delivery.gateway_input_receipt_path(paths, key), _valid_receipt_dict(key))
+    recovery = RecoveryPendingIndex(paths.root)
+    actual_settle = delivery._reconcile_receipt_path
+    real_time = time.monotonic
+    shift = 0.0
+
+    def settle_then_expire(*args, **kwargs):
+        nonlocal shift
+        result = actual_settle(*args, **kwargs)
+        shift = 2.0
+        return result
+
+    with monkeypatch.context() as scope:
+        scope.setattr(time, 'monotonic', lambda: real_time() + shift)
+        scope.setattr(delivery, '_reconcile_receipt_path', settle_then_expire)
+        report = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=real_time() + 1)
+    assert report['checked'] == report['consumed'] == report['pending_ack'] == 1
+    assert report['yielded'] and report['deferred_busy'] == 0
+    assert [request_id for request_id, _ in recovery.page('receipt')] == [key]
+    assert not (paths.root / 'input_receipts' / 'state' / 'reconcile_cursor.json').exists()
+    resumed = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=real_time() + 1)
+    assert resumed['pending_ack'] == 0 and recovery.page('receipt') == ()

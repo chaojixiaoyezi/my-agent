@@ -1885,6 +1885,11 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     root = runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace']
     paths = gateway_paths_from_root(root)
 
+    def runtime_directory_pending(name):
+        return (_real_owner_directory(home, paths.root / name)
+                or not (paths.root / 'archive' / 'runtime-files.sqlite3').is_file()
+                and _real_owner_directory(home, paths.root / 'archive' / name))
+
     # LLM: 只扫描元数据，沿原quota锁非阻塞获取，避免maintenance→quota与既有quota→JSON锁序死锁。
     # 函数用途: 把有界配额对账的真实位置和完成事实交给原维护状态。
     def quota_step(cursor, budget):
@@ -1926,7 +1931,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 report = prune_gateway_receipt_staging_slice(
                     paths, staging, now=now, max_entries=budget['items'],
                     max_ms=min(25, max(0.001, (budget['deadline'] - time.monotonic()) * 1000)),
-                    cursor=cursor.get('staging_cursor'),
+                    cursor=cursor.get('staging_cursor'), deadline=budget['deadline'],
                 )
             except GatewayArchiveCoveragePending:
                 return {'cursor': {**cursor, 'runtime_directory': None, 'complete': False},
@@ -1943,26 +1948,26 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
             report = retire_archived_gateway_turn_locks_slice(paths, before=now - 7 * 86400,
                 max_entries=budget['items'], max_ms=min(25, remaining_ms),
-                resume_after=cursor.get('archive_turn_lock_after', ''))
+                resume_after=cursor.get('archive_turn_lock_after', ''), deadline=budget['deadline'])
             position = {**cursor, 'archive_turn_lock_after': report['resume_after'],
                         'archive_turn_lock_errors': report['errors']}
             if report.get('locator_unavailable'):
                 # 定位器丢失可发生在锁清理游标跨拍时。下一轮先恢复 locator，随后沿原游标继续。
                 position.update(runtime_directory=None, complete=False)
             complete = report['complete'] and not report['errors']
-            if complete and any(_real_owner_directory(home, paths.root / name)
-                                for name in ('input_receipts', 'client_outbox')):
+            if complete and any(map(runtime_directory_pending, ('input_receipts', 'client_outbox'))):
                 position.update(runtime_directory='input_receipts', complete=False)
                 complete = False
             return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': 0}
         if phase in {'input_receipts', 'client_outbox'}:
             from ..gateway_parts.runtime_file_retention import archive_terminal_slice
-            if not _real_owner_directory(home, paths.root / phase):
+            if not runtime_directory_pending(phase):
                 report = {'complete': True, 'scanned_entries': 0, 'bytes': 0, 'archived_entries': 0, 'errors': []}
             else:
                 remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
                 report = archive_terminal_slice(paths, directory=phase, before=now - 7 * 86400,
-                    max_entries=budget['items'], max_bytes=budget['bytes'], max_ms=min(25, remaining_ms))
+                    max_entries=budget['items'], max_bytes=budget['bytes'], max_ms=min(25, remaining_ms),
+                    deadline=budget['deadline'])
             position = {**cursor, **report}
             complete = report['complete'] and not report['errors']
             if complete and phase == 'input_receipts':
@@ -1974,8 +1979,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         manifest = archive / 'receipts-manifest.json'
         safe_archive = (_real_owner_directory(home, archive) and manifest.is_file() and not manifest.is_symlink())
         if not (safe_terminal or safe_archive):
-            runtime_pending = any(_real_owner_directory(home, paths.root / name)
-                                  for name in ('input_receipts', 'client_outbox'))
+            runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
                                'deferred_reason': 'no_safe_gateway_terminal'},
                     'complete': not runtime_pending, 'items': 0, 'bytes': 0}
@@ -1985,14 +1989,20 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             options['partition_time'] = now
         if staging.enabled:
             options['staging_time'] = now
-        report = seal_gateway_receipts_slice(paths, before=now - 7 * 86400, max_entries=budget['items'],
-                                            max_bytes=budget['bytes'], max_ms=min(25, remaining_ms), remove_loose=True,
-                                            rebuild_only=not safe_terminal,
-                                            resume_after=str(cursor.get('resume_after') or ''), **options)
+        from ..gateway_parts.owner_retention import GatewayArchiveCoveragePending
+
+        try:
+            report = seal_gateway_receipts_slice(
+                paths, before=now - 7 * 86400, max_entries=budget['items'],
+                max_bytes=budget['bytes'], max_ms=min(25, remaining_ms), remove_loose=True,
+                rebuild_only=not safe_terminal, resume_after=str(cursor.get('resume_after') or ''),
+                deadline=budget['deadline'], **options,
+            )
+        except GatewayArchiveCoveragePending as exc:
+            return {'cursor': {**cursor, 'complete': False, 'deferred_reason': 'receipt_locator_rebuild_pending'},
+                    'complete': False, 'items': exc.scanned_entries, 'bytes': exc.consumed_bytes}
         prior_deferred = (cursor.get('deferred_requests') or ()
-                          if (not cursor.get('complete') and cursor.get('runtime_directory') is None
-                              and cursor.get('resume_after') and (report['complete'] or report['resume_after']))
-                          else ())
+                          if not cursor.get('complete') and cursor.get('runtime_directory') is None else ())
         deferred_by_id = {}
         for item in (*prior_deferred, *report.get('deferred_requests', ())):
             if isinstance(item, dict):
@@ -2003,8 +2013,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     'reader_cutover_required': False, 'archived_requests': report['archived_requests']}
         if cursor.get('archive_turn_lock_after'):
             position['archive_turn_lock_after'] = cursor['archive_turn_lock_after']
-        runtime_pending = any(_real_owner_directory(home, paths.root / name)
-                              for name in ('input_receipts', 'client_outbox'))
+        runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
         complete = report['complete'] and not report['errors']
         if complete:
             from ..gateway_parts.io import gateway_lock_writers_drained

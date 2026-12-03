@@ -27,7 +27,7 @@ from typing import Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
-from ..common.json_io import locked_json_path
+from ..common.json_io import check_io_deadline, locked_json_path
 from ..conversation.guidance_pending_index import GuidanceIndexIncomplete
 from ..conversation.observation_index import ObservationIndexIncomplete
 from ..conversation.store_guidance_recovery import (
@@ -47,6 +47,8 @@ from .io import (
     _json_file_version,
     _read_json_dict_unlocked_report,
     bind_gateway_http_effect_reference,
+    gateway_cleanup_deadline,
+    gateway_request_deadline_scope,
     gateway_response_path,
     gateway_turn_transition,
     read_json_file_report,
@@ -250,18 +252,25 @@ def _raise_for_input_read_report(report, corruption_message: str) -> None:
 # 已归档consumed回执仍是同id重试的权威；只在热文件明确缺失且无读错误时按索引回落。
 # LLM: 只在热文件明确缺失且无错误时按归档索引回落；显式blocking保持原读口默认及非阻塞形态。
 # 函数用途: 读取输入回执的热文件或已提交的冷归档原件。
-def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_only: bool = False):
+def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_only: bool = False, deadline=None):
     reader = read_json_snapshot if snapshot_only else read_json_file_report
+    cleanup_deadline = gateway_cleanup_deadline()
+    if cleanup_deadline is not None:
+        deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
+    check_io_deadline(deadline)
     options = {} if blocking or snapshot_only else {"blocking": False}
+    if deadline is not None and not snapshot_only:
+        options.update(blocking=False, deadline=deadline)
     report = reader(path, context="gateway.input_receipt.read", **options)
     if report.load_error is None and not report.lock_busy and not report.payload and not path.exists():
         from .runtime_file_retention import lookup_runtime_file
-        archived = lookup_runtime_file(paths, "input_receipts", path.name)
+        archived = lookup_runtime_file(paths, "input_receipts", path.name, deadline=deadline)
         if archived is not None:
             report = reader(archived, context="gateway.input_receipt.archive", **options)
             # 索引已经证明存在原输入；校验与实际JSON读之间消失或变空也不能转入首次prepare。
             if report.load_error is None and not report.lock_busy and not report.payload:
                 raise DataCorruptionError("gateway input archive receipt is missing or invalid")
+    check_io_deadline(deadline)
     return report
 
 
@@ -362,11 +371,14 @@ def read_gateway_input_receipt(
     *,
     blocking: bool = True,
     snapshot_only: bool = False,
+    deadline: float | None = None,
 ) -> GatewayInputReceipt | None:
     path = gateway_input_receipt_path(paths, request_id)
     read_options = {} if blocking else {'blocking': False}
     if snapshot_only:
         read_options['snapshot_only'] = True
+    if deadline is not None:
+        read_options['deadline'] = deadline
     report = _read_input_receipt_report(paths, path, **read_options)
     _raise_for_input_read_report(report, "gateway input receipt is unreadable")
     if not report.payload:
@@ -765,6 +777,8 @@ def reconcile_gateway_input_request(
                     _write_active_turn_ref(paths, receipt)
         except Exception as exc:
             _raise_if_exit_unconfirmed(exc)
+            if isinstance(exc, BlockingIOError) and gateway_cleanup_deadline() is not None:
+                raise
             if not target_terminal and isinstance(exc, (ObservationIndexIncomplete, GuidanceIndexIncomplete)):
                 # 切片恢复尚未追平只表示本拍未知，保留原回执由下一拍继续，不提前终结活跃插话。
                 return receipt.state
@@ -1053,7 +1067,7 @@ def _persist_receipt_quarantine(paths: GatewayPaths, path: Path) -> bool:
     if stamp in {"missing", "invalid"}:
         return False
     try:
-        return RecoveryPendingIndex(paths.root, blocking=False).quarantine("receipt", path.stem, version, stamp)
+        return RecoveryPendingIndex(paths.root, blocking=False, deadline=gateway_cleanup_deadline()).quarantine("receipt", path.stem, version, stamp)
     except (OSError, sqlite3.Error, ValueError) as exc:
         logging.getLogger(__name__).warning(
             "GATEWAY_INPUT_RECEIPT_QUARANTINE_NOT_PERSISTED error_type=%s", type(exc).__name__
@@ -1074,7 +1088,24 @@ def reconcile_gateway_input_receipts(
     limit: int = 64,
     quarantine_after_failures: int = 3,
     should_yield: Callable[[], bool] | None = None,
+    deadline: float | None = None,
 ) -> dict[str, Any]:
+    """在同一绝对截止前发现、结算并确认有界的一页输入。"""
+    budget = (nullcontext() if deadline is None
+              else gateway_request_deadline_scope(0, enqueued_at=deadline, cleanup=True))
+    with budget:
+        return _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield)
+
+
+def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield):
+    deadline = gateway_cleanup_deadline()
+
+    def time_expired():
+        return deadline is not None and time.monotonic() >= deadline
+
+    def should_stop():
+        return time_expired() or (should_yield is not None and should_yield())
+
     summary: dict[str, Any] = {
         "checked": 0, "consumed": 0, "queued": 0, "terminal_unknown": 0, "errors": 0,
         # 带对账错误的终态未知：对账"试过但因坏账/IO 失败无法收口"的回执数与最近一条结构化错误，
@@ -1084,8 +1115,12 @@ def reconcile_gateway_input_receipts(
         "last_error": {},
         "quarantined": 0,
         "deferred_busy": 0,
+        "pending_ack": 0,
         "yielded": False,
     }
+    if time_expired():
+        summary["yielded"] = True
+        return summary
     last_path: Path | None = None
     pending_error: BaseException | None = None
     token = _receipt_consumer_ack.set(True)
@@ -1095,43 +1130,65 @@ def reconcile_gateway_input_receipts(
         with segment_stage("candidates"):
             page = _reconcile_receipt_paths(paths, limit=max(1, int(limit or 1)))
     except BlockingIOError:
-        summary["deferred_busy"] += 1
+        if time_expired():
+            summary["yielded"] = True
+        else:
+            summary["deferred_busy"] += 1
         return summary
     except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
         _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
         return summary
     finally:
         _receipt_consumer_ack.reset(token)
+    if time_expired():
+        summary["yielded"] = True
+        return summary
     busy_token = _periodic_reconcile_busy_skip.set(True)
-    hot_stamp = _hot_area_stamp(paths)
     try:
+        hot_stamp = _hot_area_stamp(paths)
         for path in page:
+            if time_expired():
+                summary["yielded"] = True
+                break
             observed = _receipt_stat(path)
             stamp = _receipt_failure_stamp_from(observed[0])
             if _receipt_is_quarantined(path, stamp):
                 summary["quarantined"] += 1
                 last_path = path
-                if should_yield is not None and should_yield():
+                if should_stop():
                     summary["yielded"] = True
                     break
                 continue
             before_errors = summary["errors"], summary["terminal_unknown_errors"]
             failure_type = ""
             failure_detail: dict[str, str] | None = None
+            awaiting_ack = False
             try:
+                check_io_deadline(deadline)
                 with segment_stage("settle"):
                     cached = _reconcile_receipt_path(paths, agent, path, summary, observed=observed,
                                                      hot_stamp=hot_stamp)
                 # 已物化 queued 回执快速命中：queued 回执从不被确认，跳过确认步骤，本条只花上面那一次 stat。
                 if not cached and (summary["errors"], summary["terminal_unknown_errors"]) == before_errors:
+                    awaiting_ack = True
+                    check_io_deadline(deadline)
                     with segment_stage("ack"):
                         _ack_reconciled_receipt(paths, agent, path, blocking=False)
+                    awaiting_ack = False
             except BoundedCallExitUnconfirmedError:
                 raise
             except BlockingIOError:
+                if awaiting_ack:
+                    summary["pending_ack"] += 1
+                if time_expired():
+                    summary["yielded"] = True
+                    break
                 summary["deferred_busy"] += 1
+                if awaiting_ack:
+                    # 索引仍持有本条责任。保留最后已完成位置，下一拍可原键重读。
+                    break
                 last_path = path
-                if should_yield is not None and should_yield():
+                if should_stop():
                     summary["yielded"] = True
                     break
                 continue
@@ -1159,16 +1216,20 @@ def reconcile_gateway_input_receipts(
                 path, stamp, failure_type, int(quarantine_after_failures), detail=failure_detail
             ):
                 summary["errors"], summary["terminal_unknown_errors"] = before_errors
-                if was_quarantined or not _persist_receipt_quarantine(paths, path):
+                if was_quarantined or time_expired() or not _persist_receipt_quarantine(paths, path):
                     summary["quarantined"] += 1
             last_path = path
-            if should_yield is not None and should_yield():
+            if should_stop():
                 summary["yielded"] = True
                 break
-        if (paths.root / "projection_state" / "recovery_pending.sqlite3").is_file():
+        if not time_expired() and (paths.root / "projection_state" / "recovery_pending.sqlite3").is_file():
             try:
                 with segment_stage("quarantine"):
-                    summary["quarantined"] += RecoveryPendingIndex(paths.root, blocking=False).quarantined_count("receipt")
+                    summary["quarantined"] += RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).quarantined_count("receipt")
+            except BlockingIOError:
+                if not time_expired():
+                    raise
+                summary["yielded"] = True
             except ProjectionReadUnavailableError as exc:
                 _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
     except BaseException as exc:
@@ -1176,7 +1237,7 @@ def reconcile_gateway_input_receipts(
         raise
     finally:
         _periodic_reconcile_busy_skip.reset(busy_token)
-        if last_path is not None:
+        if last_path is not None and not time_expired():
             try:
                 with segment_stage("cursor"):
                     _commit_reconcile_cursor(paths, last_path)
@@ -1185,7 +1246,10 @@ def reconcile_gateway_input_receipts(
                     raise pending_error from (pending_error.__cause__ if getattr(pending_error, "__cause__", None) is not None else exc)
                 _raise_if_exit_unconfirmed(exc)
                 if isinstance(exc, BlockingIOError):
-                    summary["deferred_busy"] += 1
+                    if time_expired():
+                        summary["yielded"] = True
+                    else:
+                        summary["deferred_busy"] += 1
                 else:
                     _input_reconcile_stage_error(summary, "cursor_commit", exc, effect="unknown")
     return summary
@@ -1212,8 +1276,11 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
         observed = read_gateway_input_receipt(paths, path.stem, blocking=blocking)
         if observed is None or observed.state != "consumed":
             return
-    index = RecoveryPendingIndex(paths.root, blocking=blocking)
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
+    index = RecoveryPendingIndex(paths.root, blocking=blocking, deadline=deadline)
     with locked_json_path(path, blocking=blocking):
+        check_io_deadline(deadline)
         stamp = projection_file_stamp(path)
         if stamp == "missing":
             index.forget("receipt", path.stem, version)
@@ -1233,8 +1300,11 @@ def _ack_reconciled_receipt(paths: GatewayPaths, agent: object, path: Path, *, c
         if consumed_only or receipt.state != "terminal_unknown" or receipt.reconcile_error:
             return
     # 查 owner、guidance 和终态容器不占回执写锁。只允许同一原件、同一版本的确认。
+    check_io_deadline(deadline)
     if _is_settled_terminal_unknown(paths, agent, receipt):
+        check_io_deadline(deadline)
         with locked_json_path(path, blocking=blocking):
+            check_io_deadline(deadline)
             if projection_file_stamp(path) != stamp:
                 return
             payload, readable, _raw, _version = _read_json_dict_unlocked_report(path)
@@ -1400,6 +1470,7 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
     try:
         receipt = read_gateway_input_receipt(paths, path.stem)
     except BlockingIOError as exc:
+        check_io_deadline(gateway_cleanup_deadline())
         if _periodic_reconcile_busy_skip.get():
             # 回执自身读取失败仍按可重试 I/O 错误记账，仅目标业务锁争用跳过并计数 deferred_busy。
             raise OSError(str(exc)) from exc
@@ -1437,6 +1508,10 @@ def _is_settled_terminal_unknown(paths: GatewayPaths, agent: object, receipt: Ga
         with ExitStack() as leases:
             scoped = _resolve_receipt_owner(paths, agent, receipt, leases)
             binding = gateway_input_guidance_binding(receipt, scoped.conversation_store)
+    except BlockingIOError:
+        if gateway_cleanup_deadline() is not None:
+            raise
+        return False
     except Exception:  # noqa: BLE001
         return False
     return binding is None or str(getattr(binding[0], "status", "") or "") != "pending"
@@ -1539,6 +1614,8 @@ def _reconcile_bound_input(
         binding = gateway_input_guidance_binding(receipt, store)
     except Exception as exc:
         _raise_if_exit_unconfirmed(exc)
+        if isinstance(exc, BlockingIOError) and gateway_cleanup_deadline() is not None:
+            raise
         # 下方原对账入口会持入口锁记录读取错误；此处证据不足不得先拒绝消息。
         binding = None
     entry = getattr(binding[0], "entry", None) if binding is not None else None
@@ -1650,7 +1727,9 @@ def gateway_input_status_payload(receipt: GatewayInputReceipt) -> dict[str, obje
 
 
 def _write_active_turn_ref(paths: GatewayPaths, receipt: GatewayInputReceipt) -> None:
-    with turn_ref_birth(paths, create=True):
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
+    with turn_ref_birth(paths, blocking=deadline is None, create=True):
         turn_id = receipt.target_turn_id
         turn_digest = hashlib.sha256(turn_id.encode("utf-8")).hexdigest()
         request_digest = hashlib.sha256(receipt.request_id.encode("utf-8")).hexdigest()
@@ -1661,7 +1740,8 @@ def _write_active_turn_ref(paths: GatewayPaths, receipt: GatewayInputReceipt) ->
             "target_turn_id": turn_id,
             "client_message_id": receipt.client_message_id,
         }
-        report = read_json_file_report(path, context="gateway.input_turn_ref.read")
+        options = {} if deadline is None else {"blocking": False, "deadline": deadline}
+        report = read_json_file_report(path, context="gateway.input_turn_ref.read", **options)
         _raise_for_input_read_report(report, "gateway input turn index is unreadable")
         if report.payload and report.payload != expected:
             raise DataCorruptionError("gateway input turn index conflicts")
@@ -1998,7 +2078,10 @@ def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, 
     if not receipt_dir.is_dir() or limit <= 0:
         return ()
     cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
     report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read")
+    check_io_deadline(deadline)
     _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
     previous = report.payload.get("last_name", "")
     if (not isinstance(previous, str) or previous and
@@ -2032,7 +2115,8 @@ def _receipt_directory_stamp(directory: Path) -> tuple[int, int, int, int] | Non
 def _cached_receipt_candidates(directory: Path, *, after: str = "", limit: int = 128) -> tuple[tuple[str, ...], tuple[Path, ...]]:
     key, stamp = str(directory), _receipt_directory_stamp(directory)
     trustworthy = stamp is not None
-    index = RecoveryPendingIndex(directory.parent, blocking=not _receipt_consumer_ack.get())
+    index = RecoveryPendingIndex(directory.parent, blocking=not _receipt_consumer_ack.get(),
+                                 deadline=gateway_cleanup_deadline())
     index.refresh("receipt", directory)
     page = index.page("receipt", after=after, limit=limit)
     _receipt_page_versions.set((str(directory.parent), page))

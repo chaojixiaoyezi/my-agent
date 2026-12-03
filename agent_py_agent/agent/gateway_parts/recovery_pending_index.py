@@ -50,8 +50,9 @@ _INPROC_AUDIT_MAX_CURSORS = 512
 
 # 进程内有界目录扫描游标缓存，未完成目录页且无写变更时免除每页 SQLite 写事务。
 _INPROC_SCAN_CURSORS_LOCK = threading.Lock()
-_INPROC_SCAN_CURSORS: OrderedDict[tuple[str, tuple[int, int] | None, str], tuple[str, str, str]] = OrderedDict()
-_INPROC_SCAN_DB_MARKERS: dict[tuple[str, tuple[int, int] | None, str], tuple[str, ...]] = {}
+_INPROC_SCAN_CURSORS: OrderedDict[
+    tuple[str, str], tuple[tuple[int, int], str, str, str, tuple[str, ...]]
+] = OrderedDict()
 # 进程内扫描游标 LRU 的容量上限，超出按最久未用淘汰（连同对应的库标记）。
 _INPROC_SCAN_MAX_CURSORS = 4096
 
@@ -64,14 +65,11 @@ def _resolved_db_key(path: Path) -> str:
 
 
 def _clear_inproc_scan_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str) -> None:
-    resolved = _resolved_db_key(path)
+    key = (_resolved_db_key(path), kind)
     with _INPROC_SCAN_CURSORS_LOCK:
-        for existing_key in [
-            k for k in _INPROC_SCAN_CURSORS
-            if k[0] == resolved and k[2] == kind
-        ]:
-            _INPROC_SCAN_CURSORS.pop(existing_key, None)
-            _INPROC_SCAN_DB_MARKERS.pop(existing_key, None)
+        entry = _INPROC_SCAN_CURSORS.get(key)
+        if entry is not None and entry[0] == db_identity:
+            _INPROC_SCAN_CURSORS.pop(key, None)
 
 
 def _get_inproc_scan_cursor(
@@ -83,25 +81,16 @@ def _get_inproc_scan_cursor(
 ) -> tuple[str, str, str] | None:
     if db_identity is None:
         return None
-    resolved = _resolved_db_key(path)
-    key = (resolved, db_identity, kind)
+    key = (_resolved_db_key(path), kind)
     with _INPROC_SCAN_CURSORS_LOCK:
-        for existing_key in [
-            k for k in _INPROC_SCAN_CURSORS
-            if k[0] == resolved and k[2] == kind and k[1] != db_identity
-        ]:
-            _INPROC_SCAN_CURSORS.pop(existing_key, None)
-            _INPROC_SCAN_DB_MARKERS.pop(existing_key, None)
         entry = _INPROC_SCAN_CURSORS.get(key)
-        marker = _INPROC_SCAN_DB_MARKERS.get(key)
         if entry is None:
             return None
-        if entry[0] != directory_identity or marker != db_marker:
+        if entry[0] != db_identity or entry[1] != directory_identity or entry[4] != db_marker:
             _INPROC_SCAN_CURSORS.pop(key, None)
-            _INPROC_SCAN_DB_MARKERS.pop(key, None)
             return None
         _INPROC_SCAN_CURSORS.move_to_end(key)
-        return entry
+        return entry[1:4]
 
 
 def _set_inproc_scan_cursor(
@@ -115,21 +104,12 @@ def _set_inproc_scan_cursor(
 ) -> None:
     if db_identity is None:
         return
-    resolved = _resolved_db_key(path)
-    key = (resolved, db_identity, kind)
+    key = (_resolved_db_key(path), kind)
     with _INPROC_SCAN_CURSORS_LOCK:
-        for existing_key in [
-            k for k in _INPROC_SCAN_CURSORS
-            if k[0] == resolved and k[2] == kind and k[1] != db_identity
-        ]:
-            _INPROC_SCAN_CURSORS.pop(existing_key, None)
-            _INPROC_SCAN_DB_MARKERS.pop(existing_key, None)
-        _INPROC_SCAN_CURSORS[key] = (directory_identity, cookie, pass_stamp)
-        _INPROC_SCAN_DB_MARKERS[key] = db_marker
+        _INPROC_SCAN_CURSORS[key] = (db_identity, directory_identity, cookie, pass_stamp, db_marker)
         _INPROC_SCAN_CURSORS.move_to_end(key)
         while len(_INPROC_SCAN_CURSORS) > _INPROC_SCAN_MAX_CURSORS:
-            evicted_key, _ = _INPROC_SCAN_CURSORS.popitem(last=False)
-            _INPROC_SCAN_DB_MARKERS.pop(evicted_key, None)
+            _INPROC_SCAN_CURSORS.popitem(last=False)
 
 
 def _has_active_inproc_scan_cursor(
@@ -140,18 +120,16 @@ def _has_active_inproc_scan_cursor(
 ) -> bool:
     if db_identity is None:
         return False
-    resolved = _resolved_db_key(path)
-    key = (resolved, db_identity, kind)
+    key = (_resolved_db_key(path), kind)
     with _INPROC_SCAN_CURSORS_LOCK:
         entry = _INPROC_SCAN_CURSORS.get(key)
-        marker = _INPROC_SCAN_DB_MARKERS.get(key)
-        if entry is None:
+        if entry is None or entry[0] != db_identity:
             return False
-        if marker != db_marker:
+        if entry[4] != db_marker:
             _INPROC_SCAN_CURSORS.pop(key, None)
-            _INPROC_SCAN_DB_MARKERS.pop(key, None)
             return False
-        return bool(entry[1])
+        return bool(entry[2])
+
 
 
 def _get_inproc_audit_cursor(path: Path, db_identity: tuple[int, int] | None, kind: str, fallback: str) -> str:
@@ -682,11 +660,14 @@ class RecoveryPendingIndex:
             sequence = self._get(db, "sequence", "0")
             progress = self._get(db, progress_key, "0")
             after = _get_inproc_audit_cursor(self.path, database_identity, kind, position[0])
+            limit = 16 if self.deadline is not None else 128
+            check_io_deadline(self.deadline)
             rows = db.execute("SELECT request_id,version,pending,stamp FROM entries "
-                              "WHERE kind=? AND request_id>? ORDER BY request_id LIMIT 128", (kind, after)).fetchall()
+                              "WHERE kind=? AND request_id>? ORDER BY request_id LIMIT ?", (kind, after, limit)).fetchall()
             if not rows and after:
+                check_io_deadline(self.deadline)
                 rows = db.execute("SELECT request_id,version,pending,stamp FROM entries "
-                                  "WHERE kind=? ORDER BY request_id LIMIT 128", (kind,)).fetchall()
+                                  "WHERE kind=? ORDER BY request_id LIMIT ?", (kind, limit)).fetchall()
             return database_identity, position, sequence, progress, after, rows
 
         try:
@@ -724,6 +705,7 @@ class RecoveryPendingIndex:
         directory = Path(directory)
         with segment_stage("refresh_snapshot"):
             database_identity, position, sequence, progress, after, rows = self._read_refresh_snapshot(kind)
+        check_io_deadline(self.deadline)
         snapshot_sequence, snapshot_progress = sequence, progress
         db_after, previous_identity, db_cookie, directory_stamp, db_pass_stamp, scan_after = position
         db_marker = position[1:]
@@ -757,7 +739,9 @@ class RecoveryPendingIndex:
             scan = bool(cookie or force or stamp != directory_stamp or time.time() >= float(scan_after or 0))
             if scan:
                 with segment_stage("refresh_dir_page"):
-                    names, next_cookie, complete = directory_page(directory, cookie)
+                    check_io_deadline(self.deadline)
+                    options = {} if self.deadline is None else {"limit": 16}
+                    names, next_cookie, complete = directory_page(directory, cookie, **options)
                 pass_stamp = pass_stamp if cookie else stamp
         else:
             _clear_inproc_scan_cursor(self.path, database_identity, kind)
@@ -767,6 +751,7 @@ class RecoveryPendingIndex:
             check_io_deadline(self.deadline)
             return ()
 
+        check_io_deadline(self.deadline)
         row_known = {projection_key(row[0]): row[1:] for row in rows}
         discovered = set()
         for name in names:
@@ -787,7 +772,10 @@ class RecoveryPendingIndex:
                 for key in sorted(fresh_keys):
                     known[key] = existing.get(key)
         with segment_stage("refresh_stamps"):
-            observed = {key: projection_file_stamp(directory / f"{key}.json") for key in known}
+            observed = {}
+            for key in known:
+                check_io_deadline(self.deadline)
+                observed[key] = projection_file_stamp(directory / f"{key}.json")
         check_io_deadline(self.deadline)
 
         def _needs_observe(key: str, original) -> bool:
@@ -817,6 +805,7 @@ class RecoveryPendingIndex:
                     continue
                 audited.append((key, original[0], original[1]))
             # 仅在全页无新增/变更/异常且未到 EOF 时推进内存游标，免除每页 SQLite 写事务。
+            check_io_deadline(self.deadline)
             if scan:
                 _set_inproc_scan_cursor(
                     self.path, database_identity, kind, directory_identity, next_cookie, pass_stamp, db_marker,
@@ -844,6 +833,7 @@ class RecoveryPendingIndex:
             # 规范写者持同一把独占锁，单条有界 SELECT 即可取得各键的当前版本。
             current_rows = self._page_entries(db, kind, known)
             for key, original in known.items():
+                check_io_deadline(self.deadline)
                 current_row = current_rows.get(key)
                 if original != current_row or (original is None and not new_row_safe):
                     continue
@@ -882,6 +872,7 @@ class RecoveryPendingIndex:
             rows = db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
                               "AND request_id>? ORDER BY request_id LIMIT ?", (kind, after, count)).fetchall()
             if len(rows) < count and after:
+                check_io_deadline(self.deadline)
                 rows += db.execute("SELECT request_id,version FROM entries WHERE kind=? AND pending=1 "
                                    "AND request_id<=? ORDER BY request_id LIMIT ?",
                                    (kind, after, count-len(rows))).fetchall()

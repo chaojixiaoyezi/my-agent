@@ -405,13 +405,22 @@ def test_cold_directory_replacement_during_enumeration_fails_closed(
             swapped = True
         return real_scandir(target)
 
-    monkeypatch.setattr(retention.os, 'scandir', racing_scandir)
     if operation == 'lookup':
+        monkeypatch.setattr(retention.os, 'scandir', racing_scandir)
         with pytest.raises(DataCorruptionError, match='runtime_archive_symlink'):
             retention.lookup_runtime_file(paths, 'client_outbox', 'published.json')
     else:
+        original_page = retention.directory_page
+
+        def racing_page(root, parts, *args):
+            if parts == ('archive', 'client_outbox'):
+                with racing_scandir(cold):
+                    pass
+            return original_page(root, parts, *args)
+
+        monkeypatch.setattr(retention, 'directory_page', racing_page)
         reports = _archive(paths, 'client_outbox')
-        assert any(report['errors'] for report in reports)
+        assert swapped and any(report['errors'] for report in reports)
         assert newer is not None and newer.exists() and not index.exists()
         assert not _rebuild_temporary_files(paths)
 
@@ -474,24 +483,21 @@ def test_month_replacement_during_file_enumeration_never_publishes_partial_index
     _remove_family(index)
     newer = _outbox(paths, 'newer', updated_at=2)
     month = paths.root / 'archive/client_outbox/197001'
-    identity = month.stat()
     saved = month.with_name('197001-saved')
     empty = tmp_path / 'empty-month'
     empty.mkdir()
-    real_scandir = os.scandir
+    original_page = retention.directory_page
     swapped = False
 
-    def replace_before_file_scan(target):
+    def replace_before_file_page(root, parts, *args):
         nonlocal swapped
-        is_month = (os.path.samestat(os.fstat(target), identity)
-                    if isinstance(target, int) else Path(target) == month)
-        if is_month and not swapped:
+        if parts == ('archive', 'client_outbox', '197001') and not swapped:
             month.rename(saved)
             month.symlink_to(empty, target_is_directory=True)
             swapped = True
-        return real_scandir(target)
+        return original_page(root, parts, *args)
 
-    monkeypatch.setattr(retention.os, 'scandir', replace_before_file_scan)
+    monkeypatch.setattr(retention, 'directory_page', replace_before_file_page)
     with caplog.at_level(logging.WARNING, logger=retention.__name__):
         reports = _archive(paths, 'client_outbox')
     assert swapped and any(report['errors'] for report in reports)
@@ -576,16 +582,58 @@ def test_cold_directory_disappearance_during_rebuild_never_publishes_empty_index
     newer = _outbox(paths, 'newer', updated_at=2)
     cold = paths.root / 'archive/input_receipts'
     saved = cold.with_name('input_receipts-saved')
-    original_months = retention._cold_months
+    original_page = retention.directory_page
 
-    def disappear_before_months(gateway_paths, directory):
-        if directory == 'input_receipts' and cold.exists():
+    def disappear_before_parent_page(root, parts, *args):
+        if parts == ('archive', 'input_receipts') and cold.exists():
             cold.rename(saved)
-        return original_months(gateway_paths, directory)
+        return original_page(root, parts, *args)
 
-    monkeypatch.setattr(retention, '_cold_months', disappear_before_months)
+    monkeypatch.setattr(retention, 'directory_page', disappear_before_parent_page)
     reports = _archive(paths, 'client_outbox')
     assert any(report['errors'] for report in reports)
     assert not index.exists() and newer.exists()
     assert json.loads((saved / '197001/input-a.json').read_text()) == row.to_dict()
     assert not _rebuild_temporary_files(paths)
+
+
+def test_missing_sidecar_locator_advances_inside_large_cold_file(tmp_path, monkeypatch, runtime_index_link):
+    from contextlib import closing
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    kind, key = 'client_outbox', 'larger-than-slice'
+    hot = paths.root / kind / (key + '.json')
+    write_json_file_atomic(hot, {
+        'schema_version': 'tui_active_input_outbox.v3', 'entries': {}, 'updated_at': 1,
+        'annotation': 'original data ' * 700,
+    })
+    original = hot.read_bytes()
+    assert not any(report['errors'] for report in _archive(paths, kind))
+    index = paths.root / 'archive' / 'runtime-files.sqlite3'
+    draft = index.with_name('.runtime-files.sqlite3.rebuild-draft')
+    _remove_family(index)
+    observations = []
+    read = retention._read_rebuild_leaf
+
+    def observe_page(paths, parts, descriptor, entry, offset, allowance):
+        with closing(sqlite3.connect(draft, timeout=0.0)) as contender:
+            contender.execute('BEGIN IMMEDIATE')
+            contender.rollback()
+        observations.append(offset)
+        return read(paths, parts, descriptor, entry, offset, allowance)
+
+    monkeypatch.setattr(retention, '_read_rebuild_leaf', observe_page)
+    for _ in range(100):
+        report = retention.archive_terminal_slice(paths, directory=kind, before=100, max_entries=1,
+                                                  max_bytes=512, max_ms=1000)
+        assert not report['errors'] and report['bytes'] <= 512, report
+        if report['complete']:
+            break
+        if not index.exists():
+            assert draft.exists()
+    else:
+        pytest.fail('durable sidecar cursor did not finish')
+    assert observations == list(range(0, len(original), 512))
+    cold = retention.lookup_runtime_file(paths, kind, key + '.json')
+    assert cold.read_bytes() == original
+    assert len(runtime_index_link) == 1 and not draft.exists()

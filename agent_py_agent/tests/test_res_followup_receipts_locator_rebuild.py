@@ -301,6 +301,12 @@ def test_owner_maintenance_resumes_after_locator_loss_in_lock_retirement(tmp_pat
         position = tick(2_000_001 + offset)
         assert position.get('runtime_directory') is None and not position['complete']
         assert not index.exists()
-        position = tick(2_000_002 + offset)
-        assert position.get('runtime_directory') == 'archived_turn_locks'
+        for continued in range(1, len(LANE_BINDINGS) + 1):
+            position = tick(2_000_001 + offset + continued)
+            assert _cold_bytes(paths) == cold
+            if position.get('runtime_directory') == 'archived_turn_locks':
+                break
+            assert not position['complete']
+        else:
+            pytest.fail('原维护车道未在有界轮次内恢复封存定位器')
         assert _rows(index) == rows and _cold_bytes(paths) == cold
