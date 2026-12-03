@@ -6740,10 +6740,10 @@
       "description": "进程内分块完整性证明 LRU 缓存占用的最大内存字节上限（2 MiB）。"
     },
     {
-      "name": "BUSINESS_STREAM_PAGE_READ_ATTEMPTS",
+      "name": "BUSINESS_STREAM_PAGE_READ_ATTEMPT_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/business_event_stream.py",
       "value": 3,
-      "unit": "",
+      "unit": "个",
       "category": "重试",
       "description": "每页首次读取和两次短暂退避。队列和游标只在成功读页后推进。"
     },

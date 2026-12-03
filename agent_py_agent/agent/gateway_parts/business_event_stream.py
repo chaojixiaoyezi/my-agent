@@ -19,7 +19,7 @@ from ..plugin_host.schemas import validate_object
 
 BUSINESS_STREAM_MAX_PENDING_EVENTS = 128
 # 每页首次读取和两次短暂退避。队列和游标只在成功读页后推进。
-BUSINESS_STREAM_PAGE_READ_ATTEMPTS = 3
+BUSINESS_STREAM_PAGE_READ_ATTEMPT_COUNT = 3
 
 
 def _service(services, name, default=None):
@@ -81,7 +81,7 @@ class BusinessEventStream:
             'to_cursor': self._cursor, 'reset_required': True}, coverage='expired' if kind == 'cursor_expired' else 'partial')
 
     def _read_pending_page(self, limit):
-        attempts = BUSINESS_STREAM_PAGE_READ_ATTEMPTS
+        attempts = BUSINESS_STREAM_PAGE_READ_ATTEMPT_COUNT
         delay = self.heartbeat_seconds / 60
         while True:
             self._authorize()
