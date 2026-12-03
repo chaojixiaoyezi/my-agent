@@ -1375,21 +1375,21 @@ def _run_crash_subprocess(home_root: Path, script_body: str) -> subprocess.Compl
     return subprocess.run([sys.executable, "-c", script_body], env=env, capture_output=True, text=True, check=False)
 
 
-@pytest.mark.parametrize("kind", ["archive", "restore", "displace_publish", "evict", "remove", "rollback"])
+@pytest.mark.parametrize("kind", ["archive", "restore", "displace_publish", "evict", "retire", "remove", "rollback"])
 @pytest.mark.parametrize("crash_point", ["after_prepared", "after_move_before_commit"])
 def test_real_subprocess_crash_recovery_converges_for_all_six_transitions(
     tmp_path: Path, kind: str, crash_point: str
 ):
     home, store = _home_and_store(tmp_path)
     _publish_w1(store, "alpha", body=f"{BODY}\n\n# alpha-v1")
+    original = store.load_registry().skills["alpha"]
     if kind == "rollback":
-        v1 = store.load_registry().skills["alpha"]
         publish_learned_skill(
             store,
             PublishRequest(
                 replace(decision("alpha"), decision="update", update_target="alpha", body=f"{BODY}\n\n# alpha-v2"),
-                expected_revision=v1.revision,
-                expected_sha256=v1.sha256,
+                expected_revision=original.revision,
+                expected_sha256=original.sha256,
             ),
         )
     elif kind in {"restore", "evict"}:
@@ -1406,7 +1406,7 @@ from pathlib import Path
 from dataclasses import replace
 from agent_py_agent.agent.capability import skill_learning_store as store_mod
 from agent_py_agent.agent.capability.skill_learning_store import LearnedSkill, SkillLearningStore
-from agent_py_agent.agent.capability.skill_learning_publish import render_learned_skill
+from agent_py_agent.agent.capability.skill_learning_publish import _retire_third_strike_locked, render_learned_skill
 from agent_py_agent.agent.capability.skill_snapshot import skill_content_sha256
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.tests.test_wave7_autonomous_learning_closure import decision
@@ -1426,7 +1426,7 @@ def crashing_save(reg):
         if {kind!r} == "displace_publish" and phase == "moved":
             orig_save(reg)
             os._exit(77)
-        if {kind!r} in ("evict", "remove") and phase == "cleanup":
+        if {kind!r} in ("evict", "retire", "remove") and phase == "cleanup":
             orig_save(reg)
             os._exit(77)
     return orig_save(reg)
@@ -1452,7 +1452,9 @@ with store.state_lock():
     elif kind == "restore":
         store._transition_restore_locked(reg, "alpha", now=50.0)
     elif kind == "evict":
-        store._transition_evict_locked(reg, "alpha", now=50.0, block=True, block_family="fam-1")
+        store._transition_evict_locked(reg, "alpha", now=50.0, reason_code="idle_expired")
+    elif kind == "retire":
+        _retire_third_strike_locked(store, reg, reg.skills["alpha"], now=50.0)
     elif kind == "remove":
         store._transition_remove_locked(reg, "alpha", now=50.0)
     elif kind == "rollback":
@@ -1476,8 +1478,12 @@ with store.state_lock():
 
     # 使用全新 store 实例验证冷启恢复前向收敛：恢复后无 pending_operation，且 managed_records 恢复完整证据。
     fresh = SkillLearningStore.for_home(home)
-    report = fresh.recover_lifecycle()
+    pending = fresh.load_registry().pending_operation
+    assert pending is not None
+    # 给文件清理留出有界时间，本用例验证崩溃恢复结果，维护切片另有测试。
+    report = fresh.recover_lifecycle(batch_ms=5_000)
     assert report["remaining"] is False and report["completed"] is True
+    assert report["operation_id"] == pending["operation_id"] and "handoff" not in report
     recovered = fresh.load_registry()
     assert recovered.pending_operation is None
     _ = fresh.managed_records(recovered, include_archived=True)
@@ -1496,11 +1502,19 @@ with store.state_lock():
         assert not fresh.skill_path("alpha").exists()
         assert "gamma" in recovered.skills
         assert fresh.skill_path("gamma").is_file()
-    elif kind == "evict":
+    elif kind in {"evict", "retire"}:
+        # 闲置淘汰处理归档目录，第三击退场处理仍在役的版本并封禁名字和任务家族。
+        assert pending["kind"] == "evict"
+        assert pending["reason_code"] == ("third_strike_retire" if kind == "retire" else "idle_expired")
+        assert pending["phase"] == ("prepared" if crash_point == "after_prepared" else "cleanup")
         assert "alpha" not in recovered.skills
-        assert "alpha" in recovered.blocked_names
+        assert ("alpha" in recovered.blocked_names) == (kind == "retire")
+        family = original.maintenance["task_family_fingerprint"]
+        assert (family in recovered.blocked_task_families) == (kind == "retire")
+        assert not fresh.skill_path("alpha").exists()
         assert not fresh.archived_skill_path("alpha").exists()
         assert not (fresh.versions_dir / "alpha").exists()
+        assert not any(path.name.startswith("alpha-") for path in fresh.removed_dir.iterdir())
     elif kind == "remove":
         assert "alpha" not in recovered.skills
         assert not fresh.skill_path("alpha").exists()
