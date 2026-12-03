@@ -56,13 +56,18 @@ class MemoryBackend:
     def __init__(self, store):
         self.is_postgres, self.store = True, store
         self.lock, self.head, self.tenant = threading.RLock(), None, None
+        self.advisory_owner = None
+        self.lease_acquisitions = []
 
     # LLM: 同一事务绑定tenant，防续租线程与清单写入交错；不跳过tenant_session。
     # 函数用途: 提供生产租约助手实际调用的begin端口。
     @contextlib.contextmanager
     def begin(self):
         with self.lock:
-            yield self
+            try:
+                yield self
+            finally:
+                self.advisory_owner = self.tenant = None
 
     # LLM: 未识别SQL必须失败；只模拟本fixture用到的tenant、incarnation、版本与清单持久值。
     # 函数用途: 执行快照租约和增量清单的内存数据库端口。
@@ -70,8 +75,15 @@ class MemoryBackend:
         sql, value, count = str(statement), None, 0
         if sql.startswith("SELECT set_config"):
             self.tenant = params["t"]
+        elif sql == "SELECT pg_try_advisory_xact_lock(hashtextextended(:ref, 0))":
+            assert self.tenant is not None and self.advisory_owner is None
+            self.advisory_owner = params["ref"]
+            return SimpleNamespace(scalar_one=lambda: True)
         elif sql.startswith("INSERT INTO owner_snapshot_head"):
             assert params["tenant"] == self.tenant
+            owner_ref = f"{self.tenant}\x1f{params['kind']}\x1f{params['owner']}"
+            assert self.advisory_owner in (None, owner_ref)
+            self.lease_acquisitions.append(self.advisory_owner)
             assert self.head is None or self.head["expires"] <= time.monotonic()
             version = self.head["version"] if self.head else 0
             self.head = {"version": version, "inc": params["inc"], "expires": time.monotonic() + params["ttl"]}
@@ -112,18 +124,7 @@ class MemoryManifestStore(OwnerSnapshotStore):
     # 函数用途: Construct a snapshot store with a test-owned complete manifest.
     def __init__(self, client):
         self.rows = []
-        self.owner_lock_depth = 0
         super().__init__(MemoryBackend(self), client, OwnerObjectConfig("fixture"))
-
-    # LLM: Single-threaded test ownership replaces only the external advisory lock.
-    # 函数用途: Provide the database lock port without a PostgreSQL dependency.
-    @contextlib.contextmanager
-    def _owner_lock(self, *_args):
-        self.owner_lock_depth += 1
-        try:
-            yield
-        finally:
-            self.owner_lock_depth -= 1
 
     # LLM: A complete manifest is the authoritative fake DB state in every tested mode.
     # 函数用途: Read the current manifest without altering object counters.
@@ -144,6 +145,7 @@ def test_snapshot_counts(tmp_path, monkeypatch, slo_data, slo_report, mode):
     scenario = next(row for row in slo_data["scenarios"] if row["id"] == f"snapshot_{mode}")
     profile, client = scenario["load_profile"], ObjectClient()
     store = MemoryManifestStore(client)
+    backend = store._backend
     for index in range(profile["files"]):
         data = f"initial-{index}".encode()
         digest = hashlib.sha256(data).hexdigest()
@@ -159,7 +161,7 @@ def test_snapshot_counts(tmp_path, monkeypatch, slo_data, slo_report, mode):
     pool._snapshot_mode, pool._lease_ttl_seconds = mode, slo_data["fixture"]["condition_seconds"]
     pool._build_agent = lambda _message, home_root, _workspace: SimpleNamespace(
         home_root=home_root)
-    turn, lock_coverage, staged = [0], [], []
+    turn, staged = [0], []
     from agent_py_agent.agent import owner_object_store
 
     original_stage = owner_object_store.stage_and_hash
@@ -175,7 +177,9 @@ def test_snapshot_counts(tmp_path, monkeypatch, slo_data, slo_report, mode):
     def execute(agent, message, trace):
         from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
         home = resolve_owner_home(agent.home_root, OwnerIdentity.provider_user("feishu", message.owner_id)).home_dir
-        lock_coverage.append(store.owner_lock_depth > 0)
+        with backend.lock:
+            assert backend.tenant is None and backend.advisory_owner is None
+            assert backend.head["inc"] and backend.head["expires"] > time.monotonic()
         # 下载减少必须来自真实内容复用，不能把漏文件或旧内容算缓存命中。
         for index in range(profile['files']):
             expected = (f'turn-{turn[0] - 1}' if turn[0] and index < profile['changed_files']
@@ -194,8 +198,9 @@ def test_snapshot_counts(tmp_path, monkeypatch, slo_data, slo_report, mode):
                  TraceContext(f"{index + 1:032x}", f"{index + 1:016x}"))
         measurements.append({"downloaded": len(client.downloads) - before[0], "uploaded": len(client.uploads) - before[1],
                              "object_heads": len(client.heads) - before[2], "staged": len(staged) - before[3]})
-    assert lock_coverage == [mode != 'delta'] * profile['turns']
-    assert store.owner_lock_depth == 0
+    expected_lock = "tenant\x1fuser\x1fsynthetic" if mode != "delta" else None
+    assert backend.lease_acquisitions == [expected_lock] * profile["turns"]
+    assert backend.head["inc"] is None
     assert len(store.rows) == profile['files']
     for row in store.rows:
         index = int(Path(row.relative_path).stem.removeprefix('file-'))
@@ -204,7 +209,8 @@ def test_snapshot_counts(tmp_path, monkeypatch, slo_data, slo_report, mode):
         assert row.content_sha256 == hashlib.sha256(expected).hexdigest()
     report = slo_report(scenario["id"], profile, [], object_transfers=measurements,
         enumeration_complexity="O(F)", scope="scale_path_only", delta_api_available=callable(getattr(store, "checkout_delta", None)),
-        owner_lock_coverage=lock_coverage, all_manifest_contents_verified=True)
+        serialized_lease_acquisition=[ref is not None for ref in backend.lease_acquisitions],
+        all_manifest_contents_verified=True)
     require_target(callable(getattr(store, "checkout_delta", None)), report)
     require_target(measurements[0]['downloaded'] == profile['files'], report)
     require_target(measurements[-1]["downloaded"] <= scenario["targets"]["downloads_warm_max"], report)
