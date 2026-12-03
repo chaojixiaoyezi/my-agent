@@ -10,7 +10,7 @@ from pathlib import Path
 
 import pytest
 
-from agent_py_agent.agent.conversation import message_cursor
+from agent_py_agent.agent.conversation import message_cursor, message_cursor_slice, message_scan
 from agent_py_agent.agent.conversation.message_cursor_slice import read_after_slice
 from agent_py_agent.agent.io.cursor_cache import CursorCache
 from agent_py_agent.agent.memory_store.curator_inputs import CuratorMessageSource, _collect_messages
@@ -25,7 +25,9 @@ def budget(rows=128, *, size=8 * 1024 * 1024):
 @pytest.fixture(autouse=True)
 def fresh_hints(monkeypatch):
     from agent_py_agent.agent.memory_store import curator_inputs
-    monkeypatch.setattr("agent_py_agent.agent.conversation.message_cursor_slice.cache_entry_trustworthy", lambda stamp: True)
+    # 这些样本固定年龄，保留真实 FD、路径和原字节身份校验。
+    monkeypatch.setattr(message_cursor_slice, 'cache_entry_trustworthy', lambda stamp: True)
+    monkeypatch.setattr(message_scan, 'cache_entry_trustworthy', lambda stamp: True)
     monkeypatch.setattr(message_cursor, '_MESSAGE_CURSORS', CursorCache(32768))
     monkeypatch.setattr(curator_inputs, '_COLD_THREAD_EOF', CursorCache(16384))
     monkeypatch.setattr(curator_inputs, '_THREAD_DISCOVERY', CursorCache(16384))
@@ -81,7 +83,8 @@ def test_unusable_source_never_inherits_old_scan_coverage(tmp_path, monkeypatch,
         path.write_bytes(b'{broken}\n' + raw)
     else:
         # 粗时钟窗口即使所有stat字段相同也不得重用先前偏移。
-        monkeypatch.setattr('agent_py_agent.agent.conversation.message_cursor_slice.cache_entry_trustworthy', lambda stamp: False)
+        monkeypatch.setattr(message_cursor_slice, 'cache_entry_trustworthy', lambda stamp: False)
+        monkeypatch.setattr(message_scan, 'cache_entry_trustworthy', lambda stamp: False)
     if mutation != 'fresh_same_stat':
         settle_files([path])
     result = store.messages.after_slice_report(tid, after_message_id=rows[-2].message_id, limit=1, budget=budget(10))
@@ -450,9 +453,9 @@ def test_write_during_slice_discards_coverage_and_closes_reader(tmp_path, monkey
     real = message_cursor_slice._line
     outputs = []
     first = True
-    def pause(handle, scan_budget):
+    def pause(handle, scan_budget, **kwargs):
         nonlocal first
-        raw = real(handle, scan_budget)
+        raw = real(handle, scan_budget, **kwargs)
         if first:
             first = False
             entered.set()
@@ -534,12 +537,12 @@ def test_shared_atomic_allowance_is_once_for_entire_message_collection():
 
 def test_first_sample_with_recent_ctime_is_not_cached(tmp_path, monkeypatch):
     from agent_py_agent.agent.common.cache_freshness import cache_entry_trustworthy
-    from agent_py_agent.agent.conversation import message_cursor_slice
     from agent_py_agent.agent.io.cursor_cache import cursor_key
     store, tid, rows = make_messages(tmp_path, count=100)
     path = store.storage.message_path(tid)
     settle_files([path])
     monkeypatch.setattr(message_cursor_slice, 'cache_entry_trustworthy', cache_entry_trustworthy)
+    monkeypatch.setattr(message_scan, 'cache_entry_trustworthy', cache_entry_trustworthy)
     assert cache_entry_trustworthy(path.stat().st_mtime_ns)
     assert not cache_entry_trustworthy(path.stat().st_ctime_ns)
     first = store.messages.after_slice_report(tid, after_message_id=rows[-1].message_id, budget=budget(10))

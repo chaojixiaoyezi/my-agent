@@ -22,7 +22,11 @@ from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.json_io import locked_json_path
-from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    file_descriptor_change_ns,
+    file_identity_snapshot,
+)
 from ..io.cursor_cache import CursorCache, note_seen
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
 from . import transcript_generation
@@ -169,6 +173,10 @@ _pending_reads = _PendingReads()
 
 class MessageReadDeferred(Exception):
     """本片字节/时间未借到，不是损坏或EOF，原消费者可从同一位置续办。"""
+
+    def __init__(self, message="", *, reason=""):
+        super().__init__(message)
+        self.reason = reason
 
 
 @dataclass(frozen=True)
@@ -475,9 +483,26 @@ def _hot_fence_locked(path, handle, layout):
 
 def _metadata_hot_fence(path, handle):
     source = _descriptor_generation(handle)
-    if not _plain_hot_source(source) or _optional_hot_source(path) != source:
-        raise MessageReadDeferred("hot transcript path or descriptor changed")
-    return HotReadFence(source, manifest_stamp=_hot_manifest_stamp(path))
+    if source[-1] is None:
+        raise MessageReadDeferred("hot transcript descriptor change time is unavailable",
+                                  reason="source_identity_unavailable")
+    if not _plain_hot_source(source):
+        raise MessageReadDeferred("hot transcript descriptor is not regular single-link", reason="source_changed")
+    try:
+        located = _optional_hot_source(path)
+    except NoFollowPathError as exc:
+        raise MessageReadDeferred("hot transcript path identity could not be verified", reason="source_changed") from exc
+    if located != source:
+        raise MessageReadDeferred("hot transcript path or descriptor changed", reason="source_changed")
+    manifest_stamp = _hot_manifest_stamp(path)
+    # 路径快照使用另一个句柄，采样后原句柄仍可能发生等长改写。末次核对使用原句柄的同源时钟。
+    final = _descriptor_generation(handle)
+    if final[-1] is None:
+        raise MessageReadDeferred("hot transcript descriptor change time is unavailable",
+                                  reason="source_identity_unavailable")
+    if final != source:
+        raise MessageReadDeferred("hot transcript descriptor changed after path snapshot", reason="source_changed")
+    return HotReadFence(source, manifest_stamp=manifest_stamp)
 
 
 def _hot_manifest_stamp(path):

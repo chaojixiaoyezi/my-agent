@@ -243,8 +243,8 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
     # Reader 跨片保留前缀核验进度；取得完整快照前不发布消息定位提示或推进消费 ID。
     try:
         reader = TranscriptReader(path, read_budget=budget)
-    except MessageReadDeferred:
-        return MessageReadOutcome(partial=True, reason="slice_budget")
+    except MessageReadDeferred as exc:
+        return MessageReadOutcome(partial=True, reason=exc.reason or "slice_budget")
     with reader:
         fence = reader.opened_fence
         stamp = FileStamp(*fence.source[:5])
@@ -332,8 +332,8 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
             try:
                 current_layout = transcript_manifest(path, read_budget=budget)
                 current = hot_read_fence(path, reader.hot, reader.layout_id, previous=fence)
-            except MessageReadDeferred:
-                return MessageReadOutcome(partial=True, reason="source_changed")
+            except MessageReadDeferred as exc:
+                return MessageReadOutcome(partial=True, reason=exc.reason or "source_changed")
             if (reader.manifest != current_layout or directory != _cold_directory(reader)
                     or current.manifest_stamp != fence.manifest_stamp
                     or current.source != fence.source and not current.accepts(fence.source, fence.lineage)
