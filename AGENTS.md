@@ -58,13 +58,5 @@
 ## 五、文件树、门禁与交付收尾
 
 - **文档与目录**：增删改重要长期文件同步更新 `CODEBASE_TREE.md`；`scripts/check_doc_sync.py` 机械打卡硬门已退役，共享台账在主分支集成收尾时按需更新。
-- **远端提交前强制本地严格 Gate**（默认只跑与改动直接相关的 focused tests；仅累计改动约 10,000 行或用户要求时追加全仓 pytest）：
-  ```bash
-  python3 -m pytest <与改动直接相关的测试文件> -q --tb=short
-  ruff check agent_py_agent scripts
-  python3 scripts/check_import_boundaries.py --json
-  git diff --check
-  python3 scripts/check_clean_package.py .
-  ```
-  任一门禁失败默认不得推送或合入 `main`；推送 `main` 后跟踪线上 CI 至全绿（或明确标注 CI 未作为验收来源）；真实 LLM 验收逐项记录原需求编号、模型、请求 ID 与回执路径。
+- **验证原则（不做重复测试）**：只验证本次改动直接覆盖的行为与受影响调用点；已有可靠验证结果且代码未变的测试/检查不重复跑；本地不跑全仓 `pytest`（全仓留给 CI 或用户明确要求）；集成推远端前按 [DEVELOPMENT_RULES.md](docs/development/DEVELOPMENT_RULES.md) §11 一次跑齐仓库静态检查即可，推送 `main` 后跟踪线上 CI（或明示未作为验收来源）；真实 LLM 验收逐项登记需求编号、模型、请求 ID 与回执路径。
 - **安全边界与完成汇报**：不外泄明文密钥（最多报是否存在及长度），默认不自动执行高风险操作；每轮结束必须在末尾写 `建议下一步`（写清先做什么、原因、能否并行及风险边界）。

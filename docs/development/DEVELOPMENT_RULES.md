@@ -139,12 +139,13 @@
 
 ## 11. Pre-Commit Checklist / 提交前检查清单
 
-1. `python3 -m pytest <改动相关测试文件> -q --tb=short`（大改动 ~10,000 行或明确要求时补全仓 pytest）
-2. `ruff check agent_py_agent scripts`
-3. `python3 scripts/check_import_boundaries.py --json`
-4. `git diff --check`
-5. `python3 scripts/check_clean_package.py .`
-6. `python3 scripts/build_constants_catalog.py --check`（若有模块常数变动）
+> **不做重复测试**：只跑本次改动直接覆盖与受影响的定向测试；各分片已验证且无代码变动的单测不重跑；本地不跑全仓 `pytest`（全仓留给 CI 或用户明确要求）。仅在最终集成或推远端前一次核对以下仓库静态检查：
+
+- `ruff check agent_py_agent scripts`
+- `python3 scripts/check_import_boundaries.py --json`
+- `git diff --check`
+- `python3 scripts/check_clean_package.py .`
+- `python3 scripts/build_constants_catalog.py --check`（若有模块常数变动）
 
 ### 11.1 Subagent & Backend Config Ownership
 
