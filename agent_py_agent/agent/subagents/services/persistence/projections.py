@@ -33,6 +33,7 @@ from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
 
+from ....common.derived_record_facts import derived_metadata_scopes, derived_terminal_expired
 from ....common.json_io import (
     locked_json_path,
     read_json_object_report,
@@ -49,11 +50,7 @@ from ....common.nofollow_fs import (
 )
 from ....common.opaque_id import OpaqueIdError, validate_opaque_id
 from ....contracts.protocol_status import TOOL_STATUS_FAILED
-from ....local_storage.records import (
-    DERIVED_RECORD_TTL_SECONDS,
-    _derived_metadata_scopes,
-    derived_terminal_expired,
-)
+from ....local_storage.records import DERIVED_RECORD_TTL_SECONDS
 from ....user_space.home_indexes import (
     AgentIndexRef,
     RunIndexRef,
@@ -554,7 +551,7 @@ def _task_projection_expired(task, *, now: float | None = None):
     # 缺失字段不补None；真实声明的None通知状态仍按共享规则保守保留。
     missing = object()
     payload = {name: value for name in names if (value := getattr(task, name, missing)) is not missing}
-    if any(scope.get(key) for scope in _derived_metadata_scopes(payload)
+    if any(scope.get(key) for scope in derived_metadata_scopes(payload)
            for key in ("delivery_pending", "consume_pending", "callback_pending")):
         return False
     current = time.time() if now is None else float(now)

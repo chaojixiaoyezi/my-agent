@@ -23,11 +23,16 @@ from collections.abc import Collection
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from datetime import datetime, timezone
+from datetime import datetime
 from pathlib import Path
-from types import SimpleNamespace
 from typing import Any
 
+from ..common.derived_record_facts import (
+    derived_record_terminal,
+    derived_run_keys,
+    derived_terminal_expired,
+    derived_timestamp,
+)
 from ..common.json_io import (
     locked_json_path,
     shared_json_file_lock,
@@ -55,10 +60,6 @@ DERIVED_PRUNABLE_SOURCE_TYPES: frozenset[str] = frozenset({
 })
 # 已结束派生记录可保留的秒数，不凭年龄删除未结责任或权威记录。
 DERIVED_RECORD_TTL_SECONDS: float = 30.0 * 86400.0
-_DERIVED_TERMINAL_STATUSES = frozenset({
-    "done", "completed", "succeeded", "failed", "cancelled", "abandoned", "timeout",
-    "timed_out", "channel_error", "stopped", "dead_lettered", "ok", "error", "taken_over",
-})
 _DERIVED_PENDING_FILES_KEY = "derived_prune_pending_files"
 # 可重建维护投影版本，升级必须同时替换旧触发器，不能只沿用同名定义。
 _DERIVED_STEP_REVISION = "2"
@@ -66,78 +67,6 @@ _DERIVED_STEP_REVISION = "2"
 _DERIVED_FILE_CLEANUP_MAX_FILES = 1000
 # 每批派生文件清理的字节预算，首个大文件仍按原策略处理以免永久饥饿。
 _DERIVED_FILE_CLEANUP_MAX_BYTES = 8 * 1024 * 1024
-
-
-# LLM: 只认结构化终态与通知事实；未知/缺状态不推断结束，BLOCKED明确不在终态集合。
-# 函数用途: 判断派生快照已结束且没有待收口、待通知工作。
-def derived_record_terminal(metadata: dict[str, Any], *, source_type: str | None = None) -> bool:
-    status = metadata.get("status")
-    if not isinstance(status, str):
-        return False
-    # Gateway 前台回合可在后台工作仍登记时封存；原关联和通知判据继续保护活跃工作。
-    closed_gateway_turn = (source_type == "gateway_request" and status == "work_pending"
-                           and metadata.get("turn_phase") == "closed")
-    return ((closed_gateway_turn or status.strip().casefold() in _DERIVED_TERMINAL_STATUSES)
-            and not _derived_notification_pending(metadata))
-
-
-# LLM: 顶层及声明的有界结构化容器共用同一收口语义；未知通知状态保留，不从正文推断。
-# 函数用途: 保住待收口、唤醒和未送达的完成通知。
-def _derived_notification_pending(metadata):
-    return any(_derived_scope_pending(scope) for scope in _derived_metadata_scopes(metadata))
-
-
-# LLM: 只枚举七个声明容器；attributes/metadata内再读一层同名容器，不递归任意JSON或复制正文。
-# 函数用途: 共用收口、通知、唤醒及结构化身份的有界读取点。
-def _derived_metadata_scopes(metadata):
-    keys = ("attributes", "conversation_runtime", "closeout", "notification", "wake", "metadata", "scope")
-    yield metadata
-    for key in keys:
-        value = metadata.get(key)
-        if isinstance(value, dict):
-            yield value
-            if key in {"attributes", "metadata"}:
-                yield from (nested for name in keys if isinstance(nested := value.get(name), dict))
-
-
-# LLM: 别名复用原保守语义，三个收口字典含空对象均算欠账；空状态忽略，坏类型和未知非空状态保留。
-# 函数用途: 判断一层结构化元数据是否仍有通知或收口欠账。
-def _derived_scope_pending(metadata):
-    if any(isinstance(metadata.get(key), dict) for key in ("runtime_closeout_pending", "pending_closeout", "closeout_pending")):
-        return True
-    flags = ("runtime_closeout_pending", "pending_closeout", "closeout_pending", "completion_notice_pending",
-             "notification_pending", "notify_pending", "wake_pending", "completion_delivery_pending", "pending_completion_notification")
-    if any(metadata.get(key) for key in flags):
-        return True
-    for key in ("closeout_status", "notification_status", "completion_notification_status", "completion_delivery_status"):
-        if key in metadata and (not isinstance(metadata[key], str) or (metadata[key] and metadata[key] not in
-                                {"sent", "delivered", "consumed", "done", "completed", "acknowledged", "closed", "settled"})):
-            return True
-    return metadata.get("completion_notified") is False or metadata.get("parent_notified") is False
-
-
-# LLM: 0是旧结构的缺省时间而非1970年终态；bool、非有限数和坏时间不能赋予清理资格。
-# 函数用途: 读取可信的正数Unix时间。
-def _derived_timestamp(value):
-    try:
-        number = float(value) if not isinstance(value, bool) else 0.0
-    except (TypeError, ValueError, OverflowError):
-        return None
-    return number if math.isfinite(number) and number > 0 else None
-
-
-# LLM: 创建时间不是终态证明；只取完成/更新字段最新者，缺可信时间才用mtime，坏时间保守保留。
-# 函数用途: 判断可信终态是否已离开重建保留窗，不改变归档本身。
-def derived_terminal_expired(metadata, cutoff, fallback_timestamp=None, *, source_type: str | None = None):
-    if not derived_record_terminal(metadata, source_type=source_type):
-        return False
-    values = [metadata.get(key) for key in ("completed_at", "finished_at", "ended_at", "terminated_at", "settled_at",
-                                          "closed_at", "updated_at", "recorded_at", "timestamp")]
-    if any(isinstance(value, bool) or (value not in (None, 0, "") and _derived_timestamp(value) is None) for value in values):
-        return False
-    stamps = [stamp for value in values if (stamp := _derived_timestamp(value)) is not None]
-    latest = max(stamps) if stamps else _derived_timestamp(fallback_timestamp)
-    return latest is not None and latest < cutoff
 
 
 @dataclass(frozen=True)
@@ -703,59 +632,14 @@ def _resolve_local_store_owner(db_path: Path) -> Path | None:
     return parent.parent.resolve()
 
 
-# LLM: 不初始化owner、不建文件；复用规范路径投影及只读pin扫描，引用不完整时拒绝清理，执行上下文未知原样传播。
-# 函数用途: 按显式owner根目录收集正式记忆、候选、恢复与Compact的有效引用ID。
-def owner_protected_ref_ids(owner_root: Path, current: float) -> set[str]:
-    try:
-        from ..memory_store.retention_scan import current_retention_pins
-        from ..user_space.home_layout_v2 import (
-            _owner_memory_path_fields,
-            _owner_workspace_path_fields,
-        )
-
-        owner = Path(owner_root).resolve()
-        home = SimpleNamespace(owner_home_dir=owner, owner_retention_json=owner / "retention.json",
-            **_owner_memory_path_fields(owner / "memory"), **_owner_workspace_path_fields(owner))
-        direct_conv = owner / "conversations"
-        explicit_roots = (direct_conv,) if (direct_conv / "threads").exists() else ()
-        pins, complete = current_retention_pins(home, explicit_roots, [], now=datetime.fromtimestamp(current, timezone.utc))
-        if not complete:
-            raise OSError("MEMORY_RETENTION_PIN_SOURCE_UNREADABLE")
-        return _derived_owner_pin_ids(home, pins)
-    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
-        raise OSError("MEMORY_RETENTION_PIN_SOURCE_UNREADABLE") from exc
-
-
-# LLM: 不初始化owner、不建文件；支持全部四种规范owner数据库位置并复用owner_protected_ref_ids。
-# 函数用途: 从当前数据库所属owner收集正式记忆、候选、恢复与Compact的有效引用ID。
+# 函数用途: 从当前数据库所属 owner 读取引用证明，非规范库没有 owner 上下文。
 def _derived_owner_ref_ids(store, current):
     owner = _resolve_local_store_owner(store.db_path)
     if owner is None:
         return set()
+    from ..memory_store.retention_scan import owner_protected_ref_ids
+
     return owner_protected_ref_ids(owner, current)
-
-
-# LLM: 只补当前owner内已被原pin扫描保护的恢复根身份，不读pin声明的任意外部文件，不从目录名猜ID。
-# 函数用途: 合并显式来源引用及活跃/受引用恢复任务的结构化ID。
-def _derived_owner_pin_ids(home, pins):
-    from ..conversation.workspace_paths import canonical_task_root
-    from ..memory_store.retention_scan import _pin_object
-
-    ids = set(pins.ids)
-    for root in pins.paths:
-        if not root.is_relative_to(home.owner_home_dir):
-            continue
-        state = root / "work" / "state.json"
-        try:
-            payload = _pin_object(state)
-        except (FileNotFoundError, NotADirectoryError):
-            # 规范任务根可以是从未建过work/的无状态任务目录（tasks/<日>/<名>），它没有运行身份可补；
-            # 只有work/已存在而state缺失（写入中或被破坏）才按引用不完整拒绝清理。
-            if canonical_task_root(home.owner_home_dir, root) is not None and (root / "work").exists():
-                raise
-            continue
-        ids.update(_derived_run_keys({"source_id": ""}, payload))
-    return ids
 
 
 # LLM: 只携带本批不可变条件，不保存正文、连接或当前提交门的来源。
@@ -962,19 +846,10 @@ def _derived_metadata(row):
     return metadata if isinstance(metadata, dict) else None
 
 
-# LLM: 根/父运行及root_task_id/parent_task_id共用有界容器读取点；同根活跃项保护旧兄弟，不增加删除权。
-# 函数用途: 从各层结构化元数据提取运行/任务/请求关联键。
-def _derived_run_keys(row, metadata):
-    keys = ("source_id", "run_id", "task_id", "request_id", "root_id", "parent_id",
-            "root_run_id", "parent_run_id", "root_task_id", "parent_task_id")
-    values = [row["source_id"], *(scope.get(key) for scope in _derived_metadata_scopes(metadata or {}) for key in keys)]
-    return {value.strip() for value in values if isinstance(value, str) and value.strip()}
-
-
 # LLM: 显式记录和源引用永远优先，使用与活跃组相同的结构化ID全集；不搜索正文。
 # 函数用途: 判断Compact、恢复或记忆候选是否保护这条派生记录。
 def _derived_referenced(row, metadata, plan):
-    return row["id"] in plan.protected_records or bool(_derived_run_keys(row, metadata) & plan.protected_sources)
+    return row["id"] in plan.protected_records or bool(derived_run_keys(metadata, source_id=row["source_id"]) & plan.protected_sources)
 
 
 # LLM: 九类来源一律要求明确终态，包括gateway_event；缺状态与挂起事实都保留。
@@ -1001,7 +876,7 @@ def _derived_protected_groups(conn, plan):
     sql = "SELECT id,source_id,source_type,metadata_json FROM records WHERE source_type IN (" + ",".join("?" for _ in sources) + ")"
     for row in conn.execute(sql, sources):
         metadata = _derived_metadata(row)
-        keys = _derived_run_keys(row, metadata)
+        keys = derived_run_keys(metadata, source_id=row["source_id"])
         if not keys:
             continue
         root = _derived_group_root(parents, next(iter(keys)))
@@ -1016,7 +891,7 @@ def _derived_protected_groups(conn, plan):
 # LLM: 行updated_at提供数据库更新时间兜底；created_at只限制行本身年龄，不能代替终态时间或状态。
 # 函数用途: 检查数据库记录和事件本身均已老于截止时间。
 def _derived_row_expired(row, metadata, cutoff):
-    row_times = [_derived_timestamp(row[key]) for key in ("created_at", "updated_at")]
+    row_times = [derived_timestamp(row[key]) for key in ("created_at", "updated_at")]
     if any(stamp is None or stamp >= cutoff for stamp in row_times):
         return False
     return derived_terminal_expired(metadata, cutoff, row["updated_at"], source_type=row["source_type"])
@@ -1034,7 +909,7 @@ def _derived_candidates(conn, plan):
     selected = []
     for row in conn.execute(sql, [*sources, plan.cutoff]):
         metadata = _derived_metadata(row)
-        keys = _derived_run_keys(row, metadata)
+        keys = derived_run_keys(metadata, source_id=row["source_id"])
         if any(_derived_group_root(parents, key) in blocked for key in keys):
             continue
         if not _derived_state_safe(row, metadata) or _derived_referenced(row, metadata, plan):
@@ -1169,7 +1044,7 @@ def _derived_delete_batch(store, conn, plan, snapshots):
         if row["id"] not in current_ids or not _derived_delete_row(store, conn, row, has_fts_table):
             continue
         metadata = _derived_metadata(row) or {}
-        pending.extend(_derived_pending_entries_for_row(store, row, sorted(_derived_run_keys(row, metadata))))
+        pending.extend(_derived_pending_entries_for_row(store, row, sorted(derived_run_keys(metadata, source_id=row["source_id"]))))
         deleted.append(row["id"])
     _derived_write_pending(conn, pending)
     return deleted
@@ -1324,7 +1199,7 @@ def _derived_step_index_row(store, conn, row, plan):
     if row["source_type"] not in DERIVED_PRUNABLE_SOURCE_TYPES:
         return
     metadata = _derived_metadata(row)
-    keys = sorted(_derived_run_keys(row, metadata))
+    keys = sorted(derived_run_keys(metadata, source_id=row["source_id"]))
     if not keys:
         return
     root, unsafe, weight = _derived_step_root(conn, keys[0])
@@ -1467,7 +1342,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
                 job["position"] = row["scan_id"]
                 result["scanned"] += 1
                 metadata = _derived_metadata(row)
-                keys = _derived_run_keys(row, metadata)
+                keys = derived_run_keys(metadata, source_id=row["source_id"])
                 if (not plan.limit or row["source_type"] not in plan.sources or not _derived_state_safe(row, metadata)
                         or _derived_referenced(row, metadata, plan) or not _derived_row_expired(row, metadata, job["cutoff"])
                         or any(_derived_step_root(conn, key, create=False)[1] for key in keys)):

@@ -33,10 +33,12 @@ from ..common.json_io import _sync_parent_directory, locked_json_path
 from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
+from ..user_space.home_layout_v2 import real_owner_directory
 from .event_segment_proofs import (
     EVENT_SEGMENT_VERIFY_KEY,
     EventSegmentCorrupt,
     LocalEventsDeletionVetoed,
+    events_daily_has_segments,
     expire_quarantined_segments,
     quarantine_segment,
     quarantined_segments_due,
@@ -58,6 +60,30 @@ from .search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
 
 if TYPE_CHECKING:
     from ..user_space.storage_lanes import StorageLaneRequest
+
+# LLM: 缺库的事件目录只归固定 local.db 候选，不能给 legacy sqlite3 误建新库。
+# 函数用途: 发现真实数据库、活动事件文件或显式纳入的只含封存段目录。
+def local_store_candidate_exists(
+    home: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False,
+) -> bool:
+    if (not real_owner_directory(home, path.parent) or path.is_symlink()
+            or (path.parent / "files").is_symlink()):
+        return False
+    if include_event_files:
+        event_path = path.parent / "events.jsonl"
+        if event_path.is_symlink() or (event_path.exists() and not event_path.is_file()):
+            return False
+        if path.exists() and not path.is_file():
+            return False
+        if include_segment_only_dirs:
+            segment_dir = event_segments_dir(event_path)
+            if segment_dir.is_symlink():
+                return False
+            if path.name == "local.db" and not (path.is_file() or event_path.is_file()):
+                return events_daily_has_segments(segment_dir)
+        return path.is_file() or (path.name == "local.db" and event_path.is_file())
+    return path.is_file()
+
 
 _EVENTS_PRUNE_PENDING_KEY = "events_prune_pending_ids"
 STEADY_STATE_EVENTS_KEEP_LAST = 20000
@@ -615,7 +641,6 @@ def _local_events_advance(
 
 
 def _local_events_database_page(request, cursor, budget, receipt):
-    from ..user_space.owner_maintenance import _local_store_candidate_exists
     from ..user_space.storage_lanes import (
         STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT,
         _real_directory,
@@ -653,7 +678,7 @@ def _local_events_database_page(request, cursor, budget, receipt):
                 continue
             path = home.joinpath(*parts, scope, "local_store", "local.db")
         try:
-            exists = _local_store_candidate_exists(home, path, include_event_files=True)
+            exists = local_store_candidate_exists(home, path, include_event_files=True)
         except OSError:
             cursor["cycle_pending"] = True
             if len(receipt["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:

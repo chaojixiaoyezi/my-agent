@@ -31,6 +31,7 @@ from ..memory_store.candidate_index_repair import (
 )
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
 from .home_layout import MyAgentHomePaths
+from .home_layout_v2 import real_owner_directory
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
 from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 
@@ -585,7 +586,7 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
 
 
 def _prune_local_store_derived_records(home: Path, *, now: datetime, cursor=None) -> dict[str, Any]:
-    from ..local_storage.records import owner_protected_ref_ids
+    from ..memory_store.retention_scan import owner_protected_ref_ids
 
     paths, errors = _local_store_database_paths(Path(home))
     if not paths:
@@ -636,49 +637,24 @@ def _prune_derived_store(db_path: Path, *, now: datetime, protected_refs=None) -
 def _local_store_database_paths(
     home: Path, *, include_event_files: bool = False, include_segment_only_dirs: bool = False,
 ) -> tuple[list[Path], list[dict[str, str]]]:
+    from ..local_storage.maintenance import local_store_candidate_exists
+
     candidates = [home / name for name in ("data/local_store.sqlite3", "data/local_store/local.db", "local_store/local.db")]
     workspaces = home / "workspace" / "runtime" / "workspaces"
     result, errors = [], []
     try:
-        if _real_owner_directory(home, workspaces):
+        if real_owner_directory(home, workspaces):
             candidates.extend(path / "local_store" / "local.db" for path in sorted(workspaces.iterdir()))
     except OSError as exc:
         errors.append({"source": "workspace_scan", "error_type": type(exc).__name__})
     for path in dict.fromkeys(candidates):
         try:
-            if _local_store_candidate_exists(home, path, include_event_files=include_event_files,
+            if local_store_candidate_exists(home, path, include_event_files=include_event_files,
                                              include_segment_only_dirs=include_segment_only_dirs):
                 result.append(path)
         except OSError as exc:
             errors.append({"source": str(path.relative_to(home)), "error_type": type(exc).__name__})
     return result, errors
-
-
-# LLM: 缺库的事件目录只归固定 local.db 候选，不能给 legacy sqlite3 误建新库。
-# 函数用途: 发现真实数据库、活动事件文件或显式纳入的只含封存段目录。
-def _local_store_candidate_exists(
-    home: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False,
-) -> bool:
-    if (not _real_owner_directory(home, path.parent) or path.is_symlink()
-            or (path.parent / "files").is_symlink()):
-        return False
-    if include_event_files:
-        event_path = path.parent / "events.jsonl"
-        if event_path.is_symlink() or (event_path.exists() and not event_path.is_file()):
-            return False
-        if path.exists() and not path.is_file():
-            return False
-        if include_segment_only_dirs:
-            from ..local_storage.event_segment_proofs import events_daily_has_segments
-            from ..local_storage.events import event_segments_dir
-
-            segment_dir = event_segments_dir(event_path)
-            if segment_dir.is_symlink():
-                return False
-            if path.name == "local.db" and not (path.is_file() or event_path.is_file()):
-                return events_daily_has_segments(segment_dir)
-        return path.is_file() or (path.name == "local.db" and event_path.is_file())
-    return path.is_file()
 
 
 # LLM: caller已持原maintenance锁；仍写原唯一schema/状态口径，不把局部成功变成新许可或第二账。
@@ -1178,21 +1154,6 @@ def _maintain_event_store(
                 "side_effects_unknown": True, "counts_complete": False}
 
 
-# LLM: Home为可信根，候选必须在同一owner内且每级都是真实目录；不跟随符号链接到别的owner或任意外置库。
-# 函数用途: 由可信home或owner根排除目录别名、越界和缺失目录，不创建维护目标。
-def _real_owner_directory(home: MyAgentHomePaths | Path, directory: Path) -> bool:
-    current = Path(getattr(home, "owner_home_dir", home))
-    try:
-        parts = directory.relative_to(current).parts
-    except ValueError:
-        return False
-    for part in parts:
-        current = current / part
-        if current.is_symlink():
-            return False
-    return directory.is_dir()
-
-
 # LLM: 无效间隔沿原每日默认，0仍表示禁用维护；不改变原配置口径。
 # 函数用途: 解析非负维护间隔。
 def _positive_interval(value: object) -> int:
@@ -1478,7 +1439,7 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
     if not _canonical_owner_home(home):
         return None
     path = Path(home.owner_memory_candidates_jsonl)
-    if not _real_owner_directory(home, path.parent):
+    if not real_owner_directory(home.owner_home_dir, path.parent):
         return None
     try:
         try:
@@ -1965,9 +1926,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     paths = gateway_paths_from_root(root)
 
     def runtime_directory_pending(name):
-        return (_real_owner_directory(home, paths.root / name)
+        return (real_owner_directory(home.owner_home_dir, paths.root / name)
                 or not (paths.root / 'archive' / 'runtime-files.sqlite3').is_file()
-                and _real_owner_directory(home, paths.root / 'archive' / name))
+                and real_owner_directory(home.owner_home_dir, paths.root / 'archive' / name))
 
     # LLM: 只扫描元数据，沿原quota锁非阻塞获取，避免maintenance→quota与既有quota→JSON锁序死锁。
     # 函数用途: 把有界配额对账的真实位置和完成事实交给原维护状态。
@@ -2057,13 +2018,13 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 position.update(runtime_directory='client_outbox', complete=False)
                 complete = False
             return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': report['bytes']}
-        safe_terminal = _real_owner_directory(home, paths.terminal)
+        safe_terminal = real_owner_directory(home.owner_home_dir, paths.terminal)
         archive = paths.root / 'archive'
         manifest = archive / 'receipts-manifest.json'
-        safe_archive = (_real_owner_directory(home, archive) and manifest.is_file() and not manifest.is_symlink())
+        safe_archive = (real_owner_directory(home.owner_home_dir, archive) and manifest.is_file() and not manifest.is_symlink())
         # 活跃续点独立于可选 locator 草稿清理。终态目录被删时仍沿原锁清掉已失效的计费副本。
-        safe_capture = (_real_owner_directory(home, archive)
-                        and _real_owner_directory(home, home.owner_home_dir.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)))
+        safe_capture = (real_owner_directory(home.owner_home_dir, archive)
+                        and real_owner_directory(home.owner_home_dir, home.owner_home_dir.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)))
         if not (safe_terminal or safe_archive or safe_capture):
             runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
@@ -2115,7 +2076,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             elif runtime_pending:
                 position.update(runtime_directory='input_receipts', complete=False)
                 complete = False
-            if staging.enabled and _real_owner_directory(home, archive / 'receipt-locator-staging'):
+            if staging.enabled and real_owner_directory(home.owner_home_dir, archive / 'receipt-locator-staging'):
                 position.update(after_staging=position.get('runtime_directory'),
                                 runtime_directory='receipt_locator_staging', complete=False)
                 complete = False

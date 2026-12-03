@@ -16,12 +16,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 
+from ..common.derived_record_facts import derived_notification_pending, derived_terminal_expired
 from ..local_storage.diagnostics import local_store_stage
-from ..local_storage.records import (
-    DERIVED_RECORD_TTL_SECONDS,
-    _derived_notification_pending,
-    derived_terminal_expired,
-)
+from ..local_storage.records import DERIVED_RECORD_TTL_SECONDS
 from ..runtime_errors import runtime_error_report
 
 if TYPE_CHECKING:
@@ -134,7 +131,7 @@ def _gateway_payload_metadata(context: _GatewayPayloadRenderContext) -> dict:
         metadata["turn_phase"] = turn_phase
         if "completed_at" in payload:
             metadata["completed_at"] = payload["completed_at"]
-        if _derived_notification_pending(payload):
+        if derived_notification_pending(payload):
             metadata["completion_notice_pending"] = True
     conversation_runtime = _gateway_conversation_runtime(
         payload,

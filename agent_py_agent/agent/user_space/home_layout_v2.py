@@ -7,6 +7,7 @@ from __future__ import annotations
 
 from datetime import datetime, timezone
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any
 
 from .owner_policy_seed_payloads import (
@@ -206,11 +207,34 @@ def _shared_path_fields(home: Path) -> dict[str, Path]:
 
 def _owner_path_fields(home: Path) -> dict[str, Path]:
     owners_dir = home / "owners"
-    owner_home_dir = owners_dir / "local" / "main"
-    owner_memory_dir = owner_home_dir / "memory"
     return {
         "owners_dir": owners_dir,
         "local_owners_dir": owners_dir / "local",
+        **_owner_root_path_fields(owners_dir / "local" / "main"),
+    }
+
+
+def owner_retention_view(owner_root: Path) -> SimpleNamespace:
+    """从可信 owner 根读取路径布局，供只读引用扫描使用。"""
+    return SimpleNamespace(**_owner_root_path_fields(owner_root))
+
+
+def real_owner_directory(owner_root: str | Path, directory: Path) -> bool:
+    """只接受可信 owner 根内的真实目录，拒绝子路径中的符号链接。"""
+    current = Path(owner_root)
+    try:
+        parts = directory.relative_to(current).parts
+    except ValueError:
+        return False
+    for part in parts:
+        current = current / part
+        if current.is_symlink():
+            return False
+    return directory.is_dir()
+
+
+def _owner_root_path_fields(owner_home_dir: Path) -> dict[str, Path]:
+    return {
         "owner_home_dir": owner_home_dir,
         "owner_soul_md": owner_home_dir / "SOUL.md",
         "owner_user_md": owner_home_dir / "USER.md",
@@ -224,7 +248,7 @@ def _owner_path_fields(home: Path) -> dict[str, Path]:
         "owner_skill_policy_json": owner_home_dir / "skill_policy.json",
         "owner_tool_policy_json": owner_home_dir / "tool_policy.json",
         "owner_sessions_dir": owner_home_dir / "sessions",
-        **_owner_memory_path_fields(owner_memory_dir),
+        **_owner_memory_path_fields(owner_home_dir / "memory"),
         **_owner_workspace_path_fields(owner_home_dir),
     }
 
@@ -329,4 +353,7 @@ def _schema_version_payload() -> dict[str, object]:
     }
 
 
-__all__ = ["owner_navigation_seeds", "v2_home_directories", "v2_home_path_fields", "v2_seed_files", "v2_seed_jsons"]
+__all__ = [
+    "owner_navigation_seeds", "owner_retention_view", "real_owner_directory",
+    "v2_home_directories", "v2_home_path_fields", "v2_seed_files", "v2_seed_jsons",
+]

@@ -595,7 +595,7 @@ def test_r2_fts_delete_failure_rolls_back_savepoint_and_keeps_body(tmp_path):
 # 函数用途: 防止长寿任务被创建时间误判为过期。
 @pytest.mark.parametrize("fallback", [None, NOW])
 def test_r2_created_at_alone_does_not_expire_terminal_metadata(fallback):
-    from agent_py_agent.agent.local_storage.records import derived_terminal_expired
+    from agent_py_agent.agent.common.derived_record_facts import derived_terminal_expired
 
     assert not derived_terminal_expired({"status": "done", "created_at": CUTOFF - 1}, CUTOFF, fallback)
 
@@ -604,7 +604,7 @@ def test_r2_created_at_alone_does_not_expire_terminal_metadata(fallback):
 # 函数用途: 保护刚结束或刚更新的老任务。
 @pytest.mark.parametrize("key", ["finished_at", "terminated_at", "settled_at", "closed_at", "recorded_at", "timestamp"])
 def test_r2_recent_terminal_time_alias_overrides_old_creation(key):
-    from agent_py_agent.agent.local_storage.records import derived_terminal_expired
+    from agent_py_agent.agent.common.derived_record_facts import derived_terminal_expired
 
     assert not derived_terminal_expired({"status": "done", "created_at": 1, key: NOW}, CUTOFF, CUTOFF - 1)
 
@@ -1127,7 +1127,6 @@ def _complete_reference_projection(case):
 
 
 def _source_failure(monkeypatch, case, timing, error=None):
-    from agent_py_agent.agent.local_storage import records
     from agent_py_agent.agent.memory_store import retention_scan
 
     original_read = retention_scan._pin_object
@@ -1144,7 +1143,7 @@ def _source_failure(monkeypatch, case, timing, error=None):
         monkeypatch.setattr(retention_scan, '_pin_object', read)
     else:
         name = 'owner_protected_ref_ids' if timing == 'later' else '_derived_owner_pin_ids'
-        original_collect = getattr(records, name)
+        original_collect = getattr(retention_scan, name)
 
         # 阶段包装只限定真实读取器的故障窗口；报告、pins 和维护游标均由原实现生成。
         def collect(*args, **kwargs):
@@ -1152,7 +1151,7 @@ def _source_failure(monkeypatch, case, timing, error=None):
                 patch.setattr(retention_scan, '_pin_object', read)
                 return original_collect(*args, **kwargs)
 
-        monkeypatch.setattr(records, name, collect)
+        monkeypatch.setattr(retention_scan, name, collect)
     return calls
 
 

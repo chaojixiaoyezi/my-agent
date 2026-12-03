@@ -642,7 +642,7 @@ def test_projection_completion_survives_quota_continuation_and_new_deletion_proo
 def test_derived_reference_pause_preserves_existing_store_cursor(tmp_path, monkeypatch):
     from datetime import datetime, timezone
 
-    from agent_py_agent.agent.local_storage import records
+    from agent_py_agent.agent.memory_store import retention_scan
     from agent_py_agent.agent.user_space import owner_maintenance as maintenance
 
     root = tmp_path / "owner"
@@ -651,7 +651,7 @@ def test_derived_reference_pause_preserves_existing_store_cursor(tmp_path, monke
     failure = OSError("reference source temporarily unavailable")
     def paused(*args):
         raise failure
-    monkeypatch.setattr(records, "owner_protected_ref_ids", paused)
+    monkeypatch.setattr(retention_scan, "owner_protected_ref_ids", paused)
     cursor = {"after": "db-7.sqlite3", "pending": [], "mode": "all"}
     report = maintenance._prune_local_store_derived_records(root, now=datetime.now(timezone.utc), cursor=cursor)
     assert report["partial"] and report["executed"] is False

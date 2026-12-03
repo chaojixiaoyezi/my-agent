@@ -15,7 +15,6 @@ import pytest
 
 from agent_py_agent.agent.common.json_io import write_private_json_file_atomic
 from agent_py_agent.agent.conversation.models import ConversationThread
-from agent_py_agent.agent.local_storage.records import owner_protected_ref_ids
 from agent_py_agent.agent.memory_store import retention_apply as apply
 from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
@@ -114,6 +113,30 @@ def _set_policy(home, **updates):
     payload = json.loads(path.read_text(encoding="utf-8"))
     payload.update(updates)
     path.write_text(json.dumps(payload, sort_keys=True), encoding="utf-8")
+
+
+def test_owner_reference_lookup_resumes_and_uses_the_exact_owner_root(tmp_path, clock):
+    home, _ = _owner(tmp_path)
+    _thread(home, "protected", refs=("protected-record",))
+    root = home.owner_home_dir
+
+    for index in range(128):
+        budget = budgets.RetentionScanBudget(max_entries=8, max_bytes=8 * 1024 * 1024, deadline=1)
+        try:
+            refs = scan.owner_protected_ref_ids(root, NOW.timestamp(), scan_budget=budget)
+        except OSError as exc:
+            assert "MEMORY_RETENTION_PIN_SCAN_PENDING" in str(exc)
+            continue
+        assert index > 0
+        assert "protected-record" in refs
+        break
+    else:
+        pytest.fail("owner 引用扫描未能按原预算续完")
+
+    missing = tmp_path / "missing-owner"
+    with pytest.raises(OSError, match="MEMORY_RETENTION_POLICY_MISSING"):
+        scan.owner_protected_ref_ids(missing, NOW.timestamp())
+    assert not missing.exists()
 
 
 # 投影每次打开该来源前都先推进其mtime：该单元每次读取尝试都必然撞上代次变化；同时按路径计数打开次数。
@@ -285,7 +308,7 @@ def test_hot_references_and_post_read_additions_are_never_deleted(tmp_path, monk
         pins, complete = scan.current_retention_pins(case.home, (), errors, now=NOW)
         assert not complete and not pins.complete and not errors
     with pytest.raises(OSError, match="MEMORY_RETENTION_PIN_SOURCE_UNREADABLE"):
-        owner_protected_ref_ids(Path(case.home.owner_home_dir), NOW.timestamp())
+        scan.owner_protected_ref_ids(Path(case.home.owner_home_dir), NOW.timestamp())
     report = apply.execute_retention_plan(home=case.home, candidates=case.service.candidates, plan=case.plan,
                                           now=NOW, allowed_external_roots=case.service.conversation_roots)
     assert [action.status for action in report.actions if action.category == "conversation"] == ["not_started"]

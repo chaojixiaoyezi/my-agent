@@ -31,6 +31,7 @@ from typing import Any, Literal
 from ..audit.paths import audit_segment_day, audit_segment_paths
 from ..common import cache_capacity
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.derived_record_facts import derived_run_keys, derived_terminal_expired
 from ..common.json_io import locked_json_path, read_json_object_report, read_jsonl_objects_report
 from ..common.log_redaction import redact_sensitive_text
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
@@ -44,8 +45,8 @@ from ..conversation.store_io import (
 )
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.workspace_paths import canonical_task_root, durable_work_root
-from ..local_storage.records import derived_terminal_expired
 from ..user_space.directory_paging import directory_page
+from ..user_space.home_layout_v2 import owner_retention_view
 from ..user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES
 from . import candidate_node_maintenance, reference_pins, retention_scan_budget
 from .candidate_ledger import (
@@ -5736,6 +5737,52 @@ def current_retention_pins(home: object, roots: tuple[Path, ...], errors: list[M
                 _retire_pin_build(snapshot, retired)
         for old in retired:
             old.close()
+
+
+def owner_protected_ref_ids(
+    owner_root: Path, current: float, *, scan_budget: RetentionScanBudget | None = None,
+) -> set[str]:
+    """通过规范留存投影读取保护 ID，扫描未完成或来源未知时延期清理。"""
+    try:
+        home = owner_retention_view(Path(owner_root).resolve())
+        errors: list[MemoryRetentionError] = []
+        pins, complete = current_retention_pins(
+            home, (), errors, now=datetime.fromtimestamp(current, timezone.utc), scan_budget=scan_budget,
+        )
+        if complete:
+            return _derived_owner_pin_ids(home, pins)
+    except (OSError, ValueError, TypeError, KeyError, IndexError) as exc:
+        detail = redact_sensitive_text(str(exc))[:200]
+        raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({type(exc).__name__}: {detail}): "
+                      "本次未清理，请核对引用来源后继续维护。") from exc
+    if errors:
+        error = errors[0]
+        source = redact_sensitive_text(error.message)[:300]
+        reason = f"{error.error_code}: {source}"
+    else:
+        reason = pins.deferred_reason or "MEMORY_RETENTION_PIN_SCAN_PENDING"
+    raise OSError(f"MEMORY_RETENTION_PIN_SOURCE_UNREADABLE ({reason}): "
+                  "本次未清理，请续扫引用或修复不可读来源。")
+
+
+# LLM: 只补当前owner内已被原pin扫描保护的恢复根身份，不读pin声明的任意外部文件，不从目录名猜ID。
+# 函数用途: 合并显式来源引用及活跃/受引用恢复任务的结构化ID。
+def _derived_owner_pin_ids(home, pins):
+    ids = set(pins.ids)
+    for root in pins.paths:
+        if not root.is_relative_to(home.owner_home_dir):
+            continue
+        state = root / "work" / "state.json"
+        try:
+            payload = _pin_object(state)
+        except (FileNotFoundError, NotADirectoryError):
+            # 规范任务根可以是从未建过work/的无状态任务目录（tasks/<日>/<名>），它没有运行身份可补；
+            # 只有work/已存在而state缺失（写入中或被破坏）才按引用不完整拒绝清理。
+            if canonical_task_root(home.owner_home_dir, root) is not None and (root / "work").exists():
+                raise
+            continue
+        ids.update(derived_run_keys(payload))
+    return ids
 
 
 # LLM: 时间只用于保留期 cutoff，不参与长期事实冲突或真伪判定。
