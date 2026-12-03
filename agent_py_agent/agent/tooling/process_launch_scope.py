@@ -111,7 +111,10 @@ class ProcessLaunchScope:
         if self.process.returncode is None:
             return ScopeObservation('active', 'leader_not_reaped')
         if not self._group_closed:
-            group_gone = probe_group_gone()
+            try:
+                group_gone = probe_group_gone()
+            except OSError:
+                group_gone = None
             if group_gone is None:
                 return ScopeObservation('unknown', 'original_group_unreadable')
             if group_gone is False:

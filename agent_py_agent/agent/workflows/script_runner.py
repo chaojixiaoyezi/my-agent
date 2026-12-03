@@ -965,7 +965,7 @@ def _script_group_gone(pid):
         os.killpg(pid, 0)
     except ProcessLookupError:
         return True
-    except OSError:
+    except PermissionError:
         return None
     return False
 

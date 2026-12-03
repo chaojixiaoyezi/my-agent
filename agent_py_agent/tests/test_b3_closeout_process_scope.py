@@ -174,7 +174,11 @@ def test_group_observation_io_failure_is_unknown(monkeypatch):
         raise OSError(errno.EIO, 'unreadable group')
 
     monkeypatch.setattr(os, 'killpg', unreadable)
-    assert script_runner._script_group_gone(101) is None
+    process = SimpleNamespace(pid=101, returncode=0)
+    scope = ProcessLaunchScope(process, 'kernel:42:000001')
+    assert not script_runner._script_exit_probe(process, {}, scope=scope)
+    cleanup = script_runner._cleanup_process(process)
+    assert cleanup['exception_type'] == 'OSError' and cleanup['errno'] == errno.EIO
 
 
 def test_original_scope_retains_missing_member_or_changed_leader(monkeypatch):
