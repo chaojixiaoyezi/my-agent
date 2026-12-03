@@ -41,6 +41,7 @@ from ..plugin_host.errors import HostAPIError
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError, runtime_error_report
 from ..user_space.local_user_store import LocalUserStore
+from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 from .input_turn_retention import turn_ref_birth
 from .io import (
     GatewayHTTPEffectReference,
@@ -1079,7 +1080,7 @@ def _persist_receipt_quarantine(paths: GatewayPaths, path: Path) -> bool:
 #   批尾finally仅提交一次最后完成扫描的位置；typed未知立即停止且不越过当前项（只提交前一项），
 #   批内异常优先于提交失败；双重错误保留原异常对象，并以异常链保留游标写入失败，不伪称落盘成功。
 #   普通坏账继续轮转，terminal_unknown_errors/last_terminal_unknown_error仍交原循环守卫上报，不补claim或释放。
-#   本入口已有逐行确认，领取页期间关闭共享预确认，保留原公开读序及未结行之前的批尾游标；退出必复原上下文。
+#   领取页期间关闭共享预确认，保留逐行读序。确认锁忙时保留 pending 版本，扫描位置继续轮转。
 # 函数用途: 有界扫描入口回执，跳过已收敛终态，汇总恢复结果并在本批退出时保存一次扫描位置。
 def reconcile_gateway_input_receipts(
     paths: GatewayPaths,
@@ -1090,7 +1091,7 @@ def reconcile_gateway_input_receipts(
     should_yield: Callable[[], bool] | None = None,
     deadline: float | None = None,
 ) -> dict[str, Any]:
-    """在同一绝对截止前发现、结算并确认有界的一页输入。"""
+    """在源截止前发现、结算并确认有界的一页输入，批尾单独保存扫描位置。"""
     budget = (nullcontext() if deadline is None
               else gateway_request_deadline_scope(0, enqueued_at=deadline, cleanup=True))
     with budget:
@@ -1188,9 +1189,7 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
                     summary["yielded"] = True
                     break
                 summary["deferred_busy"] += 1
-                if awaiting_ack:
-                    # 索引仍持有本条责任。保留最后已完成位置，下一拍可原键重读。
-                    break
+                # 锁忙的版本仍在 pending 部分索引，游标绕回时可以再次领取。
                 last_path = path
                 if should_stop():
                     summary["yielded"] = True
@@ -1244,9 +1243,12 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
         raise
     finally:
         _periodic_reconcile_busy_skip.reset(busy_token)
-        if last_path is not None and not time_expired():
+        if last_path is not None:
+            # 只给原子游标写入一个有界收尾窗口，保留已扫描前缀。
+            cursor_budget = (nullcontext() if deadline is None else
+                             gateway_request_deadline_scope(STORAGE_LANE_SLICE_MS / 1000, cleanup=True))
             try:
-                with segment_stage("cursor"):
+                with segment_stage("cursor"), cursor_budget:
                     _commit_reconcile_cursor(paths, last_path)
             except Exception as exc:
                 if pending_error is not None:
