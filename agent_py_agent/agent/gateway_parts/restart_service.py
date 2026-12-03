@@ -7,6 +7,7 @@
 from __future__ import annotations
 
 import json
+import logging
 import math
 import os
 import threading
@@ -578,8 +579,11 @@ def mark_restart_drained(
     return marker
 
 
-def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], result: dict[str, object]) -> bool:
-    """先持久关闭同一请求的准入，再对外确认取消。"""
+def cancel_restart_request(
+    paths: GatewayPaths, request: dict[str, object], result: dict[str, object], *,
+    summary_deadline: float | None = None,
+) -> bool:
+    """持久关闭同一请求的准入，取消摘要仅作尽力记录。"""
     cancelled = False
 
     def update(current):
@@ -601,18 +605,27 @@ def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], resu
         return False
     _remove_restart_request(paths, request)
     snapshot = list(result.get("executing_tools") or executing_tool_snapshot())
-    update_json_file_atomic(
-        restart_state_path(paths),
-        lambda state: {**state, "schema": STATE_SCHEMA, "last_cancelled": {
-            "request_id": str(request.get("request_id") or ""),
-            "reason": str(result.get("reason") or ""),
-            **{key: result[key] for key in ("error_code", "side_effect_state", "next_step") if key in result},
-            **({"restart_receipt": result["restart_receipt"]} if "restart_receipt" in result else {}),
-            "executing": int(result.get("executing") or 0),
-            **({"executing_tools": snapshot} if snapshot else {}),
-            "cancelled_at": time.time(),
-        }},
-    )
+    # 请求已持久取消，辅助摘要写入失败时由调用方继续发表取消状态。
+    try:
+        update_json_file_atomic(
+            restart_state_path(paths),
+            lambda state: {**state, "schema": STATE_SCHEMA, "last_cancelled": {
+                "request_id": str(request.get("request_id") or ""),
+                "reason": str(result.get("reason") or ""),
+                **{key: result[key] for key in ("error_code", "side_effect_state", "next_step") if key in result},
+                **({"restart_receipt": result["restart_receipt"]} if "restart_receipt" in result else {}),
+                "executing": int(result.get("executing") or 0),
+                **({"executing_tools": snapshot} if snapshot else {}),
+                "cancelled_at": time.time(),
+            }},
+            blocking=False, deadline=summary_deadline,
+        )
+    except OSError as exc:
+        logging.getLogger(__name__).warning(
+            "gateway_restart_cancel_summary_deferred request_id=%.96r error=%s errno=%s "
+            "side_effect_state=request_cancelled next_step=用 my-agent gateway status 核验原实例和取消状态",
+            request.get("request_id"), type(exc).__name__, exc.errno,
+        )
     return True
 
 

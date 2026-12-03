@@ -1,6 +1,7 @@
 """定时执行准入、原领取复核及停机标记使用同一持久事实。"""
 from __future__ import annotations
 
+import errno
 import os
 import time
 from dataclasses import dataclass
@@ -23,6 +24,7 @@ from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_ide
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.scheduler import execution, tool_work
+from agent_py_agent.agent.scheduler import repository as scheduler_repository
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
 from agent_py_agent.cli import gateway_restart_handover as handover
@@ -244,3 +246,53 @@ def test_missing_thread_retains_original_wake_and_incomplete_proof(restart_conte
     assert persisted["cleanup_result"]["handover_allowed"] is False
     assert expected in persisted["unresolved_operation_refs"]
     assert expected in result["unresolved_operation_refs"]
+
+
+@pytest.mark.parametrize("phase", ["prepare", "finalize"])
+@pytest.mark.parametrize("scheduler_kind", ["model"])
+def test_scheduler_store_eio_retains_original_wake_and_incomplete_proof(
+    restart_context, scheduled_slice, monkeypatch, phase,
+):
+    context = restart_context
+    case = scheduled_slice
+    control = context.background_shutdown
+    repository = case.service.repository
+    deadline = time.monotonic() + 5
+    read_store = scheduler_repository.read_atomic_store_bytes
+    faults = []
+
+    def read_with_one_fault(path):
+        if path == repository.store_path and not faults:
+            faults.append(path)
+            raise OSError(errno.EIO, "injected scheduler store read failure")
+        return read_store(path)
+
+    with control.observe(None, lane=case.lane):
+        _observe_claim(case)
+        blockers = control.blockers()
+        expected = {"reason": "background_restart_scheduler_unverified", "ref": blockers[0]["ref"],
+                    "claim_id": case.conversation_claim.claim_id, "pending_wake": case.wake.wake_signal_id,
+                    "error_type": "SchedulerStateError", "error_code": "SCHEDULER_STORE_UNREADABLE"}
+        if phase == "finalize":
+            proofs = _approve(control, deadline=deadline)
+            marker = _persist_pending_restart(context, proofs)
+            control.stop()
+        before = repository.store_path.read_bytes()
+        monkeypatch.setattr(scheduler_repository, "read_atomic_store_bytes", read_with_one_fault)
+        if phase == "prepare":
+            assert control.prepare_restart_resume(blockers, deadline=deadline) == []
+            assert expected in blockers
+            assert not restart_service.restart_completed_path(context.paths).exists()
+        else:
+            result = handover.finalize_restart_cleanup(context, marker, {
+                "drain_complete": False, "alive_threads": [], "background_blockers": blockers,
+            }, proof_deadline=deadline, publish_deadline=deadline)
+            persisted = read_json_file(restart_service.restart_completed_path(context.paths))
+            assert persisted["cleanup_result"]["status"] == result["status"] == "incomplete"
+            assert not persisted["cleanup_result"]["handover_allowed"]
+            assert expected in result["unresolved_operation_refs"]
+            assert expected in persisted["unresolved_operation_refs"]
+            assert restart_service.consume_restart_marker(context.paths, old_pid_alive=lambda _: False) is None
+        assert faults == [repository.store_path]
+        assert repository.store_path.read_bytes() == before
+        assert case.store.wakes.pending_one(case.wake.wake_signal_id) == case.wake

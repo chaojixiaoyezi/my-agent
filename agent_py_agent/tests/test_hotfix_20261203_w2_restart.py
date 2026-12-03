@@ -1,4 +1,5 @@
 """后台重启须先核原持久来源，再给同代接班。"""
+import errno
 import os
 import threading
 import time
@@ -24,6 +25,7 @@ from agent_py_agent.agent.conversation.runtime import (
     BackgroundMainAgentScheduler,
 )
 from agent_py_agent.agent.conversation.store import ConversationStore
+from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import restart_service
 from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
@@ -378,3 +380,45 @@ def test_curator_empty_or_failure_settlement_waits_for_restart_decision(
         release.set()
         control.stop()
         worker.join(3)
+
+
+def test_cancelled_restart_survives_repeated_state_read_eio(context, tmp_path, monkeypatch, caplog):
+    paths = context.paths
+    store = ConversationStore(tmp_path / "conversations")
+    thread = store.threads.get_or_create({"canonical_user_id": "owner", "channel": "local"})
+    request = restart_service.submit_restart_request(
+        paths, target_pid=os.getpid(), requester={
+            "thread_id": thread.thread_id, "conversation_store_root": str(tmp_path / "conversations"),
+        }, reason="", cooldown_seconds=0, operation="stop_for_update", config=context.agent.config,
+    )["request"]
+    state_path = restart_service.restart_state_path(paths)
+    original_state = state_path.read_bytes()
+    read_state = gateway_io._read_json_dict_unlocked_report
+    faults = []
+
+    def read_with_fault(path):
+        if path == state_path:
+            request_record = read_json_file(restart_service.restart_request_path(paths))
+            faults.append(request_record.get("status"))
+            raise OSError(errno.EIO, "injected restart state read failure")
+        return read_state(path)
+
+    monkeypatch.setattr(gateway_io, "_read_json_dict_unlocked_report", read_with_fault)
+    assert handover.drain_for_requested_restart(context, context.process_identity) is None
+    state = read_json_file(paths.state)
+    assert faults == ["cleanup_started", None]
+    assert state_path.read_bytes() == original_state
+    assert state["pid"] == os.getpid()
+    assert state["restart_drain"]["phase"] == "cancelled"
+    assert state["restart_drain"]["reason"] == "restart_marker_unavailable"
+    assert state["restart_drain"]["service_cleanup_started"] is False
+    assert "gateway_restart_cancel_summary_deferred" in caplog.text
+    assert restart_service.pending_restart_request(paths, pid=os.getpid()) is None
+    assert handover.drain_for_requested_restart(context, context.process_identity) is None
+    assert not restart_service.restart_draining()
+    assert not restart_gate.tool_gate_closed()
+    with context.background_shutdown.observe(None, lane=("owner", thread.thread_id)):
+        wake, = store.wakes.pending()
+        assert wake.reason == restart_service.CANCELLED_EVENT_TYPE
+        assert wake.metadata["restart_request_id"] == request["request_id"]
+    assert restart_service.consume_restart_marker(paths, old_pid_alive=lambda _pid: False) is None

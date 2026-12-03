@@ -228,6 +228,8 @@ class BackgroundSlice:
 
     def restart_resume_refs(self, *, deadline, runner_start, blockers):
         """核同一领取、当前执行账和未消费唤醒；复制已有恢复引用，不补写来源。"""
+        from ..scheduler.repository import SchedulerStateError
+
         with self.owner.lock:
             claims = tuple(self.claims)
             wakes = self.restart_wake.copy()
@@ -290,6 +292,10 @@ class BackgroundSlice:
                             blockers.append(_unverified_wake(ref, reason="background_restart_scheduler_unverified"))
                             return []
                         ref["scheduler_claim"] = scheduler_proof
+                except SchedulerStateError as exc:
+                    blockers.append(_unverified_wake(ref, exc, reason="background_restart_scheduler_unverified",
+                                                     error_code=exc.error_code))
+                    return []
                 except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                     blockers.append(_unverified_wake(ref, exc))
                     return []
@@ -411,10 +417,11 @@ def _wake_proof_key(ref):
     return ref["lane"], ref["claim_id"], ref["pending_wake"]
 
 
-def _unverified_wake(ref, exc=None, *, reason="background_restart_wake_unverified"):
+def _unverified_wake(ref, exc=None, *, reason="background_restart_wake_unverified", error_code=None):
     return {"reason": "background_restart_wake_deadline" if isinstance(exc, GatewayLockDeadlineExpired) else reason,
             "ref": ref.get("lane"), "claim_id": ref.get("claim_id"), "pending_wake": ref.get("pending_wake"),
-            **({"error_type": type(exc).__name__} if exc is not None else {})}
+            **({"error_type": type(exc).__name__} if exc is not None else {}),
+            **({"error_code": error_code} if error_code is not None else {})}
 
 
 def _lane_ref(lane):
@@ -618,6 +625,8 @@ class BackgroundShutdown:
 
     def verify_restart_resume(self, refs, *, deadline=None):
         """关闭提交门后，用原 reader 复核原 wake 和已发表的执行身份。"""
+        from ..scheduler.repository import SchedulerStateError
+
         with self.lock:
             proofs = self._restart_wake_proofs.copy()
             deadline = self._restart_deadline if deadline is None else deadline
@@ -631,6 +640,9 @@ class BackgroundShutdown:
                 continue
             try:
                 self._verify_restart_wake(proof, deadline, blockers)
+            except SchedulerStateError as exc:
+                blockers.append(_unverified_wake(ref, exc, reason="background_restart_scheduler_unverified",
+                                                 error_code=exc.error_code))
             except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 blockers.append(_unverified_wake(ref, exc))
         return blockers

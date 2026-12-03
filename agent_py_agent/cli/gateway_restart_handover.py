@@ -83,12 +83,13 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
         return None
     budgets = restart_budget_options(context.agent.config)
     timeout = budgets["handover_timeout_seconds"]
+    publish_reserve = min(SHUTDOWN_WAIT_SECONDS, timeout / 20)
     checked, refusal = admit_restart_request(paths, request, process_identity=process_identity, budget=timeout)
     if refusal in {"restart_request_changed", "restart_request_lock_busy"}:
         return None
     if checked is None:
         _cancel_reversible_restart(context, request, {"reason": refusal},
-                                   request.get("restart_receipt"))
+                                   request.get("restart_receipt"), summary_budget=publish_reserve)
         return None
     request = checked
     request_id = str(request.get("request_id") or "")
@@ -96,7 +97,6 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     now = time.monotonic()
     hard_deadline = now + restart_request_remaining(request, timeout, now=time.time())
     # 先收尾、再复核续点、最后发表标记。三段都消费旧进程的同一绝对期限。
-    publish_reserve = min(SHUTDOWN_WAIT_SECONDS, timeout / 20)
     cleanup_deadline = max(now, hard_deadline - publish_reserve)
     final_proof_deadline = hard_deadline - publish_reserve / 2
     deadline = max(now, cleanup_deadline - min(SHUTDOWN_WAIT_SECONDS, timeout / 10))
@@ -182,11 +182,11 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
                 return report
         else:
             result = {"reason": refusal}
-    _cancel_reversible_restart(context, request, result, receipt)
+    _cancel_reversible_restart(context, request, result, receipt, summary_budget=publish_reserve)
     return None
 
 
-def _cancel_reversible_restart(context, request, result, receipt):
+def _cancel_reversible_restart(context, request, result, receipt, *, summary_budget):
     reason = result.get("reason")
     if reason == "restart_request_expired":
         result = {**result, "error_code": "GATEWAY_RESTART_REQUEST_EXPIRED", "side_effect_state": "not_started",
@@ -199,7 +199,9 @@ def _cancel_reversible_restart(context, request, result, receipt):
     if receipt:
         result["restart_receipt"] = receipt_with_blockers(receipt, refs) if refs is not None else receipt
     # 尚可被下一拍领取的原件不能向等待端报告取消。
-    if not cancel_restart_request(context.paths, request, result):
+    if not cancel_restart_request(
+        context.paths, request, result, summary_deadline=time.monotonic() + summary_budget,
+    ):
         return
     _publish_drain_state(context.paths, {"phase": "cancelled", "reason": reason,
                                         "request_id": request["request_id"], "service_cleanup_started": False,
