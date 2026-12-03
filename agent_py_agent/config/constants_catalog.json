@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1963,
+  "count": 1956,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -2122,54 +2122,6 @@
       "unit": "tokens",
       "category": "其它",
       "description": "Jev 状态+问题预算 32000 tokens：按状态与问题规模计费标定的上限。"
-    },
-    {
-      "name": "_JEV_BOUND_BYTES_PER_TOKEN",
-      "file": "agent_py_agent/agent/backends/typesafe_decision_wire.py",
-      "value": 2,
-      "unit": "tokens",
-      "category": "其它",
-      "description": "Jev 计费换算：每 token 折 2 字节：来自 4 次真实请求标定（约 2.3 倍余量）。"
-    },
-    {
-      "name": "_JEV_BOUND_FIXED_TOKENS",
-      "file": "agent_py_agent/agent/backends/typesafe_decision_wire.py",
-      "value": 1024,
-      "unit": "tokens",
-      "category": "其它",
-      "description": "Jev 请求固定开销 1024 tokens：计费公式 C=ceil(B/2)+256Q+1024 的固定项。"
-    },
-    {
-      "name": "_JEV_BOUND_MAX_QUESTION_COUNT",
-      "file": "agent_py_agent/agent/backends/typesafe_decision_wire.py",
-      "value": 64,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "Jev 请求问题数上限 64：防问题清单膨胀超出计费标定范围。"
-    },
-    {
-      "name": "_JEV_BOUND_MAX_STATE_BYTES",
-      "file": "agent_py_agent/agent/backends/typesafe_decision_wire.py",
-      "value": 4096,
-      "unit": "字节",
-      "category": "上限预算",
-      "description": "Jev 状态正文上限 4096 字节：防超大状态撑爆请求。"
-    },
-    {
-      "name": "_JEV_BOUND_MAX_TOKENS",
-      "file": "agent_py_agent/agent/backends/typesafe_decision_wire.py",
-      "value": 57600,
-      "unit": "tokens",
-      "category": "上限预算",
-      "description": "Jev 请求 token 上限 57600（0.9×64k 窗口）：留出余量防超窗。"
-    },
-    {
-      "name": "_JEV_BOUND_TOKENS_PER_QUESTION",
-      "file": "agent_py_agent/agent/backends/typesafe_decision_wire.py",
-      "value": 256,
-      "unit": "",
-      "category": "其它",
-      "description": "Jev 计费换算：每题折 256 tokens：来自真实请求标定，无物理单位。"
     },
     {
       "name": "_TOOL_INPUT_PROGRESS_FLUSH_CHARS",
@@ -4370,14 +4322,6 @@
       "unit": "条",
       "category": "上限预算",
       "description": "owner 出站策略 allow、deny 各自允许的最大条目数；超出按策略无效处理（关网），防止超大文档拖慢每次连接判定。"
-    },
-    {
-      "name": "_RATIO_WARNING",
-      "file": "agent_py_agent/agent/contracts/model_call_budget.py",
-      "value": 0.8,
-      "unit": "",
-      "category": "比例阈值",
-      "description": "模型预算用量占比的告警线（0.8=80%）；达到后记告警但不断调用（无物理单位）。"
     },
     {
       "name": "_OPEN_CALL_STALE_SECONDS",
