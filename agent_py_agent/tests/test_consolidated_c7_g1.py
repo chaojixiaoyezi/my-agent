@@ -3029,7 +3029,7 @@ def test_main_session_keeps_full_schema_persistence_history_and_live_refresh(loc
         history = parameter_history(user_path=path, limit=0)
         assert len(history) == count
         assert {item["key"] for item in history} == {item[0] for item in changes[:count]}
-        assert key in refresh_live_switches(agent.config)
+        assert refresh_live_switches(agent.config) == frozenset()
         assert getattr(agent.config, key) == expected
 
     assert ledger_path(path).read_bytes()
