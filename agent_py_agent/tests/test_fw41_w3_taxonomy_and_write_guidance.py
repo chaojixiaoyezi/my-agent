@@ -7,6 +7,7 @@ from types import SimpleNamespace
 
 from agent_py_agent.agent.contracts.error_taxonomy import ERROR_CONTRACTS, error_contract
 from agent_py_agent.agent.contracts.recovery import RECOVERY_ACTIONS
+from agent_py_agent.agent.conversation.tool_discovery import _compact_send_error
 from agent_py_agent.agent.subagents.context_bundle_contracts import (
     allowed_write_roots,
     output_contract,
@@ -95,7 +96,11 @@ def _extract_domain_error_codes() -> set[str]:
                     if isinstance(node.func, ast.Name)
                     else (node.func.attr if isinstance(node.func, ast.Attribute) else "")
                 )
-                if any(word in fn_name for word in ("Error", "Refusal", "error", "fail", "deny", "reject")):
+                if fn_name == "_compact_send_error":
+                    # 此构造函数在运行时给第二个参数加前缀，其余参数为尝试记录和说明。
+                    if len(node.args) > 1 and isinstance(node.args[1], ast.Constant):
+                        found.add(f"COMPACT_RETRY_{node.args[1].value}")
+                elif any(word in fn_name for word in ("Error", "Refusal", "error", "fail", "deny", "reject")):
                     for arg in node.args[:3]:
                         for sub in ast.walk(arg):
                             if isinstance(sub, ast.Constant) and isinstance(sub.value, str):
@@ -146,6 +151,30 @@ def _extract_domain_error_codes() -> set[str]:
                             ):
                                 found.add(val)
     return found
+
+
+def test_compact_retry_refusals_keep_the_first_attempt_outcome_unknown() -> None:
+    previous = SimpleNamespace(
+        call_id="attempt-1",
+        identity=("logical-call",),
+        number=1,
+        proof=SimpleNamespace(recovery_facts={}),
+    )
+    suffixes = (
+        "ATTEMPT_CONFLICT", "IDENTITY_CHANGED", "AUTHORIZATION_CHANGED", "SURFACE_CHANGED",
+        "CHECKPOINT_CHANGED", "EXPOSURE_CHANGED", "SCOPE_CHANGED", "PAYLOAD_CHANGED",
+    )
+    for suffix in suffixes:
+        refusal = _compact_send_error(previous, suffix, "凭据已经变化")
+        assert refusal.code == f"COMPACT_RETRY_{suffix}"
+        assert refusal.details["previous_call_id"] == "attempt-1"
+        assert refusal.details["side_effect_state"] == "unknown"
+        assert refusal.details["next_request_sent"] is False
+        assert refusal.provider_retry_eligible is False
+        contract = error_contract(refusal.code)
+        assert contract.code == refusal.code
+        assert contract.category == "compact"
+        assert contract.retryable is False
 
 
 def test_biz006_all_domain_error_codes_registered_in_taxonomy() -> None:

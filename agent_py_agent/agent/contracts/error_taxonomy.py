@@ -3149,6 +3149,46 @@ ERROR_CONTRACTS: dict[str, ErrorContract] = {
         recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
         recovery_hint="候选与当前请求材料、工具表或授权不一致；读取当前检查点及已执行工具回执，以最新授权重建请求。",
     ),
+    "COMPACT_RETRY_ATTEMPT_CONFLICT": ErrorContract(
+        code="COMPACT_RETRY_ATTEMPT_CONFLICT", category="compact", retryable=False,
+        recommended_action=RecoveryAction.MANUAL_REVIEW.value,
+        recovery_hint="本次重传未发出；按逻辑调用编号核实已存在的物理调用及供应商回执，再决定是否恢复。",
+    ),
+    "COMPACT_RETRY_IDENTITY_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_IDENTITY_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="前次请求与当前绑定身份不同，本次重传未发出；核实前次供应商回执，再从当前检查点恢复。",
+    ),
+    "COMPACT_RETRY_AUTHORIZATION_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_AUTHORIZATION_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="授权已变化，本次重传未发出；核实前次供应商回执，并依据当前授权和检查点恢复。",
+    ),
+    "COMPACT_RETRY_SURFACE_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_SURFACE_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="模型协议或工具表已变化，本次重传未发出；核实前次供应商回执，再按当前工具表和检查点重建请求。",
+    ),
+    "COMPACT_RETRY_CHECKPOINT_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_CHECKPOINT_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="检查点或代次已变化，本次重传未发出；核实前次供应商回执，再从当前检查点恢复。",
+    ),
+    "COMPACT_RETRY_EXPOSURE_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_EXPOSURE_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="工具曝光版本已变化，本次重传未发出；核实前次供应商回执，再用当前工具版本和检查点重建请求。",
+    ),
+    "COMPACT_RETRY_SCOPE_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_SCOPE_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="模型请求的作用域已变化，本次重传未发出；核实前次供应商回执，再按当前作用域和检查点重建请求。",
+    ),
+    "COMPACT_RETRY_PAYLOAD_CHANGED": ErrorContract(
+        code="COMPACT_RETRY_PAYLOAD_CHANGED", category="compact", retryable=False,
+        recommended_action=RecoveryAction.RECOVER_FROM_CHECKPOINT.value,
+        recovery_hint="请求载荷已变化，本次重传未发出；核实前次供应商回执，再按当前检查点重建请求，勿重放已执行工具。",
+    ),
     "COMPACT_TURN_ACTIVE": ErrorContract(
         code="COMPACT_TURN_ACTIVE",
         category="compact",
