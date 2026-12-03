@@ -1,7 +1,10 @@
 from __future__ import annotations
 
 import json
+import re
 from pathlib import Path
+
+import pytest
 
 from agent_py_agent.agent.local_storage import LocalStore
 from agent_py_agent.agent.subagents.manager import SubAgentManager
@@ -80,3 +83,128 @@ def test_subagent_save_removes_failure_handoff_after_successful_retry(tmp_path) 
     loaded = manager.load(task.id)
     assert loaded.failure_handoff.run_id == ""
     assert not handoff_path.exists()
+
+
+def _openai_tool_call(name, arguments, *, call_id):
+    return {"tool_calls": [{
+        "index": 0, "id": call_id, "type": "function",
+        "function": {"name": name, "arguments": json.dumps(arguments)},
+    }]}, "tool_calls"
+
+
+def _replay_child_stream(tmp_path, monkeypatch, *, on_business, allowed_tool="read_file"):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(AgentConfig(
+        model_backend="openai_compatible", model_name="fixture",
+        api_base="https://example.invalid/v1", api_key="fixture-key",
+        stream_enabled=True, enable_tools=True, my_agent_home=str(tmp_path / "home"),
+    ), tmp_path)
+    task = agent.subagents.create_run(goal="核对材料", thought="", plan=[], allowed_tools=[allowed_tool])
+    sent = []
+
+    def stream(_path, payload, _headers, *_timeouts, **_options):
+        names = [tool["function"]["name"] for tool in payload["tools"]]
+        if names == ["my_agent_capability_probe"]:
+            nonce = re.search(r"nonce ([0-9a-f]+)", json.dumps(payload["messages"]))[1]
+            delta, finish = _openai_tool_call(names[0], {"nonce": nonce}, call_id="probe")
+        else:
+            assert allowed_tool in names
+            sent.append(payload)
+            delta, finish = on_business(task, len(sent))
+        yield json.dumps({"choices": [{"delta": delta, "finish_reason": finish}]})
+        yield "[DONE]"
+
+    monkeypatch.setattr(agent.backend, "request_stream", stream)
+    monkeypatch.setattr(agent.backend, "request_stream_iter", stream)
+    return agent, task, sent
+
+
+def test_empty_stream_keeps_provider_evidence_on_the_original_subagent_attempt(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core.runner.dispatch import _runner_retry_reason
+    from agent_py_agent.agent.subagents.services.agent_run_state import (
+        canonical_state_path_for_task,
+    )
+
+    agent, task, sent = _replay_child_stream(tmp_path, monkeypatch, on_business=lambda *_: ({}, "stop"))
+
+    result = agent.run_subagent(task.id, dry_run=False, probe=False)
+    loaded = agent.subagents.load(task.id)
+
+    assert len(sent) == 2
+    assert result.status == loaded.status == "FAILED"
+    assert not result.ok and loaded.runner_attempts == 1 and not loaded.runner_active_attempt_id
+    assert loaded.failure_type == "model_empty_response"
+    assert _runner_retry_reason(loaded, runner_retry_limit=10) == ""
+    assert loaded.error_code == result.error_code == "MODEL_EMPTY_RESPONSE"
+    assert loaded.error_details == result.error_details
+    assert result.error_details["phase"] == "provider_response"
+    assert result.error_details["effect_scope"] == "provider_response_tools"
+    assert result.error_details["effect_outcome"] == "not_started"
+    assert result.error_details["next_action"]
+    attempts = result.error_details["sampling_attempts"]
+    assert len(attempts) == 2
+    assert all(item["response_shape"] == "empty_final" and item["stream_end_frame"] is True for item in attempts)
+    canonical_path = canonical_state_path_for_task(loaded)
+    assert canonical_path is not None
+    canonical = json.loads(canonical_path.read_text(encoding="utf-8"))
+    handoff = json.loads(Path(loaded.failure_handoff_json).read_text(encoding="utf-8"))
+    native = json.loads(Path(loaded.runner_result_json).read_text(encoding="utf-8"))
+    assert canonical["error_code"] == handoff["error_code"] == native["error_code"] == "MODEL_EMPTY_RESPONSE"
+    assert canonical["error_details"] == handoff["error_details"] == native["error_details"]
+    assert handoff["recommended_next_action"] == result.error_details["next_action"]
+
+
+
+def test_empty_stream_after_a_committed_write_does_not_replay_the_tool(tmp_path, monkeypatch):
+    def respond(_task, number):
+        if number == 1:
+            return _openai_tool_call("write_file", {"path": "record.txt", "content": "已写入"},
+                                     call_id="original-write")
+        return {}, "stop"
+
+    agent, task, sent = _replay_child_stream(
+        tmp_path, monkeypatch, on_business=respond, allowed_tool="write_file",
+    )
+    result = agent.run_subagent(task.id, dry_run=False, probe=False)
+    loaded = agent.subagents.load(task.id)
+
+    assert len(sent) == 3 and loaded.runner_attempts == 1
+    assert result.error_code == "MODEL_EMPTY_RESPONSE"
+    assert (Path(agent.home_paths.owner_home_dir) / "record.txt").read_text(encoding="utf-8") == "已写入"
+    run = agent.subagents.runtime_db.agent_run_for_run_id(task.id)
+    with agent.subagents.runtime_db.transaction() as conn:
+        [operation] = conn.execute(
+            "SELECT attempt_id, status, outcome_json FROM tool_operations WHERE agent_run_id=? AND operation_type=?",
+            (run["agent_run_id"], "write_file"),
+        ).fetchall()
+    assert operation["attempt_id"] == run["current_attempt_id"]
+    assert operation["status"] == "SUCCEEDED"
+    assert json.loads(operation["outcome_json"])["result"]["effect_outcome"] == "committed"
+    assert result.error_details["effect_scope"] == "provider_response_tools"
+
+
+@pytest.mark.parametrize("kind", ["repaired", "timeout"])
+def test_empty_correction_can_succeed_and_timeout_keeps_its_own_classification(tmp_path, monkeypatch, kind):
+    from agent_py_agent.agent.backends.errors import ProviderTimeoutError
+
+    def respond(_task, number):
+        if kind == "timeout":
+            raise ProviderTimeoutError("等待供应商超时", stage="wall_clock")
+        return ({"content": "核对完成"} if number == 2 else {}), "stop"
+
+    agent, task, sent = _replay_child_stream(tmp_path, monkeypatch, on_business=respond)
+    result = agent.run_subagent(task.id, dry_run=False, probe=False)
+    loaded = agent.subagents.load(task.id)
+
+    assert loaded.runner_attempts == 1
+    assert result.error_code == loaded.error_code == ""
+    if kind == "timeout":
+        assert len(sent) == 2 and result.status == "FAILED"
+        assert loaded.failure_type == "provider_timeout"
+        assert loaded.failure_handoff.failure_type == "provider_timeout"
+    else:
+        assert len(sent) == 2 and result.status == "DONE" and result.ok
+        assert loaded.failure_type == ""
+        assert not Path(loaded.failure_handoff_json).exists()

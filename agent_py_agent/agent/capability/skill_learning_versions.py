@@ -303,8 +303,6 @@ def invalidate_learning_state_cache(home_paths: object) -> None:
 
 def _load_memo_or_state(
     home_paths: object,
-    *,
-    force_reload: bool = False,
 ) -> tuple[SkillLearningStore | None, _LearningStateMemo | None, str]:
     """返回 (store, memo, status): status 为 'ok' | 'absent' | 'unavailable'。"""
     if not getattr(home_paths, "owner_skill_learning_dir", None):
@@ -322,7 +320,7 @@ def _load_memo_or_state(
         return store, None, "unavailable"
 
     with _LEARNING_MEMO_LOCK:
-        cached = None if force_reload else _LEARNING_STATE_MEMO.get(key)
+        cached = _LEARNING_STATE_MEMO.get(key)
         if cached is not None:
             _LEARNING_STATE_MEMO.move_to_end(key)
 
@@ -336,7 +334,7 @@ def _load_memo_or_state(
             _LEARNING_STATE_MEMO.pop(key, None)
         return store, None, "unavailable"
 
-    memo = _build_memo(store, reg_stat, registry, None if force_reload else cached)
+    memo = _build_memo(store, reg_stat, registry, cached)
     with _LEARNING_MEMO_LOCK:
         _LEARNING_STATE_MEMO[key] = memo
         _LEARNING_STATE_MEMO.move_to_end(key)

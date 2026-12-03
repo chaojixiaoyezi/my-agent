@@ -1,18 +1,21 @@
-"""C4（2026-10-02）：子代理执行器已退出时，给直属父级的唤醒回执里附结构化接替提示（开关默认关）。
+"""C4（2026-10-02）：子代理执行器已退出时，给直属父级的唤醒回执里附结构化接替提示（开关默认开）。
 
 O1 真实复测：子代理 runner 被 SIGKILL 后只以 BLOCKED 通知父级，blocked_reason 是子代理自己写的、被杀时为空；宿主侧的事实是
 执行器退出（executor_process_died）。4 次唤醒模型都没有在 create_subagents 里声明 replacement_for_run_ids。现在：
 1. 开关 subagent_takeover_hint_enabled 打开时，宿主在执行器退出收口那一份结果上附接替提示：哪个 run、退出原因码、
    怎么用 replacement_for_run_ids 声明接替（contracts.subagent_completion.subagent_takeover_hint）；
 2. 提示随完成信封进唤醒 metadata、观察摘要和生命周期唤醒事件（父级模型看到的回执），各消费方共用同一合同投影；
-3. 开关关闭（缺省）时唤醒回执与改前一致；提示只属于那一份结果，之后的结果或受控取消通知不带旧提示。
+3. 显式关闭开关时唤醒回执与改前一致；提示只属于那一份结果，之后的结果或受控取消通知不带旧提示。
 """
 from __future__ import annotations
 
 import json
 import subprocess
 import sys
+from dataclasses import replace
 from types import SimpleNamespace
+
+import pytest
 
 from agent_py_agent.agent.capability.config import CapabilityConfig
 from agent_py_agent.agent.contracts.subagent_completion import (
@@ -153,7 +156,6 @@ def test_dead_runner_sweep_reads_the_switch_from_the_capability_snapshot(tmp_pat
         assert reclaimed["reason"] == "executor_process_died"
         metadata = _wake(tmp_path / str(enabled), task.id, attempt)["metadata"]
         assert ("takeover_hint" in metadata) is enabled
-    assert CapabilityConfig().subagent_takeover_hint_enabled is False
 
 
 def test_every_consumer_projects_the_same_contract_hint():
@@ -213,7 +215,7 @@ def test_switch_is_a_boundary_only_the_admin_settings_command_can_flip(tmp_path)
     from agent_py_agent.agent.settings.user_config_capability import USER_SETTINGS_BOUNDARY_KEYS
 
     spec = parameter_registry()["subagent_takeover_hint_enabled"]
-    assert spec.default is False and spec.writable is False
+    assert spec.default is True and spec.writable is False
     assert "subagent_takeover_hint_enabled" in USER_SETTINGS_BOUNDARY_KEYS
     user_config = tmp_path / "user.yaml"
     user_config.write_text("", encoding="utf-8")
@@ -229,3 +231,53 @@ def test_switch_is_a_boundary_only_the_admin_settings_command_can_flip(tmp_path)
     with user_settings_write_scope():
         assert set_parameter("subagent_takeover_hint_enabled", False, paths=paths, origin=ChangeOrigin("chat"))["ok"]
     assert load_capability_config(capability).subagent_takeover_hint_enabled is False
+
+
+
+@pytest.mark.parametrize(("selection", "enabled"), [("default", True), ("disabled", False), ("unreadable", False)])
+def test_runner_sweep_uses_the_effective_default_and_only_notifies_once(tmp_path, monkeypatch, selection, enabled):
+    from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
+    from agent_py_agent.agent.capability.config import load_capability_config
+    from agent_py_agent.agent.capability.runtime_config_reload import bundled_capability_config_path
+
+    assert CapabilityConfig().subagent_takeover_hint_enabled is True
+    assert load_capability_config(bundled_capability_config_path()).subagent_takeover_hint_enabled is True
+    path = tmp_path / "selected.yaml"
+    if selection == "disabled":
+        path.write_text("subagent_takeover_hint_enabled: false\n", encoding="utf-8")
+    elif selection == "unreadable":
+        path.mkdir()
+
+    manager, task, attempt = _dead_executor(tmp_path)
+    agent = SimpleNamespace(subagents=manager, conversation_store=manager.conversation_store,
+                            root=tmp_path, capability_config_path=path)
+    monkeypatch.setattr(capability_auto_sweep, "conversation_lifecycle_decisions",
+                        lambda _agent, tasks: {item.id: SimpleNamespace(allowed=True) for item in tasks})
+
+    [reclaimed] = capability_auto_sweep._reclaim_dead_running_runs(agent)
+    assert reclaimed["run_id"] == task.id
+    assert ("takeover_hint" in _wake(tmp_path, task.id, attempt)["metadata"]) is enabled
+    assert capability_auto_sweep._reclaim_dead_running_runs(agent) == []
+    assert len(_wakes_for_attempt(tmp_path, task.id, attempt)) == 1
+
+
+def test_live_runner_and_normal_result_emit_no_hint_at_the_default(tmp_path, monkeypatch):
+    from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_auto_sweep
+
+    manager, _, task, attempt, _, params, _ = _closeout_fixture(tmp_path, owner="test/live-takeover-hint")
+    with manager.runtime_db.transaction() as conn:
+        conn.execute("UPDATE agent_attempts SET status='running', ended_at=0 WHERE attempt_id=?", (attempt,))
+    agent = SimpleNamespace(subagents=manager, conversation_store=manager.conversation_store, root=tmp_path)
+    monkeypatch.setattr(capability_auto_sweep, "conversation_lifecycle_decisions",
+                        lambda _agent, tasks: {item.id: SimpleNamespace(allowed=True, reason="") for item in tasks})
+
+    with attempt_executor(manager.runtime_db, task.id, attempt):
+        assert capability_auto_sweep._reclaim_dead_running_runs(agent) == []
+        assert _wakes_for_attempt(tmp_path, task.id, attempt) == []
+        result = manager.runner_result.record_runner_result(replace(
+            params, ok=True, message="任务完成", status="DONE", turn_end_reason="completed", failure_type="",
+        ))
+
+    assert result.status == "DONE" and result.ok
+    assert capability_auto_sweep._reclaim_dead_running_runs(agent) == []
+    assert "takeover_hint" not in _wake(tmp_path, task.id, attempt)["metadata"]

@@ -36,7 +36,7 @@ _EXCLUDED_SOURCES = frozenset({"background_main_agent"})
 
 # LLM: 全部是结构化判据；子代理（task_local）、后台唤醒/定时/Goal 续跑回合、不落盘的回合和工具轮数不足的回合都不学。
 # 函数用途: 判断这次收口是否值得登记学习请求。
-def learning_request_eligible(ctx: object, min_tool_rounds: int, *, include_background: bool = False) -> bool:
+def learning_request_eligible(ctx: object, min_tool_rounds: int) -> bool:
     from ..assets.mutation_ledger import query_analysis_blocked
     evidence = getattr(ctx, 'tool_runtime_evidence', {}) or {}
     return (
@@ -52,8 +52,8 @@ def learning_request_eligible(ctx: object, min_tool_rounds: int, *, include_back
 
 # LLM: 仍须run/request宿主身份；幂等键另绑定task/root、完整脱敏轨迹与显式digest，不同任务不撞键。
 # 函数用途: 从收口上下文构造一条学习请求。
-def build_learning_request(ctx: object, min_tool_rounds: int, *, include_background: bool = False) -> dict[str, object] | None:
-    if not learning_request_eligible(ctx, min_tool_rounds, include_background=include_background):
+def build_learning_request(ctx: object, min_tool_rounds: int) -> dict[str, object] | None:
+    if not learning_request_eligible(ctx, min_tool_rounds):
         return None
     return _learning_request_material(ctx)
 

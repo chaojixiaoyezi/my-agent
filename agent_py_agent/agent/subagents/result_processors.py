@@ -76,6 +76,8 @@ def _build_output_payload(ctx: OutputPayloadContext) -> dict[str, object]:
         "tool_rounds": ctx.tool_rounds,
         "runner_attempts": task.runner_attempts,
         "runner_last_error": task.runner_last_error,
+        **({"error_code": task.error_code, "error_details": task.error_details}
+           if not ctx.dry_run and task.error_code else {}),
         "response": "",
         "structured_output": _build_structured_output_payload(ctx),
         "used_tools": task.used_tools,
@@ -143,6 +145,8 @@ def _build_runner_result(ctx: RunnerResultContext) -> SubAgentRunnerResult:
         lesson_count=ctx.lesson_count,
         blocked_reason=ctx.parsed.blocked_reason,
         created_at=ctx.now,
+        error_code=task.error_code if not ctx.dry_run else "",
+        error_details=task.error_details if not ctx.dry_run else {},
     )
 
 

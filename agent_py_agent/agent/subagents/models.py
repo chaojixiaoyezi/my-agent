@@ -101,6 +101,8 @@ class FailureType(str, Enum):
     # 不是任务失败也不是代码错误；不进自动重跑名单（本进程正在停机，重跑也只会再被拒），重启后也不会自动重跑，
     # 父级按 recovery_decision 用同一 run 续派。
     MODEL_CALL_ADMISSION_CLOSED = "model_call_admission_closed"
+    # 空响应的纠正在原采样内完成，此终态分类不授予整轮自动重派资格。
+    MODEL_EMPTY_RESPONSE = "model_empty_response"
     MODEL_ERROR = "model_error"
     NO_PROGRESS_FUSE = "no_progress_fuse"
     PERMISSION_BLOCKED = "permission_blocked"

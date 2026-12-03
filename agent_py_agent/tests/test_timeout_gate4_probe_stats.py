@@ -1,11 +1,8 @@
 from __future__ import annotations
 
-"""第1项 B 门槛4 验收测试: 动态超时 probe 统计(最小样本/滑窗/去极值/回退/边界)。
+"""首 token 估计的最小样本、固定去极值、窗口与回退行为。"""
 
-steward seq 1500 细化要求(门槛4 独立切片): 最小样本数/异常值去极值/滑窗
-上限/无样本回退 fixed-rate/配置边界, 带行为开关(probe_outlier_trim)与
-回退证据(source 字段), 不与超时修复混发。
-"""
+from statistics import mean
 
 import pytest
 
@@ -96,38 +93,27 @@ def test_min_samples_met_uses_probe() -> None:
 # ---------------------------------------------------------------- 2. 异常值去极值
 
 def test_outlier_trim_ignores_extreme_latency() -> None:
-    """high 点含极端值时 trim 开启 -> 去极值取均值(斜率不被极值主导)。"""
-    ledger = _merge(
-        _probe_ledger(5000, [5.0, 6.0]),
-        _probe_ledger(10000, [8.0, 9.0, 100.0]),  # 100 为异常高时延
-    )
-    est_trim = _estimate(ledger, probe_outlier_trim=True)
-    est_no_trim = _estimate(ledger, probe_outlier_trim=False)
-    assert est_trim.source.startswith("probe_")
-    # trim: high=9(去极值后中位), slope=0.0007, prefill(1000)=0.7
-    # no-trim: high=39, slope=0.0067, prefill=6.7 -> trim 显著更小
-    assert est_trim.prefill_seconds == pytest.approx(0.7)
-    assert est_trim.prefill_seconds < est_no_trim.prefill_seconds
+    low = [5.0, 6.0]
+    high = [8.0, 9.0, 100.0]
+    est = _estimate(_merge(_probe_ledger(5000, low), _probe_ledger(10000, high)))
+    untrimmed_prefill_seconds = (mean(high) - mean(low)) * (1000 / 5000)
+
+    assert est.source.startswith("probe_")
+    assert est.prefill_seconds == pytest.approx(0.7)
+    assert est.prefill_seconds < untrimmed_prefill_seconds
 
 
 # ---------------------------------------------------------------- 3. 滑窗上限
 
 def test_window_limits_to_recent_samples() -> None:
-    """滑窗上限=5: 最早写入的陈旧极端样本被窗口排除(seq1554 证据缺口补强)。
-
-    陈旧样本 50/80 放在最早写入; trim 关闭 + 精确期望值下断言窗口确实
-    排除它——若 50/80 被计入窗口(6 条全取), trim=False 均值 12.83/20.33
-    -> prefill=1.5, 与 0.6 显著不同, 区分「滑窗排除」与「去极值」。
-    """
+    # 高侧在窗内也有极值，去极值无法掩盖陈旧的第六条样本意外混入。
     ledger = _merge(
-        _probe_ledger(5000, [50.0, 5.0, 5.2, 5.4, 5.6, 5.8]),  # 50 最早写入
-        _probe_ledger(10000, [80.0, 8.0, 8.2, 8.4, 8.6, 8.8]),  # 80 最早写入
+        _probe_ledger(5000, [50.0, 5.0, 5.2, 5.4, 5.6, 5.8]),
+        _probe_ledger(10000, [80.0, 8.0, 8.2, 8.4, 8.6, 100.0]),
     )
-    est = _estimate(ledger, probe_window_samples=5, probe_outlier_trim=False)
-    assert est.source.startswith("probe_")
-    assert est.source.endswith("_n5")  # 窗口 5 条(每侧)
-    # trim=False 下窗口 5 条均值 5.4/8.4(50/80 不在窗口): slope=0.0006,
-    # prefill(1000)=0.6——若 50/80 被计入则 prefill=1.5, 断言精确区分
+    est = _estimate(ledger, probe_window_samples=5)
+
+    assert est.source.endswith("_n5")
     assert est.prefill_seconds == pytest.approx(0.6)
 
 
@@ -142,23 +128,7 @@ def test_asymmetric_window_counts_independent() -> None:
     assert est.source.endswith("_n2")  # min(2, 4) = 2, 两侧独立取窗
 
 
-# ---------------------------------------------------------------- 4. 行为开关: trim 关闭
-
-def test_trim_off_uses_full_mean() -> None:
-    """probe_outlier_trim=False -> 全样本均值(不去极值, 与 trim 结果不同)。"""
-    ledger = _merge(
-        _probe_ledger(5000, [1.0, 10.0, 100.0]),
-        _probe_ledger(10000, [2.0, 12.0, 102.0]),
-    )
-    est = _estimate(ledger, probe_outlier_trim=False)
-    # 全均值 low=37, high=38.67: slope=(38.67-37)/5000, prefill(1000)=0.334
-    assert est.prefill_seconds == pytest.approx(
-        (38.6667 - 37.0) / 5000.0 * 1000.0, abs=1e-4
-    )
-    assert est.source.startswith("probe_")
-
-
-# ---------------------------------------------------------------- 5. 配置边界
+# ---------------------------------------------------------------- 4. 配置边界
 
 def test_clamp_boundary_min_gt_max() -> None:
     """min>max 配置边界 -> clamp 后 max=min, timeout 不低于 min。"""

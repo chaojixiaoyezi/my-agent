@@ -10,6 +10,7 @@ from ..backends import (
     is_provider_timeout_error,
     is_provider_transient_error,
 )
+from ..backends.errors import is_empty_provider_response_error
 from ..capability.config import CapabilityConfig
 from ..memory_archive import write_recovery_snapshot
 from ..memory_archive.snapshots import RecoverySnapshotInput
@@ -237,18 +238,25 @@ def _write_subagent_recovery_snapshot(agent, snapshot: RecoverySnapshotParams) -
 
 def _handle_subagent_run_failure(agent, params: SubagentRunFailureParams):
     failure_type = _subagent_run_failure_type(params.exc)
+    error_code, error_details = _subagent_run_failure_evidence(params.exc)
+    message = (
+        f"{error_code}：模型接口返回空响应，该次采样未触发工具执行。{error_details['next_action']}"
+        if error_code else f"runner 执行失败: {params.exc}"
+    )
     failed_result = agent.subagents.runner_result.record_runner_result(
         RecordRunnerResultParams(
             run_id=params.run_id,
             attempt_id=params.active_attempt_id,
             dry_run=False,
             ok=False,
-            message=f"runner 执行失败: {params.exc}",
+            message=message,
             prompt=params.prompt,
             status="FAILED",
             turn_end_reason="error",
             verification_status="UNVERIFIED",
             failure_type=failure_type,
+            error_code=error_code,
+            error_details=error_details,
         )
     )
     agent._write_subagent_recovery_snapshot(
@@ -258,7 +266,7 @@ def _handle_subagent_run_failure(agent, params: SubagentRunFailureParams):
             response_text=failed_result.message,
             backend="",
             status=failed_result.status,
-            error_code=failure_type,
+            error_code=getattr(failed_result, "error_code", "") or failure_type,
             tool_calls=[],
         )
     )
@@ -540,7 +548,7 @@ def _planner_record_status(parsed, state: dict) -> tuple[bool, str, str, str]:
     return ok, decision, message, parse_error
 
 
-# LLM: 只按异常类型和结构化错误码分：宿主停机准入拒绝、供应超时、额度用完、供应瞬时，其余记 RUNNER_ERROR；不读异常正文。
+# LLM: 只按异常类型和结构化错误码分：宿主停机准入拒绝、供应超时、额度用完、供应瞬时、空响应，其余记 RUNNER_ERROR；不读异常正文。
 #   停机准入拒绝（含显式 __cause__ 链里的，见 contracts.model_call_ledger.find_model_call_admission_error）最先判，记成
 #   MODEL_CALL_ADMISSION_CLOSED：它随结果和恢复快照的 error_code 落盘，不进自动重跑名单，不能被兜底成可重跑的 runner_error。
 #   额度用完只读会话层唯一判定 conversation.compact_guard.is_provider_quota_failure，含大线程压缩调用撞额度的
@@ -559,4 +567,37 @@ def _subagent_run_failure_type(exc: BaseException) -> str:
         return FailureType.PROVIDER_QUOTA_EXHAUSTED.value
     if is_provider_transient_error(exc):
         return FailureType.TRANSIENT_ERROR.value
+    if is_empty_provider_response_error(exc):
+        return FailureType.MODEL_EMPTY_RESPONSE.value
     return FailureType.RUNNER_ERROR.value
+
+
+def _subagent_run_failure_evidence(exc: BaseException) -> tuple[str, dict[str, object]]:
+    """保留已知空响应的协议证据，不把采样内的零工具调用扩大成整轮零副作用。"""
+    if not is_empty_provider_response_error(exc):
+        return "", {}
+
+    details = exc.details if isinstance(exc.details, dict) else {}
+    attempts = details.get("attempts")
+    samples = attempts[:2] if isinstance(attempts, list) and attempts else [details]
+    sampling_attempts = []
+    for sample in samples:
+        if not isinstance(sample, dict):
+            continue
+        facts: dict[str, object] = {}
+        if sample.get("response_shape") == "empty_final":
+            facts["response_shape"] = "empty_final"
+        if type(sample.get("stream_end_frame")) is bool:
+            facts["stream_end_frame"] = sample["stream_end_frame"]
+        for key in ("text_chars", "tool_use_count"):
+            if type(sample.get(key)) is int and sample[key] >= 0:
+                facts[key] = sample[key]
+        if facts:
+            sampling_attempts.append(facts)
+    return exc.error_code, {
+        "phase": "provider_response",
+        "effect_scope": "provider_response_tools",
+        "effect_outcome": "not_started",
+        "sampling_attempts": sampling_attempts,
+        "next_action": "先核对 checkpoint 和已有工具结果，再从已保存的进度继续。若持续返回空响应，可切换模型或缩小单轮范围。",
+    }

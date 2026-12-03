@@ -51,6 +51,8 @@ class RecordRunnerResultParams:
     structured_repair_attempted: bool = False
     structured_repair_ok: bool = False
     structured_repair_error: str = ""
+    error_code: str = ""
+    error_details: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass
@@ -333,6 +335,9 @@ def apply_status_and_build_payload(
     apply_runner_result_fields(
         RunnerResultFieldParams(extracted.task, result_meta, status_context, extracted.parsed, now)
     )
+    if not params.dry_run:
+        extracted.task.error_code = params.error_code
+        extracted.task.error_details = dict(params.error_details)
     turn_end_reason = _effective_turn_end_reason(extracted.task, turn_end_reason)
     extracted.task.turn_end_reason = turn_end_reason
     extracted.turn_end_reason = turn_end_reason
