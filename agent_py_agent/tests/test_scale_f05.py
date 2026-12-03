@@ -8,6 +8,7 @@ import io
 import json
 import os
 import threading
+from collections import Counter
 from contextlib import contextmanager, nullcontext
 from dataclasses import replace
 from pathlib import Path
@@ -133,11 +134,10 @@ def test_real_creation_service_avoids_history_and_survives_restart(tmp_path, mon
             observed.setattr(builtins, "open", observe_open)
             # 清理先前夹具的不可达对象只发生在观察开始前；调用结束不靠 GC 回收来满足零泄漏。
             gc.collect()
-            before_fd = _fd_count()
             before_fds = _fd_snapshot()
             result = CreateSubagentsTool(agent).execute({"items": [{"goal": "整理一个独立模块"}], "defer_start": True})
-            fd_delta = _fd_count() - before_fd
             after_fds = _fd_snapshot()
+        fd_delta = len(after_fds) - len(before_fds)
         assert result.ok is (active < 8), result.output
         if active == 8:
             assert result.error_code == "SUBAGENT_CAPACITY_EXCEEDED", result.output
@@ -148,7 +148,7 @@ def test_real_creation_service_avoids_history_and_survives_restart(tmp_path, mon
         if fd_delta:
             print("wire_fd_delta=" + json.dumps({"history": history, "active": active,
                   "before": before_fds, "after": after_fds}, sort_keys=True))
-        assert fd_delta == 0, {"history": history, "active": active, "before": before_fds, "after": after_fds}
+        _assert_creation_balances_descriptors(root, before_fds, after_fds)
         before = available_creation_slots(agent)
         restarted = SimpleAgent(config, root)
         assert available_creation_slots(restarted) == before
@@ -295,6 +295,20 @@ def _fd_snapshot():
         except OSError:
             continue
     return result
+
+
+def _assert_creation_balances_descriptors(root, before, after):
+    """允许其它测试的闲置连接被回收，本轮根内所有目标的描述符数必须保持一致。"""
+    previous, current = Counter(before.values()), Counter(after.values())
+    root = root.resolve()
+    root_changes = {
+        target: (previous[target], current[target])
+        for target in previous.keys() | current.keys()
+        if previous[target] != current[target]
+        and Path(target.removesuffix(" (deleted)")).is_relative_to(root)
+    }
+    added = current - previous
+    assert not root_changes and not added, {"root_changes": root_changes, "added_targets": dict(added)}
 
 
 @contextmanager
