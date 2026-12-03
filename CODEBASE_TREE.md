@@ -3804,6 +3804,7 @@ agent_py_agent/
 |   |   |-- background_goal.py          # 后台 Goal 异常结算与续跑裁决，只持有精确领域和回调能力
 |   |   |-- goal_progress_fuse.py       # Goal 续跑只按工具账、Goal/任务结构快照累计连续空片并复用 host notice 提示
 |   |   |-- background_routing.py       # 线程及 owner 投递地址的只读选择，不消费来源或执行发送
+|   |   |-- background_restart_recovery.py  # 通用死亡恢复前核对已获准的原后台接班引用
 |   |   |-- background_shutdown.py      # 原后台片退出观察、重启预检及持久续跑交接
 |   |   |-- background_claim.py         # 后台执行领取、最终准入、共享心跳与精确 claim 结算
 |   |   |-- background_recovery.py      # 按次查询权威恢复阻断，只去重日志、不缓存执行资格
@@ -5547,6 +5548,7 @@ closed角色第三次读取验证入口：`agent_py_agent/tests/test_gateway_rol
 关键职责：`multiprocess_drain_runtime`仅在原已核W物理退出时区分非零退出与正常心跳，仍由完整P6封存；该测试不提供新执行器或自动恢复入口。
 
 - `agent_py_agent/agent/conversation/background_shutdown.py`：只保存同Gateway原future/claim/worker引用；停止服务不取消持久业务，未退/未结交原cleanup为incomplete。
+- `agent_py_agent/agent/conversation/background_restart_recovery.py` 从最终交接标记核实旧代退出、owner、原唤醒与领取代次，在通用死亡恢复前退回已证可续的运行。
 - `docs/design/GATEWAY_BACKGROUND_SLICE_SHUTDOWN.md`：后台片停机顺序、真实退出与676失败/恢复边界。
 
 

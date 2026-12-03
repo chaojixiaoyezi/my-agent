@@ -331,6 +331,7 @@ def test_conflicting_operations_are_refused_immediately_at_every_entry(tmp_path,
     before = _incumbent(paths, incumbent, pid)
     monkeypatch.setattr(gateway_restart_handover, "get_running_pid", lambda _path: pid)
     monkeypatch.setattr(gateway_restart_handover, "is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: {"pid": pid, "start_time": 10})
     monkeypatch.setattr(gateway_restart_handover, "refuse_stopping_hosting_gateway", lambda _pid: False)
     clock = _forbid_sleep(monkeypatch)
     agent = _admin_agent()
@@ -485,19 +486,19 @@ def test_bounded_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch, c
     assert clock.now <= 30
 
 
-@pytest.mark.parametrize("old_process_exits", [True, False])
+@pytest.mark.parametrize("published_at, exited_at", [(29.5, 30.3), (29.5, None), (1.0, 4.0), (1.0, None)])
 def test_offline_stop_waits_once_for_original_exit_after_on_time_marker(tmp_path, monkeypatch, capsys,
-                                                                    old_process_exits):
+                                                                    published_at, exited_at):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
     pid = 4242
     identity = {"pid": pid, "start_time": 11.0}
     monkeypatch.setattr(gateway_restart_handover, "is_pid_alive",
-                        lambda _pid: not old_process_exits or clock.now < 30.3)
+                        lambda _pid: exited_at is None or clock.now < exited_at)
     monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
 
     def tick(now):
-        if now < 29.5 or restart_service.restart_completed_path(paths).exists():
+        if now < published_at or restart_service.restart_completed_path(paths).exists():
             return
         request = read_json_file(restart_service.restart_request_path(paths))
         write_json_file_atomic(restart_service.restart_completed_path(paths), {
@@ -507,10 +508,12 @@ def test_offline_stop_waits_once_for_original_exit_after_on_time_marker(tmp_path
         })
 
     clock = _start_cli(monkeypatch, paths, pid, tick)
-    assert gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid) == (0 if old_process_exits else 2)
-    assert clock.now == (30.5 if old_process_exits else 29.5 + gateway_restart_handover.SHUTDOWN_WAIT_SECONDS)
-    if not old_process_exits:
+    assert gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid) == (0 if exited_at is not None else 2)
+    if exited_at is None:
+        assert clock.now == max(30, published_at + gateway_restart_handover.SHUTDOWN_WAIT_SECONDS)
         assert "未在退出宽限内结束" in capsys.readouterr().err
+    else:
+        assert exited_at <= clock.now < exited_at + 0.25
 
 
 @pytest.mark.parametrize("operation", ["restart", "stop_for_update"])
@@ -552,3 +555,63 @@ def test_expired_request_cannot_begin_cleanup_of_live_gateway(tmp_path, monkeypa
         assert phase["reason"] == "restart_request_expired" and phase["service_cleanup_started"] is False
     finally:
         restart_service.reset_restart_drain_state()
+
+
+@pytest.mark.parametrize("drain_ok", [True, False])
+def test_restart_lock_contention_cannot_publish_cancelled_for_pending_request(tmp_path, monkeypatch, drain_ok):
+    from agent_py_agent.agent.common.json_io import locked_json_path
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    pid = os.getpid()
+    identity = {"pid": pid, "host_id": "fixture", "start_time": 10}
+    agent = _admin_agent()
+    context = SimpleNamespace(paths=paths, agent=agent, process_identity=identity, process_started_at=1)
+    write_json_file_atomic(paths.state, {"pid": pid, "process_identity": identity, "status": "running"})
+    row = restart_service.submit_restart_request(
+        paths, target_pid=pid, requester={}, reason="contention regression", cooldown_seconds=0,
+        operation="stop_for_update", config=agent.config,
+    )["request"]
+    hold = Event()
+    release = Event()
+    acquired = Event()
+
+    def concurrent_submitter():
+        try:
+            if hold.wait(5):
+                with locked_json_path(restart_service.restart_request_path(paths)):
+                    acquired.set()
+                    release.wait(5)
+        finally:
+            acquired.set()
+
+    def drain_while_request_is_locked(*args, **kwargs):
+        hold.set()
+        assert acquired.wait(5) and not release.is_set()
+        return {"ok": drain_ok, "reason": "drain_timeout"}
+
+    writer = Thread(target=concurrent_submitter)
+    writer.start()
+    try:
+        monkeypatch.setattr(gateway_restart_handover, "run_restart_drain", drain_while_request_is_locked)
+        assert gateway_restart_handover.drain_for_requested_restart(context, identity) is None
+        assert read_json_file(paths.state).get("restart_drain", {}).get("phase") != "cancelled"
+        assert not restart_service.restart_draining()
+    finally:
+        release.set()
+        writer.join(5)
+        restart_service.reset_restart_drain_state()
+    assert not writer.is_alive()
+    assert restart_service.pending_restart_request(paths, pid=pid)["request_id"] == row["request_id"]
+    assert not restart_service.restart_completed_path(paths).exists()
+
+
+
+def test_offline_stop_refuses_missing_birth_before_request(tmp_path, monkeypatch, capsys):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    pid = os.getpid()
+    monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: {"pid": pid, "start_time": None})
+    assert gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid) == 2
+    assert not restart_service.restart_request_path(paths).exists()
+    assert "GATEWAY_RESTART_IDENTITY_UNCONFIRMED" in capsys.readouterr().err

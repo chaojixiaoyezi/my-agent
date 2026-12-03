@@ -1401,6 +1401,66 @@ class RuntimeRepository(
                 "SELECT * FROM agent_runs WHERE run_id = ?", (run_id,)
             ).fetchone()
 
+    def recover_background_restart_attempt(
+        self, authority: dict, *, owner_id: str, thread_id: str, generation: int,
+        runner_pid: int, runner_start_time: str, request_id: str,
+    ) -> str:
+        """收回已核验退出的原 Gateway 后台轮，空字符串表示可按原唤醒续接。"""
+        if holder_is_alive(runner_pid, runner_start_time):
+            return "background_attempt_runner_exit_unconfirmed"
+        agent_run_id, attempt_id = authority["agent_run_id"], authority["attempt_id"]
+        with self.transaction() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            row = conn.execute(
+                "SELECT ar.task_run_id, ar.status AS run_status, ar.workspace_epoch, "
+                "aa.status AS attempt_status, aa.ended_at, aa.metadata_json "
+                "FROM agent_runs ar JOIN agent_attempts aa ON aa.agent_run_id=ar.agent_run_id "
+                "AND aa.attempt_id=ar.current_attempt_id AND aa.attempt_generation=ar.current_attempt_generation "
+                "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id "
+                "WHERE ar.agent_run_id=? AND aa.attempt_id=? AND aa.attempt_generation=? "
+                "AND ar.run_id=? AND ar.role='main' AND ar.parent_agent_run_id='' "
+                # 无根任务的原后台轮不填 RuntimeDB thread_id；原会话 claim 已准确绑定 thread。
+                "AND t.task_id=? AND t.owner_id=? AND t.thread_id IN ('',?) "
+                "AND NOT EXISTS (SELECT 1 FROM thread_stop_fences WHERE attempt_id=aa.attempt_id)",
+                (agent_run_id, attempt_id, generation, authority["run_id"], authority["task_id"], owner_id, thread_id),
+            ).fetchone()
+            if row is None:
+                return "background_attempt_identity_changed"
+            meta = _json_object(row["metadata_json"])
+            if meta.get("runner_pid") != runner_pid or meta.get("runner_start_time") != runner_start_time:
+                return "background_attempt_runner_changed"
+            if _attempt_effect_blocker(conn, agent_run_id, attempt_id, generation) is not None:
+                return "background_attempt_effect_unsettled"
+            scope = exec_lock_scope(agent_run_id)
+            lock = conn.execute("SELECT * FROM resource_locks WHERE canonical_scope=?", (scope,)).fetchone()
+            if conn.execute("SELECT 1 FROM resource_locks WHERE attempt_id=? AND canonical_scope!=? LIMIT 1",
+                            (attempt_id, scope)).fetchone() is not None:
+                return "background_attempt_resource_lock_present"
+            if lock is not None and (
+                lock["attempt_id"] != attempt_id or lock["attempt_generation"] != generation
+                or lock["workspace_epoch"] != row["workspace_epoch"]
+                or lock["pid"] != runner_pid or lock["start_token"] != runner_start_time
+            ):
+                return "background_attempt_lock_identity_changed"
+            if row["attempt_status"] == "cancelled" and row["ended_at"] > 0 and lock is None:
+                return "" if row["run_status"] in RUN_STATUS_LEGACY_CREATED | {"cancelled"} else "background_run_terminal"
+            if (row["run_status"] not in RUN_STATUS_LEGACY_CREATED or row["ended_at"] != 0
+                    or row["attempt_status"] not in {"running", "created"}):
+                return "background_attempt_not_parkable"
+            current = time.time()
+            conn.execute("UPDATE agent_attempts SET status='cancelled', ended_at=? WHERE attempt_id=?",
+                         (current, attempt_id))
+            conn.execute("UPDATE agent_runs SET status='cancelled', updated_at=? WHERE agent_run_id=?",
+                         (current, agent_run_id))
+            _cancel_unstarted_tool_operations(conn, agent_run_id=agent_run_id, attempt_id=attempt_id, now=current)
+            conn.execute("DELETE FROM resource_locks WHERE canonical_scope=? AND attempt_id=?", (scope, attempt_id))
+            self._append_event_conn(conn, event_type="agent_run.completed", attempt_id=attempt_id,
+                agent_run_id=agent_run_id, task_run_id=row["task_run_id"], payload={
+                    "status": "cancelled", "runtime_reason": "gateway_restart_park",
+                    "restart_request_id": request_id, "claim_id": authority["claim_id"],
+                })
+        return ""
+
     # LLM: RuntimeDB 启动恢复复用 owner 活动回合的 current CAS；PID/start 身份不可核实则保持原行，不能以年龄推断死亡。
     # 函数用途: 启动时统一调和已经证实进程死亡的运行轮，与按用户恢复保持同一判断和写入路径。
     def recover_stale_attempts(self, *, now: float | None = None) -> list[str]:

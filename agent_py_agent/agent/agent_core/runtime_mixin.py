@@ -20,11 +20,17 @@ import time
 from contextlib import contextmanager, nullcontext
 from contextvars import Context, copy_context
 from dataclasses import dataclass, field, fields, replace
+from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
 
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.authority import conversation_transcript_is_authoritative
+from ..conversation.background_shutdown import (
+    BackgroundCommitRefused,
+    commit_background_slice,
+    current_slice_restart_parked,
+)
 from ..conversation.task_run_closeout import settle_terminal_task_run
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
 from ..runtime_db.run_takeover import TAKEOVER_RUNTIME_SOURCE
@@ -1149,11 +1155,23 @@ def _run_bound_turn(agent, user_prompt: str, current_params: RunParams, *, park:
         # 会话运行时 turn boundary: task_progress is advisory model state, not a
         # host-owned continuation trigger. A plain model final closes this turn;
         # only Compact continuation or a typed lifecycle event opens another slice.
-        finish_run_task_workspace_if_needed(agent, current_params, result)
-        _settle_main_agent_run(agent, current_params, result)
-        persist_cli_run_assistant(agent, current_params, result)
-        _acknowledge_foreground_recovery_notice(agent, current_params, result)
+        _commit_bound_turn_closeout(agent, current_params, result)
         return result
+
+
+def _commit_bound_turn_closeout(agent, params, result):
+    def close():
+        finish_run_task_workspace_if_needed(agent, params, result)
+        _settle_main_agent_run(agent, params, result)
+        persist_cli_run_assistant(agent, params, result)
+        _acknowledge_foreground_recovery_notice(agent, params, result)
+
+    if params.source == "background_main_agent" and params.context_scope != "task_local":
+        return commit_background_slice(
+            close, owner=params.request_id, watermark=params.attempt_id,
+            settle=getattr(result, "runtime_status", "") != "context_overflow",
+        )
+    return close()
 
 
 # LLM: 阶段诊断日志只在 MY_AGENT_STAGE_DEBUG=1 时输出，用于定位 run 内部耗时构成；
@@ -1246,11 +1264,14 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
                     loop_result = _execute_runtime_loop(agent, loop_params)
                 _log_run_stage("loop_done", params, started_mono=_run_stage_started)
                 ctx = agent._build_finalize_context(root_user_prompt, prepared, loop_result, params)
-            result = agent._get_finalization_service().finalize(ctx)
-            if params.business_context is not None and str(getattr(result, "runtime_status", "")) == "ok":
-                from ..conversation.session_tasks import stage_background_learning_candidate
-
-                stage_background_learning_candidate(agent, params=params, candidate=ctx)
+            finalize = partial(_finalize_runtime_turn, agent, params, ctx)
+            if params.source == "background_main_agent" and params.context_scope != "task_local":
+                result = commit_background_slice(
+                    finalize, owner=params.request_id, watermark=params.attempt_id,
+                    settle=getattr(ctx.final_response, "runtime_status", "") != "context_overflow",
+                )
+            else:
+                result = finalize()
             result.native_compact_carry = loop_result.native_compact_carry
             _log_run_stage("finalize_done", params, started_mono=_run_stage_started)
             return result
@@ -1264,16 +1285,41 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
         if approval_retirement_obligation(exc) is not None:
             _settle_approval_retirement_run(agent, params, exc)
             raise
-        # 会话运行时 在 task spawn 边界统一调用 on_task_finished；这里等价地覆盖
-        # 已绑定 attempt 后的所有入口，包括 skill/tool snapshot、provider
-        # capability probe、上下文准备、模型循环和 finalization。任何一步抛错
-        # 都不能让 TUI 已空闲而权威账本仍保留 running。
-        from ..conversation.background_execution import BackgroundCapacityDeferred
-
-        if not isinstance(exc, BackgroundCapacityDeferred):
-            update_runtime_fact_terminal_if_enabled(agent, params, exc)
-        _settle_main_agent_run_exception(agent, params, exc)
+        # 已绑定 attempt 的所有异常入口共用原收口。换代拒绝时只保留原执行凭证。
+        if params.source == "background_main_agent" and params.context_scope != "task_local":
+            if isinstance(exc, BackgroundCommitRefused):
+                if not current_slice_restart_parked():
+                    _record_runtime_turn_error(agent, params, InterruptedError("Gateway 已停止后台收口准入"))
+            elif isinstance(exc, InterruptedError):
+                _record_runtime_turn_error(agent, params, exc)
+            else:
+                try:
+                    commit_background_slice(partial(_record_runtime_turn_error, agent, params, exc),
+                                            owner=params.request_id, watermark=params.attempt_id)
+                except BackgroundCommitRefused as refused:
+                    if not current_slice_restart_parked():
+                        _record_runtime_turn_error(agent, params, InterruptedError("Gateway 已停止后台收口准入"))
+                    raise refused from None
+        else:
+            _record_runtime_turn_error(agent, params, exc)
         raise
+
+
+def _finalize_runtime_turn(agent, params, ctx):
+    result = agent._get_finalization_service().finalize(ctx)
+    if params.business_context is not None and str(getattr(result, "runtime_status", "")) == "ok":
+        from ..conversation.session_tasks import stage_background_learning_candidate
+
+        stage_background_learning_candidate(agent, params=params, candidate=ctx)
+    return result
+
+
+def _record_runtime_turn_error(agent, params, exc):
+    from ..conversation.background_execution import BackgroundCapacityDeferred
+
+    if not isinstance(exc, BackgroundCapacityDeferred):
+        update_runtime_fact_terminal_if_enabled(agent, params, exc)
+    _settle_main_agent_run_exception(agent, params, exc)
 
 
 # LLM: 真实ask已证明本调用未入handler，才沿原实际Params异常生命周期结算；既有活动操作/物理未知不收口，清理债务仍原对象上抛。

@@ -3,15 +3,20 @@
 from __future__ import annotations
 
 import json
+import os
+import sqlite3
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
+from dataclasses import dataclass
 
+from ..common.heartbeat import process_start_time, start_time_relation
 from ..concurrency.interrupt import WorkObservation, _ThreadExitObservation, interrupt_by_name
 from ..concurrency.work_item_pool import WorkItemHandle, WorkItemObservation
+from ..gateway_parts.io import GatewayLockDeadlineExpired, gateway_terminal_cleanup_scope
 from ..runtime_db.operations import (
     AGENT_RUN_TERMINAL_STATUSES,
     ATTEMPT_STATUS_UNKNOWN,
@@ -19,13 +24,18 @@ from ..runtime_db.operations import (
     attempt_status_is_terminal,
 )
 from ..runtime_db.repository import RuntimeRepository
+from ..runtime_errors import DataCorruptionError
+from .models import WakeSignal
 from .run_claim import conversation_claim_interrupt_name
 
 _CURRENT: ContextVar[BackgroundSlice | None] = ContextVar('background_shutdown_slice', default=None)
 _COMMIT_CONTROL: ContextVar[BackgroundShutdown | None] = ContextVar('background_commit_control', default=None)
+_SLICE_COMMIT = ContextVar('background_slice_commit', default=None)
 _CURATOR_SLICE: ContextVar[bool] = ContextVar('background_curator_slice', default=False)
 # 停止原已提交后台片的有界等待秒数；超时保留未确认责任，不取消长期任务或宣称排空。
 SHUTDOWN_WAIT_SECONDS = 2.0
+# 交接批准后仅再等已中断片退出；留出最终复核和标记发表的时间。
+_RESTART_SLICE_EXIT_WAIT_SECONDS = 0.25
 # 新提交只公平复核少量旧片；最终 shutdown 仍核全体原责任。
 _FINISHED_RECHECK_LIMIT = 8
 
@@ -39,7 +49,44 @@ class BackgroundCommitRefused(RuntimeError):
         RuntimeError.__init__(self, "后台提交未执行：本代正在排空，请由接班进程按原续点继续。")
 
 
-def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None) -> object:
+@contextmanager
+def background_slice_commit_scope():
+    """首次准入后，原片的交付与唤醒确认共用同一次提交责任。"""
+    item = _CURRENT.get()
+    if item is None or _active_slice_commit(item) is not None:
+        yield
+        return
+    with ExitStack() as stack:
+        scope = _SliceCommit(item, threading.get_ident(), stack)
+        token = _SLICE_COMMIT.set(scope)
+        try:
+            yield
+        finally:
+            _SLICE_COMMIT.reset(token)
+
+
+class _SliceCommit:
+    def __init__(self, item, thread_id, stack):
+        self.item = item
+        self.thread_id = thread_id
+        self.stack = stack
+        self.admitted = False
+
+
+def _active_slice_commit(item):
+    scope = _SLICE_COMMIT.get()
+    return scope if scope and scope.item is item and scope.thread_id == threading.get_ident() else None
+
+
+def commit_background_slice(operation, *, owner, watermark=None, settle=True):
+    """只有同代已观察的后台片接入本地提交门。"""
+    if _CURRENT.get() is None:
+        return operation()
+    return commit_transition_gate(operation, owner=owner, watermark=watermark, settle=settle)
+
+
+def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None,
+                           settle: bool = True) -> object:
     """在原控制器登记同步提交责任，门关闭时在正文执行前拒绝。"""
     from ..gateway_parts.restart_service import restart_draining, restart_phase
 
@@ -50,21 +97,37 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
         if restart_draining():
             raise BackgroundCommitRefused(owner, watermark)
         return operation()
-    token = object()
-    with control.lock:
-        phase = restart_phase()["phase"]
-        # 已领到的原片在回合等待期仍可收尾；维护线程和新提交继续受排空门约束。
-        phase_refused = (phase in {"tool_drain", "exiting"}
-                         or (phase == "turn_wait" and item is None and not _CURATOR_SLICE.get()))
-        if (control.stopping or control.restart_paused or (item is not None and (item.draining or item.finished))
-                or phase_refused):
-            raise BackgroundCommitRefused(owner, watermark)
-        control._committing[token] = owner
-    try:
+    scope = _active_slice_commit(item) if item is not None and settle else None
+    if scope is not None and scope.admitted:
         return operation()
-    finally:
+
+    @contextmanager
+    def register():
+        token = object()
         with control.lock:
-            del control._committing[token]
+            if item is not None:
+                # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
+                refused = control._restart_handoff_approved or control.stopping or item.draining or item.finished
+            else:
+                phase = restart_phase()["phase"]
+                refused = (control.stopping or control.restart_paused or phase in {"tool_drain", "exiting"}
+                           or (phase == "turn_wait" and not _CURATOR_SLICE.get()))
+            if refused:
+                raise BackgroundCommitRefused(owner, watermark)
+            control._committing[token] = owner
+            control._commit_revision += 1
+        try:
+            yield
+        finally:
+            with control.lock:
+                del control._committing[token]
+
+    if scope is not None:
+        scope.stack.enter_context(register())
+        scope.admitted = True
+        return operation()
+    with register():
+        return operation()
 
 
 # LLM: 只保原宿主已提交job中的确切claim和出生前worker观察，不能从task/latest投影生成中断对象。
@@ -78,6 +141,7 @@ class BackgroundSlice:
         self.lane = lane
         self.claims = []
         self.restart_wake = {}
+        self.restart_scheduler_claim = {}
         self.workers: list[WorkObservation] = []
         self.exited_worker_count = 0
         self.finished = False
@@ -86,12 +150,15 @@ class BackgroundSlice:
 
     # LLM: 调用点必须已登记同claim的interruptible；关闭门后即时中断并拒新片，不触碰后继claim。
     # 函数用途: 保存原领取句柄，让宿主停止只命中这一片。
-    def bind_claim(self, claim, *, pending_wakes=()):
+    def bind_claim(self, claim, *, pending_wakes=(), scheduler_claim=None):
         with self.owner.lock:
             self.claims.append(claim)
             if pending_wakes:
                 self.restart_wake[claim.claim_id] = pending_wakes
-            stopping = self.owner.stopping or self.draining
+            if scheduler_claim is not None:
+                self.restart_scheduler_claim[claim.claim_id] = scheduler_claim
+            self.owner._commit_revision += 1
+            stopping = self.owner.stopping or self.draining or self.owner._restart_handoff_approved
         if stopping:
             interrupt_by_name(conversation_claim_interrupt_name(claim.claim_id))
             raise InterruptedError('Gateway正在停止本次后台执行片')
@@ -107,6 +174,8 @@ class BackgroundSlice:
             with self.owner.lock:
                 self.claims = [item for item in self.claims if item is not claim]
                 self.restart_wake.pop(claim.claim_id, None)
+                self.restart_scheduler_claim.pop(claim.claim_id, None)
+                self.owner._commit_revision += 1
 
     # LLM: 无锁跨中断回调；仅冻结原claim列表，迟到bind会自己消费同一个停止事实。
     # 函数用途: 中断本片已经登记的准确claim，不发任务级取消。
@@ -124,6 +193,7 @@ class BackgroundSlice:
             return [{'reason': 'background_slice_running', 'ref': self.lane or 'submitted_slice'}]
         with self.owner.lock:
             claims, workers = tuple(self.claims), tuple(self.workers)
+            parked = self.restart_parked
         exited = {worker for worker in workers if worker.exited()}
         if exited:
             # 只在退出或未启动证明后释放原观察引用；UNKNOWN claim 留在原片。
@@ -134,19 +204,24 @@ class BackgroundSlice:
         out = [{'reason': 'background_model_worker_unsettled', 'ref': self.lane or 'original_worker'}
                for worker in workers if worker not in exited]
         for claim in claims:
+            if parked:
+                # 已停放的原领取由最终交接核验检查当前身份和未决操作。
+                out.append({"reason": "background_slice_running", "ref": self.lane})
+                continue
             try:
                 reason = self._claim_blocker(claim)
             except Exception:
                 reason = 'background_claim_unreadable'
             if reason:
-                out.append({'reason':reason, 'ref':claim.claim_id})
+                out.append({"reason": reason, "ref": claim.claim_id})
         return out
 
-    def restart_resume_refs(self):
+    def restart_resume_refs(self, *, deadline, runner_start, blockers):
         """核同一领取、当前执行账和未消费唤醒；复制已有恢复引用，不补写来源。"""
         with self.owner.lock:
             claims = tuple(self.claims)
             wakes = self.restart_wake.copy()
+            scheduler_claims = self.restart_scheduler_claim.copy()
             finished = self.finished
         if finished or not claims or self.lane is None:
             return []
@@ -155,35 +230,88 @@ class BackgroundSlice:
             readers = wakes.get(claim.claim_id)
             if not readers:
                 return []
-            row = claim.claims.load(claim.thread_id, claim_scope_id=claim.claim_scope_id)
-            if (row.get('load_error') or row.get('schema_version') != 'background_run_claim.v1'
-                    or row.get('claim_id') != claim.claim_id or row.get('thread_id') != claim.thread_id
-                    or row.get('status') != 'running' or row.get('cancel_requested')):
+            identity = {
+                "lane": self.lane, "claim_id": claim.claim_id, "thread_id": claim.thread_id,
+                "claim_scope_id": claim.claim_scope_id or claim.thread_id,
+                "runner_start_time": runner_start, "resume": True,
+            }
+            scope = nullcontext() if deadline is None else gateway_terminal_cleanup_scope(deadline=deadline)
+            try:
+                with scope:
+                    row = claim.claims.load(claim.thread_id, claim_scope_id=claim.claim_scope_id)
+                if (row.get("load_error") or row.get("schema_version") != "background_run_claim.v1"
+                        or row.get("claim_id") != claim.claim_id or row.get("thread_id") != claim.thread_id
+                        or row.get("status") != "running" or row.get("cancel_requested")):
+                    return []
+                runner = row.get("owner_process")
+                if not isinstance(runner, dict) or runner.get("pid") != os.getpid():
+                    return []
+                binding = row.get("runtime_authority")
+                task_id = str(row.get("task_id") or "")
+                generation = self._restart_attempt_generation(claim, binding, task_id, runner_start)
+                if binding is not None and generation is None:
+                    return []
+                storage = claim.claims.storage
+                identity.update(
+                    task_id=task_id, claim_owner_process=runner,
+                    owner_home=str(storage.resolve_compact_root().parent.resolve()),
+                    conversation_root=str(storage.root.resolve()),
+                    runtime_authority=binding, attempt_generation=generation,
+                )
+            except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
+                blockers.append(_unverified_wake({**identity, "pending_wake": readers[0][0]}, exc))
                 return []
-            binding = row.get('runtime_authority')
-            if binding is not None:
-                if (not isinstance(self.repo, RuntimeRepository) or not isinstance(binding, dict)
-                        or binding.get('schema_version') != 'conversation_claim_execution.v1'
-                        or binding.get('claim_id') != claim.claim_id or not binding.get('attempt_id')
-                        or not binding.get('agent_run_id')):
-                    return []
-                repo = RuntimeRepository(self.repo.db_path, read_only=True, existing_only=True)
-                attempt = repo.get_attempt(binding['attempt_id'])
-                run = repo.get_agent_run(binding['agent_run_id'])
-                if (attempt is None or run is None or attempt['agent_run_id'] != binding['agent_run_id']
-                        or run['current_attempt_id'] != binding['attempt_id']
-                        or attempt['status'] == ATTEMPT_STATUS_UNKNOWN
-                        or repo.unsettled_attempt_operations(binding['attempt_id'])
-                        or repo.attempt_has_uncertain_operation_effects(binding['attempt_id'])):
-                    return []
+
             for wake_id, reader in readers:
-                wake = reader(wake_id)
-                if (wake is None or wake.wake_signal_id != wake_id or wake.thread_id != claim.thread_id
-                        or wake.status != 'pending' or wake.handled_at):
+                ref = {**identity, "pending_wake": wake_id, "scheduler_claim": None}
+                try:
+                    wake = _restart_pending_wake(ref, reader, deadline)
+                    if wake is None:
+                        blockers.append(_unverified_wake(ref))
+                        return []
+                    ref["wake_task_id"] = str(wake.root_task_id or "")
+                    ref["reason"] = wake.reason
+                    if wake.reason == "scheduled_job_due":
+                        scheduler_proof = _restart_scheduler_proof(
+                            scheduler_claims.get(claim.claim_id), wake, runner_start, binding, deadline,
+                        )
+                        if scheduler_proof is None:
+                            blockers.append(_unverified_wake(ref, reason="background_restart_scheduler_unverified"))
+                            return []
+                        ref["scheduler_claim"] = scheduler_proof
+                except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
+                    blockers.append(_unverified_wake(ref, exc))
                     return []
-                refs.append({'lane': self.lane, 'claim_id': claim.claim_id, 'thread_id': claim.thread_id,
-                             'pending_wake': wake_id, 'resume': True})
+                refs.append(_RestartWakeProof(ref, reader, claim, self))
         return refs
+
+    def _restart_attempt_generation(self, claim, binding, task_id, runner_start):
+        if (not isinstance(self.repo, RuntimeRepository) or not isinstance(binding, dict)
+                or binding.get("schema_version") != "conversation_claim_execution.v1"
+                or binding.get("claim_id") != claim.claim_id or not binding.get("attempt_id")
+                or not binding.get("agent_run_id") or not runner_start):
+            return None
+        repo = RuntimeRepository(self.repo.db_path, read_only=True, existing_only=True)
+        attempt = repo.get_attempt(binding["attempt_id"])
+        run = repo.get_agent_run(binding["agent_run_id"])
+        task_run = repo.get_task_run(run["task_run_id"]) if run is not None else None
+        if (attempt is None or run is None or task_run is None
+                or attempt["agent_run_id"] != binding["agent_run_id"]
+                or run["run_id"] != binding.get("run_id") or run["parent_agent_run_id"] or run["role"] != "main"
+                or task_run["task_id"] != binding.get("task_id")
+                or (task_id and task_id != binding.get("task_id"))
+                or run["current_attempt_id"] != binding["attempt_id"]
+                or run["current_attempt_generation"] != attempt["attempt_generation"]
+                or run["status"] not in RUN_STATUS_LEGACY_CREATED | {"cancelled"}
+                or attempt["status"] not in {"running", "created", "cancelled"}):
+            return None
+        owner = json.loads(attempt["metadata_json"])
+        if (not isinstance(owner, dict) or owner.get("runner_pid") != os.getpid()
+                or start_time_relation(owner.get("runner_start_time"), runner_start) != "same"
+                or repo.unsettled_attempt_operations(binding["attempt_id"])
+                or repo.attempt_has_uncertain_operation_effects(binding["attempt_id"])):
+            return None
+        return int(attempt["attempt_generation"]) or None
 
     # LLM: 原claim必须仍是同一领取号且已由原finally结束；已发布authority才按准确attempt核原终态/操作/锁。
     # 函数用途: 核对原片的持久收尾，不创建attempt、不清理任何锁或来源。
@@ -227,6 +355,56 @@ class BackgroundSlice:
 
 # LLM: 一个context只持同一原supervisor引用和在途观察，默认构造无I/O；不可据此授执行、清UNKNOWN或取消业务。
 # 类用途: 在调度线程和宿主cleanup之间传递早停事实与有界退出结果。
+@dataclass(frozen=True)
+class _RestartWakeProof:
+    ref: dict
+    reader: Callable
+    claim: object
+    item: BackgroundSlice
+
+
+def _restart_pending_wake(ref, reader, deadline):
+    wake_id = ref["pending_wake"]
+    wake = reader(wake_id) if deadline is None else reader(wake_id, deadline=deadline)
+    if (not isinstance(wake, WakeSignal) or wake.wake_signal_id != wake_id
+            or wake.thread_id != ref["thread_id"]
+            or ("wake_task_id" in ref and str(wake.root_task_id or "") != ref["wake_task_id"])
+            or ("reason" in ref and wake.reason != ref["reason"])
+            or wake.status != "pending" or wake.handled_at):
+        return None
+    return wake
+
+
+def _restart_scheduler_proof(scheduler_claim, wake, runner_start, binding, deadline):
+    if scheduler_claim is None or not runner_start:
+        return None
+    claim, reader = scheduler_claim
+    if (claim.run_id != wake.root_task_id or claim.run_id != wake.metadata.get("scheduler_run_id")
+            or claim.run.get("job_id") != wake.metadata.get("scheduler_job_id")):
+        return None
+    row = reader(claim.run_id, deadline=deadline)
+    if (row is None or row.get("status") not in {"claimed", "running"}
+            or (row["status"] == "running" and (
+                binding is None or row.get("execution_target") is not None or not row.get("use_llm", True)))
+            or row.get("claim_id") != claim.claim_id or row.get("claim_epoch") != claim.run.get("claim_epoch")
+            or row.get("job_id") != claim.run.get("job_id") or row.get("thread_id") != wake.thread_id
+            or row.get("wake_signal_id") != wake.wake_signal_id or row.get("runner_pid") != os.getpid()
+            or start_time_relation(row.get("runner_start_time"), runner_start) != "same"):
+        return None
+    return {"run_id": claim.run_id, "claim_id": claim.claim_id,
+            "claim_epoch": row["claim_epoch"], "job_id": row["job_id"]}
+
+
+def _wake_proof_key(ref):
+    return ref["lane"], ref["claim_id"], ref["pending_wake"]
+
+
+def _unverified_wake(ref, exc=None, *, reason="background_restart_wake_unverified"):
+    return {"reason": "background_restart_wake_deadline" if isinstance(exc, GatewayLockDeadlineExpired) else reason,
+            "ref": ref.get("lane"), "claim_id": ref.get("claim_id"), "pending_wake": ref.get("pending_wake"),
+            **({"error_type": type(exc).__name__} if exc is not None else {})}
+
+
 def _lane_ref(lane):
     if isinstance(lane, tuple) and len(lane) == 2:
         # JSON 编码避免 owner 或 thread 中的分隔符产生身份冲突。
@@ -286,8 +464,10 @@ class BackgroundShutdown:
         self.slices = set()
         self._finished_rechecks = OrderedDict()
         self._committing: dict[object, str] = {}
+        self._commit_revision = 0
         self._curator_stores: dict[str, object] = {}
         self._restart_handoff_lanes = set()
+        self._restart_wake_proofs = {}
         self._restart_handoff_approved = False
         self._restart_deadline: float | None = None
 
@@ -315,16 +495,14 @@ class BackgroundShutdown:
             self.supervisor = supervisor
 
     # LLM: 先关闭新片准入再在锁外通知准确claim，未绑定claim的job之后仍看到stopping。
-    # 函数用途: 开始同一两秒预算的后台收尾，保留所有持久业务来源。
+    # 函数用途: 开始有界后台收尾，保留所有持久业务来源。
     def stop(self):
         with self.lock:
             if not self.stopping:
                 self.stopping = True
-                self.deadline = time.monotonic() + SHUTDOWN_WAIT_SECONDS
-                if self._restart_handoff_approved:
-                    # 已给原片完整排空窗口。剩余时间用于发表交接与关闭宿主，避免重复等待同一已证明的工作。
-                    self.deadline = time.monotonic()
-                elif self._restart_deadline is not None:
+                wait = _RESTART_SLICE_EXIT_WAIT_SECONDS if self._restart_handoff_approved else SHUTDOWN_WAIT_SECONDS
+                self.deadline = time.monotonic() + wait
+                if self._restart_deadline is not None:
                     self.deadline = min(self.deadline, self._restart_deadline)
             self._restart_decision.notify_all()
             slices = tuple(self.slices)
@@ -343,7 +521,8 @@ class BackgroundShutdown:
             self._restart_deadline = cleanup_deadline if cleanup_deadline is not None else deadline
         local_deadline = deadline if deadline is not None else time.monotonic() + SHUTDOWN_WAIT_SECONDS
         while True:
-            blockers = self.blockers()
+            with gateway_terminal_cleanup_scope(deadline=local_deadline):
+                blockers = self.blockers()
             if not blockers:
                 return []
             remaining = local_deadline - time.monotonic()
@@ -381,7 +560,7 @@ class BackgroundShutdown:
             deadline = self._restart_deadline
         return maximum if deadline is None else min(maximum, max(0.0, deadline - time.monotonic()))
 
-    def prepare_restart_resume(self, blockers, *, process_identity=None):
+    def prepare_restart_resume(self, blockers, *, process_identity=None, deadline=None):
         """逐项核可续原片、已登记的记忆事务与尚未开始的原队列。"""
         reasons = {"background_slice_running", "background_future_unsettled", "background_curator_future_unsettled"}
         if not blockers or any(row['reason'] not in reasons for row in blockers):
@@ -392,7 +571,15 @@ class BackgroundShutdown:
             slices = tuple(item for item in self.slices if item.lane in lanes)
             stores = self._curator_stores.copy()
             supervisor = self.supervisor
-        proofs = [ref for item in slices for ref in item.restart_resume_refs()]
+            revision = self._commit_revision
+            deadline = self._restart_deadline if deadline is None else deadline
+            if self._committing or self.stopping:
+                return []
+        runner_start = process_start_time(os.getpid()) if slices else None
+        wake_proofs = [proof for item in slices for proof in item.restart_resume_refs(
+            deadline=deadline, runner_start=runner_start, blockers=blockers,
+        )]
+        proofs = [proof.ref for proof in wake_proofs]
         active_lanes = {item.lane for item in slices}
         queued_lanes = lanes - active_lanes
         for key, future in getattr(supervisor, '_inflight', {}).copy().items():
@@ -410,15 +597,56 @@ class BackgroundShutdown:
                 return []
             proofs.append({'lane': ref, 'resume': True, 'curator': True, **proof})
         with self.lock:
+            if self.stopping or self._committing or self._commit_revision != revision:
+                return []
             self._restart_handoff_lanes = active_lanes
+            self._restart_wake_proofs = {_wake_proof_key(proof.ref): proof for proof in wake_proofs}
             self._restart_handoff_approved = True
         return proofs
+
+    def verify_restart_resume(self, refs, *, deadline=None):
+        """关闭提交门后，用原 reader 复核原 wake 和已发表的执行身份。"""
+        with self.lock:
+            proofs = self._restart_wake_proofs.copy()
+            deadline = self._restart_deadline if deadline is None else deadline
+        blockers = []
+        for ref in refs:
+            if not ref.get("pending_wake"):
+                continue
+            proof = proofs.get((ref.get("lane"), ref.get("claim_id"), ref["pending_wake"]))
+            if proof is None or proof.ref != ref:
+                blockers.append(_unverified_wake(ref))
+                continue
+            try:
+                self._verify_restart_wake(proof, deadline, blockers)
+            except (OSError, DataCorruptionError, sqlite3.Error, ValueError, TypeError) as exc:
+                blockers.append(_unverified_wake(ref, exc))
+        return blockers
+
+    def _verify_restart_wake(self, proof, deadline, blockers):
+        ref = proof.ref
+        if _restart_pending_wake(ref, proof.reader, deadline) is None:
+            blockers.append(_unverified_wake(ref))
+            return
+        scope = nullcontext() if deadline is None else gateway_terminal_cleanup_scope(deadline=deadline)
+        with scope:
+            row = proof.claim.claims.load(ref["thread_id"], claim_scope_id=ref["claim_scope_id"])
+        binding = row.get("runtime_authority")
+        if (row.get("load_error") or row.get("schema_version") != "background_run_claim.v1"
+                or row.get("claim_id") != ref["claim_id"] or row.get("thread_id") != ref["thread_id"]
+                or row.get("owner_process") != ref["claim_owner_process"] or row.get("cancel_requested")
+                or row.get("status") not in {"running", "cancelled"} or binding != ref["runtime_authority"]
+                or (binding is not None and proof.item._restart_attempt_generation(
+                    proof.claim, binding, ref["task_id"], ref["runner_start_time"],
+                ) != ref["attempt_generation"])):
+            blockers.append(_unverified_wake(ref, reason="background_restart_claim_unverified"))
 
     def resume_after_restart_cancel(self):
         """复原新片准入，保留原业务执行和持久来源。"""
         with self.lock:
             self.restart_paused = False
             self._restart_handoff_lanes.clear()
+            self._restart_wake_proofs.clear()
             self._restart_handoff_approved = False
             self._restart_deadline = None
             self._restart_decision.notify_all()
@@ -451,6 +679,7 @@ class BackgroundShutdown:
             _CURRENT.reset(token)
             with self.lock:
                 item.finished = True
+                self._commit_revision += 1
             self._recheck_finished(item)
 
     def _recheck_finished(self, item):
@@ -469,9 +698,11 @@ class BackgroundShutdown:
     # LLM: future只是原提交责任之一；原claim/attempt和模型worker也必须核收。轮询不启动新执行或重试业务。
     # 函数用途: 在第一次停止的绝对期限内等待原工作返回，超时保留准确阻塞。
     def wait(self):
-        while self.blockers() and time.monotonic() < self.deadline:
-            time.sleep(min(.01, max(0.0, self.deadline-time.monotonic())))
-        return self.blockers()
+        scope = nullcontext() if self._restart_deadline is None else gateway_terminal_cleanup_scope(deadline=self.deadline)
+        with scope:
+            while (blockers := self.blockers()) and time.monotonic() < self.deadline:
+                time.sleep(min(.01, max(0.0, self.deadline-time.monotonic())))
+            return blockers
 
     # LLM: 仅消费原supervisor的future和本片原观察；不把未开始future取消当运行中job物理退出证明。
     # 函数用途: 为cleanup生成无正文的后台未结清清单。
@@ -493,10 +724,10 @@ class BackgroundShutdown:
 
 # LLM: 只在真实 claim 已登记中断名后通知宿主观察者。
 # 函数用途: 把当前领取的原句柄交给这一片已存在的宿主停止观察。
-def observe_background_claim(claim, *, pending_wakes=()):
+def observe_background_claim(claim, *, pending_wakes=(), scheduler_claim=None):
     item = _CURRENT.get()
     if item is not None:
-        item.bind_claim(claim, pending_wakes=pending_wakes)
+        item.bind_claim(claim, pending_wakes=pending_wakes, scheduler_claim=scheduler_claim)
 
 
 # LLM: 有/无后台片均沿同一原观察启动；准备失败或原生非启动证明才调用一次准确释放回调，未知启动保留且原异常重抛。
@@ -587,7 +818,18 @@ def check_background_admission():
         raise InterruptedError('Gateway已停止接纳新的后台claim')
 
 
+def current_slice_stopping() -> bool:
+    item = _CURRENT.get()
+    if item is None:
+        return False
+    with item.owner.lock:
+        return item.owner.stopping or item.draining
+
+
 def current_slice_restart_parked() -> bool:
     """只读取原宿主片的park事实，不解析模型回执或中断文案。"""
     item = _CURRENT.get()
-    return item is not None and item.restart_parked
+    if item is None:
+        return False
+    with item.owner.lock:
+        return item.restart_parked or item.lane in item.owner._restart_handoff_lanes

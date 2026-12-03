@@ -27,7 +27,11 @@ from ..agent.gateway_parts.gateway_state_bounds import (
     project_refs,
     ref_count,
 )
-from ..agent.gateway_parts.io import read_json_file, update_json_file_atomic
+from ..agent.gateway_parts.io import (
+    read_json_file,
+    read_json_file_report,
+    update_json_file_atomic,
+)
 from ..agent.gateway_parts.request_worker import admission
 from ..agent.gateway_parts.restart_service import (
     _POLL_SECONDS as _RESTART_POLL_SECONDS,
@@ -87,10 +91,12 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     request_id = str(request.get("request_id") or "")
     background_shutdown = getattr(context, "background_shutdown", None)
     now = time.monotonic()
-    cleanup_deadline = now + restart_request_remaining(request, timeout, now=time.time())
-    # 为退出、最后的标记发表以及进程尾部收尾预留同一预算内的余量。
-    reserve = min(SHUTDOWN_WAIT_SECONDS + _RESTART_POLL_SECONDS, timeout / 10)
-    deadline = max(now, cleanup_deadline - reserve)
+    hard_deadline = now + restart_request_remaining(request, timeout, now=time.time())
+    # 先收尾、再复核续点、最后发表标记。三段都消费旧进程的同一绝对期限。
+    publish_reserve = min(SHUTDOWN_WAIT_SECONDS, timeout / 20)
+    cleanup_deadline = max(now, hard_deadline - publish_reserve)
+    final_proof_deadline = hard_deadline - publish_reserve / 2
+    deadline = max(now, cleanup_deadline - min(SHUTDOWN_WAIT_SECONDS, timeout / 10))
 
     # LLM: 仅合计前台准入与后台纯内存片计数，不把blockers/数据库/指标投影当生命周期权威。
     # 函数用途: 让后台发起重启的当前回合也能在开门阶段完成工具收尾。
@@ -126,8 +132,9 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
             blockers = background_shutdown.pause_for_restart(
                 deadline=deadline, cleanup_deadline=cleanup_deadline, stop_requested=stop_requested,
             )
-            resume_refs = (background_shutdown.prepare_restart_resume(blockers, process_identity=process_identity)
-                           if blockers and not stop_requested() else [])
+            resume_refs = (background_shutdown.prepare_restart_resume(
+                blockers, process_identity=process_identity, deadline=cleanup_deadline,
+            ) if blockers and not stop_requested() else [])
         except Exception as exc:
             blockers.append({"reason": "background_drain_unreadable", "error_type": type(exc).__name__})
             resume_refs = []
@@ -151,7 +158,9 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
         checked, refusal = admit_restart_request(paths, request, process_identity=process_identity,
                                                   budget=timeout, begin_cleanup=True)
         if checked is not None:
-            return _mark_drained_restart(context, checked, {**result, "restart_receipt": receipt})
+            report = _mark_drained_restart(context, checked, {**result, "restart_receipt": receipt})
+            report["final_proof_deadline"] = final_proof_deadline
+            return report
         result = {"reason": refusal}
     _cancel_reversible_restart(context, request, result, receipt)
     return None
@@ -169,9 +178,9 @@ def _cancel_reversible_restart(context, request, result, receipt):
     refs = result.get("unresolved_operation_refs") or result.get("executing_tools")
     if receipt:
         result["restart_receipt"] = receipt_with_blockers(receipt, refs) if refs is not None else receipt
-    # 锁忙或换票时保留磁盘原件。下一拍仍按原代次和绝对期限校验。
-    if reason not in {"restart_request_changed", "restart_request_lock_busy"}:
-        cancel_restart_request(context.paths, request, result)
+    # 尚可被下一拍领取的原件不能向等待端报告取消。
+    if not cancel_restart_request(context.paths, request, result):
+        return
     _publish_drain_state(context.paths, {"phase": "cancelled", "reason": reason,
                                         "request_id": request["request_id"], "service_cleanup_started": False,
                                         "unresolved_operation_refs": result.get("unresolved_operation_refs", []),
@@ -254,11 +263,18 @@ def _finalize_reference_sets(marker, cleanup, executing):
 
 # LLM: 原服务cleanup之后、spawn之前裁决；只更新同request/旧代标记，所有等待已在调用方锁外完成；关口前停住的前台回合只入continuation_refs，不豁免其它阻塞。
 # 函数用途: 区分正常排空、续跑交接、明确强制与意外未排空，把未确认责任完整交给接班回执，停在关口前的回合交接班续跑。
-def finalize_restart_cleanup(context, marker: dict, cleanup: dict) -> dict:
+def finalize_restart_cleanup(context, marker: dict, cleanup: dict, *, proof_deadline: float | None = None) -> dict:
     from ..agent.concurrency.restart_gate import executing_tool_snapshot
 
     refs, continuation, model_continuations, effective_background = _finalize_reference_sets(
         marker, cleanup, executing_tool_snapshot(limit=None))
+    background_resume = marker.get("background_resume_refs") or []
+    if any(row.get("pending_wake") for row in background_resume):
+        control = getattr(context, "background_shutdown", None)
+        if control is None:
+            refs.append({"reason": "background_restart_proof_unavailable", "ref": "original_pending_wake"})
+        else:
+            refs.extend(control.verify_restart_resume(background_resume, deadline=proof_deadline))
     planned = marker.get("restart_receipt")
     receipt = receipt_with_blockers(planned, refs) if planned else {}
     receipt_fields = {"restart_receipt": receipt} if receipt else {}
@@ -266,7 +282,6 @@ def finalize_restart_cleanup(context, marker: dict, cleanup: dict) -> dict:
               and marker.get("restart_mode") != "fast")
     settled = not cleanup.get("alive_threads") and not effective_background
     clean = not refs and (cleanup.get("drain_complete") is True or (bool(continuation) and settled))
-    background_resume = marker.get("background_resume_refs") or []
     proven_lanes = {row["lane"] for row in background_resume if row.get("resume") is True and not row.get("curator")
                     and (row.get("pending_wake") or row.get("reselect_lane") is True)}
     proven_curators = {row["lane"] for row in background_resume if row.get("resume") is True and row.get("curator") is True
@@ -414,7 +429,9 @@ def wait_for_predecessor_exit(after_pid: int) -> bool:
 # 函数用途: 消费上一次安全重启的完成标记；没有或过期时返回 None。
 def take_restart_marker(paths) -> dict[str, object] | None:
     with measure_restart_startup("epoch_transfer"):
-        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive)
+        marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive, consume=False)
+        if marker is None or (marker.get("cleanup_result") or {}).get("status") != "safe_background_handoff":
+            marker = consume_restart_marker(paths, old_pid_alive=is_pid_alive)
     if marker is None:
         mark_restart_startup_phase("epoch_transfer", "not_applicable")
     return marker
@@ -572,6 +589,10 @@ __all__ = [
 # 函数用途: 为离线更新排空并停止准确 Gateway；可逆取消保原服务，收尾后失败明确要求核验恢复，不强杀工具。
 def safe_stop_for_update(agent, paths, pid):
     original_identity = build_process_identity(pid)
+    if original_identity.get("start_time") is None:
+        print(f"GATEWAY_RESTART_IDENTITY_UNCONFIRMED：无法确认原进程 PID {pid} 的出生身份，尚未提交更新停机。"
+              "请用 my-agent gateway status 核验原实例后再更新。", file=sys.stderr)
+        return 2
     result = submit_restart_request(
         paths, target_pid=pid, requester={"kind": "cli"}, reason="离线更新排空",
         cooldown_seconds=0, operation="stop_for_update", config=agent.config, target_identity=original_identity,
@@ -594,14 +615,15 @@ def safe_stop_for_update(agent, paths, pid):
     print('更新正在等待原回合和工具排空。' + render_restart_receipt(receipt), flush=True)
     # 每次先核原代退出/取消，再按同一预算决定是否继续等待。
     while True:
-        state=read_json_file(paths.state)
+        state = read_json_file_report(paths.state, blocking=False).payload or {}
         phase=state.get('restart_drain') or {}
         if phase.get('request_id')==request_id and phase.get('phase') in {'cancelled', 'cleanup_failed'}:
             _report_unsuccessful_drain({**phase, "restart_receipt": phase.get("restart_receipt") or state.get("restart_receipt")}, pid)
             return 2
         # 先核 PID 再读最终标记，避免先读到 pending、下一刻见 PID 已退而误拒。
         alive = is_pid_alive(pid)
-        marker = read_json_file(restart_completed_path(paths))
+        marker_report = read_json_file_report(restart_completed_path(paths), blocking=False)
+        marker = marker_report.payload or {}
         cleanup = marker.get('cleanup_result') or {}
         original = (marker.get('request_id') == request_id and marker.get('old_pid') == pid
                     and marker.get('operation') == 'stop_for_update'
@@ -611,7 +633,7 @@ def safe_stop_for_update(agent, paths, pid):
         safe_background = (cleanup.get('status') == 'safe_background_handoff'
                            and cleanup.get('predecessor_exit_required') is True and marker.get('background_resume_refs'))
         authorized = original and (cleanup.get('status') == 'clean_drain' or safe_background)
-        if not alive:
+        if not alive and not marker_report.lock_busy:
             if authorized:
                 if safe_background:
                     _report_background_handoff(marker)
@@ -622,7 +644,7 @@ def safe_stop_for_update(agent, paths, pid):
         now = time.monotonic()
         if authorized and exit_deadline is None:
             # 合法的最终标记只授一次物理退出等待，重复读同一标记不会延长。
-            exit_deadline = now + SHUTDOWN_WAIT_SECONDS
+            exit_deadline = max(deadline or now, now + SHUTDOWN_WAIT_SECONDS)
         waiting_until = exit_deadline if exit_deadline is not None else deadline
         if waiting_until is None:
             time.sleep(_RESTART_POLL_SECONDS)

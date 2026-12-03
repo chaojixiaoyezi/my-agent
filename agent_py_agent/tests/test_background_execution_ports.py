@@ -141,10 +141,10 @@ def test_wake_unknown_does_not_finish_or_record_ordinary_failure(case,unknown,mo
     monkeypatch.setattr(runtime,'_execute_wake_signal',fail)
     monkeypatch.setattr(runtime,'_note_wake_error',lambda *_:notes.append('note'))
     monkeypatch.setattr(runtime,'_handle_nonquota_wake_error',lambda *_a,**_k:notes.append('finish'))
-    signal=SimpleNamespace(reason='synthetic',urgency='normal')
-    scheduler=SimpleNamespace()
+    signal = SimpleNamespace(reason='synthetic', urgency='normal', thread_id='thread', wake_signal_id='wake')
+    scheduler = runtime._BackgroundSchedulerWakeMixin()
     with pytest.raises(type(unknown)) as caught:
-        runtime._BackgroundSchedulerWakeMixin._run_wake_signal(scheduler,signal,now=0)
+        scheduler._run_wake_signal(signal, now=0)
     assert caught.value is unknown and not notes
 
 

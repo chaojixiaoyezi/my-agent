@@ -26,6 +26,13 @@ from .background_execution import (
     BackgroundCompactPreflightDeferred,
     BackgroundCompactSliceYield,
 )
+from .background_shutdown import (
+    BackgroundCommitRefused,
+    background_slice_commit_scope,
+    commit_background_slice,
+    current_slice_restart_parked,
+    current_slice_stopping,
+)
 from .claim_execution_binding import ClaimExecutionBinding, bind_claim_execution
 from .compact_guard import is_provider_quota_failure
 from .control_commands import (
@@ -99,7 +106,8 @@ class BackgroundClaimDependencies:
     pending_delivery: Callable[[dict], bool] | None = field(default=None, kw_only=True)
     after_slice: Callable[[str], None] | None = field(default=None, kw_only=True)
     failed_root_admission: Callable[[dict, dict], bool | None] | None = field(default=None, kw_only=True)
-    restart_pending_wake: Callable[[str], object] | None = field(default=None, kw_only=True)
+    restart_pending_wake: Callable[..., WakeSignal | None] | None = field(default=None, kw_only=True)
+    restart_scheduler_claim: tuple | None = field(default=None, kw_only=True)
 
 
 # LLM: 子代理归属必须来自调用方的 canonical 查询；此回执不调用主模型，也不替孩子续跑。
@@ -304,6 +312,7 @@ def _clock_from_scheduler_tick(tick: float) -> Callable[[], float]:
 # LLM: 只延长原claim binding到finally，interrupt注册范围不变；原BG输入finish在still-live source里提交，不提前closing Gateway。
 # LLM: 宿主观察仅接同栈已登记的准确claim中断名；早停拒后续片，不取消TaskLink或独立资源。
 # 函数用途: 运行原后台片并停止心跳，未结保claim，正常/取消/让出才按原结果结算。
+@background_slice_commit_scope()
 def run_with_heartbeat(
     dependencies: BackgroundClaimDependencies,
     claim_id: str,
@@ -340,6 +349,7 @@ def run_with_heartbeat(
                 signal = kwargs.get("wake_signal")
                 observe_background_claim(
                     current_claim_execution(), pending_wakes=_restart_pending_wake_readers(dependencies, signal),
+                    scheduler_claim=dependencies.restart_scheduler_claim,
                 )
                 if is_interrupted():
                     raise InterruptedError("后台工作片已被中断")
@@ -347,11 +357,9 @@ def run_with_heartbeat(
         except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             unsettled = True
             raise
-        except InterruptedError:
+        except (InterruptedError, BackgroundCommitRefused):
             # 回合中断只关闭本次执行权；目标续跑和任务资源停止分别由原控制入口负责。
             status, attempt_status = "cancelled", WAKE_CLAIM_CANCELLED
-            from .background_shutdown import current_slice_restart_parked
-
             if current_slice_restart_parked():
                 admission = WAKE_ADMISSION_HOST_RESTART_PARK
             return None
@@ -373,6 +381,10 @@ def run_with_heartbeat(
             attempt_status, admission = WAKE_CLAIM_NOT_EXECUTED, "im_subagent_capacity"
             return None
         except BaseException as exc:
+            if current_slice_restart_parked():
+                status, attempt_status = "cancelled", WAKE_CLAIM_CANCELLED
+                admission = WAKE_ADMISSION_HOST_RESTART_PARK
+                return None
             if dependencies.pending_delivery is not None and dependencies.pending_delivery(kwargs):
                 # 执行已结束，待交付仍归原 wake；claim 终态与尝试让出分开结算。
                 status, attempt_status = "finished", WAKE_CLAIM_YIELDED
@@ -382,12 +394,26 @@ def run_with_heartbeat(
             raise
         finally:
             heartbeat.stop()
-            if not unsettled:
-                _finish_slice(dependencies, kwargs, (claim_id, claim_scope_id), _SliceEnd(status, attempt_status, error, admission))
             from .background_shutdown import finish_background_claim
             from .claim_execution_binding import current_claim_execution
 
-            finish_background_claim(current_claim_execution())
+            try:
+                if not unsettled:
+                    end = _SliceEnd(status, attempt_status, error, admission)
+                    claim_key = (claim_id, claim_scope_id)
+                    if admission == WAKE_ADMISSION_HOST_RESTART_PARK or (
+                        status == "cancelled" and current_slice_stopping()
+                    ):
+                        _cancel_slice(dependencies, kwargs, claim_key)
+                    else:
+                        try:
+                            commit_background_slice(lambda: _finish_slice(dependencies, kwargs, claim_key, end),
+                                                    owner=kwargs["thread_id"], watermark=claim_id)
+                        except BackgroundCommitRefused:
+                            _cancel_slice(dependencies, kwargs, claim_key)
+                            raise
+            finally:
+                finish_background_claim(current_claim_execution())
 
 
 def _restart_pending_wake_readers(dependencies, signal):
@@ -519,8 +545,15 @@ class _SliceEnd:
 # LLM: 结算顺序保持：先写 claim 结果（唯一持久结算），普通失败再计入策略失败账，非异常结束（完成/取消/让出）才回调尝试观察者；
 #   异常结束的尝试由调用方（唤醒车道的记账）拿异常自己记。claim 是 (claim_id, claim_scope_id)。副作用：写 claim 账、策略失败账。
 # 函数用途: 一片后台工作结束时写认领结果、结原输入并按旧顺序记策略与通知。
+def _cancel_slice(dependencies, kwargs, claim):
+    admission = WAKE_ADMISSION_HOST_RESTART_PARK if current_slice_restart_parked() else ""
+    end = _SliceEnd("cancelled", WAKE_CLAIM_CANCELLED, admission=admission)
+    _finish_slice(dependencies, kwargs, claim, end, release_only=True)
+
+
 def _finish_slice(
     dependencies: BackgroundClaimDependencies, kwargs: dict, claim: tuple[str, str], end: _SliceEnd,
+    *, release_only: bool = False,
 ) -> None:
     claim_id, claim_scope_id = claim
     dependencies.claims.finish({
@@ -530,10 +563,10 @@ def _finish_slice(
         "task_id": kwargs.get("task_id", ""),
         "status": end.status,
         "error": end.error,
-        "runtime_facts": dependencies.runtime_facts(),
+        "runtime_facts": ({"admission": end.admission} if release_only else dependencies.runtime_facts()),
         "now": now(),
     })
-    if dependencies.after_slice is not None:
+    if dependencies.after_slice is not None and not release_only:
         dependencies.after_slice(str(kwargs["thread_id"]))
     if end.status == "failed" and end.error is not None and _counts_as_policy_failure(end.error):
         dependencies.record_policy_failure(kwargs)

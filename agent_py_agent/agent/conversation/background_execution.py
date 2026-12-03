@@ -23,6 +23,7 @@ from .background_context import (
 )
 from .background_history_seed import prepare_background_history_or_raise, refresh_background_history
 from .background_publication_gate import PublicationWrite, attached_publication_sink
+from .background_shutdown import BackgroundCommitRefused, commit_background_slice
 from .claim_execution_binding import publish_claim_runtime_authority
 from .compact_carry import compact_overflow_carry
 from .compact_guard import CompactCapacityFacts, CompactRecoveryFacts, ConversationCompactError
@@ -156,7 +157,7 @@ def _run_background_model_attempt(agent: object, prompt: str, params: RunParams)
 
         with provider_request_budget(profile.remaining_seconds()) if profile is not None else nullcontext():
             result = agent.run(prompt, params=replace(resolved, conversation_task_binding_callback=control))
-    except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
+    except (BackgroundCommitRefused, BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
         raise
     except Exception as exc:
         _release_failed_attempt_inputs(agent, resolved.request_id, control.runtime_authority())
@@ -309,7 +310,7 @@ def invoke_background_turn(
         if attached_publication_sink(request) is activity_sink:
             activity_sink.abandon_publication()
             object.__delattr__(request, "_background_publication_sink")
-        if isinstance(exc, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
+        if isinstance(exc, (BackgroundCommitRefused, BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
             raise
         if isinstance(exc, (BackgroundCompactSliceYield, BackgroundCapacityDeferred)):
             activity_sink.finish()
@@ -416,7 +417,8 @@ def run_background_turn_with_compact(
             current = recovery.committed_thread
             committed_generations += 1
         if str(getattr(result, "runtime_status", "") or "").strip().lower() != ("context_overflow"):
-            _persist_background_native_turn(execution.store, request, result)
+            commit_background_slice(partial(_persist_background_native_turn, execution.store, request, result),
+                                    owner=request.thread_id, watermark=run_params.attempt_id)
             if completed_run_callback is not None:
                 completed_run_callback(run_params)
             return result

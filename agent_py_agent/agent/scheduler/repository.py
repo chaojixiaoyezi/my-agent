@@ -1140,6 +1140,66 @@ class _SchedulerRunOperations:
         run, _error = self._parse_run(raw)
         return deepcopy(run) if run is not None else None
 
+    def restart_handoff_run(self, run_id: str, *, deadline: float | None) -> dict[str, object] | None:
+        """在交接期限内核原调度账，避免续租时钟和进程内投影锁。"""
+        with locked_json_path(self.store_path, deadline_s=deadline):
+            if self._foreign_asset_batch_visible():
+                raise _asset_batch_pending_error()
+            content = _read_store_bytes(self.store_path)
+            if content is None:
+                return None
+            store = self._load_store_from_bytes_unlocked(content)
+            run, _error = self._parse_run(store["runs"].get(run_id))
+            if deadline is not None and time.monotonic() >= deadline:
+                raise TimeoutError("读取原定时运行交接证明已超过期限")
+            if run is None or not self._restart_handoff_run_safe(store, run):
+                return None
+            return run
+
+    def _restart_handoff_run_safe(self, store, run) -> bool:
+        # 只有原后台模型或未开工的领取可由此协议续接；原业务运行和未知运输留给原处置路径。
+        if run.get("cancel_requested_at") or run.get("pending_effects") or run.get("reexecutable") is False:
+            return False
+        if run["status"] == "running" and (run.get("execution_target") or not run.get("use_llm", True)):
+            return False
+        job, _error = self._parse_job(store["jobs"].get(run["job_id"]))
+        if job is None:
+            return False
+        from .event_sources import event_run_current
+
+        state = (job.get("event_source_state") or {}).get(run.get("rule_id")) or {}
+        return event_run_current(job, run) and all(
+            lease.get("run_id") != run["run_id"] or (
+                lease.get("kind") == "model" and lease.get("claim_epoch") == run["claim_epoch"]
+                and lease.get("runner_pid") == run.get("runner_pid")
+                and lease.get("runner_start_time") == run.get("runner_start_time")
+            ) for lease in (state.get("active_effects") or {}).values()
+        )
+
+    def recover_background_restart_run(
+        self, claim: dict, *, thread_id: str, wake_id: str, runner_pid: int, runner_start_time: str,
+        unstarted_only: bool, settle: bool,
+    ) -> str:
+        """同一原领取已安全停车时，将它交还原队列，保留 wake 和领取 epoch。"""
+        run_id = claim["run_id"]
+        with self._mutation_scope(asset_lock=False) as (store, admission):
+            run, _error = self._parse_run(store["runs"].get(run_id))
+            if (run is None or run["job_id"] != claim["job_id"] or run["thread_id"] != thread_id
+                    or run.get("wake_signal_id") != wake_id or run["claim_epoch"] != claim["claim_epoch"]):
+                return "background_scheduler_run_identity_changed"
+            if not self._restart_handoff_run_safe(store, run) or (unstarted_only and run["status"] == "running"):
+                return "background_scheduler_effect_unsettled"
+            if run["status"] == "queued" and not run.get("claim_id"):
+                return ""
+            if (run["status"] not in {"claimed", "running"} or not _claim_matches(run, claim["claim_id"])
+                    or run.get("runner_pid") != runner_pid or run.get("runner_start_time") != runner_start_time
+                    or _runner_liveness(run) != "dead"):
+                return "background_scheduler_claim_changed"
+            if settle:
+                store["runs"][run_id] = _queued_after_dead_runner(run, now=time.time())
+                self._write_store_unlocked(store, admission)
+        return ""
+
     # LLM: 列表和详情只从同一owner权威账本投影排队、领取、运行及等待事实；不能因last_run_at为空推断没有活动运行。
     # 函数用途: 一次读取当前 owner 的全部在途定时执行，供状态展示区分排队、执行与等待后续事件。
     def active_runs_by_job(self) -> tuple[dict[str, dict[str, object]], list[str]]:

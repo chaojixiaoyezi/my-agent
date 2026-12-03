@@ -16,7 +16,9 @@ from typing import Any
 
 from ..common.json_io import append_private_jsonl_records
 from ..gateway_parts.io import (
+    gateway_terminal_cleanup_scope,
     read_json_file,
+    read_json_file_report,
     read_json_snapshot,
     update_json_file_atomic,
     write_json_file_atomic,
@@ -450,10 +452,13 @@ class WakeStore:
 
     # LLM: 精确 ID 查询不能受分页 limit 截断，也不能命中已处理记录。
     # 函数用途: 查找一条尚待消费的唤醒。
-    def pending_one(self, wake_signal_id: str) -> WakeSignal | None:
-        """Return one exact pending wake without truncating a queue view."""
-
-        return self._pending_by_id(str(wake_signal_id or "").strip())
+    def pending_one(self, wake_signal_id: str, *, deadline: float | None = None) -> WakeSignal | None:
+        """按原 ID 读取 pending 信封，交接调用沿同一绝对锁期限。"""
+        wake_id = str(wake_signal_id or "").strip()
+        if deadline is None:
+            return self._pending_by_id(wake_id)
+        with gateway_terminal_cleanup_scope(deadline=deadline):
+            return self._pending_by_id(wake_id, deadline=deadline)
 
     # LLM: 首次模型投递负载沿原信号锁冻结，后续重投不能覆盖已冻结内容。
     # 函数用途: 在待处理信号上保存可恢复的 owner 投递快照。
@@ -620,8 +625,18 @@ class WakeStore:
 
     # LLM: 精确路径只接受 pending 状态，已处理信号不重新激活。
     # 函数用途: 按 ID 读回待处理唤醒对象。
-    def _pending_by_id(self, wake_signal_id: str) -> WakeSignal | None:
+    def _pending_by_id(self, wake_signal_id: str, *, deadline: float | None = None) -> WakeSignal | None:
         path = self._find_path(wake_signal_id)
-        data = read_json_file(path) if path is not None else {}
+        if path is None:
+            return None
+        if deadline is None:
+            data = read_json_file(path)
+        else:
+            report = read_json_file_report(path, deadline=deadline, context="conversation.wake.restart")
+            if report.load_error:
+                if report.source_error is not None:
+                    raise report.source_error
+                raise DataCorruptionError("待交接唤醒无法解析为 JSON 对象")
+            data = report.payload
         signal = WakeSignal.from_dict(data) if data else None
         return signal if signal is not None and signal.status == "pending" else None

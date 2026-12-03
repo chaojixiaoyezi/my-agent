@@ -88,6 +88,13 @@ from .background_routing import (
     default_route_target,
     resolve_background_route,
 )
+from .background_shutdown import (
+    BackgroundCommitRefused,
+    background_slice_commit_scope,
+    commit_background_slice,
+    current_slice_restart_parked,
+    current_slice_stopping,
+)
 from .background_supply_backoff import ProviderSupplyBackoff, consume_with_supply_guard
 from .background_tool_policy import (
     EXTENSION_TOOLS_INHERIT,
@@ -718,6 +725,14 @@ def _complete_background_slice(
     runtime: BackgroundMainAgentRuntime,
     plan: _BackgroundSlicePlan,
 ) -> BackgroundMainAgentReport:
+    return commit_background_slice(
+        partial(_commit_background_response, runtime, plan),
+        owner=plan.request.thread_id,
+        watermark=plan.request.task_id,
+    )
+
+
+def _commit_background_response(runtime: BackgroundMainAgentRuntime, plan: _BackgroundSlicePlan) -> BackgroundMainAgentReport:
     request = plan.request
     verified = tuple(item for item in committed_source_replies(
         runtime.agent, request, plan.delivery_context, plan.message_tool_deliveries, execution_identity=plan.execution_identity)
@@ -1037,7 +1052,9 @@ class BackgroundMainAgentRuntime:
             signal = self.store.wakes.pending_one(request.wake_signal["wake_signal_id"])
             if signal is not None and cached_owner_delivery(signal) is not None:
                 return self.redeliver_cached_wake(signal, channel=request.route_channel, target=request.route_target, now=request.now)
-            return deliver_required_notice(self, request)
+            return commit_background_slice(
+                partial(deliver_required_notice, self, request), owner=request.thread_id, watermark=request.task_id,
+            )
         if callable(getattr(getattr(self.store, 'threads', None), 'load_report', None)):
             thread, load_error = self.store.threads.load_report(request.thread_id)
             if load_error is not None:
@@ -1094,7 +1111,10 @@ class BackgroundMainAgentRuntime:
             transcript_delivery_available=route_supports_transcript,
         )
         if required_notice(self.agent, request) is not None:
-            return deliver_required_notice(self, request, execution_result)
+            return commit_background_slice(
+                partial(deliver_required_notice, self, request, execution_result),
+                owner=request.thread_id, watermark=request.task_id,
+            )
         from .guidance_reply_obligations import pending
 
         reply_input_ids = pending(self.store.storage, request.thread_id, request.task_id)
@@ -1159,6 +1179,13 @@ class BackgroundMainAgentRuntime:
         target: str,
         now: float,
     ) -> BackgroundMainAgentReport | None:
+        return commit_background_slice(
+            partial(self._redeliver_cached_wake, signal, channel=channel, target=target, now=now),
+            owner=signal.thread_id, watermark=signal.wake_signal_id,
+        )
+
+    def _redeliver_cached_wake(self, signal: WakeSignal, *, channel: str, target: str,
+                              now: float) -> BackgroundMainAgentReport | None:
         prepared = cached_owner_delivery(signal)
         if prepared is None:
             return None
@@ -1293,11 +1320,14 @@ class BackgroundMainAgentRuntime:
             except (BackgroundCompactSliceYield, BackgroundCapacityDeferred, BackgroundCompactPreflightDeferred):
                 raise
             except Exception as exc:
-                _settle_unconsumed_background_turn_input(self.agent, request, exc)
+                commit_background_slice(partial(_settle_unconsumed_background_turn_input, self.agent, request, exc),
+                                        owner=request.thread_id, watermark=request.task_id)
                 raise
-            # 模型调用返回后统一收尾（取消兜底、收集执行结果、回报会话任务），见 _finalize_background_execution。
-            return _finalize_background_execution(
-                self.agent, request, result, display_snapshot, execution_identity=execution_identity)
+            # 回报会话任务和后续外发保持同一次提交准入。
+            return commit_background_slice(
+                partial(_finalize_background_execution, self.agent, request, result, display_snapshot,
+                        execution_identity=execution_identity), owner=request.thread_id, watermark=request.task_id,
+            )
 
 
 # LLM: 宿主自起回合的接入面只取它所接续工作记录上的宿主事实，不读正文、摘要、模型参数或请求体：
@@ -3179,6 +3209,8 @@ def _consume_pending_wake_signals(
     # recovery block 保留的旧事件不占掉新任务的消费窗口。
     wake_signals = scheduler.store.wakes.pending(limit=0)
     for signal in wake_signals:
+        if current_slice_stopping() or current_slice_restart_parked():
+            break
         if target_thread_id and signal.thread_id != target_thread_id:
             continue
         if wake_limit > 0 and len(attempted) >= wake_limit:
@@ -3194,7 +3226,8 @@ def _consume_pending_wake_signals(
             continue
         wake_batch = isolate_wake_batch(scheduler, _select_wake_batch(scheduler, signal, wake_signals))
         # 一批唤醒一次尝试：执行与执行后的确认都在里面，退出时按结构化事实逐条记账（唤醒毒丸第 3 步）。
-        with track_wake_attempt(scheduler, wake_batch, current, turn_id=_wake_turn_id(wake_batch[0])):
+        with (background_slice_commit_scope(),
+              track_wake_attempt(scheduler, wake_batch, current, turn_id=_wake_turn_id(wake_batch[0]))):
             _consume_wake_signal_batch(
                 scheduler, signal, wake_batch, reports, reported, handled, attempted, current,
             )
@@ -3284,6 +3317,8 @@ def _consume_wake_signal_batch(
         current,
         partial(scheduler._run_wake_signal, execution_signal, now=current),
     )
+    if report is None and current_slice_stopping():
+        return
     if report is None:
         if scheduler.store.wakes.pending_one(execution_signal.wake_signal_id) is None:
             handled.add(execution_signal.wake_signal_id)
@@ -4145,6 +4180,8 @@ class _BackgroundSchedulerThreadLaneMixin:
             now,
             target_thread_id=target_thread_id,
         )
+        if current_slice_stopping() or current_slice_restart_parked():
+            return reports
         _consume_observation_batches(
             self,
             reports,
@@ -4683,7 +4720,16 @@ class _BackgroundSchedulerWakeMixin:
     #   毒丸同口径；其它异常照旧走 _handle_nonquota_wake_error。
     # LLM: actual未结不能交普通失败/额度分路结claim或毒丸；原heartbeat仍停止，来源由原恢复控制。
     # 函数用途: 消费已选唤醒；四类未结原对象上抛，取消/额度/普通错误保原结算。
+    @background_slice_commit_scope()
     def _run_wake_signal(
+        self, signal: WakeSignal, *, now: float
+    ) -> BackgroundMainAgentReport | None:
+        try:
+            return self._run_wake_signal_under_gate(signal, now=now)
+        except BackgroundCommitRefused:
+            return None
+
+    def _run_wake_signal_under_gate(
         self, signal: WakeSignal, *, now: float
     ) -> BackgroundMainAgentReport | None:
         if not isinstance(getattr(self, "_quota_fallback_wakes", None), set):
@@ -4692,7 +4738,10 @@ class _BackgroundSchedulerWakeMixin:
         reason = lifecycle_reason or (
             "urgent_wake_signal" if signal.urgency == "urgent" else "wake_signal"
         )
-        claim_state = _claim_scheduler_wake(self, signal, now=now)
+        claim_state = commit_background_slice(
+            partial(_claim_scheduler_wake, self, signal, now=now),
+            owner=signal.thread_id, watermark=signal.wake_signal_id, settle=False,
+        )
         if claim_state.stop:
             return None
         checking_park = claim_state.claim is not None
@@ -4720,32 +4769,46 @@ class _BackgroundSchedulerWakeMixin:
             if execution.terminal:
                 return None
             report = execution.report
+        except BackgroundCommitRefused:
+            if claim_state.claim is not None and not current_slice_restart_parked():
+                self.scheduler_service.release(claim_state.claim, now=now)
+            raise
         except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable):
             raise
         except Exception as exc:
-            _note_wake_error(self, signal, exc)
-            if checking_park:
-                # 读取或发表停放续跑失败，交回原领取，保留前驱供下次重放。
-                self.scheduler_service.release(claim_state.claim, now=now)
-                raise
-            if is_provider_quota_failure(exc):
-                report = _quota_wake_report_after_error(
-                    self,
-                    signal,
-                    lifecycle_reason=lifecycle_reason,
-                )
-            else:
-                _handle_nonquota_wake_error(
-                    self,
-                    signal,
-                    lifecycle_reason=lifecycle_reason,
-                    claim=claim_state.claim,
-                    error=exc,
-                )
-                raise
+            report = commit_background_slice(
+                partial(self._settle_wake_error, signal, exc, claim_state.claim,
+                        checking_park=checking_park,
+                        lifecycle_reason=lifecycle_reason, now=now),
+                owner=signal.thread_id, watermark=signal.wake_signal_id,
+            )
         finally:
             if claim_state.heartbeat is not None:
                 claim_state.heartbeat.stop()
+        if current_slice_restart_parked():
+            return None
+        if report is None and current_slice_stopping():
+            if claim_state.claim is not None:
+                self.scheduler_service.release(claim_state.claim, now=now)
+            return None
+        return commit_background_slice(
+            partial(self._settle_wake_report, signal, report, claim_state.claim,
+                    lifecycle_reason=lifecycle_reason, now=now),
+            owner=signal.thread_id, watermark=signal.wake_signal_id,
+        )
+
+    def _settle_wake_error(self, signal, error, claim, *, checking_park, lifecycle_reason, now):
+        _note_wake_error(self, signal, error)
+        if checking_park:
+            # 读取或发表停放续跑失败，交回原领取，保留前驱供下次重放。
+            self.scheduler_service.release(claim, now=now)
+            raise error
+        if is_provider_quota_failure(error):
+            return _quota_wake_report_after_error(self, signal, lifecycle_reason=lifecycle_reason)
+        _handle_nonquota_wake_error(self, signal, lifecycle_reason=lifecycle_reason, claim=claim, error=error)
+        raise error
+
+    def _settle_wake_report(self, signal, report, claim, *, lifecycle_reason, now):
         yielded = False
         if report is not None:
             from .technical_continuation import publish_user_input_yield
@@ -4754,8 +4817,8 @@ class _BackgroundSchedulerWakeMixin:
             try:
                 yielded = publish_user_input_yield(self.store, signal, report)
             except Exception:
-                if claim_state.claim is not None:
-                    self.scheduler_service.release(claim_state.claim, now=now)
+                if claim is not None:
+                    self.scheduler_service.release(claim, now=now)
                 raise
             if yielded:
                 _HEARTBEAT_LOGGER.info("USER_INPUT_YIELD thread=%s task=%s yielded_wake=%s",
@@ -4769,7 +4832,7 @@ class _BackgroundSchedulerWakeMixin:
             self,
             signal,
             report,
-            claim=claim_state.claim,
+            claim=claim,
             now=now,
         )
         return _complete_wake_report(
@@ -4894,7 +4957,11 @@ def _execute_wake_signal(
         scheduler.store.wakes.mark_handled(signal.wake_signal_id, now=now)
         return _WakeExecution(terminal=True)
     if signal.wake_signal_id in scheduler._quota_fallback_wakes:
-        return _WakeExecution(_provider_quota_fallback_report(scheduler, signal, now=now), path=WAKE_ATTEMPT_PATH_QUOTA_FALLBACK)
+        report = commit_background_slice(
+            partial(_provider_quota_fallback_report, scheduler, signal, now=now),
+            owner=signal.thread_id, watermark=signal.wake_signal_id,
+        )
+        return _WakeExecution(report, path=WAKE_ATTEMPT_PATH_QUOTA_FALLBACK)
     scheduler._pre_wake_capability_sweep(lifecycle_reason, signal)
     refreshed = _refresh_pending_wake_signal(scheduler.store.wakes.pending_one, signal)
     if refreshed is None:
@@ -4925,6 +4992,10 @@ def _execute_wake_signal(
         from ..scheduler.execution import with_scheduled_work
 
         dependencies = with_scheduled_work(dependencies, scheduler.runtime.agent, scheduler.scheduler_service, claim, signal, now=now)
+        repository = getattr(scheduler.scheduler_service, "repository", None)
+        restart_run_reader = getattr(repository, "restart_handoff_run", None)
+        if callable(restart_run_reader):
+            dependencies = replace(dependencies, restart_scheduler_claim=(claim, restart_run_reader))
     report = background_claim.run_claimed(
         dependencies,
         {
@@ -4937,6 +5008,8 @@ def _execute_wake_signal(
             "wake_signal": signal,
         },
     )
+    if current_slice_restart_parked():
+        return _WakeExecution()
     if claim is not None and report is None and scheduler.store.wakes.pending_one(signal.wake_signal_id) is None:
         return _WakeExecution(terminal=True)
     # LLM: 这一片被取消（用户停止打断了派活回合）时，它**不会**产生正常交付，但这条唤醒必须结案：

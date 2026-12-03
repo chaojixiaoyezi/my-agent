@@ -575,9 +575,23 @@ def mark_restart_drained(
     return marker
 
 
-# LLM: 取消只清掉请求文件并记录原因；进程继续正常服务，发起方下次可重新安排。
-# 函数用途: 排空超时时撤销这次重启请求，并留下结构化的取消记录。
-def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], result: dict[str, object]) -> None:
+def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], result: dict[str, object]) -> bool:
+    """先持久关闭同一请求的准入，再对外确认取消。"""
+    cancelled = False
+
+    def update(current):
+        nonlocal cancelled
+        if current.get("status") not in {"pending", "cancelled"} or not _same_restart_request(current, request):
+            return current
+        cancelled = True
+        return {**current, "status": "cancelled", "cancel_reason": result.get("reason")}
+
+    try:
+        update_json_file_atomic(restart_request_path(paths), update, blocking=False, require_existing=True)
+    except (FileNotFoundError, BlockingIOError):
+        return False
+    if not cancelled:
+        return False
     _remove_restart_request(paths, request)
     snapshot = list(result.get("executing_tools") or executing_tool_snapshot())
     update_json_file_atomic(
@@ -592,6 +606,7 @@ def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], resu
             "cancelled_at": time.time(),
         }},
     )
+    return True
 
 
 # LLM: 新进程启动时、启动恢复之前调用一次；只在旧进程号已不存活且标记未超过 MARKER_MAX_AGE_SECONDS 时返回标记
@@ -603,10 +618,11 @@ def consume_restart_marker(
     old_pid_alive: Callable[[int], bool],
     now: float | None = None,
     consume: bool = True,
+    expected_marker: dict[str, object] | None = None,
 ) -> dict[str, object] | None:
     path = restart_completed_path(paths)
     marker = read_json_file_report(path).payload or {}
-    if marker.get("schema") != COMPLETED_SCHEMA:
+    if marker.get("schema") != COMPLETED_SCHEMA or (expected_marker is not None and marker != expected_marker):
         return None
     old_pid = int(marker.get("old_pid") or 0)
     if old_pid <= 0 or old_pid_alive(old_pid):
@@ -623,9 +639,13 @@ def consume_restart_marker(
         return None
     if consume:
         try:
-            path.unlink()
-        except OSError:
-            pass
+            with locked_json_path(path):
+                raw = read_bytes_beneath(path.parent, (path.name,))
+                if raw is None or json.loads(raw) != marker:
+                    return None
+                path.unlink()
+        except (OSError, ValueError):
+            return None
     current = time.time() if now is None else float(now)
     if current - float(marker.get("drained_at") or 0.0) > MARKER_MAX_AGE_SECONDS:
         return None

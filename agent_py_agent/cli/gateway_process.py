@@ -504,6 +504,21 @@ def _cmd_gateway_run_setup(agent, paths, *, context=None, restart_marker=_UNSET_
         raise RuntimeError(f"gateway already running pid={existing_pid}")
     _ensure_recovery_dirs(paths)
     restart_marker = take_restart_marker(paths) if restart_marker is _UNSET_RESTART_MARKER else restart_marker
+    if restart_marker and (restart_marker.get("cleanup_result") or {}).get("status") == "safe_background_handoff":
+        from ..agent.conversation.background_restart_recovery import recover_background_handoff
+        from ..agent.gateway_parts.restart_service import consume_restart_marker
+
+        # 接班恢复成功前保留原标记。未结清时不能先让通用死亡恢复把运行标为 unknown。
+        with measure_restart_startup("epoch_transfer"):
+            resume = recover_background_handoff(agent, restart_marker)
+            if resume["rejected"]:
+                logging.getLogger(__name__).warning(
+                    "GATEWAY_BACKGROUND_HANDOFF_REJECTED request_id=%.96r count=%d reasons=%s",
+                    restart_marker.get("request_id"), len(resume["rejected"]),
+                    sorted({item["reason"] for item in resume["rejected"]}),
+                )
+            if consume_restart_marker(paths, old_pid_alive=is_pid_alive, expected_marker=restart_marker) is None:
+                raise RuntimeError("后台交接标记变更，未启动通用恢复。请核对本次接班标记和原 Gateway 进程。")
     startup = getattr(context, "startup_recovery", None)
     scan = startup.scan if startup is not None else ProcessingRecoveryScan()
     config = agent.config
@@ -1859,10 +1874,13 @@ def _run_standalone_gateway(args, lifecycle) -> int:
     termination_kind = ""
     cleanup_report: dict[str, object] = {}
     planned_marker = None
+    final_proof_deadline = None
     try:
         report = _run_gateway_service_loop(run_context, memory_tracing=memory_tracing)
         termination = _classify_gateway_service_return(run_context, report)
-        planned_marker = report.get("restart") if isinstance(report, dict) else None
+        if isinstance(report, dict):
+            planned_marker = report.get("restart")
+            final_proof_deadline = report.get("final_proof_deadline")
         termination_kind = termination.kind
         termination_status = termination.status
         termination_reason = termination.reason
@@ -1907,7 +1925,9 @@ def _run_standalone_gateway(args, lifecycle) -> int:
             finally:
                 if not isinstance(stop_event, _GatewayHostStop) or not stop_event.planned_handover:
                     _restore_gateway_signal_handlers(previous_signal_handlers)
-            handover_result = finalize_restart_cleanup(run_context, planned_marker, cleanup_report) if planned_marker else None
+            handover_result = (finalize_restart_cleanup(
+                run_context, planned_marker, cleanup_report, proof_deadline=final_proof_deadline,
+            ) if planned_marker else None)
             if handover_result is not None:
                 cleanup_report = {**cleanup_report, "cleanup_result": handover_result}
             if (not cleanup_report.get("drain_complete") or handover_result is not None) and not (
