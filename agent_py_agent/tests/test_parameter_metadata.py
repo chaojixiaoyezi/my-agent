@@ -94,6 +94,7 @@ def test_every_listed_key_has_a_reader():
 # LLM: 通用兼容推导只接默认True且不属实时开关的布尔项；真实引用优先，其余缺失继续暴露。
 # 函数用途: 用独立源码夹具锁住分类边界，防止给任意未读参数填假读取方。
 def test_compatibility_derivation_preserves_real_readers_and_missing_fields(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings import config as configuration
     from agent_py_agent.agent.settings import parameter_metadata as metadata
 
     config = make_dataclass("FixtureConfig", [
@@ -109,7 +110,7 @@ def test_compatibility_derivation_preserves_real_readers_and_missing_fields(tmp_
     reader = tmp_path / "agent/business/reader.py"
     reader.parent.mkdir(parents=True)
     reader.write_text("def consume(config):\n    return config.retired_with_reader\n", encoding="utf-8")
-    monkeypatch.setattr(metadata, "AgentConfig", config)
+    monkeypatch.setattr(configuration, "AgentConfig", config)
     monkeypatch.setattr(metadata, "_PACKAGE", tmp_path)
     monkeypatch.setattr(metadata, "_DEFINITION", definition)
     monkeypatch.setattr(metadata, "_SELF_EXCLUDED", {definition})
