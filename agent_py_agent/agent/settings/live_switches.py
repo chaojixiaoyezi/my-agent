@@ -10,6 +10,7 @@ from dataclasses import dataclass, field, fields, replace
 from pathlib import Path
 from types import MappingProxyType
 
+from ..capability.runtime_config_reload import DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from .config import AgentConfig, load_config, normalize_agent_memory_config
 from .memory import MemorySettings
@@ -33,7 +34,7 @@ SELF_LEARNING_LIVE_POLICY_KEYS = frozenset({
     "user_profile_dream_token_threshold",
 })
 
-DEPLOY_LIVE_SWITCH_KEYS = frozenset({
+DEPLOY_LIVE_SWITCH_KEYS = DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS | frozenset({
     "gateway_edge_identity_required", "owner_epoch_fence_enabled",
     "gateway_receipt_monthly_partitions",
     "admin_channel_identity_enabled", "audit_enabled", "auth_enabled",
@@ -42,7 +43,7 @@ DEPLOY_LIVE_SWITCH_KEYS = frozenset({
     "feishu_user_subscriptions_enabled", "feishu_cloud_verify_sheet_writes_enabled", "feishu_user_oauth_enabled",
     "gateway_per_user_owner_scoping",
     "hard_failure_halt_enabled", "im_group_authorization_required", "im_model_cards_enabled",
-    "plugin_process_sandbox", "protect_running_runtime", "terminal_block_enabled",
+    "protect_running_runtime", "terminal_block_enabled",
 })
 LIVE_SWITCH_KEYS = frozenset({
     "acp_bridge_enabled",
@@ -51,7 +52,7 @@ LIVE_SWITCH_KEYS = frozenset({
     "background_process_listen_scope_enforce", "background_process_notifications",
     "background_public_receipt_contract_enabled", "background_user_action_notice_enabled",
     "business_spaces_enabled", "capability_pack_host_verification_enabled", "capability_pack_mcp_enabled",
-    "capability_pack_self_install_enabled", "command_approval_filter_enabled", "compact_recall_hint_enabled",
+    "capability_pack_self_install_enabled", "compact_recall_hint_enabled",
     "computer_use_enabled", "computer_use_observation_enabled", "conversation_method_carry_enabled",
     "conversation_terminal_tool_fold_enabled", "custom_tools_enabled", "decision_skip_records_enabled",
     "enable_capability_package_recommendations", "enable_capability_package_selection",
@@ -72,11 +73,11 @@ LIVE_SWITCH_KEYS = frozenset({
     "plugin_self_install_enabled", "prompt_runtime_snapshots_enabled", "public_capability_packages_enabled",
     "query_zero_result_review_enabled", "reasoning_control_auto_probe", "run_task_workspace_enabled",
     "self_learning_include_background", "session_messaging_admin_enabled", "session_messaging_user_enabled",
-    "session_task_admin_enabled", "shell_sandbox_boundary_facts", "shell_sandbox_hide_user_home",
+    "session_task_admin_enabled", "shell_sandbox_boundary_facts",
     "side_questions_enabled", "skill_transfers_enabled", "stream_enabled", "subagent_activity_notices_enabled",
     "subagent_failure_auto_split_enabled", "subagent_input_media_enabled",
     "subagent_stream_activity_projection_enabled", "subagent_takeover_hint_enabled",
-    "target_scope_policy_enabled", "task_progress_closeout_guidance_enabled", "technical_cutoff_continuation_enabled",
+    "task_progress_closeout_guidance_enabled", "technical_cutoff_continuation_enabled",
     "tool_discovery_cache_pin_enabled", "tool_wait_input_reply_enabled",
     "tool_output_externalize_on_low_headroom", "tool_program_enabled", "tool_vector_search_enabled",
     "tui_follow_gateway_upgrade", "tui_mouse_capture_default", "web_terminal_enabled", "workflow_auto_dispatch_reviewers",
@@ -87,8 +88,8 @@ _LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | frozenset({
     _BACKGROUND_IDLE_POLICY_KEY, "feishu_login_username_policy",
 })
 
-_AUTH_KEYS = frozenset({"auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
-                        "gateway_edge_identity_required"})
+AUTH_LIVE_SWITCH_KEYS = frozenset({"auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
+                                   "gateway_edge_identity_required"})
 _GUARD_KEYS = frozenset({"terminal_block_enabled", "hard_failure_halt_enabled"})
 _MEMORY_KEYS = (LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS) & frozenset(item.name for item in fields(MemorySettings))
 _LOCK = threading.RLock()
@@ -738,15 +739,16 @@ def _apply_switches(config, binding, fresh) -> set[str]:
         and (fresh_value := getattr(fresh, key, _MISSING)) is not _MISSING
         and not _same_live_value(fresh_value, previous)
     }
-    if any(not _same_live_value(getattr(config, key, _MISSING), updates.get(key, getattr(config, key, _MISSING))) for key in _AUTH_KEYS):
+    if any(not _same_live_value(getattr(config, key, _MISSING), updates.get(key, getattr(config, key, _MISSING)))
+           for key in AUTH_LIVE_SWITCH_KEYS):
         candidate = copy(config)
-        for key in _AUTH_KEYS & updates.keys():
+        for key in AUTH_LIVE_SWITCH_KEYS & updates.keys():
             setattr(candidate, key, updates[key])
         warning = _auth_warning(fresh, candidate)
         if warning is not None:
             if warning not in config.config_warnings:
                 config.config_warnings = [*config.config_warnings, warning]
-            updates = {key: value for key, value in updates.items() if key not in _AUTH_KEYS}
+            updates = {key: value for key, value in updates.items() if key not in AUTH_LIVE_SWITCH_KEYS}
     changed = set()
     for key, value in updates.items():
         # 局部来源或值在准备阶段变化时不提交，也不为未变化字段制造覆盖写入。

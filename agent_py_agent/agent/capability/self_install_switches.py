@@ -11,7 +11,9 @@ from dataclasses import dataclass
 from .config import CapabilityConfig
 from .runtime_config_models import CapabilityConfigSnapshot
 from .runtime_config_reload import (
+    DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS,
     capability_config_path_for,
+    deployment_capability_config,
     load_capability_config_snapshot,
     resolve_capability_config_path,
 )
@@ -21,7 +23,7 @@ PLUGIN_SELF_INSTALL_KEY = "plugin_self_install_enabled"
 # 自动装回执的两键集合；保留原合同，不包含其它现读开关。
 SELF_INSTALL_SWITCH_KEYS = frozenset({PACK_SELF_INSTALL_KEY, PLUGIN_SELF_INSTALL_KEY})
 # 用到时现读文件的能力配置键唯一名单；参数中心和前端目录按这份事实报"马上生效"。
-CAPABILITY_FRESH_SWITCH_KEYS = SELF_INSTALL_SWITCH_KEYS | frozenset({
+CAPABILITY_FRESH_SWITCH_KEYS = SELF_INSTALL_SWITCH_KEYS | DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS | frozenset({
     "enable_capability_package_selection", "conversation_method_carry_enabled", "skill_transfers_enabled",
     # 未决申请收件箱的可用性每次快照经 capability_config_for_agent 现读，改动下一轮即生效。
     "orchestration_pending_inbox_enabled",
@@ -59,6 +61,8 @@ def _read_fresh_capability_snapshot(agent: object) -> CapabilityConfigSnapshot |
 def read_fresh_capability_switch(agent: object, key: str) -> bool:
     if key not in CAPABILITY_FRESH_SWITCH_KEYS:
         raise ValueError(f"能力配置键不在现读开关名单内: {key}")
+    if key in DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS:
+        return getattr(deployment_capability_config(agent.home_paths), key) is True
     snapshot = _read_fresh_capability_snapshot(agent)
     config = snapshot.config if snapshot is not None else CapabilityConfig()
     return getattr(config, key) is True

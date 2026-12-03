@@ -24,7 +24,10 @@ _LEGACY_WARNING_CACHE_LOCK = threading.RLock()
 # 旧能力配置告警去重缓存的最大条目数。
 _LEGACY_WARNING_CACHE_MAX_SIZE = 64
 
-DEPLOYMENT_CAPABILITY_KEYS = frozenset({
+DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS = frozenset({
+    "command_approval_filter_enabled", "target_scope_policy_enabled",
+})
+DEPLOYMENT_CAPABILITY_KEYS = DEPLOYMENT_ACTION_POLICY_SWITCH_KEYS | frozenset({
     "owner_default_permission_mode", "tool_approval_timeout_seconds", "feishu_cli_backend_enabled",
     "feishu_user_oauth_enabled", "feishu_oauth_redirect_uri", "feishu_oauth_scopes",
     "im_model_cards_enabled",
@@ -40,7 +43,15 @@ def deployment_capability_config(home: object) -> CapabilityConfig:
     root = getattr(home, "root", None)
     if root is None or not Path(root).is_absolute():
         raise ValueError("部署配置未绑定共享数据目录。")
-    return load_capability_config(resolve_capability_config_path(root=root))
+    path = default_capability_config_path(root)
+    try:
+        path.lstat()
+    except FileNotFoundError:
+        path = bundled_capability_config_path()
+    config, diagnostics = load_capability_config_report(path)
+    if error := next((item for item in diagnostics if item.severity == "error"), None):
+        raise ValueError(f"部署能力配置解析失败（{error.code}）。")
+    return config
 
 
 # LLM: capability 配置文件只有两个角色：随包默认（打包进发布物，只读）与用户位置

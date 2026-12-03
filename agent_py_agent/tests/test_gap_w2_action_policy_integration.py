@@ -438,7 +438,12 @@ def policy_request(h, arguments, *, command=False, boundary=None, approval='neve
 
 
 def configured(h, **values):
-    h.host._capability_config_runtime_snapshot = SimpleNamespace(config=SimpleNamespace(**values))
+    from agent_py_agent.agent.capability.runtime_config_reload import default_capability_config_path
+
+    path = default_capability_config_path(h.host.home_paths.root)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_text(''.join(f'{key}: {json.dumps(value)}\n' for key, value in values.items()), encoding='utf-8')
+    return path
 
 
 def test_switches_off_match_original_gate_matrix_without_policy_io(tmp_path, monkeypatch):
@@ -457,6 +462,48 @@ def test_switches_off_match_original_gate_matrix_without_policy_io(tmp_path, mon
             patch.setattr(gate, '_configured_policy_decision', lambda *a, **kw: None)
             original = gate.ActionPolicy().decide(request)
         assert actual.to_dict() == original.to_dict()
+
+
+@pytest.mark.parametrize(('key', 'code'), [
+    ('command_approval_filter_enabled', 'POLICY_RULE_DENIED'),
+    ('target_scope_policy_enabled', 'TARGET_SCOPE_DENIED'),
+])
+def test_existing_action_policy_reads_only_current_deployment_switch(tmp_path, key, code):
+    from agent_py_agent.agent.capability.config import CapabilityConfig
+    from agent_py_agent.agent.capability.runtime_config_reload import default_capability_config_path
+    from agent_py_agent.agent.settings import parameter_changes as changes
+    from agent_py_agent.agent.tooling.action_policy import ActionPolicy
+
+    h = Harness(tmp_path / 'root', 'managed')
+    owner_path = default_capability_config_path(h.home)
+    owner_path.parent.mkdir(parents=True, exist_ok=True)
+    owner_path.write_text(f'{key}: true\n', encoding='utf-8')
+    h.host._capability_config_runtime_snapshot = SimpleNamespace(config=CapabilityConfig(**{key: True}))
+    if key == 'command_approval_filter_enabled':
+        h.call('intercept.rules.create', {'name': 'deny', 'tool': 'run_*', 'decision': 'deny'})
+    else:
+        h.call('scope_policy.rules.create', {'kind': 'path_deny', 'pattern': 'forbidden.txt'})
+    request = policy_request(h, {'command': 'cat forbidden.txt'}, command=True, boundary={key: False})
+    gate = ActionPolicy()
+    assert code not in gate.decide(request).reason_codes
+
+    shared_path = configured(h, **{key: True})
+    assert gate.decide(request).reason_codes == (code,)
+    shared_path.write_text(f'{key}: [\n', encoding='utf-8')
+    denied = gate.decide(request)
+    assert denied.reason_codes == ('APPROVAL_MODE_UNAVAILABLE',)
+    assert denied.evidence['effect_outcome'] == 'not_started'
+    shared_path.write_text(f'{key}: false\n', encoding='utf-8')
+    assert code not in gate.decide(request).reason_codes
+
+    agent_config = h.host.home_paths.root / 'agent_config.yaml'
+    agent_config.write_text('', encoding='utf-8')
+    with changes.user_settings_write_scope():
+        report = changes.set_parameter(key, True, paths=changes.WritePaths(agent_config, owner_path),
+                                       origin=changes.ChangeOrigin('chat'))
+    assert report['code'] == 'PARAMETER_SOURCE_READ_ONLY'
+    assert owner_path.read_text(encoding='utf-8') == f'{key}: true\n'
+    assert shared_path.read_text(encoding='utf-8') == f'{key}: false\n'
 
 
 def test_command_deny_ask_and_explicit_allow_do_not_bypass_original_approval(tmp_path):

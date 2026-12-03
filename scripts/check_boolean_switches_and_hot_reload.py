@@ -218,11 +218,13 @@ class Repo:
             return bindings
         for i, node in enumerate(tree.body):
             if isinstance(node, ast.ImportFrom):
-                sibling = None
-                if node.level == 1 and node.module and "." not in node.module:
-                    sibling = Path(rel).with_name(f"{node.module}.py").as_posix()
+                source = None
+                package = Path(rel).parent.parts
+                if node.module and 0 < node.level <= len(package):
+                    prefix = package[:len(package) - node.level + 1]
+                    source = Path(*prefix, *node.module.split(".")).with_suffix(".py").as_posix()
                 for alias in node.names:
-                    bound = (sibling, alias.name) if sibling and alias.name != "*" else None
+                    bound = (source, alias.name) if source and alias.name != "*" else None
                     bindings.setdefault(alias.asname or alias.name, []).append((i, bound))
             elif isinstance(node, (ast.Assign, ast.AnnAssign)) and node.value is not None:
                 targets = node.targets if isinstance(node, ast.Assign) else [node.target]
@@ -235,7 +237,7 @@ class Repo:
         bindings = self._module_bindings(rel).get(name)
         if not bindings:
             return None
-        # 本地表达式只可引用当前赋值之前的绑定，兄弟模块导入读取对方的最终绑定。
+        # 本地表达式只可引用当前赋值之前的绑定，模块导入读取对方的最终绑定。
         index = len(bindings) - 1 if before is None else bisect_left(bindings, before, key=lambda b: b[0]) - 1
         if index < 0:
             return None
@@ -423,16 +425,16 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     usb = module_literal(repo, UCC, "USER_SETTINGS_BOUNDARY_KEYS")
     cli_writable = module_literal(repo, CHANGES, "CLI_DEPLOYMENT_WRITABLE_KEYS")
     restart_only = set()
-    live_or_writable = live_keys | deploy_live | tunable | usb | cli_writable
+    live_or_session_writable = live_keys | deploy_live | tunable | usb
     for k in sorted(state_a):
         f = cfg_fields[k]
         if not f["restart_required"]:
             continue
-        if f["family"] == "agent" and k in deployment_only and k not in live_or_writable:
+        if f["family"] == "agent" and k in deployment_only and k not in live_or_session_writable:
             restart_only.add(k)
         else:
             add("A-RESTART-SCOPE", f["file"], f["class"], k,
-                "restart-bound boolean must be deployment-only and absent from live switch writers")
+                "restart-bound boolean must be deployment-only and absent from live switches and session writers")
 
     # ---- State B: config switches ------------------------------------------------------------------
     for k in sorted(state_b_present):
@@ -639,13 +641,21 @@ def _hook_present(repo: Repo, rel: str, func: str | None) -> bool:
     scopes: list[ast.AST] = [tree]
     if func is not None:
         scopes = [n for n in ast.walk(tree) if isinstance(n, (ast.FunctionDef, ast.AsyncFunctionDef)) and n.name == func]
-    for scope in scopes:
+    local_functions = {node.name: node for node in tree.body if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef))}
+    seen: set[ast.AST] = set()
+    while scopes:
+        scope = scopes.pop()
+        if scope in seen:
+            continue
+        seen.add(scope)
         for sub in ast.walk(scope):
             if isinstance(sub, ast.Call):
                 f = sub.func
                 name = f.attr if isinstance(f, ast.Attribute) else f.id if isinstance(f, ast.Name) else ""
                 if name == HOOK_NAME:
                     return True
+                if isinstance(f, ast.Name) and name in local_functions:
+                    scopes.append(local_functions[name])
     return False
 
 

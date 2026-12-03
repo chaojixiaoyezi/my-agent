@@ -731,7 +731,19 @@ def configure_gateway_client(manager: ChannelManager, agent: object) -> None:
     credentials = gateway_client_credentials(agent)
     credentials.headers()
     manager._reply_poll_client.credentials = credentials
+    manager._reply_poll_client.config = getattr(agent, 'config', None)
     manager._inbound_media_agent = agent
+
+
+def _live_presentation_value(config: object, key: str) -> bool:
+    from ..settings.live_switches import refresh_live_switches
+
+    try:
+        refresh_live_switches(config)
+    except (OSError, ValueError, RuntimeError) as error:
+        # 展示配置读取失败时沿用最近一次有效快照，已经受理的消息照常投递。
+        logger.debug('channel presentation refresh failed key=%s error_type=%s', key, type(error).__name__)
+    return getattr(config, key, None) is True
 
 
 # LLM: 复用 /ask 的可信结构和唯一 owner resolver；逐段 no-follow 创建目录，缺失宿主不回退到共享 adapter 工作区。
@@ -952,6 +964,8 @@ class _GatewayReplyPollClient:
     def __init__(self, gateway_port: int) -> None:
         self._gateway_port = int(gateway_port)
         self.credentials = GatewayClientCredentials(home_paths().root)
+        self.config = None
+        self.progress_render_kind: str | None = None
 
     # LLM: 原游标/身份/凭据不变；退休draft不截断合法committed事件，缺凭据在请求前失败，认证HTTP拒绝重定向。
     # 函数用途: 只读拉取原进度，保持合法committed事件顺序、游标/档位/等待状态，退休draft不再截断前文。
@@ -996,13 +1010,21 @@ class _GatewayReplyPollClient:
         limits = [event.get("preview_max_chars") for event in source_events if isinstance(event, dict)
                   and type(event.get("preview_max_chars")) is int and 1 <= event["preview_max_chars"] <= 8000]
         updates = [event.get("updated_at") for event in source_events if isinstance(event, dict) and isinstance(event.get("updated_at"), str)]
+        render_kind = pending.progress_draft.get('render_kind')
+        if not render_kind:
+            if verbose_level == 'off' or pending.progress_draft.get('message_id'):
+                render_kind = 'text'
+            else:
+                render_kind = self.progress_render_kind
+                if render_kind is None:
+                    render_kind = 'card' if _live_presentation_value(self.config, 'im_progress_cards_enabled') else 'text'
         return GatewayProgressBatch(tuple(messages), max(pending.progress_cursor, int(body.get("next") or 0)), mode,
                                     any(isinstance(e, dict) and e.get("kind") in {"tool_liveness", "model_liveness"} for e in source_events),
                                     limits[-1] if limits else None, updates[-1] if updates else "",
                                     steps=tuple(project_execution_view(
                                         source_events, request_id=pending.request_id,
                                         preserve_host_paths=getattr(pending, 'host_path_display', '') == 'full')['steps']),
-                                    render_kind=('text' if verbose_level == 'off' else getattr(self, 'progress_render_kind', 'text')),
+                                    render_kind=render_kind,
                                     verbose_level=verbose_level,
                                     source_revision=max(pending.progress_cursor, int(body.get('next') or 0)))
 
@@ -1188,8 +1210,8 @@ class ChannelManager:
         delivery_state_dir: Path | None = None,
         delivery_poll_interval: float = 1.0,
         stream_preview_max_chars: int = 100,
-        reply_policy: str = '',
-        progress_render_kind: str = 'text',
+        reply_policy: str | None = None,
+        progress_render_kind: str | None = None,
     ) -> None:
         self._adapters: dict[str, BaseChannelAdapter] = {}
         self._inbound_media_agent: object | None = None
@@ -1198,7 +1220,7 @@ class ChannelManager:
         self.gateway_port = gateway_port
         self._session_channel_file: Path | None = None  # 用于持久化活跃通道
         self._lifecycle_started = False
-        if reply_policy not in {'', 'reference', 'thread'} or progress_render_kind not in {'text', 'card'}:
+        if reply_policy not in {None, '', 'reference', 'thread'} or progress_render_kind not in {None, 'text', 'card'}:
             raise ValueError('CHANNEL_DELIVERY_MODE_INVALID')
         self._reply_policy = reply_policy
         self._reply_poll_client = _GatewayReplyPollClient(gateway_port)
@@ -1376,8 +1398,13 @@ class ChannelManager:
                 return self._route_sensitive_command(msg)
             metadata = dict(getattr(msg, 'metadata', {}) or {})
             metadata.pop('reply_policy', None)
-            if self._reply_policy and metadata.get('feishu_chat_type') == 'group':
-                metadata['reply_policy'] = self._reply_policy
+            if metadata.get('feishu_chat_type') == 'group':
+                reply_policy = self._reply_policy
+                if reply_policy is None:
+                    config = getattr(self._inbound_media_agent, 'config', None)
+                    reply_policy = 'thread' if _live_presentation_value(config, 'im_topic_aggregation_enabled') else ''
+                if reply_policy:
+                    metadata['reply_policy'] = reply_policy
             if self._inbound_media_agent is not None:
                 from ..gateway_parts.request_owner_binding import (
                     REQUEST_OWNER_KEY,

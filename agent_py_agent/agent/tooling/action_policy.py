@@ -7,6 +7,7 @@ from __future__ import annotations
 import time
 from dataclasses import dataclass, field
 from pathlib import Path
+from types import SimpleNamespace
 from typing import Any, Literal
 
 from ..contracts.gates.command_policy import CommandAnalysis, analyze_command
@@ -170,7 +171,15 @@ class ActionPolicy:
         if path_decision is not None:
             return path_decision
 
-        scope_decision = _configured_policy_decision(request, runtime, effect, command, kind="scope")
+        try:
+            policy_config = _policy_host_config(request, runtime)
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            detail = error.__cause__ or error
+            return _deny("APPROVAL_MODE_UNAVAILABLE", effect=effect, evidence={
+                "config_error": type(detail).__name__, "effect_outcome": "not_started",
+                "next_action": "请部署管理员检查共享 config/capability_config.yaml 的语法、类型和读取权限。",
+            })
+        scope_decision = _configured_policy_decision(request, runtime, effect, command, policy_config, kind="scope")
         if scope_decision is not None:
             return scope_decision
 
@@ -184,7 +193,7 @@ class ActionPolicy:
         if command_decision is not None:
             return command_decision
 
-        filter_decision = _configured_policy_decision(request, runtime, effect, command, kind="command")
+        filter_decision = _configured_policy_decision(request, runtime, effect, command, policy_config, kind="command")
         if filter_decision is not None:
             return filter_decision
 
@@ -969,12 +978,8 @@ def _ask(
     )
 
 
-def _policy_host_config(request, runtime):
-    """只取本次宿主已加载的配置快照；关闭时不探测磁盘或加载 owner 状态。"""
-    boundary = request.write_boundary if isinstance(request.write_boundary, dict) else {}
-    policy = getattr(request.runtime_guard_policy, "values", None)
-    switches = policy if isinstance(policy, dict) else {}
-    host = None
+def _policy_host(request, runtime):
+    """从真实宿主 handler 取同一 owner 的运行对象，用于部署来源与审批调度。"""
     # Shell 本身没有 Agent，冻结目录中其它原生 handler 仍持有同一真实宿主。
     for selected in (runtime, *request.runtime_snapshot.runtimes):
         handler = selected.handler
@@ -986,15 +991,21 @@ def _policy_host_config(request, runtime):
         home = getattr(getattr(candidate, "home_paths", None), "owner_home_dir", None)
         if request.owner_scope_root and home is not None and str(Path(home)) != str(Path(request.owner_scope_root)):
             continue
-        host = candidate
-        break
-    snapshot = getattr(host, "_capability_config_runtime_snapshot", None)
-    config = getattr(snapshot, "config", None)
-    # write_boundary 与 runtime_guard_policy 均是宿主参数，不读取 ToolCall.arguments 中的同名键。
-    values = {name: boundary.get(name, switches.get(name, getattr(config, name, False))) is True
-              for name in ("command_approval_filter_enabled", "target_scope_policy_enabled")}
-    values["tool_approval_timeout_seconds"] = getattr(config, "tool_approval_timeout_seconds", 1800)
-    return host, values
+        return candidate
+    return None
+
+
+def _policy_host_config(request, runtime):
+    """每次裁决只读一次共享部署配置，两层门沿用同一份快照。"""
+    from ..user_space.approval_mode import deployment_approval_config
+
+    if not request.owner_scope_root:
+        return None
+    data_root = data_root_from_boundary(request.write_boundary)
+    if data_root is not None:
+        return deployment_approval_config(SimpleNamespace(root=data_root))
+    home = getattr(_policy_host(request, runtime), "home_paths", None)
+    return deployment_approval_config(home) if getattr(home, "root", None) is not None else None
 
 
 def _policy_command_values(command):
@@ -1100,11 +1111,10 @@ def _record_policy_decision(request, decision, facts, *, approval_id="", scope=F
         logging.getLogger(__name__).warning("W2 政策历史未写入：%s", type(error).__name__)
 
 
-def _configured_policy_decision(request, runtime, effect, command, *, kind):
+def _configured_policy_decision(request, runtime, effect, command, config, *, kind):
     """两个开关仅加收窄门；批准后凭原 binding 复入，不从待决索引签发执行许可。"""
-    host, config = _policy_host_config(request, runtime)
-    enabled = config["target_scope_policy_enabled" if kind == "scope" else "command_approval_filter_enabled"]
-    if not enabled or not request.owner_scope_root:
+    key = "target_scope_policy_enabled" if kind == "scope" else "command_approval_filter_enabled"
+    if config is None or getattr(config, key) is not True:
         return None
     from ..business_spaces.gap158_w2_policy_store import get_snapshot
     from .policy_rules import PolicyDecision, evaluate_command_rules, evaluate_scope_rules
@@ -1141,9 +1151,9 @@ def _configured_policy_decision(request, runtime, effect, command, *, kind):
     try:
         from ..business_spaces.gap158_w2_judge import add_pending, schedule_for_request
         entry = add_pending(request, runtime, decision, task_id=facts["task_id"],
-            now=request.now or time.time(), timeout_seconds=config["tool_approval_timeout_seconds"])
+            now=request.now or time.time(), timeout_seconds=config.tool_approval_timeout_seconds)
         approval_id = entry["approval_id"]
-        if decision.decision == "judge" and host is not None:
+        if decision.decision == "judge" and (host := _policy_host(request, runtime)) is not None:
             schedule_for_request(request, runtime, entry, snapshot.get("judge_config", {}), host)
     except (OSError, ValueError, RuntimeError) as error:
         import logging

@@ -23,6 +23,12 @@ from agent_py_agent.agent.settings.user_config_capability import (
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
 
 _ORIGIN = ChangeOrigin("test")
+_DEPLOYMENT_BOOLEANS = (
+    "admin_channel_identity_enabled", "audit_enabled", "auth_enabled", "daemon_mutate_state",
+    "daemon_start_runners", "enable_gateway_memory_diagnostics", "gateway_per_user_owner_scoping",
+    "gateway_edge_identity_required", "gateway_receipt_monthly_partitions", "owner_epoch_fence_enabled",
+    "plugin_process_sandbox", "protect_running_runtime", "shell_sandbox_hide_user_home",
+)
 
 def _user(tmp_path, text: str = "agent_name: \"myagent\"\n"):
     path = tmp_path / "desktop.yaml"
@@ -180,10 +186,133 @@ def test_cli_deployment_allowlist_has_one_canonical_definition():
     from agent_py_agent.cli import config_cmd
 
     expected = frozenset({"feishu_app_id", "feishu_app_secret", "feishu_verification_token",
-                          "feishu_encrypt_key", "feishu_callback_port", "gateway_edge_identity_required",
-                          "owner_epoch_fence_enabled", "gateway_receipt_monthly_partitions"})
+                          "feishu_encrypt_key", "feishu_callback_port", *_DEPLOYMENT_BOOLEANS})
     assert getattr(changes, "CLI_DEPLOYMENT_WRITABLE_KEYS", None) == expected
     assert config_cmd.CLI_DEPLOYMENT_WRITABLE_KEYS is changes.CLI_DEPLOYMENT_WRITABLE_KEYS
+
+
+@pytest.mark.parametrize("key", _DEPLOYMENT_BOOLEANS)
+def test_deployment_boolean_is_only_written_by_local_cli(tmp_path, capsys, key):
+    from agent_py_agent.cli.parser import main
+
+    path = _user(tmp_path, "gateway_per_user_owner_scoping: false\n" if key == "auth_enabled" else "")
+    default = getattr(load_config(path), key)
+    target = str(not default).lower()
+    before = path.read_bytes()
+    paths = changes.WritePaths(user_path=path)
+    report = changes.set_parameter(key, target, paths=paths, origin=ChangeOrigin("cli"))
+    assert report["code"] == "PARAMETER_SOURCE_READ_ONLY"
+    with changes.user_settings_write_scope():
+        assert _set(path, key, target)["code"] == "PARAMETER_SOURCE_READ_ONLY"
+        assert changes.reset_parameter(key, paths=paths, origin=_ORIGIN)["code"] == "PARAMETER_SOURCE_READ_ONLY"
+    assert path.read_bytes() == before
+    assert not changes.ledger_path(path).exists()
+
+    assert main(["--config", str(path), "config", "set", key, target]) == 0
+    assert getattr(load_config(path), key) is not default
+    output = capsys.readouterr().out
+    if key in {"plugin_process_sandbox", "shell_sandbox_hide_user_home"}:
+        assert "重启 Gateway" in output
+    [row] = changes.parameter_history(user_path=path)
+    with changes.user_settings_write_scope():
+        assert changes.revert_change(row["id"], paths=paths, origin=_ORIGIN)["code"] == "PARAMETER_SOURCE_READ_ONLY"
+    assert getattr(load_config(path), key) is not default
+
+
+def test_cli_auth_combination_is_checked_before_write(tmp_path, capsys):
+    from agent_py_agent.cli.parser import main
+
+    path = _user(tmp_path, "auth_enabled: true\ngateway_per_user_owner_scoping: true\n")
+    before = path.read_bytes()
+    assert main(["--config", str(path), "config", "set", "auth_enabled", "false"]) == 1
+    assert "AUTH_CONFIGURATION_UNSAFE" in capsys.readouterr().out
+    assert path.read_bytes() == before
+    assert not changes.ledger_path(path).exists()
+
+
+def test_auth_effect_requires_middleware_even_after_deployment_write(tmp_path, monkeypatch):
+    from threading import Event
+
+    from agent_py_agent.agent.settings import live_switches
+
+    monkeypatch.setattr(live_switches, '_AUTH_PIPELINE_PRESENT', Event())
+    path = _user(tmp_path, 'auth_enabled: false\ngateway_per_user_owner_scoping: false\n')
+    running = load_config(path)
+    live_switches.register_live_config(running)
+    with changes.cli_deployment_write_scope():
+        report = _set(path, 'auth_enabled', True)
+    assert report['ok'] and report['written_value_matches']
+    assert report['effect_when'] == 'auth_pipeline' and '重启 Gateway' in report['effect_text']
+    assert changes.parameter_registry()['auth_enabled'].effect == report['effect_when']
+    assert load_config(path).auth_enabled is True
+    assert running.auth_enabled is False
+    assert any('auth_pipeline_missing' in warning for warning in running.config_warnings)
+    live_switches.note_auth_pipeline_present()
+    assert 'auth_enabled' in live_switches.refresh_live_switches(running)
+    assert running.auth_enabled is True
+
+
+def test_all_config_transactions_apply_live_changes_to_bound_copies(tmp_path):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.settings.live_switches import register_live_config
+
+    path = _user(tmp_path)
+    paths = changes.WritePaths(user_path=path)
+    first = load_config(path)
+    second = replace(first)
+    register_live_config(first)
+    register_live_config(second)
+    opened = _set(path, "enable_self_learning", False)
+    assert opened["effect_when"] == "immediate"
+    assert first.enable_self_learning is second.enable_self_learning is False
+    reset = changes.reset_parameter("enable_self_learning", paths=paths, origin=_ORIGIN)
+    assert reset["ok"] and first.enable_self_learning is second.enable_self_learning is True
+    reverted = changes.revert_change(reset["change_id"], paths=paths, origin=_ORIGIN)
+    assert reverted["ok"] and first.enable_self_learning is second.enable_self_learning is False
+    batch = changes.set_parameters({"max_tokens": 32768, "enable_self_learning": True}, paths=paths, origin=_ORIGIN)
+    assert batch["ok"] and first.enable_self_learning is second.enable_self_learning is True
+
+
+def test_business_switch_directory_matches_next_request_after_deployment_refresh(tmp_path):
+    from agent_py_agent.agent.conversation.business_access import BusinessError
+    from agent_py_agent.agent.settings.live_switches import (
+        refresh_live_switches,
+        register_live_config,
+    )
+    from agent_py_agent.tests.test_gap_w2_intercept_actions import Harness
+
+    h = Harness(tmp_path / 'host')
+    path = _user(tmp_path, 'business_spaces_enabled: true\n')
+    h.host.config = load_config(path)
+    register_live_config(h.host.config)
+    assert h.call('spaces.list')['items'] == []
+    assert _set(path, 'business_spaces_enabled', False)['code'] == 'PARAMETER_BOUNDARY'
+    assert changes.parameter_registry()['business_spaces_enabled'].effect == 'immediate'
+    path.write_text('business_spaces_enabled: false\n', encoding='utf-8')
+    assert 'business_spaces_enabled' in refresh_live_switches(h.host.config, force=True)
+    with pytest.raises(BusinessError) as raised:
+        h.call('spaces.list')
+    assert raised.value.code == 'BUSINESS_NOT_ENABLED'
+    path.write_text('business_spaces_enabled: true\n', encoding='utf-8')
+    assert 'business_spaces_enabled' in refresh_live_switches(h.host.config, force=True)
+    assert h.call('spaces.list')['items'] == []
+
+
+def test_live_refresh_failure_reports_committed_write(tmp_path, monkeypatch):
+    path = _user(tmp_path)
+
+    def fail_refresh(**kwargs):
+        raise OSError("synthetic error")
+
+    monkeypatch.setattr(changes, "refresh_live_switches", fail_refresh)
+    report = _set(path, "enable_self_learning", False)
+    assert report["ok"] and report["live_refresh"]["effect_outcome"] == "committed"
+    assert report["live_refresh"]["status"] == "unverified"
+    assert report["live_refresh"]["cause"] == "OSError"
+    assert "synthetic error" not in report["note"]
+    assert load_config(path).enable_self_learning is False
+    assert len(changes.parameter_history(user_path=path)) == 1
 
 
 @pytest.mark.parametrize("key,value,code", [

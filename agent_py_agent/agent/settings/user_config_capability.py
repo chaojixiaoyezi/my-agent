@@ -30,11 +30,14 @@ EFFECT_NEXT_SESSION = "next_session"
 EFFECT_GATEWAY_RESTART = "restart_gateway"
 # 用到时按文件现读的项（如 learnpack 两个自动装开关）：保存即生效。
 EFFECT_IMMEDIATE = "immediate"
+EFFECT_AUTH_PIPELINE = "auth_pipeline"
 FEISHU_LOGIN_USERNAME_POLICIES = ("required", "on_unlock", "optional")
 
 _EFFECT_TEXT = {
     EFFECT_NEXT_SESSION: "保存后对**下一次新建会话**生效；当前正在跑的会话仍用已加载的值。",
     EFFECT_IMMEDIATE: "保存后马上生效：用到这个开关时会按文件重新读取，不用重启 Gateway。",
+    EFFECT_AUTH_PIPELINE: ("运行中的 Gateway 已装配鉴权中间件时，通过认证组合校验的新值可热更新。"
+                           "尚未装配鉴权中间件时，需重启 Gateway 才能应用。"),
     EFFECT_GATEWAY_RESTART: ("保存后需要重启 Gateway 才生效（命令行会话下次启动时读取）；当前进程不会热加载。"
                              "管理员可以发 /restart 或让 my-agent 安全重启 Gateway。"),
 }
@@ -400,6 +403,8 @@ BOUNDARY_KEYS: dict[str, str] = {
     "feishu_bot_subscriptions_enabled": "群机器人消息订阅的部署安全边界；模型不能自行扩大接收范围",
     "feishu_user_subscriptions_enabled": "群成员消息订阅的部署安全边界；模型不能自行扩大接收范围",
     "owner_default_permission_mode": "部署默认确认策略；仅部署者修改，模型不能扩大自身执行策略",
+    "command_approval_filter_enabled": "共享部署的命令审批过滤开关；仅部署者修改",
+    "target_scope_policy_enabled": "共享部署的目标范围约束开关；仅部署者修改",
     "tool_approval_timeout_seconds": "工具确认绝对截止；模型不能延长或关闭保护",
     "feishu_cli_backend_enabled": "决定宿主飞书请求后端；模型不能自行切换执行后端",
     "feishu_user_oauth_enabled": "本人OAuth功能的部署开关，模型不能自行启用",
@@ -920,6 +925,7 @@ def capability_summary() -> dict[str, Any]:
 __all__ = [
     "BOUNDARY_KEYS",
     "EFFECT_GATEWAY_RESTART",
+    "EFFECT_AUTH_PIPELINE",
     "EFFECT_IMMEDIATE",
     "EFFECT_NEXT_SESSION",
     "TUNABLE_KEYS",

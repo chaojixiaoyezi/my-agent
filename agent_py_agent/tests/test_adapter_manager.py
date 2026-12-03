@@ -1583,6 +1583,71 @@ def test_result_poll_credential_404_becomes_typed_quarantine(tmp_path) -> None:
     assert caught.value.denial_code == "LOCAL_CREDENTIAL_REQUIRED"
 
 
+def test_group_first_send_uses_live_topic_policy_and_replay_preserves_frozen_route(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.adapter.manager import configure_gateway_client
+    from agent_py_agent.agent.gateway_parts import request_owner_binding
+    from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
+    from agent_py_agent.agent.settings import live_switches
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+
+    clock = [0.0]
+    monkeypatch.setattr(live_switches, '_monotonic', lambda: clock[0])
+    path = tmp_path / 'agent_config.yaml'
+    path.write_text('im_topic_aggregation_enabled: true\n', encoding='utf-8')
+    host = SimpleNamespace(config=load_config(path), home_paths=home_paths(tmp_path))
+    monkeypatch.setattr(request_owner_binding, 'bind_request_owner', lambda *_: {
+        request_owner_binding.REQUEST_OWNER_KEY: {'owner_id': 'local/main'}, 'owner_id': 'local/main',
+    })
+    manager = ChannelManager(delivery_state_dir=tmp_path / 'delivery')
+    ensure_local_client_credential(tmp_path)
+    configure_gateway_client(manager, host)
+    adapter = DummyAdapter()
+    adapter.adapter_name = 'feishu'
+    manager.register_adapter(adapter)
+    original = IncomingMessage(channel='feishu', user_id='ou-1', content='first', message_id='om-1',
+                               conversation_id='oc-1', metadata={'feishu_chat_type': 'group'})
+    assert manager.route_message(original)
+    [first] = manager._delivery_worker.store.records()
+    assert first.metadata['reply_policy'] == 'thread'
+
+    path.write_text('im_topic_aggregation_enabled: false\n', encoding='utf-8')
+    clock[0] += live_switches.LIVE_CONFIG_MAX_STALENESS_SECONDS
+    assert manager.route_message(original)
+    assert manager._delivery_worker.store.records() == [first]
+    assert not manager._delivery_worker.store.quarantine_records()
+    assert manager.route_message(replace(original, message_id='om-2'))
+    assert 'reply_policy' not in manager._delivery_worker.store.records()[-1].metadata
+    assert not manager.route_message(replace(original, content='changed'))
+    assert len(manager._delivery_worker.store.quarantine_records()) == 1
+
+
+def test_progress_poll_uses_live_card_switch_for_first_delivery_only(tmp_path, monkeypatch):
+    from io import BytesIO
+
+    from agent_py_agent.agent.settings import live_switches
+    from agent_py_agent.agent.settings.config import load_config
+
+    clock = [0.0]
+    monkeypatch.setattr(live_switches, '_monotonic', lambda: clock[0])
+    path = tmp_path / 'agent_config.yaml'
+    path.write_text('im_progress_cards_enabled: true\n', encoding='utf-8')
+    manager = ChannelManager()
+    client = manager._reply_poll_client
+    client.config = load_config(path)
+    monkeypatch.setattr(client, '_open', lambda *_args, **_kwargs: BytesIO(b'{"events":[],"next":1}'))
+    pending = PendingGatewayReply(request_id='attempt1', channel='feishu', user_id='ou-1', message_id='om-1',
+                                  conversation_id='oc-1', progress_handle='typing', created_at=1.0)
+    assert client.poll_progress(pending).render_kind == 'card'
+    old = replace(pending, progress_draft={'render_kind': 'card', 'message_id': 'sent-card'})
+    path.write_text('im_progress_cards_enabled: false\n', encoding='utf-8')
+    clock[0] += live_switches.LIVE_CONFIG_MAX_STALENESS_SECONDS
+    assert client.poll_progress(replace(pending, request_id='attempt2')).render_kind == 'text'
+    assert client.poll_progress(old).render_kind == 'card'
+
+
 # LLM: 投递线程的兜底：单轮意外异常（例如持续落盘失败时 release_claim 抛错）不能让 `_run` 静默退出——
 #   线程一死之后所有通道回复都停了且没有信号。这里用真实 `_run` 循环，让 run_once 第一次抛、
 #   第二次照常投递，断言线程活着、异常被记下、后续投递仍然发生。

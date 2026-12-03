@@ -2,20 +2,6 @@
  "schema": "boolean_switch_pending_fixes.v1",
  "rule": "shrink-only: entries may only be removed (--prune-baseline); frozen_count never grows",
  "anchor": "09114315c",
- "frozen_count": 14,
- "entries": [
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|admin_channel_identity_enabled",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|audit_enabled",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|auth_enabled",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|daemon_mutate_state",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|daemon_start_runners",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|enable_gateway_memory_diagnostics",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|gateway_per_user_owner_scoping",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|plugin_process_sandbox",
-  "A-DEPLOY-CLI|agent_py_agent/agent/settings/parameter_changes.py|CLI_DEPLOYMENT_WRITABLE_KEYS|protect_running_runtime",
-  "A-HOOK|agent_py_agent/agent/settings/parameter_changes.py|reset_parameter|refresh_live_switches",
-  "A-HOOK|agent_py_agent/agent/settings/parameter_changes.py|revert_change|refresh_live_switches",
-  "A-HOOK|agent_py_agent/agent/settings/parameter_changes.py|set_parameter|refresh_live_switches",
-  "A-REGISTRY-EFFECT|agent_py_agent/agent/settings/parameter_registry.py|parameter_registry|LIVE_SWITCH_KEYS"
- ]
+ "frozen_count": 0,
+ "entries": []
 }

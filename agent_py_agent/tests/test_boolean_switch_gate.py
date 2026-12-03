@@ -201,12 +201,15 @@ def test_sibling_literal_aliases_share_the_binding_at_the_point_of_assignment(tm
     assert gate.module_literal(repo, settings + "combined_keys.py", "ONLY_LEFT") == {"first", "second"}
 
 
-@pytest.mark.parametrize(("deployment", "tunable"), [(True, False), (False, False), (True, True)])
-def test_restart_boolean_is_checked_as_deployment_only(tmp_path, deployment, tunable):
+@pytest.mark.parametrize(("deployment", "tunable", "cli_writable"), [
+    (True, False, False), (False, False, False), (True, True, False), (True, False, True),
+])
+def test_restart_boolean_is_checked_as_deployment_only(tmp_path, deployment, tunable, cli_writable):
     config = "agent_py_agent/agent/settings/config.py"
     yaml = "agent_py_agent/config/agent_config.yaml"
     registry = "agent_py_agent/agent/settings/parameter_registry.py"
     user_config = "agent_py_agent/agent/settings/user_config_capability.py"
+    changes = "agent_py_agent/agent/settings/parameter_changes.py"
     root = _repo(tmp_path, **{
         config: _FILES[config].replace("import dataclass", "import dataclass, field").replace(
             "audit_enabled: bool = True", 'audit_enabled: bool = True\n'
@@ -216,6 +219,8 @@ def test_restart_boolean_is_checked_as_deployment_only(tmp_path, deployment, tun
         if deployment else _FILES[registry],
         user_config: _FILES[user_config].replace('"max_tokens": None', '"max_tokens": None, "topology_enabled": None')
         if tunable else _FILES[user_config],
+        changes: _FILES[changes].replace('"audit_enabled"', '"audit_enabled", "topology_enabled"')
+        if cli_writable else _FILES[changes],
     })
     rules = _rules(root)
     if deployment and not tunable:

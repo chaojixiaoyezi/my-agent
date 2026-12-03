@@ -20,6 +20,7 @@ from dataclasses import MISSING, dataclass, fields
 from functools import lru_cache
 from pathlib import Path
 
+from ..capability.runtime_config_reload import DEPLOYMENT_CAPABILITY_KEYS
 from ..common.capacity_profile import (
     AUTO_CAPACITY_KEYS,
     CAPACITY_AUTO,
@@ -29,10 +30,12 @@ from ..common.capacity_profile import (
 from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
 from .config_io import yaml_trailing_comment
 from .defaults import effective_max_output_tokens
+from .live_switches import AUTH_LIVE_SWITCH_KEYS, LIVE_SWITCH_KEYS
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
 from .parameter_metadata import _range_text, field_readers, ranges, unit_for_key
 from .user_config_capability import (
     BOUNDARY_KEYS,
+    EFFECT_AUTH_PIPELINE,
     EFFECT_GATEWAY_RESTART,
     EFFECT_IMMEDIATE,
     TUNABLE_KEYS,
@@ -111,7 +114,7 @@ DEPLOYMENT_ONLY_KEYS = _HOST_CAPACITY_KEYS | NETNS_DEPLOYMENT_KEYS | NEW_OWNER_N
     "collaboration_auto_dispatch_max_runners", "audit_enabled", "audit_log_path", "daemon_mutate_state",
     "daemon_start_runners", "daemon_runner_instruction", "lease_stale_without_heartbeat_seconds", "log_level",
     "extension_plugins", "provider_max_concurrent_requests", "gateway_llm_inflight_limit", "responses_ws_idle_ttl_seconds",
-    "responses_ws_max_idle_connections", "plugin_process_sandbox", "plugin_tool_gate_timeout_ms",
+    "responses_ws_max_idle_connections", "plugin_process_sandbox", "shell_sandbox_hide_user_home", "plugin_tool_gate_timeout_ms",
     "max_parallel_tool_calls_per_owner", "pty_session_idle_timeout_minutes",
     "pty_max_sessions", "pty_max_sessions_per_owner", "owner_default_permission_mode",
     "tool_shell_demote_after_seconds", "tool_shell_demoted_nice",
@@ -233,7 +236,8 @@ class ParameterSpec:
     # 函数用途: 区分常用、高级和宿主部署参数。
     @property
     def tier(self) -> str:
-        if self.source == SOURCE_RUNTIME_GUARD or self.key in DEPLOYMENT_ONLY_KEYS:
+        if (self.source == SOURCE_RUNTIME_GUARD or self.key in DEPLOYMENT_ONLY_KEYS
+                or (self.source == SOURCE_CAPABILITY and self.key in DEPLOYMENT_CAPABILITY_KEYS)):
             return "deployment"
         return "common" if self.common else "advanced"
 
@@ -371,7 +375,8 @@ def _runtime_guard_specs() -> dict[str, ParameterSpec]:
         item.name: ParameterSpec(
             key=item.name, default=getattr(defaults, item.name), value_type=_value_type(getattr(defaults, item.name), item.type),
             description=item.metadata.get("description", ""), category=category_for(item.name),
-            safety=SAFETY_BOUNDARY, masked=False, effect=EFFECT_GATEWAY_RESTART,
+            safety=SAFETY_BOUNDARY, masked=False,
+            effect=EFFECT_IMMEDIATE if item.name in LIVE_SWITCH_KEYS else EFFECT_GATEWAY_RESTART,
             common=False, unit=unit_for_key(item.name), source=SOURCE_RUNTIME_GUARD,
         )
         for item in fields(RuntimeGuardPolicy) if item.init
@@ -406,7 +411,7 @@ def _capability_specs() -> dict[str, ParameterSpec]:
     return specs
 
 
-# LLM: 进程内缓存一次；host_only仍不登记，部署只读；范围/单位及显式生效时机取schema，未声明effect的旧参数时机不变。
+# LLM: 进程内缓存一次；host_only仍不登记，部署只读；显式时机优先，热开关取运行时消费集合，其余保持原参数时机。
 # 函数用途: 从唯一schema投影参数目录；生效时机只作回执，不授予写权限或执行热刷新。
 @lru_cache(maxsize=1)
 def parameter_registry() -> dict[str, ParameterSpec]:
@@ -424,11 +429,18 @@ def parameter_registry() -> dict[str, ParameterSpec]:
         value_range = _range_text(*item.metadata["bounds"]) if "bounds" in item.metadata else range_texts.get(item.name, "")
         if "choices" in item.metadata:
             value_range = "|".join(item.metadata["choices"])
+        if item.name in AUTH_LIVE_SWITCH_KEYS:
+            default_effect = EFFECT_AUTH_PIPELINE
+        elif item.name in LIVE_SWITCH_KEYS:
+            default_effect = EFFECT_IMMEDIATE
+        else:
+            tunable = TUNABLE_KEYS.get(item.name)
+            default_effect = tunable.effect if tunable is not None else EFFECT_GATEWAY_RESTART
         registry[item.name] = ParameterSpec(
             key=item.name, default=default, value_type=value_type,
             description=descriptions.get(item.name, ""), category=category_for(item.name),
             safety=classify_safety(item.name, value_type), masked=is_masked(item.name),
-            effect=item.metadata.get("effect", TUNABLE_KEYS[item.name].effect if item.name in TUNABLE_KEYS else EFFECT_GATEWAY_RESTART),
+            effect=item.metadata.get("effect", default_effect),
             common=item.name in COMMON_KEYS,
             unit=item.metadata.get("unit", unit_for_key(item.name)),
             range=item.metadata.get("range", value_range),
@@ -468,10 +480,7 @@ def running_value(spec: ParameterSpec, config: object | None = None, *, capabili
     if spec.source in {SOURCE_AGENT, SOURCE_MODEL_PROFILE}:
         return getattr(config, spec.key, spec.default) if config is not None else spec.default
     if spec.source == SOURCE_CAPABILITY:
-        from ..capability.runtime_config_reload import (
-            DEPLOYMENT_CAPABILITY_KEYS,
-            deployment_capability_config,
-        )
+        from ..capability.runtime_config_reload import deployment_capability_config
         if spec.key in DEPLOYMENT_CAPABILITY_KEYS:
             from types import SimpleNamespace
 

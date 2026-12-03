@@ -369,16 +369,16 @@ def test_receipt_and_inbox_host_settings_load_and_are_model_read_only(tmp_path, 
             replace(AgentConfig(), **{key: -1})
 
 
-def test_deployment_cli_refreshes_receipt_partition_policy_and_model_cannot_write(tmp_path):
+@pytest.mark.parametrize("key", ["gateway_receipt_monthly_partitions", "owner_epoch_fence_enabled"])
+def test_deployment_cli_refreshes_storage_and_epoch_policy_and_model_cannot_write(tmp_path, key):
     from agent_py_agent.agent.settings.live_switches import refresh_live_switches
     from agent_py_agent.cli.parser import main
 
-    key = "gateway_receipt_monthly_partitions"
     cfg = tmp_path / "agent_config.yaml"
     cfg.write_text(f"{key}: false\n", encoding="utf-8")
     running = load_config(cfg)
     refresh_live_switches(running)
-    assert running.gateway_receipt_monthly_partitions is False
+    assert getattr(running, key) is False
 
     model = changes.set_parameter(
         key, "true", paths=changes.WritePaths(user_path=cfg), origin=changes.ChangeOrigin("model"),
@@ -386,8 +386,8 @@ def test_deployment_cli_refreshes_receipt_partition_policy_and_model_cannot_writ
     assert (model["ok"], model["code"]) == (False, "PARAMETER_SOURCE_READ_ONLY")
     assert cfg.read_text(encoding="utf-8") == f"{key}: false\n"
     assert main(["--config", str(cfg), "config-set", key, "true"]) == 0
-    assert key in refresh_live_switches(running)
-    assert running.gateway_receipt_monthly_partitions is True
+    assert getattr(running, key) is True
+    assert key not in refresh_live_switches(running)
     assert parameter_registry()[key].effect == "immediate"
 
 

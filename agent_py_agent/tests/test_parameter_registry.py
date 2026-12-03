@@ -122,7 +122,7 @@ def test_progress_guidance_parameter_has_one_typed_config_and_real_reader():
     assert spec.default is True and spec.value_type == "bool"
     assert spec.category == "沟通与展示"
     assert spec.safety == SAFETY_FREE and spec.writable
-    assert spec.effect == "restart_gateway"
+    assert spec.effect == "immediate"
     assert spec.owner_module == "prompting_parts"
     assert spec.reader == "agent/prompting_parts/builder"
     assert "只控制" in spec.description and "软引导" in spec.description
@@ -211,6 +211,18 @@ def test_extra_sources_are_registered_with_yaml_descriptions():
     assert registry["repeat_fail_threshold"].default == 10 and registry["repeat_fail_threshold"].value_type == "int"
     assert registry["tool_circuit_backoff_seconds"].default == (1.0, 2.0, 4.0, 8.0, 16.0, 30.0)
     assert all(spec.description for key, spec in registry.items() if spec.source != "agent")
+
+
+def test_switch_effects_match_live_and_restart_bound_consumers():
+    registry = parameter_registry()
+    for key in ("business_spaces_enabled", "im_progress_cards_enabled", "im_topic_aggregation_enabled",
+                "command_approval_filter_enabled", "target_scope_policy_enabled", "terminal_block_enabled",
+                "gateway_receipt_monthly_partitions", "owner_epoch_fence_enabled"):
+        assert registry[key].effect == "immediate", key
+    for key in ("shell_sandbox_hide_user_home", "plugin_process_sandbox"):
+        assert registry[key].effect == "restart_gateway", key
+        assert registry[key].tier == "deployment"
+        assert not registry[key].writable and not registry[key].user_editable
 
 
 # LLM: 模型连接字段退出目录；宿主拓扑仍登记但拒写，不能按任意缺失键跳过边界断言。
@@ -477,9 +489,9 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 234, "deployment": 184}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 231, "deployment": 187}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 161
+    assert len(DEPLOYMENT_ONLY_KEYS) == 162
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
     assert len(registry) == 432
     assert "tool_catalog_include_examples" not in parameter_registry()

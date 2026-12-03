@@ -1098,13 +1098,24 @@ def _ensure_same_ingress_identity(
         raise ValueError(f"gateway ingress identity conflict for id={candidate.ingress_id}")
 
 
-# LLM: Duplicate callbacks are equivalent only when both immutable identity and canonical digest
-# match; equality of provider message id alone is insufficient.
-# 函数用途: 判断重放是否与首次入站完全一致。
+# 重投可跨配置代次。通道管理器写入的回复展示策略沿用首次持久值，其余身份和正文仍按原摘要核验。
 def _same_ingress_body(
     current: GatewayIngressRecord,
     candidate: GatewayIngressRecord,
 ) -> bool:
+    if (current.kind == candidate.kind == "message"
+            and current.metadata.get("reply_policy") != candidate.metadata.get("reply_policy")):
+        metadata = {key: value for key, value in candidate.metadata.items() if key != "reply_policy"}
+        if "reply_policy" in current.metadata:
+            metadata["reply_policy"] = current.metadata["reply_policy"]
+        payload = canonical_ingress_payload(
+            channel=candidate.channel, user_id=candidate.user_id, conversation_id=candidate.conversation_id,
+            provider_message_id=candidate.provider_message_id, content=candidate.content, metadata=candidate.metadata,
+        )
+        if canonical_payload_digest(payload) != candidate.canonical_payload_digest:
+            return False
+        payload["metadata"] = metadata
+        candidate = replace(candidate, metadata=metadata, canonical_payload_digest=canonical_payload_digest(payload))
     try:
         _ensure_same_ingress_identity(current, candidate)
     except ValueError:

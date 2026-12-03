@@ -216,7 +216,7 @@ class _ToolConfigFields:
     # 仅允许用户显式管理插件；未安装/启用时不加载插件或启动额外进程。
     enable_plugins: bool = True
     # 插件进程 OS 沙箱试点：开启后插件进程只可写自己的数据目录（读范围与网络不变）；沙箱不可用则不启动插件。
-    plugin_process_sandbox: bool = False
+    plugin_process_sandbox: bool = field(default=False, metadata={"effect": "restart_gateway"})
     # B5 收紧征询的单次总预算，包含排队/启动/换代；用户可配 200–10000 毫秒，模型不能修改。
     plugin_tool_gate_timeout_ms: int = 2000
     # M 线事件插件总开关（B7）：默认关。关着时 v8 事件/收紧插件可以安装但不能启用（plugin_events_disabled，提示去 /settings）；
@@ -286,7 +286,7 @@ class _ToolConfigFields:
     # 宿主冷启动时自动回收已证实终态的遗留后台进程所需最小空闲秒数（0 = 关闭；修改后重启 Gateway 生效）。
     background_process_settled_ttl_seconds: int = field(default=0, kw_only=True, metadata={"bounds": (0, None), "unit": "秒"})
     # macOS 上对非本机管理员的 owner 拒读用户家目录（本 owner 可见范围除外），并把其 Shell 的 HOME 指到 owner home。默认关闭。
-    shell_sandbox_hide_user_home: bool = False
+    shell_sandbox_hide_user_home: bool = field(default=False, metadata={"effect": "restart_gateway"})
     # owner 隔离的 Shell 命令以非零码退出时，结果附带沙箱边界事实（本次允许读写的目录、可能越界的提示与下一步建议），
     # run_command 说明里多一条边界提示；只改变模型看到的内容，不放宽沙箱。默认开启。
     shell_sandbox_boundary_facts: bool = True

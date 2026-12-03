@@ -1,16 +1,6 @@
 
-# LLM: CLI保留原五键白名单，读写只委托typed参数服务与原全局写门，敏感值不明文回显。
-# 模块用途: 提供规范config命令的参数登记及安全读写。
+"""部署者通过本地 CLI 维护白名单中的配置，敏感值按参数登记脱敏显示。"""
 from __future__ import annotations
-
-"""config-set / config-get:让普通用户或 agent 用一条命令可靠地设/读配置项(尤其飞书通道凭证),
-不必手撕带注释的简化 yaml。
-
-雏鸟学飞:小白只要在 CLI 跟 my-agent 说"接飞书",my-agent 就能 `config-set feishu_app_id ...` 自己把
-凭证写进配置——可靠、原子、保留注释,而不是用通用 edit 工具硬改 yaml。
-共享白名单限定可自助设置的字段:当前聚焦飞书接入,挡掉对安全相关配置(path/access 等)的误改;
-敏感字段(secret/token)回显一律脱敏,不把明文打回终端或日志。
-"""
 
 import argparse
 import json
@@ -34,7 +24,7 @@ from agent_py_agent.agent.settings.user_config_capability import (
 
 
 def add_config_subcommands(sub: argparse._SubParsersAction) -> None:
-    setter = sub.add_parser("config-set", help="设置一个配置项(白名单内,如飞书凭证);原地保留注释、原子写回")
+    setter = sub.add_parser("config-set", help="设置宿主部署白名单内的配置项，保留注释并原子写回")
     setter.add_argument("key", help="配置键名,如 feishu_app_id")
     setter.add_argument("value", help="要设置的值")
     setter.set_defaults(func=cmd_config_set)
@@ -43,7 +33,7 @@ def add_config_subcommands(sub: argparse._SubParsersAction) -> None:
     getter.set_defaults(func=cmd_config_get)
 
 
-# LLM: 仅五项白名单可写；旧值只取统一配置事实中已解析、已脱敏的 user_value，不能用默认值替代缺失覆盖；写入仍经参数服务和全局写门，仅捕获明确门拒绝。
+# LLM: 部署白名单由参数服务提供；旧值只取已解析和脱敏的用户覆盖，写入经同一事务校验。
 # 函数用途: 委托 typed 服务读取写前展示值并写配置和账本，展示安全前后值或具体失败原因；未知故障继续向上传播。
 def cmd_config_set(args) -> int:
     key = str(args.key)
@@ -65,7 +55,7 @@ def cmd_config_set(args) -> int:
     if not report.get("ok"):
         print(f"❌ {report.get('code', 'CONFIG_WRITE_FAILED')}: {report.get('error') or '配置写入失败，原因未知。'}")
         return 1
-    print(f"✅ 已设置 {key}: {before} → {mask_value(key, str(args.value))}\n   写入 {path}")
+    print(f"✅ 已设置 {key}: {before} → {mask_value(key, str(args.value))}\n   写入 {path}\n   {report['note']}")
     return 0
 
 

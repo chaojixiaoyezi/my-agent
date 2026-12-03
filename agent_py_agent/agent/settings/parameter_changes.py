@@ -32,7 +32,12 @@ from .config_io import (
     validate_config_scalar_text,
     write_config_bytes_atomic_unlocked,
 )
-from .live_switches import live_config_write_scope
+from .live_switches import (
+    AUTH_LIVE_SWITCH_KEYS,
+    LIVE_SWITCH_KEYS,
+    live_config_write_scope,
+    refresh_live_switches,
+)
 from .parameter_registry import (
     SOURCE_AGENT,
     SOURCE_CAPABILITY,
@@ -57,6 +62,10 @@ from .user_config_capability import (
 CLI_DEPLOYMENT_WRITABLE_KEYS = frozenset({
     "gateway_edge_identity_required", "owner_epoch_fence_enabled",
     "gateway_receipt_monthly_partitions",
+    "admin_channel_identity_enabled", "audit_enabled", "auth_enabled",
+    "daemon_mutate_state", "daemon_start_runners", "enable_gateway_memory_diagnostics",
+    "gateway_per_user_owner_scoping", "plugin_process_sandbox", "protect_running_runtime",
+    "shell_sandbox_hide_user_home",
     "feishu_app_id", "feishu_app_secret", "feishu_verification_token",
     "feishu_encrypt_key", "feishu_callback_port",
 })
@@ -223,10 +232,14 @@ def _writable_spec(key: str) -> ParameterSpec:
                    and spec.key in CLI_DEPLOYMENT_WRITABLE_KEYS)
     mcp_allowed = _MCP_SERVERS_WRITE.get() and spec.source == SOURCE_AGENT and spec.key == "mcp_servers"
     if spec.tier == "deployment" and not (cli_allowed or mcp_allowed):
+        entry = (f"在部署机器运行 `my-agent config set {spec.key} <值>` 或编辑启动配置"
+                 if spec.source == SOURCE_AGENT and spec.key in CLI_DEPLOYMENT_WRITABLE_KEYS else
+                 "编辑共享数据目录 config/capability_config.yaml"
+                 if spec.source == SOURCE_CAPABILITY else "使用对应宿主部署入口")
         raise ParameterChangeError(
             "PARAMETER_SOURCE_READ_ONLY",
-            f"'{spec.key}' 属于宿主部署配置（{spec.source}），须由完整宿主管理员经对应部署入口维护；"
-            "参数中心只能查看和搜索，不接受 owner/task/run 局部覆盖。")
+            f"'{spec.key}' 属于宿主部署配置（{spec.source}），未执行写入（not_started）。"
+            f"请完整宿主管理员{entry}。")
     if not spec.writer and not cli_allowed:
         raise ParameterChangeError("PARAMETER_STRUCTURED", "没有支持该类型的参数 writer，不能修改。")
     user_allowed = _USER_SETTINGS_WRITE.get() and spec.user_editable
@@ -382,7 +395,15 @@ def _effective(path: Path, key: str) -> object:
     from .config import load_config
 
     # S5-A：容量键比对“请求值”（auto 或显式整数）；生效值随宿主而变，由 /status 与 applied 回执给出。
-    return requested_capacity_value(load_config(path), key)
+    config = load_config(path)
+    if key in AUTH_LIVE_SWITCH_KEYS:
+        from ..auth.configuration import AuthConfigurationError, validate_gateway_auth_configuration
+
+        try:
+            validate_gateway_auth_configuration(config)
+        except AuthConfigurationError as error:
+            raise ParameterChangeError(error.error_code, f"{error.reason_code}。{error}") from error
+    return requested_capacity_value(config, key)
 
 
 # LLM: 数字序列按元素递归核类型，允许YAML将元组读成列表；布尔不能冒充整数，小数沿原有限数值核对。
@@ -489,8 +510,8 @@ def _config_transaction(spec, paths, rendered, origin, *, action, expected=_UNSP
                     row = _ChangeRow(action, previous, value, origin, reverts=reverts)
                     entry = _record(Path(ledger_base), item, row)
                     reports.append(_receipt(path, item, entry, actual))
-                return {**reports[0], **({"changes": reports} if updates else {}), "previous_revision": revision,
-                        "revision": sha256(candidate).hexdigest()}
+                report = {**reports[0], **({"changes": reports} if updates else {}), "previous_revision": revision,
+                          "revision": sha256(candidate).hexdigest()}
             except BaseException as original_error:
                 failures = []
                 for label, target, content, was_present in (
@@ -507,6 +528,16 @@ def _config_transaction(spec, paths, rendered, origin, *, action, expected=_UNSP
                 raise
             finally:
                 _LOCKED_LEDGER.reset(token)
+    # 写入与台账已经提交，且发布锁已释放。刷新同源副本失败也不能把实际写入伪报成未执行。
+    if spec.source == SOURCE_AGENT and any(item.key in LIVE_SWITCH_KEYS for item, _, _ in requested):
+        try:
+            refresh_live_switches(path=path)
+        except (OSError, TypeError, ValueError, RuntimeError) as error:
+            next_action = "请检查同一部署的启动配置、权限和运行时守卫文件，再核对运行值。请勿重复写入。"
+            report["live_refresh"] = {"status": "unverified", "cause": type(error).__name__,
+                                      "effect_outcome": "committed", "next_action": next_action}
+            report["note"] = f"配置和台账已保存，当前进程刷新未核验（{type(error).__name__}）。{next_action}"
+    return report
 
 
 # LLM: 台账沿用户配置同目录唯一定位，不按 actor 或来源另建影子账本，不创建文件。
@@ -547,12 +578,11 @@ def _append_record(ledger: Path, key: str, row: _ChangeRow, masked: bool) -> dic
     return entry
 
 
-# LLM: note 按登记的生效时机如实说：现读的键（EFFECT_IMMEDIATE）已经生效，其余仍是启动时加载的值。纯函数。
+# LLM: note 按登记的消费边界说明时机；磁盘回读确认不代表其它进程已经采用新值。
 # 函数用途: 把一次成功写入排成给调用方（模型工具、聊天 /settings）的结构化回执。
 def _receipt(path: Path, spec: ParameterSpec, entry: dict[str, object], actual: object) -> dict[str, object]:
     saved = entry.get("value")
-    note = (_IMMEDIATE_NOTE if spec.effect == EFFECT_IMMEDIATE
-            else "当前进程仍在使用启动时加载的值，请按 effect_text 的时机生效。")
+    note = _IMMEDIATE_NOTE if spec.effect == EFFECT_IMMEDIATE else effect_text(spec.effect)
     return {
         "ok": True, "key": spec.key, "action": entry["action"], "change_id": entry["id"], "saved_to": str(path),
         "previous": entry.get("previous"), "saved": saved if saved is None else str(saved).strip('"'),
