@@ -361,35 +361,31 @@ class TestOpenAICompatibleBackend:
     def test_generate_stream_preserves_prefix_overlapping_openai_deltas(self):
         backend = OpenAICompatibleBackend(_options(api_key="test-key", model_name="gpt-4"))
         chunks: list[str] = []
+        deltas = (
+            "[TOOL_CALL]\n",
+            '[TOOL_CALL]\n{"tool"',
+            '[TOOL_CALL]\n{"tool":"read_file"',
+            '[TOOL_CALL]\n{"tool":"read_file","path":"README.md"}\n[/TOOL_CALL]',
+        )
 
         def request_stream_iter(path, payload, headers):
-            yield json.dumps({"choices": [{"delta": {"content": "[TOOL_CALL]\n"}}]})
-            yield json.dumps({"choices": [{"delta": {"content": "[TOOL_CALL]\n{\"tool\""}}]})
-            yield json.dumps({"choices": [{"delta": {"content": "[TOOL_CALL]\n{\"tool\":\"read_file\""}}]})
-            yield json.dumps(
-                {
-                    "choices": [
-                        {
-                            "delta": {
-                                "content": '[TOOL_CALL]\n{"tool":"read_file","path":"README.md"}\n[/TOOL_CALL]'
-                            }
-                        }
-                    ]
-                }
-            )
+            del path, payload, headers
+            expected_so_far = ""
+            for delta in deltas:
+                expected_so_far += delta
+                yield json.dumps({"choices": [{"delta": {"content": delta}}]})
+                # 行尾换行可以暂存，等下一行确定是否是孤立的思考结束标签。
+                assert "".join(chunks).rstrip("\n") == expected_so_far.rstrip("\n")
             yield "[DONE]"
 
         backend.request_stream_iter = request_stream_iter
         resp = backend.generate("test prompt", on_chunk=chunks.append)
 
-        expected = [
-            "[TOOL_CALL]\n",
-            '[TOOL_CALL]\n{"tool"',
-            '[TOOL_CALL]\n{"tool":"read_file"',
-            '[TOOL_CALL]\n{"tool":"read_file","path":"README.md"}\n[/TOOL_CALL]',
-        ]
-        assert resp.text == "".join(expected)
-        assert chunks == expected
+        expected = "".join(deltas)
+        assert resp.text == expected
+        assert "".join(chunks) == expected
+        assert resp.assistant_content_blocks == [{"type": "text", "text": expected}]
+        assert resp.tool_use_blocks == []
 
     def test_generate_stream_does_not_guess_openai_snapshot_from_text(self):
         backend = OpenAICompatibleBackend(_options(api_key="test-key", model_name="gpt-4"))

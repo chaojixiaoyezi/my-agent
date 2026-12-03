@@ -959,7 +959,15 @@ def test_grant_intersection_never_widens(tmp_path: Path) -> None:
         len(COORDINATOR_TOOLS),
         len(PARENT_PLANNER_READ_TOOLS),
         len(ONE_SHOT_TOOL_NAMES),
-    ] == [25, 15, 32, 3, 1]
+    ] == [24, 15, 32, 3, 1]
+
+    # 旧审计工具退出预设，存量显式清单也不能因清空而重新取得 coding 预设。
+    retired_audit_tools = ["watch_stream", "publish_audit_update"]
+    assert set(retired_audit_tools).isdisjoint(CODING_SUBAGENT_TOOLS)
+    assert subagent_allowed_tools({
+        "allowed_tools": retired_audit_tools,
+        "tool_preset": "coding",
+    }) == []
 
     # Token-only input grants nothing.
     assert normalize_tool_grants(["business_execution:tasks.list"]) == []
