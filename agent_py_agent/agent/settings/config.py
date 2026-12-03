@@ -68,6 +68,10 @@ from .defaults import (
 from .deployment_policy import RuntimeGuardPolicy
 from .memory import normalize_agent_memory_config
 from .netns_egress_config import NETNS_AGENT_FIELDS
+from .new_owner_network_defaults import (
+    default_external_network_template,
+    default_local_network_template,
+)
 from .normalize import (
     _coerce_bool_config,
     _coerce_choice_config,
@@ -2686,7 +2690,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 新外部来源 owner（providers/<p>/users|groups/<id>）首次 permissions.json 的 network 随包默认，逐字节等于改动前种子；
     #   生效值以管理员文档 <my_agent_home>/config/new_owner_network_defaults.json 为准，用到时现读。
     new_owner_network_template_external: dict[str, Any] = field(
-        default_factory=lambda: {"enabled": True},
+        default_factory=default_external_network_template,
         kw_only=True,
         metadata={
             "effect": 'immediate',
@@ -2697,7 +2701,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     )
     # 新本地普通用户首次 permissions.json 的 network 随包默认（审计组固定最小权限，不取此值）；生效值同上。
     new_owner_network_template_local: dict[str, Any] = field(
-        default_factory=lambda: {"enabled": False, "egress": {"mode": "public_only", "allow": []}},
+        default_factory=default_local_network_template,
         kw_only=True,
         metadata={
             "effect": 'immediate',
@@ -2709,7 +2713,7 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     # 新外部群组 owner（providers/<p>/groups/<id>）首次 permissions.json 的 network 随包默认（与 external 同值）；生效值以管理员
     #   群组文档 <my_agent_home>/config/new_owner_network_defaults.external_group.json 为准，未单独设置时沿用 external 模板。
     new_owner_network_template_external_group: dict[str, Any] = field(
-        default_factory=lambda: {"enabled": True},
+        default_factory=default_external_network_template,
         kw_only=True,
         metadata={
             "effect": 'immediate',
