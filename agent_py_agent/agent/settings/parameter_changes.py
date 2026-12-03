@@ -35,7 +35,7 @@ from .config_io import (
 )
 from .live_switches import (
     AUTH_LIVE_SWITCH_KEYS,
-    LIVE_SWITCH_KEYS,
+    LIVE_CONFIG_KEYS,
     live_config_write_scope,
     refresh_live_switches,
 )
@@ -524,7 +524,7 @@ def _config_transaction(spec, paths, rendered, origin, *, action, expected=_UNSP
             finally:
                 _LOCKED_LEDGER.reset(token)
     # 写入与台账已经提交，且发布锁已释放。刷新同源副本失败也不能把实际写入伪报成未执行。
-    if spec.source == SOURCE_AGENT and any(item.key in LIVE_SWITCH_KEYS for item, _, _ in requested):
+    if spec.source == SOURCE_AGENT and any(item.key in LIVE_CONFIG_KEYS for item, _, _ in requested):
         try:
             refresh_live_switches(path=path)
         except (OSError, TypeError, ValueError, RuntimeError) as error:

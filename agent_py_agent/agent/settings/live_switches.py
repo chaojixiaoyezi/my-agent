@@ -29,7 +29,7 @@ DEPLOY_LIVE_SWITCH_KEYS = (
     | (_CAPABILITY_LIVE_KEYS & metadata_keys(CapabilityConfig, "host_capability"))
     | _GUARD_KEYS
 )
-_LIVE_POLICY_KEYS = SELF_LEARNING_LIVE_POLICY_KEYS | metadata_keys(AgentConfig, "live_policy", "runtime")
+LIVE_CONFIG_KEYS = LIVE_SWITCH_KEYS | SELF_LEARNING_LIVE_POLICY_KEYS | metadata_keys(AgentConfig, "live_policy", "runtime")
 AUTH_LIVE_SWITCH_KEYS = metadata_keys(AgentConfig, "effect", "auth_pipeline")
 _BACKGROUND_IDLE_POLICY_KEY = "background_agent_idle_retire_hours"
 
@@ -53,7 +53,7 @@ def _same_live_value(left: object, right: object) -> bool:
 def live_switch_snapshot(config: object) -> dict[str, bool | int | str]:
     """提取配置对象上属于热刷新开关或策略的标量字段快照。"""
     snapshot: dict[str, bool | int | str] = {}
-    for key in sorted(LIVE_SWITCH_KEYS | _LIVE_POLICY_KEYS):
+    for key in sorted(LIVE_CONFIG_KEYS):
         value = getattr(config, key, _MISSING)
         if value is not _MISSING and type(value) in (bool, int, str):
             snapshot[key] = value
