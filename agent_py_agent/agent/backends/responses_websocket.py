@@ -34,7 +34,6 @@ from .errors import ProviderResponseError, ProviderTimeoutError, ProviderTransie
 from .gateway_helpers import (
     _POST_TTFT_WALL_CLOCK_STAGE,
     _PROVIDER_ATTEMPT_OBSERVER,
-    _RETRYABLE_HTTP_DELAYS_SECONDS,
     _RETRYABLE_HTTP_STATUS_CODES,
     _STREAM_WATCHDOG_CALLS,
     GatewayRequest,
@@ -47,6 +46,7 @@ from .gateway_helpers import (
     _network_retry_delay_seconds,
     _provider_interrupt_callback,
     _provider_is_interrupted,
+    _request_retry_limit,
     _request_retry_wait,
     _runtime_http_error,
     _runtime_network_error,
@@ -327,7 +327,7 @@ def _close_admitted_connection(connection, completed: bool) -> None:
 #   连接返回前所有失败都归还名额；已打开但尚未交给调用方的连接同时关闭，取消不依赖traceback释放或GC。
 # 函数用途: 保护首次请求从取得名额到交出连接的全部步骤，失败立即归还而不留下隐形占用。
 def _open_connection(request: GatewayRequest):
-    last_attempt = len(_RETRYABLE_HTTP_DELAYS_SECONDS) if request.max_retries is None else request.max_retries
+    last_attempt = _request_retry_limit(request)
     for attempt in range(last_attempt + 1):
         connection = None
         note_provider_endpoint(request.url, profile=request.backoff_profile,
@@ -352,7 +352,7 @@ def _open_connection(request: GatewayRequest):
                                         "http_status": _status_code(exc), "retry_scheduled": retry})
                 if not retry:
                     raise _handshake_error(exc, request) from exc
-                _request_retry_wait(request, _network_retry_delay_seconds(attempt))
+                _request_retry_wait(request, _network_retry_delay_seconds(attempt, request=request))
                 continue
             _emit_provider_attempt({**event, "status": "response_opened", "http_status": 101})
             return connection

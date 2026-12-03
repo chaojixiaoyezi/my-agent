@@ -187,6 +187,29 @@ def test_handshake_failures_reuse_http_classification_and_retries(monkeypatch):
             list(ws.iter_responses_websocket(request(max_retries=0)))
 
 
+@pytest.mark.parametrize(("schedule", "max_retries", "expected_waits"), [
+    ((), None, [2.0, 5.0, 15.0]),
+    ((0.0, 7.0), None, [0.0, 7.0]),
+    ((1.0,), 3, [1.0, 1.0, 1.0]),
+    ((0.0, 7.0), 0, []),
+])
+def test_transient_handshake_consumes_request_retry_schedule(monkeypatch, schedule, max_retries, expected_waits):
+    from agent_py_agent.agent.backends import gateway_helpers
+
+    attempts, waits = [], []
+
+    def fail_handshake(req):
+        attempts.append(req)
+        raise ConnectionRefusedError("fixture refusal before response.create")
+
+    monkeypatch.setattr(ws, "_connect", fail_handshake)
+    monkeypatch.setattr(gateway_helpers, "_provider_retry_wait", waits.append)
+    with pytest.raises(ProviderTransientError):
+        list(ws.iter_responses_websocket(request(retry_backoff_seconds=schedule, max_retries=max_retries)))
+    assert len(attempts) == len(expected_waits) + 1
+    assert waits == expected_waits
+
+
 def test_send_permit_is_refused_before_any_connection(monkeypatch):
     import time
 

@@ -1008,8 +1008,7 @@ def _physical_admission_enabled(request):
 # LLM: 显式 max_retries 是整次 HTTP 调用的唯一重试计数；None 维持普通请求既有策略，期限耗尽前不再发请求。
 # 函数用途: 每次重试先取得物理名额再执行有限次 HTTP open；零重试仍在每次物理发送前生效。
 def _open_gateway_request(request: GatewayRequest):
-    schedule = request.retry_backoff_seconds or _RETRYABLE_HTTP_DELAYS_SECONDS
-    last_attempt = len(schedule) if request.max_retries is None else request.max_retries
+    last_attempt = _request_retry_limit(request)
     for attempt in range(last_attempt + 1):
         remaining_deadline_seconds(request.deadline)
         note_provider_endpoint(request.url, profile=request.backoff_profile,
@@ -1700,17 +1699,25 @@ def _should_retry_network_error(exc: BaseException, attempt: int, last_attempt: 
 
 # LLM: 服务商 Retry-After 保持原封顶；无头部时只消费本请求冻结的序列。
 # 函数用途: 算出 HTTP 重试等待，不改变默认值及严格重试计数。
-def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, *, request: GatewayRequest | None = None) -> float:
+def _retry_delay_seconds(exc: urllib.error.HTTPError, attempt: int, *, request: GatewayRequest) -> float:
     header_delay = _retry_after_header_seconds(exc)
     if header_delay is not None:
         return min(header_delay, _MAX_RETRY_AFTER_SECONDS)
     return _network_retry_delay_seconds(attempt, request=request)
 
 
-# LLM: 显式 max_retries 可长于退避列表，后续只复用末项，空列表沿用锚点。
-# 函数用途: 为瞬时网络失败返回同一请求策略的等待秒数。
-def _network_retry_delay_seconds(attempt: int, *, request: GatewayRequest | None = None) -> float:
-    schedule = (request.retry_backoff_seconds if request is not None else ()) or _RETRYABLE_HTTP_DELAYS_SECONDS
+def _request_retry_schedule(request: GatewayRequest) -> tuple[float, ...]:
+    return request.retry_backoff_seconds or _RETRYABLE_HTTP_DELAYS_SECONDS
+
+
+def _request_retry_limit(request: GatewayRequest) -> int:
+    """HTTP 和 WebSocket 握手共用请求级重试次数，显式零次优先。"""
+    return len(_request_retry_schedule(request)) if request.max_retries is None else request.max_retries
+
+
+def _network_retry_delay_seconds(attempt: int, *, request: GatewayRequest) -> float:
+    """显式次数长于请求退避表时，后续沿用表中最后一个间隔。"""
+    schedule = _request_retry_schedule(request)
     return schedule[min(attempt, len(schedule) - 1)]
 
 
