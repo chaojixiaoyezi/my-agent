@@ -218,10 +218,17 @@ def frozen_tool_workspace_denial(
         for path in paths:
             try:
                 target = workspace.root / Path(path.strip()).expanduser()
-            except RuntimeError:
-                continue
-            if workspace.includes_replaced_root(target):
-                break
+                if workspace.includes_replaced_root(target):
+                    break
+            except (RuntimeError, ValueError) as exc:
+                error_type = type(exc.__cause__ or exc).__name__
+                next_action = "请检查目标路径，传入已确认工作目录中的有效相对路径或已授权的绝对路径。"
+                return WriteBoundaryDenial(
+                    f"目标路径解析失败（{error_type}），本次调用未执行。{next_action}",
+                    "TOOL_INVALID_ARGUMENTS",
+                    details={"reason": "workspace_target_resolution_failed", "error_type": error_type,
+                             "side_effect": "not_started", "next_action": next_action},
+                )
         else:
             return None
         reason = "workspace_target_root_changed"
@@ -345,7 +352,7 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
         request.tool_name, request.arguments, boundary, file_write=_request_file_write_policy(request),
     )):
         outcome = structured_tool_error(
-            request.tool_name, str(denial), _WORKSPACE_REFRESH_ACTION, error_code=denial.code,
+            request.tool_name, str(denial), str(denial.details["next_action"]), error_code=denial.code,
         )
         outcome.result_envelope = denial.details
         return apply_tool_execution_facts(

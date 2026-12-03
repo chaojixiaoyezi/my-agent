@@ -37,8 +37,23 @@ class WorkspaceRef:
         return self.identity_for(self.root) is not None
 
     def includes_replaced_root(self, path: Path) -> bool:
-        return any(path.is_relative_to(root) and self.identity_for(root) is None
-                   for root in self.roots if root != self.root)
+        """同时核对声明路径和真实目标所涉及的附加根。"""
+        roots = tuple(root for root in self.roots if root != self.root)
+        if not roots:
+            return False
+        # 归并声明路径中的 .. 时保留原始前缀，也避免同名替换链接把冻结根带出真实目标。
+        normalized = Path(os.path.normpath(path))
+        declared_roots = {root for root in roots if path.is_relative_to(root) or normalized.is_relative_to(root)}
+        if any(self.identity_for(root) is None for root in declared_roots):
+            return True
+        try:
+            target = path.resolve(strict=False)
+        except (OSError, RuntimeError, ValueError) as exc:
+            raise ValueError(f"目标路径解析失败（{type(exc).__name__}），请检查路径是否有效。") from exc
+        return target not in (path, normalized) and any(
+            root not in declared_roots and target.is_relative_to(root) and self.identity_for(root) is None
+            for root in roots
+        )
 
     def identity_for(self, root: Path) -> tuple[int, int] | None:
         expected = self.root_identity if root == self.root else dict(zip(self.roots, self.root_identities)).get(root)

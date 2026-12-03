@@ -438,12 +438,12 @@ def test_declared_extension_target_respects_explicit_owner_wall(tmp_path) -> Non
 
 
 @pytest.mark.parametrize("replace_at", ["before_request", "while_pending", "after_policy", "unchanged"])
-@pytest.mark.parametrize("secondary_root", [False, True])
-def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, replace_at, secondary_root) -> None:
+@pytest.mark.parametrize("target_kind", ["primary", "secondary_absolute", "secondary_relative", "secondary_alias"])
+def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, replace_at, target_kind) -> None:
     project = tmp_path / "project"
     project.mkdir()
     target_root = project
-    if secondary_root:
+    if target_kind != "primary":
         target_root = tmp_path / "secondary"
         target_root.mkdir()
     original = tmp_path / "original"
@@ -453,7 +453,19 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
     name = writer.model_spec.name
     snapshot = registry.runtime_snapshot(run_id="test-run")
     target = target_root / "result.txt"
-    destination = str(target) if secondary_root else target.name
+    if target_kind == "secondary_absolute":
+        destination = str(target)
+    elif target_kind == "secondary_relative":
+        destination = str(Path("..") / target_root.name / target.name)
+    elif target_kind == "secondary_alias":
+        alias = project / "alias"
+        try:
+            alias.symlink_to(target_root, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"无法创建目录符号链接（{type(exc).__name__}）")
+        destination = str(Path(alias.name) / target.name)
+    else:
+        destination = target.name
     call = canonical_test_call(snapshot, name, {"destination": destination})
     workspace = freeze_workspace_ref(project, roots=(target_root,))
     boundary = {"workspace_ref": workspace.to_record(), "allowed_write_roots": [str(target_root)]}
@@ -467,8 +479,6 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
     pending = registry.execute_tool(call, runtime_snapshot=snapshot, write_boundary=boundary)
     if replace_at == "before_request":
         rejected = pending
-        assert "approval_pending" not in rejected.states
-        assert rejected.decision.approval_request is None
     else:
         assert pending.result.error_code == "APPROVAL_REQUIRED"
         binding = {**pending.decision.approval_request, "approval_id": "test-approval", "status": "APPROVED"}
@@ -483,11 +493,51 @@ def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, 
         return
     if replace_at == "after_policy":
         assert rejected.decision.evidence["approval_applied"] is True
+    assert "approval_pending" not in rejected.states
+    assert rejected.decision.approval_request is None
     assert rejected.result.error_code == "PATH_OUTSIDE_WORKSPACE"
     assert rejected.result.effect_outcome == "not_started"
     assert not rejected.result.handler_executed
     assert not target.exists()
     assert not (original / "result.txt").exists()
+
+
+@pytest.mark.parametrize("target_kind", ["direct", "declared_traversal", "replacement_symlink"])
+def test_frozen_writer_checks_declared_traversal_to_external_root(tmp_path: Path, target_kind: str) -> None:
+    project = tmp_path / "project"
+    secondary = tmp_path / "secondary"
+    external = tmp_path / "external"
+    for root in (project, secondary, external):
+        root.mkdir()
+    workspace = freeze_workspace_ref(project, roots=(secondary,))
+    secondary.rename(tmp_path / "original")
+    target = external / "result.txt"
+    if target_kind == "replacement_symlink":
+        try:
+            secondary.symlink_to(external, target_is_directory=True)
+        except OSError as exc:
+            pytest.skip(f"无法创建目录符号链接（{type(exc).__name__}）")
+        destination = Path("..") / secondary.name / target.name
+    else:
+        secondary.mkdir()
+        prefix = secondary if target_kind == "declared_traversal" else Path()
+        destination = prefix / ".." / external.name / target.name
+    registry = _dry_run_registry(project)
+    writer = _OptionalFileWriter(project)
+    registry.register(writer)
+
+    result = execute_registry_test_call(
+        registry, writer.model_spec.name, {"destination": str(destination)},
+        write_boundary={"workspace_ref": workspace.to_record(), "allowed_write_roots": [str(external)]},
+    )
+
+    if target_kind == "direct":
+        assert result.ok and result.handler_executed
+        assert target.read_text(encoding="utf-8") == "handler ran"
+    else:
+        assert result.error_code == "PATH_OUTSIDE_WORKSPACE"
+        assert result.effect_outcome == "not_started" and not result.handler_executed
+        assert not target.exists()
 
 
 def test_runtime_rejects_file_target_absent_from_public_schema() -> None:
