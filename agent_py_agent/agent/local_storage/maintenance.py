@@ -29,10 +29,9 @@ from types import EllipsisType
 from typing import TYPE_CHECKING, Any
 
 from ..common.json_io import _sync_parent_directory, locked_json_path
-from ..common.nofollow_fs import ensure_private_dir, unlink_file_beneath
+from ..common.nofollow_fs import ensure_private_dir, is_real_directory_within, unlink_file_beneath
 from ..io.sqlite_connection import sqlite_error_details
 from ..runtime_db.maintenance import execute_runtime_statement
-from ..user_space.home_layout_v2 import real_owner_directory
 from .event_segment_proofs import (
     EVENT_SEGMENT_VERIFY_KEY,
     EventSegmentCorrupt,
@@ -65,7 +64,7 @@ if TYPE_CHECKING:
 def local_store_candidate_exists(
     home: Path, path: Path, *, include_event_files: bool, include_segment_only_dirs: bool = False,
 ) -> bool:
-    if (not real_owner_directory(home, path.parent) or path.is_symlink()
+    if (not is_real_directory_within(home, path.parent) or path.is_symlink()
             or (path.parent / "files").is_symlink()):
         return False
     if include_event_files:

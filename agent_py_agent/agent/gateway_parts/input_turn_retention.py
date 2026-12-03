@@ -12,6 +12,7 @@ from pathlib import Path
 from ..common import json_io
 from ..common.nofollow_fs import (
     ensure_private_dir,
+    is_real_directory_within,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
@@ -206,7 +207,6 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
 
 def maintain_input_turn_refs_lane(request):
     """维护车道按分片退役已结引用，每个候选沿原同步写门提交。"""
-    from ..user_space.home_layout_v2 import real_owner_directory
     from ..user_space.runtime_paths import runtime_paths_for_agent
     from ..user_space.storage_lanes import STORAGE_LANE_SLICE_ENTRIES, STORAGE_LANE_SLICE_MS
     from .paths import gateway_paths_from_root
@@ -215,7 +215,7 @@ def maintain_input_turn_refs_lane(request):
     if request.legal_hold:
         return {**empty, 'deferred_reason': 'legal_hold'}
     root = runtime_paths_for_agent(None, request.home.owner_home_dir, request.home)['gateway_workspace']
-    if not real_owner_directory(request.home.owner_home_dir, root):
+    if not is_real_directory_within(request.home.owner_home_dir, root):
         return empty
     remaining = request.budget.deadline
     if request.budget.exhausted():

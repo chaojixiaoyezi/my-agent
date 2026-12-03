@@ -219,20 +219,6 @@ def owner_retention_view(owner_root: Path) -> SimpleNamespace:
     return SimpleNamespace(**_owner_root_path_fields(owner_root))
 
 
-def real_owner_directory(owner_root: str | Path, directory: Path) -> bool:
-    """只接受可信 owner 根内的真实目录，拒绝子路径中的符号链接。"""
-    current = Path(owner_root)
-    try:
-        parts = directory.relative_to(current).parts
-    except ValueError:
-        return False
-    for part in parts:
-        current = current / part
-        if current.is_symlink():
-            return False
-    return directory.is_dir()
-
-
 def _owner_root_path_fields(owner_home_dir: Path) -> dict[str, Path]:
     return {
         "owner_home_dir": owner_home_dir,
@@ -354,6 +340,6 @@ def _schema_version_payload() -> dict[str, object]:
 
 
 __all__ = [
-    "owner_navigation_seeds", "owner_retention_view", "real_owner_directory",
+    "owner_navigation_seeds", "owner_retention_view",
     "v2_home_directories", "v2_home_path_fields", "v2_seed_files", "v2_seed_jsons",
 ]

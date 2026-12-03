@@ -12,9 +12,9 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from threading import Lock
 
+from ..common.nofollow_fs import is_real_directory_within
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..user_space.directory_paging import directory_page
-from ..user_space.home_layout_v2 import real_owner_directory
 from .maintenance import local_store_candidate_exists
 
 # 与原owner维护轮询同一节流；不建立线程、队列或另一个重建checkpoint。
@@ -169,7 +169,7 @@ def _take_active_store(home, pending):
 def next_upgrade_at(home: Path, previous: dict, now: float) -> float | None:
     """只做固定数量路径事实检查，不打开数据库或枚举workspace。"""
     if not any(local_store_candidate_exists(home, home / name, include_event_files=False) for name in _FIXED):
-        if not real_owner_directory(home, home.joinpath(*_WORKSPACES)):
+        if not is_real_directory_within(home, home.joinpath(*_WORKSPACES)):
             return None
     saved = previous.get('local_store_fts_upgrade', {})
     if not isinstance(saved, dict):

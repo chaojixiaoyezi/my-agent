@@ -28,6 +28,7 @@ from ..common.json_io import (
     write_private_text_file_atomic,
 )
 from ..common.nofollow_fs import (
+    is_real_directory_within,
     open_directory_beneath,
     open_readonly_file_beneath,
     unlink_file_beneath,
@@ -898,7 +899,6 @@ def maintain_gateway_history_lane(request) -> dict:
     """复用owner路径与原写门，在条数及毫秒预算内逐条推进唯一数据库游标。"""
     from ..common.json_io import read_json_object_report
     from ..memory_store.retention_models import MemoryRetentionPolicy
-    from ..user_space.home_layout_v2 import real_owner_directory
     from ..user_space.runtime_paths import runtime_paths_for_agent
     from ..user_space.storage_lanes import (
         OWNER_RETENTION_OVERRIDE_MAX_DAYS,
@@ -912,7 +912,7 @@ def maintain_gateway_history_lane(request) -> dict:
     if request.legal_hold:
         return {**receipt, "deferred_reason": "legal_hold"}
     root = runtime_paths_for_agent(None, request.home.owner_home_dir, request.home)["gateway_workspace"]
-    if not real_owner_directory(request.home.owner_home_dir, root):
+    if not is_real_directory_within(request.home.owner_home_dir, root):
         return receipt
     index = GatewayHistoryIndex(gateway_paths_from_root(root))
     if not index.path.exists():

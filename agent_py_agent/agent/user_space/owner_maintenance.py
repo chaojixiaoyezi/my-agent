@@ -23,7 +23,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common.nofollow_fs import NoFollowPathError, is_real_directory_within, open_directory_beneath
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..memory_store.candidate_index_repair import (
@@ -31,7 +31,6 @@ from ..memory_store.candidate_index_repair import (
 )
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
 from .home_layout import MyAgentHomePaths
-from .home_layout_v2 import real_owner_directory
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
 from .storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 
@@ -643,7 +642,7 @@ def _local_store_database_paths(
     workspaces = home / "workspace" / "runtime" / "workspaces"
     result, errors = [], []
     try:
-        if real_owner_directory(home, workspaces):
+        if is_real_directory_within(home, workspaces):
             candidates.extend(path / "local_store" / "local.db" for path in sorted(workspaces.iterdir()))
     except OSError as exc:
         errors.append({"source": "workspace_scan", "error_type": type(exc).__name__})
@@ -1439,7 +1438,7 @@ def _advance_candidate_read_index(home, commit_transition, *, config=None, raise
     if not _canonical_owner_home(home):
         return None
     path = Path(home.owner_memory_candidates_jsonl)
-    if not real_owner_directory(home.owner_home_dir, path.parent):
+    if not is_real_directory_within(home.owner_home_dir, path.parent):
         return None
     try:
         try:
@@ -1926,9 +1925,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     paths = gateway_paths_from_root(root)
 
     def runtime_directory_pending(name):
-        return (real_owner_directory(home.owner_home_dir, paths.root / name)
+        return (is_real_directory_within(home.owner_home_dir, paths.root / name)
                 or not (paths.root / 'archive' / 'runtime-files.sqlite3').is_file()
-                and real_owner_directory(home.owner_home_dir, paths.root / 'archive' / name))
+                and is_real_directory_within(home.owner_home_dir, paths.root / 'archive' / name))
 
     # LLM: 只扫描元数据，沿原quota锁非阻塞获取，避免maintenance→quota与既有quota→JSON锁序死锁。
     # 函数用途: 把有界配额对账的真实位置和完成事实交给原维护状态。
@@ -2018,13 +2017,13 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 position.update(runtime_directory='client_outbox', complete=False)
                 complete = False
             return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': report['bytes']}
-        safe_terminal = real_owner_directory(home.owner_home_dir, paths.terminal)
+        safe_terminal = is_real_directory_within(home.owner_home_dir, paths.terminal)
         archive = paths.root / 'archive'
         manifest = archive / 'receipts-manifest.json'
-        safe_archive = (real_owner_directory(home.owner_home_dir, archive) and manifest.is_file() and not manifest.is_symlink())
+        safe_archive = (is_real_directory_within(home.owner_home_dir, archive) and manifest.is_file() and not manifest.is_symlink())
         # 活跃续点独立于可选 locator 草稿清理。终态目录被删时仍沿原锁清掉已失效的计费副本。
-        safe_capture = (real_owner_directory(home.owner_home_dir, archive)
-                        and real_owner_directory(home.owner_home_dir, home.owner_home_dir.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)))
+        safe_capture = (is_real_directory_within(home.owner_home_dir, archive)
+                        and is_real_directory_within(home.owner_home_dir, home.owner_home_dir.joinpath(*_RECEIPT_CAPTURE_DIRECTORY)))
         if not (safe_terminal or safe_archive or safe_capture):
             runtime_pending = any(map(runtime_directory_pending, ('input_receipts', 'client_outbox')))
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
@@ -2076,7 +2075,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             elif runtime_pending:
                 position.update(runtime_directory='input_receipts', complete=False)
                 complete = False
-            if staging.enabled and real_owner_directory(home.owner_home_dir, archive / 'receipt-locator-staging'):
+            if staging.enabled and is_real_directory_within(home.owner_home_dir, archive / 'receipt-locator-staging'):
                 position.update(after_staging=position.get('runtime_directory'),
                                 runtime_directory='receipt_locator_staging', complete=False)
                 complete = False
