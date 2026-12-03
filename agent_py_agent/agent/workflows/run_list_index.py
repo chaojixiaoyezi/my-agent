@@ -72,25 +72,39 @@ def index_connection(owner_home, filename, *, directory=('data',)):
 
         def observe_before_connect():
             nonlocal before, available, private_before
-            before = path_witness()
+            current = path_witness()
+            if before is not None and current != before:
+                raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
+            before = current
             if os.name == 'posix':
                 private_before = private_parent_witness()
                 first = lowest_free_descriptor()
-                if first is not None:
-                    available = tuple(fd for fd in range(first, first + 8) if _fd_identity(fd) is None)
+                available = (() if first is None else
+                             tuple(fd for fd in range(first, first + 8) if _fd_identity(fd) is None))
 
         try:
-            with closing(open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True,
-                                              timeout=5, before_connect=observe_before_connect)) as connection:
-                if path_witness() != before:
-                    raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
-                if os.name == 'posix' and not any(_fd_identity(fd) == before[2:4] for fd in available):
-                    # Unix VFS 可复用已打开的原库 FD。没有新 FD 时，用同 Owner 的私有目录代次和原单链接叶证明稳定窗口。
-                    if private_before is None or private_parent_witness() != private_before:
-                        raise BlockingIOError('workflow projection SQLite opening witness changed')
-                connection.row_factory = sqlite3.Row
-                with connection:
-                    yield connection
+            for retry_on_churn in (True, True, False):
+                with closing(open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True,
+                                                  timeout=5, before_connect=observe_before_connect)) as connection:
+                    if path_witness() != before:
+                        raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
+                    if os.name == 'posix' and not any(_fd_identity(fd) == before[2:4] for fd in available):
+                        # Unix VFS 可能借用既有 FD。同级写入可推进私有目录的 ctime，
+                        # 关闭本次未验连接后重新取证，只有独立通过校验的一次打开才能执行 SQL。
+                        private_after = private_parent_witness()
+                        if private_before is None or private_after != private_before:
+                            if (retry_on_churn and private_before and private_after
+                                    and all(left[:2] == right[:2]
+                                            for left, right in zip(private_before, private_after, strict=True))):
+                                continue
+                            raise BlockingIOError(
+                                'WORKFLOW_PROJECTION_SQLITE_OPEN_WITNESS_CHANGED: '
+                                'workflow projection SQLite opening witness changed；'
+                                '本次连接未执行 SQL。请核验原运行记录后从已保存的状态继续。')
+                    connection.row_factory = sqlite3.Row
+                    with connection:
+                        yield connection
+                    return
         finally:
             if parent is not None:
                 os.close(parent)

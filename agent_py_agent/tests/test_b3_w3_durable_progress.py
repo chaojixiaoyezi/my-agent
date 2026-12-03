@@ -3,6 +3,7 @@ from __future__ import annotations
 
 import json
 import os
+import sqlite3
 import subprocess
 import sys
 import time
@@ -31,7 +32,7 @@ from agent_py_agent.agent.workflows import concurrency_policy as policy
 from agent_py_agent.agent.workflows import run_list_index, script_runner
 from agent_py_agent.agent.workflows.engine import WorkflowEngine
 from agent_py_agent.agent.workflows.orphan_maintenance import recover_local_queue_page
-from agent_py_agent.agent.workflows.run_store import _RunBusy
+from agent_py_agent.agent.workflows.run_store import WorkflowRunStore, _RunBusy
 from agent_py_agent.tests.test_goal_progress_fuse import _goal_store
 
 
@@ -179,17 +180,22 @@ def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path
         probes.append(fd)
         return fstat(fd)
 
-    monkeypatch.setattr(run_list_index.os, 'fstat', count)
+    class ProjectionOS:
+        def __getattr__(self, name):
+            return count if name == 'fstat' else getattr(os, name)
+
+    monkeypatch.setattr(run_list_index, 'os', ProjectionOS())
     with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
         conn.execute('CREATE TABLE observations (value TEXT)')
-    original_count = len(probes)
+    assert len(probes) <= 18
     with ExitStack() as stack:
         for _ in range(256):
             stack.enter_context(open(os.devnull, 'rb'))
         probes.clear()
         with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
             conn.execute('INSERT INTO observations VALUES (?)', ('one',))
-        assert len(probes) <= original_count + 2
+        # 两次父目录校验和打开前后各八个 FD 槽，VFS 复用与环境 FD 数不改变上界。
+        assert len(probes) <= 18
 
     with monkeypatch.context() as patched:
         patched.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
@@ -223,6 +229,87 @@ def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path
     with pytest.raises(PermissionError, match='DATASOURCE_SQLITE_PATH_REPLACED'):
         with run_list_index.index_connection(tmp_path, path.name):
             pytest.fail('replacement opened')
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX descriptor witness')
+def test_publication_reopens_after_sibling_run_changes_private_ancestor(tmp_path, monkeypatch):
+    store = WorkflowRunStore(tmp_path)
+    opened, sibling_published = Event(), Event()
+    connect = sqlite3.connect
+    primary_connections = []
+
+    def pause_first_primary_connect(target, **options):
+        if primary_connections and target.endswith('/primary/publication.sqlite3?mode=rw'):
+            with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
+                primary_connections[0].execute('SELECT 1')
+        connection = connect(target, **options)
+        if target.endswith('/primary/publication.sqlite3?mode=rw'):
+            primary_connections.append(connection)
+            if len(primary_connections) == 1:
+                opened.set()
+                assert sibling_published.wait(5), '同级运行未发表'
+        return connection
+
+    def publish(run_id):
+        with store._publication_writer(run_id) as conn:
+            conn.execute('INSERT INTO publication VALUES (1,?)', (run_id,))
+
+    # 模拟 unix VFS 复用库 FD 或新 FD 超出有界探测窗口，仍走真实 SQLite 打开与写入。
+    monkeypatch.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
+    monkeypatch.setattr(sqlite3, 'connect', pause_first_primary_connect)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        primary = pool.submit(publish, 'primary')
+        try:
+            assert opened.wait(5), '主运行尚未打开发表库'
+            publish('sibling')
+        finally:
+            sibling_published.set()
+        primary.result(timeout=5)
+
+    assert len(primary_connections) == 2
+    for run_id in ('primary', 'sibling'):
+        with store._publication_reader(run_id) as conn:
+            assert conn.execute('SELECT body FROM publication').fetchall() == [(run_id,)]
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='POSIX descriptor witness')
+@pytest.mark.parametrize('replace_leaf', [False, True])
+def test_projection_retry_never_yields_unproven_connection(tmp_path, monkeypatch, replace_leaf):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    connect = sqlite_pool.open_budgeted_sqlite
+    connections = []
+
+    def churn(file, target, **options):
+        if connections and replace_leaf:
+            file.rename(file.with_suffix('.old'))
+            file.touch()
+        connection = connect(file, target, **options)
+        connections.append(connection)
+        stamp = file.parent.stat().st_ctime_ns
+        sibling = file.with_name(f'sibling-{len(connections)}')
+        for _ in range(100):
+            sibling.touch()
+            if file.parent.stat().st_ctime_ns != stamp:
+                return connection
+            # 连续目录操作可能落在同一文件系统时钟刻度，需要观察到真实的下一代。
+            sibling.unlink()
+            time.sleep(.005)
+        connection.close()
+        pytest.fail('测试未能推进目录 ctime')
+
+    monkeypatch.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
+    monkeypatch.setattr(sqlite_pool, 'open_budgeted_sqlite', churn)
+    error_type = PermissionError if replace_leaf else BlockingIOError
+    error_code = ('DATASOURCE_SQLITE_PATH_REPLACED' if replace_leaf
+                  else 'WORKFLOW_PROJECTION_SQLITE_OPEN_WITNESS_CHANGED')
+    with pytest.raises(error_type, match=error_code):
+        with run_list_index.index_connection(tmp_path, 'publication.sqlite3'):
+            pytest.fail('未举证的连接进入了 SQL 调用方')
+    assert len(connections) == (1 if replace_leaf else 3)
+    for connection in connections:
+        with pytest.raises(sqlite3.ProgrammingError, match='closed database'):
+            connection.execute('SELECT 1')
 
 
 def test_same_goal_read_counts_idle_after_frozen_report_and_restart(tmp_path):

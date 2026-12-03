@@ -180,10 +180,12 @@ def test_exception_and_busy_exit_clear_completion_handoff(tmp_path):
     with runs.execution_lock('busy'):
         with ThreadPoolExecutor(max_workers=1) as pool:
             def rejected_worker():
+                # 自由线程 Python 可以继承父上下文；拒绝后应恢复线程进入前的交接对象。
+                previous_handoff = _COMPLETION_HANDOFF.get()
                 with pytest.raises(RuntimeError, match='运行锁繁忙'):
                     with runs.execution_lock('busy'):
                         pytest.fail('第二执行者取得同一运行锁')
                 assert not getattr(_HELD_LOCKS, 'paths', set())
-                assert _COMPLETION_HANDOFF.get() is None
+                assert _COMPLETION_HANDOFF.get() is previous_handoff
             pool.submit(rejected_worker).result(timeout=5)
     assert not _HELD_LOCKS.paths and _COMPLETION_HANDOFF.get() is None
