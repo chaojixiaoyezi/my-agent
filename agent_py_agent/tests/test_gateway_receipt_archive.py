@@ -763,26 +763,31 @@ def test_input_reconcile_expired_after_settle_keeps_version_pending(tmp_path, mo
 
     paths = gateway_paths_from_root(tmp_path / 'gateway')
     key = 'input-budget-proof'
-    write_json_file_atomic(delivery.gateway_input_receipt_path(paths, key), _valid_receipt_dict(key))
+    receipt = delivery.gateway_input_receipt_path(paths, key)
+    write_json_file_atomic(receipt, _valid_receipt_dict(key))
     recovery = RecoveryPendingIndex(paths.root)
+    recovery.refresh('receipt', receipt.parent)
+    pending = recovery.page('receipt')
+    assert [request_id for request_id, _ in pending] == [key]
     actual_settle = delivery._reconcile_receipt_path
-    real_time = time.monotonic
-    shift = 0.0
+    now = time.monotonic()
 
     def settle_then_expire(*args, **kwargs):
-        nonlocal shift
+        nonlocal now
         result = actual_settle(*args, **kwargs)
-        shift = 2.0
+        now += 0.027
         return result
 
     with monkeypatch.context() as scope:
-        scope.setattr(time, 'monotonic', lambda: real_time() + shift)
-        scope.setattr(delivery, '_reconcile_receipt_path', settle_then_expire)
-        report = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=real_time() + 1)
-    assert report['checked'] == report['consumed'] == report['pending_ack'] == 1
-    assert report['yielded'] and report['deferred_busy'] == 0
-    assert [request_id for request_id, _ in recovery.page('receipt')] == [key]
-    cursor = paths.root / 'input_receipts' / 'state' / 'reconcile_cursor.json'
-    assert read_json_file(cursor)['last_name'] == f'{key}.json'
-    resumed = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=real_time() + 1)
+        # 仅在源处理后推进时间，批尾原子写和下一片确认使用各自新的截止点。
+        scope.setattr(time, 'monotonic', lambda: now)
+        with monkeypatch.context() as first_slice:
+            first_slice.setattr(delivery, '_reconcile_receipt_path', settle_then_expire)
+            report = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=now + 0.025)
+        assert report['checked'] == report['consumed'] == report['pending_ack'] == 1
+        assert report['yielded'] and report['deferred_busy'] == report['errors'] == 0
+        assert recovery.page('receipt') == pending
+        cursor = paths.root / 'input_receipts' / 'state' / 'reconcile_cursor.json'
+        assert json.loads(cursor.read_bytes())['last_name'] == f'{key}.json'
+        resumed = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=now + 0.025)
     assert resumed['pending_ack'] == 0 and recovery.page('receipt') == ()
