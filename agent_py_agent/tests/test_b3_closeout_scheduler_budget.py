@@ -618,7 +618,12 @@ def _compete_due_process(root, rendezvous, receipts):
     page = SchedulerTickPage(runtime.time.monotonic() + 15, 1)
     try:
         runs = repo.reserve_due_runs(now=1000, limit=1, page=page)
-        receipts.put(("reserved", [run["run_id"] for run in runs]))
+        if runs:
+            receipts.put(("reserved", [run["run_id"] for run in runs]))
+        else:
+            # 等下一片在锁外重新准备；旧草稿没有消费原候选。
+            assert page.resume_phase and page.after.draft.rebase_pending
+            receipts.put(("deferred", "rebase_pending"))
     except SchedulerStoreBusyError as exc:
         receipts.put(("deferred", exc.error_code))
 
@@ -655,7 +660,7 @@ def test_competing_due_drafts_and_claims_share_canonical_cas_across_processes(tm
     assert [process.exitcode for process in processes] == [0, 0]
     reserved, = [value for kind, value in outcomes if kind == "reserved"]
     assert len(reserved) == 1
-    assert [value for kind, value in outcomes if kind == "deferred"] == ["SCHEDULER_STORE_CHANGED"]
+    assert [value for kind, value in outcomes if kind == "deferred"] == ["rebase_pending"]
     active = repo.get_active_run(reserved[0])
     assert active["job_id"] == job["job_id"] and active["status"] == "claimed"
     assert [value for kind, value in outcomes if kind == "claim" and value] == [active["claim_id"]]
@@ -850,17 +855,20 @@ def test_waiting_closeout_loses_to_late_cancel_before_mutation(tmp_path, monkeyp
     other = SchedulerRepository(repo.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
     original = repo.finish_waiting_run
     interleavings = []
+    stamp = runtime.time.monotonic()
+
+    def cancel():
+        job_id = run["job_id"]
+        return other.cancel_job_runs(job_id, expected_version=other.get_job(job_id)["version"])
 
     def cancel_at_commit(*args, **kwargs):
-        job_id = run["job_id"]
-        cancelled = Context().run(
-            other.cancel_job_runs, job_id, expected_version=other.get_job(job_id)["version"],
-        )
+        cancelled = Context().run(cancel)
         interleavings.append(cancelled["cancel_pending_run_ids"])
         return original(*args, **kwargs)
 
+    monkeypatch.setattr(runtime.time, "monotonic", lambda: stamp)
     monkeypatch.setattr(repo, "finish_waiting_run", cancel_at_commit)
-    with scheduler_tick_deadline(runtime.time.monotonic() + 0.025):
+    with scheduler_tick_deadline(stamp + 0.025):
         assert service.reconcile_waiting_run(run_id, now=920, include_clock=False) is None
     assert interleavings == [[run_id]]
     still_waiting = other.get_active_run(run_id)
