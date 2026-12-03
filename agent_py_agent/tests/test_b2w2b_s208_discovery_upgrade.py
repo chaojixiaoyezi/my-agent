@@ -2,7 +2,7 @@
 #   从未提交过 Compact 的线程（代次 0）里，这类发现在首个新 Compact 边界按待并入进入原生工具菜单；同版本写入作对照；
 #   代次 ≥1 的旧状态无法区分待并入与此前 Compact 的有意移出，不重新引入，重新搜索后再按待并入进入。
 #   真实 ToolRegistry（本地 stdio MCP 回显服务按延迟类别登记）、真实 tool_search、Store、checkpoint 与 CAS；
-#   只有摘要后端是本地替身，不发真实模型请求。
+#   提供商协议证据和摘要响应使用本地夹具，不发真实模型请求。
 # 模块用途: 钉住旧写入方 → 新读取方、同版本对照与代次 ≥1 不重引入时交给模型的原生工具菜单。
 from __future__ import annotations
 
@@ -12,6 +12,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.agent_core.native_tool_protocol import native_tool_presentation_scope
 from agent_py_agent.agent.conversation.compact import (
     ConversationCompactOptions,
     prepare_conversation_context,
@@ -25,6 +26,7 @@ from agent_py_agent.agent.tooling.registry import (
     ToolRegistryParams,
     _search_deferred_tool_result,
 )
+from agent_py_agent.tests.test_cache_r2_tool_discovery_pin import _verified_params
 from agent_py_agent.tests.test_gateway_conversation_compact import (
     _agent,
     _context,
@@ -38,7 +40,7 @@ _KEY = "mcp__demo__echo"
 
 # 函数用途: 建真实代理（缓存钉住开启）、真实工具注册表（MCP 工具按延迟类别登记）与一个新线程；结束时关闭 MCP 客户端。
 @pytest.fixture
-def pinned_case(tmp_path):
+def pinned_case(tmp_path, monkeypatch):
     agent = _agent(tmp_path, context_tokens=500_000)
     agent.config.tool_discovery_cache_pin_enabled = True
     agent.backend = _SummaryBackend()
@@ -46,23 +48,34 @@ def pinned_case(tmp_path):
         workspace_root=tmp_path, max_chars=6000, max_entries=100, max_matches=30, web_max_chars=12000,
         http_timeout=30, catalog_limit=20, retrieval_limit=3, vector_search_enabled=False,
         catalog_deferred_categories=["mcp"], mcp_servers=_echo_servers_config(), defer_mcp_connect=False,
+        live_config=agent.config,
     ))
     agent.tools = registry
     thread_id = _context(agent, _request("ou_s208_upgrade"), "seed", "start").thread_id
     try:
-        yield SimpleNamespace(agent=agent, registry=registry, store=agent.conversation_store, thread_id=thread_id,
-                              params=SimpleNamespace(task_attributes={"conversation_thread_id": thread_id}))
+        yield SimpleNamespace(
+            agent=agent, registry=registry, store=agent.conversation_store, thread_id=thread_id,
+            monkeypatch=monkeypatch,
+        )
     finally:
         registry.close_mcp_clients()
 
 
 # 函数用途: 真实 tool_search 找到延迟的 MCP 工具，并按当前写入方把结果信封记入线程（钉住期只记发现，不进原生表）。
 def _search_and_record(case):
-    outcome = _search_deferred_tool_result(case.registry, _KEY, limit=3, snapshot=case.registry.runtime_snapshot())
-    names = json.loads(outcome.output)["loaded_for_next_model_call"]
-    assert _KEY in names
-    persist_discovered_tools(case.agent, case.params, {
-        "tool": "tool_search", "tool_result_envelope": {"tool_search": {"loaded_tool_names": names}}})
+    # 搜索使用可脱表调用的协议证据，摘要继续使用独立的假后端。
+    with case.monkeypatch.context() as patch:
+        params = _verified_params(case.agent, patch, task_attributes={"conversation_thread_id": case.thread_id})
+        with native_tool_presentation_scope(case.agent, params):
+            outcome = _search_deferred_tool_result(
+                case.registry, _KEY, limit=3, snapshot=params.tool_runtime_snapshot,
+            )
+    envelope = outcome.result_envelope
+    live = json.loads(envelope["tool_output_policy"]["live_prompt_output"])
+    assert _KEY in live["callable_by_name"]
+    assert live["loaded_for_next_model_call"] == []
+    assert envelope["tool_search"]["schema_delivery"] == "inline"
+    persist_discovered_tools(case.agent, params, {"tool": "tool_search", "tool_result_envelope": envelope})
     current = case.store.threads.require(case.thread_id)
     assert _KEY not in current.loaded_tool_names and _KEY in current.metadata["discovered_tool_history"]
     return current
