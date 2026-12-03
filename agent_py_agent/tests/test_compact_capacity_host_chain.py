@@ -64,8 +64,8 @@ def _listen(monkeypatch):
             seen.candidates.append((view, value))
         return value
 
-    def measure(material, view, max_chars):
-        value = original_measure(material, view, max_chars)
+    def measure(agent, material, view, max_chars):
+        value = original_measure(agent, material, view, max_chars)
         seen.measured.append((view, value))
         return value
 
