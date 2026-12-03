@@ -827,7 +827,8 @@ def test_slow_first_cold_page_does_not_receive_another_slice(tmp_path, monkeypat
         return result
 
     monkeypatch.setattr(upgrade, 'directory_page', slow)
-    result = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+    with upgrade.fts_upgrade_tick_scope(deadline=clock.now + 0.025):
+        result = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
     assert result['status'] == 'budget_exhausted' and calls == [1]
     assert len(result['cursor']['pending']) == 1
     assert result['catchup']['steps'] == 1
@@ -854,7 +855,7 @@ def test_multiple_owners_share_global_steps_and_cold_deadline(tmp_path, monkeypa
         assert upgrade.advance_upgrade(first.owner_home_dir, {}, 1000) is None
     assert a['catchup']['cold_pages'] == 8 and b['catchup']['cold_pages'] == 2
     assert budget.remaining_steps == 0
-    assert len(deadlines) == 10 and set(deadlines) == {1000.025}
+    assert len(deadlines) == 10 and set(deadlines) == {1000.075}
 
 
 def test_unknown_database_or_no_cursor_progress_yields_without_more_cold_io(tmp_path, monkeypatch):

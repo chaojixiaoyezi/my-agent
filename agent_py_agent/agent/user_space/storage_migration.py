@@ -24,6 +24,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
 from .owner_quota import (
     OwnerQuotaChange,
     OwnerQuotaLockContention,
@@ -506,7 +507,7 @@ def storage_migration_slice_budget(config: object) -> dict | None:
         return None
     return {"max_rows": max(1, int(getattr(config, "retention_scan_slice_entries", 1) or 1)),
             "max_bytes": max(1024, int(getattr(config, "retention_scan_slice_bytes", 1024) or 1024)),
-            "slice_seconds": max(1, int(getattr(config, "retention_scan_slice_ms", 1) or 1)) / 1000.0,
+            "slice_seconds": max(1, int(getattr(config, "retention_scan_slice_ms", DEFAULT_RETENTION_SCAN_SLICE_MS) or 1)) / 1000.0,
             "cpu_budget": cpu_budget}
 
 

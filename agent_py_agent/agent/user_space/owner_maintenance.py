@@ -30,6 +30,7 @@ from ..memory_store.candidate_index_repair import (
 from ..memory_store.retention import _POLICY_LEVEL_ERROR_CODES, _call_retention_callback
 from .home_layout import MyAgentHomePaths
 from .home_retention import OwnerRetentionPlan, apply_owner_retention, maintenance_fence
+from .storage_lanes import STORAGE_LANE_SLICE_MS
 
 # 维护任务默认每天跑一次：过期内容清理按天为粒度足够，又不会频繁打扰 owner 目录。
 _DEFAULT_INTERVAL_SECONDS = 86_400
@@ -41,8 +42,8 @@ _QUOTA_STEADY_MAX_MS = 10
 _QUOTA_CATCH_UP_MAX_ENTRIES = 1024
 # 配额追赶期每拍的扫描时间额度下限（毫秒）。
 _QUOTA_CATCH_UP_MAX_MS = 100
-# 每个已接线通道为本拍维护总预算追加的毫秒数。
-_OWNER_LANE_SLICE_MS = 25
+# 未传留存时间配置时，每个已接线通道为本拍维护追加的毫秒数。
+_OWNER_LANE_SLICE_MS = STORAGE_LANE_SLICE_MS
 # 配额高水位时维护提前到期的最短间隔秒数。
 _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS = 300
 # 一轮存储通道（每条通道各跑到完成一次）最长持续的秒数，取默认维护周期；超过就开新一轮，游标原样保留。
@@ -1674,7 +1675,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     home = _default_identity_home(home)
 
     scan_limits = RetentionScanBudget.default(config)
-    lane_ms = max(0.0, (scan_limits.deadline - time.monotonic()) * 1000)
+    lane_ms = float(getattr(config, 'retention_scan_slice_ms', _OWNER_LANE_SLICE_MS))
+    lane_budget_seconds = len(LANE_BINDINGS) * (lane_ms / 1000)
     registry = storage_kind_registry()
     projection_kinds = set(LANE_PROJECTION_BINDINGS)
     global_allowed = include_global_indexes
@@ -1844,7 +1846,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             state['retention_deletion_safe'] = retention_safe
             lane_state = run_storage_maintenance_slice(state, lane_adapters,
                 max_items=len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
-                max_seconds=len(LANE_BINDINGS) * _OWNER_LANE_SLICE_MS / 1000, order=order)
+                max_seconds=lane_budget_seconds, order=order)
             for key in ('cursors', 'pending_kinds', 'next_kind', 'completed', 'errors', 'items', 'bytes', 'unbound_kinds'):
                 state[key] = lane_state[key]
             state.pop('coordinator_lanes', None)
@@ -1913,6 +1915,9 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         if retention.legal_hold:
             return {'cursor': {**cursor, 'complete': True, 'deferred_reason': 'legal_hold'},
                     'complete': True, 'items': 0, 'bytes': 0}
+        max_ms = min(lane_ms, (budget['deadline'] - time.monotonic()) * 1000)
+        if max_ms <= 0:
+            return {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0}
         from ..gateway_parts.owner_retention import GatewayReceiptStagingRetention
         staging = GatewayReceiptStagingRetention(
             getattr(config, 'gateway_receipt_staging_retention_days', 0),
@@ -1930,7 +1935,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             try:
                 report = prune_gateway_receipt_staging_slice(
                     paths, staging, now=now, max_entries=budget['items'],
-                    max_ms=min(25, max(0.001, (budget['deadline'] - time.monotonic()) * 1000)),
+                    max_ms=max_ms,
                     cursor=cursor.get('staging_cursor'), deadline=budget['deadline'],
                 )
             except GatewayArchiveCoveragePending:
@@ -1945,9 +1950,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         if phase == 'archived_turn_locks':
             from ..gateway_parts.owner_retention import retire_archived_gateway_turn_locks_slice
 
-            remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
             report = retire_archived_gateway_turn_locks_slice(paths, before=now - 7 * 86400,
-                max_entries=budget['items'], max_ms=min(25, remaining_ms),
+                max_entries=budget['items'], max_ms=max_ms,
                 resume_after=cursor.get('archive_turn_lock_after', ''), deadline=budget['deadline'])
             position = {**cursor, 'archive_turn_lock_after': report['resume_after'],
                         'archive_turn_lock_errors': report['errors']}
@@ -1964,9 +1968,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if not runtime_directory_pending(phase):
                 report = {'complete': True, 'scanned_entries': 0, 'bytes': 0, 'archived_entries': 0, 'errors': []}
             else:
-                remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
                 report = archive_terminal_slice(paths, directory=phase, before=now - 7 * 86400,
-                    max_entries=budget['items'], max_bytes=budget['bytes'], max_ms=min(25, remaining_ms),
+                    max_entries=budget['items'], max_bytes=budget['bytes'], max_ms=max_ms,
                     deadline=budget['deadline'])
             position = {**cursor, **report}
             complete = report['complete'] and not report['errors']
@@ -1983,7 +1986,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             return {'cursor': {**cursor, 'complete': not runtime_pending, 'runtime_directory': 'input_receipts',
                                'deferred_reason': 'no_safe_gateway_terminal'},
                     'complete': not runtime_pending, 'items': 0, 'bytes': 0}
-        remaining_ms = max(0.001, (budget['deadline'] - time.monotonic()) * 1000)
         options = {}
         if monthly_receipts:
             options['partition_time'] = now
@@ -1994,7 +1996,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         try:
             report = seal_gateway_receipts_slice(
                 paths, before=now - 7 * 86400, max_entries=budget['items'],
-                max_bytes=budget['bytes'], max_ms=min(25, remaining_ms), remove_loose=True,
+                max_bytes=budget['bytes'], max_ms=max_ms, remove_loose=True,
                 rebuild_only=not safe_terminal, resume_after=str(cursor.get('resume_after') or ''),
                 deadline=budget['deadline'], **options,
             )
@@ -2072,7 +2074,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     original['pass_started_at'] = pass_started_at
     state = run_storage_maintenance_slice(original, adapters,
         max_items=quota_max_entries + len(adapters) + len(LANE_BINDINGS) * STORAGE_LANE_SLICE_ENTRIES,
-        max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + len(LANE_BINDINGS) * _OWNER_LANE_SLICE_MS / 1000,
+        max_seconds=max(0.1, quota_max_ms / 1000 + 0.05) + lane_budget_seconds,
         read_fence=read_fence, order=order)
     state['retention_deletion_safe'] = retention_safe
     state['projection_source_revisions'] = source_revisions

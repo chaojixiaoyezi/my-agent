@@ -147,7 +147,7 @@ def test_expired_25ms_input_prefix_is_saved_before_next_owner_local_slice(tmp_pa
     assert not list(other.inbox.glob("*.json")) and not _cursor(other).exists()
     assert len(cursor_budgets) == len(pages)
     for blocking, remaining in cursor_budgets:
-        assert blocking is False and remaining == pytest.approx(0.025)
+        assert blocking is False and remaining == pytest.approx(0.075)
 
 
 def test_source_expiry_before_first_settlement_does_not_advance_cursor(tmp_path, monkeypatch):

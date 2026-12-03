@@ -27,6 +27,7 @@ from ..common.log_redaction import redact_sensitive_value
 from ..common.nofollow_fs import read_text_beneath
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..memory_store.curator_backend import CuratorModelStillRunningError, call_backend_with_timeout
+from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_MS
 from ..user_space.owner_quota import OwnerQuotaExceeded, OwnerQuotaUnavailable
 from .skill_learning_host_feedback import builtin_machine_verifier
 from .skill_learning_prompt import (
@@ -145,7 +146,7 @@ class SkillLearningSettings:
     maintenance_interval_seconds: int = 10800
     retention_scan_slice_entries: int = 128
     retention_scan_slice_bytes: int = 8388608
-    retention_scan_slice_ms: int = 25
+    retention_scan_slice_ms: int = RETENTION_SCAN_SLICE_MS
 
     # LLM: 读不到或类型不对时用默认值，不因配置损坏而关掉整条链。
     # 函数用途: 从 AgentConfig 读取自动总结设置。
@@ -198,7 +199,11 @@ class SkillLearningSettings:
             ),
             retention_scan_slice_ms=max(
                 1,
-                _config_int(config, "self_learning_retention_scan_slice_ms", defaults.retention_scan_slice_ms),
+                _config_int(
+                    config,
+                    "self_learning_retention_scan_slice_ms",
+                    _config_int(config, "retention_scan_slice_ms", defaults.retention_scan_slice_ms),
+                ),
             ),
         )
 

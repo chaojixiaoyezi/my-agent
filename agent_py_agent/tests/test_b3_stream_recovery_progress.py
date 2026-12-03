@@ -171,7 +171,8 @@ def test_terminal_dispatcher_acknowledges_recorded_rows_before_slow_discovery(
     index = RecoveryPendingIndex(paths.root)
     assert not index.page("terminal")
     dispatcher = object.__new__(gateway_loops._RequestDispatcher)
-    dispatcher.paths, dispatcher.bootstrap_agent = paths, None
+    dispatcher.paths = paths
+    dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25))
     dispatcher._terminal_projection_startup = True
     clock = [time.monotonic()]
     if not real_clock:

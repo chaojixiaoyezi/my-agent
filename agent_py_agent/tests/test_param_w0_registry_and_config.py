@@ -26,7 +26,7 @@ DEFAULTS = {
     "gateway_submission_timeout_cap_seconds": 30.0,
     "retention_scan_slice_entries": 128,
     "retention_scan_slice_bytes": 8388608,
-    "retention_scan_slice_ms": 25,
+    "retention_scan_slice_ms": 75,
     "memory_reference_pin_chunk_bytes": 65536,
     "reasoning_probe_max_output_tokens": 40000,
     "reasoning_probe_timeout_seconds": 180.0,

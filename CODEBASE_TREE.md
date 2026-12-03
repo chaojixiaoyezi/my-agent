@@ -1,3 +1,10 @@
+## R9 Batch 3 最终合流回归
+
+```text
+agent_py_agent/tests/
+`-- test_b3_compact_model_adoption_proof.py  # 自动选模沿目标能力和授权工具表复核已提交的 Compact 凭据
+```
+
 ## R9 Batch 3 流式返工 Wave 2B
 
 ```text

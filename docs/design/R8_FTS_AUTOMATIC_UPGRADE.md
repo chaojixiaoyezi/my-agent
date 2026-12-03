@@ -30,7 +30,7 @@ coverage只加入当拍快照CAS，不改变原持久job.state编码，原在途
 和一个 workspace 原生目录项，持久目录 cookie 随原 maintenance.json 保存。
 必要投影维护不受 TTL maintenance_enabled、间隔 0、legal_hold 禁用；删除与 vacuum 继续守原策略。
 原 Gateway 提示只合并既有维护时刻，不增加线程或队列。沿原 60 秒节流，
-每片128项、8MiB和25ms协作预算；原tick从base owner前计入20秒总deadline，
+每片128项、8MiB和共享存储通道的协作预算（默认75 ms）。原tick从base owner前计入20秒总deadline，
 共享4096片上限，单owner最多1024片/2秒。只在真实进展后续片，busy/space/unsupported/零进展即让出；
 每个burst至多一个新目录发现页，后继只轮转已核同owner pending引用，每片先释放原SQLite/业务锁。
 资源耗尽不刷新未服务owner的到期时刻，保留原优先FIFO；hint按原周期退避，不能变为热自旋。
@@ -53,8 +53,8 @@ Count0的共享预算是进程内原controller tick；C/W单owner原operation同
 
 8MiB 普通片遇到原结构化字节延期时，沿原 64MiB 单文档上限、最多一条文档再推进一次；重试扣同一整拍 deadline，
 不循环整库、不把某库的字节预算错用于另一库，也不截断正文。超过原上限明确 unsupported，
-保留旧索引及未完成事实。25ms 是协作预算，不是单条 SQLite 语句的可抢占硬时限；
-受限大文档可能超过该时间，内存仍受原单文档上限约束。
+保留旧索引及未完成事实。分片截止只约束新工作的准入。
+已开始的单条 SQLite 语句及受限大文档可能超过预算，内存仍受原单文档上限约束。
 
 缺空间、锁忙或坏数据不签完成；原来源撤权按同一异常对象传播。坏 maintenance.json 不作为空游标覆盖。
 退休FTS表DROP后还要用三个固定LIMIT1点查原docs/delta/map责任，继续原cleanup直到辅助表也空，不能提前签current。
@@ -86,6 +86,6 @@ seed分别另耗2.167/25.832秒，RSS高水位包含seed，不是Gateway或TUI�
 按相同实际片数、旧每分钟一片仅作工作量折算约6.68/68.53小时，非真实旧调度实测。
 这些是温缓存短正文模型，不能从11GB DB文件大小推导真实正文量、行数、冷热I/O或整体迁移时长。
 
-后继冷发现仅在没有 pending 或 hot 工作、游标确实前进、没有走到目录末尾时继续；最多八页共享首片 25ms，而不是每页另获一个时间片。慢路径超时后即让出，不再开启下一次 SQLite 查询；它仍不是对单次 OS 或 SQLite 调用的硬抢占。
+后继冷发现仅在没有 pending 或 hot 工作、游标确实前进、没有走到目录末尾时继续；最多八页共享首片截止时间，外层截止更早时沿用外层截止。慢路径超时后即让出，已开始的单次 OS 或 SQLite 调用可以完成。
 
 真实 11GB 旧库已由正式 Gateway 自动续作并发表，102,253 条记录覆盖成立；发表后旧副本单独退休。见[实机记录](../tasks/R8_LOCAL_TUI_TEST.md)。仍不承诺任意体积的单文档自动完成或所有请求端到端时延达标。

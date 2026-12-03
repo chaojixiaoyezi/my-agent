@@ -19,6 +19,7 @@ from .promotion import (
     MemoryPromotionPolicy,
     MemoryPromotionService,
 )
+from .retention_scan_budget import RETENTION_SCAN_SLICE_MS
 
 
 # LLM: 只有调用方实际装配的四个领域引用，不持config/home/run/backend/tools/source，不管理其寿命或创建派生状态。
@@ -55,7 +56,7 @@ def build_owner_memory_quota(home_paths: object, owner_policy: object) -> OwnerQ
 # 函数用途: 创建真实本地索引，不另建冷服务替身。
 def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePathResolution, *,
                             owner_home_dir: Path | None = None) -> LocalStore:
-    raw_slice_ms = getattr(config, "retention_scan_slice_ms", 25)
+    raw_slice_ms = getattr(config, "retention_scan_slice_ms", RETENTION_SCAN_SLICE_MS)
     # 普通路径映射不携带配置来源，不能据此收紧已存在目录。
     managed_owner_root = None
     if isinstance(paths, RuntimePathResolution):

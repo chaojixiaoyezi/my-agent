@@ -1155,13 +1155,13 @@ def test_owner_and_global_deadlines_are_shared_without_restarting_clock(tmp_path
     with upgrade.fts_upgrade_tick_scope(deadline=1004):
         first = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
         assert first['catchup']['steps'] == 4
-        assert calls[0] == pytest.approx(1000.025)
+        assert calls[0] == pytest.approx(1000.075)
         assert set(calls[1:]) == {1002.0}
         calls.clear()
         second_started = clock.now
         second = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
         assert second['catchup']['steps'] == 3
-        assert calls[0] == pytest.approx(second_started + .025)
+        assert calls[0] == pytest.approx(second_started + .075)
         assert set(calls[1:]) == {1004.0}
         assert upgrade.advance_upgrade(home.owner_home_dir, {}, 1000) is None
 
@@ -1614,7 +1614,8 @@ def test_consumed_hot_hint_keeps_selected_store_when_slice_expires(tmp_path, mon
         patch.setattr(upgrade, 'time', proxy)
         patch.setattr(maintenance, '_local_events_alignment_needed', check)
         patch.setattr(LocalStore, '__init__', initialize)
-        report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
+        with upgrade.fts_upgrade_tick_scope(deadline=clock.now + .025):
+            report = upgrade.advance_upgrade(home.owner_home_dir, {}, 1000)
     assert report['store'] == relative and report['status'] == 'budget_exhausted'
     assert report['cursor']['pending'] == [relative], 'consumed hot hint must retain its canonical candidate'
     assert upgrade._take_active_store(home.owner_home_dir, ()) is None

@@ -7,12 +7,14 @@ import time
 from dataclasses import dataclass
 from pathlib import Path
 
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
+
 # 留存扫描单片最多解析的候选条数。
 RETENTION_SCAN_SLICE_ENTRIES = 128
 # 留存扫描单片最多读取的字节数。
 RETENTION_SCAN_SLICE_BYTES = 8 * 1024 * 1024
 # 留存扫描单片墙钟预算毫秒数，目录枚举计入。
-RETENTION_SCAN_SLICE_MS = 25
+RETENTION_SCAN_SLICE_MS = DEFAULT_RETENTION_SCAN_SLICE_MS
 
 
 # LLM: 可变计量只属于本次扫描；不在构造时读取文件或启用维护。

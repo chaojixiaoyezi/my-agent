@@ -448,7 +448,7 @@ def reconcile_owner_runtime(agent, *, apply: bool = False, cursor: str = '', lim
         if token.get('owner') != owner or token.get('signature') != signature or token.get('phase') not in allowed:
             raise ValueError('cursor owner/过滤不匹配，请对当前 owner 使用空 cursor 重新预览')
         state = token
-    slice_ms = float(getattr(config, 'retention_scan_slice_ms', 50))
+    slice_ms = float(getattr(config, 'retention_scan_slice_ms', default_config_int('retention_scan_slice_ms')))
     budget = StorageLaneBudget(count, getattr(config, 'retention_scan_slice_bytes', 8 * 1024 * 1024) or None,
         time.monotonic() + slice_ms / 1000 if slice_ms else None)
     result = dict(owner_id=owner, apply=apply, items=[], repaired=0, protected=0, unknown=0, errors=[], next_cursor='', partial=False, effect_outcome='not_started')

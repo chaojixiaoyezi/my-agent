@@ -324,7 +324,7 @@ def test_reconcile_inputs_once_passes_should_yield_callback(tmp_path, monkeypatc
     captured: list[object] = []
 
     def fake_reconcile(paths_, agent_, *, limit=64, should_yield=None, deadline=None):
-        assert deadline == pytest.approx(100.025)
+        assert deadline == pytest.approx(100.075)
         captured.append((paths_, agent_, limit, should_yield))
         assert should_yield() is False
         _enqueue(paths_, "req-yield-trigger", "user-a")

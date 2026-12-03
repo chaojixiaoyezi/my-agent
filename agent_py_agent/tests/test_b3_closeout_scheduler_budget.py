@@ -58,7 +58,7 @@ def test_gateway_prepare_waiting_yields_before_next_phase_and_resumes_key(tmp_pa
     monkeypatch.setattr(service, "reconcile_waiting_run", slow_waiting)
     monkeypatch.setattr(repo, "reserve_due_runs", record_due)
 
-    scheduler.prepare_tick(now=950, include_orphan_supervision=False, deadline=clock[0] + 0.5)
+    scheduler.prepare_tick(now=950, include_orphan_supervision=False, deadline=clock[0] + 0.025)
     assert visited == [first]
     assert not reserved
     assert repo.get_active_run(first)["status"] == "waiting"
@@ -672,6 +672,7 @@ def test_cold_wait_cancel_and_recovery_publish_pending_before_first_key(tmp_path
         SchedulerRepository,
         scheduler_tick_deadline,
     )
+    from agent_py_agent.agent.user_space import storage_lanes
 
     store, thread, repo = _setup(tmp_path)
     waiting = _waiting_run(repo, thread, name="cold waiting")
@@ -716,6 +717,7 @@ def test_cold_wait_cancel_and_recovery_publish_pending_before_first_key(tmp_path
     with monkeypatch.context() as controlled:
         controlled.setattr(runtime.time, "monotonic", lambda: clock[0])
         controlled.setattr(cold, "_load_store_from_bytes_unlocked", slow_decode)
+        controlled.setattr(storage_lanes, "STORAGE_LANE_SLICE_MS", 25)
         service = SchedulerService(cold, conversation_store=store)
         assert service.tick_slice_pending()
         assert service._tick_progress.after["recover"] is not None

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1955,
+  "count": 1953,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10060,14 +10060,6 @@
       "description": "留存扫描单片最多解析的候选条数。"
     },
     {
-      "name": "RETENTION_SCAN_SLICE_MS",
-      "file": "agent_py_agent/agent/memory_store/retention_scan_budget.py",
-      "value": 25,
-      "unit": "毫秒",
-      "category": "其它",
-      "description": "留存扫描单片墙钟预算毫秒数，目录枚举计入。"
-    },
-    {
       "name": "RETIRED_THREAD_JOURNAL_PAGE_ROWS",
       "file": "agent_py_agent/agent/memory_store/retired_thread_journal.py",
       "value": 256,
@@ -11666,6 +11658,14 @@
       "unit": "tokens",
       "category": "上限预算",
       "description": "模型单次回答的输出上限（含推理），所有模型统一 64K（用户 2026-09-27 要求）；随包 YAML 的 max_tokens 必须同值。"
+    },
+    {
+      "name": "DEFAULT_RETENTION_SCAN_SLICE_MS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 75,
+      "unit": "毫秒",
+      "category": "其它",
+      "description": "后台维护和留存通道共用的默认协作片长，单位毫秒。"
     },
     {
       "name": "MODEL_OUTPUT_WINDOW_DIVISOR",
@@ -13956,14 +13956,6 @@
       "description": "维护任务默认每天跑一次：过期内容清理按天为粒度足够，又不会频繁打扰 owner 目录。"
     },
     {
-      "name": "_OWNER_LANE_SLICE_MS",
-      "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
-      "value": 25,
-      "unit": "毫秒",
-      "category": "其它",
-      "description": "每个已接线通道为本拍维护总预算追加的毫秒数。"
-    },
-    {
       "name": "_OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS",
       "file": "agent_py_agent/agent/user_space/owner_maintenance.py",
       "value": 300,
@@ -14298,14 +14290,6 @@
       "unit": "条",
       "category": "其它",
       "description": "每个存储通道单拍最多检查的候选条数。"
-    },
-    {
-      "name": "STORAGE_LANE_SLICE_MS",
-      "file": "agent_py_agent/agent/user_space/storage_lanes.py",
-      "value": 25,
-      "unit": "毫秒",
-      "category": "其它",
-      "description": "每个存储通道单拍墙钟预算毫秒数。"
     },
     {
       "name": "_CPU_BUDGET_TOLERANCE_PERCENT",

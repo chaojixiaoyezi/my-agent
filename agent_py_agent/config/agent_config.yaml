@@ -1445,9 +1445,9 @@ retention_scan_slice_entries: 128
 background_report_settled_sample_entries: 256
 # 同一维护分片的读取字节预算，至少 1024，默认 8 MiB；未处理的历史留待后续，重启加载。
 retention_scan_slice_bytes: 8388608
-# 同一维护分片的协作让出时间，单位毫秒，至少 1；已开始的单次文件读取可以超过此时间，重启加载。
+# 同一维护分片的协作让出时间，单位毫秒，默认 75，至少 1；已开始的单次文件读取可以超过此时间，重启加载。
 # 同时是 Gateway 后台唤醒对账应用段每拍的墙钟上限（不超过本拍规划预算；已开始的单个候选可以超过此时间）。
-retention_scan_slice_ms: 25
+retention_scan_slice_ms: 75
 # 旧数据无损封存（存储迁移）后台线程可用的 CPU 份额，单位为单核百分比，0..100，0 表示不启动迁移；READY 之后才运行。
 # 每片上限沿用 retention_scan_slice_entries/bytes/ms，前台请求进行或源被写入时按片让步；宿主参数，重启加载。
 # 同一份额也给 owner 维护的积压续片排拍：本拍有推进、且有通道因片预算用尽而停时，下一拍在本拍维护线程 CPU 按此份额
