@@ -45,11 +45,11 @@ def test_published_claim_does_not_wait_for_legacy_discovery(gateway, admission, 
     entered, resume = Event(), Event()
     original_page = request_ready_index.directory_page
 
-    def held_directory_page(directory, cookie):
+    def held_directory_page(directory, cookie, *, limit):
         if directory == paths.inbox:
             entered.set()
             assert resume.wait(10), "legacy discovery was never released"
-        return original_page(directory, cookie)
+        return original_page(directory, cookie, limit=limit)
 
     monkeypatch.setattr(request_ready_index, "directory_page", held_directory_page)
     claims = []
