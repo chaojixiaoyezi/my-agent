@@ -392,6 +392,7 @@ class _PlainReport:
     lock_busy: bool = False
     durability_pending: bool = False
     transient: bool = False
+    source_error: Exception | None = None
 
 
 def test_slotted_report_matches_plain_and_real_consumer(tmp_path):

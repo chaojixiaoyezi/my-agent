@@ -169,7 +169,8 @@ def test_corrupt_projection_does_not_block_refresh_of_other_roots(tmp_path, monk
     assert b.list_page(projection_only=True)["items"] == [good]
 
 
-def test_default_budget_advances_pending_after_slow_sqlite_preparation(tmp_path, monkeypatch):
+@pytest.mark.parametrize("configured_ms", [pytest.param(None, id="default-75ms"), pytest.param(25, id="explicit-25ms")])
+def test_default_budget_advances_pending_after_slow_sqlite_preparation(tmp_path, monkeypatch, configured_ms):
     from types import SimpleNamespace
 
     from agent_py_agent.agent.memory_store import retention_scan_budget
@@ -181,6 +182,9 @@ def test_default_budget_advances_pending_after_slow_sqlite_preparation(tmp_path,
 
     clock = SimpleNamespace(now=0.0)
     monkeypatch.setattr(retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    config = None if configured_ms is None else SimpleNamespace(retention_scan_slice_ms=configured_ms)
+    slice_seconds = (75 if configured_ms is None else configured_ms) / 1000
+    preparation_seconds = slice_seconds + 0.001
     open_projection = session_list_index.SessionListIndex._open_projection
     directory_page = session_list_index.directory_page
     first_cell = True
@@ -191,14 +195,14 @@ def test_default_budget_advances_pending_after_slow_sqlite_preparation(tmp_path,
         if first_cell:
             first_cell = False
             # 第一片枚举完已有记录才耗尽预算，落盘真实待处理页。
-            clock.now += 0.026
+            clock.now += preparation_seconds
         return result
 
     def slowly_connect(self, **kwargs):
         conn = open_projection(self, **kwargs)
         if kwargs.get("projection_page") and not first_cell:
-            # 后续每次 SQLite 准备都耗尽默认 25ms。
-            clock.now += 0.026
+            # 后续每次 SQLite 准备都耗尽本例所用的预算。
+            clock.now += preparation_seconds
         return conn
 
     monkeypatch.setattr(session_list_index, "directory_page", slow_first_enumeration)
@@ -211,7 +215,8 @@ def test_default_budget_advances_pending_after_slow_sqlite_preparation(tmp_path,
             expected.add(task(store, n).task_id)
         else:
             store.advance(old[0], SessionTaskUpdate(status="queued", summary=str(n)), now=n)
-        meter = RetentionScanBudget.default()
+        meter = RetentionScanBudget.default(config)
+        assert meter.deadline == pytest.approx(clock.now + slice_seconds)
         result = store.refresh_list_index(budget=meter)
         generations.append(result["generation"])
         index = store._list_index()
