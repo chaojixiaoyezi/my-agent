@@ -175,7 +175,7 @@ def test_symlinked_registry_directory_rejects_both_writers(tmp_path):
     assert store.last_activity("ou_user") == activity
 
     with pytest.raises(HostAPIError) as err:
-        LocalUserLifecycle(LocalUserStore(tmp_path)).create("shared", idempotency_key="create-shared")
+        LocalUserLifecycle(LocalUserStore(tmp_path)).create("shared", idempotency_key="create-shared-user")
     assert (err.value.code, err.value.status) == ("STORE_UNAVAILABLE", 503)
     assert list(redirected.iterdir()) == []
 
