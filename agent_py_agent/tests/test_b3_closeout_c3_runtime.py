@@ -1,0 +1,242 @@
+"""前台终态经原 Gateway、认证 HTTP、客户端和归档回放。"""
+from __future__ import annotations
+
+import json
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from types import SimpleNamespace
+
+import pytest
+
+from agent_py_agent.agent.adapter.delivery import PendingGatewayReply
+from agent_py_agent.agent.adapter.manager import _GatewayReplyPollClient
+from agent_py_agent.agent.agent_core.models import AgentRunResult
+from agent_py_agent.agent.gateway_parts import audit_service, request_execution
+from agent_py_agent.agent.gateway_parts.client_credentials import GatewayClientCredentials
+from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.owner_retention import (
+    lookup_sealed_receipt,
+    seal_gateway_receipts_slice,
+)
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queued_steer_expiry import (
+    _queued_receipt_target_ended,
+    queued_steer_expiry_response,
+)
+from agent_py_agent.agent.gateway_parts.recovery import (
+    _terminal_gateway_request_payload,
+    mark_gateway_terminal_projection_complete,
+)
+from agent_py_agent.agent.gateway_parts.request_audit_records import _outcome_entry
+from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_requests
+from agent_py_agent.agent.gateway_parts.response_renderer import (
+    OPERATION_VERIFICATION_FAILED,
+    read_gateway_terminal_response_file,
+)
+from agent_py_agent.agent.tooling.operation_verification import public_operation_verification
+from agent_py_agent.cli.chat_parts.gateway_client import (
+    ChatRequestContent,
+    NetworkGatewayObserver,
+    submit_chat_request,
+)
+from agent_py_agent.cli.chat_parts.plain_handlers import PlainJobContext, _plain_gateway_handle
+from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+from agent_py_agent.cli.chat_parts.tui_worker_paths import _gateway_outcome
+from agent_py_agent.cli.turn_completion import TurnClock
+from agent_py_agent.tests.test_s2w2_tui_network_mode import startup_gateway as startup_gateway
+from agent_py_agent.tests.test_v13_w4_conversation_steer_stop import _count0_steer, _terminal_target
+
+_MARKER = "[节点:main:after-tools:1:42640f7604a52b2d83765b4ac54a554f]"
+_REPLY = "后台代理正在继续处理。"
+_WORK = {"foreground_ended": True, "work_pending": True, "wakeable_root": "root-task-test"}
+_VERIFICATION = {
+    "schema": "operation_verification.v1", "scope": "current_request_only", "status": "failed",
+    "operation_count": 1, "omitted_operation_count": 0, "counts": {"not_started": 1},
+    "operations": [{
+        "tool": "run_command", "effect": "mutating", "verification_status": "not_started",
+        "error_code": "TOOL_UNAVAILABLE", "effect_outcome": "not_started", "handler_executed": False,
+        "operation_id": "operation-test-internal",
+    }],
+}
+
+
+def _client(gateway, *, user="local-agent"):
+    return SimpleNamespace(
+        config=SimpleNamespace(gateway_auth_token=gateway.token, agent_name="test", gateway_request_timeout=12),
+        gateway_request_identity=lambda: {"user_id": user, "channel": "chat"},
+        gateway_request_workspace=dict,
+    )
+
+
+def _observer(gateway, *, user="local-agent"):
+    return NetworkGatewayObserver(_client(gateway, user=user), f"http://127.0.0.1:{gateway.server.server.server_address[1]}")
+
+
+def _reply_poll(gateway, request_id, *, user="local-agent"):
+    port = gateway.server.server.server_address[1]
+    client = _GatewayReplyPollClient(port)
+    client.credentials = GatewayClientCredentials(gateway.client_home, configured_token=gateway.token)
+    return client.poll_response(PendingGatewayReply(request_id, "chat", user, "test-reply"), interval=0)
+
+
+def _controlled_result(monkeypatch, *, text, work=None, verification=None):
+    def run(_context, _prompt, conversation, *, observer, park=True):
+        yield from ()
+        return AgentRunResult(
+            prompt="", response=text, backend="echo", used_memories=0, turn_end_reason="natural",
+            operation_verification=verification,
+            tool_runtime_evidence={"foreground_work": work} if work is not None else None,
+            canonical_native_messages=[{"role": "assistant", "content": [{"type": "text", "text": text}]}],
+        ), conversation
+
+    monkeypatch.setattr(request_execution, "_run_gateway_turn_with_conversation_compact_steps", run)
+
+
+def test_live_work_pending_ends_plain_and_tui_foreground_and_delivers_to_im(startup_gateway, monkeypatch, capsys):
+    gateway = startup_gateway
+    _controlled_result(monkeypatch, text=_REPLY, work=dict(_WORK))
+    audited = []
+    original_log = audit_service.log_gateway_payload
+
+    def observe_audit(agent, payload, **kwargs):
+        audited.append((payload.get("status"), kwargs["event_type"]))
+        return original_log(agent, payload, **kwargs)
+
+    monkeypatch.setattr(audit_service, "log_gateway_payload", observe_audit)
+    job = SimpleNamespace(user="请继续原工作", request_id="plain-pending", inject=[], prompt_files=[], show_prompt=False)
+    local = PlainJobContext(job, _client(gateway), SimpleNamespace(no_save=False), gateway.paths, [], str,
+                            current_session_id="plain-terminal-session")
+    accepted = threading.Event()
+    original_submit = NetworkGatewayObserver.submit
+
+    def submit(observer, payload):
+        reply = original_submit(observer, payload)
+        accepted.set()
+        return reply
+
+    monkeypatch.setattr(NetworkGatewayObserver, "submit", submit)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        result = pool.submit(_plain_gateway_handle, local)
+        assert accepted.wait(5)
+        assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="terminal-work-pending") == 1
+        assert result.result(timeout=15)[0] == _REPLY
+    assert job.completion_status == "unfinished"
+    assert TurnClock(job.request_id).finish(job.completion_status).status == "unfinished"
+    assert "失败" not in capsys.readouterr().out
+    path, = gateway.paths.terminal.glob("*.json")
+    canonical = json.loads(path.read_bytes())
+    response = canonical["terminal_response"]
+    assert canonical["status"] == response["status"] == "work_pending"
+    assert canonical["turn_phase"] == response["turn_phase"] == "closed"
+    assert response["ok"] is False and response["error"] == response["error_code"] == ""
+    assert response["foreground_work"] == _WORK
+    assert ("work_pending", "gateway_request_completed") in audited
+
+    request_id = path.stem
+    status, body = _observer(gateway).request_json("GET", f"/result/{request_id}")
+    assert status == 200 and body["status"] == "work_pending" and body["ok"] is False
+    assert _reply_poll(gateway, request_id) == _REPLY
+
+    runtime = TuiRuntime("terminal-session")
+    runtime.begin_turn(request_id)
+    cfg = SimpleNamespace(state_lock=threading.Lock(), last_token_estimate_ref=[0])
+    ctx = SimpleNamespace(job=SimpleNamespace(show_prompt=False), cfg=cfg)
+    _, _, summary = _gateway_outcome(ctx, body)
+    runtime.complete_turn(request_id, summary)
+    view = runtime.store.snapshot()
+    assert view.status.phase == "idle"
+    assert view.status.completion["status"] == "unfinished"
+    assert not view.has_active_work and not summary.error and summary.response_text == _REPLY
+    assert not gateway.paths.processing.joinpath(path.name).exists()
+
+
+def test_live_marker_only_preserves_original_operation_and_native_record(startup_gateway, monkeypatch):
+    gateway = startup_gateway
+    _controlled_result(monkeypatch, text=_MARKER, verification=_VERIFICATION)
+    request_id, _, _ = submit_chat_request(
+        gateway.paths, content=ChatRequestContent("请核对原操作", [], [], True, False, None,
+                                                  chat_session_id="terminal-operation-session", client_message_id="live-op-failed"),
+        agent=_client(gateway),
+    )
+    assert _process_gateway_requests(gateway.host, gateway.paths, worker_id="terminal-operation-failure") == 1
+    path = gateway.paths.terminal / (request_id + ".json")
+    canonical = json.loads(path.read_bytes())
+    response = canonical["terminal_response"]
+    assert canonical["status"] == response["status"] == "failed"
+    assert response["error_code"] == OPERATION_VERIFICATION_FAILED
+    assert response["effect_outcome"] == "not_started" and response["retryable"] is False
+    assert response["operation_verification"] == _VERIFICATION
+    assert response["response"] == response["channel_delivery"]["content"] == ""
+    thread_id = canonical["conversation_claim"]["thread_id"]
+    messages = gateway.host.conversation_store.messages.recent(thread_id, limit=0)
+    assert messages[-1].role == "assistant" and messages[-1].content == ""
+    assert _MARKER in json.dumps(messages[-1].metadata, ensure_ascii=False)
+    status, body = _observer(gateway).request_json("GET", f"/result/{request_id}")
+    assert status == 200 and body["ok"] is False and body["error_code"] == OPERATION_VERIFICATION_FAILED
+    assert "勿重发整个请求" in _reply_poll(gateway, request_id)
+
+
+@pytest.mark.parametrize("sealed", [False, True], ids=["hot", "sealed"])
+@pytest.mark.parametrize(("shape", "expected", "expected_code"), [
+    ("no_evidence", "done", ""),
+    ("foreground", "work_pending", ""),
+    ("operation", "failed", OPERATION_VERIFICATION_FAILED),
+    ("stopped", "interrupted", "INTERRUPTED"),
+    ("technical_failure", "failed", "MODEL_EMPTY_RESPONSE"),
+])
+def test_legacy_http_result_contract_and_canonical_bytes(startup_gateway, sealed, shape, expected, expected_code):
+    gateway = startup_gateway
+    request_id = "legacy-result"
+    response = {"id": request_id, "status": "done", "ok": True, "ended_at": 1, "response": _REPLY, "error_code": ""}
+    if shape == "foreground":
+        response["foreground_work"] = dict(_WORK)
+    if shape in {"operation", "stopped", "technical_failure"}:
+        text = f"原操作需要核对。\n{_MARKER}\n已有材料继续保留。"
+        response.update(response=text, foreground_work=dict(_WORK), channel_delivery={
+            "content": text, "operation_verification": public_operation_verification(_VERIFICATION),
+        })
+    if shape == "stopped":
+        response.update(status="interrupted", response="", error_code="INTERRUPTED")
+        response["channel_delivery"]["content"] = ""
+    if shape == "technical_failure":
+        response.update(status="failed", ok=False, error_code="MODEL_EMPTY_RESPONSE")
+    record = _terminal_gateway_request_payload(request_id, {"id": request_id, "user_id": "alice", "prompt": "test"}, response)
+    terminal = gateway.paths.terminal / (request_id + ".json")
+    write_json_file_atomic(terminal, record)
+    bucket = gateway.paths.done if response["ok"] else gateway.paths.failed
+    write_json_file_atomic(bucket / terminal.name, record)
+    write_json_file_atomic(gateway.paths.responses / terminal.name, response)
+    mark_gateway_terminal_projection_complete(gateway.paths, request_id, response, settlement_pending=False)
+    original = terminal.read_bytes()
+    if sealed:
+        before = seal_gateway_receipts_slice(gateway.paths, before=100, max_entries=64, max_ms=1000)
+        assert before["errors"] == [] and not terminal.exists()
+    status, body = _observer(gateway, user="alice").request_json("GET", f"/result/{request_id}")
+    assert status == 200
+    assert body["status"] == expected and body["error_code"] == expected_code
+    if shape == "foreground":
+        assert body["ok"] is False and body["turn_phase"] == "closed"
+        assert body["error"] == ""
+        assert _reply_poll(gateway, request_id, user="alice") == _REPLY
+    if shape == "operation":
+        assert body["effect_outcome"] == "not_started" and body["retryable"] is False
+        assert _MARKER not in body["response"]
+        assert "原操作需要核对。" in body["response"] and "已有材料继续保留。" in body["response"]
+        assert _MARKER not in json.dumps(body.get("channel_delivery"), ensure_ascii=False)
+    assert _outcome_entry(record, 1, "test-owner")["status"] == expected
+    assert read_gateway_terminal_response_file(terminal, include_sealed=True) == response
+    if sealed:
+        assert lookup_sealed_receipt(gateway.paths, f"requests/terminal/{terminal.name}") == original
+    else:
+        assert terminal.read_bytes() == original
+
+
+def test_pending_target_allows_queued_input_and_is_closed_for_receipt(tmp_path):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    _terminal_target(paths, "work_pending")
+    request = _count0_steer()
+    assert queued_steer_expiry_response(paths, request) is None
+    target = request["metadata"]["expected_turn_id"]
+    receipt = SimpleNamespace(target_turn_id=target, prepared_request=request)
+    canonical = {"terminal_response": {"expected_turn_id": target}}
+    assert _queued_receipt_target_ended(paths, receipt, canonical)

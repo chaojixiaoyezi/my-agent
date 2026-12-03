@@ -89,6 +89,7 @@ class TuiTurnSummary:
     output_tokens: int = 0
     tool_rounds: int = 0
     outcome_unknown: bool = False
+    work_pending: bool = field(default=False, kw_only=True)
     gateway_timing: dict[str, float] | None = field(default=None, kw_only=True)
 
 
@@ -478,7 +479,7 @@ class _TuiBackgroundActivityState:
         return self.count > 0 or bool(
             main and not main.get("ended_at")
             and str(main.get("phase") or "").lower() not in {
-                "done", "completed", "failed", "cancelled", "stopped", "interrupted",
+                "done", "completed", "failed", "cancelled", "stopped", "interrupted", "work_pending",
             }
         )
 
@@ -2182,7 +2183,7 @@ class TuiRuntime(_TuiSessionRuntimeMixin):
                             self._publish_foreground_observation_released(gateway_id, adapter)
                         displayed = bool(summary.response_text) and (
                             str(summary.response_text).strip() == adapter._displayed_response_text)
-                        self.release_gateway_request(gateway_id, replay_deferred=not (summary.ok and displayed),
+                        self.release_gateway_request(gateway_id, replay_deferred=not ((summary.ok or summary.work_pending) and displayed),
                                                      completed=not summary.outcome_unknown)
                     else:
                         self._owned_gateway_requests.discard(gateway_id)
@@ -3043,6 +3044,8 @@ class TuiTurnEventAdapter:
             return
         if summary.interrupted:
             kind, phase = "turn_interrupted", "interrupted"
+        elif summary.work_pending:
+            kind, phase = "turn_unfinished", "completed"
         elif summary.ok:
             kind, phase = "turn_completed", "completed"
         else:
@@ -3066,7 +3069,8 @@ class TuiTurnEventAdapter:
 
         from ..turn_completion import render_completion
 
-        completion, first = self.runtime.completions.finish(self.request_id, phase, gateway_timing=summary.gateway_timing)
+        status = "unfinished" if kind == "turn_unfinished" else phase
+        completion, first = self.runtime.completions.finish(self.request_id, status, gateway_timing=summary.gateway_timing)
         if first:
             self._publish("system_message", "completed", f"{self.request_id}:completion",
                 {"text": render_completion(completion), "source_kind": "turn_timing", "display": asdict(completion)}, request_id=self.request_id)

@@ -11,6 +11,7 @@ from dataclasses import KW_ONLY, dataclass
 from pathlib import Path
 
 from .request_binding import CAPABILITY_OBSERVATION_KEY, MODEL_OBSERVATION_KEY
+from .response_renderer import OPERATION_VERIFICATION_FAILED, project_gateway_terminal_outcome
 
 # 一次审计最多读这么多份请求记录（按修改时间新到旧），保证工具调用有界
 _SCAN_LIMIT_COUNT = 300
@@ -105,12 +106,14 @@ def _error_summary(code: str) -> dict:
 # 函数用途: 把一份请求记录变成一条请求结果审计条目。
 def _outcome_entry(payload: dict, mtime: float, owner_id: str) -> dict:
     terminal = payload.get("terminal_response") if isinstance(payload.get("terminal_response"), dict) else {}
+    projected = project_gateway_terminal_outcome(terminal)
     meta = payload.get("metadata") if isinstance(payload.get("metadata"), dict) else {}
     conversation = payload.get("conversation") if isinstance(payload.get("conversation"), dict) else {}
-    code = str(payload.get("error_code") or terminal.get("error_code") or "").strip()
+    status = projected.get("status") if projected is not terminal else payload.get("status") or terminal.get("status")
+    code = str(payload.get("error_code") or projected.get("error_code") or "").strip()
     entry = {"request_id": str(payload.get("id") or payload.get("request_id") or ""), "recorded_at": round(mtime, 3),
              "owner_id": owner_id or UNATTRIBUTED_OWNER, "channel": str(meta.get("channel") or conversation.get("channel") or ""),
-             "chat_type": str(meta.get("channel_chat_type") or ""), "status": str(payload.get("status") or terminal.get("status") or ""),
+             "chat_type": str(meta.get("channel_chat_type") or ""), "status": str(status or ""),
              "error_code": code}
     from ..adapter.protocol import provider_message_reference
     entry["request_ref"] = provider_message_reference(entry["request_id"])
@@ -409,7 +412,9 @@ def _index_audit_page(index, query, *, window_only=False):
                 clauses.append("a.recorded_at<=?")
                 args.append(query.until)
             # 选一个等值前缀的有序索引；其它过滤在固定候选页内核canonical，避免稀疏过滤拖出全表扫描。
-            source_field = "error_code" if query.error_code else "channel" if query.channel else ""
+            # 旧索引没有新聚合码。该查询仍按固定候选页从原回执核验。
+            indexed_error = query.error_code and query.error_code != OPERATION_VERIFICATION_FAILED
+            source_field = "error_code" if indexed_error else "channel" if query.channel else ""
             if source_field:
                 clauses.append("a." + source_field + "=?")
                 args.append(getattr(query, source_field))

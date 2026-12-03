@@ -47,9 +47,9 @@ def queued_steer_expiry_response(paths: GatewayPaths, request: dict, *, blocking
     response = report.payload["terminal_response"]
     status = response.get("status")
     if (report.payload.get("turn_phase") != "closed" or report.payload.get("status") != status
-            or status not in {"done", "failed", "cancelled", "stopped", "interrupted"}):
+            or status not in {"done", "failed", "cancelled", "stopped", "interrupted", "work_pending"}):
         raise DataCorruptionError("target_terminal_state_conflict")
-    if status in {"done", "failed"}:
+    if status in {"done", "failed", "work_pending"}:
         # 目标自行收口不是用户放弃：入口idle/closing、finish未见输入与拒收重排都已承诺下一轮，只有停止族过期。
         return None
     return {"id": request["id"], "ok": False, "status": "cancelled", "response": "",
@@ -166,7 +166,7 @@ def _queued_receipt_target_ended(paths, receipt, canonical):
     response = report.payload['terminal_response']
     return (report.payload.get('turn_phase') == 'closed'
             and report.payload.get('status') == response.get('status')
-            and response.get('status') in {'done', 'failed', 'cancelled', 'stopped', 'interrupted'})
+            and response.get('status') in {'done', 'failed', 'cancelled', 'stopped', 'interrupted', 'work_pending'})
 
 
 # LLM: 指纹不含顶层宿主owner/owner_id/route，须额外精确核对；canonical补交不依赖旧目标重查。

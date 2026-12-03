@@ -67,7 +67,7 @@ from .request_errors import (
     UserReplyUnavailableError,
     gateway_model_response_error_projection,
 )
-from .response_renderer import is_silent_user_stop
+from .response_renderer import gateway_operation_verification_failed, is_silent_user_stop
 from .stream_writer import BufferedChunkStreamWriter
 
 if TYPE_CHECKING:
@@ -173,10 +173,13 @@ def persist_gateway_assistant_result(
         persist_gateway_partial_result(context, conversation, result)
         result.channel_delivery = silent_user_stop_delivery()
         return result
+    verification = getattr(result, "operation_verification", None)
+    operation_failed = gateway_operation_verification_failed(verification)
+    typed_failure = operation_failed or bool(gateway_model_response_error_projection(result))
     delivery_projection = project_user_reply(str(getattr(result, "response", "") or ""), finalized=True)
-    if delivery_projection.internal_signal:
+    if delivery_projection.internal_signal and not typed_failure:
         raise _unavailable_reply_error(context, conversation, result, "任务只返回了运行时内部信号，没有生成可交付给用户的回复")
-    if not delivery_projection.content and not gateway_model_response_error_projection(result):
+    if not delivery_projection.content and not typed_failure:
         persist_gateway_partial_result(context, conversation, result, end_reason="error")
         _persist_gateway_assistant_commentaries(context, conversation, result)
         raise _unavailable_reply_error(context, conversation, result, "模型没有生成可安全交付的自然回复")
@@ -196,9 +199,7 @@ def persist_gateway_assistant_result(
     channel_delivery["artifacts"] = _metadata_artifact_refs(
         getattr(result, "delivery_artifacts", None)
     )
-    operation_verification = public_operation_verification(
-        getattr(result, "operation_verification", None)
-    )
+    operation_verification = public_operation_verification(verification)
     terminal_tool_fold = build_conversation_terminal_tool_fold(
         context.agent,
         getattr(result, "archive_tool_calls", None),
@@ -216,12 +217,14 @@ def persist_gateway_assistant_result(
     if not commentaries_persisted:
         result.conversation_persist_degraded = True
         result.conversation_persist_error = "assistant commentary append deferred for repair"
-    notices = tuple(notice.to_dict() for notice in _take_host_notices(context, conversation, host_notices))
+    notices = () if operation_failed else tuple(
+        notice.to_dict() for notice in _take_host_notices(context, conversation, host_notices)
+    )
     if notices:
         channel_delivery["host_notices"] = list(notices)
     assistant_turn = GatewayAssistantTurn(
         native_messages=getattr(result, "canonical_native_messages", None),
-        end_reason=result_turn_end_reason(result),
+        end_reason="error" if operation_failed and not public_content else result_turn_end_reason(result),
         display_snapshot=context.on_chunk.prepare_display_history() if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
         host_notices=notices,
     )
@@ -335,7 +338,7 @@ def _persist_gateway_assistant_commentaries(
             identifiers,
             channel=channel,
             preserve_host_paths=gateway_request_preserves_host_paths(context.request),
-        ).strip()
+        )
         if not content:
             continue
         part_id = f"commentary:{index}"

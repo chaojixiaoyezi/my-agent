@@ -16,8 +16,10 @@ from ...agent.conversation.control_commands import (
 )
 from ...agent.conversation.learning_source import LEARNING_SOURCE_KEY, user_dialogue_projection
 from ...agent.gateway_parts.response_renderer import (
+    OPERATION_VERIFICATION_FAILED,
     current_context_token_estimate,
     is_silent_user_stop,
+    project_gateway_result_for_delivery,
 )
 from .gateway_client import (
     ChatRequestContent,
@@ -103,15 +105,21 @@ def _plain_gateway_handle(
             inactivity_timeout_seconds=inactivity_timeout,
         )
     )
-    response_text = response.get("response", "")
     if not response and request_id:
         raise TimeoutError(f"gateway 请求等待超时: request_id={request_id}")
+    response = project_gateway_result_for_delivery(response)
     if is_silent_user_stop(response):
         ctx.job.completion_status = "interrupted"
         return "", False
-    ctx.job.completion_status = "completed" if response.get("ok") else "failed"
+    if response.get("status") == "work_pending":
+        ctx.job.completion_status = "unfinished"
+    else:
+        ctx.job.completion_status = "completed" if response.get("ok") else "failed"
+    response_text = response.get("response", "")
     terminal_response_streamed = terminal_response_streamed_ref[0] > 0
     _render_if_needed(ctx, response_text, terminal_response_streamed)
+    if response.get("error_code") == OPERATION_VERIFICATION_FAILED and response.get("user_error"):
+        _cprint(str(response["user_error"]))
     _print_gateway_timing(response)
     return response_text, terminal_response_streamed
 

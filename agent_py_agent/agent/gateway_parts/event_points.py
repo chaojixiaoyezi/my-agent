@@ -181,7 +181,7 @@ def turn_ended(context, response: dict, duration_ms: float) -> None:
         )
         status = 'interrupted' if has_resume_marker else str(response.get('status') or 'failed')
         emit_event(context, 'turn_ended', {'request_id': response.get('id') or '',
-            'status': status if status in {'done', 'failed', 'stopped', 'interrupted'} else 'failed',
+            'status': status if status in {'done', 'failed', 'stopped', 'interrupted', 'work_pending'} else 'failed',
             'duration_ms': duration_ms, 'tool_calls': response.get('tool_calls', 0),
             'error_code': response.get('error_code') or ''})
     except Exception:  # noqa: BLE001 回合收口观察故障不能反噬业务终态
