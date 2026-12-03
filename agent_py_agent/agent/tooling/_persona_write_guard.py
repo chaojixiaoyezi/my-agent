@@ -6,15 +6,17 @@ from __future__ import annotations
 """
 
 from pathlib import Path
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
+from ..contracts.file_write_policy import file_write_paths
 from ..path_access_policy import (
     AgentsSourceProtectionError,
     persona_path_is_protected,
     persona_protected_paths,
 )
-from .models import ToolRuntimePolicy
-from .write_boundary import file_write_paths
+
+if TYPE_CHECKING:
+    from .models import ToolRuntimePolicy
 
 _PERSONA_FILE_NAMES = frozenset({"SOUL.md", "USER.md", "AGENTS.md"})
 

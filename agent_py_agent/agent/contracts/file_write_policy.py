@@ -4,6 +4,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 from types import MappingProxyType
+from typing import Any
 
 from ..common.fast_dataclass import fast_frozen
 
@@ -35,3 +36,35 @@ BUILTIN_FILE_WRITE_POLICIES = MappingProxyType({
 })
 WRITE_TOOL_ORDER = tuple(BUILTIN_FILE_WRITE_POLICIES)
 WRITE_TOOL_NAMES = frozenset(WRITE_TOOL_ORDER)
+
+
+def file_write_paths(policy: FileWritePolicy | None, params: dict[str, Any]) -> list[str]:
+    if policy is None:
+        return []
+    if policy.path_parameter:
+        raw_path = params.get(policy.path_parameter)
+        return [str(raw_path)] if raw_path is not None else []
+    patch = params.get(policy.patch_parameter)
+    return _patch_declared_paths(patch) if isinstance(patch, str) else []
+
+
+def _patch_declared_paths(patch: str) -> list[str]:
+    paths: list[str] = []
+    for raw in patch.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
+        path = _patch_declared_path(raw)
+        if path:
+            paths.append(path)
+    return [path for path in paths if path]
+
+
+def _patch_declared_path(raw: str) -> str:
+    prefixes = (
+        "*** Add File: ",
+        "*** Update File: ",
+        "*** Delete File: ",
+        "*** Move to: ",
+    )
+    for prefix in prefixes:
+        if raw.startswith(prefix):
+            return raw.removeprefix(prefix).strip()
+    return ""

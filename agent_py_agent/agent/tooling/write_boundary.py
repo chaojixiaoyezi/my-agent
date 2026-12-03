@@ -27,6 +27,7 @@ EDIT_FILE_NAME = file_write_policy.EDIT_FILE_NAME
 WRITE_FILE_NAME = file_write_policy.WRITE_FILE_NAME
 WRITE_TOOL_NAMES = file_write_policy.WRITE_TOOL_NAMES
 WRITE_TOOL_ORDER = file_write_policy.WRITE_TOOL_ORDER
+file_write_paths = file_write_policy.file_write_paths
 
 
 # LLM: 原边界的纯值投影；普通禁止根可被更具体授权覆盖，绝对保护不可覆盖，不能混成同一个 deny 列表。
@@ -296,38 +297,6 @@ def declared_write_paths(tool_name: str, params: dict[str, Any]) -> list[str]:
     """Return only paths explicitly declared by a filesystem mutation call."""
 
     return file_write_paths(BUILTIN_FILE_WRITE_POLICIES.get(tool_name), params)
-
-
-def file_write_paths(policy: FileWritePolicy | None, params: dict[str, Any]) -> list[str]:
-    if policy is None:
-        return []
-    if policy.path_parameter:
-        raw_path = params.get(policy.path_parameter)
-        return [str(raw_path)] if raw_path is not None else []
-    patch = params.get(policy.patch_parameter)
-    return _patch_declared_paths(patch) if isinstance(patch, str) else []
-
-
-def _patch_declared_paths(patch: str) -> list[str]:
-    paths: list[str] = []
-    for raw in patch.replace("\r\n", "\n").replace("\r", "\n").split("\n"):
-        path = _patch_declared_path(raw)
-        if path:
-            paths.append(path)
-    return [path for path in paths if path]
-
-
-def _patch_declared_path(raw: str) -> str:
-    prefixes = (
-        "*** Add File: ",
-        "*** Update File: ",
-        "*** Delete File: ",
-        "*** Move to: ",
-    )
-    for prefix in prefixes:
-        if raw.startswith(prefix):
-            return raw.removeprefix(prefix).strip()
-    return ""
 
 
 def _internal_output_json_error(

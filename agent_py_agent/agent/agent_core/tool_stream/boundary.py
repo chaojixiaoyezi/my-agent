@@ -32,11 +32,11 @@ from ...backends.text_protocol_parser import (
     scan_text_blocks,
 )
 from ...common import hot_json
+from ...contracts.file_write_policy import WRITE_FILE_NAME
+from ...contracts.tool_runtime_snapshot import ToolRuntimeSnapshot
 from ...tooling.content_transport_policy import (
     MAX_INLINE_WRITE_CONTENT_CHARS,
 )
-from ...tooling.models import ToolRuntimeSnapshot
-from ...tooling.write_boundary import WRITE_FILE_NAME
 from .write_abort import (
     LongToolContentStreamAbort,
     long_write_stream_abort,

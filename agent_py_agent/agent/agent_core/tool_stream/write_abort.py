@@ -8,9 +8,9 @@ from dataclasses import dataclass
 from functools import lru_cache
 
 from ...common.fast_dataclass import fast_frozen
+from ...contracts.file_write_policy import BUILTIN_FILE_WRITE_POLICIES
+from ...contracts.tool_runtime_snapshot import ToolRuntimeSnapshot
 from ...tooling.content_transport_policy import streaming_inline_write_abort_limit
-from ...tooling.models import ToolRuntimeSnapshot
-from ...tooling.write_boundary import BUILTIN_FILE_WRITE_POLICIES
 
 _JSON_TOOL_RE = re.compile(r'"tool"\s*:\s*"(?P<tool>(?:\\.|[^"\\])+)"')
 
