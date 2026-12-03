@@ -240,11 +240,31 @@ def test_untyped_empty_reply_still_has_no_deliverable_response(tmp_path):
 
     from agent_py_agent.agent.gateway_parts.request_errors import UserReplyUnavailableError
 
-    with pytest.raises(UserReplyUnavailableError):
-        request_history.persist_gateway_assistant_result(
-            SimpleNamespace(), SimpleNamespace(),
-            SimpleNamespace(response="", runtime_status="ok", thinking="MODEL_RESPONSE_TRUNCATED"),
-        )
+    agent, paths = _make_agent(tmp_path)
+    request_id = "gw-untyped-empty"
+    request = {
+        "id": request_id, "kind": "ask", "prompt": "继续整理原资料",
+        "conversation": {"channel": "chat", "channel_conversation_id": "empty-session",
+                         "channel_user_id": "local-agent", "canonical_user_id": "local-agent"},
+    }
+    store = agent.conversation_store
+    thread = store.threads.get_or_create(request["conversation"])
+    conversation = request_context.GatewayConversationContext(thread_id=thread.thread_id)
+    context = request_context.GatewayAskRunContext(
+        agent=agent, request=request, request_path=paths.processing / f"{request_id}.json",
+        response_path=gateway_response_path(paths, request_id), request_id=request_id, on_chunk=None,
+    )
+    assert request_history.append_gateway_conversation_message(
+        agent, request, conversation, request_id=request_id, role="user", content=request["prompt"],
+    )
+    result = SimpleNamespace(response="", runtime_status="ok", thinking="MODEL_RESPONSE_TRUNCATED")
+
+    with pytest.raises(UserReplyUnavailableError) as caught:
+        request_history.persist_gateway_assistant_result(context, conversation, result)
+    assert caught.value.error_code == "USER_REPLY_UNAVAILABLE"
+    assert result.response == "" and not hasattr(result, "channel_delivery")
+    assert not context.response_path.exists()
+    assert [(row.role, row.content) for row in store.messages.recent(thread.thread_id)] == [("user", request["prompt"])]
 
 
 def test_compact_failure_keeps_its_typed_code_and_does_not_claim_data_corruption(monkeypatch):

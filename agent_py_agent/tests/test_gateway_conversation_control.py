@@ -4192,7 +4192,7 @@ def test_controls_keep_old_completed_running_claim_without_reading_terminal_hist
     assert calls == {'policies': 1, 'claims': 1, 'links': 1}
     assert control_service._durable_task_is_current(agent, active)
     assert link.task_id in control_service._session_protected_task_ids(agent.conversation_store, thread.thread_id)
-    assert control_service._named_durable_statuses(agent, paths, _scope()) == ()
+    assert control_service._named_durable_statuses(agent, _scope()) == ()
     steered = execute_gateway_conversation_control(agent, paths, _command('/btw 补充隔离测试要求'), _scope())
     assert steered.ok and steered.request_id == link.task_id
     assert [entry.message for entry in agent.conversation_store.guidance.pending('task', link.task_id)] == ['补充隔离测试要求']
