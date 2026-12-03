@@ -82,15 +82,17 @@ def _active_slice_commit(item):
     return scope if scope and scope.item is item and scope.thread_id == threading.get_ident() else None
 
 
-def commit_background_slice(operation, *, owner, watermark=None, settle=True):
+def commit_background_slice(operation, *, owner, watermark=None, settle=True, allow_stopping=False):
     """只有同代已观察的后台片接入本地提交门。"""
     if _CURRENT.get() is None:
         return operation()
-    return commit_transition_gate(operation, owner=owner, watermark=watermark, settle=settle, background_closeout=True)
+    return commit_transition_gate(operation, owner=owner, watermark=watermark, settle=settle,
+                                  background_closeout=True, allow_stopping=allow_stopping)
 
 
 def commit_transition_gate(operation: Callable[[], object], *, owner: str, watermark: object = None,
-                           settle: bool = True, background_closeout: bool = False) -> object:
+                           settle: bool = True, background_closeout: bool = False,
+                           allow_stopping: bool = False) -> object:
     """在原控制器登记同步提交责任，门关闭时在正文执行前拒绝。"""
     from ..gateway_parts.restart_service import restart_draining, restart_phase
 
@@ -111,7 +113,9 @@ def commit_transition_gate(operation: Callable[[], object], *, owner: str, water
         with control.lock:
             if item is not None and background_closeout:
                 # 已领取的原片可在可逆排空期正常收口。批准交接与提交登记互斥。
-                refused = control._restart_handoff_approved or control.stopping or item.draining or item.finished
+                # 普通停止仍可结算中断，已停放片的执行权由接班进程核收。
+                refused = (control._restart_handoff_approved or item.restart_parked or item.finished
+                           or (not allow_stopping and (control.stopping or item.draining)))
             else:
                 phase = restart_phase()["phase"]
                 refused = (control.stopping or control.restart_paused or control._restart_handoff_approved

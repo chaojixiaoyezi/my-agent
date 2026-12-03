@@ -29,7 +29,6 @@ from ..conversation.authority import conversation_transcript_is_authoritative
 from ..conversation.background_shutdown import (
     BackgroundCommitRefused,
     commit_background_slice,
-    current_slice_restart_parked,
 )
 from ..conversation.task_run_closeout import settle_terminal_task_run
 from ..runtime_db.repository import AGENT_RUN_TERMINAL_STATUSES
@@ -1287,22 +1286,26 @@ def _run_once_with_params(agent, user_prompt: str, params: RunParams, *, park: b
             raise
         # 已绑定 attempt 的所有异常入口共用原收口。换代拒绝时只保留原执行凭证。
         if params.source == "background_main_agent" and params.context_scope != "task_local":
-            if isinstance(exc, BackgroundCommitRefused):
-                if not current_slice_restart_parked():
-                    _record_runtime_turn_error(agent, params, InterruptedError("Gateway 已停止后台收口准入"))
-            elif isinstance(exc, InterruptedError):
-                _record_runtime_turn_error(agent, params, exc)
-            else:
-                try:
-                    commit_background_slice(partial(_record_runtime_turn_error, agent, params, exc),
-                                            owner=params.request_id, watermark=params.attempt_id)
-                except BackgroundCommitRefused as refused:
-                    if not current_slice_restart_parked():
-                        _record_runtime_turn_error(agent, params, InterruptedError("Gateway 已停止后台收口准入"))
-                    raise refused from None
+            _commit_background_turn_exception(agent, params, exc)
         else:
             _record_runtime_turn_error(agent, params, exc)
         raise
+
+
+def _commit_background_turn_exception(agent, params, exc):
+    """普通中断沿原尝试收口。已获准停放时，提交门保留原尝试和执行锁。"""
+    commit = partial(commit_background_slice, owner=params.request_id, watermark=params.attempt_id)
+    record = partial(_record_runtime_turn_error, agent, params)
+    if not isinstance(exc, BackgroundCommitRefused):
+        try:
+            commit(partial(record, exc), allow_stopping=isinstance(exc, InterruptedError))
+            return
+        except BackgroundCommitRefused as refused:
+            if isinstance(exc, InterruptedError):
+                raise refused from None
+            exc = refused
+    commit(partial(record, InterruptedError("Gateway 已停止后台收口准入")), allow_stopping=True)
+    raise exc from None
 
 
 def _finalize_runtime_turn(agent, params, ctx):
