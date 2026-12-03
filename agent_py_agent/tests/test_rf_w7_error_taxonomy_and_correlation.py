@@ -12,7 +12,14 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.tool_loop import tool_wait_input as wait_input
-from agent_py_agent.agent.contracts.error_taxonomy import _register_error_contracts, error_contract
+from agent_py_agent.agent.contracts.error_taxonomy import (
+    ERROR_CONTRACTS,
+    ErrorCode,
+    error_contract,
+    tool_failure_taxonomy,
+)
+from agent_py_agent.agent.contracts.errors import _DOMAIN_CONTRACTS, _build_error_contracts
+from agent_py_agent.agent.contracts.recovery import RECOVERY_ACTIONS
 from agent_py_agent.agent.conversation.background_history_seed import (
     BackgroundHistoryUnavailableError,
 )
@@ -30,22 +37,50 @@ _SOURCE = {"context": "subagents.load_root_index", "error_type": "SubagentRunInd
            "category": "runtime_error", "error_code": "INDEX_PARTIAL", "sqlite_error_code": 11}
 
 
-def test_duplicate_error_contract_rejects_whole_registration():
+@pytest.mark.parametrize("same_domain", [True, False])
+def test_duplicate_error_contract_rejects_whole_registration(same_domain):
     original = error_contract("USER_DISABLED")
     conflict = replace(original, category="state", recommended_action="change_strategy")
     other = error_contract("UNKNOWN_ERROR")
-    first, second = {original.code: original}, {other.code: other, conflict.code: conflict}
-    registry = {}
+    domains = ((original, other, conflict),) if same_domain else ((original,), (other, conflict))
 
     with pytest.raises(ValueError, match="USER_DISABLED"):
-        _register_error_contracts(registry, first, second)
-    assert registry == {}
+        _build_error_contracts(*domains)
 
-    _register_error_contracts(registry, first)
-    with pytest.raises(ValueError, match="USER_DISABLED"):
-        _register_error_contracts(registry, second)
-    assert registry == first
-    assert registry[original.code] is original
+    assert error_contract("USER_DISABLED") is original
+
+
+def test_error_catalog_matches_domain_contracts_and_public_codes():
+    codes = tool_failure_taxonomy()
+    assert codes == sorted(contract.code for domain in _DOMAIN_CONTRACTS for contract in domain)
+    assert codes == sorted(member.value for member in ErrorCode)
+    for domain in _DOMAIN_CONTRACTS:
+        for contract in domain:
+            assert ERROR_CONTRACTS[contract.code] is error_contract(ErrorCode(contract.code)) is contract
+            assert contract.recommended_action in RECOVERY_ACTIONS
+            assert contract.category and contract.recovery_hint
+
+    assert error_contract("mcp_config_invalid") is error_contract(ErrorCode.MCP_CONFIG_INVALID)
+    assert error_contract("EXTERNAL_UNREGISTERED_FAILURE") is error_contract(ErrorCode.UNKNOWN_ERROR)
+
+
+def test_emitted_mcp_configuration_error_keeps_specific_recovery():
+    from agent_py_agent.agent.tooling.mcp_client import MCPServerConfig
+    from agent_py_agent.agent.tooling.mcp_protocol import MCPError
+    from agent_py_agent.agent.tooling.runtime_contracts import ToolResult
+
+    with pytest.raises(MCPError) as failure:
+        MCPServerConfig.from_mapping("test-server", {"args": []})
+
+    receipt = ToolResult(
+        call_id="config-1", tool_name="test-server", status="failed",
+        error_code=failure.value.code, effect_outcome="not_started",
+    )
+    assert receipt.error_code == "MCP_CONFIG_INVALID"
+    assert receipt.error_category == "configuration"
+    assert receipt.recommended_action == "change_strategy"
+    assert receipt.retryable is False
+    assert "mcp_servers" in receipt.recovery_hint
 
 
 def _history_error(count=17):
