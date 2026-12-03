@@ -2,20 +2,42 @@
 # 模块用途: 防止漏接middleware或IM关闭owner分流形成管理员共享入口，只保留明确无多owner、无IM声明的单机模式。
 from __future__ import annotations
 
+from ipaddress import IPv6Address, ip_address
+
 from .manager import AuthManager
 from .middleware import AuthMiddleware
 
 
-# LLM: 错误只带固定结构码/原因，不回显配置值、credential、私人路径；调用方必须在恢复/线程/网络副作用前拒绝。
-# 类用途: 表示认证或owner部署配置不能满足当前多用户、IM与原中间件的隔离要求。
 class AuthConfigurationError(RuntimeError):
+    """认证或 owner 部署配置不安全，诊断只包含固定文案。"""
+
     error_code = 'AUTH_CONFIGURATION_UNSAFE'
 
-    # LLM: reason只由本模块结构化配置事实产生，不能把任意模型或供应商正文塞进诊断。
-    # 函数用途: 保存可观察原因并告诉管理员应启用认证或使用真正的本机单用户模式。
-    def __init__(self, reason_code: str):
+    def __init__(self, reason_code: str, message: str):
         self.reason_code = reason_code
-        super().__init__('Gateway配置不可安全启动（AUTH_CONFIGURATION_UNSAFE）。请启用认证并保持中间件一致；IM通道还须启用多owner隔离。纯本机单用户模式须关闭多owner并移除IM通道声明。')
+        super().__init__(f'Gateway 配置不可安全启动（{self.error_code} / {reason_code}）。{message}')
+
+
+def _is_loopback_host(host: str) -> bool:
+    name = (host or '').strip().lower().strip('[]')
+    if name == 'localhost':
+        return True
+    try:
+        address = ip_address(name)
+    except ValueError:
+        return False
+    if isinstance(address, IPv6Address) and address.ipv4_mapped is not None:
+        return address.ipv4_mapped.is_loopback
+    return address.is_loopback
+
+
+def validate_gateway_auth_listener(bind_host: str, *, auth_enabled: bool) -> None:
+    """校验配置候选或真实 HTTP 监听地址。"""
+    if not auth_enabled and not _is_loopback_host(bind_host):
+        raise AuthConfigurationError(
+            'nonloopback_without_auth',
+            '非回环 HTTP 监听要求 auth_enabled: true。纯本机单用户部署可将 gateway_bind_host 设为 127.0.0.1。',
+        )
 
 
 # LLM: 仅字面False表示明确关闭认证，缺配置默认保护；声明与当前凭据可用性分离，不解析消息或解引用secret。
@@ -30,14 +52,27 @@ def validate_gateway_auth_configuration(config: object, middleware: AuthMiddlewa
               'qq_app_id', 'qq_app_secret')
     declared_im = any(str(getattr(config, field, '') or '').strip() for field in fields)
     if declared_im and not scoped:
-        raise AuthConfigurationError('im_without_owner_scoping')
+        raise AuthConfigurationError(
+            'im_without_owner_scoping',
+            '已声明 IM 通道。请启用 gateway_per_user_owner_scoping，或移除 IM 通道声明。',
+        )
     if not enabled:
         if scope_value is not False:
-            raise AuthConfigurationError('multiowner_without_auth')
+            raise AuthConfigurationError(
+                'multiowner_without_auth',
+                '多 owner 隔离要求 auth_enabled: true。纯本机单用户部署须关闭多 owner 隔离并移除 IM 通道声明。',
+            )
         return False
     if middleware is not None and not bool(getattr(middleware.auth_manager, 'auth_enabled', True)):
-        raise AuthConfigurationError('middleware_disabled')
+        raise AuthConfigurationError('middleware_disabled', '请为 auth_enabled: true 装配已启用鉴权的中间件。')
     return True
+
+
+def validate_configured_gateway_auth(config: object) -> None:
+    """按配置预检鉴权和已启用的 HTTP 监听，监听关闭时不检查绑定地址。"""
+    auth_enabled = validate_gateway_auth_configuration(config)
+    if (getattr(config, 'gateway_port', 0) or 0) > 0:
+        validate_gateway_auth_listener(getattr(config, 'gateway_bind_host', '127.0.0.1'), auth_enabled=auth_enabled)
 
 
 # LLM: 原CLI构造点传入同一可热刷配置及兼容flag；middleware逐请求读取身份要求，角色、部署token与G1绑定不变。

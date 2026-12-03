@@ -31,7 +31,11 @@ from pathlib import Path
 from socketserver import _SocketWriter
 from typing import TYPE_CHECKING, Any
 
-from ..auth.configuration import build_gateway_auth_middleware, validate_gateway_auth_configuration
+from ..auth.configuration import (
+    build_gateway_auth_middleware,
+    validate_gateway_auth_configuration,
+    validate_gateway_auth_listener,
+)
 from ..auth.middleware import compatible_gateway_headers, require_trusted_source
 from ..common import hot_json
 from ..common.cancellation import (
@@ -109,12 +113,8 @@ class GatewayHTTPServerParams:
     cross_channel: CrossChannelSession | None = None
     admin_query: AdminCrossChannelQuery | None = None
     auth_middleware: AuthMiddleware | None = None
-    bind_host: str = "127.0.0.1"  # 默认仅本机可达;暴露到网络须配鉴权(见 _guard_network_exposure)
+    bind_host: str = "127.0.0.1"  # 默认仅本机可达，非回环地址须配鉴权。
     agent: SimpleAgent | None = None
-
-
-# 回环地址:仅本机可达。空串/0.0.0.0/::/LAN IP 一律判非回环(=暴露到网络,须鉴权)。默认仅监听回环地址。
-_LOOPBACK_HOSTS = frozenset({"127.0.0.1", "localhost", "::1", "::ffff:127.0.0.1"})
 
 
 _CLIENT_DISCONNECT_ERRNOS = frozenset({
@@ -122,11 +122,6 @@ _CLIENT_DISCONNECT_ERRNOS = frozenset({
     errno.ECONNABORTED,
     errno.ECONNRESET,
 })
-
-
-def _is_loopback_host(host: str) -> bool:
-    h = (host or "").strip().lower().strip("[]")
-    return h in _LOOPBACK_HOSTS or h.startswith("127.")
 
 
 # LLM: Only socket-close errno values qualify as routine client departure.
@@ -558,19 +553,11 @@ class GatewayHTTPServer:
 
         self.plugin_host = HostTransport(build_gateway_host_composition(self, paths))
 
-    def _guard_network_exposure(self) -> None:
-        """fail-closed:绑非 loopback(暴露到网络)却没接鉴权中间件时拒绝启动,杜绝未认证远程入口。"""
-        if not _is_loopback_host(self.bind_host) and self.auth_middleware is None:
-            raise RuntimeError(
-                f"网关拒绝启动:bind_host={self.bind_host!r} 非回环(暴露到网络)却未配置鉴权。"
-                "请置 auth_enabled=True,或把 gateway_bind_host 设回 127.0.0.1。"
-            )
-
     # LLM: 唯一监听启动点，原认证配置/依赖、暴露及G1检查先于bind/全局指针；漏middleware自动保护，不安全部署拒绝，
     #   拒绝发生在设置全局指针与 bind 之前；停机不删凭据。
     def start(self) -> None:
         self._prepare_authentication()
-        self._guard_network_exposure()  # fail-closed 必须先于任何全局副作用(拒绝时不污染 _server_instance)
+        validate_gateway_auth_listener(self.bind_host, auth_enabled=self.auth_middleware is not None)
         self._prepare_local_credential()
         global _server_instance
         _server_instance = self

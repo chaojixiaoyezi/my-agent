@@ -529,8 +529,8 @@ tui_follow_gateway_upgrade: true
 user_id: "admin"
 
 # 多租户鉴权配置
-# 是否启用 Gateway 鉴权，默认开启。关闭要求多 owner 隔离关闭且没有 IM 配置。
-# 由部署者修改；在未装配鉴权中间件的 Gateway 上启用鉴权需要重启。
+# 是否启用 Gateway 鉴权，默认开启。关闭要求多 owner 隔离关闭、没有 IM 配置，并且 HTTP 仅监听回环或关闭。
+# 由部署者修改；启用或关闭鉴权均需重启 Gateway。
 auth_enabled: true
 # 外部通道里被当作管理员的那个用户 ID。
 # 只有当你希望某个人在外部通道里也拥有管理员权限时，才需要改成那个人的用户 ID；留空会回落到内置的默认用户名。

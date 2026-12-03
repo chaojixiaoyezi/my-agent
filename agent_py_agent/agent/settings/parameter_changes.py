@@ -391,13 +391,13 @@ def _effective(path: Path, key: str) -> object:
 
     # S5-A：容量键比对“请求值”（auto 或显式整数）；生效值随宿主而变，由 /status 与 applied 回执给出。
     config = load_config(path)
-    if key in AUTH_LIVE_SWITCH_KEYS:
-        from ..auth.configuration import AuthConfigurationError, validate_gateway_auth_configuration
+    if key == "auth_enabled" or key in AUTH_LIVE_SWITCH_KEYS:
+        from ..auth.configuration import AuthConfigurationError, validate_configured_gateway_auth
 
         try:
-            validate_gateway_auth_configuration(config)
+            validate_configured_gateway_auth(config)
         except AuthConfigurationError as error:
-            raise ParameterChangeError(error.error_code, f"{error.reason_code}。{error}") from error
+            raise ParameterChangeError(error.error_code, f"{error} 此次变更未提交，原配置和台账保留。") from error
     return requested_capacity_value(config, key)
 
 

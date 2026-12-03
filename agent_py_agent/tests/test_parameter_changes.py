@@ -230,7 +230,37 @@ def test_cli_auth_combination_is_checked_before_write(tmp_path, capsys):
     assert not changes.ledger_path(path).exists()
 
 
-def test_auth_effect_requires_middleware_even_after_deployment_write(tmp_path, monkeypatch):
+def test_cli_auth_disable_refuses_nonloopback_listener_without_changing_config_or_ledger(tmp_path, capsys):
+    from agent_py_agent.cli.parser import main
+
+    path = _user(tmp_path, "auth_enabled: true\ngateway_per_user_owner_scoping: false\ngateway_bind_host: 0.0.0.0\n")
+    assert main(["--config", str(path), "config", "set", "auth_enabled", "true"]) == 0
+    ledger = changes.ledger_path(path)
+    before, history_before = path.read_bytes(), ledger.read_bytes()
+    capsys.readouterr()
+
+    assert main(["--config", str(path), "config", "set", "auth_enabled", "false"]) == 1
+    output = capsys.readouterr().out
+    assert "AUTH_CONFIGURATION_UNSAFE" in output
+    assert "nonloopback_without_auth" in output
+    assert "此次变更未提交，原配置和台账保留" in output
+    assert (path.read_bytes(), ledger.read_bytes()) == (before, history_before)
+    assert load_config(path).auth_enabled is True
+
+
+def test_cli_auth_disable_with_http_listener_disabled_is_allowed(tmp_path):
+    from agent_py_agent.cli.parser import main
+
+    path = _user(tmp_path, "auth_enabled: true\ngateway_per_user_owner_scoping: false\n"
+                           "gateway_bind_host: 0.0.0.0\ngateway_port: 0\n")
+
+    assert main(["--config", str(path), "config", "set", "auth_enabled", "false"]) == 0
+    config = load_config(path)
+    assert config.gateway_port == 0
+    assert config.auth_enabled is False
+
+
+def test_auth_effect_is_restart_even_after_pipeline_becomes_present(tmp_path, monkeypatch):
     from threading import Event
 
     from agent_py_agent.agent.settings import live_switches
@@ -242,14 +272,13 @@ def test_auth_effect_requires_middleware_even_after_deployment_write(tmp_path, m
     with changes.cli_deployment_write_scope():
         report = _set(path, 'auth_enabled', True)
     assert report['ok'] and report['written_value_matches']
-    assert report['effect_when'] == 'auth_pipeline' and '重启 Gateway' in report['effect_text']
+    assert report['effect_when'] == 'restart_gateway' and '重启 Gateway' in report['effect_text']
     assert changes.parameter_registry()['auth_enabled'].effect == report['effect_when']
     assert load_config(path).auth_enabled is True
     assert running.auth_enabled is False
-    assert any('auth_pipeline_missing' in warning for warning in running.config_warnings)
     live_switches.note_auth_pipeline_present()
-    assert 'auth_enabled' in live_switches.refresh_live_switches(running)
-    assert running.auth_enabled is True
+    assert 'auth_enabled' not in live_switches.refresh_live_switches(running, force=True)
+    assert running.auth_enabled is False
 
 
 def test_all_config_transactions_apply_live_changes_to_bound_copies(tmp_path):

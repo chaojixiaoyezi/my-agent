@@ -655,14 +655,13 @@ def _settle(binding: _ConfigBinding, snapshot: _LiveSnapshot) -> None:
     binding.pending_revision = snapshot.generation
 
 
-# LLM: 认证与边缘身份开关作为一组校验，既核新文件，也核 owner 覆盖后的实际组合；错误仅投影固定原因，不回显凭据。
-# 函数用途: 拒绝不安全的认证变化，并返回去重用的告警。
 def _auth_warning(fresh, candidate) -> str | None:
-    from ..auth.configuration import AuthConfigurationError, validate_gateway_auth_configuration
+    """验证文件内容和热更新后的组合，运行中的 auth_enabled 沿用启动值。"""
+    from ..auth.configuration import AuthConfigurationError, validate_configured_gateway_auth
 
     try:
-        validate_gateway_auth_configuration(fresh)
-        validate_gateway_auth_configuration(candidate)
+        validate_configured_gateway_auth(fresh)
+        validate_configured_gateway_auth(candidate)
     except AuthConfigurationError as exc:
         return f"live config auth update rejected: {exc.reason_code}"
     if not _AUTH_PIPELINE_PRESENT.is_set():

@@ -92,7 +92,7 @@ def test_replace_override_and_unregistered_managed_owner_stay_isolated(tmp_path)
         assert managed.enable_tools is True
 
 
-def test_auth_validation_keeps_last_good_trio_and_deduplicates_warning(tmp_path):
+def test_auth_validation_keeps_last_good_identity_options_and_deduplicates_warning(tmp_path):
     path, config = _config(tmp_path)
     live.note_auth_pipeline_present()
     live.register_live_config(config)
@@ -107,18 +107,30 @@ def test_auth_validation_keeps_last_good_trio_and_deduplicates_warning(tmp_path)
     assert len(config.config_warnings) == 1
 
 
-def test_enabling_auth_without_pipeline_is_rejected_then_retried_after_pipeline_arrives(tmp_path):
-    path, config = _config(tmp_path, "auth_enabled: false\ngateway_per_user_owner_scoping: false\n")
+def test_identity_options_resume_after_pipeline_arrives(tmp_path):
+    path, config = _config(tmp_path)
     live.register_live_config(config)
-    _write(path, "auth_enabled: true\ngateway_per_user_owner_scoping: true\nadmin_channel_identity_enabled: false\n")
+    _write(path, "gateway_per_user_owner_scoping: false\nadmin_channel_identity_enabled: false\n")
     live.refresh_live_switches(config)
-    assert config.auth_enabled is False and config.gateway_per_user_owner_scoping is False
+    assert config.auth_enabled is True and config.gateway_per_user_owner_scoping is True
     assert config.admin_channel_identity_enabled is True
     assert len(config.config_warnings) == 1
     live.note_auth_pipeline_present()
-    assert "auth_enabled" in live.refresh_live_switches(config)
-    assert config.auth_enabled is True and config.gateway_per_user_owner_scoping is True
+    assert "gateway_per_user_owner_scoping" in live.refresh_live_switches(config)
+    assert config.auth_enabled is True and config.gateway_per_user_owner_scoping is False
     assert config.admin_channel_identity_enabled is False
+
+
+def test_owner_isolation_waits_for_pending_auth_restart_even_with_pipeline_flag(tmp_path):
+    path, config = _config(tmp_path, "auth_enabled: false\ngateway_per_user_owner_scoping: false\n")
+    live.register_live_config(config)
+    live.note_auth_pipeline_present()
+    _write(path, "auth_enabled: true\ngateway_per_user_owner_scoping: true\n")
+    assert not live.refresh_live_switches(config)
+    assert config.auth_enabled is config.gateway_per_user_owner_scoping is False
+    assert any("multiowner_without_auth" in warning for warning in config.config_warnings)
+    restarted = load_config(path)
+    assert restarted.auth_enabled is restarted.gateway_per_user_owner_scoping is True
 
 
 def test_memory_mirror_normalizes_without_changing_local_numeric_overrides(tmp_path, monkeypatch):
@@ -293,14 +305,12 @@ def test_capability_unchanged_snapshot_uses_one_stat_and_no_read(tmp_path, monke
     assert calls == [path]
 
 
-def test_auth_manager_bound_config_is_live_and_legacy_setter_still_works(tmp_path):
+def test_auth_manager_bound_config_uses_startup_value_and_legacy_setter_still_works(tmp_path):
     path, config = _config(tmp_path)
     manager = AuthManager(config=config)
     live.register_live_config(config)
     _write(path, "auth_enabled: false\ngateway_per_user_owner_scoping: false\n")
-    assert manager.authenticate("chat", "other").can_access_all_users is True
-    assert manager.auth_enabled is False
-    _write(path, "auth_enabled: true\ngateway_per_user_owner_scoping: true\n")
+    assert manager.authenticate("chat", "other").can_access_all_users is False
     assert manager.authorize(SimpleNamespace(can=lambda action: False), "READ") is False
     assert manager.auth_enabled is True
     legacy = AuthManager(auth_enabled=False)

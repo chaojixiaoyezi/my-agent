@@ -228,11 +228,14 @@ def test_live_registry_effects_follow_the_schema_and_source():
                 assert registry[item.name].effect == item.metadata["effect"]
     assert expected_live == LIVE_SWITCH_KEYS
     assert {
-        "auth_enabled", "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
+        "gateway_per_user_owner_scoping", "admin_channel_identity_enabled",
         "gateway_edge_identity_required",
     } == AUTH_LIVE_SWITCH_KEYS
     assert all(registry[key].effect == "auth_pipeline" and not registry[key].user_editable
                for key in AUTH_LIVE_SWITCH_KEYS)
+    assert registry["auth_enabled"].effect == "restart_gateway"
+    assert not registry["auth_enabled"].user_editable
+    assert "auth_enabled" not in LIVE_SWITCH_KEYS
 
 
 def test_removed_cli_audit_setting_has_no_range_projection():

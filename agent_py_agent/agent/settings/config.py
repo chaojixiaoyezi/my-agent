@@ -1709,10 +1709,9 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
     auth_enabled: bool = field(
         default=True,
         metadata={
-            "effect": 'auth_pipeline',
+            "effect": 'restart_gateway',
             "deployment": True,
             "cli_deployment_write": True,
-            "live": True,
         },
     )
     admin_user_id: str = field(default="admin", metadata={"deployment": True})

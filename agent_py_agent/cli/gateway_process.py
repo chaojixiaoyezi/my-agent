@@ -36,7 +36,7 @@ from pathlib import Path
 
 from ..agent.auth.configuration import (
     AuthConfigurationError,
-    validate_gateway_auth_configuration,
+    validate_configured_gateway_auth,
 )
 from ..agent.auth.configuration import (
     build_gateway_auth_middleware as _build_gateway_auth_middleware,
@@ -1684,7 +1684,7 @@ def cmd_gateway_start(args) -> int:
 def _preflight_required_local_credential(agent) -> None:
     from ..agent.gateway_parts.local_client_token import LocalClientCredentialError
 
-    validate_gateway_auth_configuration(getattr(agent, "config", None))
+    validate_configured_gateway_auth(getattr(agent, "config", None))
     try:
         prepare_local_client_credential(agent)
     except LocalClientCredentialError as exc:

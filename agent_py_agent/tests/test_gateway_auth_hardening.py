@@ -15,6 +15,7 @@ from pathlib import Path
 
 import pytest
 
+from agent_py_agent.agent.auth.configuration import AuthConfigurationError, _is_loopback_host
 from agent_py_agent.agent.auth.manager import AuthManager
 from agent_py_agent.agent.auth.middleware import AuthMiddleware
 from agent_py_agent.agent.core import SimpleAgent
@@ -25,7 +26,6 @@ from agent_py_agent.agent.gateway_parts.daemon_control import write_pid_record
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
-    _is_loopback_host,
 )
 from agent_py_agent.agent.settings import AgentConfig
 
@@ -79,9 +79,11 @@ def _post(port: int, path: str, headers: dict | None = None, body: dict | None =
 
 def test_is_loopback_host_classification() -> None:
     assert _is_loopback_host("127.0.0.1") and _is_loopback_host("localhost") and _is_loopback_host("::1")
+    assert _is_loopback_host("127.0.0.2") and _is_loopback_host("::ffff:127.0.0.1")
     assert not _is_loopback_host("")  # 空 = 通配 = 暴露
     assert not _is_loopback_host("0.0.0.0")
     assert not _is_loopback_host("192.168.1.5")
+    assert not _is_loopback_host("127.example.invalid")
 
 
 def test_default_bind_is_loopback(tmp_path) -> None:
@@ -107,8 +109,10 @@ def test_gateway_server_absorbs_multi_tui_reconnect_bursts() -> None:
 
 def test_refuse_nonloopback_without_auth(tmp_path) -> None:
     server = GatewayHTTPServer(_free_port(), _Paths(tmp_path), params=GatewayHTTPServerParams(bind_host="0.0.0.0"))
-    with pytest.raises(RuntimeError, match="拒绝启动|鉴权"):
-        server.start()  # fail-closed:暴露到网络却无鉴权 → 拒绝启动
+    with pytest.raises(AuthConfigurationError) as failure:
+        server.start()
+    assert failure.value.reason_code == "nonloopback_without_auth"
+    assert server.server is None
     server.stop()  # 守卫在建 server 前抛,stop 安全无副作用
 
 
