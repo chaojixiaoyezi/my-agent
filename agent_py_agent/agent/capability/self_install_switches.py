@@ -8,7 +8,7 @@ from __future__ import annotations
 
 from dataclasses import dataclass
 
-from ..settings.parameter_metadata import metadata_keys
+from ..settings.config_field_metadata import metadata_keys
 from .config import CapabilityConfig
 from .runtime_config_models import CapabilityConfigSnapshot
 from .runtime_config_reload import (

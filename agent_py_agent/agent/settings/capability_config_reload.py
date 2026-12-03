@@ -19,7 +19,7 @@ from .capability_config import (
     load_capability_config_report,
 )
 from .capability_config_models import CapabilityConfigReloadResult, CapabilityConfigSnapshot
-from .parameter_metadata import metadata_keys
+from .config_field_metadata import metadata_keys
 
 _LEGACY_WARNING_CACHE: OrderedDict[tuple, str | None] = OrderedDict()
 _LEGACY_WARNING_CACHE_LOCK = threading.RLock()

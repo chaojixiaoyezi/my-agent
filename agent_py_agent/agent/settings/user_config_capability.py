@@ -17,6 +17,11 @@ from urllib.parse import urlsplit, urlunsplit
 
 from .capability_config import CapabilityConfig
 from .config import AgentConfig
+from .config_field_metadata import (
+    FEISHU_LOGIN_USERNAME_POLICIES as FEISHU_LOGIN_USERNAME_POLICIES,
+)
+from .config_field_metadata import _non_negative_numbers as _non_negative_numbers
+from .config_field_metadata import is_credential_key, metadata_keys
 from .config_io import load_simple_yaml
 from .netns_egress_config import (
     NETNS_DEPLOYMENT_KEYS,
@@ -24,11 +29,6 @@ from .netns_egress_config import (
     NetnsEgressConfigError,
     netns_env_source,
 )
-from .parameter_metadata import (
-    FEISHU_LOGIN_USERNAME_POLICIES as FEISHU_LOGIN_USERNAME_POLICIES,
-)
-from .parameter_metadata import _non_negative_numbers as _non_negative_numbers
-from .parameter_metadata import is_credential_key, metadata_keys
 
 # 生效时机（如实报告，不夸大）
 EFFECT_NEXT_SESSION = "next_session"

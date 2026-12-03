@@ -13,8 +13,8 @@ from types import MappingProxyType
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from .capability_config import CapabilityConfig
 from .config import AgentConfig, load_config, normalize_agent_memory_config
+from .config_field_metadata import metadata_keys
 from .memory import MemorySettings
-from .parameter_metadata import metadata_keys
 from .runtime_guard_config import RuntimeGuardPolicy, runtime_guard_policy
 
 _MISSING = object()

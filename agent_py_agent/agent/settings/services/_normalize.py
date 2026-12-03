@@ -20,6 +20,7 @@ from functools import cache
 
 from ...backends.sampling import validate_top_p
 from ...path_access_policy import normalize_path_access_mode
+from ..config_field_metadata import field_metadata, is_credential_key, normalized_bounds
 from ..defaults import default_agent_config
 from ..model_provider_schema import ModelProfileError, parse_temperature
 from ..netns_egress_config import (
@@ -30,7 +31,6 @@ from ..netns_egress_config import (
     parse_netns_setting_text,
     validate_netns_setting,
 )
-from ..parameter_metadata import field_metadata, is_credential_key, normalized_bounds
 from ._coercion import CoercionService
 
 # ---------------------------------------------------------------------------

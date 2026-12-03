@@ -29,10 +29,11 @@ from ..common.capacity_profile import (
 from .capability_config import CapabilityConfig
 from .capability_config_reload import DEPLOYMENT_CAPABILITY_KEYS
 from .config import NEW_OWNER_NETWORK_TEMPLATE_KEYS, AgentConfig
+from .config_field_metadata import metadata_keys
 from .config_io import yaml_trailing_comment
 from .defaults import config_value_or_default, effective_max_output_tokens
 from .netns_egress_config import NETNS_DEPLOYMENT_KEYS, NetnsEgressConfig, NetnsEgressConfigError
-from .parameter_metadata import _range_text, field_readers, metadata_keys, ranges, unit_for_key
+from .parameter_metadata import _range_text, field_readers, ranges, unit_for_key
 from .user_config_capability import (
     BOUNDARY_KEYS,
     EFFECT_GATEWAY_RESTART,

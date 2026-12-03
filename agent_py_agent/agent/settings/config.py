@@ -40,6 +40,18 @@ from ..path_access_policy import (
 )
 from ._memory_coercion import COMPACT_RECOVERY_PERCENT_RANGE
 from .config_diagnostics import ConfigParseDiagnostic
+from .config_field_metadata import (
+    FEISHU_LOGIN_USERNAME_POLICIES,
+    _choice,
+    _int_within,
+    _non_empty_text,
+    _non_negative_int,
+    _non_negative_numbers,
+    _percent_within,
+    _pool_capacity_within,
+    _positive_int,
+    metadata_keys,
+)
 from .config_io import format_config_parse_diagnostic, load_simple_yaml, parse_scalar
 from .config_sources import (
     INTERNAL_RUNTIME_CONFIG_FIELDS,
@@ -60,18 +72,6 @@ from .normalize import (
     _coerce_float_config,
     _coerce_int_config,
     normalize_agent_config,
-)
-from .parameter_metadata import (
-    FEISHU_LOGIN_USERNAME_POLICIES,
-    _choice,
-    _int_within,
-    _non_empty_text,
-    _non_negative_int,
-    _non_negative_numbers,
-    _percent_within,
-    _pool_capacity_within,
-    _positive_int,
-    metadata_keys,
 )
 
 # 后台资源报告每轮最多读入的已终结工作流运行条数。

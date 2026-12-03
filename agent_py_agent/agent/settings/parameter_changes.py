@@ -27,6 +27,7 @@ from ..common.json_io import (
     write_private_text_file_atomic_unlocked,
 )
 from .config import AgentConfig
+from .config_field_metadata import metadata_keys
 from .config_io import (
     parse_scalar,
     render_config_change,
@@ -39,7 +40,6 @@ from .live_switches import (
     live_config_write_scope,
     refresh_live_switches,
 )
-from .parameter_metadata import metadata_keys
 from .parameter_registry import (
     SOURCE_AGENT,
     SOURCE_CAPABILITY,
