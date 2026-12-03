@@ -10,7 +10,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import ExitStack
 from pathlib import Path
-from threading import Event
+from threading import Event, get_ident
 from types import SimpleNamespace
 
 import pytest
@@ -174,45 +174,61 @@ def test_script_cleanup_timeout_and_visible_group_are_never_confirmed(monkeypatc
 
 @pytest.mark.skipif(os.name != 'posix', reason='POSIX descriptor witness')
 def test_projection_fd_probes_do_not_scale_and_replacement_fails_closed(tmp_path, monkeypatch):
-    probes, fstat = [], os.fstat
+    from agent_py_agent.agent.io import sqlite_pool
+
+    path = tmp_path / 'data/f05.sqlite'
+    connect, fstat = sqlite_pool.open_budgeted_sqlite, os.fstat
+    test_thread = get_ident()
+    low_fd_counts, high_fd_counts = [], []
+    attempts = low_fd_counts
+
+    def observed_open(file, *args, before_connect=None, **kwargs):
+        if file != path or get_ident() != test_thread:
+            return connect(file, *args, before_connect=before_connect, **kwargs)
+
+        def start_attempt():
+            attempts.append(0)
+            before_connect()
+
+        return connect(file, *args, before_connect=start_attempt, **kwargs)
 
     def count(fd):
-        probes.append(fd)
+        if get_ident() == test_thread:
+            attempts[-1] += 1
         return fstat(fd)
 
     class ProjectionOS:
         def __getattr__(self, name):
             return count if name == 'fstat' else getattr(os, name)
 
-    monkeypatch.setattr(run_list_index, 'os', ProjectionOS())
-    with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
-        conn.execute('CREATE TABLE observations (value TEXT)')
-    assert len(probes) <= 18
-    with ExitStack() as stack:
-        for _ in range(256):
-            stack.enter_context(open(os.devnull, 'rb'))
-        probes.clear()
-        with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
-            conn.execute('INSERT INTO observations VALUES (?)', ('one',))
-        # 两次父目录校验和打开前后各八个 FD 槽，VFS 复用与环境 FD 数不改变上界。
-        assert len(probes) <= 18
+    with monkeypatch.context() as patched:
+        patched.setattr(run_list_index, 'os', ProjectionOS())
+        patched.setattr(sqlite_pool, 'open_budgeted_sqlite', observed_open)
+        with run_list_index.index_connection(tmp_path, path.name) as conn:
+            conn.execute('CREATE TABLE observations (value TEXT)')
+        with ExitStack() as stack:
+            for _ in range(256):
+                stack.enter_context(open(os.devnull, 'rb'))
+            attempts = high_fd_counts
+            with run_list_index.index_connection(tmp_path, path.name) as conn:
+                conn.execute('INSERT INTO observations VALUES (?)', ('one',))
+
+    # 每次真实打开最多两次父目录校验与打开前后各八个 FD 槽，目录变动只触发有界重开。
+    for counts in (low_fd_counts, high_fd_counts):
+        assert 1 <= len(counts) <= 3, counts
+        assert all(0 < count <= 18 for count in counts), counts
 
     with monkeypatch.context() as patched:
         patched.setattr(run_list_index, 'lowest_free_descriptor', lambda: None)
         with run_list_index.index_connection(tmp_path, 'f05.sqlite') as conn:
             assert conn.execute('SELECT value FROM observations').fetchone()[0] == 'one'
 
-    path = tmp_path / 'data/f05.sqlite'
     alias = path.with_suffix('.hardlink')
     os.link(path, alias)
     with pytest.raises(ValueError, match='链接'):
         with run_list_index.index_connection(tmp_path, path.name):
             pytest.fail('hardlink opened')
     alias.unlink()
-
-    from agent_py_agent.agent.io import sqlite_pool
-
-    connect = sqlite_pool.open_budgeted_sqlite
 
     def substituted(file, target, *, before_connect, **kwargs):
         alternate = path.with_suffix('.old')
