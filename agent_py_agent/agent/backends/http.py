@@ -24,12 +24,24 @@ from ..common import hot_json
 from ..common.fast_dataclass import fast_replace
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import wait_interruptibly
-from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice, ToolProtocolSnapshot
+from ..tooling.runtime_contracts import (
+    ProviderToolCapability,
+    ToolCapabilityStatus,
+    ToolChoice,
+    ToolProtocolSnapshot,
+)
 from . import gateway_helpers
-from .base import BackendOptions, BaseBackend, ProviderRequestOptions, _utc_now_iso
+from .base import (
+    BackendOptions,
+    BaseBackend,
+    ProviderOffListToolRejected,
+    ProviderRequestOptions,
+    _utc_now_iso,
+)
 from .errors import (
     ProviderConfigurationError,
     ProviderRecoverableError,
+    ProviderRequestRejectedError,
 )
 from .gateway_helpers import (
     GatewayRequest,
@@ -487,6 +499,23 @@ def invalidate_capability_probe_memo(
         backend._provider_tool_capability_cache = None
         backend._provider_tool_capability_memo_key = None
         backend._provider_tool_capability_miss_reason = None
+
+
+def _off_list_request_rejection(exc: ProviderConfigurationError, payload: dict) -> ProviderOffListToolRejected | None:
+    if not isinstance(exc, ProviderRequestRejectedError) or exc.status_code not in (400, 422):
+        return None
+    provider = exc.details.get("provider_error") if is_mapping(exc.details) else None
+    error = provider.get("error") if is_mapping(provider) else None
+    if (not is_mapping(error) or error.get("schema") != "native_off_list_tool_rejection.v1"
+            or error.get("code") != "OFF_LIST_TOOL_REJECTED" or error.get("side_effect_state") != "not_started"):
+        return None
+    name = error.get("tool_name")
+    if not isinstance(name, str) or not name or len(name) > 256 or name != name.strip() or not payload.get("tools"):
+        return None
+    for descriptor in payload["tools"]:
+        if descriptor.get("function", descriptor).get("name") == name:
+            return None
+    return ProviderOffListToolRejected(name, status_code=exc.status_code)
 
 
 def _http_rejection_reason(exc: BaseException, request_body: object = None) -> str:
@@ -1069,15 +1098,60 @@ class HttpBackend(BaseBackend):
         finally:
             self._provider_tool_capability_lock.release()
 
+    def bind_native_schema_evidence(
+        self, *, shallow_schema: ToolCapabilityStatus, off_list_calls: ToolCapabilityStatus,
+        strict: bool, evidence: str,
+    ) -> None:
+        """绑定由部署验证的明确证据。普通原生探针不得调用此入口。"""
+        key = _capability_probe_key(self)
+        generation = _probe_revocation_generation(key[-1])
+        dialect = self.native_schema_dialect
+        if dialect not in {"messages", "chat"}:
+            raise ValueError("native schema evidence requires a Messages or Chat adapter")
+        proof = ProviderToolCapability(
+            self.name, key[1], key[2], key[3], True, "deployment_verification",
+            schema_dialect=dialect, strict_schema=strict, shallow_schema=shallow_schema,
+            off_list_calls=off_list_calls, schema_evidence=evidence,
+        )
+        with _capability_probe_lock:
+            self._native_schema_evidence = (key, generation, _capability_probe_generation, proof)
+
+    def native_schema_evidence_is_current(self, capability: ProviderToolCapability) -> bool:
+        key = _capability_probe_key(self)
+        generation = _probe_revocation_generation(key[-1])
+        with _capability_probe_lock:
+            attachment = getattr(self, "_native_schema_evidence", None)
+            if (attachment is None or attachment[:3] != (key, generation, _capability_probe_generation)
+                    or not _probe_generation_current_locked(generation)):
+                return False
+            proof = attachment[3]
+            return (capability.schema_dialect, capability.strict_schema, capability.shallow_schema,
+                    capability.off_list_calls, capability.schema_evidence) == (
+                       proof.schema_dialect, proof.strict_schema, proof.shallow_schema,
+                       proof.off_list_calls, proof.schema_evidence)
+
     def probe_tool_protocol_snapshot(self, *, run_id: str) -> ToolProtocolSnapshot | ProviderToolCapability:
-        """在同一代次检查下冻结 HTTP 探测结论。"""
-        generation = _probe_revocation_generation(_credential_fingerprint(self))
+        """以同一端点、传输和代次冻结原生探针及独立部署证明。"""
+        key = _capability_probe_key(self)
+        generation = _probe_revocation_generation(key[-1])
         capability = self.probe_tool_capability()
         if not isinstance(capability, ProviderToolCapability) or not capability.native_supported:
             return capability
+        current_key = _capability_probe_key(self)
         with _capability_probe_lock:
-            if not _probe_generation_current_locked(generation):
-                return fast_replace(capability, native_supported=False, evidence="probe_revocation_generation_changed")
+            if key != current_key or not _probe_generation_current_locked(generation):
+                return fast_replace(capability, native_supported=False, evidence="probe_revocation_generation_changed",
+                                    shallow_schema="unknown", off_list_calls="unknown", schema_evidence="")
+            attachment = getattr(self, "_native_schema_evidence", None)
+            if attachment is not None and attachment[:3] == (key, generation, _capability_probe_generation):
+                proof = attachment[3]
+                capability = fast_replace(capability, schema_dialect=proof.schema_dialect,
+                                          strict_schema=proof.strict_schema, shallow_schema=proof.shallow_schema,
+                                          off_list_calls=proof.off_list_calls, schema_evidence=proof.schema_evidence)
+            else:
+                capability = fast_replace(capability, schema_dialect=self.native_schema_dialect,
+                                          strict_schema=False, shallow_schema="unknown", off_list_calls="unknown",
+                                          schema_evidence="")
             return ToolProtocolSnapshot(run_id, "native", capability)
 
     # LLM: Caller holds `_provider_tool_capability_lock`; probe the ordinary auto tool-choice
@@ -1211,6 +1285,8 @@ class HttpBackend(BaseBackend):
                 options=StreamCallOptions(total_deadline_seconds=total_deadline_seconds),
             ))
         except ProviderConfigurationError as exc:
+            if not _physical_probe_marker.get() and (rejection := _off_list_request_rejection(exc, payload)):
+                raise rejection from exc
             self._invalidate_memo_on_http_rejection(exc, payload)
             raise
 
@@ -1321,6 +1397,7 @@ class HttpBackend(BaseBackend):
         options: StreamCallOptions | None = None,
     ) -> list[str]:
         """Send a streaming request and collect all data lines."""
+        started = False
         try:
             request = self._with_post_ttft_limit(
                 self._gateway_request(
@@ -1334,8 +1411,14 @@ class HttpBackend(BaseBackend):
                 if post_stream is gateway_helpers.post_stream
                 else iter(post_stream(request))
             )
-            return list(self._iter_post_ttft_guarded_stream(source, path=path))
+            lines = []
+            for line in self._iter_post_ttft_guarded_stream(source, path=path):
+                started = True
+                lines.append(line)
+            return lines
         except ProviderConfigurationError as exc:
+            if not started and not _physical_probe_marker.get() and (rejection := _off_list_request_rejection(exc, payload)):
+                raise rejection from exc
             self._invalidate_memo_on_http_rejection(exc, payload)
             raise
 
@@ -1350,6 +1433,7 @@ class HttpBackend(BaseBackend):
         options: StreamCallOptions | None = None,
     ):
         """Send a streaming request and yield data lines as they arrive."""
+        started = False
         try:
             request = self._with_post_ttft_limit(
                 self._gateway_request(
@@ -1357,8 +1441,12 @@ class HttpBackend(BaseBackend):
                 )
             )
             source = post_stream_iter(request)
-            yield from self._iter_post_ttft_guarded_stream(source, path=path)
+            for line in self._iter_post_ttft_guarded_stream(source, path=path):
+                started = True
+                yield line
         except ProviderConfigurationError as exc:
+            if not started and not _physical_probe_marker.get() and (rejection := _off_list_request_rejection(exc, payload)):
+                raise rejection from exc
             self._invalidate_memo_on_http_rejection(exc, payload)
             raise
 

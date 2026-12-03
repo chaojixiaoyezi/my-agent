@@ -22,6 +22,8 @@ from .input_schema import clone_json_value
 from .versioned_input_decoder import canonical_error_contract as error_contract
 
 SourceProtocol = Literal["native", "text"]
+ToolCapabilityStatus = Literal["supported", "unsupported", "unknown"]
+_TOOL_CAPABILITY_STATUSES = frozenset({"supported", "unsupported", "unknown"})
 ToolChoiceMode = Literal["auto", "required", "specific", "none"]
 ToolResultStatus = Literal[
     "succeeded",
@@ -103,6 +105,11 @@ class ProviderToolCapability:
     native_supported: bool
     evidence: str
     observed_at: str = ""
+    schema_dialect: str = field(default="", kw_only=True)
+    strict_schema: bool = field(default=False, kw_only=True)
+    shallow_schema: ToolCapabilityStatus = field(default="unknown", kw_only=True)
+    off_list_calls: ToolCapabilityStatus = field(default="unknown", kw_only=True)
+    schema_evidence: str = field(default="", kw_only=True)
 
     def __post_init__(self) -> None:
         provider = str(self.provider or "").strip()
@@ -111,6 +118,12 @@ class ProviderToolCapability:
         evidence = str(self.evidence or "").strip()
         if not provider or not endpoint or not evidence:
             raise ValueError("provider tool capability requires provider, endpoint and evidence")
+        if (self.shallow_schema not in _TOOL_CAPABILITY_STATUSES
+                or self.off_list_calls not in _TOOL_CAPABILITY_STATUSES):
+            raise ValueError("invalid provider schema capability status")
+        if ({self.shallow_schema, self.off_list_calls} - {"unknown"}
+                and (not self.native_supported or not self.schema_dialect or not self.schema_evidence)):
+            raise ValueError("known provider schema capability requires native support, dialect and evidence")
         _set_capability_provider(self, provider)
         _set_capability_endpoint(self, endpoint)
         _set_capability_model(self, model)

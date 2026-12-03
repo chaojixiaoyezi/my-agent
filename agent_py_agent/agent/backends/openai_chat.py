@@ -121,6 +121,7 @@ class OpenAICompatibleBackend(HttpBackend):
     """适配 OpenAI-compatible `/chat/completions` 接口。"""
 
     name = "openai_compatible"
+    native_schema_dialect = "chat"
     # OpenAI-compatible chat 流没有统一 block-stop，但 reasoning_content 在首段正文或
     # 流结束时有确定边界；适配器会在该边界调用同一 typed complete observer。
     supports_thinking_completion = True
