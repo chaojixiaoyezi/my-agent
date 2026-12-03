@@ -163,7 +163,7 @@ class ActionPolicy:
         if required_decision is not None:
             return required_decision
 
-        boundary_decision = _task_boundary_decision(request, effect)
+        boundary_decision = _task_boundary_decision(request, runtime, effect)
         if boundary_decision is not None:
             return boundary_decision
 
@@ -502,11 +502,12 @@ def _idempotency_decision(
 
 def _task_boundary_decision(
     request: ActionPolicyRequest,
+    runtime: ToolRuntime,
     effect: str,
 ) -> ActionDecision | None:
     boundary = request.write_boundary
     if boundary and "delegable_scope" in boundary:
-        denial = _delegation_decision(request, effect, boundary)
+        denial = _delegation_decision(request, runtime, effect, boundary)
         if denial is not None:
             return denial
     write_error = validate_write_boundary(
@@ -517,6 +518,7 @@ def _task_boundary_decision(
         path_access_mode=request.path_access_mode,
         path_dangerous_roots=list(request.path_dangerous_roots),
         write_boundary=boundary,
+        file_write=runtime.runtime_policy.file_write,
     )
     if write_error:
         return _deny(
@@ -548,12 +550,13 @@ def _task_boundary_decision(
     return None
 
 
-def _delegation_decision(request, effect, boundary):
+def _delegation_decision(request, runtime, effect, boundary):
     from .registry_invoke import frozen_tool_path_refusal
 
     call = request.call
     details = frozen_tool_path_refusal(call.tool_name, call.arguments, boundary, request.workspace_root,
-                                       request.owner_scope_root, run_id=call.run_id, attempt_id=call.attempt_id)
+                                       request.owner_scope_root, run_id=call.run_id, attempt_id=call.attempt_id,
+                                       file_write=runtime.runtime_policy.file_write)
     if details is None:
         return None
     return _deny(str(details["code"]), effect=effect, evidence={"error_details": details,

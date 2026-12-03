@@ -9,6 +9,7 @@ import pytest
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.tooling.models import (
+    ApprovalPolicy,
     BaseTool,
     FileWritePolicy,
     KeywordToolSearchProvider,
@@ -281,6 +282,25 @@ def test_registered_file_writer_uses_declaration_for_task_write_boundary(tmp_pat
             assert result.effect_outcome == "not_started"
             assert writer.calls == 0
     assert writer.calls == 1
+
+
+def test_declared_file_scope_denies_before_asking_for_approval(tmp_path: Path) -> None:
+    registry = _dry_run_registry(tmp_path)
+    writer = _DeclaredWriter()
+    writer.runtime_policy = replace(writer.runtime_policy, approval_policy=ApprovalPolicy("always"))
+    registry.register(writer)
+    allowed = tmp_path / "allowed"
+    allowed.mkdir()
+    for destination, error_code in (("outside.txt", "WRITE_FORBIDDEN"), ("allowed/result.txt", "APPROVAL_REQUIRED")):
+        result = execute_registry_test_call(
+            registry, writer.model_spec.name, {"destination": destination, "body": "payload"},
+            allowed_tools=[writer.model_spec.name], write_boundary={"allowed_write_roots": [str(allowed)]},
+            call_id=error_code,
+        )
+        assert result.ok is False
+        assert result.error_code == error_code
+        assert result.effect_outcome == "not_started"
+    assert writer.calls == 0
 
 
 def test_runtime_rejects_file_target_absent_from_public_schema() -> None:
