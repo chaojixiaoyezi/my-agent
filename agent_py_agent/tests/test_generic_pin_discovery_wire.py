@@ -18,10 +18,10 @@ from agent_py_agent.tests.test_tool_default_deferral_chain import (
 def _declare_chat_evidence(monkeypatch, *, off_list: str = "supported", strict: bool = False):
     original = http.HttpBackend.probe_tool_protocol_snapshot
 
-    def bind(backend, *, run_id):
+    def bind(backend, *, run_id, **kwargs):
         backend.bind_native_schema_evidence(shallow_schema="supported", off_list_calls=off_list,
                                            strict=strict, evidence="local-wire-test")
-        return original(backend, run_id=run_id)
+        return original(backend, run_id=run_id, **kwargs)
 
     monkeypatch.setattr(http.HttpBackend, "probe_tool_protocol_snapshot", bind)
 

@@ -93,7 +93,10 @@ from .model.context_pressure import (
 from .model.im_wait_activity import model_wait_activity
 from .native_tool_protocol import (
     model_turn_tool_choice,
+    native_schema_request_scope,
     native_tool_use_active,
+    remember_native_schema_presentation,
+    resolve_native_tool_surface,
     resolve_native_tools,
 )
 from .runner.stage_trace import (
@@ -343,7 +346,11 @@ def generate_model_response(request: ModelGenerateParams):
 
 
 def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = True):
+    with native_schema_request_scope(request.agent, request.params):
+        return (yield from _generate_model_response_steps(request, park=park))
 
+
+def _generate_model_response_steps(request: ModelGenerateParams, *, park: bool):
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
@@ -988,7 +995,9 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
             stream_kind="output",
         ),
     )
-    tools = resolve_native_tools(request.agent, request.params)
+    surface = resolve_native_tool_surface(request.agent, request.params)
+    tools = (surface.materialize() or None) if surface is not None else None
+    remember_native_schema_presentation(request.params, surface)
     tool_choice = model_turn_tool_choice(request.params, tools)
     _remember_model_turn_tool_choice(request.params, tool_choice)
     return _ModelGenerationState(
