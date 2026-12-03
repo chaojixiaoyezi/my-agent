@@ -53,7 +53,7 @@ from agent_py_agent.agent.runtime_db.schema import runtime_db_path
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.live_switches import register_live_config
-from agent_py_agent.agent.settings.parameter_registry import EFFECT_IMMEDIATE
+from agent_py_agent.agent.settings.user_config_capability import EFFECT_IMMEDIATE
 from agent_py_agent.agent.tooling.models import (
     IdempotencyPolicy,
     ToolInvocationContext,

@@ -17,7 +17,7 @@ agent_py_agent/agent/
 |   |-- tool_execution_result.py               # 已结算工具结果事实与验证
 |   `-- tool_runtime_snapshot.py               # 规范工具运行快照和稳定指纹
 |-- conversation/approval_transport.py        # 审批退役和传输错误分类
-|-- conversation/model_execution_scope.py     # 会话模型绑定、读取和执行状态的应用入口
+|-- conversation/model_execution_scope.py     # 会话模型绑定、运行诊断、决策探测及提交后通知
 |-- conversation/reasoning_probe.py           # 推理档位检测的短任务、执行与回执
 |-- agent_core/self_map_settings.py            # 设置能力在 self_map 中的只读投影
 |-- io/process_pipe_pump.py                    # POSIX 子进程输出与唤醒泵
@@ -28,7 +28,9 @@ agent_py_agent/agent/
 |   |-- capability_config_models.py            # 能力配置只读快照与刷新结果
 |   |-- capability_config_reload.py            # 能力配置按同一来源读取与刷新
 |   |-- config_field_metadata.py               # 配置字段校验、归类和生效元数据查询
-|   `-- connection_revision.py                 # 进程内模型连接版本摘要
+|   |-- connection_revision.py                 # 进程内模型连接版本摘要
+|   |-- new_owner_network_defaults.py          # 受管网络模板的默认值、读视图和同一分代文档解析
+|   `-- owner_permission_config.py             # owner 工具权限策略读校验、默认文档和配置投影
 |-- tooling/host_commands/                    # 宿主命令的执行、审批与原回执
 `-- user_space/
     |-- managed_owner_generation.py           # 受管 owner 执行代次与授权核验
@@ -3941,7 +3943,6 @@ agent_py_agent/
 |   |   |-- curator_profile.py          # 固定 Curator 档案整组解析（本 owner 解析不到时改用其默认模型并留原因）；留空时只读解析各会话的主代理模型（不可用带原因退回默认），失效诊断与设置型号展示
 |   |   |-- embedding_profile.py        # 嵌入档案引用解析（capability=embedding）、失效诊断、向量库身份（P13/P14）
 |   |   |-- embedding_selection.py      # 语义记忆“向量模型”唯一选择入口：TUI/IM 管理员菜单与 manage_models 自配（同主机直设、异主机请用户选）
-|   |   |-- decision_probe.py           # 显式原生连接测试，共用后端/worker/账本，不改开关或聊天选择
 |   |   |-- decision_settings.py        # 原 owner/thread 决策覆盖共用读取、字段修改、恢复继承与双版本 CAS
 |   |   |-- decision_settings_schema.py # 决策字段/范围校验及旧会话覆盖迁移，不持有默认值
 |   |   |-- decision_settings_defaults.py # 投影原 Agent/能力/记忆配置默认值和继承来源
@@ -5343,7 +5344,7 @@ docs/
 - `docs/tasks/DECISION_MODEL_CONTEXT_AUDIT.md`：完整请求、创建前容量与 Compact 展示面的实际诊断和分工边界。
 - `docs/tasks/DECISION_MODEL_REAL_VALIDATION.md`：隔离 Jev、官方 MiniMax 与 TUI 的真实调用、失败和验收证据。
 
-- `agent_py_agent/agent/settings/decision_probe.py`：显式连接测试，复用唯一原生后端、调用账和独立用量结算，不改变设置。
+- `agent_py_agent/agent/conversation/model_execution_scope.py`：显式决策模型连接测试复用原生后端、调用账和独立用量结算，设置成功后由会话入口发出在途切换通知。
 - `agent_py_agent/cli/chat_parts/tui_decision_menu.py`：从原 `/model` 进入的共用设置表单和探测回执；当前有效值与来源由原服务给出。
 - `docs/tasks/DECISION_MODEL_SETTINGS_SCOPE_HANDOFF.md`、`DECISION_MODEL_TUI_HANDOFF.md`：后台范围和真实按键设置的本地证据。
 
