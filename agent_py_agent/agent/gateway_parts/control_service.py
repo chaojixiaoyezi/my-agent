@@ -22,9 +22,10 @@ import stat
 import threading
 import time
 from collections import Counter
+from collections.abc import Callable
 from contextlib import ExitStack
 from contextvars import Context, ContextVar
-from dataclasses import dataclass, field
+from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from types import SimpleNamespace
 from typing import NamedTuple
@@ -122,7 +123,7 @@ from .status_projection import (
     public_model_metrics,
     public_model_timing,
 )
-from .status_rendering import render_background_roots
+from .status_rendering import render_background_roots, snapshot_status_model_name
 from .stop_convergence import (
     STOP_CHILD_REDO_WINDOW_SECONDS,
     STOP_REDO_PENDING_DETAIL,
@@ -196,6 +197,9 @@ class GatewayControlScope:
     agents_ingress: object | None = field(default=None, compare=False, hash=False, repr=False)
     memory_ingress: object | None = field(default=None, compare=False, hash=False, repr=False)
     input_media: tuple[dict, ...] = ()
+    active_model_name: Callable[[OwnerIdentity, str], str] | None = field(
+        default=None, compare=False, hash=False, repr=False,
+    )
 
 
 # LLM: Gateway控制定位/投影；身份与目标仅取原结构化事实，写入和停止沿原锁/取消链，联测会话控制。
@@ -4674,6 +4678,7 @@ def _read_status_subagent_canonical_payload(
     subagent_workspace: Path,
     owner_home_dir: Path | None,
     owner_id: str,
+    allow_unbound_thread: bool = False,
 ) -> dict[str, object] | None:
     """读取已核对身份的子代理规范状态，保留工作区和原任务范围。"""
     try:
@@ -4746,7 +4751,7 @@ def _read_status_subagent_canonical_payload(
     if not isinstance(attrs, dict):
         return None
     bound_thread = str(attrs.get("conversation_thread_id") or "").strip()
-    if bound_thread != thread.thread_id:
+    if bound_thread != thread.thread_id and (bound_thread or not allow_unbound_thread):
         return None
     return payload
 
@@ -4838,9 +4843,12 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     scoped = fast_replace(scope, resolved_owner=owner)
     active, thread, claim = None, None, None
     task_status = {}
-    background_turn_id = ""
+    background_target = None
     store_complete = True
     subagents_proven = False
+    live_subagents = ()
+    path_config = config if owner == owner_identity_from_config(config) else None
+    home = store = None
     lineage, lineage_gap = (), "STATUS_ROOTS_STORE_UNAVAILABLE"
     background_roots = []
     try:
@@ -4870,14 +4878,11 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
         store_complete = False
         _note_status_gap("STATUS_STORE_UNAVAILABLE")
 
-    if active is None:
-        thread_id = thread.thread_id if thread is not None else ""
-        active, active_count, active_complete, queued, queued_count, queued_complete = _snapshot_status_index(
-            paths, scoped, thread_id=thread_id,
-        )
-    else:
-        active_count, active_complete = 1, False
-        queued, queued_count, queued_complete = None, 0, False
+    thread_id = thread.thread_id if thread is not None else ""
+    indexed_active, active_count, active_complete, queued, queued_count, queued_complete = _snapshot_status_index(
+        paths, scoped, thread_id=thread_id,
+    )
+    active = active or indexed_active
 
     if thread is not None and store_complete and active is None:
         try:
@@ -4887,12 +4892,11 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
                 if live_claim and claim.get("reason") != "gateway_foreground_turn" else None
             )
             if target is not None:
-                background_turn_id = target.turn_id
+                background_target = target
                 task_status["state"] = "running"
             else:
-                root_config = config if owner == owner_identity_from_config(config) else None
                 subagent_workspace = Path(
-                    runtime_paths_for_agent(root_config, home.owner_home_dir, home)["subagent_workspace"]
+                    runtime_paths_for_agent(path_config, home.owner_home_dir, home)["subagent_workspace"]
                 )
                 store_complete, live_subagents = _status_view_indexed_tasks(
                     store,
@@ -4962,9 +4966,8 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
 
     if lineage_gap in {"", "STATUS_ROOTS_PREDECESSOR_MISSING", "STATUS_ROOTS_LINEAGE_BUDGET"} and lineage:
         try:
-            root_config = config if owner == owner_identity_from_config(config) else None
             background_roots, source_gap = collect_status_roots(
-                store, scoped, home, root_config, lineage, lineage_gap=lineage_gap,
+                store, scoped, home, path_config, lineage, lineage_gap=lineage_gap,
                 max_task_links=_STATUS_VIEW_MAX_TASK_LINKS,
             )
             lineage_gap = lineage_gap or source_gap
@@ -4975,41 +4978,140 @@ def _build_gateway_status_snapshot(paths, scope, config, home_root, owner, confi
     if lineage_gap:
         task_status["background_roots_gap"] = lineage_gap
     try:
-        home = home_paths_with_owner(home_paths(home_root), resolve_owner_home(home_root, owner))
-        permission = read_permission_state(home)
-        task_status["permission_mode"] = f"审批 {permission['mode']}（来源 {permission['source']}）"
+        permission = read_permission_state(home) if home is not None else None
+        if permission is not None:
+            task_status["permission_mode"] = f"审批 {permission['mode']}（来源 {permission['source']}）"
     except (OSError, TypeError, ValueError, RuntimeError):
         pass
     task_status["user_role"] = "管理员" if owner == OwnerIdentity.local_main() else "普通用户"
-    message = render_conversation_task_status(
-        _snapshot_task_status(state, task_status, subagents_proven=subagents_proven and store_complete))
-    return {**base, "ok": True, "request_id": _record_id(active) or background_turn_id, "message": message,
-            "delivery_status": "accepted", "task_status": task_status}, "partial"
+    request_id = _record_id(active) or (background_target.turn_id if background_target else "")
+    status = _snapshot_task_status(state, task_status,
+        details=_snapshot_status_details(
+            home, store, thread, scoped, config, path_config,
+            active=active, background_target=background_target, live_subagents=live_subagents,
+            subagents_proven=(subagents_proven or thread is None) and store_complete and active_complete,
+            thread_proven=thread is not None or not lineage_gap,
+        ))
+    wire_status = {key: value for key, value in asdict(status).items() if value is not None}
+    wire_status.update({key: value for key, value in task_status.items() if key.startswith("background_roots_")})
+    return {**base, "ok": True, "request_id": request_id, "message": render_conversation_task_status(status),
+            "delivery_status": "accepted", "task_status": wire_status}, "partial"
 
 
-# LLM: 快照只把已核实的事实交给唯一渲染器；只读视图证明不了的子代理计数、模型名、IM 路由、持久工作与监控显式为 None
-#   （未知不是 0），队列只在完整读取时给数字；部分详情页脚由渲染器按是否真有未知类别决定。
-# 函数用途: 把会话状态快照的事实字典转成共享任务状态对象。
-def _snapshot_task_status(state, facts, *, subagents_proven):
+def _snapshot_status_details(home, store, thread, scope, config, path_config, *, active,
+                             background_target, live_subagents, subagents_proven, thread_proven):
+    """从已认证 owner 资源读取展示字段，某个存储失败时仍保留其余类别。"""
+    from ..conversation.im_task_status import snapshot_im_task_status
+    from ..subagents.services.persistence.service import SubAgentPersistenceService
+    from .schedule_control import snapshot_monitor_counts
+
+    details = {"monitors": None, "model_name": None, "im_task_status": None, "durable_work": None, "subagents": None}
+    if home is None or store is None:
+        return details
+    details["monitors"] = snapshot_monitor_counts(home)
+    if not thread_proven:
+        return details
+    active_model = ""
+    if thread is not None and scope.active_model_name is not None and (active or background_target):
+        active_model = scope.active_model_name(scope.resolved_owner, thread.thread_id)
+    details["model_name"] = active_model or snapshot_status_model_name(config, home, thread)
+    try:
+        details["durable_work"] = _durable_statuses_for_thread(store, thread)
+    except (OSError, TypeError, ValueError, RuntimeError):
+        pass
+    try:
+        workspace = Path(runtime_paths_for_agent(path_config, home.owner_home_dir, home)["subagent_workspace"])
+        children = SubAgentPersistenceService(SimpleNamespace(workspace=workspace), read_only=True)
+        details["im_task_status"] = snapshot_im_task_status(home, config, store, children, thread, scope)
+        request_ids = [_record_id(active), _record_id(active.linked_request) if active else ""]
+        if background_target is not None:
+            request_ids.extend((background_target.turn_id, background_target.task_id))
+        request_ids = tuple(dict.fromkeys(item for item in request_ids if item))
+        if request_ids or (live_subagents and subagents_proven):
+            details["subagents"] = _snapshot_subagent_counts(children, thread, home, request_ids, live_subagents, store)
+        elif subagents_proven:
+            details["subagents"] = _SubagentStatusCounts(0, 0, 0, 0)
+    except (OSError, TypeError, ValueError, RuntimeError, AttributeError, KeyError):
+        pass
+    return details
+
+
+def _snapshot_subagent_counts(children, thread, home, request_ids, live_subagents, store):
+    from ..conversation.authority import CONVERSATION_REQUEST_ID_ATTR
+    from ..subagents.services.persistence.run_index import request_selection
+    from ..subagents.services.persistence.service import task_from_payload
+
+    # 按当前执行身份点查索引，再用规范记录复核归属和成员关系。
+    direct = {link.task_id: payload for link, payload in live_subagents}
+    if not request_ids:
+        request_ids = tuple(dict.fromkeys(
+            identifier
+            for payload in direct.values()
+            for identifier in (payload.get("root_id"), payload["attributes"].get(CONVERSATION_REQUEST_ID_ATTR))
+            if isinstance(identifier, str) and identifier
+        ))
+    ids = set(direct)
+    selections = []
+    if request_ids and _spool_folder_absent(children.workspace) is not True:
+        owner = SimpleNamespace(conversation_store=store)
+        for request in request_ids:
+            scope_ids, request_key, epoch = request_selection(owner, request)
+            candidate_ids = children.run_index.request_ids(
+                scope_ids, request_key, epoch, limit=_STATUS_VIEW_MAX_TASK_LINKS,
+            )
+            selections.append((scope_ids, request_key, epoch))
+            ids.update(candidate_ids)
+            if len(ids) > _STATUS_VIEW_MAX_TASK_LINKS:
+                return None
+    if not ids:
+        return _SubagentStatusCounts(0, 0, 0, 0)
+    if thread is None:
+        return None
+    runs = []
+    for run_id in ids:
+        if not is_opaque_id(run_id, kind="run_id"):
+            return None
+        payload = direct.get(run_id) or _read_status_subagent_canonical_payload(
+            task_id=run_id, thread=thread, subagent_workspace=children.workspace,
+            owner_home_dir=home.owner_home_dir, owner_id=home.owner_id, allow_unbound_thread=True,
+        )
+        if payload is None or payload.get("owner") != home.owner_id:
+            return None
+        run = task_from_payload(payload)
+        if run_id not in direct:
+            attrs = run.attributes
+            lineage = {run.id, run.root_id, run.parent_id, attrs.get("conversation_task_id")}
+            if not any((lineage & scope_ids or attrs.get(CONVERSATION_REQUEST_ID_ATTR) == request_key)
+                       and (epoch is None or epoch == attrs.get("audit_run_epoch", 0))
+                       for scope_ids, request_key, epoch in selections):
+                return None
+        runs.append(run)
+    return _count_subagent_statuses(runs)
+
+
+def _snapshot_task_status(state, facts, *, details):
+    """将同一组事实交给共享渲染器与 HTTP 回执。"""
+    subagents = details["subagents"]
     return ConversationTaskStatus(
         state=state,
         task=str(facts.get("task") or ""),
         elapsed_seconds=float(facts.get("elapsed_seconds") or 0.0),
         queued_count=facts.get("queued_count"),
         recent_progress=str(facts.get("recent_progress") or ""),
-        subagent_total=None,
-        subagent_running=int(facts.get("subagent_running") or 0) if subagents_proven else None,
-        subagent_done=None,
-        subagent_failed=None,
-        model_name=None,
+        subagent_total=subagents.total if subagents else None,
+        subagent_running=subagents.running if subagents else facts.get("subagent_running"),
+        subagent_done=subagents.done if subagents else None,
+        subagent_failed=subagents.other if subagents else None,
+        subagent_other_labels=subagents.other_labels if subagents else (),
+        model_name=details["model_name"],
         context_usage=dict(facts.get("context_usage") or {}),
         user_role=str(facts.get("user_role") or ""),
         permission_mode=str(facts.get("permission_mode") or ""),
-        im_task_status=None,
+        im_task_status=details["im_task_status"],
         compact_generation=facts.get("compact_generation"),
         verbose_level=str(facts.get("verbose_level") or ""),
-        durable_work=None,
-        monitors=None,
+        durable_work=details["durable_work"],
+        monitors=details["monitors"],
         model_timing=dict(facts.get("model_timing") or {}),
         model_usage=dict(facts.get("model_usage") or {}),
         background_roots=list(facts.get("background_roots") or []),
@@ -5179,11 +5281,20 @@ def _named_durable_statuses(
     try:
         store = owner_agent.conversation_store
         thread = _conversation_thread_for_scope(store, scope)
-        if thread is None:
-            return ()
-        goals = store.goals.list(thread.thread_id)
+        return _durable_statuses_for_thread(store, thread, read_only=False)
     except Exception:
         return ()
+
+
+def _durable_statuses_for_thread(store, thread, *, read_only=True):
+    if thread is None:
+        return ()
+    if read_only:
+        goals, error = store.goals.list_report(thread.thread_id)
+        if error is not None:
+            raise DataCorruptionError("会话 Goal 记录不可读")
+    else:
+        goals = store.goals.list(thread.thread_id)
     items: list[NamedConversationWorkStatus] = []
     for goal in goals:
         name = str(getattr(goal, "name", "") or "").strip()
@@ -5367,9 +5478,12 @@ def _subagent_status(agent: object, request_ids: list[str]) -> _SubagentStatusCo
         if callable(by_ids):
             raise DataCorruptionError("子代理状态投影不可用") from error
         return _SubagentStatusCounts(0, 0, 0, 0)
+    return _count_subagent_statuses([task for task in tasks if str(getattr(task, "id", "") or "") in request_run_ids])
+
+
+def _count_subagent_statuses(related) -> _SubagentStatusCounts:
     from ..conversation.agent_activity import subagent_display_label
 
-    related = [task for task in tasks if str(getattr(task, "id", "") or "") in request_run_ids]
     statuses = [str(getattr(task, "status", "") or "").upper() for task in related]
     running = sum(status in _ACTIVE_SUBAGENT_STATUSES for status in statuses)
     done = sum(status in _DONE_SUBAGENT_STATUSES for status in statuses)

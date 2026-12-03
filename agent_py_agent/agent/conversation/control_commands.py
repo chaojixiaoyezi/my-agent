@@ -945,6 +945,9 @@ def render_conversation_task_status(status: ConversationTaskStatus, *, preserve_
                 expiry = datetime.fromtimestamp(float(settings["expires_at"]), ZoneInfo(str(settings["timezone"])))
                 text += f"（到 {expiry.isoformat()}）"
             lines.append(f"主控路由：{text}（来源 {settings.get('route_source', 'legacy')}）")
+            if settings.get("task_counts_available") is False:
+                code = settings.get("error_code", "IM_STATUS_COUNTS_UNAVAILABLE")
+                lines.append(f"独立后台任务：计数暂不可用（{code}）")
             if "queued" in settings:
                 lines.append(f"独立后台任务：排队 {settings['queued']}；运行/汇总 {settings['running']}；待输入 {settings.get('waiting_input', 0)}（等待不占执行资源）")
             if "subagent_running" in settings:

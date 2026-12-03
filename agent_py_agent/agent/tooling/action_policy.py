@@ -690,6 +690,18 @@ def _approval_decision(
     if not human_required and request.approval_mode == "auto" and (mode != "always" or _admin_full_access_mcp(request, runtime)):
         return None, False
     boundary = request.write_boundary if isinstance(request.write_boundary, dict) else {}
+    if not human_required and request.call.tool_name == "runtime_governance":
+        from .runtime_governance_tool import RuntimeGovernanceTool
+
+        if (
+            request.approval_mode == "auto"
+            and request.admin_full_access is True
+            and boundary.get("foreground_admin_full_access") is True
+            and request.runtime_snapshot.owner_type == "main_agent"
+            and type(runtime.handler) is RuntimeGovernanceTool
+            and runtime.handler.foreground_write_authorized(request.call.arguments)
+        ):
+            return None, False
     approved = boundary.get("approved_actions")
     approved_actions = tuple(approved) if isinstance(approved, (list, tuple)) else ()
     if human_required and not investigation:

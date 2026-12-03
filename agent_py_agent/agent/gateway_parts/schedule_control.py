@@ -41,21 +41,50 @@ def monitor_counts(agent, scope):
         owner_agent = _request_agent_for_scope(agent, scope)
         repository = getattr(owner_agent, 'scheduler_repository', None)
         rows, errors = visible_monitors(owner_agent, scope)
-        active = sum(job['status'] == 'active' for _repo, job in rows)
-        jobs_known = not errors
         runs, run_errors, orphan_count = _visible_monitor_runs(repository, rows)
-        runs_known = not run_errors
-        return {'total':len(rows), 'active':active, 'paused':sum(job['status'] == 'paused' for _repo, job in rows),
-                'completed':sum(_completed_monitor(job) for _repo,job in rows),
-                'job_counts_known':jobs_known, 'run_counts_known':runs_known, 'orphan_run_count':orphan_count,
-                'running_rules':sum(r['status']=='running' for r in runs) if runs_known else None,
-                'queued_rules':sum(r['status'] in {'queued','claimed'} for r in runs) if runs_known else None,
-                'waiting_rules':sum(r['status']=='waiting' for r in runs) if runs_known else None,
-                'load_error_codes':sorted(set(errors + run_errors))}
+        return _monitor_count_facts([job for _repo, job in rows], errors, runs, run_errors, orphan_count)
     except SchedulerStateError as exc:
         return {'unavailable': True, 'load_error_codes': [exc.error_code]}
     except (OSError, ValueError, AttributeError, SchedulerRepositoryError):
         return {'unavailable': True}
+
+
+def snapshot_monitor_counts(home):
+    """读取当前 owner 的同代监控和在途规则，跳过创建人显示名及历史执行账。"""
+    from ..scheduler.creator_migration import has_creator
+    from ..scheduler.repository import SchedulerRepository
+
+    try:
+        repository = SchedulerRepository(
+            home.owner_scheduler_dir, owner_provider=home.owner_provider, owner_kind=home.owner_kind,
+            owner_id=home.owner_id, initialize_storage=False,
+        )
+        store = repository._store_snapshot(readonly=True, include_clock=False, asset_lock=False)
+        jobs, errors = repository._valid_jobs(store)
+        runs, run_errors = repository._valid_runs(store)
+        visible = [job for job in jobs if job['status'] != 'deleted']
+        if repository.owner['kind'] == 'group' and any(not has_creator(repository, job) for job in visible):
+            errors.append('SCHEDULER_CREATOR_UNRESOLVED')
+        runs, run_errors, orphan_count = _monitor_run_facts(jobs, visible, runs, run_errors)
+        return _monitor_count_facts(visible, errors, runs, run_errors, orphan_count)
+    except SchedulerStateError as exc:
+        return {'unavailable': True, 'load_error_codes': [exc.error_code]}
+    except (OSError, TypeError, ValueError, AttributeError, SchedulerRepositoryError) as exc:
+        return {'unavailable': True, 'load_error_codes': [type(exc).__name__]}
+
+
+def _monitor_count_facts(jobs, errors, runs, run_errors, orphan_count):
+    runs_known = not run_errors
+    return {
+        'total': len(jobs), 'active': sum(job['status'] == 'active' for job in jobs),
+        'paused': sum(job['status'] == 'paused' for job in jobs),
+        'completed': sum(_completed_monitor(job) for job in jobs),
+        'job_counts_known': not errors, 'run_counts_known': runs_known, 'orphan_run_count': orphan_count,
+        'running_rules': sum(run['status'] == 'running' for run in runs) if runs_known else None,
+        'queued_rules': sum(run['status'] in {'queued', 'claimed'} for run in runs) if runs_known else None,
+        'waiting_rules': sum(run['status'] == 'waiting' for run in runs) if runs_known else None,
+        'load_error_codes': sorted(set(errors + run_errors)),
+    }
 
 
 # LLM: 查询含同群创建者，写入核原creator；恢复/试跑/改通知须持群能力锁，停止取消不依赖新建授权。
@@ -175,10 +204,14 @@ def _visible_monitor_runs(repository, visible):
     store = repository._store_snapshot(readonly=True)
     rows, failures = repository._valid_runs(store)
     jobs, job_errors = repository._valid_jobs(store)
+    return _monitor_run_facts(jobs, [job for _repo, job in visible], rows, failures + job_errors)
+
+
+def _monitor_run_facts(jobs, visible, rows, failures):
     known_ids = {job['job_id'] for job in jobs}
-    visible_ids = {job['job_id'] for _repo, job in visible}
+    visible_ids = {job['job_id'] for job in visible}
     orphan_count = sum(run['job_id'] not in known_ids for run in rows)
-    errors = [*failures, *job_errors]
+    errors = list(failures)
     if orphan_count:
         errors.append('SCHEDULER_RUN_JOB_UNAVAILABLE')
     return [run for run in rows if run['job_id'] in visible_ids], errors, orphan_count

@@ -72,6 +72,100 @@ def canonical_gateway_terminal_reason(paths, root_id):
         return 'parent_turn_ended' if gateway_terminal_exists(paths, root_id + '.json') else None
 
 
+
+# LLM: 仅向conversation桥接层传入本owner的Gateway终态核验回调，不直接耦合subagents子模块。
+# 函数用途: 结清错失父级关闭窗口的孤立能力申请，并显式报告仍未证清的记录。
+def _settle_orphaned_capability_requests(agent) -> tuple[list[str], list[dict[str, str]]]:
+    from .agent_activity import settle_orphaned_capability_requests
+
+    subagents = getattr(agent, "subagents", None)
+    workspace = getattr(subagents, "workspace", None)
+    root = getattr(agent, "root", None)
+    gateway_workspace = getattr(getattr(agent, "config", None), "gateway_workspace", None)
+    if subagents is None or workspace is None or root is None or not gateway_workspace:
+        return [], []
+    default_budget = default_config_int("retention_scan_slice_entries")
+    configured = getattr(getattr(agent, "config", None), "retention_scan_slice_entries", default_budget)
+    page_budget = configured if type(configured) is int and configured > 0 else default_budget
+    return settle_orphaned_capability_requests(
+        agent,
+        canonical_terminal_reason=lambda root_id: canonical_parent_terminal_reason(agent, root_id),
+        page_budget=page_budget,
+    )
+
+
+def _refresh_stale_attempt_count(agent, repo, remaining):
+    from ..gateway_parts.gateway_state_bounds import (
+        GATEWAY_STATE_WRITE_MAX_BYTES,
+        GatewayStateOversized,
+        gateway_state_bytes,
+    )
+    from ..gateway_parts.io import update_json_file_atomic
+    from ..gateway_parts.paths import gateway_paths
+
+    if not getattr(getattr(agent, 'config', None), 'gateway_workspace', None):
+        return remaining, {'status': 'missing'}
+    state = gateway_paths(agent).state
+
+    def update(current):
+        if not current:
+            raise ValueError('gateway_state_missing_or_invalid')
+        # 在原状态锁内读取权威库，避免迟到的结清回执覆盖较新的计数。
+        remaining[:] = repo.unidentified_stale_attempts()
+        current['unidentified_stale_attempts'] = len(remaining)
+        if gateway_state_bytes(current) > GATEWAY_STATE_WRITE_MAX_BYTES:
+            raise GatewayStateOversized('gateway_state_oversized')
+        return current
+
+    try:
+        state.lstat()
+        update_json_file_atomic(state, update, require_existing=True)
+    except FileNotFoundError:
+        return remaining, {'status': 'missing'}
+    except (OSError, ValueError, RuntimeError, sqlite3.Error) as exc:
+        return remaining, {
+            'status': 'failed',
+            'error_code': 'STALE_ATTEMPT_STATE_REFRESH_FAILED',
+            'error_type': type(exc).__name__,
+            'effect_outcome': 'settlement_completed_state_unconfirmed',
+            'next_action': '结清已执行。请先核对 Gateway 状态文件和运行库是否可读，再重新查询并结清剩余记录。',
+        }
+    return remaining, {'status': 'refreshed'}
+
+
+def settle_runtime_stale_attempts(agent, *, days: float) -> dict[str, object]:
+    """共用显式结清入口，沿原运行库证明检查并更新本机网关的计数投影。"""
+    from ..runtime_db.repository import RuntimeRepository
+
+    seconds = days * 86400.0
+    if not math.isfinite(seconds) or seconds < 0:
+        raise ValueError('older_than_days 必须是非负有限天数；请传 1.0 或省略该字段。')
+    repo = agent.subagents.runtime_db
+    repo.recover_stale_attempts()
+    # 单独的扫描实例持有本轮游标，Gateway 后台维护不会改写它。
+    scanner = RuntimeRepository(repo.db_path, instance_id=repo.instance_id, existing_only=True)
+    released = []
+    while True:
+        released.extend(scanner.cleanup_stale_resource_locks())
+        if scanner._stale_lock_cursor == (0.0, ""):
+            break
+    settled = repo.settle_unidentified_attempts(older_than_seconds=seconds)
+    capabilities, unproven = _settle_orphaned_capability_requests(agent)
+    remaining = repo.unidentified_stale_attempts()
+    refresh = {'status': 'not_applicable'}
+    if agent.home_paths.owner_id == 'local/main':
+        remaining, refresh = _refresh_stale_attempt_count(agent, repo, remaining)
+    return {
+        'settled_agent_run_ids': settled,
+        'released_resource_lock_ids': released,
+        'settled_capability_run_ids': capabilities,
+        'unproven_capability_requests': unproven,
+        'remaining_unidentified_stale_attempts': len(remaining),
+        'remaining': remaining,
+        'gateway_state_refresh': refresh,
+    }
+
+
 def _segment(value):
     return isinstance(value, str) and bool(value) and value not in {'.', '..'} and not any(c in value for c in ('/', '\\', '\0'))
 

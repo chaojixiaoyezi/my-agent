@@ -79,6 +79,15 @@ def _write(root, name, data):
     write_text_atomic_beneath(root, (name,), text)
 
 
+def _is_unfiltered_reconcile_apply(params, owner_id):
+    """分页和过滤参数只授权原对账范围。"""
+    return (
+        params.get('action') == 'reconcile_apply'
+        and params.get('owner_id', owner_id) == owner_id
+        and not {'limit', 'cursor', 'run_ids'}.intersection(params)
+    )
+
+
 _reconcile_cursor_keys = frozenset(('phase', 'after', 'created_at', 'owner', 'signature'))
 _reconcile_cursor_phases = frozenset(('capabilities', 'task_runs', 'indexes', 'projections'))
 _wake_cursor_keys = frozenset(('binding', 'unreadable_seen', 'phase', 'scan', 'pending', 'complete'))
@@ -321,7 +330,7 @@ def _owner_view(agent, owner_id, *, writable):
 class RuntimeGovernanceTool(BaseTool):
     model_spec = ToolModelSpec(
         TOOL_NAME,
-        '管理员运行治理：只读查看看门狗/版本/未受管进程、对账预览与隔离唤醒预览；写动作须管理员前台、admin_authorized=true 并经宿主审批。',
+        '管理员运行治理：只读查看看门狗/版本/未受管进程、对账预览与隔离唤醒预览；写动作须管理员与 admin_authorized=true。已核验的前台全权限主代理免逐次审批，其余沿宿主审批。',
         {
             'type': 'object',
             'properties': {
@@ -332,14 +341,18 @@ class RuntimeGovernanceTool(BaseTool):
                         '只读动作：status（看门狗、版本与未受管进程）、reconcile_preview（对账预览；传 cursor=next_cursor 续页，'
                         '传 run_ids 从能力阶段开始）、quarantined_wakes_preview（隔离唤醒预览）；本 owner 无需 admin_authorized，'
                         '传 owner_id 查其他 owner 须本机管理员前台。'
-                        '写动作须管理员、admin_authorized=true 与宿主审批：set_maintenance_lock、clear_maintenance_lock、'
+                        '写动作须管理员与 admin_authorized=true：set_maintenance_lock、clear_maintenance_lock、'
                         'terminate_orphan、configure_watchdog_service，以及须本机管理员前台的 reconcile_apply、'
                         'quarantined_wakes_dismiss、quarantined_wakes_replay。'
                     ),
                 },
                 'cursor': {'type': 'string', 'maxLength': 8192, 'description': '上一页 next_cursor；首次使用空字符串，绑定当前 owner 与过滤。'},
-                'limit': {'type': 'integer', 'minimum': 1, 'description': '本次最多处理的条目数；不传使用 retention_scan_slice_entries。'},
+                'limit': {'type': 'integer', 'minimum': 1, 'description': '对账或唤醒预览的分页条目数；不传使用 retention_scan_slice_entries。'},
                 'run_ids': {'type': 'array', 'items': {'type': 'string', 'minLength': 1}, 'description': '可选准确子代理编号；不接受其他 owner 或路径。'},
+                'older_than_days': {
+                    'type': 'number', 'minimum': 0, 'default': 1.0,
+                    'description': '本 owner 的 reconcile_apply 未传 limit、cursor、run_ids 时，可按此历史年龄（天，默认 1.0）结清。仍须核验进程及租约。',
+                },
                 'owner_id': {'type': 'string', 'minLength': 1, 'maxLength': 300,
                              'description': '可选目标 owner（如 local/main、providers/feishu/users/<id>、providers/feishu/groups/<id>）；'
                                             '仅本机管理员前台可用，跨 owner 对账只处理执行账。'},
@@ -347,7 +360,7 @@ class RuntimeGovernanceTool(BaseTool):
                                     'description': 'quarantined_wakes_dismiss / quarantined_wakes_replay 的准确唤醒编号。'},
                 'admin_authorized': {
                     'type': 'boolean',
-                    'description': '管理员明确授权本次控制动作，不替代宿主审批',
+                    'description': '管理员明确授权本次控制动作；宿主独立核验身份、前台和权限模式。',
                 },
                 'reason': {
                     'type': 'string',
@@ -430,6 +443,20 @@ class RuntimeGovernanceTool(BaseTool):
             return False
         return self._is_admin or self.owner_id in {'local', 'admin'}
 
+    def foreground_write_authorized(self, params):
+        """审批豁免还需宿主判定当前前台和精确管理员身份。"""
+        from ..user_space.owner_access import is_foreground_admin_interactive
+
+        current = getattr(self.agent, '_current_run_params', None)
+        actor = getattr(current, 'host_channel_actor', None)
+        return (
+            params.get('action') in WRITES
+            and params.get('admin_authorized') is True
+            and self._admin()
+            and (actor is None or getattr(actor, 'channel', None) == 'feishu')
+            and is_foreground_admin_interactive(self.agent, params=current)
+        )
+
     # LLM: 请求快照只可收紧构造时身份；子代理快照不得借父工具对象发起任何写动作。
     # 函数用途: 保留原Registry上下文边界再执行治理动作。
     def execute_scoped(self, params, context):
@@ -462,9 +489,36 @@ class RuntimeGovernanceTool(BaseTool):
                 target = _owner_view(self.agent, params['owner_id'], writable=action == 'reconcile_apply') if cross else self.agent
                 if action.startswith('quarantined_wakes_'):
                     return _reply(_wake_governance(target, action, params, actor=self.owner_id or own))
-                from ..conversation.runtime_reconciliation import reconcile_owner_runtime
-                report = reconcile_owner_runtime(target, apply=action == 'reconcile_apply', cursor=params.get('cursor', ''),
+                from ..conversation.runtime_reconciliation import (
+                    reconcile_owner_runtime,
+                    settle_runtime_stale_attempts,
+                )
+
+                apply = action == 'reconcile_apply'
+                settle = _is_unfiltered_reconcile_apply(params, own)
+                days = params.get('older_than_days', 1.0)
+                if 'older_than_days' in params and not settle:
+                    raise ValueError('older_than_days 仅适用于本 owner 且未传 limit、cursor、run_ids 的 reconcile_apply。')
+                if settle and getattr(getattr(target, 'subagents', None), 'runtime_db', None) is None:
+                    return _reply({'error': '当前 owner 缺少权威运行库；请核对当前 Gateway 使用的 owner 和运行库。',
+                                   'effect_outcome': 'not_started'}, 'RECONCILIATION_CONTEXT_REQUIRED')
+                if settle and not 0 <= days <= sys.float_info.max / 86400.0:
+                    raise ValueError('older_than_days 必须是可转换为有限秒数的非负数。')
+                report = reconcile_owner_runtime(target, apply=apply, cursor=params.get('cursor', ''),
                     limit=params.get('limit'), run_ids=tuple(params.get('run_ids', ())), task_runs_only=cross)
+                if settle:
+                    settlement = settle_runtime_stale_attempts(target, days=days)
+                    settlement.pop('remaining')
+                    report.update(settlement)
+                    refresh = settlement['gateway_state_refresh']
+                    if refresh['status'] == 'failed':
+                        report['errors'].append(refresh)
+                        report['effect_outcome'] = 'unknown'
+                    elif not report['errors'] and (
+                        any(settlement[key] for key in ('settled_agent_run_ids', 'released_resource_lock_ids',
+                                                        'settled_capability_run_ids')) or refresh['status'] == 'refreshed'
+                    ):
+                        report['effect_outcome'] = 'succeeded'
                 return _reply(report, 'RECONCILIATION_PARTIAL' if report['errors'] else '', effect=report['effect_outcome'])
             if action == 'status':
                 return _reply(self._status())
@@ -549,7 +603,11 @@ class RuntimeGovernanceTool(BaseTool):
 
                 home = self.agent.home_paths
                 root = home_paths_with_owner(home, resolve_owner_home(home.root, owner_identity_from_owner_id(owner_id))).owner_home_dir
-            return (str(root),) if root is not None else ()
+            roots = [str(root)] if root is not None else []
+            own = getattr(getattr(self.agent, 'home_paths', None), 'owner_id', None)
+            if self.workspace is not None and _is_unfiltered_reconcile_apply(arguments, own):
+                roots.append(str(self.workspace))
+            return tuple(roots)
         roots = [str(self.workspace)] if self.workspace is not None else []
         if arguments.get('action') == 'configure_watchdog_service':
             roots.append(str(Path.home() / '.config/systemd/user'))

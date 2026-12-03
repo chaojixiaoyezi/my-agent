@@ -176,6 +176,19 @@ _EXCEPTION_SIGNATURE_RE = re.compile(
 )
 
 
+def snapshot_status_model_name(config, home, thread) -> str | None:
+    """只读当前会话选档，空引用沿 owner 默认；仅读模型名称写入状态回执。"""
+    from ..settings.model_profiles import ModelProfileError, selected_model_config_for_resources
+
+    try:
+        selected = selected_model_config_for_resources(
+            config, home, profile_id=(thread.model_profile_id or None) if thread is not None else None,
+        )
+    except (ModelProfileError, OSError, TypeError, ValueError):
+        return None
+    return str(selected.model_name or "")
+
+
 # LLM: 健康只读原PID/state/heartbeat/queue；默认日志摘要不变，显式tail才附有界脱敏文本，不能授ready/权限/终态。
 # 函数用途: 从规范Gateway生成健康事实、默认安全摘要及可选双日志尾采样，不遍历全日志。
 def gateway_runtime_snapshot(

@@ -206,7 +206,8 @@ def test_real_background_thread_survives_plain_stop_and_stops_with_session_scope
             assert earlier.thread_id in status.message and "/stop all" in status.message
         else:
             assert status.delivery_status == "accepted" and status.status.state == "idle"
-            assert "部分详情尚未核验。" in status.message
+            assert status.status.subagent_total == 0
+            assert "部分详情尚未核验。" not in status.message
             claim, error = store.claims.load_report(earlier.thread_id)
             assert error is None
             authority = claim["runtime_authority"]

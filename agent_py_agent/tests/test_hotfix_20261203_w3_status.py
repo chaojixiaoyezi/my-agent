@@ -1,0 +1,91 @@
+"""真实 Gateway /status 往返覆盖轻量 owner 快照。"""
+from __future__ import annotations
+
+from contextlib import nullcontext
+from dataclasses import replace
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
+from agent_py_agent.agent.settings.model_scope import (
+    ModelScopeDependencies,
+    model_dependencies_scope,
+)
+from agent_py_agent.tests.test_conveyor_m21_turn_stop import _queued, _thread
+from agent_py_agent.tests.test_conveyor_m21_turn_stop import gateway as gateway
+from agent_py_agent.tests.test_conveyor_m23_client_stop import _control, _real_client
+from agent_py_agent.tests.test_model_profiles import add
+
+
+@pytest.mark.parametrize("running", [False, True])
+def test_status_complete_read_view_roundtrip_without_agent_construction(gateway, monkeypatch, running):
+    agent, paths, server = gateway
+    thread = _thread(gateway)
+    store = agent.conversation_store
+    profile_id, _ = add(agent, model_name="status-fixture-model")
+    execute_model_profile_operation(agent, "select", {"profile_id": profile_id}, thread_id=thread.thread_id)
+    store.goals.create({"thread_id": thread.thread_id, "name": "状态验收目标", "objective": "核对状态投影"})
+    job, _ = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
+        name="状态验收监控", prompt="核对计划", thread_id=thread.thread_id,
+        schedule={"kind": "every", "every_seconds": 600, "timezone": "UTC", "anchor_at": 1000},
+        creator={"local": True}, now=1000,
+    ))
+    agent.scheduler_repository.reserve_manual_run(job["job_id"], now=1001)
+    target = _thread(gateway, conversation="im-status-child")
+    store.session_tasks.create(SessionTaskDraft(thread.thread_id, target.thread_id, "合成后台分派"))
+    if running:
+        request_id = "gwreq-msg-299e46f558e5b2f5055c1f147c4bddd1"
+        path = _queued(gateway, thread, request_id)
+        assert claim_request(paths, path)
+        for status in ("RUNNING", "DONE", "FAILED"):
+            run = agent.subagents.create_run(
+                goal="核对阶段", root_id=request_id, parent_id=request_id,
+                attributes={"conversation_thread_id": thread.thread_id, "conversation_request_id": request_id},
+            )
+            agent.subagents.lifecycle.prepare_runner_attempt(run.id)
+            if status != "RUNNING":
+                agent.subagents.lifecycle.set_status(run.id, status)
+    constructions = []
+
+    def forbid_agent_init(*args, **kwargs):
+        constructions.append(True)
+        raise AssertionError("只读状态构造了执行 Agent")
+
+    monkeypatch.setattr(SimpleAgent, "__init__", forbid_agent_init)
+    client = _real_client(gateway)
+    previous_model = ModelScopeDependencies(agent, (("config", replace(agent.config, model_name="status-live-model")),))
+    active_model = model_dependencies_scope(agent, previous_model, thread_id=thread.thread_id, active=True)
+    with active_model if running else nullcontext():
+        result = _control(client, "/status")
+    assert result.ok and result.status is not None, result
+    status = result.status
+    assert not constructions
+    assert "部分详情尚未核验。" not in result.message
+    assert status.model_name == ("status-live-model" if running else "status-fixture-model")
+    assert status.im_task_status["queued"] == 1
+    assert status.monitors["total"] == 1 and status.monitors["queued_rules"] == 1
+    assert {work.name for work in status.durable_work} == {"状态验收目标"}
+    expected = (3, 1, 1, 1) if running else (0, 0, 0, 0)
+    assert (status.subagent_total, status.subagent_running, status.subagent_done, status.subagent_failed) == expected
+    for text in ("监控：1 个", f"模型：{status.model_name}", "独立后台任务：排队 1", "状态验收目标"):
+        assert text in result.message
+    assert server.conversation_status_read_view.refresh_interval_seconds == 2.0
+
+
+def test_status_represents_broken_storage_without_fabricating_counts(gateway):
+    agent, _, _ = gateway
+    thread = _thread(gateway)
+    store_path = Path(agent.scheduler_repository.store_path)
+    store_path.write_text("broken monitor data")
+    agent.conversation_store.storage.goal_path(thread.thread_id).write_text("broken goal data")
+    result = _control(_real_client(gateway), "/status")
+    assert result.ok and result.status is not None
+    assert result.status.monitors["unavailable"] is True
+    assert result.status.durable_work is None
+    assert result.status.subagent_total == 0
+    assert "部分详情尚未核验。" in result.message

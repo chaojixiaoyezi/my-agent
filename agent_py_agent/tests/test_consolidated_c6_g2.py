@@ -1483,20 +1483,23 @@ def test_passive_connections_close_on_normal_and_exceptional_paths(populated, fa
 def _claim_status_fixture(case):
     # 只读 HTTP 由宿主配置重开同一个规范会话库，不能使用替身 Agent 的内存 Store。
     case.agent.config.conversation_workspace = str(case.store.storage.root)
+    case.agent.config.subagent_workspace = str(case.manager.workspace)
     claim = case.store.claims.acquire({
         "thread_id": case.thread.thread_id, "task_id": "task-live", "reason": "thread_goal_continue",
     })
     assert claim and claim["task_id"] == "task-live"
 
 
-def _assert_partial_status_wire(client, message_id):
+def _assert_partial_status_wire(client, message_id, *, counts=None):
     status, body = client.post_gateway_json("/control", {"command": "/status", "conversation_id": "session-live",
         "metadata": {"message_id": message_id}}, timeout=10)
     assert status == 200 and body["ok"] is True and body["delivery_status"] == "accepted", body
     assert body["request_id"] == "task-live" and body["task_status"]["state"] == "running", body
     view = body["read_view"]
     assert view["coverage"] == "partial" and view["generation"] > 0, body
-    assert {"subagent_total", "subagent_running", "subagent_done", "subagent_failed"}.isdisjoint(body["task_status"])
+    fields = ("subagent_total", "subagent_running", "subagent_done", "subagent_failed")
+    actual = tuple(body["task_status"].get(field) for field in fields)
+    assert actual == (counts if counts is not None else (None,) * 4), body
     assert "control_state" not in body and "operation_id" not in body
 
 
@@ -1607,7 +1610,7 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
             activity = notice["agent_activity"]
             assert activity["subagent_projection_ok"] is True
             assert [row["run_id"] for row in activity["subagents"]] == [case.child.id]
-            _assert_partial_status_wire(client, "status-wire")
+            _assert_partial_status_wire(client, "status-wire", counts=(2, 2, 0, 0))
             counts = control_service._subagent_status(case.agent, ["task-live"])
             assert (counts.total, counts.running) == (2, 2)
             scope = {"thread_id": case.thread.thread_id, "root_task_id": "task-live"}
@@ -1638,7 +1641,7 @@ def test_real_notice_and_status_wire_only_read_selected_ids(case, monkeypatch, r
             assert "subagent_runs_unavailable" in broken["agent_activity"]["subagent_projection_warnings"]
             assert any(error["view"] == "subagents" and error["effect_outcome"] == "not_started"
                        for error in broken["view_errors"])
-            _assert_partial_status_wire(client, "status-broken-child-view")
+            _assert_partial_status_wire(client, "status-broken-child-view", counts=(2, 2, 0, 0))
         assert set(reads) <= {"task-live"} and not scans and case.writer.call_count == calls
         assert not case.local.db_path.exists()
         record_property("failed_child_load_attempts", len([run_id for run_id in reads if run_id != "task-live"]))
@@ -1711,6 +1714,7 @@ def test_status_and_closeout_keep_index_failure_unknown(case, monkeypatch, failu
         index.path.write_bytes(broken_bytes)
         index.path.chmod(0o600)  # 只注入数据库损坏，通过实际文件身份核验。
         monkeypatch.setattr(case.manager.persistence, "run_index", index)
+        case.agent.config.subagent_workspace = str(cold_root)
         monkeypatch.setattr(case.agent, "subagent_run_ids_for_request", lambda key: index.request_ids((key,), "", None))
     else:
         Path(case.child.agent_run_workspace_dir, "canonical_state.json").unlink()

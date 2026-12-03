@@ -62,8 +62,11 @@ def test_gateway_snapshot_renders_known_facts_through_the_single_renderer(spool)
     result, coverage = _snapshot(paths, root)
     assert result["ok"] is True and coverage == "partial", result
     message = result["message"]
-    for line in ("状态：运行中", "用户身份：普通用户", "任务：mine", "执行情况：主代理 1；子代理 未核验",
+    for line in ("状态：运行中", "用户身份：普通用户", "任务：mine",
+                 "执行情况：主代理 1；子代理 0（运行 0，完成 0，异常 0）",
                  "本会话累计模型用量：未知。", "上下文：当前占用未知（尚无本代调用快照）"):
         assert line in message.splitlines(), (line, message)
-    assert "None" not in message and "子代理 0" not in message
-    assert message.endswith(_FOOTER) and message.count(_FOOTER) == 1
+    facts = result["task_status"]
+    assert facts["monitors"]["total"] == 0 and facts["queued_count"] == 0
+    assert facts["subagent_total"] == 0 and facts["durable_work"] == ()
+    assert _FOOTER not in message

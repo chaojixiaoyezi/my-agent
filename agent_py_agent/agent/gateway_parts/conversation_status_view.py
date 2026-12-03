@@ -17,6 +17,7 @@ from ..common.capacity_profile import (
 from ..common.opaque_id import is_opaque_id
 from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
+from ..settings.model_scope import active_thread_model_name
 from ..user_space.owner_resolver import OwnerIdentity
 from . import bounded_http_server, request_worker
 from .control_service import (
@@ -275,7 +276,15 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
     if publication is not None and binding is None and publication.supports_hot_reads:
         request_admin_binding_refresh(server)
     paths = server.paths
-    view_scope = GatewayControlScope(scope.user_id, scope.channel, scope.conversation_id)
+    def active_model_name(actual_owner, thread_id):
+        from .my_permissions_http import _resident_owner_agent
+
+        loaded = _resident_owner_agent(agent, actual_owner)
+        return active_thread_model_name(loaded, thread_id) if loaded is not None else ""
+
+    view_scope = GatewayControlScope(
+        scope.user_id, scope.channel, scope.conversation_id, active_model_name=active_model_name,
+    )
 
     def build():
         observed = None

@@ -2880,6 +2880,7 @@ class SchedulerRepository(
         quota_enforcer: OwnerQuotaEnforcer | None = None,
         due_index: SchedulerDueIndex | None = None,
         conversation_store=None,
+        initialize_storage: bool = True,
     ) -> None:
         self.root = Path(root).expanduser().resolve(strict=False)
         self.store_path = self.root / "store.json"
@@ -2920,9 +2921,11 @@ class SchedulerRepository(
                 self._history_source_parts = tuple(relative.parts)
                 self._history_read_index = OwnerReadIndex(home, owner_id=self.owner["id"])
         # 目录缺失时逐级按 0700 新建（pbfix 2026-10-04：统一走 nofollow_fs.ensure_private_dir；已存在的目录一律不动）。
-        ensure_private_dir(self.root)
-        # 构造只建派生库与schema，不回填；回填由后台调度拍按片推进。
-        self._history_index = SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
+        if initialize_storage:
+            ensure_private_dir(self.root)
+        # 只读状态入口不创建目录或历史投影；执行入口的回填仍由后台调度拍推进。
+        self._history_index = (SchedulerHistoryIndex(self.history_path, self.owner, self._parse_run)
+                               if initialize_storage else None)
 
     # LLM: 已冻结 dict 且无迁移时只读深复制；忙碌或首次冻结和显式来源迁移始终委托原 mixin 的锁/CAS/证明校验。
     # 函数用途: 避免 queued 运行每拍重复准备来源时取得原 owner 变更锁，并发写繁忙时退回加锁路径。

@@ -7,7 +7,6 @@ from dataclasses import replace
 from datetime import datetime, timezone
 from typing import Any
 
-from ..agent.settings.defaults import default_config_int
 from ..agent.user_space.home_retention import (
     apply_owner_retention,
     complete_owner_retention_preview,
@@ -143,66 +142,37 @@ def _canonical_gateway_terminal_reason(paths, root_id: str) -> str | None:
     return canonical_gateway_terminal_reason(paths, root_id)
 
 
-# LLM: 仅向conversation桥接层传入本owner的Gateway终态核验回调，不直接耦合subagents子模块。
-# 函数用途: 结清错失父级关闭窗口的孤立能力申请，并显式报告仍未证清的记录。
-def _settle_orphaned_capability_requests(agent) -> tuple[list[str], list[dict[str, str]]]:
-    from ..agent.conversation.agent_activity import settle_orphaned_capability_requests
-
-    subagents = getattr(agent, "subagents", None)
-    workspace = getattr(subagents, "workspace", None)
-    root = getattr(agent, "root", None)
-    gateway_workspace = getattr(getattr(agent, "config", None), "gateway_workspace", None)
-    if subagents is None or workspace is None or root is None or not gateway_workspace:
-        return [], []
-    default_budget = default_config_int("retention_scan_slice_entries")
-    configured = getattr(getattr(agent, "config", None), "retention_scan_slice_entries", default_budget)
-    page_budget = configured if type(configured) is int and configured > 0 else default_budget
-    from ..agent.conversation.runtime_reconciliation import canonical_parent_terminal_reason
-    return settle_orphaned_capability_requests(
-        agent,
-        canonical_terminal_reason=lambda root_id: canonical_parent_terminal_reason(agent, root_id),
-        page_budget=page_budget,
-    )
-
-
 def cmd_runtime_stale_attempts(args) -> int:
-    from ..agent.conversation.runtime_reconciliation import reconcile_owner_runtime
+    from ..agent.conversation.runtime_reconciliation import (
+        reconcile_owner_runtime,
+        settle_runtime_stale_attempts,
+    )
 
     agent = make_agent(args)
     repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
     if repo is None or not hasattr(repo, "unidentified_stale_attempts"):
         print(json.dumps({"ok": False, "error": "当前 home 没有权威运行库，无法列出悬挂运行轮。"}, ensure_ascii=False))
         return 1
-    settled: list[str] = []
-    released_locks: list[str] = []
-    settled_capabilities: list[str] = []
-    unproven_capabilities: list[dict[str, str]] = []
-    if bool(getattr(args, "settle", False)):
-        days = max(0.0, float(getattr(args, "older_than_days", 1.0) or 0.0))
-        repo.recover_stale_attempts()
-        # 显式运维从头完成一轮，不能漏掉此实例此前已扫过但仍留存的前缀。
-        repo._stale_lock_cursor = (0.0, "")
-        while True:
-            released_locks.extend(repo.cleanup_stale_resource_locks())
-            # 返回的是删除列表，不是扫描条数；整页受保护时也要等原游标回绕。
-            if repo._stale_lock_cursor == (0.0, ""):
-                break
-        settled = repo.settle_unidentified_attempts(older_than_seconds=days * 86400.0)
-        settled_capabilities, unproven_capabilities = _settle_orphaned_capability_requests(agent)
-    remaining = repo.unidentified_stale_attempts()
-    result = {
-        "ok": True,
-        "settled_agent_run_ids": settled,
-        "released_resource_lock_ids": released_locks,
-        "settled_capability_run_ids": settled_capabilities,
-        "unproven_capability_requests": unproven_capabilities,
-        "remaining": remaining,
-        "runtime_reconciliation": reconcile_owner_runtime(agent, apply=bool(getattr(args, 'settle', False))),
+    apply = bool(getattr(args, "settle", False))
+    result = settle_runtime_stale_attempts(agent, days=max(0.0, float(getattr(args, "older_than_days", 1.0) or 0.0))) if apply else {
+        "settled_agent_run_ids": [],
+        "released_resource_lock_ids": [],
+        "settled_capability_run_ids": [],
+        "unproven_capability_requests": [],
+        "remaining": repo.unidentified_stale_attempts(),
     }
+    refresh = result.get("gateway_state_refresh", {})
+    ok = refresh.get("status") != "failed"
+    result.update(ok=ok, runtime_reconciliation=reconcile_owner_runtime(agent, apply=apply))
+    settled, remaining = result["settled_agent_run_ids"], result["remaining"]
+    settled_capabilities = result["settled_capability_run_ids"]
+    unproven_capabilities = result["unproven_capability_requests"]
     if getattr(args, "json", False):
         print(json.dumps(result, ensure_ascii=False, indent=2, sort_keys=True))
-        return 0
+        return 0 if ok else 1
     print("MY-AGENT RUNTIME STALE ATTEMPTS")
+    if not ok:
+        print(f"{refresh['error_code']}: {refresh['error_type']}。{refresh['next_action']}")
     print(
         f"settled={len(settled)} remaining={len(remaining)} "
         f"settled_capabilities={len(settled_capabilities)} unproven_capabilities={len(unproven_capabilities)}"
@@ -223,7 +193,7 @@ def cmd_runtime_stale_attempts(args) -> int:
         print("open task runs (first page): " + " ".join(f"{code}={count}" for code, count in sorted(counts.items())))
         print('next: runtime_governance {"action":"reconcile_preview"} 按原因与样本逐页核对；'
               '只有 eligible 的执行账会被 {"action":"reconcile_apply","admin_authorized":true} 收口。')
-    return 0
+    return 0 if ok else 1
 
 
 # 函数用途: 取 --limit，没给时用任务列表的代码默认条数。
