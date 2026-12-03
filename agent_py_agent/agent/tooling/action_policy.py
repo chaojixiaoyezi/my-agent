@@ -174,11 +174,20 @@ class ActionPolicy:
         try:
             policy_config = _policy_host_config(request, runtime)
         except (OSError, TypeError, ValueError, RuntimeError) as error:
+            from ..settings.capability_config import InvalidCapabilityPolicySwitch
+
             detail = error.__cause__ or error
-            return _deny("APPROVAL_MODE_UNAVAILABLE", effect=effect, evidence={
+            evidence = {
                 "config_error": type(detail).__name__, "effect_outcome": "not_started",
                 "next_action": "请部署管理员检查共享 config/capability_config.yaml 的语法、类型和读取权限。",
-            })
+            }
+            if isinstance(detail, InvalidCapabilityPolicySwitch):
+                evidence.update({
+                    "unavailable_reason": str(detail),
+                    "error_details": {"field": detail.field, "value_type": detail.value_type},
+                    "next_action": f"请部署管理员将共享 config/capability_config.yaml 中的 {detail.field} 改为 true 或 false，再重新发起调用。",
+                })
+            return _deny("APPROVAL_MODE_UNAVAILABLE", effect=effect, evidence=evidence)
         scope_decision = _configured_policy_decision(request, runtime, effect, command, policy_config, kind="scope")
         if scope_decision is not None:
             return scope_decision

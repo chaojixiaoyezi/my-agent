@@ -445,7 +445,17 @@ class CapabilityConfig:
     config_warnings: list[str] = field(default_factory=list, metadata={"security_boundary": True, "list_hidden_loader": True})
 
 
-def _coerce_bool(value: object, default: bool) -> bool:
+class InvalidCapabilityPolicySwitch(ValueError):
+    """审批策略开关值无效，错误回执只携带已知字段名和解析类型。"""
+
+    def __init__(self, field: str, value: object) -> None:
+        self.field = field
+        self.value_type = type(value).__name__
+        super().__init__(f"{field} 必须为布尔值（true/false、yes/no、on/off 或 1/0），"
+                         f"当前解析为不受支持的 {self.value_type} 值。")
+
+
+def _parse_bool(value: object, *, allow_nonbinary_int: bool) -> bool | None:
     if isinstance(value, bool):
         return value
     if isinstance(value, str):
@@ -454,9 +464,9 @@ def _coerce_bool(value: object, default: bool) -> bool:
             return True
         if token in {"false", "0", "no", "off"}:
             return False
-    if isinstance(value, int):
+    if isinstance(value, int) and (allow_nonbinary_int or value in (0, 1)):
         return value != 0
-    return default
+    return None
 
 
 def _coerce_int(value: object, default: int) -> int:
@@ -502,7 +512,13 @@ def _coerce_capability_value(field_name: str, value: object) -> object:
         return value
     default = item.default
     if isinstance(default, bool):
-        return _coerce_bool(value, default)
+        action_policy = bool(item.metadata.get("action_policy"))
+        parsed = _parse_bool(value, allow_nonbinary_int=not action_policy)
+        if parsed is not None:
+            return parsed
+        if action_policy:
+            raise InvalidCapabilityPolicySwitch(field_name, value)
+        return default
     if isinstance(default, int):
         return _coerce_int(value, default)
     return value

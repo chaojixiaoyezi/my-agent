@@ -468,7 +468,11 @@ def test_switches_off_match_original_gate_matrix_without_policy_io(tmp_path, mon
     ('command_approval_filter_enabled', 'POLICY_RULE_DENIED'),
     ('target_scope_policy_enabled', 'TARGET_SCOPE_DENIED'),
 ])
-def test_existing_action_policy_reads_only_current_deployment_switch(tmp_path, key, code):
+@pytest.mark.parametrize(('invalid', 'value_type'), [
+    ('[', None), ('tru', 'str'), ('[1]', 'list'), ('{}', 'dict'),
+    ('null', 'str'), ('2', 'int'), ('', 'list'),
+])
+def test_existing_action_policy_reads_only_current_deployment_switch(tmp_path, key, code, invalid, value_type):
     from agent_py_agent.agent.capability.config import CapabilityConfig
     from agent_py_agent.agent.capability.runtime_config_reload import default_capability_config_path
     from agent_py_agent.agent.settings import parameter_changes as changes
@@ -489,12 +493,18 @@ def test_existing_action_policy_reads_only_current_deployment_switch(tmp_path, k
 
     shared_path = configured(h, **{key: True})
     assert gate.decide(request).reason_codes == (code,)
-    shared_path.write_text(f'{key}: [\n', encoding='utf-8')
+    shared_path.write_text(f'{key}: {invalid}\n', encoding='utf-8')
     denied = gate.decide(request)
+    assert denied.status == 'deny'
     assert denied.reason_codes == ('APPROVAL_MODE_UNAVAILABLE',)
     assert denied.evidence['effect_outcome'] == 'not_started'
+    if value_type is not None:
+        assert denied.evidence['error_details'] == {'field': key, 'value_type': value_type}
+        assert key in denied.evidence['next_action']
+        assert str(shared_path) not in denied.evidence['unavailable_reason']
+        assert gate.decide(request).to_dict() == denied.to_dict()
     shared_path.write_text(f'{key}: false\n', encoding='utf-8')
-    assert code not in gate.decide(request).reason_codes
+    assert gate.decide(request).status == 'allow'
 
     agent_config = h.host.home_paths.root / 'agent_config.yaml'
     agent_config.write_text('', encoding='utf-8')
@@ -504,6 +514,26 @@ def test_existing_action_policy_reads_only_current_deployment_switch(tmp_path, k
     assert report['code'] == 'PARAMETER_SOURCE_READ_ONLY'
     assert owner_path.read_text(encoding='utf-8') == f'{key}: true\n'
     assert shared_path.read_text(encoding='utf-8') == f'{key}: false\n'
+
+
+@pytest.mark.parametrize(('value', 'enabled'), [
+    ('true', True), ('FALSE', False), ('Yes', True), ('no', False),
+    ('" On "', True), ("'oFf'", False), ('1', True), ('0', False),
+    ('"1"', True), ("'0'", False), (None, False),
+])
+def test_deployment_policy_switch_accepts_boolean_aliases_and_absence(tmp_path, value, enabled):
+    from agent_py_agent.agent.capability.runtime_config_reload import (
+        default_capability_config_path,
+        deployment_capability_config,
+    )
+
+    path = default_capability_config_path(tmp_path)
+    path.parent.mkdir()
+    keys = ('command_approval_filter_enabled', 'target_scope_policy_enabled')
+    content = ''.join(f'{key}: {value}\n' for key in keys) if value is not None else '# 默认值\n'
+    path.write_text(content, encoding='utf-8')
+    policy = deployment_capability_config(SimpleNamespace(root=tmp_path))
+    assert all(getattr(policy, key) is enabled for key in keys)
 
 
 def test_command_deny_ask_and_explicit_allow_do_not_bypass_original_approval(tmp_path):
