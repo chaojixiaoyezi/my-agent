@@ -20,10 +20,10 @@ from agent_py_agent.agent.concurrency.interrupt import InterruptHandle
 from agent_py_agent.agent.conversation import decision_model_call as calls
 from agent_py_agent.agent.conversation import decision_policy as policy
 from agent_py_agent.agent.conversation import decision_service as service
-from agent_py_agent.agent.llm_scale.concurrency import ConcurrencyTimeout
-from agent_py_agent.agent.settings.decision_settings import (
-    execute_decision_settings_operation as settings,
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    manage_decision_settings as settings,
 )
+from agent_py_agent.agent.llm_scale.concurrency import ConcurrencyTimeout
 from agent_py_agent.agent.settings.model_profiles import (
     execute_model_profile_operation,
     model_profiles_path,

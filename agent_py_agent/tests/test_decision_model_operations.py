@@ -6,9 +6,11 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.model.call_runtime import model_call_summary
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    execute_conversation_model_operation as op,
+)
 from agent_py_agent.agent.gateway_parts import http_handlers, model_profile_service
 from agent_py_agent.agent.settings import thread_model_selection
-from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation as op
 from agent_py_agent.agent.settings.model_profiles import model_profiles_path
 from agent_py_agent.agent.settings.model_provider_schema import ModelProfileError
 from agent_py_agent.agent.user_space.home_layout import home_paths

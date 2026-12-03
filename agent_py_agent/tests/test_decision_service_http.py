@@ -179,7 +179,7 @@ def test_usage_refresh_does_not_wait_for_thread_write_lock(tmp_path, server):
 
 
 def test_admin_disabled_owner_never_reaches_the_network_and_reports_admin_disabled(tmp_path, server):
-    from agent_py_agent.agent.settings.decision_probe import probe_decision_model
+    from agent_py_agent.agent.conversation.model_execution_scope import probe_decision_model
     from agent_py_agent.agent.settings.decision_settings import execute_decision_settings_operation
 
     host, params, thread, stage = configured(tmp_path, server)

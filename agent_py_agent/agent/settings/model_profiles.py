@@ -10,7 +10,6 @@ import json
 import logging
 import os
 import tempfile
-import time
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
@@ -310,32 +309,6 @@ def public_model_profiles(data: dict, config: object) -> dict:
     return {"ok": True, "selected": data["selected"], "profiles": rows, "providers": providers}
 
 
-# LLM: 只给经本入口的 decision_read（本地与 Gateway TUI 的决策菜单）附加近 24 小时的点位诊断；模型侧（含飞书等 IM 对话）
-#   看 audit_records topic=decision 的同一份 point_diagnostics。begin_decision_stage 与 user_config 的设置读取不走这里，
-#   决策热路径不多读文件。诊断只读 decision_reach_counts 与决策结果日志的同窗口行，读不到 effective 视图时原样返回。
-#   结果类别计数取 decision_outcome_summary 的 result_categories_by_point（按 24 小时窗口全部行逐点归，含 dropped 补充行），
-#   与审计诊断共用同一来源，不再由本文件按 recent 行自归。
-# 函数用途: 在决策设置读取结果上附加每个点位“最近检查几次、调用几次、为什么没触发、结果是什么类别”。
-def _with_point_diagnostics(agent: object, result: dict) -> dict:
-    if not isinstance(result, dict) or not isinstance(result.get("effective"), dict):
-        return result
-    from ..conversation.decision_outcome_log import decision_outcome_summary
-    from ..conversation.decision_reach_counts import (
-        decision_point_diagnostics,
-        decision_reach_summary,
-    )
-    from .decision_settings_schema import POINTS
-
-    since = time.time() - 86400
-    home_paths = getattr(agent, "home_paths", None)
-    reach = decision_reach_summary(home_paths, since=since)
-    outcomes = decision_outcome_summary(home_paths, since=since, thread_ids=None)
-    categories = outcomes.get("result_categories_by_point") or {}
-    modes = {point: row.get("effective_mode") for point, row in (result["effective"].get("points") or {}).items()}
-    return {**result, "point_diagnostics": decision_point_diagnostics(POINTS, modes, reach, categories),
-            "diagnostics_window_hours": 24}
-
-
 class ModelSelectionConflict(ModelProfileError):
     """条件写入未开始，调用方需读回原窗口再决定是否重新提交。"""
 
@@ -397,15 +370,9 @@ def execute_model_profile_operation(
     selection_authority_check: Callable[[], None] | None = None,
 ) -> dict:
     lock_options = {} if blocking else {"blocking": False}
-    if read_only and operation not in {"list", "decision_read", "decision_models", "auth_status", "auth_parameters"}:
+    if read_only and operation not in {"list", "decision_models", "auth_status", "auth_parameters"}:
         raise ModelProfileError("当前模型入口只接受只读查询。")
     read_options = {"blocking": False} if read_only else {}
-    decision_operations = {"decision_read": "read", "decision_patch": "patch", "decision_reset": "reset"}
-    if operation in decision_operations:
-        from .decision_settings import execute_decision_settings_operation
-
-        result = execute_decision_settings_operation(agent, decision_operations[operation], payload.get("decision", {}), thread_id=thread_id, **read_options)
-        return _with_point_diagnostics(agent, result) if operation == "decision_read" else result
     if operation == "decision_models":
         from .decision_settings import execute_decision_settings_operation
 
@@ -413,10 +380,6 @@ def execute_model_profile_operation(
         view = _model_selection_projection(agent, read_model_profiles(model_profiles_path(agent.home_paths)), "")
         return {"ok": True, "scope": "owner", "profiles": [row for row in view["profiles"] if row.get("capability") == "decision"],
                 **({"warning": view["warning"]} if view.get("warning") else {})}
-    if operation == "decision_probe":
-        from .decision_probe import probe_decision_model
-
-        return probe_decision_model(agent, payload, thread_id=thread_id)
     path = model_profiles_path(agent.home_paths)
     if operation == "select":
         return _select_model(agent, payload, thread_id, blocking=blocking,

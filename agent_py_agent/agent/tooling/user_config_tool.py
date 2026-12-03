@@ -437,7 +437,7 @@ class UserConfigTool(BaseTool):
 #   与类状态无关，抽成模块级函数给 execute 调用，避免 UserConfigTool 类超行数软上限。
 # 函数用途: 调用原决策设置服务；群配置拒绝返回固定码，原身份/CAS 与等待上限不变。
 def _decision(agent: object | None, operation: str, params: dict) -> ToolHandlerOutcome:
-    from ..settings.decision_settings import execute_decision_settings_operation
+    from ..conversation.model_execution_scope import manage_decision_settings
     from ..settings.decision_settings_schema import (
         DecisionSettingsAccessError,
         DecisionSettingsConflict,
@@ -455,7 +455,7 @@ def _decision(agent: object | None, operation: str, params: dict) -> ToolHandler
     if refusal is not None:
         return refusal
     try:
-        report = execute_decision_settings_operation(agent, operation, payload, thread_id=thread_id, model_origin=True)
+        report = manage_decision_settings(agent, operation, payload, thread_id=thread_id, model_origin=True)
     except GroupAuthorizationError as exc:
         return ToolHandlerOutcome("user_config", False, str(exc), error_code=exc.error_code, effect_outcome="not_started")
     except DecisionSettingsConflict as exc:
@@ -479,12 +479,12 @@ def _decision(agent: object | None, operation: str, params: dict) -> ToolHandler
 #   与类状态无关，抽成模块级函数给 execute 调用，避免 UserConfigTool 类超行数软上限。
 # 函数用途: 按当前可信会话列出决策配置或发起一次用户要求的测试；真实测试失败保持工具失败及结构化报告。
 def _decision_model_operation(agent: object | None, operation: str, params: dict) -> ToolHandlerOutcome:
+    from ..conversation.model_execution_scope import execute_conversation_model_operation
     from ..settings.decision_settings_schema import (
         DecisionSettingsAccessError,
         positive_seconds,
         profile_reference,
     )
-    from ..settings.model_profiles import execute_model_profile_operation
     from ..settings.model_provider_schema import ModelProfileError
 
     if agent is None:
@@ -501,7 +501,7 @@ def _decision_model_operation(agent: object | None, operation: str, params: dict
                 raise ModelProfileError("连接测试需要明确选择已保存的决策模型编号。")
             if not thread_id:
                 raise DecisionSettingsAccessError("当前运行没有可信会话，不能发起决策连接测试。")
-        report = execute_model_profile_operation(agent, operation, payload, thread_id=thread_id)
+        report = execute_conversation_model_operation(agent, operation, payload, thread_id=thread_id)
     except InterruptedError:
         raise
     except DecisionSettingsAccessError as exc:

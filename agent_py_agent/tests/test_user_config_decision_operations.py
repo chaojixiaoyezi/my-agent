@@ -3,11 +3,12 @@ import json
 
 import pytest
 
+from agent_py_agent.agent.conversation import model_execution_scope
 from agent_py_agent.agent.runtime_context import (
     restore_current_subagent_context,
     set_current_subagent_context,
 )
-from agent_py_agent.agent.settings import decision_probe, model_profiles, thread_model_selection
+from agent_py_agent.agent.settings import model_profiles, thread_model_selection
 from agent_py_agent.agent.settings.shared_model_catalog import set_shared_profile
 from agent_py_agent.agent.tooling.user_config_tool import UserConfigTool
 from agent_py_agent.tests._tool_runtime_harness import execute_canonical_test_call
@@ -40,7 +41,7 @@ def test_directory_lists_only_current_private_and_shared_decision_profiles(confi
     hidden, _ = decision(admin, model_name="admin-private")
     set_shared_profile(admin, shared, True)
     original = model_profiles.model_profiles_path(host.home_paths).read_bytes()
-    monkeypatch.setattr(decision_probe, "probe_decision_model", lambda *_a, **_kw: pytest.fail("读取不能触发联网测试"))
+    monkeypatch.setattr(model_execution_scope, "probe_decision_model", lambda *_a, **_kw: pytest.fail("读取不能触发联网测试"))
     monkeypatch.setattr(thread_model_selection, "thread_model_profile_id", lambda *_a, **_kw: pytest.fail("目录不得初始化普通模型选择"))
     outcome = tool.execute({"action": "decision_models"})
     assert outcome.ok
@@ -60,7 +61,7 @@ def test_directory_lists_only_current_private_and_shared_decision_profiles(confi
 @pytest.mark.parametrize("extra", ["owner_id", "owner_provider", "thread_id", "run_id", "task_id", "scope", "api_key", "api_base", "custom_headers"])
 def test_new_actions_reject_extra_identity_and_connection_fields_before_dispatch(configured, monkeypatch, operation, extra):
     _host, key, _thread, tool = configured
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", lambda *_a, **_kw: pytest.fail("参数非法不得转交操作"))
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", lambda *_a, **_kw: pytest.fail("参数非法不得转交操作"))
     params = {"action": operation, extra: "forbidden-secret"}
     if operation == "decision_probe":
         params.update(profile_id=key, timeout_seconds=1)
@@ -72,7 +73,7 @@ def test_new_actions_reject_extra_identity_and_connection_fields_before_dispatch
 @pytest.mark.parametrize("seconds", [True, False, 0, -1, None, "1", float("nan"), float("inf"), -float("inf"), 10**1000])
 def test_probe_requires_finite_positive_explicit_budget(configured, monkeypatch, seconds):
     _host, key, _thread, tool = configured
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", lambda *_a, **_kw: pytest.fail("预算非法不得开始操作"))
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", lambda *_a, **_kw: pytest.fail("预算非法不得开始操作"))
     result = tool.execute({"action": "decision_probe", "profile_id": key, "timeout_seconds": seconds})
     assert not result.ok and result.error_code == "TOOL_INVALID_ARGUMENTS"
     assert result.effect_outcome == "not_started"
@@ -81,7 +82,7 @@ def test_probe_requires_finite_positive_explicit_budget(configured, monkeypatch,
 @pytest.mark.parametrize("missing", ["profile_id", "timeout_seconds"])
 def test_probe_has_no_implicit_profile_or_timeout_default(configured, monkeypatch, missing):
     _host, key, _thread, tool = configured
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", lambda *_a, **_kw: pytest.fail("缺显式参数不得探测"))
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", lambda *_a, **_kw: pytest.fail("缺显式参数不得探测"))
     params = {"action": "decision_probe", "profile_id": key, "timeout_seconds": 1}
     params.pop(missing)
     assert tool.execute(params).error_code == "TOOL_INVALID_ARGUMENTS"
@@ -90,7 +91,7 @@ def test_probe_has_no_implicit_profile_or_timeout_default(configured, monkeypatc
 @pytest.mark.parametrize("profile_id", ["", "default", "jev-test", "../../other", None])
 def test_probe_only_accepts_explicit_saved_reference(configured, monkeypatch, profile_id):
     _host, _key, _thread, tool = configured
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", lambda *_a, **_kw: pytest.fail("引用非法不得探测"))
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", lambda *_a, **_kw: pytest.fail("引用非法不得探测"))
     assert tool.execute({"action": "decision_probe", "profile_id": profile_id, "timeout_seconds": 1}).error_code == "TOOL_INVALID_ARGUMENTS"
 
 
@@ -99,7 +100,7 @@ def test_probe_requires_current_thread_but_owner_directory_can_be_read_without_o
     key, _ = decision(host)
     tool = UserConfigTool(host)
     assert tool.execute({"action": "decision_models"}).ok
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", lambda *_a, **_kw: pytest.fail("无可信会话不能探测"))
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", lambda *_a, **_kw: pytest.fail("无可信会话不能探测"))
     result = tool.execute({"action": "decision_probe", "profile_id": key, "timeout_seconds": 1})
     assert not result.ok and result.error_code == "TOOL_PERMISSION_DENIED"
     assert result.effect_outcome == "not_started"
@@ -116,7 +117,7 @@ def test_probe_passes_only_runner_thread_and_exact_original_operation_payload(co
         seen.append((context, action, payload, thread_id))
         return {"ok": True, "model_name": "jev-test", "elapsed_seconds": 0.01, "usage": {"input_tokens": 0}, "error_type": "", "message": "测试完成"}
 
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", operation)
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", operation)
     outcome = tool.execute({"action": "decision_probe", "profile_id": key, "timeout_seconds": 0.5})
     assert outcome.ok
     assert seen == [(host, "decision_probe", {"profile_id": key, "timeout_seconds": 0.5}, thread.thread_id)]
@@ -132,7 +133,7 @@ def test_user_stop_is_never_reported_as_probe_failure(configured, monkeypatch, e
     def stopped(*_args, **_kwargs):
         raise error
 
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", stopped)
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", stopped)
     with pytest.raises(type(error)):
         tool.execute({"action": "decision_probe", "profile_id": key, "timeout_seconds": 1})
 
@@ -188,7 +189,7 @@ def test_foreign_runner_thread_cannot_probe_current_owner_connection(tmp_path, s
 
 def test_original_tool_gate_can_block_probe_before_handler(configured, tmp_path, monkeypatch):
     _host, key, _thread, tool = configured
-    monkeypatch.setattr(model_profiles, "execute_model_profile_operation", lambda *_a, **_kw: pytest.fail("权限拒绝不得进入模型操作"))
+    monkeypatch.setattr(model_execution_scope, "execute_conversation_model_operation", lambda *_a, **_kw: pytest.fail("权限拒绝不得进入模型操作"))
     execution = execute_canonical_test_call(tmp_path, tools={"user_config": tool}, tool_name="user_config", allowed_tools=[],
         arguments={"action": "decision_probe", "profile_id": key, "timeout_seconds": 1})
     assert execution.result.status != "succeeded"

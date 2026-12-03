@@ -247,13 +247,15 @@ def _read_model_binding(threads, selector: dict[str, str]):
 
 def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking):
     """在原通道短锁内确认列表或选模仍针对同一个认证绑定。"""
+    from ..conversation.model_execution_scope import execute_conversation_model_operation
+
     selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
                 "channel_user_id": scope.user_id}
     if is_delegated_read_only():
         if operation not in _READ_MODEL_OPERATIONS:
             raise ModelProfileError("受托只读请求不能更改模型设置。")
-        result = execute_model_profile_operation(host, operation, payload, thread_id=thread_id,
-                                                 blocking=False, read_only=True)
+        result = execute_conversation_model_operation(host, operation, payload, thread_id=thread_id,
+                                                      blocking=False, read_only=True)
         if operation == "list":
             resolved = _read_model_binding(host.conversation_store.threads, selector)
             observed_id = resolved.thread_id if resolved is not None else ""
@@ -263,7 +265,7 @@ def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocki
                 result["selection_binding"] = selector
         return result
     if operation not in {"list", "select"}:
-        return execute_model_profile_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
+        return execute_conversation_model_operation(host, operation, payload, thread_id=thread_id, blocking=blocking)
     threads = host.conversation_store.threads
     with threads.channel_transition(**selector, blocking=blocking):
         resolved, error = threads.resolve_report(**selector)

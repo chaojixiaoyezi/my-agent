@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+from collections.abc import Callable
 from contextlib import nullcontext
 from copy import deepcopy
 from dataclasses import replace
@@ -183,21 +184,26 @@ def _execute_transaction(context: object, operation: str, payload: dict, thread_
 
 
 # LLM: 手动群覆盖先过群配置门并持策略锁到原 CAS 提交；read 保持免新增授权，通知仍在锁外。
-# 函数用途: 共用决策设置事务，保存成功后令旧建议失效。
+# 函数用途: 共用设置事务；保存并记账后，在文件锁和群策略锁外调用宿主的提交回调。
 def execute_decision_settings_operation(context: object, operation: str, payload: dict, *, thread_id: str = "", blocking: bool = True,
-                                        model_origin: bool = False) -> dict:
+                                        model_origin: bool = False, on_commit: Callable[[object, dict], None] | None = None) -> dict:
     scope = _validate_request(context, operation, payload, thread_id)
     if type(blocking) is not bool or not blocking and operation != "read":
         raise ModelProfileError("非阻塞选项仅供宿主读取决策设置。")
     guard = group_capability_guard(context, "assistant.configure", thread_id=thread_id) if operation != "read" else nullcontext()
     with guard:
         result = _execute_transaction(context, operation, payload, thread_id, scope, blocking, model_origin=model_origin)
-    return _finalize_settings_operation(context, operation, payload, result)
+    result = _record_settings_operation(context, operation, payload, result)
+    if operation != "read" and on_commit is not None:
+        try:
+            on_commit(context, result)
+        except Exception:
+            logging.getLogger(__name__).warning("决策设置已保存；进程内取消通知失败，应用前仍须重新核对版本。")
+    return result
 
 
-# LLM: 原文件事务已完成；记账和进程内通知不授予新权限、不持群策略锁。
-# 函数用途: 在设置落盘后记录公开原因及通知当前工作片重新核对版本。
-def _finalize_settings_operation(context, operation, payload, result):
+# 函数用途: 在设置落盘并释放群策略锁后记录公开原因。
+def _record_settings_operation(context, operation, payload, result):
     if operation in {"patch", "reset"}:
         # reason 只记录与展示（截断 200 字），不参与任何机器判断；写进与模型档案同一目录的修改账本，
         # /settings history 一类的入口可显示；超长时回执标明，让调用方知道原因被截断。
@@ -208,11 +214,4 @@ def _finalize_settings_operation(context, operation, payload, result):
         record_decision_change(context.home_paths, operation=operation, fields=fields, reason=reason)
         result["recorded_reason"] = reason[:200]
         result["reason_truncated"] = len(reason) > 200
-    if operation != "read":
-        try:
-            from ..conversation.decision_policy import notify_decision_settings_changed
-
-            notify_decision_settings_changed(context, result)
-        except Exception:
-            logging.getLogger(__name__).warning("决策设置已保存；进程内取消通知失败，应用前仍须重新核对版本。")
     return result

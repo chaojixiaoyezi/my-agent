@@ -48,7 +48,9 @@ def host_at(path, owner="alice"):
 # 函数用途: 便捷提交一次字段修改并返回原服务读回。
 def patch(host, changes, *, thread_id="", scope="owner"):
     revision = execute(host, "read", {"scope": scope}, thread_id=thread_id)["revision"]
-    return execute(host, "patch", {"scope": scope, "changes": changes, "expected_revision": revision}, thread_id=thread_id)
+    from agent_py_agent.agent.conversation.model_execution_scope import manage_decision_settings
+
+    return manage_decision_settings(host, "patch", {"scope": scope, "changes": changes, "expected_revision": revision}, thread_id=thread_id)
 
 
 def test_defaults_no_model_no_agent_no_credentials_and_no_owner_file(tmp_path):

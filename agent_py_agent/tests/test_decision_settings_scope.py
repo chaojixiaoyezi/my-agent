@@ -10,8 +10,8 @@ from agent_py_agent.agent.capability.config import load_capability_config
 from agent_py_agent.agent.conversation import decision_model_call as calls
 from agent_py_agent.agent.conversation import decision_policy as policy
 from agent_py_agent.agent.conversation import decision_service as service
-from agent_py_agent.agent.settings.decision_settings import (
-    execute_decision_settings_operation as execute,
+from agent_py_agent.agent.conversation.model_execution_scope import (
+    manage_decision_settings as execute,
 )
 from agent_py_agent.agent.settings.decision_settings_schema import (
     GENERAL_FIELDS,
