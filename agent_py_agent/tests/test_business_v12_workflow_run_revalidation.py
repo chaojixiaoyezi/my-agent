@@ -25,7 +25,7 @@ from agent_py_agent.agent.workflows import concurrency_policy
 from agent_py_agent.agent.workflows import engine as workflow_engine
 from agent_py_agent.agent.workflows import run_store as workflow_run_store
 from agent_py_agent.agent.workflows.business_scope import WorkflowRunContextFactory
-from agent_py_agent.agent.workflows.engine import WorkflowEngine
+from agent_py_agent.agent.workflows.engine import QueuedWorkflowDeferred, WorkflowEngine
 from agent_py_agent.agent.workflows.governance import WorkflowGovernance, workflow_candidate_hash
 from agent_py_agent.agent.workflows.review_receipts import WorkflowReviewReceipt
 from agent_py_agent.agent.workflows.run_store import WorkflowRunStore
@@ -954,23 +954,49 @@ def test_native_initial_202_cold_owner_maintenance(native, change, monkeypatch):
     ok(native, 'workflows.create', flow, idempotency_key='cold-wire-flow-create')
     store = WorkflowRunStore(home)
     entered, release = threading.Event(), threading.Event()
-    callbacks, effects = [], []
+    refused_starts, drives, effects = [], [], []
+    busy_claims = []
     received_claim, allow_worker = threading.Event(), threading.Event()
+    successor_claimed, allow_lock_probe, lock_busy = (threading.Event() for _ in range(3))
     execute_start = WorkflowEngine._execute_frozen_start
+    drive = WorkflowEngine._drive
     run_script = workflow_engine.run_script_with_datasources
 
+    def executing_claim(engine, run_id):
+        proof = engine.store._read(run_id, 'run.json', concurrent_publication=True,
+                                   include_steps=False)['concurrency_claim']
+        assert proof['phase'] == 'executing'
+        return proof['record']['nonce'], proof['callback_identity'], proof['stamp']
+
     def observe_start(engine, run_id, definition, *, revalidate, expected_binding=None):
-        callbacks.append(run_id)
-        if change == 'after-claim' and len(callbacks) == 1:
+        if change == 'after-claim' and not received_claim.is_set():
             received_claim.set()
             assert allow_worker.wait(20)
-        return execute_start(engine, run_id, definition, revalidate=revalidate, expected_binding=expected_binding)
+        if change == 'none' and run_id == successors[0] and not allow_lock_probe.is_set():
+            successor_claimed.set()
+            assert allow_lock_probe.wait(15)
+        try:
+            return execute_start(engine, run_id, definition, revalidate=revalidate, expected_binding=expected_binding)
+        except workflow_run_store._RunBusy:
+            busy_claims.append((run_id, executing_claim(engine, run_id)))
+            if change == 'none' and run_id == successors[0]:
+                lock_busy.set()
+            raise
+        except QueuedWorkflowDeferred:
+            refused_starts.append(run_id)
+            raise
+
+    def observe_drive(engine, record, definition, start):
+        run_id = record.workflow_run_id
+        drives.append((run_id, executing_claim(engine, run_id)))
+        return drive(engine, record, definition, start)
 
     def observe_script(owner_home, script_id, inputs, **options):
-        effects.append(script_id)
+        effects.append((script_id, inputs['value']))
         return run_script(owner_home, script_id, inputs, **options)
 
     monkeypatch.setattr(WorkflowEngine, '_execute_frozen_start', observe_start)
+    monkeypatch.setattr(WorkflowEngine, '_drive', observe_drive)
     monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', observe_script)
 
     def hold():
@@ -1031,8 +1057,8 @@ finally:
             run_id, *successors = [receipt['data']['workflow_run_id'] for receipt in wire]
             scope = concurrency_policy._scope(home, 'workflow', flow_id, run_id)
             with concurrency_policy._gate(scope) as directory:
-                original, *following = concurrency_policy._queue(scope, directory)
-                assert [ticket['run_id'] for ticket in (original, *following)] == [run_id, *successors]
+                original, *successor_tickets = concurrency_policy._queue(scope, directory)
+                assert [ticket['run_id'] for ticket in (original, *successor_tickets)] == [run_id, *successors]
                 assert concurrency_policy._identity_live(original['identity']) is False
             assert store.load_run(run_id).status == 'queued'
             if change == 'credential':
@@ -1090,9 +1116,17 @@ finally:
         last_id = successors[-1] if successors else run_id
         partial = any(receipt.get('partial') for receipt in receipts[-2:])
         while time.monotonic() < deadline:
+            if successor_claimed.is_set() and not allow_lock_probe.is_set():
+                # 复现观测者短暂占锁时，同一已绑定票据重试执行锁的交错。
+                with store.execution_lock(last_id):
+                    allow_lock_probe.set()
+                    assert lock_busy.wait(max(0, deadline - time.monotonic()))
             observed = _sample_native_run(store, last_id)
             if observed is not None and observed.status not in {'queued', 'running'}:
-                break
+                if change not in {'none', 'after-claim'} or store._read(
+                        last_id, 'run.json', concurrent_publication=True,
+                        include_steps=False)['concurrency_claim']['phase'] == 'released':
+                    break
             time.sleep(.02)
             if partial:
                 receipt = tick()
@@ -1107,13 +1141,25 @@ finally:
         assert original_claim['identity'] != original['identity']
         if successors:
             [following] = successors
-            assert store.load_run(following).status == 'succeeded'
-            assert callbacks == [run_id, following] and effects == ['calc', 'calc']
+            settled_successor = store.load_run(following)
+            assert settled_successor.status == 'succeeded' and settled_successor.inputs == {'value': 11}
+            assert settled_successor.steps[0].status == 'succeeded'
+            assert [item[0] for item in drives] == [run_id, following]
+            assert effects == [('calc', 7), ('calc', 11)] and not refused_starts
+            assert lock_busy.is_set()
+            claims = dict(drives)
+            assert all(claims[attempt_run] == claim for attempt_run, claim in busy_claims)
+            for driven_id, ticket in zip((run_id, following), (original, *successor_tickets), strict=True):
+                proof = store._read(driven_id, 'run.json')['concurrency_claim']
+                assert proof['phase'] == 'released' and proof['record']['nonce'] == ticket['nonce']
+                assert proof['record']['identity'] != ticket['identity']
+                assert claims[driven_id] == (ticket['nonce'], proof['callback_identity'], proof['stamp'])
         else:
-            assert callbacks == [run_id, run_id] and effects == ['calc']
+            assert refused_starts == [run_id]
+            assert [item[0] for item in drives] == [run_id] and effects == [('calc', 7)]
     elif change == 'agent-step':
         assert record.status == 'waiting_for_agent', (receipts, record.to_dict())
-        assert callbacks == [run_id] and not effects
+        assert [item[0] for item in drives] == [run_id] and not refused_starts and not effects
         step = record.steps[0]
         assert step.escalation_result['submission_state'] == 'accepted'
         submitted = agent.conversation_store.session_tasks.require(step.escalation_result['task_id'])
@@ -1126,7 +1172,7 @@ finally:
                                  'cancel': 'cancelled', 'nonce': 'queued', 'signed-input': 'queued'}[change], (
                                      receipts, record.to_dict())
         assert record.effect_outcome == 'not_started' and record.steps[0].status == 'pending'
-        assert not callbacks and not effects
+        assert not refused_starts and not drives and not busy_claims and not effects
         if change in {'credential', 'signed-input', 'nonce'}:
             reason = ('original_ticket_or_submitter_exit_unconfirmed' if change == 'nonce'
                       else 'original_host_proof_or_credential_changed')
@@ -1150,6 +1196,6 @@ finally:
                 store._commit_run_data(run_id, row)
             refused_replay()
             record = store.load_run(run_id)
-            assert not callbacks and not effects
+            assert not refused_starts and not drives and not busy_claims and not effects
     settled = record.to_dict()
     assert tick()['executed'] and store.load_run(run_id).to_dict() == settled
