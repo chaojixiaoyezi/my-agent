@@ -2869,7 +2869,7 @@ def _execute_scoped_tool_call(agent, request: ToolCallExecuteParams):
     trace_runner_tool_call_started(runtime_request.trace_request)
     from .native_tool_protocol import native_tool_presentation_scope
 
-    with native_tool_presentation_scope(agent, request.params):
+    with native_tool_presentation_scope(agent, request.params, turn_id=call.turn_id):
         return execute_traced_tool_call(runtime_request)
 
 
