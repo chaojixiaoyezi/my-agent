@@ -18,7 +18,12 @@ from typing import Any
 
 from ..contracts import file_write_policy
 from ..contracts.file_write_policy import FileWritePolicy
-from ..path_access_policy import HOST_FILE_DENIAL_CODES, PathAccessPolicy, data_root_from_boundary
+from ..path_access_policy import (
+    HOST_FILE_DENIAL_CODES,
+    PathAccessPolicy,
+    data_root_from_boundary,
+    frozen_tool_external_roots,
+)
 
 # 原导入入口复用同一份内置文件写声明。
 APPLY_PATCH_NAME = file_write_policy.APPLY_PATCH_NAME
@@ -201,6 +206,24 @@ def _path_text(raw_path: object, *, label: str = "path") -> str:
     return text
 
 
+def _missing_write_target(policy: FileWritePolicy, params: dict[str, Any]) -> WriteBoundaryDenial:
+    parameter = policy.path_parameter or policy.patch_parameter
+    value = params.get(parameter)
+    if isinstance(value, str):
+        state = "no_declared_paths" if value.strip() else "blank"
+    else:
+        state = "missing" if parameter not in params else type(value).__name__
+    if policy.path_parameter:
+        required = f'请传入允许写根内的文件路径，例如 {{"{parameter}": "result.txt"}}。'
+    else:
+        required = f'请在 {parameter} 中提供带有文件路径的补丁，例如文件头 "*** Add File: result.txt"。'
+    message = f"写入未开始。参数 {parameter} 未声明有效目标（实际类型或状态：{state}）。{required}"
+    return WriteBoundaryDenial(message, "TOOL_INVALID_ARGUMENTS", details={
+        "parameter": parameter, "value_state": state, "side_effect": "not_started",
+        "recommended_action": "repair_tool_arguments", "retryable": False,
+    })
+
+
 # LLM: Dangerous-path policy applies to every filesystem mutation; the narrower task boundary
 # is optional, but once any structured scope field exists, missing/empty allowed roots fail closed.
 #   路径门用 PathAccessPolicy.check_write（含 H3 宿主配置拒写），与插件写入上下文 workspace_write_context 保持同一裁决。
@@ -213,34 +236,41 @@ def validate_write_boundary(
     workspace_roots: list[Path] | None = None,
     path_access_mode: str = "normal",
     path_dangerous_roots: list[str] | None = None,
+    owner_scope_root: str = "",
     write_boundary: dict[str, object] | None,
     file_write: FileWritePolicy | None = None,
+    resolved_effect: str = "mutating",
 ) -> str:
 
     file_write = file_write or BUILTIN_FILE_WRITE_POLICIES.get(tool_name)
-    if file_write is None or write_boundary is None:
+    if file_write is None:
         return ""
 
     if not isinstance(params, dict):
         return "写入被阻止: 工具参数必须是 JSON 对象。"
-    enforces_scope = _boundary_enforces_write_scope(write_boundary)
-
     raw_paths = file_write_paths(file_write, params)
     if not raw_paths:
-        return ""
+        # 仅宿主的结构化效果策略可以证明同一工具的当前调用是只读分支。
+        return "" if resolved_effect == "read_only" else _missing_write_target(file_write, params)
 
+    write_boundary = write_boundary or {}
+    enforces_scope = _boundary_enforces_write_scope(write_boundary)
     roots = _normalized_workspace_roots(workspace_root, workspace_roots)
     # 数据根取写边界里宿主解析出的 owner home（H3 二审：与文件工具同一来源，不能只看环境变量）。
     path_policy = PathAccessPolicy.from_values(mode=path_access_mode, dangerous_roots=path_dangerous_roots,
+                                               owner_scope_root=owner_scope_root,
                                                agent_home_root=data_root_from_boundary(write_boundary),
                                                foreground_admin_full_access=write_boundary.get("foreground_admin_full_access") is True)
+    external_roots = frozen_tool_external_roots(write_boundary, owner_scope_root, purpose="write") if owner_scope_root else ()
     allowed_roots = _boundary_paths(write_boundary.get("allowed_write_roots"), workspace_root, roots)
     for raw_path in raw_paths:
         try:
             target = _resolve_boundary_path(raw_path, workspace_root, roots)
         except ValueError as exc:
             return f"写入被阻止: {exc}"
-        access_decision = path_policy.check_write(target)
+        access_decision = path_policy.check_with_external_roots(target, external_roots)
+        if access_decision.allowed:
+            access_decision = path_policy.host_write_decision(target)
         if not access_decision.allowed:
             code = access_decision.code if access_decision.code in HOST_FILE_DENIAL_CODES else "WRITE_FORBIDDEN"
             base_msg = f"写入被阻止: {access_decision.message}"

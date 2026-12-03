@@ -43,7 +43,7 @@ def file_write_paths(policy: FileWritePolicy | None, params: dict[str, Any]) -> 
         return []
     if policy.path_parameter:
         raw_path = params.get(policy.path_parameter)
-        return [str(raw_path)] if raw_path is not None else []
+        return [raw_path] if isinstance(raw_path, str) and raw_path.strip() else []
     patch = params.get(policy.patch_parameter)
     return _patch_declared_paths(patch) if isinstance(patch, str) else []
 
@@ -54,7 +54,7 @@ def _patch_declared_paths(patch: str) -> list[str]:
         path = _patch_declared_path(raw)
         if path:
             paths.append(path)
-    return [path for path in paths if path]
+    return paths
 
 
 def _patch_declared_path(raw: str) -> str:

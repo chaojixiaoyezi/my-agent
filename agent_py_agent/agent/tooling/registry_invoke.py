@@ -48,6 +48,7 @@ from .models import (
     ToolRuntime,
     ToolRuntimeSnapshot,
     apply_tool_execution_facts,
+    tool_effect_for_runtime_policy,
 )
 from .registry_workspace import (
     effective_registry_cwd,
@@ -64,6 +65,7 @@ from .workspace_write_scope import build_workspace_write_context
 from .write_boundary import (
     BUILTIN_FILE_WRITE_POLICIES,
     RUNTIME_INSTALL_ROOTS_KEY,
+    WriteBoundaryDenial,
     file_write_paths,
     validate_write_boundary,
     write_boundary_error_code,
@@ -81,6 +83,7 @@ _BOUNDARY_FILE_READ_TOOL_NAMES = frozenset({
 })
 _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES = frozenset({"run_command", "terminal_session", "lsp"})
 _BOUNDARY_CONTEXT_TOOL_NAMES = _BOUNDARY_FILE_READ_TOOL_NAMES | _SANDBOX_WRITE_BOUNDARY_TOOL_NAMES
+_WORKSPACE_REFRESH_ACTION = "请重新确认工作目录及授权根，在新请求中执行。"
 
 
 # LLM: 每次调用冻结权限及独立宿主owner身份；缺失身份兼容旧调用，两份非空身份不一致必须在handler前拒绝，不能修改共享handler。
@@ -146,8 +149,12 @@ def structured_tool_error(tool_name: str, error: str, hint: str, *, error_code: 
 
 # 函数用途: 写边界校验(越界返回拒绝结果,合规返回 None)。
 def _write_boundary_denied(
-    request: RegistryToolInvokeRequest, tool_params: dict[str, Any], workspace_roots: tuple[Path, ...]
+    request: RegistryToolInvokeRequest, tool_params: dict[str, Any], workspace_roots: tuple[Path, ...],
+    *, runtime: ToolRuntime | None = None,
 ) -> ToolHandlerOutcome | None:
+    file_write = _request_file_write_policy(request)
+    if file_write is None:
+        return None
     boundary_error = validate_write_boundary(
         request.tool_name,
         tool_params,
@@ -155,12 +162,18 @@ def _write_boundary_denied(
         workspace_roots=workspace_roots,
         path_access_mode=request.path_access_mode,
         path_dangerous_roots=request.path_dangerous_roots,
+        owner_scope_root=request.owner_scope_root,
         write_boundary=request.write_boundary,
-        file_write=_request_file_write_policy(request),
+        file_write=file_write,
+        resolved_effect=tool_effect_for_runtime_policy(runtime.runtime_policy, tool_params)
+        if runtime is not None else "mutating",
     )
     if not boundary_error:
         return None
-    return ToolHandlerOutcome(request.tool_name, False, boundary_error, error_code=write_boundary_error_code(boundary_error))
+    return ToolHandlerOutcome(
+        request.tool_name, False, boundary_error, error_code=write_boundary_error_code(boundary_error),
+        effect_outcome="not_started", result_envelope=getattr(boundary_error, "details", {}),
+    )
 
 
 def _request_file_write_policy(request: RegistryToolInvokeRequest) -> FileWritePolicy | None:
@@ -174,6 +187,49 @@ def _request_file_write_policy(request: RegistryToolInvokeRequest) -> FileWriteP
 
 def _uses_boundary_context(request: RegistryToolInvokeRequest) -> bool:
     return request.tool_name in _BOUNDARY_CONTEXT_TOOL_NAMES or _request_file_write_policy(request) is not None
+
+
+def frozen_tool_workspace_denial(
+    tool_name: str,
+    arguments: dict[str, Any],
+    boundary: dict[str, object] | None,
+    *,
+    file_write: FileWritePolicy | None = None,
+) -> WriteBoundaryDenial | None:
+    """审批前和实际派发共用同一次请求冻结的目录身份。"""
+    if not boundary or "workspace_ref" not in boundary:
+        return None
+    file_write = file_write or BUILTIN_FILE_WRITE_POLICIES.get(tool_name)
+    if tool_name not in _BOUNDARY_CONTEXT_TOOL_NAMES and file_write is None:
+        return None
+    workspace = workspace_ref_from_boundary(boundary)
+    if workspace is None:
+        reason = "invalid_workspace_ref"
+    elif not workspace.is_current():
+        reason = "workspace_root_changed"
+    else:
+        if all(root == workspace.root for root in workspace.roots):
+            return None
+        paths = file_write_paths(file_write, arguments)
+        if not paths:
+            raw_path = (arguments.get("working_dir") or arguments.get("cwd")
+                        or arguments.get("path") or arguments.get("directory"))
+            paths = [raw_path] if isinstance(raw_path, str) else []
+        for path in paths:
+            try:
+                target = workspace.root / Path(path.strip()).expanduser()
+            except RuntimeError:
+                continue
+            if workspace.includes_replaced_root(target):
+                break
+        else:
+            return None
+        reason = "workspace_target_root_changed"
+    summary = "工作目录引用无效" if workspace is None else "冻结的工作目录或目标根已变化"
+    return WriteBoundaryDenial(
+        f"{summary}，本次调用未执行。{_WORKSPACE_REFRESH_ACTION}", "PATH_OUTSIDE_WORKSPACE",
+        details={"reason": reason, "side_effect": "not_started", "next_action": _WORKSPACE_REFRESH_ACTION},
+    )
 
 
 def frozen_tool_path_refusal(tool_name, arguments, boundary, workspace_root, owner_scope, *,
@@ -285,24 +341,16 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
             handler_executed=False,
         )
     boundary = request.write_boundary or {}
-    if "workspace_ref" in boundary and _uses_boundary_context(request):
-        workspace = workspace_ref_from_boundary(boundary)
-        paths = (
-            file_write_paths(_request_file_write_policy(request), request.arguments)
-            if request.tool_name not in BUILTIN_FILE_WRITE_POLICIES
-            else []
+    if "workspace_ref" in boundary and (denial := frozen_tool_workspace_denial(
+        request.tool_name, request.arguments, boundary, file_write=_request_file_write_policy(request),
+    )):
+        outcome = structured_tool_error(
+            request.tool_name, str(denial), _WORKSPACE_REFRESH_ACTION, error_code=denial.code,
         )
-        raw_path = (request.arguments.get("working_dir") or request.arguments.get("cwd")
-                    or request.arguments.get("path") or request.arguments.get("directory"))
-        if workspace is None or not workspace.is_current() or any(
-            workspace.includes_replaced_root(workspace.root / Path(path).expanduser())
-            for path in paths or ([raw_path] if isinstance(raw_path, str) else [])
-        ):
-            return apply_tool_execution_facts(
-                structured_tool_error(request.tool_name, "工作目录已变化",
-                    "请重新确认工作目录并在新请求中执行。", error_code="PATH_OUTSIDE_WORKSPACE"),
-                failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False,
-            )
+        outcome.result_envelope = denial.details
+        return apply_tool_execution_facts(
+            outcome, failure_stage=ToolFailureStage.RUNTIME_GATE, handler_executed=False,
+        )
     if "delegable_scope" in boundary:
         refusal = frozen_tool_path_refusal(request.tool_name, request.arguments, boundary,
                                            request.workspace_root, request.owner_scope_root,
@@ -375,7 +423,7 @@ def _invoke_registry_tool(request: RegistryToolInvokeRequest) -> ToolHandlerOutc
             failure_stage=ToolFailureStage.RUNTIME_GATE,
             handler_executed=False,
         )
-    boundary_denied = _write_boundary_denied(request, tool_params, workspace_roots)
+    boundary_denied = _write_boundary_denied(request, tool_params, workspace_roots, runtime=runtime)
     if boundary_denied is not None:
         return apply_tool_execution_facts(
             boundary_denied,
@@ -464,6 +512,8 @@ def _file_path_receipt(request, tool, params) -> dict:
         return {}
     paths = file_write_paths(file_write, params)
     if not paths:
+        if file_write is not None:
+            return {}
         raw = params.get("path") or params.get("source_dir") or params.get("directory") or "."
         if not isinstance(raw, str):
             return {}

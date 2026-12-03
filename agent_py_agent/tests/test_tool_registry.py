@@ -17,6 +17,7 @@ from agent_py_agent.agent.tooling.models import (
     ToolModelHints,
     ToolRuntime,
     ToolSearchHit,
+    TrustedParameterBinding,
     _score_keyword_token,
 )
 from agent_py_agent.agent.tooling.registry import (
@@ -25,7 +26,13 @@ from agent_py_agent.agent.tooling.registry import (
     ToolSearchTool,
     _render_recommended_tools,
 )
+from agent_py_agent.agent.tooling.registry_invoke import (
+    RegistryToolInvokeRequest,
+    invoke_registry_tool,
+)
+from agent_py_agent.agent.tooling.registry_workspace import freeze_workspace_ref
 from agent_py_agent.tests._tool_runtime_harness import (
+    canonical_test_call,
     execute_registry_test_call,
     make_test_model_spec,
     make_test_runtime_policy,
@@ -203,7 +210,7 @@ def test_explicit_name_is_not_duplicated_in_weak_candidates(registry):
     assert not live["candidates"]
 
 
-def _dry_run_registry(root: Path) -> ToolRegistry:
+def _dry_run_registry(root: Path, *, owner_scope_root: str = "") -> ToolRegistry:
     return ToolRegistry(
         ToolRegistryParams(
             workspace_root=root,
@@ -217,6 +224,7 @@ def _dry_run_registry(root: Path) -> ToolRegistry:
             vector_search_enabled=False,
             shell_tool_timeout=30,
             shell_tool_output_max_chars=200,
+            owner_scope_root=owner_scope_root,
             operation_store_required=False,
         )
     )
@@ -301,6 +309,185 @@ def test_declared_file_scope_denies_before_asking_for_approval(tmp_path: Path) -
         assert result.error_code == error_code
         assert result.effect_outcome == "not_started"
     assert writer.calls == 0
+
+
+class _OptionalFileWriter(BaseTool):
+    model_spec = make_test_model_spec("optional_file_writer", input_schema={
+        "type": "object",
+        "properties": {
+            "destination": {"type": "string"},
+            "patch": {"type": "string"},
+            "action": {"enum": ["write", "inspect"]},
+        },
+        "additionalProperties": False,
+    })
+
+    def __init__(self, root: Path, *, approval_mode: str = "dangerous", target: str = "destination") -> None:
+        self.root = root
+        file_write = FileWritePolicy(patch_parameter=target) if target == "patch" else FileWritePolicy(path_parameter=target)
+        self.runtime_policy = replace(
+            make_test_runtime_policy(
+                "mutating", effect_by_parameter=(("action", (("inspect", "read_only"),)),),
+                approval_mode=approval_mode,
+            ),
+            file_write=file_write,
+        )
+
+    def execute(self, params: dict[str, object]) -> ToolHandlerOutcome:
+        if params.get("action") != "inspect":
+            output = self.root / (params.get("destination") or "implicit.txt")
+            output.write_text("handler ran", encoding="utf-8")
+        return ToolHandlerOutcome(self.model_spec.name, True, "called")
+
+
+@pytest.mark.parametrize("boundary", [None, {"allowed_write_roots": []}])
+@pytest.mark.parametrize(("target", "arguments"), [
+    ("destination", {}),
+    ("destination", {"destination": " "}),
+    ("patch", {"patch": "*** Begin Patch\n*** End Patch"}),
+])
+def test_optional_writer_requires_target_before_pending(tmp_path, boundary, target, arguments) -> None:
+    registry = _dry_run_registry(tmp_path)
+    writer = _OptionalFileWriter(tmp_path, approval_mode="always", target=target)
+    registry.register(writer)
+    tool_name = writer.model_spec.name
+    snapshot = registry.runtime_snapshot(run_id="test-run")
+    call = canonical_test_call(snapshot, tool_name, arguments)
+
+    execution = registry.execute_tool(call, runtime_snapshot=snapshot, write_boundary=boundary)
+
+    assert execution.result.error_code == "TOOL_INVALID_ARGUMENTS"
+    assert execution.result.effect_outcome == "not_started"
+    assert execution.result.metadata["error_details"]["parameter"] == target
+    assert not execution.result.handler_executed
+    assert "approval_pending" not in execution.states
+    assert execution.decision.approval_request is None
+    assert not (tmp_path / "implicit.txt").exists()
+
+
+@pytest.mark.parametrize("boundary", [None, {"allowed_write_roots": []}])
+@pytest.mark.parametrize("arguments", [{}, {"destination": None}, {"destination": 17}, {"destination": " "}])
+def test_registry_dispatch_declines_unproved_file_write(tmp_path, boundary, arguments) -> None:
+    registry = _dry_run_registry(tmp_path)
+    writer = _OptionalFileWriter(tmp_path)
+    registry.register(writer)
+    name = writer.model_spec.name
+    snapshot = registry.runtime_snapshot(run_id="test-run")
+    result = invoke_registry_tool(RegistryToolInvokeRequest(
+        tool_name=name, arguments=arguments, tools=registry.tools, workspace_root=tmp_path,
+        workspace_roots=[tmp_path], allowed_tools=[name], write_boundary=boundary, runtime_snapshot=snapshot,
+    ))
+
+    assert result.error_code == "TOOL_INVALID_ARGUMENTS"
+    assert result.effect_outcome == "not_started"
+    assert not result.handler_executed
+    assert not list(tmp_path.glob("*.txt"))
+
+
+def test_optional_writer_preserves_read_only_action_and_host_target(tmp_path) -> None:
+    registry = _dry_run_registry(tmp_path)
+    writer = _OptionalFileWriter(tmp_path)
+    writer.runtime_policy = replace(
+        writer.runtime_policy,
+        input_policy=replace(writer.runtime_policy.input_policy, trusted_parameter_bindings=(
+            ("destination", TrustedParameterBinding(("write_boundary.host_destination",))),
+        )),
+    )
+    registry.register(writer)
+    name = writer.model_spec.name
+    destination = tmp_path / "host.txt"
+    boundary = {"allowed_write_roots": [], "host_destination": str(destination)}
+
+    read = execute_registry_test_call(registry, name, {"action": "inspect"},
+                                      write_boundary={"allowed_write_roots": []}, call_id="inspect")
+    denied = execute_registry_test_call(registry, name, {}, write_boundary=boundary, call_id="denied")
+    assert read.ok and read.handler_executed
+    assert denied.error_code == "WRITE_FORBIDDEN" and not denied.handler_executed
+    assert not destination.exists()
+
+    allowed = execute_registry_test_call(
+        registry, name, {}, write_boundary={**boundary, "allowed_write_roots": [str(tmp_path)]}, call_id="allowed",
+    )
+    assert allowed.ok and allowed.handler_executed
+    assert destination.read_text(encoding="utf-8") == "handler ran"
+    assert not (tmp_path / "implicit.txt").exists()
+
+
+def test_declared_extension_target_respects_explicit_owner_wall(tmp_path) -> None:
+    owner = tmp_path / "owner"
+    owner.mkdir()
+    registry = _dry_run_registry(owner, owner_scope_root=str(owner))
+    writer = _OptionalFileWriter(owner)
+    registry.register(writer)
+    name = writer.model_spec.name
+    target = tmp_path / "outside.txt"
+    result = execute_registry_test_call(registry, name, {"destination": str(target)})
+    assert result.error_code == "WRITE_FORBIDDEN" and not result.handler_executed
+    assert result.effect_outcome == "not_started"
+    assert not target.exists()
+
+    snapshot = registry.runtime_snapshot(run_id="test-run")
+    direct = invoke_registry_tool(RegistryToolInvokeRequest(
+        tool_name=name, arguments={"destination": str(target)}, tools=registry.tools, workspace_root=owner,
+        workspace_roots=[owner], allowed_tools=[name], write_boundary=None, runtime_snapshot=snapshot,
+        owner_scope_root=str(owner),
+    ))
+    assert direct.error_code == "WRITE_FORBIDDEN" and not direct.handler_executed
+    assert direct.effect_outcome == "not_started"
+    assert not target.exists()
+
+
+@pytest.mark.parametrize("replace_at", ["before_request", "while_pending", "after_policy", "unchanged"])
+@pytest.mark.parametrize("secondary_root", [False, True])
+def test_frozen_writer_workspace_checked_before_approval_and_dispatch(tmp_path, replace_at, secondary_root) -> None:
+    project = tmp_path / "project"
+    project.mkdir()
+    target_root = project
+    if secondary_root:
+        target_root = tmp_path / "secondary"
+        target_root.mkdir()
+    original = tmp_path / "original"
+    registry = _dry_run_registry(project)
+    writer = _OptionalFileWriter(project, approval_mode="always")
+    registry.register(writer)
+    name = writer.model_spec.name
+    snapshot = registry.runtime_snapshot(run_id="test-run")
+    target = target_root / "result.txt"
+    destination = str(target) if secondary_root else target.name
+    call = canonical_test_call(snapshot, name, {"destination": destination})
+    workspace = freeze_workspace_ref(project, roots=(target_root,))
+    boundary = {"workspace_ref": workspace.to_record(), "allowed_write_roots": [str(target_root)]}
+
+    def replace_project(_call=None):
+        target_root.rename(original)
+        target_root.mkdir()
+
+    if replace_at == "before_request":
+        replace_project()
+    pending = registry.execute_tool(call, runtime_snapshot=snapshot, write_boundary=boundary)
+    if replace_at == "before_request":
+        rejected = pending
+        assert "approval_pending" not in rejected.states
+        assert rejected.decision.approval_request is None
+    else:
+        assert pending.result.error_code == "APPROVAL_REQUIRED"
+        binding = {**pending.decision.approval_request, "approval_id": "test-approval", "status": "APPROVED"}
+        if replace_at == "while_pending":
+            replace_project()
+        rejected = registry.execute_tool(
+            call, runtime_snapshot=snapshot, write_boundary={**boundary, "approved_actions": [binding]},
+            pre_handler_gate=replace_project if replace_at == "after_policy" else None,
+        )
+    if replace_at == "unchanged":
+        assert rejected.result.ok and target.read_text(encoding="utf-8") == "handler ran"
+        return
+    if replace_at == "after_policy":
+        assert rejected.decision.evidence["approval_applied"] is True
+    assert rejected.result.error_code == "PATH_OUTSIDE_WORKSPACE"
+    assert rejected.result.effect_outcome == "not_started"
+    assert not rejected.result.handler_executed
+    assert not target.exists()
+    assert not (original / "result.txt").exists()
 
 
 def test_runtime_rejects_file_target_absent_from_public_schema() -> None:

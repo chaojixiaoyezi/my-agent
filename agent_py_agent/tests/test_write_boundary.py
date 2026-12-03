@@ -14,6 +14,7 @@ from agent_py_agent.agent.tooling.write_boundary import (
     _path_text,
     _resolve_boundary_path,
     validate_write_boundary,
+    write_boundary_error_code,
 )
 
 
@@ -445,14 +446,15 @@ class TestValidateWriteBoundaryLockedFiles:
 
 
 class TestValidateWriteBoundaryEdgeCases:
-    def test_no_path_param_allowed(self, tmp_path):
+    def test_no_path_param_denied_even_with_allowed_root(self, tmp_path):
         result = validate_write_boundary(
             "write_file",
             {},
             workspace_root=tmp_path,
             write_boundary={"allowed_write_roots": [str(tmp_path)]},
         )
-        assert result == ""
+        assert write_boundary_error_code(result) == "TOOL_INVALID_ARGUMENTS"
+        assert result.details["side_effect"] == "not_started"
 
     def test_multiple_allowed_roots(self, tmp_path):
         allowed1 = tmp_path / "dir1"
@@ -502,9 +504,13 @@ class TestValidateWriteBoundaryEdgeCases:
         allowed.mkdir()
         target = allowed / "file.txt"
         for tool in WRITE_TOOL_NAMES:
+            arguments = (
+                {"patch": "*** Begin Patch\n*** Add File: allowed/file.txt\n+hello\n*** End Patch"}
+                if tool == "apply_patch" else {"path": str(target)}
+            )
             result = validate_write_boundary(
                 tool,
-                {"path": str(target)},
+                arguments,
                 workspace_root=tmp_path,
                 write_boundary={"allowed_write_roots": [str(allowed)]},
             )

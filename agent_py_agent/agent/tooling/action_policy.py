@@ -39,6 +39,7 @@ from .models import (
     tool_effect_for_runtime_policy,
 )
 from .registry_rate_limit_policy import tool_rate_limit_policy
+from .registry_workspace import effective_registry_cwd
 from .runtime_boundary import exact_read_boundary_error
 from .runtime_contracts import ToolCall
 from .workspace_scopes import authoritative_workspace_scopes
@@ -515,6 +516,18 @@ def _task_boundary_decision(
     effect: str,
 ) -> ActionDecision | None:
     boundary = request.write_boundary
+    file_write = runtime.runtime_policy.file_write
+    if boundary and "workspace_ref" in boundary:
+        from .registry_invoke import frozen_tool_workspace_denial
+
+        workspace_error = frozen_tool_workspace_denial(
+            request.call.tool_name, request.call.arguments, boundary, file_write=file_write,
+        )
+        if workspace_error:
+            return _deny(workspace_error.code, effect=effect, stage="runtime_gate", evidence={
+                "boundary_error": workspace_error, "error_details": workspace_error.details,
+                "next_action": workspace_error.details["next_action"],
+            })
     if boundary and "delegable_scope" in boundary:
         denial = _delegation_decision(request, runtime, effect, boundary)
         if denial is not None:
@@ -522,18 +535,20 @@ def _task_boundary_decision(
     write_error = validate_write_boundary(
         request.call.tool_name,
         request.call.arguments,
-        workspace_root=request.workspace_root,
+        workspace_root=effective_registry_cwd(request.workspace_root, boundary) if file_write else request.workspace_root,
         workspace_roots=list(request.workspace_roots) or [request.workspace_root],
         path_access_mode=request.path_access_mode,
         path_dangerous_roots=list(request.path_dangerous_roots),
+        owner_scope_root=request.owner_scope_root,
         write_boundary=boundary,
-        file_write=runtime.runtime_policy.file_write,
+        file_write=file_write,
+        resolved_effect=effect,
     )
     if write_error:
         return _deny(
             write_boundary_error_code(write_error),
             effect=effect,
-            evidence={"boundary_error": write_error},
+            evidence={"boundary_error": write_error, "error_details": getattr(write_error, "details", None)},
         )
     read_error = exact_read_boundary_error(
         request.call.tool_name,
