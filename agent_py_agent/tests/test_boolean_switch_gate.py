@@ -12,6 +12,7 @@ import pytest
 
 ROOT = Path(__file__).resolve().parents[2]
 GATE_PATH = ROOT / "scripts" / "check_boolean_switches_and_hot_reload.py"
+CHANGES_PATH = "agent_py_agent/agent/settings/parameter_changes.py"
 
 
 def _gate():
@@ -45,6 +46,7 @@ _FILES = {
             audit_enabled: bool = field(default=True, metadata={
                 "live": True, "effect": "immediate", "deployment": True, "cli_deployment_write": True,
             })
+            delivery_label: str = field(default="", metadata={"cli_deployment_write": True})
     """,
     "agent_py_agent/agent/settings/capability_config.py": """
         from dataclasses import dataclass, field
@@ -60,14 +62,50 @@ _FILES = {
     """,
     "agent_py_agent/config/agent_config.yaml": "stream_enabled: true\naudit_enabled: true\n",
     "agent_py_agent/config/capability_config.yaml": "tool_program_enabled: true\n",
-    "agent_py_agent/agent/settings/parameter_changes.py": """
-        from .live_switches import refresh_live_switches
-        def set_parameter():
-            refresh_live_switches()
-        def reset_parameter():
-            refresh_live_switches()
-        def revert_change():
-            refresh_live_switches()
+    CHANGES_PATH: """
+        from dataclasses import dataclass, fields
+        from .config import AgentConfig
+        from .live_switches import registered_configs, refresh_live_switches
+
+        CLI_DEPLOYMENT_WRITABLE_KEYS = frozenset(
+            item.name for item in fields(AgentConfig) if item.metadata.get("cli_deployment_write")
+        )
+        history = {}
+
+        @dataclass
+        class WritePaths:
+            user_path: object
+
+        @dataclass
+        class ChangeOrigin:
+            actor: str
+
+        def _commit(path, contents):
+            history[path] = path.read_text(encoding="utf-8")
+            path.write_text(contents, encoding="utf-8")
+            return {"ok": True, "change_id": "probe-change"}
+
+        def _refresh(report, path):
+            if path in registered_configs:
+                try:
+                    refresh_live_switches(registered_configs[path])
+                except TypeError as error:
+                    report["live_refresh"] = {"status": "unverified", "cause": type(error).__name__}
+            return report
+
+        def set_parameter(key, value, *, paths, origin):
+            report = _commit(paths.user_path, f"{key}: {str(value).lower()}\\n")
+            return _refresh(report, paths.user_path)
+
+        def reset_parameter(key, *, paths, origin):
+            report = _commit(paths.user_path, "")
+            return _refresh(report, paths.user_path)
+
+        def revert_change(change_id, *, paths, origin):
+            if change_id != "probe-change" or paths.user_path not in history:
+                return {"ok": False, "code": "CHANGE_NOT_FOUND"}
+            report = _commit(paths.user_path, history[paths.user_path])
+            return _refresh(report, paths.user_path)
     """,
     "agent_py_agent/agent/agent_core/runtime_mixin.py": """
         def _run_once_with_params(agent):
@@ -80,9 +118,11 @@ _FILES = {
 
         LIVE_SWITCH_KEYS = frozenset({"stream_enabled", "audit_enabled", "tool_program_enabled", "terminal_block_enabled"})
         DEPLOY_LIVE_SWITCH_KEYS = frozenset({"audit_enabled", "terminal_block_enabled"})
+        registered_configs = {}
 
         def register_live_config(config):
             config.registered = True
+            registered_configs[config.config_path] = config
 
         def refresh_live_switches(config, *, force=False):
             assert config.registered
@@ -103,7 +143,10 @@ _FILES = {
 
         def parameter_registry():
             return {
-                item.name: SimpleNamespace(effect=item.metadata.get("effect", "restart_gateway"))
+                item.name: SimpleNamespace(
+                    effect=item.metadata.get("effect", "restart_gateway"),
+                    writable=group is AgentConfig and not item.metadata.get("deployment"),
+                )
                 for group in (AgentConfig, CapabilityConfig, RuntimeGuardPolicy)
                 for item in fields(group)
             }
@@ -135,6 +178,37 @@ def test_clean_synthetic_repo_has_no_violations(tmp_path):
     assert _rules(_repo(tmp_path)) == set()
 
 
+def test_cli_deployment_projection_must_be_exported(tmp_path):
+    changes = _FILES[CHANGES_PATH].replace("CLI_DEPLOYMENT_WRITABLE_KEYS =", "UNEXPORTED_KEYS =", 1)
+    assert _rules(_repo(tmp_path, **{CHANGES_PATH: changes})) == {("A-DEPLOY-CLI", "CLI_DEPLOYMENT_WRITABLE_KEYS")}
+
+
+def test_cli_deployment_projection_must_match_all_marked_fields(tmp_path):
+    changes = textwrap.dedent(_FILES[CHANGES_PATH])
+    changes += '\nCLI_DEPLOYMENT_WRITABLE_KEYS = frozenset({"audit_enabled", "stream_enabled"})\n'
+    assert _rules(_repo(tmp_path, **{CHANGES_PATH: changes})) == {
+        ("A-DEPLOY-CLI", "delivery_label"), ("A-DEPLOY-CLI", "stream_enabled"),
+    }
+
+
+def test_settings_writers_report_bad_refresh_call_even_when_write_commits(tmp_path):
+    changes = _FILES[CHANGES_PATH].replace("refresh_live_switches(registered_configs[path])", "refresh_live_switches()")
+    root = _repo(tmp_path, **{CHANGES_PATH: changes})
+    violations, _ = _gate().run_gate(root)
+    assert {item.scope for item in violations} == {"set_parameter", "reset_parameter", "revert_change"}
+    assert all(item.rule == "A-HOOK" and "committed" in item.message and "TypeError" in item.message for item in violations)
+
+
+@pytest.mark.parametrize("writer", ("set_parameter", "reset_parameter", "revert_change"))
+def test_settings_writer_must_refresh_before_returning(tmp_path, writer):
+    before, entry = _FILES[CHANGES_PATH].split(f"def {writer}(", 1)
+    changes = before + f"def {writer}(" + entry.replace("return _refresh(report, paths.user_path)", "return report", 1)
+    root = _repo(tmp_path, **{CHANGES_PATH: changes})
+    violations, _ = _gate().run_gate(root)
+    assert [(item.rule, item.scope) for item in violations] == [("A-HOOK", writer)]
+    assert "registered config still has" in violations[0].message
+
+
 @pytest.mark.parametrize(("rel", "old", "new", "expected"), [
     ("live_switches.py", '"stream_enabled", ', "", ("A-LIVE-SET", "stream_enabled")),
     ("live_switches.py", '"stream_enabled", ', '"unknown_enabled", "stream_enabled", ', ("A-LIVE-STALE", "unknown_enabled")),
@@ -160,7 +234,7 @@ def test_refresh_stub_fails_with_correct_published_sets_and_registry(tmp_path):
     path = "agent_py_agent/agent/settings/live_switches.py"
     exports = textwrap.dedent(_FILES[path]).split("def refresh_live_switches", 1)[0]
     root = _repo(tmp_path, **{path: exports + "def refresh_live_switches(config, *, force=False):\n    return frozenset()\n"})
-    assert _rules(root) == {("A-HOOK", "audit_enabled")}
+    assert _rules(root) == {("A-HOOK", "audit_enabled"), ("A-HOOK", "refresh_live_switches")}
 
 
 @pytest.mark.parametrize(("rel", "expected"), [

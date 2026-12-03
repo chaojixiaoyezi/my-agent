@@ -35,7 +35,7 @@ import subprocess
 import sys
 import tempfile
 from collections.abc import Callable, Mapping
-from dataclasses import dataclass
+from dataclasses import dataclass, fields
 from importlib import import_module
 from pathlib import Path
 
@@ -132,15 +132,14 @@ CONSTRUCTION_FUNCS = frozenset({
     ("agent_py_agent/agent/core.py", "_tool_registry_mcp_servers"),
 })
 SNAP_HELPERS = frozenset({"_audit_enabled"})
+SETTINGS_WRITERS = ("set_parameter", "reset_parameter", "revert_change")
 HOOKS = (
-    (CHANGES, "set_parameter"),
-    (CHANGES, "reset_parameter"),
-    (CHANGES, "revert_change"),
     ("agent_py_agent/agent/agent_core/runtime_mixin.py", "_run_once_with_params"),
     ("agent_py_agent/agent/auth/manager.py", None),
     ("agent_py_agent/cli/daemon.py", None),
 )
 HOOK_NAME = "refresh_live_switches"
+CLI_WRITABLE_KEYS = "CLI_DEPLOYMENT_WRITABLE_KEYS"
 PARAM_CLASS_RE = re.compile(r"(Params|Policy|Options|Settings|Config)$")
 MODCONST_RE = re.compile(r"(^|_)(ENABLED|ENABLE|DISABLED|DISABLE)$")
 ID_RE = re.compile(r"^[A-Z]-[A-Z-]+\|[^|]+\|[^|]*\|[^|]+$")
@@ -325,11 +324,18 @@ def key_reads(node: ast.AST, keys: set[str]) -> list[tuple[str, int, str]]:
     return found
 
 
-def _published_switch_keys(name: str) -> list[str]:
-    value = getattr(import_module("agent_py_agent.agent.settings.live_switches"), name)
+def _published_keys(module: str, name: str) -> list[str]:
+    value = getattr(import_module(f"agent_py_agent.agent.settings.{module}"), name)
     if not isinstance(value, (set, frozenset)) or not all(isinstance(key, str) for key in value):
         raise TypeError(f"{name} must be a set of string keys")
     return sorted(value)
+
+
+def _cli_deployment_projection() -> dict[str, list[str]]:
+    published = _published_keys("parameter_changes", CLI_WRITABLE_KEYS)
+    config = import_module("agent_py_agent.agent.settings.config").AgentConfig
+    declared = sorted(item.name for item in fields(config) if item.metadata.get("cli_deployment_write") is True)
+    return {"published": published, "declared": declared}
 
 
 def _registry_effects(keys: list[str]) -> dict[str, str]:
@@ -359,15 +365,70 @@ def _check_live_reload(key: str) -> None:
             raise ValueError(f"refresh did not apply and report {key}={expected}")
 
 
-def _observe_runtime(keys: list[str], refresh_key: str | None) -> dict:
-    """只在冷进程里读取公开投影，并用临时配置验证双向刷新。"""
+def _check_settings_reload(writer: str, keys: list[str]) -> None:
+    changes = import_module("agent_py_agent.agent.settings.parameter_changes")
+    registry = import_module("agent_py_agent.agent.settings.parameter_registry").parameter_registry()
+    config_module = import_module("agent_py_agent.agent.settings.config")
+    live = import_module("agent_py_agent.agent.settings.live_switches")
+    key = next((name for name in keys if name in registry and registry[name].writable), None)
+    if key is None:
+        raise ValueError("no writable immediate AgentConfig boolean to exercise the public settings writer")
+
+    # 每个入口使用独立配置和台账，前一个入口失效也不能让后一个入口误判通过。
+    directory = Path.home() / writer
+    directory.mkdir()
+    path = directory / "settings.yaml"
+    path.write_text("", encoding="utf-8")
+    default = getattr(config_module.load_config(path), key)
+    if type(default) is not bool:
+        raise ValueError(f"{key} did not load with a boolean default")
+    override = not default
+    paths = changes.WritePaths(user_path=path)
+    origin = changes.ChangeOrigin(actor="test")
+    expected = default
+    args = (key,)
+    if writer == "set_parameter":
+        args = (key, override)
+        expected = override
+    elif writer == "reset_parameter":
+        path.write_text(f"{key}: {str(override).lower()}\n", encoding="utf-8")
+    else:
+        setup = changes.set_parameter(key, override, paths=paths, origin=origin)
+        if not setup.get("ok") or not setup.get("change_id"):
+            raise ValueError(f"could not create a change to revert for {key}: {setup.get('code', 'missing change_id')}")
+        args = (setup["change_id"],)
+
+    config = config_module.load_config(path)
+    initial = not expected
+    if getattr(config, key) is not initial:
+        raise ValueError(f"probe could not establish the initial value {key}={initial}")
+    live.register_live_config(config)
+    report = getattr(changes, writer)(*args, paths=paths, origin=origin)
+    if not report.get("ok"):
+        raise ValueError(f"{writer} did not commit {key}: {report.get('code', 'missing error code')}")
+    refresh = report.get("live_refresh", {})
+    if refresh.get("status") == "unverified":
+        raise ValueError(f"{writer} committed {key} but {HOOK_NAME} failed: {refresh.get('cause')}")
+    applied = getattr(config, key)
+    if getattr(config_module.load_config(path), key) is not expected:
+        raise ValueError(f"{writer} did not persist {key}={expected}")
+    if applied is not expected:
+        raise ValueError(f"{writer} committed {key}={expected} but the registered config still has {applied!r}; "
+                         f"check that {HOOK_NAME} refreshes the committed path before returning")
+
+
+def _observe_runtime(keys: list[str], refresh_key: str | None, settings_keys: list[str]) -> dict:
+    """只在冷进程里读取公开投影，并用临时配置验证直接刷新及设置写入口。"""
     observations = {
-        "LIVE_SWITCH_KEYS": lambda: _published_switch_keys("LIVE_SWITCH_KEYS"),
-        "DEPLOY_LIVE_SWITCH_KEYS": lambda: _published_switch_keys("DEPLOY_LIVE_SWITCH_KEYS"),
+        "LIVE_SWITCH_KEYS": lambda: _published_keys("live_switches", "LIVE_SWITCH_KEYS"),
+        "DEPLOY_LIVE_SWITCH_KEYS": lambda: _published_keys("live_switches", "DEPLOY_LIVE_SWITCH_KEYS"),
+        CLI_WRITABLE_KEYS: _cli_deployment_projection,
         "parameter_registry": lambda: _registry_effects(keys),
     }
     if refresh_key is not None:
         observations[HOOK_NAME] = lambda: _check_live_reload(refresh_key)
+    for writer in SETTINGS_WRITERS:
+        observations[writer] = lambda writer=writer: _check_settings_reload(writer, settings_keys)
     report = {}
     for name, observe in observations.items():
         try:
@@ -388,7 +449,7 @@ print(json.dumps(result))
 """
 
 
-def _runtime_observations(root: Path, keys: set[str], refresh_key: str | None) -> dict:
+def _runtime_observations(root: Path, keys: set[str], refresh_key: str | None, settings_keys: set[str]) -> dict:
     with tempfile.TemporaryDirectory(prefix="boolean-switch-gate-") as home:
         env = dict.fromkeys((
             "HOME", "MY_AGENT_HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
@@ -396,7 +457,7 @@ def _runtime_observations(root: Path, keys: set[str], refresh_key: str | None) -
         ), home)
         if "SYSTEMROOT" in os.environ:
             env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
-        args = json.dumps([sorted(keys), refresh_key])
+        args = json.dumps([sorted(keys), refresh_key, sorted(settings_keys)])
         try:
             result = subprocess.run(
                 [sys.executable, "-I", "-S", "-B", "-c", _RUNTIME_PROBE, str(Path(__file__).resolve()), args],
@@ -475,17 +536,22 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
             add("A-REGISTRY-EFFECT", field["file"], field["class"], k,
                 "live field must declare its actual immediate or conditional effect")
 
-    refresh_key = next((k for k in sorted(live_keys & state_a) if cfg_fields[k]["family"] == "agent"
-                        and cfg_fields[k].get("effect") == "immediate"), None)
-    runtime = _runtime_observations(root, state_a, refresh_key)
+    immediate = {k for k in live_keys & state_a if cfg_fields[k]["family"] == "agent"
+                 and cfg_fields[k].get("effect") == "immediate"}
+    refresh_key = min(immediate, default=None)
+    runtime = _runtime_observations(root, state_a, refresh_key, immediate - deploy_tier)
     for name, rule, rel in (
         ("LIVE_SWITCH_KEYS", "A-LIVE-SET", LIVE_MODULE),
         ("DEPLOY_LIVE_SWITCH_KEYS", "A-DEPLOY-SET", LIVE_MODULE),
+        (CLI_WRITABLE_KEYS, "A-DEPLOY-CLI", CHANGES),
         ("parameter_registry", "A-REGISTRY-EFFECT", REGISTRY),
         (HOOK_NAME, "A-HOOK", LIVE_MODULE),
     ):
         if "error" in runtime.get(name, {}):
             add(rule, rel, name, refresh_key if name == HOOK_NAME else name, runtime[name]["error"])
+    for writer in SETTINGS_WRITERS:
+        if "error" in runtime[writer]:
+            add("A-HOOK", CHANGES, writer, HOOK_NAME, runtime[writer]["error"])
 
     actual_live = runtime["LIVE_SWITCH_KEYS"].get("value")
     if actual_live is not None:
@@ -499,6 +565,13 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
             add("A-DEPLOY-SET", LIVE_MODULE, "DEPLOY_LIVE_SWITCH_KEYS", k, "deployment live key is missing from the published set")
         for k in sorted(set(actual_deploy) - deploy_live):
             add("A-DEPLOY-SET", LIVE_MODULE, "DEPLOY_LIVE_SWITCH_KEYS", k, "published deployment live key has no deployment live field declaration")
+    cli_projection = runtime[CLI_WRITABLE_KEYS].get("value")
+    if cli_projection is not None:
+        declared, published = set(cli_projection["declared"]), set(cli_projection["published"])
+        for k in sorted(declared - published):
+            add("A-DEPLOY-CLI", CHANGES, CLI_WRITABLE_KEYS, k, "field marked cli_deployment_write is missing from the public export")
+        for k in sorted(published - declared):
+            add("A-DEPLOY-CLI", CHANGES, CLI_WRITABLE_KEYS, k, "public export includes a key without a cli_deployment_write field declaration")
     actual_effects = runtime["parameter_registry"].get("value")
     if actual_effects is not None:
         for k in sorted(state_a):
@@ -539,7 +612,7 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
     for k in sorted(deploy_live & (tunable | usb)):
         add("A-DEPLOY-WRITER", UCC, "TUNABLE_KEYS|USER_SETTINGS_BOUNDARY_KEYS", k, "deploy-live bool writable by /settings or the model")
     for k in sorted(k for k in deploy_tier - restart_only if cfg_fields[k]["family"] == "agent" and k not in cli_writable):
-        add("A-DEPLOY-CLI", CHANGES, "CLI_DEPLOYMENT_WRITABLE_KEYS", k, "agent deploy-live bool not writable by `my-agent config set`")
+        add("A-DEPLOY-CLI", CHANGES, CLI_WRITABLE_KEYS, k, "agent deploy-live bool not writable by `my-agent config set`")
 
     facts = {
         "config_bools": len(cfg_fields), "state_b_present": sorted(state_b_present), "state_a": len(state_a),
