@@ -42,7 +42,7 @@ def resolve_host_command_approval(prepared: ToolExecutorRequest, execution: Tool
                     if isinstance(raw, Mapping) else ToolApprovalDecision(request.permission_id, "unavailable"))
     except Exception as error:  # noqa: BLE001 普通运输失败仍原未启动；实际未结交原Future而非覆盖为拒绝
         from ...conversation.agent_tool_approval import capture_approval_retirement_call
-        from ...gateway_parts.private_approval_control import raise_private_approval_transport_error
+        from ...conversation.approval_transport import raise_private_approval_transport_error
 
         capture_approval_retirement_call(error, request, execution)
         raise_private_approval_transport_error(error)

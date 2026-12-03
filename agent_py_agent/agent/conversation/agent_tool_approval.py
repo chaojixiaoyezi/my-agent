@@ -580,9 +580,7 @@ class AgentToolApprovalSinkMixin:
             if decision.decision == "approved_owner" and grant_key:
                 record_owner_operation_grant(self.agent.home_paths, grant_key, source="agent_tool_approval")
         except (FileNotFoundError, OSError, RuntimeError, TypeError, ValueError) as error:
-            from ..gateway_parts.private_approval_control import (
-                raise_private_approval_transport_error,
-            )
+            from .approval_transport import raise_private_approval_transport_error
             raise_private_approval_transport_error(error)
             permission_id = str(request_value.get("permission_id") or "").strip()
             if not permission_id:
@@ -648,7 +646,7 @@ def publish_agent_tool_approval(
     try:
         publish_im_tool_approval(agent, handle)
     except (FileNotFoundError, OSError, RuntimeError, TypeError, ValueError) as error:
-        from ..gateway_parts.private_approval_control import raise_private_approval_transport_error
+        from .approval_transport import raise_private_approval_transport_error
         raise_private_approval_transport_error(error)
         pass  # IM 不可用仍保留原 TUI/Web 消费路径，不伪造已送达或用户批准。
     return handle

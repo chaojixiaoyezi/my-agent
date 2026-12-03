@@ -6,6 +6,12 @@ import time
 from dataclasses import replace
 
 from ..contracts.tool_approval import ToolApprovalDecision
+from ..conversation.approval_transport import (
+    is_private_approval_transport_error as is_private_approval_transport_error,
+)
+from ..conversation.approval_transport import (
+    raise_private_approval_transport_error as raise_private_approval_transport_error,
+)
 from ..conversation.control_commands import ConversationControlResult
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space.owner_resolver import (
@@ -301,20 +307,6 @@ def private_approval_status(receipt):
                 'message': '原审批点击的结果尚未确认；系统不会重复批准，请查询原任务状态。'}
     return {'ok': True, 'status': 'queued', 'operation_id': receipt.operation_id, 'decision': 'pending',
             'message': '审批点击已受理，仍待原执行者核验；尚未批准或拒绝本次调用。'}
-
-
-def is_private_approval_transport_error(error):
-    from ..backends.bounded_call import BoundedCallExitUnconfirmedError
-    from ..common.owner_write_errors import ToolWriteContextUnavailable
-    from ..conversation.agent_tool_approval import ApprovalRetirementUnconfirmedError
-    return isinstance(error, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable,
-                              ApprovalRetirementUnconfirmedError))
-
-# LLM: 只认真实类型，普通同码异常不升级；同一未结对象必须交原请求/P3出口，不当unavailable退休。
-# 函数用途: 在旧best-effort边界优先穿透实际运输异常。
-def raise_private_approval_transport_error(error):
-    if is_private_approval_transport_error(error):
-        raise error
 
 
 # LLM: 新输入仍守原已发送私人卡及绝对截止；只读对账不调用本门，以免过期抹掉已记录决定。

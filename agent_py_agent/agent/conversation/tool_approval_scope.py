@@ -227,7 +227,7 @@ def tool_approval_scope_is_current(agent: object, expected: ToolApprovalScope) -
     try:
         current = tool_approval_scope(agent, expected.run_id)
     except (OSError, RuntimeError, TypeError, ValueError) as error:
-        from ..gateway_parts.private_approval_control import raise_private_approval_transport_error
+        from .approval_transport import raise_private_approval_transport_error
         raise_private_approval_transport_error(error)
         return False
     return bool(current.active and current == expected)

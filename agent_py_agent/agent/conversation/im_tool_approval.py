@@ -188,7 +188,7 @@ def request_foreground_im_permission(agent, value, *, cancellation_token=None):
         sink = SimpleNamespace(agent=agent, task_id=task_id, thread_id=scope.thread_id, approval_interactive=True)
         return AgentToolApprovalSinkMixin.request_permission(sink, value, cancellation_token=cancellation_token)
     except (ValueError, RuntimeError, OSError) as error:
-        from ..gateway_parts.private_approval_control import raise_private_approval_transport_error
+        from .approval_transport import raise_private_approval_transport_error
         raise_private_approval_transport_error(error)
         from ..contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest
         request = ToolApprovalRequest.from_mapping(value)
