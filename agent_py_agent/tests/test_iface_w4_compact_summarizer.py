@@ -315,12 +315,17 @@ def test_injected_summary_failures_keep_original_checkpoint_and_cas_rules(tmp_pa
         monkeypatch.setattr(store.threads, "update_compact_state", conflicting_commit)
     expected = (DataCorruptionError if "rewrite" in failure else ToolCancelled if failure == "typed-cancel"
                 else InterruptedError if "cancel" in failure else RuntimeError)
-    with pytest.raises(expected):
+    if failure == "cas":
+        expected = compact.CompactSurfaceSupersededError
+    with pytest.raises(expected) as caught:
         _run(agent, thread, source, summarize, interrupt_check=lambda: stopped[0], progress_callback=progress)
+    if failure == "cas":
+        assert caught.value.code == "COMPACT_GENERATION_CHANGED"
+    superseded = failure == "cas" or "cancel" in failure
     assert len(calls) == 1
-    assert events[-1]["phase"] == ("superseded" if "cancel" in failure else "failed")
+    assert events[-1]["phase"] == ("superseded" if superseded else "failed")
     assert all(event["phase"] != "completed" for event in events)
-    _assert_uncommitted(agent, thread, failures=0 if "cancel" in failure else 1)
+    _assert_uncommitted(agent, thread, failures=0 if superseded else 1)
     assert path.read_bytes() == (rewritten if "rewrite" in failure else before)
 
 

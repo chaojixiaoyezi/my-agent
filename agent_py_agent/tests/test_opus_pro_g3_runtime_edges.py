@@ -176,7 +176,7 @@ def test_compact_recovery_candidate_ignores_a_parked_marker_of_a_stopped_task(tm
     class _Captured(Exception):
         pass
 
-    def history_source(rows, request_id, work_scope, *, parked_task_id=""):
+    def history_source(rows, request_id, *, parked_task_id=""):
         seen.append(parked_task_id)
         raise _Captured
 

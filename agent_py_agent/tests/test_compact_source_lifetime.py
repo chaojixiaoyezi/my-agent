@@ -26,6 +26,7 @@ from agent_py_agent.agent.conversation.compact import (
     prepare_conversation_context,
 )
 from agent_py_agent.agent.conversation.compact_checkpoint import committed_compact_checkpoint_chain
+from agent_py_agent.agent.conversation.compact_guard import CompactSurfaceSupersededError
 from agent_py_agent.agent.conversation.compact_progress_pulse import compact_progress_pulse
 from agent_py_agent.agent.conversation.compact_projection import ConversationCompactProjection
 from agent_py_agent.agent.conversation.compact_provider_surface import (
@@ -222,13 +223,17 @@ def test_failed_summary_or_commit_preserves_original_coverage(tmp_path, monkeypa
         monkeypatch.setattr(store.threads, 'update_compact_state', conflict)
     monkeypatch.setattr(compact_request_budget, 'generate_auxiliary_model_response', generate)
     expected_error = InterruptedError if failure.endswith('cancel') else DataCorruptionError if 'rewrite' in failure else RuntimeError
-    with pytest.raises(expected_error):
+    if failure == 'cas':
+        expected_error = CompactSurfaceSupersededError
+    with pytest.raises(expected_error) as caught:
         _prepare(agent, thread, source, interrupt_check=lambda: stopped[0], progress_callback=progress)
+    if failure == 'cas':
+        assert caught.value.code == 'COMPACT_GENERATION_CHANGED'
     current = store.threads.require(thread.thread_id)
     assert calls and current.compact_generation == 0 and not current.compact_checkpoint_id and not current.summary
     assert committed_compact_checkpoint_chain(agent, current) == ()
     assert current.compacted_through_byte_offset == 0 and not current.compacted_through_message_id
-    assert current.compact_consecutive_failures == (0 if failure.endswith('cancel') else 1)
+    assert current.compact_consecutive_failures == (0 if failure == 'cas' or failure.endswith('cancel') else 1)
     assert path.read_bytes() == (before.replace(b'xxxx', b'yyyy', 1) if 'rewrite' in failure else before)
 
 
