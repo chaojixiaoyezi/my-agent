@@ -782,6 +782,7 @@ def test_input_reconcile_expired_after_settle_keeps_version_pending(tmp_path, mo
     assert report['checked'] == report['consumed'] == report['pending_ack'] == 1
     assert report['yielded'] and report['deferred_busy'] == 0
     assert [request_id for request_id, _ in recovery.page('receipt')] == [key]
-    assert not (paths.root / 'input_receipts' / 'state' / 'reconcile_cursor.json').exists()
+    cursor = paths.root / 'input_receipts' / 'state' / 'reconcile_cursor.json'
+    assert read_json_file(cursor)['last_name'] == f'{key}.json'
     resumed = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=real_time() + 1)
     assert resumed['pending_ack'] == 0 and recovery.page('receipt') == ()

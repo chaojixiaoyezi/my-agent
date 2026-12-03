@@ -10,6 +10,7 @@ from __future__ import annotations
 唯一回执；按原 guidance 的请求/任务目标对账，不用同名运输请求代替持久任务状态。
 """
 
+import errno
 import hashlib
 import json
 import logging
@@ -238,11 +239,13 @@ def _raise_if_exit_unconfirmed(error: BaseException) -> None:
 #   其余 load_error 才是数据损坏。调用方绝不把锁忙拒成“损坏”。
 # 函数用途: 按报告里的锁忙/读取错误分流抛出，锁忙保持可重试语义。
 def _raise_for_input_read_report(report, corruption_message: str) -> None:
+    error = report.load_error
     if report.lock_busy:
-        raise BlockingIOError("gateway input lock is busy")
-    if report.load_error is not None:
+        number = error.get("errno") if isinstance(error, dict) else None
+        raise BlockingIOError(number if type(number) is int and number > 0 else errno.EBUSY,
+                              "gateway input lock is busy")
+    if error is not None:
         # JSON读取报告不能把瞬时IO包装成可隔离的损坏；仅依结构化类型/类别保留重试。
-        error = report.load_error
         if isinstance(error, dict) and (error.get('category') == 'io' or error.get('error_type') in {
                 'OSError', 'PermissionError', 'BlockingIOError', 'TimeoutError', 'FileNotFoundError',
                 'InterruptedError', 'IsADirectoryError', 'NotADirectoryError'}):
@@ -825,9 +828,12 @@ def reconcile_gateway_input_request(
 # 函数用途: 判断归档请求是否已离开inbox/processing，避免误结算仍在排队或处理的输入。
 def _terminal_request_without_hot(paths: GatewayPaths, request_id: str) -> bool:
     name = f"{request_id}.json"
+    inbox, processing = paths.inbox / name, paths.processing / name
+    if inbox.is_file() or processing.is_file():
+        return False
     # 终态未知向原输入对账错误上报，不能返回 False 触发重新排队或投递。
-    return (gateway_terminal_exists(paths, name) and not (paths.inbox / name).is_file()
-            and not (paths.processing / name).is_file())
+    # 找到终态后复核热区，覆盖归档查询期间出现热请求的情况。
+    return gateway_terminal_exists(paths, name) and not inbox.is_file() and not processing.is_file()
 
 
 # LLM: 调用方持原输入锁并已核canonical摘要；只有原guidance确认consumed才写消费，拒绝/缺失仍保终态未知。
@@ -1182,23 +1188,27 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
                     awaiting_ack = False
             except BoundedCallExitUnconfirmedError:
                 raise
-            except BlockingIOError:
-                if awaiting_ack:
-                    summary["pending_ack"] += 1
-                if time_expired():
+            except (BlockingIOError, ProjectionReadUnavailableError, RuntimeDatabaseDeferred) as exc:
+                lock_busy = isinstance(exc, BlockingIOError)
+                projection_deadline = (isinstance(exc, ProjectionReadUnavailableError)
+                                       and exc.reason == "projection_read_deadline")
+                if (lock_busy or projection_deadline) and time_expired():
                     if awaiting_ack:
                         # 已完成源处理，原版本仍由 pending 索引保管，下一拍可先扫描下一个键。
+                        summary["pending_ack"] += 1
                         last_path = path
                     summary["yielded"] = True
                     break
-                summary["deferred_busy"] += 1
-                # 锁忙的版本仍在 pending 部分索引，游标绕回时可以再次领取。
-                last_path = path
-                if should_stop():
-                    summary["yielded"] = True
-                    break
-                continue
-            except (ProjectionReadUnavailableError, RuntimeDatabaseDeferred) as exc:
+                if lock_busy:
+                    if awaiting_ack:
+                        summary["pending_ack"] += 1
+                    summary["deferred_busy"] += 1
+                    # 锁忙的版本仍在 pending 部分索引，游标绕回时可以再次领取。
+                    last_path = path
+                    if should_stop():
+                        summary["yielded"] = True
+                        break
+                    continue
                 _input_reconcile_stage_error(summary, "receipt", exc, effect="unknown", request_id=path.stem)
             except Exception as exc:
                 summary["errors"] += 1
@@ -1479,14 +1489,7 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
         summary["checked"] += 1
         summary["queued"] += 1
         return True
-    try:
-        receipt = read_gateway_input_receipt(paths, path.stem)
-    except BlockingIOError as exc:
-        check_io_deadline(gateway_cleanup_deadline())
-        if _periodic_reconcile_busy_skip.get():
-            # 回执自身读取失败仍按可重试 I/O 错误记账，仅目标业务锁争用跳过并计数 deferred_busy。
-            raise OSError(str(exc)) from exc
-        raise
+    receipt = read_gateway_input_receipt(paths, path.stem)
     if receipt is None:
         return False
     summary["checked"] += 1
