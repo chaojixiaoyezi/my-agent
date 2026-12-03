@@ -19,8 +19,8 @@ from typing import get_args, get_origin, get_type_hints
 from ..common import nofollow_fs
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.home_paths import MyAgentHomePaths
 from ..common.nofollow_fs import read_bytes_beneath
-from ..user_space.home_layout import MyAgentHomePaths
 
 _SCHEMA = "deployment-policy.v1"
 # 部署策略源文件允许安全读取的最大字节数。

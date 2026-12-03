@@ -5,9 +5,11 @@ agent_py_agent/agent/
 |-- adapter/feishu_password_card_control.py  # 飞书密码卡签名、回执与取消控制
 |-- backends/output_limits.py                # 模型输出和压缩摘要预留的共用计算
 |-- common/configured_home.py                # 配置、环境和宿主冻结的数据根选择
+|-- common/home_paths.py                     # 只计算部署及 owner 路径，初始化仍由宿主完成
 |-- contracts/
 |   |-- file_write_policy.py                  # 文件写策略和原三个内置工具的有序声明
 |   |-- local_channel.py                       # 本机会话标识和 transcript 交付能力
+|   |-- owner_access.py                        # 宿主与本机 owner 的纯权限判据
 |   |-- runtime_ports.py                       # 窄口读取运行配置、owner 目录和子代理注册表
 |   |-- static_site_check.py                   # 产物与执行统一的站点静态检查
 |   |-- storage_lane_budget.py                 # 存储车道的共享边界与预算
@@ -15,9 +17,16 @@ agent_py_agent/agent/
 |   |-- tool_execution_result.py               # 已结算工具结果事实与验证
 |   `-- tool_runtime_snapshot.py               # 规范工具运行快照和稳定指纹
 |-- conversation/approval_transport.py        # 审批退役和传输错误分类
+|-- conversation/reasoning_probe.py           # 推理档位检测的短任务、执行与回执
+|-- agent_core/self_map_settings.py            # 设置能力在 self_map 中的只读投影
 |-- io/process_pipe_pump.py                    # POSIX 子进程输出与唤醒泵
 |-- local_storage/candidate_paths.py           # FTS 与维护使用的安全候选路径
-|-- settings/auxiliary_model_selection.py      # 后台辅助模型的持久设置
+|-- settings/
+|   |-- auxiliary_model_selection.py           # 后台辅助模型的持久设置
+|   |-- capability_config.py                   # 能力配置字段和文件解析
+|   |-- capability_config_models.py            # 能力配置只读快照与刷新结果
+|   |-- capability_config_reload.py            # 能力配置按同一来源读取与刷新
+|   `-- connection_revision.py                 # 进程内模型连接版本摘要
 |-- tooling/host_commands/                    # 宿主命令的执行、审批与原回执
 `-- user_space/
     |-- managed_owner_generation.py           # 受管 owner 执行代次与授权核验

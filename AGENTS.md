@@ -51,7 +51,7 @@
 ## 四、语言、注释与配置开关
 
 - **语言与注释**：面向用户文案/配置注释/Markdown 用中文；代码标识符用英文；双层注释硬门（`# LLM:` / `# 函数用途:`）与代码尺寸数值门已退役，仅在非显而易见边界写说明“为什么”的简短中文注释。
-- **配置开关**：改变模型请求、记忆写入、自学习、工具范围、安全边界或带来显著开销时加开关，并同步更新 `agent_config.yaml`（中文注释）、[AgentConfig](agent_py_agent/agent/settings/config.py) 和 `parameter_registry.py`。子代理、授权及能力上抛参数放 `capability_config.yaml`，字段定义见 [CapabilityConfig](agent_py_agent/agent/capability/config.py)（数字限制 `0` 表示不限制）。
+- **配置开关**：改变模型请求、记忆写入、自学习、工具范围、安全边界或带来显著开销时加开关，并同步更新 `agent_config.yaml`（中文注释）、[AgentConfig](agent_py_agent/agent/settings/config.py) 和 `parameter_registry.py`。子代理、授权及能力上抛参数放 `capability_config.yaml`，字段定义见 [CapabilityConfig](agent_py_agent/agent/settings/capability_config.py)（数字限制 `0` 表示不限制）。
 - **模块专项设计**：自学习/Skill、Compact、Gateway、子代理等模块业务规格见 `docs/design/` 与 `DESIGN_LEDGER.md`，不重复写入本文件。
 
 ---
