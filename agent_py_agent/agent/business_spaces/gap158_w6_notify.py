@@ -36,6 +36,7 @@ from ..plugin_host.errors import HostAPIError
 from ..runtime_db.operations import RuntimeConflictError
 from ..runtime_db.repository import RuntimeRepository
 from ..runtime_db.schema import runtime_db_path
+from ..settings.defaults import config_value_or_default
 from ..tooling.web import _default_network_resolver, _network_safety_error, _normalize_url
 from ..tooling.web_fetch_runtime import (
     _connection_timed_out,
@@ -151,7 +152,7 @@ def _validate_url(value, config, previous=(), *, deadline=None, egress=None):
         literal = _canonical_ip(host)
         resolved = (literal,) if literal else _resolve_bounded(host, deadline - time.monotonic())
         settings = NetworkSafetySettings(
-            allowed_private_hosts=tuple(getattr(config, 'allowed_private_hosts', ()) or ()),
+            allowed_private_hosts=tuple(config_value_or_default(config, 'allowed_private_hosts') or ()),
             allow_private_resolution=False, previous_resolved_ips=tuple(previous),
             gateway_endpoint=GatewayEndpointConfig(getattr(config, 'gateway_port', None)), egress_policy=egress)
         if not resolved:
@@ -629,7 +630,7 @@ def handle_notify(call):
         config = _config(call)
         return {'enabled': notify_ready(call), 'channel_kinds': ['webhook'],
             'max_channels': _limit('NOTIFY_CHANNELS_MAX_PER_OWNER'),
-            'outbound_allowlist_configured': bool(getattr(config, 'allowed_private_hosts', ())),
+            'outbound_allowlist_configured': bool(config_value_or_default(config, 'allowed_private_hosts')),
             'delivery_timeout_seconds': _timeout(config)}
     if call.action == 'notify.channels.list':
         return _channels_list(call)

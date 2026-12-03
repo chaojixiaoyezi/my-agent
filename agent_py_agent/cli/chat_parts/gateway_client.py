@@ -25,6 +25,7 @@ from ...agent.gateway_parts.response_renderer import (
     project_gateway_stream_chunk,
     read_gateway_terminal_response_file_when_ready,
 )
+from ...agent.settings.defaults import config_value_or_default
 
 # Gateway 繁忙时的协议重试间隔，停止请求在最后再试一次。
 GATEWAY_BUSY_RETRY_DELAYS = (0.2, 0.4, 0.8)
@@ -515,7 +516,7 @@ class NetworkGatewayObserver:
             headers["Content-Type"] = "application/json"
             data = json.dumps(payload, ensure_ascii=False).encode("utf-8")
         request = urllib.request.Request(self.base_url + path, data=data, headers=headers, method=method)
-        timeout = max(0.1, float(total_deadline_seconds if total_deadline_seconds is not None else getattr(self.agent.config, "gateway_request_timeout", 30)))
+        timeout = max(0.1, float(total_deadline_seconds if total_deadline_seconds is not None else config_value_or_default(self.agent.config, "gateway_request_timeout")))
         try:
             with open_authenticated_request(request, timeout=timeout) as response:
                 raw = response.read(STREAM_CHUNK_READ_MAX_BYTES + 1)

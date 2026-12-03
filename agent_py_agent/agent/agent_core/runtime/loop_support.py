@@ -57,7 +57,7 @@ from ...prompting_parts.memory_context import (
 )
 from ...runtime_context import current_subagent_run_id
 from ...runtime_errors import runtime_error_report
-from ...settings.defaults import context_window_or_default
+from ...settings.defaults import config_value_or_default, context_window_or_default
 from ...tooling.delegated_scope import is_delegated_read_only
 from ...tooling.output_projection import project_tool_output_body, redact_tool_output_text
 from ...tooling.registry_workspace import WorkspaceRef as WorkspaceRef
@@ -728,7 +728,7 @@ def _formal_memories_for_request(
     )
 
     queries = supplemental_query_candidates(getattr(request, "user_prompt", ""))
-    top_k = max(1, int(getattr(agent.config, "memory_top_k", 1) or 1))
+    top_k = max(1, int(config_value_or_default(agent.config, "memory_top_k") or 1))
     slots = max(0, top_k - len(long_term_memories))
     remaining = _formal_recall_room(memories, budget)
     post_eligible = sum(str(getattr(row, "kind", "") or "") not in {"hot", "lesson"} for row in memories) >= 2
@@ -1621,7 +1621,7 @@ def _validate_native_input_media(agent, params, protocol):
 
         raise InputMediaError("附件需要支持原生多模态消息的模型连接，当前连接未启用原生协议。")
     media = (params.task_attributes or {}).get("input_media") or ()
-    declared = getattr(getattr(agent, "config", None), "model_input_modalities", ()) or ()
+    declared = config_value_or_default(getattr(agent, "config", None), "model_input_modalities") or ()
     required = {ref["media_type"].split("/", 1)[0] for ref in media}
     if media and declared and not required.issubset(set(declared)):
         from ...conversation.input_media import InputMediaError

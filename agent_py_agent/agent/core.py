@@ -125,7 +125,7 @@ from .scheduler import SchedulerDueIndex, SchedulerRepository, SchedulerService,
 from .scheduler.active_run_closeout import SchedulerFollowUpPolicy, waiting_grace_seconds
 from .scheduler.repository import SchedulerStateError
 from .settings import AgentConfig
-from .settings.defaults import owner_agent_slot_count
+from .settings.defaults import config_value_or_default, owner_agent_slot_count
 from .settings.model_scope import ModelScopedAttribute
 from .settings.runtime_guard_config import runtime_guard_policy
 from .subagents.manager import SubAgentManager
@@ -662,7 +662,7 @@ class SimpleAgent(
                 owner_provider=self.home_paths.owner_provider or "local",
                 owner_kind=self.home_paths.owner_kind or "main",
                 owner_id=self.home_paths.owner_id or "local/main",
-                due_owner_id=str(getattr(config, "my_agent_owner_id", "") or "main"),
+                due_owner_id=str(config_value_or_default(config, "my_agent_owner_id") or "main"),
                 default_timezone=str(getattr(config, "timezone", "") or ""),
                 quota_enforcer=self.owner_quota,
                 due_index=SchedulerDueIndex(self.home_paths.global_index_dir / "scheduler_due.sqlite3"),
@@ -1365,8 +1365,8 @@ def _build_tool_registry(agent: SimpleAgent, config: AgentConfig, *, defer_mcp_c
             web_max_chars=config.tool_web_max_chars,
             http_timeout=config.tool_http_timeout,
             gateway_port=config.gateway_port,
-            allowed_private_hosts=tuple(getattr(config, "allowed_private_hosts", None) or ()),
-            allowed_private_hosts_provider=lambda: tuple(getattr(getattr(agent, "config", None), "allowed_private_hosts", None) or ()),
+            allowed_private_hosts=tuple(config_value_or_default(config, "allowed_private_hosts") or ()),
+            allowed_private_hosts_provider=lambda: tuple(config_value_or_default(getattr(agent, "config", None), "allowed_private_hosts") or ()),
             catalog_limit=TOOL_CATALOG_LIMIT_COUNT,
             catalog_mode=config.tool_catalog_mode,
             catalog_categories=config.tool_catalog_categories,

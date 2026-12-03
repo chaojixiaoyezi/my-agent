@@ -620,7 +620,7 @@ class _CuratorLifecycleMixin:
                 1,
                 min(
                     1000,
-                    int(getattr(live_cfg, "retention_scan_slice_entries", 1000) or 1000),
+                    int(live_cfg.retention_scan_slice_entries or 1000),
                 ),
             )
             try:

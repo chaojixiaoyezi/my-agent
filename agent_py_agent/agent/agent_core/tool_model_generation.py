@@ -62,6 +62,7 @@ from ..runtime_context import (
     current_subagent_run_id,
 )
 from ..scheduler.effect_scope import scheduler_effect_scope
+from ..settings.defaults import config_value_or_default
 from ..settings.reasoning_effort import (
     clear_next_call_reasoning_level,
     next_call_override_owned,
@@ -1177,7 +1178,7 @@ def _require_user_image_capability(agent, params):
                  if str(ref.get("media_type", "")).startswith("image/"))
     attrs = getattr(params, "task_attributes", {}) or {}
     media.extend(ref for ref in attrs.get("input_media", ()) if str(ref.get("media_type", "")).startswith("image/"))
-    declared = getattr(getattr(agent, "config", None), "model_input_modalities", None) or ()
+    declared = config_value_or_default(getattr(agent, "config", None), "model_input_modalities") or ()
     modalities = tuple(str(item).strip().lower() for item in declared)
     if media and (not native_tool_use_active(params)
             or bool(modalities) and "image" not in modalities):

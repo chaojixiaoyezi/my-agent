@@ -7,7 +7,7 @@ import urllib.error
 import urllib.request
 from typing import TYPE_CHECKING
 
-from ..settings.config import AgentConfig
+from ..settings.defaults import config_value_or_default
 from .client_credentials import gateway_client_credentials
 from .input_identity import http_input_identity
 from .io import gateway_response_path, new_gateway_request_id
@@ -138,9 +138,8 @@ def post_gateway_ask(agent, payload):
         data=json.dumps(payload, ensure_ascii=False).encode("utf-8"),
         headers=headers,
     )
-    cap = float(getattr(agent.config, "gateway_submission_timeout_cap_seconds",
-                        getattr(AgentConfig, "gateway_submission_timeout_cap_seconds", 30.0)))
-    timeout = min(cap, max(0.1, float(getattr(agent.config, "gateway_request_timeout", 30))))
+    cap = float(config_value_or_default(agent.config, "gateway_submission_timeout_cap_seconds"))
+    timeout = min(cap, max(0.1, float(config_value_or_default(agent.config, "gateway_request_timeout"))))
     try:
         with urllib.request.urlopen(request, timeout=timeout) as response:
             body = json.loads(response.read().decode("utf-8"))
