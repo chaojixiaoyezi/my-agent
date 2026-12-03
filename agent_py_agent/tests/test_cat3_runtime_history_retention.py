@@ -624,9 +624,17 @@ def test_lane_does_not_install_an_absent_llm_table(database):
     home, _, conn = database
     conn.execute("DROP TABLE llm_call_records")
     conn.commit()
-    result = retention.maintain_runtime_history_lane(_request(home))
-    assert result["complete"] and result["deleted_llm_records"] == 0
-    assert conn.execute("SELECT name FROM sqlite_master WHERE name='llm_call_records'").fetchone() is None
+    request = _request(home)
+    for _ in range(32):
+        result = retention.maintain_runtime_history_lane(request)
+        assert result["deleted_llm_records"] == 0, result
+        assert conn.execute("SELECT name FROM sqlite_master WHERE name='llm_call_records'").fetchone() is None
+        if result["complete"]:
+            break
+        assert result.get("deferred_reason") in {"budget_exhausted", "vacuum_pending"}, result
+        request = replace(request, cursor=result["cursor"])
+    else:
+        pytest.fail(f"有界续作后保留通道仍未完成：{result}")
 
 
 def test_lane_rechecks_run_status_after_waiting_for_write_gate(database):

@@ -857,9 +857,11 @@ def test_one_shot_cli_processes_archive_the_backlog_and_stay_quiet_once_caught_u
 #   而回收未完时撤掉落盘的追平基准，否则 WAL 检查点截短之后新进程按旧基准判为未到期，剩下的页又要等到跨月。
 # 函数用途: 验证运行域在空闲页回收完之前每次到访都推进，回收完才安静；回收未完时不留可让新进程安静的旧基准。
 def test_caught_up_runtime_keeps_stepping_until_its_freed_pages_are_released(tmp_path, monkeypatch):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
     freelist, calls = {"pages": 2500}, []
     wal = tmp_path / "runtime.db-wal"
-    (tmp_path / "runtime.db").write_bytes(b"\0" * 4096)
+    RuntimeRepository(tmp_path / "runtime.db")
     wal.write_bytes(b"")
 
     def runtime_step(owner_root, *, state, max_rows, max_bytes, deadline, should_yield):
