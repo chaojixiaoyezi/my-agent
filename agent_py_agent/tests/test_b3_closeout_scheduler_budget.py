@@ -197,10 +197,9 @@ def test_event_reservation_keeps_second_batch_and_resumes_dispatch_after_deadlin
         slow.setattr(event_source_repository, "event_model_prompt", slow_once)
         scheduler.prepare_tick(now=950, include_orphan_supervision=False, deadline=clock[0] + 0.025)
     runs = repo.queued_runs(now=950)
-    assert len(runs) == 1 and runs[0]["job_id"] == first
-    assert runs[0]["event_batch"][0]["ingress_id"] == "ingress-message-1"
-    assert repo.get_job(second)["event_source_state"][""]["pending"]
-    assert not store.wakes.pending()
+    assert not runs and not store.wakes.pending()
+    assert scheduler.scheduler_service.tick_slice_pending()
+    assert all(repo.get_job(job_id)["event_source_state"][""]["pending"] for job_id in (first, second))
 
     for tick in range(8):
         scheduler.prepare_tick(now=951 + tick, include_orphan_supervision=False, deadline=clock[0] + 0.025)
@@ -250,10 +249,10 @@ def test_paged_death_recovery_never_requeues_started_run_or_repeats_terminal(tmp
     assert repo.get_active_run(first)["status"] == "running"
     assert repo.get_active_run(second)["status"] == "running"
 
-    monkeypatch.setattr(scheduler_repository, "_process_state", lambda pid: probed.append(pid) or "dead")
-    for tick in range(8):
+    monkeypatch.setattr(scheduler_repository, "_process_state", slow_dead)
+    for tick in range(12):
         scheduler.prepare_tick(now=951 + tick, include_orphan_supervision=False, deadline=clock[0] + 0.025)
-    assert probed == [51, 51, 52]
+    assert probed == [51, 52]
     assert not repo.get_active_run(first) and not repo.get_active_run(second)
     assert not store.wakes.pending()
     rows, errors = repo.history()

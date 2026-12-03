@@ -5,33 +5,44 @@ from __future__ import annotations
 import logging
 import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 
 
 # LLM: 启动复用旧来源迁移与原 scheduler 恢复，不代结 RuntimeDB attempt，也不把来源缺证据猜成当前 actor。
 # 函数用途: 组合根准备旧调度账本，使服务第一次读取就有准确归属和已死运行结算。
-def prepare_repository(repository, conversation_store, *, now: float) -> None:
+def prepare_repository(repository, conversation_store, *, now: float):
+    from ..assets import AssetLockBusy
     from ..user_space.owner_quota import OwnerQuotaUnavailable
     from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
     from .creator_migration import migrate_monitor_creators
-    from .dispatch import SchedulerTickPage
+    from .dispatch import SchedulerTickPage, SchedulerTickProgress
     from .repository import (
         SchedulerHistoryIndexPending,
         SchedulerStateError,
         scheduler_tick_deadline,
     )
 
+    progress = SchedulerTickProgress()
+    page = None
     try:
         migrate_monitor_creators(repository, conversation_store, now=now)
         deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+        page = SchedulerTickPage(deadline, 16)
         with scheduler_tick_deadline(deadline):
-            repository.recover_interrupted_executions(now=now, page=SchedulerTickPage(deadline, 16))
+            repository.recover_interrupted_executions(now=now, page=page)
+        if page.after is None:
+            repository._release_tick_store_source()
     except SchedulerHistoryIndexPending:
-        return  # 冷历史由准备拍推进原 SQLite 游标，构造不整段读历史。
-    except (SchedulerStateError, OwnerQuotaUnavailable) as exc:
+        progress.history_pending = True
+    except (SchedulerStateError, OwnerQuotaUnavailable, AssetLockBusy) as exc:
         logging.getLogger(__name__).warning(
             "SCHEDULER_STARTUP_MIGRATION_DEFERRED phase=prepare error=%s code=%s",
             type(exc).__name__, getattr(exc, "error_code", "") or getattr(exc, "reason_code", "") or "-",
         )
+    finally:
+        if page is not None:
+            progress.after["recover"] = page.after
+    return progress
 
 
 # LLM: 开始前失败仍先领取原 claim 再关闭精确 TaskLink，终态只走原 repository CAS；不能代替已开跑死亡的 unknown。
@@ -131,69 +142,133 @@ def settle_dead_run(
     return terminal
 
 
-def recover_run_page(repository, *, current, page):
-    """逐键核验旧终态与失效领取；进程身份探测在原写锁外。"""
-    from .event_effects import _history_file_stamp
-    from .repository import _resolve_expired_claim
+@dataclass
+class _RecoveryObservation:
+    source: object
+    run: dict
+    legacy_unknown: bool
+    history: tuple | None = None
+    ready: bool = False
+    store: dict | None = None
+    records: list | None = None
+    encoding: object = None
+    append_proof: tuple | None = None
 
+
+def recover_run_page(repository, *, current, page):
+    """逐键保留完成的读取、进程观察与编码，再原子核验并结算。"""
     if page.expired():
         return []
-    snapshot = repository._tick_store_view()
-    candidates = page.candidates(snapshot["runs"])
+    candidates = page.prepare_keys(
+        lambda: repository._tick_store_view()["runs"].items(),
+        lambda key, row: (key,),
+    )
+    if candidates is None:
+        return []
     if not candidates:
-        if not page.expired():
-            page.after = None
-        return []
-    if page.expired():
-        return []
-    keys = candidates[:page.limit]
-    if any(isinstance(snapshot["runs"][key], Mapping) and
-           snapshot["runs"][key].get("status") in {"claimed", "running"} for key in keys):
-        snapshot = repository._with_claim_clock(snapshot)
-    if page.expired():
-        return []
-    source = _history_file_stamp(repository.history_path)
-    terminals = repository._history_terminal_runs(snapshot, run_ids=keys)
-    if _history_file_stamp(repository.history_path) != source:
+        page.complete_keys()
         return []
     recovered = []
-    for key in page.keys(candidates):
-        raw = snapshot["runs"][key]
-        legacy_unknown = isinstance(raw, Mapping) and raw.get("status") == "unknown"
-        run, _error = repository._parse_run(raw, terminal=legacy_unknown)
-        if run is None or run["run_id"] != key:
-            continue
-        terminal = terminals.get(key)
-        resolved = None if terminal is not None or legacy_unknown else _resolve_expired_claim(run, current)
-        if terminal is None and not legacy_unknown and (resolved is None or resolved is run):
-            continue
-        if page.expired():
+    while candidates and not page.expired():
+        key = candidates[0]
+        completed, changed = _recover_key(repository, key, current, page)
+        if not completed:
             break
-        with repository._mutation_scope() as (store, admission):
-            current_run, _error = repository._parse_run(store["runs"].get(key), terminal=legacy_unknown)
-            if _history_file_stamp(repository.history_path) != source:
-                # 历史来源代次变化时，保留未提交的键；重新核验后续跑。
-                break
-            if current_run != run:
-                continue
-            if terminal is not None:
-                if legacy_unknown:
-                    settle_dead_run(repository, store, run, current=current, terminal_by_run=terminals)
-                else:
-                    repository._apply_history_terminal_unlocked(store, key, terminal)
-                history = []
-            elif legacy_unknown or resolved["status"] == "unknown":
-                history = [settle_dead_run(repository, store, run, current=current, terminal_by_run={})]
-            else:
-                store["runs"][key] = resolved
-                history = []
-            repository._write_store_unlocked(store, admission, history_records=history)
+        page.examined = 1
+        page.complete_keys()
+        if changed:
             recovered.append(key)
-        if history:
-            # 本片追加改变历史代次，其余候选下片重新核验。
-            page.after = key
-            break
+        page.examined = 0
     return recovered
+
+
+def _recover_key(repository, key, current, page):
+    from .event_effects import _history_file_stamp
+    from .repository import (
+        SchedulerHistoryIndexPending,
+        SchedulerStoreBusyError,
+        _resolve_expired_claim,
+    )
+
+    sweep = page.after
+    observation = sweep.draft
+    if observation is None:
+        source = repository._tick_store_source()
+        raw = source.store["runs"].get(key)
+        status = raw.get("status") if isinstance(raw, Mapping) else None
+        if status in {"claimed", "running"}:
+            raw = repository._with_claim_clock({"runs": {key: raw}})["runs"][key]
+        run, _error = repository._parse_run(raw, terminal=status == "unknown")
+        if run is None or run["run_id"] != key:
+            return True, False
+        observation = sweep.draft = _RecoveryObservation(source, run, status == "unknown")
+    if observation.history is None and not page.expired():
+        stamp = _history_file_stamp(repository.history_path)
+        terminals = repository._history_terminal_runs({"runs": {key: observation.run}}, run_ids=(key,))
+        if _history_file_stamp(repository.history_path) != stamp:
+            return False, False
+        observation.history = stamp, terminals
+    if not observation.ready and not page.expired():
+        _observe_recovery(repository, observation, key, current, _resolve_expired_claim)
+    if not observation.ready:
+        return False, False
+    if observation.store is None:
+        sweep.draft = None
+        return True, False
+    if observation.encoding is None and not page.expired():
+        observation.encoding = repository._encode_store_write(observation.store)
+    if observation.records and observation.append_proof is None and not page.expired():
+        observation.append_proof = repository._prove_new_history_rows(observation.records)
+    if page.expired():
+        return False, False
+    try:
+        with repository._owned_store_write() as admission:
+            repository._check_tick_write_source(observation.source)
+            if _history_file_stamp(repository.history_path) != observation.history[0]:
+                raise SchedulerHistoryIndexPending()
+            if observation.run["status"] in {"claimed", "running"}:
+                runs = {"runs": {key: observation.source.store["runs"][key]}}
+                latest = repository._with_claim_clock(runs)["runs"][key]
+                parsed, _error = repository._parse_run(latest)
+                if parsed != observation.run:
+                    # 同代续租仍优先，保留本键并按当前领取重新观察。
+                    sweep.draft = None
+                    return False, False
+            repository._write_store_unlocked(
+                observation.store, admission, history_records=observation.records,
+                prepared=observation.encoding, history_proof=observation.append_proof,
+            )
+    except SchedulerHistoryIndexPending:
+        if _history_file_stamp(repository.history_path) != observation.history[0]:
+            sweep.draft = None
+        raise
+    except SchedulerStoreBusyError as exc:
+        if exc.error_code == "SCHEDULER_STORE_CHANGED":
+            sweep.draft = None
+        raise
+    sweep.draft = None
+    return True, True
+
+
+def _observe_recovery(repository, observation, key, current, resolve_expired_claim):
+    run = observation.run
+    terminals = observation.history[1]
+    terminal = terminals.get(key)
+    resolved = None if terminal is not None or observation.legacy_unknown else resolve_expired_claim(run, current)
+    observation.ready = True
+    if terminal is None and not observation.legacy_unknown and (resolved is None or resolved is run):
+        return
+    store = observation.store = observation.source.editable_rows()
+    observation.records = []
+    if terminal is not None:
+        if observation.legacy_unknown:
+            settle_dead_run(repository, store, run, current=current, terminal_by_run=terminals)
+        else:
+            repository._apply_history_terminal_unlocked(store, key, terminal)
+    elif observation.legacy_unknown or resolved["status"] == "unknown":
+        observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={})]
+    else:
+        store["runs"][key] = resolved
 
 
 # LLM: expired/dead 由原 _resolve_expired_claim 决定；queued 可新领，running 只结算 unknown；无候选不写锁或配额。

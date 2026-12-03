@@ -11,7 +11,7 @@ import sqlite3
 import stat
 import time
 from collections.abc import Iterable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import islice
 from pathlib import Path
 
@@ -39,6 +39,10 @@ def _sqlite_timeout(deadline):
 
 # LLM: 文件身份和首尾有界锚点只证明投影来源，不签发调度或投递权限。
 # 函数用途: 在不整读历史的情况下取得稳定来源版本，prefix用于复核追加前的已覆盖范围。
+class SchedulerHistorySourceChanged(BlockingIOError):
+    """本批尚未追加，需等原历史锁或重新核对来源。"""
+
+
 class _ProofBudgetExceeded(OSError):
     """本轮canonical读取额度不足；保持unknown，不能重新签发一份独立额度。"""
 
@@ -282,8 +286,11 @@ class SchedulerHistoryIndex:
     #      提交点之前的任何失败(链接/锁/快照/投影写入)回滚并原样上抛，规范账本一行未写；之后只剩进度/提交失败，
     #      回滚派生事务并告警，不把已落盘的规范终态报成失败，滞后快照由下一维护片按追加续跑补齐。
     # 函数用途: 把终态追加与可重放进度关联，不让旧数据未回填阻止新run直接点查。
-    def append(self, records, *, deadline=None):
+    def append(self, records, *, deadline=None, source_proof=None):
         if not records:
+            return
+        if source_proof is not None:
+            self._append_bounded(records, deadline, source_proof[0])
             return
         options = _deadline_options(deadline)
         with locked_json_path(self.source, **options), closing(self._connect(**options)) as conn:
@@ -291,27 +298,62 @@ class SchedulerHistoryIndex:
             try:
                 seal_private_jsonl_tail_unlocked(self.source)
                 before = _snapshot(self.source)
-                state = self._prepare(self._state(conn), before)
-                start = before["stamp"][2] if before["stamp"] else 0
-                position = start
-                for raw in records:
-                    length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-                    position += length
-                    self._put_record(conn, state, raw, position, length)
+                state, start, position = self._index_appended_rows(conn, records, before)
                 append_private_jsonl_records_unlocked(self.source, records)
             except BaseException:
                 conn.rollback()
                 raise
             try:
-                if state["cursor"] == start and not state.get("pending"):
-                    state["cursor"] = position
-                state.update(_snapshot(self.source))
-                self._save(conn, state)
-                conn.commit()
+                self._save_append(conn, state, start, position)
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 conn.rollback()
-                logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",
-                               len(records), self.path, type(exc).__name__)
+                self._report_deferred_append(records, exc)
+
+    def _append_bounded(self, records, deadline, expected_source):
+        # 原事务已经进入提交区。争用时立即退出，成功取锁后先完成规范追加，
+        # 再让本轮剩余时间决定是否更新可重建的 SQLite 投影。
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(locked_json_path(self.source, blocking=False))
+            except BlockingIOError as exc:
+                raise SchedulerHistorySourceChanged("调度历史源锁繁忙，规范记录尚未追加。") from exc
+            before = _snapshot(self.source)
+            stamp = before["stamp"]
+            source = (stamp[3], stamp[2], stamp[1], stamp[0], stamp[4]) if stamp else None
+            if source != expected_source:
+                raise SchedulerHistorySourceChanged("调度历史源已换代，规范记录尚未追加。")
+            seal_private_jsonl_tail_unlocked(self.source)
+            sealed = _snapshot(self.source)
+            append_private_jsonl_records_unlocked(self.source, records)
+            try:
+                check_io_deadline(deadline)
+                with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    state, start, position = self._index_appended_rows(conn, records, sealed)
+                    self._save_append(conn, state, start, position)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                self._report_deferred_append(records, exc)
+
+    def _index_appended_rows(self, conn, records, before):
+        state = self._prepare(self._state(conn), before)
+        start = before["stamp"][2] if before["stamp"] else 0
+        position = start
+        for raw in records:
+            length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+            position += length
+            self._put_record(conn, state, raw, position, length)
+        return state, start, position
+
+    def _save_append(self, conn, state, start, position):
+        if state["cursor"] == start and not state.get("pending"):
+            state["cursor"] = position
+        state.update(_snapshot(self.source))
+        self._save(conn, state)
+        conn.commit()
+
+    def _report_deferred_append(self, records, exc):
+        logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",
+                       len(records), self.path, type(exc).__name__)
 
     # LLM: 仅显式后台维护读取旧正文，每批最多256行/256KiB；部分长行保存有界片段，跨重启继续。
     #      conn由同一维护片复用；每批仍是独立短事务并在批间释放源锁，退代遗留行每批最多清max_rows行。

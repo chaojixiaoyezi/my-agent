@@ -93,69 +93,63 @@ class SchedulerEventSourceOperations:
             return []
 
     def _reserve_event_runs(self, *, now, limit, page=None):
-        from .monitor_state import condition_matches
-        from .repository import _reserved_run
-
         if page is not None and page.expired():
             return []
         current = time.time() if now is None else float(now)
-        source = None
-        if page is None:
-            snapshot = self._store_snapshot(readonly=True, asset_lock=False, include_clock=False)
-            if not any(state.get('pending') for job in self._valid_jobs(snapshot)[0]
-                    if job['status'] == 'active' for state in (job.get('event_source_state') or {}).values()):
-                return []
-        else:
-            source = self._tick_store_source(asset_lock=False)
-            candidates = page.prepare_keys(source.store["jobs"].items(), _pending_event_keys)
-            if candidates is None:
-                return []
-            if not candidates:
-                page.complete_keys()
-                return []
-            active_runs = self._tick_active_runs(source, {job_id for job_id, _ in candidates})
-            if page.expired():
-                return []
+        if page is not None:
+            def plan_reservations(store, candidates, active_runs):
+                views = self._event_views_page(store, candidates)
+                return self._reserve_event_views(store, views, active_runs, current, limit), []
 
-        reserved = []
-        with self._mutation_scope(asset_lock=False, source=source) as (store, admission):
-            if page is None:
-                event_jobs = [job for job in self._valid_jobs(store)[0] if job["status"] == "active"]
-                views = ((job["job_id"], view) for job in event_jobs for view in event_rule_views(job))
-                active_runs = self._runs_for_jobs(store, {job["job_id"] for job in event_jobs})
-            else:
-                views = self._event_views_page(store, page.prepared_keys(candidates))
-            active_jobs = {run["job_id"] for run in active_runs}
-            active_rules = {(run["job_id"], run.get("rule_id") or "") for run in active_runs}
-            for job_id, view in views:
-                key = str(view.get('rule_id') or '')
-                job = store['jobs'][job_id]
-                state = (job.get('event_source_state') or {}).get(key)
-                if not state or not state.get('active') or not state.get('pending'):
-                    continue
-                last = float(state.get('last_dispatch_at') or 0)
-                blocked = (job_id, key) in active_rules if key else job_id in active_jobs
-                if ((last and current < last + view['schedule']['min_interval_seconds'])
-                        or float(view.get('backoff_until') or 0) > current
-                        or blocked or not condition_matches(job, view, current)):
-                    continue
-                run = _reserved_run(view, trigger='event', scheduled_for=current, dispatch_after=current, now=current)
-                run.update(event_source={'generation': state['generation'], 'source': deepcopy(view['schedule']['source'])},
-                    event_batch=deepcopy(state['pending']), prompt=event_model_prompt(run['prompt'], state['pending']))
-                updated = deepcopy(job)
-                updated['event_source_state'][key].update(pending=[], last_dispatch_at=current)
-                updated.update(version=int(job['version']) + 1, updated_at=current)
-                store['jobs'][job_id], store['runs'][run['run_id']] = updated, run
-                reserved.append(run)
-                active_jobs.add(job_id)
-                active_rules.add((job_id, key))
-                if len(reserved) >= max(1, limit):
-                    break
+            return self._reserve_tick_page(
+                page, keys_for_row=_pending_event_keys, candidate_job=lambda key: key[0],
+                plan_reservations=plan_reservations,
+            )
+        snapshot = self._store_snapshot(readonly=True, asset_lock=False, include_clock=False)
+        if not any(state.get('pending') for job in self._valid_jobs(snapshot)[0]
+                if job['status'] == 'active' for state in (job.get('event_source_state') or {}).values()):
+            return []
+        with self._mutation_scope(asset_lock=False) as (store, admission):
+            event_jobs = [job for job in self._valid_jobs(store)[0] if job["status"] == "active"]
+            views = ((job["job_id"], view) for job in event_jobs for view in event_rule_views(job))
+            active_runs = self._runs_for_jobs(store, {job["job_id"] for job in event_jobs})
+            reserved = self._reserve_event_views(store, views, active_runs, current, limit)
             if reserved:
                 self._write_store_unlocked(store, admission)
-        if page is not None:
-            page.complete_keys()
         return deepcopy(reserved)
+
+    def _reserve_event_views(self, store, views, active_runs, current, limit):
+        from .monitor_state import condition_matches
+        from .repository import _reserved_run
+
+        reserved = []
+        active_jobs = {run["job_id"] for run in active_runs}
+        active_rules = {(run["job_id"], run.get("rule_id") or "") for run in active_runs}
+        for job_id, view in views:
+            key = str(view.get('rule_id') or '')
+            job = store['jobs'][job_id]
+            state = (job.get('event_source_state') or {}).get(key)
+            if not state or not state.get('active') or not state.get('pending'):
+                continue
+            last = float(state.get('last_dispatch_at') or 0)
+            blocked = (job_id, key) in active_rules if key else job_id in active_jobs
+            if ((last and current < last + view['schedule']['min_interval_seconds'])
+                    or float(view.get('backoff_until') or 0) > current
+                    or blocked or not condition_matches(job, view, current)):
+                continue
+            run = _reserved_run(view, trigger='event', scheduled_for=current, dispatch_after=current, now=current)
+            run.update(event_source={'generation': state['generation'], 'source': deepcopy(view['schedule']['source'])},
+                event_batch=deepcopy(state['pending']), prompt=event_model_prompt(run['prompt'], state['pending']))
+            updated = deepcopy(job)
+            updated['event_source_state'][key].update(pending=[], last_dispatch_at=current)
+            updated.update(version=int(job['version']) + 1, updated_at=current)
+            store['jobs'][job_id], store['runs'][run['run_id']] = updated, run
+            reserved.append(run)
+            active_jobs.add(job_id)
+            active_rules.add((job_id, key))
+            if len(reserved) >= max(1, limit):
+                break
+        return reserved
 
     def _event_views_page(self, store, candidates):
         views = {}
