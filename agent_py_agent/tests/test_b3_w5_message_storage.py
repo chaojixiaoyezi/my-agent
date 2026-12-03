@@ -731,7 +731,7 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
     monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
     ctx = get_context("spawn")
     parent, child = ctx.Pipe()
-    writer = ctx.Process(target=_append_from_process, args=(store.storage.root, thread.thread_id, child))
+    writer = ctx.Process(target=_append_from_process, args=(store.storage.root, thread.thread_id, child, True))
     writer.start()
     child.close()
     entries = []
@@ -752,6 +752,8 @@ def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, m
 
     progress, offsets = [], []
     try:
+        # 子进程启动与初始化完成后才开始给每次追加计时。
+        assert parent.poll(60) and parent.recv() is True, "canonical writer process did not become ready"
         for _ in range(36):
             append()
             result = store.messages.after_slice_report(
