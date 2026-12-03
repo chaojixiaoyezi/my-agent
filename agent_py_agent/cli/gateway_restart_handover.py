@@ -7,7 +7,6 @@ from __future__ import annotations
 
 import json
 import logging
-import math
 import os
 import sys
 import time
@@ -31,6 +30,10 @@ from ..agent.gateway_parts.gateway_state_bounds import (
 from ..agent.gateway_parts.io import read_json_file, update_json_file_atomic
 from ..agent.gateway_parts.request_worker import admission
 from ..agent.gateway_parts.restart_service import (
+    _POLL_SECONDS as _RESTART_POLL_SECONDS,
+)
+from ..agent.gateway_parts.restart_service import (
+    admit_restart_request,
     append_restart_cancellation,
     append_restart_continuations,
     cancel_restart_request,
@@ -47,6 +50,7 @@ from ..agent.gateway_parts.restart_service import (
     restart_completed_path,
     restart_receipt,
     restart_request_admitted,
+    restart_request_remaining,
     restart_startup_snapshot,
     run_restart_drain,
     submit_restart_request,
@@ -67,22 +71,26 @@ _STARTUP_WAIT_SECONDS = 120.0
 # 函数用途: 汇总前后台回合后两段排空；按重启策略记录强制超时，停止请求优先并复位工具门。
 def drain_for_requested_restart(context: GatewayRunContext, process_identity: dict[str, object]) -> dict | None:
     paths = context.paths
-    request = pending_restart_request(paths, pid=os.getpid())
+    request = pending_restart_request(paths, pid=os.getpid(), blocking=False)
     if request is None:
         return None
-    agent = context.agent
-    config = agent.config
+    budgets = restart_budget_options(context.agent.config)
+    timeout = budgets["handover_timeout_seconds"]
+    checked, refusal = admit_restart_request(paths, request, process_identity=process_identity, budget=timeout)
+    if refusal in {"restart_request_changed", "restart_request_lock_busy"}:
+        return None
+    if checked is None:
+        _cancel_reversible_restart(context, request, {"reason": refusal},
+                                   request.get("restart_receipt"))
+        return None
+    request = checked
     request_id = str(request.get("request_id") or "")
     background_shutdown = getattr(context, "background_shutdown", None)
-    budgets = restart_budget_options(config)
-    timeout = budgets["handover_timeout_seconds"]
-    requested_at = request.get("requested_at")
-    elapsed = (max(0.0, time.time() - requested_at)
-               if type(requested_at) in (int, float) and math.isfinite(requested_at) else 0.0)
     now = time.monotonic()
-    cleanup_deadline = now + max(0.0, timeout - elapsed)
-    # 在同一绝对预算内预留原收尾窗口。请求轮询消耗也计入这一代的排空时限。
-    deadline = max(now, cleanup_deadline - min(SHUTDOWN_WAIT_SECONDS, timeout / 10))
+    cleanup_deadline = now + restart_request_remaining(request, timeout, now=time.time())
+    # 为退出、最后的标记发表以及进程尾部收尾预留同一预算内的余量。
+    reserve = min(SHUTDOWN_WAIT_SECONDS + _RESTART_POLL_SECONDS, timeout / 10)
+    deadline = max(now, cleanup_deadline - reserve)
 
     # LLM: 仅合计前台准入与后台纯内存片计数，不把blockers/数据库/指标投影当生命周期权威。
     # 函数用途: 让后台发起重启的当前回合也能在开门阶段完成工具收尾。
@@ -139,20 +147,37 @@ def drain_for_requested_restart(context: GatewayRunContext, process_identity: di
     if result.get("ok") and stop_requested():
         reset_restart_drain_state()
         result = {"ok": False, "reason": "stop_requested", "request_id": request_id}
-    if not result.get("ok"):
-        refs = result.get("unresolved_operation_refs") or result.get("executing_tools")
+    if result.get("ok"):
+        checked, refusal = admit_restart_request(paths, request, process_identity=process_identity,
+                                                  budget=timeout, begin_cleanup=True)
+        if checked is not None:
+            return _mark_drained_restart(context, checked, {**result, "restart_receipt": receipt})
+        result = {"reason": refusal}
+    _cancel_reversible_restart(context, request, result, receipt)
+    return None
+
+
+def _cancel_reversible_restart(context, request, result, receipt):
+    reason = result.get("reason")
+    if reason == "restart_request_expired":
+        result = {**result, "error_code": "GATEWAY_RESTART_REQUEST_EXPIRED", "side_effect_state": "not_started",
+                  "next_step": "用 my-agent gateway status 核验原实例正常服务后，再提交一次更新或重启。"}
+    reset_restart_drain_state()
+    background_shutdown = getattr(context, "background_shutdown", None)
+    if background_shutdown is not None:
+        background_shutdown.resume_after_restart_cancel()
+    refs = result.get("unresolved_operation_refs") or result.get("executing_tools")
+    if receipt:
         result["restart_receipt"] = receipt_with_blockers(receipt, refs) if refs is not None else receipt
-        if background_shutdown is not None:
-            background_shutdown.resume_after_restart_cancel()
-        cancel_restart_request(paths, request, result)
-        _publish_drain_state(paths, {"phase": "cancelled", "reason": result.get("reason"), "request_id": request_id,
-                                     "service_cleanup_started": False,
-                                     "unresolved_operation_refs": result.get("unresolved_operation_refs", []),
-                                     "restart_receipt": result["restart_receipt"]})
-        home_root = getattr(getattr(agent, "home_paths", None), "root", None)
-        append_restart_cancellation(request, result, home_root=home_root)
-        return None
-    return _mark_drained_restart(context, request, {**result, "restart_receipt": receipt})
+    # 锁忙或换票时保留磁盘原件。下一拍仍按原代次和绝对期限校验。
+    if reason not in {"restart_request_changed", "restart_request_lock_busy"}:
+        cancel_restart_request(context.paths, request, result)
+    _publish_drain_state(context.paths, {"phase": "cancelled", "reason": reason,
+                                        "request_id": request["request_id"], "service_cleanup_started": False,
+                                        "unresolved_operation_refs": result.get("unresolved_operation_refs", []),
+                                        "restart_receipt": result.get("restart_receipt")})
+    home_root = getattr(getattr(context.agent, "home_paths", None), "root", None)
+    append_restart_cancellation(request, result, home_root=home_root)
 
 
 # LLM: 只复用原完成标记写者；强制超时事实同样传给持久标记和事件，不启动进程，不清理未退工具。
@@ -438,7 +463,7 @@ def safe_restart_from_cli(agent, paths) -> int | None:
     result = submit_restart_request(
         paths, target_pid=pid, requester={"kind": "cli"}, reason="终端执行 my-agent gateway restart",
         cooldown_seconds=float(getattr(config, "gateway_restart_cooldown_seconds", 30) or 0),
-        config=config,
+        config=config, now=time.time(),
     )
     if result.get("status") == "conflict":
         _report_conflict(result)
@@ -455,9 +480,10 @@ def safe_restart_from_cli(agent, paths) -> int | None:
     receipt = result.get("restart_receipt") or restart_receipt(**restart_budget_options(config))
     print(f"已安排安全重启 request_id={request_id}。{render_restart_receipt(receipt)}", flush=True)
     handover_budget = receipt["budgets"].get("handover_seconds")
-    return _wait_for_cli_restart(
-        paths, pid, request_id, _drain_wait_budget(receipt), separate_startup=handover_budget is not None,
-    )
+    budget = _drain_wait_budget(receipt)
+    if handover_budget is not None:
+        budget = restart_request_remaining(result["request"], budget, now=time.time())
+    return _wait_for_cli_restart(paths, pid, request_id, budget, separate_startup=handover_budget is not None)
 
 
 # LLM: 等待策略只从本次请求的有效回执推导：排空模式 drain_seconds=0 是“不限时排空”，返回 None，
@@ -544,22 +570,27 @@ __all__ = [
 
 # LLM: 停止使用原 restart 请求、两段排空和完成标记，仅终态 operation 区分不拉起旧版本；晚到旧请求不能换目标进程。
 # 函数用途: 为离线更新排空并停止准确 Gateway；可逆取消保原服务，收尾后失败明确要求核验恢复，不强杀工具。
-def safe_stop_for_update(agent,paths,pid):
+def safe_stop_for_update(agent, paths, pid):
     original_identity = build_process_identity(pid)
-    result=submit_restart_request(paths,target_pid=pid,requester={'kind':'cli'},reason='离线更新排空',
-        cooldown_seconds=0,operation='stop_for_update',config=agent.config)
+    result = submit_restart_request(
+        paths, target_pid=pid, requester={"kind": "cli"}, reason="离线更新排空",
+        cooldown_seconds=0, operation="stop_for_update", config=agent.config, target_identity=original_identity,
+        now=time.time(),
+    )
     if result.get('status') == 'conflict':
         _report_conflict(result)
         return 2
     if not restart_request_admitted(result):
         print('当前有其它重启/排空请求，请等待完成后更新。',file=sys.stderr)
         return 2
-    request_id=result['request']['request_id']
+    request = result["request"]
+    request_id = request["request_id"]
     receipt = result.get("restart_receipt") or restart_receipt(operation='stop_for_update', **restart_budget_options(agent.config))
     budget = receipt.get('budgets', {}).get('handover_seconds')
     if budget is None:
         budget = _drain_wait_budget(receipt)
-    deadline = None if budget is None else time.monotonic() + budget
+    deadline = None if budget is None else time.monotonic() + restart_request_remaining(request, budget, now=time.time())
+    exit_deadline = None
     print('更新正在等待原回合和工具排空。' + render_restart_receipt(receipt), flush=True)
     # 每次先核原代退出/取消，再按同一预算决定是否继续等待。
     while True:
@@ -588,13 +619,22 @@ def safe_stop_for_update(agent,paths,pid):
             print('原进程已退出，但未取得本次完整排空证明，未更新。请用 my-agent gateway status 核验，'
                   '确认原进程退出后用 my-agent gateway start 恢复原版本；未知操作仍须沿原恢复流程处理。', file=sys.stderr)
             return 2
-        if deadline is None:
-            time.sleep(.25)
+        now = time.monotonic()
+        if authorized and exit_deadline is None:
+            # 合法的最终标记只授一次物理退出等待，重复读同一标记不会延长。
+            exit_deadline = now + SHUTDOWN_WAIT_SECONDS
+        waiting_until = exit_deadline if exit_deadline is not None else deadline
+        if waiting_until is None:
+            time.sleep(_RESTART_POLL_SECONDS)
             continue
-        remaining = deadline - time.monotonic()
+        remaining = waiting_until - now
         if remaining <= 0:
+            if exit_deadline is not None:
+                print(f"已确认交接，但原进程 PID {pid} 未在退出宽限内结束，未切换版本。请用 my-agent gateway status 核验。",
+                      file=sys.stderr)
+                return 2
             break
-        time.sleep(min(.25, remaining))
+        time.sleep(min(_RESTART_POLL_SECONDS, remaining))
     print('等待排空超时，未切换版本。请用 my-agent gateway status 核验当前实例。',file=sys.stderr)
     return 2
 

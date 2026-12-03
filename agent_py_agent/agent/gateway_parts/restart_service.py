@@ -16,6 +16,7 @@ from collections.abc import Callable
 from contextlib import contextmanager, nullcontext
 from pathlib import Path
 
+from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import read_bytes_beneath
 from ..concurrency.restart_gate import (
     close_tool_gate,
@@ -24,6 +25,7 @@ from ..concurrency.restart_gate import (
     open_tool_gate,
     wait_until_no_executing_tools,
 )
+from .daemon_metadata import complete_process_identity
 from .gateway_state_bounds import GATEWAY_STATE_MAX_BYTES, project_refs, ref_count
 from .io import (
     read_json_file_report,
@@ -266,6 +268,7 @@ def submit_restart_request(
     operation: str = "restart",
     now: float | None = None,
     config: object | None = None,
+    target_identity: dict[str, object] | None = None,
 ) -> dict[str, object]:
     if operation not in {"restart", "stop_for_update"}:
         raise ValueError("排空操作无效")
@@ -275,12 +278,21 @@ def submit_restart_request(
     if refusal is not None:
         return refusal
     outcome: dict[str, object] = {}
+    if target_identity is None:
+        state = read_json_file_report(paths.state).payload or {}
+        target_identity = state.get("process_identity") if state.get("pid") == target_pid else None
+    target_identity = complete_process_identity(target_identity)
+    if target_identity is not None and target_identity["pid"] != target_pid:
+        raise ValueError("排空目标 PID 与原进程出生身份不一致")
     planned = restart_receipt(operation=operation, **restart_budget_options(config),
                               http_capacity=live_restart_capacity(paths, target_pid))
 
     def updater(existing: dict) -> dict:
-        if existing.get("schema") == REQUEST_SCHEMA and existing.get("status") == "pending" \
-                and int(existing.get("target_pid") or 0) == int(target_pid):
+        incumbent_identity = existing.get("target_process_identity")
+        if (existing.get("schema") == REQUEST_SCHEMA
+                and existing.get("status") in {"pending", "cleanup_started"}
+                and existing.get("target_pid") == target_pid
+                and (target_identity is None or incumbent_identity in (None, target_identity))):
             if existing.get("operation", "restart") != operation:
                 outcome.update(status="conflict")
                 return existing
@@ -296,6 +308,7 @@ def submit_restart_request(
             "status": "pending",
             "operation": operation,
             "target_pid": int(target_pid),
+            **({"target_process_identity": target_identity} if target_identity is not None else {}),
             "reason": str(reason or "").strip()[:200],
             "requested_at": current,
             "requester": requester,
@@ -360,13 +373,73 @@ def _record_recent_request(paths: GatewayPaths, requester: dict[str, object], no
 
 # LLM: 只返回目标是本进程的待执行请求；其他进程号或坏文件一律视为无请求。
 # 函数用途: 读取指向本 Gateway 进程的待执行重启请求。
-def pending_restart_request(paths: GatewayPaths, *, pid: int) -> dict[str, object] | None:
-    payload = read_json_file_report(restart_request_path(paths)).payload or {}
+def pending_restart_request(paths: GatewayPaths, *, pid: int, blocking: bool = True) -> dict[str, object] | None:
+    payload = read_json_file_report(restart_request_path(paths), blocking=blocking).payload or {}
     if payload.get("schema") != REQUEST_SCHEMA or payload.get("status") != "pending":
         return None
-    if int(payload.get("target_pid") or 0) != int(pid):
-        return None
-    return payload
+    return payload if payload.get("target_pid") == pid else None
+
+
+def restart_request_remaining(request: dict, budget: float, *, now: float) -> float:
+    """年龄与原回执上限共同约束旧进程与等候端的同一请求。"""
+    requested_at = request.get("requested_at")
+    if type(requested_at) not in (int, float) or not math.isfinite(requested_at):
+        return 0.0
+    receipt = request.get("restart_receipt") or {}
+    recorded_budget = (receipt.get("budgets") or {}).get("handover_seconds")
+    if type(recorded_budget) in (int, float) and math.isfinite(recorded_budget) and recorded_budget > 0:
+        budget = min(budget, recorded_budget)
+    return max(0.0, budget - max(0.0, now - requested_at))
+
+
+def admit_restart_request(paths: GatewayPaths, request: dict, *, process_identity: dict,
+                          budget: float, begin_cleanup: bool = False) -> tuple[dict | None, str]:
+    """在原请求锁内核对未撤的代次与期限，成功后才可进入不可逆收尾。"""
+    admitted = None
+    reason = "restart_request_changed"
+
+    def update(current):
+        nonlocal admitted, reason
+        if (current.get("schema") != REQUEST_SCHEMA or current.get("status") != "pending"
+                or not _same_restart_request(current, request)):
+            return current
+        target_identity = current.get("target_process_identity")
+        if target_identity is not None and target_identity != process_identity:
+            reason = "restart_target_generation_changed"
+        elif restart_request_remaining(current, budget, now=time.time()) <= 0:
+            reason = "restart_request_expired"
+        else:
+            reason = ""
+            admitted = {**current, "status": "cleanup_started"} if begin_cleanup else current
+            return admitted
+        return {**current, "status": "cancelled", "cancel_reason": reason}
+
+    try:
+        update_json_file_atomic(restart_request_path(paths), update, blocking=False, require_existing=True)
+    except FileNotFoundError:
+        return None, "restart_request_changed"
+    except BlockingIOError:
+        return None, "restart_request_lock_busy"
+    return admitted, reason
+
+
+def _same_restart_request(current: dict, request: dict) -> bool:
+    return bool(request.get("request_id")) and all(
+        current.get(key) == request.get(key)
+        for key in ("request_id", "target_pid", "target_process_identity", "requested_at")
+    )
+
+
+def _remove_restart_request(paths: GatewayPaths, request: dict) -> None:
+    path = restart_request_path(paths)
+    try:
+        with locked_json_path(path, blocking=False):
+            raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=GATEWAY_STATE_MAX_BYTES)
+            current = json.loads(raw) if raw is not None else None
+            if isinstance(current, dict) and _same_restart_request(current, request):
+                path.unlink()
+    except (OSError, ValueError):
+        pass
 
 
 # LLM: 在服务主线程同步运行；active_turns由调用方合计本进程前台准入与后台活跃片，不数
@@ -493,10 +566,7 @@ def mark_restart_drained(
     if old_process_identity is not None:
         marker["old_process_identity"] = dict(old_process_identity)
     write_json_file_atomic(restart_completed_path(paths), marker)
-    try:
-        restart_request_path(paths).unlink()
-    except OSError:
-        pass
+    _remove_restart_request(paths, request)
     update_json_file_atomic(
         restart_state_path(paths),
         lambda state: {**state, "schema": STATE_SCHEMA, "last_drained_at": now,
@@ -508,10 +578,7 @@ def mark_restart_drained(
 # LLM: 取消只清掉请求文件并记录原因；进程继续正常服务，发起方下次可重新安排。
 # 函数用途: 排空超时时撤销这次重启请求，并留下结构化的取消记录。
 def cancel_restart_request(paths: GatewayPaths, request: dict[str, object], result: dict[str, object]) -> None:
-    try:
-        restart_request_path(paths).unlink()
-    except OSError:
-        pass
+    _remove_restart_request(paths, request)
     snapshot = list(result.get("executing_tools") or executing_tool_snapshot())
     update_json_file_atomic(
         restart_state_path(paths),

@@ -485,16 +485,19 @@ def test_bounded_drain_keeps_update_stop_on_its_request(tmp_path, monkeypatch, c
     assert clock.now <= 30
 
 
-def test_offline_stop_keeps_absolute_budget_after_final_marker(tmp_path, monkeypatch, capsys):
+@pytest.mark.parametrize("old_process_exits", [True, False])
+def test_offline_stop_waits_once_for_original_exit_after_on_time_marker(tmp_path, monkeypatch, capsys,
+                                                                    old_process_exits):
     paths = gateway_paths_from_root(tmp_path / "gateway")
     paths.root.mkdir()
     pid = 4242
     identity = {"pid": pid, "start_time": 11.0}
-    monkeypatch.setattr(gateway_restart_handover, "is_pid_alive", lambda _pid: True)
+    monkeypatch.setattr(gateway_restart_handover, "is_pid_alive",
+                        lambda _pid: not old_process_exits or clock.now < 30.3)
     monkeypatch.setattr(gateway_restart_handover, "build_process_identity", lambda _pid: identity)
 
     def tick(now):
-        if now < 20 or restart_service.restart_completed_path(paths).exists():
+        if now < 29.5 or restart_service.restart_completed_path(paths).exists():
             return
         request = read_json_file(restart_service.restart_request_path(paths))
         write_json_file_atomic(restart_service.restart_completed_path(paths), {
@@ -504,6 +507,48 @@ def test_offline_stop_keeps_absolute_budget_after_final_marker(tmp_path, monkeyp
         })
 
     clock = _start_cli(monkeypatch, paths, pid, tick)
-    assert gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid) == 2
-    assert clock.now == 30
-    assert "等待排空超时" in capsys.readouterr().err
+    assert gateway_restart_handover.safe_stop_for_update(_admin_agent(), paths, pid) == (0 if old_process_exits else 2)
+    assert clock.now == (30.5 if old_process_exits else 29.5 + gateway_restart_handover.SHUTDOWN_WAIT_SECONDS)
+    if not old_process_exits:
+        assert "未在退出宽限内结束" in capsys.readouterr().err
+
+
+@pytest.mark.parametrize("operation", ["restart", "stop_for_update"])
+@pytest.mark.parametrize("expired_before_drain", [True, False])
+def test_expired_request_cannot_begin_cleanup_of_live_gateway(tmp_path, monkeypatch, operation, expired_before_drain):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.root.mkdir()
+    clock = _SimulatedClock()
+    monkeypatch.setattr(gateway_restart_handover, "time", clock)
+    monkeypatch.setattr(restart_service, "time", clock)
+    pid = os.getpid()
+    identity = {"pid": pid, "host_id": "fixture", "start_time": 10}
+    agent = _admin_agent()
+    context = SimpleNamespace(paths=paths, agent=agent, process_identity=identity)
+    write_json_file_atomic(paths.state, {"pid": pid, "process_identity": identity, "status": "running"})
+    row = restart_service.submit_restart_request(
+        paths, target_pid=pid, requester={}, reason="expiry regression", cooldown_seconds=0,
+        operation=operation, now=clock.time(), config=agent.config,
+    )["request"]
+    entered = []
+
+    def finish_drain(*args, **kwargs):
+        entered.append(True)
+        clock.now = 30.3
+        return {"ok": True}
+
+    monkeypatch.setattr(gateway_restart_handover, "run_restart_drain", finish_drain)
+    if expired_before_drain:
+        clock.now = 30.1
+    try:
+        assert gateway_restart_handover.drain_for_requested_restart(context, identity) is None
+        assert bool(entered) is not expired_before_drain
+        assert not restart_service.restart_completed_path(paths).exists()
+        assert restart_service.pending_restart_request(paths, pid=pid) is None
+        state = read_json_file(paths.state)
+        assert state["status"] == "running" and state["process_identity"] == identity
+        phase = state["restart_drain"]
+        assert phase["phase"] == "cancelled" and phase["request_id"] == row["request_id"]
+        assert phase["reason"] == "restart_request_expired" and phase["service_cleanup_started"] is False
+    finally:
+        restart_service.reset_restart_drain_state()
