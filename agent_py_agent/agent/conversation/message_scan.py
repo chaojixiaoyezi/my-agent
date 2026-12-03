@@ -7,6 +7,7 @@ import json
 import logging
 import os
 import sqlite3
+import stat
 import threading
 import time
 from collections import OrderedDict
@@ -16,9 +17,11 @@ from json import dumps
 from pathlib import Path
 from types import TracebackType
 from typing import BinaryIO
+from uuid import uuid4
 from weakref import WeakValueDictionary
 
-from ..common.cache_freshness import cache_stat_signature
+from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
 from ..io.cursor_cache import CursorCache, note_seen
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
@@ -26,6 +29,7 @@ from . import transcript_generation
 from .display_checkpoint import is_display_checkpoint
 from .models import MessageLogEntry
 from .store_io import ImmutableIndexNodeMissing, complete_jsonl_end
+from .transcript_position_index import transcript_derived_paths
 
 logger = logging.getLogger(__name__)
 
@@ -47,6 +51,8 @@ _MAX_DEDUPE_KEYS_PER_FILE = 16384
 _TRANSCRIPT_FRONTIER_UNSET = object()
 # 每代只驻留摘要状态与偏移，不保存原始消息或文件句柄。
 _TRANSCRIPT_FRONTIERS = CursorCache(256)
+_TRANSCRIPT_FRONTIER_PUBLISH = threading.Lock()
+_HOT_APPEND_GENERATIONS = CursorCache(256)
 # 每个热分卷的派生 SQLite 页数换算为最多 64 MiB，超限回到规范 JSONL 核验。
 _HOT_INDEX_MAX_BYTES = 64 * 1024 * 1024
 # 分块证明只保存固定大小的摘要；原 SHA-256 和行数仍随轮转清单一起封印。
@@ -395,7 +401,9 @@ def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
     from ..io.sqlite_probe import require_plain_sqlite_files
     from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
 
-    db = path.with_name("." + path.name + ".dedupe.sqlite3")
+    if not _plain_hot_source(_path_generation(path)):
+        raise OSError("热消息源必须是普通单链接文件")
+    db = transcript_derived_paths(path)[1]
     try:
         require_plain_sqlite_files(db, beneath=path.parent)
     except FileNotFoundError:
@@ -410,90 +418,323 @@ def _hot_dedupe_db(path: Path, *, create=False, read_only=False):
             conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
         if create:
             conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
-            conn.execute("CREATE TABLE IF NOT EXISTS head (id INTEGER PRIMARY KEY CHECK(id=1), source TEXT NOT NULL)")
-            conn.execute("CREATE TABLE IF NOT EXISTS first_row (key BLOB PRIMARY KEY, start INTEGER NOT NULL, "
-                         "size INTEGER NOT NULL, digest BLOB NOT NULL) WITHOUT ROWID")
+            conn.execute("CREATE TABLE IF NOT EXISTS dedupe_head (id INTEGER PRIMARY KEY CHECK(id=1), "
+                         "slot INTEGER NOT NULL, source TEXT NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS dedupe_build (id INTEGER PRIMARY KEY CHECK(id=1), "
+                         "slot INTEGER NOT NULL, source TEXT NOT NULL, offset INTEGER NOT NULL)")
+            conn.execute("CREATE TABLE IF NOT EXISTS dedupe_rows (slot INTEGER NOT NULL, key BLOB NOT NULL, "
+                         "start INTEGER NOT NULL, size INTEGER NOT NULL, digest BLOB NOT NULL, "
+                         "PRIMARY KEY(slot,key)) WITHOUT ROWID")
         yield conn
+
+
+def _plain_hot_source(source):
+    return source is not None and stat.S_ISREG(source[5]) and source[6] == 1
+
+
+def _settled_hot_source(source):
+    return (_plain_hot_source(source) and source[-1] is not None
+            and all(cache_entry_trustworthy(value) for value in (source[3], source[4], source[-1])))
+
+
+@dataclass(frozen=True)
+class HotReadFence:
+    source: tuple
+    lineage: str | None = None
+    origin: tuple | None = None
+    manifest_stamp: tuple | None = None
+
+    @property
+    def trusted(self):
+        return (self.lineage is not None and self.source[-1] is not None and self.source[-1] % 1_000_000_000 != 0
+                or _settled_hot_source(self.source))
+
+    def accepts(self, source, lineage):
+        if self.source == source:
+            return self.trusted and (lineage is None or self.lineage == lineage)
+        return (self.trusted and self.lineage is not None and self.source[:2] == source[:2]
+                and self.source[5:7] == source[5:7] and self.source[2] > source[2]
+                and (self.lineage == lineage or (lineage is None and self.origin == source)))
+
+
+def _hot_fence_locked(path, handle, layout):
+    fence = _metadata_hot_fence(path, handle)
+    source = fence.source
+    try:
+        with _hot_dedupe_db(path, read_only=True) as conn:
+            row = conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
+        if (row is not None and row[2:] == (dumps(source), dumps(layout))
+                and isinstance(row[0], str) and len(row[0]) == 32):
+            origin = json.loads(row[1])
+            if isinstance(origin, list) and len(origin) == len(source):
+                return replace(fence, lineage=row[0], origin=tuple(origin))
+    except (OSError, sqlite3.Error, ValueError, TypeError):
+        pass
+    return fence
+
+
+def _metadata_hot_fence(path, handle):
+    source = _descriptor_generation(handle)
+    if not _plain_hot_source(source) or _optional_hot_source(path) != source:
+        raise MessageReadDeferred("hot transcript path or descriptor changed")
+    return HotReadFence(source, manifest_stamp=_hot_manifest_stamp(path))
+
+
+def _hot_manifest_stamp(path):
+    try:
+        return cache_stat_signature(path.with_suffix(".manifest.json").lstat())
+    except FileNotFoundError:
+        return None
+
+
+def hot_read_fence(path, handle, layout, *, previous=None):
+    """正文在锁外读取。热源有变化时才借原消息锁读取已发表追加代次。"""
+    observed = _metadata_hot_fence(path, handle)
+    if previous is not None and (observed.source, observed.manifest_stamp) == (
+            previous.source, previous.manifest_stamp):
+        return previous
+    key = (os.path.abspath(path), layout)
+    registered = _HOT_APPEND_GENERATIONS.get(key)
+    if registered is not None and observed.source == registered.source:
+        return replace(registered, manifest_stamp=observed.manifest_stamp)
+    if not transcript_derived_paths(path)[1].exists():
+        return observed
+    try:
+        with locked_json_path(path, blocking=False):
+            return _hot_fence_locked(path, handle, layout)
+    except BlockingIOError:
+        # 例如归档在同一把锁内检查整理进度；此支不碰派生库。
+        return observed
+
+
+def _advance_hot_generation(conn, before, after, layout):
+    conn.execute("CREATE TABLE IF NOT EXISTS hot_generation (id INTEGER PRIMARY KEY CHECK(id=1), "
+                 "token TEXT NOT NULL, origin TEXT NOT NULL, source TEXT NOT NULL, layout TEXT NOT NULL)")
+    current = conn.execute("SELECT token,origin,source,layout FROM hot_generation WHERE id=1").fetchone()
+    encoded_layout = dumps(layout)
+    # 已登记末态必须完整吻合。粗时钟文件系统不以同一秒的元数据为跨写入证明。
+    if (before is not None and before[-1] is not None and before[-1] % 1_000_000_000
+            and after[-1] != before[-1] and before[5:7] == after[5:7]
+            and current is not None and current[2:] == (dumps(before), encoded_layout)):
+        token, origin = current[:2]
+    else:
+        token = uuid4().hex
+        origin = dumps(before if _settled_hot_source(before) and before[5:7] == after[5:7] else after)
+    conn.execute("INSERT OR REPLACE INTO hot_generation VALUES (1,?,?,?,?)",
+                 (token, origin, dumps(after), encoded_layout))
+    return HotReadFence(after, token, tuple(json.loads(origin)))
 
 
 def _key_digest(key):
     return hashlib.sha256(key.encode("utf-8", "surrogatepass")).digest()
 
 
-def _projected_dedupe(path, handle, source, key):
-    """代次和已扫描完整尾界一致才可采用否定；阳性必须回读原行。"""
+def _projected_dedupe(path, source, key):
+    """索引必须完整发表本代。命中地址在 SQLite 连接关闭后回读规范记录。"""
     try:
         with _hot_dedupe_db(path, read_only=True) as conn:
-            if conn.execute("SELECT source FROM head WHERE id=1").fetchone() != (dumps(source),):
+            head = conn.execute("SELECT slot FROM dedupe_head WHERE id=1 AND source=?", (dumps(source),)).fetchone()
+            if head is None:
                 return False, None
-            address = conn.execute("SELECT start,size,digest FROM first_row WHERE key=?", (_key_digest(key),)).fetchone()
-            if address is None:
-                return True, None
-            if not 0 <= address[0] < address[0] + address[1] <= source[2]:
-                return False, None
-            row = _indexed_dedupe_message(handle, key, address)
-            return row is not None, row
+            address = conn.execute("SELECT start,size,digest FROM dedupe_rows WHERE slot=? AND key=?",
+                                   (head[0], _key_digest(key))).fetchone()
+        if address is None:
+            return True, None
+        if not 0 <= address[0] < address[0] + address[1] <= source[2]:
+            return False, None
+        return True, address
     except (OSError, sqlite3.Error, ValueError, TypeError, OverflowError):
         return False, None
 
 
-def _all_dedupe_addresses(handle, end):
-    handle.seek(0)
-    while handle.tell() < end:
+_DEDUPE_PAGE_ROWS = 256
+_DEDUPE_PAGE_BYTES = 256 * 1024
+
+
+def _dedupe_address_page(handle, end, key):
+    """仅准备已冻结 EOF 内的一页地址。单条完整消息仍受规范记录上限保护。"""
+    offset = handle.tell()
+    rows, existing = [], None
+    for _ in range(_DEDUPE_PAGE_ROWS):
         start = handle.tell()
-        raw = handle.readline(end - start)
+        if start == end or start - offset >= _DEDUPE_PAGE_BYTES:
+            break
+        raw = handle.readline(min(end - start, TRANSCRIPT_MAX_SEGMENT_BYTES + 1))
+        if len(raw) > TRANSCRIPT_MAX_SEGMENT_BYTES:
+            raise DataCorruptionError("canonical transcript row exceeds supported dedupe record size")
         entry = _dedupe_message_from_line(raw)
         if entry is not None and not is_display_checkpoint(entry):
-            key = str(entry.metadata.get("dedupe_key") or "").strip()
-            if key:
-                yield _key_digest(key), start, len(raw), hashlib.sha256(raw).digest()
+            row_key = str(entry.metadata.get("dedupe_key") or "").strip()
+            if row_key:
+                rows.append((_key_digest(row_key), start, len(raw), hashlib.sha256(raw).digest()))
+            if row_key == key and existing is None:
+                existing = entry
+    return rows, existing
 
 
-def _rebuild_hot_dedupe(path, handle, index):
-    # 旧代只在一次事务中替换；每个热代的不同键至多一条定长地址，不保存正文或冷代历史。
+def _rebuild_hot_dedupe(path, handle, source, start, end, rows):
+    """只在短事务内提交已准备的地址。完整旧槽位一直可见到新槽位发布。"""
+    try:
+        with locked_json_path(path):
+            if _optional_hot_source(path) != source or _descriptor_generation(handle) != source:
+                return False
+            with _hot_dedupe_db(path, create=True) as conn:
+                encoded = dumps(source)
+                head = conn.execute("SELECT slot,source FROM dedupe_head WHERE id=1").fetchone()
+                if head is not None and head[1] == encoded:
+                    return True
+                slot = 1 - head[0] if head else 0
+                build = conn.execute("SELECT slot,source,offset FROM dedupe_build WHERE id=1").fetchone()
+                if build is None or build[:2] != (slot, encoded):
+                    if not _reset_dedupe_slot(conn, slot):
+                        return True
+                    conn.execute("INSERT OR REPLACE INTO dedupe_build VALUES (1,?,?,0)", (slot, encoded))
+                    build = (slot, encoded, 0)
+                if build[2] == start:
+                    conn.executemany("INSERT OR IGNORE INTO dedupe_rows VALUES (?,?,?,?,?)",
+                                     [(slot, *row) for row in rows])
+                    conn.execute("UPDATE dedupe_build SET offset=? WHERE id=1", (end,))
+                    if end == source[2]:
+                        conn.execute("INSERT OR REPLACE INTO dedupe_head VALUES (1,?,?)", (slot, encoded))
+                        conn.execute("DELETE FROM dedupe_build WHERE id=1")
+                        conn.execute("PRAGMA incremental_vacuum(8)")
+        return True
+    except (OSError, sqlite3.Error, ValueError):
+        # 缺索引只影响加速。本遍规范文件扫描仍可在提交时核对来源。
+        logger.debug("TRANSCRIPT_DEDUPE_PAGE_DEFERRED thread=%s", path.stem, exc_info=True)
+        return True
+
+
+def _reset_dedupe_slot(conn, slot):
+    conn.execute("DELETE FROM dedupe_rows WHERE slot=? AND key IN (SELECT key FROM dedupe_rows "
+                 "WHERE slot=? LIMIT ?)", (slot, slot, _DEDUPE_PAGE_ROWS))
+    return conn.execute("SELECT 1 FROM dedupe_rows WHERE slot=? LIMIT 1", (slot,)).fetchone() is None
+
+
+def _advance_hot_dedupe(path, before, after, key, address, layout):
     try:
         with _hot_dedupe_db(path, create=True) as conn:
-            conn.execute("DELETE FROM first_row")
-            rows = ((_key_digest(key), *address) for key, address in index.key_offsets.items())
-            if any(index.historical_seen):
-                rows = _all_dedupe_addresses(handle, index.scanned_offset)
-            conn.executemany("INSERT OR IGNORE INTO first_row VALUES (?,?,?,?)", rows)
-            conn.execute("INSERT OR REPLACE INTO head VALUES (1,?)", (dumps(index.source),))
-            conn.execute("PRAGMA incremental_vacuum(8)")
-    except (OSError, sqlite3.Error, ValueError):
-        logger.debug("消息幂等索引暂不可重建，沿原热账核验", exc_info=True)
-
-
-def _advance_hot_dedupe(path, before, after, key, address):
-    # JSONL 写入先成功；索引事务中断会留下旧代，下次按规范文件重建。
-    try:
-        with _hot_dedupe_db(path, create=not address[0]) as conn:
+            generation = _advance_hot_generation(conn, before, after, layout)
+            head = conn.execute("SELECT slot,source FROM dedupe_head WHERE id=1").fetchone()
+            slot = None
             if not address[0]:
-                conn.execute("DELETE FROM first_row")
-                conn.execute("INSERT OR REPLACE INTO head VALUES (1,?)", (dumps(after),))
-            elif conn.execute("UPDATE head SET source=? WHERE id=1 AND source=?",
-                              (dumps(after), dumps(before))).rowcount != 1:
-                return
-            if key:
-                conn.execute("INSERT OR IGNORE INTO first_row VALUES (?,?,?,?)", (_key_digest(key), *address))
+                opening = 1 - head[0] if head else 0
+                if _reset_dedupe_slot(conn, opening):
+                    conn.execute("DELETE FROM dedupe_build WHERE id=1")
+                    slot = opening
+            elif head is not None and head[1] == dumps(before):
+                slot = head[0]
+            if slot is not None:
+                if key:
+                    conn.execute("INSERT OR IGNORE INTO dedupe_rows VALUES (?,?,?,?,?)",
+                                 (slot, _key_digest(key), *address))
+                conn.execute("INSERT OR REPLACE INTO dedupe_head VALUES (1,?,?)", (slot, dumps(after)))
+        _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), layout), generation)
     except (OSError, sqlite3.Error, ValueError):
         logger.debug("消息已追加，幂等索引等待重建", exc_info=True)
 
 
-def find_message_dedupe(path: Path, key: str, *, persist=False) -> MessageLogEntry | None:
+@dataclass(frozen=True)
+class PreparedMessageDedupe:
+    source: tuple | None
+    manifest: dict | None
+    existing: MessageLogEntry | None
+
+    def source_is_current(self, path):
+        return self.source == _optional_hot_source(path)
+
+    def is_current(self, path, manifest):
+        return self.source_is_current(path) and self.manifest == manifest
+
+
+def _optional_hot_source(path):
+    try:
+        return _path_generation(path)
+    except FileNotFoundError:
+        return None
+
+
+def prepare_message_dedupe(path, key):
+    """冻结布局。规范行扫描与冷段点查均在消息锁外，提交方重验完整代次。"""
+    manifest_stamp = _hot_manifest_stamp(path)
+    manifest = transcript_manifest(path) if manifest_stamp is not None else None
+    with locked_json_path(path):
+        if _hot_manifest_stamp(path) != manifest_stamp:
+            return None
+        source = _optional_hot_source(path)
+        if source is None:
+            if manifest is not None:
+                raise FileNotFoundError(path)
+            return PreparedMessageDedupe(None, None, None)
+        if not _plain_hot_source(source):
+            raise DataCorruptionError("canonical dedupe source must be a regular single-link file")
+        with _open_hot_transcript(path, path.parent) as handle:
+            try:
+                fence = _hot_fence_locked(path, handle, manifest.get("rotation_id") if manifest else None)
+            except MessageReadDeferred:
+                return None
+            if fence.source != source:
+                return None
+            if source[2]:
+                handle.seek(source[2] - 1)
+                if handle.read(1) != b"\n":
+                    # 先交回原 writer 修复半行，再按修复后的真实代次重新选择。
+                    return PreparedMessageDedupe(source, manifest, None)
+        with _DEDUPE_INDEX_LOCK:
+            index = _DEDUPE_INDEX_CACHE.get(str(path))
+            if (index is not None and index.trusted and index.source == source
+                    and index.scanned_offset == source[2]):
+                address = index.key_offsets.get(key)
+                usable = address is not None or not _dedupe_seen(index.historical_seen, key)
+            else:
+                usable, address = False, None
+        if fence.lineage is not None:
+            transcript_generation.observe(source[:5], True)
+        if not usable and (fence.trusted or _generation_anchor(source) is not None):
+            usable, address = _projected_dedupe(path, source, key)
+    try:
+        cold = cold_message_lookup(path, f'dedupe:{key}') if manifest else None
+    except (ImmutableIndexNodeMissing, TranscriptColdSegmentMissing):
+        cold = None
+        logger.warning('TRANSCRIPT_COLD_LAYER_MISSING thread=%s op=dedupe', path.stem)
+    row = None
+    if not usable or address is not None:
+        with _open_hot_transcript(path, path.parent) as handle:
+            if _descriptor_generation(handle) != source:
+                return None
+            if address is not None:
+                row = _indexed_dedupe_message(handle, key, address)
+                usable = row is not None
+            if not usable:
+                handle.seek(0)
+                while handle.tell() < source[2]:
+                    start = handle.tell()
+                    try:
+                        rows, found = _dedupe_address_page(handle, source[2], key)
+                    except DataCorruptionError:
+                        if _optional_hot_source(path) != source:
+                            return None
+                        raise
+                    if row is None:
+                        row = found
+                    if not _rebuild_hot_dedupe(path, handle, source, start, handle.tell(), rows):
+                        return None
+    return PreparedMessageDedupe(source, manifest, cold[0] if cold is not None else row)
+
+
+def find_message_dedupe(path: Path, key: str) -> MessageLogEntry | None:
     """冷段由已封印索引点查；热段由同一代次的派生索引定位并读回原行。"""
     cache_key = str(path)
-    with _dedupe_file_lock(cache_key):
-        try:
-            cold = cold_message_lookup(path, f'dedupe:{key}') if key else None
-        except (ImmutableIndexNodeMissing, TranscriptColdSegmentMissing):
-            cold = None
-            logger.warning('TRANSCRIPT_COLD_LAYER_MISSING thread=%s op=dedupe', path.stem)
-        hot = _find_message_dedupe_locked(path, cache_key, key, persist=persist)
-        return cold[0] if cold is not None else hot
+    try:
+        cold = cold_message_lookup(path, f'dedupe:{key}') if key else None
+    except (ImmutableIndexNodeMissing, TranscriptColdSegmentMissing):
+        cold = None
+        logger.warning('TRANSCRIPT_COLD_LAYER_MISSING thread=%s op=dedupe', path.stem)
+    hot = _find_message_dedupe(path, cache_key, key)
+    return cold[0] if cold is not None else hot
 
 
-def _find_message_dedupe_locked(path: Path, cache_key: str, key: str, *, persist=False) -> MessageLogEntry | None:
+def _find_message_dedupe(path: Path, cache_key: str, key: str) -> MessageLogEntry | None:
     with _DEDUPE_INDEX_LOCK:
         index = _DEDUPE_INDEX_CACHE.pop(cache_key, None)
     try:
@@ -505,13 +746,6 @@ def _find_message_dedupe_locked(path: Path, cache_key: str, key: str, *, persist
         end = source[2]
         trusted = _generation_anchor(source) is not None
         existing, cursor = None, 0
-        if persist and key and index is None and trusted:
-            usable, existing = _projected_dedupe(path, handle, source, key)
-            if usable:
-                if _path_generation(path) != source or _descriptor_generation(handle) != source:
-                    raise message_source_changed(path.stem, "canonical message source changed during dedupe lookup",
-                                                 invariant="stable_source_during_dedupe")
-                return existing
         if key and index is not None and _dedupe_index_matches(handle, index, source, end):
             existing, valid = _cached_dedupe_match(handle, key, index.key_offsets,
                                                    index.historical_seen, index.scanned_offset)
@@ -526,8 +760,6 @@ def _find_message_dedupe_locked(path: Path, cache_key: str, key: str, *, persist
                                          invariant="stable_source_during_dedupe")
         if end:
             index.source, index.scanned_offset, index.trusted = source, end, trusted
-            if persist and not cursor and trusted:
-                _rebuild_hot_dedupe(path, handle, index)
             _publish_dedupe_index(cache_key, index)
         return existing
 
@@ -578,7 +810,7 @@ def _record_verified_append(path, cache_key, index, before, entry, manifest, ded
     with path.open("rb") as handle:
         after = _descriptor_generation(handle)
         if ((before is not None and before[:2] != after[:2]) or after[2] != start + len(expected)
-                or _generation_anchor(after) is None):
+                or not _plain_hot_source(after) or after[-1] is None):
             return
         handle.seek(start)
         raw = handle.read(len(expected))
@@ -595,17 +827,20 @@ def _record_verified_append(path, cache_key, index, before, entry, manifest, ded
         if index is not None and key:
             if dedupe_key_checked == key:
                 _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
-            else:
-                _remember_dedupe_key(handle, index.key_offsets, index.historical_seen, key, address)
+            elif key not in index.key_offsets:
+                if _dedupe_seen(index.historical_seen, key):
+                    index = None
+                else:
+                    _promote_dedupe_key(index.key_offsets, index.historical_seen, key, address)
         if _path_generation(path) != after or _descriptor_generation(handle) != after:
             return
-    _advance_hot_dedupe(path, before, after, key, address)
+    _advance_hot_dedupe(path, before, after, key, address, manifest.get("rotation_id") if manifest else None)
     if manifest is not None:
         frontier_key = _frontier_key(path, manifest.get('rotation_id'), manifest['hot_frontier'])
         frontier = _TRANSCRIPT_FRONTIERS.get(frontier_key)
         if frontier is not None and frontier.matches is True and frontier.source == before:
             # 只有相同文件的已核完整前缀可随原写锁中的单条追加继承，含 Windows 的实际 ChangeTime。
-            _TRANSCRIPT_FRONTIERS.put(frontier_key, replace(frontier, source=after))
+            _publish_frontier_progress(frontier_key, replace(frontier, source=after))
     if index is not None:
         index.prefix.update(raw)
         index.source, index.scanned_offset, index.trusted = after, after[2], True
@@ -726,6 +961,7 @@ class _FrontierProgress:
     matches: bool | None = None
     chain: bytes = b""
     leaf: object = None
+    lineage: str | None = None
 
 
 def _frontier_key(path, generation, proof):
@@ -733,37 +969,77 @@ def _frontier_key(path, generation, proof):
             proof.get('chunk_chain_sha256'))
 
 
-def _frontier_checkpoint(path, key, source, slot, *, progress=None):
-    """每个热文件只有新旧两个校验水位；绑定布局、原 FD 代次、边界和已核分块摘要。"""
+def _publish_frontier_progress(key, progress, *, invalidate=None):
+    with _TRANSCRIPT_FRONTIER_PUBLISH:
+        observed = _TRANSCRIPT_FRONTIERS.get(key)
+        if invalidate is not None:
+            if observed is not invalidate and observed is not None:
+                return
+        elif observed is not None:
+            same_run = (progress.source == observed.source
+                        or progress.lineage is not None and progress.lineage == observed.lineage)
+            if same_run and (observed.offset > progress.offset or observed.source[2] > progress.source[2]):
+                return
+        _TRANSCRIPT_FRONTIERS.put(key, progress)
+
+
+def _frontier_checkpoint(path, key, handle, fence, slot, *, progress=None, invalidate=None):
+    """两个持久水位按规范追加代次和原清单锚点发布，迟到读取无权倒退。"""
     try:
-        with _hot_dedupe_db(path, create=progress is not None, read_only=progress is None) as conn:
-            identity = dumps([key[1:], source], separators=(",", ":"))
-            if progress is None:
-                row = conn.execute("SELECT offset,lines,chain FROM frontier WHERE slot=? AND identity=?",
-                                   (slot, identity)).fetchone()
-                if row:
-                    offset, lines, chain = row
-                    if (type(offset) is int and 0 < offset < key[2] and offset % _FRONTIER_CHUNK_BYTES == 0
+        with locked_json_path(path, blocking=False):
+            current = _hot_fence_locked(path, handle, key[1])
+            if (current.manifest_stamp != fence.manifest_stamp
+                    or not current.accepts(fence.source, fence.lineage)):
+                return None
+            with _hot_dedupe_db(path, create=progress is not None, read_only=progress is None and invalidate is None) as conn:
+                if progress is not None:
+                    conn.execute("CREATE TABLE IF NOT EXISTS frontier (slot INTEGER PRIMARY KEY, identity TEXT NOT NULL, "
+                                 "offset INTEGER NOT NULL, lines INTEGER NOT NULL, chain BLOB NOT NULL)")
+                row = conn.execute("SELECT identity,offset,lines,chain FROM frontier WHERE slot=?", (slot,)).fetchone()
+                previous = None
+                if row is not None:
+                    identity, offset, lines, chain = row
+                    observed = json.loads(identity)
+                    if (isinstance(observed, list) and len(observed) == 3
+                            and isinstance(observed[0], list) and isinstance(observed[1], list)
+                            and len(observed[1]) == len(current.source)
+                            and all(type(value) is int for value in observed[1][:-1])
+                            and tuple(observed[0]) == key[1:] and type(offset) is int and 0 < offset < key[2]
+                            and offset % _FRONTIER_CHUNK_BYTES == 0
                             and type(lines) is int and 0 <= lines <= min(offset, key[3])
-                            and isinstance(chain, bytes) and len(chain) == 32):
-                        return _FrontierProgress(source, offset, lines, None, chain=chain)
-            elif not progress.offset:
-                conn.execute("DELETE FROM frontier WHERE slot=? AND identity=?", (slot, identity))
-            else:
-                conn.execute("CREATE TABLE IF NOT EXISTS frontier (slot INTEGER PRIMARY KEY, identity TEXT NOT NULL, "
-                             "offset INTEGER NOT NULL, lines INTEGER NOT NULL, chain BLOB NOT NULL)")
-                conn.execute("INSERT INTO frontier VALUES (?,?,?,?,?) ON CONFLICT(slot) DO UPDATE SET "
-                             "identity=excluded.identity, offset=excluded.offset, lines=excluded.lines, chain=excluded.chain "
-                             "WHERE identity<>excluded.identity OR offset<excluded.offset",
-                             (slot, identity, progress.offset, progress.lines, progress.chain))
-    except (OSError, ValueError, sqlite3.Error):
+                            and isinstance(chain, bytes) and len(chain) == 32
+                            and current.accepts(tuple(observed[1]), observed[2])):
+                        previous = _FrontierProgress(current.source, offset, lines, None, chain=chain,
+                                                     lineage=current.lineage)
+                if invalidate is not None:
+                    # 只撤下本读片实际采纳的派生状态。
+                    if previous is not None and (previous.offset, previous.chain) == (invalidate.offset, invalidate.chain):
+                        conn.execute("DELETE FROM frontier WHERE slot=?", (slot,))
+                elif progress is None:
+                    return previous
+                elif previous is None or previous.offset < progress.offset:
+                    identity = dumps((key[1:], current.source, current.lineage), separators=(",", ":"))
+                    conn.execute("INSERT OR REPLACE INTO frontier VALUES (?,?,?,?,?)",
+                                 (slot, identity, progress.offset, progress.lines, progress.chain))
+    except (OSError, ValueError, TypeError, sqlite3.Error, MessageReadDeferred):
         # 只读挂载、旧库或锁竞争仍可使用消费轮次持有的原 SHA 上下文。
         pass
     return None
 
 
-def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *, slot=0):
-    source = _descriptor_generation(handle)
+def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *, slot=0,
+                                opened_fence=None, writer_locked=False):
+    if writer_locked:
+        try:
+            fence = _hot_fence_locked(path, handle, generation)
+        except MessageReadDeferred as exc:
+            raise message_source_changed(path.stem, "canonical transcript changed during prefix verification",
+                                         invariant="stable_source_during_prefix_verification") from exc
+    elif read_budget is None:
+        fence = HotReadFence(_descriptor_generation(handle))
+    else:
+        fence = opened_fence or hot_read_fence(path, handle, generation)
+    source = fence.source
     through = proof['bytes']
     if through > source[2]:
         return False
@@ -775,15 +1051,16 @@ def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *,
     keep_legacy = owner is None and read_budget is not None and 'chunk_chain_sha256' not in proof
     previous = _pending_reads.get(pending_key) if keep_legacy else None
     saved = (owner.get(key) if owner is not None else previous) or _TRANSCRIPT_FRONTIERS.get(key)
-    if saved is not None and saved.source != source:
+    if saved is not None and not ((saved.source == source and (read_budget is None or saved.lineage is None))
+                                  or fence.accepts(saved.source, saved.lineage)):
         saved = None
     if saved is not None and saved.matches is not None:
         return saved.matches
     chained = 'chunk_chain_sha256' in proof
     # 只有主动的后台读片可保存派生水位；只读快照和无预算读取不产生副作用。
-    durable = chained and anchor is not None and owner is not None
+    durable = chained and (fence.trusted or anchor is not None) and owner is not None
     if saved is None and durable:
-        saved = _frontier_checkpoint(path, key, source, slot)
+        saved = _frontier_checkpoint(path, key, handle, fence, slot)
     offset = saved.offset if saved else 0
     lines = saved.lines if saved else 0
     chain = saved.chain if saved else b""
@@ -825,7 +1102,23 @@ def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *,
                 leaf = hashlib.sha256()
                 if durable and offset < through:
                     checkpoint = (offset, lines, chain)
-    if _descriptor_generation(handle) != source:
+    if writer_locked:
+        try:
+            current = _metadata_hot_fence(path, handle)
+        except MessageReadDeferred as exc:
+            raise message_source_changed(path.stem, "canonical transcript changed during prefix verification",
+                                         invariant="stable_source_during_prefix_verification") from exc
+        if current.source == fence.source:
+            current = replace(current, lineage=fence.lineage)
+    elif read_budget is not None:
+        current = hot_read_fence(path, handle, generation, previous=fence)
+    else:
+        current = HotReadFence(_descriptor_generation(handle))
+    if (current.manifest_stamp != fence.manifest_stamp
+            or current.source != source and not current.accepts(source, fence.lineage)
+            or fence.lineage is not None and current.lineage != fence.lineage):
+        if read_budget is not None:
+            raise MessageReadDeferred("canonical transcript changed during prefix verification")
         raise message_source_changed(path.stem, "canonical transcript changed during prefix verification",
                                      invariant="stable_source_during_prefix_verification")
     matches = None
@@ -839,8 +1132,8 @@ def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *,
             if not matches:
                 # 派生水位失配不能把完整正文判坏；从原 SHA-256 重验后才可报告损坏。
                 fresh = _FrontierProgress(source, 0, 0, hashlib.sha256())
-                _frontier_checkpoint(path, key, source, slot, progress=fresh)
-                _TRANSCRIPT_FRONTIERS.put(key, fresh)
+                _frontier_checkpoint(path, key, handle, fence, slot, invalidate=saved)
+                _publish_frontier_progress(key, fresh, invalidate=saved)
                 if owner is not None:
                     owner[key] = fresh
                 if read_budget is None:
@@ -850,16 +1143,16 @@ def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *,
                                                      invariant="stable_source_during_prefix_verification")
                     return original == {k: proof[k] for k in ('bytes', 'lines', 'sha256')}
                 raise MessageReadDeferred('message frontier checkpoint requires original SHA-256 verification')
-    if anchor is not None and (offset or matches is not None):
-        progress = _FrontierProgress(source, offset, lines, digest, matches, chain, leaf)
-        _TRANSCRIPT_FRONTIERS.put(key, progress)
+    if (current.trusted or anchor is not None) and (offset or matches is not None):
+        progress = _FrontierProgress(current.source, offset, lines, digest, matches, chain, leaf, current.lineage)
+        _publish_frontier_progress(key, progress)
         if owner is not None:
             owner[key] = progress
         elif keep_legacy:
             _pending_reads.finish(pending_key, previous, progress if matches is None else None)
         if checkpoint is not None and (matches is None or saved is not None):
             checked_offset, checked_lines, checked_chain = checkpoint
-            _frontier_checkpoint(path, key, source, slot, progress=_FrontierProgress(
+            _frontier_checkpoint(path, key, handle, fence, slot, progress=_FrontierProgress(
                 source, checked_offset, checked_lines, None, chain=checked_chain))
     if matches is None:
         raise MessageReadDeferred('message integrity frontier needs another read slice')
@@ -867,7 +1160,7 @@ def _verify_transcript_frontier(handle, proof, path, generation, read_budget, *,
 
 
 def _transcript_prefix_matches(handle, state, *, frontier=_TRANSCRIPT_FRONTIER_UNSET,
-                               path=None, read_budget=None):
+                               path=None, read_budget=None, opened_fence=None, writer_locked=False):
     proof = frontier
     if proof is _TRANSCRIPT_FRONTIER_UNSET and state is not None:
         proof = state.get('hot_frontier', _TRANSCRIPT_FRONTIER_UNSET)
@@ -890,7 +1183,8 @@ def _transcript_prefix_matches(handle, state, *, frontier=_TRANSCRIPT_FRONTIER_U
     if path is not None:
         generation = state.get('rotation_id') if state else None
         return _verify_transcript_frontier(handle, proof, path, generation, read_budget,
-                                           slot=int(frontier is not _TRANSCRIPT_FRONTIER_UNSET))
+                                           slot=int(frontier is not _TRANSCRIPT_FRONTIER_UNSET),
+                                           opened_fence=opened_fence, writer_locked=writer_locked)
     # 产物来源已交付同次不可变字节快照，沿原同步校验，不缓存普通流。
     try:
         return _transcript_frontier(handle, proof['bytes'], chunked='chunk_chain_sha256' in proof) == proof
@@ -1011,7 +1305,7 @@ def recover_transcript_transition(path: Path):
                     'hot_base': 0, 'segment_count': 0, 'cold_message_count': 0,
                     'index': None, 'chain_sha256': hashlib.sha256(b'').hexdigest()}
     with path.open('rb') as handle:
-        if not _transcript_prefix_matches(handle, selected, path=path):
+        if not _transcript_prefix_matches(handle, selected, path=path, writer_locked=True):
             raise DataCorruptionError('canonical hot transcript prefix mismatches')
         stamp = os.fstat(handle.fileno())
         identity = [stamp.st_dev, stamp.st_ino]
@@ -1066,7 +1360,13 @@ class TranscriptReader:
                 stamp = os.fstat(self.hot.fileno())
                 if current == self.manifest and (stamp.st_dev, stamp.st_ino) == _hot_transcript_identity(path, root):
                     self.opened_source = _source_generation(stamp, file_descriptor_change_ns(self.hot.fileno(), stamp))
-                    if not _transcript_prefix_matches(self.hot, self.manifest, path=path, read_budget=read_budget):
+                    self.layout_id = self.manifest.get("rotation_id") if self.manifest else None
+                    self.opened_fence = None
+                    if read_budget is not None:
+                        self.opened_fence = hot_read_fence(path, self.hot, self.layout_id)
+                        self.opened_source = self.opened_fence.source
+                    if not _transcript_prefix_matches(self.hot, self.manifest, path=path, read_budget=read_budget,
+                                                      opened_fence=self.opened_fence):
                         raise DataCorruptionError('canonical hot transcript prefix mismatches')
                     # OPT-O5：有清单时前缀核对要读热文件内容，读后须再核一次路径身份；无清单时它只 fstat 已开句柄、
                     #   不碰路径，再核一次就是与上面同一观测点的重复。
@@ -1080,10 +1380,15 @@ class TranscriptReader:
             raise message_source_changed(path.stem, 'canonical transcript layout changed during snapshot open',
                                          invariant='stable_layout_during_snapshot_open')
         self.base = self.manifest['hot_base'] if self.manifest else 0
-        physical_end = self.hot.seek(0, 2)
+        physical_end = self.hot.seek(0, 2) if read_budget is None else self.opened_source[2]
         try:
-            if read_budget is not None and _descriptor_generation(self.hot) != self.opened_source:
-                raise MessageReadDeferred('message generation changed during bounded snapshot open')
+            if self.opened_fence is not None:
+                current = hot_read_fence(path, self.hot, self.layout_id, previous=self.opened_fence)
+                if (current.manifest_stamp != self.opened_fence.manifest_stamp
+                        or current.source != self.opened_source
+                        and not current.accepts(self.opened_source, self.opened_fence.lineage)
+                        or self.opened_fence.lineage is not None and current.lineage != self.opened_fence.lineage):
+                    raise MessageReadDeferred('message generation changed during bounded snapshot open')
             boundary = physical_end
             if physical_end:
                 if read_budget is not None and read_budget.exhausted():
@@ -1280,7 +1585,7 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     before = transcript_manifest(path)
     base = before['hot_base'] if before else 0
     through = complete_message_offset(path)
-    positions = message_position_index(path, through)
+    positions = message_position_index(path, through, message_locked=True)
     _validated_positions(positions, thread.thread_id)
     boundary = positions.by_id.get(thread.compacted_through_message_id)
     if boundary is None or base + boundary.address.offset + boundary.address.length != thread.compacted_through_byte_offset:
@@ -1370,6 +1675,14 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     finally:
         os.close(directory)
     write_text_atomic_beneath(path.parent, (path.with_suffix('.manifest.json').name,), dumps(_manifest_chunk_witness(after, encode=True), sort_keys=True) + '\n')
+    try:
+        rotated = _path_generation(path)
+        if _plain_hot_source(rotated) and rotated[:2] == (new_stat.st_dev, new_stat.st_ino):
+            with _hot_dedupe_db(path, create=True) as conn:
+                generation = _advance_hot_generation(conn, None, rotated, after["rotation_id"])
+            _HOT_APPEND_GENERATIONS.put((os.path.abspath(path), after["rotation_id"]), generation)
+    except (OSError, sqlite3.Error, ValueError):
+        logger.debug("TRANSCRIPT_ROTATION_LINEAGE_DEFERRED thread=%s", path.stem, exc_info=True)
     result['rotated_rows'] = count
     publish_coverage_proof(compact_root, thread, positions, end, cut, (new_stat.st_dev, new_stat.st_ino), coverage)
     return result

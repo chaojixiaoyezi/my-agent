@@ -281,8 +281,11 @@ def test_factory_frontier_makes_progress_with_256_competing_threads(tmp_path, mo
             with small.open("rb") as handle:
                 assert message_scan._transcript_prefix_matches(
                     handle, {"rotation_id": small.stem, "hot_frontier": proof}, path=small)
-            page = store.messages.after_slice_report(entry.thread_id, limit=1, budget=message_scan_budget(RetentionScanBudget.default()))
-            assert [row.message_id for row in page.rows] == [entry.message_id]
+            # 这些短读取只用于驱逐缓存。被测大转录仍使用真实默认时间片。
+            peer_budget = _budget(budget.max_bytes)
+            page = store.messages.after_slice_report(entry.thread_id, limit=1, budget=message_scan_budget(peer_budget))
+            assert [row.message_id for row in page.rows] == [entry.message_id], page
+
         assert all(key[0] != str(path) for key in message_scan._TRANSCRIPT_FRONTIERS._items)
     else:
         pytest.fail("跨 256 个会话的公平轮转一直未返回原消费 ID 之后的消息")
@@ -427,3 +430,158 @@ def test_message_lookup_reports_layout_change_with_opaque_record(tmp_path, monke
     assert detail["invariant"] == f"stable_layout_during_{point}"
     assert detail["record_key"] == f"thread:{thread.thread_id}"
     assert str(tmp_path) not in str(detail) and "private" not in str(detail)
+
+
+def _append_from_process(root, thread_id, pipe):
+    store = ConversationStore(root)
+    with pipe:
+        while pipe.recv():
+            row = store.messages.append({"thread_id": thread_id, "role": "assistant", "content": "concurrent"})
+            pipe.send(row.message_id)
+
+
+def test_cross_process_append_preserves_frontier_and_locate_progress(tmp_path, monkeypatch):
+    from multiprocessing import get_context
+
+    from agent_py_agent.tests import test_rework_r9_conversation_transcript_retention as rotation
+
+    class RowBodies:
+        def __radd__(self, prefix):
+            return prefix + "x" * {"row-0:": 1_200_000, "row-1:": 10_651_200, "row-2:": 12}[prefix]
+
+    monkeypatch.setattr(rotation, "ROWS", 3)
+    monkeypatch.setattr(rotation, "ROW_BODY", RowBodies())
+    home, _ = _owner(tmp_path)
+    store, thread, path, original = _rotated_conversation(home, monkeypatch)
+    target = json.loads(original.splitlines()[-1])["message_id"]
+    expected = store.messages.append({"thread_id": thread.thread_id, "role": "assistant", "content": "next"})
+    manifest = path.with_suffix(".manifest.json").read_bytes()
+    frontier = json.loads(manifest)["hot_frontier"]
+    assert 10_650_000 < frontier["bytes"] < 10_660_000
+    before = path.stat()
+    monkeypatch.setattr(message_scan, "_TRANSCRIPT_FRONTIERS", CursorCache(message_scan._TRANSCRIPT_FRONTIERS.limit))
+    monkeypatch.setattr(message_cursor_slice, "_pending_reads", message_scan._PendingReads())
+    ctx = get_context("spawn")
+    parent, child = ctx.Pipe()
+    writer = ctx.Process(target=_append_from_process, args=(store.storage.root, thread.thread_id, child))
+    writer.start()
+    child.close()
+    entries = []
+
+    def append():
+        parent.send(True)
+        assert parent.poll(30), "canonical writer did not complete while reader's slice was in flight"
+        entries.append(parent.recv())
+
+    class InterleavedBudget(RetentionScanBudget):
+        appended = False
+
+        def charge(self, *, entries=0, size=0):
+            super().charge(entries=entries, size=size)
+            if size >= 65536 and not self.appended:
+                self.appended = True
+                append()
+
+    progress, offsets = [], []
+    try:
+        for _ in range(36):
+            append()
+            result = store.messages.after_slice_report(
+                thread.thread_id, after_message_id=target, limit=1, budget=message_scan_budget(
+                    InterleavedBudget(32, 512 * 1024, time.monotonic() + 30)))
+            assert not result.load_errors, result.load_errors
+            with message_scan._hot_dedupe_db(path, read_only=True) as db:
+                checkpoint_table = db.execute("SELECT 1 FROM sqlite_master WHERE name='frontier'").fetchone()
+                if checkpoint_table:
+                    offset = db.execute("SELECT offset FROM frontier WHERE slot=0").fetchone()
+                    if offset:
+                        progress.append(offset[0])
+            if result.continuation and result.continuation.phase == 'locate':
+                offsets.append(result.continuation.offset)
+            if result.rows:
+                assert [row.message_id for row in result.rows] == [expected.message_id]
+                break
+            assert result.partial
+        else:
+            pytest.fail("concurrent canonical appends prevented the next retained message from being returned")
+        assert progress == sorted(progress) and len(set(progress)) > 10
+        assert offsets == sorted(offsets) and any(offset > 512 * 1024 for offset in offsets)
+        assert len(entries) > 24
+        assert path.stat().st_ino == before.st_ino and path.stat().st_size > before.st_size
+        assert path.with_suffix(".manifest.json").read_bytes() == manifest
+        with path.open("rb") as raw:
+            assert hashlib.sha256(raw.read(frontier["bytes"])).hexdigest() == frontier["sha256"]
+    finally:
+        if writer.is_alive():
+            parent.send(False)
+        parent.close()
+        writer.join(10)
+        if writer.is_alive():
+            writer.terminate()
+            writer.join(10)
+    assert writer.exitcode == 0
+
+
+def test_dedupe_rebuild_pages_release_message_lock_and_sqlite_writer(tmp_path, monkeypatch):
+    from contextlib import contextmanager
+    from threading import Event, local
+
+    from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
+
+    store = ConversationStore(tmp_path)
+    thread = store.threads.create(canonical_user_id="dedupe-rebuild")
+    path = store.storage.message_path(thread.thread_id)
+    row = store.messages.append_once(
+        {"thread_id": thread.thread_id, "role": "assistant", "content": "old"}, dedupe_key="first")
+    template = row.to_dict()
+    # 模拟升级时已存在的旧规范 JSONL，覆盖原 16384 键范围。
+    with path.open("ab") as handle:
+        for n in range(16_400):
+            handle.write((json.dumps({**template, "message_id": f"legacy-{n}",
+                                      "metadata": {"dedupe_key": f"key-{n}"}}) + "\n").encode())
+    database = transcript_derived_paths(path)[1]
+    database.unlink()
+    reached, advance = Event(), Event()
+    page_sizes, held_connections = [], local()
+    original_page, original_db = message_scan._dedupe_address_page, message_scan._hot_dedupe_db
+
+    @contextmanager
+    def watched_database(*args, **kwargs):
+        with original_db(*args, **kwargs) as db:
+            held_connections.connection = db
+            try:
+                yield db
+            finally:
+                held_connections.connection = None
+
+    def watched_page(handle, end, key):
+        from agent_py_agent.agent.common.json_io import locked_json_path
+
+        assert getattr(held_connections, "connection", None) is None
+        with locked_json_path(path, blocking=False):
+            assert handle.tell() < end
+        result = original_page(handle, end, key)
+        page_sizes.append(len(result[0]))
+        if not reached.is_set():
+            reached.set()
+            assert advance.wait(30)
+        return result
+
+    monkeypatch.setattr(message_scan, "_hot_dedupe_db", watched_database)
+    monkeypatch.setattr(message_scan, "_dedupe_address_page", watched_page)
+    request = {"thread_id": thread.thread_id, "role": "assistant", "content": "old"}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        lookup = pool.submit(store.messages.append_once, request, dedupe_key="first")
+        try:
+            assert reached.wait(30)
+            concurrent = store.messages.append({**request, "content": "writer can advance"})
+        finally:
+            advance.set()
+        assert lookup.result(timeout=60) == row
+    assert len(page_sizes) > 64 and max(page_sizes) <= 256
+    assert len(path.read_bytes().splitlines()) == 16_402
+    with message_scan._hot_dedupe_db(path, read_only=True) as db:
+        slot, = db.execute("SELECT slot FROM dedupe_head").fetchone()
+        assert db.execute("SELECT count(*) FROM dedupe_rows WHERE slot=?", (slot,)).fetchone() == (16_401,)
+    assert store.messages.append_once(request, dedupe_key="key-16399").message_id == "legacy-16399"
+    assert store.messages.recent(thread.thread_id, limit=1) == [concurrent]

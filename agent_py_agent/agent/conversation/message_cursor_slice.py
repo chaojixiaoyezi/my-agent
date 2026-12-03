@@ -10,8 +10,6 @@ from typing import Any, Protocol
 
 from ..common.cache_freshness import cache_entry_trustworthy
 from ..common.nofollow_fs import (
-    file_descriptor_change_ns,
-    file_identity_snapshot,
     inspect_file_snapshot_beneath,
 )
 from ..io.cursor_cache import FileStamp, cursor_key, file_stamp
@@ -25,8 +23,8 @@ from .message_scan import (
     MessageReadDeferred,
     TranscriptReader,
     _pending_reads,
-    _source_generation,
     cold_message_lookup,
+    hot_read_fence,
     transcript_manifest,
 )
 
@@ -108,6 +106,8 @@ class MessageReadContinuation:
     cold_target: tuple | None = None
     cold_sources: tuple[ColdSegmentObservation, ...] = ()
     cold_directory: FileStamp | None = None
+    hot_source: tuple | None = None
+    hot_lineage: str | None = None
 
 
 @dataclass(frozen=True)
@@ -125,11 +125,14 @@ def _layout(reader: TranscriptReader) -> str:
     return hashlib.sha256(json.dumps(reader.manifest, sort_keys=True).encode()).hexdigest()
 
 
-def _line(handle, budget: MessageScanBudget) -> bytes | None:
+def _line(handle, budget: MessageScanBudget, *, end=None) -> bytes | None:
     remaining = budget.max_bytes - budget.size
     start = handle.tell()
     previous_entries = budget.entries
-    raw = handle.readline(max(1, remaining + 1))
+    if end is not None and start >= end:
+        return b""
+    available = TRANSCRIPT_MAX_SEGMENT_BYTES + 1 if end is None else end - start
+    raw = handle.readline(min(available, max(1, remaining + 1)))
     budget.charge(entries=int(bool(raw)), size=len(raw))
     if len(raw) > remaining:
         if previous_entries:
@@ -141,7 +144,7 @@ def _line(handle, budget: MessageScanBudget) -> bytes | None:
             return None
         # 只扩本slice首条完整行，沿原冷上限；超界不解析、不缓存正文，也不授予EOF。
         if not raw.endswith(b"\n"):
-            extra = handle.readline(TRANSCRIPT_MAX_SEGMENT_BYTES + 1 - len(raw))
+            extra = handle.readline(min(available, TRANSCRIPT_MAX_SEGMENT_BYTES + 1) - len(raw))
             budget.charge(size=len(extra))
             raw += extra
         if len(raw) > TRANSCRIPT_MAX_SEGMENT_BYTES:
@@ -166,9 +169,9 @@ def _address_tuple(address):
     return (address['offset'], address['length'], address['sha256']) if address is not None else None
 
 
-def _usable(reader, handle, progress, stamp, changed_ns, layout, target, budget):
-    if (not isinstance(progress, MessageReadContinuation) or progress.stamp != stamp
-            or progress.changed_ns != changed_ns or progress.layout != layout or not source_stamp_is_trustworthy(stamp, changed_ns)):
+def _usable(reader, handle, progress, fence, layout, target, budget):
+    if (not isinstance(progress, MessageReadContinuation) or progress.hot_source is None
+            or progress.layout != layout or not fence.accepts(progress.hot_source, progress.hot_lineage)):
         return False
     if reader.manifest is not None:
         if _cold_directory(reader) != progress.cold_directory:
@@ -243,18 +246,16 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
     except MessageReadDeferred:
         return MessageReadOutcome(partial=True, reason="slice_budget")
     with reader:
-        info = os.fstat(reader.hot.fileno())
-        stamp = file_stamp(info)
-        changed_ns = file_descriptor_change_ns(reader.hot.fileno(), info)
+        fence = reader.opened_fence
+        stamp = FileStamp(*fence.source[:5])
+        changed_ns = fence.source[-1]
         if changed_ns is None:
             return MessageReadOutcome(partial=True, reason="source_identity_unavailable")
-        if _source_generation(info, changed_ns) != reader.opened_source:
-            return MessageReadOutcome(partial=True, reason="source_changed")
         directory = _cold_directory(reader)
         layout = _layout(reader)
         handle = reader.hot if isinstance(saved, MessageReadContinuation) and saved.phase == 'locate' else reader
         try:
-            if _usable(reader, handle, saved, stamp, changed_ns, layout, target, budget):
+            if _usable(reader, handle, saved, fence, layout, target, budget):
                 progress = saved
             else:
                 progress = _start(reader, path, target, stamp, changed_ns, layout, budget)
@@ -272,6 +273,7 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
         prefix_verified = False
         try:
             anchor = progress.anchor
+            exact = None
             phase = progress.phase
             eof = False
             reason = ""
@@ -279,7 +281,7 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
             while not budget.exhausted() and len(rows) < limit and not (locate_only and phase == 'tail'):
                 start = handle.tell()
                 try:
-                    raw = _line(handle, budget)
+                    raw = _line(handle, budget, end=fence.source[2] if phase == "locate" else None)
                 except MessageReadDeferred:
                     break
                 except _RecordOutsideBound:
@@ -304,8 +306,6 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
                     if observed_id == target:
                         physical_end = handle.tell()
                         exact = cursor_io.MessageCursor(stamp, start, physical_end, cursor_io._freeze_seen(seen), changed_ns=changed_ns)
-                        if source_stamp_is_trustworthy(stamp, changed_ns):
-                            cursor_io._remember(path, target, exact)
                         handle = reader
                         handle.seek(physical_end + reader.base)
                         anchor = (anchor[0] + reader.base, anchor[1] + reader.base, anchor[2])
@@ -330,21 +330,18 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
                         rows.append(row)
             try:
                 current_layout = transcript_manifest(path, read_budget=budget)
+                current = hot_read_fence(path, reader.hot, reader.layout_id, previous=fence)
             except MessageReadDeferred:
                 return MessageReadOutcome(partial=True, reason="source_changed")
-            final_info = os.fstat(reader.hot.fileno())
-            path_info, path_changed_ns = file_identity_snapshot(path)
-            # Windows path的ctime可仍是创建时间；规范helper返回实际FD时钟，不能跨时钟比较或省掉ctime。
-            if (file_stamp(final_info) != stamp or file_stamp(path_info) != stamp
-                    or (final_info.st_mode, final_info.st_nlink) != (info.st_mode, info.st_nlink)
-                    or (path_info.st_mode, path_info.st_nlink) != (info.st_mode, info.st_nlink)
-                    or reader.manifest != current_layout or directory != _cold_directory(reader)
-                    or file_descriptor_change_ns(reader.hot.fileno(), os.fstat(reader.hot.fileno())) != changed_ns
-                    or path_changed_ns != changed_ns):
-                # 不把变动中一片的局部读取授予覆盖；下一拍从原消费ID重新核验。
+            if (reader.manifest != current_layout or directory != _cold_directory(reader)
+                    or current.manifest_stamp != fence.manifest_stamp
+                    or current.source != fence.source and not current.accepts(fence.source, fence.lineage)
+                    or fence.lineage is not None and current.lineage != fence.lineage):
                 return MessageReadOutcome(partial=True, reason="source_changed")
             prefix_verified = not errors and source_stamp_is_trustworthy(stamp, changed_ns)
-            if not errors and not reader.manifest and source_stamp_is_trustworthy(stamp, changed_ns):
+            if exact is not None and not errors and fence.trusted:
+                cursor_io._remember(path, target, exact)
+            if not errors and not reader.manifest and prefix_verified:
                 cursor_io._save_positions(path, stamp, seen, positions, changed_ns=changed_ns)
             located = locate_only and phase == 'tail'
             unfinished = not located and not eof and not errors and len(rows) < limit
@@ -354,9 +351,9 @@ def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
             target_address = progress.cold_target
             sources = _selected_sources(reader, target_address, anchor if phase != 'locate' else None)
             continuation = MessageReadContinuation(stamp, layout, phase, handle.tell(), cursor_io._freeze_seen(seen),
-                anchor, reason, changed_ns, target_address, sources, directory) if unfinished or located else None
+                anchor, reason, changed_ns, target_address, sources, directory, fence.source, fence.lineage) if unfinished or located else None
             # 仅可信mtime/ctime/实际变更代次的来源进入跨拍缓存；没有正文或活FD。
-            trusted = source_stamp_is_trustworthy(stamp, changed_ns) and all(source_stamp_is_trustworthy(file_stamp(source.stat), source.changed_ns) for source in sources)
+            trusted = fence.trusted and all(source_stamp_is_trustworthy(file_stamp(source.stat), source.changed_ns) for source in sources)
             cursor_io._MESSAGE_CURSORS.put(key, continuation if trusted and (located or partial) else None)
             if eof and not rows and not errors and not reader.manifest and target:
                 exact = cursor_io._MESSAGE_CURSORS.get(cursor_key(path, target))
