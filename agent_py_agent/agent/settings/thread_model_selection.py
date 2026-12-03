@@ -227,12 +227,12 @@ def thread_model_is_configured(agent: object, thread_id: str) -> bool:
 
 
 # LLM: 只读：直接 threads.load，不经 thread_model_profile_id（它会给空引用迁移写库）；不构造后端、不联网。
-#   由 model_profile_id、model_selection_revision 和所选模型连接字段组成，用 decision_policy.connection_revision 的
+#   由 model_profile_id、model_selection_revision 和所选模型连接字段组成，用 connection_revision 的
 #   进程随机盐 HMAC 摘要，结果只在本进程内比较，不落盘、不打印。会话不存在或属于其他用户时抛 ModelProfileError。
 #   供 Gateway 后台车道判断环境故障暂停期间用户是否改过模型；改动联测 test_gateway_lane_retry。
 # 函数用途: 生成会话当前模型选择的指纹；用户重新选模型、改密钥或接口地址后指纹就会变。
 def thread_model_fingerprint(agent: object, thread_id: str) -> str:
-    from ..conversation.decision_policy import connection_revision
+    from .connection_revision import connection_revision
 
     thread = agent.conversation_store.threads.load(thread_id)
     if thread is None:

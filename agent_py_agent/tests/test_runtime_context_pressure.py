@@ -878,7 +878,7 @@ def _thread_backed_calibration_fixture(tmp_path, monkeypatch, raw):
 def test_provider_observation_survives_gateway_restart(tmp_path, monkeypatch) -> None:
     # 真机 2026-09-30：每次部署重启 Gateway 后，下一回合第一次调用都显示未校准估算（高 25–29%），
     # 下一次调用又落回校准值。根因是持久指纹里混了按进程随机加盐的连接摘要，重启后永远对不上。
-    from agent_py_agent.agent.conversation import decision_policy
+    from agent_py_agent.agent.settings import connection_revision
 
     raw = {"tokens": 100_000}
     store, thread, agent, fresh_params = _thread_backed_calibration_fixture(tmp_path, monkeypatch, raw)
@@ -891,7 +891,7 @@ def test_provider_observation_survives_gateway_restart(tmp_path, monkeypatch) ->
     )
     persisted = store.threads.load(thread.thread_id).provider_context_observation
     # 模拟 Gateway 重启：进程级随机盐换新，只剩线程上的耐久观测。
-    monkeypatch.setattr(decision_policy, "_SALT", b"\x01" * 32)
+    monkeypatch.setattr(connection_revision, "_SALT", b"\x01" * 32)
     raw["tokens"] = 100_000
     assert model_visible_context_tokens(agent, fresh_params(), "prompt") == 78_000
     # 持久化的指纹与观测里没有任何凭据或请求头原文。

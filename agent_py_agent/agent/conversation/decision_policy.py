@@ -6,10 +6,8 @@
 from __future__ import annotations
 
 import hashlib
-import hmac
 import json
 import os
-import secrets
 import threading
 import time
 from collections import OrderedDict
@@ -22,11 +20,11 @@ from ..backends.errors import (
     ProviderUsageLimitError,
 )
 from ..concurrency.interrupt import InterruptHandle
+from ..settings.connection_revision import connection_revision as connection_revision
 from ..settings.decision_settings_defaults import decision_defaults
 from ..settings.model_profiles import model_profiles_path
 
 _LOCK = threading.Lock()
-_SALT = secrets.token_bytes(32)
 # 决策模型单连接最多记 512 次失败：防失败计数无限累积。
 _MAX_FAILURES_COUNT = 512
 # 决策模型同一连接最大活跃 256 条：防止失控并发。
@@ -50,13 +48,6 @@ _HOST_SHUTDOWN = False
 # 函数用途: 生成同进程设置通知和冷却使用的稳定归属摘要。
 def decision_owner_ref(context: object) -> str:
     return hashlib.sha256(str(model_profiles_path(context.home_paths).resolve()).encode()).hexdigest()
-
-
-# LLM: 进程随机盐的 HMAC 只供版本对比；缓存不保存 api_key、自定义头或完整连接。
-# 函数用途: 对原连接快照生成不可直接反查凭据的进程内版本摘要。
-def connection_revision(config: dict) -> str:
-    raw = json.dumps(config, sort_keys=True, ensure_ascii=True, separators=(",", ":")).encode()
-    return hmac.new(_SALT, raw, hashlib.sha256).hexdigest()
 
 
 # LLM: 在途引用只活到 caller 收口，不能据此释放存活 worker 的槽位；上下文不复制到持久文件。
