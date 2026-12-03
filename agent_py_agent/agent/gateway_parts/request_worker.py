@@ -1070,7 +1070,7 @@ def _steer_targets_turn(payload: dict) -> bool:
 # 只按节流窗口决定是否再写一次,不按累计等待时长停止:停止续期等价于"前台报失败、后台照常执行",
 # 那是隐式语义。权威收口由取消/终态/真实失活负责。
 # 函数用途: 在被准入限流的排队请求上记录一次结构化"合法等待"信号(只做节流,不做累计上限)。
-def _record_admission_wait(request: _PendingGatewayRequest, *, reason: str, defer_on_contention: bool = False) -> None:
+def _record_admission_wait(request: _PendingGatewayRequest, *, reason: str, deadline: float | None = None) -> None:
     fields = {
         "admission_wait_at": time.time(),
         "admission_wait_reason": str(reason or ""),
@@ -1078,7 +1078,7 @@ def _record_admission_wait(request: _PendingGatewayRequest, *, reason: str, defe
     if isinstance(request.payload, dict) and request.payload and not _current_admission_wait_fields(request.payload, request.path, fields):
         return
     _write_admission_wait_field(request.path, fields, expected_payload=request.payload,
-                                defer_on_contention=defer_on_contention)
+                                deadline=deadline)
 
 
 
@@ -1118,7 +1118,7 @@ def _admission_wait_since(payload: dict, request_path: Path) -> float:
 # LLM: 排队路径统一持原T后再进JSON；C仍在原T内经过controller与lease。processing容量回队已持原T。
 # 函数用途: 锁内复读当前排队记录再写等待，失败仅放弃信号，不产生执行许可。
 def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *,
-                                expected_payload: dict | None = None, defer_on_contention: bool = False) -> bool:
+                                expected_payload: dict | None = None, deadline: float | None = None) -> bool:
     identity_keys = ("id", "request_id", "kind", "user_id", REQUEST_OWNER_KEY, "owner_id", "metadata", "route", "execution_attempt_id", "lease", "cancel_requested")
     # LLM: 原JSON锁内再次核完整归属和claim未动；只增等候投影，不能借旧扫描覆盖新身份或复活取消。
     # 函数用途: 从当前同一排队记录计算节流后等待事实。
@@ -1140,7 +1140,7 @@ def _write_admission_wait_field(request_path: Path, fields: dict[str, object], *
             update_json_file_atomic(request_path, apply, require_existing=True)
         return True
     except BlockingIOError:
-        if defer_on_contention:
+        if deadline is not None:
             raise
         return False
     except (OSError, ValueError, DataCorruptionError, StandaloneSourceUnproven):
@@ -1226,7 +1226,7 @@ def record_discovered_ready_retry(paths: GatewayPaths, path: Path, payload: dict
             raise GatewayLockDeadlineExpired()
     with gateway_request_deadline_scope(budget, enqueued_at=started, cleanup=deadline is not None):
         _record_admission_wait(_PendingGatewayRequest(path, payload), reason="retry_backoff",
-                               defer_on_contention=deadline is not None)
+                               deadline=deadline)
 
 
 def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | None, *,
