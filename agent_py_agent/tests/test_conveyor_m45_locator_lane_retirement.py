@@ -28,9 +28,9 @@ from agent_py_agent.tests.test_nw2_w8_subagent_supervision_and_hygiene import (
 )
 
 
-def _request(home, cursor, *, entries):
+def _request(home, cursor, *, entries, config=None):
     return StorageLaneRequest("subagents", home, 1_700_000_000, cursor, StorageLaneBudget(entries, None, None),
-                              False, False, None, None)
+                              False, False, None, None, config=config)
 
 
 def _observe_projections(monkeypatch, home, *, clock, pin_seconds=0.0):
@@ -57,9 +57,10 @@ def test_large_locator_slice_charges_pin_time(tmp_path, monkeypatch):
     for index in range(50_000):
         (agents / f"run-{index:05}").mkdir()
     clock = [0.0]
+    config = SimpleNamespace(retention_scan_slice_ms=25)
     visited = _observe_projections(monkeypatch, home, clock=clock, pin_seconds=0.026)
 
-    receipt = validate_lane_receipt(hygiene.maintain_subagents_lane(_request(home, {}, entries=6)))
+    receipt = validate_lane_receipt(hygiene.maintain_subagents_lane(_request(home, {}, entries=6, config=config)))
 
     assert not visited, (receipt, visited)
     assert receipt["items"] <= 6
@@ -67,7 +68,7 @@ def test_large_locator_slice_charges_pin_time(tmp_path, monkeypatch):
 
     visited = _observe_projections(monkeypatch, home, clock=clock)
     following = validate_lane_receipt(hygiene.maintain_subagents_lane(
-        _request(home, receipt["cursor"], entries=6),
+        _request(home, receipt["cursor"], entries=6, config=config),
     ))
     assert following["items"] == len(visited) == 6
     assert following["cursor"]["directory"]["last_scanned"] == 1
@@ -123,7 +124,8 @@ def test_locator_stops_reading_wake_entries_at_slice_deadline(tmp_path, monkeypa
 
     monkeypatch.setattr(hygiene, "_classify", classify)
     monkeypatch.setattr(hygiene, "read_projection_object", slow_read)
-    receipt = validate_lane_receipt(hygiene.maintain_subagents_lane(_request(home, {}, entries=32)))
+    config = SimpleNamespace(retention_scan_slice_ms=25)
+    receipt = validate_lane_receipt(hygiene.maintain_subagents_lane(_request(home, {}, entries=32, config=config)))
 
     assert len(seen) == 3
     assert receipt["items"] == 1 + 12 + len(seen)

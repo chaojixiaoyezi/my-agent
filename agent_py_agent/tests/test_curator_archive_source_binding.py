@@ -69,8 +69,10 @@ def _curator(env, message, draft):
         tool_evidence_verifier=env.service.tool_verifier,
         run_log=CuratorRunLog(env.owner / "memory/curator/runs"),
         identity=MemoryCuratorIdentity(owner_id="local/test", model="archive-source-review"))
-    return MemoryCuratorService(config=MemoryCuratorConfig(interval_seconds=60, turn_threshold=1,
-                               timeout_seconds=2, max_retries=0), dependencies=deps)
+    # 首次读取注入 26 ms，确保经过真实分片恢复后再核验归档来源。
+    config = MemoryCuratorConfig(interval_seconds=60, turn_threshold=1, timeout_seconds=2, max_retries=0,
+                                 retention_scan_slice_ms=25)
+    return MemoryCuratorService(config=config, dependencies=deps)
 
 
 # LLM: 参数打包但保持原全部来源×归档模式×引用笛卡尔积；不能以消息A授权工具B。

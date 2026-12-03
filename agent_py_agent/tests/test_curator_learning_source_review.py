@@ -87,5 +87,7 @@ def _make_curator(env, audit_dir, backend):
         daily_store=DailyMemoryStore(env.owner / "memory/daily"),
         candidate_service=env.service.candidates, run_log=CuratorRunLog(env.owner / "memory/curator/runs"),
         identity=identity, tool_evidence_verifier=env.service.tool_verifier)
-    config = MemoryCuratorConfig(interval_seconds=60, turn_threshold=1, timeout_seconds=2, max_retries=0)
+    # 首次读取注入 26 ms，让来源核验跨越真实扫描续点。
+    config = MemoryCuratorConfig(interval_seconds=60, turn_threshold=1, timeout_seconds=2, max_retries=0,
+                                 retention_scan_slice_ms=25)
     return MemoryCuratorService(config=config, dependencies=dependencies)
