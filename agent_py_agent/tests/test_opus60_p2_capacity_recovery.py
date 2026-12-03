@@ -135,7 +135,25 @@ def test_two_projects_with_owner_limit_50_never_admit_more_than_50(tmp_path, mon
     assert _active(*managers) == len(published) == size * len(admitted) == 50, "owner 上限 50 只能放行 50 个"
     assert {outcome.error_code for outcome in refused} == {"SUBAGENT_CAPACITY_EXCEEDED"}
     assert {outcome.effect_outcome for outcome in refused} == {"not_started"}, "超额批整批未启动、不截断"
-    assert _reservations(managers[0]) == {}, "每批结束都释放 owner 预留"
+    remaining = _reservations(managers[0])
+    if remaining:
+        # 并发释放可保留预留，正常过期回收必须保全已发表的批次。
+        admitted_batches = {(str(manager.workspace.resolve()), tuple(ids))
+                            for (manager, ids), outcome in zip(work, outcomes, strict=True) if outcome.ok}
+        remaining_batches = {(row["workspace"], tuple(row["run_ids"])) for row in remaining.values()}
+        assert len(remaining_batches) == len(remaining)
+        assert remaining_batches <= admitted_batches
+        assert all(row["count"] == size for row in remaining.values())
+        assert oc.owner_active_count(managers[0]) == 50, "已发表批次不得重复占用 owner 名额"
+
+        expired_at = max(row["expires_at"] for row in remaining.values()) + 1
+        decision = oc.reserve_owner_batch(
+            managers[0], count=1, run_ids=["run-expiry-probe"], caps={"owner_cap": 50}, now=expired_at,
+        )
+        assert decision is not None and not decision.admitted
+        assert decision.owner_active == 50 and decision.reserved == decision.reclaimed == 0
+        assert _active(*managers) == 50, "回收只清理原预留，不释放已发表的名额"
+    assert _reservations(managers[0]) == {}, "原批次预留必须释放或在过期后结清"
 
 
 def test_real_create_subagents_admits_owner_limit_across_two_projects(tmp_path):
