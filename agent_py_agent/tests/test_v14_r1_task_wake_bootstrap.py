@@ -3,7 +3,10 @@ import json
 import os
 import sqlite3
 import stat
+import subprocess
+import sys
 from contextlib import closing
+from pathlib import Path
 from threading import Event, Thread
 from types import SimpleNamespace
 
@@ -163,9 +166,7 @@ def test_failed_unknown_rebuild_keeps_fail_closed_and_runs_once(tmp_path, monkey
     assert len(rebuilds) == 1
 
 
-# 场景3：零字节或无效字节的索引都不挡发布；可写初始化后覆盖complete且列出这条唤醒。
-@pytest.mark.parametrize("damage", [b"", b"not a sqlite database"], ids=["zero-byte", "invalid-bytes"])
-def test_damaged_index_never_blocks_publication(tmp_path, damage):
+def _check_damaged_index_publication(tmp_path, damage):
     store = _store(tmp_path / "damaged")
     store.storage.wake_task_index_path.write_bytes(damage)
     before = _fd_count()
@@ -177,6 +178,37 @@ def test_damaged_index_never_blocks_publication(tmp_path, damage):
     reopened = ConversationStore(store.storage.root)
     assert publication._task_index_coverage(reopened.storage) == "complete"
     assert _live(reopened, "stask-damaged") == ([signal.wake_signal_id], None)
+    return signal.wake_signal_id
+
+
+# 场景3：零字节或无效字节的索引都不挡发布；可写初始化后覆盖complete且列出这条唤醒。
+@pytest.mark.parametrize("damage", [b"", b"not a sqlite database"], ids=["zero-byte", "invalid-bytes"])
+def test_damaged_index_never_blocks_publication(tmp_path, damage):
+    # 进程级描述符计数需要与同批测试启动的后台线程隔离。
+    command = [sys.executable, "-B"]
+    if sys.flags.no_site:
+        command.append("-S")
+    if (gil := sys._xoptions.get("gil")) is not None:
+        command.extend(("-X", f"gil={gil}"))
+    child = subprocess.run(
+        [*command, "-c", """
+import json
+import sys
+from pathlib import Path
+from agent_py_agent.tests.test_v14_r1_task_wake_bootstrap import _check_damaged_index_publication
+
+wake_id = _check_damaged_index_publication(Path(sys.argv[1]), bytes.fromhex(sys.argv[2]))
+gil_enabled = getattr(sys, "_is_gil_enabled", lambda: True)()
+print(json.dumps({"wake_id": wake_id, "gil": gil_enabled, "no_site": sys.flags.no_site}))
+""", str(tmp_path), damage.hex()],
+        cwd=Path(__file__).resolve().parents[2], capture_output=True, text=True, timeout=30,
+    )
+    assert child.returncode == 0, (child.stdout, child.stderr)
+    result = json.loads(child.stdout)
+    assert result["gil"] is getattr(sys, "_is_gil_enabled", lambda: True)()
+    assert result["no_site"] == sys.flags.no_site
+    store = ConversationStore(tmp_path / "damaged", initialize=False)
+    assert _live(store, "stask-damaged") == ([result["wake_id"]], None)
 
 
 # LLM: 通过真实create_session_task工具派活；发送方取助手的管理会话，宿主运行参数只携带当前会话这一结构化字段。
