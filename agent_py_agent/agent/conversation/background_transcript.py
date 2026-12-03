@@ -295,6 +295,7 @@ class BackgroundTranscriptSink(AgentToolApprovalSinkMixin, ToolInputProgressSink
         self._thinking_delta_batcher = _ThinkingDeltaBatcher()
         self._model_text = ""
         self._committed_commentary: list[str] = []
+        self._commentary_lock = threading.Lock()
         self._committed_model_calls: OrderedDict[str, None] = OrderedDict()
         self._commentary_seen: OrderedDict[str, None] = OrderedDict()
         self._commentary_input_generation = 0
@@ -786,26 +787,34 @@ class BackgroundTranscriptSink(AgentToolApprovalSinkMixin, ToolInputProgressSink
     # LLM: Only a real tool-start boundary promotes tentative model text to a
     # complete gray process block; this mirrors Gateway rich commentary and avoids final duplication.
     # 函数用途: 把工具调用前的模型说明冻结成完整灰色过程消息并登记为正式 commentary。
-    def _flush_model_commentary(self, *, canonical_message_id: str = "", publication_id: str = "") -> None:
+    def _flush_model_commentary(self, *, canonical_message_id: str = "", publication_id: str = "",
+                                committed_text: str | None = None) -> None:
+        if committed_text is None:
+            with self._commentary_lock:
+                committed_text, self._model_text = self._model_text, ""
         content = public_background_transcript_text(
-            strip_empty_think_prefix(self._scrub_text(self._model_text)), limit=0, channel=self.channel
+            strip_empty_think_prefix(self._scrub_text(committed_text)), limit=0, channel=self.channel
         )
-        self._model_text = ""
         if not content or self.publication_closed:
             return
         if self._child_commentary_writer is not None:
             # 有封存调用身份时按独立来源发布。无调用身份的旧工具边界仅在本片和本次输入内折叠同文。
             identity = (f"canonical:{canonical_message_id}" if canonical_message_id else
                         publication_id or self._legacy_commentary_id(content))
-            if identity in self._commentary_seen:
-                return
-            if canonical_message_id:
-                self._emit_commentary(content, canonical_message_id)
-            else:
-                self.publication_gate.write("history", PublicationWrite(
-                    (identity, content), self._publish_child_commentary,
-                ))
-            _remember_publication(self._commentary_seen, identity)
+            with self._commentary_lock:
+                if not _claim_publication(self._commentary_seen, identity):
+                    return
+            try:
+                if canonical_message_id:
+                    self._emit_commentary(content, canonical_message_id)
+                else:
+                    self.publication_gate.write("history", PublicationWrite(
+                        (identity, content), self._publish_child_commentary,
+                    ))
+            except BaseException:
+                with self._commentary_lock:
+                    self._commentary_seen.pop(identity, None)
+                raise
             return
         if not canonical_message_id:
             self.publication_gate.write("history", PublicationWrite(content, self._record_commentary))
@@ -817,18 +826,21 @@ class BackgroundTranscriptSink(AgentToolApprovalSinkMixin, ToolInputProgressSink
 
     def _publish_child_commentary(self, record) -> None:
         identity, content = record
-        index = self._commentary_index + 1
+        with self._commentary_lock:
+            self._commentary_index += 1
+            index = self._commentary_index
         row = self._child_commentary_writer(index=index,
             text=self._scrub_text(content), publication_id=identity)
-        self._commentary_index = index
         self._emit_commentary(row.content, row.message_id)
 
     def _emit_commentary(self, content: str, canonical_message_id: str) -> None:
-        self._assistant_index += 1
+        with self._commentary_lock:
+            self._assistant_index += 1
+            block_key = canonical_message_id or self._assistant_index
         self._event(
             "assistant_completed",
             "completed",
-            f"{self.request_id}:assistant:{canonical_message_id or self._assistant_index}",
+            f"{self.request_id}:assistant:{block_key}",
             {
                 "text": content,
                 "process": True,
@@ -1542,8 +1554,22 @@ def _scrub_turn_payload(turn_red: object, payload: Mapping[str, object]) -> dict
 # 函数用途: 将已净化的完整响应提交到原后台详情页，丢弃旧候选并复用原通道净化。
 def _commit_model_response(sink: BackgroundTranscriptSink, payload: dict) -> None:
     call_id = committed_model_call_id(payload)
-    if not call_id or call_id in sink._committed_model_calls:
+    if not call_id:
         return
+    # 并行工具启动可能同时提交同一次模型响应。先领取发布权，再在锁外净化、存储和投递。
+    with sink._commentary_lock:
+        if not _claim_publication(sink._committed_model_calls, call_id):
+            return
+        sink._model_text = ""
+    try:
+        _publish_model_response(sink, payload, call_id)
+    except BaseException:
+        with sink._commentary_lock:
+            sink._committed_model_calls.pop(call_id, None)
+        raise
+
+
+def _publish_model_response(sink: BackgroundTranscriptSink, payload: dict, call_id: str) -> None:
     if sink._redaction_active():
         rows = payload.get("messages")
         payload = {
@@ -1567,21 +1593,21 @@ def _commit_model_response(sink: BackgroundTranscriptSink, payload: dict) -> Non
             ),
         }
     events = committed_model_events(payload, delivery_channel=sink.channel)
-    sink._model_text = ""
     for index, event in enumerate(events):
         if event["kind"] == "assistant_commentary":
-            sink._model_text = event["text"]
             sink._flush_model_commentary(canonical_message_id=str(payload.get("canonical_message_id") or ""),
-                                         publication_id=f"call:{call_id}:{index}")
+                                         publication_id=f"call:{call_id}:{index}", committed_text=event["text"])
         else:
             sink._terminal_model_call = call_id
-    _remember_publication(sink._committed_model_calls, call_id)
 
 
-def _remember_publication(window: OrderedDict[str, None], identity: str) -> None:
+def _claim_publication(window: OrderedDict[str, None], identity: str) -> bool:
+    if identity in window:
+        return False
     window[identity] = None
     if len(window) > BACKGROUND_TRANSCRIPT_MAX_EVENTS:
         window.popitem(last=False)
+    return True
 
 
 # LLM: 与原finish/commit共用同一实例来源；仅按本次真实call幂等，旧无来源路径保原兼容显示，不发IM或改任务。

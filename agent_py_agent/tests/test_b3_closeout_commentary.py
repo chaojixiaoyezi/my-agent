@@ -2,6 +2,7 @@ from __future__ import annotations
 
 import json
 import threading
+from concurrent.futures import ThreadPoolExecutor
 from http.server import BaseHTTPRequestHandler, HTTPServer
 from types import SimpleNamespace
 
@@ -179,6 +180,37 @@ def test_distinct_committed_sources_publish_equal_text_and_exact_call_replay_is_
     rows = [row for row in agent.conversation_store.messages.recent(thread.thread_id, limit=0) if row.role == "assistant"]
     assert [row.content for row in rows] == ["同一段可见文字", "同一段可见文字"]
     assert rows[0].message_id != rows[1].message_id
+
+
+def test_parallel_tool_commits_claim_same_source_before_transcript_io(child):
+    agent, task, thread = child
+    sink = _open_subagent_transcript_sink(agent, task, thread, AgentThreadTurnInput("核对", "attempt-one"))
+    original_writer = sink._child_commentary_writer
+    entered, release = threading.Event(), threading.Event()
+
+    def blocked_writer(**values):
+        entered.set()
+        assert release.wait(timeout=15)
+        return original_writer(**values)
+
+    sink._child_commentary_writer = blocked_writer
+    payload = {"schema": "assistant_messages.v1", "source": {"call_id": "call-shared"},
+               "boundary": "tools", "messages": [{"text": "同一次调用确认的过程"}]}
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        first = pool.submit(sink.commit_model_response, payload)
+        try:
+            assert entered.wait(timeout=10)
+            duplicate = pool.submit(sink.commit_model_response, payload)
+            duplicate.result(timeout=10)
+        finally:
+            release.set()
+        first.result(timeout=10)
+
+    rows = [row for row in agent.conversation_store.messages.recent(thread.thread_id, limit=0) if row.role == "assistant"]
+    events = read_agent_transcript_events(agent, run_id=task.id, after=0)["events"]
+    assert len(rows) == 1
+    assert [event["payload"]["canonical_message_id"] for event in events
+            if event["kind"] == "assistant_completed"] == [rows[0].message_id]
 
 
 def test_child_canonical_commentary_replayed_across_calls_displays_once(child):
