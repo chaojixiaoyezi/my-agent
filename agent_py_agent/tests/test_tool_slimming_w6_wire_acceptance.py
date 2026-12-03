@@ -262,6 +262,8 @@ def test_native_and_http_wire_roundtrip(tmp_path: Path, monkeypatch: pytest.Monk
         )
         off_openai = _openai_tools_from_native(off_anthropic)
         assert len(off_anthropic) == len(off_openai) == 63
+        assert "memory_search" in {item["name"] for item in off_anthropic}
+        assert "memory_search" in {item["function"]["name"] for item in off_openai}
 
         # 2b) enable_self_map=False 且治理/投影未就绪时：21 个点号工作流动作 + workflows.health.get 仍在 business_activity，
         #     而依赖就绪服务的治理动作与未满足门禁的动作按真实就绪状态准确收缩
@@ -1410,6 +1412,9 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         snap = ag.tools.runtime_snapshot(run_id=f"metrics-run-{enabled}")
         visible = ag.tools.specs(include_orchestration=True, runtime_snapshot=snap)
         upfront = ag.tools.model_visible_specs(runtime_snapshot=snap)
+        assert "memory_search" in snap.available_tool_names
+        assert "memory_search" in {spec.name for spec in visible}
+        assert "memory_search" not in {spec.name for spec in upfront}
 
         def _chars(specs: list[ToolModelSpec]) -> int:
             return sum(
@@ -1436,14 +1441,14 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
     on_agent, on_metrics = _measure(True)
     try:
         # 1) 精确核验默认注册表工具数量与分层可见指标
-        assert off_metrics["registered"] == 70
+        assert off_metrics["registered"] == 68
         assert off_metrics["visible"] == 63
         assert off_metrics["upfront"] == 29
         assert off_metrics["business_names"] == []
         assert 30_000 <= off_metrics["upfront_chars"] < off_metrics["visible_chars"]
 
         # 注意：_make_business_agent(all_105_ready=True) 同时就绪了 business_assets_versions_accept，
-        # 因此再核对出厂默认 SimpleAgent(business_spaces_enabled=True) 的精确基线计数（73 / 66 / 29）
+        # 因此再核对出厂默认 SimpleAgent(business_spaces_enabled=True) 的精确基线计数（71 / 66 / 29）
         default_home = tmp_path / "default-biz-home"
         monkeypatch.setenv("MY_AGENT_HOME", str(default_home))
         default_on_agent = SimpleAgent(
@@ -1459,9 +1464,11 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
             def_snap = default_on_agent.tools.runtime_snapshot(run_id="default-on-snap")
             def_visible = default_on_agent.tools.specs(include_orchestration=True, runtime_snapshot=def_snap)
             def_upfront = default_on_agent.tools.model_visible_specs(runtime_snapshot=def_snap)
-            assert len(default_on_agent.tools.tools) == 73
+            assert len(default_on_agent.tools.tools) == 71
             assert len(def_visible) == 66
             assert len(def_upfront) == 29
+            assert "memory_search" in {spec.name for spec in def_visible}
+            assert "memory_search" not in {spec.name for spec in def_upfront}
             assert sorted(s.name for s in def_visible if s.name.startswith("business_")) == [
                 "business_activity",
                 "business_execution",
