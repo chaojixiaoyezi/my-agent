@@ -402,7 +402,7 @@ def _netns_config_fact(spec: object, config: object | None, *, default_path: Pat
 # 函数用途: 生成 typed 守卫的来源、显式值及默认值事实。
 def _guard_config_fact(spec: object, config: object | None) -> dict[str, object]:
     from ..common.configured_home import configured_home_root
-    from ..user_space.home_layout import home_paths
+    from ..common.home_paths import home_paths
     from .deployment_policy import DeploymentPolicyError
     from .runtime_guard_config import runtime_guard_policy
 

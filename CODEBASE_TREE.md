@@ -26,6 +26,7 @@ agent_py_agent/agent/
 |   |-- capability_config.py                   # 能力配置字段和文件解析
 |   |-- capability_config_models.py            # 能力配置只读快照与刷新结果
 |   |-- capability_config_reload.py            # 能力配置按同一来源读取与刷新
+|   |-- config_field_metadata.py               # 配置字段校验、归类和生效元数据查询
 |   `-- connection_revision.py                 # 进程内模型连接版本摘要
 |-- tooling/host_commands/                    # 宿主命令的执行、审批与原回执
 `-- user_space/
