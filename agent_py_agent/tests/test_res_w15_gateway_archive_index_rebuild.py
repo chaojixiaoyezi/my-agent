@@ -637,3 +637,27 @@ def test_missing_sidecar_locator_advances_inside_large_cold_file(tmp_path, monke
     cold = retention.lookup_runtime_file(paths, kind, key + '.json')
     assert cold.read_bytes() == original
     assert len(runtime_index_link) == 1 and not draft.exists()
+
+
+def test_locator_rebuild_defers_while_other_legacy_directory_writer_holds_original_gate(
+        tmp_path, runtime_index_link):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    _outbox(paths, 'published')
+    _archive(paths, 'client_outbox')
+    index = paths.root / 'archive' / 'runtime-files.sqlite3'
+    previous_rows = _index_rows(index)
+    _remove_family(index)
+    cold = paths.root / 'archive' / 'client_outbox' / '197001' / 'published.json'
+    original = cold.read_bytes()
+    with ThreadPoolExecutor(1) as pool, locked_json_path(index.parent / 'input_receipts-maintenance'):
+        report = pool.submit(retention.archive_terminal_slice, paths, directory='client_outbox',
+                             before=100, max_entries=4, max_ms=1000).result(timeout=5)
+        assert not report['complete'] and report['deferred_reason'] == 'runtime_archive_maintenance_busy'
+        assert not report['errors'] and not index.exists() and not _rebuild_temporary_files(paths)
+        assert cold.read_bytes() == original
+    assert not any(report['errors'] for report in _archive(paths, 'client_outbox'))
+    assert _index_rows(index) == previous_rows and cold.read_bytes() == original

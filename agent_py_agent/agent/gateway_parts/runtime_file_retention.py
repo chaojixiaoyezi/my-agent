@@ -11,7 +11,7 @@ import stat
 import threading
 import time
 from collections import OrderedDict
-from contextlib import closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -573,11 +573,25 @@ def archive_terminal_slice(paths, *, directory: str, before: float, max_entries:
     if not folder.exists() and not archive.exists():
         return {**result, 'complete': True}
     key = str(folder.absolute())
-    with locked_json_path(archive / 'runtime-files-maintenance', blocking=False):
+    with ExitStack() as guards:
+        try:
+            guards.enter_context(locked_json_path(archive / 'runtime-files-maintenance', blocking=False))
+            guards.enter_context(locked_json_path(archive / f'{directory}-maintenance', blocking=False))
+        except BlockingIOError:
+            return {**result, 'deferred_reason': 'runtime_archive_maintenance_busy'}
         try:
             if not (archive / _RUNTIME_LOCATOR).exists():
                 bindings = _runtime_rebuild_generations(paths)
                 if bindings:
+                    # 旧版本仍按各自目录锁封存。跨目录恢复先借另一侧原锁，再绑定双域源身份。
+                    other = next(name for name in _RUNTIME_DIRECTORIES if name != directory)
+                    try:
+                        guards.enter_context(locked_json_path(archive / f'{other}-maintenance', blocking=False))
+                    except BlockingIOError:
+                        return {**result, 'deferred_reason': 'runtime_archive_maintenance_busy'}
+                    bindings = _runtime_rebuild_generations(paths)
+                    if not bindings:
+                        raise DataCorruptionError('runtime_archive_directory_changed')
                     complete, inspected, used = _rebuild_index(
                         paths, archive / _RUNTIME_LOCATOR, bindings, max_entries=max_entries,
                         max_bytes=max_bytes, deadline=deadline,
