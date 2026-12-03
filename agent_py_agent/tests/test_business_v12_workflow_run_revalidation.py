@@ -1017,9 +1017,15 @@ finally:
         holder = pool.submit(concurrency_policy.dispatch, home, 'workflow', flow_id, 'holder', 'queue', hold)
         try:
             assert entered.wait(10)
-            flags = ['-B', '-S', *(['-X', 'gil=0'] if sys.abiflags.endswith('t') else [])]
+            # 子进程导入测试助手，沿用父进程加载测试依赖的方式。
+            flags = ['-B']
+            if sys.flags.no_site:
+                flags.append('-S')
+            if sys.abiflags.endswith('t'):
+                flags.extend(('-X', 'gil=0'))
             finished = subprocess.run([sys.executable, *flags, '-c', child, str(agent.home_paths.root),
-                str(home / 'cold-child-workspace'), space, change], check=True, timeout=40, capture_output=True, text=True)
+                str(home / 'cold-child-workspace'), space, change], timeout=40, capture_output=True, text=True)
+            assert finished.returncode == 0, finished.stderr
             wire = next(json.loads(line)['wire_receipts'] for line in finished.stdout.splitlines()
                         if line.startswith('{"wire_receipts":'))
             run_id, *successors = [receipt['data']['workflow_run_id'] for receipt in wire]
