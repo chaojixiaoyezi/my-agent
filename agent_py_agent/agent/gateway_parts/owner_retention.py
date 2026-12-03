@@ -995,9 +995,9 @@ class _ReceiptSourceDeferred(Exception):
 
 # LLM: 原terminal schema、指纹、投影stamp与settlement事实共同准入；未知/在途/年轻对象一律保留。
 # 函数用途: 在原请求T内捕获一组可封存文件的准确前像。
-def _receipt_bundle(paths, canonical, before, *, deadline=None):
+def _receipt_source(paths, canonical, before, *, deadline):
     from .io import validated_gateway_request_fingerprint
-    from .recovery import _terminal_projection_marker_matches, _terminal_projection_marker_path
+    from .recovery import _terminal_projection_marker_matches
 
     check_io_deadline(deadline)
     key = canonical.stem
@@ -1020,11 +1020,25 @@ def _receipt_bundle(paths, canonical, before, *, deadline=None):
     if not _aged_archived_terminal(row, key, before) or not _terminal_projection_marker_matches(paths, canonical):
         return None
     validated_gateway_request_fingerprint(row, key)
-    candidates = [canonical, paths.done / canonical.name, paths.failed / canonical.name,
-                  paths.responses / canonical.name, _terminal_projection_marker_path(paths, key)]
-    candidates.extend(_loose_terminal_chunks(paths, key))
-    bundle = []
-    for path in candidates:
+    return raw, row
+
+
+def _optional_receipt_paths(paths, canonical):
+    from .recovery import _terminal_projection_marker_path
+
+    key = canonical.stem
+    return (paths.done / canonical.name, paths.failed / canonical.name,
+            paths.responses / canonical.name, _terminal_projection_marker_path(paths, key),
+            *_loose_terminal_chunks(paths, key))
+
+
+def _receipt_bundle(paths, canonical, before, *, deadline):
+    source = _receipt_source(paths, canonical, before, deadline=deadline)
+    if source is None:
+        return None
+    key = canonical.stem
+    bundle = [(canonical.relative_to(paths.root).as_posix(), source[0])]
+    for path in _optional_receipt_paths(paths, canonical):
         check_io_deadline(deadline)
         relative = path.relative_to(paths.root)
         try:
@@ -1125,12 +1139,21 @@ def _bundle_already_sealed(paths, locator, bundle, deadline):
 
 # LLM: 删除前重核所有原件字节且逐层FD不跟链接；索引已发布但原件变化时保留整组，不覆盖新数据。
 # 函数用途: 安全移除已确认落入段的松散文件，并将旁车留给带宽限的既有维护扫描。
-def _remove_sealed_bundle(paths, bundle, *, remove_chunks=False):
+def _remove_sealed_bundle(paths, locator, canonical, bundle, *, remove_chunks=False, deadline):
+    check_io_deadline(deadline)
+    included = {relative for relative, _ in bundle}
+    if any(os.path.lexists(path) and path.relative_to(paths.root).as_posix() not in included
+           for path in _optional_receipt_paths(paths, canonical)):
+        return False
+    if not _bundle_already_sealed(paths, locator, bundle, deadline):
+        return False
     for relative, before in bundle:
+        check_io_deadline(deadline)
         parts = Path(relative).parts
         current = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
-        if current != before or lookup_sealed_receipt(paths, relative) != before:
+        if current != before:
             return False
+    check_io_deadline(deadline)
     for relative, before in bundle:
         # 旧 CLI/TUI 可能继续按松散路径拉取；支持封存读取的调用者也可读已核验段。
         if not remove_chunks and relative.endswith(".chunks.jsonl"):
@@ -1279,6 +1302,8 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                     _publish_receipt_segment(paths, bundles, partition_time=partition_time,
                                              certify_locator=staging_time is not None)
                 result['archived_requests'] = len(bundles)
+            if remove_loose and bundles and locator is None and time.monotonic() < deadline:
+                locator = resources.enter_context(closing(_receipt_index(paths, writable=True)))
             if remove_loose:
                 for key, bundle in (*replayed, *bundles):
                     if time.monotonic() >= deadline:
@@ -1289,16 +1314,17 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                             continue
                         # 发布已经提交。若再次拿不到原T或读预算已耗尽，保持松散原件。
                         try:
-                            current = _receipt_bundle(paths, paths.terminal / f'{key}.json', before, deadline=deadline)
+                            canonical = paths.terminal / f'{key}.json'
+                            current = _receipt_source(paths, canonical, before, deadline=deadline)
                         except BlockingIOError:
                             retry_cleanup = True
                             break
                         except _ReceiptSourceDeferred:
                             current = None
-                        if current != (key, bundle):
+                        terminal_relative = canonical.relative_to(paths.root).as_posix()
+                        if current is None or current[0] != dict(bundle)[terminal_relative]:
                             continue
-                        terminal_relative = (paths.terminal / f'{key}.json').relative_to(paths.root).as_posix()
-                        row = json.loads(dict(bundle)[terminal_relative])
+                        row = current[1]
                         has_chunks = any(relative.endswith('.chunks.jsonl') for relative, _ in bundle)
                         chunk_deferred = None
                         if has_chunks:
@@ -1309,7 +1335,14 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
                             elif not gateway_terminal_references_drained(paths, key, row):
                                 chunk_deferred = 'chunk_reference_drain_unconfirmed'
                         remove_chunks = has_chunks and chunk_deferred is None
-                        if _remove_sealed_bundle(paths, bundle, remove_chunks=remove_chunks):
+                        try:
+                            removed_bundle = _remove_sealed_bundle(
+                                paths, locator, canonical, bundle, remove_chunks=remove_chunks, deadline=deadline,
+                            )
+                        except BlockingIOError:
+                            retry_cleanup = True
+                            break
+                        if removed_bundle:
                             result['sealed_requests'] += 1
                             removed.add(f'{key}.json')
                             retire_gateway_turn_transition(paths, key)
