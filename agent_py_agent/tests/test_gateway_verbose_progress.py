@@ -921,21 +921,18 @@ def test_gateway_session_approval_cache_survives_request_writer_turns(
         ],
     }
     # 第一次：模拟用户在审批框选了"本次会话允许"
-    monkeypatch.setattr(
-        stream_approval,
-        "wait_for_gateway_permission_decision",
-        # 替身签名与 permission_bridge.wait_for_gateway_permission_decision 一致（B5 起等待参数走 options）。
-        lambda chunk_path, req, *, cancellation_token=None, options=None: ToolApprovalDecision(
-            req.permission_id, "approved_session"
-        ),
-    )
+    def approve_session(chunk_path, request_value, *, cancellation_token=None, options=None, consumer_closed=None):
+        assert callable(consumer_closed) and consumer_closed() is False
+        return ToolApprovalDecision(request_value.permission_id, "approved_session")
+
+    monkeypatch.setattr(stream_approval, "wait_for_gateway_permission_decision", approve_session)
     first = first_writer.request_permission(request)
     assert first["decision"] == "approved_session"
 
     # 第二个 Gateway request 会创建新 writer；同会话同目录同参数仍应直接放行。
     calls: list[str] = []
 
-    def fail_wait(chunk_path, req, *, cancellation_token=None, options=None):
+    def fail_wait(chunk_path, request_value, *, cancellation_token=None, options=None, consumer_closed=None):
         calls.append("wait")
         raise AssertionError("session-approved call must not wait")
 
