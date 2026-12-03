@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1957,
+  "count": 1958,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -6738,6 +6738,14 @@
       "unit": "字节",
       "category": "其它",
       "description": "进程内分块完整性证明 LRU 缓存占用的最大内存字节上限（2 MiB）。"
+    },
+    {
+      "name": "BUSINESS_STREAM_PAGE_READ_ATTEMPTS",
+      "file": "agent_py_agent/agent/gateway_parts/business_event_stream.py",
+      "value": 3,
+      "unit": "",
+      "category": "重试",
+      "description": "每页首次读取和两次短暂退避。队列和游标只在成功读页后推进。"
     },
     {
       "name": "_MAX_RECORD_BYTES",

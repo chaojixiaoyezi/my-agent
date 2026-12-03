@@ -8,6 +8,7 @@
 - test_v13_w0_async_jobs.py: 通用模型作业经真实Gateway、W2派发和canonical会话任务推进。
 - test_v13_w0_event_stream.py: W0事件流：原运行库、确定性时钟及真实HTTP共同验证有界交付与恢复。
 """
+import errno
 import hashlib
 import json
 import os
@@ -1634,6 +1635,81 @@ def test_native_http_stream_keeps_connection_across_burst(background_http, monke
             assert not reader.is_alive(), '原生读取线程未回收'
         response.close()
         connection.close()
+
+
+# 首批仍在队列中时注入第二页侧车核验故障，使用真实只读连接分类与原生 HTTP 客户端观察结果。
+@pytest.mark.parametrize('retryable', [True, False], ids=['sidefile-race', 'access-denied'])
+def test_native_http_stream_handles_guarded_read_failure_on_later_page(background_http, monkeypatch, retryable):
+    from agent_py_agent.agent.gateway_parts.business_event_stream import (
+        BUSINESS_STREAM_MAX_PENDING_EVENTS,
+    )
+    from agent_py_agent.agent.io import readonly_sqlite
+
+    params, agent = create_background(background_http)
+    [services] = [value for value in background_http[0]._business_services.values()
+        if value.owner_id.endswith('/business-alice')]
+    task = seed_task(services, params['space_id'], agent['agent_id'])
+    runtime, run = seed_observed_runtime(services, task)
+
+    def append_progress():
+        return runtime.append_event(event_type='attempt.progress', attempt_id=run['attempt_id'],
+            agent_run_id=run['agent_run_id'], task_run_id=run['task_run_id'])['event_id']
+
+    for _ in range(130):
+        append_progress()
+    with runtime._runtime_connection() as conn:
+        expected = [row[0] for row in conn.execute('SELECT event_id FROM runtime_events ORDER BY seq')]
+
+    observation = services.observation
+    query_events = observation._events
+    verify_sidefiles = readonly_sqlite._verify_sidefiles
+    later_page_limit = BUSINESS_STREAM_MAX_PENDING_EVENTS - 100
+    current_query = threading.local()
+    page_requests = []
+    injected = []
+
+    def observed_events(query, actor):
+        page = (query['limit'], query.get('cursor'))
+        page_requests.append(page)
+        current_query.page = page
+        try:
+            return query_events(query, actor)
+        finally:
+            current_query.page = None
+
+    def fail_second_page_once(path, *, transient_unlinked=False):
+        page = getattr(current_query, 'page', None)
+        if (not injected and page is not None and page[0] == later_page_limit
+                and path == runtime.db_path and transient_unlinked):
+            injected.append(page)
+            if retryable:
+                raise BlockingIOError(errno.EAGAIN, 'readonly SQLite sidefile unlinked during observation')
+            raise PermissionError(errno.EACCES, 'readonly SQLite file must belong to current identity')
+        return verify_sidefiles(path, transient_unlinked=transient_unlinked)
+
+    monkeypatch.setattr(observation, '_events', observed_events)
+    monkeypatch.setattr(readonly_sqlite, '_verify_sidefiles', fail_second_page_once)
+
+    connection, response = open_native_observation(background_http, {'request_id': 'w0-sidefile-race', 'filter': {}})
+    with closing(connection), response:
+        assert response.status == 200
+        assert json.loads(response.readline())['stream_item'] == 'snapshot'
+        if retryable:
+            for event_id in expected:
+                line = response.readline()
+                assert line, f'第二页侧车核验后提前断流，尚未交付 {event_id}'
+                frame = json.loads(line)
+                assert (frame['stream_item'], frame['event_id']) == ('event', event_id)
+            later = append_progress()
+            assert json.loads(response.readline())['event_id'] == later
+            assert page_requests[1] == page_requests[2]
+        else:
+            assert response.readline() == b''
+            assert len(page_requests) == 2
+
+    assert page_requests[0][0] == 100
+    assert injected == [page_requests[1]]
+    assert page_requests[1][0] == later_page_limit
 
 
 def test_event_attempt_snapshot_survives_concurrent_append_without_expiring_history_cursor(tmp_path, monkeypatch):

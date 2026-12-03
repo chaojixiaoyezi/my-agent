@@ -9,6 +9,7 @@ from datetime import datetime, timezone
 
 from ..conversation.business_access import BusinessError, require_actor
 from ..conversation.business_observability import ObservationRecord, _copy, _digest
+from ..io.readonly_sqlite import ProjectionReadUnavailableError
 from ..plugin_host.business_action_specs import (
     business_defs,
     business_schema_bundle,
@@ -17,6 +18,8 @@ from ..plugin_host.business_action_specs import (
 from ..plugin_host.schemas import validate_object
 
 BUSINESS_STREAM_MAX_PENDING_EVENTS = 128
+# 每页首次读取和两次短暂退避。队列和游标只在成功读页后推进。
+BUSINESS_STREAM_PAGE_READ_ATTEMPTS = 3
 
 
 def _service(services, name, default=None):
@@ -77,14 +80,28 @@ class BusinessEventStream:
         return self._frame(kind, {'reason_code': reason, 'from_cursor': self._last_sent,
             'to_cursor': self._cursor, 'reset_required': True}, coverage='expired' if kind == 'cursor_expired' else 'partial')
 
+    def _read_pending_page(self, limit):
+        attempts = BUSINESS_STREAM_PAGE_READ_ATTEMPTS
+        delay = self.heartbeat_seconds / 60
+        while True:
+            self._authorize()
+            try:
+                return self.service.query('events.list', {'filter': self.request['filter'], 'limit': limit,
+                    **({'cursor': self._cursor} if self._cursor else {})}, actor=self.actor)
+            except ProjectionReadUnavailableError as error:
+                attempts -= 1
+                if not error.retryable or attempts == 0:
+                    raise
+            # 这里量的是退避时间，新事件信号不应吞掉等待。原生流的 wait 仍可感知停止。
+            self.wait(delay)
+            delay *= 2
+
     def _fill(self):
         coverage = 'unknown'
         while len(self._pending) < self.max_pending:
-            self._authorize()
             # 积压留在来源，只读取空余容量；来源忽略limit时也只推进到实际入队的事件。
             limit = min(100, self.max_pending - len(self._pending))
-            page = self.service.query('events.list', {'filter': self.request['filter'], 'limit': limit,
-                **({'cursor': self._cursor} if self._cursor else {})}, actor=self.actor)
+            page = self._read_pending_page(limit)
             previous = self._cursor
             coverage = page['coverage']
             admitted = page['events'][:limit]
