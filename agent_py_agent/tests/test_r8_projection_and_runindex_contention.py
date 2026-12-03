@@ -20,9 +20,12 @@ from agent_py_agent.agent.gateway_parts.io import (
     append_gateway_history_once,
     gateway_request_deadline_scope,
     locked_file_transition,
-    write_json_file_atomic,
+    read_json_snapshot,
+    write_gateway_request,
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.io.readonly_sqlite import ProjectionReadUnavailableError
 from agent_py_agent.agent.io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from agent_py_agent.agent.scheduler.repository import (
@@ -58,37 +61,47 @@ def _make_gateway_paths(tmp_path: Path):
 
 def test_repair_terminal_projections_stops_after_unprojected_settle_exceeds_slice_budget(tmp_path, monkeypatch):
     paths = _make_gateway_paths(tmp_path)
+    ensure_gateway_folders(paths)
+    canonicals = []
     for idx in range(3):
         req_id = f"req-stall-{idx:02d}"
-        write_json_file_atomic(
-            paths.terminal / f"{req_id}.json",
-            {"id": req_id, "status": "completed", "terminal_response": {"ok": True}},
+        queued = write_gateway_request(paths, {"id": req_id, "kind": "ask", "prompt": "终态投影测试"})
+        claim = claim_request(paths, queued)
+        assert claim is not None
+        canonical = recovery.terminalize_gateway_request_file(
+            paths, claim.path, paths.done, req_id,
+            terminal_response={"id": req_id, "status": "done", "ok": True},
         )
+        (paths.done / canonical.name).unlink()
+        canonicals.append(canonical)
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal, force=True)
+    original_pending = index.page("terminal")
+    assert [request_id for request_id, _ in original_pending] == [path.stem for path in canonicals]
 
-    clock_now = [100.0]
-
-    class FakeClock:
-        def monotonic(self) -> float:
-            return clock_now[0]
-
-        def __getattr__(self, item: str):
-            return getattr(time, item)
-
+    # 使用共享单调时钟，使 I/O 截止点与调用方的时间片一致。
+    clock_now = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock_now[0])
     settle_calls: list[str] = []
 
-    def slow_noop_settle(_paths, canonical, _payload, _context, _fn, **_kwargs):
+    def slow_noop_settle(_paths, canonical, _payload, _context):
         settle_calls.append(canonical.stem)
         clock_now[0] += 2.05
         return ""
 
-    monkeypatch.setattr(recovery, "time", FakeClock())
-    monkeypatch.setattr(recovery, "_recover_and_release_actor", slow_noop_settle)
+    monkeypatch.setattr(recovery, "_settle_committed_terminal", slow_noop_settle)
 
+    page = {}
     projected, errors = recovery.repair_gateway_terminal_projections(
-        paths, agent=None, limit=16, slice_ms=25, full_scan=True,
+        paths, agent=None, limit=16, slice_ms=25, full_scan=True, page_report=page,
     )
     assert projected == 0 and errors == []
-    assert len(settle_calls) == 1
+    assert settle_calls == [canonicals[0].stem]
+    assert page["budget_exhausted"] and page["scan_pending"]
+    cursor = paths.root / "projection_state" / "terminal_cursor.json"
+    assert read_json_snapshot(cursor).payload["last_name"] == canonicals[0].name
+    assert index.page("terminal") == original_pending
+    assert not list(paths.done.glob("*.json"))
 
 
 def test_close_existing_capability_requests_and_metadata_mutation_honor_retry_deadline(tmp_path):

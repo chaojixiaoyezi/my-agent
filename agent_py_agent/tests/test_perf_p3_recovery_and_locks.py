@@ -18,8 +18,9 @@ from agent_py_agent.agent.conversation import compact_index_lifecycle, message_s
 from agent_py_agent.agent.conversation.models import ConversationCompactCommit
 from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts import recovery_pending_index as pending
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import gateway_cleanup_deadline, write_gateway_request
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
     projection_file_stamp,
@@ -118,54 +119,74 @@ def test_recovery_pending_index_no_change_refresh_skips_write_transactions_at_sc
 
 def test_repair_terminal_projections_enforces_tight_settle_deadline_without_2s_linger(tmp_path, monkeypatch):
     paths = _make_gateway_paths(tmp_path)
+    canonicals = []
     for idx in range(6):
         req_id = f"req-tight-{idx:02d}"
-        write_json_file_atomic(
-            paths.terminal / f"{req_id}.json",
-            {"id": req_id, "status": "completed", "terminal_response": {"ok": True}},
+        queued = write_gateway_request(paths, {"id": req_id, "kind": "ask", "prompt": "终态投影测试"})
+        claim = claim_request(paths, queued)
+        assert claim is not None
+        canonical = recovery.terminalize_gateway_request_file(
+            paths, claim.path, paths.done, req_id,
+            terminal_response={"id": req_id, "status": "done", "ok": True},
         )
+        (paths.done / canonical.name).unlink()
+        canonicals.append(canonical)
+    original_canonicals = [path.read_bytes() for path in canonicals]
+    index = RecoveryPendingIndex(paths.root)
+    index.refresh("terminal", paths.terminal, force=True)
+    original_pending = index.page("terminal")
+    assert [request_id for request_id, _ in original_pending] == [path.stem for path in canonicals]
 
-    clock_now = [100.0]
-
-    class FakeClock:
-        def monotonic(self) -> float:
-            return clock_now[0]
-
-        def __getattr__(self, item: str):
-            return getattr(time, item)
-
+    started = time.monotonic()
+    clock_now = [started]
+    # 恢复、JSON 读取和 SQLite 连接必须用同一个单调时钟核对截止点。
+    monkeypatch.setattr(time, "monotonic", lambda: clock_now[0])
     settle_calls: list[str] = []
+    real_settle = recovery._settle_committed_terminal
 
-    def slow_busy_settle(_paths, canonical, _payload, _context, _fn, **_kwargs):
+    def slow_busy_settle(_paths, canonical, _payload, _context):
         settle_calls.append(canonical.stem)
+        assert gateway_cleanup_deadline() == started + 0.025
         # 每次耗时 30ms（超过 slice_ms=25ms，但远小于旧的 +2.0s 冗余）；修复后不得继续跑完 6 条。
         clock_now[0] += 0.030
         return ""
 
-    monkeypatch.setattr(recovery, "time", FakeClock())
-    monkeypatch.setattr(recovery, "_recover_and_release_actor", slow_busy_settle)
+    monkeypatch.setattr(recovery, "_settle_committed_terminal", slow_busy_settle)
 
+    page = {}
     projected, errors = recovery.repair_gateway_terminal_projections(
-        paths, agent=None, limit=16, slice_ms=25, full_scan=True,
+        paths, agent=None, limit=16, slice_ms=25, full_scan=True, page_report=page,
     )
     assert projected == 0 and errors == []
-    assert len(settle_calls) == 1
-    assert clock_now[0] - 100.0 < 0.1
+    assert settle_calls == [canonicals[0].stem]
+    assert clock_now[0] - started < 0.1
+    assert page["budget_exhausted"] and page["scan_pending"]
+    assert index.page("terminal") == original_pending
+    assert not list(paths.done.glob("*.json"))
 
-    # 当单项很快（2ms）且确有可结算条目时，单拍内仍可在预算内推进多条。
+    # 健康后继按原入口落盘，首条保留准确待核代次，等退避结束再补齐。
     settle_calls.clear()
-    clock_now[0] = 200.0
 
-    def fast_settle(_paths, canonical, _payload, _context, _fn, **_kwargs):
+    def fast_settle(paths, canonical, payload, context):
         settle_calls.append(canonical.stem)
         clock_now[0] += 0.004
-        return "archived"
+        return real_settle(paths, canonical, payload, context)
 
-    monkeypatch.setattr(recovery, "_recover_and_release_actor", fast_settle)
-    projected, errors = recovery.repair_gateway_terminal_projections(
-        paths, agent=None, limit=16, slice_ms=25,
-    )
-    assert errors == [] and projected >= 5 and len(settle_calls) >= 5
+    monkeypatch.setattr(recovery, "_settle_committed_terminal", fast_settle)
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (5, [])
+    assert settle_calls == [path.stem for path in canonicals[1:]]
+    assert index.page("terminal") == original_pending[:1]
+    assert {path.name for path in paths.done.glob("*.json")} == {path.name for path in canonicals[1:]}
+
+    clock_now[0] += 1.0
+    assert recovery.repair_gateway_terminal_projections(paths, agent=None, limit=16, slice_ms=25) == (1, [])
+    assert settle_calls[-1] == canonicals[0].stem
+    assert not index.page("terminal")
+    assert {path.name for path in paths.done.glob("*.json")} == {path.name for path in canonicals}
+    for path in canonicals:
+        response = json.loads((paths.responses / path.name).read_bytes())
+        assert response["id"] == path.stem and response["status"] == "done" and response["ok"] is True
+    assert [path.read_bytes() for path in canonicals] == original_canonicals
 
 
 def test_compact_commit_releases_message_lock_before_index_checkpoint_and_allows_concurrent_append(
