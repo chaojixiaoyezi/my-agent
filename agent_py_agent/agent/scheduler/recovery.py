@@ -143,17 +143,26 @@ def settle_dead_run(
 
 
 @dataclass
+class _RecoveryBatch:
+    source: object
+    runs: Mapping
+    history: tuple | None = None
+
+
+@dataclass
 class _RecoveryObservation:
     source: object
     run: dict
     legacy_unknown: bool
-    history: tuple | None = None
+    history: tuple
     ready: bool = False
     store: dict | None = None
     records: list | None = None
     patch: object = None
     encoding: object = None
     append_proof: tuple | None = None
+    rebased: bool = False
+    rebase_pending: bool = False
 
 
 def recover_run_page(repository, *, current, page):
@@ -170,7 +179,10 @@ def recover_run_page(repository, *, current, page):
         page.complete_keys()
         return []
     recovered = []
+    sweep = page.after
     while candidates and not page.expired():
+        if sweep.draft is None and not _prepare_recovery_batch(repository, page, candidates):
+            break
         key = candidates[0]
         completed, changed = _recover_key(repository, key, current, page)
         if not completed:
@@ -180,7 +192,34 @@ def recover_run_page(repository, *, current, page):
         if changed:
             recovered.append(key)
         page.examined = 0
+    if not candidates:
+        sweep.inputs = None
     return recovered
+
+
+def _prepare_recovery_batch(repository, page, candidates):
+    from .event_effects import _history_file_stamp
+
+    sweep = page.after
+    batch = sweep.inputs
+    stamp = _history_file_stamp(repository.history_path)
+    if batch is not None and batch.history is not None and batch.history[0] == stamp:
+        return True
+    if batch is None or batch.history is not None:
+        source = repository._tick_store_source()
+        selected = {key: source.store["runs"].get(key) for key in candidates}
+        snapshot = {"runs": selected}
+        if any(isinstance(raw, Mapping) and raw.get("status") in {"claimed", "running"}
+               for raw in selected.values()):
+            snapshot = repository._with_claim_clock(snapshot)
+        batch = sweep.inputs = _RecoveryBatch(source, snapshot["runs"])
+    if page.expired():
+        return False
+    terminals = repository._history_terminal_runs({"runs": batch.runs}, run_ids=candidates)
+    if _history_file_stamp(repository.history_path) != stamp:
+        return False
+    batch.history = stamp, terminals
+    return not page.expired()
 
 
 def _recover_key(repository, key, current, page):
@@ -194,21 +233,13 @@ def _recover_key(repository, key, current, page):
     sweep = page.after
     observation = sweep.draft
     if observation is None:
-        source = repository._tick_store_source()
-        raw = source.store["runs"].get(key)
-        status = raw.get("status") if isinstance(raw, Mapping) else None
-        if status in {"claimed", "running"}:
-            raw = repository._with_claim_clock({"runs": {key: raw}})["runs"][key]
-        run, _error = repository._parse_run(raw, terminal=status == "unknown")
+        batch = sweep.inputs
+        raw = batch.runs.get(key)
+        legacy_unknown = isinstance(raw, Mapping) and raw.get("status") == "unknown"
+        run, _error = repository._parse_run(raw, terminal=legacy_unknown)
         if run is None or run["run_id"] != key:
             return True, False
-        observation = sweep.draft = _RecoveryObservation(source, run, status == "unknown")
-    if observation.history is None and not page.expired():
-        stamp = _history_file_stamp(repository.history_path)
-        terminals = repository._history_terminal_runs({"runs": {key: observation.run}}, run_ids=(key,))
-        if _history_file_stamp(repository.history_path) != stamp:
-            return False, False
-        observation.history = stamp, terminals
+        observation = sweep.draft = _RecoveryObservation(batch.source, run, legacy_unknown, batch.history)
     if not observation.ready and not page.expired():
         _observe_recovery(repository, observation, key, current, _resolve_expired_claim)
     if not observation.ready:
@@ -216,16 +247,30 @@ def _recover_key(repository, key, current, page):
     if observation.store is None:
         sweep.draft = None
         return True, False
-    if observation.encoding is None and not page.expired():
-        observation.patch = observation.source.patch(observation.store, {observation.run["job_id"]})
-        observation.encoding = repository._encode_store_write(observation.store)
-    if observation.records and observation.append_proof is None and not page.expired():
-        observation.append_proof = repository._prove_new_history_rows(observation.records)
-    if page.expired():
-        return False, False
     try:
+        if observation.patch is None and not page.expired():
+            observation.patch = observation.source.patch(observation.store, {observation.run["job_id"]})
+        if not page.expired() and not observation.rebased:
+            latest = repository._prepare_tick_rebase(
+                observation.source, observation.patch, needed=observation.rebase_pending,
+            )
+            if latest is not None:
+                observation.source, observation.store = latest
+                observation.encoding = None
+                observation.rebased = True
+        if observation.encoding is None and not page.expired():
+            observation.encoding = repository._encode_store_write(observation.store)
+        if observation.records and observation.append_proof is None and not page.expired():
+            observation.append_proof = repository._prove_new_history_rows(observation.records)
+        if page.expired():
+            return False, False
         with repository._owned_store_write() as admission:
-            source = repository._current_tick_write_source(observation.source)
+            source = repository._current_tick_write_source(
+                observation.source, allow_reload=observation.rebased,
+            )
+            if source is None:
+                observation.rebase_pending = True
+                return False, False
             store, encoding = observation.store, observation.encoding
             if source is not observation.source:
                 store = observation.patch.rebase(observation.source, source)
@@ -238,6 +283,7 @@ def _recover_key(repository, key, current, page):
                 if parsed != observation.run:
                     # 同代续租仍优先，保留本键并按当前领取重新观察。
                     sweep.draft = None
+                    sweep.inputs = None
                     return False, False
             if source is not observation.source:
                 encoding = repository._encode_store_write(store)
@@ -248,10 +294,12 @@ def _recover_key(repository, key, current, page):
     except SchedulerHistoryIndexPending:
         if _history_file_stamp(repository.history_path) != observation.history[0]:
             sweep.draft = None
+            sweep.inputs = None
         raise
     except SchedulerStoreBusyError as exc:
         if exc.error_code == "SCHEDULER_STORE_CHANGED":
             sweep.draft = None
+            sweep.inputs = None
         raise
     sweep.draft = None
     return True, True

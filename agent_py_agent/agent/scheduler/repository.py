@@ -935,16 +935,25 @@ class _SchedulerReservationOperations:
             patch = source.patch(store, {row["job_id"] for row in chain(reserved, skipped)})
             sweep.draft = _SchedulerReservationWrite(source, store, reserved, skipped, page.examined, patch)
         plan = sweep.draft
-        if plan.encoding is None and not page.expired():
-            plan = sweep.draft = replace(plan, encoding=self._encode_store_write(plan.store))
-        if plan.skipped and plan.history is None and not page.expired():
-            plan = sweep.draft = replace(plan, history=self._prove_new_history_rows(plan.skipped))
-        if page.expired():
-            page.resume_phase = True
-            return []
         try:
+            if not page.expired() and not plan.rebased:
+                latest = self._prepare_tick_rebase(plan.source, plan.patch, needed=plan.rebase_pending)
+                if latest is not None:
+                    source, store = latest
+                    plan = sweep.draft = replace(plan, source=source, store=store, encoding=None, rebased=True)
+            if plan.encoding is None and not page.expired():
+                plan = sweep.draft = replace(plan, encoding=self._encode_store_write(plan.store))
+            if plan.skipped and plan.history is None and not page.expired():
+                plan = sweep.draft = replace(plan, history=self._prove_new_history_rows(plan.skipped))
+            if page.expired():
+                page.resume_phase = True
+                return []
             with self._owned_store_write(asset_lock=False) as admission:
-                current_source = self._current_tick_write_source(plan.source)
+                current_source = self._current_tick_write_source(plan.source, allow_reload=plan.rebased)
+                if current_source is None:
+                    sweep.draft = replace(plan, rebase_pending=True)
+                    page.resume_phase = True
+                    return []
                 store, encoding = plan.store, plan.encoding
                 if current_source is not plan.source:
                     store = plan.patch.rebase(plan.source, current_source)
@@ -1683,11 +1692,20 @@ class _SchedulerStoreSupport:
         self._release_tick_store_source()
         raise _scheduler_store_changed()
 
-    def _current_tick_write_source(self, source):
-        """在已准入的原写锁内取得当前代；快路径不重复解码。"""
+    def _prepare_tick_rebase(self, source, patch, *, needed):
+        """普通换代先在锁外重建草稿；提交时仍按原写锁复核。"""
+        if not needed and self._claim_store_generation() == source.generation:
+            return None
+        current = self._tick_store_source(asset_lock=False)
+        return current, patch.rebase(source, current)
+
+    def _current_tick_write_source(self, source, *, allow_reload):
+        """多片均换代时，在已准入的原事务内只收口这一批的精确增量。"""
         try:
             self._check_tick_write_source(source)
         except SchedulerStoreBusyError:
+            if not allow_reload:
+                return None
             current = self._tick_store_source(asset_lock=False)
             self._check_tick_write_source(current)
             return current
@@ -3232,6 +3250,8 @@ class _SchedulerReservationWrite:
     patch: _SchedulerStorePatch
     encoding: _SchedulerStoreEncoding | None = None
     history: tuple | None = None
+    rebased: bool = False
+    rebase_pending: bool = False
 
 
 _CANCEL_CLEANUP_IDENTITY = (

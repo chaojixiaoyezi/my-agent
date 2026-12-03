@@ -1,5 +1,6 @@
 """R07/R08 使用原仓库、宿主 actor、ThreadStore 与取消协议，模型和运输不参与确定性控制。"""
 import json
+import time
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -370,6 +371,18 @@ def test_restart_preserves_cancel_intent_after_dead_running_run_archived(tmp_pat
         ledger['runs'][run['run_id']].update(runner_pid=2147483647, runner_start_time=None, claim_expires_at=1)
         repo._write_store_unlocked(ledger, admission)
     reopened = _agent(tmp_path)
+    # 构造最多使用一片；保留原真实收口与待取消断言，同时让已登记的启动工作继续。
+    service = reopened.scheduler_service
+    cancel = service.cancellation_handler
+    service.cancellation_handler = None
+    try:
+        for _ in range(24):
+            if reopened.scheduler_repository.get_active_run(run['run_id']) is None:
+                break
+            assert service.tick_slice_pending()
+            service.prepare_tick_slice(now=time.time(), deadline=time.monotonic() + 0.025, limit=16, notify=lambda: None)
+    finally:
+        service.cancellation_handler = cancel
     assert reopened.scheduler_repository.get_active_run(run['run_id']) is None
     assert any(row['run_id'] == run['run_id'] for row in reopened.scheduler_repository.pending_cancellation_runs())
     reopened.scheduler_service.enqueue_ready_runs()
