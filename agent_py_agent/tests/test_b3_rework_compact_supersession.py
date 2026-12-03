@@ -52,13 +52,15 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
     agent, thread, prior = _prepare_run(tmp_path, False)
     agent.backend = _backend()
     agent.config.memory_compact_trigger_percent = 55
-    agent.backend.probe_tool_capability = lambda: ProviderToolCapability(
-        provider=agent.backend.name, endpoint="https://anthropic.example.test", model="fixture",
-        stream=False, native_supported=True, evidence="fake_transport",
-    )
+    probe = None
     if mutation == "live_catalog_after_commit":
-        agent.backend.bind_native_schema_evidence(
-            shallow_schema="supported", off_list_calls="supported", strict=False, evidence="verified_test_endpoint",
+        from agent_py_agent.tests.test_b3_rework_provider_capability import _Provider
+
+        probe = _Provider()
+    else:
+        agent.backend.probe_tool_capability = lambda: ProviderToolCapability(
+            provider=agent.backend.name, endpoint="https://anthropic.example.test", model="fixture",
+            stream=False, native_supported=True, evidence="fake_transport",
         )
     store = agent.conversation_store
     deferred = next(spec.category for spec in agent.tools.specs() if spec.name == "write_file")
@@ -79,6 +81,10 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
             summary_running.clear()
 
     def send(request):
+        if probe is not None and [tool["name"] for tool in request.payload.get("tools", ())] == ["my_agent_capability_probe"]:
+            status, response = probe.reply("/messages", request.payload)
+            assert status == 200
+            return response
         if summary_running.is_set():
             summaries.append(request.payload)
             entered.set()
@@ -141,6 +147,7 @@ def test_running_native_turn_uses_same_summary_with_fresh_exposure(tmp_path, mon
     assert len(summaries) == 1 and executed
     assert business[-1][0] == 1
     if mutation == "live_catalog_after_commit":
+        assert probe.probes == ["native", "shallow", "off_list"]
         resumed, next_logical = [wire for generation, wire in business if generation == 1]
         assert any("嵌套约束请用" in tool["description"] for tool in resumed["tools"])
         assert all("嵌套约束请用" not in tool["description"] for tool in next_logical["tools"])
