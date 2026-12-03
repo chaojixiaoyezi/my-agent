@@ -296,7 +296,6 @@ def test_background_supervisor_tick_logs_slow_phases(monkeypatch, caplog) -> Non
     supervisor._maybe_seed_wake_pending_owners = lambda: clock.__setitem__(0, clock[0] + 0.05)
     supervisor._collect_finished_ticks = lambda: []
     supervisor._sync_owner_schedulers = lambda: clock.__setitem__(0, clock[0] + 1.2)
-    supervisor._recover_active_watch_harvesters = lambda: 0
     supervisor._run_due_curators = lambda: None
     supervisor._submit_ready_thread_ticks = lambda: None
 
@@ -324,7 +323,8 @@ def test_reconcile_inputs_once_passes_should_yield_callback(tmp_path, monkeypatc
 
     captured: list[object] = []
 
-    def fake_reconcile(paths_, agent_, *, limit=64, should_yield=None):
+    def fake_reconcile(paths_, agent_, *, limit=64, should_yield=None, deadline=None):
+        assert deadline == pytest.approx(100.075)
         captured.append((paths_, agent_, limit, should_yield))
         assert should_yield() is False
         _enqueue(paths_, "req-yield-trigger", "user-a")
@@ -373,8 +373,8 @@ def _write_consumed_receipt(paths, request_id: str) -> None:
 def test_claim_at_tick_start_does_not_cause_spurious_reconcile_yield(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
-    # 固定派发器的单调时钟，单独验证收件箱变化是否触发让出。
-    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: 100.0, time=time.time))
+    # 对账与派发共用单调时钟，单独验证收件箱变化是否触发让出。
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
     paths = _paths(tmp_path)
     _enqueue(paths, "req-claimed-at-start", "user-a")
     _write_consumed_receipt(paths, "gwreq-msg-w8-1")
@@ -416,6 +416,8 @@ def _publish_ready_request(paths, request_id):
 def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_item_reconcile_and_redispatches(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
+    # 固定两层共享时钟，此用例只验证收件箱更新引发的提前让出。
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
     paths = _paths(tmp_path)
     paths.inbox.mkdir(parents=True, exist_ok=True)
     for idx in range(64):

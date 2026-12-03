@@ -190,7 +190,28 @@ def build_conversation_terminal_tool_fold(
         "text": cold_text,
         "hot_text": hot_text,
         "fold_after_epoch": built_at + hot_tail_seconds,
+        "externalized_results": _externalized_result_refs(records),
     }
+
+
+def _externalized_result_refs(records: list[dict]) -> dict[str, dict[str, str]]:
+    """只登记有完整外置件的调用，使用 read_artifact 的逻辑键。"""
+    refs: dict[str, dict[str, str]] = {}
+    seen: set[str] = set()
+    for record in records:
+        call_id = record.get("call_id")
+        if not isinstance(call_id, str) or not 0 < len(call_id) <= 1024 or not call_id.isprintable():
+            continue
+        if call_id in seen:
+            refs.pop(call_id, None)
+            continue
+        seen.add(call_id)
+        ref = record.get("scoped_call_id")
+        if (record.get("output_externalized") is not True or not record.get("output_path")
+                or not isinstance(ref, str) or not 0 < len(ref) <= 1024 or not ref.isprintable()):
+            continue
+        refs[call_id] = {"artifact_ref": ref, "error_code": str(record.get("error_code") or "")}
+    return refs
 
 
 # LLM: The cold projection preserves the existing compact index/recent-summary semantics. It is

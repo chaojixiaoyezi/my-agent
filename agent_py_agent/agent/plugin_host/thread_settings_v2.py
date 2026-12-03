@@ -16,7 +16,12 @@ from ..conversation.compact_threshold_policy import (
 from ..conversation.context_usage import context_usage_from_thread
 from ..conversation.model_metrics import public_model_metrics
 from ..conversation.store_threads import _drop_cached_thread
-from ..gateway_parts.io import update_json_file_atomic
+from ..conversation.transcript_position_index import (
+    quiesce_transcript_derived,
+    transcript_derived_paths,
+    transcript_derived_stamp,
+)
+from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..settings.model_profiles import model_profiles_path, read_model_profiles
 from ..user_space.approval_mode import execute_approval_mode_operation
 from ..user_space.home_layout import home_paths as root_paths
@@ -185,12 +190,20 @@ class ThreadSettingsV2Handlers:
         from .conversations import ConversationDomain
         row = self._require(params)
         path = self.store.storage.thread_path(row.thread_id)
-        with locked_json_path(path), ExitStack() as locks:
+        msg_path = self.store.storage.message_path(row.thread_id)
+        with locked_json_path(msg_path), locked_json_path(path), ExitStack() as locks:
             row = self._require(params)
             ConversationDomain(None, None, default_thread=lambda *_: False).check_archive(self.store, row, self.context, locks)
+            locks.enter_context(quiesce_transcript_derived(msg_path))
+            positions, database, *sqlite_sidecars = transcript_derived_paths(msg_path)
+            unlink_positions = not positions.is_symlink() and transcript_derived_stamp(positions) is not None
+            for member in (database, *sqlite_sidecars):
+                unlink_file_beneath(self.store.storage.root, member.relative_to(self.store.storage.root).parts)
+            with suppress(NoFollowPathError):
+                if unlink_positions:
+                    unlink_file_beneath(self.store.storage.root, positions.relative_to(self.store.storage.root).parts)
             unlink_file_beneath(self.store.storage.root, path.relative_to(self.store.storage.root).parts)
             _drop_cached_thread(path)
-            msg_path = self.store.storage.message_path(row.thread_id)
             if msg_path.exists():
                 from ..conversation.message_selection import _POSITION_CACHE, _POSITION_CACHE_LOCK
                 stat = msg_path.stat()
@@ -198,11 +211,6 @@ class ThreadSettingsV2Handlers:
                 # 当前消息缓存按设备/inode建索引，没有按路径失效函数；只丢弃这份源的投影。
                 with _POSITION_CACHE_LOCK:
                     _POSITION_CACHE.pop((stat.st_dev, stat.st_ino), None)
-            # 持久位置索引是派生点文件：随原文一起删；非普通文件不跟随也不删，派生残留不让已完成的删除报错。
-            from ..conversation.transcript_position_index import positions_name
-            sidecar = msg_path.with_name(positions_name(msg_path))
-            with suppress(NoFollowPathError):
-                unlink_file_beneath(self.store.storage.root, sidecar.relative_to(self.store.storage.root).parts)
             for index in (self.store.storage.bindings_path, self.store.storage.user_latest_path):
                 if index.exists():
                     update_json_file_atomic(index, lambda data: {k: v for k, v in data.items() if v != row.thread_id}

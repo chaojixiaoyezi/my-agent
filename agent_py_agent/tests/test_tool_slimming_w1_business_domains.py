@@ -27,6 +27,7 @@ from agent_py_agent.agent.gateway_parts.business_api import (
     register_business_tools,
 )
 from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_action_spec
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.plugin_host.business_action_specs import (
     business_action_spec,
     business_action_specs,
@@ -67,7 +68,7 @@ def _make_full_business_agent(
         enable_self_map=enable_self_map,
     )
     agent = SimpleAgent(config, ws)
-    agent.config.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     agent.business_operation_store = agent.tools.operation_store
     agent.business_approval_decider = lambda req_body, actor=None: {
         "approval_id": req_body["approval_id"],

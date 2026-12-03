@@ -10,10 +10,6 @@ from copy import deepcopy
 from dataclasses import asdict, dataclass
 from pathlib import Path
 
-from ...common.audit_activation import (
-    audit_worker_tool_scope,
-    structured_audit_supervised_worker_attributes,
-)
 from ...common.value_parsing import text_or_sequence_strings
 from ...model_visible_refs import clean_path_contract_refs, is_non_model_visible_locator_root
 from ...tooling.mcp_surface import note_child_run_tool_surface
@@ -121,15 +117,10 @@ class SubAgentRunnerContextService:
         controlled_exec_grants = controlled_exec_grant_refs(list(task.capability_grants or []))
         grant_write_roots = _granted_filesystem_write_roots(task)
         # P3-2:grant 的 path_scope 同时开放读取(中途求读权限的 capreq 闭环)。
-        exact_source_read_scope = structured_audit_supervised_worker_attributes(
-            getattr(task, "attributes", None)
-        )
         read_roots = _merge_list(
             _task_required_read_roots(task),
             _granted_filesystem_read_roots(task),
         )
-        if exact_source_read_scope:
-            read_roots = _merge_list(read_roots, [_model_task_dir(task)])
 
         attrs = getattr(task, "attributes", None)
         c_raw = attrs.get("delegation_constraints") if isinstance(attrs, dict) else None
@@ -199,9 +190,9 @@ class SubAgentRunnerContextService:
             # LLM: Exact modes are generic Tool Gateway controls activated only
             # by a fully typed source-worker identity, never by role/name text.
             # 函数用途: 来源工作者只读显式文件根和自己 run 的工具输出，普通子代理语义不变。
-            "read_scope_mode": "exact" if (exact_source_read_scope or has_exact_constraint_read) else "owner",
+            "read_scope_mode": "exact" if has_exact_constraint_read else "owner",
             "artifact_read_scope_mode": (
-                "current_run" if (exact_source_read_scope or has_exact_constraint_read) else "task"
+                "current_run" if has_exact_constraint_read else "task"
             ),
             # Large tool results are archived under the stable per-agent run
             # workspace, not under the shared task work directory.  Keep the
@@ -459,10 +450,6 @@ def _granted_scope_paths(task, grant):
 # retirement and shell-session dependency closure before owner disabled-tool policy, which remains final.
 # 函数用途: 生成子代理本轮真正可见的工具清单，并为旧任务补齐后台命令续接工具。
 def _runner_allowed_tools(task: SubAgentTask, tools: list[str]) -> list[str]:
-    if exact_scope := audit_worker_tool_scope(
-        getattr(task, "attributes", None)
-    ):
-        return active_model_subagent_tools(exact_scope)
     disabled = {
         str(item or "").strip()
         for item in (getattr(task, "effective_permissions", {}) or {}).get("disabled_tools", [])

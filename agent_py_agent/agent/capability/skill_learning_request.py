@@ -11,7 +11,12 @@ import hashlib
 import json
 
 from ..common.log_redaction import redact_sensitive_text, redact_sensitive_value
-from .skill_learning_store import REQUEST_SCHEMA_VERSION, request_key, utc_now
+from .skill_learning_store import (
+    REQUEST_SCHEMA_VERSION,
+    lesson_candidate_version_ref,
+    request_key,
+    utc_now,
+)
 
 # 学习请求里用户输入/回复的截断字符数。
 TEXT_LIMIT_CHARS = 3000
@@ -31,7 +36,7 @@ _EXCLUDED_SOURCES = frozenset({"background_main_agent"})
 
 # LLM: 全部是结构化判据；子代理（task_local）、后台唤醒/定时/Goal 续跑回合、不落盘的回合和工具轮数不足的回合都不学。
 # 函数用途: 判断这次收口是否值得登记学习请求。
-def learning_request_eligible(ctx: object, min_tool_rounds: int, *, include_background: bool = False) -> bool:
+def learning_request_eligible(ctx: object, min_tool_rounds: int) -> bool:
     from ..assets.mutation_ledger import query_analysis_blocked
     evidence = getattr(ctx, 'tool_runtime_evidence', {}) or {}
     return (
@@ -47,8 +52,8 @@ def learning_request_eligible(ctx: object, min_tool_rounds: int, *, include_back
 
 # LLM: 仍须run/request宿主身份；幂等键另绑定task/root、完整脱敏轨迹与显式digest，不同任务不撞键。
 # 函数用途: 从收口上下文构造一条学习请求。
-def build_learning_request(ctx: object, min_tool_rounds: int, *, include_background: bool = False) -> dict[str, object] | None:
-    if not learning_request_eligible(ctx, min_tool_rounds, include_background=include_background):
+def build_learning_request(ctx: object, min_tool_rounds: int) -> dict[str, object] | None:
+    if not learning_request_eligible(ctx, min_tool_rounds):
         return None
     return _learning_request_material(ctx)
 
@@ -57,7 +62,8 @@ def lesson_candidate_request(candidate: object) -> dict[str, object]:
     """纯组装有界脱敏的候选请求；不读取存储、配置或授予入队资格。"""
     cid = str(getattr(candidate, "candidate_id", "") or "").strip()
     content_hash = str(getattr(candidate, "content_hash", "") or "")
-    rkey = request_key(json.dumps(["subagent_lesson", cid, content_hash], ensure_ascii=False))
+    completion_ref = lesson_candidate_version_ref(cid, content_hash)
+    rkey = completion_ref[:16]
     scope = dict(getattr(candidate, "scope", None) or {})
     task_ids = [str(item) for item in (getattr(candidate, "source_task_ids", None) or ()) if str(item)]
     run_ids = [str(item) for item in (getattr(candidate, "source_run_ids", None) or ()) if str(item)]
@@ -70,7 +76,7 @@ def lesson_candidate_request(candidate: object) -> dict[str, object]:
     content = str(getattr(candidate, "content", "") or "")
     prompt_seed = scope.get("applies_when") or (f"{subject}: {content}" if subject else cid)
     raw_source = getattr(candidate, "learning_source", None)
-    return {
+    request = {
         "schema_version": REQUEST_SCHEMA_VERSION,
         "request_key": rkey,
         "request_id": "",
@@ -94,6 +100,8 @@ def lesson_candidate_request(candidate: object) -> dict[str, object]:
         "lesson_scope": redact_sensitive_value(scope),
         "learning_source": redact_sensitive_value(dict(raw_source)) if isinstance(raw_source, dict) else {},
     }
+    request["completion_ref"] = completion_ref
+    return request
 
 
 def _learning_request_material(ctx: object) -> dict[str, object] | None:

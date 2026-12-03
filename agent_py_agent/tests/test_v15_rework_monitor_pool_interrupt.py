@@ -147,11 +147,11 @@ print(json.dumps({{'step': {index}}}))
     process_exits = []
     hold_cleanup, cleanup_entered, release_cleanup = Event(), Event(), Event()
 
-    def observed_cleanup(process):
+    def observed_cleanup(process, **facts):
         if hold_cleanup.is_set():
             cleanup_entered.set()
             assert release_cleanup.wait(20), 'test did not release the real script cleanup'
-        result = cleanup_process(process)
+        result = cleanup_process(process, **facts)
         # 只记录原执行器持有的 Popen；不补信号、不用 PID 消失替代原 wait。
         process_exits.append((process.pid, process.returncode, process.poll(), result))
         return result

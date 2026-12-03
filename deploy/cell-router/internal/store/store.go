@@ -6,9 +6,9 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
-	_ "modernc.org/sqlite"
 	"net/url"
-	"time"
+
+	_ "modernc.org/sqlite"
 )
 
 const receiptDDL = "CREATE TABLE feishu_receipts (app_id TEXT NOT NULL, event_id TEXT NOT NULL, raw_body BLOB NOT NULL, headers_json TEXT NOT NULL, received_at INTEGER NOT NULL, directory_version INTEGER NOT NULL, target_cell TEXT NULL, state TEXT NOT NULL CHECK (state IN ('pending','delivering','delivered','dlq')), attempts INTEGER NOT NULL DEFAULT 0, next_attempt_at INTEGER NOT NULL, last_error TEXT NOT NULL DEFAULT '', PRIMARY KEY (app_id, event_id))"
@@ -61,7 +61,10 @@ func Open(path string) (*Store, error) {
 		db.Close()
 		return nil, e
 	}
-	_, e = db.Exec("CREATE TABLE IF NOT EXISTS card_results(app_id TEXT, event_id TEXT, status INTEGER, body BLOB, created_at INTEGER, PRIMARY KEY(app_id, event_id)); CREATE INDEX IF NOT EXISTS receipts_due ON feishu_receipts(state,next_attempt_at)")
+	_, e = db.Exec(`CREATE TABLE IF NOT EXISTS card_results(app_id TEXT, event_id TEXT, status INTEGER, body BLOB, created_at INTEGER, PRIMARY KEY(app_id, event_id));
+		CREATE INDEX IF NOT EXISTS receipts_due ON feishu_receipts(state,next_attempt_at);
+		CREATE INDEX IF NOT EXISTS receipts_delivered_age ON feishu_receipts(received_at) WHERE state='delivered';
+		CREATE INDEX IF NOT EXISTS cards_age ON card_results(created_at);`)
 	if e != nil {
 		db.Close()
 		return nil, e
@@ -216,22 +219,36 @@ func (s *Store) Replay(app, id string, now int64) error {
 	}
 	return e
 }
-func (s *Store) PurgeOlderThan(retention time.Duration) error {
-	return s.PurgeBefore(time.Now().Add(-retention).UnixMilli())
-}
-func (s *Store) PurgeBefore(cutoff int64) error {
-	tx, e := s.db.Begin()
+
+const purgeBatchSize = 128
+const purgeReceipts = `DELETE FROM feishu_receipts WHERE rowid IN (
+	SELECT rowid FROM feishu_receipts INDEXED BY receipts_delivered_age
+	WHERE state='delivered' AND received_at<? ORDER BY received_at,rowid LIMIT ?)`
+const purgeCards = `DELETE FROM card_results WHERE rowid IN (
+	SELECT rowid FROM card_results INDEXED BY cards_age WHERE created_at<? ORDER BY created_at,rowid LIMIT ?)`
+
+// PurgeChunk 只持有一批删除的连接。已提交删除本身就是重启可恢复的进度。
+func (s *Store) PurgeChunk(ctx context.Context, cutoff int64) (more bool, err error) {
+	tx, e := s.db.BeginTx(ctx, nil)
 	if e != nil {
-		return e
+		return false, e
 	}
 	defer tx.Rollback()
-	if _, e = tx.Exec("DELETE FROM feishu_receipts WHERE state='delivered' AND received_at<?", cutoff); e != nil {
-		return e
+	for _, query := range []string{purgeReceipts, purgeCards} {
+		result, e := tx.ExecContext(ctx, query, cutoff, purgeBatchSize)
+		if e != nil {
+			return false, e
+		}
+		deleted, e := result.RowsAffected()
+		if e != nil {
+			return false, e
+		}
+		more = more || deleted == purgeBatchSize
 	}
-	if _, e = tx.Exec("DELETE FROM card_results WHERE created_at<?", cutoff); e != nil {
-		return e
+	if e = tx.Commit(); e != nil {
+		return false, e
 	}
-	return tx.Commit()
+	return more, nil
 }
 func (s *Store) GetCard(app, id string) (*Card, error) {
 	var c Card

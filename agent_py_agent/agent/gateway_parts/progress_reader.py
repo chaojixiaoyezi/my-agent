@@ -22,10 +22,40 @@ from pathlib import Path
 from typing import BinaryIO
 
 from ..common import cache_capacity
+from ..common.nofollow_fs import read_tail_snapshot_beneath
 from ..runtime_errors import DataCorruptionError
 from .paths import gateway_chunk_path, gateway_chunk_path_candidates, gateway_paths_from_root
 
 logger = logging.getLogger(__name__)
+
+# 进度锁中的可丢弃追加凭据只含一代文件指纹和校验和，固定读取上界。
+_CHUNK_WITNESS_LIMIT_BYTES = 512
+
+
+def progress_append_witness_bytes(generation, stamp):
+    body = json.dumps([generation, stamp], separators=(",", ":")).encode("ascii")
+    record = hashlib.sha256(body).hexdigest().encode("ascii") + b" " + body
+    return record.ljust(_CHUNK_WITNESS_LIMIT_BYTES)
+
+
+def progress_append_generation(path, stamp):
+    """只认与当前原文件指纹精确匹配的已完整发表凭据；缺失或撕裂时重核原前缀。"""
+    if stamp is None:
+        return None
+    try:
+        snapshot = read_tail_snapshot_beneath(path.parent, (path.name + ".lock",), max_bytes=_CHUNK_WITNESS_LIMIT_BYTES)
+        if snapshot is None or snapshot.stat.st_size != 1 + _CHUNK_WITNESS_LIMIT_BYTES:
+            return None
+        checksum, body = snapshot.content.rstrip(b" ").split(b" ", 1)
+        if hashlib.sha256(body).hexdigest().encode("ascii") != checksum:
+            return None
+        generation, head = json.loads(body)
+        if isinstance(generation, str) and len(generation) == 32 and head == list(stamp):
+            return generation
+    except (OSError, ValueError, TypeError, RecursionError):
+        pass
+    return None
+
 
 # 缓存文件数上限：IM 并发轮询的会话量级是几十；超出按 LRU 淘汰最旧（索引可重建）。
 _MAX_INDEXED_FILES = 64

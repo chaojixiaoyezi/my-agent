@@ -22,7 +22,6 @@ from types import SimpleNamespace
 from weakref import WeakValueDictionary
 
 from ....common import nofollow_fs
-from ....common.audit_activation import structured_audit_source_worker_attributes
 from ....common.json_io import locked_json_path
 from ....common.nofollow_fs import (
     NoFollowPathError,
@@ -52,6 +51,7 @@ from ...models import (
     SUBAGENT_REUSABLE_STATUSES,
     task_status_in,
 )
+from ...recovery_eligibility import is_retired_audit_run
 from ..agent_run_state import canonical_state_path_from_payload
 from ..contract_identity import (
     idempotency_contract_identity_from_context_packs,
@@ -1127,8 +1127,6 @@ class SubagentRunIndex:
 
         if pending_closeout(task) is not None:
             rows.append(("", "closeout", run_id))
-        if structured_audit_source_worker_attributes(attrs):
-            rows.append(("", "source_lifecycle", run_id))
         if parent_wait_blocks_dispatch(task):
             rows.append(("", "parent_wait", run_id))
         request = str(attrs.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip()
@@ -1136,7 +1134,7 @@ class SubagentRunIndex:
             rows.append((request, "request", run_id))
         skill_digest = self._skill_reference_digest(
             task.attributes, active=active,
-            in_recovery=any(kind in {"closeout", "source_lifecycle", "parent_wait"} for _, kind, _ in rows),
+            in_recovery=any(kind in {"closeout", "parent_wait"} for _, kind, _ in rows),
         )
         current_members = frozenset(row for row in rows if row[1] in {"status", "thread", "lineage"} and active)
 
@@ -1145,7 +1143,7 @@ class SubagentRunIndex:
         match = re.fullmatch(r"agent-d(0|[1-9][0-9]*)-.+-([1-9][0-9]*)", text_value(task.agent_name))
         system_name = (run_id, parent, int(match[1]), match[2]) if match else None
         reusable = []
-        if task_status_in(task.status, SUBAGENT_REUSABLE_STATUSES):
+        if not is_retired_audit_run(task) and task_status_in(task.status, SUBAGENT_REUSABLE_STATUSES):
             identities = {"work": text_value(attrs.get("work_scope_key")),
                           "repair": repair_contract_identity_from_context_packs(task.context_packs),
                           "idempotency": idempotency_contract_identity_from_context_packs(task.context_packs)}
@@ -1448,6 +1446,44 @@ class SubagentRunIndex:
             pending = sum(1 for _ in self._scoped_pending_ids(db, scope_ids, request_key, active_only=True))
             return total, selected + pending
 
+    def scoped_activity_ids(self, scope_ids, request_key: str, *, recent_limit: int) -> tuple[list[str], bool]:
+        """同一读事务按谱系取活跃集，并从已确认退出索引读取有限近期样本。"""
+        scopes = sorted({text_value(value) for value in scope_ids if text_value(value)})
+        if not scopes:
+            return [], True
+        if recent_limit < 1:
+            raise ValueError("recent_limit must be positive")
+        placeholders = ",".join("?" for _ in scopes)
+        with self.committed() as db:
+            db.execute("BEGIN")
+            self._require_coverage(db)
+            active = [row[0] for row in db.execute(
+                "SELECT r.run_id FROM runs r INDEXED BY runs_active WHERE r.active=1 AND r.pending=0 AND EXISTS "
+                "(SELECT 1 FROM membership m WHERE m.run_id=r.run_id AND "
+                f"((m.kind='lineage' AND m.scope_id IN ({placeholders})) OR (m.kind='request' AND m.scope_id=?)))",
+                [*scopes, request_key],
+            )]
+            if not self._is_stop_index_ready(db):
+                return active, False
+            recent: dict[str, float] = {}
+            bounded = False
+            keys = [(scope_id, "lineage") for scope_id in scopes]
+            if request_key:
+                keys.append((request_key, "request"))
+            for scope_id, kind in keys:
+                rows = db.execute(
+                    "SELECT s.run_id,s.stop_exit_at FROM stop_obligations s INDEXED BY stop_obligations_exit "
+                    "JOIN runs r ON r.run_id=s.run_id WHERE s.scope_id=? AND s.kind=? "
+                    "AND s.stop_open=0 AND s.stop_exit_at>0 AND r.pending=0 "
+                    "ORDER BY s.stop_exit_at DESC,s.run_id LIMIT ?", (scope_id, kind, recent_limit + 1),
+                ).fetchall()
+                bounded |= len(rows) > recent_limit
+                for run_id, exited in rows[:recent_limit]:
+                    recent[run_id] = max(exited, recent.get(run_id, 0.0))
+            pending = self._scoped_pending_ids(db, scopes, request_key, limit_one=True).fetchone() is not None
+        recent_ids = sorted(recent, key=lambda run_id: (-recent[run_id], run_id))[:recent_limit]
+        return list(dict.fromkeys([*active, *recent_ids])), not pending and not bounded and len(recent) <= recent_limit
+
     # LLM: 历史仅选精确 id；调用方仍逐 id 读 canonical 并应用原末次身份校验。
     # 函数用途: 返回指定请求或根任务的候选 id，不枚举其它树的历史。
     def request_ids(self, scope_ids, request_key, epoch, *, limit=None) -> list[str]:
@@ -1621,10 +1657,9 @@ class SubagentRunIndex:
             rows = [row[0] for row in db.execute(
                 "SELECT run_id FROM (SELECT run_id FROM runs WHERE active=1 AND run_id>? UNION "
                 "SELECT run_id FROM membership WHERE scope_id='' AND kind='closeout' AND run_id>? UNION "
-                "SELECT run_id FROM membership WHERE scope_id='' AND kind='source_lifecycle' AND run_id>? UNION "
                 "SELECT run_id FROM membership WHERE scope_id='' AND kind='parent_wait' AND run_id>?) "
                 "WHERE run_id NOT IN (SELECT run_id FROM runs WHERE pending=1) "
-                "ORDER BY run_id LIMIT ?", (after, after, after, after, limit + 1))]
+                "ORDER BY run_id LIMIT ?", (after, after, after, limit + 1))]
         return rows[:limit], rows[limit - 1] if len(rows) > limit else ""
 
     def recovery_page(self, *, after: str = "", limit: int, tolerate_pending: bool = True) -> CandidatePage:
@@ -1640,10 +1675,9 @@ class SubagentRunIndex:
             selectors = [
                 "SELECT run_id FROM runs WHERE active=1 AND run_id>?",
                 "SELECT run_id FROM membership WHERE scope_id='' AND kind='closeout' AND run_id>?",
-                "SELECT run_id FROM membership WHERE scope_id='' AND kind='source_lifecycle' AND run_id>?",
                 "SELECT run_id FROM membership WHERE scope_id='' AND kind='parent_wait' AND run_id>?",
             ]
-            params: list[object] = [after, after, after, after]
+            params: list[object] = [after, after, after]
             if tolerate_pending:
                 selectors.append("SELECT run_id FROM runs WHERE pending=1 AND run_id>?")
                 params.append(after)
@@ -1731,12 +1765,6 @@ class SubagentRunIndex:
                              "AND NOT EXISTS (SELECT 1 FROM membership m WHERE m.run_id=r.run_id)")
             values.append(after)
         return " UNION ".join(selectors) + " ORDER BY run_id LIMIT ?", (*values, limit + 1)
-
-    def acknowledge_source_lifecycles(self, run_ids) -> None:
-        """只移除已核验 TaskLink 的查找提示，不改 canonical 或待交付 WAL。"""
-        with self.connect(write=True) as db:
-            db.executemany("DELETE FROM membership WHERE scope_id='' AND kind='source_lifecycle' AND run_id=?",
-                           ((run_id,) for run_id in run_ids))
 
     # LLM: 编号来自展示前缀而非 task.depth，含所有状态；按十进制长度排序避免 SQLite 整数溢出。
     # 函数用途: 查询同一父级指定展示深度的历史最大系统编号加一。

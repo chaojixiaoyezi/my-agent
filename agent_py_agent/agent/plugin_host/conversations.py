@@ -280,8 +280,7 @@ class ConversationDomain:
         read_context(authorized)
         return result
 
-    # LLM: A流泵消费RequestEvent而不是二次编码bytes；缺宿主端口时不创建后台执行。
-    # 函数用途: 将请求流交给与poll共用的B2读取适配器。
+    # 函数用途: 为当前订阅创建独立的增量进度读取器，逐帧复核原授权。
     def stream(self, authorized):
         from .streams import request_events
         return request_events(self, authorized)

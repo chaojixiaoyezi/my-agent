@@ -9,6 +9,7 @@ import threading
 import time
 import uuid
 from collections.abc import Callable
+from contextlib import contextmanager
 from dataclasses import dataclass
 from enum import Enum
 
@@ -77,6 +78,7 @@ class DeliveryContext:
         self._safe_until = safe_until_monotonic
         self._revoked = False
         self._lock = threading.Lock()
+        self._revocation_waiters: set[threading.Event] = set()
 
     @property
     def safe_until_monotonic(self) -> float:
@@ -86,7 +88,7 @@ class DeliveryContext:
     def is_active(self) -> bool:
         with self._lock:
             if time.monotonic() >= self._safe_until:
-                self._revoked = True
+                self._revoke_locked()
             return not self._revoked
 
     def require_active(self) -> None:
@@ -97,14 +99,34 @@ class DeliveryContext:
         with self._lock:
             # 晚到的成功回执不能复活已到期的本地执行体。
             if self._revoked or time.monotonic() >= self._safe_until:
-                self._revoked = True
+                self._revoke_locked()
                 return False
             self._safe_until = safe_until
             return True
 
     def _revoke(self) -> None:
         with self._lock:
-            self._revoked = True
+            self._revoke_locked()
+
+    def _revoke_locked(self) -> None:
+        self._revoked = True
+        for wake in self._revocation_waiters:
+            wake.set()
+        self._revocation_waiters.clear()
+
+    @contextmanager
+    def wake_on_revocation(self, wake: threading.Event):
+        """登记本次等待，锁内复核撤销以免错过并发心跳拒绝。"""
+        with self._lock:
+            if self._revoked or time.monotonic() >= self._safe_until:
+                wake.set()
+            else:
+                self._revocation_waiters.add(wake)
+        try:
+            yield
+        finally:
+            with self._lock:
+                self._revocation_waiters.discard(wake)
 
 
 class _Heartbeat(threading.Thread):

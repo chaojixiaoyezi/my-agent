@@ -1,4 +1,4 @@
-# LLM: memory_search 是主模型的只读长期记忆检索工具（P5-A 缺口 2，开关 enable_memory_search_tool，默认关）。
+# LLM: memory_search 是主模型的只读长期记忆检索工具，默认可通过工具发现找到。
 #   只调记忆模块的 search_scoped_candidates_report：与自动召回同一混合检索，显式检索可额外按项目筛选，
 #   不登记访问信号、不写/删/改正式条目、不进自动召回（不改 memory 注入与 memory_refs）。结果只是线索；
 #   检索方式（语义/关键词）原样取自检索层的结构化事实，不由本模块推断。改动时同步 test_memory_search_tool.py
@@ -84,7 +84,7 @@ def build_memory_search_model_spec() -> ToolModelSpec:
 
 # LLM: 效果声明 read_only、可并行；availability 与自动召回同一抑制判定（formal_recall_suppressed），
 #   子代理 task_local / control_plane 回合与 owner 记忆总闸关闭时不可用。
-# 类用途: 主模型的只读长期记忆检索工具，只在 enable_memory_search_tool 开着时由 core 注册。
+# 类用途: 主模型的只读长期记忆检索工具，轮次快照按配置和回合权限决定可用性。
 class MemorySearchTool(BaseTool):
     model_spec = build_memory_search_model_spec()
     runtime_policy = ToolRuntimePolicy(

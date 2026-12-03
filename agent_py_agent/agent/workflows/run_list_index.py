@@ -20,16 +20,20 @@ from ..common.nofollow_fs import (
     open_directory_beneath,
     write_text_atomic_beneath,
 )
-from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_readonly_probe_uri
+from ..io.sqlite_probe import (
+    lowest_free_descriptor,
+    require_plain_sqlite_files,
+    sqlite_readonly_probe_uri,
+)
 from ..plugin_host.errors import HostAPIError
 from .models import safe_path, safe_path_part
 
 
-# LLM: 私有投影按私有索引模式打开：data目录FD、nofollow单链接叶、连接后核叶身份及实际新开FD；附属叶拒绝链接，短连接始终关闭。
-# 函数用途: 为一个 Owner 的私有投影库提供事务和连接寿命边界。
 @contextmanager
 def index_connection(owner_home, filename, *, directory=('data',)):
+    """在私有路径锁内短借连接；打开窗口内核对目录、单链接叶和新开的 SQLite FD。"""
     from ..io.sqlite_pool import open_budgeted_sqlite
+
     root = Path(owner_home).absolute()
     path = safe_path(safe_path(root, *directory), filename)
     ensure_private_dir(path.parent, canonical_root=root)
@@ -37,70 +41,67 @@ def index_connection(owner_home, filename, *, directory=('data',)):
         safe_path(safe_path(root, *directory), filename)
         if not path.exists():
             write_text_atomic_beneath(root, (*directory, filename), '')
-        for suffix in ('', '-wal', '-shm', '-journal'):
-            target = path.with_name(path.name + suffix)
-            try:
-                info = target.lstat()
-            except FileNotFoundError:
-                continue
-            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                raise ValueError('运行投影库必须是单链接普通文件')
-        # 私有投影与同Owner其它写者共用data/，只核本叶身份，不比较祖先ctime（兄弟文件增删会改变它）。
         parent = open_directory_beneath(root, directory, require_dir_fd=True) if _supports_dir_fd() else None
 
-        def stat_current():
-            return os.stat(filename, dir_fd=parent, follow_symlinks=False) if parent is not None else path.lstat()
+        def path_witness():
+            require_plain_sqlite_files(path, beneath=root)
+            parent_info = path.parent.lstat()
+            if parent is not None:
+                opened = os.fstat(parent)
+                if (opened.st_dev, opened.st_ino) != (parent_info.st_dev, parent_info.st_ino):
+                    raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
+            info = (os.stat(filename, dir_fd=parent, follow_symlinks=False)
+                    if parent is not None else path.lstat())
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                raise ValueError('运行投影库必须是单链接普通文件')
+            return (parent_info.st_dev, parent_info.st_ino, info.st_dev, info.st_ino,
+                    info.st_mode, info.st_ctime_ns)
+
+        def private_parent_witness():
+            chain = (root, *(root.joinpath(*directory[:depth]) for depth in range(1, len(directory) + 1)))
+            stamps = []
+            for component in chain:
+                info = component.lstat()
+                if (not stat.S_ISDIR(info.st_mode) or info.st_uid != os.geteuid()
+                        or info.st_mode & (stat.S_IWGRP | stat.S_IWOTH)):
+                    return None
+                stamps.append((info.st_dev, info.st_ino, info.st_ctime_ns))
+            return tuple(stamps)
+
+        before, available, private_before = None, (), None
+
+        def observe_before_connect():
+            nonlocal before, available, private_before
+            before = path_witness()
+            if os.name == 'posix':
+                private_before = private_parent_witness()
+                first = lowest_free_descriptor()
+                if first is not None:
+                    available = tuple(fd for fd in range(first, first + 8) if _fd_identity(fd) is None)
 
         try:
-            before = stat_current()
-            if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
-                raise ValueError('运行投影库必须是单链接普通文件')
-            # S3 复审 D-P2-1：打开前的 FD 快照在准入之后才取，快照与打开之间不夹准入等待（窗口越宽，并发换 FD 越容易误判）。
-            snapshot = {}
-            connection = open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True, timeout=5,
-                                              before_connect=lambda: snapshot.update(fds=_regular_fds()))
-            descriptors = snapshot.get('fds')
-            try:
-                after = stat_current()
-                if (after.st_dev, after.st_ino) != (before.st_dev, before.st_ino):
-                    raise ValueError('workflow run projection was replaced')
-                # 连接窗口内路径可被换走再换回；只认SQLite实际新开的常规FD，不能以前后路径一致放行。
-                opened = _regular_fds()
-                if descriptors is not None and opened is not None:
-                    fresh = {identity for fd, identity in opened.items() if descriptors.get(fd) != identity}
-                    if fresh and (before.st_dev, before.st_ino) not in fresh:
-                        raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
-            except BaseException:
-                connection.close()
-                raise
+            with closing(open_budgeted_sqlite(path, path.as_uri() + '?mode=rw', uri=True,
+                                              timeout=5, before_connect=observe_before_connect)) as connection:
+                if path_witness() != before:
+                    raise PermissionError('DATASOURCE_SQLITE_PATH_REPLACED')
+                if os.name == 'posix' and not any(_fd_identity(fd) == before[2:4] for fd in available):
+                    # Unix VFS 可复用已打开的原库 FD。没有新 FD 时，用同 Owner 的私有目录代次和原单链接叶证明稳定窗口。
+                    if private_before is None or private_parent_witness() != private_before:
+                        raise BlockingIOError('workflow projection SQLite opening witness changed')
+                connection.row_factory = sqlite3.Row
+                with connection:
+                    yield connection
         finally:
             if parent is not None:
                 os.close(parent)
-        try:
-            connection.row_factory = sqlite3.Row
-            with connection:
-                yield connection
-        finally:
-            connection.close()
 
 
-# LLM: 只读进程FD表，不打开被列出的文件；没有FD目录的平台返回None，由调用方跳过该项复核。
-# 函数用途: 取得当前进程常规文件FD到(dev, ino)的映射。
-def _regular_fds():
-    directory = '/proc/self/fd' if os.path.isdir('/proc/self/fd') else '/dev/fd'
+def _fd_identity(descriptor):
     try:
-        names = os.listdir(directory)
+        info = os.fstat(descriptor)
     except OSError:
         return None
-    result = {}
-    for name in names:
-        try:
-            info = os.fstat(int(name))
-        except (OSError, ValueError):
-            continue
-        if stat.S_ISREG(info.st_mode):
-            result[int(name)] = (info.st_dev, info.st_ino)
-    return result
+    return info.st_dev, info.st_ino
 
 
 # LLM: 批次只计正式未ACK叶；旧迁移可越过未发表临时名称，但不读或删除它们，所有FD均关闭。

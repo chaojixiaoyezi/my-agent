@@ -774,12 +774,6 @@ def test_gateway_goal_command_serialization_preserves_operation_and_value() -> N
         == "/goal 7d 周报整理 整理本周资料"
     )
     assert _command_text(_command("/goal 周报整理 clear")) == "/goal 周报整理 clear"
-    assert (
-        _command_text(_command("/audit 5m CLI三源 持续检查三路来源"))
-        == "/audit 5m CLI三源 持续检查三路来源"
-    )
-    assert _command_text(_command("/audit help")) == "/audit help"
-    assert _command_text(_command("/audit 安全巡检 clear")) == "/audit 安全巡检 clear"
 
 
 @pytest.mark.parametrize("raw", [
@@ -811,13 +805,6 @@ def test_direct_chat_goal_fails_explicitly_instead_of_stopping_current_run(tmp_p
     assert result.ok is False
     assert "Gateway" in result.message
 
-    audit_result = execute_chat_control(
-        execution,
-        _command("/audit 安全巡检 clear"),
-    )
-    assert audit_result.kind == "audit"
-    assert audit_result.ok is False
-    assert "Gateway" in audit_result.message
 
 
 def test_gateway_goal_control_transmits_scoped_client_workspace(tmp_path) -> None:

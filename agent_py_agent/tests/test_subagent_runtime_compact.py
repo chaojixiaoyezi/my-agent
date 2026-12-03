@@ -400,9 +400,14 @@ def test_subagent_provider_overflow_compacts_unfinished_tool_archive_before_retr
             })
         if number <= 3 * overflow_count and number % 3 == 0:
             return _response("anthropic_compatible", (
-                "[compact-live-handoff.v1]\ncurrent_progress: 已完整读取并核对当前材料文件，正在整理阶段结果。\n"
-                "user_constraints: 保持既定任务范围、核对标准与输出格式。\ncompleted: 当前批次材料读取与事实摘录已完成。\n"
-                "failures: none。\nunresolved: 继续读取下一项材料并完成核对。\nnext_step: 读取下一项材料并形成最终核对结论。"
+                "[compact-live-handoff.v2]\n"
+                "user_requirements: 保持既定任务范围、核对标准与输出格式。\n"
+                "key_files: none\n"
+                "verified_results: 当前批次材料读取与事实摘录已完成。\n"
+                "errors_and_side_effects: none。\n"
+                "pending_user_requests: 继续读取下一项材料并完成核对。\n"
+                "current_work: 已完整读取并核对当前材料文件，正在整理阶段结果。\n"
+                "next_step: 读取下一项材料并形成最终核对结论。"
             ))
         return response
 

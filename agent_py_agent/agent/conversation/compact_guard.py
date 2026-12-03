@@ -8,6 +8,7 @@ from dataclasses import asdict, dataclass, replace
 from typing import TYPE_CHECKING, TypeAlias
 
 from ..runtime_errors import RecoverableRuntimeError
+from .compact_headroom import FloorProof, exposure_revision
 from .compact_message_source import CompactMessageSource, estimate_compact_messages
 from .message_replay import message_rows_iterator
 from .models import ConversationThread, MessageLogEntry
@@ -41,6 +42,22 @@ class CompactCapacityFacts:
     candidates_tried: int
 
 
+def matching_floor_proof(proof: FloorProof | None, *, surface_key: str, ceiling: int) -> bool:
+    """仅接受同一展示和发送上限下已证明的固定下界。"""
+    return bool(proof is not None and surface_key and proof.surface_key == surface_key
+                and proof.ceiling == ceiling and proof.lower_bound >= ceiling)
+
+
+def stored_fixed_floor_proof(thread: ConversationThread) -> FloorProof | None:
+    """旧诊断和格式不明的记录不构成固定容量证明。"""
+    record = (thread.metadata or {}).get("compact_over_ceiling")
+    if (not isinstance(record, dict) or record.get("schema") != "compact_over_ceiling.v1"
+            or type(record.get("lower_bound")) is not int or type(record.get("ceiling")) is not int
+            or not isinstance(record.get("surface_key"), str) or not isinstance(record.get("floor_wire_digest"), str)):
+        return None
+    return FloorProof(record["lower_bound"], record["ceiling"], record["surface_key"], record["floor_wire_digest"])
+
+
 @dataclass(frozen=True)
 class CompactRecoveryFacts:
     """同次失败恢复预算与未提交证明；原工具可能已执行，不能把整个任务说成未执行。"""
@@ -67,12 +84,17 @@ class ConversationCompactError(RecoverableRuntimeError):
     # LLM: 压缩专用code与通用运行时error_code必须一致，供Gateway原样传播。
     # 函数用途: 保留具体压缩失败原因，避免外围把窗口越界误报成会话文件损坏；容量类失败可附带候选计量。
     def __init__(self, message: str, *, code: str, capacity: CompactCapacityFacts | None = None,
-                 recovery_facts: CompactRecoveryFacts | None = None) -> None:
+                 recovery_facts: CompactRecoveryFacts | None = None, fixed_floor_proof: FloorProof | None = None) -> None:
         super().__init__(message)
         self.code = str(code)
         self.error_code = self.code
         self.capacity = capacity
         self.recovery_facts = recovery_facts
+        self.fixed_floor_proof = fixed_floor_proof
+
+
+class CompactSurfaceSupersededError(ConversationCompactError):
+    """获得候选后展示事实已推进。当前尝试让位，不积累熔断失败。"""
 
 
 def local_compact_recovery_exhausted(*, capacity: CompactCapacityFacts | None = None,
@@ -200,11 +222,14 @@ def record_compact_failure(
     now: float,
     expected_user_activity_generation: int | None = None,
     expected_message_tail: dict[str, object] | None = None,
+    fixed_floor_proof: FloorProof | None = None,
 ) -> None:
     expected = {}
     if expected_user_activity_generation is not None or expected_message_tail is not None:
         expected = {"expected_user_activity_generation": expected_user_activity_generation,
                     "expected_message_tail": expected_message_tail}
+    if fixed_floor_proof is not None:
+        expected.update(fixed_floor_proof=fixed_floor_proof, expected_exposure_revision=exposure_revision(thread))
     try:
         store.threads.record_compact_failure(
             thread.thread_id,

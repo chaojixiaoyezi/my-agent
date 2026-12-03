@@ -3,6 +3,8 @@
 # 模块用途: runtime 收尾阶段的自动 compact 周期与自动续跑判定。
 from __future__ import annotations
 
+from functools import partial
+
 from ..contracts.protocol_status import COMPACT_STATUS_READY_AFTER_ACTION_GUARD
 from ..conversation.authority import conversation_transcript_is_authoritative
 from ..conversation.task_state import conversation_task_completed
@@ -78,6 +80,8 @@ def compact_auto_cycle_fields(agent, ctx: FinalizeContext, token_ledger: dict[st
                 ),
                 compression_snapshot_path=ctx.compression_snapshot_path,
                 token_ledger=token_ledger,
+                scope_refs=_compact_scope_refs(agent, ctx),
+                scoped_activity_reader=partial(_read_compact_scoped_activity, agent),
             ),
             main_context_bundle_ref=ctx.main_context_bundle_path,
             allow_apply=policy.allow_persistent_apply,
@@ -108,6 +112,31 @@ def compact_auto_cycle_fields(agent, ctx: FinalizeContext, token_ledger: dict[st
         trigger_payload,
         {"status": status, "next_action": next_action, "auto_continue": auto_continue},
     )
+
+
+def _compact_scope_refs(agent: object, ctx: FinalizeContext) -> dict[str, str]:
+    """复用当前执行的宿主绑定；消费端仍逐一核验引用在 compact 工作区内。"""
+    attrs = ctx.task_attributes if isinstance(ctx.task_attributes, dict) else {}
+    store = getattr(getattr(agent, "conversation_store", None), "storage", None)
+    manager = getattr(agent, "subagents", None)
+    return {
+        "thread_id": str(attrs.get("conversation_thread_id") or ""),
+        "guidance_dir": str(getattr(store, "guidance_dir", "") or ""),
+        "run_index_root": str(getattr(manager, "workspace", "") or ""),
+    }
+
+
+def _read_compact_scoped_activity(agent, ids: list[str], request_id: str, limit: int) -> tuple[list[str], bool]:
+    import sqlite3
+
+    from ..subagents.manager import creation_run_index
+    from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
+
+    try:
+        index = creation_run_index(getattr(agent, "subagents", None), repair_under_creation_guard=False)
+        return index.scoped_activity_ids(ids, request_id, recent_limit=limit) if index is not None else ([], False)
+    except (OSError, sqlite3.Error, SubagentRunIndexUnavailable):
+        return [], False
 
 
 # LLM: A structured authoritative transcript delegates durable Compact regardless of whether

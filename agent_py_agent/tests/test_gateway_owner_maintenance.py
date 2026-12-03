@@ -754,7 +754,6 @@ def test_fw41r2_cold_start_settled_sweep_discovers_and_reclaims_ordinary_local_u
         assert provider_proc.poll() is None
 
         visited: list[tuple[str, str | None]] = []
-        events: list[tuple[str, dict[str, object]]] = []
         real_freeze = gateway_process.freeze_settled_leftover_processes
 
         def _spy_freeze(owner_home: str | Path, **kwargs):
@@ -764,31 +763,27 @@ def test_fw41r2_cold_start_settled_sweep_discovers_and_reclaims_ordinary_local_u
         state: dict[str, object] = {}
         with (
             patch("agent_py_agent.cli.gateway_process.freeze_settled_leftover_processes", side_effect=_spy_freeze),
-            patch(
-                "agent_py_agent.cli.gateway_process.log_gateway_event",
-                side_effect=lambda _a, name, event_data: events.append((name, event_data)),
-            ),
         ):
             assert gateway_process.run_cold_start_settled_sweep_step(
                 agent, state, ttl_seconds=300, max_owners_per_tick=2, slice_ms=0,
             ) is False
             assert len(visited) == 2
-            assert events == []
+            assert "sweep_summary" not in state
             assert gateway_process.run_cold_start_settled_sweep_step(
                 agent, state, ttl_seconds=300, max_owners_per_tick=2, slice_ms=0,
             ) is True
 
         assert visited == expected_targets
         assert state["done"] is True
-        assert len(events) == 1
-        assert events[0][0] == "gateway_settled_background_sweep"
-        assert events[0][1]["ttl_seconds"] == 300
-        assert events[0][1]["active"] == 1
-        assert events[0][1]["settled"] == 2
-        assert events[0][1]["stopped"] == 2
-        assert events[0][1]["unknown"] == 1
-        assert events[0][1]["stop_failed"] == 0
-        assert events[0][1]["errors"] == []
+        summary = state["sweep_summary"]
+        assert summary["ttl_seconds"] == 300
+        assert summary["active"] == 1
+        assert summary["settled"] == 2
+        assert summary["stopped"] == 2
+        assert summary["unknown"] == 1
+        assert summary["stop_failed"] == 0
+        assert summary["errors"] == []
+
 
         alice_proc.wait(timeout=5)
         provider_proc.wait(timeout=5)

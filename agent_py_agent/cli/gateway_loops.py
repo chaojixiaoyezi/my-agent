@@ -39,6 +39,7 @@ from ..agent.common.fast_time import utc_now_iso
 from ..agent.concurrency import DurableDaemonThreadPoolExecutor
 from ..agent.concurrency.daemon_executor import gateway_worker_idle_timeout
 from ..agent.concurrency.wake_event import WakeableEvent
+from ..agent.contracts.diagnostics import redact_diagnostic_text
 from ..agent.conversation import (
     BackgroundMainAgentRuntime,
     BackgroundMainAgentScheduler,
@@ -56,7 +57,6 @@ from ..agent.gateway_parts import (
     gateway_queue_ages,
     gateway_request_counts,
     hang_diagnostics,
-    log_gateway_event,
     write_json_file,
 )
 from ..agent.gateway_parts.input_delivery_service import (
@@ -93,7 +93,6 @@ from ..agent.gateway_parts.request_worker import (
     terminalize_unhandled_claimed_gateway_request,
 )
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
-from ..agent.ingestion.continuous_monitor import recover_active_audit_harvesters
 from ..agent.observability.concurrency_metrics import background_tick_inflight
 from ..agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
 from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
@@ -127,7 +126,13 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home_location,
 )
 from .gateway_lane_retry import BackgroundLaneRetry
-from .gateway_loop_backoff import IdleBackoff, LaneContinue, LaneIdle, LoopErrorBackoff
+from .gateway_loop_backoff import (
+    GATEWAY_IDLE_BACKOFF_JITTER_PERCENT,
+    IdleBackoff,
+    LaneContinue,
+    LaneIdle,
+    LoopErrorBackoff,
+)
 from .models import GatewayRunContext
 
 if TYPE_CHECKING:
@@ -231,7 +236,7 @@ def _gateway_agent_from_context(context: GatewayRunContext) -> SimpleAgent:
 
 # LLM: 派发线程主体。tick 里任何 Exception（含错误打印本身失败）都由 _guarded_dispatch_tick 接住，线程只随 stop_event
 #   退出；派发者构造/关闭失败与 BaseException 逃逸都经 _record_request_loop_exit 留下结构化退出事实（loop_health +
-#   打印 + gateway 事件），Exception 按原语义吞掉返回，BaseException 原样上抛。2026-09-28 生产事故：磁盘写满时 print 抛
+#   打印），Exception 按原语义吞掉返回，BaseException 原样上抛。2026-09-28 生产事故：磁盘写满时 print 抛
 #   OSError 逃出 tick 的 except 块，while 外没有兜底，派发线程静默退出，pending 堆了一下午没人处理。改动须同步
 #   test_gateway_dispatcher_resilience.py。
 def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_event: threading.Event) -> None:
@@ -283,6 +288,10 @@ def _gateway_request_loop(context: GatewayRunContext, paths: GatewayPaths, stop_
     except BaseException as exc:
         _record_request_loop_exit(context, stage, exc)
         raise
+    finally:
+        startup = getattr(context, "startup_recovery", None)
+        if startup is not None:
+            startup.scan.close()
     _record_request_loop_exit(context, stage, None)
 
 
@@ -473,8 +482,7 @@ def _run_loop_with_backoff(stop_event: threading.Event, tick: Callable[[], objec
         stop_event.wait(site.interval)
 
 
-# LLM: 退出事实三处落：loop_health（内存，/status 与心跳可见）、错误打印（不会抛）、gateway 事件（log_gateway_event
-#   自吞异常）。正常停止只记账本，不打印不发事件。
+# LLM: 非正常退出记入 loop_health（/status 与心跳可见）和容错诊断输出；正常停止只更新健康账本。
 # 函数用途: 派发线程退出时记录结构化事实，stage 说明退在构造、运行还是关闭阶段。
 def _record_request_loop_exit(context: GatewayRunContext, stage: str, error: BaseException | None) -> None:
     if (diagnostics := getattr(context, "exec_diagnostics", None)) is not None:
@@ -483,11 +491,6 @@ def _record_request_loop_exit(context: GatewayRunContext, stage: str, error: Bas
     if error is None:
         return
     _print_gateway_loop_error(stage, "dispatcher", error)
-    log_gateway_event(
-        getattr(context, "agent", None),
-        "gateway_request_loop_exited",
-        {"status": "exited", "pid": os.getpid(), "stage": stage, **loop_health.snapshot()},
-    )
 
 
 def _commit_gateway_background(control, operation, *, owner, watermark=None):
@@ -1222,7 +1225,7 @@ class _DispatcherMaintenanceLanes:
                     wait = self._ready_wait_after_step(wait, cadence, poll, idle)
                 deferred_ready = (
                     site is _READY_INDEX_SITE
-                    and getattr(self._dispatcher, "_ready_index_deferral_streak", 0) > 0
+                    and getattr(self._dispatcher, "_ready_index_waiting_on_contention", False)
                 )
                 if deferred_ready:
                     # 争用推迟后必须真正等完短暂退避窗口，避免 _ready_wake 立刻零毫秒唤醒再次撞锁。
@@ -1319,24 +1322,31 @@ def _runnable_gateway_worker_limits(
     return running, min(limits.user_inflight, running)
 
 
-# 函数用途: 区分就绪索引非阻塞争用（共享线程锁忙 / EBUSY / SQLITE_BUSY / SQLITE_LOCKED）与真实存储故障。
-def _is_ready_index_contention_deferral(exc: BaseException) -> bool:
-    import errno
-    import sqlite3
-
-    from ..agent.gateway_parts.recovery_pending_index import ProjectionReadUnavailableError
-    from ..agent.io.sqlite_connection import sqlite_error_details
-
-    if isinstance(exc, BlockingIOError):
-        return exc.errno in (None, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY)
-    if isinstance(exc, sqlite3.OperationalError):
-        code = getattr(exc, "sqlite_errorcode", None)
-        if type(code) is int and (code & 255) in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
-            return True
-        return sqlite_error_details(exc).get("category") in {"busy", "locked"}
-    if isinstance(exc, ProjectionReadUnavailableError) and exc.__cause__ is not None:
-        return _is_ready_index_contention_deferral(exc.__cause__)
-    return False
+def _report_processing_recovery_failures(load_errors: list[dict]) -> None:
+    """输出有限的恢复诊断，锁忙由原游标延后处理。"""
+    error_count = 0
+    rows = []
+    for report in load_errors:
+        if report.get("error_type") in {"BlockingIOError", "GatewayLockDeadlineExpired", "InterruptedError"}:
+            continue
+        error_count += 1
+        if len(rows) >= 3:
+            continue
+        row = {
+            key: redact_diagnostic_text(value[:256])
+            for key in ("error_type", "error_code", "category", "reason", "effect_outcome", "next_action", "context")
+            if isinstance(value := report.get(key), str) and value
+        }
+        if isinstance(report.get("path"), str):
+            row["request_file"] = redact_diagnostic_text(Path(report["path"]).name[:96])
+        rows.append(row)
+    if rows:
+        try:
+            print("[gateway-processing-recovery] " + hot_json.dumps(
+                {"error_count": error_count, "errors": rows}, ensure_ascii=False, sort_keys=True,
+            ), file=sys.stderr, flush=True)
+        except Exception as exc:
+            loop_health.note_print_failure("gateway.recovery.processing", exc)
 
 
 class _RequestDispatcher:
@@ -1421,7 +1431,9 @@ class _RequestDispatcher:
         self._future_gate = threading.Lock()
         self._scan_gate = GatewayInboxScanGate()
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
-        self._processing_recovery_scan = ProcessingRecoveryScan()
+        self._startup_processing_recovery = getattr(context, "startup_recovery", None)
+        startup = self._startup_processing_recovery
+        self._processing_recovery_scan = startup.scan if startup is not None else ProcessingRecoveryScan()
         self._history_wait = _GatewayHistoryWaitSweep()
         self._next_input_reconcile_at = 0.0
         self._next_terminal_projection_at = 0.0
@@ -1672,14 +1684,14 @@ class _RequestDispatcher:
         self._stop_retry_at = time.monotonic() + delay if delay else 0.0
         return delay if delay else result[0]
 
-    # 函数用途: 构造与周期恢复扫描同口径的恢复上下文（本 dispatcher 的准入门，非启动）。
-    def _recovery_context(self):
+    def _recovery_context(self, *, startup=False, planned_restart=False):
         from ..agent.gateway_parts.recovery import _non_negative_int, _RecoveryContext
 
         config = self.bootstrap_agent.config
         return _RecoveryContext(
             time.time(), _non_negative_int(config.gateway_request_max_attempts, default=1),
-            max(1, int(config.gateway_processing_timeout_seconds or 1)), False, self.bootstrap_agent, None,
+            max(1, int(config.gateway_processing_timeout_seconds or 1)), startup, self.bootstrap_agent, None,
+            planned_restart=planned_restart,
         )
 
     # 函数用途: 终态投影车道的一步，空转时沿原倍增间隔放慢。
@@ -1715,26 +1727,29 @@ class _RequestDispatcher:
         try:
             if not receipt_dir.is_dir():
                 return True
-            return RecoveryPendingIndex(self.paths.root).settled("receipt", receipt_dir)
+            return RecoveryPendingIndex(self.paths.root, blocking=False).settled("receipt", receipt_dir)
         except Exception:
             return False
 
-    # LLM: S4-5d：本片由 reconcile_ready_slice 的 on_settled 证明“无脏、无陈旧提示、发现已覆盖当前目录戳、审计未到期”且段没
-    #   失败时声明空载，下一笔到期取审计时刻（30 s 审计从不推迟）。写入来源：本进程确认失败/搬运未登记经脏行钩子、派发侧
-    #   R5-F04：首次预期非阻塞争用（共享文件线程锁忙 / EBUSY / SQLITE_BUSY）记入 loop_deferral_counts 并按原轮询节拍
-    #   重试，不刷 [gateway-loop-error]；连续争用或非争用异常仍走 _run_segment 记错与退避。
-    # 函数用途: 就绪索引车道的一步：补偿一片就绪索引，证明本域无事时进入空载退避。
     def _ready_index_lane_step(self, stale_names: tuple[str, ...]) -> float:
+        """推进一片就绪索引；写者释放锁后按已分类的争用证据退避。"""
         from ..agent.gateway_parts.request_event_hub import hub_for_paths, notify_dispatch_ready
         from ..agent.gateway_parts.request_ready_index import (
-            enqueue_coalesced_ready_names,
+            ReadyReconcileDeferral,
             reconcile_ready_slice,
         )
         from ..agent.gateway_parts.request_worker import record_discovered_ready_retry
 
         backoff = self.__dict__.setdefault("_ready_index_backoff", LoopErrorBackoff())
+        poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
+        contention_backoff = self.__dict__.setdefault(
+            "_ready_index_contention_backoff", LoopErrorBackoff(base_seconds=poll),
+        )
+        config = getattr(getattr(self, "bootstrap_agent", None), "config", None)
+        slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        deadline = time.monotonic() + slice_ms / 1000
         incomplete = False
-        deferred_busy = False
+        deferred: list[ReadyReconcileDeferral] = []
         settled: list[float] = []
 
         def mark_published() -> None:
@@ -1744,36 +1759,34 @@ class _RequestDispatcher:
                 hub.publish(("dispatch",), "ready", "", {})
 
         def maintain() -> None:
-            nonlocal incomplete, deferred_busy
-            if self.paths.inbox.is_dir():
-                try:
-                    incomplete = reconcile_ready_slice(
-                        self.paths.inbox, stale_names=stale_names, on_change=mark_published,
-                        on_ready=lambda: notify_dispatch_ready(self.paths),
-                        discovered_future=lambda path, payload: record_discovered_ready_retry(self.paths, path, payload),
-                        on_settled=settled.append,
-                    )
-                except Exception as exc:
-                    streak = int(self.__dict__.get("_ready_index_deferral_streak", 0))
-                    is_contention = _is_ready_index_contention_deferral(exc)
-                    if is_contention and streak == 0 and backoff.consecutive_failures == 0:
-                        self._ready_index_deferral_streak = 1
-                        deferred_busy = True
-                        loop_health.note_loop_deferral(_READY_INDEX_SITE.loop)
-                        if stale_names:
-                            enqueue_coalesced_ready_names(self.paths.inbox, stale_names, wake=False)
-                        return
-                    self._ready_index_deferral_streak = streak + 1 if is_contention else 0
-                    # S1-6（V2-W8a）：与历史修复段同样挂上脱敏的存储类、阶段与连续失败次数；分类与退避不变。
-                    _annotate_segment_failure(exc, phase="ready_index_reconcile",
-                                              attempt=backoff.consecutive_failures + 1)
-                    raise
-                self._ready_index_deferral_streak = 0
+            nonlocal incomplete
+            if not self.paths.inbox.is_dir():
+                return
+            try:
+                incomplete = reconcile_ready_slice(
+                    self.paths.inbox, stale_names=stale_names, on_change=mark_published,
+                    on_ready=lambda: notify_dispatch_ready(self.paths),
+                    discovered_future=lambda path, payload: record_discovered_ready_retry(
+                        self.paths, path, payload, deadline=deadline,
+                    ),
+                    on_settled=settled.append, deadline=deadline, on_deferred=deferred.append,
+                )
+            except Exception as exc:
+                _annotate_segment_failure(exc, phase="ready_index_reconcile",
+                                          attempt=backoff.consecutive_failures + 1)
+                raise
 
         delay = self._run_segment(_READY_INDEX_SITE, backoff, maintain, lane=True)
-        if deferred_busy:
-            return GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
-        cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
+        contention = any(fact.reason == "contention" for fact in deferred)
+        self._ready_index_waiting_on_contention = contention
+        if contention:
+            loop_health.note_loop_deferral(_READY_INDEX_SITE.loop)
+            contention_backoff.record_failure("ready_index_contention")
+            jitter = 1.0 - random.random() * GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100.0
+            return max(delay, poll, contention_backoff.delay() * jitter)
+        if not deferred:
+            contention_backoff.record_success()
+        cadence = poll if incomplete else random.uniform(0.60, 0.80)
         if not delay and settled and not incomplete and not stale_names:
             return LaneIdle(cadence, max(0.0, settled[-1] - time.time()))
         return max(cadence, delay)
@@ -1884,30 +1897,54 @@ class _RequestDispatcher:
         return evaluate_closing_deadlines(self.paths, self.bootstrap_agent, now=time.time())
 
     def _recover_once(self) -> None:
+        startup = getattr(self, "_startup_processing_recovery", None)
+        is_startup = startup is not None and startup.pending
+        if is_startup:
+            if not startup.ready_callback.done():
+                self._recover_throttle.continue_scan()
+                return
+            if not self._processing_recovery_scan.more:
+                # 完成状态由随后的一拍提交，避免叠加到已用完的扫描片预算。
+                startup.ready_callback.result()()
+                startup.pending = False
+                return
         config = self.bootstrap_agent.config
-        recover_gateway_processing_slice(
-            self.paths, self._processing_recovery_scan, self._recovery_context(),
+        report = recover_gateway_processing_slice(
+            self.paths, self._processing_recovery_scan,
+            self._recovery_context(startup=True, planned_restart=startup.planned_restart)
+            if is_startup else self._recovery_context(),
             limit=getattr(config, "retention_scan_slice_entries", AgentConfig.retention_scan_slice_entries),
             slice_ms=getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
         )
-        if self._processing_recovery_scan.more:
-            self._recover_throttle.continue_scan()
-
+        _report_processing_recovery_failures(report.load_errors)
+        if is_startup:
+            startup.requeued += report.summary["requeued"]
+            startup.failed += report.summary["failed"]
+        if is_startup or self._processing_recovery_scan.more:
+            delay = self._processing_recovery_scan.confirmation_delay()
+            if delay is None:
+                self._recover_throttle.continue_scan()
+            else:
+                self._recover_throttle.continue_scan(delay)
 
     # 满页表示仍有待核积压，启动完整核对后沿原游标继续扫描。
     def _project_terminals_once(self) -> None:
         from ..agent.io.readonly_sqlite import ProjectionReadUnavailableError
 
+        config = getattr(getattr(self, "bootstrap_agent", None), "config", None)
+        slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
+        deadline = time.monotonic() + slice_ms / 1000
         startup, self._terminal_projection_startup = self._terminal_projection_startup, False
         limit, self._projection_page_full = 16, True
+        self._projection_page_deferred = True
         page: dict = {}
         try:
             projected, errors = repair_gateway_terminal_projections(
                 self.paths, agent=self.bootstrap_agent, limit=limit, full_scan=startup,
-                page_report=page,
-                slice_ms=getattr(self.bootstrap_agent.config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms),
+                page_report=page, slice_ms=slice_ms, deadline=deadline,
             )
             self._projection_busy_deferral_streak = 0
+            self._terminal_projection_startup = startup and bool(page.get("discovery_pending"))
         except BlockingIOError:
             # 忙时不覆盖游标、不占用写者；下一拍仍沿原责任处理。
             self._terminal_projection_startup = startup
@@ -1935,6 +1972,9 @@ class _RequestDispatcher:
         # 本拍未满一页：现存待结算条目已全部看过一遍；只有积压追平中才会满页。S5-1c：满页按本拍领取的待核页条数算（含只需确认
         #   的行），积压只剩“确认即可”的行时也保持平常节拍；替身没回报页条数时沿用处理数。
         self._projection_page_full = max(projected + len(errors), int(page.get("selected") or 0)) >= limit
+        self._projection_page_deferred = bool(
+            page.get("budget_exhausted") or page.get("scan_pending") or time.monotonic() >= deadline
+        )
 
     # LLM: 终态投影是兜底（正常完成路径自己写投影）。终态目录自上一拍无增删且本拍未满一页时，剩下的只是上一拍已试过、
     #   仍无法结算的同一批（如前台恢复交接未完成），按空载退避（S4-5：独立于错误退避，不再把健康的空转记成失败）
@@ -1948,6 +1988,10 @@ class _RequestDispatcher:
         from ..agent.gateway_parts.recovery import _terminal_directory_stamp
 
         idle = self.__dict__.setdefault("_projection_idle_backoff", IdleBackoff())
+        if self.__dict__.get("_projection_page_deferred", False):
+            self._projection_progress = None
+            idle.reset()
+            return 0.0
         stamp = _terminal_directory_stamp(self.paths.terminal)
         same_directory = stamp is not None and stamp == self.__dict__.get("_projection_stamp")
         page_full = self.__dict__.get("_projection_page_full", True)
@@ -1986,12 +2030,9 @@ class _RequestDispatcher:
         max_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
         deadline = time.monotonic() + max_ms / 1000
 
-        def yield_input_slice():
-            return (time.monotonic() >= deadline
-                    or yield_to_dispatch and self._inbox_changed_since_tick_start())
-
         summary = reconcile_gateway_input_receipts(
-            self.paths, self.bootstrap_agent, limit=min(64, entries), should_yield=yield_input_slice,
+            self.paths, self.bootstrap_agent, limit=min(64, entries), deadline=deadline,
+            should_yield=self._inbox_changed_since_tick_start if yield_to_dispatch else None,
         )
         raise_if_input_reconcile_unsettled(summary)
         return summary
@@ -3640,12 +3681,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._wake_rescan_interval = float(getattr(self._base_agent.config, "background_owner_wake_rescan_seconds", BACKGROUND_OWNER_WAKE_RESCAN_SECONDS))
         self._next_wake_rescan_at = 0.0
         self._wake_discovery_cursor: OwnerWakeCursor | None = None
-        # Named Audit harvesters live inside the Gateway process. A clean
-        # restart reacquires only sources whose exact persisted parent Audit is
-        # still active. Ordinary turn-scoped watches never gain background
-        # authority merely because an old state file remains on disk.
-        self._watch_recovery_interval = 15.0
-        self._next_watch_recovery_at = 0.0
         # 后台记忆策展唤醒:节流扫描 + 独立 in-flight 去重(见 _run_due_curators)。
         self._next_curator_run_at = 0.0
         self._curator_async_enabled = True
@@ -3752,10 +3787,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 now = time.monotonic()
                 phases["sync"] = round(max(0.0, (now - cursor) * 1000))
                 cursor = now
-                self._recover_active_watch_harvesters()
-                now = time.monotonic()
-                phases["watch"] = round(max(0.0, (now - cursor) * 1000))
-                cursor = now
                 self._run_due_curators()
                 now = time.monotonic()
                 phases["curators"] = round(max(0.0, (now - cursor) * 1000))
@@ -3784,7 +3815,7 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 )
         if not reports:
             return False
-        _record_background_main_reports(self._base_agent, reports)
+        _record_background_main_reports(reports)
         return True
 
     # LLM: Gateway后台维护；沿原owner实例、配额、停机与future生命周期，不建立第二任务账，联测维护拍。
@@ -3937,68 +3968,6 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
                 self._owner_schedulers[key] = _build_background_scheduler(scoped_agent, self._channels)
-
-    # LLM: 盯守恢复只检查硬事实所有者代理，因为持久活动盯守本身就是登记表硬事实，仅有记忆整理的所有者不可能拥有它。
-    # 函数用途: 为当前确有盯守任务的 owner 恢复采集器，不唤醒纯记忆 owner。
-    def _recover_active_watch_harvesters(self, *, now: float | None = None) -> int:
-        """Reacquire active named-Audit collectors for active owner lanes.
-
-        The persisted cursor and cross-process lease remain authoritative.
-        Repeated calls are idempotent: a live local collector is reused, a live
-        foreign lease is left alone, and an expired lease is safely taken over.
-        """
-        current = time.monotonic() if now is None else float(now)
-        next_due = float(getattr(self, "_next_watch_recovery_at", 0.0) or 0.0)
-        if current < next_due:
-            return 0
-        interval = max(
-            1.0,
-            float(getattr(self, "_watch_recovery_interval", 15.0) or 15.0),
-        )
-        self._next_watch_recovery_at = current + interval
-        hard_snapshot = getattr(getattr(self, "_registry", None), "hard_snapshot", None)
-        if getattr(self, "_managed_owner_pool", None) is None and (
-            getattr(self, "_owner_pool", None) is not None
-            or (callable(hard_snapshot) and hard_snapshot())
-        ):
-            self._ensure_managed_owner_pool()
-        entries: list[tuple[object, object | None]] = [(self._base_agent, None)]
-        seen_agent_ids = {id(self._base_agent)}
-        for pool in _iter_loaded_owner_pools(self):
-            try:
-                for scoped in pool.hard_agents():
-                    if id(scoped) not in seen_agent_ids:
-                        seen_agent_ids.add(id(scoped))
-                        entries.append((scoped, pool))
-            except Exception as exc:
-                _print_gateway_loop_error(
-                    "gateway_watch_recovery.owner_pool",
-                    "watch-recovery",
-                    exc,
-                )
-        ensured = 0
-        seen: set[str] = set()
-        for agent, source_pool in entries:
-            owner_home = str(
-                getattr(getattr(agent, "home_paths", None), "owner_home_dir", "")
-                or ""
-            ).strip()
-            if not owner_home or owner_home in seen:
-                continue
-            seen.add(owner_home)
-            try:
-                with ExitStack() as stack:
-                    pin = getattr(source_pool, "pin", None) if source_pool is not None else None
-                    if callable(pin):
-                        stack.enter_context(pin(agent, touch=False))
-                    ensured += recover_active_audit_harvesters(agent)
-            except Exception as exc:
-                _print_gateway_loop_error(
-                    "gateway_watch_recovery.owner",
-                    owner_home,
-                    exc,
-                )
-        return ensured
 
     # LLM: 完成回收不受新任务节流影响；记忆策展与自学习都关闭时不得创建软 owner，运行中的 future 仍按原合同结束。
     #   自学习开启时即使 memory_curator_enabled=false 也要运转本车道，自动总结 Skill 请求才会被处理。
@@ -4857,10 +4826,28 @@ def _run_skill_learning(agent: object, label: str) -> None:
     try:
         if model_unavailable:
             has_maint = getattr(learning, "has_maintenance_work", None)
-            if callable(has_maint) and has_maint():
-                run_pending(maintenance_only=True)
-            return
-        run_pending()
+            if not callable(has_maint) or not has_maint():
+                return
+            result = run_pending(maintenance_only=True)
+        else:
+            result = run_pending()
+        status = getattr(result, "status", "")
+        code = getattr(result, "code", "")
+        if status in {"failed", "quarantined"} or code == "SKILL_PROPOSAL_SOURCE_UNREADABLE":
+            exc = RuntimeError(code)
+            exc._gateway_segment_detail = {
+                "status": status,
+                "code": code,
+                "request_key": getattr(result, "request_key", ""),
+                "reason": getattr(result, "reason", ""),
+                "effect_outcome": getattr(result, "effect_outcome", "") or "unknown",
+                "next_action": (
+                    "核对本键的原候选存储。修复后学习车道会按原请求进度恢复。"
+                    if code == "SKILL_PROPOSAL_SOURCE_UNREADABLE"
+                    else "按错误码与原请求回执核对状态后再处理。"
+                ),
+            }
+            _print_gateway_loop_error("gateway_skill_learning.iteration", label, exc)
     except Exception as exc:
         _print_gateway_loop_error("gateway_skill_learning.iteration", label, exc)
 
@@ -5979,17 +5966,13 @@ def _provider_supply_activity(summary: dict[str, object]) -> bool:
 # LLM: 后台报告日志是事后排障的唯一入口，必须带上真实投递结果、唤醒确认和正文引用；
 # 只打印 reason/task/thread 会让“答复到底有没有出去”无法从日志复原。
 # 函数用途: 记录每条后台主代理报告的结构化投递事实。
-def _record_background_main_reports(agent: SimpleAgent, reports: list[object]) -> None:
+def _record_background_main_reports(reports: list[object]) -> None:
     for report in reports:
         response = str(getattr(report, "response", "") or "")
         payload = {
-            "status": "background_reported",
             "thread_id": str(getattr(report, "thread_id", "") or ""),
             "task_id": str(getattr(report, "task_id", "") or ""),
             "reason": str(getattr(report, "reason", "") or ""),
-            "route_channel": str(getattr(report, "route_channel", "") or ""),
-            "route_target": str(getattr(report, "route_target", "") or ""),
-            "created_at": float(getattr(report, "created_at", 0.0) or 0.0),
             "delivery_status": str(getattr(report, "delivery_status", "") or ""),
             "delivery_reason": str(getattr(report, "delivery_reason", "") or ""),
             "wake_handled": bool(getattr(report, "wake_handled", False)),
@@ -5999,13 +5982,13 @@ def _record_background_main_reports(agent: SimpleAgent, reports: list[object]) -
             "response_chars": len(response),
             "task_status": str(getattr(report, "task_status", "") or ""),
         }
-        log_gateway_event(agent, "gateway_background_main_reported", payload)
         print(
             "[gateway-background-main] "
-            f"reason={payload['reason']} task={payload['task_id']} thread={payload['thread_id']} "
-            f"delivery={payload['delivery_status']} commit={payload['commit_kind']} "
-            f"route={payload['route_ownership']} wake_handled={payload['wake_handled']} "
-            f"chars={payload['response_chars']}",
+            f"reason={redact_diagnostic_text(payload['reason'][:96])!r} task={redact_diagnostic_text(payload['task_id'][:96])!r} thread={redact_diagnostic_text(payload['thread_id'][:96])!r} "
+            f"delivery={redact_diagnostic_text(payload['delivery_status'][:96])!r} delivery_reason={redact_diagnostic_text(payload['delivery_reason'][:96])!r} "
+            f"commit={redact_diagnostic_text(payload['commit_kind'][:96])!r} message={redact_diagnostic_text(payload['message_id'][:96])!r} "
+            f"route={redact_diagnostic_text(payload['route_ownership'][:96])!r} wake_handled={payload['wake_handled']} "
+            f"task_status={redact_diagnostic_text(payload['task_status'][:96])!r} chars={payload['response_chars']}",
             flush=True,
         )
 
@@ -6096,9 +6079,9 @@ class _RecoverThrottle:
     def remaining(self) -> float:
         return max(0.0, self._next_at - time.monotonic())
 
-    def continue_scan(self) -> None:
+    def continue_scan(self, delay: float = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS) -> None:
         """已有目录页待读取时复用正常派发间隔，整轮结束后恢复租约扫描节奏。"""
-        self._next_at = min(self._next_at, time.monotonic() + GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)
+        self._next_at = min(self._next_at, time.monotonic() + delay)
 
 
 # LLM: 心跳文件写入循环：节奏是 lease_service.GATEWAY_HEARTBEAT_INTERVAL_SECONDS（至少 1 秒），写失败只记日志不退出；
@@ -6146,11 +6129,11 @@ def _write_gateway_heartbeat(
     snapshot = loop_health.snapshot()
     health = evaluate_dispatcher_stall(snapshot, pending_count=counts.get("pending", 0))
     if loop_health.note_dispatcher_stall(bool(health["dispatcher_stalled"]) and status == "running"):
-        _record_dispatcher_stall(paths, agent, health)
+        _record_dispatcher_stall(paths, health)
     # 后台主循环卡死探测（仿派发线程）：60-TUI 实测后台主循环冻结 41 分钟没有任何告警或栈。
     background = evaluate_background_main_stall(snapshot)
     if loop_health.note_background_main_stall(bool(background["background_main_stalled"]) and status == "running"):
-        _record_background_main_stall(paths, agent, background, snapshot.get("background_main_thread_ident"))
+        _record_background_main_stall(paths, background, snapshot.get("background_main_thread_ident"))
     from ..agent.gateway_parts.daemon_metadata import build_process_identity
     from ..agent.gateway_parts.io import gateway_lock_writers_drained
 
@@ -6183,8 +6166,8 @@ def _write_gateway_heartbeat(
 
 
 # LLM: 只采集本进程且禁发信号，避免抢占原SIGUSR1；原健康结果不因磁盘/诊断异常而变成功或停止发布。
-# 函数用途: 为首次派发卡死保存私有栈、内核事实及Gateway事件和文本日志。
-def _record_dispatcher_stall(paths, agent, health):
+# 函数用途: 为首次派发卡死保存私有栈、内核事实及文本日志。
+def _record_dispatcher_stall(paths, health):
     reason = health["dispatcher_stall_reason"]
     try:
         facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=reason, send_sigusr1=False,
@@ -6198,16 +6181,12 @@ def _record_dispatcher_stall(paths, agent, health):
             handle.write(line.encode("utf-8"))
     except Exception as exc:
         _print_gateway_loop_error("gateway.dispatcher.stall_log", "heartbeat", exc)
-    try:
-        log_gateway_event(agent, "gateway_dispatcher_stalled", payload)
-    except Exception as exc:
-        _print_gateway_loop_error("gateway.dispatcher.stall_event", "heartbeat", exc)
 
 
 
-# LLM: 与派发卡死同一套落点：专用转储文件先写卡住的后台主线程栈，gateway.log 只记一行结构化摘要，再发事件。
+# LLM: 与派发卡死同一套落点：专用转储文件先写卡住的后台主线程栈，gateway.log 只记一行结构化摘要。
 # 函数用途: 记录一次后台主循环卡死 episode 的诊断。
-def _record_background_main_stall(paths, agent, health, thread_ident):
+def _record_background_main_stall(paths, health, thread_ident):
     reason = health["background_main_stall_reason"]
     try:
         facts = hang_diagnostics.capture_gateway_hang_facts(paths, os.getpid(), stage=f"background_main_{reason}",
@@ -6221,10 +6200,6 @@ def _record_background_main_stall(paths, agent, health, thread_ident):
             handle.write(line.encode("utf-8"))
     except Exception as exc:
         _print_gateway_loop_error("gateway.background_main.stall_log", "heartbeat", exc)
-    try:
-        log_gateway_event(agent, "gateway_background_main_stalled", payload)
-    except Exception as exc:
-        _print_gateway_loop_error("gateway.background_main.stall_event", "heartbeat", exc)
 
 
 def _commit_gateway_heartbeat(paths: GatewayPaths, payload: dict) -> None:

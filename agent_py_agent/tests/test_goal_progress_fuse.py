@@ -1,6 +1,10 @@
 from __future__ import annotations
 
+import json
+from pathlib import Path
 from types import SimpleNamespace
+
+import pytest
 
 from agent_py_agent.agent.conversation.goal_progress_fuse import (
     FUSE_METADATA_KEY,
@@ -11,6 +15,7 @@ from agent_py_agent.agent.conversation.goal_progress_fuse import (
     queue_goal_no_progress_notice,
     reset_goal_progress_fuse,
     slice_has_progress,
+    slice_progress_evidence,
 )
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
@@ -29,6 +34,203 @@ def _goal_store(tmp_path):
         {"thread_id": thread.thread_id, "task_id": goal.task_id, "goal": goal.objective, "status": "active"}
     )
     return store, thread, goal
+
+
+@pytest.mark.parametrize(("unlimited", "status_changes", "idle_counts"), [
+    (False, False, [0, 1, 2, 3]),
+    (True, False, [0, 0, 0, 0, 0, 0]),
+    (False, True, [0, 1, 0, 1, 2, 3]),
+])
+def test_archived_process_status_keeps_persisted_goal_fuse_progress_stable(
+    tmp_path, monkeypatch, unlimited, status_changes, idle_counts,
+):
+    from agent_py_agent.agent.action_protocol import RunScope
+    from agent_py_agent.agent.agent_core.tool_call_archive_record import (
+        archive_tool_call_record,
+        archive_tool_output_projection,
+    )
+    from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallRecordParams
+    from agent_py_agent.agent.conversation.background_execution import (
+        collect_background_execution_result,
+    )
+    from agent_py_agent.agent.conversation.runtime import _frozen_goal_slice_report_fields
+    from agent_py_agent.agent.conversation.store import ConversationStore
+    from agent_py_agent.agent.tooling.executor import ToolExecutor, ToolExecutorRequest
+    from agent_py_agent.agent.tooling.process_registry import BackgroundProcess, process_registry
+    from agent_py_agent.agent.tooling.process_sessions import ProcessSessionTool
+    from agent_py_agent.tests._tool_runtime_harness import (
+        canonical_test_call,
+        runtime_snapshot_for_tools,
+    )
+
+    store, thread, goal = _goal_store(tmp_path)
+    tool = ProcessSessionTool(owner_scope_root=tmp_path, workspace_root=tmp_path)
+    snapshot = runtime_snapshot_for_tools({"process_session": tool})
+    config = AgentConfig()
+    idle_limit = 0 if unlimited else config.goal_continuation_idle_limit
+    agent = SimpleNamespace(root=tmp_path, config=config, tools=SimpleNamespace(runtime_snapshot=lambda: snapshot))
+    log = tmp_path / "process.log"
+    log.write_text("log line\n" * 1000, encoding="utf-8")
+    process = BackgroundProcess("bg-goal", "fixture command", 0, 0, output_file=str(log))
+    sample = process.to_summary(include_output=True)
+    monkeypatch.setattr(process_registry, "status", lambda session_id, scope, root: dict(sample))
+    args = {"action": "status", "session_id": process.session_id}
+    signal = SimpleNamespace(metadata={WAKE_SNAPSHOT_KEY: goal_progress_snapshot(goal, "active")})
+    samples = []
+    for tick in range(6):
+        sample["uptime_seconds"] = tick
+        if status_changes and tick == 2:
+            sample.update(status="exited", exit_code=0)
+        call = canonical_test_call(snapshot, "process_session", args, call_id=f"call-{tick}", attempt_id=f"attempt-{tick}")
+        scope = RunScope(request_id=f"request-{tick}", attempt_id=call.attempt_id, run_id=call.run_id,
+                         owner_id="test-owner", session_id=thread.thread_id, root_task_id=goal.task_id,
+                         task_id=goal.task_id)
+        params = SimpleNamespace(run_id=call.run_id, request_id=scope.request_id, task_id=goal.task_id,
+                                 task_attributes={}, tool_runtime_snapshot=snapshot, run_scope=scope)
+        execution = ToolExecutor().execute(ToolExecutorRequest(
+            call, snapshot, tmp_path, owner_scope_root=str(tmp_path), operation_store_required=False,
+            trusted_run_context={"run_scope": scope.to_dict()},
+            output_archiver=lambda call, outcome: archive_tool_output_projection(agent, params, call, outcome),
+        ))
+        result = execution.result
+        assert result.ok and result.handler_executed, result.output
+        assert result.output_trust == "external_data"
+        row = archive_tool_call_record(agent, ToolCallRecordParams(params, 1, 0, execution.call, result))
+        assert row["output_externalized"] and Path(row["output_path"]).is_file()
+        collected = collect_background_execution_result(agent, SimpleNamespace(archive_tool_calls=[row]), {},
+                                                        observe_goal_tools=True)
+        # 冻结报告经过序列化，并用新 Store 读取上一片的实际落盘状态。
+        frozen = json.loads(json.dumps({
+            "tool_call_count": collected.tool_call_count, "tool_success_count": collected.tool_success_count,
+            "material_progress_count": collected.material_progress_count, "goal_tool_progress": collected.goal_tool_progress,
+        }))
+        report = SimpleNamespace(**_frozen_goal_slice_report_fields(frozen))
+        store = ConversationStore(store.storage.root)
+        current = store.goals.load(thread.thread_id, goal_id=goal.goal_id)
+        evidence = slice_progress_evidence(signal, report, current, "active")
+        updated, tripped = store.goals.record_continuation_fuse({
+            "thread_id": thread.thread_id, "goal_id": goal.goal_id, "task_id": goal.task_id,
+            "wake_signal_id": f"process-wake-{tick}", "idle_limit": idle_limit,
+            "progressed": evidence["progressed"],
+            "disposition": {"action": "continue", "basis": "test", "goal_revision": current.revision,
+                            "progress_evidence": evidence},
+        })
+        progress = result.metadata["handler_details"]["progress_observation"]
+        archived_progress = row.get("tool_result_envelope", {}).get("progress_observation")
+        samples.append((progress, archived_progress, row["output_hash"], evidence["basis"],
+                        updated.metadata[FUSE_METADATA_KEY]["idle_slices"]))
+        if tripped:
+            break
+
+    assert [item[4] for item in samples] == idle_counts
+    assert [index for index, item in enumerate(samples) if item[3] == "novel_read"] == ([0, 2] if status_changes else [0])
+    assert all(item[3] in {"novel_read", "idle"} for item in samples)
+    assert len({item[2] for item in samples}) == len(samples)
+    assert all(progress == archived for progress, archived, *_ in samples)
+    assert len({item[0]["sha256"] for item in samples}) == 1 + status_changes
+    assert samples[-1][0]["pending"] is not status_changes
+    assert updated.status == ("active" if unlimited else "paused")
+    assert updated.metadata[FUSE_METADATA_KEY]["reason_code"] == ("" if unlimited else NO_PROGRESS_REASON_CODE)
+
+
+@pytest.mark.parametrize("source", ["host", "unknown_handler", "invalid_digest", "bad_pending", "cached", "mutation"])
+def test_tool_archive_projects_only_bounded_host_progress(tmp_path, source):
+    from agent_py_agent.agent.action_protocol import RunScope
+    from agent_py_agent.agent.agent_core.tool_call_archive_record import archive_tool_call_record
+    from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallRecordParams
+    from agent_py_agent.agent.tooling.process_sessions import ProcessSessionTool
+    from agent_py_agent.agent.tooling.runtime_contracts import ToolResult, ToolSuccessFacts
+    from agent_py_agent.tests._tool_runtime_harness import (
+        canonical_test_call,
+        runtime_snapshot_for_model_specs,
+        runtime_snapshot_for_tools,
+    )
+
+    tool = ProcessSessionTool(owner_scope_root=tmp_path, workspace_root=tmp_path)
+    snapshot = (runtime_snapshot_for_model_specs((tool.model_spec,), policies={"process_session": tool.runtime_policy})
+                if source == "unknown_handler" else runtime_snapshot_for_tools({"process_session": tool}))
+    call = canonical_test_call(snapshot, "process_session", {
+        "action": "stop" if source == "mutation" else "status", "session_id": "bg-goal",
+    })
+    observation = {"sha256": "a" * 64, "pending": True, "raw": "must not be archived as progress"}
+    if source == "invalid_digest":
+        observation["sha256"] = "a" * 65
+    if source == "bad_pending":
+        observation["pending"] = 1
+    metadata = {"handler_details": {"progress_observation": observation,
+                                    "output": {"progress_observation": observation}}}
+    if source == "cached":
+        metadata = {"archive_output_record": {"tool_result_envelope": {"progress_observation": observation}}}
+    result = ToolResult.succeeded(call, "status", facts=ToolSuccessFacts(handler_executed=True, metadata=metadata))
+    params = SimpleNamespace(request_id="request", task_id="task", run_scope=RunScope(run_id=call.run_id),
+                             task_attributes={}, tool_runtime_snapshot=snapshot)
+    row = archive_tool_call_record(SimpleNamespace(root=tmp_path, config=AgentConfig()),
+                                  ToolCallRecordParams(params, 1, 0, call, result))
+    envelope = row.get("tool_result_envelope", {})
+    assert envelope.get("progress_observation") == ({"sha256": "a" * 64, "pending": True} if source == "host" else None)
+    assert "progress_observation" not in envelope.get("output", {})
+
+
+def test_goal_tool_progress_ignores_injected_and_unclassified_observations():
+    from agent_py_agent.agent.conversation.background_execution import (
+        collect_background_execution_result,
+    )
+    from agent_py_agent.agent.tooling.process_sessions import ProcessSessionTool
+    from agent_py_agent.tests._tool_runtime_harness import runtime_snapshot_for_tools
+
+    snapshot = runtime_snapshot_for_tools({"process_session": ProcessSessionTool()})
+    agent = SimpleNamespace(tools=SimpleNamespace(runtime_snapshot=lambda: snapshot))
+    progress = {"progress_observation": {"sha256": "b" * 64, "pending": True}}
+    base = {"tool": "process_session", "ok": True, "handler_executed": True, "output_hash": "a" * 64,
+            "parameters": {"action": "status", "session_id": "bg-goal"}}
+    bad_shape = {"progress_observation": {"sha256": "b" * 64, "pending": "true"}}
+
+    def observations(row):
+        report = collect_background_execution_result(agent, SimpleNamespace(archive_tool_calls=[row]), {},
+                                                     observe_goal_tools=True)
+        return report.goal_tool_progress["read_observations"]
+
+    assert observations({**base, "result_envelope": progress}) == observations(base)
+    assert observations({**base, "tool_result_envelope": bad_shape}) == observations(base)
+    unknown = {**base, "tool": "unknown"}
+    assert observations({**unknown, "tool_result_envelope": progress}) == observations(unknown)
+    assert observations({**base, "tool_result_envelope": progress}) != observations(base)
+
+
+def test_archived_write_counts_goal_progress_once_even_if_operation_is_replayed(tmp_path):
+    from agent_py_agent.agent.action_protocol import RunScope
+    from agent_py_agent.agent.agent_core.tool_call_archive_record import archive_tool_call_record
+    from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallRecordParams
+    from agent_py_agent.agent.conversation.background_execution import (
+        collect_background_execution_result,
+    )
+    from agent_py_agent.agent.local_storage import LocalStore
+    from agent_py_agent.agent.tooling._filesystem_write import WriteFileTool
+    from agent_py_agent.agent.tooling.executor import ToolExecutor, ToolExecutorRequest
+    from agent_py_agent.tests._tool_runtime_harness import (
+        canonical_test_call,
+        runtime_snapshot_for_tools,
+    )
+
+    snapshot = runtime_snapshot_for_tools({"write_file": WriteFileTool(tmp_path)})
+    agent = SimpleNamespace(root=tmp_path, config=AgentConfig(), tools=SimpleNamespace(runtime_snapshot=lambda: snapshot))
+    path = tmp_path / "goal.txt"
+    call = canonical_test_call(snapshot, "write_file", {"path": str(path), "mode": "append", "content": "once\n"})
+    params = SimpleNamespace(request_id="request", task_id="task", run_scope=RunScope(run_id=call.run_id),
+                             task_attributes={}, tool_runtime_snapshot=snapshot)
+    store = LocalStore(tmp_path / "tool-operations.db", enable_fts=False)
+    request = ToolExecutorRequest(call, snapshot, tmp_path, operation_store=store)
+    executor = ToolExecutor()
+    for replayed in (False, True):
+        execution = executor.execute(request)
+        result = execution.result
+        assert result.ok and result.operation is not None, result.output
+        assert result.handler_executed is not replayed and result.operation.replayed is replayed
+        row = archive_tool_call_record(agent, ToolCallRecordParams(params, 1, 0, execution.call, result))
+        report = collect_background_execution_result(agent, SimpleNamespace(archive_tool_calls=[row]), {},
+                                                     observe_goal_tools=True)
+        assert report.goal_tool_progress["executed_mutation"] is not replayed
+    assert path.read_text(encoding="utf-8") == "once\n"
 
 
 # LLM: 阈值按实际连续空片数比较，达到上限时只停止本 Goal 自动续跑。

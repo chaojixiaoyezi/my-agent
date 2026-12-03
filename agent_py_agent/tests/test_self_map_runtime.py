@@ -257,11 +257,11 @@ def test_group_discovery_keeps_credentials_and_monitor_authority_without_queries
     before_calls, before_cards = list(ctx.calls), list(ctx.sent)
     outcome = execute_registry_test_call(agent.tools, 'self_map', {'section': 'tools', 'limit': 100},
         run_id=agent._current_run_params.run_id, register_with=agent,
-        allowed_tools=['self_map', 'tool_search', 'request_credentials', 'schedule', 'watch_stream'])
+        allowed_tools=['self_map', 'tool_search', 'request_credentials', 'schedule'])
     assert outcome.ok, outcome.output
     payload = json.loads(outcome.output)
     ids = {row['id'] for row in payload['items']}
-    assert {'request_credentials', 'schedule', 'watch_stream'} <= ids
+    assert {'request_credentials', 'schedule'} <= ids
     assert not {'admin_controls', 'user_config'} & ids
     work = _read(agent, 'work')
     assert work['total'] is None

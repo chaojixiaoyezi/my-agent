@@ -607,15 +607,22 @@ def _commit_target_result(agent, service, claim, kwargs, output):
 
 # LLM: 来源按原creator冻结；缺源只沿认证目标固定同一actor，旧work仍须双引用且queued未claim，owner/topic门不放宽。
 # 函数用途: 入队前规范合法旧来源并冻结交付/宿主身份，原store记录迁移证明，只为isolated创建运行线程。
-def prepare_execution(service, run: dict, *, now: float) -> dict:
-    if not service.repository.event_run_is_current(run):
+def prepare_execution(service, run: dict, *, now: float, admitted_job=None) -> dict | None:
+    # 分片恢复在原变更锁内一次校验排队版本和事件代次，避免加锁前读两遍完整账本。
+    if admitted_job is None and not service.repository.event_run_is_current(run):
         raise ValueError('事件订阅已停止或更新')
+    queued_guard = {"expected_queued": run, "expected_job": admitted_job} if admitted_job is not None else {}
     execution = normalize_execution(run.get("execution"), allow_legacy_cwd=True)
     from ..conversation.models import ConversationThread
     from ..conversation.unbound_thread_store import ensure_unbound_thread
     from .thread_fallback import resolve_scheduler_execution_thread
 
     if run.get('thread_fallback'):
+        if admitted_job is not None:
+            store = service.repository._store_snapshot(readonly=True, include_clock=False)
+            run = service.repository._queued_preparation_run(store, run["run_id"], run, admitted_job)
+            if run is None:
+                return None
         service.conversation_store.threads.require(run['thread_id'])
         return run
     if service.conversation_store.threads.load(run['origin_thread_id']) is None:
@@ -628,11 +635,12 @@ def prepare_execution(service, run: dict, *, now: float) -> dict:
         from .delivery_policy import repository_delivery_targets
         context['delivery_target_threads'] = {row['binding_id']: row['thread_id']
             for row in repository_delivery_targets(service.repository)}
-        return service.repository.prepare_thread_fallback(run['run_id'], context, marker)
-    origin, migration = _execution_origin(service, run)
+        return service.repository.prepare_thread_fallback(run['run_id'], context, marker, **queued_guard)
+    origin, migration = _execution_origin(service, run, job=admitted_job)
     context = {
         "origin_thread_id": origin.thread_id,
-        "origin_bindings": _origin_bindings(service, {**run, 'origin_thread_id': origin.thread_id}, origin),
+        "origin_bindings": _origin_bindings(service, {**run, 'origin_thread_id': origin.thread_id}, origin,
+                                            job=admitted_job),
         "defined_model_policy": execution["model_policy"],
         "source_selection_revision": origin.model_selection_revision,
     }
@@ -643,8 +651,10 @@ def prepare_execution(service, run: dict, *, now: float) -> dict:
             for row in repository_delivery_targets(service.repository) if row["binding_id"] in selected}
     if migration is not None:
         context['origin_migration'] = migration
-    run = service.repository.prepare_run_context(str(run["run_id"]), context, origin_migration=migration)
-    if execution["mode"] != "isolated":
+    run = service.repository.prepare_run_context(
+        str(run["run_id"]), context, origin_migration=migration, **queued_guard,
+    )
+    if run is None or execution["mode"] != "isolated":
         return run
     identity = {"thread_kind": "scheduled", "scheduler_run_id": run["run_id"],
                 "origin_thread_id": origin.thread_id, **scheduled_execution_metadata(service, run)}
@@ -664,7 +674,7 @@ def prepare_execution(service, run: dict, *, now: float) -> dict:
 
 # LLM: 旧run/source/job须同一work，两份原引用指向同topic/creator且三线程owner/home均属原quota owner_root；不写或猜来源。
 # 函数用途: 为旧合法委派计划生成显式old/new及引用证明，真正修改由原queued/context CAS一次完成。
-def _execution_origin(service, run):
+def _execution_origin(service, run, *, job=None):
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread
     from ..runtime_errors import DataCorruptionError
 
@@ -675,7 +685,8 @@ def _execution_origin(service, run):
     origin = execution_origin_thread(threads.require, original)
     if origin.thread_id == original.thread_id:
         return origin, None
-    job = service.repository.get_job(run['job_id'], include_deleted=True)
+    if job is None:
+        job = service.repository.get_job(run['job_id'], include_deleted=True)
     plan = threads.require(job['thread_id'])
     source = execution_origin_thread(threads.require, plan)
     before, planned = original.metadata[EXECUTION_ORIGIN_KEY], plan.metadata.get(EXECUTION_ORIGIN_KEY)
@@ -693,11 +704,12 @@ def _execution_origin(service, run):
 
 # LLM: 原 IM 计划来源与 run.creator 必须一致；关闭后台开关时也只冻结准确 creator，缺证据的旧记录不补最新成员。
 # 函数用途: 将原布置者交给本次运行，不让群内后来的发送者替换通知或审批对象。
-def _origin_bindings(service, run, origin):
+def _origin_bindings(service, run, origin, *, job=None):
     from ..conversation.execution_threads import EXECUTION_ORIGIN_KEY, execution_origin_thread
     from ..runtime_errors import DataCorruptionError
 
-    job = service.repository.get_job(run["job_id"], include_deleted=True)
+    if job is None:
+        job = service.repository.get_job(run["job_id"], include_deleted=True)
     plan_thread = service.conversation_store.threads.require(job["thread_id"])
     reference = plan_thread.metadata.get(EXECUTION_ORIGIN_KEY)
     if reference is None:

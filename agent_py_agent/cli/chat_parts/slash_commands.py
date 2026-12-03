@@ -17,7 +17,6 @@ from ...agent.command_catalog import (
 )
 from ...agent.conversation.control_commands import (
     parse_conversation_control,
-    parse_conversation_task_command,
 )
 from ...agent.plugin_commands import plugin_namespace
 from .plugin_command_client import PluginCommandClient
@@ -58,7 +57,6 @@ def handle_common_slash_command(
         _handle_remember_command,
         _handle_memory_command,
         _handle_prompt_file_command,
-        _handle_audit_command,
         _handle_unsupported_slash_command,
     )
     for handler in handlers:
@@ -590,25 +588,12 @@ def _handle_prompt_file_command(
     return True
 
 
-def _handle_audit_command(
-    user: str, ctx: SlashCommandContext, include_plain_help: bool
-) -> bool | None:
-    del include_plain_help
-    command = parse_conversation_task_command(user)
-    if command is None or command.valid:
-        return None
-    ctx.print_line(command.usage)
-    return True
-
-
 # LLM: 公共命名空间判据也捕获无效插件 ID；只展示不可用结果，不转给控制执行器、模型或 Shell。
-# 函数用途: 消费当前界面不能执行的明确系统命令，保留 Audit 任务和 show-prompt 的原交接。
+# 函数用途: 消费当前界面不能执行的明确系统命令，保留 show-prompt 的原交接。
 def _handle_unsupported_slash_command(
     user: str, ctx: SlashCommandContext, include_plain_help: bool
 ) -> bool | None:
     del include_plain_help
-    if parse_conversation_task_command(user) is not None:
-        return None
     name = system_slash_command_name(user)
     if not name:
         return None

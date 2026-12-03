@@ -8,11 +8,6 @@ import pytest
 
 from agent_py_agent.agent.backends import BaseBackend, ModelResponse
 from agent_py_agent.agent.core import SimpleAgent
-from agent_py_agent.agent.ingestion import source_adapter
-from agent_py_agent.agent.ingestion.source_http import (
-    SourceHttpRequest,
-    public_rendered_source_request,
-)
 from agent_py_agent.agent.prompting_parts.builder import (
     PromptBuilder,
     PromptBuildRequest,
@@ -142,35 +137,6 @@ def test_canonical_system_override_and_all_owners_share_switch(tmp_path, native,
     assert builder.prepare_render_input(request).system_prompt == '子代理或后台原系统说明'
 
 
-def test_source_http_actual_request_redacts_all_auth_slots():
-    request = SourceHttpRequest('https://user:url-secret@example.test/search?q=中文&custom=query-secret&token=token-secret&after=7',
-        'POST', {'Authorization': 'Bearer header-secret', 'X-Custom': 'header-private'},
-        json.dumps({'filter': {'field': '准确键', 'value': '中文', 'slot': 'body-secret'}, 'password': 'password-secret'}).encode(),
-        ({'location': 'query', 'name': 'custom', 'secret_ref': 'env:QUERY_PRIVATE'},
-         {'location': 'json_body', 'path': ['filter', 'slot'], 'secret_ref': 'env:BODY_PRIVATE'}), 'cred_sensitive_ref')
-    facts = public_rendered_source_request(request)
-    assert facts['method'] == 'POST' and facts['query'][0] == ['q', '中文']
-    assert facts['json_body']['filter']['field'] == '准确键'
-    assert facts['authentication_configured']
-    encoded = json.dumps(facts)
-    for secret in ['url-secret', 'query-secret', 'token-secret', 'header-secret', 'header-private', 'body-secret',
-                   'password-secret', 'QUERY_PRIVATE', 'BODY_PRIVATE', 'cred_sensitive_ref']:
-        assert secret not in encoded
-
-
-def test_pinned_parser_zero_attributed_not_source_truth(tmp_path, monkeypatch):
-    monkeypatch.setattr(source_adapter, '_invoke', lambda *_: {'records': [], 'checkpoint': {}, 'has_more': False, 'record_keys': []})
-    request = SourceHttpRequest('https://example.test?category=中文&after=3', 'GET', {}, None)
-    page = source_adapter.accept_source_response(owner_home=tmp_path, audit_id='audit-test',
-        adapter={'path': 'adapter.py', 'sha256': 'a' * 64}, checkpoint={}, context={}, response={'unparsed': [1]},
-        max_records=3, actual_request=request)
-    facts = page.query_evidence
-    assert facts['parser_version'] == 'a' * 64 and facts['count_unit'] == 'parser_records'
-    assert facts['returned_count'] == 0 and facts['source_truth'] == 'not_verified'
-    assert facts['coverage'] == 'parser_observation' and facts['status'] == 'unknown'
-    assert facts['request_known'] and facts['review_required']
-
-
 def test_no_protocol_cannot_fabricate_verified_query_from_stdout():
     config = SimpleNamespace(query_zero_result_review_enabled=True)
     hint = query_zero_result_guidance(config)
@@ -235,61 +201,3 @@ def test_fake_llm_original_tool_loop_bounded_baseline_replay(tmp_path, initial, 
         assert '正确键=存在' in backend.messages[-1]
     else:
         assert 'zero_observed' in backend.messages[-1]
-
-
-def test_live_cursor_query_uses_effective_request_not_old_probe(tmp_path):
-    import time
-
-    from agent_py_agent.agent.ingestion.puller import DrainBudget, drain_source
-    requests = []
-    def fetch(request):
-        requests.append(request)
-        return True, {'items': [], 'next_cursor': 8, 'has_more': False}, ''
-    envelope = {'request': {'method': 'GET', 'cursor_binding': {'location': 'query', 'name': 'after', 'initial': 0},
-                            'page_size_binding': {'location': 'query', 'name': 'take'}},
-                'record_list_key': 'items', 'cursor_field': 'next_cursor', 'has_more_field': 'has_more'}
-    result = drain_source(fetch, 'https://example.test?category=中文', 7,
-                          DrainBudget(4, 3, time.time() + 5), source_envelope=envelope)
-    facts = result.query_evidence
-    assert len(requests) == 1
-    assert ['after', '7'] in facts['conditions']['query']
-    assert ['take', '3'] in facts['conditions']['query']
-    assert ['category', '中文'] in facts['conditions']['query']
-    assert facts['status'] == 'unknown' and facts['returned_count'] == 0 and not facts['total_known']
-
-
-def test_poll_not_due_and_denied_http_never_fabricate_normal_zero():
-    from agent_py_agent.agent.ingestion.sources import drain_poll_source
-    calls = []
-    def fetch(request):
-        calls.append(request)
-        return False, 'not authorized', 'TOOL_PERMISSION_DENIED'
-    envelope = {'request': {'method': 'GET'}}
-    result = drain_poll_source(fetch, 'https://example.test', 2, due=False, source_envelope=envelope)
-    assert not calls and not result.query_evidence
-    result = drain_poll_source(fetch, 'https://example.test', 2, due=True, source_envelope=envelope)
-    assert len(calls) == 1 and result.error_code == 'TOOL_PERMISSION_DENIED' and not result.query_evidence
-
-
-def test_inline_pull_projects_latest_query_into_original_receipt(monkeypatch):
-    from agent_py_agent.agent.ingestion import watch_tool
-    evidence = query_evidence(QueryObservation('declared_source', {'key': 'exact'}, 0, 0, 'unknown', 'pinned-parser'))
-    def drain(_tool, _state, aggregate):
-        aggregate['query_evidence'] = evidence
-        return SimpleNamespace(candidates=[object()])
-    monkeypatch.setattr(watch_tool, '_drain_and_digest', drain)
-    monkeypatch.setattr(watch_tool, 'render_pull_payload', lambda *_: {'ok': True, 'action': 'pull'})
-    result = watch_tool._pull_locked(object(), object(), 0)
-    assert result.result_envelope['query_evidence'] == evidence
-    assert json.loads(result.output)['query_evidence'] == evidence
-
-
-def test_query_receipt_never_changes_source_configuration_authority():
-    from agent_py_agent.agent.ingestion.source_binding import audit_source_config_version
-    envelope = {'mode': 'adapter', 'record_boundary': 'adapter_records', 'request': {'method': 'GET'},
-                'adapter': {'path': 'parser.py', 'sha256': 'a' * 64}}
-    options = {'source_url': 'https://example.test', 'source_mode': 'adapter', 'poll_query_seconds': 1}
-    before = audit_source_config_version(source_envelope=envelope, **options)
-    envelope['query_evidence'] = {'returned_count': 0, 'conditions': {'after': 9}}
-    envelope['query_observations'] = [{'returned_count': 10}]
-    assert audit_source_config_version(source_envelope=envelope, **options) == before

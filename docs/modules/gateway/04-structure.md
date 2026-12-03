@@ -1,3 +1,9 @@
+## R9 Batch 3 收口的请求回执与恢复
+
+- `requests/terminal` 保留原回执。客户端按冻结的前台与操作证据投影 `work_pending` 或核验失败。`work_pending` 的文件投影归入 `done`，待续后台仍由原运行账本负责。
+- `processing_recovery_pending` 表示启动扫描仍有续片。后续片沿同一启动代次继续，等候忙锁时也保留原计划重启的语义。
+- Gateway 的请求正文索引与规范事件、审计回执继续走原入口。额外的 LocalStore Gateway 事件镜像已退役，历史镜像仍由既有留存策略管理。
+
 ## S2-W6 的 Gateway 运行入口（2026-11-28）
 
 `cli/gateway_process.py` 在生命周期文件锁内核验已有来源，再建立本进程的 HTTP、派发与后台维护线程。`cli/gateway_loops.py` 用同一请求租约执行停泊和续作。恢复积压请求、单 owner 的公平派发和受管 owner 的代次核验继续沿原入口工作。工具子进程、服务监护者及外部 CLI 共享的文件锁仍按操作系统进程身份工作。下文带日期的协调器与工作进程实现为当时的实验记录。当前配置和旧目录拒绝条件见[公开启动与生命周期](../../design/GATEWAY_PUBLIC_TOPOLOGY_AND_STANDALONE.md)。
@@ -179,7 +185,7 @@ R2 使用最多 16 个 owner 扫描的 LRU，未完成游标持久保存 `last_r
 
 - `gateway_parts/logging.py::_index_gateway_payload` 在 `log_record` 前执行归档 TTL 准入；`local_storage/records.py::derived_terminal_expired` 持有共享状态与时间语义，避免重建路径自己复制状态表。归档文件只提供缺省时间兜底，原请求/响应仍是事实源。
 - `local_storage/schema.py` 声明 `(source_type, updated_at DESC, id DESC)` 复合索引并进入原指纹迁移；`search.py::list_recent` 使用同样的稳定时间/ID 降序。裁剪在原事务中同步 records 与 FTS，正文删除在提交后按欠账重试；不是将网关事实源移到 SQLite。
-- `logging.py::log_gateway_event` 将 `_gateway_event_status` 的明确 payload 状态或精确宿主终态事件映射及 `recorded_at` 写进原事件元数据。共享 `derived_terminal_expired` 不再把 `created_at` 当完成证据，缺省完成/更新时间才允许 mtime 兜底；状态未知或时间无可信依据则保留。
+- 当时的 `logging.py::log_gateway_event` 镜像保存了明确 payload 状态或精确宿主终态映射及 `recorded_at`，该写口已在 R9 Batch 3 收口退役。共享 `derived_terminal_expired` 使用原完成或更新时间，缺省时按原合同使用 mtime。状态或时间无可信依据则保留。
 - `user_space/owner_maintenance.py::run_owner_retention_if_due` 在原允许的 retention 分支调用 `_prune_local_store_derived_records`，后者仅为已有普通数据库构造 `LocalStore(enable_fts=False)`。结果放入原 effects 的 `derived_records_pruned`，普通故障记结构化未执行原因；原四类执行上下文/结果未知异常透传，C/W transition 仍从原入口提前返回。
 - `records.py::_records_fts_table_exists` 在同一连接每批探测物理 table/view；关闭检索开关不跳过已有 FTS 删除。`_derived_delete_row` 以 SAVEPOINT 隔离单行失败并保留 records/正文；`_derived_file_hash` 在原 FD 上按至多 65536 字节流式核验，首个大文件可超过 8 MiB 软预算，后续超预算欠账留待下一批。
 - B3-R3 的 `_derived_file_hash` 仅在读前预算不足时返回 `None`；`_derived_cleanup_file` 的 `True` / `False` / `None` 分别表示已结算、保留、预算延期。`_derived_cleanup_files` 仍只检查原数量上限内的条目，再按“预算延期→未选中→尝试后保留”写回同一欠账列表；不增加持久队列或字段，不取消原路径、hash、共享引用与活跃组门。

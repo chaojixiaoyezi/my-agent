@@ -35,19 +35,12 @@ from agent_py_agent.agent.agent_core.tool_call_runtime import (
 )
 from agent_py_agent.agent.agent_core.tool_loop.round_execution import ToolCallExecuteParams
 from agent_py_agent.agent.backends import get_backend
-from agent_py_agent.agent.common.audit_activation import AUDIT_ATTR, AUDIT_DEADLINE_ATTR
-from agent_py_agent.agent.conversation.audit_lifecycle import (
-    audit_scope_payload,
-    project_audit_runtime_attributes,
-    start_named_audit,
-)
 from agent_py_agent.agent.conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_REQUEST_ID_ATTR,
     CONVERSATION_RUNTIME_WORKSPACE_ROOTS_ATTR,
     CONVERSATION_TASK_TURN_ACTIVE_ATTR,
     CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR,
-    CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
     CONVERSATION_WORKSPACE_TASK_ID_ATTR,
     CONVERSATION_WORKSPACE_TASK_STATUS_ATTR,
 )
@@ -62,7 +55,6 @@ from agent_py_agent.agent.conversation.history_seed import (
 )
 from agent_py_agent.agent.conversation.task_promotion import (
     complete_current_conversation_task,
-    complete_named_audit_task_if_settled,
     promote_current_conversation_task,
 )
 from agent_py_agent.agent.core import SimpleAgent
@@ -72,7 +64,6 @@ from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.request_binding import (
     GatewayActiveTurnTransition,
     GatewayTaskBindingWriter,
-    gateway_message_work_scope,
 )
 from agent_py_agent.agent.gateway_parts.request_context import (
     GatewayAskRunContext,
@@ -91,7 +82,6 @@ from agent_py_agent.agent.gateway_parts.request_execution import (
     _gateway_run_task_attributes,
     _gateway_task_attributes,
     _GatewayRunParamsRequest,
-    _register_named_system_task,
     _run_gateway_ask,
     _run_gateway_turn_with_conversation_compact,
     _update_response_from_result,
@@ -318,52 +308,6 @@ def test_gateway_rejects_client_cwd_outside_declared_runtime_roots(tmp_path):
         )
 
 
-def test_named_audit_projects_durable_task_deadline_into_current_run(tmp_path):
-    agent = SimpleAgent(
-        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
-        tmp_path,
-    )
-    command = parse_conversation_control("/audit 10m audit-smoke 逐条检查五路日志")
-    assert command is not None and command.valid
-    request = {
-        "conversation": {
-            "channel": "chat",
-            "channel_conversation_id": "session-audit",
-            "channel_user_id": "local-agent",
-            "canonical_user_id": "local-agent",
-        },
-    }
-    conversation = _conversation_context(
-        agent,
-        request,
-        "gw-audit",
-        command.value,
-    )
-    link = start_named_audit(
-        agent,
-        agent.conversation_store,
-        thread_id=conversation.thread_id,
-        work_name=command.name,
-        prompt=command.value,
-        duration_seconds=int(command.duration_seconds or 0),
-    )
-    attrs = project_audit_runtime_attributes(
-        {AUDIT_ATTR: True},
-        audit_scope_payload(link),
-        thread_id=conversation.thread_id,
-        turn_request_id="gw-audit",
-    )
-    assert link.task_id.startswith("audit-")
-    assert Path(link.task_path).parent.name == "audits"
-    deadline = attrs[AUDIT_DEADLINE_ATTR]
-    assert deadline == link.expires_at
-    assert 590 <= deadline - link.created_at <= 610
-    assert attrs["conversation_task_id"] == link.task_id
-    assert attrs[CONVERSATION_TASK_TURN_ACTIVE_ATTR] is True
-    assert attrs[CONVERSATION_TRANSIENT_WORKSPACE_ATTR] is True
-    assert attrs["run_workspace"]["task_root"] == link.task_path
-
-
 @pytest.mark.parametrize("deferred", [False, True])
 @pytest.mark.parametrize("rich", [False, True])
 @pytest.mark.parametrize("body", ["接下来修改", ""])
@@ -558,175 +502,6 @@ def test_gateway_chat_reuses_thread_but_does_not_auto_bind_task(tmp_path):
     ]
     assert "call-memory-1" in str(seed_provider_history_messages(history_seed))
     assert "active_root_task_id" not in section
-
-
-def test_interleaved_named_audit_prepare_history_keeps_exact_scope(tmp_path):
-    agent = SimpleAgent(
-        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
-        tmp_path,
-    )
-    conversation_spec = {
-        "channel": "feishu",
-        "channel_conversation_id": "oc-interleaved-audits",
-        "channel_user_id": "ou-interleaved-owner",
-        "canonical_user_id": "ou-interleaved-owner",
-    }
-
-    def prepare_request(name: str, request_id: str, prompt: str) -> tuple[dict, object]:
-        request = {
-            "id": request_id,
-            "goal": prompt,
-            "conversation": conversation_spec,
-            "system_task": {
-                "kind": "audit_prepare",
-                "attributes": {
-                    "conversation_audit_prepare": True,
-                    "conversation_cancellation_scope": "foreground",
-                    "conversation_work_kind": "audit",
-                    "conversation_work_name": name,
-                },
-            },
-        }
-        initial = gateway_conversation_context(
-            GatewayConversationLoadRequest(agent, request, request_id, prompt)
-        )
-        context = GatewayAskRunContext(
-            agent,
-            request,
-            tmp_path / f"{request_id}.json",
-            tmp_path / f"{request_id}.response.json",
-            request_id,
-            lambda _chunk: None,
-        )
-        _register_named_system_task(context, initial, prompt)
-        return request, initial
-
-    request_a, conversation = prepare_request("审计A", "prepare-a-1", "A 的确认条件是 alpha")
-    append_gateway_conversation_message(
-        agent,
-        request_a,
-        conversation,
-        request_id="prepare-a-1",
-        role="user",
-        content="A 的确认条件是 alpha",
-    )
-    append_gateway_conversation_message(
-        agent,
-        request_a,
-        conversation,
-        request_id="prepare-a-1",
-        role="assistant",
-        content="A 已记录 alpha",
-    )
-
-    request_b, _ = prepare_request("审计B", "prepare-b-1", "B 的确认条件是 beta")
-    append_gateway_conversation_message(
-        agent,
-        request_b,
-        conversation,
-        request_id="prepare-b-1",
-        role="user",
-        content="B 的确认条件是 beta",
-    )
-    append_gateway_conversation_message(
-        agent,
-        request_b,
-        conversation,
-        request_id="prepare-b-1",
-        role="assistant",
-        content="B 已记录 beta",
-    )
-    append_gateway_conversation_message(
-        agent,
-        {"metadata": {"channel": "feishu"}},
-        conversation,
-        request_id="ordinary-between-audits",
-        role="user",
-        content="普通聊天仍应对两个准备轮可见",
-    )
-
-    request_a2, _ = prepare_request("审计A", "prepare-a-2", "继续完善 A")
-    current_a = gateway_conversation_context(
-        GatewayConversationLoadRequest(agent, request_a2, "prepare-a-2", "继续完善 A")
-    )
-    history_a = "\n".join(content for _role, content in context_history(current_a))
-    assert "A 的确认条件是 alpha" in history_a
-    assert "A 已记录 alpha" in history_a
-    assert "普通聊天仍应对两个准备轮可见" in history_a
-    assert "B 的确认条件是 beta" not in history_a
-    assert "B 已记录 beta" not in history_a
-
-    rows = agent.conversation_store.messages.recent(conversation.thread_id, limit=20)
-    row_a = next(row for row in rows if row.metadata.get("gateway_request_id") == "prepare-a-1")
-    row_b = next(row for row in rows if row.metadata.get("gateway_request_id") == "prepare-b-1")
-    assert row_a.metadata["conversation_task_id"] != row_b.metadata["conversation_task_id"]
-    assert row_a.metadata["conversation_work_name"] == "审计A"
-    assert row_b.metadata["conversation_work_name"] == "审计B"
-    assert row_a.metadata["conversation_audit_prepare"] is True
-
-    ordinary = gateway_conversation_context(
-        GatewayConversationLoadRequest(
-            agent,
-            {"conversation": conversation_spec},
-            "ordinary-after-audits",
-            "我们聊聊刚才的准备",
-        )
-    )
-    ordinary_history = "\n".join(content for _role, content in context_history(ordinary))
-    assert "A 的确认条件是 alpha" in ordinary_history
-    assert "B 的确认条件是 beta" in ordinary_history
-
-
-def test_audit_prepare_projection_does_not_use_global_compact_or_sibling_artifacts() -> None:
-    conversation = GatewayConversationContext(
-        thread_id="thread-audit-scope",
-        compact_summary="旧 Audit 的 captured 规则",
-        compact_operation_evidence={"events": [{"tool": "publish_audit_update"}]},
-        recent_operation_evidence={"events": [{"tool": "publish_audit_update"}]},
-        history_source=history_source_of(("user", "当前 Audit 自己的普通上下文")),
-        recent_artifacts=({"path": "/tmp/old-audit-profile.md"},),
-        workspace_task=GatewayWorkspaceSelection(
-            task_id="ordinary-task",
-            status="completed",
-            goal="旧普通任务",
-            task_path="/tmp/ordinary-task",
-        ),
-        subagent_completions={
-            "schema": "conversation-subagent-completions.v1",
-            "items": [{"task_id": "ordinary-child", "completion_message": "旧子代理交付"}],
-        },
-        thread_goal={"name": "旧目标", "objective": "无关目标"},
-    )
-    request = {
-        "system_task": {
-            "kind": "audit_prepare",
-            "attributes": {
-                "conversation_audit_prepare": True,
-                "conversation_work_kind": "audit",
-                "conversation_work_name": "当前Audit",
-            },
-        },
-        "conversation_audit_scope": {
-            "audit_id": "audit-current",
-            "name": "当前Audit",
-            "status": "preparing",
-            "pending_prompt": "当前要求",
-        },
-    }
-
-    section = gateway_injections(request, conversation)[0]
-    history_seed = gateway_conversation_history_seed(
-        conversation,
-        work_scope=gateway_message_work_scope(request),
-    )
-    assert history_seed is not None
-    assert seed_text_messages(history_seed) == (("user", "当前 Audit 自己的普通上下文"),)
-    assert history_seed.compact_summary == ""
-    assert "旧 Audit 的 captured 规则" not in section
-    assert "old-audit-profile.md" not in section
-    assert "旧普通任务" not in section
-    assert "旧子代理交付" not in section
-    assert "无关目标" not in section
 
 
 def _completion_followup_fixture(tmp_path: Path) -> tuple[SimpleAgent, dict, str]:
@@ -2934,213 +2709,6 @@ def test_completed_run_stays_internal_and_does_not_become_a_model_task_menu(tmp_
     assert "Recent Completed Work" not in section
     assert "task-done" not in section
     assert "做一份报告" not in section
-
-
-def test_named_audit_turn_cannot_complete_before_its_typed_deadline(tmp_path):
-    agent = SimpleAgent(
-        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
-        tmp_path,
-    )
-    request = {
-        "conversation": {
-            "channel": "feishu",
-            "channel_conversation_id": "oc_audit_duration",
-            "channel_user_id": "ou_user1",
-            "canonical_user_id": "ou_user1",
-        }
-    }
-    conversation = _conversation_context(agent, request, "gw-audit", "持续检查数据")
-    agent.conversation_store.tasks.bind(
-        {
-            "thread_id": conversation.thread_id,
-            "task_id": "audit-live",
-            "goal": "持续检查数据",
-            "status": "active",
-            "work_kind": "audit",
-            "work_name": "持续巡检",
-            "duration_seconds": 600,
-        }
-    )
-    attrs = {
-        "conversation_thread_id": conversation.thread_id,
-        "conversation_task_id": "audit-live",
-        "conversation_work_kind": "audit",
-        CONVERSATION_TASK_TURN_ACTIVE_ATTR: True,
-    }
-
-    assert complete_current_conversation_task(agent, attrs, source="gateway") is False
-    link = agent.conversation_store.tasks.list(conversation.thread_id)[0]
-    assert link.status == "active"
-
-
-def test_unregistered_audit_payload_cannot_mint_task_lineage(tmp_path):
-    agent = SimpleAgent(
-        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
-        tmp_path,
-    )
-    request = {
-        "conversation": {
-            "channel": "feishu",
-            "channel_conversation_id": "oc_audit_lineage",
-            "channel_user_id": "ou_user1",
-            "canonical_user_id": "ou_user1",
-        }
-    }
-    conversation = _conversation_context(
-        agent,
-        request,
-        "gw-old-workspace",
-        "持续检查数据",
-    )
-    attrs = _gateway_run_task_attributes(
-        conversation,
-        {
-            "system_task": {
-                "kind": "audit",
-                "attributes": {
-                    "audit_guarantee": True,
-                    "conversation_work_kind": "audit",
-                },
-            }
-        },
-        "gw-audit-exact",
-    )
-
-    assert attrs is not None
-    assert "conversation_task_id" not in attrs
-    assert CONVERSATION_REQUEST_ID_ATTR not in attrs
-    assert CONVERSATION_TASK_TURN_ACTIVE_ATTR not in attrs
-
-
-def test_named_audit_terminal_turn_closes_only_its_exact_sources(
-    tmp_path,
-    monkeypatch,
-):
-    agent = SimpleAgent(
-        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
-        tmp_path,
-    )
-    request = {
-        "conversation": {
-            "channel": "feishu",
-            "channel_conversation_id": "oc_audit_complete",
-            "channel_user_id": "ou_user1",
-            "canonical_user_id": "ou_user1",
-        }
-    }
-    conversation = _conversation_context(
-        agent,
-        request,
-        "gw-audit-complete",
-        "持续检查数据",
-    )
-    link = agent.conversation_store.tasks.bind(
-        {
-            "thread_id": conversation.thread_id,
-            "task_id": "audit-complete",
-            "goal": "持续检查数据",
-            "status": "active",
-            "work_kind": "audit",
-            "work_name": "完成巡检",
-            "duration_seconds": 1,
-        }
-    )
-    closed_tasks: list[tuple[str, str]] = []
-    monkeypatch.setattr(
-        "agent_py_agent.agent.conversation.task_promotion.time.time",
-        lambda: link.expires_at + 1,
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.ingestion.audit_state.audit_task_activation_facts",
-        lambda _agent, _link: {"ready": True},
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.conversation.named_work.close_named_audit_watches",
-        lambda _agent, task_id, *, reason="named_audit_clear": (
-            closed_tasks.append((task_id, reason)) or ("watch-exact",)
-        ),
-    )
-    attrs = {
-        "conversation_thread_id": conversation.thread_id,
-        "conversation_task_id": "audit-complete",
-        "conversation_work_kind": "audit",
-        CONVERSATION_TASK_TURN_ACTIVE_ATTR: True,
-    }
-
-    assert complete_current_conversation_task(agent, attrs, source="gateway") is True
-    assert closed_tasks == [("audit-complete", "audit_window_settled")]
-    completed = agent.conversation_store.tasks.list(conversation.thread_id)[0]
-    assert completed.status == "completed"
-
-
-def test_named_audit_waits_for_owner_event_receipt_before_structural_close(
-    tmp_path,
-    monkeypatch,
-):
-    agent = SimpleAgent(
-        AgentConfig(model_backend="echo", my_agent_home=str(tmp_path / "home")),
-        tmp_path,
-    )
-    store = agent.conversation_store
-    thread = store.threads.get_or_create(
-        {
-            "canonical_user_id": "ou_user1",
-            "channel": "internal",
-            "channel_conversation_id": "audit-owner-delivery",
-            "channel_user_id": "ou_user1",
-        }
-    )
-    link = store.tasks.bind(
-        {
-            "thread_id": thread.thread_id,
-            "task_id": "audit-owner-delivery",
-            "goal": "完成持续检查",
-            "status": "active",
-            "work_kind": "audit",
-            "work_name": "owner-delivery",
-            "duration_seconds": 1,
-        }
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.conversation.task_promotion.time.time",
-        lambda: float(link.expires_at or 0) + 1,
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.ingestion.audit_state.task_has_incomplete_watch",
-        lambda _agent, _task_id: False,
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.ingestion.audit_state.audit_task_activation_facts",
-        lambda _agent, _link: {"ready": True},
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.ingestion.source_worker.audit_task_has_unreported_findings",
-        lambda _agent, _task_id: False,
-    )
-    monkeypatch.setattr(
-        "agent_py_agent.agent.conversation.named_work.close_named_audit_watches",
-        lambda _agent, _task_id, *, reason="": (),
-    )
-    signal = store.wakes.raise_signal(
-        {
-            "thread_id": thread.thread_id,
-            "reason": "audit_finding",
-            "root_task_id": link.task_id,
-            "evidence_refs": ["audit://watch-1/candidate/1:0"],
-            "metadata": {
-                "schema_version": "audit-finding-event.v1",
-                "finding_id": "af-1",
-                "requires_llm_report": True,
-            },
-        }
-    )
-
-    assert complete_named_audit_task_if_settled(agent, link.task_id) is False
-    assert store.tasks.load(link.task_id).status == "active"
-
-    store.wakes.mark_handled(signal.wake_signal_id)
-    assert complete_named_audit_task_if_settled(agent, link.task_id) is True
-    assert store.tasks.load(link.task_id).status == "completed"
 
 
 def test_cancel_wins_completion_status_race(tmp_path, monkeypatch):

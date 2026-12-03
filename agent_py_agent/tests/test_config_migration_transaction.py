@@ -56,8 +56,10 @@ def test_storage_transaction_runtime_db_newer_generation_refuses_writer(tmp_path
     RuntimeRepository(path)
     with sqlite3.connect(path) as connection:
         connection.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES('schema_generation','3')")
-    with pytest.raises(StoreSchemaNewerError):
+    with pytest.raises(StoreSchemaNewerError, match='STORE_SCHEMA_NEWER'):
         RuntimeRepository(path)
+    with pytest.raises(StoreSchemaNewerError, match='STORE_SCHEMA_NEWER'):
+        RuntimeRepository(path, read_only=True).get_task('missing')
     with sqlite3.connect(path) as connection:
         assert connection.execute("SELECT value FROM metadata WHERE key='schema_generation'").fetchone()[0] == '3'
 

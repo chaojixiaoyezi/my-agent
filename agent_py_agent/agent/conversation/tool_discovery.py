@@ -1,8 +1,12 @@
 # LLM: 加载名是线程展示事实，不是权限；只读正式搜索信封或宿主资产库存并原子并入线程，不从正文反推或写Agent全局状态。
 # 模块用途: 压缩后恢复同线程工具表，并从当前授权快照提供不改原生定义的参数速查。
+from __future__ import annotations
+
 from collections.abc import Callable, Iterable
 from copy import deepcopy
-from dataclasses import dataclass, replace
+from dataclasses import dataclass, field, replace
+from threading import Lock
+from typing import TYPE_CHECKING
 
 from ..settings.reasoning_effort import run_thread_id
 from ..tooling.tool_search_state import (
@@ -12,8 +16,12 @@ from ..tooling.tool_search_state import (
     ordered_tool_names,
 )
 
+if TYPE_CHECKING:
+    from .compact_headroom import CompactSurfaceCAS, HeadroomDecision
+
 # 线程 metadata 键：缓存钉住期已发现、尚未进入原生工具表的名字（只在下一受控发现边界并入）。
 PENDING_DISCOVERED_TOOLS_KEY = "pending_discovered_tools"
+_DISCOVERY_EXPOSURE_EPOCH_KEY = "discovery_exposure_epoch"
 
 
 # LLM: 只读当前可用、可见且在allowed_tools内的ToolRuntimeSnapshot；不读全局handler或catalog_specs兜底。
@@ -75,10 +83,11 @@ def _micro_property_summary(value: object, depth: int = 0) -> object:
 BACKGROUND_PRESENTATION_ORDER_KEY = "background_presentation_order"
 
 
-# LLM: 只读宿主配置开关，不看正文；缺配置按关闭处理。打开后发现的新工具只进线程发现史，不在本缓存段改原生工具表。
-# 函数用途: 判断本次发现是否钉住原生工具表（agent_config.yaml 的 tool_discovery_cache_pin_enabled）。
-def discovery_cache_pinned(agent: object) -> bool:
-    return getattr(getattr(agent, "config", None), "tool_discovery_cache_pin_enabled", False) is True
+def discovery_cache_pinned(agent: object, params: object) -> bool:
+    """钉住须同时满足配置、当前授权详情和实际供应商脱表证据。"""
+    from ..agent_core.native_tool_protocol import native_schema_presentation
+
+    return native_schema_presentation(agent, params).pin_inline
 
 
 # LLM: 新序列保留首次发现顺序，旧集合使用统一稳定兜底；损坏字段不变成新工具，授权仍由当前快照过滤。
@@ -273,6 +282,8 @@ def mount_thread_asset_tools(agent: object, params: object, *, runtime_snapshot:
             metadata["discovered_tool_history"] = list(history)
         if pins:
             metadata["pinned_tool_names"] = list(pins)
+        if matched_names:
+            _advance_discovery_exposure_epoch(metadata)
         added = tuple(name for name in matched_names if name not in thread.loaded_tool_names)
         if added:
             revisions = discovery_revisions(thread)
@@ -326,17 +337,38 @@ def discovery_revisions(thread: object) -> dict[str, int]:
             if isinstance(name, str) and name and name == name.strip() and type(version) is int and version > 0}
 
 
+def _advance_discovery_exposure_epoch(metadata: dict) -> None:
+    epoch = metadata.get(_DISCOVERY_EXPOSURE_EPOCH_KEY)
+    metadata[_DISCOVERY_EXPOSURE_EPOCH_KEY] = 1 + (epoch if type(epoch) is int and epoch >= 0 else 0)
+
+
+def inline_search_names(record: dict[str, object]) -> tuple[str, ...]:
+    """只有执行器实际交给模型的内联定义才能固定原生表。"""
+    if record.get("tool") != "tool_search":
+        return ()
+    envelope = record.get("tool_result_envelope")
+    search = envelope.get("tool_search") if isinstance(envelope, dict) else None
+    if not isinstance(search, dict) or search.get("schema_delivery") != "inline":
+        return ()
+    return normalized_loaded_tools(search.get("loaded_tool_names", ()))
+
+
 # LLM: 仅消费正式搜索信封和宿主schema_reload事实；盲调补表的持久写仍在原结果IR归档之后，失败语义不变。
 # 函数用途: 在原post-archive边界持久记录搜索或自动补表，不让辅助写入提前阻断工具结果。
 def persist_discovered_tools(agent: object, params: object, record: dict[str, object]) -> None:
     names = ordered_carried_loaded_tool_names([record])
+    inline = list(inline_search_names(record))
     reload = record.get("schema_reload")
     if isinstance(reload, dict) and (reload.get("schema_auto_activated_for_next_turn") is True
                                      or reload.get("schema_inline_only") is True):
         schema = reload.get("loaded_micro_schema")
         if isinstance(schema, dict) and schema.get("name") == record.get("tool"):
             names = ordered_tool_names([*names, schema["name"]])
-    record_session_discovered_tools(agent, names, params=params, native=not discovery_cache_pinned(agent))
+            if reload.get("schema_inline_only") is True:
+                inline.append(schema["name"])
+    inline_names = frozenset(inline)
+    record_session_discovered_tools(agent, (name for name in names if name not in inline_names), params=params)
+    record_session_discovered_tools(agent, inline, params=params, native=False)
 
 
 # LLM: 调用方已用当前快照裁决展示资格；此入口仅记录名称，不授权或执行，不伪造一次tool_search调用。
@@ -362,6 +394,7 @@ def record_session_discovered_tools(agent: object, tool_names: Iterable[str], *,
         revisions = discovery_revisions(thread)
         version = max(revisions.values(), default=0) + 1
         metadata["discovered_tool_revisions"] = {**revisions, **dict.fromkeys(names, version)}
+        _advance_discovery_exposure_epoch(metadata)
         # 钉住时新名记为待并入（发现边界事实）；已进原生表的名字不再待并入。
         pending = tuple(name for name in normalized_loaded_tools([
             *metadata.get(PENDING_DISCOVERED_TOOLS_KEY, ()), *(() if native else names)]) if name not in loaded)
@@ -394,7 +427,7 @@ def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[
     fresh = set(names) - thread_loaded_tools(agent, params)
     if not fresh:
         return frozenset()
-    pinned = discovery_cache_pinned(agent)
+    pinned = discovery_cache_pinned(agent, params)
     recorded = record_session_discovered_tools(agent, sorted(fresh), params=params, native=not pinned)
     return frozenset(fresh) if pinned and recorded else frozenset()
 
@@ -404,12 +437,21 @@ def persist_turn_preloaded_tools(agent: object, params: object, names: Iterable[
 def recent_used_tool_names_from_messages(messages: Iterable[object]) -> tuple[str, ...]:
     from .native_history import iter_provider_history_messages_from_rows
 
-    recent = []
-    for message in iter_provider_history_messages_from_rows(messages):
+    return refresh_discovery_recency((), list(_provider_tool_use_names(iter_provider_history_messages_from_rows(messages))))
+
+
+def _provider_tool_use_names(messages: Iterable[object]) -> Iterable[str]:
+    """从保留的原生助手回执读真正的工具引用，忽略用户或外部输出里的同名字段。"""
+    for message in messages:
+        if not isinstance(message, dict) or message.get("role") != "assistant":
+            continue
         content = message.get("content")
-        if message.get("role") == "assistant" and isinstance(content, list):
-            recent.extend(block.get("name") for block in content if block.get("type") == "tool_use")
-    return refresh_discovery_recency((), recent)
+        if not isinstance(content, list):
+            continue
+        for block in content:
+            if (isinstance(block, dict) and block.get("type") == "tool_use"
+                    and isinstance(name := block.get("name"), str)):
+                yield name
 
 
 # LLM: CAS内纯计算（#208 决策 3）：已暴露、仍在发现史内的有序工具表原样保留（内容与顺序都不变），不论是否超过32项、
@@ -501,6 +543,9 @@ class CompactToolAdmission:
     loaded_tool_names: tuple[str, ...]
     kept_loaded_tool_names: tuple[str, ...] | None = None
     projection: object | None = None
+    admitted_surface: CompactSurfaceCAS | None = None
+    headroom: HeadroomDecision | None = None
+    admission_thread: object | None = None
 
 
 # LLM: 四条 Compact 轨（transcript、active-turn、live、native）唯一的最终请求准入裁决；不估算、不读线程、不写状态。
@@ -525,6 +570,359 @@ def admit_compact_tool_table(
     if tokens <= target_tokens or (baseline_tokens > target_tokens and tokens <= baseline_tokens):
         return chosen
     return kept
+
+
+def compact_generation_superseded():
+    from .compact_guard import CompactSurfaceSupersededError
+
+    return CompactSurfaceSupersededError(
+        "COMPACT_GENERATION_CHANGED：压缩准备期间线程已提交新一代（generation changed），本候选未提交。"
+        "继续前请读取当前线程检查点和覆盖范围。",
+        code="COMPACT_GENERATION_CHANGED",
+    )
+
+
+def compact_admission_thread(store, source_thread):
+    """摘要来源代次仍冻结，准入只从同代最新线程读取实际工具展示。"""
+    latest = store.threads.require(source_thread.thread_id)
+    if latest.compact_generation != source_thread.compact_generation:
+        raise compact_generation_superseded()
+    return latest
+
+
+def admit_effective_compact_tools(
+    agent, thread, *, baseline_tokens: int, baseline_projection, target_tokens: int, ceiling: int,
+    selected: Callable[[], tuple[str, ...]], protected: Callable[[], Iterable[str]],
+    measure: Callable[[tuple[str, ...]], tuple[int, object | None] | None],
+    authority_params=None,
+) -> CompactToolAdmission:
+    """成功时只绑定适配器确证的有序表。未知表面沿原数量选择及其原验收门。"""
+    from .compact_headroom import (
+        CompactSurfaceCAS,
+        MeasuredTable,
+        admit_compact_headroom,
+        exposure_revision,
+    )
+
+    baseline = normalized_loaded_tools(getattr(thread, "loaded_tool_names", ()))
+    wire = getattr(baseline_projection, "wire_view", None)
+    params = getattr(baseline_projection, "wire_params", None)
+    scope_key = getattr(baseline_projection, "wire_scope_key", "")
+    if wire is not None and params is not None and scope_key:
+        def cold_order() -> tuple[str, ...]:
+            return _rediscoverable_cold_order(agent, params, thread, wire, protected())
+
+        def probe(names: tuple[str, ...]) -> MeasuredTable | None:
+            measured = measure(names)
+            if measured is None:
+                return None
+            tokens, projection = measured
+            current = getattr(projection, "wire_view", None)
+            if (current is None or not projection.wire_scope_key
+                    or not _wire_tools_removed_in_order(
+                    wire, current, set(baseline) - set(names))
+                    or getattr(projection.wire_params, "tool_runtime_snapshot", None)
+                    is not getattr(params, "tool_runtime_snapshot", None)):
+                return None
+            return MeasuredTable(names, projection.projected_tokens, tokens, current.tools_digest, projection)
+
+        decision = admit_compact_headroom(
+            MeasuredTable(baseline, baseline_projection.projected_tokens, baseline_tokens, wire.tools_digest,
+                          baseline_projection),
+            recovery_target=target_tokens, ceiling=ceiling,
+            cold_order=cold_order,
+            measure=probe,
+        )
+        if decision.status != "unverified":
+            winner = decision.chosen
+            surface = CompactSurfaceCAS(
+                thread.compact_generation, baseline, winner.names, exposure_revision(thread),
+                winner.material.wire_scope_key, winner.wire_digest,
+                _current_surface_check(agent, authority_params if authority_params is not None else params),
+            )
+            return CompactToolAdmission(
+                winner.calibrated_tokens, winner.names, None, winner.material, admitted_surface=surface,
+                headroom=replace(decision, baseline_scope_key=scope_key), admission_thread=thread,
+            )
+    admission = admit_compact_tool_table(selected(), baseline, baseline_tokens=baseline_tokens,
+                                         baseline_projection=baseline_projection, target_tokens=target_tokens, measure=measure)
+    return replace(admission, admission_thread=thread)
+
+
+@dataclass(eq=False)
+class _CompactSendPermit:
+    used: bool = False
+    lock: Lock = field(default_factory=Lock, repr=False)
+
+    def consume_once(self) -> bool:
+        with self.lock:
+            if self.used:
+                return False
+            self.used = True
+            return True
+
+
+@dataclass(frozen=True)
+class CommittedCompactProof:
+    surface: CompactSurfaceCAS
+    checkpoint: tuple[str, int, str, str] | None
+    authorized: Callable[[object], bool] | None
+    source_input_digest: str = ""
+    payload_digest: str = ""
+    # 原件与合法候选共享一次发送资格，候选被拒或探针超时均不消费。
+    permit: _CompactSendPermit = field(default_factory=_CompactSendPermit, repr=False, compare=False)
+
+    def __deepcopy__(self, memo):
+        # 原生 IR 恢复也会复制 live state；所有副本始终共用一次发送资格。
+        return self
+
+
+def _checkpoint_identity(thread) -> tuple:
+    from .compact_headroom import exposure_revision
+
+    return thread.thread_id, thread.compact_generation, thread.compact_checkpoint_id, exposure_revision(thread)
+
+
+def committed_compact_proof(params) -> CommittedCompactProof | None:
+    state = getattr(params, "live_archive_state", None)
+    return state.get("_admitted_compact_surface") if isinstance(state, dict) else None
+
+
+def _invalid_compact_authority(proof, params, thread) -> str:
+    if proof.permit.used:
+        return "该凭据已消费"
+    if proof.authorized is not None and not proof.authorized(params):
+        return "已提交来源或工具授权已变化"
+    if proof.surface.still_current is not None and not proof.surface.still_current():
+        return "模型协议、展示配置或能力证明已失效"
+    if proof.checkpoint is not None and _checkpoint_identity(thread) != proof.checkpoint:
+        return "线程的检查点、代次或工具曝光版本已变化"
+    return ""
+
+
+def committed_compact_thread_current(params, thread) -> bool:
+    proof = committed_compact_proof(params)
+    return proof is None or not _invalid_compact_authority(proof, params, thread)
+
+
+def require_committed_compact_thread(params, thread) -> None:
+    proof = committed_compact_proof(params)
+    if proof is not None and (reason := _invalid_compact_authority(proof, params, thread)):
+        raise _changed_compact_wire(reason)
+
+
+def _compact_authority(params):
+    permissions = _permission_check(params)
+    context = params.compact_context
+    history = params.conversation_history_seed
+    order = ordered_loop_loaded_tool_names(params)
+    identity = (params.run_id, params.request_id, params.attempt_id)
+
+    def matches(other):
+        return (permissions(other) and other.compact_context is context and other.conversation_history_seed is history
+                and (other.run_id, other.request_id, other.attempt_id) == identity
+                and ordered_loop_loaded_tool_names(other) == order)
+
+    return lambda other: matches(params) and (other is params or matches(other))
+
+
+def bind_committed_compact_surface(params, surface: CompactSurfaceCAS | None, *, thread=None, projection=None) -> None:
+    """获胜后把一次性的表面凭据带到真正发请求的边界。"""
+    state = getattr(params, "live_archive_state", None)
+    if surface is not None and isinstance(state, dict):
+        state["_admitted_compact_surface"] = CommittedCompactProof(
+            surface, _checkpoint_identity(thread) if thread is not None else None,
+            _compact_authority(params) if thread is not None else None,
+            _payload_digest((projection.provider_prompt, projection.messages)) if projection is not None else "")
+
+
+def _payload_digest(payload) -> str:
+    import hashlib
+
+    from ..common import hot_json
+
+    return hashlib.sha256(hot_json.dumps(payload, ensure_ascii=False, compact=True).encode()).hexdigest()
+
+
+def _changed_compact_wire(reason):
+    from .compact_guard import ConversationCompactError
+
+    return ConversationCompactError(
+        f"COMPACT_REQUEST_PROJECTION_CHANGED：{reason}。"
+        "本次请求尚未发出，请按当前检查点和授权重建请求，勿重放此前工具。",
+        code="COMPACT_REQUEST_PROJECTION_CHANGED",
+    )
+
+
+def verify_committed_compact_projection(agent, params, projection, *, consume: bool = False) -> None:
+    """复核原件；仅紧邻物理发送的调用可消费共享资格。"""
+    from ..agent_core.tool_request_projection import native_compact_scope_key
+
+    proof = committed_compact_proof(params)
+    if proof is None:
+        return
+    wire, surface = projection.wire_view, proof.surface
+    if wire is None or wire.tools_digest != surface.chosen_wire_digest:
+        raise _changed_compact_wire("实际适配器未能复现已冻结的工具表")
+    if native_compact_scope_key(agent, params, projection) != surface.scope_key:
+        raise _changed_compact_wire("实际模型请求与冻结的 scope 不同")
+    latest = agent.conversation_store.threads.require(proof.checkpoint[0]) if proof.checkpoint else None
+    if reason := _invalid_compact_authority(proof, params, latest):
+        raise _changed_compact_wire(reason)
+    if proof.source_input_digest and _payload_digest((projection.provider_prompt, projection.messages)) != proof.source_input_digest:
+        raise _changed_compact_wire("原请求的提示或压缩后历史已变化")
+    if proof.payload_digest and _payload_digest(wire.payload) != proof.payload_digest:
+        raise _changed_compact_wire("目标模型的实际请求与冻结载荷不同")
+    if consume:
+        if not proof.permit.consume_once():
+            raise _changed_compact_wire("另一物理调用已消费该凭据")
+        params.live_archive_state.pop("_admitted_compact_surface", None)
+
+
+def rebind_committed_compact_projection(agent, params, projection, *, presentation) -> None:
+    """调用方已在原模型下核验过原件；仅在目标隔离副本上签发本次实际 wire 的凭据。"""
+    from ..agent_core.tool_request_projection import native_compact_scope_key
+
+    proof = committed_compact_proof(params)
+    if proof is None:
+        return
+    key = native_compact_scope_key(agent, params, projection)
+    if not key or proof.checkpoint is None or proof.authorized is None:
+        raise _changed_compact_wire("目标缺少可验证的 native wire 或原检查点")
+    if proof.permit.used or not proof.authorized(params):
+        raise _changed_compact_wire("原发送资格或工具授权已失效")
+    latest = agent.conversation_store.threads.require(proof.checkpoint[0])
+    if _checkpoint_identity(latest) != proof.checkpoint:
+        raise _changed_compact_wire("候选准备期间原检查点或工具曝光版本已变化")
+    current = _current_surface_check(agent, params, presentation=presentation)
+    if not current():
+        raise _changed_compact_wire("目标工具表的呈现证据在计量期间已失效")
+    surface = replace(proof.surface, scope_key=key, chosen_wire_digest=projection.wire_view.tools_digest,
+                      still_current=current)
+    params.live_archive_state["_admitted_compact_surface"] = replace(
+        proof, surface=surface, source_input_digest="", payload_digest=_payload_digest(projection.wire_view.payload))
+
+
+def _rediscoverable_cold_order(agent, params, thread, wire, protected: Iterable[str]) -> tuple[str, ...]:
+    from ..tooling.registry_auth import snapshot_search_can_load
+
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    allowed = getattr(params, "allowed_tools", None)
+    allowed_names = None if allowed is None else frozenset(allowed)
+    visible = getattr(getattr(agent, "tools", None), "model_visible_specs", None)
+    choice = wire.payload.get("tool_choice")
+    if not callable(visible) or snapshot is None or not snapshot_search_can_load(snapshot):
+        return ()
+    if "tool_search" not in wire.tool_names or choice not in (None, "auto", {"type": "auto"}):
+        return ()
+    baseline = normalized_loaded_tools(thread.loaded_tool_names)
+    excluded = {spec.name for spec in visible(allowed_tools=allowed, loaded_tool_names=(),
+                                              runtime_snapshot=snapshot)}
+    metadata = getattr(thread, "metadata", None) or {}
+    state = getattr(params, "live_archive_state", None) or {}
+    excluded.update(normalized_loaded_tools(metadata.get("pinned_tool_names", ())))
+    excluded.update(normalized_loaded_tools(state.get(BACKGROUND_PRESENTATION_ORDER_KEY, ())))
+    excluded.update(getattr(snapshot, "preloaded_tool_names", ()) or ())
+    excluded.update(getattr(snapshot, "surface_eager_names", ()) or ())
+    excluded.update(_provider_tool_use_names(getattr(params, "provider_history_messages", None) or ()))
+
+    from ..backends.tool_ir import AssistantTurn
+
+    for turn in getattr(params, "tool_ir_history", None) or ():
+        if isinstance(turn, AssistantTurn):
+            excluded.update(call.tool_name for call in turn.tool_calls)
+    excluded.update(turn_held_tool_names(getattr(params, "archive_tool_calls", None) or ()))
+    excluded.update(protected)
+    actually_present = frozenset(wire.tool_names)
+    rediscoverable = {
+        name for name in baseline if name in actually_present and name not in excluded
+        and (allowed_names is None or name in allowed_names)
+        and (snapshot.allowed_tools is None or name in snapshot.allowed_tools)
+        and (runtime := snapshot.runtime(name)) is not None
+        and runtime.availability.available and runtime.exposure.model_visible
+    }
+    history = normalized_loaded_tools(metadata.get("discovered_tool_history", ()))
+    seen = frozenset(history)
+    # 缺新近性记录的旧条目按原展示次序打平。
+    return (*(name for name in baseline if name in rediscoverable and name not in seen),
+            *(name for name in history if name in rediscoverable))
+
+
+def _permission_check(params) -> Callable[[object], bool]:
+    """当前授权快照、撤销代次、归档边界在跨模型时仍来自同一宿主。"""
+    import time
+
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    source = getattr(params, "_capability_update_source", None)
+    epoch = getattr(params, "_capability_update_epoch", None)
+    expiry = getattr(params, "_capability_next_expiry", None)
+    archive = getattr(params, "archive_tool_calls", None)
+    count = len(archive) if archive is not None else 0
+    scope = getattr(params, "context_scope", None)
+    allowed = getattr(params, "allowed_tools", None)
+    authority = None if allowed is None else tuple(allowed)
+
+    def matches(other):
+        allowed = getattr(other, "allowed_tools", None)
+        return (getattr(other, "tool_runtime_snapshot", None) is snapshot
+                and getattr(other, "context_scope", None) == scope
+                and getattr(other, "archive_tool_calls", None) is archive
+                and (archive is None or len(archive) == count)
+                and (None if allowed is None else tuple(allowed)) == authority
+                and getattr(other, "_capability_update_source", None) is source
+                and getattr(other, "_capability_update_epoch", None) == epoch
+                and (source is None or (not source.closed and source.current()[0] == epoch))
+                and (not expiry or time.time() < expiry))
+    return matches
+
+
+def _current_surface_check(agent, params, *, presentation=None) -> Callable[[], bool]:
+    """仅比较已冻结的依赖、授权和展示证据，锁内复核不刷新权限或发探针。"""
+    from ..agent_core.native_tool_protocol import (
+        effective_native_schema_settings,
+        native_schema_presentation,
+    )
+
+    config, backend = getattr(agent, "config", None), getattr(agent, "backend", None)
+    protocol = getattr(params, "tool_protocol_snapshot", None)
+    settings = effective_native_schema_settings(agent, params)
+    if presentation is None:
+        presentation = native_schema_presentation(agent, params)
+    authorized = _permission_check(params)
+
+    def current() -> bool:
+        return (getattr(agent, "config", None) is config and getattr(agent, "backend", None) is backend
+                and getattr(params, "tool_protocol_snapshot", None) is protocol and authorized(params)
+                and effective_native_schema_settings(agent, params) == settings
+                and native_schema_presentation(agent, params) == presentation)
+    return current
+
+
+def _wire_tools_removed_in_order(baseline, candidate, removed: set[str]) -> bool:
+    from ..common import hot_json
+
+    def wire_bytes(value):
+        return hot_json.dumps(value, ensure_ascii=False, compact=True)
+
+    expected = tuple(name for name in baseline.tool_names if name not in removed)
+    if candidate.tool_names != expected or not baseline.tools:
+        return False
+    fixed_before = {key: value for key, value in baseline.payload.items() if key != "tools"}
+    fixed_after = {key: value for key, value in candidate.payload.items() if key != "tools"}
+    if wire_bytes(fixed_before) != wire_bytes(fixed_after):
+        return False
+    survivors = [tool for name, tool in zip(baseline.tool_names, baseline.tools, strict=True) if name not in removed]
+    next_tools = list(candidate.tools)
+    baseline_tail = baseline.tools[-1]
+    if baseline.tool_names[-1] in removed and "cache_control" in baseline_tail:
+        # 唯一的 Anthropic 尾断点可移动到新的表尾，其他描述符与新表尾正文逐字节比较。
+        if (not survivors or not next_tools or baseline_tail["cache_control"] != {"type": "ephemeral"}
+                or next_tools[-1].get("cache_control") != baseline_tail["cache_control"]
+                or any("cache_control" in tool for tool in baseline.tools[:-1])
+                or any("cache_control" in tool for tool in next_tools[:-1])):
+            return False
+        next_tools[-1] = {key: value for key, value in next_tools[-1].items() if key != "cache_control"}
+    return wire_bytes(survivors) == wire_bytes(next_tools)
 
 
 # LLM: 只读结构化归档记录的工具名（与活动回合缓存分叉同一读法），不看正文；无副作用。
@@ -610,4 +1008,6 @@ def compact_discovered_tools(
     # CAS 调用方按 metadata.update 合并本结果，删键不会落盘；已有的待并入键全部并入后写成空表，从未有过就不新增。
     if pending or PENDING_DISCOVERED_TOOLS_KEY in metadata:
         metadata[PENDING_DISCOVERED_TOOLS_KEY] = list(pending)
+    if committed != loaded or metadata.get(_DISCOVERY_EXPOSURE_EPOCH_KEY) is None:
+        _advance_discovery_exposure_epoch(metadata)
     return {"metadata": metadata, "loaded_tool_names": committed}

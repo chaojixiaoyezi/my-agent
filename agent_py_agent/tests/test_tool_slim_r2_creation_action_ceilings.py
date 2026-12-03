@@ -14,6 +14,7 @@ from agent_py_agent.agent.agent_core.orchestration.create_policy import (
 from agent_py_agent.agent.agent_core.orchestration_tools import CreateSubagentsTool
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts.business_api import register_business_tools
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.runtime_context import (
     restore_current_subagent_context,
     set_current_subagent_context,
@@ -51,7 +52,7 @@ def _make_business_subagent_host(
     agent = SimpleAgent(config, workspace)
     if disabled_tools:
         agent.tools.disabled_tool_names.update(disabled_tools)
-    agent.config.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     agent.business_operation_store = agent.tools.operation_store
     agent._local_business_services_cache = None
     register_business_tools(agent)

@@ -7,8 +7,8 @@ import pytest
 from agent_py_agent.agent.agent_core.runtime import minimal_tool_audit
 from agent_py_agent.agent.agent_core.runtime.live_archive import archive_tool_call_if_enabled
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+from agent_py_agent.tests._credential_test_helpers import _active
 from agent_py_agent.tests.test_feishu_cloud_tool import _agent
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active
 
 
 @pytest.mark.parametrize('kind', ['user', 'group', 'main'])

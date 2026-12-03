@@ -30,6 +30,7 @@ def _params(thread_id, *, scope="default", **attrs):
 # 函数用途: 钉住 e8353c857 引入的逐轮预载翻转（修复前第三轮首调命中≈0）。
 def test_authoring_preload_stays_on_the_next_turn(tmp_path, monkeypatch):
     chain, simulator, scenario = _environment(tmp_path, monkeypatch)
+    chain.agent.config.tool_discovery_cache_pin_enabled = False
     starts = []
     for prompt in ("SIM-TURN1 第一条：看一下工作区。", "SIM-TURN2 第二条：帮我写个脚本整理一下。",
                    "SIM-TURN3 第三条：最后确认一次。"):

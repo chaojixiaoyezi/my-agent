@@ -7,6 +7,7 @@ import hashlib
 import json
 import logging
 import os
+import sqlite3
 import stat
 import sys
 import threading
@@ -315,17 +316,56 @@ def _queue(scope: _Scope, parent: int) -> list[dict[str, Any]]:
     return entries
 
 
-# LLM: 只有证明原请求进程已死才移除排队项；未知项保留原位，不能超时越过。
-# 函数用途: 在同一gate内清理已死排队者并保持存活者FIFO。
+def _keep_ticket(scope, entry):
+    if entry.get('initial_run') is not True:
+        return _identity_live(entry.get('identity')) is not False
+    from .run_store import WorkflowRunStore
+
+    store = WorkflowRunStore(scope.root)
+    try:
+        data = store._status_snapshot(entry['run_id'])
+    except (OSError, ValueError, sqlite3.Error):
+        # 缺少规范执行证明时，保留原队首排序和责任。
+        return True
+    if (data.get('workflow_run_id') != entry['run_id'] or data.get('workflow_id') != entry.get('asset_id')):
+        raise _StateError('持久队列票据与原运行身份不匹配')
+    return data.get('status') == 'queued'
+
+
 def _prune_queue(scope: _Scope, parent: int) -> list[dict[str, Any]]:
     entries = _queue(scope, parent)
-    kept = [
-        entry for entry in entries
-        if _identity_live(entry.get("identity")) is not False
-    ]
+    kept = [entry for entry in entries if _keep_ticket(scope, entry)]
     if len(kept) != len(entries):
         _write_queue(parent, kept)
     return kept
+
+
+def recover_initial_ticket(owner_home, asset_id, run_id, callback, *, nonce=None, submitter=None, monitor_submitter=False):
+    """新宿主只认原票据，新建回调也只能在原 FIFO 和原资产门下绑定。"""
+    scope = _scope(owner_home, 'workflow', asset_id, run_id)
+    if not _supported():
+        return None
+    with _gate(scope, blocking=False) as parent:
+        for position, ticket in enumerate(_prune_queue(scope, parent), 1):
+            if ticket['run_id'] != run_id or ticket.get('initial_run') is not True:
+                continue
+            if (nonce is not None and ticket.get('nonce') != nonce
+                    or ticket.get('lifecycle') != 'workflow' or ticket.get('policy') != 'queue'
+                    or ticket.get('sealed_initial', False) is not (nonce is not None and submitter is not None)):
+                return None
+            current = _self_identity()
+            original = ticket.get('identity')
+            if submitter is not None and original != submitter:
+                return None
+            live = True if original == current else _identity_live(original)
+            if monitor_submitter and (current is None or original == current or live is None):
+                return None
+            # 维护可观察已证实的外部提交者；取队首仍须核其退出，同进程回调沿原提交入口。
+            if callback is not None and current is not None and (original == current or live is False or monitor_submitter):
+                _QUEUE_ARBITER.add(scope, _QueuedCall(ticket, copy_context(), callback))
+            return {'status': 'queued', 'queue_position': position, 'run_id': run_id, 'workflow_run_id': run_id,
+                    **({'submitter_live': live} if monitor_submitter else {})}
+    return None
 
 
 # LLM: 半写或坏claim表示未知持有者，绝不以解析失败、年龄或PID单独回收。
@@ -475,17 +515,34 @@ def _execute(scope: _Scope, lease: _Lease, callback: Callable[[], Any]):
     finally:
         key = _claim_key(scope, lease)
         _PENDING_RELEASES[key] = lease
+        next_initial = None
         try:
             with _gate(scope) as parent:
                 store = _lifecycle_store(scope, lease)
                 if store is not None and store._finish_concurrency_claim(lease) != 'release_pending':
                     _PENDING_RELEASES.pop(key, None)
+                    if lease.record.get('initial_run') is True:
+                        _prune_queue(scope, parent)
                 else:
                     _release_locked(scope, parent, lease)
+                    if store is not None:
+                        entries = _prune_queue(scope, parent)
+                        if (entries and entries[0].get('initial_run') is True
+                                and entries[0]['run_id'] != lease.record.get('run_id')):
+                            next_initial = entries[0]['run_id']
         except Exception as exc:
             _log_failure('claim_cleanup', exc)
         finally:
             _QUEUE_ARBITER.exited(scope, callback)
+            if next_initial is not None:
+                try:
+                    from .engine import WorkflowEngine
+                    WorkflowEngine(scope.root).recover_queued_workflow(next_initial, owner_maintenance=True)
+                except BlockingIOError:
+                    # 其它本地/跨进程承办者已竞争原票，维护窗口后续仍可发现。
+                    pass
+                except Exception as exc:
+                    _log_failure('queued_recovery', exc)
 
 
 def _reconcile_workflow_claim(owner_home, asset_id, run_id):
@@ -565,7 +622,7 @@ class _AssetQueueArbiter:
                 thread.start()
                 self._thread = thread
             pending = self._tickets.setdefault(scope, {})
-            pending[call.ticket['nonce']] = call
+            pending.setdefault(call.ticket['nonce'], call)
             if len(pending) == 1:
                 self._wake_locked(scope)
 
@@ -632,17 +689,16 @@ class _AssetQueueArbiter:
         with _gate(scope, blocking=False) as parent:
             if _holder(scope, parent) is not None:
                 return
-            entries = _queue(scope, parent)
-            index = 0
-            while index < len(entries) and _identity_live(entries[index].get('identity')) is False:
-                index += 1
-            if index:
-                entries = entries[index:]
-                _write_queue(parent, entries)
-            if not entries:
-                with self._changed:
-                    self._tickets.pop(scope, None)
-                return
+            entries = _prune_queue(scope, parent)
+            live_nonces = {entry['nonce'] for entry in entries}
+            with self._changed:
+                pending = self._tickets[scope]
+                for nonce in tuple(pending):
+                    if nonce not in live_nonces:
+                        pending.pop(nonce)
+                if not pending:
+                    self._tickets.pop(scope)
+                    return
             ticket = entries[0]
             nonce = ticket['nonce']
             with self._changed:
@@ -652,15 +708,25 @@ class _AssetQueueArbiter:
             if call.ticket != ticket:
                 raise _StateError('当前队首票据已发生身份变化')
 
-            lease = _create_claim(parent, ticket)
+            claimed_ticket = ticket
+            current_identity = _self_identity()
+            if current_identity is None:
+                return
+            if ticket['identity'] != current_identity:
+                if ticket.get('initial_run') is not True or _identity_live(ticket['identity']) is not False:
+                    return
+                claimed_ticket = {**ticket, 'identity': current_identity}
+            lease = _create_claim(parent, claimed_ticket)
             _bind_claim(scope, parent, lease)
             try:
-                try:
-                    _write_queue(parent, entries[1:])
-                except OSError:
-                    # 原子替换后 ACK 失败时，以原票据是否还在为准。
-                    if any(entry['nonce'] == nonce for entry in _queue(scope, parent)):
-                        raise
+                if ticket.get('initial_run') is not True:
+                    try:
+                        _write_queue(parent, entries[1:])
+                    except OSError:
+                        # 原子替换后 ACK 失败时，以原票据是否还在为准。
+                        if any(entry['nonce'] == nonce for entry in _queue(scope, parent)):
+                            raise
+                # 初始运行票保留到规范账本结算，覆盖 claim 已建、线程尚未进入的进程退出窗口。
                 worker = threading.Thread(
                     target=call.context.run, args=(_queue_worker, scope, lease, call.callback),
                     name=f'workflow-queue-{nonce}', daemon=True,
@@ -828,6 +894,8 @@ def dispatch(
     operation_key=None,
     operation_fingerprint=None,
     business_context=None,
+    initial_run=False,
+    initial_nonce=None,
 ):
     if type(policy) is not str or policy not in ("allow", "skip_if_running", "queue"):
         return {"status": "skipped", "error_code": "INVALID_CONCURRENCY_POLICY"}
@@ -865,7 +933,7 @@ def dispatch(
         entries = _queue(scope, parent)
         holder = _holder(scope, parent)
         # 仅在存量票据将影响真实准入或容量时检查身份。
-        if entries and (holder is None or len(entries) >= queue_limit):
+        if entries and (holder is None or len(entries) >= queue_limit or operation_key is not None):
             entries = _prune_queue(scope, parent)
         if operation_key is not None:
             original = _control_admission(
@@ -875,7 +943,7 @@ def dispatch(
                 return original
         ticket = {
             "schema": "workflow-concurrency-ticket.v1",
-            "nonce": uuid.uuid4().hex,
+            "nonce": initial_nonce or uuid.uuid4().hex,
             "run_id": run_id,
             "identity": identity,
         }
@@ -922,6 +990,10 @@ def dispatch(
                 if business_context:
                     receipt["business_context"] = business_context
                 return receipt
+            if initial_run and _lifecycle is not None:
+                ticket['initial_run'] = True
+                if initial_nonce is not None:
+                    ticket['sealed_initial'] = True
             entries.append(ticket)
             position = len(entries)
             try:

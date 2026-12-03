@@ -64,7 +64,6 @@ from ...models import (
     TakeoverRecord,
     TaskStatus,
     VerificationEvidence,
-    VerificationStatus,
     failure_type_from_task_status,
     task_has_failure_status,
     task_has_status,
@@ -1590,7 +1589,6 @@ def _commit_task_inside_guard(
     if preserve_child_links:
         _merge_existing_child_links(service, task)
         _merge_existing_takeover_state(service, task)
-    _project_closed_audit_source_state(task)
     now = time.time()
     sanitize_self_locked_delivery_targets(task, now)
     record_locked_files_change(task, previous_locked, now)
@@ -1998,12 +1996,15 @@ def normalize_failure_handoff(value: object) -> FailureHandoff:
     payload = {key: value[key] for key in _field_names(FailureHandoff) if key in value}
     for key in ("artifact_refs", "evidence_refs", "avoid_next_time"):
         payload[key] = sequence_strings(payload.get(key), allow_scalar=True)
+    payload["error_details"] = _dict_value(payload.get("error_details"))
     payload["created_at"] = _safe_float(payload.get("created_at"))
     return FailureHandoff(**payload)
 
 
 def refresh_failure_handoff(task: SubAgentTask) -> FailureHandoff:
     if not should_write_failure_handoff(task):
+        task.error_code = ""
+        task.error_details = {}
         task.failure_handoff = FailureHandoff()
         return task.failure_handoff
     task.failure_handoff = FailureHandoff(
@@ -2011,7 +2012,7 @@ def refresh_failure_handoff(task: SubAgentTask) -> FailureHandoff:
         status=task.status,
         failure_type=task.failure_type or failure_type_from_task_status(task.status),
         risk_level=_failure_handoff_risk_level(task),
-        warning=task.latest_summary or _default_failure_warning(task),
+        warning=(task.runner_last_error if task.error_code else task.latest_summary) or _default_failure_warning(task),
         last_safe_checkpoint_ref=task.checkpoint_json or task.checkpoint_ref,
         artifact_refs=list(dict.fromkeys(task.artifact_refs)),
         evidence_refs=list(dict.fromkeys(task.evidence_refs)),
@@ -2019,6 +2020,8 @@ def refresh_failure_handoff(task: SubAgentTask) -> FailureHandoff:
         recommended_next_action=_recommended_next_action(task),
         auto_rescue=False,
         created_at=task.updated_at or task.heartbeat_at or task.created_at or time.time(),
+        error_code=task.error_code,
+        error_details=dict(task.error_details),
     )
     return task.failure_handoff
 
@@ -2054,6 +2057,9 @@ def _avoid_next_time(task: SubAgentTask) -> list[str]:
 def _recommended_next_action(task: SubAgentTask) -> str:
     if task.failure_type in _HIGH_RISK_FAILURE_TYPES:
         return "先外置黑盒输出，再让接管代理读取摘要和 checkpoint。"
+    next_action = task.error_details.get("next_action")
+    if task_has_status(task, TaskStatus.FAILED) and isinstance(next_action, str) and next_action:
+        return next_action
     if task.blockers:
         return f"先解决阻塞项：{task.blockers[0]}"
     return "读取 checkpoint、failure_handoff 和 evidence refs 后再决定是否接管。"
@@ -2252,6 +2258,7 @@ def _preserve_canonical_task_control(existing: SubAgentTask, task: SubAgentTask)
     if not stale:
         return
     task.status, task.failure_type, task.ended_at = existing.status, existing.failure_type, existing.ended_at
+    task.error_code, task.error_details = existing.error_code, existing.error_details
     task.runner_active_attempt_id = existing.runner_active_attempt_id
     task.runner_abandoned_attempt_ids = _unique_strings([
         *existing.runner_abandoned_attempt_ids, *task.runner_abandoned_attempt_ids,
@@ -2449,39 +2456,6 @@ def _merge_existing_takeover_state(service: SubAgentPersistenceService, task: Su
     task.locked_files = _unique_strings([*existing.locked_files, *task.locked_files])
 
 
-# LLM: canonical task persistence is the last shared write boundary for every
-# runner, cancellation path and narrow lifecycle repair.  A named Audit watch
-# already marked closed is a durable control fact; no stale runner snapshot may
-# persist RUNNING/PENDING/BLOCKED over it.
-# 函数用途：统一保存子代理状态前读取来源 watch 的结构化生命周期；已关闭就单调
-# 投影为 CANCELLED，并废弃仍挂在旧快照上的 attempt。
-def _project_closed_audit_source_state(task: SubAgentTask) -> None:
-    attrs = getattr(task, "attributes", {}) or {}
-    from ....common.audit_activation import (
-        structured_audit_source_worker_attributes,
-    )
-
-    if not structured_audit_source_worker_attributes(attrs):
-        return
-    try:
-        from ....ingestion.source_worker import source_worker_lifecycle_state
-
-        closed = source_worker_lifecycle_state(task) == "closed"
-    except Exception:
-        closed = False
-    if not closed:
-        return
-    attempt_id = str(getattr(task, "runner_active_attempt_id", "") or "").strip()
-    if attempt_id and attempt_id not in task.runner_abandoned_attempt_ids:
-        task.runner_abandoned_attempt_ids.append(attempt_id)
-    task.runner_active_attempt_id = ""
-    task.status = TaskStatus.CANCELLED.value
-    task.verification_status = VerificationStatus.UNVERIFIED.value
-    task.failure_type = FailureType.CANCELLED.value
-    task.blockers = []
-    task.ended_at = task.ended_at or time.time()
-
-
 def _refresh_system_tree_snapshot(task: SubAgentTask) -> None:
     attrs = dict(getattr(task, "attributes", {}) or {})
     attrs["system_tree"] = {
@@ -2603,6 +2577,7 @@ def task_from_payload(data: dict[str, Any]) -> SubAgentTask:
     data["latest_status_report"] = _normalize_status_report(data.get("latest_status_report"))
     data["inheritance_manifest"] = normalize_inheritance_manifest(data.get("inheritance_manifest"))
     data["failure_handoff"] = normalize_failure_handoff(data.get("failure_handoff"))
+    data["error_details"] = _dict_value(data.get("error_details"))
     data["security_signals"] = [
         normalize_security_signal(item) for item in data.get("security_signals", []) if isinstance(item, dict)
     ]

@@ -316,5 +316,5 @@ def test_the_parked_run_partial_rows_stay_out_of_the_user_turn_history():
     # 没有停放标记（或续跑结束撤下标记）时，同一条记录照常进入历史。
     plain = request_context._gateway_history_source(rows, "gwreq-user", None)
     assert [row.message_id for row in plain.rows] == ["m1", "m2", "m3"]
-    assert history_row_selected(rows[1], current_request_id="gwreq-user", work_scope=None) is True
-    assert history_row_selected(rows[1], current_request_id="gwreq-user", work_scope=None, parked_task_id="srun_p") is False
+    assert history_row_selected(rows[1], current_request_id="gwreq-user") is True
+    assert history_row_selected(rows[1], current_request_id="gwreq-user", parked_task_id="srun_p") is False

@@ -46,8 +46,6 @@ AGENT_TOOL_APPROVAL_CONSUMER_SCHEMA = "subagent_tool_approval_consumer.v1"
 AGENT_TOOL_APPROVAL_DISCOVERY_SECONDS = 1.5
 # 子代理工具审批：消费者拿到的租约 15 秒，超时未提交就让位，避免卡死的审批占住队列。
 AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS = 15.0
-# 子代理工具审批：轮询间隔 0.05 秒（20 次/秒），足够灵敏又不烧 CPU。
-AGENT_TOOL_APPROVAL_POLL_SECONDS = 0.05
 # 子代理工具审批：同一时刻最多挂起 32 条审批，超出直接拒绝，防止积压。
 AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT = 32
 
@@ -683,48 +681,57 @@ def _wait_for_agent_tool_approval(
     retirement_origin = retirement_origin or _ApprovalRetirementOrigin(handle)
     forced = plugin_gate_required(handle.request)
     options = options or ToolApprovalWaitOptions()
-    poll_seconds = options.poll_seconds if options.poll_seconds is not None else AGENT_TOOL_APPROVAL_POLL_SECONDS
     discovery_seconds = options.discovery_seconds if options.discovery_seconds is not None else AGENT_TOOL_APPROVAL_DISCOVERY_SECONDS
     consumer_lease_seconds = options.consumer_lease_seconds if options.consumer_lease_seconds is not None else AGENT_TOOL_APPROVAL_CONSUMER_LEASE_SECONDS
     mode_decision_provider = options.mode_decision_provider
-    interval = max(0.01, float(poll_seconds or AGENT_TOOL_APPROVAL_POLL_SECONDS))
-    while True:
-        if _cancelled(cancellation_token):
-            return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "cancelled"), origin=retirement_origin)
-        if not handle.scope_valid():
-            return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "unavailable", reason_code="APPROVAL_UNAVAILABLE"), origin=retirement_origin)
-        report = read_json_object_report(handle.path, context="subagent.tool_approval.wait")
-        if report.load_error is not None or not report.payload:
-            return ToolApprovalDecision(handle.request.permission_id, "unavailable")
-        now = time.time()
-        try:
-            deadline = approval_deadline(handle.request, report.payload.get("expires_at"))
-        except (TypeError, ValueError):
-            return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "unavailable", reason_code="APPROVAL_UNAVAILABLE"), origin=retirement_origin)
-        if now >= deadline:
-            return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT"), origin=retirement_origin)
-        decision = handle.decision_input() if handle.decision_input is not None else None
-        decision = decision or _record_decision(handle, report.payload)
-        if decision is not None:
-            _remove_exact_record(handle)
-            return decision
-        if not forced and mode_decision_provider is not None:
-            decision = mode_decision_provider(handle.request)
+    from ..gateway_parts.permission_bridge import approval_recheck_delay, approval_wait_wake
+
+    with approval_wait_wake(cancellation_token, (handle.path, handle.path.parent / ".consumer.json")) as wake:
+        while True:
+            wake.clear()
+            if _cancelled(cancellation_token):
+                return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "cancelled"), origin=retirement_origin)
+            if not handle.scope_valid():
+                return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "unavailable", reason_code="APPROVAL_UNAVAILABLE"), origin=retirement_origin)
+            report = read_json_object_report(handle.path, context="subagent.tool_approval.wait")
+            if report.load_error is not None or not report.payload:
+                return ToolApprovalDecision(handle.request.permission_id, "unavailable")
+            now = time.time()
+            try:
+                deadline = approval_deadline(handle.request, report.payload.get("expires_at"))
+            except (TypeError, ValueError):
+                return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "unavailable", reason_code="APPROVAL_UNAVAILABLE"), origin=retirement_origin)
+            if now >= deadline:
+                return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT"), origin=retirement_origin)
+            decision = handle.decision_input() if handle.decision_input is not None else None
+            decision = decision or _record_decision(handle, report.payload)
+            if decision is None and not forced and mode_decision_provider is not None:
+                decision = mode_decision_provider(handle.request)
             if decision is not None:
+                if _cancelled(cancellation_token) or time.time() >= deadline or not handle.scope_valid():
+                    # 外部决定可能已提交，回原退休门复核，不能删除其事实。
+                    continue
                 _remove_exact_record(handle)
                 return decision
-        now = time.time()
-        lease_seen_at = _consumer_seen_at(handle.path.parent, handle.scope.root_task_id)
-        from .im_tool_approval import im_approval_wait_live
+            now = time.time()
+            lease_seen_at = _consumer_seen_at(handle.path.parent, handle.scope.root_task_id)
+            from .im_tool_approval import im_approval_wait_live
 
-        lease_fresh = (now - lease_seen_at <= max(1.0, float(consumer_lease_seconds))
-                       or (handle.consumer_live is not None and handle.consumer_live())
-                       or im_approval_wait_live(report.payload, now))
-        if not lease_fresh and now - handle.created_at >= max(0.0, float(discovery_seconds)):
-            transport = report.payload.get("im_control") or {}
-            reason = "APPROVAL_TRANSPORT_FAILED" if transport.get("delivery_status") == "failed" else "APPROVAL_UNAVAILABLE"
-            return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "unavailable", reason_code=reason), origin=retirement_origin)
-        time.sleep(interval)
+            lease_fresh = (now - lease_seen_at <= max(1.0, float(consumer_lease_seconds))
+                           or (handle.consumer_live is not None and handle.consumer_live())
+                           or im_approval_wait_live(report.payload, now))
+            if not lease_fresh and now - handle.created_at >= max(0.0, float(discovery_seconds)):
+                transport = report.payload.get("im_control") or {}
+                reason = "APPROVAL_TRANSPORT_FAILED" if transport.get("delivery_status") == "failed" else "APPROVAL_UNAVAILABLE"
+                return _retire_approval_wait(handle, ToolApprovalDecision(handle.request.permission_id, "unavailable", reason_code=reason), origin=retirement_origin)
+            # 按实际截止唤醒，租约续写须经原消费者记录复核。
+            next_check = min(deadline, now + approval_recheck_delay(options.poll_seconds))
+            lease_deadline = lease_seen_at + max(1.0, float(consumer_lease_seconds))
+            discovery_deadline = handle.created_at + max(0.0, float(discovery_seconds))
+            for expiry in (lease_deadline, discovery_deadline):
+                if now < expiry < next_check:
+                    next_check = expiry
+            wake.wait(max(0.0, next_check - time.time()))
 
 
 # LLM: 纯退休只取原permission→JSON try锁，不取op/Root/执行门；已有决定不覆写，未结必须准确typed而不能普通cancelled后丢义务。
@@ -818,7 +825,10 @@ def renew_agent_tool_approval_consumer(
             blocking=False,
         )
     except BlockingIOError:
-        pass
+        return target
+    from ..gateway_parts.permission_bridge import wake_approval_path
+
+    wake_approval_path(target)
     return target
 
 
@@ -1140,6 +1150,9 @@ def _resolve_agent_tool_approval_locked(agent, path, scope, request, decision, *
         payload['decision_by'] = record_interaction_actor(agent, interaction_actor, decision=decision.decision,
             actor=interaction_actor['actor_id'], **({} if blocking else {'blocking': False}))
     write_json_file_atomic(path, payload, **({} if blocking else {"blocking": False}))
+    from ..gateway_parts.permission_bridge import wake_approval_path
+
+    wake_approval_path(path)
     _note_owner_approval_change(agent, scope.root_task_id)
     return {"ok": True, "run_id": scope.run_id, "permission_id": request.permission_id, "decision": decision.decision,
             **({'clicked_by': payload['decision_by']} if payload.get('decision_by') else {})}

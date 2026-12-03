@@ -88,7 +88,7 @@ def test_context_freezes_borrowed_request_config_and_store_data(tmp_path):
     baseline = context_module.render_background_context(prepared)
 
     wake["metadata"]["source_id"] = "source-new"
-    request.reason = "audit_finding"
+    request.reason = "session_task"
     agent.config.background_context_max_string_chars = 2
     store.messages.append(
         {"thread_id": thread.thread_id, "role": "user", "content": "冻结后正文"}
@@ -97,25 +97,6 @@ def test_context_freezes_borrowed_request_config_and_store_data(tmp_path):
     assert "source-old" in baseline
     assert "source-new" not in baseline
     assert "冻结后正文" not in baseline
-
-
-def test_narrow_audit_render_excludes_prior_conversation(tmp_path):
-    agent, store, thread = _setup(tmp_path)
-    store.messages.append(
-        {"thread_id": thread.thread_id, "role": "user", "content": "PRIVATE_PRIOR_CHAT"}
-    )
-    store.tasks.bind({"thread_id": thread.thread_id, "task_id": "audit-a", "goal": "核对来源"})
-    prepared = context_module.prepare_background_context(
-        agent=agent, store=store, thread=thread,
-        request=_request(thread, task_id="audit-a", reason="audit_finding",
-                         wake_signal={"metadata": {"source_id": "source-a"}}),
-    )
-    rendered = context_module.render_background_context(prepared)
-    assert "Audit Task Objective" in rendered
-    assert '"task_id": "audit-a"' in rendered
-    assert "PRIVATE_PRIOR_CHAT" not in rendered
-    assert "## Recent Messages" not in rendered
-    assert "## Conversation Thread" not in rendered
 
 
 def test_history_projection_reuses_frozen_detached_anchor_and_scope(
@@ -198,9 +179,3 @@ def test_unknown_and_unreadable_history_never_fabricate_projection(
     assert result.status == "unreadable"
     assert result.load_errors
     assert result.seed is None and result.projection is None
-
-    disabled = history_module.background_conversation_history_seed(
-        agent, store, thread, _request(thread, reason="audit_finding")
-    )
-    assert disabled.status == "disabled"
-    assert disabled.seed is None and disabled.projection is None

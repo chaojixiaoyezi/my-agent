@@ -137,8 +137,7 @@ def auto_start_tasks(
 
 
 # LLM: 只读本进程模型调用准入的关门事实（contracts.model_call_ledger.model_call_admission_closure），不读文本、不改 run 状态。
-#   关门后新启动的 runner 第一次模型调用就会被拒，只会白占尝试次数；Audit 来源被结果归并改回 PENDING 后，session 收尾续派
-#   也会从这里绕过“停机后不自动重跑”（sol2 复审 38d7c8615 的必须修）。返回 blocked/host_shutdown 并带结构化码。
+#   关门后新启动的 runner 第一次模型调用就会被拒；这里提前返回带结构化错误码的 blocked/host_shutdown。
 # 函数用途: 宿主停机后拒绝自动启动子代理，返回拒绝回执；没停机返回 None。
 def _host_shutdown_refusal(skipped_run_ids: list[str]) -> dict[str, object] | None:
     from ....contracts.model_call_ledger import (

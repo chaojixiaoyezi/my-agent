@@ -230,12 +230,10 @@ class TestNormalizeAgentConfig:
         data = {
             "tool_catalog_mode": "full",
             "tool_catalog_categories": ["filesystem", "shell"],
-            "tool_catalog_include_examples": False,
         }
         normalized, warnings = normalize_agent_config(data)
         assert normalized["tool_catalog_mode"] == "full"
         assert normalized["tool_catalog_categories"] == ["filesystem", "shell"]
-        assert normalized["tool_catalog_include_examples"] is False
         assert warnings == []
 
     def test_agent_config_default_tool_catalog_is_short(self):
@@ -247,10 +245,24 @@ class TestNormalizeAgentConfig:
         config = AgentConfig()
         params = {item.name: item.default for item in dataclass_fields(ToolRegistryParams)}
 
-        assert config.tool_catalog_include_examples is False
+        assert config.tool_catalog_mode == "compact"
         # 参数减量第 3 批 E 组：目录条数、单条截断、详情截断和分页起点是代码常量或参数默认值，不再是配置项。
         assert (TOOL_CATALOG_LIMIT_COUNT, params["catalog_entry_max_chars"], TOOL_DETAIL_MAX_CHARS) == (80, 700, 4000)
         assert params["catalog_offset"] == 0
+
+    @pytest.mark.parametrize("value", ("false", "true"))
+    def test_load_config_ignores_retired_catalog_setting(self, tmp_path, value):
+        path = tmp_path / "older_agent_config.yaml"
+        path.write_text(f"tool_catalog_include_examples: {value}\n"
+                        'tool_catalog_mode: full\n'
+                        'tool_catalog_categories: ["filesystem", "shell"]\n', encoding="utf-8")
+
+        config = load_config(path)
+
+        assert not hasattr(config, "tool_catalog_include_examples")
+        assert "unknown config key: 'tool_catalog_include_examples'; ignored" in config.config_warnings
+        assert config.tool_catalog_mode == "full"
+        assert config.tool_catalog_categories == ["filesystem", "shell"]
 
     def test_normalize_agent_config_access_mode(self):
         normalized, warnings = normalize_agent_config({"access_mode": "full_access"})

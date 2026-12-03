@@ -201,6 +201,52 @@ def test_gateway_rebuild_obeys_original_terminal_age(tmp_path, monkeypatch, stat
     assert bool(ids(store)) is admitted
 
 
+@pytest.mark.parametrize("bounded", [False, True])
+def test_gateway_closed_foreground_projection_expires_only_without_pending_authority(tmp_path, monkeypatch, bounded):
+    from agent_py_agent.agent.gateway_parts import logging
+
+    store = LocalStore(tmp_path / "local.db")
+    agent = SimpleNamespace(local_store=store)
+    terminal = {"status": "work_pending", "turn_phase": "closed", "completed_at": CUTOFF - 100}
+    payloads = {
+        "expired": terminal,
+        "older-unproven": {"status": "work_pending", "completed_at": CUTOFF - 100},
+        "open": {**terminal, "turn_phase": "open"},
+        "unregistered-phase": {**terminal, "turn_phase": "CLOSED"},
+        "pending-notice": {**terminal, "notification": {"notification_status": "pending"}},
+        "active-owner-work": {**terminal, "conversation_runtime": {"task_id": "active-task"}},
+        "owner-ref": terminal,
+    }
+    for request_id, payload in payloads.items():
+        logging.log_gateway_payload(agent, {"id": request_id, "kind": "ask", **payload},
+                                    event_type="gateway_request_completed")
+    gateway_rows = {item.source_id: item for item in store.list_recent(source_type="gateway_request")}
+    old_worker = record(store, "other-domain", metadata=terminal)
+    active_worker = record(store, "active-task:child", metadata={"status": "running", "root_task_id": "active-task"})
+    legacy_event = record(store, "gateway_event", source="gateway_event", metadata=terminal)
+    with closing(sqlite3.connect(store.db_path)) as conn, conn:
+        conn.execute("UPDATE records SET created_at=?,updated_at=? WHERE source_type='gateway_request'",
+                     (CUTOFF - 100, CUTOFF - 100))
+    assert gateway_rows["expired"].metadata["turn_phase"] == "closed"
+    assert gateway_rows["pending-notice"].metadata["completion_notice_pending"] is True
+
+    deleted = []
+    for _ in range(25 if bounded else 1):
+        result = prune(store, before=CUTOFF, protected_source_ids=["owner-ref"],
+                       **({"max_scan": 3} if bounded else {}))
+        deleted.extend(result["deleted_ids"])
+        if not result.get("partial"):
+            break
+    assert deleted == [gateway_rows["expired"].id]
+    assert ids(store) == ({item.id for key, item in gateway_rows.items() if key != "expired"}
+                          | {old_worker.id, active_worker.id, legacy_event.id})
+
+    monkeypatch.setattr(logging, "time", SimpleNamespace(time=lambda: NOW))
+    original_ids = ids(store)
+    assert logging._index_gateway_payload(agent, {"id": "expired", **terminal}) is False
+    assert ids(store) == original_ids, "旧终态经重建不能复生"
+
+
 def test_gateway_rebuild_uses_file_mtime_only_when_payload_has_no_time(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import logging
 
@@ -573,18 +619,6 @@ def test_r2_gateway_event_requires_explicit_terminal_status(tmp_path, status):
     assert prune(store, before=CUTOFF)["deleted_ids"] == ([item.id] if status else [])
 
 
-# LLM: 事件名只能来自显式宿主终态集合，不能把任意包含completed的字符串当完成。
-# 函数用途: 在事件写入时保存可用于TTL判定的明确终态。
-@pytest.mark.parametrize(("event", "expected"), [("gateway_request_completed", "completed"),
-    ("gateway_request_failed", "failed"), ("gateway_start", ""), ("not_completed", "")])
-def test_r2_gateway_event_writer_projects_known_terminal_event(tmp_path, event, expected):
-    from agent_py_agent.agent.gateway_parts.logging import log_gateway_event
-
-    store = LocalStore(tmp_path / "local.db")
-    log_gateway_event(SimpleNamespace(local_store=store, store_event_mirror_enabled=True), event, {})
-    assert store.list_recent()[0].metadata["status"] == expected
-
-
 # LLM: 用真实大于默认软预算的正文测试流式hash；禁止read_bytes以免偷读整文件。
 # 函数用途: 保证超大单文件每轮仍能前进，同时不放开后续文件预算。
 def test_r2_oversized_blob_is_streamed_and_one_blob_makes_progress(tmp_path, monkeypatch):
@@ -939,25 +973,6 @@ def test_h08_pending_task_projection_is_not_expired(tmp_path, monkeypatch, locat
     assert not projections._task_projection_expired(task)
     projections.rebuild_derived_projections(manager, task.id)
     assert ids(manager.local_store)
-
-
-# LLM: 不启用时连local_store属性也不访问；配置和显式属性均可启用，属性False优先。
-# 函数用途: 验证Gateway事件镜像默认关闭且开关不会误关原请求日志路径。
-@pytest.mark.parametrize(("attribute", "configured", "enabled"), [
-    (None, False, False), (False, True, False), (True, False, True), (None, True, True)])
-def test_holistic_gateway_event_mirror_gate(attribute, configured, enabled):
-    from agent_py_agent.agent.gateway_parts import logging
-
-    calls = []
-    agent = SimpleNamespace(config=SimpleNamespace(store_event_mirror_enabled=configured),
-        local_store=SimpleNamespace(log_record=lambda **kwargs: calls.append(kwargs)))
-    if attribute is not None:
-        agent.store_event_mirror_enabled = attribute
-    logging.log_gateway_event(agent, "gateway_request_completed", {"id": "synthetic"})
-    assert bool(calls) is enabled
-    if enabled:
-        assert calls[0]["source_type"] == "gateway_event"
-        assert calls[0]["metadata"]["status"] == "completed"
 
 
 def _case_fd_snapshot(tmp_path, snapshot=None):

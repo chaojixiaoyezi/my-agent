@@ -92,7 +92,6 @@ def test_other_gateway_is_still_stoppable_from_a_hosted_tool(monkeypatch, tmp_pa
          patch.object(gateway_process, "gateway_paths", return_value=paths), \
          patch.object(gateway_process, "get_running_pid", return_value=_HOST_PID + 7), \
          patch.object(gateway_process, "write_targeted_gateway_stop_request", return_value={"ok": True}) as stop_request, \
-         patch.object(gateway_process, "log_gateway_event"), \
          patch.object(gateway_process, "wait_for_pid_exit", return_value=True):
         assert gateway_process.cmd_gateway_stop(args) == 0
     stop_request.assert_called_once()

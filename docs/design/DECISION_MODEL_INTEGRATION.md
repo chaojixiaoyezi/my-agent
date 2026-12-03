@@ -486,12 +486,12 @@ P5-C 规划首片只在当前主代理读取已有多项 Todo 时追加一个 ex
 自学习点的前置合同见[只读审计](../tasks/DECISION_MODEL_SELF_LEARNING_AUDIT.md)。S1 提案/确认链已合入 main（`e9ead5ae3`）：`enable_self_learning` 默认关闭；开启后 runner 结果先记录 lesson Candidate，再由 `capability/skill_proposals.py` 为 `subagent_lesson`、带精确 task/run 来源的候选按固定模板生成提案，O_EXCL 幂等写入 `<owner_home>/data/skill_proposals/`（不用会被 Curator 迁移清理的 `learning_drafts`），生成失败只记工作日志。只有用户 `my-agent skills proposals confirm <id> --expected-revision N` 能在 owner 锁内复核版本、草稿 hash、来源 Candidate（未脱敏、hash 未变、状态有效）与目标不存在，并通过 `parse_skill_file(require_frontmatter=True)`、`scan_skill(agent_generated)` 与不 force 的 `install_decision` 后，把 Skill 原子装到 `<owner_home>/skills/lesson-*`；失败不写目标、提案保持待确认。2026-09-26 起按用户决定（自学习不逐条审批），自学习开启时新提案立即以 `confirmed_by=auto` 走同一确认链，主代理任务另有自动总结 Skill（S3，见[自动总结 Skill 设计](SKILL_AUTO_SUMMARY.md)）；上面的“只有用户能确认”描述的是 S1 当时语义。S2 已合入 main（`1132fd9d0`，见下文“P5-C 自学习 S2”），现在只对遗留的待确认提案生效：独立决策点定名 `skill_proposal_review`（审计里暂称 `self_learning`，改名以表明它只管待确认提案的审核顺序），默认关闭，Jev 只能给已存在的待确认提案排审核先后，不能生成正文、确认、拒绝或写 Skill。
 如果用户显式要求一次 Jev 分析而服务不可用，应明确报告该分析未完成；不能拿普通模型结果冒充 Jev。
 
-### P5-A 缺口 2：主模型的只读长期记忆检索工具 `memory_search`（2026-10-02，J9，默认关）
+### P5-A 缺口 2：主模型的只读长期记忆检索工具 `memory_search`（J9）
 
 - **缺口**：自动召回漏掉的事实，主模型自己查不到。它的工具面只有 `remember`（list 会整表列出、不过滤也不截断）、`session_search`（查会话历史索引）和 `search_text`（查文件）。
-- **开关**：主配置 `enable_memory_search_tool`，默认 `false`。
-  - 开着才注册工具，关着工具目录里根本不出现。
-  - 它决定模型多一个读本人长期记忆的工具，所以按安全边界处理：模型不能经 `user_config` 自己打开；用户可经 `/settings`（TUI 和 IM 同一入口）或配置文件打开，Gateway 重启后生效。
+- **开关**：主配置 `enable_memory_search_tool`，R9 Batch 3 收口后默认 `true`。
+  - 默认工具发现按本轮权限决定可用性。符合条件的主会话可用 `tool_search` 查到该工具。
+  - 用户可经 `/settings` 或配置文件调整。参数目录沿用该设置原有的 Gateway 重启生效标签。模型无权通过 `user_config` 修改该项。
 - **工具与参数**：`memory_search`。
   - `query`：必填，检索文本。
   - `limit`：1–10，默认 5。

@@ -390,6 +390,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
             "turn_started": self._handle_turn_status,
             "turn_interrupt_requested": self._handle_turn_status,
             "turn_completed": self._handle_turn_status,
+            "turn_unfinished": self._handle_turn_status,
             "turn_failed": self._handle_turn_status,
             "turn_observation_ended": self._handle_turn_status,
             "turn_interrupted": self._handle_turn_status,
@@ -1206,7 +1207,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # LLM: turn状态只由kind映射；按精确请求收口，其他仍在途的回合保留其显示phase，不解析文案。
     # 函数用途: 收口临时展示并更新当前回合状态和事件时间。
     def _handle_turn_status(self, event: TuiEvent) -> None:
-        terminal = event.kind in {"turn_completed", "turn_failed", "turn_interrupted", "turn_observation_ended"}
+        terminal = event.kind in {"turn_completed", "turn_unfinished", "turn_failed", "turn_interrupted", "turn_observation_ended"}
         if terminal:
             self._clear_tool_input_blocks()
             self._active_turn_phases.pop(event.request_id, None)
@@ -1434,6 +1435,7 @@ def _status_for_turn_event(status: TuiStatus, event: TuiEvent) -> TuiStatus:
         "turn_started": "running",
         "turn_interrupt_requested": "interrupting",
         "turn_completed": "idle",
+        "turn_unfinished": "idle",
         "turn_failed": "failed",
         "turn_observation_ended": "idle",
         "turn_interrupted": "interrupted",

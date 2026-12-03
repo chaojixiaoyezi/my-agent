@@ -3,7 +3,7 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
@@ -26,6 +26,7 @@ from .tool_ir_history import (
 )
 
 if TYPE_CHECKING:
+    from ..backends.base import NativeWireView
     from ._runtime_params import ToolLoopExecuteParams
 
 
@@ -91,6 +92,144 @@ class ToolLoopRequestProjection:
     messages: list[dict[str, Any]] | None = field(default=None, repr=False)
     tools: list[dict[str, Any]] | None = field(default=None, repr=False)
     tool_choice: ToolChoice | None = None
+    wire_view: NativeWireView | None = field(default=None, kw_only=True, repr=False)
+    available_tools: tuple[dict[str, Any], ...] | None = field(default=None, kw_only=True, repr=False)
+
+
+_UNRESOLVED_WIRE_OPTIONS = object()
+
+
+def native_request_wire_options(backend, agent, params, system_instruction, choice, *, token_budget=None):
+    """沿实际发送入口读取本次同一组宿主选项。"""
+    from .tool_model_generation import _provider_request_options
+
+    state = SimpleNamespace(agent=agent, params=params, system_instruction=system_instruction,
+                            first_token_timeout_seconds=0.0, token_budget=token_budget)
+    return _provider_request_options(backend, state, forced=choice is not None and choice.mode != "auto")
+
+
+def bind_native_request_wire(
+    agent, params, projection: ToolLoopRequestProjection, *, request_options=_UNRESOLVED_WIRE_OPTIONS,
+) -> ToolLoopRequestProjection:
+    """用实际发送适配器冻结完整候选；未知或需展开媒体的表面保留原计量。"""
+    from ..backends.base import native_request_wire_view
+    from ..backends.errors import ProviderModelCapabilityError, ProviderRequestShapeInvalidError
+    from ..backends.request_budget import RequestBudgetExceeded
+    from ..backends.request_content import classify_nontext_content
+
+    if projection.messages is None or projection.status != "ready":
+        return projection
+    nontext = classify_nontext_content(projection.messages)
+    if nontext.media or nontext.unknown:
+        return projection
+    backend = getattr(agent, "backend", None)
+    if backend is None:
+        return projection
+    tools = list(projection.available_tools) if projection.available_tools is not None else projection.tools
+    choice = projection.tool_choice if tools else None
+    if request_options is _UNRESOLVED_WIRE_OPTIONS:
+        request_options = native_request_wire_options(backend, agent, params, projection.system_instruction, choice)
+    try:
+        wire = native_request_wire_view(backend, projection.provider_prompt or "", tools=tools or None, tool_choice=choice,
+                         messages=projection.messages, request_options=request_options)
+    except (ProviderModelCapabilityError, ProviderRequestShapeInvalidError, RequestBudgetExceeded):
+        return projection
+    return replace(projection, wire_view=wire) if wire is not None else projection
+
+
+def isolate_model_candidate(agent, params, prepared: ToolLoopRequestInput):
+    """在原模型依赖内验证已提交的请求；候选独占展示、IR 和计量缓存。"""
+    from ..conversation.tool_discovery import (
+        committed_compact_proof,
+        verify_committed_compact_projection,
+    )
+    from .model.context_estimate_cache import ContextEstimateMemo
+
+    proof = committed_compact_proof(params)
+    if proof is not None:
+        original = bind_native_request_wire(agent, params, project_tool_loop_request(prepared))
+        verify_committed_compact_projection(agent, params, original)
+    return replace(params, tool_ir_history=deepcopy(params.tool_ir_history),
+                   provider_history_messages=deepcopy(params.provider_history_messages),
+                   tool_context=deepcopy(params.tool_context), loaded_tool_names=set(params.loaded_tool_names),
+                   live_archive_state=deepcopy(params.live_archive_state),
+                   _context_estimate_memo=ContextEstimateMemo(), _native_tools_memo={})
+
+
+def prepare_adopted_model_request(agent, params, prepared: ToolLoopRequestInput):
+    """在候选依赖内以本轮授权重新准备协议和工具，用真实适配器冻结并计量同一请求。"""
+    from ..conversation.tool_discovery import rebind_committed_compact_projection
+    from ..model_guidance import provider_system_instruction
+    from .native_tool_protocol import (
+        model_turn_tool_choice,
+        resolve_native_tool_surface,
+        select_tool_protocol,
+    )
+
+    protocol = select_tool_protocol(agent, run_id=params.run_id, request_id=params.request_id,
+                                    runtime_snapshot=params.tool_runtime_snapshot)
+    candidate = replace(params, tool_protocol_snapshot=protocol)
+    surface = resolve_native_tool_surface(agent, candidate)
+    tools = (surface.materialize() or None) if surface is not None else None
+    choice = model_turn_tool_choice(candidate, tools)
+    request_input = replace(prepared, tool_protocol_snapshot=protocol, native_tools=tuple(tools or ()),
+                            tool_choice=choice, system_instruction=provider_system_instruction(agent.backend))
+    projected, options = _project_candidate_wire(agent, candidate, request_input)
+    rebind_committed_compact_projection(agent, candidate, projected, presentation=surface.presentation if surface else None)
+    if projected.wire_view is not None:
+        payload = projected.wire_view.payload
+    else:
+        payload = agent.backend.project_generate_payload(projected.provider_prompt, tools=tools,
+            tool_choice=choice if tools else None, messages=projected.messages, request_options=options)
+    return candidate, request_input, projected, payload
+
+
+def _project_candidate_wire(agent, params, request_input):
+    from .tool_model_generation import ModelGenerateParams, _freeze_model_request_budget
+
+    projected = project_tool_loop_request(request_input)
+    if projected.status != "ready" or not callable(getattr(agent.backend, "project_generate_payload", None)):
+        raise ValueError("provider_request_surface_unknown")
+    request = _freeze_model_request_budget(ModelGenerateParams(agent, params, projected.prompt, params.tool_rounds))
+    options = native_request_wire_options(agent.backend, agent, params, projected.system_instruction,
+                                          projected.tool_choice if request_input.native_tools else None,
+                                          token_budget=request.token_budget)
+    return bind_native_request_wire(agent, params, projected, request_options=options), options
+
+
+def verify_adopted_model_input(agent, params, prompt_input):
+    """子代理预留前重读其隔离输入，沿同一适配器验证已签发凭据。"""
+    from ..conversation.tool_discovery import (
+        committed_compact_proof,
+        verify_committed_compact_projection,
+    )
+    from .tool_request_capture import capture_tool_loop_request
+
+    if committed_compact_proof(params) is not None:
+        prepared = capture_tool_loop_request(agent, params, prompt_input)
+        projection, _ = _project_candidate_wire(agent, params, prepared)
+        verify_committed_compact_projection(agent, params, projection)
+
+
+def native_compact_scope_key(agent, params, projection: ToolLoopRequestProjection) -> str:
+    """授权快照与 provider 的有效稳定展示共同绑定一次待提交的 scope。"""
+    import hashlib
+
+    from ..common import hot_json
+    from .model.context_pressure import request_projection_surface_fingerprint
+
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    snapshot_hash = getattr(snapshot, "snapshot_hash", "")
+    if projection.wire_view is None or not snapshot_hash:
+        return ""
+    context = getattr(params, "compact_context", None)
+    scope = context.scope.to_dict() if context is not None else {}
+    config = getattr(agent, "config", None)
+    policy = (getattr(config, "model_context_window_tokens", None), getattr(config, "max_tokens", None),
+              getattr(config, "memory_compact_auto_trigger_max_tokens", None),
+              getattr(config, "memory_compact_recovery_target_percent", None))
+    value = (snapshot_hash, scope, policy, request_projection_surface_fingerprint(agent, projection))
+    return hashlib.sha256(hot_json.dumps(value, ensure_ascii=False, compact=True).encode()).hexdigest()
 
 
 # LLM: 结论只来自冻结历史与档案声明；unknown 和未声明不能冒充支持，详情只含模态名和固定原因码。
@@ -204,7 +343,7 @@ def project_tool_loop_request(prepared: ToolLoopRequestInput) -> ToolLoopRequest
             tool_context=prepared.tool_context, forwarded_guidance=prepared.forwarded_guidance,
         ),
         tools=tools_for_choice(list(deepcopy(prepared.native_tools)), prepared.tool_choice) or None,
-        tool_choice=prepared.tool_choice,
+        tool_choice=prepared.tool_choice, available_tools=prepared.native_tools,
     )
 
 

@@ -18,7 +18,6 @@ from ..conversation.authority import (
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR,
     CONVERSATION_RUNTIME_WORKSPACE_ROOTS_ATTR,
-    CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
 )
 from ..io.sqlite_scope import (
     SQLiteCommitDurability,
@@ -255,7 +254,6 @@ def write_boundary_with_runtime_ledger(
         merged["allowed_write_roots"] = list(dict.fromkeys([*existing, *extra_roots]))
     _attach_owner_control_write_guards(merged, agent, params)
     _attach_owner_task_write_scope(merged, agent, params)
-    _attach_transient_named_work_write_scope(merged, agent, params)
     _attach_granted_execution_workspace_roots(merged, agent, params)
     _attach_managed_business_write_scope(merged, agent, params)
     _attach_default_task_execution_cwd(merged, agent, params)
@@ -416,40 +414,6 @@ def _approval_binding_key(value: Mapping[object, object]) -> tuple[str, ...]:
     )
 
 
-def _attach_transient_named_work_write_scope(
-    boundary: dict[str, object],
-    agent: object,
-    params: object,
-) -> None:
-    """Keep an exact named-work prepare turn inside its durable work/output dirs.
-
-    A local/admin CLI normally has a broad workspace.  That must not turn an
-    Audit prepare turn into permission to scatter source profiles beside the
-    named Audit and later fail evidence publication.  The scope comes only
-    from the ingress-created transient-workspace marker and canonical owner
-    paths; no prompt text or Audit name participates in the decision.
-    """
-
-    attrs = getattr(params, "task_attributes", None)
-    if not isinstance(attrs, dict) or attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is not True:
-        return
-    owner_home_text = _text(getattr(getattr(agent, "home_paths", None), "owner_home_dir", ""))
-    task_root = _resolved_path(boundary.get("task_root"))
-    work_dir = _resolved_path(boundary.get("task_work_dir"))
-    output_dir = _resolved_path(boundary.get("task_output_dir"))
-    owner_home = _resolved_path(owner_home_text)
-    if (
-        owner_home is None
-        or task_root is None
-        or work_dir != (task_root / "work").resolve(strict=False)
-        or output_dir != (task_root / "output").resolve(strict=False)
-        or task_root.parent != (owner_home / "audits").resolve(strict=False)
-    ):
-        boundary["allowed_write_roots"] = []
-        return
-    boundary["allowed_write_roots"] = [str(work_dir), str(output_dir)]
-
-
 def _attach_task_workspace_roots(boundary: dict[str, object], params: object) -> None:
     workspace = _run_workspace(params)
     if not workspace:
@@ -486,7 +450,7 @@ def _attach_main_conversation_execution_cwd(boundary: dict[str, object], agent: 
     if _text(getattr(params, "context_scope", "default")).lower() in {"task_local", "control_plane"}:
         return
     attrs = getattr(params, "task_attributes", None)
-    if not isinstance(attrs, dict) or attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is True:
+    if not isinstance(attrs, dict):
         return
     cli_roots = (_string_list(getattr(getattr(agent, "config", None), "workspace_root", ()))
         if _text(getattr(params, "source", "")).lower() == "cli_run" else [])
@@ -544,8 +508,7 @@ def _attach_default_task_execution_cwd(boundary, agent, params) -> None:
     attrs = getattr(params, "task_attributes", None)
     if isinstance(attrs, dict):
         explicit = attrs.get(CONVERSATION_EXECUTION_WORKSPACE_EXPLICIT_ATTR)
-        if (attrs.get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR) is True
-                or explicit is True
+        if (explicit is True
                 or (explicit is not False and _text(attrs.get(CONVERSATION_EXECUTION_CWD_ATTR)))):
             return
     if (_text(getattr(params, "source", "")).lower() == "cli_run"
@@ -687,10 +650,8 @@ def _attach_owner_task_write_scope(
     constraints = attrs.get("delegation_constraints") if isinstance(attrs, dict) else None
     own = _resolved_path(attrs.get("agent_run_workspace_dir") if isinstance(attrs, dict) else None)
     if scope == "task_local" and isinstance(constraints, dict):
-        from ..common.audit_activation import structured_audit_supervised_worker_attributes
 
         if (constraints.get("actor_runtime", "native") == "native"
-                and not structured_audit_supervised_worker_attributes(attrs)
                 and own is not None and own != owner_root
                 and _is_relative_to(own, owner_root)
                 and own == _resolved_path(boundary.get("task_dir"))

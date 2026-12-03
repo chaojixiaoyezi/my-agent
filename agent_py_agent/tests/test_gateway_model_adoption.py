@@ -235,7 +235,15 @@ def test_tool_rounds_keep_adopted_backend_schema_and_one_decision(tmp_path, monk
     assert result.response == "资料整理完成。"
     assert [row[0]["model"] for row in business] == ["candidate-large", "candidate-large"]
     assert len(decision.calls) == 1
-    assert len(probes) == 2
+    # 原生能力每个模型各测一次；目标和来源各自还可发送浅表及脱表探针。
+    primary = []
+    for probe in probes:
+        descriptor = probe["tools"][0].get("function", probe["tools"][0])
+        schema = descriptor.get("input_schema", descriptor.get("parameters"))
+        if "detail" not in schema["properties"]:
+            primary.append(probe["model"])
+    assert primary == ["original-model", "candidate-large"]
+    assert {probe["model"] for probe in probes} == set(primary)
     assert business[0][0]["tools"] == business[1][0]["tools"]
     assert any(block.get("type") == "tool_result" for row in business[1][0]["messages"] for block in row["content"] if isinstance(block, dict))
 
@@ -533,7 +541,7 @@ def test_catalog_rotation_after_decision_prevents_candidate_probe(tmp_path, monk
 
     monkeypatch.setattr(model_adoption.GatewayModelAdoption, "select", select)
     request_execution._run_gateway_ask(fixture.context)
-    assert [row["model"] for row in probes] == ["original-model"]
+    assert {row["model"] for row in probes} == {"original-model"}
     assert [row[0]["model"] for row in business] == ["original-model"]
 
 

@@ -11,13 +11,14 @@ import sqlite3
 import stat
 import time
 from collections.abc import Iterable
-from contextlib import closing
+from contextlib import ExitStack, closing
 from itertools import islice
 from pathlib import Path
 
 from ..common import nofollow_fs
 from ..common.json_io import (
     append_private_jsonl_records_unlocked,
+    check_io_deadline,
     locked_json_path,
     seal_private_jsonl_tail_unlocked,
 )
@@ -27,8 +28,21 @@ from ..io.sqlite_scope import ensure_private_sqlite_birth
 logger = logging.getLogger(__name__)
 
 
+def _deadline_options(deadline):
+    return {} if deadline is None else {"deadline_s": deadline}
+
+
+def _sqlite_timeout(deadline):
+    return 5 if deadline is None else max(0.0, min(5, deadline - time.monotonic()))
+
+
+
 # LLM: 文件身份和首尾有界锚点只证明投影来源，不签发调度或投递权限。
 # 函数用途: 在不整读历史的情况下取得稳定来源版本，prefix用于复核追加前的已覆盖范围。
+class SchedulerHistorySourceChanged(BlockingIOError):
+    """本批尚未追加，需等原历史锁或重新核对来源。"""
+
+
 class _ProofBudgetExceeded(OSError):
     """本轮canonical读取额度不足；保持unknown，不能重新签发一份独立额度。"""
 
@@ -136,10 +150,10 @@ class SchedulerHistoryIndex:
     # LLM: 安装只补齐本owner缺失的投影文件和既有schema，不读取、删除或改写规范历史。
     #      全部DDL在同一事务内创建，最后一个索引存在即schema完整：构造时只做一次只读目录查询，不取写锁、不建索引。
     # 函数用途: 用构造器原有流程创建私有SQLite文件及全部表索引。
-    def _install(self):
+    def _install(self, *, deadline=None):
         ensure_private_dir(self.source.parent)
         ensure_private_sqlite_birth(self.path)
-        with closing(self._connect()) as conn, conn:
+        with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
             if conn.execute("SELECT 1 FROM sqlite_master WHERE type='index' "
                             "AND name='history_job_status_trigger_time'").fetchone():
                 return
@@ -166,19 +180,19 @@ class SchedulerHistoryIndex:
 
     # LLM: 只读查询不能建缺库、迁移或修改源；写者由同一history文件锁串行。
     # 函数用途: 打开并由调用者关闭一个原生SQLite连接。
-    def _connect(self, *, read_only=False):
+    def _connect(self, *, read_only=False, deadline_s=None):
         from ..io.sqlite_pool import open_budgeted_sqlite
         try:
             info = self.path.lstat()
         except FileNotFoundError:
             if read_only:
                 raise
-            self._install()
+            self._install(deadline=deadline_s)
             logger.warning("SQLITE_SCHEMA_REINSTALLED store=scheduler_history path=%s", self.path)
             info = self.path.lstat()
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             raise OSError("invalid history index file")
-        conn = open_budgeted_sqlite(self.path, self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw"), uri=True, timeout=5)
+        conn = open_budgeted_sqlite(self.path, self.path.as_uri() + ("?mode=ro" if read_only else "?mode=rw"), uri=True, timeout=_sqlite_timeout(deadline_s))
         conn.row_factory = sqlite3.Row
         return conn
 
@@ -272,44 +286,86 @@ class SchedulerHistoryIndex:
     #      提交点之前的任何失败(链接/锁/快照/投影写入)回滚并原样上抛，规范账本一行未写；之后只剩进度/提交失败，
     #      回滚派生事务并告警，不把已落盘的规范终态报成失败，滞后快照由下一维护片按追加续跑补齐。
     # 函数用途: 把终态追加与可重放进度关联，不让旧数据未回填阻止新run直接点查。
-    def append(self, records):
+    def append(self, records, *, deadline=None, source_proof=None):
         if not records:
             return
-        with locked_json_path(self.source), closing(self._connect()) as conn:
+        if source_proof is not None:
+            self._append_bounded(records, deadline, source_proof[0])
+            return
+        options = _deadline_options(deadline)
+        with locked_json_path(self.source, **options), closing(self._connect(**options)) as conn:
             conn.execute("BEGIN IMMEDIATE")
             try:
                 seal_private_jsonl_tail_unlocked(self.source)
                 before = _snapshot(self.source)
-                state = self._prepare(self._state(conn), before)
-                start = before["stamp"][2] if before["stamp"] else 0
-                position = start
-                for raw in records:
-                    length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
-                    position += length
-                    self._put_record(conn, state, raw, position, length)
+                state, start, position = self._index_appended_rows(conn, records, before)
                 append_private_jsonl_records_unlocked(self.source, records)
             except BaseException:
                 conn.rollback()
                 raise
             try:
-                if state["cursor"] == start and not state.get("pending"):
-                    state["cursor"] = position
-                state.update(_snapshot(self.source))
-                self._save(conn, state)
-                conn.commit()
+                self._save_append(conn, state, start, position)
             except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
                 conn.rollback()
-                logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",
-                               len(records), self.path, type(exc).__name__)
+                self._report_deferred_append(records, exc)
+
+    def _append_bounded(self, records, deadline, expected_source):
+        # 原事务已经进入提交区。争用时立即退出，成功取锁后先完成规范追加，
+        # 再让本轮剩余时间决定是否更新可重建的 SQLite 投影。
+        with ExitStack() as locks:
+            try:
+                locks.enter_context(locked_json_path(self.source, blocking=False))
+            except BlockingIOError as exc:
+                raise SchedulerHistorySourceChanged("调度历史源锁繁忙，规范记录尚未追加。") from exc
+            before = _snapshot(self.source)
+            stamp = before["stamp"]
+            source = (stamp[3], stamp[2], stamp[1], stamp[0], stamp[4]) if stamp else None
+            if source != expected_source:
+                raise SchedulerHistorySourceChanged("调度历史源已换代，规范记录尚未追加。")
+            seal_private_jsonl_tail_unlocked(self.source)
+            sealed = _snapshot(self.source)
+            append_private_jsonl_records_unlocked(self.source, records)
+            try:
+                check_io_deadline(deadline)
+                with closing(self._connect(**_deadline_options(deadline))) as conn, conn:
+                    conn.execute("BEGIN IMMEDIATE")
+                    state, start, position = self._index_appended_rows(conn, records, sealed)
+                    self._save_append(conn, state, start, position)
+            except (OSError, sqlite3.Error, ValueError, TypeError, KeyError) as exc:
+                self._report_deferred_append(records, exc)
+
+    def _index_appended_rows(self, conn, records, before):
+        state = self._prepare(self._state(conn), before)
+        start = before["stamp"][2] if before["stamp"] else 0
+        position = start
+        for raw in records:
+            length = len((json.dumps(raw, ensure_ascii=False, sort_keys=True) + "\n").encode("utf-8"))
+            position += length
+            self._put_record(conn, state, raw, position, length)
+        return state, start, position
+
+    def _save_append(self, conn, state, start, position):
+        if state["cursor"] == start and not state.get("pending"):
+            state["cursor"] = position
+        state.update(_snapshot(self.source))
+        self._save(conn, state)
+        conn.commit()
+
+    def _report_deferred_append(self, records, exc):
+        logger.warning("SCHEDULER_HISTORY_PROJECTION_DEFERRED canonical=appended rows=%d path=%s error=%s",
+                       len(records), self.path, type(exc).__name__)
 
     # LLM: 仅显式后台维护读取旧正文，每批最多256行/256KiB；部分长行保存有界片段，跨重启继续。
     #      conn由同一维护片复用；每批仍是独立短事务并在批间释放源锁，退代遗留行每批最多清max_rows行。
     # 函数用途: 分批回填历史，原行与游标同事务发布，错误不使游标无进展。
-    def backfill(self, *, max_rows=256, max_bytes=262144, conn=None):
+    def backfill(self, *, max_rows=256, max_bytes=262144, conn=None, deadline=None):
+        options = _deadline_options(deadline)
         if conn is None:
-            with closing(self._connect()) as owned:
-                return self.backfill(max_rows=max_rows, max_bytes=max_bytes, conn=owned)
-        with locked_json_path(self.source), conn:
+            with closing(self._connect(**options)) as owned:
+                return self.backfill(max_rows=max_rows, max_bytes=max_bytes, conn=owned, deadline=deadline)
+        with locked_json_path(self.source, **options), conn:
+            if deadline is not None:
+                conn.execute(f"PRAGMA busy_timeout={int(_sqlite_timeout(deadline) * 1000)}")
             conn.execute("BEGIN IMMEDIATE")
             snapshot = _snapshot(self.source)
             state = self._prepare(self._state(conn), snapshot)
@@ -329,6 +385,8 @@ class SchedulerHistoryIndex:
                 with os.fdopen(descriptor, "rb") as handle:
                     handle.seek(state["cursor"])
                     while rows < max_rows and used < max_bytes:
+                        if used and deadline is not None and time.monotonic() >= deadline:
+                            break  # 保留已经读过的正文前缀及未完成行，下一片继续。
                         chunk = handle.readline(min(65536, max_bytes - used))
                         if not chunk:
                             break
@@ -363,39 +421,47 @@ class SchedulerHistoryIndex:
     # LLM: 调度后台拍内的有界维护片：同一连接至少一批、再按预算连续多批，每批独立短事务；字节或墙钟预算任一耗尽即让出，
     #      游标与退代清理进度都在索引库内持久，重启后续跑。完整且核验后才退役旧版派生遗留。零预算即恰好一批。
     # 函数用途: 按调用方片预算推进回填与退代清理，不做整文件扫描。
-    def maintain(self, *, max_bytes, deadline):
+    def maintain(self, *, max_bytes, deadline, io_deadline=None):
         total, result = {"complete": False, "rows": 0, "bytes": 0, "purged": 0, "rounds": 0}, {}
-        with closing(self._connect()) as conn:
+        options = _deadline_options(io_deadline)
+        backfill_options = {} if io_deadline is None else {"deadline": io_deadline}
+        with closing(self._connect(**options)) as conn:
             while not total["rounds"] or (total["bytes"] < max_bytes and time.monotonic() < deadline):
-                result = self.backfill(conn=conn)
+                result = self.backfill(conn=conn, **backfill_options)
                 total["rounds"] += 1
                 for key in ("rows", "bytes", "purged"):
                     total[key] += result[key]
                 total["complete"], total["cursor"] = result["complete"], result["cursor"]
                 if not result["bytes"] and not result["purged"]:
                     break
-            if total["complete"] and not result.get("purged") and not result.get("legacy_retired"):
-                total["retired"] = self._retire_legacy(conn)
+            if (total["complete"] and not result.get("purged") and not result.get("legacy_retired")
+                    and (io_deadline is None or time.monotonic() < io_deadline)):
+                total["retired"] = self._retire_legacy(conn, **backfill_options)
         return total
 
     # LLM: 只在v2投影完整且与当前来源快照逐项一致时执行一次；只退役旧版写者会拒绝的原地ALTER派生库
     #      (含其-wal/-shm)及旧派生备份*.bak；旧版仍可写的6列库与规范history.jsonl原样保留。持源锁，旧版连接不在途。
     # 函数用途: 清理旧派生索引遗留，使回滚后的旧版重建可写的索引而不是在多列表上崩溃。
-    def _retire_legacy(self, conn):
-        with locked_json_path(self.source), conn:
+    def _retire_legacy(self, conn, *, deadline=None):
+        with locked_json_path(self.source, **_deadline_options(deadline)), conn:
+            if deadline is not None:
+                conn.execute(f"PRAGMA busy_timeout={int(_sqlite_timeout(deadline) * 1000)}")
             conn.execute("BEGIN IMMEDIATE")
             state = self._state(conn)
             if state.get("legacy_retired") or not self._complete(state, _snapshot(self.source)):
                 return []
             names = []
-            if self._legacy_rejects_older_writer():
+            if self._legacy_rejects_older_writer(**_deadline_options(deadline)):
                 names += [self.legacy_path.name + suffix for suffix in ("", "-wal", "-shm", "-journal")]
             prefix = self.legacy_path.name + "."
             with os.scandir(self.source.parent) as entries:
-                names += sorted(entry.name for entry in entries
-                                if entry.name.startswith(prefix) and entry.name.endswith(".bak"))
+                for entry in entries:
+                    check_io_deadline(deadline)
+                    if entry.name.startswith(prefix) and entry.name.endswith(".bak"):
+                        names.append(entry.name)
             retired = []
-            for name in names:
+            for name in sorted(names):
+                check_io_deadline(deadline)
                 try:
                     info = (self.source.parent / name).lstat()
                 except FileNotFoundError:
@@ -411,14 +477,14 @@ class SchedulerHistoryIndex:
 
     # LLM: 只读打开旧文件看列集合；打不开或无表时视为未知并保留原样。
     # 函数用途: 判断旧派生库是否已被原地加列，旧版6值INSERT会在其上失败。
-    def _legacy_rejects_older_writer(self):
+    def _legacy_rejects_older_writer(self, *, deadline_s=None):
         from ..io.sqlite_pool import open_budgeted_sqlite
         try:
             info = self.legacy_path.lstat()
             if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
                 return False
             with closing(open_budgeted_sqlite(self.legacy_path, self.legacy_path.as_uri() + "?mode=ro",
-                                              uri=True, timeout=5)) as legacy:
+                                              uri=True, timeout=_sqlite_timeout(deadline_s))) as legacy:
                 columns = {row[1] for row in legacy.execute("PRAGMA table_info(history_rows)")}
         except (OSError, sqlite3.Error):
             return False
@@ -452,9 +518,11 @@ class SchedulerHistoryIndex:
 
     # LLM: 仅校验有界锚点，不同步回填；不完整索引只返回已覆盖结果并披露原因，版本不符不返回旧投影。
     # 函数用途: 在同一SQLite读快照中取当前页或准确run。
-    def read(self, *, job_id="", limit=50, run_id=None, statuses=(), since=None, until=None, trigger=""):
+    def read(self, *, job_id="", limit=50, run_id=None, statuses=(), since=None, until=None, trigger="", deadline=None):
         try:
-            with locked_json_path(self.source), closing(self._connect(read_only=True)) as conn:
+            options = _deadline_options(deadline)
+            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
+                check_io_deadline(deadline)
                 conn.execute("BEGIN")
                 state = self._state(conn)
                 snapshot = _snapshot(self.source)
@@ -510,11 +578,12 @@ class SchedulerHistoryIndex:
         except (OSError, sqlite3.Error, ValueError, TypeError) as exc:
             return [], ["SCHEDULER_HISTORY_READ_FAILED", type(exc).__name__]
 
-    def membership(self, run_ids: Iterable[str]) -> tuple[frozenset[str], bool]:
+    def membership(self, run_ids: Iterable[str], *, deadline=None) -> tuple[frozenset[str], bool]:
         """在同一只读快照内按分片核对 run_id 归属；仅当索引完整且未滞后时返回权威结果。"""
         try:
             targets = tuple(rid for rid in dict.fromkeys(str(item or "") for item in run_ids) if rid)
-            with locked_json_path(self.source), closing(self._connect(read_only=True)) as conn:
+            options = _deadline_options(deadline)
+            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
                 conn.execute("BEGIN")
                 snapshot = _snapshot(self.source)
                 state = self._state(conn)
@@ -524,7 +593,7 @@ class SchedulerHistoryIndex:
                     return frozenset(), False
                 if not targets:
                     return frozenset(), True
-                found = self._verified_members(conn, state, snapshot, targets)
+                found = self._verified_members(conn, state, snapshot, targets, deadline=deadline)
                 return (frozenset(), False) if found is None else (found, True)
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return frozenset(), False
@@ -551,13 +620,14 @@ class SchedulerHistoryIndex:
 
     # LLM: 每个命中按记录的末字节位置回读原行并比对run_id，最后复核来源身份未变。
     # 函数用途: 在同一只读快照内分片核对run_id命中；任一行不一致返回None。
-    def _verified_members(self, conn, state, snapshot, targets):
+    def _verified_members(self, conn, state, snapshot, targets, *, deadline=None):
         found: set[str] = set()
         size = snapshot["stamp"][2]
         chunk_size = 500
         descriptor = _open_history_source(self.source)
         with os.fdopen(descriptor, "rb") as handle:
             for offset in range(0, len(targets), chunk_size):
+                check_io_deadline(deadline)
                 batch = targets[offset : offset + chunk_size]
                 placeholders = ",".join("?" for _ in batch)
                 rows = conn.execute(
@@ -568,6 +638,7 @@ class SchedulerHistoryIndex:
                     (state["generation"], *batch),
                 )
                 for row in rows:
+                    check_io_deadline(deadline)
                     raw = self._read_line(handle, row["position"], row["line_length"], size)
                     if not isinstance(raw, dict) or str(raw.get("run_id") or "") != row["run_id"]:
                         return None
@@ -575,10 +646,11 @@ class SchedulerHistoryIndex:
             _verify_exact_source(self.source, handle, snapshot)
         return frozenset(found)
 
-    def locate_terminals(self, run_ids, matches, *, parser):
+    def locate_terminals(self, run_ids, matches, *, parser, deadline=None):
         """定位每个运行最新的匹配终态，保留同一运行的历史回执顺序。"""
         try:
-            with locked_json_path(self.source), closing(self._connect(read_only=True)) as conn:
+            options = _deadline_options(deadline)
+            with locked_json_path(self.source, **options), closing(self._connect(read_only=True, **options)) as conn:
                 conn.execute("BEGIN")
                 state, snapshot = self._state(conn), _snapshot(self.source)
                 if (not self._complete(state, snapshot)
@@ -591,12 +663,14 @@ class SchedulerHistoryIndex:
                 descriptor = _open_history_source(self.source)
                 with os.fdopen(descriptor, "rb") as handle:
                     for run_id in run_ids:
+                        check_io_deadline(deadline)
                         rows = conn.execute(
                             "SELECT position,line_length FROM history_line_versions "
                             "WHERE generation=? AND run_id=? ORDER BY position DESC",
                             (state["generation"], run_id),
                         )
                         for row in rows:
+                            check_io_deadline(deadline)
                             raw = self._read_line(handle, row["position"], row["line_length"], size)
                             if not isinstance(raw, dict) or str(raw.get("run_id") or "") != run_id:
                                 return None
@@ -607,6 +681,8 @@ class SchedulerHistoryIndex:
                     _verify_exact_source(self.source, handle, snapshot)
                 return terminals
         except BlockingIOError:
+            if deadline is not None and time.monotonic() >= deadline:
+                return None
             raise
         except (OSError, sqlite3.Error, ValueError, TypeError, KeyError):
             return None

@@ -1,4 +1,4 @@
-"""SW-W5：七个实时属性、快照门和运行边界客户端同步的行为合同。"""
+"""SW-W5：实时属性、快照门和运行边界客户端同步的行为合同。"""
 from __future__ import annotations
 
 import json
@@ -24,7 +24,6 @@ from agent_py_agent.agent.tooling.registry import ToolRegistry, ToolRegistryPara
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 PROPERTIES = (
-    ("catalog_include_examples", "tool_catalog_include_examples"),
     ("vector_search_enabled", "tool_vector_search_enabled"),
     ("background_process_listen_scope_enforce", "background_process_listen_scope_enforce"),
     ("shell_sandbox_boundary_facts", "shell_sandbox_boundary_facts"),

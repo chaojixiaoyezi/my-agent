@@ -200,7 +200,14 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     assert index_nodes and len(path.read_bytes()) < len(original)
     with message_scan.TranscriptReader(path) as reader:
         assert reader.read() == original
-    transcript = _transcript_files(root, thread.thread_id)
+    from agent_py_agent.agent.conversation.transcript_position_index import transcript_derived_paths
+
+    derived = transcript_derived_paths(path)
+    assert derived[1].is_file()
+    # 残留 SQLite 侧车彼此独立，数据库本体不应掩盖其中任一成员的归属。
+    for member in (derived[0], *derived[2:]):
+        member.write_bytes(member.name.encode())
+    transcript = _transcript_files(root, thread.thread_id) | set(derived)
     transcript_bytes = _bytes(transcript)
     assert transcript_bytes > 2 * 1024 * 1024
 
@@ -220,6 +227,7 @@ def test_original_rotation_cold_set_is_trashed_then_purged_without_residue(tmp_p
     trashed = _apply_completed(service, now=NOW)
     assert _conversation_action(trashed, thread.thread_id).status == "trashed"
     assert _transcript_files(root, thread.thread_id) == set()
+    assert not any(member.exists() for member in derived)
     assert not archive.exists()
     payload = action.destination / "payload"
     for source in transcript:

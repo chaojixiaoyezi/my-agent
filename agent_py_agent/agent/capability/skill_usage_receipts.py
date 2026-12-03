@@ -281,6 +281,7 @@ def _normalized_aggregate(
         "sequence": max(0, int(raw.get("sequence") or 0)),
         "coverage": cov,
         "hurt_count": hurt_val,
+        "last_negative_receipt_id": _clean_text(raw.get("last_negative_receipt_id")),
         "epoch_started_at": max(0.0, float(raw.get("epoch_started_at") or fallback_at)),
     }
 
@@ -512,6 +513,7 @@ def record_exact_negative(
         seq = _next_sequence(conn)
 
         agg["hurt_count"] = new_hurt
+        agg["last_negative_receipt_id"] = _clean_text(receipt_id)
         agg["strike_epoch"] = new_epoch
         agg["uses_since_hurt"] = 0
         agg["epoch_started_at"] = ts

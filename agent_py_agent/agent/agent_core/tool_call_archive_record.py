@@ -325,7 +325,7 @@ def archive_tool_call_record(agent: object, record: ToolCallRecordParams) -> dic
     output_record["actor"] = str(record.actor or "model")
     output_record["decision_ref"] = str(record.decision_ref or "")
     _attach_run_scope(output_record, agent, record)
-    _attach_gate_and_refs(output_record, record.result)
+    _attach_gate_and_refs(output_record, record.result, record=record)
     _attach_model_summary(output_record, record.result)
     _register_tool_result_artifacts(agent, output_record, record)
     return output_record
@@ -525,7 +525,9 @@ def _conversation_request_id(params: object) -> str:
     return str(getattr(params, "request_id", "") or "").strip()
 
 
-def _attach_gate_and_refs(output_record: dict[str, object], result: object) -> None:
+def _attach_gate_and_refs(
+    output_record: dict[str, object], result: object, *, record: ToolCallRecordParams | None = None,
+) -> None:
     output_record.update(_tool_execution_facts_from_result(result))
     metadata = getattr(result, 'metadata', None)
     if isinstance(metadata, dict) and metadata.get('projection_error_code') == 'TOOL_OUTPUT_ARCHIVE_FAILED':
@@ -547,9 +549,11 @@ def _attach_gate_and_refs(output_record: dict[str, object], result: object) -> N
     result_refs = _tool_result_refs_from_result(result)
     if result_refs:
         output_record["tool_result_refs"] = result_refs
-    result_envelope = _compact_result_envelope(result)
+    result_envelope = _compact_result_envelope(result, record=record)
     if result_envelope:
         output_record["tool_result_envelope"] = result_envelope
+    else:
+        output_record.pop("tool_result_envelope", None)
 
 
 # LLM: Durable approval evidence may only come from the typed host-owned ToolResult field.
@@ -812,7 +816,9 @@ def _tool_result_refs_from_result(result: object) -> list[dict[str, object]]:
 
 # LLM: 只保留恢复所需结构字段；认证通知义务仅由已执行typed工具结果生成，不接受任意metadata、正文或模型dict。
 # 函数用途: 保留核验、清理、输入等待和首次认证拒绝的安全事实，供同片与恢复共用，不复制秘密或改变执行状态。
-def _compact_result_envelope(result: object) -> dict[str, object]:
+def _compact_result_envelope(
+    result: object, *, record: ToolCallRecordParams | None = None,
+) -> dict[str, object]:
     envelope = _result_details(result)
     # B5 第 5 段：插件门决定由 executor 写在 ToolResult 的 metadata 顶层（不在 handler_details 里）；
     # 只有这一个键走 metadata 顶层，其余仍只从 handler_details 白名单读，避免任意 metadata 越过归档白名单。
@@ -856,6 +862,8 @@ def _compact_result_envelope(result: object) -> dict[str, object]:
         PLUGIN_GATE_DECISION_EVIDENCE_KEY,
     )
     compact = {key: envelope[key] for key in keys if key in envelope}
+    if progress := _compact_progress_observation(envelope.get("progress_observation"), record):
+        compact["progress_observation"] = progress
     if gate_decisions:
         compact[PLUGIN_GATE_DECISION_EVIDENCE_KEY] = list(gate_decisions)
     if process := project_process_runtime_facts(envelope.get("process")):
@@ -891,6 +899,32 @@ def _compact_result_envelope(result: object) -> dict[str, object]:
     if isinstance(output, dict):
         compact["output"] = {key: output[key] for key in keys if key in output}
     return compact
+
+
+def _compact_progress_observation(value: object, record: ToolCallRecordParams | None) -> dict[str, object]:
+    """从本次绑定的宿主只读工具回执保存进展摘要。"""
+    if not isinstance(value, dict) or record is None:
+        return {}
+    digest, pending = value.get("sha256"), value.get("pending")
+    if (type(pending) is not bool or not isinstance(digest, str) or len(digest) != 64
+            or any(char not in "0123456789abcdef" for char in digest)):
+        return {}
+    call, result = record.call, record.result
+    if (not result.ok or result.handler_executed is not True or result.call_id != call.call_id
+            or result.tool_name != call.tool_name or (result.operation is not None and result.operation.replayed)):
+        return {}
+    from ..tooling.models import ToolRuntimeSnapshot, tool_effect_for_runtime_policy
+    from ..tooling.process_sessions import ProcessSessionTool
+    from .orchestration.tools.list_agents import ListAgentsTool
+
+    snapshot = getattr(record.params, "tool_runtime_snapshot", None)
+    runtime = snapshot.runtime(call.tool_name) if isinstance(snapshot, ToolRuntimeSnapshot) else None
+    # 两个宿主实现显式生成此字段。进程日志本身可含外部数据，仍按原正文信任策略处理。
+    if (runtime is None or type(runtime.handler) not in (ProcessSessionTool, ListAgentsTool)
+            or runtime.model_spec.schema_hash != call.schema_hash
+            or tool_effect_for_runtime_policy(runtime.runtime_policy, call.arguments) != "read_only"):
+        return {}
+    return {"sha256": digest, "pending": pending}
 
 
 # LLM: compact 只携带执行生命周期字段；诊断详情和任意扩展字段不能借 envelope 越过归档白名单。

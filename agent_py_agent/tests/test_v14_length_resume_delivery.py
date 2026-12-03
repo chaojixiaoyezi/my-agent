@@ -276,46 +276,32 @@ print(json.dumps({"old": old, "new": new, "errors": errors + new_errors,
 
 # LLM: decision仅产生交付候选；外层等待/审计改道前不允许登记成功交付。
 # 函数用途: 钉住外层生命周期覆盖合成答复时账本与实际返回不一致。
-@pytest.mark.parametrize("route", ["children", "named", "audit"])
-def test_outer_lifecycle_reroute_does_not_confirm_candidate_prefix(monkeypatch, tmp_path, route):
+def test_waiting_for_children_does_not_confirm_candidate_prefix(monkeypatch, tmp_path):
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.agent_core import _tool_loop_service as tls
-
-    observed = []
     def configure(agent, params):
-        if route == "children":
-            params = replace(params, context_scope="task_local")
-            parent = SimpleNamespace(id=params.run_id, status="RUNNING", owner="synthetic-owner",
-                root_id=params.run_id, attributes={}, child_ids=["child"])
-            child = SimpleNamespace(id="child", status="RUNNING", owner="synthetic-owner",
-                root_id=params.run_id, parent_id=params.run_id, attributes={})
-            class Manager:
-                def load(self, run_id):
-                    return {params.run_id: parent, "child": child}[run_id]
-                def mutate(self, run_id, operation):
-                    operation(self.load(run_id))
-            agent.subagents = Manager()
-            return params
-        else:
-            def reroute(agent, params, **kwargs):
-                first = not observed
-                ledger = params.live_archive_state.get("_assistant_delivery_segments", {})
-                if first:
-                    assert not any(row["delivered"] for row in ledger.get("segments", [])
-                                   if row["origin"] == "output_limit_resume_prefix")
-                observed.append(first)
-                return first
-            name = "queue_interim_reply_for_active_named_work" if route == "named" else "queue_reply_for_audit_prepare"
-            monkeypatch.setattr(tls, name, reroute)
+        params = replace(params, context_scope="task_local")
+        parent = SimpleNamespace(id=params.run_id, status="RUNNING", owner="synthetic-owner",
+            root_id=params.run_id, attributes={}, child_ids=["child"])
+        child = SimpleNamespace(id="child", status="RUNNING", owner="synthetic-owner",
+            root_id=params.run_id, parent_id=params.run_id, attributes={})
+
+        class Manager:
+            def load(self, run_id):
+                return {params.run_id: parent, "child": child}[run_id]
+
+            def mutate(self, run_id, operation):
+                operation(self.load(run_id))
+
+        agent.subagents = Manager()
+        return params
 
     result, params, calls = _loop(monkeypatch, tmp_path,
         [_response("PREFIX_NEVER_CONFIRMED", truncated=True), _response("SUFFIX"), _response("FINAL")],
         configure=configure)
-    assert result.final_response.text == ("SUFFIX" if route == "children" else "FINAL")
-    assert calls == (2 if route == "children" else 3)
-    if route == "children":
-        assert result.final_response.runtime_reason == "SUBAGENTS_ACTIVE"
+    assert result.final_response.text == "SUFFIX"
+    assert calls == 2
+    assert result.final_response.runtime_reason == "SUBAGENTS_ACTIVE"
     rows = params.live_archive_state["_assistant_delivery_segments"]["segments"]
     prefixes = [row for row in rows if row["origin"] == "output_limit_resume_prefix"]
     assert prefixes and all(not row["delivered"] and row["excluded_reason"] for row in prefixes)

@@ -376,7 +376,7 @@ Linux 实际出现五字段 stat 相同而正文已变的消息/审计文件，�
 
 - 补 P5-A 缺口 2：自动召回漏掉的事实，主模型可以自己按当前 owner 和本轮范围查一次，拿到有界摘录和“这次走语义还是关键词”的事实。
 - 只读、只是线索：不写/删/改记忆，不写访问信号，结果不进自动召回；子代理回合与记忆总闸关闭时不可用。
-- 开关 `enable_memory_search_tool` 默认关，属于安全边界（模型不能自己打开，用户经 `/settings` 可改）。详见 DESIGN_LEDGER 同名条目。
+- `enable_memory_search_tool` 最初默认关闭，R9 Batch 3 收口改为默认开启。模型无权修改该设置，用户可经 `/settings` 调整。见 [Batch 3 收口合同](../../../DESIGN_LEDGER.md#2026-12-02-r9-batch-3-收口本地源码候选)。
 
 ## 记忆侧四个决策点（recall / pre_recall / curator / curator_relation）登记被丢弃的建议（2026-10-02，分支 `worker/ds1-decision-outcome-category`，已实现，待集成）
 

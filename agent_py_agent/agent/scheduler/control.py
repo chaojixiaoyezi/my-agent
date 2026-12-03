@@ -2,10 +2,34 @@
 # 模块用途: 为监控删除和未来通知接管提供统一控制与准确取消回执，不建立第二份状态账本。
 from __future__ import annotations
 
+from contextlib import contextmanager
+from contextvars import ContextVar
+
 from ..conversation.host_actor import HostActorError
 from ..user_space.admin_channel_identity import find_admin_channel_identity
 from .notification_binding import SCHEMA, bound_notification_thread
-from .repository import SchedulerConflictError
+from .repository import SchedulerCancelCleanupProof, SchedulerConflictError
+
+_CANCEL_CONFIRMATION_SINK = ContextVar("scheduler_cancel_confirmation_sink", default=None)
+
+
+@contextmanager
+def capture_cancel_confirmation():
+    """让当前候选在资源清理结束后把凭证交给下一片写回。"""
+    receipts = []
+    token = _CANCEL_CONFIRMATION_SINK.set(receipts)
+    try:
+        yield receipts
+    finally:
+        _CANCEL_CONFIRMATION_SINK.reset(token)
+
+
+def _defer_cancel_confirmation(run, *, active):
+    sink = _CANCEL_CONFIRMATION_SINK.get()
+    if sink is None:
+        return False
+    sink.append(SchedulerCancelCleanupProof(run, active=active))
+    return True
 
 
 # LLM: 调用方提供宿主冻结actor与明确动作；原创建者沿旧授权，代清理仅允许当前群成员对已证离群创建者stop/delete，不扩大其它写入。
@@ -133,6 +157,8 @@ def cancel_scheduled_task(agent, repository, run):
             link, error = store.tasks.load_report(task_id)
             if (link is None and (not error or error.get('error_type') == 'FileNotFoundError')
                     and current is None and not run.get('started_at')):
+                if _defer_cancel_confirmation(run, active=False):
+                    return {**facts, "cleanup_confirmation_pending": True}
                 repository.record_cancel_cleanup(task_id, confirmed=True)
                 return {**facts, 'status': 'stopped'}
             if error or link is None or link.thread_id != thread_id:
@@ -168,7 +194,12 @@ def cancel_scheduled_task(agent, repository, run):
         if service is not None:
             from .active_run_closeout import _task_execution_claim_live_or_unknown
             execution_pending = _task_execution_claim_live_or_unknown(service, run)
-        repository.record_cancel_cleanup(task_id, confirmed=confirmed and (current is not None or not execution_pending))
+        cleanup_confirmed = confirmed and (current is not None or not execution_pending)
+        if cleanup_confirmed and _defer_cancel_confirmation(current or run, active=current is not None):
+            return {**facts, "cleanup_confirmation_pending": True}
+        if _CANCEL_CONFIRMATION_SINK.get() is not None:
+            return facts
+        repository.record_cancel_cleanup(task_id, confirmed=cleanup_confirmed)
         if service is not None:
             service.reconcile_waiting_run(task_id)
         if repository.get_active_run(task_id) is None and confirmed and not execution_pending:

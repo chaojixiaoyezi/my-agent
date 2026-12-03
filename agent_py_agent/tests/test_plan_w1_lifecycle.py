@@ -40,9 +40,8 @@ def fixture_context(tmp_path, monkeypatch):
     context = GatewayRunContext(agent, paths, tmp_path / "agent.yaml", process_identity=identity,
                                 process_started_at=time.time())
     monkeypatch.setattr(process, "get_running_pid", lambda _path: None)
-    monkeypatch.setattr(process, "recover_gateway_processing_requests", lambda *a, **k: {"requeued": 2, "failed": 0})
-    monkeypatch.setattr(process, "log_gateway_event", lambda *a: None)
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *a: None)
+    monkeypatch.setattr(process, "recover_gateway_processing_slice", lambda *a, **k:
+                        SimpleNamespace(summary={"requeued": 2, "failed": 0}, load_errors=[]))
     return context
 
 

@@ -5,16 +5,26 @@
 from __future__ import annotations
 
 import json
+import os
 import threading
 import time
+import uuid
 from collections.abc import Callable, Iterable
 from dataclasses import dataclass, field
 from functools import partial
 from pathlib import Path
 
 from ..common.agent_time import now as display_now
-from ..common.json_io import append_private_text
-from ..common.nofollow_fs import ensure_private_dir
+
+# 进度正文与代次凭据在同一原文件锁下发表。
+from ..common.json_io import append_private_text_unlocked as append_private_text
+from ..common.json_io import locked_json_path
+from ..common.nofollow_fs import (
+    ensure_private_dir,
+    file_descriptor_change_ns,
+    file_identity_snapshot,
+    open_private_lock_beneath,
+)
 from ..conversation.channels import (
     project_host_paths_for_channel,
     redact_structured_identifiers,
@@ -52,6 +62,55 @@ _CHUNK_STREAM_FLUSH_INTERVAL_SECONDS = 0.08
 _CHUNK_STREAM_FLUSH_CHARS = 128
 
 
+def chunk_file_stamp(fd, info):
+    return _chunk_stamp(info, file_descriptor_change_ns(fd, info))
+
+
+def _chunk_stamp(info, change_ns):
+    if change_ns is None or info.st_nlink != 1:
+        return None
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mode, info.st_mtime_ns, change_ns)
+
+
+def _chunk_stamp_for_append(path):
+    try:
+        return _chunk_stamp(*file_identity_snapshot(path))
+    except OSError:
+        return None
+
+
+def _publish_chunk_witness(path, before, after, length):
+    from .progress_reader import progress_append_generation, progress_append_witness_bytes
+
+    if after is None or (before is None and after[2] != length) or (
+        before is not None and (before[:2] != after[:2] or before[2] + length != after[2])
+    ):
+        return
+    generation = progress_append_generation(path, before) or uuid.uuid4().hex
+    record = progress_append_witness_bytes(generation, after)
+    # 复用随原流退役的私有锁文件。保留 Windows 锁定的第一个字节，不替换锁 inode。
+    fd = open_private_lock_beneath(path.parent, (path.name + ".lock",))
+    with os.fdopen(fd, "r+b") as handle:
+        handle.seek(1)
+        handle.write(record)
+        handle.truncate()
+
+
+def _append_chunk_with_witness(path, line, still_current):
+    ensure_private_dir(path.parent)
+    with locked_json_path(path):
+        if still_current is not None and not still_current():
+            return
+        before = _chunk_stamp_for_append(path)
+        append_private_text(path, line)
+        after = _chunk_stamp_for_append(path)
+        try:
+            _publish_chunk_witness(path, before, after, len(line.replace("\n", os.linesep).encode("utf-8")))
+        except OSError:
+            # 正文已提交；提示仍应发送，读方在缺少匹配凭据时核原字节。
+            pass
+
+
 # LLM: Gateway execution 只调用 writer 的显式 typed 接口；普通 callable/IM sink 没有该能力时保持静默而不写自然语言 fallback。
 # 函数用途: 将 canonical compact generation 前进投影到支持该事件的客户端流。
 def publish_gateway_compact_boundary(on_chunk: object, generation: int) -> None:
@@ -85,10 +144,7 @@ def write_chunk_event(chunk_path: Path, payload: dict[str, object], *, still_cur
             committed[0] = bool(still_current())
             return committed[0]
 
-        if still_current is None:
-            append_private_text(chunk_path, line + "\n")
-        else:
-            append_private_text(chunk_path, line + "\n", still_current=current)
+        _append_chunk_with_witness(chunk_path, line + "\n", current if still_current is not None else None)
         if committed[0]:
             if payload.get("kind") in {"permission_requested", "permission_resolved"}:
                 from ..local_storage.owner_read_index import note_pending_projection_dirty
@@ -773,6 +829,7 @@ class BufferedChunkStreamWriter(StreamLiveness):
         with self._commit_lock:
             self._liveness_closed = True
             self.reset_model_text("cancel")
+        self._approval.close()
         try:
             self.flush_thinking_delta(final=True)
             self.flush()

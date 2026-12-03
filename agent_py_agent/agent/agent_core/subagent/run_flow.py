@@ -13,11 +13,11 @@ from functools import partial
 from pathlib import Path
 
 from ...backends.bounded_call import BoundedCallExitUnconfirmedError
-from ...common.audit_activation import AUDIT_ATTR
 from ...common.owner_write_errors import ToolWriteContextUnavailable
 from ...concurrency.interrupt import is_interrupted
 from ...conversation.agent_thread import (
     AgentThreadTurnInput,
+    append_subagent_thread_commentary,
     append_subagent_thread_result,
     ensure_subagent_thread,
     prepare_subagent_thread_turn,
@@ -185,19 +185,13 @@ def _run_and_finalize_subagent(lifecycle, bundle: SubagentModelTurnBundle):
                 bundle.prompt,
             )
         )
-    # 命名 Audit 的子代理沿用宿主写入的 Audit 根任务编号作谱系，来源开启与父任务复核都按它查；
-    # 其它子代理仍以本次 attempt 编号作会话请求编号。
-    keep_audit_lineage = (task_attributes.get(AUDIT_ATTR) is True
-                          and bool(str(task_attributes.get(CONVERSATION_REQUEST_ID_ATTR) or "").strip()))
     task_attributes.update(
         {
             # 会话运行时 会给每个 child 新建 thread，同时单独保留 parent_thread_id 谱系。
             # 本项目继承的 conversation_thread_id 继续拥有父 workspace/task link，
             # 只有 agent_thread_id 才拥有 child 自己的模型 transcript。
             AGENT_THREAD_ID_ATTR: thread.thread_id,
-            CONVERSATION_REQUEST_ID_ATTR: (
-                task_attributes[CONVERSATION_REQUEST_ID_ATTR] if keep_audit_lineage else bundle.active_attempt_id
-            ),
+            CONVERSATION_REQUEST_ID_ATTR: bundle.active_attempt_id,
             CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR: True,
         }
     )
@@ -318,7 +312,7 @@ def _run_subagent_conversation_turn(
     thread = ensure_subagent_thread(getattr(agent, "subagents", None), task)
     if thread is None:
         raise RuntimeError("subagent ConversationStore is unavailable")
-    transcript_sink = _open_subagent_transcript_sink(agent, task, thread, conversation_turn_id)
+    transcript_sink = _open_subagent_transcript_sink(agent, task, thread, turn)
     compact_progress = (
         transcript_sink.write_conversation_compact_progress
         if transcript_sink is not None
@@ -528,7 +522,7 @@ def _compact_subagent_overflowing_turn(
 # LLM: Public display setup is explicitly best effort and must remain separate from
 # child authority. Keep the stable request identity tied to the exact run/attempt.
 # 函数用途: 为本次子代理尝试建立公开过程流；展示存储不可用时安静降级，不中断真实任务。
-def _open_subagent_transcript_sink(agent, task: object, current, attempt_id: str):
+def _open_subagent_transcript_sink(agent, task: object, current, turn: AgentThreadTurnInput):
     from ...conversation.agent_transcript import (
         append_agent_transcript_event,
         begin_agent_transcript_turn,
@@ -544,9 +538,11 @@ def _open_subagent_transcript_sink(agent, task: object, current, attempt_id: str
             request_id=begin_agent_transcript_turn(
                 agent,
                 run_id=run_id,
-                attempt_id=attempt_id,
+                attempt_id=turn.turn_id or turn.attempt_id,
             ),
             event_writer=append_agent_transcript_event,
+            child_commentary_writer=partial(append_subagent_thread_commentary, agent, task,
+                thread_id=current.thread_id, attempt_id=turn.attempt_id, turn_id=turn.turn_id),
         )
     except (OSError, RuntimeError, TypeError, ValueError):
         return None

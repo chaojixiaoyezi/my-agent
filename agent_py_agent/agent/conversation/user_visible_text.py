@@ -122,6 +122,14 @@ _MEMORY_CONTEXT_BLOCK_RE = re.compile(
     r"<memory-context\b[^>]*>.*?(?:</memory-context\s*>|\Z)",
     re.IGNORECASE | re.DOTALL,
 )
+_NODE_MARKER_LINE = (
+    r"\[节点:[A-Za-z0-9_.-]+(?::[A-Za-z0-9_.-]+)+:[0-9]+:[a-fA-F0-9]{32}\]"
+    r"[ \t]*(?:\r?\n|\Z)"
+)
+_NODE_MARKER_LINE_RE = re.compile(_NODE_MARKER_LINE)
+_NODE_MARKER_OR_FENCE_RE = re.compile(
+    r"(?m)^ {0,3}(?:(?P<fence>`{3,}|~{3,})(?P<info>[^\r\n]*)|" + _NODE_MARKER_LINE + r")"
+)
 
 
 @dataclass(frozen=True)
@@ -132,11 +140,11 @@ class UserVisibleTextSanitization:
 
 def sanitize_user_visible_text(content: object) -> UserVisibleTextSanitization:
     """Remove internal/tool envelopes while preserving surrounding model prose."""
-    text = str(content or "").strip()
-    if not text:
-        return UserVisibleTextSanitization(content="")
+    text, removed_node = _strip_node_marker_lines(str(content or ""))
+    cleaned = text.strip()
+    if not cleaned:
+        return UserVisibleTextSanitization(content="", removed_protocol=removed_node)
 
-    cleaned = text
     removed = False
     for pattern in (
         _MEMORY_CONTEXT_BLOCK_RE,
@@ -163,7 +171,36 @@ def sanitize_user_visible_text(content: object) -> UserVisibleTextSanitization:
     if removed:
         cleaned = re.sub(r"[ \t]+(?=\r?$)", "", cleaned, flags=re.MULTILINE)
         cleaned = re.sub(r"(?:\r?\n){3,}", "\n\n", cleaned)
-    return UserVisibleTextSanitization(content=cleaned.strip(), removed_protocol=removed)
+    cleaned = cleaned.strip()
+    if _NODE_MARKER_LINE_RE.match(cleaned):
+        # 再次经过通道投影时，开头的合法缩进代码仍需保留其 Markdown 形状。
+        indent = text[:len(text) - len(text.lstrip())].rsplit("\n", 1)[-1]
+        if not indent.strip(" \t") and len(indent.expandtabs(4)) >= 4:
+            cleaned = indent + cleaned
+    return UserVisibleTextSanitization(content=cleaned, removed_protocol=removed or removed_node)
+
+
+def _strip_node_marker_lines(text: str) -> tuple[str, bool]:
+    """只隐藏形状完整的独立宿主节点行，保留前后正文和 Markdown 示例。"""
+    if "[节点:" not in text:
+        return text, False
+    fence = ""
+    kept = []
+    cursor = 0
+    for match in _NODE_MARKER_OR_FENCE_RE.finditer(text):
+        if marker := match["fence"]:
+            info = match["info"]
+            if not fence and (marker[0] == "~" or "`" not in info):
+                fence = marker
+            elif fence and marker.startswith(fence) and not info.strip():
+                fence = ""
+        elif not fence:
+            kept.append(text[cursor:match.start()])
+            cursor = match.end()
+    if not cursor:
+        return text, False
+    kept.append(text[cursor:])
+    return "".join(kept), True
 
 
 def contains_internal_protocol(content: object) -> bool:

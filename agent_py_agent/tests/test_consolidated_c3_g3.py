@@ -65,7 +65,6 @@ from agent_py_agent.agent.user_space.context_bundle_artifacts import (
     _tool_index_window,
     update_main_context_bundle_artifacts,
 )
-from agent_py_agent.tests.test_audit_source_worker import _agent, _bind_audit_workspace, _watch
 from agent_py_agent.tests.test_capability_package_discovery import package_fixture
 from agent_py_agent.tests.test_capability_package_read import _reader_agent
 from agent_py_agent.tests.test_closeout_recovery_dependencies import _pending_task
@@ -630,31 +629,6 @@ def test_ended_parent_wait_clears_proof_without_reopening_parent(tmp_path):
     assert report["direct_parent_waits_checked"] == 1 and report["direct_parent_waits_released"] == 0
     assert manager.load(parent.id).status == "DONE" and not parent_wait_blocks_dispatch(manager.load(parent.id))
     assert [row.id for row in managers.select_recovery_runs(manager)] == [child.id]
-
-
-def test_terminal_source_link_is_acknowledged_before_candidate_retirement(tmp_path, monkeypatch):
-    from agent_py_agent.agent.agent_core.orchestration import lifecycle
-    from agent_py_agent.agent.ingestion import source_worker
-    from agent_py_agent.agent.ingestion.watch_state import persist_state
-
-    agent, owner_home = _agent(tmp_path)
-    _bind_audit_workspace(agent, owner_home, "audit-source-test", tmp_path)
-    watch = _watch(owner_home, "audit-source-test", 1)
-    monkeypatch.setattr(lifecycle, "auto_start_tasks", lambda *a, **k: {"status": "not_needed", "run_ids": []})
-    worker_id = source_worker.ensure_audit_source_worker(agent, watch)["run_id"]
-    task = agent.subagents.load(worker_id)
-    task.status, task.verification_status = "DONE", "VERIFIED"
-    agent.subagents.save(task)
-    parent = agent.conversation_store.tasks.load_report("audit-source-test")[0]
-    agent.conversation_store.tasks.bind({"task_id": task.id, "thread_id": parent.thread_id, "status": "active"})
-    watch.opened_at, watch.watch_window_seconds, watch.window_finalized_at = 1.0, 1, 2.0
-    persist_state(watch)
-    assert [row.id for row in managers.select_recovery_runs(agent.subagents)] == [task.id]
-    assert sweep._reconcile_conversation_parent_lifecycle(agent)["source_workers_completed"] == 1
-    assert agent.conversation_store.tasks.load_report(task.id)[0].status == "completed"
-    sweep._reconcile_conversation_parent_lifecycle(agent)
-    assert managers.select_recovery_runs(agent.subagents) == []
-    assert agent.subagents.load(task.id).status == "DONE"
 
 
 # ============================================================================

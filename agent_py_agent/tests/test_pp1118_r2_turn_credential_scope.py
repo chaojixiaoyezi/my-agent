@@ -34,7 +34,7 @@ from agent_py_agent.agent.tooling.host_output_redaction import (
     turn_credential_redaction,
 )
 from agent_py_agent.agent.user_space.task_credentials import CredentialMaterial
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _agent
+from agent_py_agent.tests._credential_test_helpers import _agent
 
 
 def _assert_zero_hits(container: object, secrets_list: tuple[str, ...]) -> None:

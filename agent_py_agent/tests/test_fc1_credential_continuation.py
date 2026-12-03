@@ -96,13 +96,13 @@ from agent_py_agent.agent.user_space.task_credentials import (
     manage_credential,
     request_credential_card,
 )
-from agent_py_agent.tests.test_group_shared_credentials import _group_case, _switch_actor
-from agent_py_agent.tests.test_im_credentials_security_matrix import _child
-from agent_py_agent.tests.test_ingestion_secret_scope import _agent
-from agent_py_agent.tests.test_ingestion_task_credential_scope import (
+from agent_py_agent.tests._credential_test_helpers import (
     _active,
+    _agent,
     _scheduled_execution,
 )
+from agent_py_agent.tests.test_group_shared_credentials import _group_case, _switch_actor
+from agent_py_agent.tests.test_im_credentials_security_matrix import _child
 from agent_py_agent.tests.test_plugin_activation import publication, revocation
 from agent_py_agent.tests.test_plugin_package import _bundle
 

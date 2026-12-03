@@ -128,8 +128,8 @@ def test_gateway_process_eager_imports_and_planned_restart_resilience(tmp_path: 
             try:
                 gateway_process.record_standalone_stop_observation(lifecycle, run_context, cleanup_report)
                 gateway_process.record_standalone_stop(run_context, lifecycle, cleanup_report)
-            except Exception as stop_obs_exc:
-                gateway_process.log_gateway_event(agent, "gateway_stop_observation_failed", {"error": str(stop_obs_exc)})
+            except Exception:
+                pass
 
         if (
             termination_kind == "planned_restart"

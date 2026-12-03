@@ -3,33 +3,57 @@
 from __future__ import annotations
 
 import logging
+import time
 from collections.abc import Iterable, Mapping
+from dataclasses import dataclass
 
 
 # LLM: 启动复用旧来源迁移与原 scheduler 恢复，不代结 RuntimeDB attempt，也不把来源缺证据猜成当前 actor。
 # 函数用途: 组合根准备旧调度账本，使服务第一次读取就有准确归属和已死运行结算。
-def prepare_repository(repository, conversation_store, *, now: float) -> None:
+def prepare_repository(repository, conversation_store, *, now: float):
+    from ..assets import AssetLockBusy
     from ..user_space.owner_quota import OwnerQuotaUnavailable
+    from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
     from .creator_migration import migrate_monitor_creators
-    from .repository import SchedulerStateError
+    from .dispatch import SchedulerTickPage, SchedulerTickProgress
+    from .repository import (
+        SchedulerHistoryIndexPending,
+        SchedulerStateError,
+        scheduler_tick_deadline,
+    )
 
+    progress = SchedulerTickProgress()
+    page = None
     try:
         migrate_monitor_creators(repository, conversation_store, now=now)
-        repository.recover_interrupted_executions(now=now)
-    except (SchedulerStateError, OwnerQuotaUnavailable) as exc:
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+        page = SchedulerTickPage(deadline, 16)
+        with scheduler_tick_deadline(deadline):
+            repository.recover_interrupted_executions(now=now, page=page)
+        if page.after is None:
+            repository._release_tick_store_source()
+    except SchedulerHistoryIndexPending:
+        progress.history_pending = True
+    except (SchedulerStateError, OwnerQuotaUnavailable, AssetLockBusy) as exc:
         logging.getLogger(__name__).warning(
             "SCHEDULER_STARTUP_MIGRATION_DEFERRED phase=prepare error=%s code=%s",
             type(exc).__name__, getattr(exc, "error_code", "") or getattr(exc, "reason_code", "") or "-",
         )
+    finally:
+        if page is not None:
+            progress.after["recover"] = page.after
+    return progress
 
 
 # LLM: 开始前失败仍先领取原 claim 再关闭精确 TaskLink，终态只走原 repository CAS；不能代替已开跑死亡的 unknown。
 # 函数用途: 结算排队过期或执行准备失败，释放原任务车道，不新建或重放工作。
-def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str) -> None:
+def fail_unstarted(service, run: dict, error_code: str, *, now: float, status: str, expected_queued=None) -> None:
     from .execution import close_unstarted_task
     from .repository import SchedulerRunFinish
 
-    claimed = service.repository.claim_run(str(run.get("run_id") or ""), lease_seconds=30, now=now)
+    claimed = service.repository.claim_run(
+        str(run.get("run_id") or ""), lease_seconds=30, now=now, expected_queued=expected_queued,
+    )
     if claimed is None:
         return
     close_unstarted_task(service, claimed, now=now)
@@ -116,6 +140,190 @@ def settle_dead_run(
         terminal["recovered_claim_id"] = str(run.get("claim_id") or "")
     repository._record_terminal_unlocked(store, run, terminal, now=float(terminal.get("ended_at") or current))
     return terminal
+
+
+@dataclass
+class _RecoveryBatch:
+    source: object
+    runs: Mapping
+    history: tuple | None = None
+
+
+@dataclass
+class _RecoveryObservation:
+    source: object
+    run: dict
+    legacy_unknown: bool
+    history: tuple
+    ready: bool = False
+    store: dict | None = None
+    records: list | None = None
+    patch: object = None
+    encoding: object = None
+    append_proof: tuple | None = None
+    rebased: bool = False
+    rebase_pending: bool = False
+
+
+def recover_run_page(repository, *, current, page):
+    """逐键保留完成的读取、进程观察与编码，再原子核验并结算。"""
+    if page.expired():
+        return []
+    candidates = page.prepare_keys(
+        lambda: repository._tick_store_view()["runs"].items(),
+        lambda key, row: (key,),
+    )
+    if candidates is None:
+        return []
+    if not candidates:
+        page.complete_keys()
+        return []
+    recovered = []
+    sweep = page.after
+    while candidates and not page.expired():
+        if sweep.draft is None and not _prepare_recovery_batch(repository, page, candidates):
+            break
+        key = candidates[0]
+        completed, changed = _recover_key(repository, key, current, page)
+        if not completed:
+            break
+        page.examined = 1
+        page.complete_keys()
+        if changed:
+            recovered.append(key)
+        page.examined = 0
+    if not candidates:
+        sweep.inputs = None
+    return recovered
+
+
+def _prepare_recovery_batch(repository, page, candidates):
+    from .event_effects import _history_file_stamp
+
+    sweep = page.after
+    batch = sweep.inputs
+    stamp = _history_file_stamp(repository.history_path)
+    if batch is not None and batch.history is not None and batch.history[0] == stamp:
+        return True
+    if batch is None or batch.history is not None:
+        source = repository._tick_store_source()
+        selected = {key: source.store["runs"].get(key) for key in candidates}
+        snapshot = {"runs": selected}
+        if any(isinstance(raw, Mapping) and raw.get("status") in {"claimed", "running"}
+               for raw in selected.values()):
+            snapshot = repository._with_claim_clock(snapshot)
+        batch = sweep.inputs = _RecoveryBatch(source, snapshot["runs"])
+    if page.expired():
+        return False
+    terminals = repository._history_terminal_runs({"runs": batch.runs}, run_ids=candidates)
+    if _history_file_stamp(repository.history_path) != stamp:
+        return False
+    batch.history = stamp, terminals
+    return not page.expired()
+
+
+def _recover_key(repository, key, current, page):
+    from .event_effects import _history_file_stamp
+    from .repository import (
+        SchedulerHistoryIndexPending,
+        SchedulerStoreBusyError,
+        _resolve_expired_claim,
+    )
+
+    sweep = page.after
+    observation = sweep.draft
+    if observation is None:
+        batch = sweep.inputs
+        raw = batch.runs.get(key)
+        legacy_unknown = isinstance(raw, Mapping) and raw.get("status") == "unknown"
+        run, _error = repository._parse_run(raw, terminal=legacy_unknown)
+        if run is None or run["run_id"] != key:
+            return True, False
+        observation = sweep.draft = _RecoveryObservation(batch.source, run, legacy_unknown, batch.history)
+    if not observation.ready and not page.expired():
+        _observe_recovery(repository, observation, key, current, _resolve_expired_claim)
+    if not observation.ready:
+        return False, False
+    if observation.store is None:
+        sweep.draft = None
+        return True, False
+    try:
+        if observation.patch is None and not page.expired():
+            observation.patch = observation.source.patch(observation.store, {observation.run["job_id"]})
+        if not page.expired() and not observation.rebased:
+            latest = repository._prepare_tick_rebase(
+                observation.source, observation.patch, needed=observation.rebase_pending,
+            )
+            if latest is not None:
+                observation.source, observation.store = latest
+                observation.encoding = None
+                observation.rebased = True
+        if observation.encoding is None and not page.expired():
+            observation.encoding = repository._encode_store_write(observation.store)
+        if observation.records and observation.append_proof is None and not page.expired():
+            observation.append_proof = repository._prove_new_history_rows(observation.records)
+        if page.expired():
+            return False, False
+        with repository._owned_store_write() as admission:
+            source = repository._current_tick_write_source(
+                observation.source, allow_reload=observation.rebased,
+            )
+            if source is None:
+                observation.rebase_pending = True
+                return False, False
+            store, encoding = observation.store, observation.encoding
+            if source is not observation.source:
+                store = observation.patch.rebase(observation.source, source)
+            if _history_file_stamp(repository.history_path) != observation.history[0]:
+                raise SchedulerHistoryIndexPending()
+            if observation.run["status"] in {"claimed", "running"}:
+                runs = {"runs": {key: source.store["runs"][key]}}
+                latest = repository._with_claim_clock(runs)["runs"][key]
+                parsed, _error = repository._parse_run(latest)
+                if parsed != observation.run:
+                    # 同代续租仍优先，保留本键并按当前领取重新观察。
+                    sweep.draft = None
+                    sweep.inputs = None
+                    return False, False
+            if source is not observation.source:
+                encoding = repository._encode_store_write(store)
+            repository._write_store_unlocked(
+                store, admission, history_records=observation.records,
+                prepared=encoding, history_proof=observation.append_proof,
+            )
+    except SchedulerHistoryIndexPending:
+        if _history_file_stamp(repository.history_path) != observation.history[0]:
+            sweep.draft = None
+            sweep.inputs = None
+        raise
+    except SchedulerStoreBusyError as exc:
+        if exc.error_code == "SCHEDULER_STORE_CHANGED":
+            sweep.draft = None
+            sweep.inputs = None
+        raise
+    sweep.draft = None
+    return True, True
+
+
+def _observe_recovery(repository, observation, key, current, resolve_expired_claim):
+    run = observation.run
+    terminals = observation.history[1]
+    terminal = terminals.get(key)
+    resolved = None if terminal is not None or observation.legacy_unknown else resolve_expired_claim(run, current)
+    observation.ready = True
+    if terminal is None and not observation.legacy_unknown and (resolved is None or resolved is run):
+        return
+    store = observation.store = observation.source.editable_rows()
+    observation.records = []
+    if terminal is not None:
+        if observation.legacy_unknown:
+            settle_dead_run(repository, store, run, current=current, terminal_by_run=terminals)
+        else:
+            repository._apply_history_terminal_unlocked(store, key, terminal)
+    elif observation.legacy_unknown or resolved["status"] == "unknown":
+        observation.records = [settle_dead_run(repository, store, run, current=current, terminal_by_run={})]
+    else:
+        store["runs"][key] = resolved
 
 
 # LLM: expired/dead 由原 _resolve_expired_claim 决定；queued 可新领，running 只结算 unknown；无候选不写锁或配额。

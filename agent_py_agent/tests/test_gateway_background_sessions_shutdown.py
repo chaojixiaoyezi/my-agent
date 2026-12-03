@@ -93,7 +93,8 @@ def _cleanup_request(monkeypatch, agent):
     monkeypatch.setattr(gateway_process, "remove_gateway_stop_request_if_owned", lambda *_args, **_kwargs: None)
     monkeypatch.setattr(gateway_process, "_gateway_context_process_identity", lambda _context: "identity")
     monkeypatch.setattr(gateway_process, "_write_gateway_heartbeat", lambda *_args, **_kwargs: None)
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda _agent, name, payload: events.append((name, payload)))
+    monkeypatch.setattr(gateway_process, "_print_gateway_loop_error", lambda name, _worker, error:
+                        events.append((name, {"error_type": type(error).__name__})))
     monkeypatch.setattr(decision_policy, "cancel_active_decisions_for_shutdown", lambda: 0)
     context = SimpleNamespace(paths=SimpleNamespace(pid="pid", stop_request="stop"), agent=agent, process_started_at=0.0)
     request = SimpleNamespace(
@@ -104,24 +105,21 @@ def _cleanup_request(monkeypatch, agent):
     return request, events
 
 
-def test_cleanup_records_surviving_sessions_as_a_structured_event(monkeypatch):
+def test_cleanup_reports_surviving_session_count(monkeypatch, capsys):
     rows = [{"session_id": "bg-1", "status": "running", "lan_reachability": "unverified_external_probe_required"},
             {"session_id": "bg-2", "status": "unknown", "lan_reachability": "unknown"}]
     monkeypatch.setattr(background_sessions, "surviving_background_sessions", lambda _agent: list(rows))
     request, events = _cleanup_request(monkeypatch, SimpleNamespace())
     report = gateway_process._cmd_gateway_run_cleanup(request)
     assert report["surviving_background_sessions"] == 2
-    assert [name for name, _payload in events] == ["gateway_background_sessions_surviving", "gateway_run_cleanup"]
-    payload = events[0][1]
-    assert (payload["count"], payload["pid"], payload["status"], payload["termination_status"]) == (2, 7, "cleanup", "stopped")
-    assert payload["sessions"] == rows
-    assert events[1][1]["surviving_background_sessions"] == 2
+    assert events == []
+    assert "surviving_background_sessions=2" in capsys.readouterr().out
 
 
 def test_cleanup_without_sessions_or_with_a_failing_scan_never_blocks(monkeypatch):
     request, events = _cleanup_request(monkeypatch, SimpleNamespace())
     assert gateway_process._cmd_gateway_run_cleanup(request)["surviving_background_sessions"] == 0
-    assert [name for name, _payload in events] == ["gateway_run_cleanup"], "没有工具注册表的 agent 不产生事件"
+    assert events == [], "没有工具注册表的 agent 不产生事件"
 
     def broken(_agent):
         raise RuntimeError("secret path that must not be logged")
@@ -130,7 +128,6 @@ def test_cleanup_without_sessions_or_with_a_failing_scan_never_blocks(monkeypatc
     request, events = _cleanup_request(monkeypatch, SimpleNamespace())
     assert gateway_process._cmd_gateway_run_cleanup(request)["surviving_background_sessions"] == 0
     assert events[0] == ("gateway_background_sessions_scan_failed", {"error_type": "RuntimeError"})
-    assert events[-1][0] == "gateway_run_cleanup"
 
 
 def test_state_merge_keeps_termination_fields_and_adds_the_count(tmp_path: Path):

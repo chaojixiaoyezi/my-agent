@@ -32,6 +32,7 @@ from agent_py_agent.agent.contracts.tool_approval import (
     ToolApprovalDecision,
     build_tool_approval_request,
 )
+from agent_py_agent.agent.contracts.tool_input_schema import EXCLUSIVE_ARGUMENT_GROUPS_KEY
 from agent_py_agent.agent.conversation.background_tool_policy import (
     BackgroundToolPolicyRequest,
     background_tool_policy_decision,
@@ -47,6 +48,7 @@ from agent_py_agent.agent.gateway_parts.business_api import (
 )
 from agent_py_agent.agent.gateway_parts.business_api_v13 import v13_action_spec
 from agent_py_agent.agent.gateway_parts.business_artifacts_http import upload_artifact
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.gateway_parts.http_service import (
     GatewayHTTPServer,
     GatewayHTTPServerParams,
@@ -156,7 +158,7 @@ def _make_business_agent(
     )
     agent = SimpleAgent(config, ws)
     if business_spaces_enabled:
-        agent.config.business_host_ports_enabled = True
+        wire_business_host_ports(agent)
         agent.business_operation_store = agent.tools.operation_store
         agent.business_approval_decider = lambda req_body, actor=None: {
             "approval_id": req_body["approval_id"],
@@ -261,6 +263,8 @@ def test_native_and_http_wire_roundtrip(tmp_path: Path, monkeypatch: pytest.Monk
         )
         off_openai = _openai_tools_from_native(off_anthropic)
         assert len(off_anthropic) == len(off_openai) == 63
+        assert "memory_search" in {item["name"] for item in off_anthropic}
+        assert "memory_search" in {item["function"]["name"] for item in off_openai}
 
         # 2b) enable_self_map=False 且治理/投影未就绪时：21 个点号工作流动作 + workflows.health.get 仍在 business_activity，
         #     而依赖就绪服务的治理动作与未满足门禁的动作按真实就绪状态准确收缩
@@ -1409,6 +1413,9 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         snap = ag.tools.runtime_snapshot(run_id=f"metrics-run-{enabled}")
         visible = ag.tools.specs(include_orchestration=True, runtime_snapshot=snap)
         upfront = ag.tools.model_visible_specs(runtime_snapshot=snap)
+        assert "memory_search" in snap.available_tool_names
+        assert "memory_search" in {spec.name for spec in visible}
+        assert "memory_search" not in {spec.name for spec in upfront}
 
         def _chars(specs: list[ToolModelSpec]) -> int:
             return sum(
@@ -1435,14 +1442,14 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
     on_agent, on_metrics = _measure(True)
     try:
         # 1) 精确核验默认注册表工具数量与分层可见指标
-        assert off_metrics["registered"] == 70
+        assert off_metrics["registered"] == 68
         assert off_metrics["visible"] == 63
         assert off_metrics["upfront"] == 29
         assert off_metrics["business_names"] == []
         assert 30_000 <= off_metrics["upfront_chars"] < off_metrics["visible_chars"]
 
         # 注意：_make_business_agent(all_105_ready=True) 同时就绪了 business_assets_versions_accept，
-        # 因此再核对出厂默认 SimpleAgent(business_spaces_enabled=True) 的精确基线计数（73 / 66 / 29）
+        # 因此再核对出厂默认 SimpleAgent(business_spaces_enabled=True) 的精确基线计数（71 / 66 / 29）
         default_home = tmp_path / "default-biz-home"
         monkeypatch.setenv("MY_AGENT_HOME", str(default_home))
         default_on_agent = SimpleAgent(
@@ -1458,9 +1465,11 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
             def_snap = default_on_agent.tools.runtime_snapshot(run_id="default-on-snap")
             def_visible = default_on_agent.tools.specs(include_orchestration=True, runtime_snapshot=def_snap)
             def_upfront = default_on_agent.tools.model_visible_specs(runtime_snapshot=def_snap)
-            assert len(default_on_agent.tools.tools) == 73
+            assert len(default_on_agent.tools.tools) == 71
             assert len(def_visible) == 66
             assert len(def_upfront) == 29
+            assert "memory_search" in {spec.name for spec in def_visible}
+            assert "memory_search" not in {spec.name for spec in def_upfront}
             assert sorted(s.name for s in def_visible if s.name.startswith("business_")) == [
                 "business_activity",
                 "business_execution",
@@ -1569,9 +1578,21 @@ def test_prompt_snapshot_reuse_and_metrics(tmp_path: Path, monkeypatch: pytest.M
         with registry_module._NARROWED_MODEL_SPEC_LOCK:
             cache_keys = list(registry_module._NARROWED_MODEL_SPEC_CACHE.keys())
         assert len(cache_keys) <= registry_module._NARROWED_MODEL_SPEC_MAX_ENTRIES
-        for tool_key, rev_key, act_tuple in cache_keys:
+        for tool_key, rev_key, act_tuple, key_order in cache_keys:
             assert isinstance(tool_key, str) and isinstance(rev_key, str) and isinstance(act_tuple, tuple)
             assert "bounded-cache-run-" not in rev_key
+            assert isinstance(key_order, tuple)
+
+        space_actions = ("spaces.get", "spaces.list")
+        original_space = on_agent.tools.tools["business_space"].model_spec_for_actions(frozenset(space_actions))
+        expected_identity = (original_space.name, original_space.schema_hash, space_actions)
+        [space_order] = [key[3] for key in cache_keys if key[:3] == expected_identity]
+        assert tuple(name for name, _ in space_order) == tuple(
+            name for name in original_space.input_schema if name != EXCLUSIVE_ARGUMENT_GROUPS_KEY
+        )
+        assert tuple(name for name, _ in dict(space_order)["properties"]) == tuple(
+            original_space.input_schema["properties"]
+        )
     finally:
         off_agent.tools.close_mcp_clients()
         on_agent.tools.close_mcp_clients()

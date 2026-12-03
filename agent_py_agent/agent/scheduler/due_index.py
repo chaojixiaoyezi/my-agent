@@ -137,12 +137,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         current = float(time.time() if now is None else now)
         return self.publish_due(owner, _earliest_due_at(store, now=current), now=current)
 
-    def publish_due(self, owner: dict[str, object], next_due_at: float, *, now: float) -> float:
+    def publish_due(self, owner: dict[str, object], next_due_at: float, *, now: float, deadline=None) -> float:
         """发布由 owner 账本增量计算出的最早时间，保留原 owner 派发租约。"""
         provider, owner_kind, owner_id = _owner_key(owner)
         current = now
+        options = {} if deadline is None else {"deadline": deadline}
         try:
-            with closing(self._connect()) as conn, conn:
+            with closing(self._connect(**options)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if next_due_at > 0:
                     conn.execute(
@@ -310,11 +311,12 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             for row in rows
         ]
 
-    def _connect(self) -> sqlite3.Connection:
+    def _connect(self, *, deadline=None) -> sqlite3.Connection:
         from ..io.sqlite_pool import open_budgeted_sqlite
-        conn = open_budgeted_sqlite(self.path, timeout=10.0, isolation_level=None)
+        timeout = 10.0 if deadline is None else max(0.0, min(10.0, deadline - time.monotonic()))
+        conn = open_budgeted_sqlite(self.path, timeout=timeout, isolation_level=None)
         conn.row_factory = sqlite3.Row
-        conn.execute("PRAGMA busy_timeout=10000")
+        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
         return conn
 
     # LLM: 缓存只绑定实际验证的文件代次；换代有界重试且不发布旧成功；短连接始终close，不遗留WAL锁。
@@ -580,8 +582,8 @@ class SchedulerClaimClock:
         row = conn.execute("SELECT source FROM claim_clock_state WHERE singleton = 1").fetchone()
         return str(row[0]) if row is not None else None
 
-    def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float) -> None:
-        static_due, claims = _due_components(store, now=now)
+    def sync(self, conn: sqlite3.Connection, source: str, store: dict[str, Any], *, now: float, components=None) -> None:
+        static_due, claims = _due_components(store, now=now) if components is None else components
         preserved = {
             key: (identity, expiry, updated) for key, identity, expiry, updated in conn.execute(
                 "SELECT run_id, claim_id, expires_at, updated_at FROM claim_clock WHERE renewed = 1"

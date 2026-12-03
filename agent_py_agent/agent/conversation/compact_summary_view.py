@@ -95,6 +95,13 @@ class CompactSummaryView:
     provider_compaction: dict[str, object] = field(default_factory=dict)
     carried_metadata: dict[str, object] = field(default_factory=dict, repr=False)
 
+    def folded_tool_result_messages(self) -> frozenset[str]:
+        """返回这代 Compact 冻结的完整回合位置，后续新消息仍原样追加。"""
+        values = self.operation_evidence.get("folded_tool_result_message_ids")
+        if not isinstance(values, list):
+            return frozenset()
+        return frozenset(value for value in values if isinstance(value, str) and value)
+
 
 # LLM: Applied context is a per-run immutable snapshot of the chosen scope and its summary view;
 # it is never a second checkpoint or a source of authority outside the matching thread.

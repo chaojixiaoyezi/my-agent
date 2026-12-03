@@ -7,7 +7,7 @@ import pytest
 from agent_py_agent.agent.conversation import input_dependencies as dep
 from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.user_space import task_credentials as tc
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 
 
 # LLM: 显式task私密范围的真实Agent/输入账与签名沿原入口；只替换运输，共享默认另有完整成员矩阵。

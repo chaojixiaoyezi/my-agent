@@ -27,7 +27,6 @@ CODING_SUBAGENT_TOOLS = [
     "skill_search",
     "web_search",
     "web_fetch",
-    "watch_stream",
     *WRITE_TOOL_ORDER,
     *SHELL_SESSION_TOOLS,
     "capability_request",
@@ -51,23 +50,11 @@ READ_ONLY_SUBAGENT_TOOLS = [
 _CODING_TOOL_PRESETS = frozenset({"coding"})
 
 
-# LLM: 先规范化显式发现grant再合并预设；目录令牌不得被预设补入的tool_search覆盖，精确Audit仍取宿主scope，无IO。
+# LLM: 先规范化显式发现grant再合并预设；目录令牌不得被预设补入的tool_search覆盖。
 # 函数用途: 按真实显式意图和预设生成子代理授权，保持退休过滤及只读目录限制。
 def subagent_allowed_tools(params: dict[str, object]) -> list[str] | None:
     explicit_list = string_list(params.get("allowed_tools"), TOOL_TEXT_LIST_OPTIONS)
     allowed_tools = normalize_tool_grants(active_model_subagent_tools(explicit_list))
-    # LLM: Internal Audit source phases use an exact host-derived grant.  The
-    # expected set comes from their typed attributes rather than the caller's
-    # list, and is validated again at the final execution seam.
-    # 函数用途: 来源子代理从首次绑定前到正式消费都不会被 coding 预设或模型参数重新扩权。
-    if params.get("_exact_allowed_tools") is True:
-        attrs = params.get("attributes")
-        from ...common.audit_activation import (
-            audit_worker_tool_scope,
-        )
-
-        if exact_scope := audit_worker_tool_scope(attrs):
-            return normalize_tool_grants(active_model_subagent_tools(exact_scope))
     # 窄角色不经 coding 预设补入 shell/写入；显式空清单必须原样保持。
     template = template_for_role(str(params.get("role") or ""))
     if template is not None and not template.inherit_base_tools:

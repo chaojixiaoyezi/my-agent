@@ -12,10 +12,18 @@ failure/cancel states stay visible as recent evidence, not runnable work.
 """
 
 import json
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
+from ..common.nofollow_fs import read_bytes_snapshot_beneath, read_tail_snapshot_beneath
 from ..subagents.models import TaskStatus, task_status_in, task_status_reason_code
+from .compact import ScopedActivityReader
+
+# 当前任务引导只读取末尾这段字节。
+_GUIDANCE_TAIL_BYTES = 64 * 1024
+# 当前范围内单份子代理状态的读取字节上限。
+_AGENT_STATE_MAX_BYTES = 1024 * 1024
 
 
 def build_runtime_handoff(workspace: Path, ids: list[str]) -> dict[str, Any]:
@@ -23,6 +31,93 @@ def build_runtime_handoff(workspace: Path, ids: list[str]) -> dict[str, Any]:
     tree = _agent_tree_handoff(workspace, ids)
     if not guidance and not tree["active_agents"] and tree["counts"]["total"] == 0:
         return {}
+    return _runtime_handoff(guidance, tree)
+
+
+def build_scoped_runtime_handoff(workspace: Path, ids: list[str], roots: list[Path],
+                                 refs: dict[str, str], *, request_id: str,
+                                 state_reader: Callable[[Path], dict[str, Any]],
+                                 activity_reader: ScopedActivityReader | None = None) -> dict[str, Any]:
+    """当前回合只点读原任务定位、相关子代理索引及本作用域的指导末尾。"""
+    from ..conversation.models import GUIDANCE_TARGET_TYPES
+    from ..conversation.store_io import safe_file_stem
+
+    workspace = workspace.resolve()
+    guide_dirs = [workspace / "guidance", workspace / "conversations" / "guidance", workspace / "work" / "guidance"]
+    guide_dirs.extend(root / "work" / "guidance" for root in roots)
+    if refs.get("guidance_dir"):
+        guide_dirs.append(Path(refs["guidance_dir"]))
+    id_set = set(ids)
+    guidance = []
+    partial = False
+    for directory in _dedupe_paths(guide_dirs):
+        if not _inside_workspace(directory, workspace):
+            continue
+        for item_id in ids:
+            for target_type in sorted(GUIDANCE_TARGET_TYPES):
+                path = directory / f"{target_type}.{safe_file_stem(item_id)}.jsonl"
+                rows, tail_partial = _guidance_tail(workspace, path)
+                guidance.extend(row for row in rows if row.get("target_id") == item_id)
+                partial |= tail_partial
+    guidance.sort(key=lambda row: _safe_float(row.get("created_at")), reverse=True)
+
+    index_root = Path(refs["run_index_root"]) if refs.get("run_index_root") else None
+    coverage = "exact_refs_only"
+    candidates = []
+    if activity_reader is not None and index_root is not None and _inside_workspace(index_root, workspace):
+        candidates, complete = activity_reader(ids, request_id, 20)
+        coverage = "scoped" if complete else "partial"
+    run_ids = list(dict.fromkeys([*ids, *candidates]))
+    paths = [workspace / "canonical_state.json"]
+    paths.extend(root / "canonical_state.json" for root in roots)
+    for run_id in run_ids:
+        if run_id in {"", ".", ".."} or Path(run_id).name != run_id:
+            continue
+        if index_root is not None:
+            paths.append(index_root / run_id / "task.json")
+        paths.extend(root / "work" / "agents" / run_id / "canonical_state.json" for root in roots)
+    agents = {}
+    for path in _dedupe_paths(paths):
+        if _inside_workspace(path, workspace):
+            row = _agent_state_payload(path, state_reader=state_reader)
+            if row and _agent_related_to_scope(row, id_set):
+                agents.setdefault(row["run_id"], row)
+    if any(run_id not in agents for run_id in run_ids if run_id not in id_set):
+        coverage = "partial"
+    rows = sorted(agents.values(), key=lambda row: row["updated_at"], reverse=True)
+    handoff = _runtime_handoff([_guidance_row(row) for row in guidance[:8]], _agent_tree_payload(rows))
+    handoff["source_coverage"] = {"guidance": "partial" if partial else "scoped", "agent_tree": coverage}
+    return handoff
+
+
+def _guidance_tail(workspace: Path, path: Path) -> tuple[list[dict[str, Any]], bool]:
+    try:
+        snapshot = read_tail_snapshot_beneath(workspace, path.relative_to(workspace).parts, max_bytes=_GUIDANCE_TAIL_BYTES)
+    except FileNotFoundError:
+        return [], False
+    except (OSError, ValueError):
+        return [], True
+    if snapshot is None:
+        return [], False
+    raw = snapshot.content
+    partial = snapshot.stat.st_size > len(raw)
+    if partial:
+        raw = raw.partition(b"\n")[2]
+    try:
+        lines = jsonl_lines(raw.decode("utf-8"))
+    except UnicodeError:
+        return [], True
+    rows = []
+    for line in lines:
+        row = _json_line(line)
+        if isinstance(row, dict):
+            rows.append(row)
+        else:
+            partial = True
+    return rows, partial
+
+
+def _runtime_handoff(guidance: list[dict[str, Any]], tree: dict[str, Any]) -> dict[str, Any]:
     return {
         "schema_version": "runtime_handoff.v1",
         "recent_guidance": guidance,
@@ -45,6 +140,7 @@ def runtime_handoff_payload(value: Any) -> dict[str, Any]:
         "soft_only": bool(payload.get("soft_only", True)),
         "next_suggestion": str(payload.get("next_suggestion") or ""),
         "recent_guidance_count": len(guidance),
+        **({"source_coverage": dict(payload["source_coverage"])} if isinstance(payload.get("source_coverage"), dict) else {}),
         "recent_guidance": [_short_guidance(row) for row in guidance[:5] if isinstance(row, dict)],
         "agent_tree": {
             "counts": dict(tree.get("counts", {}) if isinstance(tree.get("counts"), dict) else {}),
@@ -141,6 +237,10 @@ def _agent_tree_handoff(workspace: Path, ids: list[str]) -> dict[str, Any]:
         for path in _agent_state_files(workspace, ids)
         if (row := _agent_state_payload(path)) and _agent_related_to_scope(row, id_set)
     ]
+    return _agent_tree_payload(rows)
+
+
+def _agent_tree_payload(rows: list[dict[str, Any]]) -> dict[str, Any]:
     return {
         "source": "workspace_task_agents",
         "counts": _agent_counts(rows),
@@ -193,15 +293,20 @@ def _recent_task_agent_state_files(workspace: Path) -> list[Path]:
     return sorted(paths, key=_path_mtime, reverse=True)[:512]
 
 
-def _agent_state_payload(path: Path) -> dict[str, Any]:
-    payload = _read_json_dict(path)
+def _agent_state_payload(path: Path, *, state_reader: Callable[[Path], dict[str, Any]] | None = None) -> dict[str, Any]:
+    try:
+        payload = state_reader(path) if state_reader is not None else _read_json_dict(path)
+    except (OSError, ValueError):
+        return {}
     if not payload:
         return {}
+    attrs = payload.get("attributes")
     return {
         "run_id": str(payload.get("run_id") or payload.get("id") or path.parent.name),
         "parent_run_id": str(payload.get("parent_run_id") or payload.get("parent_id") or ""),
         "root_run_id": str(payload.get("root_run_id") or payload.get("root_id") or ""),
         "task_id": str(payload.get("task_id") or ""),
+        **({"request_id": str(attrs.get("conversation_request_id") or "")} if state_reader is not None and isinstance(attrs, dict) else {}),
         "status": str(payload.get("status") or ""),
         "current_tool": str(payload.get("current_tool") or ""),
         "last_progress_summary": str(payload.get("last_progress_summary") or payload.get("latest_summary") or ""),
@@ -210,12 +315,20 @@ def _agent_state_payload(path: Path) -> dict[str, Any]:
     }
 
 
+def read_scoped_fact_text(path: Path, workspace: Path) -> str:
+    snapshot = read_bytes_snapshot_beneath(workspace, path.absolute().relative_to(workspace).parts,
+                                           max_bytes=_AGENT_STATE_MAX_BYTES)
+    if snapshot is None:
+        raise FileNotFoundError(path)
+    return snapshot.content.decode("utf-8")
+
+
 def _agent_related_to_scope(row: dict[str, Any], id_set: set[str]) -> bool:
     if not id_set:
         return False
     return any(
         str(row.get(field) or "").strip() in id_set
-        for field in ("run_id", "parent_run_id", "root_run_id", "task_id")
+        for field in ("run_id", "parent_run_id", "root_run_id", "task_id", "request_id")
     )
 
 
@@ -307,7 +420,7 @@ def _recent_agent_lines(rows: list[Any]) -> list[str]:
 def _read_json_dict(path: Path) -> dict[str, Any]:
     try:
         payload = json.loads(path.read_text(encoding="utf-8"))
-    except (OSError, json.JSONDecodeError):
+    except (OSError, ValueError):
         return {}
     return payload if isinstance(payload, dict) else {}
 

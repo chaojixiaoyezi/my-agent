@@ -69,10 +69,8 @@ L 线新增完成来源：`goal_transition.py` 在原 Goal 写事务记录最近
 
 ### 当前增量：Goal 自动续跑连续无进展熔断（2026-09-30）
 
-- 自动续跑 wake 携带只含 Goal ID/revision/status 与任务 ID/status 的结构化快照；每片结束只看该片工具调用数、`material_progress_count` 和
-  当前 Goal/任务快照。任何工具调用都不属于“空片”；不读取模型回复正文、Todo 文案或“等待确认”等自然语言。
-- `goal_continuation_idle_limit` 默认 3；连续达到上限后在 Goal 原子记录中将状态设为既有 `paused`，记录
-  `reason_code=GOAL_CONTINUATION_NO_PROGRESS` 并结算目标时钟。0 表示不限；任一工具调用或 Goal/任务状态变化清空连续计数。
+- 自动续跑 wake 携带 Goal 与任务的结构化快照。每片结束按 `material_progress_count`、Goal 或任务状态变化，以及同一任务内新读取的版本、游标和证据摘要判定进展。相同成功读取的重复结果计为空片。旧回执缺少观测字段时沿用升级前口径。
+- `goal_continuation_idle_limit` 默认 3。连续达到上限后，在 Goal 原子记录中将状态设为 `paused`，记录 `reason_code=GOAL_CONTINUATION_NO_PROGRESS` 并结算目标时钟。设为 0 表示不限。有新进展或 Goal/任务状态发生变化时清空连续计数。
 - 用户新消息重置计数但不恢复暂停目标；显式 `/goal resume` 恢复原 Goal/task、清除熔断原因与待送达熔断提示，并从 0 开始计数。
   重置入口共三处，口径相同（只清计数、保留暂停原因）：`ChannelMessageRuntime.receive`、CLI 的非续跑用户消息、Gateway 前台
   `request_execution._execute_gateway_conversation_turn` 写入用户消息成功之后（2026-10-01 D4 补齐）。自动续跑片走后台 wake，不经过这三处。

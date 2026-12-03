@@ -7,6 +7,8 @@ from functools import lru_cache
 from typing import Any
 
 DEFAULT_COMMAND_ACCESS_MODE = "workspace-write"
+# 后台维护和留存通道共用的默认协作片长，单位毫秒。
+DEFAULT_RETENTION_SCAN_SLICE_MS = 75
 # 模型单次回答的输出上限（含推理），所有模型统一 64K（用户 2026-09-27 要求）；随包 YAML 的 max_tokens 必须同值。
 DEFAULT_MODEL_MAX_TOKENS = 65_536
 # 输出上限最多占已知上下文窗口的几分之一：给输入留出至少四分之三窗口，避免输入加输出超窗被供应商拒绝。
@@ -143,6 +145,7 @@ def owner_agent_slot_count(config: Any) -> int:
 
 __all__ = [
     "DEFAULT_COMMAND_ACCESS_MODE",
+    "DEFAULT_RETENTION_SCAN_SLICE_MS",
     "DEFAULT_MODEL_MAX_TOKENS",
     "MODEL_OUTPUT_WINDOW_DIVISOR",
     "effective_max_output_tokens",

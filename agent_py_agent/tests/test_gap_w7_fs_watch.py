@@ -595,6 +595,8 @@ class _Harness:
                 job.cancel.set()
             for job in state.searches.values():
                 self.finish(job)
+            for sub in state.subscriptions.values():
+                self.fs._cancel_subscription(state, sub)
             self.fs._owner_states.pop(state.owner, None)
         self.repo.conn.close()
 
@@ -723,7 +725,296 @@ def test_filtered_items_still_spend_scan_budget(harness, monkeypatch):
     assert snap['snapshot'] == {'entries': [], 'truncated': True}
     assert len(count) == 3
     h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
-    assert h.poll(snap)['events'][0]['reason'] == 'scan_truncated'
+    page = h.poll(snap, after=snap['seq'])
+    assert page['events'] == [] and not page['overflow']
+    assert len(count) == 6 and len(set(count)) == 6
+
+
+def test_paged_directory_delivers_tail_changes_and_closes_cursor(harness, monkeypatch):
+    h = harness
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_ENTRIES_PER_SCAN', 3)
+    for index in range(8):
+        (h.root / f'file-{index}').write_text('old')
+    snap = h.subscribe()
+    prefix = {row['path'] for row in snap['snapshot']['entries']}
+    tail = next(path.name for path in h.root.iterdir() if path.name not in prefix)
+    removed = next(iter(prefix))
+    (h.root / tail).write_text('tail changed')
+    (h.root / removed).unlink()
+
+    seq, seen = snap['seq'], []
+    sub = h.state.subscriptions[snap['subscription_id']]
+    for _ in range(4):
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        assert not page['overflow']
+        seq = page['next_seq']
+        changes = [change for event in page['events'] for change in event.get('changes', ())]
+        assert all(change['op'] != 'deleted' for change in changes)
+        seen.extend(changes)
+        if sub.scan is None:
+            break
+    assert sub.scan is None and removed in sub.entries
+
+    for _ in range(9):
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        assert not page['overflow']
+        seq = page['next_seq']
+        seen.extend(change for event in page['events'] for change in event.get('changes', ()))
+    assert {'op': 'deleted', 'path': removed, 'kind': 'file'} in seen
+    assert any(row['path'] == tail and row.get('size') == len('tail changed') for row in seen)
+    assert [row['path'] for row in seen if row['op'] == 'deleted'] == [removed]
+    (h.root / tail).write_text('new tail content')
+    for _ in range(5):
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        seq = page['next_seq']
+        seen.extend(change for event in page['events'] for change in event.get('changes', ()))
+    assert any(row['op'] == 'modified' and row['path'] == tail and row.get('size') == len('new tail content') for row in seen)
+    h.invoke('unsubscribe', {'subscription_id': snap['subscription_id']})
+    assert snap['subscription_id'] not in h.fs._open_scans
+
+
+def test_factory_capacity_directory_rename_converges(harness):
+    h = harness
+    old = h.root / 'build-old'
+    old.mkdir()
+    names = {f'file-{index:05}' for index in range(25_000)}
+    for name in names:
+        (old / name).touch()
+
+    snap = h.subscribe(recursive=True)
+    sid, seq = snap['subscription_id'], snap['seq']
+    sub = h.state.subscriptions[sid]
+    page_limit = h.fs.FS_WATCH_MAX_ENTRIES_PER_SCAN
+    generation_limit = h.fs.FS_WATCH_MAX_GENERATION_ENTRIES
+    assert (page_limit, generation_limit, h.fs.FS_WATCH_MAX_OPEN_CURSORS) == (5_000, 50_000, 64)
+    assert len(snap['snapshot']['entries']) == page_limit
+    assert snap['snapshot']['truncated']
+
+    def finish_generation():
+        nonlocal seq
+        seen = []
+        for _ in range(1 + 3 * (generation_limit // page_limit)):
+            h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+            page = h.poll(snap, after=seq)
+            assert not page['overflow'], page['events'][-1:]
+            assert page['epoch'] == snap['epoch']
+            seq = page['next_seq']
+            changes = [change for event in page['events'] for change in event.get('changes', ())]
+            assert len(changes) <= page_limit
+            seen.extend(changes)
+            assert len(sub.entries) == len(sub.signatures) <= generation_limit
+            assert len(h.fs._open_scans) <= h.fs.FS_WATCH_MAX_OPEN_CURSORS
+            if sub.scan is None:
+                assert sid not in h.fs._open_scans
+                return seen
+        pytest.fail('稳定文件树未在有界轮询次数内完成对账')
+
+    finish_generation()
+    old_paths = {old.name, *(f'{old.name}/{name}' for name in names)}
+    assert set(sub.entries) == old_paths
+
+    new = old.rename(h.root / 'build-new')
+    changes = finish_generation()
+    new_paths = {new.name, *(f'{new.name}/{name}' for name in names)}
+    assert len(changes) == len(old_paths) + len(new_paths)
+    assert {row['path'] for row in changes if row['op'] == 'deleted'} == old_paths
+    assert {row['path'] for row in changes if row['op'] == 'created'} == new_paths
+    assert set(sub.entries) == new_paths
+
+    tail = new / 'file-24999'
+    tail.write_text('updated')
+    assert [
+        (row['op'], row['path'], row['size'])
+        for row in finish_generation()
+        if row['path'] == f'{new.name}/{tail.name}'
+    ] == [('modified', f'{new.name}/{tail.name}', len('updated'))]
+
+
+def test_factory_capacity_directory_move_during_scan_recovers(harness):
+    h = harness
+    for name in ('left', 'right'):
+        (h.root / name).mkdir()
+    with os.scandir(h.root) as listing:
+        # 待访问目录按栈处理，确保先扫完源子树，再进入目标父目录。
+        dest, source = (h.root / entry.name for entry in listing)
+    moving, holding = source / 'moving', dest / 'holding'
+    moving.mkdir()
+    holding.mkdir()
+    names = [f'file-{index:05}' for index in range(25_000)]
+    for name in names:
+        (moving / name).touch()
+    for index in range(6_000):
+        (dest / f'marker-{index:05}').touch()
+
+    snap = h.subscribe(recursive=True)
+    sid, seq = snap['subscription_id'], snap['seq']
+    sub = h.state.subscriptions[sid]
+
+    def poll():
+        nonlocal seq
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        assert not page['overflow'], page['events'][-1:]
+        seq = page['next_seq']
+        return [change for event in page['events'] for change in event.get('changes', ())]
+
+    for _ in range(30):
+        if sub.scan is None:
+            break
+        poll()
+    assert sub.scan is None and len(sub.entries) == 31_004
+
+    for _ in range(10):
+        poll()
+        if sub.scan is not None and sub.scan.relative == (dest.name,):
+            break
+    assert sub.scan is not None and sub.scan.relative == (dest.name,)
+    interrupted_generation = sub.scan.generation
+    assert sub.scan.visited == 30_000
+    moved = moving.rename(holding / moving.name)
+
+    changes = []
+    for _ in range(30):
+        page_changes = poll()
+        changes.extend(page_changes)
+        if sub.scan_generation == interrupted_generation:
+            assert all(change['op'] != 'deleted' for change in page_changes)
+        elif sub.scan is None:
+            break
+    assert sub.scan is None and sub.scan_generation == interrupted_generation + 1
+    assert sid not in h.fs._open_scans
+    old_prefix, new_prefix = str(moving.relative_to(h.root)), str(moved.relative_to(h.root))
+    old_paths = {old_prefix, *(f'{old_prefix}/{name}' for name in names)}
+    new_paths = {new_prefix, *(f'{new_prefix}/{name}' for name in names)}
+    assert {row['path'] for row in changes if row['op'] == 'deleted'} == old_paths
+    assert {row['path'] for row in changes if row['op'] == 'created'} == new_paths
+    assert len(sub.entries) == 31_004 and new_paths.issubset(sub.entries)
+    assert old_paths.isdisjoint(sub.entries)
+
+
+@pytest.mark.parametrize('interrupt', ['changed', 'expired', 'replaced'])
+def test_unfinished_generation_does_not_publish_deferred_paths_or_deletions(harness, monkeypatch, interrupt):
+    h = harness
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_ENTRIES_PER_SCAN', 64)
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_GENERATION_ENTRIES', 200)
+    old = h.root / 'old'
+    old.mkdir()
+    names = [f'file-{index:03}' for index in range(180)]
+    for name in names:
+        (old / name).touch()
+    snap = h.subscribe(recursive=True)
+    sid, seq = snap['subscription_id'], snap['seq']
+    sub = h.state.subscriptions[sid]
+
+    def poll():
+        nonlocal seq
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        seq = page['next_seq']
+        return page
+
+    for _ in range(6):
+        if sub.scan is None:
+            break
+        assert not poll()['overflow']
+    assert sub.scan is None and len(sub.entries) == 181
+
+    new = old.rename(h.root / 'new')
+    assert not poll()['overflow']
+    interrupted = sub.scan
+    staged_paths = set(interrupted.deferred_entries)
+    assert staged_paths and sid in h.fs._open_scans
+    if interrupt == 'changed':
+        (new / 'added-during-scan').touch()
+    elif interrupt == 'expired':
+        interrupted.touched -= h.fs.FS_WATCH_IDLE_EXPIRY_SECONDS
+    else:
+        h.root.rename(h.home / 'old-root')
+        h.root.mkdir()
+
+    for _ in range(5):
+        if sub.scan is None:
+            break
+        page = poll()
+        if interrupt == 'replaced':
+            assert page['overflow'] and page['events'][-1]['reason'] == 'root_unavailable'
+        else:
+            assert not page['overflow']
+        changes = [change for event in page['events'] for change in event.get('changes', ())]
+        assert all(change['op'] != 'deleted' and change['path'] not in staged_paths for change in changes)
+    assert sub.scan is None and sid not in h.fs._open_scans
+    assert staged_paths.isdisjoint(sub.entries)
+    assert set(sub.entries).issuperset({old.name, *(f'{old.name}/{name}' for name in names)})
+
+
+def test_factory_capacity_rejects_an_oversized_generation(harness):
+    h = harness
+    limit = h.fs.FS_WATCH_MAX_GENERATION_ENTRIES
+    for index in range(limit + 1):
+        (h.root / f'file-{index:05}').touch()
+
+    snap = h.subscribe()
+    sid, seq = snap['subscription_id'], snap['seq']
+    sub = h.state.subscriptions[sid]
+    for _ in range(limit // h.fs.FS_WATCH_MAX_ENTRIES_PER_SCAN):
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        seq = page['next_seq']
+    assert page['overflow']
+    assert page['events'][-1]['reason'] == h.fs._SCAN_CAPACITY_REASON
+    assert sub.scan is None and sid not in h.fs._open_scans
+    assert len(sub.entries) == len(sub.signatures) == limit
+    h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+    page = h.poll(snap, after=seq)
+    assert page['overflow'] and page['events'][0]['reason'] == h.fs._SCAN_CAPACITY_REASON
+
+
+def test_capacity_confirmation_rechecks_opened_directories_in_pages(harness, monkeypatch):
+    h = harness
+    page_limit, generation_limit = 64, 200
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_ENTRIES_PER_SCAN', page_limit)
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_GENERATION_ENTRIES', generation_limit)
+    for index in range(140):
+        (h.root / f'dir-{index:03}').mkdir()
+    with os.scandir(h.root) as listing:
+        last_to_scan = h.root / next(listing).name
+    for index in range(61):
+        (last_to_scan / f'file-{index:03}').touch()
+
+    snap = h.subscribe(recursive=True)
+    sid, seq = snap['subscription_id'], snap['seq']
+    sub = h.state.subscriptions[sid]
+    confirmed, confirmation_pages = [], 0
+    original_directory = h.fs._directory
+
+    @contextmanager
+    def record_directory(sub, relative=()):
+        if sub.scan is not None and sub.scan.checking_capacity:
+            confirmed.append(relative)
+        with original_directory(sub, relative) as handle:
+            yield handle
+
+    monkeypatch.setattr(h.fs, '_directory', record_directory)
+    for _ in range(12):
+        before = len(confirmed)
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        page = h.poll(snap, after=seq)
+        seq = page['next_seq']
+        rechecked = len(confirmed) - before
+        assert rechecked <= page_limit
+        if rechecked:
+            confirmation_pages += 1
+            assert sid not in h.fs._open_scans
+        if page['overflow']:
+            break
+    assert confirmation_pages >= 3
+    assert set(confirmed) == {(), *((path.name,) for path in h.root.iterdir())}
+    assert len(confirmed) == 141
+    assert page['overflow'] and page['events'][-1]['reason'] == h.fs._SCAN_CAPACITY_REASON
+    assert sub.scan is None
 
 
 def test_ring_overflow_remount_epoch_and_sequence(harness, monkeypatch):
@@ -985,6 +1276,8 @@ def test_w0_limits_replace_fallback(monkeypatch, contracts):
         if row['name'].startswith(('FS_WATCH_', 'FS_SEARCH_')):
             values[row['name']] = row['value'] + 1
             setattr(limits, row['name'], values[row['name']])
+    limits.FS_WATCH_MAX_GENERATION_ENTRIES = 50_000
+    limits.FS_WATCH_MAX_OPEN_CURSORS = 64
     module = _load_fs_variant(monkeypatch, limits)
     assert {name: getattr(module, name) for name in values} == values
 
@@ -1153,3 +1446,26 @@ def test_no_match_read_rechecks_revocation_and_releases_context(harness, monkeyp
     if interrupt == 'epoch':
         with _error('RESOURCE_NOT_FOUND'):
             h.invoke('search_cancel', {'search_id': result['search_id']})
+
+
+def test_recursive_directory_opening_cost_is_bounded_for_empty_children(harness, monkeypatch):
+    h = harness
+    monkeypatch.setattr(h.fs, 'FS_WATCH_MAX_ENTRIES_PER_SCAN', 2)
+    for index in range(8):
+        (h.root / f'empty-{index}').mkdir()
+    opened, original = [], h.fs._open_scan_directory
+
+    def observe(sub, scan):
+        opened.append(scan.pending[-1][0])
+        return original(sub, scan)
+
+    monkeypatch.setattr(h.fs, '_open_scan_directory', observe)
+    snap = h.subscribe(recursive=True)
+    visited = set(opened)
+    for _ in range(10):
+        opened.clear()
+        h.clock.advance(h.fs.FS_WATCH_MIN_SCAN_INTERVAL_SECONDS)
+        h.poll(snap)
+        assert len(opened) <= 2
+        visited.update(opened)
+    assert len(visited) == 9

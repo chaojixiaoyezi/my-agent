@@ -273,6 +273,12 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
         validate=_non_negative_int,
         effect=EFFECT_IMMEDIATE,
     ),
+    "task_progress_auto_continue_max_retries": TunableSpec(
+        key="task_progress_auto_continue_max_retries",
+        describe="普通回合清单仍有可执行项时的轮内自动续跑次数（默认 3，0 关闭）",
+        validate=_non_negative_int,
+        effect=EFFECT_IMMEDIATE,
+    ),
     "technical_cutoff_continuation_max_count": TunableSpec(
         key="technical_cutoff_continuation_max_count",
         describe="宿主技术截断后单次任务最多允许的续跑片数（默认 3；0 = 不限制）",
@@ -281,7 +287,7 @@ TUNABLE_KEYS: dict[str, TunableSpec] = {
     ),
     "tool_discovery_cache_pin_enabled": TunableSpec(
         key="tool_discovery_cache_pin_enabled",
-        describe="工具发现时保持本缓存段的原生工具表不变，新定义随结果给出并在下次压缩并入；默认关闭",
+        describe="工具发现默认保留当前缓存段的原生工具表，支持按名调用的协议可在下次压缩前使用工具结果中的定义",
         # 布尔解析与拒绝仍交给 parameter_changes 的统一标量校验，不复制另一份合法取值表。
         validate=lambda value: (True, "", value),
         effect=EFFECT_IMMEDIATE,

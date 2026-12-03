@@ -13,7 +13,7 @@ from __future__ import annotations
 #   正常工作片次数不构成存活上限；续跑与故障重试统一复用 runner candidate，UNKNOWN 仍由运行账裁决。
 #   失联重排在原 creation guard 内复核 attempt/session；不能拿巡检旧快照覆盖新执行者。
 #   收口恢复的 repo/load/save/list/notify 在本模块原调用点装配，不把整个 manager 交给恢复扫描。
-# LLM: 各巡检阶段各自实时扫描并先筛选再复制；不得整轮冻结，RUNNING宿主否决仍核全部任务。
+# LLM: 各巡检阶段各自实时扫描并先筛选再复制；不得整轮冻结。
 # 模块用途: 装配唤醒与监督巡查，按需复制候选但不改变状态、来源或跨阶段新鲜度。
 """Mechanism-level capability sweep before subagent-lifecycle wake turns."""
 
@@ -38,7 +38,6 @@ from ....subagents.manager import (
 )
 from ....subagents.models import (
     SUBAGENT_ENDED_STATUSES,
-    SUBAGENT_RECOVERY_CLOSED_STATUSES,
     task_status_in,
 )
 from ....subagents.services.runtime_closeout import recover_pending_closeouts
@@ -345,17 +344,9 @@ def auto_capability_sweep(agent: Any, signal: Any, *, tolerate_pending: bool = F
         except Exception:
             _LOGGER.warning("capability auto sweep grant failed (run_id=%s)", run_id, exc_info=True)
     try:
-        if _audit_source_lifecycle_signal(signal):
-            # A source slice must release the owner-facing scheduler lane.  Use
-            # the same durable background start path as periodic orphan
-            # recovery, rather than executing the next model slice inside this
-            # wake handler.
-            if not pending:
-                summary["redispatched"] = int(auto_start_orphan_run(agent, run_id).get("started") or 0)
-        else:
-            revive = auto_start_stalled_orphans(agent)
-            summary["redispatched"] = int(revive.get("started") or 0)
-            deferred.extend(revive.get("pending_deferred") or [])
+        revive = auto_start_stalled_orphans(agent)
+        summary["redispatched"] = int(revive.get("started") or 0)
+        deferred.extend(revive.get("pending_deferred") or [])
     except SubagentRunIndexUnavailable:
         raise
     except Exception:
@@ -363,11 +354,6 @@ def auto_capability_sweep(agent: Any, signal: Any, *, tolerate_pending: bool = F
     if deferred:
         summary["pending_deferred"] = deferred
     return summary
-
-
-def _audit_source_lifecycle_signal(signal: Any) -> bool:
-    metadata = getattr(signal, "metadata", None)
-    return isinstance(metadata, dict) and metadata.get("audit_source_worker") is True
 
 
 # LLM: 可派孤儿的 durable 复活(§8-2 dispatch 路稳定性/§7-7 坑A坑B同治):PLANNING/PENDING
@@ -764,9 +750,7 @@ def _has_live_abandoned_runner_attempt(task: Any) -> bool:
 
 # LLM: 周期性 supervision(worker-pool self-healing 的 reconcile 半边):事件唤醒(wake)
 #   只覆盖"有人发信号"的死亡;宿主进程被 SIGKILL/断电/网关重启类静默死亡不发任何 wake,
-#   靠这里周期兜底。动作=回收宿主已死的 RUNNING(requeue)→ Audit 来源岗位按持久
-#   watch 补齐 →
-#   durable 复活可派孤儿(刚 requeue 的同一轮就被拉起),零 LLM 成本、无候选即 no-op。
+#   周期巡查回收已确认退出的 RUNNING 执行轮，并在同一轮重新启动可派的孤儿。
 # 函数用途: 后台调度器/定时提醒路的机制层巡查:把静默死掉的岗位和孤儿捡回来。
 def supervise_stalled_orphans(agent: Any) -> dict[str, object]:
     from ....io.sqlite_scope import sqlite_connection_scope
@@ -804,14 +788,8 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
         "superseded_attempts_reconciled": 0,
         "parent_closed_cancelled": 0,
         "parent_recovery_held": 0,
-        "source_workers_completed": 0,
-        "source_workers_completion_pending": 0,
         "running_reclaimed": 0,
         "running_terminal_projected": 0,
-        "running_source_stalls_reclaimed": 0,
-        "running_source_ended_reclaimed": 0,
-        "stalled_source_hosts_cleanup_attempted": 0,
-        "stalled_source_hosts_terminated": 0,
         "orphans_revived": 0,
         "orphan_launches_reused": 0,
         "orphan_authority_recovery_blocked": 0,
@@ -871,11 +849,7 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
             _LOGGER.debug("supervision runtime closeout recovery failed", exc_info=True)
         summary.update(_reconcile_direct_parent_waits(agent))
         try:
-            # Crash/stall recovery is latency-sensitive: once a dead attempt has
-            # been fenced and requeued, restart that exact durable run before the
-            # broader watch-policy/source-reconciliation scans. Those scans can
-            # wait on unrelated file locks and previously delayed an already
-            # recovered source worker by another full minute.
+            # A dead attempt that was safely requeued can restart in this sweep.
             _merge_orphan_revive_summary(summary, auto_start_stalled_orphans(agent))
         except SubagentRunIndexUnavailable:
             raise
@@ -888,35 +862,6 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
             raise
         except Exception:
             _LOGGER.warning("supervision provider supply redispatch failed", exc_info=True)
-        try:
-            # Reuse this canonical periodic reconciler: one persisted Audit watch
-            # gets one idempotent source worker. No second scheduler or Agent loop.
-            from ....ingestion.source_worker import reconcile_audit_source_workers
-
-            source_summary = reconcile_audit_source_workers(agent)
-            summary["audit_source_workers"] = source_summary
-        except Exception:
-            _LOGGER.debug("supervision Audit source worker reconcile failed", exc_info=True)
-        else:
-            # Reconciliation may materialize a genuinely missing source position.
-            # Only that structural creation needs a second pass; ordinary sweeps
-            # keep a single auto-start call.
-            workers = source_summary.get("workers") if isinstance(source_summary, dict) else []
-            if any(
-                isinstance(item, dict) and item.get("created") is True
-                for item in (workers if isinstance(workers, list) else [])
-            ):
-                try:
-                    revive = auto_start_stalled_orphans(agent)
-                    summary["orphans_revived"] += int(revive.get("started") or 0)
-                    summary["orphan_launches_reused"] += int(revive.get("launch_reused") or 0)
-                except SubagentRunIndexUnavailable:
-                    raise
-                except Exception:
-                    _LOGGER.debug(
-                        "supervision reconciled source revive failed",
-                        exc_info=True,
-                    )
         summary["canonical_row_load_errors"] = len(canonical_errors)
         if canonical_errors:
             error_run_ids = sorted(
@@ -940,7 +885,7 @@ def _supervise_stalled_orphans_unlocked(agent: Any) -> dict[str, object]:
 
 
 # LLM: 只将既有回收记录投影到当前监督摘要，不读取 manager、不改运行账；逐项写回保持原异常时已算出的诊断。
-# 函数用途: 合并运行回收与宿主清理计数，让监督入口只保留有序调用和错误边界。
+# 函数用途: 合并运行回收与终态投影计数，让监督入口只保留有序调用和错误边界。
 def _merge_running_reclaim_summary(
     summary: dict[str, object], reclaimed: list[dict[str, Any]],
 ) -> None:
@@ -949,29 +894,6 @@ def _merge_running_reclaim_summary(
         1
         for item in reclaimed
         if item.get("recovery_action") == "terminal_projected"
-    )
-    summary["running_source_stalls_reclaimed"] = sum(
-        1 for item in reclaimed if item.get("reason") == "runner_session_stalled"
-    )
-    summary["running_source_ended_reclaimed"] = sum(
-        1 for item in reclaimed if item.get("reason") == "runner_session_ended"
-    )
-    cleanup_rows = [item for item in reclaimed if str(item.get("host_cleanup_status") or "")]
-    summary["stalled_source_hosts_cleanup_attempted"] = len(
-        {
-            int(item.get("worker_pid") or 0)
-            for item in cleanup_rows
-            if int(item.get("worker_pid") or 0) > 0
-        }
-    )
-    summary["stalled_source_hosts_terminated"] = len(
-        {
-            int(item.get("worker_pid") or 0)
-            for item in cleanup_rows
-            if str(item.get("host_cleanup_status") or "")
-            in {"terminated", "killed", "not_alive"}
-            and int(item.get("worker_pid") or 0) > 0
-        }
     )
 
 
@@ -1051,7 +973,7 @@ def _reconcile_direct_parent_waits(agent: Any) -> dict[str, object]:
         return result
 
 
-# LLM: C4 接替提示开关只读唯一 capability 快照（capability_config_for_agent，缺省值与 YAML 同为关）；读不到配置按关闭处理。
+# LLM: 接替提示读取原 capability 快照。随包默认开启，已选配置不可读时按关闭处理。
 #   改动同步 test_subagent_takeover_hint.py。
 # 函数用途: 判断执行器退出收口时要不要给直属父级附结构化接替提示。
 def _takeover_hint_enabled(agent: Any) -> bool:
@@ -1066,10 +988,7 @@ def _takeover_hint_enabled(agent: Any) -> bool:
 #   保守:心跳新鲜不动;宿主 pid 还活着也不动(可能只是心跳抖动/长 GC,交给出口回收
 #   的活性豁免链处置);无会话事实的老数据不动。
 # 函数用途: 网关重启/进程被杀后,把"看着在跑其实早死了"的 run 放回队列续命。
-# LLM: 优先处理 exact 执行器退出，再走既有来源岗位回收；无 session 不再意味着无法检查执行权。
-# 函数用途: 修复实际退出后的假运行，保留慢模型和来源岗位的既有独立生命周期。
-# LLM: 先实时筛选RUNNING，无候选不复制历史；有候选再全读以保PENDING兄弟的宿主否决，原回收权限不变。
-# 函数用途: 按需读取死亡运行候选后沿原执行权恢复流程回收，不漏掉健康兄弟任务。
+# LLM: 优先处理精确执行器退出；只筛选 RUNNING 候选，不复制历史任务。
 def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
     manager = getattr(agent, "subagents", None)
     if manager is None:
@@ -1084,32 +1003,14 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
     )
     if not tasks:
         return []
-    recovery_errors: list[dict[str, Any]] = []
-    all_tasks = _select_supervision_recovery_runs(manager, errors_out=recovery_errors)
-    # Any unreadable sibling row could belong to a healthy worker on the same
-    # shared host PID; refuse host termination until canonical rows are readable.
-    pending_siblings = (not running_errors and not recovery_errors and isinstance(manager, SubAgentManager)
-                        and manager.persistence.run_index.readiness()["pending"])
-    fully_stalled_host_pids = (
-        {}
-        if (running_errors or recovery_errors or pending_siblings)
-        else _fully_stalled_source_host_pids(all_tasks)
-    )
-    # A suspended host can retain task/watch file locks indefinitely.  Fence
-    # the host process before rewriting its durable attempts; doing this in
-    # the opposite order made five frozen workers consume several lock
-    # timeouts apiece before the process was finally killed.
-    stalled_host_cleanup = _terminate_fully_stalled_source_hosts(fully_stalled_host_pids)
     decisions = conversation_lifecycle_decisions(agent, tasks)
     takeover_hint = _takeover_hint_enabled(agent)
     for task in tasks:
         decision = decisions.get(str(getattr(task, "id", "") or ""))
         try:
-            from ....common.audit_activation import structured_audit_supervised_worker_attributes
             from ....subagents.services.executor_recovery import recover_exited_runner
 
-            supervised = structured_audit_supervised_worker_attributes(getattr(task, "attributes", {}))
-            if not supervised and _reclaim_decision_allows(decision, supervised):
+            if decision is not None and decision.allowed:
                 exited = recover_exited_runner(manager, task, takeover_hint=takeover_hint)
                 if exited is not None:
                     reclaimed.append(exited)
@@ -1117,12 +1018,7 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
         except Exception:
             _LOGGER.warning("executor exit recovery failed (run_id=%s)", task.id, exc_info=True)
             continue
-        facts = _dead_running_reclaim_facts(
-            task,
-            decision,
-            fully_stalled_host_pids,
-            stalled_host_cleanup,
-        )
+        facts = _dead_running_reclaim_facts(task, decision)
         if facts is None:
             continue
         run_id = str(facts["run_id"])
@@ -1152,13 +1048,7 @@ def _reclaim_dead_running_runs(agent: Any) -> list[dict[str, object]]:
 def _dead_running_reclaim_facts(
     task: Any,
     decision: Any,
-    fully_stalled_host_pids: dict[int, str],
-    stalled_host_cleanup: dict[int, dict[str, object]],
 ) -> dict[str, object] | None:
-    from ....common.audit_activation import (
-        structured_audit_source_worker_attributes,
-        structured_audit_supervised_worker_attributes,
-    )
     from ....subagents.runner_session_liveness import (
         has_fresh_runner_session,
         runner_session_of,
@@ -1166,9 +1056,7 @@ def _dead_running_reclaim_facts(
 
     if str(getattr(task, "status", "") or "").strip().upper() != "RUNNING":
         return None
-    attrs = getattr(task, "attributes", {}) or {}
-    supervised = structured_audit_supervised_worker_attributes(attrs)
-    if not _reclaim_decision_allows(decision, supervised):
+    if decision is None or not decision.allowed:
         return None
     session = runner_session_of(task)
     if not session:
@@ -1181,38 +1069,15 @@ def _dead_running_reclaim_facts(
     # exact PID 已死，就立即回收。PID 仍活（含复用）时继续等心跳过期，避免双执行。
     if has_fresh_runner_session(task) and not proven_dead_despite_fresh_heartbeat:
         return None
-    ended = _ended_source_worker_with_work(
-        task,
-        session,
-        structured_audit_source_worker_attributes(attrs),
-    )
-    if str(session.get("status") or "").strip() not in {"starting", "running"} and not ended:
+    if str(session.get("status") or "").strip() not in {"starting", "running"}:
         return None
-    worker_pid = _session_worker_pid(session)
-    fully_stalled = worker_pid in fully_stalled_host_pids
-    cleanup = stalled_host_cleanup.get(worker_pid, {})
-    if fully_stalled and str(cleanup.get("status") or "") not in {
-        "terminated",
-        "killed",
-        "not_alive",
-    }:
+    if not cross_gen and (worker_pid <= 0 or worker_alive):
         return None
-    if not cross_gen and not supervised and (worker_pid <= 0 or worker_alive):
-        return None
-    stalled = supervised and (fully_stalled or worker_pid <= 0 or worker_alive)
-    facts: dict[str, object] = {
+    return {
         "run_id": str(getattr(task, "id", "") or ""),
-        "reason": "runner_session_ended"
-        if ended
-        else ("runner_session_stalled" if stalled else "runner_process_died"),
+        "reason": "runner_process_died",
         "worker_pid": worker_pid,
     }
-    if fully_stalled:
-        facts.update(
-            host_cleanup_status=str(cleanup.get("status") or ""),
-            host_cleanup_escalated=bool(cleanup.get("escalated")),
-        )
-    return facts
 
 
 # LLM: OS process death may override only an explicitly shaped runner session; legacy rows with
@@ -1234,106 +1099,11 @@ def _runner_process_reclaim_facts(
     return worker_pid, worker_alive, cross_gen, proven_dead
 
 
-def _reclaim_decision_allows(decision: Any, supervised: bool) -> bool:
-    return bool(
-        decision is not None
-        and (
-            decision.allowed
-            or decision.should_complete
-            or (
-                supervised
-                and str(getattr(decision, "reason", "") or "") == "audit_source_waiting_for_records"
-            )
-        )
-    )
-
-
-def _ended_source_worker_with_work(task: Any, session: dict[str, object], source: bool) -> bool:
-    if not source or str(session.get("status") or "").strip() not in {"completed", "failed"}:
-        return False
-    from ....ingestion.source_worker import source_worker_lifecycle_state
-
-    return source_worker_lifecycle_state(task) == "active"
-
-
 def _session_worker_pid(session: dict[str, object]) -> int:
     try:
         return int(session.get("worker_pid") or 0)
     except (TypeError, ValueError):
         return 0
-
-
-# LLM: A suspended independent dispatch host can retain memory and file
-# descriptors forever even after every durable source attempt on it has been
-# fenced and requeued.  Reuse the canonical process-group escalation primitive,
-# but only when every still-running session on the PID is an Audit source
-# worker and every one has stale heartbeat.  A healthy sibling or an in-process
-# gateway runner vetoes host termination.
-# LLM: T7-07：同时带出会话记下的宿主出生标识，终止时据此核对仍是同一进程；同一 PID 上的会话标识不一致
-#   （PID 曾被别的宿主用过）时无法确认身份，不列入。
-# 函数用途: 找出“整个独立来源工作者宿主都已假死”的 PID 及其出生标识；不靠进程名或 Prompt 判断。
-def _fully_stalled_source_host_pids(tasks: list[object]) -> dict[int, str]:
-    import os
-
-    from ....common.audit_activation import (
-        structured_audit_supervised_worker_attributes,
-    )
-    from ....subagents.process_control import is_pid_alive
-    from ....subagents.runner_session_liveness import (
-        has_fresh_runner_session,
-        runner_session_of,
-    )
-
-    sessions_by_pid: dict[int, list[tuple[object, dict[str, object]]]] = {}
-    for task in tasks:
-        session = runner_session_of(task)
-        if str(session.get("status") or "").strip() not in {"starting", "running"}:
-            continue
-        try:
-            pid = int(session.get("worker_pid") or 0)
-        except (TypeError, ValueError):
-            continue
-        if pid <= 0:
-            continue
-        sessions_by_pid.setdefault(pid, []).append((task, session))
-
-    stalled: dict[int, str] = {}
-    for pid, rows in sessions_by_pid.items():
-        if pid == os.getpid() or not is_pid_alive(pid):
-            continue
-        if any(bool(session.get("in_process")) for _task, session in rows):
-            continue
-        if any(
-            not structured_audit_supervised_worker_attributes(getattr(task, "attributes", {}) or {})
-            for task, _session in rows
-        ):
-            continue
-        if any(
-            str(getattr(task, "status", "") or "").strip().upper() != "RUNNING"
-            for task, _session in rows
-        ):
-            continue
-        if any(has_fresh_runner_session(task) for task, _session in rows):
-            continue
-        tokens = {str(session.get("worker_birth_token") or "") for _task, session in rows}
-        if len(tokens) != 1:
-            continue
-        stalled[pid] = tokens.pop()
-    return stalled
-
-
-# 函数用途: 回收已由上面全宿主判据确认的假死进程；只有终止事实明确后才允许重派。
-#   T7-07：按会话记下的出生标识终止；PID 已换主返回 identity_changed、标识为空返回 identity_unavailable，都不发信号。
-def _terminate_fully_stalled_source_hosts(
-    host_pids: dict[int, str],
-) -> dict[int, dict[str, object]]:
-    if not host_pids:
-        return {}
-
-    from ....subagents.process_control import terminate_pid_with_escalation
-
-    return {pid: dict(terminate_pid_with_escalation(pid, expected_birth_token=host_pids[pid]) or {})
-            for pid in sorted(host_pids)}
 
 
 # LLM: 创建锁内复核原 attempt/session；自然终态走原 finalizer，安全封存的崩溃轮才重排，DB 事务结束后再写 canonical。
@@ -1387,9 +1157,6 @@ def _requeue_dead_running(
                 reason=f"supervision_{reason}_reclaim",
             )
         refreshed = manager.load(run_id)
-        from ....ingestion.source_worker import record_source_worker_recovery
-
-        record_source_worker_recovery(refreshed, reason=reason)
         _close_reclaimed_runner_session(refreshed, reason=reason)
         refreshed.status = "PENDING"
         refreshed.failure_type = ""
@@ -1545,70 +1312,26 @@ def _close_reclaimed_runner_session(task: Any, *, reason: str) -> None:
     task.attributes = attrs
 
 
-# LLM: 只读原TaskLink判断已结算来源；当前run模型使用id/attributes，坏账不当作已完成，旧误取消仍进入修复。
-# 函数用途: 排除已投影完成的来源岗位，保留未完成、未知及旧误取消的生命周期复核。
-def _source_worker_needs_lifecycle_reconcile(store: Any, record: Any) -> bool:
-    status = str(getattr(record, "status", "") or "").strip().upper()
-    if status not in SUBAGENT_ENDED_STATUSES:
-        return False
-    if store is None:
-        return True
-    link, error = store.tasks.load_report(str(getattr(record, "id", "") or "").strip())
-    if error is not None:
-        return True
-    link_status = str(getattr(link, "status", "") or "").strip().lower()
-    if status == "DONE" and str(getattr(record, "verification_status", "") or "").strip().upper() == "VERIFIED":
-        return link is not None and link_status != "completed"
-    if status in SUBAGENT_RECOVERY_CLOSED_STATUSES:
-        attrs = getattr(record, "attributes", None)
-        cancel_meta = attrs.get("cancel_subagents") if isinstance(attrs, dict) else None
-        legacy = (status == "CANCELLED" and isinstance(cancel_meta, dict)
-                  and str(cancel_meta.get("reason") or "").strip() == "conversation_lifecycle:audit_source_watch_complete")
-        if not legacy and link is not None and link_status in {"failed", "cancelled", "rejected", "completed"}:
-            return False
-    return True
-
-
-# LLM: 在复制前只读筛选未终态或待结算来源，每阶段重核locator；TaskLink与原父级权限裁决不变。
-# 函数用途: 按需复制待处理任务后沿原父会话收口和来源完成投影流程执行。
-def _reconcile_conversation_parent_lifecycle(agent: Any) -> dict[str, int]:
+# LLM: 只筛选活跃候选，沿原 TaskLink 和父级权限规则关闭失去执行权的子代理。
+def _reconcile_conversation_parent_lifecycle(agent: Any) -> dict[str, object]:
     manager = getattr(agent, "subagents", None)
     if manager is None:
         return {
             "parent_closed_cancelled": 0,
             "parent_recovery_held": 0,
-            "source_workers_completed": 0,
-            "source_workers_completion_pending": 0,
             "canonical_row_load_errors": 0,
         }
-    from ....common.audit_activation import structured_audit_source_worker_attributes
-
-    store = getattr(agent, "conversation_store", None)
-    acknowledged = []
     load_errors: list[dict[str, Any]] = []
-
-    def needs_reconcile(task):
-        if not task_status_in(getattr(task, "status", ""), SUBAGENT_ENDED_STATUSES):
-            return True
-        if not structured_audit_source_worker_attributes(getattr(task, "attributes", {}) or {}):
-            return False
-        if _source_worker_needs_lifecycle_reconcile(store, task):
-            return True
-        acknowledged.append(task.id)
-        return False
-
     tasks = _select_supervision_recovery_runs(
-        manager, needs_reconcile, errors_out=load_errors
+        manager,
+        lambda task: not task_status_in(getattr(task, "status", ""), SUBAGENT_ENDED_STATUSES),
+        errors_out=load_errors,
     )
     deferred, canonical_count = _split_pending_load_errors(load_errors)
-    if acknowledged and isinstance(manager, SubAgentManager):
-        manager.persistence.run_index.acknowledge_source_lifecycles(acknowledged)
     if not tasks:
         empty: dict[str, object] = {
             "parent_closed_cancelled": 0,
             "parent_recovery_held": 0,
-            "source_workers_completed": 0,
-            "source_workers_completion_pending": 0,
             "canonical_row_load_errors": canonical_count,
         }
         if deferred:
@@ -1616,21 +1339,10 @@ def _reconcile_conversation_parent_lifecycle(agent: Any) -> dict[str, int]:
         return empty
     decisions = conversation_lifecycle_decisions(agent, tasks)
     cancelled = 0
-    completed = 0
-    completion_pending = 0
     held = 0
     for task in tasks:
         decision = decisions.get(str(getattr(task, "id", "") or ""))
         if decision is None or decision.allowed:
-            continue
-        if decision.should_complete:
-            outcome = complete_settled_source_worker(agent, task)
-            if outcome == "completed":
-                completed += 1
-            elif outcome == "pending":
-                completion_pending += 1
-            else:
-                held += 1
             continue
         if _cancel_closed_parent_task(agent, task, decision):
             cancelled += 1
@@ -1640,8 +1352,6 @@ def _reconcile_conversation_parent_lifecycle(agent: Any) -> dict[str, int]:
     result: dict[str, object] = {
         "parent_closed_cancelled": cancelled,
         "parent_recovery_held": held,
-        "source_workers_completed": completed,
-        "source_workers_completion_pending": completion_pending,
         "canonical_row_load_errors": canonical_count,
     }
     if deferred:
@@ -1657,8 +1367,6 @@ def _cancel_closed_parent_task(agent: Any, task: Any, decision: Any) -> bool:
         SUBAGENT_ENDED_STATUSES,
     ):
         return False
-    if decision.reason == "parent_link_closed":
-        _close_inactive_parent_audit_watches(agent, task, decision)
     from ....subagents.cancellation import CancelSubagentTaskRequest, cancel_subagent_task
 
     cancel_subagent_task(
@@ -1670,163 +1378,6 @@ def _cancel_closed_parent_task(agent: Any, task: Any, decision: Any) -> bool:
         ),
     )
     return True
-
-
-def _close_inactive_parent_audit_watches(agent: Any, task: Any, decision: Any) -> None:
-    from ....common.audit_activation import structured_audit_source_worker_attributes
-
-    if not structured_audit_source_worker_attributes(getattr(task, "attributes", {}) or {}):
-        return
-    try:
-        from ....conversation.named_work import close_named_audit_watches
-
-        close_named_audit_watches(
-            agent,
-            decision.parent_task_id,
-            reason="audit_parent_inactive",
-        )
-    except Exception:
-        _LOGGER.warning(
-            "failed to close Audit watches for inactive parent (task_id=%s)",
-            decision.parent_task_id,
-            exc_info=True,
-        )
-
-
-def complete_settled_source_worker(agent: Any, task: Any) -> str:
-    """Project a naturally settled source ledger to its truthful terminal state.
-
-    A fresh RUNNING attempt is allowed to finish through the ordinary runner
-    result path, which already uses the same ledger authority.  This avoids a
-    supervisor/result write race.  A stale RUNNING attempt is reclaimed by the
-    liveness pass below; a later supervision tick completes the resulting
-    non-running task.
-    """
-
-
-    from ....common.audit_activation import (
-        AUDIT_SOURCE_OWNER_HOME_ATTR,
-        AUDIT_SOURCE_WATCH_ID_ATTR,
-        structured_audit_source_worker_attributes,
-    )
-    from ....ingestion.source_worker import (
-        clear_source_worker_lease,
-        source_worker_lifecycle_state,
-    )
-    from ....subagents.model_capabilities import capability_request_counts_as_open
-    from ....subagents.process_control import reclaim_background_start
-
-    manager = getattr(agent, "subagents", None)
-    if manager is None:
-        return "held"
-    run_id = str(getattr(task, "id", "") or "").strip()
-    try:
-        current = manager.load(run_id)
-    except Exception:
-        return "held"
-    attrs = dict(getattr(current, "attributes", {}) or {})
-    if (
-        not structured_audit_source_worker_attributes(attrs)
-        or source_worker_lifecycle_state(current) != "complete"
-    ):
-        return "held"
-    status = str(getattr(current, "status", "") or "").strip().upper()
-    if status == "RUNNING":
-        from ....subagents.runner_session_liveness import runner_session_of
-
-        session_status = str(runner_session_of(current).get("status") or "").strip().lower()
-        if session_status not in {"completed", "failed"}:
-            # The runner-result path will mark this same task DONE/VERIFIED. If
-            # it has actually hung, the liveness reconciler fences/requeues it.
-            return "pending"
-        # The runner-result path will mark this same task DONE/VERIFIED.  If it
-        # has already ended without projecting the terminal task, it is now
-        # safe for supervision to finish the ledger-derived state below.
-    if (
-        status == "DONE"
-        and str(getattr(current, "verification_status", "") or "").strip().upper() == "VERIFIED"
-    ):
-        _sync_completed_source_worker_link(agent, run_id, expected_status="")
-        return "completed"
-    cancel_facts = attrs.get("cancel_subagents")
-    cancel_facts = cancel_facts if isinstance(cancel_facts, dict) else {}
-    legacy_false_cancel = (
-        status == "CANCELLED"
-        and str(cancel_facts.get("reason") or "")
-        == "conversation_lifecycle:audit_source_watch_complete"
-    )
-    if status in SUBAGENT_RECOVERY_CLOSED_STATUSES and not legacy_false_cancel:
-        return "held"
-
-    now = time.time()
-    active_attempt = str(getattr(current, "runner_active_attempt_id", "") or "").strip()
-    if active_attempt:
-        abandoned = list(getattr(current, "runner_abandoned_attempt_ids", None) or [])
-        if active_attempt not in abandoned:
-            abandoned.append(active_attempt)
-        current.runner_abandoned_attempt_ids = abandoned
-        current.runner_active_attempt_id = ""
-    for request in getattr(current, "capability_requests", []) or []:
-        if capability_request_counts_as_open(getattr(request, "status", "OPEN")):
-            request.status = "CLOSED"
-    if legacy_false_cancel:
-        attrs.pop("cancel_subagents", None)
-    attrs["audit_source_terminal"] = {
-        "schema_version": "audit-source-terminal.v1",
-        "reason": "watch_window_settled",
-        "previous_status": status,
-        "completed_at": now,
-    }
-    current.attributes = attrs
-    current.status = "DONE"
-    current.verification_status = "VERIFIED"
-    current.failure_type = ""
-    current.blockers = []
-    current.progress = 1.0
-    current.ended_at = now
-    current.updated_at = now
-    current.heartbeat_at = now
-    reclaim_background_start(current)
-    clear_source_worker_lease(
-        Path(str(attrs.get(AUDIT_SOURCE_OWNER_HOME_ATTR) or "")),
-        str(attrs.get(AUDIT_SOURCE_WATCH_ID_ATTR) or ""),
-    )
-    # 仅旧版由 watch-complete 控制事件误写成 CANCELLED 的来源 worker 可以跨过
-    # 终态单调保护；人工/管理员取消在上面的 closed-status 分支已经保持关闭。
-    manager.save(current, allow_terminal_reactivation=legacy_false_cancel)
-    _sync_completed_source_worker_link(
-        agent,
-        run_id,
-        expected_status="cancelled" if legacy_false_cancel else "active",
-    )
-    manager.actions._append_task_work_log(
-        current,
-        "supervision: source worker DONE/VERIFIED reason=watch_window_settled",
-    )
-    return "completed"
-
-
-def _sync_completed_source_worker_link(
-    agent: Any,
-    run_id: str,
-    *,
-    expected_status: str,
-) -> None:
-    store = getattr(agent, "conversation_store", None)
-    update = getattr(getattr(store, 'tasks', None), 'update_status', None)
-    if not callable(update):
-        return
-    request = {"task_id": run_id, "status": "completed"}
-    if expected_status:
-        request["expected_status"] = expected_status
-    try:
-        update(request)
-    except Exception:
-        _LOGGER.debug(
-            "source worker conversation completion sync failed (run_id=%s)",
-            run_id,
-            exc_info=True,
-        )
 
 
 def _signal_run_id(signal: Any) -> str:
@@ -1846,7 +1397,6 @@ __all__ = [
     "auto_capability_sweep",
     "auto_start_orphan_run",
     "auto_start_stalled_orphans",
-    "complete_settled_source_worker",
     "supervise_stalled_orphans",
     "supervision_pending_deferral_snapshot",
     "sweep_applies_to_reason",

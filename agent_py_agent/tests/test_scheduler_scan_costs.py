@@ -1344,7 +1344,6 @@ def test_fact_cache_is_bounded_and_signature_covers_read_paths(fact_cache, tmp_p
         "ledger:runs",
         "ledger:tasks",
         "audit",
-        "watch_state",
         "memory/curator/state.json",
         "memory/candidates.jsonl",
         "memory_policy.json",

@@ -122,7 +122,9 @@ def apply_memory_compact(root: str | Path, options: MemoryCompactApplyOptions) -
     paths, payload = _prepare_apply_metadata(_PrepareApplyMetadataRequest(workspace, plan, options, now))
     context = render_compact_context_markdown(payload, plan)
     _write_text(paths["context_md"], context)
-    restore_refs, work_state, _, _ = _write_apply_state_documents(plan, payload, paths, now)
+    restore_refs, work_state, _, _ = _write_apply_state_documents(
+        plan, payload, paths, now, scoped_activity_reader=options.plan_options.scoped_activity_reader,
+    )
     apply_bundle = apply_bundle_payload(payload, restore_refs, work_state, paths)
     _write_json(paths["apply_bundle_json"], apply_bundle)
     finalize_apply_payload(
@@ -159,6 +161,8 @@ def _write_apply_state_documents(
     payload: dict[str, Any],
     paths: dict[str, Path],
     now: str,
+    *,
+    scoped_activity_reader=None,
 ) -> tuple[dict[str, Any], dict[str, Any], dict[str, Any], str]:
     restore_refs = restore_refs_payload(payload, plan, paths, now)
     _write_json(paths["restore_refs_json"], restore_refs)
@@ -167,7 +171,7 @@ def _write_apply_state_documents(
     if plan.get("source_scope", {}).get("mode") == "current_turn":
         state_refs = {**restore_refs, "source_refs": {**restore_refs["source_refs"], "archive_files": []}}
     work_state = build_work_state_snapshot(
-        WorkStateSnapshotRequest(plan, state_refs, paths, now, payload["apply_id"], payload["plan_id"])
+        WorkStateSnapshotRequest(plan, state_refs, paths, now, payload["apply_id"], payload["plan_id"], scoped_activity_reader)
     )
     _write_json(paths["work_state_snapshot_json"], work_state)
     compaction_state = build_compaction_state(CompactionStateRequest(payload, restore_refs, work_state, paths))

@@ -850,6 +850,7 @@ def _adopt_feedback(agent: object, store: SkillLearningStore, reference: str) ->
         sha256=entry.content_sha256,
         task_id=scope.root_task_id,
         outcome="adopted",
+        maintenance_mode=getattr(_refresh_agent_config(agent), "self_learning_maintenance_mode", "autonomous"),
         source=LearningObservationSource(
             run_id=scope.run_id,
             job_id=str(attributes.get("scheduler_job_id") or ""),
@@ -1230,6 +1231,7 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
             sha256=record.sha256,
             task_id=canonical_task,
             outcome="ineffective",
+            maintenance_mode=getattr(_refresh_agent_config(agent), "self_learning_maintenance_mode", "autonomous"),
             source=LearningObservationSource(
                 authority="host",
                 run_id=scope.run_id,
@@ -1276,6 +1278,9 @@ def _ineffective_feedback(agent: object, store: SkillLearningStore, reference: s
     elif outcome_action == "rolled_back":
         reason = f"自学技能 owner:{name} 累计第 {MAX_STRIKE_COUNT} 次任务负向反馈，已自动回滚至已证实稳定的上一版本。"
         code = "ROLLED_BACK"
+    elif outcome_action == "pending":
+        reason = f"已记录 owner:{name} 的第 {MAX_STRIKE_COUNT} 次负反馈；切回自主维护后将复核原版本及归属。"
+        code = "THIRD_STRIKE_PENDING"
     elif deduplicated:
         reason = f"当前任务已存在 owner:{name} 本版本的负向反馈记录，本次静默去重（hurt_count={new_hurt}）。"
         code = "DEDUPLICATED"

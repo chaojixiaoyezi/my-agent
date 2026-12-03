@@ -41,9 +41,9 @@ from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 from agent_py_agent.agent.workflows import datasource_runtime, script_runner
 from agent_py_agent.agent.workflows.models import ScriptExecutionResult
 from agent_py_agent.agent.workflows.script_runner import ScriptRunner
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 from agent_py_agent.tests.test_f155_w8_index_convergence import setup_workspace
 from agent_py_agent.tests.test_fc2_credential_shell_boundary import _submit_custom_card
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
 
 # 线程 Event 的有界等待上限：只防测试挂死，正常路径都由 Event 直接唤醒。
 _WAIT_SECONDS = 10

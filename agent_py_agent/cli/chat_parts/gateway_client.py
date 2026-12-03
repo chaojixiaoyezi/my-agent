@@ -71,7 +71,6 @@ class ChatRequestContent:
     show_prompt: bool
     resume_context: object
     chat_session_id: str = ""
-    system_task: dict[str, object] | None = None
     interactive_approvals: bool = False
     rich_transcript: bool = False
     input_media: tuple[dict, ...] = ()
@@ -168,7 +167,6 @@ def submit_chat_request(
             agent=agent,
             original_prompt=content.original_prompt,
             client_message_id=content.client_message_id,
-            system_task=content.system_task,
             interactive_approvals=content.interactive_approvals,
             rich_transcript=content.rich_transcript,
             tui_streaming=content.tui_streaming,

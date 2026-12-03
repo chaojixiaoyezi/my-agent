@@ -2,16 +2,19 @@
 # 模块用途: 保存冻结连接/并发选项、请求控制和统一响应，让运行时无需导入具体模型协议。
 from __future__ import annotations
 
+import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
 from typing import Any
 
+from ..common import hot_json
 from ..common.fast_dataclass import fast_frozen
 from ..common.fast_time import utc_now_iso as _utc_now_iso
 from ..settings.defaults import DEFAULT_MODEL_MAX_TOKENS
 from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice
 from .errors import (
     ModelNotConfiguredError,
+    ProviderRequestRejectedError,
 )
 from .request_budget import RequestTokenBudget
 
@@ -139,12 +142,67 @@ class ProviderRequestOptions:
     structured_budget_resolver: Callable[[str, list[dict[str, Any]]], RequestTokenBudget] | None = field(default=None, repr=False, compare=False)
 
 
+@dataclass(frozen=True, slots=True)
+class NativeWireView:
+    """一次真实组包的内存投影，供容量和工具表代次校验。"""
+
+    payload: dict[str, Any]
+    tools: tuple[dict[str, Any], ...]
+    tool_names: tuple[str, ...]
+    tools_digest: str
+
+
+def native_request_wire_view(
+    backend: object, prompt: str, *, tools: list[dict[str, Any]] | None,
+    tool_choice: ToolChoice | None, messages: list[dict[str, Any]] | None,
+    request_options: ProviderRequestOptions | None,
+) -> NativeWireView | None:
+    projector = getattr(backend, "project_native_request_payload", None)
+    if not callable(projector):
+        projector = getattr(backend, "project_generate_payload", None)
+    if not callable(projector):
+        return None
+    payload = projector(prompt, tools=tools, tool_choice=tool_choice, messages=messages,
+                        request_options=request_options)
+    if not isinstance(payload, dict):
+        return None
+    descriptors = tuple(payload.get("tools") or ())
+    names = []
+    for descriptor in descriptors:
+        if not isinstance(descriptor, dict):
+            return None
+        # Chat 的 function 包装与 Messages/HTTP Responses 的扁平工具。
+        function = descriptor.get("function", descriptor)
+        if not isinstance(function, dict) or not isinstance(function.get("name"), str):
+            return None
+        names.append(function["name"])
+    material = hot_json.dumps((getattr(backend, "native_schema_dialect", ""),
+                              "tools" in payload, descriptors, payload.get("tool_choice")),
+                             ensure_ascii=False, compact=True)
+    digest = "sha256:" + hashlib.sha256(material.encode("utf-8")).hexdigest()
+    return NativeWireView(payload, descriptors, tuple(names), digest)
+
+
+class ProviderOffListToolRejected(ProviderRequestRejectedError):
+    """上游在产生任何模型输出前，明确拒绝了本次未列入工具表的名称。"""
+
+    error_code = "PROVIDER_OFF_LIST_TOOL_REJECTED"
+    side_effect_state = "not_started"
+
+    def __init__(self, tool_name: str, *, status_code: int = 400) -> None:
+        super().__init__("供应商拒绝了本次请求工具表外的调用，尚未执行。核对当前授权和待发现记录后加载原生定义。",
+                         status_code=status_code,
+                         details={"tool_name": tool_name, "side_effect_state": self.side_effect_state})
+        self.tool_name = tool_name
+
+
 # LLM: 后端 capability flag 决定上层能否传真实 system instruction；未声明支持的旧实现保持原关键字形态。
 # 类用途: 定义所有模型后端共用接口，并明确哪些供应商适配器能承载高优先级宿主规则。
 class BaseBackend:
     """所有后端适配器都要实现的基类接口。"""
 
     name = "base"
+    native_schema_dialect = ""
     # 只有确实能从 provider 流中取得结构化工具参数 delta 的后端才开启；
     # 上层据此避免给第三方/fake backend 传入未知关键字。
     supports_tool_input_progress = False

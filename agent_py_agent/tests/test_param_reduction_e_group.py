@@ -60,13 +60,13 @@ def test_the_assembled_registry_uses_the_catalog_constants(tmp_path):
             registry.tool_detail_max_chars) == (80, 0, 700, 4_000)
 
 
-def test_model_facing_texts_no_longer_name_the_deleted_keys():
+def test_model_facing_texts_no_longer_name_the_deleted_keys(tmp_path):
+    from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.tooling.models import ToolModelSpec
-    from agent_py_agent.agent.tooling.registry import CatalogRenderConfig, _catalog_page_notice
+    from agent_py_agent.agent.tooling.registry import _catalog_page_notice
 
-    config = CatalogRenderConfig(mode="compact", offset=0, limit=80, categories=[], include_examples=False,
-                                 entry_max_chars=700, show_truncated_notice=True, detail_max_chars=4_000)
-    notice = _catalog_page_notice(config, total=90, returned=80)
+    registry = SimpleAgent(AgentConfig(enable_tools=False, memory_path="memory.jsonl"), tmp_path).tools
+    notice = _catalog_page_notice(registry._catalog_render_config(), total=90, returned=80)
     # 目录分页入口已由 list_tools 收口到 tool_search(action=catalog)（7101c9fa2）。
     assert "tool_search(action=catalog)" in notice and "list_tools" not in notice and "tool_catalog_" not in notice
     spec = ToolModelSpec(name="demo", description="很长的说明" * 200, input_schema={"type": "object", "properties": {}})

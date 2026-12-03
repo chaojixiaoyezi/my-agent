@@ -15,10 +15,10 @@ from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import is_interrupted
 from ..conversation.input_media import project_input_media
 from ..prompting_parts.cache_layout import prompt_cache_layout
-from .base import ModelResponse
+from .base import ModelResponse, ProviderRequestOptions
 from .errors import ProviderRequestRejectedError, ProviderResponseError, ProviderTimeoutError
 from .http import bounded_output_tokens, request_stream_lines
-from .openai_chat import OpenAICompatibleBackend
+from .openai_chat import OpenAICompatibleBackend, _OpenAIGenerateRequest
 from .reply_diagnostics import provider_completion_facts, responses_call_diagnostic
 from .request_budget import RequestBudgetExceeded, RequestTokenBudget, resolve_request_token_budget
 from .responses_wire import collect_response, input_items, insert_reasoning_update, response_fields
@@ -55,6 +55,7 @@ def _pop_fallback_budget_slot(slot: list[RequestTokenBudget | None]) -> RequestT
 # 类用途: 适配支持 OpenAI Responses 的供应商。
 class OpenAIResponsesBackend(OpenAICompatibleBackend):
     name = "openai_responses"
+    native_schema_dialect = "responses"
     # 此适配器尚未投影 Responses 工具参数增量，不能继承 Chat 已实现能力的标志。
     supports_tool_input_progress = False
 
@@ -97,7 +98,7 @@ class OpenAIResponsesBackend(OpenAICompatibleBackend):
     #   诊断从最终payload和原始响应只取类型、状态、长度；不落正文、不改供应商错误或重试。
     #   cache用量只按服务商上报计数计算；WS复用事实由真实传输产生，HTTP不能自行声明复用。
     # 函数用途: 用工作片冻结的私有配置及 top_p 发送一次请求，转成上层通用模型结果。
-    def _generate(self, request) -> ModelResponse:
+    def _responses_payload(self, request):
         messages = project_input_media(repair_native_messages(request.messages), self.input_media_max_bytes)
         payload = {"model": self.model_name, "store": False, "include": ["reasoning.encrypted_content"],
                    "max_output_tokens": bounded_output_tokens(self.max_tokens, request.max_output_tokens,
@@ -173,6 +174,33 @@ class OpenAIResponsesBackend(OpenAICompatibleBackend):
             payload["input"] = [*payload["input"], {"type": "compaction_trigger"}]
         inserted_index = next((i for i, item in enumerate(payload["input"]) if item is update), -1)
         payload.update(_session_cache_key(subscription))
+        return payload, request, inserted_index, subscription
+
+    def project_native_request_payload(
+        self, prompt, *, tools=None, tool_choice=None, messages=None, request_options=None,
+    ):
+        # OAuth 的增量 WS 发送还取决于已确认的连接游标；这里只证明普通 HTTP 请求。
+        if ((getattr(self, "auth_ref", None) or {}).get("mode") == "chatgpt"
+                or type(self).generate is not OpenAICompatibleBackend.generate
+                or type(self)._generate is not OpenAIResponsesBackend._generate
+                or type(self)._responses_payload is not OpenAIResponsesBackend._responses_payload
+                or type(self)._send_responses_request is not OpenAIResponsesBackend._send_responses_request
+                or type(self)._send_with_reasoning_update_fallback is not OpenAIResponsesBackend._send_with_reasoning_update_fallback):
+            return None
+        options = request_options or ProviderRequestOptions()
+        payload, _request, _inserted, _subscription = self._responses_payload(_OpenAIGenerateRequest(
+            prompt=prompt, tools=tools, tool_choice=tool_choice, messages=messages,
+            system_instruction=options.system_instruction, thinking_disabled=options.thinking_disabled,
+            reasoning_effort=options.reasoning_effort, reasoning_update_effort=options.reasoning_update_effort,
+            compaction_trigger=options.compaction_trigger, max_output_tokens=options.max_output_tokens,
+            token_budget=options.token_budget,
+        ))
+        if self.stream_enabled:
+            payload["stream"] = True
+        return deepcopy(payload)
+
+    def _generate(self, request) -> ModelResponse:
+        payload, request, inserted_index, subscription = self._responses_payload(request)
         headers = {"Content-Type": "application/json", "Authorization": f"Bearer {self.api_key}",
                    **_subscription_affinity_headers(subscription)}
         slot = _push_fallback_budget_slot(request.token_budget)
@@ -191,7 +219,7 @@ class OpenAIResponsesBackend(OpenAICompatibleBackend):
             usage=fields["usage"], stop_reason=fields["stop_reason"],
             stream_end_frame=getattr(obj, "stream_end_frame", None), incomplete=bool(fields.get("runtime_reason")),
         )
-        _reject_empty_response(fields, tools, request.is_probe, facts)
+        _reject_empty_response(fields, payload.get("tools") or [], request.is_probe, facts)
         return ModelResponse(
             backend=self.name,
             model_call_diagnostic={**responses_call_diagnostic(obj, payload, request), **facts},

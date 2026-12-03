@@ -271,7 +271,7 @@ def test_child_active_turn_only(tmp_path, monkeypatch, backend, fail_projection,
         if len(business) == 1:
             return _response(backend, tool={'type': 'tool_use', 'id': 'read-active-once', 'name': 'read_file', 'input': {'path': str(material)}})
         if len(business) == 3:
-            return _response(backend, '[compact-live-handoff.v1]\ncurrent_progress: 已读取当前材料。\nuser_constraints: 保持任务范围，不重复读取。\ncompleted: 文件读取成功，调用记录保留。\nfailures: none。\nunresolved: 形成最终答复。\nnext_step: 依据已读材料汇报。')
+            return _response(backend, "[compact-live-handoff.v2]\nuser_requirements: 保持任务范围，不重复读取。\nkey_files: none\nverified_results: 文件读取成功，调用记录保留。\nerrors_and_side_effects: none。\npending_user_requests: 形成最终答复。\ncurrent_work: 已读取当前材料。\nnext_step: 依据已读材料汇报。")
         if len(business) == 4:
             return _response(backend, tool={'type': 'tool_use', 'id': 'read-following-child-tool', 'name': 'read_file', 'input': {'path': str(following_material)}})
         return result
@@ -320,7 +320,7 @@ def test_child_active_turn_only(tmp_path, monkeypatch, backend, fail_projection,
         ['read-active-once', 'read-following-child-tool'] if archive_present
         else ['read-following-child-tool']
     )
-    assert 'current_progress' in json.dumps(business[3], ensure_ascii=False)
+    assert 'current_work: 已读取当前材料。' in json.dumps(business[3], ensure_ascii=False)
     assert '恢复后的下一次工具读取材料' in json.dumps(business[-1], ensure_ascii=False)
     assert agent.conversation_store.threads.require(task.agent_thread_id).compact_generation == 1
     assert agent.conversation_store.threads.require(prior_task.agent_thread_id).compact_generation == 0

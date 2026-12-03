@@ -1,5 +1,5 @@
 # LLM: 所有宿主 HTTP 出站目标都经此结构化闸；G6 仅依靠端口、本机探针事实，不能与私网授权合并。
-# 模块用途: 集中判定 DNS、私网及本机 Gateway 端口边界，任何放行调整都要同步覆盖 web_fetch/watch_stream。
+# 模块用途: 集中判定 DNS、私网及本机 Gateway 端口边界，任何放行调整都要同步覆盖 web_fetch。
 from __future__ import annotations
 
 import hashlib
@@ -969,7 +969,7 @@ def _egress_next_step(decision: EgressDecision) -> str:
     if code == "EGRESS_METADATA_BLOCKED":
         return "云 metadata / 链路本地地址永久禁止访问，任何白名单都不能放行；请改用其它来源。"
     if code == "EGRESS_LOOPBACK_BLOCKED":
-        return "回环与未指定地址在此出站通道中永久禁止，任何白名单或 open 模式都不能放行；请改用非回环目标。"
+        return "当前出站通道未获准访问这个回环或未指定地址。请改用非回环目标，或请宿主管理员核对该通道是否支持显式主机回环授权。"
     if code in {"EGRESS_GATEWAY_PORT_BLOCKED", "EGRESS_GATEWAY_LOCAL_ADDRESS_UNAVAILABLE"}:
         return "本机 Gateway 端口永久禁止从沙箱和工具访问，白名单不能放行；请改用 Gateway 之外的服务。"
     if code == "EGRESS_PORT_DENIED":

@@ -12,6 +12,8 @@ if TYPE_CHECKING:
     from .models import ThreadGoal
     from .store_goals import GoalStore
 
+# 每个 Goal 最多保留最近有效观测的摘要，跨进程比较无需读取历史工具结果。
+_GOAL_READ_HISTORY_COUNT = 128
 FUSE_METADATA_KEY = "goal_continuation_fuse"
 WAKE_SNAPSHOT_KEY = "goal_progress_snapshot"
 NO_PROGRESS_REASON_CODE = "GOAL_CONTINUATION_NO_PROGRESS"
@@ -74,7 +76,15 @@ def record_goal_continuation_fuse(
             return data
         if disposition is not None and disposition["goal_revision"] != current.revision:
             return data
-        next_state, tripped = _next_fuse_state(current, wake_id, progressed, limit, count_progress=count_progress)
+        evidence = disposition.get("progress_evidence", {}) if disposition is not None else {}
+        observations = goal_read_observations(evidence.get("read_observations"))
+        actual_basis = evidence.get("basis")
+        actual_progress = progressed
+        if actual_basis in ("novel_read", "idle") and observations:
+            actual_progress = bool(set(observations) - set(_seen_observations(current)))
+            actual_basis = "novel_read" if actual_progress else "idle"
+        next_state, tripped = _next_fuse_state(current, wake_id, actual_progress, limit,
+            count_progress=count_progress, observations=observations)
         if next_state is None:
             updated_goal = current
             return data
@@ -85,6 +95,8 @@ def record_goal_continuation_fuse(
                 "action": "paused" if tripped else disposition["action"],
                 "basis": NO_PROGRESS_REASON_CODE if tripped else disposition["basis"],
                 "counted_toward_fuse": count_progress,
+                "progress_evidence": {**evidence, "basis": actual_basis, "progressed": actual_progress}
+                if type(evidence.get("progressed")) is bool else evidence,
             }
         updated_goal = _goal_with_fuse(store, current, next_state, current_time, tripped=tripped)
         return _goal_collection_payload(
@@ -102,6 +114,7 @@ def record_goal_continuation_fuse(
 # 函数用途: 按上一次计数和本片有无进展，算出新的熔断状态。
 def _next_fuse_state(
     current: ThreadGoal, wake_id: str, progressed: bool, limit: int, *, count_progress: bool = True,
+    observations: tuple[str, ...] = (),
 ) -> tuple[dict[str, Any] | None, bool]:
     raw_state = current.metadata.get(FUSE_METADATA_KEY)
     state = dict(raw_state) if isinstance(raw_state, dict) else {}
@@ -123,6 +136,7 @@ def _next_fuse_state(
         "idle_slices": idle_slices,
         "processed_wake_ids": [*processed_ids, wake_id][-16:],
         "reason_code": reason,
+        "read_observations": tuple(dict.fromkeys((*_seen_observations(current), *observations)))[-_GOAL_READ_HISTORY_COUNT:],
     }, tripped
 
 
@@ -212,29 +226,50 @@ def goal_progress_snapshot(goal: object, task_status: str) -> dict[str, object]:
     }
 
 
-# LLM: 缺失/不完整的旧 wake 基线按“有进展”处理，先建立可信下一片边界，不因迁移数据误触发暂停。
-#   只认成功的工具调用（ok 为真，含只读成功）：全部失败的片不算进展，否则同一失败可以无限续跑且永不熔断。
-# 函数用途: 只比较成功工具计数及 Goal/任务结构字段，判断本片是否应清空空转计数。
+def goal_read_observations(value: object) -> tuple[str, ...]:
+    """只传递来自工具账的固定长度摘要，冻结重投仍按相同范围清洗。"""
+    if not isinstance(value, (list, tuple)):
+        return ()
+    return tuple(item for item in value[:_GOAL_READ_HISTORY_COUNT]
+                 if isinstance(item, str) and len(item) == 64
+                 and all(c in "0123456789abcdef" for c in item))
+
+
+def _seen_observations(goal: object) -> tuple[str, ...]:
+    metadata = getattr(goal, "metadata", None)
+    state = metadata.get(FUSE_METADATA_KEY) if isinstance(metadata, Mapping) else None
+    return goal_read_observations(state.get("read_observations")) if isinstance(state, Mapping) else ()
+
+
 def slice_has_progress(signal: object, report: object, goal: object, task_status: str) -> bool:
     return slice_progress_evidence(signal, report, goal, task_status)["progressed"] is True
 
 
 def slice_progress_evidence(signal: object, report: object, goal: object, task_status: str) -> dict[str, object]:
-    """只保存宿主标量和比较结果，不复制报告正文或唤醒 metadata。"""
+    """仅比较工具账中的观测摘要、真实写入和 Goal/任务的结构化变化。"""
     successes = int(getattr(report, "tool_success_count", 0) or 0)
     material = int(getattr(report, "material_progress_count", 0) or 0)
-    if successes > 0:
+    progress = getattr(report, "goal_tool_progress", None)
+    observations = goal_read_observations(progress.get("read_observations")) if isinstance(progress, Mapping) else ()
+    basis = _progress_snapshot_basis(signal, goal, task_status)
+    if isinstance(progress, Mapping):
+        if progress.get("executed_mutation") is True:
+            basis = "material_progress"
+        elif set(observations) - set(_seen_observations(goal)) and basis in ("idle", "legacy_snapshot_missing"):
+            basis = "novel_read"
+        elif progress.get("unclassified_success") is True and basis == "idle":
+            basis = "legacy_tool_success"
+    elif successes > 0:
         basis = "tool_success"
     elif material > 0:
         basis = "material_progress"
-    else:
-        basis = _progress_snapshot_basis(signal, goal, task_status)
     return {
         "progressed": basis != "idle",
         "basis": basis,
         "tool_call_count": int(getattr(report, "tool_call_count", 0) or 0),
         "tool_success_count": successes,
         "material_progress_count": material,
+        "read_observations": observations,
     }
 
 

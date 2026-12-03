@@ -110,7 +110,7 @@ def public_model_text(text: object, *, max_chars: int, delivery_channel: str, id
         identifiers,
         channel=delivery_channel,
         preserve_host_paths=preserve_host_paths,
-    ).strip()
+    )
     if max_chars <= 0 or len(content) <= max_chars:
         return content
     head = max_chars * 2 // 3
@@ -232,6 +232,9 @@ def provider_retry_event(
         retry["final"] = True
         retry["error_code"] = error_code
         text = gateway_client_error_message(error_code)
+    elif retry["error_type"] == "ProviderRetryBlocked":
+        wait = f"，预计 {wait_seconds:g} 秒后继续" if wait_seconds else ""
+        text = f"正在等待同端点共享退避放行{wait}（{layer} {retry_attempt}/{retry_total}）"
     else:
         text = (
             f"模型服务暂时不可用，{wait_seconds:g} 秒后自动重连"

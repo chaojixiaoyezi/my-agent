@@ -1,4 +1,5 @@
 """B5 插件确认不能被会话缓存、长期授权或等待中的自主模式批准。"""
+from contextlib import nullcontext
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -76,7 +77,8 @@ def test_agent_plugin_request_publishes_before_cache_or_owner_grant(monkeypatch,
 
 def test_gateway_wait_plugin_gate_cannot_poll_autonomous_approval(tmp_path, monkeypatch):
     request, token, modes = gate_request(), SimpleNamespace(cancelled=False), []
-    monkeypatch.setattr(permission_bridge.time, "sleep", lambda interval: setattr(token, "cancelled", True))
+    monkeypatch.setattr(permission_bridge, "approval_wait_wake", lambda *_args, **_kwargs:
+        nullcontext(SimpleNamespace(clear=lambda: None, wait=lambda _interval: setattr(token, "cancelled", True))))
     def provider(req):
         modes.append(req)
         return ToolApprovalDecision(req.permission_id, "approved")
@@ -95,7 +97,8 @@ def test_agent_wait_plugin_gate_cannot_poll_autonomous_approval(tmp_path, monkey
     # 使用原完整permission身份与真实tmp落盘；本测试只核插件不能轮询自主批准，不伪造退休已成功。
     agent_approval.write_json_file_atomic(handle.path, agent_approval._pending_payload(scope, request, 0))
     monkeypatch.setattr(agent_approval, "_consumer_seen_at", lambda *args: 0)
-    monkeypatch.setattr(agent_approval.time, "sleep", lambda interval: setattr(token, "cancelled", True))
+    monkeypatch.setattr(permission_bridge, "approval_wait_wake", lambda *_args, **_kwargs:
+        nullcontext(SimpleNamespace(clear=lambda: None, wait=lambda _interval: pytest.fail("无人消费不应等待"))))
     def provider(req):
         modes.append(req)
         return ToolApprovalDecision(req.permission_id, "approved")

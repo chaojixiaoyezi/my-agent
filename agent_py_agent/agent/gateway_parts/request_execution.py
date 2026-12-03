@@ -31,7 +31,7 @@ from .. import gateway_compact_recovery, path_access_policy
 from ..agent_core.runtime_mixin import RunParams
 from ..backends.errors import ProviderTimeoutError
 from ..backends.provider_backoff import check_provider_retry_start, provider_retry_scope
-from ..command_catalog import system_slash_command_name
+from ..command_catalog import system_slash_command_name, unavailable_command_message
 from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_replace
 from ..concurrency.interrupt import is_interrupted
@@ -45,19 +45,11 @@ from ..conversation import (
     run_claim,
     workspace_context,
 )
-from ..conversation.audit_lifecycle import (
-    AuditLifecycleError,
-    audit_scope_payload,
-    prepare_named_audit,
-    project_audit_runtime_attributes,
-)
 from ..conversation.authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
     CONVERSATION_EXECUTION_CWD_ATTR,
     CONVERSATION_RUNTIME_WORKSPACE_ROOTS_ATTR,
     CONVERSATION_TASK_TURN_ACTIVE_ATTR,
     CONVERSATION_TRANSCRIPT_AUTHORITATIVE_ATTR,
-    CONVERSATION_TRANSIENT_WORKSPACE_ATTR,
     CONVERSATION_WORKSPACE_EXECUTION_RUNNING_ATTR,
     CONVERSATION_WORKSPACE_EXECUTION_STATE_AVAILABLE_ATTR,
     CONVERSATION_WORKSPACE_TASK_ID_ATTR,
@@ -72,7 +64,6 @@ from ..conversation.compact_guard import (
 )
 from ..conversation.compact_progress import COMPACT_TRIGGER_PREFLIGHT
 from ..conversation.compact_tool_identity import compact_tool_ref_key
-from ..conversation.control_commands import conversation_task_attributes
 from ..conversation.goal_progress_fuse import reset_goal_progress_fuse
 from ..conversation.host_notices import (
     HostNotice,
@@ -152,7 +143,6 @@ from .request_errors import (
     ActiveTurnOutcomeUncertainError,
     ConversationPersistenceError,
     SystemCommandRoutingError,
-    gateway_model_response_error_projection,
     gateway_request_load_error_response,
 )
 from .request_pack_verification_notice import queue_pack_verification_notice
@@ -354,9 +344,6 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
     )
     response.update(
         {
-            "ok": True,
-            "status": "done",
-            "response": public_response,
             "backend": result.backend,
             "used_memories": result.used_memories,
             "tool_rounds": result.tool_rounds,
@@ -401,25 +388,20 @@ def _update_response_from_result(response: dict, result, request: dict) -> None:
             "memory_resume_context_matches": result.memory_resume_context_matches,
             "memory_resume_context_token_estimate": result.memory_resume_context_token_estimate,
             "memory_resume_context_error": result.memory_resume_context_error,
-            "runtime_status": str(getattr(result, "runtime_status", "ok") or "ok"),
-            "runtime_reason": str(getattr(result, "runtime_reason", "") or ""),
-            "runtime_source": str(getattr(result, "runtime_source", "") or ""),
-            "turn_end_reason": str(getattr(result, "turn_end_reason", "") or ""),
             "conversation_persist_degraded": bool(
                 getattr(result, "conversation_persist_degraded", False)
             ),
             "conversation_persist_error": str(
                 getattr(result, "conversation_persist_error", "") or ""
             ),
-            "channel_delivery": public_delivery,
         }
     )
     evidence = getattr(result, "tool_runtime_evidence", None)
-    if isinstance(evidence, dict):
-        for key in ("declared_file_delivery", "foreground_work"):
-            if isinstance(evidence.get(key), dict):
-                response[key] = evidence[key]
-    response.update(gateway_model_response_error_projection(result))
+    if isinstance(evidence, dict) and isinstance(evidence.get("declared_file_delivery"), dict):
+        response["declared_file_delivery"] = evidence["declared_file_delivery"]
+    response.update(response_renderer.project_gateway_run_terminal_outcome(
+        result, public_response=public_response, channel_delivery=public_delivery,
+    ))
 
     if response_renderer.is_silent_user_stop(result):
         _apply_cancelled_gateway_response(response, delivery=public_delivery)
@@ -532,8 +514,13 @@ def _gateway_preparation_read(context):
 
 
 def _run_gateway_ask_steps(context: request_context.GatewayAskRunContext, *, park=True):
-
     prompt = str(context.request.get("prompt") or context.request.get("goal") or "").strip()
+    # 旧版本已入队的 Audit 任务可能只保留了去掉斜杠命令的正文。
+    command_name = "audit" if context.request.get("system_task") else system_slash_command_name(prompt)
+    if command_name == "audit":
+        raise SystemCommandRoutingError(unavailable_command_message(command_name) + " 本次未调用模型或工具。")
+    if command_name:
+        raise SystemCommandRoutingError("本次未调用模型或工具。请从控制入口发送系统命令，输入 /help 查看可用命令。")
     with _gateway_preparation_read(context):
         preflight = request_context.preflight_gateway_conversation(request_context.GatewayConversationLoadRequest(
             context.agent, context.request, context.request_id, prompt, context.on_chunk,
@@ -659,8 +646,6 @@ def _execute_gateway_conversation_turn_steps(
     confirmed_workspace = _revalidate_gateway_execution_workspace(context, conversation)
     if confirmed_workspace is not None:
         _accepted_gateway_workspace_ref(context, confirmed_workspace, None)
-    if delegated_read_only and request.get("system_task"):
-        raise request_context.GatewayDelegatedControlDenied("只读委托不得启动或接管任务。")
     _set_gateway_identifier_redactions(
         context.on_chunk,
         request_history.gateway_identifier_redactions(context, conversation),
@@ -671,10 +656,6 @@ def _execute_gateway_conversation_turn_steps(
     _set_gateway_verbose_level(context.on_chunk, level, context.agent.config.im_stream_preview_max_chars,
                                timezone=context.agent.config.timezone)
     _configure_gateway_approval_session(context, conversation)
-    if system_slash_command_name(prompt):
-        raise SystemCommandRoutingError("系统命令必须在控制入口处理，不能进入模型执行队列")
-    if not delegated_read_only:
-        _register_named_system_task(context, conversation, prompt)
     try:
         persisted = request_history.append_gateway_conversation_message(
             context.agent,
@@ -831,47 +812,6 @@ def _gateway_approval_runtime_cwd(agent: object, fallback: str) -> str:
         if runtime_cwd:
             return runtime_cwd
     return str(fallback or "").strip()
-
-
-# LLM: 只消费 ingress 已校验的 system_task，模型副作用前持久绑定精确准备任务；聊天文本不能启动审计。
-# 函数用途: 为命名工作的准备轮登记 canonical task 并同步当前队列记录。
-def _register_named_system_task(
-    context: request_context.GatewayAskRunContext,
-    conversation: request_context.GatewayConversationContext,
-    prompt: str,
-) -> None:
-    """Reserve one named Audit prepare turn before model side effects."""
-    context.request.pop("conversation_audit_scope", None)
-    attributes = conversation_task_attributes(context.request.get("system_task"))
-    work_kind = str(attributes.get("conversation_work_kind") or "").strip()
-    work_name = str(attributes.get("conversation_work_name") or "").strip()
-    if work_kind not in {"audit"} or not work_name:
-        return
-    if attributes.get(CONVERSATION_AUDIT_PREPARE_ATTR) is not True:
-        raise SystemCommandRoutingError("Audit 启动必须在控制入口处理，不能进入模型执行队列")
-    store = getattr(context.agent, "conversation_store", None)
-    if store is None or not conversation.thread_id:
-        raise ConversationPersistenceError("命名任务当前无法登记，请稍后重试")
-    request_history.prepare_gateway_history_index(context.agent, context.request, conversation)
-    try:
-        link = prepare_named_audit(
-            context.agent,
-            store,
-            thread_id=conversation.thread_id,
-            work_name=work_name,
-            prompt=prompt,
-            prepare_request_id=context.request_id,
-        )
-    except AuditLifecycleError as exc:
-        raise ConversationPersistenceError(str(exc)) from exc
-    context.request["conversation_audit_scope"] = audit_scope_payload(link)
-    request_binding.persist_gateway_request_task_binding(
-        context.request_path,
-        context.request_id,
-        thread_id=conversation.thread_id,
-        task_id=link.task_id,
-        task_path=str(getattr(link, "task_path", "") or ""),
-    )
 
 
 @dataclass
@@ -1429,7 +1369,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
     params_type = _BotGatewayRunParams if bot_policy is not None else _GatewayRunParams
     delegable_scope = inputs.delegable_scope
     if delegable_scope is None:
-        delegable_scope = _gateway_delegable_scope(inputs, attrs, boundary, task_id)
+        delegable_scope = _gateway_delegable_scope(inputs, boundary, task_id)
 
     try:
         confirmed = _revalidate_gateway_execution_workspace(context, conversation)
@@ -1487,10 +1427,7 @@ def _gateway_run_params(inputs: _GatewayRunParamsRequest) -> _GatewayRunParams:
             context.request_id,
             str(request.get("execution_attempt_id") or "").strip() or context.request_id,
         ),
-        conversation_history_seed=request_prompt.gateway_conversation_history_seed(
-            conversation,
-            work_scope=request_binding.gateway_message_work_scope(request),
-        ),
+        conversation_history_seed=request_prompt.gateway_conversation_history_seed(conversation),
         compact_context=conversation.compact_context,
         conversation_task_binding_callback=task_binding,
         partial_turn_callback=partial(request_history.persist_gateway_partial_result, context, conversation),
@@ -1564,7 +1501,7 @@ def _gateway_workspace_ref(inputs, boundary, delegable_scope):
     return freeze_workspace_ref(fallback)
 
 
-def _gateway_delegable_scope(inputs, attrs, boundary, task_id):
+def _gateway_delegable_scope(inputs, boundary, task_id):
 
     agent = inputs.context.agent
     home = getattr(agent, "home_paths", None)
@@ -1583,13 +1520,12 @@ def _gateway_delegable_scope(inputs, attrs, boundary, task_id):
     if boundary is None:
         roots = getattr(getattr(agent, "config", None), "additional_write_roots", ())
         roots = list(roots) if isinstance(roots, (tuple, list)) else []
-        if not (attrs or {}).get(CONVERSATION_TRANSIENT_WORKSPACE_ATTR):
-            context = inputs.conversation
-            declared = [str(root) for root in (context.runtime_workspace_roots or (context.cwd,)) if root]
-            access = str(getattr(getattr(agent, "config", None), "access_mode", "") or "").lower().replace("_", "-")
-            roots.extend(workspace_context.validated_main_workspace_roots(
-                agent, declared, allow_home_ancestor=owner_access.is_local_admin_owner(home) and access == "full-access",
-            ))
+        context = inputs.conversation
+        declared = [str(root) for root in (context.runtime_workspace_roots or (context.cwd,)) if root]
+        access = str(getattr(getattr(agent, "config", None), "access_mode", "") or "").lower().replace("_", "-")
+        roots.extend(workspace_context.validated_main_workspace_roots(
+            agent, declared, allow_home_ancestor=owner_access.is_local_admin_owner(home) and access == "full-access",
+        ))
         boundary = {"allowed_write_roots": roots}
     return path_access_policy.freeze_delegable_scope(boundary, owner_root, owner_id=owner, task_id=task_id,
                                   run_id=str(authority.get("run_id") or request_id))
@@ -1646,21 +1582,6 @@ def _gateway_resume_context(
     return False if conversation.thread_id else None
 
 
-# LLM: 只合并 ingress 已校验的 typed 工作属性；不解析 slash 正文或修改输入字典。
-# 函数用途: 将控制入口保留的任务模式加入本轮运行参数。
-def _apply_system_task_attributes(
-    attrs: dict | None,
-    system_task: object,
-) -> dict | None:
-    """Merge one ingress-validated task mode without re-reading slash text."""
-    task_attrs = conversation_task_attributes(system_task)
-    if not task_attrs:
-        return attrs
-    return {**dict(attrs or {}), **task_attrs}
-
-
-# LLM: 活动回合只由 request_binding 校验；Audit 范围沿准备轮原绑定投影，不从线程旧指针推断执行权。
-# 函数用途: 汇总当前会话、工作模式、事件通道和精确回合归属，交给运行器执行。
 # LLM: actor 由 RunParams 专有字段冻结；attributes 仅保留通道展示，不能携带认证别名。
 # 函数用途: 装配会话业务属性，群内换发言人不改原任务宿主身份。
 def _gateway_run_task_attributes(
@@ -1668,11 +1589,7 @@ def _gateway_run_task_attributes(
     request: dict,
     request_id: str,
 ) -> dict | None:
-    """Project the exact ingress-reserved named task into the current model turn."""
-    attrs = _apply_system_task_attributes(
-        _gateway_task_attributes(conversation),
-        request.get("system_task"),
-    )
+    attrs = _gateway_task_attributes(conversation)
     # 只转交会话准备已冻结的通道，不读客户端额外字段或模型工具参数。
     if conversation.scope is not None:
         attrs = dict(attrs or {})
@@ -1680,18 +1597,7 @@ def _gateway_run_task_attributes(
     if request_binding.gateway_request_owns_active_task_turn(attrs, request, request_id):
         attrs = dict(attrs or {})
         attrs[CONVERSATION_TASK_TURN_ACTIVE_ATTR] = True
-    task_attrs = conversation_task_attributes(request.get("system_task"))
-    if str(task_attrs.get("conversation_work_kind") or "").strip() != "audit":
-        return attrs
-
-    scope = request.get("conversation_audit_scope")
-    scope = scope if isinstance(scope, dict) else {}
-    return project_audit_runtime_attributes(
-        attrs,
-        scope,
-        thread_id=conversation.thread_id,
-        turn_request_id=request_id,
-    )
+    return attrs
 
 
 # LLM: 所有退出路径必须停止本请求心跳；有界 join 不能替代 durable 终态提交或取消其他请求。
@@ -1904,6 +1810,8 @@ def _finalize_gateway_response(context: dict, response: dict) -> None:
     response["updated_at"] = ended_at
     if response.get("status") in {"cancelled", "interrupted"}:
         response.update(status_phase="interrupted", status_message="已停止")
+    elif response.get("status") == "work_pending" or response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
+        pass  # 冻结投影已按实际前台结果填入状态和文案。
     elif response.get("ok") is True:
         response.update(status_phase="completed", status_message="已完成")
     else:
@@ -2023,6 +1931,9 @@ def _apply_gateway_request_failure(agent, context, response, error):
                           request_context.GatewayDelegatedControlDenied)):
         response["user_error"] = str(error)
         response["effect_outcome"] = getattr(error, "effect_outcome", "not_started")
+    if isinstance(error, SystemCommandRoutingError):
+        response["user_error"] = str(error)
+        response["effect_outcome"] = "not_started"
     if isinstance(error, GatewayMemoryScopeError):
         response["user_error"] = str(error)
         response["side_effect_state"] = error.side_effect_state
@@ -2561,6 +2472,9 @@ def _gateway_client_supports_rich_transcript(request: object) -> bool:
 # LLM: 停止只中断当前请求，持久任务仍可恢复；保留已提交工具历史，并沿原交付协议抑制正文。
 # 函数用途: 将当前响应设为已中断，向客户端报告用户停止的实际状态。
 def _apply_cancelled_gateway_response(response: dict, *, delivery: dict | None = None) -> None:
+    if response.get("error_code") == response_renderer.OPERATION_VERIFICATION_FAILED:
+        for key in ("user_error", "category", "retryable", "effect_outcome", "next_action"):
+            response.pop(key, None)
     response.update(
         {
             "ok": True,

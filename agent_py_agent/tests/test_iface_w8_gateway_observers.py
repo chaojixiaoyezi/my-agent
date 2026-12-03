@@ -63,7 +63,7 @@ def _chunks(paths, *rows):
 def _plain_context(paths, agent=None):
     return plain.PlainJobContext(
         job=SimpleNamespace(
-            user="观察原请求", inject=[], prompt_files=[], show_prompt=False, system_task=None,
+            user="观察原请求", inject=[], prompt_files=[], show_prompt=False,
         ),
         agent=agent or SimpleNamespace(config=SimpleNamespace(agent_name="test")),
         args=SimpleNamespace(no_save=True, gateway_timeout=0),
@@ -127,7 +127,7 @@ def _tui_context(paths, *, attached=True, agent=None):
     job = ChatJob(
         request_id="iface-w8-client", inject=[],
         gateway_request_id="req" if attached else "", user="观察原请求", input_media=(),
-        prompt_files=[], save=False, show_prompt=False, resume_context=None, system_task=None,
+        prompt_files=[], save=False, show_prompt=False, resume_context=None,
         tool_approval=True, rich_transcript=True, tui_streaming=True,
     )
     return SimpleNamespace(cfg=cfg, job=job, turn_inject=[], turn_adapter=TurnAdapter()), notices, clears

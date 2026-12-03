@@ -12,8 +12,6 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch.runner_batches impor
     _limited_runner_jobs,
     _runner_role_limits,
 )
-from agent_py_agent.agent.ingestion import harvester
-from agent_py_agent.agent.ingestion.config import IngestTuning, tuning_from_params
 from agent_py_agent.agent.subagents.models import SubAgentRunnerResult, SubAgentTask
 from agent_py_agent.agent.user_space import owner_quota as quota
 
@@ -96,61 +94,6 @@ def test_role_limits_zero_blocks_role_per_batch_but_not_other_roles():
     assert [job[0] for job in _limited_runner_jobs(agent, jobs)] == ["b", "d"]
     assert [job[0] for job in _limited_runner_jobs(agent, jobs)] == ["b", "d"]
     assert [job[0] for job in jobs] == ["a", "b", "c", "d"]
-
-
-def test_poll_interval_loads_positive_floats_and_plain_projections():
-    for value, expected in ((0.125, 0.125), (3, 3.0), (" 2.75 ", 2.75)):
-        tuning = tuning_from_params({"poll_interval_seconds": value})
-        assert tuning.poll_interval_seconds == expected
-        assert type(tuning.poll_interval_seconds) is float
-        assert asdict(tuning)["poll_interval_seconds"] == expected
-        assert tuning_from_params(asdict(tuning)).poll_interval_seconds == expected
-
-
-def test_poll_interval_invalid_values_use_existing_default():
-    for value in (0, -1.0, True, False, None, "bad", "nan", "inf", float("nan"), float("inf"), [], {}):
-        assert tuning_from_params({"poll_interval_seconds": value}).poll_interval_seconds == 1.5
-    assert tuning_from_params({}).poll_interval_seconds == IngestTuning().poll_interval_seconds == 1.5
-    tuning = tuning_from_params({"page_limit": "9999", "poll_interval_seconds": 0.25})
-    assert tuning.page_limit == 500
-    assert tuning.poll_interval_seconds == 0.25
-
-
-@pytest.mark.parametrize("raw, expected", [(4.25, 4.25), (0.25, 0.25), (None, 1.5),
-    (True, 1.5), (0, 1.5), (-1, 1.5), ("nan", 1.5), ("bad", 1.5), (float("inf"), 1.5)])
-def test_harvest_loop_consumes_configured_poll_interval(tmp_path, raw, expected):
-    from agent_py_agent.agent.ingestion.watch_state import new_state
-
-    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {"poll_interval_seconds": raw})
-    state.watch_window_seconds = 0
-    assert harvester._next_harvest_wait(state, 0) == expected
-
-
-def test_harvest_deadline_and_durable_backoff_precedence(tmp_path, monkeypatch):
-    from agent_py_agent.agent.ingestion.watch_state import new_state
-
-    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {"poll_interval_seconds": 50})
-    state.watch_window_seconds = 100
-    state.opened_at = 1
-    state.source_checkpoint = {"_host_harvest": {"next_due_at": 200}}
-    monkeypatch.setattr(harvester, "time", SimpleNamespace(time=lambda: 100.0))
-    assert harvester._next_harvest_wait(state, 0) == 1
-    monkeypatch.setattr(harvester, "time", SimpleNamespace(time=lambda: 101.0))
-    assert not harvester._should_stop(state)
-    state.source_checkpoint["_host_harvest"]["boundary"] = {"deadline": 101}
-    assert harvester._next_harvest_wait(state, 0) == 99
-    state.closed = True
-    assert harvester._should_stop(state)
-    state.closed = False
-    state.window_finalized_at = 201
-    assert harvester._should_stop(state)
-
-    from agent_py_agent.agent.ingestion import watch_tool
-    state.audit_guarantee = False
-    state.window_finalized_at = 0
-    state.tuning = replace(state.tuning, background_harvest=0)
-    tool = SimpleNamespace(_harvester_fetch=lambda: pytest.fail("disabled harvest started"))
-    watch_tool._start_open_watch_harvester(tool, state)
 
 
 def _reconcile(root):
@@ -278,47 +221,6 @@ def test_quota_policy_factory_forwards_optional_tuning(tmp_path):
     assert not (tmp_path / "memory" / "x").exists()
 
 
-@pytest.mark.parametrize("interval", [0.125, 4.25])
-def test_poll_interval_survives_real_watch_snapshot_and_discovery(tmp_path, interval):
-    from agent_py_agent.agent.ingestion.watch_state import (
-        load_state,
-        new_state,
-        persist_state,
-        state_dir,
-    )
-
-    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {})
-    # 单独检查真实投影，不让加载器的旧默认掩盖快照丢字段。
-    state.tuning = replace(state.tuning, poll_interval_seconds=interval)
-    persist_state(state)
-    payload = json.loads((state_dir(tmp_path) / f"{state.watch_id}.json").read_text())
-    assert payload["tuning"].get("poll_interval_seconds") == interval
-    restored = load_state(tmp_path, state.watch_id)
-    assert restored is not None
-    assert restored.tuning.poll_interval_seconds == interval
-    assert type(restored.tuning.poll_interval_seconds) is float
-    assert harvester._next_harvest_wait(restored, 0) == interval
-
-
-def test_legacy_watch_snapshot_without_poll_interval_keeps_default(tmp_path):
-    from agent_py_agent.agent.ingestion.watch_state import (
-        load_state,
-        new_state,
-        persist_state,
-        state_dir,
-    )
-
-    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {})
-    persist_state(state)
-    path = state_dir(tmp_path) / f"{state.watch_id}.json"
-    payload = json.loads(path.read_text())
-    payload["tuning"].pop("poll_interval_seconds", None)
-    path.write_text(json.dumps(payload))
-    restored = load_state(tmp_path, state.watch_id)
-    assert restored is not None
-    assert restored.tuning.poll_interval_seconds == 1.5
-
-
 def test_retry_legacy_budget_does_not_consume_lower_priority_invalid_values():
     analyzer = SubAgentFailureAnalyzer(
         max_retry_attempts=4, retry_limit=True,
@@ -326,15 +228,6 @@ def test_retry_legacy_budget_does_not_consume_lower_priority_invalid_values():
     )
     assert _analysis(analyzer, 3).should_retry is True
     assert _analysis(analyzer, 4).should_retry is False
-
-
-def test_poll_oversized_integer_uses_same_default_in_both_consumers(tmp_path):
-    value = 10**1000
-    assert tuning_from_params({"poll_interval_seconds": value}).poll_interval_seconds == 1.5
-    from agent_py_agent.agent.ingestion.watch_state import new_state
-    state = new_state(tmp_path, (tmp_path / "feed.ndjson").as_uri(), {"poll_interval_seconds": value})
-    state.watch_window_seconds = 0
-    assert harvester._next_harvest_wait(state, 0) == 1.5
 
 
 def test_quota_positive_headroom_rounding_to_zero_does_not_admit_growth(tmp_path):

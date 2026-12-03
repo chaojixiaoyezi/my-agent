@@ -68,6 +68,7 @@ def _run_native_plan(monkeypatch, agent, params, *, baseline, committed, commit_
     from agent_py_agent.agent.agent_core import _tool_loop_service as service
     from agent_py_agent.agent.agent_core.native_tool_protocol import resolve_native_tools
     from agent_py_agent.agent.conversation import live_tool_compact
+    from agent_py_agent.agent.conversation.tool_discovery import CompactToolAdmission
 
     monkeypatch.setattr(service, "reduce_native_compact_candidate",
                         lambda *_a, **_k: SimpleNamespace(dropped_pairs=1, after_tokens=after_tokens))
@@ -78,7 +79,7 @@ def _run_native_plan(monkeypatch, agent, params, *, baseline, committed, commit_
     monkeypatch.setattr(live_tool_compact, "record_live_tool_compact_failure", lambda *_a: None)
     if binding is None:
         # 提交为替身、无真实线程存储：最终请求准入按原表计量（采用规则只看替身交回的提交表）。
-        monkeypatch.setattr(service, "_native_admitted_tool_table", lambda _agent, _params, _plan, after: (after, None))
+        monkeypatch.setattr(service, "_native_admitted_tool_table", lambda _agent, _params, _plan, after: CompactToolAdmission(after, ()))
     published = {}
 
     # 函数用途: 赢得或输掉 CAS 的提交替身；获胜时交回提交后的线程工具表。

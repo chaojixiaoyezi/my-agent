@@ -7,8 +7,8 @@ import pytest
 from agent_py_agent.agent.delivery import ChannelCapabilities
 from agent_py_agent.agent.user_space import task_credentials as credentials
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 from agent_py_agent.tests.test_im_credential_card_preflight import _invoke
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
 
 
 @pytest.mark.parametrize('kind', ['user', 'group', 'main'])

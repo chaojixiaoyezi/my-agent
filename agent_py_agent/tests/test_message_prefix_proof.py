@@ -127,9 +127,6 @@ def _stable_jsonl(tmp_path, rows):
 
 
 def test_real_100k_source_three_logical_pages_parse_prefix_once(tmp_path, monkeypatch):
-    import json
-    import sys
-
     from agent_py_agent.agent.conversation import message_cursor as cursors
     from agent_py_agent.agent.conversation import message_cursor_slice as reader
     from agent_py_agent.agent.io.cursor_cache import CursorCache
@@ -140,17 +137,15 @@ def test_real_100k_source_three_logical_pages_parse_prefix_once(tmp_path, monkey
     count = 100_000
     path = _stable_jsonl(tmp_path, ({'message_id': f'msg-{i:06}', 'thread_id': 'thread', 'role': 'user',
         'content': 'x' * 100, 'metadata': {}, 'created_at': float(i)} for i in range(count)))
-    loads = json.loads
+    note_row = cursors._note_row
     parsed_prefix = [0]
 
-    def observed(*args, **kwargs):
-        row = loads(*args, **kwargs)
-        frame = sys._getframe(1)
-        if frame.f_code is reader.read_after_slice.__code__ and frame.f_locals.get('phase') == 'locate':
-            parsed_prefix[0] += 1
-        return row
+    def observed(seen, row):
+        # 经过原定位消费的已解码行才算前缀工作；扫描入口包装与派生元数据均不计。
+        parsed_prefix[0] += 1
+        return note_row(seen, row)
 
-    monkeypatch.setattr(json, 'loads', observed)
+    monkeypatch.setattr(cursors, '_note_row', observed)
     target = 'msg-099799'
     pages, prefix_work = [], []
     for _logical in range(3):

@@ -13,14 +13,6 @@ from typing import TYPE_CHECKING
 from ..common.fast_dataclass import fast_frozen
 from ..concurrency.interrupt import is_interrupted
 from ..concurrency.lock_order import LockLevel
-from ..conversation.authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-    CONVERSATION_WORK_KIND_ATTR,
-    CONVERSATION_WORK_NAME_ATTR,
-)
-from ..conversation.control_commands import (
-    conversation_task_attributes,
-)
 from ..conversation.run_claim import (
     ConversationLaneDeferred,
     ConversationRunLaneRequest,
@@ -951,38 +943,6 @@ def persist_gateway_request_task_binding(
     except (OSError, FileNotFoundError, TypeError):
         return False
     return updated
-
-
-# LLM: 命名工作归属只读取已验证 system_task 与 durable Audit 绑定，供前台历史/输入共用，不解析普通文本。
-# 函数用途: 取得本轮需要记入消息的精确工作范围，防止同一会话的其它命名工作混入准备轮。
-def gateway_message_work_scope(request: object) -> dict[str, object]:
-    """Return the exact typed named-work attribution for one Gateway turn.
-
-    The slash parser and durable Audit reservation own these facts.  Message
-    history never derives them from prose, so interleaved named Audits can
-    share one transcript without treating sibling requirements as authority.
-    """
-
-    row = request if isinstance(request, dict) else {}
-    attrs = conversation_task_attributes(row.get("system_task"))
-    work_kind = str(attrs.get(CONVERSATION_WORK_KIND_ATTR) or "").strip().lower()
-    work_name = str(attrs.get(CONVERSATION_WORK_NAME_ATTR) or "").strip()
-    if work_kind != "audit" or not work_name:
-        return {}
-    scope = row.get("conversation_audit_scope")
-    scope = scope if isinstance(scope, dict) else {}
-    runtime = row.get("conversation_runtime")
-    runtime = runtime if isinstance(runtime, dict) else {}
-    task_id = str(scope.get("audit_id") or runtime.get("task_id") or "").strip()
-    selected: dict[str, object] = {
-        CONVERSATION_WORK_KIND_ATTR: work_kind,
-        CONVERSATION_WORK_NAME_ATTR: work_name,
-    }
-    if task_id:
-        selected["conversation_task_id"] = task_id
-    if attrs.get(CONVERSATION_AUDIT_PREPARE_ATTR) is True:
-        selected[CONVERSATION_AUDIT_PREPARE_ATTR] = True
-    return selected
 
 
 # LLM: Inline Compact/provider retries may rebuild RunParams, but only the exact request that

@@ -1427,7 +1427,6 @@ def _request(ctx, monkeypatch):
     ctx.context.paths.root.mkdir(parents=True, exist_ok=True)
     ctx.agent.config.gateway_restart_turn_wait_seconds = 0
     ctx.agent.config.gateway_restart_drain_timeout_seconds = .1
-    monkeypatch.setattr(handover, 'log_gateway_event', lambda *a: None)
     restart_service.submit_restart_request(ctx.context.paths, target_pid=os.getpid(), requester={}, reason='',
         cooldown_seconds=0, operation='stop_for_update')
 

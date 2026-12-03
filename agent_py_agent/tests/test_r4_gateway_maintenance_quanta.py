@@ -111,22 +111,34 @@ def test_input_writer_busy_and_expired_budget_keep_receipts_for_next_slice(tmp_p
     with ThreadPoolExecutor(1) as readers, locked_json_path(index.path):
         result = readers.submit(inputs.reconcile_gateway_input_receipts, paths, object()).result(timeout=5)
     assert result["checked"] == 0 and result["deferred_busy"] == 1
+    index.refresh("receipt", inputs.gateway_input_receipt_path(paths, names[0]).parent)
+    before = dict(index.page("receipt"))
     dispatcher = object.__new__(loops._RequestDispatcher)
     dispatcher.paths = paths
     dispatcher.bootstrap_agent = SimpleNamespace(config=SimpleNamespace(retention_scan_slice_ms=25,
                                                                        retention_scan_slice_entries=3))
-    clock = [1.0]
+    clock = [time.monotonic()]
     original = inputs._reconcile_receipt_path
+    visits = []
+
     def visit(*args, **kwargs):
-        clock[0] += 0.031
-        return original(*args, **kwargs)
-    monkeypatch.setattr(loops, "time", SimpleNamespace(monotonic=lambda: clock[0]))
+        result = original(*args, **kwargs)
+        visits.append(args[2])
+        if len(visits) == 1:
+            clock[0] += 0.031
+        return result
+
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
     monkeypatch.setattr(inputs, "_reconcile_receipt_path", visit)
-    for name in names:
-        summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
-        assert summary["yielded"] and summary["checked"] == summary["consumed"] == 1
-        cursor = json.loads((paths.root / "input_receipts/state/reconcile_cursor.json").read_bytes())
-        assert cursor["last_name"] == name + ".json"
+    summary = dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
+    assert summary["yielded"] and summary["checked"] == summary["consumed"] == summary["pending_ack"] == 1
+    cursor_path = paths.root / "input_receipts/state/reconcile_cursor.json"
+    assert json.loads(cursor_path.read_bytes())["last_name"] == visits[0].name
+    assert dict(index.page("receipt"))[visits[0].stem] == before[visits[0].stem]
+    for _ in range(len(names) * 2):
+        dispatcher._reconcile_inputs_once(yield_to_dispatch=False)
+        if not index.page("receipt") and index.caught_up("receipt"):
+            break
     assert not index.page("receipt") and index.caught_up("receipt")
 
 

@@ -21,6 +21,7 @@ from ..conversation.compact import (
     inspect_conversation_context,
     prepare_conversation_context,
 )
+from ..conversation.compact_guard import CompactSurfaceSupersededError
 from ..conversation.compact_threshold_policy import (
     compact_policy_scope,
     resolve_thread_compact_policy,
@@ -667,7 +668,7 @@ def _compact_idle_candidate(agent, store, thread, *, now=None):
         compacted = prepare_conversation_context(agent, store, latest, options=ConversationCompactOptions(
             idle_compact=True, expected_user_activity_generation=generation, expected_message_tail=marker,
             interrupt_check=interrupted, commit_guard=interrupted, trigger_source="idle"))
-    except (IdleCompactActivityChanged, InterruptedError, ToolCancelled):
+    except (IdleCompactActivityChanged, InterruptedError, ToolCancelled, CompactSurfaceSupersededError):
         return {**result, "reason": "activity_changed", "cas_aborted": True, "aborted_by_concurrent_activity": True}
     return {**result, "compacted": bool(compacted.compacted), "reason": "compacted" if compacted.compacted else "no_source"}
 
@@ -789,7 +790,7 @@ def idle_compact_maintenance_tick(base_agent, *, cursor, now=None):
             with pin:
                 outcome = maybe_auto_compact_idle_session(agent, store, row, now=now)
             report["compacted"] += bool(outcome["compacted"])
-            if is_continuation:
+            if is_continuation and not outcome.get("cas_aborted"):
                 _retire_stale_approval_cursor(
                     cand_key, state_before=state_before, ticks_before=ticks_before
                 )

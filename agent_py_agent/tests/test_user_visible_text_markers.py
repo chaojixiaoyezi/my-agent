@@ -201,3 +201,38 @@ def test_memory_context_block_still_stripped() -> None:
     result = sanitize_user_visible_text(text)
     assert result.content == "给用户的正文"
     assert result.removed_protocol is True
+
+
+_NODE_MARKER = "[节点:main:after-tools:1:0123456789abcdef0123456789abcdef]"
+
+
+@pytest.mark.parametrize("marker", [_NODE_MARKER, "  " + _NODE_MARKER + " \t"])
+def test_internal_node_marker_whole_line_removes_only_its_own_line(marker: str) -> None:
+    assert project_user_reply(marker, finalized=True).content == ""
+    projection = project_user_reply(f"第一行\r\n{marker}\r\n末行", finalized=True)
+    assert projection.content == "第一行\r\n末行"
+    assert projection.projection_status == "internal_protocol_removed"
+
+
+@pytest.mark.parametrize("sample", [
+    f"说明：`{_NODE_MARKER}`",
+    f'"{_NODE_MARKER}"',
+    f"“{_NODE_MARKER}”",
+    f"> {_NODE_MARKER}",
+    f"```text\n{_NODE_MARKER}\n```",
+    f"~~~~markdown\n~~~\n{_NODE_MARKER}\n~~~~",
+    f"上文\n\n    {_NODE_MARKER}",
+    f"{_NODE_MARKER} 用于说明",
+    "[节点:main:after-tools:1:展示用例]",
+])
+def test_internal_node_marker_does_not_hide_quotes_code_or_non_protocol_text(sample: str) -> None:
+    assert sanitize_user_visible_text(sample).content == sample
+    assert not contains_internal_protocol(sample)
+
+
+@pytest.mark.parametrize("indent", ["    ", "\t"])
+def test_leading_indented_marker_survives_repeated_channel_projection(indent: str) -> None:
+    code = indent + _NODE_MARKER
+    first = project_user_reply(code, finalized=True)
+    assert first.content == code
+    assert project_user_reply(first.content, finalized=True) == first

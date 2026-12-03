@@ -189,6 +189,8 @@ def capture_first_request_input(agent: object, params: object, prompt: str) -> N
 # LLM: task_local 也可用于未注册子代理的普通局部运行；仅已登记的 canonical child 才有首次发送栅栏，不信任 task attrs。
 # 函数用途: 在真实子代理模型触网前核对当前执行轮，把首次发送意图与自动保留结果写入同一个原子线程更新。
 def mark_subagent_business_request_submitted(agent: object, params: object, *, provider_call_id: str) -> None:
+    from ...conversation.tool_discovery import require_committed_compact_thread
+
     if getattr(params, "context_scope", "") != "task_local":
         return
     manager = getattr(agent, "subagents", None)
@@ -220,6 +222,7 @@ def mark_subagent_business_request_submitted(agent: object, params: object, *, p
             current_marker, current_advice = _first_request_records(latest)
             if latest.thread_id != thread_id or metadata.get("agent_run_id") != run_id:
                 raise RuntimeError("子代理首请求线程身份冲突。")
+            require_committed_compact_thread(params, latest)
             if current_marker is not None and current_marker.get("status") in {"unsubmitted", "preparing", "reserved"}:
                 if (current_marker.get("schema") != SUBAGENT_FIRST_REQUEST_KEY
                         or current_marker.get("child_run_id") != run_id
@@ -277,10 +280,12 @@ def _require_current_attempt(manager: object, params: object, run_id: str) -> st
 def select_first_request_model(agent: object, params: object, prompt: str) -> tuple[object, str]:
     from ...backends.bounded_call import BoundedCallTimeoutError
     from ...common.cancellation import ToolCancelled
+    from ...conversation.compact_guard import ConversationCompactError
     from ...settings.model_scope import (
         activate_model_dependencies,
         model_dependency_lifetime_active,
     )
+    from ..compact_request_recovery import remember_adopted_compact_request
     from ..native_tool_protocol import ToolProtocolSelectionError
 
     preparation = first_request_preparation(agent, params)
@@ -299,6 +304,9 @@ def select_first_request_model(agent: object, params: object, prompt: str) -> tu
     except _CandidateUnavailable as exc:
         preparation.selection_reason = exc.reason
         preparation.selection_details = exc.details
+        return params, prompt
+    except ConversationCompactError as exc:
+        preparation.selection_reason = exc.code
         return params, prompt
     except ToolProtocolSelectionError:
         preparation.selection_reason = "provider_tool_support_unknown"
@@ -320,7 +328,9 @@ def select_first_request_model(agent: object, params: object, prompt: str) -> tu
     activate_model_dependencies(agent, candidate.dependencies, thread_id=candidate.thread.thread_id)
     preparation.prompt_input = candidate.request_input.prompt_input
     preparation.request_input = candidate.request_input
-    return candidate.params, render_prepared_prompt(candidate.request_input.prompt_input)
+    prompt = render_prepared_prompt(candidate.request_input.prompt_input)
+    remember_adopted_compact_request(agent, params, candidate.params, prompt)
+    return candidate.params, prompt
 
 
 # LLM: 本进程候选载体仅组合原事实，不持有授权；实际使用前须以原目录代次、设置、task 和 thread CAS 全部复核。
@@ -354,8 +364,7 @@ class _CandidateProjection:
     params: object = field(repr=False)
     request_input: ToolLoopRequestInput = field(repr=False)
     projected: object = field(repr=False)
-    tools: object = field(repr=False)
-    protocol: object = field(repr=False)
+    payload: dict = field(repr=False)
     modality: object = field(repr=False)
 
 
@@ -402,6 +411,7 @@ def _prepare_candidate(agent: object, params: object, preparation: SubagentFirst
     from ...settings.model_scope import prepare_model_dependencies
     from ...settings.services.runtime_config_task import project_task_runtime_config_overlay
     from ..orchestration.decision_subagent import SubagentModelInput, _child_fingerprint
+    from ..tool_request_projection import isolate_model_candidate
 
     manager = agent.subagents
     task = manager.load(preparation.run_id)
@@ -435,7 +445,7 @@ def _prepare_candidate(agent: object, params: object, preparation: SubagentFirst
     with manager.creation_guard():
         _require_current_attempt(manager, params, preparation.run_id)
     # 原有界 worker 只处理纯依赖和原探针，返回后仍在宿主执行 CAS；超时 worker 不能晚提交。
-    probe = _CandidateProbe(dependencies, params, deadline)
+    probe = _CandidateProbe(dependencies, isolate_model_candidate(agent, params, preparation.request_input), deadline)
     candidate_params, request_input, validation = call_with_deadline(
         lambda: _candidate_request_input(agent, preparation, probe),
         purpose="model", deadline=deadline, resource_key=("subagent_model_probe", advice["source_owner_ref"], generation.profile_id,
@@ -449,15 +459,9 @@ def _prepare_candidate(agent: object, params: object, preparation: SubagentFirst
 # 函数用途: 构造候选完整请求投影并保留模态回执，未知媒体、签名或请求面直接拒绝。
 def _candidate_projection(agent: object, preparation: SubagentFirstRequestPreparation,
                           probe: _CandidateProbe) -> _CandidateProjection:
-    from ...model_guidance import provider_system_instruction
-    from ..native_tool_protocol import (
-        model_turn_tool_choice,
-        resolve_native_tools,
-        select_tool_protocol,
-    )
     from ..tool_request_projection import (
         candidate_input_modality_decision,
-        project_tool_loop_request,
+        prepare_adopted_model_request,
     )
 
     dependencies, params = probe.dependencies, probe.params
@@ -466,24 +470,17 @@ def _candidate_projection(agent: object, preparation: SubagentFirstRequestPrepar
     )
     if modality.status != "applicable":
         raise _CandidateUnavailable(modality.reason_code, modality.as_dict())
-    protocol = select_tool_protocol(agent, run_id=params.run_id, request_id=getattr(params, "request_id", ""))
-    candidate_params = replace(params, tool_protocol_snapshot=protocol)
     prompt_input = agent.prompts.prepare_render_input(preparation.prompt_request)
-    tools = resolve_native_tools(agent, candidate_params)
-    request_input = replace(preparation.request_input, prompt_input=prompt_input,
-                            tool_protocol_snapshot=protocol, native_tools=tuple(tools or ()),
-                            tool_choice=model_turn_tool_choice(candidate_params, tools),
-                            system_instruction=provider_system_instruction(agent.backend))
-    projected = project_tool_loop_request(request_input)
-    if projected.status != "ready" or not callable(getattr(agent.backend, "project_generate_payload", None)):
-        raise _CandidateUnavailable("provider_request_surface_unknown")
+    candidate_params, request_input, projected, payload = prepare_adopted_model_request(
+        agent, params, replace(preparation.request_input, prompt_input=prompt_input),
+    )
     projected_modality = candidate_input_modality_decision(
         replace(request_input, tool_ir_history=(), provider_history_messages=tuple(projected.messages or ())),
         dependencies.config.model_input_modalities,
     )
     if projected_modality.status != "applicable":
         raise _CandidateUnavailable(projected_modality.reason_code, projected_modality.as_dict())
-    return _CandidateProjection(candidate_params, request_input, projected, tools, protocol, projected_modality)
+    return _CandidateProjection(candidate_params, request_input, projected, payload, projected_modality)
 
 
 # LLM: 候选探针有界，payload 共用实际 builder；容量与原 Compact 预检仍消费同一完整投影，不另算媒体字节。
@@ -492,28 +489,16 @@ def _candidate_request_input(agent: object, preparation: SubagentFirstRequestPre
                              probe: _CandidateProbe) -> tuple[object, ToolLoopRequestInput, dict]:
     import time
 
-    from ...backends.base import ProviderRequestOptions
     from ...backends.request_scope import provider_request_budget
     from ...memory_archive import estimate_tokens
     from ...settings.model_scope import model_dependencies_scope
-    from ...settings.reasoning_effort import request_reasoning_options
     from ..model.context_pressure import preflight_context_pressure_response
     from ..tool_model_generation import ModelGenerateParams
 
     dependencies, params = probe.dependencies, probe.params
     with model_dependencies_scope(agent, dependencies), provider_request_budget(probe.deadline - time.monotonic()):
         candidate = _candidate_projection(agent, preparation, probe)
-        # 和真实生成包装一样，原工具参数决定 choice/thinking，智能程度与真实发送同一函数计算；
-        # 筛选后空 schema 不代表原参数缺失。
-        forced = candidate.tools is not None and candidate.projected.tool_choice.mode != "auto"
-        thinking_disabled, effort = request_reasoning_options(agent, candidate.params, agent.backend, forced=forced)
-        payload = agent.backend.project_generate_payload(
-            candidate.projected.provider_prompt, tools=candidate.tools,
-            tool_choice=candidate.projected.tool_choice if candidate.tools is not None else None,
-            messages=candidate.projected.messages, request_options=ProviderRequestOptions(
-                                system_instruction=candidate.projected.system_instruction,
-                                thinking_disabled=thinking_disabled, reasoning_effort=effort,
-                            ))
+        payload = candidate.payload
         config = dependencies.config
         window = config.model_context_window_tokens
         cap = payload.get("max_tokens") if isinstance(payload, dict) else None
@@ -529,7 +514,7 @@ def _candidate_request_input(agent: object, preparation: SubagentFirstRequestPre
             raise _CandidateUnavailable("original_context_preflight_rejected")
         return candidate.params, candidate.request_input, {
             "input_tokens_estimate": estimated, "output_cap_tokens": cap, "context_window_tokens": window,
-            "provider_tool_support": candidate.protocol.capability.evidence,
+            "provider_tool_support": candidate.params.tool_protocol_snapshot.capability.evidence,
             "input_modality": candidate.modality.as_dict(),
         }
 
@@ -559,8 +544,16 @@ def _commit_candidate(agent: object, params: object, candidate: _CandidateReques
     from contextlib import ExitStack
 
     from ...common.json_io import locked_json_path
+    from ...conversation.compact_guard import ConversationCompactError
     from ...settings.model_profiles import model_profile_generation_guard
+    from ...settings.model_scope import model_dependencies_scope
+    from ..tool_request_projection import verify_adopted_model_input
 
+    try:
+        with model_dependencies_scope(agent, candidate.dependencies):
+            verify_adopted_model_input(agent, candidate.params, candidate.request_input.prompt_input)
+    except ConversationCompactError as exc:
+        return exc.code
     source_id = candidate.advice["source_thread_id"]
     if source_id == candidate.thread.thread_id:
         return "advice_source_is_child"
@@ -626,6 +619,9 @@ def _commit_locked_candidate(agent: object, params: object, candidate: _Candidat
 # LLM: 原 child update_atomic 同时提交选择与一次发送意图；显式同值选择也会让 revision/pending 比较失败，不擦除其它状态或修改已落盘 task。
 # 函数用途: 保存已验证候选；返回空串表示已采用，否则返回锁内最新线程上的冲突原因码。reserved 不代表网络已成功，真正 provider 边界另记 submitted 与调用编号。
 def _adopt_thread(agent: object, candidate: _CandidateRequest, params: object) -> str:
+    from ...conversation.tool_discovery import committed_compact_thread_current
+    from ...settings.model_scope import model_dependencies_scope
+
     conflict = "thread_update_skipped"
 
     # LLM: updater 必须使用锁内最新值；旧建议、旧 revision 或首资格已消费都不覆盖当前会话；重试时以最后一次判定为准。
@@ -635,6 +631,9 @@ def _adopt_thread(agent: object, candidate: _CandidateRequest, params: object) -
         _require_current_attempt(agent.subagents, params, params.run_id)
         conflict = _adoption_conflict(latest, candidate, params.attempt_id)
         if conflict:
+            return latest
+        if not committed_compact_thread_current(candidate.params, latest):
+            conflict = "COMPACT_REQUEST_PROJECTION_CHANGED"
             return latest
         marker, advice = _first_request_records(latest)
         return replace(latest, model_profile_id=candidate.generation.profile_id,
@@ -646,7 +645,8 @@ def _adopt_thread(agent: object, candidate: _CandidateRequest, params: object) -
                            SUBAGENT_FIRST_REQUEST_KEY: {**marker, "status": "reserved"},
                        })
 
-    agent.conversation_store.threads.update_atomic(candidate.thread.thread_id, update)
+    with model_dependencies_scope(agent, candidate.dependencies):
+        agent.conversation_store.threads.update_atomic(candidate.thread.thread_id, update)
     return conflict
 
 

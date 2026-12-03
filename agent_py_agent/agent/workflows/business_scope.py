@@ -439,7 +439,7 @@ class WorkflowScopeService:
             'scope': scope_view(scope.to_dict())}, actor=actor,
             expected_revision=expected_revision, idempotency_key=idempotency_key)
 
-    def execute(self, action, request, *, actor, expected_revision=None, idempotency_key=''):
+    def execute(self, action, request, *, actor, expected_revision=None, idempotency_key='', queue_attestor=None):
         validate_business_request(action, request, expected_revision=expected_revision, idempotency_key=idempotency_key)
         ref = request.get('workflow_ref', '')
         self._authorize(actor, action, ref)
@@ -453,7 +453,7 @@ class WorkflowScopeService:
                                   idempotency_key=idempotency_key)
         if action.startswith('workflow_runs.'):
             return self._run_action(action, request, actor=actor, expected_revision=expected_revision,
-                                    idempotency_key=idempotency_key)
+                                    idempotency_key=idempotency_key, queue_attestor=queue_attestor)
         try:
             definition = self._get(ref)
         except KeyError:
@@ -481,7 +481,7 @@ class WorkflowScopeService:
                 'errors': [], 'required_capabilities': ['business.execute', 'execute'] if definition.steps else []}
         if action == 'workflows.run':
             self._check_scope(state['scope'], request.get('space_id'))
-            return self._run(request, actor, idempotency_key)
+            return self._run(request, actor, idempotency_key, queue_attestor=queue_attestor)
         return self._mutate(action, request, actor, expected_revision, idempotency_key)
 
     def _create(self, request, key, actor):
@@ -923,7 +923,7 @@ class WorkflowScopeService:
         self._check_scope(scope, context.space_id if context else request.get('space_id'))
         return context, origin
 
-    def _run(self, request, actor, key):
+    def _run(self, request, actor, key, *, queue_attestor=None):
         if not isinstance(key, str) or not 0 < len(key.encode()) <= 256:
             raise ValueError('IDEMPOTENCY_KEY_REQUIRED')
         definition = self._get(request['workflow_ref'])
@@ -952,6 +952,13 @@ class WorkflowScopeService:
                 raise BusinessError('IDEMPOTENCY_CONFLICT')
             # 原终态已发表而计时写回失败时，同键命令只补发计时，不重跑已确认步骤。
             self._repair_completion_clocks(engine, saved, raw_run['workflow_snapshot'], actor)
+            if saved.status == 'queued' and callable(getattr(engine, 'recover_queued_workflow', None)):
+                try:
+                    engine.recover_queued_workflow(identity, queue_authority=getattr(actor, 'native_workflow_authority', None),
+                                                   queue_attestor=queue_attestor)
+                except BlockingIOError:
+                    # 其它承办者已持门；仍用原受理回执，不重派。
+                    pass
             if saved.status == 'queued' and not callable(getattr(engine, 'concurrency_admission_observer', None)):
                 try:
                     admission = engine.store._read(identity, 'admission.json')
@@ -965,6 +972,8 @@ class WorkflowScopeService:
             inherited_context=getattr(self, '_inherited_run_context', None))
         record = engine.run_workflow(definition.to_dict(), request.get('inputs', {}), owner_id=self.owner_id,
             business_context=context, scope_snapshot=state['scope'], workflow_run_id=identity, operation_intent=intent,
+            queue_authority=getattr(actor, 'native_workflow_authority', None),
+            **({'queue_attestor': queue_attestor} if queue_attestor is not None else {}),
             **({'business_context_origin': origin} if origin else {}))
         if isinstance(record, dict):
             # 非allow策略的准入回执不是运行记录（原生引擎不挂准入观察者）：排队=已耐久受理，给async accepted回执；
@@ -996,7 +1005,7 @@ class WorkflowScopeService:
     # LLM: 运行读写都先核原Owner与当前授权；续跑/取消前置只读快照不争抢活回调的执行锁，同键不同意图与已取消续跑
     #   在任何写入前被原账本或活准入拒绝并投影为not_started，并存异键控制返回503 WORKFLOW_RUN_SKIPPED_ALREADY_RUNNING。
     # 函数用途: 分派workflow_runs.list/get/resume/cancel并投影原生回执。
-    def _run_action(self, action, request, *, actor, expected_revision, idempotency_key):
+    def _run_action(self, action, request, *, actor, expected_revision, idempotency_key, queue_attestor=None):
         store = self._run_store()
         if action == 'workflow_runs.list':
             records = store.list_runs(workflow_id=request.get('workflow_ref'), limit=1000)
@@ -1048,7 +1057,14 @@ class WorkflowScopeService:
         if action == 'workflow_runs.resume':
             try:
                 result = engine.resume_workflow_run(record.workflow_run_id, expected_revision=expected_revision,
-                                                     operation_key=idempotency_key, control_intent=request)
+                                                     operation_key=idempotency_key, control_intent=request,
+                                                     queue_authority=getattr(actor, 'native_workflow_authority', None),
+                                                     **({'queue_attestor': queue_attestor} if queue_attestor is not None else {}))
+            except BlockingIOError:
+                if record.status != 'queued':
+                    raise
+                from ..plugin_host.contracts import DomainResult
+                return DomainResult(202, {'operation_id': record.workflow_run_id, 'state': 'accepted'})
             except ValueError as error:
                 if type(error) is ValueError and str(error) in ('IDEMPOTENCY_CONFLICT', 'WORKFLOW_CANCELLED'):
                     raise BusinessError(str(error)) from None

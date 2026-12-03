@@ -16,7 +16,7 @@ from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_fil
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.request_binding import GatewayTaskBindingWriter
 from agent_py_agent.agent.tooling.task_credential_tool import RequestCredentialsTool
-from agent_py_agent.tests.test_ingestion_task_credential_scope import _active, _agent
+from agent_py_agent.tests._credential_test_helpers import _active, _agent
 
 
 # LLM: 原 TaskLink 和 RuntimeDB 都真建；请求、run、task、运输 attempt 故意分开，队列也不在 scoped owner 下。

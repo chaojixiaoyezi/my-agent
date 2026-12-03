@@ -21,6 +21,7 @@ import threading
 import time
 from collections import OrderedDict
 from collections.abc import Callable
+from contextlib import ExitStack, closing
 from dataclasses import dataclass
 from datetime import UTC, datetime
 from pathlib import Path
@@ -283,26 +284,20 @@ def _blob_record(owner_root: Path, ref: str) -> dict:
     return record
 
 
-# 函数用途: 把一组行写成一个封存段（同目录临时文件 → fsync → 改名 → fsync 目录），返回段描述。
-def _seal_segment(owner_root: Path, generation: str, period: str, lines: list[tuple[int, bytes]],
-                  *, force_unique_suffix: bool = False) -> dict:
-    first, end = lines[0][0], lines[-1][0]
+def _prepare_segments(generation: str, groups: dict[str, list[tuple[int, bytes]]]) -> list:
+    """准备分月段字节。内容摘要让完整正文补封与先前的缺正文段各有独立路径。"""
     tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
-    data = b"".join(line for _, line in lines)
-    data_sha = hashlib.sha256(data).hexdigest()
-    name = f"tool_operations-{tag}-{first}-{end}-{data_sha[:8]}.jsonl" if force_unique_suffix else (
-        f"tool_operations-{tag}-{first}-{end}.jsonl")
-    if not force_unique_suffix:
-        existing = owner_root.joinpath(*_ARCHIVE_PARTS, period, name)
-        if existing.exists():
-            try:
-                if hashlib.sha256(existing.read_bytes()).hexdigest() != data_sha:
-                    name = f"tool_operations-{tag}-{first}-{end}-{data_sha[:8]}.jsonl"
-            except OSError:
-                name = f"tool_operations-{tag}-{first}-{end}-{data_sha[:8]}.jsonl"
-    write_bytes_atomic_beneath(owner_root, (*_ARCHIVE_PARTS, period, name), data)
-    return {"relative_path": "/".join((*_ARCHIVE_PARTS, period, name)), "sha256": data_sha,
-            "bytes": len(data), "rows": len(lines), "period": period, "first_offset": first, "end_offset": end}
+    segments = []
+    for period, lines in sorted(groups.items()):
+        lines.sort()
+        first, end = lines[0][0], lines[-1][0]
+        data = b"".join(line for _, line in lines)
+        digest = hashlib.sha256(data).hexdigest()
+        parts = (*_ARCHIVE_PARTS, period, f"tool_operations-{tag}-{first}-{end}-{digest}.jsonl")
+        segment = {"relative_path": "/".join(parts), "sha256": digest, "bytes": len(data),
+                   "rows": len(lines), "period": period, "first_offset": first, "end_offset": end}
+        segments.append((segment, data))
+    return segments
 
 
 # 函数用途: 取域状态里续点之下尚未封存的行号（升序去重）；结构不符时返回 None。
@@ -348,7 +343,7 @@ def _archive_line(owner_root: Path, rowid: int, payload: dict, ref) -> tuple[str
 #   result_blob 字段（payload 仍是原样 13 列），以便热行删除、blob 回收之后冷档仍自足。先复查待补封存表再沿续点推进，
 #   并在恢复后为先前缺文件的记录安全补封完整正文；待补行与续点推进各自只封存一次，段内按行号排序。
 # 函数用途: 在预算内推进本域旧数据的无损封存一片（可续跑、可让步）。
-def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
+def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
                                   deadline: float, should_yield: Callable[[], bool]) -> dict:
     from .repository import RuntimeRepository
 
@@ -368,7 +363,7 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         receipt["error"] = {"code": "RUNTIME_ARCHIVE_STATE_INVALID",
                             "message": f"domain_state.{_PENDING_KEY} or {_MISSING_BLOBS_KEY} is invalid"}
         return receipt
-    init_state: dict = {_PENDING_KEY: pending}
+    init_state: dict = {_PENDING_KEY: pending.copy()}
     if missing_blobs:
         init_state[_MISSING_BLOBS_KEY] = {str(rid): ref for rid, ref in sorted(missing_blobs.items())}
     receipt["domain_state"] = init_state
@@ -446,25 +441,28 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                 break
             if time.monotonic() >= deadline:
                 break
-            rows = conn.execute(query, (highwater, snapshot_end, min(batch, max_rows - receipt["rows"]))).fetchall()
-            if not rows:
-                highwater = snapshot_end
-                break
-            for row in rows:
-                rowid, payload = row[0], dict(zip(_COLUMNS, row[1:-1], strict=True))
-                if not _immutable(payload["status"], payload["settled_at"], payload["outcome_json"]):
-                    # 仍可能变化：不进冷档，续点越过它并记进待补表；表满了就像以前一样停在它之前。
-                    if len(pending) >= cap:
+            # 一条回执可大于整片字节预算，逐行取数避免为首片预读整批大正文。
+            found_row = False
+            with closing(conn.execute(query, (highwater, snapshot_end, min(batch, max_rows - receipt["rows"])))) as rows:
+                for row in rows:
+                    found_row = True
+                    rowid, payload = row[0], dict(zip(_COLUMNS, row[1:-1], strict=True))
+                    if not _immutable(payload["status"], payload["settled_at"], payload["outcome_json"]):
+                        # 仍可能变化：不进冷档，续点越过它并记进待补表；表满了就像以前一样停在它之前。
+                        if len(pending) >= cap:
+                            stop = True
+                            break
+                        pending.append(rowid)
+                    elif not take(rowid, payload, row[-1]):
+                        # 本片已有进展就先交付已封存的行，下一片从这一行开始并如实报错；不写这一行、续点不越过它。
                         stop = True
                         break
-                    pending.append(rowid)
-                elif not take(rowid, payload, row[-1]):
-                    # 本片已有进展就先交付已封存的行，下一片从这一行开始并如实报错；不写这一行、续点不越过它。
-                    stop = True
-                    break
-                highwater = rowid
-                if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
-                    break
+                    highwater = rowid
+                    if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
+                        break
+            if not found_row:
+                highwater = snapshot_end
+                break
         # 复查先前因 ENOENT 记入 missing_blobs 的行：若正文已恢复在盘且热行仍在，则安全补封完整正文。
         if missing_blobs and not stop and receipt["rows"] < max_rows and receipt["bytes"] < max_bytes:
             ready_rowids = [rid for rid, mref in sorted(missing_blobs.items())
@@ -499,11 +497,13 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         # 读快照里的可回收空闲页（只有增量模式的库能回收）：本片若不做页回收，据此回报是否仍待回收；只读两个 PRAGMA。
         reclaimable = (int(conn.execute("PRAGMA auto_vacuum").fetchone()[0]) == 2
                        and int(conn.execute("PRAGMA freelist_count").fetchone()[0]) > 0)
-    for period in sorted(groups):
-        receipt["new_segments"].append(_seal_segment(owner_root, generation, period, sorted(groups[period])))
-    for period in sorted(backfill_groups):
-        receipt["new_segments"].append(_seal_segment(
-            owner_root, generation, period, sorted(backfill_groups[period]), force_unique_suffix=True))
+    if groups or backfill_groups:
+        receipt["retained_segments"] = [
+            *_prepare_segments(generation, groups),
+            *_prepare_segments(generation, backfill_groups),
+        ]
+        # 配额延期时只能回传本片开始时已经发布的覆盖。
+        receipt["copy_start"] = {"source_highwater": receipt["source_highwater"], "domain_state": init_state}
     out_state: dict = {_PENDING_KEY: pending}
     if missing_blobs:
         out_state[_MISSING_BLOBS_KEY] = {str(rid): ref for rid, ref in sorted(missing_blobs.items())}
@@ -525,6 +525,17 @@ def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                 "eligible_freelist_before", "pages_released", "configured_page_limit", "maximum_slice_pages",
                 "deferred_reason") if key in facts}
     return receipt
+
+
+def advance_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
+                                  deadline: float, should_yield: Callable[[], bool]) -> dict:
+    """独立域调用也走同一准入与结算，直接产出已落盘、可核验的段。"""
+    from ..user_space.storage_migration import materialize_retained_segments
+
+    result = prepare_runtime_archive_slice(owner_root, state=state, max_rows=max_rows, max_bytes=max_bytes,
+                                           deadline=deadline, should_yield=should_yield)
+    with ExitStack() as held:
+        return materialize_retained_segments(Path(owner_root), result, held)
 
 
 # LLM: 清单由主控在校验段之后单写；这里只读。清单不存在表示本 owner 未开启迁移（返回 None，沿用原保留行为）；存在但读不出、

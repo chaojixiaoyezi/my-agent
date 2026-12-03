@@ -91,7 +91,7 @@ def test_script_runner_terminate_polls_posix_pgrp_and_preserves_kill_eperm(
                 time.sleep(0.01)
             assert marker.exists(), "child process did not write its pid"
             child_pid = int(marker.read_text(encoding="utf-8").strip())
-            script_runner._terminate(proc)
+            assert script_runner._cleanup_process(proc) == {}
             assert proc.returncode is not None
             with pytest.raises(ProcessLookupError):
                 os.killpg(proc.pid, 0)
@@ -102,29 +102,21 @@ def test_script_runner_terminate_polls_posix_pgrp_and_preserves_kill_eperm(
                 os.killpg(proc.pid, signal.SIGKILL)
             except ProcessLookupError:
                 pass
-            proc.wait()
+            proc.wait(timeout=5)
 
-        # Polling os.killpg(pid, 0) with EPERM stops polling cleanly; SIGKILL EPERM still bubbles to _cleanup_process.
-        fake_proc = SimpleNamespace(pid=999999, returncode=None, wait=lambda timeout=None: 0, poll=lambda: 0)
-        calls: list[tuple[int, int]] = []
+        # 无权观察原组不是消失证据，即使直接子进程已经退出。
+        fake_proc = SimpleNamespace(pid=999999, returncode=0, wait=lambda timeout: 0)
+        monkeypatch.setattr(script_runner, '_terminate', lambda *args, **kwargs: (True, None))
 
-        def fake_killpg_poll_eperm(pgid: int, sig: int) -> None:
-            calls.append((pgid, sig))
-            if sig == 0:
-                raise PermissionError(errno.EPERM, "eperm on poll")
+        def group_access_denied(pgid, sig):
+            assert (pgid, sig) == (999999, 0)
+            raise PermissionError(errno.EPERM, 'group observation denied')
 
-        monkeypatch.setattr(os, "killpg", fake_killpg_poll_eperm)
-        script_runner._terminate(fake_proc)
-        assert calls == [(999999, signal.SIGKILL), (999999, 0)]
-
-        def fake_killpg_sigkill_eperm(pgid: int, sig: int) -> None:
-            if sig == signal.SIGKILL:
-                raise PermissionError(errno.EPERM, "eperm on sigkill")
-
-        monkeypatch.setattr(os, "killpg", fake_killpg_sigkill_eperm)
+        monkeypatch.setattr(os, 'killpg', group_access_denied)
         cleanup = script_runner._cleanup_process(fake_proc)
-        assert cleanup["error_code"] == "SCRIPT_CLEANUP_ERROR"
-        assert cleanup["errno"] == errno.EPERM
+        assert cleanup['error_code'] == 'SCRIPT_CLEANUP_ERROR'
+        assert cleanup['leader_exited'] is True
+        assert cleanup['group_gone'] is None
 
 
 def test_run_claim_uses_module_monotonic_hook(monkeypatch: pytest.MonkeyPatch) -> None:

@@ -527,7 +527,7 @@ def test_w6_24_process_identity_int_and_type_mismatch_cross_platform(
 # ---------------------------------------------------------------------------
 # #25: ManagedOwnerPool routing + ExitStack pin protection in watch/curator/orphan loops
 # ---------------------------------------------------------------------------
-def test_w6_25_managed_owner_watch_recovery_curator_pinning_and_orphan_reconcile(tmp_path, monkeypatch):
+def test_w6_25_managed_owner_curator_pinning_and_orphan_reconcile(tmp_path, monkeypatch):
     root = tmp_path / "home"
     LocalUserLifecycle(LocalUserStore(root)).create("alice", idempotency_key="w6_25_managed_alice_001")
     alice = OwnerIdentity.local_user("alice")
@@ -556,7 +556,7 @@ def test_w6_25_managed_owner_watch_recovery_curator_pinning_and_orphan_reconcile
         monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda _ctx: base_agent)
         monkeypatch.setattr(gateway_loops, "managed_owner_pool_for_agent", lambda _agent: managed, raising=False)
 
-        # ---- 1) _recover_active_watch_harvesters 覆盖受管 hard_agents 并持 pin ----
+        # 先装载 hard owner，再模拟冷缓存。
         with managed.acquire_pinned(alice, hard=True) as hard_alice:
             pass
         assert managed.gauges()["pinned"] == 0
@@ -565,20 +565,6 @@ def test_w6_25_managed_owner_watch_recovery_curator_pinning_and_orphan_reconcile
         supervisor = gateway_loops._BackgroundMainSupervisor(context)
         cleanup.callback(supervisor.shutdown)
         supervisor._managed_owner_pool = managed
-
-        watch_pins_seen: list[tuple[str, int]] = []
-
-        def fake_recover_harvesters(agent):
-            if agent is hard_alice:
-                watch_pins_seen.append(("alice", managed.gauges()["pinned"]))
-                assert managed.release_idle(0, busy=lambda _a: False) == []
-            return 1
-
-        monkeypatch.setattr(gateway_loops, "recover_active_audit_harvesters", fake_recover_harvesters)
-        recovered_count = supervisor._recover_active_watch_harvesters(now=100.0)
-        assert recovered_count >= 2
-        assert watch_pins_seen == [("alice", 1)]
-        assert managed.gauges()["pinned"] == 0
 
         # 清空缓存，模拟 alice 为冷软 owner。
         managed.release_idle(0, busy=lambda _a: False)

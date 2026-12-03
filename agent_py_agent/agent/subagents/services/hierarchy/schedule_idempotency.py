@@ -9,6 +9,7 @@ from typing import Any
 
 from ....common.value_parsing import text_value
 from ...models import SUBAGENT_DISPATCH_READY_STATUSES, SUBAGENT_REUSABLE_STATUSES, task_status_in
+from ...recovery_eligibility import is_retired_audit_run
 from ..base import CreateRunParams, PreparedSubagentRun
 from ..contract_identity import (
     idempotency_contract_identity_from_context_packs,
@@ -59,7 +60,7 @@ def dispatchable_scheduled_children(resolutions: list[ScheduledChildResolution])
 # LLM: 仅同一显式幂等合同可以忽略双方已证明为系统生成的名称；旧记录缺来源或用户明确名称仍按原比较。
 # 函数用途: 核对递归复用的父级、角色、写范围和原合同，防止默认编号改变造成重复派工。
 def _same_schedule_contract(task: Any, params: CreateRunParams) -> bool:
-    if not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
+    if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
         return False
     if text_value(getattr(task, "parent_id", "")) != text_value(params.parent_id):
         return False

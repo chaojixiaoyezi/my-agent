@@ -43,6 +43,7 @@ from .process_session_store import (
 
 if TYPE_CHECKING:
     from ..attempt.egress_broker import SandboxEgressPlan
+    from ..common.darwin_process_types import KinfoProc
 
 HOST_STATE_SCHEMA = "background_process_host.v1"  # 仅供已发布 v1 记录读取旧终态文件。
 _IS_WINDOWS = os.name == "nt"
@@ -1322,8 +1323,8 @@ def _process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
     return snapshot, complete
 
 
-def _darwin_zombie_kernel_identity(pid: int, *, allow_exiting: bool = False) -> tuple[int, str] | None:
-    """核对同一内核记录的出生和组；P_WEXIT 仅供识别身份，不能证明进程已终止。"""
+def _darwin_kernel_process_record(pid: int) -> tuple[KinfoProc, str] | None:
+    """定点读取并验证同一 PID 的完整内核记录与微秒出生身份。"""
     if sys.platform != "darwin":
         return None
     import ctypes
@@ -1344,15 +1345,25 @@ def _darwin_zombie_kernel_identity(pid: int, *, allow_exiting: bool = False) -> 
         if query(mib, 4, ctypes.byref(value), ctypes.byref(size), None, 0) != 0:
             return None
         stamp = value.kp_proc.p_un.p_starttime
-        # Darwin sys/proc.h 的 P_WEXIT 在 SZOMB 之前置位，这段期间 libproc 会返回 ESRCH。
-        exiting = allow_exiting and bool(value.kp_proc.p_flag & 0x00002000)
         if (size.value != ctypes.sizeof(value) or value.kp_proc.p_pid != pid
-                or (value.kp_proc.p_stat != b'\x05' and not exiting) or value.kp_eproc.e_pgid <= 0
                 or stamp.tv_sec <= 0 or not 0 <= stamp.tv_usec < 1000000):
             return None
-        return value.kp_eproc.e_pgid, f"{stamp.tv_sec}:{stamp.tv_usec:06d}"
+        return value, f"{stamp.tv_sec}:{stamp.tv_usec:06d}"
     except (ImportError, OSError, TypeError, ValueError, AttributeError):
         return None
+
+
+def _darwin_zombie_kernel_identity(pid: int, *, allow_exiting: bool = False) -> tuple[int, str] | None:
+    """核对同一内核记录的出生和组；P_WEXIT 仅供识别身份，不能证明进程已终止。"""
+    observation = _darwin_kernel_process_record(pid)
+    if observation is None:
+        return None
+    value, birth = observation
+    # Darwin sys/proc.h 的 P_WEXIT 在 SZOMB 之前置位，这段期间 libproc 会返回 ESRCH。
+    exiting = allow_exiting and bool(value.kp_proc.p_flag & 0x00002000)
+    if value.kp_eproc.e_pgid <= 0 or (value.kp_proc.p_stat != b'\x05' and not exiting):
+        return None
+    return value.kp_eproc.e_pgid, birth
 
 
 def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
@@ -1381,7 +1392,7 @@ def _darwin_zombie_root_info(pid: int) -> tuple[int, str] | None:
         return None
 
 
-def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
+def _darwin_process_tree_snapshot(root_pid: int, *, deadline: float | None = None) -> tuple[dict[int, str], bool]:
     """仅查选定父/独立组；关系与微秒身份同拍复核，失败不回退全机ps或借TTL授信。"""
     from ..common import process_identity as native
 
@@ -1445,7 +1456,13 @@ def _darwin_process_tree_snapshot(root_pid: int) -> tuple[dict[int, str], bool]:
                     break
                 queued.add(pid)
                 pending.append((pid, -root_pid, root_birth))
+    if deadline is not None:
+        # 有界实时快照先处理组长，预算耗尽时仍可认证已读取的原成员。
+        pending.append(pending.pop(0))
     while pending:
+        if deadline is not None and time.monotonic() >= deadline:
+            complete = False
+            break
         pid, parent, parent_birth = pending.pop()
         if pid in seen:
             continue
@@ -1725,15 +1742,38 @@ def _process_instance_terminated(pid: int, birth_token: str) -> bool:
             os.kill(pid, 0)
         except ProcessLookupError:
             return True
+        except PermissionError as exc:
+            return exc.errno == errno.EPERM and _kernel_birth_replaced(pid, birth_token)
         except OSError:
             return False
     if _process_is_zombie(pid):
         return True
-    current = capture_process_birth_token(pid) if birth_token else ""
+    if birth_token.startswith("kernel:"):
+        current = capture_owned_process_birth(pid)
+    else:
+        current = capture_process_birth_token(pid) if birth_token else ""
     try:
         return bool(birth_token and current and not _birth_token_matches(pid, birth_token, current))
     except (OSError, subprocess.TimeoutExpired, ValueError):
         return False
+
+
+def _kernel_birth_replaced(pid: int, birth_token: str) -> bool:
+    """无信号权限时仅接受同格式的精确内核出生标识确认换代。"""
+    if sys.platform == "darwin":
+        expected = (birth_token.removeprefix("kernel:") if birth_token.startswith("kernel:")
+                    else birth_token.rpartition("#kb=")[2])
+        seconds, _, micros = expected.partition(":")
+        if not seconds.isdecimal() or len(micros) != 6 or not micros.isdecimal():
+            return False
+        observation = _darwin_kernel_process_record(pid)
+        return observation is not None and observation[1] != expected
+    if sys.platform == "linux" and birth_token.startswith("proc:"):
+        expected = birth_token.removeprefix("proc:")
+        if expected.isdecimal():
+            current = _observed_kernel_birth(pid)
+            return current is not None and current != expected
+    return False
 
 
 # LLM: Linux仍读proc；原生Darwin先核内核观察，False须确认非错误折叠；未知/异常/不支持回退ps，替身绕过。
@@ -1917,7 +1957,7 @@ def settle_owned_posix_orphan_group(process: subprocess.Popen, deadline: float) 
 def capture_owned_process_birth(pid: int) -> str:
     """直接受控进程优先记录内核出生时刻，不派生 ps 子进程。"""
     if sys.platform == "darwin":
-        value = _observed_kernel_birth(pid) or _observed_zombie_birth(pid)
+        value = _observed_kernel_birth(pid) or _observed_zombie_birth(pid, allow_exiting=True)
         return f"kernel:{value}" if value else ""
     return capture_process_birth_token(pid)
 

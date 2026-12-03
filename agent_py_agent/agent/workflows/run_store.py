@@ -677,7 +677,7 @@ class WorkflowRunStore:
                           separators=(',', ':'))
 
     def _put_published_header(self, conn, head):
-        for name in ('workflow_snapshot', 'control_operations'):
+        for name in ('workflow_snapshot', 'control_operations', 'review_dispatch_cursor'):
             if name in head:
                 conn.execute('INSERT INTO publication_extras VALUES (?,?) ON CONFLICT(name) DO UPDATE SET body=excluded.body',
                              (name, self._encode_publication(head.pop(name))))
@@ -1048,6 +1048,34 @@ class WorkflowRunStore:
                     self._put_published_header(conn, data)
             return data['progress_seq'], data['revision']
 
+    def compare_review_dispatch_cursor(self, run, *, next_cursor):
+        """核对原候选所在的运行修订和旧游标，提交终态前缀或本批准入。"""
+        run_id = run.workflow_run_id
+        expected_cursor = run._review_dispatch_cursor
+        with self._lock(run_id, blocking=False):
+            with self._publication_reader(run_id) as conn:
+                data = self._published_header(conn, run_id, include_extras=False)
+                legacy = data is None
+                if legacy:
+                    data = self._read_legacy(run_id, 'run.json')
+                    cursor = data.get('review_dispatch_cursor')
+                else:
+                    row = conn.execute("SELECT body FROM publication_extras WHERE name='review_dispatch_cursor'").fetchone()
+                    cursor = json.loads(row[0]) if row else None
+            if (data.get('revision', 0) != run.revision or data.get('owner_id') != run.owner_id
+                    or data.get('workflow_run_id') != run_id or data.get('status') != 'failed'
+                    or data.get('failed_step_id') != run.failed_step_id or cursor != expected_cursor):
+                return False
+            if next_cursor != cursor:
+                if legacy:
+                    self._commit_run_data(run_id, {**data, 'review_dispatch_cursor': next_cursor})
+                else:
+                    with self._publication_writer(run_id) as conn:
+                        conn.execute("INSERT INTO publication_extras VALUES ('review_dispatch_cursor', ?) "
+                                     'ON CONFLICT(name) DO UPDATE SET body=excluded.body',
+                                     (self._encode_publication(next_cursor),))
+            return True
+
     # LLM: 准入回执附着原run，不更改run CAS或授予执行权；独立叶文件避免与已启动worker的步骤写回竞争。
     # 函数用途: 原run锁内保存一次可供同键重试读取的并发决策。
     def save_admission_receipt(self, workflow_run_id, receipt):
@@ -1232,7 +1260,10 @@ class WorkflowRunStore:
             data, proof = self._concurrency_claim(lease)
             if proof['phase'] in ('release_pending', 'released'):
                 return proof['phase']
-            phase = 'release_pending' if _concurrency_settled(self.load_run(run_id)) else 'retained'
+            canonical = self.load_run(run_id)
+            unstarted = (lease.record.get('initial_run') is True and canonical.status == 'queued'
+                         and all(_unstarted_or_settled(candidate) for candidate in (_decode_run(data), canonical)))
+            phase = 'release_pending' if unstarted or _concurrency_settled(canonical) else 'retained'
             if proof['phase'] != phase:
                 proof['phase'] = phase
                 self._commit_run_data(run_id, data)
@@ -1252,8 +1283,11 @@ class WorkflowRunStore:
                 identity = proof.get('callback_identity', lease.record.get('identity'))
                 if _identity_live(identity) is False:
                     record = self.load_run(lease.record['run_id'])
-                    phase = ('release_pending' if record.status in ('succeeded', 'failed', 'skipped', 'cancelled')
-                        and _concurrency_settled(record) else 'retained')
+                    terminal = record.status in ('succeeded', 'failed', 'skipped', 'cancelled') and _concurrency_settled(record)
+                    queued_start = lease.record.get('initial_run') is True and record.status == 'queued'
+                    unstarted = queued_start and all(_unstarted_or_settled(candidate)
+                                                     for candidate in (_decode_run(data), record))
+                    phase = 'release_pending' if terminal or unstarted else 'retained'
                     if proof['phase'] != phase:
                         proof['phase'] = phase
                         self._commit_run_data(lease.record['run_id'], data)
@@ -1291,7 +1325,9 @@ class WorkflowRunStore:
         if data is None:
             data = self._legacy_run_snapshot(workflow_run_id)
             # 迁移过程中旧快照保持完整，可直接线性化于首次检查 SQLite 之前。
-        return self._recover_reserved_effects(_decode_run(data), data.get('workflow_snapshot'))
+        run = self._recover_reserved_effects(_decode_run(data), data.get('workflow_snapshot'))
+        run._review_dispatch_cursor = data.get('review_dispatch_cursor')
+        return run
 
     def _legacy_run_snapshot(self, workflow_run_id):
         # 执行锁仍保护唯一执行体；原子发表的只读快照不能排在整段脚本/LLM之后。

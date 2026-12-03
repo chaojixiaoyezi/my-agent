@@ -8,10 +8,7 @@ from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 from ..auth.models import Role
-from ..conversation.control_commands import (
-    parse_conversation_control,
-    parse_conversation_task_command,
-)
+from ..conversation.control_commands import parse_conversation_control
 from ..plugin_host.contracts import DomainResult
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import restricted_permission
@@ -153,10 +150,9 @@ def submit_managed_workspace(handler, server, base, home, scope, params, *, idem
         delegated = gateway_delegated_read_only(params)
     except GatewayDelegatedScopeError as exc:
         raise HostAPIError("DELEGATED_SCOPE_INVALID", 400, message=str(exc)) from None
-    if (not goal.strip() or parse_conversation_control(goal, reject_unknown_slash=True) is not None
-            or parse_conversation_task_command(goal) is not None):
+    if not goal.strip() or parse_conversation_control(goal, reject_unknown_slash=True) is not None:
         code = "DELEGATED_SCOPE_DENIED" if delegated else "INVALID_SCHEMA"
-        raise HostAPIError(code, 403 if delegated else 400, message="请提交非空会话正文，控制和任务命令应使用其独立入口。")
+        raise HostAPIError(code, 403 if delegated else 400, message="请提交非空会话正文。请通过控制入口发送命令。")
 
     def digest(value):
         return hashlib.sha256(json.dumps(value, sort_keys=True, ensure_ascii=False, separators=(",", ":")).encode()).hexdigest()

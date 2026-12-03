@@ -482,6 +482,7 @@ def test_listed_parameter_classification_has_exact_counts():
     assert len(DEPLOYMENT_ONLY_KEYS) == 158
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
     assert len(registry) == 429
+    assert "tool_catalog_include_examples" not in parameter_registry()
     # #203 新 owner 网络默认模板只由管理员接口维护：部署层、边界、不可写，管理员文档现读即生效。
     for key in ("new_owner_network_template_external", "new_owner_network_template_external_group",
                 "new_owner_network_template_local"):
@@ -513,7 +514,7 @@ def test_listed_parameter_classification_has_exact_counts():
     assert logs.default == AgentConfig().background_dispatch_log_max_bytes == 4 * 1024 * 1024
     pin = registry["tool_discovery_cache_pin_enabled"]
     assert pin.tier == "advanced" and pin.writable and pin.user_editable
-    assert pin.value_type == "bool" and pin.default is False and pin.effect == "immediate"
+    assert pin.value_type == "bool" and pin.default is True and pin.effect == "immediate"
     for key in ("gateway_http_control_lane_workers", "gateway_native_stream_max"):
         assert registry[key].tier == "advanced" and registry[key].writable and registry[key].user_editable
     assert "gateway_worker_process_count" not in registry

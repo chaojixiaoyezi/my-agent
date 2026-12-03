@@ -13,10 +13,6 @@ from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ..conversation.authority import (
-    CONVERSATION_AUDIT_PREPARE_ATTR,
-    current_conversation_task_attributes,
-)
 from ..conversation.host_actor import HostActorError, model_long_term_scope
 from ..memory_store import recall
 from ..memory_store.candidate_models import _MAX_CONTENT_CHARS, CandidateObservation, MemoryScope
@@ -281,11 +277,6 @@ class RememberTool(BaseTool):
         if policy is not None and not bool(getattr(policy, "memory_enabled", True)):
             return ToolAvailability.unavailable(
                 "owner memory_policy is disabled (effective flag, symmetric with skill_policy)"
-            )
-        attributes = current_conversation_task_attributes(self.agent)
-        if attributes.get(CONVERSATION_AUDIT_PREPARE_ATTR) is True:
-            return ToolAvailability.unavailable(
-                "named Audit preparation is task-scoped and cannot mutate owner memory"
             )
         return ToolAvailability.ready()
 

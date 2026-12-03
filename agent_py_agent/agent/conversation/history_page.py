@@ -24,7 +24,9 @@ def history_group_identity(row: object) -> str:
     if metadata.get("gateway_request_id") and not metadata.get("background_delivery_reason"):
         return str(metadata["gateway_request_id"])
     if metadata.get("agent_attempt_id"):
-        return str(metadata["agent_attempt_id"])
+        # 同次尝试可能有多个 Goal 回合，检查点保存的是对应回合的请求号。
+        turn_id = metadata.get("conversation_request_id")
+        return turn_id if isinstance(turn_id, str) and turn_id.strip() else str(metadata["agent_attempt_id"])
     return str(
         metadata.get("background_transcript_request_id")
         or metadata.get("conversation_request_id")

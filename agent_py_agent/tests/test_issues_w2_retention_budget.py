@@ -30,14 +30,14 @@ NOW = datetime(2026, 11, 5, tzinfo=timezone.utc)
 def entry_budget_clock(monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
-    # 完成性按默认条目/字节预算验证，不把机器25ms内的磁盘吞吐当成功能合同。
+    # 完成性按默认条目/字节预算验证，不把机器在默认片长内的磁盘吞吐当成功能合同。
     # 真实默认deadline的暂停行为由独立的可控时钟用例验证。
     monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: 0.0))
     # 这些夹具是稳定历史权威；固定越过冷源阈值，避免把热文件等待时间混入字节/条目测试。
     import time
     monkeypatch.setattr(scan.reference_pins, "time", SimpleNamespace(time_ns=lambda: time.time_ns() + 3_000_000_000))
     budget = budgets.RetentionScanBudget.default()
-    assert (budget.max_entries, budget.max_bytes, budget.deadline) == (128, 8 * 1024 * 1024, .025)
+    assert (budget.max_entries, budget.max_bytes, budget.deadline) == (128, 8 * 1024 * 1024, .075)
 
 
 def _assert_default_slice(report):
@@ -247,14 +247,15 @@ def test_default_budgeted_path_resumes_to_finish(tmp_path, entry_budget_clock):
     assert not any(path.exists() for path in paths)
 
 
-def test_default_twenty_five_ms_deadline_pauses_before_next_thread(tmp_path, monkeypatch):
+def test_explicit_twenty_five_ms_deadline_pauses_before_next_thread(tmp_path, monkeypatch):
     from agent_py_agent.agent.memory_store import retention_scan_budget as budgets
 
     home, service = _runtime(tmp_path)
     paths = [_thread(home, f"thread-{index:04d}")[1] for index in range(3)]
     clock = [0.0]
     monkeypatch.setattr(budgets, "time", SimpleNamespace(monotonic=lambda: clock[0]))
-    budget = budgets.RetentionScanBudget.default()
+    config = SimpleNamespace(retention_scan_slice_ms=25)
+    budget = budgets.RetentionScanBudget.default(config)
     assert (budget.max_entries, budget.max_bytes, budget.deadline) == (128, 8 * 1024 * 1024, .025)
     original, parsed = scan.read_json_object_report, []
 
@@ -269,7 +270,7 @@ def test_default_twenty_five_ms_deadline_pauses_before_next_thread(tmp_path, mon
     cursor = {}
     for _ in range(64):
         clock[0] = 0.0
-        budget = budgets.RetentionScanBudget.default()
+        budget = budgets.RetentionScanBudget.default(config)
         report = service.plan(now=NOW, scan_budget=budget, scan_cursor=cursor)
         cursor = report.scan_cursor
         if parsed:

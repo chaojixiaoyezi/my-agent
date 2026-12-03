@@ -4,7 +4,6 @@ from __future__ import annotations
 import errno
 import hashlib
 import json
-import math
 import os
 import time
 from contextlib import ExitStack, contextmanager
@@ -24,7 +23,7 @@ from .io import (
     try_existing_file_transition_at,
     try_gateway_turn_transition,
 )
-from .runtime_file_retention import _close_scan, _RuntimeScans
+from .runtime_file_retention import _close_scan, _RuntimeIterator, _RuntimeScans
 
 
 @contextmanager
@@ -48,26 +47,34 @@ def turn_ref_birth(paths, *, blocking=True, exclusive=False, create=False):
         os.close(descriptor)
 
 
-def _terminal(paths, request_id, before):
-    from .owner_retention import lookup_sealed_receipt
+def _terminal(paths, request_id, before, *, input_request=None, deadline=None):
+    from .owner_retention import _aged_archived_terminal, lookup_sealed_receipt
 
+    json_io.check_io_deadline(deadline)
     raw = read_bytes_beneath(paths.root, (*paths.terminal.relative_to(paths.root).parts, request_id + '.json'), max_bytes=1048576, require_dir_fd=True)
     if raw is None:
-        raw = lookup_sealed_receipt(paths, str((paths.terminal / (request_id + '.json')).relative_to(paths.root)))
+        raw = lookup_sealed_receipt(paths, str((paths.terminal / (request_id + '.json')).relative_to(paths.root)),
+                                    deadline=deadline)
     if raw is None:
         return False
     row = json.loads(raw)
-    ended = row.get('completed_at')
-    return (row.get('schema_version') == 'gateway_terminal_request.v1' and row.get('id') == request_id
-        and row.get('turn_phase') == 'closed' and row.get('status') in ('done', 'completed', 'failed', 'cancelled', 'interrupted')
-        and type(ended) in (int, float) and math.isfinite(ended) and 0 < ended < before
-        and not any(row.get(key) for key in ('execution_unknown', 'replay_pending', 'outbox_pending', 'delivery_pending', 'unconsumed'))
-        and not any((folder / (request_id + '.json')).exists() for folder in (paths.inbox, paths.processing)))
+    if not isinstance(row, dict):
+        return False
+    if input_request is not None:
+        from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY, frozen_request_owner
+
+        if (frozen_request_owner(row) != frozen_request_owner(input_request)
+                or row.get('owner_id') != input_request.get('owner_id')
+                or row.get(MANAGED_BUSINESS_INGRESS_KEY) != input_request.get(MANAGED_BUSINESS_INGRESS_KEY)):
+            return False
+    return (_aged_archived_terminal(row, request_id, before)
+            and not any(os.path.lexists(folder / (request_id + '.json')) for folder in (paths.inbox, paths.processing)))
 
 
-def _retire_ref(paths, path, before):
+def _retire_ref(paths, path, before, *, deadline=None):
     from .input_delivery_service import read_gateway_input_receipt
 
+    json_io.check_io_deadline(deadline)
     parts = path.relative_to(paths.root).parts
     raw = read_bytes_beneath(paths.root, parts, max_bytes=1048576, require_dir_fd=True)
     if raw is None:
@@ -84,23 +91,29 @@ def _retire_ref(paths, path, before):
     with ExitStack() as stack:
         if not stack.enter_context(try_gateway_turn_transition(paths, request_id)):
             return 0
-        receipt = read_gateway_input_receipt(paths, request_id, blocking=False)
-        if (receipt is None or receipt.state != 'consumed' or receipt.reconcile_error
+        json_io.check_io_deadline(deadline)
+        receipt = read_gateway_input_receipt(paths, request_id, blocking=False, deadline=deadline)
+        if (receipt is None or receipt.request_id != request_id or receipt.state != 'consumed' or receipt.reconcile_error
                 or receipt.target_turn_id != turn_id or receipt.client_message_id != ref.get('client_message_id')
                 or receipt.updated_at >= before):
             return 0
         if turn_id != request_id and not stack.enter_context(try_gateway_turn_transition(paths, turn_id)):
             return 0
-        if not _terminal(paths, turn_id, before):
+        if any(os.path.lexists(folder / (request_id + '.json')) for folder in (paths.inbox, paths.processing)):
             return 0
+        if not _terminal(paths, turn_id, before, input_request=receipt.prepared_request, deadline=deadline):
+            return 0
+        json_io.check_io_deadline(deadline)
         descriptor = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
         stack.callback(os.close, descriptor)
         stack.enter_context(turn_ref_birth(paths, blocking=False))
         with try_existing_file_transition_at(descriptor, path) as acquired:
             if not acquired:
                 return 0
+            json_io.check_io_deadline(deadline)
             if read_bytes_beneath(paths.root, parts, max_bytes=1048576, require_dir_fd=True) != raw:
                 return 0
+            json_io.check_io_deadline(deadline)
             os.unlink(path.name, dir_fd=descriptor)
         # 仍持input/target原T；退出ref锁后借原inode退役，身份复核拒绝出生交错。
         if not _cleanup_orphan_lock_at(descriptor, path.name + '.lock', current=time.time()):
@@ -111,13 +124,17 @@ def _retire_ref(paths, path, before):
         return len(raw)
 
 
-def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_transition=None):
+def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_transition=None,
+                           deadline=None):
     """复用有界目录游标，宽限至少七天；未知、活跃及锁忙只保留。"""
     result = {'complete': False, 'scanned_entries': 0, 'bytes': 0, 'archived_entries': 0, 'errors': []}
     root = paths.root / 'input_receipts/by_turn'
+    local_deadline = time.monotonic() + max_ms / 1000
+    deadline = local_deadline if deadline is None else min(local_deadline, deadline)
+    if time.monotonic() >= deadline:
+        return result
     if not root.exists():
         return {**result, 'complete': True}
-    deadline = time.monotonic() + max_ms / 1000
     cutoff = min(before, time.time() - 7 * 86400)
     key = str(root.absolute())
     with _RuntimeScans.lock:
@@ -135,7 +152,7 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
                         with os.scandir(folder.path) as entries:
                             yield from (Path(entry.path) for entry in entries)
                         yield Path(folder.path)
-            iterator = walk()
+            iterator = _RuntimeIterator(walk())
             _RuntimeScans.entries[key] = iterator
         _RuntimeScans.entries.move_to_end(key)
         while len(_RuntimeScans.entries) > _RuntimeScans.max_directories:
@@ -151,7 +168,7 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
             try:
                 if path.suffix == '.json':
                     def operation(path=path):
-                        return _retire_ref(paths, path, cutoff)
+                        return _retire_ref(paths, path, cutoff, deadline=deadline)
                     freed = operation() if commit_transition is None else commit_transition(operation)
                     result['bytes'] += freed
                     result['archived_entries'] += bool(freed)
@@ -172,7 +189,12 @@ def retire_turn_refs_slice(paths, *, before, max_entries=128, max_ms=25, commit_
             # 引用指向的回执读不出（旧版 v3、坏账）同属"未知只保留"：记一条带登记码的条目后继续本片，
             #   不能让一条坏账每轮中止整片维护；条目须带 code 才是合法的车道回执。
             except (OSError, ValueError, TypeError, DataCorruptionError) as error:
-                if isinstance(error, BlockingIOError) or isinstance(error, OSError) and error.errno in (errno.ENOTEMPTY, errno.EEXIST):
+                if isinstance(error, BlockingIOError):
+                    if time.monotonic() >= deadline:
+                        iterator.pending = path
+                        break
+                    continue
+                if isinstance(error, OSError) and error.errno in (errno.ENOTEMPTY, errno.EEXIST):
                     continue
                 if len(result['errors']) < 16:
                     from .input_delivery_service import _receipt_failure_detail
@@ -204,6 +226,6 @@ def maintain_input_turn_refs_lane(request):
     max_ms = STORAGE_LANE_SLICE_MS if remaining is None else min(STORAGE_LANE_SLICE_MS, max(0.001, (remaining - time.monotonic()) * 1000))
     report = retire_turn_refs_slice(gateway_paths_from_root(root), before=request.now - 7 * 86400,
         max_entries=min(STORAGE_LANE_SLICE_ENTRIES, request.budget.max_items or STORAGE_LANE_SLICE_ENTRIES, byte_items),
-        max_ms=max_ms, commit_transition=request.run_write)
+        max_ms=max_ms, commit_transition=request.run_write, deadline=remaining)
     return {'cursor': {}, 'complete': report['complete'], 'items': report['scanned_entries'],
             'bytes': report['bytes'], 'deleted_items': report['archived_entries'], 'errors': report['errors']}

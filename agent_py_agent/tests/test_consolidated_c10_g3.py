@@ -1239,7 +1239,6 @@ def _stop_after(tmp_path, monkeypatch, complete):
                               process_started_at=1.0, )
     cleanup = {"drain_complete": True, "alive_threads": [], "interrupted_model_calls": 0,
                "host_shutdown_executors": 0, "surviving_background_sessions": []}
-    monkeypatch.setattr(gateway_process, "log_gateway_event", lambda *_: None)
     with standalone_lifecycle_guard(paths.root) as held:
         gateway_process._record_gateway_service_termination(
             paths, None, os.getpid(),

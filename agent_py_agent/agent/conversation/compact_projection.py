@@ -10,6 +10,7 @@ from .compact_guard import ConversationCompactError
 
 if TYPE_CHECKING:
     from ..agent_core.runtime.context_compactor import RuntimeCompactPolicy
+    from ..backends.base import NativeWireView
     from .compact_summary_view import AppliedCompactContext
     from .models import ConversationThread, MessageLogEntry
 
@@ -60,6 +61,10 @@ class ConversationCompactProjection:
     retained_ir_history: tuple[object, ...] | None = field(default=None, repr=False)
     # True 表示宿主已按 view.active_loaded_tool_names 重新投影并计量完整请求，调用方不得再扣减估算 schema 差值。
     effective_loaded_tool_names_applied: bool = field(default=False, kw_only=True, repr=False)
+    wire_view: NativeWireView | None = field(default=None, kw_only=True, repr=False)
+    wire_params: object | None = field(default=None, kw_only=True, repr=False)
+    wire_scope_key: str = field(default="", kw_only=True, repr=False)
+    fixed_tool_tokens: int | None = field(default=None, kw_only=True, repr=False)
 
 
 CompactRequestProjector = Callable[[ConversationCompactView], ConversationCompactProjection]

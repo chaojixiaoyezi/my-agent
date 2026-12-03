@@ -10,6 +10,7 @@
 # 模块用途: 定义智能程度档位、解析模型的思考控制方式，并把档位换算成各协议的请求字段。
 from __future__ import annotations
 
+import re
 from dataclasses import dataclass
 from urllib.parse import urlsplit
 
@@ -377,14 +378,106 @@ def describe_config_reasoning_effect(level: str, config: object) -> str:
 
 _EMPTY_THINK_OPEN = "<think>"
 _EMPTY_THINK_CLOSE = "</think>"
+_THINK_TAG_RE = re.compile(r"</?think>")
+_MARKDOWN_FENCE_RE = re.compile(r"^ {0,3}(`{3,}|~{3,})")
 
 
-# LLM: 非思考模式（如 Qwen3.6 nothink）偶发在正文最开头输出空的 <think>\n\n</think> 标记。
-#   流式（逐 chunk 边界）与非流式共用这一确定性状态机，缓冲严格有界（O(1) + O(chunk)），
-#   绝不剥离非空 <think>...</think>、正文中段出现的标签或未闭合残缺标签。
-# 类用途: 增量剥离响应开头仅含空白的空 <think>...</think> 前缀及其紧随空白。
+class _TrailingThinkCloseStripper:
+    """延迟尚可能成为孤立结束标记的末行，普通正文立即向下游流动。"""
+
+    def __init__(self, limit: int) -> None:
+        self._limit = limit
+        self._pending = self._probe = self._head = self._tag_tail = self._cr = ""
+        self._body = self._holding_marker = False
+        self._fence = ""
+        self._think_depth = 0
+
+    def _observe_line(self, text: str, separator: str) -> None:
+        self._head += text[:max(0, self._limit - len(self._head))]
+        if not self._fence:
+            source = self._tag_tail + text
+            for match in _THINK_TAG_RE.finditer(source):
+                if match.end() > len(self._tag_tail):
+                    self._think_depth = max(0, self._think_depth + (1 if match[0] == _EMPTY_THINK_OPEN else -1))
+            self._tag_tail = source[-(len(_EMPTY_THINK_CLOSE) - 1):]
+        if separator:
+            fence = _MARKDOWN_FENCE_RE.match(self._head)
+            if fence:
+                marker = fence[1]
+                rest = self._head[fence.end():]
+                if not self._fence and (marker[0] == "~" or "`" not in rest):
+                    self._fence = marker
+                elif (self._fence and marker.startswith(self._fence) and not rest.strip()
+                      and len(self._head) < self._limit):
+                    self._fence = ""
+            self._head = self._tag_tail = ""
+
+    def _marker_shape(self, text: str) -> tuple[bool, bool]:
+        if self._fence or self._think_depth or text.startswith(("    ", "\t")):
+            return False, False
+        probe = text.lstrip(" ")
+        complete = probe.startswith(_EMPTY_THINK_CLOSE) and not probe[len(_EMPTY_THINK_CLOSE):].strip(" \t")
+        return complete or _EMPTY_THINK_CLOSE.startswith(probe), complete
+
+    def _line_piece(self, text: str, separator: str) -> str:
+        if self._body:
+            self._observe_line(text, separator)
+            if separator:
+                self._pending, self._body = separator, False
+            return text
+        text = self._probe + text
+        self._probe = ""
+        possible, complete = self._marker_shape(text)
+        blank_after = self._holding_marker and not text.strip(" \t")
+        fits = len(self._pending) + len(text) + len(separator) <= self._limit
+        if fits and (possible or blank_after) and not separator:
+            self._probe = text
+            return ""
+        if fits and separator and (complete or blank_after):
+            if complete and self._holding_marker:
+                # 前一个标记已处在正文中，只延迟新末行。
+                emitted, self._pending = self._pending, ""
+            else:
+                emitted = ""
+            self._pending += text + separator
+            self._holding_marker = True
+            return emitted
+        emitted = self._pending + text
+        self._pending = separator
+        self._holding_marker = False
+        self._body = not separator
+        self._observe_line(text, separator)
+        return emitted
+
+    def feed(self, chunk: str) -> str:
+        if not chunk:
+            return ""
+        chunk = self._cr + chunk
+        self._cr = "\r" if chunk.endswith("\r") else ""
+        if self._cr:
+            chunk = chunk[:-1]
+        parts = chunk.split("\n")
+        output = []
+        for part in parts[:-1]:
+            if part.endswith("\r"):
+                output.append(self._line_piece(part[:-1], "\r\n"))
+            else:
+                output.append(self._line_piece(part, "\n"))
+        if parts[-1]:
+            output.append(self._line_piece(parts[-1], ""))
+        return "".join(output)
+
+    def finish(self) -> str:
+        _, complete = self._marker_shape(self._probe)
+        if complete:
+            return self._pending if self._holding_marker else ""
+        if self._holding_marker and not self._probe.strip(" \t"):
+            return ""
+        return self._pending + self._probe + self._cr
+
+
 class EmptyThinkPrefixStripper:
-    """增量剥离响应开头的空 ``<think>\\s*</think>``（含可选前后空白）。"""
+    """有界识别开头的空思考标签对和独占末行的孤立结束标签。"""
 
     _STATE_LEADING_WS = 0
     _STATE_MATCH_OPEN = 1
@@ -399,6 +492,7 @@ class EmptyThinkPrefixStripper:
         self._state = self._STATE_LEADING_WS
         self._buf = ""
         self._tag_pos = 0
+        self._tail = _TrailingThinkCloseStripper(self._MAX_BUFFER_CHARS)
 
     def _flush_passthrough(self, tail: str) -> str:
         emitted = self._buf + tail
@@ -441,6 +535,9 @@ class EmptyThinkPrefixStripper:
 
     def feed(self, chunk: str) -> str:
         """喂入一段增量文本，返回当前可安全对外输出的文本切片。"""
+        return self._tail.feed(self._feed_prefix(chunk))
+
+    def _feed_prefix(self, chunk: str) -> str:
         if not chunk:
             return ""
         if self._state == self._STATE_PASSTHROUGH:
@@ -472,21 +569,22 @@ class EmptyThinkPrefixStripper:
 
     def finish(self) -> str:
         """在流结束时刷新尚未闭合或未配对的保留前缀。"""
+        prefix_tail = ""
         if self._state in (
             self._STATE_LEADING_WS,
             self._STATE_MATCH_OPEN,
             self._STATE_INSIDE_WS,
             self._STATE_MATCH_CLOSE,
         ):
-            return self._flush_passthrough("")
-        return ""
+            prefix_tail = self._flush_passthrough("")
+        return self._tail.feed(prefix_tail) + self._tail.finish()
 
 
 # LLM: 与流式 EmptyThinkPrefixStripper 共享完全相同的判定边界，避免流式与非流式口径漂移。
-# 函数用途: 剥离完整文本开头的空 <think>\s*</think> 前缀，其余文本原样保留。
+# 函数用途: 净化完整回复的空思考标签对或孤立末行，保留其它正文。
 def strip_empty_think_prefix(text: str) -> str:
-    """剥离完整回复开头的空 ``<think>\\s*</think>``（含可选前后空白），其余文本原样保留。"""
-    if not text or _EMPTY_THINK_OPEN not in text[: EmptyThinkPrefixStripper._MAX_BUFFER_CHARS]:
+    """去掉开头空标签对和独占末行的孤立结束标签。"""
+    if not text or _EMPTY_THINK_CLOSE not in text:
         return text
     stripper = EmptyThinkPrefixStripper()
     return stripper.feed(text) + stripper.finish()

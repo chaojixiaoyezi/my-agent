@@ -867,6 +867,7 @@ class BackgroundMainAgentReport:
     # 只统计 ToolRuntimePolicy 明示为 mutating/dangerous 的成功调用；只读成功不能
     # 伪装成任务推进并持续清空后台退避。
     material_progress_count: int = 0
+    goal_tool_progress: dict[str, object] | None = None
     # 后台主代理可以内部推进但不必把每个子任务的碎片回复写进普通聊天。
     delivery_status: str = "sent"
     delivery_reason: str = ""

@@ -536,7 +536,10 @@ def test_stage_b_v2_1_live_user_config_reaches_service_and_self_map(tmp_path: Pa
     assert agent.skill_learning._live_state()[1].maintenance_mode == "autonomous"
 
 
-def test_stage_b_v2_2_three_channels_one_strike_per_task_and_third_strike_rollback(tmp_path: Path) -> None:
+@pytest.mark.parametrize("third_strike_mode", ["autonomous", "observe"])
+def test_stage_b_v2_2_three_channels_one_strike_per_task_and_third_strike_rollback(
+    tmp_path: Path, third_strike_mode: str,
+) -> None:
     """V2-2：同一任务上主会话反馈、包检查归因、后台总结复核三通道只记 1 击；三个不同任务后回滚到已证明版本。"""
     from agent_py_agent.agent.capability.skill_learning_host_feedback import (
         observe_command_verification,
@@ -608,9 +611,17 @@ def test_stage_b_v2_2_three_channels_one_strike_per_task_and_third_strike_rollba
     _activate_main_turn(agent, tmp_path, run_id="run-3", task_id="task-3", request_id="req-3", prev_claim=claim)
     _record_delivery(store, v2, task_id="task-3")
     agent._current_skill_snapshot = agent.skills_service.snapshot_for(force_reload=True)
+    agent.config.self_learning_maintenance_mode = third_strike_mode
     third = tool.execute({"action": "ineffective", "skill_id": f"owner:{name}"})
     assert third.ok, third.output
-    assert third.result_envelope["skill_feedback"]["code"] == "ROLLED_BACK"
+    if third_strike_mode == "observe":
+        assert third.result_envelope["skill_feedback"]["code"] == "THIRD_STRIKE_PENDING"
+        pending = store.load_registry().skills[name]
+        assert pending.sha256 == v2.sha256 and pending.maintenance["pending_third_strike"]
+        agent.config.self_learning_maintenance_mode = "autonomous"
+        maintain_learning(store, mode="autonomous", config_provider=lambda: agent.config)
+    else:
+        assert third.result_envelope["skill_feedback"]["code"] == "ROLLED_BACK"
     assert hurt() == 3
     current = store.load_registry().skills[name]
     assert current.version == 1 and current.sha256 == v1.sha256

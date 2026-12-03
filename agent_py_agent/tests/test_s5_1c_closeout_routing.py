@@ -295,6 +295,9 @@ def test_ack_only_backlog_drains_at_full_cadence(tmp_path, monkeypatch):
     monkeypatch.setattr(recovery, "_recover_committed_terminal_processing",
                         lambda *_a, **_k: pytest.fail("ack-only rows must not be re-settled"))
     assert len(_pending_rows(dispatcher.paths)) == 128
+    # 精确拍数验证分页和退避，隔离宿主调度及 SQLite 同步耗时。
+    now = time.monotonic()
+    monkeypatch.setattr(time, "monotonic", lambda: now)
     waits = []
     for _ in range(40):
         if not _pending_rows(dispatcher.paths):

@@ -54,6 +54,8 @@ RETIRED_MODEL_SUBAGENT_CONTROL_TOOLS = frozenset(
         "dispatch_subagents",
         "schedule_child_subagents",
         "raise_event",
+        "watch_stream",
+        "publish_audit_update",
     }
 )
 # LLM: Role snapshots expose the same recursive edge-local control at every
@@ -114,7 +116,7 @@ def active_model_subagent_tools(value: object) -> list[str]:
             for item in value
             if str(item or "").strip()
         )
-        if tool not in RETIRED_MODEL_SUBAGENT_CONTROL_TOOLS
+        if tool.partition(":")[0] not in RETIRED_MODEL_SUBAGENT_CONTROL_TOOLS
     ]
     if SHELL_TOOL in tools and PROCESS_SESSION_TOOL not in tools:
         tools.insert(tools.index(SHELL_TOOL) + 1, PROCESS_SESSION_TOOL)

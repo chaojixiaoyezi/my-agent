@@ -32,7 +32,9 @@ from .message_scan import (
     TranscriptReader,
     cold_message_lookup,
     complete_message_offset,
-    find_message_dedupe,
+    message_source_changed,
+    prepare_message_dedupe,
+    published_message_append,
     read_message_page,
     recover_transcript_transition,
     transcript_manifest,
@@ -51,7 +53,6 @@ from .store_io import (
     read_jsonl_tail_report,
 )
 from .store_layout import ConversationStorage
-from .transcript_generation import published_append
 
 _Projected = TypeVar("_Projected")
 _READ_CONTEXT = "conversation.messages.read"
@@ -142,7 +143,9 @@ def canonical_message_tail_marker(path: Path, thread_id: str) -> dict[str, Any]:
         if (size != before.st_size or changed is None or changed != current_changed or changed != final_changed
                 or any(getattr(before, key) != getattr(after, key) or getattr(current, key) != getattr(after, key)
                        for key in keys)):
-            raise DataCorruptionError("canonical message source changed during tail observation")
+            raise message_source_changed(
+                thread_id, "canonical message source changed during tail observation",
+                invariant="stable_source_during_tail_observation")
     return {"message_count": count, "last_message_id": last, "byte_size": base + size, "sha256": digest.hex()}
 
 
@@ -389,7 +392,9 @@ def _message_entry_by_id_in_path(
 
         if ((status.st_dev, status.st_ino) != index.identity
                 or hashlib.sha256(raw).digest() != position.address.digest):
-            raise DataCorruptionError("canonical message source changed during selection")
+            raise message_source_changed(
+                path.stem, "canonical message source changed during selection",
+                invariant="stable_source_during_selection")
         return MessageLogEntry.from_dict(json.loads(raw)), []
     return _message_entry_unfinished_tail(path, target)
 
@@ -542,9 +547,9 @@ class MessageStore:
                 if _transcript_revision(path) != expected:
                     raise ConversationHistoryChanged(
                         "GATEWAY_HISTORY_CONTEXT_CHANGED: user append not_started; reload canonical history")
-            recover_transcript_transition(path)
+            manifest = recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
-            entry = self._append_unlocked(request)
+            entry = self._append_unlocked(request, manifest=manifest)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -557,7 +562,7 @@ class MessageStore:
 
     # LLM: 仅供已持原消息锁的普通/幂等入口调用；消息写入与活动合并使用原方向，不递归获取非重入消息锁。
     # 函数用途: 创建并追加真实消息，再合并当前线程活动时间。
-    def _append_unlocked(self, request: dict) -> MessageLogEntry:
+    def _append_unlocked(self, request: dict, *, manifest=None, dedupe_key_checked="") -> MessageLogEntry:
         request = _sanitize_message_request_for_turn(self.storage.root, request)
         thread_id = str(request.get("thread_id") or "")
         thread = self._require_thread(thread_id)
@@ -589,7 +594,7 @@ class MessageStore:
         # 私有追加：0600/0700，存量宽权限消息账本下次写入即收紧；内容逐字节不变。
         # 调用方已持原消息锁：登记本次纯追加的前→后代次，供读方只续验新尾（未登记的任何改动都会让读方完整重哈希）。
         path = self.storage.message_path(thread_id)
-        with published_append(path):
+        with published_message_append(path, entry, manifest=manifest, dedupe_key_checked=dedupe_key_checked):
             append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
         if entry.role != "user":
             mark_activity()
@@ -613,15 +618,14 @@ class MessageStore:
         # 私有追加：0600/0700，存量宽权限消息账本下次写入即收紧；内容逐字节不变。
         path = self.storage.message_path(thread.thread_id)
         with locked_json_path(path):
-            recover_transcript_transition(path)
+            self._require_thread(thread.thread_id)
+            manifest = recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
-            with published_append(path):
+            with published_message_append(path, entry, manifest=manifest):
                 append_private_jsonl_records_unlocked(path, [entry.to_dict()], sort_keys=True)
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
-    # LLM: 原幂等锁内先恢复布局并封口，再核完整历史、dedupe_key与内容；完整行损坏仍拒绝，不放宽身份核对。
-    # 函数用途: 在原幂等锁内核对 dedupe_key 与输入内容，只首次追加消息并刷新活动时间。
     def append_once(self, request: dict, *, dedupe_key: str) -> MessageLogEntry:
         """Append one transcript event exactly once across retries and process restarts."""
         request = _sanitize_message_request_for_turn(self.storage.root, request)
@@ -631,30 +635,51 @@ class MessageStore:
             raise ValueError("thread_id and dedupe_key are required")
         path = self.storage.message_path(thread_id)
         transition = path.with_name(f".{path.name}.append-once")
-        with locked_file_transition(transition), locked_json_path(path):
-            recover_transcript_transition(path)
-            _seal_torn_jsonl_tail(path)
+        for _ in range(3):
             try:
-                existing = find_message_dedupe(path, key)
+                observed = prepare_message_dedupe(path, key)
+            except DataCorruptionError:
+                raise
             except Exception as exc:
-                raise DataCorruptionError(f"conversation transcript is unreadable: {thread_id}") from exc
-            if existing is not None:
-                if existing.role != str(request.get("role") or "") or existing.content != str(
-                    request.get("content") or ""
-                ):
-                    raise DataCorruptionError(
-                        f"conversation message dedupe key reused with different input: {key}"
-                    )
-                return existing
-            metadata = request.get("metadata")
-            request = {
-                **request,
-                "metadata": {
-                    **(metadata if isinstance(metadata, dict) else {}),
-                    "dedupe_key": key,
-                },
-            }
-            entry = self._append_unlocked(request)
+                raise DataCorruptionError(
+                    f"TRANSCRIPT_DEDUPE_READ_FAILED: {type(exc).__name__} during canonical dedupe preparation; "
+                    "append not_started; verify transcript availability and format before retrying the original key",
+                    record_family="conversation.messages",
+                    invariant="decodable_dedupe_transcript",
+                    record_key=f"thread:{thread_id}",
+                ) from exc
+            if observed is None:
+                continue
+            with locked_file_transition(transition), locked_json_path(path):
+                observed = observed.reconcile(path, key)
+                if observed is None:
+                    continue
+                manifest = recover_transcript_transition(path, prepared=observed)
+                _seal_torn_jsonl_tail(path)
+                if not observed.is_current(path, manifest):
+                    continue
+                existing = observed.existing
+                if existing is not None:
+                    if existing.role != str(request.get("role") or "") or existing.content != str(
+                        request.get("content") or ""
+                    ):
+                        raise DataCorruptionError(
+                            f"conversation message dedupe key reused with different input: {key}"
+                        )
+                    return existing
+                metadata = request.get("metadata")
+                request = {
+                    **request,
+                    "metadata": {
+                        **(metadata if isinstance(metadata, dict) else {}),
+                        "dedupe_key": key,
+                    },
+                }
+                entry = self._append_unlocked(request, manifest=manifest, dedupe_key_checked=key)
+                break
+        else:
+            raise ConversationHistoryChanged(
+                "TRANSCRIPT_DEDUPE_SOURCE_CHANGED: append not_started; retry with the original dedupe key")
         request_event_hub.publish_notice_hint(self.storage.root, "message", thread_id=entry.thread_id)
         return entry
 
@@ -833,7 +858,9 @@ class MessageStore:
             try:
                 if (not _reader_layout_is_current(reader)
                         or os.fstat(reader.hot.fileno()).st_size < reader.end - reader.base):
-                    raise DataCorruptionError("canonical transcript changed during history indexing")
+                    raise message_source_changed(
+                        thread_id, "canonical transcript changed during history indexing",
+                        invariant="stable_source_during_history_indexing")
             except Exception as exc:
                 return [jsonl_error(exc, _READ_CONTEXT, path=path)], watermark
             return [], current
@@ -891,7 +918,8 @@ class MessageStore:
         except Exception as exc:
             return [], [jsonl_error(exc, "conversation.messages.after", path=path)]
 
-    def after_slice_report(self, thread_id: str, *, after_message_id: str = "", limit: int = 100, budget):
+    def after_slice_report(self, thread_id: str, *, after_message_id: str = "", limit: int = 100, budget,
+                           locate_only=False):
         """后台读口显式区分partial与EOF；不修改同步after_report或持久消费ID。"""
         from .message_cursor_slice import MessageReadOutcome, read_after_slice
 
@@ -913,7 +941,8 @@ class MessageStore:
         except OSError as exc:
             return MessageReadOutcome(load_errors=(jsonl_error(exc, "conversation.messages.after", path=path),))
         try:
-            outcome = read_after_slice(path, after_message_id, max(1, min(1000, int(limit or 100))), budget)
+            outcome = read_after_slice(path, after_message_id, max(1, min(1000, int(limit or 100))), budget,
+                                       locate_only=locate_only)
             entries, errors = _message_entries(outcome.rows)
             return replace(outcome, rows=tuple(entries), load_errors=(*outcome.load_errors, *errors))
         except Exception as exc:
@@ -946,7 +975,9 @@ class MessageStore:
                               _bounded_message_entry(reader, target, read_budget))
                     if _reader_layout_is_current(reader):
                         return result
-            raise DataCorruptionError('canonical transcript layout changed during message lookup')
+            raise message_source_changed(
+                thread_id, "canonical transcript layout changed during message lookup",
+                invariant="stable_layout_during_message_lookup")
         except Exception as exc:
             return None, [jsonl_error(exc, "conversation.messages.by_id", path=path)]
 

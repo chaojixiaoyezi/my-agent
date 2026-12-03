@@ -15,7 +15,7 @@ from .agent_core.compact_request_recovery import (
 )
 from .agent_core.tool_request_projection import project_tool_loop_request
 from .conversation.compact_guard import ConversationCompactError
-from .gateway_parts import request_binding, request_context, request_prompt
+from .gateway_parts import request_context, request_prompt
 from .gateway_parts.stream_writer import publish_gateway_compact_boundary
 
 
@@ -50,12 +50,11 @@ def _project_recovery_candidate(context, conversation, params, frozen, view):
         return CompactRecoveryMaterial(conversation, params, frozen, project_tool_loop_request(frozen))
     from .conversation.technical_continuation import active_user_input_yield_parked_task_id
 
-    work_scope = request_binding.gateway_message_work_scope(context.request)
     parked = active_user_input_yield_parked_task_id(
         getattr(context.agent, "conversation_store", None),
         getattr(getattr(conversation, "compact_source", None), "thread", None),
     )
-    history_source = request_context._gateway_history_source(view.messages, context.request_id, work_scope,
+    history_source = request_context._gateway_history_source(view.messages, context.request_id,
                                                              parked_task_id=parked)
     root = str(getattr(getattr(context.agent, "home_paths", None), "owner_compact_dir", "") or "")
     if not root:
@@ -71,10 +70,10 @@ def _project_recovery_candidate(context, conversation, params, frozen, view):
         ),
         history_source=history_source, compact_context=candidate_context, compact_source=None,
     )
-    seed = request_prompt.gateway_conversation_history_seed(candidate, work_scope=work_scope)
+    seed = request_prompt.gateway_conversation_history_seed(candidate)
     candidate_params, prepared = replace_recovery_history(
         params, frozen, history_seed=seed, injection_index=len(context.request.get("inject", [])),
-        injection=request_prompt._conversation_prompt_section(candidate, work_scope=work_scope),
+        injection=request_prompt._conversation_prompt_section(candidate),
         compact_context=candidate_context,
     )
     return CompactRecoveryMaterial(candidate, candidate_params, prepared, project_tool_loop_request(prepared))
@@ -96,11 +95,10 @@ def _project_gateway_active_candidate(binding, params, frozen, summary, retained
         conversation, compact_summary=summary, compact_generation=generation,
         compact_context=candidate_context, compact_source=None,
     )
-    work_scope = request_binding.gateway_message_work_scope(context.request)
-    seed = request_prompt.gateway_conversation_history_seed(candidate, work_scope=work_scope)
+    seed = request_prompt.gateway_conversation_history_seed(candidate)
     candidate_params, prepared = replace_recovery_history(
         params, frozen, history_seed=seed, compact_context=candidate_context,
-        injection=request_prompt._conversation_prompt_section(candidate, work_scope=work_scope),
+        injection=request_prompt._conversation_prompt_section(candidate),
         injection_index=len(context.request.get("inject", [])),
     )
     return CompactRecoveryMaterial(candidate, candidate_params, prepared, project_tool_loop_request(prepared))

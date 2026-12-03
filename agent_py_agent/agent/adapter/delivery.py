@@ -434,10 +434,10 @@ class _GatewayReplyClaimStoreMixin:
             raise ValueError("pending gateway reply claim owner is required")
         expires_at = float(now) + max(1.0, float(ttl))
         stable_id = observed.stable_id
-        with self._lock:
-            if self.was_sent(stable_id):
-                return None
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
+                if self.was_sent(stable_id):
+                    return None
                 current = self._volatile_pending.get(stable_id)
                 if current != observed:
                     return None
@@ -453,26 +453,26 @@ class _GatewayReplyClaimStoreMixin:
                 )
                 self._volatile_pending[stable_id] = claimed
                 return claimed
-            self._ensure_dirs()
-            path = self._pending_path(stable_id)
-            with locked_json_path(path):
-                if self.was_sent(stable_id):
-                    return None
-                current = self._read_pending(path) if path.exists() else None
-                if current != observed or current is None:
-                    return None
-                if current.claim_owner and current.claim_expires_at > now:
-                    return None
-                if _dispatch_claim_blocked(current):
-                    return None
-                claimed = replace(
-                    current,
-                    claim_owner=normalized_owner,
-                    claim_epoch=current.claim_epoch + 1,
-                    claim_expires_at=expires_at,
-                )
-                self._write_pending(path, claimed)
-                return claimed
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            if self.was_sent(stable_id):
+                return None
+            current = self._read_pending(path) if path.exists() else None
+            if current != observed or current is None:
+                return None
+            if current.claim_owner and current.claim_expires_at > now:
+                return None
+            if _dispatch_claim_blocked(current):
+                return None
+            claimed = replace(
+                current,
+                claim_owner=normalized_owner,
+                claim_epoch=current.claim_epoch + 1,
+                claim_expires_at=expires_at,
+            )
+            self._write_pending(path, claimed)
+            return claimed
 
     # LLM: Poll/provider results are valid only for the exact durable owner/epoch snapshot that
     # produced them. A takeover makes stale commits harmless.
@@ -500,25 +500,25 @@ class _GatewayReplyClaimStoreMixin:
             claim_expires_at=0.0 if release else expected.claim_expires_at,
         )
         stable_id = expected.stable_id
-        with self._lock:
-            if self.was_sent(stable_id):
-                return None
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
+                if self.was_sent(stable_id):
+                    return None
                 current = self._volatile_pending.get(stable_id)
                 if current != expected:
                     return None
                 self._volatile_pending[stable_id] = committed
                 return committed
-            self._ensure_dirs()
-            path = self._pending_path(stable_id)
-            with locked_json_path(path):
-                if self.was_sent(stable_id):
-                    return None
-                current = self._read_pending(path) if path.exists() else None
-                if current != expected:
-                    return None
-                self._write_pending(path, committed)
-                return committed
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            if self.was_sent(stable_id):
+                return None
+            current = self._read_pending(path) if path.exists() else None
+            if current != expected:
+                return None
+            self._write_pending(path, committed)
+            return committed
 
     # LLM: WAIT releases only the current epoch, never a newer claimant.
     # 函数用途: 无状态变化时释放当前回送租约。
@@ -580,6 +580,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         self._sent_cursor = ""
         self._sent_maintenance_due_at = 0.0
         self._sent_scan = None
+        self._sent_maintenance_lock = threading.Lock()
         self._sent_scan_names: list[str] = []
         self._sent_window: list[str] | None = None
         self._sent_window_complete = False
@@ -597,10 +598,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         record: PendingGatewayReply,
     ) -> tuple[PendingGatewayReply | None, bool]:
         stable_id = record.stable_id
-        with self._lock:
-            if self.was_sent(stable_id):
-                return None, False
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
+                if self.was_sent(stable_id):
+                    return None, False
                 current = self._volatile_pending.get(stable_id)
                 if current is not None:
                     _ensure_same_pending_route(
@@ -612,24 +613,24 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     return current, False
                 self._volatile_pending[stable_id] = record
                 return record, True
-            self._ensure_dirs()
-            path = self._pending_path(stable_id)
-            with locked_json_path(path):
-                if self.was_sent(stable_id):
-                    return None, False
-                current = self._read_pending(path) if path.exists() else None
-                if path.exists() and current is None:
-                    raise RuntimeError("pending gateway reply record is unreadable")
-                if current is not None:
-                    _ensure_same_pending_route(
-                        current,
-                        record,
-                        allow_initial_watch_replay=True,
-                        allow_unbound_control_replay=True,
-                    )
-                    return current, False
-                self._write_pending(path, record)
-                return record, True
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            if self.was_sent(stable_id):
+                return None, False
+            current = self._read_pending(path) if path.exists() else None
+            if path.exists() and current is None:
+                raise RuntimeError("pending gateway reply record is unreadable")
+            if current is not None:
+                _ensure_same_pending_route(
+                    current,
+                    record,
+                    allow_initial_watch_replay=True,
+                    allow_unbound_control_replay=True,
+                )
+                return current, False
+            self._write_pending(path, record)
+            return record, True
 
     # LLM: Mutable delivery state advances only from the exact record a worker observed. The
     # request id and trusted channel route remain immutable across every transition.
@@ -643,10 +644,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         stable_id = expected.stable_id
         if stable_id != replacement.stable_id:
             raise ValueError("pending gateway reply CAS stable id conflict")
-        with self._lock:
-            if self.was_sent(stable_id):
-                return False
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
+                if self.was_sent(stable_id):
+                    return False
                 current = self._volatile_pending.get(stable_id)
                 if current is None:
                     return False
@@ -655,21 +656,21 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 _ensure_same_pending_route(current, replacement)
                 self._volatile_pending[stable_id] = replacement
                 return True
-            self._ensure_dirs()
-            path = self._pending_path(stable_id)
-            with locked_json_path(path):
-                if self.was_sent(stable_id):
-                    return False
-                current = self._read_pending(path) if path.exists() else None
-                if path.exists() and current is None:
-                    raise RuntimeError("pending gateway reply record is unreadable")
-                if current is None:
-                    return False
-                if current != expected:
-                    return False
-                _ensure_same_pending_route(current, replacement)
-                self._write_pending(path, replacement)
-                return True
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            if self.was_sent(stable_id):
+                return False
+            current = self._read_pending(path) if path.exists() else None
+            if path.exists() and current is None:
+                raise RuntimeError("pending gateway reply record is unreadable")
+            if current is None:
+                return False
+            if current != expected:
+                return False
+            _ensure_same_pending_route(current, replacement)
+            self._write_pending(path, replacement)
+            return True
 
     def pending(
         self, *, limit: int = 128, after: tuple[float, str] | None = None,
@@ -845,25 +846,26 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_pending.pop(stable_id, None)
                 return
             self._volatile_durable_at.pop(stable_id, None)
-            self._ensure_dirs()
-            pending_path = self._pending_path(stable_id)
-            with terminal_json_path(pending_path) as cleanup:
-                self._begin_pending(pending_path.stem)
-                _atomic_write_json(
-                    self._sent_path(stable_id),
-                    {
-                        "schema_version": _SCHEMA_VERSION,
-                        **_correlation_fields(record),
-                        "request_id": record.request_id,
-                        "operation_id": record.operation_id,
-                        "sent_at": time.time(),
-                    },
-                )
+        self._ensure_dirs()
+        pending_path = self._pending_path(stable_id)
+        with terminal_json_path(pending_path) as cleanup:
+            self._begin_pending(pending_path.stem)
+            _atomic_write_json(
+                self._sent_path(stable_id),
+                {
+                    "schema_version": _SCHEMA_VERSION,
+                    **_correlation_fields(record),
+                    "request_id": record.request_id,
+                    "operation_id": record.operation_id,
+                    "sent_at": time.time(),
+                },
+            )
+            with self._lock:
                 self._volatile_durable_at.pop(stable_id, None)
                 self._volatile_durable_at[stable_id] = time.time()
-                pending_path.unlink(missing_ok=True)
-                self._settle_pending(pending_path.stem, None)
-                cleanup()
+            pending_path.unlink(missing_ok=True)
+            self._settle_pending(pending_path.stem, None)
+            cleanup()
 
     # LLM: A discard receipt is terminal delivery state for one interrupted request, preventing restart replay.
     # 函数用途: 持久标记中断请求的迟到回复已丢弃，避免重启后再发给用户。
@@ -882,27 +884,28 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_pending.pop(stable_id, None)
                 return
             self._volatile_durable_at.pop(stable_id, None)
-            self._ensure_dirs()
-            pending_path = self._pending_path(stable_id)
-            with terminal_json_path(pending_path) as cleanup:
-                self._begin_pending(pending_path.stem)
-                _atomic_write_json(
-                    self._sent_path(stable_id),
-                    {
-                        "schema_version": _SCHEMA_VERSION,
-                        **_correlation_fields(record),
-                        "request_id": record.request_id,
-                        "operation_id": record.operation_id,
-                        "sent_at": time.time(),
-                        "disposition": "discarded",
-                        "reason": str(reason or "interrupted"),
-                    },
-                )
+        self._ensure_dirs()
+        pending_path = self._pending_path(stable_id)
+        with terminal_json_path(pending_path) as cleanup:
+            self._begin_pending(pending_path.stem)
+            _atomic_write_json(
+                self._sent_path(stable_id),
+                {
+                    "schema_version": _SCHEMA_VERSION,
+                    **_correlation_fields(record),
+                    "request_id": record.request_id,
+                    "operation_id": record.operation_id,
+                    "sent_at": time.time(),
+                    "disposition": "discarded",
+                    "reason": str(reason or "interrupted"),
+                },
+            )
+            with self._lock:
                 self._volatile_durable_at.pop(stable_id, None)
                 self._volatile_durable_at[stable_id] = time.time()
-                pending_path.unlink(missing_ok=True)
-                self._settle_pending(pending_path.stem, None)
-                cleanup()
+            pending_path.unlink(missing_ok=True)
+            self._settle_pending(pending_path.stem, None)
+            cleanup()
 
     # LLM: 原 sent 回执保留逻辑消息序号和实际 claim epoch；旧 owner/epoch 不能覆盖新的 unknown/sent。
     # 函数用途: 以同一文件 CAS 提交外发终态及其消息身份，成功后删除 pending。
@@ -919,10 +922,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             return False
         receipt = _terminal_claim_receipt(record, disposition, reason)
         stable_id = record.stable_id
-        with self._lock:
-            if self.was_sent(stable_id):
-                return False
-            if self.root is None:
+        if self.root is None:
+            with self._lock:
+                if self.was_sent(stable_id):
+                    return False
                 current = self._volatile_pending.get(stable_id)
                 if current != record:
                     return False
@@ -930,32 +933,35 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 self._volatile_receipts[stable_id] = dict(receipt)
                 self._volatile_pending.pop(stable_id, None)
                 return True
-            self._ensure_dirs()
-            pending_path = self._pending_path(stable_id)
-            with terminal_json_path(pending_path) as cleanup:
-                if self.was_sent(stable_id):
-                    return False
-                current = self._read_pending(pending_path) if pending_path.exists() else None
-                if current != record:
-                    return False
-                self._begin_pending(pending_path.stem)
-                _atomic_write_json(self._sent_path(stable_id), receipt)
+        self._ensure_dirs()
+        pending_path = self._pending_path(stable_id)
+        with terminal_json_path(pending_path) as cleanup:
+            if self.was_sent(stable_id):
+                return False
+            current = self._read_pending(pending_path) if pending_path.exists() else None
+            if current != record:
+                return False
+            self._begin_pending(pending_path.stem)
+            _atomic_write_json(self._sent_path(stable_id), receipt)
+            with self._lock:
                 self._volatile_durable_at.pop(stable_id, None)
                 self._volatile_durable_at[stable_id] = time.time()
-                pending_path.unlink(missing_ok=True)
-                self._settle_pending(pending_path.stem, None)
-                cleanup()
+            pending_path.unlink(missing_ok=True)
+            self._settle_pending(pending_path.stem, None)
+            cleanup()
+            with self._lock:
                 self._volatile_sent.add(stable_id)
                 self._volatile_receipts[stable_id] = dict(receipt)
-                return True
+            return True
 
     # LLM: Receipt inspection is a diagnostic projection for typed terminal state, not a second
     # execution source.
     # 函数用途: 读取指定 request 的 sent/discarded/unknown/quarantined 回执。
     def terminal_receipt(self, stable_id: str) -> dict[str, object] | None:
         if self.root is None:
-            receipt = self._volatile_receipts.get(stable_id)
-            return dict(receipt) if receipt is not None else None
+            with self._lock:
+                receipt = self._volatile_receipts.get(stable_id)
+                return dict(receipt) if receipt is not None else None
         path = self._sent_path(stable_id)
         try:
             payload = json.loads(path.read_text(encoding="utf-8"))
@@ -1021,7 +1027,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         if self.root is None:
             return {"ran": False, "reason": "not_durable"}
         now = time.time() if now is None else now
-        with self._lock:
+        with self._sent_maintenance_lock:
             if not force and now < self._sent_maintenance_due_at:
                 return {"ran": False}
             deadline = monotonic() + _SENT_RECEIPT_MAINTENANCE_SLICE_MS / 1000.0
@@ -1029,15 +1035,16 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             report = {"ran": True, "complete": False, "scanned": 0, "deleted": 0,
                       "freed_bytes": 0, "volatile_retired": 0, "kept": {},
                       "oldest_due_age_seconds": 0.0}
-            while self._volatile_durable_at and report["volatile_retired"] < _SENT_RECEIPT_MAINTENANCE_SLICE_FILES and monotonic() < deadline:
-                stable_id = next(iter(self._volatile_durable_at))
-                if self._volatile_durable_at[stable_id] > cutoff:
-                    break
-                self._volatile_durable_at.pop(stable_id)
-                self._volatile_sent.discard(stable_id)
-                self._volatile_receipts.pop(stable_id, None)
-                report["volatile_retired"] += 1
-            volatile_due = bool(self._volatile_durable_at and next(iter(self._volatile_durable_at.values())) <= cutoff)
+            with self._lock:
+                while self._volatile_durable_at and report["volatile_retired"] < _SENT_RECEIPT_MAINTENANCE_SLICE_FILES and monotonic() < deadline:
+                    stable_id = next(iter(self._volatile_durable_at))
+                    if self._volatile_durable_at[stable_id] > cutoff:
+                        break
+                    self._volatile_durable_at.pop(stable_id)
+                    self._volatile_sent.discard(stable_id)
+                    self._volatile_receipts.pop(stable_id, None)
+                    report["volatile_retired"] += 1
+                volatile_due = bool(self._volatile_durable_at and next(iter(self._volatile_durable_at.values())) <= cutoff)
             window = _sent_receipt_window(self, deadline)
             if window is None:
                 self._sent_maintenance_due_at = now
@@ -2120,7 +2127,7 @@ def _maintain_sent_receipt(store: GatewayReplyDeliveryStore, name: str, cutoff: 
                 pending.with_suffix(pending.suffix + ".lock").lstat()
             except FileNotFoundError:
                 return "young", 0, 0.0
-        with store._lock, terminal_json_path(pending, blocking=False) as cleanup:
+        with terminal_json_path(pending, blocking=False) as cleanup:
             current = path.lstat()
             if (current.st_dev, current.st_ino) != (before.st_dev, before.st_ino) or not stat.S_ISREG(current.st_mode):
                 return "identity_changed", 0, 0.0

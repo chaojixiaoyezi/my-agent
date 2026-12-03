@@ -120,7 +120,7 @@ def _measure_load(case, monkeypatch):
 
     # 函数用途: 复用 Gateway 唯一的历史行选择规则。
     def selector_factory(_positions):
-        return partial(history_projection.history_row_selected, current_request_id='req-current', work_scope={})
+        return partial(history_projection.history_row_selected, current_request_id='req-current')
 
     with monkeypatch.context() as patch:
         patch.setattr(sqlite3, 'connect', counted_connect)

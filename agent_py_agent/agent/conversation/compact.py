@@ -13,6 +13,7 @@ import logging
 import threading
 import time
 import uuid
+from collections import Counter
 from collections.abc import Callable, Sequence
 from contextlib import closing
 from copy import deepcopy
@@ -36,6 +37,7 @@ from .compact_checkpoint import (
 from .compact_guard import (
     CompactCapacityFacts,
     CompactInterruptCheck,
+    CompactSurfaceSupersededError,
     ConversationCompactCircuitOpenError,
     ConversationCompactError,
     compact_circuit_is_open,
@@ -45,6 +47,15 @@ from .compact_guard import (
     raise_if_compact_interrupted,
     record_compact_failure,
     record_compact_vision_failure,
+)
+from .compact_headroom import (
+    CompactSurfaceCAS,
+    EmptyFloor,
+    FloorProof,
+    HeadroomDecision,
+    fixed_floor_surface_key,
+    projected_empty_floor,
+    prove_fixed_floor,
 )
 from .compact_landmarks import (
     LandmarkOptions,
@@ -102,7 +113,11 @@ from .message_replay import (
     filtered_message_rows,
     message_rows_iterator,
 )
-from .message_selection import MessageSelectorFactory, select_message_snapshot
+from .message_selection import (
+    MessageSelectorFactory,
+    _SegmentedMessageSnapshotRows,
+    select_message_snapshot,
+)
 from .models import (
     ConversationCompactCommit,
     ConversationThread,
@@ -111,6 +126,7 @@ from .models import (
 )
 from .native_history import (
     CANONICAL_NATIVE_MESSAGES_METADATA_KEY,
+    CANONICAL_NATIVE_MESSAGES_SCHEMA,
     _row_turn_identity,
     canonical_native_messages_from_metadata,
     iter_provider_history_messages_from_rows,
@@ -170,6 +186,7 @@ class ConversationCompactResult:
     compacted: bool = False
     recent_operation_evidence: dict[str, object] | None = None
     request_projection: ConversationCompactProjection | None = field(default=None, repr=False)
+    admitted_surface: CompactSurfaceCAS | None = field(default=None, kw_only=True, repr=False)
 
 
 # LLM: 此只读投影必须与自动预检使用同一计量器和压缩策略；界面命令只负责渲染，不得以缓存展示文字替代真实投影。
@@ -286,6 +303,9 @@ class _CompactCandidate:
     effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
     # 准入保留提交前原表（按数量选择的表未被采用）时记冻结原表，CAS 据此原样保留；None 表示 CAS 锁内重算同一选择。
     kept_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
+    admitted_surface: CompactSurfaceCAS | None = field(default=None, repr=False)
+    headroom: HeadroomDecision | None = field(default=None, repr=False)
+    admission_thread: ConversationThread | None = field(default=None, repr=False)
 
 
 # LLM: 摘要调用身份、冻结缓存面及真实工具来源一起传递；严格恢复的机械回退必须完整保留旧摘要和所选原文。
@@ -481,6 +501,10 @@ def load_conversation_compact_source(
             if selector_factory is not None:
                 raise ValueError("Compact row selection requires scope")
             pending = _without_current_request_suffix(_uncompacted_conversation_rows(store, thread), exclude_request_id)
+            from .compact_summary_view import CompactSummaryView
+
+            view = CompactSummaryView(operation_evidence=thread.compact_operation_evidence or {})
+            pending = _fold_compact_tail(pending, view.folded_tool_result_messages())
             return ConversationCompactSource(thread, tuple(pending), runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}))
         from .compact_summary_view import (
             AppliedCompactContext,
@@ -511,6 +535,7 @@ def load_conversation_compact_source(
                 _compact_integrity_failures.pop(
                     (thread.thread_id, str(thread.compact_checkpoint_id or ""), int(thread.compact_generation or 0)), None)
         pending = _without_current_request_suffix(selected, exclude_request_id)
+        pending = _fold_compact_tail(pending, view.folded_tool_result_messages())
         return ConversationCompactSource(
             thread, pending, runtime_compact_policy(agent, thread=thread), dict(_recent_operation_evidence(pending) or {}),
             compact_context=AppliedCompactContext(thread.thread_id, scope, view),
@@ -754,7 +779,7 @@ def _execute_compact_request_steps(request: _CompactRunRequest, *, park: bool = 
     try:
         _emit_compact_progress(request, phase="started", stage="preparing", percent=5)
         result = (yield from _compact_pending_steps(request, park=True)) if park else _compact_pending(request)
-    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
+    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged, CompactSurfaceSupersededError):
         _emit_compact_progress(
             request,
             phase="superseded",
@@ -954,6 +979,7 @@ def _select_compact_partition(request, partitions, protected_suffix):
     for compact_rows, ordinary_tail in partitions:
         raise_if_compact_interrupted(request.interrupt_check)
         tail = concatenate_message_rows((ordinary_tail, protected_suffix))
+        tail = _fold_compact_tail(tail, _compact_tail_fold_ids(tail))
         projection = project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, '', tail, {}, {},
             request.policy.trigger_tokens, True, measure_only=True,
@@ -965,6 +991,101 @@ def _select_compact_partition(request, partitions, protected_suffix):
         if tokens + reserve <= request.policy.recovery_target_tokens:
             return compact_rows, ordinary_tail
     return partitions[-1]
+
+
+# 压缩保留段中最近的原生工具结果继续保留原文。
+_COMPACT_VERBATIM_TOOL_RESULT_COUNT = 4
+
+
+class _FoldedCompactTailProjection:
+    def __iter__(self):
+        with closing(super().__iter__()) as rows:
+            for row in rows:
+                yield _fold_compact_tool_results(row) if row.message_id in self.folded_ids else row
+
+
+@dataclass(frozen=True, eq=False)
+class _FoldedCompactTail(_FoldedCompactTailProjection, MessageSnapshotRows):
+    folded_ids: frozenset[str] = frozenset()
+
+
+@dataclass(frozen=True, eq=False)
+class _FoldedSegmentedCompactTail(_FoldedCompactTailProjection, _SegmentedMessageSnapshotRows):
+    folded_ids: frozenset[str] = frozenset()
+
+
+def _compact_tail_fold_ids(rows: Sequence[MessageLogEntry]) -> frozenset[str]:
+    return frozenset(
+        row.message_id for row in rows
+        if row.role == "assistant" and row.metadata.get("turn_end_reason") == "completed"
+        and row.metadata.get("assistant_part_id", "final") == "final"
+        and _terminal_externalized_results(row)
+    )
+
+
+def _fold_compact_tail(rows: Sequence[MessageLogEntry], ids: frozenset[str]) -> Sequence[MessageLogEntry]:
+    if not ids:
+        return rows
+    if isinstance(rows, (_FoldedCompactTail, _FoldedSegmentedCompactTail)):
+        return replace(rows, folded_ids=rows.folded_ids | ids)
+    if type(rows) is _SegmentedMessageSnapshotRows:
+        return _FoldedSegmentedCompactTail(
+            **{item.name: getattr(rows, item.name) for item in fields(rows)}, folded_ids=ids,
+        )
+    if type(rows) is MessageSnapshotRows:
+        return _FoldedCompactTail(**{item.name: getattr(rows, item.name) for item in fields(rows)}, folded_ids=ids)
+    return tuple(_fold_compact_tool_results(row) if row.message_id in ids else row for row in rows)
+
+
+def _terminal_externalized_results(row: MessageLogEntry) -> dict:
+    metadata = row.metadata.get(TERMINAL_TOOL_FOLD_METADATA_KEY)
+    values = metadata.get("externalized_results") if isinstance(metadata, dict) else None
+    return values if isinstance(values, dict) else {}
+
+
+def _fold_compact_tool_results(row: MessageLogEntry) -> MessageLogEntry:
+    """只缩短已有可读外置件且配对唯一的旧结果，保留规范原始信封。"""
+    refs = _terminal_externalized_results(row)
+    envelope = row.metadata.get(CANONICAL_NATIVE_MESSAGES_METADATA_KEY)
+    if not refs or not isinstance(envelope, dict) or envelope.get("schema") != CANONICAL_NATIVE_MESSAGES_SCHEMA:
+        return row
+    messages = envelope.get("messages")
+    if not isinstance(messages, (list, tuple)):
+        return row
+    calls: Counter[str] = Counter()
+    results: Counter[str] = Counter()
+    pairs: list[tuple[int, int, str]] = []
+    for message_index, message in enumerate(messages):
+        if not isinstance(message, dict) or not isinstance(message.get("content"), list):
+            continue
+        for index, block in enumerate(message["content"]):
+            if not isinstance(block, dict):
+                continue
+            if message.get("role") == "assistant" and block.get("type") == "tool_use" and isinstance(block.get("id"), str):
+                calls[block["id"]] += 1
+            if message.get("role") == "user" and block.get("type") == "tool_result" and isinstance(block.get("tool_use_id"), str):
+                key = block["tool_use_id"]
+                results[key] += 1
+                if calls[key]:
+                    pairs.append((message_index, index, key))
+    projected = list(messages)
+    edited: dict[int, list] = {}
+    for message_index, index, key in pairs[:-_COMPACT_VERBATIM_TOOL_RESULT_COUNT]:
+        ref_row = refs.get(key)
+        ref = ref_row.get("artifact_ref") if isinstance(ref_row, dict) else None
+        block = projected[message_index]["content"][index]
+        if (calls[key] != 1 or results[key] != 1 or not isinstance(block.get("content"), str)
+                or not isinstance(ref, str) or not 0 < len(ref) <= 1024 or not ref.isprintable()):
+            continue
+        if message_index not in edited:
+            edited[message_index] = list(projected[message_index]["content"])
+        content = edited[message_index]
+        content[index] = {**content[index], "content": f"[Archive Ref: artifact_ref={ref}; read_artifact]"}
+    if not edited:
+        return row
+    for message_index, content in edited.items():
+        projected[message_index] = {**projected[message_index], "content": content}
+    return replace(row, metadata={**row.metadata, CANONICAL_NATIVE_MESSAGES_METADATA_KEY: {**envelope, "messages": projected}})
 
 
 # LLM: 对强行或承压压缩，历史失败回合（执行前崩溃且无助手文本）的超大原生信封只提取有界前缀（4000字符），
@@ -1098,7 +1219,7 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
                 )
             # 准入计量失败与候选构造失败同一记账（回退候选或原失败账），不另开错误通道。
             candidate = _with_admitted_tool_table(request, candidate)
-        except (InterruptedError, ToolCancelled):
+        except (InterruptedError, ToolCancelled, CompactSurfaceSupersededError):
             raise
         except Exception as exc:
             raise_if_compact_interrupted(request.interrupt_check)
@@ -1144,16 +1265,19 @@ def _compact_pending_steps(request: _CompactRunRequest, *, park: bool = True):
     error = ConversationCompactError(
         "conversation compact candidate did not fit the input trigger and known output reserve",
         code="COMPACT_CANDIDATE_TOO_LARGE", capacity=rejected.capacity(),
+        fixed_floor_proof=rejected.floor_proof(),
     )
     with sqlite_connection_scope(enabled=True):
-        _record_request_compact_failure(request, code=error.code)
+        _record_request_compact_failure(request, code=error.code, floor_proof=error.fixed_floor_proof)
     raise error
 
 
 # LLM: 闲置失败与成功提交共用车道闸→消息锁→线程锁；闸内复核用户在场、取消与commit_guard，再传冻结基线到原存储CAS。
 #   普通压缩只用nullcontext，不取车道闸或增加新CAS；联测闲置用户先赢/失败先赢及容量熔断回归。
 # 函数用途: 把失败的最终复核与记账放进原短车道闸，防止迟到或恢复中的用户登记插入失败计数。
-def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -> None:
+def _record_request_compact_failure(
+    request: _CompactRunRequest, *, code: str, floor_proof: FloorProof | None = None,
+) -> None:
     raise_if_compact_interrupted(request.interrupt_check)
     from contextlib import nullcontext
 
@@ -1171,7 +1295,8 @@ def _record_request_compact_failure(request: _CompactRunRequest, *, code: str) -
         raise_if_compact_interrupted(request.interrupt_check)
         if user_present or request.commit_guard is not None and request.commit_guard():
             raise IdleCompactActivityChanged("conversation user activity changed before idle failure recording")
-        record_compact_failure(request.store, request.thread, code=code, now=request.attempted_at, **expected)
+        record_compact_failure(request.store, request.thread, code=code, now=request.attempted_at,
+                               **expected, **({"fixed_floor_proof": floor_proof} if floor_proof is not None else {}))
 
 
 # LLM: 固定开销是“空摘要、无任何保留”那一版完整下一请求的实测值：有宿主投影器时走它的“只计量、不提交”入口
@@ -1184,8 +1309,15 @@ def _fixed_request_tokens(
     *,
     active_loaded_tool_names: tuple[str, ...] | None = None,
 ) -> int | None:
+    if request.request_projector is None:
+        return _projected_context_tokens(request.agent, "", (), request.current_prompt)
+    projection = _fixed_request_projection(request, active_loaded_tool_names)
+    return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration) if projection else None
+
+
+def _fixed_request_projection(request, active_loaded_tool_names):
     try:
-        projection = project_compact_request(request.request_projector, ConversationCompactView(
+        return project_compact_request(request.request_projector, ConversationCompactView(
             request.thread.thread_id, request.thread.compact_generation + 1, "", (), {}, {},
             request.policy.trigger_tokens, True, retained_tool_records=(), retained_ir_history=(), measure_only=True,
             active_loaded_tool_names=active_loaded_tool_names,
@@ -1194,9 +1326,6 @@ def _fixed_request_tokens(
         raise
     except Exception:
         return None
-    if projection is not None:
-        return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration)
-    return _projected_context_tokens(request.agent, "", (), request.current_prompt)
 
 
 # LLM: 只在候选循环里累计被输入上限拒掉的候选，立即取出计量数字、不持有候选对象（其中的完整请求材料要随候选释放）；
@@ -1209,6 +1338,9 @@ class _RejectedCandidates:
     smallest: CompactCapacityFacts | None = None
     count: int = 0
     smallest_effective_loaded_tool_names: tuple[str, ...] | None = field(default=None, repr=False)
+    smallest_headroom: HeadroomDecision | None = field(default=None, repr=False)
+    smallest_surface: CompactSurfaceCAS | None = field(default=None, repr=False)
+    fixed_projection: ConversationCompactProjection | None = field(default=None, repr=False)
 
     # LLM: 接受门与候选循环原判据一致：完整下一请求 ≥ 输入上限即拒绝；候选计量已在 _measure_candidate 按宿主冻结的
     #   校准折算（无校准即原始投影）。只读候选的计量与摘要文本；摘要 token 用与会话估算同一 estimate_tokens 口径，
@@ -1222,6 +1354,11 @@ class _RejectedCandidates:
             return True
         self.smallest = self._capacity(candidate, ceiling)
         self.smallest_effective_loaded_tool_names = candidate.effective_loaded_tool_names
+        self.smallest_surface = candidate.admitted_surface
+        if candidate.headroom is not None:
+            self.smallest_headroom = replace(candidate.headroom, chosen=replace(candidate.headroom.chosen, material=None))
+        else:
+            self.smallest_headroom = None
         return True
 
     # LLM: 保留 IR 取本候选实际要发送的材料（宿主投影交回的 retained_ir_history）；投影器没给出时按同一口径
@@ -1254,14 +1391,34 @@ class _RejectedCandidates:
     def capacity(self) -> CompactCapacityFacts | None:
         if self.smallest is None:
             return None
-        return replace(
-            self.smallest,
-            candidates_tried=self.count,
-            fixed_tokens=_fixed_request_tokens(
-                self.request,
-                active_loaded_tool_names=self.smallest_effective_loaded_tool_names,
-            ),
-        )
+        request = self.request
+        if request.request_projector is None:
+            fixed_tokens = _projected_context_tokens(request.agent, "", (), request.current_prompt)
+        else:
+            self.fixed_projection = _fixed_request_projection(request, self.smallest_effective_loaded_tool_names)
+            fixed_tokens = (calibrated_compact_request_tokens(self.fixed_projection.projected_tokens, request.calibration)
+                            if self.fixed_projection is not None else None)
+        return replace(self.smallest, candidates_tried=self.count, fixed_tokens=fixed_tokens)
+
+
+    def floor_proof(self) -> FloorProof | None:
+        """失败后独立计量每个可达表，仅输出已有证明的固定量。"""
+        surface, decision, capacity = self.smallest_surface, self.smallest_headroom, self.smallest
+        request = self.request
+        if (self.count != 1 or surface is None or decision is None or capacity is None
+                or (surface.still_current is not None and not surface.still_current())
+                or request.request_projector is None):
+            return None
+
+        floor_key = fixed_floor_surface_key(request.thread, decision.baseline_scope_key, request.calibration)
+
+        def measure(names: tuple[str, ...]) -> EmptyFloor | None:
+            projection = (self.fixed_projection if names == self.smallest_effective_loaded_tool_names
+                          else _fixed_request_projection(request, names))
+            return projected_empty_floor(projection, floor_key)
+
+        return prove_fixed_floor(decision, ceiling=capacity.input_ceiling_tokens, measure_empty=measure,
+                                 calibration=request.calibration)
 
 
 def _commit_or_reject_trigger_fallback(
@@ -1343,8 +1500,19 @@ def _commit_compact_candidate_or_record_failure(
     candidate: _CompactCandidate,
 ) -> ConversationCompactResult:
     try:
-        return _commit_compact_candidate(request, candidate)
-    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged):
+        try:
+            return _commit_compact_candidate(request, candidate)
+        except CompactSurfaceSupersededError as exc:
+            if request.idle_compact or exc.code != "COMPACT_REQUEST_PROJECTION_CHANGED":
+                raise
+            # 重新计量同一摘要，仅在最新工具展示仍通过容量与进展门时提交。
+            candidate = _with_admitted_tool_table(request, candidate, readmit=True)
+            if _accepted_tokens(candidate) >= min(
+                request.projected_tokens, _compact_request_input_ceiling(request.agent, request.policy),
+            ):
+                raise
+            return _commit_compact_candidate(request, candidate)
+    except (InterruptedError, ToolCancelled, IdleCompactActivityChanged, CompactSurfaceSupersededError):
         raise
     except Exception as exc:
         _record_request_compact_failure(request, code=compact_exception_code(exc))
@@ -1410,6 +1578,10 @@ def _prepare_compact_candidate_summary(
     base_evidence = (request.compact_context.view.operation_evidence if request.compact_context is not None
                      else request.thread.compact_operation_evidence)
     evidence = _merge_compact_operation_evidence(base_evidence, compact_rows)
+    folded_ids = _compact_tail_fold_ids(retained_tail)
+    if folded_ids:
+        evidence["folded_tool_result_message_ids"] = sorted(folded_ids)
+        retained_tail = _fold_compact_tail(retained_tail, folded_ids)
     media_decision_box: list[CompactMediaDecision | None] = [media_decision]
     media_outcome: list[CompactMediaDecision] = []
     landmark_outcome: list[_LandmarkRebuild] = []
@@ -1747,7 +1919,11 @@ def _commit_compact_candidate(
             rows.validate()
     # 原CAS可能切换热inode；返回尾部须在切换前物化，不能在已提交后重放旧物理地址。
     retained_tail = tuple(candidate.retained_tail)
-    selector = _compact_tool_selector(request, candidate, retained_tail)
+    surface = candidate.admitted_surface
+    tool_thread = candidate.admission_thread or request.thread
+    selector = _compact_tool_selector(request, candidate, retained_tail, thread=tool_thread) if surface is None else None
+    tool_selection = ({"active_loaded_tool_names": selector(tool_thread), "active_tool_selector": selector}
+                      if selector is not None else {"admitted_surface": surface})
     from contextlib import nullcontext
 
     from .run_claim import user_input_turn_gate
@@ -1776,9 +1952,8 @@ def _commit_compact_candidate(
             ),
             expected_generation=request.thread.compact_generation,
             compact_root=_compact_root(request.agent, request.thread.thread_id),
-            active_loaded_tool_names=selector(request.thread),
-            active_tool_selector=selector,
-            baseline_loaded_tool_names=tuple(request.thread.loaded_tool_names),
+            **tool_selection,
+            baseline_loaded_tool_names=tuple(tool_thread.loaded_tool_names),
             **({"expected_message_tail": request.expected_message_tail} if request.expected_message_tail is not None else {}),
             **({"expected_user_activity_generation": request.expected_user_activity_generation,
                 "idle_compact": True}
@@ -1794,6 +1969,7 @@ def _commit_compact_candidate(
         trigger_tokens=request.policy.trigger_tokens,
         compacted=True,
         request_projection=candidate.request_projection,
+        admitted_surface=candidate.admitted_surface,
         recent_operation_evidence=_recent_operation_evidence(
             retained_tail
         ),
@@ -1805,6 +1981,7 @@ def _commit_compact_candidate(
 # 函数用途: 构造 transcript Compact 的工具表 selector，保留尾部与本轮工具来源里用过的工具受保护。
 def _compact_tool_selector(
     request: _CompactRunRequest, candidate: _CompactCandidate, retained_tail: Sequence[MessageLogEntry],
+    *, thread: ConversationThread,
 ) -> Callable[[object], tuple[str, ...]]:
     from functools import partial
 
@@ -1814,7 +1991,7 @@ def _compact_tool_selector(
         return partial(tool_discovery.unchanged_compact_tools, baseline=candidate.kept_loaded_tool_names)
     tool_source = candidate.tool_source
     return tool_discovery.compact_tool_selector(
-        request.thread, request.pending, retained_used_tool_names=(
+        thread, request.pending, retained_used_tool_names=(
             *tool_discovery.recent_used_tool_names_from_messages(retained_tail),
             *tool_discovery.turn_held_tool_names(() if tool_source is None else (
                 *tool_source.source_records, *tool_source.retained_records)),
@@ -1827,11 +2004,30 @@ def _compact_tool_selector(
 #   完整请求时只认已计量的原表。本地估算路径不含工具 schema，两张表计量相同。返回候选的计量、投影与有效工具表即
 #   提交后下一请求的实际材料；超上限、未缩小等仍由候选循环原接受门在 CAS 前拒收。
 # 函数用途: 让接受门、回退择优、容量诊断与 CAS 都按提交后真正发送的工具表判断同一候选。
-def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCandidate) -> _CompactCandidate:
-    from .tool_discovery import admit_compact_tool_table, normalized_loaded_tools
+def _with_admitted_tool_table(
+    request: _CompactRunRequest, candidate: _CompactCandidate, *, readmit: bool = False,
+) -> _CompactCandidate:
+    from .tool_discovery import (
+        admit_effective_compact_tools,
+        compact_admission_thread,
+        normalized_loaded_tools,
+        recent_used_tool_names_from_messages,
+        turn_held_tool_names,
+    )
 
-    selected = _compact_tool_selector(request, candidate, tuple(candidate.retained_tail))(request.thread)
-    baseline = normalized_loaded_tools(getattr(request.thread, "loaded_tool_names", ()))
+    raise_if_compact_interrupted(request.interrupt_check)
+    thread = compact_admission_thread(request.store, request.thread)
+    candidate = replace(candidate, admission_thread=thread, effective_loaded_tool_names=None,
+                        kept_loaded_tool_names=None, admitted_surface=None, headroom=None)
+
+    def selected() -> tuple[str, ...]:
+        return _compact_tool_selector(request, candidate, tuple(candidate.retained_tail), thread=thread)(thread)
+
+    def protected() -> tuple[str, ...]:
+        source = candidate.tool_source
+        return (*recent_used_tool_names_from_messages(candidate.retained_tail),
+                *turn_held_tool_names(() if source is None else (*source.source_records, *source.retained_records)))
+    baseline = normalized_loaded_tools(thread.loaded_tool_names)
 
     def measure(names: tuple[str, ...]) -> tuple[int, object | None] | None:
         if request.request_projector is None:
@@ -1846,15 +2042,33 @@ def _with_admitted_tool_table(request: _CompactRunRequest, candidate: _CompactCa
             provider_compaction=dict(candidate.provider_compaction or {}),
             active_loaded_tool_names=names,
         ))
+        raise_if_compact_interrupted(request.interrupt_check)
         if projection is None or not projection.effective_loaded_tool_names_applied:
             return None
         return calibrated_compact_request_tokens(projection.projected_tokens, request.calibration), projection
 
-    admission = admit_compact_tool_table(
-        selected, baseline, baseline_tokens=candidate.projected_tokens_after,
-        baseline_projection=candidate.request_projection,
-        target_tokens=request.policy.recovery_target_tokens, measure=measure,
+    baseline_tokens, baseline_projection = candidate.projected_tokens_after, candidate.request_projection
+    if readmit or baseline != normalized_loaded_tools(request.thread.loaded_tool_names):
+        current = measure(baseline)
+        if current is None or (getattr(baseline_projection, "wire_view", None) is not None
+                               and getattr(current[1], "wire_view", None) is None):
+            raise CompactSurfaceSupersededError(
+                "COMPACT_REQUEST_PROJECTION_CHANGED：无法计量最新工具展示，候选未提交。"
+                "请在当前工具和授权范围下重新准备请求。",
+                code="COMPACT_REQUEST_PROJECTION_CHANGED",
+            )
+        baseline_tokens, baseline_projection = current
+        candidate = replace(candidate, projected_tokens_after=baseline_tokens, request_projection=baseline_projection)
+    admission = admit_effective_compact_tools(
+        request.agent, thread, baseline_tokens=baseline_tokens,
+        baseline_projection=baseline_projection, target_tokens=request.policy.recovery_target_tokens,
+        ceiling=_compact_request_input_ceiling(request.agent, request.policy), selected=selected,
+        protected=protected, measure=measure,
     )
+    if admission.admitted_surface is not None:
+        return replace(candidate, projected_tokens_after=admission.tokens, request_projection=admission.projection,
+                       effective_loaded_tool_names=admission.loaded_tool_names,
+                       admitted_surface=admission.admitted_surface, headroom=admission.headroom)
     if admission.kept_loaded_tool_names is not None:
         return replace(candidate, kept_loaded_tool_names=admission.kept_loaded_tool_names)
     if admission.loaded_tool_names == baseline:
@@ -2273,10 +2487,17 @@ def _finish_summary(finish: _SummaryFinish, summary: str) -> str:
             # 机械回退也不能丢掉已经花请求换来的图中要点。
             summary = f"{summary}\n\n附件内容要点：\n{finish.media_digest}"
     trailing = _summary_trailing(finish, mechanical)
+    from ..memory_archive.compact_semantic_summary import render_tool_anchors
+
+    redactor = landmark_redactor(finish.agent, finish.call.thread_id)
+    evidence = finish.operation_evidence
+    anchors = render_tool_anchors(evidence.get("observed_tool_paths", [])[-5:], evidence.get("unresolved_tool_outputs", []))
+    if anchors:
+        trailing = f"\n\n{redactor(anchors)}{trailing}"
     options, semantic = landmark_options(finish.agent), semantic_summary_text(summary)
     source = landmark_source(
         finish.previous_summary, finish.foreground_rows,
-        redact=landmark_redactor(finish.agent, finish.call.thread_id),
+        redact=redactor,
     )
     rendered = render_landmarked_summary(semantic, source, options)
     if finish.call.landmark_outcome is not None:
@@ -2572,11 +2793,18 @@ def _merge_compact_operation_evidence(
     operation_count = _nonnegative_int(prior.get("operation_count"))
     counts = _operation_counts(prior.get("counts"))
     events = _operation_events(prior.get("events"))
+    failures = list(prior.get("unresolved_tool_outputs") or [])[-5:]
     for row in rows:
         if row.role != "assistant" or is_audit_background_transcript_entry(row):
             continue
         assistant_message_count += 1
         metadata = row.metadata if isinstance(row.metadata, dict) else {}
+        for item in _terminal_externalized_results(row).values():
+            if isinstance(item, dict) and isinstance(ref := item.get("artifact_ref"), str) and 0 < len(ref) <= 1024 and ref.isprintable():
+                code = item.get("error_code")
+                if isinstance(code, str) and 0 < len(code) <= 128 and code.isprintable():
+                    failures = [entry for entry in failures if isinstance(entry, dict) and entry.get("artifact_ref") != ref]
+                    failures = [*failures, {"artifact_ref": ref, "code": code}][-5:]
         raw = metadata.get("operation_verification")
         if (
             not isinstance(raw, dict)
@@ -2617,6 +2845,7 @@ def _merge_compact_operation_evidence(
         ),
         "events": events,
         "observed_tool_paths": merge_compact_tool_refs(prior.get("observed_tool_paths"), rows),
+        **({"unresolved_tool_outputs": failures} if failures else {}),
     }
 
 

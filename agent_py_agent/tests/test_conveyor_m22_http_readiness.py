@@ -33,7 +33,7 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.settings import AgentConfig
-from agent_py_agent.cli.gateway_process import _build_run_payload, _build_run_state
+from agent_py_agent.cli.gateway_process import _build_run_state
 from agent_py_agent.cli.local_status_payload import _gateway_payload
 from agent_py_agent.cli.local_status_snapshot import read_gateway_status_snapshot
 from agent_py_agent.tests.test_gateway_c_http_wait import request as http_request
@@ -127,7 +127,6 @@ def test_run_state_reflects_live_http_capacities(tmp_path, monkeypatch):
         assert "POST /client/turn-stop" in capacity["stop_lane_routes"]
         assert capacity["gil_enabled"] is getattr(sys, "_is_gil_enabled", lambda: True)()
         assert capacity["free_threaded_build"] is bool(sysconfig.get_config_var("Py_GIL_DISABLED"))
-        assert _build_run_payload(request, 1)["http_capacity"] == capacity
         paths.root.mkdir(exist_ok=True)
         write_pid_record(paths.pid, process_identity=identity, started_at=started_at)
         paths.state.write_text(json.dumps(state))
@@ -145,7 +144,6 @@ def test_run_state_reflects_live_http_capacities(tmp_path, monkeypatch):
     assert service.server is None and listener.fileno() == -1
     assert not listener_thread.is_alive()
     assert _build_run_state(request, 1)["http_capacity"] == {}
-    assert _build_run_payload(request, 1)["http_capacity"] == {}
 
 
 def test_persisted_lane_delay_goes_into_its_request_stages(tmp_path, monkeypatch):

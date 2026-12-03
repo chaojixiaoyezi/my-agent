@@ -8,6 +8,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.json_io import read_json_object_report
+from ..memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_MS
 from .home_indexes import (
     AgentIndexRef,
     RunIndexRef,
@@ -296,7 +297,7 @@ def reconcile_home_index_page(home, *, owner_id: str, apply: bool = False,
         budget = StorageLaneBudget(
             getattr(config, 'retention_scan_slice_entries', 128),
             getattr(config, 'retention_scan_slice_bytes', 8388608),
-            time.monotonic() + getattr(config, 'retention_scan_slice_ms', 25) / 1000,
+            time.monotonic() + getattr(config, 'retention_scan_slice_ms', RETENTION_SCAN_SLICE_MS) / 1000,
         )
     cap = min(limit or budget.max_items or 128, budget.max_items or 128)
     try:

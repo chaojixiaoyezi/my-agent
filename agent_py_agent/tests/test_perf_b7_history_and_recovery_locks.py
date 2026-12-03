@@ -102,33 +102,6 @@ def test_caught_up_append_and_queue_repair_succeed_while_ledger_write_lock_held(
     assert len(repair_files) == 1
 
 
-def test_prepare_gateway_history_index_succeeds_while_ledger_write_lock_held(tmp_path):
-    store = ConversationStore(tmp_path / "conversations")
-    thread = store.threads.create()
-    agent = SimpleNamespace(conversation_store=store)
-    store.messages.append({
-        "thread_id": thread.thread_id,
-        "role": "user",
-        "content": "seed",
-        "metadata": {"gateway_request_id": "req-seed"},
-    })
-    ledger = GatewayHistoryLedger(store)
-    with ledger.connection() as conn:
-        assert ledger.catch_up(conn, thread.thread_id)
-
-    with closing(sqlite3.connect(ledger.path, timeout=0.05)) as holder:
-        holder.execute("BEGIN IMMEDIATE")
-        try:
-            t0 = time.monotonic()
-            request_history.prepare_gateway_history_index(
-                agent, {}, SimpleNamespace(thread_id=thread.thread_id),
-            )
-            assert time.monotonic() - t0 < 0.5
-        finally:
-            holder.rollback()
-            _retire_parked(ledger.path)
-
-
 def test_concurrent_appends_on_8_threads_release_ledger_lock_before_message_append(tmp_path, monkeypatch):
     store = ConversationStore(tmp_path / "conversations")
     threads = [store.threads.create().thread_id for _ in range(8)]

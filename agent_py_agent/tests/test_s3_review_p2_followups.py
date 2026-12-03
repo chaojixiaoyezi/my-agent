@@ -10,6 +10,7 @@
 """
 from __future__ import annotations
 
+import os
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -67,18 +68,29 @@ def test_before_connect_runs_after_admission(tmp_path, monkeypatch):
 def test_run_list_projection_takes_its_fd_snapshot_after_admission(tmp_path, monkeypatch):
     order = []
     _admission_order(monkeypatch, order)
-    real = run_list_index._regular_fds
+    real_witness = run_list_index.lowest_free_descriptor
+    real_connect = sqlite3.connect
 
-    def regular_fds():
-        order.append("fds")
-        return real()
+    def observe_fd_witness():
+        order.append("witness")
+        return real_witness()
 
-    monkeypatch.setattr(run_list_index, "_regular_fds", regular_fds)
+    def connect(target, **options):
+        order.append("connect")
+        return real_connect(target, **options)
+
+    monkeypatch.setattr(run_list_index, "lowest_free_descriptor", observe_fd_witness)
+    monkeypatch.setattr(sqlite3, "connect", connect)
     owner = tmp_path / "owner"
     owner.mkdir(mode=0o700)
     with run_list_index.index_connection(owner, "runs.sqlite3"):
         pass
-    assert order == ["admitted", "fds", "fds"]
+    assert order[0] == "admitted" and order[-1] == "connect"
+    witnesses = order[1:-1]
+    if os.name == "posix":
+        assert witnesses and all(item == "witness" for item in witnesses)
+    else:
+        assert not witnesses
 
 
 # D-P2-3

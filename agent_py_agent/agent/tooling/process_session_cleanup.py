@@ -550,6 +550,13 @@ def _terminate_frozen_instances(
         receipt = terminate_process_tree(
             pid, process, expected_birth_token=birth, grace_seconds=0.5,
         )
+        if process is not None and receipt.confirmed and process.poll() is None:
+            # 进程树观察可能先看到退出；只有 Popen 已回收才核销本宿主实例。
+            receipt = ProcessTerminationReceipt(
+                'leader_reap_unconfirmed', False, None, receipt.observed_processes, (int(pid),),
+                tree_observation_complete=receipt.tree_observation_complete,
+                unresolved_instances=({'pid': int(pid), 'birth_token': str(birth)},),
+            )
         receipts.append(receipt)
         targets.append("host" if pid_key == "pid" else "child")
         for item in receipt.unresolved_instances:

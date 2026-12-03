@@ -266,12 +266,13 @@ def test_empty_transcript_overflow_compacts_active_turn_before_reprepare(
         response = original_http(request)
         if events and events[-1] == "active-summary":
             handoff = (
-                "[compact-live-handoff.v1]\n"
-                "current_progress: 已完整读取并核对材料文件，正在整理阶段结果。\n"
-                "user_constraints: 保持既定任务范围与输出要求，只汇报已核对事实。\n"
-                "completed: 当前批次材料文件已通过 read_file 完整读取。\n"
-                "failures: 本轮没有工具失败。\n"
-                "unresolved: 继续读取下一项材料并形成结论。\n"
+                "[compact-live-handoff.v2]\n"
+                "user_requirements: 保持既定任务范围与输出要求，只汇报已核对事实。\n"
+                "key_files: none\n"
+                "verified_results: 当前批次材料文件已通过 read_file 完整读取。\n"
+                "errors_and_side_effects: 本轮没有工具失败。\n"
+                "pending_user_requests: 继续读取下一项材料并形成结论。\n"
+                "current_work: 已完整读取并核对材料文件，正在整理阶段结果。\n"
                 "next_step: 依据本摘要读取下一项材料并完成整理。"
             )
             if "system" in request.payload:

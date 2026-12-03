@@ -3,10 +3,13 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import math
+import os
 import threading
 from collections import deque
+from contextlib import ExitStack
 
 from .errors import HostAPIError
 from .schemas import canonical_json, validate_request_event
@@ -121,17 +124,6 @@ class RequestEventBuffer:
             self._pending.clear()
 
 
-# LLM: 若当前线程绑定了流订阅停止事件则可中断等待，否则普通睡眠0.25秒。
-# 函数用途: 空闲轮询等待并在订阅关闭时立即唤醒。
-def _wait_stream_idle() -> None:
-    import time
-    stop = getattr(threading.current_thread(), "_plugin_stream_stop", None)
-    if stop is not None:
-        stop.wait(0.25)
-    else:
-        time.sleep(0.25)
-
-
 # LLM: 检查当前流生产线程是否已收到订阅关闭信号。
 # 函数用途: 判断SSE流订阅是否已停止。
 def _stream_stopped() -> bool:
@@ -154,32 +146,48 @@ def request_events(conversation, authorized):
     token = authorized.call.payload.get("event_cursor")
     filters = {"channel": "stream"}
     position = thaw(domain.codec.decode(authorized, token, filters).position) if token else {}
-    while not _stream_stopped():
-        context = read_context(authorized)
-        facts = domain.facts(authorized, context, paths, store)
-        if position.get("terminal"):
-            return
-        event = _next_request_event(paths, store, facts, position)
-        if event is None:
-            _wait_stream_idle()
-            continue
-        kind, data, stamp = event
-        sequence = position.get("sequence", 0) + 1
-        position["sequence"] = sequence
-        event_id = domain.codec.encode(authorized, facts["request_id"], position, filters)
-        read_context(authorized)
-        yield validate_request_event({"event_id": event_id, "sequence": sequence,
-                                      "kind": kind, "created_at": stamp, "data": data})
+    from ..gateway_parts.request_event_hub import hub_for_paths
+
+    request_id = authorized.call.payload["request_id"]
+    progress_reader = RequestProgressReader(paths, request_id)
+    hub = hub_for_paths(paths)
+    wake = getattr(threading.current_thread(), "_plugin_stream_wake", None) or threading.Event()
+    delay = (hub.fallback_poll_seconds if hub is not None else None) or 0.25
+    with ExitStack() as stack:
+        subscription = hub.subscribe(("request", request_id), wake_event=wake) if hub is not None else None
+        if subscription is not None:
+            stack.callback(subscription.close)
+        while not _stream_stopped():
+            # 已脱离的订阅没有通知可确认。回到限频核读，防止闭合的 Event 空转。
+            if subscription is None or (wake.is_set() and not subscription.read()):
+                wake.clear()
+            context = read_context(authorized)
+            facts = domain.facts(authorized, context, paths, store)
+            if position.get("terminal"):
+                return
+            prior_offset = position.get("progress", {}).get("offset", 0)
+            event = _next_request_event(paths, store, facts, position, progress_reader=progress_reader)
+            if event is None:
+                if position["progress"].get("offset", 0) == prior_offset and not _stream_stopped():
+                    wake.wait(delay)
+                continue
+            kind, data, stamp = event
+            sequence = position.get("sequence", 0) + 1
+            position["sequence"] = sequence
+            event_id = domain.codec.encode(authorized, facts["request_id"], position, filters)
+            read_context(authorized)
+            yield validate_request_event({"event_id": event_id, "sequence": sequence,
+                                          "kind": kind, "created_at": stamp, "data": data})
 
 
 # LLM: 顺序固定为原过程→最终消息→规范终态；空闲不推进sequence，续读位置只在原MAC内保存。
 # 函数用途: 选择下一条公开事件并推进其准确字节位置，不用多层分支拼状态。
-def _next_request_event(paths, store, facts, position):
+def _next_request_event(paths, store, facts, position, *, progress_reader=None):
     from datetime import datetime, timezone
 
     from .requests import request_replies
 
-    progress, saved, pending = request_progress(paths, facts, position.get("progress", {}))
+    progress, saved, pending = request_progress(paths, facts, position.get("progress", {}), reader=progress_reader)
     position["progress"] = saved
     if progress or pending:
         return progress
@@ -249,26 +257,142 @@ def _progress_event(row, request_id, offset):
     return None
 
 
-# LLM: chunk只是展示原账；完整旧前缀常量内存校hash，每次读1MiB窗口，分片还绑定当前完整行；终态坏尾显式失败。
-# 函数用途: 从原流取下一条有界事件，支持超过4MiB的长请求，不建立第二事件账。
-def request_progress(paths, facts, position):
+class _ProgressReadRace(OSError):
+    """原进度在读片内变化，丢弃本次页并保留原游标。"""
+
+
+class RequestProgressReader:
+    """单次订阅保留已核验前缀、滚动摘要和一页预读。"""
+
+    def __init__(self, paths, request_id):
+        from ..gateway_parts.paths import gateway_chunk_path
+        from ..gateway_parts.progress_reader import SealedProgressSnapshot
+
+        self._paths = paths
+        self._request_id = request_id
+        self._sealed = SealedProgressSnapshot()
+        self._chunk_path = gateway_chunk_path(paths, request_id)
+        self._stamp = None
+        self._identity = None
+        self._generation = None
+        self._observed_size = 0
+        self._position = None
+        self._prefix = hashlib.sha256()
+        self._raw = b""
+        self._page_start = 0
+
+    def window(self, position):
+        from ..gateway_parts.progress_reader import open_request_progress
+
+        offset = position.get("offset", 0)
+        if type(offset) is not int or offset < 0:
+            raise HostAPIError("CURSOR_EXPIRED", 410)
+        for _ in range(2):
+            try:
+                with open_request_progress(self._paths, self._request_id, strict=True, snapshot=self._sealed) as source:
+                    if source is None:
+                        return None
+                    return self._read_window(source, offset, position)
+            except _ProgressReadRace:
+                continue
+            except OSError:
+                raise HostAPIError("STORE_UNAVAILABLE", 503) from None
+        raise _ProgressReadRace()
+
+    def _read_window(self, source, offset, position):
+        from ..gateway_parts.progress_reader import progress_append_generation
+        from ..gateway_parts.stream_writer import chunk_file_stamp
+
+        sealed = isinstance(source, io.BytesIO)
+        if sealed:
+            size = source.seek(0, os.SEEK_END)
+            stamp = self._sealed.record[1] if self._sealed.record is not None else None
+            identity = None
+        else:
+            info = os.fstat(source.fileno())
+            size = info.st_size
+            stamp = chunk_file_stamp(source.fileno(), info)
+            identity = (info.st_dev, info.st_ino)
+        if offset > size or self._identity is not None and identity is not None and (
+            identity != self._identity or size < self._observed_size
+        ):
+            raise HostAPIError("CURSOR_EXPIRED", 410)
+
+        stable = stamp is not None and stamp == self._stamp
+        generation = self._generation if stable else None
+        if not stable and identity is not None:
+            generation = progress_append_generation(self._chunk_path, stamp)
+            if size > self._observed_size and identity == self._identity:
+                stable = generation is not None and generation == self._generation
+        if stable and position == self._position:
+            prefix = self._prefix.copy()
+            raw, start = self._raw, offset - self._page_start
+            # 页内逐行消费，只有当前页缺整行且原源仍有字节时才补读。
+            if raw.find(b"\n", start) < 0 and self._page_start + len(raw) < size:
+                source.seek(self._page_start + len(raw))
+                tail = raw[start:]
+                raw = tail + source.read(min(1024 * 1024 - len(tail), size - source.tell()))
+                start = 0
+        else:
+            source.seek(0)
+            prefix, remaining = hashlib.sha256(), offset
+            while remaining:
+                block = source.read(min(65536, remaining))
+                if not block:
+                    raise _ProgressReadRace()
+                prefix.update(block)
+                remaining -= len(block)
+            raw, start = source.read(min(1024 * 1024, size - offset)), 0
+        if not sealed:
+            after = os.fstat(source.fileno())
+            if after.st_nlink > 1:
+                raise HostAPIError("CURSOR_EXPIRED", 410)
+            after_stamp = chunk_file_stamp(source.fileno(), after)
+            if (after.st_size, after.st_mtime_ns, after_stamp) != (size, info.st_mtime_ns, stamp):
+                if (after.st_size <= size or generation is None
+                        or progress_append_generation(self._chunk_path, after_stamp) != generation):
+                    raise _ProgressReadRace()
+        if position.get("sha256", hashlib.sha256(b"").hexdigest()) != prefix.hexdigest():
+            raise HostAPIError("CURSOR_EXPIRED", 410)
+        self._stamp, self._identity, self._observed_size = stamp, identity, size
+        self._generation = generation
+        self._raw, self._page_start = raw, offset - start
+        return raw, start, prefix, self._page_start + len(raw) == size
+
+    def save(self, prefix, offset, content_offset, line_hash):
+        position = {"offset": offset, "sha256": prefix.hexdigest(), "content_offset": content_offset}
+        if content_offset:
+            position["line_sha256"] = line_hash
+        self._prefix, self._position = prefix, position.copy()
+        return position
+
+
+# LLM: 已签字节前缀只在冷游标或源变动时重读；一个未完成文本分片仍绑定当前完整行。
+# 函数用途: 从原流取下一条有界事件，支持跨页且不写第二事件账。
+def request_progress(paths, facts, position, *, reader=None):
     base, content_offset = position.get("offset", 0), position.get("content_offset", 0)
     if type(content_offset) is not int or content_offset < 0:
         raise HostAPIError("CURSOR_EXPIRED", 410)
-    raw, prefix, eof = _progress_window(paths, facts["request_id"], position)
-    if raw is None:
+    reader = reader if reader is not None else RequestProgressReader(paths, facts["request_id"])
+    try:
+        window = reader.window(position)
+    except _ProgressReadRace:
+        return None, position, True
+    if window is None:
         if (base or content_offset) and facts.get("terminal") is not None:
             raise HostAPIError("CURSOR_EXPIRED", 410)
         return None, position, bool(base or content_offset)
-    offset, line_hash = 0, None
+    raw, start, prefix, eof = window
+    offset = start
     for _ in range(64):
         end = raw.find(b"\n", offset)
         if end < 0:
             break
-        line_hash = hashlib.sha256(raw[offset:end]).hexdigest()
+        line = raw[offset:end]
+        line_hash = hashlib.sha256(line).hexdigest()
         if content_offset and position.get("line_sha256") != line_hash:
             raise HostAPIError("CURSOR_EXPIRED", 410)
-        event = _parse_progress(raw[offset:end], facts["request_id"], base + offset)
+        event = _parse_progress(line, facts["request_id"], base + offset - start)
         next_offset = end + 1
         if event and event[0] == "assistant_delta":
             encoded = event[1]["text"].encode("utf-8")
@@ -281,56 +405,19 @@ def request_progress(paths, facts, position):
                 next_offset = offset
             else:
                 content_offset = 0
+        prefix.update(raw[offset:next_offset])
         offset = next_offset
-        saved = _progress_position(prefix, raw, base, offset, content_offset, line_hash)
         if event:
+            saved = reader.save(prefix, base + offset - start, content_offset, line_hash)
             return event, saved, not eof or offset < len(raw)
     if content_offset:
         raise HostAPIError("CURSOR_EXPIRED", 410)
-    if offset == 0 and not eof:
+    if offset == start and not eof:
         raise HostAPIError("PAYLOAD_TOO_LARGE", 413)
     if eof and offset < len(raw) and raw.find(b"\n", offset) < 0 and facts.get("terminal") is not None:
         raise HostAPIError("STORE_UNAVAILABLE", 503)
-    saved = _progress_position(prefix, raw, base, offset, 0, None)
+    saved = reader.save(prefix, base + offset - start, 0, None)
     return None, saved, not eof or offset < len(raw)
-
-
-def _progress_window(paths, request_id, position):
-    """按已鉴权原流的字节游标读取松散或已封存的进度。"""
-    import io
-    import os
-
-    from ..gateway_parts.progress_reader import open_request_progress
-
-    offset = position.get("offset", 0)
-    if type(offset) is not int or offset < 0:
-        raise HostAPIError("CURSOR_EXPIRED", 410)
-    try:
-        with open_request_progress(paths, request_id, strict=True) as reader:
-            if reader is None:
-                return None, None, True
-            size = reader.seek(0, os.SEEK_END)
-            if offset > size:
-                raise HostAPIError("CURSOR_EXPIRED", 410)
-            reader.seek(0)
-            prefix, remaining = hashlib.sha256(), offset
-            while remaining:
-                block = reader.read(min(65536, remaining))
-                if not block:
-                    raise HostAPIError("CURSOR_EXPIRED", 410)
-                prefix.update(block)
-                remaining -= len(block)
-            if position.get("sha256", hashlib.sha256(b"").hexdigest()) != prefix.hexdigest():
-                raise HostAPIError("CURSOR_EXPIRED", 410)
-            raw = reader.read(min(1024 * 1024, size - offset))
-            if not isinstance(reader, io.BytesIO):
-                after = os.fstat(reader.fileno())
-                # 封存删名后，原 FD 仍绑定已鉴权的同一普通文件。
-                if after.st_nlink > 1 or after.st_size < size:
-                    raise HostAPIError("CURSOR_EXPIRED", 410)
-            return raw, prefix, offset + len(raw) == size
-    except OSError:
-        raise HostAPIError("STORE_UNAVAILABLE", 503) from None
 
 
 # LLM: 任意坏JSON或深层递归都映射成安全存储错误；原始字段不能进入异常消息。
@@ -343,15 +430,6 @@ def _parse_progress(raw, request_id, offset):
         return _progress_event(row, request_id, offset)
     except (ValueError, TypeError, OverflowError, OSError, RecursionError):
         raise HostAPIError("STORE_UNAVAILABLE", 503) from None
-
-
-# LLM: 旧前缀与分片中整行分别签入原MAC；digest对象仅是本次局部计算，不另建运行缓存或持久状态。
-# 函数用途: 生成完整消费或当前分片的准确续读位置。
-def _progress_position(prefix, raw, base, offset, content_offset, line_hash):
-    current = prefix.copy()
-    current.update(raw[:offset])
-    return {"offset": base + offset, "sha256": current.hexdigest(), "content_offset": content_offset,
-            **({"line_sha256": line_hash} if content_offset else {})}
 
 
 # LLM: 展示原账也不能接受重复键隐藏原始kind或身份；不从JSON值获取执行权。

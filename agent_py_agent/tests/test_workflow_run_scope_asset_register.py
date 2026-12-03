@@ -6,6 +6,7 @@ import http.client
 
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
+from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.cli.chat_client_context import (
     _gateway_request_identity,
     owner_identity_from_config,
@@ -50,7 +51,7 @@ def _download(gateway, artifact_id, version_ref):
 
 def test_space_run_artifact_reads_and_registers_in_its_frozen_space(native):  # noqa: F811
     _, agent = native
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('pack', 'script', 'pack'), _SCRIPT)
     space = ok(native, 'spaces.create', {'name': 'run-scope-assets'}, idempotency_key='l12-space-create-0001')['space_id']
     ok(native, 'workflows.create', _flow('l12-space', {'scope_mode': 'spaces', 'space_ids': [space]}),
@@ -77,7 +78,7 @@ def test_space_run_artifact_reads_and_registers_in_its_frozen_space(native):  # 
 
 def test_owner_level_run_without_business_context_stays_unregistrable(native):  # noqa: F811
     _, agent = native
-    agent.business_host_ports_enabled = True
+    wire_business_host_ports(agent)
     ScriptStore(agent.home_paths.owner_home_dir).save_script(AssetDescriptor('pack', 'script', 'pack'), _SCRIPT)
     space = ok(native, 'spaces.create', {'name': 'owner-level'}, idempotency_key='l12-space-create-0003')['space_id']
     ok(native, 'workflows.create', _flow('l12-owner'), idempotency_key='l12-owner-flow-00001')

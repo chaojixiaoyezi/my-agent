@@ -93,7 +93,10 @@ from .model.context_pressure import (
 from .model.im_wait_activity import model_wait_activity
 from .native_tool_protocol import (
     model_turn_tool_choice,
+    native_schema_request_scope,
     native_tool_use_active,
+    remember_native_schema_presentation,
+    resolve_native_tool_surface,
     resolve_native_tools,
 )
 from .runner.stage_trace import (
@@ -343,7 +346,11 @@ def generate_model_response(request: ModelGenerateParams):
 
 
 def generate_model_response_steps(request: ModelGenerateParams, *, park: bool = True):
+    with native_schema_request_scope(request.agent, request.params):
+        return (yield from _generate_model_response_steps(request, park=park))
 
+
+def _generate_model_response_steps(request: ModelGenerateParams, *, park: bool):
     raise_if_cancelled()
     if is_interrupted():
         raise InterruptedError("model generation interrupted")
@@ -734,6 +741,27 @@ def _generate_or_recover_context_pressure_steps(
     except Exception as exc:
         record_model_call_failed(state.ledger, state.call_id, exc)
         publish_model_metrics(request.agent, request.params, pending=False)
+        retry_request = _reload_request_for_off_list_rejection(request, state, exc)
+        while retry_request is not None:
+            retry_request = _freeze_model_request_budget(retry_request)
+            preflight = preflight_context_pressure_response(retry_request)
+            if preflight:
+                return preflight, state
+            retry_state = _start_model_generation(retry_request)
+            try:
+                response = yield from _generate_with_wall_timeout_steps(
+                    retry_request, retry_state, retry_state.first_token_timeout_seconds, park=park,
+                )
+            except Exception as retry_exc:
+                record_model_call_failed(retry_state.ledger, retry_state.call_id, retry_exc)
+                publish_model_metrics(request.agent, request.params, pending=False)
+                next_request = _reload_request_for_off_list_rejection(retry_request, retry_state, retry_exc)
+                if next_request is None:
+                    _trace_model_failure(retry_request, retry_exc)
+                    raise
+                retry_request = next_request
+                continue
+            return response, retry_state
         if is_context_window_error(exc):
             return (
                 context_pressure_response(
@@ -746,6 +774,49 @@ def _generate_or_recover_context_pressure_steps(
             )
         _trace_model_failure(request, exc)
         raise
+
+
+def _reload_request_for_off_list_rejection(
+    request: ModelGenerateParams, state: _ModelGenerationState, exc: BaseException,
+) -> ModelGenerateParams | None:
+    """仅对确已内联且未执行的脱表工具，各补表一次并重发模型请求。"""
+    from ..backends.base import ProviderOffListToolRejected
+
+    if not isinstance(exc, ProviderOffListToolRejected) or exc.side_effect_state != "not_started":
+        return None
+    live = request.params.live_archive_state
+    name = exc.tool_name
+    if (not isinstance(live, dict) or name not in live.get("inline_discovered_tools", ())
+            or name in live.get("native_schema_reloaded_tools", ())
+            or any(tool.get("name") == name for tool in state.tools or ())):
+        return None
+    for row in request.params.archive_tool_calls:
+        if not isinstance(row, dict) or (row.get("tool_name") or row.get("tool")) != name:
+            continue
+        if row.get("handler_executed") is not False or row.get("effect_outcome") != "not_started":
+            return None
+    raise_if_cancelled()
+    _check_runner_model_admission(request._runner_admission)
+    if is_interrupted():
+        return None
+
+    from ..conversation.tool_discovery import record_session_discovered_tools
+    from ._tool_loop_service import _activate_loop_tool_names
+    from .runtime.capability_refresh import refresh_subagent_capabilities
+
+    # 拒绝可能在临时授权撤销或到期后才回来，沿原能力入口重新核对本工具。
+    params = refresh_subagent_capabilities(request.agent, request.params, tool_name=name)
+    snapshot = params.tool_runtime_snapshot
+    runtime = snapshot.runtime(name) if snapshot is not None else None
+    allowed = params.allowed_tools
+    if (runtime is None or not runtime.availability.available or not runtime.exposure.model_visible
+            or (allowed is not None and name not in allowed)
+            or (snapshot.allowed_tools is not None and name not in snapshot.allowed_tools)):
+        return None
+    record_session_discovered_tools(request.agent, (name,), params=params, native=True)
+    live.setdefault("native_schema_reloaded_tools", set()).add(name)
+    _activate_loop_tool_names(params, (name,))
+    return replace(request, params=params) if params is not request.params else request
 
 
 # LLM: 物理超时重试与模型轮共用guidance投递判据；保留当前IR配对、调用次数和原物理账本，不移动pre-I/O提交边。
@@ -924,7 +995,9 @@ def _start_model_generation(request: ModelGenerateParams) -> _ModelGenerationSta
             stream_kind="output",
         ),
     )
-    tools = resolve_native_tools(request.agent, request.params)
+    surface = resolve_native_tool_surface(request.agent, request.params)
+    tools = (surface.materialize() or None) if surface is not None else None
+    remember_native_schema_presentation(request.params, surface)
     tool_choice = model_turn_tool_choice(request.params, tools)
     _remember_model_turn_tool_choice(request.params, tool_choice)
     return _ModelGenerationState(
@@ -1998,15 +2071,14 @@ def _register_call_before_send(backend, prompt: str, state: _ModelGenerationStat
         raise ModelCallAbandonedError(state.call_id)
 
 
-# LLM: 发出前三步（子代理业务请求标记、发送前钩子、插话提交）保持原顺序，插话提交仍是网络 I/O 前最后一条本地语句，
-#   失败即 provider I/O 未开始；只在 _CallLiveness 复核通过时被调用。
-# 函数用途: 在真正发出请求前完成本次调用的登记与插话提交。
+# Gateway 在自己的采用事务前验证候选，child 在写 submitted 前验证。两者最后仍以实际 kwargs 核验。
 def _mark_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
 
     # 受管原代次在任何登记/插话提交前复核；失效时provider I/O未开始。
     require_agent_managed_owner_generation(state.agent, "model_generation")
-    model_selection.mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
     before_model_request_send(backend, prompt, state)
+    verify_compact_before_send(backend, prompt, state)
+    model_selection.mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
     mark_injected_turn_input_submitted(state.agent, state.params, provider_call_id=state.call_id)
 
 
@@ -2220,6 +2292,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     # S3-3：模型等待期间不占本线程作用域缓存的空闲 SQLite 连接；流式回调里的写入照常按需重开。
     release_idle_scope_connections()
     try:
+        _verify_committed_compact_tool_wire(backend, prompt, state, kwargs)
         result = backend.generate(prompt, **kwargs)
     except ProviderTimeoutError as exc:
         if exc.stage != "wall_clock" and workflow_provider_remaining(getattr(state, "params", None)) == 0:
@@ -2234,6 +2307,46 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     if not isinstance(liveness, _CallLiveness) or liveness._stop_fence is None or liveness.accepting():
         remember_model_call(getattr(state, "params", None), result, kwargs)
     return result
+
+
+def verify_compact_before_send(backend, prompt, state, *, project_candidate=False):
+    """提交首请求或采用意图前复核；最后一次物理发送仍用实际 kwargs 独立核验。"""
+    from ..conversation.tool_discovery import committed_compact_proof
+
+    proof = committed_compact_proof(state.params)
+    if proof is None and not project_candidate:
+        return None
+    choice = (state.tool_choice or ToolChoice.auto()) if state.tools is not None else None
+    options = _provider_request_options(backend, state, forced=choice is not None and choice.mode != "auto")
+    if proof is None:
+        from .tool_request_projection import ToolLoopRequestProjection, bind_native_request_wire
+
+        projection = ToolLoopRequestProjection("ready", provider_prompt=prompt, system_instruction=state.system_instruction,
+                                               messages=state.messages, tools=state.tools, tool_choice=choice)
+        return bind_native_request_wire(state.agent, state.params, projection, request_options=options).wire_view
+    return _verify_committed_compact_tool_wire(backend, prompt, state, {
+        "tools": state.tools, "tool_choice": choice, "messages": state.messages, "request_options": options,
+    }, consume=False)
+
+
+def _verify_committed_compact_tool_wire(backend, prompt, state, kwargs, *, consume=True):
+    from ..backends.base import native_request_wire_view
+    from ..conversation.tool_discovery import (
+        committed_compact_proof,
+        verify_committed_compact_projection,
+    )
+    from .tool_request_projection import ToolLoopRequestProjection
+
+    if committed_compact_proof(state.params) is None:
+        return None
+    wire = native_request_wire_view(
+        backend, prompt, tools=kwargs.get("tools"), tool_choice=kwargs.get("tool_choice"),
+        messages=kwargs.get("messages"), request_options=kwargs.get("request_options"),
+    )
+    projection = ToolLoopRequestProjection("ready", provider_prompt=prompt, system_instruction=state.system_instruction,
+                                           messages=kwargs.get("messages"), wire_view=wire)
+    verify_committed_compact_projection(state.agent, state.params, projection, consume=consume)
+    return wire
 
 
 # LLM: 覆盖的清除不在物理调用层：每次物理尝试都清会让超时重试丢档、并误伤共享参数的其它用途

@@ -6,10 +6,23 @@ from __future__ import annotations
 
 """Run-fixed tool protocol capability, selection and provider schema surface."""
 
+from collections.abc import Iterator
+from contextlib import AbstractContextManager, contextmanager
+from contextvars import ContextVar
 from copy import deepcopy
+from dataclasses import dataclass, field, replace
+from threading import Lock
 from typing import Any
 
+from ..backends.native_schema_presentation import NativeSchemaPresentation, render_presented_tool
+from ..tooling.models import ToolModelSpec, ToolRuntimeSnapshot
 from ..tooling.runtime_contracts import ProviderToolCapability, ToolChoice, ToolProtocolSnapshot
+from ..tooling.schema_detail import (
+    schema_detail_can_read,
+    schema_detail_page_budget,
+    schema_detail_source_available,
+    schema_presentation_scope,
+)
 
 _NATIVE_PROTOCOL = "native"
 
@@ -24,7 +37,9 @@ class ToolProtocolSelectionError(RuntimeError):
 #   探测期间绑定探测记账 scope（账本 + 请求身份），让真实探测请求计入 model_usage；缓存命中时不会进入
 #   http 探测循环，因此不会虚增记录。request_id 为空时探测只按 run_id 归属，仍能进 run 累计。
 # 函数用途: 在 run 开始前冻结一次工具协议快照；模型不支持原生 tool_use 就报错，不做文本降级。
-def select_tool_protocol(agent: object, *, run_id: str, request_id: str = "") -> ToolProtocolSnapshot:
+def select_tool_protocol(
+    agent: object, *, run_id: str, request_id: str = "", runtime_snapshot: ToolRuntimeSnapshot | None = None,
+) -> ToolProtocolSnapshot:
     """Probe once before the run; native is the only supported protocol."""
 
     config = getattr(agent, "config", None)
@@ -52,7 +67,13 @@ def select_tool_protocol(agent: object, *, run_id: str, request_id: str = "") ->
                                      thinking_disabled=disabled, reasoning_effort=effort)
         freeze = getattr(type(backend), "probe_tool_protocol_snapshot", None)
         with probe_accounting_scope(scope):
-            capability = freeze(backend, run_id=run_id) if callable(freeze) else probe()
+            if callable(freeze):
+                if runtime_snapshot is not None and schema_detail_can_read(runtime_snapshot):
+                    capability = freeze(backend, run_id=run_id, verify_schema=True)
+                else:
+                    capability = freeze(backend, run_id=run_id)
+            else:
+                capability = probe()
         if isinstance(capability, ToolProtocolSnapshot):
             return capability
     else:
@@ -104,14 +125,158 @@ def model_turn_tool_choice(params: object, tools: list[dict] | None) -> ToolChoi
     return candidate if isinstance(candidate, ToolChoice) else ToolChoice.auto("ordinary_tool_turn")
 
 
+@dataclass(frozen=True, slots=True)
+class _SchemaRequestSettings:
+    catalog_mode: str
+    pin_enabled: bool
+    page_bytes: int
+
+
+_REQUEST_SCHEMA_SETTINGS: ContextVar[tuple[object, object, _SchemaRequestSettings] | None] = ContextVar(
+    "native_schema_request_settings", default=None,
+)
+
+
+def _live_schema_settings(agent: object) -> _SchemaRequestSettings:
+    config = getattr(agent, "config", None)
+    registry = getattr(agent, "tools", None)
+    return _SchemaRequestSettings(
+        getattr(config, "tool_catalog_mode", getattr(registry, "catalog_mode", "")),
+        getattr(config, "tool_discovery_cache_pin_enabled", False) is True,
+        schema_detail_page_budget(config),
+    )
+
+
+@contextmanager
+def native_schema_request_scope(agent: object, params: object) -> Iterator[None]:
+    """本次请求的发送、重试与估算共用同一展示配置；后续逻辑请求重新读取。"""
+    if _scoped_schema_settings(agent, params) is not None:
+        yield
+        return
+    identity = _schema_request_identity(params)
+    token = _REQUEST_SCHEMA_SETTINGS.set((agent, identity, _live_schema_settings(agent)))
+    try:
+        yield
+    finally:
+        _REQUEST_SCHEMA_SETTINGS.reset(token)
+
+
+def _schema_request_identity(params: object) -> object:
+    run_id = getattr(params, "run_id", None)
+    request_id = getattr(params, "request_id", None)
+    if run_id and request_id:
+        return (run_id, request_id, getattr(params, "attempt_id", None))
+    memo = getattr(params, "_native_tools_memo", None)
+    return memo if isinstance(memo, dict) else params
+
+
+def _scoped_schema_settings(agent: object, params: object) -> _SchemaRequestSettings | None:
+    active = _REQUEST_SCHEMA_SETTINGS.get()
+    if active is None or active[0] is not agent:
+        return None
+    identity = _schema_request_identity(params)
+    if active[1] is identity or (isinstance(identity, tuple) and active[1] == identity):
+        return active[2]
+    return None
+
+
+def effective_native_schema_settings(agent: object, params: object) -> _SchemaRequestSettings:
+    """读取本逻辑请求冻结的展示配置，未进入请求时直接读当前值。"""
+    return _scoped_schema_settings(agent, params) or _live_schema_settings(agent)
+
+
+def native_schema_presentation(agent: object, params: object) -> NativeSchemaPresentation:
+    """基于本次调用的冻结协议与当前授权，选定浅表、详情和脱表内联能力。"""
+    protocol = getattr(params, "tool_protocol_snapshot", None)
+    if not isinstance(protocol, ToolProtocolSnapshot) or protocol.source_protocol != _NATIVE_PROTOCOL:
+        return NativeSchemaPresentation()
+    capability = protocol.capability
+    dialect = capability.schema_dialect
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    if not isinstance(snapshot, ToolRuntimeSnapshot) or not schema_detail_can_read(
+        snapshot, getattr(params, "allowed_tools", None),
+    ):
+        return NativeSchemaPresentation(dialect, capability.strict_schema)
+
+    configured = effective_native_schema_settings(agent, params)
+    page_bytes = configured.page_bytes
+    choice = model_turn_tool_choice(params, None)
+    if choice.mode != "auto" and not (choice.mode == "specific" and choice.tool_name == "tool_search"):
+        page_bytes = 0
+    backend = getattr(agent, "backend", None)
+    shallow = bool(configured.catalog_mode == "compact" and page_bytes and dialect in {"messages", "chat"}
+                   and dialect == getattr(backend, "native_schema_dialect", "")
+                   and not capability.strict_schema and capability.shallow_schema == "supported")
+    current_evidence = getattr(backend, "native_schema_evidence_is_current", None)
+    if shallow and callable(current_evidence):
+        shallow = current_evidence(capability)
+    return NativeSchemaPresentation(dialect, capability.strict_schema, shallow,
+                                    shallow and configured.pin_enabled and capability.off_list_calls == "supported", page_bytes)
+
+
+def remember_native_schema_presentation(params: object, surface: NativeToolSurface | None) -> None:
+    memo = getattr(params, "_native_tools_memo", None)
+    state = getattr(params, "live_archive_state", None)
+    turn_id = state.get("_current_model_turn_id") if isinstance(state, dict) else None
+    if isinstance(memo, dict) and turn_id and surface is not None:
+        memo["sent_presentation"] = (turn_id, getattr(params, "tool_protocol_snapshot", None), surface)
+
+
+def native_tool_presentation_scope(
+    agent: object, params: object, *, turn_id: str | None = None,
+) -> AbstractContextManager[None]:
+    """把发送端选定的展示合同传给当前 scoped tool_search，不更改其授权。"""
+    snapshot = getattr(params, "tool_runtime_snapshot", None)
+    memo = getattr(params, "_native_tools_memo", None)
+    sent = memo.get("sent_presentation") if turn_id and isinstance(memo, dict) else None
+    if (sent is not None and sent[0] == turn_id and sent[1] is getattr(params, "tool_protocol_snapshot", None)
+            and sent[2]._snapshot is snapshot and schema_detail_can_read(snapshot, getattr(params, "allowed_tools", None))):
+        presentation = sent[2].presentation
+        current_evidence = getattr(getattr(agent, "backend", None), "native_schema_evidence_is_current", None)
+        if presentation.shallow and callable(current_evidence) and not current_evidence(sent[1].capability):
+            presentation = replace(presentation, shallow=False, pin_inline=False)
+    else:
+        presentation = native_schema_presentation(agent, params)
+    return schema_presentation_scope(snapshot, presentation)
+
+
+@dataclass(frozen=True, slots=True, eq=False)
+class NativeToolSurface:
+    """规则与顺序的请求局部身份；调用方只取得脱离缓存的发送副本。"""
+
+    presentation: NativeSchemaPresentation
+    ordered_names: tuple[str, ...]
+    _specs: tuple[ToolModelSpec, ...] = field(repr=False)
+    _tools: list[dict[str, Any]] = field(repr=False)
+    _snapshot: ToolRuntimeSnapshot = field(repr=False)
+
+    def materialize(self) -> list[dict[str, Any]]:
+        return deepcopy(self._tools)
+
+
+def _matching_native_tool_surface(memo, presentation, specs, snapshot) -> NativeToolSurface | None:
+    cached = memo.get("entry") if isinstance(memo, dict) else None
+    if (isinstance(cached, NativeToolSurface) and cached.presentation == presentation and cached._snapshot is snapshot
+            and len(cached._specs) == len(specs)
+            and all(left is right for left, right in zip(cached._specs, specs, strict=True))):
+        return cached
+    return None
+
+
 # LLM: 原生工具只投影同一快照；发现名读取循环有序状态而非set排序，通用授权文字不重复追加，权限仍逐轮过滤。
 # 函数用途: 给模型生成本轮可用的原生工具和精确参数，避免每个工具再复制整段系统规则。
 def resolve_native_tools(agent: object, params: object) -> list[dict[str, Any]] | None:
     """Render schemas from the immutable runtime snapshot for a native turn."""
 
+    surface = resolve_native_tool_surface(agent, params)
+    return (surface.materialize() or None) if surface is not None else None
+
+
+def resolve_native_tool_surface(agent: object, params: object) -> NativeToolSurface | None:
+    """Return the ordered surface identity without copying the rendered schemas on a cache hit."""
+
     if not native_tool_use_active(params):
         return None
-    from ..backends.tool_schema import tool_model_specs_to_anthropic_tools
     from ..conversation.tool_discovery import seed_loop_discovery_order
     from ..tooling.tool_search_state import ordered_loop_loaded_tool_names
 
@@ -126,17 +291,32 @@ def resolve_native_tools(agent: object, params: object) -> list[dict[str, Any]] 
                            if hasattr(params, "loaded_tool_names") else None),
         runtime_snapshot=snapshot,
     )
+    presentation = native_schema_presentation(agent, params)
     memo = getattr(params, "_native_tools_memo", None)
-    cached = memo.get("entry") if isinstance(memo, dict) else None
-    # 同一请求每轮要算 6 次（S3）：可见 spec 是同一批对象时复用上次转换，返回深拷贝，调用方改动不回写缓存。
-    #   spec 冻结、schema 首次转换时已核 hash；快照重建或能力刷新换出新 spec 对象时自然重算并重核。
-    if (isinstance(cached, tuple) and len(cached[0]) == len(specs)
-            and all(left is right for left, right in zip(cached[0], specs, strict=True))):
-        return deepcopy(cached[1]) or None
-    tools = tool_model_specs_to_anthropic_tools(specs)
+    if (cached := _matching_native_tool_surface(memo, presentation, specs, snapshot)) is not None:
+        return cached
+    can_show_detail = presentation.shallow and any(spec.name == "tool_search" for spec in specs)
+    tools = []
+    seen = set()
+    for spec in specs:
+        if spec.name in seen:
+            raise ValueError(f"duplicate tool in provider surface: {spec.name}")
+        seen.add(spec.name)
+        # 发现入口自身必须说明分页请求的确切结构，才能用于读取其余定义。
+        detail_available = can_show_detail and spec.name != "tool_search"
+        tools.append(render_presented_tool(
+            spec, mode="compact", dialect=presentation.schema_dialect, strict=presentation.strict,
+            detail_available=detail_available,
+            detail_source=lambda: schema_detail_source_available(snapshot, spec.name, page_bytes=presentation.page_bytes),
+        ))
+    surface = NativeToolSurface(presentation, tuple(tool["name"] for tool in tools), tuple(specs), tools, snapshot)
     if isinstance(memo, dict):
-        memo["entry"] = (tuple(specs), deepcopy(tools))
-    return tools or None
+        # 冷构建可以并发；只在发表时合并同一表面，供后续数值估算共享缓存身份。
+        with memo.setdefault("surface_publish_lock", Lock()):
+            if (cached := _matching_native_tool_surface(memo, presentation, specs, snapshot)) is not None:
+                return cached
+            memo["entry"] = surface
+    return surface
 
 
 def _declared_capability(
@@ -163,8 +343,14 @@ def _declared_capability(
 
 __all__ = [
     "ToolProtocolSelectionError",
+    "effective_native_schema_settings",
     "model_turn_tool_choice",
+    "native_schema_presentation",
+    "native_schema_request_scope",
+    "native_tool_presentation_scope",
     "native_tool_use_active",
+    "remember_native_schema_presentation",
+    "resolve_native_tool_surface",
     "resolve_native_tools",
     "select_tool_protocol",
 ]

@@ -472,7 +472,7 @@ def test_workspace_peek_wheel_worker_starts_on_use_with_read_context(tmp_path, r
 
 
 @pytest.mark.parametrize(("cls", "arguments", "changes"), [
-    (CatalogRenderConfig, ("compact", 0, 5, [], False, 10, True, 0), {"limit": 1}),
+    (CatalogRenderConfig, ("compact", 0, 5, [], 10, 0), {"limit": 1}),
     (ToolRegistryParams, (None, 1, 2, 3, 4, 5, 6, 7, False), {"access_mode": "read-only"}),
     (ResolvedToolDeclaration, ("read_only", "always"), {"approval": "mutating"}),
     (ResolvedServerDeclarations, ({},), {"notices": ({"tool": "echo", "code": "example"},)}),

@@ -290,6 +290,7 @@ class SkillLearningEvent:
     reason: str = ""
     carrier: str = ""
     effect_outcome: str = field(default="", kw_only=True)
+    source_errno: int | None = field(default=None, kw_only=True)
 
     # LLM: event_id/时间落盘时生成，reason最多200字；只为有载体的新晋升附carrier，保留旧事件形状。
     # 函数用途: 转成写入 ledger.jsonl 的一行。
@@ -308,6 +309,7 @@ class SkillLearningEvent:
             "reason": self.reason[:200],
             **({'carrier':self.carrier} if self.carrier else {}),
             **({'effect_outcome': self.effect_outcome} if self.effect_outcome else {}),
+            **({'source_errno': self.source_errno} if self.source_errno is not None else {}),
         }
 
 
@@ -414,6 +416,171 @@ class SkillLearningStore:
     def run_lock(self):
         return locked_json_path(self.directory / ".run", blocking=False)
 
+    def lesson_completion(self, request: dict[str, object]) -> dict[str, object] | None:
+        """按候选版本点查终态；终态回执不受展示账本轮转影响。"""
+        ref = lesson_candidate_completion_ref(request)
+        if not ref:
+            return None
+        parts = ("lesson_completions", ref[:2], f"{ref}.json")
+        try:
+            text = read_text_beneath(self.directory, parts)
+            if text is None:
+                return None
+            row = json.loads(text)
+            if (
+                not isinstance(row, dict)
+                or row.get("completion_ref") != ref
+                or row.get("candidate_id") != (request.get("candidate_id") or request.get("source_candidate_id"))
+                or row.get("candidate_content_hash") != request.get("candidate_content_hash")
+                or row.get("request_key") != request.get("request_key")
+                or not isinstance(row.get("event"), str)
+            ):
+                raise ValueError("completion binding mismatch")
+        except (OSError, ValueError) as exc:
+            raise SkillLearningStoreError(
+                CODE_REQUEST_CORRUPT,
+                f"候选版本 {ref} 的完成回执无法读取或身份不匹配；请核对原回执再重放。",
+            ) from exc
+        return row
+
+    def _record_lesson_completion_locked(self, request, row):
+        ref = lesson_candidate_completion_ref(request)
+        parts = ("lesson_completions", ref[:2], f"{ref}.json")
+        receipt = {
+            **row,
+            "completion_ref": ref,
+            "candidate_id": request.get("candidate_id") or request.get("source_candidate_id"),
+            "candidate_content_hash": request["candidate_content_hash"],
+        }
+        text = json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n"
+        self.check_write(self.directory.joinpath(*parts), text)
+        write_text_atomic_beneath(self.directory, parts, text)
+        return receipt
+
+    def record_lesson_completion(self, request, event: SkillLearningEvent) -> None:
+        if not lesson_candidate_completion_ref(request):
+            return
+        with self.state_lock():
+            if self.lesson_completion(request) is None:
+                self._record_lesson_completion_locked(request, event.to_record())
+
+    def reconcile_lesson_completion(self, request):
+        """旧版本仅能认领尚留在原终态账本的回执；一旦认领便转为耐久点查。"""
+        if not lesson_candidate_completion_ref(request):
+            return None
+        with self.state_lock():
+            return self._reconcile_lesson_completion_locked(request)
+
+    def _reconcile_lesson_completion_locked(self, request):
+        existing = self.lesson_completion(request)
+        if existing is not None:
+            return existing
+        for row in reversed(self.events(limit=0)):
+            if (
+                row.get("request_key") == request["request_key"]
+                and row.get("event") in {"published", "updated", "skipped", "rejected", "failed", "proposed", "ineffective"}
+                and row.get("code") not in {
+                    "SKILL_PROPOSAL_SOURCE_MISSING", "SKILL_PROPOSAL_SOURCE_UNREADABLE", "SKILL_CARRIER_INELIGIBLE",
+                }
+            ):
+                return self._record_lesson_completion_locked(request, row)
+        return None
+
+    def quarantined_source(self, key: str) -> dict | None:
+        parts = self._source_quarantine_parts(key)
+        text = read_text_beneath(self.directory, parts)
+        if text is None:
+            return None
+        try:
+            row = json.loads(text)
+            if (
+                not isinstance(row, dict)
+                or not isinstance(row.get("request"), dict)
+                or row["request"].get("request_key") != key
+                or row.get("code") != "SKILL_PROPOSAL_SOURCE_UNREADABLE"
+            ):
+                raise ValueError("quarantine binding mismatch")
+        except ValueError as exc:
+            raise SkillLearningStoreError(
+                CODE_REQUEST_CORRUPT, f"学习来源隔离项 {key} 损坏；请核对该项后恢复。",
+            ) from exc
+        return row
+
+    @staticmethod
+    def _source_quarantine_parts(key: str) -> tuple[str, str, str]:
+        if not re.fullmatch(r"[0-9a-f]{16}", key):
+            raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "invalid source quarantine key")
+        return "requests_quarantine", key[:2], f"{key}.json"
+
+    def quarantine_source(self, path: Path, request: dict, event: SkillLearningEvent) -> None:
+        """先原子保存原请求和隔离原因，再从热队列移除准确文件。"""
+        parts = self._source_quarantine_parts(request["request_key"])
+        with self.state_lock():
+            cursor = self.quarantine_scan_cursor()
+            self._write_learning_checkpoint_locked((".quarantine-scan.json",), {**cursor, "dirty": True})
+            if self.quarantined_source(request["request_key"]) is None:
+                receipt = {**event.to_record(), "request": request}
+                text = json.dumps(receipt, ensure_ascii=False, sort_keys=True) + "\n"
+                self.check_write(self.directory.joinpath(*parts), text)
+                write_text_atomic_beneath(self.directory, parts, text)
+            self._discard_request_locked(path)
+
+    def restore_quarantined_source(self, key: str) -> str:
+        """调用方先复核原来源；保持已保存模型进度，原 FIFO 满时保留隔离事实。"""
+        with self.state_lock():
+            current = self.quarantined_source(key)
+            if current is None:
+                return "missing"
+            request = {**current["request"], "source_read_attempts": 0}
+            outcome, event = self._enqueue_locked(request, key)
+            if outcome in {"queued", "duplicate", "consumed"}:
+                unlink_file_beneath(self.directory, self._source_quarantine_parts(key))
+        if event is not None:
+            self.append_event(event)
+        return outcome
+
+    def _read_learning_checkpoint(self, parts: tuple[str, ...]) -> dict:
+        raw = read_text_beneath(self.directory, parts)
+        if raw is None:
+            return {}
+        try:
+            row = json.loads(raw)
+        except ValueError:
+            return {}
+        return row if isinstance(row, dict) else {}
+
+    def _write_learning_checkpoint_locked(self, parts: tuple[str, ...], row: dict) -> None:
+        text = json.dumps(row, sort_keys=True) + "\n"
+        self.check_write(self.directory.joinpath(*parts), text)
+        write_text_atomic_beneath(self.directory, parts, text)
+
+    def quarantine_scan_cursor(self) -> dict:
+        return self._read_learning_checkpoint((".quarantine-scan.json",))
+
+    def save_quarantine_scan_cursor(self, cursor: dict) -> None:
+        with self.state_lock():
+            self._write_learning_checkpoint_locked((".quarantine-scan.json",), cursor)
+
+    def proposal_adoption_cursor(self) -> dict:
+        return self._read_learning_checkpoint((".proposal-adoption.json",))
+
+    def settled_proposal(self, proposal_id: str, signature: list) -> bool:
+        parts = self._proposal_adoption_parts(proposal_id)
+        return self._read_learning_checkpoint(parts).get("signature") == signature
+
+    def save_proposal_adoption_cursor(self, cursor: dict, settled: list[tuple[str, dict]]) -> None:
+        """先提交已核验项，再推进原目录续点；失败时可读取同一批续作。"""
+        with self.state_lock():
+            for proposal_id, row in settled:
+                self._write_learning_checkpoint_locked(self._proposal_adoption_parts(proposal_id), row)
+            self._write_learning_checkpoint_locked((".proposal-adoption.json",), cursor)
+
+    @staticmethod
+    def _proposal_adoption_parts(proposal_id: str) -> tuple[str, str, str]:
+        if not re.fullmatch(r"[0-9a-f]{24}", proposal_id):
+            raise ValueError("invalid settled skill proposal ID")
+        return "proposal_adoption", proposal_id[:2], f"{proposal_id}.json"
+
     # LLM: 热/溢出区共同按键与非空上下文去重，最老20条驻留热区，仅总容量满才拒绝，事件在state锁外追加。
     # 函数用途: 有界保存学习材料，返回queued/duplicate/queue_full，不调用模型或发布Skill。
     def enqueue(self, request: dict[str, object]) -> str:
@@ -507,10 +674,13 @@ class SkillLearningStore:
     # LLM: 调用方持原state/配额锁；先收敛中断遗留，再跨热/溢出双区去重与同上下文合并，维持热区始终是最老20条。
     # 函数用途: 执行请求去重、跨区同类替换和全局FIFO溢出，返回需锁外记录的告警。
     def _enqueue_locked(self, request: dict[str, object], key: str):
+        lesson_ref = lesson_candidate_completion_ref(request)
+        if lesson_ref and self._reconcile_lesson_completion_locked(request) is not None:
+            return "consumed", None
         self._recover_requests_locked()
         pending, overflow = self._request_paths("requests"), self.overflow_requests()
         all_paths = [*pending, *overflow]
-        if request.get('completion_ref'):
+        if request.get('completion_ref') and not lesson_ref:
             for path in all_paths:
                 if path.name.endswith(f'-{key}.json'):
                     previous = self.read_request(path)
@@ -647,11 +817,14 @@ class SkillLearningStore:
     # 函数用途: 在保留崩溃替代事实的前提下删除准确请求并补齐热队列。
     def discard_request(self, path: Path) -> None:
         with self.state_lock():
-            _folder, name = self._request_parts(path)
-            self._recover_requests_locked()
-            for folder in ("requests", "requests_overflow"):
-                unlink_file_beneath(self.directory, (folder, name))
-            self._recover_requests_locked()
+            self._discard_request_locked(path)
+
+    def _discard_request_locked(self, path: Path) -> None:
+        _folder, name = self._request_parts(path)
+        self._recover_requests_locked()
+        for folder in ("requests", "requests_overflow"):
+            unlink_file_beneath(self.directory, (folder, name))
+        self._recover_requests_locked()
 
     # LLM: 文件不存在视为空登记表；存在、为符号链接或损坏时抛 REGISTRY_CORRUPT，绝不按空表覆盖写回。
     # 函数用途: 读取登记表。
@@ -889,6 +1062,7 @@ class SkillLearningStore:
         batch_count: int = 0,
         batch_bytes: int = 0,
         batch_ms: int = 0,
+        maintenance_mode: str = "autonomous",
     ) -> dict[str, object]:
         with self.state_lock():
             registry = self.load_registry()
@@ -897,6 +1071,7 @@ class SkillLearningStore:
                 batch_count=batch_count,
                 batch_bytes=batch_bytes,
                 batch_ms=batch_ms,
+                maintenance_mode=maintenance_mode,
             )
             return outcome
 
@@ -911,6 +1086,7 @@ class SkillLearningStore:
         batch_bytes: int = 0,
         batch_ms: int = 0,
         now: float | None = None,
+        maintenance_mode: str = "",
     ) -> tuple[SkillLearningRegistry, dict[str, object]]:
         op = registry.pending_operation
         if op is None:
@@ -926,6 +1102,24 @@ class SkillLearningStore:
         kind = str(op.get("kind") or "")
         op_id = str(op.get("operation_id") or "")
         skill_name = str(op.get("skill_name") or "")
+        if op.get("reason_code") in {"third_strike_rollback", "third_strike_retire"}:
+            if maintenance_mode != "autonomous":
+                raise SkillLearningStoreError(
+                    CODE_MAINTENANCE_OBSERVE_ONLY,
+                    "第三击生命周期操作仍待恢复；切回自主维护后核对原操作。",
+                    detail={"operation_id": op_id, "phase": op.get("phase"), "effect_outcome": "unknown"},
+                )
+            current = registry.skills.get(skill_name)
+            if current is not None and (
+                current.sha256 != op["expected_sha256"] or current.revision != op["expected_revision"]
+                or owner_layout_exempt(current)
+                or current.maintenance.get("state", "trial") not in {"active", "trial", "cold"}
+                or current.maintenance.get("ownership") in {"owner_layout", "user_modified"}
+            ):
+                return self._handoff_corrupt_op_locked(
+                    registry, op, ownership=str(current.maintenance.get("ownership") or "unknown"),
+                    reason="third_strike_binding_changed",
+                )
         ts = time.time() if now is None else float(now)
         if op.get("phase") == "cleanup":
             return self._cleanup_operation_locked(
@@ -966,10 +1160,11 @@ class SkillLearningStore:
         registry: SkillLearningRegistry,
         *,
         now: float | None = None,
+        maintenance_mode: str = "",
     ) -> SkillLearningRegistry:
         current = registry
         while current.pending_operation is not None:
-            current, outcome = self._recover_lifecycle_locked(current, now=now)
+            current, outcome = self._recover_lifecycle_locked(current, now=now, maintenance_mode=maintenance_mode)
             if outcome.get("remaining") and outcome.get("actions", 0) == 0:
                 raise SkillLearningStoreError(
                     CODE_EVIDENCE_INCOMPLETE,
@@ -2168,6 +2363,8 @@ class SkillLearningStore:
                 from .skill_learning_publish import _historical_adoptions
 
                 maint = dict(current.maintenance)
+                maint.pop("pending_third_strike", None)
+                maint.pop("third_strike_deferred", None)
                 hist_adoptions = _historical_adoptions(current)
                 stable = maint.get("previous_stable")
                 if is_proven_stable_version(stable) and stable["version"] == target_ver and stable["sha256"] == cand_sha:
@@ -2559,7 +2756,7 @@ def _mergeable_requests(left, right):
 
 _REQUEST_PROGRESS_FIELDS = frozenset({
     "stage", "attempt_id", "source_version", "attempts", "verified_draft_digest",
-    "merge_target", "draft", "merge_draft", "merge_digest", "source_attempt_id",
+    "merge_target", "draft", "merge_draft", "merge_digest", "source_attempt_id", "source_read_attempts",
 })
 
 
@@ -2585,6 +2782,25 @@ def _learning_request_progress(request, seed):
         **request,
         "attempt_id": request.get("attempt_id") or uuid.uuid5(uuid.NAMESPACE_URL, seed).hex,
     }
+
+
+def lesson_candidate_completion_ref(request: dict[str, object]) -> str:
+    """原始候选 ID 和内容散列决定消费身份，兼容已有未写 completion_ref 的队列项。"""
+    if request.get("source") != "subagent_lesson":
+        return ""
+    cid = request.get("candidate_id") or request.get("source_candidate_id")
+    content_hash = request.get("candidate_content_hash")
+    if not isinstance(cid, str) or not cid or not isinstance(content_hash, str) or not _SHA256_RE.fullmatch(content_hash):
+        return ""
+    ref = lesson_candidate_version_ref(cid, content_hash)
+    if ref[:16] != request.get("request_key") or request.get("completion_ref") not in (None, ref):
+        raise SkillLearningStoreError(CODE_REQUEST_CORRUPT, "候选版本身份与 completion_ref 不匹配")
+    return ref
+
+
+def lesson_candidate_version_ref(candidate_id: str, content_hash: str) -> str:
+    identity = json.dumps(["subagent_lesson", candidate_id, content_hash], ensure_ascii=False)
+    return hashlib.sha256(identity.encode("utf-8")).hexdigest()
 
 
 # LLM: request_key 只由运行身份决定，同一次运行重复收口不会重复入队。
@@ -2755,6 +2971,17 @@ def _validate_maintenance(raw: object) -> dict[str, object]:
     for key in ("independent_uses", "uses_since_hurt", "hurt_count", "strike_epoch", "usage_receipt_sequence", "helped_count"):
         if key in data and not _is_nonneg_int(data[key]):
             raise ValueError(f"maintenance.{key} must be a non-negative integer")
+    pending = data.get("pending_third_strike")
+    if pending is not None and (
+        not isinstance(pending, dict)
+        or set(pending) != {"sha256", "revision", "incarnation_id", "activation_id", "strike_epoch", "receipt_id"}
+        or not isinstance(pending["sha256"], str)
+        or not _SHA256_RE.fullmatch(pending["sha256"])
+        or not _is_nonneg_int(pending["revision"])
+        or not _is_nonneg_int(pending["strike_epoch"])
+        or not all(isinstance(pending[key], str) for key in ("incarnation_id", "activation_id", "receipt_id"))
+    ):
+        raise ValueError("maintenance.pending_third_strike invalid")
     if "previous_stable" in data:
         data["previous_stable"] = _validate_stable_version(data["previous_stable"])
     if "observations" in data:

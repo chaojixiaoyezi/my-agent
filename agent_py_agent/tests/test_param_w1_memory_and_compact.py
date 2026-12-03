@@ -207,7 +207,7 @@ def test_retention_slice_reads_each_configured_dimension(monkeypatch):
     assert budget.exhausted()
     fallback = retention_scan_budget.RetentionScanBudget.default(SimpleNamespace())
     assert (fallback.max_entries, fallback.max_bytes) == (128, 8 * 1024 * 1024)
-    assert fallback.deadline == clock[0] + 0.025
+    assert fallback.deadline == clock[0] + 0.075
 
 
 @pytest.mark.parametrize("key,value", [("retention_scan_slice_entries", 0), ("retention_scan_slice_entries", True),

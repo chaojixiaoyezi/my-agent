@@ -479,57 +479,6 @@ def test_runtime_archive_does_not_replace_explicit_conversation_cwd(tmp_path):
     ]
 
 
-def test_transient_audit_prepare_write_boundary_is_exact_work_and_output(tmp_path):
-    owner_home = tmp_path / "home" / "owners" / "local" / "main"
-    task_root = owner_home / "audits" / "audit-123"
-    agent = SimpleNamespace(
-        home_paths=SimpleNamespace(owner_home_dir=str(owner_home)),
-        local_store=None,
-    )
-    params = _loop_params(
-        write_boundary={"allowed_write_roots": [str(tmp_path)]},
-        task_attributes={
-            "conversation_transient_workspace": True,
-            "run_workspace": {
-                "task_root": str(task_root),
-                "output_dir": str(task_root / "output"),
-                "work_dir": str(task_root / "work"),
-            },
-        },
-    )
-
-    boundary = write_boundary_with_runtime_ledger(agent, params)
-
-    assert boundary["allowed_write_roots"] == [
-        str((task_root / "work").resolve()),
-        str((task_root / "output").resolve()),
-    ]
-
-
-def test_transient_audit_prepare_write_boundary_fails_closed_on_wrong_root(tmp_path):
-    owner_home = tmp_path / "home" / "owners" / "local" / "main"
-    wrong_root = owner_home / "tasks" / "audit-123"
-    agent = SimpleNamespace(
-        home_paths=SimpleNamespace(owner_home_dir=str(owner_home)),
-        local_store=None,
-    )
-    params = _loop_params(
-        write_boundary={"allowed_write_roots": [str(tmp_path)]},
-        task_attributes={
-            "conversation_transient_workspace": True,
-            "run_workspace": {
-                "task_root": str(wrong_root),
-                "output_dir": str(wrong_root / "output"),
-                "work_dir": str(wrong_root / "work"),
-            },
-        },
-    )
-
-    boundary = write_boundary_with_runtime_ledger(agent, params)
-
-    assert boundary["allowed_write_roots"] == []
-
-
 def test_live_task_workspace_replaces_stale_bootstrap_workspace_roots(tmp_path):
     bootstrap_root = tmp_path / "service-cwd"
     task_root = tmp_path / "home" / "tasks" / "today" / "selected-task"

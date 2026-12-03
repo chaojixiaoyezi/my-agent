@@ -10,6 +10,7 @@ from .action_specs import action_spec
 from .action_specs import required_capabilities as required_capabilities
 from .errors import HostAPIError as HostAPIError
 from .schemas import (
+    PLUGIN_TERMINAL_STATES,
     closed,
     freeze,
     reject_identity_injection,
@@ -239,7 +240,7 @@ def restricted_permission() -> RestrictedPermission:
 # 函数用途: 将原请求状态转换为公开状态。
 def project_request_state(*, receipt_state: str, claim_state: str, cancellation_requested: bool,
                           canonical_terminal: dict | None, execution_unknown: bool) -> str:
-    if canonical_terminal and canonical_terminal.get("status") in {"succeeded", "failed", "cancelled"}:
+    if canonical_terminal and canonical_terminal.get("status") in PLUGIN_TERMINAL_STATES:
         return canonical_terminal["status"]
     if execution_unknown:
         return "unknown"

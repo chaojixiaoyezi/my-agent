@@ -169,11 +169,11 @@ class TestCmdGatewayStop:
         with patch("agent_py_agent.cli.gateway_process.make_agent", return_value=mock_agent), \
              patch("agent_py_agent.cli.gateway_process.gateway_paths", return_value=paths), \
              patch("agent_py_agent.cli.gateway_process.get_running_pid", return_value=43210), \
-             patch("agent_py_agent.cli.gateway_process.wait_for_pid_exit", return_value=True), \
-             patch("agent_py_agent.cli.gateway_process.log_gateway_event"):
+             patch("agent_py_agent.cli.gateway_process.wait_for_pid_exit", return_value=True):
             assert cmd_gateway_stop(args) == 0
 
         payload = json.loads(paths.stop_request.read_text(encoding="utf-8"))
+        mock_agent.local_store.log_record.assert_not_called()
         assert payload["reason"] == "测试精确停止"
         assert payload["target_process"]["pid"] == 43210
         assert payload["source"] == "gateway_cli"
@@ -355,8 +355,7 @@ class TestGatewayRunStateHelpers:
         paths.state = tmp_path / "gateway_state.json"
         agent = MagicMock()
 
-        with patch("agent_py_agent.cli.gateway_process.log_gateway_event"):
-            _record_gateway_run_failed(paths, agent, 123, RuntimeError("boom"))
+        _record_gateway_run_failed(paths, agent, 123, RuntimeError("boom"))
 
         payload = json.loads(paths.state.read_text(encoding="utf-8"))
         assert payload["status"] == "failed"

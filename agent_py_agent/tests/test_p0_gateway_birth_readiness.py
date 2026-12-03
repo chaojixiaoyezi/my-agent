@@ -109,13 +109,13 @@ def test_real_setup_stamps_birth_before_slow_recovery_and_publishes_same_build(b
                               process_started_at=started_at,
                               config_path=tmp_path / "config.yaml", log_start_offset_bytes=0)
 
-    def recover(paths_arg, **kwargs):
+    def recover(paths_arg, scan, recovery_context, **kwargs):
         assert paths_arg is paths
-        assert kwargs["startup"] and not paths.pid.exists()
+        assert recovery_context.startup and not paths.pid.exists()
         clock[0] += 3
-        return {"requeued": 1, "failed": 0}
+        return SimpleNamespace(summary={"requeued": 1, "failed": 0}, load_errors=[])
 
-    monkeypatch.setattr(gateway_process, "recover_gateway_processing_requests", recover)
+    monkeypatch.setattr(gateway_process, "recover_gateway_processing_slice", recover)
     monkeypatch.setattr(gateway_process, "_recover_gateway_stale_attempts",
                         lambda _: {"count": 0, "error": "", "unidentified": []})
     assert gateway_process._cmd_gateway_run_setup(agent, paths, context=context, restart_marker=None) == (1, os.getpid())

@@ -24,6 +24,7 @@ from ...path_access_policy import (
 )
 from ...runtime_context import current_subagent_run_id
 from ...subagents.models import SUBAGENT_REUSABLE_STATUSES, task_status_in
+from ...subagents.recovery_eligibility import is_retired_audit_run
 from ...subagents.services.base import CreateRunParams, PreparedSubagentRun
 from ...subagents.services.contract_identity import (
     idempotency_contract_identity_from_context_packs,
@@ -93,7 +94,7 @@ def resolved_extra_write_roots(agent: object, params: dict[str, object], goal: s
     return _unique_roots([*explicit, *_direct_parent_product_write_roots(agent)])
 
 
-# LLM: 普通后代同享 canonical owner home；精确 Audit 父级保持原授权，不受旧 task 窄目录影响。
+# LLM: 后代共享 canonical owner home，并受父级明确的原生写入约束限制。
 # 函数用途: 从真实父级身份与 owner 读取文件上界；缺 owner 的独立运行环境仍按宿主既有写根。
 def _direct_parent_product_write_roots(agent: object) -> list[str]:
     manager = getattr(agent, "subagents", None)
@@ -108,7 +109,7 @@ def _direct_parent_product_write_roots(agent: object) -> list[str]:
     return _unique_roots([*_direct_parent_declared_write_roots(agent), *_second_layer_work_roots(agent)])
 
 
-# LLM: 原继承规则保持不变；第二层作用域只在它之上追加，不改动精确 worker 的既有收窄。
+# LLM: 第二层作用域在直接父级的声明写根上追加。
 # 函数用途: 按原规则返回直接父级已授权的产品写根。
 def _direct_parent_declared_write_roots(agent: object) -> list[str]:
     manager = getattr(agent, "subagents", None)
@@ -125,12 +126,9 @@ def _direct_parent_declared_write_roots(agent: object) -> list[str]:
         if parent is not None and str(getattr(parent, "id", "") or "").strip() == run_id:
             if _has_native_write_constraints(getattr(parent, "attributes", None)):
                 return _task_product_write_roots(parent)
-            from ...common.audit_activation import structured_audit_supervised_worker_attributes
-
-            if not structured_audit_supervised_worker_attributes(getattr(parent, "attributes", None)):
-                home_roots = _current_conversation_product_write_roots(agent)
-                if home_roots:
-                    return home_roots
+            home_roots = _current_conversation_product_write_roots(agent)
+            if home_roots:
+                return home_roots
             return _task_product_write_roots(parent)
     conversation_roots = _current_conversation_product_write_roots(agent)
     if conversation_roots:
@@ -437,7 +435,7 @@ def dispatchable_tasks(tasks: list[Any]) -> list[Any]:
 
 
 def _same_repair_scope(task: Any, params: CreateRunParams, repair_identity: tuple[object, ...]) -> bool:
-    if not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
+    if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
         return False
     if _text(getattr(task, "parent_id", "")) != _text(params.parent_id):
         return False
@@ -451,7 +449,7 @@ def _same_repair_scope(task: Any, params: CreateRunParams, repair_identity: tupl
 
 
 def _same_idempotency_scope(task: Any, params: CreateRunParams, idempotency_identity: tuple[object, ...]) -> bool:
-    if not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
+    if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
         return False
     if _text(getattr(task, "parent_id", "")) != _text(params.parent_id):
         return False
@@ -470,7 +468,7 @@ def _same_idempotency_scope(task: Any, params: CreateRunParams, idempotency_iden
 
 
 def _same_work_scope(task: Any, params: CreateRunParams, work_scope_key: str) -> bool:
-    if not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
+    if is_retired_audit_run(task) or not task_status_in(_status(task), SUBAGENT_REUSABLE_STATUSES):
         return False
     if _text(getattr(task, "parent_id", "")) != _text(params.parent_id):
         return False

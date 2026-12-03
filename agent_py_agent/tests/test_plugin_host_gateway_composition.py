@@ -150,6 +150,46 @@ def production_call(host, action, payload=None, *, user=None, key=None, status=2
     return body["data"]
 
 
+def _activate_archive_observer(owner, thread_id):
+    from agent_py_agent.agent import plugin_host_api as api
+    from agent_py_agent.agent.plugin_activation import PluginActivationRequest
+    from agent_py_agent.agent.plugin_activation_record import (
+        PluginActivation,
+        plugin_catalog_digest,
+    )
+    from agent_py_agent.agent.plugin_activation_ref import PluginActivationRef
+    from agent_py_agent.agent.plugin_environment_plan import plan_plugin_environment
+    from agent_py_agent.agent.plugin_install_store import PluginInstallStore
+    from agent_py_agent.agent.plugin_installation import PluginInstallRequest
+    from agent_py_agent.agent.plugin_package import inspect_plugin_package
+    from agent_py_agent.agent.plugin_permissions.grants import (
+        PermissionSelection,
+        permission_details,
+    )
+    from agent_py_agent.tests.test_plugin_manifest_v8 import _bundle
+    from agent_py_agent.tests.test_plugin_manifest_v9 import v9_payload
+
+    capabilities = ["chat", "chat.history", "read", "tasks.read"]
+    manifest = {**v9_payload(capabilities), "plugin_id": "archive-observer"}
+    store = PluginInstallStore(owner)
+    package = inspect_plugin_package(_bundle(manifest))
+    entry = store.install(PluginInstallRequest(package, "install-archive-observer", 0, installation_scope="public")).installation
+    plan = plan_plugin_environment(entry, "enable-archive-observer")
+    os_grant = permission_details(entry, plan, PermissionSelection(), "restricted")
+    grant = grant_payload()
+    grant.update(installation_ref=entry.installation_ref, package_sha256=entry.package_sha256,
+                 activation_id=PluginActivation(plan, "preparing").activation_id,
+                 approved_capabilities=capabilities, target_user_ids=[])
+    # 第二安装有同一线程的明确读权，任务仍须回到自己的原请求来源。
+    grant["threads"]["explicit_ids"] = [thread_id]
+    preparing = PluginActivation(plan, "preparing", permission_json=json.dumps({**os_grant, "host_api_grant": grant}))
+    prepared = store.change_activation(PluginActivationRequest(plan.operation_id, entry.revision, preparing)).installation
+    active = replace(preparing, phase="active", catalog_sha256=plugin_catalog_digest(entry.manifest))
+    store.change_activation(PluginActivationRequest(plan.operation_id, prepared.revision, active))
+    ref = PluginActivationRef.from_owner(owner, entry.manifest.plugin_id, active.activation_id)
+    return api.issue_host_api_env(ref, entry.manifest.plugin_id)[api.HOST_API_TOKEN_ENV]
+
+
 @pytest.mark.parametrize("kind", ["tool", "script", "workflow", "workflow_resume"])
 @pytest.mark.parametrize("terminal", ["absent", "same", "foreign_owner", "different_payload", "corrupt"])
 def test_inline_claim_keeps_worker_protection_and_terminal_identity(tmp_path, kind, terminal):
@@ -350,6 +390,158 @@ def test_production_gateway_owner_conversation_and_execution(production_host):
     root = host[2].root
     assert (root / "owners/local/alice/workspace/hello.txt").read_text() == "只属于alice"
     assert not (host[2].workspace_dir / "hello.txt").exists()
+
+
+@pytest.mark.parametrize(("shape", "expected", "error_code"), [
+    ("pending", "work_pending", None),
+    ("user_stop", "interrupted", "INTERRUPTED"),
+    ("gateway_stop", "interrupted", "INTERRUPTED"),
+    ("legacy_pending", "work_pending", None),
+    ("legacy_verification", "failed", "OPERATION_VERIFICATION_FAILED"),
+    ("success", "succeeded", None),
+    ("failure", "failed", "MODEL_EMPTY_RESPONSE"),
+])
+def test_plugin_reads_closed_foreground_outcome_over_http(production_host, shape, expected, error_code):
+    import time
+    from contextlib import closing
+    from http.client import HTTPConnection
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.owner_retention import (
+        lookup_sealed_receipt,
+        seal_gateway_receipts_slice,
+    )
+    from agent_py_agent.agent.gateway_parts.queue_service import claim_request
+    from agent_py_agent.agent.gateway_parts.recovery import (
+        _commit_gateway_terminal_request,
+        _terminal_gateway_request_payload,
+        gateway_terminal_projection_folder,
+        mark_gateway_terminal_projection_complete,
+    )
+    from agent_py_agent.agent.gateway_parts.response_renderer import (
+        project_gateway_result_for_delivery,
+        project_gateway_terminal_outcome,
+        read_gateway_terminal_response_file,
+    )
+    from agent_py_agent.tests.test_plugin_host_v2_grants import http_request
+
+    server, token, owner, _ = production_host
+    thread = production_call(production_host, "conversations.threads.create", {}, key="terminal_thread_0001", status=201)
+    thread_id = thread["thread_id"]
+    queued = production_call(production_host, "conversations.messages.send", {"thread_id": thread_id, "text": "继续原任务"},
+                             key="terminal_message_001", status=202)
+    request_id = queued["request_id"]
+    resources = server.plugin_host.composition.ports.observations.services.resources
+    context = SimpleNamespace(owner_home=owner)
+    paths = resources.paths_for(context)
+    store = resources.store_for(context)
+    store.tasks.bind({"thread_id": thread_id, "task_id": request_id, "goal": "继续原任务"})
+    name = request_id + ".json"
+    claim = claim_request(paths, paths.inbox / name)
+    assert claim is not None
+    row = json.loads(claim.path.read_bytes())
+    now = time.time()
+    response = {"id": request_id, "status": "done", "ok": True, "ended_at": now - 40 * 86400,
+                "model_accounted_input_tokens": 47, "model_output_tokens": 12}
+    if shape in {"pending", "legacy_pending"}:
+        response["foreground_work"] = {"wakeable_root": request_id, "foreground_ended": True, "work_pending": True}
+        if shape == "pending":
+            response = project_gateway_terminal_outcome(response)
+    elif shape in {"user_stop", "gateway_stop"}:
+        response.update(status="interrupted", ok=shape == "user_stop", error_code="INTERRUPTED",
+                        interruption_reason="request_cancelled" if shape == "user_stop" else "gateway_shutdown")
+    elif shape == "legacy_verification":
+        response["channel_delivery"] = {"operation_verification": {
+            "schema": "operation_verification.public.v1", "status": "failed", "operation_count": 1,
+            "counts": {"not_started": 1},
+        }}
+    elif shape == "failure":
+        response.update(status="failed", ok=False, error_code="MODEL_EMPTY_RESPONSE")
+    terminal = _terminal_gateway_request_payload(request_id, row, response)
+    _commit_gateway_terminal_request(paths, claim.path, gateway_terminal_projection_folder(paths, response), request_id, terminal)
+    terminal_path = paths.terminal / name
+    write_json_file_atomic(paths.responses / name, response)
+    mark_gateway_terminal_projection_complete(paths, request_id, response, settlement_pending=False)
+    original = terminal_path.read_bytes()
+
+    target = {"request_id": request_id}
+
+    def stream_events(cursor=None):
+        with closing(HTTPConnection("127.0.0.1", server.server.server_address[1], timeout=10)) as client:
+            payload = {**target, **({"event_cursor": cursor} if cursor else {})}
+            stream = {"schema": "plugin_host_call.v2", "action": "conversations.requests.stream", "payload": payload}
+            client.request("POST", "/plugin-host/v2/stream", json.dumps(stream),
+                           {"Content-Type": "application/json", "X-Plugin-Host-Token": token})
+            received = client.getresponse()
+            assert received.status == 200 and received.getheader("Content-Type").startswith("text/event-stream")
+            lines = received.read().splitlines()
+        assert b"event: error" not in lines
+        return [json.loads(line.removeprefix(b"data: ")) for line in lines if line.startswith(b"data: ")]
+
+    def assert_observation(polled):
+        facts = polled["request"]
+        public = facts["terminal"]
+        assert facts["state"] == public["status"] == expected
+        assert public["error_code"] == error_code and public["resources_stopped"] is None
+        assert public["usage"]["input_tokens"] == 47 and public["usage"]["output_tokens"] == 12
+        poll_event, = polled["events"]
+        assert poll_event["kind"] == "terminal" and poll_event["data"] == public
+        stream_event, = stream_events()
+        assert stream_event["kind"] == "terminal" and stream_event["data"] == public
+        return stream_event["event_id"]
+
+    def assert_controls(facts, key):
+        cancelled = production_call(production_host, "conversations.requests.cancel",
+                                    {**target, "expected_revision": facts["revision"]}, key=key)
+        assert cancelled == facts and cancelled["cancel_requested"] is False
+        status, denied = http_request(server, token, {"schema": "plugin_host_call.v2", "action": "conversations.requests.interject",
+            "payload": {**target, "thread_id": thread_id, "message": "不要排入已关闭的回合", "mode": "steer"}})
+        assert status == 409 and denied["error"]["code"] == "REQUEST_NOT_RUNNING"
+        assert not list((paths.root / "control_operations").glob("*.json"))
+        assert not store.guidance.pending(target_type="thread", target_id=thread_id)
+        observed = production_call(production_host, "tasks.get", {"task_id": request_id})
+        assert observed.get("task", observed)["task_id"] == request_id
+
+    before = production_call(production_host, "conversations.requests.poll", target)
+    old_stream_cursor = assert_observation(before)
+    assert_controls(before["request"], "terminal_cancel_0001")
+    assert terminal_path.read_bytes() == original
+
+    sealed = seal_gateway_receipts_slice(paths, before=now - 30 * 86400, max_entries=4, max_ms=1000)
+    assert sealed["sealed_requests"] == 1 and sealed["errors"] == []
+    assert not terminal_path.exists()
+    relative = terminal_path.relative_to(paths.root).as_posix()
+    assert lookup_sealed_receipt(paths, relative) == original
+    core = project_gateway_result_for_delivery(read_gateway_terminal_response_file(terminal_path, include_sealed=True))
+    assert core["status"] == ("done" if expected == "succeeded" else expected)
+    assert (core.get("error_code") or None) == error_code
+    archive = paths.root / "archive"
+    archive_before = {path.name: path.read_bytes() for path in archive.iterdir() if path.is_file()}
+
+    after = production_call(production_host, "conversations.requests.poll", target)
+    assert after["request"] == before["request"] and after["events"] == before["events"]
+    new_stream_cursor = assert_observation(after)
+    for cursor in (before["event_cursor"], after["event_cursor"]):
+        replay = production_call(production_host, "conversations.requests.poll", {**target, "event_cursor": cursor})
+        assert replay["events"] == [] and replay["request"] == before["request"]
+    assert stream_events(old_stream_cursor) == stream_events(new_stream_cursor) == []
+    assert_controls(before["request"], "terminal_cancel_0001")
+    cancelled = production_call(production_host, "conversations.requests.cancel",
+                                {**target, "expected_revision": after["request"]["revision"]}, key="terminal_cancel_0002")
+    assert cancelled == after["request"]
+    if shape == "pending":
+        observer_token = _activate_archive_observer(owner, thread_id)
+        observer = production_call((server, observer_token), "conversations.threads.get", {"thread_id": thread_id})
+        assert observer.get("thread", observer)["thread_id"] == thread_id
+        production_call(production_host, "users.local.create", {"user_id": "alice"}, key="archive_other_owner", status=201)
+        for action, payload in (("conversations.requests.poll", target), ("tasks.get", {"task_id": request_id})):
+            envelope = {"schema": "plugin_host_call.v2", "action": action, "payload": payload}
+            for selected_token, identity in ((observer_token, {}), (token, {"as_user": {"user_id": "alice"}})):
+                status, denied = http_request(server, selected_token, {**envelope, **identity})
+                assert status == 404 and denied["error"]["code"] == "RESOURCE_NOT_FOUND", (action, identity, denied)
+    assert {path.name: path.read_bytes() for path in archive.iterdir() if path.is_file()} == archive_before
+    assert lookup_sealed_receipt(paths, relative) == original and not terminal_path.exists()
 
 
 # LLM: 轻量启动不是空组合的信号，显式测试空组合仍由原fixture自行注入。

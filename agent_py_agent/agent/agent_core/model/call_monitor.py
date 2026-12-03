@@ -21,12 +21,9 @@ class FirstTokenTimeoutOptions:
     cache_suspected_min_input_tokens: int = 5000
     cache_suspected_max_ratio: float = 0.25
     cache_suspected_max_latency_seconds: float = 2.0
-    # 门槛4: probe 统计参数——最小样本数/滑窗上限/异常值去极值开关。
-    # 每个 probe token 点样本不足 min_samples 时回退 fixed-rate 估计;
-    # 窗口最多取最近 window_samples 条; trim 开启时窗口>=3 去掉极值取均值。
+    # 每个探针点样本不足时回退固定速率估计。窗口至少有三条时，去掉最大和最小值再取均值。
     probe_min_samples: int = 2
     probe_window_samples: int = 5
-    probe_outlier_trim: bool = True
 
 
 @dataclass(frozen=True)
@@ -122,8 +119,8 @@ def _estimate_from_required_probes(
     if len(low_records) < min_samples or len(high_records) < min_samples:
         return None
 
-    low_latency = _window_latency_seconds(low_records, bool(options.probe_outlier_trim))
-    high_latency = _window_latency_seconds(high_records, bool(options.probe_outlier_trim))
+    low_latency = _window_latency_seconds(low_records)
+    high_latency = _window_latency_seconds(high_records)
     slope = max(0.0, (high_latency - low_latency) / max(1, high_tokens - low_tokens))
     first_token_seconds = max(0.0, low_latency - (slope * low_tokens))
     prefill_seconds = slope * input_tokens
@@ -187,11 +184,10 @@ def _probe_window_records(
     return matched[: max(1, int(window))]
 
 
-def _window_latency_seconds(records: list[ModelCallRecord], trim: bool) -> float:
-    """窗口样本的时延估计: trim 开启且样本>=3 时去掉最小最大后取均值
-    (异常值去极值); trim 关闭或样本<3 时全样本均值。"""
+def _window_latency_seconds(records: list[ModelCallRecord]) -> float:
+    """至少三条样本时去掉最大和最小值，一两条样本直接取均值。"""
     values = sorted(float(record.first_token_latency_seconds or 0.0) for record in records)
-    if trim and len(values) >= 3:
+    if len(values) >= 3:
         values = values[1:-1]
     return sum(values) / max(1, len(values))
 

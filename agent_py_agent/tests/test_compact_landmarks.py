@@ -413,10 +413,11 @@ def test_undecodable_carried_lines_degrade_to_ids_and_keep_the_omitted_count():
 
 # 函数用途: 生成一份被接受的 live 交接（经真实接受函数加宿主固定开头）。
 def _handoff(step: int, *, body: str = "") -> str:
-    text = (f"[compact-live-handoff.v1]\ncurrent_progress: 第 {step} 段已核对 12 个文件。\n"
-            "user_constraints: 金额保留两位小数，人名只写姓氏加某。\n"
-            f"completed: 读完 evidence-{step}.txt。\nfailures: shot-{step} 被拒。\n"
-            "unresolved: 还剩 3 个文件没有核对，汇总表还没生成。\n"
+    text = ("[compact-live-handoff.v2]\nuser_requirements: 金额保留两位小数，人名只写姓氏加某。\n"
+            f"key_files: evidence-{step}.txt\nverified_results: 读完 evidence-{step}.txt。\n"
+            f"errors_and_side_effects: shot-{step} 被拒。\n"
+            "pending_user_requests: 还剩 3 个文件没有核对，汇总表还没生成。\n"
+            f"current_work: 第 {step} 段已核对 12 个文件。\n"
             f"next_step: 读 evidence-{step + 1}.txt，再把结果写进汇总表。{body}")
     return _accept_live_summary(LiveToolHistorySummaryRequest(history=[UserTurn("继续")], backend=None), text)
 

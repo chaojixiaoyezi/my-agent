@@ -505,12 +505,15 @@ def _learning_maintenance(host, tokens):
             sha256=tokens[3],
             outcome=tokens[4],
             task_id=tokens[5],
+            maintenance_mode=getattr(_live_config(host), "self_learning_maintenance_mode", "autonomous"),
             source=LearningObservationSource(
                 authority="human",
                 actor_id=host.actor_id,
                 receipt_id="user-control:" + tokens[5] + ":" + tokens[3],
             ),
         )
+        if result.get("action") == "pending":
+            return "已登记该版本第三击。切回自主维护后将复核版本及归属。"
         return f"已登记该版本反馈：{result['quality']}。"
 
     if tokens[1] == "restore":

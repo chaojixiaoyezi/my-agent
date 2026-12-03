@@ -86,7 +86,7 @@ _V1_NON_BROADCAST = frozenset({"items", "goal", "description", "plan", "context_
 # 冻结的v1协议字段，不依赖上层agent_core或后续v2模型schema的演化。
 _CREATE_V1_FIELDS = frozenset({"goal", "persistent_goal", "covers", "description", "role", "agent_name", "model",
     "effort", "tool_preset", "allowed_tools", "allowed_skills", "plan", "input_refs", "output_files", "artifact_refs",
-    "replacement_for_run_ids", "related_finding_id", "long_running", "service_window_seconds", "audit_source_id", "input_media_refs"})
+    "replacement_for_run_ids", "long_running", "service_window_seconds", "input_media_refs"})
 
 
 # LLM: 精确保留旧空items回单项与item显式空列表覆盖；模型不携内部标记，原显式字段事实由创建服务保存。

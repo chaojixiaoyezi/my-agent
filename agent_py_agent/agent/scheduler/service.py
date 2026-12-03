@@ -165,13 +165,27 @@ class SchedulerService:
         from .monitor_pool import MonitorPool
         self.monitor_pool = monitor_pool if monitor_pool is not None else MonitorPool()
         self.monitor_jitter_window_seconds = monitor_jitter_window_seconds
-        prepare_repository(repository, conversation_store, now=time.time())
+        self._tick_progress = prepare_repository(repository, conversation_store, now=time.time())
 
     # LLM: queued run仍是唯一durable root，便宜检查仅透传给现行dispatch读取；取消、事件和恢复顺序不变。
     # 函数用途: 先沿持久意图重试准确取消并复核已死亡领取，再预留到期执行；仅新 queued 会唤醒，不重跑已开工的未知结果。
     def enqueue_ready_runs(self, *, now: float | None = None, limit: int = 32, cheap_checks: bool = True) -> list[str]:
         from .dispatch import enqueue_ready_runs
         return enqueue_ready_runs(self, now=now, limit=limit, cheap_checks=True)
+
+    def prepare_tick_slice(self, *, now, deadline, limit, notify) -> None:
+        from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+        from .dispatch import SchedulerTickProgress
+
+        deadline = min(deadline, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0)
+        progress = getattr(self, "_tick_progress", None)
+        if progress is None:
+            progress = self._tick_progress = SchedulerTickProgress()
+        progress.run(self, now=now, deadline=deadline, limit=limit, notify=notify)
+
+    def tick_slice_pending(self) -> bool:
+        progress = getattr(self, "_tick_progress", None)
+        return progress is not None and progress.pending()
 
     # LLM: 领取后回读 pending 并验证 TaskLink；此处仅 claimed，原后台车道准入后才由 execution 写 running。
     # 函数用途: 领取定时工作或欠发回复；绑定异常结算，合法冻结只重投，不把等待执行的时间记成工作开始。
@@ -466,11 +480,13 @@ class SchedulerService:
         run_id: str,
         *,
         now: float | None = None,
+        include_clock: bool = True,
     ) -> dict[str, object] | None:
         selected = str(run_id or "").strip()
         if not selected:
             return None
-        run = self.repository.get_active_run(selected)
+        options = {} if include_clock else {"include_clock": False}
+        run = self.repository.get_active_run(selected, **options)
         if run is None or str(run.get("status") or "") != "waiting":
             return None
         try:
@@ -479,12 +495,13 @@ class SchedulerService:
             return None
         task_status = str(getattr(link, "status", "") or "").strip().lower()
         terminal_status = scheduler_terminal_status_for_task(task_status)
-        if terminal_status is None:
-            return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if run.get('cancel_requested_at'):
             from .active_run_closeout import _task_execution_claim_live_or_unknown
-            if not run.get('cancel_cleanup_confirmed') or _task_execution_claim_live_or_unknown(self, run):
+            if (terminal_status is None or not run.get('cancel_cleanup_confirmed')
+                    or _task_execution_claim_live_or_unknown(self, run)):
                 return None
+        if terminal_status is None:
+            return settle_stale_waiting(self, run, now=now) if task_status == "active" else None
         if terminal_status == "done" and waiting_completion_pending(self, run, now=now):
             return None
         error_code = "" if terminal_status == "done" else f"SCHEDULED_TASK_{task_status.upper()}"
@@ -497,19 +514,23 @@ class SchedulerService:
             error_code=error_code,
             error_message="" if terminal_status == "done" else f"scheduled task ended as {task_status}",
             now=now,
-            _writer=lambda result: self.repository.finish_waiting_run(selected, result),
+            _writer=lambda result: self.repository.finish_waiting_run(selected, result, expected_waiting=run),
         )
 
     # LLM: Gateway restart and missed lifecycle notifications converge by scanning only scheduler
     # rows already typed as waiting, then applying the same exact-task reconciliation as live wakes.
     # LLM: 可选投影只提供waiting行；每条运行仍按准确ID现读原任务并执行同一终态对账。
     # 函数用途: 批量对账当前 owner 的等待定时执行，保证重启后最终状态仍会收口。
-    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True) -> list[str]:
-        runs, _errors = self.repository.waiting_runs(cheap_checks=True)
+    def reconcile_waiting_runs(self, *, now: float | None = None, cheap_checks: bool = True, page=None) -> list[str]:
+        if page is None:
+            runs, _errors = self.repository.waiting_runs(cheap_checks=True)
+            run_ids = (str(run.get("run_id") or "") for run in runs)
+        else:
+            run_ids = self.repository.waiting_run_id_page(page)
         settled: list[str] = []
-        for run in runs:
-            run_id = str(run.get("run_id") or "")
-            if self.reconcile_waiting_run(run_id, now=now) is not None:
+        options = {} if page is None else {"include_clock": False}
+        for run_id in run_ids:
+            if self.reconcile_waiting_run(run_id, now=now, **options) is not None:
                 settled.append(run_id)
         return settled
 
@@ -566,8 +587,9 @@ class SchedulerService:
         *,
         now: float,
         status: str = "failed",
+        expected_queued: dict[str, object] | None = None,
     ) -> None:
-        fail_unstarted(self, run, error_code, now=now, status=status)
+        fail_unstarted(self, run, error_code, now=now, status=status, expected_queued=expected_queued)
 
 
 # LLM: 来源仅由持久scheduler run构造；定时唤醒不可学习，模型字段不能覆盖，保留main的任务/权限元数据。

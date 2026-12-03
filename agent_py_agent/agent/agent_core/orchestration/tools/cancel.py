@@ -8,7 +8,6 @@ import json
 from dataclasses import dataclass
 from typing import TYPE_CHECKING
 
-from ....common.audit_activation import structured_audit_source_worker_attributes
 from ....runtime_errors import runtime_error_report
 from ....subagents.cancellation import (
     CancelSubagentTaskRequest,
@@ -189,25 +188,6 @@ def execute_cancel_subagents(
         run_ids,
         status_filter_result.statuses,
     )
-    system_managed = _system_managed_source_workers(targets)
-    if system_managed:
-        payload = {
-            "ok": False,
-            "error_code": "AUDIT_SOURCE_WORKER_SYSTEM_MANAGED",
-            "error": (
-                "Audit 来源工作者由命名 Audit 的持久生命周期和租约控制器管理；"
-                "cancel_subagents 不能把保证来源改写成永久取消。"
-            ),
-            "protected_runs": system_managed,
-            "next_action": {
-                "control": "audit_named_clear",
-                "reason": "只有精确命名 Audit 的 clear 或父任务终止才能关闭来源工作者。",
-            },
-        }
-        return _cancel_failure(
-            json.dumps(payload, ensure_ascii=False, indent=2),
-            "AUDIT_SOURCE_WORKER_SYSTEM_MANAGED",
-        )
     if bool(params.get("dry_run")):
         return _cancel_payload_result(
             _CancelPayloadRequest(
@@ -573,31 +553,6 @@ def _denied_text(denied: ManagedChildDenied) -> str:
     if denied.warnings:
         text += f"；scope_warnings={','.join(denied.warnings)}"
     return text
-
-
-# LLM: A model-facing generic cancellation tool cannot terminate the
-# system-managed worker that carries an Audit source guarantee. Exact named
-# Audit control and lifecycle reconcilers call ``cancel_subagent_task`` directly.
-# 中文说明：模型可调用的通用取消工具不能关闭承担 Audit 来源保证的系统工作者；
-# 精确命名 clear 和父任务生命周期控制器仍复用底层统一取消原语。
-def _system_managed_source_workers(
-    targets: list[dict[str, object]],
-) -> list[dict[str, object]]:
-    protected: list[dict[str, object]] = []
-    for item in targets:
-        task = item.get("task")
-        attrs = getattr(task, "attributes", {}) if task is not None else {}
-        if not structured_audit_source_worker_attributes(attrs):
-            continue
-        protected.append(
-            {
-                "run_id": str(getattr(task, "id", "") or ""),
-                "status": str(getattr(task, "status", "") or ""),
-                "worker_key": str(attrs.get("audit_source_worker_key") or ""),
-                "watch_id": str(attrs.get("audit_source_watch_id") or ""),
-            }
-        )
-    return protected
 
 
 def _dry_run_targets(targets: list[dict[str, object]]) -> list[dict[str, object]]:

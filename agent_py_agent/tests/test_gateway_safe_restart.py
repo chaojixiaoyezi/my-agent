@@ -337,6 +337,79 @@ def test_planned_restart_resumes_turns_immediately_and_first(tmp_path):
     assert fresh_path.name in ordered
 
 
+@pytest.mark.parametrize("lock_kind", ["json", "turn"])
+def test_planned_processing_scan_reuses_startup_semantics_after_a_busy_entry(tmp_path, monkeypatch, lock_kind):
+    from agent_py_agent.agent.gateway_parts.io import (
+        gateway_turn_transition,
+        locked_file_transition,
+    )
+    from agent_py_agent.agent.gateway_parts.recovery import ProcessingRecoveryScan
+    from agent_py_agent.cli import gateway_loops, gateway_process
+    from agent_py_agent.cli.models import GatewayRunContext, GatewayStartupRecovery
+
+    agent = _agent(tmp_path, gateway_processing_timeout_seconds=1, gateway_request_max_attempts=1,
+                   retention_scan_slice_entries=1)
+    paths = gateway_paths(agent)
+    paths.processing.mkdir(parents=True)
+    old = paths.processing / "gwreq-held-by-predecessor.json"
+    write_json_file(old, {
+        "id": old.stem, "kind": "ask", "prompt": "原回合", "attempts": 1, "status": "processing",
+        "turn_phase": "open", "lease_started_at": time.time() - 60,
+    })
+    startup = GatewayStartupRecovery(ProcessingRecoveryScan())
+    context = GatewayRunContext(
+        agent, paths, tmp_path / "config.yaml", process_started_at=time.time(),
+        process_identity=gateway_process.build_process_identity(), startup_recovery=startup,
+    )
+    monkeypatch.setattr(gateway_process, "_recover_gateway_stale_attempts",
+                        lambda _: {"count": 0, "error": "", "unidentified": []})
+    entered, release = threading.Event(), threading.Event()
+
+    def hold():
+        lock = locked_file_transition(old) if lock_kind == "json" else gateway_turn_transition(paths, old.stem)
+        with lock:
+            entered.set()
+            assert release.wait(5)
+
+    holder = threading.Thread(target=hold)
+    holder.start()
+    dispatcher = object.__new__(gateway_loops._RequestDispatcher)
+    dispatcher.paths = paths
+    dispatcher.bootstrap_agent = agent
+    dispatcher._startup_processing_recovery = startup
+    dispatcher._processing_recovery_scan = startup.scan
+    dispatcher._recover_throttle = gateway_loops._RecoverThrottle(agent)
+    observed = []
+    try:
+        assert entered.wait(2)
+        marker = {"request_id": "gwrestart-locked-predecessor"}
+        assert gateway_process._cmd_gateway_run_setup(agent, paths, context=context, restart_marker=marker)[0] == 0
+        assert startup.pending and startup.planned_restart
+        assert read_json_file(paths.state)["processing_recovery_pending"] is True
+        # 派发恢复只有在本代监听就绪后才能接手同一份游标。
+        dispatcher._recover_once()
+        assert old.exists() and not (paths.inbox / old.name).exists()
+        startup.ready_callback.set_result(lambda: observed.append((startup.requeued, startup.failed)))
+        dispatcher._recover_once()
+        assert startup.pending and not observed
+        release.set()
+        holder.join(2)
+        assert not holder.is_alive()
+        for _ in range(4):
+            if not startup.pending:
+                break
+            dispatcher._recover_once()
+        assert not startup.pending and observed == [(1, 0)]
+        payload = read_json_file(paths.inbox / old.name)
+        assert payload["active_turn_recovery"]["cause"] == "gateway_safe_restart"
+        assert float(payload.get("not_before_at") or 0) <= time.time()
+        assert not old.exists() and not (paths.failed / old.name).exists()
+    finally:
+        release.set()
+        holder.join(2)
+        startup.scan.close()
+
+
 def test_classification_and_state_for_planned_restart(tmp_path):
     paths = _paths(tmp_path)
     context = SimpleNamespace(paths=paths, process_identity={"pid": os.getpid()}, process_started_at=time.time())
@@ -344,26 +417,14 @@ def test_classification_and_state_for_planned_restart(tmp_path):
         context, {"summary": "safe restart drained", "restart": {"request_id": "gwrestart-3", "reason": "升级"}},
     )
     assert (termination.status, termination.kind, termination.exit_code) == ("stopped", "planned_restart", 0)
-    events: list[tuple[str, dict]] = []
-    agent = SimpleNamespace()
-    import agent_py_agent.cli.gateway_process as gateway_process
-
-    original = gateway_process.log_gateway_event
-    gateway_process.log_gateway_event = lambda _agent, event, payload: events.append((event, payload))
-    try:
-        _record_gateway_service_termination(paths, agent, 123, termination)
-    finally:
-        gateway_process.log_gateway_event = original
+    _record_gateway_service_termination(paths, SimpleNamespace(), 123, termination)
     state = json.loads(paths.state.read_text(encoding="utf-8"))
     assert state["status"] == "stopped" and state["termination_kind"] == "planned_restart"
     assert "error_code" not in state
-    assert events[0][0] == "gateway_run_stopped"
 
 
 def test_handover_spawns_successor_with_after_pid(monkeypatch):
-    events: list[str] = []
     monkeypatch.setattr(handover, "service_manager_restarts_gateway", lambda: False)
-    monkeypatch.setattr(handover, "log_gateway_event", lambda _agent, event, _payload: events.append(event))
     spawned: list[list[str]] = []
     written: list[tuple[int, list[str]]] = []
     code = handover.hand_over_to_successor(
@@ -374,12 +435,10 @@ def test_handover_spawns_successor_with_after_pid(monkeypatch):
     assert code == 0
     assert spawned == [["python", "-m", "agent_py_agent", "gateway", "run", "--after-pid", "321"]]
     assert written == [(654, spawned[0])]
-    assert events == ["gateway_restart_handover"]
 
 
 def test_handover_under_service_manager_exits_75_without_spawning(monkeypatch):
     monkeypatch.setattr(handover, "service_manager_restarts_gateway", lambda: True)
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *_args: None)
 
     def refuse(_command):
         raise AssertionError("托管时不能自己拉起接班进程")
@@ -410,8 +469,6 @@ def test_service_loop_drain_returns_restart_report(tmp_path, monkeypatch):
     agent = _agent(tmp_path, gateway_restart_turn_wait_seconds=1, gateway_restart_drain_timeout_seconds=1)
     paths = gateway_paths(agent)
     paths.root.mkdir(parents=True, exist_ok=True)
-    events: list[str] = []
-    monkeypatch.setattr(handover, "log_gateway_event", lambda _agent, event, _payload: events.append(event))
     context = SimpleNamespace(paths=paths, agent=agent, process_started_at=123.0)
     identity = {"pid": os.getpid()}
     assert handover.drain_for_requested_restart(context, identity) is None, "没有请求时继续服务"
@@ -421,7 +478,6 @@ def test_service_loop_drain_returns_restart_report(tmp_path, monkeypatch):
     assert report["restart"]["old_pid"] == os.getpid()
     assert service.restart_completed_path(paths).exists()
     assert not service.restart_request_path(paths).exists()
-    assert events[0] == "gateway_restart_requested" and events[-1] == "gateway_restart_drained"
     assert read_json_file(paths.state)["restart_drain"]["phase"] == "tool_drain"
 
 
@@ -450,7 +506,6 @@ def test_drain_timeout_cancels_restart_and_notifies_requester(tmp_path, monkeypa
                    gateway_restart_force_on_drain_timeout=False)
     paths = gateway_paths(agent)
     paths.root.mkdir(parents=True, exist_ok=True)
-    monkeypatch.setattr(handover, "log_gateway_event", lambda *_args: None)
     store = agent.conversation_store
     thread = store.threads.get_or_create({
         "canonical_user_id": "admin", "channel": "tui",
@@ -678,9 +733,10 @@ def test_incident_background_slice_finishes_log_before_tool_drain(tmp_path, monk
     monkeypatch.setattr(handover.admission, 'snapshot', lambda: {'total': turns['count']})
     # LLM: 仅冻结进程切换前的真实阶段观察，等待回合时不得已关闭工具门。
     # 函数用途: 把turn_wait交给后台片继续，并核对下一阶段已完成日志。
-    def progress(_agent, event, facts):
-        if event != 'gateway_restart_draining':
-            return
+    publish_drain_state = handover._publish_drain_state
+
+    def progress(paths, facts):
+        publish_drain_state(paths, facts)
         phases.append(facts['phase'])
         if facts['phase'] == 'turn_wait':
             assert facts['active_turns'] == foreground + 1
@@ -705,7 +761,7 @@ def test_incident_background_slice_finishes_log_before_tool_drain(tmp_path, monk
         except BaseException as exc:
             errors.append(exc)
             ready.set()
-    monkeypatch.setattr(handover, 'log_gateway_event', progress)
+    monkeypatch.setattr(handover, '_publish_drain_state', progress)
     worker = threading.Thread(target=scheduled_slice)
     worker.start()
     try:
@@ -735,8 +791,7 @@ def test_incident_handover_force_timeout_metadata(tmp_path, monkeypatch, operati
     context = SimpleNamespace(paths=paths, agent=agent, process_started_at=1)
     service.submit_restart_request(paths, target_pid=os.getpid(), requester={}, reason='r',
                                    cooldown_seconds=0, operation=operation)
-    events, entered, release = [], threading.Event(), threading.Event()
-    monkeypatch.setattr(handover, 'log_gateway_event', lambda _a, event, facts: events.append((event, facts)))
+    entered, release = threading.Event(), threading.Event()
     # LLM: 在真实工具准入中停住线程，直到主测试读完超时结果才退出，不执行外部业务。
     # 函数用途: 确保超时当刻确实还有一个工具未退。
     def long_tool():
@@ -754,13 +809,10 @@ def test_incident_handover_force_timeout_metadata(tmp_path, monkeypatch, operati
             assert result['restart'] == marker
             assert marker['forced_after_drain_timeout'] is True and marker['executing_tools_at_exit'] == 1
             assert restart_gate.tool_gate_closed() and service.restart_phase()['phase'] == 'exiting'
-            assert events[-1][0] == 'gateway_restart_drained'
-            assert events[-1][1]['forced_after_drain_timeout'] is True
-            assert events[-1][1]['executing_tools_at_exit'] == 1
         else:
             assert result is None and not service.restart_completed_path(paths).exists()
             assert not restart_gate.tool_gate_closed()
-            assert events[-1][1]['reason'] == 'drain_timeout'
+            assert read_json_file(paths.state)['restart_drain']['reason'] == 'drain_timeout'
     finally:
         release.set()
         worker.join(5)
@@ -809,7 +861,6 @@ def test_incident_stop_arriving_after_drain_reopens_gate(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
     context = SimpleNamespace(paths=paths, agent=_cli_agent(), process_started_at=1)
     service.submit_restart_request(paths, target_pid=os.getpid(), requester={}, reason='r', cooldown_seconds=0)
-    monkeypatch.setattr(handover, 'log_gateway_event', lambda *_args: None)
     monkeypatch.setattr(handover, 'stop_request_targets_process', lambda *_args, **_kwargs: True)
     # LLM: 执行真实排空，随后注入原停止文件；不伪造成功或替换工具门。
     # 函数用途: 固定重现两层停止复核之间的竞态。

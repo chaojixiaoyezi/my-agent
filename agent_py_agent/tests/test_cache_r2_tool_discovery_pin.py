@@ -8,10 +8,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core._tool_loop_service import _load_discovered_tools
+from agent_py_agent.agent.agent_core.native_tool_protocol import native_tool_presentation_scope
 from agent_py_agent.agent.agent_core.tool_loop.deferred_schema_reload import (
     reload_schema_after_blind_call,
 )
 from agent_py_agent.agent.backends import http
+from agent_py_agent.agent.backends.base import BackendOptions
+from agent_py_agent.agent.backends.openai_chat import OpenAICompatibleBackend
 from agent_py_agent.agent.conversation.tool_discovery import (
     active_tools_for_compact,
     discovery_cache_pinned,
@@ -47,18 +50,33 @@ def _pin(agent, enabled: bool) -> None:
     setattr(agent.config, _KEY, enabled)
 
 
+def _verified_params(agent, monkeypatch, **kwargs):
+    from agent_py_agent.agent.tooling.runtime_contracts import ProviderToolCapability
+
+    backend = OpenAICompatibleBackend(BackendOptions(
+        api_base="https://provider.invalid/v1", api_key="fake", model_name="test",
+    ))
+    monkeypatch.setattr(agent, "backend", backend)
+    monkeypatch.setattr(backend, "probe_tool_capability", lambda: ProviderToolCapability(
+        backend.name, backend._tool_endpoint(), backend.model_name, backend.stream_enabled, True, "fixture",
+    ))
+    backend.bind_native_schema_evidence(shallow_schema="supported", off_list_calls="supported",
+                                       strict=False, evidence="offline-provider-fixture")
+    return SimpleNamespace(
+        tool_protocol_snapshot=backend.probe_tool_protocol_snapshot(run_id="run"),
+        tool_runtime_snapshot=agent.tools.runtime_snapshot(run_id="run"), allowed_tools=None, **kwargs,
+    )
+
+
 # LLM: 默认关闭；只有布尔 True 才算打开，字符串/数字/缺配置一律按关闭，避免误开改变模型请求。
 # 函数用途: 锁住开关默认值、严格读取以及 YAML 与参数中心的同名登记。
-def test_pin_switch_defaults_off_and_is_registered():
-    assert getattr(AgentConfig(), _KEY) is False
-    assert discovery_cache_pinned(SimpleNamespace(config=SimpleNamespace(**{_KEY: True}))) is True
-    for value in (False, "true", 1, None):
-        assert discovery_cache_pinned(SimpleNamespace(config=SimpleNamespace(**{_KEY: value}))) is False
-    assert discovery_cache_pinned(None) is False
+def test_pin_switch_defaults_on_and_is_registered():
+    assert getattr(AgentConfig(), _KEY) is True
+    assert not discovery_cache_pinned(None, None)
     yaml_text = (Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml").read_text(encoding="utf-8")
-    assert f"\n{_KEY}: false\n" in yaml_text
+    assert f"\n{_KEY}: true\n" in yaml_text
     spec = parameter_registry()[_KEY]
-    assert spec.default is False and spec.category == "工具" and spec.description
+    assert spec.default is True and spec.category == "工具" and spec.description
     assert _KEY in LIVE_SWITCH_KEYS and _KEY in TUNABLE_KEYS
     assert spec.effect == EFFECT_IMMEDIATE and spec.writable and spec.user_editable
 
@@ -91,16 +109,18 @@ def test_pin_registry_without_live_config_uses_params_fallback(tmp_path, monkeyp
 def test_pin_file_refresh_changes_search_delivery_without_rebuilding_registry(tmp_path, monkeypatch):
     agent, _thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
     path = tmp_path / "live-switch.yaml"
-    path.write_text(f"{_KEY}: false\n", encoding="utf-8")
+    path.write_text(f"{_KEY}: true\n", encoding="utf-8")
     agent.config.config_path = str(path)
     register_live_config(agent.config)
     registry = agent.tools
-    snapshot = registry.runtime_snapshot()
-    for enabled in (True, False, True):
+    params = _verified_params(agent, monkeypatch)
+    snapshot = params.tool_runtime_snapshot
+    for enabled in (False, True, False):
         path.write_text(f"{_KEY}: {str(enabled).lower()}\n", encoding="utf-8")
         assert _KEY in refresh_live_switches(agent.config, force=True)
         assert agent.tools is registry and registry.tool_discovery_cache_pin_enabled is enabled
-        outcome = _search_deferred_tool_result(registry, "read_file", limit=1, snapshot=snapshot)
+        with native_tool_presentation_scope(agent, params):
+            outcome = _search_deferred_tool_result(registry, "read_file", limit=1, snapshot=snapshot)
         body = json.loads(outcome.result_envelope["tool_output_policy"]["live_prompt_output"])
         assert ("input_schema" in body["tools"][0]) is enabled
         assert body["loaded_for_next_model_call"] == ([] if enabled else ["read_file"])
@@ -111,13 +131,13 @@ def test_pin_file_refresh_changes_search_delivery_without_rebuilding_registry(tm
 def test_pin_settings_entry_is_immediate_writable_and_rejects_invalid_values(tmp_path, monkeypatch):
     agent, _thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
     path = tmp_path / "settings.yaml"
-    path.write_text(f"{_KEY}: false\n", encoding="utf-8")
+    path.write_text(f"{_KEY}: true\n", encoding="utf-8")
     agent.config.config_path = str(path)
     register_live_config(agent.config)
     tool = UserConfigTool(agent)
     found = tool.execute({"action": "search", "key": _KEY})
     assert found.ok and _KEY in found.output
-    for enabled in (True, False):
+    for enabled in (False, True):
         result = tool.execute({"action": "set", "key": _KEY, "value": str(enabled).lower()})
         assert result.ok, result.output
         refresh_live_switches(agent.config, force=True)
@@ -136,13 +156,14 @@ def test_pin_settings_entry_is_immediate_writable_and_rejects_invalid_values(tmp
 def test_pinned_tool_search_inlines_schema_and_keeps_next_request_tools(tmp_path, monkeypatch):
     agent, _thread, _prior, records = _setup(tmp_path, monkeypatch, False)
     _pin(agent, True)
-    outcome = _search_deferred_tool_result(agent.tools, "read_file", limit=1, snapshot=agent.tools.runtime_snapshot())
+    params = _verified_params(agent, monkeypatch, loaded_tool_names=[], live_archive_state={})
+    with native_tool_presentation_scope(agent, params):
+        outcome = _search_deferred_tool_result(agent.tools, "read_file", limit=1, snapshot=params.tool_runtime_snapshot)
     live = json.loads(outcome.result_envelope["tool_output_policy"]["live_prompt_output"])
     assert live["loaded_for_next_model_call"] == [] and live["callable_by_name"] == ["read_file"]
     assert live["tools"][0]["name"] == "read_file" and live["tools"][0]["input_schema"]
     assert outcome.result_envelope["tool_search"]["loaded_tool_names"] == ["read_file"]
-    params = SimpleNamespace(loaded_tool_names=[], live_archive_state={})
-    _load_discovered_tools(params, records[0], agent=agent)
+    _load_discovered_tools(params, {**records[0], "tool_result_envelope": outcome.result_envelope}, agent=agent)
     assert params.loaded_tool_names == [] and "loaded_tool_order" not in params.live_archive_state
     _pin(agent, False)
     old_live = json.loads(_search_deferred_tool_result(
@@ -158,8 +179,10 @@ def test_pinned_tool_search_inlines_schema_and_keeps_next_request_tools(tmp_path
 def test_pinned_discovery_records_history_only_and_folds_at_compact(tmp_path, monkeypatch):
     agent, thread, _prior, records = _setup(tmp_path, monkeypatch, False)
     _pin(agent, True)
-    params = SimpleNamespace(task_attributes={"conversation_thread_id": thread.thread_id})
-    persist_discovered_tools(agent, params, records[0])
+    params = _verified_params(agent, monkeypatch, task_attributes={"conversation_thread_id": thread.thread_id})
+    with native_tool_presentation_scope(agent, params):
+        outcome = _search_deferred_tool_result(agent.tools, "read_file", limit=1, snapshot=params.tool_runtime_snapshot)
+    persist_discovered_tools(agent, params, {**records[0], "tool_result_envelope": outcome.result_envelope})
     current = agent.conversation_store.threads.load(thread.thread_id)
     assert thread_loaded_tools(agent, params) == set()
     assert "read_file" in current.metadata["discovered_tool_history"]
@@ -175,11 +198,8 @@ def test_pinned_discovery_records_history_only_and_folds_at_compact(tmp_path, mo
 def test_pinned_blind_call_inlines_micro_schema_without_loading(tmp_path, monkeypatch):
     agent, thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
     _pin(agent, True)
-    snapshot = agent.tools.runtime_snapshot()
-
     def run():
-        params = SimpleNamespace(loaded_tool_names=[], tool_runtime_snapshot=snapshot, allowed_tools=None,
-                                 live_archive_state={})
+        params = _verified_params(agent, monkeypatch, loaded_tool_names=[], live_archive_state={})
         record = {"tool": "read_file", "ok": False, "tool_execution": {"failure_stage": "validation"}}
         return params, record, reload_schema_after_blind_call(agent, params, record)
 
@@ -217,7 +237,9 @@ class _SearchScenarioWire(CacheScenarioWire):
 @pytest.mark.parametrize("pinned", [True, False])
 def test_real_chain_tool_search_changes_native_tools_only_when_unpinned(tmp_path, monkeypatch, pinned):
     from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.tests.test_generic_pin_discovery_wire import _declare_chat_evidence
 
+    _declare_chat_evidence(monkeypatch)
     config = replace(_agent_config(tmp_path, model_reasoning_effort="max"), api_base="https://api.deepseek.com/v1",
                      model_name="deepseek-v4-flash", **{_KEY: pinned})
     agent = SimpleAgent(config, tmp_path / "root")
@@ -251,12 +273,12 @@ def test_real_chain_tool_search_changes_native_tools_only_when_unpinned(tmp_path
 # 函数用途: 锁住非 tool_search 的归档携带加载在两种开关下的差异。
 @pytest.mark.parametrize("envelope", [{"capability_package_tools": {"loaded_tool_names": ["read_file"]}},
                                       {"credential_discovery": {}}])
-def test_pinned_archive_carried_loads_wait_for_compact(tmp_path, monkeypatch, envelope):
+def test_carried_load_without_an_inline_definition_reloads(tmp_path, monkeypatch, envelope):
     agent, _thread, _prior, _records = _setup(tmp_path, monkeypatch, False)
     record = {"tool": "probe", "ok": True, "tool_result_envelope": envelope}
     expected = ["read_file"] if "capability_package_tools" in envelope else ["web_fetch"]
-    for pinned, loaded in ((True, []), (False, expected)):
+    for pinned in (True, False):
         _pin(agent, pinned)
         params = SimpleNamespace(loaded_tool_names=[], live_archive_state={})
         _load_discovered_tools(params, record, agent=agent)
-        assert params.loaded_tool_names == loaded
+        assert params.loaded_tool_names == expected

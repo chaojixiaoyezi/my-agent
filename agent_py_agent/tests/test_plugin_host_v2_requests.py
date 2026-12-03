@@ -42,7 +42,7 @@ def test_unknown_execution_must_not_be_reported_succeeded():
 
 # LLM: 规范终态优先于取消标记和运输未知。
 # 函数用途: 验证所有终态由原权威记录决定。
-@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled"])
+@pytest.mark.parametrize("status", ["succeeded", "failed", "cancelled", "interrupted", "work_pending"])
 def test_canonical_terminal_wins(status):
     assert project_request_state(receipt_state="queued", claim_state="running",
         cancellation_requested=True, canonical_terminal={"status": status},
@@ -177,6 +177,9 @@ def test_response_projection_is_not_terminal_authority(request_case):
         {"id": payload["id"], "ok": True, "status": "done"})
     facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert facts is not None and facts["state"] == "queued" and facts["terminal"] is None
+    (paths.inbox / (payload["id"] + ".json")).unlink()
+    facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+    assert facts["state"] == "unknown" and facts["terminal"] is None
 
 
 # LLM: 使用真实claim及原canonical writer，不手写终态文件充当成功执行证据。
@@ -199,6 +202,25 @@ def test_reader_tracks_claim_cancel_and_canonical_terminal(request_case):
     assert final["state"] == "cancelled" and final["terminal"]["status"] == "cancelled"
     assert final["terminal"]["resources_stopped"] is None
     assert final["terminal"]["usage"] == {"input_tokens": None, "output_tokens": None}
+
+
+@pytest.mark.parametrize("field,value", [("turn_phase", "closing"), ("status", "done"), ("ok", True)])
+def test_request_reader_requires_consistent_closed_work_pending(request_case, field, value):
+    paths, owner, payload = request_case
+    request_id = payload["id"]
+    name = request_id + ".json"
+    claim = claim_request(paths, paths.inbox / name)
+    assert claim is not None
+    row = json.loads(claim.path.read_bytes())
+    response = {"id": request_id, "status": "work_pending", "ok": False, "turn_phase": "closed"}
+    terminal = recovery._terminal_gateway_request_payload(request_id, row, response)
+    evidence = terminal if field == "turn_phase" else terminal["terminal_response"]
+    evidence[field] = value
+    write_json_file_atomic(paths.terminal / name, terminal)
+
+    with pytest.raises(HostAPIError) as caught:
+        read_request_facts(paths, request_id, expected_owner=owner, installation_ref="install-one")
+    assert caught.value.code == "STORE_UNAVAILABLE" and caught.value.status == 503
 
 
 # LLM: 元数据范围检查不是授权替身；未通过owner/安装检查不能暴露资源。
@@ -231,6 +253,151 @@ def test_request_reader_rejects_corrupt_canonical(request_case, tmp_path, damage
     with pytest.raises(HostAPIError) as caught:
         read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
     assert caught.value.code == "STORE_UNAVAILABLE"
+
+
+def _raw_terminal(request_case):
+    paths, _, payload = request_case
+    request_id = payload["id"]
+    claim = claim_request(paths, paths.inbox / f"{request_id}.json")
+    assert claim is not None
+    source = json.loads(claim.path.read_bytes())
+    terminal = recovery._terminal_gateway_request_payload(request_id, source,
+        {"id": request_id, "status": "done", "ok": True, "ended_at": 1.0})
+    return paths.terminal / claim.path.name, terminal
+
+
+@pytest.mark.parametrize("storage", ["loose", "sealed"])
+@pytest.mark.parametrize("damage", ["duplicate_id", "duplicate_response_ok", "fingerprint", "owner", "installation",
+                                    "not_closed", "conflicting_status", "conflicting_error", "invalid_token"])
+def test_request_reader_rejects_ambiguous_terminal_with_live_claim(request_case, storage, damage):
+    from agent_py_agent.agent.gateway_parts.owner_retention import _publish_receipt_segment
+
+    paths, owner, payload = request_case
+    target, terminal = _raw_terminal(request_case)
+    if damage == "fingerprint":
+        terminal["request_fingerprint"] = "f" * 64
+    elif damage == "owner":
+        terminal["host_request_owner.v1"] = asdict(OwnerIdentity.provider_user("local", "bob"))
+    elif damage == "installation":
+        terminal["metadata"]["plugin_provenance"]["installation_ref"] = "install-two"
+    elif damage == "not_closed":
+        terminal["turn_phase"] = "open"
+    elif damage == "conflicting_status":
+        terminal["terminal_response"]["status"] = "failed"
+    elif damage == "conflicting_error":
+        terminal["terminal_response"]["error_code"] = "MODEL_EMPTY_RESPONSE"
+    elif damage == "invalid_token":
+        terminal["durable_terminal_commit_token"] = False
+    raw = json.dumps(terminal).encode()
+    if damage == "duplicate_id":
+        raw = b'{"id": "other", ' + raw[1:]
+    elif damage == "duplicate_response_ok":
+        raw = raw.replace(b'"terminal_response": {', b'"terminal_response": {"ok": false, ', 1)
+    if storage == "sealed":
+        # 产品封存入口不会主动产生这些坏回执。用原段发布器将测试字节放进 SHA 一致的段。
+        _publish_receipt_segment(paths, [(payload["id"], [(target.relative_to(paths.root).as_posix(), raw)])])
+        assert not target.exists()
+    else:
+        target.write_bytes(raw)
+    with pytest.raises(HostAPIError) as caught:
+        read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+    assert caught.value.code == "STORE_UNAVAILABLE" and caught.value.status == 503
+    assert (paths.processing / target.name).exists()
+
+
+def test_request_reader_waits_for_terminal_durability_before_superseding_hot_claim(request_case):
+    from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
+
+    paths, owner, payload = request_case
+    target, terminal = _raw_terminal(request_case)
+    terminal[TERMINAL_COMMIT_TOKEN] = "a" * 32
+    write_json_file_atomic(target, terminal, durability="terminal")
+    pending = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+    assert pending["state"] == "unknown" and pending["terminal"] is None
+
+    recovery._confirm_terminal_durability(target, terminal)
+    done = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+    assert done["state"] == "succeeded" and done["terminal"]["status"] == "succeeded"
+    assert (paths.processing / target.name).exists()
+
+
+@pytest.mark.parametrize("move", ["after_open", "after_read"])
+def test_request_reader_rechecks_confirmation_when_terminal_is_sealed_mid_read(request_case, monkeypatch, move):
+    import os
+
+    from agent_py_agent.agent.common import nofollow_fs
+    from agent_py_agent.agent.gateway_parts.owner_retention import (
+        lookup_sealed_receipt,
+        seal_gateway_receipts_slice,
+    )
+    from agent_py_agent.agent.plugin_host import requests
+
+    paths, owner, payload = request_case
+    target, terminal = _raw_terminal(request_case)
+    request_id = payload["id"]
+    response = terminal["terminal_response"]
+    recovery._commit_gateway_terminal_request(paths, paths.processing / target.name, paths.done, request_id, terminal)
+    write_json_file_atomic(paths.responses / target.name, response)
+    recovery.mark_gateway_terminal_projection_complete(paths, request_id, response, settlement_pending=False)
+    relative = target.relative_to(paths.root)
+    original = target.read_bytes()
+
+    def seal():
+        result = seal_gateway_receipts_slice(paths, before=100, max_entries=4, max_ms=1000)
+        assert result["sealed_requests"] == 1 and result["errors"] == []
+        assert not target.exists()
+
+    if move == "after_open":
+        check = nofollow_fs._snapshot_leaf_identity
+        terminal_directory = target.parent.stat()
+
+        def seal_before_identity(parent_fd, name, before, opened, descriptor):
+            if name == target.name and os.path.samestat(os.fstat(parent_fd), terminal_directory):
+                seal()
+            return check(parent_fd, name, before, opened, descriptor)
+
+        monkeypatch.setattr(nofollow_fs, "_snapshot_leaf_identity", seal_before_identity)
+    else:
+        read = requests.read_bytes_beneath
+
+        def seal_after_terminal_bytes(root, parts, **kwargs):
+            raw = read(root, parts, **kwargs)
+            if relative.parts == parts and raw is not None:
+                seal()
+            return raw
+
+        monkeypatch.setattr(requests, "read_bytes_beneath", seal_after_terminal_bytes)
+    facts = read_request_facts(paths, request_id, expected_owner=owner, installation_ref="install-one")
+    assert facts["state"] == "succeeded" and facts["terminal"]["status"] == "succeeded"
+    assert lookup_sealed_receipt(paths, relative.as_posix()) == original
+
+
+def test_request_reader_preserves_archive_coverage_error_without_rebuild(request_case):
+    from agent_py_agent.agent.gateway_parts.owner_retention import (
+        GatewayArchiveCoveragePending,
+        _publish_receipt_segment,
+    )
+
+    paths, owner, payload = request_case
+    target, terminal = _raw_terminal(request_case)
+    raw = json.dumps(terminal).encode()
+    _publish_receipt_segment(paths, [(payload["id"], [(target.relative_to(paths.root).as_posix(), raw)])])
+    assert not target.exists()
+    facts = read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+    assert facts["state"] == "succeeded"  # 已封存规范终态优先于残留热片。
+    (paths.processing / target.name).unlink()
+    (paths.root / "archive" / "receipts-index.sqlite3").unlink()
+    before = {str(path.relative_to(paths.root)): path.read_bytes() for path in paths.root.rglob("*") if path.is_file()}
+    with pytest.raises(HostAPIError) as caught:
+        read_request_facts(paths, payload["id"], expected_owner=owner, installation_ref="install-one")
+    assert caught.value.code == "STORE_UNAVAILABLE" and caught.value.status == 503
+    assert isinstance(caught.value.__cause__, GatewayArchiveCoveragePending)
+    for wrong_owner, wrong_install in ((OwnerIdentity.provider_user("local", "bob"), "install-one"), (owner, "install-two")):
+        with pytest.raises(HostAPIError) as denied:
+            read_request_facts(paths, payload["id"], expected_owner=wrong_owner, installation_ref=wrong_install)
+        assert denied.value.code == "RESOURCE_NOT_FOUND" and denied.value.status == 404
+    after = {str(path.relative_to(paths.root)): path.read_bytes() for path in paths.root.rglob("*") if path.is_file()}
+    assert after == before
 
 
 # LLM: 不把公开ID拼接为任意路径，不因只读查询物化冷目录。
@@ -509,6 +676,36 @@ def test_public_poll_reads_original_receipt(public_case):
     assert result.data["request"]["state"] == "queued"
     assert result.data["request"]["terminal"] is None
     assert result.data["event_cursor"] and result.data["reply_cursor"]
+
+
+def test_public_poll_observes_hot_claim_during_unrelated_locator_repair_without_granting_control(public_case):
+    from agent_py_agent.agent.gateway_parts.owner_retention import _publish_receipt_segment
+
+    request_id, thread_id = _public_request(public_case)
+    _, _, store, paths, *_ = public_case
+    target = {"request_id": request_id}
+    claim = claim_request(paths, paths.inbox / f"{request_id}.json")
+    assert claim is not None
+    original = claim.path.read_bytes()
+    before = _public_call(public_case, "requests.poll", target)
+    assert before.data["request"]["state"] == "running"
+
+    _publish_receipt_segment(paths, [("unrelated", [("requests/terminal/unrelated.json", b'{}')])])
+    locator = paths.root / "archive" / "receipts-index.sqlite3"
+    locator.unlink()
+    observed = _public_call(public_case, "requests.poll", {**target, "event_cursor": before.data["event_cursor"]})
+    assert observed.data["request"] == before.data["request"] and not observed.data["events"]
+    with pytest.raises(HostAPIError) as cancel:
+        _public_call(public_case, "requests.cancel",
+                     {**target, "expected_revision": before.data["request"]["revision"]}, "archive-pending-cancel")
+    assert cancel.value.code == "STORE_UNAVAILABLE"
+    with pytest.raises(HostAPIError) as steer:
+        _public_call(public_case, "requests.interject",
+                     {**target, "thread_id": thread_id, "message": "继续当前工作", "mode": "steer"})
+    assert steer.value.code == "STORE_UNAVAILABLE"
+    assert not locator.exists() and claim.path.read_bytes() == original
+    assert not list((paths.root / "control_operations").glob("*.json"))
+    assert not store.guidance.pending(target_type="thread", target_id=thread_id)
 
 
 # LLM: 无原执行接缝不得把ask裸排给main；必须明确未就绪而非OUTCOME_UNKNOWN。

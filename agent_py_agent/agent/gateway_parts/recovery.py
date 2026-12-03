@@ -16,32 +16,39 @@ gateway 如果崩在半路，请求会留在 processing 目录。
 processing liveness 直接读取 lease_service，不再经过 runtime 聚合层。
 """
 
+import heapq
 import json
 import math
+import os
+import stat
 import threading
 import time
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
-from contextvars import ContextVar
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from typing import TYPE_CHECKING
 
-from ..common.json_io import locked_json_path
+from ..common.json_io import check_io_deadline, locked_json_path
+from ..common.nofollow_fs import file_descriptor_change_ns, file_identity_snapshot
 from ..conversation.turn_resume_notice import TURN_RESUME_LIMIT_NOTICE, turn_resume_limit_notice
 from ..io.bounded_directory import DirectoryCursor
+from ..io.readonly_sqlite import ProjectionReadUnavailableError
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .inbox_fairness import release_gateway_inbox
 from .io import (
     GATEWAY_REQUEST_FINGERPRINT_SCHEMA,
+    _transient_read_failure,
     append_gateway_history_once,
+    gateway_cleanup_deadline,
     gateway_request_deadline_scope,
     gateway_request_fingerprint,
     gateway_response_path,
     gateway_terminal_cleanup_scope,
     gateway_turn_transition,
     locked_file_transition,
+    lookup_gateway_receipt_bytes,
     read_json_file_report,
     read_json_snapshot,
     release_moved_lock_sidecar,
@@ -55,7 +62,11 @@ from .loop_health import segment_stage
 from .owner_retention import gateway_terminal_exists
 from .paths import GatewayPaths, gateway_chunk_path, gateway_paths_from_root
 from .recovery_pending_index import RecoveryPendingIndex, projection_file_stamp
-from .request_owner_binding import MANAGED_BUSINESS_INGRESS_KEY, frozen_request_owner
+from .request_owner_binding import (
+    MANAGED_BUSINESS_INGRESS_KEY,
+    REQUEST_OWNER_KEY,
+    frozen_request_owner,
+)
 from .request_ready_index import coalesce_ready_notifications, move_pending_request
 from .standalone_sources import StandaloneSourceUnproven, require_standalone_request
 
@@ -72,7 +83,23 @@ _TERMINAL_CANDIDATES_CACHE: dict[
 ] = {}
 # 网关终态请求目录候选列表缓存的最大目录数。
 _TERMINAL_CANDIDATES_CACHE_MAX_COUNT = 32
-_terminal_page_versions: ContextVar[tuple[tuple[str, int], ...]] = ContextVar("terminal_page_versions", default=())
+# 只缓存比较过的字节边界；进程更换或淘汰后由原待核索引重新取证。
+_CHUNK_COMPARE_BLOCK_BYTES = 64 * 1024
+_CHUNK_COMPARE_CACHE_MAX_COUNT = 128
+_CHUNK_COMPARE_GATE = threading.Lock()
+_CHUNK_COMPARE_PROGRESS: OrderedDict[tuple[Path, Path], tuple] = OrderedDict()
+# 终态页的后置预算只允许发表访问游标，不能补做业务结算。
+_TERMINAL_CURSOR_CHECKPOINT_SECONDS = 0.010
+# 退避仅为调度提示；精确版本仍由原待核索引持久保存。
+_TERMINAL_RETRY_CACHE_MAX_COUNT = 1024
+_TERMINAL_RETRY_GATE = threading.Lock()
+_TERMINAL_RETRY: OrderedDict[Path, tuple[int, int, float]] = OrderedDict()
+# 本进程成功同步的文件版本。令牌或文件版本一变，就须重新核实介质。
+_TERMINAL_SYNCED: OrderedDict[Path, tuple[object, str]] = OrderedDict()
+# 预结算完成后仍须重核输入；缓存只省去同一规范版本的重复预结算。
+_TERMINAL_GUIDANCE_PROGRESS: OrderedDict[Path, tuple[int, str]] = OrderedDict()
+# 游标写门忙时，同一进程可从刚访问的位置继续；磁盘版本变化后重新对齐。
+_TERMINAL_VISIT_PROGRESS: OrderedDict[Path, tuple[tuple, str]] = OrderedDict()
 _ACTIVE_TURN_RECOVERY_SCHEMA = "gateway_active_turn_recovery.v1"
 GATEWAY_SAFE_RESTART_CAUSE = "gateway_safe_restart"
 # 续跑次数用完时请求收口的错误码（登记在 contracts.error_taxonomy，恢复动作 request_user_input）。
@@ -97,12 +124,20 @@ class _RecoveryContext:
     planned_restart: bool = False
     process_lease_observations: dict | None = None
     wait_for_terminal_turn: bool = True
+    projection_version: int | None = None
 
 
 @dataclass(frozen=True)
 class GatewayProcessingRecoveryReport:
     summary: dict[str, int]
     load_errors: list[dict]
+
+
+@dataclass
+class _ProcessingConfirmationRetry:
+    identity: tuple
+    attempt: int
+    scheduled: bool = True
 
 
 class ProcessingRecoveryScan:
@@ -112,29 +147,105 @@ class ProcessingRecoveryScan:
         self._cursor = DirectoryCursor()
         self._gate = threading.Lock()
         self._closed = False
+        self._initial = True
+        self._retry: OrderedDict[Path, None] = OrderedDict()
+        self._startup_eof = False
+        self._retry_turn = False
+        self._startup_planned_restart: bool | None = None
+        self._confirmations: dict[Path, _ProcessingConfirmationRetry] = {}
+        self._confirmation_due: list[tuple[float, Path]] = []
 
     def close(self) -> None:
         with self._gate:
             self._closed = True
+            self._retry.clear()
+            self._confirmations.clear()
+            self._confirmation_due.clear()
             self._cursor.close()
 
-    def page(self, directory: Path, *, limit: int, deadline: float) -> Iterator[Path]:
+    def retry(self, path: Path, *, confirmation: _TerminalConfirmationError | None = None) -> bool:
+        with self._gate:
+            previous = self._confirmations.get(path)
+            if self._closed or (previous is not None and previous.scheduled):
+                return False
+            if confirmation is None:
+                self._retry[path] = None
+                return False
+            identity = confirmation.identity
+            same = previous is not None and previous.identity == identity
+            attempt = min(previous.attempt + 1, 5) if same else 1
+            self._confirmations[path] = _ProcessingConfirmationRetry(identity, attempt)
+            heapq.heappush(self._confirmation_due, (time.monotonic() + _recovery_retry_delay(attempt), path))
+            return not same
+
+    def recovery_context(self, context: _RecoveryContext) -> _RecoveryContext:
+        with self._gate:
+            if context.startup:
+                if self._startup_planned_restart is None:
+                    self._startup_planned_restart = context.planned_restart
+                return replace(context, planned_restart=self._startup_planned_restart)
+            if self._startup_planned_restart is None:
+                return context
+            if self._startup_eof and not self._retry and not self._confirmation_due:
+                self._startup_planned_restart = None
+                return context
+            # 首轮目录和它的忙项共享原启动裁决；接手调用仍用它自己的时间和操作预算。
+            return replace(context, startup=True, planned_restart=self._startup_planned_restart)
+
+    def page(self, directory: Path, *, limit: int, deadline: float, startup: bool = False) -> Iterator[Path]:
+        with self._gate:
+            retries = len(self._retry) + len(self._confirmation_due)
         for _ in range(limit):
             if time.monotonic() >= deadline:
                 return
             with self._gate:
                 if self._closed:
                     return
-                entry = self._cursor.next_entry(directory)
-            if entry is None:
-                return
-            if entry.name.endswith(".json"):
-                yield directory / entry.name
+                if self._confirmation_due and self._confirmation_due[0][0] <= time.monotonic():
+                    _, ready = heapq.heappop(self._confirmation_due)
+                    self._confirmations[ready].scheduled = False
+                    self._retry[ready] = None
+                path = None
+                # 页间也轮转，单条和耗尽预算的页都必须给目录发现一次机会。
+                if retries and self._retry and (self._startup_eof or self._retry_turn):
+                    path, _ = self._retry.popitem(last=False)
+                    retries -= 1
+                    self._retry_turn = False
+                elif not startup or not self._startup_eof:
+                    entry = self._cursor.next_entry(directory)
+                    self._initial = False
+                    self._retry_turn = True
+                    if entry is None:
+                        self._startup_eof = startup
+                        if not retries:
+                            return
+                    elif entry.name.endswith(".json"):
+                        candidate = directory / entry.name
+                        if candidate not in self._confirmations:
+                            path = candidate
+                else:
+                    return
+            if path is not None:
+                try:
+                    yield path
+                finally:
+                    with self._gate:
+                        confirmation = self._confirmations.get(path)
+                        if confirmation is not None and not confirmation.scheduled and path not in self._retry:
+                            del self._confirmations[path]
+
+    def confirmation_delay(self) -> float | None:
+        with self._gate:
+            if self._startup_eof and not self._retry and self._confirmation_due:
+                return max(0.0, self._confirmation_due[0][0] - time.monotonic())
+            return None
 
     @property
     def more(self) -> bool:
         with self._gate:
-            return self._cursor.entries is not None
+            return not self._closed and (
+                self._initial or bool(self._retry) or bool(self._confirmation_due) or self._cursor.entries is not None
+            )
 
 
 def gateway_stale_processing(paths: GatewayPaths, timeout_seconds: int) -> list[dict]:
@@ -264,14 +375,15 @@ def recover_gateway_processing_requests_report(
 def recover_gateway_processing_slice(
     paths: GatewayPaths, scan: ProcessingRecoveryScan, context: _RecoveryContext, *, limit: int, slice_ms: int,
 ) -> GatewayProcessingRecoveryReport:
-    """只用于运行中的维护车道，忙项留在原活跃目录等待下轮。"""
+    """启动接班与周期维护复用原游标，忙项留在活跃目录等待下轮。"""
     deadline = time.monotonic() + slice_ms / 1000
-    context = replace(context, process_lease_observations={}, wait_for_terminal_turn=False)
-    entries = scan.page(paths.processing, limit=limit, deadline=deadline)
-    return _recover_processing_paths(paths, entries, context, deadline=deadline)
+    context = replace(scan.recovery_context(context), process_lease_observations={}, wait_for_terminal_turn=False)
+    entries = scan.page(paths.processing, limit=limit, deadline=deadline, startup=context.startup)
+    return _recover_processing_paths(paths, entries, context, deadline=deadline,
+                                     retry=scan.retry if context.startup else None)
 
 
-def _recover_processing_paths(paths, entries, context, *, deadline=None) -> GatewayProcessingRecoveryReport:
+def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=None) -> GatewayProcessingRecoveryReport:
     summary = {"requeued": 0, "failed": 0, "checked": 0, "archived": 0, "projected": 0}
     load_errors: list[dict] = []
     with coalesce_ready_notifications(paths.inbox):
@@ -285,9 +397,17 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None) -> Gate
             except BlockingIOError as exc:
                 if deadline is None:
                     raise
+                if retry is not None:
+                    retry(request_path)
+                    if time.monotonic() >= deadline:
+                        break
+                    continue
                 if time.monotonic() >= deadline:
                     break
                 load_errors.append(runtime_error_report(exc, context="gateway.recovery.processing.read"))
+                continue
+            if (payload_report.lock_busy or payload_report.transient) and retry is not None:
+                retry(request_path)
                 continue
             if deadline is not None and not payload_report.payload and not request_path.exists():
                 continue
@@ -295,11 +415,27 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None) -> Gate
                 load_errors.append(payload_report.load_error)
             try:
                 budget = (nullcontext() if deadline is None else
-                          gateway_request_deadline_scope(deadline - time.monotonic(), cleanup=True))
+                          gateway_request_deadline_scope(0, enqueued_at=deadline, cleanup=True))
                 with budget:
                     action = _recover_one_processing_request(paths, request_path, context, payload_report)
+            except _ModelWaitRecoveryUnconfirmed as exc:
+                report = runtime_error_report(exc, context="gateway.recovery.model_wait")
+                report.update(path=str(request_path), error_code="GATEWAY_MODEL_WAIT_RECOVERY_UNCONFIRMED",
+                              reason=exc.reason, effect_outcome="unknown",
+                              next_action="核对原请求的领取代次、执行进程身份和退出凭据。请勿重放原模型调用。")
+                load_errors.append(report)
+                continue
+            except _TerminalConfirmationError as exc:
+                if retry is None or (retry(request_path, confirmation=exc) and not isinstance(exc, BlockingIOError)):
+                    load_errors.append(exc.diagnostic())
+                continue
             except Exception as exc:
-                if deadline is not None and isinstance(exc, BlockingIOError):
+                if deadline is not None and _retryable_recovery_io(exc):
+                    if retry is not None:
+                        retry(request_path)
+                        if time.monotonic() >= deadline:
+                            break
+                        continue
                     load_errors.append(runtime_error_report(exc, context="gateway.recovery.processing"))
                     continue
                 committed, report = _recovery_failure_observation(
@@ -428,7 +564,7 @@ def _recover_one_processing_request(
     validated_gateway_request_fingerprint(payload, request_id)
     # 终态未知必须上报原恢复错误，不能落到 stale/pending 分支重新排队。
     if (
-        gateway_terminal_exists(paths, f"{request_id}.json")
+        _processing_terminal_exists(paths, request_path, payload)
         or payload.get("schema_version") == "gateway_terminal_request.v1"
         or payload.get("capability_closeout") is not None
     ):
@@ -436,13 +572,17 @@ def _recover_one_processing_request(
 
         with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
             if not acquired:
+                if context.startup and not context.wait_for_terminal_turn:
+                    raise BlockingIOError("原终态提交正在进行")
                 return ""
             action = _recover_and_release_actor(
                 paths, request_path, payload, context, _settle_committed_terminal,
-                operation_scope=gateway_terminal_cleanup_scope,
+                operation_scope=_processing_terminal_cleanup_scope,
             )
             if action == "archived":
                 reap_terminal_closeout(paths, payload)
+            elif context.startup and not context.wait_for_terminal_turn and action == "":
+                raise BlockingIOError("原终态尚未完成启动对账")
             return action
     if payload.get("status") == "processing":
         from .terminal_closeout_intent import read_terminal_closeout
@@ -452,12 +592,23 @@ def _recover_one_processing_request(
 
             with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
                 if not acquired:
+                    if context.startup and not context.wait_for_terminal_turn:
+                        raise BlockingIOError("原终态提交正在进行")
                     return ""
-                return _recover_and_release_actor(
+                action = _recover_and_release_actor(
                     paths, request_path, payload, context, _recover_terminal_closeout,
-                    operation_scope=gateway_terminal_cleanup_scope,
+                    operation_scope=_processing_terminal_cleanup_scope,
                 )
+                if context.startup and not context.wait_for_terminal_turn and action == "":
+                    raise BlockingIOError("原终态意图尚未完成启动对账")
+                return action
     if not _processing_request_stale(payload, request_path, context):
+        if context.startup and payload.get("status") == "processing" and "model_wait_closeout" in payload:
+            try:
+                _model_wait_recovery_proof(payload)
+            except _ModelWaitRecoveryUnconfirmed as exc:
+                if exc.reason != "current_process_alive":
+                    raise
         return ""
     if payload.get("status") == "pending":
         if "model_wait_closeout" in payload:
@@ -465,6 +616,10 @@ def _recover_one_processing_request(
             return ""
         return _recover_and_release_actor(paths, request_path, payload, context, _finish_interrupted_queue_move)
     return _recover_and_release_actor(paths, request_path, payload, context, _settle_stale_processing)
+
+
+def _processing_terminal_cleanup_scope():
+    return gateway_terminal_cleanup_scope(deadline=gateway_cleanup_deadline())
 
 
 # 恢复只消费已发生效果的准确原回执，锁内重新核当前执行代次、内容指纹和答复摘要。
@@ -521,6 +676,8 @@ def _finish_interrupted_queue_move(paths, request_path, payload, context):
         report = read_json_file_report(request_path, context="gateway.recovery.pending_transport.recheck",
                                        blocking=context.wait_for_terminal_turn)
         if not context.wait_for_terminal_turn and report.lock_busy:
+            if context.startup:
+                raise BlockingIOError("原回队记录正在使用")
             return ""
         if report.load_error is not None:
             raise DataCorruptionError("interrupted queue move source is unreadable")
@@ -534,7 +691,7 @@ def _finish_interrupted_queue_move(paths, request_path, payload, context):
             return ""
         target = paths.inbox / request_path.name
         # 终态未知沿原异常路径保留 processing，不移动回可执行队列。
-        if target.exists() or gateway_terminal_exists(paths, request_path.name):
+        if target.exists() or _processing_terminal_exists(paths, request_path, fresh):
             raise DataCorruptionError("interrupted queue move conflicts with pending or terminal request")
         move_pending_request(request_path, target, fresh)
         return "requeued"
@@ -553,7 +710,8 @@ def _settle_stale_processing(
     if "model_wait_closeout" in payload:
         return _settle_stale_model_wait(paths, request_path, payload, context)
     failures = _gateway_processing_failure_count(payload) + (0 if context.startup else 1)
-    base = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent}
+    base = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent,
+            "startup": context.startup}
     if not context.startup and context.max_attempts > 0 and failures >= context.max_attempts:
         return _fail_stale_processing({
             **base,
@@ -567,18 +725,60 @@ def _settle_stale_processing(
     return _requeue_stale_processing(paths, request_path, payload, context)
 
 
-def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
-    from .daemon_metadata import process_identity_is_live
-    from .request_continuation import read_model_wait_closeout
+class _ModelWaitRecoveryUnconfirmed(RuntimeError):
+    def __init__(self, reason: str):
+        self.reason = reason
+        super().__init__(f"模型等待无法按原领取恢复（{reason}），已保留原记录和模型调用证据。")
 
-    marker = read_model_wait_closeout(payload)
-    if marker is None or process_identity_is_live(payload.get("lease_process_identity")) is not False:
-        # TTL 或失读无法证明物理调用退出。预写记录存在时也不允许回队重放。
-        return ""
+
+def _model_wait_recovery_proof(payload: dict) -> tuple[str, dict]:
+    from .daemon_metadata import complete_process_identity, process_identity_is_live
+    from .request_continuation import classify_model_wait_closeout_for_recovery
+
+    generation, marker = classify_model_wait_closeout_for_recovery(payload)
+    if marker is None:
+        raise _ModelWaitRecoveryUnconfirmed("original_model_wait_claim_unconfirmed")
+    identity = complete_process_identity(payload.get("lease_process_identity"))
+    if identity is None:
+        raise _ModelWaitRecoveryUnconfirmed("current_process_birth_identity_missing")
+    live = process_identity_is_live(identity)
+    if live is not False:
+        reason = "current_process_alive" if live is True else "current_process_exit_unconfirmed"
+        raise _ModelWaitRecoveryUnconfirmed(reason)
+    if generation == "earlier_legacy":
+        # 较早预写只证明结果可能已产生。只用现领取认领本次未知收口，保留早代原字节。
+        request_id = marker["request_id"]
+        if (request_id != request_id.strip()
+                or str(payload.get("request_id", request_id)).strip() != request_id
+                or payload.get("request_fingerprint") != validated_gateway_request_fingerprint(payload, request_id)):
+            raise _ModelWaitRecoveryUnconfirmed("current_request_fingerprint_unconfirmed")
+        if (payload.get("cancel_requested") is True or payload.get("tool_stop_fence")
+                or payload.get("turn_phase", "open") != "open" or payload.get("status_phase") == "closing"):
+            raise _ModelWaitRecoveryUnconfirmed("current_turn_stop_or_closeout_present")
+    elif generation == "earlier_verified" or {"request_fingerprint", "lease_process_identity"} & marker.keys():
+        if not payload.get("request_fingerprint") or marker.get("request_fingerprint") != payload["request_fingerprint"]:
+            raise _ModelWaitRecoveryUnconfirmed("original_request_fingerprint_unconfirmed")
+        marker_identity = complete_process_identity(marker.get("lease_process_identity"))
+        if marker_identity is None:
+            raise _ModelWaitRecoveryUnconfirmed("model_wait_process_birth_identity_missing")
+        if generation == "earlier_verified":
+            earlier_live = process_identity_is_live(marker_identity)
+            if earlier_live is not False:
+                reason = "earlier_process_alive" if earlier_live is True else "earlier_process_exit_unconfirmed"
+                raise _ModelWaitRecoveryUnconfirmed(reason)
+    if generation in ("earlier_verified", "earlier_legacy"):
+        heartbeat = payload.get("lease_heartbeat_at")
+        if type(heartbeat) not in (int, float) or not math.isfinite(heartbeat) or heartbeat <= 0:
+            raise _ModelWaitRecoveryUnconfirmed("current_lease_heartbeat_missing")
+    return generation, marker
+
+
+def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
+    generation, marker = _model_wait_recovery_proof(payload)
     phase = marker["phase"]
     cancelled = payload.get("cancel_requested") is True
     stop_reason = marker.get("reason")
-    reason = "previous_gateway_exit"
+    reason = "earlier_model_wait_process_unconfirmed" if generation == "earlier_legacy" else "previous_gateway_exit"
     if cancelled:
         reason = "request_cancelled"
     elif phase == "stop" and stop_reason in ("request_cancelled", "gateway_shutdown") or phase == "timeout" and stop_reason == "provider_wall_deadline":
@@ -591,14 +791,23 @@ def _settle_stale_model_wait(paths, request_path, payload, context) -> str:
         message = "原模型请求已超时，原执行进程已退出。请查看该会话中的已执行操作后再继续。"
     else:
         code, status = "ACTIVE_TURN_OUTCOME_UNCERTAIN", "failed"
-        message = "原执行进程在模型调用期间退出，无法确认本轮结果。请核对会话中的已执行操作后再继续。"
-    source = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent}
+        message = (
+            "后续领取的执行进程已退出，无法确认较早模型调用的结果。请核对会话中的已执行操作后再继续。"
+            if generation == "earlier_legacy"
+            else "原执行进程在模型调用期间退出，无法确认本轮结果。请核对会话中的已执行操作后再继续。"
+        )
+    source = {"paths": paths, "request_path": request_path, "payload": payload, "agent": context.agent,
+              "startup": context.startup}
+    if context.startup or marker["lease_epoch"] != payload.get("lease_epoch"):
+        source["deadline"] = gateway_cleanup_deadline()
     failure = {"request_path": request_path, "payload": payload, "agent": context.agent,
                "status": status, "error_code": code, "error": message,
                "event_type": "gateway_request_processing_failed"}
     response = _build_gateway_failure_response(failure)
     response.update(user_error=message, side_effect_state="unknown", interruption_reason=reason)
-    return _commit_stale_processing_failure(source, failure, response, wait_for_turn=context.wait_for_terminal_turn)
+    return _commit_stale_processing_failure(
+        source, failure, response, wait_for_turn=context.wait_for_terminal_turn, model_wait_source=payload,
+    )
 
 
 def _fail_unreadable_processing(
@@ -916,9 +1125,12 @@ def _recover_committed_terminal_processing(
     payload: dict,
     agent: SimpleAgent | None,
     wait_for_turn: bool = True,
+    projection_version: int | None = None,
 ) -> str:
     conversation_store, settlement_ok = None, True
     retained = None
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
     with ExitStack() as leases, ExitStack() as turn:
         managed = MANAGED_BUSINESS_INGRESS_KEY in payload
         managed_store = _recovery_conversation_store(agent, payload, paths, leases) if managed else None
@@ -928,7 +1140,7 @@ def _recover_committed_terminal_processing(
             return ""  # 未进入原回合，保留这一版投影责任给下一拍。
         canonical = paths.terminal / f"{request_id}.json"
         # 终态未知向原恢复故障上报，不把旧 processing 当作新的终态来源。
-        canonical_committed = gateway_terminal_exists(paths, canonical.name)
+        canonical_committed = _processing_terminal_exists(paths, request_path, payload)
         if canonical_committed:
             report = read_json_file_report(
                 canonical,
@@ -937,6 +1149,8 @@ def _recover_committed_terminal_processing(
             )
             if not wait_for_turn and report.lock_busy:
                 return ""  # 尚未读取或修改原件，先退出 T 锁，保留原票。
+            if report.transient and report.source_error is not None:
+                raise report.source_error
             if report.load_error is not None or not report.payload:
                 raise DataCorruptionError(
                     f"canonical gateway terminal archive is unreadable: {request_id}"
@@ -995,15 +1209,31 @@ def _recover_committed_terminal_processing(
             if not canonical_committed or canonical.is_file():
                 write_json_file_atomic(canonical if canonical_committed else request_path,
                                        terminal_payload, durability="terminal" if canonical_committed else "state")
+        check_io_deadline(deadline)
         if managed or MANAGED_BUSINESS_INGRESS_KEY in terminal_payload:
             if _same_managed_recovery_scope(terminal_payload, payload):
                 conversation_store = managed_store
         else:
             conversation_store = _recovery_conversation_store(agent, terminal_payload, paths, leases)
-        terminal_payload, settlement_ok = _settle_recovered_guidance(
-            request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
-            retained=retained is not None,
-        )
+        guidance_key = None
+        if (canonical_committed and request_path == canonical and projection_version is not None
+                and conversation_store is not None):
+            stamp = projection_file_stamp(canonical)
+            if stamp not in {"missing", "invalid"}:
+                guidance_key = projection_version, stamp
+        with _TERMINAL_RETRY_GATE:
+            guidance_done = guidance_key is not None and _TERMINAL_GUIDANCE_PROGRESS.get(canonical) == guidance_key
+        if not guidance_done:
+            terminal_payload, settlement_ok = _settle_recovered_guidance(
+                request_id, terminal_payload, terminal_response, conversation_store, canonical_committed,
+                retained=retained is not None,
+            )
+            if settlement_ok and guidance_key is not None and projection_file_stamp(canonical) == guidance_key[1]:
+                with _TERMINAL_RETRY_GATE:
+                    _TERMINAL_GUIDANCE_PROGRESS[canonical] = guidance_key
+                    _TERMINAL_GUIDANCE_PROGRESS.move_to_end(canonical)
+                    if len(_TERMINAL_GUIDANCE_PROGRESS) > _TERMINAL_RETRY_CACHE_MAX_COUNT:
+                        _TERMINAL_GUIDANCE_PROGRESS.popitem(last=False)
         if not canonical_committed:
             terminal_payload = _terminal_gateway_request_payload(
                 request_id,
@@ -1014,12 +1244,14 @@ def _recover_committed_terminal_processing(
             write_json_file_atomic(canonical if canonical_committed else request_path,
                                    dict(terminal_payload, capability_closeout=proof))
 
+        check_io_deadline(deadline)
         reconciled = _recover_parent_capability_closeout(terminal_payload, agent, publish=publish_selection, paths=paths)
         if reconciled != terminal_payload:
             # 只发表原证明的确认，不改变终答、claim或请求指纹；投影随后沿原幂等链修复。
             write_json_file_atomic(canonical if canonical_committed else request_path, reconciled)
             terminal_payload = reconciled
         target = gateway_terminal_projection_folder(paths, terminal_response)
+        check_io_deadline(deadline)
         _finish_gateway_conversation_claim(terminal_payload, request_id, conversation_store)
         _commit_gateway_terminal_request(
             paths,
@@ -1032,11 +1264,13 @@ def _recover_committed_terminal_processing(
         turn.close()
         from .input_delivery_service import settle_gateway_inputs_for_turn
 
+        check_io_deadline(deadline)
         summary = settle_gateway_inputs_for_turn(
             paths,
             target_turn_id=request_id,
             conversation_store=conversation_store,
         )
+    check_io_deadline(deadline)
     repair_gateway_chunk_projection(paths, request_id, terminal_response)
     projection = gateway_terminal_response_projection(paths, request_id, terminal_response)
     write_json_file_atomic(gateway_response_path(paths, request_id), projection)
@@ -1198,6 +1432,7 @@ def _terminal_projection_current_marker(paths: GatewayPaths, canonical: Path, *,
         marker_report = read_json_snapshot(
             _terminal_projection_marker_path(paths, canonical.stem),
             context="gateway.recovery.terminal_marker.read",
+            deadline=gateway_cleanup_deadline(),
         )
     marker = marker_report.payload
     if marker_report.load_error is not None or not marker:
@@ -1236,6 +1471,7 @@ def _terminal_projection_parked_until(paths: GatewayPaths, canonical: Path, *, n
     report = read_json_snapshot(
         _terminal_projection_marker_path(paths, canonical.stem),
         context="gateway.recovery.terminal_marker.parked",
+        deadline=gateway_cleanup_deadline(),
     )
     if report.load_error is not None or not report.payload:
         return None
@@ -1256,6 +1492,7 @@ def _terminal_projection_settled(paths: GatewayPaths, canonical: Path, *, now: f
 # use an explicit zero stamp so marker validation fails closed without raising in the hot loop.
 # 函数用途: 返回投影文件的大小与纳秒修改时间，用于低成本发现丢失或外部改写。
 def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
+    check_io_deadline(gateway_cleanup_deadline())
     try:
         stat = path.stat()
     except OSError:
@@ -1383,34 +1620,43 @@ def _terminal_marker_audit_matches(paths, canonical: Path, now: float) -> bool:
     return True
 
 
-# LLM: 缓存只留至多128个pending候选，目录发现与已知文件审计均按持久位置推进，不作全量glob或排序。
-#   S5-1c：已确认行的审计改走 _terminal_marker_audit_matches（stat指纹节流+每小时完整复核，停放到期即唤醒）。
-# 函数用途: 从部分索引领取一页终态责任，并保留本页确切版本供CAS确认。
-def _sorted_terminal_candidates(
-    terminal_dir: Path,
-    directory_stamp: tuple[int, int] | None,
-    *, after: str = "", limit: int = 128, force: bool = False, paths: GatewayPaths | None = None,
-    index: RecoveryPendingIndex | None = None,
-) -> tuple[tuple[Path, ...], tuple[str, ...]]:
-    root = terminal_dir.parents[1] if terminal_dir.parent.name == "requests" else terminal_dir.parent
-    index = index if index is not None else RecoveryPendingIndex(root)
-    audited = index.refresh("terminal", terminal_dir, force=force)
-    if paths is not None:
+def _refresh_terminal_discovery(paths: GatewayPaths, index: RecoveryPendingIndex, *, force: bool) -> bool:
+    """推进一页目录发现和已知投影复核。到期时原索引保留待核责任。"""
+    try:
+        check_io_deadline(index.deadline)
+        audited = index.refresh("terminal", paths.terminal, force=force)
         now = time.time()
         for key, version, pending in audited:
-            if not pending and not _terminal_marker_audit_matches(paths, terminal_dir / f"{key}.json", now):
+            check_io_deadline(index.deadline)
+            if not pending and not _terminal_marker_audit_matches(paths, paths.terminal / f"{key}.json", now):
                 index.wake("terminal", key, version)
-    page = index.page("terminal", after=after, limit=limit)
-    _terminal_page_versions.set(page)
-    candidates = tuple(terminal_dir / f"{key}.json" for key, _version in page)
-    names = tuple(item.name for item in candidates)
-    if directory_stamp is not None:
-        if len(_TERMINAL_CANDIDATES_CACHE) >= _TERMINAL_CANDIDATES_CACHE_MAX_COUNT and terminal_dir not in _TERMINAL_CANDIDATES_CACHE:
-            _TERMINAL_CANDIDATES_CACHE.pop(next(iter(_TERMINAL_CANDIDATES_CACHE)), None)
-        _TERMINAL_CANDIDATES_CACHE[terminal_dir] = (directory_stamp, candidates, names)
-    else:
+        check_io_deadline(index.deadline)
+    except (BlockingIOError, ProjectionReadUnavailableError) as exc:
+        if index.deadline is None or not _retryable_recovery_io(exc):
+            raise
+        return False
+    return True
+
+
+def _recorded_terminal_page(index: RecoveryPendingIndex, *, after: str, limit: int) -> tuple[tuple[str, int], ...]:
+    try:
+        return index.page("terminal", after=after, limit=limit)
+    except ProjectionReadUnavailableError as exc:
+        # 冷启动仍走原刷新初始化/修复，已存在的索引不必先做这一步。
+        if exc.reason not in {"projection_file_missing", "projection_permission_repair_required", "schema_unavailable"}:
+            raise
+        return ()
+
+
+def _cache_terminal_candidates(
+    terminal_dir: Path, directory_stamp: tuple[int, int] | None, candidates: tuple[Path, ...],
+) -> None:
+    if directory_stamp is None:
         _TERMINAL_CANDIDATES_CACHE.pop(terminal_dir, None)
-    return candidates, names
+        return
+    if len(_TERMINAL_CANDIDATES_CACHE) >= _TERMINAL_CANDIDATES_CACHE_MAX_COUNT and terminal_dir not in _TERMINAL_CANDIDATES_CACHE:
+        _TERMINAL_CANDIDATES_CACHE.pop(next(iter(_TERMINAL_CANDIDATES_CACHE)), None)
+    _TERMINAL_CANDIDATES_CACHE[terminal_dir] = (directory_stamp, candidates, tuple(item.name for item in candidates))
 
 
 # LLM: marker核验与确认均在原canonical路径锁内；writer先拿同一锁再登记，不能确认尚未发布的新写前责任。
@@ -1418,7 +1664,9 @@ def _sorted_terminal_candidates(
 # 函数用途: 只确认领取的确切终态版本，缺失松散文件仅去掉调度引用，不碰封存历史。
 def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: RecoveryPendingIndex, version: int) -> bool:
     try:
+        check_io_deadline(index.deadline)
         with locked_json_path(canonical, blocking=index.blocking):
+            check_io_deadline(index.deadline)
             stamp = projection_file_stamp(canonical)
             if stamp == "missing":
                 index.forget("terminal", canonical.stem, version)
@@ -1426,10 +1674,45 @@ def _ack_terminal_projection(paths: GatewayPaths, canonical: Path, index: Recove
             if stamp == "invalid" or not _terminal_projection_settled(paths, canonical):
                 return False
             return index.acknowledge("terminal", canonical.stem, version, stamp)
-    except BlockingIOError:
-        if index.blocking:
+    except (BlockingIOError, ProjectionReadUnavailableError) as exc:
+        if index.blocking or not _retryable_recovery_io(exc):
             raise
         return False
+
+
+def _recovery_retry_delay(attempt: int) -> float:
+    # 上限 4 秒，单条长期阻塞不必等待周期全扫，也不在每一拍重复触碰。
+    return 0.25 * 2 ** min(attempt - 1, 4)
+
+
+def _terminal_retry_due(canonical: Path, version: int) -> bool:
+    with _TERMINAL_RETRY_GATE:
+        entry = _TERMINAL_RETRY.get(canonical)
+        return entry is None or entry[0] != version or entry[2] <= time.monotonic()
+
+
+def _defer_terminal_projection(canonical: Path, version: int) -> None:
+    with _TERMINAL_RETRY_GATE:
+        entry = _TERMINAL_RETRY.get(canonical)
+        attempt = min(entry[1] + 1, 5) if entry is not None and entry[0] == version else 1
+        _TERMINAL_RETRY[canonical] = (version, attempt, time.monotonic() + _recovery_retry_delay(attempt))
+        _TERMINAL_RETRY.move_to_end(canonical)
+        if len(_TERMINAL_RETRY) > _TERMINAL_RETRY_CACHE_MAX_COUNT:
+            _TERMINAL_RETRY.popitem(last=False)
+
+
+def _clear_terminal_retry(canonical: Path, version: int) -> None:
+    with _TERMINAL_RETRY_GATE:
+        entry = _TERMINAL_RETRY.get(canonical)
+        if entry is not None and entry[0] == version:
+            del _TERMINAL_RETRY[canonical]
+        guidance = _TERMINAL_GUIDANCE_PROGRESS.get(canonical)
+        if guidance is not None and guidance[0] == version:
+            del _TERMINAL_GUIDANCE_PROGRESS[canonical]
+
+
+def _retryable_recovery_io(error: BaseException) -> bool:
+    return _transient_read_failure(error)
 
 
 # 只从待核索引按调用方持久游标领取有界页，逐条核验原终态及结算。
@@ -1445,23 +1728,46 @@ def repair_gateway_terminal_projections(
     full_scan: bool = False,
     page_report: dict | None = None,
     slice_ms: int | None = None,
+    deadline: float | None = None,
 ) -> tuple[int, list[dict]]:
-    deadline = None if slice_ms is None else time.monotonic() + slice_ms / 1000
-    # 严格贴合本片时间预算，禁止在单拍结尾额外滞留 +2s 拖慢投影车道与锁竞争。
-    settle_deadline = deadline
-    index = RecoveryPendingIndex(paths.root, blocking=deadline is None)
+    if slice_ms is not None:
+        local_deadline = time.monotonic() + slice_ms / 1000
+        deadline = local_deadline if deadline is None else min(deadline, local_deadline)
+    scope = nullcontext() if deadline is None else gateway_request_deadline_scope(
+        0, enqueued_at=deadline, cleanup=True,
+    )
+    with scope:
+        return _repair_gateway_terminal_projection_page(
+            paths, agent=agent, limit=limit, full_scan=full_scan, page_report=page_report, deadline=deadline,
+        )
+
+
+def _repair_gateway_terminal_projection_page(
+    paths: GatewayPaths, *, agent: SimpleAgent | None, limit: int, full_scan: bool,
+    page_report: dict | None, deadline: float | None,
+) -> tuple[int, list[dict]]:
+    index = RecoveryPendingIndex(paths.root, blocking=deadline is None, deadline=deadline)
     projected = 0
     errors: list[dict] = []
     cursor_path = paths.root / "projection_state" / "terminal_cursor.json"
-    cursor_report = read_json_file_report(
-        cursor_path,
-        context="gateway.recovery.terminal_projector.cursor", blocking=index.blocking,
-    )
+    try:
+        cursor_report = read_json_file_report(
+            cursor_path,
+            context="gateway.recovery.terminal_projector.cursor", blocking=index.blocking,
+        )
+    except BlockingIOError:
+        if deadline is None:
+            raise
+        return _terminal_page_deferred(page_report, deadline)
     if cursor_report.lock_busy and deadline is not None:
-        raise BlockingIOError("terminal projection cursor is busy")
+        return _terminal_page_deferred(page_report, deadline)
     cursor = cursor_report.payload if cursor_report.load_error is None else None
     cursor = cursor if isinstance(cursor, dict) else {}
-    previous = str(cursor.get("last_name") or "")
+    persisted_name = str(cursor.get("last_name") or "")
+    cursor_generation = persisted_name, cursor.get("updated_at")
+    with _TERMINAL_RETRY_GATE:
+        visit = _TERMINAL_VISIT_PROGRESS.get(cursor_path)
+    previous = visit[1] if visit is not None and visit[0] == cursor_generation else persisted_name
     directory_stamp = _terminal_directory_stamp(paths.terminal)
     now_epoch = time.time()
     try:
@@ -1471,40 +1777,59 @@ def repair_gateway_terminal_projections(
     if not math.isfinite(last_full_scan_at):
         last_full_scan_at = 0.0
     full_due = full_scan or now_epoch - last_full_scan_at >= _TERMINAL_PROJECTION_FULL_RESCAN_SECONDS
-    # RF-W3：阶段计时（candidates/read/settle/ack/cursor）只在段守卫的收集作用域内生效，不改投影、确认与游标语义。
+    after = Path(previous).stem if previous else ""
+    page_limit = max(1, int(limit or 1))
+    discovery_pending = True
     with segment_stage("candidates"):
-        selected, _names = _sorted_terminal_candidates(
-            paths.terminal, directory_stamp, after=Path(previous).stem if previous else "",
-            limit=max(1, int(limit or 1)), force=full_due, paths=paths, index=index,
-        )
-    versions = dict(_terminal_page_versions.get())
-    settlement_pending = False
-    entered_settle = False
-    last_name = ""
-    for canonical in selected:
-        # 只有重结算跨业务边界、按片预算让出；纯确认在期限下非阻塞（忙即跳过），按本页有界条数排空，
-        #   保留健康积压吞吐（S5-1c P2）。重结算一旦开始，绝不超出片预算滞留。
-        now_mono = time.monotonic()
-        if deadline is not None and (
-            ((projected or errors) and now_mono >= deadline)
-            or (entered_settle and settle_deadline is not None and now_mono >= settle_deadline)
-        ):
-            break
-        last_name = canonical.name
-        version = versions[canonical.stem]
-        with segment_stage("read"):
-            observed_stamp = projection_file_stamp(canonical)
-            marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
-        if observed_stamp == "missing" or marker_matches:
-            with segment_stage("ack"):
-                _ack_terminal_projection(paths, canonical, index, version)
-            continue
         try:
+            # 限时车道先处理已登记版本；无待核项时，保留发现后同拍处理的路径。
+            pending = _recorded_terminal_page(index, after=after, limit=page_limit) if deadline is not None else ()
+            if not pending:
+                discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
+                if discovery_pending:
+                    return _terminal_page_deferred(page_report, deadline)
+                pending = index.page("terminal", after=after, limit=page_limit)
+        except (BlockingIOError, ProjectionReadUnavailableError) as exc:
+            if deadline is None or not _retryable_recovery_io(exc) or time.monotonic() < deadline:
+                raise
+            return _terminal_page_deferred(page_report, deadline)
+    selected = tuple((paths.terminal / f"{key}.json", version) for key, version in pending)
+    _cache_terminal_candidates(paths.terminal, directory_stamp, tuple(path for path, _version in selected))
+    settlement_pending = False
+    last_name = previous if selected else ""
+    budget_exhausted = False
+    for canonical, version in selected:
+        if deadline is not None and time.monotonic() >= deadline:
+            budget_exhausted = True
+            break
+        # 访问位置只决定下一拍从哪里看；精确版本一直待核，直至原确认 CAS 成功。
+        last_name = canonical.name
+        if deadline is not None and not _terminal_retry_due(canonical, version):
+            settlement_pending = True
+            continue
+        observed_stamp = None
+        try:
+            with segment_stage("read"):
+                observed_stamp = projection_file_stamp(canonical)
+                marker_matches = observed_stamp != "missing" and _terminal_projection_settled(paths, canonical)
+            if observed_stamp == "missing" or marker_matches:
+                with segment_stage("ack"):
+                    if _ack_terminal_projection(paths, canonical, index, version):
+                        _clear_terminal_retry(canonical, version)
+                    else:
+                        _defer_terminal_projection(canonical, version)
+                        settlement_pending = True
+                continue
             with segment_stage("read"):
                 report = read_json_snapshot(
                     canonical, context="gateway.recovery.terminal_projector.read",
+                    deadline=deadline,
                 )
             if report.load_error is not None:
+                if deadline is not None and (report.lock_busy or report.transient):
+                    _defer_terminal_projection(canonical, version)
+                    settlement_pending = True
+                    continue
                 if report.load_error.get("error_type") not in {"JSONDecodeError", "ValueError", "UnicodeDecodeError"}:
                     errors.append(dict(report.load_error, path=str(canonical)))
                     continue
@@ -1515,16 +1840,27 @@ def repair_gateway_terminal_projections(
                 raise _TerminalAuthorityCorruption(
                     f"canonical gateway terminal archive identity is invalid: {canonical.stem}"
                 )
-            context = _RecoveryContext(time.time(), 1, 1, False, agent, None, wait_for_terminal_turn=deadline is None)
-            entered_settle = True
+            context = _RecoveryContext(time.time(), 1, 1, False, agent, None, wait_for_terminal_turn=deadline is None,
+                                       projection_version=version if deadline is not None else None)
             with segment_stage("settle"):
+                check_io_deadline(deadline)
                 outcome = _recover_and_release_actor(
                     paths, canonical, report.payload, context, _settle_committed_terminal,
-                    operation_scope=gateway_terminal_cleanup_scope,
+                    operation_scope=(gateway_terminal_cleanup_scope if deadline is None
+                                     else lambda: gateway_terminal_cleanup_scope(deadline=deadline)),
                 )
                 if outcome == "":
+                    _defer_terminal_projection(canonical, version)
+                    settlement_pending = True
                     continue
         except Exception as exc:
+            if deadline is not None and _retryable_recovery_io(exc):
+                _defer_terminal_projection(canonical, version)
+                settlement_pending = True
+                if time.monotonic() >= deadline:
+                    budget_exhausted = True
+                    break
+                continue
             failure = runtime_error_report(
                 exc,
                 context="gateway.recovery.terminal_projector",
@@ -1540,9 +1876,10 @@ def repair_gateway_terminal_projections(
                 )
             if isinstance(exc, (_TerminalAuthorityCorruption, StandaloneSourceUnproven)):
                 try:
+                    check_io_deadline(deadline)
                     with locked_json_path(canonical, blocking=False):
-                        if projection_file_stamp(canonical) == observed_stamp:
-                            failure["quarantined"] = RecoveryPendingIndex(paths.root, blocking=False).quarantine(
+                        if observed_stamp is not None and projection_file_stamp(canonical) == observed_stamp:
+                            failure["quarantined"] = index.quarantine(
                                 "terminal", canonical.stem, version, observed_stamp,
                             )
                 except BlockingIOError:
@@ -1554,31 +1891,82 @@ def repair_gateway_terminal_projections(
         projected += 1
         with segment_stage("ack"):
             acknowledged = _ack_terminal_projection(paths, canonical, index, version)
-        settlement_pending = settlement_pending or not acknowledged
+        if acknowledged:
+            _clear_terminal_retry(canonical, version)
+        else:
+            _defer_terminal_projection(canonical, version)
+            settlement_pending = True
+    if discovery_pending:
+        with segment_stage("candidates"):
+            discovery_pending = not _refresh_terminal_discovery(paths, index, force=full_due)
+        budget_exhausted = budget_exhausted or (deadline is not None and time.monotonic() >= deadline)
+    runnable_pending = True
+    quarantined = cursor.get("quarantined", 0)
+    quarantined = quarantined if type(quarantined) is int and quarantined >= 0 else 0
     with segment_stage("cursor"):
-        drained, quarantined = index.terminal_work_state()
-        runnable_pending = not drained or settlement_pending or any(not error.get("quarantined") for error in errors)
+        try:
+            check_io_deadline(deadline)
+            drained, quarantined = index.terminal_work_state()
+            runnable_pending = (discovery_pending or not drained or settlement_pending
+                                or any(not error.get("quarantined") for error in errors))
+        except (BlockingIOError, ProjectionReadUnavailableError) as exc:
+            if deadline is None or not _retryable_recovery_io(exc):
+                raise
+            budget_exhausted = budget_exhausted or time.monotonic() >= deadline
         state = _TerminalProjectionCursor(
             last_name=last_name,
             directory_stamp=directory_stamp,
-            full_scan_at=now_epoch if full_due else last_full_scan_at,
+            full_scan_at=now_epoch if full_due and not discovery_pending else last_full_scan_at,
             caught_up=not runnable_pending and directory_stamp == _terminal_directory_stamp(paths.terminal),
             # 投影可运行队列排空不能核销隔离中的原业务欠账。
             settlement_pending=runnable_pending or quarantined > 0,
             quarantined=quarantined,
         )
         if not _terminal_projection_cursor_unchanged(cursor, state):
-            _write_terminal_projection_cursor(cursor_path, state, blocking=index.blocking)
+            checkpoint_deferred = _checkpoint_terminal_visit(cursor_path, state, deadline)
+            budget_exhausted = budget_exhausted or checkpoint_deferred
+            with _TERMINAL_RETRY_GATE:
+                if checkpoint_deferred:
+                    _TERMINAL_VISIT_PROGRESS[cursor_path] = (cursor_generation, last_name)
+                    _TERMINAL_VISIT_PROGRESS.move_to_end(cursor_path)
+                    if len(_TERMINAL_VISIT_PROGRESS) > _TERMINAL_CANDIDATES_CACHE_MAX_COUNT:
+                        _TERMINAL_VISIT_PROGRESS.popitem(last=False)
+                else:
+                    _TERMINAL_VISIT_PROGRESS.pop(cursor_path, None)
     if page_report is not None:
         page_report["selected"] = len(selected)
+        page_report["scan_pending"] = runnable_pending or budget_exhausted
+        page_report["discovery_pending"] = discovery_pending
+        if budget_exhausted:
+            page_report["budget_exhausted"] = True
     return projected, errors
+
+
+def _terminal_page_deferred(page_report, deadline: float | None) -> tuple[int, list[dict]]:
+    if page_report is not None:
+        page_report.update(selected=0, scan_pending=True, discovery_pending=True)
+        if deadline is not None and time.monotonic() >= deadline:
+            page_report["budget_exhausted"] = True
+    return 0, []
+
+
+def _checkpoint_terminal_visit(cursor_path: Path, state: _TerminalProjectionCursor, deadline: float | None) -> bool:
+    if deadline is None:
+        _write_terminal_projection_cursor(cursor_path, state)
+        return False
+    try:
+        with gateway_request_deadline_scope(_TERMINAL_CURSOR_CHECKPOINT_SECONDS, cleanup=True):
+            _write_terminal_projection_cursor(cursor_path, state, blocking=False)
+    except BlockingIOError:
+        return True
+    return False
 
 
 # LLM: All normal and recovery terminal paths use the same typed outcome-to-projection rule. A
 # response cannot land in done merely because a projection file happened to exist first.
-# 函数用途: 根据最终答复的 ok 事实选择完成或失败展示目录。
+# 函数用途: 根据原终态答复选择展示目录，前台结束但后台待办沿非失败目录。
 def gateway_terminal_projection_folder(paths: GatewayPaths, response: dict) -> Path:
-    return paths.done if bool(response.get("ok")) else paths.failed
+    return paths.done if response.get("status") == "work_pending" or bool(response.get("ok")) else paths.failed
 
 
 def _processing_request_stale(
@@ -1637,7 +2025,10 @@ def _fresh_matching_stale_payload(
     report = read_json_file_report(
         request_path,
         context="gateway.recovery.processing.recheck",
+        blocking=context.wait_for_terminal_turn,
     )
+    if report.lock_busy and not context.wait_for_terminal_turn:
+        raise BlockingIOError("gateway processing record is busy during recovery")
     if report.load_error is not None:
         raise DataCorruptionError(
             f"gateway processing request became unreadable: {request_path.stem}"
@@ -1739,14 +2130,17 @@ def _fail_resume_limit_processing(context: dict) -> str:
 # 函数用途: 把已经构造好的失败答复按精确执行身份提交成终态并对外发布。
 def _commit_stale_processing_failure(
     context: dict, failure_context: dict, response: dict, *, wait_for_turn: bool = True,
+    model_wait_source: dict | None = None,
 ) -> str:
     paths = context["paths"]
     request_path = context["request_path"]
     request_id = request_path.stem
     # 已核实原模型等待进程退出。发现片仍限时，原代提交复用独立收尾期限，且不等待忙锁。
-    with ExitStack() as leases, (nullcontext() if wait_for_turn else gateway_terminal_cleanup_scope()):
+    cleanup = (nullcontext() if wait_for_turn else gateway_terminal_cleanup_scope(deadline=context.get("deadline")))
+    with ExitStack() as leases, cleanup:
         conversation_store = _recovery_conversation_store(context.get("agent"), context["payload"], paths, leases)
         try:
+            options = {} if model_wait_source is None else {"expected_model_wait_source": model_wait_source}
             terminalize_gateway_request_file(
                 paths,
                 request_path,
@@ -1761,8 +2155,16 @@ def _commit_stale_processing_failure(
                 expected_turn_phase=str(context["payload"].get("turn_phase") or "open"),
                 expected_cancel_requested=(context["payload"].get("cancel_requested") is True),
                 wait_for_turn=wait_for_turn,
+                **options,
             )
         except OSError as exc:
+            if isinstance(exc, _TerminalConfirmationError) or (
+                context.get("startup") and isinstance(exc, BlockingIOError)
+            ):
+                raise
+            if model_wait_source is not None and isinstance(exc, InterruptedError):
+                # 原回合内已有新领取、取消或真实终态。按下一拍的规范记录决定。
+                return ""
             _report_gateway_side_effect_error("archive_gateway_failed_request", request_path.stem, exc)
             return ""
         _publish_gateway_failure_response(paths, failure_context, response)
@@ -1790,6 +2192,8 @@ def _requeue_stale_processing(paths, request_path, payload, context) -> str:
             with gateway_turn_transition(paths, request_path.stem, blocking=context.wait_for_terminal_turn):
                 return _requeue_stale_processing_locked(paths, request_path, payload, context, leases, managed_store)
     except OSError as exc:
+        if isinstance(exc, _TerminalConfirmationError) or (context.startup and isinstance(exc, BlockingIOError)):
+            raise
         _report_gateway_side_effect_error("requeue_gateway_request", request_path.stem, exc)
         return ""
 
@@ -2393,6 +2797,52 @@ def _archive_gateway_request(path: Path, target_dir: Path) -> Path:
     return target
 
 
+class _TerminalConfirmationError(OSError):
+    """规范终态已发表，持久确认与热记录退出仍归原执行代次。"""
+
+    def __init__(self, canonical: Path, payload: dict, token: object, phase: str, cause: Exception):
+        code = getattr(cause, "errno", None)
+        message = str(cause)
+        if type(code) is int:
+            super().__init__(code, getattr(cause, "strerror", None) or message)
+        else:
+            super().__init__(message)
+        self.canonical = canonical
+        self.attempt_id = payload.get("execution_attempt_id")
+        self.lease_epoch = payload.get("lease_epoch")
+        self.phase = phase
+        self.source = cause
+        self.identity = (token, self.attempt_id, self.lease_epoch, phase, type(cause), code)
+
+    def diagnostic(self) -> dict:
+        report = runtime_error_report(self.source, context="gateway.recovery.terminal_confirmation")
+        published = None if self.phase == "canonical_presence" else True
+        report.update(
+            error_code="GATEWAY_TERMINAL_DURABILITY_PENDING", phase=self.phase, path=str(self.canonical),
+            execution_attempt_id=self.attempt_id, lease_epoch=self.lease_epoch, errno=self.errno,
+            terminal_published=published, durability_pending=None if published is None else self.phase != "hot_retirement",
+            hot_retirement_pending=self.phase == "hot_retirement", effect_outcome="unknown",
+            next_action="核对原终态的持久确认记录与热副本，修复读取故障后等待对账。请勿重发原请求。",
+        )
+        return report
+
+
+class _TerminalConfirmationDeferred(_TerminalConfirmationError, BlockingIOError):
+    """暂时争用或预算到期，由原恢复车道按到期时间确认。"""
+
+
+def _processing_terminal_exists(paths, request_path, payload) -> bool:
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+
+    try:
+        return gateway_terminal_exists(paths, request_path.name)
+    except (OSError, DataCorruptionError) as exc:
+        kind = _TerminalConfirmationDeferred if _transient_read_failure(exc) else _TerminalConfirmationError
+        raise kind(
+            paths.terminal / request_path.name, payload, payload.get(TERMINAL_COMMIT_TOKEN), "canonical_presence", exc,
+        ) from exc
+
+
 def _confirm_terminal_durability(canonical: Path, payload: dict, *, synced: bool = False) -> None:
     from .durable_commit import (
         TERMINAL_COMMIT_TOKEN,
@@ -2401,17 +2851,86 @@ def _confirm_terminal_durability(canonical: Path, payload: dict, *, synced: bool
     )
 
     token = payload.get(TERMINAL_COMMIT_TOKEN)
-    if not token or not canonical.is_file():
+    if not token:
         return
     marker = terminal_confirmation_path(canonical)
-    old = read_json_snapshot(marker, context="gateway.terminal_durability.confirmation")
-    if old.load_error is not None:
-        raise OSError("原终态持久确认不可读取")
-    if old.payload.get(TERMINAL_COMMIT_TOKEN) == token:
+    stamp = None
+    deadline = gateway_cleanup_deadline()
+    phase = "canonical_read"
+    try:
+        stamp = projection_file_stamp(canonical)
+        if stamp == "missing":
+            # 只有已提交封存段能解释真实缺失；权限与 I/O 失败由原异常退出。
+            archived = lookup_gateway_receipt_bytes(canonical, no_repair=True)
+            row = json.loads(archived) if archived is not None else None
+            if not isinstance(row, dict) or row != payload:
+                raise DataCorruptionError("已发表规范终态缺失，封存段未证明同一次提交")
+            return
+        if stamp == "invalid":
+            raise DataCorruptionError("规范终态确认要求原单链接普通文件")
+        with _TERMINAL_RETRY_GATE:
+            synced = synced or _TERMINAL_SYNCED.get(canonical) == (token, stamp)
+        phase = "confirmation_read"
+        old = read_json_snapshot(marker, context="gateway.terminal_durability.confirmation", deadline=deadline)
+        if old.load_error is not None:
+            if old.source_error is not None:
+                raise old.source_error
+            raise DataCorruptionError("原终态确认记录读取失败，缺少原读取诊断")
+        if old.payload.get(TERMINAL_COMMIT_TOKEN) != token:
+            if not synced:
+                phase = "terminal_sync"
+                check_io_deadline(deadline)
+                reaffirm_durable_commit(canonical, "terminal")
+                synced = True
+            phase = "confirmation_publish"
+            check_io_deadline(deadline)
+            if projection_file_stamp(canonical) != stamp:
+                raise BlockingIOError("持久确认前规范终态版本发生变化")
+            write_json_file_atomic(marker, {**old.payload, "request_id": canonical.stem, TERMINAL_COMMIT_TOKEN: token})
+    except (OSError, ValueError, DataCorruptionError) as exc:
+        if synced and stamp is not None and stamp not in {"missing", "invalid"}:
+            with _TERMINAL_RETRY_GATE:
+                _TERMINAL_SYNCED[canonical] = (token, stamp)
+                _TERMINAL_SYNCED.move_to_end(canonical)
+                if len(_TERMINAL_SYNCED) > _TERMINAL_RETRY_CACHE_MAX_COUNT:
+                    _TERMINAL_SYNCED.popitem(last=False)
+        kind = _TerminalConfirmationDeferred if _transient_read_failure(exc) else _TerminalConfirmationError
+        raise kind(canonical, payload, token, phase, exc) from exc
+    with _TERMINAL_RETRY_GATE:
+        _TERMINAL_SYNCED.pop(canonical, None)
+
+
+def _retire_confirmed_hot_request(paths, path, canonical, payload, *, verify_identity):
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+    from .request_active_index import forget_finished_active_request
+
+    if path == canonical:
         return
-    if not synced:
-        reaffirm_durable_commit(canonical, "terminal")
-    write_json_file_atomic(marker, {**old.payload, "request_id": canonical.stem, TERMINAL_COMMIT_TOKEN: token})
+    try:
+        try:
+            path.lstat()
+        except FileNotFoundError:
+            return
+        if verify_identity:
+            report = read_json_file_report(path, context="gateway.terminal_archive.hot_request.read")
+            if report.load_error is not None and report.source_error is not None:
+                raise report.source_error
+            if report.load_error is not None or not _same_gateway_request_identity(
+                payload, report.payload, request_id=canonical.stem,
+            ):
+                raise DataCorruptionError(f"gateway hot request conflicts with canonical terminal: {canonical.stem}")
+            if (path.parent == paths.processing and payload.get(TERMINAL_COMMIT_TOKEN)
+                    and payload.get("execution_attempt_id") and not _terminal_lease_matches(payload, report.payload)):
+                raise DataCorruptionError(f"gateway hot request belongs to a different execution attempt: {canonical.stem}")
+        check_io_deadline(gateway_cleanup_deadline())
+        path.unlink(missing_ok=True)
+    except (OSError, DataCorruptionError) as exc:
+        kind = _TerminalConfirmationDeferred if _transient_read_failure(exc) else _TerminalConfirmationError
+        raise kind(canonical, payload, payload.get(TERMINAL_COMMIT_TOKEN), "hot_retirement", exc) from exc
+    forget_finished_active_request(paths.inbox, path.name)
+    if path.parent == paths.inbox:
+        release_gateway_inbox(paths, canonical.stem)
+    release_moved_lock_sidecar(path)
 
 
 # LLM: A Gateway request has exactly one canonical terminal file named by request id. Replays may
@@ -2426,14 +2945,14 @@ def _commit_gateway_terminal_request(
     terminal_payload: dict,
 ) -> Path:
     from .durable_commit import TERMINAL_COMMIT_TOKEN
-    from .request_active_index import forget_finished_active_request
     from .response_renderer import project_gateway_terminal_display
 
     display_source = terminal_payload
     paths.terminal.mkdir(parents=True, exist_ok=True)
     canonical = paths.terminal / f"{request_id}.json"
     # 终态未知沿原提交失败路径退出，不能覆盖已封存的唯一终态。
-    if gateway_terminal_exists(paths, canonical.name):
+    canonical_exists = gateway_terminal_exists(paths, canonical.name)
+    if canonical_exists:
         existing_report = read_json_file_report(
             canonical,
             context="gateway.terminal_archive.read",
@@ -2445,27 +2964,6 @@ def _commit_gateway_terminal_request(
             raise RuntimeError(f"conflicting gateway terminal outcome: {request_id}")
         display_source = existing_report.payload
         _confirm_terminal_durability(canonical, display_source)
-        if path.exists() and path != canonical:
-            hot_report = read_json_file_report(
-                path,
-                context="gateway.terminal_archive.hot_request.read",
-            )
-            if (
-                hot_report.load_error is not None
-                or not _same_gateway_request_identity(
-                    existing_report.payload,
-                    hot_report.payload,
-                    request_id=request_id,
-                )
-            ):
-                raise RuntimeError(
-                    f"gateway hot request conflicts with canonical terminal: {request_id}"
-                )
-            path.unlink()
-            forget_finished_active_request(paths.inbox, path.name)
-            if path.parent == paths.inbox:
-                release_gateway_inbox(paths, request_id)
-            release_moved_lock_sidecar(path)
     else:
         # Commit the complete terminal authority before retiring the mutable
         # processing record. A crash can leave both files, but never leaves a
@@ -2476,12 +2974,7 @@ def _commit_gateway_terminal_request(
         display_source[TERMINAL_COMMIT_TOKEN] = uuid.uuid4().hex
         write_json_file_atomic(canonical, display_source, durability="terminal")
         _confirm_terminal_durability(canonical, display_source, synced=True)
-        if path.exists() and path != canonical:
-            path.unlink()
-            forget_finished_active_request(paths.inbox, path.name)
-            if path.parent == paths.inbox:
-                release_gateway_inbox(paths, request_id)
-            release_moved_lock_sidecar(path)
+    _retire_confirmed_hot_request(paths, path, canonical, display_source, verify_identity=canonical_exists)
 
     from .terminal_closeout_intent import reap_terminal_closeout
 
@@ -2785,6 +3278,7 @@ def terminalize_gateway_request_file(
     expected_turn_phase: str = "",
     expected_cancel_requested: bool | None = None,
     wait_for_turn: bool = True,
+    expected_model_wait_source: dict | None = None,
 ) -> Path:
     turn_id = str(request_id or path.stem).strip()
     canonical_path = paths.terminal / f"{turn_id}.json"
@@ -2803,6 +3297,7 @@ def terminalize_gateway_request_file(
         "expected_request_status": expected_request_status,
         "expected_turn_phase": expected_turn_phase,
         "expected_cancel_requested": expected_cancel_requested,
+        "expected_model_wait_source": expected_model_wait_source,
     }
     with gateway_turn_transition(paths, turn_id, blocking=wait_for_turn):
         archived, settlement_ok = _terminalize_gateway_request_locked(
@@ -2844,6 +3339,8 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
             expected_turn_phase=expected["expected_turn_phase"],
             expected_cancel_requested=expected["expected_cancel_requested"],
         )
+    if (source := expected.get("expected_model_wait_source")) is not None:
+        _revalidate_model_wait_source(paths, turn_id, source, request_report)
     if not path_exists:
         canonical_report = read_json_file_report(
             canonical,
@@ -2923,6 +3420,31 @@ def _terminalize_gateway_request_locked(paths, path, target_dir, turn_id, conver
         terminal_payload,
     )
     return archived, all(settlement)
+
+
+def _revalidate_model_wait_source(paths, request_id, snapshot, report) -> None:
+    """在原回合锁内复核执行者、预写证据和原终态，避免给别代提交推断结果。"""
+    from .terminal_closeout_intent import read_terminal_closeout
+
+    if report is None:
+        raise InterruptedError("model_wait_processing_request_moved")
+    if report.load_error is not None:
+        raise _ModelWaitRecoveryUnconfirmed("current_processing_record_unreadable")
+    fresh = report.payload
+    fields = (
+        "id", "request_id", "request_fingerprint", "execution_attempt_id", "lease_epoch", "lease_owner",
+        "lease_process", "lease_process_identity", "lease_heartbeat_at", "model_wait_closeout",
+        "status", "status_phase", "turn_phase", "cancel_requested", "cancel_requested_at", "tool_stop_fence",
+        "owner_id", REQUEST_OWNER_KEY, "runtime_authority", "execution_outcome",
+    )
+    if (fresh.get("id") != request_id
+            or any(type(fresh.get(k)) is not type(snapshot.get(k)) or fresh.get(k) != snapshot.get(k) for k in fields)
+            or validated_gateway_request_fingerprint(fresh, request_id)
+            != validated_gateway_request_fingerprint(snapshot, request_id)
+            or fresh.get("terminal_response") is not None or fresh.get("capability_closeout") is not None
+            or gateway_terminal_exists(paths, f"{request_id}.json") or read_terminal_closeout(paths, fresh) is not None):
+        raise InterruptedError("model_wait_recovery_source_changed")
+    _model_wait_recovery_proof(fresh)
 
 
 # LLM: 只认终态答复的结构化错误码：TURN_RESUME_LIMIT_EXCEEDED 只在启动恢复（提交插话的进程已证明死亡）里产生，所以只有它
@@ -3103,25 +3625,134 @@ def repair_gateway_chunk_projection(
     paths: GatewayPaths,
     request_id: str,
     terminal_response: dict,
+    *,
+    turn_locked: bool = False,
 ) -> Path | None:
+    deadline = gateway_cleanup_deadline()
+    check_io_deadline(deadline)
     source = gateway_chunk_path(paths, request_id)
     target = _validated_terminal_chunk_target(paths, request_id, terminal_response)
-    if (target.parent.is_symlink() or projection_file_stamp(target) == "invalid"
-            or projection_file_stamp(source) == "invalid"):
-        raise DataCorruptionError("gateway chunk projection source or destination is not a single-link regular file")
-    if target.exists():
-        if source.exists() and source.read_bytes() != target.read_bytes():
-            raise DataCorruptionError("gateway chunk projection conflicts with source stream")
-        if source.exists():
-            source.unlink()
+    source_version, target_version = versions = (_chunk_path_version(source), _chunk_path_version(target))
+    if source_version is None:
+        _forget_chunk_comparison(source, target)
+        if target_version is None:
+            return None
         release_moved_lock_sidecar(source)
         return target
-    if not source.exists():
-        return None
-    target.parent.mkdir(parents=True, exist_ok=True)
-    source.replace(target)
+    if target_version is not None and not _same_gateway_chunk_file(source, target, versions, deadline):
+        raise DataCorruptionError("gateway chunk projection conflicts with source stream")
+    # 删除双副本须同时防迟到追加和归档清理；普通移动只与原追加串行。
+    check_io_deadline(deadline)
+    transition = (gateway_turn_transition(paths, request_id, blocking=deadline is None)
+                  if target_version is not None and not turn_locked else nullcontext())
+    with transition, locked_json_path(source, blocking=deadline is None):
+        _require_chunk_path_versions(source, target, versions)
+        check_io_deadline(deadline)
+        if target_version is not None:
+            source.unlink()
+        else:
+            target.parent.mkdir(parents=True, exist_ok=True)
+            source.replace(target)
+    _forget_chunk_comparison(source, target)
     release_moved_lock_sidecar(source)
     return target
+
+
+@dataclass(frozen=True, slots=True)
+class _ChunkFileVersion:
+    identity: tuple[int, int, int, int]
+    size: int
+    modified: int
+    changed: int
+
+
+def _chunk_file_version(info, changed) -> _ChunkFileVersion:
+    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+        raise DataCorruptionError("gateway chunk projection requires a single-link regular file")
+    if changed is None:
+        raise BlockingIOError("gateway chunk projection file change time is unavailable")
+    return _ChunkFileVersion(
+        (info.st_dev, info.st_ino, info.st_mode, info.st_nlink), info.st_size, info.st_mtime_ns, changed,
+    )
+
+
+def _chunk_path_version(path: Path) -> tuple[tuple[int, int], _ChunkFileVersion] | None:
+    try:
+        parent = path.parent.lstat()
+        if not stat.S_ISDIR(parent.st_mode) or getattr(parent, "st_file_attributes", 0) & 0x400:
+            raise DataCorruptionError("gateway chunk projection requires an ordinary parent directory")
+        info, changed = file_identity_snapshot(path)
+    except FileNotFoundError:
+        return None
+    return (parent.st_dev, parent.st_ino), _chunk_file_version(info, changed)
+
+
+def _require_chunk_path_versions(source, target, versions) -> None:
+    if (_chunk_path_version(source), _chunk_path_version(target)) != versions:
+        raise BlockingIOError("gateway chunk projection source or destination changed during comparison")
+
+
+def _require_chunk_descriptor_version(handle, expected) -> None:
+    descriptor = handle.fileno()
+    info = os.fstat(descriptor)
+    if _chunk_file_version(info, file_descriptor_change_ns(descriptor, info)) != expected:
+        raise BlockingIOError("gateway chunk projection opened a different file version")
+
+
+def _open_chunk_for_compare(path):
+    flags = getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0) | getattr(os, "O_BINARY", 0)
+    return open(path, "rb", opener=lambda name, mode: os.open(name, mode | flags))
+
+
+def _forget_chunk_comparison(source, target) -> None:
+    with _CHUNK_COMPARE_GATE:
+        _CHUNK_COMPARE_PROGRESS.pop((source, target), None)
+
+
+def _same_gateway_chunk_file(source: Path, target: Path, versions, deadline: float | None) -> bool:
+    left_version, right_version = (version[1] for version in versions)
+    if left_version.size != right_version.size:
+        _forget_chunk_comparison(source, target)
+        return False
+    key = source, target
+    with _CHUNK_COMPARE_GATE:
+        cached = _CHUNK_COMPARE_PROGRESS.get(key)
+        offset = cached[1] if cached is not None and cached[0] == versions else 0
+    matches = True
+    deferred = None
+    with _open_chunk_for_compare(source) as left, _open_chunk_for_compare(target) as right:
+        _require_chunk_descriptor_version(left, left_version)
+        _require_chunk_descriptor_version(right, right_version)
+        left.seek(offset)
+        right.seek(offset)
+        try:
+            while offset < left_version.size:
+                check_io_deadline(deadline)
+                length = min(_CHUNK_COMPARE_BLOCK_BYTES, left_version.size - offset)
+                block = left.read(length)
+                check_io_deadline(deadline)
+                if len(block) != length or block != right.read(length):
+                    matches = False
+                    break
+                offset += length
+        except BlockingIOError as error:
+            deferred = error
+        _require_chunk_descriptor_version(left, left_version)
+        _require_chunk_descriptor_version(right, right_version)
+        _require_chunk_path_versions(source, target, versions)
+    if matches and offset and deadline is not None:
+        with _CHUNK_COMPARE_GATE:
+            current = _CHUNK_COMPARE_PROGRESS.get(key)
+            if current is None or current[0] != versions or current[1] < offset:
+                _CHUNK_COMPARE_PROGRESS[key] = versions, offset
+            _CHUNK_COMPARE_PROGRESS.move_to_end(key)
+            if len(_CHUNK_COMPARE_PROGRESS) > _CHUNK_COMPARE_CACHE_MAX_COUNT:
+                _CHUNK_COMPARE_PROGRESS.popitem(last=False)
+    elif not matches:
+        _forget_chunk_comparison(source, target)
+    if deferred is not None:
+        raise deferred
+    return matches
 
 
 # LLM: This helper is the sole schema builder for a terminal request archive. The complete response
@@ -3526,6 +4157,10 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
     fresh = _fresh_matching_stale_payload(request_path, payload, context)
     if fresh is None:
         return ""
+    if _processing_terminal_exists(paths, request_path, fresh):
+        if context.startup and not context.wait_for_terminal_turn:
+            raise BlockingIOError("原回合已发表终态，留给同一启动恢复核对")
+        return ""
     dead_attempt_id = str(fresh.get("execution_attempt_id") or "").strip()
     if MANAGED_BUSINESS_INGRESS_KEY in fresh or MANAGED_BUSINESS_INGRESS_KEY in payload:
         conversation_store = managed_store if _same_managed_recovery_scope(fresh, payload) else None
@@ -3572,8 +4207,10 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
 
 
 def _settle_committed_terminal(paths, path, payload, context):
+    options = {} if context.projection_version is None else {"projection_version": context.projection_version}
     return _recover_committed_terminal_processing(
         paths, path, path.stem, payload=payload, agent=context.agent, wait_for_turn=context.wait_for_terminal_turn,
+        **options,
     )
 
 
@@ -3606,7 +4243,7 @@ def _project_recovered_terminal_response(paths, turn_id, settlement_ok):
     response = report.payload.get("terminal_response")
     if report.load_error is not None or not isinstance(response, dict):
         raise DataCorruptionError("canonical recovery response is unavailable")
-    repair_gateway_chunk_projection(paths, turn_id, response)
+    repair_gateway_chunk_projection(paths, turn_id, response, turn_locked=True)
     projection = gateway_terminal_response_projection(paths, turn_id, response)
     write_json_file_atomic(gateway_response_path(paths, turn_id), projection)
     append_gateway_history_once(paths, projection)
@@ -3636,6 +4273,8 @@ def _settle_recovered_guidance(request_id, terminal_payload, terminal_response, 
                     terminal_response,
                 )
         except Exception as exc:
+            if gateway_cleanup_deadline() is not None and _retryable_recovery_io(exc):
+                raise
             settlement_ok = False
             if immutable_response:
                 _report_gateway_side_effect_error(

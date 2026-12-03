@@ -152,7 +152,7 @@ def project_user_reply(content: str, *, finalized: bool = False) -> UserReplyPro
 
     redaction_events = []
     text = redact_sensitive_output_text(str(content or ""), redacted_marker="[REDACTED]", redact_assignment_labels=True,
-                                 redaction_events=redaction_events).strip()
+                                 redaction_events=redaction_events)
     if not leads_with_internal_signal(text):
         projection = _plain_user_reply_projection(text)
         if finalized and not projection.internal_signal and any(

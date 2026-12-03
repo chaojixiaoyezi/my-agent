@@ -30,11 +30,11 @@ from agent_py_agent.agent.tooling.registry import _declared_deferred_names
 DECLARED = {
     "asset_delivery", "datasources", "audit_group_invoke_asset", "audit_group_query",
     "admin_controls", "cancel_session_task", "compact_policy", "gateway_status",
-    "manage_models", "memory_search", "package_build", "package_install", "publish_audit_update",
+    "manage_models", "memory_search", "package_build", "package_install",
     "remote_agent_push", "restart_gateway", "runtime_governance", "schedule",
     "scripts", "send_message", "send_session_message", "skill_summarize", "stop_named_work", "update_persona",
     "create_session_task", "get_session_task", "list_owner_sessions",
-    "user_config", "watch_stream", "workflows", "feishu_cloud", "feishu_auth", "channel_messages", "skill_transfer", "tool_program",
+    "user_config", "workflows", "feishu_cloud", "feishu_auth", "channel_messages", "skill_transfer", "tool_program",
     "manage_handoff_board", "manage_requirement_provenance",
 }
 
@@ -80,7 +80,7 @@ def test_declared_tools_leave_the_native_surface_and_get_a_compact_index(tmp_pat
 def test_declared_set_is_pinned_and_every_summary_is_short(tmp_path):
     agent = _agent(tmp_path)
     declared = {name for name, tool in agent.tools.tools.items() if tool.model_spec.hints.default_deferred}
-    # memory_search 默认不可用（enable_memory_search_tool 默认关）、部分会话工具按可见性条件注册；
+    # 部分会话工具按可见性条件注册；
     # 固定集合只钉“测试环境实际注册”的子集，未注册工具的标记由产品代码各自用例覆盖。
     assert declared == _declared(agent.tools.tools) & set(agent.tools.tools)
     assert not declared & TOOL_DISCOVERY_ENTRY_NAMES
@@ -99,7 +99,6 @@ def test_tool_search_loads_a_declared_tool_for_the_next_call(tmp_path):
 
 
 @pytest.mark.parametrize(("query", "tool"), [
-    ("看一下这个直播流", "watch_stream"),
     ("帮我换个模型", "manage_models"),
     ("帮我配置一个向量模型", "manage_models"),
     ("改一下配置项", "user_config"),
@@ -278,18 +277,18 @@ def test_continuation_required_tools_do_not_override_foreground_deferral(tmp_pat
 
 
 # 本批（toolfold）新收起的工具：每个都要能被 tool_search 一步找回（各自一条断言）。
-# 未注册或当前运行条件下不可用的（memory_search 默认不注册、publish_audit_update 只在 Audit 准备回合、
-# 会话类工具看管理员开关）按快照可用性跳过；至少要求命中一部分，防止整个用例被条件静默清空。
+# 主会话默认可用 memory_search；会话类工具仍按管理员开关和快照可用性核验。
 # LLM: 现在后台闭包中的默认折叠项也必须能精确发现，不能因为前台收起来就失去能力。
 # 函数用途: 逐个找回本批声明工具并验证加载后可见。
 def test_tool_search_finds_each_newly_declared_tool(tmp_path):
     new_names = {
-        "cancel_session_task", "memory_search", "publish_audit_update",
+        "cancel_session_task", "memory_search",
         "send_message", "send_session_message", "stop_named_work",
     }
     agent = _agent(tmp_path)
     available = set(agent.tools.runtime_snapshot().available_tool_names)
     registered = sorted(new_names & available)
+    assert "memory_search" in registered
     assert registered, f"本批新工具在测试环境应至少可用一个：{sorted(new_names & set(agent.tools.tools))}"
     for name in registered:
         result = agent.tools.tools["tool_search"].execute({"query": name, "limit": 3})

@@ -177,7 +177,6 @@ _CONTENT_OUTPUT_TOOLS = frozenset({
     "search_text",
     "shell",
     "shell_command",
-    "watch_stream",
     "web_fetch",
     "web_search",
 })

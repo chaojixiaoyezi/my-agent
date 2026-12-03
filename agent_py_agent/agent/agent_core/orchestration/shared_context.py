@@ -31,28 +31,7 @@ class _SharedPackBounds:
     max_output_bytes: int
 
 
-@dataclass(frozen=True)
-class _SharedToolValues:
-    tool_name: object
-    ok: object
-    output: object
-    payload: object
-    ref: object
-    output_trust: object
-    output_redaction: object
-    bounds: _SharedPackBounds
-
-
 def append_parent_shared_context(agent: object, raw_params: dict[str, object]) -> dict[str, object]:
-    # Exact source workers already carry the Audit objective and their own
-    # source refs. Parent read previews may contain sibling sources, so copying
-    # them would violate the one-source context boundary and waste attention.
-    from ...common.audit_activation import (
-        structured_audit_source_worker_attributes,
-    )
-
-    if structured_audit_source_worker_attributes(raw_params.get("attributes")):
-        return raw_params
     packs = parent_task_directive_packs(agent) + parent_shared_context_packs(agent)
     if not packs:
         return raw_params
@@ -175,45 +154,6 @@ def _shared_pack_from_record(
     tool_ref = _record_tool_ref(record)
     if tool_ref:
         pack["ref"] = tool_ref
-    if source_tool:
-        pack["source_tool"] = source_tool
-    return pack
-
-
-def _shared_pack_from_tool_values(values: _SharedToolValues) -> dict[str, object]:
-    if not values.ok:
-        return {}
-    source_tool = str(values.tool_name or "").strip()
-    if source_tool not in _SHARED_CONTEXT_SOURCE_TOOLS:
-        return {}
-    if len(str(values.output or "").encode("utf-8")) > max(0, int(values.bounds.max_output_bytes)):
-        return {}
-    summary = _summary_text(
-        values.output,
-        max_preview_chars=values.bounds.max_preview_chars,
-    )
-    if not summary:
-        return {}
-    trust = str(values.output_trust or "runtime").strip().lower()
-    redaction = str(values.output_redaction or "default").strip().lower()
-    summary = project_tool_output_body(
-        tool=source_tool,
-        output=summary,
-        trust=trust,
-        redaction=redaction,
-    )
-    source_ref = _first_file_ref(values.payload)
-    if not source_ref:
-        return {}
-    pack: dict[str, object] = {
-        "kind": "parent_recent_read",
-        "role": "shared_brief",
-        "summary": summary,
-        "path": source_ref,
-    }
-    text_ref = str(values.ref or "").strip()
-    if text_ref:
-        pack["ref"] = text_ref
     if source_tool:
         pack["source_tool"] = source_tool
     return pack

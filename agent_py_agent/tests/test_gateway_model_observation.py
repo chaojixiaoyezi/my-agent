@@ -271,7 +271,7 @@ def test_optional_failure_keeps_original_main(tmp_path, monkeypatch, fault):
     assert "private" not in json.dumps(marker)
 
 
-@pytest.mark.parametrize("field", ["runtime_authority", "active_turn_recovery", "model_selection_observation", "resume_context", "system_task"])
+@pytest.mark.parametrize("field", ["runtime_authority", "active_turn_recovery", "model_selection_observation", "resume_context"])
 def test_recovery_or_existing_marker_or_control_never_reobserves(tmp_path, monkeypatch, field):
     fixture = prepared(tmp_path)
     fixture.context.request[field] = ({"schema_version": "gateway_active_turn_recovery.v1", "request_id": fixture.context.request_id}
@@ -280,6 +280,19 @@ def test_recovery_or_existing_marker_or_control_never_reobserves(tmp_path, monke
     backend = install_backend(monkeypatch, fixture)
     assert request_execution._run_gateway_ask(fixture.context).response == "original-main"
     assert not backend.calls and reach(fixture) == ({}, 0), "机制性退出不算到达"
+
+
+def test_retired_queued_audit_never_reaches_observation_or_model(tmp_path, monkeypatch):
+    fixture = prepared(tmp_path)
+    fixture.context.request["system_task"] = {"kind": "audit_prepare", "attributes": {}}
+    main = capture_main(monkeypatch)
+    backend = install_backend(monkeypatch, fixture)
+
+    with pytest.raises(request_execution.SystemCommandRoutingError, match="/audit"):
+        request_execution._run_gateway_ask(fixture.context)
+
+    assert not backend.calls and not main
+    assert reach(fixture) == ({}, 0)
 
 
 def test_cancelled_exact_attempt_cannot_send_and_never_runs_main(tmp_path, monkeypatch):

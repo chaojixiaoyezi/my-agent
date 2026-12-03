@@ -16,17 +16,16 @@ import secrets
 import sqlite3
 import time
 from collections import OrderedDict
-from contextlib import closing, nullcontext
+from contextlib import ExitStack, closing, nullcontext
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from pathlib import Path
 from typing import Any
 
-from ..artifacts.registry import REGISTRY_RELATIVE_PATH, _record_from_payload
-from ..artifacts.registry_reader import latest_records_from_lines
+from ..artifacts.registry import _record_from_payload
 from ..common.directory_lock import locked_private_directory
 from ..common.log_redaction import redact_sensitive_value
-from ..common.nofollow_fs import open_readonly_file_beneath, read_bytes_beneath, read_text_beneath
+from ..common.nofollow_fs import read_bytes_beneath, read_text_beneath
 from ..contracts.error_taxonomy import error_contract
 from ..conversation.background_team_lifecycle import background_identity
 from ..conversation.business_access import BusinessError
@@ -589,10 +588,10 @@ def default_observation_readers(owner_home, owner_id, store, runtime, *, resourc
             'permissions.get': source.permissions,
             'operations.get': source.operations,
         })
-    media = home / 'artifacts' / 'business' / REGISTRY_RELATIVE_PATH
-    if source.runtime_artifacts or media.is_file():
+    media_exists = business_upload_registry.upload_registry_exists(home)
+    if source.runtime_artifacts or media_exists:
         readers['artifacts'] = source.artifacts
-    if source.runtime_artifacts or media.is_file() or store is not None:
+    if source.runtime_artifacts or media_exists or store is not None:
         readers['artifacts.get'] = source.artifact_detail
     if store is not None:
         readers['changes.get'] = source.changes
@@ -1227,7 +1226,6 @@ class _OwnerReaders:
         media_stamp = position.get('media_stamp')
         media_pending = position.get('media_pending')
         offset = _validate_media_cursor(after, media_stamp, media_pending)
-        parts = ('artifacts', 'business', *REGISTRY_RELATIVE_PATH.parts)
         unreadable_details = {
             'reason': 'ARTIFACT_MEDIA_REGISTRY_UNREADABLE',
             'next_action': '原媒体登记簿无法解析，修复来源后重试。',
@@ -1238,30 +1236,22 @@ class _OwnerReaders:
             'next_action': '原媒体登记簿单条记录超过有界读取预算，不能把截断内容当完整列表。',
             'side_effect_state': 'none',
         }
-        try:
-            probe_fd = open_readonly_file_beneath(self.home, parts)
-        except FileNotFoundError:
+        if not business_upload_registry.upload_registry_exists(self.home):
             if media_stamp is not None:
-                raise BusinessError('CURSOR_EXPIRED') from None
+                raise BusinessError('CURSOR_EXPIRED')
             return ObservationPage((), source_coverage, source_paged=True, next_position=None)
-        except (OSError, ValueError) as error:
-            raise ObservationSourceError('HOST_NOT_READY', details=unreadable_details) from error
-        else:
-            os.close(probe_fd)
 
         with locked_private_directory(self.home, relative_parts=('artifacts', 'business'), lock_name='.business-artifacts.lock'):
-            fd = -1
-            try:
+            with ExitStack() as source_stack:
                 try:
-                    fd = open_readonly_file_beneath(self.home, parts)
-                except FileNotFoundError:
-                    if media_stamp is not None:
-                        raise BusinessError('CURSOR_EXPIRED') from None
-                    return ObservationPage((), source_coverage, source_paged=True, next_position=None)
+                    source = source_stack.enter_context(business_upload_registry.open_upload_registry(self.home))
                 except (OSError, ValueError) as error:
                     raise ObservationSourceError('HOST_NOT_READY', details=unreadable_details) from error
-
-                stamp = list(business_upload_registry._stamp(fd))
+                if source is None:
+                    if media_stamp is not None:
+                        raise BusinessError('CURSOR_EXPIRED')
+                    return ObservationPage((), source_coverage, source_paged=True, next_position=None)
+                stamp = list(source.stamp)
                 if media_stamp is not None and media_stamp != stamp:
                     raise BusinessError('CURSOR_EXPIRED')
                 size = stamp[2]
@@ -1269,8 +1259,7 @@ class _OwnerReaders:
                     raise BusinessError('CURSOR_EXPIRED')
 
                 if media_pending is not None:
-                    os.close(fd)
-                    fd = -1
+                    source_stack.close()
                     try:
                         res = business_upload_registry.lookup_business_upload(
                             self.home,
@@ -1485,17 +1474,14 @@ class _OwnerReaders:
 
                     to_read = min(65536, media_call_budget - bytes_read, size - read_pos)
                     try:
-                        chunk = business_upload_registry._read(fd, read_pos, to_read)
-                    except OSError as error:
+                        chunk = source.read(read_pos, to_read)
+                    except (OSError, ValueError) as error:
                         raise ObservationSourceError('HOST_NOT_READY', details=unreadable_details) from error
                     if not chunk:
                         raise ObservationSourceError('HOST_NOT_READY', details=unreadable_details)
                     bytes_read += len(chunk)
                     read_pos += len(chunk)
                     buf += chunk
-            finally:
-                if fd >= 0:
-                    os.close(fd)
 
     # LLM: 指定旧版本不回退latest，无安全内容运输口的runtime快照不暴露路径。
     # 函数用途: 返回精确产物版本和原业务媒体读取引用。

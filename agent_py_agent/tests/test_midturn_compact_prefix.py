@@ -116,7 +116,7 @@ def _install_fake_io(agent, thread, monkeypatch, remote):
         return ToolHandlerOutcome(tool="read_file", ok=True, output="x" * 140_000)
 
     monkeypatch.setattr(agent.tools.tools["read_file"], "execute", fake_read)
-    summary = "[compact-live-handoff.v1]\ncurrent_progress: 已读取\nuser_constraints: 保留要求\ncompleted: 文件\nfailures: 无\nunresolved: 继续\nnext_step: 核对"
+    summary = "[compact-live-handoff.v2]\nuser_requirements: 保留要求\nkey_files: none\nverified_results: 文件\nerrors_and_side_effects: 无\npending_user_requests: 继续\ncurrent_work: 已读取\nnext_step: 核对"
     from agent_py_agent.agent.conversation import compact_request_budget
     generate_auxiliary = compact_request_budget.generate_auxiliary_model_response
     auxiliary = False

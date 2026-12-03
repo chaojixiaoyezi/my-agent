@@ -288,85 +288,11 @@ def test_undelivered_reply_stays_pending_and_redelivers_without_model_turn(tmp_p
     assert final_rows[0].metadata["conversation_request_id"] == native_request
 
 
-def test_audit_finding_failed_external_send_never_claims_transcript_receipt(
-    tmp_path,
-    monkeypatch,
-) -> None:
-    """外发失败的审计报告不得冒领 transcript 回执，也不得写进本地会话。"""
-    from agent_py_agent.agent.conversation.runtime import BackgroundRunRequest
-    from agent_py_agent.agent.ingestion import harvester
-
-    agent, _backend = _agent(tmp_path, "发现一项高风险事件。")
-    store = agent.conversation_store
-    thread = store.threads.get_or_create(
-        {
-            "canonical_user_id": "owner-audit",
-            "channel": "feishu",
-            "channel_conversation_id": "chat-audit",
-            "channel_user_id": "open-id-audit",
-        }
-    )
-    runtime = BackgroundMainAgentRuntime(
-        agent=agent,
-        store=store,
-        channels=_ScriptedDelivery(proactive=True, status="failed"),
-    )
-    source_ref = "audit://watch-a/candidate/7:0"
-    recorded: list[tuple] = []
-    monkeypatch.setattr(
-        harvester,
-        "record_audit_delivery_refs",
-        lambda *args, **kwargs: recorded.append((args, kwargs)),
-    )
-    request = BackgroundRunRequest(
-        thread_id=thread.thread_id,
-        task_id="audit-a",
-        reason="audit_finding",
-        wake_signal={
-            "wake_signal_id": "wake-audit-a",
-            "root_task_id": "audit-a",
-            "evidence_refs": [source_ref],
-            "metadata": {
-                "schema_version": "audit-finding-event.v1",
-                "audit_id": "audit-a",
-                "watch_id": "watch-a",
-                "finding_id": "finding-a",
-                "requires_llm_report": True,
-                "delivery_evidence_refs": [source_ref],
-            },
-        },
-    )
-    commit = delivery_module.record_background_response(_delivery_dependencies(runtime),
-        request,
-        DeliveryContext(
-            channel="feishu",
-            target="open-id-audit",
-            thread_id=thread.thread_id,
-            task_id="audit-a",
-        ),
-        "发现一项高风险事件。",
-        deliver=True,
-        delivery_reason="audit_finding_report",
-    )
-
-    assert commit.delivery_status == "failed"
-    assert commit.persisted is False
-    assert recorded == []
-    assert store.messages.recent(thread.thread_id, limit=0) == []
-
-
-def test_background_report_log_carries_real_delivery_facts(tmp_path, monkeypatch) -> None:
+def test_background_report_log_carries_real_delivery_facts(capsys) -> None:
     """后台报告日志必须能回答“答复到底出没出去、落在哪里”。"""
     from agent_py_agent.agent.conversation.models import BackgroundMainAgentReport
     from agent_py_agent.cli import gateway_loops
 
-    agent, _backend = _agent(tmp_path)
-    captured: list[tuple[str, dict]] = []
-    monkeypatch.setattr(
-        gateway_loops,
-        "log_gateway_event",
-        lambda _agent, name, payload: captured.append((name, payload)),
-    )
     report = BackgroundMainAgentReport(
         thread_id="thread-a",
         task_id="task-a",
@@ -384,18 +310,16 @@ def test_background_report_log_carries_real_delivery_facts(tmp_path, monkeypatch
         route_ownership="undeclared",
     )
 
-    gateway_loops._record_background_main_reports(agent, [report])
+    gateway_loops._record_background_main_reports([report])
 
-    assert [name for name, _payload in captured] == ["gateway_background_main_reported"]
-    payload = captured[0][1]
-    assert payload["delivery_status"] == "not_applicable"
-    assert payload["delivery_reason"] == "non_subagent_completion"
-    assert payload["wake_handled"] is True
-    assert payload["commit_kind"] == "canonical_record"
-    assert payload["message_id"] == "msg-1"
-    assert payload["route_ownership"] == "undeclared"
-    assert payload["response_chars"] == len("阶段汇报正文")
-    assert json.loads(json.dumps(payload, ensure_ascii=False))["task_status"] == "active"
+    line = capsys.readouterr().out
+    assert line.startswith("[gateway-background-main] ")
+    assert "delivery='not_applicable'" in line
+    assert "delivery_reason='non_subagent_completion'" in line
+    assert "wake_handled=True" in line
+    assert "commit='canonical_record'" in line and "message='msg-1'" in line
+    assert "route='undeclared'" in line and "task_status='active'" in line
+    assert f"chars={len(report.response)}" in line and report.response not in line
 
 
 def test_old_implementation_would_have_lost_the_reply(tmp_path) -> None:

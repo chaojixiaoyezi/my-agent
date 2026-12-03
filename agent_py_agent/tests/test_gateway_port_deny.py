@@ -377,9 +377,7 @@ def test_gateway_run_threads_registers_port_before_request_loop(tmp_path, monkey
     monkeypatch.setattr(gp, "_gateway_heartbeat_loop", lambda *a, **k: None)
     monkeypatch.setattr(gp, "start_http_server", lambda *a, **k: None)
     monkeypatch.setattr(gp, "write_json_file", lambda *a, **k: None)
-    monkeypatch.setattr(gp, "log_gateway_event", lambda *a, **k: None)
     monkeypatch.setattr(gp, "_build_run_state", lambda *a, **k: {})
-    monkeypatch.setattr(gp, "_build_run_payload", lambda *a, **k: {})
 
     config = type("Cfg", (), {"gateway_bind_host": "127.0.0.1", "gateway_user_inflight_limit": 8,
                               "gateway_global_inflight_limit": 500})()

@@ -20,6 +20,17 @@ PAGE_MAX_BYTES = 262144
 # JSON嵌套层数上限，先迭代检查再做递归投影。
 JSON_DEPTH_COUNT = 12
 
+# Gateway 规范终态在插件协议中的公开值，轮询状态和事件共用这份合同。
+GATEWAY_TO_PLUGIN_TERMINAL_STATE = MappingProxyType({
+    "done": "succeeded",
+    "succeeded": "succeeded",
+    "failed": "failed",
+    "cancelled": "cancelled",
+    "interrupted": "interrupted",
+    "work_pending": "work_pending",
+})
+PLUGIN_TERMINAL_STATES = tuple(dict.fromkeys(GATEWAY_TO_PLUGIN_TERMINAL_STATE.values()))
+
 
 # LLM: 严格JSON钩子不能覆盖重复键，重复内容也拒绝。
 # 函数用途: 从键值序列恢复唯一键对象。
@@ -355,13 +366,13 @@ def _event_data_schemas(timestamp: dict) -> dict:
     usage = closed({"input_tokens": count, "output_tokens": count}, {
         **dict.fromkeys(("cache_read_tokens", "cache_write_tokens", "total_tokens", "cached_tokens"), count),
         "elapsed_seconds": timing, "tokens_per_second": timing})
-    terminal = closed({"terminal_id": identifier, "status": {"enum": ["succeeded", "failed", "cancelled"]},
+    terminal = closed({"terminal_id": identifier, "status": {"enum": list(PLUGIN_TERMINAL_STATES)},
         "completed_at": timestamp, "result_message_ids": {"type": "array", "items": identifier, "maxItems": 100},
         "error_code": {"type": ["string", "null"], "maxLength": 64, "pattern": r"^[A-Z][A-Z0-9_]{0,63}$"},
         "usage": usage,
         "resources_stopped": {"type": ["boolean", "null"]}})
     return {"status": closed({"state": {"enum": ["queued", "admission_wait", "running", "waiting_approval",
-        "waiting_input", "cancelling", "succeeded", "failed", "cancelled", "unknown"]}}),
+        "waiting_input", "cancelling", *PLUGIN_TERMINAL_STATES, "unknown"]}}),
         "assistant_delta": closed({"message_id": identifier, "part": {"enum": ["commentary", "final"]},
                                    "offset_bytes": integer(2**63 - 1), "text": text(REQUEST_MAX_BYTES)}),
         "tool_progress": closed({"call_id": identifier, "tool_name": text(96, 1),

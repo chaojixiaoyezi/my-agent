@@ -32,7 +32,6 @@ def context(tmp_path, monkeypatch):
     result = SimpleNamespace(paths=paths, process_identity=identity, process_started_at=1.,
                              background_shutdown=BackgroundShutdown(),
                              agent=SimpleNamespace(config=config, home_paths=SimpleNamespace(root=tmp_path)))
-    monkeypatch.setattr(handover, 'log_gateway_event', lambda *a: None)
     return result
 
 

@@ -6,6 +6,8 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import pytest
+
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.settings.config import AgentConfig, normalize_agent_config
 
@@ -58,8 +60,29 @@ def test_card_and_prompt_defaults_match_shipped_config():
         "meta",
         "mcp",
     ]
-    assert defaults.tool_catalog_include_examples is shipped.tool_catalog_include_examples is False
     assert config_path.read_text(encoding="utf-8").count("gateway_per_user_owner_scoping:") == 1
+
+
+@pytest.mark.parametrize("key", ("enable_file_syntax_diagnostics", "enable_memory_search_tool",
+                                 "tool_discovery_cache_pin_enabled"))
+def test_shipped_tool_switch_defaults_match_the_schema(key):
+    shipped = load_config(Path(__file__).parents[1] / "config" / "agent_config.yaml")
+    assert getattr(AgentConfig(), key) is getattr(shipped, key) is True
+
+
+@pytest.mark.parametrize(("raw", "expected", "warns"), [
+    (None, True, False), ("true", True, False), ("false", False, False), ('"false"', False, False),
+    ('"on"', True, False), ('"off"', False, False), ('"bad-value"', True, True),
+])
+def test_tool_switches_load_as_booleans(tmp_path, raw, expected, warns):
+    keys = ("enable_file_syntax_diagnostics", "enable_memory_search_tool", "tool_discovery_cache_pin_enabled")
+    config = load_config(_write_config(tmp_path, [f"{key}: {raw}" for key in keys] if raw is not None else []))
+    for key in keys:
+        assert getattr(config, key) is expected
+        warnings = [item for item in config.config_warnings if item.startswith(f"{key}:")]
+        assert bool(warnings) is warns
+        if warns:
+            assert "expected a clear boolean" in warnings[0] and "using default True" in warnings[0]
 
 
 def test_default_persistence_distinguishes_independent_goals_from_delegated_work(tmp_path):

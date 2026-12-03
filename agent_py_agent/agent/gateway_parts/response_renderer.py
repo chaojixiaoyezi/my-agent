@@ -20,6 +20,8 @@ from pathlib import Path
 from typing import Any
 
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
+from ..contracts.error_taxonomy import error_contract
+from ..conversation.user_visible_text import sanitize_user_visible_text
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from .io import (
     GatewayJsonReadReport,
@@ -29,7 +31,13 @@ from .io import (
     validated_gateway_request_fingerprint,
 )
 from .paths import GatewayPaths
-from .request_errors import gateway_client_error_message, gateway_response_load_error_response
+from .request_errors import (
+    gateway_client_error_message,
+    gateway_model_response_error_projection,
+    gateway_response_load_error_response,
+)
+
+OPERATION_VERIFICATION_FAILED = "OPERATION_VERIFICATION_FAILED"
 
 
 # LLM: 轮询去重的唯一状态：stat_signature 是上次已读回的完整文件代次指纹，
@@ -109,6 +117,94 @@ def is_silent_user_stop(payload: Any) -> bool:
     )
 
 
+def gateway_operation_verification_failed(verification: Any) -> bool:
+    return (
+        isinstance(verification, dict)
+        and verification.get("schema") in ("operation_verification.v1", "operation_verification.public.v1")
+        and verification.get("status") == "failed"
+    )
+
+
+def project_gateway_run_terminal_outcome(result: object, *, public_response: str, channel_delivery: dict) -> dict:
+    """用同一原生结果判定历史提交和 Gateway 响应的终态。"""
+    response = {
+        "ok": True,
+        "status": "done",
+        "response": public_response,
+        "runtime_status": str(getattr(result, "runtime_status", "ok") or "ok"),
+        "runtime_reason": str(getattr(result, "runtime_reason", "") or ""),
+        "runtime_source": str(getattr(result, "runtime_source", "") or ""),
+        "turn_end_reason": str(getattr(result, "turn_end_reason", "") or ""),
+        "channel_delivery": channel_delivery,
+    }
+    evidence = getattr(result, "tool_runtime_evidence", None)
+    if isinstance(evidence, dict) and isinstance(evidence.get("foreground_work"), dict):
+        response["foreground_work"] = evidence["foreground_work"]
+    verification = getattr(result, "operation_verification", None)
+    if gateway_operation_verification_failed(verification):
+        response["operation_verification"] = verification
+    if is_silent_user_stop(result):
+        return response  # 停止仍由原控制响应出口提交。
+    response.update(gateway_model_response_error_projection(result))
+    return project_gateway_result_for_delivery(response)
+
+
+def project_gateway_terminal_outcome(response: dict) -> dict:
+    """解释本轮冻结证据，供原终态生产和旧回执展示使用。"""
+    if response.get("status") not in ("done", "completed") or response.get("ok") is not True or response.get("error_code"):
+        return response
+    if technical_failure := gateway_model_response_error_projection(response):
+        return {**response, **technical_failure, "status_phase": "failed", "status_message": "执行失败"}
+    verification = response.get("operation_verification")
+    if not (isinstance(verification, dict) and verification.get("schema") == "operation_verification.v1"):
+        delivery = response.get("channel_delivery")
+        verification = delivery.get("operation_verification") if isinstance(delivery, dict) else None
+    if gateway_operation_verification_failed(verification):
+        contract = error_contract(OPERATION_VERIFICATION_FAILED)
+        counts = verification.get("counts")
+        count = verification.get("operation_count")
+        not_started = counts.get("not_started") if isinstance(counts, dict) else None
+        no_effect = (
+            type(count) is int and count > 0 and type(not_started) is int and not_started == count
+            and all(key == "not_started" or (type(value) is int and value == 0) for key, value in counts.items())
+        )
+        effect = "not_started" if no_effect else "unknown"
+        effect_message = "操作核验记录显示各项均未开始。" if no_effect else "整轮副作用尚未确认。"
+        return {
+            **response, "ok": False, "status": "failed", "status_phase": "failed", "status_message": "操作核验失败",
+            "error_code": contract.code, "category": contract.category, "retryable": contract.retryable,
+            "effect_outcome": effect, "next_action": contract.recovery_hint,
+            "error": f"{contract.code}（effect_outcome={effect}）。{contract.recovery_hint}",
+            "user_error": f"操作核验失败。{effect_message}{contract.recovery_hint}",
+        }
+    work = response.get("foreground_work")
+    root = work.get("wakeable_root") if isinstance(work, dict) else None
+    if (isinstance(root, str) and root and root == root.strip()
+            and work.get("foreground_ended") is True and work.get("work_pending") is True):
+        return {
+            **response, "ok": False, "status": "work_pending", "turn_phase": "closed",
+            "status_phase": "work_pending", "status_message": "前台回合结束，后台工作待续",
+            "error_code": "", "error": "",
+        }
+    return response
+
+
+def project_gateway_result_for_delivery(response: dict) -> dict:
+    """读取原终态的可交付副本，原历史和后续恢复仍读取原快照。"""
+    response = project_gateway_terminal_outcome(response)
+    text = response.get("response")
+    projection = sanitize_user_visible_text(text) if isinstance(text, str) else None
+    if projection is not None and projection.removed_protocol:
+        response = {**response, "response": projection.content}
+    delivery = response.get("channel_delivery")
+    if isinstance(delivery, dict) and isinstance(content := delivery.get("content"), str):
+        if content != text or projection is None:
+            projection = sanitize_user_visible_text(content)
+        if projection.removed_protocol:
+            response = {**response, "channel_delivery": {**delivery, "content": projection.content}}
+    return response
+
+
 def _int_value(payload: Any, key: str) -> int:
     raw = payload.get(key) if isinstance(payload, dict) else getattr(payload, key, 0)
     try:
@@ -124,26 +220,32 @@ def print_gateway_response(
     show_prompt: bool = False,
     suppress_response: bool = False,
 ) -> int:
+    payload = project_gateway_result_for_delivery(payload)
+    work_pending = payload.get("status") == "work_pending"
+    exit_code = 0 if payload.get("ok") or work_pending else 2
     if json_mode:
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
-        return 0 if payload.get("ok") else 2
+        return exit_code
 
     if show_prompt and payload.get("prompt"):
         print("===== FINAL PROMPT =====")
         print(payload.get("prompt", ""))
         print("===== RESPONSE =====")
 
+    operation_failed = payload.get("error_code") == OPERATION_VERIFICATION_FAILED
     if not suppress_response and not is_silent_user_stop(payload):
         response = str(payload.get("response", "") or "")
         if response:
             print(response)
-        else:
+        elif not work_pending and not operation_failed:
             print(
                 str(
                     payload.get("user_error")
                     or gateway_client_error_message(payload.get("error_code"))
                 )
             )
+    if operation_failed:
+        print(str(payload.get("user_error") or error_contract(OPERATION_VERIFICATION_FAILED).recovery_hint))
 
     # Human CLI status uses cumulative context pressure; JSON mode keeps both token fields.
     status_line = (
@@ -156,7 +258,7 @@ def print_gateway_response(
         f"resume_context={1 if payload.get('memory_resume_context_injected') else 0}"
     )
     print(f"\n[{status_line}]")
-    return 0 if payload.get("ok") else 2
+    return exit_code
 
 
 def read_gateway_response(paths: GatewayPaths, request_id: str) -> dict[str, Any]:
@@ -243,6 +345,7 @@ _TERMINAL_PHASE_MESSAGES = {
     "completed": "已完成",
     "failed": "执行失败",
     "interrupted": "已停止",
+    "work_pending": "前台回合结束，后台工作待续",
 }
 _TERMINAL_DISPLAY_FIELDS = ("status_phase", "status_message", "foreground_work")
 
@@ -261,6 +364,8 @@ def project_gateway_terminal_display(payload: dict) -> dict:
         status = response.get("status")
         if status in ("cancelled", "stopped", "interrupted"):
             phase = "interrupted"
+        elif status == "work_pending":
+            phase = "work_pending"
         elif status == "failed" or (not status and response.get("ok") is False):
             phase = "failed"
         elif status in ("done", "completed") or (not status and response.get("ok") is True):

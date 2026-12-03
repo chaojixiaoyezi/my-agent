@@ -467,16 +467,21 @@ def test_runtime_notice_is_not_mislabeled_as_model_commentary(tmp_path) -> None:
     assert not any(row.get("kind") == "assistant_commentary" for row in rows)
 
 
-def test_rich_gateway_provider_retry_is_immediate_structured_runtime_progress(tmp_path) -> None:
+@pytest.mark.parametrize(("scope", "delay", "error_type", "text"), [
+    ("transport", 2.0, "URLError", "模型服务暂时不可用，2 秒后自动重连（连接 1/3）"),
+    ("model_turn", 0.0, "ProviderRetryBlocked", "正在等待同端点共享退避放行（模型回合 1/3）"),
+    ("transport", 2.5, "ProviderRetryBlocked", "正在等待同端点共享退避放行，预计 2.5 秒后继续（连接 1/3）"),
+], ids=["transient", "shared-without-wait", "shared-with-wait"])
+def test_rich_gateway_provider_retry_is_immediate_structured_runtime_progress(tmp_path, scope, delay, error_type, text) -> None:
     path = tmp_path / "request.chunks.jsonl"
     writer = BufferedChunkStreamWriter(path, rich_transcript=True)
 
     accepted = writer.write_provider_retry(
-        scope="transport",
+        scope=scope,
         attempt=1,
         total=3,
-        delay_seconds=2.0,
-        error_type="URLError",
+        delay_seconds=delay,
+        error_type=error_type,
     )
     writer.close()
 
@@ -486,14 +491,14 @@ def test_rich_gateway_provider_retry_is_immediate_structured_runtime_progress(tm
         {
             "t": rows[0]["t"],
             "kind": "runtime_progress",
-            "text": "模型服务暂时不可用，2 秒后自动重连（连接 1/3）",
+            "text": text,
             "verbose_level": "full",
             "retry": {
-                "scope": "transport",
+                "scope": scope,
                 "attempt": 1,
                 "total": 3,
-                "wait_seconds": 2.0,
-                "error_type": "URLError",
+                "wait_seconds": delay,
+                "error_type": error_type,
             },
         }
     ]
@@ -916,21 +921,18 @@ def test_gateway_session_approval_cache_survives_request_writer_turns(
         ],
     }
     # 第一次：模拟用户在审批框选了"本次会话允许"
-    monkeypatch.setattr(
-        stream_approval,
-        "wait_for_gateway_permission_decision",
-        # 替身签名与 permission_bridge.wait_for_gateway_permission_decision 一致（B5 起等待参数走 options）。
-        lambda chunk_path, req, *, cancellation_token=None, options=None: ToolApprovalDecision(
-            req.permission_id, "approved_session"
-        ),
-    )
+    def approve_session(chunk_path, request_value, *, cancellation_token=None, options=None, consumer_closed=None):
+        assert callable(consumer_closed) and consumer_closed() is False
+        return ToolApprovalDecision(request_value.permission_id, "approved_session")
+
+    monkeypatch.setattr(stream_approval, "wait_for_gateway_permission_decision", approve_session)
     first = first_writer.request_permission(request)
     assert first["decision"] == "approved_session"
 
     # 第二个 Gateway request 会创建新 writer；同会话同目录同参数仍应直接放行。
     calls: list[str] = []
 
-    def fail_wait(chunk_path, req, *, cancellation_token=None, options=None):
+    def fail_wait(chunk_path, request_value, *, cancellation_token=None, options=None, consumer_closed=None):
         calls.append("wait")
         raise AssertionError("session-approved call must not wait")
 

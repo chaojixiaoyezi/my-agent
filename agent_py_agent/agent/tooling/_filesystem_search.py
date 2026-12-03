@@ -1375,7 +1375,7 @@ def _read_rg_counts(
     for raw_line in _bounded_rg_records(stdout):
         raise_if_cancelled()
         try:
-            hit = _hit_from_rg_line(tool, raw_line, request, include_context=False)
+            hit = _hit_from_rg_line(tool, raw_line, request)
         except MalformedRgOutput:
             _stop_process(process)
             raise
@@ -1434,8 +1434,6 @@ def _hit_from_rg_line(
     tool: SearchTextTool,
     raw_line: str,
     request: SearchRequest,
-    *,
-    include_context: bool = False,
 ) -> SearchHit | None:
     if not raw_line.strip():
         return None
@@ -1461,7 +1459,7 @@ def _hit_from_rg_line(
         return None
     if event.get('type') != 'match':
         return None
-    return _search_hit_from_rg_event(tool, event, request, include_context=include_context)
+    return _search_hit_from_rg_event(tool, event, request)
 
 
 # LLM: 只产生无context命中；offset前、哨兵和非正文模式不打开任何上下文窗口。
@@ -1470,8 +1468,6 @@ def _search_hit_from_rg_event(
     tool: SearchTextTool,
     event: dict[str, Any],
     request: SearchRequest,
-    *,
-    include_context: bool = False,
 ) -> SearchHit | None:
     data = event.get('data')
     if not isinstance(data, dict):

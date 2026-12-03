@@ -11,9 +11,9 @@ import threading
 import time
 import uuid
 from collections import OrderedDict, deque
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from copy import deepcopy
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from pathlib import Path, PureWindowsPath
 from types import SimpleNamespace
 
@@ -31,6 +31,8 @@ try:
         FS_WATCH_EVENT_RING,
         FS_WATCH_IDLE_EXPIRY_SECONDS,
         FS_WATCH_MAX_ENTRIES_PER_SCAN,
+        FS_WATCH_MAX_GENERATION_ENTRIES,
+        FS_WATCH_MAX_OPEN_CURSORS,
         FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER,
         FS_WATCH_MIN_SCAN_INTERVAL_SECONDS,
     )
@@ -55,9 +57,13 @@ except ModuleNotFoundError as error:
     FS_WATCH_MAX_ENTRIES_PER_SCAN = _fallback_limits.fs_watch_max_entries_per_scan
     FS_WATCH_MAX_SUBSCRIPTIONS_PER_OWNER = _fallback_limits.fs_watch_max_subscriptions_per_owner
     FS_WATCH_MIN_SCAN_INTERVAL_SECONDS = _fallback_limits.fs_watch_min_scan_interval_seconds
+    FS_WATCH_MAX_GENERATION_ENTRIES = FS_WATCH_MAX_ENTRIES_PER_SCAN * 10
+    FS_WATCH_MAX_OPEN_CURSORS = 64
 
 _state_lock = threading.RLock()
 _owner_states = OrderedDict()
+_open_scans = OrderedDict()
+_SCAN_CAPACITY_REASON = 'scan_capacity_exceeded_use_narrower_root_or_remount'
 
 
 def confined_parts(value) -> tuple[str, ...]:
@@ -148,6 +154,31 @@ def _safe_target(home, target, policy):
 
 
 @dataclass
+class _Scan:
+    """一代扫描的游标。跨请求仅保留当前目录，父目录和子目录依次打开。"""
+
+    generation: int
+    pending: list = field(default_factory=lambda: [((), None)])
+    cursor: ExitStack | None = None
+    relative: tuple = ()
+    stamp: tuple = ()
+    listing: object = None
+    visited: int = 0
+    touched: float = 0.0
+    sweep_remaining: int | None = None
+    unstable: bool = False
+    deferred_entries: OrderedDict = field(default_factory=OrderedDict)
+    directory_stamps: deque = field(default_factory=deque)
+    checking_capacity: bool = False
+
+    def close(self):
+        if self.cursor is not None:
+            self.cursor.close()
+            self.cursor = None
+            self.listing = None
+
+
+@dataclass
 class _Subscription:
     sid: str
     home: Path
@@ -161,9 +192,12 @@ class _Subscription:
     identity: tuple = ()
     seq: int = 0
     last_scan: float | None = None
-    entries: dict = field(default_factory=dict)
+    entries: OrderedDict = field(default_factory=OrderedDict)
     signatures: dict = field(default_factory=dict)
+    scan: _Scan | None = None
+    scan_generation: int = 0
     truncated: bool = False
+    scan_error: str = ''
     ring: deque = field(default_factory=lambda: deque(maxlen=FS_WATCH_EVENT_RING))
 
 
@@ -190,6 +224,7 @@ class _OwnerState:
 
 
 def _cancel_subscription(state, sub):
+    _close_scan(sub)
     for job in state.searches.values():
         if job.subscription is sub and not job.done.is_set():
             job.cancel.set()
@@ -203,6 +238,19 @@ def _state(call):
 
     v13_require_access(call)
     epoch = current_epoch(call)
+    # 任何 owner 请求都能归还已过期的目录句柄；最多检查游标池容量。
+    now_mono = time.monotonic()
+    while _open_scans:
+        sid, scan = next(iter(_open_scans.items()))
+        if now_mono - scan.touched < FS_WATCH_IDLE_EXPIRY_SECONDS:
+            break
+        _open_scans.pop(sid)
+        scan.close()
+        # 游标中断过，下一拍从新代继续；旧快照仍可读。
+        scan.pending.clear()
+        scan.deferred_entries.clear()
+        scan.directory_stamps.clear()
+        scan.sweep_remaining = 0
     owner = _owner_key(call)
     state = _owner_states.get(owner)
     if state is None:
@@ -212,6 +260,8 @@ def _state(call):
             if (time.monotonic() - stale.touched < FS_WATCH_IDLE_EXPIRY_SECONDS
                     or any(not job.done.is_set() for job in stale.searches.values())):
                 raise HostAPIError('HOST_NOT_READY', 503)
+            for sub in stale.subscriptions.values():
+                _cancel_subscription(stale, sub)
             del _owner_states[oldest]
         state = _OwnerState(owner, epoch)
         _owner_states[owner] = state
@@ -374,43 +424,172 @@ def _included(sub, relative):
             and not any(fnmatch.fnmatchcase(path, p) for p in exclude))
 
 
-# LLM: 过滤项仍消耗枚举预算；逐项过真实路径策略，禁止策略拒绝的目录进入递归队列。
-# 函数用途: 有界枚举当前订阅根并生成签名投影。
-def _scan(sub):
-    """预算计算所有实际枚举项，包含过滤项；队列、深度和 FD 同时有界。"""
-    pending, entries, signatures = [((), 0)], {}, {}
-    count, truncated = 0, False
-    while pending and not truncated:
-        relative, depth = pending.pop()
-        with _directory(sub, relative) as (fd, identity):
-            if not sub.identity:
-                sub.identity = identity
-            with os.scandir(fd) as listing:
-                for entry in listing:
-                    count += 1
-                    parts = (*sub.parts, *relative, entry.name)
-                    try:
-                        confined_parts('/'.join(parts))
-                        _safe_target(sub.home, sub.root.joinpath(*parts), sub.policy)
-                        info = entry.stat(follow_symlinks=False)
-                    except (OSError, HostAPIError):
-                        info = None
-                    if info is not None and (stat.S_ISDIR(info.st_mode)
-                            or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
-                        child = (*relative, entry.name)
-                        kind = 'dir' if stat.S_ISDIR(info.st_mode) else 'file'
-                        if _included(sub, child):
-                            path = '/'.join(parts)
-                            entries[path] = {'path': path, 'kind': kind,
-                                'size': max(0, info.st_size), 'mtime_ns': max(0, info.st_mtime_ns)}
-                            signatures[path] = (info.st_ino, info.st_size, info.st_mtime_ns)
-                        if (kind == 'dir' and sub.options.get('recursive', False)
-                                and depth < sub.options.get('max_depth', 8)):
-                            pending.append((child, depth + 1))
-                    if count >= FS_WATCH_MAX_ENTRIES_PER_SCAN:
-                        truncated = True
-                        break
-    return entries, signatures, truncated
+def _close_cursor(sub, scan):
+    if _open_scans.get(sub.sid) is scan:
+        _open_scans.pop(sub.sid)
+    scan.close()
+
+
+def _close_scan(sub):
+    if sub.scan is not None:
+        _close_cursor(sub, sub.scan)
+        sub.scan = None
+
+
+def _dir_stamp(fd):
+    info = os.fstat(fd)
+    return info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns
+
+
+class _ScanCapacity(OSError):
+    pass
+
+
+def _verify_scan_directory(sub, scan):
+    with _directory(sub, scan.relative) as (fd, _):
+        stamp = _dir_stamp(fd)
+        if stamp[:2] != scan.stamp[:2]:
+            raise OSError('订阅目录身份已变化')
+        scan.unstable |= stamp != scan.stamp
+
+
+def _open_scan_directory(sub, scan):
+    if len(_open_scans) >= FS_WATCH_MAX_OPEN_CURSORS:
+        raise _ScanCapacity('进程文件观察游标已满')
+    relative, expected = scan.pending[-1]
+    with ExitStack() as opening:
+        fd, identity = opening.enter_context(_directory(sub, relative))
+        stamp = _dir_stamp(fd)
+        if expected is not None and stamp[:2] != expected:
+            raise OSError('订阅目录身份已变化')
+        listing = iter(opening.enter_context(os.scandir(fd)))
+        if not sub.identity:
+            sub.identity = identity
+        scan.pending.pop()
+        # 每个待打开的子目录都对应一个已计数条目，另有订阅根。
+        scan.directory_stamps.append((relative, stamp))
+        scan.relative, scan.stamp, scan.listing = relative, stamp, listing
+        scan.cursor = opening.pop_all()
+        _open_scans[sub.sid] = scan
+
+
+def _observe_entry(sub, scan, entry, changes):
+    relative = (*scan.relative, entry.name)
+    parts = (*sub.parts, *relative)
+    path = '/'.join(parts)
+    try:
+        confined_parts(path)
+        _safe_target(sub.home, sub.root.joinpath(*parts), sub.policy)
+        info = entry.stat(follow_symlinks=False)
+    except (OSError, HostAPIError):
+        # 无法读取现有对象时本代不能证明删除。
+        scan.unstable |= path in sub.entries
+        return
+    is_dir = stat.S_ISDIR(info.st_mode)
+    if not (is_dir or stat.S_ISREG(info.st_mode) and info.st_nlink == 1):
+        return
+    if (is_dir and sub.options.get('recursive', False)
+            and len(scan.relative) < sub.options.get('max_depth', 8)):
+        scan.pending.append((relative, (info.st_dev, info.st_ino)))
+    if not _included(sub, relative):
+        return
+    signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
+    previous = sub.signatures.get(path)
+    if previous is None or previous[0] != signature:
+        row = {'path': path, 'kind': 'dir' if is_dir else 'file',
+               'size': max(0, info.st_size), 'mtime_ns': max(0, info.st_mtime_ns)}
+        if previous is None and len(sub.entries) >= FS_WATCH_MAX_GENERATION_ENTRIES:
+            # 保留已发布的路径以供对账。暂存只收本代已枚举的路径，受 visited 的同一上限约束。
+            scan.deferred_entries[path] = (row, signature)
+            return
+        sub.entries[path] = row
+        changes.append({'op': 'created' if previous is None else 'modified', **row})
+    sub.signatures[path] = (signature, scan.generation)
+
+
+def _confirm_scan_capacity(sub, scan, budget):
+    """枚举触顶后分片复核目录；跨父目录移动可能让同一批条目被计数两次。"""
+    if not scan.unstable:
+        for _ in range(min(budget, len(scan.directory_stamps))):
+            relative, expected = scan.directory_stamps.popleft()
+            try:
+                with _directory(sub, relative) as (fd, _):
+                    scan.unstable = _dir_stamp(fd) != expected
+            except (FileNotFoundError, NotADirectoryError):
+                scan.unstable = True
+            if scan.unstable:
+                break
+    if scan.unstable:
+        _close_scan(sub)
+        return False
+    if scan.directory_stamps:
+        return True
+    raise OverflowError('订阅目录扫描容量已满')
+
+
+def _scan(sub, changes):
+    """按枚举和清理的共同预算推进；完整的一代才核销旧路径。"""
+    if sub.scan is None:
+        sub.scan_generation += 1
+        sub.scan = _Scan(sub.scan_generation)
+    scan = sub.scan
+    budget = FS_WATCH_MAX_ENTRIES_PER_SCAN
+    if scan.checking_capacity:
+        return _confirm_scan_capacity(sub, scan, budget)
+    if scan.sweep_remaining is None:
+        if scan.cursor is not None:
+            _verify_scan_directory(sub, scan)
+        # 空目录也要消耗目录预算，避免完成大父目录后单拍打开整棵空树。
+        directories = budget
+        while budget and (scan.cursor is not None or scan.pending and directories):
+            if scan.cursor is None:
+                _open_scan_directory(sub, scan)
+                directories -= 1
+            try:
+                entry = next(scan.listing)
+            except StopIteration:
+                _verify_scan_directory(sub, scan)
+                _close_cursor(sub, scan)
+                continue
+            budget -= 1
+            scan.visited += 1
+            if scan.visited > FS_WATCH_MAX_GENERATION_ENTRIES:
+                _close_cursor(sub, scan)
+                scan.checking_capacity = True
+                return _confirm_scan_capacity(sub, scan, min(budget, directories))
+            _observe_entry(sub, scan, entry, changes)
+        if scan.cursor is not None or scan.pending:
+            if scan.cursor is not None:
+                scan.touched = time.monotonic()
+                _open_scans.move_to_end(sub.sid)
+            return True
+        if scan.unstable:
+            _close_scan(sub)
+            return False
+        scan.sweep_remaining = len(sub.entries)
+    if budget and (scan.sweep_remaining or scan.deferred_entries):
+        # 清扫跨页时每拍重核原根；旧目录换身份后禁止发布删除。
+        with _directory(sub):
+            sweep_count = min(budget, scan.sweep_remaining)
+            for _ in range(sweep_count):
+                path, row = sub.entries.popitem(last=False)
+                if sub.signatures[path][1] == scan.generation:
+                    sub.entries[path] = row
+                else:
+                    sub.signatures.pop(path)
+                    changes.append({'op': 'deleted', 'path': path, 'kind': row['kind']})
+            scan.sweep_remaining -= sweep_count
+            budget -= sweep_count
+            # 清扫完只剩本代条目，与暂存路径合计不超过本代枚举上限。
+            for _ in range(min(budget, len(scan.deferred_entries))):
+                path, (row, signature) = scan.deferred_entries.popitem(last=False)
+                sub.entries[path] = row
+                sub.signatures[path] = (signature, scan.generation)
+                changes.append({'op': 'created', **row})
+    if scan.sweep_remaining or scan.deferred_entries:
+        return True
+    _close_scan(sub)
+    return False
 
 
 # LLM: 只接受冻结事件的显式字段，不开放任意关键字入口，事件序号与环大小保持原约束。
@@ -448,12 +627,19 @@ def subscribe(call):
         sub = _Subscription(uuid.uuid4().hex, Path(call.owner_home), root, parts,
             deepcopy(call.params), state.epoch, state.epoch, call.clock(), policy)
         try:
-            sub.entries, sub.signatures, sub.truncated = _scan(sub)
+            sub.truncated = _scan(sub, [])
+            v13_require_access(call)
+            if current_epoch(call) != state.epoch:
+                raise HostAPIError('HOST_NOT_READY', 503)
+        except _ScanCapacity:
+            _close_scan(sub)
+            raise HostAPIError('HOST_NOT_READY', 503) from None
         except (OSError, ValueError):
+            _close_scan(sub)
             raise HostAPIError('PATH_OUTSIDE_WORKSPACE', 403) from None
-        v13_require_access(call)
-        if current_epoch(call) != state.epoch:
-            raise HostAPIError('HOST_NOT_READY', 503)
+        except BaseException:
+            _close_scan(sub)
+            raise
         sub.last_scan = call.clock()
         _push(sub, 'snapshot')
         state.subscriptions[sub.sid] = sub
@@ -479,35 +665,32 @@ def _still_current(call, state, sub):
 
 
 def _refresh(call, state, sub):
+    if sub.scan_error == _SCAN_CAPACITY_REASON:
+        return
     now = call.clock()
     if (sub.last_scan is not None
             and now - sub.last_scan < FS_WATCH_MIN_SCAN_INTERVAL_SECONDS):
         return
     sub.last_scan = now
+    changes = []
+    reason = ''
     try:
-        entries, signatures, truncated = _scan(sub)
+        sub.truncated = _scan(sub, changes)
+    except _ScanCapacity:
+        reason = 'scan_cursor_capacity'
+    except OverflowError:
+        _close_scan(sub)
+        reason = _SCAN_CAPACITY_REASON
     except (OSError, ValueError):
-        _still_current(call, state, sub)
-        _push(sub, 'overflow', reason='root_unavailable')
-        return
+        _close_scan(sub)
+        reason = 'root_unavailable'
     _still_current(call, state, sub)
-    if truncated or sub.truncated:
-        # 部分扫描中的缺项不是删除证据；要求调用方用新快照重建。
-        _push(sub, 'overflow', reason='scan_truncated')
-    else:
-        changes = []
-        for path in sorted(sub.entries.keys() | entries.keys()):
-            if path not in entries:
-                changes.append({'op': 'deleted', 'path': path, 'kind': sub.entries[path]['kind']})
-            elif path not in sub.entries:
-                changes.append({'op': 'created', **entries[path]})
-            elif signatures[path] != sub.signatures[path]:
-                changes.append({'op': 'modified', **entries[path]})
-        # 500 是 FsEvent.changes 的冻结 DTO 上界，不是新运行时限额。
-        for offset in range(0, len(changes), 500):
-            _push(sub, 'delta', changes=changes[offset:offset + 500])
-    sub.entries, sub.signatures, sub.truncated = entries, signatures, truncated
-
+    # 页内已核实添加和改动；删除来自完整代次的清扫。
+    for offset in range(0, len(changes), 500):
+        _push(sub, 'delta', changes=changes[offset:offset + 500])
+    if reason and reason != sub.scan_error:
+        _push(sub, 'overflow', reason=reason)
+    sub.scan_error = reason
 
 def events(call):
     with _state_lock:
@@ -524,7 +707,10 @@ def events(call):
                       'reason': 'event_ring_overflow'}]
         else:
             batch = [e for e in sub.ring if e['seq'] > after][:limit]
-            overflow = any(e['kind'] == 'overflow' for e in batch)
+            capacity_exceeded = sub.scan_error == _SCAN_CAPACITY_REASON
+            if capacity_exceeded and not batch:
+                batch = [{'seq': sub.seq, 'kind': 'overflow', 'epoch': sub.epoch, 'reason': sub.scan_error}]
+            overflow = capacity_exceeded or any(e['kind'] == 'overflow' for e in batch)
         return {'subscription_id': sub.sid, 'epoch': sub.epoch, 'events': deepcopy(batch),
                 'next_seq': batch[-1]['seq'] if batch else sub.seq, 'overflow': overflow}
 
@@ -532,22 +718,27 @@ def events(call):
 def remount(call):
     def reset(state):
         sub = _get(state, call)
-        # 新目录身份只在显式 remount 时允许；失败时保留旧快照/代次。
-        previous = sub.identity
-        sub.identity = ()
+        # 新身份仅由显式 remount 建立。旧游标不能跨代使用。
+        _close_scan(sub)
+        fresh = replace(sub, identity=(), epoch=sub.epoch + 1, entries=OrderedDict(), signatures={},
+                        ring=deque(maxlen=FS_WATCH_EVENT_RING), scan_error='')
         try:
-            entries, signatures, truncated = _scan(sub)
+            fresh.truncated = _scan(fresh, [])
             _still_current(call, state, sub)
+        except _ScanCapacity:
+            _close_scan(fresh)
+            raise HostAPIError('HOST_NOT_READY', 503) from None
         except (OSError, ValueError):
-            sub.identity = previous
+            _close_scan(fresh)
             raise HostAPIError('RESOURCE_NOT_FOUND', 404) from None
+        except BaseException:
+            _close_scan(fresh)
+            raise
         _cancel_subscription(state, sub)
-        sub.entries, sub.signatures, sub.truncated = entries, signatures, truncated
-        sub.last_scan = call.clock()
-        sub.epoch += 1
-        sub.ring.clear()
-        _push(sub, 'snapshot')
-        return _snapshot(sub)
+        fresh.last_scan = call.clock()
+        _push(fresh, 'snapshot')
+        state.subscriptions[fresh.sid] = fresh
+        return _snapshot(fresh)
     return _control(call, reset)
 
 

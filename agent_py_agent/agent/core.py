@@ -81,10 +81,8 @@ from .capability.task_references import (
     task_skill_references,
 )
 from .collaboration import CollaborationStore
-from .common.audit_activation import AUDIT_RUN_EPOCH_ATTR
 from .contracts.model_call_ledger import ModelCallLedger
 from .conversation import ConversationStore
-from .conversation.audit_tools import PublishAuditUpdateTool
 from .conversation.authority import CONVERSATION_REQUEST_ID_ATTR
 from .conversation.goal_tools import CreateGoalTool, GetGoalTool, UpdateGoalTool
 from .conversation.named_work import StopNamedWorkTool
@@ -100,7 +98,6 @@ from .delivery import (
 )
 from .extensions import load_extension_registry
 from .gateway_parts.channel_health import adapter_runtime_health
-from .ingestion.watch_tool import WatchStreamTool
 from .io.sqlite_pool import nonblocking_sqlite_checkout
 from .memory_archive.artifact.read_modes import ARTIFACT_DEFAULT_READ_CHARS
 from .memory_archive.control_plane import query_tool_output_refs_for_runs
@@ -359,7 +356,11 @@ def _wire_memory_curator(agent: object, config: AgentConfig) -> None:
     agent.memory_hot = build_owner_hot(agent.home_paths)
     agent.memory_promotion = build_owner_memory_promotion(config, agent.home_paths,
         OwnerMemoryResources(agent.local_store, agent.memory_candidates, agent.memory, agent.persona_repository),
-        conversation_store=agent.conversation_store, lessons=agent.memory_lessons, hot=agent.memory_hot)
+        conversation_store=agent.conversation_store, lessons=agent.memory_lessons, hot=agent.memory_hot,
+        skill_carrier_enqueue=lambda items: agent._skill_learning_service.enqueue_lesson_candidates(
+            items, curator_admitted=True,
+        ),
+    )
     curator_config = MemoryCuratorConfig.from_agent_config(config)
     backend, provider, model = _build_memory_curator_backend(agent, config, curator_config)
     daily_store = DailyMemoryStore(
@@ -1055,7 +1056,7 @@ def _task_matches_audit_run_epoch(task: object, expected: int | None) -> bool:
     if not isinstance(attrs, dict):
         return expected == 0
     try:
-        observed = max(0, int(attrs.get(AUDIT_RUN_EPOCH_ATTR) or 0))
+        observed = max(0, int(attrs.get("audit_run_epoch") or 0))
     except (TypeError, ValueError):
         return False
     return observed == expected
@@ -1543,7 +1544,6 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     agent.tools.register(CreateGoalTool(agent))
     agent.tools.register(UpdateGoalTool(agent))
     agent.tools.register(StopNamedWorkTool(agent))
-    agent.tools.register(PublishAuditUpdateTool(agent))
     # skill 树第一期:skill_search 检索台(千级冷路,prompt 零索引成本)。
     agent.tools.register(SkillSearchTool(agent))
     from .capability.skill_feedback_tool import SkillFeedbackTool
@@ -1560,7 +1560,7 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     # 长期记忆写入:记"需要时才想起"的具体事实/事件到 owner memory(对标 长期助手 memory_tool)。
     agent.tools.register(RememberTool(agent))
     # 长期记忆只读检索:自动召回漏掉时主模型自己按当前 owner 与范围查一次(P5-A 缺口 2);
-    # 开关默认关；仍登记实现，每轮快照把关闭的工具标记为不可用。
+    # 每轮快照读取可用性开关，关闭时保留实现登记并标为不可用。
     agent.tools.register(MemorySearchTool(agent), live_gate="enable_memory_search_tool")
     # 人格文件写入:用户表达长期人设/画像/称呼/工作约定时,直接落 SOUL/USER/AGENTS.md(每轮注入,
     # 真正塑造每次交互)。区别于 remember——人设走这个,不进 memory(否则模型惯性把称呼/偏好塞进记忆)。
@@ -1592,7 +1592,6 @@ def _register_orchestration_tools(agent: SimpleAgent) -> None:
     # NETWORK_PRIVATE_HOST_BLOCKED;不放松出站闸本身,只接通闸已内置的 allowed_private_hosts。
     # 高吞吐数据流盯守摄取层:代码层结构化预聚合/初筛/背压把 100+/s 压成候选批,主代理与
     # 所有 Agent 共用；游标和统计跨轮、跨重启持久，业务定性始终留给模型。
-    agent.tools.register(WatchStreamTool(agent))
     # 会话间消息:同一 owner 内的会话可以互发消息(第一期只开给管理员,判定在 conversation.session_messaging)。
     # 关闭时按结构化可用性判定直接不注册,模型工具列表里根本不出现它(不是"调用时才拒绝");
     # 注册在 enable_subagents 门控之前,不因子代理总开关关闭而消失。

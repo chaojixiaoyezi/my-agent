@@ -16,7 +16,6 @@ import pytest
 from agent_py_agent.agent import owner_scoped_pool as owner_pool
 from agent_py_agent.agent.gateway_parts import bounded_http_server as bounded
 from agent_py_agent.agent.gateway_parts import http_service, request_http_client
-from agent_py_agent.agent.gateway_parts import logging as gateway_logging
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli import gateway_loops
@@ -319,33 +318,3 @@ def test_curator_quota_reads_current_config_and_charges_actual_consumption(tmp_p
     assert supervisor._curator_quota_available()
     config.curator_daily_quota = 14
     assert supervisor._curator_quota_available()
-
-
-# LLM: 仅改变配置类缺省，不设置agent/config实例覆盖，避免与quota断言互相遮挡。
-# 函数用途: 独立反证事件镜像的False是否仍是第二份硬编码默认。
-def test_mirror_fallback_follows_config_default(monkeypatch):
-    monkeypatch.setattr(AgentConfig, "store_event_mirror_enabled", True, raising=False)
-    logger = _load_consumer(monkeypatch, gateway_logging, "mirror")
-    records = []
-    agent = SimpleNamespace(config=SimpleNamespace(),
-                            local_store=SimpleNamespace(log_record=lambda **row: records.append(row)))
-    logger.log_gateway_event(agent, "gateway_stopped", {})
-    assert len(records) == 1 and records[0]["metadata"]["status"] == "stopped"
-
-
-# LLM: 显式agent属性仍高于config；关闭时不触LocalStore，开启只镜像原事件不形成业务权威。
-# 函数用途: 锁住镜像开关的旧优先级及默认关闭。
-@pytest.mark.parametrize("agent_flag,config_flag,expected", [
-    (None, None, 0), (None, True, 1), (None, False, 0),
-    (False, True, 0), (True, False, 1),
-])
-def test_event_mirror_keeps_explicit_precedence(agent_flag, config_flag, expected):
-    config = SimpleNamespace()
-    if config_flag is not None:
-        config.store_event_mirror_enabled = config_flag
-    records = []
-    agent = SimpleNamespace(config=config, local_store=SimpleNamespace(log_record=lambda **r: records.append(r)))
-    if agent_flag is not None:
-        agent.store_event_mirror_enabled = agent_flag
-    gateway_logging.log_gateway_event(agent, "gateway_request_completed", {"id": "test"})
-    assert len(records) == expected

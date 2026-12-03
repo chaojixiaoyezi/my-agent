@@ -101,7 +101,7 @@ def test_local_store_scan_slice_ms_default_validation_and_owner_wiring(tmp_path:
         "local_store_files_dir": tmp_path / "files2",
         "local_store_events_path": tmp_path / "events2.jsonl",
     })
-    assert fallback_store.scan_slice_ms == 25
+    assert fallback_store.scan_slice_ms == 75
 
 
 def test_incomplete_fts_and_short_token_run_single_like_pass_only(tmp_path: Path, monkeypatch):

@@ -375,21 +375,12 @@ class SendMessageTool(BaseTool):
             )
             failure.result_envelope['component_receipts'] = list(getattr(receipt, 'component_receipts', ()))
             return failure
-        from ..ingestion.harvester import record_audit_delivery_refs
-
-        reported_refs = record_audit_delivery_refs(
-            owner_root,
-            evidence_refs,
-            receipt_id=receipt_key[:20],
-            channel=provider,
-        )
         payload = _success_payload(
             provider,
             message,
             attachments,
             receipt_key,
             evidence_refs=evidence_refs,
-            reported_refs=reported_refs,
         )
         payload['component_receipts'] = list(getattr(receipt, 'component_receipts', ()))
         # 经宿主 spool 发出时给出完整规范回执键；20 位 receipt_id 只是展示编号，不能单独作身份。
@@ -1009,7 +1000,6 @@ def _success_payload(
     receipt_key: str,
     *,
     evidence_refs: list[str],
-    reported_refs: list[str],
 ) -> dict[str, Any]:
     return {
         "ok": True,
@@ -1028,7 +1018,6 @@ def _success_payload(
         ],
         "receipt_id": receipt_key[:20],
         "evidence_refs": list(evidence_refs),
-        "reported_source_refs": list(reported_refs),
     }
 
 

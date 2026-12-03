@@ -8,7 +8,9 @@ import hashlib
 import json
 import logging
 import os
+import stat
 import threading
+from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 
@@ -35,6 +37,55 @@ class PersistedPositions:
 # 函数用途: 返回热转写本对应的位置索引点文件名（与 append-once/rotation stage 同目录同命名习惯）。
 def positions_name(path: Path) -> str:
     return f'.{path.name}.positions.v1'
+
+
+def transcript_derived_paths(path: Path) -> tuple[Path, ...]:
+    from ..path_access_policy import SQLITE_SIDECAR_SUFFIXES
+
+    database = path.with_name(f'.{path.name}.dedupe.sqlite3')
+    return (path.with_name(positions_name(path)), database,
+            *(database.with_name(database.name + suffix) for suffix in SQLITE_SIDECAR_SUFFIXES))
+
+
+def transcript_derived_hot(path: Path) -> Path | None:
+    if not path.name.startswith('.'):
+        return None
+    head, sep, _suffix = path.name.rpartition('.jsonl.')
+    if not sep or len(head) <= 1:
+        return None
+    hot = path.with_name(head[1:] + '.jsonl')
+    return hot if path in transcript_derived_paths(hot) else None
+
+
+def transcript_derived_stamp(path: Path) -> os.stat_result | None:
+    """文件身份只用元数据。尤其不能打开 SQLite 文件作普通文件指纹读取。"""
+    try:
+        observed = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISREG(observed.st_mode) or observed.st_nlink != 1:
+        raise OSError(f"转录派生成员必须为普通单链接文件: {path.name}")
+    return observed
+
+
+@contextmanager
+def quiesce_transcript_derived(hot_path: Path, related_hot: Path | None = None):
+    """持规范消息锁调用。原 SQLite 锁守住搬移、撤回和删除，所有托管连接已关闭。"""
+    from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
+
+    hot_paths = (hot_path,) if related_hot is None else (hot_path, related_hot)
+    with ExitStack() as locks:
+        for hot in hot_paths:
+            members = transcript_derived_paths(hot)
+            for member in members[1:]:
+                transcript_derived_stamp(member)
+            database = members[1]
+            if transcript_derived_stamp(database) is not None:
+                require_plain_sqlite_files(database, beneath=hot.parent)
+                # Windows 原生 rename/unlink 拒绝未共享删除的外部句柄；不可自己另开一个阻止搬移的句柄。
+                if os.name != "nt":
+                    locks.enter_context(sqlite_connections_locked_out(database))
+        yield
 
 
 # 函数用途: 计算一条记录正文（不含封印）的规范SHA-256封印。
@@ -121,28 +172,36 @@ def _record(identity, thread_id, start, rows, through, lines, digest_hex) -> byt
 #   否则原子整份重写（首次缺失/损坏/他方改动后各一次）。失败只记日志返回None，下次整份重写；绝不影响本次读取结果。
 # 函数用途: 把内存位置索引的新增部分写入持久位置索引，返回新的持久状态(点文件字节数, 覆盖边界, 行数)。
 def persist_positions(path: Path, identity, thread_id: str, rows, through: int, lines: int, digest_hex: str,
-                      persisted):
+                      persisted, source_signature, *, message_locked=False):
+    from ..common.cache_freshness import cache_stat_signature
+    from ..common.json_io import locked_json_path
     from ..common.nofollow_fs import write_bytes_atomic_beneath
 
     name = positions_name(path)
     try:
-        if persisted is not None and persisted[0] is not None:
-            size, start, _done = persisted
-            data = _record(identity, thread_id, start, rows, through, lines, digest_hex)
-            with _APPEND_LOCK:
-                descriptor = os.open(path.parent / name, os.O_WRONLY | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0))
-                try:
-                    if os.fstat(descriptor).st_size != size:
-                        return None
-                    view = memoryview(data)
-                    while view:
-                        view = view[os.write(descriptor, view):]
-                finally:
-                    os.close(descriptor)
-            return size + len(data), through, lines
-        data = _record(identity, thread_id, 0, rows, through, lines, digest_hex)
-        write_bytes_atomic_beneath(path.parent, (name,), data)
-        return len(data), through, lines
+        append = persisted is not None and persisted[0] is not None
+        start = persisted[1] if append else 0
+        data = _record(identity, thread_id, start, rows, through, lines, digest_hex)
+        with (nullcontext() if message_locked else locked_json_path(path, blocking=False)):
+            observed = transcript_derived_stamp(path)
+            if observed is None or cache_stat_signature(observed) != source_signature or observed.st_size < through:
+                return None
+            if append:
+                size = persisted[0]
+                with _APPEND_LOCK:
+                    descriptor = os.open(path.parent / name, os.O_WRONLY | os.O_APPEND | getattr(os, 'O_NOFOLLOW', 0))
+                    try:
+                        target = os.fstat(descriptor)
+                        if not stat.S_ISREG(target.st_mode) or target.st_nlink != 1 or target.st_size != size:
+                            return None
+                        view = memoryview(data)
+                        while view:
+                            view = view[os.write(descriptor, view):]
+                    finally:
+                        os.close(descriptor)
+                return size + len(data), through, lines
+            write_bytes_atomic_beneath(path.parent, (name,), data)
+            return len(data), through, lines
     except (OSError, ValueError, TypeError) as exc:
         logger.warning('TRANSCRIPT_POSITIONS_SKIPPED path=%s error_type=%s', path.name, type(exc).__name__)
         return None

@@ -8,7 +8,9 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common import json_io
 from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
+from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import loop_health
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.cli import gateway_loops
@@ -44,8 +46,8 @@ def _dispatcher(tmp_path):
 def _staged_slice(monkeypatch, dispatcher, *, scan, settle, ack, cursor, rows=2):
     """真实单进程对账循环；每个阶段的外部调用按给定秒数推进假时钟，返回本片的对账摘要。"""
     clock = _Clock()
-    monkeypatch.setattr(gateway_loops, "time", clock)
-    monkeypatch.setattr(loop_health, "time", clock)
+    for module in (gateway_loops, loop_health, inputs, gateway_io, json_io):
+        monkeypatch.setattr(module, "time", clock)
     receipt_dir = dispatcher.paths.root / "input_receipts"
     receipt_dir.mkdir(parents=True, exist_ok=True)
     page = tuple(receipt_dir / f"req-{index}.json" for index in range(rows))

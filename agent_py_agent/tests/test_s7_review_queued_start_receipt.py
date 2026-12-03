@@ -13,7 +13,6 @@ from agent_py_agent.agent.agent_core.orchestration.dispatch import capability_au
 from agent_py_agent.agent.agent_core.orchestration.dispatch.start_receipt import auto_start_accepted
 from agent_py_agent.agent.agent_core.runner import dispatch as runner_dispatch
 from agent_py_agent.agent.conversation import agent_control
-from agent_py_agent.agent.ingestion import source_worker
 from agent_py_agent.agent.subagents import (
     direct_parent_lifecycle,
     runner_session_liveness,
@@ -75,11 +74,3 @@ def test_hierarchy_payload_treats_queued_as_accepted():
 def test_orphan_revival_counts_queued_dispatch():
     receipt = dict(QUEUED, reused_run_ids=["run-b"])
     assert capability_auto_sweep._split_auto_start_result(receipt) == (["run-a"], ["run-b"])
-
-
-# 函数用途: 审计来源岗位唤醒拿到排队回执算唤醒成功。
-def test_source_worker_wake_accepts_queued(monkeypatch):
-    monkeypatch.setattr(source_worker, "ensure_audit_source_worker",
-                        lambda _agent, _state: {"ok": True, "state": "waiting_for_worker", "run_id": "run-a"})
-    monkeypatch.setattr(capability_auto_sweep, "auto_start_orphan_run", lambda _agent, _run_id: dict(QUEUED))
-    assert source_worker.wake_audit_source_worker(SimpleNamespace(), SimpleNamespace()) is True

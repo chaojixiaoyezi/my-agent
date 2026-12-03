@@ -100,6 +100,8 @@ class SubAgentRunnerResult:
     lesson_count: int = 0
     blocked_reason: str = ""
     created_at: float = 0.0
+    error_code: str = ""
+    error_details: dict[str, object] = field(default_factory=dict)
 
 
 @dataclass

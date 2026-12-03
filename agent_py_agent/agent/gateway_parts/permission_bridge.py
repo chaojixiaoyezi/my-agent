@@ -4,8 +4,11 @@
 from __future__ import annotations
 
 import hashlib
+import random
+import threading
 import time
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping, Sequence
+from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..contracts.tool_approval import (
@@ -16,9 +19,47 @@ from ..contracts.tool_approval import (
     plugin_gate_required,
 )
 from .io import read_json_file_report, write_json_file_atomic
+from .request_event_hub import publish_request_wake, subscribe_request_wake
 
-# 审批轮询间隔 0.05 秒：及时看到用户批复，轮询成本可忽略。
-_APPROVAL_POLL_SECONDS = 0.05
+
+def wake_approval_path(path: Path) -> None:
+    publish_request_wake(path.parent, path.name, "approval")
+
+
+@contextmanager
+def approval_wait_wake(
+    cancellation_token: object | None, paths: Sequence[Path], *, request_scope: tuple[Path, str] | None = None,
+):
+    """通知只用于唤醒，原决定、消费者租约和取消仍各自复核。"""
+    wake = threading.Event()
+    with ExitStack() as stack:
+        register = getattr(cancellation_token, "register_callback", None)
+        if callable(register):
+            stack.enter_context(register(wake.set))
+        for path in paths:
+            stack.callback(subscribe_request_wake(path.parent, path.name, wake.set, kinds=("approval",)))
+        if request_scope is not None:
+            path, request_id = request_scope
+            stack.callback(subscribe_request_wake(path, request_id, wake.set, kinds=("cancel",)))
+        yield wake
+
+
+def approval_recheck_delay(poll_seconds: float | None) -> float:
+    # 跨进程文件写入、丢失提示及没有回调的状态变化按低频复核。
+    return max(0.01, float(poll_seconds)) if poll_seconds else random.uniform(1.0, 1.25)
+
+
+def approval_interruption(
+    permission_id: str, deadline: float, cancellation_token: object | None,
+    consumer_closed: Callable[[], bool] | None,
+) -> ToolApprovalDecision | None:
+    if _cancelled(cancellation_token):
+        return ToolApprovalDecision(permission_id, "cancelled")
+    if time.time() >= deadline:
+        return ToolApprovalDecision(permission_id, "denied", reason_code="APPROVAL_TIMEOUT")
+    if consumer_closed is not None and consumer_closed():
+        return ToolApprovalDecision(permission_id, "unavailable", reason_code="APPROVAL_UNAVAILABLE")
+    return None
 
 
 # LLM: 决定文件必须放在 processing 的隐藏子目录，不能混入顶层 *.json 请求扫描或接受 permission_id 路径穿越。
@@ -54,6 +95,7 @@ def write_gateway_permission_decision(
             "binding": dict(request.binding),
         },
     )
+    wake_approval_path(target)
     return target
 
 
@@ -65,32 +107,38 @@ def wait_for_gateway_permission_decision(
     *,
     cancellation_token: object | None = None,
     options: ToolApprovalWaitOptions | None = None,
+    consumer_closed=None,
 ) -> ToolApprovalDecision:
     request = _approval_request(request_value)
     forced = plugin_gate_required(request)
     options = options or ToolApprovalWaitOptions()
-    poll_seconds = options.poll_seconds if options.poll_seconds is not None else _APPROVAL_POLL_SECONDS
     mode_decision_provider = options.mode_decision_provider
     target = gateway_permission_decision_path(chunk_path, request)
-    interval = max(0.01, float(poll_seconds or _APPROVAL_POLL_SECONDS))
-    while True:
-        if _cancelled(cancellation_token):
-            return ToolApprovalDecision(request.permission_id, "cancelled")
-        if time.time() >= approval_deadline(request):
-            _remove_consumed_decision(target)
-            return ToolApprovalDecision(request.permission_id, "denied", reason_code="APPROVAL_TIMEOUT")
-        report = read_json_file_report(target, context="gateway.permission.decision.read")
-        if report.load_error is not None:
-            return ToolApprovalDecision(request.permission_id, "unavailable")
-        if report.payload:
-            decision = _verified_gateway_decision(request, report.payload)
-            _remove_consumed_decision(target)
-            return decision
-        if not forced and mode_decision_provider is not None:
-            decision = mode_decision_provider(request)
-            if decision is not None:
+    deadline = approval_deadline(request)
+    with approval_wait_wake(cancellation_token, (target, chunk_path), request_scope=(chunk_path, request.request_id)) as wake:
+        while True:
+            wake.clear()
+            stopped = approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed)
+            if stopped is not None:
+                if stopped.reason_code == "APPROVAL_TIMEOUT":
+                    _remove_consumed_decision(target)
+                return stopped
+            report = read_json_file_report(target, context="gateway.permission.decision.read")
+            if report.load_error is not None:
+                return ToolApprovalDecision(request.permission_id, "unavailable")
+            if report.payload:
+                decision = _verified_gateway_decision(request, report.payload)
+                if approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed):
+                    continue
+                _remove_consumed_decision(target)
                 return decision
-        time.sleep(interval)
+            if not forced and mode_decision_provider is not None:
+                decision = mode_decision_provider(request)
+                if decision is not None:
+                    if approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed):
+                        continue
+                    return decision
+            wake.wait(max(0.0, min(approval_recheck_delay(options.poll_seconds), deadline - time.time())))
 
 
 # LLM: disabled/noninteractive clients fail closed immediately，不能因为 writer 恰好有同名方法而无限等待无人消费的审批。

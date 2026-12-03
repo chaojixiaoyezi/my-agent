@@ -52,6 +52,7 @@ class BusinessActor:
     service: object = field(repr=False, compare=False)
     authorize: Callable[[str, dict], bool] = field(repr=False, compare=False)
     content_authorizer: Callable[[dict], bool] | None = field(default=None, kw_only=True, repr=False, compare=False)
+    native_workflow_authority: tuple[str, ...] | None = field(default=None, kw_only=True, repr=False, compare=False)
 
     def __post_init__(self):
         if (type(self.owner_id) is not str or not self.owner_id or type(self.subject_id) is not str

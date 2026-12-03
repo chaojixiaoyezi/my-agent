@@ -51,9 +51,8 @@ def audit_request_completed(
     params: AuditRequestCompletedParams,
 ) -> None:
     response = params.response
-    event_type = (
-        "gateway_request_completed" if response.get("ok") else "gateway_request_failed"
-    )
+    foreground_closed = response.get("ok") or response.get("status") == "work_pending"
+    event_type = "gateway_request_completed" if foreground_closed else "gateway_request_failed"
     log_gateway_payload(
         agent,
         {

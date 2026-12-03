@@ -67,6 +67,11 @@ from .registry_auth import (
 from .registry_bootstrap import build_tool_retriever, register_base_tools
 from .registry_workspace import effective_registry_cwd, workspace_ref_from_boundary
 from .runtime_contracts import ToolCall, ToolResult
+from .schema_detail import (
+    read_schema_detail,
+    schema_detail_page_budget,
+    scoped_schema_presentation,
+)
 from .versioned_input_decoder import dead_business_spaces_redirect, retired_tool_aliases
 
 if TYPE_CHECKING:
@@ -90,7 +95,7 @@ _MCP_BORROW_WORKER: threading.Thread | None = None
 _TOOL_PROJECTION_INIT_LOCK = threading.Lock()
 _TOOL_PROJECTION_MAX_SNAPSHOTS = 8
 _NARROWED_MODEL_SPEC_LOCK = threading.Lock()
-_NARROWED_MODEL_SPEC_CACHE: OrderedDict[tuple[str, str, tuple[str, ...]], ToolModelSpec] = OrderedDict()
+_NARROWED_MODEL_SPEC_CACHE: OrderedDict[tuple, ToolModelSpec] = OrderedDict()
 # 进程内按动作收窄的工具模型规格 LRU 缓存最大保留条数（满额时按最旧优先淘汰）。
 _NARROWED_MODEL_SPEC_MAX_ENTRIES = 128
 
@@ -160,9 +165,7 @@ class CatalogRenderConfig:
     offset: int
     limit: int
     categories: list[str]
-    include_examples: bool
     entry_max_chars: int
-    show_truncated_notice: bool
     detail_max_chars: int
     # 渐进式披露:这些 category 的工具不进初始模型 schema，只在目录末尾留折叠清单。
     # 模型通过 tool_search 加载命中工具；tool_search(action=catalog) 仍可查看完整注册表。默认空=全量直出。
@@ -228,7 +231,6 @@ class ToolRegistryParams:
     catalog_deferred_categories: list[str] | None = None
     # 打开后 tool_search 不在缓存段内改原生工具表（见 agent_config.yaml 同名键）。
     tool_discovery_cache_pin_enabled: bool = False
-    catalog_include_examples: bool = False
     catalog_entry_max_chars: int = 700
     tool_detail_max_chars: int = 0
     tool_write_inline_max_chars: int = MAX_INLINE_WRITE_CONTENT_CHARS
@@ -286,7 +288,6 @@ class ToolRegistryParams:
 
 # 入口字段名称由宿主固定，运行时只读取原配置对象与构造参数。
 _LIVE_BOOL_FIELDS = {
-    "tool_catalog_include_examples": "catalog_include_examples",
     "tool_vector_search_enabled": "vector_search_enabled",
     "tool_discovery_cache_pin_enabled": "tool_discovery_cache_pin_enabled",
     "background_process_listen_scope_enforce": "background_process_listen_scope_enforce",
@@ -355,14 +356,14 @@ class ToolSearchTool(BaseTool):
         description=(
             "action=catalog查询本人完整工具目录、不可用原因及执行边界，不加载工具；默认action=search。"
             "按工具名查询完整参数，或按能力搜索当前授权的折叠工具。一次搜索即会在下一次模型调用中展开命中工具的 Schema，同一线程累计加载并跨 Compact 恢复，"
-            "不需要再次调用或填写选择参数。"
+            "不需要再次调用或填写选择参数。schema_request 只读取指定工具的公开参数详情，不加载工具。"
             "当任务需要 /goal 生命周期、外部协作、web、vision 或 MCP，而当前工具列表里没有对应工具时使用。"
         ),
         input_schema={
             "type": "object",
             "properties": {
                 "action": {"type": "string", "enum": ["search", "catalog"], "description": "catalog只接收action；search按query/names搜索并加载。"},
-                "query": {"type": "string", "minLength": 1, "description": "描述需要的工具能力或工具名；与 names 至少提供一项。"},
+                "query": {"type": "string", "minLength": 1, "description": "描述需要的工具能力或工具名；普通搜索用 query 或 names。"},
                 "names": {"type": "array", "minItems": 1, "maxItems": 16,
                           "items": {"type": "string", "minLength": 1},
                           "description": "精确工具名批量加载，最多16项；只在当前授权快照内查找。"},
@@ -372,6 +373,20 @@ class ToolSearchTool(BaseTool):
                     "minimum": 1,
                     "maximum": 20,
                     "description": "可选。query 搜索时最多返回多少个精简候选，默认 3。",
+                },
+                "schema_request": {
+                    "type": "object",
+                    "description": "单独使用或配 action=search。和 query、names、category、limit 互斥。",
+                    "properties": {
+                        "name": {"type": "string", "minLength": 1, "maxLength": 256,
+                                 "description": "当前授权范围内的精确工具名。"},
+                        "pointer": {"type": "string", "maxLength": 1024,
+                                    "description": "RFC 6901 JSON Pointer，省略或空字符串读取根。"},
+                        "cursor": {"type": "string", "minLength": 1, "maxLength": 1024,
+                                   "description": "沿用上页 next_cursor 和同一 name/pointer。"},
+                    },
+                    "required": ["name"],
+                    "additionalProperties": False,
                 },
             },
             "additionalProperties": False,
@@ -403,6 +418,10 @@ class ToolSearchTool(BaseTool):
     # LLM: 直接调用使用 registry 默认快照；真实调用由 execute_scoped 固定到本轮快照。
     # 函数用途: 为兼容调用者执行一次默认范围的 deferred 工具搜索。
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
+        if "schema_request" in params:
+            return ToolHandlerOutcome("tool_search", False, "schema_request 需要当前调用的授权快照。",
+                                      error_code="TOOL_UNAVAILABLE", effect_outcome="not_started",
+                                      next_action="通过当前会话的授权 tool_search 入口读取 schema_request。")
         return self._execute_snapshot(params, self.registry.runtime_snapshot())
 
     # LLM: 受限子代理只能搜索父级下发的快照子集，不能看到未授权工具名或说明。
@@ -435,6 +454,17 @@ class ToolSearchTool(BaseTool):
             return _tool_search_invalid_arguments(
                 f"当前工具发现授权只允许动作: {', '.join(str(item) for item in action_enum)}"
             )
+        if "schema_request" in params:
+            if action != "search" or set(params) - {"action", "schema_request"}:
+                return _tool_search_invalid_arguments('schema_request 只能独用或配 action=search。'
+                                                      '例如 {"schema_request":{"name":"已授权工具"}}。')
+            presentation = scoped_schema_presentation(snapshot) if context is not None else None
+            if presentation is None:
+                config = getattr(self.registry._construction_params, "live_config", None)
+                page_bytes = schema_detail_page_budget(config)
+            else:
+                page_bytes = presentation.page_bytes
+            return read_schema_detail(snapshot, params["schema_request"], page_bytes=page_bytes)
         if action == "catalog":
             if set(params) != {"action"}:
                 return _tool_search_invalid_arguments("catalog只接受action，不接受搜索参数")
@@ -473,7 +503,8 @@ def _tool_search_invalid_arguments(message: str) -> ToolHandlerOutcome:
         "tool_search",
         False,
         hot_json.dumps({"error": message}, ensure_ascii=False),
-        error_code="TOOL_INVALID_ARGUMENTS",
+        error_code="TOOL_INVALID_ARGUMENTS", effect_outcome="not_started",
+        next_action='使用 action=catalog、query、names 或 schema_request 对应的独立参数。',
     )
 
 
@@ -539,17 +570,26 @@ def _search_deferred_tool_result(
     live = {**payload, "schema_version": 4,
             "tools": [{**_tool_search_card(spec), "status": "loaded"} for spec in specs],
             "schema_delivery": "The next model request contains complete native tools. Full definitions remain in the original archive."}
-    if getattr(registry, "tool_discovery_cache_pin_enabled", False) and specs:
-        # 换原生工具表会让整段提示缓存作废（实测每次 17万～35万 token）：本缓存段内定义直接随结果给出，
-        # 模型按名调用；typed 加载名照旧登记，下次 Compact 时由 active_tools_for_compact 并入原生工具表。
-        live = {**payload, "loaded_for_next_model_call": [], "callable_by_name": loaded_names,
-                "schema_delivery": "Native tools stay unchanged until the next compaction to keep the prompt cache. "
-                                   "Call these tools by exact name now; the input_schema in this result is authoritative."}
+    presentation = scoped_schema_presentation(snapshot)
+    if presentation is not None and presentation.shallow:
+        live["schema_delivery"] = "下一次模型请求将命中的工具列入原生工具表。归档保留完整授权定义。"
+    delivery = "native_reload"
+    if presentation is not None and presentation.pin_inline and specs:
+        from ..backends.native_schema_presentation import render_inline_discovered_tool
+
+        inline = [render_inline_discovered_tool(spec, presentation=presentation, snapshot=snapshot, count=len(specs))
+                  for spec in specs]
+        if all(row is not None for row in inline):
+            candidate = {**live, "tools": inline, "loaded_for_next_model_call": [], "callable_by_name": loaded_names,
+                         "schema_delivery": "按精确名称直接调用。附带的展示参数和 schema_request 来自同一授权定义。"}
+            if len(hot_json.dumps(candidate, ensure_ascii=False).encode("utf-8")) <= presentation.page_bytes:
+                delivery = "inline"
+                live = candidate
     return ToolHandlerOutcome(
         "tool_search",
         True,
         hot_json.dumps(payload, ensure_ascii=False),
-        result_envelope={"tool_search": {"loaded_tool_names": loaded_names},
+        result_envelope={"tool_search": {"loaded_tool_names": loaded_names, "schema_delivery": delivery},
                          "tool_output_policy": {"preserve_prompt_output": True,
                                                 "live_prompt_output": hot_json.dumps(live, ensure_ascii=False)}},
     )
@@ -921,10 +961,6 @@ class ToolRegistry:
         fallback = _read_live_bool(read_param, params, default)
         return _read_live_bool(read_live, getattr(params, "live_config", None), fallback)
 
-    @property
-    def catalog_include_examples(self) -> bool:
-        return self._live_bool("tool_catalog_include_examples")
-
     # LLM: 只读同一 live_config；无配置时沿 DTO 默认关闭，不冻结开关、不改变工具权限。
     # 函数用途: 每次检索时读取当前的原生工具表钉住策略。
     @property
@@ -1161,9 +1197,7 @@ class ToolRegistry:
             limit=self.catalog_limit,
             categories=self.catalog_categories,
             deferred_categories=self.catalog_deferred_categories,
-            include_examples=self.catalog_include_examples,
             entry_max_chars=self.catalog_entry_max_chars,
-            show_truncated_notice=True,
             detail_max_chars=self.tool_detail_max_chars,
         )
 
@@ -1604,7 +1638,9 @@ def _narrow_model_spec_for_actions(spec: ToolModelSpec, allowed_actions: frozens
     if spec.name == "tool_search" and allowed_actions == frozenset({"catalog"}):
         return _catalog_only_model_spec(spec)
     action_tuple = tuple(sorted(allowed_actions))
-    cache_key = (spec.name, spec.schema_hash, action_tuple)
+    from ..backends.tool_schema import _schema_key_order
+
+    cache_key = (spec.name, spec.schema_hash, action_tuple, _schema_key_order(spec.input_schema))
     with _NARROWED_MODEL_SPEC_LOCK:
         cached = _NARROWED_MODEL_SPEC_CACHE.get(cache_key)
         if cached is not None and cached.description == spec.description:
@@ -2455,10 +2491,9 @@ def render_catalog_entries(specs: list[ToolModelSpec], config: CatalogRenderConf
         primary = [spec for spec in primary if spec.name in presentation_shortlist_names or spec.name in TOOL_DISCOVERY_ENTRY_NAMES]
     page = primary[config.offset : config.offset + max(0, config.limit)]
     entries = [_render_catalog_spec(spec, config) for spec in page]
-    if config.show_truncated_notice:
-        notice = _catalog_page_notice(config, total=len(primary), returned=len(page))
-        if notice:
-            entries.append(notice)
+    notice = _catalog_page_notice(config, total=len(primary), returned=len(page))
+    if notice:
+        entries.append(notice)
     deferred_notice = _render_deferred_notice(deferred, presentation_shortlist_names=presentation_shortlist_names,
                                               declared_names=config.declared_deferred_names)
     if deferred_notice:
@@ -2538,10 +2573,7 @@ def _filter_catalog_specs(specs: list[ToolModelSpec], categories: list[str]) -> 
 def _render_catalog_spec(spec: ToolModelSpec, config: CatalogRenderConfig) -> str:
     if config.mode == "full":
         return spec.render_detail_entry(max_chars=config.detail_max_chars)
-    return spec.render_catalog_entry(
-        include_examples=config.include_examples,
-        max_chars=config.entry_max_chars,
-    )
+    return spec.render_catalog_entry(max_chars=config.entry_max_chars)
 
 
 # LLM: 分页大小是代码常量（core.TOOL_CATALOG_LIMIT_COUNT），模型改不了，所以提示指向 tool_search(action=catalog) 看完整清单，不提配置键。只读。

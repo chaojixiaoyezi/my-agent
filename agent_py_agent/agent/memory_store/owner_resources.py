@@ -19,6 +19,7 @@ from .promotion import (
     MemoryPromotionPolicy,
     MemoryPromotionService,
 )
+from .retention_scan_budget import RETENTION_SCAN_SLICE_MS
 
 
 # LLM: 只有调用方实际装配的四个领域引用，不持config/home/run/backend/tools/source，不管理其寿命或创建派生状态。
@@ -55,7 +56,7 @@ def build_owner_memory_quota(home_paths: object, owner_policy: object) -> OwnerQ
 # 函数用途: 创建真实本地索引，不另建冷服务替身。
 def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePathResolution, *,
                             owner_home_dir: Path | None = None) -> LocalStore:
-    raw_slice_ms = getattr(config, "retention_scan_slice_ms", 25)
+    raw_slice_ms = getattr(config, "retention_scan_slice_ms", RETENTION_SCAN_SLICE_MS)
     # 普通路径映射不携带配置来源，不能据此收紧已存在目录。
     managed_owner_root = None
     if isinstance(paths, RuntimePathResolution):
@@ -125,16 +126,48 @@ def build_owner_hot(home_paths: object) -> HotRuleRepository:
 # 函数用途: 用真实authority/Store/lesson/HOT组装原审核晋升服务，保持唯一证据与名单来源。
 # LLM: C原verifier/阈值/依赖完全保留，仅策略透传，正式事实仍原服务，不能造Agent/身份或跳condense。
 # 函数用途: 装配真实原晋升链，与默认Agent共用算法。
+def build_owner_skill_carrier_enqueue(home_paths, config_provider):
+    """冷装配同一 Skill FIFO 准入；配置由已认证宿主提供。"""
+    if config_provider is None:
+        def unavailable(items):
+            return {
+                item.candidate_id: {"status": "refused", "reason_code": "SKILL_LEARNING_CONFIG_UNAVAILABLE"}
+                for item in items
+            }
+
+        return unavailable
+
+    from ..capability.skill_learning import (
+        SkillLearningRuntime,
+        SkillLearningService,
+        SkillLearningSettings,
+    )
+    from ..capability.skill_learning_store import SkillLearningStore
+
+    learning = SkillLearningService(
+        SkillLearningStore.for_home(home_paths), SkillLearningSettings(),
+        SkillLearningRuntime(backend=None, snapshot_provider=lambda: None, config_provider=config_provider),
+    )
+
+    def enqueue(items):
+        return learning.enqueue_lesson_candidates(items, curator_admitted=True)
+
+    return enqueue
+
+
 def build_owner_memory_promotion(config: object, home_paths: object, resources: OwnerMemoryResources, *,
                                  conversation_store: object, lessons: LessonRepository,
-                                 hot: HotRuleRepository) -> MemoryPromotionService:
+                                 hot: HotRuleRepository, skill_carrier_enqueue=None) -> MemoryPromotionService:
+    if skill_carrier_enqueue is None:
+        skill_carrier_enqueue = build_owner_skill_carrier_enqueue(home_paths, lambda: config)
+
     return MemoryPromotionService(
         dependencies=MemoryPromotionDependencies(
             candidates=resources.candidates, long_term=resources.long_term, persona=resources.persona,
             lessons=lessons, hot=hot, message_verifier=ConversationMessageEvidenceVerifier(conversation_store),
             tool_verifier=LocalStoreToolEvidenceVerifier(resources.local_store,
                 owner_id=str(home_paths.owner_id or "local/main"), owner_root=home_paths.owner_home_dir),
-            exclusion_store=conversation_store,
+            exclusion_store=conversation_store, skill_carrier_enqueue=skill_carrier_enqueue,
         ),
         policy=MemoryPromotionPolicy(lesson_min_occurrences=config.memory_lesson_min_occurrences,
                                      hot_min_occurrences=config.memory_hot_min_occurrences),

@@ -94,7 +94,7 @@ def test_tool_search_schema_supports_query_or_exact_names(tmp_path) -> None:
     agent = _agent(tmp_path)
     schema = agent.tools.tools["tool_search"].model_spec.input_schema
 
-    assert set(schema["properties"]) == {"action", "query", "names", "category", "limit"}
+    assert set(schema["properties"]) == {"action", "query", "names", "category", "limit", "schema_request"}
     assert schema["properties"]["action"]["enum"] == ["search", "catalog"]
     assert "anyOf" not in schema
     assert not agent.tools.tools["tool_search"].execute({}).ok

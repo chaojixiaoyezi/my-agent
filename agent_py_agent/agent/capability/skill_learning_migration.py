@@ -20,17 +20,23 @@ from .skill_snapshot import skill_content_sha256
 # LLM: S1 失败隔离按提案粒度处理（缺候选来源或读正文失败跳过当前条目，不阻塞后续有效提案）；
 #   只初始化 incarnation_id / activation_id / task_family_fingerprint 与 trial 状态，绝不伪造 established_at。
 # 函数用途: 纳管仍与原确认回执一致的 S1 正文，来源不明或手改内容跳过。
-def adopt_committed_lessons(store, proposal_service):
+def adopt_committed_lessons(store, proposal_service, *, proposals=None, retry_ids=None):
     from ..memory_store.candidates import CandidateService
     from .skill_proposals import (
         CODE_SOURCE_MISSING,
+        CODE_SOURCE_UNREADABLE,
         SkillProposalError,
         _verify_source,
         render_skill_markdown,
     )
 
     adopted = []
-    proposals = proposal_service.list(status="committed")
+    if proposals is None:
+        proposals = proposal_service.list(status="committed")
+    if not proposals:
+        return adopted
+    if retry_ids is None:
+        retry_ids = set()
     candidates = CandidateService(proposal_service.candidates_path)
     with store.state_lock():
         registry = store._prepare_clean_registry_locked(store.load_registry())
@@ -67,6 +73,7 @@ def adopt_committed_lessons(store, proposal_service):
                     continue
                 text = read_text_beneath(store.skills_root, (name, 'SKILL.md'))
             except (OSError, ValueError, UnicodeError, NoFollowPathError):
+                retry_ids.add(proposal.proposal_id)
                 continue
             if text is None:
                 continue
@@ -85,9 +92,12 @@ def adopt_committed_lessons(store, proposal_service):
                 # 已登记的旧安装回执是原来源核验后的耐久事实；候选已按保留期清理不撤销它。
                 # 仅允许明确缺失，仍存在但已修改/拒绝/脱敏的来源继续拒绝纳管。
                 if not (current is not None and auto and exc.code == CODE_SOURCE_MISSING):
+                    if exc.code == CODE_SOURCE_UNREADABLE:
+                        retry_ids.add(proposal.proposal_id)
                     continue
                 source_verification = 'committed_receipt_source_missing'
             except (OSError, ValueError):
+                retry_ids.add(proposal.proposal_id)
                 continue
             now = utc_now()
             now_ts = time.time()
@@ -138,6 +148,7 @@ def adopt_committed_lessons(store, proposal_service):
                     store.save_version(name, record.revision, text)
             except (OSError, ValueError, UnicodeError, NoFollowPathError):
                 # 单条历史版本损坏只能隔离本条，不能让其它已核验采纳事实全部丢失。
+                retry_ids.add(proposal.proposal_id)
                 continue
             skills[name] = record
             adopted.append(name)

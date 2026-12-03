@@ -6,6 +6,7 @@ import contextvars
 import heapq
 import itertools
 import logging
+import re
 import time
 from collections import OrderedDict
 from concurrent.futures import Future, InvalidStateError
@@ -22,7 +23,11 @@ from ..concurrency.interrupt import (
 from ..concurrency.work_item_pool import ParkedFutureGroup
 from ..io.sqlite_scope import sqlite_connection_scope
 from ..observability.concurrency_metrics import gateway_worker_busy
-from .io import read_json_snapshot, try_gateway_turn_transition, update_json_file_atomic
+from .io import (
+    read_json_snapshot,
+    try_gateway_turn_transition,
+    update_json_file_atomic,
+)
 from .paths import gateway_paths_from_root
 from .queue_service import GatewayClaim
 
@@ -39,6 +44,11 @@ _OWNER_COMPLETED_BURST = 2
 _logger = logging.getLogger(__name__)
 _MODEL_WAIT_CLOSEOUT_KEY = "model_wait_closeout"
 _MODEL_WAIT_CLOSEOUT_SCHEMA = "gateway_model_wait_closeout.v1"
+_LEGACY_PREPARED_FIELDS = frozenset({
+    "schema_version", "request_id", "execution_attempt_id", "lease_epoch",
+    "lease_owner", "model_call_id", "phase",
+})
+_STANDALONE_ATTEMPT_ID = re.compile(r"gateway-attempt-[0-9a-f]{32}")
 
 
 def _claim_matches(claim: GatewayClaim, row: dict) -> bool:
@@ -52,6 +62,14 @@ def _claim_matches(claim: GatewayClaim, row: dict) -> bool:
 
 def read_model_wait_closeout(row: dict) -> dict | None:
     """只投影同一持久领取代次的宿主模型等待检查点。"""
+    record = _validated_model_wait_closeout(row)
+    if record is None or any(type(record[k]) is not type(row.get(k)) or record[k] != row.get(k)
+                             for k in ("execution_attempt_id", "lease_epoch", "lease_owner")):
+        return None
+    return record
+
+
+def _validated_model_wait_closeout(row: dict) -> dict | None:
     record = row.get(_MODEL_WAIT_CLOSEOUT_KEY)
     if (not isinstance(record, dict) or record.get("schema_version") != _MODEL_WAIT_CLOSEOUT_SCHEMA
             or not isinstance(record.get("model_call_id"), str) or not record["model_call_id"]
@@ -59,9 +77,7 @@ def read_model_wait_closeout(row: dict) -> dict | None:
             or not isinstance(record.get("request_id"), str) or not record["request_id"] or row.get("id") != record["request_id"]
             or not isinstance(record.get("execution_attempt_id"), str) or not record["execution_attempt_id"]
             or not isinstance(record.get("lease_owner"), str) or not record["lease_owner"]
-            or type(record.get("lease_epoch")) is not int or record["lease_epoch"] <= 0
-            or any(type(record.get(k)) is not type(row.get(k)) or record.get(k) != row.get(k)
-                   for k in ("execution_attempt_id", "lease_epoch", "lease_owner"))):
+            or type(record.get("lease_epoch")) is not int or record["lease_epoch"] <= 0):
         return None
     reason = record.get("reason")
     if reason is not None and reason not in {
@@ -69,6 +85,26 @@ def read_model_wait_closeout(row: dict) -> dict | None:
     }[record["phase"]]:
         return None
     return record
+
+
+def classify_model_wait_closeout_for_recovery(row: dict) -> tuple[str, dict | None]:
+    """仅恢复器可将较早的预写标记作为仍有未知副作用的证据。"""
+    record = read_model_wait_closeout(row)
+    if record is not None:
+        return "same_generation", record
+    record = _validated_model_wait_closeout(row)
+    attempt, owner, epoch = (row.get(key) for key in ("execution_attempt_id", "lease_owner", "lease_epoch"))
+    # 独立 Gateway 的领取同时写 attempt 和 owner。旧标记必须符合它自己的原领取关系。
+    if (record is not None and record["phase"] == "prepared"
+            and type(epoch) is int and type(attempt) is str and attempt and attempt == owner
+            and record["execution_attempt_id"] == record["lease_owner"] != attempt
+            and record["lease_epoch"] < epoch):
+        if (record.keys() == _LEGACY_PREPARED_FIELDS
+                and _STANDALONE_ATTEMPT_ID.fullmatch(attempt)
+                and _STANDALONE_ATTEMPT_ID.fullmatch(record["execution_attempt_id"])):
+            return "earlier_legacy", record
+        return "earlier_verified", record
+    return "unconfirmed", None
 
 
 class _UnmatchedModelClaim(Exception):
@@ -87,7 +123,13 @@ def _record_model_wait(claim: GatewayClaim, model_call_id: str, phase: str, *, s
     def update(row):
         if not _claim_matches(claim, row):
             raise _UnmatchedModelClaim
+        from .daemon_metadata import complete_process_identity
+
         record = dict(marker)
+        # 保留现行字段的存在性。缺证是本代事实，不能在后来被识别为历史格式。
+        record["lease_process_identity"] = complete_process_identity(row.get("lease_process_identity"))
+        fingerprint = row.get("request_fingerprint")
+        record["request_fingerprint"] = fingerprint if isinstance(fingerprint, str) and fingerprint else None
         if phase == "stop":
             record["reason"] = "gateway_shutdown" if shutdown and row.get("cancel_requested") is not True else "request_cancelled"
         elif phase == "timeout":

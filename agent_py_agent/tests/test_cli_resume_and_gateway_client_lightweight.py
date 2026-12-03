@@ -579,34 +579,25 @@ def test_management_context_matches_real_agent_paths_without_initializing_home(t
         host.tools.close_mcp_clients()
 
 
-@pytest.mark.parametrize("kind,mirror", [("payload", True), ("event", True), ("event", False)])
-# LLM: 管理上下文必须保留原CLI超时/控制事件的真实索引，不可把缺local_store吞成side-effect错误；只在首次日志写入初始化原Store。
-# 函数用途: 验证轻上下文不构造Agent，按需写原日志库且关闭镜像时不创建数据库。
-def test_management_context_preserves_lazy_gateway_logging(tmp_path, monkeypatch, capsys, kind, mirror):
+# 函数用途: 验证轻上下文不构造 Agent，首次请求投影时才初始化检索库。
+def test_management_context_preserves_lazy_gateway_logging(tmp_path, monkeypatch, capsys):
     from agent_py_agent.agent.core import SimpleAgent
-    from agent_py_agent.agent.gateway_parts.logging import log_gateway_event, log_gateway_payload
+    from agent_py_agent.agent.gateway_parts.logging import log_gateway_payload
     from agent_py_agent.cli import common
 
     args = _management_args(tmp_path, monkeypatch)
     constructor = Mock(side_effect=AssertionError("SimpleAgent must not be constructed"))
     monkeypatch.setattr(SimpleAgent, "__init__", constructor)
     context = common.make_lightweight_cli_agent_context(args)
-    context.config.store_event_mirror_enabled = mirror
     database = Path(context.config.local_store_path)
     assert not database.exists() and not (tmp_path / "cold-home").exists()
     payload = {"id": "native-client-timeout", "kind": "ask", "status": "timeout", "ok": False}
-    if kind == "payload":
-        log_gateway_payload(context, payload, event_type="gateway_request_timeout")
-    else:
-        log_gateway_event(context, "gateway_stop_requested", payload)
+    log_gateway_payload(context, payload, event_type="gateway_request_timeout")
     assert "gateway-side-effect-error" not in capsys.readouterr().err
     constructor.assert_not_called()
-    if kind == "event" and not mirror:
-        assert not database.exists() and not (tmp_path / "cold-home").exists()
-        return
     assert database.is_file()
     store = context.local_store
     assert context.local_store is store
-    records = store.list_recent(source_type="gateway_request" if kind == "payload" else "gateway_event")
+    records = store.list_recent(source_type="gateway_request")
     assert len(records) == 1
     assert records[0].metadata["status"] == "timeout"

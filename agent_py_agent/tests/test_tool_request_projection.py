@@ -300,17 +300,14 @@ def test_prepared_injection_replacement_preserves_unrelated_fragments_and_cache(
         assert prompt_cache_layout(actual) == prompt_cache_layout(expected)
 
 
-@pytest.mark.parametrize("kind", ["normal", "audit_source_binding", "audit_source_worker"])
-def test_runner_prepared_render_does_not_read_context_or_refs(monkeypatch, kind):
-    context = SubAgentExecutionContext("child", 1.0, "原派工", "原思考", ["原计划"],
-        context_bundle=({} if kind == "normal" else {"runtime_profile": {"kind": kind}}))
+def test_runner_prepared_render_does_not_read_context_or_refs(monkeypatch):
+    context = SubAgentExecutionContext("child", 1.0, "原派工", "原思考", ["原计划"])
     expected = runner._build_subagent_runner_prompt(context, "本轮额外要求")
     prepared = runner.prepare_subagent_runner_prompt(context, "本轮额外要求")
     def forbidden(*_args, **_kwargs):
         raise AssertionError("纯 runner render 不得重读上下文或 refs")
     monkeypatch.setattr(runner, "runner_context_summary_payload", forbidden)
     monkeypatch.setattr(runner, "_runner_execution_contract_lines", forbidden)
-    monkeypatch.setattr(runner, "_build_audit_source_runner_prompt", forbidden)
     monkeypatch.setattr(Path, "exists", forbidden)
     context.goal = "准备后变化不能影响原快照"
     assert runner.render_subagent_runner_prompt(prepared) == expected

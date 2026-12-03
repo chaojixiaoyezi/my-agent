@@ -43,8 +43,14 @@ CROSS_TURN_HIT_FLOOR = 0.90
 # 单次场景的模型调用上限：脚本出招失效时会一直转，超过就明确报错而不是把测试挂死。
 _CALL_GUARD_COUNT = 40
 _LIVE_HANDOFF = (
-    "[compact-live-handoff.v1]\ncurrent_progress: 已核对目录\nuser_constraints: 保留请求约束\n"
-    "completed: 两次目录读取\nfailures: 无\nunresolved: 无\nnext_step: 提交最终结果"
+    "[compact-live-handoff.v2]\n"
+    "user_requirements: 保留请求约束\n"
+    "key_files: none\n"
+    "verified_results: 两次目录读取\n"
+    "errors_and_side_effects: 无\n"
+    "pending_user_requests: 无\n"
+    "current_work: 已核对目录\n"
+    "next_step: 提交最终结果"
 )
 
 
