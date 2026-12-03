@@ -144,6 +144,58 @@ def test_bounded_reconcile_leaves_cold_owner_construction_to_worker(tmp_path, ow
     assert agent._owner_pool.peek(owner).conversation_store.storage.root == cold_store.storage.root
 
 
+def test_replay_unknown_reconciles_its_own_committed_history_once(tmp_path, monkeypatch):
+    from dataclasses import asdict
+
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.gateway_parts.request_worker import _process_gateway_requests
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+    from agent_py_agent.tests.test_gateway_conversation_compact import _context, _request
+    from agent_py_agent.tests.test_steer_delivery_recovery import _gateway_agent
+
+    agent, paths = _gateway_agent(tmp_path)
+    store = agent.conversation_store
+    original_turn, key = "original-turn", "original-steer"
+    conversation = _request("local-agent")
+    original = _context(agent, conversation, original_turn, "原回合")
+    store.guidance.append_once({
+        "message": "原插话只重放一次", "sender": "local-agent", "target_type": "request",
+        "target_id": original_turn, "priority": "high", "delivery": "current_request",
+        "metadata": {"expected_turn_id": original_turn, "thread_id": original.thread_id, "channel": "feishu",
+                     "conversation_id": conversation["conversation"]["channel_conversation_id"], "channel_message_id": key,
+                     REQUEST_OWNER_KEY: asdict(OwnerIdentity.local_main())},
+    }, dedupe_key=key)
+    assert delivery.settle_gateway_inputs_for_turn(
+        paths, target_turn_id=original_turn, conversation_store=store,
+    )["steer_replay_queued"] == 1
+    [path] = list((paths.root / "input_receipts").glob("steer-replay-*.json"))
+    request_id = path.stem
+    assert _process_gateway_requests(agent, paths) == 1
+    committed = delivery.read_gateway_input_receipt(paths, request_id)
+    terminal = json.loads((paths.terminal / path.name).read_bytes())
+    assert terminal["terminal_response"]["ok"] is True, terminal
+    assert delivery._steer_replay_user_message_committed(committed, store)
+
+    # 模拟旧对账误把原插话与重放请求关联后留下的终态未知，真实终态和会话历史完整保留。
+    unknown = replace(committed, state="terminal_unknown", reconcile_error={"error_type": "DataCorruptionError"})
+    write_json_file_atomic(path, unknown.to_dict())
+    with monkeypatch.context() as before_history_visible:
+        before_history_visible.setattr(delivery, "_steer_replay_user_message_committed", lambda *_: False)
+        summary = delivery.reconcile_gateway_input_receipts(paths, agent)
+        assert summary["consumed"] == 0 and summary["terminal_unknown_errors"] == 1
+        assert delivery.read_gateway_input_receipt(paths, request_id) == unknown
+    summary = delivery.reconcile_gateway_input_receipts(paths, agent)
+    assert summary["consumed"] == 1 and summary["errors"] == summary["terminal_unknown_errors"] == 0
+    resolved = delivery.read_gateway_input_receipt(paths, request_id)
+    assert resolved.state == "consumed" and not resolved.reconcile_error
+    assert resolved.prepared_request == committed.prepared_request
+    resolved_bytes = path.read_bytes()
+    assert delivery.reconcile_gateway_input_receipts(paths, agent)["errors"] == 0
+    assert path.read_bytes() == resolved_bytes
+    assert not (paths.inbox / path.name).exists()
+    assert store.guidance.receipt(key).status == "rejected"
+
+
 # LLM: spy仍调用原子游标writer，不替换真实读取或状态机；同时记录提交时序和真实文件写次数。
 # 函数用途: 观察游标提交发生在全部已扫描回执之后，且每批只有一次。
 def _observe_cursor(monkeypatch):

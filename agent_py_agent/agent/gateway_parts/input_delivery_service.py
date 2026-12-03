@@ -636,8 +636,6 @@ def _steer_replay_conversation(replay) -> dict[str, str]:
 
 def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: object) -> dict:
     """校验原回执后，只为执行投影补齐原会话，不改请求或其签名。"""
-    from .request_owner_binding import frozen_request_owner
-
     request_id = str(request.get("id") or "")
     if not request_id.startswith("steer-replay-") or len(request_id) != 37:
         raise _steer_replay_invalid("重放请求号不是原插话派生值")
@@ -645,6 +643,12 @@ def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: ob
     if (receipt is None or receipt.state not in {"pending", "queued"}
             or not _prepared_input_matches(receipt, request)):
         raise _steer_replay_invalid("入口回执不存在、已终结或与原请求摘要不匹配")
+    return _verified_steer_closeout_payload(receipt, request, store)
+
+
+def _verified_steer_closeout_payload(receipt: GatewayInputReceipt, request: dict, store: object) -> dict:
+    from .request_owner_binding import frozen_request_owner
+
     owner = frozen_request_owner(request)
     guidance = store.guidance.receipt(receipt.guidance_dedupe_key) if store is not None else None
     replay = steer_replay_input(guidance)
@@ -653,7 +657,7 @@ def validate_steer_closeout_replay(paths: GatewayPaths, request: dict, store: ob
         raise _steer_replay_invalid("缺少原 owner、会话或消息绑定")
     key, digest = replay.identity()
     expected = _replay_request_payload(guidance, key, digest, legacy="conversation" not in receipt.prepared_request)
-    if (key != request_id or digest != receipt.client_input_digest
+    if (key != receipt.request_id or digest != receipt.client_input_digest
             or guidance.status != "rejected"
             or guidance.migration.get("closeout_replay") not in {CLOSEOUT_REPLAY_PENDING, CLOSEOUT_REPLAY_QUEUED}
             or not _prepared_input_matches(receipt, expected)):
@@ -765,6 +769,11 @@ def reconcile_gateway_input_request(
             return "queued"
         if receipt.state == "consumed":
             return "consumed"
+        if receipt.prepared_request.get("kind") == "steer_closeout_replay":
+            # 原插话回执的入口 ID 属于上一个回合。重放只从原收口接收排队责任，从自己的历史账证实消费。
+            if receipt.state == "terminal_unknown" and _terminal_request_without_hot(paths, request_id):
+                return _settle_terminal_queued_input(paths, receipt, conversation_store)
+            return receipt.state
         guidance = None
         recovered_turn_id = ""
         try:
@@ -846,6 +855,10 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
     try:
         if is_replay:
             consumed = _steer_replay_user_message_committed(receipt, store)
+            if receipt.state == "terminal_unknown":
+                if not consumed:
+                    return receipt.state
+                _verified_steer_closeout_payload(receipt, receipt.prepared_request, store)
         else:
             binding = gateway_input_guidance_binding(receipt, store)
             consumed = binding is not None and binding[0].status == "consumed"
@@ -1512,7 +1525,9 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
         _remember_consumed_receipt_stamp(path, cache_key, before_stamp)
         summary["consumed"] += 1
         return False
-    if receipt.state == "terminal_unknown" and not receipt.reconcile_error and _is_settled_terminal_unknown(paths, agent, receipt):
+    if (receipt.state == "terminal_unknown" and not receipt.reconcile_error
+            and receipt.prepared_request.get("kind") != "steer_closeout_replay"
+            and _is_settled_terminal_unknown(paths, agent, receipt)):
         summary["terminal_unknown"] += 1
         return False
     _reconcile_unsettled_receipt(paths, agent, receipt, summary)
@@ -1524,6 +1539,8 @@ def _reconcile_receipt_path(paths: GatewayPaths, agent: object, path: Path, summ
 def _is_settled_terminal_unknown(paths: GatewayPaths, agent: object, receipt: GatewayInputReceipt) -> bool:
     if _terminal_request_without_hot(paths, receipt.request_id):
         return True
+    if receipt.prepared_request.get("kind") == "steer_closeout_replay":
+        return False
     try:
         with ExitStack() as leases:
             store = _resolve_receipt_conversation_store(paths, agent, receipt, leases)
@@ -1661,7 +1678,8 @@ def _reconcile_bound_input(
     busy_skip: bool = False,
 ) -> str:
     try:
-        binding = gateway_input_guidance_binding(receipt, store)
+        binding = (None if receipt.prepared_request.get("kind") == "steer_closeout_replay"
+                   else gateway_input_guidance_binding(receipt, store))
     except Exception as exc:
         _raise_if_exit_unconfirmed(exc)
         if isinstance(exc, BlockingIOError) and gateway_cleanup_deadline() is not None:
