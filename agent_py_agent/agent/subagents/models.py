@@ -14,9 +14,15 @@ from enum import Enum
 from typing import Any
 
 from ..contracts.protocol_status import (
+    SUBAGENT_DISPATCH_READY_STATUSES,
     SUBAGENT_ENDED_STATUSES,
+    SUBAGENT_FAILED_RESULT_STATUSES,
     SUBAGENT_HANDLED_TERMINAL_STATUSES,
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
+    SUBAGENT_REUSABLE_STATUSES,
+    SUBAGENT_TASK_STATUSES,
+    SUBAGENT_TERMINAL_STATUSES,
+    TaskStatus,
 )
 from .execution.executor import TestExecutor
 from .execution.records import TestExecutionRecord
@@ -48,24 +54,6 @@ from .model_task import (
     TakeoverRecord,
     WorkOrderValidation,
 )
-
-
-class TaskStatus(str, Enum):
-    """Current subagent lifecycle protocol statuses."""
-
-    PLANNING = "PLANNING"
-    PENDING = "PENDING"
-    RUNNING = "RUNNING"
-    BLOCKED = "BLOCKED"
-    PAUSED = "PAUSED"
-    ABANDONED = "ABANDONED"
-    CANCELLED = "CANCELLED"
-    # 状态用途: 旧 run 已由 replacement/takeover run 接管，保留审计但不再进入普通 dispatch 候选。
-    TAKEN_OVER = "TAKEN_OVER"
-    DONE = "DONE"
-    FAILED = "FAILED"
-    TIMEOUT = "TIMEOUT"
-    CHANNEL_ERROR = "CHANNEL_ERROR"
 
 
 class VerificationStatus(str, Enum):
@@ -131,7 +119,6 @@ class FailureType(str, Enum):
     WRITE_PERMISSION_BLOCKED = "write_permission_blocked"
 
 
-SUBAGENT_TASK_STATUSES = frozenset(status.value for status in TaskStatus)
 SUBAGENT_VERIFICATION_STATUSES = frozenset(status.value for status in VerificationStatus)
 SUBAGENT_FAILURE_TYPES = frozenset(item.value for item in FailureType)
 RETRYABLE_RUNNER_FAILURE_TYPES = frozenset({
@@ -163,28 +150,14 @@ SUBAGENT_DEAD_FAILURE_TYPES = frozenset({
     FailureType.RUNNER_CHANNEL_FAILED.value,
     FailureType.CHANNEL_BROKEN.value,
 })
-DISPATCH_INELIGIBLE_STATUSES = frozenset({
-    TaskStatus.PAUSED.value,
-    TaskStatus.ABANDONED.value,
-    TaskStatus.CANCELLED.value,
-    TaskStatus.TAKEN_OVER.value,
-    TaskStatus.DONE.value,
-    TaskStatus.FAILED.value,
-    TaskStatus.TIMEOUT.value,
-    TaskStatus.CHANNEL_ERROR.value,
-})
+DISPATCH_INELIGIBLE_STATUSES = SUBAGENT_TERMINAL_STATUSES | {TaskStatus.PAUSED.value}
 # 同run失败重试的唯一状态集；CHANNEL_ERROR仍由原通道恢复处理，不因复用计数被自动重派。
 SUBAGENT_RETRYABLE_FAILURE_STATUSES = frozenset({
     TaskStatus.BLOCKED.value,
     TaskStatus.FAILED.value,
     TaskStatus.TIMEOUT.value,
 })
-SUBAGENT_FAILURE_STATUSES = frozenset({
-    TaskStatus.BLOCKED.value,
-    TaskStatus.FAILED.value,
-    TaskStatus.CHANNEL_ERROR.value,
-    TaskStatus.TIMEOUT.value,
-})
+SUBAGENT_FAILURE_STATUSES = SUBAGENT_FAILED_RESULT_STATUSES | {TaskStatus.BLOCKED.value}
 SUBAGENT_WAKE_STATUSES = frozenset({
     TaskStatus.DONE.value,
     *SUBAGENT_FAILURE_STATUSES,
@@ -192,31 +165,11 @@ SUBAGENT_WAKE_STATUSES = frozenset({
 SUBAGENT_BLOCKED_STATUSES = frozenset({
     TaskStatus.BLOCKED.value,
 })
-SUBAGENT_FAILED_RESULT_STATUSES = frozenset({
-    TaskStatus.FAILED.value,
-    TaskStatus.CHANNEL_ERROR.value,
-    TaskStatus.TIMEOUT.value,
-})
 SUBAGENT_DEAD_STATUSES = frozenset({
     TaskStatus.CHANNEL_ERROR.value,
     TaskStatus.TIMEOUT.value,
 })
-SUBAGENT_RESOLVED_TERMINAL_STATUSES = frozenset({
-    TaskStatus.CANCELLED.value,
-    *SUBAGENT_HANDLED_TERMINAL_STATUSES,
-})
-SUBAGENT_REUSABLE_STATUSES = frozenset({
-    TaskStatus.PLANNING.value,
-    TaskStatus.PENDING.value,
-    TaskStatus.RUNNING.value,
-    TaskStatus.DONE.value,
-    TaskStatus.BLOCKED.value,
-    TaskStatus.PAUSED.value,
-})
-SUBAGENT_DISPATCH_READY_STATUSES = frozenset({
-    TaskStatus.PLANNING.value,
-    TaskStatus.PENDING.value,
-})
+SUBAGENT_RESOLVED_TERMINAL_STATUSES = SUBAGENT_HANDLED_TERMINAL_STATUSES
 
 
 def normalize_task_status(value: object) -> str:
@@ -496,6 +449,7 @@ __all__ = [
     "SUBAGENT_RESOLVED_TERMINAL_STATUSES",
     "SUBAGENT_REUSABLE_STATUSES",
     "SUBAGENT_TASK_STATUSES",
+    "SUBAGENT_TERMINAL_STATUSES",
     "SUBAGENT_VERIFICATION_STATUSES",
     "TAKEOVER_DISPOSITION_SUPERSEDED",
     "TAKEOVER_DISPOSITION_TAKEN_OVER",

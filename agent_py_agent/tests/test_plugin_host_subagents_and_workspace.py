@@ -73,6 +73,18 @@ def test_subagents_list_get_and_cold_discovery(case):
     assert sub.list_subagents(case.context, {**payload, "include_finished": False})["items"] == []
 
 
+@pytest.mark.parametrize("status,visible", [("BLOCKED", True), ("CHANNEL_ERROR", False), ("TAKEN_OVER", False)])
+@pytest.mark.parametrize("cold", [False, True])
+def test_subagents_list_distinguishes_ended_attempt_from_finished_run(case, status, visible, cold):
+    case.manager.mutate(case.task.id, lambda task: setattr(task, "status", status))
+    kwargs = {} if cold else {"agent": case.agent, "store": case.store}
+    payload = {"thread_id": "thread-one", "include_finished": False}
+
+    assert [row["status"] for row in sub.list_subagents(case.context, payload, **kwargs)["items"]] == (
+        [status.lower()] if visible else []
+    )
+
+
 # LLM: 即使同一存储存在跨owner/线程记录，也必须先拒绝再投影正文。
 # 函数用途: 检查详情和写动作拒绝不匹配归属及非法ID。
 @pytest.mark.parametrize("action", ["get_subagent", "steer_subagent", "stop_subagent"])

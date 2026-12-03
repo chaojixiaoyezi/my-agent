@@ -17,6 +17,7 @@ from dataclasses import dataclass
 from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
+from .contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from .contracts.subagent_activity import is_recent_board_item
 from .memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from .runtime_errors import runtime_error_report
@@ -146,6 +147,8 @@ def _append_detection_error(summary, exc: BaseException, context: str) -> None:
 # 从该目录启动的任意 Python 进程，其解释器路径就可能包含这个字符串，导致 pid
 # 复用保护误报。后台派工的 canonical argv 必含 ``subagents-dispatch``。
 _ORPHAN_CMDLINE_MARKERS = ("subagents-dispatch",)
+# 接管来源仍可能在收尾，仅凭已移交状态和旧 PID 不能报告为孤儿。
+_ORPHAN_CANDIDATE_STATUSES = SUBAGENT_TERMINAL_STATUSES - {TaskStatus.TAKEN_OVER.value}
 
 
 # LLM: 启动时孤儿进程检测(REFACTORING_BACKLOG"启动时孤儿进程检测",孤儿回收
@@ -156,7 +159,7 @@ _ORPHAN_CMDLINE_MARKERS = ("subagents-dispatch",)
 #   非终态任务的活进程视为可能在干活,不报。任何读取异常记 detection_errors。
 # 函数用途: 开机巡检"有没有上次崩溃留下的、还在后台空转的派工进程"。
 def _detect_orphan_processes(agent, summary) -> None:
-    from .contracts.state_machine import TERMINAL_STATES, normalize_status
+    from .contracts.state_machine import normalize_status
     from .subagents.process_control import is_pid_alive
 
     try:
@@ -176,7 +179,7 @@ def _detect_orphan_processes(agent, summary) -> None:
             continue
         if pid <= 0 or pid in seen_pids:
             continue
-        if normalize_status(getattr(task, "status", "")) not in TERMINAL_STATES:
+        if normalize_status(getattr(task, "status", "")) not in _ORPHAN_CANDIDATE_STATUSES:
             continue
         if not is_pid_alive(pid):
             continue
@@ -298,12 +301,10 @@ def _startup_run_candidates(agent, summary, *, terminal_window=False):
     if not isinstance(manager, SubAgentManager):
         return list(manager.list_runs() or [])
     if terminal_window:
-        from .contracts.state_machine import TERMINAL_STATES
-
         identity = manager.persistence._run_index_identity()
         after = str(getattr(agent, "_startup_orphan_after", "") or "")
         run_ids, following = creation_run_index(manager).candidate_ids(
-            statuses=tuple(TERMINAL_STATES), after=after, limit=RETENTION_SCAN_SLICE_ENTRIES)
+            statuses=tuple(_ORPHAN_CANDIDATE_STATUSES), after=after, limit=RETENTION_SCAN_SLICE_ENTRIES)
         manager.persistence._require_run_index_identity(identity)
         report = manager.list_runs_by_ids_report(run_ids)
         summary.orphan_scan_partial = bool(after or following)

@@ -96,12 +96,13 @@ def test_unmarked_process_not_reported_pid_reuse_guard() -> None:
         _reap(proc)
 
 
-def test_non_terminal_task_live_process_not_reported() -> None:
+@pytest.mark.parametrize("status", ["RUNNING", "TAKEN_OVER"])
+def test_running_or_taken_over_task_live_process_not_reported(status: str) -> None:
     proc = _spawn_marked_sleeper()
     try:
         summary = ActiveWorkSummary()
-        _detect_orphan_processes(_agent([_task("RUNNING", proc.pid)]), summary)
-        assert summary.orphan_processes == [], "非终态任务的活进程可能在干活,不报"
+        _detect_orphan_processes(_agent([_task(status, proc.pid)]), summary)
+        assert summary.orphan_processes == [], "运行中或已移交的进程不能仅凭状态视为孤儿"
     finally:
         _reap(proc)
 

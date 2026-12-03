@@ -12,13 +12,42 @@ must NOT be used for state-machine decisions; only these protocol values are val
 
 from __future__ import annotations
 
-# 子代理结束态是服务端和只读客户端共用的线协议；集合不赋予管理或恢复权限。
-SUBAGENT_ENDED_STATUSES = frozenset({
-    "DONE", "FAILED", "BLOCKED", "CHANNEL_ERROR", "TIMEOUT", "CANCELLED", "ABANDONED", "TAKEN_OVER",
+from enum import StrEnum
+
+
+class TaskStatus(StrEnum):
+    """子代理运行的持久化和线协议状态。"""
+
+    PLANNING = "PLANNING"
+    PENDING = "PENDING"
+    RUNNING = "RUNNING"
+    BLOCKED = "BLOCKED"
+    PAUSED = "PAUSED"
+    ABANDONED = "ABANDONED"
+    CANCELLED = "CANCELLED"
+    TAKEN_OVER = "TAKEN_OVER"
+    DONE = "DONE"
+    FAILED = "FAILED"
+    TIMEOUT = "TIMEOUT"
+    CHANNEL_ERROR = "CHANNEL_ERROR"
+
+
+SUBAGENT_TASK_STATUSES = frozenset(status.value for status in TaskStatus)
+SUBAGENT_HANDLED_TERMINAL_STATUSES = frozenset({
+    TaskStatus.ABANDONED.value, TaskStatus.CANCELLED.value, TaskStatus.TAKEN_OVER.value,
 })
-# 已结束的轮次可能仍待处理。主动取消、放弃、接管和成功结束的子代理不会自动续跑。
-SUBAGENT_HANDLED_TERMINAL_STATUSES = frozenset({"ABANDONED", "CANCELLED", "TAKEN_OVER"})
-SUBAGENT_RECOVERY_CLOSED_STATUSES = frozenset({"DONE", *SUBAGENT_HANDLED_TERMINAL_STATUSES})
+SUBAGENT_FAILED_RESULT_STATUSES = frozenset({
+    TaskStatus.FAILED.value, TaskStatus.CHANNEL_ERROR.value, TaskStatus.TIMEOUT.value,
+})
+# 成功或已处置的运行关闭恢复。失败是否可同 run 恢复，仍由执行证明和恢复规则判定。
+SUBAGENT_RECOVERY_CLOSED_STATUSES = SUBAGENT_HANDLED_TERMINAL_STATUSES | {TaskStatus.DONE.value}
+SUBAGENT_TERMINAL_STATUSES = SUBAGENT_RECOVERY_CLOSED_STATUSES | SUBAGENT_FAILED_RESULT_STATUSES
+# BLOCKED 可以结束当前执行轮次，仍可由授权或恢复接续，也继续占用原 run 的控制范围。
+SUBAGENT_ENDED_STATUSES = SUBAGENT_TERMINAL_STATUSES | {TaskStatus.BLOCKED.value}
+SUBAGENT_DISPATCH_READY_STATUSES = frozenset({TaskStatus.PLANNING.value, TaskStatus.PENDING.value})
+SUBAGENT_REUSABLE_STATUSES = SUBAGENT_DISPATCH_READY_STATUSES | {
+    TaskStatus.RUNNING.value, TaskStatus.DONE.value, TaskStatus.BLOCKED.value, TaskStatus.PAUSED.value,
+}
 
 
 # ── Tool execution statuses ──────────────────────────────────────────────
@@ -89,9 +118,15 @@ GUIDANCE_TARGET_TYPES = frozenset({"agent_run", "thread", "task", "case"})
 
 
 __all__ = [
+    "TaskStatus",
+    "SUBAGENT_DISPATCH_READY_STATUSES",
     "SUBAGENT_ENDED_STATUSES",
+    "SUBAGENT_FAILED_RESULT_STATUSES",
     "SUBAGENT_HANDLED_TERMINAL_STATUSES",
     "SUBAGENT_RECOVERY_CLOSED_STATUSES",
+    "SUBAGENT_REUSABLE_STATUSES",
+    "SUBAGENT_TASK_STATUSES",
+    "SUBAGENT_TERMINAL_STATUSES",
     "CLAIM_FINISH_STATUSES",
     "CLAIM_STATUS_CANCELLED",
     "CLAIM_STATUS_FAILED",

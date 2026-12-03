@@ -17,6 +17,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
 )
 from ..concurrency.exceptions import ConcurrencyConflictError
+from ..contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES, TaskStatus
 from ..conversation.display_checkpoint import is_display_checkpoint
 from ..conversation.store_messages import _message_entries
 from ..settings import model_profiles
@@ -25,7 +26,6 @@ from ..subagents.cancellation import (
     cleanup_subagent_tree,
     prepare_subagent_stops,
 )
-from ..subagents.models import TaskStatus
 from ..subagents.services.agent_run_state import canonical_state_path_from_payload
 from ..subagents.services.persistence.service import SubAgentPersistenceService, task_from_payload
 from ..tooling.process_session_cleanup import ProcessSessionCleanupError, stop_process_session
@@ -36,7 +36,7 @@ from ..user_space.runtime_paths import runtime_paths_for_agent
 from .errors import HostAPIError
 from .tasks import resource_id
 
-_TERMINAL = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TAKEN_OVER", "TIMEOUT", "CHANNEL_ERROR"})
+
 # LLM: 原服务只读构造不创建manager/DB；注入agent须属同一owner；目录逐段nofollow，坏记录不降级空列表。
 # 函数用途: 找出本owner原持久化读取口。
 def _readers(context, agent, *, payload=None, store=None):
@@ -154,7 +154,7 @@ def list_subagents(context, payload, *, agent=None, store=None):
         # 冷/热查询都只消费现存索引；读者不能顺带回填 pending 或启动后台维护。
         current = SubAgentPersistenceService(reader, read_only=True)
         statuses = () if payload.get("include_finished", True) else tuple(
-            status.value for status in TaskStatus if status.value not in _TERMINAL)
+            status.value for status in TaskStatus if status.value not in SUBAGENT_TERMINAL_STATUSES)
         report = current.list_current_runs_report(thread_id=payload["thread_id"], statuses=statuses)
         if report.load_errors:
             raise HostAPIError("STORE_UNAVAILABLE", 503)
@@ -163,7 +163,7 @@ def list_subagents(context, payload, *, agent=None, store=None):
                 _check(context, task, payload)
             except HostAPIError:
                 continue
-            if payload.get("include_finished", True) or task.status not in _TERMINAL:
+            if payload.get("include_finished", True) or task.status not in SUBAGENT_TERMINAL_STATUSES:
                 rows.append(_project(task, profiles, agent=agent))
     return {"items": rows}
 # LLM: 原FD固定尾窗按JSONL的LF分行、兼容CRLF，Unicode正文不拆开；超窗首行保守丢弃，绝不按路径重开。
@@ -255,7 +255,7 @@ def _mutate(context, payload, agent, reducer):
     if agent is None:
         raise HostAPIError("HOST_NOT_READY", 503)
     task = _check(context, _load(context, payload, agent), payload, cas=True)
-    if task.status in _TERMINAL:
+    if task.status in SUBAGENT_TERMINAL_STATUSES:
         raise HostAPIError("SUBAGENT_NOT_RUNNING", 409)
     try:
         return agent.subagents.mutate(task.id, reducer, expected_revision=task.state_revision)

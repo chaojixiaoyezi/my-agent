@@ -5,24 +5,23 @@ import logging
 from dataclasses import dataclass
 
 from .error_taxonomy import error_contract
+from .protocol_status import (
+    SUBAGENT_DISPATCH_READY_STATUSES,
+    SUBAGENT_HANDLED_TERMINAL_STATUSES,
+    SUBAGENT_TASK_STATUSES,
+    TaskStatus,
+)
 from .recovery import RecoveryAction, recovery_action_value
 
 SCHEMA_VERSION = "state_machine.v1"
-DISPATCHABLE_STATES = frozenset({"PLANNING", "PENDING"})
-ACTIVE_STATES = frozenset({"RUNNING", "WAITING_FOR_TOOL", "WAITING_FOR_CHILD", "WAITING_FOR_USER", "REPAIRING", "TAKING_OVER"})
-TERMINAL_STATES = frozenset({"DONE", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT", "CHANNEL_ERROR"})
-WAITING_STATES = frozenset({"WAITING_FOR_TOOL", "WAITING_FOR_CHILD", "WAITING_FOR_USER", "VERIFYING"})
-BLOCKED_STATES = frozenset({"BLOCKED"})
-# 显式任务控制暂停：非终态、不可派工、不可修复的等待；只有精确清理后的同 run 显式恢复才回到 PENDING。
-PAUSED_STATES = frozenset({"PAUSED"})
-REGISTERED_STATES = frozenset({
-    *DISPATCHABLE_STATES,
-    *ACTIVE_STATES,
-    *WAITING_STATES,
-    *BLOCKED_STATES,
-    *PAUSED_STATES,
-    *TERMINAL_STATES,
+DISPATCHABLE_STATES = SUBAGENT_DISPATCH_READY_STATUSES
+ACTIVE_STATES = frozenset({
+    TaskStatus.RUNNING.value, "WAITING_FOR_TOOL", "WAITING_FOR_CHILD", "WAITING_FOR_USER", "REPAIRING", "TAKING_OVER",
 })
+WAITING_STATES = frozenset({"WAITING_FOR_TOOL", "WAITING_FOR_CHILD", "WAITING_FOR_USER", "VERIFYING"})
+# 显式任务控制暂停：非终态、不可派工、不可修复的等待；只有精确清理后的同 run 显式恢复才回到 PENDING。
+PAUSED_STATES = frozenset({TaskStatus.PAUSED.value})
+REGISTERED_STATES = SUBAGENT_TASK_STATUSES | ACTIVE_STATES | WAITING_STATES
 REPAIRABLE_STATES = frozenset({"BLOCKED", "FAILED"})
 VERIFIED_STATES = frozenset({"VERIFIED"})
 VERIFICATION_STATES = frozenset({"UNVERIFIED", "VERIFIED", "FAILED"})
@@ -53,6 +52,7 @@ _STATUS_REASON_BY_STATE = {
     "FAILED": "failed",
     "CANCELLED": "cancelled",
     "ABANDONED": "abandoned",
+    TaskStatus.TAKEN_OVER.value: "taken_over",
     "TIMEOUT": "timeout",
     "CHANNEL_ERROR": "channel_error",
 }
@@ -144,7 +144,7 @@ def can_repair(facts: RunStateFacts) -> bool:
     if _status_protocol_error(facts.status):
         return False
     status = normalize_status(facts.status)
-    if status in PAUSED_STATES:
+    if status in PAUSED_STATES or status == TaskStatus.TAKEN_OVER:
         return False
     if normalize_channel(facts.channel_status) == "BROKEN":
         return _attempts_available(facts)
@@ -157,6 +157,8 @@ def can_repair(facts: RunStateFacts) -> bool:
 
 def waiting_reason(facts: RunStateFacts) -> str:
     status = normalize_status(facts.status)
+    if status == TaskStatus.TAKEN_OVER:
+        return "none"
     if status in PAUSED_STATES:
         return "paused"
     failure = _failure_contract_code(facts.failure_type)
@@ -183,7 +185,7 @@ def terminal_outcome(facts: RunStateFacts) -> str:
         return "completed"
     if status == "TIMEOUT":
         return "timed_out"
-    if status in {"CANCELLED", "ABANDONED"}:
+    if status in SUBAGENT_HANDLED_TERMINAL_STATUSES:
         return "cancelled"
     if status == "BLOCKED":
         return "blocked"
@@ -194,6 +196,8 @@ def terminal_outcome(facts: RunStateFacts) -> str:
 
 def lifecycle_phase(facts: RunStateFacts) -> str:
     status = normalize_status(facts.status)
+    if status == TaskStatus.TAKEN_OVER:
+        return status
     channel = normalize_channel(facts.channel_status)
     reason = waiting_reason(facts)
     if reason == "paused":
@@ -251,6 +255,9 @@ def recovery_decision(facts: RunStateFacts) -> RecoveryDecision:
     if protocol_decision is not None:
         return protocol_decision
     status = normalize_status(facts.status)
+    if status == TaskStatus.TAKEN_OVER:
+        # 已有接替者，原运行残留的通道或审批原因不能触发再次派工。
+        return RecoveryDecision(RecoveryAction.STOP, False, _STATUS_REASON_BY_STATE[status])
     channel = normalize_channel(facts.channel_status)
     if status in PAUSED_STATES:
         # 暂停只等显式恢复：不派工、不修通道、不接管，也不新建 run。

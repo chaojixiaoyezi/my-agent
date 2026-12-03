@@ -222,6 +222,28 @@ def test_run_state_snapshot_projects_timeout_to_timeout_terminal_outcome():
     assert snapshot["failure_type"] == "UNKNOWN_ERROR"
 
 
+def test_taken_over_source_cannot_be_repaired_or_replaced_again():
+    from agent_py_agent.agent.contracts.state_machine import run_state_snapshot_from_task
+
+    snapshot = run_state_snapshot_from_task(SimpleNamespace(
+        id="run-taken-over",
+        status="TAKEN_OVER",
+        channel_status="BROKEN",
+        failure_type="APPROVAL_REQUIRED",
+    ))
+
+    assert snapshot["status"] == "TAKEN_OVER"
+    assert snapshot["status_protocol_error"] == ""
+    assert snapshot["lifecycle_phase"] == "TAKEN_OVER"
+    assert snapshot["terminal_outcome"] == "cancelled"
+    assert snapshot["waiting_reason"] == "none"
+    assert not snapshot["can_dispatch"]
+    assert not snapshot["can_repair"]
+    assert snapshot["recovery_decision"] == {
+        "action": "stop", "reason": "taken_over", "allow_new_run": False, "secondary_action": "",
+    }
+
+
 def test_run_state_snapshot_does_not_classify_free_text_runner_error():
     from agent_py_agent.agent.contracts.state_machine import run_state_snapshot_from_task
 

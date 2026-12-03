@@ -58,6 +58,54 @@ def test_classification(tmp_path, status, days, dangling, expected):
     assert _service().classify_agent_projection_dir(home, run, now=now)["classification"] == expected
 
 
+@pytest.mark.parametrize("status", ["CHANNEL_ERROR", "TAKEN_OVER"])
+@pytest.mark.parametrize("days", [8, 31])
+def test_terminal_failures_and_takeovers_maintain_original_result(tmp_path, status, days):
+    home, run, now, payload = _projection(tmp_path, status=status, days=days)
+    report = _service().maintain_owner_agent_projections(home, now=now)
+
+    if days == 8:
+        assert report["slimmed_dirs"] == 1
+        compact = run / "subagent_compact.json"
+        assert not (run / "events.jsonl").exists()
+    else:
+        assert report["archived_dirs"] == 1
+        assert not run.exists()
+        compact = home / "agents" / time.strftime("archived_subagents_%Y_%m.jsonl", time.gmtime(now))
+    result = json.loads(compact.read_text())
+    assert result["status"] == status
+    assert result["result_summary"] == payload["result_summary"]
+    assert (tmp_path / "workspace-child").is_dir()
+
+
+@pytest.mark.parametrize("status", ["BLOCKED", "PAUSED", "COMPLETED", "done"])
+def test_status_outside_terminal_protocol_does_not_authorize_archive(tmp_path, status):
+    home, run, now, _ = _projection(tmp_path, status=status, days=40)
+    service = _service()
+    assert service.classify_agent_projection_dir(home, run, now=now)["reason"] == "nonterminal_or_unknown"
+    assert service.maintain_owner_agent_projections(home, now=now)["archived_dirs"] == 0
+    assert (run / "events.jsonl").exists()
+
+
+@pytest.mark.parametrize("status", ["CHANNEL_ERROR", "TAKEN_OVER"])
+@pytest.mark.parametrize("protection", ["runtime", "wake"])
+def test_terminal_status_still_requires_closed_runtime_and_consumed_wake(tmp_path, status, protection):
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+
+    home, run, now, _ = _projection(tmp_path, status=status, days=40)
+    if protection == "runtime":
+        RuntimeRepository(home / "runtime.db").record_run_creation(owner_id="local/main", goal="g", run_id="child")
+    else:
+        queue = home / "conversations/wake_queue/normal"
+        queue.mkdir(parents=True)
+        (queue / "wake.json").write_text(json.dumps({"status": "pending", "source": {"run_id": "child"}}))
+
+    service = _service()
+    assert service.classify_agent_projection_dir(home, run, now=now)["reason"] == "runtime_or_wake_active"
+    assert service.maintain_owner_agent_projections(home, now=now)["archived_dirs"] == 0
+    assert (run / "events.jsonl").exists()
+
+
 # LLM: 活跃ID、固定保留、未收口及未消费父唤醒都强于删除候选。
 # 函数用途: 验证显式保护覆盖缺失工作区和超龄终态。
 @pytest.mark.parametrize("protection", ["active", "pinned", "closeout", "wake"])

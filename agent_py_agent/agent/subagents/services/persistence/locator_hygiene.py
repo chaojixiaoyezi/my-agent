@@ -27,13 +27,13 @@ from ....common.cache_freshness import cache_entry_trustworthy, cache_stat_signa
 from ....common.json_io import locked_json_path, write_private_json_file_atomic
 from ....common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
 from ....common.opaque_id import validate_opaque_id
+from ....contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from ....io.sqlite_probe import sqlite_readonly_probe_uri
 from ....runtime_db.operations import AGENT_RUN_TERMINAL_STATUSES
 from ....runtime_db.schema import runtime_db_path
 
 _SCANDIR_BY_FD = os.scandir in os.supports_fd
 
-TERMINAL_STATUSES = frozenset({"DONE", "COMPLETED", "FAILED", "CANCELLED", "ABANDONED", "TIMEOUT"})
 # 子代理孤儿定位目录被判定可回收前必须等待的宽限秒数。
 ORPHAN_GRACE_SECONDS = 3600.0
 _SCRATCH = frozenset({"events.jsonl", "heartbeats.jsonl", "heartbeat.json", "heartbeat", "snapshots", "tmp"})
@@ -1055,11 +1055,11 @@ def _classify(owner_home, run_dir, *, now, active_run_ids, pinned_run_ids, slim_
             result.update(classification='authority_missing_archive_candidate', reason='authority_missing')
             result['compact_source'] = {**evidence, 'authority_state': 'authority_missing'}
             return result
-        status_upper = str(state_doc.get("status", "")).upper()
+        status = str(state_doc.get("status", ""))
         archive_eligible = False
         slim_eligible = False
         if not workspace_missing:
-            if status_upper not in TERMINAL_STATUSES:
+            if status not in SUBAGENT_TERMINAL_STATUSES:
                 result["reason"] = "nonterminal_or_unknown"
                 return result
             archive_eligible = age >= archive_after_days * 86400 and not unique
