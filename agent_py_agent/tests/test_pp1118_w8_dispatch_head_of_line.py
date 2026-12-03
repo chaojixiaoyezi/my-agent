@@ -416,6 +416,8 @@ def _publish_ready_request(paths, request_id):
 def test_request_published_after_dir_listing_before_dispatch_returns_yields_64_item_reconcile_and_redispatches(
     tmp_path, monkeypatch, isolated_admission
 ) -> None:
+    # 固定两层共享时钟，此用例只验证收件箱更新引发的提前让出。
+    monkeypatch.setattr(time, "monotonic", lambda: 100.0)
     paths = _paths(tmp_path)
     paths.inbox.mkdir(parents=True, exist_ok=True)
     for idx in range(64):

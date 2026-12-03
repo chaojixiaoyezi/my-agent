@@ -126,7 +126,13 @@ from ..agent.user_space.owner_resolver import (
     resolve_owner_home_location,
 )
 from .gateway_lane_retry import BackgroundLaneRetry
-from .gateway_loop_backoff import IdleBackoff, LaneContinue, LaneIdle, LoopErrorBackoff
+from .gateway_loop_backoff import (
+    GATEWAY_IDLE_BACKOFF_JITTER_PERCENT,
+    IdleBackoff,
+    LaneContinue,
+    LaneIdle,
+    LoopErrorBackoff,
+)
 from .models import GatewayRunContext
 
 if TYPE_CHECKING:
@@ -1735,7 +1741,10 @@ class _RequestDispatcher:
         from ..agent.gateway_parts.request_worker import record_discovered_ready_retry
 
         backoff = self.__dict__.setdefault("_ready_index_backoff", LoopErrorBackoff())
-        contention_backoff = self.__dict__.setdefault("_ready_index_contention_backoff", IdleBackoff())
+        poll = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
+        contention_backoff = self.__dict__.setdefault(
+            "_ready_index_contention_backoff", LoopErrorBackoff(base_seconds=poll),
+        )
         config = getattr(getattr(self, "bootstrap_agent", None), "config", None)
         slice_ms = getattr(config, "retention_scan_slice_ms", AgentConfig.retention_scan_slice_ms)
         deadline = time.monotonic() + slice_ms / 1000
@@ -1772,10 +1781,12 @@ class _RequestDispatcher:
         self._ready_index_waiting_on_contention = contention
         if contention:
             loop_health.note_loop_deferral(_READY_INDEX_SITE.loop)
-            return max(delay, contention_backoff.next_wait(LaneIdle(GATEWAY_REQUEST_POLL_INTERVAL_SECONDS)))
+            contention_backoff.record_failure("ready_index_contention")
+            jitter = 1.0 - random.random() * GATEWAY_IDLE_BACKOFF_JITTER_PERCENT / 100.0
+            return max(delay, poll, contention_backoff.delay() * jitter)
         if not deferred:
-            contention_backoff.reset()
-        cadence = GATEWAY_REQUEST_POLL_INTERVAL_SECONDS if incomplete else random.uniform(0.60, 0.80)
+            contention_backoff.record_success()
+        cadence = poll if incomplete else random.uniform(0.60, 0.80)
         if not delay and settled and not incomplete and not stale_names:
             return LaneIdle(cadence, max(0.0, settled[-1] - time.time()))
         return max(cadence, delay)
