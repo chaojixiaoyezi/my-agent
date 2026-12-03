@@ -14,7 +14,7 @@ import time
 import uuid
 import weakref
 from collections import OrderedDict
-from collections.abc import Callable
+from collections.abc import Callable, Iterator
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
@@ -25,7 +25,9 @@ from . import cache_freshness, text_file_window
 from .cache_freshness import cache_stat_signature
 from .fast_dataclass import fast_frozen
 from .nofollow_fs import (
+    NoFollowPathError,
     ensure_private_dir,
+    open_directory_beneath,
     open_private_lock_beneath_tightened,
     split_existing_anchor,
 )
@@ -1179,6 +1181,29 @@ def locked_json_path(path: Path, *, blocking: bool = True, birth_commit: Callabl
     if on_file_busy is not None:
         options["on_file_busy"] = on_file_busy
     with _locked_json_path(path, blocking=blocking, **options):
+        yield
+
+
+def directory_identity(root: Path, parts: tuple[str, ...]) -> tuple[int, int]:
+    """逐段打开现有目录并读取设备和 inode。"""
+    descriptor = open_directory_beneath(root, parts, require_dir_fd=True)
+    try:
+        info = os.fstat(descriptor)
+        return info.st_dev, info.st_ino
+    finally:
+        os.close(descriptor)
+
+
+@contextmanager
+def locked_rooted_json_path(root: Path, parts: tuple[str, ...]) -> Iterator[None]:
+    """使用既有 JSON 记录锁，需要时创建私有父目录。"""
+    parent_parts = parts[:-1]
+    ensure_private_dir(root)
+    ensure_private_dir(root.joinpath(*parent_parts), canonical_root=root)
+    before = directory_identity(root, parent_parts)
+    with locked_json_path(root.joinpath(*parts)):
+        if directory_identity(root, parent_parts) != before:
+            raise NoFollowPathError("JSON 记录加锁期间父目录身份发生变化")
         yield
 
 

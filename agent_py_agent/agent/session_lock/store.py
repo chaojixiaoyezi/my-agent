@@ -20,8 +20,8 @@ from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from ..common.json_io import locked_rooted_json_path
 from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
-from ..common.rooted_json_lock import locked_rooted_json_path
 
 logger = logging.getLogger(__name__)
 

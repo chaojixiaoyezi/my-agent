@@ -8,12 +8,12 @@ from contextlib import contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
+from ..common.json_io import directory_identity, locked_rooted_json_path
 from ..common.nofollow_fs import (
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
-from ..common.rooted_json_lock import directory_identity, locked_rooted_json_path
 from ..plugin_host.errors import HostAPIError
 from ..plugin_host.owner_context import reject_constant, unique_object, validate_local_user_id
 from .owner_resolver import OwnerIdentity, resolve_owner_home
