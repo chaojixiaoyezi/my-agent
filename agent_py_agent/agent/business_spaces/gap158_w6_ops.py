@@ -1,4 +1,4 @@
-"""管理员运维入口：共用 CLI 更新步骤、main 作业回执及既有有界维护通道。"""
+"""管理员运维入口：安装维护、main 作业回执及既有有界维护通道。"""
 from __future__ import annotations
 
 import errno
@@ -13,8 +13,7 @@ import time
 import uuid
 from pathlib import Path
 
-from agent_py_agent.cli import update
-
+from ..common import installation_maintenance
 from ..common.json_io import read_json_object_report
 from ..common.nofollow_fs import open_private_lock_beneath, split_existing_anchor
 from ..conversation.business_access import BusinessError
@@ -124,18 +123,13 @@ def _job_for(call, rows, job_id):
 
 
 def _git_preflight():
-    source = update.detect_install_source()
-    if source.kind != 'git' or source.repo is None:
-        raise BusinessError('STATE_CONFLICT', details={'reason': 'source_not_git', 'source': source.kind})
-    repo = Path(source.repo).resolve()
-    code, dirty = update._git(repo, ['status', '--porcelain'])
-    if code or dirty:
-        raise BusinessError('STATE_CONFLICT', details={
-            'reason': 'worktree_status_unavailable' if code else 'worktree_dirty'})
-    code, commit = update._git(repo, ['rev-parse', '--verify', 'HEAD'])
-    if code or re.fullmatch(r'[0-9a-fA-F]{40,64}', commit) is None:
-        raise BusinessError('STATE_CONFLICT', details={'reason': 'commit_unavailable'})
-    return repo, commit
+    try:
+        return installation_maintenance.preflight_git_update()
+    except installation_maintenance.UpdatePreflightError as exc:
+        details = {'reason': exc.reason}
+        if exc.source is not None:
+            details['source'] = exc.source
+        raise BusinessError('STATE_CONFLICT', details=details) from exc
 
 
 def _update_job(store, job_id, mutate):
@@ -205,10 +199,10 @@ def _run_update(call, store, job, lease):
 
         repo = Path(job['repo'])
         if job['operation'] == 'apply':
-            result = update.apply_update_steps(repo, pre_commit=job['pre_commit'],
+            result = installation_maintenance.apply_update_steps(repo, pre_commit=job['pre_commit'],
                 refuse_dirty=True, on_step=report)
         else:
-            result = update.rollback_update_steps(repo, job['pre_commit'], on_step=report)
+            result = installation_maintenance.rollback_update_steps(repo, job['pre_commit'], on_step=report)
         state = ('rolled_back' if job['operation'] == 'rollback' else 'succeeded') if result['returncode'] == 0 else 'failed'
 
         def finish(rows):
@@ -405,7 +399,7 @@ def handle_ops(call):
     _admin(call)
     _validate_params(call)
     if call.action == 'ops.update.check':
-        status = update.update_status()
+        status = installation_maintenance.update_status()
         return {key: status[key] for key in ('source', 'current', 'latest', 'update_available', 'dirty', 'notes')}
     if call.action in {'ops.update.apply', 'ops.update.rollback'}:
         return _queue_update(call)

@@ -8,6 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common import installation_maintenance as M
 from agent_py_agent.cli import update as U
 
 
@@ -53,7 +54,7 @@ def test_check_anchor_full_output_and_fake_git_order(monkeypatch, capsys, tmp_pa
         assert args == ['rev-list', '--count', 'HEAD..@{u}']
         return behind
 
-    monkeypatch.setattr(U, '_git', git)
+    monkeypatch.setattr(M, '_git', git)
     assert U.cmd_update(SimpleNamespace(check=True)) == rc
     assert capsys.readouterr().out == expected
     assert calls == [['rev-parse', '--short', 'HEAD'], ['fetch', '--quiet']] + (
@@ -87,8 +88,8 @@ def test_apply_anchor_full_output_and_fake_git_order(monkeypatch, capsys, tmp_pa
         calls.append(['pip', str(repo)])
         return pip
 
-    monkeypatch.setattr(U, '_git', git)
-    monkeypatch.setattr(U, '_pip_install_editable', install)
+    monkeypatch.setattr(M, '_git', git)
+    monkeypatch.setattr(M, '_pip_install_editable', install)
     assert U.cmd_update(SimpleNamespace(check=False)) == rc
     assert capsys.readouterr().out == f'当前: {tmp_path} @ aaa111\n拉取最新代码…\n' + tail.format(repo=tmp_path)
     expected = [['rev-parse', '--short', 'HEAD'], ['pull', '--ff-only']]
@@ -108,7 +109,7 @@ def test_non_git_and_offline_error_outputs_unchanged(monkeypatch, capsys, tmp_pa
     assert capsys.readouterr().out == '请指定存在的离线 .run 更新包。\n'
     package = tmp_path / 'bundle.run'
     package.write_text('offline fixture', encoding='utf-8')
-    monkeypatch.setattr(U.sys, 'executable', str(tmp_path / 'runtime' / 'bin' / 'python'))
+    monkeypatch.setattr(M.sys, 'executable', str(tmp_path / 'runtime' / 'bin' / 'python'))
     assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 1
     assert capsys.readouterr().out == '当前程序不是离线安装实例，请用 bash 新包.run --update 识别已有实例。\n'
 
@@ -117,15 +118,18 @@ def test_offline_marker_and_package_precedence_unchanged(monkeypatch, capsys, tm
     prefix = tmp_path / 'runtime'
     prefix.mkdir()
     executable = prefix / 'bin' / 'python'
-    monkeypatch.setattr(U.sys, 'executable', str(executable))
+    monkeypatch.setattr(M.sys, 'executable', str(executable))
     marker = prefix / '.my-agent-private-install.json'
     marker.write_text(json.dumps({'schema': 'wrong'}), encoding='utf-8')
     package = tmp_path / 'bundle.run'
     package.write_text('offline fixture', encoding='utf-8')
     assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 1
     assert capsys.readouterr().out == '当前离线安装标记不一致，未更新。\n'
+    marker.write_text('not-json', encoding='utf-8')
+    assert U.cmd_update(SimpleNamespace(check=True, package=package)) == 1
+    assert capsys.readouterr().out == '当前离线安装标记不一致，未更新。\n'
     marker.write_text(json.dumps({'schema': 'my-agent.private-release.v1',
-        'owner_uid': U.os.getuid(), 'prefix': str(prefix)}), encoding='utf-8')
+        'owner_uid': M.os.getuid(), 'prefix': str(prefix)}), encoding='utf-8')
 
     class Executed(Exception):
         pass
@@ -135,7 +139,7 @@ def test_offline_marker_and_package_precedence_unchanged(monkeypatch, capsys, tm
         assert argv == ['bash', str(package), '--update', '--prefix', str(prefix)]
         raise Executed()
 
-    monkeypatch.setattr(U.os, 'execvp', execute)
+    monkeypatch.setattr(M.os, 'execvp', execute)
     monkeypatch.setattr(U, 'detect_install_source', lambda: pytest.fail('离线包必须先于来源探测'))
     with pytest.raises(Executed):
         U.cmd_update(SimpleNamespace(check=True, package=package))
@@ -155,8 +159,8 @@ def test_structured_callbacks_preserve_immediate_cli_timing(monkeypatch, tmp_pat
         assert seen[-1]['step'] == 'pull'
         return 0, 'pip output'
 
-    monkeypatch.setattr(U, '_git', git)
-    monkeypatch.setattr(U, '_pip_install_editable', install)
+    monkeypatch.setattr(M, '_git', git)
+    monkeypatch.setattr(M, '_pip_install_editable', install)
     result = U.apply_update_steps(tmp_path, on_step=seen.append)
     assert result['returncode'] == 0
     assert result['steps'] == seen
@@ -165,7 +169,7 @@ def test_structured_callbacks_preserve_immediate_cli_timing(monkeypatch, tmp_pat
 
 
 def test_structured_rollback_rejects_options_without_running_git(monkeypatch, tmp_path):
-    monkeypatch.setattr(U, '_git', lambda repo, args: pytest.fail('非法提交不能到达 git'))
+    monkeypatch.setattr(M, '_git', lambda repo, args: pytest.fail('非法提交不能到达 git'))
     result = U.rollback_update_steps(tmp_path, '--hard')
     assert result['returncode'] == 1 and result['reason'] == 'invalid_pre_commit'
 
@@ -178,11 +182,11 @@ def test_install_detection_distinguishes_valid_offline_marker_from_pip_and_workt
     monkeypatch.setattr(agent_py_agent, '__file__', str(package / '__init__.py'))
     prefix = tmp_path / 'runtime'
     prefix.mkdir()
-    monkeypatch.setattr(U.sys, 'executable', str(prefix / 'bin' / 'python'))
+    monkeypatch.setattr(M.sys, 'executable', str(prefix / 'bin' / 'python'))
     assert U.detect_install_source() == U.InstallSource('pip', None)
     marker = prefix / '.my-agent-private-install.json'
     marker.write_text(json.dumps({'schema': 'my-agent.private-release.v1',
-        'owner_uid': U.os.getuid(), 'prefix': str(prefix)}), encoding='utf-8')
+        'owner_uid': M.os.getuid(), 'prefix': str(prefix)}), encoding='utf-8')
     assert U.detect_install_source() == U.InstallSource('offline', None)
     marker.write_text('not-json', encoding='utf-8')
     assert U.detect_install_source() == U.InstallSource('unknown', None)

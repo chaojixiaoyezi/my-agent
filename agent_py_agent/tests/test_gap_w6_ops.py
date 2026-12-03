@@ -15,6 +15,7 @@ import pytest
 
 from agent_py_agent.agent.business_spaces import gap158_w6_ops as O
 from agent_py_agent.agent.business_spaces.v13_store import v13_store_for
+from agent_py_agent.agent.common import installation_maintenance as U
 from agent_py_agent.agent.conversation.business_access import BusinessError
 from agent_py_agent.agent.gateway_parts import business_api_v13 as V
 from agent_py_agent.agent.gateway_parts.business_api import bind_business_context
@@ -23,7 +24,6 @@ from agent_py_agent.agent.plugin_host.errors import HostAPIError
 from agent_py_agent.agent.plugin_host.schemas import validate_object
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
-from agent_py_agent.cli import update as U
 
 
 def _shape(properties, required=None):
@@ -169,6 +169,9 @@ def test_real_git_check_apply_rollback_persisted_stream(case, checkout, monkeypa
     assert persisted['pre_commit'] == checkout.before
     assert persisted['lines'] == streamed['lines']
     assert store.owner_id == 'local/main'
+    preflight = [['status', '--porcelain'], ['rev-parse', '--verify', 'HEAD']]
+    assert commands[:5] == preflight * 2 + [['status', '--porcelain']]
+    assert not any(command[0] == 'fetch' for command in commands)
     rolled = _invoke(case, 'ops.update.rollback', {'job_id': accepted['job_id']})
     assert rolled['pre_commit'] == checkout.before
     assert _finish(case, rolled['job_id'])['state'] == 'rolled_back'

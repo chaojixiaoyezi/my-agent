@@ -13,6 +13,7 @@ from __future__ import annotations
 from argparse import Namespace
 from pathlib import Path
 
+from agent_py_agent.agent.common import installation_maintenance as M
 from agent_py_agent.cli import update as U
 
 
@@ -40,7 +41,7 @@ def test_check_update_no_upstream_is_honest(monkeypatch, capsys) -> None:
             return 128, "no upstream"  # 无上游 → 算不出 behind
         return 0, ""
 
-    monkeypatch.setattr(U, "_git", fake_git)
+    monkeypatch.setattr(M, "_git", fake_git)
     rc = U.cmd_update(Namespace(check=True))
     out = capsys.readouterr().out
     assert rc == 0 and "无法判断" in out  # ⭐ 诚实:不谎报"有更新可用"
@@ -48,7 +49,7 @@ def test_check_update_no_upstream_is_honest(monkeypatch, capsys) -> None:
 
 def test_check_update_up_to_date(monkeypatch, capsys) -> None:
     monkeypatch.setattr(U, "detect_install_source", lambda: U.InstallSource("git", Path("/tmp/x")))
-    monkeypatch.setattr(U, "_git", lambda repo, args: (0, "0" if args[0] == "rev-list" else "abc123"))
+    monkeypatch.setattr(M, "_git", lambda repo, args: (0, "0" if args[0] == "rev-list" else "abc123"))
     assert U.cmd_update(Namespace(check=True)) == 0
     assert "已是最新" in capsys.readouterr().out
 
@@ -63,7 +64,7 @@ def test_apply_update_pull_fail_returns_1(monkeypatch, capsys) -> None:
             return 1, "本地有改动"  # pull 失败
         return 0, ""
 
-    monkeypatch.setattr(U, "_git", fake_git)
+    monkeypatch.setattr(M, "_git", fake_git)
     rc = U.cmd_update(Namespace(check=False))
     assert rc == 1 and "git pull 失败" in capsys.readouterr().out
 
@@ -79,8 +80,8 @@ def test_apply_update_success_reports_before_after(monkeypatch, capsys) -> None:
             return 0, "Updated"
         return 0, ""
 
-    monkeypatch.setattr(U, "_git", fake_git)
-    monkeypatch.setattr(U, "_pip_install_editable", lambda repo: (0, "ok"))
+    monkeypatch.setattr(M, "_git", fake_git)
+    monkeypatch.setattr(M, "_pip_install_editable", lambda repo: (0, "ok"))
     rc = U.cmd_update(Namespace(check=False))
     out = capsys.readouterr().out
     assert rc == 0 and "aaa111 → bbb222" in out and "更新完成" in out
@@ -88,7 +89,7 @@ def test_apply_update_success_reports_before_after(monkeypatch, capsys) -> None:
 
 def test_apply_update_pip_fail_returns_1(monkeypatch, capsys) -> None:
     monkeypatch.setattr(U, "detect_install_source", lambda: U.InstallSource("git", Path("/tmp/x")))
-    monkeypatch.setattr(U, "_git", lambda repo, args: (0, "abc" if args[0] == "rev-parse" else ""))
-    monkeypatch.setattr(U, "_pip_install_editable", lambda repo: (1, "依赖装失败"))
+    monkeypatch.setattr(M, "_git", lambda repo, args: (0, "abc" if args[0] == "rev-parse" else ""))
+    monkeypatch.setattr(M, "_pip_install_editable", lambda repo: (1, "依赖装失败"))
     rc = U.cmd_update(Namespace(check=False))
     assert rc == 1 and "依赖刷新失败" in capsys.readouterr().out  # 代码更新了但依赖失败 → 报警

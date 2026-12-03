@@ -28,16 +28,16 @@ class LayerRule:
 
 
 LAYER_RULES = (
-    LayerRule("agent_py_agent.cli.", ("agent_py_agent.agent.memory_store", "agent_py_agent.agent.tooling", "agent_py_agent.agent.subagents")),
-    LayerRule("agent_py_agent.agent.agent_core.", ("agent_py_agent.cli", "agent_py_agent.agent.adapter")),
-    LayerRule("agent_py_agent.agent.subagents.", ("agent_py_agent.cli", "agent_py_agent.agent.agent_core", "agent_py_agent.agent.gateway_parts")),
-    LayerRule("agent_py_agent.agent.gateway_parts.", ("agent_py_agent.cli", "agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
-    LayerRule("agent_py_agent.agent.memory_store.", ("agent_py_agent.agent.memory_routing", "agent_py_agent.agent.memory_archive")),
-    LayerRule("agent_py_agent.agent.memory_routing.", ("agent_py_agent.agent.subagents", "agent_py_agent.agent.agent_core")),
-    LayerRule("agent_py_agent.agent.memory_archive.", ("agent_py_agent.agent.subagents", "agent_py_agent.agent.agent_core")),
-    LayerRule("agent_py_agent.agent.tooling.", ("agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
-    LayerRule("agent_py_agent.agent.adapter.", ("agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
-    LayerRule("agent_py_agent.agent.extensions.", ("agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
+    LayerRule("agent_py_agent.cli", ("agent_py_agent.agent.memory_store", "agent_py_agent.agent.tooling", "agent_py_agent.agent.subagents")),
+    LayerRule("agent_py_agent.agent.agent_core", ("agent_py_agent.cli", "agent_py_agent.agent.adapter")),
+    LayerRule("agent_py_agent.agent.subagents", ("agent_py_agent.cli", "agent_py_agent.agent.agent_core", "agent_py_agent.agent.gateway_parts")),
+    LayerRule("agent_py_agent.agent.gateway_parts", ("agent_py_agent.cli", "agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
+    LayerRule("agent_py_agent.agent.memory_store", ("agent_py_agent.agent.memory_routing", "agent_py_agent.agent.memory_archive")),
+    LayerRule("agent_py_agent.agent.memory_routing", ("agent_py_agent.agent.subagents", "agent_py_agent.agent.agent_core")),
+    LayerRule("agent_py_agent.agent.memory_archive", ("agent_py_agent.agent.subagents", "agent_py_agent.agent.agent_core")),
+    LayerRule("agent_py_agent.agent.tooling", ("agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
+    LayerRule("agent_py_agent.agent.adapter", ("agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
+    LayerRule("agent_py_agent.agent.extensions", ("agent_py_agent.agent.agent_core", "agent_py_agent.agent.subagents")),
 )
 
 # Exact historical debts from the pre-P1 codebase. The boundary is enforced as
@@ -84,18 +84,20 @@ class ImportBoundaryFinding:
 
 
 def check_import_boundaries(root: Path = ROOT) -> list[ImportBoundaryFinding]:
+    paths = _production_python_files(root)
+    modules = _module_index(root, paths)
     findings: list[ImportBoundaryFinding] = []
-    for path in _production_python_files(root):
-        findings.extend(_findings_for_file(root, path))
+    for path in paths:
+        findings.extend(_findings_for_file(root, path, modules))
     return sorted(findings, key=lambda item: (item.source, item.line, item.target))
 
 
-def _findings_for_file(root: Path, path: Path) -> list[ImportBoundaryFinding]:
+def _findings_for_file(root: Path, path: Path, modules: set[str]) -> list[ImportBoundaryFinding]:
     source = _module_name(root, path)
     if is_dev_only_module(source):
         return []
     findings: list[ImportBoundaryFinding] = []
-    for target, line in _imports_for(path, source):
+    for target, line in _imports_for(path, source, modules):
         code = _boundary_code(source, target)
         if code and (source, target) not in LEGACY_LAYER_EXCEPTIONS:
             findings.append(ImportBoundaryFinding(code, path.relative_to(root).as_posix(), target, line))
@@ -108,24 +110,44 @@ def _production_python_files(root: Path) -> list[Path]:
 
 
 def _module_name(root: Path, path: Path) -> str:
-    return ".".join(path.relative_to(root).with_suffix("").parts)
+    return ".".join(path.relative_to(root).with_suffix("").parts).removesuffix(".__init__")
 
 
-def _imports_for(path: Path, source_module: str) -> list[tuple[str, int]]:
+def _module_index(root: Path, paths: list[Path]) -> set[str]:
+    # 包及其子模块来自源码路径，无需导入被检查的代码。
+    package_root = root / "agent_py_agent"
+    modules: set[str] = set()
+    for path in (*paths, *package_root.glob("*.py")):
+        module = _module_name(root, path)
+        while module and module not in modules:
+            modules.add(module)
+            module = module.rpartition(".")[0]
+    if (package_root / "tests").is_dir():
+        modules.add("agent_py_agent.tests")
+    return modules
+
+
+def _imports_for(path: Path, source_module: str, modules: set[str]) -> list[tuple[str, int]]:
     tree = ast.parse(path.read_text(encoding="utf-8"), filename=str(path))
     imports: list[tuple[str, int]] = []
-    source_package = source_module.rsplit(".", 1)[0]
+    source_package = source_module if path.name == "__init__.py" else source_module.rpartition(".")[0]
     for node in ast.walk(tree):
-        imports.extend(_node_imports(node, source_package))
+        imports.extend(_node_imports(node, source_package, modules))
     return imports
 
 
-def _node_imports(node: ast.AST, source_package: str) -> list[tuple[str, int]]:
+def _node_imports(node: ast.AST, source_package: str, modules: set[str]) -> list[tuple[str, int]]:
     if isinstance(node, ast.Import):
         return [(alias.name, node.lineno) for alias in node.names]
     if isinstance(node, ast.ImportFrom):
-        target = _resolve_import_from(source_package, node)
-        return [(target, node.lineno)] if target else []
+        parent = _resolve_import_from(source_package, node)
+        if not parent:
+            return []
+        targets = set()
+        for alias in node.names:
+            candidate = f"{parent}.{alias.name}"
+            targets.add(candidate if candidate in modules else parent)
+        return [(target, node.lineno) for target in sorted(targets)]
     return []
 
 
@@ -141,18 +163,22 @@ def _resolve_import_from(source_package: str, node: ast.ImportFrom) -> str:
 
 
 def _boundary_code(source: str, target: str) -> str:
-    if target.startswith("agent_py_agent.tests") or target == "scripts" or target.startswith("scripts."):
+    if _in_package(target, "agent_py_agent.tests") or _in_package(target, "scripts"):
         return "PRODUCTION_IMPORTS_TEST_OR_SCRIPT"
     if is_dev_only_module(target):
         return "PRODUCTION_IMPORTS_DEV_HARNESS"
-    if source.startswith("agent_py_agent.agent.") and target.startswith("agent_py_agent.cli."):
+    if _in_package(source, "agent_py_agent.agent") and _in_package(target, "agent_py_agent.cli"):
         return "RUNTIME_IMPORTS_CLI"
     for rule in LAYER_RULES:
-        if not source.startswith(rule.source_prefix):
+        if not _in_package(source, rule.source_prefix):
             continue
-        if any(target == prefix or target.startswith(prefix + ".") for prefix in rule.forbidden_prefixes):
+        if any(_in_package(target, prefix) for prefix in rule.forbidden_prefixes):
             return "LAYER_BOUNDARY_FORBIDDEN"
     return ""
+
+
+def _in_package(module: str, package: str) -> bool:
+    return module == package or module.startswith(package + ".")
 
 
 def main(argv: list[str] | None = None) -> int:
