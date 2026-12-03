@@ -839,8 +839,17 @@ def test_same_operation_executing_claim_keeps_original_admission(native, monkeyp
     assert store._read(run_id, 'run.json')['concurrency_claim']['phase'] == 'released'
 
 
+def _sample_native_run(store, run_id):
+    # 检查器只读已稳定发表的版本，避开工作线程在同一运行锁内迁移 SQLite 的窗口。
+    try:
+        with store.execution_lock(run_id):
+            return store.load_run(run_id)
+    except workflow_run_store._RunBusy:
+        return None
+
+
 @pytest.mark.skipif(not concurrency_policy._supported(), reason='requires cross-process filesystem gate')
-def test_native_initial_202_rebinds_same_ticket_from_authenticated_replay(native, monkeypatch):  # noqa: F811
+def test_native_initial_202_rebinds_same_ticket_from_authenticated_replay(native):  # noqa: F811
     from concurrent.futures import ThreadPoolExecutor
 
     from agent_py_agent.agent.assets.descriptor import AssetDescriptor
@@ -874,17 +883,11 @@ def test_native_initial_202_rebinds_same_ticket_from_authenticated_replay(native
             [ticket] = _queue_tickets(agent)
             assert ticket['run_id'] == run_id
             scope = concurrency_policy._scope(home, 'workflow', 'b3-wire-flow', run_id)
-            original_alive = concurrency_policy._identity_live
-
-            # 原客户端经实际 Gateway 路由收到 202。定点注入其承办进程已死和内存回调丢失。
-            dead_identity = {**ticket['identity'], 'pid': 2147483647}
-            with concurrency_policy._gate(scope) as directory:
+            # 仅移除内存回调，原进程及其已签发的原票据保留，重放仍可绑定同一票。
+            with concurrency_policy._gate(scope):
                 arbiter = concurrency_policy._QUEUE_ARBITER
                 with arbiter._changed:
                     arbiter._tickets.pop(scope)
-                concurrency_policy._write_queue(directory, [{**ticket, 'identity': dead_identity}])
-            monkeypatch.setattr(concurrency_policy, '_identity_live',
-                                lambda item: False if item == dead_identity else original_alive(item))
 
             assert recover_local_queue_page(home, owner_id=agent.home_paths.owner_id)['deferred'] == 1
             queued_facts = store.load_workflow_snapshot(run_id)['_initial_queue']
@@ -893,19 +896,252 @@ def test_native_initial_202_rebinds_same_ticket_from_authenticated_replay(native
             other_source = ('model', owner, subject, channel)
             assert WorkflowEngine(home).recover_queued_workflow(run_id, queue_authority=other_source) is None
             assert store.load_run(run_id).status == 'queued'
-            replay_status, replay = call(native, 'workflows.run', request, idempotency_key=key)
-            assert (replay_status, replay['data']) == (202, accepted['data'])
+            deadline = time.monotonic() + 8
+            while True:
+                replay_status, replay = call(native, 'workflows.run', request, idempotency_key=key)
+                assert (replay_status, replay['data']) == (202, accepted['data'])
+                with arbiter._changed:
+                    if ticket['nonce'] in arbiter._tickets.get(scope, {}):
+                        break
+                # 取票使用非阻塞门；同键重放返回原受理，等原门离开后才断言新回调已绑定。
+                assert time.monotonic() < deadline
+                time.sleep(.02)
             assert store.load_run(run_id).status == 'queued'
         finally:
             release.set()
         holder.result(10)
     until = time.monotonic() + 10
-    while time.monotonic() < until and store.load_run(run_id).status == 'queued':
-        time.sleep(.02)
-    while time.monotonic() < until and store.load_run(run_id).status == 'running':
+    while time.monotonic() < until:
+        observed = _sample_native_run(store, run_id)
+        if observed is not None and observed.status not in {'queued', 'running'}:
+            break
         time.sleep(.02)
     finished = store.load_run(run_id)
     assert finished.status == 'succeeded', finished.to_dict()
     assert finished.steps[0].output_snapshot == {'value': 7}
     claim = store._read(run_id, 'run.json')['concurrency_claim']
     assert claim['record']['nonce'] == ticket['nonce']
+
+
+@pytest.mark.skipif(not concurrency_policy._supported(), reason='requires cross-process filesystem gate')
+@pytest.mark.parametrize('change',
+    ['none', 'credential', 'scope', 'cancel', 'nonce', 'signed-input', 'after-claim', 'agent-step'])
+def test_native_initial_202_cold_owner_maintenance(native, change, monkeypatch):  # noqa: F811
+    import subprocess
+    import sys
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.agent.assets.descriptor import AssetDescriptor
+    from agent_py_agent.agent.assets.script_store import ScriptStore
+    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_workflow_maintenance
+    from agent_py_agent.tests.test_business_v12_background_scheduling import add_echo_profile
+
+    server, agent = native
+    if change == 'agent-step':
+        agent.business_host_ports_enabled = True
+        add_echo_profile(agent)
+    _policy_ports(agent, 'queue')
+    home = agent.home_paths.owner_home_dir
+    ScriptStore(home).save_script(AssetDescriptor('calc', 'script', '冷接手回归'),
+        'printf \'%s\\n\' \'{"value":7}\'\n', entrypoint='run.sh', interpreter='sh')
+    space, other = _spaces(native, 'cold-wire')
+    flow_id = 'cold-wire-flow'
+    flow = _flow(flow_id, scope={'scope_mode': 'spaces', 'space_ids': [space]})
+    if change == 'agent-step':
+        flow['definition']['steps'] = [{'step_id': 'work', 'name': 'work', 'mode': 'agent_task',
+            'on_error': 'fail', 'config': {'instruction': 'Return the offline final result.'}}]
+    ok(native, 'workflows.create', flow, idempotency_key='cold-wire-flow-create')
+    store = WorkflowRunStore(home)
+    entered, release = threading.Event(), threading.Event()
+    callbacks, effects = [], []
+    received_claim, allow_worker = threading.Event(), threading.Event()
+    execute_start = WorkflowEngine._execute_frozen_start
+    run_script = workflow_engine.run_script_with_datasources
+
+    def observe_start(engine, run_id, definition, *, revalidate, expected_binding=None):
+        callbacks.append(run_id)
+        if change == 'after-claim' and len(callbacks) == 1:
+            received_claim.set()
+            assert allow_worker.wait(20)
+        return execute_start(engine, run_id, definition, revalidate=revalidate, expected_binding=expected_binding)
+
+    def observe_script(owner_home, script_id, inputs, **options):
+        effects.append(script_id)
+        return run_script(owner_home, script_id, inputs, **options)
+
+    monkeypatch.setattr(WorkflowEngine, '_execute_frozen_start', observe_start)
+    monkeypatch.setattr(workflow_engine, 'run_script_with_datasources', observe_script)
+
+    def hold():
+        entered.set()
+        assert release.wait(45)
+
+    child = """
+import json
+import sys
+from pathlib import Path
+from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.settings import AgentConfig
+from agent_py_agent.tests.test_business_v12_workflow_run_revalidation import _policy_ports, call
+
+root, workspace, space, change = sys.argv[1:]
+agent = SimpleAgent(AgentConfig(model_backend='echo', enable_tools=True, business_spaces_enabled=True,
+                               memory_path='memory.jsonl', my_agent_home=root), Path(workspace))
+if change == 'agent-step':
+    agent.business_host_ports_enabled = True
+_policy_ports(agent, 'queue')
+server = GatewayHTTPServer(0, gateway_paths_from_root(agent.home_paths.root / 'gateway'),
+                           params=GatewayHTTPServerParams(agent=agent))
+server.start()
+try:
+    status, receipt = call((server, agent), 'workflows.run',
+        {'workflow_ref': 'cold-wire-flow', 'space_id': space, 'inputs': {'value': 7}},
+        idempotency_key='cold-wire-run-original')
+    assert status == 202, (status, receipt)
+    receipts = [receipt]
+    if change == 'none':
+        status, receipt = call((server, agent), 'workflows.run',
+            {'workflow_ref': 'cold-wire-flow', 'space_id': space, 'inputs': {'value': 11}},
+            idempotency_key='cold-wire-next-original')
+        assert status == 202, (status, receipt)
+        receipts.append(receipt)
+    print(json.dumps({'wire_receipts': receipts}), flush=True)
+finally:
+    server.stop()
+"""
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        holder = pool.submit(concurrency_policy.dispatch, home, 'workflow', flow_id, 'holder', 'queue', hold)
+        try:
+            assert entered.wait(10)
+            flags = ['-B', '-S', *(['-X', 'gil=0'] if sys.abiflags.endswith('t') else [])]
+            finished = subprocess.run([sys.executable, *flags, '-c', child, str(agent.home_paths.root),
+                str(home / 'cold-child-workspace'), space, change], check=True, timeout=40, capture_output=True, text=True)
+            wire = next(json.loads(line)['wire_receipts'] for line in finished.stdout.splitlines()
+                        if line.startswith('{"wire_receipts":'))
+            run_id, *successors = [receipt['data']['workflow_run_id'] for receipt in wire]
+            scope = concurrency_policy._scope(home, 'workflow', flow_id, run_id)
+            with concurrency_policy._gate(scope) as directory:
+                original, *following = concurrency_policy._queue(scope, directory)
+                assert [ticket['run_id'] for ticket in (original, *following)] == [run_id, *successors]
+                assert concurrency_policy._identity_live(original['identity']) is False
+            assert store.load_run(run_id).status == 'queued'
+            if change == 'credential':
+                server._apply_local_credential('rotated-cold-test-credential', 'ok')
+            elif change == 'scope':
+                _set_scope(native, flow_id, {'scope_mode': 'spaces', 'space_ids': [other]}, 'cold-wire-scope-revoke')
+            elif change == 'cancel':
+                ok(native, 'workflow_runs.cancel', {'workflow_run_id': run_id},
+                   idempotency_key='cold-wire-cancel-original', expected_revision=store.load_run(run_id).revision)
+            elif change == 'nonce':
+                with concurrency_policy._gate(scope) as directory:
+                    concurrency_policy._write_queue(directory, [{**original, 'nonce': '1' * 32}])
+            elif change == 'signed-input':
+                with store.execution_lock(run_id):
+                    row = store._read(run_id, 'run.json')
+                    row['inputs']['value'] = 99
+                    store._commit_run_data(run_id, row)
+        finally:
+            release.set()
+        holder.result(10)
+
+    def tick():
+        return run_owner_workflow_maintenance(agent.home_paths, {}, now=time.time(), safe_to_delete=True,
+                                              config=agent.config)
+
+    # 两个维护者都从公开节拍进入，队列只允许同一原票领取和执行一次。
+    with ThreadPoolExecutor(max_workers=2) as pool:
+        receipts = [result.result(15) for result in (pool.submit(tick), pool.submit(tick))]
+    if all(receipt.get('partial') for receipt in receipts):
+        # 非阻塞门竞争保留续片。等其中一拍读到原票，避免把瞬时占位当作证据缺失。
+        deadline = time.monotonic() + 10
+        while receipts[-1].get('partial') and time.monotonic() < deadline:
+            time.sleep(.02)
+            receipts.append(tick())
+    if change == 'after-claim':
+        original_credential = server._local_client_credential
+        try:
+            assert received_claim.wait(10)
+            assert store._read(run_id, 'run.json')['concurrency_claim']['phase'] == 'executing'
+            server._apply_local_credential('rotated-cold-worker-credential', 'ok')
+        finally:
+            allow_worker.set()
+        deadline = time.monotonic() + 10
+        while time.monotonic() < deadline and store._read(run_id, 'run.json')['concurrency_claim']['phase'] != 'released':
+            time.sleep(.02)
+        assert store._read(run_id, 'run.json')['concurrency_claim']['phase'] == 'released'
+        assert store.load_run(run_id).status == 'queued' and not effects
+        with concurrency_policy._gate(scope) as directory:
+            assert concurrency_policy._queue(scope, directory) == [original]
+        server._apply_local_credential(original_credential, 'ok')
+        receipts.append(tick())
+
+    if change in {'none', 'scope', 'after-claim', 'agent-step'}:
+        deadline = time.monotonic() + 15
+        last_id = successors[-1] if successors else run_id
+        partial = any(receipt.get('partial') for receipt in receipts[-2:])
+        while time.monotonic() < deadline:
+            observed = _sample_native_run(store, last_id)
+            if observed is not None and observed.status not in {'queued', 'running'}:
+                break
+            time.sleep(.02)
+            if partial:
+                receipt = tick()
+                receipts.append(receipt)
+                partial = receipt.get('partial')
+    record = store.load_run(run_id)
+    if change in {'none', 'after-claim'}:
+        assert record.status == 'succeeded', (receipts, record.to_dict())
+        assert record.inputs == {'value': 7} and record.steps[0].output_snapshot == {'value': 7}
+        original_claim = store._read(run_id, 'run.json')['concurrency_claim']['record']
+        assert original_claim['nonce'] == original['nonce']
+        assert original_claim['identity'] != original['identity']
+        if successors:
+            [following] = successors
+            assert store.load_run(following).status == 'succeeded'
+            assert callbacks == [run_id, following] and effects == ['calc', 'calc']
+        else:
+            assert callbacks == [run_id, run_id] and effects == ['calc']
+    elif change == 'agent-step':
+        assert record.status == 'waiting_for_agent', (receipts, record.to_dict())
+        assert callbacks == [run_id] and not effects
+        step = record.steps[0]
+        assert step.escalation_result['submission_state'] == 'accepted'
+        submitted = agent.conversation_store.session_tasks.require(step.escalation_result['task_id'])
+        assert submitted.metadata['business_context']['owner_id'] == record.owner_id
+        assert submitted.metadata['business_context']['space_id'] == space
+        assert step.escalation_result['submission_key'] == (
+            f"workflow:{run_id}:work:{step.escalation_result['attempt_id']}")
+    else:
+        assert record.status == {'credential': 'queued', 'scope': 'skipped',
+                                 'cancel': 'cancelled', 'nonce': 'queued', 'signed-input': 'queued'}[change], (
+                                     receipts, record.to_dict())
+        assert record.effect_outcome == 'not_started' and record.steps[0].status == 'pending'
+        assert not callbacks and not effects
+        if change in {'credential', 'signed-input', 'nonce'}:
+            reason = ('original_ticket_or_submitter_exit_unconfirmed' if change == 'nonce'
+                      else 'original_host_proof_or_credential_changed')
+            assert any(receipt['queued_workflow'].get('deferred_reasons') == {reason: 1} for receipt in receipts)
+        if change == 'signed-input':
+            def refused_replay():
+                status, replay = call(native, 'workflows.run',
+                    {'workflow_ref': flow_id, 'space_id': space, 'inputs': {'value': 7}},
+                    idempotency_key='cold-wire-run-original')
+                assert (status, replay['data']['workflow_run_id']) == (202, run_id)
+                status, rejected = call(native, 'workflow_runs.resume', {'workflow_run_id': run_id},
+                    expected_revision=record.revision, idempotency_key='cold-wire-resume-original')
+                assert (status, rejected['error']['code'], rejected['effect_outcome']) == (
+                    403, 'BUSINESS_ACCESS_DENIED', 'not_started')
+
+            refused_replay()
+            with store.execution_lock(run_id):
+                row = store._read(run_id, 'run.json')
+                row['inputs']['value'] = 7
+                row['workflow_snapshot']['_initial_queue'].pop('host_proof')
+                store._commit_run_data(run_id, row)
+            refused_replay()
+            record = store.load_run(run_id)
+            assert not callbacks and not effects
+    settled = record.to_dict()
+    assert tick()['executed'] and store.load_run(run_id).to_dict() == settled

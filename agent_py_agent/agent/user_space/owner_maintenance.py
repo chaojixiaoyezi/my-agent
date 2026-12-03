@@ -416,7 +416,7 @@ def run_owner_retention_if_due(
             effects['local_store_fts_upgrade'] = projection
         effects['workflow_maintenance'] = run_owner_workflow_maintenance(home, previous, now=current,
             safe_to_delete=_retention_deletion_safe(retention),
-            service=workflow_service)
+            service=workflow_service, config=config)
         return _write_maintenance_result(state_path, retention, previous, current, effects)
 
 
@@ -431,13 +431,19 @@ def _partial_store_cursor(previous: dict[str, Any], key: str) -> dict | None:
 
 # LLM: 可信owner维护沿原节拍续跑持久化清理身份；保留安全门、owner核验及未知执行错误原抛，不开放公开恢复参数。
 # 函数用途: 在原保留门后恢复同一有界工作流清理片，普通错误隔离为覆盖未知。
-def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, service=None):
+def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, service=None, config=None):
     """沿原维护节拍调用W3同一有界批；引用覆盖未知由W3保留候选，不另开轮询器。"""
     if not safe_to_delete:
         return {'executed': False, 'reason': 'retention_not_safe'}
     index = home.owner_home_dir / 'data' / 'workflow_maintenance.json'
     if index.is_symlink() or (index.parent.exists() and index.parent.is_symlink()):
         return {'executed': False, 'reason': 'workflow_index_unavailable'}
+
+    def cold_recovery(record, definition):
+        from ..gateway_parts.business_api import recover_native_workflow_engine
+
+        return recover_native_workflow_engine(home, record, definition, config=config)
+
     if not index.is_file():
         run_index = index.with_name('workflow_run_index.sqlite3')
         if not run_index.is_file() or run_index.is_symlink():
@@ -445,9 +451,11 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
         from ..workflows.orphan_maintenance import recover_local_queue_page
 
         last_page = previous.get('workflow_maintenance', {}).get('queued_workflow', {})
-        queued = recover_local_queue_page(home.owner_home_dir, owner_id=home.owner_id, after=last_page.get('next_cursor'))
+        queued = recover_local_queue_page(home.owner_home_dir, owner_id=home.owner_id, after=last_page.get('next_cursor'),
+                                         cold_recovery=cold_recovery)
         return {'executed': True, 'queued_workflow': queued,
-                'partial': queued['next_cursor'] is not None or queued['coverage'] != 'complete'}
+                'partial': (queued['next_cursor'] is not None or queued['coverage'] != 'complete'
+                            or bool(queued.get('retry_pending')))}
     import hashlib
     import json
 
@@ -466,12 +474,14 @@ def run_owner_workflow_maintenance(home, previous, *, now, safe_to_delete, servi
     key = 'owner-maintenance-' + hashlib.sha256(json.dumps([home.owner_id,
         previous.get('last_attempt_at', 0)], sort_keys=True).encode()).hexdigest()[:40]
     try:
-        result = maintain_owner_workflows(service, actor=actor, idempotency_key=key, resume_inflight=True)
+        result = maintain_owner_workflows(service, actor=actor, idempotency_key=key, resume_inflight=True,
+                                          cold_recovery=cold_recovery)
         from ..workflows.reference_index import discovery_status
 
         discovery = discovery_status(service.store)
         queued = result.get('queued_workflow', {})
-        queue_partial = queued.get('next_cursor') is not None or queued.get('coverage', 'complete') != 'complete'
+        queue_partial = (queued.get('next_cursor') is not None or queued.get('coverage', 'complete') != 'complete'
+                         or bool(queued.get('retry_pending')))
         if discovery['complete']:
             return {'executed': True, **result, **({'partial': True} if queue_partial else {})}
         return {'executed': True, **result, 'reference_discovery': discovery,

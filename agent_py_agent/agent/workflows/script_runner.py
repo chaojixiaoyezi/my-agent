@@ -973,51 +973,59 @@ def _terminate(process, *, birth=None, deadline=None):
     """在同一有界预算内使用原 Popen 和出生身份终止原进程树。"""
     from ..tooling.process_registry import (
         capture_owned_process_birth,
-        observe_owned_posix_root,
         serialize_cleanup_receipt,
-        settle_owned_posix_orphan_group,
         terminate_process_tree,
     )
 
     deadline = deadline if deadline is not None else time.monotonic() + 0.5
-    if os.name == 'posix' and observe_owned_posix_root(process) is True:
-        confirmed, _ = settle_owned_posix_orphan_group(process, deadline)
-        return confirmed, None
+    # 自然退出时原 Popen 尚未回收，仍可按出生身份枚举原树。同组孤儿已退出不足以签发整树证明。
     if birth is None:
-        birth = capture_owned_process_birth(process.pid)
+        birth = capture_owned_process_birth(process.pid) if process.returncode is None else ''
     receipt = terminate_process_tree(process.pid, process, expected_birth_token=birth,
                                      grace_seconds=0, deadline=deadline)
     return receipt.confirmed and receipt.tree_observation_complete is True, serialize_cleanup_receipt(receipt)
 
 
-def _cleanup_process(process, *, birth=None):
-    """进程组仍可见、无法核验或直接子进程仍未回收时，保留原执行的未决回执。"""
+def _cleanup_process(process, *, birth=None, require_tree_coverage: bool = False):
+    """工作流要求完整树退出。仅负责原进程组的调用方可核验已回收组长的原组。"""
     deadline = time.monotonic() + 0.5
-    facts = {'pid': process.pid, 'birth_token': birth or ''}
+    group_only = not require_tree_coverage and os.name == 'posix' and process.returncode is not None
+    facts = {'pid': process.pid, 'birth_token': birth or '', 'tree_observation_complete': False}
     tree_confirmed = False
     group_gone = None
     try:
-        tree_confirmed, termination = _terminate(process, birth=birth, deadline=deadline)
-        facts['tree_observation_complete'] = bool(tree_confirmed or (
-            termination is not None and termination.get('tree_observation_complete') is True))
-        if termination is not None:
-            facts['termination'] = termination
-        process.wait(timeout=max(0.0, deadline - time.monotonic()))
-        if os.name == 'posix':
+        if group_only:
+            # 组长已经回收，组号可能复用。只观察组是否存在，不能再用它发送终止信号。
             group_gone = _script_group_gone(process.pid)
-            while group_gone is False and tree_confirmed and time.monotonic() < deadline:
-                time.sleep(min(0.005, max(0, deadline - time.monotonic())))
+            if group_gone is True:
+                return {}
+        else:
+            tree_confirmed, termination = _terminate(process, birth=birth, deadline=deadline)
+            if termination is not None:
+                facts['termination'] = termination
+                facts['tree_observation_complete'] = termination.get('tree_observation_complete') is True
+            process.wait(timeout=max(0.0, deadline - time.monotonic()))
+            if os.name == 'posix':
                 group_gone = _script_group_gone(process.pid)
+                while group_gone is False and tree_confirmed and time.monotonic() < deadline:
+                    time.sleep(min(0.005, max(0, deadline - time.monotonic())))
+                    group_gone = _script_group_gone(process.pid)
     except (OSError, ValueError, subprocess.SubprocessError) as exc:
         facts.update(exception_type=type(exc).__name__, errno=getattr(exc, 'errno', None),
                      message=str(exc))
     if ('exception_type' not in facts and process.returncode is not None
             and _script_exit_probe(process, facts, group_gone=group_gone)):
         return {}
-    facts.setdefault('message', '原进程树仍缺少完整退出证据')
+    if group_only:
+        facts.setdefault('message', '仍可观察到原组号' if group_gone is False else '无法核实原进程组退出')
+        next_action = '核实原进程组及本次操作副作用；不要向已回收组长的组号发送终止信号'
+    else:
+        facts.setdefault('message', '原进程树仍有实例或原进程组退出未核实' if facts['tree_observation_complete']
+                         else '未能完整枚举原进程树，无法核实所有后代退出')
+        next_action = '核实原进程树退出（含已脱离原组的后代）及本次操作副作用，证据不足时不要原样重试'
     return {**facts, 'error_code': 'SCRIPT_CLEANUP_ERROR', 'leader_exited': process.returncode is not None,
-            'group_cleanup_verified': False, 'group_gone': group_gone,
-            'effect_outcome': 'unknown', 'next_action': '核实原进程组退出和原操作效果后再决定是否继续'}
+            'group_cleanup_verified': False, 'group_gone': group_gone, 'effect_outcome': 'unknown',
+            'next_action': next_action}
 
 
 def _script_exit_probe(process, cleanup, *, group_gone=None):
@@ -1027,6 +1035,9 @@ def _script_exit_probe(process, cleanup, *, group_gone=None):
     if process.returncode is None and process.poll() is None:
         return False
     termination = cleanup.get('termination') or {}
+    # 组消失、已知实例已退出和空的未决列表都不能补回缺失的原树覆盖。
+    if termination.get('tree_observation_complete') is not True:
+        return False
     unresolved = {item['pid']: item['birth_token'] for item in termination.get('unresolved_instances', ())}
     if any(pid != process.pid and pid not in unresolved for pid in termination.get('unresolved_pids', ())):
         return False
@@ -1034,15 +1045,17 @@ def _script_exit_probe(process, cleanup, *, group_gone=None):
         return False
     if os.name == 'posix':
         return (_script_group_gone(process.pid) if group_gone is None else group_gone) is True
-    return cleanup.get('tree_observation_complete') is True
+    return True
 
 
 def _record_script_lease_exit(lease, process, cleanup):
     from ..tooling.process_registry import process_registry
 
-    if not cleanup or process is None:
+    if process is None or cleanup == {}:
         record_lease_process_exit(lease, process)
         return
+    if cleanup is None:
+        cleanup = {}
     # 未托管 CLI 也需要回收调用返回时仍存活的直接子进程。
     if process.returncode is None:
         try:
@@ -1075,7 +1088,7 @@ def _recheck_before_launch(cred_lease: ScriptCredentialLease | None, capture: di
 # LLM: 原始失败及清理事实写入调用方持有的 capture，输出读取或关闭异常也不能丢失硬失败。
 #   T7-03: spawn+轮询+进程组回收整段持有前台子进程准入名额（仅 Gateway 托管生效，CLI 立即放行且期限不变），
 #   排队时间计入脚本期限；排队耗尽期限按未启动的 SCRIPT_TIMEOUT 交回，排队中取消照常抛 ToolCancelled（未启动）；
-#   回收后按 process.poll() 确认退出再归还名额。Q-04：拿到名额后、Popen 之前先跑 capture 里的 prelaunch_check。
+#   树退出须有原树覆盖回执才归还名额。Q-04：拿到名额后、Popen 之前先跑 capture 里的 prelaunch_check。
 # 函数用途: 真正启动脚本并返回退出码、输出及超时或输出超限标记。
 def _execute(command, folder, environment, input_json, timeout, capture, *, cred_file=None, cred_redaction=None):
     # 连同数据源/守卫/继承环境与 argv 一起检查；不能截断环境或误报进程已启动。
@@ -1106,7 +1119,7 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                 timeout_seconds=timeout,
                 check_cancelled=raise_if_cancelled,
             ) as lease:
-                process, cleanup = None, {}
+                process, cleanup = None, None
                 try:
                     run_timeout = timeout if lease.state != 'active' else max(0.0, admission_deadline - time.monotonic())
                     if lease.state == 'active' and timeout > 0 and run_timeout <= 0:
@@ -1148,12 +1161,14 @@ def _execute(command, folder, environment, input_json, timeout, capture, *, cred
                         capture['error_code'] = error
                         if os.name == 'nt' and natural_exit:
                             # Windows 普通直执行的原名额只承载 Popen。本次没有发树终止命令或观察作业对象。
+                            cleanup = {}
                             capture['process_cleanup_observation'] = {
                                 'leader_exited': True, 'tree_reaped': False, 'tree_coverage': 'unverified',
                                 'code': 'SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED',
                             }
                         else:
-                            cleanup = _cleanup_process(process, birth=birth)
+                            cleanup = _cleanup_process(process, birth=birth, require_tree_coverage=True)
+                            capture['process_tree_reaped'] = cleanup == {}
                         capture.update(cleanup_error=cleanup, exit_code=process.returncode)
                         capture['timings']['execution_ms'] += (time.monotonic() - running) * 1000
                 finally:
@@ -2020,8 +2035,7 @@ class ScriptRunner:
                 effect_outcome='succeeded' if result.ok else str(result.effect_outcome or 'unknown'),
                 fd_closed=bool(capture.get('cred_fd_closed', True)),
                 scratch_cleaned=bool(capture.get('cred_scratch_cleaned', True)),
-                process_tree_reaped=bool(capture.get('started') and not cleanup
-                                         and exit_code is not None and not result.process_cleanup_observation),
+                process_tree_reaped=capture.get('process_tree_reaped') is True,
                 launch_id=launch_id,
             )
         if cancelled is not None:

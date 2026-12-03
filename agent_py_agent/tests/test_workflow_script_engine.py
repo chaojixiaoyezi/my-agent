@@ -1,6 +1,7 @@
 # LLM: 工作流引擎公开入口回归；使用真实临时脚本与隔离账本，不访问模型或外部服务。
 # 模块用途: 验证零模型快跑、异常恢复、技能分析与重启后的断点续跑。
 import json
+import os
 import time
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
@@ -679,6 +680,167 @@ def test_post_cleanup_io_failure_keeps_cleanup_hard_failure(tmp_path, monkeypatc
     assert contexts[0]['cleanup_error']['errno'] == errno.EPERM
     assert contexts[0]['execution_error']['errno'] == errno.EIO
     assert run.steps[0].escalation_result['cleanup_error']['group_cleanup_verified'] is False
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='需要原生 POSIX 进程树')
+@pytest.mark.parametrize('natural_exit', [False, True])
+@pytest.mark.parametrize('complete', [False, True])
+def test_script_tree_coverage_controls_admission_and_credential_receipt(tmp_path, monkeypatch, natural_exit, complete):
+    import sys
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.common import capacity_profile
+    from agent_py_agent.agent.common.subprocess_admission import (
+        SubprocessAdmissionGate,
+        SubprocessAdmissionTimeout,
+    )
+    from agent_py_agent.agent.tooling import process_registry as registry
+    from agent_py_agent.agent.workflows import script_runner as module
+
+    gate = SubprocessAdmissionGate(capacity=1)
+    monkeypatch.setattr(capacity_profile, 'is_gateway_hosted', lambda: True)
+    monkeypatch.setattr(module, 'global_subprocess_admission', lambda: gate)
+    # 由测试触发迟到探针，避免等待后台线程或留下永久轮询。
+    monkeypatch.setattr(gate, '_start_late_exit_reaper', lambda: None)
+    observe_tree = registry._fresh_process_tree_snapshot
+    observed = []
+
+    def tree_coverage(pid):
+        snapshot, verified = observe_tree(pid)
+        assert verified and snapshot.get(pid)
+        observed.append(pid)
+        return snapshot, complete
+
+    monkeypatch.setattr(registry, '_fresh_process_tree_snapshot', tree_coverage)
+    code = 'print(\'{"value": 7}\')' if natural_exit else 'import time; time.sleep(10)'
+
+    @contextmanager
+    def prepare(script_id, inputs, timeout, sources, network, *, capture):
+        yield {'io_contract': {}}, {}, ([sys.executable, '-B', '-S', '-c', code], tmp_path, {}, '{}', 5 if natural_exit else .1)
+
+    runner = ScriptRunner(tmp_path)
+    # 只替代凭据签发，进程执行、底层退出回执与凭据遥测都走真实入口。
+    runner._credential_lease = SimpleNamespace(credential_ref='', credential_use=None,
+                                               verify_before_attempt=lambda definition, material: None)
+    monkeypatch.setattr(runner, '_prepare', prepare)
+    result = runner.run_script('coverage', record_summary=False)
+    assert len(observed) >= 1 and module._script_group_gone(observed[0]) is True
+    assert result.exit_code is not None
+    telemetry = runner._last_credential_telemetry
+    assert telemetry['process_tree_reaped'] is complete
+    assert telemetry['cleanup_confirmed'] is complete
+    if complete:
+        assert result.ok is natural_exit
+        assert result.error_code == ('' if natural_exit else 'SCRIPT_TIMEOUT')
+        assert 'cleanup_error' not in result.escalation_context
+        assert gate.snapshot()['unconfirmed'] == 0
+        with gate.slot(owner_key='next', timeout_seconds=0) as lease:
+            assert lease.state == 'active'
+            lease.exit_confirmed = True
+        return
+
+    assert result.ok is False and result.effect_outcome == 'unknown'
+    assert result.error_code == ('SCRIPT_CLEANUP_ERROR' if natural_exit else 'SCRIPT_TIMEOUT')
+    cleanup = result.escalation_context['cleanup_error']
+    assert cleanup['error_code'] == 'SCRIPT_CLEANUP_ERROR' and cleanup['effect_outcome'] == 'unknown'
+    assert cleanup['leader_exited'] is True and cleanup['group_gone'] is True
+    assert cleanup['tree_observation_complete'] is False
+    receipt = cleanup['termination']
+    assert receipt['confirmed'] is False and receipt['unresolved_pids'] == []
+    assert receipt['tree_observation_complete'] is False
+    assert gate.snapshot()['unconfirmed'] == 1
+    lease, = gate._late_exit.values()
+    assert lease.exit_probe() is False
+    with pytest.raises(SubprocessAdmissionTimeout):
+        gate.acquire(owner_key='next', timeout_seconds=0)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX 组与实例退出证据')
+@pytest.mark.parametrize('coverage', [True, False, None])
+def test_script_late_probe_needs_complete_coverage_and_original_instances(monkeypatch, coverage):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.tooling import process_registry as registry
+    from agent_py_agent.agent.workflows import script_runner as module
+
+    process = SimpleNamespace(pid=70, returncode=None, poll=lambda: None)
+    lease = SimpleNamespace(exit_confirmed=True, exit_probe=None)
+    retained = []
+    group_gone = False
+    descendant_gone = False
+    monkeypatch.setattr(registry.process_registry, 'retain_child_reap', retained.append)
+    monkeypatch.setattr(module, '_script_group_gone', lambda pid: group_gone)
+    monkeypatch.setattr(registry, '_process_instance_terminated',
+                        lambda pid, birth: (pid, birth) == (71, 'original-birth') and descendant_gone)
+    receipt = {'unresolved_pids': [71], 'unresolved_instances': [{'pid': 71, 'birth_token': 'original-birth'}]}
+    if coverage is not None:
+        receipt['tree_observation_complete'] = coverage
+    cleanup = {'tree_observation_complete': coverage, 'termination': receipt}
+    module._record_script_lease_exit(lease, process, cleanup)
+    assert retained == [process]
+    assert lease.exit_confirmed is False and lease.exit_probe() is False
+    process.returncode = -9
+    descendant_gone = True
+    assert lease.exit_probe() is False
+    group_gone = True
+    descendant_gone = False
+    assert lease.exit_probe() is False
+    descendant_gone = True
+    assert lease.exit_probe() is (coverage is True)
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX 原组号观察')
+@pytest.mark.parametrize('group_gone', [True, False, None])
+def test_reaped_group_scope_observes_original_group_without_signalling(monkeypatch, group_gone):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.workflows import script_runner as module
+
+    process = SimpleNamespace(pid=70, returncode=0)
+    probes = []
+
+    def observe(pgid, signal):
+        probes.append((pgid, signal))
+        if group_gone is True:
+            raise ProcessLookupError
+        if group_gone is None:
+            raise PermissionError
+
+    def reject_termination(process, **_facts):
+        pytest.fail('不能向已回收组长的进程组发送终止信号')
+
+    monkeypatch.setattr(module.os, 'killpg', observe)
+    monkeypatch.setattr(module, '_terminate', reject_termination)
+    cleanup = module._cleanup_process(process)
+    assert probes == [(70, 0)]
+    if group_gone is True:
+        assert cleanup == {}
+    else:
+        assert cleanup['effect_outcome'] == 'unknown' and cleanup['leader_exited'] is True
+        assert cleanup['group_gone'] is group_gone and cleanup['tree_observation_complete'] is False
+
+
+@pytest.mark.skipif(os.name != 'posix', reason='需要 POSIX 原组号观察')
+@pytest.mark.parametrize('birth', [None, ''])
+def test_script_tree_scope_does_not_recapture_identity_after_leader_reap(monkeypatch, birth):
+    import subprocess
+    import sys
+
+    from agent_py_agent.agent.tooling import process_registry as registry
+    from agent_py_agent.agent.workflows import script_runner as module
+
+    def reject_new_birth(pid):
+        pytest.fail('已回收 Popen 的 PID 不能重新绑定出生身份')
+
+    monkeypatch.setattr(registry, 'capture_owned_process_birth', reject_new_birth)
+    with subprocess.Popen([sys.executable, '-B', '-S', '-c', 'pass'], start_new_session=True) as process:
+        assert process.wait(timeout=5) == 0
+        cleanup = module._cleanup_process(process, birth=birth, require_tree_coverage=True)
+
+    assert cleanup['group_gone'] is True and cleanup['tree_observation_complete'] is False
+    assert cleanup['termination']['method'] == 'identity_unavailable'
+    assert cleanup['error_code'] == 'SCRIPT_CLEANUP_ERROR' and cleanup['effect_outcome'] == 'unknown'
 
 
 # LLM: 策略错误必须在创建运行前拒绝，不能悄悄落入失败或升级路径。

@@ -167,6 +167,9 @@ class _Scan:
     touched: float = 0.0
     sweep_remaining: int | None = None
     unstable: bool = False
+    deferred_entries: OrderedDict = field(default_factory=OrderedDict)
+    directory_stamps: deque = field(default_factory=deque)
+    checking_capacity: bool = False
 
     def close(self):
         if self.cursor is not None:
@@ -245,6 +248,8 @@ def _state(call):
         scan.close()
         # 游标中断过，下一拍从新代继续；旧快照仍可读。
         scan.pending.clear()
+        scan.deferred_entries.clear()
+        scan.directory_stamps.clear()
         scan.sweep_remaining = 0
     owner = _owner_key(call)
     state = _owner_states.get(owner)
@@ -461,6 +466,8 @@ def _open_scan_directory(sub, scan):
         if not sub.identity:
             sub.identity = identity
         scan.pending.pop()
+        # 每个待打开的子目录都对应一个已计数条目，另有订阅根。
+        scan.directory_stamps.append((relative, stamp))
         scan.relative, scan.stamp, scan.listing = relative, stamp, listing
         scan.cursor = opening.pop_all()
         _open_scans[sub.sid] = scan
@@ -488,14 +495,36 @@ def _observe_entry(sub, scan, entry, changes):
         return
     signature = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns)
     previous = sub.signatures.get(path)
-    if previous is None and len(sub.entries) >= FS_WATCH_MAX_GENERATION_ENTRIES:
-        raise OverflowError('订阅快照容量已满')
     if previous is None or previous[0] != signature:
         row = {'path': path, 'kind': 'dir' if is_dir else 'file',
                'size': max(0, info.st_size), 'mtime_ns': max(0, info.st_mtime_ns)}
+        if previous is None and len(sub.entries) >= FS_WATCH_MAX_GENERATION_ENTRIES:
+            # 保留已发布的路径以供对账。暂存只收本代已枚举的路径，受 visited 的同一上限约束。
+            scan.deferred_entries[path] = (row, signature)
+            return
         sub.entries[path] = row
         changes.append({'op': 'created' if previous is None else 'modified', **row})
     sub.signatures[path] = (signature, scan.generation)
+
+
+def _confirm_scan_capacity(sub, scan, budget):
+    """枚举触顶后分片复核目录；跨父目录移动可能让同一批条目被计数两次。"""
+    if not scan.unstable:
+        for _ in range(min(budget, len(scan.directory_stamps))):
+            relative, expected = scan.directory_stamps.popleft()
+            try:
+                with _directory(sub, relative) as (fd, _):
+                    scan.unstable = _dir_stamp(fd) != expected
+            except (FileNotFoundError, NotADirectoryError):
+                scan.unstable = True
+            if scan.unstable:
+                break
+    if scan.unstable:
+        _close_scan(sub)
+        return False
+    if scan.directory_stamps:
+        return True
+    raise OverflowError('订阅目录扫描容量已满')
 
 
 def _scan(sub, changes):
@@ -505,6 +534,8 @@ def _scan(sub, changes):
         sub.scan = _Scan(sub.scan_generation)
     scan = sub.scan
     budget = FS_WATCH_MAX_ENTRIES_PER_SCAN
+    if scan.checking_capacity:
+        return _confirm_scan_capacity(sub, scan, budget)
     if scan.sweep_remaining is None:
         if scan.cursor is not None:
             _verify_scan_directory(sub, scan)
@@ -523,26 +554,39 @@ def _scan(sub, changes):
             budget -= 1
             scan.visited += 1
             if scan.visited > FS_WATCH_MAX_GENERATION_ENTRIES:
-                raise OverflowError('订阅目录扫描容量已满')
+                _close_cursor(sub, scan)
+                scan.checking_capacity = True
+                return _confirm_scan_capacity(sub, scan, min(budget, directories))
             _observe_entry(sub, scan, entry, changes)
         if scan.cursor is not None or scan.pending:
             if scan.cursor is not None:
                 scan.touched = time.monotonic()
                 _open_scans.move_to_end(sub.sid)
             return True
-        scan.sweep_remaining = 0 if scan.unstable else len(sub.entries)
-    if scan.sweep_remaining and budget:
+        if scan.unstable:
+            _close_scan(sub)
+            return False
+        scan.sweep_remaining = len(sub.entries)
+    if budget and (scan.sweep_remaining or scan.deferred_entries):
         # 清扫跨页时每拍重核原根；旧目录换身份后禁止发布删除。
         with _directory(sub):
-            for _ in range(min(budget, scan.sweep_remaining)):
+            sweep_count = min(budget, scan.sweep_remaining)
+            for _ in range(sweep_count):
                 path, row = sub.entries.popitem(last=False)
                 if sub.signatures[path][1] == scan.generation:
                     sub.entries[path] = row
                 else:
                     sub.signatures.pop(path)
                     changes.append({'op': 'deleted', 'path': path, 'kind': row['kind']})
-                scan.sweep_remaining -= 1
-    if scan.sweep_remaining:
+            scan.sweep_remaining -= sweep_count
+            budget -= sweep_count
+            # 清扫完只剩本代条目，与暂存路径合计不超过本代枚举上限。
+            for _ in range(min(budget, len(scan.deferred_entries))):
+                path, (row, signature) = scan.deferred_entries.popitem(last=False)
+                sub.entries[path] = row
+                sub.signatures[path] = (signature, scan.generation)
+                changes.append({'op': 'created', **row})
+    if scan.sweep_remaining or scan.deferred_entries:
         return True
     _close_scan(sub)
     return False

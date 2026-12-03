@@ -340,7 +340,7 @@ def _prune_queue(scope: _Scope, parent: int) -> list[dict[str, Any]]:
     return kept
 
 
-def recover_initial_ticket(owner_home, asset_id, run_id, callback):
+def recover_initial_ticket(owner_home, asset_id, run_id, callback, *, nonce=None, submitter=None, monitor_submitter=False):
     """新宿主只认原票据，新建回调也只能在原 FIFO 和原资产门下绑定。"""
     scope = _scope(owner_home, 'workflow', asset_id, run_id)
     if not _supported():
@@ -349,11 +349,22 @@ def recover_initial_ticket(owner_home, asset_id, run_id, callback):
         for position, ticket in enumerate(_prune_queue(scope, parent), 1):
             if ticket['run_id'] != run_id or ticket.get('initial_run') is not True:
                 continue
+            if (nonce is not None and ticket.get('nonce') != nonce
+                    or ticket.get('lifecycle') != 'workflow' or ticket.get('policy') != 'queue'
+                    or ticket.get('sealed_initial', False) is not (nonce is not None and submitter is not None)):
+                return None
             current = _self_identity()
-            if current is not None and (ticket.get('identity') == current
-                                       or _identity_live(ticket.get('identity')) is False):
+            original = ticket.get('identity')
+            if submitter is not None and original != submitter:
+                return None
+            live = True if original == current else _identity_live(original)
+            if monitor_submitter and (current is None or original == current or live is None):
+                return None
+            # 维护可观察已证实的外部提交者；取队首仍须核其退出，同进程回调沿原提交入口。
+            if callback is not None and current is not None and (original == current or live is False or monitor_submitter):
                 _QUEUE_ARBITER.add(scope, _QueuedCall(ticket, copy_context(), callback))
-            return {'status': 'queued', 'queue_position': position, 'run_id': run_id, 'workflow_run_id': run_id}
+            return {'status': 'queued', 'queue_position': position, 'run_id': run_id, 'workflow_run_id': run_id,
+                    **({'submitter_live': live} if monitor_submitter else {})}
     return None
 
 
@@ -884,6 +895,7 @@ def dispatch(
     operation_fingerprint=None,
     business_context=None,
     initial_run=False,
+    initial_nonce=None,
 ):
     if type(policy) is not str or policy not in ("allow", "skip_if_running", "queue"):
         return {"status": "skipped", "error_code": "INVALID_CONCURRENCY_POLICY"}
@@ -931,7 +943,7 @@ def dispatch(
                 return original
         ticket = {
             "schema": "workflow-concurrency-ticket.v1",
-            "nonce": uuid.uuid4().hex,
+            "nonce": initial_nonce or uuid.uuid4().hex,
             "run_id": run_id,
             "identity": identity,
         }
@@ -980,6 +992,8 @@ def dispatch(
                 return receipt
             if initial_run and _lifecycle is not None:
                 ticket['initial_run'] = True
+                if initial_nonce is not None:
+                    ticket['sealed_initial'] = True
             entries.append(ticket)
             position = len(entries)
             try:

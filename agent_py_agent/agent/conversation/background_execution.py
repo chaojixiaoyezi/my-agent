@@ -678,9 +678,11 @@ def _goal_tool_progress(agent, calls):
         if effect in {"mutating", "dangerous"}:
             executed_mutation = True
             continue
-        envelope = record.get("result_envelope")
-        progress = envelope.get("progress_observation") if isinstance(envelope, dict) else None
-        digest = progress.get("sha256") if isinstance(progress, dict) else None
+        envelope = record.get("tool_result_envelope")
+        progress = (envelope.get("progress_observation") if effect == "read_only"
+                    and record.get("handler_executed") is True and isinstance(envelope, dict) else None)
+        digest = progress.get("sha256") if isinstance(progress, dict) and type(progress.get("pending")) is bool else None
+        # 旧归档和没有宿主摘要的查询仍按归档正文哈希比较。
         output_hash = record.get("output_hash") or record.get("raw_output_sha256")
         digest = goal_read_observations([digest]) or goal_read_observations([output_hash])
         if not digest:
