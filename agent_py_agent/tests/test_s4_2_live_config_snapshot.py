@@ -203,6 +203,8 @@ def test_in_process_write_is_visible_immediately_on_another_and_same_thread(tmp_
                                    origin=changes.ChangeOrigin("model"))
     assert report["ok"], report
     # 时钟未推进：快照仍在时效界内，新值只能来自写入口返回前的同步发布。
+    assert config.memory_hook_enabled is False
+    assert other.memory_hook_enabled is False
     stats = _count_stats(monkeypatch, names=("s42-reader",))
     seen = {}
 
@@ -213,9 +215,8 @@ def test_in_process_write_is_visible_immediately_on_another_and_same_thread(tmp_
     thread = threading.Thread(target=reader, name="s42-reader")
     thread.start()
     thread.join(10)
-    assert seen == {"changed": frozenset({"memory_hook_enabled"}), "value": False}
-    live.refresh_live_switches(config)
-    assert config.memory_hook_enabled is False
+    assert seen == {"changed": frozenset(), "value": False}
+    assert live.refresh_live_switches(config) == frozenset()
     assert stats == [], f"进程内写入后读者不应再 stat：{stats}"
 
 
