@@ -899,7 +899,7 @@ def _remove_reconciled_archived_chunks(paths, request_id, row, chunks):
 
 def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_ms, resume_after='', deadline=None):
     """只从现有归档主键续读，按确切原终态持有原 inode 后逐个清退。"""
-    from ..io.readonly_sqlite import readonly_sqlite_connection
+    from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
     from .io import (
         gateway_lock_writers_drained,
         retire_gateway_turn_transition,
@@ -964,7 +964,10 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
         if len(entries) <= max_entries:
             result.update(complete=True, resume_after='')
     except (OSError, ValueError, sqlite3.DatabaseError, DataCorruptionError) as exc:
-        if isinstance(exc, BlockingIOError) and time.monotonic() >= deadline:
+        budget_expired = (isinstance(exc, BlockingIOError)
+                          or isinstance(exc, ProjectionReadUnavailableError)
+                          and exc.reason == 'projection_read_deadline')
+        if budget_expired and time.monotonic() >= deadline:
             return result
         result['errors'].append({'error_type': type(exc).__name__, 'reason': 'archived_turn_lock_proof_unavailable'})
         result['locator_unavailable'] = not loaded_locator

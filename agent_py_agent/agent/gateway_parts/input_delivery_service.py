@@ -1136,7 +1136,11 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
             summary["deferred_busy"] += 1
         return summary
     except (OSError, sqlite3.Error, ValueError, DataCorruptionError) as exc:
-        _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
+        if (isinstance(exc, ProjectionReadUnavailableError)
+                and exc.reason == "projection_read_deadline" and time_expired()):
+            summary["yielded"] = True
+        else:
+            _input_reconcile_stage_error(summary, "discovery", exc, effect="not_started")
         return summary
     finally:
         _receipt_consumer_ack.reset(token)
@@ -1231,7 +1235,10 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
                     raise
                 summary["yielded"] = True
             except ProjectionReadUnavailableError as exc:
-                _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
+                if exc.reason == "projection_read_deadline" and time_expired():
+                    summary["yielded"] = True
+                else:
+                    _input_reconcile_stage_error(summary, "quarantine_count", exc, effect="unknown")
     except BaseException as exc:
         pending_error = exc
         raise
