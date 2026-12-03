@@ -4929,9 +4929,61 @@ ERROR_CONTRACTS.update({
 })
 
 
+# 宿主回执中的来源、准确队列票据和执行体事实各自决定恢复动作。
+ERROR_CONTRACTS.update({
+    code: ErrorContract(code=code, category=category, retryable=retryable,
+                        recommended_action=action.value, recovery_hint=hint)
+    for code, category, retryable, action, hint in (
+        ("SKILL_LEARNING_CONFIG_UNAVAILABLE", "configuration", False, RecoveryAction.REPORT_BLOCKER,
+         "本次候选尚未入队。恢复该 owner 的配置读取后，按原候选 ID 重提。"),
+        ("SKILL_LEARNING_OBSERVE_ONLY", "configuration", False, RecoveryAction.REQUEST_USER_INPUT,
+         "已保存待结算的维护操作。核对原操作 ID 和阶段，用户切回自主维护后由宿主复核原版本。"),
+        ("SKILL_LEARNING_REQUEST_CORRUPT", "storage", False, RecoveryAction.MANUAL_REVIEW,
+         "学习请求键、候选版本或隔离记录校验失败。核对原 FIFO、完成回执和请求阶段，确认副作用后再恢复。"),
+        ("SKILL_PROPOSAL_INDEX_BUSY", "storage", True, RecoveryAction.RETRY_AFTER_BACKOFF,
+         "提案索引正被占用。本次查询尚未取得页面，退避后使用同一 owner 和游标重读。"),
+        ("SKILL_PROPOSAL_INDEX_WARMING", "storage", True, RecoveryAction.RETRY_AFTER_BACKOFF,
+         "提案索引正在建立。保留原查询游标，稍后重读同一页。"),
+        ("REVIEW_PENDING_BINDING_STALE", "state", False, RecoveryAction.CHANGE_STRATEGY,
+         "评审派工尚未开始。重新读取原工作流的当前步骤、候选版本和待评审绑定后再安排独立评审。"),
+        ("REVIEW_DISPATCH_CHILD_STATUS_UNKNOWN", "state", False, RecoveryAction.MANUAL_REVIEW,
+         "读取原派工操作及返回的子运行 ID，核实父子归属与终态，再决定是否继续派工。"),
+        ("REVIEW_DISPATCH_HISTORY_LIMIT", "state", False, RecoveryAction.MANUAL_REVIEW,
+         "派工历史达到本次检查上限。核对原操作链，在原任务下安排独立评审。"),
+        ("WORKFLOW_QUEUE_AUTHORIZATION_CHANGED", "permission", False, RecoveryAction.REPORT_BLOCKER,
+         "排队运行在启动前复核时已跳过。核对原运行的资源授权和启用状态后再决定是否发起新运行。"),
+        ("WORKFLOW_QUEUE_TICKET_UNCONFIRMED", "state", False, RecoveryAction.MANUAL_REVIEW,
+         "本次恢复未启动执行。核对原运行 ID、队列票据与持有者，再根据原队列状态处理。"),
+        ("WORKFLOW_QUEUE_START_EFFECT_UNCONFIRMED", "state", False, RecoveryAction.MANUAL_REVIEW,
+         "已排队运行缺少未启动或已结算证明。先核实原执行体和回执，避免重放已有副作用。"),
+        ("WORKFLOW_QUEUED_INITIAL_START_CANNOT_BE_REPLACED", "validation", False, RecoveryAction.CHANGE_STRATEGY,
+         "本次恢复未启动。初次排队项只接受冻结的原参数，按原运行和票据检查版本后恢复。"),
+        ("WORKFLOW_QUEUE_RECOVERY_UNAVAILABLE", "storage", False, RecoveryAction.MANUAL_REVIEW,
+         "该队列项已延后。核对原运行、准入回执及诊断记录后恢复原票据。"),
+        ("SCRIPT_WINDOWS_PROCESS_TREE_UNOBSERVED", "runtime", False, RecoveryAction.MANUAL_REVIEW,
+         "Windows 已观察到主进程退出。需要确认清理时，核对原租约及其子进程树后再释放资源。"),
+    )
+})
+
+
 # ---- learnpack "总结一下"（2026-10-06 3a）：独立块 ----
 # LLM: 只由 tooling/skill_summarize_tool 产生；改文案须同步 test_skill_summarize_tool。
 ERROR_CONTRACTS.update({
+    "SKILL_LEARNING_DISABLED": ErrorContract(
+        code="SKILL_LEARNING_DISABLED", category="configuration", retryable=False,
+        recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
+        recovery_hint="当前 owner 已关闭自学习。保留原请求，用户启用 enable_self_learning 后再处理。",
+    ),
+    "SKILL_PROPOSAL_SOURCE_UNREADABLE": ErrorContract(
+        code="SKILL_PROPOSAL_SOURCE_UNREADABLE", category="storage", retryable=False,
+        recommended_action=RecoveryAction.REPORT_BLOCKER.value,
+        recovery_hint="按原请求键核对隔离回执的原因、errno 和执行阶段，修复候选存储的读取条件后由队列复核原版本。",
+    ),
+    "SKILL_CARRIER_INELIGIBLE": ErrorContract(
+        code="SKILL_CARRIER_INELIGIBLE", category="policy", retryable=False,
+        recommended_action=RecoveryAction.CHANGE_STRATEGY.value,
+        recovery_hint="核对候选的有效状态、内容版本与可学习来源，依据当前合格候选重新发起请求。",
+    ),
     "SKILL_SUMMARIZE_DISABLED": ErrorContract(
         code="SKILL_SUMMARIZE_DISABLED", category="configuration", retryable=False,
         recommended_action=RecoveryAction.REQUEST_USER_INPUT.value,
@@ -9491,7 +9543,7 @@ ERROR_CONTRACTS.update({
         category='source',
         retryable=False,
         recommended_action=RecoveryAction.REPORT_BLOCKER.value,
-        recovery_hint='依赖组件、配置或上游服务当前不可用；请先检查配置与服务健康状态或换用可用路径，避免重复失败调用。',
+        recovery_hint='原候选记录缺失，请按候选 ID 和版本核对或恢复原记录，再继续处理这项请求。',
     ),
     'SKILL_PROPOSAL_STORAGE_LIMIT': ErrorContract(
         code='SKILL_PROPOSAL_STORAGE_LIMIT',

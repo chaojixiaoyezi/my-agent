@@ -267,12 +267,11 @@ class RequestProgressReader:
     def __init__(self, paths, request_id):
         from ..gateway_parts.paths import gateway_chunk_path
         from ..gateway_parts.progress_reader import SealedProgressSnapshot
-        from ..gateway_parts.stream_writer import watch_chunk_appends
 
         self._paths = paths
         self._request_id = request_id
         self._sealed = SealedProgressSnapshot()
-        self._appends = watch_chunk_appends(gateway_chunk_path(paths, request_id))
+        self._chunk_path = gateway_chunk_path(paths, request_id)
         self._stamp = None
         self._identity = None
         self._generation = None
@@ -301,6 +300,7 @@ class RequestProgressReader:
         raise _ProgressReadRace()
 
     def _read_window(self, source, offset, position):
+        from ..gateway_parts.progress_reader import progress_append_generation
         from ..gateway_parts.stream_writer import chunk_file_stamp
 
         sealed = isinstance(source, io.BytesIO)
@@ -318,11 +318,12 @@ class RequestProgressReader:
         ):
             raise HostAPIError("CURSOR_EXPIRED", 410)
 
-        generation = self._appends.generation(stamp) if identity is not None else None
         stable = stamp is not None and stamp == self._stamp
-        if not stable and size > self._observed_size and identity is not None and identity == self._identity:
-            prior_generation = self._generation or self._appends.generation(self._stamp)
-            stable = generation is not None and generation is prior_generation
+        generation = self._generation if stable else None
+        if not stable and identity is not None:
+            generation = progress_append_generation(self._chunk_path, stamp)
+            if size > self._observed_size and identity == self._identity:
+                stable = generation is not None and generation == self._generation
         if stable and position == self._position:
             prefix = self._prefix.copy()
             raw, start = self._raw, offset - self._page_start
@@ -348,9 +349,8 @@ class RequestProgressReader:
                 raise HostAPIError("CURSOR_EXPIRED", 410)
             after_stamp = chunk_file_stamp(source.fileno(), after)
             if (after.st_size, after.st_mtime_ns, after_stamp) != (size, info.st_mtime_ns, stamp):
-                before_generation = generation or self._appends.generation(stamp)
-                if (after.st_size <= size or before_generation is None
-                        or self._appends.generation(after_stamp) is not before_generation):
+                if (after.st_size <= size or generation is None
+                        or progress_append_generation(self._chunk_path, after_stamp) != generation):
                     raise _ProgressReadRace()
         if position.get("sha256", hashlib.sha256(b"").hexdigest()) != prefix.hexdigest():
             raise HostAPIError("CURSOR_EXPIRED", 410)

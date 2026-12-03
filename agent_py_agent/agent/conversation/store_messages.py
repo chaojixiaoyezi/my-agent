@@ -640,7 +640,7 @@ class MessageStore:
             manifest = recover_transcript_transition(path)
             _seal_torn_jsonl_tail(path)
             try:
-                existing = find_message_dedupe(path, key)
+                existing = find_message_dedupe(path, key, persist=True)
             except DataCorruptionError:
                 raise
             except Exception as exc:

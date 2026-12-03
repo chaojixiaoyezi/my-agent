@@ -1,6 +1,7 @@
 """记忆与 Skill 自学习五条生产路径的行为回归。"""
 from __future__ import annotations
 
+import errno
 import os
 import time
 from concurrent.futures import ThreadPoolExecutor
@@ -282,6 +283,56 @@ def test_corrupt_source_quarantines_key_keeps_candidate_and_recovers(tmp_path, m
     os.utime(candidates.path)
     assert ctx.service.run_pending().status == "skipped"
     assert len(ctx.backend.prompts) == 2 and ctx.store.quarantined_source(entry["request_key"]) is None
+
+
+def test_untraversable_source_parent_keeps_healthy_fifo_and_recovers(tmp_path, monkeypatch):
+    ctx = _runtime(tmp_path, _output("skip"), _output("skip"))
+    candidates = CandidateService(ctx.home.owner_memory_candidates_jsonl)
+    candidate = _observe(candidates)
+    [entry] = ctx.service.enqueue_lesson_candidates([candidate])["queued"]
+    key = entry["request_key"]
+    assert ctx.service.enqueue_from_finalize(_ctx("independent")) == "queued"
+    folder = candidates.path.parent
+    mode = folder.stat().st_mode
+    try:
+        with monkeypatch.context() as patch:
+            if os.name == "posix" and os.geteuid() != 0:
+                folder.chmod(0)
+            else:
+                from pathlib import Path
+                lstat = Path.lstat
+
+                def denied(path):
+                    if path.parent == folder:
+                        raise PermissionError(errno.EACCES, "source parent")
+                    return lstat(path)
+
+                def denied_source(*args, **kwargs):
+                    raise PermissionError(errno.EACCES, "source parent")
+
+                patch.setattr(Path, "lstat", denied)
+                patch.setattr(CandidateService, "get", denied_source)
+            for attempt in range(MAX_REQUEST_ATTEMPT_COUNT):
+                result = ctx.service.run_pending()
+                assert result.status == ("quarantined" if attempt + 1 == MAX_REQUEST_ATTEMPT_COUNT else "retry")
+                assert (result.code, result.request_key, result.source_errno, result.effect_outcome) == (
+                    proposals.CODE_SOURCE_UNREADABLE, key, errno.EACCES, "not_started")
+            receipt = ctx.store.quarantined_source(key)
+            assert (receipt["source_errno"], receipt["effect_outcome"]) == (errno.EACCES, "not_started")
+            assert not ctx.backend.prompts
+            assert ctx.service.run_pending().status == "skipped"
+            assert len(ctx.backend.prompts) == 1
+            cursor = ctx.store.quarantine_scan_cursor()
+            assert cursor["unresolved"] and all(
+                stamp["status"] == "unresolved" and stamp["errno"] == errno.EACCES for stamp in cursor["source_stamp"])
+            assert not ctx.service._quarantine_scan_due(ctx.service.settings)
+            assert ctx.service.run_pending().status == "idle"
+            assert ctx.store.quarantine_scan_cursor() == cursor
+    finally:
+        folder.chmod(mode)
+    result = ctx.service.run_pending()
+    assert (result.status, result.request_key) == ("skipped", key)
+    assert ctx.store.quarantined_source(key) is None and len(ctx.backend.prompts) == 2
 
 
 def test_quarantine_still_recovers_after_copy_before_fifo_discard(tmp_path, monkeypatch):

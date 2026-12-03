@@ -218,7 +218,7 @@ def test_recovery_selection_and_direct_parent_wait_isolate_pending_without_block
         capability_auto_sweep._reconcile_direct_parent_waits(agent)
 
 
-def test_reclaim_dead_running_runs_preserves_host_termination_veto_on_pending_sibling(tmp_path, monkeypatch):
+def test_reclaim_dead_running_runs_only_inspects_committed_sibling(tmp_path, monkeypatch):
     agent = _make_agent(tmp_path)
     manager = agent.subagents
     running = manager.create_run(goal="运行中", parent_id="root-r", root_id="root-r", depth=1, role="worker")
@@ -227,23 +227,16 @@ def test_reclaim_dead_running_runs_preserves_host_termination_veto_on_pending_si
     monkeypatch.setattr(manager.persistence, "_start_run_index_maintenance", lambda **_kw: None)
     manager.persistence.run_index.mark_pending(pending.id, task=pending)
 
-    host_check_called = []
-    monkeypatch.setattr(
-        capability_auto_sweep,
-        "_fully_stalled_source_host_pids",
-        lambda tasks: host_check_called.append(tasks) or {99999: "stalled"},
-    )
-    terminated = []
-    monkeypatch.setattr(
-        capability_auto_sweep,
-        "_terminate_fully_stalled_source_hosts",
-        lambda pids: terminated.append(pids) or {},
-    )
+    seen = []
+    decide = capability_auto_sweep.conversation_lifecycle_decisions
 
+    def observe(current_agent, tasks):
+        seen.extend(task.id for task in tasks)
+        return decide(current_agent, tasks)
+
+    monkeypatch.setattr(capability_auto_sweep, "conversation_lifecycle_decisions", observe)
     capability_auto_sweep._reclaim_dead_running_runs(agent)
-    # 有未提交兄弟时必须保持宿主查杀否决，绝不误杀共享宿主。
-    assert host_check_called == []
-    assert terminated == [{}]
+    assert seen == [running.id]
 
 
 def test_redispatch_provider_supply_failures_defers_only_pending_and_supervise_surfaces_summary(

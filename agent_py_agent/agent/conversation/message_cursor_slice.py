@@ -24,6 +24,7 @@ from .message_scan import (
     ColdSegmentObservation,
     MessageReadDeferred,
     TranscriptReader,
+    _pending_reads,
     _source_generation,
     cold_message_lookup,
     transcript_manifest,
@@ -79,6 +80,15 @@ class MessageReadAllowance:
             return False
         self.shared.atomic_used = self.atomic_granted = True
         return True
+
+
+class _FrontierBudget:
+    def __init__(self, budget, frontiers):
+        self.budget = budget
+        self.frontiers = frontiers
+
+    def __getattr__(self, name):
+        return getattr(self.budget, name)
 
 
 class _RecordOutsideBound(Exception):
@@ -213,7 +223,20 @@ def read_after_slice(path: Path, target: str, limit: int, budget: MessageScanBud
     if budget.exhausted():
         return MessageReadOutcome(partial=True, reason="slice_budget")
     key = (*cursor_key(path, target), 'bounded-locate' if locate_only else 'bounded-read')
-    saved = cursor_io._MESSAGE_CURSORS.get(key)
+    previous = _pending_reads.get(key)
+    frontiers = dict(previous[0]) if previous is not None else {}
+    saved = previous[1] if previous is not None else cursor_io._MESSAGE_CURSORS.get(key)
+    outcome = _read_after_slice(path, target, limit, _FrontierBudget(budget, frontiers),
+                                key=key, saved=saved, locate_only=locate_only)
+    state = None
+    if outcome.partial and not outcome.load_errors:
+        # prepared 只有新、旧两个证明；变化的清单不能留下逐代累积的摘要。
+        state = (dict(tuple(frontiers.items())[-2:]), outcome.continuation or saved)
+    _pending_reads.finish(key, previous, state)
+    return outcome
+
+
+def _read_after_slice(path, target, limit, budget, *, key, saved, locate_only):
     # Reader 跨片保留前缀核验进度；取得完整快照前不发布消息定位提示或推进消费 ID。
     try:
         reader = TranscriptReader(path, read_budget=budget)

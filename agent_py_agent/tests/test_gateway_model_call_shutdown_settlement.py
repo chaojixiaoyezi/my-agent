@@ -398,11 +398,7 @@ def test_runtime_error_report_names_host_stopping_with_structured_codes():
     assert runtime_error_report(unrelated)["category"] == "programmer_bug", "只认结构化异常，不从消息文本反推"
 
 
-def test_audit_source_rejected_at_admission_keeps_the_reason_and_is_not_redispatched(tmp_path, monkeypatch):
-    """sol2 复审 38d7c8615 的必须修（2026-10-02）：Audit 来源子代理还有工作时，结果归并把 FAILED/model_call_admission_closed
-    改成 PENDING 并清空失败类型，session 收尾随即 auto_start_orphan_run → auto_start_tasks 续派，绕过“停机后不自动重跑”，
-    停机原因也丢了。走真实分类、结果归并、session 收尾续派和自动派发入口，只截获最终启动副作用：关门后不再请求启动新 attempt，
-    run 保持 PENDING（重启后照常接续）并留着结构化停机原因。"""
+def test_child_rejected_at_admission_keeps_the_reason_and_is_not_redispatched(tmp_path, monkeypatch):
     from agent_py_agent.agent.agent_core.orchestration.background import (
         dispatch as background_dispatch,
     )
@@ -412,15 +408,13 @@ def test_audit_source_rejected_at_admission_keeps_the_reason_and_is_not_redispat
     from agent_py_agent.agent.subagents.manager import SubAgentManager
     from agent_py_agent.tests.test_dispatch_liveness_and_revive import (
         _agent,
-        _audit_source_binding_attributes,
         _make_child,
         _session,
     )
 
     manager = SubAgentManager(tmp_path / "subagents")
     session = {**_session(age_seconds=120.0), "attempt_id": "attempt-live-1"}
-    task = _make_child(manager, status="RUNNING", session=session,
-                       attributes=_audit_source_binding_attributes(audit_id="audit-1"))
+    task = _make_child(manager, status="RUNNING", session=session)
     agent, snapshots, started = _agent(tmp_path, manager), [], []
     agent._write_subagent_recovery_snapshot = lambda params: snapshots.append(params)
     agent.dispatch_subagents = lambda *_args, **_kwargs: None  # 让真实 auto_start_tasks 走得到启动边界
@@ -430,11 +424,11 @@ def test_audit_source_rejected_at_admission_keeps_the_reason_and_is_not_redispat
     _handle_subagent_run_failure(agent, SubagentRunFailureParams(
         task.id, "attempt-live-1", _admission_error(), SimpleNamespace(goal="整理来源"), "prompt"))
     loaded = manager.load(task.id)
-    assert (loaded.status, loaded.failure_type) == ("PENDING", "model_call_admission_closed"), "来源仍有工作：保持可接续，原因不丢"
+    assert (loaded.status, loaded.failure_type) == ("FAILED", "model_call_admission_closed")
     _continue_pending_run_after_session(agent, task.id, attempt_id="attempt-live-1")
 
     assert started == [], "关门后不再请求启动新 attempt"
-    assert manager.load(task.id).status == "PENDING"
+    assert manager.load(task.id).status == "FAILED"
 
 
 def test_auto_start_entry_refuses_new_runners_once_admission_closes(tmp_path, monkeypatch):
@@ -461,28 +455,6 @@ def test_auto_start_entry_refuses_new_runners_once_admission_closes(tmp_path, mo
         "blocked", "host_shutdown", [], [task.id])
     assert (refused["error_code"], refused["reason_code"]) == ("MODEL_CALL_ADMISSION_CLOSED", MODEL_CALL_INTERRUPTED_ERROR_CODE)
     assert manager.load(task.id).status == "PENDING"
-
-
-@pytest.mark.parametrize(("failure_type", "kept"), [
-    ("model_call_admission_closed", "model_call_admission_closed"),
-    ("host_shutdown_interrupted", "host_shutdown_interrupted"),
-    ("runner_error", ""),
-])
-def test_source_merge_keeps_only_the_shutdown_reason_when_it_turns_pending(tmp_path, failure_type, kept):
-    """结果归并规则：来源仍有工作时改回 PENDING 以便接续；停机准入拒绝的原因留着，其它失败类型照旧清空。"""
-    from agent_py_agent.agent.subagents.manager import SubAgentManager
-    from agent_py_agent.agent.subagents.runner_result_state import _apply_status_fields
-    from agent_py_agent.tests.test_dispatch_liveness_and_revive import (
-        _audit_source_binding_attributes,
-        _make_child,
-    )
-
-    manager = SubAgentManager(tmp_path / "subagents")
-    task = _make_child(manager, status="RUNNING", attributes=_audit_source_binding_attributes(audit_id="audit-1"))
-    _apply_status_fields(task, {"status": "FAILED", "verification_status": "UNVERIFIED", "failure_type": failure_type},
-                         SimpleNamespace(failure_type=""))
-
-    assert (task.status, task.failure_type) == ("PENDING", kept)
 
 
 def test_admission_error_lookup_follows_explicit_causes_only():

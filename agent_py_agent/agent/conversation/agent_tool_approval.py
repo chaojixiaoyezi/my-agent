@@ -686,7 +686,7 @@ def _wait_for_agent_tool_approval(
     mode_decision_provider = options.mode_decision_provider
     from ..gateway_parts.permission_bridge import approval_recheck_delay, approval_wait_wake
 
-    with approval_wait_wake(cancellation_token, handle.path, handle.path.parent / ".consumer.json") as wake:
+    with approval_wait_wake(cancellation_token, (handle.path, handle.path.parent / ".consumer.json")) as wake:
         while True:
             wake.clear()
             if _cancelled(cancellation_token):

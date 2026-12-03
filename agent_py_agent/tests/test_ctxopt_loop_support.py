@@ -7,7 +7,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core.runtime import loop_support
-from agent_py_agent.agent.conversation.authority import CONVERSATION_BACKGROUND_EVENT_REASON_ATTR
 from agent_py_agent.agent.conversation.background_tool_policy import (
     BACKGROUND_CONTINUATION_REQUIRED_TOOLS,
 )
@@ -71,7 +70,7 @@ def _loaded(monkeypatch, *, prompt="继续核对", source="cli", attrs=None, all
 @pytest.mark.parametrize("allowed", [None, sorted(BACKGROUND_CONTINUATION_REQUIRED_TOOLS)])
 def test_background_context_preloads_focused_tools_not_permission_ceiling(monkeypatch, allowed):
     loaded = _loaded(monkeypatch, source="background_main_agent", allowed=allowed,
-                     attrs={CONVERSATION_BACKGROUND_EVENT_REASON_ATTR: "scheduled_progress_report"})
+                     attrs={"background_wake_signal": {"reason": "scheduled_progress_report"}})
     # 7101c9fa2 起 list_tools 退役为 tool_search 的目录动作，后台预载只保留 tool_search。
     assert {"task_progress", "read_file", "read_artifact", "tool_search"} <= loaded
     assert "watch_stream" not in loaded and "package_build" not in loaded and "list_tools" not in loaded
@@ -80,7 +79,7 @@ def test_background_context_preloads_focused_tools_not_permission_ceiling(monkey
 
 def test_background_context_lifecycle_and_explicit_task_tools_are_preloaded(monkeypatch):
     loaded = _loaded(monkeypatch, source="background_main_agent", attrs={
-        CONVERSATION_BACKGROUND_EVENT_REASON_ATTR: "subagent_runner_finished",
+        "background_wake_signal": {"reason": "subagent_runner_finished"},
         "required_tool_names": ["custom_plugin"],
     })
     assert {"list_agents", "read_file", "custom_plugin"} <= loaded
@@ -174,7 +173,7 @@ def test_loop_support_preload_consumes_real_background_trigger_and_goal_attrs(tm
     params = _run_params(request.thread_id, request, agent, goal_context=goal_context)
     _, _, trigger = _background_model_inputs(request, task_objective=goal_context.task_objective, wake_prompt="继续")
     params = replace(params, turn_trigger=trigger)
-    assert CONVERSATION_BACKGROUND_EVENT_REASON_ATTR not in params.task_attributes
+    assert "conversation_background_event_reason" not in params.task_attributes
     if reason == "subagent_runner_finished":
         assert trigger.reason == reason and trigger.wake_signal_id == "wake-preload"
     else:
