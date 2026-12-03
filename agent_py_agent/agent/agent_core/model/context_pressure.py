@@ -45,6 +45,7 @@ from ..native_tool_protocol import (
 )
 from ..runtime.context_compactor import runtime_compact_policy
 from ..tool_request_projection import (
+    _UNRESOLVED_WIRE_OPTIONS,
     ToolLoopRequestProjection,
     bind_native_request_wire,
     compact_request_source_supported,
@@ -820,11 +821,13 @@ def _model_visible_context_components(
     return memo.evaluate(key, compute) if memo is not None else compute()
 
 
-def _estimate_visible_components(agent, params, prepared, fingerprint, **wire_options):
+def _estimate_visible_components(agent, params, prepared, fingerprint, *, request_options=_UNRESOLVED_WIRE_OPTIONS):
     projection, history, guidance, already_forwarded = prepared
     native = projection.messages is not None
     if native:
-        projection = _complete_live_wire_projection(agent, params, projection, history, already_forwarded, **wire_options)
+        projection = _complete_live_wire_projection(
+            agent, params, projection, history, already_forwarded, request_options=request_options,
+        )
     current, components = projected_model_context_components(
         projection, pending_runtime_guidance=guidance, media_token_reserve=media_token_reserve() if native else 0,
     )
@@ -838,15 +841,16 @@ def project_live_native_request(agent: object, params: object, prompt: str) -> T
                                           history, forwarded)
 
 
-def _complete_live_wire_projection(agent, params, projection, history, forwarded, **wire_options):
+def _complete_live_wire_projection(agent, params, projection, history, forwarded, *, request_options=_UNRESOLVED_WIRE_OPTIONS):
     from ..tool_ir_history import project_native_provider_messages
 
     messages = project_native_provider_messages(
         history, prior_messages=getattr(params, "provider_history_messages", None),
         tool_context=getattr(params, "tool_context", None), forwarded_guidance=forwarded, copy_prior=False,
     )
-    return bind_native_request_wire(agent, params, fast_replace(projection, messages=messages, wire_view=None),
-                                    **wire_options)
+    return bind_native_request_wire(
+        agent, params, fast_replace(projection, messages=messages, wire_view=None), request_options=request_options,
+    )
 
 
 def _model_visible_surface_fingerprint(agent: object, params: object | None, prompt: object) -> str:
