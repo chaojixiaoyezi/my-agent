@@ -9,10 +9,15 @@ import json
 # LLM: 调用方先限制字节大小，并自行校验根结构与版本；失败不记录正文或路径。
 # 函数用途: 读取唯一键、有限数值的 UTF-8 JSON，拒绝解析器的宽松扩展。
 def load_strict_json(content: bytes | str) -> object:
-    text = content.decode("utf-8") if isinstance(content, bytes) else content
-    value = json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    value = decode_strict_json(content)
     json.dumps(value, ensure_ascii=False, allow_nan=False).encode("utf-8")
     return value
+
+
+def decode_strict_json(content: bytes | str) -> object:
+    """按 UTF-8 解码，拒绝重复键和非标准数值字面量。"""
+    text = content.decode("utf-8") if isinstance(content, bytes) else content
+    return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
 
 
 # LLM: 同一字段不能用后出现的值覆盖已验证身份或提交标识；每层对象都执行检查。
