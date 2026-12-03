@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import http.client
 import json
+from contextlib import contextmanager
 from dataclasses import replace
 from types import SimpleNamespace
 
@@ -11,10 +12,11 @@ import pytest
 
 from agent_py_agent.agent.artifacts.registry import (
     ArtifactRegistration,
-    latest_artifact_records,
     register_artifact,
     register_observed_artifact,
 )
+from agent_py_agent.agent.common.directory_lock import locked_private_directory
+from agent_py_agent.agent.gateway_parts import business_upload_registry as uploads
 from agent_py_agent.agent.gateway_parts.business_host_ports import wire_business_host_ports
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.chat_client_context import (
@@ -163,12 +165,29 @@ def test_identical_uploads_keep_distinct_original_references(chain, same_space):
         assert register(client, other, a)['ok'] is False
 
 
-def append_upload_record(native, artifact, **changes):
-    root = native[1].home_paths.owner_home_dir / 'artifacts' / 'business'
-    record = replace(latest_artifact_records(root)[artifact['artifact_id']], **changes)
-    register_observed_artifact(ArtifactRegistration(root, record.path, artifact_id=record.artifact_id,
-        metadata=record.metadata, source=record.source, status=record.status),
-        observed_sha256=record.sha256, observed_size_bytes=record.size_bytes)
+@contextmanager
+def upload_publication(owner):
+    with locked_private_directory(owner, relative_parts=uploads._ROOT, lock_name='.business-artifacts.lock'):
+        with uploads.open_upload_registry(owner) as source:
+            assert source is not None and source.head is not None
+            yield uploads.UploadRegistryPublication(owner, source)
+
+
+def upload_registry_bytes(owner):
+    head = owner.joinpath(*uploads._HEAD)
+    segments = owner.joinpath(*uploads._SEGMENTS)
+    return {path: path.read_bytes() for path in (head, *segments.rglob('*.jsonl'))}
+
+
+def append_upload_record(owner, artifact, *, metadata_changes=None, **changes):
+    with upload_publication(owner) as publication:
+        original = uploads.lookup_business_upload(owner, artifact['artifact_id'], writer_locked=True).record
+        assert original is not None
+        record = replace(original, metadata={**original.metadata, **(metadata_changes or {})}, **changes)
+        root = owner.joinpath(*uploads._ROOT)
+        register_observed_artifact(ArtifactRegistration(root, record.path, artifact_id=record.artifact_id,
+            metadata=record.metadata, source=record.source, status=record.status),
+            observed_sha256=record.sha256, observed_size_bytes=record.size_bytes, publish_line=publication.publish)
 
 
 @pytest.mark.parametrize('case', ['owner', 'path', 'status', 'registry-missing', 'registry-malformed'])
@@ -176,19 +195,20 @@ def test_canonical_upload_facts_must_remain_valid(chain, case):
     native, client = chain
     sid = space(client)
     original = upload(native, sid)
-    root = native[1].home_paths.owner_home_dir / 'artifacts' / 'business'
-    registry = root / 'data' / 'artifacts' / 'registry.jsonl'
+    owner = native[1].home_paths.owner_home_dir
     if case == 'owner':
-        record = latest_artifact_records(root)[original['artifact_id']]
-        append_upload_record(native, original, metadata={**record.metadata, 'owner_id': 'other-owner'})
+        append_upload_record(owner, original, metadata_changes={'owner_id': 'other-owner'})
     elif case == 'path':
-        append_upload_record(native, original, path=str(root / 'other.blob'))
+        append_upload_record(owner, original, path=str(owner.joinpath(*uploads._ROOT, 'other.blob')))
     elif case == 'status':
-        append_upload_record(native, original, status='missing')
+        append_upload_record(owner, original, status='missing')
     elif case == 'registry-missing':
-        registry.unlink()
+        # 模拟完整登记丢失，保留正文以验证缺少权威登记时仍然拒绝。
+        registry_dir = owner.joinpath(*uploads._HEAD).parent
+        registry_dir.rename(registry_dir.with_name('artifacts-before-loss'))
     else:
-        registry.write_text('{invalid registry}\n')
+        with upload_publication(owner) as publication:
+            publication.publish(b'{invalid registry}\n')
     result = register(client, sid, original)
     status, code = (503, 'STORE_UNAVAILABLE') if case == 'registry-malformed' else (404, 'REFERENCE_NOT_FOUND')
     assert (result['ok'], result['http_status'], result['effect_outcome']) == (False, status, 'not_started'), result
@@ -199,13 +219,12 @@ def test_existing_content_based_version_resolves_without_rewriting(chain):
     native, client = chain
     sid = space(client)
     original = upload(native, sid)
-    root = native[1].home_paths.owner_home_dir / 'artifacts' / 'business'
-    record = latest_artifact_records(root)[original['artifact_id']]
+    owner = native[1].home_paths.owner_home_dir
     original['version_ref'] = 'version-' + original['content_sha256'][:40]
-    append_upload_record(native, original, metadata={**record.metadata, 'version_ref': original['version_ref']})
-    before = (root / 'data/artifacts/registry.jsonl').read_bytes()
+    append_upload_record(owner, original, metadata_changes={'version_ref': original['version_ref']})
+    before = upload_registry_bytes(owner)
     assert register(client, sid, original)['ok'] is True
-    assert (root / 'data/artifacts/registry.jsonl').read_bytes() == before
+    assert upload_registry_bytes(owner) == before
 
 
 def test_ambiguous_existing_versions_fail_closed(chain):
@@ -213,11 +232,10 @@ def test_ambiguous_existing_versions_fail_closed(chain):
     sid = space(client)
     a = upload(native, sid, 'acceptance-legacy-a')
     b = upload(native, sid, 'acceptance-legacy-b')
-    root = native[1].home_paths.owner_home_dir / 'artifacts' / 'business'
+    owner = native[1].home_paths.owner_home_dir
     for artifact in (a, b):
-        record = latest_artifact_records(root)[artifact['artifact_id']]
         artifact['version_ref'] = 'version-' + artifact['content_sha256'][:40]
-        append_upload_record(native, artifact, metadata={**record.metadata, 'version_ref': artifact['version_ref']})
+        append_upload_record(owner, artifact, metadata_changes={'version_ref': artifact['version_ref']})
     for artifact in (a, b):
         result = register(client, sid, artifact)
         assert result['ok'] is False and result['error']['code'] == 'REFERENCE_NOT_FOUND'
@@ -268,13 +286,12 @@ def test_registry_utf8_failure_is_storage_error_without_mutation(chain, action, 
     assert asset['ok'] is True
     second = upload(native, sid, 'acceptance-utf8-second', b'second uploaded bytes\n')
     root = native[1].home_paths.owner_home_dir
-    registry = root / 'artifacts/business/data/artifacts/registry.jsonl'
     catalog = root / 'data/business/catalog.json'
     before_catalog = catalog.read_bytes()
     if corrupt:
-        with registry.open('ab') as stream:
-            stream.write(b'\xff\n')
-    before_registry = registry.read_bytes()
+        with upload_publication(root) as publication:
+            publication.publish(b'\xff\n')
+    before_registry = upload_registry_bytes(root)
     if action == 'assets.register':
         result = register(client, sid, second)
     else:
@@ -282,7 +299,7 @@ def test_registry_utf8_failure_is_storage_error_without_mutation(chain, action, 
         result = invoke(client, action, {'space_id': sid, 'asset_id': asset['data']['asset_id'],
                         'artifact_ref': ref}, expected_revision=0)
     # 即使错误分类断言失败，也先核对拒绝没有改写账本或资产/版本事实。
-    assert registry.read_bytes() == before_registry
+    assert upload_registry_bytes(root) == before_registry
     if corrupt:
         assert catalog.read_bytes() == before_catalog
         assert (result['ok'], result['http_status'], result['effect_outcome']) == (
