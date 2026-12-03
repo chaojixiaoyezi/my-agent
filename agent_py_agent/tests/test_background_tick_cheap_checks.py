@@ -542,10 +542,13 @@ def _bad_job_store(root: Path) -> Path:
 
 
 def test_unified_path_keeps_healthy_runs_with_bad_job(tmp_path, projections) -> None:
-    """坏 job 时仍返回健康 waiting/queued，预约原数值错误不被缓存吞掉。"""
+    """保留坏计划原记录，正常读取已有运行并预约健康到期计划。"""
     root = tmp_path / "owner" / "scheduler"
     root.mkdir(parents=True)
-    _bad_job_store(root)
+    store_path = _bad_job_store(root)
+    before = store_path.read_bytes()
+    original = json.loads(before)
+    bad_job_id, = original["jobs"]
     repository = _repository(root)
 
     rows, errors = repository.waiting_runs(cheap_checks=False)
@@ -554,8 +557,19 @@ def test_unified_path_keeps_healthy_runs_with_bad_job(tmp_path, projections) -> 
     assert _wanting_ids(rows) == ["srun_wait"]
     queued = repository.queued_runs(now=1_501.0, cheap_checks=False)
     assert [row["run_id"] for row in queued] == ["srun_q"]
-    with pytest.raises(ValueError):
-        repository.reserve_due_runs(now=1_501.0, cheap_checks=False)
+    assert repository.reserve_due_runs(now=1_501.0, cheap_checks=False) == []
+    assert store_path.read_bytes() == before
+
+    healthy_job, _created = repository.create_job(SchedulerJobCreateRequest(
+        name="healthy-probe", prompt="tick", thread_id="thread-1",
+        schedule=build_schedule(kind="at", at=1_500.0, now=1_000.0), now=1_000.0,
+    ))
+    reserved = repository.reserve_due_runs(now=1_501.0, cheap_checks=False)
+
+    assert [row["job_id"] for row in reserved] == [healthy_job["job_id"]]
+    after = json.loads(store_path.read_bytes())
+    assert after["jobs"][bad_job_id] == original["jobs"][bad_job_id]
+    assert {run_id: after["runs"][run_id] for run_id in original["runs"]} == original["runs"]
 
 
 def test_unified_path_settles_finished_task_with_bad_job(tmp_path, projections) -> None:

@@ -9,14 +9,20 @@ import pytest
 from agent_py_agent.agent.backends.errors import ProviderConnectionError
 from agent_py_agent.agent.conversation import runtime as rt
 from agent_py_agent.agent.conversation.host_actor import HostActorError
+from agent_py_agent.agent.conversation.models import ObservationEvent
 from agent_py_agent.agent.runtime_errors import DataCorruptionError
 from agent_py_agent.agent.settings.model_profiles import ModelProfileError
 
 
 @pytest.fixture
 def observation_lane(monkeypatch):
-    observation = SimpleNamespace(
-        observation_id="obs-1", thread_id="thread-x", task_id="task-1",
+    observation = ObservationEvent(
+        observation_id="obs-1",
+        thread_id="thread-x",
+        event_type="observation",
+        summary="待后台处理的观察",
+        root_task_id="task-1",
+        requires_main_agent=True,
     )
     pending = [observation]
     handled = []
@@ -43,11 +49,6 @@ def observation_lane(monkeypatch):
         _supply_backoff=None,
         _recovery_guard=SimpleNamespace(block_for_task=lambda task_id: None),
     )
-    monkeypatch.setattr(
-        rt, "observations_by_thread_and_task",
-        lambda items: {("thread-x", "task-1"): list(items)} if items else {},
-    )
-    monkeypatch.setattr(rt, "_observation_waits_for_linked_wake", lambda *args: False)
     monkeypatch.setattr(rt, "consume_with_supply_guard", lambda backoff, thread_id, now, run: run())
     # 基线也可运行同一探针；缺少新增导入时仍要在第五次失败处证伪。
     monkeypatch.setattr(rt, "queue_host_notice", record_notice, raising=False)
