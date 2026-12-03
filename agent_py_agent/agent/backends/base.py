@@ -2,6 +2,7 @@
 # 模块用途: 保存冻结连接/并发选项、请求控制和统一响应，让运行时无需导入具体模型协议。
 from __future__ import annotations
 
+import builtins
 import hashlib
 from collections.abc import Callable
 from dataclasses import dataclass, field
@@ -190,9 +191,11 @@ class ProviderOffListToolRejected(ProviderRequestRejectedError):
     side_effect_state = "not_started"
 
     def __init__(self, tool_name: str, *, status_code: int = 400) -> None:
-        super().__init__("供应商拒绝了本次请求工具表外的调用，尚未执行。核对当前授权和待发现记录后加载原生定义。",
-                         status_code=status_code,
-                         details={"tool_name": tool_name, "side_effect_state": self.side_effect_state})
+        builtins.super(ProviderOffListToolRejected, self).__init__(
+            "供应商拒绝了本次请求工具表外的调用，尚未执行。核对当前授权和待发现记录后加载原生定义。",
+            status_code=status_code,
+            details={"tool_name": tool_name, "side_effect_state": self.side_effect_state},
+        )
         self.tool_name = tool_name
 
 

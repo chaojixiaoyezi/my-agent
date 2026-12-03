@@ -64,6 +64,10 @@
       "count": 1,
       "reason": "baseline-d9caa95af pending M14"
     },
+    "agent/agent_core/tool_model_generation.py::_reload_request_for_off_list_rejection::replace_on_fast_frozen": {
+      "count": 1,
+      "reason": "cold-path: replaces the request only after a typed pre-dispatch provider rejection, once per inline-discovered tool and only when capability refresh changes its parameters"
+    },
     "agent/agent_core/tool_model_generation.py::_request_budget_input_identity::json_dumps_default": {
       "count": 1,
       "reason": "baseline-d9caa95af pending M14"

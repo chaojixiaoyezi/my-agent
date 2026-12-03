@@ -3,12 +3,12 @@
 from __future__ import annotations
 
 from copy import deepcopy
-from dataclasses import dataclass, field, replace
+from dataclasses import dataclass, field
 from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any, Literal
 
 from ..backends.tool_protocol_adapter import tools_for_choice
-from ..common.fast_dataclass import fast_frozen, slot_setter
+from ..common.fast_dataclass import fast_frozen, fast_replace, slot_setter
 from ..prompting_parts.builder import (
     PromptBuildRequest,
     PromptRenderInput,
@@ -134,7 +134,7 @@ def bind_native_request_wire(
                          messages=projection.messages, request_options=request_options)
     except (ProviderModelCapabilityError, ProviderRequestShapeInvalidError, RequestBudgetExceeded):
         return projection
-    return replace(projection, wire_view=wire) if wire is not None else projection
+    return fast_replace(projection, wire_view=wire) if wire is not None else projection
 
 
 def isolate_model_candidate(agent, params, prepared: ToolLoopRequestInput):
@@ -149,11 +149,13 @@ def isolate_model_candidate(agent, params, prepared: ToolLoopRequestInput):
     if proof is not None:
         original = bind_native_request_wire(agent, params, project_tool_loop_request(prepared))
         verify_committed_compact_projection(agent, params, original)
-    return replace(params, tool_ir_history=deepcopy(params.tool_ir_history),
-                   provider_history_messages=deepcopy(params.provider_history_messages),
-                   tool_context=deepcopy(params.tool_context), loaded_tool_names=set(params.loaded_tool_names),
-                   live_archive_state=deepcopy(params.live_archive_state),
-                   _context_estimate_memo=ContextEstimateMemo(), _native_tools_memo={})
+    return fast_replace(
+        params, tool_ir_history=deepcopy(params.tool_ir_history),
+        provider_history_messages=deepcopy(params.provider_history_messages),
+        tool_context=deepcopy(params.tool_context), loaded_tool_names=set(params.loaded_tool_names),
+        live_archive_state=deepcopy(params.live_archive_state),
+        _context_estimate_memo=ContextEstimateMemo(), _native_tools_memo={},
+    )
 
 
 def prepare_adopted_model_request(agent, params, prepared: ToolLoopRequestInput):
@@ -168,12 +170,14 @@ def prepare_adopted_model_request(agent, params, prepared: ToolLoopRequestInput)
 
     protocol = select_tool_protocol(agent, run_id=params.run_id, request_id=params.request_id,
                                     runtime_snapshot=params.tool_runtime_snapshot)
-    candidate = replace(params, tool_protocol_snapshot=protocol)
+    candidate = fast_replace(params, tool_protocol_snapshot=protocol)
     surface = resolve_native_tool_surface(agent, candidate)
     tools = (surface.materialize() or None) if surface is not None else None
     choice = model_turn_tool_choice(candidate, tools)
-    request_input = replace(prepared, tool_protocol_snapshot=protocol, native_tools=tuple(tools or ()),
-                            tool_choice=choice, system_instruction=provider_system_instruction(agent.backend))
+    request_input = fast_replace(
+        prepared, tool_protocol_snapshot=protocol, native_tools=tuple(tools or ()),
+        tool_choice=choice, system_instruction=provider_system_instruction(agent.backend),
+    )
     projected, options = _project_candidate_wire(agent, candidate, request_input)
     rebind_committed_compact_projection(agent, candidate, projected, presentation=surface.presentation if surface else None)
     if projected.wire_view is not None:
