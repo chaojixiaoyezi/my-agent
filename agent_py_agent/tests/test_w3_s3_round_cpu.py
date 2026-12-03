@@ -9,7 +9,6 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.agent_core import native_tool_protocol
-from agent_py_agent.agent.backends import tool_schema
 from agent_py_agent.agent.conversation import ConversationStore
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.gateway_parts import business_api
@@ -20,6 +19,10 @@ from agent_py_agent.agent.tooling.models import (
     ToolRuntime,
     ToolRuntimePolicy,
     ToolRuntimeSnapshot,
+)
+from agent_py_agent.agent.tooling.runtime_contracts import (
+    ProviderToolCapability,
+    ToolProtocolSnapshot,
 )
 
 
@@ -53,22 +56,26 @@ def test_snapshot_spec_reads_reuse_the_construction_hash_check(monkeypatch):
 
 
 def _native_case(monkeypatch, specs):
-    conversions = []
-    original = tool_schema.tool_model_specs_to_anthropic_tools
+    conversions: list[ToolModelSpec] = []
+    original = native_tool_protocol.render_presented_tool
 
-    def counted(selected):
-        conversions.append(tuple(spec.name for spec in selected))
-        return original(selected)
+    def counted(spec, **kwargs):
+        conversions.append(spec)
+        return original(spec, **kwargs)
 
-    monkeypatch.setattr(tool_schema, "tool_model_specs_to_anthropic_tools", counted)
-    monkeypatch.setattr(native_tool_protocol, "native_tool_use_active", lambda params: True)
-    monkeypatch.setattr("agent_py_agent.agent.conversation.tool_discovery.seed_loop_discovery_order",
-                        lambda agent, params: None)
+    monkeypatch.setattr(native_tool_protocol, "render_presented_tool", counted)
     current = {"specs": list(specs)}
     registry = SimpleNamespace(model_visible_specs=lambda **kwargs: list(current["specs"]))
     agent = SimpleNamespace(tools=registry)
-    params = SimpleNamespace(tool_runtime_snapshot=object(), allowed_tools=None, live_archive_state={},
-                             _native_tools_memo={})
+    snapshot = _snapshot(*specs)
+    capability = ProviderToolCapability("test", "local://test", "test", False, True, "declared_test")
+    params = SimpleNamespace(
+        tool_runtime_snapshot=snapshot,
+        tool_protocol_snapshot=ToolProtocolSnapshot(snapshot.run_id, "native", capability),
+        allowed_tools=None,
+        live_archive_state={},
+        _native_tools_memo={},
+    )
     return agent, params, conversions, current
 
 
@@ -79,20 +86,22 @@ def test_native_tools_convert_once_per_request_for_the_same_specs(monkeypatch):
     for _ in range(5):
         again = native_tool_protocol.resolve_native_tools(agent, params)
         assert again == tools and again is not tools
-    assert conversions == [("alpha", "beta")]
+    assert conversions == [first, second]
     # 调用方改动返回值不回写缓存。
     tools[0]["input_schema"]["properties"].clear()
     assert native_tool_protocol.resolve_native_tools(agent, params)[0]["input_schema"]["properties"]
     # 换出新 spec 对象（快照重建、能力刷新、可见集合变化）时重新转换并重核。
-    current["specs"] = [first, _spec("beta")]
+    second_replacement = _spec("beta")
+    current["specs"] = [first, second_replacement]
     native_tool_protocol.resolve_native_tools(agent, params)
     current["specs"] = [first]
     native_tool_protocol.resolve_native_tools(agent, params)
-    assert conversions == [("alpha", "beta"), ("alpha", "beta"), ("alpha",)]
+    assert conversions == [first, second, first, second_replacement, first]
+    assert conversions[3] is second_replacement
     # 新的请求不共享缓存。
     fresh = SimpleNamespace(**{**vars(params), "_native_tools_memo": {}})
     native_tool_protocol.resolve_native_tools(agent, fresh)
-    assert len(conversions) == 4
+    assert conversions == [first, second, first, second_replacement, first, first]
 
 
 def test_unchanged_business_domain_tools_are_not_rebuilt_each_turn(tmp_path, monkeypatch):

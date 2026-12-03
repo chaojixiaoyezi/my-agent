@@ -788,6 +788,8 @@ def mock_task(tmp_path: Path) -> MagicMock:
     task.runner_attempts = 0
     task.runner_last_attempt_at = 0.0
     task.runner_last_error = ""
+    task.error_code = ""
+    task.error_details = {}
     task.runner_active_attempt_id = ""
     task.runner_abandoned_attempt_ids = []
     task.used_tools = []

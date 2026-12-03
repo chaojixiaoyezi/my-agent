@@ -124,6 +124,8 @@ def test_build_output_payload_basic(mock_task):
     assert payload["backend"] == "test-backend"
     assert payload["tool_rounds"] == 5
     assert "next_action" in payload
+    assert "error_code" not in payload
+    assert "error_details" not in payload
 
 def test_build_output_payload_with_blockers(mock_task):
     """测试带阻断因素的结果。"""
@@ -164,6 +166,8 @@ def test_build_runner_result_basic(mock_task):
     assert result.ok is True
     assert result.backend == "test-backend"
     assert result.tool_rounds == 3
+    assert result.error_code == ""
+    assert result.error_details == {}
 
 def test_build_runner_result_with_structured_output(mock_task):
     """测试带结构化输出的结果。"""
