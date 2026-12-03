@@ -2,6 +2,8 @@
 # 模块用途: 让 runner 在自己的进程里识别原执行轮已被停止，避免按共享 PID 杀掉其它任务。
 from __future__ import annotations
 
+from ..contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
+
 # 60TUI-W1：runner 停止事实探针借用 runtime.db 停放连接时用的开启方标签（S3-11a shared 键的一部分）。
 RUNNER_STOP_PROBE_SQLITE_OPENER = "runner_control.stop_probe"
 
@@ -42,7 +44,7 @@ def runner_attempt_cancelled(manager: object, run_id: str, attempt_id: str) -> b
     from .capability_updates import observe_capability_updates
     observe_capability_updates(manager, task)
     return (
-        task.status in {"CANCELLED", "ABANDONED", "TAKEN_OVER"}
+        task.status in SUBAGENT_HANDLED_TERMINAL_STATUSES
         or task_control_blocks_execution(task)
         or attempt_id in task.runner_abandoned_attempt_ids
         or bool(task.runner_active_attempt_id and task.runner_active_attempt_id != attempt_id)

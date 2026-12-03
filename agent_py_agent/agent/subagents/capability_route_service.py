@@ -17,6 +17,7 @@ from ..common.json_io import (
     append_private_text,
     write_private_text_file_atomic,
 )
+from ..contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 from ..runtime_errors import runtime_error_report
 from .capability_scope import (
     CapabilityPathScopeDecision,
@@ -701,10 +702,7 @@ def queue_capability_continuation(
             for item in (getattr(task, "capability_requests", None) or [])
         ):
             return {"status": "not_queued", "run_id": run_id, "reason": "requests_still_open"}
-        if task_status_in(
-            getattr(task, "status", ""),
-            {TaskStatus.CANCELLED.value, TaskStatus.ABANDONED.value, TaskStatus.TAKEN_OVER.value},
-        ):
+        if task_status_in(getattr(task, "status", ""), SUBAGENT_HANDLED_TERMINAL_STATUSES):
             return {"status": "not_queued", "run_id": run_id, "reason": "run_closed_by_control"}
         if task_control_blocks_execution(task):
             return {"status": "not_queued", "run_id": run_id, "reason": "run_paused_by_control"}

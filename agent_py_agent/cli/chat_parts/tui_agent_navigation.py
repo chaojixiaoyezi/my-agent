@@ -11,22 +11,11 @@ import threading
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 
+from ...agent.contracts.protocol_status import SUBAGENT_ENDED_STATUSES
 from ...agent.conversation.background_process_view import background_watch_rows
 from .tui_runtime import _BACKGROUND_TRANSCRIPT_SCHEMA as BACKGROUND_TRANSCRIPT_SCHEMA
 from .tui_runtime import TuiRuntime
 
-_TERMINAL_AGENT_STATUSES = frozenset(
-    {
-        "DONE",
-        "FAILED",
-        "BLOCKED",
-        "CHANNEL_ERROR",
-        "TIMEOUT",
-        "CANCELLED",
-        "ABANDONED",
-        "TAKEN_OVER",
-    }
-)
 _AGENT_STARTUP_NOTICE_KIND = "agent_startup"
 _ROW_SCALAR_FIELDS = frozenset(
     {
@@ -771,7 +760,7 @@ class TuiAgentNavigationState:
                 selected_run_id=self._selected_by_parent.get(page if listing else "bg:watch" if watching else active, ""),
                 expanded_goal_id=self._expanded_goal_id,
                 depth=len(self._path),
-                terminal=bool(active and status in _TERMINAL_AGENT_STATUSES),
+                terminal=bool(active and status in SUBAGENT_ENDED_STATUSES),
                 active_replaced_by_run_id=str(row.get("replaced_by_run_id") or "").strip(),
                 active_failure_label=str(row.get("failure_label") or "").strip(),
                 background_process_count=self._background_count,

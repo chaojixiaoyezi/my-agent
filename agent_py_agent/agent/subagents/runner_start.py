@@ -2,6 +2,7 @@
 # 模块用途: 预留后台执行轮，守住恢复计数与准确身份，坏账不产生pending或启动标记。
 from __future__ import annotations
 
+from ..contracts.protocol_status import SUBAGENT_RECOVERY_CLOSED_STATUSES
 from ..runtime_db.operations import RuntimeConflictError
 from .models import task_status_in
 from .process_control import background_start_record_stale, reclaim_background_start
@@ -30,7 +31,7 @@ def existing_runner_launch(
     task = manager.load(run_id)
     assert_runner_launch_root(task, root_id)
     record = (task.attributes or {}).get("background_start") or {}
-    if (task_status_in(task.status, {"DONE", "CANCELLED", "ABANDONED", "TAKEN_OVER"})
+    if (task_status_in(task.status, SUBAGENT_RECOVERY_CLOSED_STATUSES)
             or not record.get("launch_id") or record.get("status") not in {"launching", "running"}):
         return False
     if background_start_record_stale(task, record):

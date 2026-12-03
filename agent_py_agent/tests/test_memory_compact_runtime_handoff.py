@@ -103,10 +103,16 @@ def test_memory_compact_runtime_handoff_keeps_completed_alias_active(tmp_path: P
     assert "run-child-done" not in active_ids
 
 
-def test_memory_compact_runtime_handoff_does_not_keep_failed_terminal_active(tmp_path: Path) -> None:
+def test_memory_compact_runtime_handoff_distinguishes_terminal_from_blocked(tmp_path: Path) -> None:
     root = tmp_path / "workspace"
     write_compact_fixture(root)
-    for run_id, status in (("run-child-channel", "CHANNEL_ERROR"), ("run-child-timeout", "TIMEOUT")):
+    statuses = {
+        "run-child-channel": "CHANNEL_ERROR",
+        "run-child-timeout": "TIMEOUT",
+        "run-child-taken-over": "TAKEN_OVER",
+        "run-child-blocked": "BLOCKED",
+    }
+    for run_id, status in statuses.items():
         run_dir = root / "tasks" / "2026-06-01" / "run-compact" / "work" / "agents" / run_id
         run_dir.mkdir(parents=True, exist_ok=True)
         (run_dir / "canonical_state.json").write_text(
@@ -134,6 +140,8 @@ def test_memory_compact_runtime_handoff_does_not_keep_failed_terminal_active(tmp
 
     assert "run-child-channel" not in active_ids
     assert "run-child-timeout" not in active_ids
+    assert "run-child-taken-over" not in active_ids
+    assert "run-child-blocked" in active_ids
 
 
 def test_memory_compact_runtime_guidance_overrides_stale_progress_next_step(tmp_path: Path) -> None:

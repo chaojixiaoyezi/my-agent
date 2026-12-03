@@ -27,6 +27,7 @@ from functools import partial
 from pathlib import Path
 from typing import Any
 
+from ....contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 from ....observability import health_metrics
 from ....subagents import runner_completion_wake
 from ....subagents.capability_auto_grant import auto_grant_open_requests
@@ -1275,7 +1276,7 @@ def _close_runtime_terminal_runner_session(
         "completed"
         if task_status == "DONE"
         else "cancelled"
-        if task_status in {"CANCELLED", "ABANDONED", "TAKEN_OVER"}
+        if task_status in SUBAGENT_HANDLED_TERMINAL_STATUSES
         else "failed"
     )
     closed = dict(session)

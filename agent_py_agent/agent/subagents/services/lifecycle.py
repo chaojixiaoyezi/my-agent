@@ -13,6 +13,7 @@ import time
 from dataclasses import dataclass
 from typing import Any
 
+from ...contracts.protocol_status import SUBAGENT_HANDLED_TERMINAL_STATUSES
 from ...memory_routing import load_routes, match_routes, resolve_required_paths
 from ...runtime_db.operations import RuntimeConflictError
 from ...runtime_errors import runtime_error_report
@@ -488,7 +489,7 @@ class SubAgentLifecycleService:
             def apply(task):
                 assert_runner_launch_root(task, root_id)
                 previous = (task.attributes or {}).get("background_start") or {}
-                if task_status_in(task.status, {"CANCELLED", "ABANDONED", "TAKEN_OVER"}):
+                if task_status_in(task.status, SUBAGENT_HANDLED_TERMINAL_STATUSES):
                     raise RuntimeConflictError("任务已关闭，拒绝旧启动回执")
                 if task_control_blocks_execution(task):
                     raise RuntimeConflictError("任务已暂停或控制待生效，拒绝迟到启动回执")

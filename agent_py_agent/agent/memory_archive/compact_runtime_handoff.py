@@ -17,6 +17,7 @@ from pathlib import Path
 from typing import Any
 
 from ..common.nofollow_fs import read_bytes_snapshot_beneath, read_tail_snapshot_beneath
+from ..contracts.protocol_status import SUBAGENT_TERMINAL_STATUSES
 from ..subagents.models import TaskStatus, task_status_in, task_status_reason_code
 from .compact import ScopedActivityReader
 
@@ -362,16 +363,7 @@ def _agent_status_bucket(value: object) -> str:
 
 def _active_status(row: dict[str, Any]) -> bool:
     # Terminal child states stay in recent evidence but must not be resumed as active work.
-    inactive_statuses = frozenset({
-        TaskStatus.DONE.value,
-        TaskStatus.FAILED.value,
-        TaskStatus.TIMEOUT.value,
-        TaskStatus.CHANNEL_ERROR.value,
-        TaskStatus.CANCELLED.value,
-        TaskStatus.ABANDONED.value,
-        TaskStatus.TAKEN_OVER.value,
-    })
-    return not task_status_in(row.get("status"), inactive_statuses)
+    return not task_status_in(row.get("status"), SUBAGENT_TERMINAL_STATUSES)
 
 
 def _short_guidance(row: dict[str, Any]) -> dict[str, Any]:

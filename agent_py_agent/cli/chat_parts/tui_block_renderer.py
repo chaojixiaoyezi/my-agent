@@ -90,18 +90,6 @@ INPUT_RECEIPT_EXPANDED_ITEM_COUNT = 4
 # 折叠的 todo 列表最多展开 4 项
 TODO_COLLAPSED_MAX_ITEM_COUNT = 4
 TERMINAL_RENDER_PHASES = frozenset({"completed", "failed", "interrupted"})
-FOCUSED_AGENT_TERMINAL_STATUSES = frozenset(
-    {
-        "DONE",
-        "FAILED",
-        "BLOCKED",
-        "CHANNEL_ERROR",
-        "TIMEOUT",
-        "CANCELLED",
-        "ABANDONED",
-        "TAKEN_OVER",
-    }
-)
 SPINNER_GLYPHS = ("✻", "✢", "✶")
 SPINNER_WORDS = (
     "Working",
@@ -3149,7 +3137,7 @@ def _render_pending_steers(
         return ()
     child_terminal = bool(
         context.focused_agent_run_id
-        and context.focused_agent_status in FOCUSED_AGENT_TERMINAL_STATUSES
+        and context.focused_agent_status in SUBAGENT_ENDED_STATUSES
     )
     queued = tuple(item for item in pending_steers if item.state != "submitted")
     submitted = tuple(item for item in pending_steers if item.state == "submitted")
@@ -3204,7 +3192,7 @@ def _render_compact_input_receipts(
         return ()
     child_terminal = bool(
         context.focused_agent_run_id
-        and context.focused_agent_status in FOCUSED_AGENT_TERMINAL_STATUSES
+        and context.focused_agent_status in SUBAGENT_ENDED_STATUSES
     )
     lines: list[FormattedLine] = []
 
