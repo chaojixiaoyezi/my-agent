@@ -14,12 +14,15 @@ import uuid
 from collections.abc import Callable, Sequence
 from contextlib import ExitStack, contextmanager
 from dataclasses import dataclass, field
+from itertools import islice
 from pathlib import Path
+from typing import Literal
 
 from ..backends.provider_backoff import (
     PROVIDER_HALF_OPEN_POLL_SECONDS,
     provider_backoff_active_routes,
 )
+from ..io.sqlite_connection import sqlite_error_details
 from .recovery_pending_index import (
     ProjectionReadUnavailableError,
     directory_page,
@@ -47,15 +50,24 @@ from .request_ready_schema import (
 _log = logging.getLogger(__name__)
 # 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
+# 一个有截止时间的切片为每个来源留位置，候选合并后装入一个短写批次。
+_READY_TIMED_PAGE = 4
+_READY_WRITE_BATCH = 16
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
 # S4-5d：本进程就绪索引留下脏行（确认失败、搬运没登记上）时的唤醒钩子，按待派发目录登记；维护车道空载退避时靠它立即醒来。
 _DIRTY_WAKERS: dict[str, tuple[Callable[[], None], ...]] = {}
 _DIRTY_WAKERS_LOCK = threading.Lock()
 # R5-F04：跨重排浪潮合并就绪索引通知，避免每次重排逐行争抢 request-ready.sqlite3 写锁。
 _COALESCED_LOCK = threading.Lock()
-_COALESCED_NAMES: dict[str, dict[str, None]] = {}
+_COALESCED_NAMES: dict[str, dict[str, _ReadyHint]] = {}
 _COALESCED_WAKE_PENDING: set[str] = set()
 _COALESCE_SCOPE = threading.local()
+
+
+@dataclass(frozen=True, eq=False)
+class _ReadyHint:
+    retry_publication: bool = False
+    retry_admission: bool = False
 
 
 def _has_ready_waker(inbox: Path) -> bool:
@@ -88,16 +100,23 @@ def _record_in_coalesce_scope(inbox: Path, name: str) -> bool:
 
 # 函数用途: 登记一批待合并对账的重排文件名，整波只唤醒就绪索引维护车道一次。
 def enqueue_coalesced_ready_names(inbox: Path, names: Sequence[str], *, wake: bool = True) -> bool:
+    valid = {name: _ReadyHint() for name in names
+             if isinstance(name, str) and name.endswith(".json") and _valid_leaf(name)}
+    return _enqueue_ready_hints(inbox, valid, wake=wake)
+
+
+def _enqueue_ready_hints(inbox: Path, hints: dict[str, _ReadyHint], *, wake: bool = False) -> bool:
     key = str(Path(inbox))
     should_wake = False
-    added = False
     with _COALESCED_LOCK:
         bucket = _COALESCED_NAMES.setdefault(key, {})
-        for name in names:
-            if isinstance(name, str) and name.endswith(".json") and _valid_leaf(name):
-                if len(bucket) < _PAGE * 8:
-                    bucket[name] = None
-                added = True
+        for name, hint in hints.items():
+            previous = bucket.get(name)
+            if previous is not None:
+                hint = _ReadyHint(hint.retry_publication or previous.retry_publication,
+                                  hint.retry_admission or previous.retry_admission)
+            if previous is not None or len(bucket) < _PAGE * 8:
+                bucket[name] = hint
         if not bucket:
             _COALESCED_NAMES.pop(key, None)
             _COALESCED_WAKE_PENDING.discard(key)
@@ -106,29 +125,34 @@ def enqueue_coalesced_ready_names(inbox: Path, names: Sequence[str], *, wake: bo
             should_wake = True
     if should_wake:
         _wake_ready_dirty(inbox)
-    return added
+    return bool(hints)
 
 
 # 函数用途: 窥视一批待合并对账的文件名（不提前移除，遵守 PAT-HITS-01 防失败丢件）。
 def _peek_coalesced_ready_names(inbox: Path, *, limit: int = _PAGE) -> tuple[str, ...]:
+    return tuple(_peek_ready_hints(inbox, limit=limit))
+
+
+def _peek_ready_hints(inbox: Path, *, limit: int) -> dict[str, _ReadyHint]:
     key = str(Path(inbox))
     with _COALESCED_LOCK:
-        bucket = _COALESCED_NAMES.get(key)
-        if not bucket:
-            return ()
-        return tuple(list(bucket)[:limit])
+        return dict(islice(_COALESCED_NAMES.get(key, {}).items(), limit))
 
 
 # 函数用途: 仅移除本片已提交的合并文件名，返回该目录是否仍有剩余待对账项。
-def _ack_coalesced_ready_names(inbox: Path, names: Sequence[str]) -> bool:
+def _ack_coalesced_ready_names(inbox: Path, hints: dict[str, _ReadyHint], acknowledged: set[str]) -> bool:
     key = str(Path(inbox))
     with _COALESCED_LOCK:
         bucket = _COALESCED_NAMES.get(key)
         if not bucket:
             _COALESCED_WAKE_PENDING.discard(key)
             return False
-        for name in names:
-            bucket.pop(name, None)
+        for name, observed in hints.items():
+            if bucket.get(name) is observed:
+                del bucket[name]
+                if name not in acknowledged:
+                    # 忙的旧提示让出页首，后到提示按自己的版本继续保留。
+                    bucket[name] = observed
         if not bucket:
             _COALESCED_NAMES.pop(key, None)
             _COALESCED_WAKE_PENDING.discard(key)
@@ -335,16 +359,25 @@ def _publish(db: sqlite3.Connection, path: Path, payload: dict, revision: str, s
     return None
 
 
-def _defer_changed_sources(inbox: Path, applied: dict, *, deadline=None) -> set[str]:
+def _defer_changed_sources(inbox: Path, applied: dict, *, deadline=None,
+                           budget: _ReadyDeadline | None = None) -> set[str]:
     # 领取方始终独立核原件。外部直接投递者可不经 SQLite，二次锁外核对将变动叶留给下一拍。
-    stale = {name for name, (_revision, observed_stamp, terminal) in applied.items()
-             if projection_file_stamp(inbox / name) != observed_stamp
-             or (terminal is not None
-                 and (projection_file_stamp(inbox.parent / "terminal" / name) != "missing") != terminal)}
+    stale = set()
+    for name, (_revision, observed_stamp, terminal) in applied.items():
+        if budget is not None:
+            budget.check()
+        if (projection_file_stamp(inbox / name) != observed_stamp
+                or (terminal is not None and
+                    (projection_file_stamp(inbox.parent / "terminal" / name) != "missing") != terminal)):
+            stale.add(name)
     if stale:
+        if budget is not None:
+            budget.check("validation_write")
         with private_projection_connection(_database(inbox), blocking=False, deadline=deadline) as db:
             lanes = set()
             for name in stale:
+                if budget is not None:
+                    budget.check()
                 revision, observed_stamp, _terminal = applied[name]
                 if observed_stamp == "missing":
                     db.execute("INSERT OR IGNORE INTO requests(name,revision) VALUES(?,?)", (name, uuid.uuid4().hex))
@@ -530,7 +563,7 @@ def _observe(inbox: Path, path: Path, stamp: str) -> tuple[str, dict] | None:
     if stamp in {"invalid", "missing"}:
         return stamp, {}
     report = read_json_snapshot(path, context="gateway.ready.snapshot", trusted_root=inbox.parent.parent)
-    if projection_file_stamp(path) != stamp or report.lock_busy:
+    if projection_file_stamp(path) != stamp or report.lock_busy or report.transient:
         return None
     return stamp, report.payload
 
@@ -543,151 +576,335 @@ def _valid_leaf(name: str) -> bool:
     return True
 
 
-# LLM: S4-5d：on_settled(下一次审计的墙钟时刻) 只在两处调用，都是“本域无脏、无到期”的证明：只读快路径（本目录戳的发现
-#   已完成、审计未到期、无脏行、无陈旧提示、schema 当前），以及慢路径到尾（已覆盖当前目录戳、无脏行、无审计页、本片
-#   没有任何改动、没有发布与延期发现）。返回值语义不变（True 表示还有剩余工作）。
-# 函数用途: 维护方每轮最多发现一页、补偿一页，返回本域是否还有剩余工作。
+@dataclass(frozen=True)
+class ReadyReconcileDeferral:
+    """供维护车道在释放锁后安排下一次尝试的结构化证据。"""
+
+    phase: str
+    reason: Literal["contention", "deadline"]
+    sqlite_errorcode: int | None = None
+
+
+class _ReadyDeadlineExpired(Exception):
+    pass
+
+
+@dataclass
+class _ReadyDeadline:
+    deadline: float | None
+    phase: str = "snapshot"
+    interrupted: bool = False
+
+    def expired(self) -> bool:
+        return self.deadline is not None and time.monotonic() >= self.deadline
+
+    def check(self, phase: str | None = None) -> None:
+        if phase is not None:
+            self.phase = phase
+        if self.expired():
+            raise _ReadyDeadlineExpired
+
+    @contextmanager
+    def sql(self, db: sqlite3.Connection):
+        if self.deadline is None:
+            yield
+            return
+
+        def interrupt() -> int:
+            self.interrupted = self.expired()
+            return int(self.interrupted)
+
+        db.set_progress_handler(interrupt, 256)
+        try:
+            yield
+        finally:
+            db.set_progress_handler(None, 0)
+
+    def deferral(self, error: Exception) -> ReadyReconcileDeferral | None:
+        if isinstance(error, _ReadyDeadlineExpired):
+            return ReadyReconcileDeferral(self.phase, "deadline")
+        while isinstance(error, (ProjectionReadUnavailableError, BlockingIOError)) and isinstance(
+                error.__cause__, Exception):
+            error = error.__cause__
+        if isinstance(error, sqlite3.Error):
+            details = sqlite_error_details(error)
+            raw_code = details.get("sqlite_errorcode")
+            code = raw_code if type(raw_code) is int else None
+            category = details.get("category")
+            if self.interrupted and code == sqlite3.SQLITE_INTERRUPT and category != "structural":
+                return ReadyReconcileDeferral(self.phase, "deadline", code)
+            if category in {"busy", "locked"} and getattr(error, "retryable", True):
+                return ReadyReconcileDeferral(self.phase, "contention", code)
+        elif isinstance(error, BlockingIOError):
+            if error.errno is None and self.expired():
+                return ReadyReconcileDeferral(self.phase, "deadline")
+            if error.errno in (None, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY):
+                return ReadyReconcileDeferral(self.phase, "contention")
+        return None
+
+
 def reconcile_ready_slice(inbox: Path, *, stale_names: tuple[str, ...] = (),
-                          discovered_future=None, on_change=None, on_ready=None, on_settled=None) -> bool:
-    """维护方每轮最多发现一页，补偿一页。已登记同行写者不会被旧观察覆盖。"""
+                          discovered_future=None, on_change=None, on_ready=None, on_settled=None,
+                          deadline: float | None = None,
+                          on_deferred: Callable[[ReadyReconcileDeferral], None] | None = None) -> bool:
+    """返回是否尚有工作。车道可给出单调时钟截止点和锁外延期回执。"""
+    if stale_names:
+        enqueue_coalesced_ready_names(inbox, stale_names, wake=False)
+    budget = _ReadyDeadline(deadline)
+    try:
+        return _reconcile_ready_page(inbox, budget, discovered_future, on_change, on_ready, on_settled)
+    except Exception as error:
+        deferred = budget.deferral(error)
+        if deferred is None:
+            raise
+        if on_deferred is not None:
+            on_deferred(deferred)
+        elif deadline is None and deferred.reason == "contention" and budget.phase != "initialize":
+            # 直接调用者原有异常合同由自己处理；维护车道使用结构化回执。
+            raise
+        return True
+
+
+def _read_ready_page(db_path: Path, budget: _ReadyDeadline, current: str, now: float,
+                     has_hints: bool, limit: int):
+    if db_path.exists():
+        with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+            if db.execute("PRAGMA user_version").fetchone() == (3,) and _has_backoff_extension(db):
+                return _ready_page_rows(db, current, now, has_hints, limit)
+
+    # 主文件出生早于 schema 提交；正常读路径不借写连接。
+    budget.check("initialize")
+    with private_projection_connection(db_path, blocking=False, deadline=budget.deadline) as db:
+        with budget.sql(db):
+            _initialize(db)
+            budget.check()
+    budget.check("snapshot")
+    with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+        return _ready_page_rows(db, current, now, has_hints, limit)
+
+
+def _ready_page_rows(db: sqlite3.Connection, current: str, now: float, has_hints: bool, limit: int):
+    sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
+    audit = db.execute("SELECT name, next_at, dirty_after FROM audit WHERE id=1").fetchone()
+    if not has_hints and sweep[2] and sweep[0] == current and audit[1] > now:
+        if db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None:
+            return sweep, audit, (), (), True
+    dirty = tuple(name for name, in db.execute(
+        "SELECT name FROM requests WHERE dirty=1 AND name>? ORDER BY name LIMIT ?", (audit[2], limit)))
+    audit_names = tuple(name for name, in db.execute(
+        "SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?", (audit[0], limit))) if audit[1] <= now else ()
+    return sweep, audit, dirty, audit_names, False
+
+
+def _write_ready_checkpoint(db: sqlite3.Connection, sweep: tuple, next_sweep: tuple,
+                            audit: tuple, next_audit: tuple) -> bool:
+    if next_sweep != sweep:
+        db.execute("""UPDATE sweep SET stamp=?, cookie=?, complete=?
+           WHERE id=1 AND stamp=? AND cookie=? AND complete=?""", (*next_sweep, *sweep))
+    next_name, next_at, dirty_after = next_audit
+    audit_advanced = False
+    if (next_name, next_at) != audit[:2]:
+        audit_advanced = bool(db.execute(
+            "UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
+            (next_name, next_at, *audit[:2])).rowcount)
+    if dirty_after != audit[2]:
+        db.execute("UPDATE audit SET dirty_after=? WHERE id=1 AND dirty_after=?", (dirty_after, audit[2]))
+    return audit_advanced
+
+
+def _publish_ready_batch(db: sqlite3.Connection, inbox: Path, budget: _ReadyDeadline,
+                         rows: dict, observations: dict, hints: dict[str, _ReadyHint], now: float):
+    batch = _ReadyBatch()
+    applied = {}
+    ready_names = set()
+    deferred = {}
+    raced = set()
+    for name, observed in observations.items():
+        budget.check()
+        path = inbox / name
+        old = rows.get(name)
+        if old is None:
+            if observed is not None and observed[0] == "missing":
+                continue
+            revision = uuid.uuid4().hex
+            won = db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (name, revision)).rowcount
+        else:
+            revision = old[0]
+            # 已登记的写者可保留 revision 完成发表，因此同时核 stamp、dirty 和扩展版本。
+            won = db.execute("""UPDATE requests SET dirty=1 WHERE name=? AND revision=?
+                              AND stamp IS ? AND dirty=? AND history_wait IS ?
+                              AND backoff_revision IS ?""", (name, *old)).rowcount
+        if not won:
+            raced.add(name)
+            continue
+        if observed is None:
+            # 目录游标可跨过临时读不到的原件；持久脏行保留该名字以便重启后补偿。
+            _refresh_owner_heads(db, (_owner_lane(db, name),), batch=batch)
+            continue
+        observed_stamp, payload, terminal = observed
+        applied[name] = (revision, observed_stamp, terminal)
+        if observed_stamp == "missing":
+            _forget(db, name, revision, batch=batch)
+        else:
+            due = _publish(db, path, payload, revision, observed_stamp, batch=batch, terminal=terminal)
+            if due is not None and due <= now:
+                ready_names.add(name)
+            hint = hints.get(name)
+            if (due is not None and (old is None or old[1] is None or (hint and hint.retry_admission))
+                    and _number(payload.get("not_before_at")) > now):
+                deferred[name] = payload
+    if batch.lanes:
+        _refresh_owner_heads(db, tuple(batch.lanes))
+    if batch.adopted:
+        adopt_active_requests(db, batch.adopted)
+    return applied, ready_names, deferred, raced
+
+
+def _observe_ready_batch(inbox: Path, budget: _ReadyDeadline, names: tuple[str, ...], rows: dict,
+                         hints: dict[str, _ReadyHint]):
+    observations = {}
+    unobserved = set()
+    for name in names:
+        budget.check("observe")
+        path = inbox / projection_key(name)
+        row = rows.get(name)
+        before = projection_file_stamp(path)
+        hint = hints.get(name)
+        if (row is not None and not row[2] and row[3] is not None and row[4] == row[0] and row[1] == before
+                and not (hint and hint.retry_publication)):
+            continue
+        budget.check()
+        observed = _observe(inbox, path, before)
+        if observed is None:
+            unobserved.add(name)
+            observations[name] = None
+            continue
+        budget.check()
+        terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
+        observations[name] = (*observed, terminal)
+    return observations, unobserved
+
+
+def _confirm_ready_batch(inbox: Path, budget: _ReadyDeadline, applied: dict, ready_names: set,
+                         deferred: dict, discovered_future, on_change, on_ready) -> set[str]:
+    # 事务提交后才复核原件。若复核或通知来不及，保留本次尚未通知的进程内提示。
+    if not applied:
+        return set()
+    pending_publication = set(applied)
+    try:
+        budget.check("validate")
+        stale = _defer_changed_sources(inbox, applied, deadline=budget.deadline, budget=budget)
+        pending_publication -= stale
+        for name in stale:
+            deferred.pop(name, None)
+        budget.check("notify")
+        if on_change is not None and applied:
+            on_change()
+        if on_ready is not None and ready_names - stale:
+            on_ready()
+        pending_publication.clear()
+        if discovered_future is not None:
+            for name, payload in tuple(deferred.items()):
+                budget.check()
+                discovered_future(inbox / name, payload)
+                del deferred[name]
+        return stale
+    finally:
+        retry_admission = deferred if discovered_future is not None else {}
+        if pending_publication or retry_admission:
+            _enqueue_ready_hints(inbox, {
+                name: _ReadyHint(retry_publication=True, retry_admission=name in retry_admission)
+                for name in pending_publication.union(retry_admission)
+            })
+
+
+def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future,
+                          on_change, on_ready, on_settled) -> bool:
     db_path = _database(inbox)
+    budget.check()
     current = _inbox_stamp(inbox)
     now = time.time()
-    coalesced_names = _peek_coalesced_ready_names(inbox, limit=_PAGE)
-    current_schema = False
-    if db_path.exists():
-        settled_at = None
-        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
-            # 主文件出生早于 schema 提交。只从已提交的版本读取就绪表。
-            current_schema = (
-                db.execute("PRAGMA user_version").fetchone() == (3,)
-                and _has_backoff_extension(db)
-            )
-            if current_schema and not stale_names and not coalesced_names:
-                done, = db.execute("SELECT complete FROM sweep WHERE id=1 AND stamp=?", (current,)).fetchone() or (False,)
-                audit_row = db.execute("SELECT next_at<=?, next_at FROM audit WHERE id=1", (now,)).fetchone()
-                if (done and audit_row is not None and audit_row[0] == 0
-                        and db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is None):
-                    settled_at = float(audit_row[1])
-        if settled_at is not None:
-            if on_settled is not None:
-                on_settled(settled_at)
-            return False
-    try:
-        with private_projection_connection(db_path, blocking=False, read_only=current_schema) as db:
-            if not current_schema:
-                _initialize(db)
-            sweep = db.execute("SELECT stamp, cookie, complete FROM sweep WHERE id=1").fetchone()
-            audit = db.execute("SELECT name, next_at, dirty_after FROM audit WHERE id=1").fetchone()
-            dirty = db.execute("SELECT name FROM requests WHERE dirty=1 AND name>? ORDER BY name LIMIT ?",
-                               (audit[2], _PAGE)).fetchall()
-            dirty_remain = bool(dirty or audit[2])
-            audit_names = db.execute("SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?",
-                                     (audit[0], _PAGE)).fetchall() if audit[1] <= now else []
-    except BlockingIOError as error:
-        if current_schema or error.errno not in (None, errno.EAGAIN, errno.EWOULDBLOCK, errno.EBUSY):
-            raise
-        if stale_names:
-            enqueue_coalesced_ready_names(inbox, stale_names, wake=False)
-        return True
+    limit = _PAGE if budget.deadline is None else _READY_TIMED_PAGE
+    hints = _peek_ready_hints(inbox, limit=limit)
+    budget.check()
+    sweep, audit, dirty, audit_names, settled = _read_ready_page(db_path, budget, current, now, bool(hints), limit)
+    if settled:
+        if on_settled is not None:
+            on_settled(float(audit[1]))
+        return False
+
     stamp, cookie, complete = sweep
     if (complete and stamp != current) or not stamp:
         stamp, cookie, complete = current, "", False
-    names, next_cookie, eof = directory_page(inbox, cookie) if not complete else ((), cookie, True)
-    names = tuple(dict.fromkeys((*stale_names, *coalesced_names, *(name for name, in dirty + audit_names),
-                                *(name for name in names if name.endswith(".json") and _valid_leaf(name)))))
-    unobserved: set[str] = set()
+    budget.check("discover")
+    found, next_cookie, eof = directory_page(inbox, cookie, limit=limit) if not complete else ((), cookie, True)
+    names = tuple(dict.fromkeys((*hints, *dirty, *audit_names,
+                                *(name for name in found if name.endswith(".json") and _valid_leaf(name)))))
+    rows = {}
     if names:
-        with private_projection_connection(db_path, blocking=False, read_only=True) as db:
+        budget.check("snapshot")
+        with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
             rows = {row[0]: row[1:] for row in db.execute(
-                f"SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests WHERE name IN ({','.join('?' for _ in names)})", names)}
-        observations = {}
-        for name in names:
-            path = inbox / projection_key(name)
-            row = rows.get(name)
-            before = projection_file_stamp(path)
-            if row is not None and not row[2] and row[3] is not None and row[4] == row[0] and row[1] == before:
-                continue
-            observed = _observe(inbox, path, before)
-            if observed is not None:
-                terminal = projection_file_stamp(inbox.parent / "terminal" / name) != "missing"
-                observations[name] = (*observed, terminal)
-            else:
-                unobserved.add(name)
-    else:
-        rows, observations = {}, {}
-    deferred = []
-    applied = {}
+                f"""SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests
+                    WHERE name IN ({','.join('?' for _ in names)})""", names)}
+    acknowledged = set()
+    unresolved = set()
     changed = False
-    ready_names = set()
-    latest = _inbox_stamp(inbox)
-    batch = _ReadyBatch()
-    with private_projection_connection(db_path, blocking=False) as db:
-        for name, (observed_stamp, payload, terminal) in observations.items():
-            path = inbox / name
-            old = rows.get(name)
-            if old is None:
-                if observed_stamp == "missing":
-                    continue
-                revision = uuid.uuid4().hex
-                if not db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)",
-                                  (name, revision)).rowcount:
-                    continue
-            else:
-                revision = old[0]
-                # 同一个已登记写者可在两次读取间完成发表而保留 revision，因此比较整行观察。
-                if not db.execute("""UPDATE requests SET dirty=1 WHERE name=? AND revision=?
-                                  AND stamp IS ? AND dirty=? AND history_wait IS ?
-                                  AND backoff_revision IS ?""", (name, *old)).rowcount:
-                    continue
-            applied[name] = (revision, observed_stamp, terminal)
-            if observed_stamp == "missing":
-                changed |= _forget(db, name, revision, batch=batch)
-            else:
-                published_due = _publish(db, path, payload, revision, observed_stamp, batch=batch, terminal=terminal)
-                published = published_due is not None
-                changed |= published
-                if on_ready is not None and published and published_due <= now:
-                    ready_names.add(name)
-                if published and discovered_future is not None and old is None and _number(payload.get("not_before_at")) > now:
-                    deferred.append((path, payload))
-        if batch.lanes:
-            _refresh_owner_heads(db, tuple(batch.lanes))
-        if batch.adopted:
-            adopt_active_requests(db, batch.adopted)
-        covered = eof and latest == stamp
-        if eof and not covered:
-            stamp, next_cookie = latest, ""
-        next_audit_at = audit[1]
-        if audit[1] <= now:
-            next_name = audit_names[-1][0] if len(audit_names) == _PAGE else ""
-            next_audit_at = now if next_name else now + 30
-            db.execute("UPDATE audit SET name=?, next_at=? WHERE id=1 AND name=? AND next_at=?",
-                       (next_name, next_audit_at, *audit[:2]))
-            if covered and not next_name:
-                db.execute("PRAGMA incremental_vacuum(8)")
-        if dirty_remain:
-            dirty_after = dirty[-1][0] if len(dirty) == _PAGE else ""
-            db.execute("UPDATE audit SET dirty_after=? WHERE id=1 AND dirty_after=?", (dirty_after, audit[2]))
-        db.execute("""UPDATE sweep SET stamp=?, cookie=?, complete=?
-          WHERE id=1 AND stamp=? AND cookie=? AND complete=?""",
-                   (stamp, next_cookie, covered, *sweep))
-    stale = _defer_changed_sources(inbox, applied)
-    coalesced_remain = _ack_coalesced_ready_names(
-        inbox,
-        tuple(name for name in coalesced_names if name not in stale and name not in unobserved),
-    )
-    if changed and on_change is not None:
-        on_change()
-    ready_published = bool(ready_names - stale)
-    if ready_published:
-        on_ready()
-    for path, payload in deferred:
-        if path.name not in stale:
-            discovered_future(path, payload)
-    remaining = not covered or dirty_remain or bool(audit_names) or bool(stale) or bool(unobserved) or coalesced_remain
-    if (on_settled is not None and not remaining and not changed and not ready_published and not deferred
-            and not stale_names and not coalesced_names and not observations):
+    vacuum_due = False
+    covered = False
+    next_audit_at = audit[1]
+    try:
+        for offset in range(0, max(1, len(names)), _READY_WRITE_BATCH):
+            batch_names = names[offset:offset + _READY_WRITE_BATCH]
+            observations, unobserved = _observe_ready_batch(inbox, budget, batch_names, rows, hints)
+            budget.check("discover")
+            latest = _inbox_stamp(inbox)
+            covered = eof and latest == stamp
+            final_batch = offset + _READY_WRITE_BATCH >= len(names)
+            next_sweep = (latest, "", False) if eof and not covered else (stamp, next_cookie, covered)
+            next_name = audit_names[-1] if len(audit_names) == limit else ""
+            next_audit_at = (now if next_name else now + 30) if audit[1] <= now else audit[1]
+            next_dirty = dirty[-1] if len(dirty) == limit else ""
+            next_audit = (next_name if audit[1] <= now else audit[0], next_audit_at, next_dirty)
+            # 检查点和已观察到的最后一批同时提交。先登记未观察到的条目，防止跨过后丢失提示。
+            unresolved.update(unobserved)
+            if unobserved:
+                enqueue_coalesced_ready_names(inbox, tuple(unobserved), wake=False)
+            checkpoint = final_batch and (next_sweep != sweep or next_audit != audit)
+            if observations or checkpoint:
+                budget.check("publish")
+                with private_projection_connection(db_path, blocking=False, deadline=budget.deadline) as db:
+                    with budget.sql(db):
+                        db.execute("BEGIN IMMEDIATE")
+                        applied, ready_names, deferred, raced = _publish_ready_batch(
+                            db, inbox, budget, rows, observations, hints, now)
+                        if checkpoint:
+                            budget.check("checkpoint")
+                            audit_advanced = _write_ready_checkpoint(db, sweep, next_sweep, audit, next_audit)
+                            vacuum_due = audit_advanced and covered and not next_name
+                        budget.check("commit")
+                if raced:
+                    enqueue_coalesced_ready_names(inbox, tuple(raced), wake=False)
+                stale = _confirm_ready_batch(inbox, budget, applied, ready_names, deferred,
+                                             discovered_future, on_change, on_ready)
+                if stale:
+                    enqueue_coalesced_ready_names(inbox, tuple(stale), wake=False)
+                unresolved.update(stale | raced)
+                changed |= bool(applied)
+            acknowledged.update(name for name in batch_names if name not in unresolved)
+    finally:
+        coalesced_remain = _ack_coalesced_ready_names(inbox, hints, acknowledged)
+
+    if vacuum_due:
+        # 只有原 30 秒审计结束的提交者才会尝试维护，和页发布分开借用写门。
+        budget.check("vacuum")
+        with private_projection_connection(db_path, blocking=False, deadline=budget.deadline) as db:
+            with budget.sql(db):
+                db.execute("BEGIN IMMEDIATE")
+                db.execute("PRAGMA incremental_vacuum(8)").fetchall()
+
+    remaining = not covered or bool(dirty or audit[2] or audit_names or unresolved) or coalesced_remain
+    if on_settled is not None and not remaining and not changed and not hints:
         on_settled(float(next_audit_at))
     return remaining
 
@@ -970,6 +1187,9 @@ def select_ready_requests(inbox: Path, *, now: float | None = None,
     route_next: tuple[str, float, int, float, str] | None = None
     deadline_next: tuple[float, float, int, float, str] | None = None
     with private_projection_connection(_database(inbox), blocking=False, read_only=True) as db:
+        if db.execute("PRAGMA user_version").fetchone() == (0,):
+            # 主文件可先出生；没有已提交 schema 时保留待对账状态。
+            return ReadySelection((), True, None)
         has_backoff_cols = _has_backoff_extension(db)
         extra_cols = ", backoff_key, retry_deadline, backoff_revision, revision" if has_backoff_cols else ""
         join_extra_cols = (

@@ -1,7 +1,6 @@
 """R5-F04 / Item #5 & Item #8 回归验证：供应退避就绪门控、重排合并、争用降级与护栏清零。"""
 from __future__ import annotations
 
-import errno
 import hashlib
 import hmac
 import inspect
@@ -386,8 +385,9 @@ def test_provider_transient_requeue_persists_backoff_route_and_coalesces_wave(tm
             return real_publish(*args, **kwargs)
 
         monkeypatch.setattr(request_ready_index, "_publish", flaky_publish)
-        with pytest.raises(BlockingIOError):
-            request_ready_index.reconcile_ready_slice(wave_paths.inbox)
+        deferrals = []
+        assert request_ready_index.reconcile_ready_slice(wave_paths.inbox, on_deferred=deferrals.append)
+        assert deferrals == [request_ready_index.ReadyReconcileDeferral("publish", "contention", sqlite3.SQLITE_BUSY)]
 
         request_ready_index.reconcile_ready_slice(wave_paths.inbox)
         sel = request_ready_index.select_ready_requests(wave_paths.inbox, now=clock.now)
@@ -396,7 +396,7 @@ def test_provider_transient_requeue_persists_backoff_route_and_coalesces_wave(tm
         unregister()
 
 
-def test_ready_index_lane_step_defers_first_contention_and_escalates_consecutive(tmp_path, monkeypatch, capsys):
+def test_ready_index_lane_step_defers_repeated_contention_and_surfaces_storage_failure(tmp_path, monkeypatch, capsys):
     paths = _make_paths(tmp_path)
     dispatcher = object.__new__(gateway_loops._RequestDispatcher)
     dispatcher.paths = paths
@@ -405,66 +405,30 @@ def test_ready_index_lane_step_defers_first_contention_and_escalates_consecutive
     dispatcher._commit_background_segment = lambda operation, watermark: operation()
     loop_health.loop_health.reset()
 
-    # 1) 第 1 次共享文件线程锁忙：记入 loop_deferral_counts，不打 [gateway-loop-error]，不涨 loop_error_counts。
-    def lock_busy(*_a, **_k):
-        raise BlockingIOError(errno.EAGAIN, "共享文件线程锁繁忙")
+    def lock_busy(_inbox, *, deadline, on_deferred, **_options):
+        assert deadline > 0
+        on_deferred(request_ready_index.ReadyReconcileDeferral("publish", "contention", sqlite3.SQLITE_BUSY))
+        return True
 
     monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", lock_busy)
-    delay1 = dispatcher._ready_index_lane_step(("stale-a.json",))
-    err1 = capsys.readouterr().err
-    snap1 = loop_health.loop_health.snapshot()
-    assert delay1 == gateway_loops.GATEWAY_REQUEST_POLL_INTERVAL_SECONDS
-    assert snap1["loop_deferral_counts"] == {"ready-index": 1}
-    assert snap1["loop_error_counts"] == {}
-    assert "[gateway-loop-error]" not in err1
-    assert "stale-a.json" in request_ready_index._peek_coalesced_ready_names(paths.inbox)
+    for count in range(1, 4):
+        assert dispatcher._ready_index_lane_step(()) > 0
+        state = loop_health.loop_health.snapshot()
+        assert state["loop_deferral_counts"] == {"ready-index": count}
+        assert state["loop_error_counts"] == {}
+    assert "[gateway-loop-error]" not in capsys.readouterr().err
 
-    # 2) 第 2 次连续 EBUSY 争用：按原退避阈值升级为 [gateway-loop-error]。
-    def projection_ebusy(*_a, **_k):
-        raise BlockingIOError(errno.EBUSY, "projection writer busy")
-
-    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", projection_ebusy)
-    delay2 = dispatcher._ready_index_lane_step(())
-    err2 = capsys.readouterr().err
-    snap2 = loop_health.loop_health.snapshot()
-    assert delay2 > 0
-    assert snap2["loop_error_counts"] == {"ready-index": 1}
-    assert "[gateway-loop-error]" in err2
-
-    # 3) 成功恢复清零连续争用计数后，后续偶发 SQLITE_BUSY（携带原生主码）再次按第 1 次预期降级处理。
-    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", lambda *_a, **_k: False)
-    dispatcher._ready_index_lane_step(())
-    capsys.readouterr()
-
-    def sqlite_busy(*_a, **_k):
-        exc = sqlite3.OperationalError("database is locked")
-        exc.sqlite_errorcode = sqlite3.SQLITE_BUSY
-        raise exc
-
-    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", sqlite_busy)
-    dispatcher._ready_index_lane_step(())
-    err3 = capsys.readouterr().err
-    snap3 = loop_health.loop_health.snapshot()
-    assert snap3["loop_deferral_counts"] == {"ready-index": 2}
-    assert snap3["loop_error_counts"] == {"ready-index": 1}
-    assert "[gateway-loop-error]" not in err3
-
-    # 4) 恢复后遇到非争用真实存储故障（disk I/O error），第 1 次立即升级为 [gateway-loop-error]。
-    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", lambda *_a, **_k: False)
-    dispatcher._ready_index_lane_step(())
-    capsys.readouterr()
-
-    def real_io_error(*_a, **_k):
+    def storage_failure(*_args, **_options):
         exc = sqlite3.OperationalError("disk I/O error")
         exc.sqlite_errorcode = sqlite3.SQLITE_IOERR
         raise exc
 
-    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", real_io_error)
+    monkeypatch.setattr(request_ready_index, "reconcile_ready_slice", storage_failure)
     dispatcher._ready_index_lane_step(())
-    err4 = capsys.readouterr().err
-    snap4 = loop_health.loop_health.snapshot()
-    assert snap4["loop_error_counts"] == {"ready-index": 2}
-    assert "[gateway-loop-error]" in err4
+    state = loop_health.loop_health.snapshot()
+    assert state["loop_deferral_counts"] == {"ready-index": 3}
+    assert state["loop_error_counts"] == {"ready-index": 1}
+    assert "[gateway-loop-error]" in capsys.readouterr().err
 
 
 def test_architecture_guardrails_clean_for_r5_backoff_ci_scope_and_digest_contract():
