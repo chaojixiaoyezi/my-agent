@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Boolean-switch Binary Law + hot-reload gate (stdlib only, AST + shipped config).
+"""Boolean-switch Binary Law + hot-reload gate (AST, shipped config and isolated runtime checks).
 
 Binary Law (opus-boolean-switch-binary-law-audit, anchor main@09114315c):
   State A  a real runtime policy toggle: config field + shipped YAML key + parameter_registry entry,
@@ -15,7 +15,7 @@ Binary Law (opus-boolean-switch-binary-law-audit, anchor main@09114315c):
            fast value, and production callers never pass the slow value.
 
 Exit codes: 0 clean (or only baselined violations), 1 new violations / baseline misuse, 2 gate cannot
-resolve a field policy it needs (policy markers in dataclass metadata must stay literal).
+inspect field policy or complete its runtime check.
 
 Usage:
   python3 scripts/check_boolean_switches_and_hot_reload.py            # CI / pre-push (baseline aware)
@@ -31,9 +31,12 @@ import ast
 import json
 import os
 import re
+import subprocess
 import sys
-from collections.abc import Callable
+import tempfile
+from collections.abc import Callable, Mapping
 from dataclasses import dataclass
+from importlib import import_module
 from pathlib import Path
 
 PKG = "agent_py_agent"
@@ -56,6 +59,7 @@ YAML_FILES = {
     "capability": "agent_py_agent/config/capability_config.yaml",
 }
 LIVE_MODULE = "agent_py_agent/agent/settings/live_switches.py"
+REGISTRY = "agent_py_agent/agent/settings/parameter_registry.py"
 CHANGES = "agent_py_agent/agent/settings/parameter_changes.py"
 UCC = "agent_py_agent/agent/settings/user_config_capability.py"
 
@@ -321,6 +325,90 @@ def key_reads(node: ast.AST, keys: set[str]) -> list[tuple[str, int, str]]:
     return found
 
 
+def _published_switch_keys(name: str) -> list[str]:
+    value = getattr(import_module("agent_py_agent.agent.settings.live_switches"), name)
+    if not isinstance(value, (set, frozenset)) or not all(isinstance(key, str) for key in value):
+        raise TypeError(f"{name} must be a set of string keys")
+    return sorted(value)
+
+
+def _registry_effects(keys: list[str]) -> dict[str, str]:
+    registry = import_module("agent_py_agent.agent.settings.parameter_registry").parameter_registry()
+    if not isinstance(registry, Mapping):
+        raise TypeError("parameter_registry() must return a mapping")
+    effects = {key: registry[key].effect for key in keys if key in registry}
+    for key, effect in effects.items():
+        if not isinstance(effect, str):
+            raise TypeError(f"parameter_registry()[{key!r}].effect must be a string")
+    return effects
+
+
+def _check_live_reload(key: str) -> None:
+    live = import_module("agent_py_agent.agent.settings.live_switches")
+    config_module = import_module("agent_py_agent.agent.settings.config")
+    path = Path.home() / "boolean-switch-probe.yaml"
+    path.write_text(f"{key}: false\n", encoding="utf-8")
+    config = config_module.load_config(path)
+    if getattr(config, key) is not False:
+        raise ValueError(f"loading {key}: false did not produce False")
+    live.register_live_config(config)
+    for expected in (True, False):
+        path.write_text(f"{key}: {str(expected).lower()}\n", encoding="utf-8")
+        changed = live.refresh_live_switches(config, force=True)
+        if getattr(config, key) is not expected or key not in changed:
+            raise ValueError(f"refresh did not apply and report {key}={expected}")
+
+
+def _observe_runtime(keys: list[str], refresh_key: str | None) -> dict:
+    """只在冷进程里读取公开投影，并用临时配置验证双向刷新。"""
+    observations = {
+        "LIVE_SWITCH_KEYS": lambda: _published_switch_keys("LIVE_SWITCH_KEYS"),
+        "DEPLOY_LIVE_SWITCH_KEYS": lambda: _published_switch_keys("DEPLOY_LIVE_SWITCH_KEYS"),
+        "parameter_registry": lambda: _registry_effects(keys),
+    }
+    if refresh_key is not None:
+        observations[HOOK_NAME] = lambda: _check_live_reload(refresh_key)
+    report = {}
+    for name, observe in observations.items():
+        try:
+            report[name] = {"value": observe()}
+        except Exception as error:
+            report[name] = {"error": f"{type(error).__name__}: {error}"[:600]}
+    return report
+
+
+_RUNTIME_PROBE = """
+import json, os, runpy, sys
+from contextlib import redirect_stdout
+observe = runpy.run_path(sys.argv[1])["_observe_runtime"]
+sys.path.append(os.getcwd())
+with redirect_stdout(sys.stderr):
+    result = observe(*json.loads(sys.argv[2]))
+print(json.dumps(result))
+"""
+
+
+def _runtime_observations(root: Path, keys: set[str], refresh_key: str | None) -> dict:
+    with tempfile.TemporaryDirectory(prefix="boolean-switch-gate-") as home:
+        env = dict.fromkeys((
+            "HOME", "MY_AGENT_HOME", "USERPROFILE", "XDG_CONFIG_HOME", "XDG_CACHE_HOME", "XDG_DATA_HOME",
+            "TMPDIR", "TEMP", "TMP",
+        ), home)
+        if "SYSTEMROOT" in os.environ:
+            env["SYSTEMROOT"] = os.environ["SYSTEMROOT"]
+        args = json.dumps([sorted(keys), refresh_key])
+        try:
+            result = subprocess.run(
+                [sys.executable, "-I", "-S", "-B", "-c", _RUNTIME_PROBE, str(Path(__file__).resolve()), args],
+                cwd=root, env=env, capture_output=True, encoding="utf-8", errors="replace", timeout=30, check=True,
+            )
+            return json.loads(result.stdout)
+        except subprocess.CalledProcessError as error:
+            raise GateError(f"runtime check exited {error.returncode}: {error.stderr.strip()[-600:]}") from error
+        except (OSError, subprocess.TimeoutExpired, json.JSONDecodeError) as error:
+            raise GateError(f"runtime check failed: {type(error).__name__}: {error}") from error
+
+
 def run_gate(root: Path) -> tuple[list[Violation], dict]:
     repo = Repo(root)
     v: list[Violation] = []
@@ -343,7 +431,6 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
 
     live_declared = repo.exists(LIVE_MODULE)
     live_keys = {key for key, row in cfg_fields.items() if row.get("live")}
-    scan_live = live_keys if live_declared else set(state_a)
     deploy_tier = {
         key for key, row in cfg_fields.items() if key in state_a and
         (row["family"] == "agent" and row.get("deployment")
@@ -387,10 +474,48 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
         if field.get("effect") not in effects:
             add("A-REGISTRY-EFFECT", field["file"], field["class"], k,
                 "live field must declare its actual immediate or conditional effect")
+
+    refresh_key = next((k for k in sorted(live_keys & state_a) if cfg_fields[k]["family"] == "agent"
+                        and cfg_fields[k].get("effect") == "immediate"), None)
+    runtime = _runtime_observations(root, state_a, refresh_key)
+    for name, rule, rel in (
+        ("LIVE_SWITCH_KEYS", "A-LIVE-SET", LIVE_MODULE),
+        ("DEPLOY_LIVE_SWITCH_KEYS", "A-DEPLOY-SET", LIVE_MODULE),
+        ("parameter_registry", "A-REGISTRY-EFFECT", REGISTRY),
+        (HOOK_NAME, "A-HOOK", LIVE_MODULE),
+    ):
+        if "error" in runtime.get(name, {}):
+            add(rule, rel, name, refresh_key if name == HOOK_NAME else name, runtime[name]["error"])
+
+    actual_live = runtime["LIVE_SWITCH_KEYS"].get("value")
+    if actual_live is not None:
+        for k in sorted(live_keys - set(actual_live)):
+            add("A-LIVE-SET", LIVE_MODULE, "LIVE_SWITCH_KEYS", k, "field marked live is missing from LIVE_SWITCH_KEYS")
+        for k in sorted(set(actual_live) - live_keys):
+            add("A-LIVE-STALE", LIVE_MODULE, "LIVE_SWITCH_KEYS", k, "published live key has no live boolean field declaration")
+    actual_deploy = runtime["DEPLOY_LIVE_SWITCH_KEYS"].get("value")
+    if actual_deploy is not None:
+        for k in sorted(deploy_live - set(actual_deploy)):
+            add("A-DEPLOY-SET", LIVE_MODULE, "DEPLOY_LIVE_SWITCH_KEYS", k, "deployment live key is missing from the published set")
+        for k in sorted(set(actual_deploy) - deploy_live):
+            add("A-DEPLOY-SET", LIVE_MODULE, "DEPLOY_LIVE_SWITCH_KEYS", k, "published deployment live key has no deployment live field declaration")
+    actual_effects = runtime["parameter_registry"].get("value")
+    if actual_effects is not None:
+        for k in sorted(state_a):
+            field = cfg_fields[k]
+            if k not in actual_effects:
+                add("A-UNREGISTERED", field["file"], field["class"], k, "boolean is missing from parameter_registry()")
+                continue
+            expected = field.get("effect", "restart_gateway")
+            if actual_effects[k] != expected:
+                add("A-REGISTRY-EFFECT", REGISTRY, "parameter_registry", k,
+                    f"registered effect is {actual_effects[k]!r}; field policy requires {expected!r}")
+
     for rel, func in HOOKS:
         if not _hook_present(repo, rel, func):
             add("A-HOOK", rel, func or "<module>", HOOK_NAME, f"{HOOK_NAME}() not called here")
 
+    scan_live = live_keys | set(actual_live or ()) if live_declared else set(state_a)
     for rel in repo.production_files():
         tree = repo.tree(rel, keep=False)
         if tree is None:
@@ -418,7 +543,8 @@ def run_gate(root: Path) -> tuple[list[Violation], dict]:
 
     facts = {
         "config_bools": len(cfg_fields), "state_b_present": sorted(state_b_present), "state_a": len(state_a),
-        "live_module": live_declared, "live_keys": len(live_keys), "deploy_live_keys": len(deploy_live),
+        "live_module": live_declared, "live_keys": None if actual_live is None else len(actual_live),
+        "deploy_live_keys": None if actual_deploy is None else len(actual_deploy),
         "deploy_tier": sorted(deploy_tier),
     }
     uniq: dict[str, Violation] = {}

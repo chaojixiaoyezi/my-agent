@@ -1,5 +1,4 @@
-# LLM: 布尔开关二元律门禁的自测：合成最小仓库验证每条规则会抓到新增违例、基线只减不增，
-#   并在真实仓库上确认没有基线外的新违例。纯 AST/文件读取，不导入产品代码、不写 ~/.my-agent。
+# LLM: 合成仓库覆盖布尔开关规则和缩减基线，真实源码覆盖公开投影与热刷新。运行探针使用临时 HOME。
 """Self-tests for scripts/check_boolean_switches_and_hot_reload.py."""
 from __future__ import annotations
 
@@ -28,7 +27,18 @@ def _gate():
 
 _FILES = {
     "agent_py_agent/agent/settings/config.py": """
+        import json
         from dataclasses import dataclass, field
+
+        def load_config(path):
+            values = {}
+            for row in path.read_text(encoding="utf-8").splitlines():
+                key, value = row.split(":", 1)
+                values[key] = json.loads(value)
+            config = AgentConfig(**values)
+            config.config_path = path
+            return config
+
         @dataclass
         class AgentConfig:
             stream_enabled: bool = field(default=True, metadata={"live": True, "effect": "immediate"})
@@ -66,8 +76,37 @@ _FILES = {
     "agent_py_agent/agent/auth/manager.py": "def authenticate(cfg):\n    refresh_live_switches(cfg)\n",
     "agent_py_agent/cli/daemon.py": "def tick(cfg):\n    refresh_live_switches(cfg)\n",
     "agent_py_agent/agent/settings/live_switches.py": """
-        def refresh_live_switches(config=None):
-            return frozenset()
+        from .config import load_config
+
+        LIVE_SWITCH_KEYS = frozenset({"stream_enabled", "audit_enabled", "tool_program_enabled", "terminal_block_enabled"})
+        DEPLOY_LIVE_SWITCH_KEYS = frozenset({"audit_enabled", "terminal_block_enabled"})
+
+        def register_live_config(config):
+            config.registered = True
+
+        def refresh_live_switches(config, *, force=False):
+            assert config.registered
+            fresh = load_config(config.config_path)
+            changed = set()
+            for key in LIVE_SWITCH_KEYS:
+                if hasattr(fresh, key) and getattr(fresh, key) != getattr(config, key):
+                    setattr(config, key, getattr(fresh, key))
+                    changed.add(key)
+            return frozenset(changed)
+    """,
+    "agent_py_agent/agent/settings/parameter_registry.py": """
+        from dataclasses import fields
+        from types import SimpleNamespace
+        from .capability_config import CapabilityConfig
+        from .config import AgentConfig
+        from .deployment_policy import RuntimeGuardPolicy
+
+        def parameter_registry():
+            return {
+                item.name: SimpleNamespace(effect=item.metadata.get("effect", "restart_gateway"))
+                for group in (AgentConfig, CapabilityConfig, RuntimeGuardPolicy)
+                for item in fields(group)
+            }
     """,
     "agent_py_agent/agent/service.py": """
         class Service:
@@ -94,6 +133,44 @@ def _rules(root: Path) -> set[tuple[str, str]]:
 
 def test_clean_synthetic_repo_has_no_violations(tmp_path):
     assert _rules(_repo(tmp_path)) == set()
+
+
+@pytest.mark.parametrize(("rel", "old", "new", "expected"), [
+    ("live_switches.py", '"stream_enabled", ', "", ("A-LIVE-SET", "stream_enabled")),
+    ("live_switches.py", '"stream_enabled", ', '"unknown_enabled", "stream_enabled", ', ("A-LIVE-STALE", "unknown_enabled")),
+    ("live_switches.py", 'frozenset({"audit_enabled", "terminal_block_enabled"})',
+     'frozenset({"stream_enabled", "terminal_block_enabled"})', ("A-DEPLOY-SET", "audit_enabled")),
+    ("live_switches.py", 'frozenset({"audit_enabled", "terminal_block_enabled"})',
+     'frozenset({"stream_enabled", "terminal_block_enabled"})', ("A-DEPLOY-SET", "stream_enabled")),
+    ("live_switches.py", "return frozenset(changed)", "return frozenset()", ("A-HOOK", "audit_enabled")),
+    ("live_switches.py", "LIVE_SWITCH_KEYS =", "UNEXPORTED_KEYS =", ("A-LIVE-SET", "LIVE_SWITCH_KEYS")),
+    ("live_switches.py", "return frozenset(changed)", "return (", ("A-LIVE-SET", "LIVE_SWITCH_KEYS")),
+    ("parameter_registry.py", 'item.metadata.get("effect", "restart_gateway")', '"restart_gateway"',
+     ("A-REGISTRY-EFFECT", "stream_enabled")),
+    ("parameter_registry.py", "for item in fields(group)", 'for item in fields(group) if item.name != "stream_enabled"',
+     ("A-UNREGISTERED", "stream_enabled")),
+])
+def test_runtime_wiring_violations(tmp_path, rel, old, new, expected):
+    path = "agent_py_agent/agent/settings/" + rel
+    assert old in _FILES[path]
+    assert expected in _rules(_repo(tmp_path, **{path: _FILES[path].replace(old, new, 1)}))
+
+
+def test_refresh_stub_fails_with_correct_published_sets_and_registry(tmp_path):
+    path = "agent_py_agent/agent/settings/live_switches.py"
+    exports = textwrap.dedent(_FILES[path]).split("def refresh_live_switches", 1)[0]
+    root = _repo(tmp_path, **{path: exports + "def refresh_live_switches(config, *, force=False):\n    return frozenset()\n"})
+    assert _rules(root) == {("A-HOOK", "audit_enabled")}
+
+
+@pytest.mark.parametrize(("rel", "expected"), [
+    ("live_switches.py", ("A-LIVE-SET", "LIVE_SWITCH_KEYS")),
+    ("parameter_registry.py", ("A-REGISTRY-EFFECT", "parameter_registry")),
+])
+def test_missing_runtime_module_is_a_violation(tmp_path, rel, expected):
+    root = _repo(tmp_path)
+    (root / "agent_py_agent/agent/settings" / rel).unlink()
+    assert expected in _rules(root)
 
 
 @pytest.mark.parametrize(("rel", "text", "expected"), [
@@ -187,4 +264,4 @@ def test_baseline_is_shrink_only(tmp_path):
 
 
 def test_repository_has_no_violation_outside_the_baseline():
-    assert _gate().main(["--root", str(ROOT)]) == 0
+    assert _gate().main(["--root", str(ROOT), "--strict"]) == 0
