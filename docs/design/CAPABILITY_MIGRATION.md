@@ -24,9 +24,9 @@ git -C "<来源副本目录>" ls-files
 
 | 样包 | 当前源码版本 | 可参考的迁移方式 | 仍须单列的缺项 |
 | --- | --- | --- | --- |
-| [drama-text-a](../../examples/capability-packages/drama-text-a/PROVENANCE.md) | `0.3.0` | 原文依据、目标时长、证据审阅及人物声明的字面诊断 | 语义审阅有效性、持物因果、真实媒体和完整上游功能；实际采用按独立轮次记录 |
-| [drama-workflow-b](../../examples/capability-packages/drama-workflow-b/PROVENANCE.md) | `0.1.4` | 制作资料关联、显式交接核对与逐集时长检查 | 上游全部交互报告、美术与生成链路 |
-| [security-evidence](../../examples/capability-packages/security-evidence/PROVENANCE.md) | `0.1.0` | 已有证据的范围、来源、去重和报告 | 实际授权证明、扫描及漏洞验证；不属于本切片 |
+| [drama-text-a](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/PROVENANCE.md) | `0.3.0` | 原文依据、目标时长、证据审阅及人物声明的字面诊断 | 语义审阅有效性、持物因果、真实媒体和完整上游功能；实际采用按独立轮次记录 |
+| [drama-workflow-b](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-workflow-b/PROVENANCE.md) | `0.1.4` | 制作资料关联、显式交接核对与逐集时长检查 | 上游全部交互报告、美术与生成链路 |
+| [security-evidence](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/security-evidence/PROVENANCE.md) | `0.1.0` | 已有证据的范围、来源、去重和报告 | 实际授权证明、扫描及漏洞验证；不属于本切片 |
 
 A 的 `0.1.1` 只修订包内说明与模板的一致性：镜头和场次均要求正数 `seconds`，来源摘要明确取原输入文件字节，模板补完整条目形状，并区分结构检查已执行、待执行和未通过。原校验脚本及两份合成示例字节不变；不修改宿主读写规则，也不改变 B/C 的迁移范围。原 `0.1.0` 的 ZIP、失败与成功证据继续保留，不能用新文档替换旧结果。
 

@@ -1131,7 +1131,7 @@ my-agent/                          ← 项目根目录
 
 | 文档 | 用途 | 更新频率 |
 |------|------|---------|
-| `SUBAGENT_RUNBOOK.md` | subagent/capability/runner 运行协议 | 主链路变更时 |
+| [SUBAGENT_RUNBOOK.md](docs/modules/subagent/SUBAGENT_RUNBOOK.md) | subagent/capability/runner 运行协议 | 主链路变更时 |
 | `TESTS.md` | 测试策略 | 测试策略变更时 |
 | `TEST_CHECKLIST.md` | 收口检查项 | 新增检查项时 |
 | `CLI_REFERENCE.md` | CLI 命令参考 | 新增/变更命令时 |
@@ -1145,8 +1145,6 @@ my-agent/                          ← 项目根目录
 | `02-progress.md` | 推进、解决的问题和测试 |
 | `03-purpose.md` | 初心和设计想法 |
 | `04-structure.md` | 结构树、核心文件、数据流 |
-
-同步门：`scripts/check_doc_sync.py` 会检查 covered module 的文档是否与代码同步。
 
 ---
 

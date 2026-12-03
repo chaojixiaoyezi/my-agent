@@ -40,7 +40,7 @@ my-agent gateway ask "你好"
 python3 -m agent_py_agent --help
 ```
 
-当前开发分支内置 CLI 已收敛为 24 个规范根；这不代表运行包已经升级。主要命令（完整根目录与参数见 [CLI Reference](../CLI_REFERENCE.md#24-个规范根)）：
+当前开发分支内置 CLI 已收敛为 28 个规范根；这不代表运行包已经升级。主要命令（完整根目录与参数见 [CLI Reference](../CLI_REFERENCE.md#28-个规范根)）：
 
 ```text
 run                         运行一次智能体对话

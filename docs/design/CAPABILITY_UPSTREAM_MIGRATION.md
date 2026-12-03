@@ -59,7 +59,7 @@ M-B1 实施记录（2026-10-01，`worker/sol2-c14-mb1`）：
   Node/Go 均在宿主启用确认处失败，保留原断言由 3a 外部复核。按 3a 明确范围仅定向文件与 guards9，
   不再执行全仓或无文件列表的-x；此前由 3a 主动结束的全仓记录保留，不列作本线当前验收门。
 - 真实 TUI 安装/确认/调用与一次真实模型自然调用由 3a/ae 在集成后验收；不能用组件结果关闭 §3。
-  用法与权限局限见 [插件 README](../../plugins/shuohao-novel-gates/README.md)，命令与门禁见 [TESTS](../../TESTS.md)。
+  用法与权限局限见 [插件 README](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/plugins/shuohao-novel-gates/README.md)，命令与门禁见 [TESTS](../../TESTS.md)。
 
 要守住的边界：
 - **门报告的副作用**：storyboard 的 `validate`/`checkup` 默认会在当前目录追加 `.gates.jsonl`。插件调用时必须带 `--no-log`；如果要留门日志，写到插件私有数据目录，不能写进用户工作区。

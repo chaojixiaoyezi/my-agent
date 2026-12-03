@@ -31,7 +31,7 @@ python -m agent_py_agent --help
 
 先查看候选，复制候选 ID 做 preview，核对完整正文、范围和目标，再复制回执的完整确认命令，不编造编号。确认绑定 owner、actor、channel、conversation/thread、完整候选 SHA 与目标版本；换人、换话题、过期或候选变化须重核。超过 12 KiB 或会被脱敏/用户投影改变的候选不提供 IM 确认，须受控本机完整核验，不能用摘要批准另一正文。
 
-**IM 只开放 `/memory candidates` 子树。** 裸 `/memory [查询内容]` 仅终端搜索正式记忆；本机 `my-agent memory candidates review/promote` 不是普通 IM 执行入口。AGENTS 始终走 `/agents`，Skill 沿原 `/skills` 用户确认与 CAS。`consumed_unknown` 只表示运输已受理、业务结果未确认，应查原回执及正式内容而非重新提交。普通 Memory 的宿主自动审核与 AGENTS/SOUL 的用户确认边界以 [开发约定](AGENTS.md#自学习功能约束) 为准。
+**IM 只开放 `/memory candidates` 子树。** 裸 `/memory [查询内容]` 仅终端搜索正式记忆；本机 `my-agent memory candidates review/promote` 不是普通 IM 执行入口。AGENTS 始终走 `/agents`，Skill 沿原 `/skills` 用户确认与 CAS。`consumed_unknown` 只表示运输已受理、业务结果未确认，应查原回执及正式内容而非重新提交。普通 Memory 的宿主自动审核与 AGENTS/SOUL 的用户确认边界以 [记忆候选自动审核规则](docs/modules/memory/02-progress.md#2026-10-25-记忆候选自动审核归档恢复32-条晋升队头去阻塞30-天未晋升候选定期清理与进程-locale-对齐已实现) 为准。
 
 `self_map` 是按权限发现的只读工具，不是 `/self_map` 斜杠命令。模型先读无参总览，再沿领域、准确条目和 cursor 读取原公开读口；unknown/partial 不能当空，不新增权限、执行或记忆副本。详见[自我目录](docs/design/SELF_MAP.md)及[规则归属](docs/design/PERSONA_AGENTS_OWNERSHIP.md)。`/help memory`、`/help agents` 从同一 command_catalog 展示语法，文档不签发权限。
 

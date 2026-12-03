@@ -13535,6 +13535,7 @@ $PY -m pytest agent_py_agent/tests/test_decision_experiment_notice.py \
   -q --tb=short -p no:cacheprovider --basetemp=/private/tmp/claude-501/m-sol2 --junitxml=tmp/j6-focused.xml
 $PY -m pytest $(cat ~/.my-agent/releases/claude-tools/3a-scripts/guards9.txt) \
   -q --tb=short -p no:cacheprovider --basetemp=/private/tmp/claude-501/m-sol2 --junitxml=tmp/j6-guards.xml
+```
 
 ## C10：IM 共用 /plugins 服务（2026-10-01，sol）
 
@@ -19232,7 +19233,7 @@ A02原脚本原字节物化与执行通过，但有未标创作事实；B01报�
   锚点段、截断标注、审批 always、注册条件、执行复核、勾选换算、候选去重、连接测试说明）全部被抓出，
   每个都在 `PYTHONDONTWRITEBYTECODE=1` 子进程里跑并逐字节恢复。
 - **真实 TUI 验收**：本机隔离 home、127.0.0.1:8431、真实 Jev，管理员与普通用户两个 TUI 各走一遍，
-  见[决策开关、超时自调与审计](docs/design/DECISION_AUDIT_AND_ADMIN_CONTROLS.md#真实-tui-验收2026-09-25本机隔离-homegateway-只绑-12700018431)。
+  见[决策开关、超时自调与审计](docs/design/DECISION_AUDIT_AND_ADMIN_CONTROLS.md#真实-tui-验收2026-09-25本机隔离-homegateway-只绑-1270018431)。
 
 child不展示历史正文时的读取回归先复现1 failed/1 passed，修复后test_compact_retained_history、test_subagent_compact_recovery、test_gateway_child_compact_scope_application三文件31 passed（8.48秒）。三宿主seed仓外基线仅验证测量和完整性，不算内存目标通过；细节见容量审计的宿主生命周期基线。
 

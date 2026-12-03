@@ -127,7 +127,7 @@ B 的关键方法/模板支撑另含：characters 的 `roster-pass/profile-pass/
 | 只能指导、不能自动证明 | 依据是否支持故事、改编新增是否明确、动作与持物是否连贯、因果/节奏/审阅质量 | 主子或跨包转换是否忠实、人物/道具位置和光态、叙事节奏、真实参考媒体 |
 | 执行与权限 | 指导按同代资源引用物化原脚本，沿宿主原工具执行；脚本只读显式资料、向 stdout 报告，不改宿主任务状态 | 同左；B checker 不自动读取原文、其他阶段文件或子任务产物，不验证转换清单语义 |
 
-查看固定内容可使用 `git show e72a1d337:<仓库相对路径>`。当前文件入口为 [A 目录](../../examples/capability-packages/drama-text-a/) 与 [B 目录](../../examples/capability-packages/drama-workflow-b/)，点击后看到的工作树可能已高于本节基线。
+查看固定内容可使用 `git show e72a1d337:<仓库相对路径>`。退役前的目录快照见 [A 目录](https://github.com/chaojixiaoyezi/my-agent/tree/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/) 与 [B 目录](https://github.com/chaojixiaoyezi/my-agent/tree/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-workflow-b/)，快照版本晚于本节基线。
 
 模型只读入口、只写报告、手写另一个检查器、没有原脚本执行回执，均不能算“原包检查已运行”。脚本结构通过不能推出全部来源语义或上游能力通过；本表也不替代 [真实验收记录](../tasks/CAPABILITY_PACK_ACCEPTANCE.md)。
 
@@ -143,7 +143,7 @@ B 的关键方法/模板支撑另含：characters 的 `roster-pass/profile-pass/
 
 ### 4.2 A0.2.1：把审阅清单迁为实际工作单元（本地候选）
 
-本次仍固定 A 上游 `0e8929881bb59248618c4f402707c64723adc017`。定向核对 `short-drama-review` 的入口、review-method、stage-contract、四份审阅表及留存模板/检查脚本；具体读取范围和源文件 SHA 见 [A 来源说明](../../examples/capability-packages/drama-text-a/PROVENANCE.md#021-修订范围)。没有运行上游程序，也没有将索引覆盖改写成全仓精读。
+本次仍固定 A 上游 `0e8929881bb59248618c4f402707c64723adc017`。定向核对 `short-drama-review` 的入口、review-method、stage-contract、四份审阅表及留存模板/检查脚本；具体读取范围和源文件 SHA 见 [A 来源说明](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/PROVENANCE.md#021-修订范围)。没有运行上游程序，也没有将索引覆盖改写成全仓精读。
 
 当前入口和阶段合同以 Markdown 成对证据、修订结果、保持项及作者/审者分工为主；目录留存 JSON 模板与 `review_check.py` 和入口描述不一致，不推断它们已正式废弃，也不将其迁成另一套裁决账。
 
@@ -158,7 +158,7 @@ B 的关键方法/模板支撑另含：characters 的 `roster-pass/profile-pass/
 
 ### 4.3 A0.2.2：普通创作的作者修订（候选）
 
-本次固定来源不变，补读总入口、creator-workflow、write及storyboard owner 的交稿前步骤，四份来源文件与固定Git对象同字节，摘要见[本包0.2.2来源说明](../../examples/capability-packages/drama-text-a/PROVENANCE.md#022-修订范围)。该范围显示：普通创作以当前成稿反查并直接修订原文档；正式审稿是用户点名的工作，独立审者不默认代改作者文件。未发现普通创作必需但漏迁的自动审阅执行器或语义脚本。
+本次固定来源不变，补读总入口、creator-workflow、write及storyboard owner 的交稿前步骤，四份来源文件与固定Git对象同字节，摘要见[本包0.2.2来源说明](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/PROVENANCE.md#022-修订范围)。该范围显示：普通创作以当前成稿反查并直接修订原文档；正式审稿是用户点名的工作，独立审者不默认代改作者文件。未发现普通创作必需但漏迁的自动审阅执行器或语义脚本。
 
 反向证据是A0.2.1已要求作者修订、逐镜和相邻状态检查；本次原生轨迹没有发现问题后拒绝修改的行为，最终反而声称无漏项。因此只能提出责任/次序澄清的改进假设，不能确定其为本例唯一原因或已排除模型判断限制。
 
@@ -176,9 +176,9 @@ A0.2.2只调整已有入口/workflow/review的接缝，普通作者回读候选�
 
 ### 4.5 A0.3.0：人物依据回填与字面诊断（本地候选）
 
-4.4 的下一片现已落到 A 包：15个私有资源，新增[人物方法](../../examples/capability-packages/drama-text-a/methods/visible-characters.md)，仍由原单文件标准库 checker 执行。交付/报告显式升v3，不静默补旧v1/v2。`cast.text_names` 明确写法，空数组须有退出理由；每镜可见/画外列表必填、各自唯一且互斥，可见限本场，画外可引用全cast。声明真假不由脚本猜测。
+4.4 的下一片现已落到 A 包：15个私有资源，新增[人物方法](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/methods/visible-characters.md)，仍由原单文件标准库 checker 执行。交付/报告显式升v3，不静默补旧v1/v2。`cast.text_names` 明确写法，空数组须有退出理由；每镜可见/画外列表必填、各自唯一且互斥，可见限本场，画外可引用全cast。声明真假不由脚本猜测。
 
-实际迁移为 **SHT-22 人物子集**。本包只有整段 `source_ids`，没有本镜来源短引文，所以前节提到的 **SHT-26 本片未迁移**，不能把整段所有人物推成本镜可见。固定来源、文件摘要及改写差异见[0.3.0来源说明](../../examples/capability-packages/drama-text-a/PROVENANCE.md#030-修订范围)。只定向读相关源码/合同，未运行上游，不扩大全库精读范围。
+实际迁移为 **SHT-22 人物子集**。本包只有整段 `source_ids`，没有本镜来源短引文，所以前节提到的 **SHT-26 本片未迁移**，不能把整段所有人物推成本镜可见。固定来源、文件摘要及改写差异见[0.3.0来源说明](https://github.com/chaojixiaoyezi/my-agent/blob/28ad58d8b9ea6bfa76a33c00c04be4e891970807/examples/capability-packages/drama-text-a/PROVENANCE.md#030-修订范围)。只定向读相关源码/合同，未运行上游，不扩大全库精读范围。
 
 名字诊断只对三个镜头字段作原样匹配：有效长词才遮蔽被包含短词，同词多角色报歧义，ASCII字界包括下划线。无大小写/空白/Unicode折叠、否定/引号豁免或语义在场推断。诊断warning不改变结构通过或宿主状态；结构无效、无启用名称或预算不足为not_checked且计数null；完整扫描仅输出前100条名字警告，其余精确计数。具体预算和位置合同由包方法定义，宿主没有新增配置/状态/循环。
 

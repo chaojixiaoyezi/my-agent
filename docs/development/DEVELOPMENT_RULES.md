@@ -52,8 +52,10 @@
 
 ## 1. Python Version / Python 版本
 
-- **Target**: Python 3.11–3.14（运行时与自由线程 3.14t 双 ABI 兼容）。
-- 避免 f-string 表达式内反斜杠（PEP 701）及复杂 `match` 边缘写法；`tomllib` 兼容 `tomli` 回退。
+- 宿主最低需要 Python 3.14，版本下限以 [打包元数据](../../pyproject.toml) 的 `requires-python` 为准。
+- 定向验收覆盖标准 CPython 3.14 和自由线程 CPython 3.14t。CI 矩阵见 [标准构建](../../.github/workflows/test.yml) 和 [自由线程构建](../../.github/workflows/ft-314t.yml)。自由线程验收须确认 `sys._is_gil_enabled()` 为 `False`。
+- 安装器升级可读取存量发行目录与旧数据布局，旧目录名可作为迁移测试输入。
+- 避免 f-string 表达式内反斜杠（PEP 701）及复杂 `match` 边缘写法。
 
 ---
 

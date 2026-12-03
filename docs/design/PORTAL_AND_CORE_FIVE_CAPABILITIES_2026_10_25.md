@@ -47,9 +47,9 @@
    - 每个资产描述符 `AssetDescriptor` 新增结构化字段 `scope_layer: "workspace" | "owner" | "global"` 与 `workspace_root: str`，让 Web 门户、TUI 和插件一眼分清“这是当前项目专属的脚本/工作流，还是我个人的全局资产”，并支持将目录级资产一键提升（Promote）到个人全局资产库。
 
 #### 1.2 核心代码落点
-- [`agent_py_agent/cli/parser.py`](agent_py_agent/cli/parser.py)：在 `_build_root_parser()` 中注册顶层 `--dir`（别名兼容 `--workspace`），并在 `build_interactive_parser` / `cmd_default` 中把 `--dir` 透传给会话启动流程。
-- [`agent_py_agent/cli/workspace_resolution.py`](agent_py_agent/cli/workspace_resolution.py)：统一 `resolve_cli_workspace_dir(args)`，校验目录存在性、软链接规范化及路径访问策略（`path_access_policy.py`）。
-- [`agent_py_agent/agent/assets/script_store.py`](agent_py_agent/agent/assets/script_store.py) 与 [`workflow_store.py`](agent_py_agent/agent/assets/workflow_store.py)：扩展可选 `workspace_root: Path | None = None` 参数；读取时合并 `<workspace_root>/.agent/{scripts,workflows}` 与 `<owner_home>/{scripts,workflows}`，写入时支持指定 `target_scope="workspace" | "owner"`（默认 `"owner"`，在项目内显式指定时写 `"workspace"`）。
+- [`agent_py_agent/cli/parser.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/parser.py)：在 `_build_root_parser()` 中注册顶层 `--dir`（别名兼容 `--workspace`），并在 `build_interactive_parser` / `cmd_default` 中把 `--dir` 透传给会话启动流程。
+- [`agent_py_agent/cli/workspace_resolution.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/workspace_resolution.py)：统一 `resolve_cli_workspace_dir(args)`，校验目录存在性、软链接规范化及路径访问策略（`path_access_policy.py`）。
+- [`agent_py_agent/agent/assets/script_store.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/assets/script_store.py) 与 [`workflow_store.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/assets/workflow_store.py)：扩展可选 `workspace_root: Path | None = None` 参数；读取时合并 `<workspace_root>/.agent/{scripts,workflows}` 与 `<owner_home>/{scripts,workflows}`，写入时支持指定 `target_scope="workspace" | "owner"`（默认 `"owner"`，在项目内显式指定时写 `"workspace"`）。
 
 ---
 
@@ -83,7 +83,7 @@
 
 #### 2.3 核心代码落点
 - 新增 `agent_py_agent/agent/conversation/thread_fork_service.py`：实现 `fork_conversation_thread(store, *, source_thread_id, up_to_message_id="", title="", fork_note="", actor_owner="") -> ConversationThread`。
-- 在 [`agent_py_agent/agent/plugin_host/conversations.py`](agent_py_agent/agent/plugin_host/conversations.py) 与 [`action_specs.py`](agent_py_agent/agent/plugin_host/action_specs.py) 暴露标准动作 `conversations.threads.fork`。
+- 在 [`agent_py_agent/agent/plugin_host/conversations.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/plugin_host/conversations.py) 与 [`action_specs.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/plugin_host/action_specs.py) 暴露标准动作 `conversations.threads.fork`。
 
 ---
 
@@ -155,7 +155,7 @@
 #### 4.3 核心代码落点
 - 新增 `agent_py_agent/agent/assets/datasource_store.py`：管理 `DatasourceSpec` 的增删改查、本机 SQLite 自动初始化、连通性测试（`test_connection`）、表结构探测（`inspect_schema`）与绑定关系反查。
 - 新增 `agent_py_agent/agent/tooling/datasources_tool.py`：给主代理提供 `datasources` 工具（支持 `list / get / create_local_sqlite / register / update_connection / test / inspect_schema / migrate`）。
-- 增强 [`agent_py_agent/agent/workflows/script_runner.py`](agent_py_agent/agent/workflows/script_runner.py)：在执行脚本前按 `script.data_sources` 解析钥匙串连接并注入运行时上下文，同时对 `stdout/stderr` 实施连接串与密码脱敏。
+- 增强 [`agent_py_agent/agent/workflows/script_runner.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/workflows/script_runner.py)：在执行脚本前按 `script.data_sources` 解析钥匙串连接并注入运行时上下文，同时对 `stdout/stderr` 实施连接串与密码脱敏。
 
 ---
 
@@ -185,8 +185,8 @@
 #### 6.1 现状根因分析与用户痛点
 - 参考截图：`refs/fig1-claude-code-turn-completion.png`（Claude Code 在每轮回复正文下方固定显示 `✻ Cogitated for 3m 46s · done 8:08 AM`）与 `fig2-my-agent-tui-bg-watch.png`。
 - **现有实现的两个缺陷**：
-  1. **服务端未下发权威耗时，导致恢复会话/后台唤醒回合漏显示**：现有 [`turn_completion.py`](agent_py_agent/cli/turn_completion.py) 仅在客户端本地内存 `TurnCompletionLedger.accept()` 中记录起点；当遇到 `W1-6` 后台进程完成自动唤醒回合、观察模式回合（`observed=True`）或 `resume` 恢复的历史会话时，没有起点时钟导致不显示或显示“未知”。
-  2. **错误覆盖了底部快捷键栏 Footer**：现有 [`tui_block_renderer.py:3209`](agent_py_agent/cli/chat_parts/tui_block_renderer.py#L3209-L3214) 在 `snapshot.status.completion` 存在时，直接把底部 Footer 的 `? 快捷键 · F4 权限 · 滚轮/PgUp/Ctrl+Home 历史 · 拖选/右键复制 · F6 原生模式` 整行顶替掉了！这既不符合图 1“显示在每轮消息正文末尾、上下文栏上方”的视觉习惯，又会破坏底部 `F6 原生模式` 常驻状态栏。
+  1. **服务端未下发权威耗时，导致恢复会话/后台唤醒回合漏显示**：现有 [`turn_completion.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/turn_completion.py) 仅在客户端本地内存 `TurnCompletionLedger.accept()` 中记录起点；当遇到 `W1-6` 后台进程完成自动唤醒回合、观察模式回合（`observed=True`）或 `resume` 恢复的历史会话时，没有起点时钟导致不显示或显示“未知”。
+  2. **错误覆盖了底部快捷键栏 Footer**：现有 [`tui_block_renderer.py:3209`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/chat_parts/tui_block_renderer.py#L3209-L3214) 在 `snapshot.status.completion` 存在时，直接把底部 Footer 的 `? 快捷键 · F4 权限 · 滚轮/PgUp/Ctrl+Home 历史 · 拖选/右键复制 · F6 原生模式` 整行顶替掉了！这既不符合图 1“显示在每轮消息正文末尾、上下文栏上方”的视觉习惯，又会破坏底部 `F6 原生模式` 常驻状态栏。
 
 #### 6.2 目标设计与渲染规范
 1. **显示位置（紧贴每轮消息正文末尾、`◉ Context` 状态栏正上方）**：
@@ -199,7 +199,7 @@
    - Gateway 在回合真正启动时记录 `turn_started_at`（墙钟）与 `turn_started_monotonic`（单调时钟），在回合终态收口时计算精确的 `elapsed_seconds` 与 `completed_at`，随 `turn_completed` / `turn_failed` / `turn_interrupted` 事件及会话历史块一并持久化。
    - 无论是前台直接提问、后台唤醒续跑，还是退出重进 `resume` 历史会话，每一轮底下都能 100% 稳定看到该轮跑了多久、什么时候结束。
 3. **恢复底部 Footer 常驻快捷键显示**：
-   - 删除 [`tui_block_renderer.py:3209`](agent_py_agent/cli/chat_parts/tui_block_renderer.py#L3209-L3214) 中用 `snapshot.status.completion` 覆盖底部 Footer 的分支，保证底部 Footer 始终显示 `? 快捷键 · F4 权限 · 滚轮/PgUp/Ctrl+Home 历史 · 拖选/右键复制 · F6 原生模式`。
+   - 删除 [`tui_block_renderer.py:3209`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/chat_parts/tui_block_renderer.py#L3209-L3214) 中用 `snapshot.status.completion` 覆盖底部 Footer 的分支，保证底部 Footer 始终显示 `? 快捷键 · F4 权限 · 滚轮/PgUp/Ctrl+Home 历史 · 拖选/右键复制 · F6 原生模式`。
 
 ---
 
@@ -223,7 +223,7 @@
      ... · F6 原生模式 · › ⚡ 后台驻留 2 项 (Enter 查看)
      ```
 2. **无缝接入现有的 `↑ / ↓` 方向键导航链 + `Enter` 进入 + `Ctrl+G` 退出返回**：
-   - 扩展 [`TuiAgentNavigationState`](agent_py_agent/cli/chat_parts/tui_agent_navigation.py#L116-L250) 的 `_selection_ids_locked` 选择序列，把后台驻留入口 `"bg:watch"` 排在导航序列**第一位**：
+   - 扩展 [`TuiAgentNavigationState`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/chat_parts/tui_agent_navigation.py#L116-L250) 的 `_selection_ids_locked` 选择序列，把后台驻留入口 `"bg:watch"` 排在导航序列**第一位**：
      **`["bg:watch" (若有活跃后台驻留任务), *goal_ids, *subagent_run_ids]`**。
    - **上下键移动顺序**：
      - 当输入框为空时，用户按 `↑` 或 `↓` 键：**第一步先移动到 `F6 原生模式` 后面的 `⚡ 后台驻留 N 项`**；
@@ -237,15 +237,15 @@
      - 与从子代理详情页退出完全一致，按 `Ctrl+G` 立即弹出 `"bg:watch"` 视图，回到主聊天窗口！
 
 #### 7.3 核心代码落点
-- [`agent_py_agent/cli/chat_parts/tui_agent_navigation.py`](agent_py_agent/cli/chat_parts/tui_agent_navigation.py)：新增 `update_background_watch_rows(value)`，将 `"bg:watch"` 纳入 `_selection_ids_locked` 首位，并支持 `enter_selected()` 进入后台驻留详情 Runtime、`leave_current_view()`（`Ctrl+G`）返回。
-- [`agent_py_agent/cli/chat_parts/tui_block_renderer.py`](agent_py_agent/cli/chat_parts/tui_block_renderer.py)：在 `_render_footer` 的 `F6 原生模式` 后面拼接彩色 Fragment `("class:tui-bg-watch", f" · ⚡ 后台驻留 {count} 项")`（选中时切换为 `class:tui-agent-selected`），并实现后台驻留详情页渲染。
-- [`agent_py_agent/agent/conversation/process_events.py`](agent_py_agent/agent/conversation/process_events.py) 与 Gateway 状态轮询接口：在会话状态快照中附带当前活跃受管后台进程摘要列表（`session_id`、`command_preview`、`pid`、`alive`、`started_at`、`elapsed_seconds`、`wake_on_completion`、`recent_output_tail`）。
+- [`agent_py_agent/cli/chat_parts/tui_agent_navigation.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/chat_parts/tui_agent_navigation.py)：新增 `update_background_watch_rows(value)`，将 `"bg:watch"` 纳入 `_selection_ids_locked` 首位，并支持 `enter_selected()` 进入后台驻留详情 Runtime、`leave_current_view()`（`Ctrl+G`）返回。
+- [`agent_py_agent/cli/chat_parts/tui_block_renderer.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/cli/chat_parts/tui_block_renderer.py)：在 `_render_footer` 的 `F6 原生模式` 后面拼接彩色 Fragment `("class:tui-bg-watch", f" · ⚡ 后台驻留 {count} 项")`（选中时切换为 `class:tui-agent-selected`），并实现后台驻留详情页渲染。
+- [`agent_py_agent/agent/conversation/process_events.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/conversation/process_events.py) 与 Gateway 状态轮询接口：在会话状态快照中附带当前活跃受管后台进程摘要列表（`session_id`、`command_preview`、`pid`、`alive`、`started_at`、`elapsed_seconds`、`wake_on_completion`、`recent_output_tail`）。
 
 ---
 
 ## 三、全量开放的插件接口清单（Plugin Host API v2 + Plugin Broker API，共 20 个标准 Action）
 
-为了确保我们后续做任何 Web 插件、桌面端插件、多用户工作台插件都能 **100% 调标准宿主接口完成上述所有操作**，在 [`agent_py_agent/agent/plugin_host/action_specs.py`](agent_py_agent/agent/plugin_host/action_specs.py)（`/plugin-host/v2/call` 与 `/plugin-host/v2/stream`）及 [`plugin_broker_api.py`](agent_py_agent/agent/gateway_parts/plugin_broker_api.py) 中统一新增并暴露以下 **20 个标准 Action 接口**：
+为了确保我们后续做任何 Web 插件、桌面端插件、多用户工作台插件都能 **100% 调标准宿主接口完成上述所有操作**，在 [`agent_py_agent/agent/plugin_host/action_specs.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/plugin_host/action_specs.py)（`/plugin-host/v2/call` 与 `/plugin-host/v2/stream`）及 [`plugin_broker_api.py`](https://github.com/chaojixiaoyezi/my-agent/blob/61bab6ab98fdd4d3b94ccabe2dda1aed1e9fa0b8/agent_py_agent/agent/gateway_parts/plugin_broker_api.py) 中统一新增并暴露以下 **20 个标准 Action 接口**：
 
 ### 3.1 目录工作区与主会话分叉接口（`conversations.*` & `workspaces.*`）
 
