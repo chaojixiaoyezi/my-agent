@@ -204,6 +204,7 @@ def _append_pending(work, cursor, pending, row):
 
 
 
+# 消息、线程和清单均已缺失时，派生文件删除前仍须达到的最小年龄。
 _TRANSCRIPT_ORPHAN_GRACE_SECONDS = 24 * 60 * 60
 
 

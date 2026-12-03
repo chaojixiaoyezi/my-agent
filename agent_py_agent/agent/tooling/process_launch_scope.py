@@ -13,10 +13,14 @@ from typing import Literal
 
 from . import process_registry
 
-_LIVE_SAMPLE_INTERVAL = 0.02
+# 原组长存活期间，两次后代关系采样之间的最短间隔。
+_LIVE_SAMPLE_INTERVAL_SECONDS = 0.02
+# 进程范围观察的单次限时，复核旧实例时分出其中一半。
 _SCOPE_PROBE_SECONDS = 0.01
-_MAX_SCOPE_INSTANCES = 8192
-_MAX_EXIT_CHECKS = 64
+# 一次启动最多保留的已观测进程实例数。
+_MAX_SCOPE_INSTANCE_COUNT = 8192
+# 存活采样期间，每次最多复核这么多个已登记实例的退出状态。
+_MAX_EXIT_CHECK_COUNT = 64
 
 
 @dataclass(frozen=True)
@@ -49,9 +53,9 @@ class ProcessLaunchScope:
         pid, birth = self.generation
         if not birth or self.process.returncode is not None or now < self._next_sample:
             return
-        self._next_sample = now + _LIVE_SAMPLE_INTERVAL
+        self._next_sample = now + _LIVE_SAMPLE_INTERVAL_SECONDS
         # 先给旧实例留一段轮转预算，另一段留给本拍的新内核关系。
-        self._check_members(now + _SCOPE_PROBE_SECONDS / 2, limit=_MAX_EXIT_CHECKS)
+        self._check_members(now + _SCOPE_PROBE_SECONDS / 2, limit=_MAX_EXIT_CHECK_COUNT)
         try:
             snapshot, _ = process_registry._darwin_process_tree_snapshot(pid, deadline=now + _SCOPE_PROBE_SECONDS)
             current = snapshot.get(pid)
@@ -91,7 +95,7 @@ class ProcessLaunchScope:
         instance = (pid, token)
         if instance in self._members:
             return
-        if len(self._members) >= _MAX_SCOPE_INSTANCES:
+        if len(self._members) >= _MAX_SCOPE_INSTANCE_COUNT:
             self._tracking_failure = 'observed_instance_limit_reached'
             return
         self._members.add(instance)
@@ -99,7 +103,7 @@ class ProcessLaunchScope:
         if not token:
             self._unidentified += 1
 
-    def _check_members(self, deadline: float, *, limit: int = _MAX_SCOPE_INSTANCES) -> None:
+    def _check_members(self, deadline: float, *, limit: int = _MAX_SCOPE_INSTANCE_COUNT) -> None:
         # 每批最多轮转一圈，已确认退出的原实例单调移除。
         for _ in range(min(limit, len(self._pending))):
             if time.monotonic() >= deadline:

@@ -22,9 +22,9 @@ from ..workflows.run_store import WorkflowRunStore, _RunBusy
 from .tool_runtime_ledger import write_boundary_with_runtime_ledger
 
 # 每次最多对账这么多批评审；达到单次预算后由原任务持久续扫。
-_REVIEW_DISPATCH_BATCH_LIMIT = 32
+_REVIEW_DISPATCH_MAX_BATCH_COUNT = 32
 # 派工准入时只读原 TaskRun 内这一页现役直属运行，超界时保留未覆盖事实。
-_REVIEW_DISPATCH_ACTIVE_CHILD_LIMIT = 128
+_REVIEW_DISPATCH_MAX_ACTIVE_CHILD_COUNT = 128
 
 
 def _receipt(state: str, code: str, next_action: str, *, operation_id: str | None = None,
@@ -57,7 +57,7 @@ def _recorded_children(ids):
 def _review_dispatch_generation(operations, runtime, run, requirement, key):
     """用原派工操作和子运行终态推进；同一原批次永远推导出同一个下一代操作键。"""
     parent = None
-    for _ in range(_REVIEW_DISPATCH_BATCH_LIMIT):
+    for _ in range(_REVIEW_DISPATCH_MAX_BATCH_COUNT):
         prior = operations.get_tool_operation(owner_id=run.owner_id, run_id=requirement.author_principal_id,
             operation_id=key, tool_name='create_subagents')
         if prior is None:
@@ -117,8 +117,8 @@ def _active_candidate_review(manager, runtime, run, requirement):
             SELECT run_id, role, status FROM agent_runs INDEXED BY idx_agent_runs_parent_task_status
             WHERE parent_agent_run_id=? AND task_run_id=? AND status IN ('', 'created', 'running', 'unknown')
             LIMIT ?
-        ''', (parent['agent_run_id'], parent['task_run_id'], _REVIEW_DISPATCH_ACTIVE_CHILD_LIMIT + 1)).fetchall()
-    for row in rows[:_REVIEW_DISPATCH_ACTIVE_CHILD_LIMIT]:
+        ''', (parent['agent_run_id'], parent['task_run_id'], _REVIEW_DISPATCH_MAX_ACTIVE_CHILD_COUNT + 1)).fetchall()
+    for row in rows[:_REVIEW_DISPATCH_MAX_ACTIVE_CHILD_COUNT]:
         if row['role'] != 'reviewer':
             continue
         child_id = row['run_id']
@@ -142,7 +142,7 @@ def _active_candidate_review(manager, runtime, run, requirement):
         return _receipt('recorded', 'REVIEW_DISPATCH_RECORDED',
             'wait_for_original_reviewers_then_resume_same_workflow', child_run_ids=[child_id],
             effect_outcome='not_started', reason='同一候选已有现役评审，本次未补派。')
-    if len(rows) > _REVIEW_DISPATCH_ACTIVE_CHILD_LIMIT:
+    if len(rows) > _REVIEW_DISPATCH_MAX_ACTIVE_CHILD_COUNT:
         return _receipt('unconfirmed', 'REVIEW_DISPATCH_CHILD_STATUS_UNKNOWN',
             'inspect_original_create_operation_before_retry', effect_outcome='not_started',
             reason='原父任务的现役子运行超过本次核对上限。请核对原评审运行，待现役子运行减少后再恢复。')

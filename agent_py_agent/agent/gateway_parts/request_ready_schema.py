@@ -6,7 +6,7 @@ from pathlib import Path
 from typing import Literal
 
 # 以原 requests 主键作迁移边界，每次写锁最多拷贝这一页。新写入由同库触发器同步。
-_BACKOFF_MIGRATION_PAGE = 256
+_BACKOFF_MIGRATION_PAGE_ROWS = 256
 _BACKOFF_PROJECTION_COLUMNS = (
     "name", "stamp", "due", "rank", "queued", "dirty", "backoff_key", "retry_deadline",
     "backoff_revision", "revision",
@@ -106,14 +106,14 @@ def advance_backoff_migration(db: sqlite3.Connection) -> bool:
         return False
     after_name, = db.execute("SELECT after_name FROM ready_backoff_migration WHERE id=1").fetchone()
     names = db.execute("SELECT name FROM requests WHERE name>? ORDER BY name LIMIT ?",
-                       (after_name, _BACKOFF_MIGRATION_PAGE)).fetchall()
+                       (after_name, _BACKOFF_MIGRATION_PAGE_ROWS)).fetchall()
     if names:
         through_name = names[-1][0]
         columns = ", ".join(_BACKOFF_PROJECTION_COLUMNS)
         db.execute(f"""INSERT OR IGNORE INTO ready_backoff_rows({columns})
                        SELECT {columns} FROM requests WHERE name>? AND name<=?""", (after_name, through_name))
         db.execute("UPDATE ready_backoff_migration SET after_name=? WHERE id=1", (through_name,))
-    if len(names) == _BACKOFF_MIGRATION_PAGE:
+    if len(names) == _BACKOFF_MIGRATION_PAGE_ROWS:
         return True
     db.execute("UPDATE ready_schema_ext SET name='backoff_v3' WHERE name='backoff_v3_building'")
     db.execute("DROP TABLE ready_backoff_migration")

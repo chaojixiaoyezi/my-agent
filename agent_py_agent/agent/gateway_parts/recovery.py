@@ -85,6 +85,7 @@ _TERMINAL_CANDIDATES_CACHE: dict[
 _TERMINAL_CANDIDATES_CACHE_MAX_COUNT = 32
 # 只缓存比较过的字节边界；进程更换或淘汰后由原待核索引重新取证。
 _CHUNK_COMPARE_BLOCK_BYTES = 64 * 1024
+# 进程内最多保留这么多对文件的分块比较进度。
 _CHUNK_COMPARE_CACHE_MAX_COUNT = 128
 _CHUNK_COMPARE_GATE = threading.Lock()
 _CHUNK_COMPARE_PROGRESS: OrderedDict[tuple[Path, Path], tuple] = OrderedDict()

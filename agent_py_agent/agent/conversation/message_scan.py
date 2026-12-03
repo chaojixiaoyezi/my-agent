@@ -129,8 +129,8 @@ class MessagePageBudgetExceeded(RecoverableRuntimeError):
     category = "resource_limit"
 
 
-# 每个待续读片只保存两个清单摘要及一份位置，不保存消息正文或打开的文件。
-_PENDING_READ_LIMIT = 256
+# 待续读片的条数上限。每条只保存两个清单摘要及一份位置。
+_PENDING_READ_MAX_ENTRIES = 256
 # 已放弃的读片在后续访问时有界释放，正式消息和消费 ID 的生命周期独立。
 _PENDING_READ_TTL_SECONDS = 300
 
@@ -162,7 +162,7 @@ class _PendingReads:
                 return
             if state is None:
                 self.entries.pop(key, None)
-            elif entry is not None or len(self.entries) < _PENDING_READ_LIMIT:
+            elif entry is not None or len(self.entries) < _PENDING_READ_MAX_ENTRIES:
                 # 完成的小文件不占槽；容量满时保留已在验证的旧格式 SHA 上下文。
                 self.entries[key] = (time.monotonic(), state)
                 self.entries.move_to_end(key)
@@ -576,7 +576,9 @@ def _projected_dedupe(path, source, key):
         return False, None
 
 
+# 每页最多扫描的规范消息行数，也是单批清除过期索引的行数上限。
 _DEDUPE_PAGE_ROWS = 256
+# 触发分片让出的累计读取字节数，也是追加后同步核对的字节上限。
 _DEDUPE_PAGE_BYTES = 256 * 1024
 
 

@@ -23,7 +23,9 @@ if TYPE_CHECKING:
     from ..backends.native_schema_presentation import NativeSchemaPresentation
 
 _DETAIL_ENCODING = "json-utf8-fragment"
+# 一页至少要容纳详情回执与可续读的位置标记。
 _DETAIL_MIN_PAGE_BYTES = 1024
+# 单个工具定义的详情索引与编码片段共用这个字节上限。
 _DETAIL_INDEX_MAX_ENTRY_BYTES = 32 * 1024 * 1024
 _DETAIL_SOURCE_CACHE = ShardedByteBudgetCache(
     "tool_schema_detail", max_entries=1024, max_bytes=lambda: derived_cache_budget_bytes(

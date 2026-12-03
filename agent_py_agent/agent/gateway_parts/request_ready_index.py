@@ -56,9 +56,10 @@ from .request_ready_schema import (
 _log = logging.getLogger(__name__)
 # 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
-# 一个有截止时间的切片为每个来源留位置，候选合并后装入一个短写批次。
-_READY_TIMED_PAGE = 4
-_READY_WRITE_BATCH = 16
+# 有截止时间的切片从每个就绪候选来源最多读取的条数。
+_READY_TIMED_PAGE_ENTRIES = 4
+# 单次发表的候选条数上限，也限制进程内保留的延期观察。
+_READY_WRITE_BATCH_ENTRIES = 16
 # 读原件不持写锁，留出短 CAS、提交及发表后复核的时间。
 _READY_PUBLISH_RESERVE_SECONDS = 0.005
 _RETRYABLE = (OSError, ValueError, sqlite3.Error)
@@ -95,7 +96,7 @@ def _retain_deferred_observations(inbox: Path, observations: dict[str, _Deferred
             key = (str(inbox), name)
             _DEFERRED_OBSERVATIONS[key] = observation
             _DEFERRED_OBSERVATIONS.move_to_end(key)
-        while len(_DEFERRED_OBSERVATIONS) > _READY_WRITE_BATCH:
+        while len(_DEFERRED_OBSERVATIONS) > _READY_WRITE_BATCH_ENTRIES:
             _DEFERRED_OBSERVATIONS.popitem(last=False)
     enqueue_coalesced_ready_names(inbox, tuple(observations), wake=False)
 
@@ -908,7 +909,7 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     budget.check()
     current = _inbox_stamp(inbox)
     now = time.time()
-    limit = _PAGE if budget.deadline is None else _READY_TIMED_PAGE
+    limit = _PAGE if budget.deadline is None else _READY_TIMED_PAGE_ENTRIES
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
     sweep, audit, dirty, audit_names, settled, migrating = _read_ready_page(
@@ -941,8 +942,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     next_sweep = sweep
     next_audit_at = audit[1]
     try:
-        for offset in range(0, max(1, len(names)), _READY_WRITE_BATCH):
-            batch_names = names[offset:offset + _READY_WRITE_BATCH]
+        for offset in range(0, max(1, len(names)), _READY_WRITE_BATCH_ENTRIES):
+            batch_names = names[offset:offset + _READY_WRITE_BATCH_ENTRIES]
             observations, unobserved, count = _observe_ready_batch(inbox, budget, batch_names, rows, hints)
             visited = batch_names[:count]
             partial = count < len(batch_names)
@@ -951,7 +952,7 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
             latest = _inbox_stamp(inbox)
             covered = eof and latest == stamp
             discovered = (latest, "", False) if eof and not covered else (stamp, next_cookie, covered)
-            final_batch = partial or offset + _READY_WRITE_BATCH >= len(names)
+            final_batch = partial or offset + _READY_WRITE_BATCH_ENTRIES >= len(names)
             # 暂不可读的条目可随发表事务登记为 dirty；未访问和 CAS 失败的条目仍留在原游标之后。
             unresolved.update(unobserved)
             if unobserved:
