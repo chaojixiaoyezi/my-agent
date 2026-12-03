@@ -45,10 +45,6 @@ from ..common.credential_artifact_paths import (
     path_contains_credential_echo,
 )
 from ..common.log_redaction import redact_sensitive_value
-from ..common.managed_owner_generation import (
-    ManagedOwnerGenerationError,
-    require_managed_owner_generation,
-)
 from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
@@ -59,7 +55,6 @@ from ..common.nofollow_fs import (
 )
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
-    foreground_admission_owner_key,
     global_subprocess_admission,
     record_lease_process_exit,
 )
@@ -72,6 +67,11 @@ from ..plugin_sandbox import resolve_python_runtime_prefixes
 from ..tooling._subprocess_env_scrub import scrub_subprocess_env
 from ..tooling.process_launch_scope import ProcessLaunchScope
 from ..tooling.write_boundary import SandboxWriteProtection, ordered_write_scope_roots
+from ..user_space.managed_owner_generation import (
+    ManagedOwnerGenerationError,
+    foreground_admission_owner_key,
+    require_managed_owner_generation,
+)
 from .datasource_runtime import (
     ScriptDatasourceRuntime,
     script_history_record,

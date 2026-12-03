@@ -898,10 +898,10 @@ class _GatewayViewMaintenance:
     # LLM: S4-5c：会话库根不是本 owner 下的真实目录时原本就不维护，算无事；解析、准入或刷新抛错算有活（不是空载）。
     # 函数用途: 解析一个 owner 的会话库并推进其读视图片，返回本步是否证明无事。
     def _refresh_owner(self, identity, stop_event) -> bool:
-        from ..agent.common.managed_owner_generation import require_managed_owner_generation
         from ..agent.gateway_parts.owner_conversation_store import (
             owner_conversation_store_from_config,
         )
+        from ..agent.user_space.managed_owner_generation import require_managed_owner_generation
 
         try:
             owner = resolve_owner_home_location(self.home.root, identity)
@@ -5474,7 +5474,7 @@ class _GatewayOwnerMaintenanceController:
     def _run_scoped_owner(self, identity, current, reports) -> None:
         key = (identity.provider, identity.owner_kind, identity.owner_id)
         try:
-            from ..agent.common.managed_owner_generation import require_managed_owner_generation
+            from ..agent.user_space.managed_owner_generation import require_managed_owner_generation
 
             location = resolve_owner_home_location(self._base_home.root, identity)
             require_managed_owner_generation("request_admission")

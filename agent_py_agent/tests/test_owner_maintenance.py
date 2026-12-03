@@ -271,11 +271,11 @@ def test_perf_e_cli_maintenance_runs_once_and_skips_subagent(tmp_path):
 def test_cli_maintenance_refuses_an_unissued_owner_generation(tmp_path):
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.common.managed_owner_generation import (
+    from agent_py_agent.agent.user_space import owner_maintenance
+    from agent_py_agent.agent.user_space.managed_owner_generation import (
         ManagedOwnerGenerationError,
         require_agent_managed_owner_generation,
     )
-    from agent_py_agent.agent.user_space import owner_maintenance
 
     home, cache = _home_with_old_cache(tmp_path)
     agent = SimpleNamespace(home_paths=home, _managed_owner_generation=object())

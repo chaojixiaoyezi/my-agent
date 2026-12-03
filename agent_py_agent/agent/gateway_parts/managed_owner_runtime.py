@@ -89,12 +89,12 @@ def managed_config_digest(config) -> str:
 # LLM: 独立准入：先签发原代次再构造全新受限Agent；构造后核owner/规范home/规范会话库，再复核代次，失败即关闭。
 # 函数用途: 为一个已启用的受管普通用户构造受限owner执行Agent。
 def prepare_managed_owner_runtime(home_root, owner, *, host_options):
-    from ..common.managed_owner_generation import (
+    from ..core import SimpleAgent
+    from ..user_space.local_user_store import LocalUserStore
+    from ..user_space.managed_owner_generation import (
         issue_managed_owner_generation,
         require_agent_managed_owner_generation,
     )
-    from ..core import SimpleAgent
-    from ..user_space.local_user_store import LocalUserStore
 
     uid = managed_local_user_id(home_root, owner)
     if uid is None:
@@ -251,7 +251,7 @@ class ManagedOwnerPool:
     # LLM: 只读当前代次缓存，不构造、不租用、不续期；停用或无法证明当前权威时与 _acquire 一样退役已缓存代次。
     # 函数用途: 让后台调度判断受管owner冷热，冷owner交预热池构建。
     def peek(self, owner):
-        from ..common.managed_owner_generation import current_managed_owner_key
+        from ..user_space.managed_owner_generation import current_managed_owner_key
 
         uid = managed_local_user_id(self._root, owner)
         if uid is None:
@@ -342,7 +342,7 @@ class ManagedOwnerPool:
     #   build=False（RC3 仅缓存取用）在无当前代缓存时直接返回 None，不腾位、不构造、不等在途 Future。
     # 函数用途: 取得并租用当前代次的受管Agent。
     def _acquire(self, owner, *, build: bool = True, touch: bool = True):
-        from ..common.managed_owner_generation import current_managed_owner_key
+        from ..user_space.managed_owner_generation import current_managed_owner_key
 
         uid = managed_local_user_id(self._root, owner)
         if uid is None:

@@ -10,13 +10,13 @@ from types import SimpleNamespace
 import pytest
 
 from agent_py_agent.agent.common import capacity_profile
-from agent_py_agent.agent.common.managed_owner_generation import (
-    ManagedOwnerGenerationError,
-)
 from agent_py_agent.agent.common.subprocess_admission import (
     reset_global_subprocess_admission_for_tests,
 )
 from agent_py_agent.agent.user_space import task_credential_material as cred_mat_mod
+from agent_py_agent.agent.user_space.managed_owner_generation import (
+    ManagedOwnerGenerationError,
+)
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.tests.test_conveyor_m04_base_cures import _credential_scripts
 

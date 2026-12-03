@@ -33,9 +33,6 @@ from agent_py_agent.agent.agent_core.run_task_workspace_writer import (
 from agent_py_agent.agent.agent_core.runtime.context_compactor import RuntimeCompactPolicy
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
 from agent_py_agent.agent.backends import BaseBackend, ModelResponse
-from agent_py_agent.agent.common.managed_owner_generation import (
-    require_agent_managed_owner_generation,
-)
 from agent_py_agent.agent.conversation import (
     compact_checkpoint as checkpoints,
 )
@@ -84,6 +81,9 @@ from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
 from agent_py_agent.agent.user_space.managed_dispatch_recovery import (
     canonical_conversation_root,
     open_legacy_conversation_store,
+)
+from agent_py_agent.agent.user_space.managed_owner_generation import (
+    require_agent_managed_owner_generation,
 )
 from agent_py_agent.agent.user_space.managed_user_governance import ManagedUserGovernanceService
 from agent_py_agent.agent.user_space.owner_resolver import (

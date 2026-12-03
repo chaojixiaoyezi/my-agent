@@ -173,7 +173,7 @@ def _opaque_owner_key(owner: tuple[str, ...]) -> str:
 # 函数用途: 在整个工作片外层绑定受管原代次与供应商会话。
 @contextmanager
 def provider_runtime_scope(agent: object, params: object):
-    from ..common.managed_owner_generation import (
+    from ..user_space.managed_owner_generation import (
         bind_managed_owner_generation,
         require_managed_owner_generation,
     )

@@ -37,7 +37,7 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING, Any
 
 from .. import owner_scoped_pool
-from ..common import cache_capacity, hot_json, managed_owner_generation, owner_write_errors
+from ..common import cache_capacity, hot_json, owner_write_errors
 from ..common.continuation import finish_immediate_steps
 from ..common.fast_dataclass import fast_frozen, fast_replace
 from ..common.memory_headroom import memory_gate_for_new_work, refresh_memory_admission_gate
@@ -69,6 +69,7 @@ from ..user_space import (
     admin_channel_identity,
     admin_password,
     approval_mode,
+    managed_owner_generation,
     owner_access,
     owner_resolver,
 )

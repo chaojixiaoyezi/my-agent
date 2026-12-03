@@ -570,19 +570,6 @@ class SubprocessAdmissionGate:
         }
 
 
-# LLM: Q-20：前台 shell、脚本、attempt 沙箱与受控命令里同一 owner 必须落进同一个公平份额桶。已绑定受管 owner 代次时
-#   一律取它的 user_id；没有绑定时退回调用方给的本地根（owner 根、工作区或工作目录，各入口原回退不变），都没有时为
-#   local/main。受管代次模块在调用时才导入，本模块不新增模块级依赖。
-# 函数用途: 取前台子进程准入的 owner 公平份额键。
-def foreground_admission_owner_key(fallback: object = None) -> str:
-    from .managed_owner_generation import current_managed_owner_generation
-
-    generation = current_managed_owner_generation()
-    if generation is not None and generation.user_id:
-        return str(generation.user_id)
-    return str(fallback or "local/main")
-
-
 # LLM: 懒初始化全局子进程准入闸门并注册健康快照提供者到 health_metrics（不反向依赖 gateway_parts）。
 # 函数用途: 获取进程级共享的子进程准入闸门单例。
 def global_subprocess_admission() -> SubprocessAdmissionGate:

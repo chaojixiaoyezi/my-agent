@@ -260,7 +260,7 @@ def test_constructor_internal_typeerror_is_not_retried(host):
 # LLM: Simulate an authority revocation at the real pre-construction generation hook.
 # 函数用途: 核对受管授权失效时不会创建替换实现或激活执行轮。
 def test_injected_type_cannot_bypass_managed_generation_refusal(host, monkeypatch):
-    from agent_py_agent.agent.common import managed_owner_generation as generation
+    from agent_py_agent.agent.user_space import managed_owner_generation as generation
 
     params = _reserved_params(host)
 
@@ -335,7 +335,7 @@ def test_injected_rebuild_failure_closes_each_constructed_worker_once(host, monk
 # LLM: Use a genuinely issued in-process generation with a controlled unchanged authority reader.
 # 函数用途: 核对构造成功后的代次属性安装失败也会清理一次。
 def test_injected_worker_generation_attachment_failure_is_closed(host, monkeypatch):
-    from agent_py_agent.agent.common import managed_owner_generation as generation
+    from agent_py_agent.agent.user_space import managed_owner_generation as generation
 
     monkeypatch.setattr(generation, "_current_authority", lambda *_args: (1, "test-security", 1))
     issued = generation.issue_managed_owner_generation(host.root, "synthetic", config_digest="test-config")

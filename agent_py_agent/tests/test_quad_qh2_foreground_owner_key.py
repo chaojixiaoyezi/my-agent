@@ -12,13 +12,14 @@ import pytest
 from agent_py_agent.agent.assets.descriptor import AssetDescriptor
 from agent_py_agent.agent.assets.script_store import ScriptStore
 from agent_py_agent.agent.attempt import process_run
-from agent_py_agent.agent.common import capacity_profile, managed_owner_generation
+from agent_py_agent.agent.common import capacity_profile
 from agent_py_agent.agent.common.subprocess_admission import (
     reset_global_subprocess_admission_for_tests,
 )
 from agent_py_agent.agent.subagents import shell_gateway_execution as gateway_exec
 from agent_py_agent.agent.subagents.shell_gateway import ShellGatewayRequest
 from agent_py_agent.agent.tooling import shell as shell_module
+from agent_py_agent.agent.user_space import managed_owner_generation
 from agent_py_agent.agent.workflows import script_runner
 
 _USER_ID = "user-q20"
@@ -55,7 +56,9 @@ def recorded_owner_keys(monkeypatch):
 
 # 函数用途: 共用键函数：绑定受管代次时取 user_id，否则取调用方给的本地根，都没有时为 local/main。
 def test_q20_helper_prefers_the_bound_managed_owner(managed_owner):
-    from agent_py_agent.agent.common.subprocess_admission import foreground_admission_owner_key
+    from agent_py_agent.agent.user_space.managed_owner_generation import (
+        foreground_admission_owner_key,
+    )
 
     root = Path("/owner/root")
     assert foreground_admission_owner_key(None) == "local/main"

@@ -386,7 +386,7 @@ class _WorkflowRunLifecycle:
         return result
 
     def _can_restore_local_initial_run(self, record):
-        from ..common.managed_owner_generation import current_managed_owner_generation
+        from ..user_space.managed_owner_generation import current_managed_owner_generation
 
         # 只允许与原独立引擎及其默认执行器等价的环境接手。宿主作用域不得用冷维护补签。
         return (type(self) is WorkflowEngine and current_managed_owner_generation() is None

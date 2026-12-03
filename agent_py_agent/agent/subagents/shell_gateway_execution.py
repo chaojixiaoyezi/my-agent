@@ -23,7 +23,6 @@ from ..common.json_io import append_private_text
 from ..common.process_spawn import SpawnPopen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
-    foreground_admission_owner_key,
     global_subprocess_admission,
     record_lease_process_exit,
 )
@@ -121,6 +120,8 @@ def _raise_if_admission_cancelled() -> None:
 
 # 函数用途: 取受控命令准入的 owner 公平份额键：受管用户优先（与各前台入口共用键函数，Q-20），其次本次工作区根，再次工作目录。
 def _admission_owner_key(decision: ShellGatewayDecision) -> str:
+    from ..user_space.managed_owner_generation import foreground_admission_owner_key
+
     audit = getattr(decision, "audit", None)
     workspace = audit.get("workspace_root") if isinstance(audit, dict) else None
     return foreground_admission_owner_key(workspace or decision.cwd)

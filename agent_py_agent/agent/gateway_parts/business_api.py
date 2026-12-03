@@ -1310,7 +1310,7 @@ def recover_native_workflow_engine(home, record, definition, *, config=None):
     """仅取当前运行网关的原生签发者，租用原 owner 执行端口一回。"""
     from types import SimpleNamespace
 
-    from ..common.managed_owner_generation import (
+    from ..user_space.managed_owner_generation import (
         bind_managed_owner_generation,
         require_managed_owner_generation,
     )

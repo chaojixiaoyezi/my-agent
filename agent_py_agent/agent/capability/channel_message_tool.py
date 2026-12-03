@@ -482,12 +482,12 @@ def deliver_host_script_intent(
     request_key: str | None = None,
 ) -> dict[str, object]:
     from ..adapter.delivery import GatewayReplyDeliveryStore, deliver_host_envelope
-    from ..common.managed_owner_generation import require_agent_managed_owner_generation
     from ..scheduler.effect_scope import (
         SchedulerEffectRejected,
         run_scheduler_delivery,
         scheduler_effect_scope,
     )
+    from ..user_space.managed_owner_generation import require_agent_managed_owner_generation
     from .channel_message_target import resolve_message_target
 
     # 合法本地未托管执行返回 None，不是拒绝；拒绝只以异常表达。

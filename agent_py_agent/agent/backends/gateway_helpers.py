@@ -1256,7 +1256,7 @@ def _gateway_urlopen_unlimited(req: urllib.request.Request, request: GatewayRequ
     timeout immediately after connect completes.
     """
 
-    from ..common.managed_owner_generation import require_managed_owner_generation
+    from ..user_space.managed_owner_generation import require_managed_owner_generation
 
     # 名额等待之后、物理连接之前复核受管原代次；失效时请求尚未发出。
     require_managed_owner_generation("gateway_provider_call")

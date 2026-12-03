@@ -31,7 +31,6 @@ from ..capability import runtime_config_reload
 from ..capability.config import CapabilityConfig
 from ..common.cancellation import ToolCancelled, raise_if_cancelled
 from ..common.fast_dataclass import fast_frozen, fast_replace
-from ..common.managed_owner_generation import require_agent_managed_owner_generation
 from ..common.mapping_types import is_mapping
 from ..concurrency.interrupt import (
     continuation_interrupt_scope,
@@ -71,6 +70,7 @@ from ..settings.reasoning_effort import (
 from ..subagents import runner_control
 from ..tooling.content_transport_policy import MAX_INLINE_WRITE_CONTENT_CHARS
 from ..tooling.runtime_contracts import ToolChoice
+from ..user_space.managed_owner_generation import require_agent_managed_owner_generation
 from . import _finalization_service, tool_ir_history
 from ._runtime_params import ToolLoopExecuteParams
 from .model import context_pressure, llm_metrics, response_provenance

@@ -719,7 +719,7 @@ class SkillLearningService:
     #   maintenance_only只由真实registry来源内部选择，完成原维护即返回，不消费后来FIFO或调用模型；默认False保原预算/人工proposals。
     # 函数用途: 在后台处理最早的一条学习请求。
     def run_pending(self, *, expected_request_path: Path | None = None, maintenance_only: bool = False) -> SkillLearningRunResult:
-        from ..common.managed_owner_generation import require_managed_owner_generation
+        from ..user_space.managed_owner_generation import require_managed_owner_generation
 
         require_managed_owner_generation("request_admission")
         enabled, live_settings = self._live_state()

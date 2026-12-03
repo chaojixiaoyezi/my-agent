@@ -100,8 +100,8 @@ def reclaim_owner_orphan_lock_files(home: MyAgentHomePaths) -> int:
 
 # 函数用途: 到期才轻量触发CLI维护，子代理、受限环境或缺少准入时安静跳过。
 def maybe_run_cli_owner_maintenance(agent: object, *, now: float | None = None) -> OwnerMaintenanceResult | None:
-    from ..common.managed_owner_generation import require_agent_managed_owner_generation
     from ..runtime_context import current_subagent_run_id
+    from .managed_owner_generation import require_agent_managed_owner_generation
 
     home = getattr(agent, "home_paths", None)
     if not isinstance(home, MyAgentHomePaths) or current_subagent_run_id(agent):
@@ -259,9 +259,9 @@ def advance_scheduler_history_slice(
     log_interval_seconds: float, now: float | None = None,
 ) -> SchedulerHistoryMaintenance:
     """独立于留存开关和调度相位追赶大欠账，续点只保存在历史投影库。"""
-    from ..common.managed_owner_generation import require_managed_owner_generation
     from ..scheduler.history_index import SchedulerHistoryCheckpoint, SchedulerHistoryIndex
     from ..scheduler.repository import _SchedulerRecordParsing
+    from .managed_owner_generation import require_managed_owner_generation
 
     require_managed_owner_generation("request_admission")
     parser = _SchedulerRecordParsing()
@@ -428,7 +428,7 @@ def run_owner_retention_if_due(
     workflow_service=None,
     config: object = None,
 ) -> OwnerMaintenanceResult:
-    from ..common.managed_owner_generation import require_managed_owner_generation
+    from .managed_owner_generation import require_managed_owner_generation
 
     require_managed_owner_generation("request_admission")
     current = float(now if now is not None else time.time())

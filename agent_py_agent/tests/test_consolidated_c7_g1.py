@@ -86,14 +86,6 @@ from agent_py_agent.agent.capability.skill_usage_receipts import (
     record_exact_negative,
     record_exact_use,
 )
-from agent_py_agent.agent.common.managed_owner_generation import (
-    ManagedOwnerGeneration,
-    ManagedOwnerGenerationError,
-    bind_managed_owner_generation,
-    current_managed_owner_generation,
-    require_agent_managed_owner_generation,
-    require_managed_owner_generation,
-)
 from agent_py_agent.agent.conversation.business_contracts import BusinessExecutionContext
 from agent_py_agent.agent.conversation.learning_source import subagent_projection
 from agent_py_agent.agent.gateway_parts.managed_owner_runtime import prepare_managed_owner_runtime
@@ -134,6 +126,14 @@ from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home, home_paths
 from agent_py_agent.agent.user_space.local_user_lifecycle import LocalUserLifecycle
 from agent_py_agent.agent.user_space.local_user_store import LocalUserStore
+from agent_py_agent.agent.user_space.managed_owner_generation import (
+    ManagedOwnerGeneration,
+    ManagedOwnerGenerationError,
+    bind_managed_owner_generation,
+    current_managed_owner_generation,
+    require_agent_managed_owner_generation,
+    require_managed_owner_generation,
+)
 from agent_py_agent.agent.user_space.managed_user_governance import ManagedUserGovernanceService
 from agent_py_agent.agent.user_space.owner_policy import resolve_effective_owner_policy
 from agent_py_agent.agent.user_space.owner_resolver import (

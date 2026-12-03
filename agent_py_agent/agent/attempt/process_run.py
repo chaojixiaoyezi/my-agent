@@ -73,7 +73,7 @@ class SandboxProcessOptions:
 
 # 函数用途: 为同步沙箱子进程准入解析稳定的 owner 公平份额键：显式 owner_key 优先，其余与各前台入口共用键函数（Q-20）。
 def _sandbox_admission_owner_key(options: SandboxProcessOptions) -> str:
-    from ..common.subprocess_admission import foreground_admission_owner_key
+    from ..user_space.managed_owner_generation import foreground_admission_owner_key
 
     if options.owner_key:
         return str(options.owner_key)

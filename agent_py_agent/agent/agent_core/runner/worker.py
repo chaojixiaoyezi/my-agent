@@ -15,7 +15,6 @@ from types import SimpleNamespace
 from typing import TYPE_CHECKING
 
 from ...backends.provider_headers import provider_agent_owner_scope
-from ...common.managed_owner_generation import current_managed_owner_generation
 from ...runtime_db.operations import RuntimeConflictError
 from ...settings import AgentConfig
 from ...settings.services.runtime_config_task import apply_task_runtime_config_overlay
@@ -23,6 +22,7 @@ from ...subagents.authorization_gate import OperationRequest, authorize_operatio
 from ...subagents.manager_runner_result_payload import RecordRunnerResultParams
 from ...subagents.models import FailureType, SubAgentRunnerResult
 from ...subagents.runner_control import runner_attempt_cancelled
+from ...user_space.managed_owner_generation import current_managed_owner_generation
 from ..subagent.params import SubagentRunParams
 from .activity_diagnostics import observe_runner_activity
 from .session_pool import (
@@ -247,8 +247,8 @@ def _run_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResul
 
 
 def _run_admitted_subagent_worker(params: RunSubagentWorkerParams) -> SubAgentRunnerResult:
-    from ...common.managed_owner_generation import bind_managed_owner_generation
     from ...core import SimpleAgent
+    from ...user_space.managed_owner_generation import bind_managed_owner_generation
 
     generation = params.managed_owner_generation
     with bind_managed_owner_generation(generation):
@@ -384,7 +384,7 @@ def _admission_closed_refusal(
 # LLM: 受管原代次在子worker构造前复核；失效时与准入关门同样不建worker、不激活、不写结果，预留执行轮原样保留。
 # 函数用途: 受管账号/安全/治理权威变化后拒绝启动新的子代理runner，未绑定代次或预览时返回None。
 def _managed_generation_refusal(params: RunSubagentWorkerParams) -> SubAgentRunnerResult | None:
-    from ...common.managed_owner_generation import (
+    from ...user_space.managed_owner_generation import (
         ManagedOwnerGenerationError,
         require_managed_owner_generation,
     )

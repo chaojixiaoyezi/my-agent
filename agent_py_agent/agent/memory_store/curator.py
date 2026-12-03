@@ -394,7 +394,7 @@ class _CuratorLifecycleMixin:
     # 函数用途: 按 live 配置与 owner 策略执行一次无模型维护节拍。
     def run_maintenance_if_due(self, *, now: datetime | None = None) -> dict[str, object]:
         from ..backends.request_scope import foreground_model_active
-        from ..common.managed_owner_generation import require_managed_owner_generation
+        from ..user_space.managed_owner_generation import require_managed_owner_generation
         from ..user_space.owner_policy import effective_memory_enabled
 
         require_managed_owner_generation("request_admission")
@@ -826,7 +826,7 @@ class _CuratorLifecycleMixin:
 
     def run_if_due(self, *, now: datetime | None = None) -> CuratorRunResult:
 
-        from ..common.managed_owner_generation import require_managed_owner_generation
+        from ..user_space.managed_owner_generation import require_managed_owner_generation
 
         require_managed_owner_generation("request_admission")
         live_cfg = self._effective_config()
@@ -2112,7 +2112,7 @@ class _CuratorRunMixin:
         date_replay=None,
     ) -> CuratorRunResult:
 
-        from ..common.managed_owner_generation import require_managed_owner_generation
+        from ..user_space.managed_owner_generation import require_managed_owner_generation
 
         require_managed_owner_generation("request_admission")
         results: list[CuratorRunResult] = []

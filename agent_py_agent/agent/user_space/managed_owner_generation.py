@@ -46,9 +46,9 @@ class ManagedOwnerGeneration:
 # LLM: 每次都冷读原账号存储、认证戳与宿主治理策略；停用、缺失或损坏均按原错误失败关闭。
 # 函数用途: 读取受管用户当前账号修订、安全指纹和治理策略修订。
 def _current_authority(root: Path, user_id: str) -> tuple[int, str, int]:
-    from ..user_space.local_user_store import LocalUserStore
-    from ..user_space.managed_user_governance import _GovernanceControl
-    from ..user_space.user_auth import _credential_fingerprint
+    from .local_user_store import LocalUserStore
+    from .managed_user_governance import _GovernanceControl
+    from .user_auth import _credential_fingerprint
 
     store = LocalUserStore(root)
     user = store.require_enabled(user_id)
@@ -131,3 +131,11 @@ def require_managed_owner_generation(phase: str) -> ManagedOwnerGeneration | Non
 def require_agent_managed_owner_generation(agent: object, phase: str) -> ManagedOwnerGeneration | None:
     with bind_managed_owner_generation(getattr(agent, "_managed_owner_generation", None)):
         return require_managed_owner_generation(phase)
+
+
+def foreground_admission_owner_key(fallback: object = None) -> str:
+    """各前台进程共用原受管用户的公平份额，未绑定时沿用调用方的本地 owner。"""
+    generation = current_managed_owner_generation()
+    if generation is not None and generation.user_id:
+        return str(generation.user_id)
+    return str(fallback or "local/main")

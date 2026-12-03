@@ -1193,7 +1193,7 @@ def execute_authorized_tool(request: AuthorizedToolDispatchRequest) -> ToolHandl
 #   error_code沿分类表的通用权限拒绝码，具体变化原因只进reported_error_code，恢复逻辑不会遇到未登记码。
 # 函数用途: 在新工具效果前确认受管账号、安全与治理权威仍是原代次。
 def _managed_generation_denial(tool_name: str, phase: str) -> ToolHandlerOutcome | None:
-    from ..common.managed_owner_generation import (
+    from ..user_space.managed_owner_generation import (
         ManagedOwnerGenerationError,
         require_managed_owner_generation,
     )

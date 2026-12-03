@@ -53,7 +53,6 @@ from ..common.nofollow_fs import ensure_private_dir
 from ..common.process_spawn import SpawnPopen
 from ..common.subprocess_admission import (
     SubprocessAdmissionTimeout,
-    foreground_admission_owner_key,
     global_subprocess_admission,
     record_lease_process_exit,
 )
@@ -2650,6 +2649,8 @@ def _run_shell_command(
                 target, timeout, _subprocess_text_env(tool.path_access_policy.owner_scope_root,
                                                     host_credential_env_names=tool.host_credential_env_names,
                                          foreground_admin_full_access=tool.path_access_policy.foreground_admin_full_access)))
+        from ..user_space.managed_owner_generation import foreground_admission_owner_key
+
         owner_key = foreground_admission_owner_key(tool.path_access_policy.owner_scope_root)
 
         def _check_win_cancelled() -> None:
@@ -2704,6 +2705,8 @@ def _run_attempt_sandboxed_shell_command(
     sandbox_read_roots: tuple[Path, ...] | None,
     sandbox_protected_paths: tuple[Path, ...] | None,
 ) -> subprocess.CompletedProcess[str]:
+    from ..user_space.managed_owner_generation import foreground_admission_owner_key
+
     owner_home = tool.path_access_policy.owner_scope_root
     owner_key = foreground_admission_owner_key(owner_home)
     cred_runtime: _ShellCredentialRuntime | None = getattr(tool, "_credential_runtime", None)
