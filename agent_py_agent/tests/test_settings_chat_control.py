@@ -168,7 +168,11 @@ def test_show_runtime_guard_wording_matches_the_set_refusal(monkeypatch, tmp_pat
     assert "只能查看和搜索" in shown.message
     assert "宿主入口或配置文件里改" not in shown.message
     refused = module.execute_settings_control(agent, _settings("/settings set repeat_fail_threshold 5"), None)
-    assert refused.ok is False and "只能查看和搜索" in refused.message
+    assert refused.ok is False
+    assert "runtime_guard" in refused.message
+    assert "not_started" in refused.message
+    assert "完整宿主管理员" in refused.message
+    assert not (tmp_path / "desktop.yaml").exists()
 
 
 def test_set_and_revert_receipts_have_no_double_space_before_default(monkeypatch, tmp_path):

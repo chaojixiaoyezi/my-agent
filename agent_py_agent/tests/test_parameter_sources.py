@@ -216,7 +216,9 @@ def test_readonly_sources_reject_modification_with_structured_code(tmp_path):
     for key in ("repeat_fail_threshold", "hard_failure_halt_enabled"):
         report = changes.set_parameter(key, "20", paths=_paths(path), origin=_ORIGIN)
         assert (report["ok"], report["code"]) == (False, "PARAMETER_SOURCE_READ_ONLY"), key
-        assert "只能查看和搜索" in report["error"]
+        assert "runtime_guard" in report["error"]
+        assert "not_started" in report["error"]
+        assert "完整宿主管理员" in report["error"]
     assert changes.reset_parameter("repeat_fail_threshold", paths=_paths(path), origin=_ORIGIN)["code"] == "PARAMETER_SOURCE_READ_ONLY"
     assert changes.parameter_history(user_path=path) == []
 

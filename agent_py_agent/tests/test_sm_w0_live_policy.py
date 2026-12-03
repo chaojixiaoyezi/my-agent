@@ -344,9 +344,8 @@ def test_main_owner_user_config_tool_and_settings_take_effect_immediately_while_
         receipt = json.loads(outcome.output)
         assert receipt["effect_when"] == EFFECT_IMMEDIATE
         assert "applied_value" in receipt
-        changed = refresh_live_switches(main_agent.config)
-        assert key in changed
         assert getattr(main_agent.config, key) == expected
+        assert refresh_live_switches(main_agent.config) == frozenset()
 
     # /settings 控制指令写入并立即热刷新生效
     monkeypatch.setattr(settings_control_service, "_scoped_home", lambda _agent, _scope: _ADMIN_HOME)
@@ -354,8 +353,8 @@ def test_main_owner_user_config_tool_and_settings_take_effect_immediately_while_
     assert cmd is not None
     res = settings_control_service.execute_settings_control(main_agent, cmd, None)
     assert res.ok, res.message
-    assert "self_learning_maintenance_mode" in refresh_live_switches(main_agent.config)
     assert main_agent.config.self_learning_maintenance_mode == "autonomous"
+    assert refresh_live_switches(main_agent.config) == frozenset()
 
     # 回滚/恢复也即刻生效且参数事务拒收非法值无副作用
     invalid = set_parameter("self_learning_recommended_explore_percent", "105", paths=WritePaths(user_path=path), origin=ChangeOrigin("model"))
