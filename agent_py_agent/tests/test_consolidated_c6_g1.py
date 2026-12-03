@@ -59,6 +59,7 @@ from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic as rewo
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root as receipt_paths
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root as rework_paths
+from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
 from agent_py_agent.agent.gateway_parts.remote_push_service import persist_push_json
 from agent_py_agent.agent.path_access_policy import PathAccessPolicy
 from agent_py_agent.agent.plugin_host.errors import HostAPIError
@@ -2239,15 +2240,39 @@ def test_poison_receipt_quarantined_once(tmp_path, caplog):
 @pytest.mark.parametrize('error', [OSError('temporary'), BlockingIOError('busy'), PermissionError('temporarily denied')])
 def test_receipt_transient_io_never_quarantines(tmp_path, monkeypatch, error):
     paths = receipt_paths(tmp_path / 'gateway')
-    receipt_seed(paths)
-    def receipt_fail(*args, **kwargs):
+    row = receipt_seed(paths)
+    source = receipt_delivery.gateway_input_receipt_path(paths, row.request_id)
+    original = source.read_bytes()
+    index = RecoveryPendingIndex(paths.root)
+    busy = isinstance(error, BlockingIOError)
+    reads, pending_versions = [], []
+
+    def receipt_fail(read_paths, request_id, **kwargs):
+        assert read_paths == paths and request_id == row.request_id
+        reads.append(request_id)
         raise error
-    monkeypatch.setattr(receipt_delivery, 'read_gateway_input_receipt', receipt_fail)
-    for _ in range(10):
-        summary = receipt_delivery.reconcile_gateway_input_receipts(paths, object())
-        assert summary['errors'] == 1 and summary['quarantined'] == 0
-        with pytest.raises(receipt_delivery.GatewayInputReconcileUnsettledError):
-            receipt_delivery.raise_if_input_reconcile_unsettled(summary)
+
+    with monkeypatch.context() as fault:
+        fault.setattr(receipt_delivery, 'read_gateway_input_receipt', receipt_fail)
+        for _ in range(10):
+            summary = receipt_delivery.reconcile_gateway_input_receipts(paths, object())
+            assert summary['quarantined'] == summary['consumed'] == 0
+            assert summary['deferred_busy'] == int(busy) and summary['errors'] == int(not busy)
+            if busy:
+                receipt_delivery.raise_if_input_reconcile_unsettled(summary)
+            else:
+                assert summary['last_error']['error_type'] == type(error).__name__
+                with pytest.raises(receipt_delivery.GatewayInputReconcileUnsettledError):
+                    receipt_delivery.raise_if_input_reconcile_unsettled(summary)
+            (pending,) = index.page('receipt')
+            assert pending[0] == row.request_id
+            pending_versions.append(pending[1])
+    assert reads == [row.request_id] * 10
+    assert len(set(pending_versions)) == 1
+    assert source.read_bytes() == original
+    settled = receipt_delivery.reconcile_gateway_input_receipts(paths, object())
+    assert settled['consumed'] == 1 and settled['errors'] == settled['deferred_busy'] == 0
+    assert index.page('receipt') == () and source.read_bytes() == original
 
 
 def test_receipt_failure_streak_resets_and_cache_is_bounded(tmp_path, monkeypatch):
@@ -2680,24 +2705,46 @@ def test_rework_publish_failure_never_deletes_source(tmp_path, monkeypatch, stag
     paths = rework_paths(tmp_path / 'gateway')
     path = rework_outbox(paths, 'old')
     original = path.read_bytes()
+    marker_parts = ('archive', 'runtime-files-published.json')
+    cold_parts = ('archive', 'client_outbox', '197001', path.name)
     write = rework_retention.write_bytes_atomic_beneath
     index = rework_retention._index
+    triggered = []
 
     def broken_write(root, parts, raw):
-        if (stage == 'marker' and parts[-1] == 'runtime-files-published.json'
-                or stage == 'bytes' and parts[-1] == 'old.json'):
+        assert root == paths.root
+        if (stage == 'marker' and parts == marker_parts or stage == 'bytes' and parts == cold_parts):
+            triggered.append(parts)
             raise OSError('injected publication failure')
         return write(root, parts, raw)
 
-    def broken_index(paths, *, writable=False):
+    def broken_index(index_paths, *, writable=False, deadline=None):
         if stage == 'index' and writable:
+            assert index_paths == paths and deadline is not None
+            triggered.append('index')
             raise OSError('injected index failure')
-        return index(paths, writable=writable)
+        return index(index_paths, writable=writable, deadline=deadline)
 
-    monkeypatch.setattr(rework_retention, 'write_bytes_atomic_beneath', broken_write)
-    monkeypatch.setattr(rework_retention, '_index', broken_index)
-    reports = rework_archive(paths, 'client_outbox')
-    assert any(r['errors'] for r in reports) and path.read_bytes() == original
+    with monkeypatch.context() as fault:
+        fault.setattr(rework_retention, 'write_bytes_atomic_beneath', broken_write)
+        fault.setattr(rework_retention, '_index', broken_index)
+        reports = rework_archive(paths, 'client_outbox')
+    assert triggered == [{'marker': marker_parts, 'bytes': cold_parts, 'index': 'index'}[stage]]
+    assert [error for report in reports for error in report['errors']] == [
+        {'name': path.name, 'error_type': 'OSError'},
+    ]
+    assert not any(report['archived_entries'] for report in reports)
+    assert path.read_bytes() == original
+    cold = paths.root.joinpath(*cold_parts)
+    assert not cold.exists()
+    assert paths.root.joinpath(*marker_parts).exists() == (stage == 'bytes')
+    assert rework_retention.lookup_runtime_file(paths, 'client_outbox', path.name) is None
+
+    recovered = rework_archive(paths, 'client_outbox')
+    assert not any(report['errors'] for report in recovered)
+    assert sum(report['archived_entries'] for report in recovered) == 1
+    assert not path.exists() and cold.read_bytes() == original
+    assert rework_retention.lookup_runtime_file(paths, 'client_outbox', path.name) == cold
 
 
 def test_rework_repeated_input_copy_is_idempotent_and_budgeted(tmp_path):
