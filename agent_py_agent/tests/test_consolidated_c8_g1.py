@@ -438,22 +438,30 @@ def test_interrupted_materialization_recovers_same_receipt(tmp_path, monkeypatch
 # 函数用途: 配额检查之后的授权撤销不能写提交日志。
 def test_quota_lock_order_and_last_guard(tmp_path, monkeypatch):
     events, allowed = [], [True]
+    root = tmp_path / 'owner'
+    base = root / 'data/business_v13'
+    journal = base / '.transaction.json'
     lock = module_w0_store.locked_private_directory
     # LLM: 仅追加锁事件，锁的获取、持有和释放仍委托原上下文管理器。
     # 函数用途: 保留实际文件锁并记录其位置。
     @contextmanager
     def tracked_lock(root, *, relative_parts, lock_name):
-        events.append('lock')
         with lock(root, relative_parts=relative_parts, lock_name=lock_name):
+            events.append('lock')
             yield
     class Admission:
         # LLM: 核对计划写入集合后撤销测试授权，不直接改写任何业务文件。
         # 函数用途: 在配额末核后撤销权限以测试提交末核。
         def check(self, changes):
+            if events == ['admission']:
+                assert not base.exists()
+                assert [(change.path, change.final_size) for change in changes] == [(journal, 0)]
+                events.append('preimage')
+                return
+            assert events == ['admission', 'preimage', 'lock']
             events.append('check')
-            base = root / 'data/business_v13'
             paths = {change.path for change in changes}
-            metadata = {base / name for name in ('async_jobs.json', 'audit_log.json', '.transaction.json')}
+            metadata = {base / 'async_jobs.json', base / 'audit_log.json', journal}
             assert metadata <= paths
             rows = paths - metadata
             assert len(paths) == len(changes) == 6
@@ -472,12 +480,13 @@ def test_quota_lock_order_and_last_guard(tmp_path, monkeypatch):
             yield Admission()
     monkeypatch.setattr(module_w0_store, 'locked_private_directory', tracked_lock)
     monkeypatch.setattr(module_w0_store, 'owner_quota_enforcer_from_policy', lambda root: Gate())
-    root = tmp_path / 'owner'
     with pytest.raises(BusinessError, match='CAPABILITY_DENIED'):
         _write(V13Store(root, authorize=lambda: allowed[0]))
-    assert events == ['admission', 'lock', 'check']
-    assert not (root / 'data/business_v13/async_jobs.json').exists()
-    assert not (root / 'data/business_v13/.transaction.json').exists()
+    assert events == ['admission', 'preimage', 'lock', 'check']
+    assert not (base / 'async_jobs.json').exists()
+    assert not (base / 'audit_log.json').exists()
+    assert not journal.exists()
+    assert not list((base / 'history').rglob('*.json'))
 
 # LLM: 仅在 tmp_path 内创建符号链接和损坏状态，外侧目录不得写入，错误不得降格为空结果。
 # 函数用途: 符号链接父链、叶子与损坏状态绝不能跟随或变成空成功。
