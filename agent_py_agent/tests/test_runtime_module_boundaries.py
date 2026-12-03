@@ -28,6 +28,7 @@ import pytest
     "from agent_py_agent.agent.conversation.goal_clock import GoalClockGroup; import sys; GoalClockGroup(); assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.conversation.store_io import safe_file_stem; import sys; assert safe_file_stem('thread/scope') == 'thread_scope'; assert 'agent_py_agent.agent.conversation.store' not in sys.modules",
     "from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter; assert callable(BufferedChunkStreamWriter)",
+    "from agent_py_agent.agent.gateway_parts import gateway_running, is_heartbeat_alive_for_request, wait_for_gateway_running; assert all(map(callable, (gateway_running, is_heartbeat_alive_for_request, wait_for_gateway_running)))",
     "from agent_py_agent.agent.gateway_parts.request_context import GatewayConversationContext; GatewayConversationContext()",
     "from agent_py_agent.agent.gateway_parts.request_history import GatewayAssistantTurn; assert GatewayAssistantTurn().metadata() == {}",
     "from agent_py_agent.agent.gateway_parts.request_binding import gateway_runtime_authority; assert gateway_runtime_authority({}, 'request') == {}",
