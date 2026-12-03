@@ -1,3 +1,33 @@
+## R9 Batch 4 导入层级与运行作用域
+
+```text
+agent_py_agent/agent/
+|-- adapter/feishu_password_card_control.py  # 飞书密码卡签名、回执与取消控制
+|-- backends/output_limits.py                # 模型输出和压缩摘要预留的共用计算
+|-- common/configured_home.py                # 配置、环境和宿主冻结的数据根选择
+|-- contracts/
+|   |-- file_write_policy.py                  # 文件写策略和原三个内置工具的有序声明
+|   |-- local_channel.py                       # 本机会话标识和 transcript 交付能力
+|   |-- runtime_ports.py                       # 窄口读取运行配置、owner 目录和子代理注册表
+|   |-- static_site_check.py                   # 产物与执行统一的站点静态检查
+|   |-- storage_lane_budget.py                 # 存储车道的共享边界与预算
+|   |-- tool_choice.py                         # 模型工具选择回执
+|   |-- tool_execution_result.py               # 已结算工具结果事实与验证
+|   `-- tool_runtime_snapshot.py               # 规范工具运行快照和稳定指纹
+|-- conversation/approval_transport.py        # 审批退役和传输错误分类
+|-- io/process_pipe_pump.py                    # POSIX 子进程输出与唤醒泵
+|-- local_storage/candidate_paths.py           # FTS 与维护使用的安全候选路径
+|-- settings/auxiliary_model_selection.py      # 后台辅助模型的持久设置
+|-- tooling/host_commands/                    # 宿主命令的执行、审批与原回执
+`-- user_space/
+    |-- managed_owner_generation.py           # 受管 owner 执行代次与授权核验
+    `-- session_admission.py                   # 互动会话的宿主准入策略
+scripts/
+`-- check_import_boundaries.py                 # 源码分层、延迟导入环和只减基线
+```
+
+`action_protocol.RunScope` 沿手动和后台入口绑定已有运行身份。`runtime_context.py` 统一保存当前作用域及退出恢复。工具授权所需证据继续沿持久租约与精确回合参数核验。
+
 ## R9 Batch 4 配置、工具与生命周期合同
 
 ```text
@@ -976,7 +1006,7 @@ agent_py_agent/
     `-- test_plan_w0_integration.py  # 四条跨片组合链，临时真实账本、假提供方和可控时钟
 ```
 
-关键文件说明：`session_lock/admission.py` 不持有第二份会话锁状态；`delivery/execution_view.py` 不执行工具、不授认领资格；`adapter/feishu_progress_card.py` 不发送、不改任务状态。W0 先发现实际投递仍消费旧 renderer；上游 `7fa990672` 已把 `DeliveryService.deliver_progress()` 接入 W6 renderer。未修改这条等值断言，当前六节点全通过，外发卡片确与同一持久草稿的 W6 投影一致；Gateway 原始进度轮询仍沿 W5 `project_execution_steps()`，不可扩大为该处已改用 W6 通用投影。这里只证明本地真实组件到假提供方边界，不证明真实飞书显示或网络可达。测试范围与状态见 [TESTS](TESTS.md)，文件唯一写者见 [WORKSTREAMS](docs/WORKSTREAMS.md)。
+关键文件说明：`user_space/session_admission.py` 不持有第二份会话锁状态；`delivery/execution_view.py` 不执行工具、不授认领资格；`adapter/feishu_progress_card.py` 不发送、不改任务状态。W0 先发现实际投递仍消费旧 renderer；上游 `7fa990672` 已把 `DeliveryService.deliver_progress()` 接入 W6 renderer。未修改这条等值断言，当前六节点全通过，外发卡片确与同一持久草稿的 W6 投影一致；Gateway 原始进度轮询仍沿 W5 `project_execution_steps()`，不可扩大为该处已改用 W6 通用投影。这里只证明本地真实组件到假提供方边界，不证明真实飞书显示或网络可达。测试范围与状态见 [TESTS](TESTS.md)，文件唯一写者见 [WORKSTREAMS](docs/WORKSTREAMS.md)。
 
 ## 2026-10-29 e905 完整优化包（sol-1..sol-14）统一集成代码地图
 
@@ -1273,7 +1303,7 @@ agent_py_agent/
 |-- agent_py_agent/agent/capability/learnpack_projection.py # 能力包订单与构建目录只读投影辅助
 |-- agent_py_agent/agent/tooling/live_manifest_projection.py # list_tools 在线清单线性字节预算裁剪投影
 |-- agent_py_agent/agent/tooling/owner_tool_scheduler.py # 单 Owner 工具并发上限闸门与同 Owner 嵌套重入调度器
-|-- agent_py_agent/agent/tooling/process_pipe_pump.py # 单线程 POSIX selector 子进程 stdout/stderr 与唤醒管道复用泵
+|-- agent_py_agent/agent/io/process_pipe_pump.py # 单线程 POSIX selector 子进程 stdout/stderr 与唤醒管道复用泵
 |-- agent_py_agent/tests/test_artifact_read_lookup_plan.py # read_artifact 单次查找计划与查询内路径缓存回归单测
 |-- agent_py_agent/tests/test_artifact_read_path_races.py # read_artifact 锚定无跟随打开、竞争切换与异常路径合同单测
 |-- agent_py_agent/tests/test_context_estimate_singleflight.py # 并发工具上下文估算单飞合并与异常传播单测
@@ -1292,7 +1322,7 @@ agent_py_agent/
 `-- docs/design/SELF_MAP_LATENCY.md # self_map 概览解耦与批量元数据投影设计说明
 ```
 
-关键文件说明：`memory_archive/artifact/reader.py`、`capability/learned_metadata_projection.py`、`capability/learnpack_projection.py`、`tooling/process_pipe_pump.py`、`artifacts/registry_projection_cache.py`、`tooling/owner_tool_scheduler.py`、`tooling/live_manifest_projection.py` 与 `agent_core/model/context_estimate_cache.py` 协同收敛 2C4G Linux 生产环境 `read_artifact`、`self_map`、`run_command`、`list_tools` 及并发工具批次的固定开销与线程切换风暴。
+关键文件说明：`memory_archive/artifact/reader.py`、`capability/learned_metadata_projection.py`、`capability/learnpack_projection.py`、`io/process_pipe_pump.py`、`artifacts/registry_projection_cache.py`、`tooling/owner_tool_scheduler.py`、`tooling/live_manifest_projection.py` 与 `agent_core/model/context_estimate_cache.py` 协同收敛 2C4G Linux 生产环境 `read_artifact`、`self_map`、`run_command`、`list_tools` 及并发工具批次的固定开销与线程切换风暴。
 
 ## 2026-10-23 插件宿主 API v2（42 动作 / v9 授权 / 普通本地用户隔离）、插话带图、非阻塞设置切换与回合完成计时
 
@@ -3521,7 +3551,7 @@ agent_py_agent/
 |   |-- core.py                         # SimpleAgent 组合入口
 |   |-- turn_end.py                     # 主/子代理共用的结束原因及技术续跑判据
 |   |-- model_guidance.py               # 完整 Prompt 与有副作用工具共用的验证/授权软提示唯一正文
-|   |-- runtime_context.py              # Tooling、Conversation 与 core 共用的线程本地 runner 身份和任务属性
+|   |-- runtime_context.py              # Tooling、Conversation 与 core 共用的 RunScope、任务属性和线程交接
 |   |-- model_request_selection.py      # 主请求渲染与发送前的可选宿主回调，不持有目录或执行权
 |   |-- gateway_model_observation.py    # Gateway 车道后主会话的一次决策观察与来源冻结
 |   |-- gateway_model_adoption.py       # 跨 Gateway/core 的完整候选验证、临时依赖与线程发送前 CAS
@@ -4888,8 +4918,8 @@ docs/
 - `agent_py_agent/agent/runtime_db/user_interrupt.py`：用户中断的唯一结构化事实。Gateway 与本地入口中断到一轮时追加 `agent_run.user_interrupted`（绑定被中断的执行代次），发现层账本自愈在 24 小时窗口内不把任务收成 cancelled，过期按原规则收口（原因 `user_interrupt_expired`）。
 - `agent_py_agent/agent/runtime_db/run_creation.py`：在调用方原事务内创建 Task→TaskRun→AgentRun→首次 Attempt 及委托/事件，普通调用与显式宿主命令共用，不能另开事务。
 - `agent_py_agent/agent/runtime_db/host_commands.py`：原事件索引与 TaskRun 冻结请求共同绑定唯一运行；本身不授予权限、不启动模型或任务调度。
-- `agent_py_agent/agent/runtime_db/host_command_execution.py`：只领取原 pending，强制原操作 Store，终态沿原运行收口；查询不初始化数据库，UNKNOWN 不重跑。
-- `agent_py_agent/agent/runtime_db/host_command_approval.py`：只在原执行区间等待精确批准，回到原 ToolExecutor 重新核验；拒绝、取消或无消费者都不启动 handler。
+- `agent_py_agent/agent/tooling/host_commands/execution.py`：只领取原 pending，强制原操作 Store，终态沿原运行收口；查询不初始化数据库，UNKNOWN 不重跑。
+- `agent_py_agent/agent/tooling/host_commands/approval.py`：只在原执行区间等待精确批准，回到原 ToolExecutor 重新核验；拒绝、取消或无消费者都不启动 handler。
 - `docs/design/HOST_COMMAND_EXECUTION.md`：显式宿主请求的登记、终态只读重放、UNKNOWN 和现有执行器接线边界。
 - `agent_py_agent/agent/conversation/task_run_closeout.py`：TaskRun 收口的唯一判定（D3 规则）。执行收口边经 `runtime_mixin` 委托调用，网关 `/recover` 子代理分支直接调用；普通完成只经 `settle_task_run_if_agent_tree_terminal` 写；准确输入静默退休可经同领域判据取消本次执行账，最终SQL拒未知/活动，TaskLink不被取消。
 - `agent_py_agent/agent/conversation/task_resources.py`：主链身份适配与整任务固定清单；热请求带正式绑定，无热请求才读取唯一主链，组合原子树后锁外清理，不重新选择资源。
@@ -5269,7 +5299,7 @@ docs/
 - `agent_py_agent/agent/gateway_compact_recovery.py`：Gateway 已绑定请求溢出后，冻结原恢复准备，只替换候选历史与证据；原 CAS 后用同一请求继续生成。
 - `agent_py_agent/agent/conversation/compact_projection.py`：只读来源与完整候选投影的临时值合同；获选材料只随原 CAS 成功返回，不形成第二持久状态。
 - `agent_py_agent/agent/conversation/compact_calibration.py`：压缩候选与压缩前计量的唯一校准口径（纯函数）。宿主在 `PreparedCompactRecovery.select` 按同一表面指纹冻结供应商观测后传入；候选比观测小按比例折算（下限 50%），不小于观测沿预检追加口径，无观测原样返回。改公式要同步预检 `_provider_calibrated_context_tokens` 的注释与 `test_compact_calibrated_candidate_gate.py`。
-- `agent_py_agent/agent/runtime_context.py`：当前 runner 的线程本地属性权威供 Tooling、Conversation 与 core 共用，作用域退出清理；不保存持久任务身份。
+- `agent_py_agent/agent/runtime_context.py`：当前 RunScope 由单一 ContextVar 持有，工具线程接收显式快照，逐步退出恢复上层作用域。持久记录与权限事实由原合同管理。
 - `agent_py_agent/agent/settings/decision_experiment_schema.py`、`decision_experiment.py`、`agent_py_agent/agent/conversation/decision_experiment.py`、`agent_py_agent/agent/contracts/model_call_budget.py`：宿主专用有限许可（v2 信封记录用户接受的经验上界口径）、原账带标签上界预留、单次发送许可消费与保守结算。
 - `agent_py_agent/agent/gateway_parts/request_experiment.py`：`/experiment` 的唯一产品授权入口；只读入口冻结的 system_task，在主轮绑定 run/attempt 后、首个模型调用前于原回合锁内写 granting→granted/rejected 回执，失败只提示用户。
 - `agent_py_agent/agent/conversation/decision_send_permit.py`、`agent_py_agent/agent/backends/provider_send_gate.py`：实验发送硬门；传输层在最终字节生成后、任何 DNS/连接/遥测前调用许可，拒绝抛不被重包装的 `ProviderSendRefused`。
@@ -5458,7 +5488,7 @@ agent_py_agent/agent/
 |-- user_space/interaction_actor_audit.py  # 原owner安全点击者审计与显示
 |-- user_space/interaction_cancellation.py  # 模型/凭据原卡取消回执
 |-- gateway_parts/model_control_dispatch.py  # 模型子卡锁外投递与父卡CAS
-`-- session_lock/card_control.py  # 原密码用户行卡片nonce和取消生命周期
+`-- adapter/feishu_password_card_control.py  # 原密码用户行卡片nonce和取消生命周期
 agent_py_agent/tests/
 |-- test_card_cancellation.py  # 凭据/模型空表单、并发与输入收口
 `-- test_card_cancellation_controls.py  # 审批、密码、OAuth、人设取消及迟到回执

@@ -3818,7 +3818,7 @@ permission/JSON 锁忙立即抛局部 ApprovalRetirementUnconfirmedError，持�
 ### D32 原审批清理与终态核收接缝（候选）
 
 - `conversation/agent_tool_approval.py`：原 native obligation 仍唯一；当前 ask 的未入 handler 事实、原 run 结算读回和原词法终态核收槽只作只读出处。原 Future 只有同一错误、准确 canonical/fullclaim/FP、原会话 claim 已结且负向清理确认时才移除；有界异常链查询仅保债，不授新写权。
-- `agent_core/tool_loop/round_execution.py`、`runtime_db/host_command_approval.py`：在原 ask catch、批准重执行之前比完整原请求和真实未执行事实。`runtime_mixin.py` 沿当前实际参数做原结算再读回，不恢复旧 Params；`subagent/run_flow.py` 只用该 child 本身的原 attempt 与原 FAILED 生命周期，父子不能互相结账。
+- `agent_core/tool_loop/round_execution.py`、`tooling/host_commands/approval.py`：在原 ask catch、批准重执行之前比完整原请求和真实未执行事实。`runtime_mixin.py` 沿当前实际参数做原结算再读回，不恢复旧 Params；`subagent/run_flow.py` 只用该 child 本身的原 attempt 与原 FAILED 生命周期，父子不能互相结账。
 - `gateway_parts/request_execution.py` 与 `request_worker.py`：原 source 活区间覆盖正常失败／取消响应及原 finish；实际终态接收成功后才把同一清理错误交原 submit Future。原 provider/restart 不为 pure 债务续跑，公开 response 不藏执行对象。
 - `runtime_db/repository.py::get_agent_run_exec_lock`：沿原连接／exec scope 纯读原行，与原 `has_active_exec_lock` 共读。getter 不按 TTL 判死、不 reclaim 或清锁。首次接收严格无锁；晚收债允许准确更高代 current 的合法新锁，旧锁、错代和旧 attempt 归属变化继续保留责任。
 - Count0/W 两个原 collector 保原 Future/claim 表、独立 controls 与一次 try。`session_pool.py` 只改原 `_raise_transport_unknown` 的同对象运输；其 std-only native observer 由根迁到 common 后仍按这个函数 hunk 合并，不覆盖整文件或复制 observer。没有新 executor、持久队列／事件或权限来源。
