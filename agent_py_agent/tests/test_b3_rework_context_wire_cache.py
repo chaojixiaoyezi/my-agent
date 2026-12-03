@@ -236,3 +236,28 @@ def test_cache_routing_and_model_switch_invalidate_estimate(tmp_path, monkeypatc
         switched = context_pressure.model_visible_context_snapshot(agent, params, prompt)
         assert switched.context_surface_fingerprint != routed.context_surface_fingerprint
         assert seen.projected == [66, 66]
+
+
+def test_same_native_revision_shares_one_cold_estimate(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+    from threading import Barrier
+
+    from agent_py_agent.agent.agent_core import native_tool_protocol
+
+    agent, params = _case(tmp_path)
+    seen = _observe(monkeypatch, agent.backend)
+    render = native_tool_protocol.render_presented_tool
+    both_rendering = Barrier(2)
+
+    def concurrent_cold_render(spec, *args, **kwargs):
+        if spec.name == "tool_search":
+            both_rendering.wait(10)
+        return render(spec, *args, **kwargs)
+
+    monkeypatch.setattr(native_tool_protocol, "render_presented_tool", concurrent_cold_render)
+    with ThreadPoolExecutor(2) as pool:
+        requests = [pool.submit(context_pressure.model_visible_context_snapshot, agent, params, params.user_prompt)
+                    for _ in range(2)]
+        first, second = (request.result(15) for request in requests)
+    assert first == second
+    assert seen.projected == seen.assembled == [66, 66]
