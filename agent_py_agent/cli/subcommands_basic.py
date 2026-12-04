@@ -12,7 +12,12 @@ from __future__ import annotations
 
 import argparse
 
-from .bootstrap import DEFAULT_CAPABILITY_CONFIG, add_resume_context_switches, deferred_cli_handler
+from .bootstrap import (
+    DEFAULT_CAPABILITY_CONFIG,
+    add_resume_context_switches,
+    bind_json_cli_handler,
+    deferred_cli_handler,
+)
 from .chat_command_parser import add_chat_subcommands
 from .commands import add_home_runtime_subcommands
 from .memory_admin_parser import add_memory_admin_subcommands
@@ -48,8 +53,7 @@ def add_status_subcommand(sub: argparse._SubParsersAction) -> None:
     status = sub.add_parser("status", help="查看 my-agent 全局状态")
     status.add_argument("--limit", type=int, default=None, help="最多显示多少条 hot/recent/timeline 项；默认读配置")
     status.add_argument("--recent", action="store_true", help="显示最近子代理列表")
-    status.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    status.set_defaults(func=deferred_cli_handler(".local_status_snapshot", "cmd_status"))
+    bind_json_cli_handler(status, ".local_status_snapshot", "cmd_status")
 
 
 def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
@@ -59,8 +63,7 @@ def _add_status_timeline_run_commands(sub: argparse._SubParsersAction) -> None:
     timeline.add_argument("--source-type", help="按来源过滤，如 gateway_request/subagent_run")
     timeline.add_argument("--event-type", help="按事件类型过滤，如 gateway_request_completed")
     timeline.add_argument("--details", action="store_true", help="显示事件 payload 摘要")
-    timeline.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    timeline.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_timeline"))
+    bind_json_cli_handler(timeline, ".local_commands", "cmd_timeline")
 
     run = sub.add_parser("run", help="运行一次智能体对话")
     run.add_argument(
@@ -114,21 +117,35 @@ def _add_memory_commands(sub: argparse._SubParsersAction) -> None:
     memory_search.add_argument("--limit", type=int, default=None, help="最多显示条数；默认读配置")
     memory_search.set_defaults(func=deferred_cli_handler(".local_commands", "cmd_memory_search"))
 
+
+def _add_archive_identity_filters(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--session-id", help="按 session_id 精确过滤")
+    parser.add_argument("--request-id", help="按 request_id 精确过滤")
+    parser.add_argument("--run-id", help="按 run_id 精确过滤")
+    parser.add_argument("--task-id", help="按 task_id 精确过滤")
+
+
+def _add_archive_exact_filters(parser: argparse.ArgumentParser, *, examples: bool) -> None:
+    _add_archive_identity_filters(parser)
+    for option, help_text, sample in (
+        ("--speaker", "按 speaker 精确过滤", "user/assistant/tool"),
+        ("--target", "按 target 精确过滤", ""),
+        ("--action", "按 action 精确过滤", "message/response/tool_call"),
+        ("--status", "按 status 精确过滤", "ok/failed"),
+        ("--tool-name", "按工具名精确过滤", ""),
+        ("--source", "按来源精确过滤", "run/gateway/subagent"),
+    ):
+        if examples and sample:
+            help_text += f"，如 {sample}"
+        parser.add_argument(option, help=help_text)
+
+
 def _add_archive_search_args(parser) -> None:
     parser.add_argument("--layer", choices=["all", "raw", "hook"], default="all", help="搜索哪一层归档")
     parser.add_argument("--date", help="只搜索某一天，格式 YYYY-MM-DD")
     parser.add_argument("--since", help="只看此时间之后的记录，支持 ISO 时间或日期")
     parser.add_argument("--until", help="只看此时间之前的记录，支持 ISO 时间或日期")
-    parser.add_argument("--session-id", help="按 session_id 精确过滤")
-    parser.add_argument("--request-id", help="按 request_id 精确过滤")
-    parser.add_argument("--run-id", help="按 run_id 精确过滤")
-    parser.add_argument("--task-id", help="按 task_id 精确过滤")
-    parser.add_argument("--speaker", help="按 speaker 精确过滤，如 user/assistant/tool")
-    parser.add_argument("--target", help="按 target 精确过滤")
-    parser.add_argument("--action", help="按 action 精确过滤，如 message/response/tool_call")
-    parser.add_argument("--status", help="按 status 精确过滤，如 ok/failed")
-    parser.add_argument("--tool-name", help="按工具名精确过滤")
-    parser.add_argument("--source", help="按来源精确过滤，如 run/gateway/subagent")
+    _add_archive_exact_filters(parser, examples=True)
     parser.add_argument("--limit", type=int, default=None, help="最多显示多少条记录；默认读配置")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
 
@@ -162,16 +179,7 @@ def _add_archive_resume_args(parser) -> None:
     parser.add_argument("--date", help="只看某一天，格式 YYYY-MM-DD")
     parser.add_argument("--since", help="只看此时间之后的归档线索")
     parser.add_argument("--until", help="只看此时间之前的归档线索")
-    parser.add_argument("--session-id", help="按 session_id 精确过滤")
-    parser.add_argument("--request-id", help="按 request_id 精确过滤")
-    parser.add_argument("--run-id", help="按 run_id 精确过滤")
-    parser.add_argument("--task-id", help="按 task_id 精确过滤")
-    parser.add_argument("--speaker", help="按 speaker 精确过滤")
-    parser.add_argument("--target", help="按 target 精确过滤")
-    parser.add_argument("--action", help="按 action 精确过滤")
-    parser.add_argument("--status", help="按 status 精确过滤")
-    parser.add_argument("--tool-name", help="按工具名精确过滤")
-    parser.add_argument("--source", help="按来源精确过滤")
+    _add_archive_exact_filters(parser, examples=False)
     parser.add_argument("--limit", type=int, default=None, help="最多显示多少条线索；默认读配置")
     parser.add_argument("--context-only", action="store_true", help="只输出可交接/注入的恢复上下文块")
     parser.add_argument("--json", action="store_true", help="输出机器可读 JSON")
@@ -210,10 +218,7 @@ def _add_memory_compact_args(parser) -> None:
     parser.add_argument("--date", help="只扫描某一天，格式 YYYY-MM-DD")
     parser.add_argument("--since", help="只看此时间之后的归档线索")
     parser.add_argument("--until", help="只看此时间之前的归档线索")
-    parser.add_argument("--session-id", help="按 session_id 精确过滤")
-    parser.add_argument("--request-id", help="按 request_id 精确过滤")
-    parser.add_argument("--run-id", help="按 run_id 精确过滤")
-    parser.add_argument("--task-id", help="按 task_id 精确过滤")
+    _add_archive_identity_filters(parser)
     parser.add_argument("--level", type=int, choices=[0, 1, 2, 3], help="只扫描指定 archive_level")
     parser.add_argument("--limit", type=int, default=None, help="最多纳入多少条归档记录；0 表示不限；默认不截断")
     parser.add_argument("--main-context-bundle-ref", default="", help="显式指定 main context bundle JSON 路径")
@@ -232,8 +237,7 @@ def add_memory_subcommands(sub: argparse._SubParsersAction) -> None:
     memory_route.add_argument("--validate", action="store_true", help="只校验路由索引冲突、死链和重复关键词")
     memory_route.add_argument("--limit", type=int, default=None, help="最多显示多少条命中 route；0 表示不截断；默认读配置")
     memory_route.add_argument("--auto-read-limit", type=int, help="最多升级多少条规则路径；默认使用配置")
-    memory_route.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    memory_route.set_defaults(func=deferred_cli_handler(".memory_commands", "cmd_memory_route"))
+    bind_json_cli_handler(memory_route, ".memory_commands", "cmd_memory_route")
 
     _add_memory_archive_subcommands(sub)
 
@@ -244,8 +248,7 @@ def _add_memory_archive_subcommands(sub: argparse._SubParsersAction) -> None:
     memory_archive_list.add_argument("--date", help="只查看某一天，格式 YYYY-MM-DD")
     memory_archive_list.add_argument("--level", type=int, choices=[0, 1, 2, 3], help="只查看指定 archive_level")
     memory_archive_list.add_argument("--limit", type=int, default=None, help="最多显示多少条记录；默认读配置")
-    memory_archive_list.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    memory_archive_list.set_defaults(func=deferred_cli_handler(".memory_archive_commands", "cmd_memory_archive_list"))
+    bind_json_cli_handler(memory_archive_list, ".memory_archive_commands", "cmd_memory_archive_list")
 
     memory_archive_search = sub.add_parser("memory-archive-search", help="按字段搜索 memory raw/hook 归档")
     memory_archive_search.add_argument("query", nargs="?", default="", help="搜索关键词；可配合字段过滤")
@@ -263,8 +266,7 @@ def _add_memory_archive_subcommands(sub: argparse._SubParsersAction) -> None:
     memory_artifact_read.add_argument("--max-chars", type=int, default=None, help="最多读取多少字符；0 表示读取全部；默认读配置")
     memory_artifact_read.add_argument("--mode", choices=["slice", "head", "tail", "search"], default="slice", help="读取模式")
     memory_artifact_read.add_argument("--query", default="", help="mode=search 时搜索的关键词")
-    memory_artifact_read.add_argument("--json", action="store_true", help="输出机器可读 JSON")
-    memory_artifact_read.set_defaults(func=deferred_cli_handler(".memory_artifact_commands", "cmd_memory_artifact_read"))
+    bind_json_cli_handler(memory_artifact_read, ".memory_artifact_commands", "cmd_memory_artifact_read")
 
     memory_fact_write = sub.add_parser("memory-fact-write", help="写入用户确认的 compact resume 补全事实")
     _add_memory_fact_write_args(memory_fact_write)
