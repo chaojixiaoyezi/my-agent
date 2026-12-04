@@ -187,6 +187,28 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         self._notify_due_change((provider, owner_kind, owner_id), **options)
         return next_due_at
 
+    def publish_later_due(
+        self, owner: dict[str, object], next_due_at: float, *, confirmed_at: float, deadline: float,
+    ) -> bool:
+        """刷新既有偏早投影，保留更新的发表及已移除的 owner 行。"""
+        key = _owner_key(owner)
+        try:
+            with closing(self._connect(deadline=deadline)) as conn, conn:
+                conn.execute("BEGIN IMMEDIATE")
+                changed = conn.execute(
+                    "UPDATE scheduler_due_owners SET next_due_at=?, updated_at=?, "
+                    "lease_until=CASE WHEN lease_until>? THEN lease_until ELSE 0 END "
+                    "WHERE provider=? AND owner_kind=? AND owner_id=? "
+                    "AND next_due_at<? AND updated_at<?",
+                    (next_due_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
+                ).rowcount
+                conn.commit()
+        except (OSError, sqlite3.Error) as exc:
+            raise SchedulerDueIndexError("scheduler later due index update failed") from exc
+        if changed:
+            self._notify_due_change(key, deadline=deadline)
+        return bool(changed)
+
     # 按到期顺序在同一事务内领取并登记租期，释放连接后才发布变更。
     def claim_due_owners(
         self,

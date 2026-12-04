@@ -2046,6 +2046,8 @@ class _SchedulerStoreSupport:
         if _claim_epoch_from_id(claim_id) is None:
             return False
         clock = self._claim_clock
+        later_publication = None
+        tick_deadline = _SCHEDULER_TICK_DEADLINE.get()
         # 续租与发布共用单叶锁，持锁区不读历史或拿资产 root 锁。
         with self.quota_enforcer.admission() as admission, locked_json_path(self.store_path):
             if self._foreign_asset_batch_visible():
@@ -2077,7 +2079,6 @@ class _SchedulerStoreSupport:
                     admission.check([OwnerQuotaChange(clock.path, size)], bounded_control_growth_bytes=65536)
                 # 续租仍持 owner 账本叶锁，不能让其它 owner 的 SQLite 写事务长时间阻塞它。
                 due_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
-                tick_deadline = _SCHEDULER_TICK_DEADLINE.get()
                 if tick_deadline is not None:
                     due_deadline = min(due_deadline, tick_deadline)
                 if self.due_index is not None and (rebuilding or next_due < previous_due):
@@ -2085,11 +2086,20 @@ class _SchedulerStoreSupport:
                                                now=time.time(), deadline=due_deadline)
                 conn.commit()
                 if self.due_index is not None and next_due > previous_due:
-                    try:
-                        self.due_index.publish_due(self.due_owner, next_due, now=time.time(), deadline=due_deadline)
-                    except SchedulerDueIndexError:
-                        # 较早旧唤醒可被执行端重新核验，续租事实已经提交。
-                        _LOGGER.warning("SCHEDULER_CLAIM_DUE_PUBLISH_DEFERRED", exc_info=True)
+                    # 本地续租已落盘，偏早的投影仍能唤醒原执行端。排序时间必须在持 owner 锁时记录。
+                    later_publication = (next_due, time.time())
+        if later_publication is not None:
+            started = time.monotonic()
+            later_deadline = started + STORAGE_LANE_SLICE_MS / 1000.0
+            if tick_deadline is not None:
+                later_deadline = min(later_deadline, tick_deadline)
+            if later_deadline > started:
+                try:
+                    self.due_index.publish_later_due(self.due_owner, later_publication[0],
+                                                     confirmed_at=later_publication[1], deadline=later_deadline)
+                except SchedulerDueIndexError:
+                    # 独立的实际写锁或 I/O 故障仍须显式报告，不能回滚已经承诺的续租。
+                    _LOGGER.warning("SCHEDULER_CLAIM_DUE_PUBLISH_DEFERRED", exc_info=True)
         return True
 
     def _can_renew_claim(self, store, run_id: str, claim_id: str) -> bool:

@@ -607,14 +607,15 @@ def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, mo
             clock.execute("UPDATE claim_clock_state SET source='old-source'")
     assert due.next_due_at(repository.due_owner) == 1031
     entered = Event()
-    publish = due.publish_due
+    before_commit = rebuild or lease_seconds == 5
+    publish_name = "publish_due" if before_commit else "publish_later_due"
+    publish = getattr(due, publish_name)
 
     def observe_publish(*args, **kwargs):
         entered.set()
         return publish(*args, **kwargs)
 
-    monkeypatch.setattr(due, "publish_due", observe_publish)
-    before_commit = rebuild or lease_seconds == 5
+    monkeypatch.setattr(due, publish_name, observe_publish)
     with ThreadPoolExecutor(1) as workers, closing(sqlite3.connect(due.path, timeout=0, isolation_level=None)) as writer:
         writer.execute("BEGIN IMMEDIATE")
         renew = workers.submit(repository.heartbeat_run, first["run_id"], claim["claim_id"],
@@ -640,6 +641,79 @@ def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, mo
         assert hints[-1] == 1011 + lease_seconds
     finally:
         remove_listener()
+
+
+def test_heartbeat_later_projection_runs_after_slow_commit_without_owner_lock(tmp_path, monkeypatch, caplog):
+    import time
+    from contextlib import contextmanager
+
+    from agent_py_agent.agent.common.json_io import locked_json_path
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+
+    _, thread, repository = _setup(tmp_path)
+    due = repository.due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    _create(repository, thread.thread_id, name="running heartbeat")
+    run, = repository.reserve_due_runs(now=1000)
+    claim = repository.claim_run(run["run_id"], lease_seconds=30, now=1001)
+    repository.mark_run_running(run["run_id"], claim["claim_id"], now=1001)
+    assert due.next_due_at(repository.due_owner) == 1031
+
+    wall = time.monotonic
+    elapsed = 0.0
+    original_scope = repository._claim_clock.write_scope
+    publish = due.publish_later_due
+    refreshed = []
+
+    class SlowCommit:
+        def __init__(self, connection):
+            self.connection = connection
+
+        def __getattr__(self, name):
+            return getattr(self.connection, name)
+
+        def commit(self):
+            nonlocal elapsed
+            self.connection.commit()
+            elapsed += 1.0
+
+    @contextmanager
+    def slow_scope():
+        with original_scope() as connection:
+            yield SlowCommit(connection)
+
+    def check_scope(*args, **kwargs):
+        assert kwargs["deadline"] > time.monotonic()
+        with locked_json_path(repository.store_path, blocking=False):
+            result = publish(*args, **kwargs)
+        refreshed.append(result)
+        return result
+
+    monkeypatch.setattr(repository._claim_clock, "write_scope", slow_scope)
+    monkeypatch.setattr(time, "monotonic", lambda: wall() + elapsed)
+    monkeypatch.setattr(due, "publish_later_due", check_scope)
+    assert repository.heartbeat_run(run["run_id"], claim["claim_id"], lease_seconds=30, now=1010)
+    assert repository.get_active_run(run["run_id"])["claim_expires_at"] == 1040
+    assert due.next_due_at(repository.due_owner) == 1040
+    assert refreshed == [True]
+    assert "SCHEDULER_CLAIM_DUE_PUBLISH_DEFERRED" not in caplog.text
+
+
+def test_later_due_projection_cannot_overwrite_newer_deadline_or_recreate_deleted_row(tmp_path):
+    import time
+
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+
+    _, _, repository = _setup(tmp_path)
+    due = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    owner = repository.due_owner
+    due.publish_due(owner, 1000, now=10)
+    assert due.publish_later_due(owner, 1100, confirmed_at=11, deadline=time.monotonic() + 1)
+    due.publish_due(owner, 950, now=13)
+    assert not due.publish_later_due(owner, 1150, confirmed_at=12, deadline=time.monotonic() + 1)
+    assert due.next_due_at(owner) == 950
+    due.publish_due(owner, 0, now=14)
+    assert not due.publish_later_due(owner, 1150, confirmed_at=12, deadline=time.monotonic() + 1)
+    assert due.next_due_at(owner) is None
 
 
 def test_gateway_learning_repair_does_not_block_other_owner_and_keeps_wake(tmp_path, monkeypatch):
