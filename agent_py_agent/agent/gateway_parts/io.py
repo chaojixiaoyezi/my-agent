@@ -280,9 +280,10 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
     if (cleanup_deadline := gateway_cleanup_deadline()) is not None:
         deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
     check_io_deadline(deadline)
+    archive_budget = {} if deadline is None else {"deadline": deadline}
     try:
         if not path.exists():
-            archived = lookup_gateway_receipt_bytes(path, no_repair=True)
+            archived = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
             if archived is None:
                 return GatewayJsonReadReport({})
             payload = json.loads(archived)
@@ -293,7 +294,7 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
                     raw = path.read_bytes()
                 except FileNotFoundError:
                     # 在 exists 与原文件锁之间完成回收的读者，仍能取得同一提交。
-                    raw = lookup_gateway_receipt_bytes(path, no_repair=True)
+                    raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
                     if raw is None:
                         raise
                 payload = json.loads(raw)
@@ -363,8 +364,9 @@ def read_json_snapshot(path: Path, *, context: str = "gateway.json.snapshot", tr
                                      transient=_transient_read_failure(exc), source_error=exc)
     check_io_deadline(deadline)
     if raw is None:
+        archive_budget = {} if deadline is None else {"deadline": deadline}
         try:
-            raw = lookup_gateway_receipt_bytes(path, no_repair=True)
+            raw = lookup_gateway_receipt_bytes(path, no_repair=True, **archive_budget)
         except BlockingIOError as exc:
             return GatewayJsonReadReport({}, _gateway_json_load_error(path, exc, context), lock_busy=True,
                                          source_error=exc)
@@ -396,14 +398,17 @@ def _gateway_receipt_root(path: Path) -> Path | None:
 
 # LLM: 只由已知Gateway队列/response布局定位同根段库，不扫描其他owner，也不创建缺失根。
 # 函数用途: 对已封存的规范文件路径提供精确字节读口。
-def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = True) -> bytes | None:
+def lookup_gateway_receipt_bytes(path: Path, *, no_repair: bool = True,
+                                 deadline: float | None = None) -> bytes | None:
     path = Path(path)
     root = _gateway_receipt_root(path)
     if root is None:
         return None
     from .owner_retention import lookup_sealed_receipt
 
-    return lookup_sealed_receipt(gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair)
+    return lookup_sealed_receipt(
+        gateway_paths_from_root(root), str(path.relative_to(root)), no_repair=no_repair, deadline=deadline,
+    )
 
 
 # LLM: Gateway 读取错误沿通用运行错误报告附加目标路径，只构造诊断、不写文件；保持 context 与异常分类供上层识别。

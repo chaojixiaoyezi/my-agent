@@ -155,9 +155,10 @@ def _planning_supervisor(monkeypatch, *, owners, plan_seconds):
 
 
 def test_planning_stops_at_the_stage_budget_and_resumes_from_the_cursor(monkeypatch):
-    supervisor, clock, planned, submitted = _planning_supervisor(monkeypatch, owners=40, plan_seconds=0.3)
+    owner_seconds = loops._THREAD_PLAN_STAGE_BUDGET_SECONDS * 0.6
+    supervisor, clock, planned, submitted = _planning_supervisor(monkeypatch, owners=40, plan_seconds=owner_seconds)
     supervisor._submit_ready_thread_ticks()
-    assert clock[0] <= loops._THREAD_PLAN_STAGE_BUDGET_SECONDS + 0.3, "预算在 owner 之间检查，最多超出一个 owner"
+    assert clock[0] <= loops._THREAD_PLAN_STAGE_BUDGET_SECONDS + owner_seconds, "预算在 owner 之间检查，最多超出一个 owner"
     assert planned == ["base", "owner-1"] and supervisor._thread_submit_counts == (2, 2)
     supervisor._inflight.clear()
     supervisor._submit_ready_thread_ticks()

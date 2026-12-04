@@ -279,3 +279,55 @@ def test_dead_model_wait_finishes_after_scan_budget_and_skips_busy_original(tmp_
             assert response["side_effect_state"] == "unknown"
     finally:
         scan.close()
+
+
+def test_projection_deadline_rolls_back_and_keeps_healthy_writer(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import recovery_pending_index as projection
+
+    paths = _paths(tmp_path)
+    index = RecoveryPendingIndex(paths.root)
+    with index.connect() as db:
+        db.execute("INSERT INTO meta VALUES ('before', 'retained')")
+
+    clock = [time.monotonic()]
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    timed = RecoveryPendingIndex(paths.root, blocking=False, deadline=clock[0] + 0.075)
+    with pytest.raises(BlockingIOError, match="IO resource budget expired"), timed.connect() as overdue:
+        assert overdue._projection_checkpoint_disabled
+        overdue.execute("INSERT INTO meta VALUES ('overdue', 'must rollback')")
+        clock[0] += 1
+    with index.connect() as resumed:
+        assert resumed is overdue
+        assert resumed.execute("SELECT value FROM meta WHERE key='overdue'").fetchone() is None
+        assert resumed.execute("SELECT value FROM meta WHERE key='before'").fetchone() == ("retained",)
+    projection.discard_budgeted_writer(index.path)
+
+
+def test_ready_scan_defers_expired_source_read_and_revisits_original(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    while ready.reconcile_ready_slice(paths.inbox):
+        pass
+    original = paths.inbox / "timed-interleave.json"
+    _write(original, _payload(original.stem))
+    clock = [time.monotonic()]
+    deadline = clock[0] + 0.075
+    monkeypatch.setattr(time, "monotonic", lambda: clock[0])
+    read = io.read_json_snapshot
+    read_deadlines = []
+
+    def expire_snapshot(path, **kwargs):
+        if path == original:
+            read_deadlines.append(kwargs["deadline"])
+            clock[0] += 0.080
+        return read(path, **kwargs)
+
+    deferred = []
+    with monkeypatch.context() as patch:
+        patch.setattr(io, "read_json_snapshot", expire_snapshot)
+        assert ready.reconcile_ready_slice(paths.inbox, deadline=deadline, on_deferred=deferred.append)
+    assert read_deadlines == [deadline]
+    assert [(item.phase, item.reason) for item in deferred] == [("observe", "deadline")]
+    for _ in range(10):
+        if not ready.reconcile_ready_slice(paths.inbox, deadline=clock[0] + 0.075):
+            break
+    assert [path for path, _ in ready.select_ready_requests(paths.inbox).candidates] == [original]

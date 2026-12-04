@@ -201,6 +201,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             yield db
         return
     entered_lock = False
+    deferred = None
     try:
         check_io_deadline(deadline)
         asked = health_metrics.monotonic()
@@ -256,13 +257,20 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     timeout_ms = int(_projection_busy_timeout(blocking, deadline) * 1000)
                     db.execute(f"PRAGMA busy_timeout={timeout_ms}").close()
                     db.execute("PRAGMA synchronous=FULL").close()
-                    check_io_deadline(deadline)
-                    granted = health_metrics.monotonic()
-                    health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
-                    with db:
-                        yield db
-                        check_io_deadline(deadline)
-                    health_metrics.SQLITE_DB_WRITE_HOLD.observe(health_metrics.monotonic() - granted, str(path))
+                    try:
+                        with db:
+                            check_io_deadline(deadline)
+                            granted = health_metrics.monotonic()
+                            health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
+                            yield db
+                            check_io_deadline(deadline)
+                    except BlockingIOError as exc:
+                        if exc.errno is not None or deadline is None or time.monotonic() < deadline:
+                            raise
+                        # 已成功回滚；先正常归还健康连接，避免到期后同步关闭并检查点。
+                        deferred = exc
+                    if granted is not None:
+                        health_metrics.SQLITE_DB_WRITE_HOLD.observe(health_metrics.monotonic() - granted, str(path))
                     if not _has_projection_wal(old_sidecars):
                         _remember_projection_wal_binding(db, path, identity, old_sidecars, sidecars)
             except BlockingIOError:
@@ -271,6 +279,8 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
             except BaseException:
                 discard_budgeted_writer(path)
                 raise
+        if deferred is not None:
+            raise deferred
     except sqlite3.OperationalError as exc:
         if sqlite_error_details(exc).get("category") in {"busy", "locked"}:
             raise BlockingIOError(errno.EBUSY, "projection is busy", str(path)) from exc

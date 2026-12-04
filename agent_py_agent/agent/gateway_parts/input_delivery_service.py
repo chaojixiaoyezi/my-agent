@@ -2176,7 +2176,7 @@ def _reconcile_receipt_paths(paths: GatewayPaths, *, limit: int) -> tuple[Path, 
     cursor_path = receipt_dir / "state" / "reconcile_cursor.json"
     deadline = gateway_cleanup_deadline()
     check_io_deadline(deadline)
-    report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read")
+    report = read_json_snapshot(cursor_path, context="gateway.input_reconcile_cursor.read", deadline=deadline)
     check_io_deadline(deadline)
     _raise_for_input_read_report(report, "gateway input reconcile cursor is unreadable")
     previous = report.payload.get("last_name", "")

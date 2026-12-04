@@ -95,6 +95,7 @@ from ..agent.gateway_parts.request_worker import (
     terminalize_unhandled_claimed_gateway_request,
 )
 from ..agent.gateway_parts.restart_service import RESTART_DRAIN_HOLD_REASON, restart_draining
+from ..agent.observability import gc_pause_meter
 from ..agent.observability.concurrency_metrics import background_tick_inflight
 from ..agent.owner_activity_index import OwnerActivityIndex, next_hint_revision
 from ..agent.owner_scoped_pool import discovery_record_scope, shared_active_owner_registry
@@ -167,7 +168,7 @@ _DISPATCH_SEGMENT_SLOW_LOG_SECONDS = 1.0
 # 一次失败最多等一秒再读同一页；新唤醒提示也不跳过磁盘错误冷却。
 _OWNER_DISCOVERY_FAILURE_RETRY_SECONDS = 1.0
 # 后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。
-_THREAD_PLAN_STAGE_BUDGET_SECONDS = 0.5
+_THREAD_PLAN_STAGE_BUDGET_SECONDS = 0.25
 # Gateway 派发循环单次同步的所有者数量上限。
 _OWNER_SYNC_SLICE_COUNT = 16
 _OWNER_DISCOVERY_EXECUTOR = None
@@ -1882,22 +1883,27 @@ class _RequestDispatcher:
             backoff.record_success()
             return 0.0
         finally:
-            elapsed = max(0.0, time.monotonic() - started)
+            finished = time.monotonic()
+            elapsed = max(0.0, finished - started)
             note_segment(site.context, elapsed * 1000.0)
             if elapsed >= _DISPATCH_SEGMENT_SLOW_LOG_SECONDS:
+                gc_ms = gc_pause_meter.pause_ms_between(started, finished)
+                gc_overlap = "unknown" if gc_ms is None else f"{gc_ms:.3f}"
                 # RF-W3：段内登记了阶段计时（终态投影、输入对账）时一并带出，分辨锁等待与真实工作量。
                 if stages:
                     logging.getLogger(__name__).warning(
-                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d stages=%s",
+                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d stages=%s gc_overlap_ms=%s",
                         site.context,
                         round(elapsed * 1000),
                         format_segment_stages(stages),
+                        gc_overlap,
                     )
                 else:
                     logging.getLogger(__name__).warning(
-                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d",
+                        "GATEWAY_DISPATCH_SEGMENT_SLOW segment=%s elapsed_ms=%d gc_overlap_ms=%s",
                         site.context,
                         round(elapsed * 1000),
+                        gc_overlap,
                     )
 
     # LLM: closing催收有界且独立于恢复退避，每拍检查硬期限；不代执行器结算，不释放claim。
@@ -3617,6 +3623,8 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
         deadline: float,
     ) -> list[str]:
         """只在本 owner 的规划阶段激活 SQLite 作用域，返回后才提交车道。"""
+        from ..agent.io.sqlite_pool import nonblocking_sqlite_checkout
+
         owner_slots = max(0, owner_limit - len(active_threads))
         if owner_slots <= 0:
             return []
@@ -3627,7 +3635,7 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
             wait, cap, signature, reset = self._owner_plan_backoff_state(owner_key, scheduler, active=active)
             if wait:
                 return []
-            with self._planner_sqlite_scope(owner_key):
+            with self._planner_sqlite_scope(owner_key), nonblocking_sqlite_checkout():
                 try:
                     scheduler.prepare_tick(now=planned_at, include_orphan_supervision=False, deadline=deadline)
                 except ObservationIndexIncomplete:
@@ -4124,12 +4132,15 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
                 phases["submit"] = round(max(0.0, (end - submit_started) * 1000))
             total = max(0.0, end - tick_started)
             if total >= _DISPATCH_SEGMENT_SLOW_LOG_SECONDS:
+                gc_ms = gc_pause_meter.pause_ms_between(tick_started, end)
                 logging.getLogger(__name__).warning(
-                    "GATEWAY_BACKGROUND_TICK_SLOW total_ms=%d phases=%s segments=%d candidates_planned=%d submit_ms=%d",
+                    "GATEWAY_BACKGROUND_TICK_SLOW total_ms=%d phases=%s segments=%d"
+                    " candidates_planned=%d submit_ms=%d gc_overlap_ms=%s",
                     round(total * 1000),
                     ",".join(f"{name}:{phases[name]}" for name in _BACKGROUND_TICK_PHASES),
                     *self._thread_submit_counts,
                     phases["submit"],
+                    "unknown" if gc_ms is None else f"{gc_ms:.3f}",
                 )
         if not reports:
             return False

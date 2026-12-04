@@ -24,7 +24,11 @@ from contextvars import ContextVar
 from pathlib import Path
 from types import SimpleNamespace
 
-from ..common.json_io import read_json_object_report, write_private_json_file_atomic_unlocked
+from ..common.json_io import (
+    check_io_deadline,
+    read_json_object_report,
+    write_private_json_file_atomic_unlocked,
+)
 from ..common.subprocess_admission import (
     occupied_runner_attempt_run_ids,
     occupied_runner_attempts_for_run,
@@ -2440,12 +2444,19 @@ def _obligation_directory(paths) -> Path:
     return Path(paths.root) / _OBLIGATION_DIRECTORY
 
 
-def _obligation_names(directory: Path) -> list[str]:
+def _obligation_names(directory: Path, *, limit: int | None = None, deadline: float | None = None) -> list[str]:
+    names = []
     try:
         with os.scandir(directory) as entries:
-            return [entry.name for entry in entries if entry.name.endswith(".json") and not entry.name.startswith(".")]
+            for entry in entries:
+                check_io_deadline(deadline)
+                if entry.name.endswith(".json") and not entry.name.startswith("."):
+                    names.append(entry.name)
+                    if limit is not None and len(names) >= limit:
+                        break
     except FileNotFoundError:
         return []
+    return names
 
 
 def _counted(outcome: str) -> str:
@@ -2461,18 +2472,22 @@ def count_stop_outcome(outcome: str) -> None:
 # LLM: 登记失败（容量、磁盘、权限）绝不抛给停止调用方；回执本身仍是权威，进行中的回执由 GET 与回执保留扫描补登记。
 #   noted_at 只由补登记传入回执的冻结时刻，放弃期限仍从首次受理算起；首次登记缺省取当前时刻。
 # 函数用途: 首次受理时登记一条停止义务并唤醒收敛车道。
-def note_stop_obligation(paths, operation_id: str, *, noted_at: float | None = None) -> bool:
+def note_stop_obligation(paths, operation_id: str, *, noted_at: float | None = None,
+                         deadline: float | None = None) -> bool:
     try:
         directory = _obligation_directory(paths)
         path = directory / f"{operation_id}.json"
         now = time.time()
         anchor = now if noted_at is None else float(noted_at)
         if not path.exists():
-            if len(_obligation_names(directory)) >= _STOP_OBLIGATION_LIMIT_RECORDS:
+            if len(_obligation_names(directory, limit=_STOP_OBLIGATION_LIMIT_RECORDS,
+                                     deadline=deadline)) >= _STOP_OBLIGATION_LIMIT_RECORDS:
                 _counted("obligation_capped")
                 logger.warning("GATEWAY_STOP_OBLIGATION_CAPPED")
                 return False
+            check_io_deadline(deadline)
             directory.mkdir(mode=0o700, parents=True, exist_ok=True)
+            check_io_deadline(deadline)
             write_private_json_file_atomic_unlocked(path, {
                 "schema_version": _OBLIGATION_SCHEMA, "operation_id": operation_id, "noted_at": anchor})
         with _LOCK:
@@ -2482,7 +2497,9 @@ def note_stop_obligation(paths, operation_id: str, *, noted_at: float | None = N
         _wake(paths)
         _counted("obligation_noted")
         return True
-    except Exception:  # noqa: BLE001 - 义务登记失败不影响停止本身
+    except Exception as exc:  # noqa: BLE001 - 义务登记失败不影响停止本身
+        if isinstance(exc, BlockingIOError) and deadline is not None and time.monotonic() >= deadline:
+            return False  # 回执保留原责任，下一轮仍可发现并补登记。
         logger.warning("GATEWAY_STOP_OBLIGATION_NOTE_FAILED", exc_info=True)
         _counted("obligation_unavailable")
         return False
@@ -2493,8 +2510,10 @@ def note_stop_obligation(paths, operation_id: str, *, noted_at: float | None = N
 #   "放弃→补登记→再放弃"无界循环；先查文件再查放弃记录，与放弃时先记录再删文件配合。调用方只在回执仍是带清单的
 #   进行中 stop 时调用。
 # 函数用途: 为仍进行中的 stop 回执补登记缺失的停止义务，返回是否补登记成功。
-def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None = None) -> bool:
+def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None = None,
+                            deadline: float | None = None) -> bool:
     try:
+        check_io_deadline(deadline)
         if (_obligation_directory(paths) / f"{operation_id}.json").exists():
             return False
         key = _root_key(paths)
@@ -2504,7 +2523,8 @@ def restore_stop_obligation(paths, operation_id: str, *, noted_at: float | None 
         index = _INDEXES.get(key)
         if index is not None and operation_id in index.abandoned:
             return False
-    restored = note_stop_obligation(paths, operation_id, noted_at=noted_at)
+    options = {} if deadline is None else {"deadline": deadline}
+    restored = note_stop_obligation(paths, operation_id, noted_at=noted_at, **options)
     if restored:
         _counted("obligation_restored")
     return restored

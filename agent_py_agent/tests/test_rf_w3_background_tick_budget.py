@@ -403,6 +403,7 @@ def _segment_dispatcher():
 def test_t3_4_lane_slow_line_carries_stage_timings(tmp_path, monkeypatch, caplog):
     monkeypatch.setattr(gateway_loops, "_DISPATCH_SEGMENT_SLOW_LOG_SECONDS", 0.01)
     dispatcher = _segment_dispatcher()
+    monkeypatch.setattr(gateway_loops.gc_pause_meter, "pause_ms_between", lambda started, ended: 10.25)
 
     def operation():
         with loop_health_module.segment_stage("read"):
@@ -414,6 +415,7 @@ def test_t3_4_lane_slow_line_carries_stage_timings(tmp_path, monkeypatch, caplog
         dispatcher._run_segment(gateway_loops._PROJECTION_SITE, gateway_loops.LoopErrorBackoff(), operation, lane=True)
     slow = [record.getMessage() for record in caplog.records if "GATEWAY_DISPATCH_SEGMENT_SLOW" in record.getMessage()]
     assert len(slow) == 1 and " stages=read:" in slow[0] and ",cursor:" in slow[0]
+    assert " gc_overlap_ms=10.250" in slow[0]
 
     # 真实终态投影步在收集作用域内登记 candidates 与 cursor 阶段；作用域外调用不记录。
     paths = gateway_paths_from_root((tmp_path / "gateway").resolve())

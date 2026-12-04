@@ -15630,7 +15630,7 @@
     {
       "name": "_THREAD_PLAN_STAGE_BUDGET_SECONDS",
       "file": "agent_py_agent/cli/gateway_loops.py",
-      "value": 0.5,
+      "value": 0.25,
       "unit": "秒",
       "category": "上限预算",
       "description": "后台主循环每拍规划就绪会话（逐 owner 的 prepare/ready 查询）的时间预算秒数；用尽后下一拍从 owner 游标处继续。"

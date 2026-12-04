@@ -57,6 +57,7 @@ from .io import (
     try_locked_file_transition,
     write_json_file_atomic,
 )
+from .loop_health import segment_stage
 from .paths import GatewayPaths
 from .queue_service import QueuedStopCleanupPending
 
@@ -395,10 +396,14 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
         info = _control_receipt_stat(directory, name)
         if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
             return
-        raw = _control_retention_raw(paths.root, name)
-        if raw is None:
+        if time.monotonic() >= deadline:
             return
-        receipt = GatewayControlOperationReceipt.from_dict(load_strict_json(raw))
+        with segment_stage("receipt_read"):
+            raw = _control_retention_raw(paths.root, name)
+        if raw is None or time.monotonic() >= deadline:
+            return
+        with segment_stage("receipt_validate"):
+            receipt = GatewayControlOperationReceipt.from_dict(load_strict_json(raw))
         if receipt.operation_id != operation_id:
             return
         if (receipt.command_kind == "stop" and receipt.stop_manifest is not None
@@ -406,7 +411,11 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             from .stop_convergence import restore_stop_obligation
 
             # 收敛或补交尚未结束时，原车道可从回执恢复；仍按原终态保留期退役。
-            restore_stop_obligation(paths, operation_id, noted_at=_stop_deadline_origin(receipt.stop_manifest) or receipt.updated_at)
+            with segment_stage("restore_stop"):
+                restore_stop_obligation(
+                    paths, operation_id, deadline=deadline,
+                    noted_at=_stop_deadline_origin(receipt.stop_manifest) or receipt.updated_at,
+                )
         if receipt.state not in _CONTROL_SETTLED_STATES:
             result["kept_nonterminal"] += 1
             return
@@ -424,7 +433,7 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             return
         path = gateway_control_operation_path(paths, operation_id)
         # 原操作事务在外，回执文件锁在内。锁内重核原内容及目录身份，避免旧快照覆盖状态推进。
-        with try_gateway_control_operation_transition(paths, operation_id) as admitted:
+        with segment_stage("retire"), try_gateway_control_operation_transition(paths, operation_id) as admitted:
             if not admitted:
                 return
             with try_locked_file_transition(path, category=LockLevel.JSON_PATH) as locked:

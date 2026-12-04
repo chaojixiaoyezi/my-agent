@@ -24,6 +24,7 @@ from ..backends.provider_backoff import (
     provider_backoff_active_routes,
 )
 from ..io.sqlite_connection import sqlite_error_details
+from .loop_health import segment_stage
 from .recovery_pending_index import (
     ProjectionReadUnavailableError,
     directory_page,
@@ -595,13 +596,15 @@ def move_pending_request(
         track_gateway_inbox_requeue(gateway_paths_from_root(target.parents[2]), payload)
 
 
-def _observe(inbox: Path, path: Path, stamp: str) -> tuple[str, dict] | None:
+def _observe(inbox: Path, path: Path, stamp: str, *, deadline: float | None = None) -> tuple[str, dict] | None:
     """复用调用方刚取得的读前版本，完整校验读后版本。"""
     from .io import read_json_snapshot
 
     if stamp in {"invalid", "missing"}:
         return stamp, {}
-    report = read_json_snapshot(path, context="gateway.ready.snapshot", trusted_root=inbox.parent.parent)
+    report = read_json_snapshot(
+        path, context="gateway.ready.snapshot", trusted_root=inbox.parent.parent, deadline=deadline,
+    )
     if projection_file_stamp(path) != stamp or report.lock_busy or report.transient:
         return None
     return stamp, report.payload
@@ -624,7 +627,7 @@ class ReadyReconcileDeferral:
     sqlite_errorcode: int | None = None
 
 
-class _ReadyDeadlineExpired(Exception):
+class _ReadyDeadlineExpired(BlockingIOError):
     pass
 
 
@@ -830,9 +833,10 @@ def _observe_ready_batch(inbox: Path, budget: _ReadyDeadline, names: tuple[str, 
             deferred = _take_deferred_observation(inbox, name, row, before) if started is not None else None
             if deferred is None:
                 try:
-                    observed = _observe(inbox, path, before)
+                    options = {} if budget.deadline is None else {"deadline": budget.deadline}
+                    observed = _observe(inbox, path, before, **options)
                 except BlockingIOError as error:
-                    if started is None or budget.deferral(error) is None:
+                    if started is None or budget.expired() or budget.deferral(error) is None:
                         raise
                     observed = None
                 deferred = _DeferredObservation(row, before, observed[1] if observed is not None else None)
@@ -912,9 +916,10 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     limit = _PAGE if budget.deadline is None else _READY_TIMED_PAGE_ENTRIES
     hints = _peek_ready_hints(inbox, limit=limit)
     budget.check()
-    sweep, audit, dirty, audit_names, settled, migrating = _read_ready_page(
-        db_path, budget, current, now, bool(hints), limit,
-    )
+    with segment_stage("snapshot"):
+        sweep, audit, dirty, audit_names, settled, migrating = _read_ready_page(
+            db_path, budget, current, now, bool(hints), limit,
+        )
     if settled:
         if not migrating and on_settled is not None:
             on_settled(float(audit[1]))
@@ -924,13 +929,15 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     if (complete and stamp != current) or not stamp:
         stamp, cookie, complete = current, "", False
     budget.check("discover")
-    found, next_cookie, eof = directory_page(inbox, cookie, limit=limit) if not complete else ((), cookie, True)
+    with segment_stage("directory"):
+        found, next_cookie, eof = directory_page(inbox, cookie, limit=limit) if not complete else ((), cookie, True)
     directory_names = tuple(name for name in found if name.endswith(".json") and _valid_leaf(name))
     names = tuple(dict.fromkeys((*hints, *dirty, *audit_names, *directory_names)))
     rows = {}
     if names:
         budget.check("snapshot")
-        with private_projection_connection(db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
+        with segment_stage("row_lookup"), private_projection_connection(
+                db_path, blocking=False, read_only=True, deadline=budget.deadline) as db:
             rows = {row[0]: row[1:] for row in db.execute(
                 f"""SELECT name, revision, stamp, dirty, history_wait, backoff_revision FROM requests
                     WHERE name IN ({','.join('?' for _ in names)})""", names)}
@@ -944,7 +951,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
     try:
         for offset in range(0, max(1, len(names)), _READY_WRITE_BATCH_ENTRIES):
             batch_names = names[offset:offset + _READY_WRITE_BATCH_ENTRIES]
-            observations, unobserved, count = _observe_ready_batch(inbox, budget, batch_names, rows, hints)
+            with segment_stage("observe"):
+                observations, unobserved, count = _observe_ready_batch(inbox, budget, batch_names, rows, hints)
             visited = batch_names[:count]
             partial = count < len(batch_names)
             processed.update(visited)
@@ -965,7 +973,8 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                 next_audit_at = next_audit[1]
             if observations or next_sweep != sweep or next_audit != audit:
                 budget.check("publish")
-                with private_projection_connection(db_path, blocking=False, deadline=budget.deadline) as db:
+                with segment_stage("publish"), private_projection_connection(
+                        db_path, blocking=False, deadline=budget.deadline) as db:
                     with budget.sql(db):
                         db.execute("BEGIN IMMEDIATE")
                         applied, ready_names, deferred, raced = _publish_ready_batch(
