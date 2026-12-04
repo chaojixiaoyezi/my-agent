@@ -1156,3 +1156,42 @@ def test_auxiliary_clock_logged_by_lock_errno_or_io_failure(tmp_path, monkeypatc
     assert "reason=lock_contended" in busy.message and f"errno={errno.EBUSY}" in busy.message
     assert failed.levelno == logging.WARNING and failed.exc_info[0] is OSError
     assert "reason=sync_failed" in failed.message and f"errno={errno.EIO}" in failed.message
+
+
+def test_legacy_due_repair_waits_for_explicit_completion_and_backs_off(tmp_path, monkeypatch):
+    from agent_py_agent.cli import gateway_loops
+
+    clock = SimpleNamespace(now=100.0)
+    monkeypatch.setattr(gateway_loops, 'time', SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(gateway_loops, '_startup_grace_active', lambda _controller: False)
+    reports = iter([{'errors': 1, 'completed': False}, {'scanned': 1}, {'completed': True}])
+    attempts = []
+
+    def repair(owners_dir):
+        assert owners_dir == tmp_path
+        attempts.append(clock.now)
+        if len(attempts) == 1:
+            raise OSError('owner directory temporarily inaccessible')
+        return next(reports)
+
+    controller = gateway_loops._GatewaySchedulerDueController.__new__(gateway_loops._GatewaySchedulerDueController)
+    controller._base_agent = SimpleNamespace(home_paths=SimpleNamespace(owners_dir=tmp_path))
+    controller._due_index = SimpleNamespace(repair_legacy_owner_ledgers=repair)
+    controller._legacy_repair_done = False
+    controller._legacy_repair_retry_at = 0.0
+    backoff = gateway_loops.BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS
+
+    for expected_attempts in (1, 2, 3):
+        controller._repair_legacy_once()
+        assert len(attempts) == expected_attempts
+        assert controller._legacy_repair_done is False
+        clock.now += backoff / 2
+        controller._repair_legacy_once()
+        assert len(attempts) == expected_attempts
+        clock.now += backoff / 2
+
+    controller._repair_legacy_once()
+    assert controller._legacy_repair_done is True
+    clock.now += backoff
+    controller._repair_legacy_once()
+    assert attempts == [100.0 + i * backoff for i in range(4)]

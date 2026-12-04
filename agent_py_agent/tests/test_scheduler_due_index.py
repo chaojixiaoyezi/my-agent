@@ -4,6 +4,7 @@ import json
 import os
 import threading
 import time
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -136,6 +137,44 @@ def test_due_index_retries_legacy_scan_after_unreadable_owner_store(tmp_path) ->
     assert first == {"completed": False, "scanned": 1, "indexed": 0, "errors": 1}
     assert second == {"completed": True, "scanned": 1, "indexed": 1, "errors": 0}
     assert [row.owner_id for row in index.snapshot()] == ["broken-user"]
+
+
+@pytest.mark.parametrize("retired", [False, True])
+def test_due_index_retries_only_failed_legacy_owner(tmp_path, monkeypatch, retired):
+    from agent_py_agent.agent.scheduler import due_index as due_module
+
+    owners = tmp_path / "owners"
+    stores = {}
+    for owner in ("healthy", "retry"):
+        store = owners / "providers" / "feishu" / "users" / owner / "data" / "scheduler" / "store.json"
+        store.parent.mkdir(parents=True)
+        store.write_text(json.dumps({**_store(next_run_at=200), "updated_at": 100}), encoding="utf-8")
+        stores[owner] = store
+
+    original_read = Path.read_text
+    reads = []
+
+    def read(path, *args, **kwargs):
+        if path in stores.values():
+            reads.append(path)
+            if path == stores["retry"] and reads.count(path) == 1:
+                raise OSError("temporary owner ledger read failure")
+        return original_read(path, *args, **kwargs)
+
+    monkeypatch.setattr(Path, "read_text", read)
+    index = SchedulerDueIndex(tmp_path / "scheduler.sqlite3")
+    assert index.repair_legacy_owner_ledgers(owners) == {"completed": False, "scanned": 2, "indexed": 1, "errors": 1}
+    assert [row.owner_id for row in index.snapshot()] == ["healthy"]
+    monkeypatch.setattr(due_module, "_discover_legacy_owner_ledgers", lambda _root: pytest.fail("discovery repeated"))
+    if retired:
+        stores["retry"].unlink()
+    assert index.repair_legacy_owner_ledgers(owners) == {
+        "completed": True, "scanned": 1, "indexed": int(not retired), "errors": 0,
+    }
+    assert [row.owner_id for row in index.snapshot()] == (["healthy"] if retired else ["healthy", "retry"])
+    assert reads.count(stores["healthy"]) == 1
+    assert reads.count(stores["retry"]) == (1 if retired else 2)
+    assert SchedulerDueIndex(index.path).repair_legacy_owner_ledgers(owners)["completed"] is True
 
 
 def test_due_index_legacy_scan_does_not_follow_owner_symlinks(tmp_path) -> None:
@@ -500,9 +539,9 @@ def test_cpu6_origin_migration_still_uses_original_transaction(tmp_path, monkeyp
 
     # LLM: 不替换原锁或原事务结果，只记录是否进入写方验证。
     # 函数用途: 统计真实变更事务调用次数。
-    def scope():
+    def scope(**kwargs):
         calls.append(1)
-        return original()
+        return original(**kwargs)
 
     monkeypatch.setattr(repo, "_mutation_scope", scope)
     with pytest.raises(SchedulerConflictError, match="不能替换"):
@@ -518,9 +557,9 @@ def test_cpu6_changed_context_and_wake_still_use_original_transactions(tmp_path,
 
     # LLM: 只计数，原锁顺序、配额及账本写入不做替换。
     # 函数用途: 观察实质变更是否进入原事务。
-    def scope():
+    def scope(**kwargs):
         calls.append(1)
-        return original()
+        return original(**kwargs)
 
     monkeypatch.setattr(repo, "_mutation_scope", scope)
     assert repo.prepare_run_context(run["run_id"], {"first": True})["execution_context"] == {"first": True}

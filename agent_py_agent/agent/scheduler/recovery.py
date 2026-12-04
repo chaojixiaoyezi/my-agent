@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import logging
+import sqlite3
 import time
 from collections.abc import Iterable, Mapping
 from dataclasses import dataclass
@@ -167,6 +168,8 @@ class _RecoveryObservation:
 
 def recover_run_page(repository, *, current, page):
     """逐键保留完成的读取、进程观察与编码，再原子核验并结算。"""
+    from .repository import SchedulerTickBudgetExhausted
+
     if page.expired():
         return []
     candidates = page.prepare_keys(
@@ -181,10 +184,13 @@ def recover_run_page(repository, *, current, page):
     recovered = []
     sweep = page.after
     while candidates and not page.expired():
-        if sweep.draft is None and not _prepare_recovery_batch(repository, page, candidates):
+        try:
+            if sweep.draft is None and not _prepare_recovery_batch(repository, page, candidates):
+                break
+            key = candidates[0]
+            completed, changed = _recover_key(repository, key, current, page)
+        except SchedulerTickBudgetExhausted:
             break
-        key = candidates[0]
-        completed, changed = _recover_key(repository, key, current, page)
         if not completed:
             break
         page.examined = 1
@@ -208,11 +214,12 @@ def _prepare_recovery_batch(repository, page, candidates):
     if batch is None or batch.history is not None:
         source = repository._tick_store_source()
         selected = {key: source.store["runs"].get(key) for key in candidates}
-        snapshot = {"runs": selected}
-        if any(isinstance(raw, Mapping) and raw.get("status") in {"claimed", "running"}
-               for raw in selected.values()):
-            snapshot = repository._with_claim_clock(snapshot)
-        batch = sweep.inputs = _RecoveryBatch(source, snapshot["runs"])
+        claims = {
+            key: str(row.get("claim_id") or "") for key, row in selected.items()
+            if isinstance(row, Mapping) and row.get("status") in {"claimed", "running"}
+        }
+        runs = _read_recovery_claims(repository, selected, claims, deadline=page.deadline) if claims else selected
+        batch = sweep.inputs = _RecoveryBatch(source, runs)
     if page.expired():
         return False
     terminals = repository._history_terminal_runs({"runs": batch.runs}, run_ids=candidates)
@@ -220,6 +227,35 @@ def _prepare_recovery_batch(repository, page, candidates):
         return False
     batch.history = stamp, terminals
     return not page.expired()
+
+
+def _read_recovery_claims(repository, runs, claim_ids, *, deadline):
+    from .due_index import SchedulerDueIndexError
+    from .repository import (
+        SchedulerStateError,
+        SchedulerStoreBusyError,
+        _check_scheduler_write_budget,
+        _sqlite_lock_contended,
+    )
+
+    try:
+        return repository._claim_clock.apply_selected_renewals(runs, claim_ids, deadline=deadline)
+    except (OSError, sqlite3.Error, SchedulerDueIndexError) as exc:
+        _check_scheduler_write_budget(deadline)
+        if _sqlite_lock_contended(exc):
+            raise SchedulerStoreBusyError(
+                "调度续租时钟繁忙，本次恢复尚未开始。",
+                error_code="SCHEDULER_STORE_BUSY",
+                details={"lock_kind": "claim_clock_sqlite", "effect_outcome": "not_started",
+                         "next_action": "保留当前恢复续点，等续租时钟可读后重试。"},
+            ) from exc
+        raise SchedulerStateError(
+            f"续租时钟不可读取（{type(exc).__name__}）",
+            error_code="SCHEDULER_CLAIM_CLOCK_READ_FAILED",
+            details={"sqlite_error": getattr(exc, "sqlite_errorname", None),
+                     "effect_outcome": "not_started",
+                     "next_action": "核对 owner 的调度续租时钟文件和 SQLite 可用性后再查"},
+        ) from exc
 
 
 def _recover_key(repository, key, current, page):
@@ -277,8 +313,9 @@ def _recover_key(repository, key, current, page):
             if _history_file_stamp(repository.history_path) != observation.history[0]:
                 raise SchedulerHistoryIndexPending()
             if observation.run["status"] in {"claimed", "running"}:
-                runs = {"runs": {key: source.store["runs"][key]}}
-                latest = repository._with_claim_clock(runs)["runs"][key]
+                runs = {key: source.store["runs"].get(key)}
+                claims = {key: observation.run["claim_id"]}
+                latest = _read_recovery_claims(repository, runs, claims, deadline=page.deadline)[key]
                 parsed, _error = repository._parse_run(latest)
                 if parsed != observation.run:
                     # 同代续租仍优先，保留本键并按当前领取重新观察。
@@ -287,9 +324,11 @@ def _recover_key(repository, key, current, page):
                     return False, False
             if source is not observation.source:
                 encoding = repository._encode_store_write(store)
+            if page.expired():
+                return False, False
             repository._write_store_unlocked(
                 store, admission, history_records=observation.records,
-                prepared=encoding, history_proof=observation.append_proof,
+                prepared=encoding, history_proof=observation.append_proof, due_deadline=page.deadline,
             )
     except SchedulerHistoryIndexPending:
         if _history_file_stamp(repository.history_path) != observation.history[0]:

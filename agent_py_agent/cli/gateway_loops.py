@@ -6216,6 +6216,7 @@ class _GatewaySchedulerDueController:
     def __init__(self, context: GatewayRunContext) -> None:
         self._startup_started_at = time.monotonic()
         self._legacy_repair_done = False
+        self._legacy_repair_retry_at = 0.0
         self._base_agent = _gateway_agent_from_context(context)
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         repository = getattr(self._base_agent, "scheduler_repository", None)
@@ -6246,13 +6247,14 @@ class _GatewaySchedulerDueController:
     # LLM: 失败不标完成，下一拍仍可重试；保护期不阻塞原 due 索引消费。
     # 函数用途: 保护期后补一次旧调度表索引。
     def _repair_legacy_once(self) -> None:
-        if getattr(self, "_legacy_repair_done", False) or _startup_grace_active(self):
+        if (self._legacy_repair_done or _startup_grace_active(self)
+                or time.monotonic() < self._legacy_repair_retry_at):
             return
         try:
             repaired = self._due_index.repair_legacy_owner_ledgers(
                 self._base_agent.home_paths.owners_dir
             )
-            self._legacy_repair_done = True
+            self._legacy_repair_done = repaired.get("completed") is True
             if int(repaired.get("scanned") or 0) or int(repaired.get("errors") or 0):
                 print(
                     "[gateway-scheduler-due] legacy repair "
@@ -6261,6 +6263,9 @@ class _GatewaySchedulerDueController:
                 )
         except Exception as exc:
             _print_gateway_loop_error("gateway_scheduler_due.repair", "scheduler-due", exc)
+        finally:
+            if not self._legacy_repair_done:
+                self._legacy_repair_retry_at = time.monotonic() + BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS
 
     # LLM: 登记表实际提供 snapshot；每次 record 前按同一身份键检查活跃状态，只抑制重复宣告不跳过登记刷新。
     # 函数用途: 先唤醒已索引 owner，再于保护期后补旧索引，不重复刷屏宣告。
