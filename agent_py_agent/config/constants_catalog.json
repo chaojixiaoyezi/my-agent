@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 2000,
+  "count": 2001,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -5802,6 +5802,14 @@
       "unit": "个",
       "category": "其它",
       "description": "单次目录增量扫描最多发现的观察文件条目数"
+    },
+    {
+      "name": "_INSTALLED_MAX_ENTRIES_COUNT",
+      "file": "agent_py_agent/agent/conversation/observation_index.py",
+      "value": 1024,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。"
     },
     {
       "name": "_QUIET_SCOPE_CACHE_MAX_ENTRIES_COUNT",

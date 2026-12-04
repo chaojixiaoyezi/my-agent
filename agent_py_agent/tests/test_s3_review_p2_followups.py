@@ -116,13 +116,16 @@ def test_wake_index_creation_waits_for_admission_only_when_blocking(tmp_path, mo
     assert store_wake_publication._task_index_coverage(storage) == "complete"
 
 
-def test_nonblocking_wake_index_rebuild_does_not_wait_for_admission(tmp_path, monkeypatch):
+def test_nonblocking_wake_index_rebuild_defers_admission(tmp_path, monkeypatch):
     storage = ConversationStorage(tmp_path / "conversations")
     with closing(sqlite3.connect(storage.wake_task_index_path)) as db, db:
         db.execute("UPDATE metadata SET value='unknown' WHERE key='coverage'")  # 覆盖未知：初始化从 canonical 重建
     seen = _record_temporary_opens(monkeypatch)
     store_wake_publication._initialize_task_index(storage, blocking=False)
-    assert seen == [0, 0]
+    assert seen == []
+    assert store_wake_publication._task_index_coverage(storage) == "unknown"
+    store_wake_publication._initialize_task_index(storage, blocking=True)
+    assert seen == [5.0, 5.0]
     assert store_wake_publication._task_index_coverage(storage) == "complete"
 
 

@@ -5,7 +5,7 @@ from __future__ import annotations
 import os
 import threading
 import weakref
-from collections import deque
+from collections import OrderedDict, deque
 from concurrent.futures import Future
 from contextlib import nullcontext
 from contextvars import ContextVar, copy_context
@@ -19,11 +19,14 @@ _SCHEDULERS = weakref.WeakValueDictionary()
 _SCHEDULER_LOCK = threading.Lock()
 _WORKER_PERMIT = ContextVar("owner_tool_worker_permit", default=None)
 _WORKER_SQLITE_REUSE = ContextVar("owner_tool_sqlite_reuse", default=False)
-# 单进程调度锁同时保护owner队列和全局执行额度，不在持一把owner锁时再等待另一把锁。
-_DISPATCH_CONDITION = threading.Condition()
+# 所有条件共用一把锁保护队列和执行额度，各 owner 的背压等待独立唤醒。
+_DISPATCH_LOCK = threading.RLock()
+_DISPATCH_CONDITION = threading.Condition(_DISPATCH_LOCK)
 _GLOBAL_ACTIVE, _GLOBAL_CONTROL_ACTIVE, _GLOBAL_LIMIT = 0, 0, 0
-# 已接受的全局等待项需要强引用保活；队空立即摘除，字典保留跨owner唤醒顺序。
-_GLOBAL_WAITERS = {}
+# 就绪索引仅保活有合格待执行项的 owner。普通槽未满时，只有普通 owner 额度已满才能使用控制预留槽。
+_NORMAL_READY = OrderedDict()
+_CONTROL_READY = OrderedDict()
+_OWNER_BLOCKED_CONTROL_READY = OrderedDict()
 # 控制通道相对普通工具队列连续优先派发的次数上限
 _CONTROL_BURST_COUNT = 2
 _CONTROL_BURST = _CONTROL_BURST_COUNT
@@ -87,6 +90,13 @@ def _owner_key(root):
     return os.getpid(), str(Path(root).resolve())
 
 
+@dataclass
+class _WorkerReservation:
+    scheduler: OwnerToolScheduler
+    reserve: bool
+    work: tuple | None
+
+
 # LLM: 正常线程数不超过owner/global cap；额外控制槽最多2个，队列有界且不为全局等待创建线程。
 # 类用途: 按FIFO分配普通owner许可并保留控制快车道，空闲worker退出，不保留永久池。
 class OwnerToolScheduler:
@@ -97,7 +107,7 @@ class OwnerToolScheduler:
             raise ValueError("owner工具额度必须是正整数")
         self.key = _owner_key(root)
         self.limit = limit
-        self._condition = _DISPATCH_CONDITION
+        self._condition = threading.Condition(_DISPATCH_LOCK)
         self._queue = deque()
         self._active = 0
         self._control_active = 0
@@ -125,6 +135,7 @@ class OwnerToolScheduler:
                 scheduler.limit = min(scheduler.limit, limit) if busy else limit
                 limits = [value for value in (scheduler._configured_global, max_parallel_global) if value]
                 scheduler._configured_global = min(limits, default=0) if busy else max_parallel_global
+                scheduler._refresh_ready()
             return scheduler
 
     # LLM: 同owner同线程重入内联；背压接收取消唤醒，异常退出废弃票号；Future回调始终在队列锁外完成。
@@ -144,9 +155,10 @@ class OwnerToolScheduler:
             effective = min((value for value in (max_parallel_global, self._configured_global) if value), default=0)
             _configure_global_limit(effective)
             self._admit(item, future, cancellation_token, priority)
-            failure = self._start_worker()
+            self._refresh_ready()
+            reservations = _select_workers()
             self._condition.notify_all()
-        _finish_start_failure(failure)
+        _start_reserved_workers(reservations)
         return future
 
     # LLM: 控制队列有独立2项容量，不消耗普通FIFO票号；正常背压中异常退出必须废弃票号。
@@ -202,8 +214,7 @@ class OwnerToolScheduler:
             work = next((work for work in self._queue if work[1] is future), None)
             if work is not None:
                 self._queue.remove(work)
-                if not self._queue:
-                    _GLOBAL_WAITERS.pop(self, None)
+                self._refresh_ready()
                 self._condition.notify_all()
 
     # LLM: 调用方持condition；票号只单调前进，不回退已发出的后继序号。
@@ -213,79 +224,89 @@ class OwnerToolScheduler:
             self._abandoned.remove(self._admitted)
             self._admitted += 1
 
-    # LLM: 调用方持共享锁；正常与保留槽分别计数，启动失败归还两层许可，Future回调交锁外完成。
-    # 函数用途: 为队列准备一个受额度约束的worker。
-    def _start_worker(self):
+    def _refresh_ready(self):
+        normal_full = self._active - self._control_active >= self.limit
+        control_ready = bool(self._queue and self._queue[0][2] == 'control'
+                             and self._control_active < _CONTROL_BURST)
+        for queue, ready in (
+            (_NORMAL_READY, bool(self._queue) and not normal_full),
+            (_CONTROL_READY, control_ready),
+            (_OWNER_BLOCKED_CONTROL_READY, control_ready and normal_full),
+        ):
+            if ready:
+                queue.setdefault(self)
+            else:
+                queue.pop(self, None)
+
+    def _rotate_ready(self):
+        for queue in (_NORMAL_READY, _CONTROL_READY, _OWNER_BLOCKED_CONTROL_READY):
+            if self in queue:
+                queue.move_to_end(self)
+
+    def _reserve_worker(self, reserve):
         global _GLOBAL_ACTIVE, _GLOBAL_CONTROL_ACTIVE
-        if not self._queue:
-            return
-        normal_active = _GLOBAL_ACTIVE - _GLOBAL_CONTROL_ACTIVE
-        reserve = self._queue[0][2] == 'control' and (self._active - self._control_active >= self.limit or
-                                                    bool(_GLOBAL_LIMIT and normal_active >= _GLOBAL_LIMIT))
-        owner_full = self._control_active >= _CONTROL_BURST if reserve else self._active - self._control_active >= self.limit
-        global_full = bool(_GLOBAL_LIMIT and (_GLOBAL_CONTROL_ACTIVE >= _CONTROL_BURST if reserve
-                                             else normal_active >= _GLOBAL_LIMIT))
-        if owner_full or global_full:
-            _GLOBAL_WAITERS.setdefault(self, None)
-            return
-        _GLOBAL_WAITERS.pop(self, None)
         self._active += 1
         self._control_active += int(reserve)
         _GLOBAL_ACTIVE += 1
         _GLOBAL_CONTROL_ACTIVE += int(reserve)
-        try:
-            threading.Thread(target=self._drain, args=(reserve,), name="my-agent-owner-tool", daemon=True).start()
-        except BaseException as error:
-            self._active -= 1
-            self._control_active -= int(reserve)
-            _GLOBAL_ACTIVE -= 1
-            _GLOBAL_CONTROL_ACTIVE -= int(reserve)
-            pending = tuple(work[:2] for work in self._queue)
-            self._queue.clear()
-            return pending, error
+        work = self._queue.popleft()
+        self._refresh_ready()
+        self._rotate_ready()
+        self._condition.notify_all()
+        return _WorkerReservation(self, reserve, work)
 
-    # LLM: 每项后恢复Context；全局上限下若有其它owner排队则让出槽位轮转；降额度时超额worker退出。
-    # 函数用途: 消费FIFO队列，队空或需跨owner公平让槽时退出并唤醒等待者。
-    def _drain(self, reserve=False):
+    def _release_worker(self, reserve):
         global _GLOBAL_ACTIVE, _GLOBAL_CONTROL_ACTIVE
-        yield_to_waiters = False
+        self._active -= 1
+        self._control_active -= int(reserve)
+        _GLOBAL_ACTIVE -= 1
+        _GLOBAL_CONTROL_ACTIVE -= int(reserve)
+        self._refresh_ready()
+        self._rotate_ready()
+        reservations = _select_workers()
+        self._condition.notify_all()
+        if not _GLOBAL_ACTIVE:
+            _DISPATCH_CONDITION.notify_all()
+        return reservations
+
+    def _drain(self, reservation):
+        # start() 被中断时，启动方和新线程只能有一方接管已登记的工作和许可。
+        with self._condition:
+            work = reservation.work
+            reservation.work = None
+        if work is None:
+            return
         try:
-            while True:
-                work = self._take_next(reserve, yield_to_waiters=yield_to_waiters)
-                if work is None:
-                    return
-                yield_to_waiters = True
-                self._complete(*work)
+            while work is not None:
+                self._complete(*work[:2])
+                work = self._take_next(reservation.reserve)
         finally:
             with self._condition:
-                self._active -= 1
-                self._control_active -= int(reserve)
-                _GLOBAL_ACTIVE -= 1
-                _GLOBAL_CONTROL_ACTIVE -= int(reserve)
-                if self._queue:
-                    _GLOBAL_WAITERS.pop(self, None)
-                    _GLOBAL_WAITERS[self] = None
-                failures = _wake_global_waiters()
-                self._condition.notify_all()
-            for failure in failures:
-                _finish_start_failure(failure)
+                reservations = self._release_worker(reservation.reserve)
+            _start_reserved_workers(reservations)
 
-    # LLM: 保留worker只取控制项，正常许可不扣预留控制槽；已完成一项且全局槽满并有其它可运行owner排队时主动让出。
-    # 函数用途: 领取下一工作项并解除生产者背压。
-    def _take_next(self, reserve=False, *, yield_to_waiters=False):
+    def _take_next(self, reserve):
         with self._condition:
-            if (not self._queue or (reserve and self._queue[0][2] != 'control')
-                    or (not reserve and (self._active - self._control_active > self.limit
-                                        or bool(_GLOBAL_LIMIT and _GLOBAL_ACTIVE - _GLOBAL_CONTROL_ACTIVE > _GLOBAL_LIMIT)
-                                        or (yield_to_waiters and bool(_GLOBAL_LIMIT)
-                                            and _GLOBAL_ACTIVE - _GLOBAL_CONTROL_ACTIVE >= _GLOBAL_LIMIT
-                                            and any(waiter is not self and waiter._queue
-                                                    and waiter._active - waiter._control_active < waiter.limit
-                                                    for waiter in _GLOBAL_WAITERS))))):
+            if not self._queue:
                 return None
+            normal_full = _global_normal_full()
+            if reserve:
+                if self._queue[0][2] != 'control':
+                    return None
+                control_ready = _CONTROL_READY if normal_full else _OWNER_BLOCKED_CONTROL_READY
+                if (_GLOBAL_LIMIT and _GLOBAL_CONTROL_ACTIVE >= _CONTROL_BURST
+                        and _has_other_ready(control_ready, self)):
+                    return None
+            else:
+                normal_active = _GLOBAL_ACTIVE - _GLOBAL_CONTROL_ACTIVE
+                if (self._active - self._control_active > self.limit
+                        or (_GLOBAL_LIMIT and normal_active > _GLOBAL_LIMIT)
+                        or (normal_full and _has_other_ready(_NORMAL_READY, self))):
+                    return None
             work = self._queue.popleft()
+            self._refresh_ready()
             self._condition.notify_all()
-            return work[:2]
+            return work
 
     # LLM: Future取消不调用handler；结果/异常原样交给等待方，回调不在队列锁内执行。
     # 函数用途: 在独立Context内结束一个工作项。
@@ -313,24 +334,55 @@ class OwnerToolScheduler:
 # 函数用途: 更新单进程共享工具额度，空闲时允许采用新配置。
 def _configure_global_limit(limit):
     global _GLOBAL_LIMIT
-    if not _GLOBAL_ACTIVE and not _GLOBAL_WAITERS:
+    if not _GLOBAL_ACTIVE and not _NORMAL_READY:
         _GLOBAL_LIMIT = limit
     elif limit:
         _GLOBAL_LIMIT = min(_GLOBAL_LIMIT, limit) if _GLOBAL_LIMIT else limit
 
 
-# LLM: 调用方持统一调度锁，不反向获取注册表锁；仅为已有待执行队列分配释放的槽，失败回调在锁外完成。
-# 函数用途: 让全局额度释放后其它owner的队列继续前进。
-def _wake_global_waiters():
+def _global_normal_full():
+    return _GLOBAL_LIMIT and _GLOBAL_ACTIVE - _GLOBAL_CONTROL_ACTIVE >= _GLOBAL_LIMIT
+
+
+def _has_other_ready(queue, scheduler):
+    return len(queue) > int(scheduler in queue)
+
+
+def _select_workers():
+    # 每次提交或归还只会使各类至多一个新槽可分配，且无需检查被额度挡住的 owner。
+    reservations = []
+    if _NORMAL_READY and not _global_normal_full():
+        reservations.append(next(iter(_NORMAL_READY))._reserve_worker(False))
+    if not _GLOBAL_LIMIT or _GLOBAL_CONTROL_ACTIVE < _CONTROL_BURST:
+        control_ready = _CONTROL_READY if _global_normal_full() else _OWNER_BLOCKED_CONTROL_READY
+        if control_ready:
+            reservations.append(next(iter(control_ready))._reserve_worker(True))
+    return reservations
+
+
+def _start_reserved_workers(reservations):
+    pending_starts = deque(reservations)
     failures = []
-    for scheduler in tuple(_GLOBAL_WAITERS):
-        if scheduler._queue:
-            failure = scheduler._start_worker()
-            if failure is not None:
-                failures.append(failure)
-        else:
-            _GLOBAL_WAITERS.pop(scheduler, None)
-    return failures
+    while pending_starts:
+        reservation = pending_starts.popleft()
+        scheduler = reservation.scheduler
+        try:
+            threading.Thread(target=scheduler._drain, args=(reservation,),
+                             name="my-agent-owner-tool", daemon=True).start()
+        except BaseException as error:
+            with _DISPATCH_CONDITION:
+                work = reservation.work
+                if work is None:
+                    continue
+                reservation.work = None
+                pending = (work, *scheduler._queue)
+                scheduler._queue.clear()
+                pending_starts.extend(scheduler._release_worker(reservation.reserve))
+            failures.append((pending, error))
+    for pending, error in failures:
+        for _item, future, _priority in pending:
+            if future.set_running_or_notify_cancel():
+                future.set_exception(error)
 
 
 # LLM: 仅查询宿主取消协议，不以Future状态冒充业务取消；兼容只提供状态属性的令牌。
@@ -414,17 +466,6 @@ def execute_work_items(items, submit, *, await_futures=None):
     release_idle_scope_connections()
     return (await_futures(ordered_futures) if await_futures is not None
             else _settle_futures(ordered_futures))
-
-
-# LLM: 必须在队列锁外执行Future回调；排队已取消项不重复完成，系统线程启动异常不得伪装成功。
-# 函数用途: 将worker启动失败原样交给所有被摘出的等待者。
-def _finish_start_failure(failure):
-    if failure is None:
-        return
-    pending, error = failure
-    for _item, future in pending:
-        if future.set_running_or_notify_cancel():
-            future.set_exception(error)
 
 
 # LLM: 捕获异常仅为等待剩余本批，不把失败转成功；保留原顺序第一个异常及traceback。

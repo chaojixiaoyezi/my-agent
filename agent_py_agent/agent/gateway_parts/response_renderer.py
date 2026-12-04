@@ -441,6 +441,35 @@ def read_gateway_terminal_response_file(
         context=context,
         include_sealed=include_sealed,
     )
+    return _project_gateway_terminal_response(path, report, expected_id, require_exists=require_exists)
+
+
+def _read_gateway_terminal_response_file_for_wait(
+    path: Path,
+    *,
+    request_id: str | None,
+    context: str,
+    include_sealed: bool,
+) -> dict[str, Any]:
+    expected_id = str(request_id or path.stem).strip()
+    report = read_gateway_terminal_envelope_report(
+        path,
+        request_id=expected_id,
+        context=context,
+        include_sealed=include_sealed,
+    )
+    if report.load_error is not None and (report.lock_busy or report.transient):
+        return {}
+    return _project_gateway_terminal_response(path, report, expected_id, require_exists=False)
+
+
+def _project_gateway_terminal_response(
+    path: Path,
+    report: GatewayJsonReadReport,
+    expected_id: str,
+    *,
+    require_exists: bool,
+) -> dict[str, Any]:
     if report.load_error is not None:
         return gateway_response_load_error_response(
             path,
@@ -474,6 +503,7 @@ def read_gateway_terminal_response_file_when_ready(
     try:
         stat = path.stat()
     except FileNotFoundError:
+        state.stat_signature = None
         if path.parent.name != "terminal" or path.parent.parent.name != "requests":
             return {}
         from .paths import gateway_paths_from_root
@@ -482,19 +512,20 @@ def read_gateway_terminal_response_file_when_ready(
         # 在途轮询只检查热运输，冷终态沿原只读规范封存入口，避免请求删除与定位之间假空。
         if (paths.processing / path.name).exists() or (paths.inbox / path.name).exists():
             return {}
-        return read_gateway_terminal_response_file(path, request_id=request_id, context=context, include_sealed=True)
+        return _read_gateway_terminal_response_file_for_wait(
+            path, request_id=request_id, context=context, include_sealed=True,
+        )
     except OSError:
-        return read_gateway_terminal_response_file(
-            path,
-            request_id=request_id,
-            context=context,
+        state.stat_signature = None
+        return _read_gateway_terminal_response_file_for_wait(
+            path, request_id=request_id, context=context, include_sealed=False,
         )
     signature = cache_stat_signature(stat)
     if state.stat_signature == signature and cache_entry_trustworthy(stat.st_mtime_ns):
         return {}
-    state.stat_signature = signature
-    return read_gateway_terminal_response_file(
-        path,
-        request_id=request_id,
-        context=context,
+    response = _read_gateway_terminal_response_file_for_wait(
+        path, request_id=request_id, context=context, include_sealed=False,
     )
+    # 持久化确认可以独立于原终态文件发表，空结果必须允许同一代文件再次读取。
+    state.stat_signature = signature if response else None
+    return response

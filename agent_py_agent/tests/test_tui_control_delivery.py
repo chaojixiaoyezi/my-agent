@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import json
+import random
 import threading
 import time
 from contextlib import nullcontext
@@ -16,6 +17,7 @@ from agent_py_agent.agent.conversation.control_commands import ConversationContr
 from agent_py_agent.cli.chat_parts.tui_control_delivery import (
     TuiControlOperationEntry,
     TuiControlOperationReconciler,
+    _lane_entries,
     tui_control_operation_outbox_path,
 )
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime, TuiTurnSummary
@@ -600,7 +602,7 @@ def test_control_outbox_switches_to_get_only_after_operation_id(tmp_path) -> Non
     assert submits == ["control-one"]
     assert statuses == ["gwctl-one"]
     assert reconciler._read_entries() == {}
-    assert events == [("complete", "control-one", "gwctl-one")]
+    assert events == [("error", "RuntimeError"), ("complete", "control-one", "gwctl-one")]
 
 
 def test_control_outbox_terminal_unknown_is_not_reposted(tmp_path) -> None:
@@ -684,14 +686,14 @@ def test_btw_terminal_unknown_keeps_get_only_reconciliation(tmp_path) -> None:
     stored = reconciler._read_entries()["control-steer"]
     assert stored.operation_id == "gwctl-steer"
     assert submits == ["control-steer"]
-    assert events == []
+    assert events == [("error", "RuntimeError")]
 
     reconciler._reconcile_one(stored)
 
     assert submits == ["control-steer"]
     assert statuses == ["gwctl-steer"]
     assert reconciler._read_entries() == {}
-    assert events == [("complete", "control-steer", "gwctl-steer")]
+    assert events == [("error", "RuntimeError"), ("complete", "control-steer", "gwctl-steer")]
 
 
 def test_control_outbox_restart_restores_exact_pending_row(tmp_path) -> None:
@@ -727,6 +729,130 @@ def test_control_outbox_restart_restores_exact_pending_row(tmp_path) -> None:
     )
 
     assert restored == [("control-stop", "turn-stop", "gwctl-stop")]
+
+
+
+@pytest.mark.parametrize("failure", [500, 429, ConnectionRefusedError])
+def test_status_transport_failure_has_one_attempt_and_no_restore(tmp_path, failure):
+    events = []
+    calls = []
+
+    def submit(entry):
+        calls.append(entry.message_id)
+        if failure is ConnectionRefusedError:
+            raise ConnectionRefusedError
+        return ConversationControlResult(
+            "status", False, f"HTTP {failure}", control_state="transport_unknown"
+        )
+
+    reconciler = _reconciler(
+        tmp_path, submit=submit, status=lambda _: pytest.fail("unexpected GET"), callbacks=events
+    )
+    entry = TuiControlOperationEntry("status-now", "/status", "status")
+    reconciler.enqueue(entry)
+    reconciler._reconcile_one(entry)
+    reconciler._reconcile_one(entry)
+
+    assert calls == [entry.message_id]
+    assert events == [("unknown", entry.message_id, "")]
+    assert reconciler._read_entries() == {}
+
+    stale = replace(entry, message_id="status-stale")
+    reconciler.enqueue(stale)
+    reconciler.enqueue(TuiControlOperationEntry("stop-keep", "/stop", "stop"))
+    reopened = _reconciler(tmp_path, submit=submit, status=lambda _: None, callbacks=events)
+    assert list(reopened._read_entries()) == ["stop-keep"]
+    assert events == [("unknown", entry.message_id, ""), ("restore", "stop-keep")]
+    assert calls == [entry.message_id]
+    assert reopened._status_entries() == []
+    assert [row.message_id for row in reconciler._status_entries()] == [stale.message_id]
+    reconciler._reconcile_one(stale)
+    assert calls == [entry.message_id, stale.message_id]
+
+
+@pytest.mark.parametrize("first_kind", ["status", "stop"])
+def test_status_and_write_dispatch_independently(tmp_path, first_kind):
+    second_kind = "stop" if first_kind == "status" else "status"
+    started = threading.Event()
+    release = threading.Event()
+    completed = Queue()
+
+    def submit(entry):
+        if entry.command_kind == first_kind:
+            started.set()
+            assert release.wait(3)
+        return ConversationControlResult(entry.command_kind, True, "完成", control_state="completed")
+
+    reconciler = _reconciler(tmp_path, submit=submit, status=lambda _: None)
+    reconciler.on_complete = lambda entry, _: completed.put(entry.command_kind)
+    reconciler.stop_event.clear()
+    try:
+        reconciler.enqueue(TuiControlOperationEntry("first", f"/{first_kind}", first_kind))
+        assert started.wait(2)
+        reconciler.enqueue(TuiControlOperationEntry("second", f"/{second_kind}", second_kind))
+        assert completed.get(timeout=2) == second_kind
+        release.set()
+        assert completed.get(timeout=2) == first_kind
+    finally:
+        release.set()
+        reconciler.stop_event.set()
+        for worker in (reconciler._worker, reconciler._settings_worker, reconciler._status_worker):
+            if worker is not None:
+                worker.join(timeout=2)
+
+
+def test_general_write_post_order_survives_backoff_and_random_ids(tmp_path):
+    ids = random.Random(20261204)
+    calls = []
+    events = []
+
+    def submit(entry):
+        calls.append(entry.command_kind)
+        if entry.command_kind == "stop" and entry.attempts < 2:
+            return ConversationControlResult("stop", False, "HTTP 429", control_state="transport_unknown")
+        assert entry.command_kind == "stop" or calls[-2] == "stop"
+        return ConversationControlResult(entry.command_kind, True, "完成", control_state="completed")
+
+    reconciler = _reconciler(
+        tmp_path, submit=submit, status=lambda _: None, callbacks=events,
+    )
+    for _ in range(12):
+        calls.clear()
+        events.clear()
+        stop_id, new_id = sorted((f"{ids.getrandbits(128):032x}" for _ in range(2)), reverse=True)
+        stop = TuiControlOperationEntry(stop_id, "/stop", "stop")
+        new = TuiControlOperationEntry(new_id, "/new", "new")
+        known = TuiControlOperationEntry("known", "/compact", "compact", operation_id="gwctl-known")
+        for entry in (stop, new, known):
+            reconciler.enqueue(entry)
+
+        def read_lane():
+            return _lane_entries(reconciler._read_entries(), False)
+        first, poll = read_lane()
+        assert first.message_id == stop_id
+        assert poll.operation_id == "gwctl-known"
+        assert read_lane() == [first, poll]
+
+        reconciler._reconcile_one(first)
+        backed_off, poll = read_lane()
+        assert backed_off.message_id == stop_id
+        assert backed_off.next_attempt_at > first.next_attempt_at
+        assert poll.operation_id == "gwctl-known"
+        reconciler._reconcile_one(backed_off)
+        latest, poll = read_lane()
+        assert latest.message_id == stop_id
+        assert latest.attempts == 2
+
+        reconciler._reconcile_one(latest)
+        next_write, poll = read_lane()
+        assert next_write.message_id == new_id
+        reconciler._reconcile_one(next_write)
+        reconciler._finish(poll.message_id, lambda: None)
+        assert reconciler._read_entries() == {}
+        assert calls == ["stop", "stop", "stop", "new"]
+        assert events == [
+            ("error", "RuntimeError"), ("complete", stop_id, ""), ("complete", new_id, "")
+        ]
 
 
 def test_control_outbox_path_does_not_embed_session_text(tmp_path) -> None:

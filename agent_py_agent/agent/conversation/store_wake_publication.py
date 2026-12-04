@@ -3,6 +3,7 @@
 # 模块用途: 让唤醒与观察在文件半写后重试同一份内容，避免重发、丢观察或把坏账当空账。
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -191,7 +192,8 @@ def initialize_task_responsibility_index(storage: ConversationStorage) -> None:
 
 
 # LLM: ownerSH→索引EX，与所有发布/确认/重放（索引SH）互斥；complete原样返回；缺失/无效且无旧账时原子发布空complete库。
-#   有旧账或unknown从canonical重建；只有稳定坏账按索引代次节流，临时失败与取消释放在途标记，错误交给原调用边界裁决。
+#   旧账或unknown由阻塞恢复重建；非阻塞发布保留原队列和回执，由后续消费或显式恢复补索引。
+#   只有稳定坏账按索引代次节流，临时失败与取消释放在途标记，错误交给原调用边界裁决。
 # 函数用途: 供可写初始化与task门懒修复共用，建立或升级派生定位库，不改任何canonical唤醒或发布记录。
 def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> None:
     import tempfile
@@ -203,8 +205,21 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
         coverage = _task_index_coverage(storage, blocking=blocking)
         if coverage == "complete":
             return
-        legacy = any(next(directory.glob("*.json"), None) is not None for directory in (
-            storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir))
+        sources = (storage.wake_queue_dir / "urgent", storage.wake_queue_dir / "normal", storage.wake_dedupe_dir)
+        if blocking:
+            legacy = any(next(directory.glob("*.json"), None) is not None for directory in sources)
+        else:
+            # 每个目录最多取一个条目；无法证明源为空时由阻塞路径核实覆盖范围。
+            if coverage is not None:
+                return
+            for directory in sources:
+                try:
+                    with os.scandir(directory) as entries:
+                        if next(entries, None) is not None:
+                            return
+                except FileNotFoundError:
+                    continue
+            legacy = False
         if coverage is None and not legacy:
             descriptor, name = tempfile.mkstemp(prefix=".task-responsibility-", suffix=".sqlite3", dir=storage.wake_queue_dir)
             os.close(descriptor)
@@ -232,7 +247,7 @@ def _initialize_task_index(storage: ConversationStorage, *, blocking: bool) -> N
             _UNKNOWN_INDEX_REBUILDS[root] = None
         invalid_source = False
         try:
-            _rebuild_task_index_locked(storage, **({} if blocking else {"blocking": False}))
+            _rebuild_task_index_locked(storage)
         except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as exc:
             invalid_source = _invalid_task_index_source(exc)
             raise
@@ -281,6 +296,8 @@ def recover_task_responsibility_index(storage: ConversationStorage, *, blocking:
         return
     _initialize_task_index(storage, blocking=blocking)
     if _task_index_coverage(storage, blocking=blocking) != "complete":
+        if not blocking:
+            raise BlockingIOError(errno.EAGAIN, "唤醒责任索引待恢复，请使用阻塞恢复后重试")
         raise DataCorruptionError("task wake locator recovery is pending")
 
 
@@ -794,7 +811,7 @@ def rebuild_task_responsibility_index(storage: ConversationStorage) -> None:
 
 # LLM: 调用方已持ownerSH→索引EX；只读当前队列与原发布账，临时库先提交unknown再填定位，finally原子替换并fsync目录。
 # 函数用途: 在已持锁内从canonical重建定位库，供显式重建与初始化升级共用。
-def _rebuild_task_index_locked(storage: ConversationStorage, *, blocking: bool = True) -> None:
+def _rebuild_task_index_locked(storage: ConversationStorage) -> None:
     import tempfile
 
     from ..io.sqlite_pool import open_budgeted_sqlite
@@ -802,12 +819,10 @@ def _rebuild_task_index_locked(storage: ConversationStorage, *, blocking: bool =
     descriptor, name = tempfile.mkstemp(prefix=".task-responsibility-", suffix=".sqlite3", dir=storage.wake_queue_dir)
     os.close(descriptor)
     temporary = Path(name)
-    # S3 复审 D-P2-3：非阻塞初始化持着排他门走到这里时，同样不在容量准入上等。
-    timeout = 5.0 if blocking else 0
     try:
-        with closing(open_budgeted_sqlite(temporary, timeout=timeout)) as connection, connection:
+        with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             _create_task_index(connection, "unknown")
-        with closing(open_budgeted_sqlite(temporary, timeout=timeout)) as connection, connection:
+        with closing(open_budgeted_sqlite(temporary, timeout=5.0)) as connection, connection:
             for signal, receipt_required in _task_projection_sources(storage):
                 connection.execute("INSERT OR REPLACE INTO locators VALUES (?, ?, ?, ?, ?, ?)",
                     (*session_task_identity(signal), signal.wake_signal_id, signal.dedupe_key, signal.urgency, int(receipt_required)))

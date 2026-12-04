@@ -196,14 +196,14 @@ def test_helper_stopping_keeps_original_closing_phase(inflight_case):
 def test_helper_recovery_conflict_does_not_guess_latest_active(inflight_case):
     request_record(inflight_case, "active-1", created_at=1)
     request_record(inflight_case, "active-2", created_at=2)
-    assert discover(inflight_case) == idle_fields()
+    assert discover(inflight_case) == {**idle_fields(), "in_flight_status": "unknown"}
 
 
 @pytest.mark.parametrize("budget", [{"max_request_files": 0}, {"max_request_files": 1}, {"max_request_bytes": 1}])
 def test_helper_request_budget_fails_closed(inflight_case, budget):
     request_record(inflight_case, "active")
     request_record(inflight_case, "queue", pending=True)
-    assert discover(inflight_case, **budget) == idle_fields()
+    assert discover(inflight_case, **budget) == {**idle_fields(), "in_flight_status": "unknown"}
 
 
 def test_helper_chunk_budget_can_only_return_confirmed_prefix(inflight_case):
@@ -311,7 +311,7 @@ def test_inflight_discards_page_when_original_host_changes(inflight_case, monkey
         return result
 
     monkeypatch.setattr(projection, "_live_window_requests", replace_source)
-    assert discover(inflight_case) == idle_fields()
+    assert discover(inflight_case) == {**idle_fields(), "in_flight_status": "unknown"}
 
 
 def test_http_history_idle_defaults(inflight_case):
@@ -319,6 +319,15 @@ def test_http_history_idle_defaults(inflight_case):
     status, body = post(case, {"conversation_id": case.scope.conversation_id}, actor=case.scope.user_id)
     assert status == 200 and body["ok"], body
     assert {key: body[key] for key in idle_fields()} == idle_fields()
+
+
+def test_http_history_exposes_unknown_when_spool_budget_is_exceeded(inflight_case):
+    case = inflight_case
+    path = request_record(case, "oversized", prompt="x" * 1_048_576)
+    assert path.stat().st_size > 1_048_576
+    status, body = post(case, {"conversation_id": case.scope.conversation_id}, actor=case.scope.user_id)
+    assert status == 200 and body["ok"], body
+    assert body["in_flight_status"] == "unknown" and not body["progress_path"]
 
 
 def test_http_history_active_five_to_seven_roundtrip(inflight_case):

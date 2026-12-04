@@ -1,4 +1,4 @@
-# LLM: 原持久 outbox 与 claim 仍是唯一投递事实；普通控制和会话设置各一个线程，设置严格串行。
+# LLM: 原持久 outbox 与 claim 仍是唯一投递事实；普通控制、会话设置和状态查询各用一个线程。
 # 模块用途: 对账控制命令并隔离模型/档位选择与慢控制，断线后沿原身份继续。
 from __future__ import annotations
 
@@ -156,18 +156,27 @@ class TuiControlOperationReconciler:
         self.idle_delay = max(self.maximum_delay, float(idle_delay or 0))
         self._wake = threading.Event()
         self._settings_wake = threading.Event()
+        self._status_wake = threading.Event()
         self._lock = threading.RLock()
         self._inflight_message_ids: set[str] = set()
         self._unconfirmed_message_ids: set[str] = set()
+        self._live_status_entries: dict[str, TuiControlOperationEntry] = {}
         self._worker: threading.Thread | None = None
         self._settings_worker: threading.Thread | None = None
+        self._status_worker: threading.Thread | None = None
         from .tui_setting_enqueue import SettingEnqueuer
 
         self._setting_enqueuer = SettingEnqueuer(self)
+        restored = {}
         try:
-            restored = self._read_entries()
+            with self._lock, locked_file_transition(self._transition_path()):
+                entries = self._read_entries_locked()
+                restored = {
+                    key: entry for key, entry in entries.items() if entry.command_kind != "status"
+                }
+                if len(restored) != len(entries):
+                    self._write_entries_locked(restored, thread_bound=False)
         except Exception as exc:
-            restored = {}
             self.on_error(exc)
         for entry in restored.values():
             on_restore(entry)
@@ -208,6 +217,10 @@ class TuiControlOperationReconciler:
                         self._unconfirmed_message_ids.add(entry.message_id)
                     raise error from exc
                 persisted = True
+                if entry.command_kind == "status" and (
+                    existing is None or entry.message_id in self._unconfirmed_message_ids
+                ):
+                    self._live_status_entries[entry.message_id] = saved
                 self._unconfirmed_message_ids.discard(entry.message_id)
                 if on_persisted_before_dispatch is not None:
                     on_persisted_before_dispatch(saved)
@@ -220,12 +233,14 @@ class TuiControlOperationReconciler:
         try:
             self._ensure_worker_started()
             if entry.target_control_message_id:
-                self._dispatch_urgent(entry)
+                self._dispatch_urgent(saved)
         except Exception as exc:
             self.on_error(exc)
         finally:
             self._wake.set()
             self._settings_wake.set()
+            if entry.command_kind == "status":
+                self._status_wake.set()
 
     # LLM: 只允许本会话设置进入后台持久化，不把所有控制扩成异步；此返回不表示已经落盘或服务器已保存。
     # 函数用途: 把设置交给一个有界后台保存队列，立即归还输入线程。
@@ -242,31 +257,45 @@ class TuiControlOperationReconciler:
     def close_and_drain(self):
         return self._setting_enqueuer.close_and_drain()
 
-    # LLM: 同一会话最多一个普通和一个设置 worker；共享原 claim，设置不能借 urgent 扩成任意并发。
-    # 函数用途: 懒启动两个有界通道，慢控制不会阻挡模型或档位设置。
+    # 每个通道只有一个线程，状态查询与写操作互不占用运输线程。
     def _ensure_worker_started(self) -> None:
         with self._lock:
-            if self._worker is not None and self._worker.is_alive():
-                return
             if self.stop_event.is_set():
                 return
-            self._worker = threading.Thread(
-                target=self._run,
-                name=f"tui-control-reconciler-{self.path.stem[-8:]}",
-                daemon=True,
-            )
-            self._worker.start()
-            self._settings_worker = threading.Thread(target=self._run, kwargs={"settings": True},
-                name=f"tui-setting-reconciler-{self.path.stem[-8:]}", daemon=True)
-            self._settings_worker.start()
+            for attr, name, wake, select in (
+                ("_worker", "control", self._wake,
+                 lambda: _lane_entries(self._read_entries(), False)),
+                ("_settings_worker", "setting", self._settings_wake,
+                 lambda: _lane_entries(self._read_entries(), True)),
+                ("_status_worker", "status", self._status_wake, self._status_entries),
+            ):
+                if name == "status" and not self._live_status_entries:
+                    continue
+                worker = getattr(self, attr)
+                if worker is not None and worker.is_alive():
+                    continue
+                worker = threading.Thread(
+                    target=self._run,
+                    args=(wake, select),
+                    name=f"tui-{name}-reconciler-{self.path.stem[-8:]}",
+                    daemon=True,
+                )
+                worker.start()
+                setattr(self, attr, worker)
 
-    # LLM: 设置只处理顺序首项，包括尚待确认的旧操作；两个通道仍在原锁内领取，已知 operation_id 只读查询。
-    # 函数用途: 按原退避循环处理各自通道，设置保存确认前不放行下一个设置。
-    def _run(self, *, settings: bool = False) -> None:
-        wake = self._settings_wake if settings else self._wake
+    def _status_entries(self) -> list[TuiControlOperationEntry]:
+        # 另一个 TUI 打开同一会话并清理历史行时，当前 TUI 仍能完成自己发起的查询。
+        with self._lock:
+            return list(self._live_status_entries.values())
+
+    # 函数用途: 按原退避循环处理各通道可派发的行。
+    def _run(
+        self, wake: threading.Event,
+        select: Callable[[], list[TuiControlOperationEntry]],
+    ) -> None:
         while not self.stop_event.is_set():
             try:
-                entries = _lane_entries(self._read_entries(), settings)
+                entries = select()
                 now = time.time()
                 due = [entry for entry in entries if entry.next_attempt_at <= now]
                 for entry in due[:32]:
@@ -274,7 +303,7 @@ class TuiControlOperationReconciler:
                         return
                     if self._claim_entry(entry.message_id):
                         self._reconcile_claimed(entry)
-                remaining = _lane_entries(self._read_entries(), settings)
+                remaining = select()
                 cap = self.maximum_delay if remaining else self.idle_delay
                 next_due = min(
                     (entry.next_attempt_at for entry in remaining),
@@ -345,6 +374,11 @@ class TuiControlOperationReconciler:
                 if not entry.operation_id:
                     # 另一个进程可能在替换后、同步目录前退出。确认同一行仍可恢复再发首次 POST。
                     reaffirm_durable_commit(self.path, "state")
+        if entry.command_kind == "status":
+            # 先消费本次查询资格，收尾写盘失败也不会再次请求或重复显示旧卡。
+            with self._lock:
+                if self._live_status_entries.pop(entry.message_id, None) is None:
+                    return
         try:
             result = self.status(entry.operation_id) if entry.operation_id else self.submit(entry)
         except Exception:
@@ -354,6 +388,9 @@ class TuiControlOperationReconciler:
                 "控制操作状态暂时无法确认。",
                 control_state="transport_unknown",
             )
+        if entry.command_kind == "status" and result.control_state not in _SETTLED_CONTROL_STATES:
+            self._finish(entry.message_id, lambda: self.on_terminal_unknown(entry, result))
+            return
         operation_id = str(result.operation_id or entry.operation_id).strip()
         if result.control_state in _SETTLED_CONTROL_STATES and not _control_result_needs_poll(result):
             self._setting_enqueuer.results.complete(entry, result)
@@ -385,7 +422,7 @@ class TuiControlOperationReconciler:
         attempts = entry.attempts + 1
         base = min(self.maximum_delay, self.initial_delay * (2 ** min(attempts, 12)))
         delay = min(self.maximum_delay, base * random.uniform(0.8, 1.2))
-        self._replace(
+        retry_saved = self._replace(
             replace(
                 entry,
                 operation_id=operation_id,
@@ -393,6 +430,8 @@ class TuiControlOperationReconciler:
                 next_attempt_at=time.time() + delay,
             )
         )
+        if retry_saved and attempts == 1:
+            self.on_error(RuntimeError("控制确认尚未收到，已安排退避重试。"))
 
     # LLM: A terminal server receipt is the authority for removing the durable row. Completion
     # callbacks are display-only projections, so their failure is reported but cannot retain the
@@ -415,16 +454,17 @@ class TuiControlOperationReconciler:
 
     # LLM: Backoff updates replace only a still-present row with the same immutable client id.
     # 函数用途: 保存一条控制命令的新 operation ID 和下次重试时间。
-    def _replace(self, entry: TuiControlOperationEntry) -> None:
+    def _replace(self, entry: TuiControlOperationEntry) -> bool:
         with self._lock, locked_file_transition(self._transition_path()):
             entries = self._read_entries_locked()
             current = entries.get(entry.message_id)
             if current is None:
-                return
+                return False
             if _control_entry_identity(current) != _control_entry_identity(entry):
                 raise ValueError("TUI control outbox identity changed during retry")
             entries[entry.message_id] = entry
             self._write_entries_locked(entries, thread_bound=entry.thread_bound)
+            return True
 
     # LLM: All readers share the same cross-process transition as writers.
     # 函数用途: 读取当前会话全部有效控制 outbox 行。
@@ -570,8 +610,22 @@ def is_session_setting(entry) -> bool:
 # LLM: sequence 在原 outbox 锁中分配，旧记录缺字段按原顺序恢复；待确认首项不允许被后项越过。
 # 函数用途: 选择当前通道可处理的原行，不写另一本队列账。
 def _lane_entries(entries, settings):
-    rows = [row for row in entries.values() if is_session_setting(row) == settings]
-    return sorted(rows, key=lambda row: row.sequence)[:1] if settings else rows
+    rows = sorted(
+        (row for row in entries.values()
+         if row.command_kind != "status" and is_session_setting(row) == settings),
+        key=lambda row: row.sequence,
+    )
+    if settings:
+        return rows[:1]
+    selected = []
+    post_selected = False
+    for row in rows:
+        if not row.operation_id:
+            if post_selected:
+                continue
+            post_selected = True
+        selected.append(row)
+    return selected
 
 
 __all__ = [
