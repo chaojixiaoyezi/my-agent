@@ -26,6 +26,12 @@ from ..user_space.storage_lanes import (
     owner_conversation_roots,
 )
 from .compact_checkpoint import _read_cold_payload, iter_committed_compact_checkpoints
+from .compact_evidence_segments import (
+    CompactEvidenceIndex,
+    next_packed_thread,
+    purge_retired_segment_path,
+    retired_segment_path,
+)
 from .hamt_reachability import (
     HAMT_MARK_MAX_NODES,
     _bounded_read,
@@ -92,9 +98,12 @@ def _retain(target, name, reference):
     target[name] = reference
 
 
-# LLM: 热行也是候选根持有者；完整链枚举结束前不发出任何清扫写门。
-# 函数用途: 收齐所有代次的索引、时间轴、冷载荷和不可变副本名字。
+class _MeasuredCompactIndex(_MeasuredIndex, CompactEvidenceIndex):
+    """使用同一读取预算访问段和旧的 HAMT 节点。"""
+
+
 def _collect_roots(work, root, thread):
+    """原热行及完整提交链共同确定可达根，读证不足时保留整树。"""
     tid = thread.thread_id
     raw = _bounded_read(work, root, ("conversations", tid + ".jsonl"))
     hot = []
@@ -158,7 +167,7 @@ def _collect_roots(work, root, thread):
         _read_cold_payload(root, tid, reference)
     marked = []
     for namespace, roots in (("indexes", indexes), ("timeline", timelines)):
-        index = _MeasuredIndex(root, ("evidence", tid, namespace), work)
+        index = _MeasuredCompactIndex(root, ("evidence", tid, namespace), work)
         result = mark_reachable_nodes(index, roots.values(), max_nodes=HAMT_MARK_MAX_NODES)
         if not result.complete:
             if not result.dangling:
@@ -171,13 +180,9 @@ def _collect_roots(work, root, thread):
 # LLM: 原账本锁保持到清扫完成；活树绝不删除 ledger、meta 或 gen 冷段。
 # 函数用途: 在全部根验证成功后清理一个活线程的四个不可变命名空间。
 def _sweep_spaces(work, root, tid, marks, *, preview):
-    indexes, timeline, payloads, copies = marks
-    spaces = (
-        (("evidence", tid, "indexes"), indexes),
-        (("evidence", tid, "timeline"), timeline),
-        (("evidence", tid), payloads),
-        (("archive", tid), copies),
-    )
+    # 升级前的原地证据只能由两阶段迁移复核后移除，失败候选的段由 pin 仓回收。
+    copies = marks[3]
+    spaces = ((("archive", tid), copies),)
     resume = work.sweep_state and work.sweep_state["namespace"]
     allowed = {
         str(root.joinpath(*parts).relative_to(work.request.home.owner_home_dir))
@@ -210,10 +215,9 @@ def _sweep_spaces(work, root, tid, marks, *, preview):
 # LLM: 锁出生前必须既有完整根又有到期叶；锁内重收根，不能用无锁观察授权删除。
 # 函数用途: 无变更零写门，有变更才在原账本锁下清扫活线程。
 def _live_thread(work, root, tid, thread):
-    from .compact_index_lifecycle import maintain_index_store
-    from .immutable_node_store import ImmutableNodeStore
+    from .compact_index_lifecycle import _stores, maintain_index_store
 
-    stores = [ImmutableNodeStore(root, ('evidence', tid, name)) for name in ('indexes', 'timeline')]
+    stores = _stores(root, tid)
     indexed = any(store.exists() for store in stores)
     if not indexed and thread.compact_checkpoint_id:
         from .compact_checkpoint import load_latest_committed_compact_checkpoint
@@ -356,20 +360,21 @@ def _latest_retirement(work, row, next_offset, cursor):
     return "current", stamp
 
 
-_LIVE_SOURCES = ("conversations", "evidence", "archive")
+_LIVE_SOURCES = ("conversations", "evidence", "archive", "segments")
 
 
 def _live_candidate(root, source, name):
     """各来源按原优先级归并，已在前置来源发现的线程只做一次维护。"""
-    try:
-        with _Directory(root / _LIVE_SOURCES[source]) as directory:
-            info = directory.stamp(name)
-            if source == 0:
-                return name if name.endswith(".jsonl") and _regular(info) else None
-            if not stat.S_ISDIR(info.st_mode):
-                return None
-    except FileNotFoundError:
-        return None
+    if _LIVE_SOURCES[source] != 'segments':
+        try:
+            with _Directory(root / _LIVE_SOURCES[source]) as directory:
+                info = directory.stamp(name)
+                if source == 0:
+                    return name if name.endswith(".jsonl") and _regular(info) else None
+                if not stat.S_ISDIR(info.st_mode):
+                    return None
+        except FileNotFoundError:
+            return None
     for earlier in range(source):
         try:
             with _Directory(root / _LIVE_SOURCES[earlier]) as directory:
@@ -420,6 +425,9 @@ def _delete_retired_entry(work, row, path, initial, directory, proof):
         return False
     if _thread_record(work, row["thread_id"]) is not None:
         return False
+    evidence_root = Path(home.owner_compact_dir) / 'evidence'
+    if not directory and path.is_relative_to(evidence_root) and path.name.endswith('.json'):
+        return False
     with _Directory(path.parent) as parent:
         try:
             current = parent.stamp(path.name)
@@ -457,7 +465,8 @@ def _purge_retired(work, root, row, proof):
     if _thread_record(work, tid) is not None:
         return False
     ledger = root / "conversations" / (tid + ".jsonl")
-    objects = False
+    packed = retired_segment_path(root, tid)
+    objects = packed is not None
     for name in ("evidence", "archive"):
         try:
             _owner_path(work.request.home, root / name / tid)
@@ -482,7 +491,7 @@ def _purge_retired(work, root, row, proof):
     try:
         _owner_path(work.request.home, ledger.parent)
     except FileNotFoundError:
-        has_tree = False
+        has_tree = packed is not None
         for name in ("evidence", "archive"):
             try:
                 _owner_path(work.request.home, root / name / tid)
@@ -510,6 +519,21 @@ def _purge_retired(work, root, row, proof):
         if not work.request.run_write(birth):
             return False
     with locked_json_path(ledger, blocking=False, birth_commit=work.request.run_write):
+        while packed is not None:
+            if work.exhausted():
+                return False
+
+            def erase_packed():
+                if (_journal_stamp(work.request.home) != proof or retired_thread_state(work.request.home, row) != 'purged'
+                        or _thread_record(work, tid) is not None):
+                    return False
+                return purge_retired_segment_path(root, tid, packed)
+
+            if not work.request.run_write(erase_packed):
+                return False
+            work.items += 1
+            work.deleted += 1
+            packed = retired_segment_path(root, tid)
         for name in ("evidence", "archive"):
             path = root / name / tid
             try:
@@ -645,10 +669,13 @@ def maintain_compact_reachability_lane(request: StorageLaneRequest) -> dict:
                     return work.receipt(cursor, False, "budget_exhausted")
                 name = cursor.get("thread_file")
                 if name is None:
-                    parts = (root / _LIVE_SOURCES[source]).relative_to(owner).parts
-                    name, resume, visited, complete = lane_directory_entry(
-                        owner, parts, cursor["directory"], require_dir_fd=os.name != "nt",
-                    )
+                    if _LIVE_SOURCES[source] == 'segments':
+                        name, resume, visited, complete = next_packed_thread(root, cursor["directory"])
+                    else:
+                        parts = (root / _LIVE_SOURCES[source]).relative_to(owner).parts
+                        name, resume, visited, complete = lane_directory_entry(
+                            owner, parts, cursor["directory"], require_dir_fd=os.name != "nt",
+                        )
                     if complete:
                         source += 1
                         cursor.update(source=source, directory={})

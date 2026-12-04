@@ -414,9 +414,11 @@ class _IndexedMessageCoverage(Set):
     # LLM: 构造成本只与近期窗口有关；index和ref由已验证检查点传入。
     # 函数用途: 创建有界内存的不可变覆盖投影。
     def __init__(self, recent, index, reference, count, checkpoint_id='', lineage=None):
+        from .compact_evidence_segments import coverage_index
+
         self.recent = tuple(recent)
         self.recent_set = frozenset(self.recent)
-        self.index, self.reference, self.count = index, reference, count
+        self.index, self.reference, self.count = coverage_index(index), reference, count
         self.checkpoint_id, self.lineage = checkpoint_id, lineage
 
     # LLM: ABC的显式并/差集结果是独立值集合，不能以单个iterable误调用需要封印根参数的领域构造器。
@@ -493,8 +495,10 @@ class _IndexedToolCoverage(tuple):
     # LLM: 构造只复制有界近期refs，根由原检查点封印。
     # 函数用途: 创建兼容原tuple入口的延迟工具引用序列。
     def __new__(cls, recent, index, reference, count):
+        from .compact_evidence_segments import coverage_index
+
         result = super().__new__(cls, recent)
-        result.index, result.reference, result.count = index, reference, count
+        result.index, result.reference, result.count = coverage_index(index), reference, count
         return result
 
     # LLM: 完整数量取持久根计数，不通过序列展开推算。
@@ -640,7 +644,7 @@ def _resolve_carried_view(agent, thread, scope):
         _readability_key,
         load_latest_committed_compact_checkpoint,
     )
-    from .store_io import ImmutableJsonIndex
+    from .compact_evidence_segments import CompactEvidenceIndex, segment_policy
 
     head = load_latest_committed_compact_checkpoint(agent, thread)
     if head is None:
@@ -649,8 +653,9 @@ def _resolve_carried_view(agent, thread, scope):
         return None
     _validated_carried_metadata(head)
     root = _compact_root(agent, thread.thread_id)
-    index = ImmutableJsonIndex(root, ('evidence', thread.thread_id, 'indexes'))
-    timeline = ImmutableJsonIndex(root, ('evidence', thread.thread_id, 'timeline'), ordered=True)
+    period, max_bytes = segment_policy(agent)
+    index = CompactEvidenceIndex(root, ('evidence', thread.thread_id, 'indexes'), period=period, max_bytes=max_bytes)
+    timeline = CompactEvidenceIndex(root, ('evidence', thread.thread_id, 'timeline'), ordered=True, period=period, max_bytes=max_bytes)
     selected = _carried_selected_row(agent, head, scope, index, timeline)
     if selected is None:
         return CompactSummaryView()
