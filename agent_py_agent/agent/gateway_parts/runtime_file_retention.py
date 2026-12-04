@@ -12,7 +12,6 @@ import sqlite3
 import stat
 import threading
 import time
-import uuid
 from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
@@ -43,6 +42,7 @@ from ..io.readonly_sqlite import (
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
+from ..local_storage import cold_segment_engine
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
 from .io import (
@@ -500,7 +500,7 @@ def _lookup_monthly_file(paths, directory: str, name: str, *, deadline=None) -> 
     check_io_deadline(deadline)
     raw = read_bytes_beneath(paths.root, ('archive', directory, month, name),
                              max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
-    if raw is None or hashlib.sha256(raw).hexdigest() != digest:
+    if raw is None or cold_segment_engine.sha256_hex(raw) != digest:
         raise DataCorruptionError('runtime_archive_bytes_missing_or_changed')
     return paths.root / 'archive' / directory / month / name
 
@@ -594,7 +594,7 @@ def _archive_one(paths, directory, path, *, before, max_bytes, deadline):
                 raise DataCorruptionError('runtime_archive_marker_invalid')
             if existing is None:
                 write_bytes_atomic_beneath(paths.root, parts, raw)
-            digest = hashlib.sha256(raw).hexdigest()
+            digest = cold_segment_engine.sha256_hex(raw)
             with connection:
                 connection.execute('INSERT OR REPLACE INTO files VALUES(?,?,?,?)',
                     (directory, path.name, month, digest))
@@ -870,7 +870,7 @@ def _decode(frame):
     packed = record["packed_at"]
     if (not frame.endswith(b"\n") or len(raw) > _MAX_BODY or type(packed) not in (int, float)
             or not math.isfinite(packed) or type(record["is_legacy"]) is not bool
-            or hashlib.sha256(raw).hexdigest() != record["sha256"]):
+            or cold_segment_engine.sha256_hex(raw) != record["sha256"]):
         raise ValueError("invalid_gateway_segment_record")
     return record, raw
 
@@ -926,17 +926,13 @@ def _append(paths, bucket, tail, frame, max_bytes):
                     raise DataCorruptionError("gateway_terminal_segment_committed_prefix_missing")
                 if info.st_size == offset and (not max_bytes or offset + len(frame) <= max_bytes):
                     target.seek(offset)
-                    target.write(frame)
-                    target.flush()
-                    os.fsync(fd)
+                    cold_segment_engine.write_frame_chunks(target, (frame,))
                     return segment, offset
         # 中断可能留下未登记的尾部。给下一条记录另开段，永不截断原有段。
-        segment = f"{bucket}-{uuid.uuid4().hex}.jsonl"
+        segment = cold_segment_engine.segment_name(bucket, ".jsonl")
         fd = os.open(segment, flags | os.O_CREAT | os.O_EXCL, 0o600, dir_fd=parent)
         with os.fdopen(fd, "wb") as target:
-            target.write(frame)
-            target.flush()
-            os.fsync(fd)
+            cold_segment_engine.write_frame_chunks(target, (frame,))
         os.fsync(parent)
         return segment, 0
     finally:
@@ -947,11 +943,10 @@ def _frame(directory, name, raw, mtime_ns, legacy, now, max_bytes):
     relative = "/".join(_key(directory, name))
     if len(raw) > _MAX_BODY or max_bytes < 0:
         raise ValueError("gateway_terminal_segment_size_exceeded")
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = cold_segment_engine.sha256_hex(raw)
     record = dict(published=0, schema_version="gateway_terminal_segment.v1", original_relpath=relative,
-                  sha256=digest, packed_at=now, is_legacy=legacy, source_mtime_ns=mtime_ns,
-                  body=base64.b64encode(raw).decode("ascii"))
-    frame = json.dumps(record, separators=(",", ":")).encode("ascii") + b"\n"
+                  sha256=digest, packed_at=now, is_legacy=legacy, source_mtime_ns=mtime_ns)
+    frame = cold_segment_engine.encode_json_frame(record, raw=raw, body_key="body")
     if max_bytes and len(frame) > max_bytes:
         raise ValueError("gateway_terminal_record_exceeds_segment_limit")
     return directory, relative, digest, raw, frame
@@ -1032,14 +1027,10 @@ def _remove_verified(paths, parts, before):
     parent = open_directory_beneath(paths.root, parts[:-1], expected_identities=before.parents,
                                     require_dir_fd=True)
     try:
-        current = os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)
-        observed = before.stat
-        if ((current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns, current.st_ctime_ns,
-             current.st_nlink) != (observed.st_dev, observed.st_ino, observed.st_size, observed.st_mtime_ns,
-                                   observed.st_ctime_ns, 1)):
-            raise DataCorruptionError("gateway_terminal_hot_generation_changed")
-        os.unlink(parts[-1], dir_fd=parent)
-        os.fsync(parent)
+        expected = (*cold_segment_engine.file_stamp(before.stat)[:5], 1)
+        cold_segment_engine.unlink_verified_leaf(
+            parent, parts[-1], expected, changed=DataCorruptionError("gateway_terminal_hot_generation_changed"),
+        )
     finally:
         os.close(parent)
 
@@ -1051,7 +1042,9 @@ def _in_flight(paths, name):
 def _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
     """一组在同一许可内删除，以组内最新的旧件发表时刻计算冷静期。"""
     packed_at = max((row[-2] for row in rows if row[-1]), default=None)
-    return unlink_guard is None or unlink_scope.enter_context(unlink_guard(packed_at))
+    if unlink_guard is None:
+        return True
+    return unlink_scope.enter_context(cold_segment_engine.unlink_permission(unlink_guard, packed_at))
 
 
 def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink, unlink_guard, unlink_scope,
@@ -1650,44 +1643,46 @@ def unpack_segments_to_legacy(paths: GatewayPaths, *, since_ts: float | None = N
     if since_ts is not None and not math.isfinite(since_ts):
         raise ValueError("invalid_gateway_unpack_timestamp")
     result = dict(restored=0, unchanged=0, conflicts=0, invalid=0)
+
+    def restore_segment(name):
+        fd = open_readonly_file_beneath(paths.root, (*_SEGMENTS, name))
+        with os.fdopen(fd, "rb") as source:
+            if os.fstat(fd).st_nlink != 1:
+                raise ValueError("gateway_terminal_segment_multiple_links")
+            while frame := source.readline(_MAX_FRAME + 1):
+                if len(frame) > _MAX_FRAME:
+                    result["invalid"] += 1
+                    while frame and not frame.endswith(b"\n"):
+                        frame = source.readline(_MAX_FRAME + 1)
+                    continue
+                try:
+                    record, raw = _decode(frame)
+                    if not record["published"] or (since_ts is not None and record["packed_at"] < since_ts):
+                        continue
+                    parts = tuple(record["original_relpath"].split("/"))
+                    with locked_rooted_json_path(paths.root, parts):
+                        current = _snapshot(paths, parts)
+                        outcome = cold_segment_engine.restore_missing_copy(
+                            current.content if current is not None else None,
+                            raw,
+                            lambda: write_bytes_atomic_beneath(paths.root, parts, raw),
+                        )
+                        result[outcome] += 1
+                except (OSError, ValueError, AttributeError, KeyError, TypeError):
+                    result["invalid"] += 1
+
+    def count_segment_error(_name, _exc):
+        result["invalid"] += 1
+
     try:
         folder = open_directory_beneath(paths.root, _SEGMENTS, require_dir_fd=True)
     except FileNotFoundError:
         return result
     try:
-        with os.scandir(folder) as entries:
-            for entry in entries:
-                if not _SEGMENT.fullmatch(entry.name):
-                    continue
-                try:
-                    fd = open_readonly_file_beneath(paths.root, (*_SEGMENTS, entry.name))
-                    with os.fdopen(fd, "rb") as source:
-                        if os.fstat(fd).st_nlink != 1:
-                            raise ValueError("gateway_terminal_segment_multiple_links")
-                        while frame := source.readline(_MAX_FRAME + 1):
-                            if len(frame) > _MAX_FRAME:
-                                result["invalid"] += 1
-                                while frame and not frame.endswith(b"\n"):
-                                    frame = source.readline(_MAX_FRAME + 1)
-                                continue
-                            try:
-                                record, raw = _decode(frame)
-                                if not record["published"] or (since_ts is not None and record["packed_at"] < since_ts):
-                                    continue
-                                parts = tuple(record["original_relpath"].split("/"))
-                                with locked_rooted_json_path(paths.root, parts):
-                                    current = _snapshot(paths, parts)
-                                    if current is None:
-                                        write_bytes_atomic_beneath(paths.root, parts, raw)
-                                        result["restored"] += 1
-                                    elif current.content == raw:
-                                        result["unchanged"] += 1
-                                    else:
-                                        result["conflicts"] += 1
-                            except (OSError, ValueError, AttributeError, KeyError, TypeError):
-                                result["invalid"] += 1
-                except (OSError, ValueError):
-                    result["invalid"] += 1
+        cold_segment_engine.scan_segments(
+            folder, lambda name: bool(_SEGMENT.fullmatch(name)), restore_segment,
+            on_error=count_segment_error, errors=(OSError, ValueError),
+        )
     finally:
         os.close(folder)
     return result

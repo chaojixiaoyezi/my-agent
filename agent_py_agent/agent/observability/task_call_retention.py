@@ -36,6 +36,14 @@ from ..common.nofollow_fs import (
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
+from ..local_storage.cold_segment_engine import (
+    append_chunks,
+    encode_json_frame,
+    segment_name,
+    sha256_hex,
+    sync_directory,
+    write_chunks_atomic_beneath,
+)
 from ..local_storage.owner_read_index import (
     _OWNER_INDEX_MAX_DOCUMENT_BYTES,
     _OWNER_INDEX_MAX_ROW_BYTES,
@@ -502,11 +510,7 @@ class _SegmentWrite:
             os.fsync(self.fd)
             if self.fresh:
                 for parts in (_SEGMENTS, PARTS):
-                    directory = open_directory_beneath(self.owner, parts)
-                    try:
-                        os.fsync(directory)
-                    finally:
-                        os.close(directory)
+                    sync_directory(self.owner, parts)
         finally:
             self.close()
 
@@ -638,7 +642,7 @@ def _decode_frame(line, expected=None):
     ):
         raise ValueError('TASK_PACK_INVALID_VERSION')
     raw = base64.b64decode(value.pop('raw'), validate=True)
-    if len(raw) > _MAX_BODY or hashlib.sha256(raw).hexdigest() != value['sha256']:
+    if len(raw) > _MAX_BODY or sha256_hex(raw) != value['sha256']:
         raise ValueError('TASK_PACK_DIGEST_MISMATCH')
     if expected is not None and any(
         value[k] != expected[k] for k in ('original_relpath', 'sha256', 'updated_at', 'packed_at')
@@ -665,7 +669,7 @@ def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=
     if len(raw) > _MAX_BODY:
         raise ValueError('TASK_PACK_RECORD_TOO_LARGE')
     bucket = cold_segment_bucket(period, now)
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = sha256_hex(raw)
     path = _BASE + name
     frame = dict(
         schema='task_call_pack.v1',
@@ -674,11 +678,9 @@ def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=
         packed_at=now,
         sha256=digest,
         pos=pos,
-        raw=base64.b64encode(raw).decode('ascii'),
     )
-    if source_size is not None:
-        frame['source_size'] = source_size
-    line = (json.dumps(frame, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
+    trailing = {'source_size': source_size} if source_size is not None else None
+    line = encode_json_frame(frame, raw=raw, trailing_fields=trailing, allow_nan=False)
     if max_bytes and len(line) > max_bytes:
         raise ValueError('TASK_PACK_FRAME_EXCEEDS_SEGMENT_LIMIT')
     current = db.execute(
@@ -693,7 +695,7 @@ def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=
         if fresh:
             serial = db.execute('SELECT coalesce(max(serial),0)+1 FROM segments').fetchone()[0]
             while True:
-                segment = f'{bucket}-{serial:016d}.jsonl'
+                segment = segment_name(bucket, '.jsonl', token=f'{serial:016d}')
                 try:
                     fd = open_private_lock_beneath(owner, (*_SEGMENTS, segment), exclusive=True)
                     break
@@ -713,17 +715,11 @@ def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=
             if not fresh and (info.st_mtime_ns != current['mtime_ns'] or info.st_size != start):
                 # 只有已提交的尾帧仍匹配才允许切除中断事务的尾巴。
                 tail = os.pread(fd, start - current['last_offset'], current['last_offset'])
-                if hashlib.sha256(tail).hexdigest() != current['tail_sha']:
+                if sha256_hex(tail) != current['tail_sha']:
                     raise ValueError('TASK_PACK_COMMITTED_SEGMENT_CHANGED')
             if info.st_size > start:
                 os.ftruncate(fd, start)
-            os.lseek(fd, start, os.SEEK_SET)
-            view = memoryview(line)
-            while view:
-                count = os.write(fd, view)
-                if count <= 0:
-                    raise OSError('TASK_PACK_SHORT_WRITE')
-                view = view[count:]
+            append_chunks(fd, start, (line,), short_write_error=OSError('TASK_PACK_SHORT_WRITE'))
             db.dirty(segment, fd, fresh)
             modified = os.fstat(fd).st_mtime_ns
         finally:
@@ -732,7 +728,7 @@ def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=
         os.close(directory)
     db.execute(
         'UPDATE segments SET size=?,packed_at=max(packed_at,?),mtime_ns=?,last_offset=?,tail_sha=? WHERE name=?',
-        (start + len(line), now, modified, start, hashlib.sha256(line).hexdigest(), segment),
+        (start + len(line), now, modified, start, sha256_hex(line), segment),
     )
 
     return (segment, start, len(line), digest, path, updated, now)
@@ -1117,7 +1113,7 @@ def _round_chunk(owner, chunk, task_id, generation, sealed):
     except (ValueError, OSError):
         _, source = _generation_source(owner, task_id, generation, sealed)
         piece = source[0][chunk['pos'] : chunk['pos'] + chunk['raw_size']]
-        if hashlib.sha256(piece).hexdigest() != chunk['sha256']:
+        if sha256_hex(piece) != chunk['sha256']:
             raise ValueError('TASK_PACK_ROUND_FALLBACK_MISMATCH') from None
         return piece
 
@@ -2046,8 +2042,6 @@ def _round_image(owner, db, task_id, gen, size):
 
 
 def _install_image(owner, name, chunks, updated, expected_size=None):
-    from ..common.nofollow_fs import write_chunks_atomic_beneath
-
     expected = hashlib.sha256()
     size = 0
     for data in chunks():
