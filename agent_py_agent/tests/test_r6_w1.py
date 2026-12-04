@@ -565,19 +565,26 @@ def test_capacity_plus_one_rotation_preserves_every_admitted_cursor(tmp_path, mo
     config = _capacity(monkeypatch, capacity)
     # 保留条目与字节预算，用固定时钟排除墙钟耗时对缓存容量验证的干扰。
     monkeypatch.setattr(scan.retention_scan_budget, "time", SimpleNamespace(monotonic=lambda: 0.0))
+    max_slices = 64
     owners = []
     for index in range(capacity + 1):
         home, candidates, service = runtime(tmp_path / str(index))
         candidates.quota_enforcer = OwnerQuotaEnforcer(home.owner_home_dir, max_bytes=1024**3)
         service.config = config
-        # 正常首拍建立审计锁，随后冻结来源；不把首次回执设施出生误计为缓存淘汰。
-        assert not service.apply(now=NOW).scan_partial
+        # 先分片完成审计锁初始化，随后冻结来源，避免把首次回执设施出生误计为缓存淘汰。
+        for _ in range(max_slices):
+            setup = service.apply(now=NOW)
+            assert not setup.errors, setup.errors
+            if not setup.scan_partial:
+                break
+        else:
+            pytest.fail(f"retention setup stalled: {setup.scan_cursor}")
         old_file(home.owner_memory_curator_runs_dir / "cold.jsonl", "".join(
             json.dumps({"source_refs": [f"evidence/{row}"]}) + "\n" for row in range(500)))
         cache = old_file(home.owner_cache_dir / "expired.bin", "expired")
         owners.append((home, service, cache))
     tokens, complete = {}, set()
-    for _ in range(64):
+    for _ in range(max_slices):
         for index, (home, service, cache) in enumerate(owners):
             if index in complete:
                 continue

@@ -41,6 +41,11 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "终态持久确认或热副本退役尚未完成；读取原请求确认回执，修复读取故障后等待同一执行代次对账。",
     ),
     error_entry(
+        "GATEWAY_COHORT_REPLAY_ISOLATED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "该请求的归档回放已隔离，原热流仍保留。核对原请求的段帧与旧回执定位，修复后由维护任务重新校验发布。",
+    ),
+    error_entry(
         "GATEWAY_HISTORY_INDEX_PENDING", "resource",
         RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
         "历史去重索引尚未追平；保留原request/message ID等待宿主有界恢复，不另投新消息或重做工具。是否已写入正文以原回执为准。",
@@ -61,6 +66,26 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         ("后台代理身份数达到原策略上限，未退役的空闲或暂停身份也占名额；同空间工作先用background_agents.list找available助手，"
                        "以tasks.assign交给它；确需新身份时，对已不再需要的助手执行background_agents.retire(disposition=drain，不取消在途任务)释放名额，"
                        "退役其它会话创建的助手前先征得用户确认。不转前台、换owner或停止无关任务绕过限制。"),
+    ),
+    error_entry(
+        "IM_STATUS_COUNTS_UNAVAILABLE", "state",
+        RecoveryAction.REPORT_BLOCKER,
+        "当前会话的后台任务计数暂未核验。请查看该会话的计数诊断并保留原任务状态。",
+    ),
+    error_entry(
+        "IM_STATUS_TASKS_PAGE_LIMIT", "resource",
+        RecoveryAction.CHANGE_STRATEGY,
+        "该会话的后台任务超过本次状态读取的分页上限。请在原会话查询具体任务，计数仍为未知。",
+    ),
+    error_entry(
+        "IM_STATUS_TASKS_UNREADABLE", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "该会话有不可读的后台任务记录，计数仍为未知。请核对原任务记录与读取权限后再查看状态。",
+    ),
+    error_entry(
+        "THREAD_NOT_FOUND", "state",
+        RecoveryAction.CHANGE_STRATEGY,
+        "原会话记录不存在，模型执行状态不可用。请重新核对本人的会话列表与原 thread_id。",
     ),
     *(error_entry(
         code, "contract",

@@ -59,7 +59,8 @@ def test_ended_subagent_link_in_active_set_settles_status_to_idle(tmp_path, monk
             assert code == 200, result
             assert result["ok"] is True, result
             assert result["task_status"]["state"] == "idle", result
-            assert "subagent_running" not in result["task_status"], result
+            # 已核验没有活跃子代时投影为零，字段缺失代表未核验。
+            assert result["task_status"]["subagent_running"] == 0, result
         # 只读状态请求不能替写者改链接或规范状态。
         assert store.tasks.load(task.id).status == link_status
         assert task.id in store.threads.require(thread).active_task_ids

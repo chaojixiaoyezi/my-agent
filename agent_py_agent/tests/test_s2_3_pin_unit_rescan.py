@@ -626,18 +626,24 @@ def test_next_cycle_rereads_only_the_changed_thread(tmp_path, monkeypatch, clock
     assert complete and "ref-new" in pins.ids
 
 
-# (k) 随时钟变化的单元（正式记忆、候选、任务）满一天强制重读；与时钟无关的线程单元继续沿用。
+# (k) 正式记忆与候选按日刷新。借用运行库的单元每轮重读，稳定的旧任务与线程继续沿用。
 def test_time_dependent_units_refresh_after_a_day(tmp_path, monkeypatch, clock):
     home, service = _owner(tmp_path, threads=2)
     memory = JsonlMemory(home.owner_memory_long_term_jsonl)
     memory.add("user", "fact", attributes={"source_refs": ["evidence"]})
     state = _task(home, "running-task", status="RUNNING", updated_at=NOW.isoformat()) / "work" / "state.json"
+    run_state = Path(home.owner_home_dir) / "runs" / "2026-01-01" / "live-run" / "work" / "state.json"
+    write_private_json_file_atomic(run_state, {"task_id": "live-task", "run_id": "live-run",
+                                               "status": "RUNNING", "updated_at": NOW.isoformat()})
     _ticks_to_settle(service)
     opens = _count_opens(monkeypatch)
     _ticks_to_settle(service, now=NOW + timedelta(hours=12))
     assert (opens[Path(memory.path)], opens[state]) == (0, 0)
+    assert opens[run_state] >= 1
+    opens.clear()
     _ticks_to_settle(service, now=NOW + timedelta(days=1, seconds=1))
-    assert opens[Path(memory.path)] >= 1 and opens[state] >= 1
+    assert opens[Path(memory.path)] >= 1 and opens[run_state] >= 1
+    assert opens[state] == 0
     assert not [path for path in _threads_dir(home).glob("*.json") if opens[path]]
 
 

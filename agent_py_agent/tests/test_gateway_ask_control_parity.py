@@ -32,6 +32,7 @@ def parity_case(tmp_path, monkeypatch, *, kind="user"):
     from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
     from agent_py_agent.agent.user_space.group_authorization_context import (
         bind_group_interaction_host,
+        group_configuration_guard,
     )
     from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
     from agent_py_agent.tests.test_credential_callback_replay import _card
@@ -47,7 +48,7 @@ def parity_case(tmp_path, monkeypatch, *, kind="user"):
     }
     execute_model_profile_operation(host, "add", {
         "profile_id": "b00f0289-a209-40fe-a3b7-a01cdf972abb", "profile": profile,
-    }, thread_id=thread)
+    }, thread_id=thread, configuration_guard=group_configuration_guard)
     delivered = []
 
     def send(target, card, *, idempotency_key):

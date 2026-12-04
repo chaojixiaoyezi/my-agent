@@ -210,11 +210,15 @@ def test_a_kill_at_every_publish_step_resumes_without_loss_or_duplication(tmp_pa
         armed["sealed"] = True
         return real_seal(*args)
 
-    def stage(owner_root, opened, part):
-        staged = real_stage(owner_root, opened, part)
-        if point == "adopt" and len(staged) > len(opened):  # renamed into a new open segment, not yet checkpointed
+    def stage(owner_root, opened, planned_part):
+        part, target = planned_part
+        new_segment = target not in opened
+        real_stage(owner_root, opened, planned_part)
+        if point == "adopt" and new_segment and armed["left"]:
+            # 已改名为打开段，调用方尚未登记本片进度。
+            assert target in opened and (owner_root / target).is_file()
+            assert not (owner_root / part["relative_path"]).exists()
             fire()
-        return staged
 
     def write(owner_root, checkpoint):
         opened = [item for entry in (checkpoint.get("domains") or {}).values()

@@ -20,6 +20,7 @@ from agent_py_agent.agent.subagents.services.persistence.owner_capacity import (
     owner_capacity_dir,
     shutdown_owner_capacity_maintenance,
 )
+from agent_py_agent.agent.tooling.workflows_tool import WorkflowsTool
 from agent_py_agent.agent.workflows import script_runner
 from agent_py_agent.tests.support.fd_lifetime import assert_fd_unchanged, fd_baseline
 from agent_py_agent.tests.test_v15_rework_monitor_pool_interrupt import (
@@ -76,6 +77,15 @@ def _retire_case_projections(case):
 
 @pytest.mark.parametrize('release_error', [False, True], ids=['worker_exit', 'lease_backstop'])
 def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_completes(case, monkeypatch, release_error):
+    # 工作流执行不锁定义。通过工具声明为本用例提供一个逻辑资源，仍由原协调器取得并结算租约。
+    lease_scope = 'workflow-fixture:execution-resource'
+    original_scopes = WorkflowsTool.effective_resource_scopes
+
+    def leased_execution(tool, arguments, write_boundary, workspace_root):
+        scopes = original_scopes(tool, arguments, write_boundary, workspace_root)
+        return (*scopes, lease_scope) if arguments.get('action') == 'run' else scopes
+
+    monkeypatch.setattr(WorkflowsTool, 'effective_resource_scopes', leased_execution)
     warm = _schedule(case, 'warm')
     _join(*_start(case, warm))
     _assert_done(case, warm)
@@ -124,7 +134,8 @@ def test_cancelled_pool_attempt_releases_without_replaying_and_fresh_run_complet
     attempt_id = str(run['current_attempt_id'])
     before = _rows(repo, attempt_id)
     assert before['tool_operations'][0]['status'] == 'EXECUTING'
-    assert before['resource_locks'] and before['resource_mutations'][0]['state'] == 'MUTATING'
+    assert [row['canonical_scope'] for row in before['resource_locks']] == [lease_scope]
+    assert before['resource_mutations'][0]['state'] == 'MUTATING'
     job = case.repo.get_job(stopped.job['job_id'])
     with _hold_script_cleanup(case):
         receipt = cancel_monitor(case.agent, case.repo, job['job_id'], job['version'])

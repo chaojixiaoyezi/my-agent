@@ -4,6 +4,7 @@
 """
 from __future__ import annotations
 
+from argparse import Namespace
 from pathlib import Path
 from unittest.mock import MagicMock, patch
 
@@ -202,51 +203,45 @@ class TestCmdLocalRebuild:
 
     def test_local_rebuild_memory_source(self, tmp_path: Path):
         """重建 memory 来源。"""
-        from agent_py_agent.cli.local_commands import cmd_local_rebuild
+        from agent_py_agent.cli.parser import build_parser
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.source = ["memory"]
-        args.reset = False
+        args = build_parser().parse_args([
+            "--config", str(tmp_path / "config.yaml"), "local-store", "rebuild", "--source", "memory",
+        ])
 
         mock_agent = MagicMock()
-        mock_agent.memory.index_all.return_value = 50
 
         with patch("agent_py_agent.cli.local_repair_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50}):
-            result = cmd_local_rebuild(args)
-            assert result == 0
+             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50}) as rebuild:
+            assert args.func(args) == 0
+        rebuild.assert_called_once_with(mock_agent, sources={"memory"}, reset=False)
 
     def test_local_rebuild_all_sources(self, tmp_path: Path):
         """重建所有来源。"""
-        from agent_py_agent.cli.local_commands import cmd_local_rebuild
+        from agent_py_agent.cli.parser import build_parser
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.source = ["all"]
-        args.reset = True
+        args = build_parser().parse_args([
+            "--config", str(tmp_path / "config.yaml"), "local-store", "rebuild", "--source", "all", "--reset",
+        ])
 
         mock_agent = MagicMock()
 
         with patch("agent_py_agent.cli.local_repair_commands.make_agent", return_value=mock_agent), \
-             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50, "gateway": 30, "subagent": 20}):
-            result = cmd_local_rebuild(args)
-            assert result == 0
+             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store", return_value={"memory": 50}) as rebuild:
+            assert args.func(args) == 0
+        rebuild.assert_called_once_with(mock_agent, sources={"memory", "gateway", "subagent", "fts"}, reset=True)
 
-    def test_local_rebuild_unknown_source(self, tmp_path: Path):
+    def test_local_rebuild_unknown_source(self, tmp_path: Path, capsys):
         """未知来源返回错误。"""
         from agent_py_agent.cli.local_commands import cmd_local_rebuild
 
-        args = MagicMock()
-        args.config = str(tmp_path / "config.yaml")
-        args.source = ["unknown_source"]
-        args.reset = False
+        args = Namespace(config=str(tmp_path / "config.yaml"), source=["unknown_source"], reset=False)
 
-        mock_agent = MagicMock()
-
-        with patch("agent_py_agent.cli.local_repair_commands.make_agent", return_value=mock_agent):
-            result = cmd_local_rebuild(args)
-            assert result == 2
+        with patch("agent_py_agent.cli.local_repair_commands.make_agent"), \
+             patch("agent_py_agent.cli.local_repair_commands.rebuild_local_store") as rebuild:
+            assert cmd_local_rebuild(args) == 2
+        rebuild.assert_not_called()
+        assert "未知 source: unknown_source" in capsys.readouterr().err
 
 
 class TestCmdLocalIndexMemory:

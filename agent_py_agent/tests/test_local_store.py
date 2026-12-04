@@ -354,7 +354,11 @@ def test_gateway_request_can_override_resume_context():
         assert "### Auto Recovery Context" in response["prompt"]
 
 
-def test_local_rebuild_indexes_memory_gateway_and_subagents():
+def test_local_rebuild_indexes_memory_gateway_and_subagents(monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.local_storage import maintenance
+
     with tempfile.TemporaryDirectory() as td:
         root = Path(td)
         cfg = AgentConfig(
@@ -387,9 +391,12 @@ def test_local_rebuild_indexes_memory_gateway_and_subagents():
         assert _process_gateway_requests(agent, gpaths) == 1
 
         agent.local_store.reset()
-        result = rebuild_local_store(
-            agent, sources={"memory", "gateway", "subagent", "fts"}, reset=False
-        )
+        # 重建索引的结果合同与调度时延无关，仍走完整的 FTS 批次和 SQLite 提交。
+        with monkeypatch.context() as rebuild_clock:
+            rebuild_clock.setattr(maintenance, "time", SimpleNamespace(monotonic=lambda: 0.0, time=time.time))
+            result = rebuild_local_store(
+                agent, sources={"memory", "gateway", "subagent", "fts"}, reset=False
+            )
 
         counts = result["source_counts"]
         assert result["memory_indexed"] == 1
@@ -1042,52 +1049,76 @@ def _r3_owner_store(tmp_path, layout):
     return home, store
 
 
-# LLM: 真实owner入口保留旧批5000的回执，W6同拍继续追平keep_last；清洁周期完成后仍按原not_due节流。
-# 验证维护周期裁剪已存在的 owner 事件库。
-@pytest.mark.parametrize("layout", ["data", "workspace"])
-def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, monkeypatch, layout):
-    # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
+@pytest.fixture
+def owner_event_slice_clock(monkeypatch):
+    """用同一单调时钟验证实际 SQL 行数和续扫，避免宿主排队改变切片形状。"""
     from types import SimpleNamespace
 
-    from agent_py_agent.agent.conversation import session_pair_rate
+    from agent_py_agent.agent.conversation import ledger_gc, session_pair_rate
+    from agent_py_agent.agent.local_storage import events, maintenance
+    from agent_py_agent.agent.memory_store import retention_scan_budget
     from agent_py_agent.agent.user_space import owner_maintenance, owner_quota, storage_lanes
+
+    clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, sleep=time.sleep)
+    for module in (owner_maintenance, owner_quota, storage_lanes, session_pair_rate, ledger_gc,
+                   retention_scan_budget, events, maintenance):
+        monkeypatch.setattr(module, "time", clock)
+
+
+def _r3_event_count(store):
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        return conn.execute("SELECT COUNT(*) FROM events").fetchone()[0]
+
+
+def _r3_run_owner_event_slices(home, *stores, until_idle=False):
+    from math import ceil
+
+    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    from agent_py_agent.agent.user_space.owner_maintenance import (
+        _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS,
+        run_owner_retention_if_due,
+    )
+
+    counts = [_r3_event_count(store) for store in stores]
+    remaining = sum(count - STEADY_STATE_EVENTS_KEEP_LAST for count in counts)
+    # 为每个有界写事务预留一拍，另留一轮独立通道的清洁扫描预算。
+    slice_limit = ceil(remaining / _EVENT_PRUNE_SQL_ROWS_PER_SLICE) + 128
+    current = 200_000
+    initial = None
+    for _ in range(slice_limit):
+        result = run_owner_retention_if_due(home, now=current, include_global_indexes=False)
+        assert result.ran
+        marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
+        if initial is None:
+            initial = (result, marker)
+        current_counts = [_r3_event_count(store) for store in stores]
+        assert all(STEADY_STATE_EVENTS_KEEP_LAST <= count <= before
+                   for before, count in zip(counts, current_counts, strict=True))
+        counts = current_counts
+        if all(count == STEADY_STATE_EVENTS_KEEP_LAST for count in counts):
+            if not until_idle or not marker["maintenance_partial"]:
+                return *initial, marker, current
+        current += (_OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS
+                    if marker.get("maintenance_partial_stalled") else 1)
+    pytest.fail(f"真实 owner 后台维护在 {slice_limit} 拍内未收敛，剩余事件数 {counts}")
+
+
+@pytest.mark.parametrize("layout", ["data", "workspace"])
+def test_b2_r3_owner_background_maintenance_prunes_existing_events(tmp_path, owner_event_slice_clock, layout):
+    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
-    # 本例验证裁剪与周期节流；不要让机器调度把小库变成应立即续扫的 partial。
-    clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, sleep=time.sleep)
-    monkeypatch.setattr(owner_maintenance, "time", clock)
-    monkeypatch.setattr(owner_quota, "time", clock)
-    monkeypatch.setattr(session_pair_rate, "time", clock)
-    # W6预算与owner期限使用同一单调时钟，不能让冻结期限与真实时钟相减后永久过期。
-    monkeypatch.setattr(storage_lanes, "time", clock)
-    # 会话账本 lane 继续把同一绝对期限交给底层 GC，测试时钟必须一致。
-    from agent_py_agent.agent.conversation import ledger_gc
-    monkeypatch.setattr(ledger_gc, "time", clock)
-    from agent_py_agent.agent.memory_store import retention_scan_budget
-    monkeypatch.setattr(retention_scan_budget, "time", clock)
     home, store = _r3_owner_store(tmp_path, layout)
-    result = run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
-    with sqlite3.connect(store.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
-    marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
+    result, marker, settled, completed_at = _r3_run_owner_event_slices(home, store, until_idle=True)
     assert result.status == marker["status"] == "success" and result.apply_outcome == "applied"
-    effect = marker.get("local_store_events_maintenance", {})
-    assert effect.get("executed") is True and effect["deleted_db"] == 5000 and effect["deleted_jsonl"] == 0
+    effect = marker["local_store_events_maintenance"]
+    assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    assert effect["deleted_jsonl"] == 0
     assert len(store.events_path.read_bytes().splitlines()) == 25005
-    # 日周期中的各领域保留原预算逐拍续扫，清洁观察完成后才恢复日常节流。
     assert marker["maintenance_partial"] is True
-    for step in range(1, 129):
-        assert run_owner_retention_if_due(home, now=200_000 + step, include_global_indexes=False).ran
-        marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
-        with sqlite3.connect(store.db_path) as conn:
-            assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
-        if not marker["maintenance_partial"]:
-            break
-    else:
-        pytest.fail("真实owner后台维护未在128个预算切片内收敛")
-    assert run_owner_retention_if_due(home, now=200_001 + step, include_global_indexes=False).status == "not_due"
-    with sqlite3.connect(store.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
+    assert settled["maintenance_partial"] is False
+    assert run_owner_retention_if_due(home, now=completed_at + 1, include_global_indexes=False).status == "not_due"
+    assert _r3_event_count(store) == STEADY_STATE_EVENTS_KEEP_LAST
 
 
 # LLM: owner初始化不等于LocalStore初始化；只记录跳过原因，不创建空local.db或事件流水。
@@ -1121,25 +1152,22 @@ def test_b2_r3_events_only_store_keeps_original_bytes(tmp_path):
     assert (directory / "local.db").is_file() and (directory / "events.jsonl").read_bytes() == source
 
 
-# LLM: 两种布局都走旧有界批次，W6再轮转追赶一个库；旧回执数字只代表旧批次的实际删除。
-# 函数用途: 验证不会只维护兼容旧库而遗漏owner的workspace库。
-def test_b2_r3_owner_maintenance_covers_multiple_existing_stores(tmp_path):
-    # Cat3-R4：活动 JSONL 不再逐行删除；旧 pending 不再新增，回执计封存段数。
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+# 兼容 data 库和 workspace 库各自按真实事务额度推进。
+def test_b2_r3_owner_maintenance_covers_multiple_existing_stores(tmp_path, owner_event_slice_clock):
+    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
 
     home, first = _r3_owner_store(tmp_path, "data")
     second = LocalStore(home.owner_workspace_dir / "runtime" / "workspaces" / "other-scope" / "local_store" / "local.db")
     _b2_seed_events(second, 20001)
-    run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
-    counts = []
-    for store in (first, second):
-        with sqlite3.connect(store.db_path) as conn:
-            counts.append(conn.execute("SELECT COUNT(*) FROM events").fetchone()[0])
-    assert counts == [STEADY_STATE_EVENTS_KEEP_LAST, STEADY_STATE_EVENTS_KEEP_LAST]
-    marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
-    effect = marker.get("local_store_events_maintenance", {})
-    assert effect.get("executed") is True and effect["deleted_db"] == 5001 and effect["deleted_jsonl"] == 0
+    _, marker, _, _ = _r3_run_owner_event_slices(home, first, second)
+    effect = marker["local_store_events_maintenance"]
+    assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE + 1
+    assert effect["deleted_jsonl"] == 0
     assert len(effect["stores"]) == 2 and all(row["executed"] for row in effect["stores"])
+    assert {row["database"]: row["deleted_db"] for row in effect["stores"]} == {
+        str(first.db_path.relative_to(home.owner_home_dir)): _EVENT_PRUNE_SQL_ROWS_PER_SLICE,
+        str(second.db_path.relative_to(home.owner_home_dir)): 1,
+    }
 
 
 # LLM: 只维护已登记的真实owner目录；不沿workspace/库目录/DB/JSONL符号链接进入其它位置。
@@ -1202,31 +1230,30 @@ def test_b2_r3_event_maintenance_respects_retention_refusal(tmp_path, refusal):
         "executed": False, "reason": "legal_hold" if refusal == "legal_hold" else "retention_refused"}
 
 
-# LLM: 真库先提交删除再注入JSONL发表失败；故障后pending仍真实存在，effects不能暗示肯定没写过。
-# 函数用途: 验证部分执行诊断及下一维护周期沿R2恢复原pending。
-def test_b2_r3_partial_event_failure_reports_unknown_and_recovers(tmp_path):
+# 部分 SQL 进度可续扫且不改写活动 JSONL，继续维护不产生新的逐行重写账。
+def test_b2_r3_partial_event_failure_reports_unknown_and_recovers(tmp_path, owner_event_slice_clock):
     # Cat3-R4：旧 JSONL 发表钩子不再参与活动流维护，真实 SQL 继续推进且不留 pending。
     from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
 
     home, store = _r3_owner_store(tmp_path, "data")
     original = store.events_path.read_bytes()
-    run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
-    marker = json.loads((home.owner_data_dir / "maintenance.json").read_text())
-    with sqlite3.connect(store.db_path) as conn:
+    _, first, marker, completed_at = _r3_run_owner_event_slices(home, store)
+    assert first["local_store_events_maintenance"]["partial"] is True
+    with closing(sqlite3.connect(store.db_path)) as conn:
         assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
         assert conn.execute("SELECT value FROM metadata WHERE key='events_prune_pending_ids'").fetchone() is None
     effect = marker["local_store_events_maintenance"]
     assert effect["executed"] is True and effect["deleted_jsonl"] == 0
     assert not effect.get("side_effects_unknown", False)
-    run_owner_retention_if_due(home, now=286_400, include_global_indexes=False)
+    run_owner_retention_if_due(home, now=completed_at + 86_400, include_global_indexes=False)
     assert store.events_path.read_bytes() == original
 
 
 # LLM: 只注入一个发现来源的普通IO故障；其余真实库仍可维护，并单列覆盖不完整，不能造全量计数。
 # 函数用途: 验证workspace枚举或单个候选故障不会阻止正常兼容库维护。
 @pytest.mark.parametrize("fault", ["workspace", "candidate"])
-def test_b2_r3_event_discovery_fault_is_isolated(tmp_path, monkeypatch, fault):
-    from agent_py_agent.agent.user_space.owner_maintenance import run_owner_retention_if_due
+def test_b2_r3_event_discovery_fault_is_isolated(tmp_path, monkeypatch, owner_event_slice_clock, fault):
+    from agent_py_agent.agent.local_storage.maintenance import _EVENT_PRUNE_SQL_ROWS_PER_SLICE
 
     home, store = _r3_owner_store(tmp_path, "data")
     workspaces = home.owner_workspace_dir / "runtime" / "workspaces"
@@ -1248,10 +1275,9 @@ def test_b2_r3_event_discovery_fault_is_isolated(tmp_path, monkeypatch, fault):
         return original_file(path)
     monkeypatch.setattr(Path, "iterdir", iterate)
     monkeypatch.setattr(Path, "is_file", is_file)
-    run_owner_retention_if_due(home, now=200_000, include_global_indexes=False)
-    with sqlite3.connect(store.db_path) as conn:
-        assert conn.execute("SELECT COUNT(*) FROM events").fetchone()[0] == STEADY_STATE_EVENTS_KEEP_LAST
-    effect = json.loads((home.owner_data_dir / "maintenance.json").read_text())["local_store_events_maintenance"]
-    assert effect["executed"] is True and effect["deleted_db"] == 5000 and effect["counts_complete"] is False
+    _, marker, _, _ = _r3_run_owner_event_slices(home, store)
+    effect = marker["local_store_events_maintenance"]
+    assert effect["executed"] is True and effect["deleted_db"] == _EVENT_PRUNE_SQL_ROWS_PER_SLICE
+    assert effect["counts_complete"] is False
     assert effect.get("ok") is False
     assert len(effect["discovery_errors"]) == 1 and effect["discovery_errors"][0]["error_type"] == "PermissionError"

@@ -5,6 +5,26 @@ from .models import ErrorContract, error_entries_with_hint, error_entry
 
 CONTRACTS: tuple[ErrorContract, ...] = (
     error_entry(
+        "COLD_LOCATOR_INVALID", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "冷段索引的定位字段无法核验。保留原索引与源数据，先核对原段编号和字节范围。",
+    ),
+    error_entry(
+        "COLD_REGISTERED_STORAGE_MISSING", "storage",
+        RecoveryAction.REPORT_BLOCKER,
+        "冷段索引对应的原储存文件缺失，读取结果不完整。核对原卷和登记路径，恢复原段后再查。",
+    ),
+    error_entry(
+        "COLD_SEGMENT_COPY_MISMATCH", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "冷段副本的字节或摘要与登记不一致。保留原始来源和副本，核对原段后再恢复读取。",
+    ),
+    error_entry(
+        "COLD_SEGMENT_LENGTH_CHANGED", "storage",
+        RecoveryAction.MANUAL_REVIEW,
+        "冷段长度和已登记的长度不一致。保留原始来源，核对段文件和索引所属代次。",
+    ),
+    error_entry(
         "ARTIFACT_CHANGED", "state",
         RecoveryAction.CHANGE_STRATEGY,
         "原产物与固定版本或摘要已不一致；保留确切version/hash核对原登记，必要时由有权人重新正式上传。不要盲重试、切换到新版本或把新字节冒充旧版本。",

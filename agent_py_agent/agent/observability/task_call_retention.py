@@ -36,7 +36,7 @@ from ..common.nofollow_fs import (
     write_chunks_atomic_beneath,
 )
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES, sqlite_error_details
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
 from ..local_storage.owner_read_index import (
@@ -433,6 +433,7 @@ SEGMENT_BYTES = 50 * 1024 * 1024
 GRACE_SECONDS = 7 * 86400
 _SEGMENTS = (*PARTS, 'task_calls_segments')
 _PACK_INDEX = (*PARTS, 'task_calls.sqlite3')
+_ROLLBACK_CATALOG = (*_SEGMENTS, '.rollback-catalog')
 _HEAD_PROGRESS = 'task_head_progress:'
 _ROLLBACK_PREPARED = 'rollback_unpacked'
 _RETIREMENT_HEAD_CHECKPOINT = 'retirement_head_checkpoint'
@@ -1294,11 +1295,23 @@ def _round_name(task_id, generation=None):
     return task_id + ('.rounds.' + generation if generation else '.rounds') + '.jsonl'
 
 
-def _generation_source(owner, task_id, generation, sealed=False):
+def _generation_source(owner, task_id, generation, sealed=False, *, allow_incomplete_tail=False):
     # 冷静期内新写可先封存旧的活动代，原件依然留在原名下。
     for name in [_round_name(task_id, generation), _round_name(task_id)] if sealed else [_round_name(task_id)]:
         source = _loose(owner, name, _MAX_BODY)
-        if source is not None and next(_frames(source[0]))['generation'] == generation:
+        if source is None:
+            continue
+        raw = source[0]
+        if allow_incomplete_tail:
+            # 追加端先绑定完整代头，再单独核对已提交前缀及可能中断的最后一行。
+            end = raw.find(b'\n', 0, _OWNER_INDEX_MAX_ROW_BYTES)
+            if end < 0:
+                raise ValueError('TASK_PACK_INCOMPLETE_ROUNDS')
+            raw = raw[:end + 1]
+        header = next(_frames(raw))
+        if allow_incomplete_tail and header['sequence'] != 0:
+            raise ValueError('TASK_PACK_INVALID_ROUND_HEADER')
+        if header['generation'] == generation:
             return name, source
     raise FileNotFoundError('TASK_PACK_ROUND_GENERATION_MISSING')
 
@@ -1671,30 +1684,41 @@ def _add_round(owner, db, row, data, version, now, period, max_bytes, *, anchor=
     generation = ref.get('generation')
     if ref and ref['stamp'][0]:
         tail = db.execute(
-            'SELECT pos+raw_size FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
+            'SELECT pos+raw_size,last_seq FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
             (task_id, generation),
         ).fetchone()
-        archived = tail[0] if tail else 0
+        archived, last_sequence = tail if tail else (0, 0)
+        previous_volume = segments[-1]['end_sequence'] if segments else 0
+        sequence = last_sequence or previous_volume
+        if not previous_volume <= sequence <= count:
+            raise ValueError('TASK_PACK_ROUND_WATERMARK_CHANGED')
         native = _source_stamp(owner, _round_name(task_id))
         if archived < pos or native and native[2] > pos:
-            name, (original, stamp) = _generation_source(owner, task_id, generation)
+            name, (original, stamp) = _generation_source(owner, task_id, generation, allow_incomplete_tail=True)
             if stamp[2] < pos or archived > pos:
                 raise ValueError('TASK_PACK_LEGACY_ROUND_CHANGED')
             if archived < pos:
                 for offset, block in _round_blocks(original[:pos], _chunk_size(max_bytes), archived):
+                    block_generation, first, last = _round_range(block, offset, name)
+                    if block_generation != generation or (first and first != sequence + 1):
+                        raise ValueError('TASK_PACK_ROUND_SEQUENCE_CONFLICT')
                     _store_rounds(owner, db, task_id, name, block, offset, stamp[3], now, period, max_bytes)
+                    sequence = last or sequence
+            if sequence != count:
+                raise ValueError('TASK_PACK_ROUND_WATERMARK_CHANGED')
             if stamp[2] > pos:
                 pending = original[pos:]
-                if len(pending) > _OWNER_INDEX_MAX_ROW_BYTES:
+                if (len(pending) > _OWNER_INDEX_MAX_ROW_BYTES
+                        or pending.find(b'\n', 0, len(pending) - 1) >= 0):
                     raise ValueError('TASK_PACK_LEGACY_RECOVERY_EXCEEDS_ONE_ROUND')
                 try:
                     recovered = json.loads(pending)
-                    _validate_frame(recovered)
-                except ValueError:
+                except (json.JSONDecodeError, UnicodeDecodeError):
                     if pending.endswith(b'\n'):
                         raise
                     # 中断的旧尾巴原样留在原件里；新段从最后确认水位续写。
                 else:
+                    _validate_frame(recovered)
                     if recovered['generation'] != generation or recovered['sequence'] != count + 1:
                         raise ValueError('TASK_PACK_LEGACY_RECOVERY_CONFLICT')
                     previous = recovered['row']
@@ -1706,7 +1730,7 @@ def _add_round(owner, db, row, data, version, now, period, max_bytes, *, anchor=
                     if not same_id:
                         _add_round(owner, db, row, data, version, now, period, max_bytes)
                     return
-        elif archived != pos:
+        elif archived != pos or sequence != count:
             raise ValueError('TASK_PACK_ROUND_WATERMARK_CHANGED')
     elif ref:
         tail = db.execute(
@@ -2271,25 +2295,23 @@ def _catalog_segments(owner, db, since, result):
         names = set(list_names_beneath(owner, _SEGMENTS))
     except FileNotFoundError:
         names = set()
-    # 在线索引存在时尊重其已提交字节边界。单独复制的封段同样可独立展开。
-    bounds = None
+    # 只有确认索引不存在的独立封段可以按物理长度扫描。
     try:
+        owner.joinpath(*_PACK_INDEX).lstat()
+    except FileNotFoundError:
+        bounds = None
+    else:
         with _pack_db(owner) as live:
-            if live is not None:
-                bounds = dict(live.execute('SELECT name,size FROM segments'))
-                retired_missing = {
-                    name for name in bounds.keys() - names
-                    if (
-                        _SEGMENT.fullmatch(name)
-                        and _retirement_intent(live, name) is not None
-                        and not _segment_referenced(live, name)
-                    )
-                }
-        if bounds is not None:
-            for name in retired_missing:
-                del bounds[name]
-    except (OSError, sqlite3.Error, ValueError):
-        pass
+            if live is None:
+                raise ValueError('TASK_PACK_INDEX_REPLACED')
+            bounds = dict(live.execute('SELECT name,size FROM segments'))
+            for name in bounds.keys() - names:
+                if (
+                    _SEGMENT.fullmatch(name)
+                    and _retirement_intent(live, name) is not None
+                    and not _segment_referenced(live, name)
+                ):
+                    del bounds[name]
     if bounds is not None:
         missing = min(bounds.keys() - names, default=None)
         if missing is not None:
@@ -2605,6 +2627,24 @@ def _unpack_task(owner, db, task_id, result):
     result['rebound'] += int(rebound and state == 'restored')
 
 
+def _unpack_sqlite_error(result, error):
+    _record_error(result, 'task_calls_segments', error)
+    details = sqlite_error_details(error, include_cleanup=False)
+    if 'status' in details:
+        retryable, code, reason = error.retryable, error.error_code, error.reason
+    else:
+        retryable = details['sqlite_primary_code'] in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+        code = details['sqlite_errorname'] or 'TASK_PACK_ROLLBACK_SQLITE_ERROR'
+        reason = code
+    result.update(
+        status='retry' if retryable else 'blocked', error_code=code,
+        effect_outcome='not_started', deferred_reason=reason,
+        next_action=('保持停写，待原 SQLite 连接恢复后重试。' if retryable else
+                     '保留段和索引原件，处理原 SQLite 错误后再重试展开。'),
+    )
+    return result
+
+
 def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None) -> dict:
     """停写后按原路径展开。时间筛选任务，关联的早期轮次一并恢复。"""
     if since_ts is not None and not math.isfinite(since_ts):
@@ -2612,10 +2652,18 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
     return _unpack_segments(Path(owner_home).absolute(), since_ts)
 
 
+def _unpack_receipt():
+    return dict(restored=0, unchanged=0, conflicts=0, skipped=0, rebound=0, errors=[], complete=False)
+
+
 def _unpack_segments(owner, since_ts=None, *, owner_locked=False):
-    result = dict(restored=0, unchanged=0, conflicts=0, skipped=0, rebound=0, errors=[], complete=False)
-    # 展开继续使用 SQLite 匿名临时库，并按原 owner 段索引登记连接容量。
-    with closing(open_budgeted_sqlite(owner.joinpath(*_PACK_INDEX), '')) as db:
+    result = _unpack_receipt()
+    with ExitStack() as resources:
+        try:
+            # 匿名临时库只占自身连接额度，容量账本中的路径不创建数据库文件。
+            db = resources.enter_context(closing(open_budgeted_sqlite(owner.joinpath(*_ROLLBACK_CATALOG), '', timeout=0)))
+        except sqlite3.Error as error:
+            return _unpack_sqlite_error(result, error)
         db.row_factory = sqlite3.Row
         db.execute('PRAGMA auto_vacuum=INCREMENTAL')
         db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
@@ -2639,7 +2687,9 @@ def _unpack_segments(owner, since_ts=None, *, owner_locked=False):
         )
         try:
             _catalog_segments(owner, db, since_ts, result)
-        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+        except sqlite3.Error as error:
+            return _unpack_sqlite_error(result, error)
+        except (OSError, ValueError, KeyError, TypeError) as error:
             name = error.name if isinstance(error, _MissingRollbackSegment) else 'task_calls_segments'
             _record_error(result, name, error)
             return result
@@ -2700,8 +2750,13 @@ def downgrade_task_call_pack_for_rollback(owner_home: Path) -> dict:
         has_index = os.path.lexists(path)
         prepared = None
         if has_index:
-            with _pack_db(owner) as index:
-                prepared = index.execute('SELECT value FROM progress WHERE key=?', (_ROLLBACK_PREPARED,)).fetchone()
+            try:
+                with _pack_db(owner) as index:
+                    if index is None:
+                        raise ValueError('TASK_PACK_INDEX_REPLACED')
+                    prepared = index.execute('SELECT value FROM progress WHERE key=?', (_ROLLBACK_PREPARED,)).fetchone()
+            except sqlite3.Error as error:
+                return _unpack_sqlite_error(_unpack_receipt(), error)
         if prepared is None:
             result = _unpack_segments(owner, owner_locked=True)
             if not result['complete']:

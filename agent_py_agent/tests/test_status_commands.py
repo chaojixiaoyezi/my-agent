@@ -559,11 +559,19 @@ def test_status_zero_surviving_background_sessions_prints_no_line(tmp_path, caps
     assert "background_sessions_after_stop" not in _status_body(args, capsys)
 
 
-def _file_receipt(root):
-    return {
-        leaf.relative_to(root): (leaf.stat().st_mtime_ns, leaf.read_bytes())
-        for leaf in root.rglob("*") if leaf.is_file()
-    }
+def _file_receipt(root, *, wal_index=None):
+    receipt = {}
+    for leaf in root.rglob("*"):
+        if not leaf.is_file():
+            continue
+        info = leaf.stat()
+        if leaf == wal_index:
+            # SQLite 的只读事务也会更新现有 WAL 索引的读标记。仍核验文件清单和索引身份。
+            value = (info.st_dev, info.st_ino, info.st_size, info.st_mode)
+        else:
+            value = (info.st_mtime_ns, leaf.read_bytes())
+        receipt[leaf.relative_to(root)] = value
+    return receipt
 
 
 def test_status_public_parser_reads_committed_store_without_initializing_or_mutating(tmp_path, capsys, monkeypatch):
@@ -572,6 +580,7 @@ def test_status_public_parser_reads_committed_store_without_initializing_or_muta
 
     args, agent, paths = _status_fixture(tmp_path, json_mode=True)
     db_path = Path(agent.runtime_paths["local_store_path"])
+    wal_index = db_path.with_name(db_path.name + "-shm")
     store = LocalStore(db_path)
     store.record_event("fixture_done", payload={"source_type": "fixture", "title": "已提交"})
     _status_write(paths.state, {"status": "stopped"})
@@ -580,7 +589,7 @@ def test_status_public_parser_reads_committed_store_without_initializing_or_muta
         config.write('extension_plugins: ["missing_status_test_plugin:init"]\n')
 
     monkeypatch.setitem(vars(common), "SimpleAgent", lambda *args, **kw: pytest.fail("status initialized Agent"))
-    before = _file_receipt(tmp_path)
+    before = _file_receipt(tmp_path, wal_index=wal_index)
     assert parser.main(["--config", args.config, "status", "--json"]) == 0
     result = json.loads(capsys.readouterr().out)
     assert result["local_store"]["record_count"] == 0
@@ -589,7 +598,7 @@ def test_status_public_parser_reads_committed_store_without_initializing_or_muta
     assert result["gateway"]["archive_request_counts"]["done"] == 1
     assert result["coverage"]["active_work"]["status"] == "unavailable"
     assert "local_store" not in result["coverage"]
-    assert _file_receipt(tmp_path) == before
+    assert _file_receipt(tmp_path, wal_index=wal_index) == before
 
 
 def test_status_caps_queue_and_event_scan_and_reports_unavailable_counts(tmp_path, capsys, monkeypatch):

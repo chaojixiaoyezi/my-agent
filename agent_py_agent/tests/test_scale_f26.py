@@ -490,14 +490,19 @@ def test_history_metadata_hardlink_guard_runs_before_sqlite_open(tmp_path, monke
 
     store = CollaborationStore(tmp_path / "collaboration")
     path = store.history_index.path
-    before, original = path.read_bytes(), Path.lstat
+    before, original = path.read_bytes(), os.stat
+    parent_metadata = original(path.parent)
+    observed = []
     opened = []
 
-    def metadata(candidate, *args, **kwargs):
-        value = original(candidate, *args, **kwargs)
-        if candidate == path:
+    def metadata(candidate, *, dir_fd=None, follow_symlinks=True):
+        value = original(candidate, dir_fd=dir_fd, follow_symlinks=follow_symlinks)
+        scoped_leaf = (dir_fd is not None and candidate == path.name
+                       and os.path.samestat(os.fstat(dir_fd), parent_metadata))
+        if not follow_symlinks and (candidate == path or scoped_leaf):
+            observed.append(candidate)
             fields = list(value)
-            fields[3] = 2
+            fields[3] = 2  # st_nlink
             return os.stat_result(fields)
         return value
 
@@ -505,11 +510,11 @@ def test_history_metadata_hardlink_guard_runs_before_sqlite_open(tmp_path, monke
         opened.append(True)
         raise AssertionError("SQLite opened before hardlink rejection")
 
-    monkeypatch.setattr(Path, "lstat", metadata)
+    monkeypatch.setattr(os, "stat", metadata)
     monkeypatch.setattr(sqlite3, "connect", forbidden_open)
     with pytest.raises(OSError, match="single-link"):
         store.register_agent(AgentCapability(agent_id="forbidden"))
-    assert not opened and path.read_bytes() == before
+    assert observed and not opened and path.read_bytes() == before
 
 
 # LLM: pytest 同 ID 跨 case 回归；错误归属必须在最后快照折叠前过滤，覆盖重启。

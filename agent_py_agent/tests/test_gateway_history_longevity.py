@@ -354,6 +354,7 @@ def test_doctor_reports_projection_database_corruption_at_database_path(tmp_path
 
 # LLM: 原HTTP监听/认证/worker/终态写账均真实；唯一离线边界是正式echo后端，不联外部模型。
 # 函数用途: 大旧历史下走/ask到终态，重开监听后同消息重放仍只有一个终态和历史键。
+@pytest.mark.timeout(240)  # 末尾离线重建逐条持久化千条投影，HTTP 仍保留 5 秒超时。
 def test_real_http_ask_terminal_restart_and_history_lookup(tmp_path):
     import urllib.request
 

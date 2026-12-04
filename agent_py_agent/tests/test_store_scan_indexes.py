@@ -475,19 +475,19 @@ def test_observation_report_matches_across_index_states(tmp_path) -> None:
 def test_observation_hot_path_reads_handled_map_once(tmp_path, monkeypatch) -> None:
     root = _seed_all_ledgers(tmp_path / "conversations")
     warm = ConversationStore(root)
-    _observation_snapshot(warm)
+    baseline = _observation_snapshot(warm)
 
     reads: list[str] = []
-    original = Path.read_text
+    original = Path.open
 
-    # LLM: 真实文件读取继续执行，计数只用于识别重复handled映射加载。
-    # 函数用途: 记录观察热查询中的实际读盘次数。
+    # JSONL 要求保留物理 LF，直接用 open 关闭通用换行转换。计数同时覆盖 handled 二进制读取。
     def counting(self: Path, *args, **kwargs):
-        reads.append(self.name)
+        if self.parent == warm.storage.observations_dir or self == warm.storage.observation_handled_path:
+            reads.append(self.name)
         return original(self, *args, **kwargs)
 
-    monkeypatch.setattr(Path, "read_text", counting)
-    _observation_snapshot(warm)
+    monkeypatch.setattr(Path, "open", counting)
+    assert _observation_snapshot(warm) == baseline
     # 未变化的handled映射也不再读JSON；脏快照依然不入索引，每轮回权威读取。
     assert reads == ["thread-dirty.jsonl"], reads
 

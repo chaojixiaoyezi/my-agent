@@ -14,7 +14,7 @@ import sqlite3
 import threading
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -24,6 +24,7 @@ import pytest
 from agent_py_agent.agent.assets import descriptor
 from agent_py_agent.agent.concurrency import restart_gate
 from agent_py_agent.agent.gateway_parts import restart_service
+from agent_py_agent.agent.gateway_parts.io import read_json_file
 from agent_py_agent.agent.gateway_parts.paths import gateway_chunk_path, gateway_paths
 from agent_py_agent.agent.gateway_parts.queue_service import archive_request
 from agent_py_agent.agent.gateway_parts.stream_writer import BufferedChunkStreamWriter
@@ -35,6 +36,7 @@ from agent_py_agent.agent.memory_store import retention_scan as scan
 from agent_py_agent.agent.memory_store.candidate_anchor_index import STATUSES, eligible, group_key
 from agent_py_agent.agent.memory_store.candidate_models import CandidateObservation, MemoryScope
 from agent_py_agent.agent.memory_store.candidates import CandidateService
+from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
 from agent_py_agent.agent.runtime_db.recovery_guard import (
     close_runtime_connection,
     guarded_runtime_connect,
@@ -48,7 +50,7 @@ from agent_py_agent.cli.chat_parts.gateway_client import (
     NetworkGatewayObserver,
 )
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime, TuiTurnSummary
-from agent_py_agent.tests.test_gateway_background_slice_shutdown import _release, _running
+from agent_py_agent.tests.test_gateway_background_slice_shutdown import _running
 from agent_py_agent.tests.test_r8_candidate_pin_stream import _projection
 from agent_py_agent.tests.test_s2w2_tui_network_mode import live_gateway  # noqa: F401
 
@@ -487,26 +489,28 @@ def test_directory_generation_change_never_publishes_complete_source(tmp_path, c
 
 @pytest.mark.skipif(os.name != 'posix', reason='native directory descriptor lifecycle')
 def test_partial_task_work_scan_releases_descriptors_before_retirement(tmp_path):
-    projection, _context = _projection(tmp_path)
+    projection, context = _projection(tmp_path)
     projection.contents['pass_token'] = 'test-pass'
-    projection.budget = SimpleNamespace(max_entries=1, entries=0)
     root = Path(projection.home.owner_home_dir)
     work = root / 'tasks/2026-11-07/active-task/work'
     work.mkdir(parents=True)
-    (work / 'state.json').write_text('{}')
-    projection.steps = projection._task_states()
-    visited = False
+    state = work / 'state.json'
+    state.write_text('{"status":"RUNNING","task_id":"active-task"}')
+    projection.budget = RetentionScanBudget(1, 4096, time.monotonic() + 10)
+    pins = scan._RetentionPins(root)
+    projection.steps = projection._task_unit(pins, work.parent, context.policy)
     try:
-        for value in projection.steps:
+        for _ in projection.steps:
             assert _target_fds(work) == []
-            if value == work / 'state.json':
-                visited = True
+            assert _target_fds(state) == []
+            if work.parent in pins.paths:
                 break
-        assert visited
+        assert work.parent in pins.paths and state in projection.sources
         assert not projection.closed
     finally:
         projection.close()
     assert _target_fds(work) == []
+    assert _target_fds(state) == []
 
 
 def test_pin_chunk_pause_releases_source_without_gc(tmp_path, monkeypatch):
@@ -1421,86 +1425,105 @@ def test_descriptor_serialization_rechecks_mutated_nested_secrets_across_threads
 # Source: agent_py_agent/tests/test_r9_background_restart_park.py
 # ============================================================================
 
-def _request(ctx, monkeypatch):
+@contextmanager
+def _running_restart_probe(tmp_path, *, cooperative=True):
+    ctx = _running(tmp_path, cooperative=cooperative, start=False)
+    thread_id = ctx.thread.thread_id
+    ctx.supervisor._submit_thread_candidates([('base', ctx.supervisor._base_scheduler, [thread_id])], available=1)
+    ctx.future = ctx.supervisor._inflight[('base', thread_id)]
+    try:
+        assert ctx.backend.started.wait(15), '原后台片未进入模型，无法执行重启交接验证'
+        yield ctx
+    finally:
+        restart_service.reset_restart_drain_state()
+        ctx.backend.release.set()
+        ctx.supervisor.shutdown()
+        ctx.future.result(timeout=15)
+
+
+def _request(ctx, *, handover_seconds):
     ctx.context = replace(ctx.context, paths=gateway_paths(ctx.agent),
                           process_identity={'pid': os.getpid(), 'start_time': 'isolated'})
     ctx.context.paths.root.mkdir(parents=True, exist_ok=True)
     ctx.agent.config.gateway_restart_turn_wait_seconds = 0
     ctx.agent.config.gateway_restart_drain_timeout_seconds = .1
+    ctx.agent.config.gateway_restart_handover_timeout_seconds = handover_seconds
     restart_service.submit_restart_request(ctx.context.paths, target_pid=os.getpid(), requester={}, reason='',
-        cooldown_seconds=0, operation='stop_for_update')
+        cooldown_seconds=0, operation='stop_for_update', config=ctx.agent.config)
 
 
-def test_restart_parks_original_background_claim_before_irreversible_cleanup(tmp_path, monkeypatch):
-    ctx = _running(tmp_path)
-    try:
-        _request(ctx, monkeypatch)
+def test_restart_parks_original_background_claim_before_irreversible_cleanup(tmp_path):
+    with _running_restart_probe(tmp_path) as ctx:
+        _request(ctx, handover_seconds=30)
+        control = ctx.context.background_shutdown
         original = ctx.store.claims.load(ctx.thread.thread_id)
         report = handover.drain_for_requested_restart(ctx.context, ctx.context.process_identity)
-        assert report is not None
-        ctx.future.result(timeout=1)
+        assert report is not None, read_json_file(ctx.context.paths.state).get('restart_drain')
+        assert report['restart']['cleanup_result']['status'] == 'pending'
+        [resume] = report['restart']['background_resume_refs']
+        assert resume['claim_id'] == original['claim_id'] and resume['thread_id'] == ctx.thread.thread_id
+        assert control.restart_paused and not control.stopping and not ctx.future.done()
+        assert not ctx.backend.exited.is_set()
+        assert ctx.store.claims.load(ctx.thread.thread_id)['status'] == 'running'
+        control.stop()
+        ctx.future.result(timeout=15)
         current = ctx.store.claims.load(ctx.thread.thread_id)
-        assert current['claim_id'] == original['claim_id'] and current['status'] == 'cancelled'
+        assert current['claim_id'] == original['claim_id']
+        assert current['status'] in {'running', 'cancelled'} and not current.get('cancel_requested')
+        assert current['runtime_authority'] == resume['runtime_authority']
         assert ctx.store.tasks.link_report(ctx.thread.thread_id, 'original-work')[0].status == 'active'
         signals = ctx.store.wakes.pending()
-        assert signals
+        assert [signal.wake_signal_id for signal in signals] == [resume['pending_wake']]
         state, error = ctx.store.wakes.attempts.state_report(signals[0].wake_signal_id)
         assert not error and state.uncounted_count == 0 and state.neutral_count in (None, 0)
-        assert not ctx.context.background_shutdown.stopping
-        assert ctx.context.background_shutdown.blockers() == []
-    finally:
-        restart_service.reset_restart_drain_state()
-        _release(ctx)
+        assert ctx.backend.exited.is_set() and control.stopping
 
 
-def test_uncooperative_park_cancels_upgrade_and_reopens_only_new_slice_admission(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation import background_shutdown
-    monkeypatch.setattr(background_shutdown, 'SHUTDOWN_WAIT_SECONDS', .05)
-    ctx = _running(tmp_path, cooperative=False)
-    try:
-        _request(ctx, monkeypatch)
-        assert handover.drain_for_requested_restart(ctx.context, ctx.context.process_identity) is None
-        assert not ctx.context.background_shutdown.stopping and not restart_gate.tool_gate_closed()
+def test_uncooperative_park_cancels_upgrade_and_reopens_only_new_slice_admission(tmp_path):
+    with _running_restart_probe(tmp_path, cooperative=False) as ctx:
+        _request(ctx, handover_seconds=10)
+        control = ctx.context.background_shutdown
+        # 没有持久来源的活跃片不能把可证明的原模型片一起带入交接。
+        with control.observe(None):
+            assert handover.drain_for_requested_restart(ctx.context, ctx.context.process_identity) is None
+        assert not control.stopping and not control.restart_paused and not restart_gate.tool_gate_closed()
+        assert not restart_service.restart_completed_path(ctx.context.paths).exists()
+        refusal = read_json_file(ctx.context.paths.state)['restart_drain']
+        assert refusal['reason'] == 'background_unsettled' and refusal['service_cleanup_started'] is False
         assert not ctx.future.done()
-        with ctx.context.background_shutdown.observe(None):
+        with control.observe(None):
             pass
         assert ctx.store.tasks.link_report(ctx.thread.thread_id, 'original-work')[0].status == 'active'
         assert ctx.store.wakes.pending()
-    finally:
-        restart_service.reset_restart_drain_state()
-        _release(ctx)
 
 
-def test_late_claim_after_cancelled_park_still_consumes_original_slice_exit_request(monkeypatch):
-    import threading
-
-    import pytest
-
+def test_cancelled_restart_reopens_original_and_new_claim_admission():
     from agent_py_agent.agent.conversation import background_shutdown as shutdown
-    monkeypatch.setattr(shutdown, 'SHUTDOWN_WAIT_SECONDS', .03)
     control = shutdown.BackgroundShutdown()
     entered, release = threading.Event(), threading.Event()
-    rejected = []
+    admitted = []
     def original():
         with control.observe(None):
             entered.set()
             assert release.wait(5)
-            try:
-                shutdown.check_background_admission()
-            except InterruptedError:
-                rejected.append(True)
+            shutdown.check_background_admission()
+            admitted.append(True)
     worker = threading.Thread(target=original)
     worker.start()
     try:
         assert entered.wait(5)
-        assert control.pause_for_restart()
+        assert control.pause_for_restart(deadline=time.monotonic())
+        assert control.restart_paused and not control.stopping
+        with pytest.raises(InterruptedError):
+            with control.observe(None):
+                pass
+        control.resume_after_restart_cancel()
         assert not control.restart_paused and not control.stopping
-        # 旧片的退出意图不撤销，后继新片的准入已恢复。
         with control.observe(None):
             shutdown.check_background_admission()
         release.set()
         worker.join(5)
-        assert not worker.is_alive() and rejected == [True]
+        assert not worker.is_alive() and admitted == [True]
         assert control.blockers() == []
         control.stop()
         control.resume_after_restart_cancel()

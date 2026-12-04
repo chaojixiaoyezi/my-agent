@@ -183,6 +183,7 @@ def _write_forbidden_denial(
     denied_path: Path,
     allowed_roots: Iterable[object],
     workspace_root: Path,
+    gate: GateDecision | None = None,
 ) -> WriteBoundaryDenial:
     message, envelope, _ = build_write_forbidden_response(
         base_message,
@@ -190,7 +191,8 @@ def _write_forbidden_denial(
         allowed_roots=allowed_roots,
         workspace_root=workspace_root,
     )
-    return WriteBoundaryDenial(message, "WRITE_FORBIDDEN", details=envelope["error_details"])
+    code = gate.finding_codes[0] if gate is not None else "WRITE_FORBIDDEN"
+    return WriteBoundaryDenial(message, code, details=envelope["error_details"], gate=gate)
 
 
 def _path_text(raw_path: object, *, label: str = "path") -> str:
@@ -278,6 +280,7 @@ def validate_write_boundary(
         if not access_decision.allowed:
             code = access_decision.code
             base_msg = f"写入被阻止: {access_decision.message}"
+            gate = None
             if code == "PATH_ADMIN_GRANTS_BLOCKED":
                 # 写门先返回时，沿用路径预检回执，避免重复解析目标。
                 gate = GateDecision.deny(
@@ -290,14 +293,14 @@ def validate_write_boundary(
                     },
                     recommended_action="repair_tool_call",
                 )
-                return WriteBoundaryDenial(base_msg, code, gate=gate)
-            if code in HOST_FILE_DENIAL_CODES:
+            elif code in HOST_FILE_DENIAL_CODES:
                 return WriteBoundaryDenial(base_msg, code)
             return _write_forbidden_denial(
                 base_msg,
                 denied_path=target,
                 allowed_roots=allowed_roots if enforces_scope else roots,
                 workspace_root=workspace_root,
+                gate=gate,
             )
         install_error = _runtime_install_error(
             target,

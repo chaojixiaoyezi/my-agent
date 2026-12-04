@@ -1377,6 +1377,9 @@ def test_missing_passive_store_is_not_recreated(populated, missing):
 
 def test_corruption_is_explicit_and_does_not_repair(populated):
     store, _writer, _run, _rollup = populated
+    # 先让 SQLite 落稳有效帧，避免残留 WAL 继续提供覆盖损坏主文件的完整视图。
+    with store._connection() as conn:
+        assert tuple(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
     store.db_path.write_bytes(b"not a SQLite database" * 256)
     before = store.db_path.stat()
     with pytest.raises(sqlite3.DatabaseError) as caught:

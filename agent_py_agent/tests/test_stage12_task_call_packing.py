@@ -420,6 +420,47 @@ def segment_retirement_owner(tmp_path, monkeypatch, request):
     return owner, inspector, lane_request, old_path, folder / active_names.pop()
 
 
+@pytest.mark.parametrize('owner_id', OWNERS)
+@pytest.mark.parametrize('capacity_key', ['_ROLLBACK_CATALOG', '_PACK_INDEX'])
+def test_offline_unpack_retries_without_reading_segment_eof(tmp_path, monkeypatch, owner_id, capacity_key):
+    from agent_py_agent.agent.io import sqlite_pool
+
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.upsert_task_call(dict(task_id='committed', title='已提交'))
+    with pack._pack_db(owner) as live:
+        segment = live.execute('SELECT name FROM segments').fetchone()[0]
+    source = owner.joinpath(*pack._SEGMENTS, segment)
+    committed = source.read_bytes()
+    legacy = owner.joinpath(*pack._LEGACY, 'committed.json')
+
+    def unexpected_decode(*_args):
+        pytest.fail('cannot scan physical segment bytes without committed bounds')
+
+    monkeypatch.setattr(sqlite_pool, '_CAPACITY', sqlite_pool._CapacityLedger())
+    monkeypatch.setattr(sqlite_pool, '_APPLIED_LIMITS', sqlite_pool._AppliedSqliteLimits())
+    monkeypatch.setattr(sqlite_pool, 'SQLITE_CONNECTIONS_PER_DB_COUNT', 1)
+    monkeypatch.setattr(sqlite_pool, '_fd_soft_limit', lambda: 100_000)
+    with monkeypatch.context() as context:
+        context.setattr(pack, '_decode_frame', unexpected_decode)
+        reservation = sqlite_pool.reserve_sqlite_connection(owner.joinpath(*getattr(pack, capacity_key)))
+        try:
+            refused = unpack_segments_to_legacy(owner)
+        finally:
+            reservation.release()
+    assert not refused['complete'] and refused['restored'] == 0 and refused['status'] == 'retry'
+    assert refused['effect_outcome'] == 'not_started' and refused['error_code'] == 'RUNTIME_DB_RECOVERY_DEFERRED'
+    assert refused['deferred_reason'] == 'sqlite_connection_capacity_database'
+    assert not legacy.exists() and source.read_bytes() == committed
+
+    resumed = unpack_segments_to_legacy(owner)
+    assert resumed['complete'] and resumed['restored'] == 1, resumed
+    assert json.loads(legacy.read_bytes())['title'] == '已提交'
+    assert source.read_bytes() == committed
+    assert not owner.joinpath(*pack._ROLLBACK_CATALOG).exists()
+
+
 def test_offline_unpack_after_retirement_interruption(segment_retirement_owner, monkeypatch):
     owner, inspector, request, old_path, active_path = segment_retirement_owner
 

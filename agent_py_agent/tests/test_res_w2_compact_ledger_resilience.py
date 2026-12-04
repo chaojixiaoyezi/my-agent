@@ -18,6 +18,7 @@ from agent_py_agent.agent.common import json_io, nofollow_fs
 from agent_py_agent.agent.common.json_io import locked_json_path
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation import compact_checkpoint_scan as scan
+from agent_py_agent.agent.conversation import store_io
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.compact_summary_view import resolve_compact_summary_view
 from agent_py_agent.tests.test_compact_evidence_offload import _offloaded
@@ -196,14 +197,30 @@ def test_rotation_skips_garbage_once_and_rewrites_cleanly(compact_case, monkeypa
 def test_operation_payload_absence_is_distinct_from_corruption(compact_case, fault):
     case = compact_case
     thread, raw, _evidence, _cipher = _offloaded(case)
-    path = case.root / 'compact' / 'evidence' / case.thread_id / raw['operation_evidence_ref']['ref']
-    if fault == 'corrupt':
-        path.write_bytes(b'{}')
-    else:
+    root = case.root / 'compact'
+    ref = raw['operation_evidence_ref']
+    parts = ('evidence', case.thread_id, ref['ref'])
+    content = store_io.read_packed(root, parts, max_bytes=ref['byte_length'])
+    assert content and len(content) == ref['byte_length']
+    locator = '/'.join(parts)
+    with store_io._database(root, write=True) as database:
+        volume, digest, _ = store_io._head(database, locator)
+        if fault == 'corrupt':
+            alias = store_io._attach(database, root, volume)
+            # 改写同长段正文而不换封印，确保实际触发段校验。
+            changed = b'[' + content[1:]
+            assert database.execute(
+                f'UPDATE {alias}.records SET raw=? WHERE original_relpath=? AND sha256=? AND span IS NULL',
+                (changed, locator, digest),
+            ).rowcount == 1
+        else:
+            store_io._drop_version(database, root, locator, digest)
+    if fault == 'symlink':
+        path = root.joinpath(*parts)
+        path.parent.mkdir(parents=True)
         saved = path.with_suffix('.saved')
-        path.rename(saved)
-        if fault == 'symlink':
-            path.symlink_to(saved)
+        saved.write_bytes(content)
+        path.symlink_to(saved)
     if fault == 'missing':
         with pytest.raises(FileNotFoundError) as caught:
             resolve_compact_summary_view(case.agent, thread, THREAD_COMPACT_SCOPE)
@@ -213,7 +230,7 @@ def test_operation_payload_absence_is_distinct_from_corruption(compact_case, fau
             resolve_compact_summary_view(case.agent, thread, THREAD_COMPACT_SCOPE)
         assert not isinstance(caught.value, FileNotFoundError)
         if fault == 'corrupt':
-            assert str(caught.value) == 'conversation compact cold payload digest or length mismatches'
+            assert 'COMPACT_EVIDENCE_SEGMENT_DAMAGED' in str(caught.value)
 
 
 # LLM: Readers never recreate deleted compact subdirectories; only the next writer rebuilds its own managed paths.

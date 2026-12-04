@@ -8,7 +8,7 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import message_scan
+from agent_py_agent.agent.conversation import message_scan, store_io
 from agent_py_agent.agent.conversation.message_selection import select_message_snapshot
 from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
@@ -250,7 +250,16 @@ def test_lost_compact_coverage_index_uses_missing_signal(compact_case):
     ), expected_generation=0)
     source = compact.load_conversation_compact_source(case.agent, case.store, thread, scope=THREAD_COMPACT_SCOPE)
     assert tuple(source.messages) == (rows[-1],)
-    shutil.rmtree(case.root / 'compact' / 'evidence' / case.thread_id / 'indexes')
+    root = case.root / 'compact'
+    prefix = f'evidence/{case.thread_id}/indexes/'
+    with store_io._database(root, write=True) as database:
+        paths = [
+            path for path, in database.execute(
+                'SELECT path FROM heads WHERE path GLOB ?', (prefix + '*',),
+            )
+        ]
+        assert paths
+        store_io._discard(database, root, paths)
     if getattr(compact, '_reset_unreachable_compact_head', None) is None:
         with pytest.raises(ImmutableIndexNodeMissing):
             compact.load_conversation_compact_source(case.agent, case.store, thread, scope=THREAD_COMPACT_SCOPE)

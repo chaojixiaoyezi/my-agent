@@ -79,7 +79,7 @@ def test_pending_marker_lock_timeout_keeps_predecessor_serving(gateway):
     assert restart_service.pending_restart_request(paths, pid=os.getpid()) is None
 
 
-def test_final_marker_lock_cannot_grant_handoff_after_updater_timeout(gateway):
+def test_final_marker_lock_cannot_grant_handoff_after_updater_timeout(gateway, caplog):
     paths = gateway.paths
     marker_path = restart_service.restart_completed_path(paths)
 
@@ -104,7 +104,19 @@ def test_final_marker_lock_cannot_grant_handoff_after_updater_timeout(gateway):
             assert time.monotonic() >= report["restart_publish_deadline"]
             assert result["status"] == "incomplete" and result["handover_allowed"] is False
             assert result["reason"] == "restart_marker_publish_deadline"
-            assert read_json_file(paths.state)["restart_drain"]["phase"] == "cleanup_failed"
+            phase = read_json_file(paths.state)["restart_drain"]
+            assert phase["request_id"] == marker["request_id"]
+            if phase["phase"] == "cleanup_failed":
+                assert phase["reason"] == "restart_marker_publish_deadline"
+            else:
+                # 超时后的状态投影只尝试一次，可能与更新器的状态读取相撞。
+                assert phase["phase"] == "tool_drain"
+                assert any(
+                    record.name == handover.__name__
+                    and record.msg.startswith("gateway_restart_cleanup_failure_write_deferred ")
+                    and record.args == (marker["request_id"], paths.state.name, "BlockingIOError")
+                    for record in caplog.records
+                )
         return marker
 
     with ThreadPoolExecutor(max_workers=1) as worker:

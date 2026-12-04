@@ -391,6 +391,16 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "SCHEDULER_CONDITION_UNMET", "state",
         RecoveryAction.NONE,
         "本轮规则的结构化依赖未完成、已过期或条件未满足，按计划跳过，不重试模型或补造依赖结果。"),
+    error_entry(
+        "SCHEDULED_DELETED_JOB_TASK_ABSENT", "state",
+        RecoveryAction.NONE,
+        "已删除计划的原运行已取消，终态回执仍保留。可按原运行编号查看历史。",
+    ),
+    error_entry(
+        "SCHEDULER_TICK_BUDGET_EXHAUSTED", "resource",
+        RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        "当前调度分片期限已到，本次账本变更尚未开始。等待调度宿主下一拍从原续点继续。",
+    ),
     *(error_entry(code, 'state', RecoveryAction.REPORT_BLOCKER, '监控存储或控制不可验证；按诊断编号核查原账本，不能删除锁、换 owner 或重放已经开工的动作。')
       for code in (
         'SCHEDULER_STORE_UNREADABLE',

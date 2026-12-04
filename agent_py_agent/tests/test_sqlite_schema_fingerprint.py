@@ -144,7 +144,10 @@ def test_local_fts_migration_invalidates_fingerprint_and_backfills(tmp_path, mon
 def test_local_file_replaced_by_legacy_projection_keeps_data(tmp_path, reuse_enabled):
     path = tmp_path / "local.db"
     with sqlite_connection_scope(reuse_enabled):
-        LocalStore(path, enable_fts=False)
+        original = LocalStore(path, enable_fts=False)
+        # 这个恢复场景只发布主文件，先截断前一代 WAL，不能让旧结构帧覆盖替换件。
+        with original._connection() as conn:
+            assert tuple(conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
         replacement = tmp_path / "old.db"
         with sqlite3.connect(replacement) as conn:
             legacy_sql = local_schema._CONTROL_PLANE_SQL[0].replace("legacy_agent_runs", "agent_runs")

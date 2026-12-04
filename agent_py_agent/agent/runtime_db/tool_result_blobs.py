@@ -49,6 +49,7 @@ from ..local_storage.cold_segment_engine import (
     write_frame_chunks,
 )
 from ..settings.defaults import default_config_int
+from .recovery_guard import classify_sqlite_operational_error
 from .schema import ensure_tool_result_blob_schema_generation
 from .tool_result_segments import (
     _DIGEST,
@@ -430,8 +431,23 @@ def legacy_lock(home, shard, wait_check=None):
                                     wait_check=wait_check)
 
 
+def _index_wait_seconds(deadline):
+    return 1.0 if deadline is None else min(1.0, max(0.0, deadline - time.monotonic()))
+
+
+def _check_slice_deadline(deadline):
+    if deadline is not None and time.monotonic() >= deadline:
+        raise TimeoutError("工具结果合包切片额度已用完")
+
+
+def _refresh_index_busy_timeout(db, deadline):
+    if deadline is not None:
+        db.execute(f"PRAGMA busy_timeout={int(_index_wait_seconds(deadline) * 1000)}")
+
+
 @contextmanager
-def _index(home, *, write=False):
+def _index(home, *, write=False, deadline=None):
+    _check_slice_deadline(deadline)
     path = home.absolute().joinpath(*SEGMENTS, "index.sqlite3")
     with _projection_directory(path, read_only=True) as (parent, verify):
         _verify_sidefiles(path, transient_unlinked=True)
@@ -440,11 +456,13 @@ def _index(home, *, write=False):
                 if any(_SEGMENT.fullmatch(entry.name) for entry in entries):
                     raise DamagedFrame("工具结果索引缺失，请从段展开并恢复索引")
             if write:
+                _check_slice_deadline(deadline)
                 ensure_private_sqlite_birth(path, parent_fd=parent)
         identity = _regular_identity(path, require_owner=True)
         if identity is None:
             raise FileNotFoundError(path)
         mode = "rw" if write else "ro"
+
         def verify_identity():
             verify()
             if _regular_identity(path, require_owner=True) != identity:
@@ -454,11 +472,15 @@ def _index(home, *, write=False):
             # 容量等待期间目录或辅助文件可能变化，实际打开前按原身份再核验。
             verify_identity()
             _verify_sidefiles(path, transient_unlinked=True)
+            _check_slice_deadline(deadline)
 
         with closing(open_budgeted_sqlite(
-            path, path.as_uri() + "?mode=" + mode, uri=True, timeout=1, before_connect=before_connect,
+            path, path.as_uri() + "?mode=" + mode, uri=True, timeout=_index_wait_seconds(deadline),
+            before_connect=before_connect,
         )) as db:
             verify_identity()
+            _check_slice_deadline(deadline)
+            _refresh_index_busy_timeout(db, deadline)
             db.row_factory = sqlite3.Row
             if write:
                 db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
@@ -467,10 +489,13 @@ def _index(home, *, write=False):
                     with os.scandir(path.parent if parent is None else parent) as entries:
                         if any(_SEGMENT.fullmatch(entry.name) for entry in entries):
                             raise DamagedFrame("工具结果段已有正文但索引未初始化，请从段展开")
+                    _check_slice_deadline(deadline)
+                    _refresh_index_busy_timeout(db, deadline)
                     db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                     db.executescript("BEGIN IMMEDIATE;\n" + _SCHEMA + "COMMIT;")
                 elif version != 1:
                     raise ValueError("工具结果段索引版本不受支持")
+            _check_slice_deadline(deadline)
             yield db
 
 
@@ -548,7 +573,7 @@ def indexed_or_uncertain(home, digest):
         return True
 
 
-def _append(home, db, digest, data, now, bucket, max_bytes, legacy):
+def _append(home, db, digest, data, now, bucket, max_bytes, legacy, *, deadline=None):
     hdr = _header(digest, len(data), now)
     prefix = encode_json_frame(hdr)
     size = len(prefix) + len(data)
@@ -579,6 +604,7 @@ def _append(home, db, digest, data, now, bucket, max_bytes, legacy):
         write_frame_chunks(stream, (prefix, data))
     if new and os.name != "nt":
         sync_directory(home, SEGMENTS)
+    _refresh_index_busy_timeout(db, deadline)
     with db:
         if new:
             db.execute("INSERT INTO segments(segment,bucket,end_pos,last_use) VALUES(?,?,?,?)",
@@ -589,11 +615,13 @@ def _append(home, db, digest, data, now, bucket, max_bytes, legacy):
         db.execute("INSERT OR REPLACE INTO blobs VALUES(?,?,?,?,?,?,?,?)",
                    (digest, hdr["original_relpath"], name, start, start + len(prefix), len(data), now,
                     now if legacy else None))
+        _refresh_index_busy_timeout(db, deadline)
 
 
-def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy):
+def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy, deadline=None):
     if sha256_hex(data) != digest:
         raise ValueError("工具结果源文件摘要不一致")
+    _refresh_index_busy_timeout(db, deadline)
     row = db.execute("SELECT b.* FROM blobs b JOIN segments s USING(segment) WHERE b.sha256=? AND s.retiring=0",
                      (digest,)).fetchone()
     if row is not None:
@@ -602,17 +630,20 @@ def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy):
         except (FileNotFoundError, DamagedFrame):
             pass
         else:
+            _refresh_index_busy_timeout(db, deadline)
             with db:
                 if legacy:
                     if row["legacy_at"] is None:
                         db.execute("UPDATE blobs SET legacy_at=? WHERE sha256=?", (now, digest))
                         db.execute("UPDATE segments SET last_use=MAX(last_use,?),scan_offset=-1 WHERE segment=?",
                                    (now, row["segment"]))
+                        _refresh_index_busy_timeout(db, deadline)
                     return False
                 db.execute("UPDATE segments SET last_use=MAX(last_use,?),scan_offset=-1 WHERE segment=?",
                            (now, row["segment"]))
             return False
-    _append(home, db, digest, data, now, bucket, max_bytes, legacy)
+    _refresh_index_busy_timeout(db, deadline)
+    _append(home, db, digest, data, now, bucket, max_bytes, legacy, deadline=deadline)
     return True
 
 
@@ -667,7 +698,7 @@ def _locked_source(home, digest):
         yield source
 
 
-def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts):
+def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts, *, deadline):
     label = f"{shard:02x}"
     try:
         names, cursor, done = directory_page(home, (*ROOT, label), cursor, 1, require_dir_fd=False)
@@ -683,11 +714,13 @@ def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts):
             with _locked_source(home, digest) as source:
                 data = source.read()
                 with _try_file_lock(home, (*SEGMENTS, "writer.lock"), _WriterBusy):
-                    fresh = _store(home, db, digest, data, now, bucket, max_bytes, legacy=True)
+                    fresh = _store(home, db, digest, data, now, bucket, max_bytes, legacy=True, deadline=deadline)
             facts["packed"] += fresh
         except _WriterBusy:
             raise
-        except _ERRORS:
+        except _ERRORS as exc:
+            if classify_sqlite_operational_error(exc) == "bounded_backoff":
+                raise
             facts["skipped"] += 1
     return (shard + 1, {}) if done else (shard, cursor)
 
@@ -709,8 +742,9 @@ def _unlink_verified_copy(home, row, source, unlink_guard=None):
     return before[2]
 
 
-def _remove_due(home, db, row, unlink_guard):
+def _remove_due(home, db, row, unlink_guard, *, deadline):
     with _locked_source(home, row["sha256"]) as source, _try_file_lock(home, (*SEGMENTS, "writer.lock"), _WriterBusy):
+        _refresh_index_busy_timeout(db, deadline)
         current = db.execute(
             "SELECT b.* FROM blobs b JOIN segments s USING(segment) WHERE b.sha256=? AND s.retiring=0",
             (row["sha256"],),
@@ -719,13 +753,16 @@ def _remove_due(home, db, row, unlink_guard):
             return False
         if _unlink_verified_copy(home, row, source, unlink_guard) is None:
             return False
+        _refresh_index_busy_timeout(db, deadline)
         with db:
             db.execute("UPDATE blobs SET legacy_at=NULL WHERE sha256=?", (row["sha256"],))
+            _refresh_index_busy_timeout(db, deadline)
         return True
 
 
-def _expire(home, db, cursor, cutoff, facts, unlink_guard):
+def _expire(home, db, cursor, cutoff, facts, unlink_guard, *, deadline):
     # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进。
+    _refresh_index_busy_timeout(db, deadline)
     row = db.execute("SELECT * FROM blobs WHERE legacy_at<=? AND packed_at<=? AND (legacy_at,sha256)>(?,?) "
                      "ORDER BY legacy_at,sha256 LIMIT 1", (cutoff, cutoff, cursor.get("at", -1e100),
                                                           cursor.get("digest", ""))).fetchone()
@@ -734,7 +771,7 @@ def _expire(home, db, cursor, cutoff, facts, unlink_guard):
     facts["scanned"] += 1
     successor = {"at": row["legacy_at"], "digest": row["sha256"]}
     try:
-        if _remove_due(home, db, row, unlink_guard):
+        if _remove_due(home, db, row, unlink_guard, deadline=deadline):
             facts["unlinked"] += 1
         else:
             facts["skipped"] += 1
@@ -745,10 +782,14 @@ def _expire(home, db, cursor, cutoff, facts, unlink_guard):
         if os.path.lexists(home.joinpath(*legacy_parts(row["sha256"]))):
             facts["skipped"] += 1
             return successor
+        _refresh_index_busy_timeout(db, deadline)
         with db:
             db.execute("UPDATE blobs SET legacy_at=NULL WHERE sha256=? AND segment=? AND legacy_at=?",
                        (row["sha256"], row["segment"], row["legacy_at"]))
-    except _ERRORS:
+            _refresh_index_busy_timeout(db, deadline)
+    except _ERRORS as exc:
+        if classify_sqlite_operational_error(exc) == "bounded_backoff":
+            raise
         facts["skipped"] += 1
     return successor
 
@@ -767,8 +808,7 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
     deadline = time.monotonic() + max_ms / 1000
 
     def check():
-        if time.monotonic() >= deadline:
-            raise TimeoutError("工具结果合包切片额度已用完")
+        _check_slice_deadline(deadline)
 
     if not home.joinpath(*ROOT).is_dir():
         return {**facts, "complete": True}
@@ -776,33 +816,50 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
         return facts
     try:
         with locked_private_directory(home, relative_parts=SEGMENTS, lock_name="migration.lock", wait_check=check):
-            with segment_lock(home, check), _index(home, write=True) as db:
+            with segment_lock(home, check), _index(home, write=True, deadline=deadline) as db:
+                _refresh_index_busy_timeout(db, deadline)
                 with db:
                     db.execute("INSERT INTO migration VALUES(1,0,'{}',?) ON CONFLICT(id) DO UPDATE "
                                "SET grace=excluded.grace WHERE grace!=excluded.grace", (unlink_grace_seconds,))
+                    _refresh_index_busy_timeout(db, deadline)
+                _refresh_index_busy_timeout(db, deadline)
                 row = db.execute("SELECT shard,cursor FROM migration WHERE id=1").fetchone()
             shard, cursor = (row[0], json.loads(row[1])) if row else (0, {})
-            with _index(home, write=True) as db:
+            with _index(home, write=True, deadline=deadline) as db:
                 while facts["scanned"] < max_entries and time.monotonic() < deadline:
                     try:
                         if shard < 256:
-                            shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts)
+                            shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts,
+                                                      deadline=deadline)
                         else:
-                            cursor = (_expire(home, db, cursor, now - unlink_grace_seconds, facts, unlink_guard)
+                            cursor = (_expire(home, db, cursor, now - unlink_grace_seconds, facts, unlink_guard,
+                                              deadline=deadline)
                                       if allow_unlink else None)
                             if cursor is None:
                                 shard, cursor = 0, {}
                                 facts["complete"] = True
                                 break
                     except _WriterBusy:
+                        facts["deferred_reason"] = "busy"
                         break
+                    except sqlite3.Error as exc:
+                        if classify_sqlite_operational_error(exc) != "bounded_backoff":
+                            raise
+                        facts["deferred_reason"] = "busy"
+                        break
+                # 切片到期也尝试发表已完成的游标，超预算时无等待。
+                _refresh_index_busy_timeout(db, deadline)
                 with db:
                     db.execute("UPDATE migration SET shard=?,cursor=? WHERE id=1", (shard, json.dumps(cursor)))
+                    _refresh_index_busy_timeout(db, deadline)
     except TimeoutError:
-        pass
+        facts.update(complete=False, deferred_reason="budget_exhausted")
     except _ERRORS as exc:
-        facts["error"] = {"code": "TOOL_RESULT_PACK_INDEX_UNAVAILABLE", "reason": str(exc),
-                          "next_action": "检查段索引及目录权限后重试；需要恢复旧布局时从段展开正文"}
+        if classify_sqlite_operational_error(exc) == "bounded_backoff":
+            facts.update(complete=False, deferred_reason="busy")
+        else:
+            facts["error"] = {"code": "TOOL_RESULT_PACK_INDEX_UNAVAILABLE", "reason": str(exc),
+                              "next_action": "检查段索引及目录权限后重试；需要恢复旧布局时从段展开正文"}
     return facts
 
 

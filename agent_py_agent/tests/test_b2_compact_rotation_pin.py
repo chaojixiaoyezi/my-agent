@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
 from functools import partial
 from types import SimpleNamespace
 
@@ -12,14 +14,45 @@ from agent_py_agent.agent.conversation import (
     history_projection,
     message_scan,
     message_selection,
+    store_io,
 )
 from agent_py_agent.agent.conversation.compact import load_conversation_compact_source
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+from agent_py_agent.agent.conversation.transcript_coverage_proof import (
+    PROOF_NAME,
+    seal_coverage_proof,
+)
 from agent_py_agent.tests.test_cat3_transcript_safe_prefix_rotation import _append_rows, _commit
 from agent_py_agent.tests.test_compact_scoped_checkpoint import compact_case as _compact_case
 
 compact_case = _compact_case
+
+
+def _packed_proof(case):
+    return store_io.read_packed(
+        case.root / 'compact', ('evidence', case.thread_id, PROOF_NAME),
+        max_bytes=message_scan.TRANSCRIPT_MAX_SEGMENT_BYTES,
+    )
+
+
+def _replace_packed_proof(case, raw=None):
+    # 故障注入只改确切段行。同步段摘要，让证明本身的验证负责拒绝错误偏移。
+    root = case.root / 'compact'
+    path = f'evidence/{case.thread_id}/{PROOF_NAME}'
+    with store_io._database(root, write=True) as db:
+        volume, old_sha, _ = store_io._head(db, path)
+        if raw is None:
+            store_io._drop_version(db, root, path, old_sha)
+            return
+        alias = store_io._attach(db, root, volume)
+        digest = hashlib.sha256(raw).hexdigest()
+        assert db.execute(
+            f'UPDATE {alias}.records SET raw=?, sha256=?, size=? WHERE original_relpath=? AND sha256=? AND span IS NULL',
+            (raw, digest, len(raw), path, old_sha),
+        ).rowcount == 1
+        db.execute('UPDATE items SET sha=?, size=? WHERE path=? AND sha=?', (digest, len(raw), path, old_sha))
+        db.execute('UPDATE heads SET sha=? WHERE path=? AND sha=?', (digest, path, old_sha))
 
 
 @pytest.fixture
@@ -146,9 +179,8 @@ def test_pinned_thread_load_and_commit_skip_ledger_rescans_and_per_row_lookups(c
         commit_gets.append(gets[0])
         if generation in (3, 12):
             measured[generation] = _measure_load(case, monkeypatch)
-    proof = case.root / 'compact' / 'evidence' / case.thread_id / '.transcript-coverage.v1.json'
-    assert proof.exists()
-    proof.unlink()
+    assert _packed_proof(case)
+    _replace_packed_proof(case)
     measured['no_proof'] = _measure_load(case, monkeypatch)
     print('B2_COMPACT_LOAD_MEASUREMENT', measured, 'commit_gets', commit_gets)
     # 活动任务pin仍按原合同冻结其后缀（不冷转）。
@@ -221,8 +253,6 @@ def test_batched_coverage_lookup_honours_an_interrupt_during_the_batch(compact_c
 
 
 def test_coverage_proof_is_ignored_when_a_proven_row_changes_in_place(compact_case, monkeypatch):
-    import json
-
     case = compact_case
     case.agent.conversation_store = case.store
     case.agent.backend.max_tokens = 128
@@ -248,9 +278,6 @@ def test_coverage_proof_is_ignored_when_a_proven_row_changes_in_place(compact_ca
 
 
 def test_parseable_coverage_proof_corruption_falls_back_to_ordered_full_selection(compact_case, monkeypatch):
-    import hashlib
-    import json
-
     case = compact_case
     case.agent.conversation_store = case.store
     case.agent.backend.max_tokens = 128
@@ -259,8 +286,7 @@ def test_parseable_coverage_proof_corruption_falls_back_to_ordered_full_selectio
     case.store.tasks.bind({'thread_id': case.thread_id, 'task_id': 'long-task', 'status': 'active'})
     rows = _append_rows(case, 40, metadata_by_row={0: {'task_id': 'long-task'}})
     _commit(case, rows, omitted=(20,))
-    proof_path = case.root / 'compact' / 'evidence' / case.thread_id / '.transcript-coverage.v1.json'
-    intact = json.loads(proof_path.read_bytes())
+    intact = json.loads(_packed_proof(case))
     offset = intact['uncovered'][0]
     lines = case.store.storage.message_path(case.thread_id).read_bytes().splitlines(keepends=True)
     starts = [sum(len(line) for line in lines[:number]) for number in range(len(lines))]
@@ -272,14 +298,16 @@ def test_parseable_coverage_proof_corruption_falls_back_to_ordered_full_selectio
         proof = dict(intact, uncovered=uncovered)
         if reseal:
             body = {key: value for key, value in proof.items() if key != 'seal'}
-            proof['seal'] = hashlib.sha256(json.dumps(body, sort_keys=True, separators=(',', ':')).encode()).hexdigest()
-        proof_path.write_text(json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n')
+            proof['seal'] = seal_coverage_proof(body)
+        raw = (json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        _replace_packed_proof(case, raw)
+        assert _packed_proof(case) == raw
         return _measure_load(case, monkeypatch)
 
     # 单比特翻转（不再是行起点）、改指另一合法行起点、封印自洽但指向非行起点：三者都须整份作废。
     variants = {'bit_flip': corrupted([offset ^ 1], False), 'other_row': corrupted([following], False),
                 'resealed_misaligned': corrupted([offset ^ 1], True)}
-    proof_path.unlink()
+    _replace_packed_proof(case)
     absent = _measure_load(case, monkeypatch)
     assert healthy[1] == absent[1] and len(absent[1]) == 2
     assert healthy[0]['selector'] == 2 and absent[0]['selector'] == 40
@@ -289,8 +317,6 @@ def test_parseable_coverage_proof_corruption_falls_back_to_ordered_full_selectio
 
 
 def test_commit_extends_the_previous_coverage_proof_with_new_rows_only(compact_case, monkeypatch):
-    import json
-
     from agent_py_agent.agent.conversation import compact_summary_view, transcript_coverage_proof
     from agent_py_agent.agent.conversation.message_selection import message_position_index
 
@@ -300,7 +326,6 @@ def test_commit_extends_the_previous_coverage_proof_with_new_rows_only(compact_c
     case.agent.prompts = SimpleNamespace(build=lambda prompt, *_a, **_k: prompt)
     case.agent.config = SimpleNamespace(model_context_window_tokens=200_000, memory_compact_remote_enabled=False)
     case.store.tasks.bind({'thread_id': case.thread_id, 'task_id': 'long-task', 'status': 'active'})
-    proof_path = case.root / 'compact' / 'evidence' / case.thread_id / '.transcript-coverage.v1.json'
     per_generation, examined, rows, active = 24, [], [], [False]
     real_publish = transcript_coverage_proof.publish_coverage_proof
     real_subset = compact_summary_view._IndexedMessageCoverage.covered_subset
@@ -324,13 +349,13 @@ def test_commit_extends_the_previous_coverage_proof_with_new_rows_only(compact_c
         rows = [*rows, *_append_rows(case, per_generation, metadata_by_row=metadata)]
         if generation == 7:
             # 可解析的单比特损坏：写方续接前同样完整校验，拒绝后对全部热行完整复核。
-            damaged = json.loads(proof_path.read_bytes())
+            damaged = json.loads(_packed_proof(case))
             damaged['uncovered'] = [damaged['uncovered'][0] ^ 1, *damaged['uncovered'][1:]]
-            proof_path.write_text(json.dumps(damaged, sort_keys=True, separators=(',', ':')) + '\n')
+            _replace_packed_proof(case, (json.dumps(damaged, sort_keys=True, separators=(',', ':')) + '\n').encode())
         examined.append(0)
         thread = _commit(case, rows, omitted=(5,))
     assert thread.metadata['compact_transcript_maintenance']['error_type'] == 'task_pin'
-    proof = json.loads(proof_path.read_bytes())
+    proof = json.loads(_packed_proof(case))
     index = message_position_index(case.store.storage.message_path(case.thread_id), proof['through'])
     source = load_conversation_compact_source(case.agent, case.store, thread, exclude_request_id='current',
                                               scope=THREAD_COMPACT_SCOPE)

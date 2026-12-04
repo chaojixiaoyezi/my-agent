@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 import os
+import shutil
 import subprocess
 import sys
 import time
@@ -12,6 +13,7 @@ from pathlib import Path
 import pytest
 
 from agent_py_agent.agent.conversation import compact_checkpoint_scan as scan
+from agent_py_agent.agent.conversation import store_io
 from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
 from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
 from agent_py_agent.agent.io.sqlite_scope import sqlite_connection_scope
@@ -156,51 +158,54 @@ def test_legacy_migration_crash_keeps_source_and_resumes_without_full_mark(compa
     from agent_py_agent.agent.conversation import compact_reachability
     from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE, CompactScope
     from agent_py_agent.agent.conversation.compact_summary_view import resolve_compact_summary_view
-    from agent_py_agent.tests.test_issues_w3_compact_reachability import (
-        committed_pair,
-        home_for,
-        request_for,
-    )
+    from agent_py_agent.tests.test_issues_w3_compact_reachability import committed_pair
 
     case = compact_case
     first, head = committed_pair(case)
     root = case.root / 'compact'
-    stores = [ImmutableNodeStore(root, ('evidence', case.thread_id, name)) for name in ('indexes', 'timeline')]
-    legacy_paths = []
-    for store in stores:
-        with store.connection() as conn:
-            rows = conn.execute('SELECT name,raw FROM nodes WHERE raw IS NOT NULL').fetchall()
-        for name, raw in rows:
-            path = store.path.parent / name
-            path.write_bytes(raw)
-            legacy_paths.append(path)
-        # 模拟旧版本只存在内容寻址文件，原 checkpoint seal 原封保留。
-        for suffix in ('', '-wal', '-shm'):
-            store.path.with_name(store.path.name + suffix).unlink(missing_ok=True)
-    stores[0].set_state('sealed_head', '')
-    original = ImmutableNodeStore.save
+    restored = store_io.unpack_segments_to_legacy(root)
+    evidence = root / 'evidence' / case.thread_id
+    paths = [path for directory in (evidence, evidence / 'indexes', evidence / 'timeline')
+             for path in directory.glob('*.json')]
+    assert restored['restored'] == len(paths) and paths
+    originals = {path: path.read_bytes() for path in paths}
+    # 展开旧版可读散件后移除测试中的新段，保持提交的检查点原字节及标识。
+    shutil.rmtree(root / 'segments')
+    original = store_io._publish_page
     interrupted = []
 
-    def crash_after_copy(self, *args, **kwargs):
-        original(self, *args, **kwargs)
-        if not interrupted:
-            interrupted.append(True)
+    def crash_after_copy(*args, **kwargs):
+        copied = original(*args, **kwargs)
+        if copied and not interrupted:
+            interrupted.append(copied)
             raise OSError('simulated migration crash after durable copy')
+        return copied
 
     def forbidden_mark(*args, **kwargs):
         raise AssertionError('new store must not mark all historical roots')
 
     monkeypatch.setattr(compact_reachability, 'mark_reachable_nodes', forbidden_mark)
-    monkeypatch.setattr(ImmutableNodeStore, 'save', crash_after_copy)
-    request = request_for(home_for(case))
-    result = compact_reachability.maintain_compact_reachability_lane(request)
-    assert result['errors'] and interrupted, json.dumps(result)
-    assert all(path.exists() for path in legacy_paths)
-    monkeypatch.setattr(ImmutableNodeStore, 'save', original)
-    result = _drive_compact_lane(case, cursor=result['cursor'], items=3,
-                                 predicate=lambda: not any(path.exists() for path in legacy_paths))
-    assert result['complete'] and not result['errors']
-    assert not any(path.exists() for path in legacy_paths)
+    monkeypatch.setattr(store_io, '_publish_page', crash_after_copy)
+    now = time.time()
+    failed = store_io.compact_legacy_compact_evidence_slice(root, now=now, max_ms=1000)
+    assert failed['errors'] == {'OSError': 1} and interrupted
+    assert all(path.read_bytes() == raw for path, raw in originals.items())
+    assert any(store_io.read_packed(root, path.relative_to(root).parts, max_bytes=len(raw)) == raw
+               for path, raw in originals.items())
+    monkeypatch.setattr(store_io, '_publish_page', original)
+    for stamp, allow_unlink in ((now, False), (now + 8 * 86400, True)):
+        for _ in range(128):
+            receipt = store_io.compact_legacy_compact_evidence_slice(
+                root, now=stamp, max_entries=8, allow_unlink=allow_unlink,
+            )
+            assert receipt['visited'] <= 8 and not receipt['errors']
+            if receipt['complete']:
+                break
+        else:
+            pytest.fail(f'旧证据迁移未在有界切片内收口：{receipt}')
+        assert all(path.exists() is not allow_unlink for path in originals)
+    assert all(store_io.read_packed(root, path.relative_to(root).parts, max_bytes=len(raw)) == raw
+               for path, raw in originals.items())
     assert resolve_compact_summary_view(case.agent, first, THREAD_COMPACT_SCOPE).summary == '第一代'
     assert resolve_compact_summary_view(case.agent, head, THREAD_COMPACT_SCOPE).summary == '第二代'
     task = CompactScope(kind='task', task_id='old-task', task_ids=('old-task',), created_at=first.compact_updated_at)
@@ -224,13 +229,14 @@ def test_cas_commit_pin_failure_is_pending_and_gc_recovers_before_releasing_cand
     assert head.compact_checkpoint_id == identity
     assert head.metadata['compact_index_maintenance']['status'] == 'pending'
     monkeypatch.setattr(compact_index_lifecycle, 'commit_index_checkpoint', original)
-    result = _drive_compact_lane(case, predicate=lambda: ImmutableNodeStore(
-        case.root / 'compact', ('evidence', case.thread_id, 'indexes')).state('sealed_head') == identity)
+    root = case.root / 'compact'
+    store = store_io.evidence_node_store(root, ('evidence', case.thread_id, 'indexes'))
+    result = _drive_compact_lane(case, predicate=lambda: store.state('sealed_head') == identity)
     assert result['complete'] and not result['errors']
-    store = ImmutableNodeStore(case.root / 'compact', ('evidence', case.thread_id, 'indexes'))
     assert store.state('sealed_head') == identity
-    with store.connection() as conn:
-        assert conn.execute('SELECT count(*) FROM pins WHERE checkpoint=? AND committed=1', (identity,)).fetchone()[0] > 0
+    with store_io._database(root) as conn:
+        assert conn.execute('SELECT count(*) FROM pins WHERE scope=? AND checkpoint=? AND committed=1',
+                            (store.scope, identity)).fetchone()[0] > 0
 
 
 from agent_py_agent.tests.test_compact_scoped_checkpoint import compact_case as _compact_case
@@ -282,6 +288,7 @@ def test_object_gc_rechecks_pin_in_transaction_without_enumerating_history(compa
     from agent_py_agent.agent.conversation import compact_checkpoint, compact_reachability
     from agent_py_agent.agent.conversation.hamt_reachability import _Directory
     from agent_py_agent.tests.test_issues_w3_compact_reachability import (
+        age_packed,
         committed_pair,
         home_for,
         request_for,
@@ -291,11 +298,10 @@ def test_object_gc_rechecks_pin_in_transaction_without_enumerating_history(compa
     _, head = committed_pair(case)
     root = case.root / 'compact'
     reference = compact_checkpoint._write_cold_payload(root, case.thread_id, {'uncommitted': True})
-    path = root / 'evidence' / case.thread_id / reference['ref']
-    os.utime(path, (0, 0))
-    store = ImmutableNodeStore(root, ('evidence', case.thread_id, 'indexes'))
-    with store.connection(write=True) as conn:
-        conn.execute('UPDATE files SET touched=0 WHERE namespace="payload" AND name=?', (reference['ref'],))
+    parts = ('evidence', case.thread_id, reference['ref'])
+    age_packed(root, parts)
+    store = store_io.evidence_node_store(root, (*parts[:2], 'indexes'))
+    assert ('payload', reference['ref']) in store.garbage_files(time.time() - 7 * 86400, 128)
     names = _Directory.names
 
     def bounded_names(self):
@@ -305,17 +311,24 @@ def test_object_gc_rechecks_pin_in_transaction_without_enumerating_history(compa
 
     raced = []
 
-    def commit(operation):
-        if operation.__name__ == 'erase' and not raced:
-            store.pin('racing-candidate', head.compact_generation + 1, [], objects=[('payload', path.name)],
-                      object_validator=lambda _namespace, _name: path.stat())
+    erase_object = type(store).erase_object
+
+    def validate_payload(_namespace, name):
+        assert name == reference['ref']
+        assert compact_checkpoint._read_cold_payload(root, case.thread_id, reference) == {'uncommitted': True}
+
+    def erase_with_racing_pin(self, namespace, name, action):
+        if namespace == 'payload' and name == reference['ref'] and not raced:
+            store.pin('racing-candidate', head.compact_generation + 1, [], objects=[(namespace, name)],
+                      object_validator=validate_payload)
             raced.append(True)
-        return operation()
+        return erase_object(self, namespace, name, action)
 
     monkeypatch.setattr(_Directory, 'names', bounded_names)
-    result = _drive_compact_lane(case, commit=commit, predicate=lambda: bool(raced))
+    monkeypatch.setattr(type(store), 'erase_object', erase_with_racing_pin)
+    result = _drive_compact_lane(case, predicate=lambda: bool(raced))
     assert result['complete'] and not result['errors'] and raced
-    assert path.exists()
+    assert compact_checkpoint._read_cold_payload(root, case.thread_id, reference) == {'uncommitted': True}
     assert result['deleted_items'] == 0
 
 

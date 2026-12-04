@@ -1100,11 +1100,12 @@ def _reference_case(tmp_path, *, count=1, extra_refs=()):
 def reference_scan_clock(monkeypatch):
     """本组按默认条目/字节预算验证续扫，所有共享绝对期限使用同一确定时钟。"""
     from agent_py_agent.agent.conversation import ledger_gc, session_pair_rate
+    from agent_py_agent.agent.local_storage import events
     from agent_py_agent.agent.memory_store import retention_scan_budget
     from agent_py_agent.agent.user_space import owner_maintenance, owner_quota, storage_lanes
 
     clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time, sleep=time.sleep)
-    for module in (retention_scan_budget, owner_maintenance, owner_quota, storage_lanes,
+    for module in (retention_scan_budget, owner_maintenance, owner_quota, storage_lanes, events,
                    ledger_gc, session_pair_rate):
         monkeypatch.setattr(module, 'time', clock)
 

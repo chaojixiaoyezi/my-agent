@@ -231,9 +231,9 @@ def test_million_equivalent_depth_bounds_real_load_commit_selection(compact_case
 
     # LLM: 所有实际磁盘节点读取均计入，不使用返回值替身。
     # 函数用途: 为三条真实热入口测量精确节点访问数。
-    def counted_load(self, reference):
+    def counted_load(self, reference, *, read_budget=None):
         reads.append(self.parts)
-        return original_load(self, reference)
+        return original_load(self, reference, read_budget=read_budget)
 
     # LLM: 显式全表枚举仍执行原实现，但必须被测试发现，不能靠缓存掩盖累计扫描。
     # 函数用途: 捕捉热入口意外调用冷索引全表遍历。

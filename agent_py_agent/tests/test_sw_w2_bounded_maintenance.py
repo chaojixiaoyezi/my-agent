@@ -58,12 +58,23 @@ def test_settle_finishes_three_pages_without_one_large_transaction(
     monkeypatch.setattr(runtime, "holder_is_alive", lambda pid, *_: pid == 1)
     if resumed:
         repo._stale_lock_cursor = (1, lock_ids[page_limit - 1])
-    original = repo.transaction
+    owner_cursor = getattr(repo, "_stale_lock_cursor", (0.0, ""))
+    original = runtime.RuntimeRepository.transaction
+    scanners = []
     changed_per_transaction = []
 
     @contextmanager
-    def observed():
-        with original() as conn:
+    def observed(candidate):
+        if candidate is repo or candidate.db_path != repo.db_path:
+            with original(candidate) as conn:
+                yield conn
+            return
+        # 显式运维在同一库上开启独立扫描，不能消耗后台仓的已有游标。
+        if not scanners:
+            assert getattr(candidate, "_stale_lock_cursor", (0.0, "")) == (0.0, "")
+            scanners.append(candidate)
+        assert candidate is scanners[0]
+        with original(candidate) as conn:
             before = conn.total_changes
             yield conn
             changed_per_transaction.append(conn.total_changes - before)
@@ -75,7 +86,7 @@ def test_settle_finishes_three_pages_without_one_large_transaction(
         finally:
             writer.close()
 
-    monkeypatch.setattr(repo, "transaction", observed)
+    monkeypatch.setattr(runtime.RuntimeRepository, "transaction", observed)
     monkeypatch.setattr(commands, "make_agent", lambda _: SimpleNamespace(
         subagents=SimpleNamespace(runtime_db=repo),
         home_paths=ensure_my_agent_home(tmp_path / "home")))
@@ -85,8 +96,9 @@ def test_settle_finishes_three_pages_without_one_large_transaction(
     assert payload["released_resource_lock_ids"] == lock_ids[head_size:]
     assert payload["settled_agent_run_ids"] == [] and payload["remaining"] == []
     assert [count for count in changed_per_transaction if count] == [page_limit] * 3
-    assert repo._stale_lock_cursor == (0.0, "")
-    with original() as conn:
+    assert scanners[0]._stale_lock_cursor == (0.0, "")
+    assert getattr(repo, "_stale_lock_cursor", (0.0, "")) == owner_cursor
+    with original(repo) as conn:
         kept = [row[0] for row in conn.execute("SELECT lock_id FROM resource_locks ORDER BY lock_id")]
     assert kept == lock_ids[:head_size]
 
@@ -149,6 +161,15 @@ def test_home_retention_cli_keeps_retry_errors_partial_without_spinning(tmp_path
     broken = home.owner_home_dir / "memory_archive" / "snapshots" / "context_bundles"
     broken.parent.mkdir(parents=True, exist_ok=True)
     broken.write_text("not a directory")
+    default_budget = budgets.RetentionScanBudget.default
+
+    def item_budget(cls, config=None):
+        budget = default_budget(config)
+        # 只核验持久来源故障的停止条件，机器忙时不让时间预算先挡住该读取。
+        budget.deadline = float("inf")
+        return budget
+
+    monkeypatch.setattr(budgets.RetentionScanBudget, "default", classmethod(item_budget))
     reports = []
 
     def applied(*args, **kwargs):

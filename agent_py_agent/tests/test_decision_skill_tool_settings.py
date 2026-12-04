@@ -10,6 +10,7 @@ from agent_py_agent.agent.capability.config import CapabilityConfig, load_capabi
 from agent_py_agent.agent.concurrency.interrupt import InterruptHandle
 from agent_py_agent.agent.conversation import decision_policy as policy
 from agent_py_agent.agent.conversation.decision_service import _policy_revision
+from agent_py_agent.agent.conversation.model_execution_scope import manage_decision_settings
 from agent_py_agent.agent.settings.config_io import load_simple_yaml
 from agent_py_agent.agent.settings.decision_settings import (
     execute_decision_settings_operation as settings,
@@ -198,8 +199,10 @@ def test_shadowed_categories_change_only_cancels_after_thread_reset(tmp_path):
         patch(host, {CATEGORIES: ["owner-changed"]})
         assert not active.handle.cancelled
         current = settings(host, "read", {"scope": "thread"}, thread_id=thread.thread_id)
-        settings(host, "reset", {"scope": "thread", "expected_revision": current["revision"], "fields": [CATEGORIES]}, thread_id=thread.thread_id)
-        assert active.handle.cancelled
+        manage_decision_settings(host, "reset", {
+            "scope": "thread", "expected_revision": current["revision"], "fields": [CATEGORIES],
+        }, thread_id=thread.thread_id)
+        assert active.handle.cancelled and active.settings_cancelled
     finally:
         policy.unregister_active(token, active)
 

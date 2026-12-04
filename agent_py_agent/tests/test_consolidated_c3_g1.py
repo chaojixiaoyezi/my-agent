@@ -353,7 +353,8 @@ def test_standalone_service_passes_real_collector_and_start_metadata_to_signal_p
         def make_agent(arguments):
             assert tracemalloc.is_tracing()
             retained.append(bytearray(4096))
-            return SimpleNamespace(config=config,_owner_pool=None)
+            return SimpleNamespace(config=config, root=Path.cwd(),
+                                   home_paths=SimpleNamespace(root=Path.cwd()), _owner_pool=None)
         def install(paths,identity,**kwargs):
             observed.update(kwargs['memory_report']())
             raise ReachedSignalPort()

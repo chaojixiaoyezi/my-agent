@@ -31,7 +31,7 @@ def context(tmp_path, monkeypatch):
     config = SimpleNamespace(gateway_restart_handover_timeout_seconds=1.5,
                              gateway_restart_turn_wait_seconds=1, gateway_restart_drain_timeout_seconds=1,
                              gateway_restart_force_on_drain_timeout=True)
-    agent = SimpleNamespace(config=config, root=tmp_path)
+    agent = SimpleNamespace(config=config, root=tmp_path, home_paths=SimpleNamespace(root=tmp_path))
     yield GatewayRunContext(agent, paths, tmp_path / "agent.yaml", process_identity=build_process_identity(),
                             process_started_at=time.time())
     restart_service.reset_restart_drain_state()
@@ -41,7 +41,7 @@ def test_offline_update_reports_blocked_plugin_before_releasing_predecessor(cont
     paths = context.paths
     pid = os.getpid()
     stop = process._GatewayHostStop()
-    entered, release, signals_restored = (threading.Event() for _ in range(3))
+    ready, entered, release, signals_restored = (threading.Event() for _ in range(4))
     http = GatewayHTTPServer(0, paths)
 
     def close_plugin():
@@ -54,6 +54,7 @@ def test_offline_update_reports_blocked_plugin_before_releasing_predecessor(cont
         write_pid_record(paths.pid, process_identity=context.process_identity, started_at=context.process_started_at)
         write_json_file_atomic(paths.state, {"pid": pid, "process_identity": context.process_identity,
                                             "started_at": context.process_started_at})
+        ready.set()
         return 0, pid
 
     def service_loop(*_args, **_kwargs):
@@ -81,6 +82,7 @@ def test_offline_update_reports_blocked_plugin_before_releasing_predecessor(cont
     with ThreadPoolExecutor(max_workers=1) as executor:
         runner = executor.submit(process._run_standalone_gateway, SimpleNamespace(config=context.config_path), object())
         try:
+            assert ready.wait(5.0), "旧 Gateway 未发布可供更新器核验的进程身份"
             assert handover.safe_stop_for_update(context.agent, paths, pid) == 2
             assert entered.is_set() and not runner.done() and not signals_restored.is_set()
             assert get_running_pid(paths.pid) == pid

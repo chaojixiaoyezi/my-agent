@@ -1398,6 +1398,12 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         action=RecoveryAction.MANUAL_REVIEW,
         hint="来源文件当前字节与已保存的未完成片段不一致；保持原游标，先核对文件轮转或改写情况。",
     ),
+    _error_entry(
+        code="PROCESS_COMPLETION_DEADLINE_EXPIRED",
+        category="resource",
+        action=RecoveryAction.WAIT_FOR_LOCAL_PROGRESS,
+        hint="本轮进程完成核验已到期，原巡检项仍在队列。等待宿主下轮继续核对同一 session_id 的完成记录。",
+    ),
     *_contracts(
         "tool",
         RecoveryAction.MANUAL_REVIEW,
@@ -2373,6 +2379,18 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         action=RecoveryAction.WAIT_FOR_EXISTING_OPERATION,
         hint='相关资源或任务正在执行；请等待现有操作释放后再检查状态并决定是否继续。',
         retryable=True,
+    ),
+    _error_entry(
+        code="NEEDS_ADMIN",
+        category="permission",
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint="本次探测未写入部署默认模型配置，请由管理员确认探测结果并在全局设置中修改。",
+    ),
+    _error_entry(
+        code="SHARED_PROFILE",
+        category="permission",
+        action=RecoveryAction.REQUEST_PERMISSION,
+        hint="本次探测未写入管理员共享档案，由有权限的管理员在自己的会话对原档案确认并更新。",
     ),
     _error_entry(
         code='MODEL_PROFILE_NOT_FOUND',

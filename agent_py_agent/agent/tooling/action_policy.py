@@ -545,13 +545,14 @@ def _task_boundary_decision(
         resolved_effect=effect,
     )
     if write_error:
+        evidence = {"boundary_error": write_error, "error_details": getattr(write_error, "details", None)}
         gate = getattr(write_error, "gate", None)
         if gate is not None:
-            return _deny(gate.finding_codes, effect=effect, evidence={"gate": gate.to_dict()})
+            evidence["gate"] = gate.to_dict()
         return _deny(
-            write_boundary_error_code(write_error),
+            gate.finding_codes if gate is not None else write_boundary_error_code(write_error),
             effect=effect,
-            evidence={"boundary_error": write_error, "error_details": getattr(write_error, "details", None)},
+            evidence=evidence,
         )
     read_error = exact_read_boundary_error(
         request.call.tool_name,

@@ -25,6 +25,9 @@ from agent_py_agent.agent.gateway_parts.http_service import (
 )
 from agent_py_agent.agent.gateway_parts.io import read_json_file, write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.response_renderer import (
+    read_gateway_terminal_envelope_report,
+)
 from agent_py_agent.agent.gateway_parts.restart_control import execute_restart_control
 from agent_py_agent.agent.settings import AgentConfig
 from agent_py_agent.cli import gateway_loops, gateway_process, gateway_restart_handover
@@ -284,7 +287,6 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
         return snapshot
 
     def observe_ready(context, **_):
-        observed["state"] = read_json_file(context.paths.state)
         connection = HTTPConnection("127.0.0.1", listener["port"], timeout=5)
         try:
             connection.request("GET", "/health")
@@ -292,7 +294,17 @@ def test_private_gateway_startup_records_independent_phase_times(tmp_path, monke
         finally:
             connection.close()
         assert request_settled.wait(timeout=10), f"{request_id} did not settle within 10 seconds"
-        assert (context.paths.terminal / f"{request_id}.json").is_file(), f"{request_id} has no terminal record"
+        terminal = read_gateway_terminal_envelope_report(
+            context.paths.terminal / f"{request_id}.json", request_id=request_id, include_sealed=True,
+        )
+        assert terminal.load_error is None and not terminal.durability_pending, terminal
+        assert terminal.payload["terminal_response"]["id"] == request_id
+        # 启动恢复可在 listener 就绪后继续切片，最终计数由完成回调发布。
+        deadline = time.monotonic() + 10
+        while (state := read_json_file(context.paths.state)).get("processing_recovery_pending"):
+            assert time.monotonic() < deadline, "本代启动恢复未发布最终计数"
+            time.sleep(.02)
+        observed["state"] = state
         stop = gateway_process._write_gateway_stop_request(context.paths, reason="private smoke complete",
                                                            target_pid=os.getpid())
         assert stop is not None

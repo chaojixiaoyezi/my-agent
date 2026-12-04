@@ -9,8 +9,9 @@ import pytest
 
 from agent_py_agent.agent.conversation import compact_checkpoint as checkpoints
 from agent_py_agent.agent.conversation import compact_summary_view as views
+from agent_py_agent.agent.conversation import store_io
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
-from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
+from agent_py_agent.agent.conversation.store_io import CompactEvidenceIndex, ImmutableJsonIndex
 
 
 def _ref(identity):
@@ -22,7 +23,7 @@ def _key(ref):
 
 
 def _index(tmp_path):
-    return ImmutableJsonIndex(tmp_path / 'compact', ('evidence', 'thread', 'indexes'))
+    return CompactEvidenceIndex(tmp_path / 'compact', ('evidence', 'thread', 'indexes'))
 
 
 def _put_each(index, items):
@@ -33,7 +34,7 @@ def _put_each(index, items):
 
 
 def _prepare(index, monkeypatch, view, messages=(), tools=()):
-    # 仅固定已选摘要视图；真实 HAMT、节点序列化和文件读写始终走产品实现。
+    # 仅固定已选摘要视图；真实 HAMT、节点序列化和段库读写始终走产品实现。
     monkeypatch.setattr(views, 'resolve_compact_summary_view', lambda *_args: view)
     thread = SimpleNamespace(thread_id='thread', compact_checkpoint_id='', compact_generation=0)
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_compact_dir=index.root))
@@ -60,15 +61,14 @@ def _seed_view(index, count):
     return views.CompactSummaryView(checkpoint_id='seed-head', carried_metadata=base)
 
 
-def _node_files(index):
-    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
-
-    names = {path.name for path in index.root.joinpath(*index.parts).glob('*.json')}
-    store = ImmutableNodeStore(index.root, index.parts)
-    if store.exists():
-        with store.connection() as conn:
-            names.update(row[0] for row in conn.execute('SELECT name FROM nodes WHERE raw IS NOT NULL'))
-    return names
+def _packed_node_names(index):
+    prefix = '/'.join(index.parts) + '/'
+    try:
+        with store_io._database(index.root) as db:
+            rows = db.execute('SELECT path FROM items WHERE substr(path,1,?)=?', (len(prefix), prefix))
+            return {path.rsplit('/', 1)[1] for path, in rows}
+    except FileNotFoundError:
+        return set()
 
 
 def _reachable_nodes(index, carried):
@@ -144,14 +144,14 @@ def test_empty_or_replayed_batch_preserves_roots_and_node_files(tmp_path, monkey
     index = _index(tmp_path)
     view = _seed_view(index, 16)
     before = deepcopy(view.carried_metadata)
-    files = _node_files(index)
+    names = _packed_node_names(index)
     carried = _prepare(index, monkeypatch, view,
         before['recent_messages'] * 2 if replay else (),
         before['recent_tools'] * 2 if replay else ())
 
     for key in ('messages', 'tools', 'message_count', 'tool_count', 'readable_bases', 'checkpoint_lineage'):
         assert carried[key] == before[key]
-    assert _node_files(index) == files
+    assert _packed_node_names(index) == names
     assert view.carried_metadata == before
 
 
@@ -171,9 +171,9 @@ def test_batch_writes_only_nodes_reachable_from_final_roots(
     else:
         view = _seed_view(index, 16) if mode == 'existing' else views.CompactSummaryView()
         additions, tool_additions = messages, refs
-    before = _node_files(index)
+    before = _packed_node_names(index)
     carried = _prepare(index, monkeypatch, view, additions, tool_additions)
-    created = _node_files(index) - before
+    created = _packed_node_names(index) - before
     orphaned = created - _reachable_nodes(index, carried)
     record_property('new_nodes', len(created))
     record_property('unreachable_nodes', len(orphaned))
@@ -185,21 +185,22 @@ def test_batch_writes_only_nodes_reachable_from_final_roots(
 
 
 def test_carried_builder_publishes_many_nodes_in_one_owned_transaction(tmp_path, monkeypatch):
-    from agent_py_agent.agent.conversation.immutable_node_store import ImmutableNodeStore
+    original = store_io._publish
+    publications = []
 
-    original = ImmutableNodeStore._insert
-    physical = []
+    def record_transaction(db, root, record, period, cap, span=None):
+        assert db.in_transaction
+        result = original(db, root, record, period, cap, span)
+        publications.append((db, record.parts[-1]))
+        return result
 
-    def record_transaction(conn, *args):
-        physical.append(conn)
-        return original(conn, *args)
-
-    monkeypatch.setattr(ImmutableNodeStore, '_insert', staticmethod(record_transaction))
+    monkeypatch.setattr(store_io, '_publish', record_transaction)
     index = _index(tmp_path)
     carried = _prepare(index, monkeypatch, views.CompactSummaryView(),
                        [f'message-{number}' for number in range(64)],
                        [_ref(f'tool-{number}') for number in range(64)])
-    assert len(physical) > 8
-    assert len({id(conn) for conn in physical}) == 1
+    assert len(publications) > 8
+    assert len({id(db) for db, _ in publications}) == 1
+    assert {name for _, name in publications} == _packed_node_names(index)
     assert len(dict(index.items(carried['messages']))) == 64
     assert len(dict(index.items(carried['tools']))) == 64

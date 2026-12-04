@@ -304,17 +304,35 @@ class Replayer:
     # LLM: IDs and epochs come from an actually read queue record, not from scenario expectations.
     # 函数用途: Load the current durable record for an exact request.
     def payload(self, request_id, *, terminal=False):
+        from agent_py_agent.agent.gateway_parts.response_renderer import (
+            read_gateway_terminal_envelope_report,
+        )
+
         paths = self.gateway.paths()
-        candidates = [paths.terminal] if terminal else [paths.processing, paths.terminal, paths.inbox]
-        for directory in candidates:
-            path = directory / f"{request_id}.json"
-            if path.is_file():
-                try:
-                    return json.loads(path.read_text())
-                except FileNotFoundError:
-                    # 队列记录可能刚移到下一目录，留给下一候选或下一次轮询读取。
-                    continue
-        return None
+        name = f"{request_id}.json"
+        if not terminal:
+            try:
+                return json.loads((paths.processing / name).read_bytes())
+            except FileNotFoundError:
+                pass
+
+        # 不依赖散件寿命，使用 Gateway 的原终态校验及只读封段查找。
+        report = read_gateway_terminal_envelope_report(paths.terminal / name, request_id=request_id, include_sealed=True)
+        if report.lock_busy or report.transient or report.durability_pending:
+            return None
+        assert report.load_error is None, report.load_error
+        if report.payload or terminal:
+            return report.payload or None
+
+        # 仅在原终态确实不存在时读取入队原件，避免残留记录遮住已提交结果。
+        try:
+            return json.loads((paths.inbox / name).read_bytes())
+        except FileNotFoundError:
+            return None
+
+    def wait_terminal_payload(self, request_id):
+        return wait_until(lambda: self.payload(request_id, terminal=True),
+                          self.bounds["condition_seconds"], self.bounds["poll_seconds"])
 
     # LLM: The production conversation claim binds the session and execution independently of request id reuse.
     # 函数用途: Extract the actual immutable execution fence for recorder events.
@@ -354,9 +372,13 @@ class Replayer:
     # LLM: The start observation records a claimed execution only after its execution id is durable.
     # 函数用途: Capture the real processing fence once per execution.
     def observe_start(self, request_id):
-        row = wait_until(lambda: self.payload(request_id) if ((self.payload(request_id) or {}).get("execution_attempt_id")
-                         and (self.payload(request_id) or {}).get("conversation_claim", {}).get("thread_id")) else None,
-                         self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        def claimed():
+            row = self.payload(request_id)
+            if row and row.get("execution_attempt_id") and row.get("conversation_claim", {}).get("thread_id"):
+                return row
+            return None
+
+        row = wait_until(claimed, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
         state = self.requests[request_id]
         if not state["started"]:
             previous = self.last_stopped
@@ -372,7 +394,7 @@ class Replayer:
     def complete(self, alias, *, cancelled=False, uncertain=False, work_pending=False):
         request_id = self.aliases[alias]
         self.observe_start(request_id)
-        row = wait_until(lambda: self.payload(request_id, terminal=True), self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+        row = self.wait_terminal_payload(request_id)
         state = self.requests[request_id]
         if state["finished"]:
             return row
@@ -526,8 +548,8 @@ class Replayer:
         # LLM: Only a complete permission_requested frame from this exact request can authorize the decision.
         # 函数用途: Read the real pending permission from its live chunk stream.
         def pending():
-            if (self.gateway.paths().terminal / f"{request_id}.json").exists():
-                terminal = self.payload(request_id, terminal=True)
+            terminal = self.payload(request_id, terminal=True)
+            if terminal is not None:
                 raise AssertionError(f"tool completed without publishing approval: {terminal.get('terminal_response', {}).get('channel_delivery')}")
             if not chunk.exists():
                 return None
@@ -625,7 +647,7 @@ class Replayer:
     def wait_children(self, step):
         request_id = self.aliases[step["target"]]
         children = self._wait_finished_children(request_id)
-        row = self.payload(request_id, terminal=True)
+        row = self.wait_terminal_payload(request_id)
         for child in children:
             assert str(child["status"]).upper() == "DONE", child
             self.recorder.raw("subagent_terminal", child)
@@ -672,7 +694,7 @@ class Replayer:
                 return True
             return False
         wait_until(gone, self.bounds["condition_seconds"], self.bounds["poll_seconds"])
-        self.recorder.event("process", "shell_exit_proof", **self.fence(self.payload(request_id, terminal=True)),
+        self.recorder.event("process", "shell_exit_proof", **self.fence(self.wait_terminal_payload(request_id)),
                             confirmed=True, proof_kind="exact_pid_absent", pid=pid)
         self.requests[request_id]["shell_exit_proved"] = True
 
@@ -694,8 +716,7 @@ class Replayer:
         self.last_stopped = {**self.fence(row), "edge": edge}
         self.gateway.start()
         if boundary == "after_provider_post":
-            terminal = wait_until(lambda: self.payload(request_id, terminal=True),
-                                  self.bounds["condition_seconds"], self.bounds["poll_seconds"])
+            terminal = self.wait_terminal_payload(request_id)
             assert self.fence(terminal) == self.fence(row)
             assert terminal["terminal_response"]["error_code"] == "ACTIVE_TURN_OUTCOME_UNCERTAIN"
             paths = self.gateway.paths()

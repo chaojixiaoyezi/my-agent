@@ -58,14 +58,16 @@ def test_large_96kib_events_rotate_at_64mib_and_preserve_chronological_readabili
     recorded_ids: list[str] = []
     sealed_at_checkpoint = 0
 
-    for idx in range(900):
-        event = store.record_event("audit_detail", payload=payload)
-        recorded_ids.append(event.event_id)
-        if idx == 699:
-            sealed_at_checkpoint = len(iter_event_jsonl_paths(store.events_path)) - 1
+    # 复用生产批次连接；每条仍走原 SQLite 提交、JSONL 追加和真轮转。
+    with store.connection_batch():
+        for idx in range(900):
+            event = store.record_event("audit_detail", payload=payload)
+            recorded_ids.append(event.event_id)
+            if idx == 699:
+                sealed_at_checkpoint = len(iter_event_jsonl_paths(store.events_path)) - 1
 
-    followup_1 = store.record_event("short_followup", payload={"phase": 1})
-    followup_2 = store.record_event("short_followup", payload={"phase": 2})
+        followup_1 = store.record_event("short_followup", payload={"phase": 1})
+        followup_2 = store.record_event("short_followup", payload={"phase": 2})
     recorded_ids.extend([followup_1.event_id, followup_2.event_id])
 
     assert sealed_at_checkpoint >= 1

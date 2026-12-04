@@ -206,6 +206,7 @@ def runtime(tmp_path, monkeypatch):
     before_wake = dict(input_lifecycle._WAKE_LISTENERS)
     due_key = str(context.agent.scheduler_repository.due_index.path)
     before_due = dict(due_index._DUE_LISTENERS.get(due_key, {}))
+    before_due_consumer = due_index._GATEWAY_DUE_CONSUMERS.get(due_key)
     binding_key = str(home.owners_dir.resolve())
     before_binding = owner_wake_discovery._ACTIVITY_BINDINGS.get(binding_key)
     yield state
@@ -225,6 +226,7 @@ def runtime(tmp_path, monkeypatch):
             controller.thread.join(1)
     assert dict(input_lifecycle._WAKE_LISTENERS) == before_wake
     assert dict(due_index._DUE_LISTENERS.get(due_key, {})) == before_due
+    assert due_index._GATEWAY_DUE_CONSUMERS.get(due_key) is before_due_consumer
     assert owner_wake_discovery._ACTIVITY_BINDINGS.get(binding_key) is before_binding
 
 
@@ -291,7 +293,7 @@ def test_activity_index_failure_starts_all_loops_hint_free(runtime, monkeypatch,
 @pytest.mark.parametrize("failure", ["wake_listener", "discovery"])
 def test_partial_construction_removes_registered_listeners(runtime, monkeypatch, failure):
     handles, removed = [], []
-    original_due = due_index.SchedulerDueIndex.add_due_listener
+    original_due = due_index.SchedulerDueIndex.add_gateway_due_consumer
     original_wake = input_lifecycle.add_wake_listener
     error = OSError("simulated late hint initialization error")
 
@@ -302,8 +304,8 @@ def test_partial_construction_removes_registered_listeners(runtime, monkeypatch,
         handles.append(remove)
         return cleanup
 
-    def add_due(index, listener):
-        return track(original_due(index, listener))
+    def add_due(index, notice, later):
+        return track(original_due(index, notice, later))
 
     def add_wake(listener):
         if failure == "wake_listener":
@@ -313,7 +315,7 @@ def test_partial_construction_removes_registered_listeners(runtime, monkeypatch,
     def fail_discovery(*args, **kwargs):
         raise error
 
-    monkeypatch.setattr(due_index.SchedulerDueIndex, "add_due_listener", add_due)
+    monkeypatch.setattr(due_index.SchedulerDueIndex, "add_gateway_due_consumer", add_due)
     monkeypatch.setattr(input_lifecycle, "add_wake_listener", add_wake)
     monkeypatch.setattr(loops, "bind_owner_activity_index", fail_discovery)
     hint = object.__new__(loops._OwnerWakeHints)

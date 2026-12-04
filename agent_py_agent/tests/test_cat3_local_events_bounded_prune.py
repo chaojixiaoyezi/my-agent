@@ -5,17 +5,20 @@ import json
 import os
 import sqlite3
 import time
+from math import ceil
+from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
-from agent_py_agent.agent.local_storage import LocalStore, maintenance
+from agent_py_agent.agent.local_storage import LocalStore, events, maintenance
 from agent_py_agent.agent.local_storage.events import (
     event_segments_dir,
     rotate_event_jsonl_if_due_unlocked,
     write_event_segment_manifest_unlocked,
 )
 from agent_py_agent.agent.local_storage.search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
+from agent_py_agent.agent.user_space import storage_lanes
 from agent_py_agent.agent.user_space.directory_paging import directory_page
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.owner_maintenance import maintain_owner_local_events_lane
@@ -56,6 +59,14 @@ def _request(home, cursor=None, *, items=None, size=None):
         pressure=None, commit=lambda operation: operation())
 
 
+@pytest.fixture
+def event_lane_clock(monkeypatch):
+    # 行数与字节切片在同一时钟下可复验，实际到期与中断在专门用例覆盖。
+    clock = SimpleNamespace(monotonic=lambda: 0.0, time=time.time)
+    for module in (events, maintenance, storage_lanes):
+        monkeypatch.setattr(module, 'time', clock)
+
+
 def test_seq_head_selection_is_bounded_and_uses_index_endpoints(tmp_path):
     store = LocalStore(tmp_path / 'local.db', enable_fts=False)
     _seed(store, 30_000)
@@ -72,7 +83,7 @@ def test_seq_head_selection_is_bounded_and_uses_index_endpoints(tmp_path):
         assert maintenance._select_prunable_event_ids(conn, 50, 20_000, 5000) == {'event-000000', 'event-000001'}
 
 
-def test_every_catchup_write_deletes_at_most_five_thousand_events(tmp_path, monkeypatch):
+def test_every_catchup_write_deletes_at_most_five_thousand_events(tmp_path, monkeypatch, event_lane_clock):
     home = home_paths(tmp_path / 'home')
     store = LocalStore(home.owner_data_dir / 'local_store' / 'local.db')
     _seed(store, 30_000)
@@ -85,14 +96,20 @@ def test_every_catchup_write_deletes_at_most_five_thousand_events(tmp_path, monk
         return result
 
     monkeypatch.setattr(maintenance, '_delete_prunable_events', measured)
-    cursor = {}
-    for _ in range(40):
+    cursor, deleted = {}, 0
+    # 同一轮内一个库只访问一次，回绕和清洁收口各有独立拍。
+    catchup_rows = maintenance._EVENT_PRUNE_SQL_ROWS_PER_SLICE * maintenance.LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT
+    for _ in range(3 * ceil(10_000 / catchup_rows) + 16):
         result = validate_lane_receipt(maintain_owner_local_events_lane(_request(home, cursor)))
         cursor = result['cursor']
+        deleted += result['deleted_items']
         if result['complete']:
             break
     assert result['complete'], result
-    assert sum(batches) == 10_000 and max(batches) <= 5000
+    assert deleted == sum(batches) == 10_000
+    assert max(batches) <= maintenance._EVENT_PRUNE_SQL_ROWS_PER_SLICE <= 5000
+    with store._connection() as conn:
+        assert conn.execute('SELECT COUNT(*) FROM events').fetchone()[0] == 20_000
     assert _meta(store, 'events_prune_pending_ids') is None
 
 
@@ -135,7 +152,7 @@ def test_expiry_obeys_tail_read_budget(tmp_path):
     assert segment.exists()
 
 
-def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path):
+def test_lane_can_expire_a_segment_with_exactly_one_tail_window_budget(tmp_path, event_lane_clock):
     home = home_paths(tmp_path / 'home')
     store = LocalStore(home.owner_data_dir / 'local_store' / 'local.db', enable_fts=False)
     directory = event_segments_dir(store.events_path)

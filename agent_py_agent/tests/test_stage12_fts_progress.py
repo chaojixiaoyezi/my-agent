@@ -314,9 +314,12 @@ def test_fts_downgrade_retires_only_markers_and_can_reupgrade(tmp_path):
 def test_fts_1117_flat_conversion_preserves_independent_hashed_backup(tmp_path, monkeypatch):
     from shutil import copytree
 
+    from agent_py_agent.agent.io import sqlite_pool
     from agent_py_agent.agent.local_storage import fts_downgrade_flat
+    from agent_py_agent.agent.local_storage.events import _LOCAL_CONNECTION_TIMEOUT
     from agent_py_agent.agent.local_storage.fts_downgrade_flat import prepare_fts_1117_flat_step
     from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
+    from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 
     source = LocalStore(tmp_path / 'source' / 'local.db')
     for identifier in ('first', 'second', 'third'):
@@ -330,6 +333,50 @@ def test_fts_1117_flat_conversion_preserves_independent_hashed_backup(tmp_path, 
     target = LocalStore(target_root / 'local.db')
     options = dict(expected_job_id=initial['job_id'], max_rows=1)
     fingerprint = _local_schema_fingerprint(True)
+
+    source_bytes, target_bytes = source.db_path.read_bytes(), target.db_path.read_bytes()
+    with monkeypatch.context() as context:
+        ledger = sqlite_pool._CapacityLedger()
+        context.setattr(sqlite_pool, '_CAPACITY', ledger)
+        context.setattr(sqlite_pool, '_APPLIED_LIMITS', sqlite_pool._AppliedSqliteLimits())
+        context.setattr(sqlite_pool, 'SQLITE_CONNECTIONS_PER_DB_COUNT', 1)
+        context.setattr(sqlite_pool, '_fd_soft_limit', lambda: 100_000)
+        reservation = sqlite_pool.reserve_sqlite_connection(source.db_path)
+        try:
+            refused = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, **options)
+        finally:
+            reservation.release()
+
+        # 进程仅余一位时，来源实际打开，随后目标连接在真正打开前被拒绝。
+        context.setattr(sqlite_pool, 'SQLITE_CONNECTIONS_PER_PROCESS_COUNT', 1)
+        source_key = ('sqlite', sqlite_pool._absolute(source.db_path), 'ordinary')
+        target_refusals = []
+        reserve = sqlite_pool.reserve_sqlite_connection
+
+        def observe_reservation(path, *, fds=None):
+            try:
+                return reserve(path, fds=fds)
+            except RuntimeDatabaseDeferred:
+                target_refusals.append((sqlite_pool._absolute(path), ledger.by_db[source_key]))
+                raise
+
+        context.setattr(sqlite_pool, 'reserve_sqlite_connection', observe_reservation)
+        token = _LOCAL_CONNECTION_TIMEOUT.set(0.0)
+        try:
+            target_refused = prepare_fts_1117_flat_step(target, source.db_path, fingerprint, **options)
+        finally:
+            _LOCAL_CONNECTION_TIMEOUT.reset(token)
+        assert target_refusals and set(target_refusals) == {(sqlite_pool._absolute(target.db_path), 1)}
+        assert not ledger.by_db
+
+    assert refused['status'] == 'retry' and refused['effect_outcome'] == 'not_started'
+    assert refused['code'] == 'RUNTIME_DB_RECOVERY_DEFERRED'
+    assert refused['detail'] == 'sqlite_connection_capacity_database' and refused['processed'] == 0
+    assert target_refused['status'] == 'retry' and target_refused['effect_outcome'] == 'not_started'
+    assert target_refused['code'] == 'RUNTIME_DB_RECOVERY_DEFERRED'
+    assert target_refused['detail'] == 'sqlite_connection_capacity_process' and target_refused['processed'] == 0
+    assert (source.db_path.read_bytes(), target.db_path.read_bytes()) == (source_bytes, target_bytes)
+    assert not target._legacy_content_file('first').exists()
 
     def after_leaf_before_path_commit(*_args):
         raise BlockingIOError('deterministic interruption after a staged exact flat body')
