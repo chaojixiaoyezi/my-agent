@@ -59,22 +59,43 @@ def advance_owner_operation_created_index(owner_root: Path, config, *, is_idle: 
     receipt = {"index": TOOL_OPERATION_CREATED_INDEX, "effect_outcome": "not_started"}
     if budget == 0:
         return {**receipt, "status": "disabled", "reason": "index_budget_disabled"}
+    path = runtime_db_path(owner_root)
+    deadline = time.monotonic() + budget / 1000
     try:
-        status = install_operation_created_index(runtime_db_path(owner_root), budget_ms=budget, is_idle=is_idle)
+        try:
+            identity = path.lstat()
+        except FileNotFoundError:
+            _require_index_window(deadline, is_idle)
+            raise
+        # SQLite RW 首读可能自动处置热回滚日志。空闲索引车道不接管旧恢复责任。
+        if os.path.lexists(path.with_name(path.name + "-journal")):
+            _require_index_window(deadline, is_idle)
+            raise RuntimeDatabaseDeferred("index_wal_sidecars_present", effect_outcome="not_started")
+        try:
+            status = _install_index(path, deadline=deadline, is_idle=is_idle, expected_identity=identity)
+        except RuntimeDatabaseDeferred as error:
+            if error.reason != "index_requires_wal":
+                raise
+            if _prepare_runtime_wal(path, identity, deadline, is_idle):
+                receipt.update(wal_prepared=True, effect_outcome="partial")
+            status = _install_index(path, deadline=deadline, is_idle=is_idle, expected_identity=identity)
     except FileNotFoundError:
         return {**receipt, "status": "missing", "reason": "runtime_database_missing"}
     except RuntimeDatabaseDeferred as exc:
         return {**receipt, "status": "deferred", "reason": exc.reason,
-                "effect_outcome": exc.effect_outcome, "error_code": exc.error_code}
+                "effect_outcome": "partial" if receipt.get("wal_prepared") else exc.effect_outcome,
+                "error_code": exc.error_code}
     except BlockingIOError as exc:
         return {**receipt, "status": "deferred", "reason": "index_connection_busy", "error_code": type(exc).__name__}
     except _IndexIdleProbeError as exc:
         return {**receipt, "status": "deferred", "reason": "index_idle_probe_failed",
                 "error_code": str(exc), "next_action": "等待宿主恢复前台活动探测，再择空闲窗重试。"}
     except (OSError, sqlite3.Error, ValueError, StoreSchemaNewerError) as exc:
-        return {**receipt, "status": "failed", "reason": "index_installation_failed", "effect_outcome": "unconfirmed",
+        return {**receipt, "status": "failed", "reason": "index_installation_failed",
+                "effect_outcome": "partial" if receipt.get("wal_prepared") else "unconfirmed",
                 "error_code": getattr(exc, "code", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__}
-    return {**receipt, "status": status, "effect_outcome": "committed" if status == "installed" else "not_started"}
+    return {**receipt, "status": status,
+            "effect_outcome": "committed" if status == "installed" or receipt.get("wal_prepared") else "not_started"}
 
 
 def _index_stop_reason(deadline: float, is_idle: Callable[[], bool] | None) -> str:
@@ -96,7 +117,53 @@ def _require_index_window(deadline: float, is_idle: Callable[[], bool] | None) -
         raise RuntimeDatabaseDeferred(reason, effect_outcome="not_started")
 
 
-def _install_index(db_path: Path, *, deadline: float | None, is_idle: Callable[[], bool] | None = None) -> str:
+def _prepare_runtime_wal(path, identity, deadline, is_idle) -> bool:
+    """仅为已受管的无侧车冷库做短代次转换，昂贵的建索引不会持有 EX。"""
+    from ..io.sqlite_pool import open_budgeted_sqlite
+    from ..io.sqlite_probe import require_plain_sqlite_files
+
+    _require_index_window(deadline, is_idle)
+    root = Path(path.anchor)
+    descriptor = open_directory_beneath(root, path.parent.relative_to(root).parts, require_dir_fd=True)
+    try:
+        with runtime_db_generation_guard(path, exclusive=True, blocking=False, create_intent=False):
+            _require_index_window(deadline, is_idle)
+            if runtime_db_recovery_pending(path):
+                raise RuntimeDatabaseDeferred("recovery_pending")
+            if not os.path.samestat(identity, path.lstat()):
+                raise RuntimeDatabaseDeferred("database_identity_changed", effect_outcome="not_started")
+            require_plain_sqlite_files(path, beneath=path.parent)
+            if any(os.path.lexists(path.with_name(path.name + suffix)) for suffix in ("-journal", "-wal", "-shm")):
+                raise RuntimeDatabaseDeferred("index_wal_sidecars_present", effect_outcome="not_started")
+            with closing(open_budgeted_sqlite(path, path.as_uri() + "?mode=rw", uri=True, timeout=0)) as conn:
+                suppress_close_checkpoint(conn)
+                conn.execute("PRAGMA busy_timeout=0")
+                require_runtime_schema_generation(conn)
+                mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
+                if mode == "wal":
+                    return False
+                if mode != "delete":
+                    raise RuntimeDatabaseDeferred("index_wal_legacy_mode_unsupported", effect_outcome="not_started")
+                if conn.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='tool_operations'").fetchone() is None:
+                    raise ValueError("文件缺少 RuntimeDB 的 tool_operations 表")
+                if not os.path.samestat(identity, path.lstat()):
+                    raise RuntimeDatabaseDeferred("database_identity_changed", effect_outcome="not_started")
+                _require_index_window(deadline, is_idle)
+                try:
+                    mode = conn.execute("PRAGMA journal_mode=WAL").fetchone()[0]
+                except sqlite3.OperationalError as error:
+                    if getattr(error, "sqlite_errorcode", 0) & 0xFF in {sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED}:
+                        raise RuntimeDatabaseDeferred("sqlite_write_busy", effect_outcome="not_started") from error
+                    raise
+                if mode != "wal":
+                    raise RuntimeDatabaseDeferred("index_requires_wal", effect_outcome="not_started")
+                return True
+    finally:
+        os.close(descriptor)
+
+
+def _install_index(db_path: Path, *, deadline: float | None, is_idle: Callable[[], bool] | None = None,
+                   expected_identity: os.stat_result | None = None) -> str:
     from ..io.sqlite_pool import open_budgeted_sqlite
 
     if deadline is not None:
@@ -111,6 +178,8 @@ def _install_index(db_path: Path, *, deadline: float | None, is_idle: Callable[[
         identity = os.stat(path.name, dir_fd=descriptor, follow_symlinks=False)
         if not stat.S_ISREG(identity.st_mode) or identity.st_nlink != 1:
             raise ValueError("数据库必须为唯一链接的普通文件")
+        if expected_identity is not None and not os.path.samestat(expected_identity, identity):
+            raise RuntimeDatabaseDeferred("database_identity_changed", effect_outcome="not_started")
         with runtime_db_generation_guard(path, exclusive=deadline is None, create_intent=False):
             if runtime_db_recovery_pending(path):
                 raise RuntimeDatabaseDeferred("recovery_pending")

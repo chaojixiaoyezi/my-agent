@@ -268,3 +268,79 @@ def test_owner_index_automation_respects_registered_budget_and_existing_only(tmp
     assert foreground["reason"] == "index_foreground_active"
     missing = advance_owner_operation_created_index(owner, config, is_idle=lambda: True)
     assert missing["status"] == "missing" and not owner.exists()
+
+
+def _cold_rollback_runtime(tmp_path):
+    path = tmp_path / "runtime.db"
+    repo = RuntimeRepository(path)
+    with repo.transaction() as conn:
+        conn.execute(f"DROP INDEX {operation_index_contract.TOOL_OPERATION_CREATED_INDEX}")
+        conn.execute(
+            "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
+            "tool_operation_generation,operation_type,created_at,updated_at)"
+            " VALUES('old-operation','run','attempt',1,1,'test',5,5)"
+        )
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode=DELETE").fetchone() == ("delete",)
+    return path
+
+
+def test_cold_rollback_runtime_automation_enters_wal_after_native_reader_drains(tmp_path):
+    path = _cold_rollback_runtime(tmp_path)
+    original = path.stat().st_ino
+    config = AgentConfig()
+    with closing(sqlite3.connect(path)) as reader:
+        reader.execute("BEGIN")
+        before = reader.execute("SELECT * FROM tool_operations").fetchall()
+        busy = advance_owner_operation_created_index(tmp_path, config, is_idle=lambda: True)
+        assert (busy["status"], busy["reason"], busy["effect_outcome"]) == (
+            "deferred", "sqlite_write_busy", "not_started",
+        ), busy
+        assert reader.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        assert reader.execute("SELECT * FROM tool_operations").fetchall() == before
+
+    installed = advance_owner_operation_created_index(tmp_path, config, is_idle=lambda: True)
+    assert (installed["status"], installed["effect_outcome"], installed["wal_prepared"]) == (
+        "installed", "committed", True,
+    ), installed
+    assert path.stat().st_ino == original
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("SELECT * FROM tool_operations").fetchall() == before
+        assert operation_index_contract.tool_operation_created_index_present(conn)
+
+
+def test_cold_rollback_runtime_automation_keeps_wal_fact_if_index_is_preempted(tmp_path, monkeypatch):
+    path = _cold_rollback_runtime(tmp_path)
+    real_prepare = operation_index_maintenance._prepare_runtime_wal
+    idle = True
+
+    def prepare_then_foreground(*args, **kwargs):
+        nonlocal idle
+        result = real_prepare(*args, **kwargs)
+        idle = False
+        return result
+
+    monkeypatch.setattr(operation_index_maintenance, "_prepare_runtime_wal", prepare_then_foreground)
+    deferred = advance_owner_operation_created_index(tmp_path, AgentConfig(), is_idle=lambda: idle)
+    assert (deferred["status"], deferred["reason"], deferred["effect_outcome"], deferred["wal_prepared"]) == (
+        "deferred", "index_foreground_active", "partial", True,
+    ), deferred
+    with closing(sqlite3.connect(path)) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert not operation_index_contract.tool_operation_created_index_present(conn)
+    installed = advance_owner_operation_created_index(tmp_path, AgentConfig(), is_idle=lambda: True)
+    assert installed["status"] == "installed" and installed["effect_outcome"] == "committed"
+
+
+def test_cold_rollback_runtime_automation_leaves_existing_journal_to_recovery(tmp_path):
+    path = _cold_rollback_runtime(tmp_path)
+    journal = path.with_name(path.name + "-journal")
+    journal.write_bytes(b"retained rollback journal")
+    receipt = advance_owner_operation_created_index(tmp_path, AgentConfig(), is_idle=lambda: True)
+    assert (receipt["status"], receipt["reason"], receipt["effect_outcome"]) == (
+        "deferred", "index_wal_sidecars_present", "not_started",
+    ), receipt
+    assert journal.read_bytes() == b"retained rollback journal"
+    with path.open("rb") as db:
+        assert db.read(20)[18:20] == b"\x01\x01"
