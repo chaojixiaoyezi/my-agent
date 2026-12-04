@@ -20,10 +20,10 @@ import heapq
 import json
 import math
 import os
+import sqlite3
 import stat
 import threading
 import time
-import sqlite3
 from collections import OrderedDict
 from collections.abc import Iterator
 from contextlib import ExitStack, nullcontext
@@ -379,7 +379,7 @@ def recover_gateway_processing_slice(
     """启动接班与周期维护复用原游标，忙项留在活跃目录等待下轮。"""
     deadline = time.monotonic() + slice_ms / 1000
     if context.startup:
-        from .gateway_terminal_segments import start_gateway_terminal_packing
+        from .runtime_file_retention import start_gateway_terminal_packing
 
         try:
             start_gateway_terminal_packing(paths, deadline=deadline)
@@ -1385,7 +1385,10 @@ def mark_gateway_terminal_projection_complete(
     )
     if (token and canonical_report.payload.get("terminal_segment_generation") == token
             and not settlement_pending and not closeout_pending):
-        from .gateway_terminal_segments import gateway_terminal_packing_policy, pack_completed_gateway_terminal
+        from .runtime_file_retention import (
+            gateway_terminal_packing_policy,
+            pack_completed_gateway_terminal,
+        )
 
         try:
             policy = gateway_terminal_packing_policy(paths)
@@ -1514,7 +1517,7 @@ def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
     try:
         stat = path.stat()
     except FileNotFoundError:
-        from .gateway_terminal_segments import lookup_gateway_terminal_segment
+        from .runtime_file_retention import lookup_gateway_terminal_segment
         if path.parent.name == "terminal" and path.parent.parent.name == "requests":
             root, directory = path.parent.parent.parent, "requests/terminal"
         elif path.parent.name == "responses":

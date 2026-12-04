@@ -10,15 +10,21 @@ from contextlib import closing
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
-from agent_py_agent.agent.gateway_parts import gateway_terminal_segments as segments
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
 from agent_py_agent.agent.gateway_parts import recovery
-from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition, read_json_snapshot, write_json_file_atomic
+from agent_py_agent.agent.gateway_parts import runtime_file_retention as segments
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_turn_transition,
+    read_json_snapshot,
+    write_json_file_atomic,
+)
 from agent_py_agent.agent.gateway_parts.owner_retention import gateway_terminal_exists
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.response_renderer import read_gateway_terminal_response_file
 from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
-    compact_legacy_gateway_terminal_slice, lookup_runtime_file, unpack_segments_to_legacy,
+    compact_legacy_gateway_terminal_slice,
+    lookup_runtime_file,
+    unpack_segments_to_legacy,
 )
 
 _COUNT = 301
@@ -148,6 +154,9 @@ def test_legacy_grace_and_terminal_locks(paths, record_property):
     write_json_file_atomic(paths.processing / "active.json", {"id": "active"})
     assert _sweep(paths, _NOW) == dict(packed=len(expected), unlinked=0)
     assert _sweep(paths, _NOW + _WEEK - 1) == dict(packed=0, unlinked=0)
+    extended_grace = 2 * _WEEK
+    assert segments.pack_completed_gateway_terminal(paths, "old-0000", now=_NOW + _WEEK + 1) == (0, 0)
+    assert _sweep(paths, _NOW + extended_grace - 1, grace=extended_grace) == dict(packed=0, unlinked=0)
     assert all((paths.root / rel).read_bytes() == raw for rel, raw in expected.items())
     _verify(paths, expected)
     record_property("legacy_files_kept_before_seven_days", sum((paths.root / rel).exists() for rel in expected))
@@ -241,7 +250,10 @@ def test_sealed_http_poll_and_adapter_delivery(paths, tmp_path):
     from agent_py_agent.agent.auth.manager import AuthManager
     from agent_py_agent.agent.auth.middleware import AuthMiddleware
     from agent_py_agent.agent.gateway_parts import adapter_late
-    from agent_py_agent.agent.gateway_parts.http_service import GatewayHTTPServer, GatewayHTTPServerParams
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
     from agent_py_agent.agent.gateway_parts.local_client_token import ensure_local_client_credential
     from agent_py_agent.tests.test_scale_s7_gateway_sealer_anchor_and_optin import _get
 

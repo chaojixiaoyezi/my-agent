@@ -886,7 +886,10 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
 
 
 def _commit_consumed_input_locked(paths, receipt):
-    from .gateway_terminal_segments import gateway_terminal_packing_policy, write_consumed_gateway_input_locked
+    from .runtime_file_retention import (
+        gateway_terminal_packing_policy,
+        write_consumed_gateway_input_locked,
+    )
 
     policy = None
     try:

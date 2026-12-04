@@ -1089,7 +1089,7 @@ def _packed_terminal_bytes(paths, relative, deadline):
     directory, _, name = relative.rpartition("/")
     if directory not in ("responses", "requests/terminal") or not name.endswith(".json"):
         return None
-    from .gateway_terminal_segments import lookup_gateway_terminal_segment
+    from .runtime_file_retention import lookup_gateway_terminal_segment
     return lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
 
 
@@ -2044,8 +2044,7 @@ def _bundle_already_sealed(paths, locator, bundle, deadline):
 
 def _remove_sealed_bundle(paths, locator, bundle, before, *, deadline):
     from .io import gateway_lock_writers_drained, gateway_terminal_references_drained
-
-    from .gateway_terminal_segments import gateway_terminal_packing_policy
+    from .runtime_file_retention import gateway_terminal_packing_policy
 
     # 老车道仍可发表完整 bundle 和流；已启用新车道时由其统一决定原件删除时间。
     if gateway_terminal_packing_policy(paths) is not None:
