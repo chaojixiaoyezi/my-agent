@@ -774,3 +774,84 @@ def test_gateway_learning_repair_rotates_all_owners_in_stable_planner_order(monk
     offer(first)
     assert submitted == [first, second, third, first]
     assert list(supervisor._learning_repair_pending.values()) == [second]
+
+
+@pytest.mark.parametrize("scoped_history", [False, True])
+def test_gateway_history_backfill_does_not_hold_another_owner_dispatch(tmp_path, monkeypatch, scoped_history):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import nullcontext
+    from threading import Event
+
+    from agent_py_agent.agent.conversation import runtime
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
+    from agent_py_agent.agent.scheduler import history_index
+    from agent_py_agent.agent.scheduler.repository import SchedulerRunFinish
+    from agent_py_agent.cli import gateway_loops
+
+    class OwnerScheduler(SimpleNamespace):
+        pass
+
+    history_store, history_thread, repository = _setup(tmp_path / "history")
+    _create(repository, history_thread.thread_id, name="existing history")
+    historical, = repository.reserve_due_runs(now=1000)
+    claim = repository.claim_run(historical["run_id"], lease_seconds=30, now=1001)
+    repository.finish_run(claim["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=1002))
+    index = repository._history_index
+    index.path.unlink()
+    index._install()
+    assert not index.checkpoint().complete
+    unrelated_store, thread, unrelated_repo = _setup(tmp_path / "other")
+    _create(unrelated_repo, thread.thread_id, name="independent dispatch")
+    prepare = SchedulerService(unrelated_repo, conversation_store=unrelated_store)
+    with_history = OwnerScheduler(runtime=SimpleNamespace(agent=object()),
+                                  scheduler_service=SchedulerService(repository, conversation_store=history_store))
+    unrelated = OwnerScheduler(runtime=SimpleNamespace(agent=object()), scheduler_service=prepare)
+    supervisor = gateway_loops._BackgroundMainSupervisor.__new__(gateway_loops._BackgroundMainSupervisor)
+    supervisor._channels = None
+    supervisor._base_scheduler = unrelated if scoped_history else with_history
+    supervisor._base_agent = supervisor._base_scheduler.runtime.agent
+    scoped = with_history if scoped_history else unrelated
+    supervisor._owner_schedulers = {id(scoped.runtime.agent): scoped}
+    supervisor._owner_pool = SimpleNamespace(hard_agents=lambda: [scoped.runtime.agent],
+                                             pin=lambda agent, **kwargs: nullcontext(agent))
+    supervisor._shutdown_control = BackgroundShutdown()
+    supervisor._scheduler_history_work = None
+    supervisor._scheduler_history_pending = OrderedDict()
+    supervisor._scheduler_history_results = {}
+    schedulers = {item.runtime.agent: item for item in (with_history, unrelated)}
+    monkeypatch.setattr(gateway_loops, "_build_background_scheduler", lambda agent, _channels: schedulers[agent])
+    for agent in schedulers:
+        assert supervisor._new_owner_scheduler(agent) is schedulers[agent]
+    entered, release = Event(), Event()
+    snapshot = history_index._snapshot
+
+    def stalled_snapshot(path, **kwargs):
+        if path == index.source and not entered.is_set():
+            entered.set()
+            assert release.wait(5)
+        return snapshot(path, **kwargs)
+
+    monkeypatch.setattr(history_index, "_snapshot", stalled_snapshot)
+    with ThreadPoolExecutor(1) as worker:
+        monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: worker)
+        try:
+            with_history.scheduler_service.prepare_tick_slice(
+                now=1000, deadline=time.monotonic() + 1, limit=16, notify=lambda: None,
+            )
+            first = supervisor._scheduler_history_work[1]
+            assert entered.wait(3)
+            for _ in range(16):
+                prepare.prepare_tick_slice(now=1000, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+                pending = unrelated_store.wakes.pending()
+                if pending and unrelated_repo.get_active_run(pending[0].root_task_id)["wake_signal_id"]:
+                    break
+            wake, = unrelated_store.wakes.pending()
+            assert unrelated_repo.get_active_run(wake.root_task_id)["wake_signal_id"] == wake.wake_signal_id
+            assert supervisor._scheduler_history_work[1] is first and not first.done()
+        finally:
+            release.set()
+        assert first.result(5)["complete"]
+        assert supervisor._advance_scheduler_history_repair(with_history, time.monotonic() + 1)["complete"]
+    rows, errors = repository.history()
+    assert not errors and [row["run_id"] for row in rows] == [historical["run_id"]]

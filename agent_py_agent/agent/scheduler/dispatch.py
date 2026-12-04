@@ -120,9 +120,10 @@ class SchedulerTickProgress:
 
     def run(self, service, *, now, deadline, limit, notify):
         repo = service.repository
+        advance_history = getattr(service, "_gateway_history_repair", None) or repo._advance_history_index_slice
         operations = (
             ("asset", lambda page: repo.recover_pending_asset_batch()),
-            ("history", lambda page: repo._advance_history_index_slice(deadline=deadline)),
+            ("history", lambda page: advance_history(deadline=deadline)),
             ("waiting", lambda page: service.reconcile_waiting_runs(now=now, page=page)),
             ("cancel", lambda page: _retry_cancellations(service, page=page, retries=self.cancel_retries)),
             ("recover", lambda page: repo.recover_interrupted_executions(now=now, page=page)),
