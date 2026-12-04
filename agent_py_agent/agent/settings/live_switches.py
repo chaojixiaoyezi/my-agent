@@ -1,4 +1,4 @@
-"""按文件代次刷新已注册配置的热更新开关与自学习策略字段；不写配置、不授予写权限。"""
+"""按文件代次刷新已注册配置的热更新开关与策略字段；不写配置、不授予写权限。"""
 from __future__ import annotations
 
 import threading
@@ -50,12 +50,12 @@ def _same_live_value(left: object, right: object) -> bool:
     return type(left) is type(right) and left == right
 
 
-def live_switch_snapshot(config: object) -> dict[str, bool | int | str]:
+def live_switch_snapshot(config: object) -> dict[str, bool | int | float | str]:
     """提取配置对象上属于热刷新开关或策略的标量字段快照。"""
-    snapshot: dict[str, bool | int | str] = {}
+    snapshot: dict[str, bool | int | float | str] = {}
     for key in sorted(LIVE_CONFIG_KEYS):
         value = getattr(config, key, _MISSING)
-        if value is not _MISSING and type(value) in (bool, int, str):
+        if value is not _MISSING and type(value) in (bool, int, float, str):
             snapshot[key] = value
     return snapshot
 
@@ -123,7 +123,7 @@ class _FileConfigs:
 class _ConfigBinding:
     config: weakref.ReferenceType
     source: _FileConfigs
-    applied: dict[str, bool | int | str]
+    applied: dict[str, bool | int | float | str]
     guard_applied: dict[str, bool]
     raw_path: str | Path
     settled_revision: int | None = None

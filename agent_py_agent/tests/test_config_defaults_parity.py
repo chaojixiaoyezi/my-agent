@@ -26,8 +26,13 @@ from dataclasses import fields
 from pathlib import Path
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.settings import defaults as config_defaults
 from agent_py_agent.agent.settings.config import AgentConfig, load_config
+from agent_py_agent.agent.settings.config_io import load_simple_yaml
+from agent_py_agent.agent.settings.parameter_registry import parameter_registry
+from agent_py_agent.agent.settings.user_config_capability import EFFECT_IMMEDIATE
 
 _PACKAGED = Path(__file__).resolve().parents[1] / "config" / "agent_config.yaml"
 
@@ -68,6 +73,39 @@ def test_packaged_yaml_defaults_match_agent_config_dataclass(monkeypatch):
             f"shipped={getattr(shipped, item.name)!r} default={getattr(defaults, item.name)!r}")
 
 
+def test_conversation_status_wait_has_one_public_default_and_live_effect():
+    key = "gateway_conversation_status_wait_seconds"
+    spec = parameter_registry()[key]
+    assert load_simple_yaml(_PACKAGED)[key] == "10.0"
+    assert AgentConfig().gateway_conversation_status_wait_seconds == spec.default == 10.0
+    assert spec.value_type == "float"
+    assert spec.range == "0.1-25"
+    assert spec.effect == EFFECT_IMMEDIATE and spec.writable
+
+
+@pytest.mark.parametrize("value", ["0", "-1", "25.1", "invalid", "true", ".nan", ".inf"])
+def test_conversation_status_wait_invalid_yaml_falls_back_with_a_warning(tmp_path, value):
+    key = "gateway_conversation_status_wait_seconds"
+    path = tmp_path / "agent_config.yaml"
+    path.write_text(f"{key}: {value}\n", encoding="utf-8")
+    config = load_config(path)
+    assert config.gateway_conversation_status_wait_seconds == 10.0
+    assert any(key in warning for warning in config.config_warnings)
+
+
+@pytest.mark.parametrize("value", [0.1, 6.5, 25.0])
+def test_conversation_status_wait_preserves_valid_yaml_values(tmp_path, value):
+    path = tmp_path / "agent_config.yaml"
+    path.write_text(f"gateway_conversation_status_wait_seconds: {value}\n", encoding="utf-8")
+    assert load_config(path).gateway_conversation_status_wait_seconds == value
+
+
+@pytest.mark.parametrize("value", [0, -1, 25.1, True, "invalid", float("nan"), float("inf")])
+def test_conversation_status_wait_invalid_constructor_values_are_rejected(value):
+    with pytest.raises(ValueError, match="gateway_conversation_status_wait_seconds"):
+        AgentConfig(gateway_conversation_status_wait_seconds=value)
+
+
 def test_whitelist_reason_text_is_kept_in_sync_with_reality():
     """值级白名单的键必须都是 AgentConfig 真实字段，原因必须非空，防止名单烂掉。"""
     names = {item.name for item in fields(AgentConfig)}
@@ -78,7 +116,6 @@ def test_whitelist_reason_text_is_kept_in_sync_with_reality():
 # LLM: 旧键只供显式离线迁移，随包模板不再声明另一套模型/决策默认；删除无效控制不能只靠 reader 忽略。
 # 函数用途: 从实际随包 YAML 检查已迁出字段和已删除控制项的物理残留。
 def test_packaged_config_has_no_retired_model_decision_or_control_keys():
-    from agent_py_agent.agent.settings.config_io import load_simple_yaml
     from agent_py_agent.agent.settings.model_credentials import decision_config_fields
 
     model = {item.name for item in fields(AgentConfig) if item.metadata.get("model_projection", False)}

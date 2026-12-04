@@ -17,6 +17,7 @@ from ..common.capacity_profile import (
 from ..common.opaque_id import is_opaque_id
 from ..conversation.channels import supports_transcript_delivery
 from ..runtime_errors import DataCorruptionError
+from ..settings.defaults import DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 from ..settings.model_scope import active_thread_model_name
 from ..user_space.owner_resolver import OwnerIdentity
 from . import bounded_http_server, request_worker
@@ -26,7 +27,6 @@ from .control_service import (
     build_gateway_status_snapshot,
 )
 from .read_views import (
-    READ_VIEW_WRITE_WAIT_SECONDS,
     ReadView,
     directory_stamp,
     get_gateway_read_view,
@@ -38,9 +38,20 @@ from .request_worker import _admin_channel_identity_enabled_for_config, private_
 _VIEW_INIT_LOCK = threading.Lock()
 # 会话状态、通知与绑定读取视图的刷新间隔。
 _VIEW_INTERVAL_SECONDS = 2.0
-_FIRST_STATUS_WAIT_SECONDS = 1.0
+_FIRST_STATUS_WAIT_SECONDS = DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS
 _ACCEPTED_INPUT_REFERENCE_PREFIX = "input:"
 _STATUS_INPUT_POINT_READ_MAX_ENTRIES = 8
+
+
+def _status_wait_seconds(config: object) -> float:
+    from ..settings.live_switches import refresh_live_switches
+
+    try:
+        refresh_live_switches(config)
+    except (OSError, ValueError):
+        # 文件代次暂时无法采用时，继续使用已加载的等待预算。
+        pass
+    return getattr(config, "gateway_conversation_status_wait_seconds", _FIRST_STATUS_WAIT_SECONDS)
 
 
 def is_snapshot_conversation_control(command) -> bool:
@@ -376,7 +387,7 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
         # 首次原件探测可能把卷判为不可观察；原票据保留通道，恢复时按并发恢复工位决定是否逐连接重验。
         watch = _StatusWatch(key, entry, since, required, binding.version if binding is not None else None,
                              publication)
-        wait = READ_VIEW_WRITE_WAIT_SECONDS if required else _FIRST_STATUS_WAIT_SECONDS
+        wait = _status_wait_seconds(config)
         if defer(handler, body, owner_id=owner_key, scope_key=(key,), watch=watch, seconds=wait):
             return None
     return _snapshot_pending(write=bool(required), snapshot=snapshot)

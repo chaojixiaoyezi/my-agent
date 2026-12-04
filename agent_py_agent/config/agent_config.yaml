@@ -1439,6 +1439,9 @@ curator_daily_quota: 5000
 runner_role_limits: {}
 # 请求提交传输阶段的等待上限，单位秒，0.1..300；与 gateway_request_timeout 取较小值，不是结果等待超时，重启加载。
 gateway_submission_timeout_cap_seconds: 30.0
+# /status 查询等待会话状态快照的最长时间（秒），适用于冷启动首次查询和写入后查询，保存后热更新。
+# 可设 0.1 至 25.0 秒，低于飞书、TUI 和 CLI 的 30 秒客户端超时。
+gateway_conversation_status_wait_seconds: 10.0
 # 留存扫描和记忆整理读取会话历史时，每片最多处理的条目数，至少 1；重启加载。
 # 同时限制 Gateway 后台唤醒对账应用段每拍最多处理的候选任务数（游标跨拍续扫，每拍至少处理 1 个）。
 retention_scan_slice_entries: 128

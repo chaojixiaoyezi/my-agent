@@ -4,19 +4,22 @@ from __future__ import annotations
 from contextlib import nullcontext
 from dataclasses import replace
 from pathlib import Path
+from threading import Event
 
 import pytest
 
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft
 from agent_py_agent.agent.core import SimpleAgent
+from agent_py_agent.agent.gateway_parts import conversation_status_view
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
+from agent_py_agent.agent.settings import live_switches
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
 from agent_py_agent.agent.settings.model_scope import (
     ModelScopeDependencies,
     model_dependencies_scope,
 )
-from agent_py_agent.tests.test_conveyor_m21_turn_stop import _queued, _thread
+from agent_py_agent.tests.test_conveyor_m21_turn_stop import _post, _queued, _thread
 from agent_py_agent.tests.test_conveyor_m21_turn_stop import gateway as gateway
 from agent_py_agent.tests.test_conveyor_m23_client_stop import _control, _real_client
 from agent_py_agent.tests.test_model_profiles import add
@@ -89,3 +92,66 @@ def test_status_represents_broken_storage_without_fabricating_counts(gateway):
     assert result.status.durable_work is None
     assert result.status.subagent_total == 0
     assert "部分详情尚未核验。" in result.message
+
+
+@pytest.mark.parametrize("after_write", [False, True], ids=["cold", "after-write"])
+def test_feishu_private_status_defers_with_the_live_wait_budget(gateway, tmp_path, monkeypatch, after_write):
+    agent, _, server = gateway
+    config_path = tmp_path / "status.yaml"
+    config_path.write_text("model_backend: echo\n", encoding="utf-8")
+    config_clock = 0.0
+    monkeypatch.setattr(live_switches, "_monotonic", lambda: config_clock)
+    agent.config.config_path = str(config_path)
+    live_switches.register_live_config(agent.config)
+
+    build_snapshot = conversation_status_view.build_gateway_status_snapshot
+    defer_http_response = server.server.defer_http_response
+
+    def check_wait_budget(conversation_id, expected_seconds, *, edit_config=False):
+        nonlocal config_clock
+        body = {"conversation_id": conversation_id, "metadata": {"channel_chat_type": "p2p"}}
+        if after_write:
+            code, accepted = _post(gateway, "/ask", {
+                **body, "goal": "状态等待回归", "metadata": {**body["metadata"], "message_id": conversation_id},
+            })
+            assert code == 202 and accepted["request_id"], accepted
+
+        if edit_config:
+            config_path.write_text(
+                f"model_backend: echo\ngateway_conversation_status_wait_seconds: {expected_seconds}\n",
+                encoding="utf-8",
+            )
+            config_clock += live_switches.LIVE_CONFIG_MAX_STALENESS_SECONDS
+
+        release_build = Event()
+        observed = []
+
+        def wait_for_deferral(*args, **kwargs):
+            assert release_build.wait(5), "状态快照在移交连接前未被释放"
+            return build_snapshot(*args, **kwargs)
+
+        def record_deferral(handler, payload, *, watch, seconds, **kwargs):
+            observed.append((handler.headers["X-Channel"], payload["metadata"]["channel_chat_type"],
+                             watch.required, seconds))
+            try:
+                return defer_http_response(handler, payload, watch=watch, seconds=seconds, **kwargs)
+            finally:
+                release_build.set()
+
+        with monkeypatch.context() as patch:
+            patch.setattr(conversation_status_view, "build_gateway_status_snapshot", wait_for_deferral)
+            patch.setattr(server.server, "defer_http_response", record_deferral)
+            try:
+                code, status = _post(gateway, "/control", {**body, "command": "/status"})
+            finally:
+                release_build.set()
+
+        assert code == 200 and status["ok"], status
+        [(channel, chat_type, required, seconds)] = observed
+        assert (channel, chat_type) == ("feishu", "p2p")
+        assert required > 0 if after_write else required == 0
+        assert status["read_view"]["applied_seq"] >= required
+        assert seconds == expected_seconds
+
+    check_wait_budget("default-status-wait", 10.0)
+    check_wait_budget("updated-status-wait", 6.5, edit_config=True)

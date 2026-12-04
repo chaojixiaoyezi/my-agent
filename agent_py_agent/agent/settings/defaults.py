@@ -7,6 +7,8 @@ from functools import lru_cache
 from typing import Any
 
 DEFAULT_COMMAND_ACCESS_MODE = "workspace-write"
+# 会话状态等待快照覆盖本次查询所需写入代次的默认秒数。
+DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS = 10.0
 # 后台维护和留存通道单片可检查的默认条数。
 DEFAULT_RETENTION_SCAN_SLICE_ENTRIES = 128
 # 后台维护和留存通道单片可读的默认字节数。
@@ -157,6 +159,7 @@ def owner_agent_slot_count(config: Any) -> int:
 
 __all__ = [
     "DEFAULT_COMMAND_ACCESS_MODE",
+    "DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS",
     "DEFAULT_RETENTION_SCAN_SLICE_ENTRIES",
     "DEFAULT_RETENTION_SCAN_SLICE_BYTES",
     "DEFAULT_RETENTION_SCAN_SLICE_MS",

@@ -19,6 +19,7 @@ from agent_py_agent.agent.settings import live_switches as live
 from agent_py_agent.agent.settings import parameter_changes as changes
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.runtime_guard_config import runtime_guard_policy
+from agent_py_agent.agent.settings.user_config_capability import EFFECT_IMMEDIATE
 
 # D-5：带外编辑最迟 1 秒生效；测试按此上限断言，不依赖实现内部的软刷新点。
 _BOUND_SECONDS = 1.0
@@ -218,6 +219,34 @@ def test_in_process_write_is_visible_immediately_on_another_and_same_thread(tmp_
     assert seen == {"changed": frozenset(), "value": False}
     assert live.refresh_live_switches(config) == frozenset()
     assert stats == [], f"进程内写入后读者不应再 stat：{stats}"
+
+
+def test_conversation_status_wait_hot_applies_from_both_write_paths(tmp_path, clock):
+    key = "gateway_conversation_status_wait_seconds"
+    path, config = _config(tmp_path)
+    live.register_live_config(config)
+    paths = changes.WritePaths(path)
+    origin = changes.ChangeOrigin("model")
+
+    assert config.gateway_conversation_status_wait_seconds == 10.0
+    report = changes.set_parameter(key, 6.5, paths=paths, origin=origin)
+    assert report["ok"] and report["effect_when"] == EFFECT_IMMEDIATE, report
+    assert config.gateway_conversation_status_wait_seconds == 6.5
+
+    saved = path.read_bytes()
+    rejected = changes.set_parameter(key, 25.1, paths=paths, origin=origin)
+    assert rejected["ok"] is False and rejected["code"] == "PARAMETER_NOT_EFFECTIVE"
+    assert path.read_bytes() == saved
+    assert len(changes.parameter_history(user_path=path)) == 1
+
+    _write(path, f"{key}: 4.5\n")
+    clock.now += _BOUND_SECONDS
+    assert live.refresh_live_switches(config) == frozenset({key})
+    assert config.gateway_conversation_status_wait_seconds == 4.5
+
+    report = changes.reset_parameter(key, paths=paths, origin=origin)
+    assert report["ok"], report
+    assert config.gateway_conversation_status_wait_seconds == 10.0
 
 
 # LLM: 工作进程池按 create_worker_pool 深拷贝已登记的配置；拷贝不能因来源里的刷新锁、只读快照而失败，来源对象共享不复制，

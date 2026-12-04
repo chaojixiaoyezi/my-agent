@@ -61,6 +61,7 @@ from .config_sources import (
 )
 from .defaults import (
     DEFAULT_COMMAND_ACCESS_MODE,
+    DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS,
     DEFAULT_MODEL_MAX_TOKENS,
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
     DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
@@ -859,6 +860,16 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         },
     )
     gateway_submission_timeout_cap_seconds: float = field(default=30.0, metadata={"bounds": (0.1, 300.0)})
+    gateway_conversation_status_wait_seconds: float = field(
+        default=DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS,
+        kw_only=True,
+        metadata={
+            "bounds": (0.1, 25.0),
+            "effect": "immediate",
+            "live_policy": "runtime",
+            "catalog_range": True,
+        },
+    )
     background_report_settled_sample_entries: int = field(
         default=DEFAULT_BACKGROUND_REPORT_SETTLED_SAMPLE_ENTRIES,
         metadata={
