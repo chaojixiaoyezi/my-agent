@@ -374,7 +374,7 @@ class LocalStoreMaintenanceMixin:
         with _fts_rebuild_lock(self):
             with self._connection() as conn:
                 job = _fts_job(conn)
-                legacy_delta = job is not None and not _fts_pending_delta_schema(conn)
+                legacy_delta = job is not None and job["phase"] != "complete" and _fts_has_legacy_capture(conn)
             if job is None or (job['phase'] == 'complete' and start_new):
                 _fts_check_space(self)
                 if job is not None:
@@ -1875,6 +1875,18 @@ def _fts_pending_delta_schema(conn):
                         "AND name='maintenance_fts_delta_pending'").fetchone()
 
 
+def _fts_capture_matches(actual, expected):
+    return actual.keys() == expected.keys() and all(
+        _fts_sql_key(actual[name]) == _fts_sql_key(sql) for name, sql in expected.items()
+    )
+
+
+def _fts_has_legacy_capture(conn):
+    """只在 _fts_job 已核验的在途任务上识别旧捕获器。"""
+    return conn.execute("SELECT 1 FROM sqlite_master WHERE type='trigger' "
+                        "AND name='maintenance_fts_delta_note'").fetchone() is None
+
+
 # LLM: 坏DDL、缺表及捕获器漂移不允许静默接管，不丢弃旧job。
 # 函数用途: 核对维护布局和单槽持久任务。
 def _fts_job(conn):
@@ -1933,9 +1945,12 @@ def _fts_job(conn):
         expected_triggers = _fts_capture_sql(legacy=pending is None)
     actual = {row[0]: row[1] for row in conn.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'maintenance_fts_*'")}
-    if (actual.keys() != expected_triggers.keys()
-            or any(_fts_sql_key(actual[name]) != _fts_sql_key(sql) for name, sql in expected_triggers.items())):
-        raise _FtsRebuildDeferred('invalid fts rebuild job: capture triggers changed')
+    if not _fts_capture_matches(actual, expected_triggers):
+        # 完整的旧捕获器仍以原 delta 流为准。仅准许同名同结构的空去重表。
+        if (job['phase'] == 'complete' or pending is None
+                or not _fts_capture_matches(actual, _fts_capture_sql(legacy=True))
+                or conn.execute("SELECT 1 FROM maintenance_fts_delta_pending LIMIT 1").fetchone() is not None):
+            raise _FtsRebuildDeferred('invalid fts rebuild job: capture triggers changed')
     return job
 
 
@@ -2005,7 +2020,7 @@ def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_ro
                 changed=True, job_id=current_id, retired_markers=len(selected))
     changed = schema is not None or witness is not None
     if phase != "complete":
-        if schema is not None:
+        if schema is not None and not _fts_has_legacy_capture(conn):
             for name in _fts_capture_sql():
                 conn.execute("DROP TRIGGER " + name)
             for statement in _fts_capture_sql(legacy=True).values():
@@ -2032,7 +2047,7 @@ def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_ro
 def _fts_migrate_delta(store, expected):
     def operation(conn):
         job = _fts_job(conn)
-        if not _fts_same_job(job, expected):
+        if not _fts_same_job(job, expected) or not _fts_has_legacy_capture(conn):
             raise BlockingIOError('local_store_rebuild_snapshot_changed')
         state = _read_rebuild_state(conn)
         if _fts_pack(state) != job['state']:
@@ -2047,7 +2062,8 @@ def _fts_migrate_delta(store, expected):
                 raise _FtsRebuildDeferred('fts rebuild deferred: stored structure fence changed')
         if tuple(json.loads(job['identity'])) != _rebuild_db_identity(store.db_path):
             raise _FtsRebuildDeferred('fts rebuild deferred: database identity differs from stored job')
-        conn.execute(_FTS_DELTA_PENDING_SQL)
+        if _fts_pending_delta_schema(conn) is None:
+            conn.execute(_FTS_DELTA_PENDING_SQL)
         for name in _fts_capture_sql(legacy=True):
             conn.execute('DROP TRIGGER ' + name)
         for statement in _fts_capture_sql().values():
