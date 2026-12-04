@@ -63,12 +63,16 @@ def _original_output(event: Any) -> str:
         ReadToolOutputArtifactRequest,
         read_tool_output_artifact,
     )
+    from ...settings.defaults import config_value_or_default
     from ..run_task_workspace_writer import current_run_tool_output_archive_root
     ref = str(archive.get("scoped_call_id") or archive.get("call_id") or "")
     payload = read_tool_output_artifact(ReadToolOutputArtifactRequest(
         root=current_run_tool_output_archive_root(event.request.agent, event.request.params),
         artifact_ref=ref, max_chars=-1, run_id=str(event.call.run_id or ""),
         task_id=str(getattr(event.request.params, "task_id", "") or ""),
+        index_lookup_timeout_ms=int(config_value_or_default(
+            getattr(event.request.agent, "config", None), "tool_artifact_index_lookup_timeout_ms",
+        )),
     ))
     if not payload.get("ok"):
         raise ValueError("original display output unavailable")

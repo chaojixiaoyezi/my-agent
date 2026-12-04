@@ -1,3 +1,7 @@
+## 8420 工具归档索引回归
+
+- `agent_py_agent/tests/test_hotfix_8420_artifact.py` 覆盖并发追加水位、共享构建通知、前台索引预算和短引用查找边界。
+
 ## Stage 12 存储维护与隔离验收
 
 ```text

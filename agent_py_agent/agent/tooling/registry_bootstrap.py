@@ -86,6 +86,7 @@ def _register_filesystem_tools(registry: Any, params: Any) -> None:
             getattr(params, "artifact_root", None) or registry.workspace_root,
             artifact_read_budget_max_chars=params.artifact_read_budget_max_chars,
             default_read_chars=params.artifact_default_read_chars,
+            index_lookup_timeout_ms=getattr(getattr(params, "live_config", None), "tool_artifact_index_lookup_timeout_ms", None),
         )
     )
     registry.register(

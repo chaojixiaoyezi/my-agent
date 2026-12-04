@@ -8,13 +8,69 @@ from __future__ import annotations
 import json
 import os
 import re
+import time
 from collections.abc import Sequence
+from contextvars import ContextVar
 from pathlib import Path
 
 # owner 主工具索引旁封存段清单的叶名；JSON 内容但不以 .json 结尾，正文通道不会把它当包装候选。
 TOOL_OUTPUT_SEALED_MANIFEST_NAME = "index.sealed.manifest"
 # 封存段叶名：首末行 UTC 日期加序号，只允许这一种形状，清单里的其它名字一律拒绝。
 TOOL_OUTPUT_SEALED_SEGMENT_RE = re.compile(r"index\.sealed-\d{8}-\d{8}-\d{6}\.jsonl")
+# 前台目录清单的解析边界，与派生索引单次读取字节额度同量级。
+_TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES = 8 * 1024 * 1024
+TOOL_OUTPUT_INDEX_DEADLINE: ContextVar[float | None] = ContextVar("tool_output_index_deadline", default=None)
+
+
+class ToolOutputIndexLookupTimeout(Exception):
+    """索引发现或核验未在本次前台预算内完成。"""
+
+
+def check_tool_output_index_deadline() -> None:
+    deadline = TOOL_OUTPUT_INDEX_DEADLINE.get()
+    if deadline is not None and time.monotonic() >= deadline:
+        raise ToolOutputIndexLookupTimeout
+
+
+def _load_sealed_manifest(handle, *, bounded: bool):
+    if not bounded:
+        return json.loads(handle.read())
+    check_tool_output_index_deadline()
+    if os.fstat(handle.fileno()).st_size > _TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES:
+        raise ToolOutputIndexLookupTimeout
+    raw = handle.read(_TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES + 1)
+    if len(raw) > _TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES:
+        raise ToolOutputIndexLookupTimeout
+    check_tool_output_index_deadline()
+    payload = json.loads(raw)
+    check_tool_output_index_deadline()
+    return payload
+
+
+def _historical_tool_output_roots(namespace: Path):
+    check_tool_output_index_deadline()
+    try:
+        groups = os.scandir(namespace)
+    except OSError:
+        return
+    # 保留原两级通配及别名顺序，最终仍由调用方验证认证根和父目录。
+    with groups:
+        for group in groups:
+            check_tool_output_index_deadline()
+            try:
+                if not group.is_dir():
+                    continue
+                with os.scandir(group.path) as attempts:
+                    for attempt in attempts:
+                        check_tool_output_index_deadline()
+                        directory = Path(attempt.path) / "work" / "blobs" / "tool_outputs"
+                        try:
+                            directory.lstat()
+                        except OSError:
+                            continue
+                        yield directory
+            except OSError:
+                continue
 
 
 # LLM: Canonical writes always use the exact root's blobs directory; lookup expansion belongs
@@ -32,9 +88,7 @@ def tool_output_roots_for_lookup(root: str | Path) -> tuple[Path, ...]:
     base = Path(root)
     roots = [tool_output_root(base)]
     for namespace in ("runs", "tasks"):
-        archive_root = base / namespace
-        if archive_root.is_dir():
-            roots.extend(Path(str(item)) for item in sorted(archive_root.glob("*/*/work/blobs/tool_outputs")))
+        roots.extend(Path(str(item)) for item in sorted(_historical_tool_output_roots(base / namespace)))
     return _unique_paths(roots)
 
 
@@ -42,10 +96,12 @@ def tool_output_roots_for_lookup(root: str | Path) -> tuple[Path, ...]:
 #   隐式历史查找把 owner 主索引的封存段（清单登记、旧到新）排在主索引前，读者无需改动即可看到冷行；
 #   显式来源（回合标记/自动 Compact 窗口）只含原 index.jsonl，不展开封存段。
 # 函数用途: 显式来源只规范化去重；未提供来源的历史查找仍覆盖 owner 的全部原索引及其封存段。
-def tool_output_index_paths_for_lookup(root: str | Path, *, index_paths: Sequence[Path] | None = None) -> tuple[Path, ...]:
+def tool_output_index_paths_for_lookup(
+    root: str | Path, *, index_paths: Sequence[Path] | None = None, include_history: bool = True,
+) -> tuple[Path, ...]:
     if index_paths is not None:
         return tuple(dict.fromkeys(Path(path).expanduser().resolve(strict=False) for path in index_paths))
-    roots = tool_output_roots_for_lookup(root)
+    roots = tool_output_roots_for_lookup(root) if include_history else (tool_output_root(root),)
     sealed = sealed_tool_output_index_paths_in(roots[0]) if roots else ()
     return (*sealed, *(item / "index.jsonl" for item in roots))
 
@@ -59,7 +115,7 @@ def read_tool_output_index_manifest(directory: str | Path) -> dict | None:
         return None
     try:
         with os.fdopen(descriptor, "rb") as handle:
-            payload = json.loads(handle.read())
+            payload = _load_sealed_manifest(handle, bounded=TOOL_OUTPUT_INDEX_DEADLINE.get() is not None)
     except (OSError, ValueError):
         return None
     return payload if _manifest_shape_valid(payload) else None
@@ -138,6 +194,7 @@ def _unique_paths(paths: list[Path]) -> tuple[Path, ...]:
     unique: list[Path] = []
     seen: set[str] = set()
     for path in paths:
+        check_tool_output_index_deadline()
         try:
             resolved = path.expanduser().resolve(strict=False)
         except OSError:

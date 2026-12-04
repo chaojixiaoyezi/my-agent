@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1976,
+  "count": 1978,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4146,6 +4146,14 @@
       "unit": "",
       "category": "上限预算",
       "description": "页索引最多记录的分页点数；防止超长文件产生无界索引，超限时退化为顺序读取。"
+    },
+    {
+      "name": "_TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES",
+      "file": "agent_py_agent/agent/common/tool_output_paths.py",
+      "value": 8388608,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "前台目录清单的解析边界，与派生索引单次读取字节额度同量级。"
     },
     {
       "name": "DEFERRED_SCHEDULER_IDLE_GRACE_SECONDS",
@@ -11906,6 +11914,14 @@
       "unit": "毫秒",
       "category": "其它",
       "description": "后台维护和留存通道单片的默认墙钟预算，单位毫秒。"
+    },
+    {
+      "name": "DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 500,
+      "unit": "毫秒",
+      "category": "超时",
+      "description": "前台等待工具归档索引的默认预算，单位毫秒。"
     },
     {
       "name": "MODEL_OUTPUT_WINDOW_DIVISOR",

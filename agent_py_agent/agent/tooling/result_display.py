@@ -82,7 +82,11 @@ def workflow_result_display(action, data, *, ok, error_code=''):
 def artifact_read_display(payload):
     """只展示归档读取窗口和完整性，call_id 等机器引用留在原结果中。"""
     if payload.get('ok') is not True:
-        return {'kind': 'summary', 'summary': '归档读取失败：' + _text(payload.get('error_code'))}
+        return {
+            'kind': 'summary',
+            'summary': '归档读取失败：' + _text(payload.get('error_code')),
+            **{key: payload[key] for key in ('index_state', 'retry_after_ms') if key in payload},
+        }
     lines = [f"已读取归档：{payload.get('content_chars', 0)} 字符"]
     if payload.get('tool'):
         lines.append('来源工具：' + _text(payload['tool']))

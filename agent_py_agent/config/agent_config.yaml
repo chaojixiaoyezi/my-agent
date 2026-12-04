@@ -1146,6 +1146,8 @@ goal_continuation_idle_limit: 3
 # - 超了就暂时拒绝，等时间窗口滚过去自动恢复，防止模型反复整段读大输出把上下文和费用撑爆。
 # - 0 = 不限制。一般不用改；确实需要一次读很多归档正文时再调大。
 tool_artifact_read_budget_max_chars: 240000
+# 前台等待工具归档索引准备及定位的总预算，范围 1..5000 毫秒。超时返回可重试状态，重启 Gateway 生效。
+tool_artifact_index_lookup_timeout_ms: 500
 
 # 工具输出归档和工具调用解析预算：
 # - tool_output_externalize_min_chars: 工具输出达到多少字符或 UTF-8 bytes 后外置为 artifact；0 表示所有工具输出都外置。

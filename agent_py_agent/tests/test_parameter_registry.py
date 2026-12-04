@@ -491,11 +491,11 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 195}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 196}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 170
+    assert len(DEPLOYMENT_ONLY_KEYS) == 171
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 441
+    assert len(registry) == 442
     assert "tool_catalog_include_examples" not in parameter_registry()
     overlap = registry["scheduler_interval_overlap_policy"]
     assert (overlap.default, overlap.range, overlap.tier) == ("backlog", "backlog|skip|coalesce", "deployment")
@@ -677,6 +677,21 @@ def test_gateway_stop_late_proof_window_uses_deployment_seconds(tmp_path):
     for invalid in (-1, True):
         with pytest.raises(ValueError, match=key):
             AgentConfig(**{key: invalid})
+
+
+def test_tool_artifact_index_lookup_budget_uses_deployment_milliseconds(tmp_path):
+    key = "tool_artifact_index_lookup_timeout_ms"
+    bundled = Path(__file__).parents[1] / "config" / "agent_config.yaml"
+    spec = parameter_registry()[key]
+    assert running_value(spec, AgentConfig()) == running_value(spec, load_config(bundled)) == spec.default == 500
+    assert (spec.source, spec.tier, spec.effect, spec.unit) == ("agent", "deployment", "restart_gateway", "毫秒")
+    assert spec.description and spec.range and not spec.writable and not spec.user_editable
+
+    path = tmp_path / "agent_config.yaml"
+    path.write_text(f"{key}: 750\n", encoding="utf-8")
+    assert running_value(spec, load_config(path)) == 750
+    with pytest.raises(ValueError, match=key):
+        AgentConfig(**{key: 0})
 
 
 def test_gateway_worker_idle_retire_deployment_authority_and_restart(tmp_path):
