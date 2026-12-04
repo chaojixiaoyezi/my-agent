@@ -2250,7 +2250,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         pins.complete = complete
         for unit in self.units.values():
             if unit.pins is not None and unit.state == "valid":
-                pins.legacy_task_children.update(unit.pins.legacy_task_children)
+                pins.completed_task_children.update(unit.pins.completed_task_children)
         pins.held_task_ids = frozenset(self.context.policy.legal_hold_task_ids)
         state, deps = self.units.get(("curator_state",)), self.units.get(("curator_deps",))
         if (state is not None and deps is not None and deps.pins is not None
@@ -2862,17 +2862,16 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     pins.paths.add(path.parent.parent.resolve(strict=False))
                 yield from pins.collect_steps(row, path)
             updated = _timestamp(row.get("updated_at"))
-            if (policy.completed_task_days > 0 and status in TASK_TERMINAL_STATUSES
-                    and row.get("child_run_ids") in (None, []) and updated is not None):
+            if (policy.completed_task_days > 0 and status in TASK_TERMINAL_STATUSES and updated is not None):
                 if updated < self.now.timestamp() - policy.completed_task_days * _DAY_SECONDS:
-                    yield from self._legacy_task_children(pins, base)
+                    yield from self._completed_task_children(pins, base)
                 else:
                     external = True  # 下轮越过保留期限时要建立旧子树证明。
 
             yield 1
         return external
 
-    def _legacy_task_children(self, pins, base):
+    def _completed_task_children(self, pins, base):
         agents = base / "work/agents"
         generation = task_children_generation(base)
         children = set()
@@ -2892,8 +2891,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if child.name not in children:
                     return
         if task_children_generation(base) != generation:
-            raise _PinReadChanged(11, "legacy task children changed", str(agents))
-        pins.legacy_task_children[base] = (generation, frozenset(children))
+            raise _PinReadChanged(11, "completed task children changed", str(agents))
+        pins.completed_task_children[base] = (generation, frozenset(children))
 
     def _thread_unit(self, pins, path):
         for row in self._rows(path, required=True):
@@ -4119,15 +4118,13 @@ def task_children_generation(task_root: Path) -> tuple[int, ...] | None:
     return _file_identity(observed)
 
 
-def legacy_task_children_allow(pins, task_root, state, held=()) -> bool:
-    if state.get("child_run_ids") not in (None, []):
-        return True
-    evidence = pins.legacy_task_children.get(task_root)
+def completed_task_children_allow(pins, task_root, held=()) -> bool:
+    evidence = pins.completed_task_children.get(task_root)
     return evidence is not None and evidence[1].isdisjoint(pins.ids) and evidence[1].isdisjoint(held)
 
 
 def completed_task_tree_protected(state: dict, pinned_ids) -> bool:
-    """整树承载 parent state 已登记的子运行，不递归枚举子代理目录。"""
+    """核验父状态投影已登记的身份。规范子运行另由预算化扫描核验。"""
     children = state.get("child_run_ids", [])
     return (completed_task_run_pinned(state, pinned_ids) or not isinstance(children, list)
             or any(not isinstance(child, str) or not child.strip() or child in pinned_ids for child in children))
@@ -4174,7 +4171,7 @@ def _task_actions(
         # 引用未结清时无需读取整棵工作区正文，关联 scratch 扫描同样不候选此树。
         if (task_id in pins.ids or task_root.name in pins.ids
                 or completed_task_tree_protected(state, protected_run_ids)
-                or not legacy_task_children_allow(pins, task_root, state, held_task_ids)
+                or not completed_task_children_allow(pins, task_root, held_task_ids)
                 or pins.paths.overlaps(resolved_root)):
             continue
         destination = _trash_destination(
@@ -5646,7 +5643,7 @@ class _RetentionPins:
     home: Path
     paths: set[Path] = field(default_factory=set)
     ids: set[str] = field(default_factory=set)
-    legacy_task_children: dict[Path, tuple[tuple[int, ...] | None, frozenset[str]]] = field(default_factory=dict)
+    completed_task_children: dict[Path, tuple[tuple[int, ...] | None, frozenset[str]]] = field(default_factory=dict)
     held_task_ids: frozenset[str] = frozenset()
     complete: bool = True
     curator_complete: bool = True
@@ -5972,25 +5969,34 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
             return True
         payload = container / "payload"
         protected = pins.ids | pins.held_task_ids if pins.held_task_ids else pins.ids
-        if row.get("category") == "completed_task" and (pins.ids or pins.held_task_ids):
-            # 墓碑只指向原位置。引用在搬移后新增时，从当前容器内核对原运行身份。
-            raw = read_bytes_beneath(container, ("payload", "work", "state.json"),
-                                     max_bytes=STORAGE_LANE_SLICE_BYTES)
-            task = json.loads(raw) if raw is not None else None
-            if not isinstance(task, dict):
-                raise ValueError("completed task trash authority is unreadable")
-            if task.get("task_id") in protected or completed_task_tree_protected(task, protected):
-                return True
-            if task.get("child_run_ids") in (None, []):
-                proof = row.get("workspace_identity")
-                if isinstance(proof, dict):
-                    children = proof.get("legacy_children")
-                    if (not isinstance(children, list)
+        if row.get("category") == "completed_task":
+            proof = row.get("workspace_identity")
+            proved = isinstance(proof, dict) and proof.get("schema") == "completed-task-children.v1"
+            if proved:
+                identities = proof.get("ids")
+                if ("agents_generation" not in proof or not isinstance(identities, list) or not identities
+                        or any(not isinstance(identity, str) or not identity for identity in identities)
+                        or not protected.isdisjoint(identities)):
+                    return True
+                if payload.exists():
+                    generation = task_children_generation(payload)
+                    if proof.get("agents_generation") != (list(generation) if generation is not None else None):
+                        return True
+            if payload.exists() or not proved:
+                raw = read_bytes_beneath(container, ("payload", "work", "state.json"),
+                                         max_bytes=STORAGE_LANE_SLICE_BYTES)
+                task = json.loads(raw) if raw is not None else None
+                if not isinstance(task, dict):
+                    raise ValueError("completed task trash authority is unreadable")
+                if task.get("task_id") in protected or completed_task_tree_protected(task, protected):
+                    return True
+                if not proved and task_children_generation(payload) is not None:
+                    # 旧证明只在空投影时写入，不能覆盖非空但不完整的历史投影。
+                    children = proof.get("legacy_children") if isinstance(proof, dict) else None
+                    if (task.get("child_run_ids") not in (None, []) or not isinstance(children, list)
                             or any(not isinstance(child, str) or not child for child in children)
                             or not protected.isdisjoint(children)):
                         return True
-                elif task_children_generation(payload) is not None:
-                    return True
         if row.get("category") in {"tool_output", "subagent_scratch"}:
             source = Path(original)
             paths = subagent_scratch_paths(pins.home, source)

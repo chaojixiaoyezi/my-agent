@@ -76,6 +76,7 @@ from .retention_scan import (
     _trash_transaction_pending,
     _WakeFamilyIndex,
     _walk_files,
+    completed_task_children_allow,
     completed_task_run_pinned,
     completed_task_tree_protected,
     conversation_extraction_proof_current,
@@ -83,7 +84,6 @@ from .retention_scan import (
     current_retention_pins,
     current_tool_manifest_references,
     file_fingerprint,
-    legacy_task_children_allow,
     paths_fingerprint,
     read_live_extraction_switch,
     runtime_terminal,
@@ -737,7 +737,8 @@ def _trash_tree(
             or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path))):
         return replace(action, status="state_changed")
     with ExitStack() as locks:
-        legacy_children = None
+        completed_children = None
+        completed_ids = None
         scratch_paths = None
         if action.category == "completed_task":
             try:
@@ -747,10 +748,13 @@ def _trash_tree(
             if task_pins is None or not _authority_still_eligible(action, completed_task_pinned_ids=pinned_ids):
                 return replace(action, status="state_changed")
             row = read_json_object_report(action.authority_path, context="memory_retention.task_commit").payload
-            if not row or not legacy_task_children_allow(task_pins, action.path, row):
+            if not row or not completed_task_children_allow(task_pins, action.path, task_pins.held_task_ids):
                 return replace(action, status="state_changed")
-            if row.get("child_run_ids") in (None, []):
-                legacy_children = task_pins.legacy_task_children[action.path]
+            completed_children = task_pins.completed_task_children[action.path]
+            completed_ids = set(completed_children[1])
+            completed_ids.update(row.get("child_run_ids", ()))
+            completed_ids.update(value.strip() for name in ("task_id", "run_id", "primary_run_id")
+                                 if isinstance(value := row.get(name), str) and value.strip())
         if action.category == "subagent_scratch":
             state_paths = _subagent_scratch_state_paths(home, action)
             if state_paths is None:
@@ -785,17 +789,21 @@ def _trash_tree(
                 return replace(action, status="state_changed")
         workspace_identity = (subagent_scratch_trash_identity(Path(home.owner_home_dir), scratch_paths)
                               if scratch_paths is not None else None)
-        if legacy_children is not None:
-            workspace_identity = {"legacy_children": sorted(legacy_children[1])}
+        if completed_children is not None:
+            workspace_identity = {
+                "schema": "completed-task-children.v1",
+                "ids": sorted(completed_ids),
+                "agents_generation": list(completed_children[0]) if completed_children[0] is not None else None,
+            }
         destination = _validated_destination(home, action)
         payload = destination / "payload"
         _begin_trash(destination, action=action, payload=payload, now=now)
         moved = []
         try:
-            if legacy_children is not None:
+            if completed_children is not None:
                 moved_current = _workspace_pin_move(
                     Path(home.owner_home_dir), workspace_revision, action.path, payload,
-                    confirm=lambda: task_children_generation(action.path) == legacy_children[0],
+                    confirm=lambda: task_children_generation(action.path) == completed_children[0],
                 )
             else:
                 moved_current = _workspace_pin_move(Path(home.owner_home_dir), workspace_revision, action.path, payload)
@@ -967,7 +975,10 @@ def _delete_tree(action: MemoryRetentionAction, *, home=None, pins=None, config=
             locks.enter_context(quiesce_transcript_derived(archived))
             if not _authority_still_eligible(action):
                 return replace(action, status="state_changed")
-        if tombstone.payload.get("category") in {"subagent_scratch", "tool_output"}:
+        completed_proof = tombstone.payload.get("workspace_identity")
+        if (tombstone.payload.get("category") in {"subagent_scratch", "tool_output"}
+                or tombstone.payload.get("category") == "completed_task"
+                and isinstance(completed_proof, dict) and completed_proof.get("schema") == "completed-task-children.v1"):
             owner = Path(home.owner_home_dir)
             payload = action.path / "payload"
             detached = action.path / _TRASH_PURGE_PAYLOAD

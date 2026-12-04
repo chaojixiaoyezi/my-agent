@@ -1293,7 +1293,9 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
     *((category, phase, False) for category in ("completed_task", "tool_output", "subagent_scratch")
       for phase in ("workspace", "purge")),
     ("subagent_scratch", "resume_purge", False),
-    *(("completed_task", phase, feishu) for phase in ("legacy_workspace", "legacy_purge", "parent_resumes")
+    *(("completed_task", phase, feishu)
+      for phase in ("legacy_workspace", "legacy_purge", "legacy_sibling_workspace", "legacy_sibling_purge",
+                    "parent_resumes", "late_purge")
       for feishu in (False, True)),
     *((category, "parent_retired", feishu) for category in ("subagent_scratch", "tool_output")
       for feishu in (False, True)),
@@ -1333,7 +1335,7 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
         service = MemoryRetentionService(home_paths=home, candidates=candidates)
     manager = tmp_path / "manager"
     task = home.owner_tasks_dir / "2025-01-01" / "workspace"
-    parent_id, child_id = "parent-task", "retained-child"
+    parent_id, child_id = "parent-task", "zz-retained-child"
     old = NOW.timestamp() - (500 if category == "completed_task" else 90) * 86400
     old_iso = datetime.fromtimestamp(old, UTC).isoformat()
     monkeypatch.setattr(run_workspace, "time", SimpleNamespace(time=lambda: old))
@@ -1358,6 +1360,16 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     if phase.startswith("legacy_"):
         del parent_state["child_run_ids"]
         parent.state_json.write_text(json.dumps(parent_state))
+    if phase.startswith("legacy_sibling_"):
+        sibling_id = "newly-registered-sibling"
+        sibling = replace(child, id=sibling_id, agent_run_workspace_dir=str(child_root.with_name(sibling_id)))
+        ensure_subagent_task_workspace(workspace=manager, task=sibling)
+        write_agent_run_state(build_agent_run_state(sibling))
+        assert json.loads(parent.state_json.read_text())["child_run_ids"] == [sibling_id]
+        for index in range(132):
+            run_id = f"paged-child-{index:03d}"
+            other = replace(child, id=run_id, agent_run_workspace_dir=str(child_root.with_name(run_id)))
+            write_agent_run_state(build_agent_run_state(other))
     scratch = child_root / ("artifacts/tool_outputs" if category == "tool_output" else "inbox")
     member = old_file(scratch / "original.txt", "preserve")
     source = task if category == "completed_task" else scratch
@@ -1380,14 +1392,23 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     _after_hot_quiet(monkeypatch)
     original = _complete_plan(service, now=NOW)
     action = next(action for action in original.actions if action.category == category and action.path == source)
-    if phase in {"workspace", "late_move", "legacy_workspace", "parent_resumes"}:
+    if phase in {"workspace", "late_move", "legacy_workspace", "legacy_sibling_workspace", "parent_resumes"}:
         now = NOW
         current_payload = member
     else:
         moved = execute_retention_plan(home=home, candidates=candidates,
                                       plan=replace(original, actions=(action,)), now=NOW).actions[0]
         assert moved.status == "trashed" and moved.destination is not None
-        now = NOW + timedelta(days=400 if phase == "parent_retired" else 90)
+        now = NOW + timedelta(days=400 if phase == "parent_retired" else 31 if phase == "legacy_sibling_purge" else 90)
+        if phase == "legacy_sibling_purge":
+            tombstone = moved.destination / "tombstone.json"
+            committed = tombstone.read_text()
+            legacy = json.loads(committed)
+            proof = legacy.pop("workspace_identity")
+            assert {child_id, sibling_id} <= set(proof["ids"])
+            tombstone.write_text(json.dumps(legacy))
+            assert all(item.path != moved.destination for item in _complete_plan(service, now=now).actions)
+            tombstone.write_text(committed)
         if phase == "parent_retired":
             retirement = _complete_plan(service, now=now)
             task_action = next(item for item in retirement.actions
@@ -1495,7 +1516,7 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
                                    plan=replace(original, actions=(action,)), now=now)
     assert replay.actions[0].status == "state_changed"
     assert current_payload.read_text() == "preserve"
-    if phase == "parent_retired":
+    if phase in {"parent_retired", "legacy_sibling_purge"}:
         ensure_subagent_task_workspace(workspace=manager, task=holder)
         purged = _complete_apply(service, now=now)
         assert any(item.path == action.path and item.status == "deleted" for item in purged.actions)
