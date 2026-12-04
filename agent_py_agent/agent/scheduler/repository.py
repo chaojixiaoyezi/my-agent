@@ -1013,7 +1013,15 @@ class _SchedulerReservationOperations:
             if (job_id, rule_id) in active_rules if rule_id else job_id in active_jobs:
                 continue
             scheduled_for = float(job["next_run_at"])
-            lateness = max(0.0, current - scheduled_for)
+            coalesced = dict(job.get("coalesced_occurrences") or {})
+            occurrence = coalesced.pop(rule_id, None)
+            grace_start = scheduled_for
+            if (isinstance(occurrence, dict) and occurrence.get("scheduled_for") == scheduled_for
+                    and occurrence.get("definition_generation") == definition_generation(job)):
+                released = occurrence.get("released_at")
+                if type(released) in (int, float) and scheduled_for <= released <= current:
+                    grace_start = released
+            lateness = max(0.0, current - grace_start)
             if lateness > int(job["misfire_grace_seconds"]) and normalize_policy(job.get("policy"))["misfire"] == "skip":
                 skipped.append(_terminal_misfire_run(job, scheduled_for=scheduled_for, now=current))
                 view = _advance_after_misfire(job, current)
@@ -1029,6 +1037,10 @@ class _SchedulerReservationOperations:
                     active_jobs.add(job_id)
                     active_rules.add((job_id, rule_id))
                     reserved.append(run)
+            if "coalesced_occurrences" in job:
+                view.pop("coalesced_occurrences", None)
+                if coalesced:
+                    view["coalesced_occurrences"] = coalesced
             store["jobs"][job_id] = merge_rule_view(store["jobs"][job_id], view)
             if len(reserved) + len(skipped) >= max_selected:
                 break
@@ -4307,7 +4319,14 @@ def _job_after_run(
     if (overlap_policy in {"skip", "coalesce"} and updated["status"] == "active"
             and schedule["kind"] == "every" and 0 < started <= next_run <= now):
         next_slot = float(compute_next_run(schedule, after=now))
-        updated["next_run_at"] = next_slot if overlap_policy == "skip" else next_slot - int(schedule["every_seconds"])
+        updated["next_run_at"] = next_slot
+        if overlap_policy == "coalesce":
+            slot = next_slot - int(schedule["every_seconds"])
+            updated["next_run_at"] = slot
+            # 周期身份沿原时刻保留，派发宽限从单飞车道实际释放后开始。
+            updated["coalesced_occurrences"] = {**(job.get("coalesced_occurrences") or {}),
+                str(job.get("rule_id") or ""): {"scheduled_for": slot, "released_at": now,
+                                                "definition_generation": definition_generation(job)}}
     observation = run.get("precheck_observation") or {}
     if (run.get("status") == "done" and observation.get("status") == "changed"
             and run.get("precheck") == job.get("precheck")):

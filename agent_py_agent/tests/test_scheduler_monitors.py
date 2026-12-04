@@ -51,6 +51,27 @@ def test_rules_independent_claim_counts_and_restart(tmp_path):
     assert restarted.get_job(job['job_id'])['rules'][1]['result']['value'] == {'alive': True}
 
 
+def test_coalesced_monitor_rules_keep_independent_occurrences_after_restart(tmp_path):
+    repo = _repo(tmp_path)
+    _job, request = _create(repo)
+    repo.interval_overlap_policy_provider = lambda: "coalesce"
+    rules = [dict(rule, schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"})
+             for rule in request.rules[:2]]
+    job, _ = repo.create_job(replace(request, name="overlapping rules", rules=rules, source_request_id="coalesced"))
+    active = [row for row in repo.reserve_due_runs(now=1000) if row["job_id"] == job["job_id"]]
+    assert {row["rule_id"] for row in active} == {"rule1", "rule2"}
+    for row in active:
+        claim = repo.claim_run(row["run_id"], lease_seconds=1800, now=1001)
+        repo.mark_run_running(row["run_id"], claim["claim_id"], now=1001)
+        repo.finish_run(row["run_id"], claim["claim_id"], SchedulerRunFinish(status="done", now=2750))
+
+    restarted = _repo(tmp_path)
+    coalesced = [row for row in restarted.reserve_due_runs(now=2751) if row["job_id"] == job["job_id"]]
+    assert {(row["rule_id"], row["scheduled_for"]) for row in coalesced} == {("rule1", 2200), ("rule2", 2200)}
+    assert "coalesced_occurrences" not in restarted.get_job(job["job_id"])
+    assert restarted.reserve_due_runs(now=2752) == []
+
+
 def test_paused_and_updates_keep_frozen_run(tmp_path):
     repo = _repo(tmp_path)
     job, req = _create(repo)

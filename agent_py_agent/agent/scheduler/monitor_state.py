@@ -113,6 +113,13 @@ def sync_definition_generations(job, previous=None, *, retire=False, installatio
             rule.pop('definition_generation', None)
         else:
             rule['definition_generation'] = generation
+    coalesced = result.get('coalesced_occurrences')
+    if isinstance(coalesced, dict):
+        retained = {key: receipt for key, receipt in coalesced.items() if key in active_keys}
+        if retained:
+            result['coalesced_occurrences'] = retained
+        else:
+            result.pop('coalesced_occurrences', None)
     if retired:
         result['definition_generation_tombstones'] = retired
     else:
@@ -326,6 +333,17 @@ def merge_rule_view(job, view):
             rule.update({k: deepcopy(v) for k, v in view.items() if k in _RUNTIME_FIELDS})
             if view['status'] == 'paused' and job['status'] == 'active':
                 rule['enabled'] = False
+    # 回写当前规则的补跑责任，保留同批其他规则已提交的状态。
+    if 'coalesced_occurrences' in result or 'coalesced_occurrences' in view:
+        coalesced = result.pop('coalesced_occurrences', {})
+        key = view['rule_id']
+        receipt = view.get('coalesced_occurrences', {}).get(key)
+        if receipt is None:
+            coalesced.pop(key, None)
+        else:
+            coalesced[key] = deepcopy(receipt)
+        if coalesced:
+            result['coalesced_occurrences'] = coalesced
     result.update(version=int(job['version']) + 1, updated_at=view['updated_at'])
     return _project(result)
 

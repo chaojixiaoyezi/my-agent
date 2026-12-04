@@ -6,7 +6,7 @@ import pytest
 from test_scheduler_service import _create, _setup
 
 from agent_py_agent.agent.conversation.task_follow_up import FollowUpFacts
-from agent_py_agent.agent.scheduler.repository import SchedulerRepository
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.service import SchedulerService
 
 
@@ -36,10 +36,21 @@ def test_recover_published_wake_before_durable_attachment(tmp_path, monkeypatch)
     assert service.claim_wake(pending, now=1003).claim is not None
 
 
-@pytest.mark.parametrize(("policy", "expected"), [("backlog", 1600), ("skip", 2800), ("coalesce", 2200)])
-def test_interval_overlap_policy_is_applied_in_terminal_commit(tmp_path, policy, expected):
+@pytest.mark.parametrize(("policy", "expected", "resume_at", "expected_wake", "next_slot"), [
+    ("backlog", 1600, 2751, False, 2800),
+    ("skip", 2800, 2751, False, 2800),
+    ("coalesce", 2200, 2751, True, 2800),
+    ("coalesce", 2200, 3051, False, 3400),
+])
+def test_interval_overlap_policy_is_applied_in_terminal_commit(tmp_path, policy, expected, resume_at,
+                                                               expected_wake, next_slot):
     store, thread, repository = _setup(tmp_path)
-    job = _create(repository, thread.thread_id, name="periodic singleflight")
+    job, _ = repository.create_job(SchedulerJobCreateRequest(
+        name="periodic singleflight", prompt="run periodic task", thread_id=thread.thread_id,
+        source_task_id="", source_request_id="singleflight overlap", now=900,
+        schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"},
+    ))
+    assert job["misfire_grace_seconds"] == 300
     config = SimpleNamespace(scheduler_interval_overlap_policy=policy)
     service = SchedulerService(repository, conversation_store=store, cancel_retry_config_provider=lambda: config)
     service.enqueue_ready_runs(now=1000)
@@ -47,9 +58,25 @@ def test_interval_overlap_policy_is_applied_in_terminal_commit(tmp_path, policy,
     claim = service.claim_wake(wake, now=1001).claim
     repository.mark_run_running(claim.run_id, claim.claim_id, now=1001)
 
-    assert service.enqueue_ready_runs(now=2210) == []
-    service.finish(claim, status="done", now=2210)
+    assert service.enqueue_ready_runs(now=2750) == []
+    service.finish(claim, status="done", now=2750)
     assert repository.get_job(job["job_id"])["next_run_at"] == expected
+
+    restarted = SchedulerRepository(repository.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    service = SchedulerService(restarted, conversation_store=store, cancel_retry_config_provider=lambda: config)
+    wake_ids = service.enqueue_ready_runs(now=resume_at)
+    if expected_wake:
+        wake_id, = wake_ids
+        pending, = [signal for signal in store.wakes.pending() if signal.wake_signal_id == wake_id]
+        run = restarted.get_active_run(pending.root_task_id)
+        assert run["scheduled_for"] == 2200 and run["wake_signal_id"] == wake_id
+    else:
+        assert wake_ids == []
+    before = {signal.wake_signal_id for signal in store.wakes.pending()}
+    assert set(service.enqueue_ready_runs(now=resume_at + 1)) <= set(wake_ids)
+    assert {signal.wake_signal_id for signal in store.wakes.pending()} == before
+    current = restarted.get_job(job["job_id"])
+    assert current["next_run_at"] == next_slot and "coalesced_occurrences" not in current
 
 
 def test_deleted_waiting_requires_repeated_positive_absence(tmp_path, monkeypatch):
