@@ -10,6 +10,7 @@ from pathlib import Path
 from ..gateway_parts.recovery_pending_index import private_projection_connection
 
 logger = logging.getLogger(__name__)
+INGRESS_PENDING_AUTH = "pending_auth"
 
 
 def ingress_lane(record) -> tuple[str, bool]:
@@ -26,6 +27,10 @@ def ingress_due_at(record) -> float:
                record.claim_expires_at if record.claim_owner else 0.0)
 
 
+class IngressAuthCoverageError(RuntimeError):
+    pass
+
+
 # LLM: 每个 spool 独立建库，不缓存正文或长期持有 SQLite 连接。
 # 类用途: 管理有界候选查询、写前责任标记和可重放的维护位置。
 class IngressIndex:
@@ -39,6 +44,10 @@ class IngressIndex:
     # LLM: 规范入站文件仍负责去重与责任，重装投影只恢复legacy标记供原有界维护重投影。
     # 函数用途: 在当前连接安装原入站DDL及旧源覆盖标记。
     def _install(self, db, *, legacy):
+        tables = {row[0] for row in db.execute("SELECT name FROM sqlite_master WHERE type='table'")}
+        had_auth_coverage = "meta" in tables and db.execute(
+            "SELECT 1 FROM meta WHERE key = 'auth_coverage'",
+        ).fetchone() is not None
         db.executescript("""
                 CREATE TABLE IF NOT EXISTS ingress (
                     ingress_id TEXT PRIMARY KEY, state TEXT NOT NULL,
@@ -56,11 +65,28 @@ class IngressIndex:
                 CREATE TABLE IF NOT EXISTS ingress_lane_heads (
                     scope TEXT PRIMARY KEY, ingress_id TEXT NOT NULL, urgent INTEGER NOT NULL, due_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS ingress_lane_due ON ingress_lane_heads(urgent, due_at, ingress_id);
+                CREATE TABLE IF NOT EXISTS ingress_auth (
+                    ingress_id TEXT PRIMARY KEY, channel TEXT NOT NULL, user_id TEXT NOT NULL, created_at REAL NOT NULL);
+                CREATE INDEX IF NOT EXISTS ingress_auth_scope ON ingress_auth(channel, user_id, created_at, ingress_id);
                 CREATE TABLE IF NOT EXISTS intents (ingress_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS quarantine (name TEXT PRIMARY KEY, expires_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS quarantine_expires ON quarantine(expires_at, name);
         """)
+        if "ingress_auth" not in tables or not had_auth_coverage:
+            try:
+                records = (self.path.parent / "records").stat()
+                stamp = f"{records.st_dev}:{records.st_ino}:{records.st_mtime_ns}"
+            except FileNotFoundError:
+                stamp = None
+            intact_legacy = stamp is not None and "ingress_auth" not in tables and not had_auth_coverage and db.execute(
+                "SELECT value FROM meta WHERE key = 'dir_records'",
+            ).fetchone() == (stamp,)
+            db.execute("INSERT OR REPLACE INTO meta VALUES ('auth_coverage', ?)",
+                       ("0" if legacy and not intact_legacy else "1",))
+            if legacy and not intact_legacy:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('cookie_records','')")
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('scan_after_records','0')")
         db.execute("INSERT OR IGNORE INTO meta VALUES ('legacy', ?)", ("1" if legacy else "0",))
         correlation_new = db.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='ingress_correlation'").fetchone() is None
         # 独立的同库查找投影从空表建索引，避免升级时扫描整张历史 ingress 表。
@@ -94,11 +120,68 @@ class IngressIndex:
         with self.connect() as db:
             db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (ingress_id,))
 
+    def reserve_auth(self, record, limits: tuple[int, int]) -> bool:
+        per_user, total = limits
+        with self.connect() as db:
+            if db.execute("SELECT value FROM meta WHERE key = 'auth_coverage'").fetchone() != ("1",):
+                raise IngressAuthCoverageError("pending authentication projection is being rebuilt")
+            # 预留与 intent 一起提交，崩溃后的修复只能按规范文件确认或释放容量。
+            already_reserved = db.execute("SELECT 1 FROM ingress_auth WHERE ingress_id = ?",
+                                          (record.ingress_id,)).fetchone()
+            if not already_reserved:
+                scoped = db.execute("SELECT 1 FROM ingress_auth WHERE channel = ? AND user_id = ? LIMIT 1 OFFSET ?",
+                                    (record.channel, record.user_id, per_user - 1)).fetchone()
+                full = db.execute("SELECT 1 FROM ingress_auth LIMIT 1 OFFSET ?", (total - 1,)).fetchone()
+                if scoped or full:
+                    return False
+                self._upsert_auth(db, record)
+            db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (record.ingress_id,))
+            return True
+
+    @staticmethod
+    def _upsert_auth(db, record) -> None:
+        db.execute("INSERT OR REPLACE INTO ingress_auth VALUES (?, ?, ?, ?)",
+                   (record.ingress_id, record.channel, record.user_id, record.created_at))
+
+    def auth_keys(self, channel: str, user_id: str, *, limit: int) -> list[str]:
+        with private_projection_connection(self.path, read_only=True) as db:
+            return [row[0] for row in db.execute(
+                "SELECT ingress_id FROM ingress_auth WHERE channel = ? AND user_id = ? "
+                "ORDER BY created_at, ingress_id LIMIT ?", (channel, user_id, limit),
+            )]
+
+    def auth_users(self, channel: str, *, limit: int) -> list[str]:
+        key = f"auth_cursor:{channel}"
+        with self.connect() as db:
+            row = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
+            cursor = row[0] if row else ""
+            users = [item[0] for item in db.execute(
+                "SELECT DISTINCT user_id FROM ingress_auth WHERE channel = ? AND user_id > ? "
+                "ORDER BY user_id LIMIT ?", (channel, cursor, limit),
+            )]
+            next_cursor = users[-1] if len(users) == limit else ""
+            if next_cursor != cursor:
+                db.execute("INSERT OR REPLACE INTO meta VALUES (?, ?)", (key, next_cursor))
+        return users
+
+    def auth_projection_needs_sync(self, ingress_id: str, *, awaiting_auth: bool) -> bool:
+        with private_projection_connection(self.path, read_only=True) as db:
+            indexed, has_intent = db.execute(
+                "SELECT EXISTS(SELECT 1 FROM ingress_auth WHERE ingress_id = ?), "
+                "EXISTS(SELECT 1 FROM intents WHERE ingress_id = ?)", (ingress_id, ingress_id),
+            ).fetchone()
+            return (awaiting_auth and (not indexed or has_intent)) or (indexed and has_intent)
+
     # LLM: 只能在持有同一规范路径锁并核读当前文件后调用，不允许旧投影覆盖新 CAS。
     # 函数用途: 发布规范行的查找字段，并在同一事务确认责任标记。
     def settle(self, ingress_id: str, record, *, unreadable: bool = False) -> None:
         with self.connect() as db:
-            if record is None:
+            awaiting_auth = record is not None and record.state == INGRESS_PENDING_AUTH
+            if awaiting_auth:
+                self._upsert_auth(db, record)
+            elif not unreadable:
+                db.execute("DELETE FROM ingress_auth WHERE ingress_id = ?", (ingress_id,))
+            if record is None or awaiting_auth:
                 db.execute("DELETE FROM ingress WHERE ingress_id = ?", (ingress_id,))
                 db.execute("DELETE FROM ingress_correlation WHERE ingress_id = ?", (ingress_id,))
             else:
@@ -114,7 +197,7 @@ class IngressIndex:
                 db.execute("INSERT OR REPLACE INTO ingress_correlation(ingress_id,owner_id,message_ref,request_id,request_ref,target_turn_id) VALUES (?,?,?,?,?,?)",
                     (ingress_id, record.owner_id, provider_message_reference(record.provider_message_id), request_id,
                      provider_message_reference(request_id), str(submission.get('target_turn_id') or '')))
-            self._settle_lane(db, ingress_id, record)
+            self._settle_lane(db, ingress_id, None if awaiting_auth else record)
             if unreadable:
                 db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (ingress_id,))
             else:
@@ -174,9 +257,10 @@ class IngressIndex:
 
     # LLM: keyset 位置保存在库内；坏记录不会永久挡住字典序靠后的责任。
     # 函数用途: 轮转领取固定数量的审计行或未决 intent。
-    def audit_ids(self, *, intents: bool = False, limit: int = 128) -> list[str]:
-        table = "intents" if intents else "ingress"
-        key = "intent_cursor" if intents else "audit_cursor"
+    def audit_ids(self, *, intents: bool = False, auth: bool = False, limit: int = 128) -> list[str]:
+        table, key = ("intents", "intent_cursor") if intents else (
+            ("ingress_auth", "auth_audit_cursor") if auth else ("ingress", "audit_cursor")
+        )
         with self.connect() as db:
             found = db.execute("SELECT value FROM meta WHERE key = ?", (key,)).fetchone()
             cursor = found[0] if found else ""

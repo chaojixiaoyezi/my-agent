@@ -52,6 +52,12 @@ from .feishu_quoted_media import (
     quoted_media_requested,
     read_quoted_media,
 )
+from .feishu_unlock_queue import (
+    DEFAULT_PER_USER_CAP_COUNT,
+    DEFAULT_TOTAL_CAP_COUNT,
+    FeishuPendingAuth,
+    PendingAuthStatus,
+)
 from .inbound_images import InboundMediaInputError, inbound_image_preparation
 from .ingress import (
     GatewayAdapterDeliveryWorker,
@@ -60,7 +66,7 @@ from .ingress import (
     GatewayIngressStore,
     build_gateway_ingress_record,
 )
-from .ingress_index import ingress_lane
+from .ingress_index import INGRESS_PENDING_AUTH, IngressAuthCoverageError, ingress_lane
 from .protocol import IncomingMessage, provider_message_reference
 
 logger = logging.getLogger(__name__)
@@ -1255,6 +1261,7 @@ class ChannelManager:
             advance_submission=self._ingress_callbacks.advance_submission,
             handoff_reply=self._ingress_callbacks.handoff_reply,
             poll_interval=delivery_poll_interval,
+            recover_auth=self._recover_feishu_pending_auth,
         )
 
     @property
@@ -1275,6 +1282,66 @@ class ChannelManager:
         """注册一个通道适配器。"""
         from .channel_observations import register_channel_adapter
         register_channel_adapter(self, adapter)
+        bind_pending_auth = getattr(adapter, "bind_pending_auth", None)
+        if adapter.adapter_name == "feishu" and callable(bind_pending_auth):
+            bind_pending_auth(FeishuPendingAuth(self._enqueue_feishu_pending_auth, self._resume_feishu_pending_auth))
+
+    def _enqueue_feishu_pending_auth(
+        self, msg: IncomingMessage, only_if_waiting: bool, freeze_owner: bool,
+    ) -> PendingAuthStatus:
+        if sensitive_command_name(msg.content):
+            return "inactive" if only_if_waiting else "sensitive"
+        store = self._delivery_worker.store
+        if (msg.channel != "feishu" or msg.metadata.get("feishu_chat_type") != "p2p"
+                or not msg.metadata.get("feishu_chat_id")):
+            return "inactive" if only_if_waiting else "unavailable"
+        if not store.durable:
+            return "inactive" if only_if_waiting else "unavailable"
+        if only_if_waiting and not store.pending_auth(msg.channel, msg.user_id, limit=1):
+            return "inactive"
+        metadata = self._gateway_ingress_metadata(msg, freeze_owner=freeze_owner, pending_auth=True)
+        record = self._build_ingress_record(msg, metadata, state=INGRESS_PENDING_AUTH)
+        try:
+            current, _created, conflict = self._delivery_worker.enqueue(
+                record, auth_limits=(DEFAULT_PER_USER_CAP_COUNT, DEFAULT_TOTAL_CAP_COUNT),
+            )
+        except IngressAuthCoverageError:
+            return "unavailable"
+        if conflict:
+            return "conflict"
+        if current is None:
+            return "full"
+        if current.state != INGRESS_PENDING_AUTH:
+            return "already_processed"
+        _log_feishu_ingress_stage(current, "pending_auth")
+        return "saved"
+
+    def _resume_feishu_pending_auth(self, user_id: str) -> bool:
+        adapter = self._adapters.get("feishu")
+        allowed = getattr(adapter, "pending_auth_allowed", None)
+        store = self._delivery_worker.store
+        if self._inbound_media_agent is None or not store.durable or not callable(allowed):
+            return False
+        promoted = False
+        try:
+            if not allowed(user_id):
+                return False
+            for record in store.pending_auth("feishu", user_id, limit=DEFAULT_PER_USER_CAP_COUNT):
+                if not allowed(user_id) or record.metadata.get("feishu_chat_type") != "p2p":
+                    break
+                msg = _gateway_ingress_message(record)
+                promoted = store.release_pending_auth(record, self._gateway_ingress_owner(msg)) or promoted
+        except Exception as exc:
+            logger.warning("飞书待认证消息恢复失败 error_type=%s", type(exc).__name__)
+        if promoted:
+            self._delivery_worker.wake()
+        return promoted
+
+    def _recover_feishu_pending_auth(self) -> None:
+        store = self._delivery_worker.store
+        if store.durable and callable(getattr(self._adapters.get("feishu"), "pending_auth_allowed", None)):
+            for user_id in store.pending_auth_users("feishu", limit=1):
+                self._resume_feishu_pending_auth(user_id)
 
     def get_adapter(self, name: str) -> BaseChannelAdapter | None:
         """获取指定名称的适配器。"""
@@ -1396,35 +1463,7 @@ class ChannelManager:
                 return False
             if sensitive_command_name(msg.content):
                 return self._route_sensitive_command(msg)
-            metadata = dict(getattr(msg, 'metadata', {}) or {})
-            metadata.pop('reply_policy', None)
-            if metadata.get('feishu_chat_type') == 'group':
-                reply_policy = self._reply_policy
-                if reply_policy is None:
-                    config = getattr(self._inbound_media_agent, 'config', None)
-                    reply_policy = 'thread' if _live_presentation_value(config, 'im_topic_aggregation_enabled') else ''
-                if reply_policy:
-                    metadata['reply_policy'] = reply_policy
-            if self._inbound_media_agent is not None:
-                from ..gateway_parts.request_owner_binding import (
-                    REQUEST_OWNER_KEY,
-                    bind_request_owner,
-                )
-
-                frozen = bind_request_owner(self._inbound_media_agent, _gateway_ask_payload(msg))
-                metadata[REQUEST_OWNER_KEY] = frozen[REQUEST_OWNER_KEY]
-                metadata['owner_id'] = frozen['owner_id']
-            record = build_gateway_ingress_record(
-                channel=msg.channel,
-                user_id=msg.user_id,
-                conversation_id=str(
-                    getattr(msg, "conversation_id", "") or ""
-                ).strip(),
-                provider_message_id=msg.message_id,
-                content=msg.content,
-                metadata=metadata,
-                timestamp=float(getattr(msg, "timestamp", 0.0) or 0.0),
-            )
+            record = self._build_ingress_record(msg, self._gateway_ingress_metadata(msg, freeze_owner=True))
             if not _register_gateway_ingress(self, record):
                 return False
             if self._lifecycle_started:
@@ -1433,6 +1472,48 @@ class ChannelManager:
         except Exception as exc:
             _log_gateway_route_failure(msg, exc)
             return False
+
+    def _gateway_ingress_owner(self, msg: IncomingMessage) -> dict[str, object]:
+        from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY, bind_request_owner
+
+        frozen = bind_request_owner(self._inbound_media_agent, _gateway_ask_payload(msg))
+        return {REQUEST_OWNER_KEY: frozen[REQUEST_OWNER_KEY], "owner_id": frozen["owner_id"]}
+
+    def _gateway_ingress_metadata(
+        self, msg: IncomingMessage, *, freeze_owner: bool, pending_auth: bool = False,
+    ) -> dict[str, object]:
+        from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+
+        metadata = dict(getattr(msg, "metadata", {}) or {})
+        metadata.pop("reply_policy", None)
+        if pending_auth:
+            metadata.pop(REQUEST_OWNER_KEY, None)
+            metadata.pop("owner_id", None)
+        if metadata.get("feishu_chat_type") == "group":
+            reply_policy = self._reply_policy
+            if reply_policy is None:
+                config = getattr(self._inbound_media_agent, "config", None)
+                reply_policy = "thread" if _live_presentation_value(config, "im_topic_aggregation_enabled") else ""
+            if reply_policy:
+                metadata["reply_policy"] = reply_policy
+        if freeze_owner and self._inbound_media_agent is not None:
+            metadata.update(self._gateway_ingress_owner(msg))
+        return metadata
+
+    @staticmethod
+    def _build_ingress_record(
+        msg: IncomingMessage, metadata: dict[str, object], *, state: str = "prepared",
+    ) -> GatewayIngressRecord:
+        return build_gateway_ingress_record(
+            channel=msg.channel,
+            user_id=msg.user_id,
+            conversation_id=str(getattr(msg, "conversation_id", "") or "").strip(),
+            provider_message_id=msg.message_id,
+            content=msg.content,
+            metadata=metadata,
+            timestamp=float(getattr(msg, "timestamp", 0.0) or 0.0),
+            state=state,
+        )
 
     # LLM: 敏感命令不写入口记录、回复 watcher 或占位句柄，也不重试；回调线程只启动一个短生命周期线程后立即返回，
     #   这条线程不持有任何持久状态，不是第二条投递状态机。

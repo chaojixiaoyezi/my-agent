@@ -27,7 +27,7 @@ def _lock(store,user):
 
 # LLM: 新卡替换同用户旧nonce，签名固定个人owner/actor/mode；不自动解锁、首设或记录活跃。
 # 函数用途: 在原用户行登记一张待输入卡并返回签名，不发送网络请求。
-def prepare_password_card(adapter,user,mode,*,username_field=None):
+def prepare_password_card(adapter,user,mode,*,username_field=None,expected_chat_id=""):
     if mode not in PASSWORD_MODE_ACTIONS or not user:
         raise ValueError('密码卡模式无效')
     store=adapter._unlock.store
@@ -42,27 +42,46 @@ def prepare_password_card(adapter,user,mode,*,username_field=None):
         if mode == 'set_username':
             # 绑定后又清空时，即使账号名再次为空，旧的免密补设卡也必须重新打开。
             payload['username_revision'] = store.credential_snapshot(user).username_revision
-        reference = sign_interaction_reference(home, payload)
+        scope = {'username_field': payload['username_field'], 'expected_chat_id': expected_chat_id}
+        if 'username_revision' in payload:
+            scope['username_revision'] = payload['username_revision']
         with store._connect() as conn:
+            if expected_chat_id:
+                row = conn.execute(
+                    "SELECT card_nonce, card_mode, card_status, card_expires_at, card_message_id, "
+                    "card_chat_id, card_actor_json FROM private_chat_locks WHERE user_id=?", (user,),
+                ).fetchone()
+                if (row is not None and row['card_nonce'] and row['card_mode'] == mode
+                        and row['card_status'] in {'pending', 'failed'} and row['card_expires_at'] > time.time()
+                        and json.loads(row['card_actor_json']) == scope):
+                    if row['card_message_id'] and row['card_chat_id'] == expected_chat_id:
+                        return None
+                    payload['nonce'] = row['card_nonce']
+                    payload['expires_at'] = row['card_expires_at']
+                    return sign_interaction_reference(home, payload), payload
             conn.execute("INSERT INTO private_chat_locks(user_id) VALUES(?) ON CONFLICT(user_id) DO NOTHING", (user,))
             conn.execute(
                 """UPDATE private_chat_locks
                    SET card_nonce=?, card_mode=?, card_status='pending', card_expires_at=?,
-                       card_message_id='', card_chat_id='', card_actor_json='{}'
+                       card_message_id='', card_chat_id='', card_actor_json=?
                    WHERE user_id=?""",
-                (payload['nonce'], mode, payload['expires_at'], user),
+                (payload['nonce'], mode, payload['expires_at'], json.dumps(scope), user),
             )
-    return reference,payload
+    return sign_interaction_reference(home, payload), payload
 
 
 # LLM: 回执只绑定本nonce，异步旧卡回执不能覆盖新卡；发送失败不声称卡片真实送达。
 # 函数用途: 保存原密码卡实际message/chat身份或失败状态。
 def bind_password_card(adapter,payload,receipt):
     store=adapter._unlock.store
+    delivered = bool(receipt.get('message_id') and receipt.get('chat_id'))
     with _lock(store,payload['actor_id']),store._connect() as conn:
-        conn.execute("UPDATE private_chat_locks SET card_message_id=?,card_chat_id=?,card_status=? WHERE user_id=? AND card_nonce=? AND card_status='pending' AND card_message_id='' AND card_chat_id=''",
-            (str(receipt.get('message_id') or ''),str(receipt.get('chat_id') or ''),
-             'pending' if receipt.get('message_id') and receipt.get('chat_id') else 'failed',payload['actor_id'],payload['nonce']))
+        conn.execute(
+            "UPDATE private_chat_locks SET card_message_id=?,card_chat_id=?,card_status=? WHERE user_id=? "
+            "AND card_nonce=? AND card_status IN ('pending','failed') AND card_message_id='' AND card_chat_id=''",
+            (str(receipt['message_id']) if delivered else '', str(receipt['chat_id']) if delivered else '',
+             'pending' if delivered else 'failed', payload['actor_id'], payload['nonce']),
+        )
         conn.commit()
 
 

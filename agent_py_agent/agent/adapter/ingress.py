@@ -23,21 +23,23 @@ from pathlib import Path
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.recovery_pending_index import directory_page
+from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
 from .delivery import (
     GatewayClaimLeaseConfig,
     GatewayReplyDeliveryWorker,
     _maintain_delivery_projection,
 )
 from .inbound_images import InboundMediaInputError
-from .ingress_index import IngressIndex, ingress_due_at, ingress_lane
+from .ingress_index import INGRESS_PENDING_AUTH, IngressIndex, ingress_due_at, ingress_lane
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 3
 # 入站记录保留 7 天：足够排查与审计，又不长期占用存储。
 _TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _INGRESS_STATES = frozenset(
-    {"prepared", "payload_ready", "submitted", "placeholder_ready", "completed"}
+    {INGRESS_PENDING_AUTH, "prepared", "payload_ready", "submitted", "placeholder_ready", "completed"}
 )
+_NON_DISPATCHABLE_STATES = frozenset({INGRESS_PENDING_AUTH, "completed"})
 
 
 # LLM: The digest covers the authenticated route and original provider body before media creates
@@ -97,6 +99,11 @@ class GatewayIngressRecord:
         claim_expires_at = max(0.0, float(self.claim_expires_at or 0.0))
         if claim_owner and claim_epoch <= 0:
             raise ValueError("gateway ingress claim owner requires a positive epoch")
+        if state == INGRESS_PENDING_AUTH and (
+            self.kind != "message" or not self.conversation_id or claim_owner or claim_epoch
+            or self.gateway_payload is not None or self.submission is not None or self.progress_handle
+        ):
+            raise ValueError("gateway ingress awaiting authentication must be an unclaimed original message")
         if not claim_owner:
             claim_expires_at = 0.0
         object.__setattr__(self, "state", state)
@@ -233,6 +240,7 @@ def build_gateway_ingress_record(
     metadata: dict[str, object],
     timestamp: float,
     now: float | None = None,
+    state: str = "prepared",
 ) -> GatewayIngressRecord:
     normalized_channel = str(channel or "").strip()
     normalized_message_id = str(provider_message_id or "").strip()
@@ -259,6 +267,7 @@ def build_gateway_ingress_record(
             dict(canonical_metadata) if isinstance(canonical_metadata, dict) else {}
         ),
         timestamp=float(timestamp or 0.0),
+        state=state,
         created_at=created_at,
         updated_at=created_at,
     )
@@ -291,7 +300,12 @@ class GatewayIngressStore:
     def put_if_absent(
         self,
         record: GatewayIngressRecord,
+        *,
+        auth_limits: tuple[int, int] | None = None,
     ) -> tuple[GatewayIngressRecord | None, bool, bool]:
+        awaiting_auth = record.state == INGRESS_PENDING_AUTH
+        if awaiting_auth and (not self.durable or auth_limits is None):
+            raise ValueError("pending authentication requires a durable ingress store and capacity limits")
         conflict: tuple[GatewayIngressRecord, GatewayIngressRecord] | None = None
         if self.root is None:
             with self._lock:
@@ -311,15 +325,49 @@ class GatewayIngressStore:
                 if path.exists() and current is None:
                     raise RuntimeError("gateway ingress record is unreadable")
                 if current is None:
-                    self._write_indexed(path, record)
+                    if awaiting_auth:
+                        assert self._index is not None and auth_limits is not None
+                        if not self._index.reserve_auth(record, auth_limits):
+                            return None, False, False
+                    self._write_indexed(path, record, intent_reserved=awaiting_auth)
                     return record, True, False
                 if not _same_ingress_body(current, record):
                     conflict = (current, record)
                 else:
+                    if awaiting_auth or current.state == INGRESS_PENDING_AUTH:
+                        assert self._index is not None
+                        if self._index.auth_projection_needs_sync(
+                            current.ingress_id, awaiting_auth=current.state == INGRESS_PENDING_AUTH,
+                        ):
+                            _sync_ingress_directory(path.parent)
+                            self._index.settle(current.ingress_id, current)
                     return current, False, False
         assert conflict is not None
         self._quarantine_conflict(*conflict)
         return conflict[0], False, True
+
+    def pending_auth(self, channel: str, user_id: str, *, limit: int) -> list[GatewayIngressRecord]:
+        self._ensure_dirs()
+        assert self._index is not None
+        keys = self._index.auth_keys(channel, user_id, limit=limit)
+        records = (self._read_record(self._record_path(key)) for key in keys)
+        return [record for record in records if record is not None and record.state == INGRESS_PENDING_AUTH
+                and (record.channel, record.user_id) == (channel, user_id)]
+
+    def pending_auth_users(self, channel: str, *, limit: int) -> list[str]:
+        self._ensure_dirs()
+        assert self._index is not None
+        return self._index.auth_users(channel, limit=limit)
+
+    def release_pending_auth(self, record: GatewayIngressRecord, owner_metadata: dict[str, object]) -> bool:
+        if record.state != INGRESS_PENDING_AUTH:
+            return False
+        if (set(owner_metadata) != {REQUEST_OWNER_KEY, "owner_id"} or not frozen_request_owner(owner_metadata)
+                or not isinstance(owner_metadata["owner_id"], str) or not owner_metadata["owner_id"]):
+            raise ValueError("invalid authenticated ingress owner fields")
+        metadata = dict(record.metadata) | owner_metadata
+        return self.compare_and_swap(record, replace(record, state="prepared", metadata=metadata,
+            canonical_payload_digest=_body_digest(record, metadata), updated_at=time.time()))
 
     # LLM: 持原路径锁核对完整前像；规范状态先发布，查找投影错误留下可重放 intent。
     # 函数用途: 用比较并交换持久推进一条入站记录，避免旧 worker 覆盖恢复后的新状态。
@@ -364,7 +412,7 @@ class GatewayIngressStore:
         if self.root is None:
             with self._lock:
                 current = self._volatile_records.get(observed.ingress_id)
-                if current != observed or current.state == "completed":
+                if current != observed or current.state in _NON_DISPATCHABLE_STATES:
                     return None
                 if current.claim_owner and current.claim_expires_at > now:
                     return None
@@ -380,7 +428,7 @@ class GatewayIngressStore:
         path = self._record_path(observed.ingress_id)
         with locked_json_path(path):
             current = self._read_record(path) if path.exists() else None
-            if current != observed or current is None or current.state == "completed":
+            if current != observed or current is None or current.state in _NON_DISPATCHABLE_STATES:
                 return None
             if current.claim_owner and current.claim_expires_at > now:
                 return None
@@ -503,13 +551,13 @@ class GatewayIngressStore:
             raise ValueError("ingress pending limit must be between 1 and 128")
         if self.root is None:
             with self._lock:
-                rows = sorted((r for r in self._volatile_records.values() if r.state != "completed"
+                rows = sorted((r for r in self._volatile_records.values() if r.state not in _NON_DISPATCHABLE_STATES
                                and (after is None or (r.created_at, r.ingress_id) > after)),
                               key=lambda r: (r.created_at, r.ingress_id))[:limit]
                 return rows, (rows[-1].created_at, rows[-1].ingress_id) if len(rows) == limit else None
         keys = IngressIndex.pending_keys(self.root / "ingress" / "index.sqlite3", limit=limit, after=after)
         records = (self._read_record(self._record_path(key)) for _, key in keys)
-        page = [record for record in records if record is not None and record.state != "completed"]
+        page = [record for record in records if record is not None and record.state not in _NON_DISPATCHABLE_STATES]
         return page, keys[-1] if len(keys) == limit else None
 
     # LLM: 调度使用独立 due 部分索引，前一批退避或有效租约不能饿死后面的活跃行。
@@ -523,7 +571,7 @@ class GatewayIngressStore:
                 heads = {}
                 rows = sorted(self._volatile_records.values(), key=lambda row: (row.created_at, row.ingress_id))
                 for row in rows:
-                    if row.state != "completed":
+                    if row.state not in _NON_DISPATCHABLE_STATES:
                         scope, priority = ingress_lane(row)
                         if priority == urgent:
                             heads.setdefault(scope, row)
@@ -533,7 +581,7 @@ class GatewayIngressStore:
         assert self._index is not None
         keys = self._index.lane_heads(now=now, urgent=urgent, limit=limit)
         rows = (self._read_record(self._record_path(key)) for key in keys)
-        return [row for row in rows if row is not None and row.state != "completed"
+        return [row for row in rows if row is not None and row.state not in _NON_DISPATCHABLE_STATES
                 and ingress_due_at(row) <= now and ingress_lane(row)[1] == urgent]
 
     # LLM: 每条候选重新核读规范 JSON；索引过时只能降低本轮数量，不能授权外部 IO。
@@ -541,7 +589,7 @@ class GatewayIngressStore:
     def _candidates(self, kind: str, *, now: float = 0.0) -> list[GatewayIngressRecord]:
         if self.root is None:
             with self._lock:
-                rows = sorted((r for r in self._volatile_records.values() if r.state != "completed"),
+                rows = sorted((r for r in self._volatile_records.values() if r.state not in _NON_DISPATCHABLE_STATES),
                               key=lambda r: (r.created_at, r.ingress_id))
                 if kind == "due":
                     rows = [r for r in rows if r.next_attempt_at <= now
@@ -552,7 +600,7 @@ class GatewayIngressStore:
         result = []
         for ingress_id in self._index.candidates(kind, now=now):
             record = self._read_record(self._record_path(ingress_id))
-            if record is not None and record.state != "completed":
+            if record is not None and record.state not in _NON_DISPATCHABLE_STATES:
                 if kind != "due" or (record.next_attempt_at <= now
                         and (not record.claim_owner or record.claim_expires_at <= now)):
                     result.append(record)
@@ -636,6 +684,8 @@ class GatewayIngressStore:
             assert self._index is not None
             for ingress_id in self._index.audit_ids():
                 self._project_id(ingress_id)
+            for ingress_id in self._index.audit_ids(auth=True, limit=32):
+                self._project_id(ingress_id)
             try:
                 self._scan_batch("records")
                 self._scan_batch("quarantine")
@@ -712,6 +762,7 @@ class GatewayIngressStore:
             if kind == "records":
                 self._index.set("legacy", "0")
                 self._index.set("correlation_legacy", "0")
+                self._index.set("auth_coverage", "1")
 
     # LLM: 目录戳仅决定是否需要发现新文件，绝不决定是否可执行消息。
     # 函数用途: 读取目录变化标记，不枚举文件。
@@ -734,14 +785,19 @@ class GatewayIngressStore:
         with locked_json_path(path):
             exists = path.exists()
             record = self._read_record(path) if exists else None
+            if record is not None and self._index.auth_projection_needs_sync(
+                ingress_id, awaiting_auth=record.state == INGRESS_PENDING_AUTH,
+            ):
+                _sync_ingress_directory(path.parent)
             self._index.settle(ingress_id, record, unreadable=exists and record is None)
             return record
 
     # LLM: intent 先提交；规范文件与投影之间任何错误都留下可核读责任，不把异常当成未发布证明。
     # 函数用途: 在已持规范路径锁时发布单条状态及其索引。
-    def _write_indexed(self, path: Path, record: GatewayIngressRecord) -> None:
+    def _write_indexed(self, path: Path, record: GatewayIngressRecord, *, intent_reserved: bool = False) -> None:
         assert self._index is not None
-        self._index.begin(record.ingress_id)
+        if not intent_reserved:
+            self._index.begin(record.ingress_id)
         _write_private_json(path, record.to_dict())
         self._index.settle(record.ingress_id, record)
         self._note_native_directory_write("records", path.parent)
@@ -842,6 +898,7 @@ class GatewayAdapterDeliveryWorker:
         handoff_reply: Callable[[GatewayIngressRecord], None],
         poll_interval: float = 1.0,
         lease: GatewayClaimLeaseConfig | None = None,
+        recover_auth: Callable[[], None] | None = None,
     ) -> None:
         lease = lease or GatewayClaimLeaseConfig()
         self.store = store
@@ -850,6 +907,7 @@ class GatewayAdapterDeliveryWorker:
         self._submit_payload = submit_payload
         self._advance_submission = advance_submission
         self._handoff_reply = handoff_reply
+        self._recover_auth = recover_auth
         self._poll_interval = max(0.01, float(poll_interval))
         self._claim_owner = lease.owner or (
             f"adapter-ingress:{os.getpid()}:{uuid.uuid4().hex}"
@@ -867,10 +925,17 @@ class GatewayAdapterDeliveryWorker:
     def enqueue(
         self,
         record: GatewayIngressRecord,
+        *,
+        auth_limits: tuple[int, int] | None = None,
     ) -> tuple[GatewayIngressRecord | None, bool, bool]:
-        result = self.store.put_if_absent(record)
+        result = self.store.put_if_absent(record) if auth_limits is None else self.store.put_if_absent(
+            record, auth_limits=auth_limits,
+        )
         self._wake.set()
         return result
+
+    def wake(self) -> None:
+        self._wake.set()
 
     # 函数用途: 启动单个入站调度器及独立回送循环。
     def start(self) -> None:
@@ -909,6 +974,8 @@ class GatewayAdapterDeliveryWorker:
         try:
             now = time.time()
             self.store.maintenance()
+            if self._recover_auth is not None:
+                self._recover_auth()
             self.store.prune_terminal_records(now=now)
             ingresses = sum(
                 self._process_record(record, now) for record in self.store.due(now)
@@ -1041,6 +1108,8 @@ class GatewayAdapterDeliveryWorker:
                         if now >= maintenance_at:
                             maintenance_at = now + self._poll_interval
                             self.store.maintenance()
+                            if self._recover_auth is not None:
+                                self._recover_auth()
                             self.store.prune_terminal_records(now=now)
                         for urgent, executor, capacity in pools:
                             running = active[urgent]
@@ -1079,6 +1148,9 @@ def _ensure_same_ingress_identity(
     current: GatewayIngressRecord,
     candidate: GatewayIngressRecord,
 ) -> None:
+    if (current.state == INGRESS_PENDING_AUTH and candidate.state == "prepared"
+            and not _has_owner_binding(current) and _has_owner_binding(candidate)):
+        candidate = _without_owner_binding(candidate)
     current_identity = (
         current.ingress_id,
         current.channel,
@@ -1108,6 +1180,12 @@ def _same_ingress_body(
     current: GatewayIngressRecord,
     candidate: GatewayIngressRecord,
 ) -> bool:
+    if (INGRESS_PENDING_AUTH in {current.state, candidate.state}
+            and _has_owner_binding(current) != _has_owner_binding(candidate)):
+        if current.state == INGRESS_PENDING_AUTH and not _has_owner_binding(current):
+            candidate = _without_owner_binding(candidate)
+        elif candidate.state == INGRESS_PENDING_AUTH and not _has_owner_binding(candidate):
+            current = _without_owner_binding(current)
     if (current.kind == candidate.kind == "message"
             and current.metadata.get("reply_policy") != candidate.metadata.get("reply_policy")):
         metadata = {key: value for key, value in candidate.metadata.items() if key != "reply_policy"}
@@ -1126,6 +1204,23 @@ def _same_ingress_body(
     except ValueError:
         return False
     return True
+
+
+def _body_digest(record: GatewayIngressRecord, metadata: dict[str, object]) -> str:
+    return canonical_payload_digest(canonical_ingress_payload(channel=record.channel, user_id=record.user_id,
+        conversation_id=record.conversation_id, provider_message_id=record.provider_message_id,
+        content=record.content, metadata=metadata))
+
+
+def _has_owner_binding(record: GatewayIngressRecord) -> bool:
+    return REQUEST_OWNER_KEY in record.metadata or 'owner_id' in record.metadata
+
+
+def _without_owner_binding(record: GatewayIngressRecord) -> GatewayIngressRecord:
+    if _body_digest(record, record.metadata) != record.canonical_payload_digest:
+        raise ValueError('invalid canonical gateway ingress digest')
+    metadata = {key: value for key, value in record.metadata.items() if key not in {REQUEST_OWNER_KEY, 'owner_id'}}
+    return replace(record, metadata=metadata, canonical_payload_digest=_body_digest(record, metadata))
 
 
 # LLM: 私有文件原子发布并同步父目录，只有耐久成功后才能确认写前责任标记。

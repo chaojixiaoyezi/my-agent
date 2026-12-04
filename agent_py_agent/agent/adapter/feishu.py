@@ -43,7 +43,7 @@ from .feishu_media import (
 from .feishu_observations import FeishuObservationMixin
 from .feishu_render import build_outbound_payload, split_message, strip_markdown_to_plain_text
 from .feishu_typing import FeishuTypingMixin
-from .feishu_unlock_queue import FeishuUnlockQueue, FeishuUnlockResumeMixin
+from .feishu_unlock_queue import FeishuPendingAuth, FeishuUnlockQueue, FeishuUnlockResumeMixin
 from .inbound_images import InboundMediaInputError
 from .protocol import (
     FeishuEventDisposition,
@@ -704,7 +704,9 @@ def _account_disposition(adapter: Any, user_id: str, argument: str) -> FeishuEve
     return FeishuEventDisposition("retryable", "FEISHU_INGRESS_UNAVAILABLE")
 
 
-def _session_message_lock_disposition(adapter: Any, msg: IncomingMessage) -> FeishuEventDisposition | None:
+def _session_message_lock_disposition(
+    adapter: Any, msg: IncomingMessage, *, require_durable: bool = True,
+) -> FeishuEventDisposition | None:
     chat_type = str((getattr(msg, "metadata", {}) or {}).get("feishu_chat_type", ""))
     try:
         user_id = str(getattr(msg, "user_id", "") or "")
@@ -729,6 +731,18 @@ def _session_message_lock_disposition(adapter: Any, msg: IncomingMessage) -> Fei
                     CommandAccessContext("im", False, private_chat=True, locked=True),
                     command[1] if len(command) == 2 else ""), token)
             return FeishuEventDisposition('accepted' if sent else 'retryable', '' if sent else 'FEISHU_INGRESS_UNAVAILABLE')
+        pending_auth = getattr(adapter, "_pending_auth", None)
+        if pending_auth is not None:
+            result = _durable_unlock_disposition(adapter, msg, pending_auth, mode, status.requires_password_setup)
+            if result is not None:
+                return result
+            adapter._unlock.record_activity(user_id)
+            return None
+        if require_durable:
+            if mode:
+                return FeishuEventDisposition('retryable', 'FEISHU_UNLOCK_STORE_UNAVAILABLE', 'not_started')
+            adapter._unlock.record_activity(user_id)
+            return None
         pending = getattr(adapter, "_pending_unlock_messages", None)
         if pending is not None and pending.was_resumed(msg):
             return FeishuEventDisposition('accepted', 'FEISHU_UNLOCK_QUEUE_ACCEPTED')
@@ -751,6 +765,42 @@ def _session_message_lock_disposition(adapter: Any, msg: IncomingMessage) -> Fei
     except Exception as exc:
         logger.warning("私聊会话锁状态不可读，消息未分发: %s", type(exc).__name__)
         return FeishuEventDisposition('retryable', 'FEISHU_SESSION_LOCK_UNAVAILABLE')
+
+
+def _durable_unlock_disposition(
+    adapter: Any, msg: IncomingMessage, pending_auth: FeishuPendingAuth, mode: str | None, first_password: bool,
+) -> FeishuEventDisposition | None:
+    from ..user_space.session_admission import username_setup_exempt
+
+    owner_known = not first_password or username_setup_exempt(adapter.my_agent_home, msg.user_id)
+    result = pending_auth.enqueue(msg, mode is None, owner_known)
+    if result == "inactive":
+        return None
+    if result == "already_processed":
+        return FeishuEventDisposition("accepted", "FEISHU_UNLOCK_QUEUE_ACCEPTED", "committed")
+    if result == "conflict":
+        return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_IDENTITY_CONFLICT", "committed")
+    if result == "full":
+        return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_QUEUE_FULL", "not_started")
+    if result == "unavailable":
+        return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_STORE_UNAVAILABLE", "not_started")
+    if result == "sensitive":
+        if adapter._send_password_card(msg.user_id, mode):
+            return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_RESEND_SENSITIVE_COMMAND", "committed")
+        return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_CARD_SEND_FAILED")
+    if result != "saved":
+        raise ValueError("invalid pending authentication enqueue status")
+    if mode:
+        try:
+            sent = adapter._send_password_card(msg.user_id, mode, expected_chat_id=msg.metadata["feishu_chat_id"])
+        except Exception as exc:
+            logger.warning("飞书解锁卡片发送异常 error_type=%s", type(exc).__name__)
+            sent = False
+        if not sent:
+            return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_CARD_SEND_FAILED", "committed")
+    else:
+        pending_auth.resume(msg.user_id)
+    return FeishuEventDisposition("accepted", "FEISHU_UNLOCK_QUEUE_ACCEPTED", "committed")
 
 
 # LLM: 只读原队列的结构化结果，overflow 沿原用户拒绝提示收口，不把未保留消息当作接受。
@@ -878,7 +928,9 @@ def _password_card_username_field(adapter: Any, user_id: str, mode: str, current
     return "none"
 
 
-def _send_session_password_card(adapter: Any, user_id: str, mode: str, *, require_username: bool = False) -> bool:
+def _send_session_password_card(
+    adapter: Any, user_id: str, mode: str, *, require_username: bool = False, expected_chat_id: str = "",
+) -> bool:
     try:
         from ..session_lock.feishu_cards import build_password_card
         from .feishu_password_card_control import bind_password_card, prepare_password_card
@@ -886,10 +938,16 @@ def _send_session_password_card(adapter: Any, user_id: str, mode: str, *, requir
         username_field = _password_card_username_field(adapter, user_id, mode, current)
         if require_username and username_field == "optional":
             username_field = "required"
-        reference, payload = prepare_password_card(adapter, user_id, mode, username_field=username_field)
+        prepared = prepare_password_card(adapter, user_id, mode,
+                                         username_field=username_field, expected_chat_id=expected_chat_id)
+        if prepared is None:
+            return True
+        reference, payload = prepared
         receipt=_send_feishu_control_card(adapter,user_id,build_password_card(mode=mode,user_id=user_id,reference=reference,
             username_field=username_field, login_username=current),
             idempotency_key=payload['nonce'])
+        if expected_chat_id and receipt.get('chat_id') != expected_chat_id:
+            receipt = {}
         bind_password_card(adapter,payload,receipt)
         return bool(receipt.get('message_id') and receipt.get('chat_id'))
     except (OSError, RuntimeError, TypeError, ValueError, sqlite3.Error):
@@ -932,6 +990,8 @@ def _start_feishu_long_connection(adapter: Any) -> None:
             with _CONNECTIONS_LOCK:
                 consumers = tuple(shared.adapters)
             results = [item._handle_feishu_event(payload) for item in consumers if not item._stop_event.is_set()]
+            if len(results) == 1:
+                return results[0]
             if not results or any(result.status == 'retryable' for result in results):
                 return FeishuEventDisposition('retryable', 'FEISHU_INGRESS_UNAVAILABLE')
             return FeishuEventDisposition('accepted' if any(result.status == 'accepted' for result in results) else 'ignored')
@@ -1065,6 +1125,7 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         # 个人私聊会话锁默认开启；显式 false 才关闭。首次私聊要求设置密码，
         # 未设置密码也暂存原消息；群聊不受个人锁影响。初始化失败不允许私聊越过认证门。
         self._unlock = self._init_session_lock(config)
+        self._pending_auth: FeishuPendingAuth | None = None
         self._pending_unlock_messages = (
             FeishuUnlockQueue() if self._unlock is not None else None
         )
@@ -1115,7 +1176,8 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
                 if self._unlock is None:
                     unlock = self._init_session_lock(self.config)
                     if unlock is not None:
-                        self._pending_unlock_messages = FeishuUnlockQueue()
+                        if self._pending_auth is None:
+                            self._pending_unlock_messages = FeishuUnlockQueue()
                         # 队列先齐备，最后发布服务；并发首消息仍须等原初始化锁。
                         self._unlock = unlock
 
@@ -1328,10 +1390,21 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         未设置密码与闲置锁定都暂存原消息，设置/解锁成功后续送。
         群聊、显式关闭不拦截；启用但服务异常时拒绝私聊分发。
         """
-        return _session_message_lock_disposition(self, msg) is not None
+        return _session_message_lock_disposition(self, msg, require_durable=False) is not None
 
-    def _send_password_card(self, user_id: str, mode: str, *, require_username: bool = False) -> bool:
-        return _send_session_password_card(self, user_id, mode, require_username=require_username)
+    def bind_pending_auth(self, pending_auth: FeishuPendingAuth) -> None:
+        self._pending_auth = pending_auth
+        self._pending_unlock_messages = None
+
+    def pending_auth_allowed(self, user_id: str) -> bool:
+        return (not self._stop_event.is_set() and self._pending_auth is not None
+                and feishu_session_admission(self, user_id).allowed and self._session_lock_enabled)
+
+    def _send_password_card(
+        self, user_id: str, mode: str, *, require_username: bool = False, expected_chat_id: str = "",
+    ) -> bool:
+        return _send_session_password_card(self, user_id, mode, require_username=require_username,
+                                           expected_chat_id=expected_chat_id)
 
     def _handle_card_action(self, norm: dict[str, Any]) -> dict[str, Any] | None:
         """飞书卡片按钮回调(长连):逻辑在模块级 _reply_after_card_action。密码卡返回就地替换响应
@@ -1717,8 +1790,10 @@ class _FeishuCallbackHandler(BaseHTTPRequestHandler):
         result = adapter._handle_feishu_event(payload)
         if result.status == 'retryable' and result.reason_code == _FEISHU_IDENTITY_NAME_WRITE_BUSY:
             release_webhook_replay(decode)
-        self._write_json(503 if result.status == 'retryable' else 200,
-                         {'status': result.status, 'reason_code': result.reason_code})
+        receipt = {'status': result.status, 'reason_code': result.reason_code}
+        if result.effect_outcome:
+            receipt['effect_outcome'] = result.effect_outcome
+        self._write_json(503 if result.status == 'retryable' else 200, receipt)
 
     def do_GET(self) -> None:
         body = b"feishu adapter is running"

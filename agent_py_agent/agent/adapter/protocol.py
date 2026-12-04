@@ -31,6 +31,7 @@ class ChannelStopResult:
 class FeishuEventDisposition:
     status: str
     reason_code: str = ""
+    effect_outcome: str = ""
 
     # LLM: 拒绝未声明状态，避免 None/普通文案被当作已受理；不执行 IO 或修改队列。
     # 函数用途: 校验运输回执状态，确保去重入口没有模糊成功值。
@@ -39,6 +40,8 @@ class FeishuEventDisposition:
             raise ValueError("invalid Feishu event disposition")
         if self.reason_code and not _feishu_reason_identifier(self.reason_code):
             raise ValueError('invalid Feishu disposition reason code')
+        if self.effect_outcome not in {"", "not_started", "committed", "unknown"}:
+            raise ValueError("invalid Feishu effect outcome")
 
 
 # LLM: 只传内部原因码给 SDK；异常使 WS 返回失败 ACK，不携带用户正文、供应商响应或凭据。
