@@ -64,6 +64,9 @@ from .defaults import (
     DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS,
     DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS,
     DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
     DEFAULT_MODEL_MAX_TOKENS,
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
     DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
@@ -963,6 +966,21 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
         kw_only=True,
         metadata={"bounds": (0.0, 3600.0), "unit": "秒", "deployment": True, "model_read_only": True,
                   "host_capacity": True},
+    )
+    local_store_shadow_rebuild_backoff_initial_seconds: int = field(
+        default=DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
+        kw_only=True,
+        metadata={"bounds": (1, None), "unit": "秒", "deployment": True, "model_read_only": True},
+    )
+    local_store_shadow_rebuild_backoff_max_seconds: int = field(
+        default=DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
+        kw_only=True,
+        metadata={"bounds": (1, None), "unit": "秒", "deployment": True, "model_read_only": True},
+    )
+    local_store_shadow_rebuild_owner_quiet_seconds: int = field(
+        default=DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
+        kw_only=True,
+        metadata={"bounds": (0, None), "unit": "秒", "deployment": True, "model_read_only": True},
     )
     storage_migration_cpu_budget_percent: int = field(
         default=25,

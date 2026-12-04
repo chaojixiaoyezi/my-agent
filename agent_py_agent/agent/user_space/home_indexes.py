@@ -414,7 +414,9 @@ def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | No
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
     try:
-        with readonly_sqlite_connection(scope.projection, blocking=False, stable_wal_snapshot=True) as conn:
+        with readonly_sqlite_connection(
+            scope.projection, blocking=False, stable_wal_snapshot=True, require_private_directory=False,
+        ) as conn:
             conn.execute("BEGIN")
             binding = _task_ref_binding(scope)
             if task_ref_meta(conn, "binding") != binding:

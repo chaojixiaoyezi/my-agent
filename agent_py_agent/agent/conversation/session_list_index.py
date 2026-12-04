@@ -1640,7 +1640,9 @@ class SessionListIndex:
             if not self.path.is_file():
                 return pages
             source = _stamp(self.root)
-            with readonly_sqlite_connection(self.path, blocking=False, stable_wal_snapshot=True) as conn:
+            with readonly_sqlite_connection(
+                self.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False,
+            ) as conn:
                 conn.row_factory = sqlite3.Row
                 ticks_left = max(64, len(keys) * (limit + 1))
                 def meter():
@@ -1796,7 +1798,9 @@ class SessionListIndex:
                 return self._cold_active_sent_tasks(sender, limit, source, dirty, "projection_missing")
             projection_reason = ""
             rows = []
-            with readonly_sqlite_connection(self.path, blocking=False, stable_wal_snapshot=True) as conn:
+            with readonly_sqlite_connection(
+                self.path, blocking=False, stable_wal_snapshot=True, require_private_directory=False,
+            ) as conn:
                 conn.execute("BEGIN")
                 if self._meta(conn, "complete") != "1":
                     projection_reason = "projection_rebuilding"

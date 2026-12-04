@@ -1,6 +1,7 @@
 """本地库显式切换、并发写入和各阶段恢复的真实 SQLite 回归。"""
 from __future__ import annotations
 
+import json
 import sqlite3
 import subprocess
 import sys
@@ -41,8 +42,9 @@ def _facts(path):
 
 # 函数用途: 建立含 FTS、正文、旧预览和非连续 rowid 的存量 NONE 库。
 @pytest.fixture
-def legacy_store(tmp_path):
-    db = tmp_path / "local" / "local.db"
+def legacy_store(tmp_path, request):
+    parent = getattr(request, "param", "local")
+    db = tmp_path / parent / "local.db"
     store = LocalStore(db)
     if not store.fts_available:
         pytest.skip("SQLite installation does not support the LocalStore FTS tokenizer")
@@ -73,7 +75,7 @@ def _run(store, **kwargs):
 # 函数用途: 查验临时库及恢复意图全部退役。
 def _assert_clean(store):
     db = store.db_path
-    assert not list(db.parent.glob(db.name + ".shadow-*"))
+    assert set(db.parent.glob(db.name + ".shadow-*")) <= {rebuild._automatic_state_path(db)}
     assert not runtime_db_recovery_pending(db)
 
 
@@ -496,7 +498,8 @@ def test_offline_realign_retires_only_candidate_fts_companions(legacy_store, int
 
 def _automatic_call(store, **overrides):
     options = dict(min_free_page_ratio=0.01, deadline=rebuild.time.monotonic() + 30,
-                   is_idle=lambda: True, fence_window_seconds=2, disk_free_fn=_enough_space)
+                   is_idle=lambda: True, fence_window_seconds=2, disk_free_fn=_enough_space,
+                   shadow_owner_quiet_seconds=0)
     options.update(overrides)
     return rebuild.automatic_shadow_rebuild_step(store.db_path, **options)
 
@@ -507,6 +510,250 @@ def _add_free_pages(store):
         conn.execute("INSERT INTO historical_deleted_pages VALUES (zeroblob(262144))")
         conn.execute("DROP TABLE historical_deleted_pages")
         assert conn.execute("PRAGMA freelist_count").fetchone()[0] > 0
+
+
+_OWNER_LOCAL_STORE_PATHS = (
+    "owners/local/main/local_store",
+    "owners/providers/feishu/users/ou_shadow_regression/local_store",
+)
+
+
+@pytest.mark.parametrize("legacy_store", _OWNER_LOCAL_STORE_PATHS, indirect=True)
+def test_automatic_shadow_quiet_window_and_durable_backoff(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    now = 1000
+    monkeypatch.setattr(rebuild.time, "time", lambda: now)
+    options = dict(owner_root=db.parent.parent, shadow_owner_quiet_seconds=10,
+                   shadow_backoff_initial_seconds=10, shadow_backoff_max_seconds=25)
+    attempts = 0
+    notify = rebuild._notify
+
+    def observe_vacuum(hook, phase):
+        nonlocal attempts
+        if phase == "after_vacuum_into":
+            attempts += 1
+            with closing(sqlite3.connect(db)) as writer, writer:
+                writer.execute("UPDATE records SET title=? WHERE id='last'", (f"generation {attempts}",))
+        notify(hook, phase)
+
+    monkeypatch.setattr(rebuild, "_notify", observe_vacuum)
+    path = rebuild._automatic_state_path(db)
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_automatic_space_check", lambda *_: pytest.fail("space check preceded quiet"))
+        assert _automatic_call(store, **options)["reason"] == "shadow_owner_recently_active"
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("UPDATE records SET title='recent activity' WHERE id='last'")
+        now += 9
+        assert _automatic_call(store, **options)["reason"] == "shadow_owner_recently_active"
+    assert attempts == 0
+    assert json.loads(path.read_bytes())["quiet_since"] == now
+    with rebuild.locked_json_path(rebuild._operation_lock(db)):
+        persisted = rebuild._load_automatic_state(db)
+        for stamp in persisted["quiet_stamp"].values():
+            if stamp is not None:
+                stamp[0] += 1
+        rebuild.write_private_json_file_atomic_unlocked(path, persisted)
+    now += 10
+    fingerprint = rebuild._fingerprint
+    fingerprinted = False
+
+    def write_after_fingerprint(watcher):
+        nonlocal fingerprinted
+        result = fingerprint(watcher)
+        fingerprinted = True
+        with closing(sqlite3.connect(db)) as writer, writer:
+            writer.execute("UPDATE records SET title='activity during preflight' WHERE id='last'")
+        return result
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_fingerprint", write_after_fingerprint)
+        assert _automatic_call(store, **options)["reason"] == "shadow_owner_recently_active"
+    assert fingerprinted and attempts == 0
+    state = json.loads(path.read_bytes())
+    assert state["quiet_since"] == now and state["failures"] == 0
+    now += 10
+    for count, delay in enumerate((10, 20, 25, 25), 1):
+        assert _automatic_call(store, **options)["reason"] == "source_changed"
+        assert attempts == count
+        state = json.loads(path.read_bytes())
+        assert (state["failures"], state["next_attempt_at"]) == (count, now + delay)
+        assert not rebuild._journal(db).exists()
+        now += delay - 1
+        with monkeypatch.context() as context:
+            context.setattr(rebuild, "_automatic_space_check", lambda *_: pytest.fail("space check preceded backoff"))
+            assert _automatic_call(store, **options)["reason"] == "shadow_background_backoff"
+        now += 1
+        assert _automatic_call(store, **options)["reason"] == "shadow_owner_recently_active"
+        assert json.loads(path.read_bytes())["quiet_since"] == now
+        now += 10
+
+
+@pytest.mark.parametrize("legacy_store", _OWNER_LOCAL_STORE_PATHS, indirect=True)
+@pytest.mark.parametrize("interrupted_reset", [False, True])
+def test_automatic_shadow_conversion_resumes_with_both_gates_blocked(legacy_store, monkeypatch, interrupted_reset):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    monkeypatch.setattr(rebuild.time, "time", lambda: 1000)
+    foreground = Event()
+    convert = rebuild._convert
+
+    def defer_conversion(*args, window, **kwargs):
+        foreground.set()
+        return convert(*args, window=window, **kwargs)
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_convert", defer_conversion)
+        pending = _automatic_call(store, owner_root=db.parent.parent, is_idle=lambda: not foreground.is_set())
+    assert pending.get("candidate_retained"), pending
+    journal = rebuild._load(db)
+    assert journal["phase"] == "converting"
+    candidate, _ = rebuild._artifacts(db, journal)
+    candidate_inode = candidate.stat().st_ino
+    path = rebuild._automatic_state_path(db)
+    with rebuild.locked_json_path(rebuild._operation_lock(db)):
+        state = dict(failures=2, next_attempt_at=2000, quiet_stamp=None, quiet_since=1000)
+        rebuild.write_private_json_file_atomic_unlocked(path, state)
+    monkeypatch.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("conversion candidate was rebuilt"))
+    monkeypatch.setattr(rebuild, "_automatic_space_check", lambda *_: pytest.fail("conversion candidate got preflight"))
+    with monkeypatch.context() as context:
+        if interrupted_reset:
+            def fail_reset(_):
+                raise OSError("deterministic interruption during sidecar reset")
+
+            context.setattr(rebuild, "_clear_automatic_state", fail_reset)
+        result = _automatic_call(store, owner_root=db.parent.parent, shadow_owner_quiet_seconds=600)
+    if interrupted_reset:
+        assert (result["status"], result["performed"]) == ("recovery_pending", True), result
+        assert path.exists()
+        assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "switch_completed"
+    else:
+        assert result["status"] == "switched", result
+    assert db.stat().st_ino == candidate_inode
+    assert not path.exists()
+    _assert_clean(store)
+
+
+@pytest.mark.parametrize("legacy_store", _OWNER_LOCAL_STORE_PATHS, indirect=True)
+def test_automatic_shadow_crash_discard_is_counted_once(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    monkeypatch.setattr(rebuild.time, "time", lambda: 1000)
+
+    class SimulatedCrash(Exception):
+        pass
+
+    def crash_after_vacuum(hook, phase):
+        if phase == "after_vacuum_into":
+            raise SimulatedCrash
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_notify", crash_after_vacuum)
+        with pytest.raises(SimulatedCrash):
+            _automatic_call(store, owner_root=db.parent.parent, shadow_backoff_initial_seconds=10)
+    candidate, _ = rebuild._artifacts(db, rebuild._load(db))
+    assert candidate.is_file()
+    with monkeypatch.context() as context:
+        def crash_before_journal_clear(_):
+            raise SimulatedCrash
+
+        context.setattr(rebuild, "_clear", crash_before_journal_clear)
+        with pytest.raises(SimulatedCrash):
+            rebuild.recover_interrupted_shadow_rebuild(db)
+    path = rebuild._automatic_state_path(db)
+    persisted = json.loads(path.read_bytes())
+    assert (persisted["failures"], persisted["next_attempt_at"]) == (1, 1010)
+    assert not candidate.exists()
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "not_started_cleaned"
+    assert json.loads(path.read_bytes()) == persisted
+    assert _automatic_call(store, owner_root=db.parent.parent)["reason"] == "shadow_background_backoff"
+    _assert_clean(store)
+
+
+@pytest.mark.parametrize("legacy_store", _OWNER_LOCAL_STORE_PATHS, indirect=True)
+def test_automatic_shadow_discards_conversion_after_pre_unlink_crash(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    monkeypatch.setattr(rebuild.time, "time", lambda: 1000)
+
+    class SimulatedCrash(Exception):
+        pass
+
+    def conversion_failed(*args, **kwargs):
+        raise ValueError("deterministic failure with a valid conversion candidate")
+
+    def crash_before_unlink(candidate):
+        journal = rebuild._load(db)
+        assert journal["phase"] == "converting"
+        assert journal["automatic_failure"]["failures"] == 1
+        assert "conversion_proof" not in journal
+        assert candidate.is_file()
+        raise SimulatedCrash
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_convert", conversion_failed)
+        context.setattr(rebuild, "_discard", crash_before_unlink)
+        with pytest.raises(SimulatedCrash):
+            _automatic_call(store, owner_root=db.parent.parent, shadow_backoff_initial_seconds=10)
+    journal = rebuild._load(db)
+    candidate, _ = rebuild._artifacts(db, journal)
+    path = rebuild._automatic_state_path(db)
+    assert candidate.is_file() and not path.exists()
+    assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "not_started_cleaned"
+    assert not candidate.exists()
+    persisted = json.loads(path.read_bytes())
+    assert (persisted["failures"], persisted["next_attempt_at"]) == (1, 1010)
+    assert _automatic_call(store, owner_root=db.parent.parent)["reason"] == "shadow_background_backoff"
+    _assert_clean(store)
+
+
+@pytest.mark.parametrize("legacy_store", _OWNER_LOCAL_STORE_PATHS, indirect=True)
+def test_automatic_shadow_restores_only_healthy_backup_before_reading_backoff(legacy_store, monkeypatch):
+    store = legacy_store
+    db = store.db_path
+    _add_free_pages(store)
+    old_inode = db.stat().st_ino
+    expected = _facts(db)
+    monkeypatch.setattr(rebuild, "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES", 0)
+    monkeypatch.setattr(rebuild.time, "time", lambda: 1000)
+
+    class SimulatedCrash(Exception):
+        pass
+
+    def crash_after_backup(hook, phase):
+        if phase == "after_backup_before_replace":
+            raise SimulatedCrash
+
+    with monkeypatch.context() as context:
+        context.setattr(rebuild, "_notify", crash_after_backup)
+        with pytest.raises(SimulatedCrash):
+            _automatic_call(store, owner_root=db.parent.parent, shadow_backoff_initial_seconds=10)
+    candidate, backup = rebuild._artifacts(db, rebuild._load(db))
+    candidate.unlink()
+    assert backup.stat().st_ino == old_inode and not db.exists()
+
+    path = rebuild._automatic_state_path(db)
+    path.write_bytes(b'{"failures":')
+    for _ in range(2):
+        recovery = rebuild.recover_interrupted_shadow_rebuild(db, switch_only=True)
+        assert recovery["outcome"] == "recovery_pending", recovery
+        assert recovery["error_type"] == "JSONDecodeError"
+        assert db.stat().st_ino == old_inode and not backup.exists()
+        assert _facts(db) == expected
+
+    path.unlink()
+    assert rebuild.recover_interrupted_shadow_rebuild(db, switch_only=True)["outcome"] == "not_started_cleaned"
+    state = json.loads(path.read_bytes())
+    assert (state["failures"], state["next_attempt_at"]) == (1, 1010)
+    _assert_clean(store)
 
 
 def test_automatic_shadow_preflight_keeps_source_untouched(legacy_store, monkeypatch, tmp_path):
@@ -631,6 +878,7 @@ def test_automatic_shadow_interrupts_sql_build_when_foreground_resumes(legacy_st
     result = _automatic_call(store, is_idle=lambda: not foreground.is_set())
     assert foreground.is_set()
     assert (result["reason"], result["phase"], result["performed"]) == ("shadow_foreground_active", "vacuum_into", False)
+    assert json.loads(rebuild._automatic_state_path(db).read_bytes())["failures"] == 1
     assert db.stat().st_ino == old_inode
     assert _facts(db) == expected
     _assert_clean(store)
@@ -746,6 +994,8 @@ def test_automatic_defers_only_when_no_original_text_or_hash_verified_preview(le
     assert not list(db.parent.glob(db.name + ".bak-*"))
     assert rebuild._body_block_stamp(db).is_file()
     _assert_clean(store)
+    backoff_until = rebuild._load_automatic_state(db)["next_attempt_at"]
+    monkeypatch.setattr(rebuild.time, "time", lambda: backoff_until)
     with monkeypatch.context() as context:
         context.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("stable missing body restarted VACUUM"))
         assert _automatic_call(store)["body_block_reused"]
@@ -857,12 +1107,16 @@ def test_verified_shadow_fence_timeout_resumes_only_exact_source_generation(lega
     verified_inode = candidate.stat().st_ino
     assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "verified_candidate_pending"
     if source_changed:
+        with rebuild.locked_json_path(rebuild._operation_lock(db)):
+            del state["automatic_backoff"]
+            rebuild._save(db, state, state["phase"])
         with closing(sqlite3.connect(db)) as writer, writer:
             writer.execute("UPDATE records SET title='new authority' WHERE id='last'")
     monkeypatch.setattr(rebuild, "_build", lambda *a, **kw: pytest.fail("resume rebuilt an already verified candidate"))
     resumed = _automatic_call(store)
     if source_changed:
         assert resumed["reason"] == "source_changed", resumed
+        assert json.loads(rebuild._automatic_state_path(db).read_bytes())["failures"] == 1
         assert db.stat().st_ino == old_inode and not candidate.exists()
         with closing(sqlite3.connect(db)) as observer:
             assert observer.execute("SELECT title FROM records WHERE id='last'").fetchone() == ("new authority",)

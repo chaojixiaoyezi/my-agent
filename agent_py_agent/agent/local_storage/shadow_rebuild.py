@@ -35,6 +35,11 @@ from ..runtime_db.recovery_guard import (
     suppress_close_checkpoint,
 )
 from ..runtime_db.salvage import _source_signature
+from ..settings.defaults import (
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
+    DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
+)
 from . import schema
 from .maintenance import (
     _FTS_TABLES,
@@ -68,6 +73,8 @@ SHADOW_REBUILD_FTS_SAMPLE_COUNT = 5
 SHADOW_REBUILD_AUTO_MIN_FILE_BYTES = 512 * 1024 * 1024
 # SQL 进度回调的协作让步频率，以 SQLite 虚拟机指令计。
 SHADOW_REBUILD_SQL_PROGRESS_OP_COUNT = 16_384
+# 自动重建状态最多保存三个文件的代次证明及退避计数。
+SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES = 4096
 
 # 影子 SQLite 主库和临时库各自的页缓存上限（字节）。
 SHADOW_REBUILD_CACHE_BYTES = 8 * 1024 * 1024
@@ -84,6 +91,7 @@ _OFFLINE_PRECONDITION = "unmanaged_external_sqlite_writers_excluded"
 _BUILD_PHASES = frozenset({"preparing", "vacuum_into", "converting", "verifying", "verified_ready", "fenced_sync"})
 _SWITCH_PHASES = frozenset({"switching", "switched"})
 _SIDECARS = ("-wal", "-shm", "-journal")
+_RESUME_SUFFIXES = ("", "-wal", "-journal")
 # FTS 样本：正文或标题中第一段至少三个字符且不含 NUL 的连续文本（NUL 会截断 FTS5 查询串）。
 _NON_NUL_RUN_RE = re.compile(r"[^\x00]{3,}")
 _KEY_COLUMNS = (
@@ -104,6 +112,9 @@ class _AutomaticWindow:
     parents: tuple[tuple[int, int], ...]
     files_dir: Path
     files_parents: tuple[tuple[int, int], ...] | None
+    backoff_initial_seconds: float
+    backoff_max_seconds: float
+    owner_quiet_seconds: float
 
     def check(self):
         if time.monotonic() >= self.deadline:
@@ -170,6 +181,89 @@ def _operation_lock(db):
 # 函数用途: 判断值是否为有限实数。
 def _is_finite_number(value: object) -> bool:
     return not isinstance(value, bool) and isinstance(value, (int, float)) and math.isfinite(value)
+
+
+def _automatic_state_path(db):
+    return db.with_name(db.name + ".shadow-rebuild.automatic.json")
+
+
+def _validate_automatic_state(state):
+    if (not isinstance(state, dict) or state.keys() != {"failures", "next_attempt_at", "quiet_stamp", "quiet_since"}
+            or type(state["failures"]) is not int or state["failures"] < 0
+            or not _is_finite_number(state["next_attempt_at"]) or not _is_finite_number(state["quiet_since"])):
+        raise ValueError("local_db_shadow_automatic_state_invalid")
+    stamp = state["quiet_stamp"]
+    if stamp is not None and (
+        not isinstance(stamp, dict) or stamp.keys() != set(_RESUME_SUFFIXES) or stamp[""] is None
+        or not all(part is None or (isinstance(part, list) and len(part) == 5
+                                   and all(type(value) is int for value in part)
+                                   and all(value >= 0 for value in part[:3])) for part in stamp.values())
+    ):
+        raise ValueError("local_db_shadow_automatic_stamp_invalid")
+
+
+def _load_automatic_state(db):
+    path = _automatic_state_path(db)
+    raw = read_bytes_beneath(path.parent, (path.name,), max_bytes=SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES)
+    if raw is None:
+        return {"failures": 0, "next_attempt_at": 0, "quiet_stamp": None, "quiet_since": 0}
+    state = json.loads(raw)
+    _validate_automatic_state(state)
+    return state
+
+
+def _clear_automatic_state(db):
+    try:
+        _automatic_state_path(db).unlink()
+    except FileNotFoundError:
+        return
+    _sync_parent_directory(db)
+
+
+def _automatic_start_gate(db, window):
+    window.check()
+    window.verify_parents()
+    state = _load_automatic_state(db)
+    now = time.time()
+    if now < state["next_attempt_at"]:
+        return _not_started("shadow_background_backoff")
+    if window.owner_quiet_seconds == 0:
+        return None
+    stamp = _resume_file_stamp(db)
+    if stamp[""] is None:
+        return _not_started("shadow_background_path_unavailable")
+    if not _same_resume_stamp(db, stamp, state["quiet_stamp"]) or now < state["quiet_since"]:
+        state.update(quiet_stamp=stamp, quiet_since=now)
+        write_private_json_file_atomic_unlocked(_automatic_state_path(db), state)
+    if now - state["quiet_since"] < window.owner_quiet_seconds:
+        return _not_started("shadow_owner_recently_active")
+    return None
+
+
+def _prepare_automatic_discard(db, state):
+    if "automatic_backoff" not in state or "automatic_failure" in state:
+        return
+    initial, maximum = state["automatic_backoff"]
+    recorded = _load_automatic_state(db)
+    failures = recorded["failures"] + 1
+    try:
+        delay = min(maximum, math.ldexp(initial, failures - 1))
+    except OverflowError:
+        delay = maximum
+    recorded.update(failures=failures, next_attempt_at=time.time() + delay)
+    # 先撤销续跑证明，让旧版恢复也不会接管仅剩部分文件的候选。
+    prepared = {**state, "automatic_failure": recorded}
+    prepared.pop("conversion_proof", None)
+    prepared.pop("resume_proof", None)
+    _save(db, prepared, state["phase"])
+    state.clear()
+    state.update(prepared)
+
+
+def _publish_automatic_discard(db, state):
+    # 清理或回写中断后重放同一计数和时间，避免将一次丢弃计入两次。
+    if "automatic_failure" in state:
+        write_private_json_file_atomic_unlocked(_automatic_state_path(db), state["automatic_failure"])
 
 
 # LLM: 侧车路径随备份代次固定命名，便于崩溃恢复、回滚清理与过期清理共认同一事实。
@@ -258,6 +352,15 @@ def _load(db):
             or not isinstance(state.get("token"), str)
             or uuid.UUID(hex=state["token"]).hex != state["token"]):
         raise ValueError("local_db_shadow_journal_invalid")
+    if "automatic_backoff" in state:
+        policy = state["automatic_backoff"]
+        if (not isinstance(policy, list) or len(policy) != 2
+                or not all(_is_finite_number(seconds) and seconds > 0 for seconds in policy)):
+            raise ValueError("local_db_shadow_automatic_backoff_invalid")
+    if "automatic_failure" in state:
+        if "automatic_backoff" not in state:
+            raise ValueError("local_db_shadow_automatic_backoff_invalid")
+        _validate_automatic_state(state["automatic_failure"])
     if state["phase"] in _SWITCH_PHASES:
         if (type(state.get("old_epoch")) is not int or state["old_epoch"] < 1
                 or state.get("new_epoch") != state["old_epoch"] + 1
@@ -933,6 +1036,7 @@ def _switch(db, shadow, state, watcher, facts, records, deadline, now, hook, *, 
                     raise
                 _publish(db, shadow, backup, state, hook)
     _retire_artifact_guard(shadow)
+    _clear_automatic_state(db)
     _clear(db)
     return True
 
@@ -962,6 +1066,12 @@ def _discard(shadow, *, remove_retention=False, before_unlink=None):
             _backup_retention_path(shadow).unlink(missing_ok=True)
         _sync_parent_directory(shadow)
     _retire_artifact_guard(shadow)
+
+
+def _discard_rebuild(db, shadow, state):
+    _prepare_automatic_discard(db, state)
+    _discard(shadow)
+    _publish_automatic_discard(db, state)
 
 
 # LLM: 主文件身份决定唯一恢复分支；缺主库时绝不对旧 WAL 视图执行 SQLite 查询。
@@ -1033,7 +1143,7 @@ def _recover_locked(db, deadline=None, *, switch_only=False, preserve_verified=F
         if preserve_verified and _has_conversion_candidate(state):
             return {"recovered": False, "outcome": "conversion_candidate_pending"}
         if state["phase"] != "preparing":
-            _discard(shadow)
+            _discard_rebuild(db, shadow, state)
         outcome = "not_started_cleaned"
     else:
         fence_deadline = time.monotonic() + SHADOW_REBUILD_DEFAULT_FENCE_WINDOW_SECONDS
@@ -1045,6 +1155,12 @@ def _recover_locked(db, deadline=None, *, switch_only=False, preserve_verified=F
             outcome = _resume_switch(db, shadow, backup, state, deadline)
         _retire_artifact_guard(shadow)
         _retire_artifact_guard(backup)
+        if outcome == "switch_completed":
+            _clear_automatic_state(db)
+        else:
+            # 切换阶段由库身份恢复，退避旁路必须等原库复位后再读写。
+            _prepare_automatic_discard(db, state)
+            _publish_automatic_discard(db, state)
     _clear(db)
     return {"recovered": True, "outcome": outcome}
 
@@ -1094,7 +1210,7 @@ def _space_check(db, disk_free_fn):
 
 def _resume_file_stamp(path):
     stamp = {}
-    for suffix in ("", "-wal", "-journal"):
+    for suffix in _RESUME_SUFFIXES:
         try:
             info = _side(path, suffix).lstat()
         except FileNotFoundError:
@@ -1108,6 +1224,7 @@ def _resume_file_stamp(path):
 
 def _has_verified_candidate(state):
     return (state is not None and state["phase"] in {"verified_ready", "fenced_sync"}
+            and "automatic_failure" not in state
             and isinstance(state.get("resume_proof"), dict))
 
 
@@ -1142,6 +1259,7 @@ def _resumed_candidate_facts(db, shadow, watcher, records, state, window):
 
 def _has_conversion_candidate(state):
     return (state is not None and state["phase"] in {"converting", "verifying"}
+            and "automatic_failure" not in state
             and isinstance(state.get("conversion_proof"), dict))
 
 
@@ -1227,8 +1345,10 @@ def _build(db, shadow, watcher, records, state, hook, *, window=None):
         if any(os.path.lexists(_side(shadow, suffix)) for suffix in ("", *_SIDECARS)):
             raise ValueError("shadow_destination_already_exists")
         if window is not None:
-            window.check()
-            window.verify_parents()
+            gate = _automatic_start_gate(db, window)
+            if gate is not None:
+                raise RuntimeDatabaseDeferred(gate["reason"], effect_outcome="not_started")
+            _body_block_stamp(db).unlink(missing_ok=True)
         # mode=ro 设置只作用于 VACUUM INTO 的输出。
         watcher.execute("PRAGMA auto_vacuum=INCREMENTAL")
         _save(db, state, "vacuum_into")
@@ -1279,7 +1399,7 @@ def _build_failure(db, shadow, state, error):
                 "next_action": "下一空闲窗复核同一源库与正文代次后继续切换。",
             })
         if phase != "preparing":
-            _discard(shadow)
+            _discard_rebuild(db, shadow, state)
         if isinstance(error, _ShadowBodyMissing):
             _save_body_block(db, state["old_epoch"], error)
         _clear(db)
@@ -1343,12 +1463,14 @@ def shadow_rebuild_local_store(
                         "next_action": "检查原重建日志并调用 recover_interrupted_shadow_rebuild。"}
             require_plain_sqlite_files(db, beneath=db.parent)
             if pending is None:
+                if _window is not None:
+                    result = _automatic_start_gate(db, _window)
+                    if result is not None:
+                        return result
                 result = (_space_check(db, disk_free_fn) if _window is None
                           else _automatic_space_check(db, disk_free_fn, _window, _min_free_page_ratio))
                 if result is not None:
                     return result
-                if _window is not None:
-                    _body_block_stamp(db).unlink(missing_ok=True)
             if prune_first and not legal_hold:
                 if _store is None:
                     return _not_started("prune_requires_owning_store")
@@ -1364,6 +1486,10 @@ def shadow_rebuild_local_store(
                 "backup_retention_days": float(backup_retention_days),
             }
             shadow, _ = _artifacts(db, state)
+            if _window is not None and "automatic_backoff" not in state:
+                state["automatic_backoff"] = [_window.backoff_initial_seconds, _window.backoff_max_seconds]
+                if pending is not None:
+                    _save(db, state, state["phase"])
             if pending is None:
                 _save(db, state, "preparing")
             try:
@@ -1388,7 +1514,7 @@ def shadow_rebuild_local_store(
                     )
                     fence_elapsed = time.monotonic() - start
                 if not switched:
-                    _discard(shadow)
+                    _discard_rebuild(db, shadow, state)
                     _clear(db)
                     return _not_started("source_changed")
             except (OSError, sqlite3.Error, ValueError) as error:
@@ -1458,6 +1584,9 @@ def automatic_shadow_rebuild_step(
     db_path: Path, *, min_free_page_ratio: float, deadline: float, is_idle: Callable[[], bool],
     fence_window_seconds: float = SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS, files_dir: Path | None = None,
     owner_root: Path | None = None,
+    shadow_backoff_initial_seconds: float = DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS,
+    shadow_backoff_max_seconds: float = DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS,
+    shadow_owner_quiet_seconds: float = DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS,
     disk_free_fn=None,
 ) -> dict:
     """后台专用入口。调用方须提供受管原路径及非阻塞空闲检查，禁止外部 SQLite 写端绕过产品代次门。"""
@@ -1466,7 +1595,10 @@ def automatic_shadow_rebuild_step(
     files_dir = canonical_files if files_dir is None else Path(os.path.abspath(files_dir))
     if not (_is_finite_number(min_free_page_ratio) and 0 <= min_free_page_ratio <= 1
             and _is_finite_number(deadline) and callable(is_idle)
-            and _is_finite_number(fence_window_seconds) and fence_window_seconds > 0):
+            and _is_finite_number(fence_window_seconds) and fence_window_seconds > 0
+            and _is_finite_number(shadow_backoff_initial_seconds) and shadow_backoff_initial_seconds > 0
+            and _is_finite_number(shadow_backoff_max_seconds) and shadow_backoff_max_seconds > 0
+            and _is_finite_number(shadow_owner_quiet_seconds) and shadow_owner_quiet_seconds >= 0):
         raise ValueError("local_db_shadow_background_invalid_window")
     try:
         if time.monotonic() >= deadline:
@@ -1499,7 +1631,10 @@ def automatic_shadow_rebuild_step(
         return _not_started("shadow_background_path_unavailable", {"error_type": type(error).__name__})
     return shadow_rebuild_local_store(
         db, fence_window_seconds=fence_window_seconds, disk_free_fn=disk_free_fn,
-        _window=_AutomaticWindow(deadline, is_idle, db, tuple(parents), files_dir, files_parents),
+        _window=_AutomaticWindow(
+            deadline, is_idle, db, tuple(parents), files_dir, files_parents,
+            shadow_backoff_initial_seconds, shadow_backoff_max_seconds, shadow_owner_quiet_seconds,
+        ),
         _min_free_page_ratio=min_free_page_ratio,
     )
 

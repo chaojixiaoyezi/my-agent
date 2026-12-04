@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1983,
+  "count": 1987,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8996,6 +8996,14 @@
       "description": "跨进程代次锁繁忙时的有界轮询间隔。"
     },
     {
+      "name": "SHADOW_REBUILD_AUTOMATIC_STATE_MAX_BYTES",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 4096,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "自动重建状态最多保存三个文件的代次证明及退避计数。"
+    },
+    {
       "name": "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES",
       "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
       "value": 536870912,
@@ -11898,6 +11906,30 @@
       "unit": "天",
       "category": "其它",
       "description": "老散文件合包校验后保留原件的回滚冷静期。"
+    },
+    {
+      "name": "DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_INITIAL_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 900,
+      "unit": "秒",
+      "category": "其它",
+      "description": "自动影子重建丢弃一次尝试后的初始退避，单位秒。"
+    },
+    {
+      "name": "DEFAULT_LOCAL_STORE_SHADOW_REBUILD_BACKOFF_MAX_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 86400,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "自动影子重建连续丢弃后的退避上限，单位秒。"
+    },
+    {
+      "name": "DEFAULT_LOCAL_STORE_SHADOW_REBUILD_OWNER_QUIET_SECONDS",
+      "file": "agent_py_agent/agent/settings/defaults.py",
+      "value": 600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "全新影子重建开始前，源库及 WAL 最短的连续静默秒数。"
     },
     {
       "name": "DEFAULT_MODEL_CONTEXT_WINDOW_TOKENS",

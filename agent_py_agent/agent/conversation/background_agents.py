@@ -280,7 +280,7 @@ class BackgroundAgentService:
             return unknown
         used = available = unassigned = 0
         try:
-            with readonly_sqlite_connection(quota.path, blocking=False) as conn:
+            with readonly_sqlite_connection(quota.path, blocking=False, require_private_directory=False) as conn:
                 ready = conn.execute("SELECT complete FROM bootstrap WHERE owner_id=?", (quota.owner_id,)).fetchone()
                 if not ready or not ready[0]:
                     return unknown

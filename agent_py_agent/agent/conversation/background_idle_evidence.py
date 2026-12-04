@@ -267,7 +267,9 @@ def _runtime_child_proof(runtime, thread, stamps):
         after = ("", "", 0)
     deadline = time.monotonic() + .025
     active = _RUN_OPEN.replace("status", "ar.status")
-    with readonly_sqlite_connection(runtime, blocking=False, deadline=deadline, stable_wal_snapshot=True) as conn:
+    with readonly_sqlite_connection(
+        runtime, blocking=False, deadline=deadline, stable_wal_snapshot=True, require_private_directory=False,
+    ) as conn:
         conn.set_progress_handler(lambda: int(time.monotonic() >= deadline), 64)
         try:
             rows = conn.execute(
@@ -350,6 +352,8 @@ def _child_evidence(host, thread):
     if runtime_stamps[0][1] is not None:
         # SHM read-mark 由正常只读连接推进，不是提交代次。
         runtime_stamps = tuple((path, stamp) for path, stamp in runtime_stamps if path.suffix != ".db-shm")
+        # 目录权限变化不更新库文件时标，也必须使缓存的只读证明失效。
+        runtime_stamps = (*runtime_stamps, (runtime.parent, _stamp(runtime.parent)))
         _runtime_child_proof(runtime, thread, runtime_stamps)
     elif any(stamp is not None for _path, stamp in runtime_stamps[1:]):
         raise ValueError("idle_runtime_child_coverage_unknown")

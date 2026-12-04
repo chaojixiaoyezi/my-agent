@@ -57,7 +57,7 @@ def _create_job(repository: SchedulerRepository, *, now: float, name: str) -> st
 
 # LLM: The helper traverses the production reserve/claim/running/finish CAS sequence and returns only persisted identities.
 # 函数用途: 在指定时间完成一次真实到期运行。
-def _finish_due_run(repository: SchedulerRepository, *, now: float) -> str:
+def _finish_due_run(repository: SchedulerRepository, *, now: float, delivery_status: str = "") -> str:
     reserved = repository.reserve_due_runs(now=now)
     assert len(reserved) == 1
     run_id = str(reserved[0]["run_id"])
@@ -68,7 +68,7 @@ def _finish_due_run(repository: SchedulerRepository, *, now: float) -> str:
     terminal = repository.finish_run(
         run_id,
         claim_id,
-        SchedulerRunFinish(status="done", now=now + 3),
+        SchedulerRunFinish(status="done", now=now + 3, delivery_status=delivery_status),
     )
     assert terminal["status"] == "done"
     return run_id
