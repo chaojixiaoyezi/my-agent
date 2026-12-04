@@ -289,3 +289,171 @@ def test_direct_creation_publishes_under_authoritative_business_root(tmp_path):
         assert creation_generation(workspace, root_id=other) == independent
     child = agent.subagents.list_runs_for_root_report(bound_root).runs[0]
     assert (child.root_id, child.parent_id) == (bound_root, bound_root)
+
+
+
+@pytest.mark.parametrize("root", ["", "task-publish-scope"])
+def test_durable_child_projection_leaves_creation_barriers_available(tmp_path, monkeypatch, root):
+    from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
+    from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents.services.persistence import projections
+    from agent_py_agent.agent.subagents.services.persistence import service as persistence
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    manager = agent.subagents
+    entered, release = threading.Event(), threading.Event()
+    cancellation = CancellationToken()
+    results, staged = [], []
+    real = persistence.publish_derived_projections
+
+    def stalled(manager, task, *args, **kwargs):
+        if threading.current_thread() is worker:
+            staged.append(task)
+            entered.set()
+            assert release.wait(5)
+        return real(manager, task, *args, **kwargs)
+
+    monkeypatch.setattr(persistence, "publish_derived_projections", stalled)
+
+    def create():
+        if root:
+            agent._current_run_params = RunParams(task_id=root, task_attributes={"conversation_task_id": root})
+        return module.CreateSubagentsTool(agent).execute({
+            "items": [{
+                "goal": "子任务",
+                "context_packs": [{
+                    "kind": "idempotency_contract",
+                    "contract": {
+                        "schema": "subagent_idempotency_contract.v1", "kind": "test",
+                        "idempotency_key": "projection-test", "scope_refs": ["output/result.md"],
+                    },
+                }],
+            }],
+            "defer_start": True,
+        })
+
+    def create_with_cancellation():
+        with bind_cancellation_token(cancellation):
+            results.append(create())
+
+    worker = threading.Thread(target=create_with_cancellation)
+    worker.start()
+    try:
+        assert entered.wait(5)
+        (child,) = staged
+        with manager.creation_guard(blocking=False):
+            report = manager.list_runs_for_root_report(root or child.root_id)
+            assert report.complete and not report.pending_ids
+            assert [task.id for task in report.runs] == [child.id]
+        duplicate = create()
+        assert duplicate.ok
+        payload = json.loads(duplicate.output)
+        assert payload["created_run_ids"] == [] and payload["reused_run_ids"] == [child.id]
+        with manager.root_creation_guard(root or child.root_id, blocking=False):
+            newer = manager.mutate(child.id, lambda task: setattr(task, "status", "CANCELLED"))
+        cancellation.cancel("测试取消")
+    finally:
+        release.set()
+        worker.join(5)
+    assert not worker.is_alive()
+    assert len(results) == 1 and results[0].error_code == "CANCELLED"
+    latest = manager.load(child.id)
+    assert latest.status == "CANCELLED" and latest.state_revision == newer.state_revision
+    assert projections._published_revision(manager.workspace, child.id) == newer.state_revision
+
+
+def test_creation_registers_local_task_once_after_releasing_creation_guard(tmp_path, monkeypatch):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    manager = agent.subagents
+    registry = manager.local_store.task_registry
+    register = registry.register_task
+    calls = []
+
+    def observe_registration(**kwargs):
+        calls.append((kwargs["task_id"], coordination.holds_any_creation_guard()))
+        return register(**kwargs)
+
+    monkeypatch.setattr(registry, "register_task", observe_registration)
+    child = manager.create_run(goal="登记子任务", thought="", plan=[])
+    assert calls == [(child.id, False)]
+
+
+def test_cancelled_batch_publishes_committed_prefix_without_a_pending_marker(tmp_path, monkeypatch):
+    from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents.services.persistence import projections
+    from agent_py_agent.agent.subagents.services.persistence import service as persistence
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    manager = agent.subagents
+    cancellation = CancellationToken()
+    committed = []
+    real_save = manager.save
+
+    def cancel_after_first_commit(task, **kwargs):
+        real_save(task, **kwargs)
+        committed.append(task)
+        cancellation.cancel("停止已提交前缀后的创建")
+
+    monkeypatch.setattr(manager, "save", cancel_after_first_commit)
+    monkeypatch.setattr(persistence, "note_projection_pending", lambda *_: None)
+    monkeypatch.setattr(module, "publish_created_subagents", lambda *_: pytest.fail("取消后不得进入启动阶段"))
+    with bind_cancellation_token(cancellation):
+        outcome = module.CreateSubagentsTool(agent).execute({
+            "items": [{"goal": "前缀子任务"}, {"goal": "取消后的子任务"}],
+        })
+
+    assert not outcome.ok and outcome.error_code == "CANCELLED"
+    (child,) = committed
+    assert manager.load(child.id).state_revision == child.state_revision
+    assert projections._published_revision(manager.workspace, child.id) == child.state_revision
+
+
+def test_recursive_creation_records_delegation_scope_once_in_authority_transaction(tmp_path):
+    from agent_py_agent.agent.agent_core.hierarchy_tools import _materialize_child_creation
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.subagents.services.hierarchy.scheduler import (
+        HierarchyChildSpec,
+        HierarchyScheduleRequest,
+    )
+
+    manager = SubAgentManager(tmp_path / "runs", workspace_root=tmp_path)
+    repo = manager.runtime_db = RuntimeRepository(tmp_path / "runtime.db")
+    manager.owner_id = "owner-1"
+    parent = manager.create_run(goal="父任务", thought="", plan=[])
+    with repo._runtime_connection() as conn:
+        conn.execute("CREATE TABLE scope_write_trace(scope_json TEXT)")
+        conn.execute("""
+            CREATE TRIGGER trace_scope_write AFTER UPDATE OF granted_scope_json ON delegations
+            BEGIN
+                INSERT INTO scope_write_trace VALUES (NEW.granted_scope_json);
+            END;
+        """)
+        conn.commit()
+    prepared = HierarchyScheduleRequest(
+        parent_run_id=parent.id,
+        child_specs=[HierarchyChildSpec(
+            goal="递归子任务", agent_name="worker-1", role="worker",
+            attributes={"delegation_constraints": {"max_cumulative_children": 2}},
+        )],
+        apply=True,
+    )
+    agent = SimpleNamespace(subagents=manager)
+    with manager.creation_guard():
+        finish = _materialize_child_creation(agent, {"defer_start": True}, prepared, tool_name="create_subagents")
+
+    assert callable(finish)
+    (child_id,) = manager.load(parent.id).child_ids
+    expected = manager.load(child_id).attributes["delegation_constraints"]
+    with repo._runtime_connection() as conn:
+        (row,) = conn.execute("SELECT scope_json FROM scope_write_trace").fetchall()
+    assert json.loads(row["scope_json"]) == expected

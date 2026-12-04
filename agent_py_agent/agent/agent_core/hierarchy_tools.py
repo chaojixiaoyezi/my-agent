@@ -135,6 +135,7 @@ def execute_child_creation(
         owner_reservation_held,
         release_owner_reservation,
     )
+    from ..subagents.services.persistence.service import defer_creation_projections
     from .orchestration_tools import (
         _owner_reservation_lost_result,
         _pinned_creation_generation,
@@ -159,7 +160,7 @@ def execute_child_creation(
             manager = agent.subagents
             root = _nested_publication_root(manager, prepared)
             guard = manager.root_creation_guard(root) if root else _creation_guard(agent)
-            with bind_owner_reservation(reservation), guard:
+            with bind_owner_reservation(reservation), defer_creation_projections(manager), guard:
                 raise_if_cancelled()
                 if reservation is not None and not owner_reservation_held(reservation):
                     return _owner_reservation_lost_result()
@@ -178,10 +179,8 @@ def execute_child_creation(
                     advice = apply_subagent_model_decision(agent, decision, outcome, _decision_children(agent, params, prepared))
                     for index, proposal in advice.items():
                         prepared.prepared_runs[index] = replace(prepared.prepared_runs[index], model_advice=proposal)
-                if not root:
-                    return _materialize_child_creation(agent, params, prepared, tool_name=tool_name)
                 publication = _materialize_child_creation(
-                    agent, params, prepared, tool_name=tool_name, release_before_start=True,
+                    agent, params, prepared, tool_name=tool_name,
                 )
             raise_if_cancelled()
             return publication() if callable(publication) else publication
@@ -327,7 +326,7 @@ def _decision_children(agent: object, params: dict, prepared: HierarchyScheduleR
 # LLM: 原递归保存出口持创建锁；包资格只给同一已授权准备对象，既有复用/调度判定及模型建议边界保持。
 # 函数用途: 沿原层级调度器物化已校验的孩子并发布启动回执。
 def _materialize_child_creation(agent: object, params: dict, prepared: HierarchyScheduleRequest, *,
-                                tool_name: str, release_before_start=False):
+                                tool_name: str):
     from ..capability.subagent_package_entries import (
         prepare_subagent_entry_initialization,
         subagent_entries_enabled,
@@ -352,10 +351,7 @@ def _materialize_child_creation(agent: object, params: dict, prepared: Hierarchy
             error_code="TOOL_PERMISSION_DENIED",
             effect_outcome="not_started",
         )
-    _persist_scheduled_delegation_scopes(agent, result)
-    if release_before_start:
-        return lambda: _child_creation_response(agent, result, params, tool_name=tool_name)
-    return _child_creation_response(agent, result, params, tool_name=tool_name)
+    return lambda: _child_creation_response(agent, result, params, tool_name=tool_name)
 
 
 def _child_creation_response(agent, result, params, *, tool_name: str) -> ToolHandlerOutcome:
@@ -383,33 +379,6 @@ def _child_creation_response(agent, result, params, *, tool_name: str) -> ToolHa
             tool_name=tool_name,
         ),
     )
-
-
-# LLM: 将递归物化新创建的子代理约束同步落入 delegations.granted_scope_json 权威表。
-# 函数用途: 在 schedule_child_runs 成功后更新 delegations 记录。
-def _persist_scheduled_delegation_scopes(agent: object, result: HierarchyScheduleResult) -> None:
-    manager = getattr(agent, "subagents", None)
-    if manager is None or not result.created_run_ids:
-        return
-    repo = getattr(manager, "runtime_db", None)
-    if repo is None:
-        return
-    for run_id in result.created_run_ids:
-        try:
-            task = manager.load(run_id)
-            if task and isinstance(getattr(task, "attributes", None), dict):
-                constraints_data = task.attributes.get("delegation_constraints")
-                if constraints_data:
-                    with repo._runtime_connection() as conn:
-                        conn.execute(
-                            """UPDATE delegations SET granted_scope_json = ?
-                            WHERE child_agent_run_id = ?
-                               OR child_agent_run_id IN (SELECT agent_run_id FROM agent_runs WHERE run_id = ?)""",
-                            (json.dumps(constraints_data, ensure_ascii=False), run_id, run_id),
-                        )
-                        conn.commit()
-        except Exception:
-            pass
 
 
 def _schedule_error(
