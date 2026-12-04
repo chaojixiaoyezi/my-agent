@@ -2228,7 +2228,18 @@ def _catalog_segments(owner, db, since, result):
                 else:
                     gen, first, last = _round_range(raw, frame['pos'], leaf)
                     _index_rounds(db, task_id, gen, frame['pos'], first, last, len(raw), ptr)
-                    if 'published' in frame:
+                    if frame.get('published') == 1 or (bounds is not None and 'published' in frame):
+                        # 正文允许被合包帧覆盖，任务头仍须凭已提交的单轮追加帧重建。
+                        if first == last:
+                            db.execute(
+                                'INSERT INTO head_appends VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?) '
+                                'ON CONFLICT(task_id,generation,pos,base_updated_at,base_sha256) DO UPDATE SET '
+                                '(sequence,segment,offset,length,sha256,original_relpath,updated_at,packed_at)='
+                                '(excluded.sequence,excluded.segment,excluded.offset,excluded.length,'
+                                'excluded.sha256,excluded.original_relpath,excluded.updated_at,excluded.packed_at) '
+                                'WHERE excluded.updated_at>=head_appends.updated_at',
+                                (task_id, gen, frame['pos'], *frame['base'], first, *ptr),
+                            )
                         db.execute(
                             'INSERT INTO sparse_tail VALUES (?,?,?,?) ON CONFLICT(task_id) DO UPDATE SET '
                             '(updated_at,base_updated_at,base_sha256)='
@@ -2366,23 +2377,24 @@ def _replay_head_suffix(owner, db, record, row):
     if not ref or ref.get('retired') or ref['stamp'][0]:
         return version
     # 只有快照之后、同一虚拟代、从精确字节和序号水位继续追加的单轮次可前推任务头。
-    # 旧格式原件与替换卷都不能冒用这里的追加语义。
+    anchor = (record['updated_at'], record['sha256'])
     chunks = db.execute(
-        'SELECT * FROM rounds WHERE task_id=? AND generation=? AND pos>=? ORDER BY pos',
-        (row['task_id'], ref['generation'], ref['stamp'][2]),
+        'SELECT * FROM head_appends WHERE task_id=? AND generation=? AND pos>=? '
+        'AND base_updated_at=? AND base_sha256=? ORDER BY pos',
+        (row['task_id'], ref['generation'], ref['stamp'][2], *anchor),
     )
     for chunk in chunks:
         expected_position = row['_rounds']['stamp'][2]
         expected_sequence = row['_rounds']['count'] + 1
         if (
             chunk['pos'] != expected_position or chunk['updated_at'] <= version
-            or chunk['first_seq'] != expected_sequence or chunk['last_seq'] != expected_sequence
+            or chunk['sequence'] != expected_sequence
         ):
             break
         envelope, raw = _read_pointer(owner, chunk, envelope=True)
         if 'published' not in envelope:
             break
-        if envelope['base'] != (record['updated_at'], record['sha256']):
+        if envelope['base'] != anchor:
             raise ValueError('TASK_PACK_ROLLBACK_HEAD_ANCHOR_MISMATCH')
         frame, = _frames(raw)
         data = frame['row']
@@ -2393,6 +2405,14 @@ def _replay_head_suffix(owner, db, record, row):
             row, data, ref['generation'], expected_sequence, expected_position + len(raw), version,
             ref.get('segments', []),
         )
+    # 若字节与轮次水位都有证明，但绑定到另一任务头，保留明确的基座冲突回执。
+    current = row['_rounds']
+    if db.execute(
+        'SELECT 1 FROM head_appends WHERE task_id=? AND generation=? AND pos=? AND sequence=? '
+        'AND updated_at>? AND (base_updated_at,base_sha256)<>(?,?) LIMIT 1',
+        (row['task_id'], ref['generation'], current['stamp'][2], current['count'] + 1, version, *anchor),
+    ).fetchone():
+        raise ValueError('TASK_PACK_ROLLBACK_HEAD_ANCHOR_MISMATCH')
     return version
 
 
@@ -2498,6 +2518,11 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
         db.execute(
             f'CREATE TABLE head_frames(task_id TEXT NOT NULL,{_COLUMNS},'
             'PRIMARY KEY(task_id,updated_at,sha256)) WITHOUT ROWID'
+        )
+        db.execute(
+            'CREATE TABLE head_appends(task_id TEXT NOT NULL,generation TEXT NOT NULL,pos INTEGER NOT NULL,'
+            'base_updated_at INTEGER NOT NULL,base_sha256 TEXT NOT NULL,sequence INTEGER NOT NULL,'
+            f'{_COLUMNS},PRIMARY KEY(task_id,generation,pos,base_updated_at,base_sha256)) WITHOUT ROWID'
         )
         db.execute(
             'CREATE TABLE sparse_tail(task_id TEXT PRIMARY KEY, updated_at INTEGER NOT NULL,'

@@ -205,7 +205,73 @@ def test_sparse_round_publication_recovers_after_interruption(tmp_path, monkeypa
 
 
 @pytest.mark.parametrize('owner_id', OWNERS)
-def test_detached_rollback_rejects_gap_before_published_suffix(tmp_path, owner_id):
+def test_rollback_replays_sparse_head_after_round_body_repacking(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    for sequence in (1, 2, 3):
+        inspector.append_round(TASK, _round(sequence), create_if_missing=True, include_rounds=False)
+    expected = inspector.get_task_call_page(TASK)
+    segments = owner.joinpath(*packed._SEGMENTS)
+    suffix = [(frame, raw) for frame, raw in _segment_frames(segments) if frame.get('published') == 1]
+    assert [json.loads(raw)['sequence'] for _, raw in suffix] == [2, 3]
+    assert all(frame['pos'] > 0 for frame, _ in suffix)
+
+    legacy = owner.joinpath(*packed._LEGACY)
+    head = legacy / f'{TASK}.json'
+    sidecar = legacy / f'{TASK}.rounds.jsonl'
+    install_image = packed._install_image
+
+    def interrupt_before_head(home, name, chunks, updated, expected_size=None):
+        if name == head.name:
+            assert sidecar.is_file() and not head.exists()
+            raise RuntimeError('interrupted before publishing the legacy head')
+        return install_image(home, name, chunks, updated, expected_size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed, '_install_image', interrupt_before_head)
+        with pytest.raises(RuntimeError, match='interrupted before publishing the legacy head'):
+            packed.unpack_segments_to_legacy(owner)
+
+    expected_body = sidecar.read_bytes()
+    last_revision = suffix[-1][0]['updated_at']
+    migrated_revision = last_revision + 1_000_000
+    os.utime(sidecar, ns=(migrated_revision, migrated_revision))
+    for _ in range(30):
+        receipt = packed.compact_legacy_task_calls_slice(owner, max_ms=500, allow_unlink=False)
+        assert receipt['skipped'] == 0, receipt
+        if receipt['complete']:
+            break
+    else:
+        pytest.fail('轮次正文归档未完成')
+    assert not head.exists()
+    with packed._pack_db(owner) as db:
+        body_positions = db.execute('SELECT pos,raw_size,updated_at FROM rounds WHERE task_id=?', (TASK,)).fetchall()
+    assert [tuple(position) for position in body_positions] == [(0, len(expected_body), migrated_revision)]
+
+    detached = tmp_path / 'detached' / 'owners' / owner_id
+    shutil.copytree(segments, detached.joinpath(*packed._SEGMENTS))
+    for restore in (owner, detached):
+        rollback = packed.unpack_segments_to_legacy(restore)
+        assert rollback['complete'] and rollback['conflicts'] == 0, rollback
+        restored = restore.joinpath(*packed._LEGACY)
+        metadata = json.loads((restored / head.name).read_bytes())
+        assert metadata['_rounds']['count'] == 3
+        assert metadata['token_usage'] == expected['task']['token_usage']
+        assert metadata['_rounds']['timeline'] == expected['task']['_rounds']['timeline']
+        restored_body = (restored / sidecar.name).read_bytes()
+        assert restored_body == expected_body
+        assert [json.loads(line)['row'] for line in restored_body.splitlines()[1:]] == expected['rows']
+        repeated = packed.unpack_segments_to_legacy(restore)
+        assert repeated['complete'] and repeated['restored'] == 0, repeated
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+@pytest.mark.parametrize(
+    'reason', ['TASK_PACK_ROLLBACK_ROUND_SUFFIX_GAP', 'TASK_PACK_ROLLBACK_HEAD_ANCHOR_MISMATCH'],
+    ids=['missing-round', 'wrong-anchor'],
+)
+def test_detached_rollback_rejects_invalid_published_suffix(tmp_path, owner_id, reason):
     owner = tmp_path / 'source/owners' / owner_id
     owner.mkdir(parents=True)
     inspector = TaskCallInspector(owner, owner_id=owner_id)
@@ -225,15 +291,19 @@ def test_detached_rollback_rejects_gap_before_published_suffix(tmp_path, owner_i
                 sequence = json.loads(raw)['sequence']
                 published.append(sequence)
                 if sequence == 2:
-                    continue
+                    if reason == 'TASK_PACK_ROLLBACK_ROUND_SUFFIX_GAP':
+                        continue
+                    changed = json.loads(line)
+                    changed['base'][0] -= 1
+                    line = (json.dumps(changed, separators=(',', ':')) + '\n').encode()
             kept.append(line)
-        if len(kept) != len(original):
+        if kept != original:
             path.write_bytes(b''.join(kept))
     assert sorted(published) == [2, 3]
 
     result = packed.unpack_segments_to_legacy(detached)
     assert not result['complete'] and result['restored'] == 0, result
-    assert result['errors'] == [dict(name=TASK, reason='TASK_PACK_ROLLBACK_ROUND_SUFFIX_GAP')]
+    assert result['errors'] == [dict(name=TASK, reason=reason)]
     legacy = detached / 'data/telemetry/task_calls'
     assert not (legacy / f'{TASK}.json').exists()
     assert not (legacy / f'{TASK}.rounds.jsonl').exists()
