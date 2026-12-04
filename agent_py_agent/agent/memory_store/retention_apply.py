@@ -4,6 +4,7 @@ from __future__ import annotations
 
 """Memory v2 retention 计划的重验证与执行。"""
 
+import hashlib
 import json
 import logging
 import os
@@ -89,6 +90,8 @@ from .retention_scan import (
     security_audit_paths,
     security_audit_prefix_fingerprint,
     security_audit_segment_fingerprint,
+    subagent_scratch_child_protected,
+    subagent_scratch_parent_pinned,
     task_scratch_unlocked,
     trash_payload_pinned,
     tree_fingerprint,
@@ -653,7 +656,7 @@ def _finish_failed_trash(destination, *, action, payload, now, restored):
         pass
 
 
-def _subagent_scratch_parent_unpinned(home, action, pinned_ids) -> bool:
+def _subagent_scratch_unpinned(home, action, pinned_ids) -> bool:
     authority = action.authority_path
     if authority is None or pinned_ids is None:
         return False
@@ -668,12 +671,22 @@ def _subagent_scratch_parent_unpinned(home, action, pinned_ids) -> bool:
             or _subagent_state_path(run_root) != authority):
         return False
     try:
-        parts = (work / "state.json").relative_to(owner).parts
-        content = read_bytes_beneath(owner, parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
-        parent = json.loads(content) if content is not None else None
+        parent_bytes = read_bytes_beneath(owner, (work / "state.json").relative_to(owner).parts,
+                                          max_bytes=STORAGE_LANE_SLICE_BYTES)
+        if parent_bytes is None:
+            return False
+        parent = json.loads(parent_bytes)
+        if not isinstance(parent, dict) or not parent or subagent_scratch_parent_pinned(parent, pinned_ids):
+            return False
+        child_bytes = read_bytes_beneath(owner, authority.relative_to(owner).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+        if child_bytes is None or not _fingerprint_matches(
+            action.authority_fingerprint, hashlib.sha256(child_bytes).hexdigest(),
+        ):
+            return False
+        child = json.loads(child_bytes)
     except (OSError, ValueError, RecursionError):
         return False
-    return isinstance(parent, dict) and bool(parent) and not completed_task_run_pinned(parent, pinned_ids)
+    return isinstance(child, dict) and bool(child) and not subagent_scratch_child_protected(child, authority, pinned_ids)
 
 
 # LLM: task/tool/subagent的权威状态、目录及摘要均须不变；同卷原子移动，EXDEV拒绝且补偿失败保留payload。
@@ -689,10 +702,7 @@ def _trash_tree(
         return replace(action, status="missing")
     if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
         return replace(action, status="state_changed")
-    if action.category == "subagent_scratch" and (
-        not _subagent_scratch_parent_unpinned(home, action, pinned_ids)
-        or not _authority_still_eligible(action, completed_task_pinned_ids=pinned_ids)
-    ):
+    if action.category == "subagent_scratch" and not _subagent_scratch_unpinned(home, action, pinned_ids):
         return replace(action, status="state_changed")
     destination = _validated_destination(home, action)
     payload = destination / "payload"

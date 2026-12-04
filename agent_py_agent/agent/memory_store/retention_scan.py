@@ -4197,6 +4197,22 @@ def _tool_output_actions(
 
 # LLM: 旧 subagent scratch 清理继续使用同一 v2 plan/apply；只有子代理自身 terminal state 能授权删除。
 # 函数用途: 规划终态子代理的 inbox/outbox/compactions/tool_outputs 临时目录。
+def subagent_scratch_parent_pinned(state: dict, pinned_ids) -> bool:
+    task_id = state.get("task_id")
+    return ((isinstance(task_id, str) and task_id.strip() in pinned_ids)
+            or completed_task_run_pinned(state, pinned_ids))
+
+
+def subagent_scratch_child_protected(state: dict, authority: Path, pinned_ids) -> bool:
+    if completed_task_run_pinned(state, pinned_ids):
+        return True
+    if authority.name != "canonical_state.json" or "id" not in state:
+        return False
+    # canonical 的 id 只在本子代理目录内解释。与目录身份冲突时保留现场。
+    run_id = state["id"]
+    return not isinstance(run_id, str) or run_id != authority.parent.name or run_id in pinned_ids
+
+
 def _subagent_scratch_actions(
     *,
     home: object,
@@ -4226,7 +4242,7 @@ def _subagent_scratch_actions(
             code="MEMORY_RETENTION_TASK_STATE_INVALID",
         )
         if (task_state is None or str(task_state.get("task_id") or "") in held_task_ids
-                or completed_task_run_pinned(task_state, pinned_ids)):
+                or subagent_scratch_parent_pinned(task_state, pinned_ids)):
             continue
         for run_root in sorted(path for path in agents_dir.iterdir() if path.is_dir()):
             authority = _subagent_state_path(run_root)
@@ -4237,7 +4253,7 @@ def _subagent_scratch_actions(
                 errors,
                 code="MEMORY_RETENTION_SUBAGENT_STATE_INVALID",
             )
-            if state is None or completed_task_run_pinned(state, pinned_ids):
+            if state is None or subagent_scratch_child_protected(state, authority, pinned_ids):
                 continue
             status = str(state.get("status") or "").strip().upper()
             updated = _timestamp(state.get("updated_at"))

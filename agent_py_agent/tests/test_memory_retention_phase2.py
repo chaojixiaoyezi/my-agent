@@ -1033,21 +1033,28 @@ def test_recent_terminal_workspace_scratch_keeps_primary_run_references(
     assert output.read_text() == "preserve"
 
 
-@pytest.mark.parametrize("referenced", ["child", "parent"])
+@pytest.mark.parametrize("referenced", ["child", "parent", "canonical_child", "parent_task"])
 def test_subagent_scratch_primary_run_pin_protects_all_children_and_rechecks_apply(tmp_path, monkeypatch, referenced):
     from dataclasses import replace
 
     from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
+    from agent_py_agent.agent.subagents.models import SubAgentTask
+    from agent_py_agent.agent.subagents.services.agent_run_state import (
+        build_agent_run_state,
+        write_agent_run_state,
+    )
 
     home, candidates, service = runtime(tmp_path)
     task = home.owner_tasks_dir / "2025-01-01/workspace-key"
     terminal_at = NOW.timestamp() - 90 * 86400
     run_id = "protected-run"
+    parent_protected = referenced in {"parent", "parent_task"}
     old_file(task / "work/state.json", json.dumps({
-        "task_id": "task-key", "status": "DONE", "updated_at": terminal_at,
+        "task_id": run_id if referenced == "parent_task" else "task-key",
+        "status": "DONE", "updated_at": terminal_at,
         "primary_run_id": run_id if referenced == "parent" else "parent-run",
     }))
-    protected = task / "work/agents/nested-key"
+    protected = task / "work/agents" / (run_id if referenced == "canonical_child" else "nested-key")
     sibling = task / "work/agents/sibling-key"
     old_file(protected / "state.json", json.dumps({
         "status": "DONE", "updated_at": terminal_at, "primary_run_id": "different-legacy-run",
@@ -1055,11 +1062,19 @@ def test_subagent_scratch_primary_run_pin_protects_all_children_and_rechecks_app
     canonical = old_file(protected / "canonical_state.json", json.dumps({
         "status": "DONE", "updated_at": terminal_at, "primary_run_id": run_id if referenced == "child" else "child-run",
     }))
+    if referenced == "canonical_child":
+        state = build_agent_run_state(SubAgentTask(
+            id=run_id, goal="run", thought="", plan=[], status="DONE", updated_at=terminal_at,
+            task_workspace_dir=str(task), agent_run_workspace_dir=str(protected),
+        ))
+        assert state.canonical_path == canonical
+        assert state.payload["id"] == run_id and "run_id" not in state.payload and "primary_run_id" not in state.payload
+        write_agent_run_state(state)
     old_file(sibling / "state.json", json.dumps({
         "status": "DONE", "updated_at": terminal_at, "primary_run_id": "sibling-run",
     }))
     paths = {protected / relative for relative in scan._SUBAGENT_SCRATCH_PATHS}
-    if referenced == "parent":
+    if parent_protected:
         paths.add(sibling / "inbox")
     for path in paths | {sibling / "inbox"}:
         old_file(path / "payload.txt", "preserve")
@@ -1072,19 +1087,19 @@ def test_subagent_scratch_primary_run_pin_protects_all_children_and_rechecks_app
 
     old_file(home.owner_tasks_dir / "2026-10-01/active/work/state.json", json.dumps({
         "task_id": "active", "status": "RUNNING", "updated_at": NOW.timestamp(),
-        "source_refs": [{"run_id": run_id}],
+        "source_refs": [{"task_id" if referenced == "parent_task" else "run_id": run_id}],
     }))
     _after_hot_quiet(monkeypatch)
     planned = _complete_plan(service, now=NOW)
     scratch_paths = {action.path for action in planned.actions if action.category == "subagent_scratch"}
     assert not scratch_paths & paths
-    assert (sibling / "inbox" in scratch_paths) is (referenced == "child")
+    assert (sibling / "inbox" in scratch_paths) is not parent_protected
     report = execute_retention_plan(home=home, candidates=candidates,
                                     plan=replace(original, actions=protected_actions), now=NOW)
     assert {action.path for action in report.actions if action.status == "state_changed"} == paths
     assert all((path / "payload.txt").read_text() == "preserve" for path in paths)
 
-    if referenced == "child":
+    if not parent_protected:
         control = next(action for action in planned.actions if action.path == sibling / "inbox")
         carried = execute_retention_plan(home=home, candidates=candidates,
                                          plan=replace(planned, actions=(control,)), now=NOW)
