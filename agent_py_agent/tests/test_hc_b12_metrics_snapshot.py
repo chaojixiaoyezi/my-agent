@@ -109,18 +109,27 @@ def test_series_budget_preserves_registered_labels_and_additive_overflow(monkeyp
     assert 'model="c"' not in rendered
 
 
-def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch):
-    gateway, owners, home = _seed(tmp_path)
+@pytest.mark.parametrize("owner_id", [_OWNER, "local/main"])
+def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch, owner_id):
+    gateway, owners, home = _seed(tmp_path, owner=owner_id)
     home.joinpath(*task_rounds._parts(_REQUEST)).unlink()
     monkeypatch.setattr(task_call_retention, "TELEMETRY_VOLUME_MAX_BYTES", 300)
-    inspector = TaskCallInspector(home, owner_id=_OWNER)
+    inspector = TaskCallInspector(home, owner_id=owner_id)
+    bucket = task_call_retention.cold_segment_bucket
     for index in range(8):
+        monkeypatch.setattr(task_call_retention, "cold_segment_bucket",
+                            lambda period, at, index=index: bucket(period, _T0 + index * 86400))
         inspector.append_round(
             _REQUEST, {"started_at": _T0 + 0.2 + index * 0.1, "duration_ms": 100.0, "model": "m1"},
             create_if_missing=True, include_rounds=False,
         )
     args = dict(gateway_root=gateway, owners_dir=owners, request_id=_REQUEST)
-    first = message_stage_timeline(**args, summary_only=True)
+    def forbid_round_body(*args, **kwargs):
+        pytest.fail("时间线概要读取了合包轮次正文")
+
+    with monkeypatch.context() as summary_patch:
+        summary_patch.setattr(task_call_retention, "_read_round_rows", forbid_round_body)
+        first = message_stage_timeline(**args, summary_only=True)
     assert "rounds" not in first["coverage"]
     assert first["summary"]["model_rounds"] == 8 and first["summary"]["managed_tool_count"] == 1
     with sqlite3.connect(home / "runtime.db") as connection:
@@ -137,12 +146,21 @@ def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch)
     assert summary["summary"]["managed_tool_total_ms"] == 150.0
 
     reference = inspector._read(_REQUEST)["_rounds"]
-    sealed = reference["segments"][0]
-    home.joinpath(*task_rounds._segment_parts(_REQUEST, sealed["generation"])).unlink()
+    assert reference["segments"]
+    with task_call_retention._pack_db(home) as db:
+        oldest = db.execute(
+            "SELECT segment, last_seq FROM rounds WHERE task_id=? ORDER BY first_seq LIMIT 1", (_REQUEST,)
+        ).fetchone()
+    (home / "data" / "telemetry" / "task_calls_segments" / oldest["segment"]).unlink()
     missing = message_stage_timeline(**args)
     assert missing["coverage"]["rounds"].startswith("partial:")
-    assert missing["summary"]["model_rounds"] == 8 - sealed["end_sequence"]
-    assert message_stage_timeline(**args, summary_only=True)["coverage"]["rounds"].startswith("partial:")
+    starts = [stage["round"] for stage in missing["stages"] if stage["stage"] == "model_call_started"]
+    # 未能读取某一代的剩余轮次时，后续代仍以原序号呈现。
+    assert starts and starts[-1] == 8 and 1 not in starts
+    assert missing["summary"]["model_rounds"] == len(starts)
+    missing_summary = message_stage_timeline(**args, summary_only=True)
+    assert missing_summary["coverage"]["rounds"] == "partial:segment_missing"
+    assert missing_summary["summary"]["model_rounds"] == 8
 
 
 def test_cost_ledger_preserves_total_and_reopens_daily_aggregate(tmp_path):

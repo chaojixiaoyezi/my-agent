@@ -456,7 +456,7 @@ class _SegmentWrite:
 
 
 @contextmanager
-def _pack_db(owner, *, write=False, timeout=1.0):
+def _pack_db(owner, *, write=False, timeout=1.0, bounded_missing_index=False):
     path = owner.joinpath(*PARTS, 'task_calls.sqlite3')
     if not write and not os.path.lexists(path):
         try:
@@ -466,7 +466,10 @@ def _pack_db(owner, *, write=False, timeout=1.0):
         else:
             try:
                 with os.scandir(fd) as entries:
-                    if any(_SEGMENT.fullmatch(e.name) for e in entries):
+                    occupied = next(entries, None) is not None if bounded_missing_index else any(
+                        _SEGMENT.fullmatch(entry.name) for entry in entries
+                    )
+                    if occupied:
                         raise ValueError('TASK_PACK_INDEX_MISSING: unpack the self-describing segments')
             finally:
                 os.close(fd)
@@ -903,14 +906,15 @@ def _source_stamp(owner, name):
         os.close(fd)
 
 
-def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES, owner_id=""):
+def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES, owner_id="",
+                       packed_only=False):
     _path(task_id)
     owner = Path(owner).absolute()
     name = task_id + '.json'
     error = None
     pointer = None
     try:
-        with _pack_db(owner) as db:
+        with _pack_db(owner, timeout=0.0 if packed_only else 1.0, bounded_missing_index=packed_only) as db:
             if db is not None:
                 pointer = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -940,7 +944,7 @@ def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BY
             row = validate_task_metadata(json.loads(raw), task_id)
             if owner_id and row['owner_id'] != owner_id:
                 raise ValueError('owner mismatch')
-            return row
+            return row if packed or not packed_only else None
         except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
             error = exc
     if error is not None:
@@ -974,21 +978,22 @@ def _generation_source(owner, task_id, generation, sealed=False):
 
 
 @contextmanager
-def _round_index(owner):
+def _round_index(owner, *, timeout=1.0, bounded_missing_index=False):
     # 索引损坏时冷静期原件仍应支持详情和分页；真正缺正文由读取者报告。
     with ExitStack() as stack:
         try:
-            db = stack.enter_context(_pack_db(owner))
+            db = stack.enter_context(_pack_db(owner, timeout=timeout, bounded_missing_index=bounded_missing_index))
         except (OSError, ValueError, sqlite3.Error):
             db = None
         yield db
 
 
-def _read_round_rows(owner, db, row, *, after=0, limit=None):
+def _read_round_rows(owner, db, row, *, after=0, limit=None, parts=None):
     ref = row['_rounds']
     task_id = row['task_id']
     expected = after + 1
-    for part in (*ref.get('segments', ()), ref):
+    sources = (*ref.get('segments', ()), ref) if parts is None else parts
+    for part in sources:
         end = part.get('end_sequence', ref['count'])
         if end <= after:
             continue
@@ -1173,6 +1178,110 @@ def packed_rounds_page(owner, task_id, *, limit=20, cursor='', metadata=None):
         ).decode()
         page['scan_cursor'] = page['next_cursor']
     return page
+
+
+def _packed_timeline_coverage(owner, db, row, deadline):
+    """在概要预算内核验每个已发表的引用仍落在真实段内，不读取正文。"""
+    reference = row['_rounds']
+    task_id = row['task_id']
+    if db is None:
+        return 'partial:rounds_source_missing_or_invalid'
+    db.set_progress_handler(lambda: int(time.monotonic() >= deadline), 1000)
+    checked = {}
+    try:
+        for part in (*reference.get('segments', ()), reference):
+            if time.monotonic() >= deadline:
+                return 'partial:rounds_read_budget'
+            tail = db.execute(
+                'SELECT pos+raw_size,last_seq FROM rounds WHERE task_id=? AND generation=? AND pos<? '
+                'ORDER BY pos DESC LIMIT 1',
+                (task_id, part['generation'], part['stamp'][2]),
+            ).fetchone()
+            if not tail or tuple(tail) != (part['stamp'][2], part.get('end_sequence', reference['count'])):
+                return 'partial:round_watermark'
+            pointers = db.execute(
+                'SELECT segment,max(offset+length) FROM rounds WHERE task_id=? AND generation=? AND pos<? '
+                'GROUP BY segment',
+                (task_id, part['generation'], part['stamp'][2]),
+            )
+            for segment, end in pointers:
+                if time.monotonic() >= deadline:
+                    return 'partial:rounds_read_budget'
+                if segment not in checked:
+                    if not _SEGMENT.fullmatch(segment):
+                        return 'partial:segment_invalid'
+                    published = db.execute('SELECT size,mtime_ns FROM segments WHERE name=?', (segment,)).fetchone()
+                    if published is None:
+                        return 'partial:segment_invalid'
+                    fd = open_readonly_file_beneath(owner, (*_SEGMENTS, segment))
+                    try:
+                        stamp = os.fstat(fd)
+                    finally:
+                        os.close(fd)
+                    if (stamp.st_size, stamp.st_mtime_ns) != tuple(published):
+                        return 'partial:segment_changed'
+                    checked[segment] = stamp.st_size
+                if checked[segment] < end:
+                    return 'partial:segment_changed'
+    except FileNotFoundError:
+        return 'partial:segment_missing'
+    except sqlite3.Error as exc:
+        if getattr(exc, 'sqlite_errorcode', None) == sqlite3.SQLITE_INTERRUPT:
+            return 'partial:rounds_read_budget'
+        return 'partial:rounds_source_missing_or_invalid'
+    except (OSError, ValueError):
+        return 'partial:rounds_source_missing_or_invalid'
+    finally:
+        db.set_progress_handler(None, 0)
+    return 'partial:rounds_capacity_limited' if reference.get('capacity_limited') else ''
+
+
+def read_packed_round_timeline(owner, task_id, *, owner_id, summary_only, max_bytes, deadline):
+    """读取选中的合包水位，详情按代回读并保留真实轮次编号。"""
+    owner = Path(owner).absolute()
+    row = read_task_metadata(owner, task_id, owner_id=owner_id, packed_only=True)
+    if row is None:
+        return None
+    reference = row.get('_rounds')
+    if reference and reference.get('retired'):
+        return [], {}, 'partial:rounds_retired'
+    timeline, rows, coverage = {}, [], ''
+    if not reference:
+        for sequence, data in enumerate(row['rounds'], 1):
+            if summary_only and time.monotonic() >= deadline:
+                return rows, timeline, 'partial:rounds_read_budget'
+            if not isinstance(data, dict):
+                coverage = 'partial:segment_invalid'
+                continue
+            add_timeline_round(timeline, data)
+            if not summary_only:
+                rows.append((sequence, data))
+        return rows, timeline, coverage or ('' if timeline else 'missing')
+    with _round_index(owner, timeout=0.0 if summary_only else 1.0, bounded_missing_index=True) as db:
+        if summary_only and isinstance(reference.get('timeline'), dict):
+            return rows, reference['timeline'], _packed_timeline_coverage(owner, db, row, deadline)
+        after, consumed = 0, 0
+        for part in (*reference.get('segments', ()), reference):
+            consumed += part['stamp'][2]
+            if consumed > max_bytes or summary_only and time.monotonic() >= deadline:
+                return rows, timeline, 'partial:rounds_read_budget'
+            end = part.get('end_sequence', reference['count'])
+            if end <= after:
+                continue
+            try:
+                body = _read_round_rows(owner, db, row, after=after, limit=end - after, parts=(part,))
+                for sequence, data in enumerate(body, after + 1):
+                    if summary_only and time.monotonic() >= deadline:
+                        return rows, timeline, 'partial:rounds_read_budget'
+                    add_timeline_round(timeline, data)
+                    if not summary_only:
+                        rows.append((sequence, data))
+            except (OSError, ValueError, sqlite3.Error):
+                coverage = coverage or 'partial:rounds_source_missing_or_invalid'
+            after = end
+    if not coverage and reference.get('capacity_limited'):
+        coverage = 'partial:rounds_capacity_limited'
+    return rows, timeline, coverage or ('' if timeline else 'missing')
 
 
 def full_task_rounds(owner, row):

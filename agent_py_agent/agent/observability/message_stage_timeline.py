@@ -8,6 +8,7 @@ import json
 import math
 import os
 import re
+import sqlite3
 import time
 from datetime import datetime
 from pathlib import Path
@@ -18,8 +19,9 @@ from ..local_storage.owner_read_index import (
     _OWNER_INDEX_MAX_DOCUMENT_BYTES,
     _OWNER_INDEX_MAX_ROW_BYTES,
 )
+from .task_call_retention import read_packed_round_timeline
 from .task_rounds import _parts, _segment_parts, _snapshot, _validate_frame, add_timeline_round
-from .telemetry_ledger import TELEMETRY_TOTAL_MAX_BYTES
+from .telemetry_ledger import TASK_CALL_SCHEMA, TELEMETRY_TOTAL_MAX_BYTES, _path
 
 # 与任务遥测文件名同一白名单：请求编号直接参与文件名，禁止路径分隔与特殊段。
 _request_id_pattern = re.compile(r"^[A-Za-z0-9][A-Za-z0-9_.-]{0,127}$")
@@ -36,6 +38,8 @@ _round_ms_fields = ("request_prepare_ms", "pre_call_housekeeping_ms", "supervisi
 _LEGACY_SUMMARY_MAX_BYTES = 1024 * 1024
 # 读取运行时消息阶段概要可占用的时间预算。
 _RUNTIME_SUMMARY_BUDGET_SECONDS = 0.050
+# 合包轮次概要只在此预算内核验索引与段水位。
+_ROUND_SUMMARY_BUDGET_SECONDS = 0.050
 
 
 # LLM: 只接受有限正数时间；布尔、字符串、NaN、负数一律视为缺失。
@@ -85,9 +89,14 @@ def find_request_record(gateway_root: Path, request_id: str) -> tuple[dict | Non
 
 # LLM: owner编号只允许相对的安全段路径；含..、绝对路径或异常字符一律拒绝，防止拼出owners目录外路径。
 # 函数用途: 由请求记录得出执行owner的家目录。
-def request_owner_home(owners_dir: Path, request: dict) -> Path | None:
+def _request_owner_id(request: dict) -> str:
     dispatch = request.get("host_im_dispatch.v1")
     owner = str((dispatch.get("owner_id") if isinstance(dispatch, dict) else "") or request.get("owner_id") or "").strip()
+    return owner
+
+
+def request_owner_home(owners_dir: Path, request: dict) -> Path | None:
+    owner = _request_owner_id(request)
     segments = owner.split("/") if owner else []
     if not segments or not all(_owner_segment_pattern.match(segment) for segment in segments):
         return None
@@ -122,17 +131,28 @@ def delivery_times(gateway_root: Path, request_id: str) -> dict:
     return {key: value for key, value in times.items() if value is not None}
 
 
-def _round_source(owner_home, request_id, *, summary_only):
-    """沿原轮次 manifest 读取已封存卷和活动卷，状态面直接使用受水位约束的数值摘要。"""
-    from .task_call_inspector import SCHEMA, _path
-
+def _round_source(owner_home, request_id, *, summary_only, owner_id=""):
+    """优先读取已选中的合包版本，松散格式沿原 manifest 和水位读取。"""
     if not _request_id_pattern.fullmatch(request_id):
         return [], {}, "missing"
+    limit = _LEGACY_SUMMARY_MAX_BYTES if summary_only else TELEMETRY_TOTAL_MAX_BYTES
+    packed_unavailable = False
+    try:
+        packed = read_packed_round_timeline(
+            owner_home, request_id, owner_id=owner_id, summary_only=summary_only, max_bytes=limit,
+            deadline=time.monotonic() + _ROUND_SUMMARY_BUDGET_SECONDS,
+        )
+    except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, RecursionError):
+        packed_unavailable = True
+    else:
+        if packed is not None:
+            rows, summary, coverage = packed
+            return [(seq, row) for seq, row in rows if _instant(row.get("started_at")) is not None], summary, coverage
     active = _parts(request_id)
     try:
         raw = read_bytes_beneath(owner_home, _path(request_id), max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES)
         manifest = json.loads(raw) if raw is not None else None
-        if manifest is not None and (manifest.get("schema") != SCHEMA
+        if manifest is not None and (manifest.get("schema") != TASK_CALL_SCHEMA
                                      or manifest.get("task_id") != request_id):
             return [], {}, "partial:manifest_identity"
         reference = manifest.get("_rounds") if manifest is not None else None
@@ -158,7 +178,6 @@ def _round_source(owner_home, request_id, *, summary_only):
 
     rows, summary, previous, consumed = [], {}, 0, 0
     partial = ""
-    limit = _LEGACY_SUMMARY_MAX_BYTES if summary_only else TELEMETRY_TOTAL_MAX_BYTES
     for parts, expected in sources:
         try:
             descriptor = open_readonly_file_beneath(owner_home, parts)
@@ -205,6 +224,8 @@ def _round_source(owner_home, request_id, *, summary_only):
             partial = partial or "partial:segment_invalid"
     if reference and (previous != reference.get("count") or reference.get("capacity_limited")) and not partial:
         partial = "partial:round_watermark"
+    if packed_unavailable and partial == "missing" and not summary:
+        partial = "partial:rounds_source_missing_or_invalid"
     return rows, summary, partial or ("" if summary else "missing")
 
 
@@ -238,8 +259,6 @@ def _runtime_summary(conn, request_id):
 # LLM: 只读打开owner的runtime.db（零等待），按task_id=request_id连到回合与托管工具；打不开只记缺失原因类型。
 # 函数用途: 读取请求对应的回合记录和托管工具操作时间。
 def runtime_rows(owner_home: Path, request_id: str, *, summary_only: bool = False) -> tuple[list[dict], list[dict] | dict, str]:
-    import sqlite3
-
     from ..io.readonly_sqlite import readonly_sqlite_connection
 
     database = Path(owner_home) / "runtime.db"
@@ -318,7 +337,9 @@ def message_stage_timeline(*, gateway_root: Path, request_id: str, owners_dir: P
     if home is None:
         coverage["owner"] = "unresolved"
     else:
-        rows, rounds_summary, round_coverage = _round_source(home, request_id, summary_only=summary_only)
+        rows, rounds_summary, round_coverage = _round_source(
+            home, request_id, summary_only=summary_only, owner_id=_request_owner_id(request),
+        )
         if round_coverage:
             coverage["rounds"] = round_coverage
         runs, operations, runtime_error = runtime_rows(home, request_id, summary_only=summary_only)
