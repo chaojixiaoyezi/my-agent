@@ -1,23 +1,28 @@
-"""事件段复制的行为回归。真实扩容与升级验收独立执行。"""
+"""原生事件封存、旧段保留与维护续片回归。"""
 
 from __future__ import annotations
 
 import json
-import os
 import sqlite3
 import time
 from contextlib import closing
+from dataclasses import replace
 from datetime import datetime
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.history.event_segments import EventSegmentTier
 from agent_py_agent.agent.local_storage import events as events_module
-from agent_py_agent.agent.local_storage.events import event_maintenance_slice, event_segments_dir
+from agent_py_agent.agent.local_storage.events import (
+    event_maintenance_slice,
+    event_segment_manifest_path,
+    event_segments_dir,
+    iter_event_jsonl_paths,
+)
 from agent_py_agent.agent.memory_store.owner_resources import build_owner_local_store
 from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space import owner_maintenance
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
 from agent_py_agent.agent.user_space.owner_resolver import (
@@ -25,103 +30,12 @@ from agent_py_agent.agent.user_space.owner_resolver import (
     ensure_owner_home,
     home_paths_with_owner,
 )
-from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
-
-
-@pytest.fixture
-def sealed_events(tmp_path):
-    owner = tmp_path / "owners" / "local" / "main"
-    events = owner / "data" / "store" / "events.jsonl"
-    segments = event_segments_dir(events)
-    segments.mkdir(parents=True, mode=0o700)
-    target = tmp_path / "staged-owner"
-    target.mkdir(mode=0o700)
-    segment = segments / "2026-10-01.2.jsonl"
-    # 保留超长行的跨页偏移与坏字节，禁止以重新编码的 JSON 代替原字节。
-    contents = b'{"payload":"' + b"x" * 180_000 + b'"}\n\xff\x00last line without newline'
-    segment.write_bytes(contents)
-    os.chmod(segment, 0o600)
-    return owner, events, target, segment, contents
-
-
-def test_copies_and_restores_exact_bytes_across_resumed_pages(sealed_events):
-    owner, events, target, segment, contents = sealed_events
-    tier = EventSegmentTier(target, period="week", max_segment_bytes=32_768)
-    source = tier.pin(owner, events, segment.name)
-
-    too_small = tier.copy_page(owner, source, budget=StorageLaneBudget(1, 32_767, None))
-    assert (too_small.status, too_small.next_offset, too_small.copied_bytes) == ("budget_exhausted", 0, 0)
-    assert not (target / "data").exists()
-
-    budget = StorageLaneBudget(1, 32_768, None)
-    progress = tier.copy_page(owner, source, budget=budget)
-    assert progress.next_offset == 32_768
-    assert tier.read_page(source, 13).payload == contents[13:32_768]
-    assert tier.read_page(source, 32_768).status == "missing"
-
-    # 重建适配器，同一 owner 下按持久续点继续，原封存文件仍可供旧程序打开。
-    tier = EventSegmentTier(target, period="week", max_segment_bytes=32_768)
-    for _ in range(10):
-        progress = tier.copy_page(owner, source, budget=budget)
-        if progress.status == "copied":
-            break
-    assert progress.status == "copied"
-    assert progress.next_offset == len(contents)
-    assert segment.read_bytes() == contents
-    restored = b"".join(
-        tier.read_page(source, offset).payload for offset in range(0, len(contents), source.page_bytes)
-    )
-    assert restored == contents
-    assert tier.copy_page(owner, source, budget=budget).copied_bytes == 0
-
-
-def test_changed_source_cannot_extend_old_cursor(sealed_events):
-    owner, events, target, segment, contents = sealed_events
-    tier = EventSegmentTier(target, period="day", max_segment_bytes=0)
-    source = tier.pin(owner, events, segment.name)
-    budget = StorageLaneBudget(1, source.page_bytes, None)
-    first = tier.copy_page(owner, source, budget=budget)
-    with segment.open("ab") as handle:
-        handle.write(b"updated")
-
-    retry = tier.copy_page(owner, source, budget=budget)
-    assert (retry.status, retry.next_offset, retry.copied_bytes) == ("source_changed", first.next_offset, 0)
-    assert tier.read_page(source, 0).payload == contents[:source.page_bytes]
-    assert tier.read_page(source, first.next_offset).status == "missing"
-
-
-def test_registered_missing_page_does_not_resurrect_original(sealed_events):
-    owner, events, target, segment, contents = sealed_events
-    tier = EventSegmentTier(target, period="day", max_segment_bytes=0)
-    source = tier.pin(owner, events, segment.name)
-    budget = StorageLaneBudget(1, source.page_bytes, None)
-    tier.copy_page(owner, source, budget=budget)
-    cold_file, = (target / "data" / "cold_segments").glob("local_events/segments/*/*/*.bin")
-    cold_file.unlink()
-    assert segment.read_bytes() == contents
-    assert tier.read_page(source, 0).status == "partial"
-
-
-def test_missing_locator_with_committed_cursor_is_partial(sealed_events):
-    owner, events, target, segment, _ = sealed_events
-    tier = EventSegmentTier(target, period="day", max_segment_bytes=0)
-    source = tier.pin(owner, events, segment.name)
-    tier.copy_page(owner, source, budget=StorageLaneBudget(1, source.page_bytes, None))
-    index = target / "data" / "cold_segments" / "local_events" / "index.sqlite3"
-    with closing(sqlite3.connect(index)) as conn, conn:
-        conn.execute("DELETE FROM locations WHERE generation = ?", (source.generation,))
-    missing = tier.read_page(source, 0)
-    assert (missing.status, missing.code) == ("partial", "EVENT_SEGMENT_REGISTERED_PAGE_MISSING")
-
-
-def test_active_path_and_overlap_are_excluded(sealed_events):
-    owner, events, _, segment, _ = sealed_events
-    tier = EventSegmentTier(owner, period="day", max_segment_bytes=0)
-    with pytest.raises(ValueError, match="EVENT_SEGMENT_NAME_INVALID"):
-        tier.pin(owner, events, events.name)
-    source = tier.pin(owner, events, segment.name)
-    with pytest.raises(ValueError, match="EVENT_SEGMENT_TARGET_OVERLAP"):
-        tier.copy_page(owner, source, budget=StorageLaneBudget(1, source.page_bytes, None))
+from agent_py_agent.agent.user_space.storage_lanes import (
+    StorageLaneBudget,
+    StorageLaneRequest,
+    resolve_storage_lane,
+    validate_lane_receipt,
+)
 
 
 def _open_owner_store(owner, *, period, cap):
@@ -166,6 +80,60 @@ def test_week_boundary_preserves_original_terminal_date(tmp_path, monkeypatch):
     sealed = event_segments_dir(store.events_path) / "2026-11-18.jsonl"
     assert sealed.read_bytes() == prior
     assert json.loads(prior.splitlines()[-1])["event_id"] == same_week_event.event_id
+
+@pytest.mark.parametrize("identity", [
+    OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scoped-owner"),
+])
+def test_idle_owner_lane_seals_native_old_active_event_file(tmp_path, monkeypatch, identity):
+    base = ensure_my_agent_home(tmp_path)
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+    Path(home.owner_retention_json).write_text(
+        json.dumps(MemoryRetentionPolicy(audit_days=365).to_dict()), encoding="utf-8",
+    )
+    config = AgentConfig()
+    assert (config.cold_segment_period, config.cold_segment_max_bytes) == ("day", 50 * 1024 * 1024)
+    owner_dir = home.owner_data_dir / "local_store"
+    store = _open_owner_store(owner_dir, period=config.cold_segment_period, cap=config.cold_segment_max_bytes)
+    yesterday = datetime.fromisoformat("2026-12-01T15:30:00+00:00").timestamp()
+    with monkeypatch.context() as previous_day:
+        previous_day.setattr(events_module, "time", SimpleNamespace(time=lambda: yesterday, monotonic=time.monotonic))
+        store.record_event("legacy_first")
+        store.record_event("legacy_payload", payload={"details": "x" * (events_module.STORAGE_LANE_SLICE_BYTES + 1)})
+        store.record_event("legacy_last")
+
+    active_bytes = store.events_path.read_bytes()
+    segment_dir = event_segments_dir(store.events_path)
+    segment_dir.mkdir(mode=0o700)
+    old_segment = segment_dir / "2026-11-17.jsonl"
+    old_bytes = b'{"event_id":"previous","created_at":"2026-11-17T00:00:00Z"}\n'
+    old_segment.write_bytes(old_bytes)
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        preexisting = tuple(conn.execute("SELECT event_id FROM events ORDER BY seq"))
+
+    lane = resolve_storage_lane("local_events")
+    assert lane is not None
+    request = StorageLaneRequest(
+        kind="local_events", home=home, now=yesterday + 86400, cursor={},
+        budget=StorageLaneBudget(None, None, time.monotonic() + 5), legal_hold=False,
+        include_global_indexes=False, pressure=None, commit=None, config=config,
+    )
+
+    sealed = segment_dir / "2026-12-01.jsonl"
+    for _ in range(12):
+        report = validate_lane_receipt(lane(request))
+        if sealed.exists():
+            break
+        request = replace(request, cursor=report["cursor"])
+    assert iter_event_jsonl_paths(store.events_path) == [old_segment, sealed]
+    assert old_segment.read_bytes() == old_bytes
+    assert sealed.read_bytes() == active_bytes
+    assert not store.events_path.exists()
+    manifest = json.loads(event_segment_manifest_path(sealed).read_bytes())
+    assert manifest["db_identity"] == store._events_db_identity
+    assert (manifest["first_event_id"], manifest["last_event_id"]) == (preexisting[0][0], preexisting[-1][0])
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert tuple(conn.execute("SELECT event_id FROM events ORDER BY seq")) == preexisting
+
 
 @pytest.mark.parametrize("identity", [
     OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scoped-owner"),

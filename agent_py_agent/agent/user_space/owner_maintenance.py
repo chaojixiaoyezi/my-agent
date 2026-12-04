@@ -1091,7 +1091,7 @@ def _run_owner_event_slice(home, *, now, config, cursor):
 
     slice_ms = getattr(config, 'retention_scan_slice_ms', _OWNER_LANE_SLICE_MS)
     with event_maintenance_slice(time.monotonic() + slice_ms / 1000):
-        return _maintain_local_store_events(home, now=now, cursor=cursor)
+        return _maintain_local_store_events(home, now=now, cursor=cursor, config=config)
 
 
 # LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复和每库一批，四类未知原抛。
@@ -1100,7 +1100,7 @@ def _run_owner_event_slice(home, *, now, config, cursor):
 #   executed=False表示没有完整返回成功，非未写入证明；异常后的副作用未知及不完整计数须单列。
 #   Home当前没有owner_local_store_dir字段，真实默认库由runtime_paths放在workspace/runtime/workspaces/*/local_store。
 # 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
-def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=None) -> dict[str, Any]:
+def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=None, config=None) -> dict[str, Any]:
     try:
         from ..local_storage.events import event_maintenance_expired
         from ..local_storage.maintenance import (
@@ -1138,7 +1138,7 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=N
         results = []
         counter_keys = (
             "selected", "deleted_db", "deleted_jsonl", "removed_segments", "removed_bytes",
-            "expired_by_age", "quarantined_segments", "failed_segments", "scanned_bytes",
+            "expired_by_age", "quarantined_segments", "failed_segments", "scanned_bytes", "rotated_segments",
         )
         for index, path in enumerate(selected):
             ref = str(path.relative_to(home.owner_home_dir))
@@ -1148,7 +1148,7 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=N
             else:
                 item = _maintain_event_store(
                     path.parent, now=now, db_path=path,
-                    age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref),
+                    age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref), config=config,
                 )
             if item.get("vetoed") is True:
                 veto_cursor = item.pop("segment_cursor", None)
@@ -1223,7 +1223,7 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=N
 # 函数用途: 对原库精确文件名推进一批维护，兼容目录旧调用，不误建legacy库的local.db。
 def _maintain_event_store(
     directory: Path, *, now: float, db_path: Path | None = None,
-    age_before: float | None = None, policy_gate=None, segment_cursor: dict | None = None,
+    age_before: float | None = None, policy_gate=None, segment_cursor: dict | None = None, config=None,
 ) -> dict[str, Any]:
     from ..local_storage.event_segment_proofs import (
         LocalEventsDeletionVetoed,
@@ -1233,7 +1233,7 @@ def _maintain_event_store(
     try:
 
         from ..local_storage import LocalStore
-        from ..local_storage.events import event_segments_dir
+        from ..local_storage.events import event_segments_dir, maintain_due_event_rotation
         from ..local_storage.maintenance import (
             STEADY_STATE_EVENTS_KEEP_LAST,
             STEADY_STATE_EVENTS_MAX_DELETE,
@@ -1258,6 +1258,8 @@ def _maintain_event_store(
             }
 
         store = LocalStore(target_db)
+        rotated = maintain_due_event_rotation(event_path, config=config, now=now,
+                                              identity=store._events_db_identity, commit_gate=policy_gate)
         steps = []
         commit_gate = policy_gate
 
@@ -1278,6 +1280,8 @@ def _maintain_event_store(
         preview = store.prune_events_steady_state
         store.prune_events_steady_state = bounded
         result = store.maintain_events(max_batches=1, before=now)
+        if rotated is not None:
+            result["rotated_segments"] = 1
         if steps:
             result.update(steps[-1])
             # 删满上限说明可能还有积压，交由原分页 pending 机制续作。
@@ -1293,6 +1297,8 @@ def _maintain_event_store(
             **({"segment_cursor": veto.cursor} if isinstance(veto.cursor, dict) and veto.cursor else {}),
             **(veto.progress or {}),
         }
+    except BlockingIOError:
+        return {"executed": False, "reason": "busy", "partial": True, "segment_cursor": segment_cursor}
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
     except sqlite3.Error as exc:

@@ -57,6 +57,7 @@ from .events import (
     event_segment_manifest_path,
     event_segments_dir,
     iter_event_jsonl_paths,
+    maintain_due_event_rotation,
     read_events_db_identity,
 )
 from .search import FTS_ROWID_ALIGNED_KEY, fts_rowid_aligned
@@ -632,7 +633,7 @@ def _local_events_snapshot(conn, db_path, age_before=None):
             "SELECT 1 FROM metadata WHERE key IN ('events_prune_cursor', 'events_prune_pending_ids') LIMIT 1"
         ).fetchone() is not None
         state = _local_store_vacuum_state(conn)
-        return backlog, resumable, state, _local_store_checkpoint_pending(db_path, state)
+        return backlog, resumable, state, _local_store_checkpoint_pending(db_path, state), read_events_db_identity(conn)
     except sqlite3.Error as exc:
         if event_maintenance_expired() and sqlite_error_details(exc).get("sqlite_primary_code") == sqlite3.SQLITE_INTERRUPT:
             raise _EventStepBudgetExhausted from exc
@@ -947,6 +948,19 @@ def maintain_local_events_lane(
         with event_maintenance_slice(budget.deadline), sqlite_connection_scope(enabled=True):
             snapshot = _local_events_precheck(db_path, age_before)
             event_work = snapshot is not None and bool(snapshot[0] or snapshot[1])
+            policy_gate = build_local_events_policy_gate(
+                Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
+            )
+            write = _local_events_write_gate(request, policy_gate)
+            sealed = maintain_due_event_rotation(
+                db_path.parent / "events.jsonl", config=request.config, now=request.now,
+                identity=snapshot[4] if snapshot is not None else "", commit_gate=write,
+            )
+            cycle_pending = cycle_pending or sealed is not None
+            receipt["cursor"]["cycle_pending"] = cycle_pending
+            if event_maintenance_expired():
+                receipt["backlog"] = snapshot[0] if snapshot is not None else 0
+                raise _EventStepBudgetExhausted
             segment_work = False
             if snapshot is not None:
                 segment_work = _local_events_extra_work(db_path, age_before)
@@ -963,10 +977,6 @@ def maintain_local_events_lane(
                 if event_maintenance_expired():
                     receipt["backlog"] = snapshot[0] if snapshot else 0
                     raise _EventStepBudgetExhausted
-                policy_gate = build_local_events_policy_gate(
-                    Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
-                )
-                write = _local_events_write_gate(request, policy_gate)
                 # 旧库构造可能更新 schema；管理员在写入前重新核权，正常已就绪空库仍走只读预检。
                 # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
                 def open_store():
@@ -1007,6 +1017,9 @@ def maintain_local_events_lane(
         }
     except _EventStepBudgetExhausted:
         receipt["deferred_reason"] = "budget_exhausted"
+        receipt["cursor"]["cycle_pending"] = True
+    except BlockingIOError:
+        receipt["deferred_reason"] = "event_store_lock_busy"
         receipt["cursor"]["cycle_pending"] = True
     except (sqlite3.Error, OSError) as exc:
         details = sqlite_error_details(exc)

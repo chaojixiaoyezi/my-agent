@@ -12,6 +12,7 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import stat
 import threading
 import time
 import uuid
@@ -189,10 +190,12 @@ def _segment_target_path(segment_dir: Path, day: str, number: int) -> Path:
 
 
 def _next_event_segment_target_unlocked(
-    segment_dir: Path, day: str, *, allow_unbounded: bool,
+    segment_dir: Path, day: str, *, allow_unbounded: bool, respect_deadline: bool = False,
 ) -> Path | None:
     """不枚举历史目录，分配未占用的同日封存文件名；达到同日字节上限时突破 128 后缀限制。"""
     for number in range(STORAGE_LANE_SLICE_ENTRIES + 1):
+        if respect_deadline and event_maintenance_expired():
+            return None
         target = _segment_target_path(segment_dir, day, number)
         if not os.path.lexists(target):
             return target
@@ -205,14 +208,18 @@ def _next_event_segment_target_unlocked(
         return first_extra
     lo = start
     step = 2
-    while True:
+    while not (respect_deadline and event_maintenance_expired()):
         probe = lo + step
         if not os.path.lexists(_segment_target_path(segment_dir, day, probe)):
             hi = probe
             break
         lo = probe
         step *= 2
+    else:
+        return None
     while lo + 1 < hi:
+        if respect_deadline and event_maintenance_expired():
+            return None
         mid = (lo + hi) // 2
         if os.path.lexists(_segment_target_path(segment_dir, day, mid)):
             lo = mid
@@ -229,6 +236,7 @@ def _event_bucket(period: Period, day: str) -> str:
 
 def rotate_event_jsonl_if_due_unlocked(
     events_path: Path, *, period: Period = "day", max_bytes: int | None = None,
+    respect_deadline: bool = False, now: float | None = None,
 ) -> Path | None:
     """持原 JSONL 锁按 UTC 日或周封存，保留原文件名格式和字节偏移。"""
     global _event_first_day_cache
@@ -242,7 +250,7 @@ def rotate_event_jsonl_if_due_unlocked(
     identity = (info.st_dev, info.st_ino)
     # 行日期键由 _date_key 生成（数值时间按 UTC），"今天"必须同一口径；混用本地日期会在本地日与
     #   UTC 日不同的时段把同日活动流当作跨日，在 8 MiB 处提前封存。
-    today = _date_key(time.time())
+    today = _date_key(time.time() if now is None else now)
     with _EVENT_FIRST_DAY_CACHE_LOCK:
         first_day = _event_first_day_cache.get(identity)
     today_bucket = _event_bucket(period, today)
@@ -271,13 +279,15 @@ def rotate_event_jsonl_if_due_unlocked(
             if last_day is None:
                 # 单行超大或尾部残缺时仍必须按字节上限封存，取同口径的今日以免误过期。
                 last_day = today
+    if respect_deadline and event_maintenance_expired():
+        return None
     segment_dir = event_segments_dir(events_path)
     ensure_private_dir(segment_dir)
     # 文件名仍使用源记录实际末日。旧版和现有按龄证明沿同一日期口径读取。
     target = _next_event_segment_target_unlocked(
-        segment_dir, last_day, allow_unbounded=size_due,
+        segment_dir, last_day, allow_unbounded=size_due, respect_deadline=respect_deadline,
     )
-    if target is None:
+    if target is None or (respect_deadline and event_maintenance_expired()):
         return None
     # 沿用原追加的权限收紧，避免宽权限旧流被 rename 后跳过这一步。
     _tighten_private_file(events_path)
@@ -287,6 +297,41 @@ def rotate_event_jsonl_if_due_unlocked(
             key: value for key, value in _event_first_day_cache.items() if key != identity
         }
     return target
+
+
+def maintain_due_event_rotation(
+    events_path: Path, *, config, now: float | None = None, identity="", commit_gate=None,
+) -> Path | None:
+    """空闲维护沿原追加锁封存已到期或满额的活动段，保留原文件名与事件字节。"""
+    if event_maintenance_expired():
+        return None
+    max_bytes = getattr(config, "cold_segment_max_bytes", None)
+    period = getattr(config, "cold_segment_period", "day")
+    minimum = min(max_bytes or EVENT_JSONL_SAME_DAY_ROTATE_BYTES, STORAGE_LANE_SLICE_BYTES)
+
+    def eligible():
+        try:
+            info = events_path.lstat()
+        except FileNotFoundError:
+            return False
+        return (stat.S_ISREG(info.st_mode) and info.st_nlink == 1 and info.st_size >= minimum
+                and not event_segments_dir(events_path).is_symlink())
+
+    if not eligible() or event_maintenance_expired():
+        return None
+
+    def seal():
+        with locked_json_path(events_path, blocking=False):
+            if event_maintenance_expired() or not eligible():
+                return None
+            sealed = rotate_event_jsonl_if_due_unlocked(
+                events_path, period=period, max_bytes=max_bytes, respect_deadline=True, now=now,
+            )
+            if sealed is not None:
+                write_event_segment_manifest_unlocked(sealed, identity)
+            return sealed
+
+    return seal() if commit_gate is None else commit_gate(seal)
 
 
 # LLM: 默认追加自取锁不变；C内部append固定原events_path/已持原锁，维护仅由显式有界周期调用。

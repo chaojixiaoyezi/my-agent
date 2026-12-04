@@ -37,7 +37,7 @@ def test_full_pass_resumes_both_paged_store_cursors(tmp_path, monkeypatch, inclu
         seen["derived"] = cursor
         return {"executed": True, "partial": False}
 
-    def events_page(paths, *, now, cursor=None):
+    def events_page(paths, *, now, cursor=None, config=None):
         seen["events"] = cursor
         return {"executed": True, "partial": False}
 
