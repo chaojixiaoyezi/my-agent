@@ -112,7 +112,7 @@ def record_lease_process_exit(lease: SubprocessLease, proc: object | None) -> No
 #   ContentionFairShare 自身无锁，所有调用都在 self._cond 锁内完成。Q-03②：名额归还、晚退出确证与撤掉饥饿登记
 #   各只唤醒一个等待者（定向唤醒）并把资格代次加一；被唤醒却不合格的等待者每代接力唤醒下一个一次，获准后仍有空位、
 #   或未获准离开时有空位，也再唤醒一个，饥饿 owner 照样立即拿到名额，排队者多时不再每次归还全体醒来。
-#   Q-03④：带内存余量探针的闸门（runner）在余量低且已有持有者在跑时暂停新准入，按余量采样间隔复查（探针在锁外采样）。
+#   Q-03④：带内存余量探针的闸门在余量低且有活跃或未确认退出的租约时暂停新准入，按采样间隔复查（探针在锁外采样）。
 # 类用途: 按宿主容量与 owner 公平份额控制前台子进程并发上限的准入闸门。
 class SubprocessAdmissionGate:
     # 函数用途: 创建子进程准入闸门，可选指定固定容量或动态容量提供函数。
@@ -243,7 +243,7 @@ class SubprocessAdmissionGate:
                         total = self._active + self._unconfirmed
                         owner_occupied = self._by_owner_occupied.get(owner, 0)
                         holders = len(self._by_owner_occupied)
-                        paused = memory_low and self._active > 0
+                        paused = memory_low and total > 0
                         if total < cap and not paused and self._fair.admit(owner, owner_occupied, total, holders, now):
                             self._active += 1
                             self._by_owner_active[owner] = self._by_owner_active.get(owner, 0) + 1
@@ -616,7 +616,7 @@ def _runner_admission_capacity() -> int:
 # LLM: S7（T7-10/T7-17）Gateway 进程内子代理 runner 的统一准入：沿用同一套 owner 公平排队、取消轮询与未托管旁路，
 #   但与前台子进程闸门分开计数，同线程嵌套也只在本闸门内判定。子代理大部分时间在等模型回复，容量按 I/O 型在途上限
 #   gateway_global_inflight_limit 取，不按进程 RSS 公式；所有批次、各层子代理合计不超过它，长期值守的子代理只占一个名额。
-#   Q-03：auto 时再受按内存派生的 runner_inflight 约束；长兜底时间片 + 定向唤醒；内存余量低且已有 runner 在跑时暂停新准入。
+#   Q-03：auto 时再受按内存派生的 runner_inflight 约束；长兜底时间片 + 定向唤醒；内存余量低且仍有 runner 租约占位时暂停新准入。
 # 函数用途: 获取进程级共享的子代理 runner 准入闸门单例。
 def global_runner_admission() -> SubprocessAdmissionGate:
     global _runner_gate

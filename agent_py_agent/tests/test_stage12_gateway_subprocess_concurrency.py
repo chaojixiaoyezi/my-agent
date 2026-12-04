@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 from concurrent.futures import ThreadPoolExecutor
+from threading import Event
 
 import pytest
 
@@ -104,3 +105,29 @@ def test_expanded_gate_reuses_memory_backpressure_without_losing_queued_cancella
     finally:
         gate.release(lease)
     assert gate.snapshot()["active"] == 0
+
+
+
+def test_low_memory_waits_for_last_unconfirmed_physical_exit(monkeypatch):
+    monkeypatch.setattr(capacity_profile, "is_gateway_hosted", lambda: True)
+    gate = subprocess_admission.SubprocessAdmissionGate(capacity=2, memory_headroom_low=lambda: True)
+    retained = gate.acquire("local/first")
+    gate.release(retained, exit_confirmed=False)
+    queued = Event()
+
+    def request_and_release():
+        lease = gate.acquire("local/second", on_queued=queued.set, timeout_seconds=3)
+        gate.release(lease)
+
+    with ThreadPoolExecutor(max_workers=1) as other:
+        request = other.submit(request_and_release)
+        try:
+            assert queued.wait(timeout=1)
+            snapshot = gate.snapshot()
+            assert (snapshot["active"], snapshot["unconfirmed"], snapshot["waiting"]) == (0, 1, 1)
+            assert not request.done()
+        finally:
+            gate.confirm_late_exit(retained)
+        request.result(timeout=2)
+    snapshot = gate.snapshot()
+    assert (snapshot["active"], snapshot["unconfirmed"], snapshot["waiting"]) == (0, 0, 0)
