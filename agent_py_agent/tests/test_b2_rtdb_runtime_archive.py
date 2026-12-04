@@ -293,15 +293,15 @@ def test_unreadable_body_blocks_the_row_until_a_verified_copy_is_sealed(owner, m
     _tool(conn, 2, created=1_002.0)
     conn.commit()
     source, refs = _source(conn), dict(conn.execute("SELECT operation_id,blob_ref FROM tool_operation_result_blobs"))
-    real_read, failures = archive.read_bytes_beneath, []
+    real_read, failures = archive.read_tool_result_body, []
 
-    def flaky_read(root, parts, **kwargs):
-        if parts[-1] == blob.digest + ".json" and not failures:
-            failures.append(parts)
+    def flaky_read(root, digest):
+        if digest == blob.digest and not failures:
+            failures.append(digest)
             raise OSError(errno.EIO, "injected EIO")
-        return real_read(root, parts, **kwargs)
+        return real_read(root, digest)
 
-    monkeypatch.setattr(archive, "read_bytes_beneath", flaky_read)
+    monkeypatch.setattr(archive, "read_tool_result_body", flaky_read)
     run = lambda state: archive.advance_runtime_archive_slice(  # noqa: E731
         home.owner_home_dir, state=state, max_rows=10, max_bytes=1 << 20, deadline=time.monotonic() + 60,
         should_yield=NEVER)
@@ -317,7 +317,7 @@ def test_unreadable_body_blocks_the_row_until_a_verified_copy_is_sealed(owner, m
     # 原行、引用和正文文件都还在。
     assert _source(conn) == source and dict(conn.execute(
         "SELECT operation_id,blob_ref FROM tool_operation_result_blobs")) == refs
-    assert (home.owner_home_dir / "data" / "tool_operation_results" / blob.digest[:2] / (blob.digest + ".json")).is_file()
+    assert blobs.read_tool_result_body(home.owner_home_dir, blob.digest) == blob.data
     retried = run(state)
     assert retried["error"] is None and retried["rows"] == 2 and retried["complete"]
     lines = _lines(home, [first, retried])
@@ -339,7 +339,12 @@ def test_corrupt_body_is_an_error_but_a_vanished_file_is_recorded_missing(owner)
     blob = _externalized(conn, home, 0)
     _tool(conn, 1)
     conn.commit()
-    path = home.owner_home_dir / "data" / "tool_operation_results" / blob.digest[:2] / (blob.digest + ".json")
+    assert blobs.unpack_segments_to_legacy(home.owner_home_dir)["restored"] == 1
+    root = blobs.tool_result_blob_root(home.owner_home_dir)
+    (segment,) = (root / "segments").glob("*.pack")
+    segment.unlink()
+    (root / "segments" / "index.sqlite3").unlink()
+    path = root / blob.digest[:2] / (blob.digest + ".json")
     path.write_bytes(b"{}")
     corrupt = archive.advance_runtime_archive_slice(home.owner_home_dir, state={}, max_rows=10, max_bytes=1 << 20,
                                                     deadline=time.monotonic() + 60, should_yield=NEVER)

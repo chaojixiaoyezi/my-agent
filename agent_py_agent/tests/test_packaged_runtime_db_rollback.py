@@ -652,11 +652,14 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
     _apply_r1_fence(repo.db_path, prior="0")
 
     upgrade_db_sha_before = _sha256_file(upgrade_owner / "runtime.db")
+    segment_dir = upgrade_owner / "data" / "tool_operation_results" / "segments"
+    with closing(sqlite3.connect(segment_dir / "index.sqlite3")) as index:
+        assert index.execute("SELECT COUNT(DISTINCT sha256) FROM blobs").fetchone()[0] == 2
     upgrade_blob_shas_before = {
         p.relative_to(upgrade_owner).as_posix(): _sha256_file(p)
-        for p in sorted((upgrade_owner / "data" / "tool_operation_results").rglob("*.json"))
+        for p in [segment_dir / "index.sqlite3", *segment_dir.glob("*.pack")]
     }
-    assert len(upgrade_blob_shas_before) == 2
+    assert any(name.endswith(".pack") for name in upgrade_blob_shas_before)
 
     offline_owner = tmp_path / "offline_owner"
     shutil.copytree(upgrade_owner, offline_owner)
@@ -823,6 +826,6 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
     assert _sha256_file(upgrade_owner / "runtime.db") == upgrade_db_sha_before
     upgrade_blob_shas_after = {
         p.relative_to(upgrade_owner).as_posix(): _sha256_file(p)
-        for p in sorted((upgrade_owner / "data" / "tool_operation_results").rglob("*.json"))
+        for p in [segment_dir / "index.sqlite3", *segment_dir.glob("*.pack")]
     }
     assert upgrade_blob_shas_after == upgrade_blob_shas_before
