@@ -15,6 +15,8 @@ import sqlite3
 import threading
 import time
 import uuid
+from contextlib import contextmanager
+from contextvars import ContextVar
 from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
@@ -46,6 +48,32 @@ _event_first_day_cache: dict[tuple[int, int], str] = {}
 EVENTS_DB_IDENTITY_KEY = "events_db_identity"
 # S2-1：封存段 manifest 的结构版本。
 EVENT_SEGMENT_MANIFEST_SCHEMA = "local_events_segment_manifest.v1"
+
+
+# SQLite 事件维护沿同一个单调截止值，临时借用的连接和策略只属于当前工作片。
+_LOCAL_CONNECTION_TIMEOUT = ContextVar("local_store_connection_timeout", default=30.0)
+_event_maintenance_deadline: ContextVar[float | None] = ContextVar("event_maintenance_deadline", default=None)
+
+
+@contextmanager
+def event_maintenance_slice(deadline: float):
+    inherited = _event_maintenance_deadline.get()
+    deadline_token = _event_maintenance_deadline.set(deadline if inherited is None else min(inherited, deadline))
+    timeout_token = _LOCAL_CONNECTION_TIMEOUT.set(0.0)
+    try:
+        yield
+    finally:
+        _LOCAL_CONNECTION_TIMEOUT.reset(timeout_token)
+        _event_maintenance_deadline.reset(deadline_token)
+
+
+def event_maintenance_deadline() -> float | None:
+    return _event_maintenance_deadline.get()
+
+
+def event_maintenance_expired() -> bool:
+    deadline = event_maintenance_deadline()
+    return deadline is not None and time.monotonic() >= deadline
 
 
 def event_segments_dir(events_path: Path) -> Path:

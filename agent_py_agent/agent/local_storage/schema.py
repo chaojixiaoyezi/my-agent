@@ -17,7 +17,6 @@ import threading
 import time
 from collections.abc import Iterator
 from contextlib import ExitStack, contextmanager
-from contextvars import ContextVar
 from pathlib import Path
 
 from ..common.nofollow_fs import ensure_private_dir, tighten_private_dir
@@ -33,6 +32,7 @@ from ..io.sqlite_scope import (
 from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
+    _LOCAL_CONNECTION_TIMEOUT,
     EVENTS_DB_IDENTITY_KEY,
     read_events_db_identity,
 )
@@ -53,8 +53,6 @@ def _converge_store_root_permissions(root: Path, owner_root: str | Path) -> None
 
 # 串行化本进程的新库出生，硬链接被拒时也只对尚未发表的库创建并关闭 FD。
 _SQLITE_BIRTH_LOCK = threading.Lock()
-# 有界维护只收紧本上下文连接的锁等待，不改变普通业务30秒合同。
-_LOCAL_CONNECTION_TIMEOUT = ContextVar("local_store_connection_timeout", default=30.0)
 
 # FTS5 records 索引的 schema 版本。中文检索失灵根因:默认 unicode61 把一整段汉字
 # 当作 1 个 token(实测 sqlite 3.53 下 '记忆推送模式...' 整串=单 token),子串/词

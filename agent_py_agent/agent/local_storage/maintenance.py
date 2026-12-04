@@ -51,6 +51,8 @@ from .event_segment_proofs import (
     verify_segment_absent,
 )
 from .events import (
+    event_maintenance_deadline,
+    event_maintenance_expired,
     event_segment_manifest_path,
     event_segments_dir,
     iter_event_jsonl_paths,
@@ -227,17 +229,53 @@ class LocalStoreMaintenanceMixin:
         # S2-1：age_before 是按龄上限（now − 保留天数）；None 时只按条数保留，与原行为一致。
         options = (float(before), max(0, int(keep_last)), min(STEADY_STATE_EVENTS_MAX_DELETE, max(1, int(max_delete))),
                    None if age_before is None else float(age_before))
-        gate = commit_gate
-        # 同类step串行，但不反向持JSONL锁等待SQLite；旧append/显式维护仍用原锁。
-        step_lock = (locked_json_path(self.events_path.with_name(self.events_path.name + ".prune")))
-        with step_lock:
-            selected, deleted, targets = _event_step_transaction(
-                self, lambda conn: _event_step_prepare(conn, options), commit_gate=gate,
-            )
-            progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3], commit_gate=gate)
-        with self._connection() as conn:
-            free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
-            pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        deadline = event_maintenance_deadline()
+        if deadline is not None:
+            options = (*options[:2], min(options[2], _EVENT_PRUNE_SQL_ROWS_PER_SLICE), options[3])
+        selected, deleted = 0, set()
+        progress = dict.fromkeys((
+            "removed_segments", "removed_bytes", "scanned_bytes",
+            "expired_by_age", "quarantined_segments", "failed_segments",
+        ), 0)
+        progress.update(complete=False, cursor={}, errors=[])
+        reason = None
+        free = pages = None
+        try:
+            if event_maintenance_expired():
+                raise _EventStepBudgetExhausted
+            # 顺序仍为维护片锁、SQLite、提交，SQL 释放后才能消耗封存段预算。
+            with locked_json_path(self.events_path.with_name(self.events_path.name + ".prune"),
+                                  blocking=deadline is None):
+                selected, deleted, targets = _event_step_transaction(
+                    self, lambda conn: _event_step_prepare(conn, options), commit_gate=commit_gate, bounded=True,
+                )
+                if not event_maintenance_expired():
+                    progress = _event_jsonl_step(self, targets, max_bytes, age_before=options[3],
+                                                 commit_gate=commit_gate)
+                else:
+                    reason = "budget_exhausted"
+            if not event_maintenance_expired():
+                with self._connection() as conn:
+                    free = int(conn.execute("PRAGMA freelist_count").fetchone()[0])
+                    pages = int(conn.execute("PRAGMA page_count").fetchone()[0])
+        except _EventStepBudgetExhausted:
+            reason = "budget_exhausted"
+        except BlockingIOError:
+            if deadline is None:
+                raise
+            reason = "event_prune_lock_busy"
+        except sqlite3.Error as exc:
+            details = sqlite_error_details(exc)
+            if deadline is None or details.get("category") == "structural":
+                raise
+            if details.get("sqlite_primary_code") == sqlite3.SQLITE_INTERRUPT and event_maintenance_expired():
+                reason = "budget_exhausted"
+            elif details.get("category") in {"busy", "locked"}:
+                reason = "event_prune_sqlite_busy"
+            else:
+                raise
+        if reason is not None or (deadline is not None and selected >= options[2]):
+            progress["complete"] = False
         return {**_event_prune_result(selected, deleted, progress["removed_segments"]),
                 "partial": not progress["complete"], "cursor": progress["cursor"],
                 "scanned_bytes": progress["scanned_bytes"], "expired_rows": {"deleted": len(deleted)},
@@ -245,6 +283,7 @@ class LocalStoreMaintenanceMixin:
                 "expired_by_age": progress["expired_by_age"], "quarantined_segments": progress["quarantined_segments"],
                 "failed_segments": progress["failed_segments"],
                 "errors": progress["errors"],
+                **({"deferred_reason": reason} if reason is not None else {}),
                 "free_page_reuse": {"available_pages": free, "page_count": pages},
                 "physical_shrink": {"performed": False, "reason_code": "explicit_maintenance_required"}}
 
@@ -584,8 +623,7 @@ def _local_events_snapshot(conn, db_path, age_before=None):
     # 两个独立极值子查询才命中SQLite MIN/MAX优化；合并聚合会全扫历史事件索引。
     lo, hi = conn.execute("SELECT (SELECT MIN(seq) FROM events), (SELECT MAX(seq) FROM events)").fetchone()
     backlog = max(0, hi - lo + 1 - STEADY_STATE_EVENTS_KEEP_LAST) if lo is not None and hi is not None else 0
-    if backlog and conn.execute("SELECT 1 FROM events ORDER BY seq LIMIT 1 OFFSET ?",
-                                (STEADY_STATE_EVENTS_KEEP_LAST,)).fetchone() is None:
+    if backlog and _count_event_prefix(conn, STEADY_STATE_EVENTS_KEEP_LAST + 1) <= STEADY_STATE_EVENTS_KEEP_LAST:
         # seq有空洞时跨度会高估；至多检查固定保留窗口，不能让已经空闲的库永久假积压。
         backlog = 0
     if not backlog and age_before is not None and lo is not None and conn.execute(
@@ -976,29 +1014,29 @@ def _discard_event_temp(temporary, primary):
             raise
 
 
+def _count_event_prefix(conn, limit: int) -> int:
+    """只核验有限基数，允许 SQLite 选择已有窄唯一索引，避免读取大 payload 表页。"""
+    return conn.execute(
+        "SELECT COUNT(*) FROM (SELECT event_id FROM events LIMIT ?)", (limit,),
+    ).fetchone()[0]
+
+
 # LLM: 只读当前事务中的events；时间相等时沿原timeline的seq定序，不以JSONL、显示时间或条数猜删除集合。
 #   S2-1：按龄上限与按条数保留共用同一条 seq 连续前缀：一行要么在保护窗口之外且早于 before，要么早于 age_before；
 #   遇到两条都不满足的第一行即停，绝不跳过中间的行。
 # 函数用途: 选出不在最新保护窗口内（或已过按龄上限）、严格过期且至多max_delete条的事件ID。
 def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: int,
                                age_before: float | None = None) -> set[str]:
-    # 保护窗口沿 seq，与 JSONL 追加次序一致；时间相等不再改变窗口或删除次序。
-    boundary = conn.execute("SELECT seq FROM events ORDER BY seq DESC LIMIT 1 OFFSET ?", (keep_last,)).fetchone()
+    # 窄事件唯一索引可覆盖计数，避免排序保护窗口沿含大 payload 的表页回扫。
+    # 按条数只需要知道最多可删除多少行，真正的删除顺序仍由 seq 连续前缀决定。
+    observed = _count_event_prefix(conn, keep_last + max_delete)
+    surplus = max(0, observed - keep_last)
+    quota = min(surplus, max_delete) if age_before is None else max_delete
     selected = set()
-    if boundary is not None:
-        for event_id, created_at in conn.execute(
-                "SELECT event_id, created_at FROM events WHERE seq <= ? ORDER BY seq ASC LIMIT ?",
-                (boundary[0], max_delete)):
-            if created_at >= before and (age_before is None or created_at >= age_before):
-                return selected
-            selected.add(event_id)
-    if age_before is None or len(selected) >= max_delete:
-        return selected
-    after = -1 if boundary is None else boundary[0]
-    for event_id, created_at in conn.execute(
-            "SELECT event_id, created_at FROM events WHERE seq > ? ORDER BY seq ASC LIMIT ?",
-            (after, max_delete - len(selected))):
-        if created_at >= age_before:
+    for offset, (event_id, created_at) in enumerate(conn.execute(
+        "SELECT event_id, created_at FROM events ORDER BY seq ASC LIMIT ?", (quota,),
+    )):
+        if (offset >= surplus or created_at >= before) and (age_before is None or created_at >= age_before):
             break
         selected.add(event_id)
     return selected
@@ -1006,15 +1044,35 @@ def _select_prunable_event_ids(conn, before: float, keep_last: int, max_delete: 
 
 # LLM: 同一维护事务端口，不另开写者；SQL提交后才进行独立的段级文件操作。普通路径可选带提交前策略写门。
 # 函数用途: 提交一个可恢复事件维护步骤。
-def _event_step_transaction(store, operation, *, commit_gate=None):
-    with store._connection() as conn:
-        conn.execute("BEGIN IMMEDIATE")
-        def apply():
-            result = operation(conn)
-            conn.commit()
-            return result
+# 短事务先推进少量大事件，后续拍沿数据库已提交的 seq 前缀接续。
+_EVENT_PRUNE_SQL_ROWS_PER_SLICE = 16
 
-        return apply() if commit_gate is None else commit_gate(apply)
+
+class _EventStepBudgetExhausted(Exception):
+    """本拍已到期，已提交的前缀由 SQLite 保留。"""
+
+
+def _event_step_transaction(store, operation, *, commit_gate=None, bounded=False):
+    deadline = event_maintenance_deadline() if bounded else None
+    if deadline is not None and event_maintenance_expired():
+        raise _EventStepBudgetExhausted
+    with store._connection() as conn:
+        if deadline is not None:
+            conn.set_progress_handler(event_maintenance_expired, 1000)
+        try:
+            conn.execute("BEGIN IMMEDIATE")
+
+            def apply():
+                result = operation(conn)
+                if deadline is not None and event_maintenance_expired():
+                    raise _EventStepBudgetExhausted
+                conn.commit()
+                return result
+
+            return apply() if commit_gate is None else commit_gate(apply)
+        finally:
+            if deadline is not None:
+                conn.set_progress_handler(None, 0)
 
 
 _EVENT_STEP_TEMP_NAME = re.compile(r"\.events-prune-[a-zA-Z0-9_-]+\.step")

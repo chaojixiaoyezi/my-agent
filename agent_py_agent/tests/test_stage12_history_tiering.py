@@ -5,16 +5,26 @@ from __future__ import annotations
 import json
 import os
 import sqlite3
+import time
 from contextlib import closing
 from datetime import datetime
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.history.event_segments import EventSegmentTier
 from agent_py_agent.agent.local_storage import events as events_module
-from agent_py_agent.agent.local_storage.events import event_segments_dir
+from agent_py_agent.agent.local_storage.events import event_maintenance_slice, event_segments_dir
 from agent_py_agent.agent.memory_store.owner_resources import build_owner_local_store
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.user_space import owner_maintenance
+from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget
 
 
@@ -156,3 +166,46 @@ def test_week_boundary_preserves_original_terminal_date(tmp_path, monkeypatch):
     sealed = event_segments_dir(store.events_path) / "2026-11-18.jsonl"
     assert sealed.read_bytes() == prior
     assert json.loads(prior.splitlines()[-1])["event_id"] == same_week_event.event_id
+
+@pytest.mark.parametrize("identity", [
+    OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scoped-owner"),
+])
+def test_due_event_slice_defers_legacy_segment_and_resumes_same_owner(tmp_path, identity):
+    base = ensure_my_agent_home(tmp_path)
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, identity))
+    policy = Path(home.owner_retention_json)
+    policy.write_text(json.dumps(MemoryRetentionPolicy(audit_days=90).to_dict()), encoding="utf-8")
+    segments = home.owner_home_dir / "workspace/runtime/workspaces/legacy/local_store/events-daily"
+    segments.mkdir(parents=True)
+    segment = segments / "2020-01-01.jsonl"
+    contents = b'{"event_id":"old","created_at":"2020-01-01T00:00:00Z"}\n'
+    segment.write_bytes(contents)
+
+    now = time.time()
+    with event_maintenance_slice(time.monotonic() - 1):
+        paused = owner_maintenance._maintain_local_store_events(home, now=now)
+    assert paused["partial"] and paused["reason"] == "budget_exhausted"
+    assert paused["cursor"]["pending"] == ["workspace/runtime/workspaces/legacy/local_store/local.db"]
+    assert segment.read_bytes() == contents
+
+    with event_maintenance_slice(time.monotonic() + 10):
+        resumed = owner_maintenance._maintain_local_store_events(home, now=now, cursor=paused["cursor"])
+    assert resumed["deleted_jsonl"] == 1 and not resumed["partial"]
+    assert not segment.exists()
+
+
+def test_event_sqlite_writer_busy_pauses_then_releases_for_continuation(tmp_path):
+    store = _open_owner_store(tmp_path / "local/main", period="day", cap=0)
+    store.record_event("before")
+    now = time.time() + 60
+    with closing(sqlite3.connect(store.db_path)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        with event_maintenance_slice(time.monotonic() + 10):
+            paused = owner_maintenance._maintain_event_store(store.root, now=now, age_before=now)
+        assert paused["partial"] and "busy" in (paused.get("reason") or paused["deferred_reason"])
+        assert writer.execute("SELECT COUNT(*) FROM events").fetchone()[0] == 1
+        writer.rollback()
+
+    with event_maintenance_slice(time.monotonic() + 10):
+        resumed = owner_maintenance._maintain_event_store(store.root, now=now, age_before=now)
+    assert resumed["deleted_db"] == 1 and not resumed["partial"]

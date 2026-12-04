@@ -487,8 +487,9 @@ def run_owner_retention_if_due(
         # rcb：历史悬挂 run 一次性补收口迁移（幂等；迁移记录写 runtime.db metadata，
         # 重复调用是空操作）。失败只记结构化回执，绝不影响保留主流程。
         run_closeout_backfill = _backfill_hung_runs(home, now=current)
-        local_events = (_maintain_local_store_events(home, now=current,
-                                                     cursor=_partial_store_cursor(previous, "local_store_events_maintenance"))
+        local_events = (_run_owner_event_slice(
+                            home, now=current, config=config,
+                            cursor=_partial_store_cursor(previous, "local_store_events_maintenance"))
                         if _lane_deletion_safe("local_events", retention, home) else
                         {"executed": False, "reason": "legal_hold" if retention.legal_hold else "retention_refused"})
         effects = {"text_vector_cache_reclaimed": dropped_cache_keys,
@@ -962,6 +963,14 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float) -> dict[str, Any]
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__}
 
 
+def _run_owner_event_slice(home, *, now, config, cursor):
+    from ..local_storage.events import event_maintenance_slice
+
+    slice_ms = getattr(config, 'retention_scan_slice_ms', _OWNER_LANE_SLICE_MS)
+    with event_maintenance_slice(time.monotonic() + slice_ms / 1000):
+        return _maintain_local_store_events(home, now=now, cursor=cursor)
+
+
 # LLM: 共用本owner单次候选发现，不再重复扫描同一workspace/DB；保留JSONL-only恢复和每库一批，四类未知原抛。
 #   Q-15：普通（非协调者）路径为每次破坏性提交挂上只读策略小 JSON 的写门，被否决立即停止并保留可续游标；
 #   Q-22：每个无库事件目录的下一候选与段内进度持久化在 maintenance.json 的 cursor.segment_cursors。
@@ -970,6 +979,7 @@ def _backfill_hung_runs(home: MyAgentHomePaths, *, now: float) -> dict[str, Any]
 # 函数用途: 在原owner后台周期裁剪既有事件库，把执行或跳过事实交给同一maintenance.json。
 def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=None) -> dict[str, Any]:
     try:
+        from ..local_storage.events import event_maintenance_expired
         from ..local_storage.maintenance import (
             build_local_events_policy_gate,
             local_events_deletion_veto,
@@ -1009,10 +1019,14 @@ def _maintain_local_store_events(home: MyAgentHomePaths, *, now: float, cursor=N
         )
         for index, path in enumerate(selected):
             ref = str(path.relative_to(home.owner_home_dir))
-            item = _maintain_event_store(
-                path.parent, now=now, db_path=path,
-                age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref),
-            )
+            if event_maintenance_expired():
+                item = {"executed": False, "ok": True, "reason": "budget_exhausted", "partial": True,
+                        "segment_cursor": segment_cursors.get(ref)}
+            else:
+                item = _maintain_event_store(
+                    path.parent, now=now, db_path=path,
+                    age_before=age_before, policy_gate=policy_gate, segment_cursor=segment_cursors.get(ref),
+                )
             if item.get("vetoed") is True:
                 veto_cursor = item.pop("segment_cursor", None)
                 pending = set(position.get("pending", ()))
@@ -1158,6 +1172,16 @@ def _maintain_event_store(
         }
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):
         raise
+    except sqlite3.Error as exc:
+        from ..io.sqlite_connection import sqlite_error_details
+        from ..local_storage.events import event_maintenance_deadline
+
+        details = sqlite_error_details(exc)
+        if event_maintenance_deadline() is not None and details.get("category") in {"busy", "locked"}:
+            return {"executed": False, "ok": True, "reason": "event_store_sqlite_busy", "partial": True,
+                    "segment_cursor": segment_cursor, "sqlite_primary_code": details["sqlite_primary_code"]}
+        return {"executed": False, "reason": "error", "error_type": type(exc).__name__,
+                "side_effects_unknown": True, "counts_complete": False}
     except Exception as exc:
         return {"executed": False, "reason": "error", "error_type": type(exc).__name__,
                 "side_effects_unknown": True, "counts_complete": False}
@@ -1570,8 +1594,7 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
             home.owner_home_dir, now=datetime.fromtimestamp(current, timezone.utc),
             cursor=cursor)),
         ('local_store_events_maintenance', lambda: applied or _own_store_deletion_safe(own_store, home),
-         lambda cursor: _maintain_local_store_events(home, now=current,
-                                                     cursor=cursor)),
+         lambda cursor: _run_owner_event_slice(home, now=current, config=config, cursor=cursor)),
     ):
         before = previous.get(key, {})
         if before.get('partial') is True and allowed():
