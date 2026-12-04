@@ -6,6 +6,7 @@ import errno
 import json
 import logging
 import math
+import os
 import sqlite3
 import stat
 import threading
@@ -57,6 +58,7 @@ from .request_ready_schema import (
 )
 
 _log = logging.getLogger(__name__)
+_managed_writer_process = uuid.uuid4().hex
 # 就绪请求索引的候选查询、队列补录及等待记录分页的单页条目上限。
 _PAGE = 128
 # 单次发表的候选条数上限，也限制进程内保留的延期观察。
@@ -268,51 +270,170 @@ def _ready_requeue_witness(inbox: Path) -> Path:
     return inbox.with_name("processing") / ".request-ready.requeue"
 
 
-def pending_ready_directory_stamp(path: Path) -> tuple[str, str] | None:
+class _PendingDirectorySample(tuple[str, str]):
+    earliest: int
+    latest: int
+
+    def __new__(cls, stamp: str, witness: str, earliest: int, latest: int):
+        sample = super().__new__(cls, (stamp, witness))
+        sample.earliest, sample.latest = earliest, latest
+        return sample
+
+
+def pending_ready_directory_stamp(path: Path) -> _PendingDirectorySample | None:
     """在创建原请求的锁文件之前取得已管理写入的起点。"""
+    if path.suffix == ".json" and path.parent.name == "pending" and path.parent.parent.name == "requests":
+        return _pending_ready_directory_stamp(path.parent)
+    return None
+
+
+def _pending_ready_directory_stamp(inbox: Path) -> _PendingDirectorySample | None:
     from .io import try_locked_file_transition
 
-    if path.suffix == ".json" and path.parent.name == "pending" and path.parent.parent.name == "requests":
-        try:
-            witness = _ready_requeue_witness(path.parent)
-            processing = tuple(_inbox_stamp(witness.parent).split(":", 2)[:2])
-            lock = witness.with_name(witness.name + ".lock")
-            with try_locked_file_transition(witness, create=False) as acquired:
-                generation = projection_file_stamp(witness)
-                if generation == "invalid" or (
-                    not acquired and (generation != "missing" or projection_file_stamp(lock) != "missing")
-                ):
-                    return None
-                stamp = _inbox_stamp(path.parent)
-                if processing == tuple(_inbox_stamp(witness.parent).split(":", 2)[:2]):
-                    return stamp, ":".join((*processing, generation))
-        except (OSError, ValueError):
-            return None
+    try:
+        witness = _ready_requeue_witness(inbox)
+        processing = tuple(_inbox_stamp(witness.parent).split(":", 2)[:2])
+        lock = witness.with_name(witness.name + ".lock")
+        with try_locked_file_transition(witness, create=False) as acquired:
+            generation = projection_file_stamp(witness)
+            if generation == "invalid" or (
+                not acquired and (generation != "missing" or projection_file_stamp(lock) != "missing")
+            ):
+                return None
+            earliest = time.monotonic_ns()
+            stamp = _inbox_stamp(inbox)
+            latest = time.monotonic_ns()
+            if processing == tuple(_inbox_stamp(witness.parent).split(":", 2)[:2]):
+                return _PendingDirectorySample(stamp, ":".join((*processing, generation)), earliest, latest)
+    except (OSError, ValueError):
+        return None
+    return None
+
+
+@dataclass(frozen=True)
+class _ManagedDirectoryChain:
+    head: str = ""
+    origin: str = ""
+    expires: float = 0.0
+    process: str = ""
+    process_start: int = 0
+    process_end: int = 0
+    witness: str = ""
+
+
+def _managed_directory_chains(db: sqlite3.Connection) -> tuple[_ManagedDirectoryChain, ...]:
+    row = db.execute("SELECT stamp, expires_at FROM ready_managed_coverage WHERE id=1").fetchone()
+    if row is None:
+        return ()
+    head, delimiter, encoded = row[0].partition("|")
+    if not delimiter:
+        return (_ManagedDirectoryChain(head, head, row[1]),)
+    if len(encoded) > 2048:
+        return ()
+    try:
+        spans = json.loads(encoded)
+        if not isinstance(spans, list) or not 1 <= len(spans) <= 2:
+            return ()
+        chains = tuple(_ManagedDirectoryChain(*span) for span in spans)
+        if chains[0].head != head or chains[0].expires != row[1]:
+            return ()
+        if not all(isinstance(chain.head, str) and isinstance(chain.origin, str)
+                   and isinstance(chain.process, str) and isinstance(chain.witness, str)
+                   and isinstance(chain.expires, (float, int)) and type(chain.process_start) is int
+                   and type(chain.process_end) is int and 0 <= chain.process_start <= chain.process_end
+                   for chain in chains):
+            return ()
+    except (TypeError, ValueError):
+        return ()
+    return chains
+
+
+def _same_managed_clock(left: _ManagedDirectoryChain, right: _ManagedDirectoryChain) -> bool:
+    return (bool(left.process) and left.process == right.process and left.witness == right.witness
+            and left.head.split(":", 2)[:2] == right.head.split(":", 2)[:2])
+
+
+def _join_managed_chains(left: _ManagedDirectoryChain, right: _ManagedDirectoryChain) -> _ManagedDirectoryChain | None:
+    expires = max(left.expires, right.expires)
+    if _same_managed_clock(left, right):
+        first, second = sorted((left, right), key=lambda span: span.process_start)
+        if first.process_end >= second.process_start:
+            last = max((first, second), key=lambda span: span.process_end)
+            return _ManagedDirectoryChain(last.head, first.origin, expires, last.process, first.process_start,
+                                          last.process_end, last.witness)
+    if left.head == right.origin and (not left.witness or left.witness == right.witness):
+        return _ManagedDirectoryChain(right.head, left.origin, expires, right.process, right.process_start,
+                                      right.process_end, right.witness)
     return None
 
 
 def _advance_managed_directory_stamp(
     db: sqlite3.Connection, before: tuple[str, str] | None, after: tuple[str, str] | None,
 ) -> None:
-    # 规范写者只能为派发延续原覆盖至其审计截止，后台目录游标仍由实际扫描推进。
+    # 审计截止限制快速放行。过期链只证明目录变化由规范写者连接，仍须实际扫描到 EOF。
     if before is None or after is None:
         return
     start, witness_before = before
     end, witness_after = after
     if (start != end and start.split(":", 2)[:2] == end.split(":", 2)[:2]
             and witness_before == witness_after):
-        db.execute("""INSERT INTO ready_managed_coverage(id, stamp, expires_at)
-                      SELECT 1, ?, expires_at FROM (
-                          SELECT audit.next_at AS expires_at FROM sweep JOIN audit USING(id)
-                            WHERE sweep.id=1 AND sweep.complete=1 AND sweep.stamp=?
-                          UNION ALL
-                          SELECT expires_at FROM ready_managed_coverage WHERE id=1 AND stamp=?
-                      ) WHERE expires_at>? ORDER BY expires_at DESC LIMIT 1
+        process, process_start, process_end = "", 0, 0
+        if isinstance(before, _PendingDirectorySample) and isinstance(after, _PendingDirectorySample):
+            process = f"{os.getpid()}:{_managed_writer_process}"
+            process_start, process_end = before.latest, after.earliest
+        baseline = db.execute("""SELECT audit.next_at FROM sweep JOIN audit USING(id)
+                                WHERE sweep.id=1 AND sweep.complete=1 AND sweep.stamp=?""", (start,)).fetchone()
+        span = _ManagedDirectoryChain(end, start, baseline[0] if baseline is not None else 0.0,
+                                      process, process_start, process_end, witness_after)
+        remaining = []
+        # 逆序确认时保留一个断点前的区间；后来的规范写入可补足断点，未补足前不能跨越。
+        for prior in _managed_directory_chains(db):
+            joined = _join_managed_chains(prior, span) or _join_managed_chains(span, prior)
+            if joined is None:
+                remaining.append(prior)
+            else:
+                span = joined
+        if remaining and _same_managed_clock(remaining[0], span) and remaining[0].process_end > span.process_end:
+            span, remaining[0] = remaining[0], span
+        spans = [span, *remaining[:1]]
+        encoded = json.dumps([[item.head, item.origin, item.expires, item.process, item.process_start,
+                               item.process_end, item.witness] for item in spans], separators=(",", ":"))
+        db.execute("""INSERT INTO ready_managed_coverage(id, stamp, expires_at) VALUES(1, ?, ?)
                       ON CONFLICT(id) DO UPDATE SET stamp=excluded.stamp, expires_at=excluded.expires_at""",
-                   (end, start, start, time.time()))
+                   (f"{span.head}|{encoded}", span.expires))
 
 
-def _requeue_without_ready_publication(source: Path, target: Path) -> None:
+def _ready_scan_start(inbox: Path, stamp: str, deadline: float | None) -> str:
+    sample = _pending_ready_directory_stamp(inbox)
+    if sample is None or sample[0] != stamp:
+        return stamp
+    origin = stamp
+    try:
+        with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+            for chain in _managed_directory_chains(db):
+                if chain.head == stamp:
+                    origin = chain.origin
+                    break
+    except _RETRYABLE:
+        origin = stamp
+    return f"{stamp}|{sample[1]}|{origin}"
+
+
+def _matches_pending_sample(inbox: Path, latest: str, witness: str) -> bool:
+    return _pending_ready_directory_stamp(inbox) == (latest, witness)
+
+
+def _managed_scan_covered(db: sqlite3.Connection, inbox: Path, scan: str, latest: str) -> bool:
+    start, _, proof = scan.partition("|")
+    witness, _, origin = proof.partition("|")
+    if not witness or start.split(":", 2)[:2] != latest.split(":", 2)[:2]:
+        return False
+    return (any(chain.head == latest and chain.origin in (start, origin) for chain in _managed_directory_chains(db))
+            and db.execute("SELECT NOT EXISTS (SELECT 1 FROM requests WHERE dirty=1)").fetchone() == (1,)
+            and _matches_pending_sample(inbox, latest, witness))
+
+
+def _move_requeue_with_witness(source: Path, target: Path) -> None:
     from ..common.json_io import (
         shared_json_file_lock,
         write_private_json_file_atomic_no_newline_unlocked,
@@ -671,7 +792,7 @@ def move_pending_request(
         and source.parent == target.parent.with_name("processing")
     )
     if coalesce and is_requeue and (_in_coalesce_scope(target.parent) or _has_ready_waker(target.parent)):
-        _requeue_without_ready_publication(source, target)
+        _move_requeue_with_witness(source, target)
         if not _record_in_coalesce_scope(target.parent, target.name):
             enqueue_coalesced_ready_names(target.parent, (target.name,), wake=True)
     else:
@@ -684,8 +805,8 @@ def move_pending_request(
                 deferred = True
                 _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
             # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
-            if deferred and path == target and target.parent.parent.name == "requests":
-                _requeue_without_ready_publication(source, target)
+            if is_requeue:
+                _move_requeue_with_witness(source, target)
             else:
                 source.replace(target)
         if deferred:
@@ -872,6 +993,8 @@ def _write_ready_checkpoint(db: sqlite3.Connection, sweep: tuple, next_sweep: tu
 
 def _publish_ready_batch(db: sqlite3.Connection, inbox: Path, budget: _ReadyDeadline,
                          rows: dict, observations: dict, hints: dict[str, _ReadyHint], now: float):
+    from .io import try_locked_file_transition
+
     batch = _ReadyBatch()
     applied = {}
     ready_names = set()
@@ -888,6 +1011,13 @@ def _publish_ready_batch(db: sqlite3.Connection, inbox: Path, budget: _ReadyDead
             won = db.execute("INSERT OR IGNORE INTO requests(name, revision) VALUES(?,?)", (name, revision)).rowcount
         else:
             revision = old[0]
+            if old[2] and observed is not None and projection_file_stamp(path.with_suffix(".json.lock")) not in (
+                    "missing", "invalid"):
+                # 原写者持有请求锁直到确认，维护不能先抹掉其脏登记。
+                with try_locked_file_transition(path, create=False) as acquired:
+                    if not acquired:
+                        raced.add(name)
+                        continue
             # 已登记的写者可保留 revision 完成发表，因此同时核 stamp、dirty 和扩展版本。
             won = db.execute("""UPDATE requests SET dirty=1 WHERE name=? AND revision=?
                               AND stamp IS ? AND dirty=? AND history_wait IS ?
@@ -1032,9 +1162,13 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
             on_settled(float(audit[1]))
         return migrating
 
-    stamp, cookie, complete = sweep
-    if (complete and stamp != current) or not stamp:
-        stamp, cookie, complete = current, "", False
+    scan, cookie, complete = sweep
+    stamp = scan.partition("|")[0]
+    # 受管链无法区分恰好夹在规范写入采样窗口内的外部写入，下一轮审计重扫原目录。
+    rescan = complete and cookie == "managed" and audit[1] <= now and not audit[0]
+    if (complete and (stamp != current or rescan)) or (not complete and not cookie):
+        scan, cookie, complete = _ready_scan_start(inbox, current, budget.deadline), "", False
+        stamp = current
     budget.check("discover")
     with segment_stage("directory"):
         found, next_cookie, eof = directory_page(inbox, cookie, limit=limit) if not complete else ((), cookie, True)
@@ -1066,7 +1200,7 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
             budget.check("discover")
             latest = _inbox_stamp(inbox)
             covered = eof and latest == stamp
-            discovered = (latest, "", False) if eof and not covered else (stamp, next_cookie, covered)
+            discovered = (latest, cookie if complete and covered else "", covered) if eof else (scan, next_cookie, False)
             final_batch = partial or offset + _READY_WRITE_BATCH_ENTRIES >= len(names)
             # 暂不可读的条目可随发表事务登记为 dirty；未访问和 CAS 失败的条目仍留在原游标之后。
             unresolved.update(unobserved)
@@ -1078,7 +1212,9 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                     sweep, discovered, directory_names, audit, audit_names, dirty, processed, limit, now,
                 )
                 next_audit_at = next_audit[1]
-            if observations or next_sweep != sweep or next_audit != audit:
+            managed_eof = (final_batch and eof and not complete and not covered and not partial and not unresolved
+                           and len(processed) == len(names) and "|" in scan)
+            if observations or next_sweep != sweep or next_audit != audit or managed_eof:
                 budget.check("publish")
                 with segment_stage("publish"), private_projection_connection(
                         db_path, blocking=False, deadline=budget.deadline) as db:
@@ -1088,7 +1224,9 @@ def _reconcile_ready_page(inbox: Path, budget: _ReadyDeadline, discovered_future
                             db, inbox, budget, rows, observations, hints, now)
                         processed.difference_update(raced)
                         if final_batch:
-                            if raced:
+                            if managed_eof and not raced and _managed_scan_covered(db, inbox, scan, latest):
+                                discovered = latest, "managed", True
+                            if raced or managed_eof:
                                 next_sweep, next_audit = _next_ready_checkpoints(
                                     sweep, discovered, directory_names, audit, audit_names, dirty, processed, limit, now,
                                 )
@@ -1169,6 +1307,7 @@ class PendingReadyRecheck:
         self._cookie = ""
         self._scan_stamp = ""
         self._complete_stamp = ""
+        self._complete_requires_clean = False
         self._unvisited: tuple[str, ...] = ()
         self._pins: dict[str, _RankedReadyPin] = {}
         self._pin_overflow = False
@@ -1181,7 +1320,7 @@ class PendingReadyRecheck:
         hints = (*page.stale_names, *page.dirty_names, *_peek_coalesced_ready_names(
             inbox, limit=_READY_WRITE_BATCH_ENTRIES,
         ))
-        via_managed_hint = False
+        proof = 0
         # 后台已核实当前目录代次且无待补条目时，直接沿权威索引放行，不在前台重扫大目录。
         if self._complete_stamp != stamp and not hints:
             try:
@@ -1189,23 +1328,22 @@ class PendingReadyRecheck:
                     proof, = db.execute("""SELECT CASE
                         WHEN EXISTS (SELECT 1 FROM requests WHERE dirty=1) THEN 0
                         WHEN EXISTS (SELECT 1 FROM sweep WHERE id=1 AND complete=1 AND stamp=?) THEN 1
-                        WHEN EXISTS (SELECT 1 FROM ready_managed_coverage WHERE id=1 AND stamp=? AND expires_at>?) THEN 2
-                        ELSE 0 END""", (stamp, stamp, now)).fetchone()
+                        ELSE 2 END""", (stamp,)).fetchone()
+                    if proof == 2:
+                        proof = 2 if any(chain.head == stamp and chain.expires > now
+                                         for chain in _managed_directory_chains(db)) else 0
                 if proof:
-                    via_managed_hint = proof == 2
                     self._cookie, self._unvisited, self._scan_stamp = "", (), stamp
-                    if not via_managed_hint:
-                        self._complete_stamp = stamp
                     self._pins.clear()
                     self._pin_overflow = False
             except _RETRYABLE:
-                pass
+                proof = 0
 
-        eof = self._complete_stamp == stamp or via_managed_hint or bool(self._unvisited and not self._cookie)
-        if (not via_managed_hint and time.monotonic() < deadline and not self._unvisited
+        eof = self._complete_stamp == stamp or bool(proof) or bool(self._unvisited and not self._cookie)
+        if (not proof and time.monotonic() < deadline and not self._unvisited
                 and (self._cookie or self._scan_stamp != stamp or self._complete_stamp != stamp)):
             if not self._cookie:
-                self._scan_stamp = stamp
+                self._scan_stamp = _ready_scan_start(inbox, stamp, deadline)
                 self._pins.clear()
                 self._pin_overflow = False
             try:
@@ -1294,10 +1432,20 @@ class PendingReadyRecheck:
             candidates.append((path, payload))
 
         self._unvisited = tuple(name for name in self._unvisited if name not in visited)
+        eof_stamp = _inbox_stamp(inbox)
+        stable = self._scan_stamp.partition("|")[0] == eof_stamp
         covered = (eof and not self._unvisited and not retry and not self._pin_overflow
-                   and all(name in visited for name in hints) and self._scan_stamp == _inbox_stamp(inbox))
-        if covered and not via_managed_hint:
-            self._complete_stamp = self._scan_stamp
+                   and all(name in visited for name in hints))
+        managed = False
+        if covered and not stable:
+            try:
+                with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+                    managed = _managed_scan_covered(db, inbox, self._scan_stamp, eof_stamp)
+            except _RETRYABLE:
+                managed = False
+        covered = covered and (stable or managed)
+        require_clean = (managed or bool(proof) or
+                         (self._complete_stamp == eof_stamp and self._complete_requires_clean))
 
         combined = (*page.candidates, *candidates)
         pins = ()
@@ -1306,7 +1454,7 @@ class PendingReadyRecheck:
             pending_conversations = conversations if not covered else set()
             if covered and conversations:
                 try:
-                    published = _rechecked_conversation_pins(inbox, conversations, deadline)
+                    published = _rechecked_conversation_pins(inbox, conversations, deadline, require_clean=require_clean)
                     earliest = {}
                     for row in (*self._pins.values(), *published):
                         conversation = row.pin.conversation
@@ -1323,7 +1471,8 @@ class PendingReadyRecheck:
                             continue
                         if conversation not in earliest or row.order < earliest[conversation].order:
                             earliest[conversation] = row
-                    if _inbox_stamp(inbox) != self._scan_stamp:
+                    if (_inbox_stamp(inbox) != eof_stamp or (managed and not _matches_pending_sample(
+                            inbox, eof_stamp, self._scan_stamp.split("|")[1]))):
                         pending_conversations = conversations
                     pins = tuple(row.pin for key, row in earliest.items() if key not in pending_conversations)
                 except _RETRYABLE:
@@ -1332,15 +1481,29 @@ class PendingReadyRecheck:
                              if request_conversation_key(payload) not in pending_conversations)
             retry.update(path.name for path, payload in candidates
                          if request_conversation_key(payload) in pending_conversations)
+            if require_clean and pending_conversations:
+                covered = False
+        if covered and proof != 2:
+            self._complete_stamp = eof_stamp
+            self._scan_stamp = eof_stamp
+            self._complete_requires_clean = require_clean
+        elif require_clean and not covered:
+            self._complete_stamp = ""
+            self._complete_requires_clean = False
         if retry or unpublished:
             enqueue_coalesced_ready_names(inbox, tuple(dict.fromkeys((*retry, *unpublished))), wake=True)
         return ReadySelection(combined, not covered or bool(retry),
                               next_due if math.isfinite(next_due) else None, pins=pins)
 
 
-def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline: float) -> tuple[_RankedReadyPin, ...]:
+def _rechecked_conversation_pins(inbox: Path, conversations: set[str], deadline: float, *,
+                                require_clean: bool = False) -> tuple[_RankedReadyPin, ...]:
     values = ",".join("(?)" for _ in conversations)
     with private_projection_connection(_database(inbox), blocking=False, read_only=True, deadline=deadline) as db:
+        if require_clean:
+            db.execute("BEGIN")
+            if db.execute("SELECT 1 FROM requests WHERE dirty=1 LIMIT 1").fetchone() is not None:
+                raise BlockingIOError("Gateway pending publication in progress")
         rows = db.execute(f"""
             WITH selected(conversation) AS (VALUES {values})
             SELECT pin.name, pin.stamp, pin.rank, pin.queued, pin.conversation, pin.pin_thread, pin.pin_attempt, pin.pin_epoch

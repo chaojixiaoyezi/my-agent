@@ -6,18 +6,23 @@ import collections
 import json
 import os
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
+from dataclasses import asdict
 from pathlib import Path
+from threading import Event
 
 import pytest
 
 from agent_py_agent.agent.gateway_parts import io, request_ready_index, request_worker
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 from agent_py_agent.agent.gateway_parts.request_ready_index import (
     pending_ready_change,
     reconcile_ready_slice,
     select_ready_requests,
 )
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 
 
 def _paths(tmp_path):
@@ -237,6 +242,206 @@ def test_background_dispatch_waits_for_cross_page_unknown_predecessor(tmp_path, 
 
 
 @pytest.mark.usefixtures("deterministic_dispatch_window")
+@pytest.mark.parametrize("native_cursor", [False, True])
+@pytest.mark.parametrize("blocked_channel", ["local", "feishu"])
+def test_background_dispatch_and_sweep_finish_during_managed_churn(tmp_path, monkeypatch, native_cursor, blocked_channel):
+    local = {
+        "user_id": "local/main",
+        "conversation": {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"},
+        REQUEST_OWNER_KEY: asdict(OwnerIdentity.local_main()),
+    }
+    feishu = {
+        "user_id": "ou_ready_churn",
+        "conversation": {"channel": "feishu", "canonical_user_id": "ou_ready_churn",
+                         "channel_conversation_id": "oc_ready_churn"},
+        "metadata": {"channel": "feishu"},
+        REQUEST_OWNER_KEY: asdict(OwnerIdentity.provider_user("feishu", "ou_ready_churn")),
+    }
+    blocked, unrelated = (local, feishu) if blocked_channel == "local" else (feishu, local)
+    future = time.time() + 600
+    page_size = request_ready_index._READY_WRITE_BATCH_ENTRIES
+    limits = request_worker.AdmissionLimits(8, 32)
+    native_directory_page = request_ready_index.directory_page
+
+    for lane in (False, True):
+        paths = _paths(tmp_path / ("lane" if lane else "dispatcher"))
+        monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+        gate = request_worker.GatewayInboxScanGate()
+        gate.ready_reconcile_in_background = True
+        submitted = []
+        for index in range(page_size * 3):
+            io.write_gateway_request(paths, _payload(f"future-{index}", due=future, **(local, feishu)[index % 2]))
+        io.write_gateway_request(paths, _payload("successor", created_at=2.0, **blocked))
+        io.write_gateway_request(paths, _payload("unrelated", **unrelated))
+        predecessor = _payload("predecessor", due=future, lease_epoch=2, **blocked,
+                               pending_admission_attempt={
+                                   "request_id": "predecessor", "execution_attempt_id": "old-attempt", "lease_epoch": 2,
+                               })
+        _write(paths.inbox / "predecessor.json", predecessor)
+        names = ("successor.json", "unrelated.json", *(f"future-{index}.json" for index in range(page_size * 3)),
+                 "predecessor.json")
+        pages = []
+
+        def directory_page(_inbox, cookie, *, limit):
+            pages.append(cookie)
+            if native_cursor:
+                return native_directory_page(_inbox, cookie, limit=limit)
+            start = int(cookie or 0)
+            stop = start + limit
+            return names[start:stop], str(stop), stop >= len(names)
+
+        monkeypatch.setattr(request_ready_index, "directory_page", directory_page)
+        for tick in range(16):
+            io.write_gateway_request(paths, _payload(f"churn-{tick}", due=future, **(local, feishu)[tick % 2]))
+            if lane:
+                reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 0.5)
+                with request_ready_index.private_projection_connection(
+                    request_ready_index._database(paths.inbox), read_only=True,
+                ) as db:
+                    if db.execute("SELECT stamp, complete FROM sweep WHERE id=1").fetchone() != (
+                        request_ready_index._inbox_stamp(paths.inbox), 1,
+                    ):
+                        continue
+            request_worker.dispatch_pending_requests(
+                paths, limits, lambda claim, *_: submitted.append(claim.request_id), gate,
+            )
+            assert (paths.inbox / "successor.json").is_file()
+            if submitted:
+                break
+
+        assert len(set(pages)) >= 3
+        assert submitted == ["unrelated"], f"lane={lane}"
+        assert request_worker.admission.conversation_pins()[request_worker.request_conversation_key(predecessor)] == (
+            request_worker.ConversationPin("predecessor", 2, "", "old-attempt")
+        )
+
+
+@pytest.mark.usefixtures("deterministic_dispatch_window")
+def test_background_dispatch_restarts_after_untracked_insert_behind_cookie(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    local = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    feishu = {"channel": "feishu", "canonical_user_id": "feishu:chat:scoped", "channel_conversation_id": "scoped"}
+    future = time.time() + 600
+    io.write_gateway_request(paths, _payload("successor", conversation=local, created_at=2.0))
+    io.write_gateway_request(paths, _payload("unrelated", conversation=feishu))
+    predecessor = paths.inbox / "raw-predecessor.json"
+    payload = _payload(predecessor.stem, due=future, conversation=local, lease_epoch=2,
+                       pending_admission_attempt={
+                           "request_id": predecessor.stem, "execution_attempt_id": "old-attempt", "lease_epoch": 2,
+                       })
+
+    def directory_page(_inbox, cookie, *, limit):
+        if cookie:
+            return (), "", True
+        names = ("successor.json", "unrelated.json")
+        if predecessor.is_file():
+            names += (predecessor.name,)
+        return (*names, *(f"metadata-{index}" for index in range(limit - len(names)))), "next", False
+
+    monkeypatch.setattr(request_ready_index, "directory_page", directory_page)
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    gate = request_worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    submitted = []
+
+    def tick(index):
+        io.write_gateway_request(paths, _payload(f"churn-{index}", due=future, conversation=feishu))
+        return request_worker.dispatch_pending_requests(
+            paths, request_worker.AdmissionLimits(8, 32), lambda claim, *_: submitted.append(claim.request_id), gate,
+        )
+
+    assert tick(0) == 0
+    _write(predecessor, payload)
+    assert tick(1) == 0
+    assert tick(2) == 0
+    assert tick(3) == 1
+    assert submitted == ["unrelated"]
+    assert (paths.inbox / "successor.json").is_file()
+
+
+def test_reverse_managed_publication_preserves_live_registration_and_joins_coverage(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    local = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    feishu = {"channel": "feishu", "canonical_user_id": "feishu:chat:scoped", "channel_conversation_id": "scoped"}
+    future = time.time() + 600
+    io.write_gateway_request(paths, _payload("seed", due=future, conversation=local))
+    while reconcile_ready_slice(paths.inbox):
+        pass
+    initial = request_ready_index._inbox_stamp(paths.inbox)
+    scan = request_ready_index._ready_scan_start(paths.inbox, initial, deadline=None)
+    database = request_ready_index._database(paths.inbox)
+    registered, resume = Event(), Event()
+    original = io.write_private_json_file_atomic_no_newline_unlocked
+
+    def pause_outer(path, payload, **options):
+        if path == paths.inbox / "outer.json":
+            registered.set()
+            assert resume.wait(5)
+        return original(path, payload, **options)
+
+    monkeypatch.setattr(io, "write_private_json_file_atomic_no_newline_unlocked", pause_outer)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        outer = executor.submit(io.write_gateway_request, paths, _payload("outer", due=future, conversation=local))
+        try:
+            assert registered.wait(5)
+            io.write_gateway_request(paths, _payload("inner", due=future, conversation=feishu))
+            reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 0.5)
+            latest = request_ready_index._inbox_stamp(paths.inbox)
+            with request_ready_index.private_projection_connection(database, read_only=True) as db:
+                assert db.execute("SELECT dirty FROM requests WHERE name='outer.json'").fetchone() == (1,)
+                assert not request_ready_index._managed_scan_covered(db, paths.inbox, scan, latest)
+        finally:
+            resume.set()
+        assert outer.result(timeout=5) == paths.inbox / "outer.json"
+
+    latest = request_ready_index._inbox_stamp(paths.inbox)
+    with request_ready_index.private_projection_connection(database, read_only=True) as db:
+        assert db.execute("SELECT dirty FROM requests WHERE name='outer.json'").fetchone() == (0,)
+        assert request_ready_index._managed_scan_covered(db, paths.inbox, scan, latest)
+
+
+def test_relaxed_sweep_audit_revisits_raw_file_hidden_during_managed_write(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    conversation = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    future = time.time() + 600
+    successor = io.write_gateway_request(paths, _payload("successor", conversation=conversation, created_at=2.0))
+    predecessor = paths.inbox / "raw-predecessor.json"
+    original = io.write_private_json_file_atomic_no_newline_unlocked
+
+    def write_overlap(path, payload, **options):
+        if path == paths.inbox / "managed.json":
+            _write(predecessor, _payload(predecessor.stem, due=future, conversation=conversation, lease_epoch=2,
+                                        pending_admission_attempt={
+                                            "request_id": predecessor.stem, "execution_attempt_id": "old-attempt",
+                                            "lease_epoch": 2,
+                                        }))
+        return original(path, payload, **options)
+
+    def directory_page(_inbox, cookie, *, limit):
+        if cookie:
+            return (), "", True
+        if predecessor.is_file():
+            return (predecessor.name, successor.name), "", True
+        return (successor.name,), "next", False
+
+    monkeypatch.setattr(io, "write_private_json_file_atomic_no_newline_unlocked", write_overlap)
+    monkeypatch.setattr(request_ready_index, "directory_page", directory_page)
+    assert reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 0.5)
+    io.write_gateway_request(paths, _payload("managed", due=future, conversation=conversation))
+    reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 0.5)
+    database = request_ready_index._database(paths.inbox)
+    with request_ready_index.private_projection_connection(database) as db:
+        assert db.execute("SELECT stamp, complete FROM sweep WHERE id=1").fetchone() == (
+            request_ready_index._inbox_stamp(paths.inbox), 1,
+        )
+        assert db.execute("SELECT name FROM requests WHERE name=?", (predecessor.name,)).fetchone() is None
+        db.execute("UPDATE audit SET name='', next_at=0 WHERE id=1")
+
+    reconcile_ready_slice(paths.inbox, deadline=time.monotonic() + 0.5)
+    assert select_ready_requests(paths.inbox, include_pins=True).blocked_names == {successor.name}
+
+
+@pytest.mark.usefixtures("deterministic_dispatch_window")
 def test_managed_enqueue_and_claim_preserve_completed_multi_page_coverage(tmp_path, monkeypatch):
     paths = _paths(tmp_path)
     for index in range(request_ready_index._READY_WRITE_BATCH_ENTRIES * 2):
@@ -274,9 +479,9 @@ def test_managed_enqueue_and_claim_preserve_completed_multi_page_coverage(tmp_pa
         request_ready_index._database(paths.inbox), read_only=True,
     ) as db:
         assert db.execute("SELECT stamp FROM sweep WHERE id=1").fetchone() == (original_sweep,)
-        assert db.execute("SELECT stamp FROM ready_managed_coverage WHERE id=1").fetchone() == (
-            request_ready_index._inbox_stamp(paths.inbox),
-        )
+        coverage, *_ = request_ready_index._managed_directory_chains(db)
+        assert coverage.head == request_ready_index._inbox_stamp(paths.inbox)
+        assert coverage.expires > time.time()
 
 
 def test_background_sweep_still_discovers_raw_insert_overlapping_managed_hint(tmp_path, monkeypatch):
@@ -306,7 +511,8 @@ def test_background_sweep_still_discovers_raw_insert_overlapping_managed_hint(tm
 
 
 @pytest.mark.usefixtures("deterministic_dispatch_window")
-def test_coalesced_requeue_invalidates_overlapping_managed_coverage(tmp_path, monkeypatch):
+@pytest.mark.parametrize("coalesce", [False, True], ids=["direct", "coalesced"])
+def test_requeue_invalidates_overlapping_managed_coverage(tmp_path, monkeypatch, coalesce):
     paths = _paths(tmp_path)
     conversation = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
     predecessor = _payload(
@@ -320,20 +526,23 @@ def test_coalesced_requeue_invalidates_overlapping_managed_coverage(tmp_path, mo
     while reconcile_ready_slice(paths.inbox):
         pass
     before = request_ready_index._inbox_stamp(paths.inbox)
+    target = paths.inbox / processing.name
+    before_sample = request_ready_index.pending_ready_directory_stamp(target)
+    assert before_sample is not None
     write = io.write_private_json_file_atomic_no_newline_unlocked
 
     def overlap(path, payload, **options):
         if path == paths.inbox / "successor.json":
             with request_ready_index.coalesce_ready_notifications(paths.inbox):
-                request_ready_index.move_pending_request(
-                    processing, paths.inbox / processing.name, predecessor, coalesce=True,
-                )
+                request_ready_index.move_pending_request(processing, target, predecessor, coalesce=coalesce)
         return write(path, payload, **options)
 
     unregister = request_ready_index.register_ready_dirty_waker(paths.inbox, lambda: None)
     try:
         monkeypatch.setattr(io, "write_private_json_file_atomic_no_newline_unlocked", overlap)
         io.write_gateway_request(paths, _payload("successor", conversation=conversation, created_at=2.0))
+        after_sample = request_ready_index.pending_ready_directory_stamp(target)
+        assert after_sample is not None and after_sample[1] != before_sample[1]
         with request_ready_index.private_projection_connection(
             request_ready_index._database(paths.inbox), read_only=True,
         ) as db:
@@ -519,9 +728,6 @@ def test_published_due_requeues_keep_structured_wait_on_same_canonical_payload(t
 
 
 def test_discovery_wait_writer_cannot_restore_claimed_count0_request(tmp_path, monkeypatch):
-    from concurrent.futures import ThreadPoolExecutor
-    from threading import Event
-
     from agent_py_agent.agent.gateway_parts import queue_service
 
     paths = _paths(tmp_path)
