@@ -9,9 +9,13 @@ import subprocess
 import sys
 import threading
 import time
+import urllib.request
 import uuid
+from contextlib import redirect_stderr
 from pathlib import Path
 from unittest.mock import patch
+from urllib.error import HTTPError, URLError
+from urllib.parse import urlsplit
 
 from bench_stage12_real import (
     CONFIG_NAME,
@@ -20,18 +24,18 @@ from bench_stage12_real import (
     emit,
     event,
     request,
-    wait_gateway,
 )
 from stage12_bench.evidence import (
     EXPECTED_STORAGE_LANES,
     MAX_CLAIM_DELAY_SECONDS,
     MaintenanceEvidence,
     observe_skipped_slots,
-    report_gateway_log,
+    report_operational_audit,
     report_runs,
 )
 
 from agent_py_agent.agent.adapter import feishu as feishu_module
+from agent_py_agent.agent.adapter import manager as manager_module
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.manager import ChannelManager, configure_gateway_client
 from agent_py_agent.agent.agent_core.runtime.loop_models import RunParams
@@ -120,6 +124,7 @@ def probe_status(lab: Path, adapter_port: int, token: str, cli, received: dict, 
     result = control.execute_chat_control(control.ChatControlExecution(cli, True, state), cmd, message_id=key)
     tui_ms = (time.monotonic() - started) * 1000
     emit(lab, 'tui_status', ms=tui_ms, ok=result.ok,
+         error_code=result.error_code, control_state=result.control_state,
          has_snapshot=result.status is not None, user_role=getattr(result.status, 'user_role', None),
          verbose_level=getattr(result.status, 'verbose_level', None),
          has_permission_mode=bool(getattr(result.status, 'permission_mode', '')),
@@ -169,6 +174,61 @@ def pause_plan(agent, jobs: list[dict]) -> None:
         agent.scheduler_repository.pause_job(job['job_id'], expected_version=None, reason='bench_window_elapsed')
 
 
+def _wait_gateway(lab: Path, port: int, headers: dict, gateway) -> None:
+    stop_at = time.monotonic() + 120
+    while time.monotonic() < stop_at and gateway.poll() is None:
+        try:
+            status, payload = request(port, '/status', headers=headers)
+            if status == 200:
+                return
+            emit(lab, 'gateway_startup_probe', http_status=status, error_code=payload.get('error_code'))
+        except (URLError, OSError) as error:
+            if not isinstance(getattr(error, 'reason', error), ConnectionRefusedError):
+                emit(lab, 'gateway_startup_probe', ok=False, error_type=type(error).__name__)
+        time.sleep(0.25)
+    raise RuntimeError(f'BENCH_GATEWAY_NOT_READY：隔离 Gateway 未就绪，子进程状态={gateway.poll()}，见 gateway.log')
+
+
+def _audited_http_open(lab: Path, client: str, port: int, transport):
+    covered = False
+
+    def open_request(target, *args, **kwargs):
+        nonlocal covered
+        url = urlsplit(getattr(target, 'full_url', ''))
+        if url.scheme != 'http' or url.netloc != f'127.0.0.1:{port}':
+            return transport(target, *args, **kwargs)
+        route = url.path.partition('/')[2].partition('/')[0] or '/'
+        try:
+            response = transport(target, *args, **kwargs)
+        except HTTPError as error:
+            emit(lab, 'client_http', client=client, route=route, http_status=error.code)
+            raise
+        except (URLError, OSError) as error:
+            emit(lab, 'client_http', client=client, route=route, ok=False, error_type=type(error).__name__)
+            raise
+        status = response.status
+        if status != 200 or not covered:
+            emit(lab, 'client_http', client=client, route=route, http_status=status)
+            covered |= status == 200
+        return response
+
+    return open_request
+
+
+def _stop_gateway(gateway) -> dict:
+    requested = gateway.poll() is None
+    forced = False
+    if requested:
+        gateway.terminate()
+        try:
+            gateway.wait(timeout=25)
+        except subprocess.TimeoutExpired:
+            forced = True
+            gateway.kill()
+            gateway.wait()
+    return dict(pid=gateway.pid, returncode=gateway.returncode, stop_requested=requested, forced=forced)
+
+
 def run(args, gateway_port: int, callback_port: int) -> None:
     lab = args.lab
     home = lab / 'home'
@@ -193,42 +253,59 @@ def run(args, gateway_port: int, callback_port: int) -> None:
     workspace = owner
     command = [sys.executable, '-m', 'agent_py_agent', '--config', str(lab / CONFIG_NAME),
                'gateway', 'run', '--workspace-root', str(workspace)]
-    with (lab / 'gateway.log').open('w') as log, subprocess.Popen(
-        command, cwd=lab / 'product', stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
-    ) as gateway:
-        try:
-            # 等原宿主先完成部署凭据和层级初始化，再启动客户端与隔离适配器。
-            started = time.monotonic()
-            headers = {'X-Gateway-Token': cfg.gateway_auth_token}
-            wait_gateway(gateway_port, headers, gateway)
-            emit(lab, 'gateway_ready', pid=gateway.pid, ms=(time.monotonic() - started) * 1000)
-            agent = SimpleAgent(cfg, workspace, workspace_roots=[workspace], defer_mcp_connect=True)
-            if Path(agent.home_paths.owner_home_dir) != owner:
-                raise RuntimeError('Gateway 客户端 owner 与隔离副本不一致')
-            scoped_cfg = load_config(lab / CONFIG_NAME)
-            scoped_cfg.my_agent_owner_provider = 'feishu'
-            scoped_cfg.my_agent_owner_kind = 'user'
-            scoped_cfg.my_agent_owner_id = feishu_identity.owner_id
-            scoped_root = home / 'owners' / feishu_owner_id
-            scoped_agent = SimpleAgent(scoped_cfg, scoped_root, workspace_roots=[scoped_root], defer_mcp_connect=True)
-            if (Path(scoped_agent.home_paths.owner_home_dir) != scoped_root
-                    or scoped_agent.home_paths.owner_id != feishu_owner_id):
-                raise RuntimeError('飞书客户端 owner 与隔离副本不一致')
-            probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight,
-                  long_owner=args.long_owner, coverage=coverage, period_seconds=args.period_seconds)
-        finally:
-            if gateway.poll() is None:
-                gateway.terminate()
-                try:
-                    gateway.wait(timeout=25)
-                except subprocess.TimeoutExpired:
-                    gateway.kill()
-                    gateway.wait()
-            emit(lab, 'gateway_exit', returncode=gateway.returncode)
+    outcome = None
+    exit_facts = {}
+    client_log = (lab / 'client.stderr.log').open('w', encoding='utf-8')
+    try:
+        with client_log, redirect_stderr(client_log), (lab / 'gateway.log').open('w') as log, subprocess.Popen(
+            command, cwd=lab / 'product', stdout=log, stderr=subprocess.STDOUT, start_new_session=True,
+        ) as gateway:
+            try:
+                started = time.monotonic()
+                headers = {'X-Gateway-Token': cfg.gateway_auth_token}
+                _wait_gateway(lab, gateway_port, headers, gateway)
+                emit(lab, 'gateway_ready', pid=gateway.pid, ms=(time.monotonic() - started) * 1000)
+                agent = SimpleAgent(cfg, workspace, workspace_roots=[workspace], defer_mcp_connect=True)
+                if Path(agent.home_paths.owner_home_dir) != owner:
+                    raise RuntimeError('Gateway 客户端 owner 与隔离副本不一致')
+                scoped_cfg = load_config(lab / CONFIG_NAME)
+                scoped_cfg.my_agent_owner_provider = 'feishu'
+                scoped_cfg.my_agent_owner_kind = 'user'
+                scoped_cfg.my_agent_owner_id = feishu_identity.owner_id
+                scoped_root = home / 'owners' / feishu_owner_id
+                scoped_agent = SimpleAgent(scoped_cfg, scoped_root, workspace_roots=[scoped_root], defer_mcp_connect=True)
+                if (Path(scoped_agent.home_paths.owner_home_dir) != scoped_root
+                        or scoped_agent.home_paths.owner_id != feishu_owner_id):
+                    raise RuntimeError('飞书客户端 owner 与隔离副本不一致')
+                tui_open = _audited_http_open(lab, 'tui', gateway_port, urllib.request.urlopen)
+                feishu_open = _audited_http_open(lab, 'feishu', gateway_port, manager_module.open_authenticated_request)
+                with patch.object(urllib.request, 'urlopen', tui_open), patch.object(
+                    manager_module, 'open_authenticated_request', feishu_open,
+                ):
+                    outcome = probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight,
+                                    long_owner=args.long_owner, coverage=coverage, period_seconds=args.period_seconds)
+            finally:
+                exit_facts = _stop_gateway(gateway)
+                emit(lab, 'gateway_exit', **exit_facts)
+    except BaseException as error:
+        emit(lab, 'bench_failure', error_type=type(error).__name__)
+        raise
+    finally:
+        audit = report_operational_audit(lab, exit_facts, client_capture_closed=client_log.closed)
+    if outcome is not None:
+        outcome['clean'] &= audit['clean']
+        emit(lab, 'round_window_complete', **outcome, operational_audit=audit,
+             full_gate_pass=outcome['eligible_for_full_gate'] and outcome['clean'])
+    if not audit['clean']:
+        raise RuntimeError('BENCH_OPERATIONAL_AUDIT_BLOCKED：检查 operational-errors.jsonl 及 operational_audit 回执')
+    if outcome is not None and not outcome['clean']:
+        raise RuntimeError('真实周期验收存在缺失或失败，请检查 evidence.jsonl')
+    if outcome is not None and outcome['input_eligible_for_full_gate'] and not outcome['eligible_for_full_gate']:
+        raise RuntimeError('BENCH_LOCAL_EVENTS_PHYSICAL_RECLAMATION_UNVERIFIED：原生物理回收义务未闭合，见 evidence.jsonl')
 
 
 def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, preflight: bool,
-          long_owner: str, coverage: dict, period_seconds: int = DEFAULT_PERIOD_SECONDS) -> None:
+          long_owner: str, coverage: dict, period_seconds: int = DEFAULT_PERIOD_SECONDS) -> dict | None:
     cfg = agent.config
     feishu_actor = owner_identity_from_config(scoped_agent.config).owner_id
     overlap_policy = cfg.scheduler_interval_overlap_policy
@@ -262,14 +339,15 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
         return original_server(('127.0.0.1', callback_port), *args, **kwargs)
 
     # 原真实服务器、回调和适配器生命周期照常运行，仅外层绑定在本机环回地址。
-    with patch.object(feishu_module, 'GatewayBoundedHTTPServer', loopback_server):
-        manager.start_all()
     try:
+        with patch.object(feishu_module, 'GatewayBoundedHTTPServer', loopback_server):
+            manager.start_all()
         if adapter._server is None or adapter._server.server_address[0] != '127.0.0.1':
             raise RuntimeError('飞书 webhook 未在本机环回地址启动')
-        _, challenge = request(callback_port, '/feishu/callback', {'type': 'url_verification',
-                                'token': token, 'challenge': 'stage12-local'})
-        if challenge.get('challenge') != 'stage12-local':
+        challenge_status, challenge = request(callback_port, '/feishu/callback', {'type': 'url_verification',
+                                              'token': token, 'challenge': 'stage12-local'})
+        emit(lab, 'client_http', client='feishu_callback', route='callback_challenge', http_status=challenge_status)
+        if challenge_status != 200 or challenge.get('challenge') != 'stage12-local':
             raise RuntimeError('本机飞书 webhook 握手失败')
         cid = 'oc_stage12_shared_status'
         thread_for(agent, 'chat', cid, 'local-agent')
@@ -348,7 +426,6 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
             skip_proofs=skip_proofs,
             observed_files=tuple(coverage['observed_workload_file_families'][scoped.home_paths.owner_id]),
         ) for scoped, jobs in scopes]
-        logs = report_gateway_log(lab)
         for evidence in maintenance:
             evidence.observe()
         maintenance_reports = {evidence.owner: evidence.report() for evidence in maintenance}
@@ -364,20 +441,16 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
                                  for owner, report in maintenance_reports.items()
                                  if report['verified_lanes'] != EXPECTED_STORAGE_LANES},
         )
-        clean = (paused and not any(logs.values()) and not status_failures and bool(tool_probe_results)
+        clean = (paused and not status_failures and bool(tool_probe_results)
                  and all(tool_probe_results) and all(not report['issue_counts'] for report in reports) and storage_verified)
-        emit(lab, 'round_window_complete', count=rounds, preflight=preflight, clean=clean,
-             anchor=anchor, expected_slots=slots,
-             status_failures=status_failures, storage_verified=storage_verified,
-             local_events_physical_reclamation=physical, input_eligible_for_full_gate=input_eligible,
-             **{**coverage, 'eligible_for_full_gate': eligible_for_full_gate, 'period_seconds': period_seconds},
-             full_gate_pass=bool(eligible_for_full_gate and clean),
-             storage_gate_blockers=gate_blockers,
-             successful_tool_samples=sum(tool_probe_results),
-             tool_samples=len(tool_probe_results))
-        if not clean:
-            raise RuntimeError('真实周期验收存在缺失或失败，请检查 evidence.jsonl')
-        if input_eligible and not eligible_for_full_gate:
-            raise RuntimeError('BENCH_LOCAL_EVENTS_PHYSICAL_RECLAMATION_UNVERIFIED：原生物理回收义务未闭合，见 evidence.jsonl')
+        return dict(coverage, count=rounds, preflight=preflight, clean=clean, anchor=anchor, expected_slots=slots,
+                    status_failures=status_failures, storage_verified=storage_verified,
+                    local_events_physical_reclamation=physical, input_eligible_for_full_gate=input_eligible,
+                    eligible_for_full_gate=eligible_for_full_gate, period_seconds=period_seconds,
+                    storage_gate_blockers=gate_blockers, successful_tool_samples=sum(tool_probe_results),
+                    tool_samples=len(tool_probe_results))
     finally:
-        manager.stop_all()
+        result = manager.stop_all().get(adapter.adapter_name)
+        emit(lab, 'feishu_adapter_exit', ok=result is not None and result.status == 'exited',
+             status=result.status if result is not None else 'exit_unconfirmed',
+             error_code=result.reason_code if result is not None else 'BENCH_FEISHU_EXIT_UNCONFIRMED')

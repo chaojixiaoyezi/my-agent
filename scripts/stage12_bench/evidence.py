@@ -17,6 +17,24 @@ from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_o
 LOG_MARKERS = (
     'SCHEDULER_TICK_HELD', 'GATEWAY_OWNER_RETIRE_SLOW', 'GATEWAY_BACKGROUND_TICK_SLOW',
 )
+_LOG_TAG = re.compile(r'^(?:\[([a-z][a-z0-9_-]*)\]|([A-Z][A-Z0-9]*(?:_[A-Z0-9]+)+))(?=\s|$)\s*(.*)')
+_LOG_FIELD = re.compile(r'([a-z][a-z0-9_]*)=([^\s]+)\s*')
+_LOG_LEVEL = re.compile(
+    r'^(?:(?:ERROR|CRITICAL):[\w.]+:|\d{4}-\d{2}-\d{2}[ T][\d:.,+-]+\s+(?:ERROR|CRITICAL)\s+)',
+)
+_HTTP_ACCESS = re.compile(
+    r'^(?:\[gateway-http\]\s+)?(?:[\d.:]+ - - \[[^\]]+\] )?"[A-Z]+ [^"]+ HTTP/\d(?:\.\d)?" ([1-5]\d{2})(?:\s|$)',
+)
+_GATEWAY_STOP = re.compile(
+    r'^\[gateway-run\] status=stopped pid=(\d+) reason=.+? drain_complete=(true|false) '
+    r'interrupted_model_calls=(\d+) surviving_background_sessions=(\d+)$',
+)
+_GATEWAY_START = re.compile(r'^\[gateway-run\] status=(starting|running) pid=(\d+)(?:\s|$)')
+_ERROR_VALUE = re.compile(r'(?:^|_)(?:BUSY|CONFLICT|FAILED|ERROR|UNAVAILABLE)(?:_|$)')
+_CLIENT_LOG_ERROR = re.compile(
+    r'^(?:(?:WARNING|ERROR):agent_py_agent\.agent\.adapter\.[\w.]+:)?'
+    r'(?:停止飞书运输失败|停止适配器 channel=feishu) error_type=([\w.]+)$',
+)
 MAX_CLAIM_DELAY_SECONDS = 20
 # 只使用领域通道实际提交的计数。items 包含目录发现、扫描等预算计量。
 APPLIED_STORAGE_FIELDS = {
@@ -183,7 +201,8 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
                  dispatch_eligible_at=dispatch_eligible, claim_delay_seconds=claim_delay,
                  claim_after_eligible_seconds=post_slot_delay,
                  waited_for_previous_run=waiting_for_prior, elapsed_seconds=duration,
-                 error_code=row.get('error_code'), wake_signal_id=row.get('wake_signal_id'),
+                 error_code=row.get('error_code'), delivery_status=row.get('delivery_status'),
+                 wake_signal_id=row.get('wake_signal_id'),
                  model_call_count=row.get('model_call_count'), worker=metrics)
         for row in active.values():
             if row.get('job_id') == job_id:
@@ -351,14 +370,175 @@ class MaintenanceEvidence:
         return dict(verified_lanes=verified, physical_reclamation=physical)
 
 
-def report_gateway_log(lab: Path) -> dict[str, int]:
-    counts = dict.fromkeys(LOG_MARKERS, 0)
-    prepare = re.compile(r'GATEWAY_PREPARE_OPERATION_SLOW op=([^ ]+) elapsed_ms=(\d+)')
-    with (lab / 'gateway.log').open(encoding='utf-8', errors='replace') as log:
-        for line in log:
-            for marker in LOG_MARKERS:
-                counts[marker] += marker in line
-            if timing := prepare.search(line):
-                emit(lab, 'gateway_prepare_slow', operation=timing[1], elapsed_ms=int(timing[2]))
-    emit(lab, 'gateway_health_log_counts', counts=counts)
-    return counts
+def _log_fields(body: str) -> dict:
+    if body.startswith('{'):
+        fields = json.loads(body)
+        if not isinstance(fields, dict):
+            raise ValueError('invalid_diagnostic_object')
+        return fields
+    result = {}
+    position = 0
+    while match := _LOG_FIELD.match(body, position):
+        key, value = match.groups()
+        if key in {'message', 'detail', 'body', 'prompt', 'response', 'content'}:
+            break
+        result[key] = value
+        position = match.end()
+    return result
+
+
+def _fault_fields(fields: dict) -> dict:
+    selected = {}
+    for field in ('status', 'outcome', 'error_code', 'reason_code', 'code', 'reason', 'control_state', 'delivery_status'):
+        value = fields.get(field)
+        if isinstance(value, str) and re.fullmatch(r'[A-Za-z0-9_]+', value) and _ERROR_VALUE.search(value.upper()):
+            selected[field] = value
+    for field in ('status', 'control_state', 'delivery_status'):
+        value = fields.get(field)
+        if isinstance(value, str) and value.lower() in {'timeout', 'timed_out', 'transport_unknown', 'rejected'}:
+            selected[field] = value
+    for field in ('error_code', 'error_type'):
+        value = fields.get(field)
+        if isinstance(value, str) and re.fullmatch(r'[A-Za-z_][A-Za-z0-9_.-]*', value):
+            if value.lower() not in {'none', 'unknown', 'null', 'ok'}:
+                selected[field] = value
+    for field in ('failed', 'errors', 'failed_action_count', 'isolated_error_count'):
+        value = fields.get(field)
+        if (type(value) is int and value > 0) or (isinstance(value, list) and value):
+            selected[field] = len(value) if isinstance(value, list) else value
+    for field in ('http_status', 'status_code'):
+        value = fields.get(field)
+        if isinstance(value, str) and value.isascii() and value.isdecimal():
+            value = int(value)
+        if type(value) is int and value != 200:
+            selected[field] = value
+    return selected
+
+
+def _log_fault(line: str) -> tuple[str, dict] | None:
+    if stop := _GATEWAY_STOP.match(line):
+        if stop.groups()[1:] != ('true', '0', '0'):
+            return 'gateway_drain_failed', dict(drain_complete=stop[2] == 'true',
+                                                 interrupted_model_calls=int(stop[3]),
+                                                 surviving_background_sessions=int(stop[4]))
+        return None
+    if (line == 'Traceback (most recent call last):' or line.startswith(('Exception in thread ', 'Fatal Python error:'))
+            or re.match(r'^(?:[\w.]+\.)?[A-Za-z_][\w]*(?:Error|Exception|Interrupt):', line)):
+        return 'uncaught_exception', {}
+    if _LOG_LEVEL.match(line):
+        return 'error_log_level', {}
+    if error := _CLIENT_LOG_ERROR.match(line):
+        return 'feishu_transport_error', dict(error_type=error[1])
+    if access := _HTTP_ACCESS.match(line):
+        status = int(access[1])
+        return ('http_access_non_200', {'http_status': status}) if status != 200 else None
+    if not (match := _LOG_TAG.match(line)):
+        return None
+    bracket, code, body = match.groups()
+    if bracket and not bracket.startswith(('gateway-', 'feishu-')):
+        return None
+    details = _fault_fields(_log_fields(body))
+    if (code and (code in LOG_MARKERS or _ERROR_VALUE.search(code))
+            or bracket and bracket.endswith(('-error', '-failed')) or details):
+        return code or bracket, details
+    return None
+
+
+def report_operational_audit(lab: Path, exit_facts: dict, *, client_capture_closed: bool) -> dict:
+    """从已关闭输出和当前轮结构化回执逐条登记错误，验证停机证明。"""
+    counts = Counter()
+    coverage_issues = []
+    observed = set()
+    lifecycle = []
+    ready_pid = exit_facts.get('pid')
+    files = ('gateway.log', 'client.stderr.log', 'evidence.jsonl')
+    ledger = lab / 'operational-errors.jsonl'
+    with ledger.open('x', encoding='utf-8') as output:
+        for name in files:
+            try:
+                stream = (lab / name).open(encoding='utf-8')
+            except OSError as error:
+                coverage_issues.append(f'{name}:unreadable:{type(error).__name__}')
+                continue
+            with stream:
+                try:
+                    records = _audit_source(lab, stream, name, observed, lifecycle, coverage_issues, exit_facts)
+                    for number, issue, fields in records:
+                        counts[issue] += 1
+                        output.write(json.dumps(dict(source=name, line=number, issue=issue, **fields)) + '\n')
+                except (OSError, UnicodeError) as error:
+                    coverage_issues.append(f'{name}:unreadable:{type(error).__name__}')
+    if not exit_facts.get('stop_requested') or exit_facts.get('forced') or exit_facts.get('returncode') != 0:
+        coverage_issues.append('gateway_process_clean_exit_unverified')
+    if lifecycle != [('starting', ready_pid), ('running', ready_pid), ('stopped', ready_pid, 'true', 0, 0)]:
+        coverage_issues.append('gateway_lifecycle_or_drain_unverified')
+    required = {'gateway_ready', 'gateway_exit', 'tui_status', 'feishu_status', 'feishu_adapter_exit',
+                'client_http:tui', 'client_http:feishu', 'client_http:feishu_callback'}
+    if not client_capture_closed or not required <= observed:
+        coverage_issues.append('client_or_gateway_receipts_incomplete')
+    result = dict(verified=not coverage_issues, clean=not counts and not coverage_issues,
+                  fault_counts=dict(counts), coverage_issues=coverage_issues, ledger=ledger.name)
+    emit(lab, 'operational_audit', **result)
+    return result
+
+
+def _audit_source(lab: Path, stream, name: str, observed: set, lifecycle: list, coverage_issues: list, exit_facts: dict):
+    for number, raw in enumerate(stream, 1):
+        if not raw.endswith('\n'):
+            coverage_issues.append(f'{name}:truncated_line:{number}')
+            break
+        line = raw.rstrip('\r\n')
+        try:
+            if name == 'evidence.jsonl':
+                receipt = json.loads(line)
+                event = receipt['event']
+                if (event in {'tui_status', 'feishu_status'}
+                        or event == 'feishu_adapter_exit' and receipt.get('status') == 'exited'
+                        or event == 'gateway_ready' and receipt.get('pid') == exit_facts.get('pid')
+                        or event == 'gateway_exit' and all(receipt.get(key) == value for key, value in exit_facts.items())):
+                    observed.add(event)
+                if (event == 'client_http' and receipt.get('http_status') == 200
+                        and receipt.get('client') in {'tui', 'feishu', 'feishu_callback'}):
+                    observed.add(f'client_http:{receipt["client"]}')
+                fault = _receipt_fault(event, receipt)
+            else:
+                if timing := re.match(r'^GATEWAY_PREPARE_OPERATION_SLOW op=([^ ]+) elapsed_ms=(\d+)', line):
+                    emit(lab, 'gateway_prepare_slow', operation=timing[1], elapsed_ms=int(timing[2]))
+                if name == 'gateway.log':
+                    if start := _GATEWAY_START.match(line):
+                        lifecycle.append((start[1], int(start[2])))
+                    if stop := _GATEWAY_STOP.match(line):
+                        lifecycle.append(('stopped', int(stop[1]), stop[2], int(stop[3]), int(stop[4])))
+                fault = _log_fault(line)
+        except (KeyError, ValueError, TypeError) as error:
+            coverage_issues.append(f'{name}:unreadable_record:{number}:{type(error).__name__}')
+            continue
+        if fault:
+            yield number, *fault
+
+
+def _receipt_fault(event: str, receipt: dict) -> tuple[str, dict] | None:
+    if event not in {'gateway_startup_probe', 'client_http', 'tui_status', 'feishu_status', 'foreground_probe_error',
+                     'foreground_tool', 'feishu_adapter_exit', 'scheduler_terminal', 'owner_maintenance_unverified',
+                     'owner_maintenance_lane_slice', 'bench_failure', 'gateway_exit'}:
+        return None
+    details = _fault_fields(receipt)
+    if event == 'scheduler_terminal':
+        if receipt.get('status') in {'failed', 'unknown', 'timeout', 'timed_out'}:
+            details['status'] = receipt['status']
+        elif receipt.get('status') == 'cancelled' and receipt.get('error_code') == 'job_paused':
+            # 基准显式暂停的结果仍留在原始回执，漏执行时由逐槽判据阻断。
+            details.pop('error_code', None)
+    if event == 'feishu_status' and (receipt.get('delivered') is not True or receipt.get('unknown') is True
+                                     or receipt.get('callback_code') not in {0, None}):
+        details['client_status'] = 'callback_or_delivery_failed'
+    if event == 'foreground_tool' and receipt.get('tool_error_code'):
+        details['error_code'] = receipt['tool_error_code']
+    if event == 'gateway_exit' and (receipt.get('returncode') != 0 or receipt.get('forced')
+                                    or receipt.get('stop_requested') is not True):
+        details.update(returncode=receipt.get('returncode'), forced=receipt.get('forced'),
+                       stop_requested=receipt.get('stop_requested'))
+    if receipt.get('ok') is False or details or event in {'bench_failure', 'foreground_probe_error'}:
+        return event, details | {key: receipt[key] for key in ('owner', 'request_id', 'run_id', 'client', 'route')
+                                 if key in receipt}
+    return None

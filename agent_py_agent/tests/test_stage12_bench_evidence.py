@@ -23,6 +23,101 @@ def harness(monkeypatch):
     return import_module("bench_stage12_real"), import_module("stage12_bench.evidence")
 
 
+@pytest.fixture
+def operational_sources(harness, tmp_path):
+    bench, evidence = harness
+    facts = dict(pid=9, returncode=0, stop_requested=True, forced=False)
+    gateway_log = tmp_path / "gateway.log"
+    gateway_log.write_text(
+        "[gateway-run] status=starting pid=9\n"
+        "[gateway-run] status=running pid=9 inflight_limits=user:128/global:500 http_port=62670\n"
+        "[gateway-run] status=stopped pid=9 reason=received SIGTERM drain_complete=true "
+        "interrupted_model_calls=0 surviving_background_sessions=0\n"
+    )
+    (tmp_path / "client.stderr.log").touch()
+    bench.emit(tmp_path, "gateway_ready", pid=9)
+    bench.emit(tmp_path, "tui_status", ok=True)
+    bench.emit(tmp_path, "feishu_status", delivered=True, http_status=200)
+    for client in ("tui", "feishu", "feishu_callback"):
+        bench.emit(tmp_path, "client_http", client=client, http_status=200)
+    bench.emit(tmp_path, "feishu_adapter_exit", ok=True, status="exited")
+    bench.emit(tmp_path, "gateway_exit", **facts)
+    return bench, evidence, facts
+
+
+def test_operational_audit_retains_real_gateway_and_client_faults_after_clean_stop(tmp_path, operational_sources):
+    bench, evidence, facts = operational_sources
+    # 来自 600 秒与修正后 300 秒原生 Gateway 的故障格式，省略与分类无关的正文。
+    with (tmp_path / "gateway.log").open("a") as log:
+        log.write(
+            '[gateway-loop-error] {"context":"gateway_input_reconcile.iteration",'
+            '"error_type":"GatewayInputReconcileUnsettledError","recoverable":true}\n'
+            '[gateway-side-effect-error] {"context":"gateway.side_effect.archive_gateway_terminal_marker",'
+            '"error_type":"BlockingIOError","recoverable":true}\n'
+            "SCHEDULER_TICK_HELD phase=dispatch reason_code=SCHEDULER_STORE_BUSY "
+            "error_type=SchedulerStoreBusyError source=scheduler_store_leaf next_retry_s=1.0\n"
+            "COLLABORATION_INDEX_UNAVAILABLE error_type=BlockingIOError\n"
+        )
+    (tmp_path / "client.stderr.log").write_text("Traceback (most recent call last):\n")
+    bench.emit(tmp_path, "client_http", client="tui", http_status=503)
+    bench.emit(tmp_path, "client_http", client="tui", http_status=200)
+    bench.emit(tmp_path, "scheduler_terminal", owner="local/main", status="failed", error_code="TOOL_CONFLICT")
+    report = evidence.report_operational_audit(tmp_path, facts, client_capture_closed=True)
+    assert report["verified"] and not report["clean"]
+    ledger = [json.loads(line) for line in (tmp_path / report["ledger"]).read_text().splitlines()]
+    assert [row["issue"] for row in ledger] == [
+        "gateway-loop-error", "gateway-side-effect-error", "SCHEDULER_TICK_HELD",
+        "COLLABORATION_INDEX_UNAVAILABLE", "uncaught_exception", "client_http", "scheduler_terminal",
+    ]
+    assert ledger[0]["source"] == "gateway.log" and ledger[0]["line"] == 4
+    assert ledger[-2]["http_status"] == 503
+    assert ledger[-1]["error_code"] == "TOOL_CONFLICT"
+
+
+def test_operational_audit_does_not_treat_lifecycle_or_payload_text_as_fault(tmp_path, operational_sources):
+    bench, evidence, facts = operational_sources
+    with (tmp_path / "gateway.log").open("a") as log:
+        log.write('SCHEDULER_STAGE_SLOW stage=claim outcome=lease_acquired\n'
+                  '[gateway-owner-maintenance] {"failed":0,"ran":2}\n'
+                  '[gateway-reply] {"status":"done","content":"ERROR status=FAILED HTTP/1.1 503 BUSY"}\n'
+                  'ERROR is one word used in the displayed content\n'
+                  'CLIENT_VISIBLE status=completed message=ordinary status=FAILED reason=BUSY\n')
+    bench.emit(tmp_path, "scheduler_terminal", owner="local/main", status="cancelled", error_code="job_paused")
+    report = evidence.report_operational_audit(tmp_path, facts, client_capture_closed=True)
+    assert report["verified"] and report["clean"]
+    assert (tmp_path / report["ledger"]).read_text() == ""
+
+
+def test_operational_audit_blocks_missing_source_wrong_exit_and_truncated_gateway_log(tmp_path, operational_sources):
+    _, evidence, facts = operational_sources
+    (tmp_path / "client.stderr.log").unlink()
+    with (tmp_path / "gateway.log").open("a") as log:
+        log.write("shutdown trace cut off")
+    report = evidence.report_operational_audit(
+        tmp_path, dict(facts, pid=10, forced=True, returncode=-9), client_capture_closed=False,
+    )
+    assert not report["verified"] and not report["clean"]
+    assert report["coverage_issues"] == [
+        "gateway.log:truncated_line:4", "client.stderr.log:unreadable:FileNotFoundError",
+        "gateway_process_clean_exit_unverified", "gateway_lifecycle_or_drain_unverified",
+        "client_or_gateway_receipts_incomplete",
+    ]
+
+
+def test_operational_audit_records_adapter_stop_and_unfinished_gateway_drain(tmp_path, operational_sources):
+    bench, evidence, facts = operational_sources
+    log = tmp_path / "gateway.log"
+    log.write_text(log.read_text().replace("drain_complete=true", "drain_complete=false"))
+    (tmp_path / "client.stderr.log").write_text("停止飞书运输失败 error_type=BlockingIOError\n")
+    bench.emit(tmp_path, "feishu_adapter_exit", ok=False, status="exit_unconfirmed",
+               error_code="CHANNEL_ADAPTER_STOP_FAILED")
+    report = evidence.report_operational_audit(tmp_path, facts, client_capture_closed=True)
+    assert not report["clean"]
+    assert report["fault_counts"] == {
+        "gateway_drain_failed": 1, "feishu_transport_error": 1, "feishu_adapter_exit": 1,
+    }
+
+
 @pytest.mark.parametrize("policy", ["coalesce", "backlog"])
 @pytest.mark.parametrize("period", [300, 600])
 def test_long_work_requires_one_success_on_each_due_slot(harness, tmp_path, policy, period):
