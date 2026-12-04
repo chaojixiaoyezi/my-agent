@@ -23,7 +23,7 @@ import uuid
 from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from itertools import islice
 from pathlib import Path
 from types import EllipsisType
@@ -53,6 +53,7 @@ from .event_segment_proofs import (
 from .events import (
     event_maintenance_deadline,
     event_maintenance_expired,
+    event_maintenance_slice,
     event_segment_manifest_path,
     event_segments_dir,
     iter_event_jsonl_paths,
@@ -612,20 +613,33 @@ def _local_store_conversion_deferral(db_path, state, *, allow_convert):
 #   S2-1：按龄上限到期时只报"至少 1 条"（最老一行已过期），不为精确计数全扫无 created_at 索引的表。
 # 函数用途: 在一个只读事务快照中取得事件积压、恢复标记和页回收状态。
 def _local_events_snapshot(conn, db_path, age_before=None):
-    # 两个独立极值子查询才命中SQLite MIN/MAX优化；合并聚合会全扫历史事件索引。
-    lo, hi = conn.execute("SELECT (SELECT MIN(seq) FROM events), (SELECT MAX(seq) FROM events)").fetchone()
-    backlog = max(0, hi - lo + 1 - STEADY_STATE_EVENTS_KEEP_LAST) if lo is not None and hi is not None else 0
-    if backlog and _count_event_prefix(conn, STEADY_STATE_EVENTS_KEEP_LAST + 1) <= STEADY_STATE_EVENTS_KEEP_LAST:
-        # seq有空洞时跨度会高估；至多检查固定保留窗口，不能让已经空闲的库永久假积压。
-        backlog = 0
-    if not backlog and age_before is not None and lo is not None and conn.execute(
-            "SELECT 1 FROM events WHERE seq=? AND created_at < ?", (lo, age_before)).fetchone() is not None:
-        backlog = 1
-    resumable = conn.execute(
-        "SELECT 1 FROM metadata WHERE key IN ('events_prune_cursor', 'events_prune_pending_ids') LIMIT 1"
-    ).fetchone() is not None
-    state = _local_store_vacuum_state(conn)
-    return backlog, resumable, state, _local_store_checkpoint_pending(db_path, state)
+    if event_maintenance_expired():
+        raise _EventStepBudgetExhausted
+    bounded = event_maintenance_deadline() is not None
+    if bounded:
+        conn.set_progress_handler(event_maintenance_expired, 1000)
+    try:
+        # 两个独立极值子查询才命中SQLite MIN/MAX优化；合并聚合会全扫历史事件索引。
+        lo, hi = conn.execute("SELECT (SELECT MIN(seq) FROM events), (SELECT MAX(seq) FROM events)").fetchone()
+        backlog = max(0, hi - lo + 1 - STEADY_STATE_EVENTS_KEEP_LAST) if lo is not None and hi is not None else 0
+        if backlog and _count_event_prefix(conn, STEADY_STATE_EVENTS_KEEP_LAST + 1) <= STEADY_STATE_EVENTS_KEEP_LAST:
+            # seq有空洞时跨度会高估；至多检查固定保留窗口，不能让已经空闲的库永久假积压。
+            backlog = 0
+        if not backlog and age_before is not None and lo is not None and conn.execute(
+                "SELECT 1 FROM events WHERE seq=? AND created_at < ?", (lo, age_before)).fetchone() is not None:
+            backlog = 1
+        resumable = conn.execute(
+            "SELECT 1 FROM metadata WHERE key IN ('events_prune_cursor', 'events_prune_pending_ids') LIMIT 1"
+        ).fetchone() is not None
+        state = _local_store_vacuum_state(conn)
+        return backlog, resumable, state, _local_store_checkpoint_pending(db_path, state)
+    except sqlite3.Error as exc:
+        if event_maintenance_expired() and sqlite_error_details(exc).get("sqlite_primary_code") == sqlite3.SQLITE_INTERRUPT:
+            raise _EventStepBudgetExhausted from exc
+        raise
+    finally:
+        if bounded:
+            conn.set_progress_handler(None, 0)
 
 
 # LLM: 仅SQLite API打开发现器给出的既有库，mode=ro不改业务/schema；允许SQLite管理自身WAL/SHM。
@@ -633,6 +647,8 @@ def _local_events_snapshot(conn, db_path, age_before=None):
 # 函数用途: 构造Store前识别真正空闲的库，保证协调器空闲片零业务提交。
 def _local_events_precheck(db_path, age_before=None):
     from ..io.sqlite_pool import open_budgeted_sqlite
+    if event_maintenance_expired():
+        raise _EventStepBudgetExhausted
     try:
         if os.stat(db_path).st_size == 0:
             return None
@@ -667,12 +683,20 @@ def _local_events_alignment_needed(conn):
 
 def _local_events_extra_work(db_path, age_before=None):
     """预检只发现封存段与到期隔离段的责任，段尾读取留给执行步骤以免重复消耗预算。"""
-    active = db_path.parent / 'events.jsonl'
-    return (any(path != active for path in iter_event_jsonl_paths(active))
-            or quarantined_segments_due(event_segments_dir(active), age_before))
+    directory = event_segments_dir(db_path.parent / 'events.jsonl')
+    try:
+        with os.scandir(directory) as entries:
+            for entry in entries:
+                if event_maintenance_expired():
+                    raise _EventStepBudgetExhausted
+                if entry.name.endswith(".jsonl") and entry.is_file(follow_symlinks=False):
+                    return True
+    except FileNotFoundError:
+        pass
+    return quarantined_segments_due(directory, age_before)
 
 
-# LLM: 只驱动原冻结裁剪step；最多16拍，后续拍受累计JSONL字节和协作时间限制，首拍即使过期也推进。
+# LLM: 只驱动原冻结裁剪step；最多16拍，每拍共用累计JSONL字节和协作时间限制。
 # 函数用途: 追赶一个Store并在事件阶段后执行一次独立页回收。
 def _local_events_advance(
     store, request, snapshot, budget, receipt, *, segments_due=False, age_before=None, commit_gate=None,
@@ -685,8 +709,8 @@ def _local_events_advance(
     scanned_bytes = receipt['bytes']
     segments_pending = segments_due
     if backlog or resumable or segments_due:
-        for step in range(LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
-            if step and (budget.remaining_ms() <= 0 or budget.exhausted(size=scanned_bytes)):
+        for _ in range(LOCAL_STORE_CATCHUP_MAX_STEPS_COUNT):
+            if event_maintenance_expired() or budget.exhausted(size=scanned_bytes):
                 break
             remaining = budget.max_bytes - scanned_bytes
             if remaining <= 0:
@@ -707,18 +731,25 @@ def _local_events_advance(
             segments_pending = result['partial']
             backlog = max(0, backlog - result["deleted_db"])
             receipt.update(deleted_items=deleted_db, bytes=scanned_bytes, backlog=backlog)
+            if reason := result.get('deferred_reason'):
+                receipt['deferred_reason'] = reason
             if result.get('errors'):
                 from ..contracts.storage_lane_budget import STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT
                 receipt['errors'] = (receipt['errors'] + result['errors'])[:STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT]
                 break
-            if not result["partial"] and result["deleted_db"] == 0:
+            if reason or (not result["partial"] and result["deleted_db"] == 0):
                 break
-    if budget.exhausted(size=scanned_bytes):
-        vacuum = {"performed": False, "deferred_reason": "budget_exhausted"}
+    if receipt.get("deferred_reason") or event_maintenance_expired() or budget.exhausted(size=scanned_bytes):
+        vacuum = {"performed": False, "deferred_reason": receipt.get("deferred_reason", "budget_exhausted")}
+        # SQL 提交就是续点。到期后不再重读，仅保留待复核的前像和本批已确认计数。
+        after = (backlog, *snapshot[1:])
     else:
         vacuum = store.incremental_vacuum_step(allow_convert=request.commit is None, commit_gate=commit_gate)
-    with store._connection() as conn:
-        after = _local_events_snapshot(conn, store.db_path, age_before)
+        receipt["freed_bytes"] = vacuum.get("released_pages", 0) * snapshot[2][3]
+        if event_maintenance_expired():
+            raise _EventStepBudgetExhausted
+        with store._connection() as conn:
+            after = _local_events_snapshot(conn, store.db_path, age_before)
     return deleted_db, deleted_jsonl, scanned_bytes, vacuum, after, segments_pending
 
 
@@ -868,6 +899,7 @@ def maintain_local_events_lane(
         STORAGE_LANE_SLICE_MS,
         lane_cycle_generation,
     )
+    from ..io.sqlite_scope import sqlite_connection_scope
     from ..local_storage import LocalStore
 
     generation = lane_cycle_generation(request.cursor)
@@ -892,6 +924,9 @@ def maintain_local_events_lane(
         size=getattr(request.config, "retention_scan_slice_bytes", STORAGE_LANE_SLICE_BYTES),
         ms=getattr(request.config, "retention_scan_slice_ms", STORAGE_LANE_SLICE_MS),
     )
+    inherited = event_maintenance_deadline()
+    if inherited is not None and inherited < budget.deadline:
+        budget = replace(budget, deadline=inherited)
     if budget.exhausted():
         return {**receipt, "deferred_reason": "budget_exhausted"}
     prior = dict(cursor)
@@ -908,51 +943,58 @@ def maintain_local_events_lane(
     cycle_pending = bool(cursor.get("cycle_pending", False))
     cursor.update(after=name, phase="events", cycle_pending=cycle_pending)
     try:
-        snapshot = _local_events_precheck(db_path, age_before)
-        event_work = snapshot is not None and bool(snapshot[0] or snapshot[1])
-        segment_work = False
-        if snapshot is not None:
-            segment_work = _local_events_extra_work(db_path, age_before)
-        vacuum = {"performed": False, "deferred_reason": "below_threshold"}
-        vacuum_work = snapshot is not None and bool(snapshot[3] or _local_store_vacuum_due(snapshot[2]))
-        if vacuum_work and snapshot[2][0] == 0:
-            reason = _local_store_conversion_deferral(
-                db_path, snapshot[2], allow_convert=request.commit is None)
-            if reason is not None:
-                vacuum_work = False
-                vacuum["deferred_reason"] = reason
-        initial_work = snapshot is None or event_work or vacuum_work or segment_work
-        if initial_work:
-            if budget.remaining_ms() <= 0 and not event_work:
-                receipt["backlog"] = snapshot[0] if snapshot else 0
-                return {**receipt, "cursor": prior, "deferred_reason": "budget_exhausted"}
-            policy_gate = build_local_events_policy_gate(
-                Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
-            )
-            write = _local_events_write_gate(request, policy_gate)
-            # 旧库构造可能更新 schema；管理员在写入前重新核权，正常已就绪空库仍走只读预检。
-            # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
-            token = _FTS_BATCH_LIMITS.set((budget.max_items, budget.max_bytes, budget.deadline))
-            try:
-                store = write(lambda: LocalStore(db_path)) if request.commit is not None else LocalStore(db_path)
-            finally:
-                _FTS_BATCH_LIMITS.reset(token)
-            deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
-                store, request, snapshot, budget, receipt,
-                segments_due=segment_work, age_before=age_before, commit_gate=write,
-            )
-            receipt.update(deleted_items=deleted, bytes=scanned,
-                           freed_bytes=vacuum.get("released_pages", 0) * after[2][3])
-            cycle_pending = cycle_pending or event_work or vacuum_work or bool(
-                deleted or mirrored or segments_pending or vacuum.get("performed"))
-            snapshot = after
-        receipt["backlog"] = snapshot[0]
-        pending = bool(snapshot[0] or snapshot[1] or snapshot[3] or _local_store_vacuum_due(snapshot[2]))
-        cycle_pending = cycle_pending or pending
-        if "deferred_reason" in vacuum:
-            receipt["skipped"]["vacuum_deferred"] = 1
-            receipt["deferred_reason"] = vacuum["deferred_reason"]
-        receipt["cursor"].update(phase="events" if pending else "vacuum", cycle_pending=cycle_pending)
+        # 单个候选库复用短连接，避免构造和每批操作重复打开一遍旧库。
+        with event_maintenance_slice(budget.deadline), sqlite_connection_scope(enabled=True):
+            snapshot = _local_events_precheck(db_path, age_before)
+            event_work = snapshot is not None and bool(snapshot[0] or snapshot[1])
+            segment_work = False
+            if snapshot is not None:
+                segment_work = _local_events_extra_work(db_path, age_before)
+            vacuum = {"performed": False, "deferred_reason": "below_threshold"}
+            vacuum_work = snapshot is not None and bool(snapshot[3] or _local_store_vacuum_due(snapshot[2]))
+            if vacuum_work and snapshot[2][0] == 0:
+                reason = _local_store_conversion_deferral(
+                    db_path, snapshot[2], allow_convert=request.commit is None)
+                if reason is not None:
+                    vacuum_work = False
+                    vacuum["deferred_reason"] = reason
+            initial_work = snapshot is None or event_work or vacuum_work or segment_work
+            if initial_work:
+                if event_maintenance_expired():
+                    receipt["backlog"] = snapshot[0] if snapshot else 0
+                    raise _EventStepBudgetExhausted
+                policy_gate = build_local_events_policy_gate(
+                    Path(request.home.owner_retention_json), now=request.now, age_before=age_before,
+                )
+                write = _local_events_write_gate(request, policy_gate)
+                # 旧库构造可能更新 schema；管理员在写入前重新核权，正常已就绪空库仍走只读预检。
+                # schema 恢复 pending 时只保留原责任，不在有界通道构造中同步跑完整库。
+                def open_store():
+                    if event_maintenance_expired():
+                        raise _EventStepBudgetExhausted
+                    return LocalStore(db_path)
+
+                token = _FTS_BATCH_LIMITS.set((budget.max_items, budget.max_bytes, budget.deadline))
+                try:
+                    store = write(open_store) if request.commit is not None else open_store()
+                finally:
+                    _FTS_BATCH_LIMITS.reset(token)
+                deleted, mirrored, scanned, vacuum, after, segments_pending = _local_events_advance(
+                    store, request, snapshot, budget, receipt,
+                    segments_due=segment_work, age_before=age_before, commit_gate=write,
+                )
+                receipt.update(deleted_items=deleted, bytes=scanned,
+                               freed_bytes=vacuum.get("released_pages", 0) * after[2][3])
+                cycle_pending = cycle_pending or event_work or vacuum_work or bool(
+                    deleted or mirrored or segments_pending or vacuum.get("performed"))
+                snapshot = after
+            receipt["backlog"] = snapshot[0]
+            pending = bool(snapshot[0] or snapshot[1] or snapshot[3] or _local_store_vacuum_due(snapshot[2]))
+            cycle_pending = cycle_pending or pending or event_maintenance_expired()
+            if "deferred_reason" in vacuum:
+                receipt["skipped"]["vacuum_deferred"] = 1
+                receipt["deferred_reason"] = vacuum["deferred_reason"]
+            receipt["cursor"].update(phase="events" if pending else "vacuum", cycle_pending=cycle_pending)
     except _LocalEventsAdmissionError as exc:
         original = exc.__cause__
         raise original from original.__cause__
@@ -963,10 +1005,14 @@ def maintain_local_events_lane(
             "complete": veto.reason in {"legal_hold", "legal_hold_task"},
             "deferred_reason": veto.reason,
         }
+    except _EventStepBudgetExhausted:
+        receipt["deferred_reason"] = "budget_exhausted"
+        receipt["cursor"]["cycle_pending"] = True
     except (sqlite3.Error, OSError) as exc:
-        if isinstance(exc, sqlite3.OperationalError) and sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
+        details = sqlite_error_details(exc)
+        if isinstance(exc, sqlite3.OperationalError) and details.get("category") not in {"busy", "locked"}:
             raise
-        reason = "busy" if sqlite_error_details(exc).get("category") in {"busy", "locked"} else "local_store_maintenance"
+        reason = "busy" if details.get("category") in {"busy", "locked"} else "local_store_maintenance"
         if len(receipt["errors"]) < STORAGE_LANE_RECEIPT_MAX_ERRORS_COUNT:
             receipt["errors"].append({"code": reason, "path": name})
         receipt["deferred_reason"] = reason
@@ -1058,9 +1104,12 @@ def _event_step_transaction(store, operation, *, commit_gate=None, deadline: flo
             conn.execute("BEGIN IMMEDIATE")
 
             def apply():
-                result = operation(conn)
                 if expired():
                     raise _EventStepBudgetExhausted
+                result = operation(conn)
+                if deadline is not None:
+                    # 这一批 SQL 已全部完成，允许完成提交；到期后不再开始下一批。
+                    conn.set_progress_handler(None, 0)
                 conn.commit()
                 return result
 
@@ -1114,6 +1163,10 @@ def _event_jsonl_step(store, targets, max_bytes, *, age_before=None, commit_gate
         job = _read_event_step_job(conn)
         pending = conn.execute("SELECT 1 FROM metadata WHERE key=?", (_EVENTS_PRUNE_PENDING_KEY,)).fetchone()
     result = _expire_event_segments(store, max_bytes, age_before=age_before, commit_gate=commit_gate)
+    # 到期后保留旧镜像清理账，下片续查，不因本片 SQL 已提交而丢失责任。
+    if event_maintenance_expired():
+        result["complete"] = False
+        return result
     if job is not None:
         write = (commit_gate or (lambda operation: operation()))
         # 只删除游标中通过原 basename 校验的那个临时文件，绝不按模式批量清理。
@@ -1149,7 +1202,7 @@ def _expire_event_segments(store, max_bytes, *, age_before: float | None = None,
         cursor = saved
         for path in paths:
             remaining = max_bytes - result["scanned_bytes"]
-            if remaining <= 0:
+            if event_maintenance_expired() or remaining <= 0:
                 result["complete"] = False
                 break
             if segment_day(path.name) is None:
@@ -1189,9 +1242,13 @@ def _expire_event_segments(store, max_bytes, *, age_before: float | None = None,
                 result["complete"] = False
             break
         quarantine_details: dict = {}
-        removed, removed_bytes = expire_quarantined_segments(
-            segment_dir, age_before, write, details=quarantine_details,
-        )
+        if event_maintenance_expired():
+            result["complete"] = False
+            removed, removed_bytes = 0, 0
+        else:
+            removed, removed_bytes = expire_quarantined_segments(
+                segment_dir, age_before, write, details=quarantine_details,
+            )
         if quarantine_details.get("changed"):
             result["complete"] = False
             for name in quarantine_details["changed"]:

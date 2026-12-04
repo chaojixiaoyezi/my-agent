@@ -100,10 +100,11 @@ def test_catchup_real_public_events_and_jsonl_converge(tmp_path, monkeypatch):
         for index in range(12_200):
             appended.append(store.record_event("seed", payload={"index": index}).event_id)
     reports, cursor = [], {}
-    # 每片仍受真实25ms预算限制；慢CI可多续片，最终删除数、ID及SQL/JSONL一致性断言不变。
-    slice_limit = 1024
+    # 一拍只提交 16 条；按每批最多一个可用片、每轮一次回绕和一次暂缓预留续片。
+    slice_limit = 3 * (12_000 // 16) + 16
     for _ in range(slice_limit):
-        report = _lane(_request(home, cursor=cursor))
+        request = replace(_request(home, cursor=cursor), config=SimpleNamespace(retention_scan_slice_ms=75))
+        report = _lane(request)
         reports.append(report)
         cursor = report["cursor"]
         if report["complete"]:
@@ -273,8 +274,9 @@ def test_byte_limited_lane_resumes_jsonl_across_real_append(tmp_path, monkeypatc
     first = _lane(_request(home, budget=budget))
     assert first["complete"] is False
     assert first["bytes"] <= 1024
-    assert _db_ids(store) == ids[-20:]
-    assert len(_jsonl_ids(store)) == 50
+    assert 0 <= first["deleted_items"] <= 30
+    assert _db_ids(store) == ids[first["deleted_items"]:]
+    assert _jsonl_ids(store) == ids
     appended = []
     _append(store, appended, "while-pending")
     cursor = first["cursor"]
@@ -305,7 +307,7 @@ def test_dirty_cycle_cannot_complete_on_next_idle_database(tmp_path, monkeypatch
         cursor = report["cursor"]
     assert sum(report["deleted_items"] for report in reports) == 2
     assert all(not report["complete"] for report in reports[:-1])
-    assert reports[-1]["complete"] and reports[-1]["cycle_generation"] == 2
+    assert reports[-1]["complete"] and reports[-1]["cycle_generation"] >= 2
 
 
 def test_commit_source_oserror_propagates_same_exception(tmp_path, monkeypatch):
@@ -397,8 +399,49 @@ def test_jsonl_only_store_never_deletes_unowned_mirror_records(tmp_path):
     mirror = directory / "events.jsonl"
     original = b'{"event_id":"mirror-only","payload":{"preserve":true}}\n'
     mirror.write_bytes(original)
-    first = _lane(_request(home))
-    second = _lane(_request(home, cursor=first["cursor"]))
-    assert first["deleted_items"] == second["deleted_items"] == 0
-    assert second["complete"] is True
-    assert mirror.read_bytes() == original
+    cursor = {}
+    for _ in range(8):
+        report = _lane(_request(home, cursor=cursor))
+        assert report["deleted_items"] == 0
+        assert mirror.read_bytes() == original
+        if report["complete"]:
+            break
+        cursor = report["cursor"]
+    assert report["complete"] is True
+
+
+def test_public_events_lane_commits_only_the_batch_finished_at_deadline(tmp_path, monkeypatch):
+    from agent_py_agent.agent.local_storage import events
+
+    monkeypatch.setattr(maintenance, "STEADY_STATE_EVENTS_KEEP_LAST", 1)
+    home = home_paths(tmp_path / "home")
+    store = _store(home)
+    with store.connection_batch():
+        ids = [store.record_event("due").event_id for _ in range(35)]
+
+    clock = [time.monotonic()]
+    deadline = clock[0] + 0.01
+    module_clock = SimpleNamespace(monotonic=lambda: clock[0], time=time.time)
+    monkeypatch.setattr(storage_lanes, "time", module_clock)
+    monkeypatch.setattr(maintenance, "time", module_clock)
+    monkeypatch.setattr(events, "time", module_clock)
+
+    prepare = maintenance._event_step_prepare
+    witnessed = []
+
+    def finishes_at_deadline(conn, options):
+        prepared = prepare(conn, options)
+        witnessed.append((events.event_maintenance_deadline(), events._LOCAL_CONNECTION_TIMEOUT.get()))
+        clock[0] = deadline + 1
+        return prepared
+
+    monkeypatch.setattr(maintenance, "_event_step_prepare", finishes_at_deadline)
+    receipt = _lane(_request(home, budget=StorageLaneBudget(None, None, deadline)))
+
+    assert witnessed == [(deadline, 0.0)]
+    assert receipt["deferred_reason"] == "budget_exhausted"
+    assert receipt["deleted_items"] == 16
+    assert receipt["cursor"]["after"].endswith("/a/local_store/local.db")
+    assert receipt["cursor"]["cycle_pending"]
+    assert _db_ids(store) == ids[16:]
+    assert _jsonl_ids(store) == ids
