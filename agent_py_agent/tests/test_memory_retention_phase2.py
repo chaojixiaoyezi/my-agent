@@ -1293,6 +1293,10 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
     *((category, phase, False) for category in ("completed_task", "tool_output", "subagent_scratch")
       for phase in ("workspace", "purge")),
     ("subagent_scratch", "resume_purge", False),
+    *(("completed_task", phase, feishu) for phase in ("legacy_workspace", "legacy_purge", "parent_resumes")
+      for feishu in (False, True)),
+    *((category, "parent_retired", feishu) for category in ("subagent_scratch", "tool_output")
+      for feishu in (False, True)),
     *(("subagent_scratch", phase, feishu)
       for phase in ("late_move", "late_purge", "formal_purge", "formal_generation_purge")
       for feishu in (False, True)),
@@ -1333,10 +1337,11 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     old = NOW.timestamp() - (500 if category == "completed_task" else 90) * 86400
     old_iso = datetime.fromtimestamp(old, UTC).isoformat()
     monkeypatch.setattr(run_workspace, "time", SimpleNamespace(time=lambda: old))
-    parent = run_workspace.activate_run_workspace(task, run_workspace.EnsureRunWorkspaceRequest(
+    request = run_workspace.EnsureRunWorkspaceRequest(
         home=home.owner_home_dir, template="general", task_name="parent", user_prompt="",
         task_id=parent_id, run_id="terminal-run", owner_id=home.owner_id, created_at=old_iso,
-    ))
+    )
+    parent = run_workspace.activate_run_workspace(task, request)
     assert run_workspace.finish_run_workspace(run_workspace.FinishRunWorkspaceRequest(
         root=task, run_id="terminal-run", task_id=parent_id, finished_at=old_iso,
     )) is not None
@@ -1348,7 +1353,11 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     )
     ensure_subagent_task_workspace(workspace=manager, task=child)
     write_agent_run_state(build_agent_run_state(child))
-    assert json.loads(parent.state_json.read_text())["child_run_ids"] == [child_id]
+    parent_state = json.loads(parent.state_json.read_text())
+    assert parent_state["child_run_ids"] == [child_id]
+    if phase.startswith("legacy_"):
+        del parent_state["child_run_ids"]
+        parent.state_json.write_text(json.dumps(parent_state))
     scratch = child_root / ("artifacts/tool_outputs" if category == "tool_output" else "inbox")
     member = old_file(scratch / "original.txt", "preserve")
     source = task if category == "completed_task" else scratch
@@ -1371,18 +1380,58 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
     _after_hot_quiet(monkeypatch)
     original = _complete_plan(service, now=NOW)
     action = next(action for action in original.actions if action.category == category and action.path == source)
-    if phase in {"workspace", "late_move"}:
+    if phase in {"workspace", "late_move", "legacy_workspace", "parent_resumes"}:
         now = NOW
         current_payload = member
     else:
         moved = execute_retention_plan(home=home, candidates=candidates,
                                       plan=replace(original, actions=(action,)), now=NOW).actions[0]
         assert moved.status == "trashed" and moved.destination is not None
-        now = NOW + timedelta(days=90)
+        now = NOW + timedelta(days=400 if phase == "parent_retired" else 90)
+        if phase == "parent_retired":
+            retirement = _complete_plan(service, now=now)
+            task_action = next(item for item in retirement.actions
+                               if item.path == task and item.category == "completed_task")
+            retired = execute_retention_plan(home=home, candidates=candidates,
+                                             plan=replace(retirement, actions=(task_action,)), now=now).actions[0]
+            assert retired.status == "trashed" and not task.exists()
+            tombstone = moved.destination / "tombstone.json"
+            committed = tombstone.read_text()
+            legacy = json.loads(committed)
+            assert legacy.pop("workspace_identity")["child_id"] == child_id
+            tombstone.write_text(json.dumps(legacy))
+            assert all(item.path != moved.destination for item in _complete_plan(service, now=now).actions)
+            tombstone.write_text(committed)
         current_payload = moved.destination / "payload" / member.relative_to(source)
         original = _complete_plan(service, now=now)
         action = next(action for action in original.actions if action.category == "trash" and action.path == moved.destination)
     assert current_payload.read_text() == "preserve"
+
+    if phase == "parent_resumes":
+        ready, resumed = Event(), Event()
+        original_lock = apply.locked_json_path
+
+        def before_lock(path, *args, **kwargs):
+            if path == parent.state_json:
+                ready.set()
+                assert resumed.wait(10)
+            return original_lock(path, *args, **kwargs)
+
+        def resume_parent():
+            assert ready.wait(10)
+            run_workspace.activate_run_workspace(task, replace(request, run_id="resumed-run"))
+            resumed.set()
+
+        monkeypatch.setattr(apply, "locked_json_path", before_lock)
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            resuming = workers.submit(resume_parent)
+            result = execute_retention_plan(home=home, candidates=candidates,
+                                           plan=replace(original, actions=(action,)), now=now)
+            resuming.result(timeout=10)
+        assert result.actions[0].status == "state_changed"
+        assert json.loads(parent.state_json.read_text())["status"] == "RUNNING"
+        assert current_payload.read_text() == "preserve"
+        return
 
     if phase == "resume_purge":
         original_rmtree = apply.shutil.rmtree
@@ -1446,3 +1495,8 @@ def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monke
                                    plan=replace(original, actions=(action,)), now=now)
     assert replay.actions[0].status == "state_changed"
     assert current_payload.read_text() == "preserve"
+    if phase == "parent_retired":
+        ensure_subagent_task_workspace(workspace=manager, task=holder)
+        purged = _complete_apply(service, now=now)
+        assert any(item.path == action.path and item.status == "deleted" for item in purged.actions)
+        assert not action.path.exists()

@@ -83,6 +83,7 @@ from .retention_scan import (
     current_retention_pins,
     current_tool_manifest_references,
     file_fingerprint,
+    legacy_task_children_allow,
     paths_fingerprint,
     read_live_extraction_switch,
     runtime_terminal,
@@ -97,6 +98,8 @@ from .retention_scan import (
     subagent_scratch_parent_pinned,
     subagent_scratch_parent_terminal,
     subagent_scratch_paths,
+    subagent_scratch_trash_identity,
+    task_children_generation,
     task_scratch_unlocked,
     trash_payload_pinned,
     tree_fingerprint,
@@ -449,8 +452,8 @@ def _apply_action(
             _prune_ephemeral_parents(root, action.path.parent, cutoff=action.cutoff_timestamp)
         return result
     if action.operation == "trash_tree":
-        return _trash_tree(home=home, action=action, now=now, pinned_ids=pins.ids if pins is not None else None,
-                           workspace_revision=workspace_revision)
+        return _trash_tree(home=home, action=action, now=now, task_pins=pins,
+                           pinned_ids=pins.ids if pins is not None else None, workspace_revision=workspace_revision)
     if action.operation == "trash_file":
         if action.category == "tool_manifest":
             referenced, complete = manifest_references or current_tool_manifest_references(home)
@@ -613,10 +616,11 @@ class _ConversationProofChanged(Exception):
     pass
 
 
-def _commit_trash(destination, *, action, payload, now, confirm=None, members=None):
+def _commit_trash(destination, *, action, payload, now, confirm=None, members=None, workspace_identity=None):
     if confirm is not None and not confirm():
         raise _ConversationProofChanged
-    _write_tombstone(destination, action=action, payload=payload, now=now, status="trashed", members=members)
+    options = {"workspace_identity": workspace_identity} if workspace_identity is not None else {}
+    _write_tombstone(destination, action=action, payload=payload, now=now, status="trashed", members=members, **options)
     if confirm is not None and not confirm():
         raise _ConversationProofChanged
     (destination / _TRASH_COMMIT_PENDING).unlink()
@@ -637,10 +641,10 @@ def _move_retention_payload(source, target):
         shutil.move(str(source), str(target), copy_function=_refuse_retention_copy)
 
 
-def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, target: Path) -> bool:
+def _workspace_pin_move(owner: Path, revision: bytes | None, source: Path, target: Path, *, confirm=None) -> bool:
     try:
         with workspace_pin_commit(owner, revision) as current:
-            if not current:
+            if not current or confirm is not None and not confirm():
                 return False
             _move_retention_payload(source, target)
     except BlockingIOError:
@@ -723,6 +727,7 @@ def _trash_tree(
     action: MemoryRetentionAction,
     now: datetime,
     pinned_ids=None,
+    task_pins=None,
     workspace_revision=None,
 ) -> MemoryRetentionAction:
     if not action.path.exists():
@@ -732,11 +737,26 @@ def _trash_tree(
             or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path))):
         return replace(action, status="state_changed")
     with ExitStack() as locks:
+        legacy_children = None
+        scratch_paths = None
+        if action.category == "completed_task":
+            try:
+                locks.enter_context(locked_json_path(action.authority_path, blocking=False))
+            except BlockingIOError:
+                return replace(action, status="state_changed")
+            if task_pins is None or not _authority_still_eligible(action, completed_task_pinned_ids=pinned_ids):
+                return replace(action, status="state_changed")
+            row = read_json_object_report(action.authority_path, context="memory_retention.task_commit").payload
+            if not row or not legacy_task_children_allow(task_pins, action.path, row):
+                return replace(action, status="state_changed")
+            if row.get("child_run_ids") in (None, []):
+                legacy_children = task_pins.legacy_task_children[action.path]
         if action.category == "subagent_scratch":
             state_paths = _subagent_scratch_state_paths(home, action)
             if state_paths is None:
                 return replace(action, status="state_changed")
             parent, authority = state_paths
+            scratch_paths = (parent, authority.parent)
             # 父→canonical→legacy；旧状态在役时也阻止 canonical 在移动前接管。
             try:
                 for path in dict.fromkeys((parent, authority.with_name("canonical_state.json"), authority)):
@@ -753,6 +773,7 @@ def _trash_tree(
             if paths is None:
                 return replace(action, status="state_changed")
             parent, run = paths
+            scratch_paths = paths
             try:
                 for path in (parent, run / "canonical_state.json", run / "state.json"):
                     locks.enter_context(locked_json_path(path, blocking=False))
@@ -762,16 +783,28 @@ def _trash_tree(
                     or not _authority_still_eligible(action, completed_task_pinned_ids=pinned_ids)
                     or subagent_scratch_currently_protected(owner, paths, pinned_ids)):
                 return replace(action, status="state_changed")
+        workspace_identity = (subagent_scratch_trash_identity(Path(home.owner_home_dir), scratch_paths)
+                              if scratch_paths is not None else None)
+        if legacy_children is not None:
+            workspace_identity = {"legacy_children": sorted(legacy_children[1])}
         destination = _validated_destination(home, action)
         payload = destination / "payload"
         _begin_trash(destination, action=action, payload=payload, now=now)
         moved = []
         try:
-            if not _workspace_pin_move(Path(home.owner_home_dir), workspace_revision, action.path, payload):
+            if legacy_children is not None:
+                moved_current = _workspace_pin_move(
+                    Path(home.owner_home_dir), workspace_revision, action.path, payload,
+                    confirm=lambda: task_children_generation(action.path) == legacy_children[0],
+                )
+            else:
+                moved_current = _workspace_pin_move(Path(home.owner_home_dir), workspace_revision, action.path, payload)
+            if not moved_current:
                 _finish_failed_trash(destination, action=action, payload=payload, now=now, restored=True)
                 return replace(action, status="state_changed")
             moved.append((action.path, payload))
-            _commit_trash(destination, action=action, payload=payload, now=now)
+            options = {"workspace_identity": workspace_identity} if workspace_identity is not None else {}
+            _commit_trash(destination, action=action, payload=payload, now=now, **options)
         except Exception:
             _finish_failed_trash(destination, action=action, payload=payload, now=now,
                                  restored=_rollback_retention_moves(moved))
@@ -1409,6 +1442,7 @@ def _write_tombstone(
     now: datetime,
     status: str,
     members: dict[str, str] | None = None,
+    workspace_identity: dict | None = None,
 ) -> None:
     # 回收墓碑属宿主运行数据：私有原子写（0600/0700）；内容逐字节不变。
     write_private_json_file_atomic(
@@ -1425,6 +1459,7 @@ def _write_tombstone(
             "moved_at": now.isoformat(),
             "status": status,
             **({"members": members} if members is not None else {}),
+            **({"workspace_identity": workspace_identity} if workspace_identity is not None else {}),
         },
     )
 

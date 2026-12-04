@@ -2248,6 +2248,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             (unit.pins for unit in self.units.values() if unit.pins is not None), self.retired))
         complete = all(unit.state in resolved for unit in self.units.values() if unit.kind != "curator_deps")
         pins.complete = complete
+        for unit in self.units.values():
+            if unit.pins is not None and unit.state == "valid":
+                pins.legacy_task_children.update(unit.pins.legacy_task_children)
+        pins.held_task_ids = frozenset(self.context.policy.legal_hold_task_ids)
         state, deps = self.units.get(("curator_state",)), self.units.get(("curator_deps",))
         if (state is not None and deps is not None and deps.pins is not None
                 and state.state in resolved and deps.state in resolved):
@@ -2857,8 +2861,39 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 if not reconciled:
                     pins.paths.add(path.parent.parent.resolve(strict=False))
                 yield from pins.collect_steps(row, path)
+            updated = _timestamp(row.get("updated_at"))
+            if (policy.completed_task_days > 0 and status in TASK_TERMINAL_STATUSES
+                    and row.get("child_run_ids") in (None, []) and updated is not None):
+                if updated < self.now.timestamp() - policy.completed_task_days * _DAY_SECONDS:
+                    yield from self._legacy_task_children(pins, base)
+                else:
+                    external = True  # 下轮越过保留期限时要建立旧子树证明。
+
             yield 1
         return external
+
+    def _legacy_task_children(self, pins, base):
+        agents = base / "work/agents"
+        generation = task_children_generation(base)
+        children = set()
+        with closing(self._entries(agents)) as entries:
+            for child, directory in entries:
+                yield 1
+                if child is None or not directory:
+                    continue
+                with closing(self._rows(child / "canonical_state.json")) as rows:
+                    for row in rows:
+                        yield 1
+                        if row is None:
+                            continue
+                        if row.get("id") != child.name:
+                            return
+                        children.add(child.name)
+                if child.name not in children:
+                    return
+        if task_children_generation(base) != generation:
+            raise _PinReadChanged(11, "legacy task children changed", str(agents))
+        pins.legacy_task_children[base] = (generation, frozenset(children))
 
     def _thread_unit(self, pins, path):
         for row in self._rows(path, required=True):
@@ -4074,6 +4109,23 @@ def completed_task_run_pinned(state: dict, pinned_ids) -> bool:
     )
 
 
+def task_children_generation(task_root: Path) -> tuple[int, ...] | None:
+    try:
+        observed = (task_root / "work/agents").stat(follow_symlinks=False)
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(observed.st_mode):
+        raise OSError(22, "task children authority is unsafe", str(task_root))
+    return _file_identity(observed)
+
+
+def legacy_task_children_allow(pins, task_root, state, held=()) -> bool:
+    if state.get("child_run_ids") not in (None, []):
+        return True
+    evidence = pins.legacy_task_children.get(task_root)
+    return evidence is not None and evidence[1].isdisjoint(pins.ids) and evidence[1].isdisjoint(held)
+
+
 def completed_task_tree_protected(state: dict, pinned_ids) -> bool:
     """整树承载 parent state 已登记的子运行，不递归枚举子代理目录。"""
     children = state.get("child_run_ids", [])
@@ -4122,6 +4174,7 @@ def _task_actions(
         # 引用未结清时无需读取整棵工作区正文，关联 scratch 扫描同样不候选此树。
         if (task_id in pins.ids or task_root.name in pins.ids
                 or completed_task_tree_protected(state, protected_run_ids)
+                or not legacy_task_children_allow(pins, task_root, state, held_task_ids)
                 or pins.paths.overlaps(resolved_root)):
             continue
         destination = _trash_destination(
@@ -4279,6 +4332,49 @@ def subagent_scratch_currently_protected(owner: Path, paths: tuple[Path, Path], 
             or subagent_scratch_parent_pinned(parent, pinned_ids)
             or not isinstance(child, dict) or not subagent_scratch_parent_terminal(child)
             or subagent_scratch_child_protected(child, authority, pinned_ids))
+
+
+def subagent_scratch_trash_identity(owner: Path, paths: tuple[Path, Path]) -> dict | None:
+    parent_path, run = paths
+    authority = _subagent_state_path(run)
+    if authority is None:
+        return None
+    identifiers = set()
+    generation = {}
+    for key, path in (("parent", parent_path), ("child", authority)):
+        raw = read_bytes_beneath(owner, path.relative_to(owner).parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+        state = json.loads(raw) if raw is not None else None
+        if not isinstance(state, dict) or not subagent_scratch_parent_terminal(state):
+            return None
+        identity = (state.get("task_id") if key == "parent" else
+                    state.get("id") if authority.name == "canonical_state.json" else
+                    state.get("run_id") or state.get("primary_run_id"))
+        if not isinstance(identity, str) or not identity or (key == "child" and identity != run.name):
+            return None
+        identifiers.add(identity)
+        identifiers.update(value.strip() for name in ("run_id", "primary_run_id")
+                           if isinstance(value := state.get(name), str) and value.strip())
+        generation[key] = hashlib.sha256(raw).hexdigest()
+    return {"ids": sorted(identifiers), "child_id": run.name, "generation": generation}
+
+
+def _retired_scratch_identity_allows(pins, paths, row) -> bool:
+    parent, run = paths
+    try:
+        parent.parent.parent.lstat()
+    except FileNotFoundError:
+        pass
+    else:
+        return False
+    proof = row.get("workspace_identity")
+    if not isinstance(proof, dict) or proof.get("child_id") != run.name:
+        return False
+    ids, generation = proof.get("ids"), proof.get("generation")
+    return (isinstance(ids, list) and run.name in ids
+            and all(isinstance(identity, str) and identity for identity in ids)
+            and isinstance(generation, dict) and set(generation) == {"parent", "child"}
+            and all(valid_fingerprint(value) for value in generation.values())
+            and pins.ids.isdisjoint(ids) and pins.held_task_ids.isdisjoint(ids))
 
 
 def _subagent_scratch_actions(
@@ -5550,6 +5646,8 @@ class _RetentionPins:
     home: Path
     paths: set[Path] = field(default_factory=set)
     ids: set[str] = field(default_factory=set)
+    legacy_task_children: dict[Path, tuple[tuple[int, ...] | None, frozenset[str]]] = field(default_factory=dict)
+    held_task_ids: frozenset[str] = frozenset()
     complete: bool = True
     curator_complete: bool = True
     curator_threads: set[str] = field(default_factory=set)
@@ -5873,19 +5971,31 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
         if row.get("status") != "trashed" or not isinstance(original, str) or not original:
             return True
         payload = container / "payload"
-        if row.get("category") == "completed_task" and pins.ids:
+        protected = pins.ids | pins.held_task_ids if pins.held_task_ids else pins.ids
+        if row.get("category") == "completed_task" and (pins.ids or pins.held_task_ids):
             # 墓碑只指向原位置。引用在搬移后新增时，从当前容器内核对原运行身份。
             raw = read_bytes_beneath(container, ("payload", "work", "state.json"),
                                      max_bytes=STORAGE_LANE_SLICE_BYTES)
             task = json.loads(raw) if raw is not None else None
             if not isinstance(task, dict):
                 raise ValueError("completed task trash authority is unreadable")
-            if task.get("task_id") in pins.ids or completed_task_tree_protected(task, pins.ids):
+            if task.get("task_id") in protected or completed_task_tree_protected(task, protected):
                 return True
+            if task.get("child_run_ids") in (None, []):
+                proof = row.get("workspace_identity")
+                if isinstance(proof, dict):
+                    children = proof.get("legacy_children")
+                    if (not isinstance(children, list)
+                            or any(not isinstance(child, str) or not child for child in children)
+                            or not protected.isdisjoint(children)):
+                        return True
+                elif task_children_generation(payload) is not None:
+                    return True
         if row.get("category") in {"tool_output", "subagent_scratch"}:
             source = Path(original)
             paths = subagent_scratch_paths(pins.home, source)
-            if paths is not None and subagent_scratch_currently_protected(pins.home, paths, pins.ids):
+            if (paths is not None and not _retired_scratch_identity_allows(pins, paths, row)
+                    and subagent_scratch_currently_protected(pins.home, paths, protected)):
                 return True
             if paths is None and row.get("category") == "subagent_scratch":
                 raise ValueError("subagent scratch trash source is invalid")
