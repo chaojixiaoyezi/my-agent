@@ -9,9 +9,10 @@ import threading
 from collections import deque
 from collections.abc import Callable, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 
 from ...agent.contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest
+from ...agent.conversation.agent_control import AgentControlError
 
 # 已解决的外部申请保留 512 条
 _RESOLVED_EXTERNAL_COUNT = 512
@@ -42,6 +43,17 @@ class _ExternalPermissionEntry:
     request: ToolApprovalRequest
     controller: object
     interest_id: str = ""
+
+
+@dataclass
+class ExternalPermissionObservation:
+    """同一轮分页中已验证的成员键。"""
+
+    members: dict[str, ToolApprovalRequest] = field(default_factory=dict)
+    valid: bool = True
+
+    def includes(self, interest_id: str, run_id: str, request: ToolApprovalRequest) -> bool:
+        return self.members.get(f"{interest_id}:{run_id}:{request.permission_id}") == request
 
 
 # LLM: 每个 root TuiRuntime 仅一个协调器，负责控制器排队和外部请求显示去重，不创建或批准 binding。
@@ -145,17 +157,24 @@ class TuiPermissionCoordinator:
         decision_writer: Callable[[str, ToolApprovalRequest, ToolApprovalDecision], object],
         controller_factory: Callable[[ExternalTuiPermissionOwner], object],
         interest_id: str = "",
+        complete: bool = True,
+        observation: ExternalPermissionObservation | None = None,
     ) -> bool:
         rows = _external_rows(value)
         if interest_id:
             rows = [(interest_id + ":" + key, run_id, label, request) for key, run_id, label, request in rows]
-        incoming = {row[0] for row in rows}
+        incoming = {key: request for key, _, _, request in rows}
+        valid = isinstance(value, (list, tuple)) and len(rows) == len(value)
+        if observation is not None:
+            observation.members.update(incoming)
+            observation.valid = observation.valid and valid
+            incoming, valid = observation.members, observation.valid
         with self.runtime._lock:
             vanished = [
                 entry.controller
                 for key, entry in self._external.items()
                 if entry.interest_id == interest_id and key not in incoming
-            ]
+            ] if complete and valid else []
         changed = bool(vanished)
         for controller in vanished:
             dismiss = getattr(controller, "cancel_pending", None)
@@ -273,9 +292,15 @@ class TuiPermissionRuntimeMixin:
     ) -> bool:
         controller = self._permission_coordinator.active_controller()
         resolver = getattr(controller, "resolve", None)
-        return bool(
-            resolver(permission_id, decision, feedback=feedback)
-        ) if callable(resolver) else False
+        if not callable(resolver):
+            return False
+        try:
+            return bool(resolver(permission_id, decision, feedback=feedback))
+        except AgentControlError as error:
+            if error.error_code != "APPROVAL_DECISION_CONFLICT":
+                raise
+            self.set_notice(error.message)
+            return False
 
 
 # LLM: 每行重新校验共享合同，按 run/permission 去重；代理类型只生成显示标签，不能改变请求或审批归属。

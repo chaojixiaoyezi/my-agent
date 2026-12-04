@@ -7,9 +7,11 @@ from uuid import uuid4
 
 from ..common.opaque_id import validate_opaque_id
 from ..conversation import background_approval_views as views
+from ..conversation.agent_control import AgentControlError
 from ..conversation.agent_tool_approval import (
-    list_pending_agent_tool_approvals_report,
+    close_pending_agent_tool_approval_pages,
     resolve_agent_tool_approval,
+    scan_pending_agent_tool_approvals_page,
     tool_approval_scope,
 )
 from ..conversation.background_agents import BackgroundAgentService
@@ -41,35 +43,61 @@ def _binding(agent, scope, value):
 
 
 def _current_root(agent, target):
-    target = agent.conversation_store.threads.require(target.thread_id)
+    store = agent.conversation_store
+    target, error = store.threads.load_report(target.thread_id)
+    unavailable = '暂时无法核验根任务，审批决定未写入；等候原后台会话重新读取。'
+    if error is not None:
+        raise AgentControlError(503, 'BACKGROUND_APPROVAL_ROOT_UNAVAILABLE', unavailable)
+    if target is None:
+        raise ValueError('BACKGROUND_APPROVAL_TARGET_NOT_FOUND')
     if target.owner_id != agent.home_paths.owner_id:
-        return ''
+        raise PermissionError('BACKGROUND_APPROVAL_TARGET_OWNER_CHANGED')
     root = str(target.workspace_task_id or '')
     if not root:
         return ''
-    link, error = agent.conversation_store.tasks.load_report(root)
-    if error is not None or link is None or link.thread_id != target.thread_id or link.status != 'active':
-        return ''
-    return root
+    link, error = store.tasks.load_report(root)
+    if error is not None or (link is not None and link.thread_id != target.thread_id):
+        raise AgentControlError(503, 'BACKGROUND_APPROVAL_ROOT_UNAVAILABLE', unavailable)
+    return root if link is not None and link.status == 'active' else ''
 
 
 def execute_view(agent, scope, body):
     target, binding = _binding(agent, scope, body.get('view'))
     action = body.get('operation')
+    view_scope = (str(agent.conversation_store.storage.root), target.thread_id, binding['source_thread_id'],
+                  binding['actor_id'], binding['conversation_id'], binding['view_id'])
     if action == 'close':
         views.close(agent, target.thread_id, binding)
+        close_pending_agent_tool_approval_pages(view_scope)
         return {'ok': True, 'closed': True, 'agent_permission_requests': []}
     if action != 'observe':
         raise ValueError('BACKGROUND_APPROVAL_OPERATION_INVALID')
+    cursor = body.get('cursor')
+    if cursor is not None:
+        cursor = validate_opaque_id(cursor, kind='approval_page_cursor')
     from ..conversation.background_team_lifecycle import background_identity
     if background_identity(target).identity_state == 'retired':
-        return {'ok': True, 'root_task_id': '', 'coverage': 'complete', 'agent_permission_requests': []}
+        close_pending_agent_tool_approval_pages(view_scope)
+        return {'ok': True, 'root_task_id': '', 'coverage': 'complete', 'next_cursor': None,
+                'agent_permission_requests': []}
     views.renew(agent, target.thread_id, binding)
     root = _current_root(agent, target)
-    rows, complete = ([], True) if not root else list_pending_agent_tool_approvals_report(
-        agent, root_task_id=root, deadline=time.monotonic() + .05)
+    rows, complete, next_cursor, reason = [], True, None, None
+    if root:
+        rows, complete, next_cursor, reason = scan_pending_agent_tool_approvals_page(
+            agent, root_task_id=root, view_scope=view_scope, cursor=cursor, deadline=time.monotonic() + .05)
+        try:
+            current_root = _current_root(agent, target)
+        except (AgentControlError, ValueError, PermissionError):
+            close_pending_agent_tool_approval_pages(view_scope)
+            raise
+        if root != current_root:
+            close_pending_agent_tool_approval_pages(view_scope)
+            root, rows, complete, next_cursor, reason = current_root, [], False, None, 'APPROVAL_ROOT_CHANGED'
+    else:
+        close_pending_agent_tool_approval_pages(view_scope)
     return {'ok': True, 'root_task_id': root, 'coverage': 'complete' if complete else 'partial',
-            'agent_permission_requests': rows}
+            'next_cursor': next_cursor, 'incomplete_reason': reason, 'agent_permission_requests': rows}
 
 
 def resolve_view_permission(agent, scope, body):
@@ -83,7 +111,6 @@ def resolve_view_permission(agent, scope, body):
         selected = tool_approval_scope(agent, body.get('run_id', ''))
         if not selected.active or selected.root_task_id != root or _current_root(agent, target) != root:
             raise ValueError('BACKGROUND_APPROVAL_ATTEMPT_STALE')
-        from ..conversation.agent_control import AgentControlError
         try:
             return resolve_agent_tool_approval(agent, run_id=body.get('run_id', ''),
                 request_value=body.get('request'), decision_value=body.get('decision'))
@@ -114,6 +141,10 @@ def handle_background_approval_view(handler, server):
         with ExitStack() as stack:
             agent = owner_complete_host(server, owner, stack)
             result = execute_view(agent, scope, body)
+    except AgentControlError as error:
+        handler._send_json(error.status, {'ok': False, 'error_code': error.error_code,
+            'effect_outcome': 'not_started', 'side_effect_state': 'interest_renewed', 'next_action': error.message})
+        return
     except HostAPIError as error:
         handler._send_json(error.status, {'ok': False, 'error_code': error.code, 'effect_outcome': 'not_started',
             'next_action': '在原已授权TUI会话核对本人身份、后台会话读取权和宿主状态后重新进入。'})

@@ -372,3 +372,102 @@ def test_abandoned_root_round_slots_expire_but_locked_round_is_preserved(tmp_pat
     fourth = gateway_pending._approval_round(store, 'four', ('root-four',))
     assert tuple(fourth['queue']) == ('root-four',)
     assert len(gateway_pending._approval_root_rounds) == 1
+
+
+@pytest.mark.parametrize('channel', ['chat', 'feishu'])
+def test_background_approval_pages_preserve_healthy_rows_and_scope(tmp_path, channel):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.http_handlers import _agent_control_context
+    from agent_py_agent.agent.settings import AgentConfig
+
+    if channel == 'chat':
+        agent, _, child = _bound_agent_tree(tmp_path)
+        assert agent.home_paths.owner_id == 'local/main'
+    else:
+        base = SimpleAgent(AgentConfig(model_backend='echo', my_agent_home=str(tmp_path / 'home'),
+            gateway_per_user_owner_scoping=True), tmp_path / 'base')
+        agent, _ = _agent_control_context(SimpleNamespace(_auth_middleware=None), SimpleNamespace(agent=base),
+            {'user_id': 'ou_approver', 'channel': 'feishu', 'conversation_id': 'oc_approvals'})
+        assert agent.home_paths.owner_id == 'providers/feishu/users/ou_approver'
+        store = agent.conversation_store
+        thread = store.threads.get_or_create({'canonical_user_id': 'ou_approver', 'channel': 'feishu',
+            'channel_conversation_id': 'oc_approvals', 'channel_user_id': 'ou_approver',
+            'owner_id': agent.home_paths.owner_id})
+        store.tasks.bind({'thread_id': thread.thread_id, 'task_id': 'task-root', 'goal': '原任务', 'status': 'active'})
+        child = agent.subagents.create_run(goal='后台审批', root_id='task-root', parent_id='task-root')
+        child = agent.subagents.lifecycle.prepare_runner_attempt(child.id)
+
+    published = [
+        approvals.publish_agent_tool_approval(agent, run_id=child.id, thread_id=child.agent_thread_id,
+            request_value=_child_approval_request(child.id, f'page-request-{i}'))
+        for i in range(40)
+    ]
+    expected = {handle.request.permission_id for handle in published}
+    broken = published[-1]
+    original = json.loads(broken.path.read_bytes())
+
+    def scan(cursor, view_scope='authorized-view'):
+        return approvals.scan_pending_agent_tool_approvals_page(agent, root_task_id=child.root_id,
+            view_scope=view_scope, cursor=cursor, deadline=time.monotonic() + 10)
+
+    def observe_cycle(expected_ids, *, damaged=False):
+        collected = set()
+        cursor = None
+        for page in range(20):
+            rows, complete, next_cursor, reason = scan(cursor)
+            page_ids = {row['request']['permission_id'] for row in rows}
+            assert not page_ids & collected
+            collected.update(page_ids)
+            assert len(rows) <= approvals.AGENT_TOOL_APPROVAL_MAX_PENDING_COUNT
+            if not next_cursor:
+                assert page > 0
+                assert complete is not damaged
+                assert reason == ('APPROVAL_RECORD_UNREADABLE' if damaged else None)
+                assert collected == expected_ids
+                return
+            assert not complete
+            assert scan(next_cursor, 'another-view') == ([], False, None, 'APPROVAL_CURSOR_STALE')
+            if cursor is not None:
+                assert scan(cursor) == ([], False, None, 'APPROVAL_CURSOR_STALE')
+            cursor = next_cursor
+        pytest.fail('续页必须在有界扫描中到达目录尾')
+
+    observe_cycle(expected)
+    expected.remove(broken.request.permission_id)
+    overflow = 10 ** 400
+    damaged_records = (
+        '{broken',
+        json.dumps({key: value for key, value in original.items() if key != 'status'}),
+        json.dumps({**original, 'status': 'unrecognized'}),
+        json.dumps({**original, 'request': {**original['request'], 'requested_at': overflow}}),
+        json.dumps({**original, 'expires_at': overflow}),
+    )
+    for damaged_record in damaged_records:
+        broken.path.write_text(damaged_record)
+        observe_cycle(expected, damaged=True)
+
+
+def test_background_approval_changed_directory_preserves_positive_pages_only(tmp_path):
+    agent, child, handle = _approval_tree(tmp_path)
+    directory = handle.path.parent
+    for number in range(64):
+        (directory / f'history-{number:04d}.json').write_text('{"status":"decided"}')
+
+    def scan(cursor):
+        return approvals.scan_pending_agent_tool_approvals_page(agent, root_task_id=child.root_id,
+            view_scope='authorized-view', cursor=cursor, deadline=time.monotonic() + 10)
+
+    rows, complete, cursor, _ = scan(None)
+    assert cursor and not complete
+    seen = list(rows)
+    (directory / 'new-history.json').write_text('{"status":"decided"}')
+    for _ in range(10):
+        rows, complete, cursor, reason = scan(cursor)
+        seen.extend(rows)
+        assert not complete
+        assert reason == 'APPROVAL_DIRECTORY_CHANGED'
+        if cursor is None:
+            break
+    else:
+        pytest.fail('目录同代变化不能把后续页永久卡在开头')
+    assert [row['request']['permission_id'] for row in seen] == [handle.request.permission_id]
