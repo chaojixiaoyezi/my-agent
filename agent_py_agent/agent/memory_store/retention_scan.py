@@ -3153,7 +3153,7 @@ def _protected_runtime_actions(
         "errors": context.errors,
     }
     actions = _tool_output_actions(**common, pinned_ids=protection[0].ids)
-    actions.extend(_subagent_scratch_actions(**common))
+    actions.extend(_subagent_scratch_actions(**common, pinned_ids=protection[0].ids))
     if context.pin_projection is not None:
         actions.extend(context.pin_projection.candidate_actions)
     actions.extend(
@@ -4170,6 +4170,7 @@ def _subagent_scratch_actions(
     selected_task_roots: frozenset[Path],
     now: datetime,
     errors: list[MemoryRetentionError],
+    pinned_ids,
 ) -> list[MemoryRetentionAction]:
     if policy.subagent_scratch_days <= 0:
         return []
@@ -4189,7 +4190,8 @@ def _subagent_scratch_actions(
             errors,
             code="MEMORY_RETENTION_TASK_STATE_INVALID",
         )
-        if task_state is None or str(task_state.get("task_id") or "") in held_task_ids:
+        if (task_state is None or str(task_state.get("task_id") or "") in held_task_ids
+                or completed_task_run_pinned(task_state, pinned_ids)):
             continue
         for run_root in sorted(path for path in agents_dir.iterdir() if path.is_dir()):
             authority = _subagent_state_path(run_root)
@@ -4200,7 +4202,7 @@ def _subagent_scratch_actions(
                 errors,
                 code="MEMORY_RETENTION_SUBAGENT_STATE_INVALID",
             )
-            if state is None:
+            if state is None or completed_task_run_pinned(state, pinned_ids):
                 continue
             status = str(state.get("status") or "").strip().upper()
             updated = _timestamp(state.get("updated_at"))

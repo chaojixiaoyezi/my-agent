@@ -1030,3 +1030,62 @@ def test_recent_terminal_workspace_scratch_keeps_primary_run_references(
         refused = next(action for action in report.actions if action.path == directory)
         assert refused.status == "not_started" and "RETENTION_POLICY_CHANGED" in refused.reason
     assert output.read_text() == "preserve"
+
+
+@pytest.mark.parametrize("referenced", ["child", "parent"])
+def test_subagent_scratch_primary_run_pin_protects_all_children_and_rechecks_apply(tmp_path, monkeypatch, referenced):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
+
+    home, candidates, service = runtime(tmp_path)
+    task = home.owner_tasks_dir / "2025-01-01/workspace-key"
+    terminal_at = NOW.timestamp() - 90 * 86400
+    run_id = "protected-run"
+    old_file(task / "work/state.json", json.dumps({
+        "task_id": "task-key", "status": "DONE", "updated_at": terminal_at,
+        "primary_run_id": run_id if referenced == "parent" else "parent-run",
+    }))
+    protected = task / "work/agents/nested-key"
+    sibling = task / "work/agents/sibling-key"
+    old_file(protected / "state.json", json.dumps({
+        "status": "DONE", "updated_at": terminal_at, "primary_run_id": "different-legacy-run",
+    }))
+    canonical = old_file(protected / "canonical_state.json", json.dumps({
+        "status": "DONE", "updated_at": terminal_at, "primary_run_id": run_id if referenced == "child" else "child-run",
+    }))
+    old_file(sibling / "state.json", json.dumps({
+        "status": "DONE", "updated_at": terminal_at, "primary_run_id": "sibling-run",
+    }))
+    paths = {protected / relative for relative in scan._SUBAGENT_SCRATCH_PATHS}
+    if referenced == "parent":
+        paths.add(sibling / "inbox")
+    for path in paths | {sibling / "inbox"}:
+        old_file(path / "payload.txt", "preserve")
+
+    original = _complete_plan(service, now=NOW)
+    protected_actions = tuple(action for action in original.actions if action.category == "subagent_scratch"
+                              and action.path in paths)
+    assert {action.path for action in protected_actions} == paths
+    assert all(action.authority_path == canonical for action in protected_actions if action.path.is_relative_to(protected))
+
+    old_file(home.owner_tasks_dir / "2026-10-01/active/work/state.json", json.dumps({
+        "task_id": "active", "status": "RUNNING", "updated_at": NOW.timestamp(),
+        "source_refs": [{"run_id": run_id}],
+    }))
+    _after_hot_quiet(monkeypatch)
+    planned = _complete_plan(service, now=NOW)
+    scratch_paths = {action.path for action in planned.actions if action.category == "subagent_scratch"}
+    assert not scratch_paths & paths
+    assert (sibling / "inbox" in scratch_paths) is (referenced == "child")
+    report = execute_retention_plan(home=home, candidates=candidates,
+                                    plan=replace(original, actions=protected_actions), now=NOW)
+    assert {action.path for action in report.actions if action.status == "state_changed"} == paths
+    assert all((path / "payload.txt").read_text() == "preserve" for path in paths)
+
+    if referenced == "child":
+        control = next(action for action in planned.actions if action.path == sibling / "inbox")
+        carried = execute_retention_plan(home=home, candidates=candidates,
+                                         plan=replace(planned, actions=(control,)), now=NOW)
+        assert carried.actions[0].status == "trashed"
+        assert not control.path.exists()

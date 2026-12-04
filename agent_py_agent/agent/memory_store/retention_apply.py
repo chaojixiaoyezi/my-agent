@@ -27,12 +27,18 @@ from ..common.json_io import (
     write_private_json_file_atomic,
     write_private_text_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import NoFollowPathError, ensure_private_dir, open_directory_beneath
+from ..common.nofollow_fs import (
+    NoFollowPathError,
+    ensure_private_dir,
+    open_directory_beneath,
+    read_bytes_beneath,
+)
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.transcript_position_index import quiesce_transcript_derived
 from ..conversation.usage_index import UsageIndex
+from ..conversation.workspace_paths import canonical_task_root
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import runtime_db_generation_guard
@@ -52,6 +58,7 @@ from .retention_models import (
 )
 from .retention_scan import (
     _DAY_SECONDS,
+    _SUBAGENT_SCRATCH_PATHS,
     _TRASH_COMMIT_PENDING,
     _conversation_ledger_active_paths,
     _conversation_ledger_member_paths,
@@ -62,6 +69,7 @@ from .retention_scan import (
     _retired_conversation_matches,
     _runtime_unlocked,
     _subagent_run_settled,
+    _subagent_state_path,
     _trash_curator_dependency,
     _trash_transaction_pending,
     _WakeFamilyIndex,
@@ -427,7 +435,7 @@ def _apply_action(
             _prune_ephemeral_parents(root, action.path.parent, cutoff=action.cutoff_timestamp)
         return result
     if action.operation == "trash_tree":
-        return _trash_tree(home=home, action=action, now=now)
+        return _trash_tree(home=home, action=action, now=now, pinned_ids=pins.ids if pins is not None else None)
     if action.operation == "trash_file":
         if action.category == "tool_manifest":
             referenced, complete = manifest_references or current_tool_manifest_references(home)
@@ -645,6 +653,29 @@ def _finish_failed_trash(destination, *, action, payload, now, restored):
         pass
 
 
+def _subagent_scratch_parent_unpinned(home, action, pinned_ids) -> bool:
+    authority = action.authority_path
+    if authority is None or pinned_ids is None:
+        return False
+    run_root = authority.parent
+    work = run_root.parent.parent
+    owner = Path(home.owner_home_dir)
+    task_root = work.parent
+    if (not task_root.is_relative_to(Path(home.owner_tasks_dir))
+            or canonical_task_root(owner, task_root) is None
+            or work.name != "work" or run_root.parent.name != "agents"
+            or action.path not in {run_root / relative for relative in _SUBAGENT_SCRATCH_PATHS}
+            or _subagent_state_path(run_root) != authority):
+        return False
+    try:
+        parts = (work / "state.json").relative_to(owner).parts
+        content = read_bytes_beneath(owner, parts, max_bytes=STORAGE_LANE_SLICE_BYTES)
+        parent = json.loads(content) if content is not None else None
+    except (OSError, ValueError, RecursionError):
+        return False
+    return isinstance(parent, dict) and bool(parent) and not completed_task_run_pinned(parent, pinned_ids)
+
+
 # LLM: task/tool/subagent的权威状态、目录及摘要均须不变；同卷原子移动，EXDEV拒绝且补偿失败保留payload。
 # 函数用途: 将一棵过期目录连同 tombstone 安全移动。
 def _trash_tree(
@@ -652,10 +683,16 @@ def _trash_tree(
     home: object,
     action: MemoryRetentionAction,
     now: datetime,
+    pinned_ids=None,
 ) -> MemoryRetentionAction:
     if not action.path.exists():
         return replace(action, status="missing")
     if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
+        return replace(action, status="state_changed")
+    if action.category == "subagent_scratch" and (
+        not _subagent_scratch_parent_unpinned(home, action, pinned_ids)
+        or not _authority_still_eligible(action, completed_task_pinned_ids=pinned_ids)
+    ):
         return replace(action, status="state_changed")
     destination = _validated_destination(home, action)
     payload = destination / "payload"
