@@ -932,3 +932,18 @@ def test_pin_projection_watches_only_authoritative_task_state_under_work(tmp_pat
     pins, complete = _complete_pins(home, (), [], now=NOW)
     assert complete and pins.protects(target, [])
     assert not discoveries
+
+    projection = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+    state = work / "state.json"
+    before = projection.pacing(False)
+    projection._source_changed(state, scan._PinReadChanged(11, "controlled state invalidation", str(state)))
+    invalidated = projection.pacing(True)
+    assert invalidated["generation"] == before["generation"]
+    assert invalidated["validated"] == before["validated"]
+    assert invalidated["stale_code"] == "MEMORY_RETENTION_PIN_SOURCE_CHANGED"
+    assert invalidated["stale_source"] == state.relative_to(home.owner_home_dir).as_posix()
+
+    pins, complete = _complete_pins(home, (), [], now=NOW)
+    assert complete and pins.protects(target, [])
+    assert projection.pacing(True)["stale_source"] == ""
+    assert not discoveries

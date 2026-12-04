@@ -1113,6 +1113,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.full_pages = False
         self.retired = []
         self.last_change = None
+        self.last_change_key = None
         self.last_change_source = ""
         self.validated = 0
         self.hot_count = 0
@@ -1799,6 +1800,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         unit.state = "hot" if unit.failures >= _PIN_UNIT_HOT_ATTEMPT_COUNT else "stale"
         self.retry_units.add(unit.key)
         self.last_change = unit.kind
+        self.last_change_key = unit.key
         path = invalidation or next(iter(paths or unit.primary), None)
         self.last_change_source = self._pacing_source(path)
 
@@ -1811,7 +1813,11 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
 
     def pacing(self, unresolved, *, restart_source=None):
         """供维护调度判断重复失效；首次读取数不构成发布或删除证明。"""
-        source = self._pacing_source(restart_source) if restart_source is not None else self.last_change_source
+        if restart_source is not None:
+            source = self._pacing_source(restart_source)
+        else:
+            unit = self.units.get(self.last_change_key)
+            source = self.last_change_source if unit is not None and unit.state in ("stale", "hot") else ""
         return {
             "generation": self.token,
             "validated": self.validated,
@@ -2205,6 +2211,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 copy.paths.add(path)
                 self.source_units.setdefault(path, set()).add(key)
         self.last_change = seed.last_change
+        self.last_change_key = seed.last_change_key
         self.last_change_source = seed.last_change_source
         self.published = True
 
@@ -2557,7 +2564,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # 函数用途: 推进单元化引用投影直到形成一次可发布的一致视图。
     def _settle(self, policy):
         self.settled = False
-        self.retry_units.clear()
+        self.retry_units = {key for key in self.retry_units if key in self.units and self.units[key].state == "stale"}
         yield from self._probe_hot()
         if not self.inventory_discovered:
             yield from self._scan(policy)
@@ -2582,7 +2589,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.settled = True
 
     def _retry_stale(self, policy):
-        pending = [self.units[key] for key in self.retry_units if key in self.units]
+        pending = [self.units[key] for key in self.retry_units if key in self.units and self.units[key].state == "stale"]
         self.retry_units.clear()
         if not pending or any(unit.kind not in ("task", "thread") for unit in pending):
             yield from self._scan(policy)
@@ -3038,10 +3045,13 @@ def _finish_pin_cycle(context):
     context.scan_cursor.pop(_PIN_CURSOR_KEY, None)
     stale, hot = snapshot._unresolved()
     if stale or hot:
-        # 未决单元只让依赖引用的删除继续等待；游标不带token，逐拍不变时由维护停滞门降频。
+        # 游标不含顶层续读 token；pacing 只给调度识别同源停滞，未决引用仍阻止删除。
         context.scan_partial = True
+        pacing = snapshot.pacing(stale or hot)
         context.scan_cursor[_PIN_CURSOR_KEY] = {"phase": "hot", "units": len(snapshot.units), "stale": stale,
                                                 "hot": hot, "changed": snapshot.last_change}
+        if pacing["stale_source"]:
+            context.scan_cursor[_PIN_CURSOR_KEY]["pacing"] = pacing
     # 将已完整核验的规范投影交给执行端；执行前仍走有界代次复核，避免重复解析整份候选库。
     _hand_over_pin_projection(owner, snapshot, planning=False)
     return True

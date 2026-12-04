@@ -144,20 +144,36 @@ def test_owner_retention_plan_and_apply_delete_only_expired_files(tmp_path: Path
     retention["audit_days"] = 30
     home.owner_retention_json.write_text(json.dumps(retention, ensure_ascii=False), encoding="utf-8")
 
-    plan = plan_owner_retention(home, now=datetime(2026, 5, 31, tzinfo=timezone.utc))
-    assert [action.path for action in plan.actions] == [old_raw]
+    now = datetime(2026, 5, 31, tzinfo=timezone.utc)
+    planned = {}
+    for _ in range(64):
+        plan = plan_owner_retention(home, now=now)
+        planned.update((action.action_id, action) for action in plan.actions)
+        if not plan.scan_partial:
+            break
+    else:
+        raise AssertionError("cache retention preview did not finish within bounded continuation")
+    assert [action.path for action in planned.values()] == [old_raw]
     assert old_raw.exists()
 
-    applied = apply_owner_retention(home, now=datetime(2026, 5, 31, tzinfo=timezone.utc))
+    deleted = []
+    for _ in range(64):
+        applied = apply_owner_retention(home, now=now)
+        deleted.extend(action.path for action in applied.actions if action.status == "deleted")
+        if not applied.scan_partial or not old_raw.exists():
+            break
+    else:
+        raise AssertionError("cache retention apply did not finish within bounded continuation")
 
     assert applied.applied is True
+    assert deleted == [old_raw]
     assert not old_raw.exists()
     assert fresh_raw.exists()
     assert all(path.exists() for path in permanent)
     # audit 类别一律跳过：两个文件都必须原地保留，且计划里不出现 audit 动作。
     assert audit_old.exists()
     assert audit_fresh.exists()
-    assert all(action.category != "audit" for action in plan.actions)
+    assert all(action.category != "audit" for action in planned.values())
     audit_rows = [
         json.loads(line)
         for line in home.owner_audit_log_jsonl.read_text(encoding="utf-8").splitlines()
