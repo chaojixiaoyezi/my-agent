@@ -6,6 +6,11 @@ from dataclasses import replace
 
 """Runner candidate collection and batch execution for dispatch mixins."""
 
+from ....contracts.diagnostics import redact_diagnostic_text
+from ....runtime_db.operations import RuntimeConflictError
+from ....runtime_errors import compact_error_message
+from ....subagents.process_control import BackgroundStartUpdate
+from ....subagents.services.dispatch.params import DispatchRecordParams
 from ....subagents.services.lifecycle_runner_attempts import RunnerRecoveryHistoryUnknownError
 from ....subagents.services.recovery.strategy import recovery_count
 from ...runner.dispatch import (
@@ -29,7 +34,7 @@ from .collaboration_candidates import (
     collaboration_request_runner_candidates_report,
 )
 from .conversation_lifecycle_gate import conversation_lifecycle_decisions
-from .limiter import limit_runner_jobs
+from .limiter import RunnerJobLimitResult, limit_runner_jobs
 from .params import DispatchContext, DispatchParams, RunnerBatchContext
 from .refs import dispatch_scope_tasks
 from .runner_candidates import (
@@ -49,6 +54,12 @@ from .runner_selection import (
     scoped_current_turn_runner_tasks,
     scoped_runner_tasks,
 )
+
+RUNNER_ROLE_BLOCKED = "runner_role_blocked"
+RUNNER_ROLE_BLOCK_RECEIPT_UNCONFIRMED = "runner_role_block_receipt_unconfirmed"
+RUNNER_SLICE_DEFERRED = "runner_slice_deferred"
+RUNNER_RESERVATION_INVALID = "runner_reservation_invalid"
+RUNNER_ROLE_BLOCKED_MESSAGE = "角色接纳配额不足，本批未启动。可检查 runner_role_limits 后重新派工。"
 
 
 # LLM: 缺少代理、派工上下文或参数即拒绝；复制已有记录进入批次，执行后将有效指令回写派工上下文。
@@ -81,9 +92,25 @@ def run_dispatch_runner_stage(
 #   无进展阈值按同一能力配置透传，0关闭；会预留runner启动并执行批次（有副作用）。
 # 函数用途: 挑出本次要跑的子代理 run 并按并发上限执行，返回派工记录。
 def execute_runner_jobs(agent, ctx: DispatchContext, batch: RunnerBatchContext) -> list:
+    selection_records, pending_runner_jobs = _collect_dispatch_runner_jobs(agent, ctx)
+    batch.records = [*batch.records, *selection_records]
+    if not pending_runner_jobs:
+        return batch.records
+    batch.pending_runner_jobs = pending_runner_jobs
+    return _run_runner_jobs_with_limit(agent, ctx, batch)
+
+
+def background_role_blocked_run_ids(agent, ctx: DispatchContext) -> set[str]:
+    if not _runner_role_limits(getattr(agent, "config", None)):
+        return set()
+    _, pending_runner_jobs = _collect_dispatch_runner_jobs(agent, ctx)
+    return {run_id for run_id, _, _ in _runner_job_limits(agent, pending_runner_jobs).role_blocked_jobs}
+
+
+def _collect_dispatch_runner_jobs(agent, ctx: DispatchContext) -> tuple[list, list]:
     from .tool_helpers import _dispatch_capability_config
 
-    records = list(batch.records)
+    records = []
     runner_retry_limit = runner_failure_retry_limit(agent.config)
     all_tasks = dispatch_scope_tasks(agent, ctx)
     active_run_ids = remembered_orchestration_run_ids(agent)
@@ -98,7 +125,7 @@ def execute_runner_jobs(agent, ctx: DispatchContext, batch: RunnerBatchContext) 
         visible = dispatch_scope_tasks(agent, replace(ctx, include_run_ids=None))
         selection_record = invalid_include_run_ids_record(agent, ctx, visible, scoped_tasks)
         records.append(selection_record)
-        return records
+        return records, []
     runner_candidates = _runner_candidates_for_context(
         scoped_tasks,
         ctx,
@@ -125,11 +152,7 @@ def execute_runner_jobs(agent, ctx: DispatchContext, batch: RunnerBatchContext) 
         agent, ctx, runner_retry_limit, runner_candidates
     )
     records.extend(dry_records)
-    if not pending_runner_jobs:
-        return records
-    batch.records = records
-    batch.pending_runner_jobs = pending_runner_jobs
-    return _run_runner_jobs_with_limit(agent, ctx, batch)
+    return records, pending_runner_jobs
 
 
 # LLM: 按主列表优先的顺序合并，以非空 run ID 去重；非正限额表示不截断，不修改输入列表或任务。
@@ -185,6 +208,12 @@ def collect_runner_candidates(agent, ctx: DispatchContext, runner_retry_limit: i
         if ctx.execution_plan.mutate_state:
             if ctx.should_start_runners:
                 expected = supplied_attempts[task.id] if supplied_attempts is not None else None
+                launch = (getattr(before, "attributes", None) or {}).get("background_start")
+                if (ctx.background_launch_id and isinstance(launch, dict)
+                        and launch.get("launch_id") == ctx.background_launch_id
+                        and launch.get("status") == "reclaimed"):
+                    dry_records.append(_runner_selection_record(agent, before, RUNNER_RESERVATION_INVALID))
+                    continue
                 try:
                     admitted = reserve_runner_start(
                         agent.subagents, task.id, expected_attempt_id=expected,
@@ -193,6 +222,11 @@ def collect_runner_candidates(agent, ctx: DispatchContext, runner_retry_limit: i
                     )
                 except RunnerRecoveryHistoryUnknownError:
                     dry_records.append(recovery_history_blocked_runner_record(agent, ctx, before))
+                    continue
+                except RuntimeConflictError:
+                    if not ctx.background_launch_id or expected is None:
+                        raise
+                    dry_records.append(_runner_selection_record(agent, before, RUNNER_RESERVATION_INVALID))
                     continue
                 admitted_attempts[task.id] = admitted
             pending_runner_jobs.append((task.id, before, retry_reason))
@@ -206,21 +240,113 @@ def collect_runner_candidates(agent, ctx: DispatchContext, runner_retry_limit: i
 # 函数用途: 应用并发限制并交给统一 runner 批次入口。
 def _run_runner_jobs_with_limit(agent, ctx: DispatchContext, batch: RunnerBatchContext) -> list:
     batch.expected_attempt_ids = dict(ctx.expected_attempt_ids or {})
-    batch.pending_runner_jobs = _limited_runner_jobs(agent, batch.pending_runner_jobs)
+    limits = _runner_job_limits(agent, batch.pending_runner_jobs)
+    for _, task, _ in limits.role_blocked_jobs:
+        batch.records.append(_runner_selection_record(agent, task, RUNNER_ROLE_BLOCKED))
+        if ctx.background_launch_id and ctx.should_start_runners:
+            _release_role_blocked_launch(agent, ctx, batch, task)
+    for _, task, _ in limits.deferred_jobs:
+        batch.records.append(_runner_selection_record(agent, task, RUNNER_SLICE_DEFERRED))
+
+    continue_slices = ctx.background_launch_id and ctx.should_start_runners and limits.deferred_jobs
+    batch.pending_runner_jobs = (
+        [*limits.allowed_jobs, *limits.deferred_jobs] if continue_slices else limits.allowed_jobs
+    )
     _guard_multi_runner_instruction(agent, ctx, batch)
-    return run_runner_batch(agent, batch)
+    batch.pending_runner_jobs = limits.allowed_jobs
+    batch.records = run_runner_batch(agent, batch)
+    if continue_slices:
+        # 同一后台宿主持有整个批次，续片沿用原预留并在执行前复核，角色配额仍按整批计算。
+        width = len(limits.allowed_jobs)
+        for offset in range(0, len(limits.deferred_jobs), width):
+            jobs = limits.deferred_jobs[offset:offset + width]
+            batch.pending_runner_jobs = _refresh_runner_slice(agent, ctx, batch, jobs)
+            batch.records = run_runner_batch(agent, batch)
+    return batch.records
 
 
-# LLM: 读取代理启动速率和角色限额，委托限流器返回允许的原工作项；这里不启动 runner，也不重领执行轮。
-# 函数用途: 在批次执行前按启动速率及角色配额裁剪待跑工作。
+def role_blocked_launch_error() -> str:
+    return f"{RUNNER_ROLE_BLOCKED}: {RUNNER_ROLE_BLOCKED_MESSAGE}"
+
+
+def _release_role_blocked_launch(agent, ctx: DispatchContext, batch: RunnerBatchContext, task) -> None:
+    # 释放本次启动占用，保留未执行轮次。reclaimed 栅栏拒绝独立 CLI 对整批迟到的 finished 回执。
+    try:
+        agent.subagents.lifecycle.update_background_start(task.id, BackgroundStartUpdate(
+            launch_id=ctx.background_launch_id, status="reclaimed", error=role_blocked_launch_error(),
+            attempt_id=batch.expected_attempt_ids[task.id],
+        ), root_id=ctx.root_id)
+    except Exception as exc:
+        error = redact_diagnostic_text(f"{type(exc).__name__}: {compact_error_message(exc)}")
+        batch.records.append(_runner_selection_record(
+            agent, task, RUNNER_ROLE_BLOCK_RECEIPT_UNCONFIRMED,
+            message=f"{error}。本批未启动此成员，请刷新任务并核对原启动回执。",
+        ))
+
+
+def _refresh_runner_slice(agent, ctx: DispatchContext, batch: RunnerBatchContext, jobs: list) -> list:
+    from .tool_helpers import _dispatch_capability_config
+
+    run_ids = [run_id for run_id, _, _ in jobs]
+    slice_ctx = replace(
+        ctx, include_run_ids=run_ids,
+        expected_attempt_ids={run_id: batch.expected_attempt_ids[run_id] for run_id in run_ids},
+    )
+    current = []
+    for run_id, before, _ in jobs:
+        try:
+            latest = agent.subagents.load(run_id)
+        except FileNotFoundError:
+            batch.records.append(_runner_selection_record(agent, before, RUNNER_RESERVATION_INVALID))
+            continue
+        launch = (latest.attributes or {}).get("background_start") or {}
+        if (not isinstance(launch, dict)
+                or launch.get("launch_id") != ctx.background_launch_id
+                or launch.get("attempt_id") != batch.expected_attempt_ids[run_id]
+                or launch.get("status") not in {"launching", "running"}):
+            batch.records.append(_runner_selection_record(agent, latest, RUNNER_RESERVATION_INVALID))
+            continue
+        current.append(latest)
+    retry_limit = runner_failure_retry_limit(agent.config)
+    candidates = _runner_candidates_for_context(
+        current, slice_ctx, retry_limit,
+        runtime_policy=getattr(agent, "runtime_guard_policy", None),
+        no_progress_attempt_limit=_dispatch_capability_config(agent).subagent_no_progress_attempt_limit,
+    )
+    selected = {task.id for task in candidates}
+    for task in current:
+        if task.id not in selected:
+            batch.records.append(_runner_selection_record(agent, task, RUNNER_RESERVATION_INVALID))
+    records, pending = collect_runner_candidates(agent, slice_ctx, retry_limit, candidates)
+    batch.records.extend(records)
+    return pending
+
+
+def _runner_selection_record(agent, task, action: str, *, message: str = ""):
+    messages = {
+        RUNNER_ROLE_BLOCKED: RUNNER_ROLE_BLOCKED_MESSAGE,
+        RUNNER_SLICE_DEFERRED: "本启动切片已满，保留预留执行轮等待下一切片。",
+        RUNNER_RESERVATION_INVALID: "原启动预留或派工资格已变化，本次未启动。请刷新原任务状态。",
+    }
+    return agent.subagents.dispatch.make_dispatch_record(params=DispatchRecordParams(
+        step="runner_selection", action=action, run_id=task.id, dry_run=False, applied=False,
+        ok=action == RUNNER_SLICE_DEFERRED, message=message or messages[action],
+        before_status=task.status, after_status=task.status,
+        evidence_paths=[str(task.task_dir)] if task.task_dir else [],
+    ))
+
+
 def _limited_runner_jobs(agent, pending_runner_jobs: list) -> list:
+    return _runner_job_limits(agent, pending_runner_jobs).allowed_jobs
+
+
+def _runner_job_limits(agent, pending_runner_jobs: list) -> RunnerJobLimitResult:
     _, _, runner_start_rate = resolve_runner_config(agent.config, len(pending_runner_jobs))
-    result = limit_runner_jobs(
+    return limit_runner_jobs(
         pending_runner_jobs,
         runner_start_rate=runner_start_rate,
         role_limits=_runner_role_limits(agent.config),
     )
-    return result.allowed_jobs
 
 
 # LLM: 仅当多项工作共享非空指令时追加防误用记录并清空批次指令；单任务或空指令不受影响。

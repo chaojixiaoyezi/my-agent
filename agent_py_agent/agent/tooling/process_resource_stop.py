@@ -8,7 +8,7 @@ from pathlib import Path
 
 from .process_scope import ProcessExecutionScope
 from .process_session_cleanup import ProcessSessionCleanupError, stop_process_session
-from .process_session_commit import ProcessSessionCommitPendingError, ProcessSessionCommitReceipt
+from .process_session_commit import ProcessSessionCommitReceipt
 from .process_session_store import ProcessSessionStore, process_session_store_root
 from .pty_sessions import pty_session_registry
 
@@ -22,6 +22,7 @@ class FrozenProcessStop:
     pty_session_ids: tuple[str, ...] = ()
     background_freeze_error: str = ""
     pty_request_error: str = ""
+    background_selection_error: dict[str, object] | None = None
 
 
 # LLM: owner/执行范围已由宿主校验；只消费本次 request_stop 的回执，其它 redo 恢复失败单列错误。
@@ -35,13 +36,15 @@ def freeze_process_stop(
     store = ProcessSessionStore(root)
     receipt = ProcessSessionCommitReceipt("", ())
     background_error, pty_error, terminals = "", "", ()
+    selection_error = None
     try:
         if root.exists():
             with store.transaction() as transaction:
-                try:
-                    receipt = transaction.request_stop(scope, session_ids=session_ids)
-                except ProcessSessionCommitPendingError as exc:
-                    receipt = exc.receipt
+                selection = transaction.request_stop_with_coverage(scope, session_ids=session_ids)
+                receipt = selection.receipt
+                selection_error = selection.coverage_error()
+                if selection_error:
+                    background_error = str(selection_error["error_code"])
         elif session_ids:
             raise FileNotFoundError("已冻结的受管进程登记目录缺失")
     except (OSError, RuntimeError, TypeError, ValueError) as exc:
@@ -55,7 +58,7 @@ def freeze_process_stop(
             )
         except (OSError, RuntimeError, TypeError, ValueError) as exc:
             pty_error = type(exc).__name__
-    return FrozenProcessStop(root, receipt, terminals, background_error, pty_error)
+    return FrozenProcessStop(root, receipt, terminals, background_error, pty_error, selection_error)
 
 
 # LLM: 每条清理沿原 receipt 的身份，持久恢复仍由 Store 完成；异常不扩大选择范围，不声称未启动。
@@ -86,6 +89,8 @@ def cleanup_process_stop(batch: FrozenProcessStop) -> dict[str, object]:
             "error_type": batch.pty_request_error,
         },
     }
+    if batch.background_selection_error:
+        report["background_selection_error"] = batch.background_selection_error
     if not report["background_confirmed"] or batch.pty_request_error:
         logging.getLogger(__name__).warning("后台资源停止仍有未确认项: %s", report)
     return report

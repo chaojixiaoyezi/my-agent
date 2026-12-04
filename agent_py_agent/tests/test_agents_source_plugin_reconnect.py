@@ -22,7 +22,7 @@ from agent_py_agent.tests.test_agents_source_repository import choose
 # 函数用途: 构造可观察启动/重连的来源保护客户端。
 def plugin_client(protected, monkeypatch):
     p = protected
-    owner = SimpleNamespace(root=p.root, home_dir=p.home, plugins_dir=p.home / "data/plugins")
+    owner = SimpleNamespace(root=p.root, home_dir=p.home, plugins_dir=p.home / "data/plugins", owner_id="local/main")
     environment = owner.plugins_dir / "environments/fixture"
     environment.mkdir(parents=True)
     manifest = SimpleNamespace(plugin_id="source-reconnect", permissions=SimpleNamespace(network=False),

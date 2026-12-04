@@ -413,6 +413,23 @@ class ProcessSessionListReport:
 
 
 @dataclass(frozen=True)
+class ProcessStopSelection:
+    receipt: ProcessSessionCommitReceipt
+    unverified_record_count: int = 0
+
+    def coverage_error(self) -> dict[str, object] | None:
+        if not self.unverified_record_count:
+            return None
+        return {
+            "error_code": "PROCESS_SESSION_LIST_INCOMPLETE",
+            "coverage": "partial",
+            "reason": "unreadable_records",
+            "unverified_record_count": self.unverified_record_count,
+            "next_action": "核对该 owner 的后台进程登记错误并修复原记录，再使用同一范围重试停止。",
+        }
+
+
+@dataclass(frozen=True)
 class ProcessSessionPage:
     records: list[dict[str, object]]
     load_errors: list[dict[str, object]]
@@ -624,42 +641,62 @@ class ProcessSessionTransaction:
     def request_stop(
         self, scope: ProcessExecutionScope, *, include_terminal: bool = False, session_ids: frozenset[str] | None = None,
     ) -> ProcessSessionCommitReceipt:
+        if not isinstance(scope, ProcessExecutionScope):
+            raise TypeError("managed execution stop requires exact scope")
+        return self._request_stop(scope, include_terminal=include_terminal, session_ids=session_ids).receipt
+
+    # 调用方先撤销安装授权，才停止同一插件代次的共享资源并核验终态退出证据。
+    def request_stop_activation(self, scope: ProcessActivationScope) -> ProcessSessionCommitReceipt:
+        if not isinstance(scope, ProcessActivationScope):
+            raise TypeError("managed activation stop requires exact scope")
+        return self._request_stop(scope).receipt
+
+    def request_stop_with_coverage(
+        self, scope: ProcessExecutionScope | ProcessActivationScope, *, include_terminal: bool = False,
+        session_ids: frozenset[str] | None = None,
+    ) -> ProcessStopSelection:
+        """冻结可独立核验归属的记录，同时保留整批覆盖未确认的事实。"""
+        if not isinstance(scope, ProcessExecutionScope) and (
+            session_ids is not None or not isinstance(scope, ProcessActivationScope)
+        ):
+            raise TypeError("managed stop requires exact execution or activation scope")
+        return self._request_stop(scope, include_terminal=include_terminal, session_ids=session_ids, allow_partial=True)
+
+    def _request_stop(
+        self, scope: ProcessExecutionScope | ProcessActivationScope, *, include_terminal: bool = False,
+        session_ids: frozenset[str] | None = None, allow_partial: bool = False,
+    ) -> ProcessStopSelection:
         if session_ids is None:
             records, errors = self.list_records()
-            if errors:
+            if errors and not allow_partial:
                 raise ValueError("damaged managed process records prevent complete stop selection")
         else:
-            records = []
+            records, errors = [], []
             for session_id in sorted(session_ids):
                 record = self.load(session_id)
                 if record is None:
                     raise FileNotFoundError(f"已冻结的受管进程会话记录缺失：{session_id}")
                 records.append(record)
-        selected = [
-            record
-            for record in records
-            if record["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS
-            and record.get("activation_scope") is None
-            and (include_terminal or record["status"] not in PROCESS_TERMINAL_STATUSES)
-            and ProcessExecutionScope(**record["execution_scope"]).matches(scope)
-        ]
+        managed = (record for record in records if record["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS)
+        if isinstance(scope, ProcessActivationScope):
+            activation_scope = asdict(scope)
+            selected = [record for record in managed if record.get("activation_scope") == activation_scope]
+        else:
+            selected = [
+                record for record in managed
+                if record.get("activation_scope") is None
+                and (include_terminal or record["status"] not in PROCESS_TERMINAL_STATUSES)
+                and ProcessExecutionScope(**record["execution_scope"]).matches(scope)
+            ]
         transitions = [self._prepare_managed({**record, "stop_requested": True}) for record in selected]
-        if not transitions:
-            return ProcessSessionCommitReceipt("", ())
-        return self._commit(transitions)
-
-    # LLM: 调用者先持久撤销且释放安装锁；只按完整激活身份冻结，包括保留的终态证据，不发现其他任务或代次。
-    # 函数用途: 在原锁内固定共享插件的全部精确 session，提交停止意图后交给原清理器逐一核对。
-    def request_stop_activation(self, scope: ProcessActivationScope) -> ProcessSessionCommitReceipt:
-        if not isinstance(scope, ProcessActivationScope):
-            raise TypeError("managed activation stop requires exact scope")
-        records, errors = self.list_records()
-        if errors:
-            raise ValueError("damaged managed process records prevent complete stop selection")
-        selected = [record for record in records if record["schema"] in MANAGED_PROCESS_SESSION_SCHEMAS
-                    and record.get("activation_scope") == asdict(scope)]
-        transitions = [self._prepare_managed({**record, "stop_requested": True}) for record in selected]
-        return self._commit(transitions) if transitions else ProcessSessionCommitReceipt("", ())
+        try:
+            receipt = self._commit(transitions) if transitions else ProcessSessionCommitReceipt("", ())
+        except ProcessSessionCommitPendingError as exc:
+            if not allow_partial:
+                raise
+            # 只接回本次选择已经发布的 redo，进事务前恢复旧 redo 的错误仍由调用方处理。
+            receipt = exc.receipt
+        return ProcessStopSelection(receipt, len(errors))
 
     # LLM: 调用方必须先持久化原操作中的固定引用；原锁先恢复 redo，整批核验后逐条幂等删除，部分失败保留余项供重送。
     # 函数用途: 消费原管理结果已经接管的准确退出证据，不按当前插件或任务重新扫描删除。
@@ -1538,6 +1575,14 @@ class ProcessSessionStore:
             return ProcessSessionCommitReceipt("", ())
         with self.transaction() as transaction:
             return transaction.request_stop_activation(scope)
+
+    def request_stop_with_coverage(
+        self, scope: ProcessExecutionScope | ProcessActivationScope, *, include_terminal: bool = False,
+    ) -> ProcessStopSelection:
+        if not self.root.exists():
+            return ProcessStopSelection(ProcessSessionCommitReceipt("", ()))
+        with self.transaction() as transaction:
+            return transaction.request_stop_with_coverage(scope, include_terminal=include_terminal)
 
     # LLM: 原目录锁先恢复redo；省略数量只做TTL，旧数量调用保持原裁剪，通知未消费无证明时保留。
     # 函数用途: 回收安全的历史终态档案，返回实际删除列表；缺失目录无副作用。

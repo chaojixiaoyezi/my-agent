@@ -1,8 +1,8 @@
-# LLM: 仅串行本进程的来源提交/资源启动；配置CAS仍只来自唯一repository，资源仍由原注册表持有。
+# LLM: 按owner来源依赖协调本进程的提交和PTY准入；配置CAS和资源仍由原仓库及注册表持有。
 # 模块用途: 用结构化来源版本给宿主进程绑定边界并在提交前请求原注册表退役，不检查stdin文本。
 from contextlib import contextmanager
 from pathlib import Path
-from threading import RLock
+from threading import Condition, get_ident
 from time import monotonic
 from weakref import WeakSet
 
@@ -14,41 +14,140 @@ from ..path_access_policy import (
 )
 from ._agents_contract_fields import AgentsContractError
 
-_boundary_lock = RLock()
+_boundary = Condition()
+_exclusive_holder = None
+_exclusive_depth = 0
+_pending_change = None
+_changing_owners = set()
+_changing_roots = set()
+_admission_threads = {}
+_admissions = {}
+_launches = {}
 _registries = WeakSet()
 
 
-# LLM: 原注册表的弱引用仅用于通知，不复制资源账或配置；无模型输入，登记和通知共用锁。
-# 函数用途: 让PTY/插件自己的资源管理器接收切源通知。
 def register_source_registry(registry):
-    with _boundary_lock:
+    with _boundary:
         _registries.add(registry)
 
 
-# LLM: 锁只覆盖本进程；先拿本锁再拿来源配置/资源锁。有deadline的调用不得在等锁时重置预算。
-# 函数用途: 串行来源变更与进程登记，可在原调用期限内拒绝等待。
 @contextmanager
-def source_process_boundary(*, deadline=None):
-    remaining = -1 if deadline is None else max(0.0, deadline - monotonic())
-    if not _boundary_lock.acquire(timeout=remaining):
-        raise TimeoutError("AGENTS_SOURCE_BOUNDARY_TIMEOUT")
+def source_process_boundary(*, deadline=None, admission=None, owner_home=None, full_access=False):
+    """协调来源换代与进程准入，等候使用调用方的原始截止时间。"""
+    global _exclusive_holder, _exclusive_depth
+
+    if admission is not None:
+        with _source_admission(owner_home, full_access, admission, deadline):
+            yield
+        return
+
+    # 保留仓库切源和插件操作之间的可重入串行合同。仓库校验过
+    # 授权和候选 CAS 后，由 retire_source_resources 冻结实际依赖。
+    caller = get_ident()
+    with _boundary:
+        if caller in _admission_threads:
+            raise AgentsContractError("AGENTS_SOURCE_RESOURCE_UNCONFIRMED", "process_admission")
+        while _exclusive_holder not in (None, caller):
+            _wait_source_boundary(deadline)
+        _check_source_deadline(deadline)
+        _exclusive_holder = caller
+        _exclusive_depth += 1
     try:
-        if deadline is not None and monotonic() >= deadline:
-            raise TimeoutError("AGENTS_SOURCE_BOUNDARY_TIMEOUT")
         yield
     finally:
-        _boundary_lock.release()
+        with _boundary:
+            _exclusive_depth -= 1
+            if not _exclusive_depth:
+                _changing_owners.clear()
+                _changing_roots.clear()
+                _exclusive_holder = None
+                _boundary.notify_all()
+
+
+@contextmanager
+def _source_admission(owner_home, full_access, admission, deadline):
+    if admission not in ("lookup", "launch"):
+        raise ValueError("invalid source process admission")
+    root, home = _canonical_source_owner(owner_home)
+    scope = (root, None if full_access else home)
+    is_launch = admission == "launch"
+    caller = get_ident()
+    with _boundary:
+        while root is not None and _admission_blocked(scope, is_launch):
+            if _exclusive_holder == caller or caller in _admission_threads:
+                raise AgentsContractError("AGENTS_SOURCE_RESOURCE_UNCONFIRMED", "process_admission")
+            _wait_source_boundary(deadline)
+        _check_source_deadline(deadline)
+        _add_holder(_admission_threads, caller)
+        if root is not None:
+            _add_holder(_admissions, scope)
+            if is_launch:
+                _add_holder(_launches, scope)
+    try:
+        yield
+    finally:
+        with _boundary:
+            _remove_holder(_admission_threads, caller)
+            if root is not None:
+                _remove_holder(_admissions, scope)
+                if is_launch:
+                    _remove_holder(_launches, scope)
+                if _pending_change is not None and scope in (_pending_change, (_pending_change[0], None)):
+                    _boundary.notify_all()
+
+
+def _admission_blocked(scope, is_launch):
+    root, home = scope
+    if scope in _changing_owners or (home is None and root in _changing_roots):
+        return True
+    if _pending_change is None or scope not in (_pending_change, (_pending_change[0], None)):
+        return False
+    # 仍在等待原 Popen 时允许已有终端核验，从最后一个相关启动结束起给换代让行。
+    return is_launch or not _intersecting_admissions(_launches, _pending_change)
+
+
+def _intersecting_admissions(holders, changed_scope):
+    return holders.get(changed_scope, 0) or holders.get((changed_scope[0], None), 0)
+
+
+def _add_holder(holders, key):
+    holders[key] = holders.get(key, 0) + 1
+
+
+def _remove_holder(holders, key):
+    count = holders[key] - 1
+    if count:
+        holders[key] = count
+    else:
+        del holders[key]
+
+
+def _check_source_deadline(deadline):
+    if deadline is not None and monotonic() >= deadline:
+        raise TimeoutError("AGENTS_SOURCE_BOUNDARY_TIMEOUT")
+
+
+def _wait_source_boundary(deadline):
+    _check_source_deadline(deadline)
+    remaining = None if deadline is None else max(0.0, deadline - monotonic())
+    _boundary.wait(remaining)
+
+
+def _canonical_source_owner(owner_home):
+    if owner_home:
+        home = Path(str(owner_home)).expanduser().absolute()
+        root = agent_home_root_for_owner(home)
+        if root is not None and owner_home_containing(home, root) == home:
+            return root, home
+    return None, None
 
 
 # LLM: 读取唯一repository的完整五字段CAS；FullAccess按同一严格owner集合冻结依赖，配置坏即拒绝启动。
 # 函数用途: 为新进程保存当前来源版本，不拉正文或新增配置文件。
 def process_source_configurations(owner_home, *, full_access=False):
-    if not owner_home:
-        return ()
-    home = Path(str(owner_home)).expanduser().absolute()
-    root = agent_home_root_for_owner(home)
+    root, home = _canonical_source_owner(owner_home)
     # 非规范嵌入式PTY没有owner来源配置；不能根据cwd推断成某个真实owner。
-    if root is None or owner_home_containing(home, root) != home:
+    if root is None:
         return ()
     homes = _persona_owner_homes(root) if full_access else (home,)
     return tuple((str(candidate), _current_configuration(candidate, root)) for candidate in homes)
@@ -108,5 +207,23 @@ def _current_configuration(home, root):
 # LLM: 调用方已核原授权/旧CAS/权限且持来源事务锁；原注册表不能确认退役时抛错，不能提交或消费授权。
 # 函数用途: 在切源配置落盘前要求本进程已登记资源退出。
 def retire_source_resources(owner_home, proposed_cas):
-    for registry in tuple(_registries):
+    global _pending_change
+
+    root, home = _canonical_source_owner(owner_home)
+    with _boundary:
+        if _exclusive_holder != get_ident():
+            raise AgentsContractError("AGENTS_SOURCE_RESOURCE_UNCONFIRMED", "source_transaction")
+        if root is not None:
+            _pending_change = scope = (root, home)
+            try:
+                while _intersecting_admissions(_admissions, scope):
+                    _boundary.wait()
+                # 通知与原配置提交都在外层事务内，冻结直到其退出。
+                _changing_owners.add(scope)
+                _changing_roots.add(root)
+            finally:
+                _pending_change = None
+                _boundary.notify_all()
+        registries = tuple(_registries)
+    for registry in registries:
         registry.retire_agents_source(str(owner_home), proposed_cas)

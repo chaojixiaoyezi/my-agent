@@ -5,11 +5,15 @@
 from __future__ import annotations
 
 import atexit
+import hashlib
+import heapq
 import json
 import logging
 import os
+import socket
 import sqlite3
 import stat
+import sys
 import threading
 import time
 import uuid
@@ -18,13 +22,14 @@ from collections.abc import Callable
 from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
-from functools import partial
+from functools import lru_cache, partial
 from itertools import islice
 from pathlib import Path
 from types import SimpleNamespace
 from typing import TypeVar
 from weakref import WeakValueDictionary
 
+from ....common.heartbeat import process_start_time, start_time_relation, windows_process_alive
 from ....common.json_io import (
     locked_json_path,
     write_private_json_file_atomic_unlocked,
@@ -43,6 +48,7 @@ from ....io.bounded_directory import (
     directory_page,
     native_directory_cursor_supported,
 )
+from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ...coordination import (
     holds_any_creation_guard,
     subagent_creation_guard,
@@ -294,7 +300,11 @@ def _read_ledger(directory: Path) -> dict:
                 validate_opaque_id(run_id, kind="run_id")
         except ValueError as exc:
             raise OwnerCapacityUnavailable("owner subagent capacity reservation run id is invalid") from exc
-    return {"schema": 1, "workspaces": list(workspaces), "reservations": dict(reservations)}
+    ledger = {"schema": 1, "workspaces": list(workspaces), "reservations": dict(reservations)}
+    cursor = payload.get("reclaim_after")
+    if isinstance(cursor, str) and cursor:
+        ledger["reclaim_after"] = cursor
+    return ledger
 
 
 def registered_owner_creation_workspaces(home, *, after_project="", limit=None, owner_scope=None) -> tuple[Path, ...]:
@@ -2161,45 +2171,149 @@ def _unindexed_locators(workspace, run_ids, known):
     return unresolved
 
 
+def _expired_reservation_page(ledger, now):
+    cursor = ledger.get("reclaim_after", "")
+    expired = ((key, row) for key, row in ledger["reservations"].items() if row["expires_at"] <= now)
+    return heapq.nsmallest(_RECLAIM_BATCH + 1, expired, key=lambda item: (item[0] <= cursor, item[0]))
+
+
+def _claim_expired_reservation_page(directory, ledger, now):
+    page = _expired_reservation_page(ledger, now)
+    if len(page) <= _RECLAIM_BATCH:
+        return page
+    # 多宿主从同一个账本续点取页。先推进续点，再释放 owner 锁做项目和进程核验。
+    with _owner_transaction(directory):
+        ledger = _read_ledger(directory)
+        page = _expired_reservation_page(ledger, now)
+        if len(page) <= _RECLAIM_BATCH:
+            return page
+        page.pop()
+        ledger["reclaim_after"] = page[-1][0]
+        write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, ledger)
+    return page
+
+
+def _reservation_creator_domain():
+    try:
+        hostname = socket.gethostname()
+        namespace = os.readlink("/proc/self/ns/pid") if sys.platform == "linux" else ""
+    except OSError:
+        return ""
+    return hashlib.sha256(os.fsencode(f"{hostname}\0{namespace}")).hexdigest() if hostname else ""
+
+
+@lru_cache(maxsize=1)
+def _reservation_creator_identity(pid):
+    return _reservation_creator_domain(), process_start_time(pid)
+
+
+def _reservation_creator_gone(row):
+    pid = row.get("pid")
+    domain = row.get("creator_domain")
+    if type(pid) is not int or pid <= 0 or not domain or domain != _reservation_creator_domain():
+        return False
+    if os.name == "nt":
+        return windows_process_alive(pid) is False
+    try:
+        os.kill(pid, 0)
+    except ProcessLookupError:
+        return True
+    except PermissionError:
+        pass
+    except (OSError, OverflowError):
+        return False
+    recorded_start = row.get("creator_start_time")
+    return isinstance(recorded_start, str) and start_time_relation(recorded_start, process_start_time(pid)) == "different"
+
+
+def _missing_reservation_evidence(db, workspace, generation, run_ids):
+    _require_owner_coverage(db, publication=True)
+    if db.execute("SELECT generation FROM projects WHERE path=?", (workspace,)).fetchone() != (generation,):
+        return None
+    known, unresolved = set(), set()
+    for run_id in run_ids:
+        publication = db.execute(
+            "SELECT generation,intent FROM occupancy WHERE project=? AND run_id=?",
+            (workspace, run_id),
+        ).fetchone()
+        if publication == (generation, None):
+            known.add(run_id)
+        elif publication is not None:
+            # 暂存发表或其他代次仍有精确 run 记录，保留相应预留。
+            unresolved.add(run_id)
+    return known, unresolved
+
+
+def _write_reclaimed_reservation(directory, ledger, reservation_id, row, known, unresolved):
+    if row.get("published_pending_index") and len(known) != len(row["run_ids"]):
+        return 0
+    del ledger["reservations"][reservation_id]
+    if unresolved:
+        ledger["reservations"][uuid.uuid4().hex] = {
+            **row, "count": len(unresolved), "run_ids": sorted(unresolved), "published_pending_index": True,
+        }
+    write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, ledger)
+    return row["count"] - len(known) - len(unresolved)
+
+
+def _reclaim_missing_reservation(directory, reservation_id, workspace, row):
+    generation = row.get("project_generation")
+    basis = row.get("publication_basis")
+    if not generation or not basis or _capacity_for_workspace(workspace) != directory.resolve():
+        return 0
+    if not _reservation_creator_gone(row):
+        return 0
+
+    # 缺失路径上的创建锁会重建目录。用同代投影与创建者退出证明核销，
+    # 在账本 CAS 时复核目录，并用 SQLite 写事务隔开并发发表。
+    with _owner_transaction(directory):
+        ledger = _read_ledger(directory)
+        if ledger["reservations"].get(reservation_id) != row or _inspect_project(workspace) is not None:
+            return 0
+        projection = _capacity_index(directory)
+        if basis != list(projection._bound_generation[1]):
+            return 0
+        with nonblocking_sqlite_checkout(), projection.connect(write=True) as db:
+            evidence = _missing_reservation_evidence(db, row["workspace"], generation, row["run_ids"])
+            if evidence is None:
+                return 0
+            return _write_reclaimed_reservation(directory, ledger, reservation_id, row, *evidence)
+
+
 def _reclaim_expired(directory, ledger, now):
     freed = 0
-    expired = ((key, row) for key, row in ledger["reservations"].items() if row["expires_at"] <= now)
-    for reservation_id, row in islice(expired, _RECLAIM_BATCH):
+    for reservation_id, row in _claim_expired_reservation_page(directory, ledger, now):
         run_ids = row["run_ids"]
         if len(set(run_ids)) != row["count"]:
             continue
         workspace = Path(row["workspace"])
-        if workspace.resolve() != workspace or not workspace.is_dir():
-            continue
-        with try_subagent_creation_guard(workspace) as acquired:
-            if not acquired:
-                logger.debug("subagent capacity expiry deferred: creation guard is busy")
-                continue
-            try:
-                local = SubagentRunIndex(workspace, read_only=True)
-                generation = _index_generation(local)
-                known, in_flight = _read_publication_evidence(directory, local, row["workspace"], generation, run_ids)
-            except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, FileNotFoundError) as error:
-                logger.debug("subagent capacity expiry deferred: %s", error)
-                continue
-            unresolved = sorted(set(_unindexed_locators(workspace, run_ids, known)) | in_flight)
-            if row.get("published_pending_index") and len(known) != len(run_ids):
-                continue
-            try:
-                with _owner_transaction(directory):
-                    current = _read_ledger(directory)
-                    if current["reservations"].get(reservation_id) != row:
+        try:
+            observation = _inspect_project(workspace)
+            if observation is None:
+                freed += _reclaim_missing_reservation(directory, reservation_id, workspace, row)
+            elif observation == "":
+                with try_subagent_creation_guard(workspace) as acquired:
+                    if not acquired:
+                        logger.debug("subagent capacity expiry deferred: creation guard is busy")
                         continue
-                    del current["reservations"][reservation_id]
-                    freed += row["count"] - len(known) - len(unresolved)
-                    if unresolved:
-                        current["reservations"][uuid.uuid4().hex] = {
-                            **row, "count": len(unresolved), "run_ids": unresolved, "published_pending_index": True,
-                        }
-                    write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, current)
-            except OwnerCapacityUnavailable:
-                # 已持项目门时 owner CAS 不等待，留给下一次按同 token 核对。
-                continue
+                    local = SubagentRunIndex(workspace, read_only=True)
+                    generation = _index_generation(local)
+                    if row.get("project_generation", generation) != generation:
+                        continue
+                    known, in_flight = _read_publication_evidence(
+                        directory, local, row["workspace"], generation, run_ids,
+                    )
+                    unresolved = set(_unindexed_locators(workspace, run_ids, known)) | in_flight
+                    if row.get("published_pending_index") and len(known) != len(run_ids):
+                        continue
+                    with _owner_transaction(directory):
+                        current = _read_ledger(directory)
+                        if current["reservations"].get(reservation_id) == row:
+                            freed += _write_reclaimed_reservation(
+                                directory, current, reservation_id, row, known, unresolved,
+                            )
+        except (OwnerCapacityUnavailable, SubagentRunIndexUnavailable, OSError, sqlite3.Error) as error:
+            logger.debug("subagent capacity expiry deferred: %s", error)
     return freed
 
 
@@ -2213,7 +2327,10 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
         raise ValueError("reservation run IDs exceed the requested slot count")
     clock = time.time() if now is None else float(now)
     own = _workspace_key(manager.workspace)
-    required_project = (own, _index_generation(manager.persistence.run_index))
+    project_generation = _index_generation(manager.persistence.run_index)
+    required_project = (own, project_generation)
+    creator_pid = os.getpid()
+    creator_domain, creator_start_time = _reservation_creator_identity(creator_pid)
     reclaimed = _reclaim_expired(directory, _read_ledger(directory), clock)
     with _owner_transaction(directory):
         ledger = _read_ledger(directory)
@@ -2229,8 +2346,15 @@ def reserve_owner_batch(manager: object, *, count: int, run_ids: list[str], caps
                                                        clock + _OWNER_RESERVATION_LEASE_SECONDS)
                 ledger["reservations"][reservation.reservation_id] = {
                     "workspace": own, "run_ids": run_ids, "count": count,
-                    "reserved_at": clock, "expires_at": reservation.expires_at, "pid": os.getpid(),
+                    "reserved_at": clock, "expires_at": reservation.expires_at, "pid": creator_pid,
+                    "project_generation": project_generation,
+                    "creator_domain": creator_domain, "creator_start_time": creator_start_time,
                 }
+                if db.execute("SELECT complete FROM projects WHERE path=?", (own,)).fetchone() == (1,):
+                    # 项目消失后巡检会撤销当下覆盖。此前完整的同代投影仍能证明本批 ID 的发表状态。
+                    ledger["reservations"][reservation.reservation_id]["publication_basis"] = list(
+                        projection._bound_generation[1],
+                    )
                 write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, ledger)
         return OwnerCapacityDecision(reservation is not None, reservation, owner_active, reserved, reclaimed, available)
 

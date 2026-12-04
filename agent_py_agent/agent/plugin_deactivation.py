@@ -13,7 +13,11 @@ from .plugin_release import preparation_binding
 from .runtime_db.run_cancellation import RuntimeCancellationTarget, cancel_runtime_run
 from .tooling.process_scope import ProcessActivationScope, ProcessExecutionScope
 from .tooling.process_session_cleanup import ProcessSessionCleanupError, stop_process_session
-from .tooling.process_session_store import ProcessSessionStore, process_session_store_root
+from .tooling.process_session_store import (
+    ProcessSessionStore,
+    ProcessStopSelection,
+    process_session_store_root,
+)
 
 
 # LLM: 返回原 CAS 得到的完整安装，卸载不能重读插件名挑新目标；报告继续交同一个原操作保存。
@@ -57,13 +61,13 @@ def deactivate_plugin(owner, repository, installation: PluginInstallation, opera
         report["preparation"] = closed
         preparation_scope = ProcessExecutionScope(str(owner.home_dir), binding.request.thread_id,
                                                   binding.task_id, binding.run_id, binding.attempt_id)
-        selected = store.request_stop(preparation_scope, include_terminal=True)
-        _clean_selected(store, selected.records, "preparation", report)
+        selected = store.request_stop_with_coverage(preparation_scope, include_terminal=True)
+        _clean_selected(store, selected, "preparation", report)
     except Exception as exc:  # noqa: BLE001 缺失准备归属不能扩大停止范围，仍清理已经撤销的准确共享资源
         report["errors"].append({"stage": "preparation", "error_type": type(exc).__name__})
     try:
-        selected = store.request_stop_activation(scope)
-        _clean_selected(store, selected.records, "activation", report)
+        selected = store.request_stop_with_coverage(scope)
+        _clean_selected(store, selected, "activation", report)
     except Exception as exc:  # noqa: BLE001 已撤销不代表资源消失，结构化错误留下原 UNKNOWN
         report["errors"].append({"stage": "activation", "error_type": type(exc).__name__})
     report["cleanup_confirmed"] = not report["errors"] and all(row["confirmed"] for row in report["sessions"])
@@ -93,8 +97,8 @@ def _release_if_settled(owner, repository, stopped, operation_id: str, report: d
 
 # LLM: 输入已在原锁内固定，逐一原生清理并保留每个结果；一个坏资源不能跳过余下资源，也不能凭命令退出代替 host 退出。
 # 函数用途: 在锁外停止本次选中的进程树，把可查询证据交回唯一管理操作。
-def _clean_selected(store, records, kind: str, report: dict) -> None:
-    for record in records:
+def _clean_selected(store: ProcessSessionStore, selection: ProcessStopSelection, kind: str, report: dict) -> None:
+    for record in selection.receipt.records:
         try:
             cleanup = stop_process_session(store, record)
             report["sessions"].append({
@@ -104,3 +108,5 @@ def _clean_selected(store, records, kind: str, report: dict) -> None:
         except ProcessSessionCleanupError as exc:
             report["sessions"].append({"session_id": record["session_id"], "kind": kind,
                                        "confirmed": False, "error": exc.report})
+    if coverage_error := selection.coverage_error():
+        report["errors"].append({"stage": kind, **coverage_error})

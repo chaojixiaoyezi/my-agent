@@ -11,7 +11,11 @@ import threading
 import time
 from functools import lru_cache
 
-from .process_registry import ProcessTerminationReceipt, capture_process_birth_token
+from .process_registry import (
+    ProcessTerminationReceipt,
+    _verify_birth_token_for_signal,
+    capture_process_birth_token,
+)
 
 
 # LLM: 只包装本次Popen，未清退前poll/wait只观察WNOWAIT；不能把用户读状态变成回收PID或树退出证明。
@@ -28,10 +32,9 @@ class PtyOwnedProcess:
         self.termination: ProcessTerminationReceipt | None = None
         self.retirement_processes: dict[int, str] = {}
         self.retirement_complete = True
-        self._identity_intact = bool(self.birth_token)
+        self._identity_failure: str | None = None
+        self._exit_observation_unavailable = False
 
-    # LLM: 不回收原子进程；仅接受内核退出/信号终态，读取失败不伪造成功并取消后续树确认资格。
-    # 函数用途: 返回真实父进程状态，同时让注册表继续负责尚未清退的进程树。
     def poll(self):
         if not self._lock.acquire(blocking=False):
             # 清退正在占锁时只读既有状态，不让输入的期限被后台清理延长。
@@ -41,40 +44,52 @@ class PtyOwnedProcess:
                 return self.raw.returncode
             if self._observed_code is not None:
                 return self._observed_code
+            if self._identity_failure is not None:
+                return None
             return self._observe_exit_code()
         finally:
             self._lock.release()
 
-    # LLM: 调用方持状态锁；观察失败取消完整身份资格，绝不把raw.poll当整树清退证明。
-    # 函数用途: 读取内核退出事件并保存真实退出码。
     def _observe_exit_code(self):
-        if not hasattr(os, "waitid") and sys.platform == "darwin":
-            return self._observe_darwin_exit_code()
         try:
-            event = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+            code = self._read_exit_code()
         except (OSError, AttributeError):
-            self._identity_intact = False
-            return self.raw.poll()
-        if event is None or event.si_pid != self.pid:
-            return self._observed_code
-        if event.si_code == os.CLD_EXITED:
-            self._observed_code = event.si_status
-        elif event.si_code in {os.CLD_KILLED, os.CLD_DUMPED}:
-            self._observed_code = -event.si_status
+            # Popen.poll() 可能回收刚退出的组长，使下次无法用原身份清理进程树。
+            self._exit_observation_unavailable = True
+            return self.raw.returncode
+        self._exit_observation_unavailable = False
+        if code is not None:
+            self._observed_code = code
         return self._observed_code
 
-    # LLM: macOS 的 Python 没有 os.waitid；改读内核 kinfo_proc 的僵尸态和 wait 状态，同样不回收 PID。
-    #   读不到或结构自检失败时与 waitid 失败同样处理：取消身份资格，绝不把 raw.poll 当整树清退证明。
-    # 函数用途: 在 Mac 上不回收组长地观察自然退出，让终端会话能被正常确认清退、释放容量。
-    def _observe_darwin_exit_code(self):
-        try:
+    def _read_exit_code(self):
+        if not hasattr(os, "waitid") and sys.platform == "darwin":
             status = darwin_zombie_wait_status(self.pid)
-        except OSError:
-            self._identity_intact = False
-            return self.raw.poll()
-        if status is not None:
-            self._observed_code = os.waitstatus_to_exitcode(status)
-        return self._observed_code
+            return os.waitstatus_to_exitcode(status) if status is not None else None
+        try:
+            event = os.waitid(os.P_PID, self.pid, os.WEXITED | os.WNOHANG | os.WNOWAIT)
+        except ChildProcessError:
+            # waitid 的 ECHILD 表明原组长已不可等待；没有内核退出码时保持未知。
+            self._identity_failure = "already_reaped"
+            raise
+        if event is None:
+            return None
+        if event.si_pid != self.pid:
+            raise OSError("PTY_WAITID_PID_MISMATCH")
+        if event.si_code == os.CLD_EXITED:
+            return event.si_status
+        if event.si_code in {os.CLD_KILLED, os.CLD_DUMPED}:
+            return -event.si_status
+        return None
+
+    def _termination_blocker(self) -> str | None:
+        if self._identity_failure is not None:
+            return self._identity_failure
+        if self.raw.returncode is not None:
+            return "already_reaped"
+        if self._exit_observation_unavailable or not self.birth_token:
+            return "identity_unavailable"
+        return None
 
     # LLM: 兼容原Popen单根kill入口；持锁核验仍属本次未回收子进程，不回收PID、不伪造树清退回执。
     # 函数用途: 仅结束本次仍在运行的组长，后代仍必须由retire负责。
@@ -84,7 +99,12 @@ class PtyOwnedProcess:
         with self._lock:
             if self.poll() is not None:
                 return
-            if not self._identity_intact:
+            if self._termination_blocker() is not None:
+                raise ProcessLookupError("PTY process identity unavailable")
+            same_process = _verify_birth_token_for_signal(self.pid, self.birth_token)
+            if same_process is False:
+                self._identity_failure = "identity_changed"
+            if same_process is not True:
                 raise ProcessLookupError("PTY process identity unavailable")
             os.kill(self.pid, signal.SIGKILL)
 
@@ -102,11 +122,17 @@ class PtyOwnedProcess:
     # 函数用途: 重试必须结清此前观察的脱组后代，不能以本次小快照取代旧欠账。
     def retire(self, terminate):
         with self._lock:
-            if self.termination is not None and self.termination.confirmed:
+            if self.termination is not None and (
+                self.termination.confirmed or self.termination.method == "identity_changed"
+            ):
                 return self.termination
-            if not self._identity_intact or self.raw.returncode is not None:
-                return ProcessTerminationReceipt("identity_unavailable", False, self.poll(), 0, (self.pid,))
+            code = self.poll()
+            blocker = self._termination_blocker()
+            if blocker is not None:
+                return ProcessTerminationReceipt(blocker, False, code, 0, (self.pid,))
             self.termination = terminate(self.pid, self, expected_birth_token=self.birth_token)
+            if self.termination.method == "identity_changed":
+                self._identity_failure = "identity_changed"
             if self.termination.confirmed:
                 self.raw.wait(timeout=2)
             return self.termination

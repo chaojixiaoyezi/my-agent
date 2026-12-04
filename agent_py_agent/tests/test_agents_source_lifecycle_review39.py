@@ -57,9 +57,8 @@ def test_pruning_never_forgets_unconfirmed_source_resource(source, unknown):
         registry.clear()
 
 
-# LLM: 保留真实共享锁等待路径；超时必须是零写入PtyWriteError，不能仅以线程退出判断成功。
-# 函数用途: 验证慢插件启动不能让PTY输入超过原期限后才继续写。
-def test_slow_plugin_source_lock_is_in_pty_write_deadline(plugin_client, monkeypatch):
+# 无来源交集的写入须在插件仍停留在启动屏障内时进入原终端。
+def test_slow_plugin_start_does_not_block_independent_pty_write(plugin_client, monkeypatch):
     client, _, _, _, _ = plugin_client
     original = MCPStdioClient._start_transport
     entered, release, done = [threading.Event() for _ in range(3)]
@@ -87,6 +86,8 @@ def test_slow_plugin_source_lock_is_in_pty_write_deadline(plugin_client, monkeyp
         assert entered.wait(2)
         writer.start()
         completed_within_budget = done.wait(.5)
+        os.set_blocking(readfd, False)
+        sent = os.read(readfd, 1) if outcomes and outcomes[0] is session else b""
     finally:
         _join_probe_threads(starter, writer, release)
         registry._sessions.clear()
@@ -94,9 +95,9 @@ def test_slow_plugin_source_lock_is_in_pty_write_deadline(plugin_client, monkeyp
         os.close(readfd)
     assert not errors
     assert not starter.is_alive() and not writer.is_alive()
-    assert completed_within_budget, '50ms write budget did not apply during 500ms blocked PluginMCPClient.start; outcomes=' + repr(outcomes)
-    assert len(outcomes) == 1 and isinstance(outcomes[0], pty.PtyWriteError), outcomes
-    assert outcomes[0].code == 'TOOL_TIMEOUT' and outcomes[0].written == 0
+    assert completed_within_budget
+    assert outcomes == [session]
+    assert sent == b"X"
 
 
 def test_plugin_original_transport_can_observe_later_confirmed_cleanup(plugin_client):

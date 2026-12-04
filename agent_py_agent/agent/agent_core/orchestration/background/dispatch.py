@@ -2,7 +2,9 @@
 from __future__ import annotations
 
 # 模块用途: 将子代理交给原进程或线程执行，绑定可信排队 owner 并保存原启动回执、失败与结果。
+import json
 import os
+import sqlite3
 import subprocess
 import sys
 import threading
@@ -20,9 +22,11 @@ from ....common.fast_dataclass import fast_frozen, fast_replace
 from ....common.fast_time import utc_iso_from_ns, utc_now_iso
 from ....common.queued_launch_registry import hold_queued_launch, release_queued_launch
 from ....concurrency.interrupt import is_interrupted, register_interruptible
+from ....contracts.diagnostics import redact_diagnostic_text
 from ....runtime_context import current_subagent_run_id
-from ....runtime_errors import runtime_error_report
-from ....subagents.models import FailureType
+from ....runtime_errors import compact_error_message, runtime_error_report
+from ....subagents.models import SUBAGENT_HANDLED_TERMINAL_STATUSES, FailureType, task_status_in
+from ....subagents.reports import DispatchReport
 from ...parameters import _bool_param
 from ..create_constraints import dispatchable_tasks
 from ..dispatch.conversation_lifecycle_gate import conversation_lifecycle_decisions
@@ -262,6 +266,44 @@ def _handoff_background_dispatch(
         return {"status": "failed", "run_ids": request.run_ids, "background_mark_errors": mark_errors}
     if _use_inprocess_autostart(agent):
         return _start_inprocess_dispatch(agent, request, mark_errors)
+    return _handoff_background_process(agent, request)
+
+
+def _handoff_background_process(agent, request: _BackgroundDispatchRequest) -> dict[str, object]:
+    from ..dispatch.mixin import _dispatch_context_from_params
+    from ..dispatch.runner_batches import (
+        RUNNER_ROLE_BLOCKED,
+        background_role_blocked_run_ids,
+        role_blocked_launch_error,
+    )
+
+    # CLI 只收尾自己接到的成员。仍由同一个候选门和角色限流器先结算被策略阻止的预留。
+    try:
+        ctx = _dispatch_context_from_params(request.router, request.cfg, request.params)
+        role_blocked = background_role_blocked_run_ids(agent, ctx)
+    except Exception as exc:
+        error = redact_diagnostic_text(f"{type(exc).__name__}: {compact_error_message(exc)}")
+        mark_errors = mark_background_start(request, status="failed", error=error)
+        payload: dict[str, object] = {"status": "failed", "run_ids": request.run_ids, "error": error}
+        attach_mark_errors(payload, mark_errors)
+        return payload
+    if not role_blocked:
+        return _start_background_process(agent, request, [])
+    request, blocked = _split_unmarked_runs(request, role_blocked)
+    mark_errors = mark_background_start(blocked, status="reclaimed", error=role_blocked_launch_error())
+    if request.run_ids:
+        payload = _start_background_process(agent, request, mark_errors)
+    else:
+        payload = {"status": "failed" if mark_errors else "blocked", "run_ids": [], "reason": RUNNER_ROLE_BLOCKED}
+        attach_mark_errors(payload, mark_errors)
+    if blocked.run_ids:
+        payload["role_blocked_run_ids"] = blocked.run_ids
+    return payload
+
+
+def _start_background_process(
+    agent, request: _BackgroundDispatchRequest, mark_errors: list[dict[str, object]],
+) -> dict[str, object]:
     launch_id, run_ids = request.launch_id, request.run_ids
     with _BackgroundProcessWaitOwner(agent, request) as wait_owner:
         process = _spawn_background_dispatch_process(agent, request, wait_owner=wait_owner)
@@ -854,8 +896,82 @@ def _background_dispatch_worker_inner(request: _BackgroundDispatchRequest) -> No
         return
     finally:
         _restore_background_backend_override(request, previous_present, previous_backend_override)
-    mark_background_start(request, status="finished")
-    _remember_background_result(request.agent, request.launch_id, _auto_start_report(request.run_ids, report))
+    if isinstance(report, DispatchReport) and request.params.should_start_runners:
+        result = _settle_dispatched_runs(request, report)
+    else:
+        mark_background_start(request, status="finished")
+        result = _auto_start_report(request.run_ids, report)
+    _remember_background_result(request.agent, request.launch_id, result)
+
+
+def _settle_dispatched_runs(request: _BackgroundDispatchRequest, report: DispatchReport) -> dict[str, object]:
+    from ..dispatch.runner_batches import RUNNER_ROLE_BLOCK_RECEIPT_UNCONFIRMED, RUNNER_ROLE_BLOCKED
+
+    requested = set(request.run_ids)
+    started = set()
+    blocked = set()
+    blocked_errors = []
+    for record in report.records:
+        if record.run_id not in requested:
+            continue
+        if record.step == "runner" and record.applied and (
+            record.ok or _original_runner_was_activated(request, record.run_id)
+        ):
+            started.add(record.run_id)
+        if record.step == "runner_selection" and record.action == RUNNER_ROLE_BLOCKED:
+            blocked.add(record.run_id)
+        if record.step == "runner_selection" and record.action == RUNNER_ROLE_BLOCK_RECEIPT_UNCONFIRMED:
+            blocked_errors.append({"run_id": record.run_id, "error_code": record.action, "message": record.message})
+    # 后续能力授权可能再次进 runner 阶段，实际启动证据优先于较早的未启动记录。
+    blocked.difference_update(started)
+    _, started_request = _split_unmarked_runs(request, started)
+    _, blocked_request = _split_unmarked_runs(request, blocked)
+    unsettled, _ = _split_unmarked_runs(request, started | blocked)
+    started_errors = mark_background_start(started_request, status="finished")
+    mark_background_start(unsettled, status="failed", error="runner_dispatch_unconfirmed: 没有本次 runner 的启动证明")
+    mark_errors = [item for item in started_errors if _launch_still_open(request, str(item["run_id"]))]
+    mark_errors.extend(blocked_errors)
+    return {
+        "ok": not unsettled.run_ids and not mark_errors,
+        "background_mark_errors": mark_errors,
+        "started_run_ids": started_request.run_ids,
+        "role_blocked_run_ids": blocked_request.run_ids,
+        "unconfirmed_run_ids": unsettled.run_ids,
+    }
+
+
+def _launch_still_open(request: _BackgroundDispatchRequest, run_id: str) -> bool:
+    try:
+        task = request.agent.subagents.load(run_id)
+    except FileNotFoundError:
+        return False
+    except (OSError, ValueError, sqlite3.Error):
+        return True
+    start = (task.attributes or {}).get("background_start") or {}
+    if not isinstance(start, dict):
+        return True
+    return (
+        not task_status_in(task.status, SUBAGENT_HANDLED_TERMINAL_STATUSES)
+        and start.get("launch_id") == request.launch_id
+        and start.get("attempt_id") == request.params.expected_attempt_ids[run_id]
+    )
+
+
+def _original_runner_was_activated(request: _BackgroundDispatchRequest, run_id: str) -> bool:
+    manager = request.agent.subagents
+    expected = request.params.expected_attempt_ids[run_id]
+    try:
+        if manager.runtime_db is None:
+            start = (manager.load(run_id).attributes or {}).get("background_start") or {}
+            return (isinstance(start, dict) and start.get("launch_id") == request.launch_id
+                    and start.get("attempt_id") == expected and float(start.get("activated_at") or 0) > 0)
+        attempt = manager.runtime_db.get_attempt(expected)
+        if attempt is None:
+            return False
+        activated = json.loads(attempt["metadata_json"])
+        return isinstance(activated, dict) and type(activated.get("runner_pid")) is int and activated["runner_pid"] > 0
+    except (OSError, KeyError, ValueError, TypeError, sqlite3.Error):
+        return False
 
 
 # LLM: 只收窄本次派工的成员、派工过滤和预期执行轮，启动身份与执行计划不变；原请求不被修改。
@@ -909,7 +1025,12 @@ def _remember_background_dispatch(agent, launch_id: str, run_ids: list[str], thr
 
 def _remember_background_result(agent, launch_id: str, result: dict[str, object]) -> None:
     _remember_background_completion(
-        agent, launch_id, {"status": "finished" if result.get("ok") is True else "failed"},
+        agent, launch_id, {
+            "status": "finished" if result.get("ok") is True else "failed",
+            **{key: result[key] for key in (
+                "started_run_ids", "role_blocked_run_ids", "unconfirmed_run_ids", "background_mark_errors",
+            ) if result.get(key)},
+        },
     )
 
 
