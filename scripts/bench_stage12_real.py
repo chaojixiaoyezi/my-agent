@@ -5,6 +5,7 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import re
 import secrets
 import socket
 import sqlite3
@@ -19,6 +20,7 @@ from urllib.error import HTTPError, URLError
 from urllib.request import Request, urlopen
 
 REPO = Path(__file__).resolve().parents[1]
+LAB_ROOT = Path('/private/tmp')
 CALLBACK_USER = 'ou_stage12_local_replay'
 CONFIG_NAME = 'stage12-config.yaml'
 DATA = (
@@ -29,6 +31,7 @@ DATA = (
 )
 FEISHU_OWNER = f'providers/feishu/users/{CALLBACK_USER}'
 OWNERS = ('local/main', FEISHU_OWNER)
+PROTECTED_DATA = ('memory', 'memory_archive', 'memory.md')
 COVERAGE_NAME = 'stage12-coverage.json'
 DEFERRED_FAMILIES = (
     'tasks', 'runs', 'compact', 'workspace_conversations', 'workspace_local_store_files',
@@ -52,7 +55,7 @@ def reserve_ports() -> tuple[int, int]:
 def snapshot_jobs(scheduler: Path, lab: Path, owner_id: str) -> None:
     path = scheduler / 'store.json'
     store = json.loads(path.read_text())
-    if owner_id == FEISHU_OWNER:
+    if owner_id.startswith('providers/feishu/users/'):
         owner = {'id': owner_id, 'kind': 'user', 'provider': 'feishu'}
         store['owner'] = owner
         for job in store['jobs'].values():
@@ -73,15 +76,16 @@ def snapshot_jobs(scheduler: Path, lab: Path, owner_id: str) -> None:
     emit(lab, 'legacy_scheduler_isolated', owner=owner_id, **counts)
 
 
-def prepare(lab: Path, source: Path, gateway_port: int, deferred: tuple[str, ...], overlap_policy: str) -> dict:
+def prepare(lab: Path, sources: dict[str, Path], gateway_port: int, deferred: tuple[str, ...], overlap_policy: str) -> dict:
     home = lab / 'home'
     for name in ('tmp', 'os-home'):
         (lab / name).mkdir()
     snapshots = {}
-    for owner_id in OWNERS:
+    independent = len(set(sources.values())) == 2
+    for owner_id, source in sources.items():
         owner = home / 'owners' / owner_id
         owner.mkdir(parents=True)
-        snapshots[owner_id] = populate_owner(source, owner, lab, owner_id, deferred)
+        snapshots[owner_id] = populate_owner(source, owner, lab, owner_id, deferred, include_protected=independent)
     config = {
         'my_agent_home': str(home), 'gateway_port': gateway_port,
         'gateway_per_user_owner_scoping': True,
@@ -159,7 +163,8 @@ def rebind_localstore_clone(source: Path, target: Path) -> dict:
             return _adopt_fts_job(conn, cloned_db, tables)
 
 
-def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...]) -> list[str]:
+def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...], *,
+                   include_protected: bool = False) -> list[str]:
     from hashlib import sha1
 
     if str(REPO) not in sys.path:
@@ -171,7 +176,8 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
     local_store_dirs = [path for path in source.glob('workspace/runtime/workspaces/*/local_store')
                         if (path / 'local.db').is_file()]
     largest = max(local_store_dirs, default=None, key=lambda path: (path / 'local.db').stat().st_size)
-    paths = [(source / relative, owner / relative) for relative in DATA if relative not in deferred]
+    data = (*DATA, *PROTECTED_DATA) if include_protected else DATA
+    paths = [(source / relative, owner / relative) for relative in data if relative not in deferred]
     store_pairs = [] if 'data/local_store' in deferred else [(source / 'data/local_store', owner / 'data/local_store', False)]
     for original in local_store_dirs:
         if original != largest and 'second_workspace_local_store' in deferred:
@@ -230,7 +236,7 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
 def source_coverage(source: Path) -> tuple[dict, set[Path]]:
     """沿现有放大/封存清单绑定源作用域，缺清单时仍可收集诊断证据。"""
     for base in (source, *source.parents):
-        if not base.is_relative_to(Path('/private/tmp')):
+        if not base.is_relative_to(LAB_ROOT):
             break
         manifest_path = base / 'prod-scale-manifest.json'
         if manifest_path.is_symlink():
@@ -239,16 +245,18 @@ def source_coverage(source: Path) -> tuple[dict, set[Path]]:
             continue
         scope = source.relative_to(base)
         try:
-            manifest = json.loads(manifest_path.read_text(encoding='utf-8'))
+            raw = manifest_path.read_bytes()
+            manifest = json.loads(raw)
             scale = manifest['scale']
             if manifest['schema'] == 'prod_scale_sealed_capture.v1':
-                published = (scale == 1 and manifest['status'] == 'published'
-                             and str(scope) in manifest['owners'] and not manifest['omitted_family_paths'])
+                published = (type(scale) is int and scale == 1 and manifest['status'] == 'published'
+                             and str(scope) in manifest['owners'] and manifest['omitted_family_paths'] == [])
                 capture_details = {row['path']: row for row in manifest['shards'] if row['logical_bytes'] > 0}
                 declared = list(capture_details)
             elif manifest['schema'] == 'prod_scale_fixture.v2':
                 published = (type(scale) is int and 2 <= scale <= 10 and manifest['execution_safe'] is True
                              and manifest['overall_source_coverage'] == 'complete'
+                             and manifest['dual_owner_source_coverage'] is True
                              and not manifest['overall_source_coverage_blockers']
                              and not manifest['owner_coverage'][str(scope)]['missing_families']
                              and not manifest['owner_coverage'][str(scope)]['integrity_blockers'])
@@ -267,43 +275,72 @@ def source_coverage(source: Path) -> tuple[dict, set[Path]]:
                 if relative.name in {'files', 'local_store'} and details.get('capture', {}).get('excluded_links_or_special'):
                     published = False
             return dict(verified=published and bool(selected), scale=scale, scope=str(scope),
-                        manifest=str(manifest_path)), selected
+                        manifest=str(manifest_path), manifest_sha256=sha256(raw).hexdigest()), selected
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
             return dict(verified=False, manifest=str(manifest_path), error_type=type(error).__name__), set()
     return dict(verified=False, reason='source_manifest_missing'), set()
 
 
+def source_owners(source: Path, feishu_source: Path | None = None) -> dict[str, Path]:
+    if feishu_source is None:
+        return dict.fromkeys(OWNERS, source)
+    if (feishu_source.parts[-5:-1] != ('owners', 'providers', 'feishu', 'users')
+            or not re.fullmatch(r'[A-Za-z0-9_-]+', feishu_source.name)):
+        raise ValueError('BENCH_FEISHU_SOURCE_OWNER_INVALID：请指定隔离快照的规范飞书用户目录')
+    return {'local/main': source, f'providers/feishu/users/{feishu_source.name}': feishu_source}
+
+
 def coverage_plan(source: Path, snapshots: dict[str, list[str]], *, preflight: bool, rounds: int,
-                  deferred: tuple[str, ...]) -> dict:
-    origin, declared = source_coverage(source)
-    required = {Path(path) for path in DATA if path != 'runtime.db-wal'}
-    local_stores = list(source.glob('workspace/runtime/workspaces/*/local_store/local.db'))
-    if (source / 'data/local_store/local.db').is_file():
-        required.add(Path('data/local_store/files'))
-    for database in local_stores:
-        store = database.parent.relative_to(source)
-        required.update((store / 'local.db', store / 'files', store.parent / 'conversations'))
-    seal_required = required - {Path('data/local_store'), Path('data/telemetry')}
-    unsealed = sorted(str(path) for path in seal_required
-                      if not any(entry.is_relative_to(path) or path.is_relative_to(entry) for entry in declared))
+                  deferred: tuple[str, ...], feishu_source: Path | None = None,
+                  expected_provenance: dict | None = None) -> dict:
+    sources = source_owners(source, feishu_source)
+    origins, unsealed, store_counts = {}, {}, {}
     missing = {}
     observed_files = {}
-    for owner in OWNERS:
+    for owner, source_root in sources.items():
+        origin, declared = source_coverage(source_root)
+        origins[owner] = origin
+        required = {Path(path) for path in DATA if path != 'runtime.db-wal'}
+        local_stores = list(source_root.glob('workspace/runtime/workspaces/*/local_store/local.db'))
+        store_counts[owner] = len(local_stores)
+        if (source_root / 'data/local_store/local.db').is_file():
+            required.add(Path('data/local_store/files'))
+        for database in local_stores:
+            store = database.parent.relative_to(source_root)
+            required.update((store / 'local.db', store / 'files', store.parent / 'conversations'))
+        seal_required = required - {Path('data/local_store'), Path('data/telemetry')}
+        unsealed[owner] = sorted(str(path) for path in seal_required
+                                  if not any(entry.is_relative_to(path) or path.is_relative_to(entry)
+                                             for entry in declared))
         copied = snapshots.get(owner, [])
         cloned = {Path(path) for path in copied}
         missing[owner] = sorted(str(path) for path in required | declared if
                                 not any(path.is_relative_to(entry) for entry in cloned)
-                                or not (source / path).exists())
+                                or not (source_root / path).exists())
         files = set(copied) & {'conversations', 'tasks', 'runs'}
         if 'data/scheduler' in copied:
             files.add('scheduler_history')
         observed_files[owner] = sorted(files)
-    eligible = (not preflight and rounds in (2, 3) and not deferred and len(local_stores) >= 2
-                and origin['verified'] and not unsealed
-                and set(snapshots) == set(OWNERS) and not any(missing.values()))
-    return dict(eligible_for_full_gate=eligible, deferred_families=deferred, source_provenance=origin,
-                source_workspace_local_store_count=len(local_stores),
-                source_owner_binding='one_source_owner_cloned_into_both_runtime_scopes',
+    manifest_keys = {(data.get('manifest'), data.get('manifest_sha256'), data.get('scale')) for data in origins.values()}
+    source_issues = []
+    if len(set(sources.values())) != 2:
+        source_issues.append('independent_owner_sources_missing')
+    if len(manifest_keys) != 1:
+        source_issues.append('owner_sources_different_manifest_or_scale')
+    if any(not data['verified'] or not data.get('manifest_sha256') or data.get('scope') != f'owners/{owner}'
+           for owner, data in origins.items()):
+        source_issues.append('canonical_source_owner_unverified')
+    if expected_provenance is not None and origins != expected_provenance:
+        source_issues.append('source_manifest_changed_during_cloning')
+    paired = not source_issues
+    eligible = (paired and not preflight and rounds in (2, 3) and not deferred
+                and all(count >= 2 for count in store_counts.values()) and not any(unsealed.values())
+                and set(snapshots) == set(sources) and not any(missing.values()))
+    return dict(eligible_for_full_gate=eligible, deferred_families=deferred, source_provenance=origins,
+                source_workspace_local_store_count=store_counts, run_owner_ids=list(sources),
+                independent_source_owners_verified=paired, source_owner_pair_issues=source_issues,
+                source_owner_binding=('independent_source_owners' if feishu_source is not None
+                                      else 'one_source_owner_cloned_into_both_runtime_scopes'),
                 missing_cloned_families=missing, unsealed_required_families=unsealed,
                 observed_workload_file_families=observed_files)
 
@@ -360,13 +397,16 @@ def execute(args) -> None:
         raise RuntimeError('此实验使用 macOS APFS 克隆与 Seatbelt 隔离')
     lab = args.lab.resolve()
     source = args.source.resolve(strict=True)
+    feishu_source = args.feishu_source.resolve(strict=True) if args.feishu_source else None
+    sources = source_owners(source, feishu_source)
     real_user_home = Path.home().resolve()
     real_home = real_user_home / '.my-agent'
-    if not lab.is_relative_to(Path('/private/tmp')) or not source.is_relative_to(Path('/private/tmp')):
+    if not lab.is_relative_to(LAB_ROOT) or any(not root.is_relative_to(LAB_ROOT) for root in sources.values()):
         raise ValueError('隔离数据及结果必须位于 /private/tmp')
-    if source.is_relative_to(real_home) or source.is_relative_to(lab) or lab.is_relative_to(source):
+    if any(root.is_relative_to(real_home) or root.is_relative_to(lab) or lab.is_relative_to(root)
+           for root in sources.values()):
         raise ValueError('输入必须为独立生产快照，且不得与运行根重叠')
-    if (source / 'runtime.db').stat().st_size < 1024 ** 3:
+    if any((root / 'runtime.db').stat().st_size < 1024 ** 3 for root in sources.values()):
         raise ValueError('runtime.db 未达到该实验的真实生产快照最低体积')
     if args.rounds not in (0, 2, 3):
         raise ValueError('正式放行须选择 2 或 3 轮，0 轮只用于实时协议诊断')
@@ -375,8 +415,10 @@ def execute(args) -> None:
     gateway_port, callback_port = reserve_ports()
     runner = freeze_harness(lab)
     deferred = tuple(sorted(set(args.defer_family)))
-    snapshots = prepare(lab, source, gateway_port, deferred, args.overlap_policy)
-    coverage = coverage_plan(source, snapshots, preflight=args.preflight, rounds=args.rounds, deferred=deferred)
+    expected = {owner: source_coverage(root)[0] for owner, root in sources.items()}
+    snapshots = prepare(lab, sources, gateway_port, deferred, args.overlap_policy)
+    coverage = coverage_plan(source, snapshots, preflight=args.preflight, rounds=args.rounds, deferred=deferred,
+                             feishu_source=feishu_source, expected_provenance=expected)
     (lab / COVERAGE_NAME).write_text(json.dumps(coverage), encoding='utf-8')
     emit(lab, 'coverage_plan', **coverage, scheduler_interval_overlap_policy=args.overlap_policy)
     product = freeze_product(lab, args.product_revision)
@@ -408,12 +450,12 @@ def request(port: int, route: str, body=None, headers=None) -> tuple[int, dict]:
             return error.code, json.load(error)
 
 
-def event(key: str, token: str, conversation_id: str) -> dict:
+def event(key: str, token: str, conversation_id: str, actor: str = CALLBACK_USER) -> dict:
     return {
         'schema': '2.0',
         'header': {'event_type': 'im.message.receive_v1', 'event_id': key, 'token': token},
         'event': {
-            'sender': {'sender_id': {'open_id': CALLBACK_USER}, 'sender_type': 'user'},
+            'sender': {'sender_id': {'open_id': actor}, 'sender_type': 'user'},
             'message': {'message_id': key, 'chat_id': conversation_id, 'chat_type': 'p2p',
                         'message_type': 'text', 'create_time': str(int(time.time() * 1000)),
                         'content': json.dumps({'text': '/status'})},
@@ -437,6 +479,7 @@ def wait_gateway(port: int, headers: dict, proc: subprocess.Popen) -> int:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument('--source', type=Path, required=True, help='隔离的 owner 快照目录')
+    parser.add_argument('--feishu-source', type=Path, help='同一份隔离封存下的独立飞书个人 owner 快照目录')
     parser.add_argument('--lab', type=Path, required=True, help='全新的隔离运行目录')
     parser.add_argument('--product-revision', default='HEAD', help='固定被测源码提交，默认启动时的 HEAD')
     parser.add_argument('--rounds', type=int, choices=(0, 2, 3), default=3)

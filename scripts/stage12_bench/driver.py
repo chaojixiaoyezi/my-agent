@@ -14,10 +14,8 @@ from pathlib import Path
 from unittest.mock import patch
 
 from bench_stage12_real import (
-    CALLBACK_USER,
     CONFIG_NAME,
     COVERAGE_NAME,
-    FEISHU_OWNER,
     emit,
     event,
     request,
@@ -25,9 +23,9 @@ from bench_stage12_real import (
 )
 from stage12_bench.evidence import (
     EXPECTED_STORAGE_LANES,
+    MaintenanceEvidence,
     observe_skipped_slots,
     report_gateway_log,
-    report_maintenance,
     report_runs,
 )
 
@@ -43,7 +41,10 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import load_config
-from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
+from agent_py_agent.agent.user_space.owner_resolver import (
+    owner_identity_from_config,
+    owner_identity_from_owner_id,
+)
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts import control_runtime as control
 
@@ -94,7 +95,7 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
 
 
 def probe_status(lab: Path, adapter_port: int, token: str, cli, received: dict, changed: threading.Condition,
-                 conversation_id: str) -> None:
+                 conversation_id: str, feishu_actor: str) -> None:
     key = 'om_stage12_' + uuid.uuid4().hex
     started = time.monotonic()
     state = control.ChatControlState(True, 0, '', 0., conversation_id)
@@ -107,7 +108,7 @@ def probe_status(lab: Path, adapter_port: int, token: str, cli, received: dict, 
          has_permission_mode=bool(getattr(result.status, 'permission_mode', '')),
          has_im_task_status=bool(result.status and result.status.im_task_status), request_id=key)
     started = time.monotonic()
-    status, callback = request(adapter_port, '/feishu/callback', event(key, token, conversation_id))
+    status, callback = request(adapter_port, '/feishu/callback', event(key, token, conversation_id, feishu_actor))
     with changed:
         delivered = changed.wait_for(lambda: key in received, timeout=15)
         output = received.pop(key, '')
@@ -164,6 +165,12 @@ def run(args, gateway_port: int, callback_port: int) -> None:
     except PermissionError:
         emit(lab, 'egress_denied', transport='127.0.0.1:1')
     cfg = load_config(lab / CONFIG_NAME)
+    coverage = json.loads((lab / COVERAGE_NAME).read_text(encoding='utf-8'))
+    local_owner_id, feishu_owner_id = coverage['run_owner_ids']
+    feishu_identity = owner_identity_from_owner_id(feishu_owner_id)
+    if (local_owner_id != 'local/main' or feishu_identity.provider != 'feishu' or feishu_identity.owner_kind != 'user'
+            or feishu_owner_id != f'providers/feishu/users/{feishu_identity.owner_id}'):
+        raise ValueError('BENCH_COVERAGE_OWNER_BINDING_INVALID')
     workspace = owner
     command = [sys.executable, '-m', 'agent_py_agent', '--config', str(lab / CONFIG_NAME),
                'gateway', 'run', '--workspace-root', str(workspace)]
@@ -182,12 +189,12 @@ def run(args, gateway_port: int, callback_port: int) -> None:
             scoped_cfg = load_config(lab / CONFIG_NAME)
             scoped_cfg.my_agent_owner_provider = 'feishu'
             scoped_cfg.my_agent_owner_kind = 'user'
-            scoped_cfg.my_agent_owner_id = CALLBACK_USER
-            scoped_root = home / 'owners' / FEISHU_OWNER
+            scoped_cfg.my_agent_owner_id = feishu_identity.owner_id
+            scoped_root = home / 'owners' / feishu_owner_id
             scoped_agent = SimpleAgent(scoped_cfg, scoped_root, workspace_roots=[scoped_root], defer_mcp_connect=True)
-            if Path(scoped_agent.home_paths.owner_home_dir) != scoped_root:
+            if (Path(scoped_agent.home_paths.owner_home_dir) != scoped_root
+                    or scoped_agent.home_paths.owner_id != feishu_owner_id):
                 raise RuntimeError('飞书客户端 owner 与隔离副本不一致')
-            coverage = json.loads((lab / COVERAGE_NAME).read_text(encoding='utf-8'))
             probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight,
                   long_owner=args.long_owner, coverage=coverage)
         finally:
@@ -204,6 +211,7 @@ def run(args, gateway_port: int, callback_port: int) -> None:
 def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, preflight: bool,
           long_owner: str, coverage: dict) -> None:
     cfg = agent.config
+    feishu_actor = owner_identity_from_config(scoped_agent.config).owner_id
     overlap_policy = cfg.scheduler_interval_overlap_policy
     token = secrets.token_hex(16)
     manager = ChannelManager(cfg.gateway_port, delivery_state_dir=lab / 'feishu-delivery')
@@ -246,16 +254,18 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
             raise RuntimeError('本机飞书 webhook 握手失败')
         cid = 'oc_stage12_shared_status'
         thread_for(agent, 'chat', cid, 'local-agent')
-        thread_for(scoped_agent, 'feishu', cid, CALLBACK_USER)
+        thread_for(scoped_agent, 'feishu', cid, feishu_actor)
         emit(lab, 'wire_config', tui_owner=agent.home_paths.owner_id,
              feishu_owner=scoped_agent.home_paths.owner_id, conversation_id=cid,
              feishu='loopback webhook/adapter/Gateway/durable delivery/local sink', tui='normal control client',
              local_replay_verification_token=True, platform_login_exercised=False,
              scheduler_interval_overlap_policy=overlap_policy)
-        probe_status(lab, callback_port, token, client, got, changed, cid)
+        probe_status(lab, callback_port, token, client, got, changed, cid, feishu_actor)
         if rounds == 0 and not preflight:
             return
-        anchor = time.time() + (50 if preflight else 120)
+        window_start = time.time()
+        anchor = window_start + (50 if preflight else 120)
+        maintenance = [MaintenanceEvidence(lab, scope, window_start) for scope in (agent, scoped_agent)]
         local_jobs = schedule(agent, lab, anchor, 'chat', preflight=preflight, long_jobs=1 + (long_owner == 'chat'))
         feishu_jobs = schedule(scoped_agent, lab, anchor, 'feishu', preflight=preflight, long_jobs=1 + (long_owner == 'feishu'))
         if time.time() >= anchor:
@@ -273,8 +283,10 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
         skip_proofs = {}
         next_tool_probe = anchor + 30
         while time.time() < deadline:
+            for evidence in maintenance:
+                evidence.observe()
             try:
-                probe_status(lab, callback_port, token, client, got, changed, cid)
+                probe_status(lab, callback_port, token, client, got, changed, cid, feishu_actor)
             except (OSError, RuntimeError) as error:
                 status_failures += 1
                 emit(lab, 'foreground_probe_error', error_type=type(error).__name__)
@@ -299,16 +311,34 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
             observed_files=tuple(coverage['observed_workload_file_families'][scoped.home_paths.owner_id]),
         ) for scoped, jobs in scopes]
         logs = report_gateway_log(lab)
-        maintenance = [report_maintenance(lab, scoped, anchor - 120) for scoped in (agent, scoped_agent)]
-        storage_verified = all(lanes == EXPECTED_STORAGE_LANES for lanes in maintenance)
+        for evidence in maintenance:
+            evidence.observe()
+        maintenance_reports = {evidence.owner: evidence.report() for evidence in maintenance}
+        storage_verified = all(report['verified_lanes'] == EXPECTED_STORAGE_LANES
+                               for report in maintenance_reports.values())
+        physical = {owner: report['physical_reclamation'] for owner, report in maintenance_reports.items()}
+        input_eligible = coverage['eligible_for_full_gate']
+        eligible_for_full_gate = input_eligible and all(state == 'cycle_complete' for state in physical.values())
+        gate_blockers = dict(
+            input_coverage=[] if input_eligible else coverage['source_owner_pair_issues'] or ['input_coverage_incomplete'],
+            physical_reclamation={owner: state for owner, state in physical.items() if state != 'cycle_complete'},
+            logical_maintenance={owner: sorted(EXPECTED_STORAGE_LANES - report['verified_lanes'])
+                                 for owner, report in maintenance_reports.items()
+                                 if report['verified_lanes'] != EXPECTED_STORAGE_LANES},
+        )
         clean = (paused and not any(logs.values()) and not status_failures and bool(tool_probe_results)
                  and all(tool_probe_results) and all(not report['issue_counts'] for report in reports) and storage_verified)
         emit(lab, 'round_window_complete', count=rounds, preflight=preflight, clean=clean,
              status_failures=status_failures, storage_verified=storage_verified,
-             **coverage, full_gate_pass=bool(coverage['eligible_for_full_gate'] and clean),
+             local_events_physical_reclamation=physical, input_eligible_for_full_gate=input_eligible,
+             **{**coverage, 'eligible_for_full_gate': eligible_for_full_gate},
+             full_gate_pass=bool(eligible_for_full_gate and clean),
+             storage_gate_blockers=gate_blockers,
              successful_tool_samples=sum(tool_probe_results),
              tool_samples=len(tool_probe_results))
         if not clean:
             raise RuntimeError('真实周期验收存在缺失或失败，请检查 evidence.jsonl')
+        if input_eligible and not eligible_for_full_gate:
+            raise RuntimeError('BENCH_LOCAL_EVENTS_PHYSICAL_RECLAMATION_UNVERIFIED：原生物理回收义务未闭合，见 evidence.jsonl')
     finally:
         manager.stop_all()

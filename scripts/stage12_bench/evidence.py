@@ -2,6 +2,7 @@
 from __future__ import annotations
 
 import json
+import math
 import re
 import time
 from collections import Counter
@@ -9,15 +10,24 @@ from pathlib import Path
 
 from bench_stage12_real import emit
 
+from agent_py_agent.agent.common.nofollow_fs import read_bytes_snapshot_beneath
 from agent_py_agent.agent.scheduler.schedule import monitor_dispatch_after
+from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_owner_id
 
 LOG_MARKERS = (
     'SCHEDULER_TICK_HELD', 'GATEWAY_OWNER_RETIRE_SLOW', 'GATEWAY_BACKGROUND_TICK_SLOW',
 )
 MAX_CLAIM_DELAY_SECONDS = 20
-# 两侧都须实际处理与本轮大库对应的维护通道。
-EXPECTED_STORAGE_LANES = frozenset({'runtime_history', 'local_events', 'conversation_messages',
-                                    'session_task_payloads', 'subagents'})
+# 只使用领域通道实际提交的计数。items 包含目录发现、扫描等预算计量。
+APPLIED_STORAGE_FIELDS = {
+    'runtime_history': ('slimmed', 'deleted_events', 'deleted_llm_records', 'retired_tool_operations',
+                        'deleted_result_blobs', 'retired_task_trees', 'expired_tombstones', 'deleted_items'),
+    'local_events': ('deleted_items',),
+    'conversation_messages': ('deleted_items',),
+    'session_task_payloads': ('deleted_items',),
+    'subagents': ('deleted_items',),
+}
+EXPECTED_STORAGE_LANES = frozenset(APPLIED_STORAGE_FIELDS)
 
 
 def observe_skipped_slots(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], period: int,
@@ -185,43 +195,158 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
     return overview
 
 
-def report_maintenance(lab: Path, agent, window_start: float) -> set[str]:
-    owner = agent.home_paths.owner_id
-    marker = Path(agent.home_paths.owner_home_dir) / 'data/maintenance.json'
-    try:
-        receipt = json.loads(marker.read_text(encoding='utf-8'))
-        storage = receipt.get('storage_maintenance', {})
-        lanes = storage.get('lane_reports', {})
-        if not isinstance(lanes, dict):
-            raise ValueError('storage_maintenance.lane_reports')
-    except (OSError, ValueError, AttributeError) as error:
-        emit(lab, 'owner_maintenance', owner=owner, current=False, error_type=type(error).__name__)
-        return set()
-    epochs = (receipt.get('retention_decision_epoch'), storage.get('maintenance_epoch'), receipt.get('maintenance_epoch'))
-    attempts = (receipt.get('last_attempt_at'), receipt.get('last_applied_at'))
-    fresh = (receipt.get('schema_version') == 'owner-maintenance.v1'
-             and all(type(attempt) in (int, float) and attempt >= window_start for attempt in attempts)
-             and receipt.get('apply_outcome') == 'applied'
-             and not storage.get('deferred_reason') and not storage.get('errors')
-             and all(type(epoch) is int for epoch in epochs) and 0 < epochs[0] <= epochs[1] <= epochs[2])
-    verified = set()
-    expected = {}
-    for lane in sorted(EXPECTED_STORAGE_LANES):
-        report = lanes.get(lane, {})
-        if not isinstance(report, dict):
-            expected[lane] = dict(present=True, error='invalid_storage_lane_receipt')
-            continue
-        items = report.get('items')
-        deferred = report.get('deferred_reason')
-        errors = report.get('errors', [])
-        expected[lane] = dict(present=lane in lanes, items=items, deferred_reason=deferred, errors=errors)
-        if fresh and type(items) is int and items > 0 and not deferred and not errors:
-            verified.add(lane)
-    emit(lab, 'owner_maintenance', owner=owner, current=fresh, last_attempt_at=receipt.get('last_attempt_at'),
-         apply_outcome=receipt.get('apply_outcome'), lane_reports=sorted(lanes),
-         expected_lane_reports=expected, verified_lanes=sorted(verified),
-         unverified_lanes=sorted(EXPECTED_STORAGE_LANES - verified))
-    return verified
+class MaintenanceEvidence:
+    """从同一隔离 owner 维护文件采样，逐通道留存本代的实做证明。"""
+
+    def __init__(self, lab: Path, agent, window_start: float) -> None:
+        self.lab = lab
+        self.owner = agent.home_paths.owner_id
+        identity = owner_identity_from_owner_id(self.owner)
+        if self.owner != 'local/main' and self.owner != f'providers/feishu/users/{identity.owner_id}':
+            raise ValueError('BENCH_MAINTENANCE_OWNER_INVALID')
+        self.owner_parts = ('home', 'owners', *self.owner.split('/'))
+        if (agent.home_paths.root != lab / 'home'
+                or Path(agent.home_paths.owner_home_dir) != lab.joinpath(*self.owner_parts)):
+            raise ValueError('BENCH_MAINTENANCE_OWNER_PATH_MISMATCH')
+        self.window_start = window_start
+        self.parent_identity = None
+        self.epochs = (0, 0, 0)
+        self.generation = None
+        self.current = False
+        self.source_issue = None
+        self.read_issue = 'receipt_not_observed'
+        self.applied: dict[str, dict] = {}
+        self.failed: dict[str, str] = {}
+        self.offline_required = False
+        self.local_event_cycle = None
+        self.local_event_cycle_complete = False
+
+    def observe(self) -> None:
+        try:
+            leaf = read_bytes_snapshot_beneath(
+                self.lab, (*self.owner_parts, 'data', 'maintenance.json'),
+                max_bytes=1024 * 1024, require_dir_fd=True,
+            )
+            if leaf is None:
+                self._unverified('receipt_missing')
+                return
+            if self.parent_identity is not None and leaf.parents != self.parent_identity:
+                self._unverified('maintenance_owner_directory_changed', source=True)
+                return
+            self.parent_identity = leaf.parents
+            receipt = json.loads(leaf.content)
+            storage = receipt.get('storage_maintenance', {})
+            lanes = storage.get('lane_reports', {})
+            if not isinstance(lanes, dict):
+                raise ValueError('storage_maintenance.lane_reports')
+        except (OSError, ValueError, AttributeError) as error:
+            self._unverified('maintenance_receipt_unreadable', error_type=type(error).__name__)
+            return
+        if any(owner.get('owner_id', self.owner) != self.owner for owner in (receipt, storage)):
+            self._unverified('maintenance_receipt_owner_mismatch', source=True)
+            return
+        if (receipt.get('schema_version') != 'owner-maintenance.v1'
+                or any(type(row.get('schema_generation')) is not int or row['schema_generation'] != 1
+                       for row in (receipt, storage))):
+            self._unverified('maintenance_schema_generation_unverified', source=True)
+            return
+        observed = time.time()
+        started = storage.get('pass_started_at')
+        attempts = (receipt.get('last_attempt_at'), receipt.get('last_applied_at'), started, leaf.stat.st_mtime)
+        if any(type(mark) not in (int, float) or not math.isfinite(mark) or not self.window_start <= mark <= observed
+               for mark in attempts):
+            self._unverified('maintenance_receipt_outside_window')
+            return
+        epochs = (receipt.get('retention_decision_epoch'), storage.get('maintenance_epoch'),
+                  receipt.get('maintenance_epoch'))
+        if any(type(epoch) is not int for epoch in epochs) or not 0 < epochs[0] <= epochs[1] <= epochs[2]:
+            self._unverified('maintenance_epoch_unverified', source=True)
+            return
+        if any(current < prior for current, prior in zip(epochs, self.epochs)):
+            self._unverified('maintenance_epoch_regressed', source=True)
+            return
+        fingerprint = receipt.get('retention_policy_fingerprint')
+        generation = (started, epochs[0], fingerprint)
+        if self.generation is not None and started < self.generation[0]:
+            self._unverified('maintenance_pass_regressed', source=True)
+            return
+        observe_lanes = self.epochs[1] != epochs[1]
+        self.epochs = epochs
+        if generation != self.generation:
+            self.applied.clear()
+            self.local_event_cycle = None
+            self.local_event_cycle_complete = False
+            self.generation = generation
+        if (receipt.get('apply_outcome') != 'applied' or receipt.get('legal_hold')
+                or storage.get('deferred_reason') or storage.get('errors')):
+            self._unverified('owner_maintenance_not_applied', source=bool(storage.get('errors')),
+                             deferred_reason=storage.get('deferred_reason'),
+                             apply_outcome=receipt.get('apply_outcome'), errors=storage.get('errors'))
+            return
+        self.current = not self.source_issue
+        self.read_issue = None
+        if observe_lanes and self.current:
+            self._record_lanes(lanes, epochs)
+
+    def _unverified(self, issue, *, source=False, **details) -> None:
+        self.current = False
+        self.read_issue = issue
+        if source:
+            self.source_issue = issue
+        emit(self.lab, 'owner_maintenance_unverified', owner=self.owner, issue=issue, **details)
+
+    def _record_lanes(self, lanes, epochs) -> None:
+        for lane, fields in APPLIED_STORAGE_FIELDS.items():
+            if lane not in lanes:
+                continue
+            report = lanes[lane]
+            if not isinstance(report, dict):
+                self.failed[lane] = 'invalid_storage_lane_receipt'
+                continue
+            counts = {key: report.get(key, 0) for key in fields}
+            counter_valid = all(type(count) is int and count >= 0 for count in counts.values())
+            deferred = report.get('deferred_reason')
+            tolerated = (None, '', 'budget_exhausted')
+            if lane == 'local_events':
+                skipped = report.get('skipped', {})
+                offline = (deferred == 'offline_vacuum_required'
+                           and isinstance(skipped, dict) and type(skipped.get('vacuum_deferred')) is int
+                           and skipped['vacuum_deferred'] == 1 and type(report.get('freed_bytes')) is int
+                           and report['freed_bytes'] == 0)
+                self.offline_required |= offline
+                tolerated += ('below_threshold',)
+                if offline:
+                    tolerated += ('offline_vacuum_required',)
+                cycle = report.get('cycle_generation')
+                if type(cycle) is int and cycle >= 0 and not report.get('errors') and deferred in tolerated:
+                    if self.local_event_cycle is not None and cycle < self.local_event_cycle:
+                        self.failed[lane] = 'local_event_cycle_regressed'
+                    if (report.get('complete') is True and self.local_event_cycle is not None
+                            and cycle == self.local_event_cycle + 1):
+                        self.local_event_cycle_complete = True
+                    self.local_event_cycle = cycle
+            emit(self.lab, 'owner_maintenance_lane_slice', owner=self.owner, lane=lane, maintenance_epoch=epochs[1],
+                 retention_decision_epoch=epochs[0], pass_started_at=self.generation[0],
+                 items=report.get('items'), applied_counts=counts, complete=report.get('complete'),
+                 deferred_reason=deferred, errors=report.get('errors'), cycle_generation=report.get('cycle_generation'))
+            if report.get('errors') or deferred not in tolerated or not counter_valid:
+                self.failed[lane] = deferred or ('storage_lane_errors' if report.get('errors')
+                                                 else 'invalid_applied_storage_count')
+            elif any(counts.values()):
+                self.applied[lane] = dict(maintenance_epoch=epochs[1], counts=counts)
+
+    def report(self) -> dict:
+        verified = set(self.applied) - self.failed.keys() if self.current else set()
+        physical = 'unverified'
+        if self.offline_required:
+            physical = 'offline_vacuum_required'
+        elif 'local_events' in verified and self.local_event_cycle_complete:
+            physical = 'cycle_complete'
+        emit(self.lab, 'owner_maintenance', owner=self.owner, current=self.current, maintenance_epoch=self.epochs[1],
+             verified_lanes=sorted(verified), unverified_lanes=sorted(EXPECTED_STORAGE_LANES - verified),
+             applied_lane_proofs=self.applied, failed_lanes=self.failed, issue=self.source_issue or self.read_issue,
+             physical_reclamation=physical)
+        return dict(verified_lanes=verified, physical_reclamation=physical)
 
 
 def report_gateway_log(lab: Path) -> dict[str, int]:

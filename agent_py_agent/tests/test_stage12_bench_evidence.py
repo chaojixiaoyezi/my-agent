@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import json
+import os
+import time
 from collections import Counter
 from importlib import import_module
 from pathlib import Path
@@ -81,47 +83,139 @@ def test_skip_uses_terminal_transaction_watermark_before_misfire(harness, tmp_pa
     assert not proofs
 
 
-@pytest.mark.parametrize("blocked", [{"items": 0}, {"items": 10, "deferred_reason": "busy"}])
-def test_maintenance_requires_each_owner_to_report_real_work_in_expected_lanes(harness, tmp_path, blocked):
-    bench, evidence = harness
-    for owner in bench.OWNERS:
-        home = tmp_path / owner
-        marker = home / "data/maintenance.json"
-        marker.parent.mkdir(parents=True)
-        lanes = {lane: {"items": 12} for lane in evidence.EXPECTED_STORAGE_LANES}
-        if owner == bench.FEISHU_OWNER:
-            lanes["local_events"] = blocked
+def owner_maintenance_fixture(evidence, lab, owner):
+    if not hasattr(os, "O_NOFOLLOW"):
+        pytest.skip("维护采样需要原生 no-follow 目录句柄")
+    home = lab / "home"
+    owner_home = home / "owners" / owner
+    marker = owner_home / "data/maintenance.json"
+    marker.parent.mkdir(parents=True)
+    agent = SimpleNamespace(home_paths=SimpleNamespace(root=home, owner_id=owner, owner_home_dir=owner_home))
+    started = time.time() - 30
+    observer = evidence.MaintenanceEvidence(lab, agent, started - 30)
+
+    def publish(epoch, lanes, *, decision=1, owner_id=owner, aged_at=None, pass_started=None):
         marker.write_text(json.dumps(dict(
-            schema_version="owner-maintenance.v1", last_attempt_at=12000, last_applied_at=12000,
-            apply_outcome="applied", retention_decision_epoch=5, maintenance_epoch=7,
-            storage_maintenance={"maintenance_epoch": 6, "lane_reports": lanes},
+            schema_version="owner-maintenance.v1", schema_generation=1,
+            last_attempt_at=started if aged_at is None else aged_at, last_applied_at=started, apply_outcome="applied",
+            retention_decision_epoch=decision, maintenance_epoch=epoch, owner_id=owner_id,
+            storage_maintenance=dict(schema_generation=1, maintenance_epoch=epoch, lane_reports=lanes,
+                                     pass_started_at=started if pass_started is None else pass_started),
         )))
-        agent = SimpleNamespace(home_paths=SimpleNamespace(owner_id=owner, owner_home_dir=home))
-        expected = evidence.EXPECTED_STORAGE_LANES
-        if owner == bench.FEISHU_OWNER:
-            expected = expected - {"local_events"}
-        assert evidence.report_maintenance(tmp_path, agent, 11000) == expected
+        observer.observe()
+
+    return observer, publish
 
 
-def test_missing_family_in_either_clone_revokes_full_eligibility(harness, tmp_path, monkeypatch):
+@pytest.mark.parametrize("blocked", [
+    {"items": 100, "deleted_items": 0},
+    {"items": 10, "deleted_items": 4, "deferred_reason": "busy"},
+    {"items": 10, "deleted_items": 4, "errors": [{"code": "WRITE_FAILED"}]},
+    {"items": 10, "deleted_items": 4, "deferred_reason": "offline_vacuum_required"},
+    {"items": 10, "deleted_items": 0, "deferred_reason": "offline_vacuum_required",
+     "freed_bytes": 0, "skipped": {"vacuum_deferred": 1}},
+])
+def test_maintenance_discovery_busy_errors_or_untyped_deferral_do_not_prove_work(harness, tmp_path, blocked):
+    bench, evidence = harness
+    tui, tui_publish = owner_maintenance_fixture(evidence, tmp_path, bench.OWNERS[0])
+    feishu, feishu_publish = owner_maintenance_fixture(evidence, tmp_path, bench.FEISHU_OWNER)
+    tui_publish(5, {"local_events": {"deleted_items": 16, "cycle_generation": 3}})
+    feishu_publish(5, {"local_events": blocked})
+    assert tui.report()["verified_lanes"] == {"local_events"}
+    assert feishu.report()["verified_lanes"] == set()
+
+
+def test_maintenance_preserves_committed_slices_and_reports_separate_offline_obligation(harness, tmp_path):
+    bench, evidence = harness
+    observer, publish = owner_maintenance_fixture(evidence, tmp_path, bench.OWNERS[0])
+    publish(5, {"runtime_history": {"slimmed": 3}, "session_task_payloads": {"deleted_items": 1}})
+    publish(6, {"conversation_messages": {"deleted_items": 2}, "subagents": {"deleted_items": 1}})
+    publish(7, {"local_events": {"items": 1, "deleted_items": 16, "cycle_generation": 2,
+                                  "complete": False, "deferred_reason": "budget_exhausted"}})
+    publish(8, {"local_events": {"items": 1, "deleted_items": 0, "cycle_generation": 2,
+                                  "complete": False, "deferred_reason": "offline_vacuum_required",
+                                  "skipped": {"vacuum_deferred": 1}, "freed_bytes": 0}})
+    publish(9, {})
+    assert observer.report() == {"verified_lanes": evidence.EXPECTED_STORAGE_LANES,
+                                 "physical_reclamation": "offline_vacuum_required"}
+
+
+def test_maintenance_physical_cycle_requires_native_boundary_in_observed_generation(harness, tmp_path):
+    bench, evidence = harness
+    observer, publish = owner_maintenance_fixture(evidence, tmp_path, bench.OWNERS[0])
+    publish(5, {"local_events": {"deleted_items": 16, "cycle_generation": 0}})
+    assert observer.report()["physical_reclamation"] == "unverified"
+    publish(6, {"local_events": {"deleted_items": 0, "cycle_generation": 1, "complete": True}})
+    assert observer.report()["physical_reclamation"] == "cycle_complete"
+    publish(7, {"local_events": {"deleted_items": 1, "cycle_generation": 1}}, decision=7)
+    assert observer.report()["physical_reclamation"] == "unverified"
+
+
+def test_maintenance_new_generation_foreign_receipt_and_stale_epochs_cannot_supplement_proofs(harness, tmp_path):
+    bench, evidence = harness
+    observer, publish = owner_maintenance_fixture(evidence, tmp_path, bench.OWNERS[0])
+    publish(6, {"runtime_history": {"deleted_events": 12}})
+    publish(7, {"local_events": {"deleted_items": 1}}, decision=7)
+    assert observer.report()["verified_lanes"] == {"local_events"}
+    publish(8, {"runtime_history": {"deleted_events": 12}}, decision=7, aged_at=1)
+    assert observer.report()["verified_lanes"] == set()
+    publish(6, {"runtime_history": {"deleted_events": 12}})
+    assert observer.report()["verified_lanes"] == set()
+    publish(9, {"runtime_history": {"deleted_events": 12}}, decision=7, owner_id=bench.FEISHU_OWNER)
+    assert observer.report()["verified_lanes"] == set()
+    assert observer.source_issue == "maintenance_receipt_owner_mismatch"
+
+
+def test_maintenance_refuses_linked_foreign_root(harness, tmp_path):
+    bench, evidence = harness
+    observer, _ = owner_maintenance_fixture(evidence, tmp_path, bench.OWNERS[0])
+    _, publish = owner_maintenance_fixture(evidence, tmp_path, bench.FEISHU_OWNER)
+    publish(5, {"local_events": {"deleted_items": 16}})
+    root = tmp_path / "home/owners"
+    (root / "local/main").rename(root / "local/other")
+    (root / "local/main").symlink_to(root / bench.FEISHU_OWNER, target_is_directory=True)
+    observer.observe()
+    assert observer.report()["verified_lanes"] == set()
+
+
+def test_missing_source_family_in_either_owner_revokes_full_eligibility(harness, tmp_path, monkeypatch):
     bench, _ = harness
+    monkeypatch.setattr(bench, "LAB_ROOT", tmp_path)
+    owners = bench.OWNERS
+    source, feishu_source = (tmp_path / "owners" / owner for owner in owners)
     required = set(bench.DATA) - {"runtime.db-wal"}
     for workspace in ("one", "two"):
         root = f"workspace/runtime/workspaces/{workspace}"
         required.update({f"{root}/local_store/local.db", f"{root}/local_store/files", f"{root}/conversations"})
-    for path in required:
-        (tmp_path / path).mkdir(parents=True, exist_ok=True)
-    for db in tmp_path.glob("workspace/runtime/workspaces/*/local_store/local.db"):
-        db.rmdir()
-        db.touch()
-    monkeypatch.setattr(bench, "source_coverage", lambda _: (
-        {"verified": True, "scale": 1}, {Path(path) for path in required},
-    ))
-    snapshots = {owner: sorted(required) for owner in bench.OWNERS}
-    report = bench.coverage_plan(tmp_path, snapshots, preflight=False, rounds=2, deferred=())
+    for owner_root in (source, feishu_source):
+        for path in required:
+            if path.endswith("/local.db"):
+                target = owner_root / path
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.touch()
+            else:
+                (owner_root / path).mkdir(parents=True, exist_ok=True)
+    manifest = tmp_path / "prod-scale-manifest.json"
+    payload = dict(schema="prod_scale_sealed_capture.v1", status="published", scale=1, omitted_family_paths=[],
+                   owners=[f"owners/{owner}" for owner in owners],
+                   shards=[dict(path=f"owners/{owner}/{path}", logical_bytes=1) for owner in owners for path in required])
+    manifest.write_text(json.dumps(payload))
+    snapshots = {owner: sorted(required) for owner in owners}
+    kwargs = dict(preflight=False, rounds=2, deferred=())
+    report = bench.coverage_plan(source, snapshots, **kwargs)
+    assert not report["eligible_for_full_gate"]
+    report = bench.coverage_plan(source, snapshots, feishu_source=feishu_source, **kwargs)
     assert report["eligible_for_full_gate"]
+    assert report["source_provenance"][bench.FEISHU_OWNER]["scope"] == f"owners/{bench.FEISHU_OWNER}"
+    assert report["independent_source_owners_verified"]
+    expected = report["source_provenance"]
+    manifest.write_text(json.dumps(payload, indent=2))
+    report = bench.coverage_plan(source, snapshots, feishu_source=feishu_source, expected_provenance=expected, **kwargs)
+    assert not report["eligible_for_full_gate"]
+    assert report["source_owner_pair_issues"] == ["source_manifest_changed_during_cloning"]
+
     snapshots[bench.FEISHU_OWNER].remove("runs")
-    report = bench.coverage_plan(tmp_path, snapshots, preflight=False, rounds=2, deferred=())
+    report = bench.coverage_plan(source, snapshots, feishu_source=feishu_source, **kwargs)
     assert not report["eligible_for_full_gate"]
     assert report["missing_cloned_families"][bench.FEISHU_OWNER] == ["runs"]
     assert "runs" in report["observed_workload_file_families"]["local/main"]
