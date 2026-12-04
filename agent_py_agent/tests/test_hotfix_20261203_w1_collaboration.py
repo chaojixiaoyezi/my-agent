@@ -1,6 +1,8 @@
 from __future__ import annotations
 
+import logging
 import time
+from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
 
 from agent_py_agent.agent.collaboration import (
@@ -146,3 +148,61 @@ def test_new_evidence_cannot_be_hidden_by_an_older_check_result(tmp_path, monkey
         assert coordinator.tick(now=3.0) == []
 
     assert [decision.case_id for decision in coordinator.tick(now=4.0)] == [case.case_id]
+
+
+def test_case_tick_reads_committed_page_while_publisher_holds_history_gate(tmp_path, caplog):
+    store, conversation, thread_id = _stores(tmp_path)
+    case = _case(store, thread_id)
+    coordinator = CollaborationCoordinator(store=store, conversation_store=conversation)
+    assert coordinator.tick(now=3.0) == []
+    index = store.history_index
+    caplog.clear()
+    with ThreadPoolExecutor(1) as pool, index.connect() as publisher:
+        assert publisher.execute("PRAGMA journal_mode").fetchone() == ("delete",)
+        publisher.execute("BEGIN IMMEDIATE")
+        publisher.execute("UPDATE cases SET status='closed' WHERE case_id=?", (case.case_id,))
+        page = pool.submit(index.tick_page, now=4.0, limits=(1, 2), limit=16,
+                           deadline=time.monotonic() + 0.5).result(timeout=2)
+        _cursor, rows, partial, dirty = page
+        assert [row[1] for row in rows] == [case.case_id]
+        assert not partial and not dirty and not rows[0][-1]
+        with caplog.at_level(logging.WARNING, logger=coordinator_module.__name__):
+            assert pool.submit(coordinator.tick, now=4.0).result(timeout=2) == []
+        assert not caplog.records
+        publisher.rollback()
+
+    assert store.load_case(case.case_id).status == "open"
+
+
+def test_case_tick_keeps_exclusive_sqlite_failure_visible(tmp_path, caplog):
+    store, conversation, thread_id = _stores(tmp_path)
+    case = _case(store, thread_id)
+    coordinator = CollaborationCoordinator(store=store, conversation_store=conversation)
+    caplog.clear()
+    with ThreadPoolExecutor(1) as pool, store.history_index.connect() as publisher:
+        publisher.execute("BEGIN EXCLUSIVE")
+        assert pool.submit(coordinator.tick, now=3.0).result(timeout=2) == []
+        publisher.rollback()
+
+    assert any("COLLABORATION_INDEX_UNAVAILABLE" in event.message for event in caplog.records)
+    assert store.load_case(case.case_id).status == "open"
+
+
+def test_missing_case_tick_index_starts_original_canonical_rebuild(tmp_path):
+    store, conversation, thread_id = _stores(tmp_path)
+    case = _case(store, thread_id)
+    index = store.history_index
+    source = store._case_path(case.case_id)
+    original = source.read_bytes()
+    index.path.unlink()
+
+    assert CollaborationCoordinator(store=store, conversation_store=conversation).tick(now=3.0) == []
+    worker = store._history_worker
+    assert worker is not None
+    worker.join(timeout=5)
+    assert not worker.is_alive()
+    assert store._history_maintenance_report["complete"]
+    assert source.read_bytes() == original
+    _, rows, partial, dirty = index.tick_page(now=3.0, limits=(1, 2), limit=32, deadline=time.monotonic() + 1)
+    assert [row[1] for row in rows] == [case.case_id]
+    assert not partial and not dirty

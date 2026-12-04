@@ -1256,7 +1256,8 @@ def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failure
             if should_stop():
                 summary["yielded"] = True
                 break
-        if not time_expired() and (paths.root / "projection_state" / "recovery_pending.sqlite3").is_file():
+        # 只有完成回执投影读页后才统计该页所在的域。终态车道可能刚创建共享库，文件存在不代表 schema 已提交。
+        if not time_expired() and _receipt_page_versions.get() is not None:
             try:
                 with segment_stage("quarantine"):
                     summary["quarantined"] += RecoveryPendingIndex(paths.root, blocking=False, deadline=deadline).quarantined_count("receipt")

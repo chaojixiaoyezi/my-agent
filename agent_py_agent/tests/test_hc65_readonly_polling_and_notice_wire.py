@@ -400,16 +400,15 @@ def test_recovery_directory_page_uses_shared_native_cursor(tmp_path):
 
 @pytest.mark.parametrize("stage", ["discovery", "quarantine_count"])
 def test_reconcile_defers_projection_contention_without_hiding_corruption(tmp_path, monkeypatch, stage):
-    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
-    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from test_gateway_input_delivery import _receipts
 
-    paths = gateway_paths_from_root(tmp_path)
-    index = recovery.RecoveryPendingIndex(tmp_path)
-    index.begin("receipt", "existing")
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+
+    paths = _receipts(tmp_path, ["queued"])
+    index = recovery.RecoveryPendingIndex(paths.root)
     if stage == "discovery":
         target, method = delivery, "_reconcile_receipt_paths"
     else:
-        monkeypatch.setattr(delivery, "_reconcile_receipt_paths", lambda *args, **kwargs: ())
         target, method = recovery.RecoveryPendingIndex, "quarantined_count"
 
     for retryable in (True, False):
@@ -434,4 +433,35 @@ def test_reconcile_defers_projection_contention_without_hiding_corruption(tmp_pa
             assert summary["last_error"]["reason"] == reason
             with pytest.raises(delivery.GatewayInputReconcileUnsettledError, match=reason):
                 delivery.raise_if_input_reconcile_unsettled(summary)
-    assert index.page("receipt")[0][0] == "existing"
+    assert index.page("receipt")[0][0] == "receipt-000"
+
+
+def test_cold_receipt_reconcile_can_overlap_terminal_projection_birth(tmp_path):
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+
+    paths = gateway_paths_from_root(tmp_path)
+    index = recovery.RecoveryPendingIndex(paths.root)
+    with ThreadPoolExecutor(1) as pool, recovery.private_projection_connection(index.path) as db:
+        assert index.path.is_file()
+        assert db.execute("PRAGMA user_version").fetchone() == (0,)
+        assert not (paths.root / "input_receipts").exists()
+        summary = pool.submit(reconcile_gateway_input_receipts, paths, object()).result(timeout=5)
+        delivery.raise_if_input_reconcile_unsettled(summary)
+        assert summary["checked"] == summary["quarantined"] == summary["deferred_busy"] == 0
+        assert not summary["yielded"]
+        assert db.execute("PRAGMA user_version").fetchone() == (0,)
+
+    terminal = index.begin("terminal", "first-terminal")
+    assert index.page("terminal") == (("first-terminal", terminal),)
+    receipt_dir = paths.root / "input_receipts"
+    receipt_dir.mkdir()
+    receipt = receipt_dir / "bad-receipt.json"
+    receipt.write_text("{}", encoding="utf-8")
+    index.refresh("receipt", receipt_dir)
+    ((key, version),) = index.page("receipt")
+    assert index.quarantine("receipt", key, version, recovery.projection_file_stamp(receipt))
+    settled = reconcile_gateway_input_receipts(paths, object())
+    delivery.raise_if_input_reconcile_unsettled(settled)
+    assert settled["quarantined"] == 1
+    assert index.quarantined_page("receipt") == ((key, version),)

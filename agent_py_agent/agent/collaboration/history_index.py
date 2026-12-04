@@ -12,13 +12,14 @@ from pathlib import Path
 from sqlite3 import OperationalError
 
 from ..common import nofollow_fs
-from ..common.json_io import locked_json_path, path_thread_lock
+from ..common.json_io import check_io_deadline, locked_json_path
 from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
-    open_private_lock_beneath,
     open_readonly_file_beneath,
 )
+from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+from ..io.sqlite_scope import ensure_private_sqlite_birth
 from .identity import agent_identity_keys
 from .models import AGENT_CAPABILITY_STATUS_AVAILABLE, AgentCapability
 from .request_status import is_blocked_request_status, is_declined_request_status
@@ -150,34 +151,21 @@ class CollaborationHistoryIndex:
 
     @contextmanager
     def _read_handoffs(self):
-        # 只读连接不参与修复，不创建锁文件，忙立即报告覆盖不可用。
-        # SQLite 的 POSIX 文件锁与同进程额外 FD 共存，沿用写侧线程门防止并行 close。
-        from ..io.sqlite_pool import open_budgeted_sqlite
-        handle = path_thread_lock(self.root / ".history-access")
-        if not handle.lock.acquire(blocking=False):
-            raise HandoffCoverageError("索引正提交")
         try:
-            with ExitStack() as resources:
-                if nofollow_fs._supports_dir_fd():
-                    root = open_directory_beneath(self.root, (), require_dir_fd=True)
-                    resources.callback(os.close, root)
-                    opened = open_readonly_file_beneath(self.root, (self.path.name,))
-                    resources.callback(os.close, opened)
-                else:
-                    root = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
-                    opened = self.path.lstat()
-                pinned = [(self.path, opened)]
-                _verify_files(self.root, root, pinned)
-                uri = self.path.absolute().as_uri() + "?mode=ro"
-                db = open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)
-                resources.callback(db.close)
-                db.execute("BEGIN")
+            with self._read_snapshot(blocking=False) as db:
                 yield db
-                _verify_files(self.root, root, pinned)
         except (OSError, sqlite3.Error, ValueError) as exc:
             raise HandoffCoverageError(f"索引读取失败（{type(exc).__name__}）") from exc
-        finally:
-            handle.lock.release()
+
+    @contextmanager
+    def _read_snapshot(self, *, blocking=True, deadline=None):
+        self._sqlite_files()
+        # 预算限制等待；本页 SQL 已完成时仍核验快照，调用方按同一截止决定是否处理该页。
+        timeout = 5 if deadline is None else max(0, deadline - time.monotonic())
+        with readonly_sqlite_connection(self.path, blocking=blocking, timeout=timeout) as db:
+            db.execute("BEGIN")
+            yield db
+            self._sqlite_files()
 
     def mark_handoff_dirty(self, case_id):
         with self.connect() as db:
@@ -263,84 +251,74 @@ class CollaborationHistoryIndex:
         next_key = rows[limit - 1][:2] if len(rows) > limit else None
         return payloads, count[0] if count else 0, next_key
 
-    # LLM: 原no-follow及访问锁不变；重装种子先提交，随后业务BEGIN和回滚不影响初始化。
-    # 函数用途: 提供一次原子事务，拒绝索引、sidecar 或父目录身份被替换。
     @contextmanager
     def connect(self, *, deadline=None, blocking=True):
+        """写者沿原独占门，SQLite 文件只由 SQLite 持有句柄。"""
         from ..io.sqlite_pool import open_budgeted_sqlite
-        timeout = 5 if blocking else 0
-        if deadline is not None:
-            timeout = max(0, deadline - time.monotonic())
-        with locked_json_path(self.root / ".history-access", blocking=blocking, deadline_s=deadline):
-            if not nofollow_fs._supports_dir_fd():
-                with self._connect_portable(timeout=timeout) as db:
-                    yield db
-                return
-            with ExitStack() as resources:
+        with locked_json_path(self.root / ".history-access", blocking=blocking, deadline_s=deadline), ExitStack() as resources:
+            root_fd = None
+            if nofollow_fs._supports_dir_fd():
                 root_fd = open_directory_beneath(self.root, (), require_dir_fd=True)
                 resources.callback(os.close, root_fd)
-                pinned = []
-                for suffix in ("-journal", "-wal", "-shm", ""):
-                    path = Path(str(self.path) + suffix)
-                    try:
-                        path.lstat()
-                    except FileNotFoundError:
-                        if suffix:
-                            continue
-                    descriptor = open_private_lock_beneath(self.root, (path.name,))
-                    resources.callback(os.close, descriptor)
-                    os.fchmod(descriptor, 0o600)
-                    pinned.append((path, descriptor))
-                _verify_files(self.root, root_fd, pinned)
-                db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
-                try:
-                    db.execute("PRAGMA foreign_keys=ON")
-                    _verify_files(self.root, root_fd, pinned)
-                    with db:
-                        if self._ensure_schema(db):
-                            _verify_files(self.root, root_fd, pinned)
-                            db.commit()
-                            logger.warning("SQLITE_SCHEMA_REINSTALLED store=collaboration_history path=%s", self.path)
-                        yield db
-                        _verify_files(self.root, root_fd, pinned)
-                finally:
-                    db.close()
+                root_info = os.fstat(root_fd)
+            else:
+                root_info = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
+            ensure_private_sqlite_birth(self.path, parent_fd=root_fd)
+            pinned = self._sqlite_files(root_fd=root_fd, tighten=True)
 
-    # LLM: 便携路径仅POSIX收紧权限并先关闭种子FD；重装先提交，避免业务BEGIN嵌套和回滚撤销种子。
-    # 函数用途: 为无dir_fd平台保留外键、提交、回滚与连接关闭合同。
-    @contextmanager
-    def _connect_portable(self, *, timeout):
-        from ..io.sqlite_pool import open_budgeted_sqlite
-        root_info = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
-        pinned = []
-        for suffix in ("-journal", "-wal", "-shm", ""):
-            path = Path(str(self.path) + suffix)
-            try:
-                path.lstat()
-            except FileNotFoundError:
-                if suffix:
-                    continue
-            descriptor = open_private_lock_beneath(self.root, (path.name,))
-            try:
-                if os.name != "nt" and hasattr(os, "fchmod"):
-                    os.fchmod(descriptor, 0o600)
-                pinned.append((path, os.fstat(descriptor)))
-            finally:
-                os.close(descriptor)
-        _verify_files(self.root, root_info, pinned)
-        db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
-        try:
+            def verify():
+                current_root = (self.root.lstat() if root_fd is not None else
+                                nofollow_fs._portable_directory(self.root, (), create=False).lstat())
+                if not stat.S_ISDIR(current_root.st_mode) or not os.path.samestat(root_info, current_root):
+                    raise OSError("collaboration SQLite directory identity changed")
+                current = self._sqlite_files()
+                if any(not os.path.samestat(info, current[name]) for name, info in pinned.items() if name in current):
+                    raise OSError("collaboration SQLite file identity changed")
+
+            verify()
+            check_io_deadline(deadline)
+            timeout = 5 if blocking else 0
+            if deadline is not None:
+                timeout = max(0, deadline - time.monotonic())
+            db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
+            resources.callback(db.close)
             db.execute("PRAGMA foreign_keys=ON")
-            _verify_files(self.root, root_info, pinned)
+            verify()
             with db:
                 if self._ensure_schema(db):
-                    _verify_files(self.root, root_info, pinned)
+                    verify()
                     db.commit()
                     logger.warning("SQLITE_SCHEMA_REINSTALLED store=collaboration_history path=%s", self.path)
                 yield db
-                _verify_files(self.root, root_info, pinned)
-        finally:
-            db.close()
+                verify()
+
+    def _sqlite_files(self, *, root_fd=None, tighten=False):
+        # POSIX 上另开再关闭主库或侧车可能释放进程内 SQLite 记录锁，权限修复也只走元数据。
+        files = {}
+        for suffix in ("", "-journal", "-wal", "-shm"):
+            leaf = self.path.name + suffix
+            path = self.root / leaf if root_fd is None else leaf
+            options = {} if root_fd is None else {"dir_fd": root_fd}
+            try:
+                info = os.stat(path, follow_symlinks=False, **options)
+            except FileNotFoundError:
+                if suffix:
+                    continue
+                raise
+            if suffix == "-journal" and stat.S_ISREG(info.st_mode) and info.st_nlink == 0:
+                continue
+            if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                    or getattr(info, "st_file_attributes", 0) & 0x400):
+                raise OSError("collaboration SQLite must be a regular single-link file")
+            if os.name != "nt" and info.st_mode & 0o077:
+                if not tighten:
+                    raise PermissionError("collaboration SQLite file requires mode 0600")
+                os.chmod(path, 0o600, follow_symlinks=False, **options)
+                private = os.stat(path, follow_symlinks=False, **options)
+                if not os.path.samestat(info, private) or private.st_mode & 0o077:
+                    raise PermissionError("collaboration SQLite file changed during permission repair")
+            files[leaf] = info
+        return files
 
     # LLM: 原子更新一个身份及活跃投影；legacy 可恢复 retired 身份，但不能覆盖 native 的后来登记。
     # 函数用途: 按精确 agent_id 登记能力，并同步独立活跃投影。
@@ -449,23 +427,35 @@ class CollaborationHistoryIndex:
             return row[0] if row else None
 
     def tick_page(self, *, now, limits, limit, deadline):
-        """按持久游标读取固定数量的开放 case，不读取规范正文。"""
-        with self.connect(deadline=deadline) as db:
-            cursor = db.execute("SELECT value FROM meta WHERE key='case_tick_cursor'").fetchone()
-            after = tuple(json.loads(cursor[0])) if cursor and cursor[0] != "null" else None
-            boundary = "AND (c.created,c.case_id)>(?,?)" if after is not None else ""
-            rows = db.execute(
-                "SELECT c.created,c.case_id,f.signature,d.case_id IS NOT NULL,"
-                "t.case_id IS NULL OR t.urgent_min!=? OR t.normal_min!=? OR (t.next_due IS NOT NULL AND t.next_due<=?) "
-                "FROM cases c INDEXED BY cases_tick_order "
-                "LEFT JOIN case_files f ON f.case_id=c.case_id "
-                "LEFT JOIN dirty d ON d.case_id=c.case_id "
-                "LEFT JOIN case_tick_checks t ON t.case_id=c.case_id "
-                f"WHERE c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
-                (*limits, now, *(after or ()), limit),
-            ).fetchall()
-            partial = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone() != ("1",)
-            dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
+        """在同一 SQLite 只读事务中扫描固定页，未安装索引时保持覆盖未完成。"""
+        try:
+            with self._read_snapshot(deadline=deadline) as db:
+                if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'").fetchone():
+                    return None, (), True, False
+                return self._tick_page_from_snapshot(db, now=now, limits=limits, limit=limit)
+        except FileNotFoundError:
+            return None, (), True, False
+        except ProjectionReadUnavailableError as exc:
+            if exc.reason == "projection_file_missing":
+                return None, (), True, False
+            raise
+
+    def _tick_page_from_snapshot(self, db, *, now, limits, limit):
+        cursor = db.execute("SELECT value FROM meta WHERE key='case_tick_cursor'").fetchone()
+        after = tuple(json.loads(cursor[0])) if cursor and cursor[0] != "null" else None
+        boundary = "AND (c.created,c.case_id)>(?,?)" if after is not None else ""
+        rows = db.execute(
+            "SELECT c.created,c.case_id,f.signature,d.case_id IS NOT NULL,"
+            "t.case_id IS NULL OR t.urgent_min!=? OR t.normal_min!=? OR (t.next_due IS NOT NULL AND t.next_due<=?) "
+            "FROM cases c INDEXED BY cases_tick_order "
+            "LEFT JOIN case_files f ON f.case_id=c.case_id "
+            "LEFT JOIN dirty d ON d.case_id=c.case_id "
+            "LEFT JOIN case_tick_checks t ON t.case_id=c.case_id "
+            f"WHERE c.status='open' {boundary} ORDER BY c.created,c.case_id LIMIT ?",
+            (*limits, now, *(after or ()), limit),
+        ).fetchall()
+        partial = db.execute("SELECT value FROM meta WHERE key='cases_complete'").fetchone() != ("1",)
+        dirty = db.execute("SELECT 1 FROM dirty LIMIT 1").fetchone() is not None
         return cursor, rows, partial, dirty
 
     def save_tick_progress(self, *, previous, cursor, checks, limits):
@@ -693,63 +683,6 @@ def file_signature(path):
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise ValueError("collaboration source must be a regular single-link file")
     return _encode([info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns])
-
-
-# LLM: SQLite 路径需匹配 no-follow 预检 FD；缺 sidecar 允许正常提交删除，出现时仍须私有普通单链接。
-# 函数用途: 复核目录、数据库和 journal/WAL 的身份与私有权限。
-def _verify_files(root, root_fd, pinned):
-    if not nofollow_fs._supports_dir_fd():
-        _verify_portable_files(root, root_fd, pinned)
-        return
-    current, opened = root.lstat(), os.fstat(root_fd)
-    if not stat.S_ISDIR(current.st_mode) or (current.st_dev, current.st_ino) != (opened.st_dev, opened.st_ino):
-        raise OSError("collaboration SQLite directory identity changed")
-    main = pinned[-1][0]
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        path = Path(str(main) + suffix)
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if suffix:
-                continue
-            raise
-        if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or stat.S_IMODE(info.st_mode) & 0o077:
-            raise OSError("collaboration SQLite must be a private regular single-link file")
-    for path, descriptor in pinned:
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if path != main:
-                continue
-            raise
-        opened = os.fstat(descriptor)
-        if (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
-            raise OSError("collaboration SQLite file identity changed")
-
-
-# LLM: 便携路径保留普通单链接、reparse及目录/文件身份检查；仅POSIX且有fchmod时核权限位。
-# 函数用途: 不持外部SQLite文件FD地复核主库和正常增删的sidecar。
-def _verify_portable_files(root, root_info, pinned):
-    current = nofollow_fs._portable_directory(root, (), create=False).lstat()
-    if ((current.st_dev, current.st_ino) != (root_info.st_dev, root_info.st_ino)
-            or getattr(current, "st_file_attributes", 0) & 0x400):
-        raise OSError("collaboration SQLite directory identity changed")
-    main, identities = pinned[-1][0], dict(pinned)
-    for suffix in ("", "-journal", "-wal", "-shm"):
-        path = Path(str(main) + suffix)
-        try:
-            info = path.lstat()
-        except FileNotFoundError:
-            if suffix:
-                continue
-            raise
-        if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
-                or getattr(info, "st_file_attributes", 0) & 0x400
-                or os.name != "nt" and hasattr(os, "fchmod") and stat.S_IMODE(info.st_mode) & 0o077):
-            raise OSError("collaboration SQLite must be a private regular single-link file")
-        opened = identities.get(path)
-        if opened is not None and (info.st_dev, info.st_ino) != (opened.st_dev, opened.st_ino):
-            raise OSError("collaboration SQLite file identity changed")
 
 
 # LLM: 旧名册是一个 JSON 对象，不能按行拆或把全文件交 json.load；单值上界与固定读块避免累计整份历史。

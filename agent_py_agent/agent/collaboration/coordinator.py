@@ -74,7 +74,12 @@ class CollaborationCoordinator:
                 now=now, limits=limits, limit=STORAGE_LANE_SLICE_ENTRIES, deadline=deadline,
             )
         except Exception as exc:  # noqa: BLE001
-            logger.warning("COLLABORATION_INDEX_UNAVAILABLE error_type=%s", type(exc).__name__)
+            logger.warning(
+                "COLLABORATION_INDEX_UNAVAILABLE error_type=%s reason=%s effect_outcome=not_started "
+                "next_action=inspect_collaboration_projection_and_retry_from_saved_cursor",
+                type(exc).__name__, getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None)
+                or getattr(exc, "errno", None) or type(exc).__name__,
+            )
             return []
 
         if partial or dirty:
