@@ -116,6 +116,12 @@ def _prune_consumed_process_records(store, authority, *, session_id=None, deadli
     try:
         options = {} if session_id is None else {"session_id": session_id}
         prune(max_age_seconds=_PROCESS_COMPLETION_RETENTION_SECONDS, is_notice_consumed=consumed, **options)
+    except (BlockingIOError, TimeoutError) as exc:
+        _LOG.debug(
+            "PROCESS_COMPLETION_PRUNE_DEFERRED error_type=%s side_effects=unknown "
+            "next_action=recheck_on_next_eligible_sweep",
+            type(exc).__name__,
+        )
     except Exception:
         _LOG.exception("PROCESS_COMPLETION_PRUNE_RETRY")
 

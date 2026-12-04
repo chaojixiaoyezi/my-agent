@@ -1399,6 +1399,46 @@ def test_h09_process_ttl_does_not_delete_other_store_pending_wake(tmp_path, monk
     assert bool(authority.load("bg-test-other-store").record) is False
 
 
+@pytest.mark.parametrize("error_type", [BlockingIOError, TimeoutError, ValueError])
+def test_process_prune_preserves_record_after_wake_lookup_error(tmp_path, monkeypatch, caplog, error_type):
+    from agent_py_agent.agent.conversation import process_events as module
+
+    agent, params, authority = _fixture(tmp_path)
+    store = agent.conversation_store
+    signal = store.wakes.raise_signal({
+        "thread_id": params.task_attributes["conversation_thread_id"],
+        "reason": "process_prune_wake_retry",
+    })
+    notice_id = signal.wake_signal_id
+    store.wakes.mark_handled(notice_id)
+    payload = authority.load("bg-test-notice").record
+    authority.write({**payload, "finished_at": 1_000_000_000.0, "completion_notice_id": notice_id})
+
+    def fail_pending_read(_notice_id, *, deadline=None):
+        raise error_type("process prune wake lookup failed")
+
+    with monkeypatch.context() as patch, caplog.at_level("DEBUG", logger=module.__name__):
+        patch.setattr(store.wakes, "pending_one", fail_pending_read)
+        module._prune_consumed_process_records(store, authority, session_id="bg-test-notice")
+
+    assert authority.load("bg-test-notice").record
+    logs = [record for record in caplog.records if record.name == module.__name__]
+    assert len(logs) == 1
+    log = logs[0]
+    if error_type is ValueError:
+        assert log.getMessage() == "PROCESS_COMPLETION_PRUNE_RETRY"
+        assert log.exc_info[0] is error_type
+    else:
+        assert log.getMessage() == (
+            f"PROCESS_COMPLETION_PRUNE_DEFERRED error_type={error_type.__name__} side_effects=unknown "
+            "next_action=recheck_on_next_eligible_sweep"
+        )
+        assert log.exc_info is None
+
+    module._prune_consumed_process_records(store, authority, session_id="bg-test-notice")
+    assert not authority.load("bg-test-notice").record
+
+
 def test_completion_errors_keep_redacted_refs_and_healthy_successor(tmp_path, monkeypatch, caplog):
     from agent_py_agent.agent.conversation import process_events as module
 
