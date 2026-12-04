@@ -51,6 +51,7 @@ def handle_client_models(handler, server) -> None:
         native_control_scope,
         require_trusted_source,
     )
+    from .http_service import _HTTPRequestBodyRejected
 
     if require_trusted_source(handler):
         return
@@ -114,6 +115,8 @@ def handle_client_models(handler, server) -> None:
     except (ModelProfileError, GroupAuthorizationError) as exc:
         handler._send_json(400, {"ok": False, "message": str(exc)})
         return
+    except _HTTPRequestBodyRejected:
+        raise
     except Exception as exc:  # noqa: BLE001 异常摘要不含连接字段、内部路径或异常正文
         if read_only and isinstance(exc, HostAPIError):
             handler._send_json(exc.status, {"ok": False, "error_code": exc.code, "effect_outcome": exc.outcome,

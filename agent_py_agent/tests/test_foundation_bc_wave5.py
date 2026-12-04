@@ -472,8 +472,9 @@ def test_b6_negative_hit_does_not_bypass_revocation(tmp_path, monkeypatch):
     class Client:
         # LLM: 测试只读临时目录；构建计数验证真实负缓存的重试预算。
         # 函数用途: 缺环境报 FileNotFoundError，目录恢复后接受真实同步。
-        def __init__(self, *args, **kwargs):
+        def __init__(self, _owner, installation, **kwargs):
             calls.append("construct")
+            self.installation = installation
             if not (owner.plugins_dir / "environments" / "env").exists():
                 raise FileNotFoundError("missing env")
             self.activation_ref = SimpleNamespace(scope=SimpleNamespace(activation_id="act"))
@@ -492,7 +493,7 @@ def test_b6_negative_hit_does_not_bypass_revocation(tmp_path, monkeypatch):
     monkeypatch.setattr(plugins, "PluginMCPClient", Client)
     monkeypatch.setattr(plugins, "_discover_plugin_manifests", lambda owner: (tuple(rows), (1,)))
     registry = SimpleNamespace(_construction_params=SimpleNamespace(plugin_owner=owner, host_credential_env_names=()),
-        _mcp_clients=[], _mcp_retry_state={}, _mcp_closed=SimpleNamespace(is_set=lambda: False))
+        tools={}, _mcp_clients=[], _mcp_retry_state={}, _mcp_closed=SimpleNamespace(is_set=lambda: False))
     plugins.synchronize_plugin_clients(registry)
     plugins.synchronize_plugin_clients(registry)
     assert calls == ["construct"]

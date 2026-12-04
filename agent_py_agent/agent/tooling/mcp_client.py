@@ -855,6 +855,9 @@ class MCPStdioClient:
             store = ProcessSessionStore(process_session_store_root(owner.home_dir, owner.home_dir))
             if isinstance(failure, BackgroundLaunchError) and failure.process is not None:
                 process = failure.process
+            # 证据分支可能提前退出，先刷新确切子进程的退出状态。
+            if process is not None:
+                process.poll()
             report = failure.report if isinstance(failure, ProcessSessionCleanupError) else failure.cleanup_error
             if self._launch_cleanup_pending is None:
                 pending = list((report or {}).get("termination_receipts", ()))
@@ -897,7 +900,7 @@ class MCPStdioClient:
             except ProcessSessionCleanupError as exc:
                 self._launch_cleanup_pending = (exc.record, list(exc.report["termination_receipts"]))
                 raise
-            if (receipt.confirmed or receipt.authority_missing) and process is not None and process.returncode is None:
+            if (receipt.confirmed or receipt.authority_missing) and process is not None and process.poll() is None:
                 return ProcessSessionCleanup(record, False, receipt.terminations)
             if receipt.confirmed and not receipt.authority_missing:
                 with self._state_lock:

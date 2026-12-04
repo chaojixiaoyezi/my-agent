@@ -60,6 +60,7 @@ def handle_client_display_page(handler, server) -> None:
         _request_channel,
         require_trusted_source,
     )
+    from .http_service import _HTTPRequestBodyRejected
 
     if require_trusted_source(handler):
         return
@@ -82,6 +83,8 @@ def handle_client_display_page(handler, server) -> None:
         status = 403 if exc.code == "DISPLAY_SCOPE_DENIED" else 400
         handler._send_json(status, {"ok": False, "error_code": exc.code, "message": str(exc)})
         return
+    except _HTTPRequestBodyRejected:
+        raise
     except Exception:  # noqa: BLE001 身份/磁盘异常不能向客户端泄露服务器路径
         handler._send_json(503, {"ok": False, "error_code": "DISPLAY_ARCHIVE_UNAVAILABLE", "message": "原文暂时不可读取。"})
         return

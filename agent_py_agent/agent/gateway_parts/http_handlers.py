@@ -1905,13 +1905,20 @@ def _handle_persistent_control_operation(
         send_gateway_lock_busy(handler, error)
         return
     except OSError as exc:
-        handler._send_json(
-            503,
-            {
-                "error": "failed to persist control operation",
-                "error_code": type(exc).__name__,
-            },
-        )
+        started = gateway_request_effect_started()
+        reference = gateway_http_effect_reference()
+        payload = {
+            "error": "failed to persist control operation",
+            "error_code": type(exc).__name__,
+            "effect_outcome": "unknown" if started else "not_started",
+            "next_action": ("请先核对原控制操作是否生效，再决定是否重试。" if started
+                            else "请检查 Gateway 持久化日志，修复写入故障后使用同一消息身份重试。"),
+        }
+        if reference is not None and reference.kind == "control":
+            payload.update(operation_id=reference.identifier, status_path="/control-status/" + reference.identifier)
+            if started:
+                payload["next_action"] = "请先用 GET 查询 status_path 中的原回执，再决定是否重试。"
+        handler._send_json(503, payload)
         return
     payload = gateway_control_operation_status_payload(receipt)
     if receipt.submission_refusal is not None:
