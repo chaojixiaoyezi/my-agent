@@ -937,9 +937,8 @@ def _plugin_resource_unsettled(record, scope):
     if record.get("activation_scope") != scope:
         return False
     cleanup = (record.get("termination") or {}).get("cleanup") or {}
-    lost_child = record.get("reason") == PROCESS_LOST_REASON and record.get("child_launch_started")
     return record["status"] == "unknown" or (
-        (record.get("stop_requested") or lost_child) and cleanup.get("confirmed") is not True
+        record.get("stop_requested") and cleanup.get("confirmed") is not True
     )
 
 

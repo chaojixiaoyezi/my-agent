@@ -106,6 +106,27 @@ def test_dead_plugin_host_with_recorded_identity_persists_cleanup(plugin_resourc
     assert store.load(record["session_id"]).record == fresh
 
 
+def test_lost_exited_plugin_child_without_cleanup_is_already_settled(plugin_resources, monkeypatch):
+    store, client, record = plugin_resources
+    lost = store.write({
+        **record,
+        "session_id": "bg-lost-exited",
+        "status": "exited",
+        "reason": "lost",
+        "stop_requested": False,
+        "child_launch_started": True,
+        "child_pid": 40003,
+        "child_pid_birth_token": "proc:50003",
+        "finished_at": 3.0,
+        "termination": {},
+    })
+    _observe_plugin_processes(monkeypatch, lambda pid, birth: pytest.fail("settled lost record was probed"))
+
+    PluginMCPClient.require_settled_previous_resources(client)
+
+    assert store.load(lost["session_id"]).record == lost
+
+
 @pytest.mark.parametrize(
     ("pid_slot_absent", "birth", "instance_terminated"),
     [
