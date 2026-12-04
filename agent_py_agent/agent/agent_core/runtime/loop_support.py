@@ -12,6 +12,8 @@ import re
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass, field, replace
+from datetime import datetime, timezone
+from functools import cache
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Protocol
@@ -665,6 +667,40 @@ def _routed_memory_context_for_request(
     )
 
 
+def _read_fixed_formal_memories(agent, read_paths, scope, findings: list[str] | None) -> list:
+    now = datetime.now(timezone.utc)
+    read_candidate = getattr(getattr(agent, "memory_candidates", None), "readonly_get", None)
+    read_source_candidate = cache(read_candidate) if callable(read_candidate) else None
+    sources = (
+        ("HOT", lambda: hot_memory_records(
+            agent.memory_hot,
+            agent.memory_lessons,
+            scope=scope,
+            now=now,
+            read_source_candidate=read_source_candidate,
+        )),
+        ("lesson", lambda: routed_lesson_records(
+            agent.memory_lessons,
+            read_paths=read_paths,
+            scope=scope,
+            stale_days=float(getattr(agent.config, "home_lesson_stale_caveat_days", 7.0) or 0.0),
+            now=now,
+            read_source_candidate=read_source_candidate,
+        )),
+    )
+    fixed = []
+    for source, load in sources:
+        try:
+            fixed.extend(load())
+        except InterruptedError:
+            raise
+        except (OSError, ValueError, KeyError) as exc:
+            finding = f"{source} memory recall unavailable: {type(exc).__name__}"
+            if findings is not None and finding not in findings:
+                findings.append(finding)
+    return fixed
+
+
 # LLM: 原授权与预算先固定记忆集合；隔离/总闸关闭不读正式库；召回前后两点共用一次原阶段期限。
 #   补充余量与最后选择复用安全信封计量；预算遗漏数跨排序/补充保留，真正追加编号只供观察，不扩大召回范围。
 # LLM: 基础与补充均不提前记访问；去重和最终信封预算完成后，统一重核JSONL候选并仅确认实际注入项。
@@ -688,27 +724,9 @@ def _formal_memories_for_request(
         for receipt in list(getattr(routed_context, "receipts", ()) or ())
         if isinstance(receipt, dict) and receipt.get("status") == "read"
     ]
-    try:
-        hot = hot_memory_records(
-            agent.memory_hot,
-            agent.memory_lessons,
-            scope=recall_scope,
-        )
-        lessons = routed_lesson_records(
-            agent.memory_lessons,
-            read_paths=read_paths,
-            scope=recall_scope,
-            stale_days=float(getattr(agent.config, "home_lesson_stale_caveat_days", 7.0) or 0.0),
-        )
-    except (OSError, UnicodeError, ValueError, KeyError) as exc:
-        # Corrupt formal files fail closed for this turn. Doctor/migration exposes the
-        # durable repair path; normal user work must not receive partial legacy prose.
-        finding = f"formal memory recall unavailable: {type(exc).__name__}"
-        if finding not in routed_context.findings:
-            routed_context.findings.append(finding)
-        hot, lessons = [], []
+    fixed = _read_fixed_formal_memories(agent, read_paths, recall_scope, routed_context.findings)
     routed_context.injected_sections = []
-    fixed_source_ids = {record.entry_id for record in [*hot, *lessons]}
+    fixed_source_ids = {record.entry_id for record in fixed}
     try:
         budget = _memory_context_budget(agent)
     except (OSError, UnicodeError, ValueError) as exc:
@@ -717,7 +735,7 @@ def _formal_memories_for_request(
         if finding not in routed_context.findings:
             routed_context.findings.append(finding)
         return []
-    memories = _apply_formal_memory_budget(_dedupe_formal_memories([*hot, *lessons, *long_term_memories]), budget=budget)
+    memories = _apply_formal_memory_budget(_dedupe_formal_memories([*fixed, *long_term_memories]), budget=budget)
     omitted_count = memories.omitted_count
     from ...conversation.decision_service import begin_decision_stage
     from ...memory_store.decision_recall import (
@@ -740,7 +758,8 @@ def _formal_memories_for_request(
     memories, finding = rerank_recalled_memories(
         agent, request, memories, recall_scope=recall_scope,
         refresh=lambda: _refresh_recall_candidates(agent, memories, read_paths, recall_scope,
-                                                    fixed_source_ids=fixed_source_ids, budget=budget),
+                                                    fixed_source_ids=fixed_source_ids, budget=budget,
+                                                    findings=routed_context.findings),
         stage=stage,
     )
     if finding:
@@ -752,7 +771,8 @@ def _formal_memories_for_request(
             agent, request, memories, recall_scope=recall_scope, stage=stage, queries=queries,
             slots=slots, search_top_k=top_k, remaining_chars=remaining,
             refresh=lambda: _refresh_recall_candidates(agent, memories, read_paths, recall_scope,
-                                                        fixed_source_ids=fixed_source_ids, budget=budget),
+                                                        fixed_source_ids=fixed_source_ids, budget=budget,
+                                                        findings=routed_context.findings),
             defer_access=True,
         )
         if finding:
@@ -829,12 +849,9 @@ def _confirm_final_memory_access(agent, memories, recall_scope, fixed_ids, route
 #   与初选和最终选择共用原单参预算接缝，异常不重试、不提前写访问。
 # 函数用途: 刷新合法候选及其实际来源，避免HOT撤销后同ID回落JSONL却漏过最终确认。
 def _refresh_recall_candidates(agent: object, records: list, read_paths: list[str], scope: MemoryRecallScope,
-                               *, fixed_source_ids: set[str] | None = None, budget: ContextBudget | None = None) -> list:
-    fixed = [
-        *hot_memory_records(agent.memory_hot, agent.memory_lessons, scope=scope),
-        *routed_lesson_records(agent.memory_lessons, read_paths=read_paths, scope=scope,
-                               stale_days=float(getattr(agent.config, "home_lesson_stale_caveat_days", 7.0) or 0.0)),
-    ]
+                               *, fixed_source_ids: set[str] | None = None, budget: ContextBudget | None = None,
+                               findings: list[str] | None = None) -> list:
+    fixed = _read_fixed_formal_memories(agent, read_paths, scope, findings)
     fixed_ids = {record.entry_id for record in fixed}
     target_ids: list[str] = []
     seen_target_ids: set[str] = set()

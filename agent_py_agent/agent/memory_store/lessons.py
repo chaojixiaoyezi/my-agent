@@ -32,10 +32,16 @@ from ..common.nofollow_fs import (
     NoFollowPathError,
     ensure_private_dir,
     inspect_file_snapshot_beneath,
+    read_bytes_beneath,
     read_bytes_snapshot_beneath,
     read_text_beneath,
 )
-from .candidate_models import MemoryCandidate, normalize_lesson_asset_refs, utc_now_iso
+from .candidate_models import (
+    MemoryCandidate,
+    normalize_lesson_asset_refs,
+    normalized_validity_window,
+    utc_now_iso,
+)
 from .jsonl import MemorySubjectConflict
 from .operations import normalized_memory_content
 from .retention_scan_budget import (
@@ -98,9 +104,11 @@ class LessonRecord:
     superseded_by: str = ""
     supersedes: tuple[str, ...] = ()
     superseded_at: str = ""
+    valid_from: str | None = None
+    valid_until: str | None = None
 
     # LLM: routing/HOT 只消费无正文 metadata，详细 lesson content 继续留在唯一 Markdown 正文；
-    #   未变更默认新字段时省略落盘键，确保既有未修改文件的字节稳定性。
+    #   保留旧格式缺省字段，区分已明确无有效期与还未核实来源的历史条目。
     # 函数用途: 返回可写入索引和引用的 lesson 元数据。
     def metadata(self) -> dict[str, object]:
         payload = asdict(self)
@@ -113,6 +121,7 @@ class LessonRecord:
             payload.pop("supersedes", None)
         if not self.superseded_at:
             payload.pop("superseded_at", None)
+        _omit_legacy_validity(payload)
         return payload
 
 
@@ -146,6 +155,8 @@ class HotRuleRecord:
     occurrence_count: int
     evidence_groups: tuple[str, ...]
     promoted_at: str
+    valid_from: str | None = None
+    valid_until: str | None = None
 
 
 # LLM: Repository 只接受 approved Candidate；模型和 subagent 都不能直接写 lesson 文件。lesson 正文与带正文摘录的 INDEX.md
@@ -239,6 +250,7 @@ class LessonRepository:
         path = self.lessons_dir / filename
         groups = tuple(sorted(_evidence_groups(candidate)))
         now = utc_now_iso()
+        valid_from, valid_until = _checked_validity_window(candidate.valid_from, candidate.valid_until)
         record = LessonRecord(
             schema_version=LESSON_SCHEMA_VERSION,
             lesson_id=lesson_id,
@@ -254,6 +266,8 @@ class LessonRepository:
             updated_at=now,
             path=f"memory/lessons/{filename}",
             asset_refs=tuple(normalize_lesson_asset_refs(candidate.asset_refs)),
+            valid_from=valid_from,
+            valid_until=valid_until,
         )
         with self.lifecycle_lock():
             _ensure_dir_if_missing(self.lessons_dir)
@@ -271,7 +285,8 @@ class LessonRepository:
                     else None
                 )
                 if existing is not None:
-                    if normalized_memory_content(existing.content) == normalized_memory_content(record.content):
+                    if (normalized_memory_content(existing.content) == normalized_memory_content(record.content)
+                            and (existing.valid_from or "", existing.valid_until or "") == (valid_from, valid_until)):
                         reused_existing = existing
                     else:
                         raise MemorySubjectConflict(subject_key, existing.lesson_id)
@@ -297,10 +312,22 @@ class LessonRepository:
     # LLM: 仅按规范 ref（memory/lessons/<canonical>.md[#lesson_id]）不随符号链接直读，空输入零 I/O。
     # 函数用途: 批量校验并按引用读取活跃或未归档 lesson 正文，缺失文件静默省略。
     def read_refs(self, refs: Iterable[str]) -> dict[str, LessonRecord]:
-        raw_refs = list(refs)
-        if not raw_refs:
+        return self._read_refs(refs, for_recall=False)
+
+    def read_refs_for_recall(self, refs: Iterable[str]) -> dict[str, LessonRecord]:
+        return self._read_refs(refs, for_recall=True)
+
+    def _read_refs(self, refs: Iterable[str], *, for_recall: bool) -> dict[str, LessonRecord]:
+        parsed_refs = []
+        for index, ref in enumerate(refs, 1):
+            try:
+                parsed_refs.append((ref, *_parse_canonical_lesson_ref(ref)))
+            except ValueError as exc:
+                if not for_recall:
+                    raise
+                _warn_lesson_recall(f"reference #{index}", exc)
+        if not parsed_refs:
             return {}
-        parsed_refs = [(_raw, *_parse_canonical_lesson_ref(_raw)) for _raw in raw_refs]
         _reject_symlink_dir(self.lessons_dir)
         if not self.lessons_dir.exists():
             return {}
@@ -310,37 +337,29 @@ class LessonRepository:
             if filename in loaded:
                 continue
             try:
-                raw_text = read_text_beneath(self.lessons_dir, (filename,))
-            except FileNotFoundError:
-                loaded[filename] = None
-                continue
-            except NoFollowPathError:
-                raise
-            if raw_text is None:
-                loaded[filename] = None
-                continue
-            try:
-                record = _parse_lesson_text(raw_text, filename)
-            except ValueError as exc:
-                if tolerate_legacy and "requires migration" in str(exc):
-                    logger.debug("跳过未迁移 legacy lesson(%s): ref=%s", exc, rel_path)
-                    loaded[filename] = None
-                    continue
-                raise
-            if record.path != rel_path:
-                raise ValueError(
-                    f"LESSON_HEADER_PATH_MISMATCH: expected={rel_path!r} actual={record.path!r}"
+                loaded[filename] = _read_referenced_lesson(
+                    self.lessons_dir, filename, rel_path, tolerate_legacy=tolerate_legacy,
                 )
-            loaded[filename] = record
+            except InterruptedError:
+                raise
+            except (OSError, ValueError, TypeError, OverflowError, RecursionError) as exc:
+                if not for_recall:
+                    raise
+                _warn_lesson_recall(rel_path, exc)
+                loaded[filename] = None
         result: dict[str, LessonRecord] = {}
         for raw_ref, _rel_path, filename, fragment_id in parsed_refs:
             record = loaded.get(filename)
             if record is None:
                 continue
             if fragment_id is not None and record.lesson_id != fragment_id:
-                raise ValueError(
+                exc = ValueError(
                     f"LESSON_HEADER_ID_MISMATCH: expected={fragment_id!r} actual={record.lesson_id!r}"
                 )
+                if not for_recall:
+                    raise exc
+                _warn_lesson_recall(_rel_path, exc)
+                continue
             result[raw_ref] = record
         return result
 
@@ -595,6 +614,7 @@ class LessonRepository:
                         "side=not_started; next=reload active target and retry with current revision"
                     )
                 now_iso = utc_now_iso()
+                valid_from, valid_until = _checked_validity_window(candidate.valid_from, candidate.valid_until)
                 candidate_successor = LessonRecord(
                     schema_version=LESSON_SCHEMA_VERSION,
                     lesson_id=successor_id,
@@ -615,6 +635,8 @@ class LessonRepository:
                     superseded_by="",
                     supersedes=(target.lesson_id,),
                     superseded_at="",
+                    valid_from=valid_from,
+                    valid_until=valid_until,
                 )
                 successor_text = _render_lesson(candidate_successor)
                 with locked_json_path(successor_path):
@@ -1285,6 +1307,7 @@ class HotRuleRepository:
         _validate_hot_candidate(candidate, lesson, min_occurrences=min_occurrences)
         lessons_sibling = self.path.parent / "lessons"
         hot_id = "hot-" + hashlib.sha256(candidate.candidate_id.encode("utf-8")).hexdigest()[:20]
+        valid_from, valid_until = _checked_validity_window(candidate.valid_from, candidate.valid_until)
         record = HotRuleRecord(
             schema_version=HOT_SCHEMA_VERSION,
             hot_id=hot_id,
@@ -1295,6 +1318,8 @@ class HotRuleRepository:
             occurrence_count=candidate.occurrence_count,
             evidence_groups=tuple(sorted(_evidence_groups(candidate))),
             promoted_at=utc_now_iso(),
+            valid_from=valid_from,
+            valid_until=valid_until,
         )
         with locked_json_path(self.path):
             existing = _read_hot_records(self.path)
@@ -1341,6 +1366,9 @@ class HotRuleRepository:
     # 函数用途: 列出正式 HOT 规则。
     def list(self) -> list[HotRuleRecord]:
         return _read_hot_records(self.path)
+
+    def list_for_recall(self) -> list[HotRuleRecord]:
+        return _read_hot_records(self.path, for_recall=True)
 
     # LLM: 降级是数据治理而非删除——lesson 正文与路由索引不变，失去的只是"每轮全量注入"资格。
     # 函数用途: 返回被降级的冷 HOT 记录（超预算时按活跃度从低到高移除）。
@@ -1460,6 +1488,50 @@ def _read_lesson(path: Path) -> LessonRecord:
     return _parse_lesson_text(path.read_text(encoding="utf-8"), path.name)
 
 
+def _read_referenced_lesson(
+    directory: Path, filename: str, rel_path: str, *, tolerate_legacy: bool,
+) -> LessonRecord | None:
+    try:
+        raw_text = read_text_beneath(directory, (filename,))
+    except FileNotFoundError:
+        return None
+    if raw_text is None:
+        return None
+    if tolerate_legacy and not raw_text.startswith(_LESSON_META_PREFIX):
+        logger.debug("跳过未迁移 legacy lesson: ref=%s", rel_path)
+        return None
+    record = _parse_lesson_text(raw_text, filename)
+    if record.path != rel_path:
+        raise ValueError(f"LESSON_HEADER_PATH_MISMATCH: expected={rel_path!r} actual={record.path!r}")
+    return record
+
+
+def _warn_lesson_recall(locator: str, error: Exception) -> None:
+    logger.warning("LESSON_RECALL_RECORD_SKIPPED ref=%s error=%s", locator, type(error).__name__)
+
+
+def _omit_legacy_validity(payload: dict[str, object]) -> None:
+    for key in ("valid_from", "valid_until"):
+        if payload[key] is None:
+            del payload[key]
+
+
+def _checked_validity_window(valid_from: object, valid_until: object) -> tuple[str, str]:
+    start, end = normalized_validity_window(valid_from, valid_until)
+    if start and end and datetime.fromisoformat(end) <= datetime.fromisoformat(start):
+        raise ValueError("invalid formal memory validity window")
+    return start, end
+
+
+def _read_validity_window(payload: Mapping[str, object]) -> tuple[str | None, str | None]:
+    if "valid_from" not in payload and "valid_until" not in payload:
+        return None, None
+    valid_from, valid_until = payload.get("valid_from", ""), payload.get("valid_until", "")
+    if not isinstance(valid_from, str) or not isinstance(valid_until, str):
+        raise ValueError("invalid formal memory validity metadata")
+    return _checked_validity_window(valid_from, valid_until)
+
+
 # LLM: 统一文本解析入口供 _read_lesson 与 O_NOFOLLOW read_refs 共用，保持字段校验一致。
 # 函数用途: 将规范 lesson Markdown 正文与头部元数据解析为 LessonRecord。
 def _parse_lesson_text(text: str, filename: str) -> LessonRecord:
@@ -1487,13 +1559,18 @@ def _parse_lesson_text(text: str, filename: str) -> LessonRecord:
     raw_status = str(payload.get("status") or "active")
     if raw_status not in {"active", "superseded"}:
         raise ValueError(f"invalid lesson metadata: {filename}")
+    lesson_id = payload.get("lesson_id")
+    scope = payload.get("scope")
+    if not isinstance(lesson_id, str) or not lesson_id.strip() or not isinstance(scope, dict):
+        raise ValueError(f"invalid lesson identity metadata: {filename}")
     content = rest.partition("\n\n")[2].strip()
+    valid_from, valid_until = _read_validity_window(payload)
     return LessonRecord(
         schema_version=LESSON_SCHEMA_VERSION,
-        lesson_id=str(payload.get("lesson_id") or ""),
+        lesson_id=lesson_id,
         candidate_id=str(payload.get("candidate_id") or ""),
         subject_key=str(payload.get("subject_key") or ""),
-        scope=dict(payload.get("scope") or {}),
+        scope=scope,
         content=content,
         occurrence_count=int(payload.get("occurrence_count") or 0),
         evidence_groups=tuple(str(item) for item in payload.get("evidence_groups") or []),
@@ -1508,6 +1585,8 @@ def _parse_lesson_text(text: str, filename: str) -> LessonRecord:
         superseded_by=raw_superseded_by,
         supersedes=tuple(raw_supersedes),
         superseded_at=raw_superseded_at,
+        valid_from=valid_from,
+        valid_until=valid_until,
     )
 
 
@@ -1593,7 +1672,9 @@ def _render_hot(records: list[HotRuleRecord]) -> str:
         "",
     ]
     for record in sorted(records, key=lambda item: item.hot_id):
-        metadata = json.dumps(asdict(record), ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        payload = asdict(record)
+        _omit_legacy_validity(payload)
+        metadata = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
         lines.append(f"{_HOT_META_PREFIX}{metadata}{_META_SUFFIX}")
         lines.append(f"- {record.rule}（详见 `{record.lesson_ref}`）")
     return "\n".join(lines).rstrip() + "\n"
@@ -1601,31 +1682,62 @@ def _render_hot(records: list[HotRuleRecord]) -> str:
 
 # LLM: HOT 只读取程序 marker，marker 中 rule 与下一行展示不再分别作为两个权威输入。
 # 函数用途: 恢复正式 HOT records。
-def _read_hot_records(path: Path) -> list[HotRuleRecord]:
-    if not path.exists():
-        return []
+def _read_hot_records(path: Path, *, for_recall: bool = False) -> list[HotRuleRecord]:
+    if for_recall:
+        raw = read_bytes_beneath(path.parent, (path.name,))
+        # 保留坏字节的位置，避免一行解码失败抹掉其他有效元数据。
+        text = raw.decode("utf-8", errors="surrogateescape") if raw is not None else ""
+    else:
+        text = path.read_text(encoding="utf-8") if path.exists() else ""
     records: list[HotRuleRecord] = []
     # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-    for line in jsonl_lines(path.read_text(encoding="utf-8")):
-        if not line.startswith(_HOT_META_PREFIX) or not line.endswith(_META_SUFFIX):
+    for line_number, line in enumerate(jsonl_lines(text), 1):
+        if not line.startswith(_HOT_META_PREFIX):
             continue
-        payload = json.loads(line[len(_HOT_META_PREFIX) : -len(_META_SUFFIX)])
-        if not isinstance(payload, dict) or payload.get("schema_version") != HOT_SCHEMA_VERSION:
-            raise ValueError("invalid HOT metadata")
-        records.append(
-            HotRuleRecord(
-                schema_version=HOT_SCHEMA_VERSION,
-                hot_id=str(payload.get("hot_id") or ""),
-                candidate_id=str(payload.get("candidate_id") or ""),
-                lesson_id=str(payload.get("lesson_id") or ""),
-                lesson_ref=str(payload.get("lesson_ref") or ""),
-                rule=str(payload.get("rule") or ""),
-                occurrence_count=int(payload.get("occurrence_count") or 0),
-                evidence_groups=tuple(str(item) for item in payload.get("evidence_groups") or []),
-                promoted_at=str(payload.get("promoted_at") or ""),
+        try:
+            record = _parse_hot_record(line)
+            if for_recall:
+                _, _, fragment_id = _parse_canonical_lesson_ref(record.lesson_ref)
+                if fragment_id is not None and fragment_id != record.lesson_id:
+                    raise ValueError("HOT lesson reference identity mismatch")
+            records.append(record)
+        except (ValueError, TypeError, OverflowError, RecursionError) as exc:
+            if not for_recall:
+                raise
+            logger.warning(
+                "HOT_RECALL_RECORD_SKIPPED file=%s line=%d error=%s",
+                path.name, line_number, type(exc).__name__,
             )
-        )
     return records
+
+
+def _parse_hot_record(line: str) -> HotRuleRecord:
+    if not line.endswith(_META_SUFFIX):
+        raise ValueError("incomplete HOT metadata")
+    line.encode("utf-8")
+    payload = json.loads(line[len(_HOT_META_PREFIX) : -len(_META_SUFFIX)])
+    if not isinstance(payload, dict) or payload.get("schema_version") != HOT_SCHEMA_VERSION:
+        raise ValueError("invalid HOT metadata")
+    for key in ("hot_id", "candidate_id", "lesson_id", "lesson_ref", "rule"):
+        value = payload.get(key)
+        if not isinstance(value, str) or not value.strip():
+            raise ValueError("invalid HOT metadata")
+    # 被 JSON 转义的孤立代理字符也不能进入模型上下文。
+    payload["rule"].encode("utf-8")
+    valid_from, valid_until = _read_validity_window(payload)
+    return HotRuleRecord(
+        schema_version=HOT_SCHEMA_VERSION,
+        hot_id=str(payload.get("hot_id") or ""),
+        candidate_id=str(payload.get("candidate_id") or ""),
+        lesson_id=str(payload.get("lesson_id") or ""),
+        lesson_ref=str(payload.get("lesson_ref") or ""),
+        rule=str(payload.get("rule") or ""),
+        occurrence_count=int(payload.get("occurrence_count") or 0),
+        evidence_groups=tuple(str(item) for item in payload.get("evidence_groups") or []),
+        promoted_at=str(payload.get("promoted_at") or ""),
+        valid_from=valid_from,
+        valid_until=valid_until,
+    )
 
 
 # LLM: 索引/HOT 展示字段必须单行有界，正文换行不能改变文档结构。

@@ -5,14 +5,19 @@ from __future__ import annotations
 # LLM: Recall 只能消费 active long-term、正式 lesson 和正式 HOT；Candidate/Daily/Ops 不得从这里进入 Prompt。
 # 模块用途: 从运行时结构化字段解析适用范围，并把三个正式来源投影成同一种 MemoryRecord。
 
+import logging
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from datetime import datetime, timezone
 from pathlib import Path
 
+from .candidate_models import MemoryCandidate
+from .candidate_page_index import CandidateIndexUnavailableError
+from .candidates import CandidateStoreCorruptError
 from .jsonl import MemoryRecord
 from .lessons import (
+    HotRuleRecord,
     HotRuleRepository,
     LessonRecord,
     LessonRepository,
@@ -20,8 +25,11 @@ from .lessons import (
     hot_records_within_budget,
     lesson_heat_rows,
 )
+from .operations import memory_content_hash
 from .project_bindings import resolve as resolve_project_bindings
 from .scope_contract import canonical_scope_key
+
+logger = logging.getLogger(__name__)
 
 
 # LLM: 活跃范围来自宿主范围和精确项目身份，词面相似度只用于范围内的排序。
@@ -234,6 +242,7 @@ def routed_lesson_records(
     scope: MemoryRecallScope,
     stale_days: float = 7.0,
     now: datetime | None = None,
+    read_source_candidate: Callable[[str], MemoryCandidate | None] | None = None,
 ) -> list[MemoryRecord]:
     canonical_paths: list[str] = []
     seen_paths: set[str] = set()
@@ -242,23 +251,22 @@ def routed_lesson_records(
         if not text:
             continue
         try:
-            rel_path, _filename, fragment_id = _parse_canonical_lesson_ref(text)
+            _parse_canonical_lesson_ref(text)
         except ValueError:
             continue
-        normalized = text if fragment_id is None else rel_path
-        if normalized not in seen_paths:
-            seen_paths.add(normalized)
-            canonical_paths.append(normalized)
+        if text not in seen_paths:
+            seen_paths.add(text)
+            canonical_paths.append(text)
     if not canonical_paths:
         return []
-    loaded = repository.read_refs(canonical_paths)
+    loaded = _read_lesson_recall_refs(repository, canonical_paths)
     current = now or datetime.now(timezone.utc)
     seen_lessons: set[str] = set()
     selected_lessons: list[LessonRecord] = []
     for lesson in loaded.values():
         if lesson.lesson_id in seen_lessons:
             continue
-        if lesson.status != "active" or not _lesson_scope_allowed(lesson, scope):
+        if not _lesson_recall_allowed(lesson, scope, current, read_source_candidate):
             continue
         seen_lessons.add(lesson.lesson_id)
         selected_lessons.append(lesson)
@@ -270,52 +278,55 @@ def routed_lesson_records(
     return records
 
 
-# LLM: HOT 每轮可读，但必须经预算裁剪后按规范 lesson_ref 批量直读核验活跃状态、精确 ID 与 scope；非规范引用禁止进 Prompt。
+# LLM: HOT 规则及其依赖 lesson 必须先通过有效期、身份、状态和 scope 校验，再按热度分配注入预算。
 # 函数用途: 将适用的正式 HOT 短规则转成 Prompt MemoryRecord。
 def hot_memory_records(
     hot: HotRuleRepository,
     lessons: LessonRepository,
     *,
     scope: MemoryRecallScope,
+    now: datetime | None = None,
+    read_source_candidate: Callable[[str], MemoryCandidate | None] | None = None,
 ) -> list[MemoryRecord]:
-    # HOT 为空直接返回：不读也不 stat lesson_heat.json。
-    rules = hot.list()
-    if not rules:
-        return []
-    # 注入预算硬顶：全量注入但只带最近活跃的规则（有 lesson 热度快照时按最近命中排序，超出截断是正常行为）。
-    # 热度只取这些 HOT 规则对应 lesson 的最小快照。
-    selected_rules = hot_records_within_budget(
-        rules, heat_rows=lesson_heat_rows(lessons, [rule.lesson_id for rule in rules]))
-    if not selected_rules:
-        return []
-    candidate_rules = []
-    refs_to_read: list[str] = []
-    seen_refs: set[str] = set()
-    for rule in selected_rules:
-        raw_ref = str(getattr(rule, "lesson_ref", "") or "").strip()
+    current = now or datetime.now(timezone.utc)
+    load_rules = getattr(hot, "list_for_recall", hot.list)
+    candidate_rules: list[HotRuleRecord] = []
+    refs_to_read: dict[str, None] = {}
+    for rule in load_rules():
         try:
-            _rel_path, _filename, fragment_id = _parse_canonical_lesson_ref(raw_ref)
+            _rel_path, _filename, fragment_id = _parse_canonical_lesson_ref(rule.lesson_ref)
         except ValueError:
             continue
         if fragment_id is not None and fragment_id != rule.lesson_id:
             continue
-        candidate_rules.append((rule, raw_ref))
-        if raw_ref not in seen_refs:
-            seen_refs.add(raw_ref)
-            refs_to_read.append(raw_ref)
+        if not _formal_record_is_current(rule, current, read_source_candidate):
+            continue
+        candidate_rules.append(rule)
+        refs_to_read[rule.lesson_ref] = None
     if not refs_to_read:
         return []
-    lessons_by_ref = lessons.read_refs(refs_to_read)
-    records: list[MemoryRecord] = []
-    for rule, raw_ref in candidate_rules:
-        lesson = lessons_by_ref.get(raw_ref)
-        if (
-            lesson is None
-            or lesson.lesson_id != rule.lesson_id
-            or lesson.status != "active"
-            or not _lesson_scope_allowed(lesson, scope)
-        ):
+    lessons_by_ref = _read_lesson_recall_refs(lessons, refs_to_read)
+    eligible: list[HotRuleRecord] = []
+    for rule in candidate_rules:
+        lesson = lessons_by_ref.get(rule.lesson_ref)
+        if lesson is None:
             continue
+        if lesson.lesson_id != rule.lesson_id:
+            logger.warning(
+                "LESSON_RECALL_RECORD_SKIPPED ref=%s error=LESSON_HEADER_ID_MISMATCH",
+                rule.lesson_ref.partition("#")[0],
+            )
+            continue
+        if _lesson_recall_allowed(lesson, scope, current, read_source_candidate):
+            eligible.append(rule)
+    if not eligible:
+        return []
+    selected_rules = hot_records_within_budget(
+        eligible, heat_rows=lesson_heat_rows(lessons, [rule.lesson_id for rule in eligible]),
+    )
+    records: list[MemoryRecord] = []
+    for rule in selected_rules:
+        lesson = lessons_by_ref[rule.lesson_ref]
         records.append(
             MemoryRecord(
                 role="system",
@@ -335,6 +346,64 @@ def hot_memory_records(
             )
         )
     return records
+
+
+def _read_lesson_recall_refs(
+    repository: LessonRepository, refs: Iterable[str],
+) -> dict[str, LessonRecord]:
+    read_refs = getattr(repository, "read_refs_for_recall", repository.read_refs)
+    return read_refs(refs)
+
+
+def _formal_record_is_current(
+    record: LessonRecord | HotRuleRecord,
+    now: datetime,
+    read_source_candidate: Callable[[str], MemoryCandidate | None] | None,
+) -> bool:
+    valid_from, valid_until = record.valid_from, record.valid_until
+    if valid_from is None and valid_until is None and read_source_candidate is not None:
+        valid_from, valid_until = _legacy_validity_window(record, read_source_candidate)
+    start = _iso_datetime(valid_from)
+    end = _iso_datetime(valid_until)
+    return ((not valid_from or (start is not None and start <= now))
+            and (not valid_until or (end is not None and now < end)))
+
+
+def _legacy_validity_window(
+    record: LessonRecord | HotRuleRecord, read_candidate: Callable[[str], MemoryCandidate | None],
+) -> tuple[str, str]:
+    if isinstance(record, HotRuleRecord):
+        ref, target, content = "memory-hot.md#" + record.hot_id, "hot", record.rule
+    else:
+        ref, target, content = f"{record.path}#{record.lesson_id}", "lesson", record.content
+    if not record.candidate_id:
+        return "", ""
+    try:
+        source = read_candidate(record.candidate_id)
+    except KeyError:
+        return "", ""
+    except InterruptedError:
+        raise
+    except (OSError, ValueError, CandidateStoreCorruptError, CandidateIndexUnavailableError) as exc:
+        logger.debug("LEGACY_MEMORY_VALIDITY_SOURCE_UNAVAILABLE target=%s error=%s", target, type(exc).__name__)
+        return "", ""
+    if (source is None or source.candidate_id != record.candidate_id
+            or source.status != "promoted" or source.promotion_ref != ref
+            or source.promotion_target != target or source.content_hash != memory_content_hash(content)):
+        return "", ""
+    if isinstance(record, HotRuleRecord) and source.target_entry_id != record.lesson_id:
+        return "", ""
+    return source.valid_from, source.valid_until
+
+
+def _lesson_recall_allowed(
+    lesson: LessonRecord, scope: MemoryRecallScope, now: datetime,
+    read_source_candidate: Callable[[str], MemoryCandidate | None] | None,
+) -> bool:
+    return (
+        lesson.status == "active" and _lesson_scope_allowed(lesson, scope)
+        and _formal_record_is_current(lesson, now, read_source_candidate)
+    )
 
 
 # LLM: 只接收显式 {scope_type, scope_key} 对象或对象数组，不从任意字符串推断 scope。
@@ -468,11 +537,9 @@ def _lesson_memory_record(lesson: LessonRecord, content: str) -> MemoryRecord:
 def _iso_datetime(value: object) -> datetime | None:
     try:
         parsed = datetime.fromisoformat(str(value or ""))
-    except ValueError:
+        return parsed.astimezone(timezone.utc) if parsed.tzinfo is not None else None
+    except (ValueError, OverflowError):
         return None
-    if parsed.tzinfo is None:
-        return None
-    return parsed.astimezone(timezone.utc)
 
 
 # LLM: epoch 仅是排序投影，不能改变正式记录里的原始 ISO 时间。

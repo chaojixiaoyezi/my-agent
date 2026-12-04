@@ -515,6 +515,13 @@ def normalize_iso_time(value: object, *, default: str = "", allow_empty: bool = 
     return parsed.astimezone(timezone.utc).isoformat()
 
 
+def normalized_validity_window(valid_from: object, valid_until: object) -> tuple[str, str]:
+    return normalize_iso_time(valid_from), normalize_iso_time(valid_until)
+
+
+MEMORY_VALIDITY_CONFLICT = "MEMORY_VALIDITY_CONFLICT_REQUIRES_REPLACE"
+
+
 # LLM: Host 时间只用于账本顺序，绝不能自动让新候选覆盖旧事实。
 # 函数用途: 返回当前 UTC ISO 时间。
 def utc_now_iso() -> str:
