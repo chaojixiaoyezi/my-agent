@@ -58,8 +58,8 @@ def _values(paths, key, *, channel=None, completed_at=_NOW):
 
 
 def _finish(paths, key, *, new, success=True, sealed_stream=False, settlement_pending=False, output=None,
-            channel=None, completed_at=_NOW):
-    submitted, response, receipt = _values(paths, key, channel=channel, completed_at=completed_at)
+            values=None):
+    submitted, response, receipt = _values(paths, key) if values is None else values
     if output is not None:
         response["output"] = output
     if sealed_stream:
@@ -648,7 +648,8 @@ def test_aged_large_native_cohort_does_not_starve_other_channel(
     ):
         line = "模型回答：双渠道终态回读。"
         output = line * (size // len(line.encode()))
-        originals.update(_finish(paths, key, new=True, channel=channel, completed_at=completed_at, output=output))
+        values = _values(paths, key, channel=channel, completed_at=completed_at)
+        originals.update(_finish(paths, key, new=True, output=output, values=values))
         members = paths.done / f"{key}.json", recovery._terminal_projection_marker_path(paths, key)
         projections[key] = {path: path.read_bytes() for path in members}
     assert 13_500_000 <= len(projections["large"][paths.done / "large.json"]) <= 13_700_000
