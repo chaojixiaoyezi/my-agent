@@ -713,6 +713,13 @@ def _account_disposition(adapter: Any, user_id: str, argument: str) -> FeishuEve
     return FeishuEventDisposition("retryable", "FEISHU_INGRESS_UNAVAILABLE")
 
 
+def _check_direct_message_replay(adapter: Any, msg: IncomingMessage) -> FeishuEventDisposition | None:
+    pending_auth = getattr(adapter, "_pending_auth", None)
+    if pending_auth is not None and pending_auth.check_replay is not None:
+        return pending_auth.check_replay(msg)
+    return None
+
+
 def _session_message_lock_disposition(
     adapter: Any, msg: IncomingMessage, *, require_durable: bool = True,
 ) -> FeishuEventDisposition | None:
@@ -723,6 +730,8 @@ def _session_message_lock_disposition(
         if command and command[0].casefold() == "/account":
             if chat_type != "p2p" or not user_id:
                 return FeishuEventDisposition("ignored", "COMMAND_PRIVATE_CHAT_REQUIRED")
+            if replay := _check_direct_message_replay(adapter, msg):
+                return replay
             return _account_disposition(adapter, user_id, command[1].strip().casefold() if len(command) == 2 else "")
         if chat_type == "group" or not getattr(adapter, "_session_lock_enabled", True):
             return None
@@ -735,6 +744,8 @@ def _session_message_lock_disposition(
         if mode and command and command[0].casefold() == "/help":
             from ..command_catalog import CommandAccessContext, render_command_help
 
+            if replay := _check_direct_message_replay(adapter, msg):
+                return replay
             token = adapter._get_tenant_access_token()
             sent = bool(token) and _send_feishu_rendered(user_id, render_command_help(
                     CommandAccessContext("im", False, private_chat=True, locked=True),
@@ -787,27 +798,30 @@ def _durable_unlock_disposition(
         return None
     if result == "already_processed":
         return FeishuEventDisposition("accepted", "FEISHU_UNLOCK_QUEUE_ACCEPTED", "committed")
+    if result == "expired":
+        return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_QUEUE_EXPIRED", "committed")
     if result == "conflict":
         return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_IDENTITY_CONFLICT", "committed")
-    if result == "full":
-        return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_QUEUE_FULL", "not_started")
     if result == "unavailable":
         return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_STORE_UNAVAILABLE", "not_started")
     if result == "sensitive":
         if adapter._send_password_card(msg.user_id, mode):
             return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_RESEND_SENSITIVE_COMMAND", "committed")
         return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_CARD_SEND_FAILED")
-    if result != "saved":
+    if result not in {"saved", "full"}:
         raise ValueError("invalid pending authentication enqueue status")
     if mode:
+        # 解锁提示沿原卡片身份独立发送，正文满额时仍允许用户完成认证。
         try:
             sent = adapter._send_password_card(msg.user_id, mode, expected_chat_id=msg.metadata["feishu_chat_id"])
         except Exception as exc:
             logger.warning("飞书解锁卡片发送异常 error_type=%s", type(exc).__name__)
             sent = False
-        if not sent:
+        if not sent and result == "saved":
             return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_CARD_SEND_FAILED", "committed")
-    else:
+    if result == "full":
+        return FeishuEventDisposition("retryable", "FEISHU_UNLOCK_QUEUE_FULL", "not_started")
+    if not mode:
         pending_auth.resume(msg.user_id)
     return FeishuEventDisposition("accepted", "FEISHU_UNLOCK_QUEUE_ACCEPTED", "committed")
 
@@ -914,6 +928,8 @@ def _admit_feishu_event(adapter: Any, payload: dict[str, Any], facts: dict[str, 
         from .feishu_agent_panel import handle_panel_command_event, is_panel_command
 
         if is_panel_command(msg.content):
+            if replay := _check_direct_message_replay(adapter, msg):
+                return replay
             return handle_panel_command_event(adapter, msg)
     if adapter._dispatch(msg) is False:
         return FeishuEventDisposition('retryable', 'FEISHU_INGRESS_UNAVAILABLE')

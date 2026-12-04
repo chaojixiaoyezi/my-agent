@@ -14,7 +14,7 @@ from collections.abc import Callable
 from dataclasses import dataclass
 from typing import Literal
 
-from .protocol import IncomingMessage
+from .protocol import FeishuEventDisposition, IncomingMessage
 
 logger = logging.getLogger(__name__)
 
@@ -30,7 +30,7 @@ UNLOCK_RESUME_RETRY_INITIAL_SECONDS = 0.5
 UNLOCK_RESUME_RETRY_MAX_SECONDS = 30.0
 
 EnqueueStatus = Literal["added", "duplicate", "full", "inactive"]
-PendingAuthStatus = Literal["saved", "already_processed", "full", "inactive", "sensitive", "conflict", "unavailable"]
+PendingAuthStatus = Literal["saved", "already_processed", "expired", "full", "inactive", "sensitive", "conflict", "unavailable"]
 _MessageKey = tuple[str, str, str, str]
 
 
@@ -38,6 +38,7 @@ _MessageKey = tuple[str, str, str, str]
 class FeishuPendingAuth:
     enqueue: Callable[[IncomingMessage, bool, bool], PendingAuthStatus]
     resume: Callable[[str], bool]
+    check_replay: Callable[[IncomingMessage], FeishuEventDisposition | None] | None = None
 
 
 class FeishuUnlockQueue:

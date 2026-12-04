@@ -13,7 +13,7 @@ from agent_py_agent.agent.adapter.feishu import FeishuAdapter
 from agent_py_agent.agent.adapter.feishu_unlock_queue import FeishuUnlockQueue
 from agent_py_agent.agent.adapter.ingress import GatewayIngressAdvance, build_gateway_ingress_record
 from agent_py_agent.agent.adapter.manager import ChannelManager
-from agent_py_agent.agent.adapter.protocol import IncomingMessage
+from agent_py_agent.agent.adapter.protocol import FeishuEventDisposition, IncomingMessage
 from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
 
 USER = "ou_owner"
@@ -271,6 +271,137 @@ def test_first_delivery_after_directory_sync_failure_requires_durable_duplicate_
     monkeypatch.setattr(ingress, "_sync_ingress_directory", original_sync)
     assert adapter._handle_feishu_event(_event("om_sync")).status == "accepted"
     assert cards == [True] and len(store.records()) == 1
+
+
+def test_pending_auth_expiry_reclaims_capacity_and_preserves_replay_receipt(tmp_path):
+    _, manager, store = _channel(tmp_path)
+    now = time.time()
+    cutoff = now - ingress._TERMINAL_RETENTION_SECONDS
+
+    def build(message_id, created_at, *, state=ingress.INGRESS_PENDING_AUTH, metadata=None):
+        return build_gateway_ingress_record(
+            channel="feishu", user_id=USER, conversation_id=CHAT, provider_message_id=message_id,
+            content="原始私聊内容", metadata=metadata or {}, timestamp=created_at, now=created_at, state=state,
+        )
+
+    expired = build("om_expired", cutoff - 1)
+    boundary = build("om_boundary", cutoff)
+    fresh = build("om_fresh", now)
+    limits = (2, 2)
+    assert store.put_if_absent(expired, auth_limits=limits) == (expired, True, False)
+    assert store.put_if_absent(boundary, auth_limits=limits) == (boundary, True, False)
+    assert store.put_if_absent(fresh, auth_limits=limits) == (None, False, False)
+
+    store.prune_terminal_records(now=now)
+    by_id = {row.ingress_id: row for row in store.records()}
+    receipt = by_id[expired.ingress_id]
+    assert receipt.state == "completed" and receipt.auth_expired
+    assert receipt.canonical_payload_digest == expired.canonical_payload_digest
+    assert by_id[boundary.ingress_id] == boundary
+    assert store.put_if_absent(fresh, auth_limits=limits) == (fresh, True, False)
+    assert not store.due(now)
+    assert store.claim(receipt, owner="probe", now=now, ttl=10) is None
+
+    store.close()
+    _, _, reopened = _channel(tmp_path)
+    assert reopened.put_if_absent(expired, auth_limits=limits) == (receipt, False, False)
+    owner = manager._gateway_ingress_owner(IncomingMessage(
+        channel="feishu", user_id=USER, conversation_id=CHAT, message_id="om_expired", content=expired.content,
+    ))
+    authenticated_replay = build("om_expired", now, state="prepared", metadata=owner)
+    assert reopened.put_if_absent(authenticated_replay) == (receipt, False, False)
+    assert not reopened.release_pending_auth(expired, owner)
+    assert not reopened.due(now)
+
+
+def test_pending_auth_expiry_and_release_recheck_canonical_record_under_lock(tmp_path, monkeypatch):
+    _, manager, store = _channel(tmp_path)
+    now = time.time()
+    msg = IncomingMessage(
+        channel="feishu", user_id=USER, conversation_id=CHAT, message_id="om_auth_race", content="待认证正文",
+    )
+    owner = manager._gateway_ingress_owner(msg)
+    older = build_gateway_ingress_record(
+        channel=msg.channel, user_id=msg.user_id, conversation_id=msg.conversation_id,
+        provider_message_id="om_stale_release", content=msg.content, metadata={}, timestamp=now,
+        now=now - ingress._TERMINAL_RETENTION_SECONDS - 1, state=ingress.INGRESS_PENDING_AUTH,
+    )
+    fresh = build_gateway_ingress_record(
+        channel=msg.channel, user_id=msg.user_id, conversation_id=msg.conversation_id,
+        provider_message_id=msg.message_id, content=msg.content, metadata={}, timestamp=now,
+        now=now - ingress._TERMINAL_RETENTION_SECONDS / 2, state=ingress.INGRESS_PENDING_AUTH,
+    )
+    for record in (older, fresh):
+        assert store.put_if_absent(record, auth_limits=(2, 2))[1]
+    assert store.pending_auth(msg.channel, msg.user_id, limit=1) == [fresh]
+    assert not store.release_pending_auth(older, owner)
+
+    expiry_candidates = store._index.expired_auth_keys
+
+    def query_then_promote(cutoff):
+        keys = expiry_candidates(cutoff)
+        assert keys == [fresh.ingress_id]
+        assert store.release_pending_auth(fresh, owner)
+        return keys
+
+    monkeypatch.setattr(store._index, "expired_auth_keys", query_then_promote)
+    store.prune_terminal_records(now=now + ingress._TERMINAL_RETENTION_SECONDS / 2 + 1)
+    by_id = {row.ingress_id: row for row in store.records()}
+    assert by_id[older.ingress_id].auth_expired
+    assert by_id[fresh.ingress_id].state == "prepared"
+    assert not by_id[fresh.ingress_id].auth_expired
+    assert [row.ingress_id for row in store.due(time.time())] == [fresh.ingress_id]
+    assert store.put_if_absent(fresh, auth_limits=(2, 2)) == (by_id[fresh.ingress_id], False, False)
+
+
+def test_pending_auth_expiry_isolates_corrupt_cursor_and_record_path(tmp_path, monkeypatch):
+    _, _, store = _channel(tmp_path)
+    now = time.time()
+    cutoff = now - ingress._TERMINAL_RETENTION_SECONDS
+    stale = [build_gateway_ingress_record(
+        channel="feishu", user_id=USER, conversation_id=CHAT, provider_message_id=f"om_expiry_{i}",
+        content="原始私聊内容", metadata={}, timestamp=0, now=cutoff - 2 + i, state=ingress.INGRESS_PENDING_AUTH,
+    ) for i in range(2)]
+    for record in stale:
+        assert store.put_if_absent(record, auth_limits=(2, 2))[1]
+    store._index.set("auth_expiry_cursor", "{broken-json")
+    real_lock = ingress.locked_json_path
+    blocked_path = store._record_path(stale[0].ingress_id)
+
+    def lock(path):
+        if path == blocked_path:
+            raise PermissionError("模拟单条入站锁不可用")
+        return real_lock(path)
+
+    with monkeypatch.context() as blocked:
+        blocked.setattr(ingress, "locked_json_path", lock)
+        store.prune_terminal_records(now=now)
+    remaining, receipt = store.records()
+    assert remaining == stale[0]
+    assert receipt.ingress_id == stale[1].ingress_id and receipt.auth_expired
+    store.prune_terminal_records(now=now)
+    store.prune_terminal_records(now=now)
+    assert all(record.auth_expired for record in store.records())
+
+
+def test_expired_private_message_cannot_reach_direct_consumer_on_replay(tmp_path, monkeypatch):
+    adapter, _, store = _channel(tmp_path)
+    monkeypatch.setattr(adapter, "_send_password_card", lambda *_args, **_kwargs: True)
+    original = _event("om_expired_direct", text="/panel")
+    assert adapter._handle_feishu_event(original).status == "accepted"
+    store.prune_terminal_records(now=time.time() + ingress._TERMINAL_RETENTION_SECONDS + 1)
+    assert store.records()[0].auth_expired
+    assert adapter._unlock.set_password(USER, PASSWORD, login_username="owner_user")[0]
+    assert store.pending_auth("feishu", USER, limit=1) == []
+
+    calls = []
+    monkeypatch.setattr("agent_py_agent.agent.adapter.feishu_agent_panel.handle_panel_command_event",
+                        lambda _adapter, msg: calls.append(msg.message_id) or FeishuEventDisposition("accepted"))
+    replay = adapter._handle_feishu_event(original)
+    assert (replay.status, replay.reason_code) == ("ignored", "FEISHU_UNLOCK_QUEUE_EXPIRED")
+    assert adapter._handle_feishu_event(_event("om_current_direct", text="/panel")).status == "accepted"
+    assert calls == ["om_current_direct"]
+    assert len(store.records()) == 1
 
 
 def test_frozen_owner_cannot_move_and_conflicting_provider_identity_cannot_replace_row(tmp_path, monkeypatch):

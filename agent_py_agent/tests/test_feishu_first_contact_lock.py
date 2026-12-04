@@ -5,17 +5,21 @@ import json
 import time
 from types import SimpleNamespace
 
+import pytest
+
 from agent_py_agent.agent.adapter import feishu
+from agent_py_agent.agent.adapter import manager as channel_manager
 from agent_py_agent.agent.adapter.feishu import FeishuAdapter
+from agent_py_agent.agent.adapter.feishu_unlock_queue import DEFAULT_PER_USER_CAP_COUNT
 from agent_py_agent.agent.adapter.manager import ChannelManager
 from agent_py_agent.agent.settings.config import AgentConfig
 
 
 # LLM: 普通人类样本显式声明官方sender_type=user；缺失/机器人不能由fixture暗补成人，正文不授予角色或解除锁。
 # 函数用途: 构造一个普通用户的新私聊消息，让实际入口完成归一化和锁门判定。
-def event(message_id: str, *, user_id: str = "ou_new_user", chat_type: str = "p2p"):
+def event(message_id: str, *, user_id: str = "ou_new_user", chat_type: str = "p2p", chat_id: str = "oc_test_private"):
     return {"event": {"sender": {"sender_id": {"open_id": user_id}, "sender_type": "user"}, "message": {
-        "message_id": message_id, "chat_type": chat_type, "chat_id": "oc_test_private",
+        "message_id": message_id, "chat_type": chat_type, "chat_id": chat_id,
         "message_type": "text", "content": json.dumps({"text": "请计算 12 加 13"})}}}
 
 
@@ -61,15 +65,83 @@ def test_repeated_messages_without_setting_password_never_dispatch(tmp_path, mon
     assert all(not row.owner_id for row in store.records())
 
 
-def submit(adapter, card, *, password="Abcd1234", operator="ou_new_user"):
+def submit(adapter, card, *, password="Abcd1234", operator="ou_new_user", login_username="new-user"):
     form = next(element for element in card[0]["elements"] if element["tag"] == "form")
     button = next(element for element in form["elements"] if element.get("action_type") == "form_submit")
+    values = {"pwd": password}
+    if login_username is not None:
+        values["login_username"] = login_username
     return adapter._handle_card_action({
         "value": button["value"],
-        "form_value": {"pwd": password, "login_username": "new-user"},
+        "form_value": values,
         "operator_open_id": operator,
         **card[1],
     })
+
+
+@pytest.mark.parametrize("idle_locked", [False, True], ids=["first-password", "idle-lock"])
+def test_full_user_queue_renews_expired_password_card(tmp_path, monkeypatch, idle_locked):
+    adapter = FeishuAdapter(config={"my_agent_home": str(tmp_path)})
+    manager, store = durable_ingress(adapter, tmp_path)
+    adapter.on_message(manager.route_message)
+    if idle_locked:
+        assert adapter._unlock.set_password("ou_new_user", "Abcd1234", login_username="new-user")[0]
+        adapter._unlock.store.record_activity("ou_new_user", now=time.time() - 4 * 60 * 60)
+    cards = capture_password_cards(monkeypatch)
+    queued = [f"queued-{index}" for index in range(DEFAULT_PER_USER_CAP_COUNT)]
+    for message_id in queued:
+        assert adapter._handle_feishu_event(event(message_id)).status == "accepted"
+    assert len(cards) == 1
+    with adapter._unlock.store._connect() as conn:
+        conn.execute("UPDATE private_chat_locks SET card_expires_at = ? WHERE user_id = ?",
+                     (time.time() - 1, "ou_new_user"))
+
+    for _ in range(2):
+        result = adapter._handle_feishu_event(event("overflow"))
+        assert (result.status, result.reason_code, result.effect_outcome) == (
+            "retryable", "FEISHU_UNLOCK_QUEUE_FULL", "not_started",
+        )
+    assert len(cards) == 2
+    assert pending_ids(store) == queued and not store.due(time.time())
+    response = submit(adapter, cards[-1], login_username=None if idle_locked else "new-user")
+    assert response["toast"]["type"] == "success"
+    assert pending_ids(store) == []
+    assert {row.provider_message_id for row in store.due(time.time())} == set(queued)
+    assert adapter._handle_feishu_event(event("overflow")).status == "accepted"
+    assert {row.provider_message_id for row in store.due(time.time())} == {*queued, "overflow"}
+
+
+def test_full_global_queue_still_prompts_actor_without_pending_rows(tmp_path, monkeypatch):
+    adapter = FeishuAdapter(config={"my_agent_home": str(tmp_path)})
+    manager, store = durable_ingress(adapter, tmp_path)
+    adapter.on_message(manager.route_message)
+    monkeypatch.setattr(channel_manager, "DEFAULT_TOTAL_CAP_COUNT", 1)
+    with monkeypatch.context() as other:
+        other.setattr(adapter, "_send_password_card", lambda *_args, **_kwargs: True)
+        assert adapter._handle_feishu_event(event("holder", user_id="ou_other", chat_id="oc_other")).status == "accepted"
+
+    cards = capture_password_cards(monkeypatch)
+    capture = feishu._send_feishu_control_card
+    attempts = []
+
+    def send_once_retryable(*args, idempotency_key):
+        attempts.append(idempotency_key)
+        return {} if len(attempts) == 1 else capture(*args)
+
+    monkeypatch.setattr(feishu, "_send_feishu_control_card", send_once_retryable)
+    for _ in range(2):
+        result = adapter._handle_feishu_event(event("overflow"))
+        assert (result.status, result.reason_code, result.effect_outcome) == (
+            "retryable", "FEISHU_UNLOCK_QUEUE_FULL", "not_started",
+        )
+    assert len(attempts) == 2 and attempts[0] == attempts[1]
+    assert pending_ids(store) == []
+    assert len(cards) == 1
+    assert submit(adapter, cards[0])["toast"]["type"] == "success"
+    assert adapter._handle_feishu_event(event("overflow")).status == "accepted"
+    assert [(row.provider_message_id, row.state) for row in store.records()] == [
+        ("holder", "pending_auth"), ("overflow", "prepared"),
+    ]
 
 
 def test_invalid_setup_and_foreign_operator_never_dispatch(tmp_path, monkeypatch):

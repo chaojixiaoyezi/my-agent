@@ -75,6 +75,7 @@ class GatewayIngressRecord:
     claim_owner: str = ""
     claim_epoch: int = 0
     claim_expires_at: float = 0.0
+    auth_expired: bool = False
 
     # LLM: owner 编号来自配置宿主在 route_message 解析后的元数据；纯运输测试和旧记录的空值不表示主 owner。
     # 函数用途: 对外投影明确记录归属，不通过物理队列位置猜 owner。
@@ -111,6 +112,10 @@ class GatewayIngressRecord:
             or self.gateway_payload is not None or self.submission is not None or self.progress_handle
         ):
             raise ValueError("gateway ingress awaiting authentication must be an unclaimed original message")
+        if self.auth_expired and (state != "completed" or self.kind != "message"
+                or claim_owner or claim_epoch or self.gateway_payload is not None
+                or self.submission is not None or self.progress_handle):
+            raise ValueError("gateway ingress authentication expiry must be an unclaimed terminal receipt")
         if not claim_owner:
             claim_expires_at = 0.0
         object.__setattr__(self, "state", state)
@@ -121,7 +126,10 @@ class GatewayIngressRecord:
     # LLM: Disk schema is explicit and versioned; callers must not serialize an ad-hoc subset.
     # 函数用途: 把完整入站状态转换为可原子写入的 JSON 对象。
     def to_dict(self) -> dict[str, object]:
-        return {"schema_version": _SCHEMA_VERSION, **asdict(self), 'owner_id': self.owner_id}
+        row = {"schema_version": _SCHEMA_VERSION, **asdict(self), 'owner_id': self.owner_id}
+        if not self.auth_expired:
+            row.pop("auth_expired")
+        return row
 
     # LLM: Recovery reconstructs only the versioned typed record and does not infer route or state
     # from filenames, logs, or user-visible text.
@@ -157,6 +165,7 @@ class GatewayIngressRecord:
             claim_owner=str(data.get("claim_owner") or "").strip(),
             claim_epoch=max(0, int(data.get("claim_epoch") or 0)),
             claim_expires_at=max(0.0, float(data.get("claim_expires_at") or 0.0)),
+            auth_expired=data.get("auth_expired") is True,
         )
 
 
@@ -309,6 +318,7 @@ class GatewayIngressStore:
         record: GatewayIngressRecord,
         *,
         auth_limits: tuple[int, int] | None = None,
+        replay_only: bool = False,
     ) -> tuple[GatewayIngressRecord | None, bool, bool]:
         awaiting_auth = record.state == INGRESS_PENDING_AUTH
         if awaiting_auth and (not self.durable or auth_limits is None):
@@ -318,6 +328,8 @@ class GatewayIngressStore:
             with self._lock:
                 current = self._volatile_records.get(record.ingress_id)
                 if current is None:
+                    if replay_only:
+                        return None, False, False
                     self._volatile_records[record.ingress_id] = record
                     return record, True, False
                 if not _same_ingress_body(current, record):
@@ -327,11 +339,15 @@ class GatewayIngressStore:
         else:
             self._ensure_dirs()
             path = self._record_path(record.ingress_id)
+            if replay_only and not path.exists():
+                return None, False, False
             with locked_json_path(path):
                 current = self._read_record(path) if path.exists() else None
                 if path.exists() and current is None:
                     raise RuntimeError("gateway ingress record is unreadable")
                 if current is None:
+                    if replay_only:
+                        return None, False, False
                     if awaiting_auth:
                         assert self._index is not None and auth_limits is not None
                         if not self._index.reserve_auth(record, auth_limits):
@@ -341,7 +357,10 @@ class GatewayIngressStore:
                 if not _same_ingress_body(current, record):
                     conflict = (current, record)
                 else:
-                    if awaiting_auth or current.state == INGRESS_PENDING_AUTH:
+                    now = time.time()
+                    if _pending_auth_expired(current, now):
+                        return self._complete_auth_expiry(path, current, now), False, False
+                    if awaiting_auth or current.state == INGRESS_PENDING_AUTH or current.auth_expired:
                         assert self._index is not None
                         if self._index.auth_projection_needs_sync(
                             current.ingress_id, awaiting_auth=current.state == INGRESS_PENDING_AUTH,
@@ -356,10 +375,11 @@ class GatewayIngressStore:
     def pending_auth(self, channel: str, user_id: str, *, limit: int) -> list[GatewayIngressRecord]:
         self._ensure_dirs()
         assert self._index is not None
-        keys = self._index.auth_keys(channel, user_id, limit=limit)
+        now = time.time()
+        keys = self._index.auth_keys(channel, user_id, cutoff=now - _TERMINAL_RETENTION_SECONDS, limit=limit)
         records = (self._read_record(self._record_path(key)) for key in keys)
         return [record for record in records if record is not None and record.state == INGRESS_PENDING_AUTH
-                and (record.channel, record.user_id) == (channel, user_id)]
+                and (record.channel, record.user_id) == (channel, user_id) and not _pending_auth_expired(record, now)]
 
     def pending_auth_users(self, channel: str, *, limit: int) -> list[str]:
         self._ensure_dirs()
@@ -368,7 +388,8 @@ class GatewayIngressStore:
 
     def confirm_pending_auth(self, record: GatewayIngressRecord) -> bool:
         self._ensure_dirs()
-        return record.state == INGRESS_PENDING_AUTH and self._project_id(record.ingress_id) == record
+        return (record.state == INGRESS_PENDING_AUTH and self._project_id(record.ingress_id) == record
+                and not _pending_auth_expired(record, time.time()))
 
     def release_pending_auth(self, record: GatewayIngressRecord, owner_metadata: dict[str, object]) -> bool:
         if record.state != INGRESS_PENDING_AUTH:
@@ -403,6 +424,11 @@ class GatewayIngressStore:
                 raise RuntimeError("gateway ingress record is unreadable")
             if current != expected:
                 return False
+            if current.state == INGRESS_PENDING_AUTH and replacement.state == "prepared":
+                now = time.time()
+                if _pending_auth_expired(current, now):
+                    self._complete_auth_expiry(path, current, now)
+                    return False
             self._write_indexed(path, replacement)
             return True
 
@@ -650,8 +676,7 @@ class GatewayIngressStore:
                 rows.append(payload)
         return rows
 
-    # LLM: 只按 expires 部分索引领取固定批次，删除前在原规范路径锁内重验真实七天窗口。
-    # 函数用途: 清理过期终态与隔离证据，未完成责任永不自动删除。
+    # 固定批次回收，状态和保留期以原路径锁内读取的规范记录为准。
     def prune_terminal_records(self, *, now: float | None = None) -> None:
         if self.root is None:
             return
@@ -669,6 +694,11 @@ class GatewayIngressStore:
                     _sync_ingress_directory(path.parent)
                     record = None
                 self._index.settle(ingress_id, record, unreadable=path.exists() and record is None)
+        for ingress_id in self._index.expired_auth_keys(cutoff):
+            try:
+                self._project_id(ingress_id, expire_auth_at=current_time)
+            except (OSError, ValueError) as exc:
+                _LOGGER.warning("cannot expire pending gateway ingress id=%r error=%s", ingress_id, exc)
         for name in self._index.quarantine_expired(current_time):
             if re.fullmatch(r"[0-9a-f]{64}-[0-9a-f]{16}\.json", name) is None:
                 raise ValueError("invalid ingress quarantine projection key")
@@ -790,18 +820,26 @@ class GatewayIngressStore:
 
     # LLM: 修复与所有写者共用原跨进程路径锁；读取旧文件后不能无锁覆盖更新的投影。
     # 函数用途: 核读一个规范文件并修复其查找字段。
-    def _project_id(self, ingress_id: str) -> GatewayIngressRecord | None:
+    def _project_id(self, ingress_id: str, *, expire_auth_at: float | None = None) -> GatewayIngressRecord | None:
         assert self._index is not None
         path = self._record_path(ingress_id)
         with locked_json_path(path):
             exists = path.exists()
             record = self._read_record(path) if exists else None
+            if expire_auth_at is not None and record is not None and _pending_auth_expired(record, expire_auth_at):
+                return self._complete_auth_expiry(path, record, expire_auth_at)
             if record is not None and self._index.auth_projection_needs_sync(
                 ingress_id, awaiting_auth=record.state == INGRESS_PENDING_AUTH,
             ):
                 _sync_ingress_directory(path.parent)
             self._index.settle(ingress_id, record, unreadable=exists and record is None)
             return record
+
+    def _complete_auth_expiry(self, path: Path, record: GatewayIngressRecord, now: float) -> GatewayIngressRecord:
+        # 复用终态去重窗口，保留首条正文摘要，并在投影确认后释放认证容量。
+        terminal = replace(record, state="completed", updated_at=now, auth_expired=True)
+        self._write_indexed(path, terminal)
+        return terminal
 
     # LLM: intent 先提交；规范文件与投影之间任何错误都留下可核读责任，不把异常当成未发布证明。
     # 函数用途: 在已持规范路径锁时发布单条状态及其索引。
@@ -1213,16 +1251,19 @@ def _ensure_same_ingress_identity(
         raise ValueError(f"gateway ingress identity conflict for id={candidate.ingress_id}")
 
 
+def _pending_auth_expired(record: GatewayIngressRecord, now: float) -> bool:
+    return record.state == INGRESS_PENDING_AUTH and record.created_at < now - _TERMINAL_RETENTION_SECONDS
+
+
 # 重投可跨配置代次。通道管理器写入的回复展示策略沿用首次持久值，其余身份和正文仍按原摘要核验。
 def _same_ingress_body(
     current: GatewayIngressRecord,
     candidate: GatewayIngressRecord,
 ) -> bool:
-    if (INGRESS_PENDING_AUTH in {current.state, candidate.state}
-            and _has_owner_binding(current) != _has_owner_binding(candidate)):
-        if current.state == INGRESS_PENDING_AUTH and not _has_owner_binding(current):
+    if _has_owner_binding(current) != _has_owner_binding(candidate):
+        if (current.state == INGRESS_PENDING_AUTH or current.auth_expired) and not _has_owner_binding(current):
             candidate = _without_owner_binding(candidate)
-        elif candidate.state == INGRESS_PENDING_AUTH and not _has_owner_binding(candidate):
+        elif (candidate.state == INGRESS_PENDING_AUTH or candidate.auth_expired) and not _has_owner_binding(candidate):
             current = _without_owner_binding(current)
     if (current.kind == candidate.kind == "message"
             and current.metadata.get("reply_policy") != candidate.metadata.get("reply_policy")):

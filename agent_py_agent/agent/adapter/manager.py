@@ -74,7 +74,7 @@ from .ingress_index import (
     IngressAuthCoverageError,
     ingress_lane,
 )
-from .protocol import IncomingMessage, provider_message_reference
+from .protocol import FeishuEventDisposition, IncomingMessage, provider_message_reference
 
 logger = logging.getLogger(__name__)
 _SENSITIVE_COMMAND_UNAVAILABLE = "服务暂时不可用，命令没有执行，请稍后重试。"
@@ -1302,7 +1302,9 @@ class ChannelManager:
         register_channel_adapter(self, adapter)
         bind_pending_auth = getattr(adapter, "bind_pending_auth", None)
         if adapter.adapter_name == "feishu" and callable(bind_pending_auth):
-            bind_pending_auth(FeishuPendingAuth(self._enqueue_feishu_pending_auth, self._resume_feishu_pending_auth))
+            bind_pending_auth(FeishuPendingAuth(
+                self._enqueue_feishu_pending_auth, self._resume_feishu_pending_auth, self._check_feishu_direct_replay,
+            ))
 
     def _enqueue_feishu_pending_auth(
         self, msg: IncomingMessage, only_if_waiting: bool, freeze_owner: bool,
@@ -1334,10 +1336,26 @@ class ChannelManager:
             return "conflict"
         if current is None:
             return "full"
+        if current.auth_expired:
+            return "expired"
         if current.state != INGRESS_PENDING_AUTH:
             return "already_processed"
         _log_feishu_ingress_stage(current, "pending_auth")
         return "saved"
+
+    def _check_feishu_direct_replay(self, msg: IncomingMessage) -> FeishuEventDisposition | None:
+        store = self._delivery_worker.store
+        if not store.durable or msg.metadata.get("feishu_chat_type") != "p2p":
+            return None
+        record = self._build_ingress_record(msg, self._gateway_ingress_metadata(msg, freeze_owner=True))
+        current, _, conflict = store.put_if_absent(record, replay_only=True)
+        if conflict:
+            return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_IDENTITY_CONFLICT", "committed")
+        if current is None:
+            return None
+        if current.auth_expired:
+            return FeishuEventDisposition("ignored", "FEISHU_UNLOCK_QUEUE_EXPIRED", "committed")
+        return FeishuEventDisposition("accepted", "FEISHU_UNLOCK_QUEUE_ACCEPTED", "committed")
 
     def _resume_feishu_pending_auth(self, user_id: str) -> bool:
         adapter = self._adapters.get("feishu")

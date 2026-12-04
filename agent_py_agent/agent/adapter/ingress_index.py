@@ -3,6 +3,8 @@ from __future__ import annotations
 
 import json
 import logging
+import math
+import re
 import sqlite3
 from contextlib import contextmanager
 from pathlib import Path
@@ -70,6 +72,7 @@ class IngressIndex:
                 CREATE TABLE IF NOT EXISTS ingress_auth (
                     ingress_id TEXT PRIMARY KEY, channel TEXT NOT NULL, user_id TEXT NOT NULL, created_at REAL NOT NULL);
                 CREATE INDEX IF NOT EXISTS ingress_auth_scope ON ingress_auth(channel, user_id, created_at, ingress_id);
+                CREATE INDEX IF NOT EXISTS ingress_auth_age ON ingress_auth(created_at, ingress_id);
                 CREATE TABLE IF NOT EXISTS intents (ingress_id TEXT PRIMARY KEY);
                 CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT NOT NULL);
                 CREATE TABLE IF NOT EXISTS quarantine (name TEXT PRIMARY KEY, expires_at REAL NOT NULL);
@@ -145,14 +148,39 @@ class IngressIndex:
         db.execute("INSERT OR REPLACE INTO ingress_auth VALUES (?, ?, ?, ?)",
                    (record.ingress_id, record.channel, record.user_id, record.created_at))
 
-    def auth_keys(self, channel: str, user_id: str, *, limit: int) -> list[str]:
+    def auth_keys(self, channel: str, user_id: str, *, cutoff: float, limit: int) -> list[str]:
         with private_projection_connection(self.path, read_only=True) as db:
             if db.execute("SELECT value FROM meta WHERE key = 'auth_coverage'").fetchone() != ("1",):
                 raise IngressAuthCoverageError("pending authentication projection is being rebuilt")
             return [row[0] for row in db.execute(
-                "SELECT ingress_id FROM ingress_auth WHERE channel = ? AND user_id = ? "
-                "ORDER BY created_at, ingress_id LIMIT ?", (channel, user_id, limit),
+                "SELECT ingress_id FROM ingress_auth WHERE channel = ? AND user_id = ? AND created_at >= ? "
+                "ORDER BY created_at, ingress_id LIMIT ?", (channel, user_id, cutoff, limit),
             )]
+
+    def expired_auth_keys(self, cutoff: float, *, limit: int = 128) -> list[str]:
+        with self.connect() as db:
+            found = db.execute("SELECT value FROM meta WHERE key = 'auth_expiry_cursor'").fetchone()
+            cursor = (float("-inf"), "")
+            if found:
+                try:
+                    value = json.loads(found[0])
+                    if (not isinstance(value, list) or len(value) != 2
+                            or type(value[0]) not in (int, float) or not math.isfinite(value[0])
+                            or not isinstance(value[1], str) or re.fullmatch(r"[0-9a-f]{64}", value[1]) is None):
+                        raise ValueError("invalid pending authentication expiry cursor")
+                    cursor = tuple(value)
+                except (ValueError, TypeError, OverflowError, RecursionError):
+                    logger.warning("reset malformed ingress auth expiry cursor path=%s", self.path)
+            rows = db.execute(
+                "SELECT created_at, ingress_id FROM ingress_auth WHERE (created_at, ingress_id) > (?, ?) "
+                "AND created_at < ? ORDER BY created_at, ingress_id LIMIT ?", (*cursor, cutoff, limit),
+            ).fetchall()
+            # 不可读的原件保留以便修复，下一批仍能清理其后的记录。
+            if rows:
+                db.execute("INSERT OR REPLACE INTO meta VALUES ('auth_expiry_cursor', ?)", (json.dumps(rows[-1]),))
+            elif found:
+                db.execute("DELETE FROM meta WHERE key = 'auth_expiry_cursor'")
+            return [row[1] for row in rows]
 
     def auth_users(self, channel: str, *, limit: int) -> list[str]:
         key = f"auth_cursor:{channel}"
@@ -189,7 +217,6 @@ class IngressIndex:
                 db.execute("DELETE FROM ingress_auth WHERE ingress_id = ?", (ingress_id,))
             if record is None or awaiting_auth:
                 db.execute("DELETE FROM ingress WHERE ingress_id = ?", (ingress_id,))
-                db.execute("DELETE FROM ingress_correlation WHERE ingress_id = ?", (ingress_id,))
             else:
                 due = max(record.created_at, record.next_attempt_at, record.claim_expires_at if record.claim_owner else 0.0)
                 expires = record.updated_at + 7 * 24 * 60 * 60 if record.state == "completed" else None
@@ -197,6 +224,9 @@ class IngressIndex:
                     "DO UPDATE SET state=excluded.state, created_at=excluded.created_at, "
                     "due_at=excluded.due_at, expires_at=excluded.expires_at",
                     (ingress_id, record.state, record.created_at, due, expires))
+            if record is None or awaiting_auth or record.auth_expired:
+                db.execute("DELETE FROM ingress_correlation WHERE ingress_id = ?", (ingress_id,))
+            else:
                 from .protocol import provider_message_reference
                 submission = record.submission or {}
                 request_id = str(submission.get('request_id') or '')
