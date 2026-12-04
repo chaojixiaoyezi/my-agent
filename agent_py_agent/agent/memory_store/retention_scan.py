@@ -4175,6 +4175,10 @@ def _tool_output_actions(
         ):
             continue
         for output_dir in _task_tool_output_dirs(task_root):
+            if output_dir != task_root / "work/blobs/tool_outputs":
+                paths = subagent_scratch_paths(owner_home, output_dir)
+                if paths is None or subagent_scratch_currently_protected(owner_home, paths, pinned_ids):
+                    continue
             actions.append(
                 _action(
                     category="tool_output",
@@ -4224,6 +4228,39 @@ def subagent_scratch_child_protected(state: dict, authority: Path, pinned_ids) -
     # canonical 的 id 只在本子代理目录内解释。与目录身份冲突时保留现场。
     run_id = state["id"]
     return not isinstance(run_id, str) or run_id != authority.parent.name or run_id in pinned_ids
+
+
+def subagent_scratch_paths(owner: Path, scratch: Path) -> tuple[Path, Path] | None:
+    run = scratch.parent.parent if scratch.name == "tool_outputs" else scratch.parent
+    agents = run.parent
+    work = agents.parent
+    root = work.parent
+    if (agents.name != "agents" or work.name != "work"
+            or scratch not in {run / relative for relative in _SUBAGENT_SCRATCH_PATHS}
+            or not root.is_relative_to(owner / "tasks")
+            or canonical_task_root(owner, root) != (owner / "tasks", root)):
+        return None
+    return work / "state.json", run
+
+
+def subagent_scratch_currently_protected(owner: Path, paths: tuple[Path, Path], pinned_ids) -> bool:
+    parent_path, run = paths
+    authority = _subagent_state_path(run)
+    if authority is None:
+        return True
+    try:
+        parent_bytes = read_bytes_beneath(owner, parent_path.relative_to(owner).parts,
+                                          max_bytes=STORAGE_LANE_SLICE_BYTES)
+        child_bytes = read_bytes_beneath(owner, authority.relative_to(owner).parts,
+                                         max_bytes=STORAGE_LANE_SLICE_BYTES)
+        parent = json.loads(parent_bytes) if parent_bytes is not None else None
+        child = json.loads(child_bytes) if child_bytes is not None else None
+    except (OSError, ValueError, RecursionError):
+        return True
+    return (not isinstance(parent, dict) or not subagent_scratch_parent_terminal(parent)
+            or subagent_scratch_parent_pinned(parent, pinned_ids)
+            or not isinstance(child, dict) or not subagent_scratch_parent_terminal(child)
+            or subagent_scratch_child_protected(child, authority, pinned_ids))
 
 
 def _subagent_scratch_actions(
@@ -5827,6 +5864,13 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
                 raise ValueError("completed task trash authority is unreadable")
             if task.get("task_id") in pins.ids or completed_task_tree_protected(task, pins.ids):
                 return True
+        if row.get("category") in {"tool_output", "subagent_scratch"}:
+            source = Path(original)
+            paths = subagent_scratch_paths(pins.home, source)
+            if paths is not None and subagent_scratch_currently_protected(pins.home, paths, pins.ids):
+                return True
+            if paths is None and row.get("category") == "subagent_scratch":
+                raise ValueError("subagent scratch trash source is invalid")
         # S2-3g：会话回收把线程及其相关文件按会话根相对路径移进 payload/ 目录，原线程正文在 payload/threads/<名>
         #   （与 _trash_curator_dependency 同一读法）；其余类别的 payload 就是原文件本身。此前把目录当正文读必然失败，
         #   只要引用视图里有任一 ID，会话回收容器就被判为受保护（每拍记一条不可读错误），永远不会清除。

@@ -39,7 +39,6 @@ from ..conversation.models import ConversationThread
 from ..conversation.thread_ledger_segments import archive_dir_for
 from ..conversation.transcript_position_index import quiesce_transcript_derived
 from ..conversation.usage_index import UsageIndex
-from ..conversation.workspace_paths import canonical_task_root
 from ..gateway_parts.io import locked_file_transition, update_json_file_atomic
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import runtime_db_generation_guard
@@ -59,7 +58,6 @@ from .retention_models import (
 )
 from .retention_scan import (
     _DAY_SECONDS,
-    _SUBAGENT_SCRATCH_PATHS,
     _TRASH_COMMIT_PENDING,
     _conversation_ledger_active_paths,
     _conversation_ledger_member_paths,
@@ -92,8 +90,10 @@ from .retention_scan import (
     security_audit_prefix_fingerprint,
     security_audit_segment_fingerprint,
     subagent_scratch_child_protected,
+    subagent_scratch_currently_protected,
     subagent_scratch_parent_pinned,
     subagent_scratch_parent_terminal,
+    subagent_scratch_paths,
     task_scratch_unlocked,
     trash_payload_pinned,
     tree_fingerprint,
@@ -662,17 +662,11 @@ def _subagent_scratch_state_paths(home, action) -> tuple[Path, Path] | None:
     authority = action.authority_path
     if authority is None:
         return None
-    run_root = authority.parent
-    work = run_root.parent.parent
-    owner = Path(home.owner_home_dir)
-    task_root = work.parent
-    if (not task_root.is_relative_to(Path(home.owner_tasks_dir))
-            or canonical_task_root(owner, task_root) is None
-            or work.name != "work" or run_root.parent.name != "agents"
-            or action.path not in {run_root / relative for relative in _SUBAGENT_SCRATCH_PATHS}
-            or _subagent_state_path(run_root) != authority):
+    paths = subagent_scratch_paths(Path(home.owner_home_dir), action.path)
+    if paths is None:
         return None
-    return work / "state.json", authority
+    parent, run = paths
+    return (parent, authority) if _subagent_state_path(run) == authority else None
 
 
 def _subagent_scratch_unpinned(home, action, pinned_ids, state_paths) -> bool:
@@ -728,6 +722,23 @@ def _trash_tree(
             except BlockingIOError:
                 return replace(action, status="state_changed")
             if not _subagent_scratch_unpinned(home, action, pinned_ids, state_paths):
+                return replace(action, status="state_changed")
+        if action.category == "tool_output" and (
+            action.authority_path is None or action.path != action.authority_path.parent / "blobs/tool_outputs"
+        ):
+            owner = Path(home.owner_home_dir)
+            paths = subagent_scratch_paths(owner, action.path)
+            if paths is None:
+                return replace(action, status="state_changed")
+            parent, run = paths
+            try:
+                for path in (parent, run / "canonical_state.json", run / "state.json"):
+                    locks.enter_context(locked_json_path(path, blocking=False))
+            except BlockingIOError:
+                return replace(action, status="state_changed")
+            if (parent != action.authority_path or pinned_ids is None
+                    or not _authority_still_eligible(action, completed_task_pinned_ids=pinned_ids)
+                    or subagent_scratch_currently_protected(owner, paths, pinned_ids)):
                 return replace(action, status="state_changed")
         destination = _validated_destination(home, action)
         payload = destination / "payload"

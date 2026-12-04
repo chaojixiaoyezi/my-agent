@@ -1289,8 +1289,9 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
     assert not payload.exists()
 
 
-@pytest.mark.parametrize("phase", ["whole_tree", "purge"])
-def test_completed_tree_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monkeypatch, phase):
+@pytest.mark.parametrize("phase", ["workspace", "purge"])
+@pytest.mark.parametrize("category", ["completed_task", "tool_output", "subagent_scratch"])
+def test_retention_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monkeypatch, phase, category):
     from dataclasses import replace
     from datetime import UTC, datetime, timedelta
 
@@ -1307,7 +1308,7 @@ def test_completed_tree_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, 
     manager = tmp_path / "manager"
     task = home.owner_tasks_dir / "2025-01-01" / "workspace"
     parent_id, child_id = "parent-task", "retained-child"
-    old = NOW.timestamp() - 500 * 86400
+    old = NOW.timestamp() - (500 if category == "completed_task" else 90) * 86400
     old_iso = datetime.fromtimestamp(old, UTC).isoformat()
     monkeypatch.setattr(run_workspace, "time", SimpleNamespace(time=lambda: old))
     parent = run_workspace.activate_run_workspace(task, run_workspace.EnsureRunWorkspaceRequest(
@@ -1326,7 +1327,9 @@ def test_completed_tree_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, 
     ensure_subagent_task_workspace(workspace=manager, task=child)
     write_agent_run_state(build_agent_run_state(child))
     assert json.loads(parent.state_json.read_text())["child_run_ids"] == [child_id]
-    member = old_file(child_root / "inbox" / "original.txt", "preserve")
+    scratch = child_root / ("artifacts/tool_outputs" if category == "tool_output" else "inbox")
+    member = old_file(scratch / "original.txt", "preserve")
+    source = task if category == "completed_task" else scratch
 
     ref_root = home.owner_tasks_dir / "2026-10-01" / "ref-holder"
     holder = SubAgentTask(
@@ -1336,8 +1339,8 @@ def test_completed_tree_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, 
     ensure_subagent_task_workspace(workspace=manager, task=holder)
     _after_hot_quiet(monkeypatch)
     original = _complete_plan(service, now=NOW)
-    action = next(action for action in original.actions if action.category == "completed_task" and action.path == task)
-    if phase == "whole_tree":
+    action = next(action for action in original.actions if action.category == category and action.path == source)
+    if phase == "workspace":
         now = NOW
         current_payload = member
     else:
@@ -1345,7 +1348,7 @@ def test_completed_tree_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, 
                                       plan=replace(original, actions=(action,)), now=NOW).actions[0]
         assert moved.status == "trashed" and moved.destination is not None
         now = NOW + timedelta(days=90)
-        current_payload = moved.destination / "payload" / member.relative_to(task)
+        current_payload = moved.destination / "payload" / member.relative_to(source)
         original = _complete_plan(service, now=now)
         action = next(action for action in original.actions if action.category == "trash" and action.path == moved.destination)
     assert current_payload.read_text() == "preserve"
