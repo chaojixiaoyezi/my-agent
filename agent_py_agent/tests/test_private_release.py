@@ -889,8 +889,9 @@ def test_python_runtime_bundle_builds_verifies_installs_and_upgrades(c4_build_ca
     case = c4_build_case
     package = _prepare_python_build(case, python_dir)
     abi = "t" if python_dir.endswith("t") else "-"
+    gil_enabled = "False" if abi == "t" else "True"
     python = case.root / "runtime/bin/python3"
-    python.write_text(f"#!/bin/sh\nprintf '%s\\n' {version} {importlib.util.MAGIC_NUMBER.hex()} {abi}\n")
+    python.write_text(f"#!/bin/sh\nprintf '%s\\n' {version} {importlib.util.MAGIC_NUMBER.hex()} {abi} {gil_enabled}\n")
     assert build.main() == 0
     manifest = json.loads((case.root / "release.json").read_text())
     assert manifest["python"] == version
@@ -984,7 +985,7 @@ def test_bundled_package_priority_and_missing_defaults(tmp_path, names, selected
 def test_build_rejects_old_interpreter_without_compiling(c4_build_case, version):
     case = c4_build_case
     python = case.root / "runtime/bin/python3"
-    python.write_text(f"#!/bin/sh\nprintf '%s\\n' {version} {importlib.util.MAGIC_NUMBER.hex()} -\n")
+    python.write_text(f"#!/bin/sh\nprintf '%s\\n' {version} {importlib.util.MAGIC_NUMBER.hex()} - True\n")
     with pytest.raises(ValueError, match="Python ≥3.14"):
         build.main()
     assert not case.output.exists()
