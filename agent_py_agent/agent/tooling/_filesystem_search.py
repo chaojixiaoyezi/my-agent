@@ -36,12 +36,14 @@ from ._filesystem_helpers import (
     _discovery_process_budget,
     _DiscoveryCursor,
     _encode_discovery_cursor,
+    _finish_discovery_read,
     _iter_discovery_files,
     _mark_scan_timeout,
     _parse_discovery_cursor,
     _safe_discovery_path,
     _scan_budget_details,
     _scan_budget_expired,
+    _stop_discovery_process,
     path_resolution_error_outcome,
 )
 from ._filesystem_list import _LazyListWalk
@@ -1275,12 +1277,7 @@ def _rg_hits_from_process(
         _LOGGER.debug("rg hits read failed; falling back to python search", exc_info=True)
         return None
     finally:
-        try:
-            _stop_process(process)
-        finally:
-            if process.stdout is not None:
-                with contextlib.suppress(OSError):
-                    process.stdout.close()
+        _finish_discovery_read(process, _stop_process)
     state = _SEARCH_STATE.get()
     if stopped_early or return_code == 1 or (state is not None and state.output_stopped):
         return hits
@@ -1349,12 +1346,7 @@ def _rg_counts_from_process(
         _LOGGER.debug("rg counts read failed; falling back to python search", exc_info=True)
         return None
     finally:
-        try:
-            _stop_process(process)
-        finally:
-            if process.stdout is not None:
-                with contextlib.suppress(OSError):
-                    process.stdout.close()
+        _finish_discovery_read(process, _stop_process)
     state = _SEARCH_STATE.get()
     if return_code == 1 or (state is not None and state.output_stopped):
         return counts
@@ -1650,21 +1642,4 @@ def _hydrate_search_page(
 # LLM: 仅终止本调用创建的rg；TERM/KILL后wait均有界，kill成功后补wait以reap，不从取消回调关闭stdout。
 # 函数用途: 尽快结束搜索子进程并回收僵尸；管道留给主读线程finally关闭。
 def _stop_process(process: subprocess.Popen[str]) -> None:
-    if process.poll() is not None:
-        return
-    try:
-        process.terminate()
-    except OSError:
-        return
-    try:
-        process.wait(timeout=1)
-        return
-    except subprocess.TimeoutExpired:
-        pass
-    try:
-        if hasattr(signal, "SIGKILL"):
-            process.kill()
-    except OSError:
-        return
-    with contextlib.suppress(subprocess.TimeoutExpired, OSError):
-        process.wait(timeout=1)
+    _stop_discovery_process(process, signal)
