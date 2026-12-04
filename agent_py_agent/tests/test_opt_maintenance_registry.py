@@ -484,6 +484,61 @@ def test_pressure_prioritizes_display_archives_without_policy_changes(lane_home,
     assert state['pressure'] is pressure and lane_home.owner_retention_json.read_bytes() == before
 
 
+@pytest.mark.parametrize('scope', ['local', 'feishu'])
+def test_pressure_resumes_later_lanes_after_repeated_failure(lane_home, monkeypatch, scope):
+    from datetime import datetime, timezone
+
+    from agent_py_agent.agent.memory_archive.tool_output_retention import (
+        maintain_owner_tool_outputs_lane,
+    )
+    from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+    from agent_py_agent.agent.runtime_db.schema import runtime_db_path
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
+    from agent_py_agent.tests.test_issues_w9_tool_output_retention import artifact
+
+    home = lane_home
+    if scope == 'feishu':
+        scoped = ensure_owner_home(home.root, OwnerIdentity.provider_user('feishu', 'pressure-fixture'))
+        home = home_paths_with_owner(home, scoped)
+    else:
+        assert home.owner_id == 'local/main'
+
+    now = datetime.now(timezone.utc)
+    repo = RuntimeRepository(runtime_db_path(home.owner_home_dir))
+    output, _ = artifact((home, repo, now), age=180)
+    attempts = []
+
+    def fail_local_events(request):
+        attempts.append(request.home.owner_id)
+        raise OSError('local_events_io_failure')
+
+    _bind_lane(monkeypatch, fail_local_events, 'local_events')
+    _bind_lane(monkeypatch, maintain_owner_tool_outputs_lane, 'tool_outputs')
+    monkeypatch.setattr(owner_quota, 'owner_quota_pressure', lambda root: {'level': 'high'})
+    monkeypatch.setattr(maintenance.time, 'monotonic', lambda: 100.0)
+    options = {'quota_max_ms': 1000, 'quota_max_entries': 4096}
+    first = maintenance.run_owner_storage_maintenance_slice(
+        home, {}, _policy(), now=now.timestamp(), **options)
+    assert [error['kind'] for error in first['errors']] == ['local_events']
+    assert first['next_kind'] == 'conversation_ledgers'
+    assert {'local_events', 'tool_outputs', 'cache_tmp_trash'} <= set(first['pending_kinds'])
+    assert output.is_file()
+
+    second = maintenance.run_owner_storage_maintenance_slice(
+        home, {'storage_maintenance': json.loads(json.dumps(first))}, _policy(), now=now.timestamp() + 1, **options)
+    assert second['lane_reports']['tool_outputs']['deleted_items'] == 1
+    assert not output.exists()
+    assert second['cursors']['cache_tmp_trash']['complete'] is True
+    assert {'tool_outputs', 'cache_tmp_trash'} <= set(second['completed'])
+    assert attempts == [home.owner_id, home.owner_id]
+    assert [error['kind'] for error in second['errors']] == ['local_events']
+    assert 'local_events' in second['pending_kinds']
+
+
 # 函数用途: 高水位重到期遵守300秒边界，也不越过显式关闭和零间隔。
 @pytest.mark.parametrize('level', ['high', 'critical'])
 def test_pressure_redue_boundary(lane_home, monkeypatch, level):

@@ -1388,7 +1388,7 @@ def run_storage_maintenance_slice(previous: dict, adapters: dict, *, max_items: 
     start = ordered.index(next_kind)
     if order is not None:
         ordered = order
-        start = 0
+        start = ordered.index(next_kind) if previous.get("errors") and next_kind in ordered else 0
     for offset in range(len(ordered)):
         index = (start + offset) % len(ordered)
         key = ordered[index]
