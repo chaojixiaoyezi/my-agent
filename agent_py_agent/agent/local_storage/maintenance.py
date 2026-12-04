@@ -379,6 +379,49 @@ class LocalStoreMaintenanceMixin:
 
     # LLM: 原无参同步入口一次调用合同保留；显式step每次调用，ContextVar只含纯预算。
     # 函数用途: 在写门外准备本批完整raw行及正文。
+    def prepare_fts_downgrade_step(
+        self, *, target: str, target_schema_fingerprint: str | None = None,
+        expected_job_id: str | None = None, max_rows: int = 256,
+    ) -> dict:
+        """离线回退一片。停服并关闭所有写端后，方可根据 ready 回执切用旧版。"""
+        if target == "1117":
+            return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_FLAT_LAYOUT_UNVERIFIED",
+                "1117 使用平铺正文。先逐条验证离线副本的正文路径、摘要和引用，再由旧版读取验收。")
+        if target != "1203" or not isinstance(target_schema_fingerprint, str) or (
+                re.fullmatch(r"[0-9a-f]{64}", target_schema_fingerprint) is None):
+            return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_TARGET_INVALID",
+                "指定 1203，并提供该版本实际解释器和源码计算的 SQLite 结构摘要。")
+        if expected_job_id is not None and (not isinstance(expected_job_id, str)
+                or re.fullmatch(r"[0-9a-f]{32}", expected_job_id) is None):
+            return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_JOB_INVALID",
+                "从上一片回执复制 job_id 后重试。")
+        if type(max_rows) is not int or not 1 <= max_rows <= 256:
+            return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_ROWS_INVALID",
+                "每片 max_rows 须为 1 到 256 的整数。")
+
+        from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
+        from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, runtime_db_generation_guard
+        from .records import _derived_lock_path
+
+        try:
+            require_plain_sqlite_files(self.db_path, beneath=self.db_path.parent)
+            with (locked_json_path(_derived_lock_path(self), blocking=False), _fts_rebuild_lock(self),
+                  runtime_db_generation_guard(self.db_path, exclusive=True, create_intent=False)):
+                # 同时核对绕过产品代次锁的已有 SQLite 连接。调用方仍须排除新外部连接。
+                with sqlite_connections_locked_out(self.db_path):
+                    pass
+                return _fts_transaction(self, lambda conn: _fts_downgrade_step(
+                    self, conn, target_schema_fingerprint, expected_job_id, max_rows))
+        except _FtsRebuildDeferred as exc:
+            return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_FENCE_UNAVAILABLE",
+                "停止所有写端。按错误摘要核对重建锁、原任务代次和结构，再用同一 job_id 重试。",
+                error_type=type(exc).__name__, detail=str(exc))
+        except (RuntimeDatabaseDeferred, sqlite3.Error, OSError, ValueError) as exc:
+            details = sqlite_error_details(exc) if isinstance(exc, sqlite3.Error) else {}
+            return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_OFFLINE_REQUIRED",
+                "确认 Gateway、监督进程及所有 SQLite 写端已停止。按错误摘要检查库代次后，再用同一 job_id 重试。",
+                error_type=type(exc).__name__, detail=str(exc), sqlite_category=details.get("category"))
+
     def _prepare_fts_rebuild(self):
         return _fts_prepare(self)
 
@@ -1786,13 +1829,99 @@ def _fts_job(conn):
     return job
 
 
+def _fts_metadata_fingerprint(state, replacement):
+    """仅替换 SQLite 结构摘要这一行，保留所有真实表、触发器和 FTS 状态围栏。"""
+    match = [row for row in state if len(row) == 2 and row[0] == "sqlite_schema_fingerprint"]
+    if (len(match) != 1 or not isinstance(match[0][1], str)
+            or re.fullmatch(r"[0-9a-f]{64}", match[0][1]) is None):
+        raise _FtsRebuildDeferred("fts rebuild deferred: invalid sqlite schema fingerprint fence")
+    return tuple((row[0], replacement) if row == match[0] else row for row in state)
+
+
+def _fts_downgrade_receipt(status, code, next_action, *, changed=False, **facts):
+    return {"status": status, "ready": status == "ready", "code": code,
+            "effect_outcome": "committed" if changed else "not_started",
+            "next_action": next_action, **facts}
+
+
+def _fts_downgrade_step(store, conn, target_fingerprint, expected_job_id, max_rows):
+    job = _fts_job(conn)
+    current_id = job["job_id"] if job is not None else None
+    if expected_job_id is not None and expected_job_id != current_id:
+        return _fts_downgrade_receipt("blocked", "FTS_DOWNGRADE_JOB_CHANGED",
+            "当前重建任务已改变。核对回执中的 job_id 后，明确重新开始回退准备。", job_id=current_id)
+    if job is None:
+        return _fts_downgrade_receipt("ready", "FTS_DOWNGRADE_NO_JOB",
+            "没有在途 FTS 重建。保持所有写端停止，继续核对其他存储域。")
+    phase, schema = job["phase"], _fts_pending_delta_schema(conn)
+    if phase != "complete":
+        if tuple(json.loads(job["identity"])) != _rebuild_db_identity(store.db_path):
+            raise _FtsRebuildDeferred("fts downgrade deferred: current database identity differs from stored job")
+        state = _read_rebuild_state(conn)
+        target_state = _fts_metadata_fingerprint(state, target_fingerprint)
+        if job["state"] not in {_fts_pack(state), _fts_pack(target_state)}:
+            raise _FtsRebuildDeferred("fts downgrade deferred: current structure differs from stored job")
+    witness = _fts_witness_schema(conn)
+    if witness is not None and not _fts_witness_available(conn):
+        raise _FtsRebuildDeferred("fts downgrade deferred: verification witness schema changed")
+    if witness is not None and len(conn.execute(
+            "SELECT 1 FROM maintenance_fts_verify_witness LIMIT ?", (len(_RECORD_BUCKET_NAMES) + 5,)
+    ).fetchall()) > len(_RECORD_BUCKET_NAMES) + 4:
+        raise _FtsRebuildDeferred("fts downgrade deferred: too many verification witnesses")
+
+    if schema is not None:
+        # 只移除去重索引。原始 delta 流、ack、影子正文和当前检索索引全保留。
+        selected = tuple(row[0] for row in conn.execute(
+            "SELECT rid FROM maintenance_fts_delta_pending ORDER BY rid LIMIT ?", (max_rows,)))
+        if selected:
+            conn.execute("DELETE FROM maintenance_fts_delta_pending WHERE rid<=?", (selected[-1],))
+            return _fts_downgrade_receipt("retry", "FTS_DOWNGRADE_MORE_MARKERS",
+                "保持所有写端停止，使用同一 job_id 继续下一片。",
+                changed=True, job_id=current_id, retired_markers=len(selected))
+    changed = schema is not None or witness is not None
+    if phase != "complete":
+        if schema is not None:
+            for name in _fts_capture_sql():
+                conn.execute("DROP TRIGGER " + name)
+            for statement in _fts_capture_sql(legacy=True).values():
+                conn.execute(statement)
+        target_state = _fts_metadata_fingerprint(_read_rebuild_state(conn), target_fingerprint)
+        if phase in {"verify", "map_gc", "map"}:
+            _fts_update(conn, phase="delta", verify_cursor=None, verified_count=0, verified_epoch=None, directory=None)
+            changed = True
+        target_state = _fts_pack(target_state)
+        if job["state"] != target_state:
+            conn.execute("UPDATE maintenance_fts_job SET state=?, generation=generation+1 WHERE slot=1",
+                         (target_state,))
+            changed = True
+    if schema is not None:
+        conn.execute("DROP TABLE maintenance_fts_delta_pending")
+    if witness is not None:
+        conn.execute("DROP TABLE maintenance_fts_verify_witness")
+    current = _fts_job(conn)
+    return _fts_downgrade_receipt("ready", "FTS_DOWNGRADE_1203_PREPARED",
+        "保持所有写端停止。用已核验的 1203 解释器重开同一库并验证一个维护片及写后检索。",
+        changed=changed, job_id=current_id, generation=current["generation"], phase=current["phase"])
+
+
 def _fts_migrate_delta(store, expected):
     def operation(conn):
         job = _fts_job(conn)
         if not _fts_same_job(job, expected):
             raise BlockingIOError('local_store_rebuild_snapshot_changed')
-        if _fts_pack(_read_rebuild_state(conn)) != job['state']:
-            raise _FtsRebuildDeferred('fts rebuild deferred: stored structure fence changed')
+        state = _read_rebuild_state(conn)
+        if _fts_pack(state) != job['state']:
+            # 1117 首次由新版打开、及目标 SQLite ABI 差异只允许改结构摘要，不放松其它围栏。
+            try:
+                saved = json.loads(job['state'])
+                previous = next(row[1][1] for row in saved if row[0] == ['str', 'sqlite_schema_fingerprint'])
+                rebased = _fts_metadata_fingerprint(state, previous)
+            except (IndexError, StopIteration, TypeError, ValueError) as exc:
+                raise _FtsRebuildDeferred('fts rebuild deferred: invalid prior sqlite structure fence') from exc
+            if _fts_pack(rebased) != job['state']:
+                raise _FtsRebuildDeferred('fts rebuild deferred: stored structure fence changed')
+        if tuple(json.loads(job['identity'])) != _rebuild_db_identity(store.db_path):
+            raise _FtsRebuildDeferred('fts rebuild deferred: database identity differs from stored job')
         conn.execute(_FTS_DELTA_PENDING_SQL)
         for name in _fts_capture_sql(legacy=True):
             conn.execute('DROP TRIGGER ' + name)

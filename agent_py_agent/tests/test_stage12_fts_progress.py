@@ -212,3 +212,55 @@ def test_verified_slice_survives_managed_commit_after_prepare(tmp_path, monkeypa
     with store._connection() as conn:
         job = maintenance._fts_job(conn)
         assert job['phase'] == 'verify' and job['verify_cursor'] is not None
+
+
+def test_fts_downgrade_retires_only_markers_and_can_reupgrade(tmp_path):
+    from agent_py_agent.agent.local_storage.schema import _local_schema_fingerprint
+
+    store = LocalStore(tmp_path / 'local.db')
+    for identifier in ('first', 'second', 'third'):
+        _write_record(store, identifier, 'original indexed content')
+    store.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
+    for _ in range(32):
+        with store._connection() as conn:
+            job = maintenance._fts_job(conn)
+        if job['phase'] == 'verify':
+            break
+        store.rebuild_fts_step(max_rows=1, max_ms=5000)
+    else:
+        raise AssertionError('verification phase did not start')
+    for identifier in ('first', 'second', 'third'):
+        _write_record(store, identifier, 'latest indexed content')
+    with store._connection() as conn:
+        job_id = maintenance._fts_job(conn)['job_id']
+        before = [tuple(row) for row in conn.execute('SELECT * FROM maintenance_fts_delta ORDER BY seq')]
+    options = dict(target='1203', target_schema_fingerprint=_local_schema_fingerprint(True), max_rows=1)
+    wrong = store.prepare_fts_downgrade_step(**options, expected_job_id='1' * 32)
+    assert wrong['code'] == 'FTS_DOWNGRADE_JOB_CHANGED' and not wrong['ready']
+    assert not store.prepare_fts_downgrade_step(target='1117')['ready']
+    with store._connection() as conn:
+        blocked = store.prepare_fts_downgrade_step(**options, expected_job_id=job_id)
+        assert not blocked['ready'] and blocked['effect_outcome'] == 'not_started'
+        assert conn.execute('SELECT COUNT(*) FROM maintenance_fts_delta_pending').fetchone()[0] == 3
+    for _ in range(3):
+        result = store.prepare_fts_downgrade_step(**options, expected_job_id=job_id)
+        assert result['status'] == 'retry' and result['retired_markers'] == 1
+        with store._connection() as conn:
+            assert [tuple(row) for row in conn.execute('SELECT * FROM maintenance_fts_delta ORDER BY seq')] == before
+    result = store.prepare_fts_downgrade_step(**options, expected_job_id=job_id)
+    assert result['ready'] and result['phase'] == 'delta'
+    with store._connection() as conn:
+        job = maintenance._fts_job(conn)
+        assert job['job_id'] == job_id and job['state'] == maintenance._fts_pack(maintenance._read_rebuild_state(conn))
+        assert maintenance._fts_pending_delta_schema(conn) is None
+        assert not maintenance._fts_witness_available(conn)
+        assert [tuple(row) for row in conn.execute('SELECT * FROM maintenance_fts_delta ORDER BY seq')] == before
+    assert store.prepare_fts_downgrade_step(**options, expected_job_id=job_id)['effect_outcome'] == 'not_started'
+    _write_record(store, 'second', 'post downgrade write')
+    store.rebuild_fts_step(max_rows=1, max_ms=5000)
+    with store._connection() as conn:
+        assert maintenance._fts_job(conn)['job_id'] == job_id
+        assert maintenance._fts_pending_delta_schema(conn) is not None
+        assert [row[0] for row in conn.execute(
+            "SELECT id FROM records_fts WHERE records_fts MATCH 'post downgrade'"
+        )] == ['second']

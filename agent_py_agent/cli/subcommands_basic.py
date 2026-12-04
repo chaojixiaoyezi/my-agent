@@ -314,4 +314,9 @@ def add_local_store_subcommands(sub: argparse._SubParsersAction) -> None:
         default="",
         help="显式指定要重建的工作区；应与对应运行实例的 workspace root 一致",
     )
+    local_rebuild.add_argument("--prepare-fts-downgrade", choices=["1117", "1203"],
+                               help="停止所有写端后，为指定旧版准备一片 FTS 回退")
+    local_rebuild.add_argument("--target-fts-source", help="目标版本的干净 Git 工作树")
+    local_rebuild.add_argument("--target-fts-python", help="实际用于启动目标旧版的 Python 路径")
+    local_rebuild.add_argument("--expected-fts-job", help="续跑时使用上片返回的 job_id")
     local_rebuild.set_defaults(func=deferred_cli_handler(".local_repair_commands", "cmd_local_rebuild"))

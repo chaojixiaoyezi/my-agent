@@ -748,10 +748,14 @@ def _weak_lock_for(guard: threading.Lock, table: weakref.WeakValueDictionary, ke
         return holder
 
 
+def _derived_lock_path(store):
+    return store.db_path.with_name(store.db_path.name + ".derived-records")
+
+
 # 函数用途: 串行化同库派生记录正文写入、删除与TTL清理；upsert 走共享锁，删除与清理走排他锁。
 @contextmanager
 def _derived_mutation_lock(store):
-    lock_path = store.db_path.with_name(store.db_path.name + ".derived-records")
+    lock_path = _derived_lock_path(store)
     rw_lock = _weak_lock_for(_DERIVED_RW_LOCKS_GUARD, _DERIVED_RW_LOCKS, lock_path.resolve(), _DerivedMutationRWLock)
     if _derived_mutation_shared.get():
         with rw_lock.shared():
