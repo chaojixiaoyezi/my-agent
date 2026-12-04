@@ -24,6 +24,26 @@ def _payload(request_id, owner, text="synthetic"):
     return {"id": request_id, "user_id": owner, "goal": text, "status": "pending"}
 
 
+def test_inbox_wal_uses_normal_synchronous_for_cold_and_warm_connections(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.gateway_parts.inbox_fairness import _connect, _initialize
+
+    with closing(sqlite3.connect(tmp_path / "initialize.sqlite3")) as conn:
+        _initialize(conn)
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    with _connect(paths, create=True) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+    with _connect(paths) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+
+
 def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
     policy = GatewayInboxPolicy(10, 20, 1000, 2500)
     configured = gateway_paths_from_root(tmp_path, inbox_policy=policy)

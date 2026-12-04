@@ -221,6 +221,7 @@ def _connect(
                     if _regular_identity(path) != identity:
                         raise OSError("gateway inbox ledger changed during connect")
                     if conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+                        conn.execute("PRAGMA synchronous=NORMAL")
                         conn.execute("PRAGMA cache_size=-256")
                         conn.execute("PRAGMA journal_size_limit=262144")
                         if not require_budget_before_commit:
@@ -248,6 +249,7 @@ def _connect(
 def _initialize(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     ensure_sqlite_wal(conn)
+    conn.execute("PRAGMA synchronous=NORMAL")
     with conn:
         conn.executescript("""
             BEGIN IMMEDIATE;
