@@ -790,14 +790,35 @@ def _bwrap_mount_limit(argv: list[str]) -> int:
     return argv.index("--", start) if "--" in argv[start:] else len(argv)
 
 
-# LLM: 只裁剪stderr命中的瞬时try-bind及同时消失的侧车，不动硬RO/用户命令；调用方还须守住无stdout、失败码及重试上限。
-# 函数用途: 返回可供有界重试的侧车挂载参数；未确认是瞬时侧车错误时不重试。
+# 只有 bwrap 的实际失败源或完整目标路径才能触发重试，不能用路径子串匹配。
+def _sidecar_retry_matches(line: str, source: str, target: str) -> bool:
+    source_failure = "bwrap: Can't find source path "
+    bind_failure = "bwrap: Can't bind mount "
+    if line.startswith(source_failure):
+        return line.startswith(f"{source_failure}{source}: ")
+    if line.startswith(bind_failure):
+        return (line.startswith(f"{bind_failure}/oldroot{source} on ")
+                or f" on /newroot{target}: " in line)
+    return False
+
+
+# 只裁剪已确认失败的瞬时 try-bind；隐私遮罩及其他硬挂载失败均须原样返回。
 def prune_transient_bwrap_sidecar_mounts(argv: list[str], stderr: str) -> list[str] | None:
-    if not any(marker in stderr for marker in ("bwrap: Can't bind mount ", "bwrap: Can't find source path ")):
+    errors = tuple(line for line in stderr.splitlines() if line.startswith("bwrap: "))
+    if not errors:
         return None
     limit = _bwrap_mount_limit(argv)
     if any("bwrap:" in str(item) for item in argv[limit + 1:]):
         return None
+    # 遮罩的源是 /dev/null，失败来自目标而非侧车源消失，不能归因给同一目标的 try-bind。
+    for index in range(limit - 2):
+        if argv[index:index + 2] != ["--ro-bind", HIDDEN_FILE_MASK_SOURCE]:
+            continue
+        target = argv[index + 2]
+        if any(line.startswith(
+            f"bwrap: Can't bind mount /oldroot{HIDDEN_FILE_MASK_SOURCE} on /newroot{target}: "
+        ) for line in errors):
+            return None
     pruned: list[str] = []
     matched_stderr = False
     index = 0
@@ -805,7 +826,7 @@ def prune_transient_bwrap_sidecar_mounts(argv: list[str], stderr: str) -> list[s
         if index + 2 < limit and argv[index] == '--ro-bind-try':
             source, target = argv[index + 1:index + 3]
             if _is_ephemeral_readonly_sidecar(Path(source)):
-                matched = source in stderr or target in stderr
+                matched = any(_sidecar_retry_matches(line, source, target) for line in errors)
                 matched_stderr = matched_stderr or matched
                 if matched or not Path(source).exists():
                     index += 3
