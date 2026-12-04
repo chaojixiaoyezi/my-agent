@@ -230,7 +230,7 @@ def _git(descriptor, arguments, deadline=None):
     lit = () if any(isinstance(a, _Spec) for a in arguments) else ("--literal-pathspecs",)
     git = ["git", "--no-pager", *lit, "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-c", "core.attributesFile=" + os.devnull, "-c", "core.fsmonitor=false", "-c", "color.ui=never", "-c", "color.diff=never", "-c", "color.status=never", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/", "-c", "core.worktree=.", *arguments]
     if shared_deadline:
-        git.insert(1, "--git-dir=.git")
+        git[1:1] = ["--git-dir=.git", "--work-tree=."]
     command = [sys.executable, "-c", "import os,sys; os.fchdir(int(sys.argv[1])); os.execvpe(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor), *git]
     with subprocess.Popen(command, cwd="/", pass_fds=(descriptor,), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         try:

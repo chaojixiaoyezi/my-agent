@@ -229,7 +229,7 @@ class _DeleteReadBudget:
         self.size += size
 
 
-def _delete_index_bucket(root, parts, shard, budget, read_budget):
+def _delete_index_bucket(root, parts, required_prefix, budget, read_budget):
     try:
         directory = open_directory_beneath(root, parts, require_dir_fd=True)
     except FileNotFoundError:
@@ -238,9 +238,18 @@ def _delete_index_bucket(root, parts, shard, budget, read_budget):
         with os.scandir(directory) as entries:
             for entry in entries:
                 name = entry.name
-                if shard is None and name in _SHARDS:
-                    continue
-                if _INDEX_NAME.fullmatch(name) is None or (shard is not None and not name.startswith(shard)):
+                if required_prefix is None:
+                    if name in _SHARDS:
+                        continue
+                    if name == ".gc-quarantine":
+                        # GC 保留原摘要文件名，隔离目录只接受叶子，并沿用本批预算。
+                        budget, emptied = _delete_index_bucket(root, (*parts, name), "", budget, read_budget)
+                        if not emptied:
+                            return budget, False
+                        continue
+                if _INDEX_NAME.fullmatch(name) is None or (
+                    required_prefix is not None and not name.startswith(required_prefix)
+                ):
                     raise NoFollowPathError("unexpected transcript index member")
                 if not budget or read_budget.max_bytes - read_budget.size < TRANSCRIPT_ROTATE_BYTES:
                     return budget, False
@@ -249,7 +258,7 @@ def _delete_index_bucket(root, parts, shard, budget, read_budget):
                 budget -= 1
     finally:
         os.close(directory)
-    if shard is not None and not _remove_empty(root, parts):
+    if required_prefix is not None and not _remove_empty(root, parts):
         return budget, False
     return budget, True
 

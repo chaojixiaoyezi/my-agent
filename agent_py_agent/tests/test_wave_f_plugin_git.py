@@ -43,6 +43,31 @@ def test_git_returns_real_status_and_diff(repository, action):
     assert result["clean"] is result["truncated"] is False
 
 
+@pytest.mark.parametrize("action", ["workspace.git.inspect", "workspace.git.diff"])
+@pytest.mark.parametrize("bare", [False, True], ids=["non-bare", "bare"])
+def test_git_reads_only_workspace_with_external_worktree_config(repository, tmp_path, action, bare):
+    context, root = repository
+    outside = tmp_path / "outside-workspace"
+    outside.mkdir()
+    (outside / "tracked.txt").write_text("outside-content\n")
+    (outside / "outside-only.txt").touch()
+    (root / "workspace-only.txt").touch()
+    git_dir = root / ".git"
+    relative_worktree = os.path.relpath(outside, git_dir)
+    with (git_dir / "config").open("a") as config:
+        config.write(f'\n[core]\n\tworktree = "{relative_worktree}"\n\tbare = {str(bare).lower()}\n')
+
+    result = portal_target(action)(context, {"workspace_dir": str(root)})
+    assert result["branch"] == "main"
+    assert result["changed_files"] == [
+        {"status": "M", "path": "tracked.txt"},
+        {"status": "??", "path": "workspace-only.txt"},
+    ]
+    assert "-before\n+after\n" in result["diff"]
+    assert "outside-content" not in result["diff"]
+    assert result["clean"] is result["truncated"] is False
+
+
 def test_metadata_entry_budget_prevents_git_launch(repository, monkeypatch):
     context, root = repository
     monkeypatch.setattr(files, "_GIT_LIMITS", replace(files._GIT_LIMITS, max_entries=2))
