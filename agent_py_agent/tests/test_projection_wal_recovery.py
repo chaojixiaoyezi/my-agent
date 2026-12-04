@@ -189,6 +189,17 @@ def _assert_no_wal_sidecars(path):
     assert not path.with_name(path.name + "-shm").exists()
 
 
+def _projection_tree_snapshot(gateway):
+    snapshot = {}
+    for path in gateway.rglob("*"):
+        info = path.stat()
+        snapshot[path.relative_to(gateway)] = (
+            info.st_ino, info.st_mode, info.st_mtime_ns, info.st_ctime_ns,
+            path.read_bytes() if path.is_file() else None,
+        )
+    return snapshot
+
+
 def test_cold_wal_projections_keep_ready_active_and_recovery_reads(tmp_path):
     inbox = tmp_path / "requests" / "pending"
     inbox.mkdir(parents=True)
@@ -261,6 +272,8 @@ os._exit(0)
     subprocess.run([sys.executable, "-c", code, os.fspath(index.path)], check=True, timeout=15)
     recovery_wal = index.path.with_name(index.path.name + "-wal")
     assert recovery_wal.stat().st_size > 32
+    # 模拟热 WAL 缺 SHM，SQLite 普通只读连接也可能重建此侧车。
+    index.path.with_name(index.path.name + "-shm").unlink(missing_ok=True)
     non_target = gateway / "other.sqlite3"
     with closing(sqlite3.connect(non_target)) as db:
         assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
@@ -273,8 +286,13 @@ os._exit(0)
         )
 
     args = ["--owner-home", str(owner), "--gateway-root", str(gateway)]
+    snapshot = _projection_tree_snapshot(gateway)
     assert rollback_main(args) == 0
-    assert json.loads(capsys.readouterr().out)["effect_outcome"] == "not_started"
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["state"], receipt["effect_outcome"]) == ("preview", "not_started")
+    for needle in (ready_db.name, index.path.name, "--apply"):
+        assert needle in receipt["next_action"]
+    assert _projection_tree_snapshot(gateway) == snapshot
     assert recovery_wal.stat().st_size > 32
     with ready_db.open("rb") as db_file:
         db_file.seek(18)
@@ -291,6 +309,10 @@ os._exit(0)
 
     assert rollback_main([*args, "--apply"]) == 0
     assert json.loads(capsys.readouterr().out)["state"] == "ready"
+    snapshot = _projection_tree_snapshot(gateway)
+    assert rollback_main(args) == 0
+    assert json.loads(capsys.readouterr().out)["state"] == "ready"
+    assert _projection_tree_snapshot(gateway) == snapshot
     for path, query, expected in (
         (ready_db, "SELECT COUNT(*) FROM requests", (0,)),
         (index.path, "SELECT COUNT(*) FROM entries WHERE pending=1", (2,)),
@@ -302,3 +324,41 @@ os._exit(0)
         _assert_no_wal_sidecars(path)
     with closing(sqlite3.connect(non_target)) as db:
         assert db.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+
+
+@pytest.mark.parametrize("recovery_projection", [False, True])
+def test_offline_rollback_preview_checks_default_gateway_and_refuses_recovery_intent(
+    tmp_path, capsys, recovery_projection,
+):
+    owner = tmp_path / "offline-owner"
+    owner.mkdir(mode=0o700)
+    RuntimeRepository(owner / "runtime.db")
+    gateway = owner / "workspace" / "runtime" / "services" / "gateway"
+    ready_path = gateway / "request-ready.sqlite3"
+    recovery_path = recovery.RecoveryPendingIndex(gateway).path
+    target = recovery_path if recovery_projection else ready_path
+    target.parent.mkdir(parents=True)
+    args = ["--owner-home", str(owner)]
+
+    with closing(sqlite3.connect(target)) as db:
+        db.execute("CREATE TABLE projection (value INTEGER)")
+        assert db.execute("PRAGMA journal_mode=WAL").fetchone() == ("wal",)
+    snapshot = _projection_tree_snapshot(gateway)
+    assert rollback_main(args) == 0
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["state"], receipt["effect_outcome"]) == ("preview", "not_started")
+    assert target.name in receipt["next_action"]
+    assert _projection_tree_snapshot(gateway) == snapshot
+
+    # 恢复标记即使没有主库也必须阻止旧版就绪结论。
+    target.unlink()
+    target.with_name(target.name + ".recovery-intent.json").write_text("{}", encoding="utf-8")
+    snapshot = _projection_tree_snapshot(gateway)
+    assert rollback_main(args) == 2
+    receipt = json.loads(capsys.readouterr().out)
+    assert (receipt["state"], receipt["error_code"], receipt["effect_outcome"]) == (
+        "refused", "GATEWAY_PROJECTION_ROLLBACK_BLOCKED", "not_started",
+    )
+    assert target.name in receipt["next_action"]
+    assert "recovery_pending" in receipt["next_action"]
+    assert _projection_tree_snapshot(gateway) == snapshot

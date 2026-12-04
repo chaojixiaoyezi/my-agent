@@ -5,6 +5,7 @@ from __future__ import annotations
 
 import argparse
 import json
+import os
 import sqlite3
 from collections.abc import Sequence
 from contextlib import ExitStack, closing
@@ -21,7 +22,10 @@ from ..agent.gateway_parts.recovery_pending_index import (
 from ..agent.gateway_parts.request_ready_schema import READY_INDEX_FILENAME
 from ..agent.io.readonly_sqlite import _projection_directory, _regular_identity
 from ..agent.io.sqlite_pool import open_budgeted_sqlite
-from ..agent.io.sqlite_probe import sqlite_connections_locked_out
+from ..agent.io.sqlite_probe import (
+    _require_no_local_database_handles,
+    sqlite_connections_locked_out,
+)
 from ..agent.runtime_db.recovery_guard import (
     RuntimeDatabaseDeferred,
     runtime_db_generation_guard,
@@ -139,12 +143,88 @@ def _verify_explicit_gateway_root(path: Path) -> Path:
     return path
 
 
-def _prepare_gateway_projections(owner_home: Path, gateway_root: Path | None, receipt: dict) -> None:
+def _gateway_projection_paths(owner_home: Path, gateway_root: Path | None) -> tuple[Path, Path]:
     if gateway_root is None:
         home = SimpleNamespace(owner_home_dir=owner_home)
         gateway_root = runtime_paths_for_agent(None, owner_home, home)["gateway_workspace"]
     gateway_root = gateway_root.absolute()
-    paths = (gateway_root / READY_INDEX_FILENAME, RecoveryPendingIndex(gateway_root).path)
+    return gateway_root / READY_INDEX_FILENAME, RecoveryPendingIndex(gateway_root).path
+
+
+def _projection_needs_wal_rollback(path: Path) -> bool:
+    """只观察离线文件头，避免 SQLite 在热 WAL 上生成或改写 SHM。"""
+    with ExitStack() as stack:
+        try:
+            parent_fd, verify = stack.enter_context(
+                _projection_directory(path, read_only=True, require_private_directory=False),
+            )
+        except FileNotFoundError:
+            return False
+        identity = _regular_identity(path, require_owner=True)
+        sidecars = _projection_sidecar_identities(path, require_owner=True)
+        if runtime_db_recovery_pending(path):
+            raise RuntimeDatabaseDeferred("recovery_pending")
+        if identity is None:
+            if any(sidecars):
+                raise RuntimeDatabaseDeferred("orphan_projection_sidecars")
+            return False
+        if sidecars[0] is not None:
+            raise RuntimeDatabaseDeferred("projection_rollback_journal_present")
+
+        # 关闭同一 inode 的原始描述符会释放本进程 SQLite 的 POSIX 文件锁。
+        _require_no_local_database_handles(path)
+        options = {"dir_fd": parent_fd} if parent_fd is not None else {}
+        flags = os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0)
+        descriptor = os.open(path.name if options else path, flags, **options)
+        with os.fdopen(descriptor, "rb", buffering=0) as source:
+            before = os.fstat(source.fileno())
+            if (before.st_dev, before.st_ino) != identity:
+                raise RuntimeDatabaseDeferred("connection_generation_conflict")
+            header = source.read(100)
+            verify()
+            after = os.fstat(source.fileno())
+            if (
+                (before.st_size, before.st_mtime_ns, before.st_ctime_ns)
+                != (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+                or _regular_identity(path, require_owner=True) != identity
+                or _projection_sidecar_identities(path, require_owner=True) != sidecars
+                or runtime_db_recovery_pending(path)
+            ):
+                raise RuntimeDatabaseDeferred("connection_generation_conflict")
+
+        if len(header) != 100 or header[:16] != b"SQLite format 3\x00":
+            raise RuntimeDatabaseDeferred("projection_sqlite_header_invalid")
+        version = header[18:20]
+        if version == b"\x02\x02":
+            return True
+        if version != b"\x01\x01" or any(sidecars):
+            raise RuntimeDatabaseDeferred("projection_journal_format_unverified")
+        return False
+
+
+def _preview_gateway_projections(owner_home: Path, gateway_root: Path | None, receipt: dict) -> None:
+    pending = []
+    for path in _gateway_projection_paths(owner_home, gateway_root):
+        try:
+            if _projection_needs_wal_rollback(_canonical_gateway_root(path)):
+                pending.append(path.name)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            reason = getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+            receipt.update(
+                state="refused",
+                error_code="GATEWAY_PROJECTION_ROLLBACK_BLOCKED",
+                next_action=(f"无法核实 {path.name} 的回退就绪状态（{reason}）。请停止所有 Gateway、adapter 和外部连接，"
+                             "检查离线副本的权限与恢复标记，然后重新预览。"),
+            )
+            return
+    if pending:
+        action = f" Gateway 投影 {', '.join(pending)} 使用 WAL，传 --apply 切回 DELETE。"
+        if receipt["state"] == "ready":
+            receipt["next_action"] = "runtime.db 无待转换外置结果。"
+        receipt.update(state="preview", next_action=receipt["next_action"] + action)
+
+
+def _prepare_gateway_projections(owner_home: Path, gateway_root: Path | None, receipt: dict) -> None:
     changed = False
     checkpointed = False
 
@@ -152,7 +232,7 @@ def _prepare_gateway_projections(owner_home: Path, gateway_root: Path | None, re
         nonlocal checkpointed
         checkpointed = True
 
-    for path in paths:
+    for path in _gateway_projection_paths(owner_home, gateway_root):
         try:
             changed |= _restore_projection_journal(_canonical_gateway_root(path), mark_checkpoint)
         except (OSError, ValueError, sqlite3.Error) as exc:
@@ -201,6 +281,8 @@ def main(argv: Sequence[str] | None = None) -> int:
     receipt = prepare_runtime_db_rollback(args.owner_home, budget=budget or None, apply=bool(args.apply))
     if args.apply and receipt["state"] == "ready":
         _prepare_gateway_projections(args.owner_home, gateway_root, receipt)
+    elif not args.apply and receipt["state"] in {"ready", "preview"}:
+        _preview_gateway_projections(args.owner_home, gateway_root, receipt)
     print(json.dumps(receipt, ensure_ascii=False))
     return 2 if receipt.get("state") == "refused" else 0
 

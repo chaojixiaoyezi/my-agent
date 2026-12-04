@@ -10,6 +10,7 @@ import sqlite3
 import threading
 import time
 from contextlib import closing
+from dataclasses import replace
 from types import SimpleNamespace
 
 import pytest
@@ -21,14 +22,26 @@ from agent_py_agent.agent.gateway_parts import (
     submit_gateway_ask,
 )
 from agent_py_agent.agent.gateway_parts import terminal_closeout_due as due
-from agent_py_agent.agent.gateway_parts.durable_commit import TERMINAL_COMMIT_TOKEN
-from agent_py_agent.agent.gateway_parts.io import read_json_file
+from agent_py_agent.agent.gateway_parts.durable_commit import (
+    TERMINAL_COMMIT_TOKEN,
+    terminal_confirmation_path,
+)
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_cleanup_deadline,
+    read_json_file,
+    write_gateway_request,
+    write_json_file_atomic,
+)
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
 from agent_py_agent.agent.gateway_parts.recovery import (
     _RecoveryContext,
     recover_deferred_terminal_closeouts,
 )
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.gateway_parts.request_owner_binding import (
+    bind_request_owner,
+    frozen_request_owner,
+)
 from agent_py_agent.agent.gateway_parts.request_worker import _finish_claimed_gateway_request
 from agent_py_agent.agent.gateway_parts.terminal_closeout_intent import (
     read_terminal_closeout,
@@ -143,10 +156,7 @@ def test_deadline_still_bounds_the_closeout_and_one_lane_step_settles_it(tmp_pat
 
 @pytest.mark.parametrize("startup", [False, True], ids=["maintenance", "startup"])
 def test_scan_budget_hands_off_a_verified_intent_to_the_durable_lane(tmp_path, monkeypatch, startup):
-    from dataclasses import replace
-
     from agent_py_agent.agent.gateway_parts import terminal_closeout_intent
-    from agent_py_agent.agent.gateway_parts.io import gateway_cleanup_deadline
 
     agent, paths, (claim,) = _claimed(tmp_path)
     request = read_json_file(claim.path)
@@ -187,6 +197,85 @@ def test_scan_budget_hands_off_a_verified_intent_to_the_durable_lane(tmp_path, m
     assert canonical["terminal_response"] == response and canonical[TERMINAL_COMMIT_TOKEN]
     assert not claim.path.exists() and not (paths.inbox / claim.path.name).exists()
     assert _due_files(paths) == [] and read_terminal_closeout(paths, request) is None
+
+
+@pytest.mark.parametrize("terminal_source", ["hot-canonical", "closed-processing"])
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_startup_budget_hands_off_a_verified_terminal(tmp_path, monkeypatch, terminal_source, channel):
+    agent = _make_recovery_agent(tmp_path)
+    agent.config.gateway_per_user_owner_scoping = True
+    paths = gateway_paths(agent)
+    _ensure_gateway_dirs(paths)
+    user = "local-agent" if channel == "local" else "ou_closeout_user"
+    payload = bind_request_owner(agent, {
+        "id": "closeout-request", "kind": "ask", "prompt": "恢复原终答", "save": False,
+        "status": "pending", "created_at": time.time(), "user_id": user,
+        "metadata": {"channel": channel, "channel_chat_type": "p2p", "channel_chat_id": "closeout-session"},
+        "conversation": {"channel": channel, "canonical_user_id": user, "channel_conversation_id": "closeout-session"},
+    })
+    inbox = write_gateway_request(paths, payload)
+    claim = claim_request(paths, inbox)
+    assert claim is not None
+    request = read_json_file(claim.path)
+    owner = frozen_request_owner(request)
+    assert (owner.provider, owner.owner_kind, owner.owner_id) == (
+        ("local", "main", "main") if channel == "local" else ("feishu", "user", user)
+    )
+    response = _response(claim.request_id)
+    closed = recovery._terminal_gateway_request_payload(claim.request_id, request, response)
+    canonical = paths.terminal / claim.path.name
+    source = claim.path
+    if terminal_source == "hot-canonical":
+        source = canonical
+        closed[TERMINAL_COMMIT_TOKEN] = closed["terminal_segment_generation"] = "a" * 32
+    write_json_file_atomic(source, closed, durability="terminal")
+    assert read_terminal_closeout(paths, request) is None
+    source_before = source.read_bytes()
+    processing_before = claim.path.read_bytes()
+
+    now = time.monotonic()
+    deadline = now + 0.075
+    validate_chunk = recovery._validated_terminal_chunk_target
+
+    def validate_and_expire(*args, **kwargs):
+        nonlocal now
+        result = validate_chunk(*args, **kwargs)
+        if gateway_cleanup_deadline() == deadline:
+            now = deadline
+        return result
+
+    scan_retries = []
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: now)
+        patch.setattr(recovery, "_validated_terminal_chunk_target", validate_and_expire)
+        report = recovery._recover_processing_paths(
+            paths, [claim.path], replace(_context(agent), startup=True, wait_for_terminal_turn=False),
+            deadline=deadline, retry=scan_retries.append,
+        )
+    assert now == deadline
+    assert report.summary == {"checked": 1, "requeued": 0, "failed": 0, "archived": 0, "projected": 0}
+    assert report.load_errors == []
+    assert scan_retries == []
+    assert source.read_bytes() == source_before and claim.path.read_bytes() == processing_before
+    assert not terminal_confirmation_path(canonical).exists()
+    assert not inbox.exists()
+    (record_path,) = _due_files(paths)
+    record = json.loads(record_path.read_text())
+    assert (record["request_id"], record["execution_attempt_id"]) == (claim.request_id, claim.execution_attempt_id)
+    assert record["domain"] == request["owner_id"]
+
+    due._INDEXES.clear()
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    terminal = read_json_file(canonical)
+    assert terminal["terminal_response"] == response and terminal[TERMINAL_COMMIT_TOKEN]
+    confirmation = read_json_file(terminal_confirmation_path(canonical))
+    assert confirmation[TERMINAL_COMMIT_TOKEN] == terminal[TERMINAL_COMMIT_TOKEN]
+    for field in ("execution_attempt_id", "lease_epoch", "conversation", "request_fingerprint"):
+        assert terminal[field] == closed[field]
+    assert frozen_request_owner(terminal) == owner
+    if terminal_source == "hot-canonical":
+        assert canonical.read_bytes() == source_before
+    assert not claim.path.exists() and not inbox.exists() and _due_files(paths) == []
 
 
 def test_drain_while_the_original_worker_holds_the_closeout_settles_on_a_later_step(tmp_path, clock):

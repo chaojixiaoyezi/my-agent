@@ -392,14 +392,24 @@ def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:
             started = _identity(pid)
         with _connect(paths, wait=_ledger_return_wait(paths)) as conn:
             if conn is not None:
+                conn.execute("BEGIN IMMEDIATE")
+                size = info.st_size
+                prior = conn.execute(
+                    "SELECT size FROM inbox_reservations WHERE request_id=? AND owner=?",
+                    (request_id, owner),
+                ).fetchone()
                 # 同一请求回队也进入新票据代次，挡住已经读完旧状态的回收器。
                 conn.execute("""
                     INSERT INTO inbox_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?)
-                    ON CONFLICT(request_id) DO UPDATE SET ticket=excluded.ticket, pid=excluded.pid,
+                    ON CONFLICT(request_id) DO UPDATE SET ticket=excluded.ticket, size=excluded.size, pid=excluded.pid,
                         process_start=excluded.process_start, probe_at=excluded.probe_at
                     WHERE inbox_reservations.owner=excluded.owner
-                """, (request_id, uuid.uuid4().hex, owner, info.st_size, "request", pid, started,
+                """, (request_id, uuid.uuid4().hex, owner, size, "request", pid, started,
                       time.time() + _PROBE_DELAY))
+                if prior is not None and prior[0] != size:
+                    # 新票由 INSERT 触发器计入，原票换代只调整字节差额。
+                    conn.execute("UPDATE inbox_usage SET bytes=bytes+? WHERE scope IN ('', ?)",
+                                 (size - prior[0], owner))
         return True
     except (sqlite3.Error, OSError, ValueError, DataCorruptionError) as exc:
         logging.getLogger(__name__).warning("GATEWAY_INBOX_REQUEUE_ACCOUNTING_DEFERRED error_type=%s",

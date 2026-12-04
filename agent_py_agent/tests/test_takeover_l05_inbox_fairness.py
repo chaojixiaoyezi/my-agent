@@ -288,6 +288,72 @@ def test_accepted_requeue_counts_as_stock_without_being_rejected(tmp_path):
     assert write_gateway_request(paths, _payload("should-wait", "owner")).exists()
 
 
+@pytest.mark.parametrize("channel", ["local", "feishu"])
+def test_requeue_retickets_and_reprices_existing_reservation(tmp_path, channel):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.gateway_parts.request_ready_index import move_pending_request
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(0, 0, 2048, 2048))
+    ensure_gateway_folders(paths)
+    payload = _payload("requeued", "local/main", "原" * 128)
+    if channel == "feishu":
+        payload.update(
+            user_id="ou_inbox",
+            conversation={"channel": "feishu", "channel_conversation_id": "oc_inbox"},
+            **{REQUEST_OWNER_KEY: {"provider": "feishu", "owner_kind": "user", "owner_id": "ou_inbox"}},
+        )
+    pending = write_gateway_request(paths, payload)
+    processing = paths.processing / pending.name
+    other = write_gateway_request(paths, _payload("other-stock", "other"))
+    other_size = other.stat().st_size
+    owner = json.dumps(
+        ("local", "main", "main") if channel == "local" else ("feishu", "user", "ou_inbox"),
+        separators=(",", ":"),
+    )
+    ticket = _expire_inbox_ticket(paths, payload["id"])
+    old_size = pending.stat().st_size
+    for goal in ("增" * 1024, "减" * 64, "同" * 64):
+        # 领取后原归还暂未成功，保留旧票据并从生产回队入口重发已更新的请求。
+        pending.replace(processing)
+        payload["goal"] = goal
+        write_json_file_atomic(processing, payload)
+        move_pending_request(processing, pending, payload, inbox_paths=paths)
+        size = pending.stat().st_size
+        with inbox_fairness._connect(paths) as conn:
+            new_ticket, stored_size, stored_owner, source, probe_at = conn.execute(
+                "SELECT ticket, size, owner, source, probe_at FROM inbox_reservations WHERE request_id=?",
+                (payload["id"],),
+            ).fetchone()
+            assert (stored_size, stored_owner, source) == (size, owner, "request")
+            assert new_ticket != ticket and probe_at > 0
+            conn.execute("DELETE FROM inbox_reservations WHERE request_id=? AND ticket=?", (payload["id"], ticket))
+            for scope, expected in ((owner, (1, size)), ("", (2, size + other_size))):
+                assert conn.execute("SELECT units, bytes FROM inbox_usage WHERE scope=?", (scope,)).fetchone() == expected
+        ticket = new_ticket
+        if goal.startswith("增"):
+            assert size > 2048 > old_size
+            for candidate, bound, occupied in (
+                ({**payload, "id": "same-owner", "goal": "new"}, "owner_bytes", size),
+                (_payload("other-owner", "another"), "gateway_bytes", size + other_size),
+            ):
+                with pytest.raises(GatewayInboxRefused) as congested:
+                    write_gateway_request(paths, candidate)
+                assert (congested.value.bound, congested.value.occupied) == (bound, occupied)
+        elif goal.startswith("减"):
+            assert size < old_size
+        else:
+            assert size == old_size
+        old_size = size
+
+    pending.replace(processing)
+    release_gateway_inbox(paths, payload["id"])
+    with inbox_fairness._connect(paths) as conn:
+        assert conn.execute("SELECT units, bytes FROM inbox_usage WHERE scope=''", ()).fetchone() == (1, other_size)
+        assert conn.execute("SELECT 1 FROM inbox_usage WHERE scope=?", (owner,)).fetchone() is None
+
+
 def test_cancelled_stable_id_can_reprepare_with_different_serialized_bytes(tmp_path, monkeypatch):
     from agent_py_agent.agent.gateway_parts import inbox_fairness
 

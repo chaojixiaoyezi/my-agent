@@ -464,7 +464,7 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=N
             if action == "deferred_terminal_closeout":
                 from .terminal_closeout_due import note_deferred_terminal_closeout
 
-                # 已核验的终答只交给持久化定向车道。登记使用独立于过期扫描片的 IO。
+                # 已观察到终态依据，按原执行代次交给持久化车道。登记不占用已过期扫描片。
                 outcome = note_deferred_terminal_closeout(paths, payload_report.payload)
                 if outcome not in ("noted", "present") and retry is not None:
                     retry(request_path)
@@ -581,10 +581,10 @@ def _recover_one_processing_request(
     validated_gateway_request_fingerprint(payload, request_id)
     terminal, intent, lease_live = _processing_recovery_evidence(paths, request_path, payload, context)
     deadline = gateway_cleanup_deadline()
-    if intent:
+    if terminal or intent:
         try:
             check_io_deadline(deadline)
-            action = _recover_processing_closeout_intent(paths, request_path, payload, context)
+            action = _recover_processing_terminal(paths, request_path, payload, context, intent=intent)
             if not action:
                 check_io_deadline(deadline)
         except Exception as exc:
@@ -593,23 +593,6 @@ def _recover_one_processing_request(
             raise
         return action
     check_io_deadline(deadline)
-    if terminal:
-        from .terminal_closeout_intent import reap_terminal_closeout, terminal_closeout_attempt
-
-        with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
-            if not acquired:
-                if context.startup and not context.wait_for_terminal_turn:
-                    raise BlockingIOError("原终态提交正在进行")
-                return ""
-            action = _recover_and_release_actor(
-                paths, request_path, payload, context, _settle_committed_terminal,
-                operation_scope=_processing_terminal_cleanup_scope,
-            )
-            if action == "archived":
-                reap_terminal_closeout(paths, payload)
-            elif context.startup and not context.wait_for_terminal_turn and action == "":
-                raise BlockingIOError("原终态尚未完成启动对账")
-            return action
     if lease_live is not False:
         if context.startup and payload.get("status") == "processing" and "model_wait_closeout" in payload:
             try:
@@ -626,8 +609,8 @@ def _recover_one_processing_request(
     return _recover_and_release_actor(paths, request_path, payload, context, _settle_stale_processing)
 
 
-def _recover_processing_closeout_intent(paths, request_path, payload, context):
-    from .terminal_closeout_intent import terminal_closeout_attempt
+def _recover_processing_terminal(paths, request_path, payload, context, *, intent):
+    from .terminal_closeout_intent import reap_terminal_closeout, terminal_closeout_attempt
 
     with terminal_closeout_attempt(paths, request_path.stem, payload.get("execution_attempt_id")) as acquired:
         if not acquired:
@@ -635,11 +618,14 @@ def _recover_processing_closeout_intent(paths, request_path, payload, context):
                 raise BlockingIOError("原终态提交正在进行")
             return ""
         action = _recover_and_release_actor(
-            paths, request_path, payload, context, _recover_terminal_closeout,
+            paths, request_path, payload, context,
+            _recover_terminal_closeout if intent else _settle_committed_terminal,
             operation_scope=_processing_terminal_cleanup_scope,
         )
-        if context.startup and not context.wait_for_terminal_turn and action == "":
-            raise BlockingIOError("原终态意图尚未完成启动对账")
+        if action == "archived" and not intent:
+            reap_terminal_closeout(paths, payload)
+        elif context.startup and not context.wait_for_terminal_turn and action == "":
+            raise BlockingIOError("原终态意图尚未完成启动对账" if intent else "原终态尚未完成启动对账")
         return action
 
 
