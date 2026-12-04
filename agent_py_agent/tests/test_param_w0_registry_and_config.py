@@ -309,14 +309,24 @@ def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
         "sqlite_connections_per_db",
         # B2：旧数据无损封存后台线程的 CPU 份额（宿主资源键，部署专属）。
         "storage_migration_cpu_budget_percent",
+        "runtime_db_operation_index_budget_ms",
+        "local_store_shadow_rebuild_budget_seconds",
+        "gateway_subprocess_concurrency",
     }
     assert expected == _HOST_CAPACITY_KEYS
     assert _HOST_CAPACITY_KEYS <= DEPLOYMENT_ONLY_KEYS
     assert all(parameter_registry()[key].tier == "deployment" and not parameter_registry()[key].writable
                for key in _HOST_CAPACITY_KEYS)
-    diagnostics = {"gateway_exec_stall_seconds", "gateway_exec_stall_cpu_cores"}
-    assert diagnostics <= DEPLOYMENT_ONLY_KEYS - _HOST_CAPACITY_KEYS
-    assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == expected | diagnostics
+    deployment_policy = {
+        "gateway_exec_stall_seconds",
+        "gateway_exec_stall_cpu_cores",
+        "cold_segment_period",
+        "cold_segment_max_bytes",
+        "scheduler_interval_overlap_policy",
+        "owner_maintenance_pin_stall_retry_count",
+    }
+    assert deployment_policy <= DEPLOYMENT_ONLY_KEYS - _HOST_CAPACITY_KEYS
+    assert {f.name for f in fields(AgentConfig) if f.metadata.get("model_read_only")} == expected | deployment_policy
 
 
 @pytest.mark.parametrize(
