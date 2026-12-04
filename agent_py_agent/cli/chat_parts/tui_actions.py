@@ -795,6 +795,14 @@ def _ensure_active_input_reconciler(
                 raise Full("CHAT_QUEUE_FULL：本地观察队列已满，等待原消息重试。")
         runtime.set_notice("Current turn ended · queued next", duration_seconds=1.8)
 
+    def on_payload_too_large(entry, limit: int | None) -> None:
+        runtime.cancel_active_turn_input(entry.message_id)
+        bound = f"网关的 {limit} 字节上限" if limit is not None else "网关的请求大小上限"
+        # 异步拒收时保留用户正在编辑的新草稿。提交入口已经将展开后的完整正文写入输入历史。
+        runtime.write_console(
+            f"消息超过{bound}，未发送。按 Ctrl+R 搜索原文，按 Esc 或 Tab 返回编辑，缩短后重发。"
+        )
+
     # LLM: Reusing one immutable client id with another payload is quarantined. Retrying or queueing
     # the conflicting text would bypass the idempotency authority and create a second side effect.
     # 函数用途: 撤下冲突消息的等待显示并提示用户重新输入，不自动创建新任务。
@@ -840,6 +848,7 @@ def _ensure_active_input_reconciler(
         on_queued=on_queued,
         on_rejected=on_rejected,
         on_auth_rejected=on_auth_rejected,
+        on_payload_too_large=on_payload_too_large,
         on_conflict=on_conflict,
         on_unconfirmed=on_unconfirmed,
         on_error=on_error,
