@@ -25,6 +25,7 @@ import logging
 import os
 import re
 import sqlite3
+import time
 from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -1147,11 +1148,26 @@ class RuntimeSchemaMixin:
             conn._shareable_facts = birth[0] if birth else None
         return conn
 
+    @contextmanager
+    def _runtime_read_snapshot(self, *, deadline=None):
+        """同一只读页的查询共享快照，普通连接也不为读取申请写锁。"""
+        connection = self._runtime_connection() if deadline is None else self._runtime_connection(deadline=deadline)
+        with connection as conn:
+            if conn.in_transaction:
+                yield conn
+                return
+            native = conn._connection if isinstance(conn, RuntimeWriteFence) else conn
+            native.execute("BEGIN")
+            try:
+                yield conn
+            finally:
+                native.rollback()
+
     # LLM: 原F1只按path/read_only缓存；新增C existing_only须独立短连接，不能继承或污染原30秒rw预算。
     #   Count0/read_only及transaction原生命周期保持，不flush旧缓存，不自动提交。
     # 函数用途: 借用原库连接，C现存库写入结束即关闭，正常请求仍用原F1作用域。
     @contextmanager
-    def _runtime_connection(self) -> Iterator[sqlite3.Connection]:
+    def _runtime_connection(self, *, deadline: float | None = None) -> Iterator[sqlite3.Connection]:
         if not self.read_only:
             self._heal_runtime_db_before_open()
         identity = runtime_db_identity(self.db_path)
@@ -1163,12 +1179,21 @@ class RuntimeSchemaMixin:
                 if runtime_db_recovery_pending(self.db_path):
                     raise RuntimeDatabaseDeferred('recovery_intent')
                 timeout = 0.0 if self.existing_only else 30.0
-                with readonly_sqlite_connection(self.db_path, timeout=timeout, require_private_directory=False) as conn:
+                with readonly_sqlite_connection(
+                    self.db_path, blocking=not self.existing_only, deadline=deadline,
+                    timeout=timeout, require_private_directory=False,
+                ) as conn:
                     conn.row_factory = sqlite3.Row
-                    require_runtime_schema_generation(conn)
-                    if runtime_db_recovery_pending(self.db_path):
-                        raise RuntimeDatabaseDeferred('recovery_intent')
-                    yield conn
+                    if deadline is not None:
+                        conn.set_progress_handler(lambda: time.monotonic() >= deadline, 1000)
+                    try:
+                        require_runtime_schema_generation(conn)
+                        if runtime_db_recovery_pending(self.db_path):
+                            raise RuntimeDatabaseDeferred('recovery_intent')
+                        yield conn
+                    finally:
+                        if deadline is not None:
+                            conn.set_progress_handler(None, 0)
                 return
             with self._runtime_connection_scope() as conn:
                 yield conn

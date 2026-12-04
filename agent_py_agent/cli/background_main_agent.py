@@ -8,6 +8,9 @@ from typing import Any
 
 from .common import make_agent
 
+# 空闲时按原一秒粒度检查停止文件和已就绪的唤醒。
+_SERVICE_STOP_POLL_SECONDS = 1.0
+
 
 def add_background_main_agent_subcommands(subparsers) -> None:
     group = subparsers.add_parser(
@@ -232,6 +235,7 @@ def _observe_payload(thread_id: str, task_id: str, observation, wake_signal_id: 
 
 def cmd_background_main_agent_service(args) -> int:
     agent = make_agent(args)
+    scheduler = _make_background_scheduler(agent)
     interval = max(0.0, float(args.interval or 0.0))
     max_cycles = max(0, int(args.max_cycles or 0))
     stop_file = Path(args.stop_file).expanduser() if str(args.stop_file or "").strip() else None
@@ -241,12 +245,17 @@ def cmd_background_main_agent_service(args) -> int:
         if stop_file is not None and stop_file.exists():
             break
         cycle += 1
-        reports = _run_tick(agent)
+        reports = scheduler.tick()
         total_reports += len(reports)
         if max_cycles and cycle >= max_cycles:
             break
-        if interval > 0:
-            _wait_for_service_interval(agent, interval=interval, stop_file=stop_file)
+        wait_interval = interval
+        if not interval and not max_cycles and not reports:
+            wait_interval = _SERVICE_STOP_POLL_SECONDS
+        if wait_interval > 0:
+            _wait_for_service_interval(
+                scheduler, interval=wait_interval, stop_file=stop_file, made_progress=bool(reports),
+            )
     payload = {"cycles": cycle, "reports": total_reports}
     if bool(args.json):
         print(json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True))
@@ -281,6 +290,10 @@ def _render_status_text(payload: dict[str, Any]) -> str:
 
 
 def _run_tick(agent: object, *, now: float | None = None):
+    return _make_background_scheduler(agent).tick(now=now)
+
+
+def _make_background_scheduler(agent: object):
     from ..agent.conversation import (
         BackgroundMainAgentRuntime,
         BackgroundMainAgentScheduler,
@@ -293,19 +306,25 @@ def _run_tick(agent: object, *, now: float | None = None):
         store=agent.conversation_store,
         channels=channels,
     )
-    scheduler = BackgroundMainAgentScheduler({'runtime': runtime, 'store': agent.conversation_store})
-    return scheduler.tick(now=now)
+    return BackgroundMainAgentScheduler({'runtime': runtime, 'store': agent.conversation_store})
 
 
-def _wait_for_service_interval(agent: object, *, interval: float, stop_file: Path | None = None) -> str:
+def _wait_for_service_interval(
+    scheduler, *, interval: float, stop_file: Path | None = None, made_progress: bool,
+) -> str:
     deadline = time.monotonic() + max(0.0, interval)
-    while time.monotonic() < deadline:
+    check_ready = made_progress
+    while True:
         if stop_file is not None and stop_file.exists():
             return "stop_file"
-        if agent.conversation_store.wakes.pending(limit=1):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            return "interval_elapsed"
+        if check_ready and scheduler.has_ready_wake(now=time.time()):
             return "wake_signal"
-        time.sleep(min(1.0, max(0.0, deadline - time.monotonic())))
-    return "interval_elapsed"
+        # 空拍至少休眠一次，避免暂不能执行的信号立即触发下一轮全量 tick。
+        time.sleep(min(_SERVICE_STOP_POLL_SECONDS, remaining))
+        check_ready = True
 
 
 def _print_payload(payload: dict[str, Any], *, json_output: bool, text_renderer=None) -> None:

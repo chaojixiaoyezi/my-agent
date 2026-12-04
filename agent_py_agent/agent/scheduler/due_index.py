@@ -13,7 +13,7 @@ import os
 import sqlite3
 import threading
 import time
-from collections import OrderedDict
+from collections import OrderedDict, defaultdict
 from collections.abc import Mapping
 from contextlib import closing, contextmanager
 from dataclasses import dataclass
@@ -22,6 +22,7 @@ from stat import S_ISDIR, S_ISREG
 from typing import Any
 
 from ..common.json_io import check_io_deadline
+from ..common.nofollow_fs import open_directory_beneath
 from ..owner_activity_index import next_hint_revision
 from ..storage_backend import ensure_sqlite_wal
 from .source_owner_index import (
@@ -35,6 +36,8 @@ _SCHEMA_INITIALIZED_DBS: OrderedDict[str, tuple[int, int, int]] = OrderedDict()
 _SCHEMA_INITIALIZED_MAX = 256
 _ACTIVE_RUN_STATUSES = frozenset({"queued", "claimed", "running", "waiting"})
 _LEGACY_SCAN_KEY = "owner_scheduler_ledgers_v1"
+# 旧投影可能包含原派发错峰窗口，迁移期间据此提前复核真实预约时间。
+_LEGACY_MONITOR_JITTER_WINDOW_SECONDS = 30
 _DUE_LISTENER_LOCK = threading.Lock()
 _DUE_LISTENERS: dict[str, dict[object, Any]] = {}
 _DUE_LISTENER_FAILURES: dict[str, int] = {}
@@ -122,7 +125,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         with _DUE_LISTENER_LOCK:
             return _DUE_LISTENER_FAILURES.get(str(self.path), 0)
 
-    def next_due_at(self, owner=None, *, deadline=None) -> float | None:
+    def next_due_at(self, owner=None, *, deadline=None, conservative_legacy=False) -> float | None:
         """返回可再次领取的时间，保留现有有效租约而不制造忙醒。"""
         where, args = "", ()
         if owner is not None:
@@ -131,7 +134,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         options = {} if deadline is None else {"deadline": deadline}
         with closing(self._connect(**options)) as conn:
             row = conn.execute(f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}", args).fetchone()
-        return float(row[0]) if row and row[0] is not None else None
+            legacy = None
+            if conservative_legacy and owner is None:
+                legacy = conn.execute(
+                    f"SELECT MIN(MAX(next_due_at - {_LEGACY_MONITOR_JITTER_WINDOW_SECONDS}, lease_until)) "
+                    "FROM scheduler_due_owners WHERE projection_at IS NOT updated_at"
+                ).fetchone()[0]
+        return min((float(due) for due in (row[0], legacy) if due is not None), default=None)
 
     def _notify_due_change(self, owner, *, deadline=None, wake_before=None):
         key = str(self.path)
@@ -188,7 +197,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         options = {} if deadline is None else {"deadline": deadline}
         return self.publish_due(owner, _earliest_due_at(store, now=current), now=current, **options)
 
-    def publish_due(self, owner: dict[str, object], next_due_at: float, *, now: float, deadline=None) -> float:
+    def publish_due(self, owner: dict[str, object], next_due_at: float, *, now: float, deadline=None,
+                    expected_projection: tuple[float, float] | None = None) -> float | None:
         """发布由 owner 账本增量计算出的最早时间，保留原 owner 派发租约。"""
         provider, owner_kind, owner_id = _owner_key(owner)
         current = now
@@ -197,12 +207,20 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         try:
             with closing(self._connect(**options)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
+                if expected_projection is not None:
+                    row = conn.execute(
+                        "SELECT next_due_at, updated_at FROM scheduler_due_owners "
+                        "WHERE provider=? AND owner_kind=? AND owner_id=?",
+                        (provider, owner_kind, owner_id),
+                    ).fetchone()
+                    if row is None or tuple(row) != expected_projection:
+                        return None
                 if next_due_at > 0:
                     published = conn.execute(
                         """
                         INSERT INTO scheduler_due_owners (
-                            provider, owner_kind, owner_id, next_due_at, lease_until, updated_at
-                        ) VALUES (?, ?, ?, ?, 0, ?)
+                            provider, owner_kind, owner_id, next_due_at, lease_until, updated_at, projection_at
+                        ) VALUES (?, ?, ?, ?, 0, ?, ?)
                         ON CONFLICT(provider, owner_kind, owner_id) DO UPDATE SET
                             next_due_at = excluded.next_due_at,
                             lease_until = CASE
@@ -213,11 +231,13 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                                 THEN scheduler_due_owners.lease_until
                                 ELSE 0
                             END,
-                            updated_at = excluded.updated_at
+                            updated_at = excluded.updated_at,
+                            projection_at = excluded.projection_at,
+                            projection_retry_at = 0
                         WHERE excluded.updated_at >= scheduler_due_owners.updated_at
                         RETURNING MAX(next_due_at, lease_until)
                         """,
-                        (provider, owner_kind, owner_id, next_due_at, current, current),
+                        (provider, owner_kind, owner_id, next_due_at, current, current, current),
                     ).fetchall()
                     if published:
                         wake_before = float(published[0][0])
@@ -249,6 +269,66 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             raise SchedulerDueIndexError("scheduler due projection read failed") from exc
         return (float(row[0]), float(row[1])) if row is not None else None
 
+    def repair_due_projection_page(
+        self, home_root: Path, *, now: float, limit: int, retry_delay: float, slice_seconds: float,
+    ) -> float | None:
+        """仅分片复核仍由旧版写出的索引行，续点和失败退避留在同一索引。"""
+        from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
+        from .repository import SchedulerRepository, SchedulerStateError
+
+        deadline = time.monotonic() + slice_seconds
+        with closing(self._connect(deadline=deadline)) as conn:
+            rows = conn.execute(
+                "SELECT provider, owner_kind, owner_id, next_due_at, updated_at FROM scheduler_due_owners "
+                "WHERE projection_at IS NOT updated_at AND projection_retry_at <= ? "
+                "ORDER BY projection_retry_at, next_due_at, provider, owner_kind, owner_id LIMIT ?",
+                (now, limit),
+            ).fetchall()
+        for provider, kind, identity, due, updated_at in rows:
+            if time.monotonic() >= deadline:
+                break
+            expected = (float(due), float(updated_at))
+            try:
+                if (provider, kind, identity) == ("local", "main", "main"):
+                    owner_identity = OwnerIdentity.local_main()
+                elif kind == "user":
+                    owner_identity = OwnerIdentity.provider_user(provider, identity)
+                elif kind == "group":
+                    owner_identity = OwnerIdentity.provider_group(provider, identity)
+                else:
+                    raise ValueError("scheduler due projection owner identity is invalid")
+                owner = resolve_owner_home(home_root, owner_identity)
+                try:
+                    os.close(open_directory_beneath(home_root, owner.scheduler_dir.relative_to(home_root).parts))
+                except FileNotFoundError:
+                    self.publish_due(
+                        {"provider": provider, "kind": kind, "id": identity}, 0.0, now=max(time.time(), expected[1]),
+                        deadline=deadline, expected_projection=expected,
+                    )
+                    continue
+                repo = SchedulerRepository(
+                    owner.scheduler_dir, owner_provider=provider, owner_kind=kind, owner_id=owner.owner_id,
+                    due_owner_id=identity, due_index=self, initialize_storage=False,
+                )
+                repo.refresh_due_projection(expected, now=now, deadline=deadline, commit_slice=slice_seconds)
+            except (OSError, ValueError, sqlite3.Error, SchedulerDueIndexError, SchedulerStateError) as exc:
+                # 坏账或锁忙只延后该行，后面的 owner 仍可推进。
+                retry_deadline = time.monotonic() + slice_seconds
+                with closing(self._connect(deadline=retry_deadline)) as conn, conn:
+                    conn.execute(
+                        "UPDATE scheduler_due_owners SET projection_retry_at=? "
+                        "WHERE provider=? AND owner_kind=? AND owner_id=? AND next_due_at=? AND updated_at=? "
+                        "AND projection_at IS NOT updated_at",
+                        (now + retry_delay, provider, kind, identity, *expected),
+                    )
+                _LOGGER.warning("SCHEDULER_DUE_PROJECTION_RETRY reason=%s next_action=retry_projection",
+                                getattr(exc, "error_code", type(exc).__name__))
+        with closing(self._connect(deadline=time.monotonic() + slice_seconds)) as conn:
+            retry_at = conn.execute(
+                "SELECT MIN(projection_retry_at) FROM scheduler_due_owners WHERE projection_at IS NOT updated_at",
+            ).fetchone()[0]
+        return float(retry_at) if retry_at is not None else None
+
     def publish_later_due(
         self, owner: dict[str, object], next_due_at: float, *, confirmed_at: float, deadline: float,
     ) -> bool:
@@ -259,10 +339,11 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.execute("BEGIN IMMEDIATE")
                 changed = conn.execute(
                     "UPDATE scheduler_due_owners SET next_due_at=?, updated_at=?, "
+                    "projection_at=CASE WHEN projection_at IS updated_at THEN ? ELSE projection_at END, "
                     "lease_until=CASE WHEN lease_until>? THEN lease_until ELSE 0 END "
                     "WHERE provider=? AND owner_kind=? AND owner_id=? "
                     "AND next_due_at>0 AND next_due_at<? AND updated_at<?",
-                    (next_due_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
+                    (next_due_at, confirmed_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
                 ).rowcount
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
@@ -279,6 +360,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         limit: int = 8,
         lease_seconds: float = 30.0,
         slow_seconds: float | None = None,
+        conservative_legacy: bool = False,
     ) -> list[DueOwner]:
         current = float(time.time() if now is None else now)
         selected_limit = max(1, min(int(limit or 1), 1024))
@@ -296,6 +378,16 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     """,
                     (current, current, selected_limit),
                 ).fetchall()
+                if conservative_legacy and len(rows) < selected_limit:
+                    # 投影修复在独立工位推进，旧错峰值仍能及时登记到原 owner 预约器。
+                    rows.extend(conn.execute(
+                        "SELECT provider, owner_kind, owner_id, next_due_at FROM scheduler_due_owners "
+                        "WHERE next_due_at > ? AND next_due_at <= ? AND lease_until <= ? "
+                        "AND projection_at IS NOT updated_at "
+                        "ORDER BY next_due_at, provider, owner_kind, owner_id LIMIT ?",
+                        (current, current + _LEGACY_MONITOR_JITTER_WINDOW_SECONDS, current,
+                         selected_limit - len(rows)),
+                    ).fetchall())
                 if rows:
                     conn.executemany(
                         """
@@ -304,7 +396,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                         WHERE provider = ? AND owner_kind = ? AND owner_id = ?
                         """,
                         [
-                            (lease_until, row["provider"], row["owner_kind"], row["owner_id"])
+                            (min(lease_until, current + 1.0) if row["next_due_at"] > current else lease_until,
+                             row["provider"], row["owner_kind"], row["owner_id"])
                             for row in rows
                         ],
                     )
@@ -468,6 +561,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             ensure_sqlite_wal(conn)
             if not initialized:
                 _create_due_schema(conn)
+            _ensure_due_projection_schema(conn)
         after = _schema_file_key(self.path)
         return after if after == connected else None
 
@@ -512,6 +606,32 @@ def _create_due_schema(conn: sqlite3.Connection) -> None:
         ON scheduler_due_owners (MAX(next_due_at, lease_until))""")
     create_source_owner_schema(conn)
     conn.execute(f"PRAGMA user_version={_SCHEMA_VERSION}")
+
+
+def _ensure_due_projection_schema(conn: sqlite3.Connection) -> None:
+    query = "SELECT name FROM sqlite_master WHERE type='index' AND name IN (?, ?)"
+    refresh = "scheduler_due_projection_refresh_idx"
+    early_wake = "scheduler_due_projection_early_wake_idx"
+    if len(conn.execute(query, (refresh, early_wake)).fetchall()) == 2:
+        return
+    # 1203 写入只更新原 updated_at。两值失配时用原账重建，回滚仍能正常读取和写入原列。
+    conn.execute("BEGIN IMMEDIATE")
+    installed = {row[0] for row in conn.execute(query, (refresh, early_wake))}
+    if refresh not in installed:
+        conn.execute("ALTER TABLE scheduler_due_owners ADD COLUMN projection_at REAL")
+        conn.execute("ALTER TABLE scheduler_due_owners ADD COLUMN projection_retry_at REAL NOT NULL DEFAULT 0")
+        conn.execute(
+            "CREATE INDEX scheduler_due_projection_refresh_idx ON scheduler_due_owners "
+            "(projection_retry_at, next_due_at, provider, owner_kind, owner_id) "
+            "WHERE projection_at IS NOT updated_at"
+        )
+    if early_wake not in installed:
+        conn.execute(
+            "CREATE INDEX scheduler_due_projection_early_wake_idx ON scheduler_due_owners "
+            f"(MAX(next_due_at - {_LEGACY_MONITOR_JITTER_WINDOW_SECONDS}, lease_until)) "
+            "WHERE projection_at IS NOT updated_at"
+        )
+    conn.commit()
 
 
 def _load_legacy_due_rows(
@@ -707,6 +827,7 @@ class SchedulerClaimClock:
 
     def apply_selected_renewals(
         self, runs: Mapping[str, Any], claim_ids: Mapping[str, str], *, deadline: float,
+        static_projection: tuple[str, float] | None = None,
     ) -> Mapping[str, Any]:
         """复核当前恢复片中的原 claim，一次连接内按主键查询。"""
         from .repository import _claim_matches
@@ -726,7 +847,7 @@ class SchedulerClaimClock:
             check_io_deadline(deadline)
             conn.execute(f"PRAGMA busy_timeout={max(0, int((deadline - time.monotonic()) * 1000))}")
 
-        with closing(self.connect(deadline=deadline)) as conn:
+        with closing(self.connect(write=static_projection is not None, deadline=deadline)) as conn:
             set_remaining_timeout(conn)
             if not conn.execute("PRAGMA user_version").fetchone()[0]:
                 check_io_deadline(deadline)
@@ -744,6 +865,14 @@ class SchedulerClaimClock:
                         **row, "claim_expires_at": expiry,
                         "updated_at": max(updated, _positive_timestamp(row.get("updated_at"))),
                     }
+            if static_projection is not None:
+                # 调用者持原账叶锁。刷新同代静态时钟，下一次心跳仍可正确推进当前租约。
+                set_remaining_timeout(conn)
+                source, due = static_projection
+                conn.execute(
+                    "UPDATE claim_clock_state SET static_due=? WHERE singleton=1 AND source=? AND static_due<>?",
+                    (due, source, due),
+                )
             check_io_deadline(deadline)
         return {**runs, **updates} if updates else runs
 
@@ -810,15 +939,16 @@ def _due_components(
     runs = [raw for raw in raw_runs.values() if isinstance(raw, dict)
             and str(raw.get("status") or "") in _ACTIVE_RUN_STATUSES] if isinstance(raw_runs, dict) else []
     valid_runs = _validated_active_runs(store, runs)
-    active_jobs = {str(run["job_id"]) for run in valid_runs}
-    active_rules = {(str(run["job_id"]), str(run.get("rule_id") or "")) for run in valid_runs}
+    active_rules: dict[str, set[str]] = defaultdict(set)
+    for run in valid_runs:
+        active_rules[str(run["job_id"])].add(str(run.get("rule_id") or ""))
     valid_by_id = {str(run["run_id"]): run for run in valid_runs}
     jobs = store.get("jobs")
     if isinstance(jobs, dict):
         for job_id, raw in jobs.items():
             if not isinstance(raw, dict) or str(raw.get("status") or "") != "active":
                 continue
-            candidates.extend(_job_due_times(raw, str(raw.get("job_id") or job_id), active_jobs, active_rules, now))
+            candidates.extend(_job_due_times(raw, active_rules.get(str(raw.get("job_id") or job_id), ()), now))
     for raw in runs:
         status = str(raw.get("status") or "")
         if status == "waiting":
@@ -853,15 +983,14 @@ def _validated_active_runs(store: dict, runs: list[dict]) -> list[dict]:
 
 # LLM: 周期规则同时服从原预约的父 job 时间/退避门槛；活动运行按 job/rule 排除，事件 pending 仍按原事件入口投影。
 # 函数用途: 合并未被占用规则的父子有效到期时间，避免旧顶层退避引起空轮取锁。
-def _job_due_times(job: dict, job_id: str, active_jobs: set[str], active_rules: set[tuple[str, str]], now: float) -> list[float]:
+def _job_due_times(job: dict, active_rules, now: float) -> list[float]:
     from .event_sources import event_due_times
 
     rules = job.get("rules")
     if isinstance(rules, list):
         available = [rule for rule in rules if isinstance(rule, dict) and rule.get("enabled")
-                     and (job_id, str(rule.get("id") or "")) not in active_rules]
-        job = {**job, "rules": available}
-    elif job_id in active_jobs:
+                     and str(rule.get("id") or "") not in active_rules]
+    elif active_rules:
         return []
     else:
         available = [job]
@@ -869,11 +998,8 @@ def _job_due_times(job: dict, job_id: str, active_jobs: set[str], active_rules: 
     gate = max(job_next, _positive_timestamp(job.get("backoff_until")))
     due = [max(gate, value, _positive_timestamp(rule.get("backoff_until"))) for rule in available
            if job_next > 0 and (value := _positive_timestamp(rule.get("next_run_at"))) > 0]
-    if isinstance(job.get('execution_target'), dict):
-        from .schedule import monitor_jitter_seconds
-        offset = monitor_jitter_seconds((job.get('owner') or {}).get('id', ''), job_id)
-        due = [value + offset for value in due]
-    return [*due, *event_due_times(job, now)]
+    # 先按原槽位预约。错峰只影响已预约 run 的派发时间。
+    return [*due, *event_due_times(job, now, blocked_rule_ids=active_rules)]
 
 
 def _queued_due_at(run: dict, owner_id: str, now: float) -> float:

@@ -14,6 +14,7 @@ import uuid
 from contextvars import ContextVar
 from dataclasses import field, replace
 from functools import partial
+from hashlib import sha256
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
@@ -30,6 +31,7 @@ from ..backends.errors import (
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency.interrupt import is_interrupted as is_interrupted
+from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_MS
 from ..runtime_errors import compact_error_message, fallback_error_code
 from ..settings.config import DEFAULT_EXECUTION_PERSISTENCE
 from ..settings.runtime_guard_config import runtime_guard_int
@@ -138,9 +140,12 @@ from .wake_poison import (
     WAKE_ATTEMPT_PATH_CLAIMED,
     WAKE_ATTEMPT_PATH_QUOTA_FALLBACK,
     WAKE_ATTEMPT_PATH_REDELIVERY,
+    WAKE_POISON_BACKOFF_MAX_SECONDS,
     WAKE_VERDICT_FAILURE,
+    WAKE_VERDICT_NEUTRAL,
     WakePoisonState,
     next_poison_state,
+    poison_backoff_seconds,
     quarantine_decision,
     verdict_for_error,
 )
@@ -3277,6 +3282,35 @@ def _insert_missing_goal_wake(repo, task_id: str, next_due_at: float) -> None:
         repo._wake_changed()
 
 
+def _defer_runtime_wake_failure(repo, wake, error, *, now):
+    from ..user_space.owner_quota import OwnerQuotaLockContention
+    from .runtime_wake import _WakeSourceReadError
+
+    if isinstance(error, _WakeSourceReadError):
+        reason = f'source_read:{error.error_type}'
+        generation = error.generation
+        transient = error.transient
+    else:
+        verdict = verdict_for_error(error)
+        reason = verdict.reason_code
+        generation = ()
+        transient = verdict.kind == WAKE_VERDICT_NEUTRAL or isinstance(error, OwnerQuotaLockContention)
+    identity = (wake['kind'], wake['root_thread_id'], wake['root_run_id'], wake['next_due_at'], generation)
+    fingerprint = sha256(repr(identity).encode()).hexdigest()
+    failure = f'consume_failed:{reason}:{fingerprint}'
+    new_cause = wake['last_error'] != failure
+    attempts = 1 if new_cause else wake['attempt_count'] + 1
+    delay = 5.0 if transient else poison_backoff_seconds(attempts)
+    if not repo.settle_runtime_wake(wake, retry_after=now + delay, last_error=failure, reset_attempts=new_cause):
+        return
+    if new_cause or (not transient and delay == WAKE_POISON_BACKOFF_MAX_SECONDS
+                     and poison_backoff_seconds(attempts - 1) < delay):
+        _HEARTBEAT_LOGGER.warning(
+            'RuntimeDB 唤醒转换延期 wake=%s cause=%s attempts=%s retry_at=%s，来源修复后自动重试',
+            wake['wake_id'], reason, attempts, now + delay,
+        )
+
+
 # 函数用途: 读唤醒对账应用段的正整数切片配置；布尔、非数字或非正数按 AgentConfig 默认值，只读不改配置。
 def _wake_reconcile_slice_setting(config: object, key: str) -> int:
     from ..settings.defaults import default_config_int
@@ -4264,6 +4298,24 @@ class _BackgroundSchedulerThreadLaneMixin:
         except Exception:
             logging.getLogger(__name__).exception("原完成任务的学习唤醒发布待重试")
 
+    def has_ready_wake(self, *, now: float) -> bool:
+        """独立服务休眠期间只探测一页；完整消费仍由下一调度拍负责。"""
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+        cursor = self.store.wakes.planning_pending_cursor()
+        try:
+            for signal in cursor.page(limit=16, deadline=deadline):
+                if time.monotonic() >= deadline:
+                    break
+                if _is_legacy_audit_wake(signal):
+                    return True
+                if (not _wake_waits_this_tick(self, signal, now)
+                        and self._supply_backoff.should_attempt(signal.thread_id, now)
+                        and self._recovery_guard.block_for_task(signal.root_task_id) is None):
+                    return True
+            return False
+        finally:
+            cursor.close()
+
     # LLM: This read-only plan exposes conversation identities, never model content
     # or a second scheduling authority; durable claims still decide who executes.
     # 函数用途: 给单 Gateway 列出可独立提交的会话车道。
@@ -4508,7 +4560,7 @@ class _BackgroundSchedulerTickMixin:
 
         WK-INT(2026-08-20): 状态机化——claim(带 lease) → 执行 → 成功
         complete / 失败 release(带退避重试)。wake 不再"pop 即没"：
-        - 执行抛异常 → release(5 秒退避)回 pending 重试(不丢)
+        - 转换失败 → 退回 pending，持久损坏按有上限的退避重试
         - 进程崩溃 → lease 过期由 _reclaim_expired_wake_leases 回收重试
         - 429 由调用方以更长 retry_after release(冻结不丢)
         """
@@ -4517,23 +4569,19 @@ class _BackgroundSchedulerTickMixin:
             repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
             if repo is None or not callable(getattr(repo, "pop_due_wakes", None)):
                 return
+            from .input_dependencies import input_dependency_access
+            from .runtime_wake import consume_runtime_wake
+
             for wake in repo.pop_due_wakes(now=now, limit=64):
                 task_id = str(wake.get("root_task_id") or "").strip()
                 wake_id = str(wake.get("wake_id") or "").strip()
                 if not task_id or not wake_id:
                     continue
                 try:
-                    from .input_dependencies import input_dependency_access
-                    from .runtime_wake import consume_runtime_wake
-
                     consume_runtime_wake(input_dependency_access(agent),wake,now=now,
                         complete=lambda:repo.settle_runtime_wake(wake),task_link_status=self._task_link_status)
-                except Exception:
-                    _HEARTBEAT_LOGGER.warning(
-                        "wake queue consume failed task=%s", task_id, exc_info=True
-                    )
-                    # WK-INT: 失败不丢 wake——回 pending 5 秒后重试
-                    repo.settle_runtime_wake(wake, retry_after=float(now) + 5.0)
+                except Exception as exc:
+                    _defer_runtime_wake_failure(repo, wake, exc, now=now)
         except Exception:
             _HEARTBEAT_LOGGER.warning("wake queue consume scan failed", exc_info=True)
 

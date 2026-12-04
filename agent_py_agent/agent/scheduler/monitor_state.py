@@ -412,10 +412,10 @@ def resume_monitor(job, now):
 
 # LLM: 条件只读本监控确认结果；缺失、过期、不成功均不触发，依赖不借用其它 owner 或自然语言。
 # 函数用途: 对结构化依赖和 JSON 指针作确定性判断。
-def condition_matches(job, view, now):
+def condition_matches(job, view, now, *, rules_by_id=None):
     if job.get('rules') is None:
         return True
-    rules = {rule['id']: rule for rule in job['rules']}
+    rules = rules_by_id if rules_by_id is not None else {rule['id']: rule for rule in job['rules']}
     for key in view['depends_on']:
         upstream = rules.get(key)
         result = upstream.get('result') if upstream else None

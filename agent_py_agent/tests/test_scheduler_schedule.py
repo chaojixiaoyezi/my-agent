@@ -4,6 +4,7 @@ from datetime import datetime, timezone
 
 import pytest
 
+from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
 from agent_py_agent.agent.scheduler.schedule import (
     ScheduleValidationError,
     build_schedule,
@@ -56,6 +57,47 @@ def test_cron_uses_vixie_day_semantics_and_full_range_steps_are_wildcards() -> N
     all_days = parse_cron("0 9 */1 * */1")
     assert all_days.day_of_month_wildcard is True
     assert all_days.day_of_week_wildcard is True
+
+
+@pytest.mark.parametrize(
+    ("provider", "kind", "owner_id"),
+    [("local", "main", "main"), ("feishu", "user", "ou-cron")],
+    ids=["local-main", "feishu-scoped"],
+)
+@pytest.mark.parametrize(
+    ("days", "weekday", "expected"),
+    [
+        ("1-31", "MON", "2026-07-07T09:00:00Z"),
+        ("1", "0-6", "2026-07-07T09:00:00Z"),
+        ("*/1", "MON", "2026-07-13T09:00:00Z"),
+        ("*/2", "TUE", "2026-07-07T09:00:00Z"),
+    ],
+)
+def test_cron_reserves_vixie_day_slots_for_each_owner(tmp_path, provider, kind, owner_id, days, weekday, expected):
+    owner_home = tmp_path / ("local/main" if provider == "local" else f"providers/feishu/users/{owner_id}")
+    repository = SchedulerRepository(
+        owner_home / "data/scheduler", owner_provider=provider, owner_kind=kind, owner_id=owner_id,
+    )
+    now = _ts("2026-07-06T09:01:00Z")
+    job, _created = repository.create_job(SchedulerJobCreateRequest(
+        name="cron-days",
+        prompt="run",
+        thread_id="thread-cron",
+        schedule={"kind": "cron", "expression": f"0 9 {days} * {weekday}", "timezone": "UTC"},
+        now=now,
+    ))
+    scheduled = _ts(expected)
+    assert job["next_run_at"] == scheduled
+    assert repository.reserve_due_runs(now=scheduled - 1) == []
+    [run] = repository.reserve_due_runs(now=scheduled)
+    assert run["scheduled_for"] == scheduled
+
+
+def test_cron_day_star_steps_still_limit_both_day_fields() -> None:
+    fields = parse_cron("0 9 */2 * MON")
+    assert not fields.date_matches(datetime(2026, 7, 6).date())
+    assert not fields.date_matches(datetime(2026, 7, 7).date())
+    assert fields.date_matches(datetime(2026, 7, 13).date())
 
 
 def test_cron_skips_dst_gap_and_emits_both_fall_back_folds() -> None:

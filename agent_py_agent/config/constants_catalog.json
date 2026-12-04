@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1987,
+  "count": 1991,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -11332,6 +11332,22 @@
       "description": "唤醒事实最多来自 12 个文件：限制后台唤醒读取范围，防扫描爆炸。"
     },
     {
+      "name": "_RUNTIME_WAKE_CANDIDATE_CACHE_COUNT",
+      "file": "agent_py_agent/agent/runtime_db/input_lifecycle.py",
+      "value": 256,
+      "unit": "个",
+      "category": "其它",
+      "description": "缓存最近发现的字条主键，下一次发现必须从权威库重新确认。"
+    },
+    {
+      "name": "_RUNTIME_WAKE_READ_PAGE_COUNT",
+      "file": "agent_py_agent/agent/runtime_db/input_lifecycle.py",
+      "value": 256,
+      "unit": "个",
+      "category": "其它",
+      "description": "旧库按到期索引分片查找待唤醒行，每片结束归还只读连接。"
+    },
+    {
       "name": "DEFAULT_LEASE_SECONDS",
       "file": "agent_py_agent/agent/runtime_db/operations.py",
       "value": 60,
@@ -11546,6 +11562,14 @@
       "unit": "秒",
       "category": "重试",
       "description": "失败相位的退避和相同阻塞诊断最多每 30 秒重试或记录一次。"
+    },
+    {
+      "name": "_LEGACY_MONITOR_JITTER_WINDOW_SECONDS",
+      "file": "agent_py_agent/agent/scheduler/due_index.py",
+      "value": 30,
+      "unit": "秒",
+      "category": "其它",
+      "description": "旧投影可能包含原派发错峰窗口，迁移期间据此提前复核真实预约时间。"
     },
     {
       "name": "_HISTORY_REPORT_CACHE_MAX_BYTES",
@@ -14818,6 +14842,14 @@
       "unit": "个",
       "category": "其它",
       "description": "参数减量第 3 批：audit-log 默认条数不再是配置项，--limit 仍优先。"
+    },
+    {
+      "name": "_SERVICE_STOP_POLL_SECONDS",
+      "file": "agent_py_agent/cli/background_main_agent.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "其它",
+      "description": "空闲时按原一秒粒度检查停止文件和已就绪的唤醒。"
     },
     {
       "name": "_CLI_CHAT_MEMORY_COUNT",

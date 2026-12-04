@@ -126,19 +126,33 @@ def event_run_current(job, run):
         and state['generation'] == frozen.get('generation') and not run.get('cancel_requested_at'))
 
 
-# LLM: 仅投影同job启用事件规则的真实pending；没有事件时返回空，不把订阅变成周期平台轮询。
-# 函数用途: 给原 due_index 计算下一次关注时间，冷重启仍从原job恢复，索引不授执行权。
-def event_due_times(job, now):
+def event_ready_at(job, view, now, *, rules_by_id=None):
+    """预约与到期索引共用原 job 的事件批次就绪条件。"""
+    from .monitor_state import condition_matches
+
+    state = (job.get('event_source_state') or {}).get(str(view.get('rule_id') or '')) or {}
+    if not view.get('enabled', True) or not state.get('active') or not state.get('pending'):
+        return None
+    last = float(state.get('last_dispatch_at') or 0)
+    interval_due = last + view['schedule']['min_interval_seconds'] if last else now
+    ready = max(interval_due, float(view.get('backoff_until') or 0))
+    # 若依赖结果等到批次允许执行时已过期，仍需等待新的结果。
+    return ready if condition_matches(job, view, max(now, ready), rules_by_id=rules_by_id) else None
+
+
+def event_due_times(job, now, *, blocked_rule_ids=()):
+    if not job.get('event_source_state'):
+        return []
     result = []
     try:
+        rules_by_id = {rule['id']: rule for rule in job.get('rules') or ()}
         for view in event_rule_views(job):
-            state = (job.get('event_source_state') or {}).get(str(view.get('rule_id') or '')) or {}
-            if not view.get('enabled', True) or not state.get('active') or not state.get('pending'):
+            if str(view.get('rule_id') or '') in blocked_rule_ids:
                 continue
-            last = float(state.get('last_dispatch_at') or 0)
-            ready = last + view['schedule']['min_interval_seconds'] if last else now
-            result.append(max(ready, float(view.get('backoff_until') or 0)))
-    except (TypeError, ValueError, KeyError):
+            ready = event_ready_at(job, view, now, rules_by_id=rules_by_id)
+            if ready is not None:
+                result.append(ready)
+    except (AttributeError, TypeError, ValueError, KeyError):
         return []
     return result
 

@@ -6,6 +6,8 @@ import time
 from types import SimpleNamespace
 from unittest.mock import patch
 
+import pytest
+
 from agent_py_agent.agent.backends import ModelResponse
 from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.settings import AgentConfig
@@ -178,14 +180,112 @@ def test_background_main_agent_observe_records_event_and_wake(tmp_path, capsys) 
 
 
 def test_background_main_agent_service_wait_returns_when_wake_signal_pending(tmp_path) -> None:
-    from agent_py_agent.cli.background_main_agent import _wait_for_service_interval
+    from agent_py_agent.cli.background_main_agent import (
+        _make_background_scheduler,
+        _wait_for_service_interval,
+    )
 
     agent = SimpleAgent(AgentConfig(enable_tools=False, memory_path="memory.jsonl"), tmp_path)
     thread = agent.conversation_store.threads.get_or_create({'canonical_user_id': "user-1", 'channel': "internal", 'channel_conversation_id': "thread-1", 'channel_user_id': "user-1", 'now': 1.0})
     observation = agent.conversation_store.observations.append({'thread_id': thread.thread_id, 'event_type': "runtime_alert", 'summary': "立刻叫醒主代理。", 'urgency': "urgent", 'requires_main_agent': True, 'now': 2.0})
     agent.conversation_store.wakes.raise_signal({'thread_id': thread.thread_id, 'observation': observation, 'now': 2.0})
 
-    assert _wait_for_service_interval(agent, interval=30.0) == "wake_signal"
+    scheduler = _make_background_scheduler(agent)
+    assert _wait_for_service_interval(scheduler, interval=30.0, made_progress=True) == "wake_signal"
+
+
+@pytest.mark.parametrize(("provider", "kind", "owner_id"), [
+    ("local", "main", "main"),
+    ("feishu", "group", "oc_background_service"),
+])
+@pytest.mark.parametrize(("interval", "max_cycles", "model_disabled"), [
+    (2.0, 2, False), (0.0, 0, False), (2.0, 2, True),
+])
+def test_background_main_agent_service_sleeps_on_deferred_wake(
+    tmp_path, capsys, monkeypatch, provider, kind, owner_id, interval, max_cycles, model_disabled,
+) -> None:
+    from agent_py_agent.agent.conversation import wake_attempt_tracking
+    from agent_py_agent.agent.conversation.wake_poison import (
+        WAKE_REASON_MODEL_PROFILE_DISABLED,
+        WAKE_REASON_RUN_NO_REPORT,
+        WAKE_VERDICT_FAILURE,
+        WAKE_VERDICT_NEUTRAL,
+        WakeAttemptVerdict,
+    )
+    from agent_py_agent.cli import background_main_agent as cli
+
+    agent = SimpleAgent(AgentConfig(
+        enable_tools=False,
+        memory_path="memory.jsonl",
+        my_agent_home=str(tmp_path / "home"),
+        my_agent_owner_provider=provider,
+        my_agent_owner_kind=kind,
+        my_agent_owner_id=owner_id,
+    ), tmp_path)
+    current = time.time()
+    channel = "feishu" if provider == "feishu" else "internal"
+    thread = agent.conversation_store.threads.get_or_create({
+        "canonical_user_id": owner_id, "channel": channel,
+        "channel_conversation_id": owner_id, "channel_user_id": owner_id,
+    })
+    wakes = agent.conversation_store.wakes
+    signal = wakes.raise_signal({"thread_id": thread.thread_id, "now": current})
+    if model_disabled:
+        monkeypatch.setattr(wake_attempt_tracking, "_model_profile_snapshot", lambda *_: ("disabled-generation", False))
+        verdict = WakeAttemptVerdict(
+            WAKE_VERDICT_NEUTRAL, WAKE_REASON_MODEL_PROFILE_DISABLED,
+            environment_pause_fingerprint="disabled-generation",
+        )
+    else:
+        verdict = WakeAttemptVerdict(WAKE_VERDICT_FAILURE, WAKE_REASON_RUN_NO_REPORT)
+    outcome = wakes.attempts.record(signal, verdict, now=current)
+    if model_disabled:
+        assert outcome.state.environment_pause_reason == WAKE_REASON_MODEL_PROFILE_DISABLED
+    else:
+        assert outcome.state.next_attempt_at > current + 2.0
+
+    sleeps: list[float] = []
+    stop_file = tmp_path / "stop"
+
+    def wait(seconds: float) -> None:
+        sleeps.append(seconds)
+        if not max_cycles and len(sleeps) == 2:
+            stop_file.touch()
+
+    monkeypatch.setattr(cli, "time", SimpleNamespace(
+        monotonic=lambda: sum(sleeps), time=lambda: current + sum(sleeps), sleep=wait,
+    ))
+    monkeypatch.setattr(cli, "make_agent", lambda _args: agent)
+    args = SimpleNamespace(interval=interval, max_cycles=max_cycles, stop_file=str(stop_file), json=True)
+    make_scheduler = cli._make_background_scheduler
+    ticks = 0
+
+    def build_guarded_scheduler(agent):
+        scheduler = make_scheduler(agent)
+        tick = scheduler.tick
+
+        def tick_guarded():
+            nonlocal ticks
+            ticks += 1
+            assert ticks <= 2, "后台服务应在第二次等待时发现停止文件"
+            return tick()
+
+        scheduler.tick = tick_guarded
+        return scheduler
+
+    with patch.object(cli, "_make_background_scheduler", side_effect=build_guarded_scheduler) as build:
+        assert cli.cmd_background_main_agent_service(args) == 0
+    assert build.call_count == 1
+    assert json.loads(capsys.readouterr().out) == {"cycles": 2, "reports": 0}
+    assert sleeps == [1.0, 1.0]
+    assert wakes.pending_one(signal.wake_signal_id) is not None
+
+    if max_cycles and not model_disabled:
+        sleeps.clear()
+        current = outcome.state.next_attempt_at - 1.0
+        scheduler = cli._make_background_scheduler(agent)
+        assert cli._wait_for_service_interval(scheduler, interval=30.0, made_progress=False) == "wake_signal"
+        assert sleeps == [1.0]
 
 
 def test_background_main_agent_service_runs_bounded_cycles(tmp_path, capsys) -> None:

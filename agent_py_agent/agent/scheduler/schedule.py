@@ -67,13 +67,9 @@ class CronFields:
         dom_matches = candidate.day in self.days_of_month
         cron_dow = (candidate.weekday() + 1) % 7
         dow_matches = cron_dow in self.days_of_week
-        if self.day_of_month_wildcard and self.day_of_week_wildcard:
-            return True
-        if self.day_of_month_wildcard:
-            return dow_matches
-        if self.day_of_week_wildcard:
-            return dom_matches
-        # Vixie cron semantics: when both fields are restricted, either match fires.
+        # Vixie Cron 对以星号起始的字段取交集，阶梯星号也要校验展开后的值。
+        if self.day_of_month_wildcard or self.day_of_week_wildcard:
+            return dom_matches and dow_matches
         return dom_matches or dow_matches
 
 
@@ -290,24 +286,18 @@ def parse_cron(expression: str) -> CronFields:
     parts = str(expression or "").strip().split()
     if len(parts) != _CRON_PARTS_COUNT:
         raise ScheduleValidationError("cron must contain exactly five fields")
-    expanded: list[tuple[frozenset[int], bool]] = []
-    for index, part in enumerate(parts):
-        minimum, maximum, names = _FIELD_LIMITS[index]
-        values = _expand_field(part, minimum=minimum, maximum=maximum, names=names)
-        if index == 4:
-            values = frozenset(0 if value == 7 else value for value in values)
-            wildcard = values == frozenset(range(0, 7))
-        else:
-            wildcard = values == frozenset(range(minimum, maximum + 1))
-        expanded.append((values, wildcard))
+    minutes, hours, days_of_month, months, days_of_week = (
+        _expand_field(part, minimum=minimum, maximum=maximum, names=names)
+        for part, (minimum, maximum, names) in zip(parts, _FIELD_LIMITS, strict=True)
+    )
     return CronFields(
-        minutes=tuple(sorted(expanded[0][0])),
-        hours=tuple(sorted(expanded[1][0])),
-        days_of_month=expanded[2][0],
-        months=expanded[3][0],
-        days_of_week=expanded[4][0],
-        day_of_month_wildcard=expanded[2][1],
-        day_of_week_wildcard=expanded[4][1],
+        minutes=tuple(sorted(minutes)),
+        hours=tuple(sorted(hours)),
+        days_of_month=days_of_month,
+        months=months,
+        days_of_week=frozenset(0 if value == 7 else value for value in days_of_week),
+        day_of_month_wildcard=parts[2].startswith("*"),
+        day_of_week_wildcard=parts[4].startswith("*"),
     )
 
 
