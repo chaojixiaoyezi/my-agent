@@ -28,6 +28,15 @@ from ..common.nofollow_fs import (
     write_bytes_atomic_beneath,
     write_text_atomic_beneath,
 )
+from .compact_evidence_segments import (
+    DEFAULT_MAX_BYTES,
+    CompactEvidenceIndex,
+    evidence_node_store,
+    read_evidence,
+    remember_checkpoint_policy,
+    segment_policy,
+    write_evidence,
+)
 from .compact_scope import THREAD_COMPACT_SCOPE, CompactScope
 from .compact_tool_identity import compact_tool_refs
 from .message_replay import message_rows_iterator
@@ -142,24 +151,14 @@ def _compact_root(agent, thread_id):
 # LLM: 私有JSON采用indent=2/sort_keys/尾LF，与原原子JSON写者同字节格式；目录和叶均走严格no-follow。
 # 已存在内容地址必须逐字相同，不覆盖坏文件；文件落盘先于候选发布，失败最多留下不可见冷孤儿。
 # 函数用途: 将完整载荷耐久保存为0600内容寻址对象，返回封印所需的摘要、长度和固定文件名。
-def _write_cold_payload(root, thread_id, payload):
+def _write_cold_payload(root, thread_id, payload, *, period="day", max_bytes=DEFAULT_MAX_BYTES):
     text = json.dumps(payload, ensure_ascii=False, indent=2, sort_keys=True) + '\n'
     raw = text.encode('utf-8')
     if len(raw) > _MAX_COLD_PAYLOAD_BYTES:
         raise ValueError('conversation compact cold payload exceeds byte budget')
     digest = hashlib.sha256(raw).hexdigest()
     parts = ('evidence', thread_id, f'{digest}.json')
-    previous = read_bytes_beneath(root, parts, max_bytes=len(raw))
-    if previous is not None and previous != raw:
-        raise OSError('conversation compact cold payload digest mismatches')
-    if previous is None:
-        root.mkdir(parents=True, exist_ok=True, mode=0o700)
-        write_text_atomic_beneath(root, parts, text)
-    else:
-        _touch_node(root, parts, raw)
-    from .immutable_node_store import ImmutableNodeStore
-
-    ImmutableNodeStore(root, ('evidence', thread_id, 'indexes')).track_file('payload', parts[-1])
+    write_evidence(root, parts, raw, period=period, max_bytes=max_bytes)
     return {'sha256': digest, 'byte_length': len(raw), 'ref': parts[-1]}
 
 
@@ -173,7 +172,7 @@ def _read_cold_payload(root, thread_id, ref):
             or type(size) is not int or not 0 < size <= _MAX_COLD_PAYLOAD_BYTES
             or ref['ref'] != f'{digest}.json'):
         raise OSError('conversation compact cold payload reference is invalid')
-    raw = read_bytes_beneath(root, ('evidence', thread_id, ref['ref']), max_bytes=size)
+    raw = read_evidence(root, ('evidence', thread_id, ref['ref']), max_bytes=size)
     if raw is None:
         raise FileNotFoundError('conversation compact cold payload is missing')
     if len(raw) != size or hashlib.sha256(raw).hexdigest() != digest:
@@ -321,12 +320,13 @@ def _append_checkpoint(agent, row: dict[str, object]) -> str:
     from .compact_checkpoint_scan import _CHECKPOINT_ROW_MAX_BYTES, checkpoint_row_lookup
 
     root = _compact_root(agent, row['thread_id'])
+    period, max_bytes = segment_policy(agent)
     for name in _COLD_PAYLOAD_FIELDS:
         if name in row:
             payload = row.pop(name)
             if type(payload) is not dict:
                 raise ValueError('conversation compact cold payload must be an object')
-            row[f'{name}_ref'] = _write_cold_payload(root, row['thread_id'], payload)
+            row[f'{name}_ref'] = _write_cold_payload(root, row['thread_id'], payload, period=period, max_bytes=max_bytes)
             if name == 'provider_compaction':
                 row['provider_compaction_info'] = {key: payload.get(key) for key in ('protocol', 'endpoint')}
     row["pending_consumption_ids"] = [compact_consumption_id(row)]
@@ -335,6 +335,7 @@ def _append_checkpoint(agent, row: dict[str, object]) -> str:
         raise ValueError('conversation compact checkpoint record exceeds byte budget')
     # 私有追加：0600/0700，存量宽权限 checkpoint 账本下次写入即收紧；内容逐字节不变。
     _save_checkpoint_copy(root, row)
+    remember_checkpoint_policy(root, row['thread_id'], period, max_bytes)
     from .compact_index_lifecycle import pin_checkpoint_indexes
 
     pin_checkpoint_indexes(root, row)
@@ -539,9 +540,7 @@ def _save_checkpoint_copy(root, row):
         write_bytes_atomic_beneath(root, parts, raw)
     else:
         _touch_node(root, parts, raw)
-    from .immutable_node_store import ImmutableNodeStore
-
-    ImmutableNodeStore(root, ('evidence', thread_id, 'indexes')).track_file('copy', name)
+    evidence_node_store(root, ('evidence', thread_id, 'indexes')).track_file('copy', name)
 
 
 # LLM: 冷副本缺失才按精确ID查热账本；刚查过热账本的调用方禁重试；任何已有冷副本损坏不回退。
@@ -718,11 +717,11 @@ def _readability_key(record):
 # 函数用途: 把累计覆盖和scope/后端回退目录改成固定深度不可变根，热行仅保留有界近期引用。
 def _prepare_carried_view(agent, request, row):
     from .compact_summary_view import resolve_compact_summary_view
-    from .store_io import ImmutableJsonIndex
 
     root, thread_id = _compact_root(agent, row['thread_id']), row['thread_id']
-    index = ImmutableJsonIndex(root, ('evidence', thread_id, 'indexes'), durable_nodes=True)
-    timeline = ImmutableJsonIndex(root, ('evidence', thread_id, 'timeline'), ordered=True, durable_nodes=True)
+    period, max_bytes = segment_policy(agent)
+    index = CompactEvidenceIndex(root, ('evidence', thread_id, 'indexes'), period=period, max_bytes=max_bytes)
+    timeline = CompactEvidenceIndex(root, ('evidence', thread_id, 'timeline'), ordered=True, period=period, max_bytes=max_bytes)
     with index.write_batch(), timeline.write_batch():
         view = resolve_compact_summary_view(agent, request.thread, request.scope)
         base = view.carried_metadata

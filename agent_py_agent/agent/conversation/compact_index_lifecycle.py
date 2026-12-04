@@ -3,11 +3,9 @@ from __future__ import annotations
 
 import hashlib
 import json
-from itertools import islice
 from pathlib import Path
 
-from .immutable_node_store import ImmutableNodeStore, node_children, verify_node_bytes
-from .store_io import ImmutableJsonIndex
+from .compact_evidence_segments import CompactEvidenceIndex, evidence_node_store, read_evidence
 
 _INDEX_FIELDS = ('messages', 'tools', 'scope_heads', 'readable_bases', 'checkpoint_lineage')
 # 常规写入与维护只接触固定数量 checkpoint/节点，迁移继续位置保存在事务仓。
@@ -15,7 +13,7 @@ _MIGRATION_BATCH_COUNT = 128
 
 
 def _stores(root, tid):
-    return tuple(ImmutableNodeStore(Path(root), ('evidence', tid, name)) for name in ('indexes', 'timeline'))
+    return tuple(evidence_node_store(Path(root), ('evidence', tid, name)) for name in ('indexes', 'timeline'))
 
 
 def pin_checkpoint_indexes(root, row, *, committed=False):
@@ -26,6 +24,13 @@ def pin_checkpoint_indexes(root, row, *, committed=False):
     def validate_object(namespace, name):
         from .hamt_reachability import _Directory, _regular
 
+        if namespace == 'payload':
+            ref = next(row[field] for field in ('operation_evidence_ref', 'provider_compaction_ref')
+                       if row.get(field, {}).get('ref') == name)
+            data = read_evidence(root, ('evidence', row['thread_id'], name), max_bytes=ref['byte_length'])
+            if data is None or hashlib.sha256(data).hexdigest() != ref['sha256']:
+                raise OSError('compact payload disappeared before checkpoint publication')
+            return
         directory = Path(root) / ('archive' if namespace == 'copy' else 'evidence') / row['thread_id']
         with _Directory(directory) as opened:
             if not _regular(opened.stamp(name)):
@@ -109,51 +114,6 @@ def _recover_chain(work, root, thread, stores):
     return progress['target'] == thread.compact_checkpoint_id
 
 
-def _migrate_files(work, root, tid, stores):
-    from .hamt_reachability import (
-        _bounded_read,
-        _Directory,
-        _regular,
-    )
-
-    for store in stores:
-        with _Directory(store.path.parent) as directory:
-            names = list(islice((name for name in directory.names() if name.endswith('.json')), _MIGRATION_BATCH_COUNT + 1))
-            window = names[:_MIGRATION_BATCH_COUNT]
-            for name in window:
-                if work.exhausted():
-                    return False
-                info = directory.stamp(name)
-                if not _regular(info) or info.st_size > 1024 * 1024:
-                    raise OSError('untrusted legacy immutable node')
-                raw = _bounded_read(work, root, (*store.parts, name))
-                verify_node_bytes(name, raw)
-                reference = {'ref': {'ref': name, 'sha256': name[:-5], 'byte_length': len(raw)}, 'maximum': None}
-                ImmutableJsonIndex(root, store.parts)._load(reference)
-
-                def migrate():
-                    current = directory.stamp(name)
-                    if (current.st_dev, current.st_ino, current.st_size, current.st_mtime_ns) != (
-                            info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns):
-                        return False
-                    store.save(name, raw, node_children(raw), touched=info.st_mtime)
-                    if store.read(name) != raw:
-                        raise OSError('immutable node migration readback mismatches')
-                    directory.unlink(name)
-                    return True
-
-                if not work.request.run_write(migrate):
-                    return False
-                work.items += 1
-        if len(names) > _MIGRATION_BATCH_COUNT:
-            return False
-    for store in stores:
-        with store.connection() as conn:
-            if conn.execute('SELECT name FROM nodes WHERE raw IS NULL LIMIT 1').fetchone():
-                raise OSError('immutable node migration has missing nodes')
-    return True
-
-
 def _sweep_objects(work, root, tid, store):
     from .hamt_reachability import HAMT_SWEEP_GRACE_SECONDS, _Directory, _quarantine_one, _regular
 
@@ -162,32 +122,22 @@ def _sweep_objects(work, root, tid, store):
     for namespace, name in candidates:
         if work.exhausted():
             return False
-        path = root / ('evidence' if namespace == 'payload' else 'archive') / tid
-        try:
-            with _Directory(path) as directory:
-                info = directory.stamp(name)
-                if not _regular(info):
-                    raise OSError('untrusted compact object')
-                if info.st_mtime < cutoff:
-                    def erase():
-                        # 零引用复核与物理删除持有同一事务，不能删掉刚取得pin的载荷。
-                        with store.connection(write=True) as conn:
-                            row = conn.execute('SELECT refs FROM files WHERE namespace=? AND name=?', (namespace, name)).fetchone()
-                            if row is None or row[0] != 0:
-                                return 0, 0, 0
-                            result = _quarantine_one(directory, name, info, cutoff)
-                            if result[0]:
-                                conn.execute('DELETE FROM files WHERE namespace=? AND name=? AND refs=0', (namespace, name))
-                            return result
 
-                    result = work.request.run_write(erase)
-                    if result is False:
-                        return False
-                    deleted, freed, _ = result
-                    work.deleted += deleted
-                    work.freed += freed
-        except FileNotFoundError:
-            work.request.run_write(lambda: (store.forget_file(namespace, name), True)[1])
+        def erase_copy():
+            try:
+                with _Directory(root / 'archive' / tid) as directory:
+                    info = directory.stamp(name)
+                    if not _regular(info):
+                        raise OSError('untrusted compact checkpoint copy')
+                    return _quarantine_one(directory, name, info, cutoff) if info.st_mtime < cutoff else (0, 0, 0)
+            except FileNotFoundError:
+                return 1, 0, 0
+
+        result = work.request.run_write(lambda: store.erase_object(namespace, name, erase_copy))
+        if result is False:
+            return False
+        work.deleted += result[0]
+        work.freed += result[1]
         work.items += 1
     return len(candidates) < _MIGRATION_BATCH_COUNT
 
@@ -198,8 +148,6 @@ def maintain_index_store(work, root, thread):
 
     stores = _stores(root, thread.thread_id)
     if not _recover_chain(work, root, thread, stores):
-        return False
-    if not _migrate_files(work, root, thread.thread_id, stores):
         return False
     for store in stores:
         if work.exhausted():
@@ -224,7 +172,7 @@ def index_store_due(work, root, thread, stores):
         _validate_hot_checkpoint_row,
         load_latest_committed_compact_checkpoint,
     )
-    from .hamt_reachability import HAMT_SWEEP_GRACE_SECONDS, _bounded_read, _Directory
+    from .hamt_reachability import HAMT_SWEEP_GRACE_SECONDS, _bounded_read
 
     raw = _bounded_read(work, root, ('conversations', thread.thread_id + '.jsonl'))
     for line in raw.split(b'\n'):
@@ -240,14 +188,11 @@ def index_store_due(work, root, thread, stores):
     for store, fields in zip(stores, (_INDEX_FIELDS, ('thread_timeline',))):
         if not store.exists() or store.state('sealed_head') != thread.compact_checkpoint_id:
             return True
-        index = ImmutableJsonIndex(root, store.parts)
+        index = CompactEvidenceIndex(root, store.parts)
         for name in fields:
             if meta.get(name) is not None:
                 work.read(meta[name]['ref']['byte_length'])
                 index._load(meta[name])
         if store.has_due(thread.compact_generation, work.request.now - HAMT_SWEEP_GRACE_SECONDS):
             return True
-        with _Directory(store.path.parent) as directory:
-            if next((name for name in directory.names() if name.endswith('.json')), None) is not None:
-                return True
     return False

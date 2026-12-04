@@ -47,8 +47,8 @@ def _seal(body):
 #   行一次批量求交。写失败只记日志：证明缺失时加载走原完整路径，不得把派生文件故障报告成冷转或提交失败。
 # 函数用途: 为热文件已提交边界前（冷转后按新热文件坐标）的行发布覆盖证明，稳态提交只为新行与未覆盖行查询覆盖。
 def publish_coverage_proof(compact_root, thread, positions, end, shift, identity, coverage):
-    from ..common.nofollow_fs import write_text_atomic_beneath
     from ..io.sqlite_scope import sqlite_connection_reuse
+    from .compact_evidence_segments import DEFAULT_MAX_BYTES, write_evidence
     from .compact_guard import ConversationCompactError
 
     try:
@@ -69,8 +69,10 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
             'uncovered': [entry.address.offset - shift for entry in pending if entry.message_id not in covered],
         }
         proof['seal'] = _seal(proof)
-        write_text_atomic_beneath(Path(compact_root), ('evidence', thread.thread_id, PROOF_NAME),
-                                  json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n')
+        index = getattr(coverage, 'index', None)
+        raw = (json.dumps(proof, sort_keys=True, separators=(',', ':')) + '\n').encode()
+        write_evidence(Path(compact_root), ('evidence', thread.thread_id, PROOF_NAME), raw,
+                       period=getattr(index, 'period', 'day'), max_bytes=getattr(index, 'max_bytes', DEFAULT_MAX_BYTES))
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error, DataCorruptionError, ConversationCompactError) as exc:
         logger.warning('TRANSCRIPT_COVERAGE_PROOF_SKIPPED thread=%s error_type=%s', thread.thread_id, type(exc).__name__)
 
@@ -79,12 +81,12 @@ def publish_coverage_proof(compact_root, thread, positions, end, shift, identity
 #   边界内非display行起点且严格递增；任一不符返回None（读方回到完整选择，写方回到完整复核），绝不据坏证明省略消息。
 # 函数用途: 读取并校验证明，返回证明、未覆盖条目、偏移集合与覆盖见证。
 def _verified_proof(root, thread_id, index):
-    from ..common.nofollow_fs import read_bytes_beneath
+    from .compact_evidence_segments import read_evidence
     from .message_scan import TRANSCRIPT_MAX_SEGMENT_BYTES
 
     try:
-        raw = read_bytes_beneath(root, ('evidence', thread_id, PROOF_NAME), max_bytes=TRANSCRIPT_MAX_SEGMENT_BYTES)
-    except OSError:
+        raw = read_evidence(root, ('evidence', thread_id, PROOF_NAME), max_bytes=TRANSCRIPT_MAX_SEGMENT_BYTES)
+    except (OSError, ValueError, sqlite3.Error):
         return None
     key = (str(root), thread_id)
     with _VERIFIED_LOCK:
