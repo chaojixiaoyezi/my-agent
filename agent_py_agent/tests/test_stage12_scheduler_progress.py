@@ -966,6 +966,7 @@ def test_queued_dispatch_keeps_claim_clock_and_preserves_renewal(tmp_path, monke
 
 
 def test_busy_optional_claim_clock_releases_leaf_after_due_reservation(tmp_path, caplog):
+    import logging
     import sqlite3
     import time
     from concurrent.futures import ThreadPoolExecutor
@@ -992,10 +993,16 @@ def test_busy_optional_claim_clock_releases_leaf_after_due_reservation(tmp_path,
     with ThreadPoolExecutor(1) as pool, closing(sqlite3.connect(repository._claim_clock.path)) as writer:
         writer.execute("BEGIN IMMEDIATE")
         try:
-            reserved, = pool.submit(reserve).result(timeout=2)
+            with caplog.at_level(logging.DEBUG, logger="agent_py_agent.agent.scheduler.repository"):
+                reserved, = pool.submit(reserve).result(timeout=2)
             with locked_json_path(repository.store_path, blocking=False):
                 assert reserved["status"] == "queued"
-            assert "SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED" in caplog.text
+            deferred, = [
+                record for record in caplog.records if "SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED" in record.message
+            ]
+            assert deferred.levelno == logging.DEBUG and not deferred.exc_info
+            assert "reason=lock_contended" in deferred.message
+            assert "effect_outcome=store_committed" in deferred.message
         finally:
             writer.rollback()
 
@@ -1003,3 +1010,29 @@ def test_busy_optional_claim_clock_releases_leaf_after_due_reservation(tmp_path,
     assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1092
     assert repository.heartbeat_run(first["run_id"], claim["claim_id"], lease_seconds=90, now=1005)
     assert repository.get_active_run(first["run_id"])["claim_expires_at"] == 1095
+    clock = repository._claim_clock
+    with closing(clock.connect()) as conn:
+        assert clock.current_source(conn) == repository._claim_store_generation()
+
+
+def test_auxiliary_clock_logged_by_lock_errno_or_io_failure(tmp_path, monkeypatch, caplog):
+    import errno
+    import logging
+
+    _, thread, repository = _setup(tmp_path)
+    _create(repository, thread.thread_id, name="classify optional clock write errors")
+    errors = iter((BlockingIOError(errno.EBUSY, "clock locked"), OSError(errno.EIO, "clock I/O failed")))
+
+    def fail_optional_sync(*_args, **_kwargs):
+        raise next(errors)
+
+    monkeypatch.setattr(repository, "_refresh_claim_clock", fail_optional_sync)
+    with caplog.at_level(logging.DEBUG, logger="agent_py_agent.agent.scheduler.repository"):
+        run, = repository.reserve_due_runs(now=1000)
+        claim = repository.claim_run(run["run_id"], lease_seconds=30, now=1001)
+    assert claim["status"] == "claimed"
+    busy, failed = [row for row in caplog.records if "SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED" in row.message]
+    assert busy.levelno == logging.DEBUG and not busy.exc_info
+    assert "reason=lock_contended" in busy.message and f"errno={errno.EBUSY}" in busy.message
+    assert failed.levelno == logging.WARNING and failed.exc_info[0] is OSError
+    assert "reason=sync_failed" in failed.message and f"errno={errno.EIO}" in failed.message

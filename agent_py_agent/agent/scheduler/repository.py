@@ -303,12 +303,14 @@ class SchedulerTickBudgetExhausted(SchedulerStateError):
     """本阶段的账本变更还未开始，下一拍可直接接续。"""
 
 
+def _sqlite_lock_contended(error: BaseException | None) -> bool:
+    code = getattr(error, "sqlite_errorcode", None)
+    return type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+
+
 def _due_projection_contended(error: SchedulerDueIndexError) -> bool:
     cause = error.__cause__
-    code = getattr(cause, "sqlite_errorcode", None)
-    return isinstance(cause, BlockingIOError) or (
-        type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
-    )
+    return isinstance(cause, BlockingIOError) or _sqlite_lock_contended(cause)
 
 
 def _check_scheduler_write_budget(deadline):
@@ -2502,9 +2504,19 @@ class _SchedulerStoreSupport:
                     store, admission=admission, components=prepared.components if prepared is not None else None,
                     wait_for_clock=False,
                 )
-            except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled):
+            except (OSError, sqlite3.Error, SchedulerDueIndexError, OwnerQuotaExceeded, OwnerQuotaUnavailable, ToolCancelled) as exc:
                 # 主账已提交。辅助时钟不等待其他 SQLite 写者，下次续租按当前身份修复。
-                _LOGGER.warning("SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED", exc_info=True)
+                cause = exc.__cause__ if isinstance(exc, SchedulerDueIndexError) and exc.__cause__ else exc
+                contended = _sqlite_lock_contended(cause) or (
+                    isinstance(cause, BlockingIOError) and cause.errno in (errno.EBUSY, errno.EAGAIN, errno.EWOULDBLOCK)
+                )
+                _LOGGER.log(
+                    logging.DEBUG if contended else logging.WARNING,
+                    "SCHEDULER_CLAIM_CLOCK_SYNC_DEFERRED reason=%s error_type=%s sqlite_errorcode=%s errno=%s "
+                    "effect_outcome=store_committed next_action=recheck_generation_on_renewal",
+                    "lock_contended" if contended else "sync_failed", type(cause).__name__,
+                    getattr(cause, "sqlite_errorcode", None), getattr(cause, "errno", None), exc_info=not contended,
+                )
         if source_changed:
             try:
                 self.due_index.settle_source_jobs(self.due_owner, source_changed_job_ids, source_jobs)
@@ -2533,8 +2545,7 @@ class _SchedulerStoreSupport:
                 cause = exc.__cause__
                 if isinstance(cause, BlockingIOError):
                     _check_scheduler_write_budget(deadline)
-                code = getattr(cause, "sqlite_errorcode", 0) or 0
-                if deadline is None or code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                if deadline is None or not _sqlite_lock_contended(cause):
                     raise
                 raise SchedulerStoreBusyError(
                     "全局调度到期索引写锁繁忙，原 owner 账本尚未写入。",
