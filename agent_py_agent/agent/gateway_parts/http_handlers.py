@@ -31,7 +31,7 @@ from enum import Enum
 from functools import partial
 from pathlib import Path
 from types import SimpleNamespace
-from typing import Any
+from typing import Any, NoReturn
 from urllib.parse import parse_qs, urlsplit
 
 from ..attempt import sandbox as attempt_sandbox
@@ -127,6 +127,7 @@ from .control_operation_service import (
 from .control_service import (
     GatewayControlScope,
     TurnStopTargetUnavailable,
+    _request_matches_scope,
     _scope_request_payload,
     active_turn_guidance_dedupe_key,
     bind_gateway_control_scope_owner,
@@ -155,7 +156,7 @@ from .daemon_control import (
 from .event_points import prompt_queued
 from .execution_target import GatewayExecutionTarget, execution_target_payload
 from .http_input_receipt import gateway_http_input_status_payload, gateway_http_workspace_projection
-from .http_lanes import http_enqueued_at, lane_queue_ms
+from .http_lanes import HTTP_STATUS_LANE_DEADLINE_SECONDS, http_enqueued_at, lane_queue_ms
 from .idle_notice_page import (
     capture_notice_watch,
     notice_cursor_reset,
@@ -177,22 +178,30 @@ from .input_delivery_service import (
 )
 from .input_identity import http_input_identity
 from .io import (
+    STREAM_CHUNK_READ_MAX_BYTES,
     GatewayHTTPEffectReference,
     GatewayLockDeadlineExpired,
     bind_gateway_http_effect_reference,
     gateway_http_effect_reference,
     gateway_request_counts,
+    gateway_request_deadline_scope,
     gateway_request_effect_started,
+    gateway_request_remaining_seconds,
+    gateway_turn_transition,
     read_json_snapshot,
     write_json_file_atomic,
 )
 from .loop_health import evaluate_background_main_stall, evaluate_dispatcher_stall, loop_health
 from .notice_page_delivery import NoticePage, NoticePageDelivery
 from .owner_retention import GatewayArchiveCoveragePending
-from .paths import GatewayPaths
-from .permission_bridge import write_gateway_permission_decision
+from .paths import GatewayPaths, gateway_chunk_path
+from .permission_bridge import (
+    read_consumed_gateway_permission_decision,
+    write_gateway_permission_decision,
+)
 from .progress_reader import (
     ProgressArchiveUnavailable,
+    open_request_progress,
     read_progress_lines,
     read_request_progress_lines,
 )
@@ -2501,28 +2510,133 @@ def _renew_notice_approval_consumer(handler, server, body):
     handler._send_json(200, {"ok": True, "state": state})
 
 
-# LLM: pending_tool_approvals owns current owner/session/lease discovery; only its exact validated DTO plus binding.run_id may address the original file waiter.
-# 函数用途: 为匹配的前台审批核对有限选项与原截止后写原决定文件；未匹配返回None保留后台链。
 def _resolve_foreground_tool_permission(server, scope, body):
-    for pending in pending_tool_approvals(server.agent, server.paths, scope):
-        request = pending.request
-        if (body["request"] != request.to_dict()
-                or str(body.get("run_id") or "") != request.binding["run_id"]):
-            continue
+    request_id = body["request"].get("request_id")
+    if not is_opaque_id(request_id, kind="request_id"):
+        return None
+    paths = server.paths
+    terminal_path = paths.terminal / f"{request_id}.json"
+    processing_path = paths.processing / terminal_path.name
+    with ExitStack() as stack:
+        active_lock = processing_path.exists() and not terminal_path.exists()
+        if active_lock:
+            # 与原回合终态提交串行，避免发现活动审批后才归档造成空写。
+            stack.enter_context(gateway_turn_transition(paths, request_id))
+        processing = processing_path.exists()
+        terminal = read_gateway_terminal_envelope_report(
+            terminal_path, request_id=request_id, context="gateway.http_permission_terminal.read",
+            include_sealed=not processing,
+        )
+        if terminal.load_error is not None or terminal.durability_pending:
+            raise AgentControlError(503, "AGENT_APPROVAL_UNAVAILABLE", "原回合终态暂不可核验，决定未写入。请重试原审批。")
         try:
-            decision = ToolApprovalDecision.from_mapping(body["decision"])
-            if (decision.permission_id != request.permission_id
-                    or time.time() >= approval_deadline(request)
-                    or decision.decision not in {option["decision"] for option in request.options} | {"cancelled", "unavailable"}):
-                raise ValueError("foreground approval mismatch or expired")
-            write_gateway_permission_decision(pending.chunk_path, request, decision)
-        except (TypeError, ValueError, OverflowError) as exc:
-            raise AgentControlError(409, "AGENT_APPROVAL_MISMATCH", "工具审批身份不匹配或已到期，决定未写入。") from exc
-        except OSError as exc:
-            raise AgentControlError(503, "AGENT_APPROVAL_UNAVAILABLE", "工具审批暂时无法写回；没有重复批准。") from exc
-        return {"ok": True, "run_id": request.binding["run_id"], "permission_id": request.permission_id,
+            request = ToolApprovalRequest.from_mapping(body["request"])
+        except (TypeError, ValueError, OverflowError):
+            if terminal.payload:
+                _raise_foreground_permission_mismatch()
+            return None
+        if terminal.payload:
+            stack.close()
+            decision = _replay_archived_foreground_permission(server, scope, body, request, terminal.payload)
+        elif (active_lock and processing and body["request"] == request.to_dict()
+                and body.get("run_id") == request.binding["run_id"]):
+            pending = pending_tool_approvals(server.agent, paths, scope, exact_request=request)
+            if not pending:
+                return None
+            decision = _foreground_permission_choice(body, request)
+            try:
+                if time.time() >= approval_deadline(request):
+                    _raise_foreground_permission_mismatch()
+                write_gateway_permission_decision(pending[0].chunk_path, request, decision)
+            except (TypeError, ValueError, OverflowError) as exc:
+                _raise_foreground_permission_mismatch(exc)
+            except GatewayLockDeadlineExpired:
+                raise
+            except OSError as exc:
+                raise AgentControlError(503, "AGENT_APPROVAL_UNAVAILABLE", "工具审批暂时无法写回。请重试原审批。") from exc
+        else:
+            return None
+    return {"ok": True, "run_id": request.binding["run_id"], "permission_id": request.permission_id,
             "decision": decision.decision}
-    return None
+
+
+def _raise_foreground_permission_mismatch(cause=None) -> NoReturn:
+    raise AgentControlError(409, "AGENT_APPROVAL_MISMATCH", "工具审批身份或原状态无法匹配，决定未写入。请查看原审批。") from cause
+
+
+def _foreground_permission_choice(body, request):
+    try:
+        decision = ToolApprovalDecision.from_mapping(body["decision"])
+    except (TypeError, ValueError, OverflowError) as exc:
+        _raise_foreground_permission_mismatch(exc)
+    if (body["decision"].get("permission_id") != request.permission_id
+            or decision.decision not in {option["decision"] for option in request.options} | {"cancelled", "unavailable"}):
+        _raise_foreground_permission_mismatch()
+    return decision
+
+
+def _replay_archived_foreground_permission(server, scope, body, request, terminal):
+    if (not _request_matches_scope(terminal, scope)
+            or body["request"] != request.to_dict()
+            or body.get("run_id") != request.binding["run_id"]):
+        _raise_foreground_permission_mismatch()
+    try:
+        original_owner = request_worker._resolve_request_owner_identity(server.agent, terminal)
+        scope_owner = resolve_gateway_scope_owner(server.agent, scope)
+    except (request_worker.OwnerScopeUnavailableError, DataCorruptionError) as exc:
+        _raise_foreground_permission_mismatch(exc)
+    if original_owner != scope_owner:
+        _raise_foreground_permission_mismatch()
+    decision = _foreground_permission_choice(body, request)
+    try:
+        consumed = read_consumed_gateway_permission_decision(
+            gateway_chunk_path(server.paths, request.request_id), request,
+        )
+        if consumed is None:
+            _raise_foreground_permission_mismatch()
+        previous, deadline = consumed
+        if (time.time() >= deadline
+                or not _archived_progress_contains_permission(server.paths, request, terminal)
+                or time.time() >= deadline):
+            _raise_foreground_permission_mismatch()
+    except GatewayLockDeadlineExpired:
+        raise
+    except OSError as exc:
+        raise AgentControlError(503, "AGENT_APPROVAL_UNAVAILABLE", "原审批回执暂不可核验，决定未写入。请重试原审批。") from exc
+    if previous.decision != decision.decision:
+        raise AgentControlError(409, "APPROVAL_DECISION_CONFLICT", "本次审批已有不同决定，本次选择未写入。请查看原审批结果。")
+    return previous
+
+
+def _archived_progress_contains_permission(paths, request, terminal):
+    try:
+        lease_started_at = float(terminal.get("lease_started_at") or 0)
+    except (TypeError, ValueError, OverflowError):
+        return False
+    expected = request.to_dict()
+    with (gateway_request_deadline_scope(HTTP_STATUS_LANE_DEADLINE_SECONDS, http=True),
+          open_request_progress(paths, request.request_id, strict=True) as stream):
+        if stream is None:
+            return False
+        oversized = False
+        while line := stream.readline(STREAM_CHUNK_READ_MAX_BYTES):
+            if gateway_request_remaining_seconds() == 0:
+                raise GatewayLockDeadlineExpired()
+            if not line.endswith(b"\n"):
+                oversized = True
+                continue
+            if oversized:
+                oversized = False
+                continue
+            try:
+                event = json.loads(line)
+                if (isinstance(event, dict) and event.get("kind") == "permission_requested"
+                        and event.get("permission") == expected
+                        and float(event.get("t") or 0) >= lease_started_at):
+                    return True
+            except (TypeError, ValueError, OverflowError, RecursionError):
+                continue
+    return False
 
 
 # LLM: Stop accepts one exact run and opaque operation id after resolving the exact owner. The

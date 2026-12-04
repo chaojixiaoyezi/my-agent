@@ -3550,17 +3550,13 @@ def _execute_registered_business_request(host, tool_name: str, spec, params: dic
     )
 
 
-# LLM: 与 register_business_tools 登记循环的跳过判据逐条一致：注册表已有同名工具且就绪动作相同，或注册表声明已含该名。
-#   只读注册表，不改登记；判不出时按“有变化”照常构造，由原登记循环裁决。
-# 函数用途: 判断某个业务工具本轮是否无需重建。
-def _business_tool_unchanged(agent, name: str, ready_action_names: tuple) -> bool:
-    tools_obj = getattr(agent, 'tools', None)
-    if tools_obj is None:
-        return False
-    inner_tools = getattr(tools_obj, 'tools', None)
-    if isinstance(inner_tools, dict) and name in inner_tools:
-        return getattr(inner_tools[name], '_ready_action_names', None) == ready_action_names
-    return hasattr(type(tools_obj), '__contains__') and name in tools_obj
+def _business_tool_unchanged(registry, name: str, ready_action_names: tuple | None) -> bool:
+    registered = getattr(registry, 'tools', None)
+    if isinstance(registered, dict):
+        current = registered.get(name)
+        if current is not None:
+            return ready_action_names is None or getattr(current, '_ready_action_names', None) == ready_action_names
+    return hasattr(type(registry), '__contains__') and name in registry
 
 
 def _business_tool_runtime_policy(effect_resolver, approval_policy):
@@ -3775,16 +3771,16 @@ def register_business_tools(agent):
     """只向原Registry登记已接通的3个业务域工具与独立资产采用工具；原执行、审批、归档和诊断链保持唯一。"""
     if not bool(getattr(agent.config, 'business_spaces_enabled', False)):
         return
+    from ..tooling.registry import ToolRegistry
     from ..tooling.versioned_input_decoder import business_domain_actions, business_domain_tool
-
-    services = _local_business_services(agent)
+    from .business_api_v13 import v13_action_spec
     from .business_asset_read import ReadBusinessAssetTool
 
-    registered = getattr(agent.tools, 'tools', {})
-    present = isinstance(registered, dict) and 'read_business_asset' in registered
-    if services.ready('assets.get') and not present:
-        agent.tools.register(ReadBusinessAssetTool(agent))
-    from .business_api_v13 import v13_action_spec
+    services = _local_business_services(agent)
+    registry = agent.tools
+    candidates: list[BaseTool] = []
+    if services.ready('assets.get') and not _business_tool_unchanged(registry, 'read_business_asset', None):
+        candidates.append(ReadBusinessAssetTool(agent))
 
     # 原生扩展只宣告已经接通的明确入口；健康读取复用原有有界服务，不全开V13。
     native_model_actions = ('sessions.space.get', 'sessions.space.set', 'workflows.health.get')
@@ -3795,7 +3791,6 @@ def register_business_tools(agent):
     if set(spec_by_action) != expected_actions:
         raise ValueError('业务模型动作全集与冻结路由表不一致')
 
-    candidates: list[BaseTool] = []
     for domain_name in ('business_space', 'business_execution', 'business_activity'):
         ready_specs = tuple(
             spec_by_action[act]
@@ -3807,24 +3802,26 @@ def register_business_tools(agent):
             )
         )
         # 已登记且就绪动作不变时，下面的登记循环本就丢弃新建工具；这里先跳过构造，免得每轮重建整份领域 Schema（S3）。
-        if ready_specs and not _business_tool_unchanged(agent, domain_name, tuple(s.action for s in ready_specs)):
+        if ready_specs and not _business_tool_unchanged(registry, domain_name, tuple(s.action for s in ready_specs)):
             candidates.append(_RegisterBusinessToolsBusinessDomainTool(agent, domain_name, ready_specs))
     if services.ready('assets.versions.accept') and not _business_tool_unchanged(
-            agent, 'business_assets_versions_accept', ('assets.versions.accept',)):
+            registry, 'business_assets_versions_accept', ('assets.versions.accept',)):
         candidates.append(_RegisterBusinessToolsBusinessAcceptTool(agent, spec_by_action['assets.versions.accept']))
 
-    tools_obj = getattr(agent, 'tools', None)
+    if not candidates:
+        return
+    if isinstance(registry, ToolRegistry):
+        # 在同一目录锁内重核并发布变动项。候选构建不持锁，目录提交不进入 MCP 准备路径。
+        with registry._tool_catalog_lock:
+            updates = {
+                tool.model_spec.name: tool
+                for tool in candidates
+                if not _business_tool_unchanged(
+                    registry, tool.model_spec.name, getattr(tool, '_ready_action_names', None))
+            }
+            if updates:
+                registry.update_tools(updates)
+        return
     for tool in candidates:
-        name = tool.model_spec.name
-        if tools_obj is not None:
-            inner_tools = getattr(tools_obj, 'tools', None)
-            if isinstance(inner_tools, dict) and name in inner_tools:
-                if getattr(inner_tools[name], '_ready_action_names', None) == tool._ready_action_names:
-                    continue
-                inner_tools[name] = tool
-                if hasattr(tools_obj, '_tool_registry_generation'):
-                    tools_obj._tool_registry_generation += 1
-                continue
-            if hasattr(type(tools_obj), '__contains__') and name in tools_obj:
-                continue
-        agent.tools.register(tool)
+        if not _business_tool_unchanged(registry, tool.model_spec.name, getattr(tool, '_ready_action_names', None)):
+            registry.register(tool)

@@ -151,3 +151,41 @@ def test_missing_project_reclaims_only_proven_unpublished_ids(owner, monkeypatch
     assert staged and not project.workspace.exists() and not incomplete.workspace.exists()
     with projection.committed() as db:
         assert db.execute("SELECT value FROM active_total").fetchone() == (1,)
+
+
+
+def test_recreated_project_reclaims_only_expired_reservation_with_gone_creator(owner):
+    project = _project(owner, "recreated")
+    directory = oc.owner_capacity_dir(project)
+    generation = oc._index_generation(project.persistence.run_index)
+    gone = _reserve(project, ["creator-gone"])
+    live = _reserve(project, ["creator-live"])
+    unknown = _reserve(project, ["creator-unknown"])
+    reservations = oc._read_ledger(directory)["reservations"]
+    with subprocess.Popen(
+        [sys.executable, "-c", "import sys; sys.stdin.buffer.read(1)"],
+        stdin=subprocess.PIPE,
+    ) as creator:
+        reservations[gone]["pid"] = creator.pid
+        reservations[gone]["creator_start_time"] = oc.process_start_time(creator.pid)
+        creator.communicate(input=b"x", timeout=5)
+    reservations[unknown]["creator_domain"] = "different-process-domain"
+    reservations[unknown]["pid"] = reservations[gone]["pid"]
+    reservations[unknown]["creator_start_time"] = reservations[gone]["creator_start_time"]
+    _write_reservations(directory, reservations)
+
+    project.workspace.rename(owner.root / "previous-project")
+    replacement = _project(owner, "recreated")
+    assert replacement.workspace == project.workspace
+    assert oc._index_generation(replacement.persistence.run_index) != generation
+
+    decision = oc.reserve_owner_batch(
+        replacement, count=1, run_ids=["replacement-run"], caps={"owner_cap": 3}, now=1301,
+    )
+    assert decision is not None and decision.admitted and decision.reservation is not None
+    assert decision.reclaimed == 1
+    assert decision.owner_active == decision.reserved == 2
+    remaining = oc._read_ledger(directory)["reservations"]
+    assert set(remaining) == {live, unknown, decision.reservation.reservation_id}
+    assert remaining[live] == reservations[live]
+    assert remaining[unknown] == reservations[unknown]

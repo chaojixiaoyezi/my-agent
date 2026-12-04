@@ -14,6 +14,7 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.json_io import jsonl_lines
+from ..common.opaque_id import is_opaque_id
 from ..contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest, approval_deadline
 from ..conversation.agent_control import AgentControlError
 from ..conversation.channels import project_host_paths_for_channel, project_user_reply
@@ -36,11 +37,15 @@ from ..user_space.admin_password import (
 )
 from .control_service import (
     GatewayControlScope,
+    _GatewayRequestRecord,
     _live_window_requests,
     _record_id,
+    _request_accepts_active_input,
+    _request_matches_scope,
     _scope_request_payload,
     resolve_gateway_scope_owner,
 )
+from .io import read_json_snapshot
 from .paths import GatewayPaths, claimed_request_chunk_path
 from .permission_bridge import gateway_permission_decision_path, write_gateway_permission_decision
 
@@ -124,6 +129,7 @@ def pending_tool_approvals(
     scope: GatewayControlScope,
     *,
     include_decided: bool = True,
+    exact_request: ToolApprovalRequest | None = None,
 ) -> list[PendingToolApproval]:
     from .request_worker import OwnerScopeUnavailableError, _resolve_request_owner_identity
 
@@ -132,7 +138,9 @@ def pending_tool_approvals(
     except OwnerScopeUnavailableError:
         return []
     pending: list[PendingToolApproval] = []
-    for record in _live_window_requests(paths, scope):
+    records = (_live_window_requests(paths, scope) if exact_request is None
+               else _exact_live_approval_request(paths, scope, exact_request.request_id))
+    for record in records:
         request_id = _record_id(record)
         try:
             request_owner = _resolve_request_owner_identity(agent, record.payload)
@@ -146,10 +154,26 @@ def pending_tool_approvals(
         for request, resolved in _permission_requests(chunk_path, _lease_started_at(record.payload)):
             if request.request_id != request_id or now >= approval_deadline(request):
                 continue
+            if exact_request is not None and request != exact_request:
+                continue
             has_receipt = gateway_permission_decision_path(chunk_path, request).exists()
             if (has_receipt and include_decided) or (not has_receipt and not resolved):
                 pending.append(PendingToolApproval(request_id, chunk_path, request, keep))
     return pending
+
+
+def _exact_live_approval_request(paths, scope, request_id):
+    if not is_opaque_id(request_id, kind="request_id"):
+        return ()
+    path = paths.processing / f"{request_id}.json"
+    report = read_json_snapshot(path, context="gateway.approval.processing.read", trusted_root=paths.root)
+    payload = report.payload
+    if report.load_error is not None or not _request_matches_scope(payload, scope):
+        return ()
+    record = _GatewayRequestRecord(path, payload)
+    if _record_id(record) != request_id or not _request_accepts_active_input(record):
+        return ()
+    return (record,)
 
 
 # LLM: 基础通道（TUI/CLI/HTTP）直接拒绝，功能关闭或 base owner 不是 local/main 时拒绝，缺少显式私聊类型或群聊时拒绝；

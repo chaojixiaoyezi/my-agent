@@ -315,6 +315,33 @@ def gateway_permission_decision_path(
     return Path(chunk_path).parent / ".approvals" / request_hash / f"{permission_hash}.json"
 
 
+def read_consumed_gateway_permission_decision(
+    chunk_path: Path, request: ToolApprovalRequest,
+) -> tuple[ToolApprovalDecision, float] | None:
+    """只核验已消费的原回执，供终态审批重放读取。"""
+    target = gateway_permission_decision_path(chunk_path, request)
+    try:
+        raw = read_bytes_beneath(chunk_path.parent, target.relative_to(chunk_path.parent).parts, max_bytes=_APPROVAL_RECEIPT_BYTES)
+        receipt = None if raw is None else decode_json_document(raw)
+    except (ValueError, RecursionError) as exc:
+        raise OSError("gateway permission decision receipt unreadable") from exc
+    if raw is None:
+        return None
+    if not isinstance(receipt, dict):
+        raise OSError("gateway permission decision receipt unreadable")
+    try:
+        decision = _verified_gateway_decision(request, receipt)
+        if decision is None:
+            raise ValueError("gateway permission decision receipt identity mismatch")
+        recorded = receipt.get("expires_at")
+        if "expires_at" in receipt and type(recorded) not in (int, float):
+            raise ValueError("gateway permission decision receipt deadline is invalid")
+        deadline = min(approval_deadline(request), approval_deadline(request, recorded))
+    except (TypeError, ValueError, OverflowError) as exc:
+        raise OSError("gateway permission decision receipt identity or deadline is invalid") from exc
+    return (decision, deadline) if receipt.get("state") == "consumed" else None
+
+
 # LLM: 写回复制精确 binding 并重核原截止；过期不可写决定，UI label/feedback 不能替换调用身份或复活原操作。
 # 函数用途: 原子提交一条 Gateway 审批决定并返回落盘路径。
 def write_gateway_permission_decision(

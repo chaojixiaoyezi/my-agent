@@ -2,6 +2,8 @@
 from __future__ import annotations
 
 import hashlib
+import os
+import threading
 import time
 from contextlib import ExitStack
 from dataclasses import replace
@@ -22,11 +24,12 @@ from ..user_space.owner_resolver import (
 )
 from . import control_operation_service as ops
 from .control_service import GatewayControlScope
-from .io import write_json_file_atomic
+from .io import _turn_transition_path, write_json_file_atomic
 from .permission_bridge import wake_approval_path
 
 _KIND = 'private_tool_approval'
 _ACTION_VERSION = 'gateway_private_tool_approval.v1'
+_DISPATCH_LOCKS = tuple(threading.Lock() for _ in range(256))
 
 
 class _ApprovalInputLockBusy(BlockingIOError):
@@ -58,18 +61,37 @@ def _actual_approval_agent(agent, owner):
 
 
 def execute_private_approval(agent, paths, payload, body, *, channel, actor_id):
+    from ..conversation.im_tool_approval import resolve_im_tool_approval
+    from ..conversation.tool_approval_scope import ToolApprovalScope, tool_approval_scope_is_current
+
     owner = OwnerIdentity(**payload['owner'])
-    if not _actual_approval_agent(agent, owner):
-        raise ValueError('private approval actual owner agent is unavailable')
-    action = require_private_approval_action({'schema_version': _ACTION_VERSION,
-        **{key: body[key] for key in ('reference', 'decision', 'message_id', 'chat_id')}})
     scope = GatewayControlScope(actor_id, channel, payload['scope']['thread_id'],
         metadata={'message_id': 'private-approval:' + hashlib.sha256(body['reference'].encode()).hexdigest(),
                   'channel_chat_type': 'p2p', 'channel_chat_id': body['chat_id']}, resolved_owner=owner)
     operation_id, _ = ops.gateway_control_operation_identity(scope, _KIND)
-    digest = ops._control_operation_input_digest(scope, _KIND, version=5, private_approval=action)
-    with ops.gateway_control_operation_transition(paths, operation_id):
+    transition = _turn_transition_path(paths, f'control-operation:{operation_id}')
+    sidecar = transition.with_name(transition.name + '.lock')
+    stripe = _DISPATCH_LOCKS[int(operation_id[-2:], 16)]
+    # 同宿主同步决定与首次准备共用固定条带。已有跨进程操作继续使用原锁。
+    with stripe, ExitStack() as locks:
         receipt = ops.read_gateway_control_operation(paths, operation_id, read_only=True)
+        has_transition = receipt is not None or os.path.lexists(sidecar)
+        if has_transition:
+            locks.enter_context(ops.gateway_control_operation_transition(paths, operation_id))
+            receipt = ops.read_gateway_control_operation(paths, operation_id, read_only=True)
+        if receipt is None:
+            expected = ToolApprovalScope(**payload['scope'], agent_name='', active=False)
+            if tool_approval_scope_is_current(agent, expected):
+                return resolve_im_tool_approval(agent, payload, reference=body['reference'],
+                    message_id=str(body['message_id']), chat_id=str(body['chat_id']), decision=body['decision'])
+        if not _actual_approval_agent(agent, owner):
+            raise ValueError('private approval actual owner agent is unavailable')
+        action = require_private_approval_action({'schema_version': _ACTION_VERSION,
+            **{key: body[key] for key in ('reference', 'decision', 'message_id', 'chat_id')}})
+        digest = ops._control_operation_input_digest(scope, _KIND, version=5, private_approval=action)
+        if not has_transition:
+            locks.enter_context(ops.gateway_control_operation_transition(paths, operation_id))
+            receipt = ops.read_gateway_control_operation(paths, operation_id, read_only=True)
         if receipt is None:
             receipt = ops._new_control_operation_receipt(scope, _KIND, _KIND, operation_id, digest, private_approval=action)
             receipt = replace(receipt, conversation_thread_id=payload['scope']['thread_id'])

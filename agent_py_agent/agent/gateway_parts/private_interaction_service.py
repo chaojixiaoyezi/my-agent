@@ -53,7 +53,7 @@ def private_interaction_lock_error(base_agent, actor_id: str) -> str:
 # 函数用途: 对一条已认证 SDK 控制事件核对身份、密码、执行和卡片，再写原批准记录。
 # LLM: fields 仅在凭据/模型配置类型接受；模型控制走轻量原 owner store，不创建运行任务，原锁先于写账。
 # 函数用途: 私人凭据 fields 只在 task_credential 接受，审批不收秘密；原锁和实际卡核验先于写账。 修改需同步原控制、恢复或权限测试。
-# LLM: 默认原同步hook保持；仅真实HTTP显式approval_paths桥到同control receipt，模型/凭据原分支和G1/验签前缀不变。
+# LLM: 真实HTTP以原操作回执优先分派，默认同步hook、模型/凭据及原身份检查保持。
 # 函数用途: 处理原业务Agent的私卡回调。
 def resolve_private_interaction(base_agent, body: dict, *, channel: str, actor_id: str, approval_paths=None) -> dict:
     payload, locked = validated_private_interaction(base_agent.home_paths.root, body,
@@ -82,14 +82,8 @@ def resolve_private_interaction(base_agent, body: dict, *, channel: str, actor_i
     if "fields" in body:
         raise ValueError("审批不接收表单")
     if approval_paths is not None and body['decision'] in {'approved', 'denied'}:
-        from ..conversation.tool_approval_scope import (
-            ToolApprovalScope,
-            tool_approval_scope_is_current,
-        )
         from .private_approval_control import execute_private_approval
-        expected = ToolApprovalScope(**payload['scope'], agent_name='', active=False)
-        if not tool_approval_scope_is_current(agent, expected):
-            return execute_private_approval(agent, approval_paths, payload, body, channel=channel, actor_id=actor_id)
+        return execute_private_approval(agent, approval_paths, payload, body, channel=channel, actor_id=actor_id)
     return resolve_im_tool_approval(agent, payload, reference=reference, message_id=str(body["message_id"]),
         chat_id=str(body["chat_id"]), decision=str(body["decision"]))
 

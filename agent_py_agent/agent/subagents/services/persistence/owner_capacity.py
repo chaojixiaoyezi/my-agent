@@ -2299,6 +2299,14 @@ def _reclaim_expired(directory, ledger, now):
                     local = SubagentRunIndex(workspace, read_only=True)
                     generation = _index_generation(local)
                     if row.get("project_generation", generation) != generation:
+                        # 新代索引不能证明旧代的发表状态，须确认创建者已退出。
+                        if _reservation_creator_gone(row):
+                            with _owner_transaction(directory):
+                                current = _read_ledger(directory)
+                                if current["reservations"].get(reservation_id) == row:
+                                    del current["reservations"][reservation_id]
+                                    write_private_json_file_atomic_unlocked(directory / _LEDGER_NAME, current)
+                                    freed += row["count"]
                         continue
                     known, in_flight = _read_publication_evidence(
                         directory, local, row["workspace"], generation, run_ids,
