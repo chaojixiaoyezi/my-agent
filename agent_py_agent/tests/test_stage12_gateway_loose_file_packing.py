@@ -724,6 +724,84 @@ def test_aged_large_native_cohort_does_not_starve_other_channel(
     _verify(paths, originals)
 
 
+@pytest.mark.parametrize("large_channel,small_channel", [("local", "feishu"), ("feishu", "local")])
+def test_large_legacy_terminal_does_not_starve_other_channel(tmp_path, monkeypatch, large_channel, small_channel):
+    from agent_py_agent.agent.common import json_io
+
+    owner = "local/main" if large_channel == "local" else "providers/feishu/users/w4-user"
+    root = tmp_path / "owners" / owner / "workspace/runtime/services/gateway"
+    root.mkdir(parents=True, mode=0o700)
+    paths = gateway_paths_from_root(root)
+    line = "模型回答：双渠道终态回读。"
+    large_output = line * (13_599_000 // len(line.encode()))
+    large = _finish(paths, "large", new=False, output=large_output, values=_values(paths, "large", channel=large_channel))
+    small = _finish(paths, "small", new=False, values=_values(paths, "small", channel=small_channel))
+    assert 13_500_000 <= len(large["requests/terminal/large.json"]) <= 13_700_000
+
+    directory_page = segments.directory_page
+
+    def large_first(root, parts, cursor, limit):
+        names, cursor, complete = directory_page(root, parts, cursor, limit)
+        if parts == ("requests", "terminal"):
+            names = sorted(names, key=lambda name: name != "large.json")
+        return names, cursor, complete
+
+    monkeypatch.setattr(segments, "directory_page", large_first)
+    clock = time.monotonic()
+    slice_time = SimpleNamespace(**vars(time))
+    slice_time.monotonic = lambda: clock
+    monkeypatch.setattr(segments, "time", slice_time)
+    monkeypatch.setattr(json_io, "time", slice_time)
+    frame = segments._frame
+    large_attempts = 0
+
+    def finish_large_frame(directory, name, *args):
+        nonlocal clock, large_attempts
+        result = frame(directory, name, *args)
+        if (directory, name) == ("responses", "large.json"):
+            # 真实帧生成后越过 75 毫秒准入截止线，首次再模拟一次暂时争用。
+            clock += 0.080
+            large_attempts += 1
+            if large_attempts == 1:
+                raise BlockingIOError("大终态发表暂时争用")
+        return result
+
+    monkeypatch.setattr(segments, "_frame", finish_large_frame)
+
+    def maintenance(now):
+        report = compact_legacy_gateway_terminal_slice(paths, now=now, unlink_grace_seconds=_WEEK)
+        assert not report["errors"], report
+        return report
+
+    first = maintenance(_NOW)
+    assert first["skipped"] and not first["complete"] and large_attempts == 1
+    assert segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "small.json") is None
+    second = maintenance(_NOW)
+    assert second["packed"] == 2 and large_attempts == 1
+    _verify(paths, small)
+    assert segments.lookup_gateway_terminal_segment(paths, "requests/terminal", "large.json") is None
+
+    expected = large | small
+    packed = first["packed"] + second["packed"]
+    for _ in range(4):
+        packed += maintenance(_NOW)["packed"]
+        if packed == len(expected):
+            break
+    assert packed == len(expected)
+    assert all((root / relative).exists() for relative in expected)
+
+    unlinked = 0
+    for _ in range(4):
+        report = maintenance(_NOW + _WEEK)
+        assert report["packed"] == 0
+        unlinked += report["unlinked"]
+        if unlinked == len(expected):
+            break
+    assert unlinked == len(expected)
+    assert not _hot_files(paths)
+    _verify(paths, expected)
+
+
 @pytest.mark.parametrize("failure", ("packed_frame", "legacy_frame", "busy_read", "wrapped_busy_read"))
 def test_terminal_cohort_replay_isolates_only_bad_request_and_recovers(paths, failure, monkeypatch):
     from agent_py_agent.agent.gateway_parts import owner_retention

@@ -1621,18 +1621,19 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                             continue
                         operation = _pack_input_locked if idx == 0 else _pack_pair_locked
                         packed, unlinked = operation(paths, name, now=timestamp, period=period,
-                                                     max_bytes=max_bytes, grace=unlink_grace_seconds, deadline=deadline,
+                                                     max_bytes=max_bytes, grace=unlink_grace_seconds, deadline=None,
                                                      database=db, allow_unlink=allow_unlink,
                                                      unlink_guard=unlink_guard, unlink_scope=unlink_scope)
                         result["packed"] += packed
                         result["unlinked"] += unlinked
                         result["skipped"] += int(not packed and not unlinked)
                 except (ValueError, TypeError, OSError, sqlite3.Error, DataCorruptionError, StandaloneSourceUnproven) as exc:
-                    if isinstance(exc, (BlockingIOError, TimeoutError)) and time.monotonic() >= deadline:
-                        pending.insert(0, name)
-                        break
                     result["skipped"] += 1
-                    if not isinstance(exc, (BlockingIOError, TimeoutError)):
+                    if isinstance(exc, (BlockingIOError, TimeoutError)):
+                        # 原件仍在，下一轮完整扫描会重试。继续点留给本轮尚未检查的文件。
+                        if time.monotonic() >= deadline:
+                            break
+                    else:
                         result["errors"].append({"path": f"{directory}/{name}", "reason": type(exc).__name__})
             state = dict(directory=idx, cursor=cursor, pending=pending, finished=finished,
                          cohort_after=cohort_after, seed_after=seed_after, replay_pending=replay["pending"],
