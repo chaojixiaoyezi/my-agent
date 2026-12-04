@@ -4056,6 +4056,13 @@ def completed_task_run_pinned(state: dict, pinned_ids) -> bool:
     )
 
 
+def completed_task_tree_protected(state: dict, pinned_ids) -> bool:
+    """整树承载 parent state 已登记的子运行，不递归枚举子代理目录。"""
+    children = state.get("child_run_ids", [])
+    return (completed_task_run_pinned(state, pinned_ids) or not isinstance(children, list)
+            or any(not isinstance(child, str) or not child.strip() or child in pinned_ids for child in children))
+
+
 # LLM: 完成任务必须有明确 terminal status 和 updated_at；未知/运行中状态永远保护整个恢复目录。
 # 函数用途: 规划超过 completed_task_days 的终态任务移入回收站（runs/tasks/audits 三个规范根一视同仁）。
 def _task_actions(
@@ -4073,6 +4080,7 @@ def _task_actions(
     cutoff = now.timestamp() - policy.completed_task_days * _DAY_SECONDS
     actions: list[MemoryRetentionAction] = []
     selected: set[Path] = set()
+    protected_run_ids = pins.ids | held_task_ids if held_task_ids else pins.ids
     for root, state_path in _iter_task_states(home, errors):
         task_root = state_path.parent.parent
         state = _read_state(state_path, errors, code="MEMORY_RETENTION_TASK_STATE_INVALID")
@@ -4095,7 +4103,7 @@ def _task_actions(
         selected.add(resolved_root)
         # 引用未结清时无需读取整棵工作区正文，关联 scratch 扫描同样不候选此树。
         if (task_id in pins.ids or task_root.name in pins.ids
-                or completed_task_run_pinned(state, pins.ids) or completed_task_run_pinned(state, held_task_ids)
+                or completed_task_tree_protected(state, protected_run_ids)
                 or pins.paths.overlaps(resolved_root)):
             continue
         destination = _trash_destination(
@@ -5817,7 +5825,7 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
             task = json.loads(raw) if raw is not None else None
             if not isinstance(task, dict):
                 raise ValueError("completed task trash authority is unreadable")
-            if task.get("task_id") in pins.ids or completed_task_run_pinned(task, pins.ids):
+            if task.get("task_id") in pins.ids or completed_task_tree_protected(task, pins.ids):
                 return True
         # S2-3g：会话回收把线程及其相关文件按会话根相对路径移进 payload/ 目录，原线程正文在 payload/threads/<名>
         #   （与 _trash_curator_dependency 同一读法）；其余类别的 payload 就是原文件本身。此前把目录当正文读必然失败，

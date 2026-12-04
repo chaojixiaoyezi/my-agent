@@ -1287,3 +1287,72 @@ def test_subagent_scratch_serializes_native_parent_activation_and_move(tmp_path,
         assert result.destination is not None
         assert (result.destination / "payload/original.txt").read_text() == "preserve"
     assert not payload.exists()
+
+
+@pytest.mark.parametrize("phase", ["whole_tree", "purge"])
+def test_completed_tree_keeps_native_child_id_in_plan_apply_and_trash(tmp_path, monkeypatch, phase):
+    from dataclasses import replace
+    from datetime import UTC, datetime, timedelta
+
+    from agent_py_agent.agent.memory_archive.task_workspace import ensure_subagent_task_workspace
+    from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
+    from agent_py_agent.agent.subagents.models import SubAgentTask
+    from agent_py_agent.agent.subagents.services.agent_run_state import (
+        build_agent_run_state,
+        write_agent_run_state,
+    )
+    from agent_py_agent.agent.user_space import run_workspace
+
+    home, candidates, service = runtime(tmp_path)
+    manager = tmp_path / "manager"
+    task = home.owner_tasks_dir / "2025-01-01" / "workspace"
+    parent_id, child_id = "parent-task", "retained-child"
+    old = NOW.timestamp() - 500 * 86400
+    old_iso = datetime.fromtimestamp(old, UTC).isoformat()
+    monkeypatch.setattr(run_workspace, "time", SimpleNamespace(time=lambda: old))
+    parent = run_workspace.activate_run_workspace(task, run_workspace.EnsureRunWorkspaceRequest(
+        home=home.owner_home_dir, template="general", task_name="parent", user_prompt="",
+        task_id=parent_id, run_id="terminal-run", owner_id="local/main", created_at=old_iso,
+    ))
+    assert run_workspace.finish_run_workspace(run_workspace.FinishRunWorkspaceRequest(
+        root=task, run_id="terminal-run", task_id=parent_id, finished_at=old_iso,
+    )) is not None
+    child_root = task / "work" / "agents" / child_id
+    child = SubAgentTask(
+        id=child_id, root_id=parent_id, attributes={"run_workspace": {"task_root": str(task)}},
+        goal="terminal child", thought="", plan=[], status="DONE", updated_at=old,
+        task_workspace_dir=str(task), agent_run_workspace_dir=str(child_root),
+    )
+    ensure_subagent_task_workspace(workspace=manager, task=child)
+    write_agent_run_state(build_agent_run_state(child))
+    assert json.loads(parent.state_json.read_text())["child_run_ids"] == [child_id]
+    member = old_file(child_root / "inbox" / "original.txt", "preserve")
+
+    ref_root = home.owner_tasks_dir / "2026-10-01" / "ref-holder"
+    holder = SubAgentTask(
+        id="ref-holder", goal="collect", thought="", plan=[], status="RUNNING", updated_at=NOW.timestamp(),
+        task_workspace_dir=str(ref_root), evidence_refs=[child_id + "-other"],
+    )
+    ensure_subagent_task_workspace(workspace=manager, task=holder)
+    _after_hot_quiet(monkeypatch)
+    original = _complete_plan(service, now=NOW)
+    action = next(action for action in original.actions if action.category == "completed_task" and action.path == task)
+    if phase == "whole_tree":
+        now = NOW
+        current_payload = member
+    else:
+        moved = execute_retention_plan(home=home, candidates=candidates,
+                                      plan=replace(original, actions=(action,)), now=NOW).actions[0]
+        assert moved.status == "trashed" and moved.destination is not None
+        now = NOW + timedelta(days=90)
+        current_payload = moved.destination / "payload" / member.relative_to(task)
+        original = _complete_plan(service, now=now)
+        action = next(action for action in original.actions if action.category == "trash" and action.path == moved.destination)
+    assert current_payload.read_text() == "preserve"
+
+    ensure_subagent_task_workspace(workspace=manager, task=replace(holder, evidence_refs=[child_id]))
+    assert all(item.path != action.path for item in _complete_plan(service, now=now).actions)
+    replay = execute_retention_plan(home=home, candidates=candidates,
+                                   plan=replace(original, actions=(action,)), now=now)
+    assert replay.actions[0].status == "state_changed"
+    assert current_payload.read_text() == "preserve"

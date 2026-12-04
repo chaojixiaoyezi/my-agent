@@ -76,6 +76,7 @@ from .retention_scan import (
     _WakeFamilyIndex,
     _walk_files,
     completed_task_run_pinned,
+    completed_task_tree_protected,
     conversation_extraction_proof_current,
     curator_dependency_proof_current,
     current_retention_pins,
@@ -710,7 +711,9 @@ def _trash_tree(
 ) -> MemoryRetentionAction:
     if not action.path.exists():
         return replace(action, status="missing")
-    if not _authority_still_eligible(action) or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path)):
+    completed_pins = pinned_ids if action.category == "completed_task" else None
+    if (not _authority_still_eligible(action, completed_task_pinned_ids=completed_pins)
+            or not _fingerprint_matches(action.source_fingerprint, tree_fingerprint(action.path))):
         return replace(action, status="state_changed")
     with ExitStack() as locks:
         if action.category == "subagent_scratch":
@@ -1262,8 +1265,10 @@ def _authority_still_eligible(action: MemoryRetentionAction, *, completed_task_p
     report = read_json_object_report(authority, context="memory_retention.apply_authority")
     if report.load_error is not None:
         return False
-    if completed_task_pinned_ids is not None and completed_task_run_pinned(report.payload, completed_task_pinned_ids):
-        return False
+    if completed_task_pinned_ids is not None:
+        protected = completed_task_tree_protected if action.category == "completed_task" else completed_task_run_pinned
+        if protected(report.payload, completed_task_pinned_ids):
+            return False
     if action.category == "trash":
         if report.payload.get("category") in {"daily", "curator_run", "compact"}:
             return False
