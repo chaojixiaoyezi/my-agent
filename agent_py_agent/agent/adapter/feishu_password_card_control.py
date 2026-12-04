@@ -18,8 +18,8 @@ from ..user_space.interaction_actor_audit import (
 from ..user_space.interaction_refs import sign_interaction_reference, verify_interaction_reference
 from ..user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
-_CARD_TTL_SECONDS = 600
-_CARD_RETRY_INTERVAL_SECONDS = 30
+_CARD_TTL_SECONDS = 600  # 原密码卡签名的有效期。
+_CARD_RETRY_INTERVAL_SECONDS = 30  # 同一密码卡的后台补发间隔。
 
 
 # LLM: 锁名只来自稳定user哈希，覆盖开卡/回执/提交/取消，服务内短SQL另开连接不会和长SQLite写锁互锁。

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1979,
+  "count": 1981,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -154,6 +154,22 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "图片上传上限 10 MB：飞书媒体接口限制，超限直接拒绝并提示压缩。"
+    },
+    {
+      "name": "_CARD_RETRY_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/adapter/feishu_password_card_control.py",
+      "value": 30,
+      "unit": "秒",
+      "category": "重试",
+      "description": ""
+    },
+    {
+      "name": "_CARD_TTL_SECONDS",
+      "file": "agent_py_agent/agent/adapter/feishu_password_card_control.py",
+      "value": 600,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_FEISHU_PROFILE_TIMEOUT_SECONDS",
