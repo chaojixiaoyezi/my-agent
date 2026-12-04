@@ -475,6 +475,7 @@ def _conversation_task_status_from_body(value: object) -> ConversationTaskStatus
         quarantined_wakes=_nonnegative_int(value.get("quarantined_wakes")),
         background_roots=[row for row in value["background_roots"] if isinstance(row, dict)]
         if isinstance(value.get("background_roots"), list) else [],
+        active_mcp_subprocess_count=_optional_nonnegative_int(value.get("active_mcp_subprocess_count")),
     )
 
 

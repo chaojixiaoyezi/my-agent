@@ -6,7 +6,12 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation.control_commands import (
+    ConversationControlResult,
+    ConversationTaskStatus,
+)
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
+from agent_py_agent.cli.chat_parts.control_runtime import _gateway_control_result_from_body
 from agent_py_agent.cli.chat_parts.tui_actions import _ensure_control_operation_reconciler
 from agent_py_agent.cli.chat_parts.tui_control_delivery import TuiControlOperationEntry
 from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
@@ -32,14 +37,21 @@ def test_gateway_status_roundtrip_shows_reply_and_retires_tui_outbox(gateway, mo
     reconciler = _ensure_control_operation_reconciler(params)
     entry = TuiControlOperationEntry(message_id="control-status-once", command_text="/status", command_kind="status")
     receipts = []
+    completed = []
     send = client.post_gateway_json
+    complete = reconciler.on_complete
 
     def observe(path, payload, *, timeout):
         result = send(path, payload, timeout=timeout)
         receipts.append((*result, path, payload["metadata"]["message_id"]))
         return result
 
+    def observe_completion(entry, result):
+        completed.append(result)
+        complete(entry, result)
+
     monkeypatch.setattr(client, "post_gateway_json", observe)
+    monkeypatch.setattr(reconciler, "on_complete", observe_completion)
     if not available:
         monkeypatch.setattr(agent, "config", None)
     reconciler.enqueue(entry)
@@ -52,8 +64,23 @@ def test_gateway_status_roundtrip_shows_reply_and_retires_tui_outbox(gateway, mo
     if available:
         assert result["delivery_status"] == "accepted"
         assert "用户身份：管理员" in result["message"]
+        [decoded] = completed
+        assert decoded.status is not None
+        assert result["task_status"]["active_mcp_subprocess_count"] == decoded.status.active_mcp_subprocess_count == 0
     else:
         assert result["error_code"] == "CONVERSATION_STATUS_HOST_UNAVAILABLE"
     blocks = runtime.store.snapshot().stable_blocks
     assert [block.text for block in blocks if block.kind == "system_message"] == [result["message"]]
     assert json.loads(reconciler.path.read_text(encoding="utf-8"))["entries"] == {}
+
+
+@pytest.mark.parametrize("count", [None, 0, 3])
+def test_status_mcp_count_survives_gateway_payload_roundtrip(count):
+    status = ConversationTaskStatus(active_mcp_subprocess_count=count)
+    body = ConversationControlResult("status", True, "状态已返回。", status=status).to_dict()
+    decoded = _gateway_control_result_from_body("status", body)
+
+    assert decoded.status is not None
+    assert decoded.status.active_mcp_subprocess_count == count
+    assert decoded.to_dict() == body
+    assert ("active_mcp_subprocess_count" in body["task_status"]) is (count is not None)
