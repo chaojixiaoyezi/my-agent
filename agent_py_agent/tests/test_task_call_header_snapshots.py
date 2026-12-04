@@ -3,7 +3,9 @@
 import json
 import os
 import shutil
+import sqlite3
 import time
+from contextlib import closing
 from dataclasses import replace
 
 import pytest
@@ -202,6 +204,152 @@ def test_sparse_round_publication_recovers_after_interruption(tmp_path, monkeypa
     repaired = tmp_path / 'repaired/owners' / owner_id
     shutil.copytree(clone / 'data/telemetry/task_calls_segments', repaired / 'data/telemetry/task_calls_segments')
     assert unpacked_count(repaired) == resumed_sequence
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_sparse_pack_version_is_durable_before_first_incompatible_write(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.append_round(TASK, _round(1), create_if_missing=True, include_rounds=False)
+    with packed._pack_db(owner) as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 1
+    assert inspector.get_task_call_page(TASK)['rows'] == [_round(1)]
+    path = owner.joinpath(*packed._PACK_INDEX)
+    legacy_queries = (
+        ('SELECT * FROM task_calls WHERE task_id=?', (TASK,)),
+        ('SELECT pos+raw_size,updated_at FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
+         (TASK, inspector._read(TASK)['_rounds']['generation'])),
+    )
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        for sql, arguments in legacy_queries:
+            assert db.execute(sql, arguments).fetchone() is not None
+
+    observed = []
+    append_chunks = packed.append_chunks
+
+    def record_version(fd, start, chunks, *, short_write_error):
+        with packed._pack_db(owner) as db:
+            observed.append(db.execute('PRAGMA user_version').fetchone()[0])
+        return append_chunks(fd, start, chunks, short_write_error=short_write_error)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed, 'append_chunks', record_version)
+        inspector.append_round(TASK, _round(2), include_rounds=False)
+    assert observed == [2]
+    with packed._pack_db(owner) as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+    with closing(sqlite3.connect(path.as_uri() + '?mode=ro', uri=True)) as db:
+        for sql, arguments in legacy_queries:
+            with pytest.raises(sqlite3.OperationalError, match='no such table'):
+                db.execute(sql, arguments)
+    assert inspector.get_task_call_page(TASK)['rows'] == [_round(1), _round(2)]
+    assert any(frame.get('codec') == 'zlib' for frame, _ in _segment_frames(owner.joinpath(*packed._SEGMENTS)))
+
+    rename = os.rename
+
+    def interrupt_before_parking_index(source, target, *, src_dir_fd, dst_dir_fd):
+        if source == path.name:
+            raise OSError('interrupted before parking the index')
+        return rename(source, target, src_dir_fd=src_dir_fd, dst_dir_fd=dst_dir_fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed.os, 'rename', interrupt_before_parking_index)
+        with pytest.raises(OSError, match='interrupted before parking the index'):
+            packed.downgrade_task_call_pack_for_rollback(owner)
+    assert path.exists() and not owner.joinpath(*packed._SEGMENTS).exists()
+    with pytest.raises(ValueError, match='TASK_PACK_ROLLBACK_PREPARED'), packed._pack_db(owner, write=True):
+        pytest.fail('未完成的降级仍允许写入')
+    receipt = packed.downgrade_task_call_pack_for_rollback(owner)
+    assert receipt['complete'] and not path.exists(), receipt
+    archive = owner / receipt['archived_pack']
+    assert (archive / path.name).is_file() and (archive / packed._SEGMENTS[-1]).is_dir()
+    assert inspector.get_task_call_page(TASK)['rows'] == [_round(1), _round(2)]
+    assert packed.downgrade_task_call_pack_for_rollback(owner)['complete']
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_newer_task_head_supersedes_orphaned_sparse_progress(tmp_path, owner_id):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.append_round(TASK, _round(1), create_if_missing=True, include_rounds=False)
+    inspector.append_round(TASK, _round(2), include_rounds=False)
+    key = packed._HEAD_PROGRESS + TASK
+    with packed._pack_db(owner) as db:
+        progress = db.execute('SELECT value FROM progress WHERE key=?', (key,)).fetchone()[0]
+    inspector.upsert_task_call(dict(task_id=TASK, title='新任务头'))
+    with packed._pack_db(owner, write=True) as db:
+        current = packed._indexed_head(db, TASK)
+        assert current['updated_at'] >= json.loads(progress)['version']
+        assert current['sha256'] != json.loads(progress)['base_sha256']
+        db.execute('INSERT INTO progress VALUES (?,?)', (key, progress))
+
+    page = inspector.get_task_call_page(TASK)
+    assert page['task']['title'] == '新任务头' and page['rows'] == [_round(1), _round(2)]
+    with packed._pack_db(owner) as db:
+        assert db.execute('SELECT value FROM progress WHERE key=?', (key,)).fetchone()[0] == progress
+    inspector.append_round(TASK, _round(3), include_rounds=False)
+    with packed._pack_db(owner) as db:
+        current = packed._indexed_head(db, TASK)
+        assert current['head_progress'] is None or json.loads(current['head_progress'])['base_sha256'] == current['sha256']
+    assert inspector.get_task_call_page(TASK)['rows'] == [_round(1), _round(2), _round(3)]
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+@pytest.mark.parametrize('old_receipt', [False, True], ids=['frame-digest', 'legacy-round-pointer'])
+def test_pending_sparse_publication_can_be_confirmed_before_committed_tail(tmp_path, monkeypatch, owner_id, old_receipt):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.append_round(TASK, _round(1), create_if_missing=True, include_rounds=False)
+
+    def interrupt_confirmation(fd, data, offset):
+        raise OSError('interrupted before segment confirmation')
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed.os, 'pwrite', interrupt_confirmation)
+        with pytest.raises(OSError, match='TASK_PACK_ROUND_COMMITTED_PUBLICATION_PENDING'):
+            inspector.append_round(TASK, _round(2), include_rounds=False)
+
+    with packed._pack_db(owner) as db:
+        payload = db.execute('SELECT value FROM progress WHERE key=?', (packed._PENDING_PUBLICATION,)).fetchone()[0]
+        name, offset, length, *_ = json.loads(payload)
+    path = owner.joinpath(*packed._SEGMENTS, name)
+    original = path.read_bytes()
+    assert len(original) == offset + length and original[offset:].startswith(packed._UNPUBLISHED_FRAME)
+    later = original.splitlines(keepends=True)[0]
+    assert packed._decode_frame(later)[0].get('published') is None
+    physical_tail = b'{"incomplete":'
+    with path.open('ab') as stream:
+        stream.write(later + physical_tail)
+        stream.flush()
+        os.fsync(stream.fileno())
+    with closing(sqlite3.connect(owner.joinpath(*packed._PACK_INDEX))) as db, db:
+        if old_receipt:
+            db.execute('BEGIN IMMEDIATE')
+            db.execute('ALTER TABLE task_calls_v2 RENAME TO task_calls')
+            db.execute('ALTER TABLE rounds_v2 RENAME TO rounds')
+            db.execute('PRAGMA user_version=1')
+            db.execute(
+                'UPDATE progress SET value=? WHERE key=?',
+                (_encode((name, offset, length)), packed._PENDING_PUBLICATION),
+            )
+        db.execute(
+            'UPDATE segments SET size=?,mtime_ns=?,last_offset=?,tail_sha=? WHERE name=?',
+            (len(original) + len(later), path.stat().st_mtime_ns, len(original), packed.sha256_hex(later), name),
+        )
+
+    with packed._pack_db(owner, write=True) as db:
+        assert db.execute('PRAGMA user_version').fetchone()[0] == 2
+        assert db.execute('SELECT 1 FROM progress WHERE key=?', (packed._PENDING_PUBLICATION,)).fetchone() is None
+        tail = db.execute('SELECT * FROM segments WHERE name=?', (name,)).fetchone()
+        assert tail['tail_sha'] == packed.sha256_hex(later)
+        assert tail['mtime_ns'] == path.stat().st_mtime_ns
+    assert path.read_bytes() == (
+        original[:offset] + packed._PUBLISHED_FRAME + original[offset + len(packed._UNPUBLISHED_FRAME):]
+        + later + physical_tail
+    )
 
 
 @pytest.mark.parametrize('owner_id', OWNERS)

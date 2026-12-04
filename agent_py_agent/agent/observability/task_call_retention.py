@@ -17,7 +17,7 @@ import weakref
 import zlib
 from collections.abc import Collection
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, closing, contextmanager
+from contextlib import ExitStack, closing, contextmanager, nullcontext
 from functools import partial
 from itertools import islice
 from pathlib import Path
@@ -434,6 +434,7 @@ GRACE_SECONDS = 7 * 86400
 _SEGMENTS = (*PARTS, 'task_calls_segments')
 _PACK_INDEX = (*PARTS, 'task_calls.sqlite3')
 _HEAD_PROGRESS = 'task_head_progress:'
+_ROLLBACK_PREPARED = 'rollback_unpacked'
 _PENDING_PUBLICATION = 'native_sparse_round_publication'
 _PUBLICATION_PREFIX = b'{"published":'
 _UNPUBLISHED_FRAME = _PUBLICATION_PREFIX + b'0,'
@@ -482,12 +483,36 @@ PRAGMA user_version=1;
 '''
 
 
-class _SegmentWrite:
+class _PackIndex:
+    def __init__(self, connection, version):
+        self.connection = connection
+        self.version = version
+
+    def execute(self, sql, parameters=()):
+        if self.version == 2:
+            # 旧版只在写入口核对 user_version。读入口也必须见不到新版定位表。
+            sql = re.sub(r'\b(task_calls|rounds)\b', r'\1_v2', sql)
+        return self.connection.execute(sql, parameters)
+
+    def set_progress_handler(self, callback, instructions):
+        self.connection.set_progress_handler(callback, instructions)
+
+    def fence_sparse_frames(self):
+        if self.version == 1:
+            self.connection.execute('ALTER TABLE task_calls RENAME TO task_calls_v2')
+            self.connection.execute('ALTER TABLE rounds RENAME TO rounds_v2')
+            self.connection.execute('PRAGMA user_version=2')
+            self.connection.commit()
+            self.version = 2
+            self.connection.execute('BEGIN IMMEDIATE')
+
+
+class _SegmentWrite(_PackIndex):
     """同笔元数据和轮次合用一次刷盘；换段时先刷前一段，始终只钉住一个描述符。"""
 
-    def __init__(self, owner, connection):
+    def __init__(self, owner, connection, version):
+        super().__init__(connection, version)
         self.owner = owner
-        self.execute = connection.execute
         self.name = None
         self.fd = None
         self.fresh = False
@@ -522,41 +547,73 @@ def _confirm_sparse_publication(owner, db):
     pending = db.execute('SELECT value FROM progress WHERE key=?', (_PENDING_PUBLICATION,)).fetchone()
     if pending is None:
         return
-    name, offset, length = json.loads(pending[0])
+    record = json.loads(pending[0])
+    if not isinstance(record, list) or len(record) not in (3, 4):
+        raise ValueError('TASK_PACK_INVALID_PENDING_PUBLICATION')
+    name, offset, length = record[:3]
+    digest = record[3] if len(record) == 4 else None
     if (
         not isinstance(name, str) or not _SEGMENT.fullmatch(name)
         or type(offset) is not int or offset < 0 or type(length) is not int or not 0 < length <= _MAX_FRAME
+        or (len(record) == 4 and (not isinstance(digest, str) or not re.fullmatch('[0-9a-f]{64}', digest)))
     ):
         raise ValueError('TASK_PACK_INVALID_PENDING_PUBLICATION')
     tail = db.execute('SELECT * FROM segments WHERE name=?', (name,)).fetchone()
-    if tail is None or offset != tail['last_offset'] or offset + length != tail['size']:
+    if tail is None or offset + length > tail['size'] or not 0 < tail['size'] - tail['last_offset'] <= _MAX_FRAME:
+        raise ValueError('TASK_PACK_INVALID_PENDING_PUBLICATION')
+    is_tail = offset == tail['last_offset']
+    if (is_tail and offset + length != tail['size']) or (not is_tail and offset + length > tail['last_offset']):
         raise ValueError('TASK_PACK_INVALID_PENDING_PUBLICATION')
     directory = open_directory_beneath(owner, _SEGMENTS)
     try:
         fd = _openat_file(directory, name, os.O_RDWR, 0o600)
         try:
             info = os.fstat(fd)
-            if (info.st_size, info.st_nlink) != (tail['size'], 1):
+            if info.st_size < tail['size'] or info.st_nlink != 1:
                 raise ValueError('TASK_PACK_PENDING_PUBLICATION_SOURCE_CHANGED')
             line = os.pread(fd, length, offset)
             original = _UNPUBLISHED_FRAME + line[len(_UNPUBLISHED_FRAME):]
+            original_digest = sha256_hex(original)
             if (
                 len(line) != length or not line.startswith((_UNPUBLISHED_FRAME, _PUBLISHED_FRAME))
-                or sha256_hex(original) != tail['tail_sha']
+                or (is_tail and original_digest != tail['tail_sha'])
+                or (digest is not None and original_digest != digest)
             ):
                 raise ValueError('TASK_PACK_PENDING_PUBLICATION_TAIL_CHANGED')
+            envelope, raw = _decode_frame(line)
+            if not is_tail:
+                last = os.pread(fd, tail['size'] - tail['last_offset'], tail['last_offset'])
+                if sha256_hex(last) != tail['tail_sha']:
+                    raise ValueError('TASK_PACK_PENDING_PUBLICATION_TAIL_CHANGED')
+                if digest is None:
+                    # 旧回执不带帧摘要，须由原事务留下的轮次定位证明中间帧。
+                    leaf = envelope['original_relpath'][len(_BASE) :]
+                    task_id, _ = _name_kind(leaf)
+                    generation, _, _ = _round_range(raw, envelope['pos'], leaf)
+                    pointer = db.execute(
+                        'SELECT segment,offset,length,sha256,updated_at,packed_at,original_relpath FROM rounds '
+                        'WHERE task_id=? AND generation=? AND pos=?',
+                        (task_id, generation, envelope['pos']),
+                    ).fetchone()
+                    if pointer is None or tuple(pointer) != (
+                        name, offset, length, envelope['sha256'], envelope['updated_at'], envelope['packed_at'],
+                        envelope['original_relpath'],
+                    ):
+                        raise ValueError('TASK_PACK_PENDING_PUBLICATION_TAIL_CHANGED')
             if line.startswith(_UNPUBLISHED_FRAME):
                 if os.pwrite(fd, b'1', offset + len(_PUBLICATION_PREFIX)) != 1:
                     raise OSError('TASK_PACK_PUBLICATION_SHORT_WRITE')
                 line = _PUBLISHED_FRAME + line[len(_UNPUBLISHED_FRAME):]
             os.fsync(fd)
-            modified = os.fstat(fd).st_mtime_ns
+            after = os.fstat(fd)
+            if (after.st_size, after.st_nlink) != (info.st_size, 1):
+                raise ValueError('TASK_PACK_PENDING_PUBLICATION_SOURCE_CHANGED')
         finally:
             os.close(fd)
     finally:
         os.close(directory)
     db.execute('UPDATE segments SET mtime_ns=?,tail_sha=? WHERE name=?',
-               (modified, sha256_hex(line), name))
+               (after.st_mtime_ns, sha256_hex(line) if is_tail else tail['tail_sha'], name))
     db.execute('DELETE FROM progress WHERE key=?', (_PENDING_PUBLICATION,))
 
 
@@ -599,36 +656,49 @@ def _pack_db(owner, *, write=False, timeout=1.0):
             verify()
             if _regular_identity(path, require_owner=True) != identity:
                 raise ValueError('TASK_PACK_INDEX_REPLACED')
+            version = db.execute('PRAGMA user_version').fetchone()[0]
             if write:
                 db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
                 db.execute('PRAGMA synchronous=FULL')
-                version = db.execute('PRAGMA user_version').fetchone()[0]
                 if version == 0:
                     if list_names_beneath(owner, _SEGMENTS, limit=1):
                         raise ValueError('TASK_PACK_INDEX_MISSING: unpack before rebuilding')
                     db.execute('PRAGMA auto_vacuum=INCREMENTAL')
                     db.executescript('BEGIN IMMEDIATE;' + _SCHEMA + 'COMMIT;')
-                elif version != 1:
-                    raise ValueError('TASK_PACK_INDEX_SCHEMA: unsupported version')
+                    version = 1
+            if version not in (1, 2):
+                raise ValueError('TASK_PACK_INDEX_SCHEMA: unsupported version')
+            if write:
                 db.execute('BEGIN IMMEDIATE')
-                while db.execute('SELECT 1 FROM progress WHERE key=?', (_PENDING_PUBLICATION,)).fetchone():
-                    with db:
-                        _confirm_sparse_publication(owner, db)
-                    db.execute('BEGIN IMMEDIATE')
             with db, ExitStack() as resources:
-                writer = resources.enter_context(closing(_SegmentWrite(owner, db))) if write else None
-                yield writer if write else db
                 if write:
-                    writer.flush()
+                    index = resources.enter_context(closing(_SegmentWrite(owner, db, version)))
+                    pending = {
+                        key for (key,) in db.execute(
+                            'SELECT key FROM progress WHERE key IN (?,?)', (_ROLLBACK_PREPARED, _PENDING_PUBLICATION)
+                        )
+                    }
+                    if _ROLLBACK_PREPARED in pending:
+                        raise ValueError('TASK_PACK_ROLLBACK_PREPARED: finish the stopped downgrade before writing')
+                    if _PENDING_PUBLICATION in pending:
+                        index.fence_sparse_frames()
+                        _confirm_sparse_publication(owner, index)
+                        db.commit()
+                        db.execute('BEGIN IMMEDIATE')
+                else:
+                    index = _PackIndex(db, version)
+                yield index
+                if write:
+                    index.flush()
                 verify()
                 if _regular_identity(path, require_owner=True) != identity:
                     raise ValueError('TASK_PACK_INDEX_REPLACED')
-            if write and writer.sparse_publication:
+            if write and index.sparse_publication:
                 # 只有 SQLite 水位已提交才原位确认；曾提交但未确认的尾帧由下一写事务补齐。
                 try:
                     db.execute('BEGIN IMMEDIATE')
                     with db:
-                        _confirm_sparse_publication(owner, db)
+                        _confirm_sparse_publication(owner, index)
                 except (OSError, ValueError, sqlite3.Error) as error:
                     raise OSError(
                         'TASK_PACK_ROUND_COMMITTED_PUBLICATION_PENDING: '
@@ -786,6 +856,9 @@ def _append_frame(
     line = encode_json_frame(frame, raw=body, trailing_fields=trailing, allow_nan=False)
     if max_bytes and len(line) > max_bytes:
         raise ValueError('TASK_PACK_FRAME_EXCEEDS_SEGMENT_LIMIT')
+    if anchor is not None:
+        # 先耐久发表版本栅栏，再写旧版无法解释的帧或稀疏水位。
+        db.fence_sparse_frames()
     current = db.execute(
         'SELECT s.*, p.value AS retiring FROM segments s LEFT JOIN progress p ON p.key=?||s.name '
         'WHERE s.bucket=? ORDER BY s.serial DESC LIMIT 1', (_RETIRING, index_bucket)
@@ -830,7 +903,7 @@ def _append_frame(
     finally:
         os.close(directory)
     if anchor is not None:
-        pending = (segment, start, len(line))
+        pending = (segment, start, len(line), sha256_hex(line))
         db.execute('INSERT INTO progress VALUES (?,?)', (_PENDING_PUBLICATION, _encode(pending)))
         db.sparse_publication = True
     db.execute(
@@ -850,7 +923,13 @@ def _indexed_head(db, task_id):
 
 
 def _head_progress(entry):
-    return json.loads(entry['head_progress']) if entry is not None and entry['head_progress'] else None
+    if entry is None or not entry['head_progress']:
+        return None
+    progress = json.loads(entry['head_progress'])
+    if progress['base_sha256'] != entry['sha256'] and entry['updated_at'] >= progress['version']:
+        # 旧版曾发表一份更新的完整头。正常写入会替换或删除孤儿进度。
+        return None
+    return progress
 
 
 def _head_version(entry, progress):
@@ -2501,9 +2580,12 @@ def _unpack_task(owner, db, task_id, result):
 
 def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None) -> dict:
     """停写后按原路径展开。时间筛选任务，关联的早期轮次一并恢复。"""
-    owner = Path(owner_home).absolute()
     if since_ts is not None and not math.isfinite(since_ts):
         raise ValueError('TASK_PACK_INVALID_SINCE')
+    return _unpack_segments(Path(owner_home).absolute(), since_ts)
+
+
+def _unpack_segments(owner, since_ts=None, *, owner_locked=False):
     result = dict(restored=0, unchanged=0, conflicts=0, skipped=0, rebound=0, errors=[], complete=False)
     # 展开继续使用 SQLite 匿名临时库，并按原 owner 段索引登记连接容量。
     with closing(open_budgeted_sqlite(owner.joinpath(*_PACK_INDEX), '')) as db:
@@ -2538,12 +2620,83 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
 
         for (task_id,) in tasks:
             try:
-                with _lock(owner):
+                with nullcontext() if owner_locked else _lock(owner):
                     _unpack_task(owner, db, task_id, result)
             except (OSError, ValueError, KeyError, TypeError) as error:
                 _record_error(result, task_id, error)
     result['complete'] = not (result['conflicts'] or result['skipped'])
     return result
+
+
+def _park_rollback_pack(owner, archive, *, has_segments, has_index):
+    with ExitStack() as resources:
+        source = open_directory_beneath(owner, PARTS, require_dir_fd=True)
+        resources.callback(os.close, source)
+        target = open_directory_beneath(owner, (*PARTS, archive), create=True, require_dir_fd=True)
+        resources.callback(os.close, target)
+        os.fsync(source)
+        if has_index:
+            for suffix in ('-journal', '-wal', '-shm'):
+                if os.path.lexists(owner.joinpath(*PARTS, _PACK_INDEX[-1] + suffix)):
+                    raise ValueError('TASK_PACK_ROLLBACK_INDEX_SIDECAR: stop all processes using the owner and retry')
+        for name, required, is_directory in ((_SEGMENTS[-1], has_segments, True), (_PACK_INDEX[-1], has_index, False)):
+            if not required:
+                continue
+            try:
+                info = os.stat(name, dir_fd=source, follow_symlinks=False)
+            except FileNotFoundError:
+                info = os.stat(name, dir_fd=target, follow_symlinks=False)
+                present = False
+            else:
+                present = True
+            valid = stat.S_ISDIR(info.st_mode) if is_directory else stat.S_ISREG(info.st_mode) and info.st_nlink == 1
+            if not valid or info.st_uid != os.geteuid():
+                raise ValueError('TASK_PACK_ROLLBACK_ARCHIVE_SOURCE_UNSAFE')
+            if present:
+                try:
+                    os.stat(name, dir_fd=target, follow_symlinks=False)
+                except FileNotFoundError:
+                    os.rename(name, name, src_dir_fd=source, dst_dir_fd=target)
+                else:
+                    raise ValueError('TASK_PACK_ROLLBACK_ARCHIVE_COLLISION')
+            os.fsync(target)
+            os.fsync(source)
+
+
+def downgrade_task_call_pack_for_rollback(owner_home: Path) -> dict:
+    """停写后完整展开，再移走冷段和索引，让旧版只读取已重建的散件。"""
+    owner = Path(owner_home).absolute()
+    path = owner.joinpath(*_PACK_INDEX)
+    if not os.path.lexists(path) and not os.path.lexists(owner.joinpath(*_SEGMENTS)):
+        return _unpack_segments(owner)
+    with _lock(owner):
+        has_index = os.path.lexists(path)
+        prepared = None
+        if has_index:
+            with _pack_db(owner) as index:
+                prepared = index.execute('SELECT value FROM progress WHERE key=?', (_ROLLBACK_PREPARED,)).fetchone()
+        if prepared is None:
+            result = _unpack_segments(owner, owner_locked=True)
+            if not result['complete']:
+                return result
+            archive = 'task_calls_rollback.' + secrets.token_hex(16)
+            has_segments = os.path.lexists(owner.joinpath(*_SEGMENTS))
+            if has_index:
+                with _pack_db(owner, write=True) as index:
+                    # 直到索引最后移走，旧版始终无法取得已展开冷段的定位权。
+                    index.fence_sparse_frames()
+                    index.execute(
+                        'INSERT INTO progress VALUES (?,?)', (_ROLLBACK_PREPARED, _encode([archive, has_segments, result]))
+                    )
+        else:
+            archive, has_segments, result = json.loads(prepared[0])
+            if (
+                not isinstance(archive, str) or not re.fullmatch(r'task_calls_rollback\.[0-9a-f]{32}', archive)
+                or type(has_segments) is not bool or not isinstance(result, dict) or result.get('complete') is not True
+            ):
+                raise ValueError('TASK_PACK_ROLLBACK_INVALID_PREPARATION')
+        _park_rollback_pack(owner, archive, has_segments=has_segments, has_index=has_index)
+        return dict(result, archived_pack='/'.join((*PARTS, archive)))
 
 
 def _maintain_packed(request, owner, policy, result):
