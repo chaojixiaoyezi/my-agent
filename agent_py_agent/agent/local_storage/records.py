@@ -768,6 +768,12 @@ def _derived_mutation_lock(store):
 def _upsert_record_serialized(store, params):
     cpu = store._prepare_record_cpu(params)
     content_path = store._content_file(cpu.record_id)
+    from .maintenance import (
+        _fts_body_parent_version,
+        _fts_managed_write_begin,
+        _fts_managed_write_finish,
+    )
+
     with ExitStack() as locks:
         token = _derived_mutation_shared.set(True)
         try:
@@ -785,6 +791,7 @@ def _upsert_record_serialized(store, params):
         # 补目录和建锁文件会改变正文目录代次；须先等本进程影子切换围栏，否则切换会把等待中的写者判为 source_changed。
         _wait_for_local_shadow_fence(store.db_path)
         # 先补齐分桶目录再获取规范正文路径的跨进程排他锁，覆盖读取旧行、写正文与 SQL/FTS/event 提交全临界区。
+        before = _fts_body_parent_version(content_path.parent) if store.fts_available else None
         _ensure_body_parent_dir(store, content_path)
         locks.enter_context(locked_json_path(content_path))
         body_token = _held_record_body_lock_path.set(os.path.abspath(content_path))
@@ -805,14 +812,21 @@ def _upsert_record_serialized(store, params):
                         )
                         prepared = store._prepare_record(normalized, conn)
                 with local_store_stage("local_store_record_sql_ms"):
+                    witness = None
+                    if before is not None:
+                        witness = _fts_managed_write_begin(
+                            conn, content_path.parent.name, before,
+                            _fts_body_parent_version(content_path.parent),
+                        )
                     store._upsert_record_row(conn, prepared)
                 with local_store_stage("local_store_fts_ms"):
                     if store.fts_available:
                         rowid = conn.execute("SELECT rowid FROM records WHERE id = ?", (prepared.record_id,)).fetchone()[0]
                         if fts_rowid_aligned(conn):
-                            store._replace_fts_row_at(conn, rowid, prepared.record_id, prepared.title, prepared.content)
+                            fts_rid = store._replace_fts_row_at(conn, rowid, prepared.record_id, prepared.title, prepared.content)
                         else:
-                            store._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
+                            fts_rid = store._replace_fts_row(conn, prepared.record_id, prepared.title, prepared.content)
+                        _fts_managed_write_finish(conn, witness, prepared.record_id, fts_rid)
                 store._record_upsert_event(conn, prepared)
                 with local_store_stage("local_store_commit_ms"):
                     conn.commit()

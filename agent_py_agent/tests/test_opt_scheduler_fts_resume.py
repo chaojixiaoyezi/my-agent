@@ -583,6 +583,14 @@ def test_fts_r1_boundary_deltas_survive_until_applied(tmp_path, phase, change):
         assert conn.execute('SELECT COUNT(*) FROM maintenance_fts_delta').fetchone()[0] == 0
 
 
+def _fts_r1_reach_live_delta(store):
+    for _ in range(8):
+        if store._prepare_fts_rebuild().mode == 'delta_live':
+            return
+        store.rebuild_fts_step(max_rows=1, max_ms=1000)
+    raise AssertionError('did not reach interleaved delta slice')
+
+
 # LLM: 字节拒绝发生在正文水合前，队列不清且active不换；较大预算重试仍必须消费同一持久任务。
 # 函数用途: 验证发表边界出现大增量时不能用清空delta或忽略预算来宣布完成。
 def test_fts_r1_delta_byte_budget_retains_queue_and_active(tmp_path):
@@ -590,12 +598,12 @@ def test_fts_r1_delta_byte_budget_retains_queue_and_active(tmp_path):
     before = _fts_r1_reach_boundary(store, 'map')
     store.upsert_record(source_type='memory', source_id='0', record_id='revision-0',
                         title='large change', content='budgetdeltaneedle ' * 4096)
-    store.rebuild_fts_step(max_rows=1, max_ms=1000)
+    _fts_r1_reach_live_delta(store)
     with store._connection() as conn:
         queue = [tuple(row) for row in conn.execute('SELECT * FROM maintenance_fts_delta ORDER BY seq')]
         active = [tuple(row) for row in conn.execute('SELECT * FROM records_fts ORDER BY rowid')]
     job = _fts_revision_job(store)
-    assert job['phase'] == 'delta' and queue
+    assert job['phase'] == 'map' and queue
     with pytest.raises(maintenance._FtsByteBudget) as caught:
         store.rebuild_fts_step(max_rows=1, max_bytes=1024, max_ms=1000)
     assert caught.value.stage == 'body' and caught.value.required_bytes > 1024
@@ -683,12 +691,12 @@ def test_fts_r1_expired_delta_budget_keeps_persistent_progress(tmp_path, monkeyp
     before = _fts_r1_reach_boundary(store, 'map')
     store.upsert_record(source_type='memory', source_id='0', record_id='revision-0',
                         title='late', content='timedeltaneedle changed body')
-    store.rebuild_fts_step(max_rows=1, max_ms=1000)
+    _fts_r1_reach_live_delta(store)
     original = store._prepare_fts_rebuild
     job = _fts_revision_job(store)
     with store._connection() as conn:
         queue = [tuple(row) for row in conn.execute('SELECT * FROM maintenance_fts_delta ORDER BY seq')]
-    assert job['phase'] == 'delta' and queue
+    assert job['phase'] == 'map' and queue
 
     # LLM: 仍执行原准备与预算判据；ContextVar修改仅活于一次测试调用栈并在finally恢复。
     # 函数用途: 为真实delta准备制造确定的协作时间耗尽，而不依赖机器速度。

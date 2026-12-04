@@ -212,17 +212,17 @@ class LocalStoreSearchMixin:
         record_id: str,
         title: str,
         content: str,
-    ) -> None:
+    ) -> int | None:
         try:
             from .fts_upgrade import note_active_store
             note_active_store(self.db_path)
         except Exception:  # noqa: BLE001 只隔离可丢提示，原SQL和写入异常仍原样传播。
             pass
         conn.execute("DELETE FROM records_fts WHERE id = ?", (record_id,))
-        conn.execute(
+        return conn.execute(
             "INSERT INTO records_fts(id, title, content) VALUES (?, ?, ?)",
             (record_id, _fts_index_text(title), _fts_index_text(content)),
-        )
+        ).lastrowid
 
     def _replace_fts_row_at(
         self,
@@ -231,13 +231,13 @@ class LocalStoreSearchMixin:
         record_id: str,
         title: str,
         content: str,
-    ) -> None:
+    ) -> int | None:
         """已对齐时按 records.rowid 精确替换文档，避免扫描 UNINDEXED 的 id 列。"""
         conn.execute("DELETE FROM records_fts WHERE rowid = ?", (rowid,))
-        conn.execute(
+        return conn.execute(
             "INSERT INTO records_fts(rowid, id, title, content) VALUES (?, ?, ?, ?)",
             (rowid, record_id, _fts_index_text(title), _fts_index_text(content)),
-        )
+        ).lastrowid
 
     def _delete_fts_row(
         self,

@@ -354,7 +354,7 @@ class LocalStoreMaintenanceMixin:
                 _FTS_BATCH_LIMITS.reset(token)
             _fts_check_cancel(cancellation)
             if (not snapshot.finished and not snapshot.selected
-                    and snapshot.mode in {'copy', 'delta', 'verify', 'map_gc', 'map'}):
+                    and snapshot.mode in {'copy', 'delta', 'delta_live', 'verify', 'map_gc', 'map'}):
                 return _fts_reply(snapshot.job, 'partial', False)
 
             # LLM: 原验证叶在任何影子写前执行；回调及完整正文仅存当前栈。
@@ -1283,6 +1283,8 @@ class _FtsRebuildSnapshot:
     directory: tuple = ()
     dirty: tuple = ()
     active_coverage: tuple | None = None
+    directory_parts: tuple = ()
+    publish_after_delta: bool = False
 
 
 # LLM: 原schema摘要、FTS版本和pending继续参与CAS，附加真实records及捕获器结构，不把无关event当记录变化。
@@ -1519,13 +1521,23 @@ def _record_bucket_directories(root):
     return tuple(root / name for name in sorted(candidates))
 
 
-def _fts_directory(store):
+def _fts_body_parent_version(path):
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    if not stat.S_ISDIR(info.st_mode):
+        return None
+    return _rebuild_stat_generation(info)
+
+
+def _fts_directory_parts(store):
     """沿已知分桶取有界目录代次，兼容旧的顶层文件和旧任务 fence。"""
     root = store.files_dir
     root_info = root.lstat()
     if not stat.S_ISDIR(root_info.st_mode):
         raise _FtsRebuildDeferred('fts rebuild deferred: linked files directory')
-    digest = hashlib.sha256()
+    parts = [('', _rebuild_stat_generation(root_info))]
     for directory in _record_bucket_directories(root):
         try:
             info = directory.lstat()
@@ -1533,11 +1545,100 @@ def _fts_directory(store):
             continue
         if not stat.S_ISDIR(info.st_mode):
             raise _FtsRebuildDeferred('fts rebuild deferred: linked or non-directory body parent')
-        digest.update(json.dumps((directory.name, *_rebuild_stat_generation(info))).encode())
-    generation = _rebuild_stat_generation(root_info)
-    if _rebuild_stat_generation(root.lstat()) != generation:
+        parts.append((directory.name, _rebuild_stat_generation(info)))
+    if _rebuild_stat_generation(root.lstat()) != parts[0][1]:
         raise BlockingIOError('local_store_rebuild_content_directory_changed')
-    return (f"{root.resolve()}:{digest.hexdigest()}", *generation)
+    return tuple(parts)
+
+
+def _fts_directory(store, parts=None):
+    parts = _fts_directory_parts(store) if parts is None else parts
+    digest = hashlib.sha256()
+    for name, generation in parts[1:]:
+        digest.update(json.dumps((name, *generation)).encode())
+    return (f"{store.files_dir.resolve()}:{digest.hexdigest()}", *parts[0][1])
+
+
+_FTS_WITNESS_SQL = """CREATE TABLE maintenance_fts_verify_witness (
+    name TEXT PRIMARY KEY, version TEXT NOT NULL) WITHOUT ROWID"""
+_FTS_WITNESS_EPOCH = '@epoch'
+_FTS_WITNESS_MAP_UPPER = '@map-upper'
+_FTS_WITNESS_VERIFY_UPPER = '@verify-upper'
+
+
+def _fts_witness_schema(conn):
+    return conn.execute("SELECT type,sql FROM sqlite_master WHERE name='maintenance_fts_verify_witness'").fetchone()
+
+
+def _fts_witness_available(conn):
+    schema = _fts_witness_schema(conn)
+    return (schema is not None and schema[0] == 'table'
+            and _fts_sql_key(schema[1]) == _fts_sql_key(_FTS_WITNESS_SQL))
+
+
+def _fts_witness_current(conn, job, parts):
+    if not _fts_witness_available(conn):
+        return False
+    expected = ((_FTS_WITNESS_EPOCH, str(job['epoch'])),
+                *((name, json.dumps(version)) for name, version in parts))
+    current = conn.execute('SELECT name,version FROM maintenance_fts_verify_witness '
+                           'WHERE name NOT IN (?,?) ORDER BY name LIMIT ?',
+                           (_FTS_WITNESS_MAP_UPPER, _FTS_WITNESS_VERIFY_UPPER, len(expected) + 1))
+    return tuple(tuple(row) for row in current) == tuple(sorted(expected))
+
+
+def _fts_seed_witness(conn, job, parts):
+    if not _fts_witness_available(conn):
+        if _fts_witness_schema(conn) is not None:
+            raise _FtsRebuildDeferred('invalid fts rebuild witness: table schema changed')
+        conn.execute(_FTS_WITNESS_SQL)
+    conn.execute('DELETE FROM maintenance_fts_verify_witness')
+    top = conn.execute('SELECT MAX(rid) FROM maintenance_fts_docs').fetchone()[0]
+    conn.executemany('INSERT INTO maintenance_fts_verify_witness VALUES(?,?)',
+                     ((_FTS_WITNESS_EPOCH, str(job['epoch'])), (_FTS_WITNESS_VERIFY_UPPER, json.dumps(top)),
+                      *((name, json.dumps(version)) for name, version in parts)))
+
+
+def _fts_managed_write_begin(conn, name, before, after):
+    if before is None or after is None or before[:2] != after[:2] or name not in _RECORD_BUCKET_NAMES:
+        return None
+    from .schema import _FTS_REBUILD_PENDING_KEY, _read_local_state
+
+    if _read_local_state(conn, _FTS_REBUILD_PENDING_KEY) != 'true' or not _fts_witness_available(conn):
+        return None
+    # 按原 SQLite 写锁序读变化代次，正文已在门外写完。
+    conn.execute('UPDATE maintenance_fts_verify_witness SET version=version WHERE name=?', (_FTS_WITNESS_EPOCH,))
+    job = conn.execute('SELECT job_id,epoch,verified_epoch,phase FROM maintenance_fts_job WHERE slot=1').fetchone()
+    if job is None or job['phase'] not in {'verify', 'map_gc', 'map'}:
+        return None
+    ledger = dict(conn.execute('SELECT name,version FROM maintenance_fts_verify_witness WHERE name IN (?,?)',
+                               (_FTS_WITNESS_EPOCH, name)))
+    if ledger.get(_FTS_WITNESS_EPOCH) != str(job['epoch']) or ledger.get(name) != json.dumps(before):
+        return None
+    return job, name, after
+
+
+def _fts_managed_write_finish(conn, witness, record_id, fts_rid):
+    if witness is None or fts_rid is None:
+        return
+    job, name, after = witness
+    epoch = conn.execute('SELECT epoch FROM maintenance_fts_job WHERE slot=1').fetchone()[0]
+    if epoch <= job['epoch']:
+        return
+    if job['phase'] == 'map':
+        # 映射保留真实业务 ID，覆写仍与原维护事务采用相同的擦除规则。
+        secure_delete = conn.execute('PRAGMA secure_delete').fetchone()[0]
+        conn.execute('PRAGMA secure_delete=ON')
+        try:
+            conn.execute('DELETE FROM maintenance_fts_retired_map '
+                         'WHERE job_id=? AND epoch=? AND record_id=?',
+                         (job['job_id'], job['verified_epoch'], record_id))
+            conn.execute('INSERT OR REPLACE INTO maintenance_fts_retired_map(fts_rid,job_id,epoch,record_id) '
+                         'VALUES(?,?,?,?)', (fts_rid, job['job_id'], job['verified_epoch'], record_id))
+        finally:
+            conn.execute(f'PRAGMA secure_delete={secure_delete:d}')
+    conn.executemany('UPDATE maintenance_fts_verify_witness SET version=? WHERE name=?',
+                     ((str(epoch), _FTS_WITNESS_EPOCH), (json.dumps(after), name)))
 
 
 # LLM: copied来自持久文档计数，不是尝试次数，也不代表整个业务执行终态。
@@ -1851,23 +1952,32 @@ def _fts_copy_window(conn, job, limit):
 
 # LLM: manifest同样按rid递增分批，不把全表放到Root或内存。
 # 函数用途: 取得待复核正文代次的有界窗口。
-def _fts_manifest_window(conn, job, limit):
-    where, parameters = '', []
+def _fts_manifest_window(conn, job, limit, *, upper=...):
+    clauses, parameters = [], []
     if job['verify_cursor'] is not None:
-        where = ' WHERE rid>?'
+        clauses.append('rid>?')
         parameters.append(job['verify_cursor'])
+    if upper is not ...:
+        clauses.append('rid<=?')
+        parameters.append(upper)
+    where = ' WHERE ' + ' AND '.join(clauses) if clauses else ''
     cursor = conn.execute('SELECT * FROM maintenance_fts_docs' + where
                           + ' ORDER BY rid LIMIT ?', (*parameters, limit))
     columns = tuple(column[0] for column in cursor.description)
     rows = tuple(tuple(row) for row in cursor)
-    more = conn.execute('SELECT 1 FROM maintenance_fts_docs WHERE rid>? LIMIT 1',
-                        (rows[-1][0],)).fetchone() if rows else None
+    if not rows:
+        return columns, rows, True
+    tail, bounds = ' WHERE rid>?', (rows[-1][0],)
+    if upper is not ...:
+        tail += ' AND rid<=?'
+        bounds += (upper,)
+    more = conn.execute('SELECT 1 FROM maintenance_fts_docs' + tail + ' LIMIT 1', bounds).fetchone()
     return columns, rows, more is None
 
 
 # LLM: 映射取真实旧active rowid，不将新manifest rid误作旧FTS身份；只读本批有限行。
 # 函数用途: 读取映射构建、回收或事务内精确CAS的窗口。
-def _fts_map_rows(conn, *, identifiers=None, after=None, limit=None, cleanup=False):
+def _fts_map_rows(conn, *, identifiers=None, after=None, limit=None, cleanup=False, upper=...):
     if cleanup:
         select, key = 'SELECT * FROM maintenance_fts_retired_map', 'fts_rid'
     else:
@@ -1881,6 +1991,9 @@ def _fts_map_rows(conn, *, identifiers=None, after=None, limit=None, cleanup=Fal
         parameters.append(after)
     else:
         where = ''
+    if upper is not ...:
+        where += (' AND' if where else ' WHERE') + f' {key}<=?'
+        parameters.append(upper)
     sql = select + where + f' ORDER BY {key}'
     if limit is not None:
         sql += ' LIMIT ?'
@@ -1889,8 +2002,36 @@ def _fts_map_rows(conn, *, identifiers=None, after=None, limit=None, cleanup=Fal
     columns, rows = tuple(column[0] for column in cursor.description), tuple(tuple(row) for row in cursor)
     if identifiers is not None:
         return columns, rows
-    more = conn.execute(select + f' WHERE {key}>? LIMIT 1', (rows[-1][0],)).fetchone() if rows else None
+    if not rows:
+        return columns, rows, True
+    tail = select + f' WHERE {key}>?'
+    bounds = (rows[-1][0],)
+    if upper is not ...:
+        tail += f' AND {key}<=?'
+        bounds += (upper,)
+    more = conn.execute(tail + ' LIMIT 1', bounds).fetchone()
     return columns, rows, more is None
+
+
+def _fts_witness_upper(conn, name):
+    if not _fts_witness_available(conn):
+        return ...
+    row = conn.execute('SELECT version FROM maintenance_fts_verify_witness WHERE name=?', (name,)).fetchone()
+    if row is None:
+        return ...
+    try:
+        value = json.loads(row[0])
+    except (TypeError, ValueError) as exc:
+        raise _FtsRebuildDeferred('invalid fts rebuild witness: upper rowid encoding') from exc
+    if value is not None and type(value) is not int:
+        raise _FtsRebuildDeferred('invalid fts rebuild witness: upper rowid type')
+    return value
+
+
+def _fts_delta_window(conn, job, max_rows):
+    return tuple(tuple(row) for row in conn.execute(
+        'SELECT seq,rid FROM maintenance_fts_delta WHERE job_id=? AND seq>? ORDER BY seq LIMIT ?',
+        (job['job_id'], job['ack'], max_rows)))
 
 
 # LLM: stat、正文、摘要与映射读取均在门外，保留原读取叶及preview语义。
@@ -1901,8 +2042,9 @@ def _fts_prepare(store):
         limits = _fts_limits(256, 8 * 1024 * 1024, 1000, None)
     max_rows, max_bytes, deadline = limits
     identity = _rebuild_db_identity(store.db_path)
-    directory = _fts_directory(store)
-    tokens = ()
+    directory_parts = _fts_directory_parts(store)
+    directory = _fts_directory(store, directory_parts)
+    tokens, publish_after_delta = (), False
     with store._connection() as conn:
         job = _fts_job(conn)
         state = _read_rebuild_state(conn)
@@ -1919,29 +2061,43 @@ def _fts_prepare(store):
             bounds = job if job is not None else {'cursor': None,
                 'upper': conn.execute('SELECT MAX(rowid) FROM records').fetchone()[0]}
             columns, candidates, finished = _fts_copy_window(conn, bounds, max_rows)
-        elif mode == 'delta':
-            tokens = tuple(tuple(row) for row in conn.execute(
-                'SELECT seq,rid FROM maintenance_fts_delta WHERE job_id=? AND seq>? ORDER BY seq LIMIT ?',
-                (job['job_id'], job['ack'], max_rows)))
-            columns, candidates = _fts_rows_for_ids(conn, tuple(dict.fromkeys(row[1] for row in tokens)))
-            finished = not tokens
-        else:
-            if job['verified_epoch'] != job['epoch']:
-                mode, columns, candidates, finished = 'rewind', (), (), True
-            elif tuple(json.loads(job['directory'])) != directory:
-                mode, columns, candidates, finished = 'restart', (), (), True
+        elif mode != 'delta':
+            unchanged = (job['verified_epoch'] == job['epoch']
+                         and tuple(json.loads(job['directory'])) == directory)
+            tracked = _fts_witness_current(conn, job, directory_parts)
+            if not unchanged and not tracked:
+                mode = 'rewind' if job['verified_epoch'] != job['epoch'] else 'restart'
+                columns, candidates, finished = (), (), True
             else:
                 if mode in {'map_gc', 'map'}:
                     columns, candidates, finished = _fts_map_rows(conn,
                         after=job['verify_cursor'] if mode == 'map' else None,
-                        limit=max_rows, cleanup=mode == 'map_gc')
+                        limit=max_rows, cleanup=mode == 'map_gc',
+                        upper=_fts_witness_upper(conn, _FTS_WITNESS_MAP_UPPER) if mode == 'map' else ...)
                 else:
-                    columns, candidates, finished = _fts_manifest_window(conn, job, max_rows)
+                    columns, candidates, finished = _fts_manifest_window(
+                        conn, job, max_rows, upper=_fts_witness_upper(conn, _FTS_WITNESS_VERIFY_UPPER))
+                # 代次只随已提交维护片前进；交替核验/映射和增量，发表前优先消尽尾部。
+                if tracked and (job['generation'] % 2 == 0 or mode == 'map' and finished):
+                    tokens = _fts_delta_window(conn, job, max_rows)
+                    if tokens:
+                        if mode == 'map' and finished and candidates:
+                            # 先提交最后一批映射，再在同一写事务内收尾增量并发表。
+                            finished = False
+                        else:
+                            publish_after_delta = mode == 'map' and not candidates
+                            mode = 'delta_live'
+        if mode in {'delta', 'delta_live'}:
+            if mode == 'delta':
+                tokens = _fts_delta_window(conn, job, max_rows)
+            columns, candidates = _fts_rows_for_ids(conn, tuple(dict.fromkeys(row[1] for row in tokens)))
+            finished = not tokens
     if _rebuild_db_identity(store.db_path) != identity:
         raise BlockingIOError('local_store_rebuild_database_changed')
     if mode in {'rewind', 'restart'}:
         return _FtsRebuildSnapshot(columns, (), state, identity, (), (), 0,
-            job=job, mode=mode, finished=True, directory=directory, active_coverage=coverage)
+            job=job, mode=mode, finished=True, directory=directory, active_coverage=coverage,
+            directory_parts=directory_parts)
     if mode in {'map_gc', 'map'}:
         rows, selected, consumed = [], [], 0
         for values in candidates:
@@ -1955,12 +2111,11 @@ def _fts_prepare(store):
             rows.append(values)
             selected.append(values[0])
             consumed += cost
-        if _fts_directory(store) != directory:
-            raise BlockingIOError('local_store_rebuild_content_directory_changed')
         return _FtsRebuildSnapshot(columns, tuple(rows), state, identity, (), (), 0,
             job=job, mode=mode, selected=tuple(selected),
             advance=selected[-1] if selected else job['verify_cursor'],
-            finished=finished and len(rows) == len(candidates), directory=directory, active_coverage=coverage)
+            finished=finished and len(rows) == len(candidates), directory=directory, active_coverage=coverage,
+            directory_parts=directory_parts)
     if mode == 'verify':
         rows, versions, selected, dirty = [], [], [], []
         consumed = 0
@@ -1985,15 +2140,14 @@ def _fts_prepare(store):
             selected.append(entry['rid'])
             versions.append((path, version, entry['digest']))
             consumed += cost
-        if _fts_directory(store) != directory:
-            raise BlockingIOError('local_store_rebuild_content_directory_changed')
         return _FtsRebuildSnapshot(columns, tuple(rows), state, identity, (), tuple(versions), 0,
             job=job, mode=mode, selected=tuple(selected),
             advance=selected[-1] if selected else job['verify_cursor'],
-            finished=finished and len(rows) == len(candidates), directory=directory, dirty=tuple(dirty), active_coverage=coverage)
+            finished=finished and len(rows) == len(candidates), directory=directory, dirty=tuple(dirty), active_coverage=coverage,
+            directory_parts=directory_parts)
     by_id = {values[0]: values for values in candidates}
     admitted_identifiers: set[int] = set()
-    sequence = tokens if mode == 'delta' else tuple((values[0], values[0]) for values in candidates)
+    sequence = tokens if mode in {'delta', 'delta_live'} else tuple((values[0], values[0]) for values in candidates)
     selected, processed, contents, versions = [], [], [], []
     content_bytes = consumed = 0
     admitted_tokens = []
@@ -2046,7 +2200,8 @@ def _fts_prepare(store):
     return _FtsRebuildSnapshot(columns, tuple(sorted(processed, key=lambda values: values[0])),
         state, identity, tuple(contents), tuple(versions), content_bytes,
         job=job, mode=mode, selected=tuple(sorted(selected)), tokens=saved_tokens,
-        advance=advance, finished=done, directory=directory, active_coverage=coverage)
+        advance=advance, finished=done, directory=directory, active_coverage=coverage,
+        directory_parts=directory_parts, publish_after_delta=publish_after_delta)
 
 
 # LLM: 保留完整raw行、任务及本批正文代次CAS；最终只作有限目录stat，不在写门读正文。
@@ -2061,9 +2216,15 @@ def _fts_validate(store, conn, snapshot):
         raise BlockingIOError('local_store_rebuild_active_coverage_changed')
     job = _fts_job(conn)
     matches = _fts_same_job(job, snapshot.job)
-    if job is not None and (snapshot.mode == 'copy' or snapshot.mode == 'delta' and not snapshot.finished):
+    incremental = snapshot.mode == 'copy' or snapshot.mode == 'delta' and not snapshot.finished
+    tracked_slice = (snapshot.mode in {'verify', 'map_gc'}
+                     or snapshot.mode == 'map' and not snapshot.finished
+                     or snapshot.mode == 'delta_live' and not snapshot.publish_after_delta)
+    if job is not None and not matches and (incremental or tracked_slice):
         # 并发业务事务只能推进这两个字段。当前片的真实 SQL 行、正文和已捕获序号仍逐一核对。
         matches = _fts_same_job(job, {**snapshot.job, 'epoch': job['epoch'], 'copied': job['copied']})
+        if matches and tracked_slice:
+            matches = _fts_witness_current(conn, job, _fts_directory_parts(store))
     if (not matches
             or _rebuild_db_identity(store.db_path) != snapshot.db_identity
             or json.loads(job['identity']) != list(snapshot.db_identity)
@@ -2076,7 +2237,7 @@ def _fts_validate(store, conn, snapshot):
             columns, rows = _fts_rows_for_ids(conn, snapshot.selected, manifest=snapshot.mode == 'verify')
         if columns != snapshot.columns or not _typed_rebuild_rows_equal(rows, snapshot.rows):
             raise BlockingIOError('local_store_rebuild_snapshot_changed')
-    if snapshot.mode == 'delta':
+    if snapshot.mode in {'delta', 'delta_live'}:
         tokens = tuple(tuple(row) for row in conn.execute(
             'SELECT seq,rid FROM maintenance_fts_delta WHERE job_id=? AND seq>? AND seq<=? ORDER BY seq',
             (job['job_id'], job['ack'], snapshot.advance)))
@@ -2089,8 +2250,11 @@ def _fts_validate(store, conn, snapshot):
     for path, version, _digest in snapshot.versions:
         if _rebuild_body_version(path) != version:
             raise BlockingIOError('local_store_rebuild_content_changed')
-    if snapshot.mode in {'verify', 'map_gc', 'map', 'restart', 'rewind'} or (snapshot.mode == 'delta' and snapshot.finished):
-        if _fts_directory(store) != snapshot.directory:
+    if snapshot.mode in {'verify', 'map_gc', 'map', 'restart', 'rewind', 'delta_live'} or (
+            snapshot.mode == 'delta' and snapshot.finished):
+        parts = _fts_directory_parts(store)
+        if (_fts_directory(store, parts) != snapshot.directory
+                and not (tracked_slice and _fts_witness_current(conn, job, parts))):
             raise BlockingIOError('local_store_rebuild_content_directory_changed')
 
 
@@ -2173,11 +2337,17 @@ def _fts_apply(store, conn, snapshot):
         _fts_apply_documents(store, conn, snapshot)
         _fts_update(conn, cursor=job['upper'] if snapshot.finished else snapshot.advance,
                     phase='delta' if snapshot.finished else 'copy')
-    elif snapshot.mode == 'delta':
+    elif snapshot.mode in {'delta', 'delta_live'}:
         _fts_apply_documents(store, conn, snapshot)
         if snapshot.tokens:
             _fts_delete_delta(conn, 'seq>? AND seq<=? AND job_id=?', (job['ack'], snapshot.advance, job['job_id']))
-        if snapshot.finished:
+        if snapshot.mode == 'delta_live':
+            _fts_update(conn, ack=snapshot.advance)
+            if snapshot.publish_after_delta and not _fts_delta_window(
+                    conn, {**job, 'ack': snapshot.advance}, 1):
+                return _fts_publish(store, conn, snapshot)
+        elif snapshot.finished:
+            _fts_seed_witness(conn, job, snapshot.directory_parts)
             _fts_update(conn, ack=snapshot.advance, phase='verify', verify_cursor=None,
                         verified_count=0, verified_epoch=job['epoch'], directory=json.dumps(snapshot.directory))
         else:
@@ -2185,15 +2355,20 @@ def _fts_apply(store, conn, snapshot):
     elif snapshot.mode == 'rewind':
         _fts_update(conn, phase='delta', verify_cursor=None, verified_count=0, verified_epoch=None, directory=None)
     elif snapshot.mode == 'restart':
+        _fts_seed_witness(conn, job, snapshot.directory_parts)
         _fts_update(conn, phase='verify', verify_cursor=None, verified_count=0,
                     verified_epoch=job['epoch'], directory=json.dumps(snapshot.directory))
     elif snapshot.mode == 'map_gc':
         for fts_rid in snapshot.selected:
             conn.execute('DELETE FROM maintenance_fts_retired_map WHERE fts_rid=?', (fts_rid,))
+        if snapshot.finished and _fts_witness_available(conn):
+            top = conn.execute('SELECT rowid FROM records_fts ORDER BY rowid DESC LIMIT 1').fetchone()
+            conn.execute('INSERT OR REPLACE INTO maintenance_fts_verify_witness VALUES(?,?)',
+                         (_FTS_WITNESS_MAP_UPPER, json.dumps(top[0] if top else None)))
         _fts_update(conn, phase='map' if snapshot.finished else 'map_gc', verify_cursor=None)
     elif snapshot.mode == 'map':
         for fts_rid, record_id in snapshot.rows:
-            conn.execute('INSERT INTO maintenance_fts_retired_map(fts_rid,job_id,epoch,record_id) VALUES(?,?,?,?)',
+            conn.execute('INSERT OR REPLACE INTO maintenance_fts_retired_map(fts_rid,job_id,epoch,record_id) VALUES(?,?,?,?)',
                          (fts_rid, job['job_id'], job['verified_epoch'], record_id))
         if snapshot.finished:
             return _fts_publish(store, conn, snapshot)
@@ -2216,12 +2391,14 @@ def _fts_apply(store, conn, snapshot):
 # LLM: 发表仅写最后有限映射批次，无全表INSERT SELECT；换名、事件、完成键及退休防护同提交。
 # 函数用途: 在正文和真实旧active映射的共同fence闭合后原子发表。
 def _fts_publish(store, conn, snapshot):
-    job = snapshot.job
-    if (job['phase'] != 'map' or job['verified_epoch'] != job['epoch']
-            or tuple(json.loads(job['directory'])) != snapshot.directory
-            or job['verified_count'] != job['copied']
-            or conn.execute('SELECT 1 FROM maintenance_fts_delta WHERE job_id=? AND seq>? LIMIT 1',
-                            (job['job_id'], job['ack'])).fetchone()):
+    job = _fts_job(conn)
+    unchanged = (job['verified_epoch'] == job['epoch']
+                 and tuple(json.loads(job['directory'])) == snapshot.directory
+                 and job['verified_count'] == job['copied'])
+    tracked = (job['verified_epoch'] != job['epoch']
+               and _fts_witness_current(conn, job, snapshot.directory_parts))
+    if (job['phase'] != 'map' or not (unchanged or tracked)
+            or _fts_delta_window(conn, job, 1)):
         raise BlockingIOError('local_store_rebuild_publish_fence_changed')
     if _fts_directory(store) != snapshot.directory:
         raise BlockingIOError('local_store_rebuild_content_directory_changed')
@@ -2235,7 +2412,10 @@ def _fts_publish(store, conn, snapshot):
     store._record_fts_schema_version(conn)
     store._record_fts_rebuild_complete(conn)
     conn.execute("INSERT OR REPLACE INTO metadata(key,value) VALUES(?, 'true')", (FTS_ROWID_ALIGNED_KEY,))
-    _fts_update(conn, phase='complete', verify_cursor=snapshot.advance, verified_count=job['copied'])
+    if _fts_witness_available(conn):
+        conn.execute('DELETE FROM maintenance_fts_verify_witness')
+    verify_cursor = job['verify_cursor'] if snapshot.publish_after_delta else snapshot.advance
+    _fts_update(conn, phase='complete', verify_cursor=verify_cursor, verified_count=job['copied'])
     if _fts_directory(store) != snapshot.directory:
         raise BlockingIOError('local_store_rebuild_content_directory_changed')
     return _fts_reply(_fts_job(conn), 'complete', True)
