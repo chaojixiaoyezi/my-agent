@@ -4317,11 +4317,12 @@ def _job_after_run(
     started = float(run.get("started_at") or 0.0)
     # 只处理执行期间占住同一车道的到期周期。在原终态事务提交新时刻，重启无需另扫欠账。
     if (overlap_policy in {"skip", "coalesce"} and updated["status"] == "active"
-            and schedule["kind"] == "every" and 0 < started <= next_run <= now):
+            and schedule["kind"] == "every" and 0 < next_run <= now and 0 < started <= now):
         next_slot = float(compute_next_run(schedule, after=now))
-        updated["next_run_at"] = next_slot
-        if overlap_policy == "coalesce":
-            slot = next_slot - int(schedule["every_seconds"])
+        slot = next_slot - int(schedule["every_seconds"])
+        if overlap_policy == "skip" and started <= next_run:
+            updated["next_run_at"] = next_slot
+        elif overlap_policy == "coalesce" and slot >= max(started, next_run):
             updated["next_run_at"] = slot
             # 周期身份沿原时刻保留，派发宽限从单飞车道实际释放后开始。
             updated["coalesced_occurrences"] = {**(job.get("coalesced_occurrences") or {}),

@@ -79,6 +79,44 @@ def test_interval_overlap_policy_is_applied_in_terminal_commit(tmp_path, policy,
     assert current["next_run_at"] == next_slot and "coalesced_occurrences" not in current
 
 
+@pytest.mark.parametrize(("policy", "finished", "pending_slot"), [
+    ("coalesce", 1185, 1180),
+    ("coalesce", 1075, 1060),
+    ("skip", 1185, 1060),
+    ("backlog", 1185, 1060),
+])
+def test_interval_coalesce_uses_newest_slot_inside_actual_execution(tmp_path, policy, finished, pending_slot):
+    store, thread, repository = _setup(tmp_path)
+    job, _ = repository.create_job(SchedulerJobCreateRequest(
+        name="delayed periodic start", prompt="run periodic task", thread_id=thread.thread_id,
+        source_task_id="", source_request_id="delayed periodic overlap", now=900,
+        schedule={"kind": "every", "every_seconds": 60, "anchor_at": 1000, "timezone": "UTC"},
+    ))
+    config = SimpleNamespace(scheduler_interval_overlap_policy=policy)
+    service = SchedulerService(repository, conversation_store=store, cancel_retry_config_provider=lambda: config)
+    service.enqueue_ready_runs(now=1000)
+    wake, = store.wakes.pending()
+    assert repository.get_job(job["job_id"])["next_run_at"] == 1060
+    claim = service.claim_wake(wake, now=1069).claim
+    repository.mark_run_running(claim.run_id, claim.claim_id, now=1070)
+    assert service.enqueue_ready_runs(now=finished) == []
+    service.finish(claim, status="done", now=finished)
+    assert repository.get_job(job["job_id"])["next_run_at"] == pending_slot
+
+    restarted = SchedulerRepository(repository.root, owner_provider="feishu", owner_kind="user", owner_id="user-1")
+    if pending_slot == 1180:
+        service = SchedulerService(restarted, conversation_store=store, cancel_retry_config_provider=lambda: config)
+        wake_id, = service.enqueue_ready_runs(now=1186)
+        pending, = [signal for signal in store.wakes.pending() if signal.wake_signal_id == wake_id]
+        run = restarted.get_active_run(pending.root_task_id)
+        assert run["scheduled_for"] == 1180 and run["wake_signal_id"] == wake_id
+        assert set(service.enqueue_ready_runs(now=1187)) <= {wake_id}
+        current = restarted.get_job(job["job_id"])
+        assert current["next_run_at"] == 1240 and "coalesced_occurrences" not in current
+    else:
+        assert "coalesced_occurrences" not in restarted.get_job(job["job_id"])
+
+
 def test_deleted_waiting_requires_repeated_positive_absence(tmp_path, monkeypatch):
     from agent_py_agent.agent.scheduler import active_run_closeout
 
