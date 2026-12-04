@@ -1,5 +1,5 @@
 # LLM: B2 rtdb（Astra-2 A02）：tool_operations 的无损冷档是清单域 runtime 的一步。只读打开 runtime.db，沿 rowid 把
-#   已不再变化的行（终态、已结算、非待人工核对）原样（13 列，outcome_json 一字不改）连同外置正文写进按月封存的 JSONL
+#   已不再变化的行（终态、已结算、非待人工核对）原样（13 列，outcome_json 一字不改）连同外置正文写进按期间封存的 JSONL
 #   段；清单由主控单写，这里只返回新段、续点与域状态。仍可能变化的行（UNKNOWN、执行中、效果未知的失败）不进冷档：
 #   续点越过它，行号记进域状态的待补封存表（B2-RUNTIME-02），之后每片先复查这张表，结算了的补封存后移出。“续点之下、
 #   且不在待补表里”即已封存，热行删除只认这一口径。待补表以 retention_scan_slice_entries 封顶，满了就停在下一条
@@ -32,6 +32,7 @@ from ..common.nofollow_fs import (
     read_bytes_beneath,
     write_bytes_atomic_beneath,
 )
+from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..settings.defaults import default_config_int
 from .operations import OP_CANCELLED, OP_FAILED, OP_SUCCEEDED
 from .schema import runtime_db_identity, runtime_db_path
@@ -218,15 +219,21 @@ def _immutable(status, settled_at, outcome) -> bool:
     return not (isinstance(result, dict) and result.get("effect_outcome") == "unknown")
 
 
-# 函数用途: 按插入时间取 UTC 年月作封存段的期间目录；时间不可用时归到 1970-01。
-def _period(created_at) -> str:
+# 函数用途: 按创建时间选择 UTC 期间目录；旧直接入口保留月目录。
+def _period(created_at, cold_segment_period: str | None) -> str:
     try:
         stamp = float(created_at)
         if math.isfinite(stamp) and stamp >= 0:
-            return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m")
+            if cold_segment_period is None:
+                return datetime.fromtimestamp(stamp, UTC).strftime("%Y-%m")
+            day = cold_segment_bucket(cold_segment_period, stamp).split("-", 1)[1]
+            return f"{cold_segment_period}/{day}"
     except (TypeError, ValueError, OverflowError, OSError):
         pass
-    return "1970-01"
+    if cold_segment_period is None:
+        return "1970-01"
+    day = cold_segment_bucket(cold_segment_period, 0).split("-", 1)[1]
+    return f"{cold_segment_period}/{day}"
 
 
 # 类用途: 引用的外置正文此刻读不出或校验不符（未了结的封存义务），本片停在该行之前。
@@ -285,7 +292,7 @@ def _blob_record(owner_root: Path, ref: str) -> dict:
 
 
 def _prepare_segments(generation: str, groups: dict[str, list[tuple[int, bytes]]]) -> list:
-    """准备分月段字节。内容摘要让完整正文补封与先前的缺正文段各有独立路径。"""
+    """准备同期间段字节。内容摘要让完整正文补封与先前的缺正文段各有独立路径。"""
     tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
     segments = []
     for period, lines in sorted(groups.items()):
@@ -293,9 +300,9 @@ def _prepare_segments(generation: str, groups: dict[str, list[tuple[int, bytes]]
         first, end = lines[0][0], lines[-1][0]
         data = b"".join(line for _, line in lines)
         digest = hashlib.sha256(data).hexdigest()
-        parts = (*_ARCHIVE_PARTS, period, f"tool_operations-{tag}-{first}-{end}-{digest}.jsonl")
+        parts = (*_ARCHIVE_PARTS, *period.split("/"), f"tool_operations-{tag}-{first}-{end}-{digest}.jsonl")
         segment = {"relative_path": "/".join(parts), "sha256": digest, "bytes": len(data),
-                   "rows": len(lines), "period": period, "first_offset": first, "end_offset": end}
+                   "rows": len(lines), "period": parts[-2], "first_offset": first, "end_offset": end}
         segments.append((segment, data))
     return segments
 
@@ -330,12 +337,13 @@ def _missing_blobs_map(domain_state: object) -> dict[int, str] | None:
 
 
 # 函数用途: 把一行 tool_operations（含外置正文）编成冷档 JSONL 行，返回 (期间目录, 字节, 是否外置正文缺文件)。
-def _archive_line(owner_root: Path, rowid: int, payload: dict, ref) -> tuple[str, bytes, bool]:
+def _archive_line(owner_root: Path, rowid: int, payload: dict, ref,
+                  cold_segment_period: str | None) -> tuple[str, bytes, bool]:
     line = {"payload": payload, "source_offset": rowid}
     is_missing = False
     if ref:
         line["result_blob"], is_missing = _blob_record_with_status(owner_root, ref)
-    return _period(payload["created_at"]), (json.dumps(line, ensure_ascii=False, separators=(",", ":"))
+    return _period(payload["created_at"], cold_segment_period), (json.dumps(line, ensure_ascii=False, separators=(",", ":"))
                                              + "\n").encode("utf-8"), is_missing
 
 
@@ -347,6 +355,10 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                                   deadline: float, should_yield: Callable[[], bool]) -> dict:
     from .repository import RuntimeRepository
 
+    cold_segment_period = state.get("cold_segment_period")
+    cold_segment_max_bytes = state.get("cold_segment_max_bytes", 0)
+    if cold_segment_period not in (None, "day", "week"):
+        raise ValueError("cold_segment_period 必须为 day 或 week")
     owner_root = Path(owner_root)
     generation = runtime_archive_generation(owner_root)
     # B2 wave 2：旧库空闲重建换名后，经核验的连续性记录让新物理代接着旧代的续点与待补表，不重封已封存的行。
@@ -375,14 +387,23 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
     groups: dict[str, list[tuple[int, bytes]]] = {}
     backfill_groups: dict[str, list[tuple[int, bytes]]] = {}
 
+    def stop_requested() -> bool:
+        if should_yield():
+            receipt["yielded"] = True
+        return receipt["yielded"] or time.monotonic() >= deadline
+
     # 函数用途: 把一行编进本片分组并计入预算；正文不可用时返回 False（本片尚无进展则记错误），调用方停在该行之前。
     def take(rowid: int, payload: dict, ref, *, backfill: bool = False) -> bool:
         try:
-            period, encoded, is_missing = _archive_line(owner_root, rowid, payload, ref)
+            period, encoded, is_missing = _archive_line(owner_root, rowid, payload, ref, cold_segment_period)
         except _BodyUnavailable as exc:
             if not receipt["rows"]:
                 receipt["error"] = {"code": "RUNTIME_ARCHIVE_RESULT_BODY_UNAVAILABLE", "message": (
                     f"operation {payload['operation_id']} result body {ref} not archived: {exc}")}
+            return False
+        if (cold_segment_max_bytes and receipt["rows"]
+                and receipt["bytes"] + len(encoded) > cold_segment_max_bytes):
+            # 唯一不可拆的超长行可独立封存；不得与其它行合并越过片限。
             return False
         if backfill:
             if is_missing:
@@ -412,16 +433,16 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                      else "LEFT JOIN (SELECT NULL AS operation_id, NULL AS blob_ref) b ON 0")
         select = (f"SELECT t.rowid,{','.join('t.' + column for column in _COLUMNS)},b.blob_ref FROM tool_operations t "
                   f"{blob_join}")
-        stop = should_yield()
-        receipt["yielded"] = stop
-        stop = stop or time.monotonic() >= deadline
+        stop = stop_requested()
         if pending and not stop:
             # 先复查待补表：已结算的补封存并移出；行已不在热库的没有可封存的内容，同样移出；其余原样保留。
-            found = {row[0]: row for row in conn.execute(
-                f"{select} WHERE t.rowid IN ({','.join('?' for _ in pending)})", pending).fetchall()}
             kept = []
-            for rowid in pending:
-                row = found.get(rowid)
+            for index, rowid in enumerate(pending):
+                if stop or stop_requested():
+                    kept.extend(pending[index:])
+                    stop = True
+                    break
+                row = conn.execute(f"{select} WHERE t.rowid=?", (rowid,)).fetchone()
                 if row is None:
                     continue
                 payload = dict(zip(_COLUMNS, row[1:-1], strict=True))
@@ -436,16 +457,16 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
         query = f"{select} WHERE t.rowid>? AND t.rowid<=? ORDER BY t.rowid LIMIT ?"
         batch = max(1, min(max_rows, entries))
         while not stop and highwater < snapshot_end and receipt["rows"] < max_rows and receipt["bytes"] < max_bytes:
-            if should_yield():
-                receipt["yielded"] = True
-                break
-            if time.monotonic() >= deadline:
+            if stop_requested():
                 break
             # 一条回执可大于整片字节预算，逐行取数避免为首片预读整批大正文。
             found_row = False
             with closing(conn.execute(query, (highwater, snapshot_end, min(batch, max_rows - receipt["rows"])))) as rows:
                 for row in rows:
                     found_row = True
+                    if cold_segment_period is not None and time.monotonic() >= deadline:
+                        stop = True
+                        break
                     rowid, payload = row[0], dict(zip(_COLUMNS, row[1:-1], strict=True))
                     if not _immutable(payload["status"], payload["settled_at"], payload["outcome_json"]):
                         # 仍可能变化：不进冷档，续点越过它并记进待补表；表满了就像以前一样停在它之前。
@@ -474,11 +495,7 @@ def prepare_runtime_archive_slice(owner_root: Path, *, state: dict, max_rows: in
                 for rid in ready_rowids:
                     if receipt["rows"] >= max_rows or receipt["bytes"] >= max_bytes:
                         break
-                    if should_yield():
-                        receipt["yielded"] = True
-                        stop = True
-                        break
-                    if time.monotonic() >= deadline:
+                    if stop_requested():
                         stop = True
                         break
                     row = found_missing.get(rid)

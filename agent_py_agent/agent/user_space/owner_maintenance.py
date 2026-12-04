@@ -150,8 +150,7 @@ def _advance_cli_storage_migration(home: MyAgentHomePaths, *, now: float | None,
     try:
         for _ in storage_migration.DOMAIN_ORDER:
             receipt = storage_migration.run_storage_migration_slice(
-                Path(home.owner_home_dir), max_rows=budget["max_rows"], max_bytes=budget["max_bytes"],
-                slice_seconds=budget["slice_seconds"], cpu_budget=budget["cpu_budget"], now=now)
+                Path(home.owner_home_dir), **budget, now=now)
             if receipt.get("reason") == "busy" or receipt.get("rows") or receipt.get("segments"):
                 return
     except (ToolWriteContextUnavailable, BoundedCallExitUnconfirmedError):

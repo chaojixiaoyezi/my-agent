@@ -25,6 +25,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
+from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
 from .owner_quota import (
     OwnerQuotaChange,
@@ -461,14 +462,18 @@ def _unpublished_parts(segments: list, known: dict, generation: str) -> list:
 
 
 def materialize_retained_segments(owner_root: Path, result: dict, held: ExitStack, *, opened: list | None = None,
-                                  before_write: Callable[[list], None] | None = None) -> dict:
+                                  before_write: Callable[[list], None] | None = None,
+                                  cold_segment_max_bytes: int = 0,
+                                  known: dict[str, str] | None = None) -> dict:
     """准入全部可延后的副本。主控把锁持到合并源片、删除临时名之后，直接调用只持到段落盘。"""
     prepared = result.pop("retained_segments", ())
     if not prepared:
         return result
     start = result.pop("copy_start")
     generation = result["source_generation"]
-    open_paths = {(item["generation"], item["dir"]): item["path"] for item in (opened or ())}
+    fresh = _unpublished_parts([segment for segment, _ in prepared], known or {}, generation)
+    targets = dict(zip((item["relative_path"] for item in fresh),
+                       _stage_targets(opened or [], fresh, cold_segment_max_bytes), strict=True))
     changes = []
     size = 0
     for segment, data in prepared:
@@ -477,11 +482,10 @@ def materialize_retained_segments(owner_root: Path, result: dict, held: ExitStac
         size += len(data)
         if opened is None:
             changes.append(OwnerQuotaChange(source, len(data)))
-        else:
-            directory = relative.rsplit("/", 1)[0]
-            target = open_paths.setdefault((generation, directory), _open_name(relative))
+        elif relative in targets:
             # 源片经改名或追加后删除，锁内按两个实际文件的终态净差结算。
-            changes.extend((OwnerQuotaChange(source, None), OwnerQuotaChange(owner_root / target, len(data), append=True)))
+            target = owner_root / targets[relative]
+            changes.extend((OwnerQuotaChange(source, None), OwnerQuotaChange(target, len(data), append=True)))
     gate = owner_quota_enforcer_from_policy(owner_root)
     try:
         admission = held.enter_context(gate.admission(blocking=False))
@@ -558,7 +562,12 @@ def _merge_yield(observations: dict, deltas: dict, *, cpu_budget: float) -> None
 #   reason=busy；两个推进者从同一续点各跑一片会重复封段，并互相覆盖清单里的域记录。
 # 函数用途: 按预算推进一个 owner 的一片存储迁移，有实质变化时提交清单。
 def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
-                                cpu_budget: float, now: float | None = None) -> dict:
+                                cpu_budget: float, now: float | None = None,
+                                cold_segment_period: str | None = None, cold_segment_max_bytes: int = 0) -> dict:
+    if cold_segment_period not in (None, "day", "week"):
+        raise ValueError("cold_segment_period 必须为 day 或 week")
+    if type(cold_segment_max_bytes) is not int or cold_segment_max_bytes < 0:
+        raise ValueError("cold_segment_max_bytes 必须为非负整数")
     owner_root = Path(owner_root)
     with ExitStack() as held:
         try:
@@ -568,7 +577,9 @@ def run_storage_migration_slice(owner_root: Path, *, max_rows: int, max_bytes: i
             return {"domain": None, "yielded": False, "error": None, "segments": 0, "rows": 0, "complete": False,
                     "reason": "busy"}
         return _run_storage_migration_slice_locked(owner_root, max_rows=max_rows, max_bytes=max_bytes,
-                                                   slice_seconds=slice_seconds, cpu_budget=cpu_budget, now=now)
+                                                   slice_seconds=slice_seconds, cpu_budget=cpu_budget, now=now,
+                                                   cold_segment_period=cold_segment_period,
+                                                   cold_segment_max_bytes=cold_segment_max_bytes)
 
 
 # LLM: Gateway 线程与 CLI 维护入口共用同一份片预算：条数/字节/毫秒沿维护分片键，CPU 份额取 storage_migration_cpu_budget_percent；
@@ -581,7 +592,9 @@ def storage_migration_slice_budget(config: object) -> dict | None:
     return {"max_rows": max(1, int(getattr(config, "retention_scan_slice_entries", 1) or 1)),
             "max_bytes": max(1024, int(getattr(config, "retention_scan_slice_bytes", 1024) or 1024)),
             "slice_seconds": max(1, int(getattr(config, "retention_scan_slice_ms", DEFAULT_RETENTION_SCAN_SLICE_MS) or 1)) / 1000.0,
-            "cpu_budget": cpu_budget}
+            "cpu_budget": cpu_budget,
+            "cold_segment_period": getattr(config, "cold_segment_period", None),
+            "cold_segment_max_bytes": getattr(config, "cold_segment_max_bytes", 0)}
 
 
 # LLM: 持 owner 级推进锁时才进入（清单与检查点的唯一写者）。空闲片只看清单与检查点的文件身份和进程内小事实，不读整份清单。
@@ -590,7 +603,10 @@ def storage_migration_slice_budget(config: object) -> dict | None:
 #   随“数据量/字节预算 + 月份”增长，不随片数增长。暂存期间清单续点停在上一次发布处：保留期删除只认清单续点，暂存的行仍在热源里。
 # 函数用途: 推进本 owner 一片迁移，按需暂存进度或发布清单。
 def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_bytes: int, slice_seconds: float,
-                                        cpu_budget: float, now: float | None) -> dict:
+                                        cpu_budget: float, now: float | None,
+                                        cold_segment_period: str | None, cold_segment_max_bytes: int) -> dict:
+    if cold_segment_max_bytes:
+        max_bytes = min(max_bytes, cold_segment_max_bytes)
     key = str(owner_root)
     started_wall = time.monotonic()
     started_cpu = time.thread_time()
@@ -606,6 +622,8 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     # 检查点游标只在它基于当前清单修订写下时有效；清单之后又被改写（别的写者）时以清单游标为准。
     saved_cursor = checkpoint.get("cursor") if checkpoint.get("revision") == facts.get("revision") else None
     domain = _pick_domain((pending_cursor, saved_cursor, facts.get("cursor")))
+    calendar_period = cold_segment_period if domain in {"runtime", "scheduler"} else None
+    calendar_key = _utc_month(current) if calendar_period is None else cold_segment_bucket(calendar_period, current)
     signature = _source_signature(owner_root, domain)
     small = facts["domains"].get(domain) or {}
     saved = (checkpoint.get("domains") or {}).get(domain) or {}
@@ -623,7 +641,7 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
     if (covered_and_clean
             and not preimage_pending
             and not backfill_due
-            and not _catch_up_due(key, domain, signature, current, max_bytes, durable_baseline)):
+            and not _catch_up_due(key, domain, signature, calendar_key, max_bytes, durable_baseline)):
         # 已追平且尾部不足一片：新行仍在热源里（无损），本片不调用域入口、不封段、不读不写清单，也无需让步。
         retired, retire_error = 0, None
         if domain == "runtime" and not foreground_active():
@@ -708,7 +726,9 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
 
     def record_intents(parts: list, *, raw: bool = False) -> None:
         nonlocal adopting, checkpoint_identity
-        paths = _open_targets(opened, parts)
+        existing = {item["path"] for item in opened}
+        targets = _stage_targets(opened, parts, cold_segment_max_bytes)
+        paths = list(dict.fromkeys(path for path in targets if path not in existing))
         if raw:
             paths.extend(part["relative_path"] for part in parts)
         adopting = [{"domain": domain, "path": path, "seq": None} for path in paths]
@@ -718,7 +738,15 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                 **checkpoint, "unlink": _with_intents(checkpoint.get("unlink"), [*stale, *adopting])})
 
     try:
-        result = _checked_result(step(owner_root, state=effective, max_rows=max_rows, max_bytes=max_bytes,
+        step_state, step_max_bytes = effective, max_bytes
+        if cold_segment_period is not None or cold_segment_max_bytes:
+            # 配置只参与本片分段，_merge_progress 仍只采集原域续点与证据。
+            step_state = {**effective, "cold_segment_period": cold_segment_period,
+                          "cold_segment_max_bytes": cold_segment_max_bytes}
+            if domain == "runtime" and opened:
+                # 上一片超时只暂存了部分正文；补足这一片，而不是再读取整片后合并。
+                step_max_bytes = max(1, max_bytes - sum(item["bytes"] for item in opened))
+        result = _checked_result(step(owner_root, state=step_state, max_rows=max_rows, max_bytes=step_max_bytes,
                                       deadline=time.monotonic() + slice_seconds, should_yield=should_yield))
         known = {}
         if result.get("new_segments") or result.get("retained_segments"):
@@ -727,14 +755,20 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
             record_intents(_unpublished_parts(segments, known, result["source_generation"]), raw=True)
 
         with ExitStack() as publication:
-            result = materialize_retained_segments(owner_root, result, publication, opened=opened, before_write=before_write)
+            result = materialize_retained_segments(
+                owner_root, result, publication, opened=opened, before_write=before_write,
+                cold_segment_max_bytes=cold_segment_max_bytes, known=known,
+            )
             segments = [verify_segment(owner_root, item) for item in result.get("new_segments", [])]
             new_parts = _unpublished_parts(segments, known, result["source_generation"])
             progress = _merge_progress(effective, result)
             if not adopting:
                 record_intents(new_parts)
-            for part in new_parts:
-                opened = _stage_part(owner_root, opened, part)
+            targets = _stage_targets(opened, new_parts, cold_segment_max_bytes)
+            opened_by_path = {item["path"]: item for item in opened}
+            for staged_part in zip(new_parts, targets, strict=True):
+                _stage_part(owner_root, opened_by_path, staged_part)
+            opened = list(opened_by_path.values())
     except StorageMigrationError as exc:
         error = {"code": exc.code, "message": exc.message[:300], "at": current}
     except Exception as exc:
@@ -794,11 +828,12 @@ def _run_storage_migration_slice_locked(owner_root: Path, *, max_rows: int, max_
                 error = {"code": "STORAGE_MIGRATION_SLICE_FAILED", "message": f"{type(exc).__name__}: {exc}"[:300],
                          "at": current}
     caught_up = error is None and _covered(progress) and not reclaim_pending
+    period_field = "month" if calendar_period is None else "period"
     baseline = ({"signature": [None if part is None else list(part) for part in settled_signature],
-                 "month": _utc_month(current)} if caught_up else None)
+                 period_field: calendar_key} if caught_up else None)
     with _STATE_LOCK:
         if caught_up:
-            _CAUGHT_UP[(key, domain)] = (settled_signature, _utc_month(current))
+            _CAUGHT_UP[(key, domain)] = (settled_signature, calendar_key)
         else:
             _CAUGHT_UP.pop((key, domain), None)
     receipt = {"domain": domain, "yielded": stepped_yield, "error": None if error is None else error["code"],
@@ -902,11 +937,11 @@ def _pick_domain(candidates: tuple[object, ...]) -> str:
 
 
 # LLM: 追平后的域：主源（各域第一个文件）出现/消失、不可读、被替换（设备/inode 变）或截短立即推进（新代次）；否则尾部增长
-#   达一片字节预算或跨 UTC 月才推进。附属文件（运行库的 -wal）只计字节增长、缺失按 0：SQLite 在最后一个连接关闭时删掉
+#   达一片字节预算或跨配置的 UTC 期间才推进。附属文件（运行库的 -wal）只计字节增长、缺失按 0：SQLite 在最后一个连接关闭时删掉
 #   WAL、下次写入再建新 inode，前台连接空闲关闭的节拍会让它每轮来去一次，不能当作源被替换。
 #   本进程首次见到该域时推进一次以建立基准。以后若给这些热源加轮转/截短，必须先封存尾部再轮转。
 # 函数用途: 判断已追平的域是否到了再推进的时候。
-def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold_bytes: int,
+def _catch_up_due(key: str, domain: str, signature: tuple, calendar_key: str, threshold_bytes: int,
                   durable: object = None) -> bool:
     with _STATE_LOCK:
         baseline = _CAUGHT_UP.get((key, domain))
@@ -914,8 +949,8 @@ def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold
         baseline = _durable_baseline(durable)
     if baseline is None:
         return True
-    caught_signature, month = baseline
-    if month != _utc_month(now) or len(caught_signature) != len(signature):
+    caught_signature, period = baseline
+    if period != calendar_key or len(caught_signature) != len(signature):
         return True
     primary_before, primary_after = caught_signature[0], signature[0]
     if not _stat_identity(primary_before) or not _stat_identity(primary_after):
@@ -928,19 +963,19 @@ def _catch_up_due(key: str, domain: str, signature: tuple, now: float, threshold
     return growth >= threshold_bytes
 
 
-# 函数用途: 读出域记录里落盘的追平基准（源签名与 UTC 月份）；缺失或格式不对时返回 None（按到期处理）。
+# 函数用途: 读取 UTC 期间追平基准，既有月基准仍可回读。
 def _durable_baseline(record: object) -> tuple | None:
     if not isinstance(record, dict):
         return None
-    signature, month = record.get("signature"), record.get("month")
-    if not isinstance(signature, list) or not isinstance(month, str):
+    signature, period = record.get("signature"), record.get("period", record.get("month"))
+    if not isinstance(signature, list) or not isinstance(period, str):
         return None
     parts = []
     for part in signature:
         if part is not None and not isinstance(part, list):
             return None
         parts.append(None if part is None else tuple(part))
-    return tuple(parts), month
+    return tuple(parts), period
 
 
 # 函数用途: 判断源签名的一项是否是完整的 (设备, inode, 大小, 修改时间) 记录（缺失或不可读时不是）。
@@ -1228,35 +1263,34 @@ def _owner_file(owner_root: Path, relative: str) -> Path:
 #   然后删掉小段：崩溃时多出的字节在下次追加或封存时截掉，小段已删而检查点未记时域入口从原续点重新封出同一区间。检查点只记长度、
 #   行数、各段长度与摘要链，不随段数膨胀。
 # 函数用途: 把本片一个已核验的新段并入对应的打开段，返回更新后的打开段列表。
-def _stage_part(owner_root: Path, opened: list[dict], part: dict) -> list[dict]:
-    directory = part["relative_path"].rsplit("/", 1)[0]
-    for index, item in enumerate(opened):
-        if item.get("generation") == part["source_generation"] and item.get("dir") == directory:
-            return [*opened[:index], _append_part(owner_root, item, part), *opened[index + 1:]]
-    relative = _open_name(part["relative_path"])
+def _stage_part(owner_root: Path, opened: dict[str, dict], planned_part: tuple[dict, str]) -> None:
+    part, relative = planned_part
+    item = opened.get(relative)
+    if item is not None:
+        opened[relative] = _append_part(owner_root, item, part)
+        return
     target = _owner_file(owner_root, relative)
     os.replace(_owner_file(owner_root, part["relative_path"]), target)
     _fsync_directory(target.parent)
-    return [*opened, {"generation": part["source_generation"], "dir": directory, "path": relative,
-                      "bytes": part["bytes"], "rows": part["rows"], "lengths": [part["bytes"]],
-                      "chain": _chain("", part["sha256"]), "period": part.get("period"),
-                      "first_offset": part.get("first_offset"), "end_offset": part.get("end_offset")}]
+    opened[relative] = {"generation": part["source_generation"], "dir": relative.rsplit("/", 1)[0], "path": relative,
+                        "bytes": part["bytes"], "rows": part["rows"], "lengths": [part["bytes"]],
+                        "chain": _chain("", part["sha256"]), "period": part.get("period"),
+                        "first_offset": part.get("first_offset"), "end_offset": part.get("end_offset")}
 
 
-# 函数用途: 返回以某段开头的打开段的相对路径（段名加“.c”）。
-def _open_name(relative: str) -> str:
-    return f"{relative.removesuffix('.jsonl')}.c.jsonl"
-
-
-# 函数用途: 返回本片新段里将新开打开段（同代同目录尚无打开段）的那些打开段路径。
-def _open_targets(opened: list[dict], parts: list[dict]) -> list[str]:
-    keys = {(item.get("generation"), item.get("dir")) for item in opened}
+def _stage_targets(opened: list[dict], parts: list[dict], max_segment_bytes: int) -> list[str]:
+    """同一计划用于配额、崩溃清理意图和暂存，超限时旋转到新段。"""
+    latest = {(item["generation"], item["dir"]): (item["path"], item["bytes"]) for item in opened}
     targets = []
     for part in parts:
-        directory = part["relative_path"].rsplit("/", 1)[0]
-        if (part["source_generation"], directory) not in keys:
-            keys.add((part["source_generation"], directory))
-            targets.append(_open_name(part["relative_path"]))
+        relative = part["relative_path"]
+        key = (part["source_generation"], relative.rsplit("/", 1)[0])
+        target, used = latest.get(key, ("", 0))
+        if not target or (max_segment_bytes and used + part["bytes"] > max_segment_bytes):
+            # 原始段可能只含一行且单行超上限，独立留段，避免因截断丢档。
+            target, used = f"{relative.removesuffix('.jsonl')}.c.jsonl", 0
+        latest[key] = (target, used + part["bytes"])
+        targets.append(target)
     return targets
 
 
@@ -1602,7 +1636,9 @@ def _retire_runtime_slice(owner_root: Path, key: str, checkpoint: dict, policy, 
     failure: str | None = None
     for item in (manifest["domains"].get("runtime") or {}).get("sealed_segments", []):
         parts = tuple(str(item.get("relative_path") or "").split("/"))
-        if (len(parts) != len(RETIRE_ARCHIVE_PARTS) + 2 or parts[:len(RETIRE_ARCHIVE_PARTS)] != RETIRE_ARCHIVE_PARTS
+        layout = parts[len(RETIRE_ARCHIVE_PARTS):-2]
+        if (parts[:len(RETIRE_ARCHIVE_PARTS)] != RETIRE_ARCHIVE_PARTS or layout not in ((), ("day",), ("week",))
+                or len(parts) < len(RETIRE_ARCHIVE_PARTS) + 2
                 or not _DATE_PART.fullmatch(parts[-2]) or item["relative_path"] in held_paths):
             continue
         try:

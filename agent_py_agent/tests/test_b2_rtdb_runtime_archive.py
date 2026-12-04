@@ -416,3 +416,41 @@ def test_unsettled_row_in_the_middle_no_longer_holds_retention_behind_it(owner):
     assert set(counts) == set(source) and set(counts.values()) == {1}
     expected = {**source, "op-0003": settled}
     assert all(line["payload"] == expected[line["payload"]["operation_id"]] for line in lines)
+
+
+@pytest.mark.parametrize("period, bucket", [("day", "2023-11-14"), ("week", "2023-11-13")])
+def test_runtime_migration_configured_calendar_and_size_rotation(owner, monkeypatch, period, bucket):
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space import storage_migration
+
+    home, conn = owner
+    for index in range(4):
+        _tool(conn, index, created=1_700_000_000.0, outcome=json.dumps({"result": {"output": "x" * 450}}))
+    conn.commit()
+    source = _source(conn)
+    config = AgentConfig(
+        cold_segment_period=period, cold_segment_max_bytes=1200, retention_scan_slice_entries=1,
+        retention_scan_slice_bytes=16_384, retention_scan_slice_ms=500, storage_migration_cpu_budget_percent=100,
+    )
+    budget = storage_migration.storage_migration_slice_budget(config)
+    monkeypatch.setattr(storage_migration, "DOMAIN_ORDER", ("runtime",))
+    for _ in range(12):
+        result = storage_migration.run_storage_migration_slice(home.owner_home_dir, **budget)
+        assert result["error"] is None
+        if result["complete"]:
+            break
+    else:
+        pytest.fail("配置后的运行域封存未追平")
+
+    view = archive.load_runtime_archive_view(home.owner_home_dir)
+    assert view is not None and view.manifest_error is None and view.highwater == 4
+    assert len(view.segments) > 1
+    archived = {}
+    for segment in view.segments:
+        assert f"/archive/{period}/{bucket}/" in segment["relative_path"]
+        assert segment["period"] == bucket and segment["bytes"] <= 1200
+        proof, error, _ = archive.verify_runtime_segment(home.owner_home_dir, segment)
+        assert proof is not None and error is None
+        archived.update(proof.members)
+    assert sorted(archived.values()) == sorted(source)
+    assert _source(conn) == source
