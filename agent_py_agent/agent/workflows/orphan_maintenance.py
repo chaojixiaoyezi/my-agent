@@ -20,7 +20,8 @@ _LOGGER = logging.getLogger(__name__)
 
 BUSINESS_ORPHAN_AFTER_DAYS = 30
 BUSINESS_MAINTENANCE_MAX_ROWS = 128
-_COMPLETED_OPERATION_LIMIT = 128  # 保留最近已完成的工作流维护幂等回执。
+# 保留最近已完成的工作流维护幂等回执数量上限。
+_COMPLETED_OPERATION_LIMIT_COUNT = 128
 _PARTS = ('data', 'workflow_maintenance.json')
 
 
@@ -45,13 +46,13 @@ def _receipt_completion_time(receipt):
 
 def _save(store, value):
     operations = value['operations']
-    if len(operations) > _COMPLETED_OPERATION_LIMIT:
+    if len(operations) > _COMPLETED_OPERATION_LIMIT_COUNT:
         active_identity = (value['inflight'] or {}).get('identity')
         completed = [identity for identity in operations if identity != active_identity]
-        if len(completed) > _COMPLETED_OPERATION_LIMIT:
+        if len(completed) > _COMPLETED_OPERATION_LIMIT_COUNT:
             # 旧回执与同一时刻完成的回执沿账本原有写入顺序排名。
             completed.sort(key=lambda identity: _receipt_completion_time(operations[identity]))
-            keep = set(completed[-_COMPLETED_OPERATION_LIMIT:])
+            keep = set(completed[-_COMPLETED_OPERATION_LIMIT_COUNT:])
             keep.add(active_identity)
             value['operations'] = {identity: receipt for identity, receipt in operations.items() if identity in keep}
     write_text_atomic_beneath(store.owner_home, _PARTS,

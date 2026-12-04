@@ -14636,12 +14636,12 @@
       "description": ""
     },
     {
-      "name": "_COMPLETED_OPERATION_LIMIT",
+      "name": "_COMPLETED_OPERATION_LIMIT_COUNT",
       "file": "agent_py_agent/agent/workflows/orphan_maintenance.py",
       "value": 128,
-      "unit": "",
+      "unit": "个",
       "category": "比例阈值",
-      "description": ""
+      "description": "保留最近已完成的工作流维护幂等回执数量上限。"
     },
     {
       "name": "_MAX_OPEN_CURSORS",
