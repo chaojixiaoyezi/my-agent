@@ -1676,6 +1676,7 @@ class GatewayReplyDeliveryWorker(
         self._state_lock = threading.Lock()
         self._run_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._initial_controls: list[PendingGatewayReply] = []
         # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
         self._due_after: tuple[float, float, str] | None = None
         self._loop_error_last = ""
@@ -1735,7 +1736,7 @@ class GatewayReplyDeliveryWorker(
 
     # LLM: Maintenance runs after delivery under the existing worker lock; failures never change delivered count.
     # 函数用途: 投递完成后顺手跑一片共享维护，组合入口同样生效。
-    def run_once(self, *, initial_controls: list[PendingGatewayReply] | None = None) -> int:
+    def run_once(self) -> int:
         """Poll and deliver each currently ready record once. Useful for deterministic tests too."""
         if not self._run_lock.acquire(blocking=False):
             return 0
@@ -1744,6 +1745,9 @@ class GatewayReplyDeliveryWorker(
             self.store.maintain_pending()
             records, self._due_after = self.store.due_page(now, after=self._due_after)
             self._sync_hub_subscriptions(records)
+            initial_controls = None
+            if threading.current_thread() is self._thread and self._poll_interval > _INITIAL_CONTROL_REPOLL_SECONDS:
+                initial_controls = self._initial_controls
             delivered = self._process_ready_records(records, now, initial_controls=initial_controls)
             try:
                 self.store.maintain_sent_receipts(now=now)
@@ -1936,11 +1940,10 @@ class GatewayReplyDeliveryWorker(
                 #   KeyboardInterrupt/SystemExit 等 BaseException 同样穿过本兜底。BlockingIOError 不放行：
                 #   本项目用它表示“锁正忙”（json_io 非阻塞锁、目录锁），是临时状态——放行会让一次锁冲突
                 #   就永久停掉投递线程，所以按普通单轮异常记录（限频）后下一轮再试。
-                initial_controls: list[PendingGatewayReply] = []
+                initial_controls = self._initial_controls
+                initial_controls.clear()
                 try:
-                    self.run_once(initial_controls=(
-                        initial_controls if self._poll_interval > _INITIAL_CONTROL_REPOLL_SECONDS else None
-                    ))
+                    self.run_once()
                 except InterruptedError:
                     raise
                 except Exception as exc:  # noqa: BLE001 投递线程必须活着，异常只记录不上抛
