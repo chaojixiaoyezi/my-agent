@@ -5,10 +5,10 @@
   还原后与原结果逐字段相同。
 - 受管结算：blob 在写事务之外落盘，结算事务登记引用；查询原操作与重放都还原原结果，handler 不重跑。
 - blob 缺失或损坏：返回结构化占位，ok 与副作用事实不变，重放仍不重跑 handler。
-- blob 在写入与结算提交之间被删：结算事务在写锁内补写，提交后的回执一定指向在盘的 blob；
+- blob 在写入与结算提交之间被删：结算持段锁补写，再在写事务登记引用；
   blob 写不进时照旧内联，结算结果不变。
 - 瘦身、删除行、人工核对改写结果时同事务撤引用并记入待回收队列；人工核对 abandoned（仍是 UNKNOWN）保留引用。
-- 清扫只在写事务里删：先清队列，只删无引用、入队与 mtime 都过了宽限期的 blob；目录分片轮转兜住从未登记的孤儿；
+- 清扫时在 runtime 写事务外复核并删旧副本：引用、入队和 mtime 依原宽限期判断，已校验合包后才能删旧正文；
   引用表缺失的存量库一个都不删。runtime_history 车道只在 blob 目录存在时加这一步。
 - 业务读方读到外置行时照常投影；宿主路径策略把 blob 目录列为业务聚合，模型文件工具不能直接读。
 - outcome_json 的 p99 行大小不超过阈值。
@@ -100,15 +100,47 @@ def _generation_metadata(conn):
         "('schema_generation', 'tool_result_blob_generation_owner', 'tool_result_blob_prior_schema_generation')"))
 
 
-def _blob_path(home, ref):
+def _legacy_path(home, ref):
     digest = ref.removeprefix("sha256:")
     return Path(home).joinpath(*blobs._parts(digest))
 
 
-def _written(home, text):
+def _packed_location(home, ref):
+    digest = ref.removeprefix("sha256:")
+    root = blobs.tool_result_blob_root(home) / "segments"
+    with closing(sqlite3.connect((root / "index.sqlite3").as_uri() + "?mode=ro", uri=True)) as index:
+        segment, offset, last_use = index.execute(
+            "SELECT segment, offset, last_use FROM blobs JOIN segments USING(segment) WHERE sha256=?", (digest,),
+        ).fetchone()
+    return root / segment, offset, last_use
+
+
+def _read_body(home, ref):
+    return blobs.read_tool_result_body(home, ref.removeprefix("sha256:"))
+
+
+def _legacy_written(home, text):
     _, blob = blobs.externalize_tool_result({"output": text}, min_chars=1)
-    blobs.write_tool_result_blob(home, blob)
+    path = _legacy_path(home, blob.ref)
+    path.parent.mkdir(parents=True, exist_ok=True)
+    path.write_bytes(blob.data)
     return blob
+
+
+def _discover_legacy(home, *bodies):
+    # 发现阶段先校验并合包。即使旧文件 mtime 很新，也单独验证清扫的保留与延期规则。
+    discovered_at = time.time() - 60 * DAY
+    for _ in range(100):
+        facts = blobs.compact_legacy_tool_result_blobs_slice(home, now=discovered_at)
+        assert "error" not in facts, facts
+        if facts["complete"]:
+            break
+    else:
+        pytest.fail("旧副本发现未完成")
+    for blob in bodies:
+        assert blobs.read_packed(home, blob.digest) == blob.data
+        # 复用段内正文延长段本身的寿命，便于独立观察旧副本的队列和轮转行为。
+        blobs.write_tool_result_blob(home, blob)
 
 
 def _age(home, blob, seconds):
@@ -133,13 +165,14 @@ def test_small_results_stay_inline_and_large_ones_round_trip(tmp_path):
     # 已外置的结果不会再外置一次。
     assert blobs.externalize_tool_result(slim, min_chars=1) == (slim, None)
     blobs.write_tool_result_blob(tmp_path, blob)
-    path = _blob_path(tmp_path, receipt["ref"])
-    assert path.read_bytes() == blob.data and path.stat().st_mode & 0o077 == 0
+    path, offset, last_use = _packed_location(tmp_path, receipt["ref"])
+    original = path.read_bytes()
+    assert original[offset:] == blob.data and path.stat().st_mode & 0o077 == 0
     assert blobs.rehydrate_tool_result(slim, tmp_path) == large
-    # 同内容再写只续宽限期（mtime），不重写。
-    os.utime(path, (1, 1))
+    # 同内容再写只续索引保留期，正文位置和段字节不变。
     blobs.write_tool_result_blob(tmp_path, blob)
-    assert path.stat().st_mtime > 1 and path.read_bytes() == blob.data
+    same_path, same_offset, refreshed = _packed_location(tmp_path, receipt["ref"])
+    assert same_path == path and same_offset == offset and refreshed > last_use and path.read_bytes() == original
 
 
 @pytest.mark.parametrize("generation", [None, "0", "1"])
@@ -163,7 +196,7 @@ def test_managed_settle_externalizes_large_results_and_replays_them(tmp_path, ge
     assert len(raw) < 4_000
     receipt = json.loads(raw)["result"]["externalized"]
     assert _refs(repo) == ({"op-big": receipt["ref"]}, {})
-    assert _blob_path(repo.db_path.parent, receipt["ref"]).is_file()
+    assert _read_body(repo.db_path.parent, receipt["ref"]) is not None
     reader = ManagedOperationStore(RuntimeRepository(repo.db_path, read_only=True))
     record = reader.get_tool_operation(owner_id="owner-a", run_id="run-a", operation_id="op-big")
     assert record.result["output"] == BIG and "externalized" not in record.result
@@ -187,7 +220,8 @@ def test_adopts_legacy_tool_result_blobs_from_the_original_reference(tmp_path, e
     outcome = _outcome(repo, "op-existing-blob")
     refs = _refs(repo)
 
-    # 模拟已经写入 blob、但尚未发布围栏的库，保留原结果及引用。
+    # 将段展开为旧版的散文件，模拟已写入正文和引用但尚未发布围栏的库。
+    _switch_to_legacy(repo.db_path.parent, refs[0]["op-existing-blob"])
     with closing(sqlite3.connect(repo.db_path)) as conn, conn:
         conn.executemany("DELETE FROM metadata WHERE key=?", [(key,) for key in _generation_metadata(conn)])
         if entry == "migrate_schema":
@@ -228,13 +262,26 @@ def test_blob_generation_and_reference_roll_back_together(tmp_path):
     assert _refs(repo) == ({}, {})
 
 
-@pytest.mark.parametrize("damage", ["missing", "corrupt"])
-def test_a_missing_or_corrupt_blob_replays_a_placeholder_without_rerunning(tmp_path, damage):
+def _switch_to_legacy(home, ref):
+    path = _legacy_path(home, ref)
+    segment, _, _ = _packed_location(home, ref)
+    assert blobs.unpack_segments_to_legacy(home)["restored"] == 1
+    segment.unlink()
+    (segment.parent / "index.sqlite3").unlink()
+    return path
+
+
+@pytest.mark.parametrize(("layout", "damage", "reason"), [
+    ("legacy", "missing", "missing"), ("legacy", "corrupt", "corrupt"),
+    ("pack", "missing", "corrupt"), ("pack", "corrupt", "corrupt"),
+])
+def test_a_missing_or_corrupt_blob_replays_a_placeholder_without_rerunning(tmp_path, layout, damage, reason):
     repo, store, attempt = _chain(tmp_path)
     assert execute_tool_operation(_request(store, attempt, "op-big", _big)).ok
     slim = json.loads(_outcome(repo, "op-big"))["result"]
     receipt = slim["externalized"]
-    path = _blob_path(repo.db_path.parent, receipt["ref"])
+    home, ref = repo.db_path.parent, receipt["ref"]
+    path = _switch_to_legacy(home, ref) if layout == "legacy" else _packed_location(home, ref)[0]
     if damage == "missing":
         path.unlink()
     else:
@@ -244,11 +291,11 @@ def test_a_missing_or_corrupt_blob_replays_a_placeholder_without_rerunning(tmp_p
     assert record.status == "succeeded" and record.result["ok"] is True
     assert {key: record.result.get(key) for key in facts} == {key: slim.get(key) for key in facts}
     assert record.result["result_envelope"] == {"externalized_unavailable": {
-        "reason": damage, "ref": receipt["ref"], "bytes": receipt["bytes"]}}
+        "reason": reason, "ref": receipt["ref"], "bytes": receipt["bytes"]}}
     assert record.result["output"].endswith(BIG[:blobs.TOOL_RESULT_PREVIEW_CHARS])
     assert record.result["externalized"] == receipt
     replay = execute_tool_operation(_request(store, attempt, "op-big", _unexpected))
-    assert replay.ok and replay.handler_executed is False and damage in replay.output
+    assert replay.ok and replay.handler_executed is False and reason in replay.output
 
 
 def test_settle_rewrites_a_blob_removed_before_the_commit(tmp_path, monkeypatch):
@@ -257,12 +304,12 @@ def test_settle_rewrites_a_blob_removed_before_the_commit(tmp_path, monkeypatch)
     def write_then_lose(owner_home, blob):
         blobs.write_tool_result_blob(owner_home, blob)
         # 清扫或外部删除落在写入与结算提交之间。
-        Path(owner_home).joinpath(*blobs._parts(blob.digest)).unlink()
+        _packed_location(Path(owner_home), blob.ref)[0].unlink()
 
     monkeypatch.setattr(managed, "write_tool_result_blob", write_then_lose)
     assert execute_tool_operation(_request(store, attempt, "op-big", _big)).ok
     receipt = json.loads(_outcome(repo, "op-big"))["result"]["externalized"]
-    assert _blob_path(repo.db_path.parent, receipt["ref"]).is_file()
+    assert _read_body(repo.db_path.parent, receipt["ref"]) is not None
     record = store.get_tool_operation(owner_id="owner-a", run_id="run-a", operation_id="op-big")
     assert record.result["output"] == BIG
 
@@ -317,7 +364,7 @@ def test_slimming_and_retirement_queue_the_blob_for_sweeping(tmp_path):
     assert _refs(repo)[0] == {}
     assert set(_refs(repo)[1]) == {refs["op-slim"], refs["op-retire"]}
     # 引用撤了，blob 仍在盘上，等清扫按宽限期回收。
-    assert all(_blob_path(repo.db_path.parent, ref).is_file() for ref in refs.values())
+    assert all(_read_body(repo.db_path.parent, ref) is not None for ref in refs.values())
 
 
 def _isolated_pending_operation(repo, operation_id, text):
@@ -364,20 +411,19 @@ def test_manual_verification_releases_the_reference_unless_the_operation_stays_u
 
 
 def _sweep(conn, home, *, cursor=0, max_files=100):
-    conn.execute("BEGIN IMMEDIATE")
-    try:
-        return blobs.sweep_tool_result_blobs(conn, home, cursor=cursor, max_files=max_files, now=time.time())
-    finally:
-        conn.commit()
+    result = blobs.sweep_tool_result_blobs(conn, home, cursor=cursor, max_files=max_files, now=time.time())
+    assert not conn.in_transaction
+    return result
 
 
 def test_sweep_deletes_only_unreferenced_blobs_past_the_grace_period(tmp_path):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     home, grace = tmp_path, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS
-    referenced, queued, reused, fresh_queue, requeued = (_written(home, name * 9) for name in "abcde")
-    stray_old, stray_new = _written(home, "f" * 9), _written(home, "g" * 9)
+    referenced, queued, reused, fresh_queue, requeued = (_legacy_written(home, name * 9) for name in "abcde")
+    stray_old, stray_new = _legacy_written(home, "f" * 9), _legacy_written(home, "g" * 9)
     for blob in (referenced, queued, fresh_queue, requeued, stray_old):
         _age(home, blob, grace + 60)
+    _discover_legacy(home, referenced, queued, reused, fresh_queue, requeued, stray_old, stray_new)
     with repo.transaction() as conn:
         for operation_id, blob in (("op-ref", referenced), ("op-requeued", requeued)):
             blobs.commit_tool_result_blob(conn, home, operation_id, blob)
@@ -391,7 +437,7 @@ def test_sweep_deletes_only_unreferenced_blobs_past_the_grace_period(tmp_path):
     finally:
         conn.close()
     present = {blob.ref for blob in (referenced, queued, reused, fresh_queue, requeued, stray_old, stray_new)
-               if _blob_path(home, blob.ref).is_file()}
+               if _legacy_path(home, blob.ref).is_file()}
     # 过期孤儿（队列里的与从未登记的）被删；有引用、mtime 新（刚被复用）、入队未满宽限期的都留下。
     assert present == {referenced.ref, reused.ref, fresh_queue.ref, requeued.ref, stray_new.ref}
     assert deleted == 2 and released == len(queued.data) + len(stray_old.data)
@@ -403,9 +449,10 @@ def test_sweep_deletes_only_unreferenced_blobs_past_the_grace_period(tmp_path):
 def test_sweep_is_bounded_and_drains_the_queue_before_rotating(tmp_path):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     home, grace = tmp_path, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS
-    queued = [_written(home, f"q{index}" * 9) for index in range(5)]
+    queued = [_legacy_written(home, f"q{index}" * 9) for index in range(5)]
     for blob in queued:
         _age(home, blob, grace + 60)
+    _discover_legacy(home, *queued)
     with repo.transaction() as conn:
         conn.executemany("INSERT INTO tool_operation_result_blob_orphans(blob_ref, orphaned_at) VALUES(?,?)",
                          [(blob.ref, time.time() - grace - 60 + index) for index, blob in enumerate(queued)])
@@ -418,7 +465,7 @@ def test_sweep_is_bounded_and_drains_the_queue_before_rotating(tmp_path):
         assert (cursor, complete, deleted) == (8, True, 2) and items >= 2
     finally:
         conn.close()
-    assert not any(_blob_path(home, blob.ref).exists() for blob in queued)
+    assert not any(_legacy_path(home, blob.ref).exists() for blob in queued)
 
 
 # 双轨审查 D-P1-4：一批孤儿在宽限期内被复用刷新了 mtime（复用方崩溃、没提交引用），入队时刻却还是旧的；
@@ -426,12 +473,13 @@ def test_sweep_is_bounded_and_drains_the_queue_before_rotating(tmp_path):
 def test_refreshed_orphans_leave_the_head_of_the_queue(tmp_path):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     home, grace = tmp_path, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS
-    refreshed = [_written(home, f"r{index}" * 9) for index in range(4)]
-    expired = [_written(home, f"x{index}" * 9) for index in range(3)]
+    refreshed = [_legacy_written(home, f"r{index}" * 9) for index in range(4)]
+    expired = [_legacy_written(home, f"x{index}" * 9) for index in range(3)]
     for blob in refreshed:
         _age(home, blob, 60)
     for blob in expired:
         _age(home, blob, grace + 60)
+    _discover_legacy(home, *refreshed, *expired)
     now = time.time()
     with repo.transaction() as conn:
         conn.executemany("INSERT INTO tool_operation_result_blob_orphans(blob_ref, orphaned_at) VALUES(?,?)",
@@ -445,8 +493,8 @@ def test_refreshed_orphans_leave_the_head_of_the_queue(tmp_path):
     finally:
         conn.close()
     # 刷新过的留在盘上与队列里，入队时刻顺延到 mtime；真正过期的第二片全部删掉，队列清空、分片游标前进。
-    assert all(_blob_path(home, blob.ref).is_file() for blob in refreshed)
-    assert not any(_blob_path(home, blob.ref).exists() for blob in expired)
+    assert all(_legacy_path(home, blob.ref).is_file() for blob in refreshed)
+    assert not any(_legacy_path(home, blob.ref).exists() for blob in expired)
     assert set(queue) == {blob.ref for blob in refreshed}
     assert all(queue[blob.ref] >= now - grace for blob in refreshed)
     assert second[1] is True and second[0] == first[0] + 1
@@ -454,11 +502,12 @@ def test_refreshed_orphans_leave_the_head_of_the_queue(tmp_path):
 
 def test_the_sweep_step_deletes_without_holding_runtime_db_write_lock(tmp_path, monkeypatch):
     repo = RuntimeRepository(tmp_path / "runtime.db")
-    stray = _written(tmp_path, "h" * 9)
+    stray = _legacy_written(tmp_path, "h" * 9)
     _age(tmp_path, stray, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 60)
+    _discover_legacy(tmp_path, stray)
     original, probes = blobs._unlink_stale, []
 
-    def probe(home, digest, cutoff):
+    def probe(home, digest, cutoff, **kwargs):
         other = sqlite3.connect(repo.db_path, timeout=0)
         try:
             other.execute("BEGIN IMMEDIATE")
@@ -466,7 +515,7 @@ def test_the_sweep_step_deletes_without_holding_runtime_db_write_lock(tmp_path, 
         finally:
             other.close()
         probes.append(digest)
-        return original(home, digest, cutoff)
+        return original(home, digest, cutoff, **kwargs)
 
     monkeypatch.setattr(blobs, "_unlink_stale", probe)
     conn = sqlite3.connect(repo.db_path)
@@ -480,18 +529,18 @@ def test_the_sweep_step_deletes_without_holding_runtime_db_write_lock(tmp_path, 
     finally:
         conn.close()
     assert probes == [stray.digest] and result["deleted_result_blobs"] == 1
-    assert not _blob_path(tmp_path, stray.ref).exists()
+    assert not _legacy_path(tmp_path, stray.ref).exists()
 
 
 def test_databases_without_the_reference_table_never_delete_blobs(tmp_path):
-    stray = _written(tmp_path, "i" * 9)
+    stray = _legacy_written(tmp_path, "i" * 9)
     _age(tmp_path, stray, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 60)
     with sqlite3.connect(tmp_path / "legacy.db") as conn:
         conn.execute("CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT)")
         blobs.forget_tool_result_blobs(conn, ("op",))
         assert _sweep(conn, tmp_path, cursor=int(stray.digest[:2], 16)) == (
             int(stray.digest[:2], 16), True, 0, 0, 0)
-    assert _blob_path(tmp_path, stray.ref).is_file()
+    assert _legacy_path(tmp_path, stray.ref).is_file()
 
 
 def _lane(home, now):
@@ -506,15 +555,16 @@ def test_the_runtime_history_lane_sweeps_only_when_the_blob_directory_exists(tmp
     RuntimeRepository(home.owner_home_dir / "runtime.db")
     receipt = retention.maintain_runtime_history_lane(_lane(home, time.time()))
     assert "deleted_result_blobs" not in receipt and "tool_result_blobs" not in receipt["cursor"]
-    stray = _written(home.owner_home_dir, "j" * 9)
+    stray = _legacy_written(home.owner_home_dir, "j" * 9)
     _age(home.owner_home_dir, stray, blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 60)
+    _discover_legacy(home.owner_home_dir, stray)
     with sqlite3.connect(home.owner_home_dir / "runtime.db") as conn:
         conn.execute("INSERT INTO metadata(key,value) VALUES('history_retention_cursor:tool_result_blobs', ?)",
                      (str(int(stray.digest[:2], 16)),))
     receipt = retention.maintain_runtime_history_lane(_lane(home, time.time()))
     assert receipt["deleted_result_blobs"] == 1
     assert receipt["cursor"]["tool_result_blobs"] == int(stray.digest[:2], 16) + 1
-    assert not _blob_path(home.owner_home_dir, stray.ref).exists()
+    assert not _legacy_path(home.owner_home_dir, stray.ref).exists()
 
 
 def test_business_readers_rehydrate_externalized_operations(background_http):

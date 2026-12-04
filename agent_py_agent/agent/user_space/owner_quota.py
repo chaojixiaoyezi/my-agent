@@ -3,13 +3,11 @@
 from __future__ import annotations
 
 import base64
-import ctypes
 import hashlib
 import json
 import math
 import os
 import stat
-import sys
 import time
 import uuid
 import zlib
@@ -23,6 +21,18 @@ from pathlib import Path
 from threading import RLock
 
 from ..common import cache_capacity
+from ..common.bounded_walk import (
+    DIRECTORY_BUFFER_BYTES as _QUOTA_DIR_BUFFER_BYTES,
+)
+from ..common.bounded_walk import (
+    _DirectoryStream as _QuotaDirectoryStream,  # noqa: F401
+)
+from ..common.bounded_walk import (
+    _safe_dir_lseek,
+)
+from ..common.bounded_walk import (
+    checkpoint_scandir as _quota_scandir,
+)
 from ..common.cancellation import ToolCancelled, cancellation_requested
 from ..common.json_io import JsonObjectReadReport, locked_json_path, read_json_object_report
 from ..common.nofollow_fs import (
@@ -141,11 +151,9 @@ _QUOTA_FINITE_ROOTS: OrderedDict = OrderedDict()
 _QUOTA_FINITE_ROOTS_LOCK = RLock()
 _QUOTA_HASH_MASK = (1 << 64) - 1
 # 原生目录读取缓冲固定32KiB；未消费记录随prep持久化，不在重启时重新枚举。
-_QUOTA_DIR_BUFFER_BYTES = 32768
 # 仅传递同次前台生成器的观察容器，不携带权限或跨调用缓存。
 _QUOTA_SNAPSHOT_STATE = ContextVar('quota_snapshot_state', default=None)
 # 进程内只绑定一次的libc目录读取函数，不含任何owner状态。
-_QUOTA_DIRENT_READER: list = []
 
 
 # LLM: 原配额写者在owner锁内解释append字节，不预先读取大小，保持批量写原子准入语义。
@@ -2473,15 +2481,6 @@ def _valid_quota_prep_cursor(prep):
     return True
 
 
-# LLM: 安全读取或设置目录FD的内核偏移，不支持目录seek时回退到0且不抛异常。
-# 函数用途: 为大目录跨缓存淘汰恢复提供有界内核目录块定位。
-def _safe_dir_lseek(fd, pos, whence):
-    try:
-        return max(0, int(os.lseek(fd, pos, whence)))
-    except OSError:
-        return 0
-
-
 # LLM: 只恢复闲置未超期、同root身份及同写revision的完整游标；旧格式缺部分统计须重扫，不猜累计值。
 #   本轮开始后新出现的预留只能是准入后崩溃的孤儿，其落盘差额未并入游标，必须从头重扫。
 #   目录表必须是本行格式：旧格式行不能接着累加本格式摘要；正在扫描的目录行须恰好覆盖续点所在路径上的各级目录，
@@ -2560,101 +2559,6 @@ def _resumable_quota_cursor(root, ledger):
             or names_bytes > _QUOTA_MAX_PERSISTED_NAME_BYTES):
         return None
     return cursor if _quota_root_matches(root, cursor) else None
-
-
-# LLM: 只读POSIX目录流的公开dirent64布局，不访问CPython对象内存；未消费缓冲可持久化，避免冷恢复重放。
-# 类用途: 在64位Linux/macOS上提供等同scandir的惰性名称枚举及准确逐项偏移。
-class _QuotaDirectoryStream:
-    def __init__(self, descriptor):
-        self.descriptor = descriptor
-        self.pending = b''
-        self.operation = _quota_dirent_reader()
-        self.buffer = ctypes.create_string_buffer(_QUOTA_DIR_BUFFER_BYTES)
-
-    def __enter__(self):
-        return self
-
-    def __exit__(self, exc_type=None, exc=None, traceback=None):
-        return False
-
-    def __iter__(self):
-        return self
-
-    def checkpoint(self):
-        return {'pending': base64.b64encode(self.pending).decode('ascii'),
-                'offset': _safe_dir_lseek(self.descriptor, 0, os.SEEK_CUR)}
-
-    def restore(self, pending):
-        self.pending = base64.b64decode(pending, validate=True)
-
-    def __next__(self):
-        while True:
-            if not self.pending:
-                args = [self.descriptor, self.buffer, len(self.buffer)]
-                if sys.platform == 'darwin':
-                    base = ctypes.c_longlong()
-                    args.append(ctypes.byref(base))
-                count = self.operation(*args)
-                if count < 0:
-                    error = ctypes.get_errno()
-                    raise OSError(error, os.strerror(error))
-                if not count:
-                    raise StopIteration
-                self.pending = ctypes.string_at(self.buffer, count)
-            # 仅解析已复制且有界的字节串，不解引用dirent或CPython对象内存。
-            name_offset = 21 if sys.platform == 'darwin' else 19
-            type_offset = 20 if sys.platform == 'darwin' else 18
-            record_length = int.from_bytes(self.pending[16:18], sys.byteorder)
-            if not name_offset < record_length <= len(self.pending):
-                raise OwnerQuotaUnavailable('invalid quota directory record')
-            record, self.pending = self.pending[:record_length], self.pending[record_length:]
-            raw = record[name_offset:]
-            if b'\x00' not in raw:
-                raise OwnerQuotaUnavailable('unterminated quota directory name')
-            name = os.fsdecode(raw.split(b'\x00', 1)[0])
-            if name in ('.', '..'):
-                continue
-            return _QuotaDirectoryEntry(name, record[type_offset], self.descriptor)
-
-
-# LLM: 每次新建CDLL都会重建函数指针类，成本与读一个小目录相当；进程内只绑定一次libc目录读取入口。
-# 函数用途: 返回已设好参数类型的getdirentries/getdents64函数。
-def _quota_dirent_reader():
-    if not _QUOTA_DIRENT_READER:
-        operation = getattr(ctypes.CDLL(None, use_errno=True),
-                            '__getdirentries64' if sys.platform == 'darwin' else 'getdents64')
-        argument_types = [ctypes.c_int, ctypes.c_void_p, ctypes.c_size_t]
-        if sys.platform == 'darwin':
-            argument_types.append(ctypes.POINTER(ctypes.c_longlong))
-        operation.argtypes = argument_types
-        operation.restype = ctypes.c_ssize_t
-        _QUOTA_DIRENT_READER.append(operation)
-    return _QUOTA_DIRENT_READER[0]
-
-
-# LLM: d_type未知时才做nofollow stat；不持有新FD，不跟随符号链接。
-# 类用途: 为排序准备暴露目录项名称和目录判定。
-@dataclass
-class _QuotaDirectoryEntry:
-    name: str
-    kind: int
-    descriptor: int
-
-    def is_dir(self, *, follow_symlinks=False):
-        if follow_symlinks or self.kind == 0:
-            return stat.S_ISDIR(os.stat(self.name, dir_fd=self.descriptor, follow_symlinks=follow_symlinks).st_mode)
-        return self.kind == 4
-
-
-# LLM: 仅已知64位dirent64平台使用逐项内核续点；其它平台保留scandir的有界块重放协议。
-# 函数用途: 打开真实惰性目录枚举器，不在预算门外做列表化。
-def _quota_scandir(descriptor):
-    if ctypes.sizeof(ctypes.c_void_p) == 8 and sys.platform in ('darwin', 'linux'):
-        try:
-            return _QuotaDirectoryStream(descriptor)
-        except AttributeError:
-            pass
-    return os.scandir(descriptor)
 
 
 # LLM: 单遍在进程内保留最多65536项/4MiB的最小名称窗口，热续扫一遍枚举即覆盖大平铺目录；溢出也缓存，耗尽窗口后再枚举。

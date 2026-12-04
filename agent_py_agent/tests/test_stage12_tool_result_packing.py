@@ -12,7 +12,6 @@ import pytest
 
 from agent_py_agent.agent.runtime_db import runtime_archive as archive
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
-from agent_py_agent.agent.runtime_db import tool_result_segments as segments
 
 DAY = 86400
 COUNT = 512
@@ -33,7 +32,7 @@ def body(i):
 
 
 def legacy_path(home, blob):
-    return home.joinpath(*segments.legacy_parts(blob.digest))
+    return home.joinpath(*blobs.legacy_parts(blob.digest))
 
 
 def legacy_batch():
@@ -93,10 +92,10 @@ def test_new_legacy_grace_and_reversible_unpack(home, grace):
             import msvcrt
             msvcrt.locking(active.fileno(), msvcrt.LK_NBLCK, 1)
         else:
-            segments.fcntl.flock(active, segments.fcntl.LOCK_EX)
+            blobs.fcntl.flock(active, blobs.fcntl.LOCK_EX)
         first = cycle(home, instant - 8 * DAY, 7 * DAY)
         assert first["packed"] == COUNT and first["unlinked"] == 0
-        assert all(segments.read_packed(home, blob.digest) == blob.data for _, _, blob in old)
+        assert all(blobs.read_packed(home, blob.digest) == blob.data for _, _, blob in old)
         assert all(legacy_path(home, blob).read_bytes() == blob.data for _, _, blob in old)
         assert cycle(home, instant - DAY - 1, 7 * DAY)["unlinked"] == 0
         if grace:
@@ -164,7 +163,7 @@ def test_sweep_stops_at_live_refs_and_concurrent_reuse(home):
 
         for _ in range(6):
             sweep(then)
-        assert all(segments.read_packed(home, blob.digest) == blob.data for blob in (one, two, three))
+        assert all(blobs.read_packed(home, blob.digest) == blob.data for blob in (one, two, three))
         with runtime:
             runtime.execute("DELETE FROM tool_operation_result_blobs")
         after = then + 2 * DAY
@@ -174,7 +173,7 @@ def test_sweep_stops_at_live_refs_and_concurrent_reuse(home):
             runtime.execute("INSERT INTO tool_operation_result_blobs VALUES('reuse',?,?)", (one.ref, len(one.data)))
         for _ in range(6):
             sweep(after)
-        assert segments.read_packed(home, one.digest) == one.data
+        assert blobs.read_packed(home, one.digest) == one.data
         runtime.execute("DELETE FROM tool_operation_result_blobs")
         runtime.commit()
         released = sum(sweep(after + 2 * DAY)[4] for _ in range(6))
@@ -230,9 +229,9 @@ def test_existing_segment_starts_legacy_grace_at_discovery_and_survives_sweep(ho
         for _ in range(3):
             blobs.sweep_tool_result_blobs(runtime, home, cursor=int(blob.digest[:2], 16), max_files=16,
                                          now=start + 6 * DAY)
-        assert path.read_bytes() == blob.data and segments.read_packed(home, blob.digest) == blob.data
+        assert path.read_bytes() == blob.data and blobs.read_packed(home, blob.digest) == blob.data
         blobs.sweep_tool_result_blobs(runtime, home, cursor=shard, max_files=16, now=start + 7 * DAY)
-    assert not path.exists() and segments.read_packed(home, blob.digest) == blob.data
+    assert not path.exists() and blobs.read_packed(home, blob.digest) == blob.data
 
 
 @pytest.mark.parametrize(("delete_day", "live_grace"), [(30, 30 * DAY), (8, 0)])
@@ -270,4 +269,4 @@ def test_sweep_uses_live_legacy_grace(home, delete_day, live_grace):
             assert sweep(start + delete_day * DAY - 1, live_grace)[3] == 0
         assert sweep(start + delete_day * DAY, live_grace)[3] == 2
     assert all(not legacy_path(home, blob).exists() for blob in (queued, scanned))
-    assert all(segments.read_packed(home, blob.digest) == blob.data for blob in (queued, scanned))
+    assert all(blobs.read_packed(home, blob.digest) == blob.data for blob in (queued, scanned))

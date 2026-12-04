@@ -8,7 +8,7 @@ import json
 import os
 import sqlite3
 import time
-from contextlib import contextmanager
+from contextlib import closing, contextmanager
 from types import SimpleNamespace
 
 import pytest
@@ -760,22 +760,21 @@ def test_finish_tool_operation_does_not_burn_30s_in_mark_settle_failure_under_pe
 
 
 # ---------------------------------------------------------------------------
-# 3. sweep_tool_result_blobs does NOT hold BEGIN IMMEDIATE across listdir/lstat/unlink
+# 3. sweep_tool_result_blobs 扫描分片和删除旧副本时不持 runtime 写事务
 # ---------------------------------------------------------------------------
 
 
 def test_sweep_tool_result_blobs_performs_fs_io_outside_begin_immediate(tmp_path, monkeypatch):
-    repo = RuntimeRepository(tmp_path / "runtime.db")
-    _, orphaned_blob = blobs.externalize_tool_result({"output": "orphan-" * 500}, min_chars=1)
-    _, stray_blob = blobs.externalize_tool_result({"output": "stray-" * 500}, min_chars=1)
-    assert orphaned_blob is not None and stray_blob is not None
-    blobs.write_tool_result_blob(tmp_path, orphaned_blob)
-    blobs.write_tool_result_blob(tmp_path, stray_blob)
+    from agent_py_agent.tests.test_s2_5_tool_result_blobs import _discover_legacy, _legacy_written
 
+    repo = RuntimeRepository(tmp_path / "runtime.db")
+    orphaned_blob = _legacy_written(tmp_path, "orphan-" * 500)
+    stray_blob = _legacy_written(tmp_path, "stray-" * 500)
     old_stamp = time.time() - blobs.TOOL_RESULT_BLOB_GRACE_SECONDS - 120
-    for b in (orphaned_blob, stray_blob):
-        path = tmp_path.joinpath(*blobs._parts(b.digest))
+    for blob in (orphaned_blob, stray_blob):
+        path = tmp_path.joinpath(*blobs._parts(blob.digest))
         os.utime(path, (old_stamp, old_stamp))
+    _discover_legacy(tmp_path, orphaned_blob, stray_blob)
 
     with repo.transaction() as conn:
         conn.execute(
@@ -783,23 +782,20 @@ def test_sweep_tool_result_blobs_performs_fs_io_outside_begin_immediate(tmp_path
             (orphaned_blob.ref, old_stamp),
         )
 
-    probe_states = []
-    real_listdir = blobs.os.listdir
-    real_lstat = blobs.os.lstat
-    real_unlink = blobs.os.unlink
+    probe_states = set()
 
-    def assert_no_write_lock(op_name):
-        other = sqlite3.connect(repo.db_path, timeout=0)
-        try:
-            other.execute("BEGIN IMMEDIATE")
-            other.rollback()
-        finally:
-            other.close()
-        probe_states.append(op_name)
+    def probe(name, call):
+        def wrapped(*args, **kwargs):
+            with closing(sqlite3.connect(repo.db_path, timeout=0)) as other:
+                other.execute("BEGIN IMMEDIATE")
+                other.rollback()
+            probe_states.add(name)
+            return call(*args, **kwargs)
 
-    monkeypatch.setattr(blobs.os, "listdir", lambda p: (assert_no_write_lock("listdir"), real_listdir(p))[1])
-    monkeypatch.setattr(blobs.os, "lstat", lambda p: (assert_no_write_lock("lstat"), real_lstat(p))[1])
-    monkeypatch.setattr(blobs.os, "unlink", lambda p: (assert_no_write_lock("unlink"), real_unlink(p))[1])
+        return wrapped
+
+    for name in ("directory_page", "_open_read", "_unlink_checked"):
+        monkeypatch.setattr(blobs, name, probe(name, getattr(blobs, name)))
 
     conn = sqlite3.connect(repo.db_path)
     try:
@@ -815,9 +811,7 @@ def test_sweep_tool_result_blobs_performs_fs_io_outside_begin_immediate(tmp_path
     finally:
         conn.close()
 
-    assert "listdir" in probe_states
-    assert "lstat" in probe_states
-    assert "unlink" in probe_states
+    assert probe_states == {"directory_page", "_open_read", "_unlink_checked"}
     assert deleted == 2 and released > 0
     assert complete is True and items >= 2
     assert remaining == []
