@@ -26,6 +26,10 @@ from agent_py_agent.cli.restore_runtime_archive import restore_runtime_archive_s
 
 @pytest.fixture
 def published(tmp_path, monkeypatch):
+    return _publish(tmp_path, monkeypatch)[:4]
+
+
+def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_supplement=False):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     (tmp_path / "retention.json").write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
     chains = [repo.record_run_creation(owner_id="owner", run_id="run-0"),
@@ -48,6 +52,9 @@ def published(tmp_path, monkeypatch):
             )
             if idx == 1:
                 commit_tool_result_blob(conn, tmp_path, op_id, blob, shard_locked=True)
+    blob_path = tmp_path / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json"
+    if with_supplement:
+        blob_path.unlink()
     monkeypatch.setattr(storage_migration, "DOMAIN_ORDER", ("runtime",))
     for _ in range(3):
         receipt = storage_migration.run_storage_migration_slice(
@@ -58,6 +65,29 @@ def published(tmp_path, monkeypatch):
             break
     view = runtime_archive.load_runtime_archive_view(tmp_path)
     assert view is not None and len(view.segments) == 1 and view.segments[0]["rows"] == 2
+    segment = view.segments[0]
+    supplementary = None
+    if with_supplement:
+        original = [json.loads(line) for line in (tmp_path / segment["relative_path"]).read_bytes().splitlines()]
+        assert original[1]["result_blob"] == {"ref": blob.ref, "missing": True}
+        if changed_before_supplement:
+            with repo.transaction() as conn:
+                conn.execute("UPDATE tool_operations SET updated_at=3 WHERE operation_id='op-1'")
+        write_tool_result_blob(tmp_path, blob)
+        for _ in range(5):
+            result = storage_migration.run_storage_migration_slice(
+                tmp_path, max_rows=50, max_bytes=2 << 20, slice_seconds=5, cpu_budget=1, cold_segment_period="week",
+            )
+            assert result.get("error") is None
+            updated = runtime_archive.load_runtime_archive_view(tmp_path)
+            if updated is not None and len(updated.segments) == 2:
+                supplementary = next(item for item in updated.segments if item["relative_path"] != segment["relative_path"])
+                break
+        assert supplementary is not None and supplementary["rows"] == 1
+        backfilled = json.loads((tmp_path / supplementary["relative_path"]).read_bytes())
+        assert backfilled["source_offset"] == original[1]["source_offset"]
+        assert backfilled["result_blob"]["ref"] == blob.ref and "text" in backfilled["result_blob"]
+        assert (backfilled["payload"] == original[1]["payload"]) is not changed_before_supplement
     fingerprint = tool_operation_request_fingerprint("fixture", "", "", "", "")
     with repo.transaction() as conn:
         conn.execute(
@@ -67,8 +97,8 @@ def published(tmp_path, monkeypatch):
         )
         conn.execute("DELETE FROM tool_operation_result_blobs")
         conn.execute("DELETE FROM tool_operations")
-    (tmp_path / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json").unlink()
-    return repo, chains, view.segments[0], original_body
+    blob_path.unlink()
+    return repo, chains, segment, original_body, supplementary
 
 
 def _run(repo, segment, **overrides):
@@ -298,3 +328,39 @@ def test_retry_keeps_conflict_for_value_type_or_invalid_duplicate_key(published,
     receipt = _run(repo, segment, apply=True)
     assert receipt["error_code"] == "ARCHIVE_RESTORE_OPERATION_CONFLICT"
     assert _operations(repo)[1][2] == changed
+
+
+def test_native_supplement_provides_missing_body_for_atomic_whole_primary(tmp_path, monkeypatch):
+    repo, _, primary, original_body, supplement = _publish(tmp_path, monkeypatch, with_supplement=True)
+    args = {"supplement_relative_path": supplement["relative_path"], "supplement_sha256": supplement["sha256"]}
+    missing = _run(repo, primary, apply=True)
+    assert missing["error_code"] == "ARCHIVE_RESTORE_BLOB_MISSING"
+    over_budget = _run(repo, primary, apply=True, max_rows=2, **args)
+    assert over_budget["error_code"] == "ARCHIVE_RESTORE_SEGMENT_OVER_BUDGET"
+    combined_bytes = storage_migration.manifest_path(tmp_path).stat().st_size + primary["bytes"] + supplement["bytes"]
+    over_bytes = _run(repo, primary, apply=True, max_bytes=combined_bytes - 1, **args)
+    assert over_bytes["error_code"] == "ARCHIVE_RESTORE_SEGMENT_OVER_BUDGET"
+    wrong_digest = _run(repo, primary, apply=True, **{**args, "supplement_sha256": "f" * 64})
+    assert wrong_digest["error_code"] == "ARCHIVE_RESTORE_UNREVIEWED_SEGMENT"
+    assert _operations(repo) == []
+
+    receipt = _run(repo, primary, apply=True, max_bytes=combined_bytes, max_rows=3, **args)
+    assert receipt["state"] == "segment_restored" and receipt["missing_rows"] == 2
+    assert receipt["supplement_rows_reviewed"] == receipt["supplement_rows_used"] == 1
+    assert receipt["supplement_sha256"] == supplement["sha256"]
+    operations = _operations(repo)
+    assert [(rowid, op) for rowid, op, _ in operations] == [(1, "op-0"), (2, "op-1")]
+    assert json.loads(operations[1][2])["result"] == original_body
+    repeat = _run(repo, primary, apply=True, **args)
+    assert repeat["state"] == "segment_restored" and repeat["missing_rows"] == 0
+    assert _operations(repo) == operations
+
+
+def test_native_supplement_with_changed_row_never_restores_earlier_primary_row(tmp_path, monkeypatch):
+    repo, _, primary, _, supplement = _publish(
+        tmp_path, monkeypatch, with_supplement=True, changed_before_supplement=True,
+    )
+    result = _run(repo, primary, apply=True,
+                  supplement_relative_path=supplement["relative_path"], supplement_sha256=supplement["sha256"])
+    assert result["error_code"] == "ARCHIVE_RESTORE_SUPPLEMENT_CONFLICT"
+    assert _operations(repo) == []

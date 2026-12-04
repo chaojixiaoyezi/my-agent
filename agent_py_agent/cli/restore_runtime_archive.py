@@ -59,7 +59,7 @@ def _expired(deadline: float) -> None:
         raise _Refused("ARCHIVE_RESTORE_BUDGET_EXHAUSTED", "提高本段预算后重试。")
 
 
-def _catalog(home, relative, digest, max_bytes, max_rows, generation):
+def _catalog(home, reviewed, max_bytes, max_rows, generation):
     descriptor = open_readonly_file_beneath(home, _MANIFEST_PARTS)
     with os.fdopen(descriptor, "rb") as handle:
         identity = _file_identity(os.fstat(handle.fileno()))
@@ -68,7 +68,7 @@ def _catalog(home, relative, digest, max_bytes, max_rows, generation):
         raw = handle.read(identity[2] + 1)
         if _file_identity(os.fstat(handle.fileno())) != identity or len(raw) != identity[2]:
             raise _Refused("ARCHIVE_RESTORE_MANIFEST_CHANGED", "冻结原库与清单写端后重新核验本段。")
-    manifest = json.loads(raw)
+    manifest = load_strict_json(raw)
     domains = manifest.get("domains") if isinstance(manifest, dict) else None
     runtime = domains.get("runtime") if isinstance(domains, dict) else None
     if not isinstance(runtime, dict) or manifest.get("schema") != _MANIFEST_SCHEMA:
@@ -79,30 +79,37 @@ def _catalog(home, relative, digest, max_bytes, max_rows, generation):
     catalog = runtime.get("sealed_segments")
     if not isinstance(catalog, list):
         raise _Refused("ARCHIVE_RESTORE_MANIFEST_INVALID", "检查原运行库已发布封存段目录。")
-    matches = [entry for entry in catalog if isinstance(entry, dict) and entry.get("relative_path") == relative]
-    if len(matches) != 1 or matches[0].get("sha256") != digest:
-        raise _Refused("ARCHIVE_RESTORE_UNREVIEWED_SEGMENT", "用已发布清单重新核对所选段路径和审核 SHA-256。")
-    entry = matches[0]
-    segment_gen = entry.get("source_generation")
-    if segment_gen is not None and segment_gen != generation and not runtime_archive_continues(home, segment_gen, generation):
-        raise _Refused("ARCHIVE_RESTORE_GENERATION_MISMATCH", "选用当前代或有已验证单跳连续性的封存段。")
-    first, last, frontier = entry.get("first_offset"), entry.get("end_offset"), runtime.get("source_highwater")
-    size, rows = entry.get("bytes"), entry.get("rows")
-    snapshot_end = runtime.get("snapshot_end")
-    if (not all(type(value) is int for value in (first, last, frontier, snapshot_end, size, rows))
-            or not (0 < first <= last <= frontier <= snapshot_end <= sys.maxsize
-                    and 0 < rows <= last - first + 1 and size > 0)):
-        raise _Refused("ARCHIVE_RESTORE_COVERAGE_INVALID", "检查该段的条数、大小和原发布水位，保留源数据。")
-    if size + len(raw) > max_bytes or rows > max_rows:
-        raise _Refused("ARCHIVE_RESTORE_SEGMENT_OVER_BUDGET", "提高本段行数或合计字节预算后重试。")
+    entries = []
+    byte_total, row_total = len(raw), 0
+    for relative, digest in reviewed:
+        matches = [entry for entry in catalog if isinstance(entry, dict) and entry.get("relative_path") == relative]
+        if len(matches) != 1 or matches[0].get("sha256") != digest:
+            raise _Refused("ARCHIVE_RESTORE_UNREVIEWED_SEGMENT", "用已发布清单重新核对所选段路径和审核 SHA-256。")
+        entry = matches[0]
+        segment_gen = entry.get("source_generation")
+        if segment_gen is not None and segment_gen != generation and not runtime_archive_continues(
+                home, segment_gen, generation):
+            raise _Refused("ARCHIVE_RESTORE_GENERATION_MISMATCH", "选用当前代或有已验证单跳连续性的封存段。")
+        first, last, frontier = entry.get("first_offset"), entry.get("end_offset"), runtime.get("source_highwater")
+        size, rows = entry.get("bytes"), entry.get("rows")
+        snapshot_end = runtime.get("snapshot_end")
+        if (not all(type(value) is int for value in (first, last, frontier, snapshot_end, size, rows))
+                or not (0 < first <= last <= frontier <= snapshot_end <= sys.maxsize
+                        and 0 < rows <= last - first + 1 and size > 0)):
+            raise _Refused("ARCHIVE_RESTORE_COVERAGE_INVALID", "检查该段的条数、大小和原发布水位，保留源数据。")
+        byte_total += size
+        row_total += rows
+        if byte_total > max_bytes or row_total > max_rows:
+            raise _Refused("ARCHIVE_RESTORE_SEGMENT_OVER_BUDGET", "提高全部审核段的合计行数或字节预算后重试。")
+        entries.append(entry)
     state = runtime.get("domain_state")
     pending = [] if state is None else _pending_rowids(state)
     if pending is None:
         raise _Refused("ARCHIVE_RESTORE_COVERAGE_INVALID", "核对原清单的待封存记录。")
-    return entry, identity, frozenset(pending)
+    return entries, identity, frozenset(pending)
 
 
-def _legacy_outcome(operation: dict, record: dict) -> str:
+def _legacy_outcome(operation: dict, record: dict, *, allow_missing: bool) -> str | None:
     outcome_raw = operation["outcome_json"]
     if not isinstance(outcome_raw, str) or not _immutable(operation["status"], operation["settled_at"], outcome_raw):
         raise _Refused("ARCHIVE_RESTORE_NONTERMINAL", "核对段中操作终态及结算证据。")
@@ -117,7 +124,11 @@ def _legacy_outcome(operation: dict, record: dict) -> str:
     ext, body = result["externalized"], record.get("result_blob")
     if (not isinstance(ext, dict) or ext.get("schema") != TOOL_RESULT_BLOB_SCHEMA
             or not isinstance(body, dict) or ext.get("ref") != body.get("ref") or body.get("missing") is True):
-        raise _Refused("ARCHIVE_RESTORE_BLOB_MISSING", "查找同一操作的完整补封版本并单独审核其摘要。")
+        if (allow_missing and isinstance(ext, dict) and ext.get("schema") == TOOL_RESULT_BLOB_SCHEMA
+                and isinstance(ext.get("ref"), str) and re.fullmatch(r"sha256:[0-9a-f]{64}", ext["ref"])
+                and body == {"ref": ext["ref"], "missing": True} and body["missing"] is True):
+            return None
+        raise _Refused("ARCHIVE_RESTORE_BLOB_MISSING", "核对后用 --supplement-segment 和 --supplement-sha256 显式提供完整补封段。")
     if isinstance(body.get("text"), str):
         body_bytes = body["text"].encode("utf-8")
     elif isinstance(body.get("base64"), str):
@@ -137,7 +148,7 @@ def _legacy_outcome(operation: dict, record: dict) -> str:
     return json.dumps(outcome, ensure_ascii=False, separators=(",", ":"))
 
 
-def _read_segment(home, entry, pending, deadline):
+def _read_segment(home, entry, pending, deadline, *, allow_missing=False):
     from ..agent.user_space.storage_migration import verify_segment
 
     rows = []
@@ -146,7 +157,7 @@ def _read_segment(home, entry, pending, deadline):
 
     def consume(raw):
         _expired(deadline)
-        record = json.loads(raw)
+        record = load_strict_json(raw)
         operation = record.get("payload") if isinstance(record, dict) else None
         offset = record.get("source_offset") if isinstance(record, dict) else None
         if (not isinstance(operation, dict) or set(operation) != set(_COLUMNS)
@@ -168,7 +179,7 @@ def _read_segment(home, entry, pending, deadline):
             raise _Refused("ARCHIVE_RESTORE_DUPLICATE_OPERATION", "核对封存段内重复操作，保留现场。")
         operation_ids.add(operation["operation_id"])
         offsets.add(offset)
-        rows.append((offset, operation, _legacy_outcome(operation, record)))
+        rows.append((offset, operation, _legacy_outcome(operation, record, allow_missing=allow_missing)))
 
     result = verify_segment(home, entry, on_line=consume, max_bytes=entry["bytes"], deadline=deadline)
     if not result.get("complete", True):
@@ -178,6 +189,26 @@ def _read_segment(home, entry, pending, deadline):
     if len(rows) != entry["rows"] or min(offsets) != entry["first_offset"] or max(offsets) != entry["end_offset"]:
         raise _Refused("ARCHIVE_RESTORE_COVERAGE_INVALID", "原段内容和登记行号范围不一致，请检查原清单。")
     return rows, tuple(result["file_identity"])
+
+
+def _use_supplement(primary, supplement, deadline):
+    complete = {offset: (operation, outcome) for offset, operation, outcome in supplement}
+    used = 0
+    rows = []
+    for offset, operation, outcome in primary:
+        _expired(deadline)
+        if outcome is None:
+            matching = complete.get(offset)
+            if matching is None:
+                raise _Refused("ARCHIVE_RESTORE_SUPPLEMENT_INCOMPLETE", "补封段必须覆盖主段内全部缺正文的原行。")
+            if matching[0] != operation:
+                raise _Refused("ARCHIVE_RESTORE_SUPPLEMENT_CONFLICT", "补封行的原编号、行号或完整原回执与主段不同。")
+            outcome = matching[1]
+            used += 1
+        rows.append((offset, operation, outcome))
+    if not used:
+        raise _Refused("ARCHIVE_RESTORE_SUPPLEMENT_UNUSED", "主段没有需要补封的正文，请只提交主段。")
+    return rows, used
 
 
 def _verify_parents(conn, run, parent, task_run, confirmed, cap, deadline):
@@ -264,25 +295,34 @@ def _candidate(conn, offset, operation, legacy_outcome, confirmed, max_rows, dea
 
 def restore_runtime_archive_segment(owner_home: Path, *, relative_path: str, sha256: str,
                                     max_bytes: int, max_rows: int, max_seconds: float,
-                                    apply: bool = False) -> dict:
+                                    apply: bool = False, supplement_relative_path: str | None = None,
+                                    supplement_sha256: str | None = None) -> dict:
     """验证或原子补回一个已发布段的原始行号，不修改现有操作、墓碑和库代次。"""
     from ..agent.user_space.storage_migration import _RUNNER_LOCK_PARTS, StorageMigrationError
 
     result = {"scope": "runtime_archive_segment", "state": "refused", "effect_outcome": "not_started"}
     committing = False
+    supplement_proof = {}
     try:
         if (type(max_bytes) is not int or not 0 < max_bytes <= sys.maxsize
                 or type(max_rows) is not int or not 0 < max_rows <= sys.maxsize
                 or type(max_seconds) not in (int, float)
                 or not math.isfinite(max_seconds) or max_seconds <= 0 or type(apply) is not bool):
             raise _Refused("ARCHIVE_RESTORE_BUDGET_INVALID", "传入有限的正数字节、行数和秒数预算。")
-        if not isinstance(relative_path, str) or not isinstance(sha256, str):
-            raise _Refused("ARCHIVE_RESTORE_SEGMENT_INVALID", "段路径与 SHA-256 必须使用字符串。")
-        relative = Path(relative_path)
-        if ("\x00" in relative_path or tuple(relative.parts[:len(_ARCHIVE_PARTS)]) != _ARCHIVE_PARTS
-                or ".." in relative.parts or relative.as_posix() != relative_path
-                or relative.suffix != ".jsonl" or not re.fullmatch(r"[0-9a-f]{64}", sha256)):
-            raise _Refused("ARCHIVE_RESTORE_SEGMENT_INVALID", "传入原清单中的运行段相对路径与 64 位小写 SHA-256。")
+        reviewed = [(relative_path, sha256)]
+        if supplement_relative_path is not None or supplement_sha256 is not None:
+            if (not isinstance(supplement_relative_path, str) or not isinstance(supplement_sha256, str)
+                    or supplement_relative_path == relative_path):
+                raise _Refused("ARCHIVE_RESTORE_SUPPLEMENT_INVALID", "补封段须同时提供相对路径和摘要，且须与主段不同。")
+            reviewed.append((supplement_relative_path, supplement_sha256))
+        for name, digest in reviewed:
+            if not isinstance(name, str) or not isinstance(digest, str):
+                raise _Refused("ARCHIVE_RESTORE_SEGMENT_INVALID", "段路径与 SHA-256 必须使用字符串。")
+            relative = Path(name)
+            if ("\x00" in name or tuple(relative.parts[:len(_ARCHIVE_PARTS)]) != _ARCHIVE_PARTS
+                    or ".." in relative.parts or relative.as_posix() != name
+                    or relative.suffix != ".jsonl" or not re.fullmatch(r"[0-9a-f]{64}", digest)):
+                raise _Refused("ARCHIVE_RESTORE_SEGMENT_INVALID", "传入原清单中的运行段相对路径与 64 位小写 SHA-256。")
         deadline = time.monotonic() + max_seconds
         home = Path(os.path.abspath(owner_home))
         code, hint = _verify_owner_home(home)
@@ -302,8 +342,15 @@ def restore_runtime_archive_segment(owner_home: Path, *, relative_path: str, sha
             _expired(deadline)
             if generation != runtime_archive_generation(home):
                 raise _Refused("ARCHIVE_RESTORE_GENERATION_MISMATCH", "原库身份已变化，请重新审阅离线副本。")
-            entry, manifest_id, pending = _catalog(home, relative_path, sha256, max_bytes, max_rows, generation)
-            rows, segment_id = _read_segment(home, entry, pending, deadline)
+            entries, manifest_id, pending = _catalog(home, reviewed, max_bytes, max_rows, generation)
+            rows, segment_id = _read_segment(home, entries[0], pending, deadline, allow_missing=len(entries) == 2)
+            segment_ids = [(relative_path, segment_id)]
+            if len(entries) == 2:
+                supplement, segment_id = _read_segment(home, entries[1], pending, deadline)
+                segment_ids.append((entries[1]["relative_path"], segment_id))
+                rows, used = _use_supplement(rows, supplement, deadline)
+                supplement_proof = {"supplement_sha256": supplement_sha256, "supplement_rows_used": used,
+                                    "supplement_rows_reviewed": len(supplement)}
             _expired(deadline)
             connection = (closing(open_budgeted_sqlite(db, db.as_uri() + "?mode=rw", uri=True, timeout=0.0))
                           if apply else readonly_sqlite_connection(db, blocking=False, timeout=0.0,
@@ -327,7 +374,7 @@ def restore_runtime_archive_segment(owner_home: Path, *, relative_path: str, sha
                         conn.execute(sql, row)
                 if (generation != runtime_archive_generation(home)
                         or manifest_id != _file_identity(manifest_path.lstat())
-                        or segment_id != _file_identity((home / relative).lstat())):
+                        or any(identity != _file_identity((home / name).lstat()) for name, identity in segment_ids)):
                     raise _Refused("ARCHIVE_RESTORE_SOURCE_CHANGED", "停写原库与归档发布者后，重新审核当前段。")
                 _expired(deadline)
                 committing = bool(apply and insert)
@@ -336,6 +383,7 @@ def restore_runtime_archive_segment(owner_home: Path, *, relative_path: str, sha
             return {**result, "state": "segment_restored" if apply else "segment_verified",
                     "effect_outcome": "committed" if apply and insert else "not_started",
                     "rows": len(rows), "missing_rows": len(insert), "sha256": sha256,
+                    **supplement_proof,
                     "next_action": "继续核对其他段与旧版关系和正文兼容性，本回执范围仅覆盖指定段。"}
     except _Refused as exc:
         return {**result, "error_code": exc.code, "next_action": exc.next_action}
@@ -366,6 +414,8 @@ def main(argv: list[str] | None = None) -> int:
     parser.add_argument("--owner-home", required=True, type=Path)
     parser.add_argument("--segment", required=True, help="已发布于原清单的运行段相对路径")
     parser.add_argument("--sha256", required=True, help="人工核对过的原段 SHA-256")
+    parser.add_argument("--supplement-segment", help="已发布的完整补封段相对路径，仅用于主段缺正文的原行")
+    parser.add_argument("--supplement-sha256", help="人工审核过的补封段 SHA-256")
     parser.add_argument("--max-bytes", required=True, type=int, help="清单及归档段的累计读取字节预算")
     parser.add_argument("--max-rows", required=True, type=int, help="此段可处理的最大记录条数")
     parser.add_argument("--max-seconds", required=True, type=float, help="读取与事务的协作预算（秒），系统 I/O 与提交同步可能超时")
@@ -373,7 +423,9 @@ def main(argv: list[str] | None = None) -> int:
     args = parser.parse_args(argv)
     result = restore_runtime_archive_segment(args.owner_home, relative_path=args.segment, sha256=args.sha256,
                                              max_bytes=args.max_bytes, max_rows=args.max_rows,
-                                             max_seconds=args.max_seconds, apply=args.apply)
+                                             max_seconds=args.max_seconds, apply=args.apply,
+                                             supplement_relative_path=args.supplement_segment,
+                                             supplement_sha256=args.supplement_sha256)
     print(json.dumps(result, ensure_ascii=False))
     return 2 if result["state"] == "refused" else 0
 
