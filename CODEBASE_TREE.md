@@ -3769,7 +3769,6 @@ agent_py_agent/
 |   |   |-- request_execution.py        # 单个已领取请求的租约、模型执行、超窗恢复与收尾编排
 |   |   |-- request_context.py          # 原车道内的会话快照、Compact 与工作目录准备
 |   |   |-- request_binding.py          # 精确请求与运行身份绑定、执行车道和原子更新
-|   |   |-- processing_activity.py      # 控制操作按 owner 活动索引有界核对原 claim 与代次
 |   |   |-- request_audit_records.py   # 审计只读：窗口内请求记录的决策观察与请求结果（owner_id 优先、会话归属兜底），白名单、有界、不写文件
 |   |   |-- request_pack_verification_notice.py # 回合结束时把能力包宿主核验结论排成宿主提示，和当轮提示一起发布
 |   |   |-- steer_closeout_replay.py  # 收口时给没有入口回执的插话定两级出口：可重放就排备用下一轮，否则排“请重新发送”宿主提示

@@ -28,6 +28,7 @@ from ..subagent.params import SubagentRunParams
 from .activity_diagnostics import observe_runner_activity
 from .session_pool import (
     RunnerSessionPoolLease,
+    RunnerTimeoutPersistenceError,
     _raise_unsettled_worker_error,
     runner_session_lease,
 )
@@ -114,15 +115,6 @@ class _RunnerAdmissionClosed(Exception):
 # 类用途: 子代理 runner 排队等准入名额期间执行轮被停止（精确中断或持久停止事实），runner 尚未启动。
 class _RunnerAdmissionStopped(Exception):
     pass
-
-
-class RunnerTimeoutPersistenceError(RuntimeError):
-    error_code = "RUNNER_TIMEOUT_PERSISTENCE_FAILED"
-    automatic_replay = False
-
-    def __init__(self, attempt_id: str) -> None:
-        self.attempt_id = attempt_id
-        super().__init__("原执行轮已发送超时中断，落盘失败，请核对该轮超时与退出记录")
 
 
 # LLM: 闸门在锁外调用：先读宿主模型调用准入（关门是进程内单调事实），再看本线程是否收到停止中断（按执行轮登记的名字、

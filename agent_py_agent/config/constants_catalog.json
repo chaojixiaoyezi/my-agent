@@ -6868,6 +6868,14 @@
       "description": "S1-4：首次 POST 等待收敛时给回执落盘与 HTTP 应答留出的余量（秒）。"
     },
     {
+      "name": "_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/control_service.py",
+      "value": 128,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单次控制活动核对最多读取的候选数；超限按覆盖不全处理。"
+    },
+    {
       "name": "_STOP_CLEANUP_WORKERS_COUNT",
       "file": "agent_py_agent/agent/gateway_parts/control_service.py",
       "value": 128,
@@ -7434,14 +7442,6 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "处理进程心跳仍可作为存活依据的最大时间差。"
-    },
-    {
-      "name": "_MAX_PROCESSING_ACTIVITY_CANDIDATE_COUNT",
-      "file": "agent_py_agent/agent/gateway_parts/processing_activity.py",
-      "value": 128,
-      "unit": "个",
-      "category": "上限预算",
-      "description": "单次控制活动核对最多读取的候选数；超限按覆盖不全处理。"
     },
     {
       "name": "_ANCHOR_STRIDE_LINE_COUNT",

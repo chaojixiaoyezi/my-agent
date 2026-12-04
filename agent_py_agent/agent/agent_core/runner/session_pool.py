@@ -22,6 +22,15 @@ from ...subagents.models import (
 )
 
 
+class RunnerTimeoutPersistenceError(RuntimeError):
+    error_code = "RUNNER_TIMEOUT_PERSISTENCE_FAILED"
+    automatic_replay = False
+
+    def __init__(self, attempt_id: str) -> None:
+        self.attempt_id = attempt_id
+        super().__init__("原执行轮已发送超时中断，落盘失败，请核对该轮超时与退出记录")
+
+
 # 类用途: 声明子代理心跳间隔和附带检查，不负责超时杀进程或重新派工。
 @dataclass(frozen=True)
 class RunnerSessionPoolLease:
@@ -439,7 +448,7 @@ def _runner_session_update_is_stale_for_terminal_task(
     )
 
 
-__all__ = ["RunnerSessionPoolLease", "runner_session_lease"]
+__all__ = ["RunnerSessionPoolLease", "RunnerTimeoutPersistenceError", "runner_session_lease"]
 
 
 # LLM: 原审批pure/native异常链只保同一个外层错误；不从wrapper授清理/执行权，同码文本不升级，不签终态。
@@ -448,7 +457,6 @@ def _raise_unsettled_worker_error(error):
     from ...backends.bounded_call import BoundedCallExitUnconfirmedError
     from ...common.owner_write_errors import ToolWriteContextUnavailable
     from ...conversation.agent_tool_approval import find_approval_retirement_error
-    from .worker import RunnerTimeoutPersistenceError
 
     if find_approval_retirement_error(error) is not None:
         raise error
