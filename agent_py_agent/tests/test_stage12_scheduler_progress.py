@@ -1,5 +1,6 @@
 """调度状态与恢复合同的定向行为单测。"""
 
+from collections import OrderedDict
 from types import SimpleNamespace
 
 import pytest
@@ -639,3 +640,137 @@ def test_heartbeat_due_writer_cannot_hold_owner_ledger_indefinitely(tmp_path, mo
         assert hints[-1] == 1011 + lease_seconds
     finally:
         remove_listener()
+
+
+def test_gateway_learning_repair_does_not_block_other_owner_and_keeps_wake(tmp_path, monkeypatch):
+    import time
+    from concurrent.futures import ThreadPoolExecutor
+    from contextlib import contextmanager
+    from threading import Event
+
+    from test_skill_learning_integration import _completed_learning_host
+
+    from agent_py_agent.agent.conversation import runtime, session_tasks
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
+    from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor
+
+    class LearningScheduler(runtime._BackgroundSchedulerThreadLaneMixin):
+        pass
+
+    _, host, completion = _completed_learning_host(tmp_path / "learning")
+    store = host.conversation_store.session_tasks
+    task = store.require(completion.task_id)
+    old_wake = task.metadata["task_learning_wake_id"]
+    session_tasks._write_completion_metadata(
+        host, task, lambda row: {k: v for k, v in row.metadata.items() if k != "task_learning_wake_id"},
+    )
+    scheduler = LearningScheduler()
+    scheduler.runtime = SimpleNamespace(agent=host)
+    supervisor = _BackgroundMainSupervisor.__new__(_BackgroundMainSupervisor)
+    supervisor._base_agent = object()
+    supervisor._learning_repair_future = None
+    supervisor._learning_repair_scheduler = None
+    supervisor._learning_repair_pending = OrderedDict()
+    supervisor._shutdown_control = BackgroundShutdown()
+    pins = []
+
+    @contextmanager
+    def pin(agent, *, touch):
+        assert agent is host and touch is False
+        pins.append(agent)
+        try:
+            yield agent
+        finally:
+            pins.pop()
+
+    supervisor._owner_pool = SimpleNamespace(hard_agents=lambda: [host], pin=pin)
+    scheduler._gateway_submit_learning_repair = supervisor._submit_learning_repair
+    unrelated_store, thread, repository = _setup(tmp_path / "unrelated")
+    _create(repository, thread.thread_id, name="unrelated due work")
+    other = SchedulerService(repository, conversation_store=unrelated_store)
+    page = store.pending_learning_page
+    entered, release = Event(), Event()
+    calls = []
+
+    def slow_page(**options):
+        calls.append(1)
+        entered.set()
+        assert release.wait(5)
+        return page(**options)
+
+    monkeypatch.setattr(store, "pending_learning_page", slow_page)
+    with ThreadPoolExecutor(1) as executor:
+        monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: executor)
+        try:
+            scheduler._repair_completed_task_learning_wakes(deadline=time.monotonic() + 1)
+            future = supervisor._learning_repair_future
+            assert entered.wait(3) and pins == [host]
+            supervisor._submit_learning_repair(scheduler, deadline=time.monotonic() + 1)
+            assert supervisor._learning_repair_future is future and calls == [1]
+            assert len(other.enqueue_ready_runs(now=1000)) == 1
+            assert not future.done()
+        finally:
+            release.set()
+        future.result(5)
+        assert not pins
+        base = LearningScheduler()
+        base.runtime = SimpleNamespace(agent=supervisor._base_agent)
+        ran_base = Event()
+        base._run_completed_task_learning_repair = lambda *, deadline: ran_base.set()
+        supervisor._submit_learning_repair(base, deadline=time.monotonic() + 1)
+        assert supervisor._learning_repair_future is not future
+        assert ran_base.wait(3)
+        supervisor._learning_repair_future.result(5)
+        monkeypatch.setattr(store, "pending_learning_page", page)
+        for _ in range(8):
+            scheduler._repair_completed_task_learning_wakes(deadline=time.monotonic() + 1)
+            if supervisor._learning_repair_future is not None:
+                supervisor._learning_repair_future.result(5)
+            if store.require(completion.task_id).metadata.get("task_learning_wake_id"):
+                break
+    assert not pins and store.require(completion.task_id).metadata["task_learning_wake_id"] == old_wake
+    assert [item.wake_signal_id for item in host.conversation_store.wakes.pending()] == [old_wake]
+
+
+def test_gateway_learning_repair_rotates_all_owners_in_stable_planner_order(monkeypatch):
+    import time
+    from concurrent.futures import Future
+
+    from agent_py_agent.agent.conversation import runtime
+    from agent_py_agent.agent.conversation.background_shutdown import BackgroundShutdown
+    from agent_py_agent.cli.gateway_loops import _BackgroundMainSupervisor
+
+    submitted, futures = [], []
+
+    def submit(_runner, scheduler, _budget):
+        submitted.append(scheduler)
+        future = Future()
+        futures.append(future)
+        return future
+
+    monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", lambda: SimpleNamespace(submit=submit))
+    supervisor = _BackgroundMainSupervisor.__new__(_BackgroundMainSupervisor)
+    supervisor._shutdown_control = BackgroundShutdown()
+    supervisor._learning_repair_future = None
+    supervisor._learning_repair_scheduler = None
+    supervisor._learning_repair_pending = OrderedDict()
+    first, second, third = object(), object(), object()
+
+    def offer(scheduler):
+        supervisor._submit_learning_repair(scheduler, deadline=time.monotonic() + 1)
+
+    offer(first)
+    futures[-1].set_result(None)
+    offer(second)
+    offer(third)
+    offer(third)
+    futures[-1].set_result(None)
+    offer(first)
+    assert submitted == [first, second, third]
+    assert list(supervisor._learning_repair_pending.values()) == [first]
+    offer(second)
+    offer(third)
+    futures[-1].set_result(None)
+    offer(first)
+    assert submitted == [first, second, third, first]
+    assert list(supervisor._learning_repair_pending.values()) == [second]

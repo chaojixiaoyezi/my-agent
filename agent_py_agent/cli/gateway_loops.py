@@ -3564,6 +3564,9 @@ class _BackgroundThreadLaneSupervisorMixin(_BackgroundOwnerPlannerMixin):
 
         mark_inflight_attempts_stopping(now=time.time())
         self._shutdown_control.stop()
+        learning_repair = getattr(self, "_learning_repair_future", None)
+        if learning_repair is not None:
+            learning_repair.cancel()
         pending_discovery = getattr(self, "_owner_discovery_pending", None)
         self._owner_discovery_pending = None
         if pending_discovery is not None:
@@ -3699,7 +3702,10 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         self._shutdown_control = getattr(context, "background_shutdown", None) or BackgroundShutdown()
         self._shutdown_control.bind(self)
         self._channels = self._base_agent.delivery_service
-        self._base_scheduler = _build_background_scheduler(self._base_agent, self._channels)
+        self._base_scheduler = self._new_owner_scheduler(self._base_agent)
+        self._learning_repair_future = None
+        self._learning_repair_scheduler = None
+        self._learning_repair_pending = OrderedDict()
         self.poll_interval = _background_main_poll_interval()
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         self._owner_pool: object | None = None
@@ -4019,13 +4025,72 @@ class _BackgroundMainSupervisor(_BackgroundThreadLaneSupervisorMixin):
         for key in list(self._owner_schedulers):
             if key not in active and not self._active_threads_for_owner(key):
                 scheduler = self._owner_schedulers.pop(key)
+                self._learning_repair_pending.pop(id(scheduler), None)
                 close_planning = getattr(scheduler, "close_gateway_ready_planning", None)
                 if close_planning is not None:
                     close_planning()
                 self._drop_owner_planner_scope(key)
         for key, scoped_agent in active.items():
             if key not in self._owner_schedulers:
-                self._owner_schedulers[key] = _build_background_scheduler(scoped_agent, self._channels)
+                self._owner_schedulers[key] = self._new_owner_scheduler(scoped_agent)
+
+    def _new_owner_scheduler(self, agent):
+        scheduler = _build_background_scheduler(agent, self._channels)
+        scheduler._gateway_submit_learning_repair = self._submit_learning_repair
+        return scheduler
+
+    def _submit_learning_repair(self, scheduler, deadline: float) -> None:
+        # 学习欠账仍由原任务和 wake 自愈。此处只投递一个维护片，不在规划线程执行存储 I/O。
+        if self._shutdown_control.stopping:
+            return
+        future = self._learning_repair_future
+        if future is not None and future.done():
+            self._learning_repair_future = self._learning_repair_scheduler = None
+            try:
+                future.result()
+            except Exception:
+                logging.getLogger(__name__).warning("GATEWAY_LEARNING_REPAIR_WORKER_FAILED", exc_info=True)
+        pending = self._learning_repair_pending
+        if scheduler is not self._learning_repair_scheduler:
+            pending.setdefault(id(scheduler), scheduler)
+        budget = deadline - time.monotonic()
+        if self._learning_repair_future is not None or budget <= 0:
+            return
+        from ..agent.conversation.runtime import _wake_reconcile_discovery_executor
+        from ..agent.user_space.storage_lanes import STORAGE_LANE_SLICE_MS
+
+        # 完整遍历会使规划游标回到首位，学习工位单独保留活跃 owner 的到达顺序。
+        key, selected = pending.popitem(last=False)
+        self._learning_repair_future = _wake_reconcile_discovery_executor().submit(
+            self._run_learning_repair, selected, min(budget, STORAGE_LANE_SLICE_MS / 1000.0),
+        )
+        self._learning_repair_scheduler = selected
+
+    def _run_learning_repair(self, scheduler, budget: float) -> None:
+        agent = scheduler.runtime.agent
+        started = time.monotonic()
+        try:
+            with ExitStack() as stack:
+                if self._shutdown_control.stopping:
+                    return
+                if agent is not self._base_agent:
+                    for pool in _iter_loaded_owner_pools(self):
+                        if any(item is agent for item in pool.hard_agents()):
+                            stack.enter_context(pool.pin(agent, touch=False))
+                            break
+                    else:
+                        return
+                repo = getattr(getattr(agent, "subagents", None), "runtime_db", None)
+                with self._shutdown_control.observe(repo):
+                    scheduler._run_completed_task_learning_repair(deadline=started + budget)
+        except InterruptedError:
+            return
+        finally:
+            elapsed = time.monotonic() - started
+            if elapsed >= _DISPATCH_SEGMENT_SLOW_LOG_SECONDS:
+                logging.getLogger(__name__).warning(
+                    "GATEWAY_LEARNING_REPAIR_WORKER_SLOW elapsed_ms=%d", round(elapsed * 1000),
+                )
 
     # LLM: 完成回收不受新任务节流影响；记忆策展与自学习都关闭时不得创建软 owner，运行中的 future 仍按原合同结束。
     #   自学习开启时即使 memory_curator_enabled=false 也要运转本车道，自动总结 Skill 请求才会被处理。

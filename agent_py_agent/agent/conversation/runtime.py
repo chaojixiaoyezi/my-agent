@@ -4206,6 +4206,13 @@ class _BackgroundSchedulerThreadLaneMixin:
             self._gateway_prepare_position = 0
 
     def _repair_completed_task_learning_wakes(self, *, deadline: float | None = None):
+        submit = getattr(self, "_gateway_submit_learning_repair", None)
+        if deadline is not None and submit is not None:
+            submit(self, deadline)
+            return
+        self._run_completed_task_learning_repair(deadline=deadline)
+
+    def _run_completed_task_learning_repair(self, *, deadline: float | None):
         from .session_tasks import repair_pending_completed_task_learning_wakes
 
         try:
