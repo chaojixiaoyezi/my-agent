@@ -8,7 +8,9 @@ from pathlib import Path
 
 from .remap import Remap, identity, is_identity
 
-_SINGLETONS = {"metadata", "maintenance_fts_job", "tool_operation_result_blob_orphans"}
+_SINGLETONS = {
+    "metadata", "maintenance_fts_job", "maintenance_fts_verify_witness", "tool_operation_result_blob_orphans",
+}
 _SHARED_IDS = {
     ("maintenance_fts_delta", "job_id"),
     ("tool_operation_result_blobs", "blob_ref"),
@@ -105,7 +107,7 @@ def _neutralize(conn: sqlite3.Connection, tables, remap: Remap):
 
 def _expression(table: str, col: str, declared: str, primary: int, replica: int, stride: int):
     name = quote(col)
-    if declared.upper() == "INTEGER" and (primary or col in {"rid", "fts_rid"}):
+    if declared.upper() == "INTEGER" and (primary or col in {"rid", "fts_rid"} or (table, col) == ("maintenance_fts_delta_pending", "seq")):
         return f"{name}+{stride * replica}"
     if (table, col) in _SHARED_IDS:
         return name
@@ -183,6 +185,11 @@ def _join_counts(conn: sqlite3.Connection, schema: str, tables, db_name: str):
             f"WHERE p.{quote(primary)} = c.{quote(key)})"
         )
         checks[f"{child}.{key}->{parent}.{primary}"] = conn.execute(sql).fetchone()[0]
+    if {"maintenance_fts_delta", "maintenance_fts_delta_pending"} <= tables.keys():
+        checks["maintenance_fts_delta_pending.(rid,seq)->maintenance_fts_delta.(rid,seq)"] = conn.execute(
+            f"SELECT count(*) FROM {schema}.maintenance_fts_delta_pending p "
+            f"JOIN {schema}.maintenance_fts_delta d ON d.seq=p.seq AND d.rid=p.rid",
+        ).fetchone()[0]
     if db_name == "local.db" and "records_fts" in tables and "records" in tables:
         checks["records_fts.id->records.id"] = conn.execute(
             f"SELECT count(*) FROM {schema}.records_fts f "
@@ -250,6 +257,9 @@ def scale_database(path: Path, base: Path, scale: int, remap: Remap):
             if final[table] != expected:
                 raise ValueError(f"{path.name}.{table} SQL 行数 {final[table]}，预期 {expected}")
         verified = _join_counts(conn, "main", tables, path.name)
+        pending_link = "maintenance_fts_delta_pending.(rid,seq)->maintenance_fts_delta.(rid,seq)"
+        if pending_link in verified and verified[pending_link] != final["maintenance_fts_delta_pending"]:
+            raise ValueError(f"{path.name} FTS 待处理去重索引含悬空 (rid,seq)")
         for link, matches in relationships.items():
             if verified[link] != matches * scale:
                 raise ValueError(f"{path.name} 关系 {link} 实际匹配 {verified[link]}，预期 {matches * scale}")

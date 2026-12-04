@@ -43,23 +43,32 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
     with closing(sqlite3.connect(store / "local.db")) as conn:
         conn.executescript("""
             PRAGMA auto_vacuum=0;
+            CREATE TABLE metadata(key TEXT PRIMARY KEY, value TEXT);
+            INSERT INTO metadata VALUES ('events_db_identity','fixture-source-id');
             CREATE TABLE records(id TEXT PRIMARY KEY, content_path TEXT);
             CREATE TABLE events(seq INTEGER PRIMARY KEY AUTOINCREMENT, event_id TEXT UNIQUE,
                                 record_id TEXT REFERENCES records);
             CREATE VIRTUAL TABLE records_fts USING fts5(id UNINDEXED, body);
-            INSERT INTO records VALUES ('record-x','files/record-x.txt');
+            INSERT INTO records VALUES ('record-x','files/8a/record-x.txt');
             INSERT INTO events(event_id,record_id) VALUES ('event-x','record-x');
             INSERT INTO records_fts VALUES ('record-x','searchable original content');
+            CREATE TABLE maintenance_fts_delta(seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT, rid INTEGER);
+            CREATE TABLE maintenance_fts_delta_pending(rid INTEGER PRIMARY KEY, seq INTEGER NOT NULL);
+            CREATE TRIGGER clear_pending AFTER DELETE ON maintenance_fts_delta
+              BEGIN DELETE FROM maintenance_fts_delta_pending WHERE rid=OLD.rid AND seq=OLD.seq; END;
+            CREATE TRIGGER add_pending AFTER INSERT ON maintenance_fts_delta
+              BEGIN INSERT INTO maintenance_fts_delta_pending VALUES(NEW.rid,NEW.seq); END;
+            INSERT INTO maintenance_fts_delta(job_id,rid) VALUES('job',1);
             CREATE TABLE ballast(content BLOB);
             INSERT INTO ballast VALUES (zeroblob(163840));
             DROP TABLE ballast;
         """)
-    _json(store / "events-daily/2026-12-01.jsonl", {"event_id": "event-x", "record_id": "record-x"})
-    (store / "files").mkdir()
-    (store / "files/record-x.txt").write_bytes(b"searchable original content")
-    _json(owner / "conversations/messages/thread-x.jsonl", {"thread_id": "thread-x", "task_id": "task-x"})
+    _json(store / "events-daily/2026-12-01.jsonl", {"event_id": "event-x", "record_id": "record-x", "event_type": "add", "created_at": 1796083200})
+    (store / "files/8a").mkdir(parents=True)
+    (store / "files/8a/record-x.txt").write_bytes(b"searchable original content")
+    _json(owner / "conversations/messages/thread-x.jsonl", {"thread_id": "thread-x", "task_id": "task-x", "message_id": "msg-x", "role": "user"})
     _json(owner / "tasks/2026-12-01/task-x/work/state.json", {"task_id": "task-x", "status": "running"})
-    _json(owner / "runs/2026-12-01/run-x/summary.json", {"task_id": "task-x", "run_id": "run-x"})
+    _json(owner / "runs/2026-12-01/run-x/work/state.json", {"task_id": "task-x", "run_id": "run-x", "status": "done"})
     _json(owner / "data/scheduler/store.json", {
         "jobs": {"job-x": {"job_id": "job-x", "status": "enabled", "next_run_at": 1}},
         "runs": {"run-x": {"run_id": "run-x", "job_id": "job-x", "status": "waiting"}},
@@ -68,8 +77,10 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
     gateway = owner / "workspace/runtime/services/gateway"
     _json(gateway / "input_receipts/request-x.json", {
         "request_id": "request-x", "target_turn_id": "turn-x", "state": "queued", "access_token": "omit",
+        "schema_version": "gateway_input_receipt.v2", "client_input_digest": "digest",
+
     })
-    _json(gateway / "responses/request-x.json", {"id": "request-x", "task_id": "task-x"})
+    _json(gateway / "responses/request-x.json", {"id": "request-x", "task_id": "task-x", "status": "done"})
     (source / "secrets").mkdir()
     (source / "secrets/ignored").write_text("omit")
     (owner / "tasks/2026-12-01/task-x/secret.json").write_text("omit")
@@ -79,6 +90,9 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
     output = tmp_path / "output"
     report = build(source, output, 2, portable=True, allow_partial=False, log=lambda _: None)
     assert report["missing_families"] == []
+    assert report["dual_owner_source_coverage"] is False
+    assert report["overall_source_coverage"] == "incomplete"
+    assert report["owner_coverage"]["owners/local/main"]["missing_families"] == []
     assert hashlib.sha256(runtime.read_bytes()).digest() == original_hash
     scaled_owner = output / owner.relative_to(source)
     scaled_store = output / store.relative_to(source)
@@ -96,12 +110,27 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
         assert json.loads(outcome)["task_id"] == "task-x-scale2"
     with closing(sqlite3.connect(scaled_store / "local.db")) as conn:
         paths = conn.execute("SELECT content_path FROM records").fetchall()
+        new_bucket = hashlib.sha256(b"record-x-scale2").hexdigest()[:2]
+        assert (f"files/{new_bucket}/record-x-scale2.txt",) in paths
+        pending = conn.execute(
+            "SELECT p.rid,p.seq FROM maintenance_fts_delta_pending p "
+            "JOIN maintenance_fts_delta d ON d.seq=p.seq AND d.rid=p.rid ORDER BY p.seq",
+        ).fetchall()
+        assert len(pending) == 2
+        rid, seq = pending[1]
+        conn.execute("DELETE FROM maintenance_fts_delta WHERE seq=?", (seq,))
+        assert conn.execute("SELECT 1 FROM maintenance_fts_delta_pending WHERE rid=?", (rid,)).fetchone() is None
+        conn.execute("INSERT INTO maintenance_fts_delta(job_id,rid) VALUES('job',?)", (rid,))
+        assert conn.execute("SELECT seq FROM maintenance_fts_delta_pending WHERE rid=?", (rid,)).fetchone()[0] > seq
         assert all((scaled_store / path).read_text() == "searchable original content" for (path,) in paths)
         assert conn.execute("SELECT count(*) FROM records_fts WHERE records_fts MATCH 'searchable'").fetchone() == (2,)
     local_report = report["expansion"][str((store / "local.db").relative_to(source))]
     assert local_report["geometry"]["auto_vacuum"] == 0
     assert local_report["geometry"]["freelist_pages"] >= 2 * local_report["source_geometry"]["freelist_pages"]
     assert len((scaled_store / "events-daily/2026-12-01.jsonl").read_text().splitlines()) == 2
+    proof = json.loads((scaled_store / "events-daily/2026-12-01.manifest.json").read_bytes())
+    assert proof["db_identity"] == "fixture-source-id"
+    assert proof["last_event_id"] == "event-x-scale2"
     tasks = scaled_owner / "tasks/2026-12-01/task-x-scale2/work/state.json"
     assert json.loads(tasks.read_bytes()) == {"task_id": "task-x-scale2", "status": "cancelled"}
     history = scaled_owner / "data/scheduler/history.jsonl"
@@ -115,7 +144,7 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
     assert "access_token" not in receipt
     assert len(list((scaled_gateway / "input_receipts/by_turn").glob("*/*.json"))) == 2
     replay = json.loads((scaled_gateway / "responses/request-x-scale2.json").read_bytes())
-    assert replay == {"id": "request-x-scale2", "task_id": "task-x-scale2"}
+    assert replay == {"id": "request-x-scale2", "task_id": "task-x-scale2", "status": "done"}
 
 
 def test_clone_database_preserves_committed_wal_without_touching_source(tmp_path):
@@ -191,3 +220,60 @@ def test_segmented_transcript_is_reindexed_under_new_thread_identity(tmp_path):
     entry, position = cold_message_lookup(target, "id:cold-scale2")
     assert entry.thread_id == "thread-x-scale2"
     assert position["offset"] == 0
+
+
+def test_owner_coverage_ignores_other_owner_and_projection_only(tmp_path):
+    source = tmp_path / "source"
+    main = "owners/local/main"
+    feishu = "owners/providers/feishu/users/replay"
+    (source / main / "data").mkdir(parents=True)
+    (source / feishu).mkdir(parents=True)
+    with closing(sqlite3.connect(source / main / "data/runtime.db")) as db:
+        db.executescript("CREATE TABLE tool_operations(operation_id TEXT PRIMARY KEY);"
+                         "INSERT INTO tool_operations VALUES('op')")
+    with closing(sqlite3.connect(source / feishu / "runtime.db")) as db:
+        db.executescript("CREATE TABLE metadata(key TEXT PRIMARY KEY); INSERT INTO metadata VALUES('schema');")
+    _json(source / feishu / "input_receipts/by_turn/hash/123.json", {"request_id": "receipt"})
+    _json(source / feishu / "conversations/channel_bindings.json", {"projection": True})
+    _json(source / feishu / "runs/log-only.json", {"id": "log"})
+    report = build(source, tmp_path / "out", 2, portable=True, allow_partial=True,
+                   owners=(main, feishu), required_owners=(feishu,), log=lambda _: None)
+    assert report["expansion"][f"{main}/data/runtime.db"]["owner"] == main
+    assert "runtime.db" not in report["owner_coverage"][main]["missing_families"]
+    assert {"runtime.db", "input_receipts", "conversations", "runs"} <= set(
+        report["owner_coverage"][feishu]["missing_families"],
+    )
+    assert not report["dual_owner_source_coverage"]
+
+
+def test_one_x_preserves_source_state_separately_from_execution_fixture(tmp_path):
+    source, raw, sanitized = (tmp_path / name for name in ("source", "raw", "sanitized"))
+    store = "data/scheduler/store.json"
+    active = {"jobs": {"job": {"job_id": "job", "status": "enabled", "next_run_at": 1}}, "runs": {}}
+    _json(source / store, active)
+    original = build(source, raw, 1, portable=True, allow_partial=True, log=lambda _: None)
+    execution = build(source, sanitized, 1, portable=True, allow_partial=True,
+                      sanitized_execution=True, log=lambda _: None)
+    assert original["execution_safe"] is False
+    assert (raw / store).read_bytes() == (source / store).read_bytes()
+    assert execution["execution_safe"] is True
+    assert json.loads((sanitized / store).read_bytes())["jobs"]["job"]["status"] == "paused"
+
+
+def test_content_addressed_tool_blob_is_never_reserialized(tmp_path):
+    source = tmp_path / "source"
+    source.mkdir()
+    data = b'{"output":"sample"}'
+    digest = hashlib.sha256(data).hexdigest()
+    with closing(sqlite3.connect(source / "runtime.db")) as db:
+        db.executescript("CREATE TABLE tool_operation_result_blobs(operation_id TEXT PRIMARY KEY,"
+                         "blob_ref TEXT NOT NULL, bytes INTEGER NOT NULL);")
+        db.execute("INSERT INTO tool_operation_result_blobs VALUES ('op',?,?)", (f"sha256:{digest}", len(data)))
+        db.commit()
+    file = Path("data/tool_operation_results") / digest[:2] / (digest + ".json")
+    (source / file).parent.mkdir(parents=True)
+    (source / file).write_bytes(data)
+    output = tmp_path / "fixture"
+    result = build(source, output, 2, portable=True, allow_partial=True, log=lambda _: None)
+    assert (output / file).read_bytes() == data
+    assert result["expansion"]["runtime.db"]["blob_refs"] == {"verified": 1, "missing_or_invalid": 0}

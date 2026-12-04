@@ -126,14 +126,17 @@ _SKIP_DIRS = {"node_modules", "__pycache__", "wake_queue", "background_claims", 
 _SCHEDULER_ROOT = {"archive", "history.jsonl", "store.json"}
 
 
-def clone_tree(source: Path, target: Path, family: str, *, portable: bool):
+def clone_tree(source: Path, target: Path, family: str, *, portable: bool, preserve_state=False):
     methods: dict[str, int] = {}
+    skipped_dirs = _SKIP_DIRS - ({"wake_queue", "background_claims", "by_turn", "state"} if preserve_state else set())
+    if family in {"tasks", "runs"}:
+        skipped_dirs = skipped_dirs - {"state"}
 
     def walk(source_fd: int, destination: Path, root: bool):
         for name in os.listdir(source_fd):
-            if _BLOCKED.search(name) or name in _SKIP_DIRS - ({"state"} if family in {"tasks", "runs"} else set()):
+            if _BLOCKED.search(name) or name in skipped_dirs:
                 continue
-            if family == "events-daily" and name.endswith((".manifest.json", ".quarantine.json")):
+            if not preserve_state and family == "events-daily" and name.endswith((".manifest.json", ".quarantine.json")):
                 continue
             if root and family == "scheduler" and name not in _SCHEDULER_ROOT:
                 continue

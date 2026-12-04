@@ -100,21 +100,25 @@ def _scale_json(source: Path, target: Path, family: str, replica: int, remap: Re
             raise ValueError(f"网关 {family} 有无效 JSON，无法构造可查找历史") from None
         with open_dir(source.parent) as fd:
             clone_regular(fd, source.name, target, portable=portable)
-        return 0
+        return 0, None
     value = remap.document(original, replica, historical=family in {"conversations", "tasks", "runs"})
     if family == "input_receipts" and isinstance(value, dict):
         _receipt(value)
     if family == "responses" and isinstance(value, dict):
-        if isinstance(value.get("request_id"), str) and value["request_id"] != target.stem:
+        request_id = value.get("request_id") or value.get("id")
+        if isinstance(request_id, str) and request_id != target.stem:
             raise ValueError("response 文件名与 request_id 不一致")
     _write_json(target, value)
-    return _receipt_ref(target, value) if family == "input_receipts" and isinstance(value, dict) else 0
+    is_receipt = family == "input_receipts" and isinstance(value, dict)
+    derived_refs = _receipt_ref(target, value) if is_receipt else 0
+    return derived_refs, value
 
 
-def _scale_jsonl(source: Path, target: Path, replicas, remap: Remap, *, historical: bool):
+def _scale_jsonl(source: Path, target: Path, replicas, remap: Remap, *, historical: bool, canonical_fields=()):
     target.parent.mkdir(parents=True, exist_ok=True)
     rows = 0
     preserved_bad = 0
+    canonical = 0
     with target.open("xb") as output:
         for replica in replicas:
             with source.open("rb") as input_file:
@@ -125,11 +129,37 @@ def _scale_jsonl(source: Path, target: Path, replicas, remap: Remap, *, historic
                         encoded = line.rstrip(b"\r\n")
                         preserved_bad += 1
                     else:
+                        if canonical_fields and _record_has_fields(row, canonical_fields):
+                            canonical += 1
                         row = remap.document(row, replica, historical=historical)
                         encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
                     output.write(encoded + b"\n")
                     rows += 1
-    return rows, preserved_bad
+    return rows, preserved_bad, canonical
+
+
+def _record_has_fields(row, fields):
+    return isinstance(row, dict) and all(isinstance(row.get(key), str) and row[key].strip() for key in fields)
+
+
+def _canonical_line_fields(family: str, parts: tuple[str, ...]):
+    if family == "conversations" and len(parts) == 2 and parts[0] == "messages":
+        return ("thread_id", "message_id", "role")
+    if family == "scheduler" and (parts == ("history.jsonl",) or parts[0] == "archive"):
+        return ("job_id", "run_id")
+    if family == "events-daily":
+        return ("event_id", "event_type")
+    return ()
+
+
+def _canonical_json(family: str, parts: tuple[str, ...], row) -> bool:
+    if family in {"input_receipts", "responses"} and len(parts) == 1:
+        if family == "input_receipts":
+            return _record_has_fields(row, ("request_id", "schema_version", "client_input_digest"))
+        return _record_has_fields(row, ("request_id", "status")) or _record_has_fields(row, ("id", "status"))
+    if family in {"tasks", "runs"} and parts[-2:] == ("work", "state.json"):
+        return _record_has_fields(row, ("task_id", "status"))
+    return False
 
 
 def tree_size(base: Path):
@@ -153,9 +183,14 @@ def tree_size(base: Path):
     return {"files": files, "logical_bytes": logical, "reported_blocks_bytes": allocated}
 
 
-def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, *, portable: bool):
+def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, *, portable: bool, event_identity=""):
+    from .event_segments import finalize_segment
+
     target.mkdir(parents=True, exist_ok=True)
     fields = {"jsonl_rows": 0, "preserved_invalid_jsonl_rows": 0, "derived_receipt_refs": 0}
+    fields["canonical_records"] = 0
+    event_proofs = {"verified": 0, "quarantined": 0}
+    proof_files = 0
     fields["segmented_transcripts"] = 0
     fields["cold_transcript_rows"] = 0
     fields["cold_transcript_segments"] = 0
@@ -176,14 +211,19 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
                     result = scale_segmented_transcript(hot, output, replica, remap)
                     if result is None:
                         # 未提交的 prepared 轮转由旧活动文件完整代表。
-                        rows, bad = _scale_jsonl(hot, output, (replica,), remap, historical=True)
+                        rows, bad, canonical = _scale_jsonl(
+                            hot, output, (replica,), remap, historical=True,
+                            canonical_fields=_canonical_line_fields(family, ("messages", hot.name)),
+                        )
                         fields["jsonl_rows"] += rows
                         fields["preserved_invalid_jsonl_rows"] += bad
+                        fields["canonical_records"] += canonical
                     else:
                         fields["segmented_transcripts"] += 1
                         fields["cold_transcript_rows"] += result["cold_rows"]
                         fields["cold_transcript_segments"] += result["segments"]
                         fields["jsonl_rows"] += result["cold_rows"] + result["hot_rows"]
+                        fields["canonical_records"] += result["cold_rows"] + result["hot_rows"]
                         generated_transcript_files += 1 + tree_size(output.parent / "archive" / output.stem)["files"]
                     produced_files += 1
             names = [name for name in names if name not in manifests
@@ -205,21 +245,38 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
             ]
             for target_parts, replicas in series:
                 output = target.joinpath(*target_parts)
-                if name.endswith(".jsonl"):
-                    rows, bad = _scale_jsonl(
-                        source, output, replicas, remap, historical=family in {"scheduler", "conversations", "tasks", "runs"},
+                if family == "tool-blobs":
+                    with open_dir(source.parent) as fd:
+                        clone_regular(fd, name, output, portable=portable)
+                elif name.endswith(".jsonl"):
+                    rows, bad, canonical = _scale_jsonl(
+                        source, output, replicas, remap,
+                        historical=family in {"scheduler", "conversations", "tasks", "runs"},
+                        canonical_fields=_canonical_line_fields(family, parts),
                     )
                     fields["jsonl_rows"] += rows
                     fields["preserved_invalid_jsonl_rows"] += bad
+                    if family == "events-daily":
+                        state, sidecar_written = finalize_segment(target, output, event_identity)
+                        event_proofs[state] += 1
+                        proof_files += sidecar_written
+                        if state == "verified":
+                            fields["canonical_records"] += canonical
+                    else:
+                        fields["canonical_records"] += canonical
                 elif name.endswith(".json"):
-                    fields["derived_receipt_refs"] += _scale_json(
+                    refs, row = _scale_json(
                         source, output, family, replicas[0], remap, portable=portable,
                     )
+                    fields["derived_receipt_refs"] += refs
+                    fields["canonical_records"] += _canonical_json(family, parts, row)
                 else:
                     with open_dir(source.parent) as fd:
                         clone_regular(fd, name, output, portable=portable)
                 produced_files += 1
     metrics = tree_size(target)
-    if metrics["files"] != produced_files + fields["derived_receipt_refs"] + generated_transcript_files:
+    if family == "events-daily":
+        fields["event_segment_proofs"] = event_proofs
+    if metrics["files"] != produced_files + fields["derived_receipt_refs"] + generated_transcript_files + proof_files:
         raise ValueError(f"{family} 输出文件数与计划不一致")
     return metrics | fields

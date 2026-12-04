@@ -69,6 +69,9 @@ class Remap:
     def file_parts(self, family: str, parts: tuple[str, ...], replica: int) -> tuple[str, ...]:
         if not parts or not replica:
             return parts
+        if family == "files" and len(parts) == 2 and parts[1].endswith(".txt") and re.fullmatch(r"[0-9a-f]{2}", parts[0]):
+            leaf = self.file_name(parts[1], replica)
+            return hashlib.sha256(leaf.removesuffix(".txt").encode()).hexdigest()[:2], leaf
         if family in {"tasks", "runs"}:
             index = next((i for i, part in enumerate(parts) if not _DATE.fullmatch(part) and part != "archive"), None)
         elif family == "events-daily" and _DATE.fullmatch(parts[-1].split(".")[0]):
