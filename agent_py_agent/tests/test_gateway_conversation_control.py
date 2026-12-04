@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import socket
+import sqlite3
 import sys
 import threading
 import time
@@ -110,6 +111,16 @@ def _request(request_id: str, *, user: str = "u-1", conversation_id: str = "c-1"
     }
 
 
+def _reconcile_legacy_processing(paths):
+    from agent_py_agent.agent.gateway_parts.request_active_index import reconcile_active_slice
+
+    # 旧版原件直接落盘，测试先用原启动核对发布可靠覆盖。
+    for _ in range(8):
+        if not reconcile_active_slice(paths.inbox, wait=True):
+            return
+    pytest.fail("legacy processing index did not finish reconciling")
+
+
 def _scope(user: str = "u-1", conversation_id: str = "c-1") -> GatewayControlScope:
     return GatewayControlScope(user, "feishu", conversation_id)
 
@@ -209,6 +220,7 @@ def test_btw_targets_only_current_request(tmp_path) -> None:
     paths.processing.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.processing / "req-1.json", _request("req-1"))
     write_json_file(paths.processing / "req-2.json", _request("req-2", user="u-2"))
+    _reconcile_legacy_processing(paths)
 
     scope = GatewayControlScope(
         "u-1",
@@ -233,6 +245,7 @@ def test_active_turn_guidance_replay_is_persistent_and_exactly_once(tmp_path) ->
     paths.processing.mkdir(parents=True, exist_ok=True)
     request_path = paths.processing / "req-idempotent.json"
     write_json_file(request_path, _request("req-idempotent"))
+    _reconcile_legacy_processing(paths)
     scope = GatewayControlScope(
         "u-1",
         "feishu",
@@ -283,6 +296,7 @@ def test_active_turn_guidance_rejects_reused_message_id_with_different_input(tmp
     paths = gateway_paths(agent)
     paths.processing.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.processing / "req-conflict.json", _request("req-conflict"))
+    _reconcile_legacy_processing(paths)
     scope = GatewayControlScope(
         "u-1",
         "feishu",
@@ -710,6 +724,7 @@ def test_btw_becomes_one_thread_user_message_after_model_accepts_it(tmp_path) ->
     paths = gateway_paths(agent)
     paths.processing.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.processing / "req-1.json", _request("req-1"))
+    _reconcile_legacy_processing(paths)
     scope = GatewayControlScope(
         "u-1",
         "feishu",
@@ -864,6 +879,7 @@ def test_provider_ack_consumes_btw_after_exact_turn_enters_closing(tmp_path) -> 
     request["execution_attempt_id"] = attempt_id
     request["turn_phase"] = "open"
     write_json_file(request_path, request)
+    _reconcile_legacy_processing(paths)
     result = execute_gateway_conversation_control(
         agent,
         paths,
@@ -1429,6 +1445,7 @@ def test_btw_follows_durable_task_after_initial_request_finished(tmp_path) -> No
     thread, _link = _bind_durable_task(agent, "req-background")
     paths.processing.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.processing / "req-chat.json", _request("req-chat"))
+    _reconcile_legacy_processing(paths)
 
     result = execute_gateway_conversation_control(
         agent,
@@ -1732,6 +1749,7 @@ def test_linked_live_request_controls_exact_task_and_status_turn(tmp_path) -> No
         "task_path": "",
     }
     write_json_file(paths.processing / "req-current-turn.json", payload)
+    _reconcile_legacy_processing(paths)
 
     steered = execute_gateway_conversation_control(
         agent,
@@ -1768,10 +1786,11 @@ def test_btw_keeps_same_task_across_foreground_to_background_handoff(tmp_path, m
         "task_path": "",
     }
     write_json_file(request_path, payload)
+    _reconcile_legacy_processing(paths)
     real_target = control_service._active_control_target
 
-    def finish_foreground_after_target_lookup(base_agent, gateway_paths_value, scope):
-        target = real_target(base_agent, gateway_paths_value, scope)
+    def finish_foreground_after_target_lookup(base_agent, gateway_paths_value, scope, *, processing=None):
+        target = real_target(base_agent, gateway_paths_value, scope, processing=processing)
         request_path.unlink()
         return target
 
@@ -2434,6 +2453,7 @@ def test_manual_compact_rejects_a_live_turn_and_effort_never_fakes_an_effect(tmp
     paths = gateway_paths(agent)
     paths.processing.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.processing / "req-live.json", _request("req-live"))
+    _reconcile_legacy_processing(paths)
 
     compact = execute_gateway_conversation_control(
         agent,
@@ -3115,14 +3135,20 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, m
     paths = gateway_paths(agent)
     paths.processing.mkdir(parents=True, exist_ok=True)
     write_json_file(paths.processing / "req-1.json", _request("req-1"))
+    _reconcile_legacy_processing(paths)
     port = _free_port()
     server = GatewayHTTPServer(
         port,
         paths,
         params=GatewayHTTPServerParams(agent=agent),
     )
-    server.start()
+    from agent_py_agent.agent.gateway_parts.request_active_index import _database
+
+    # 固定已建投影的 SQLite 伴随文件生命周期，避免后台连接关闭扰动只读断言。
+    ready_reader = sqlite3.connect(_database(paths.inbox).as_uri() + "?mode=ro", uri=True)
     try:
+        ready_reader.execute("SELECT name FROM sqlite_master LIMIT 1").close()
+        server.start()
         body = json.dumps(
             {
                 "command": "/status",
@@ -3167,6 +3193,7 @@ def test_http_control_endpoint_returns_immediate_conversation_status(tmp_path, m
     finally:
         release.set()
         server.stop()
+        ready_reader.close()
 
 
 

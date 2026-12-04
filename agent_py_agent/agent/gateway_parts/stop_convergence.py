@@ -521,14 +521,6 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
                 _stop_fence_roots(agent, owner, paths, scope, manifest, records, roots, selected)
         if len(roots) > _STOP_MANIFEST_TARGET_LIMIT_RECORDS:
             _note_fence_failure(manifest, "root_limit", "target_limit")
-        # 同一请求可在维护重排后再次领取，首次受理所见的 transport 和 runtime 两个代次都须保留。
-        generations = dict.fromkeys(candidates["requests"])
-        for record in records:
-            request_id = _record_id(record)
-            if request_id in generations:
-                with _fence_observation(manifest, "request_generation"):
-                    generations[request_id] = _request_generation(record.payload, request_id)
-        manifest["stop_request_generations"] = generations
         manifest["stop_attempts"] = [list(row) for row in sorted(roots)[:_STOP_MANIFEST_TARGET_LIMIT_RECORDS]]
         manifest["stop_requests"] = sorted(selected)
         manifest["stop_roots"] = sorted(set(manifest["stop_roots"]))
@@ -538,6 +530,15 @@ def freeze_stop_manifest(agent: object, paths, scope, *, prepare_fence: bool = F
                 _freeze_leftover_targets(owner, paths, scope, manifest, records, running)
         manifest["stop_started_at"] = frozen_at
         manifest["frozen_at"] = 0
+    # 即使只中断信号而不发布围栏，重投也只能命中首次看见的 transport 和 runtime 代次。
+    generations = dict.fromkeys(candidates["requests"])
+    for record in records:
+        request_id = _record_id(record)
+        if request_id in generations:
+            with _fence_observation(manifest, "request_generation"):
+                generations[request_id] = _request_generation(record.payload, request_id)
+    manifest["stop_request_generations"] = generations
+    if prepare_fence:
         return manifest
     return refresh_stop_runner_freeze(agent, scope, manifest)
 

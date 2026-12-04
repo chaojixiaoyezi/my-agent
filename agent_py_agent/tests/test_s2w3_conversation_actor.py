@@ -26,6 +26,35 @@ def test_newer_control_invalidates_decision_at_t_commit():
     assert not seq.check_still_current("conversation", admit.expected_seq)
 
 
+def test_held_sequencer_lock_leaves_admission_currency_unknown():
+    seq = actor.ConversationSequencer()
+    command = msg("Admit")
+    admit = seq.decide(command)
+    with seq._lock:
+        assert seq.decide(command).action == "retry"
+        assert seq.check_currency("conversation", admit.expected_seq) is actor.ActorCurrency.LOCK_BUSY
+        assert not seq.check_still_current("conversation", admit.expected_seq)
+    assert seq.check_currency("conversation", admit.expected_seq) is actor.ActorCurrency.CURRENT
+    assert seq.decide(command).action == "already_running"
+    seq.decide(msg("Steer"))
+    assert seq.check_currency("conversation", admit.expected_seq) is actor.ActorCurrency.SUPERSEDED
+
+
+def test_admission_currency_matches_exact_target_after_controls():
+    seq = actor.ConversationSequencer()
+    admit = seq.decide(msg("Admit"))
+    target = ("r1", "a1", 1)
+    assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.CURRENT
+    seq.decide(msg("Steer"))
+    assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.ACTIVE_VERSION_ADVANCED
+    seq.enqueue(msg("Stop", "unrelated"))
+    assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.ACTIVE_VERSION_ADVANCED
+    seq.enqueue(msg("Stop"))
+    assert seq.check_currency("conversation", admit.expected_seq, target=target) is actor.ActorCurrency.STOP_PENDING_OR_ACCEPTED
+    other_attempt = ("r1", "a2", 2)
+    assert seq.check_currency("conversation", admit.expected_seq, target=other_attempt) is actor.ActorCurrency.SUPERSEDED
+
+
 def test_stop_new_late_finish_keeps_new_turn():
     seq = actor.ConversationSequencer()
     seq.decide(msg("Admit"))

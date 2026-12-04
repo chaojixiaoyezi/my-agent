@@ -182,7 +182,7 @@ def test_control_operation_completed_receipt_preserves_typed_error_code(
     monkeypatch.setattr(
         "agent_py_agent.agent.gateway_parts.control_operation_service."
         "execute_gateway_conversation_control",
-        lambda *_args: ConversationControlResult(
+        lambda *_args, control_activity: ConversationControlResult(
             "compact",
             False,
             "interrupted",
@@ -264,7 +264,7 @@ def test_live_control_operation_duplicate_and_status_return_executing_without_bl
     completed: list[GatewayControlOperationReceipt] = []
     calls = 0
 
-    def execute(*_args):
+    def execute(*_args, control_activity):
         nonlocal calls
         calls += 1
         entered.set()
@@ -640,7 +640,7 @@ def test_control_operation_interrupted_after_executing_marker_is_not_repeated(
     paths = gateway_paths(agent)
     calls = 0
 
-    def crash_after_marker(*_args):
+    def crash_after_marker(*_args, control_activity):
         nonlocal calls
         calls += 1
         raise SystemExit("simulated process loss")

@@ -220,23 +220,28 @@ def _certify_empty_birth(db, request: Path, generation: str) -> str:
 
 
 def _empty_hot_spool_at_birth(spool: Path):
-    """仅在首个写前登记事务中证明两个热目录没有待核对的旧件。"""
+    """按固定页核实两个热目录在探测期间稳定，且没有待核对的旧件。"""
     folders = tuple(spool / name for name in _FOLDERS)
     try:
         before = tuple(directory_generation(folder) for folder in folders)
-        if None in before:
-            return None
-        for folder in folders:
+        for folder, identity in zip(folders, before, strict=True):
+            if identity is None:
+                continue
             with os.scandir(folder) as entries:
                 for index, entry in enumerate(entries):
                     if index >= _ACTIVE_INDEX_PAGE_ENTRIES_COUNT or entry.name.endswith(".json"):
                         return None
         after = tuple(directory_generation(folder) for folder in folders)
         if after == before:
-            return tuple(identity[:2] for identity in before)
+            return tuple(identity[:2] if identity is not None else None for identity in before)
     except OSError:
         pass
     return None
+
+
+def active_spool_is_known_empty(inbox: Path) -> bool:
+    """以首次索引写入同一份有界证明确认尚无热请求原件。"""
+    return _empty_hot_spool_at_birth(inbox.parent) is not None
 
 
 # LLM: 本模块可能先于就绪索引建库（重建、直接新建 processing 记录），必须先按就绪索引自己的口径建好它的表，
@@ -442,9 +447,12 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                 pending = any(done != applied for done, applied in frontiers.values())
                 if pending and not include_pending:
                     return ActiveShardRead((), committed, "STATUS_ACTIVE_INDEX_FRONTIER_GAP")
-                names = tuple(name for name, in db.execute(
-                    f"SELECT name FROM active_members WHERE shard IN ({placeholders}) ORDER BY name LIMIT ?",
-                    (*shards, limit + 1)))
+                # 先用 (shard, name) 的顺序逐分片限页，再合并为全局前缀。
+                members = []
+                for shard in dict.fromkeys(shards):
+                    members.extend(name for name, in db.execute(
+                        "SELECT name FROM active_members WHERE shard=? ORDER BY name LIMIT ?", (shard, limit + 1)))
+                names = tuple(sorted(members)[:limit + 1])
                 if pending and len(names) <= limit:
                     # 仅停止完整性复核消费这个超集。意图也按行数限页，避免未决重写放大读量。
                     intents = [name for name, in db.execute(
