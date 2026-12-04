@@ -76,3 +76,10 @@ def test_slow_and_gen2_pauses_stay_visible_after_many_small_collections(driven_m
     assert gc_pause_meter.pause_ms_between(4.0, 9.0) == pytest.approx(150.0, abs=0.001)
     assert gc_pause_meter.pause_ms_between(9.0, 11.0) == pytest.approx(4.0, abs=0.001)
     assert gc_pause_meter.pause_ms_between(26.0, 28.0) == pytest.approx(200.0, abs=0.001)
+
+
+def test_finalizing_callback_does_not_access_cleared_module_globals(monkeypatch):
+    monkeypatch.setattr(gc_pause_meter, "_monotonic", None)
+    monkeypatch.setattr(gc_pause_meter, "_state", None)
+    gc_pause_meter._on_gc("start", {"generation": 2}, interpreter_finalizing=lambda: True)
+    gc_pause_meter._on_gc("stop", {"generation": 2}, interpreter_finalizing=lambda: True)

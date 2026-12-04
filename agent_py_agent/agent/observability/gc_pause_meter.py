@@ -11,6 +11,7 @@ from __future__ import annotations
 
 import gc
 from collections import deque
+from sys import is_finalizing
 from time import monotonic as _monotonic
 
 # 只保留最近这么多次回收的单调起止时刻，足够覆盖一次模型请求的准备窗口；更早的停顿只留在累计和直方图里。
@@ -32,7 +33,10 @@ _by_generation: dict[int, list] = {0: [0, 0.0, 0.0], 1: [0, 0.0, 0.0], 2: [0, 0.
 # LLM: 回调必须极小且不抛异常；没有成对 start 的 stop（安装发生在回收中途）直接忽略。
 #   代别不是 0/1/2 的整数时只记总账，不记分代账。
 # 函数用途: 记录一次回收的单调起止时刻、累计耗时、所属直方图档与分代累计。
-def _on_gc(phase: str, info: dict) -> None:
+def _on_gc(phase: str, info: dict, *, interpreter_finalizing=is_finalizing) -> None:
+    # 解释器清理模块时仍可触发回调，已清除的计量状态不能再读取。
+    if interpreter_finalizing():
+        return
     now = _monotonic()
     if phase == "start":
         _state["started_at"] = now
