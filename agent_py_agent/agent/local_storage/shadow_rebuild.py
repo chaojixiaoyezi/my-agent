@@ -59,7 +59,7 @@ SHADOW_REBUILD_FTS_SAMPLE_COUNT = 5
 # 只在后台为体积超过此下限、且有实质碎片的旧库建影子。
 SHADOW_REBUILD_AUTO_MIN_FILE_BYTES = 512 * 1024 * 1024
 # SQL 进度回调的协作让步频率，以 SQLite 虚拟机指令计。
-SHADOW_REBUILD_SQL_PROGRESS_OPS = 16_384
+SHADOW_REBUILD_SQL_PROGRESS_OP_COUNT = 16_384
 
 _JOURNAL_SCHEMA = "local_db_shadow_rebuild.v1"
 _BACKUP_RETENTION_SCHEMA = "local_db_shadow_backup_retention.v1"
@@ -121,7 +121,7 @@ class _AutomaticWindow:
             return 0
 
         self.check()
-        connection.set_progress_handler(progress, SHADOW_REBUILD_SQL_PROGRESS_OPS)
+        connection.set_progress_handler(progress, SHADOW_REBUILD_SQL_PROGRESS_OP_COUNT)
         try:
             yield
         except sqlite3.OperationalError as error:
