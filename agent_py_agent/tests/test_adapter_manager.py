@@ -14,6 +14,7 @@ import time
 import urllib.error
 from dataclasses import replace
 from pathlib import Path
+from types import SimpleNamespace
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -421,6 +422,229 @@ class TestChannelManagerRouteMessage:
             "control-m-stop-idle",
             "当前没有运行中的内容，无需停止。",
         )
+
+    def test_stop_durable_while_unrelated_poll_and_cleanup_are_blocked(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        manager = ChannelManager(gateway_port=8420, delivery_state_dir=tmp_path, delivery_poll_interval=0.02)
+        adapter = DummyAdapter()
+        adapter.adapter_name = "feishu"
+        manager.register_adapter(adapter)
+        reply = manager._reply_delivery
+        worker = manager._delivery_worker
+        reply._event_hub = None
+        polling = threading.Event()
+        release_poll = threading.Event()
+        cleaning = threading.Event()
+        release_cleanup = threading.Event()
+        second_stop = threading.Event()
+        monkeypatch.setattr(reply, "_poll_progress", None)
+
+        def poll(record):
+            if record.request_id == "busy-poll":
+                polling.set()
+                assert release_poll.wait(10)
+            return None
+
+        def clear(_user_id, handle):
+            assert handle == "original-message:typing"
+            receipt = reply.store.terminal_receipt("first-target")
+            assert receipt["disposition"] == "discarded"
+            cleaning.set()
+            assert release_cleanup.wait(10)
+            return True
+
+        def submit(_payload, msg):
+            if msg.message_id == "stop-two":
+                second_stop.set()
+                return GatewayAskSubmission("second-target", "control", kind="stop")
+            return GatewayAskSubmission("first-target", "control", kind="stop")
+
+        monkeypatch.setattr(reply, "_poll_response", poll)
+        monkeypatch.setattr(adapter, "clear_progress_placeholder", clear)
+        monkeypatch.setattr(manager, "_submit_gateway_payload", submit)
+        reply.enqueue(PendingGatewayReply("busy-poll", "feishu", "ou_poll", "busy", conversation_id="oc_poll"))
+        reply.enqueue(PendingGatewayReply(
+            "first-target", "feishu", "ou_actor", "original-message", conversation_id="oc_first",
+            progress_handle="original-message:typing", created_at=1.0,
+        ))
+        worker.start()
+        try:
+            assert polling.wait(5)
+            assert manager.route_message(IncomingMessage(
+                "feishu", "ou_actor", "/stop", "stop-one", conversation_id="oc_first",
+            ))
+            assert cleaning.wait(5)
+            assert manager.route_message(IncomingMessage(
+                "feishu", "ou_actor", "/stop", "stop-two", conversation_id="oc_second",
+            ))
+            assert second_stop.wait(5)
+            assert not release_poll.is_set() and not release_cleanup.is_set()
+        finally:
+            release_poll.set()
+            release_cleanup.set()
+            worker.stop()
+
+    def test_stop_placeholder_handoff_does_not_keep_same_room_urgent_head(
+        self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    ) -> None:
+        manager = ChannelManager(gateway_port=8420, delivery_state_dir=tmp_path, delivery_poll_interval=0.02)
+        adapter = DummyAdapter()
+        adapter.adapter_name = "feishu"
+        manager.register_adapter(adapter)
+        reply = manager._reply_delivery
+        reply._event_hub = None
+        placeholder_started = threading.Event()
+        release_placeholder = threading.Event()
+        second_stop = threading.Event()
+        monkeypatch.setattr(reply, "_poll_control_receipt", lambda _record: None)
+
+        def submit(_payload, msg):
+            if msg.message_id == "stop-followup":
+                second_stop.set()
+                return GatewayAskSubmission("next-target", "control", kind="stop")
+            return GatewayAskSubmission(
+                "first-target", "control", kind="stop", delivery_status="accepted",
+                control_state="stop_convergence_pending", operation_id="first-stop-operation", receipt_id="first-stop-operation",
+            )
+
+        def placeholder(_user, message_id):
+            assert message_id == "stop-initial"
+            placeholder_started.set()
+            assert release_placeholder.wait(10)
+            return ""
+
+        monkeypatch.setattr(manager, "_submit_gateway_payload", submit)
+        monkeypatch.setattr(adapter, "send_progress_placeholder", placeholder)
+        manager._delivery_worker.start()
+        try:
+            assert manager.route_message(IncomingMessage(
+                "feishu", "ou_actor", "/stop", "stop-initial", conversation_id="oc_same",
+            ))
+            assert placeholder_started.wait(5)
+            assert reply.store.terminal_receipt("first-target")["disposition"] == "discarded"
+            assert manager.route_message(IncomingMessage(
+                "feishu", "ou_actor", "/stop", "stop-followup", conversation_id="oc_same",
+            ))
+            assert second_stop.wait(5)
+            assert not release_placeholder.is_set()
+        finally:
+            release_placeholder.set()
+            manager._delivery_worker.stop()
+
+    def test_late_stop_target_placeholder_is_cleaned_after_reopening_the_store(self, tmp_path: Path) -> None:
+        store = GatewayReplyDeliveryStore(tmp_path)
+        scope = PendingGatewayReply("old-turn", "feishu", "ou_actor", "", conversation_id="oc_chat:thread:topic")
+        assert store.discard_interrupted(scope)
+        unrelated = replace(scope, message_id="other-source", conversation_id="oc_chat:thread:other",
+                            progress_handle="other-source:reaction")
+        assert not store.attach_interrupted_placeholder(unrelated)
+        late = replace(scope, message_id="old-source", progress_handle="old-source:reaction")
+        assert store.put_if_absent(late) == (None, False)
+        assert store.attach_interrupted_placeholder(late)
+        reopened = GatewayReplyDeliveryStore(tmp_path)
+        seen = []
+        worker = GatewayReplyDeliveryWorker(
+            reopened,
+            poll_response=lambda _pending: pytest.fail("cancelled watcher performed a Gateway poll"),
+            deliver_response=lambda _pending, _text: pytest.fail("cancelled watcher sent a final reply"),
+            receipt_callbacks=GatewayReplyReceiptCallbacks(
+                cleanup_interrupted=lambda record: (seen.append(record.progress_handle) is None, True),
+            ),
+        )
+        assert worker.run_once() == 0
+        assert seen == ["old-source:reaction"]
+        assert reopened.terminal_receipt("old-turn")["cleanup_status"] == "completed"
+        assert reopened.pending() == []
+
+    def test_stop_cleans_card_confirmed_after_inflight_post_returns(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent_py_agent.agent.adapter import feishu
+
+        store = GatewayReplyDeliveryStore(tmp_path)
+        provider_entered = threading.Event()
+        release_provider = threading.Event()
+        recalled = []
+        adapter = SimpleNamespace(_get_tenant_access_token=lambda: "test-token")
+        record = PendingGatewayReply("turn", "feishu", "ou_actor", "om_source", conversation_id="oc_chat:thread:topic",
+                                     progress_draft={"render_kind": "card"})
+
+        def provider(method, path, _body, _token):
+            assert (method, path) == ("POST", "/im/v1/messages/om_source/reply")
+            provider_entered.set()
+            assert release_provider.wait(10)
+            return {"code": 0, "data": {"message_id": "om_late_card"}}
+
+        def deliver(pending, _text):
+            return feishu.FeishuAdapter.start_progress_message(
+                adapter, pending.user_id, "", reply_to=pending.message_id,
+                idempotency_key=pending.dispatch["message_key"], render_kind="card", card={"elements": []},
+            )
+
+        def cleanup(pending):
+            recalled.append(pending.interrupted_card_id)
+            return True, True
+
+        monkeypatch.setattr(feishu, "_feishu_msg_api", provider)
+        worker = GatewayReplyDeliveryWorker(
+            store, poll_response=lambda _record: None, deliver_response=lambda *_args: False,
+            deliver_progress=deliver, receipt_callbacks=GatewayReplyReceiptCallbacks(cleanup_interrupted=cleanup),
+        )
+        worker.enqueue(record)
+        claimed = store.claim(record, owner=worker._claim_owner, now=time.time(), ttl=60)
+        thread = threading.Thread(target=worker._dispatch_message, args=(claimed, "draft", ("progress:0", 1)))
+        thread.start()
+        try:
+            assert provider_entered.wait(5)
+            worker.discard_interrupted(replace(record, message_id="", progress_draft={}))
+            receipt = store.terminal_receipt("turn")
+            assert receipt["effect_outcome"] == "unknown"
+            assert receipt["disposition"] == "discarded"
+            assert not recalled
+        finally:
+            release_provider.set()
+            thread.join(5)
+        assert not thread.is_alive()
+        assert store.terminal_receipt("turn")["interrupted_card_id"] == "om_late_card"
+        assert worker.run_once() == 0
+        assert recalled == ["om_late_card"]
+        assert store.terminal_receipt("turn")["progress_card_recalled"] is True
+
+    def test_stop_fences_progress_patch_after_token_fetch(self, tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+        from agent_py_agent.agent.adapter import feishu
+
+        store = GatewayReplyDeliveryStore(tmp_path)
+        getting_token = threading.Event()
+        release_token = threading.Event()
+        provider_attempts = []
+        record = PendingGatewayReply("turn", "feishu", "ou_actor", "om_source", conversation_id="oc_chat",
+                                     progress_draft={"render_kind": "card", "display_message_id": "om_card"})
+
+        def token():
+            getting_token.set()
+            assert release_token.wait(10)
+            return "test-token"
+
+        def deliver(_pending, _text):
+            return feishu.FeishuAdapter.edit_progress_message(
+                SimpleNamespace(_get_tenant_access_token=token), "om_card", "", render_kind="card", card={"elements": []},
+            )
+
+        monkeypatch.setattr(feishu, "_feishu_msg_api", lambda *args: provider_attempts.append(args) or {"code": 0})
+        worker = GatewayReplyDeliveryWorker(store, poll_response=lambda _record: None, deliver_response=lambda *_args: False,
+                                            deliver_progress=deliver)
+        worker.enqueue(record)
+        claimed = store.claim(record, owner=worker._claim_owner, now=time.time(), ttl=60)
+        thread = threading.Thread(target=worker._dispatch_message, args=(claimed, "draft", ("progress:0", 1)))
+        thread.start()
+        try:
+            assert getting_token.wait(5)
+            worker.discard_interrupted(replace(record, message_id="", progress_draft={}))
+            assert store.terminal_receipt("turn")["disposition"] == "discarded"
+        finally:
+            release_token.set()
+            thread.join(5)
+        assert not thread.is_alive()
+        assert provider_attempts == []
 
     def test_stop_terminal_unknown_closes_as_durable_unknown(
         self,

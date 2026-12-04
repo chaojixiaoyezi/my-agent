@@ -31,14 +31,20 @@ from .delivery import (
     _maintain_delivery_projection,
 )
 from .inbound_images import InboundMediaInputError
-from .ingress_index import INGRESS_PENDING_AUTH, IngressIndex, ingress_due_at, ingress_lane
+from .ingress_index import (
+    INGRESS_PENDING_AUTH,
+    INGRESS_STOP_REPLY_PENDING,
+    IngressIndex,
+    ingress_due_at,
+    ingress_lane,
+)
 
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 3
 # 入站记录保留 7 天：足够排查与审计，又不长期占用存储。
 _TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
 _INGRESS_STATES = frozenset(
-    {INGRESS_PENDING_AUTH, "prepared", "payload_ready", "submitted", "placeholder_ready", "completed"}
+    {INGRESS_PENDING_AUTH, "prepared", "payload_ready", "submitted", INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"}
 )
 _NON_DISPATCHABLE_STATES = frozenset({INGRESS_PENDING_AUTH, "completed"})
 
@@ -166,7 +172,7 @@ class GatewayIngressAdvance:
     # LLM: Only worker-recognized post-submission transitions are accepted.
     # 函数用途: 防止回调跳过 watcher 移交或写入未知状态。
     def __post_init__(self) -> None:
-        if self.state not in {"placeholder_ready", "completed", "payload_ready"}:
+        if self.state not in {"placeholder_ready", "completed", "payload_ready", INGRESS_STOP_REPLY_PENDING}:
             raise ValueError(f"invalid gateway ingress advance state: {self.state}")
         if (self.state == "payload_ready") != (isinstance(self.gateway_payload, dict)):
             raise ValueError("invalid gateway ingress continuation")
@@ -1075,7 +1081,7 @@ class GatewayAdapterDeliveryWorker:
                 submission=submission,
                 **common,
             )
-        if record.state == "submitted":
+        if record.state in {"submitted", INGRESS_STOP_REPLY_PENDING}:
             advance = self._advance_submission(record)
             if advance.gateway_payload is not None and record.kind != "observation":
                 raise ValueError("message cannot use observation continuation")

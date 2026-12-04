@@ -138,24 +138,26 @@ class FeishuTypingMixin:
 
     # LLM: Stop cleanup removes the exact Feishu reaction without posting a replacement chat message.
     # 函数用途: 任务中断时撤销原消息上的处理中 reaction。
-    def clear_progress_placeholder(self, user_id: str, handle: str) -> None:
+    def clear_progress_placeholder(self, user_id: str, handle: str) -> bool:
         del user_id
-        if handle and ":" in handle:
-            self._remove_progress_reaction(handle)
+        return not handle or self._remove_progress_reaction(handle)
 
     # LLM: 只撤销原句柄并记录受限状态；失败不阻止最终回复，不能输出供应商错误正文或凭据。
     # 函数用途: 清理临时表情，使失败提示与业务回执保持独立。
-    def _remove_progress_reaction(self, handle: str) -> None:
+    def _remove_progress_reaction(self, handle: str) -> bool:
         message_id, _, reaction_id = handle.partition(":")
         if not (message_id and reaction_id):
-            return
+            return False
         token = self._get_tenant_access_token()  # type: ignore[attr-defined]
         if not token:
             _reaction_diagnostic(message_id, 'remove', 'skipped_token_unavailable')
-            return
+            return False
         try:
             result = _remove_reaction(message_id, reaction_id, token)
-            ok = result.get('code') == 0 and result.get('http_status') in {None, 200, 201}
+            ok = (result.get('code') == 0 and result.get('http_status') in {None, 200, 201}
+                  or result.get('code') == 230110)
             _reaction_diagnostic(message_id, 'remove', 'succeeded' if ok else 'failed', result)
+            return ok
         except Exception as exc:
             _reaction_diagnostic(message_id, 'remove', 'failed', error_type=type(exc).__name__)
+            return False

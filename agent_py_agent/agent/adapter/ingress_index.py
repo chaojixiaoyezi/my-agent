@@ -11,13 +11,15 @@ from ..gateway_parts.recovery_pending_index import private_projection_connection
 
 logger = logging.getLogger(__name__)
 INGRESS_PENDING_AUTH = "pending_auth"
+INGRESS_STOP_REPLY_PENDING = "stop_reply_pending"
 
 
 def ingress_lane(record) -> tuple[str, bool]:
     from ..conversation.control_commands import parse_conversation_control
 
     command = parse_conversation_control(record.content, allow_scoped_stop=True) if record.kind == 'message' else None
-    urgent = command is not None and command.kind == 'stop' and command.valid
+    urgent = (command is not None and command.kind == 'stop' and command.valid
+              and record.state not in {INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"})
     scope = json.dumps((record.channel, record.conversation_id or record.user_id, urgent), separators=(',', ':'))
     return scope, urgent
 
@@ -209,24 +211,22 @@ class IngressIndex:
 
     @staticmethod
     def _settle_lane(db, ingress_id, record) -> None:
-        if record is None:
-            previous = db.execute("SELECT scope FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,)).fetchone()
-            if previous is None:
-                return
-            scope = previous[0]
-        else:
-            scope, urgent = ingress_lane(record)
+        previous = db.execute("SELECT scope FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,)).fetchone()
+        scopes = {previous[0]} if previous is not None else set()
         if record is None or record.state == "completed":
             db.execute("DELETE FROM ingress_lanes WHERE ingress_id = ?", (ingress_id,))
         else:
+            scope, urgent = ingress_lane(record)
+            scopes.add(scope)
             db.execute("INSERT OR REPLACE INTO ingress_lanes VALUES (?, ?, ?, ?, ?)",
                        (ingress_id, scope, urgent, ingress_due_at(record), record.created_at))
-        head = db.execute("SELECT scope, ingress_id, urgent, due_at FROM ingress_lanes WHERE scope = ? "
-                          "ORDER BY created_at, ingress_id LIMIT 1", (scope,)).fetchone()
-        if head is None:
-            db.execute("DELETE FROM ingress_lane_heads WHERE scope = ?", (scope,))
-        else:
-            db.execute("INSERT OR REPLACE INTO ingress_lane_heads VALUES (?, ?, ?, ?)", head)
+        for scope in scopes:
+            head = db.execute("SELECT scope, ingress_id, urgent, due_at FROM ingress_lanes WHERE scope = ? "
+                              "ORDER BY created_at, ingress_id LIMIT 1", (scope,)).fetchone()
+            if head is None:
+                db.execute("DELETE FROM ingress_lane_heads WHERE scope = ?", (scope,))
+            else:
+                db.execute("INSERT OR REPLACE INTO ingress_lane_heads VALUES (?, ?, ?, ?)", head)
 
     def lane_heads(self, *, now: float, urgent: bool, limit: int) -> list[str]:
         with private_projection_connection(self.path, read_only=True) as db:

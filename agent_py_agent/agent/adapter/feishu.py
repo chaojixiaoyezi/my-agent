@@ -123,7 +123,7 @@ def _feishu_msg_api(method: str, path: str, body: dict[str, Any], token: str, *,
     """统一飞书消息 API 调用；GET 不携带正文，其余方法发送 JSON，返回响应对象。"""
     req = urllib.request.Request(
         f"{_FEIHSU_API_BASE}{path}",
-        data=None if method == "GET" else json.dumps(body).encode("utf-8"),
+        data=None if method in {"GET", "DELETE"} else json.dumps(body).encode("utf-8"),
         headers={"Content-Type": "application/json; charset=utf-8", "Authorization": f"Bearer {token}"},
         method=method,
     )
@@ -159,6 +159,7 @@ def _feishu_msg_api_with_retry(
     for attempt in range(attempts):
         if require_active is not None:
             require_active()
+        _require_current_delivery()
         try:
             return _feishu_msg_api(method, path, body, token)
         except Exception as exc:
@@ -169,6 +170,14 @@ def _feishu_msg_api_with_retry(
                 raise
             time.sleep(float(2**attempt))
     raise RuntimeError("unreachable Feishu send retry state")
+
+
+def _require_current_delivery() -> None:
+    from ..delivery.registry import current_component_delivery
+
+    state = current_component_delivery()
+    if state is not None and state.require_current is not None:
+        state.require_current()
 
 
 def _feishu_retryable_send_error(exc: Exception) -> bool:
@@ -1575,12 +1584,31 @@ class FeishuAdapter(FeishuObservationMixin, FeishuUnlockResumeMixin, FeishuTypin
         if render_kind == 'card':
             if not isinstance(card, dict):
                 return False
-            result = _feishu_msg_api('PATCH', f'/im/v1/messages/{message_id}',
-                {'content': json.dumps(card, ensure_ascii=False)}, token)
-            return result.get('code') == 0
-        result = _feishu_msg_api("PUT", f"/im/v1/messages/{message_id}",
-            {"msg_type": "text", "content": json.dumps({"text": text}, ensure_ascii=False)}, token)
+            method = "PATCH"
+            body = {"content": json.dumps(card, ensure_ascii=False)}
+        else:
+            method = "PUT"
+            body = {"msg_type": "text", "content": json.dumps({"text": text}, ensure_ascii=False)}
+        _require_current_delivery()
+        result = _feishu_msg_api(method, f"/im/v1/messages/{message_id}", body, token)
         return result.get("code") == 0
+
+    def recall_progress_card(self, message_id: str) -> bool:
+        if not message_id.startswith("om_"):
+            return False
+        token = self._get_tenant_access_token()
+        if not token:
+            return False
+        try:
+            result = _feishu_msg_api("DELETE", "/im/v1/messages/" + quote(message_id, safe=""), {}, token)
+        except urllib.error.HTTPError as exc:
+            try:
+                result = json.loads(exc.read(16384))
+            except (OSError, ValueError):
+                return False
+            finally:
+                exc.close()
+        return isinstance(result, dict) and result.get("code") in {0, 230110}
 
     def edit_message(self, message_id: str, text: str) -> bool:
         """编辑已发消息(流式落版/订正;markdown 渲染 + post 回落)。"""

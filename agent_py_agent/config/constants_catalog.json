@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1981,
+  "count": 1982,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -34,6 +34,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "首次确认尚在执行的控制回执定向重读前最多等待的秒数。"
+    },
+    {
+      "name": "_INTERRUPTED_CLEANUP_MAX_ATTEMPTS",
+      "file": "agent_py_agent/agent/adapter/delivery.py",
+      "value": 8,
+      "unit": "",
+      "category": "重试",
+      "description": "供应商始终拒绝清理时，记录未确认回执并释放后台重试名额。"
     },
     {
       "name": "_LOOP_ERROR_LOG_INTERVAL_SECONDS",

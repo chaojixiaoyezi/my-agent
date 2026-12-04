@@ -68,7 +68,12 @@ from .ingress import (
     GatewayIngressStore,
     build_gateway_ingress_record,
 )
-from .ingress_index import INGRESS_PENDING_AUTH, IngressAuthCoverageError, ingress_lane
+from .ingress_index import (
+    INGRESS_PENDING_AUTH,
+    INGRESS_STOP_REPLY_PENDING,
+    IngressAuthCoverageError,
+    ingress_lane,
+)
 from .protocol import IncomingMessage, provider_message_reference
 
 logger = logging.getLogger(__name__)
@@ -619,6 +624,8 @@ class _ChannelIngressCoordinator:
                 raise ValueError('observation receipt is invalid')
             return GatewayIngressAdvance('completed')
         if isinstance(record.submission, dict) and record.submission.get("kind") in {"credential_error", "input_error"}:
+            if ingress_lane(record)[1]:
+                return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
             if not self._manager._send_gateway_reply(_gateway_ingress_message(record), record.ingress_id, record.submission["message"]):
                 raise RuntimeError("gateway credential error delivery was not accepted")
             return GatewayIngressAdvance("completed")
@@ -628,8 +635,20 @@ class _ChannelIngressCoordinator:
         request_id = submission.request_id
         if submission.status == "control":
             request_id = request_id or f"control-{record.provider_message_id}"
-            if _control_submission_needs_watcher(submission):
+            needs_watcher = _control_submission_needs_watcher(submission)
+            if needs_watcher:
                 _validate_control_receipt_submission(submission)
+            if submission.kind == "stop":
+                accepted = submission.delivery_status == "accepted" or (
+                    submission.ok and not submission.delivery_status and not needs_watcher
+                )
+                if accepted:
+                    self._manager._discard_interrupted_reply(record, submission.request_id or submission.target_turn_id)
+                    if submission.ok and not needs_watcher:
+                        return GatewayIngressAdvance("completed")
+                if ingress_lane(record)[1]:
+                    return GatewayIngressAdvance(INGRESS_STOP_REPLY_PENDING)
+            if needs_watcher:
                 adapter = self._manager._adapters.get(record.channel)
                 if adapter is None:
                     raise RuntimeError(
@@ -643,12 +662,6 @@ class _ChannelIngressCoordinator:
                     "placeholder_ready",
                     progress_handle=handle,
                 )
-            if submission.kind == "stop" and submission.ok:
-                self._manager._discard_interrupted_reply(
-                    msg,
-                    submission.request_id,
-                )
-                return GatewayIngressAdvance("completed")
             reply_id = submission.operation_id or request_id
             # S12：控制回执里宿主给出的路径展示事实覆盖本条入站消息的路由元数据，同敏感命令出口。
             msg.metadata["host_path_display"] = submission.host_path_display
@@ -721,6 +734,8 @@ class _ChannelIngressCoordinator:
             current is not None
             and current.progress_handle == record.progress_handle
         ):
+            return
+        if current is None and self._manager._reply_delivery.attach_interrupted_placeholder(pending):
             return
         adapter = self._manager._adapters.get(record.channel)
         if adapter is not None:
@@ -1249,6 +1264,7 @@ class ChannelManager:
                 poll_input=self._poll_gateway_input_receipt,
                 poll_control=self._poll_gateway_control_receipt,
                 clear_placeholder=self._clear_consumed_input_placeholder,
+                cleanup_interrupted=self._clear_interrupted_reply_progress,
             ),
             poll_interval=delivery_poll_interval,
             event_hub=self._reply_poll_client.in_process_hub,
@@ -1569,24 +1585,12 @@ class ChannelManager:
         except Exception as exc:
             logger.warning("敏感命令回复发送失败 channel=%s error_type=%s", msg.channel, type(exc).__name__)
 
-    # LLM: Match both request and trusted channel scope before suppressing a late reply.
-    # 函数用途: `/stop` 成功后丢弃当前会话该请求的旧回复并撤掉占位提示。
-    def _discard_interrupted_reply(self, msg: IncomingMessage, request_id: str) -> None:
-        records = self._reply_delivery.discard_where(
-            lambda record: (
-                record.request_id == request_id
-                and record.channel == msg.channel
-                and record.user_id == msg.user_id
-                and record.conversation_id == msg.conversation_id
-            ),
-            reason="conversation_user_stop",
-            request_id=request_id,
-        )
-        adapter = self._adapters.get(msg.channel)
-        if adapter is None:
-            return
-        for record in records:
-            adapter.clear_progress_placeholder(record.user_id, record.progress_handle)
+    def _discard_interrupted_reply(self, ingress: GatewayIngressRecord, request_id: str) -> None:
+        chat_type, chat_id = _gateway_ingress_channel_identity(ingress)
+        self._reply_delivery.discard_interrupted(PendingGatewayReply(
+            request_id, ingress.channel, ingress.user_id, "", conversation_id=ingress.conversation_id,
+            channel_chat_type=chat_type, channel_chat_id=chat_id,
+        ))
 
     # LLM: 当前及准确引用附件沿原/ask身份落owner，整组成功才发布路径/refs；确定坏图抛typed错误，路径及暂态仍原门。
     # 函数用途: 准备整组附件并提供本次真实图片refs，引用读取失败不会泄露部分图片或复制父sender权限。
@@ -1742,6 +1746,27 @@ class ChannelManager:
             pending.user_id,
             pending.progress_handle,
         )
+
+    def _clear_interrupted_reply_progress(self, pending: PendingGatewayReply) -> tuple[bool, bool]:
+        adapter = self._adapters.get(pending.channel)
+        reaction_done = not pending.progress_handle
+        card_id = pending.interrupted_card_id
+        card_done = not card_id
+        if adapter is None:
+            return reaction_done, card_done
+        if not reaction_done:
+            try:
+                reaction_done = adapter.clear_progress_placeholder(pending.user_id, pending.progress_handle) is not False
+            except Exception as exc:
+                logger.warning("通道撤销处理中反馈失败 error_type=%s", type(exc).__name__)
+        if not card_done:
+            recall = getattr(adapter, "recall_progress_card", None)
+            if callable(recall):
+                try:
+                    card_done = recall(card_id) is True
+                except Exception as exc:
+                    logger.warning("通道撤销进度卡片失败 error_type=%s", type(exc).__name__)
+        return reaction_done, card_done
 
     # -------------------------------------------------------------------------
     # 活跃通道查询

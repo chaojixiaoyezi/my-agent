@@ -67,10 +67,11 @@ def provider_replay_allowed(provider, receipt: Mapping | ComponentReceipt, *, no
 class ComponentDeliveryState:
     """原 delivery/operation 记录的一次内存工作视图；每次变更先经宿主 sink 落原账。"""
 
-    def __init__(self, receipts=(), *, persist=None, reply_policy: str = ''):
+    def __init__(self, receipts=(), *, persist=None, require_current=None, reply_policy: str = ''):
         self.receipts = {item.component_id: item for item in (
             value if isinstance(value, ComponentReceipt) else ComponentReceipt(**value) for value in receipts)}
         self.persist = persist
+        self.require_current = require_current
         self.reply_policy = reply_policy
 
     def snapshot(self) -> tuple[dict, ...]:
