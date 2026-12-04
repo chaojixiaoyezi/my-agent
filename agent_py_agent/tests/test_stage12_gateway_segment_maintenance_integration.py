@@ -14,23 +14,43 @@ from agent_py_agent.agent.common.json_io import write_json_file_atomic as write_
 from agent_py_agent.agent.conversation import store_io as compact
 from agent_py_agent.agent.conversation.compact_checkpoint import _read_cold_payload
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+from agent_py_agent.agent.gateway_parts import recovery
 from agent_py_agent.agent.gateway_parts import runtime_file_retention as terminal
-from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+from agent_py_agent.agent.gateway_parts.io import (
+    gateway_lock_retirement_scope,
+    gateway_turn_transition,
+    write_json_file_atomic,
+)
+from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.observability import task_call_retention as telemetry
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.settings.config import load_config
-from agent_py_agent.agent.settings.live_switches import live_config_write_scope, refresh_live_switches
+from agent_py_agent.agent.settings.live_switches import (
+    live_config_write_scope,
+    refresh_live_switches,
+)
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
-from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, ensure_owner_home
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    ensure_owner_home,
+    home_paths_with_owner,
+)
 from agent_py_agent.agent.user_space.storage_migration import legacy_segment_unlink_guard
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayRunContext
+from agent_py_agent.tests import test_stage12_gateway_loose_file_packing as gateway_fixtures
 from agent_py_agent.tests.test_stage12_compact_evidence_packing import _raw, _ref
 from agent_py_agent.tests.test_stage12_gateway_loose_file_packing import _values
 from agent_py_agent.tests.test_stage12_task_call_packing import old_task
 from agent_py_agent.tests.test_stage12_tool_result_packing import body, legacy_path
+from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import (
+    _old_birth,
+    _turn_lock,
+    _write_stop_fact,
+)
 
 _DAY = 86400
 _RECORDS = 1024
@@ -161,7 +181,7 @@ def _verify_reads(owners, paths, inputs):
 def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, monkeypatch):
     base = ensure_my_agent_home(tmp_path / "home")
     scoped = ensure_owner_home(base.root, OwnerIdentity.provider_user("feishu", "ou-stage12"))
-    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths = gateway_paths_from_root(base.owner_workspace_dir / "runtime/services/gateway")
     start = time.time()
     inputs = _legacy_input_files(paths, start)
     originals = {path: entry[2] for path, entry in inputs.items()}
@@ -371,3 +391,111 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     assert all(path.read_bytes() == originals[path] for path in protected)
     _verify_reads(owners, paths, inputs)
     print(f"第 8 天按实时 0 天配置回收：读回合包数据，按两边任务保全保留 {len(protected)} 个原件")
+
+
+def test_host_pack_turn_keeps_both_channels_under_legal_hold(tmp_path, monkeypatch):
+    host = ensure_my_agent_home(tmp_path / "host")
+    scoped = ensure_owner_home(host.root, OwnerIdentity.provider_user("feishu", "ou-stage12-hold"))
+    fallback = home_paths_with_owner(host, scoped)
+    paths = gateway_paths_from_root(host.owner_workspace_dir / "runtime/services/gateway")
+    config_path = tmp_path / "agent.yaml"
+    config_path.write_text("storage_migration_cpu_budget_percent: 100\n"
+                           "retention_scan_slice_ms: 500\n"
+                           "legacy_segment_unlink_grace_days: 0\n", encoding="utf-8")
+    config = load_config(config_path)
+    migration = gateway_loops._GatewayStorageMigrationController(
+        GatewayRunContext(agent=SimpleNamespace(config=config, home_paths=fallback),
+                          paths=paths, config_path=config_path),
+    )
+    start = gateway_fixtures._NOW
+    now = start
+    host_policy = json.loads(host.owner_retention_json.read_bytes())
+    fallback_policy = json.loads(fallback.owner_retention_json.read_bytes())
+    write_owner_json(fallback.owner_retention_json, {**fallback_policy, "maintenance_enabled": True, "legal_hold": False})
+    write_owner_json(host.owner_retention_json, {**host_policy, "maintenance_enabled": True, "legal_hold": False})
+
+    def values_for_channel(paths, key):
+        submitted, response, receipt = _values(paths, key)
+        channel, _ = key.split("-", 1)
+        submitted["metadata"]["channel"] = channel
+        submitted["user_id"] = "main" if channel == "local" else "ou-stage12-hold"
+        return submitted, response, replace(
+            receipt, prepared_request=submitted,
+            client_input_digest=delivery._prepared_request_digest(submitted),
+            prepared_payload_digest=delivery._prepared_payload_digest(submitted),
+        )
+
+    originals, primary = {}, {}
+    monkeypatch.setattr(gateway_fixtures, "_values", values_for_channel)
+
+    def finish(key, *, success):
+        raw_primary = gateway_fixtures._finish(paths, key, new=False, success=success, sealed_stream=True)
+        primary[key] = {paths.root / relative: raw for relative, raw in raw_primary.items()}
+        folder = paths.done if success else paths.failed
+        stream = folder / f"{key}.chunks.jsonl"
+        stream.write_bytes(json.dumps({"event": "delta", "text": key}).encode() + b"\n")
+        marker = recovery._terminal_projection_marker_path(paths, key)
+        originals.update((path, path.read_bytes()) for path in (folder / f"{key}.json", marker, stream))
+
+    receipts = []
+    dispatch = gateway_loops._compact_legacy_slice
+
+    def observe_dispatch(kind, source, options, *, still_idle):
+        assert kind == "gateway_terminal" and source == paths
+        report = dispatch(kind, source, {**options, "now": now}, still_idle=still_idle)
+        receipts.append(report)
+        return report
+
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", observe_dispatch)
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(**{**vars(time), "time": lambda: now}))
+
+    def sweep():
+        receipts.clear()
+        for _ in range(100):
+            assert migration._host_pack_turn()
+            report = receipts[-1]
+            assert report is not None and not report["errors"], report
+            if report["complete"]:
+                return Counter({field: sum(report[field] for report in receipts)
+                                for field in ("packed", "unlinked", "cohort_packed", "cohort_unlinked")})
+        pytest.fail(f"宿主终态扫描未收尾: {receipts}")
+
+    for channel in ("local", "feishu"):
+        finish(f"{channel}-before", success=True)
+    assert sweep()["unlinked"] == 6
+    assert all(not path.exists() for files in primary.values() for path in files)
+    for channel in ("local", "feishu"):
+        finish(f"{channel}-held", success=False)
+    assert len(originals) == 12
+    for key in primary:
+        with gateway_turn_transition(paths, key):
+            assert _turn_lock(paths, key).is_file()
+
+    write_owner_json(host.owner_retention_json, {**host_policy, "maintenance_enabled": True, "legal_hold": True})
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    with standalone_lifecycle_guard(paths.root) as lifecycle, gateway_lock_retirement_scope(paths, lifecycle) as drained:
+        assert drained
+        for day in (366, 374):
+            now = start + day * _DAY
+            held = sweep()
+            assert held["unlinked"] == held["cohort_unlinked"] == 0
+            assert all(path.read_bytes() == raw for path, raw in originals.items())
+            assert all(path.read_bytes() == raw for key, files in primary.items() if key.endswith("-held")
+                       for path, raw in files.items())
+            assert all(_turn_lock(paths, key).is_file() for key in primary)
+            with terminal._segment_index(paths) as db:
+                assert set(db.execute("SELECT name,stream_only FROM terminal_cohort")) == {
+                    (f"{key}.json", 0) for key in primary
+                }
+
+        write_owner_json(host.owner_retention_json, {**host_policy, "maintenance_enabled": True, "legal_hold": False})
+        thawed = sweep()
+        assert thawed["unlinked"] == 6 and thawed["cohort_unlinked"] == 12
+        assert all(not _turn_lock(paths, key).exists() for key in primary)
+        with terminal._segment_index(paths) as db:
+            assert list(db.execute("SELECT name FROM terminal_cohort")) == []
+
+    for path, raw in originals.items():
+        assert not path.exists()
+        assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == raw

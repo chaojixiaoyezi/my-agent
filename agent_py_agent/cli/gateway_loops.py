@@ -125,6 +125,7 @@ from ..agent.user_space.owner_resolver import (
     OwnerIdentity,
     home_paths_with_owner,
     owner_identity_from_config,
+    owner_identity_from_owner_id,
     resolve_owner_home,
     resolve_owner_home_location,
 )
@@ -3034,6 +3035,24 @@ class _GatewayStorageMigrationController:
     def _pack_source_present(directory: Path) -> bool:
         return directory.is_dir() and not directory.is_symlink()
 
+    def _host_pack_owner_root(self, paths: GatewayPaths) -> Path | None:
+        from ..agent.common.host_path_safety import is_real_directory_within
+
+        root = paths.root
+        canonical = root.parts[-4:] == ("workspace", "runtime", "services", "gateway")
+        # 自定义 Gateway 目录仍由启动当前宿主的 owner 管理。
+        candidate = root.parents[3] if canonical else self._base_home
+        if candidate is None or not candidate.is_absolute() or self.owners_dir is None:
+            return None
+        owners = Path(self.owners_dir)
+        try:
+            owner_identity_from_owner_id(candidate.relative_to(owners).as_posix())
+        except ValueError:
+            return None
+        if not is_real_directory_within(owners.parent, root if canonical else candidate):
+            return None
+        return candidate
+
     def _pack_slice(self, kind, source) -> bool | None:
         from ..agent.settings.live_switches import refresh_live_switches
         from ..agent.user_space.storage_migration import (
@@ -3063,9 +3082,16 @@ class _GatewayStorageMigrationController:
                 # Compact 入口拿的是同一 owner 的 compact 子目录，工具结果入口直接拿 owner 根。
                 owner_root = source.parent if kind == "compact_evidence" else source
                 options["allow_unlink"] = legacy_segment_owner_allows_unlink(owner_root)
+            elif kind == "gateway_terminal":
+                owner_root = self._host_pack_owner_root(source)
+                options["allow_unlink"] = owner_root is not None and legacy_segment_owner_allows_unlink(owner_root)
 
             def unlink_guard(packed_at):
-                return legacy_segment_unlink_guard(config, owner_root, packed_at, now=time.time())
+                # 新格式没有旧件冷静期，仍须持同一最新 owner 授权直到删除提交。
+                return legacy_segment_unlink_guard(
+                    config if packed_at is not None else None, owner_root,
+                    packed_at if packed_at is not None else 0, now=time.time(),
+                )
 
             options["unlink_guard"] = unlink_guard
             if period := config.cold_segment_period:

@@ -1047,13 +1047,14 @@ def _in_flight(paths, name):
     return any(_present(folder / name) for folder in (paths.inbox, paths.processing))
 
 
-def _legacy_unlink_permission(rows, unlink_guard):
+def _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
     """一组在同一许可内删除，以组内最新的旧件发表时刻计算冷静期。"""
     packed_at = max((row[-2] for row in rows if row[-1]), default=None)
-    return unlink_guard(packed_at) if packed_at is not None and unlink_guard is not None else nullcontext(True)
+    return unlink_guard is None or unlink_scope.enter_context(unlink_guard(packed_at))
 
 
-def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, unlink_guard=None, deadline=None, database=None):
+def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink, unlink_guard, unlink_scope,
+                       deadline=None, database=None):
     parts = _key("input_receipts", name)
     path = paths.root.joinpath(*parts)
     first = _snapshot(paths, parts)
@@ -1081,18 +1082,18 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, unlink_gua
                                  legacy=legacy, now=now, period=period, max_bytes=max_bytes, deadline=deadline,
                                  database=database)
         row = rows[0]
-        if row[-1] and now - row[-2] < grace:
+        if not allow_unlink or row[-1] and now - row[-2] < grace:
             return int(created), 0
         _verify_publication(paths, members, rows)
-        with _legacy_unlink_permission(rows, unlink_guard) as allowed:
-            if not allowed:
-                return int(created), 0
-            _remove_verified(paths, parts, before)
+        if not _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
+            return int(created), 0
+        _remove_verified(paths, parts, before)
     release_moved_lock_sidecar(path)
     return int(created), 1
 
 
-def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, unlink_guard=None, deadline=None, database=None):
+def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, allow_unlink=True, unlink_guard=None,
+                      unlink_scope=None, deadline=None, database=None):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .owner_retention import _aged_archived_terminal
     from .recovery import _same_terminal_response, _terminal_projection_current_marker
@@ -1130,17 +1131,16 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, unlink_guar
         members = [(directory, name, raw, snap.stat.st_mtime_ns) for directory, _, snap, raw in hot]
         rows, created = _publish(paths, members, legacy=legacy, now=now, period=period, max_bytes=max_bytes,
                                  deadline=deadline, database=database, cohort=(name, terminal["completed_at"]))
-        if any(row[-1] and (grace is None or now - row[-2] < grace) for row in rows):
+        if not allow_unlink or any(row[-1] and (grace is None or now - row[-2] < grace) for row in rows):
             return created, 0
         _verify_publication(paths, members, rows)
         if _in_flight(paths, name) or _terminal_projection_current_marker(paths, canonical) != marker:
             return created, 0
-        with _legacy_unlink_permission(rows, unlink_guard) as allowed:
-            if not allowed:
-                return created, 0
-            # 先移投影。中断时 canonical 仍可被既有恢复链补出 response。
-            for _, parts, snapshot, _ in reversed(hot):
-                _remove_verified(paths, parts, snapshot)
+        if not _legacy_unlink_permission(rows, unlink_guard, unlink_scope):
+            return created, 0
+        # 先移投影。中断时 canonical 仍可被既有恢复链补出 response。
+        for _, parts, snapshot, _ in reversed(hot):
+            _remove_verified(paths, parts, snapshot)
     for path in (canonical, response):
         release_moved_lock_sidecar(path)
     retire_gateway_turn_transition(paths, canonical.stem)
@@ -1231,7 +1231,7 @@ def _seed_terminal_cohort(paths, db, name):
 
 
 def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now, period, max_bytes, grace,
-                                   unlink_guard, deadline, result, replay):
+                                   allow_unlink, unlink_guard, unlink_scope, deadline, result, replay):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .io import gateway_terminal_references_drained
     from .owner_retention import (
@@ -1311,6 +1311,7 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
                     raise DataCorruptionError("gateway_terminal_cohort_projection_conflict")
                 snapshots.append((parts, snapshot))
                 members.append((directory, leaf, snapshot.content, snapshot.stat.st_mtime_ns))
+            rows = []
             if members:
                 rows, created = _publish(paths, members, legacy=any(row[-1] for row in primary_rows), now=now,
                                          period=period, max_bytes=max_bytes, deadline=deadline, database=db)
@@ -1321,34 +1322,37 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
                 if (_in_flight(paths, name) or _present(canonical) or _present(response)
                         or _terminal_projection_current_marker(paths, canonical) != marker):
                     return
-                # 1203 的 sealed_v1 客户端只读旧 locator。已在新段的流须由原写口补封并回读后才能移走。
-                uncovered_streams = set()
-                for parts, snapshot in snapshots:
-                    if parts[-1] != stream:
-                        continue
-                    relative = "/".join(parts)
-                    sealed = _lookup_legacy_sealed_receipt(paths, relative, deadline=deadline)
-                    if sealed == snapshot.content:
-                        continue
-                    if sealed is not None:
-                        raise DataCorruptionError("gateway_legacy_chunk_replay_conflict")
-                    uncovered_streams.add(parts)
-                    cost = 2 * len(snapshot.content) + 512  # 含 base64 与回执头的保守上界。
-                    if (replay["bytes"] + cost <= _RECEIPT_MAX_SEGMENT_BYTES
-                            and relative not in replay["pending"].get(request_id, ())):
-                        replay["pending"].setdefault(request_id, {})[relative] = cost
-                        replay["bytes"] += cost
-                with _legacy_unlink_permission([*primary_rows, *rows], unlink_guard) as allowed:
-                    if not allowed:
-                        return
-                    remove_streams = not drained or gateway_terminal_references_drained(paths, request_id, terminal)
-                    for parts, snapshot in snapshots:
-                        if parts[-1] == stream and (not remove_streams or parts in uncovered_streams):
-                            stream_pending = True
-                            continue
-                        _remove_verified(paths, parts, snapshot)
-                        removed.append(parts)
-                        result["cohort_unlinked"] += 1
+            if not allow_unlink:
+                return
+            # 1203 的 sealed_v1 客户端只读旧 locator。已在新段的流须由原写口补封并回读后才能移走。
+            uncovered_streams = {}
+            for parts, snapshot in snapshots:
+                if parts[-1] != stream:
+                    continue
+                relative = "/".join(parts)
+                sealed = _lookup_legacy_sealed_receipt(paths, relative, deadline=deadline)
+                if sealed == snapshot.content:
+                    continue
+                if sealed is not None:
+                    raise DataCorruptionError("gateway_legacy_chunk_replay_conflict")
+                uncovered_streams[parts] = 2 * len(snapshot.content) + 512  # 含 base64 与回执头的保守上界。
+            # 即使旧文件已经不存在，冻结时也保留 cohort 与回合锁的清退责任。
+            if not _legacy_unlink_permission([*primary_rows, *rows], unlink_guard, unlink_scope):
+                return
+            for parts, cost in uncovered_streams.items():
+                relative = "/".join(parts)
+                if (replay["bytes"] + cost <= _RECEIPT_MAX_SEGMENT_BYTES
+                        and relative not in replay["pending"].get(request_id, ())):
+                    replay["pending"].setdefault(request_id, {})[relative] = cost
+                    replay["bytes"] += cost
+            remove_streams = not drained or gateway_terminal_references_drained(paths, request_id, terminal)
+            for parts, snapshot in snapshots:
+                if parts[-1] == stream and (not remove_streams or parts in uncovered_streams):
+                    stream_pending = True
+                    continue
+                _remove_verified(paths, parts, snapshot)
+                removed.append(parts)
+                result["cohort_unlinked"] += 1
     finally:
         for parts in removed:
             release_moved_lock_sidecar(paths.root.joinpath(*parts))
@@ -1460,7 +1464,8 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                                           period: str = "day", max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float,
                                           now: float | None = None,
-                                          unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None) -> dict:
+                                          allow_unlink: bool = True,
+                                          unlink_guard: Callable[[float | None], AbstractContextManager[bool]] | None = None) -> dict:
     """每片保存目录续点。首次发表时间决定宽限期，源文件 mtime 不参与计算。"""
     timestamp = time.time() if now is None else now
     cold_segment_bucket(period, timestamp)
@@ -1527,11 +1532,12 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     return True
                 try:
                     _key("requests/terminal", name)
-                    with try_gateway_turn_transition(paths, name[:-5]) as acquired:
+                    with ExitStack() as unlink_scope, try_gateway_turn_transition(paths, name[:-5]) as acquired:
                         if acquired:
                             _retire_terminal_cohort_locked(paths, db, name, stream_only=stream_only, before=before,
                                                            now=timestamp, period=period, max_bytes=max_bytes,
                                                            grace=unlink_grace_seconds, unlink_guard=unlink_guard,
+                                                           allow_unlink=allow_unlink, unlink_scope=unlink_scope,
                                                            deadline=deadline, result=result, replay=replay)
                 except (ValueError, TypeError, OSError, sqlite3.Error, DataCorruptionError) as exc:
                     if isinstance(exc, (BlockingIOError, TimeoutError)):
@@ -1607,14 +1613,15 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     _key(directory, name)
                     if directory == "responses" and (paths.terminal / name).exists():
                         continue
-                    with try_gateway_turn_transition(paths, name[:-5]) as acquired:
+                    with ExitStack() as unlink_scope, try_gateway_turn_transition(paths, name[:-5]) as acquired:
                         if not acquired or _in_flight(paths, name):
                             result["skipped"] += 1
                             continue
                         operation = _pack_input_locked if idx == 0 else _pack_pair_locked
                         packed, unlinked = operation(paths, name, now=timestamp, period=period,
                                                      max_bytes=max_bytes, grace=unlink_grace_seconds, deadline=deadline,
-                                                     database=db, unlink_guard=unlink_guard)
+                                                     database=db, allow_unlink=allow_unlink,
+                                                     unlink_guard=unlink_guard, unlink_scope=unlink_scope)
                         result["packed"] += packed
                         result["unlinked"] += unlinked
                         result["skipped"] += int(not packed and not unlinked)
