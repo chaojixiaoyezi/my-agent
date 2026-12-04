@@ -1,11 +1,13 @@
 """验证离线段的旧格式回填、预算拒绝和跨行原子性。"""
 from __future__ import annotations
 
+import hashlib
 import json
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing
+from decimal import Decimal
 
 import pytest
 
@@ -16,6 +18,7 @@ from agent_py_agent.agent.runtime_db.operations import tool_operation_request_fi
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.runtime_db.rollback_tool_results import prepare_runtime_db_rollback
 from agent_py_agent.agent.runtime_db.tool_result_blobs import (
+    ToolResultBlob,
     commit_tool_result_blob,
     externalize_tool_result,
     write_tool_result_blob,
@@ -29,7 +32,8 @@ def published(tmp_path, monkeypatch):
     return _publish(tmp_path, monkeypatch)[:4]
 
 
-def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_supplement=False):
+def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_supplement=False,
+             external_number=None):
     repo = RuntimeRepository(tmp_path / "runtime.db")
     (tmp_path / "retention.json").write_text(json.dumps(MemoryRetentionPolicy().to_dict()))
     chains = [repo.record_run_creation(owner_id="owner", run_id="run-0"),
@@ -37,6 +41,11 @@ def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_sup
     original_body = {"output": "old-output " * 30000, "result_envelope": {"legacy": True}}
     slim, blob = externalize_tool_result(original_body)
     assert blob is not None
+    if external_number is not None:
+        values = f'"legacy":true,"values":[{external_number},1,1e0,-0e0,true,null,"结果 {external_number}"]'
+        data = blob.data.replace(b'"legacy":true', values.encode("utf-8"))
+        blob = ToolResultBlob(hashlib.sha256(data).hexdigest(), data)
+        slim["externalized"].update(ref=blob.ref, bytes=len(blob.data))
     write_tool_result_blob(tmp_path, blob)
     with repo.transaction() as conn:
         conn.execute("UPDATE agent_runs SET status='done'")
@@ -47,6 +56,8 @@ def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_sup
             raw_outcome = json.dumps(outcome)
             if idx == 0:
                 raw_outcome = raw_outcome[:-1] + ', "measurement": 0.10000000000000000001}'
+            elif external_number is not None:
+                raw_outcome = raw_outcome[:-1] + ', "measurement": 0.10000000000000000002}'
             conn.execute(
                 "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
                 "tool_operation_generation,operation_type,status,created_at,settled_at,updated_at,outcome_json) "
@@ -474,3 +485,42 @@ def test_retry_compares_exact_fractional_value_from_native_archive(published, re
     else:
         assert retry["error_code"] == "ARCHIVE_RESTORE_OPERATION_CONFLICT"
     assert _operations(repo)[0][2] == changed
+
+
+@pytest.mark.parametrize("with_supplement", [False, True], ids=["primary", "supplement"])
+def test_restore_keeps_external_outcome_and_body_number_tokens(tmp_path, monkeypatch, with_supplement):
+    body_number = "0.10000000000000000001"
+    outer_number = "0.10000000000000000002"
+    repo, _, primary, original_body, supplement = _publish(
+        tmp_path, monkeypatch, with_supplement=with_supplement, external_number=body_number,
+    )
+    args = {"supplements": ((supplement["relative_path"], supplement["sha256"]),)} if supplement else {}
+    applied = _run(repo, primary, apply=True, **args)
+    assert applied["state"] == "segment_restored" and applied["missing_rows"] == 2
+
+    restored = _operations(repo)[1][2]
+    assert f'"measurement":{outer_number}' in restored
+    assert f'"values":[{body_number},1,1e0,-0e0,true,null,"结果 {body_number}"]' in restored
+    outcome = json.loads(restored, parse_float=Decimal)
+    assert outcome["measurement"] == Decimal(outer_number)
+    assert outcome["result"]["output"] == original_body["output"]
+    values = outcome["result"]["result_envelope"]["values"]
+    assert values[0] == Decimal(body_number)
+    assert [type(value) for value in values] == [Decimal, int, Decimal, Decimal, bool, type(None), str]
+    assert values[3].is_zero() and values[3].is_signed()
+
+    equivalent = restored.replace(f'"measurement":{outer_number}', '"measurement":1.0000000000000000002e-1')
+    equivalent = equivalent.replace(f'"values":[{body_number}', f'"values":[{body_number}00')
+    with repo.transaction() as conn:
+        conn.execute("UPDATE tool_operations SET outcome_json=? WHERE operation_id='op-1'", (equivalent,))
+        conn.execute("DELETE FROM tool_operations WHERE operation_id='op-0'")
+    retry = _run(repo, primary, apply=True, **args)
+    assert retry["state"] == "segment_restored" and retry["missing_rows"] == 1
+    assert _operations(repo)[1][2] == equivalent
+
+    rounded = restored.replace(f'"values":[{body_number}', '"values":[0.1')
+    with repo.transaction() as conn:
+        conn.execute("UPDATE tool_operations SET outcome_json=? WHERE operation_id='op-1'", (rounded,))
+    retry = _run(repo, primary, apply=True, **args)
+    assert retry["error_code"] == "ARCHIVE_RESTORE_OPERATION_CONFLICT"
+    assert _operations(repo)[1][2] == rounded

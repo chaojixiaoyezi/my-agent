@@ -118,6 +118,40 @@ def _catalog(home, reviewed, max_bytes, max_rows, generation, deadline):
     return entries, identity, frozenset(pending)
 
 
+class _JsonFraction(str):
+    """保留 JSON 解码器已识别的小数字面量，写回时无需经过浮点数。"""
+
+
+def _dump_outcome(value: object) -> str:
+    encode = json.JSONEncoder(ensure_ascii=False, separators=(",", ":")).encode
+    chunks: list[str] = []
+    # 保持严格读口允许的嵌套深度，避免在写回时额外消耗 Python 调用栈。
+    pending = [(enumerate(((None, value),)), "")]
+    while pending:
+        members, closing_token = pending[-1]
+        for index, (key, item) in members:
+            if index:
+                chunks.append(",")
+            if key is not None:
+                chunks.extend((encode(key), ":"))
+            if isinstance(item, _JsonFraction):
+                chunks.append(item)
+            elif isinstance(item, dict):
+                chunks.append("{")
+                pending.append((enumerate(item.items()), "}"))
+                break
+            elif isinstance(item, list):
+                chunks.append("[")
+                pending.append((enumerate((None, child) for child in item), "]"))
+                break
+            else:
+                chunks.append(encode(item))
+        else:
+            pending.pop()
+            chunks.append(closing_token)
+    return "".join(chunks)
+
+
 def _legacy_outcome(operation: dict, record: dict) -> str | None:
     outcome_raw = operation["outcome_json"]
     if not isinstance(outcome_raw, str) or not _immutable(operation["status"], operation["settled_at"], outcome_raw):
@@ -152,9 +186,11 @@ def _legacy_outcome(operation: dict, record: dict) -> str | None:
             or not isinstance(payload, dict) or sorted(payload) != sorted(fields)
             or any(result.get(field) != _placeholder(field) for field in fields)):
         raise _Refused("ARCHIVE_RESTORE_BLOB_CONFLICT", "核对原正文长度、摘要、字段及回执身份。")
-    result.pop("externalized")
-    result.update(payload)
-    return json.dumps(outcome, ensure_ascii=False, separators=(",", ":"))
+    # 严格读口已核验兼容性，从原文重新取数值才能保全小数的精度与类型。
+    restored = decode_strict_json(outcome_raw, parse_float=_JsonFraction)
+    restored["result"].pop("externalized")
+    restored["result"].update(decode_strict_json(body_bytes, parse_float=_JsonFraction))
+    return _dump_outcome(restored)
 
 
 def _read_segment(home, entry, pending, deadline):
