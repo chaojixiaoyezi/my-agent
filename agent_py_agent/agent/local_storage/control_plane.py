@@ -51,9 +51,12 @@ class LocalStoreControlPlaneMixin:
         return agent_run_from_row(row) if row else None
 
     def rebuild_task_rollup(self, task_id: str) -> TaskRollupRecord:
-        runs = self._agent_runs_for_task(task_id)
-        rollup = _build_task_rollup(task_id, runs)
-        self.upsert_task_rollup(rollup)
+        # 先拿写事务，防止读取同根旧快照后把别的 run 已发表的汇总覆盖回去。
+        with self._connection() as conn:
+            conn.execute("BEGIN IMMEDIATE")
+            rollup = _build_task_rollup(task_id, _read_agent_runs_for_task(conn, task_id))
+            conn.execute(TASK_ROLLUP_UPSERT_SQL, task_rollup_values(rollup, rollup.updated_at or time.time()))
+            conn.commit()
         return rollup
 
     def upsert_task_rollup(self, rollup: TaskRollupRecord) -> TaskRollupRecord:
@@ -71,18 +74,11 @@ class LocalStoreControlPlaneMixin:
     def list_agent_tree(self, task_id: str) -> AgentTreeReport:
         # 同一份报告只借一次原只读短连接；不跨请求缓存连接、身份或查询结果。
         with self._passive_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM legacy_agent_runs
-                WHERE root_task_id = ?
-                ORDER BY depth ASC, created_at ASC, run_id ASC
-                """,
-                (task_id,),
-            ).fetchall()
+            runs = _read_agent_runs_for_task(conn, task_id)
             row = conn.execute("SELECT * FROM task_rollups WHERE task_id = ?", (task_id,)).fetchone()
         return AgentTreeReport(
             task_id=task_id,
-            runs=[agent_run_from_row(item) for item in rows],
+            runs=runs,
             rollup=task_rollup_from_row(row) if row else None,
         )
 
@@ -110,15 +106,19 @@ class LocalStoreControlPlaneMixin:
 
     def _agent_runs_for_task(self, task_id: str) -> list[AgentRunRecord]:
         with self._passive_connection() as conn:
-            rows = conn.execute(
-                """
-                SELECT * FROM legacy_agent_runs
-                WHERE root_task_id = ?
-                ORDER BY depth ASC, created_at ASC, run_id ASC
-                """,
-                (task_id,),
-            ).fetchall()
-        return [agent_run_from_row(row) for row in rows]
+            return _read_agent_runs_for_task(conn, task_id)
+
+
+def _read_agent_runs_for_task(conn, task_id: str) -> list[AgentRunRecord]:
+    rows = conn.execute(
+        """
+        SELECT * FROM legacy_agent_runs
+        WHERE root_task_id = ?
+        ORDER BY depth ASC, created_at ASC, run_id ASC
+        """,
+        (task_id,),
+    ).fetchall()
+    return [agent_run_from_row(row) for row in rows]
 
 
 def _normalize_runtime_query_context(

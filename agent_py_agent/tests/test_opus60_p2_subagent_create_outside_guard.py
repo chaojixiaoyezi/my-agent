@@ -10,6 +10,8 @@ import json
 import threading
 import time
 from collections import OrderedDict
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
@@ -298,25 +300,39 @@ def test_durable_child_projection_leaves_creation_barriers_available(tmp_path, m
     from agent_py_agent.agent.common.cancellation import CancellationToken, bind_cancellation_token
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents.cancellation import (
+        CancelSubagentTaskRequest,
+        cleanup_subagent_tree,
+        prepare_subagent_stops,
+    )
     from agent_py_agent.agent.subagents.services.persistence import projections
-    from agent_py_agent.agent.subagents.services.persistence import service as persistence
 
     agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
         my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
     manager = agent.subagents
     entered, release = threading.Event(), threading.Event()
+    stop_at_publication = threading.Event()
     cancellation = CancellationToken()
     results, staged = [], []
-    real = persistence.publish_derived_projections
+    real_sync = projections.sync_derived_projections
+    real_lock = projections._enter_publication_lock
+    stop_locks = []
 
     def stalled(manager, task, *args, **kwargs):
         if threading.current_thread() is worker:
             staged.append(task)
             entered.set()
             assert release.wait(5)
-        return real(manager, task, *args, **kwargs)
+        return real_sync(manager, task, *args, **kwargs)
 
-    monkeypatch.setattr(persistence, "publish_derived_projections", stalled)
+    def observe_lock(*args, **kwargs):
+        if threading.current_thread().name.startswith("stop-subagent"):
+            stop_locks.append(coordination.holds_any_creation_guard())
+            stop_at_publication.set()
+        return real_lock(*args, **kwargs)
+
+    monkeypatch.setattr(projections, "sync_derived_projections", stalled)
+    monkeypatch.setattr(projections, "_enter_publication_lock", observe_lock)
 
     def create():
         if root:
@@ -352,17 +368,173 @@ def test_durable_child_projection_leaves_creation_barriers_available(tmp_path, m
         assert duplicate.ok
         payload = json.loads(duplicate.output)
         assert payload["created_run_ids"] == [] and payload["reused_run_ids"] == [child.id]
-        with manager.root_creation_guard(root or child.root_id, blocking=False):
-            newer = manager.mutate(child.id, lambda task: setattr(task, "status", "CANCELLED"))
-        cancellation.cancel("测试取消")
+        def stop():
+            # 上层调用方也可能持有排他 CG；内层退出不能提前发表。
+            with manager.creation_guard():
+                batch = prepare_subagent_stops(
+                    agent, [CancelSubagentTaskRequest(child, "测试取消", kill_process=False)], include_descendants=False,
+                )
+            return cleanup_subagent_tree(batch, child.id)
+
+        with ThreadPoolExecutor(max_workers=1, thread_name_prefix="stop-subagent") as executor:
+            stopped = executor.submit(stop)
+            try:
+                assert stop_at_publication.wait(5)
+                assert stop_locks == [False]
+                assert manager.load(child.id).status == "CANCELLED"
+                independent_root = "task-independent-projection"
+                with manager.root_creation_guard(independent_root, blocking=False):
+                    independent = manager.create_run(goal="并发独立根", root_id=independent_root)
+                assert manager.load(independent.id).root_id == independent_root
+                cancellation.cancel("测试取消")
+            finally:
+                release.set()
+            assert stopped.result(timeout=5)["ok"]
     finally:
         release.set()
         worker.join(5)
     assert not worker.is_alive()
     assert len(results) == 1 and results[0].error_code == "CANCELLED"
     latest = manager.load(child.id)
-    assert latest.status == "CANCELLED" and latest.state_revision == newer.state_revision
-    assert projections._published_revision(manager.workspace, child.id) == newer.state_revision
+    assert latest.status == "CANCELLED" and latest.state_revision > child.state_revision
+    assert projections._published_revision(manager.workspace, child.id) == latest.state_revision
+
+
+def test_late_creation_cannot_overwrite_cancelled_views_after_watermark_write_failure(tmp_path, monkeypatch):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents.cancellation import (
+        CancelSubagentTaskRequest,
+        cancel_subagent_task,
+    )
+    from agent_py_agent.agent.subagents.services.persistence import projections
+    from agent_py_agent.agent.subagents.services.persistence import service as persistence
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    manager = agent.subagents
+    entered, release = threading.Event(), threading.Event()
+    staged, failed = [], []
+    real_publish = persistence.publish_derived_projections
+    real_watermark = projections._record_published_revision
+
+    def delay_first_publish(manager, task, *args, **kwargs):
+        if threading.current_thread().name.startswith("late-creation"):
+            staged.append(task)
+            entered.set()
+            assert release.wait(5)
+        return real_publish(manager, task, *args, **kwargs)
+
+    def fail_cancel_watermark_once(workspace, key, revision):
+        if staged and key == staged[0].id and revision > staged[0].state_revision and not failed:
+            failed.append(revision)
+            raise OSError("injected watermark write failure")
+        return real_watermark(workspace, key, revision)
+
+    def read_views(child):
+        status = json.loads(Path(child.status_report_json).read_text(encoding="utf-8"))
+        owner_view = Path(manager.owner_home_dir) / "agents" / child.id / "state.json"
+        owner_state = json.loads(owner_view.read_text(encoding="utf-8"))
+        return status["state"], owner_state["status"]
+
+    monkeypatch.setattr(persistence, "publish_derived_projections", delay_first_publish)
+    monkeypatch.setattr(projections, "_record_published_revision", fail_cancel_watermark_once)
+    # 保持失败和迟到发表之间的交错，最后由真实重放接管新版登记。
+    monkeypatch.setattr(manager.persistence, "_ensure_projection_replay", lambda: None)
+    with ThreadPoolExecutor(max_workers=1, thread_name_prefix="late-creation") as executor:
+        created = executor.submit(manager.create_run, goal="待取消子任务")
+        try:
+            assert entered.wait(5)
+            (child,) = staged
+            assert cancel_subagent_task(agent, CancelSubagentTaskRequest(child, "测试取消", kill_process=False))["ok"]
+            cancelled_revision = manager.load(child.id).state_revision
+            assert failed == [cancelled_revision]
+            assert projections._published_revision(manager.workspace, child.id) == 0
+            assert read_views(child) == ("CANCELLED", "CANCELLED")
+        finally:
+            release.set()
+        assert created.result(timeout=5).id == child.id
+    assert read_views(child) == ("CANCELLED", "CANCELLED")
+    assert not projections.projection_pending_noted(manager.workspace, child.id, child.state_revision)
+    assert projections.projection_pending_noted(manager.workspace, child.id, cancelled_revision)
+    projections.replay_pending_projections(manager)
+    assert projections._published_revision(manager.workspace, child.id) == cancelled_revision
+
+
+def test_stop_cleanup_survives_deferred_projection_failure(tmp_path, monkeypatch):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents import cancellation
+    from agent_py_agent.agent.subagents.services.persistence import projections
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    manager = agent.subagents
+    child = manager.create_run(goal="投影故障时仍需交付原冻结清单")
+    failures, cleaned = [], []
+    real_sync = projections.sync_derived_projections
+    real_cleanup = cancellation.process_resources.cleanup_process_stop
+
+    def fail_first_cancel_publish(manager, task, *args, **kwargs):
+        if task.id == child.id and task.status == "CANCELLED" and not failures:
+            failures.append((task.state_revision, coordination.holds_any_creation_guard()))
+            raise OSError("injected projection failure after canonical commit")
+        return real_sync(manager, task, *args, **kwargs)
+
+    def observe_cleanup(resources):
+        cleaned.append(coordination.holds_any_creation_guard())
+        return real_cleanup(resources)
+
+    monkeypatch.setattr(projections, "sync_derived_projections", fail_first_cancel_publish)
+    monkeypatch.setattr(cancellation.process_resources, "cleanup_process_stop", observe_cleanup)
+    monkeypatch.setattr(manager.persistence, "_ensure_projection_replay", lambda: None)
+    report = cancellation.cancel_subagent_task(agent, cancellation.CancelSubagentTaskRequest(child, "测试取消"))
+    current = manager.load(child.id)
+    assert current.status == "CANCELLED"
+    assert report["ok"] and cleaned == [False]
+    assert failures == [(current.state_revision, False)]
+    assert projections.projection_pending_noted(manager.workspace, child.id, current.state_revision)
+    projections.replay_pending_projections(manager)
+    assert projections._published_revision(manager.workspace, child.id) == current.state_revision
+
+
+@pytest.mark.parametrize("redirected_leaf", ["locator", "canonical"])
+def test_projection_fence_defers_when_authoritative_state_leaf_is_a_symlink(tmp_path, monkeypatch, redirected_leaf):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents.services.agent_run_state import (
+        canonical_state_path_for_task,
+    )
+    from agent_py_agent.agent.subagents.services.persistence import projections
+    from agent_py_agent.agent.subagents.services.persistence import service as persistence
+
+    agent = SimpleAgent(AgentConfig(model_backend="echo", max_subagents=10,
+        my_agent_home=str(tmp_path / "home"), access_mode="full-access"), tmp_path)
+    manager = agent.subagents
+    child = manager.create_run(goal="发布栅栏拒绝异常定位")
+    original_revision = child.state_revision
+    real_publish = persistence.publish_derived_projections
+
+    def publish_with_redirected_leaf(manager, task, *args, **kwargs):
+        target = (manager.workspace / task.id / "task.json" if redirected_leaf == "locator"
+                  else canonical_state_path_for_task(task))
+        backup = target.with_name("saved-state.json")
+        target.rename(backup)
+        try:
+            target.symlink_to(backup)
+            return real_publish(manager, task, *args, **kwargs)
+        finally:
+            target.unlink(missing_ok=True)
+            backup.rename(target)
+
+    monkeypatch.setattr(persistence, "publish_derived_projections", publish_with_redirected_leaf)
+    monkeypatch.setattr(manager.persistence, "_ensure_projection_replay", lambda: None)
+    current = manager.mutate(child.id, lambda task: setattr(task, "status", "CANCELLED"))
+    assert manager.load(child.id).status == "CANCELLED"
+    assert projections._published_revision(manager.workspace, child.id) == original_revision
+    assert projections.projection_pending_noted(manager.workspace, child.id, current.state_revision)
+    projections.replay_pending_projections(manager)
+    assert projections._published_revision(manager.workspace, child.id) == current.state_revision
 
 
 def test_creation_registers_local_task_once_after_releasing_creation_guard(tmp_path, monkeypatch):

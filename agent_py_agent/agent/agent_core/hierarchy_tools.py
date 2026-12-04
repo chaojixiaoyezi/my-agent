@@ -135,7 +135,6 @@ def execute_child_creation(
         owner_reservation_held,
         release_owner_reservation,
     )
-    from ..subagents.services.persistence.service import defer_creation_projections
     from .orchestration_tools import (
         _owner_reservation_lost_result,
         _pinned_creation_generation,
@@ -160,7 +159,7 @@ def execute_child_creation(
             manager = agent.subagents
             root = _nested_publication_root(manager, prepared)
             guard = manager.root_creation_guard(root) if root else _creation_guard(agent)
-            with bind_owner_reservation(reservation), defer_creation_projections(manager), guard:
+            with bind_owner_reservation(reservation), guard:
                 raise_if_cancelled()
                 if reservation is not None and not owner_reservation_held(reservation):
                     return _owner_reservation_lost_result()

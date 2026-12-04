@@ -64,6 +64,44 @@ def holds_any_creation_guard() -> bool:
     return any(owner == pid for owner, _ in (getattr(_HELD_GUARDS, "paths", None) or ()))
 
 
+def defer_until_creation_guards_exit(callback: Callable[[BaseException | None], None]) -> bool:
+    scope = getattr(_HELD_GUARDS, "exit_scope", None)
+    if scope is None or scope[0] != os.getpid() or not holds_any_creation_guard():
+        return False
+    scope[1].append(callback)
+    return True
+
+
+@contextmanager
+def _creation_guard_exit_scope():
+    current = getattr(_HELD_GUARDS, "exit_scope", None)
+    pid = os.getpid()
+    if current is not None and current[0] == pid:
+        yield
+        return
+    callbacks = []
+    _HELD_GUARDS.exit_scope = (pid, callbacks)
+    failure = None
+    try:
+        yield
+    except BaseException as exc:
+        failure = exc
+        raise
+    finally:
+        del _HELD_GUARDS.exit_scope
+        primary = failure
+        for callback in callbacks:
+            try:
+                callback(primary)
+            except Exception as exc:
+                if primary is None:
+                    primary = exc
+                else:
+                    primary.add_note(f"子代理创建锁退出收尾失败（{type(exc).__name__}）")
+        if failure is None and primary is not None:
+            raise primary
+
+
 # LLM: 调用方持 _CREATION_GENERATIONS_LOCK。缺失条目以新序列值建立；超界时按最久未用顺序只淘汰引用数为 0 的条目，
 #   正被持锁事务或锁外准备引用的条目原样保留（上界只会被这些活动引用暂时撑高）。
 # 函数用途: 取得并刷新一条创建代次表条目，同时维持表的条数上界。
@@ -187,7 +225,7 @@ def subagent_creation_guard(workspace: str | Path, *, blocking: bool = True):
     if active_creation_root(workspace):
         raise RuntimeError("根级子代理创建锁禁止升级为项目排他锁")
 
-    with ExitStack() as stack:
+    with _creation_guard_exit_scope(), ExitStack() as stack:
         if not blocking:
             try:
                 stack.enter_context(locked_json_path(path, blocking=False, category=LockLevel.CG))
@@ -224,7 +262,7 @@ def subagent_root_creation_guard(workspace: str | Path, root_id: str, *, blockin
     roots = getattr(_HELD_GUARDS, "roots", None)
     if roots is None:
         roots = _HELD_GUARDS.roots = {}
-    with ExitStack() as stack:
+    with _creation_guard_exit_scope(), ExitStack() as stack:
         try:
             stack.enter_context(shared_json_file_lock(workspace_path, category=LockLevel.CG_BARRIER, blocking=blocking))
             stack.enter_context(locked_json_path(root_path, category=LockLevel.CG, blocking=blocking))
@@ -287,7 +325,7 @@ def try_subagent_creation_guard(workspace: str | Path):
         yield False
         return
 
-    with ExitStack() as stack:
+    with _creation_guard_exit_scope(), ExitStack() as stack:
         try:
             stack.enter_context(locked_json_path(path, blocking=False, category=LockLevel.CG))
         except BlockingIOError:

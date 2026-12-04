@@ -42,7 +42,11 @@ from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_errors import runtime_error_report
-from ...coordination import active_creation_root, creation_guard_held
+from ...coordination import (
+    creation_guard_held,
+    defer_until_creation_guards_exit,
+    holds_any_creation_guard,
+)
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     CAPABILITY_GRANTED_BLOCKER_FAILURE_TYPES,
@@ -484,6 +488,7 @@ class SubAgentPersistenceService:
     def _ensure_projection_replay(self) -> None:
         if self.read_only:
             return
+        # 仅有在途同步发表时才合并重放。独立索引恢复可在当前锁内安排后台重放。
         creation_batch = getattr(self._creation_projections, "batch", None)
         if creation_batch is not None:
             creation_batch.replay_requested = True
@@ -1177,14 +1182,7 @@ class SubAgentPersistenceService:
                 preserve_child_links=preserve_child_links,
                 prefetched=prefetched,
             )
-        creation_batch = getattr(self._creation_projections, "batch", None)
-        if creation_batch is None:
-            _publish_task_projections(self, publication)
-        else:
-            # 同批后续写入可能修改 task；发表必须对应当时已经提交的版本。
-            creation_batch.pending.append(_ProjectionPublication(
-                copy.deepcopy(publication.task), publication.task_dir, publication.owner_projection, publication.key,
-            ))
+        _publish_or_defer_task_projections(self, publication, propagate_failure=True)
 
     # LLM: Reducers run against the latest canonical task while holding the same cross-process
     # guard used by save and runner-session heartbeats. Keep reducers deterministic and bounded;
@@ -1221,7 +1219,7 @@ class SubAgentPersistenceService:
                 preserve_child_links=preserve_child_links,
             )
             result = copy.deepcopy(task)
-        _publish_task_projections(self, publication)
+        _publish_or_defer_task_projections(self, publication, propagate_failure=False)
         return result
 
     def checkpoint_runner_exits(self, refs) -> bool:
@@ -1548,36 +1546,43 @@ class _ProjectionPublication:
 
 @dataclass
 class _CreationProjectionBatch:
-    pending: list[_ProjectionPublication] = field(default_factory=list)
+    pending: list[tuple[_ProjectionPublication, bool]] = field(default_factory=list)
     replay_requested: bool = False
 
 
-@contextmanager
-def defer_creation_projections(manager: Any):
-    """规范创建仍在原锁内完成，派生视图在本次创建的最外层锁释放后同步发表。"""
-    service = getattr(manager, "persistence", None)
-    if (
-        not isinstance(service, SubAgentPersistenceService)
-        or getattr(service._creation_projections, "batch", None) is not None
-        or creation_guard_held(service.workspace)
-        or active_creation_root(service.workspace)
-    ):
-        yield
-        return
+def _creation_projection_batch(service: SubAgentPersistenceService) -> _CreationProjectionBatch | None:
+    batch = getattr(service._creation_projections, "batch", None)
+    if batch is not None:
+        return batch
+    if not holds_any_creation_guard():
+        return None
 
     batch = _CreationProjectionBatch()
-    service._creation_projections.batch = batch
-    primary_failure = None
-    try:
-        yield
-    except BaseException as exc:
-        primary_failure = exc
-        raise
-    finally:
+
+    def flush(primary_failure: BaseException | None) -> None:
         del service._creation_projections.batch
         # 已提交版本的投影是收尾义务；恢复原取消信号后再决定是否启动。
         with bind_cancellation_token(None):
             _flush_creation_projections(service, batch, primary_failure)
+
+    if not defer_until_creation_guards_exit(flush):
+        return None
+    service._creation_projections.batch = batch
+    return batch
+
+
+def _publish_or_defer_task_projections(
+    service: SubAgentPersistenceService, publication: _ProjectionPublication, *, propagate_failure: bool,
+) -> None:
+    batch = _creation_projection_batch(service)
+    if batch is None:
+        _publish_task_projections(service, publication)
+        return
+    # 同批后续写入可能修改 task；发表必须对应当时已经提交的版本。
+    snapshot = _ProjectionPublication(
+        copy.deepcopy(publication.task), publication.task_dir, publication.owner_projection, publication.key,
+    )
+    batch.pending.append((snapshot, propagate_failure))
 
 
 def _flush_creation_projections(
@@ -1586,20 +1591,23 @@ def _flush_creation_projections(
     primary_failure: BaseException | None,
 ) -> None:
     projection_failure = None
-    for publication in batch.pending:
+    retry_replay = batch.replay_requested
+    for publication, propagate_failure in batch.pending:
         try:
             _publish_task_projections(service, publication)
         except Exception as exc:
-            # 部分创建或单个投影失败仍须发表其余已提交的版本。
-            if projection_failure is None:
+            # 取消已交还冻结清单，派生视图故障不能阻断清单驱动的进程清理。
+            if propagate_failure and projection_failure is None:
                 projection_failure = exc
+            logging.getLogger(__name__).warning("subagent projection publication deferred to replay", exc_info=True)
             service._rearm_projection_replay()
-    if batch.replay_requested or projection_failure is not None:
+            retry_replay = True
+    if retry_replay:
         try:
             service._ensure_projection_replay()
-        except Exception as exc:
-            if projection_failure is None:
-                projection_failure = exc
+        except Exception:  # noqa: BLE001 - 保留已提交版本的登记，由下一次入口重放。
+            service._rearm_projection_replay()
+            logging.getLogger(__name__).warning("subagent projection replay not scheduled", exc_info=True)
     if projection_failure is not None:
         if primary_failure is None:
             raise projection_failure

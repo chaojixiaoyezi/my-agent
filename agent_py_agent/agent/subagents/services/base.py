@@ -490,9 +490,7 @@ class SubAgentBaseService:
         prepared: PreparedSubagentRun | None = None,
     ) -> SubAgentTask:
         """Create one explicit subagent task record."""
-        from .persistence.service import defer_creation_projections
-
-        with defer_creation_projections(self.manager), self._creation_guard_for(params):
+        with self._creation_guard_for(params):
             prepared = (
                 self.prepare_run(params=params)
                 if prepared is None

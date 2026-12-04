@@ -1,6 +1,13 @@
 from __future__ import annotations
 
-from agent_py_agent.agent.local_storage import LocalStore
+import sqlite3
+import threading
+from concurrent.futures import ThreadPoolExecutor
+from dataclasses import replace
+
+import pytest
+
+from agent_py_agent.agent.local_storage import LocalStore, control_plane
 from agent_py_agent.agent.local_storage.control_plane_models import (
     AgentRunRecord,
     AgentRuntimeQueryContext,
@@ -27,6 +34,48 @@ def _parent_run_record() -> AgentRunRecord:
         created_at=90.0,
         updated_at=100.0,
     )
+
+
+def test_same_root_rollup_holds_writer_transaction_from_snapshot_through_publish(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path / "local.db")
+    root = "task-root"
+    a = AgentRunRecord(run_id="run-a", root_task_id=root, status="RUNNING")
+    b = AgentRunRecord(run_id="run-b", root_task_id=root, status="RUNNING")
+    store.upsert_agent_run(a)
+    store.upsert_agent_run(b)
+    snapshotted, resume, cancellation_started = threading.Event(), threading.Event(), threading.Event()
+    real_build = control_plane._build_task_rollup
+
+    def pause_after_snapshot(task_id, runs):
+        if threading.current_thread().name.startswith("publish-rollup-a"):
+            assert {run.status for run in runs} == {"RUNNING"}
+            snapshotted.set()
+            assert resume.wait(5)
+        return real_build(task_id, runs)
+
+    def publish_cancelled_b():
+        cancellation_started.set()
+        store.upsert_agent_run(replace(b, status="CANCELLED"))
+        return store.rebuild_task_rollup(root)
+
+    monkeypatch.setattr(control_plane, "_build_task_rollup", pause_after_snapshot)
+    with (ThreadPoolExecutor(max_workers=1, thread_name_prefix="publish-rollup-a") as publisher_a,
+          ThreadPoolExecutor(max_workers=1) as publisher_b):
+        first = publisher_a.submit(store.rebuild_task_rollup, root)
+        try:
+            assert snapshotted.wait(5)
+            # 读取完成后马上以零等待竞争 SQLite 写权，避免按墙钟推断另一发布者是否已被阻塞。
+            with store._connection() as contender:
+                contender.execute("PRAGMA busy_timeout=0")
+                with pytest.raises(sqlite3.OperationalError, match="database is locked"):
+                    contender.execute("BEGIN IMMEDIATE")
+            second = publisher_b.submit(publish_cancelled_b)
+            assert cancellation_started.wait(5)
+        finally:
+            resume.set()
+        assert first.result(timeout=5).running_agents == 2
+        assert second.result(timeout=5).running_agents == 1
+    assert store.get_task_rollup(root).running_agents == 1
 
 
 def _child_run_record() -> AgentRunRecord:
