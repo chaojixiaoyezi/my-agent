@@ -4,12 +4,16 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.conversation.agent_activity import open_readonly_subagent_activity
 from agent_py_agent.agent.conversation.control_commands import (
     ConversationTaskStatus,
     render_conversation_task_status,
 )
 from agent_py_agent.agent.conversation.execution_threads import IM_TASK_EXECUTION_KEY
-from agent_py_agent.agent.conversation.im_task_status import im_task_status_facts
+from agent_py_agent.agent.conversation.im_task_status import (
+    im_task_status_facts,
+    snapshot_im_task_status,
+)
 from agent_py_agent.agent.conversation.input_dependencies import (
     arm_input_dependency,
     create_input_dependency,
@@ -18,6 +22,8 @@ from agent_py_agent.agent.conversation.input_dependencies import (
 )
 from agent_py_agent.agent.conversation.session_tasks import SessionTaskDraft, SessionTaskUpdate
 from agent_py_agent.agent.conversation.tool_approval_scope import tool_approval_scope
+from agent_py_agent.agent.subagents.services.persistence import run_index
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.tests.test_background_tool_approval import background
 
 _FIXTURES = (background,)
@@ -106,3 +112,92 @@ def test_bad_exact_child_record_is_unavailable(background):
     _input(background,run_id=child.id)
     (background.agent.subagents.workspace/child.id/'task.json').write_text('not-json')
     assert im_task_status_facts(background.agent,source,scope) == {'available':False}
+
+
+def _snapshot_status(background, source, scope):
+    agent = background.agent
+    readers = open_readonly_subagent_activity(agent.subagents.workspace)
+    scope.resolved_owner = OwnerIdentity.local_main()
+    return snapshot_im_task_status(agent.home_paths, agent.config, background.store, readers, source, scope)
+
+
+def test_status_only_reads_current_children_in_the_exact_root(background, monkeypatch):
+    source, _task, scope = _im_context(background)
+    manager = background.agent.subagents
+    root = background.task_id
+    active = manager.create_run(goal="运行中", root_id=root, parent_id=root)
+    blocked = manager.create_run(goal="待恢复", root_id=root, parent_id=root)
+    history = manager.create_run(goal="已结束", root_id=root, parent_id=root)
+    unrelated = manager.create_run(goal="另一根任务", root_id="unrelated-root", parent_id="unrelated-root")
+    manager.lifecycle.set_status(blocked.id, "BLOCKED")
+    manager.lifecycle.set_status(history.id, "DONE")
+    manager.lifecycle.set_status(unrelated.id, "BLOCKED")
+
+    canonical_reads = []
+    original = type(manager.persistence)._cached_run_ref
+
+    def read(persistence, run_id, path):
+        canonical_reads.append(run_id)
+        return original(persistence, run_id, path)
+
+    def reject_history(*args, **kwargs):
+        pytest.fail("状态查询不应调用历史列表")
+
+    monkeypatch.setattr(type(manager.persistence), "_cached_run_ref", read)
+    monkeypatch.setattr(type(manager.persistence), "list_runs_for_root_report", reject_history)
+    for get_status in (im_task_status_facts, lambda _, thread, scope: _snapshot_status(background, thread, scope)):
+        canonical_reads.clear()
+        facts = get_status(background.agent, source, scope)
+        assert (facts["subagent_running"], facts["subagent_waiting"], facts["subagent_waiting_input"]) == (1, 1, 0)
+        assert sorted(canonical_reads) == sorted([active.id, blocked.id])
+
+    canonical_reads.clear()
+    scope.channel = "chat"
+    assert im_task_status_facts(background.agent, source, scope) == {}
+    assert _snapshot_status(background, source, scope) == {}
+    assert canonical_reads == []
+
+
+def test_status_query_limit_and_sql_budget_do_not_show_partial_counts(background, monkeypatch):
+    from agent_py_agent.agent.conversation import im_task_status
+
+    source, _task, scope = _im_context(background)
+    manager = background.agent.subagents
+    root = background.task_id
+    manager.create_run(goal="当前任务一", root_id=root, parent_id=root)
+    manager.create_run(goal="当前任务二", root_id=root, parent_id=root)
+    with monkeypatch.context() as patch:
+        patch.setattr(im_task_status, "_BACKGROUND_CHILD_STATUS_MAX_ROW_COUNT", 1)
+        assert _snapshot_status(background, source, scope) == {
+            "available": False, "error_code": "IM_STATUS_SUBAGENTS_PAGE_LIMIT",
+        }
+    with monkeypatch.context() as patch:
+        patch.setattr(run_index, "_STATUS_SQL_PROGRESS_OP_COUNT", 1)
+        patch.setattr(run_index, "_STATUS_SQL_MAX_CALLBACK_COUNT", 1)
+        assert _snapshot_status(background, source, scope) == {
+            "available": False, "error_code": "IM_STATUS_SUBAGENTS_QUERY_BUDGET",
+        }
+    assert _snapshot_status(background, source, scope)["subagent_running"] == 2
+
+
+def test_readonly_status_preserves_scoped_and_unknown_pending(background):
+    source, _task, scope = _im_context(background)
+    manager = background.agent.subagents
+    root = background.task_id
+    active = manager.create_run(goal="当前任务", root_id=root, parent_id=root)
+    unrelated = manager.create_run(goal="另一根任务", root_id="unrelated-root", parent_id="unrelated-root")
+    index = manager.persistence.run_index
+    with manager.creation_guard():
+        index.mark_pending(unrelated.id, task=unrelated)
+        assert _snapshot_status(background, source, scope)["subagent_running"] == 1
+        index.mark_pending(active.id, task=active)
+        assert _snapshot_status(background, source, scope) == {
+            "available": False, "error_code": "IM_STATUS_SUBAGENTS_PENDING",
+        }
+        index.upsert(active)
+        index.mark_pending("unscoped-pending")
+        assert _snapshot_status(background, source, scope) == {
+            "available": False, "error_code": "IM_STATUS_SUBAGENTS_PENDING",
+        }
+        index.upsert(unrelated)
+        index.discard_unpublished("unscoped-pending")

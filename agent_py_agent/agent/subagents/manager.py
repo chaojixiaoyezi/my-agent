@@ -274,6 +274,9 @@ class SubAgentManager(SubagentKernelMixin):
     # LLM: Root-scoped reads delegate to the persistence/index adapter and return canonical task
     # copies. Scheduler callers must not fall back to parsing goal text or display tree rows.
     # 函数用途: 精确读取某个根任务的子代理，供后台完成合批和续跑判断使用。
+    def root_run_statuses(self, root_task_ids, *, limit: int):
+        return self.persistence.root_run_statuses(root_task_ids, limit=limit)
+
     def list_runs_for_root_report(self, root_task_id):
         return self.persistence.list_runs_for_root_report(root_task_id)
 

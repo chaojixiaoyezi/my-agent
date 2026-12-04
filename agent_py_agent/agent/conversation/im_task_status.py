@@ -47,16 +47,8 @@ def _waiting_input_runs(store, inputs, subagents, task):
     return root_id, waiting
 
 
-# LLM: 子代理状态只按本会话已接单根读取原 report；root 索引只是选择，读取错误不得静默当零。
-# 函数用途: 读取相关后台任务的孩子，避免扫描 owner 全历史并明确暴露坏账。
-def _background_children(subagents, roots):
-    children = []
-    for root in roots:
-        report = subagents.list_runs_for_root_report(root)
-        if report.load_errors:
-            raise ValueError('后台子代理状态不可读')
-        children.extend(report.runs)
-    return children
+# 总量上限同时约束规范文件点读，超额时返回不可用而非部分计数。
+_BACKGROUND_CHILD_STATUS_MAX_ROW_COUNT = 256
 
 
 # LLM: /status只读唯一route及原任务/input refs；无owner的旧只读线程不启用route，坏账仍显式不可用。
@@ -89,7 +81,8 @@ def snapshot_im_task_status(home, config, store, subagents, thread, scope):
             owner_policy=lambda: resolve_effective_owner_policy(home), read_only=True,
         )
     except (AttributeError, OSError, TypeError, ValueError, RuntimeError, KeyError) as exc:
-        return {"available": False, "error_code": f"IM_STATUS_{type(exc).__name__}"}
+        code = getattr(exc, "error_code", None) or f"IM_STATUS_{type(exc).__name__}"
+        return {"available": False, "error_code": code}
 
 
 def _im_task_status_facts(home, config, store, subagents, thread, scope, *, inputs, owner_policy, read_only=False):
@@ -119,11 +112,12 @@ def _im_task_status_facts(home, config, store, subagents, thread, scope, *, inpu
                    "running": len(accepted)-waiting_count, "waiting_input": waiting_count})
     from ..subagents.models import SUBAGENT_ENDED_STATUSES
 
-    children = _background_children(subagents, {root for root, _runs in task_inputs if root})
+    roots = {root for root, _runs in task_inputs if root}
+    children = subagents.root_run_statuses(roots, limit=_BACKGROUND_CHILD_STATUS_MAX_ROW_COUNT) if roots else ()
     input_runs = set().union(*(runs for _root, runs in task_inputs)) if task_inputs else set()
-    result["subagent_running"] = sum(run.status not in SUBAGENT_ENDED_STATUSES for run in children)
-    result["subagent_waiting"] = sum(run.status == 'BLOCKED' for run in children)
-    result["subagent_waiting_input"] = sum(run.status == 'BLOCKED' and run.id in input_runs for run in children)
+    result["subagent_running"] = sum(status not in SUBAGENT_ENDED_STATUSES for _, status in children)
+    result["subagent_waiting"] = sum(status == 'BLOCKED' for _, status in children)
+    result["subagent_waiting_input"] = sum(status == 'BLOCKED' and run_id in input_runs for run_id, status in children)
     result["root_subagent_limit"] = config.max_subagents
     result["owner_subagent_limit"] = owner_policy().max_subagents
     return result

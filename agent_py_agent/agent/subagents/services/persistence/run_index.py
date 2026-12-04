@@ -49,6 +49,7 @@ from ...models import (
     SUBAGENT_ENDED_STATUSES,
     SUBAGENT_RECOVERY_CLOSED_STATUSES,
     SUBAGENT_REUSABLE_STATUSES,
+    TaskStatus,
     task_status_in,
 )
 from ...recovery_eligibility import is_retired_audit_run
@@ -61,6 +62,10 @@ from ..contract_identity import (
 logger = logging.getLogger(__name__)
 
 _RUN_INDEX_SCHEMA_GENERATION = 4
+# SQLite 状态读取每执行这批虚拟机指令就核对一次预算。
+_STATUS_SQL_PROGRESS_OP_COUNT = 256
+# 状态读取至多接受这么多次预算回调，范围过大时返回覆盖未知。
+_STATUS_SQL_MAX_CALLBACK_COUNT = 512
 
 
 # 与 backfill 的确定性结项契约对齐。占用为零的确认缺失不进入容量维护库存页。
@@ -94,6 +99,14 @@ class SubagentRunIndexUnavailable(RecoverableRuntimeError):
         self.pending_canonical_commit = pending_canonical_commit
         self.stop_backfill_pending = stop_backfill_pending
         self.schema_upgrade_required = schema_upgrade_required
+
+
+class SubagentStatusCoverageUnavailable(RecoverableRuntimeError):
+    """读取预算或未结提交使状态计数无法证明完整。"""
+
+    def __init__(self, reason: str):
+        super().__init__(f"后台子代理状态覆盖不全: {reason}")
+        self.error_code = f"IM_STATUS_SUBAGENTS_{reason}"
 
 
 @dataclass(frozen=True, slots=True)
@@ -1445,6 +1458,51 @@ class SubagentRunIndex:
             selected = db.execute(sql, params).fetchone()[0]
             pending = sum(1 for _ in self._scoped_pending_ids(db, scope_ids, request_key, active_only=True))
             return total, selected + pending
+
+    def root_status_candidates(self, roots: tuple[str, ...], *, limit: int) -> list[tuple[str, str]]:
+        """用已提交的活跃集及 BLOCKED 查找待核验成员，保留每个 root 的计数语义。"""
+        if not roots:
+            return []
+        if limit < 1:
+            raise ValueError("后台子代理状态查询的行数上限必须为正")
+        placeholders = ",".join("?" for _ in roots)
+        match_lineage = (
+            " CROSS JOIN membership l INDEXED BY membership_run ON l.run_id=r.run_id "
+            f"WHERE l.kind='lineage' AND l.scope_id IN ({placeholders}) AND r.pending=0"
+        )
+        # 从状态切入，避免先遍历根的历史。同一 owner 下其他根也可能有大量 BLOCKED，
+        # SQLite 步数预算同时约束成员交集及未结提交核验。
+        sql = (
+            "SELECT l.scope_id,r.run_id FROM runs r INDEXED BY runs_active"
+            + match_lineage + " AND r.active=1 UNION ALL "
+            "SELECT l.scope_id,r.run_id FROM membership s CROSS JOIN runs r ON r.run_id=s.run_id"
+            + match_lineage + " AND s.scope_id=? AND s.kind='status' AND r.active=0 LIMIT ?"
+        )
+        remaining = _STATUS_SQL_MAX_CALLBACK_COUNT
+
+        def interrupt() -> int:
+            nonlocal remaining
+            remaining -= 1
+            return int(remaining <= 0)
+
+        with self.committed() as db:
+            db.set_progress_handler(interrupt, _STATUS_SQL_PROGRESS_OP_COUNT)
+            try:
+                db.execute("BEGIN")
+                self._require_coverage(db)
+                pending = self._scoped_pending_ids(db, roots, "", limit_one=True).fetchone()
+                if pending:
+                    raise SubagentStatusCoverageUnavailable("PENDING")
+                rows = db.execute(sql, (*roots, *roots, TaskStatus.BLOCKED.value, limit + 1)).fetchall()
+            except OperationalError as exc:
+                if remaining <= 0 and getattr(exc, "sqlite_errorcode", None) == sqlite3.SQLITE_INTERRUPT:
+                    raise SubagentStatusCoverageUnavailable("QUERY_BUDGET") from exc
+                raise
+            finally:
+                db.set_progress_handler(None, 0)
+        if len(rows) > limit:
+            raise SubagentStatusCoverageUnavailable("PAGE_LIMIT")
+        return rows
 
     def scoped_activity_ids(self, scope_ids, request_key: str, *, recent_limit: int) -> tuple[list[str], bool]:
         """同一读事务按谱系取活跃集，并从已确认退出索引读取有限近期样本。"""

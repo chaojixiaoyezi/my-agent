@@ -981,6 +981,29 @@ class SubAgentPersistenceService:
                                       coverage="complete" if complete else "partial", generation=generation,
                                       complete=complete)
 
+    def root_run_statuses(self, root_task_ids: Iterable[str], *, limit: int) -> list[tuple[str, str]]:
+        """点读规范任务的身份和状态，避免为状态计数复制正文。"""
+        roots = tuple(sorted({validate_opaque_id(root, kind="root_task_id") for root in root_task_ids}))
+        if not roots:
+            return []
+        index_identity = self._run_index_identity()
+        candidates = self.run_index.root_status_candidates(roots, limit=limit)
+        statuses = []
+        canonical: dict[str, tuple[str, str]] = {}
+        for root_id, run_id in candidates:
+            if run_id not in canonical:
+                run_id = validate_opaque_id(run_id, kind="run_id")
+                task = self._cached_run_ref(run_id, self.workspace / run_id / "task.json")
+                if task.id != run_id or not isinstance(task.status, str):
+                    raise ValueError("后台子代理规范身份或状态不可读")
+                canonical[run_id] = (str(task.root_id or "").strip(), task.status)
+            canonical_root, status = canonical[run_id]
+            if root_id not in (run_id, canonical_root):
+                raise ValueError("后台子代理根索引和规范任务归属冲突")
+            statuses.append((run_id, status))
+        self._require_run_index_identity(index_identity)
+        return statuses
+
     # LLM: 托管与本地 manager 共用 run_index 的根候选，再逐 ID 复核 canonical；不回退全历史。
     # 函数用途: 按一个根任务读取其子代理树，避免后台调度每秒复制全部历史 run。
     def list_runs_for_root_report(
