@@ -826,3 +826,69 @@ def test_reference_snapshot_distinguishes_pending_from_unreadable(tmp_path, unre
         assert snapshot.current(errors)[1]
         assert snapshot.current(errors)[1]
         assert len(calls) == 2  # 同一snapshot稳定完成后继续复用原结果，不按fact重建。
+
+
+@pytest.mark.parametrize("namespace", ["tasks", "runs"])
+def test_completed_workspace_run_reference_protects_exact_original_path(tmp_path, monkeypatch, namespace):
+    from agent_py_agent.agent.memory_store.retention_apply import execute_retention_plan
+
+    home, candidates, service = runtime(tmp_path)
+    owner = Path(home.owner_home_dir)
+    target = owner / namespace / "2025-01-01" / "workspace-key"
+    authority = old_file(target / "work/state.json", json.dumps({
+        "task_id": "task-key", "primary_run_id": "protected-run",
+        "status": "DONE", "updated_at": 1,
+    }))
+    output = old_file(target / "output/final.txt", "deliverable")
+    original = _complete_plan(service, now=NOW)
+    assert any(action.path == target and action.operation == "trash_tree" for action in original.actions)
+
+    old_file(home.owner_tasks_dir / "2026-10-01" / "active" / "work/state.json", json.dumps({
+        "task_id": "active", "status": "RUNNING", "updated_at": NOW.timestamp(),
+        "source_refs": [{"run_id": "protected-run"}],
+    }))
+    _after_hot_quiet(monkeypatch)
+    pins, complete = _complete_pins(home, (), [], now=NOW)
+    assert complete and "protected-run" in pins.ids
+    assert "task-key" not in pins.ids and not pins.paths.overlaps(target)
+
+    fingerprint = scan.tree_fingerprint
+
+    def reject_hashing_pinned_workspace(path):
+        assert path != target
+        return fingerprint(path)
+
+    monkeypatch.setattr(scan, "tree_fingerprint", reject_hashing_pinned_workspace)
+    assert all(action.path != target for action in _complete_plan(service, now=NOW).actions)
+    report = execute_retention_plan(home=home, candidates=candidates, plan=original, now=NOW)
+    settled = next(action for action in report.actions if action.path == target)
+    assert settled.status == "state_changed"
+    assert authority.exists() and output.read_text() == "deliverable"
+    assert settled.destination is not None and not settled.destination.exists()
+
+
+def test_completed_workspace_late_run_reference_preserves_original_trash_payload(tmp_path, monkeypatch):
+    from datetime import timedelta
+
+    home, _candidates, service = runtime(tmp_path)
+    target = Path(home.owner_home_dir) / "runs/2025-01-01/workspace-key"
+    old_file(target / "work/state.json", json.dumps({
+        "task_id": "task-key", "primary_run_id": "protected-run",
+        "status": "DONE", "updated_at": 1,
+    }))
+    old_file(target / "output/final.txt", "deliverable")
+    report = _complete_apply(service, now=NOW)
+    moved = next(action for action in report.actions if action.path == target)
+    assert moved.status == "trashed" and moved.destination is not None
+    payload = moved.destination / "payload" / "output" / "final.txt"
+    assert not target.exists() and payload.read_text() == "deliverable"
+
+    old_file(home.owner_tasks_dir / "2026-10-01" / "active" / "work/state.json", json.dumps({
+        "task_id": "active", "status": "RUNNING", "updated_at": NOW.timestamp(),
+        "source_refs": [{"run_id": "protected-run"}],
+    }))
+    _after_hot_quiet(monkeypatch)
+    later = NOW + timedelta(days=MemoryRetentionPolicy().trash_days + 1)
+    report = _complete_apply(service, now=later)
+    assert not any(action.path == moved.destination and action.status == "deleted" for action in report.actions)
+    assert payload.read_text() == "deliverable"

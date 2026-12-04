@@ -66,6 +66,7 @@ from .retention_scan import (
     _trash_transaction_pending,
     _WakeFamilyIndex,
     _walk_files,
+    completed_task_run_pinned,
     conversation_extraction_proof_current,
     curator_dependency_proof_current,
     current_retention_pins,
@@ -412,7 +413,8 @@ def _apply_action(
                      if action.category in {"conversation", "completed_task", "tool_output", "subagent_scratch"} else
                      False if action.category == "trash"
                      else pins.protects(action.path, pin_errors))
-        if protected:
+        if protected or (action.category == "completed_task"
+                         and not _authority_still_eligible(action, completed_task_pinned_ids=pins.ids)):
             return replace(action, status="state_changed")
     if action.operation == "delete_file":
         if action.category == "security_audit" and not any(
@@ -1182,7 +1184,7 @@ def _prune_transcript_archive_dirs(archive: Path, moved: list[tuple[Path, Path]]
 
 # LLM: 权威文件必须有合法不变摘要；旧记忆/Compact副本、moving/recovery_required永不按龄放行。
 # 函数用途: 重验证 task/subagent/tombstone 权威状态。
-def _authority_still_eligible(action: MemoryRetentionAction) -> bool:
+def _authority_still_eligible(action: MemoryRetentionAction, *, completed_task_pinned_ids=None) -> bool:
     authority = action.authority_path
     if authority is None or not authority.is_file():
         return False
@@ -1190,6 +1192,8 @@ def _authority_still_eligible(action: MemoryRetentionAction) -> bool:
         return False
     report = read_json_object_report(authority, context="memory_retention.apply_authority")
     if report.load_error is not None:
+        return False
+    if completed_task_pinned_ids is not None and completed_task_run_pinned(report.payload, completed_task_pinned_ids):
         return False
     if action.category == "trash":
         if report.payload.get("category") in {"daily", "curator_run", "compact"}:

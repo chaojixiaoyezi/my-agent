@@ -871,15 +871,16 @@ def _collect_retention_actions(context: _RetentionScanContext) -> list[MemoryRet
                 discovered.extend(_curator_restore_actions(protection[0], context.errors))
             return discovered if _finish_pin_cycle(context) else []
     discovered = context.discovery_actions
+    if protection is None:
+        protection = current_retention_pins(context.home, context.conversation_roots, pin_errors, now=context.now)
     task_actions, selected_task_roots = _task_actions(
         home=context.home,
         policy=context.policy,
         held_task_ids=context.held_task_ids,
         now=context.now,
         errors=context.errors,
+        protection=protection,
     )
-    if protection is None:
-        protection = current_retention_pins(context.home, context.conversation_roots, pin_errors, now=context.now)
     actions = list(task_actions)
     actions.extend(_task_tmp_actions(context, selected_task_roots, protection))
     actions.extend(_run_scratch_actions(context, selected_task_roots, protection))
@@ -3922,6 +3923,14 @@ def _iter_task_states(home: object, errors=None):
             yield root, state_path
 
 
+def completed_task_run_pinned(state: dict, pinned_ids) -> bool:
+    """根运行常用不含 run_id 的工作区目录名，须读取权威状态里的精确运行身份。"""
+    return any(
+        isinstance(run_id, str) and run_id.strip() in pinned_ids
+        for run_id in (state.get("primary_run_id"), state.get("run_id"))
+    )
+
+
 # LLM: 完成任务必须有明确 terminal status 和 updated_at；未知/运行中状态永远保护整个恢复目录。
 # 函数用途: 规划超过 completed_task_days 的终态任务移入回收站（runs/tasks/audits 三个规范根一视同仁）。
 def _task_actions(
@@ -3931,8 +3940,10 @@ def _task_actions(
     held_task_ids: frozenset[str],
     now: datetime,
     errors: list[MemoryRetentionError],
+    protection: tuple[_RetentionPins, bool],
 ) -> tuple[list[MemoryRetentionAction], frozenset[Path]]:
-    if policy.completed_task_days <= 0:
+    pins, complete = protection
+    if policy.completed_task_days <= 0 or not complete:
         return [], frozenset()
     cutoff = now.timestamp() - policy.completed_task_days * _DAY_SECONDS
     actions: list[MemoryRetentionAction] = []
@@ -3954,6 +3965,13 @@ def _task_actions(
             errors.append(_state_error("MEMORY_RETENTION_TASK_TIMESTAMP_INVALID", state_path))
             continue
         if updated >= cutoff:
+            continue
+        resolved_root = task_root.resolve(strict=False)
+        selected.add(resolved_root)
+        # 引用未结清时无需读取整棵工作区正文，关联 scratch 扫描同样不候选此树。
+        if (task_id in pins.ids or task_root.name in pins.ids
+                or completed_task_run_pinned(state, pins.ids) or completed_task_run_pinned(state, held_task_ids)
+                or pins.paths.overlaps(resolved_root)):
             continue
         destination = _trash_destination(
             home,
@@ -3978,7 +3996,6 @@ def _task_actions(
                 ),
             )
         )
-        selected.add(task_root.resolve(strict=False))
     return actions, frozenset(selected)
 
 
@@ -5642,6 +5659,15 @@ def trash_payload_pinned(pins: _RetentionPins, container: Path, errors: list[Mem
         if row.get("status") != "trashed" or not isinstance(original, str) or not original:
             return True
         payload = container / "payload"
+        if row.get("category") == "completed_task" and pins.ids:
+            # 墓碑只指向原位置。引用在搬移后新增时，从当前容器内核对原运行身份。
+            raw = read_bytes_beneath(container, ("payload", "work", "state.json"),
+                                     max_bytes=STORAGE_LANE_SLICE_BYTES)
+            task = json.loads(raw) if raw is not None else None
+            if not isinstance(task, dict):
+                raise ValueError("completed task trash authority is unreadable")
+            if task.get("task_id") in pins.ids or completed_task_run_pinned(task, pins.ids):
+                return True
         # S2-3g：会话回收把线程及其相关文件按会话根相对路径移进 payload/ 目录，原线程正文在 payload/threads/<名>
         #   （与 _trash_curator_dependency 同一读法）；其余类别的 payload 就是原文件本身。此前把目录当正文读必然失败，
         #   只要引用视图里有任一 ID，会话回收容器就被判为受保护（每拍记一条不可读错误），永远不会清除。
