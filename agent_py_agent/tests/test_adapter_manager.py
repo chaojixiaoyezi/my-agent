@@ -1441,7 +1441,7 @@ class TestChannelManagerDurableDelivery:
         waiting = store.pending()[0]
         assert waiting.watch_kind == "input_receipt"
         assert waiting.claim_owner == ""
-        assert waiting.claim_epoch == 1
+        assert waiting.claim_epoch == 0
         assert worker.run_once() == 0
         switched = store.pending()[0]
         assert switched.request_id == "stable-input-1"
@@ -1521,7 +1521,7 @@ class TestChannelManagerDurableDelivery:
         assert waiting.request_id == "stable-input-1"
         assert waiting.watch_kind == "input_receipt"
         assert waiting.claim_owner == ""
-        assert waiting.claim_epoch == 1
+        assert waiting.claim_epoch == 0
 
     @pytest.mark.parametrize(
         ("status_code", "reason"),

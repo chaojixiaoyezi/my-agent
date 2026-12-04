@@ -20,11 +20,13 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import asdict, dataclass, replace
 from pathlib import Path
 from queue import Empty, Queue
+from typing import TYPE_CHECKING
 
 from ..common.json_io import locked_json_path
 from ..common.nofollow_fs import ensure_private_dir
 from ..gateway_parts.recovery_pending_index import directory_page
 from ..gateway_parts.request_owner_binding import REQUEST_OWNER_KEY, frozen_request_owner
+from ..settings.defaults import DEFAULT_RETENTION_SCAN_SLICE_MS
 from .delivery import (
     GatewayClaimLeaseConfig,
     GatewayReplyDeliveryWorker,
@@ -39,10 +41,15 @@ from .ingress_index import (
     ingress_lane,
 )
 
+if TYPE_CHECKING:
+    from ..settings.config import AgentConfig
+
 _LOGGER = logging.getLogger(__name__)
 _SCHEMA_VERSION = 3
 # 入站记录保留 7 天：足够排查与审计，又不长期占用存储。
 _TERMINAL_RETENTION_SECONDS = 7 * 24 * 60 * 60
+# 入站索引漂移每小时抽查，写前 intent 则逐拍恢复。
+_DRIFT_AUDIT_INTERVAL_SECONDS = 3600
 _INGRESS_STATES = frozenset(
     {INGRESS_PENDING_AUTH, "prepared", "payload_ready", "submitted", INGRESS_STOP_REPLY_PENDING, "placeholder_ready", "completed"}
 )
@@ -304,6 +311,14 @@ class GatewayIngressStore:
         self._native_directory_stamps: dict[str, str] = {}
         self._index: IngressIndex | None = None
         self._index_storage_due_at = time.monotonic() + random.uniform(60.0, 75.0)
+        self.audit_slice_ms = DEFAULT_RETENTION_SCAN_SLICE_MS
+        self._audit_due_at = time.monotonic() + _DRIFT_AUDIT_INTERVAL_SECONDS + random.uniform(0, 60)
+        self._audit_cursors = {False: "", True: ""}
+        self._discovery_cursor = ""
+        self._unknown_records: list[str] = []
+        self._discovery_due_at: dict[str, float] = {}
+        self._external_records_scan = False
+        self._intent_cursor = ""
         self._scans: dict[str, object] = {}
         self._scan_stamps: dict[str, str] = {}
 
@@ -693,7 +708,7 @@ class GatewayIngressStore:
                     path.unlink(missing_ok=True)
                     _sync_ingress_directory(path.parent)
                     record = None
-                self._index.settle(ingress_id, record, unreadable=path.exists() and record is None)
+                self._index.settle(ingress_id, record, unreadable=path.exists() and record is None, check=True)
         for ingress_id in self._index.expired_auth_keys(cutoff):
             try:
                 self._project_id(ingress_id, expire_auth_at=current_time)
@@ -714,22 +729,23 @@ class GatewayIngressStore:
                 except OSError as exc:
                     _LOGGER.warning("cannot prune ingress quarantine path=%s error=%s", path, exc)
 
-    # LLM: intent 与已知记录按持久 keyset 审计；旧目录使用同一个流式游标续读，绝不每轮从头跳 N 项。
-    # 函数用途: 每轮推进固定批次的责任恢复、规范审计和旧目录回填。
     def maintenance(self) -> None:
         if self.root is None:
             return
         self._ensure_dirs()
         with self._scan_lock:
             self._repair_intents()
-            assert self._index is not None
-            for ingress_id in self._index.audit_ids():
-                self._project_id(ingress_id)
-            for ingress_id in self._index.audit_ids(auth=True, limit=32):
-                self._project_id(ingress_id)
+            now = time.monotonic()
+            audit_due = now >= self._audit_due_at
+            if audit_due:
+                self._audit_due_at = now + _DRIFT_AUDIT_INTERVAL_SECONDS + random.uniform(0, 60)
+                self._audit_projection(auth=False, limit=128)
+                self._audit_projection(auth=True, limit=32)
             try:
-                self._scan_batch("records")
+                skipped_records = not self._scan_batch("records")
                 self._scan_batch("quarantine")
+                if audit_due and skipped_records:
+                    self._sample_unknown_records()
             except BaseException:
                 self.close()
                 raise
@@ -755,7 +771,7 @@ class GatewayIngressStore:
 
     # LLM: 单批最多128个真实目录项；内核cookie与本轮inode落盘，目录增删不重置尚未完成的旧积压。
     # 函数用途: 关闭每页目录句柄并提交可重启的发现位置，只有EOF才确认本轮迁移完成。
-    def _scan_batch(self, kind: str) -> None:
+    def _scan_batch(self, kind: str) -> bool:
         assert self.root is not None and self._index is not None
         directory = self.root / "ingress" / kind
         stamp = self._directory_stamp(directory)
@@ -765,17 +781,30 @@ class GatewayIngressStore:
         cookie = self._index.get(f"cookie_{kind}")
         if self._index.get(f"identity_{kind}") != identity:
             cookie = ""
+        fully_discovered = (
+            self._index.get("legacy") != "1" and self._index.get("correlation_legacy") != "1"
+            and self._index.get("auth_coverage") == "1"
+        )
+        now = time.monotonic()
+        if fully_discovered and now < self._discovery_due_at.get(kind, 0.0):
+            return False
         if not cookie:
-            audit_due = time.time() >= float(self._index.get(f"scan_after_{kind}", "0"))
             with self._lock:
                 native_stamp = self._native_directory_stamps.get(kind)
-            if (stamp in (native_stamp, self._index.get(key))
-                    and self._index.get("legacy") != "1" and self._index.get("correlation_legacy") != "1"
-                    and not audit_due):
-                return
+            # 已知写入不启动连续扫库，间隔抽查仍可发现与写入重叠的外部文件。
+            if fully_discovered and stamp in (native_stamp, self._index.get(key)):
+                return False
+            if kind == "records":
+                # 看到本进程未发布的改动时，允许核对被外部工具恢复的规范记录。
+                self._external_records_scan = native_stamp is not None and stamp != native_stamp
             self._index.set(f"pass_stamp_{kind}", stamp)
         names, position, complete = directory_page(directory, cookie)
+        confirmed = self._index.confirmed_terminal_ids(
+            [name[:-5] for name in names if re.fullmatch(r"[0-9a-f]{64}\.json", name)]
+        ) if kind == "records" and fully_discovered and not self._external_records_scan else set()
         for name in names:
+            if name[:-5] in confirmed:
+                continue
             path = directory / name
             try:
                 regular = stat.S_ISREG(path.lstat().st_mode)
@@ -804,6 +833,32 @@ class GatewayIngressStore:
                 self._index.set("legacy", "0")
                 self._index.set("correlation_legacy", "0")
                 self._index.set("auth_coverage", "1")
+        if fully_discovered:
+            # 重启后本机 stamp 可能落后，持续发现每次仅一页，旧库回填仍逐拍推进。
+            self._discovery_due_at[kind] = now + random.uniform(300.0, 360.0)
+        return True
+
+    def _sample_unknown_records(self) -> None:
+        assert self.root is not None and self._index is not None
+        directory = self.root / "ingress" / "records"
+        # 一次只读一页目录；不论页里有多少已确认记录，都不重复打开规范文件。
+        deadline = time.monotonic() + self.audit_slice_ms / 3000
+        if not self._unknown_records:
+            try:
+                names, position, complete = directory_page(directory, self._discovery_cursor)
+                ids = [name[:-5] for name in names if re.fullmatch(r"[0-9a-f]{64}\.json", name)]
+                self._unknown_records = self._index.unprojected_ids(ids, deadline=deadline)
+            except (BlockingIOError, FileNotFoundError):
+                return
+            self._discovery_cursor = "" if complete else position
+        while self._unknown_records and time.monotonic() < deadline:
+            ingress_id = self._unknown_records.pop()
+            try:
+                if stat.S_ISREG(self._record_path(ingress_id).lstat().st_mode):
+                    self._project_id(ingress_id, deadline=deadline)
+            except (BlockingIOError, FileNotFoundError):
+                # 其他文件继续前进，这条在下一轮目录遍历时重试。
+                continue
 
     # LLM: 目录戳仅决定是否需要发现新文件，绝不决定是否可执行消息。
     # 函数用途: 读取目录变化标记，不枚举文件。
@@ -811,28 +866,60 @@ class GatewayIngressStore:
         value = directory.stat()
         return f"{value.st_dev}:{value.st_ino}:{value.st_mtime_ns}"
 
-    # LLM: 不重放写入后像；只核当前规范文件，所以写前失败仍由原 lease/epoch 处理未知效果。
-    # 函数用途: 逐批修复规范已发布但投影未确认的责任。
     def _repair_intents(self) -> None:
         assert self._index is not None
-        for ingress_id in self._index.audit_ids(intents=True):
-            self._project_id(ingress_id)
+        limit = 128
+        ids = self._index.audit_ids(intents=True, after=self._intent_cursor, limit=limit)
+        if not ids and self._intent_cursor:
+            ids = self._index.audit_ids(intents=True, limit=limit)
+        for ingress_id in ids:
+            self._project_id(ingress_id, repair_intent=True)
+            self._intent_cursor = ingress_id
+        # 已处理完的短页不需要维持位置，新产生的 intent 可在下一轮立即补结算。
+        if len(ids) < limit:
+            self._intent_cursor = ""
 
-    # LLM: 修复与所有写者共用原跨进程路径锁；读取旧文件后不能无锁覆盖更新的投影。
-    # 函数用途: 核读一个规范文件并修复其查找字段。
-    def _project_id(self, ingress_id: str, *, expire_auth_at: float | None = None) -> GatewayIngressRecord | None:
+    def _audit_projection(self, *, auth: bool, limit: int) -> None:
+        assert self._index is not None
+        deadline = time.monotonic() + self.audit_slice_ms / 3000
+        try:
+            ids = self._index.audit_ids(auth=auth, after=self._audit_cursors[auth], limit=limit, deadline=deadline)
+            confirmed = set() if auth else self._index.confirmed_terminal_ids(ids, deadline=deadline)
+        except BlockingIOError:
+            return
+        for ingress_id in ids:
+            if time.monotonic() >= deadline:
+                return
+            if ingress_id not in confirmed:
+                try:
+                    self._project_id(ingress_id, deadline=deadline)
+                except BlockingIOError:
+                    # 竞争中的记录留给下一轮，继续推进抽查游标。
+                    pass
+            self._audit_cursors[auth] = ingress_id
+        if len(ids) < limit:
+            self._audit_cursors[auth] = ""
+
+    # 修复与写入共用规范路径锁，避免旧文件内容覆盖更新的投影。
+    def _project_id(
+        self, ingress_id: str, *, expire_auth_at: float | None = None, deadline: float | None = None,
+        repair_intent: bool = False,
+    ) -> GatewayIngressRecord | None:
         assert self._index is not None
         path = self._record_path(ingress_id)
-        with locked_json_path(path):
+        lock_options = {"blocking": False} if deadline is not None else {}
+        with locked_json_path(path, **lock_options):
             exists = path.exists()
             record = self._read_record(path) if exists else None
             if expire_auth_at is not None and record is not None and _pending_auth_expired(record, expire_auth_at):
                 return self._complete_auth_expiry(path, record, expire_auth_at)
-            if record is not None and self._index.auth_projection_needs_sync(
-                ingress_id, awaiting_auth=record.state == INGRESS_PENDING_AUTH,
+            if (repair_intent and (record is not None or not exists)) or (
+                record is not None and self._index.auth_projection_needs_sync(
+                    ingress_id, awaiting_auth=record.state == INGRESS_PENDING_AUTH, deadline=deadline,
+                )
             ):
                 _sync_ingress_directory(path.parent)
-            self._index.settle(ingress_id, record, unreadable=exists and record is None)
+            self._index.settle(ingress_id, record, unreadable=exists and record is None, check=True, deadline=deadline)
             return record
 
     def _complete_auth_expiry(self, path: Path, record: GatewayIngressRecord, now: float) -> GatewayIngressRecord:
@@ -948,6 +1035,7 @@ class GatewayAdapterDeliveryWorker:
         poll_interval: float = 1.0,
         lease: GatewayClaimLeaseConfig | None = None,
         recover_auth: Callable[..., Callable[[Callable[[], bool]], None] | None] | None = None,
+        config: AgentConfig | None = None,
     ) -> None:
         lease = lease or GatewayClaimLeaseConfig()
         self.store = store
@@ -957,6 +1045,7 @@ class GatewayAdapterDeliveryWorker:
         self._advance_submission = advance_submission
         self._handoff_reply = handoff_reply
         self._recover_auth = recover_auth
+        self._config = config
         self._poll_interval = max(0.01, float(poll_interval))
         self._claim_owner = lease.owner or (
             f"adapter-ingress:{os.getpid()}:{uuid.uuid4().hex}"
@@ -1137,8 +1226,23 @@ class GatewayAdapterDeliveryWorker:
             return None
         raise ValueError(f"unsupported gateway ingress state: {record.state}")
 
+    def _runtime_config(self) -> AgentConfig:
+        from ..settings.config import AgentConfig
+
+        if self._config is not None:
+            return self._config
+        # 宿主在适配器启动前通过 configure_gateway_client 绑定同一份配置。
+        manager = getattr(self._recover_auth, "__self__", None)
+        config = getattr(getattr(manager, "_reply_poll_client", None), "config", None)
+        return config if isinstance(config, AgentConfig) else AgentConfig()
+
     def _run(self) -> None:
-        # 固定容量限住外部 I/O，停止操作专用槽不被普通会话占用。
+        from ..settings.config import MAX_IM_INGRESS_STAGE_WORKER_COUNT
+        from ..settings.live_switches import refresh_live_switches
+
+        config = self._runtime_config()
+        self.store.audit_slice_ms = config.retention_scan_slice_ms
+        # 线程按需创建，配置收紧时只停止接领新阶段，既有租约与专用控制槽继续推进。
         auth_jobs: Queue[Callable[[Callable[[], bool]], None]] = Queue(maxsize=1)
         auth_busy = threading.Event()
         auth_stop = threading.Event()
@@ -1160,10 +1264,10 @@ class GatewayAdapterDeliveryWorker:
 
         try:
             with (
-                ThreadPoolExecutor(max_workers=4, thread_name_prefix="gateway-im-stage") as ordinary,
+                ThreadPoolExecutor(max_workers=MAX_IM_INGRESS_STAGE_WORKER_COUNT, thread_name_prefix="gateway-im-stage") as ordinary,
                 ThreadPoolExecutor(max_workers=1, thread_name_prefix="gateway-im-control") as control,
             ):
-                pools = ((False, ordinary, 4), (True, control, 1))
+                capacity = config.im_ingress_stage_workers
                 active = {False: {}, True: {}}
                 maintenance_at = 0.0
                 while True:
@@ -1186,7 +1290,12 @@ class GatewayAdapterDeliveryWorker:
                                     auth_busy.set()
                                     auth_jobs.put_nowait(retry_card)
                             self.store.prune_terminal_records(now=now)
-                        for urgent, executor, capacity in pools:
+                        try:
+                            refresh_live_switches(config)
+                            capacity = min(MAX_IM_INGRESS_STAGE_WORKER_COUNT, max(1, config.im_ingress_stage_workers))
+                        except (OSError, ValueError, RuntimeError) as exc:
+                            _LOGGER.debug("gateway ingress configuration refresh failed error_type=%s", type(exc).__name__)
+                        for urgent, executor, slots in ((False, ordinary, capacity), (True, control, 1)):
                             running = active[urgent]
                             for key, future in tuple(running.items()):
                                 if not future.done():
@@ -1194,12 +1303,12 @@ class GatewayAdapterDeliveryWorker:
                                 del running[key]
                                 if (error := future.exception()) is not None:
                                     _LOGGER.warning("gateway ingress stage failed error_type=%s", type(error).__name__)
-                            free = capacity - len(running)
-                            if not free:
+                            free = slots - len(running)
+                            if free <= 0:
                                 continue
                             # 已完成 Future 的规范提交时间可能晚于维护开始时间。
                             ready_at = time.time()
-                            for record in self.store.due_lane_heads(ready_at, urgent=urgent, limit=capacity):
+                            for record in self.store.due_lane_heads(ready_at, urgent=urgent, limit=slots):
                                 key, _ = ingress_lane(record)
                                 if key in running:
                                     continue

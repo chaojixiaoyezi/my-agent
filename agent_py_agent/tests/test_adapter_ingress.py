@@ -415,7 +415,7 @@ def test_control_arriving_during_maintenance_is_due_on_the_same_pass(tmp_path, m
     try:
         assert sent.wait(5)
         assert first_lane_head == [[message.message_id]]
-        assert receipt_polls == ([1, 2] if async_receipt else [])
+        assert receipt_polls == ([0, 0] if async_receipt else [])
         assert any(0 < timeout <= 0.1 for timeout in reply_waits) is async_receipt
     finally:
         worker.stop()

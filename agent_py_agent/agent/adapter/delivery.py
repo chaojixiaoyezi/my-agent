@@ -18,8 +18,10 @@ import sys
 import threading
 import time
 import uuid
+from collections import deque
 from collections.abc import Callable, Iterable
 from dataclasses import asdict, dataclass, field, replace
+from functools import partial
 from itertools import islice
 from pathlib import Path
 from time import monotonic
@@ -921,6 +923,22 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             self._settle_pending(pending_path.stem, None)
             cleanup()
 
+    def needs_interrupted_discard(self, scope: PendingGatewayReply) -> bool:
+        stable_id = scope.request_id
+        if not stable_id or (scope.channel == "feishu" and not scope.conversation_id):
+            return False
+        if self.was_sent(stable_id):
+            return False
+        if self.root is None:
+            with self._lock:
+                current = self._volatile_pending.get(stable_id)
+        else:
+            path = self._pending_path(stable_id)
+            current = self._read_pending(path, include_sent=True)
+            if current is None and path.exists():
+                return False
+        return current is None or _matches_interrupted_scope(current, scope)
+
     def discard_interrupted(self, scope: PendingGatewayReply) -> bool:
         """在原稳定 ID 锁内撤销旧认领，并保全该回合的外发证据。"""
         stable_id = scope.request_id
@@ -1361,79 +1379,10 @@ class _GatewayQuarantineTerminalizeMixin:
             reason=reason,
         )
 
-    # LLM: 把"可能抛隔离的步骤"包一层：隔离一律收成终态（auth 类额外回用户一句），调用方按
-    #   返回的 quarantined 决定是否继续；step_name 只用于日志分阶段，不做业务判断。
-    # 函数用途: 执行一个可能抛隔离的步骤，返回 (结果, 是否已收口)；非隔离异常释放认领供稍后重试。
-    def _quarantine_aware(self, step, record: PendingGatewayReply, step_name: str):
-        try:
-            return step(record), False
-        except GatewayReplyQuarantineError as exc:
-            self._terminalize_quarantine(
-                record,
-                reason=exc.reason,
-                denial_code=exc.denial_code,
-                category=exc.category,
-            )
-            return None, True
-        except Exception as exc:  # noqa: BLE001 普通运输失败保持原有"释放认领、稍后重试"语义
-            _LOGGER.warning(
-                "gateway %s poll failed request_id=%s error=%s",
-                step_name,
-                record.request_id,
-                exc,
-            )
-            self.store.release_claim(record, owner=self._claim_owner, epoch=record.claim_epoch)
-            return None, True
 
-
-# LLM: Receipt reconciliation is a typed worker capability shared by the one concrete loop. This
-# mixin does not own a thread, store, or callback registry and therefore creates no parallel path.
-# 类用途: 集中处理 input receipt 状态机与无正文终态，缩短主 worker 同时保留唯一执行循环。
+# 回执读取和持久状态跃迁分开，读取待定状态时无需认领。
 class _GatewayReplyReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
-    # LLM: Input receipt polling is typed: pending waits, queued switches watcher, consumed retires,
-    # and terminal_unknown becomes a durable unknown receipt after placeholder cleanup.
-    # 函数用途: 对账普通消息的稳定输入回执，并把每个终态收进持久回执。
-    def _process_input_receipt(self, record: PendingGatewayReply) -> int:
-        if self._poll_input_receipt is None:
-            _LOGGER.error(
-                "gateway input receipt watcher has no poller request_id=%s",
-                record.request_id,
-            )
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
-        try:
-            state = str(self._poll_input_receipt(record) or "").strip().lower()
-        except GatewayReplyQuarantineError as exc:
-            self._terminalize_quarantine(
-                record,
-                reason=exc.reason,
-                denial_code=exc.denial_code,
-                category=exc.category,
-            )
-            return 0
-        except Exception as exc:
-            _LOGGER.warning(
-                "gateway input receipt poll failed request_id=%s error=%s",
-                record.request_id,
-                exc,
-            )
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
-        if state in {"pending", "active_pending"}:
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
+    def _process_input_receipt(self, record: PendingGatewayReply, state: str) -> int:
         if state == "terminal_unknown":
             self._terminalize_without_reply(
                 record,
@@ -1496,48 +1445,9 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
     # 终态回执的投递状态仍为 unknown 时只有 steer 继续等待对账，其它命令无正文收口为 unknown，不永久轮询。
     # 函数用途: 轮询 `/btw` 等控制操作的稳定回执，并在明确终态后更新原占位消息。
     def _process_control_receipt(
-        self, record: PendingGatewayReply, *, initial_controls: list[PendingGatewayReply] | None = None,
+        self, record: PendingGatewayReply, result: GatewayControlReceiptResult, *,
+        initial_controls: list[PendingGatewayReply] | None,
     ) -> int:
-        if self._poll_control_receipt is None:
-            _LOGGER.error(
-                "gateway control receipt watcher has no poller operation_id=%s",
-                record.operation_id,
-            )
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
-        try:
-            result = self._poll_control_receipt(record)
-        except GatewayReplyQuarantineError as exc:
-            self._terminalize_quarantine(
-                record,
-                reason=exc.reason,
-                denial_code=exc.denial_code,
-                category=exc.category,
-            )
-            return 0
-        except Exception as exc:
-            _LOGGER.warning(
-                "gateway control receipt poll failed operation_id=%s error=%s",
-                record.operation_id,
-                exc,
-            )
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
-        if result is None:
-            self.store.release_claim(
-                record,
-                owner=self._claim_owner,
-                epoch=record.claim_epoch,
-            )
-            return 0
         bound = self._bind_control_target(record, result)
         if bound is None:
             return 0
@@ -1565,11 +1475,8 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
                 owner=self._claim_owner,
                 epoch=record.claim_epoch,
             )
-            # 每条新操作只在首次确认正在执行时安排一次短重读，持久租约代次防止重启后重新加速。
-            if (initial_controls is not None and len(initial_controls) < _INITIAL_CONTROL_BATCH_COUNT
-                    and released is not None and released.claim_epoch == 1
-                    and time.time() - released.created_at <= _INITIAL_CONTROL_MAX_AGE_SECONDS):
-                initial_controls.append(released)
+            if released is not None and released.claim_epoch == 1:
+                self._queue_initial_control_repoll(released, initial_controls)
             return 0
         if result.control_state == "physical_exit_unconfirmed" and result.delivery_status not in {"accepted", "rejected"}:
             # 退出未确认且取消送达也无从证明（旧回执）：结论不会再变，像 terminal_unknown 一样收口，不再轮询。
@@ -1660,15 +1567,23 @@ class _GatewayReplyDispatchWorkerMixin:
 
     # LLM: marker 的 owner 已在 claim 中确认死亡；无幂等/查询能力时绝不调用第二次渠道发送。
     # 函数用途: 对账旧外发意图，返回可继续的记录或已收口的终态计数。
-    def _reconcile_dispatch(self, record: PendingGatewayReply) -> tuple[PendingGatewayReply | None, int]:
+    def _observe_dispatch(self, record: PendingGatewayReply) -> tuple[object, bool | None]:
+        marker = record.dispatch
+        adapter = _delivery_adapter(self._dispatch_callback(str(marker["message_sequence"])), record.channel)
+        return adapter, self._query_dispatch(adapter, str(marker["message_key"]))
+
+    def _reconcile_dispatch(
+        self, record: PendingGatewayReply, observation: tuple[object, bool | None] | None = None,
+    ) -> tuple[PendingGatewayReply | None, int]:
         marker = record.dispatch
         if not marker:
             return record, 0
-        adapter = _delivery_adapter(self._dispatch_callback(str(marker["message_sequence"])), record.channel)
-        confirmed = self._query_dispatch(adapter, str(marker["message_key"]))
+        adapter, confirmed = observation if observation is not None else self._observe_dispatch(record)
         if confirmed is True:
             return self._acknowledge_dispatch(record)
         if confirmed is False:
+            if marker.get("state") == "retryable" and marker.get("retry_reason") == "not_started":
+                return record, 0
             updated = replace(record, dispatch={**marker, "state": "retryable", "retry_reason": "not_started"})
             return self.store.commit_claim(record, updated, owner=self._claim_owner, epoch=record.claim_epoch, release=False), 0
         if marker.get("retry_reason") == "not_started" or _provider_replay_allowed(adapter, marker):
@@ -1865,6 +1780,7 @@ class GatewayReplyDeliveryWorker(
         self._thread: threading.Thread | None = None
         self._cleanup_thread: threading.Thread | None = None
         self._initial_controls: list[PendingGatewayReply] = []
+        self._recent_initial_controls: deque[str] = deque(maxlen=_INITIAL_CONTROL_BATCH_COUNT)
         # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
         self._due_after: tuple[float, float, str] | None = None
         self._cleanup_after: tuple[float, float, str] | None = None
@@ -2007,20 +1923,37 @@ class GatewayReplyDeliveryWorker(
                 self._log_record_error(record, exc, stage="processing", delivery_outcome="unknown")
         return delivered
 
-    # LLM: 外发意图在新 claim 后、所有轮询/渠道副作用前对账；旧进程未知时 claim 已短路。
-    # 函数用途: 沿唯一 worker 入口恢复旧意图，再处理输入、控制或最终消息。
     def _process_record(
         self, record: PendingGatewayReply, now: float, *, initial_controls: list[PendingGatewayReply] | None = None,
     ) -> int:
-        if record.watch_kind == 'host_delivery':
-            return 0  # 显式宿主投递只由原操作续收，不让 IM watcher 猜测正文或自动重发。
-        if self._stop.is_set() or record.next_delivery_at > now:
+        if record.watch_kind == "host_delivery" or self._stop.is_set() or _reply_due_at(record) > now:
+            return 0
+        if record.dispatch and _dispatch_claim_blocked(record):
+            return 0
+
+        # 普通轮询先读。未确认结束的旧外发先核验并认领，再进入恢复协议。
+        marker = record.dispatch
+        dispatch_observation = None
+        if marker.get("state") == "retryable":
+            dispatch_observation = self._observe_dispatch(record)
+        poll_before_claim = not marker or dispatch_observation is not None
+        work = self._observe_work(record, initial_controls=initial_controls) if poll_before_claim else None
+        if work is None and not record.claim_owner:
+            if not marker:
+                return 0
+            if dispatch_observation is not None:
+                adapter, confirmed = dispatch_observation
+                known_not_started = marker.get("retry_reason") == "not_started"
+                if ((confirmed is False and known_not_started)
+                        or (confirmed is None and (known_not_started or _provider_replay_allowed(adapter, marker)))):
+                    return 0
+        if self._stop.is_set():
             return 0
         try:
             claimed = self.store.claim(
                 record,
                 owner=self._claim_owner,
-                now=now,
+                now=max(now, time.time()),
                 ttl=self._claim_ttl,
             )
         except InterruptedError:
@@ -2030,89 +1963,189 @@ class GatewayReplyDeliveryWorker(
             return 0
         if claimed is None:
             return 0
-        claimed, reconciled = self._reconcile_dispatch(claimed)
-        if claimed is None:
-            return reconciled
-        if claimed.watch_kind == "input_receipt":
-            return self._process_input_receipt(claimed)
-        if claimed.watch_kind == "control_receipt":
-            return self._process_control_receipt(claimed, initial_controls=initial_controls)
-        polled = self._poll_progress_then_response(claimed)
-        if polled is None:
+        if marker:
+            before_reconciliation = claimed
+            claimed, reconciled = self._reconcile_dispatch(claimed, dispatch_observation)
+            if claimed is None:
+                return reconciled
+            if not poll_before_claim or claimed != before_reconciliation:
+                work = self._observe_work(claimed, initial_controls=initial_controls)
+        if work is None:
+            if claimed.dispatch.get("state") == "dispatch-started":
+                # 原进程已证实死亡，重放仍受原提供方窗口控制。只退休旧执行权一次。
+                ready = replace(claimed, dispatch={**claimed.dispatch, "state": "retryable"})
+                self.store.commit_claim(claimed, ready, owner=self._claim_owner, epoch=claimed.claim_epoch)
+            else:
+                self.store.release_claim(claimed, owner=self._claim_owner, epoch=claimed.claim_epoch)
             return 0
-        claimed, response = polled
-        if self.store.was_sent(claimed.stable_id):
-            return 0
-        return self._deliver_final(claimed, response)
+        return work(claimed)
 
-    # LLM: 先把进度快照送达并推进游标，再取最终回复；任一步隔离已收口或归还认领时返回 None，
-    #   调用方直接结束本次处理，不进入投递。
-    # 函数用途: 先检查最终回复，未完成才刷新进度；最终回复不被展示重试延迟。
-    def _poll_progress_then_response(
-        self, claimed: PendingGatewayReply
-    ) -> tuple[PendingGatewayReply, str] | None:
-        response, quarantined = self._quarantine_aware(self._poll_response, claimed, "response")
-        if quarantined or self.store.was_sent(claimed.stable_id):
-            return None
-        if response is not None and not claimed.dispatch:
-            if claimed.progress_draft.get('render_kind') == 'card' and (
-                claimed.progress_draft.get('display_message_id') or claimed.progress_draft.get('message_id')
+    def _observe_work(
+        self, record: PendingGatewayReply, *, initial_controls: list[PendingGatewayReply] | None,
+    ) -> Callable[[PendingGatewayReply], int] | None:
+        try:
+            if record.watch_kind == "input_receipt":
+                if self._poll_input_receipt is None:
+                    _LOGGER.error("gateway input receipt watcher has no poller request_id=%s", record.request_id)
+                    return None
+                state = str(self._poll_input_receipt(record) or "").strip().lower()
+                if state in {"pending", "active_pending"}:
+                    return None
+                return lambda claimed: self._process_input_receipt(claimed, state)
+            if record.watch_kind == "control_receipt":
+                return self._observe_control(record, initial_controls=initial_controls)
+
+            response = self._poll_response(record)
+            batch = None
+            final_first = response is not None and not record.dispatch
+            if not final_first or (
+                record.progress_draft.get("render_kind") == "card" and
+                (record.progress_draft.get("display_message_id") or record.progress_draft.get("message_id"))
             ):
-                try:
-                    progressed = self._deliver_available_progress(claimed, final_update=True)
-                except GatewayReplyQuarantineError as exc:
-                    self._terminalize_quarantine(claimed, reason=exc.reason,
-                        denial_code=exc.denial_code, category=exc.category)
-                    return None  # 权限/绑定隔离不是可忽略的展示故障。
-                except Exception:
-                    progressed = claimed  # 展示末批读取失败不改变最终业务结果。
-                if progressed is None:
-                    return None  # 失去 claim 时仍不能用旧快照发送最终回复。
-                claimed = progressed
-            return claimed, response
-        progressed, quarantined = self._quarantine_aware(
-            self._deliver_available_progress, claimed, "progress"
-        )
-        if quarantined or progressed is None:
+                batch = self._read_progress(record, force=final_first)
+            if batch is None and (response is None or str(record.dispatch.get("message_sequence") or "").startswith("progress:")):
+                return None
+            return partial(self._deliver_observed_reply, response=response, batch=batch, final_update=final_first)
+        except GatewayReplyQuarantineError as exc:
+            return partial(self._deliver_observed_quarantine, reason=exc.reason,
+                           denial_code=exc.denial_code, category=exc.category)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            self._log_record_error(record, exc, stage="poll", delivery_outcome="not_started")
             return None
-        if response is None:
-            self.store.release_claim(
-                progressed,
-                owner=self._claim_owner,
-                epoch=progressed.claim_epoch,
-            )
-            return None
-        return progressed, response
 
-    # LLM: progress 先写独立 dispatch 意图；原 attempt 的确认只推进游标，final 的恢复不再次轮询进度。
-    # 函数用途: 投递一个进度批次，游标提交偶发失败只重试本地 CAS，不重复外发。
+    def _deliver_observed_quarantine(self, record: PendingGatewayReply, **details) -> int:
+        self._terminalize_quarantine(record, **details)
+        return 0
+
+    def _observe_control(
+        self, record: PendingGatewayReply, *, initial_controls: list[PendingGatewayReply] | None,
+    ) -> Callable[[PendingGatewayReply], int] | None:
+        if self._poll_control_receipt is None:
+            _LOGGER.error("gateway control receipt watcher has no poller operation_id=%s", record.operation_id)
+            return None
+        result = self._poll_control_receipt(record)
+        if result is None:
+            return None
+        if ((result.control_kind and result.control_kind != record.control_kind)
+                or (result.target_turn_id and result.target_turn_id != record.request_id)):
+            return partial(self._process_control_receipt, result=result, initial_controls=initial_controls)
+        if result.control_state in {"prepared", "claimed", "executing", "stop_convergence_pending"}:
+            if (record.control_kind == "stop" and result.delivery_status == "accepted"
+                    and result.control_state == "stop_convergence_pending"
+                    and self.store.needs_interrupted_discard(record)):
+                return partial(self._process_control_receipt, result=result, initial_controls=initial_controls)
+            if record.claim_epoch == 0:
+                self._queue_initial_control_repoll(record, initial_controls)
+            return None
+        if record.control_kind == "steer" and (
+            result.control_state == "terminal_unknown"
+            or (result.control_state == "completed" and result.delivery_status == "unknown")
+        ):
+            return None
+        return partial(self._process_control_receipt, result=result, initial_controls=initial_controls)
+
+    def _queue_initial_control_repoll(
+        self, record: PendingGatewayReply, initial_controls: list[PendingGatewayReply] | None,
+    ) -> None:
+        if (initial_controls is not None and len(initial_controls) < _INITIAL_CONTROL_BATCH_COUNT
+                and record.stable_id not in self._recent_initial_controls
+                and time.time() - record.created_at <= _INITIAL_CONTROL_MAX_AGE_SECONDS):
+            self._recent_initial_controls.append(record.stable_id)
+            initial_controls.append(record)
+
+    def _read_progress(self, record: PendingGatewayReply, *, force: bool):
+        if self._poll_progress is None or self._deliver_progress is None:
+            return None
+        if record.dispatch.get("message_sequence") == "final":
+            return None
+        from .progress_draft import GatewayProgressBatch
+
+        try:
+            batch = self._poll_progress(record)
+            draft = record.progress_draft
+            if (not isinstance(batch, GatewayProgressBatch) and draft.get("mode") == "stream"):
+                batch = GatewayProgressBatch(tuple(batch[0]), batch[1], "stream")
+            if force:
+                return batch
+            if record.dispatch:
+                # 独立进度没有持久正文，等原批次可重放后再领租约。
+                messages, _ = batch
+                return batch if draft.get("mode") == "stream" or messages else None
+            if not isinstance(batch, GatewayProgressBatch):
+                _, next_cursor = batch
+                return batch if next_cursor > record.progress_cursor else None
+            if batch.verbose_level in {"off", "on", "full", "stream"} and batch.verbose_level != draft.get("verbose_level"):
+                return batch
+            cursor_advanced = batch.next_cursor > record.progress_cursor
+            if draft.get("disabled"):
+                return batch if cursor_advanced else None
+            now = time.time()
+            if now < float(draft.get("retry_at") or 0):
+                return None
+            if draft.get("reconcile_pending"):
+                return batch
+            render_kind = draft.get("render_kind") or (
+                "text" if draft.get("message_id") or draft.get("verbose_level") == "off" else batch.render_kind
+            )
+            card = render_kind == "card"
+            revision_advanced = batch.source_revision > int(draft.get("source_revision") or 0)
+            if card and not cursor_advanced and not revision_advanced:
+                return None
+            if (batch.mode == "stream" or card or batch.verbose_level in {"off", "on", "full", "stream"}
+                    or draft.get("mode") == "stream") and 0 <= now - float(draft.get("sent_at") or 0) < 1.0:
+                return None
+            return batch if cursor_advanced or (card and revision_advanced and (batch.messages or batch.steps)) else None
+        except (GatewayReplyQuarantineError, InterruptedError):
+            raise
+        except Exception as exc:
+            self._log_record_error(record, exc, stage="progress_poll", delivery_outcome="not_started")
+            return None
+
+    def _deliver_observed_reply(self, record: PendingGatewayReply, *, response, batch, final_update: bool) -> int:
+        if batch is not None:
+            try:
+                progressed = self._deliver_available_progress(record, batch, final_update=final_update)
+            except GatewayReplyQuarantineError as exc:
+                return self._deliver_observed_quarantine(record, reason=exc.reason,
+                    denial_code=exc.denial_code, category=exc.category)
+            except InterruptedError:
+                raise
+            except Exception as exc:
+                if not final_update:
+                    self._log_record_error(record, exc, stage="progress", delivery_outcome="unknown")
+                    self.store.release_claim(record, owner=self._claim_owner, epoch=record.claim_epoch)
+                    return 0
+                progressed = record  # 展示末批故障不能吞掉已就绪的最终回复。
+            if progressed is None:
+                return 0
+            record = progressed
+        if response is None:
+            self.store.release_claim(record, owner=self._claim_owner, epoch=record.claim_epoch)
+            return 0
+        if self.store.was_sent(record.stable_id):
+            return 0
+        return self._deliver_final(record, response)
+
     def _deliver_available_progress(
         self,
         record: PendingGatewayReply,
+        batch,
         *, final_update: bool = False,
     ) -> PendingGatewayReply | None:
-        if self._poll_progress is None or self._deliver_progress is None:
-            return record
-        if record.dispatch.get("message_sequence") == "final":
-            return record
-        try:
-            batch = self._poll_progress(record)
-            from .progress_draft import GatewayProgressBatch, deliver_stream_progress
+        from .progress_draft import GatewayProgressBatch, deliver_stream_progress
 
-            if (isinstance(batch, GatewayProgressBatch) and (batch.mode == "stream" or batch.render_kind == 'card' or batch.verbose_level in {"off", "on", "full", "stream"})) or record.progress_draft.get("mode") == "stream":
-                if not isinstance(batch, GatewayProgressBatch):
-                    batch = GatewayProgressBatch(tuple(batch[0]), batch[1], "stream")
-                return deliver_stream_progress(self, record, batch, force=final_update)
-            messages, next_cursor = batch
-        except GatewayReplyQuarantineError:
-            raise
-        except Exception as exc:
-            _LOGGER.warning(
-                "gateway progress poll failed request_id=%s error=%s",
-                record.request_id,
-                exc,
+        if isinstance(batch, GatewayProgressBatch) and (
+            record.progress_draft.get("mode") == "stream" or (
+                not record.dispatch and (
+                    batch.mode == "stream" or batch.render_kind == "card"
+                    or batch.verbose_level in {"off", "on", "full", "stream"}
+                )
             )
-            return record
+        ):
+            return deliver_stream_progress(self, record, batch, force=final_update)
+        messages, next_cursor = batch
         if messages:
             record, _sent = self._dispatch_message(record, "\n".join(messages), (f"progress:{record.progress_cursor}", next_cursor))
             if record is None:

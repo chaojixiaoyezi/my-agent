@@ -761,3 +761,248 @@ def test_w2_ori_usage_projected_fields_and_lazy_column_upgrade(tmp_path):
     quant = index.quantiles(view, field='body_chars', probabilities=(0.5,))
     assert quant['total_count'] == 2
     assert quant['values']['0.5'] == 0
+
+
+def _rewrite_owner_binding(database, transform):
+    import sqlite3
+    from contextlib import closing
+
+    with closing(sqlite3.connect(database)) as connection, connection:
+        binding = json.loads(connection.execute(
+            "SELECT value FROM ori_meta WHERE key='binding'"
+        ).fetchone()[0])
+        transform(binding)
+        connection.execute(
+            "UPDATE ori_meta SET value=? WHERE key='binding'",
+            (json.dumps(binding, ensure_ascii=False, sort_keys=True, separators=(',', ':')),),
+        )
+
+
+@pytest.mark.parametrize(('owner_home', 'owner_id'), [
+    ('local/main', 'local/main'),
+    ('feishu/scoped-owner', 'owner'),
+])
+def test_owner_index_reseeds_base_and_shard_after_device_rebind(tmp_path, owner_home, owner_id):
+    home = tmp_path / owner_home
+    path = source(home)
+    path.write_text(''.join(json.dumps({**row(i), 'owner_id': owner_id}) + '\n' for i in range(5)))
+    original = path.read_bytes()
+    index = OwnerReadIndex(home, owner_id=owner_id)
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    receipt = {'complete': True, 'generation': 'initial'}
+    rows = [('thread', 'subagent', 12.0, 'source-ref')]
+    assert index.write_pending_wakes(None, receipt, ['source-ref'], rows)
+
+    _, shard_parts, _, _ = index._target(old['source_id'])
+    base = home / 'cache' / 'owner_read_index.sqlite3'
+    shard = home.joinpath(*shard_parts)
+    for database in (base, shard):
+        _rewrite_owner_binding(database, lambda binding: binding['root'].__setitem__(0, binding['root'][0] + 1))
+    stale_bytes = (base.read_bytes(), shard.read_bytes())
+    assert index.capture_view('telemetry', PARTS)['reason'] == 'cache_binding_mismatch'
+    assert index.pending_wake_summary() == (None, False, None)
+    assert (base.read_bytes(), shard.read_bytes()) == stale_bytes
+
+    new = index.advance('telemetry', PARTS)
+    assert new['status'] == 'complete'
+    assert new['generation'] != old['generation']
+    assert index.query(old)['coverage']['status'] == 'unavailable'
+    assert index.query(new)['total_count'] == 5
+    rebuilt = {'complete': True, 'generation': 'rebuilt'}
+    assert index.write_pending_wakes(None, rebuilt, ['source-ref'], rows)
+    assert index.pending_wake_summary() == (rebuilt, True, 12.0)
+    assert path.read_bytes() == original
+    assert all(not database.with_name(database.name + suffix).exists()
+               for database in (base, shard) for suffix in ('-journal', '-wal', '-shm'))
+
+
+@pytest.mark.parametrize('change', ['inode', 'foreign-home', 'foreign-shard', 'sidefile'])
+def test_owner_index_rebind_rejects_other_identity_changes(tmp_path, change):
+    home = tmp_path / 'owner'
+    path = source(home)
+    index = OwnerReadIndex(home, owner_id='owner')
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    _, shard_parts, _, _ = index._target(old['source_id'])
+    database = home.joinpath(*shard_parts)
+
+    def mutate(binding):
+        if change == 'inode':
+            binding['root'][1] += 1
+            return
+        binding['root'][0] += 1
+        if change == 'foreign-home':
+            binding['home'] = str(tmp_path / 'other-owner')
+        if change == 'foreign-shard':
+            binding['shard'] = '0' * 64
+
+    _rewrite_owner_binding(database, mutate)
+    sidefile = database.with_name(database.name + '-wal')
+    if change == 'sidefile':
+        sidefile.touch(mode=0o600)
+    before = (path.read_bytes(), database.read_bytes(), database.stat().st_ino)
+    view = index.advance('telemetry', PARTS)
+    assert view['status'] == 'unavailable'
+    assert view['reason'] == ('sqlite_sidefile_present' if change == 'sidefile' else 'cache_binding_mismatch')
+    assert (path.read_bytes(), database.read_bytes(), database.stat().st_ino) == before
+    if change == 'sidefile':
+        assert sidefile.is_file()
+
+
+@pytest.mark.parametrize('parent', ['cache', 'shard'])
+def test_owner_index_rebind_checks_directory_replacement_before_unlink(tmp_path, monkeypatch, parent):
+    home = tmp_path / 'owner'
+    path = source(home)
+    index = OwnerReadIndex(home, owner_id='owner')
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    _, shard_parts, _, _ = index._target(old['source_id'])
+    database = home.joinpath(*shard_parts)
+    _rewrite_owner_binding(database, lambda binding: binding['root'].__setitem__(0, binding['root'][0] + 1))
+    before = (path.read_bytes(), database.read_bytes())
+    directory = database.parent if parent == 'shard' else database.parent.parent
+    detached = tmp_path / 'detached-cache'
+    original_discard = index._discard_cache
+
+    def replace_then_discard(*args):
+        directory.rename(detached)
+        directory.symlink_to(detached, target_is_directory=True)
+        original_discard(*args)
+
+    monkeypatch.setattr(index, '_discard_cache', replace_then_discard)
+    view = index.advance('telemetry', PARTS)
+    assert view['status'] == 'unavailable'
+    assert directory.is_symlink()
+    assert (path.read_bytes(), (detached / database.relative_to(directory)).read_bytes()) == before
+
+
+@pytest.mark.parametrize(('owner_home', 'owner_id'), [
+    ('local/main', 'local/main'),
+    ('feishu/scoped-owner', 'owner'),
+])
+def test_owner_index_rebind_on_existing_only_maintenance_writes(tmp_path, monkeypatch, owner_home, owner_id):
+    from agent_py_agent.agent.local_storage.owner_read_index import _stamp
+
+    home = tmp_path / owner_home
+    path = source(home)
+    path.write_text(''.join(json.dumps({**row(i), 'owner_id': owner_id}) + '\n' for i in range(5)))
+    index = OwnerReadIndex(home, owner_id=owner_id)
+    before = _stamp(path.stat())
+    with path.open('a') as stream:
+        stream.write(json.dumps({**row(5), 'owner_id': owner_id}) + '\n')
+    after = _stamp(path.stat())
+    with pytest.raises(FileNotFoundError):
+        index._record_append_witness(PARTS, before, after, raw_after=path.read_bytes())
+    assert not index.forget('telemetry', PARTS)
+    assert not (home / 'cache').exists()
+
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    assert index.write_pending_wakes(None, {'complete': True, 'generation': 'initial'}, [], [])
+    directories = index._directories
+
+    def changed_owner_device(parts, **kwargs):
+        root, *cache = directories(parts, **kwargs)
+        # owner 根设备号变了，单独挂载的 cache 继续使用自己的设备号。
+        return ((root[0] + 1, *root[1:]), *cache)
+
+    monkeypatch.setattr(index, '_directories', changed_owner_device)
+    assert index.capture_view('telemetry', PARTS)['reason'] == 'cache_binding_mismatch'
+    before = _stamp(path.stat())
+    with path.open('a') as stream:
+        stream.write(json.dumps({**row(6), 'owner_id': owner_id}) + '\n')
+    canonical = path.read_bytes()
+    after = _stamp(path.stat())
+    # 见证本身没有旧检查点可以更新，但已经安全重建了派生分片。
+    assert not index._record_append_witness(PARTS, before, after, raw_after=canonical)
+    assert index.capture_view('telemetry', PARTS)['reason'] == 'index_missing'
+    recovered = index.advance('telemetry', PARTS)
+    assert recovered['status'] == 'complete'
+    assert index.query(recovered)['total_count'] == 7
+
+    base = home / 'cache' / 'owner_read_index.sqlite3'
+    assert index.forget('telemetry', PARTS)
+    assert index.capture_view('telemetry', PARTS)['reason'] == 'index_missing'
+    with index._database() as connection:
+        binding = json.loads(connection.execute(
+            "SELECT value FROM ori_meta WHERE key='binding'"
+        ).fetchone()[0])
+    assert binding['root'] == list(changed_owner_device(())[0][:2])
+    assert base.is_file() and path.read_bytes() == canonical
+
+
+def test_owner_index_forget_validates_main_binding_before_removing_shard(tmp_path):
+    from agent_py_agent.agent.local_storage.owner_read_index import _Issue
+
+    path = source(tmp_path)
+    index = OwnerReadIndex(tmp_path, owner_id='owner')
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    assert index.write_pending_wakes(None, {'complete': True, 'generation': 'initial'}, [], [])
+    base = tmp_path / 'cache' / 'owner_read_index.sqlite3'
+    _rewrite_owner_binding(base, lambda binding: binding['root'].__setitem__(1, binding['root'][1] + 1))
+    _, shard_parts, _, _ = index._target(old['source_id'])
+    shard = tmp_path.joinpath(*shard_parts)
+    before = (path.read_bytes(), shard.read_bytes(), base.read_bytes())
+    with pytest.raises(_Issue, match='cache_binding_mismatch'):
+        index.forget('telemetry', PARTS)
+    assert (path.read_bytes(), shard.read_bytes(), base.read_bytes()) == before
+
+
+@pytest.mark.parametrize('oversized_for_stale_source', [False, True])
+def test_owner_index_stale_reset_does_not_delete_new_generation(tmp_path, monkeypatch, oversized_for_stale_source):
+    from agent_py_agent.agent.local_storage.owner_read_index import _Issue
+
+    path = source(tmp_path)
+    index = OwnerReadIndex(tmp_path, owner_id='owner')
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    path.write_text(path.read_text().replace('call-0', 'call-X'))
+    new = index.advance('telemetry', PARTS)
+    assert new['status'] == 'complete' and new['generation'] != old['generation']
+
+    stale_source_bytes = old['source_size']
+    if oversized_for_stale_source:
+        target = index._target
+        _, shard_parts, _, _ = target(old['source_id'])
+        shard_bytes = tmp_path.joinpath(*shard_parts).stat().st_size
+        stale_source_bytes -= 1
+
+        def target_for_source(shard=None, source_bytes=None):
+            directory, parts, cap, schema = target(shard, source_bytes)
+            if source_bytes == stale_source_bytes:
+                cap = shard_bytes - 1
+            return directory, parts, cap, schema
+
+        monkeypatch.setattr(index, '_target', target_for_source)
+
+    with pytest.raises(_Issue, match='stale_generation'), index._database(
+        create=True, write=True, shard=old['source_id'], reset=old['generation'],
+        source_bytes=stale_source_bytes,
+    ):
+        pytest.fail('stale reset opened the replacement shard')
+    assert index.query(new)['total_count'] == 5
+
+
+def test_owner_index_only_requires_os_file_lock_when_reseeding(tmp_path, monkeypatch):
+    import builtins
+
+    source(tmp_path)
+    index = OwnerReadIndex(tmp_path, owner_id='owner')
+    import_module = builtins.__import__
+
+    def without_fcntl(name, *args, **kwargs):
+        if name == 'fcntl':
+            raise ImportError(name)
+        return import_module(name, *args, **kwargs)
+
+    monkeypatch.setattr(builtins, '__import__', without_fcntl)
+    old = index.advance('telemetry', PARTS)
+    assert old['status'] == 'complete'
+    _, shard_parts, _, _ = index._target(old['source_id'])
+    shard = tmp_path.joinpath(*shard_parts)
+    _rewrite_owner_binding(shard, lambda binding: binding['root'].__setitem__(0, binding['root'][0] + 1))
+    stale = shard.read_bytes()
+    assert index.advance('telemetry', PARTS)['reason'] == 'cache_reseed_lock_unavailable'
+    assert shard.read_bytes() == stale

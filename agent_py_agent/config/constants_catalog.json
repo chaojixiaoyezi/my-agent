@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1994,
+  "count": 1998,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -330,6 +330,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "稳定连接超过 60 秒后再断，退避归零重新从 1 秒起步。"
+    },
+    {
+      "name": "_DRIFT_AUDIT_INTERVAL_SECONDS",
+      "file": "agent_py_agent/agent/adapter/ingress.py",
+      "value": 3600,
+      "unit": "秒",
+      "category": "其它",
+      "description": "入站索引漂移每小时抽查，写前 intent 则逐拍恢复。"
     },
     {
       "name": "_TERMINAL_RETENTION_SECONDS",
@@ -11860,6 +11868,22 @@
       "description": "后台资源报告每轮最多读入的已终结工作流运行条数。"
     },
     {
+      "name": "DEFAULT_FEISHU_MEDIA_DOWNLOAD_TIMEOUT_SECONDS",
+      "file": "agent_py_agent/agent/settings/config.py",
+      "value": 30.0,
+      "unit": "秒",
+      "category": "超时",
+      "description": "飞书入站媒体下载从认证、连接到正文读取共用的默认秒数。"
+    },
+    {
+      "name": "DEFAULT_IM_INGRESS_STAGE_WORKER_COUNT",
+      "file": "agent_py_agent/agent/settings/config.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "普通入站沿用四个阶段槽位，部署配置可热调整。"
+    },
+    {
       "name": "DEFAULT_WORKFLOW_CONDITION_MAX_SUBJECT_CHARS",
       "file": "agent_py_agent/agent/settings/config.py",
       "value": 4096,
@@ -11882,6 +11906,14 @@
       "unit": "秒",
       "category": "上限预算",
       "description": "已封存的原恢复义务可用于到点交接，排空窗口最多三十秒。"
+    },
+    {
+      "name": "MAX_IM_INGRESS_STAGE_WORKER_COUNT",
+      "file": "agent_py_agent/agent/settings/config.py",
+      "value": 64,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "单个适配器可以占用的普通入站阶段槽位上限。"
     },
     {
       "name": "_GATEWAY_CONTROL_RECEIPT_RETENTION_DAYS",
