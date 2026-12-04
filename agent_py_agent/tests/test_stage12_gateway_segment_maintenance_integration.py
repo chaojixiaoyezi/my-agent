@@ -9,16 +9,15 @@ from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.conversation import compact_evidence_segments as compact
+from agent_py_agent.agent.conversation import store_io as compact
 from agent_py_agent.agent.conversation.compact_checkpoint import _read_cold_payload
-from agent_py_agent.agent.gateway_parts import gateway_terminal_segments as terminal
 from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+from agent_py_agent.agent.gateway_parts import runtime_file_retention as terminal
 from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.observability import task_call_retention as telemetry
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
-from agent_py_agent.agent.runtime_db import tool_result_segments as tools
 from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.live_switches import live_config_write_scope
 from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
@@ -95,7 +94,7 @@ def _verify_reads(owners, paths, inputs):
             assert compact.read_packed(compact_root, ("evidence", "legacy-thread", ref["ref"]), max_bytes=len(raw)) == raw
             assert _read_cold_payload(compact_root, "legacy-thread", ref) == data
         for receipt, result, blob in results:
-            assert tools.read_packed(owner, blob.digest) == blob.data
+            assert blobs.read_packed(owner, blob.digest) == blob.data
             assert blobs.rehydrate_tool_result(receipt, owner) == result
         with telemetry._pack_db(owner) as index:
             assert index is not None, owner
@@ -240,18 +239,20 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
 
     migration_elapsed = 0.0
 
-    def periodic_until(predicate):
+    def periodic_until(predicate, *, advance_migration=True, advance_retention=True):
         nonlocal offset, migration_elapsed
         for _ in range(8_000):
-            # 每轮推进迁移车道时钟以覆盖正常周期；留存拍照常共享宿主单调时钟。
-            migration_elapsed += 1.0
-            offset = migration_elapsed
-            try:
-                migration.tick()
-            finally:
-                offset = 0.0
-            report = retention.tick(now=now)
-            assert not report["failed"] and not report["refused"], report
+            if advance_retention:
+                report = retention.tick(now=now)
+                assert not report["failed"] and not report["refused"], report
+            if advance_migration:
+                # 推进迁移车道的周期时钟。留存拍仍使用宿主截止时间。
+                migration_elapsed += 1.0
+                offset = migration_elapsed
+                try:
+                    migration.tick()
+                finally:
+                    offset = 0.0
             if predicate():
                 return
         pytest.fail(
@@ -270,10 +271,15 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
 
     publish_config(30)
     now = start + 8 * _DAY
-    periodic_until(lambda: all(migration_completed[kind, source, 30 * _DAY, now] for kind, source in expected)
-                   and all(owner_completed[owner, now] for owner, *_ in owners))
-    assert config.legacy_segment_unlink_grace_days == 30
+    # 先独立运行 owner 拍，证明 W3 的部署配置刷新来自 owner 留存入口。
+    periodic_until(lambda: all(owner_calls[owner, now] for owner, *_ in owners), advance_migration=False)
     assert all(owner_graces[owner, 30 * _DAY, now] for owner, *_ in owners), owner_graces
+    periodic_until(lambda: all(owner_completed[owner, now] for owner, *_ in owners), advance_migration=False)
+    periodic_until(
+        lambda: all(migration_completed[kind, source, 30 * _DAY, now] for kind, source in expected),
+        advance_retention=False,
+    )
+    assert config.legacy_segment_unlink_grace_days == 30
     assert not (migration_unlinked.total() or task_unlinked.total())
     assert all(path.read_bytes() == raw for path, raw in originals.items())
     print(f"第 8 天按实时 30 天配置完成复扫：双渠道保留 {len(originals)} 个原件")
@@ -282,14 +288,22 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     set_policy(scoped.retention_json, owner_hold=True)
     publish_config(0)
     now += 2
-    periodic_until(lambda: migration_unlinked == expected
-                   and task_unlinked[base.owner_home_dir] == 2 * (_RECORDS - 1))
+    periodic_until(
+        lambda: task_unlinked[base.owner_home_dir] == 2 * (_RECORDS - 1),
+        advance_migration=False,
+    )
+    assert owner_graces[base.owner_home_dir, 0, now], owner_graces
     assert task_unlinked[scoped.home_dir] == 0
+    assert json.loads((scoped.data_dir / "maintenance.json").read_bytes())["apply_outcome"] == "legal_hold"
+    periodic_until(lambda: migration_unlinked == expected, advance_retention=False)
     assert all(path.read_bytes() == raw for path, raw in originals.items()
                if path.is_relative_to(scoped.home_dir / "data/telemetry/task_calls"))
     set_policy(scoped.retention_json)
     now += 2
-    periodic_until(lambda: task_unlinked[scoped.home_dir] == 2 * (_RECORDS - 1))
+    periodic_until(
+        lambda: task_unlinked[scoped.home_dir] == 2 * (_RECORDS - 1),
+        advance_migration=False,
+    )
     assert config.legacy_segment_unlink_grace_days == 0
     protected = {owner / "data/telemetry/task_calls" / name for owner, *_ in owners
                  for name in ("legacy-0000.json", "legacy-0000.rounds.jsonl")}
