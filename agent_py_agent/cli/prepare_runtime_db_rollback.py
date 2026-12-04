@@ -4,6 +4,7 @@
 from __future__ import annotations
 
 import argparse
+import hashlib
 import json
 import os
 import re
@@ -15,8 +16,10 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..agent.common.json_io import locked_json_path
-from ..agent.common.nofollow_fs import list_names_beneath
-from ..agent.gateway_parts.paths import _canonical_gateway_root
+from ..agent.common.nofollow_fs import list_names_beneath, read_bytes_beneath
+from ..agent.conversation import store_io
+from ..agent.gateway_parts import runtime_file_retention
+from ..agent.gateway_parts.paths import _canonical_gateway_root, gateway_paths_from_root
 from ..agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
     _existing_parent_lock,
@@ -48,8 +51,10 @@ from ..agent.runtime_db.rollback_tool_results import (
     _probe_wal_shm_unlocked,
     _receipt,
     _sanitize_owner,
+    _verify_owner_home,
     prepare_runtime_db_rollback,
 )
+from ..agent.runtime_errors import DataCorruptionError
 from ..agent.user_space.runtime_paths import runtime_paths_for_agent
 from .bootstrap import configure_stdio
 
@@ -67,10 +72,16 @@ def build_parser() -> argparse.ArgumentParser:
         required=True,
         help="已停写的离线 owner 副本目录路径（必须包含 runtime.db）",
     )
-    parser.add_argument(
+    gateway = parser.add_mutually_exclusive_group()
+    gateway.add_argument(
         "--gateway-root",
         type=Path,
-        help="自定义 Gateway 工作目录的已停写副本（默认检查 owner 副本内的规范 Gateway 工作目录）",
+        help="共享 Gateway 工作目录的已停写副本（默认检查 owner 副本内的规范 Gateway 工作目录）",
+    )
+    gateway.add_argument(
+        "--skip-gateway",
+        action="store_true",
+        help="本次仅检查 owner。共享 Gateway 须通过另一命令单独完成回退",
     )
     parser.add_argument(
         "--apply",
@@ -144,8 +155,10 @@ def _restore_projection_journal(path: Path, mark_checkpoint) -> bool:
             verify()
             if _regular_identity(path, require_owner=True) != identity:
                 raise RuntimeDatabaseDeferred("connection_generation_conflict")
-            if any(_projection_sidecar_identities(path, require_owner=True)[1:]):
-                raise RuntimeDatabaseDeferred("projection_wal_sidecars_remain")
+            if any(_projection_sidecar_identities(path, require_owner=True)):
+                raise RuntimeDatabaseDeferred("projection_sidecars_remain")
+            if _projection_journal_profile(path) != "delete":
+                raise RuntimeDatabaseDeferred("projection_journal_mode_unchanged")
             return True
 
 
@@ -158,15 +171,25 @@ def _verify_explicit_gateway_root(path: Path) -> Path:
     return path
 
 
-def _gateway_projection_paths(owner_home: Path, gateway_root: Path | None) -> tuple[Path, Path]:
-    if gateway_root is None:
-        home = SimpleNamespace(owner_home_dir=owner_home)
-        gateway_root = runtime_paths_for_agent(None, owner_home, home)["gateway_workspace"]
-    gateway_root = gateway_root.absolute()
-    return gateway_root / READY_INDEX_FILENAME, RecoveryPendingIndex(gateway_root).path
+def _default_gateway_root(owner_home: Path) -> Path:
+    home = SimpleNamespace(owner_home_dir=owner_home)
+    return runtime_paths_for_agent(None, owner_home, home)["gateway_workspace"].absolute()
 
 
-def _projection_needs_wal_rollback(path: Path) -> bool:
+def _gateway_channel_projection_paths(gateway_root: Path) -> tuple[Path, Path]:
+    delivery = gateway_root / "channel-delivery"
+    return delivery / "ingress" / "index.sqlite3", delivery / "pending.sqlite3"
+
+
+def _gateway_projection_paths(gateway_root: Path) -> tuple[Path, ...]:
+    return (
+        gateway_root / READY_INDEX_FILENAME,
+        RecoveryPendingIndex(gateway_root).path,
+        *_gateway_channel_projection_paths(gateway_root),
+    )
+
+
+def _projection_journal_profile(path: Path) -> str | None:
     """只观察离线文件头，避免 SQLite 在热 WAL 上生成或改写 SHM。"""
     with ExitStack() as stack:
         try:
@@ -174,7 +197,7 @@ def _projection_needs_wal_rollback(path: Path) -> bool:
                 _projection_directory(path, read_only=True, require_private_directory=False),
             )
         except FileNotFoundError:
-            return False
+            return None
         identity = _regular_identity(path, require_owner=True)
         sidecars = _projection_sidecar_identities(path, require_owner=True)
         if runtime_db_recovery_pending(path):
@@ -182,7 +205,7 @@ def _projection_needs_wal_rollback(path: Path) -> bool:
         if identity is None:
             if any(sidecars):
                 raise RuntimeDatabaseDeferred("orphan_projection_sidecars")
-            return False
+            return None
         if sidecars[0] is not None:
             raise RuntimeDatabaseDeferred("projection_rollback_journal_present")
 
@@ -211,58 +234,118 @@ def _projection_needs_wal_rollback(path: Path) -> bool:
             raise RuntimeDatabaseDeferred("projection_sqlite_header_invalid")
         version = header[18:20]
         if version == b"\x02\x02":
-            return True
+            return "wal"
         if version != b"\x01\x01" or any(sidecars):
             raise RuntimeDatabaseDeferred("projection_journal_format_unverified")
-        return False
+        return "delete"
 
 
-def _preview_gateway_projections(owner_home: Path, gateway_root: Path | None, receipt: dict) -> None:
-    pending = []
-    for path in _gateway_projection_paths(owner_home, gateway_root):
+def _refuse_projection(receipt, scope, entry, error, *, checkpointed=False):
+    report = receipt[f"{scope}_projections"]
+    entry["state"] = report["state"] = receipt["state"] = "refused"
+    receipt["error_code"] = f"{scope.upper()}_PROJECTION_ROLLBACK_BLOCKED"
+    if checkpointed or receipt["effect_outcome"] == "committed":
+        receipt["effect_outcome"] = "partial"
+    reason = getattr(error, "reason", None) or getattr(error, "sqlite_errorname", None) or type(error).__name__
+    receipt["next_action"] = (
+        f"无法核实 {entry['path']} 的回退就绪状态（{reason}）。请停止所有 Gateway、adapter 和外部连接，"
+        "检查离线副本的权限与恢复标记，然后重新运行原命令。"
+    )
+
+
+def _probe_channel_projection_locks(path: Path) -> None:
+    with _projection_directory(path, read_only=True, require_private_directory=False) as (parent_fd, verify), ExitStack() as locks:
+        lock_path = path.with_name(path.name + ".lock")
+        generation_lock = path.with_name(path.name + ".generation.lock")
+
+        def open_existing_writer_lock(_):
+            verify()
+            options = {"dir_fd": parent_fd} if parent_fd is not None else {}
+            flags = ((os.O_RDWR if os.name == "nt" else os.O_RDONLY)
+                     | getattr(os, "O_NOFOLLOW", 0) | getattr(os, "O_NONBLOCK", 0))
+            descriptor = os.open(lock_path.name if options else lock_path, flags, **options)
+            try:
+                info = os.fstat(descriptor)
+                if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
+                        or (os.name != "nt" and (info.st_uid != os.geteuid() or info.st_mode & 0o077))):
+                    raise RuntimeDatabaseDeferred("projection_writer_lock_unsafe")
+                return descriptor
+            except BaseException:
+                os.close(descriptor)
+                raise
+
+        # 写者可能尚在等待连接额度。只借已有锁，预检不创建锁文件或恢复意图。
+        if _regular_identity(lock_path, require_owner=True) is not None:
+            locks.enter_context(locked_json_path(path, blocking=False, birth_commit=open_existing_writer_lock))
+        if _regular_identity(generation_lock, require_owner=True) is not None:
+            locks.enter_context(runtime_db_generation_guard(
+                path, exclusive=True, create_intent=False, readonly_existing=True, readonly_parent_fd=parent_fd,
+            ))
+        verify()
+        with sqlite_connections_locked_out(path):
+            pass
+        _probe_wal_shm_unlocked(path)
+        verify()
+
+
+def _preflight_channel_projections(owner_home, gateway_root, owner_pending, receipt, *, apply):
+    # 新接入的渠道库统一在任何转换前核对。否则后置活跃连接会在首个库已改写后才被发现。
+    targets = [("owner", owner_home, owner_pending)]
+    if gateway_root is not None and apply:
+        targets.extend(("gateway", gateway_root, path) for path in _gateway_channel_projection_paths(gateway_root))
+    for scope, root, path in targets:
         try:
-            if _projection_needs_wal_rollback(_canonical_gateway_root(path)):
-                pending.append(path.name)
+            profile = _projection_journal_profile(path)
+            if profile is None:
+                continue
+            if scope == "owner":
+                receipt["owner_projections"] = {"root": str(root), "checked": [], "state": "pending"}
+            if apply:
+                try:
+                    _probe_channel_projection_locks(path)
+                except BlockingIOError as exc:
+                    raise RuntimeDatabaseDeferred("projection_active_connection") from exc
         except (OSError, ValueError, sqlite3.Error) as exc:
-            reason = getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__
-            receipt.update(
-                state="refused",
-                error_code="GATEWAY_PROJECTION_ROLLBACK_BLOCKED",
-                next_action=(f"无法核实 {path.name} 的回退就绪状态（{reason}）。请停止所有 Gateway、adapter 和外部连接，"
-                             "检查离线副本的权限与恢复标记，然后重新预览。"),
-            )
+            report = receipt.setdefault(f"{scope}_projections", {"root": str(root), "checked": [], "state": "pending"})
+            entry = {"path": path.relative_to(root).as_posix(), "state": "pending", "checkpointed": False}
+            report["checked"].append(entry)
+            _refuse_projection(receipt, scope, entry, exc)
             return
+
+
+def _prepare_projection_paths(root: Path, paths: tuple[Path, ...], receipt: dict, *, scope: str, apply: bool) -> None:
+    projections = receipt[f"{scope}_projections"]
+    pending = []
+    checkpointed = False
+    changed = False
+    for path in paths:
+        relative = path.relative_to(root).as_posix()
+        entry = {"path": relative, "state": "ready", "checkpointed": False}
+        projections["checked"].append(entry)
+
+        def mark_checkpoint() -> None:
+            nonlocal checkpointed
+            entry["checkpointed"] = checkpointed = True
+
+        try:
+            if apply:
+                changed |= _restore_projection_journal(path, mark_checkpoint)
+            elif _projection_journal_profile(path) == "wal":
+                entry["state"] = "preview"
+                pending.append(relative)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _refuse_projection(receipt, scope, entry, exc, checkpointed=checkpointed)
+            return
+    projections["state"] = "preview" if pending else "ready"
+    label = "Gateway" if scope == "gateway" else "Owner"
     if pending:
-        action = f" Gateway 投影 {', '.join(pending)} 使用 WAL，传 --apply 切回 DELETE。"
         if receipt["state"] == "ready":
             receipt["next_action"] = "runtime.db 无待转换外置结果。"
-        receipt.update(state="preview", next_action=receipt["next_action"] + action)
-
-
-def _prepare_gateway_projections(owner_home: Path, gateway_root: Path | None, receipt: dict) -> None:
-    changed = False
-    checkpointed = False
-
-    def mark_checkpoint() -> None:
-        nonlocal checkpointed
-        checkpointed = True
-
-    for path in _gateway_projection_paths(owner_home, gateway_root):
-        try:
-            changed |= _restore_projection_journal(_canonical_gateway_root(path), mark_checkpoint)
-        except (OSError, ValueError, sqlite3.Error) as exc:
-            reason = getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__
-            receipt.update(
-                state="refused",
-                error_code="GATEWAY_PROJECTION_ROLLBACK_BLOCKED",
-                effect_outcome="partial" if checkpointed or receipt["effect_outcome"] == "committed" else "not_started",
-                next_action=(f"{path.name} 回退准备受阻（{reason}）。请停止所有 Gateway、adapter 和外部连接，"
-                             "检查离线副本的权限与恢复标记，然后重新运行 --apply。"),
-            )
-            return
+        receipt["state"] = "preview"
+        receipt["next_action"] += f" {label} 投影 {', '.join(pending)} 使用 WAL，传 --apply 切回 DELETE。"
     if changed:
         receipt["effect_outcome"] = "committed"
-        receipt["next_action"] += " Gateway 投影已检查点并切回 DELETE 日志。"
+        receipt["next_action"] += f" {label} 投影已检查点并切回 DELETE 日志。"
 
 
 def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
@@ -278,9 +361,11 @@ def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
             return False
         verify()
         identity = _regular_identity(path, require_owner=True)
-        if any(_projection_sidecar_identities(path, require_owner=True)):
-            # pack 索引归档只移动主库，必须先保全并清退 SQLite 侧车。
-            raise RuntimeDatabaseDeferred("task_pack_index_sidecar_present")
+        sidecars = _projection_sidecar_identities(path, require_owner=True)
+        if any(sidecars):
+            # 同一代主库在位才可让 SQLite 正常恢复侧车。
+            reason = "task_pack_index_missing" if identity is None else "task_pack_index_sidecar_present"
+            raise RuntimeDatabaseDeferred(reason)
         if runtime_db_recovery_pending(path):
             raise RuntimeDatabaseDeferred("recovery_pending")
         options = {"dir_fd": parent_fd} if parent_fd is not None else {}
@@ -293,6 +378,10 @@ def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
             or (os.name != "nt" and segments_info.st_uid != os.geteuid())
         ):
             raise RuntimeDatabaseDeferred("task_pack_segments_unsafe")
+        if identity is None and segments_info is not None and any(
+            _SEGMENT.fullmatch(name) for name in list_names_beneath(owner_home.absolute(), _SEGMENTS)
+        ):
+            raise RuntimeDatabaseDeferred("task_pack_index_missing")
         if apply and identity is not None:
             with sqlite_connections_locked_out(path):
                 pass
@@ -308,6 +397,37 @@ def _task_call_pack_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
     except FileNotFoundError:
         return None
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _loose_task_call_publications(directory: Path) -> tuple[int, int]:
+    """按正式散件身份核对原子发布，包括 rename 成功后目录刷盘失败。"""
+    count = checksum = 0
+    with ExitStack() as stack:
+        try:
+            descriptor, verify = stack.enter_context(_projection_directory(
+                directory / _PACK_INDEX[-1], read_only=True, require_private_directory=False,
+            ))
+        except FileNotFoundError:
+            return count, checksum
+        verify()
+        with os.scandir(descriptor if descriptor is not None else directory) as entries:
+            for entry in entries:
+                if entry.name.startswith(".") or not entry.name.endswith((".json", ".jsonl")):
+                    continue
+                info = entry.stat(follow_symlinks=False)
+                if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                    continue
+                # 正式路径与物理代次共同参与比较。单遍扫描，无需保存旧版散件清单。
+                identity = repr((entry.name, info.st_dev, info.st_ino)).encode()
+                checksum ^= int.from_bytes(hashlib.sha256(identity).digest())
+                count += 1
+        verify()
+    return count, checksum
+
+
+def _task_call_pack_effect_stamp(paths) -> tuple:
+    loose_directory, *others = paths
+    return _loose_task_call_publications(loose_directory), *map(_task_call_pack_stamp, others)
 
 
 def _task_call_pack_effect_paths(owner_home: Path) -> list[Path]:
@@ -372,7 +492,7 @@ def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> 
             receipt["next_action"] += " 检测到任务调用包，确认 owner 已停写后传 --apply 完整展开并归档。"
             return
         effect_paths = _task_call_pack_effect_paths(owner_home)
-        before = tuple(map(_task_call_pack_stamp, effect_paths))
+        before = _task_call_pack_effect_stamp(effect_paths)
         if before[1] is None:
             previous_archives = _task_call_pack_archive_names(owner_home)
         result = downgrade_task_call_pack_for_rollback(owner_home)
@@ -392,7 +512,7 @@ def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> 
         )
     if before is not None and not changed:
         try:
-            after = tuple(map(_task_call_pack_stamp, effect_paths))
+            after = _task_call_pack_effect_stamp(effect_paths)
             changed = _task_call_pack_changed(before, after, reason=reason)
             if not changed and previous_archives is not None and reason != "TASK_PACK_INDEX_REPLACED":
                 changed = bool(_task_call_pack_archive_names(owner_home) - previous_archives)
@@ -404,8 +524,14 @@ def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> 
     )
     if reason in {"task_pack_index_sidecar_present", "TASK_PACK_ROLLBACK_INDEX_SIDECAR"}:
         next_action = (
-            "请保留离线副本及 SQLite 侧车。用该副本启动 1204 Gateway，让 SQLite 恢复该 owner 的任务调用索引，"
-            "然后正常停止 Gateway。确认所有相关进程退出后，离线重新执行回退准备。"
+            "确保副本已停写并备份主库、侧车和封段。用 SQLite URI mode=rw 打开现有 task_calls.sqlite3，"
+            "执行 BEGIN IMMEDIATE 后 ROLLBACK 以恢复热日志。若为 WAL，执行 PRAGMA wal_checkpoint(TRUNCATE) "
+            "并确认未忙，再切换 PRAGMA journal_mode=DELETE。关闭全部连接后重新离线预览。"
+        )
+    elif reason == "task_pack_index_missing":
+        next_action = (
+            "请保留当前离线副本。主库 task_calls.sqlite3 缺失，请从保留的停写原盘或一致备份恢复同一代"
+            "主库、侧车和封段，再重新离线预览。"
         )
     receipt.update(
         state="refused",
@@ -415,43 +541,182 @@ def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> 
     )
 
 
-def main(argv: Sequence[str] | None = None) -> int:
-    """解析参数、调用 prepare_runtime_db_rollback 并输出 JSON 回执。"""
-    configure_stdio()
-    args = build_parser().parse_args(argv)
+def _compact_evidence_count(root: Path) -> tuple[int, bool]:
+    volumes = list_names_beneath(root, ("segments",))
+    has_volume = any(name == store_io._SPANS or store_io._VOLUME.fullmatch(name) for name in volumes)
+    try:
+        with store_io._database(root, timeout=0) as index:
+            indexed, = index.execute("SELECT COUNT(*) FROM heads").fetchone()
+    except FileNotFoundError:
+        if has_volume:
+            raise RuntimeDatabaseDeferred("compact_evidence_index_missing") from None
+        return 0, False
+    return indexed, bool(indexed or has_volume)
 
-    budget: dict[str, int] = {}
-    if args.max_pages is not None:
-        budget["max_pages"] = args.max_pages
-    if args.page_size is not None:
-        budget["page_size"] = args.page_size
-    if args.max_bytes is not None:
-        budget["max_bytes"] = args.max_bytes
 
-    gateway_root = args.gateway_root
+def _gateway_terminal_count(paths) -> tuple[int, bool]:
+    with runtime_file_retention._segment_index(paths) as index:
+        if index is None:
+            return 0, False
+        indexed, = index.execute("SELECT COUNT(*) FROM files").fetchone()
+    has_volume = any(runtime_file_retention._SEGMENT.fullmatch(name)
+                     for name in list_names_beneath(paths.root, runtime_file_retention._SEGMENTS))
+    return indexed, bool(indexed or has_volume)
+
+
+def _verify_compact_evidence_loose(root: Path) -> None:
+    with store_io._database(root, timeout=0) as index:
+        for relative, expected in index.execute("SELECT path,sha FROM heads"):
+            if not isinstance(relative, str):
+                raise RuntimeDatabaseDeferred("compact_evidence_index_path_invalid")
+            parts = tuple(relative.split("/"))
+            store_io._relative(parts)
+            raw = read_bytes_beneath(root, parts, max_bytes=store_io._MAX_RECORD_BYTES)
+            if raw is None or hashlib.sha256(raw).hexdigest() != expected:
+                raise RuntimeDatabaseDeferred("compact_evidence_loose_digest_mismatch")
+
+
+def _verify_gateway_terminal_loose(paths) -> None:
+    with runtime_file_retention._segment_index(paths) as index:
+        if index is None:
+            raise FileNotFoundError("gateway_terminal_segment_index_missing")
+        for directory, name, expected in index.execute("SELECT directory,name,sha256 FROM files"):
+            parts = runtime_file_retention._key(directory, name)
+            snapshot = runtime_file_retention._snapshot(paths, parts)
+            if snapshot is None or hashlib.sha256(snapshot.content).hexdigest() != expected:
+                break
+        else:
+            return
+    # 退出索引读事务，再报告领域拒绝，避免被 SQLite 锁错误适配器改写。
+    raise RuntimeDatabaseDeferred("gateway_terminal_loose_digest_mismatch")
+
+
+def _prepare_cold_pack(root, receipt: dict, *, apply: bool, key: str, name: str, count, unpack,
+                       verify, exact: bool) -> None:
+    report = receipt[key] = {"state": "pending", "indexed": 0}
+    try:
+        indexed, present = count(root)
+        report["indexed"] = indexed
+        if not present:
+            del receipt[key]
+            return
+        if not apply:
+            report["state"] = receipt["state"] = "preview"
+            receipt["next_action"] += f" 检测到{name}，确认停写后传 --apply 展开并校验覆盖。"
+            return
+
+        result = dict(unpack(root))
+        if "skipped" in result:
+            result["invalid"] = result.pop("skipped")
+        report.update(result)
+        if result["restored"]:
+            receipt["effect_outcome"] = "committed"
+        accounted = result["restored"] + result["unchanged"]
+        if (result["conflicts"] or result["invalid"] or accounted < indexed
+                or (exact and accounted != indexed)):
+            raise RuntimeDatabaseDeferred("segment_unpack_coverage_mismatch")
+        verify(root)
+        report["state"] = "ready"
+        receipt["next_action"] += f" {name}已展开并核对覆盖。"
+    except (OSError, ValueError, TypeError, sqlite3.Error, DataCorruptionError) as exc:
+        reason = getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+        report["state"] = "refused"
+        report["reason"] = reason
+        if receipt["effect_outcome"] == "committed":
+            receipt["effect_outcome"] = "partial"
+        receipt.update(state="refused", error_code=f"{key.upper()}_ROLLBACK_BLOCKED",
+                       next_action=f"{name}回退受阻（{reason}）。请保留原索引、封段和散件，核对完整性及权限后重新离线预览。")
+
+
+def _prepare_compact_evidence_pack(owner_home: Path, receipt: dict, *, apply: bool) -> None:
+    _prepare_cold_pack(owner_home / "compact", receipt, apply=apply, key="compact_evidence_pack",
+                       name="Compact 证据封段", count=_compact_evidence_count,
+                       unpack=store_io.unpack_segments_to_legacy, verify=_verify_compact_evidence_loose, exact=True)
+
+
+def _prepare_gateway_terminal_pack(gateway_root: Path, receipt: dict, *, apply: bool) -> None:
+    _prepare_cold_pack(gateway_paths_from_root(gateway_root), receipt, apply=apply, key="gateway_terminal_pack",
+                       name="Gateway 终态封段", count=_gateway_terminal_count,
+                       unpack=runtime_file_retention.unpack_segments_to_legacy, verify=_verify_gateway_terminal_loose, exact=False)
+
+
+_ROLLBACK_SEGMENT_HANDLERS = {
+    "compact_legacy_tool_result_blobs_slice": prepare_runtime_db_rollback,
+    "compact_legacy_task_calls_slice": _prepare_task_call_pack,
+    "compact_legacy_compact_evidence_slice": _prepare_compact_evidence_pack,
+    "compact_legacy_gateway_terminal_slice": _prepare_gateway_terminal_pack,
+}
+
+
+def _prepare_rollback(args, budget) -> dict:
+    owner_home = args.owner_home.absolute()
+    gateway_root = None if args.skip_gateway else (args.gateway_root or _default_gateway_root(owner_home)).absolute()
+    gateway = {"root": str(gateway_root) if gateway_root is not None else None,
+               "checked": [], "state": "skipped" if args.skip_gateway else "pending"}
+
+    def refuse(code, next_action):
+        receipt = _receipt(state="refused", owner=_sanitize_owner(owner_home), error_code=code, next_action=next_action)
+        return {**receipt, "gateway_projections": gateway}
+
+    code, action = _verify_owner_home(owner_home)
+    if code:
+        return refuse(code, action)
     if gateway_root is not None:
         try:
             gateway_root = _verify_explicit_gateway_root(gateway_root)
+        except FileNotFoundError:
+            gateway["state"] = "refused"
+            if args.gateway_root is None:
+                return refuse("GATEWAY_ROLLBACK_ROOT_REQUIRED",
+                              "默认 Gateway 副本目录缺失。请传 --gateway-root 指向已停写的共享副本，"
+                              "或传 --skip-gateway 明确只处理此 owner。")
+            return refuse("GATEWAY_ROLLBACK_ROOT_INVALID",
+                          "显式 Gateway 副本目录缺失。请传 --gateway-root 指向已停写且存在的真实目录。")
         except (ValueError, OSError) as exc:
-            reason = ("路径含父目录跳转" if isinstance(exc, ValueError) else type(exc).__name__)
-            receipt = _receipt(
-                state="refused",
-                owner=_sanitize_owner(args.owner_home),
-                error_code="GATEWAY_ROLLBACK_ROOT_INVALID",
-                next_action=f"Gateway 副本目录校验失败（{reason}）。请传入已停写且存在的真实目录。",
-            )
-            print(json.dumps(receipt, ensure_ascii=False))
-            return 2
+            gateway["state"] = "refused"
+            return refuse("GATEWAY_ROLLBACK_ROOT_INVALID",
+                          f"Gateway 副本目录校验失败（{type(exc).__name__}）。请核对已停写副本的真实目录和权限。")
+        gateway["root"] = str(gateway_root)
 
-    receipt = prepare_runtime_db_rollback(args.owner_home, budget=budget or None, apply=bool(args.apply))
-    if args.apply and receipt["state"] == "ready":
-        _prepare_gateway_projections(args.owner_home, gateway_root, receipt)
-        if receipt["state"] == "ready":
-            _prepare_task_call_pack(args.owner_home, receipt, apply=True)
-    elif not args.apply and receipt["state"] in {"ready", "preview"}:
-        _preview_gateway_projections(args.owner_home, gateway_root, receipt)
-        if receipt["state"] in {"ready", "preview"}:
-            _prepare_task_call_pack(args.owner_home, receipt, apply=False)
+    apply = args.apply
+    allowed_states = {"ready"} if apply else {"ready", "preview"}
+    owner_pending = owner_home / "data" / "channel-delivery" / "pending.sqlite3"
+    preflight = _receipt(state="ready", owner=_sanitize_owner(owner_home))
+    preflight["gateway_projections"] = gateway
+    _preflight_channel_projections(owner_home, gateway_root, owner_pending, preflight, apply=apply)
+    if preflight["state"] == "refused":
+        return preflight
+
+    receipt = _ROLLBACK_SEGMENT_HANDLERS["compact_legacy_tool_result_blobs_slice"](owner_home, budget=budget, apply=apply)
+    receipt["gateway_projections"] = gateway
+    if "owner_projections" in preflight:
+        receipt["owner_projections"] = preflight["owner_projections"]
+        if receipt["state"] in allowed_states:
+            _prepare_projection_paths(owner_home, (owner_pending,), receipt, scope="owner", apply=apply)
+    if receipt["state"] in allowed_states and gateway_root is not None:
+        _prepare_projection_paths(gateway_root, _gateway_projection_paths(gateway_root), receipt, scope="gateway", apply=apply)
+
+    for lane, root in (
+        ("compact_legacy_compact_evidence_slice", owner_home),
+        ("compact_legacy_gateway_terminal_slice", gateway_root),
+        ("compact_legacy_task_calls_slice", owner_home),
+    ):
+        if receipt["state"] not in allowed_states:
+            break
+        if root is not None:
+            _ROLLBACK_SEGMENT_HANDLERS[lane](root, receipt, apply=apply)
+    if args.skip_gateway and receipt["state"] in allowed_states:
+        receipt["next_action"] += " 本次已明确跳过共享 Gateway，请单独核验其回退状态。"
+    return receipt
+
+
+def main(argv: Sequence[str] | None = None) -> int:
+    """解析参数、调用离线回退处理器并输出 JSON 回执。"""
+    configure_stdio()
+    args = build_parser().parse_args(argv)
+    budget = {key: value for key in ("max_pages", "page_size", "max_bytes")
+              if (value := getattr(args, key)) is not None}
+    receipt = _prepare_rollback(args, budget or None)
     print(json.dumps(receipt, ensure_ascii=False))
     return 2 if receipt.get("state") == "refused" else 0
 

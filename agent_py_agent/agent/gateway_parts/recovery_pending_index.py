@@ -41,8 +41,13 @@ _logger = logging.getLogger(__name__)
 # SQLite 收尾时终态投影索引允许保留的日志大小。
 _PROJECTION_JOURNAL_LIMIT = 1024 * 1024
 _RECOVERY_INDEX_FILENAME = "recovery_pending.sqlite3"
-# 这两份索引可从规范文件重建，共用 SQLite 日志策略。
-_WAL_PROJECTION_FILENAMES = frozenset((READY_INDEX_FILENAME, _RECOVERY_INDEX_FILENAME))
+# 专用索引名跨根目录有效；渠道索引按目录角色匹配，包含每个 owner 的宿主回送投影。
+_WAL_PROJECTION_SUFFIXES = (
+    (READY_INDEX_FILENAME,),
+    (_RECOVERY_INDEX_FILENAME,),
+    ("channel-delivery", "pending.sqlite3"),
+    ("channel-delivery", "ingress", "index.sqlite3"),
+)
 _TERMINAL_QUARANTINE_RULE = "terminal-rule-2:"
 # S4-5：本进程写前登记的唤醒钩子，按 (根目录, 类别) 登记；维护车道空载退避时靠它在本进程写入后立即醒来。
 _CHANGE_WAKERS: dict[tuple[str, str], tuple[Callable[[], None], ...]] = {}
@@ -194,16 +199,22 @@ def _wait_observed_on_failure(path: Path, asked: float, granted):
         raise
 
 
+def _uses_projection_wal(path: Path) -> bool:
+    parts = path.parts
+    return any(parts[-len(suffix):] == suffix for suffix in _WAL_PROJECTION_SUFFIXES)
+
+
 # LLM: 仅供可重建投影使用。仅在同一跨进程锁内借用写连接，空闲连接交由统一连接池退休。
 #   写等待从请求算到连接就绪（含取得写权之前的失败），写持有从就绪算到成功提交。
 @contextmanager
 def private_projection_connection(path: Path, *, blocking: bool = True, deadline: float | None = None,
                                   read_only: bool = False, existing_parent: bool = False):
     path = Path(path).absolute()
+    is_wal_projection = _uses_projection_wal(path)
     if read_only:
         check_io_deadline(deadline)
         with readonly_sqlite_connection(
-            path, blocking=blocking, deadline=deadline, stable_wal_snapshot=path.name in _WAL_PROJECTION_FILENAMES,
+            path, blocking=blocking, deadline=deadline, stable_wal_snapshot=is_wal_projection,
         ) as db:
             yield db
         return
@@ -252,6 +263,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     path, identity,
                     open_connection=lambda: _open_projection_writer(
                         path, identity, verify, info.st_size, timeout, active_wal=_has_projection_wal(sidecars),
+                        is_wal_projection=is_wal_projection,
                     ),
                     prepare_close=lambda db: _prepare_projection_writer_close(db, path, identity),
                     retain_connection=lambda db: db._projection_checkpoint_disabled,
@@ -263,7 +275,6 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                     # 每次借用共享本次锁截止时间，synchronous 按连接设置。
                     timeout_ms = int(_projection_busy_timeout(blocking, deadline) * 1000)
                     db.execute(f"PRAGMA busy_timeout={timeout_ms}").close()
-                    is_wal_projection = path.name in _WAL_PROJECTION_FILENAMES
                     synchronous = "NORMAL" if is_wal_projection else "FULL"
                     db.execute(f"PRAGMA synchronous={synchronous}").close()
                     try:
@@ -272,7 +283,7 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
                             granted = health_metrics.monotonic()
                             health_metrics.SQLITE_DB_WRITE_WAIT.observe(granted - asked, str(path))
                             yield db
-                            # 两个 WAL 投影在下一阶段检查预算，已完成的发表须先提交。
+                            # WAL 投影在下一阶段检查预算，已完成的发表须先提交。
                             if not is_wal_projection:
                                 check_io_deadline(deadline)
                     except BlockingIOError as exc:
@@ -328,7 +339,7 @@ def _projection_busy_timeout(blocking: bool, deadline: float | None) -> float:
 
 
 def _open_projection_writer(path: Path, identity: tuple, verify: Callable[[], None], size: int, timeout: float, *,
-                            active_wal: bool = False):
+                            active_wal: bool, is_wal_projection: bool):
     # 淘汰上一代连接可能刚刚登记了混代意图；在打开 SQLite 之前再看一次。
     verify()
     _require_projection_generation(path)
@@ -346,7 +357,7 @@ def _open_projection_writer(path: Path, identity: tuple, verify: Callable[[], No
         if size == 0:
             # 空库还没有数据页，可以在建表前设置增量回收。旧库需离线转换。
             db.execute("PRAGMA auto_vacuum=INCREMENTAL").close()
-        if path.name in _WAL_PROJECTION_FILENAMES and not projection_uses_wal(db):
+        if is_wal_projection and not projection_uses_wal(db):
             # SQLite 先原生恢复旧回滚日志，再切换库头。写门中禁止清除或绕过热日志。
             with closing(db.execute("PRAGMA journal_mode=WAL")) as cursor:
                 if cursor.fetchone() != ("wal",):

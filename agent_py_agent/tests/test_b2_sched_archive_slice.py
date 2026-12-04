@@ -179,6 +179,7 @@ def test_device_reassignment_with_legacy_scheduler_archive_evidence(tmp_path, co
     old_dev, identity_tail = state["source_generation"].split(":", 1)
     state["source_generation"] = f"{int(old_dev) + 1}:{identity_tail}"
     del state["domain_state"]["source_stamp"]
+    del state["domain_state"]["proof_watermark"]
     if cold_period is None:
         del state["domain_state"]["source_boundary"]
     else:
@@ -256,6 +257,62 @@ def test_noncold_scheduler_archive_remount(tmp_path, monkeypatch, identity, evid
             assert _archived(owner, [sealed, *segments]) == _records(owner)
             assert result["domain_state"]["source_stamp"][0] == info.st_dev
     assert hashlib.sha256((owner / sealed["relative_path"]).read_bytes()).hexdigest() == sealed["sha256"]
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scheduler-archive")],
+    ids=["local-main", "feishu-scoped"],
+)
+@pytest.mark.parametrize("cold_period", [None, "week"], ids=["monthly", "cold"])
+@pytest.mark.parametrize("proof", ["old-watermark", "legacy-stamp", "current-conflict"])
+def test_scheduler_remount_with_prior_watermark_proof(tmp_path, identity, cold_period, proof):
+    from agent_py_agent.agent.user_space.storage_migration import _merge_progress
+
+    owner = resolve_owner_home(tmp_path, identity).home_dir
+    _write(owner, ({"run_id": f"srun_{i}", "ended_at": _OCT} for i in range(1200)))
+    initial = {"cold_segment_period": cold_period}
+    state = _commit(initial, _slice(owner, initial, rows=1200))
+    boundary_key = "source_boundary" if cold_period is None else "raw_source_boundary"
+    first_watermark = state["source_highwater"]
+    assert state["domain_state"]["proof_watermark"] == first_watermark
+
+    _write(owner, ({"run_id": f"recent_{i}", "ended_at": _OCT} for i in range(1200)))
+    advanced = _slice(owner, state, rows=1200)
+    assert advanced["error"] is None and advanced["complete"]
+    assert advanced["domain_state"][boundary_key] != state["domain_state"][boundary_key]
+
+    # 模拟只带本片进度的回执，编排器发布新续点并继承旧 domain_state。
+    newer_proof = advanced.pop("domain_state")
+    progress = _merge_progress(state, advanced)
+    state.update(progress)
+    state["sealed_segments"].extend(advanced["new_segments"])
+    assert state["source_highwater"] > first_watermark
+    if proof == "legacy-stamp":
+        del state["domain_state"]["proof_watermark"]
+    elif proof == "current-conflict":
+        state["domain_state"] = {**newer_proof, boundary_key: state["domain_state"][boundary_key]}
+    state["domain_state"]["source_stamp"][0] += 1
+
+    result = _slice(owner, state, rows=2400)
+    for old in state["sealed_segments"]:
+        assert hashlib.sha256((owner / old["relative_path"]).read_bytes()).hexdigest() == old["sha256"]
+    if proof == "current-conflict":
+        assert result["error"]["code"] == "SCHEDULER_ARCHIVE_SOURCE_CHANGED"
+        assert result["source_generation"] == state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert result["new_segments"] == []
+    else:
+        assert result["error"] is None and result["complete"]
+        assert result["source_generation"] != state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert result["domain_state"]["proof_watermark"] == result["source_highwater"]
+        assert [segment["first_offset"] for segment in result["new_segments"]] == [0]
+        if cold_period is None:
+            assert _archived(owner, result["new_segments"]) == _records(owner)
+        else:
+            [segment] = result["new_segments"]
+            assert (owner / segment["relative_path"]).read_bytes() == _source(owner).read_bytes()
 
 
 def test_source_generation_changes_on_replacement_and_in_place_truncation(tmp_path):

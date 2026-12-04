@@ -20,7 +20,7 @@ OWNERS = ["local/main", "providers/feishu/users/ou_rc_downgrade"]
 
 
 def _invoke(capsys, owner_home, *args):
-    status = rollback.main(["--owner-home", str(owner_home), *args])
+    status = rollback.main(["--owner-home", str(owner_home), "--skip-gateway", *args])
     return status, json.loads(capsys.readouterr().out)
 
 
