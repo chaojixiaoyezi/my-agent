@@ -2,6 +2,7 @@
 
 ```text
 agent_py_agent/agent/
+|-- common/bounded_walk.py                 # 底层目录页、原生游标和文件描述符回收
 |-- common/host_path_safety.py             # 宿主可信根与候选路径预检
 |-- conversation/compact_evidence_segments.py # Compact 段帧格式与原字节验证
 |-- conversation/store_io.py              # 不可变证据索引、封段及旧文件恢复
@@ -10,7 +11,8 @@ agent_py_agent/agent/
 |-- local_storage/fts_downgrade_flat.py    # FTS 离线回切时核验旧版正文目标与有界续点
 |-- observability/task_call_retention.py  # 任务诊断和调用轮次的段保留与旧文件迁移
 |-- runtime_db/operation_index_contract.py # 工具操作时间索引的共享定义和结构校验
-|-- runtime_db/tool_result_segments.py    # 工具结果外置正文封段、定位和恢复
+|-- runtime_db/tool_result_blobs.py       # 工具结果正文封段、定位及旧文件恢复
+|-- runtime_db/tool_result_segments.py    # 工具结果段格式与发布校验
 |-- user_space/automatic_storage_upgrade.py # Gateway 就绪后自动升级旧库
 `-- user_space/cold_segments.py            # 冷段发布、定位和续点
 scripts/
@@ -20,6 +22,8 @@ scripts/
 `-- stage12_bench/                        # 监控、协议探针与隔离运行证据
 agent_py_agent/cli/
 `-- restore_runtime_archive.py            # 离线逐段复核与补回旧版运行操作
+agent_py_agent/tests/
+`-- test_stage12_gateway_segment_maintenance_integration.py # 双渠道自动合包及冷静期热更新验收
 ```
 
 历史原始字节通过领域归档合同保留，读方精确查定位。放大和验收脚本只能操作隔离数据。宿主预检的归属及升级与回滚见 [Stage 12 存储合同](docs/design/STAGE12_STORAGE_CONTRACTS.md)。

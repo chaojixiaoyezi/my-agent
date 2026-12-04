@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1963,
+  "count": 1970,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -3828,6 +3828,14 @@
       "description": "分片字节预算缓存的默认分片数量（2 的幂，用于降低多核锁竞争）。"
     },
     {
+      "name": "DIRECTORY_BUFFER_BYTES",
+      "file": "agent_py_agent/agent/common/bounded_walk.py",
+      "value": 32768,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
+    },
+    {
       "name": "CACHE_TRUST_AGE_SECONDS",
       "file": "agent_py_agent/agent/common/cache_freshness.py",
       "value": 2.0,
@@ -4924,6 +4932,14 @@
       "description": "进程内所有检查点缓存合计最多保留的行偏移量数。"
     },
     {
+      "name": "DEFAULT_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/compact_evidence_segments.py",
+      "value": 52428800,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
+    },
+    {
       "name": "_MIGRATION_BATCH_COUNT",
       "file": "agent_py_agent/agent/conversation/compact_index_lifecycle.py",
       "value": 128,
@@ -5978,6 +5994,14 @@
       "unit": "个",
       "category": "上限预算",
       "description": "扫描索引警告阈值 32 条：超限告警。"
+    },
+    {
+      "name": "_MAX_RECORD",
+      "file": "agent_py_agent/agent/conversation/store_io.py",
+      "value": 67108864,
+      "unit": "",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "_TAIL_BLOCK_BYTES",
@@ -7970,6 +7994,14 @@
       "unit": "秒",
       "category": "其它",
       "description": "排空轮询间隔 0.25 秒：平滑等待在途请求排空后重启。"
+    },
+    {
+      "name": "_DEFAULT_BYTES",
+      "file": "agent_py_agent/agent/gateway_parts/runtime_file_retention.py",
+      "value": 52428800,
+      "unit": "字节",
+      "category": "其它",
+      "description": ""
     },
     {
       "name": "_BRIEF_MAX_CHARS",
@@ -10388,6 +10420,30 @@
       "description": "单个指标可独立存储的不同标签组合数量上限。"
     },
     {
+      "name": "GRACE_SECONDS",
+      "file": "agent_py_agent/agent/observability/task_call_retention.py",
+      "value": 604800,
+      "unit": "秒",
+      "category": "其它",
+      "description": ""
+    },
+    {
+      "name": "SEGMENT_BYTES",
+      "file": "agent_py_agent/agent/observability/task_call_retention.py",
+      "value": 52428800,
+      "unit": "字节",
+      "category": "其它",
+      "description": "偏移索引只发表已经刷盘的帧。原件保留单独的回执，后续新写不能缩短它的冷静期。"
+    },
+    {
+      "name": "_ROUND_COPY_BYTES",
+      "file": "agent_py_agent/agent/observability/task_call_retention.py",
+      "value": 65536,
+      "unit": "字节",
+      "category": "其它",
+      "description": "每片只校验一小段完整 JSONL 行。大的单行仍受领域既有的 1 MiB 上限约束。"
+    },
+    {
       "name": "TELEMETRY_RETENTION_DAYS",
       "file": "agent_py_agent/agent/observability/telemetry_ledger.py",
       "value": 30,
@@ -11330,6 +11386,14 @@
       "unit": "字符",
       "category": "其它",
       "description": "回执里保留的 output 开头字符数：只给 blob 读不到时的占位和排障用，不参与还原。"
+    },
+    {
+      "name": "MAX_BYTES",
+      "file": "agent_py_agent/agent/runtime_db/tool_result_segments.py",
+      "value": 52428800,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": ""
     },
     {
       "name": "USER_INTERRUPT_RESUME_SECONDS",
@@ -14154,14 +14218,6 @@
       "unit": "毫秒",
       "category": "上限预算",
       "description": "前台快照仍限128项；墙钟预算容纳繁忙主机数百毫秒的调度暂停，超时仍拒绝未知用量增长。"
-    },
-    {
-      "name": "_QUOTA_DIR_BUFFER_BYTES",
-      "file": "agent_py_agent/agent/user_space/owner_quota.py",
-      "value": 32768,
-      "unit": "字节",
-      "category": "其它",
-      "description": "原生目录读取缓冲固定32KiB；未消费记录随prep持久化，不在重启时重新枚举。"
     },
     {
       "name": "_QUOTA_FINITE_ROOT_CACHE_SIZE",
