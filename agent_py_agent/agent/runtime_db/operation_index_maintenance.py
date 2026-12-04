@@ -13,7 +13,7 @@ from pathlib import Path
 
 from ..common.nofollow_fs import open_directory_beneath
 from ..contracts.optimization_contracts import StoreSchemaNewerError
-from .maintenance import (
+from .operation_index_contract import (
     TOOL_OPERATION_CREATED_INDEX,
     TOOL_OPERATION_CREATED_INDEX_SQL,
     tool_operation_created_index_present,
@@ -128,16 +128,51 @@ def _install_created_index(conn: sqlite3.Connection, deadline: float) -> bool:
     return False
 
 
+def _read_created_page(args: argparse.Namespace) -> dict:
+    from ..settings.defaults import default_config_int
+    from .repository import RuntimeRepository
+
+    path = Path(os.path.abspath(args.db))
+    if path.name != RUNTIME_DB_FILENAME:
+        raise ValueError(f"数据库文件名必须为 {RUNTIME_DB_FILENAME}")
+    max_rows = default_config_int("retention_scan_slice_entries")
+    limit = max_rows if args.limit is None else args.limit
+    if not 1 <= limit <= max_rows:
+        raise ValueError(f"--limit={limit}，必须为 1 至 {max_rows} 的正整数")
+    start, end = args.created_at_window
+    after = (float(args.after[0]), args.after[1]) if args.after is not None else None
+    repo = RuntimeRepository(path, read_only=True, existing_only=True)
+    rows = repo.operations_created_page(start=start, end=end, after=after, limit=limit + 1)
+    items = [dict(row) for row in rows[:limit]]
+    next_cursor = [items[-1]["created_at"], items[-1]["operation_id"]] if len(rows) > limit else None
+    return {"status": "ok", "window": [start, end], "items": items, "next_cursor": next_cursor}
+
+
 def main(argv: list[str] | None = None) -> int:
-    parser = argparse.ArgumentParser(description="为一个现存 RuntimeDB 安装工具操作索引。")
+    parser = argparse.ArgumentParser(description="维护一个现存 RuntimeDB 的工具操作索引，或按创建时间查询。")
     parser.add_argument("--db", type=Path, required=True, help="所有者现存 runtime.db 的规范路径")
-    parser.add_argument("--created-at-budget-ms", type=float,
-                        help="在 WAL 上加装工具时间窗索引，指定本次扫描预算（毫秒）。省略时离线安装去重索引。")
+    modes = parser.add_mutually_exclusive_group()
+    modes.add_argument("--created-at-budget-ms", type=float,
+                       help="在 WAL 上加装工具时间窗索引，指定本次扫描预算（毫秒）。")
+    modes.add_argument("--created-at-window", type=float, nargs=2, metavar=("START", "END"),
+                       help="按 UTC Unix 秒只读查询 [START, END) 内的工具操作 ID。默认模式为离线安装去重索引。")
+    parser.add_argument("--limit", type=int, help="时间窗单页最多返回条数，默认取保留扫描单片条数。")
+    parser.add_argument("--after", nargs=2, metavar=("CREATED_AT", "OPERATION_ID"),
+                        help="按上一页 next_cursor 的时间及操作 ID 继续查询。")
     args = parser.parse_args(argv)
+    query = args.created_at_window is not None
     online = args.created_at_budget_ms is not None
+    if not query and (args.limit is not None or args.after is not None):
+        parser.error("--limit 和 --after 只允许用于 --created-at-window")
     try:
-        status = (install_operation_created_index(args.db, budget_ms=args.created_at_budget_ms)
-                  if online else install_operation_index(args.db))
+        if query:
+            result = _read_created_page(args)
+        else:
+            if online:
+                status = install_operation_created_index(args.db, budget_ms=args.created_at_budget_ms)
+            else:
+                status = install_operation_index(args.db)
+            result = {"status": status, "index": TOOL_OPERATION_CREATED_INDEX if online else INDEX_NAME}
     except (sqlite3.Error, OSError, ValueError, StoreSchemaNewerError) as error:
         busy = isinstance(error, RuntimeDatabaseDeferred)
         next_action = (
@@ -149,11 +184,15 @@ def main(argv: list[str] | None = None) -> int:
                 "index_budget_exhausted": "在写入低峰增大 --created-at-budget-ms，并再次运行相同命令。",
                 "index_requires_wal": "先在正常 Gateway 打开该库时确认 WAL 已启用，再重试。",
             }.get(error.reason, "等待写入事务提交。若存在恢复意图，先完成原库恢复，再重试。")
+        if query:
+            next_action = "检查数据库路径或查询参数后重试。"
+            if busy and error.reason == "tool_operation_created_index_missing":
+                next_action = "先对同一 --db 在写入低峰运行 --created-at-budget-ms <毫秒数>，安装后再查询。"
         if isinstance(error, StoreSchemaNewerError):
             next_action = "使用支持该数据库代际的版本重新执行维护。"
         print(json.dumps({
             "status": "deferred" if busy else "failed",
-            "effect_outcome": "not_started" if busy or isinstance(error, (FileNotFoundError, ValueError, StoreSchemaNewerError))
+            "effect_outcome": "not_started" if query or busy or isinstance(error, (FileNotFoundError, ValueError, StoreSchemaNewerError))
             else "unconfirmed",
             "error_code": getattr(error, "error_code", None) or getattr(error, "code", None)
             or getattr(error, "sqlite_errorname", None) or type(error).__name__,
@@ -161,7 +200,7 @@ def main(argv: list[str] | None = None) -> int:
             "next_action": next_action,
         }, ensure_ascii=False))
         return 2
-    print(json.dumps({"status": status, "index": TOOL_OPERATION_CREATED_INDEX if online else INDEX_NAME}, ensure_ascii=False))
+    print(json.dumps(result, ensure_ascii=False))
     return 0
 
 

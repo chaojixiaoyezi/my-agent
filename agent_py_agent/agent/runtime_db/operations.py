@@ -39,7 +39,10 @@ from ..common.heartbeat import process_start_time, start_time_matches
 from ..common.id_generator import new_id
 from ..common.opaque_id import OpaqueIdError as OpaqueIdError
 from ..common.opaque_id import validate_opaque_id
-from .maintenance import TOOL_OPERATION_CREATED_INDEX, tool_operation_created_index_present
+from .operation_index_contract import (
+    TOOL_OPERATION_CREATED_INDEX,
+    tool_operation_created_index_present,
+)
 
 # G.1 ToolOperation 六态。
 OP_CLAIMED = "CLAIMED"

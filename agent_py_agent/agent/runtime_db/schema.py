@@ -44,7 +44,8 @@ from ..io.sqlite_scope import (
 )
 from ..observability import health_metrics
 from .current_obligations import CURRENT_OBLIGATION_INDEX_SQL
-from .maintenance import TOOL_OPERATION_CREATED_INDEX_SQL, execute_runtime_statement
+from .maintenance import execute_runtime_statement
+from .operation_index_contract import TOOL_OPERATION_CREATED_INDEX_SQL
 from .recovery_guard import (
     RuntimeDatabaseDeferred,
     _runtime_sqlite_error_details,
