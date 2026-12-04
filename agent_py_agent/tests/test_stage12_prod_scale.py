@@ -530,3 +530,46 @@ def test_scheduler_fixture_uses_native_terminal_parser_and_preserves_raw_preimag
     record = result["expansion"]["data/scheduler"]["scheduler_store"]
     assert record["historical_runs_added"] == 0
     assert record["historical_runs_already_present"] == 2
+
+
+def test_localstore_routing_manifest_stays_single_and_exact(tmp_path):
+    from hashlib import sha256
+
+    from agent_py_agent.agent.common.sharded_dir_routing import (
+        ROUTING_MANIFEST_NAME,
+        read_routing_state,
+    )
+    from scripts.prod_scale_fixture.files import scale_tree
+    from scripts.prod_scale_fixture.remap import Remap
+
+    source, target = tmp_path / "source", tmp_path / "target"
+    bucket = sha256(b"record").hexdigest()[:2]
+    (source / bucket).mkdir(parents=True)
+    (source / bucket / "record.txt").write_bytes(b"body")
+    raw = b'{"schema":"sharded_dir_routing.v1","version":2,"strategy":"hash_prefix_2","legacy_flat_empty":true,"marked_empty_at":1}\n'
+    (source / ROUTING_MANIFEST_NAME).write_bytes(raw)
+    metrics = scale_tree(source, target, "files", 2, Remap(source, target), portable=True)
+    assert metrics["files"] == 3
+    assert (target / ROUTING_MANIFEST_NAME).read_bytes() == raw
+    assert read_routing_state(target)["legacy_flat_empty"] is True
+    scaled_bucket = sha256(b"record-scale2").hexdigest()[:2]
+    assert (target / scaled_bucket / "record-scale2.txt").read_bytes() == b"body"
+
+
+def test_localstore_body_proof_streams_multiple_sql_pages(tmp_path):
+    from scripts.prod_scale_fixture.build import _local_body_coverage
+    from scripts.prod_scale_fixture.remap import Remap
+
+    (tmp_path / "files").mkdir()
+    (tmp_path / "files/body").write_bytes(b"body")
+    db = tmp_path / "local.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.execute("CREATE TABLE records(content_path TEXT)")
+        conn.executemany("INSERT INTO records VALUES(?)", [("files/body",)] * 2050)
+        conn.commit()
+    mapper = Remap(tmp_path, tmp_path)
+    assert _local_body_coverage(db, tmp_path, mapper, original=False, expected_rows=2050) == {
+        "managed": 2050, "present": 2050, "unmanaged": 0,
+    }
+    with pytest.raises(ValueError, match="LOCAL_STORE_BODY_COVERAGE_CHANGED"):
+        _local_body_coverage(db, tmp_path, mapper, original=False, expected_rows=2049)

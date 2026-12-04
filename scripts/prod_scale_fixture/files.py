@@ -8,7 +8,14 @@ import os
 from pathlib import Path
 
 from .remap import Remap, identity
-from .snapshot import MAX_TREE_ENTRIES, ScanBudget, bounded_names, clone_regular, open_dir
+from .snapshot import (
+    MAX_TREE_ENTRIES,
+    ScanBudget,
+    bounded_names,
+    clone_regular,
+    eligible_tree_name,
+    open_dir,
+)
 from .transcripts import scale_segmented_transcript
 
 
@@ -242,6 +249,24 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
         if budget < 0:
             raise ValueError("FIXTURE_SCAN_BUDGET_EXCEEDED：会话历史处理达到文件系统条目限额")
         folder = Path(current)
+        if family == "files":
+            from agent_py_agent.agent.common.sharded_dir_routing import (
+                ROUTING_MANIFEST_NAME,
+                read_routing_state,
+            )
+
+            dirs[:] = [name for name in dirs if eligible_tree_name(name, family, preserve_state=False,
+                                                                  at_family_root=folder == base)]
+            names = [name for name in names if eligible_tree_name(name, family, preserve_state=False,
+                                                                  at_family_root=folder == base)]
+            if ROUTING_MANIFEST_NAME in names:
+                names.remove(ROUTING_MANIFEST_NAME)
+                routing = read_routing_state(folder)
+                has_legacy_bodies = any(name.endswith(".txt") for name in names)
+                if routing is not None and not (routing["legacy_flat_empty"] and has_legacy_bodies):
+                    with open_dir(folder) as fd:
+                        clone_regular(fd, ROUTING_MANIFEST_NAME, target / ROUTING_MANIFEST_NAME, portable=portable)
+                    produced_files += 1
         if family == "conversations" and folder == base / "messages":
             if "archive" in dirs:
                 dirs.remove("archive")

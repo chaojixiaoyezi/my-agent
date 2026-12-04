@@ -155,6 +155,11 @@ _SCHEDULER_ROOT = {"archive", "history.jsonl", "store.json", "store.preimage.jso
 def eligible_tree_name(name: str, family: str, *, preserve_state: bool, at_family_root: bool) -> bool:
     if family in PROTECTED_FAMILIES:
         return True
+    if family == "files" and at_family_root:
+        from agent_py_agent.agent.common.sharded_dir_routing import ROUTING_MANIFEST_NAME
+
+        if name == ROUTING_MANIFEST_NAME:
+            return True
     skipped_dirs = _SKIP_DIRS - ({"wake_queue", "background_claims", "by_turn", "state"} if preserve_state else set())
     if family in {"tasks", "runs"}:
         skipped_dirs = skipped_dirs - {"state"}

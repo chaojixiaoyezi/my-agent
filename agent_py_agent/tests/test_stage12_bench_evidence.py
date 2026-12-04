@@ -126,3 +126,90 @@ def test_missing_family_in_either_clone_revokes_full_eligibility(harness, tmp_pa
     assert report["missing_cloned_families"][bench.FEISHU_OWNER] == ["runs"]
     assert "runs" in report["observed_workload_file_families"]["local/main"]
     assert "runs" not in report["observed_workload_file_families"][bench.FEISHU_OWNER]
+
+
+def test_benchmark_rebinds_fts_after_second_clone(harness, tmp_path):
+    import shutil
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.local_storage.store import LocalStore
+
+    bench, _ = harness
+    source, clone = tmp_path / "source", tmp_path / "cloned"
+    store = LocalStore(source / "local.db")
+    for identifier in ("one", "two", "three"):
+        store.upsert_record(source_type="memory", source_id=identifier, record_id=identifier,
+                            title=identifier, content=f"searchable {identifier}")
+    store.rebuild_fts_step(max_rows=1, max_ms=1000, start_new=True)
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        old = conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone()
+    shutil.copytree(source, clone, ignore=shutil.ignore_patterns("*.lock", "*-shm"))
+    assert (clone / "local.db").stat().st_ino != store.db_path.stat().st_ino
+    report = bench.rebind_localstore_clone(source, clone)
+    assert report["status"] == "adopted"
+    assert report["copied_documents"] == old[3]
+    assert report["resume_phase"] == "copy"
+    reopened = LocalStore(clone / "local.db")
+    with closing(sqlite3.connect(reopened.db_path)) as conn:
+        new = conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone()
+        paths = conn.execute("SELECT path FROM maintenance_fts_docs").fetchall()
+    assert new[0] == old[0] and new[2:] == old[2:]
+    assert json.loads(new[1]) == [reopened.db_path.stat().st_dev, reopened.db_path.stat().st_ino]
+    assert all(path.startswith("files/") for (path,) in paths)
+    with closing(sqlite3.connect(store.db_path)) as conn:
+        assert conn.execute("SELECT job_id,identity,cursor,copied FROM maintenance_fts_job").fetchone() == old
+    for _ in range(25):
+        final = reopened.rebuild_fts_step(max_rows=4, max_ms=1000)
+        if final["status"] == "complete":
+            break
+    assert final["status"] == "complete"
+
+
+def test_benchmark_defers_active_fts_without_body_snapshot(harness, tmp_path):
+    import shutil
+
+    from agent_py_agent.agent.local_storage.store import LocalStore
+
+    bench, _ = harness
+    source, clone = tmp_path / "source", tmp_path / "cloned"
+    store = LocalStore(source / "local.db")
+    store.upsert_record(source_type="memory", source_id="one", record_id="one",
+                        title="one", content="searchable")
+    store.rebuild_fts_step(max_rows=1, max_ms=1000, start_new=True)
+    shutil.copytree(source, clone, ignore=shutil.ignore_patterns("files", "*.lock", "*-shm"))
+    assert bench.rebind_localstore_clone(source, clone) == {"status": "deferred_missing_body_snapshot"}
+
+
+def test_workspace_body_deferral_does_not_cover_owner_localstore(harness, tmp_path, monkeypatch):
+    import shutil
+
+    bench, _ = harness
+    source, owner = tmp_path / "source", tmp_path / "owner"
+    owner.mkdir()
+    store = source / "data/local_store"
+    store.mkdir(parents=True)
+    (store / "local.db").touch()
+
+    def copy(command, *, check):
+        shutil.copytree(command[-2], command[-1])
+
+    monkeypatch.setattr(bench.subprocess, "run", copy)
+    monkeypatch.setattr(bench, "rebind_localstore_clone", lambda *_: {"status": "deferred_missing_body_snapshot"})
+    with pytest.raises(ValueError, match="BENCH_LOCAL_FTS_CLONE_MISSING_BODY_SNAPSHOT"):
+        bench.populate_owner(source, owner, tmp_path, bench.OWNERS[0], ("workspace_local_store_files",))
+
+
+def test_localstore_rebind_rejects_symlinked_source_parent(harness, tmp_path):
+    from agent_py_agent.agent.local_storage.store import LocalStore
+
+    bench, _ = harness
+    real = tmp_path / "real"
+    alias = tmp_path / "alias"
+    alias.symlink_to(real, target_is_directory=True)
+    source = real / "store"
+    target = tmp_path / "store"
+    LocalStore(source / "local.db")
+    LocalStore(target / "local.db")
+    with pytest.raises(OSError):
+        bench.rebind_localstore_clone(alias / "store", target)

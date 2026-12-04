@@ -273,30 +273,41 @@ def _canonical_count(family: str, detail: dict) -> int:
     return records
 
 
-def _local_body_coverage(db: Path, destination_store: Path, remap: Remap, *, original: bool, budget: ScanBudget):
+def _local_body_coverage(db: Path, destination_store: Path, remap: Remap, *, original: bool, expected_rows: int):
     counts = {"managed": 0, "present": 0, "unmanaged": 0}
     with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
         columns = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
         if "content_path" not in columns:
             return counts
-        for (raw,) in conn.execute("SELECT content_path FROM records"):
-            budget.visit()
-            if not isinstance(raw, str) or not raw:
-                counts["unmanaged"] += 1
-                continue
-            path = Path(remap.path(raw, 0) if original and Path(raw).is_absolute() else raw)
-            if path.is_absolute() and path.is_relative_to(destination_store):
-                path = path.relative_to(destination_store)
-            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "files":
-                counts["unmanaged"] += 1
-                continue
-            counts["managed"] += 1
-            try:
-                info = (db.parent / path).stat(follow_symlinks=False)
-            except FileNotFoundError:
-                continue
-            counts["present"] += int(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+        cursor = conn.execute("SELECT content_path FROM records ORDER BY rowid")
+        seen = 0
+        while page := cursor.fetchmany(2048):
+            seen += len(page)
+            if seen > expected_rows:
+                raise ValueError("LOCAL_STORE_BODY_COVERAGE_CHANGED：正文引用超出已验证的记录数")
+            _count_body_page(page, counts, db, destination_store, remap, original)
+        if seen != expected_rows:
+            raise ValueError("LOCAL_STORE_BODY_COVERAGE_CHANGED：正文引用少于已验证的记录数")
     return counts
+
+
+def _count_body_page(page, counts, db, destination_store, remap, original):
+    for (raw,) in page:
+        if not isinstance(raw, str) or not raw:
+            counts["unmanaged"] += 1
+            continue
+        path = Path(remap.path(raw, 0) if original and Path(raw).is_absolute() else raw)
+        if path.is_absolute() and path.is_relative_to(destination_store):
+            path = path.relative_to(destination_store)
+        if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "files":
+            counts["unmanaged"] += 1
+            continue
+        counts["managed"] += 1
+        try:
+            info = (db.parent / path).stat(follow_symlinks=False)
+        except FileNotFoundError:
+            continue
+        counts["present"] += int(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
 
 
 def _verify_protected(base: Path, families, capture: dict, scopes, max_entries: int):
@@ -437,16 +448,18 @@ def build(
             count_by_family[entry.name] += canonical
             expansion[str(entry.path)] = {"family": entry.name, "owner": entry.owner} | detail
         body_roots = {entry.path.parent for entry in families if entry.name == "files"}
-        source_body_budget, output_body_budget = ScanBudget(max_tree_entries), ScanBudget(max_tree_entries)
         for entry in families:
             db = output / entry.path
             if entry.name == "local.db" and entry.path.parent in body_roots and db.is_file():
                 destination_store = destination / entry.path.parent
+                sqlite_proof = expansion[str(entry.path)]
                 source_bodies = _local_body_coverage(
-                    base / entry.path, destination_store, remap, original=True, budget=source_body_budget,
+                    base / entry.path, destination_store, remap, original=True,
+                    expected_rows=sqlite_proof["source_rows"].get("records", 0),
                 )
                 target_bodies = _local_body_coverage(
-                    db, destination_store, remap, original=False, budget=output_body_budget,
+                    db, destination_store, remap, original=False,
+                    expected_rows=sqlite_proof["rows"].get("records", 0),
                 )
                 if any(target_bodies[name] != count * scale for name, count in source_bodies.items()):
                     raise ValueError("LOCAL_STORE_BODY_COVERAGE_MISMATCH：目标记录与正文的可用关系未按倍数保留")

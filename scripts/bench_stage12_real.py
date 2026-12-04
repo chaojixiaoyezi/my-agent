@@ -7,10 +7,12 @@ import json
 import os
 import secrets
 import socket
+import sqlite3
 import subprocess
 import sys
 import tarfile
 import time
+from contextlib import closing
 from hashlib import sha256
 from pathlib import Path
 from urllib.error import HTTPError, URLError
@@ -95,20 +97,89 @@ def prepare(lab: Path, source: Path, gateway_port: int, deferred: tuple[str, ...
 
 
 
+def rebind_localstore_clone(source: Path, target: Path) -> dict:
+    """核对具体 LocalStore 副本，并沿放大器原合同恢复在途 FTS。"""
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from scripts.prod_scale_fixture.databases import _adopt_fts_job, _tables, quote
+    from scripts.prod_scale_fixture.snapshot import open_dir
+
+    original_db, cloned_db = source / 'local.db', target / 'local.db'
+    if not cloned_db.is_file():
+        return {'status': 'absent'}
+    with open_dir(source), open_dir(target):
+        if original_db.is_symlink() or cloned_db.is_symlink():
+            raise ValueError('BENCH_LOCAL_FTS_CLONE_LINK')
+        original = original_db.stat()
+        cloned = cloned_db.stat()
+    try:
+        with open_dir(source / 'files'), open_dir(target / 'files'):
+            pass
+    except FileNotFoundError:
+        return {'status': 'deferred_missing_body_snapshot'}
+    if original.st_nlink != 1 or cloned.st_nlink != 1:
+        raise ValueError('BENCH_LOCAL_FTS_CLONE_LINK')
+    if (original.st_dev, original.st_ino) == (cloned.st_dev, cloned.st_ino):
+        raise ValueError('BENCH_LOCAL_FTS_CLONE_NOT_ISOLATED')
+    with closing(sqlite3.connect(cloned_db)) as conn:
+        tables = _tables(conn)
+        if 'maintenance_fts_job' not in tables:
+            return {'status': 'absent'}
+        jobs = conn.execute(
+            'SELECT phase,identity FROM maintenance_fts_job ORDER BY slot LIMIT 2',
+        ).fetchall()
+        if len(jobs) == 1 and jobs[0][0] == 'complete':
+            return {'status': 'complete_unchanged'}
+        if len(jobs) != 1 or json.loads(jobs[0][1]) != [original.st_dev, original.st_ino]:
+            raise ValueError('BENCH_LOCAL_FTS_CLONE_SOURCE_IDENTITY_MISMATCH')
+        source_prefix = str(source / 'files') + '/'
+        pairs = (('records', 'content_path'), ('maintenance_fts_docs', 'path'))
+        with conn:
+            # 保留影子与 delta。文件锚点搬迁属于副本准备，不能重复触发生产写者。
+            conn.execute('BEGIN IMMEDIATE')
+            triggers = list(conn.execute(
+                "SELECT name,sql FROM sqlite_schema WHERE type='trigger' AND tbl_name IN ('records','maintenance_fts_docs')",
+            ))
+            for name, _ in triggers:
+                conn.execute(f'DROP TRIGGER {quote(name)}')
+            for table, column in pairs:
+                name = quote(column)
+                bad = conn.execute(
+                    f"SELECT 1 FROM {quote(table)} WHERE {name} LIKE '/%' AND substr({name},1,?)<>? LIMIT 1",
+                    (len(source_prefix), source_prefix),
+                ).fetchone()
+                if bad is not None:
+                    raise ValueError('BENCH_LOCAL_FTS_CLONE_UNBOUND_BODY_PATH')
+                conn.execute(
+                    f"UPDATE {quote(table)} SET {name}='files/' || substr({name},?) WHERE substr({name},1,?)=?",
+                    (len(source_prefix) + 1, len(source_prefix), source_prefix),
+                )
+            for _, sql in triggers:
+                conn.execute(sql)
+            return _adopt_fts_job(conn, cloned_db, tables)
+
+
 def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred: tuple[str, ...]) -> list[str]:
     from hashlib import sha1
+
+    if str(REPO) not in sys.path:
+        sys.path.insert(0, str(REPO))
+    from agent_py_agent.agent.common.nofollow_fs import ensure_private_dir
+    from scripts.prod_scale_fixture.snapshot import open_dir
 
     workspace_id = owner.name + '-' + sha1(str(owner).encode()).hexdigest()[:12]
     local_store_dirs = [path for path in source.glob('workspace/runtime/workspaces/*/local_store')
                         if (path / 'local.db').is_file()]
     largest = max(local_store_dirs, default=None, key=lambda path: (path / 'local.db').stat().st_size)
     paths = [(source / relative, owner / relative) for relative in DATA if relative not in deferred]
+    store_pairs = [] if 'data/local_store' in deferred else [(source / 'data/local_store', owner / 'data/local_store', False)]
     for original in local_store_dirs:
         if original != largest and 'second_workspace_local_store' in deferred:
             continue
         identifier = workspace_id if original == largest else original.parent.name
         target_workspace = owner / 'workspace/runtime/workspaces' / identifier
         target_store = target_workspace / 'local_store'
+        store_pairs.append((original, target_store, 'workspace_local_store_files' in deferred))
         if 'workspace_local_store_files' in deferred:
             paths.extend((original / leaf, target_store / leaf) for leaf in
                          ('local.db', 'local.db-wal', 'events.jsonl', 'events-daily'))
@@ -122,11 +193,17 @@ def populate_owner(source: Path, owner: Path, lab: Path, owner_id: str, deferred
     for original, target in paths:
         if not original.exists():
             continue
-        if original.is_symlink():
-            raise RuntimeError(f'克隆输入含顶层链接 {original.relative_to(source)}')
-        target.parent.mkdir(parents=True, exist_ok=True)
+        with open_dir(original.parent):
+            if original.is_symlink():
+                raise RuntimeError(f'克隆输入含顶层链接 {original.relative_to(source)}')
+        ensure_private_dir(target.parent, canonical_root=owner)
         subprocess.run(['/bin/cp', '-cRP', str(original), str(target)], check=True)
         copied.append(str(original.relative_to(source)))
+    for original, target, body_deferred in store_pairs:
+        adoption = rebind_localstore_clone(original, target)
+        emit(lab, 'local_fts_clone_adoption', owner=owner_id, source_store=str(original.relative_to(source)), **adoption)
+        if adoption['status'] == 'deferred_missing_body_snapshot' and not body_deferred:
+            raise ValueError('BENCH_LOCAL_FTS_CLONE_MISSING_BODY_SNAPSHOT')
     if largest is not None:
         # 只把实验室内真实母本另克隆为脚本可读输入，生产运行库仍按原宿主保护策略隐藏。
         scan_data = owner / 'workspace/stage12-scan-data'
@@ -167,20 +244,28 @@ def source_coverage(source: Path) -> tuple[dict, set[Path]]:
             if manifest['schema'] == 'prod_scale_sealed_capture.v1':
                 published = (scale == 1 and manifest['status'] == 'published'
                              and str(scope) in manifest['owners'] and not manifest['omitted_family_paths'])
-                declared = [row['path'] for row in manifest['shards'] if row['logical_bytes'] > 0]
+                capture_details = {row['path']: row for row in manifest['shards'] if row['logical_bytes'] > 0}
+                declared = list(capture_details)
             elif manifest['schema'] == 'prod_scale_fixture.v2':
                 published = (type(scale) is int and 2 <= scale <= 10 and manifest['execution_safe'] is True
                              and manifest['overall_source_coverage'] == 'complete'
                              and not manifest['overall_source_coverage_blockers']
                              and not manifest['owner_coverage'][str(scope)]['missing_families']
                              and not manifest['owner_coverage'][str(scope)]['integrity_blockers'])
-                declared = list(manifest['capture'])
+                capture_details = manifest['capture']
+                declared = list(capture_details)
             else:
                 raise ValueError('未识别的生产来源清单版本')
             declared = {Path(path) for path in declared}
             if any(path.is_absolute() or '..' in path.parts for path in declared):
                 raise ValueError('生产来源清单存在越界路径')
             selected = {path.relative_to(scope) for path in declared if path.is_relative_to(scope)}
+            for path, details in capture_details.items():
+                relative = Path(path)
+                if not relative.is_relative_to(scope):
+                    continue
+                if relative.name in {'files', 'local_store'} and details.get('capture', {}).get('excluded_links_or_special'):
+                    published = False
             return dict(verified=published and bool(selected), scale=scale, scope=str(scope),
                         manifest=str(manifest_path)), selected
         except (OSError, ValueError, KeyError, TypeError, AttributeError) as error:
@@ -193,6 +278,8 @@ def coverage_plan(source: Path, snapshots: dict[str, list[str]], *, preflight: b
     origin, declared = source_coverage(source)
     required = {Path(path) for path in DATA if path != 'runtime.db-wal'}
     local_stores = list(source.glob('workspace/runtime/workspaces/*/local_store/local.db'))
+    if (source / 'data/local_store/local.db').is_file():
+        required.add(Path('data/local_store/files'))
     for database in local_stores:
         store = database.parent.relative_to(source)
         required.update((store / 'local.db', store / 'files', store.parent / 'conversations'))
