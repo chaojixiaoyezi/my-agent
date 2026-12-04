@@ -29,7 +29,7 @@ from ..io.sqlite_scope import (
     scoped_connection,
     sqlite_connection_factory,
 )
-from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred
+from ..runtime_db.recovery_guard import RuntimeDatabaseDeferred, suppress_close_checkpoint
 from .diagnostics import LocalStoreConnectionTimingStack, local_store_stage
 from .events import (
     _LOCAL_CONNECTION_TIMEOUT,
@@ -573,6 +573,8 @@ class LocalStoreSchemaMixin:
         fresh = os.stat(self.db_path).st_size == 0
         conn = sqlite3.connect(self.db_path, timeout=_LOCAL_CONNECTION_TIMEOUT.get(), factory=sqlite_connection_factory())
         try:
+            # 最后一条短连接关闭也只还资源。回填仍由 SQLite 自动检查点和显式维护负责。
+            suppress_close_checkpoint(conn)
             conn.row_factory = sqlite3.Row
             conn.execute(f"PRAGMA busy_timeout={int(_LOCAL_CONNECTION_TIMEOUT.get() * 1000)}")
             # LLM: 只在尚未建表的空文件启用增量回收；现存数据库绝不在连接时转换。
