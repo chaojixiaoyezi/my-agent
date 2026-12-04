@@ -196,7 +196,9 @@ def execute_model_text_control(base_agent, command: ConversationControlCommand, 
         if command.operation == "vector":
             return _vector_text_control(host, command.value)
         thread_id = thread.thread_id if thread is not None else ""
-        listing = scoped_model_operation(host, "list", {}, thread_id, scope, blocking=False)
+        # 解析选模目标时保留存量线程的原版本，交由选择事务校验并递增。
+        listing = scoped_model_operation(host, "list", {}, thread_id, scope, blocking=False,
+                                         list_snapshot=command.operation == "select")
         if command.operation == "view":
             listing["model_execution"] = _model_execution_snapshot(base_agent, scope, host, thread_id)
         if command.operation == "view" and not is_delegated_read_only() and _send_text_model_card(base_agent, host, scope, thread, listing):

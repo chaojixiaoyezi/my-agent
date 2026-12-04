@@ -1,9 +1,12 @@
 """模型配置 API 的 owner、错误脱敏与无聊天副作用合同。"""
 
+import asyncio
 import json
+from threading import Event
 from types import SimpleNamespace
 from uuid import uuid4
 
+from agent_py_agent.agent.common.json_io import write_json_file_atomic
 from agent_py_agent.agent.gateway_parts import http_handlers, model_profile_service
 from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.settings.model_profiles import execute_model_profile_operation
@@ -168,4 +171,78 @@ def test_model_list_roundtrip_reads_committed_binding_while_channel_lock_is_held
         stale = client.request_models(session_id=session, operation="select", payload=expected)
         assert stale["field"] == "expected_revision" and stale["effect_outcome"] == "not_started"
     finally:
+        server.stop()
+
+
+def test_tui_outbox_first_model_selection_commits_legacy_revision_zero_once(tmp_path):
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPServer,
+        GatewayHTTPServerParams,
+    )
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths
+    from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
+    from agent_py_agent.cli.chat_parts.tui_model_selection_wait import _submit_original_setting
+    from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
+
+    workspace = tmp_path / "workspace"
+    agent = SimpleAgent(AgentConfig(model_backend="echo", auth_enabled=False,
+        gateway_per_user_owner_scoping=False, enable_plugins=False, enable_subagents=False,
+        my_agent_home=str(tmp_path / "home")), workspace)
+    server = GatewayHTTPServer(0, gateway_paths(agent), params=GatewayHTTPServerParams(agent=agent))
+    session = "legacy-model-selection"
+    stop_event = Event()
+    params = SimpleNamespace(use_gateway=True, paths=server.paths, current_session_id=session,
+                             tui_runtime=TuiRuntime(session), stop_event=stop_event)
+    app = SimpleNamespace(_my_agent_control_params=params)
+
+    async def choose(payload):
+        return await asyncio.wait_for(_submit_original_setting(app, payload), timeout=10)
+
+    server.start()
+    try:
+        agent.config.gateway_port = server.server.server_address[1]
+        client = GatewayChatClientAgent(None, agent.config, workspace, [workspace], agent.home_paths)
+        params.agent = client
+        profile_id = str(uuid4())
+        assert client.request_models(session_id=session, operation="add", payload={
+            "profile_id": profile_id, "profile": profile(),
+        })["ok"]
+        threads = agent.conversation_store.threads
+        thread = threads.resolve(channel="chat", channel_conversation_id=session, channel_user_id="local-agent")
+        assert thread is not None
+        # 旧版 v10 记录没有选择版本字段，通道绑定仍指向原线程。
+        legacy = thread.to_dict()
+        legacy["model_profile_id"] = ""
+        for field in ("model_selection_revision", "model_selection_source",
+                      "model_selection_last_explicit_revision", "model_selection_selected_at"):
+            legacy.pop(field, None)
+        record = threads.storage.thread_path(thread.thread_id)
+        write_json_file_atomic(record, legacy)
+        legacy_bytes = record.read_bytes()
+
+        listing = client.request_models(session_id=session, operation="list")
+        assert listing["ok"] and listing["thread_id"] == thread.thread_id
+        assert listing["selected"] == listing["default_selected"] == "default"
+        assert listing["selection_revision"] == 0
+        assert record.read_bytes() == legacy_bytes
+
+        payload = {"profile_id": profile_id, "expected_thread_id": thread.thread_id,
+                   "expected_revision": listing["selection_revision"]}
+        result = asyncio.run(choose(payload))
+        assert result["control_state"] == "completed" and result["ok"], result
+        assert (result["thread_id"], result["selected"], result["selection_revision"]) == (
+            thread.thread_id, profile_id, 1,
+        )
+        stale = asyncio.run(choose(payload))
+        assert stale["control_state"] == "completed" and not stale["ok"], stale
+        saved = threads.require(thread.thread_id)
+        assert saved.model_profile_id == profile_id
+        assert saved.model_selection_revision == saved.model_selection_last_explicit_revision == 1
+    finally:
+        stop_event.set()
+        reconciler = getattr(params, "control_operation_reconciler", None)
+        if reconciler is not None:
+            reconciler._wake.set()
+            reconciler._settings_wake.set()
         server.stop()
