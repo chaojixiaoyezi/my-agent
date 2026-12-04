@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1971,
+  "count": 1974,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -10,6 +10,30 @@
       "unit": "秒",
       "category": "其它",
       "description": "认领一次外部投递的默认租约 120 秒；已开始外发时还必须核验旧执行者，过期不等于死亡。"
+    },
+    {
+      "name": "_INITIAL_CONTROL_BATCH_COUNT",
+      "file": "agent_py_agent/agent/adapter/delivery.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "每轮可以安排快速重读的控制回执条数。"
+    },
+    {
+      "name": "_INITIAL_CONTROL_MAX_AGE_SECONDS",
+      "file": "agent_py_agent/agent/adapter/delivery.py",
+      "value": 1.0,
+      "unit": "秒",
+      "category": "上限预算",
+      "description": "仅在发布后的这个秒数内安排控制回执的首次快速重读。"
+    },
+    {
+      "name": "_INITIAL_CONTROL_REPOLL_SECONDS",
+      "file": "agent_py_agent/agent/adapter/delivery.py",
+      "value": 0.1,
+      "unit": "秒",
+      "category": "其它",
+      "description": "首次确认尚在执行的控制回执定向重读前最多等待的秒数。"
     },
     {
       "name": "_LOOP_ERROR_LOG_INTERVAL_SECONDS",
