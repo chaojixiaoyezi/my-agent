@@ -333,6 +333,7 @@ class LocalStoreMaintenanceMixin:
         with _fts_rebuild_lock(self):
             with self._connection() as conn:
                 job = _fts_job(conn)
+                legacy_delta = job is not None and not _fts_pending_delta_schema(conn)
             if job is None or (job['phase'] == 'complete' and start_new):
                 _fts_check_space(self)
                 if job is not None:
@@ -343,6 +344,8 @@ class LocalStoreMaintenanceMixin:
             elif job['phase'] == 'complete':
                 self._fts_needs_rebuild = False
                 return _fts_reply(job, 'complete', False)
+            elif legacy_delta:
+                _fts_migrate_delta(self, job)
             _fts_check_cancel(cancellation)
             token = _FTS_BATCH_LIMITS.set(limits)
             try:
@@ -1356,6 +1359,8 @@ _FTS_DOCS_SQL = """CREATE TABLE maintenance_fts_docs (
 _FTS_DELTA_SQL = """CREATE TABLE maintenance_fts_delta (
     seq INTEGER PRIMARY KEY AUTOINCREMENT, job_id TEXT NOT NULL,
     rid INTEGER NOT NULL)"""
+_FTS_DELTA_PENDING_SQL = """CREATE TABLE maintenance_fts_delta_pending (
+    rid INTEGER PRIMARY KEY, seq INTEGER NOT NULL)"""
 _FTS_RETIRED_MAP_SQL = """CREATE TABLE maintenance_fts_retired_map (
     fts_rid INTEGER PRIMARY KEY, job_id TEXT NOT NULL,
     epoch INTEGER NOT NULL, record_id NOT NULL)"""
@@ -1544,8 +1549,12 @@ def _fts_reply(job, status, progressed):
 
 # LLM: BEFORE捕获REPLACE旧身份，AFTER捕获新rowid；所有UPDATE均进入同业务事务的delta。
 # 函数用途: 建立持久变化捕获和影子即时擦除触发器。
-def _fts_capture_sql():
+def _fts_capture_sql(*, legacy=False):
     result = {}
+    before_pending = '' if legacy else (' AND NOT EXISTS '
+        '(SELECT 1 FROM maintenance_fts_delta_pending WHERE rid=q.rowid)')
+    after_pending = '' if legacy else (' AND NOT EXISTS '
+        '(SELECT 1 FROM maintenance_fts_delta_pending WHERE rid=NEW.rowid)')
     for suffix, event, condition, queue in (
         ('bi', 'BEFORE INSERT', 'record_id=NEW.id OR rid=NEW.rowid',
          'SELECT rowid AS rowid FROM records WHERE id=NEW.id OR rowid=NEW.rowid'),
@@ -1557,7 +1566,7 @@ def _fts_capture_sql():
         result[name] = f'''CREATE TRIGGER {name} {event} ON records BEGIN
             INSERT INTO maintenance_fts_delta(job_id,rid)
               SELECT j.job_id,q.rowid FROM maintenance_fts_job AS j,
-              ({queue}) AS q WHERE j.slot=1 AND j.phase<>'complete';
+              ({queue}) AS q WHERE j.slot=1 AND j.phase<>'complete'{before_pending};
             UPDATE maintenance_fts_job SET epoch=epoch+1,
               copied=copied-(SELECT COUNT(*) FROM maintenance_fts_docs WHERE {condition})
               WHERE slot=1 AND phase<>'complete';
@@ -1569,9 +1578,19 @@ def _fts_capture_sql():
         name = 'maintenance_fts_' + suffix
         result[name] = f'''CREATE TRIGGER {name} {event} ON records BEGIN
             INSERT INTO maintenance_fts_delta(job_id,rid)
-              SELECT job_id,NEW.rowid FROM maintenance_fts_job WHERE slot=1 AND phase<>'complete';
+              SELECT job_id,NEW.rowid FROM maintenance_fts_job WHERE slot=1 AND phase<>'complete'{after_pending};
             UPDATE maintenance_fts_job SET epoch=epoch+1 WHERE slot=1 AND phase<>'complete';
         END'''
+    if not legacy:
+        # 只登记启用后到达的变化。旧队列仍由原序号游标原地消费，无需扫描建索引。
+        for suffix, event, action in (
+            ('delta_note', 'AFTER INSERT',
+             'INSERT INTO maintenance_fts_delta_pending(rid,seq) VALUES(NEW.rid,NEW.seq)'),
+            ('delta_ack', 'AFTER DELETE',
+             'DELETE FROM maintenance_fts_delta_pending WHERE rid=OLD.rid AND seq=OLD.seq'),
+        ):
+            name = 'maintenance_fts_' + suffix
+            result[name] = f'CREATE TRIGGER {name} {event} ON maintenance_fts_delta BEGIN {action}; END'
     return result
 
 
@@ -1595,6 +1614,11 @@ def _fts_retired_sql():
             DELETE FROM maintenance_fts_retired_map WHERE {predicate};
         END'''
     return result
+
+
+def _fts_pending_delta_schema(conn):
+    return conn.execute("SELECT sql FROM sqlite_master WHERE type='table' "
+                        "AND name='maintenance_fts_delta_pending'").fetchone()
 
 
 # LLM: 坏DDL、缺表及捕获器漂移不允许静默接管，不丢弃旧job。
@@ -1638,6 +1662,9 @@ def _fts_job(conn):
         raise _FtsRebuildDeferred('invalid fts rebuild job: fence shape')
     if job['phase'] in {'verify', 'map_gc', 'map'} and (directory is None or job['verified_epoch'] is None):
         raise _FtsRebuildDeferred('invalid fts rebuild job: verification fence')
+    pending = _fts_pending_delta_schema(conn)
+    if pending is not None and _fts_sql_key(pending[0]) != _fts_sql_key(_FTS_DELTA_PENDING_SQL):
+        raise _FtsRebuildDeferred('invalid fts rebuild job: pending delta schema changed')
     retired = conn.execute("SELECT 1 FROM sqlite_master WHERE type='table' AND name='maintenance_fts_retired'").fetchone() is not None
     shadow = conn.execute("SELECT sql FROM sqlite_master WHERE type='table' AND name='maintenance_fts_shadow'").fetchone()
     if job['phase'] == 'complete':
@@ -1649,13 +1676,30 @@ def _fts_job(conn):
             raise _FtsRebuildDeferred('invalid fts rebuild job: generation tables')
         if _fts_sql_key(shadow[0]) != _fts_sql_key(_fts_shadow_sql(conn)):
             raise _FtsRebuildDeferred('invalid fts rebuild job: shadow schema')
-        expected_triggers = _fts_capture_sql()
+        expected_triggers = _fts_capture_sql(legacy=pending is None)
     actual = {row[0]: row[1] for row in conn.execute(
         "SELECT name,sql FROM sqlite_master WHERE type='trigger' AND name GLOB 'maintenance_fts_*'")}
     if (actual.keys() != expected_triggers.keys()
             or any(_fts_sql_key(actual[name]) != _fts_sql_key(sql) for name, sql in expected_triggers.items())):
         raise _FtsRebuildDeferred('invalid fts rebuild job: capture triggers changed')
     return job
+
+
+def _fts_migrate_delta(store, expected):
+    def operation(conn):
+        job = _fts_job(conn)
+        if not _fts_same_job(job, expected):
+            raise BlockingIOError('local_store_rebuild_snapshot_changed')
+        if _fts_pack(_read_rebuild_state(conn)) != job['state']:
+            raise _FtsRebuildDeferred('fts rebuild deferred: stored structure fence changed')
+        conn.execute(_FTS_DELTA_PENDING_SQL)
+        for name in _fts_capture_sql(legacy=True):
+            conn.execute('DROP TRIGGER ' + name)
+        for statement in _fts_capture_sql().values():
+            conn.execute(statement)
+        conn.execute('UPDATE maintenance_fts_job SET state=?, generation=generation+1 WHERE slot=1',
+                     (_fts_pack(_read_rebuild_state(conn)),))
+    _fts_transaction(store, operation)
 
 
 # LLM: 每个任务SQLite标量的类型和值均参与CAS，不只比较条数或hash。
@@ -1748,6 +1792,8 @@ def _fts_start(store, expected):
                 raise BlockingIOError('local_store_rebuild_retirement_pending')
             generation = current['generation'] + 1
             conn.execute('DELETE FROM maintenance_fts_job WHERE slot=1')
+        if _fts_pending_delta_schema(conn) is None:
+            conn.execute(_FTS_DELTA_PENDING_SQL)
         conn.execute(shadow_sql)
         upper = conn.execute('SELECT MAX(rowid) FROM records').fetchone()[0]
         conn.execute('INSERT INTO maintenance_fts_job'
@@ -1946,6 +1992,7 @@ def _fts_prepare(store):
             advance=selected[-1] if selected else job['verify_cursor'],
             finished=finished and len(rows) == len(candidates), directory=directory, dirty=tuple(dirty), active_coverage=coverage)
     by_id = {values[0]: values for values in candidates}
+    admitted_identifiers: set[int] = set()
     sequence = tokens if mode == 'delta' else tuple((values[0], values[0]) for values in candidates)
     selected, processed, contents, versions = [], [], [], []
     content_bytes = consumed = 0
@@ -1953,11 +2000,12 @@ def _fts_prepare(store):
     for token_value, identifier in sequence:
         if time.monotonic() >= deadline:
             break
-        if identifier in selected:
+        if identifier in admitted_identifiers:
             admitted_tokens.append((token_value, identifier))
             continue
         values = by_id.get(identifier)
         if values is None:
+            admitted_identifiers.add(identifier)
             selected.append(identifier)
             admitted_tokens.append((token_value, identifier))
             continue
@@ -1978,6 +2026,7 @@ def _fts_prepare(store):
         raw = _rebuild_content_bytes(content)
         if consumed + row_cost + len(raw) > max_bytes:
             raise _FtsRebuildDeferred('fts rebuild deferred: body grew beyond byte budget')
+        admitted_identifiers.add(identifier)
         selected.append(identifier)
         processed.append(values)
         admitted_tokens.append((token_value, identifier))
@@ -2011,7 +2060,11 @@ def _fts_validate(store, conn, snapshot):
             and (_read_local_state(conn, _FTS_ACTIVE_COMPLETE_KEY),) != snapshot.active_coverage):
         raise BlockingIOError('local_store_rebuild_active_coverage_changed')
     job = _fts_job(conn)
-    if (not _fts_same_job(job, snapshot.job)
+    matches = _fts_same_job(job, snapshot.job)
+    if job is not None and (snapshot.mode == 'copy' or snapshot.mode == 'delta' and not snapshot.finished):
+        # 并发业务事务只能推进这两个字段。当前片的真实 SQL 行、正文和已捕获序号仍逐一核对。
+        matches = _fts_same_job(job, {**snapshot.job, 'epoch': job['epoch'], 'copied': job['copied']})
+    if (not matches
             or _rebuild_db_identity(store.db_path) != snapshot.db_identity
             or json.loads(job['identity']) != list(snapshot.db_identity)
             or _fts_pack(snapshot.state) != job['state']):
@@ -2103,6 +2156,15 @@ def _fts_apply_documents(store, conn, snapshot):
         _fts_write_doc(store, conn, values, snapshot.columns, content, version)
 
 
+def _fts_delete_delta(conn, where, parameters):
+    # 这里只删除内部序号、整数 rowid 与随机 job id。正文、标题和退休索引仍全程 secure_delete=ON。
+    conn.execute('PRAGMA secure_delete=FAST')
+    try:
+        return conn.execute('DELETE FROM maintenance_fts_delta WHERE ' + where, parameters).rowcount
+    finally:
+        conn.execute('PRAGMA secure_delete=ON')
+
+
 # LLM: cursor只推进真实提交；verify与map共用epoch/目录fence，旧映射先有界回收。
 # 函数用途: 提交基线、delta、验证、映射及发表的状态转换。
 def _fts_apply(store, conn, snapshot):
@@ -2113,8 +2175,8 @@ def _fts_apply(store, conn, snapshot):
                     phase='delta' if snapshot.finished else 'copy')
     elif snapshot.mode == 'delta':
         _fts_apply_documents(store, conn, snapshot)
-        for seq, _rid in snapshot.tokens:
-            conn.execute('DELETE FROM maintenance_fts_delta WHERE seq=? AND job_id=?', (seq, job['job_id']))
+        if snapshot.tokens:
+            _fts_delete_delta(conn, 'seq>? AND seq<=? AND job_id=?', (job['ack'], snapshot.advance, job['job_id']))
         if snapshot.finished:
             _fts_update(conn, ack=snapshot.advance, phase='verify', verify_cursor=None,
                         verified_count=0, verified_epoch=job['epoch'], directory=json.dumps(snapshot.directory))
@@ -2138,7 +2200,9 @@ def _fts_apply(store, conn, snapshot):
         _fts_update(conn, verify_cursor=snapshot.advance)
     elif snapshot.dirty:
         for rid in snapshot.dirty:
-            conn.execute('INSERT INTO maintenance_fts_delta(job_id,rid) VALUES(?,?)', (job['job_id'], rid))
+            conn.execute('INSERT INTO maintenance_fts_delta(job_id,rid) SELECT ?,? '
+                         'WHERE NOT EXISTS (SELECT 1 FROM maintenance_fts_delta_pending WHERE rid=?)',
+                         (job['job_id'], rid, rid))
         _fts_update(conn, phase='delta', verify_cursor=None, verified_count=0, verified_epoch=None, directory=None)
     elif snapshot.finished:
         _fts_update(conn, phase='map_gc', verify_cursor=None,
@@ -2236,9 +2300,9 @@ def _fts_cleanup_locked(store, limits):
         for rid in docs:
             cursor = conn.execute('DELETE FROM maintenance_fts_docs WHERE rid=?', (rid,))
             removed += max(0, cursor.rowcount)
-        for seq in deltas:
-            cursor = conn.execute('DELETE FROM maintenance_fts_delta WHERE seq=?', (seq,))
-            removed += max(0, cursor.rowcount)
+        if deltas:
+            placeholders = ','.join('?' for _ in deltas)
+            removed += max(0, _fts_delete_delta(conn, 'seq IN (' + placeholders + ')', deltas))
         for fts_rid in maps:
             cursor = conn.execute('DELETE FROM maintenance_fts_retired_map WHERE fts_rid=?', (fts_rid,))
             removed += max(0, cursor.rowcount)
