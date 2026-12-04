@@ -42,10 +42,12 @@ _DEFAULT_CLAIM_TTL_SECONDS = 120.0
 # 投递循环同类异常日志的限频窗口 60 秒：轮询约每秒一轮，持续失败时同一异常在窗口内只记一次，
 # 既保留"还在失败"的可观测性，又不把日志刷爆。
 _LOOP_ERROR_LOG_INTERVAL_SECONDS = 60.0
-# 短重读取首次确认尚在执行的新回执，每轮只安排有限条目。
+# 首次确认尚在执行的控制回执定向重读前最多等待的秒数。
 _INITIAL_CONTROL_REPOLL_SECONDS = 0.1
+# 仅在发布后的这个秒数内安排控制回执的首次快速重读。
 _INITIAL_CONTROL_MAX_AGE_SECONDS = 1.0
-_INITIAL_CONTROL_BATCH_LIMIT = 4
+# 每轮可以安排快速重读的控制回执条数。
+_INITIAL_CONTROL_BATCH_COUNT = 4
 _PENDING_WATCH_KINDS = frozenset(
     {"input_receipt", "request_result", "control_receipt", "host_delivery"}
 )
@@ -1388,7 +1390,7 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
                 epoch=record.claim_epoch,
             )
             # 每条新操作只在首次确认正在执行时安排一次短重读，持久租约代次防止重启后重新加速。
-            if (initial_controls is not None and len(initial_controls) < _INITIAL_CONTROL_BATCH_LIMIT
+            if (initial_controls is not None and len(initial_controls) < _INITIAL_CONTROL_BATCH_COUNT
                     and released is not None and released.claim_epoch == 1
                     and time.time() - released.created_at <= _INITIAL_CONTROL_MAX_AGE_SECONDS):
                 initial_controls.append(released)
