@@ -179,6 +179,24 @@ class SchedulerService:
         from .dispatch import enqueue_ready_runs
         return enqueue_ready_runs(self, now=now, limit=limit, cheap_checks=True)
 
+    def slow_transition_seconds(self) -> float:
+        from .schedule import scheduler_slow_seconds
+
+        config = self.cancel_retry_config_provider() if self.cancel_retry_config_provider is not None else None
+        return scheduler_slow_seconds(config)
+
+    def _note_claim_latency(self, run, *, now, outcome):
+        from .schedule import log_scheduler_latency, monitor_dispatch_after, scheduler_due_owner_key
+
+        current = float(time.time() if now is None else now)
+        eligible = monitor_dispatch_after(run, owner_id=self.repository.owner["id"],
+                                          window_seconds=self.monitor_jitter_window_seconds)
+        log_scheduler_latency(
+            stage="claim", outcome=outcome, owner=scheduler_due_owner_key(self.repository.due_owner), run=run,
+            age=current - eligible, threshold=self.slow_transition_seconds(),
+            due_index=self.repository.due_index is not None,
+        )
+
     def prepare_tick_slice(self, *, now, deadline, limit, notify) -> None:
         from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
         from .dispatch import SchedulerTickProgress
@@ -238,6 +256,10 @@ class SchedulerService:
         )
         if claimed is None:
             return SchedulerWakeClaimResult("busy")
+        try:
+            self._note_claim_latency(claimed, now=now, outcome="lease_acquired")
+        except Exception:
+            logging.getLogger(__name__).debug("scheduler claim latency diagnostics unavailable", exc_info=True)
         claim = SchedulerRunClaim(
             run_id=run_id,
             claim_id=str(claimed["claim_id"]),

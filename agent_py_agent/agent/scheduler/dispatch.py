@@ -19,7 +19,7 @@ from .repository import (
     SchedulerStoreBusyError,
     scheduler_tick_deadline,
 )
-from .schedule import monitor_dispatch_after
+from .schedule import log_scheduler_latency, monitor_dispatch_after, scheduler_due_owner_key
 
 _LOGGER = logging.getLogger(__name__)
 # 失败相位的退避和相同阻塞诊断最多每 30 秒重试或记录一次。
@@ -35,6 +35,9 @@ class SchedulerTickPage:
     after: object = None
     examined: int = field(default=0, init=False)
     resume_phase: bool = field(default=False, init=False)
+    trace_run: dict | None = field(default=None, init=False)
+    trace_stage: str = field(default="", init=False)
+    trace_outcome: str = field(default="", init=False)
 
     def expired(self):
         return time.monotonic() >= self.deadline
@@ -104,6 +107,8 @@ class SchedulerTickProgress:
         self.history_pending = False
         self._phase_waits = {}
         self._held_log_at = {}
+        self._latency_started = {}
+        self._latency_logged = {}
         self.cancel_retries = OrderedDict()
 
     def pending(self):
@@ -133,16 +138,21 @@ class SchedulerTickProgress:
                     self.phase += 1
                     continue
                 page = SchedulerTickPage(deadline, max(1, min(16, limit)), self.after.get(name))
+                started = time.monotonic()
+                result = None
+                outcome = ""
                 try:
                     result = operation(page)
                 except SchedulerHistoryIndexPending:
                     # 历史下次推进持久位置，其余阶段仍能处理不依赖该证明的事实。
                     self.history_pending = True
+                    outcome = "SCHEDULER_HISTORY_INDEX_PENDING"
                     self._phase_waits.pop(name, None)
                 except ToolCancelled:
                     raise
                 except (AssetLockBusy, SchedulerStoreBusyError) as exc:
                     reason = getattr(exc, "error_code", None)
+                    outcome = reason or "SCHEDULER_STORE_BUSY"
                     if reason == "SCHEDULER_STORE_CHANGED":
                         # 正常并发换代只回原事务重核；它不是锁竞争。
                         self._phase_waits.pop(name, None)
@@ -151,6 +161,7 @@ class SchedulerTickProgress:
                         self._phase_waits[name] = (time.monotonic() + delay, delay)
                         self._log_held(name, exc, code="SCHEDULER_STORE_BUSY", retry_seconds=delay)
                 except Exception as exc:
+                    outcome = "SCHEDULER_PHASE_FAILED"
                     delay = min(_PHASE_MAX_RETRY_SECONDS, max(1.0, interval * 2))
                     self._phase_waits[name] = (time.monotonic() + delay, delay)
                     self._log_held(name, exc, code="SCHEDULER_PHASE_FAILED", retry_seconds=delay)
@@ -167,12 +178,47 @@ class SchedulerTickProgress:
                         return
                 finally:
                     self.after[name] = page.after
+                    try:
+                        self._note_latency(service, name, page, result, outcome, now=now, started=started)
+                    except Exception:
+                        # 观测不改变既有拍进度，也不能覆盖调度错误。
+                        _LOGGER.debug("scheduler stage latency measurement unavailable", exc_info=True)
                 self.phase += 1
         if self.phase == len(operations):
             self.phase = 0
             if not self.pending():
                 repo._release_tick_store_source()
 
+
+    def _note_latency(self, service, phase, page, result, outcome, *, now, started):
+        current = time.monotonic()
+        elapsed = current - started
+        pending = bool(outcome or page.after is not None or (phase == "history" and self.history_pending))
+        first = self._latency_started.setdefault(phase, started) if pending else started
+        if not pending:
+            self._latency_started.pop(phase, None)
+        run = page.trace_run
+        if phase == "due" and result:
+            run = max(result, key=lambda row: now - float(row["scheduled_for"]))
+        repo = service.repository
+        phase_wait = current - first
+        age = phase_wait
+        if run is not None:
+            eligible = (float(run["scheduled_for"]) if phase == "due" else monitor_dispatch_after(
+                run, owner_id=repo.owner["id"], window_seconds=service.monitor_jitter_window_seconds,
+            ))
+            age = now - eligible
+        threshold = service.slow_transition_seconds()
+        if max(age, elapsed, phase_wait) < threshold or current < self._latency_logged.get(phase, 0.0):
+            return
+        self._latency_logged[phase] = current + _PHASE_MAX_RETRY_SECONDS
+        log_scheduler_latency(
+            stage=page.trace_stage or ("reserve" if phase == "due" else phase),
+            outcome=outcome or page.trace_outcome or ("continued" if pending else "completed"),
+            age=age, elapsed=elapsed, phase_wait=phase_wait, threshold=threshold,
+            owner=scheduler_due_owner_key(repo.due_owner), run=run,
+            due_index=repo.due_index is not None,
+        )
 
     def _log_held(self, phase, exc, *, code, retry_seconds):
         current = time.monotonic()
@@ -294,6 +340,8 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
         candidates = service.repository.dispatchable_run_page(page, now=current)
     for run in candidates:
         progress = page.after if page is not None else None
+        if page is not None:
+            page.trace_run, page.trace_stage, page.trace_outcome = run, progress.phase, "selected"
         failure = progress.failure if progress is not None else None
         if progress is None or progress.phase == "check":
             if monitor_dispatch_after(run, owner_id=service.repository.owner['id'],
@@ -316,9 +364,15 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             continue
         try:
             if progress is None or progress.phase == "admit":
+                if page is not None:
+                    page.trace_stage, page.trace_outcome = "admit", "attempted"
                 admitted = service.repository.admit_run_dispatch(str(run["run_id"]), now=current, **guard)
                 if admitted is None:
+                    if page is not None:
+                        page.trace_outcome = "declined"
                     continue
+                if page is not None:
+                    page.trace_outcome = "reserved"
                 if progress is None:
                     run = admitted
                 else:
@@ -361,7 +415,11 @@ def _dispatch_queued_runs(service, *, now, limit, page=None):
             else:
                 wake_id = progress.wake_id
 
+            if page is not None:
+                page.trace_stage, page.trace_outcome = "attach", "attempted"
             service.repository.attach_wake_signal(str(run["run_id"]), wake_id)
+            if page is not None:
+                page.trace_outcome = "wake_attach_returned" if wake_id else "wake_identity_empty"
             if wake_id:
                 wake_ids.append(wake_id)
         except (KeyError, SchedulerNotFoundError):

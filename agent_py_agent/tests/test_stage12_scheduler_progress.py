@@ -263,3 +263,35 @@ def test_planning_observation_read_leaves_cold_index_for_maintenance(tmp_path):
     rows, cursor = store.observations.planning_pending_page(limit=2, deadline=time.monotonic() + 2)
     assert [row.observation_id for row in rows] == [event.observation_id]
     assert cursor is None
+
+
+def test_slow_scheduler_stages_correlate_without_logging_raw_identity(tmp_path, caplog):
+    import hashlib
+    import time
+
+    from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex
+    from agent_py_agent.agent.scheduler.schedule import scheduler_due_owner_key
+
+    store, thread, repository = _setup(tmp_path)
+    job = _create(repository, thread.thread_id, name="private-scheduler-note")
+    config = SimpleNamespace(gateway_submission_timeout_cap_seconds=1)
+    service = SchedulerService(repository, conversation_store=store, cancel_retry_config_provider=lambda: config)
+    due_index = SchedulerDueIndex(tmp_path / "due.sqlite3")
+    due_index.publish_due(repository.due_owner, 1000, now=900)
+    assert len(due_index.claim_due_owners(now=1010, slow_seconds=1)) == 1
+    for _ in range(16):
+        service.prepare_tick_slice(now=1010, deadline=time.monotonic() + 1, limit=16, notify=lambda: None)
+        if signals := store.wakes.pending():
+            run = repository.get_active_run(signals[0].root_task_id)
+            if run is not None and run.get("wake_signal_id"):
+                break
+    else:
+        pytest.fail("scheduler wake was not bound")
+    assert service.claim_wake(signals[0], now=1011).claim is not None
+    logs = [row.message for row in caplog.records if row.name == "agent.scheduler.latency"]
+    owner_ref = hashlib.sha256(str(scheduler_due_owner_key(repository.due_owner)).encode()).hexdigest()[:16]
+    assert any("stage=owner_due_claim" in row for row in logs)
+    assert any("stage=reserve" in row and "age_ms=10000" in row for row in logs)
+    assert any("stage=claim" in row and "wake_bound=True" in row for row in logs)
+    assert all(f"owner_ref={owner_ref}" in row for row in logs)
+    assert all(job["job_id"] not in row and run["run_id"] not in row and job["name"] not in row for row in logs)

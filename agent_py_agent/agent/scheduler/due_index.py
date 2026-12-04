@@ -187,6 +187,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         now: float | None = None,
         limit: int = 8,
         lease_seconds: float = 30.0,
+        slow_seconds: float | None = None,
     ) -> list[DueOwner]:
         current = float(time.time() if now is None else now)
         selected_limit = max(1, min(int(limit or 1), 1024))
@@ -221,6 +222,15 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             raise SchedulerDueIndexError("scheduler due index claim failed") from exc
         for row in rows:
             self._notify_due_change((str(row["provider"]), str(row["owner_kind"]), str(row["owner_id"])))
+        if rows and slow_seconds is not None:
+            from .schedule import log_scheduler_latency
+
+            for row in rows:
+                log_scheduler_latency(
+                    stage="owner_due_claim", outcome="due_lease_acquired",
+                    owner=(str(row["provider"]), str(row["owner_kind"]), str(row["owner_id"])),
+                    age=current - float(row["next_due_at"]), threshold=slow_seconds, due_index=True,
+                )
         return [
             DueOwner(
                 provider=str(row["provider"]),

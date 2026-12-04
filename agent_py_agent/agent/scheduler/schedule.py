@@ -10,6 +10,7 @@ runtime authority never depends on words in the scheduled prompt.
 
 import calendar
 import hashlib
+import logging
 import os
 import re
 from dataclasses import dataclass
@@ -218,6 +219,36 @@ def monitor_dispatch_after(run, *, owner_id, window_seconds=30):
         return base
     return max(float(run.get('dispatch_after') or 0), float(run.get('scheduled_for') or 0)
                + monitor_jitter_seconds(owner_id, run.get('job_id', ''), window_seconds=window_seconds))
+
+
+def scheduler_slow_seconds(config=None) -> float:
+    from ..settings.defaults import config_value_or_default
+
+    return float(config_value_or_default(config, "gateway_submission_timeout_cap_seconds"))
+
+
+def scheduler_due_owner_key(owner) -> tuple[str, str, str]:
+    """统一 owner 到期索引与调度事务的脱敏关联键。"""
+    return str(owner["provider"]), str(owner["kind"]), str(owner["id"])
+
+
+def log_scheduler_latency(
+    *, stage, outcome, age, threshold, owner, run=None, due_index=False, elapsed=None, phase_wait=None,
+) -> None:
+    if max(age, elapsed or 0.0, phase_wait or 0.0) < threshold:
+        return
+
+    def reference(value):
+        return hashlib.sha256(str(value).encode()).hexdigest()[:16] if value else "-"
+
+    run = run or {}
+    logging.getLogger("agent.scheduler.latency").warning(
+        "SCHEDULER_STAGE_SLOW stage=%s outcome=%s owner_ref=%s job_ref=%s run_ref=%s "
+        "age_ms=%d elapsed_ms=%d phase_wait_ms=%d due_index=%s wake_bound=%s",
+        stage, outcome, reference(owner), reference(run.get("job_id")), reference(run.get("run_id")),
+        round(max(0.0, age) * 1000), round((elapsed or 0.0) * 1000), round((phase_wait or 0.0) * 1000),
+        due_index, bool(run.get("wake_signal_id")),
+    )
 
 
 def schedule_timestamp(schedule: dict[str, object]) -> float:

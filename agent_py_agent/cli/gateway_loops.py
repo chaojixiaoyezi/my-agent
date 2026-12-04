@@ -5703,6 +5703,9 @@ class _GatewaySchedulerDueController:
         )
         self._claim_limit = max(1, min(pool_limit, _background_owner_workers(self._base_agent)))
         self._lease_seconds = max(30.0, self.interval * 6)
+        from ..agent.scheduler.schedule import scheduler_slow_seconds
+
+        self._slow_seconds = scheduler_slow_seconds(self._base_agent.config)
 
     # LLM: 未索引旧表修复不得挡在已索引任务的首次 tick 前。
     # 函数用途: 立即运行到期唤醒循环，重型修复交由后续 tick。
@@ -5738,6 +5741,7 @@ class _GatewaySchedulerDueController:
             now=now,
             limit=self._claim_limit,
             lease_seconds=self._lease_seconds,
+            slow_seconds=self._slow_seconds,
         )
         announced = 0
         for row in rows:
