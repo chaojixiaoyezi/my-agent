@@ -152,6 +152,161 @@ def _pin_cursor(*, token="build-a", validated=12, attempt=0, stale_source="works
     }}
 
 
+def test_carried_owner_debt_waits_without_cursor_progress_then_finishes(pin_home, monkeypatch):
+    calls = []
+    decision_calls = []
+    offsets = iter((128, 256, 256, 384, None))
+
+    def retention(home, **kwargs):
+        decision_calls.append(home.owner_id)
+        return MemoryRetentionReport(applied=True, actions=(),
+                                     policy_fingerprint=file_fingerprint(home.owner_retention_json))
+
+    def storage(home, previous, retention, *, now, **kwargs):
+        calls.append(now)
+        offset = next(offsets)
+        return {"schema_generation": 1, "partial": offset is not None, "continuation_pending": offset is not None,
+                "pending_kinds": ["runtime_history"] if offset is not None else [],
+                "cursors": {"runtime_history": {"offset": offset}},
+                "lane_reports": {"runtime_history": {"oldest_due_age_seconds": now - T0}},
+                "completed": ["runtime_history"] if offset is None else [], "items": 0, "bytes": 0}
+
+    monkeypatch.setattr(maintenance, "apply_owner_retention", retention)
+    monkeypatch.setattr(maintenance, "run_owner_storage_maintenance_slice", storage)
+    first, _ = _run(pin_home, T0)
+    advanced, marker = _run(pin_home, T0 + 3)
+    assert advanced.carried and not marker["maintenance_partial_stalled"]
+    stalled, marker = _run(pin_home, T0 + 6)
+    assert stalled.carried and stalled.epoch == first.epoch
+    assert marker["maintenance_partial_stalled"]
+    assert marker["last_attempt_at"] == T0
+    assert not _run(pin_home, T0 + 9)[0].ran
+    assert not _run(pin_home, T0 + 6 + REDUE - 1)[0].ran
+    advanced, marker = _run(pin_home, T0 + 6 + REDUE)
+    assert advanced.carried and not marker["maintenance_partial_stalled"]
+    finished, marker = _run(pin_home, T0 + 9 + REDUE)
+    assert finished.carried and not marker["maintenance_partial"]
+    assert not _run(pin_home, T0 + 12 + REDUE)[0].ran
+    assert len(calls) == 5
+    assert decision_calls == [pin_home.owner_id]
+
+
+def test_busy_quota_cannot_bypass_carried_backoff(pin_home, monkeypatch):
+    def retention(home, **kwargs):
+        return MemoryRetentionReport(applied=True, actions=(),
+                                     policy_fingerprint=file_fingerprint(home.owner_retention_json))
+
+    def storage(home, previous, retention, **kwargs):
+        return {"schema_generation": 1, "partial": False, "continuation_pending": False,
+                "pending_kinds": [], "errors": []}
+
+    attempts = []
+
+    def reconcile(*args, **kwargs):
+        attempts.append(True)
+        if len(attempts) <= 2:
+            return {"complete": False, "deferred_reason": "quota_busy"}
+        return {"complete": True, "cursor": {"complete": True}}
+
+    monkeypatch.setattr(maintenance, "apply_owner_retention", retention)
+    monkeypatch.setattr(maintenance, "run_owner_storage_maintenance_slice", storage)
+    monkeypatch.setattr(maintenance, "_deferred_quota_reconciliation", reconcile)
+    first, _ = _run(pin_home, T0)
+    assert first.ran and not first.carried
+    monkeypatch.setattr(owner_quota, "owner_quota_reconcile_pending", lambda *_a, **_k: len(attempts) < 3)
+
+    assert _run(pin_home, T0 + 3)[0].carried
+    retry, state = _run(pin_home, T0 + 6)
+    assert retry.carried and state["maintenance_partial_stalled"]
+    assert not _run(pin_home, T0 + 9)[0].ran
+    assert len(attempts) == 2
+    settled, state = _run(pin_home, T0 + 6 + REDUE)
+    assert settled.carried and not state["maintenance_partial"]
+    assert not _run(pin_home, T0 + 9 + REDUE)[0].ran
+    assert len(attempts) == 3
+
+
+def test_quota_receipt_reports_durable_enumeration_before_items_are_counted(pin_home, monkeypatch):
+    offsets = iter((128, 256))
+
+    def quota_page(*args, **kwargs):
+        return {"complete": False, "scanned_entries": 0, "used_bytes": 0, "inode_count": 0,
+                "cursor": {"scanned": 0, "last_relpath": "",
+                           "prep": {"parts": ["workspaces"], "dir_offset": next(offsets), "names": ["hidden-list"]}}}
+
+    monkeypatch.setattr(owner_quota, "reconcile_owner_quota_slice", quota_page)
+    first, second = [
+        maintenance._deferred_quota_reconciliation(pin_home, state_locked=True, max_entries=128, max_ms=20)
+        for _ in range(2)
+    ]
+    assert first["scanned_entries"] == second["scanned_entries"] == 0
+    assert first["progress"]["prep_position"] == {"parts": ["workspaces"], "dir_offset": 128}
+    assert second["progress"]["prep_position"]["dir_offset"] == 256
+
+
+def test_empty_legacy_pack_source_does_not_need_async_worker(pin_home):
+    from agent_py_agent.agent.observability.task_call_retention import (
+        _LEGACY,
+        _PACK_INDEX,
+        _SEGMENTS,
+    )
+
+    owner = pin_home.owner_home_dir
+    legacy = owner.joinpath(*_LEGACY)
+    index = owner.joinpath(*_PACK_INDEX)
+    assert not maintenance._legacy_task_pack_needed(owner)
+    legacy.mkdir(parents=True, exist_ok=True)
+    assert not maintenance._legacy_task_pack_needed(owner)
+
+    (legacy / "task.json").touch()
+    assert maintenance._legacy_task_pack_needed(owner)
+    (legacy / "task.json").unlink()
+    segments = owner.joinpath(*_SEGMENTS)
+    segments.mkdir()
+    assert not maintenance._legacy_task_pack_needed(owner)
+    segment = segments / "day-2026-12-04-0000000000000001.jsonl"
+    segment.touch()
+    assert maintenance._legacy_task_pack_needed(owner)
+    segment.unlink()
+    sidefile = index.with_name(index.name + "-wal")
+    sidefile.touch()
+    assert maintenance._legacy_task_pack_needed(owner)
+    sidefile.unlink()
+    index.touch()
+    assert maintenance._legacy_task_pack_needed(owner)
+
+
+def test_background_idle_retries_unavailable_then_waits_for_next_pass(pin_home, monkeypatch):
+    from agent_py_agent.agent.conversation import background_idle_maintenance
+
+    calls = []
+
+    def idle_page(home, config, prior, *, now):
+        calls.append(now)
+        return {"candidate_page_done": True, "pending": False, "unavailable": int(len(calls) == 1)}
+
+    monkeypatch.setattr(background_idle_maintenance, "maintain_background_idle_page", idle_page)
+    monkeypatch.setattr(maintenance, "_deferred_quota_reconciliation",
+                        lambda *args, **kwargs: {"complete": False, "deferred_reason": "quota_busy"})
+    monkeypatch.setattr(maintenance, "_advance_candidate_read_index", lambda *args, **kwargs: None)
+    retention = MemoryRetentionReport(applied=False, actions=(), legal_hold=True)
+
+    def tick(previous, at):
+        return maintenance.run_owner_storage_maintenance_slice(
+            pin_home, previous, retention, now=at, state_locked=True, include_global_indexes=False,
+        )
+
+    unavailable = tick({}, T0)
+    assert unavailable["background_agent_idle"]["unavailable"] == 1
+    settled = tick({"storage_maintenance": unavailable}, T0 + 3)
+    assert settled["background_agent_idle"]["unavailable"] == 0
+    skipped = tick({"storage_maintenance": settled}, T0 + 6)
+    assert skipped["background_agent_idle"] == settled["background_agent_idle"]
+    assert calls == [T0, T0 + 3]
+    tick({"storage_maintenance": skipped}, T0 + maintenance._STORAGE_LANE_PASS_MAX_SECONDS)
+    assert calls[-1] == T0 + maintenance._STORAGE_LANE_PASS_MAX_SECONDS
+
+
 def test_stale_pin_backs_off_after_three_repeats_without_consuming_daily_tick(pin_home, pin_reports):
     observations, _ = pin_reports
     observations.extend(_pin_cursor(token=f"build-{turn}", attempt=turn) for turn in range(5))

@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1983,
+  "count": 1984,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -4674,6 +4674,14 @@
       "unit": "秒",
       "category": "重试",
       "description": "目录扫描遇到换代竞争时的单次退避等待秒数（5毫秒）。"
+    },
+    {
+      "name": "_FILE_CACHE_MAX_BYTES",
+      "file": "agent_py_agent/agent/conversation/background_process_view.py",
+      "value": 33554432,
+      "unit": "字节",
+      "category": "上限预算",
+      "description": "进程内解码后的后台进程记录及其缓存键共享此字节预算，不随 owner 数放大。"
     },
     {
       "name": "_FILE_CACHE_MAX_ENTRIES",

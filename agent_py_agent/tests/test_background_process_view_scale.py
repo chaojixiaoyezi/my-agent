@@ -5,12 +5,14 @@ import errno
 import json
 import os
 import time
+import weakref
 from pathlib import Path
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.conversation import background_process_view as bg
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 
 @pytest.fixture(autouse=True)
@@ -154,6 +156,49 @@ def test_configured_capacities_still_evict_with_lru_bounds(tmp_path, monkeypatch
     assert not reads
     assert bg.list_background_processes(homes[0])["total"] == 1
     assert len(reads) == 1
+
+
+def test_decoded_records_release_on_generation_change_and_shared_budget_eviction(tmp_path, monkeypatch):
+    local, feishu = [resolve_owner_home(tmp_path, identity) for identity in (
+        OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "process-cache-owner"),
+    )]
+    roots = [owner.home_dir / "workspace/runtime/processes/sessions" for owner in (local, feishu)]
+    for root in roots:
+        write_record(root, "bg-same", command="initial", unused="x" * (128 * 1024))
+
+    def observe(owner):
+        return bg.list_background_processes(owner.home_dir, expected_owner_id=owner.owner_id)
+
+    first = weakref.ref(bg._directory_snapshots(roots[0], local.home_dir)[0])
+    assert first() is not None
+    updated = write_record(roots[0], "bg-replacement", command="new generation", unused="y" * (128 * 1024))
+    payload = json.loads(updated.read_text(encoding="utf-8"))
+    payload["session_id"] = "bg-same"
+    updated.write_text(json.dumps(payload), encoding="utf-8")
+    old = time.time() - 10
+    os.utime(updated, (old, old))
+    updated.replace(roots[0] / "bg-same.json")
+    assert observe(local)["items"][0]["command"] == "new generation"
+    assert len(bg._FILE_CACHE) == 1
+    assert first() is None
+
+    current = weakref.ref(bg._directory_snapshots(roots[0], local.home_dir)[0])
+    assert current() is not None
+    budget = bg._FILE_CACHE.total_bytes + 4096
+    monkeypatch.setattr(bg, "_FILE_CACHE_MAX_BYTES", budget)
+    assert observe(feishu)["items"][0]["command"] == "initial"
+    assert bg._FILE_CACHE.total_bytes <= budget
+    assert current() is None  # 本地目录名单仍存在，也不再引用淘汰的记录。
+    assert len(bg._DIRECTORY_CACHE) == 2
+    assert observe(local)["items"][0]["command"] == "new generation"
+    assert bg._FILE_CACHE.total_bytes <= budget
+
+    for owner, root in zip((local, feishu), roots, strict=True):
+        write_record(root, "bg-oversized", command="read directly", unused="z" * (512 * 1024))
+        report = observe(owner)
+        assert report["projection_ok"]
+        assert {row["command"] for row in report["items"]} >= {"read directly"}
+        assert bg._FILE_CACHE.total_bytes <= budget
 
 
 @pytest.mark.parametrize("finished_exists", [False, True])

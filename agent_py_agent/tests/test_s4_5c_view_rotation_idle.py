@@ -85,6 +85,24 @@ def test_visit_is_idle_only_when_complete_and_unchanged(tmp_path):
     assert views._refresh_store(store, owner, stop) is False, "被要求停止：没跑完，不是证明"
 
 
+def test_owner_rotation_keeps_distinct_bounded_proofs(tmp_path, monkeypatch):
+    views, local = _maintenance(tmp_path)
+    feishu_user = _store(views.home, OwnerIdentity.provider_user("feishu", "main"))
+    feishu_group = _store(views.home, OwnerIdentity.provider_group("feishu", "main"))
+    monkeypatch.setattr(gateway_loops, "_GATEWAY_VIEW_MARKS_MAX_COUNT", 2)
+    stop = threading.Event()
+
+    assert _settle(views, local, "main", stop)
+    assert _settle(views, feishu_user, "main", stop)
+    for _ in range(3):
+        assert views._refresh_store(local, "main", stop)
+        assert views._refresh_store(feishu_user, "main", stop)
+    assert _settle(views, feishu_group, "main", stop)
+    assert len(views._view_marks) == 2
+    assert views._refresh_store(feishu_user, "main", stop)
+    assert not views._refresh_store(local, "main", stop)
+
+
 @pytest.mark.parametrize("failure", ["refused", "blocking", "busy", "error", "no-result"])
 def test_failed_or_unprovable_slice_is_not_idle(tmp_path, monkeypatch, failure):
     views, store = _maintenance(tmp_path)

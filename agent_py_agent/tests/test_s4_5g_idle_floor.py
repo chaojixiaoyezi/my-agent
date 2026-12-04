@@ -54,9 +54,9 @@ def _fs_calls():
 
 # LLM: 与 test_conveyor_m18 同一构造路径，只改状态与更新时刻；写盘后把目录 mtime 拨回，模拟已静置的回执目录。
 # 函数用途: 写一条控制回执并返回其路径。
-def _receipt(paths, name, *, state="completed", updated_at):
-    owner = OwnerIdentity("local", "user", "main")
-    scope = GatewayControlScope("main", "local", "chat", {"message_id": name}, resolved_owner=owner)
+def _receipt(paths, name, *, state="completed", updated_at, owner=None):
+    owner = owner or OwnerIdentity("local", "user", "main")
+    scope = GatewayControlScope(owner.owner_id, owner.provider, "chat", {"message_id": name}, resolved_owner=owner)
     operation, digest = ops.gateway_control_operation_identity(scope, "/stop")
     receipt = ops._new_control_operation_receipt(scope, "stop", "/stop", operation, digest)
     receipt = replace(receipt, state=state, updated_at=updated_at,
@@ -134,19 +134,32 @@ def test_retention_due_deadline_ends_the_skip(tmp_path):
     assert due["removed"] == 1 and not oldest.exists() and keep.exists()
 
 
-# LLM: 有非终态回执（进行中 stop 等）时永远不发证明：每片都照原逻辑逐条复查，停止义务自愈不被跳过。
-# 函数用途: 验证存在非终态回执时空载片不跳过。
 @pytest.mark.skipif(fcntl is None, reason="需要原文件事务和目录句柄")
-def test_retention_never_skips_while_nonterminal_receipt_exists(tmp_path):
+@pytest.mark.parametrize("owner", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_alice")])
+def test_inert_nonterminal_receipt_keeps_proof_until_atomic_state_change(tmp_path, owner):
     paths = gateway_paths_from_root(tmp_path.resolve())
     now = 100 * DAY
-    _receipt(paths, "pending", state="prepared", updated_at=now - DAY)
-    for index in range(5):
-        _receipt(paths, f"young-{index}", updated_at=now - DAY)
+    pending = _receipt(paths, "pending", state="prepared", updated_at=now - 30 * DAY, owner=owner)
+    for index in range(150):
+        _receipt(paths, f"young-{index}", updated_at=now - DAY, owner=owner)
     _settle_directory(paths)
+    _full_pass(paths, now=now)
+
     for _ in range(3):
-        result = _full_pass(paths, now=now)
-        assert result["examined"] == 6 and result["kept_nonterminal"] == 1
+        with _fs_calls() as counts:
+            result = ops.prune_terminal_control_operations(paths, now=now + 60, retention_days=7,
+                                                           max_entries=64, max_ms=5000)
+        assert result["examined"] == 0 and pending.exists()
+        assert sum(counts.values()) <= 2, counts
+
+    receipt = ops.GatewayControlOperationReceipt.from_dict(json.loads(pending.read_text(encoding="utf-8")))
+    completed = replace(receipt, state="completed", updated_at=now - 8 * DAY,
+                        result={"kind": "stop", "ok": True, "message": "done"})
+    ops._write_control_receipt(paths, receipt.operation_id, completed)
+
+    result = _full_pass(paths, now=now, max_entries=200)
+    assert result["examined"] == 151 and result["removed"] == 1
+    assert not pending.exists()
 
 
 # LLM: 目录刚被改过（仍在过新窗口内）时整轮扫完也不发证明，避免粗粒度时间戳同格新增被漏看。

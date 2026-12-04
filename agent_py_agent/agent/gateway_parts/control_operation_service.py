@@ -387,9 +387,8 @@ def _control_receipt_stat(directory, name):
     return os.lstat(directory / name)
 
 
-# LLM: S4-5g：只有「终态且未到保留期」这一种保留返回该回执的 updated_at，供整轮证明取最早到期；非终态、
-#   读不出、锁被拒、超预算、已删除一律返回 None，整轮证明因此失效（宁可多扫，不可漏退）。
-# 函数用途: 核验并按原事务退役一条超龄终态回执，返回仅因未到龄而保留时的更新时刻。
+# 返回整轮证明的到期依据：未到龄终态返回更新时间，无恢复义务的非终态仅等目录变化，
+# 其余未核实条目或活跃恢复义务使整轮证明失效。
 def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, deadline, result, fence):
     name = entry.name
     operation_id = name.removesuffix('.json')
@@ -409,8 +408,9 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
             receipt = GatewayControlOperationReceipt.from_dict(load_strict_json(raw))
         if receipt.operation_id != operation_id:
             return
-        if (receipt.command_kind == "stop" and receipt.stop_manifest is not None
-                and _stop_needs_drive(receipt)):
+        needs_stop_recovery = (receipt.command_kind == "stop" and receipt.stop_manifest is not None
+                               and _stop_needs_drive(receipt))
+        if needs_stop_recovery:
             from .stop_convergence import restore_stop_obligation
 
             # 收敛或补交尚未结束时，原车道可从回执恢复；仍按原终态保留期退役。
@@ -421,7 +421,8 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
                 )
         if receipt.state not in _CONTROL_SETTLED_STATES:
             result["kept_nonterminal"] += 1
-            return
+            # 非终态本身不会到龄。状态推进走同目录原子替换，会撤销证明。
+            return None if needs_stop_recovery else math.inf
         if receipt.state == "physical_exit_unconfirmed" and receipt.stop_manifest:
             from .stop_convergence import stop_ptys_await_proof
 
@@ -431,7 +432,7 @@ def _retire_control_receipt(paths, directory, directory_info, entry, *, cutoff, 
                 result["kept_referenced"] += 1
                 return
         if receipt.updated_at >= cutoff:
-            return float(receipt.updated_at)
+            return None if needs_stop_recovery else float(receipt.updated_at)
         if time.monotonic() >= deadline:
             return
         path = gateway_control_operation_path(paths, operation_id)
@@ -466,8 +467,8 @@ def _control_directory_stamp(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-# LLM: S4-5g：整轮证明=一轮从头扫到尾、每条回执都是「终态且仅因未到龄保留」、且整轮起止目录戳相同；任何阻断条目、
-#   中途目录变化或续扫中断都不发证明。证明只让后续片跳过（不删除任何东西），到最早到期时刻或目录一变即失效。
+# 整轮起止目录戳相同，且每条回执均无到期退役或恢复工作，才允许跳过后续扫描。
+# 最早回执到期或目录变化即撤销证明。
 # 函数用途: 续读一片回执并累计本轮证据，干净扫完整轮时登记该根的退役证明。
 def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, result, fence):
     key = paths.root
@@ -493,12 +494,12 @@ def _scan_control_receipts(paths, directory, *, cutoff, max_entries, deadline, r
                 _publish_control_retention_proof(key, directory, tally, fence)
                 return
             if entry.name.endswith(".json") and _CONTROL_OPERATION_ID.fullmatch(entry.name[:-5]):
-                young = _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff,
-                                                deadline=deadline, result=result, fence=fence)
-                if young is None:
+                retention_stamp = _retire_control_receipt(paths, directory, info, entry, cutoff=cutoff,
+                                                          deadline=deadline, result=result, fence=fence)
+                if retention_stamp is None:
                     tally["blocked"] = True
                 else:
-                    tally["oldest"] = min(tally["oldest"], young)
+                    tally["oldest"] = min(tally["oldest"], retention_stamp)
         result["budget_exhausted"] = True
         with _CONTROL_RETENTION_SCAN_LOCK:
             _CONTROL_RETENTION_SCANS[key] = (identity, entries)

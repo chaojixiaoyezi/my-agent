@@ -24,7 +24,7 @@ from ..common.json_io import (
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
+from ..common.nofollow_fs import NoFollowPathError, list_names_beneath, open_directory_beneath
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..memory_store.candidate_index_repair import (
@@ -357,8 +357,16 @@ def _retention_maintenance_due(
     pin_held = _pin_scan_held(marker, current, interval)
     if pin_held and not _retention_policy_matches(home, marker):
         return True
-    if (_partial_continuation_due(marker, current, last_attempt, pin_held=pin_held)
-            or owner_quota_reconcile_pending(home, require_ledger=True)):
+    if _partial_continuation_due(marker, current, last_attempt, pin_held=pin_held):
+        return True
+    # 新出现的配额欠账可以独立到期。已经尝试且停滞的配额欠账沿同一退避，避免锁忙时绕过它。
+    storage = marker.get('storage_maintenance', {})
+    pending = storage.get('pending_kinds')
+    quota = storage.get('quota_reconciliation')
+    quota_waiting = ((isinstance(pending, list) and 'cache_tmp_trash' in pending)
+                     or (isinstance(quota, dict) and quota.get('complete') is False))
+    if (not (quota_waiting and _partial_retry_held(marker, current, last_attempt))
+            and owner_quota_reconcile_pending(home, require_ledger=True)):
         return True
     if _maintenance_pressure_due(home, marker, current, last_attempt):
         return True
@@ -494,9 +502,13 @@ def _partial_continuation_due(marker: dict[str, Any], current: float, last_attem
         if (marker['retention_pin_pacing'].get('candidate_pending') is True
                 and not isinstance(marker.get('candidate_node_continuation'), dict)):
             return True
+    return not _partial_retry_held(marker, current, last_attempt)
+
+
+def _partial_retry_held(marker: dict[str, Any], current: float, last_attempt: float) -> bool:
     partial_attempt = _timestamp(marker.get('maintenance_partial_attempt_at'))
-    return (marker.get('maintenance_partial_stalled') is not True
-            or current - max(last_attempt, partial_attempt) >= _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
+    return (marker.get('maintenance_partial_stalled') is True
+            and current - max(last_attempt, partial_attempt) < _OWNER_MAINTENANCE_PRESSURE_REDUE_SECONDS)
 
 
 # LLM: 只取本轮可观察的推进事实：保留扫描游标、动作数、storage各通道游标/完成集/待续集/本轮计数与三类分页维护回执；
@@ -507,7 +519,8 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
     def settled(value):
         if isinstance(value, dict):
             return {key: settled(item) for key, item in value.items() if not (isinstance(key, str) and (
-                key.endswith('_at') or key in ('maintenance_epoch', 'pressure', 'legacy_rebuild')))}
+                key.endswith('_at') or key in ('maintenance_epoch', 'pressure', 'legacy_rebuild',
+                                                'oldest_due_age_seconds')))}
         if isinstance(value, (list, tuple)):
             return [settled(item) for item in value]
         return value
@@ -530,12 +543,48 @@ def _partial_progress_token(retention: OwnerRetentionPlan, payload: dict[str, An
     return hashlib.sha256(material.encode('utf-8')).hexdigest()
 
 
-def _record_partial_progress(retention, payload, previous, current):
+def _record_partial_progress(retention, payload, previous, current, *, opaque_progress=False):
     # 日周期仍以原留存尝试为锚点，重复欠账以实际最近续扫为退避起点。
     progress = _partial_progress_token(retention, payload) if payload.get('maintenance_partial') is True else ''
     payload['maintenance_partial_progress'] = progress
-    payload['maintenance_partial_stalled'] = bool(progress) and progress == previous.get('maintenance_partial_progress')
+    payload['maintenance_partial_stalled'] = (not opaque_progress and bool(progress)
+                                               and progress == previous.get('maintenance_partial_progress'))
     payload['maintenance_partial_attempt_at'] = current
+
+
+def _legacy_task_pack_needed(owner: Path) -> bool:
+    from ..common.nofollow_fs import _portable_directory, _supports_dir_fd
+    from ..observability.task_call_retention import _LEGACY, _PACK_INDEX, _SEGMENTS
+
+    # 空来源且无既有封段或索引时无需启动线程。未知来源仍交原写者核验。
+    try:
+        if any(list_names_beneath(owner, location, limit=1) for location in (_LEGACY, _SEGMENTS)):
+            return True
+        names = tuple(_PACK_INDEX[-1] + suffix for suffix in ('', '-journal', '-wal', '-shm'))
+        if not _supports_dir_fd():
+            parent = _portable_directory(owner, _PACK_INDEX[:-1], create=False)
+            for name in names:
+                try:
+                    (parent / name).lstat()
+                    return True
+                except FileNotFoundError:
+                    continue
+        else:
+            descriptor = open_directory_beneath(owner, _PACK_INDEX[:-1], require_dir_fd=True)
+            try:
+                for name in names:
+                    try:
+                        os.stat(name, dir_fd=descriptor, follow_symlinks=False)
+                        return True
+                    except FileNotFoundError:
+                        continue
+            finally:
+                os.close(descriptor)
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return True
+    return False
 
 
 # LLM: Gateway只依赖owner维护领域入口；可注入操作仍归原维护写者，签名适配不提供准入、重试或新写门。
@@ -1473,8 +1522,14 @@ def _quota_maintenance_budget(home, quota_max_entries, quota_max_ms):
 def _compact_quota_maintenance_cursor(cursor):
     if not isinstance(cursor, dict):
         return cursor
-    return {k: v for k, v in cursor.items()
-            if k not in ('dir_stamps', 'base_rows', 'scan_rows', 'dir_batch', 'prep', 'orphans')}
+    result = {k: v for k, v in cursor.items()
+              if k not in ('dir_stamps', 'base_rows', 'scan_rows', 'dir_batch', 'prep', 'orphans')}
+    prep = cursor.get('prep')
+    if isinstance(prep, dict):
+        # 宽目录尚未产生计费项时，原生枚举位置已耐久推进。
+        result['prep_position'] = {key: prep[key] for key in ('parts', 'after', 'enumerated', 'dir_offset', 'block_skip')
+                                   if key in prep}
+    return result
 
 
 def _reuse_completed_quota_observation(home, previous):
@@ -1535,6 +1590,11 @@ def _deferred_quota_reconciliation(home, *, state_locked, max_entries, max_ms,
         summary['reused_completed'] = True
     if include_cursor:
         summary['cursor'] = _compact_quota_maintenance_cursor(report['cursor'])
+    elif not report['complete']:
+        cursor = _compact_quota_maintenance_cursor(report['cursor'])
+        summary['progress'] = {key: cursor[key] for key in (
+            'scanned', 'last_relpath', 'settling', 'settling_rel', 'prep_position',
+        ) if key in cursor}
     return summary
 
 
@@ -1759,13 +1819,22 @@ def _run_quota_continuation_slice(state_path, home, previous, current, *,
                    'storage_maintenance': storage, **auxiliary}
         if pressure_due:
             payload['maintenance_independent_attempt_at'] = current
-        # 锁争用和实际不可读沿原停滞节拍；可续构建不因游标静止而误判停滞。
-        pin_receipts = [state.get('lane_reports', {}).get('subagents', {})
-                        for state in (storage, previous.get('storage_maintenance', {}))]
-        if pin_pending or any(row.get('deferred_reason') == 'pins_incomplete'
-               and (row.get('errors') or row.get('skipped', {}).get('pin_lock_busy'))
-               for row in pin_receipts):
-            _record_partial_progress(None, payload, previous, current)
+        # 这些投影分页的权威进度在各自存储中，回执可能只写待续或已发布水位。
+        lanes = storage.get('lane_reports', {})
+        pins = lanes.get('subagents', {})
+        tools = lanes.get('tool_outputs', {})
+        idle = storage.get('background_agent_idle') or {}
+        candidate_index = storage.get('candidate_read_index') or {}
+        opaque_progress = (
+            (pins.get('deferred_reason') == 'pins_incomplete'
+             and not pins.get('errors') and not pins.get('skipped', {}).get('pin_lock_busy'))
+            or (tools.get('deferred_reason') in ('tool_output_offset_pages', 'tool_output_index_compaction')
+                and not tools.get('errors'))
+            or candidate_index.get('pending') is True
+            or (idle.get('pending') is True and not idle.get('unavailable')
+                and (idle.get('pending_reason') or idle.get('task_projection')))
+        )
+        _record_partial_progress(None, payload, previous, current, opaque_progress=opaque_progress)
         write_json_file_atomic_unlocked(state_path, payload)
         refresh_owner_quota_host_rows(state_path.parent.parent, ('data', ''))
         # 续扫会写新的物理维护版本，原保留裁决仍属于其唯一 epoch。
@@ -1885,9 +1954,15 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     def advance_background_agent_idle(state):
         from ..conversation.background_idle_maintenance import maintain_background_idle_page
 
-        state.pop('background_agent_idle', None)
-        previous_idle = previous.get('storage_maintenance', {}).get('background_agent_idle', {})
+        previous_storage = previous.get('storage_maintenance', {})
+        previous_idle = previous_storage.get('background_agent_idle', {})
         prior = previous_idle if isinstance(previous_idle, dict) else {}
+        pass_started_at = state.get('pass_started_at')
+        if (prior.get('pending') is False and prior.get('candidate_page_done') is True
+                and prior.get('unavailable') == 0 and previous_storage.get('continuation_pending') is True
+                and pass_started_at is not None and pass_started_at == previous_storage.get('pass_started_at')):
+            return  # 此通道已完成，其他通道续片不能再次从目录头启动本轮。
+        state.pop('background_agent_idle', None)
         result = maintain_background_idle_page(home, config, prior, now=now)
         if result is not None:
             state['background_agent_idle'] = result
@@ -1964,12 +2039,16 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 source_revisions[kind.kind] = {'supported': False}
             projection_only = not deletion_allowed(kind.kind)
             pack_projection = False
+            legacy_pack_needed = None
             if kind.kind == 'task_call_telemetry' and projection_only and isinstance(config, AgentConfig):
                 from ..observability.telemetry_ledger import maintain_tool_call_projection_lane
 
                 pack_projection = projection is maintain_tool_call_projection_lane
             if kind.kind in projection_check_only:
-                needs_first_pack = pack_projection and cursor.get('legacy_pack_verified') is not True
+                if pack_projection and cursor.get('legacy_pack_empty') is True:
+                    legacy_pack_needed = _legacy_task_pack_needed(home.owner_home_dir)
+                needs_first_pack = pack_projection and (
+                    cursor.get('legacy_pack_verified') is not True or legacy_pack_needed is True)
                 if not needs_first_pack and (probe is None or (isinstance(previous_source, dict)
                         and previous_source.get('supported') is True
                         and previous_source.get('revision') == before)):
@@ -2033,12 +2112,20 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 from ..observability.task_call_retention import advance_legacy_pack_without_unlink
 
                 # 封段 SQLite 的伴生文件也会改变目录代次，先完成本拍工具投影的来源复核。
-                try:
-                    refresh_live_switches(config)
-                except (OSError, ValueError):
-                    receipt.setdefault('deferred_reason', 'legacy_segment_policy_unavailable')
+                if legacy_pack_needed is None:
+                    legacy_pack_needed = _legacy_task_pack_needed(home.owner_home_dir)
+                if not legacy_pack_needed:
+                    receipt['cursor'].pop('legacy_pack_complete', None)
+                    receipt['cursor'].update(legacy_pack_verified=True, legacy_pack_empty=True)
                 else:
-                    advance_legacy_pack_without_unlink(request, receipt)
+                    if receipt['cursor'].pop('legacy_pack_empty', False):
+                        receipt['cursor'].pop('legacy_pack_verified', None)
+                    try:
+                        refresh_live_switches(config)
+                    except (OSError, ValueError):
+                        receipt.setdefault('deferred_reason', 'legacy_segment_policy_unavailable')
+                    else:
+                        advance_legacy_pack_without_unlink(request, receipt)
             lane_reports[kind.kind] = {**{key: value for key, value in receipt.items() if key != 'cursor'},
                                        **pacing}
             # S0-5：积压年龄与推迟原因进入进程内维护健康账（只计量）。
