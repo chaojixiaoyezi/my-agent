@@ -440,10 +440,18 @@ def _record_pin_pacing(retention, payload, previous, config):
     candidate_status = candidate.get('status') if isinstance(candidate, dict) else None
     if candidate_status in ('complete', 'partial', 'cleanup'):
         settled_keys.add(_CANDIDATE_NODES_CURSOR_KEY)
+    other_pending = cursor.keys() - settled_keys
+    # 构建和核验阶段尚未发布引用视图，会话与快照续点不能单独推进。
+    if cursor[_PIN_CURSOR_KEY].get('phase') in ('build', 'verify'):
+        other_pending = {
+            key for key in other_pending
+            if not (isinstance(key, str) and key.startswith(('conversation:', 'snapshot:'))
+                    and isinstance(cursor[key], dict))
+        }
     payload['retention_pin_pacing'] = {
         'source': source, 'code': code, 'generation': pacing['generation'], 'validated': pacing['validated'],
         'retries': retries, 'parked': retries >= limit,
-        'pin_only': cursor.keys() <= settled_keys,
+        'pin_only': not other_pending,
         'candidate_pending': candidate_status in ('partial', 'cleanup'),
     }
 

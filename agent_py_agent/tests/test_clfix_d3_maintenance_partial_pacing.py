@@ -301,3 +301,29 @@ def test_parked_pin_lets_candidate_pages_advance_durable_cursor(pin_home, pin_re
     assert saved[candidate_key] == {"status": "complete", "migrated": 17357, "removed": 0}
     assert saved["pins:projection"] == cursor["pins:projection"]
     assert not marker["retention_pin_pacing"]["candidate_pending"]
+
+
+@pytest.mark.parametrize(("phase", "checkpoint", "held"), [
+    ("build", {"conversation:workspace": {"after": "thread-1"}}, True),
+    ("verify", {"snapshot:context_bundles": {"after": "bundle-1"}}, True),
+    ("discovery", {"conversation:workspace": {"after": "thread-1"}}, False),
+    ("hot", {"snapshot:context_bundles": {"after": "bundle-1"}}, False),
+    ("future", {"snapshot:context_bundles": {"after": "bundle-1"}}, False),
+    ("verify", {"future:independent": {"after": "entry-1"}}, False),
+])
+def test_pin_stall_holds_inherited_discovery_only_before_publication(pin_home, pin_reports, phase, checkpoint, held):
+    observations, _ = pin_reports
+    for attempt in range(2):
+        cursor = _pin_cursor(attempt=attempt)
+        cursor["pins:projection"]["phase"] = phase
+        observations.append({**cursor, **checkpoint})
+    config = SimpleNamespace(owner_maintenance_pin_stall_retry_count=1)
+    for at in (T0, T0 + 1):
+        assert maintenance.run_owner_retention_if_due(pin_home, now=at, include_global_indexes=False,
+                                                      config=config).ran
+
+    marker = json.loads((pin_home.owner_data_dir / "maintenance.json").read_text())
+    assert marker["retention_scan_partial"] and marker["maintenance_partial"]
+    assert marker["retention_pin_pacing"]["pin_only"] is held
+    assert _due(pin_home, T0 + 1 + REDUE) is not held
+    assert _due(pin_home, T0 + 1 + 86_400)
