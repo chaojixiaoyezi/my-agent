@@ -399,8 +399,9 @@ def test_host_pack_turn_keeps_both_channels_under_legal_hold(tmp_path, monkeypat
     fallback = home_paths_with_owner(host, scoped)
     paths = gateway_paths_from_root(host.owner_workspace_dir / "runtime/services/gateway")
     config_path = tmp_path / "agent.yaml"
+    # 此用例核对冻结与解冻，生产切片预算由上面的完整集成用例覆盖。
     config_path.write_text("storage_migration_cpu_budget_percent: 100\n"
-                           "retention_scan_slice_ms: 500\n"
+                           "retention_scan_slice_ms: 5000\n"
                            "legacy_segment_unlink_grace_days: 0\n", encoding="utf-8")
     config = load_config(config_path)
     migration = gateway_loops._GatewayStorageMigrationController(
