@@ -1825,6 +1825,18 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "catalog_range": True,
         },
     )
+    gateway_subprocess_concurrency: int = field(
+        default=0,
+        kw_only=True,
+        metadata={
+            "bounds": (0, None),
+            "unit": "进程",
+            "deployment": True,
+            "host_capacity": True,
+            "model_read_only": True,
+            "catalog_range": True,
+        },
+    )
     gateway_inbox_owner_pending_limit: int = field(
         default=32,
         kw_only=True,

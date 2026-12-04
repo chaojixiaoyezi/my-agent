@@ -638,6 +638,9 @@ gateway_user_inflight_limit: auto
 # 一般远远用不到；显式整数超过 FD 预算时按 FD 预算截断并在 /status 写明理由；想限制资源占用时才需要调小。
 # 同一个数也是 gw-exec 执行池最大线程数（min(全局在途, max(8×CPU, 单用户在途, HTTP请求线程数))）的上界、Gateway 里同时在跑的后台子代理总数上限，以及后台派工批次的工位数。
 gateway_global_inflight_limit: auto
+# Gateway 工具子进程准入上限，0 按有效 CPU 与可见内存自动计算。正整数由部署者设置，最高使用可见内存的 40% ÷ 256 MiB 向下取整（至少 1）。
+# 无法读取内存上限时只允许收紧。超过自动容量的配置在内存余量不足时暂停新增子进程；保存后重启 Gateway，生效值见 /status 的容量画像。
+gateway_subprocess_concurrency: 0
 # Gateway 待领请求的准入容量，四个上限分别用 0 关闭。字节上限按已准入的待领请求合计算。
 gateway_inbox_owner_pending_limit: 32
 # Gateway 全局已受理待领请求数上限，单位条；默认 auto（auto = Gateway 启动时按宿主容量画像派生 max(现值, 派生值)，受物理上限截断；无画像（CLI）取现值；显式整数优先，现值128；派生 max(128, 全局在途/2)）；0 关闭该上限，重启加载。

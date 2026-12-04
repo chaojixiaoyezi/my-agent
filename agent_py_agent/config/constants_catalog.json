@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1959,
+  "count": 1962,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8932,6 +8932,14 @@
       "description": "跨进程代次锁繁忙时的有界轮询间隔。"
     },
     {
+      "name": "SHADOW_REBUILD_AUTO_MIN_FILE_BYTES",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 536870912,
+      "unit": "字节",
+      "category": "其它",
+      "description": "只在后台为体积超过此下限、且有实质碎片的旧库建影子。"
+    },
+    {
       "name": "SHADOW_REBUILD_BACKUP_RETENTION_DAYS",
       "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
       "value": 7.0,
@@ -8970,6 +8978,14 @@
       "unit": "字节",
       "category": "上限预算",
       "description": "重建所需空间之外保留的磁盘余量。"
+    },
+    {
+      "name": "SHADOW_REBUILD_SQL_PROGRESS_OPS",
+      "file": "agent_py_agent/agent/local_storage/shadow_rebuild.py",
+      "value": 16384,
+      "unit": "",
+      "category": "其它",
+      "description": "SQL 进度回调的协作让步频率，以 SQLite 虚拟机指令计。"
     },
     {
       "name": "ARTIFACT_OFFSET_APPEND_WITNESS_BYTES",
@@ -13842,6 +13858,14 @@
       "unit": "",
       "category": "其它",
       "description": "scrypt 块大小 r=8（无物理单位）：与 N、p 搭配的标准推荐值。"
+    },
+    {
+      "name": "_STORAGE_UPGRADE_CURSOR_COUNT",
+      "file": "agent_py_agent/agent/user_space/automatic_storage_upgrade.py",
+      "value": 128,
+      "unit": "个",
+      "category": "其它",
+      "description": "游标被逐出会重发现。已安装索引或已换代的库依然由原库识别。"
     },
     {
       "name": "MAIN_CONTEXT_BUNDLE_PROMPT_MAX_CHARS",

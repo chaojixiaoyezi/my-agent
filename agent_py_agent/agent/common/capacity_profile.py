@@ -248,6 +248,10 @@ def _with_usable(result: dict) -> dict:
 
 # LLM: 公式与总方案 §2.2 一致；凡对应现有常数或默认值的，现值作为下限；FD 预算是物理上界，超出时截断并记 fd_budget。
 # 函数用途: 由 C、M、F 派生各容量值，返回 {名称: {value, bound}}。
+def _subprocess_memory_cap(memory_bytes: int) -> int:
+    return max(1, memory_bytes * SUBPROCESS_MEMORY_SHARE_PERCENT // 100 // PROCESS_RSS_P95_INITIAL_BYTES)
+
+
 def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int | None = None) -> dict:
     cpus, nofile = max(1, int(cpus)), max(1, int(nofile))
     memory_gib = max(0, int(memory_bytes)) // (1024 ** 3)
@@ -291,10 +295,7 @@ def derive_capacity(cpus: int, memory_bytes: int, nofile: int, *, somaxconn: int
     put("core_resident_threads", min(pool, cpus))
     memory_total = max(0, int(memory_bytes))
     if memory_total > 0:
-        subprocess_mem_cap = max(
-            1,
-            memory_total * SUBPROCESS_MEMORY_SHARE_PERCENT // 100 // PROCESS_RSS_P95_INITIAL_BYTES,
-        )
+        subprocess_mem_cap = _subprocess_memory_cap(memory_total)
         subprocess_cap = put(
             "subprocess_concurrency",
             min(cpus, subprocess_mem_cap),
@@ -539,8 +540,42 @@ def record_config_capacity(config: object) -> dict[str, dict]:
     with _LOCK:
         if _PROFILE is None:
             return {}
+        requested = getattr(config, "gateway_subprocess_concurrency", None)
+        if requested is not None:
+            keys["gateway_subprocess_concurrency"] = _subprocess_gate_resolution(_PROFILE, requested)
         _PROFILE = {**_PROFILE, "keys": keys, "applied": True, "first_saturated": first}
     return keys
+
+
+def _subprocess_gate_resolution(profile: dict, requested: int) -> dict:
+    auto = profile["derived"]["subprocess_concurrency"]
+    if not requested:
+        return {"requested": 0, "effective": auto["value"], "source": "auto", "reason": auto["bound"]}
+    memory = profile["inputs"]["memory"]["bytes"]
+    ceiling = _subprocess_memory_cap(memory) if memory > 0 else auto["value"]
+    reason = "memory" if memory > 0 else "memory_unknown"
+    return {"requested": requested, "effective": min(requested, ceiling), "source": "explicit",
+            "reason": reason if requested > ceiling else "explicit"}
+
+
+def preview_subprocess_gate_capacity(config: object) -> int:
+    """预览配置在当前宿主画像下的容量。"""
+    profile = _active_profile()
+    if profile is None:
+        raise ValueError("缺少 Gateway 宿主容量画像")
+    return _subprocess_gate_resolution(profile, config.gateway_subprocess_concurrency)["effective"]
+
+
+def recorded_subprocess_gate() -> tuple[int | None, bool]:
+    """返回 Gateway 实际工具闸门容量，以及显式设置是否将它扩到自动容量以上。"""
+    profile = _active_profile()
+    if profile is None:
+        return None, False
+    record = (profile.get("keys") or {}).get("gateway_subprocess_concurrency")
+    auto = (profile.get("derived") or {}).get("subprocess_concurrency")
+    if record is None:
+        return (auto["value"] if auto is not None else None), False
+    return record["effective"], record["source"] == "explicit" and record["effective"] > auto["value"]
 
 
 # LLM: 内部常数（无配置键）的同一规则：max(现值, 派生值)；画像缺席或不含该项时取现值。取值时记进画像

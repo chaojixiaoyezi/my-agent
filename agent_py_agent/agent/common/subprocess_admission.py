@@ -570,6 +570,16 @@ class SubprocessAdmissionGate:
         }
 
 
+def _tool_admission_capacity() -> int:
+    capacity, _ = capacity_profile.recorded_subprocess_gate()
+    return capacity if capacity is not None else capacity_profile.effective_cpu_count()[0]
+
+
+def _tool_expansion_memory_low() -> bool:
+    _, expanded = capacity_profile.recorded_subprocess_gate()
+    return expanded and memory_headroom.foreground_memory_headroom_low()
+
+
 # LLM: 懒初始化全局子进程准入闸门并注册健康快照提供者到 health_metrics（不反向依赖 gateway_parts）。
 # 函数用途: 获取进程级共享的子进程准入闸门单例。
 def global_subprocess_admission() -> SubprocessAdmissionGate:
@@ -579,7 +589,10 @@ def global_subprocess_admission() -> SubprocessAdmissionGate:
         return gate
     with _global_gate_lock:
         if _global_gate is None:
-            gate = SubprocessAdmissionGate()
+            gate = SubprocessAdmissionGate(
+                capacity_provider=_tool_admission_capacity,
+                memory_headroom_low=_tool_expansion_memory_low,
+            )
             health_metrics.register_health_provider("subprocess_admission", "gate", gate.snapshot)
             _global_gate = gate
         return _global_gate

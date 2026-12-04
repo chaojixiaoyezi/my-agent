@@ -25,6 +25,7 @@ from ..common.capacity_profile import (
     CAPACITY_AUTO,
     effective_capacity_value,
     is_capacity_auto,
+    preview_subprocess_gate_capacity,
 )
 from .capability_config import CapabilityConfig
 from .capability_config_reload import DEPLOYMENT_CAPABILITY_KEYS
@@ -560,6 +561,11 @@ _APPLIED_RULES: dict[str, tuple[Callable[[object], object], str]] = {
         lambda config: effective_capacity_value(config, "gateway_http_max_request_workers"),
         "§2.2 容量键：同时参与推导 gw-exec 执行池上限（min(全局在途, max(8×CPU, 单用户在途, 本值))）；"
         "实际生效值见 /status capacity_profile.keys 与 health.runtime.execution.gw_exec_pool；保存后重启Gateway生效",
+    ),
+    "gateway_subprocess_concurrency": (
+        preview_subprocess_gate_capacity,
+        "按本进程宿主画像预览；Gateway 重启后在 /status 的 capacity_profile.keys.gateway_subprocess_concurrency "
+        "核实 requested、effective 和截断原因",
     ),
     "gateway_global_inflight_limit": (
         lambda config: effective_capacity_value(config, "gateway_global_inflight_limit"),
