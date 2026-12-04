@@ -326,6 +326,9 @@ def _stamp(path: Path) -> str:
     return f"{item.st_dev}:{item.st_ino}:{item.st_size}:{item.st_mtime_ns}:{item.st_ctime_ns}"
 
 
+_ACTIVE_SENT_SESSION_TASK_STATUSES = frozenset({"queued", "accepted"})
+
+
 class SessionListIndex:
     """每次查询内存与正文读取有界，SQLite只作检索；删除索引不会删除或改变业务记录。"""
 
@@ -648,6 +651,12 @@ class SessionListIndex:
                          "ON task_list_publications(published_at,path) WHERE deleted=1")
             conn.execute("CREATE TRIGGER IF NOT EXISTS task_change_entry_deleted AFTER DELETE ON entries BEGIN "
                          "DELETE FROM task_changes WHERE path=OLD.path; END")
+            conn.execute("CREATE TABLE IF NOT EXISTS sent_task_sources "
+                         "(path TEXT PRIMARY KEY, stamp TEXT NOT NULL, sender TEXT)")
+            conn.execute("CREATE INDEX IF NOT EXISTS sent_active_tasks_sender ON sent_task_sources(sender,path) "
+                         "WHERE sender <> '' OR sender IS NULL")
+            conn.execute("CREATE TRIGGER IF NOT EXISTS sent_active_task_deleted AFTER DELETE ON entries BEGIN "
+                         "DELETE FROM sent_task_sources WHERE path=OLD.path; END")
         self._install_subclass_schema(conn)
         version = conn.execute("PRAGMA schema_version").fetchone()[0]
         conn.commit()
@@ -700,6 +709,11 @@ class SessionListIndex:
         conn.execute("INSERT INTO entries VALUES (?,?,?,?,?) ON CONFLICT(path) DO UPDATE SET "
                      "sort_at=excluded.sort_at,filter_key=excluded.filter_key,stamp=excluded.stamp,"
                      "generation=excluded.generation", (relative, sort_at, filter_key, version, generation))
+        if self._tracks_task_changes:
+            sender = payload.get("sender_thread_id") if payload.get("status") in _ACTIVE_SENT_SESSION_TASK_STATUSES else ""
+            # 空串认证非活跃行，NULL 表示来源不可判定。只有活跃与错误行进入查找索引。
+            conn.execute("INSERT OR REPLACE INTO sent_task_sources VALUES (?,?,?)",
+                         (relative, version, None if error is not None else sender or ""))
         if self.kind == 'session_task':
             conn.execute('DELETE FROM artifact_refs WHERE task_path=?', (relative,))
             conn.execute('DELETE FROM artifact_errors WHERE task_path=?', (relative,))
@@ -931,6 +945,8 @@ class SessionListIndex:
                 ).fetchone() is None
                 if healthy and self._meta(conn, "directory") == source_before:
                     self._put_meta(conn, "directory", source)
+                    if self._meta(conn, "sent_active_directory") == source_before:
+                        self._put_meta(conn, "sent_active_directory", source)
 
     def task_change_page(self, epoch, after, *, limit):
         """Return an indexed change page at a canonical directory boundary.
@@ -993,6 +1009,10 @@ class SessionListIndex:
                 retry_source = conn.execute(
                     "SELECT 1 FROM artifact_errors WHERE task_path=?", (relative,)
                 ).fetchone() is not None
+            if self._tracks_task_changes and known is not None and known[0] == version and not retry_source:
+                retry_source = conn.execute(
+                    "SELECT 1 FROM sent_task_sources WHERE path=? AND stamp=?", (relative, version),
+                ).fetchone() is None
             if known is not None and known[0] == version and not retry_source:
                 conn.execute("UPDATE entries SET generation=? WHERE path=?", (generation, relative))
                 return
@@ -1026,6 +1046,13 @@ class SessionListIndex:
     # 函数用途: 有界补齐定位记录，防止后续批次插入到已越过的排序区间。
     def _refresh(self, conn, *, budget=None, ensure_progress=False) -> bool:
         current = _stamp(self.root)
+        if (self._tracks_task_changes and self._meta(conn, "directory") == current
+                and self._meta(conn, "complete") == "1"
+                and self._meta(conn, "sent_active_directory") != current):
+            if not conn.in_transaction:
+                conn.execute("BEGIN IMMEDIATE")
+            # 老投影只证明接收线程，须经原有界目录页补齐来源线程定位。
+            self._start_pass(conn, current)
         if (self._meta(conn, "directory") == current
                 and self._meta(conn, "complete", "0") == "1"
                 and not self._has_unacked_publish_dirty(conn)):
@@ -1152,6 +1179,8 @@ class SessionListIndex:
                 self._start_pass(conn, _stamp(self.root))
         if complete:
             self._put_meta(conn, "publish_dirty_ack", pass_dirty_stamp)
+            if self._tracks_task_changes:
+                self._put_meta(conn, "sent_active_directory", current)
         # entries 的写入或最终清理与版本一起提交，不能签发跨批仍有效的旧游标。
         if changed:
             self._put_meta(conn, "revision", int(self._meta(conn, "revision", "0")) + 1)
@@ -1753,6 +1782,59 @@ class SessionListIndex:
                 sql += " WHERE " + " AND ".join(where)
             rows.extend(conn.execute(sql + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit)))
         return sorted(rows, key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit]
+
+    def active_sent_tasks(self, sender: str, *, limit: int) -> dict:
+        """从同一已验证发布代次定位来源线程的活跃任务，再重核规范记录。"""
+        if not self._tracks_task_changes or not sender or type(limit) is not int or not 1 <= limit <= 100:
+            raise ValueError("invalid active sent task selection")
+        incomplete = {"items": [], "complete": False, "unreadable": False}
+        unreadable = {**incomplete, "unreadable": True}
+        try:
+            source = _stamp(self.root)
+            if source == "missing":
+                # 与无目录的规范任务库一致。后续并发创建由快照刷新接收。
+                return {**incomplete, "complete": True}
+            if not self.path.is_file():
+                return incomplete
+            dirty = self._dirty_stamp()
+            with readonly_sqlite_connection(self.path, blocking=False, stable_wal_snapshot=True) as conn:
+                conn.execute("BEGIN")
+                if (self._meta(conn, "complete") != "1"
+                        or self._meta(conn, "sent_active_directory") != source
+                        or self._meta(conn, "directory") != source
+                        or self._has_unacked_publish_dirty(conn)):
+                    return incomplete
+                if conn.execute("SELECT 1 FROM sent_task_sources WHERE sender IS NULL LIMIT 1").fetchone():
+                    return unreadable
+                rows = conn.execute(
+                    "SELECT path, stamp FROM sent_task_sources "
+                    "WHERE sender=? AND sender<>'' ORDER BY path LIMIT ?", (sender, limit + 1),
+                ).fetchall()
+            if len(rows) > limit:
+                return incomplete
+            remaining = _LIST_PAGE_SOURCE_MAX_BYTES
+            items = []
+            for relative, stamp in rows:
+                if tuple(Path(relative).parts) != (relative,) or not relative.endswith(".json"):
+                    return unreadable
+                path = self.root / relative
+                if not stamp or _stamp(path) != stamp:
+                    return unreadable
+                remaining -= path.lstat().st_size
+                if remaining < 0:
+                    return incomplete
+                payload, error = self.reader(path)
+                if (error is not None or payload.get("sender_thread_id") != sender
+                        or payload.get("status") not in _ACTIVE_SENT_SESSION_TASK_STATUSES or _stamp(path) != stamp):
+                    return unreadable
+                items.append(payload)
+            if _stamp(self.root) != source or self._dirty_stamp() != dirty:
+                return incomplete
+            return {"items": items, "complete": True, "unreadable": False}
+        except sqlite3.OperationalError as error:
+            return incomplete if sqlite_error_details(error).get("category") == "busy" else unreadable
+        except (OSError, sqlite3.Error, ValueError):
+            return unreadable
 
     def artifact_tasks(self, artifact_id: str, *, limit: int = 2) -> dict:
         """只在原session_task索引定位候选；旧行每次32条回填，返回前重读原记录。"""

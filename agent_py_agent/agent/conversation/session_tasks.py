@@ -792,6 +792,10 @@ class SessionTaskStore:
         return {key: {**page, "items": [SessionTask.from_dict(item) for item in page["items"]]}
                 for key, page in pages.items()}
 
+    def active_sent_tasks(self, sender_thread_id: str, *, limit: int) -> dict:
+        report = self._list_index().active_sent_tasks(sender_thread_id, limit=limit)
+        return {**report, "items": [SessionTask.from_dict(item) for item in report["items"]]}
+
     def refresh_list_index(self, *, budget) -> dict:
         return self._list_index().refresh_page(budget=budget)
 

@@ -104,11 +104,10 @@ def _im_task_status_facts(home, config, store, subagents, thread, scope, *, inpu
     if thread is None:
         return result
     if read_only:
-        # 现有索引按接收线程分页；来源线程暂以原规范目录的有限页核验。
-        # 未覆盖完整时仍显示可信路由设置，队列和运行数不补零。
-        page = store.session_tasks.list_page(limit=100, read_only=True)
-        if page["next_cursor"] is not None or page["load_errors"]:
-            code = "IM_STATUS_TASKS_UNREADABLE" if page["load_errors"] else "IM_STATUS_TASKS_PAGE_LIMIT"
+        # 只读取已证明完整的来源线程活跃投影；回填或范围未完成时仍显示原可信路由。
+        page = store.session_tasks.active_sent_tasks(thread.thread_id, limit=100)
+        if not page["complete"]:
+            code = "IM_STATUS_TASKS_UNREADABLE" if page["unreadable"] else "IM_STATUS_TASKS_PAGE_LIMIT"
             return {**result, "task_counts_available": False, "error_code": code}
         tasks = page["items"]
     else:
