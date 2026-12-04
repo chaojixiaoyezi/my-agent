@@ -24,6 +24,12 @@ def _local_upgrade_candidate(owner, db):
     )
 
 
+def _local_page_budget() -> StorageLaneBudget:
+    return StorageLaneBudget(
+        STORAGE_LANE_SLICE_ENTRIES, None, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000,
+    )
+
+
 class AutomaticStorageUpgrade:
     def __init__(self, agent, owners_dir: Path, base_home: Path | None, idle_seconds: float):
         self.agent = agent
@@ -85,8 +91,8 @@ class AutomaticStorageUpgrade:
                     self._store_progress.clear()
             except Exception as error:
                 _LOGGER.warning("STORAGE_AUTO_UPGRADE_DEFERRED error_type=%s", type(error).__name__)
-                if self._store_progress.pop("selected", None) is not None:
-                    self._store_progress.pop("backup_cursor", None)
+                if "selected" in self._store_progress:
+                    self._finish_store()
                 else:
                     self._current_owner = None
                     self._store_progress.clear()
@@ -123,9 +129,7 @@ class AutomaticStorageUpgrade:
         db, files = progress["selected"]
         if not is_real_directory_within(owner, db.parent):
             self._report(owner, "local_shadow", {"status": "deferred", "reason": "local_store_path_unverified"})
-            progress.pop("selected")
-            progress.pop("backup_cursor", None)
-            return bool(progress.get("store_scan_finished"))
+            return self._finish_store()
 
         if "backup_cursor" not in progress:
             fence = SHADOW_REBUILD_AUTO_SWITCH_WINDOW_SECONDS
@@ -133,8 +137,7 @@ class AutomaticStorageUpgrade:
                 recovery = recover_interrupted_shadow_rebuild(db, deadline=time.monotonic() + fence)
                 self._report(owner, "local_recovery", recovery)
                 if recovery.get("outcome") == "recovery_pending":
-                    progress.pop("selected")
-                    return bool(progress.get("store_scan_finished"))
+                    return self._finish_store()
             budget = getattr(config, "local_store_shadow_rebuild_budget_seconds", 0)
             if budget > 0:
                 if not is_idle():
@@ -152,8 +155,12 @@ class AutomaticStorageUpgrade:
         if cursor is not None:
             progress["backup_cursor"] = cursor
             return False
+        return self._finish_store()
+
+    def _finish_store(self) -> bool:
+        progress = self._store_progress
         progress.pop("selected")
-        progress.pop("backup_cursor")
+        progress.pop("backup_cursor", None)
         return bool(progress.get("store_scan_finished"))
 
     def _advance_backup_expiration(self, owner, db, cursor, is_idle):
@@ -172,9 +179,7 @@ class AutomaticStorageUpgrade:
         try:
             result = prune_expired_shadow_backups(
                 db, cursor=cursor, is_idle=may_delete, directory_page=directory_page,
-                budget=StorageLaneBudget(
-                    STORAGE_LANE_SLICE_ENTRIES, None, time.monotonic() + STORAGE_LANE_SLICE_MS / 1000,
-                ),
+                budget=_local_page_budget(),
             )
         except BlockingIOError:
             return None
@@ -196,10 +201,10 @@ class AutomaticStorageUpgrade:
                 if db.is_relative_to(owner) and files.is_relative_to(owner):
                     return db, files
                 self._report(owner, "local_shadow", {"status": "deferred", "reason": "configured_store_outside_owner"})
-        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000
+        budget = _local_page_budget()
         discovered = progress.setdefault("discovery", {})
-        for _ in range(STORAGE_LANE_SLICE_ENTRIES):
-            if not is_idle() or time.monotonic() >= deadline:
+        for scanned in range(STORAGE_LANE_SLICE_ENTRIES):
+            if not is_idle() or budget.exhausted(scanned):
                 return None
             db, complete = next_owner_local_store_database(
                 owner, discovered, directory_page=directory_page, inspect_candidate=_local_upgrade_candidate,

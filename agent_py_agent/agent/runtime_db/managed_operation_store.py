@@ -53,7 +53,6 @@ from ..io.sqlite_scope import SQLiteCommitDurability, sqlite_commit_durability
 from ..local_storage.tool_operations import (
     TOOL_OPERATION_CANCELLED,
     TOOL_OPERATION_FAILED,
-    TOOL_OPERATION_IDEMPOTENCY_SCOPES,
     TOOL_OPERATION_RUNNING,
     TOOL_OPERATION_SUCCEEDED,
     TOOL_OPERATION_TERMINAL_STATUSES,
@@ -66,11 +65,17 @@ from ..local_storage.tool_operations import (
     ToolOperationRecord,
     ToolOperationReopenRequest,
     ToolOperationStateError,
+    _json_loads,
+    _pid_exists,
+    _validate_claim_request,
     checked_component_receipts,
     checked_first_dispatch_at,
     has_complete_terminal_tool_result,
     merge_tool_operation_dispatch,
     tool_operation_host_id,
+)
+from ..local_storage.tool_operations import (
+    TOOL_OPERATION_IDEMPOTENCY_SCOPES as TOOL_OPERATION_IDEMPOTENCY_SCOPES,
 )
 from .operation_reconciliation_authority import (
     _ISOLATED_TASK_SQL,
@@ -1126,32 +1131,6 @@ def _require_running_authority(row: sqlite3.Row, run_id: str, attempt_id: str) -
         )
 
 
-def _validate_claim_request(request: ToolOperationClaimRequest) -> None:
-    required = {
-        "owner_id": request.owner_id,
-        "run_id": request.run_id,
-        "operation_id": request.operation_id,
-        "tool": request.tool,
-        "args_hash": request.args_hash,
-        "idempotency_key": request.idempotency_key,
-        "idempotency_namespace": request.idempotency_namespace,
-        "holder_id": request.holder.holder_id,
-    }
-    missing = sorted(
-        name for name, value in required.items() if not str(value or "").strip()
-    )
-    if missing:
-        raise ValueError(
-            f"tool operation claim missing fields: {','.join(missing)}"
-        )
-    if request.idempotency_scope not in TOOL_OPERATION_IDEMPOTENCY_SCOPES:
-        raise ValueError(
-            f"invalid tool operation idempotency scope: {request.idempotency_scope}"
-        )
-    if float(request.lease_expires_at or 0) <= float(request.now or time.time()):
-        raise ValueError("tool operation lease must expire in the future")
-
-
 def _insert_executing_operation(
     conn: Any,
     run: sqlite3.Row,
@@ -1657,22 +1636,7 @@ def _claim_mismatch_reason(
 
 def _holder_pid_alive(holder: dict[str, Any]) -> bool:
     pid = int(holder.get("pid") or 0)
-    if pid <= 0:
-        return False
-    if os.name == "nt":
-        from ..common.heartbeat import windows_process_alive
-
-        return windows_process_alive(pid) is not False
-    else:
-        try:
-            os.kill(pid, 0)
-            return True
-        except ProcessLookupError:
-            return False
-        except PermissionError:
-            return True
-        except OSError:
-            return False
+    return pid > 0 and _pid_exists(pid)
 
 
 # LLM: Reconciliation claims use the same host process evidence and a hard lease. A dead local
@@ -2133,16 +2097,6 @@ def _holder_dict(holder: object) -> dict[str, Any]:
 def _json_payload(value: object) -> dict[str, Any]:
     payload = value if isinstance(value, dict) else {}
     return json.loads(json.dumps(payload, ensure_ascii=False, sort_keys=True, default=str))
-
-
-def _json_loads(value: object) -> dict[str, Any]:
-    if not isinstance(value, str) or not value:
-        return {}
-    try:
-        payload = json.loads(value)
-    except json.JSONDecodeError:
-        return {}
-    return dict(payload) if isinstance(payload, dict) else {}
 
 
 def _outcome_payload(row: sqlite3.Row) -> dict[str, Any]:

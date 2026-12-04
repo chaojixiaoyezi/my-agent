@@ -224,6 +224,15 @@ class _LocalStoreRecordHelpers:
         return self.root / path
 
 
+def _is_record_id_component(record_id: str) -> bool:
+    return record_id not in {".", ".."} and not any(char in record_id for char in ("/", "\\", "\x00"))
+
+
+def _delete_record_fts_row(store, conn, record_id):
+    found = conn.execute("SELECT rowid FROM records WHERE id = ?", (record_id,)).fetchone()
+    store._delete_fts_row(conn, record_id, found[0] if found else None)
+
+
 # LLM: 派生正文与SQLite记录共享原schema/连接工厂；删除只清精确canonical正文，错误必须向恢复层传播。
 
 # 类用途: 写入或擦除原派生记录，保留正文先写的真实partial。
@@ -420,14 +429,11 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
 
             content_path = self._resolve_content_path(str(row["content_path"] or ""))
             bodies = self._record_bodies(clean_id, content_path)
-            # Wipe first. If unlink later fails, no plaintext remains in the file.
-            for path in bodies:
-                self._write_body_locked(path, "")
+            self._wipe_record_bodies(bodies)
             with self._connection() as conn:
                 conn.execute("PRAGMA secure_delete=ON")
                 if self.fts_available:
-                    found = conn.execute("SELECT rowid FROM records WHERE id = ?", (clean_id,)).fetchone()
-                    self._delete_fts_row(conn, clean_id, found[0] if found else None)
+                    _delete_record_fts_row(self, conn, clean_id)
                 conn.execute("DELETE FROM records WHERE id = ?", (clean_id,))
                 self._record_event(
                     conn,
@@ -440,11 +446,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                     },
                 )
                 conn.commit()
-            for path in bodies:
-                try:
-                    self._unlink_body(path)
-                except OSError:
-                    pass
+            self._unlink_wiped_record_bodies(bodies)
         checkpoint = getattr(self, "_truncate_redacted_wal", None)
         if callable(checkpoint):
             checkpoint()
@@ -454,7 +456,7 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
     # LLM: 调用方已持派生记录锁；无SQL行时只检查规范单组件ID对应的分桶与旧平铺正文，不相信外部路径；擦除失败向上传递以便恢复重试。
     # 函数用途: 在已持派生锁内擦除原canonical孤立正文，失败保原异常与恢复事实。
     def _delete_orphan_content(self, record_id: str) -> bool:
-        if record_id in {".", ".."} or any(char in record_id for char in ("/", "\\", "\x00")):
+        if not _is_record_id_component(record_id):
             return False
         bodies = []
         for candidate in (self._content_file(record_id), self._legacy_content_file(record_id)):
@@ -462,20 +464,27 @@ class _LocalStoreRecordWriter(_LocalStoreRecordHelpers):
                 bodies.append(candidate)
         if not bodies:
             return False
+        self._wipe_record_bodies(bodies)
+        self._unlink_wiped_record_bodies(bodies)
+        return True
+
+    def _wipe_record_bodies(self, bodies: Collection[Path]) -> None:
+        # 先擦除明文；后续 unlink 失败也只会留下空文件。
         for path in bodies:
             self._write_body_locked(path, "")
+
+    def _unlink_wiped_record_bodies(self, bodies: Collection[Path]) -> None:
         for path in bodies:
             try:
                 self._unlink_body(path)
             except OSError:
                 pass
-        return True
 
     # LLM: 迁移提交后旧平铺正文的 unlink 失败或进程中断时，旧明文只剩这份孤儿副本；路径由单组件记录 ID 推出，
     #   删除记录时与当前正文一起先擦后删。新写者只写分桶路径，擦平铺路径碰不到尚未提交的新正文（T8-04）。
     # 函数用途: 列出删除记录要擦除的正文：当前正文，加上仍在磁盘上、不是当前正文的旧版平铺副本。
     def _record_bodies(self, record_id: str, content_path: Path) -> tuple[Path, ...]:
-        if record_id in {".", ".."} or any(char in record_id for char in ("/", "\\", "\x00")):
+        if not _is_record_id_component(record_id):
             return (content_path,)
         legacy = self._legacy_content_file(record_id)
         if (os.path.abspath(legacy) == os.path.abspath(content_path)
@@ -984,8 +993,7 @@ def _derived_delete_row(store, conn, row, has_fts_table):
     conn.execute("SAVEPOINT derived_prune_record")
     try:
         if has_fts_table:
-            found = conn.execute("SELECT rowid FROM records WHERE id = ?", (row["id"],)).fetchone()
-            store._delete_fts_row(conn, row["id"], found[0] if found else None)
+            _delete_record_fts_row(store, conn, row["id"])
         conn.execute("DELETE FROM records WHERE id=? AND updated_at=? AND content_hash=? AND content_path=?",
                      (row["id"], row["updated_at"], row["content_hash"], row["content_path"]))
         removed = conn.execute("SELECT 1 FROM records WHERE id=?", (row["id"],)).fetchone() is None
@@ -1036,8 +1044,7 @@ def _unlink_derived_file(store, root, parts):
 # 函数用途: 擦除并删除同 ID 的旧版平铺正文副本，不因迁移后内容哈希不同而跳过。
 def _cleanup_legacy_derived_copy(store, entry, root, parts):
     record_id = entry["id"]
-    if (not isinstance(record_id, str) or not record_id or record_id in {".", ".."}
-            or any(char in record_id for char in ("/", "\\", "\x00"))
+    if (not isinstance(record_id, str) or not record_id or not _is_record_id_component(record_id)
             or parts != (f"{record_id}.txt",)):
         return False
     descriptor = open_readonly_file_beneath(root, parts)
@@ -1135,6 +1142,17 @@ def _derived_cleanup_file(store, entry, state, plan):
         return False
 
 
+def _settle_derived_file_batch(store, plan, state, pending, batch):
+    deferred, retained = [], []
+    for entry in batch:
+        settled = _derived_cleanup_file(store, entry, state, plan)
+        if settled is None:
+            deferred.append(entry)
+        elif not settled:
+            retained.append(entry)
+    return [*deferred, *pending[len(batch):], *retained]
+
+
 # LLM: SQL提交后共持upsert锁；1000文件及8MiB软预算不变；预算延期和未选中项排在尝试后失败项之前，不丢hash冲突欠账。
 # 函数用途: 幂等清理待删正文并将失败项轮到队尾，避免反复耗尽预算饿死后项。
 def _derived_cleanup_files(store, plan):
@@ -1144,14 +1162,7 @@ def _derived_cleanup_files(store, plan):
         parents, blocked = _derived_protected_groups(conn, plan) if pending else ({}, set())
     state = _DerivedFileCleanupState(live_paths, parents, blocked, _DERIVED_FILE_CLEANUP_MAX_BYTES)
     batch = pending[:_DERIVED_FILE_CLEANUP_MAX_FILES]
-    deferred, retained = [], []
-    for entry in batch:
-        settled = _derived_cleanup_file(store, entry, state, plan)
-        if settled is None:
-            deferred.append(entry)
-        elif not settled:
-            retained.append(entry)
-    remaining = [*deferred, *pending[len(batch):], *retained]
+    remaining = _settle_derived_file_batch(store, plan, state, pending, batch)
     _derived_transaction(store, lambda conn: _derived_write_pending(conn, remaining))
     return len(remaining)
 
@@ -1257,14 +1268,7 @@ def _derived_step_files(store, conn, plan, limit):
             if unsafe:
                 blocked.add(root)
     state = _DerivedFileCleanupState(live, parents, blocked, _DERIVED_FILE_CLEANUP_MAX_BYTES)
-    deferred, retained = [], []
-    for entry in batch:
-        settled = _derived_cleanup_file(store, entry, state, plan)
-        if settled is None:
-            deferred.append(entry)
-        elif not settled:
-            retained.append(entry)
-    remaining = [*deferred, *pending[len(batch):], *retained]
+    remaining = _settle_derived_file_batch(store, plan, state, pending, batch)
     return len(batch), remaining
 
 
@@ -1306,6 +1310,13 @@ def _derived_step_save(conn, job, result):
         partial=job["phase"] != "complete" or bool(pending), pending_files=pending)
 
 
+def _derived_scan_page(conn, job, limit):
+    return conn.execute(
+        "SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
+        (job["position"], job["upper_rowid"], limit),
+    ).fetchall()
+
+
 # LLM: 冻结上界保证有限pass；原mutation锁→短事务内先消费dirty再用余量推进，组图不完整/dirty未清不得删。
 # 函数用途: 在正常写入及重开期间有界扫描、核验删除和结算正文，不等待空闲窗口。
 def _prune_derived_step(store, plan, dry_run, limit):
@@ -1339,8 +1350,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
         dirty = conn.execute("SELECT 1 FROM maintenance_derived_dirty LIMIT 1").fetchone()
         phase = job["phase"]
         if remaining and phase == "scan":
-            rows = conn.execute("SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
-                (job["position"], job["upper_rowid"], remaining)).fetchall()
+            rows = _derived_scan_page(conn, job, remaining)
             for row in rows:
                 _derived_step_index_row(store, conn, row, plan)
                 job["position"] = row["scan_id"]
@@ -1349,8 +1359,7 @@ def _prune_derived_step(store, plan, dry_run, limit):
                 job.update(phase="delete", position=0)
         elif remaining and phase == "delete" and not dirty:
             count = min(remaining, max(1, plan.limit))
-            rows = conn.execute("SELECT rowid AS scan_id,* FROM records WHERE rowid>? AND rowid<=? ORDER BY rowid LIMIT ?",
-                (job["position"], job["upper_rowid"], count)).fetchall()
+            rows = _derived_scan_page(conn, job, count)
             has_fts = store.fts_available or _records_fts_table_exists(conn)
             pending = _derived_pending_files(conn)
             for row in rows:

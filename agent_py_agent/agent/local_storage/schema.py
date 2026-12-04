@@ -436,6 +436,12 @@ def _existing_fts_available(conn: sqlite3.Connection) -> bool:
         return False
 
 
+def _configure_local_wal_connection(conn: sqlite3.Connection) -> None:
+    # S2-8：归还不再 checkpoint，WAL 回绕时截到上限。
+    conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+    conn.execute("PRAGMA foreign_keys=ON")
+
+
 # LLM: 初始化按库内摘要跳过且恢复FTS实例状态；完整迁移与盖章同事务，有界批次只优化连接生命周期。
 # LLM: C仅固定初始化/事务叶复用原global scope，所有source/callback只在当前借用栈，不新增上下文或状态权威。
 # 类用途: 管理原schema与连接，确保旧库迁移和C每次末写来源都准确。
@@ -605,9 +611,7 @@ class LocalStoreSchemaMixin:
             except sqlite3.OperationalError as exc:
                 if sqlite_error_details(exc).get("category") not in {"busy", "locked"}:
                     raise
-            # S2-8：归还不再 checkpoint，WAL 回绕时截到上限。
-            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            conn.execute("PRAGMA foreign_keys=ON")
+            _configure_local_wal_connection(conn)
             if fresh or not conn.execute(
                 "SELECT 1 FROM sqlite_master WHERE type='table' AND name='records'"
             ).fetchone():
