@@ -20,6 +20,7 @@ from pathlib import Path
 from stat import S_ISREG
 from typing import Any
 
+from ..common.json_io import check_io_deadline
 from ..owner_activity_index import next_hint_revision
 from ..storage_backend import ensure_sqlite_wal
 from .source_owner_index import (
@@ -87,26 +88,30 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         with _DUE_LISTENER_LOCK:
             return _DUE_LISTENER_FAILURES.get(str(self.path), 0)
 
-    def next_due_at(self, owner=None) -> float | None:
+    def next_due_at(self, owner=None, *, deadline=None) -> float | None:
         """返回可再次领取的时间，保留现有有效租约而不制造忙醒。"""
         where, args = "", ()
         if owner is not None:
             where = "WHERE provider=? AND owner_kind=? AND owner_id=?"
             args = _owner_key(owner) if isinstance(owner, dict) else tuple(owner)
-        with closing(self._connect()) as conn:
+        options = {} if deadline is None else {"deadline": deadline}
+        with closing(self._connect(**options)) as conn:
             row = conn.execute(f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}", args).fetchone()
         return float(row[0]) if row and row[0] is not None else None
 
-    def _notify_due_change(self, owner):
+    def _notify_due_change(self, owner, *, deadline=None):
         key = str(self.path)
         with _DUE_LISTENER_LOCK:
             listeners = tuple(_DUE_LISTENERS.get(key, {}).values())
         if not listeners:
             return
         revision = next_hint_revision()
+        options = {} if deadline is None else {"deadline": deadline}
         for listener in listeners:
+            if deadline is not None and time.monotonic() >= deadline:
+                return  # 到期索引已提交；提示可丢失，原轮询仍会读取。
             try:
-                listener(owner, self.next_due_at(owner), revision)
+                listener(owner, self.next_due_at(owner, **options), revision)
             except Exception:
                 # 已提交的权威结果不被可丢失提示或索引读失败反转。
                 with _DUE_LISTENER_LOCK:
@@ -133,9 +138,11 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         store: dict[str, object],
         *,
         now: float | None = None,
+        deadline=None,
     ) -> float:
         current = float(time.time() if now is None else now)
-        return self.publish_due(owner, _earliest_due_at(store, now=current), now=current)
+        options = {} if deadline is None else {"deadline": deadline}
+        return self.publish_due(owner, _earliest_due_at(store, now=current), now=current, **options)
 
     def publish_due(self, owner: dict[str, object], next_due_at: float, *, now: float, deadline=None) -> float:
         """发布由 owner 账本增量计算出的最早时间，保留原 owner 派发租约。"""
@@ -177,7 +184,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler due index update failed") from exc
-        self._notify_due_change((provider, owner_kind, owner_id))
+        self._notify_due_change((provider, owner_kind, owner_id), **options)
         return next_due_at
 
     # 按到期顺序在同一事务内领取并登记租期，释放连接后才发布变更。
@@ -324,10 +331,18 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
     def _connect(self, *, deadline=None) -> sqlite3.Connection:
         from ..io.sqlite_pool import open_budgeted_sqlite
         timeout = 10.0 if deadline is None else max(0.0, min(10.0, deadline - time.monotonic()))
-        conn = open_budgeted_sqlite(self.path, timeout=timeout, isolation_level=None)
-        conn.row_factory = sqlite3.Row
-        conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
-        return conn
+        options = {} if deadline is None else {"before_connect": lambda: check_io_deadline(deadline)}
+        conn = open_budgeted_sqlite(self.path, timeout=timeout, isolation_level=None, **options)
+        try:
+            check_io_deadline(deadline)
+            if deadline is not None:
+                timeout = max(0.0, min(timeout, deadline - time.monotonic()))
+            conn.row_factory = sqlite3.Row
+            conn.execute(f"PRAGMA busy_timeout={int(timeout * 1000)}")
+            return conn
+        except BaseException:
+            conn.close()
+            raise
 
     # LLM: 缓存只绑定实际验证的文件代次；换代有界重试且不发布旧成功；短连接始终close，不遗留WAL锁。
     # 函数用途: 热构造只stat不连接SQLite；进程冷启动验证已有表，新库才执行DDL与版本写入。

@@ -2406,7 +2406,24 @@ class _SchedulerStoreSupport:
         if refresh_clock:
             self._refresh_claim_clock(store)
         if self.due_index is not None:
-            self.due_index.sync_owner(self.due_owner, store)
+            deadline = _SCHEDULER_TICK_DEADLINE.get()
+            _check_scheduler_write_budget(deadline)
+            options = {} if deadline is None else {"deadline": deadline}
+            try:
+                self.due_index.sync_owner(self.due_owner, store, **options)
+            except SchedulerDueIndexError as exc:
+                cause = exc.__cause__
+                if isinstance(cause, BlockingIOError):
+                    _check_scheduler_write_budget(deadline)
+                code = getattr(cause, "sqlite_errorcode", 0) or 0
+                if deadline is None or code & 0xFF not in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED):
+                    raise
+                raise SchedulerStoreBusyError(
+                    "全局调度到期索引写锁繁忙，原 owner 账本尚未写入。",
+                    error_code="SCHEDULER_STORE_BUSY",
+                    details={"lock_kind": "due_projection_sqlite", "effect_outcome": "not_started",
+                             "next_action": "保留原调度续点，待全局到期索引写锁释放后重试。"},
+                ) from exc
 
     # LLM: 只读遍历本代不可变账本，坏行仍隔离披露；不修改来源或提供运行终态证明。
     # 函数用途: 汇总当前owner计划和run的损坏诊断。
