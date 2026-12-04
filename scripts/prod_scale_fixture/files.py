@@ -7,7 +7,7 @@ import json
 import os
 from pathlib import Path
 
-from .remap import Remap, identity, terminal
+from .remap import Remap, identity
 from .snapshot import MAX_TREE_ENTRIES, ScanBudget, bounded_names, clone_regular, open_dir
 from .transcripts import scale_segmented_transcript
 
@@ -20,38 +20,40 @@ def _write_json(target: Path, document):
 
 
 def _schedule_store(source: Path, target: Path, scale: int, remap: Remap):
+    from agent_py_agent.agent.scheduler.repository import _TERMINAL_RUN_STATUSES
+
     original = json.loads(source.read_bytes())
     combined = remap.document(original, 0)
-    counts = {}
-    for family in ("jobs", "runs"):
-        combined[family] = {}
-        for replica in range(scale):
-            for key, value in original.get(family, {}).items():
-                row = remap.document(value, replica, historical=True)
-                if family == "jobs":
-                    if value.get("status") not in {"deleted", "cancelled", "completed"}:
-                        row.update(status="paused", next_run_at=0, paused_reason="isolated_fixture")
-                    row["cancel_pending_run_ids"] = []
-                    if row.get("alias"):
-                        row["alias"] = identity(row["alias"], replica)
-                else:
-                    row.update(status=terminal(value.get("status", ""), "cancelled"),
-                               dispatch_admitted=False, runner_pid=0, claim_expires_at=0)
-                paired_key = identity(key, replica)
-                if paired_key in combined[family]:
-                    raise ValueError(f"scheduler store {family} 身份发生冲突")
-                if row.get("job_id" if family == "jobs" else "run_id") != paired_key:
-                    raise ValueError(f"scheduler store {family} 内外键不一致")
-                combined[family][paired_key] = row
-        counts[family] = len(combined[family])
-        if counts[family] != len(original.get(family, {})) * scale:
-            raise ValueError(f"scheduler store {family} 未达到扩容倍数")
+    terminal_rows = {}
+    edges = 0
+    combined["jobs"], combined["runs"] = {}, {}
+    for replica in range(scale):
+        for key, value in original.get("jobs", {}).items():
+            row = remap.document(value, replica)
+            if value.get("status") not in {"deleted", "cancelled", "completed"}:
+                row.update(status="paused", next_run_at=0, paused_reason="isolated_fixture")
+            row["cancel_pending_run_ids"] = []
+            if row.get("alias"):
+                row["alias"] = identity(row["alias"], replica)
+            paired_key = identity(key, replica)
+            if paired_key in combined["jobs"] or row.get("job_id") != paired_key:
+                raise ValueError("scheduler store job 身份冲突或内外键不一致")
+            combined["jobs"][paired_key] = row
+        for key, value in original.get("runs", {}).items():
+            row = remap.document(value, replica)
+            status = row.get("status")
+            row.update(status=status if status in _TERMINAL_RUN_STATUSES else "cancelled",
+                       dispatch_admitted=False, runner_pid=0, claim_expires_at=0)
+            paired_key = identity(key, replica)
+            if paired_key in terminal_rows or row.get("run_id") != paired_key:
+                raise ValueError("scheduler store run 身份冲突或内外键不一致")
+            terminal_rows[paired_key] = row
+            edges += row.get("job_id") in combined["jobs"]
     old_edges = sum(run.get("job_id") in original["jobs"] for run in original["runs"].values())
-    edges = sum(run.get("job_id") in combined["jobs"] for run in combined["runs"].values())
     if edges != old_edges * scale:
         raise ValueError("scheduler store 的 run→job 关系未按原始匹配率扩容")
     _write_json(target, combined)
-    return counts | {"run_job_edges": edges}
+    return {"jobs": len(combined["jobs"]), "runs": 0, "historical_run_job_edges": edges}, terminal_rows
 
 
 def _receipt_ref(target: Path, row: dict) -> int:
@@ -127,11 +129,15 @@ def _scale_json(source: Path, target: Path, family: str, replica: int, remap: Re
     return derived_refs, value
 
 
-def _scale_jsonl(source: Path, target: Path, replicas, remap: Remap, *, historical: bool, canonical_fields=()):
+def _scale_jsonl(
+    source: Path, target: Path, replicas, remap: Remap, *, historical: bool, canonical_fields=(), terminal_rows=None,
+):
     target.parent.mkdir(parents=True, exist_ok=True)
     rows = 0
     preserved_bad = 0
     canonical = 0
+    from agent_py_agent.agent.scheduler.repository import _TERMINAL_RUN_STATUSES
+
     with target.open("xb") as output:
         for replica in replicas:
             with source.open("rb") as input_file:
@@ -144,7 +150,15 @@ def _scale_jsonl(source: Path, target: Path, replicas, remap: Remap, *, historic
                     else:
                         if canonical_fields and _record_has_fields(row, canonical_fields):
                             canonical += 1
+                        was_terminal = (
+                            terminal_rows and isinstance(row, dict) and row.get("status") in _TERMINAL_RUN_STATUSES
+                        )
                         row = remap.document(row, replica, historical=historical)
+                        if was_terminal and isinstance(row.get("run_id"), str):
+                            candidate = terminal_rows.get(row["run_id"])
+                            if candidate is not None and row.get("job_id") != candidate.get("job_id"):
+                                raise ValueError("SCHEDULER_HISTORY_RUN_CONFLICT：同一运行身份指向不同任务")
+                            terminal_rows.pop(row["run_id"], None)
                         encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
                     output.write(encoded + b"\n")
                     rows += 1
@@ -214,6 +228,14 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
     fields["cold_transcript_segments"] = 0
     generated_transcript_files = 0
     produced_files = 0
+    terminal_rows = None
+    initial_terminal_rows = 0
+    if family == "scheduler" and (base / "store.json").is_file():
+        fields["scheduler_store"], terminal_rows = _schedule_store(
+            base / "store.json", target / "store.json", scale, remap,
+        )
+        initial_terminal_rows = len(terminal_rows)
+        produced_files += 1
     budget = MAX_TREE_ENTRIES
     for current, dirs, names in os.walk(base):
         budget -= len(dirs) + len(names)
@@ -253,9 +275,10 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
         for name in sorted(names):
             source = folder / name
             parts = source.relative_to(base).parts
-            if family == "scheduler" and parts == ("store.json",):
-                fields["scheduler_store"] = _schedule_store(source, target / name, scale, remap)
-                produced_files += 1
+            if family == "scheduler" and parts in {("store.json",), ("store.preimage.json",)}:
+                if name == "store.preimage.json":
+                    fields["scheduler_preimage"], _ = _schedule_store(source, target / name, scale, remap)
+                    produced_files += 1
                 continue
             same_series = (family in {"events-daily", "event-log"}
                            or family == "scheduler" and parts == ("history.jsonl",))
@@ -275,6 +298,7 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
                         source, output, replicas, remap,
                         historical=family in {"scheduler", "conversations", "tasks", "runs"},
                         canonical_fields=_canonical_line_fields(family, parts),
+                        terminal_rows=terminal_rows,
                     )
                     fields["jsonl_rows"] += rows
                     fields["preserved_invalid_jsonl_rows"] += bad
@@ -296,6 +320,16 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
                     with open_dir(source.parent) as fd:
                         clone_regular(fd, name, output, portable=portable)
                 produced_files += 1
+    if terminal_rows is not None:
+        fields["scheduler_store"]["historical_runs_added"] = len(terminal_rows)
+        fields["scheduler_store"]["historical_runs_already_present"] = initial_terminal_rows - len(terminal_rows)
+        if terminal_rows:
+            history = target / "history.jsonl"
+            produced_files += int(not history.exists())
+            with history.open("ab") as handle:
+                for row in terminal_rows.values():
+                    handle.write(json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode() + b"\n")
+            fields["jsonl_rows"] += len(terminal_rows)
     metrics = tree_size(target)
     if family == "events-daily":
         fields["event_segment_proofs"] = event_proofs

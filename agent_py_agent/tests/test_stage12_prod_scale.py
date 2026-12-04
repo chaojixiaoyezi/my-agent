@@ -73,7 +73,10 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
         "jobs": {"job-x": {"job_id": "job-x", "status": "enabled", "next_run_at": 1}},
         "runs": {"run-x": {"run_id": "run-x", "job_id": "job-x", "status": "waiting"}},
     })
-    _json(owner / "data/scheduler/history.jsonl", {"job_id": "job-x", "run_id": "run-x"})
+    _json(owner / "data/scheduler/history.jsonl", {"job_id": "job-x", "run_id": "other-run", "status": "done"})
+    _json(owner / "data/scheduler/store.preimage.json", {
+        "jobs": {"job-old": {"job_id": "job-old", "status": "enabled"}}, "runs": {},
+    })
     gateway = owner / "workspace/runtime/services/gateway"
     _json(gateway / "input_receipts/request-x.json", {
         "request_id": "request-x", "target_turn_id": "turn-x", "state": "queued", "access_token": "omit",
@@ -134,11 +137,17 @@ def test_scale_fixture_materializes_joined_historical_rows(tmp_path):
     tasks = scaled_owner / "tasks/2026-12-01/task-x-scale2/work/state.json"
     assert json.loads(tasks.read_bytes()) == {"task_id": "task-x-scale2", "status": "cancelled"}
     history = scaled_owner / "data/scheduler/history.jsonl"
-    assert len(history.read_text().splitlines()) == 2
+    historical_rows = [json.loads(line) for line in history.read_text().splitlines()]
+    assert len(historical_rows) == 4
     scheduler = json.loads((scaled_owner / "data/scheduler/store.json").read_bytes())
     assert scheduler["jobs"]["job-x-scale2"]["status"] == "paused"
-    assert scheduler["runs"]["run-x-scale2"]["job_id"] == "job-x-scale2"
-    assert scheduler["runs"]["run-x-scale2"]["status"] == "cancelled"
+    assert scheduler["runs"] == {}
+    canceled = next(item for item in historical_rows if item["run_id"] == "run-x-scale2")
+    assert canceled["job_id"] == "job-x-scale2"
+    assert canceled["status"] == "cancelled"
+    preimage = json.loads((history.parent / "store.preimage.json").read_bytes())
+    assert preimage["jobs"]["job-old-scale2"]["status"] == "paused"
+    assert preimage["runs"] == {}
     receipt = json.loads((scaled_gateway / "input_receipts/request-x-scale2.json").read_bytes())
     assert receipt["state"] == "terminal_unknown"
     assert "access_token" not in receipt
@@ -419,3 +428,105 @@ def test_sealed_shards_recover_interrupted_assembly(tmp_path, monkeypatch):
     assert report["status"] == "published"
     assert (output / "tasks/day-a/state.json").is_file()
     assert (output / "tasks/day-b/state.json").is_file()
+
+
+def test_capture_local_db_before_body_and_reject_concurrent_db_change(tmp_path, monkeypatch):
+    from scripts.prod_scale_fixture import build as builder
+
+    source = tmp_path / "source"
+    root = source / "local_store"
+    root.mkdir(parents=True)
+    db = root / "local.db"
+    with closing(sqlite3.connect(db)) as conn:
+        conn.executescript("CREATE TABLE records(id TEXT PRIMARY KEY); INSERT INTO records VALUES('initial');")
+    _json(root / "files/one.json", {"body": "original"})
+    actual_clone = builder.clone_tree
+
+    def mutate_after_body_capture(*args, **kwargs):
+        captured = actual_clone(*args, **kwargs)
+        assert (args[1].parent / "local.db").is_file()
+        with closing(sqlite3.connect(db)) as writer:
+            writer.execute("INSERT INTO records VALUES('new')")
+            writer.commit()
+        return captured
+
+    monkeypatch.setattr(builder, "clone_tree", mutate_after_body_capture)
+    output = tmp_path / "output"
+    with pytest.raises(ValueError, match="LOCAL_STORE_CAPTURE_CHANGED"):
+        builder.build(source, output, 2, portable=True, allow_partial=True, log=lambda _: None)
+    assert not output.exists()
+
+
+@pytest.mark.parametrize("phase", ["copy", "verify"])
+def test_scaled_fts_adopts_clone_inode_and_can_resume_native_job(tmp_path, phase):
+    from agent_py_agent.agent.local_storage.store import LocalStore
+
+    source = tmp_path / "source"
+    db = source / "local_store/local.db"
+    store = LocalStore(db)
+    for identifier in ("one", "two", "three"):
+        store.upsert_record(source_type="memory", source_id=identifier, record_id=identifier,
+                            title=identifier, content=f"searchable {identifier}")
+    store.rebuild_fts_step(max_rows=1, max_ms=1000, start_new=True)
+    for _ in range(15):
+        with store._connection() as conn:
+            old = dict(conn.execute("SELECT * FROM maintenance_fts_job").fetchone())
+        if old["phase"] == phase:
+            break
+        store.rebuild_fts_step(max_rows=1, max_ms=1000)
+    assert old["phase"] == phase
+    output = tmp_path / "output"
+    result = build(source, output, 2, portable=True, allow_partial=True, log=lambda _: None)
+    details = result["expansion"]["local_store/local.db"]["fts_job"]
+    assert details["copied_documents"] == 2 * old["copied"]
+    assert details["resume_phase"] == ("delta" if phase == "verify" else "copy")
+    reopened = LocalStore(output / "local_store/local.db")
+    with reopened._connection() as conn:
+        cloned = dict(conn.execute("SELECT * FROM maintenance_fts_job").fetchone())
+        assert cloned["job_id"] == old["job_id"]
+        assert cloned["ack"] == old["ack"]
+        info = reopened.db_path.stat()
+        assert json.loads(cloned["identity"]) == [info.st_dev, info.st_ino]
+        assert cloned["cursor"] == old["cursor"]
+    for _ in range(40):
+        outcome = reopened.rebuild_fts_step(max_rows=4, max_ms=1000)
+        if outcome["status"] == "complete":
+            break
+    assert outcome["status"] == "complete"
+    with reopened._connection() as conn:
+        assert conn.execute("SELECT count(*) FROM records_fts WHERE records_fts MATCH 'searchable'").fetchone()[0] == 6
+
+
+def test_scheduler_fixture_uses_native_terminal_parser_and_preserves_raw_preimage(tmp_path):
+    from agent_py_agent.agent.scheduler.repository import _SchedulerRecordParsing
+
+    source = tmp_path / "source"
+    scheduler = source / "data/scheduler"
+    owner = {"id": "local/main"}
+    actual_job = {"job_id": "job_example", "status": "enabled"}
+    run = {"schema_version": "scheduler_run.v1", "owner": owner, "run_id": "srun_example",
+           "job_id": "job_example", "status": "waiting"}
+    store = {"jobs": {"job_example": actual_job}, "runs": {"srun_example": run}}
+    _json(scheduler / "store.json", store)
+    _json(scheduler / "store.preimage.json", store)
+    _json(scheduler / "history.jsonl", run | {"status": "done"})
+    parser = _SchedulerRecordParsing()
+    parser.owner = owner
+    assert parser._parse_run(run)[1] == ""
+
+    original = tmp_path / "original"
+    build(source, original, 1, portable=True, allow_partial=True, log=lambda _: None)
+    assert (original / "data/scheduler/store.preimage.json").read_bytes() == (
+        scheduler / "store.preimage.json"
+    ).read_bytes()
+
+    target = tmp_path / "scaled"
+    result = build(source, target, 2, portable=True, allow_partial=True, log=lambda _: None)
+    scaled = target / "data/scheduler"
+    assert json.loads((scaled / "store.json").read_bytes())["runs"] == {}
+    rows = [json.loads(line) for line in (scaled / "history.jsonl").read_text().splitlines()]
+    assert len(rows) == 2
+    assert all(parser._parse_run(row, terminal=True)[1] == "" for row in rows)
+    record = result["expansion"]["data/scheduler"]["scheduler_store"]
+    assert record["historical_runs_added"] == 0
+    assert record["historical_runs_already_present"] == 2

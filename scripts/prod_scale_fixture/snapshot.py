@@ -149,7 +149,7 @@ _BLOCKED = re.compile(
     re.IGNORECASE,
 )
 _SKIP_DIRS = {"node_modules", "__pycache__", "wake_queue", "background_claims", "by_turn", "state"}
-_SCHEDULER_ROOT = {"archive", "history.jsonl", "store.json"}
+_SCHEDULER_ROOT = {"archive", "history.jsonl", "store.json", "store.preimage.json"}
 
 
 def eligible_tree_name(name: str, family: str, *, preserve_state: bool, at_family_root: bool) -> bool:

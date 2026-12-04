@@ -128,13 +128,29 @@ def discover(source: Path, owners=None):
                 yield Family(family, path.relative_to(source), str(owner.relative_to(source)))
 
 
+def _capture_order(entry: Family):
+    order = {"local.db": 0, "files": 1, "event-log": 2, "events-daily": 3}
+    if entry.name in order:
+        return 0, str(entry.path.parent), order[entry.name], entry.path
+    return 1, entry.name, 0, entry.path
+
+
+def _db_source_fence(path: Path):
+    with open_dir(path.parent) as directory:
+        return tuple(regular_stamp(directory, path.name + suffix) for suffix in DB_SUFFIXES)
+
+
 def _capture(source: Path, base: Path, families, *, portable: bool, preserve_state: bool, budget: ScanBudget, log):
     evidence = {}
+    body_fences: dict[Path, list[tuple[Path, tuple]]] = {}
+    body_roots = {entry.path.parent for entry in families if entry.name == "files"}
     for entry in families:
         initial = source / entry.path
         captured = base / entry.path
         log(f"捕获 {entry.name} {entry.path}")
         if entry.name in _DB_FAMILIES:
+            if entry.name == "local.db" and entry.path.parent in body_roots:
+                body_fences.setdefault(entry.path.parent, []).append((initial, _db_source_fence(initial)))
             method = clone_database(initial, captured, portable=portable)
             checkpoint(captured)
             details = {"method": method, "logical_bytes": captured.stat().st_size, "files": 1}
@@ -147,6 +163,11 @@ def _capture(source: Path, base: Path, families, *, portable: bool, preserve_sta
                 initial, captured, entry.name, portable=portable, preserve_state=preserve_state, budget=budget,
             )
             details = tree_size(captured) | {"capture": methods}
+            if entry.name == "files":
+                for db, fence in body_fences.get(entry.path.parent, ()):
+                    if _db_source_fence(db) != fence:
+                        raise ValueError("LOCAL_STORE_CAPTURE_CHANGED：捕获正文时数据库代次变化，请从封存一致来源重试")
+                details["paired_database_fences"] = len(body_fences.get(entry.path.parent, ()))
         evidence[str(entry.path)] = details
     return evidence
 
@@ -252,6 +273,32 @@ def _canonical_count(family: str, detail: dict) -> int:
     return records
 
 
+def _local_body_coverage(db: Path, destination_store: Path, remap: Remap, *, original: bool, budget: ScanBudget):
+    counts = {"managed": 0, "present": 0, "unmanaged": 0}
+    with closing(sqlite3.connect(db.as_uri() + "?mode=ro&immutable=1", uri=True)) as conn:
+        columns = {row[1] for row in conn.execute("PRAGMA table_info(records)")}
+        if "content_path" not in columns:
+            return counts
+        for (raw,) in conn.execute("SELECT content_path FROM records"):
+            budget.visit()
+            if not isinstance(raw, str) or not raw:
+                counts["unmanaged"] += 1
+                continue
+            path = Path(remap.path(raw, 0) if original and Path(raw).is_absolute() else raw)
+            if path.is_absolute() and path.is_relative_to(destination_store):
+                path = path.relative_to(destination_store)
+            if path.is_absolute() or ".." in path.parts or not path.parts or path.parts[0] != "files":
+                counts["unmanaged"] += 1
+                continue
+            counts["managed"] += 1
+            try:
+                info = (db.parent / path).stat(follow_symlinks=False)
+            except FileNotFoundError:
+                continue
+            counts["present"] += int(stat.S_ISREG(info.st_mode) and info.st_nlink == 1)
+    return counts
+
+
 def _verify_protected(base: Path, families, capture: dict, scopes, max_entries: int):
     results = {}
     budget = ScanBudget(max_entries)
@@ -305,7 +352,7 @@ def build(
     families = sorted(
         (entry for entry in discover(source, [available_owners[name] for name in sorted(selected & available_owners.keys())])
          if preserve_state or entry.name not in PROTECTED_FAMILIES - {"compact"}),
-        key=lambda entry: (entry.name == "events-daily", entry.name, entry.path),
+        key=_capture_order,
     )
     if not families:
         raise ValueError("源路径没有可识别的生产数据族")
@@ -389,8 +436,21 @@ def build(
             counts_by_owner[entry.owner][entry.name] += canonical
             count_by_family[entry.name] += canonical
             expansion[str(entry.path)] = {"family": entry.name, "owner": entry.owner} | detail
+        body_roots = {entry.path.parent for entry in families if entry.name == "files"}
+        source_body_budget, output_body_budget = ScanBudget(max_tree_entries), ScanBudget(max_tree_entries)
         for entry in families:
             db = output / entry.path
+            if entry.name == "local.db" and entry.path.parent in body_roots and db.is_file():
+                destination_store = destination / entry.path.parent
+                source_bodies = _local_body_coverage(
+                    base / entry.path, destination_store, remap, original=True, budget=source_body_budget,
+                )
+                target_bodies = _local_body_coverage(
+                    db, destination_store, remap, original=False, budget=output_body_budget,
+                )
+                if any(target_bodies[name] != count * scale for name, count in source_bodies.items()):
+                    raise ValueError("LOCAL_STORE_BODY_COVERAGE_MISMATCH：目标记录与正文的可用关系未按倍数保留")
+                expansion[str(entry.path)]["body_coverage"] = {"source": source_bodies, "scaled": target_bodies}
             if entry.name == "runtime.db" and db.is_file():
                 expansion[str(entry.path)]["blob_refs"] = _check_blobs(db.parent, db)
         integrity_blockers: dict[str, set[str]] = {owner: set() for owner in counts_by_owner}
@@ -400,6 +460,11 @@ def build(
                 integrity_blockers[owner].add("unverified_tool_blob_references")
             if detail.get("event_segment_proofs", {}).get("quarantined"):
                 integrity_blockers[owner].add("quarantined_event_segments")
+            source_bodies = detail.get("body_coverage", {}).get("source")
+            if source_bodies is not None and (
+                source_bodies["unmanaged"] or source_bodies["present"] < source_bodies["managed"]
+            ):
+                integrity_blockers[owner].add("unverified_local_store_record_bodies")
         owner_coverage = {
             owner: {
                 "canonical_records": dict(counts),

@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import json
 import sqlite3
 from contextlib import closing
 from pathlib import Path
@@ -223,6 +224,52 @@ def checkpoint(path: Path):
             raise ValueError(f"隔离副本无法完成 WAL checkpoint {path.name}")
 
 
+def _adopt_fts_job(conn: sqlite3.Connection, path: Path, tables: dict) -> dict:
+    """在隔离库保留已复制文档与增量，重新绑定物理库身份和验证边界。"""
+    if "maintenance_fts_job" not in tables:
+        return {"status": "absent"}
+    phases = conn.execute("SELECT phase FROM maintenance_fts_job ORDER BY slot LIMIT 2").fetchall()
+    if phases == [("complete",)]:
+        return {"status": "complete_unchanged"}
+    conn.row_factory = sqlite3.Row
+    try:
+        from agent_py_agent.agent.local_storage.maintenance import (
+            _fts_job,
+            _fts_pack,
+            _read_rebuild_state,
+        )
+
+        job = _fts_job(conn)
+        phase = job["phase"]
+        if job["state"] != _fts_pack(_read_rebuild_state(conn)):
+            raise ValueError("LOCAL_FTS_CLONE_STATE_MISMATCH：克隆库重建结构围栏未能核对")
+        copied = conn.execute("SELECT count(*) FROM maintenance_fts_docs").fetchone()[0]
+        shadow = conn.execute("SELECT count(*) FROM maintenance_fts_shadow").fetchone()[0]
+        linked = conn.execute(
+            "SELECT count(*) FROM maintenance_fts_docs d "
+            "JOIN maintenance_fts_shadow s ON s.rowid=d.rid AND s.id=d.record_id",
+        ).fetchone()[0]
+        if copied != shadow or linked != copied:
+            raise ValueError("LOCAL_FTS_CLONE_SHADOW_MISMATCH：克隆库的重建文档与影子索引不一致")
+        st = path.stat()
+        updates = {"identity": json.dumps([st.st_dev, st.st_ino]), "copied": copied}
+        if phase == "copy":
+            upper = conn.execute("SELECT max(rowid) FROM records").fetchone()[0]
+            if upper is not None and (job["upper"] is None or upper > job["upper"]):
+                updates["upper"] = upper
+        elif phase in {"verify", "map", "map_gc"}:
+            # 克隆改变正文 inode 和路径。已有影子与增量可保留，旧验证见证不能移植。
+            updates |= {"phase": "delta", "verify_cursor": None, "verified_count": 0,
+                        "verified_epoch": None, "directory": None}
+        sql = "UPDATE maintenance_fts_job SET " + ", ".join(f"{quote(col)}=?" for col in updates) + " WHERE slot=1"
+        with conn:
+            conn.execute(sql, tuple(updates.values()))
+        return {"status": "adopted", "source_phase": phase, "resume_phase": updates.get("phase", phase),
+                "copied_documents": copied, "verification_replay_required": "phase" in updates}
+    finally:
+        conn.row_factory = None
+
+
 def scale_database(path: Path, base: Path, scale: int, remap: Remap):
     with closing(sqlite3.connect(path, uri=True)) as conn:
         source_journal_mode = conn.execute("PRAGMA journal_mode").fetchone()[0]
@@ -249,6 +296,7 @@ def scale_database(path: Path, base: Path, scale: int, remap: Remap):
         with conn:
             for _, sql in triggers:
                 conn.execute(sql)
+        fts_job = _adopt_fts_job(conn, path, tables)
         if before["auto_vacuum"] != 1 and before["freelist_pages"] and scale > 1:
             _extend_freelist(conn, before["freelist_pages"] * scale)
         final = {table: _table_count(conn, "main", table) for table in tables}
@@ -274,6 +322,7 @@ def scale_database(path: Path, base: Path, scale: int, remap: Remap):
             conn.execute("PRAGMA journal_mode=WAL")
         return {
             "source_rows": initial,
+            "fts_job": fts_job,
             "rows": final,
             "source_relationships": relationships,
             "relationships": verified,
