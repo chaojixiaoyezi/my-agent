@@ -8,6 +8,7 @@ projects earliest wake times and every dispatch revalidates its owner ledger.
 """
 
 import json
+import logging
 import os
 import sqlite3
 import threading
@@ -37,6 +38,8 @@ _LEGACY_SCAN_KEY = "owner_scheduler_ledgers_v1"
 _DUE_LISTENER_LOCK = threading.Lock()
 _DUE_LISTENERS: dict[str, dict[object, Any]] = {}
 _DUE_LISTENER_FAILURES: dict[str, int] = {}
+_GATEWAY_DUE_CONSUMERS = {}
+_LOGGER = logging.getLogger(__name__)
 
 
 class SchedulerDueIndexError(RuntimeError):
@@ -83,6 +86,36 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     _DUE_LISTENERS.pop(key, None)
         return remove
 
+    def add_gateway_due_consumer(self, notice, later):
+        """注册同一 Gateway 的轻量入口，注册本身不修改到期权威。"""
+        key = str(self.path)
+        registration = (notice, later)
+        with _DUE_LISTENER_LOCK:
+            _GATEWAY_DUE_CONSUMERS[key] = registration
+
+        def remove():
+            with _DUE_LISTENER_LOCK:
+                if _GATEWAY_DUE_CONSUMERS.get(key) is registration:
+                    del _GATEWAY_DUE_CONSUMERS[key]
+
+        return remove
+
+    def publish_covered_later_due(self, owner, next_due_at, *, confirmed_at, deadline):
+        """Gateway 后置更新只入队。其它宿主保持原有直接发布。"""
+        with _DUE_LISTENER_LOCK:
+            consumer = _GATEWAY_DUE_CONSUMERS.get(str(self.path))
+        if consumer is None:
+            return self.publish_later_due(owner, next_due_at, confirmed_at=confirmed_at, deadline=deadline)
+        try:
+            consumer[1](_owner_key(owner), next_due_at, confirmed_at)
+        except Exception as exc:
+            _LOGGER.warning(
+                "SCHEDULER_LATER_DUE_ENQUEUE_FAILED error_type=%s effect_outcome=lease_committed "
+                "prior_projection=covered next_action=recheck_due_projection",
+                type(exc).__name__, exc_info=True,
+            )
+        return None
+
     @property
     def listener_failures(self):
         with _DUE_LISTENER_LOCK:
@@ -99,10 +132,20 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
             row = conn.execute(f"SELECT MIN(MAX(next_due_at,lease_until)) FROM scheduler_due_owners {where}", args).fetchone()
         return float(row[0]) if row and row[0] is not None else None
 
-    def _notify_due_change(self, owner, *, deadline=None):
+    def _notify_due_change(self, owner, *, deadline=None, wake_before=None):
         key = str(self.path)
         with _DUE_LISTENER_LOCK:
             listeners = tuple(_DUE_LISTENERS.get(key, {}).values())
+            consumer = _GATEWAY_DUE_CONSUMERS.get(key)
+        if consumer is not None:
+            try:
+                consumer[0](owner, wake_before)
+            except Exception as exc:
+                _LOGGER.warning(
+                    "SCHEDULER_DUE_NOTICE_ENQUEUE_FAILED error_type=%s effect_outcome=projection_committed "
+                    "next_action=authoritative_due_backstop",
+                    type(exc).__name__, exc_info=True,
+                )
         if not listeners:
             return
         revision = next_hint_revision()
@@ -149,11 +192,12 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
         provider, owner_kind, owner_id = _owner_key(owner)
         current = now
         options = {} if deadline is None else {"deadline": deadline}
+        wake_before = None
         try:
             with closing(self._connect(**options)) as conn, conn:
                 conn.execute("BEGIN IMMEDIATE")
                 if next_due_at > 0:
-                    conn.execute(
+                    published = conn.execute(
                         """
                         INSERT INTO scheduler_due_owners (
                             provider, owner_kind, owner_id, next_due_at, lease_until, updated_at
@@ -170,9 +214,12 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                             END,
                             updated_at = excluded.updated_at
                         WHERE excluded.updated_at >= scheduler_due_owners.updated_at
+                        RETURNING MAX(next_due_at, lease_until)
                         """,
                         (provider, owner_kind, owner_id, next_due_at, current, current),
-                    )
+                    ).fetchall()
+                    if published:
+                        wake_before = float(published[0][0])
                 else:
                     conn.execute(
                         """
@@ -184,7 +231,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler due index update failed") from exc
-        self._notify_due_change((provider, owner_kind, owner_id), **options)
+        self._notify_due_change((provider, owner_kind, owner_id),
+                                wake_before=wake_before, **options)
         return next_due_at
 
     def owner_due_projection(self, owner: dict[str, object], *, deadline: float) -> tuple[float, float] | None:
@@ -212,7 +260,7 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                     "UPDATE scheduler_due_owners SET next_due_at=?, updated_at=?, "
                     "lease_until=CASE WHEN lease_until>? THEN lease_until ELSE 0 END "
                     "WHERE provider=? AND owner_kind=? AND owner_id=? "
-                    "AND next_due_at<? AND updated_at<?",
+                    "AND next_due_at>0 AND next_due_at<? AND updated_at<?",
                     (next_due_at, confirmed_at, confirmed_at, *key, next_due_at, confirmed_at),
                 ).rowcount
                 conn.commit()
@@ -330,8 +378,8 @@ class SchedulerDueIndex(SchedulerSourceOwnerIndex):
                 conn.commit()
         except (OSError, sqlite3.Error) as exc:
             raise SchedulerDueIndexError("scheduler due index legacy repair failed") from exc
-        for provider, kind, identity, _due, _updated in rows:
-            self._notify_due_change((provider, kind, identity))
+        for provider, kind, identity, due, _updated in rows:
+            self._notify_due_change((provider, kind, identity), wake_before=due)
         return {
             "completed": errors == 0,
             "scanned": scanned,

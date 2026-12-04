@@ -300,3 +300,179 @@ def test_unavailable_priority_index_cannot_prevent_authoritative_tick(tmp_path, 
         assert called == [True]
     finally:
         hints.close()
+
+
+def test_gateway_due_commit_arms_earlier_work_while_notice_reader_is_stalled(tmp_path, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    from agent_py_agent.cli import gateway_loops as loops
+
+    context, registry, index = context_for(tmp_path, owner_maintenance_scan_interval_seconds=60)
+    hints = loops._OwnerWakeHints(context)
+    controller = loops._GatewaySchedulerDueController(context)
+    hints.bind_controller("scheduler_due", controller)
+    started, release = threading.Event(), threading.Event()
+    read = index.next_due_at
+
+    def paused_read(owner=None, **kwargs):
+        if owner == KEY:
+            started.set()
+            assert release.wait(5)
+        return read(owner, **kwargs)
+
+    monkeypatch.setattr(index, "next_due_at", paused_read)
+    hints.start()
+    try:
+        with ThreadPoolExecutor(max_workers=1) as workers:
+            with hints._notice_lock:
+                publish = workers.submit(index.publish_due, OWNER, time.time() - 1,
+                                         now=time.time(), deadline=time.monotonic() + 1)
+                try:
+                    assert publish.result(2) > 0
+                    assert started.wait(2)
+                    assert hints.events["scheduler_due"].wait(2)
+                    assert controller.tick() == 1
+                    assert [(x.provider, x.owner_kind, x.owner_id) for x in registry.snapshot()] == [KEY]
+                finally:
+                    release.set()
+    finally:
+        hints.close()
+
+
+@pytest.mark.parametrize("owner", [("local", "main", "main"), ("feishu", "user", "alice")], ids=["tui", "feishu"])
+def test_gateway_heartbeat_keeps_running_while_later_projection_waits_for_sqlite_pool(tmp_path, monkeypatch, owner):
+    from contextlib import closing
+
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.scheduler.repository import (
+        SchedulerJobCreateRequest,
+        SchedulerRepository,
+    )
+    from agent_py_agent.cli import gateway_loops as loops
+
+    context, _, index = context_for(tmp_path)
+    provider, kind, identity = owner
+    repository = SchedulerRepository(tmp_path / "owners" / provider / identity / "data" / "scheduler",
+                                     owner_provider=provider, owner_kind=kind, owner_id=identity, due_index=index)
+    repository.create_job(SchedulerJobCreateRequest(
+        name="periodic", prompt="isolated run", thread_id="thread", source_task_id="", source_request_id="fixture",
+        now=900, schedule={"kind": "every", "every_seconds": 600, "anchor_at": 1000, "timezone": "UTC"},
+    ))
+    run, = repository.reserve_due_runs(now=1000)
+    claim = repository.claim_run(run["run_id"], lease_seconds=30, now=1001)
+    assert index.next_due_at(owner) == 1031
+    hints = loops._OwnerWakeHints(context)
+    monkeypatch.setattr(sqlite_pool, "_APPLIED_LIMITS", sqlite_pool._AppliedSqliteLimits())
+    monkeypatch.setattr(sqlite_pool, "SQLITE_CONNECTIONS_PER_DB_COUNT", 1)
+    waiting, finished = threading.Event(), threading.Event()
+    outcomes = []
+    original_wait = sqlite_pool._reserve_waiting
+    original_publish = index.publish_later_due
+
+    def reserve(path, reserve, **kwargs):
+        if path == index.path and threading.current_thread().name == "gateway-scheduler-projection":
+            waiting.set()
+        return original_wait(path, reserve, **kwargs)
+
+    def publish(*args, **kwargs):
+        try:
+            result = original_publish(*args, **kwargs)
+            outcomes.append(result)
+            return result
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(sqlite_pool, "_reserve_waiting", reserve)
+    monkeypatch.setattr(index, "publish_later_due", publish)
+    hints.start()
+    try:
+        with closing(sqlite_pool.open_budgeted_sqlite(index.path)):
+            assert repository.heartbeat_run(run["run_id"], claim["claim_id"], lease_seconds=60, now=1010)
+            assert repository.get_active_run(run["run_id"])["claim_expires_at"] == 1070
+            assert waiting.wait(2)
+            assert not finished.wait(0.12)  # 实际连接占用跨过原 75ms 拍。
+        assert finished.wait(2) and outcomes == [True]
+        assert index.next_due_at(owner) == 1070
+    finally:
+        hints.close()
+    assert not hints._due_work_thread.is_alive()
+
+
+def test_gateway_later_queue_keeps_newest_generation_and_cannot_overwrite_earlier_work(tmp_path, monkeypatch):
+    context, _, index = context_for(tmp_path)
+    from agent_py_agent.cli import gateway_loops as loops
+
+    hints = loops._OwnerWakeHints(context)
+    entered, release, finished = threading.Event(), threading.Event(), threading.Event()
+    original = index.publish_later_due
+    seen = []
+    results = []
+
+    def held_publish(owner, due, **kwargs):
+        seen.append((due, kwargs["confirmed_at"]))
+        try:
+            if len(seen) == 1:
+                entered.set()
+                assert release.wait(5)
+            result = original(owner, due, **kwargs)
+            results.append(result)
+            return result
+        finally:
+            if len(seen) == 2:
+                finished.set()
+
+    monkeypatch.setattr(index, "publish_later_due", held_publish)
+    index.publish_due(OWNER, 100, now=1)
+    hints.start()
+    try:
+        index.publish_covered_later_due(OWNER, 130, confirmed_at=3, deadline=time.monotonic() + 1)
+        assert entered.wait(2)
+        index.publish_covered_later_due(OWNER, 160, confirmed_at=6, deadline=time.monotonic() + 1)
+        index.publish_covered_later_due(OWNER, 140, confirmed_at=4, deadline=time.monotonic() + 1)
+        index.publish_due(OWNER, 90, now=7)
+        release.set()
+        assert finished.wait(3)
+        assert seen == [(130, 3), (160, 6)] and results == [False, False]
+        assert index.next_due_at(OWNER) == 90
+    finally:
+        release.set()
+        hints.close()
+
+
+def test_gateway_later_due_reports_actual_sqlite_busy_and_keeps_covered_row(tmp_path, monkeypatch, caplog):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.cli import gateway_loops as loops
+
+    context, _, index = context_for(tmp_path)
+    index.publish_due(OWNER, 100, now=1)
+    hints = loops._OwnerWakeHints(context)
+    monkeypatch.setattr(sqlite_pool, "SQLITE_POOLED_CAPACITY_WAIT_SECONDS", 0.075)
+    finished = threading.Event()
+    original = hints._perform_later_due_work
+
+    def perform(*args):
+        try:
+            original(*args)
+        finally:
+            finished.set()
+
+    monkeypatch.setattr(hints, "_perform_later_due_work", perform)
+    hints.start()
+    try:
+        with closing(sqlite3.connect(index.path, timeout=0, isolation_level=None)) as writer:
+            writer.execute("BEGIN IMMEDIATE")
+            try:
+                index.publish_covered_later_due(OWNER, 200, confirmed_at=2, deadline=time.monotonic() + 1)
+                assert finished.wait(3)
+                assert index.next_due_at(OWNER) == 100
+            finally:
+                writer.rollback()
+        [record] = [row for row in caplog.records if "SCHEDULER_LATER_DUE_WORK_DEFERRED" in row.message]
+        assert record.levelname == "WARNING"
+        assert "sqlite_errorcode=5" in record.message and "prior_projection=covered" in record.message
+        assert hints._due_work_thread.is_alive()
+    finally:
+        hints.close()

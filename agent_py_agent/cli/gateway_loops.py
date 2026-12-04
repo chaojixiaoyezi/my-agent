@@ -2276,12 +2276,22 @@ class _OwnerWakeHints:
         self._closed_event = threading.Event()
         self._hint_failures = 0
         self._scheduler_changes = 0
+        self._due_work_lock = threading.Lock()
+        self._due_work_event = threading.Event()
+        self._due_work_thread = None
+        self._due_notices = OrderedDict()
+        self._due_notice_inflight = None
+        self._due_later = OrderedDict()
+        self._due_fast_at = None
+        self._due_work_limit = _positive_int_config(
+            self.base, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT,
+        )
         self._source_repair_failed = False
         self._source_repair_epoch = self.due_index.source_projection_epoch()
         self._armed = {}
         self._removers = []
         try:
-            self._removers.append(self.due_index.add_due_listener(self._due_changed))
+            self._removers.append(self.due_index.add_gateway_due_consumer(self._due_changed, self._enqueue_later_due))
             self._removers.append(add_wake_listener(self._runtime_changed))
             self.discovery = bind_owner_activity_index(self.home.owners_dir, self.index,
                 sweep_seconds=self.rescan, freshness_seconds=self.backstop, note_owner=self.note_owner, forget_owner=self.forget_owner, on_sweep_complete=self._source_sweep_complete)
@@ -2299,6 +2309,9 @@ class _OwnerWakeHints:
 
     def start(self):
         self.timer.start()
+        with self._due_work_lock:
+            if self._due_work_thread is None and not self._closed_event.is_set():
+                self._due_work_thread = start_gateway_loop_thread("gateway-scheduler-projection", self._run_due_work)
 
     def close(self):
         with self._notice_lock:
@@ -2306,6 +2319,13 @@ class _OwnerWakeHints:
             self._closed_event.set()
         for remove in self._removers:
             remove()
+        with self._due_work_lock:
+            self._due_notices.clear()
+            self._due_later.clear()
+            self._due_work_event.set()
+            worker = self._due_work_thread
+        if worker is not None:
+            worker.join(timeout=2)
         self.discovery.close()
         self.timer.stop(2)
         for event in self.events.values():
@@ -2328,12 +2348,100 @@ class _OwnerWakeHints:
             else:
                 self._armed[key] = due
 
-    def _due_changed(self, owner, _due, _revision):
-        with self._notice_lock:
-            if not self._closed:
-                self._scheduler_changes += 1
-                # 重读最新提交而非传输快照，防两个提交后的通知反序覆盖。
-                self._publish(owner, "scheduler_due", self.due_index.next_due_at(owner), force=True)
+    def _due_changed(self, owner, wake_before):
+        """权威提交只排入通知，较早期限经轻量计时器立即提示原到期领取端。"""
+        with self._due_work_lock:
+            if self._closed_event.is_set():
+                return
+            self._scheduler_changes += 1
+            if self._due_notice_inflight is not None and self._due_notice_inflight[0] == owner:
+                self._due_notice_inflight = (owner, self._scheduler_changes)
+            self._remember_due_work(self._due_notices, owner, self._scheduler_changes)
+            if wake_before is not None and (
+                self._due_fast_at is None or self._due_fast_at <= time.time() or wake_before < self._due_fast_at
+            ):
+                self._due_fast_at = wake_before
+                self.timer.schedule(("scheduler-commit", "scheduler_due"), wake_before)
+
+    def _enqueue_later_due(self, owner, due, confirmed_at):
+        with self._due_work_lock:
+            if self._closed_event.is_set():
+                return
+            queued = self._due_later.get(owner)
+            if queued is None or confirmed_at > queued[1]:
+                self._remember_due_work(self._due_later, owner, (due, confirmed_at))
+
+    def _remember_due_work(self, pending, owner, work):
+        pending[owner] = work
+        if len(pending) > self._due_work_limit:
+            pending.popitem(last=False)  # 任一溢出项仍由已提交的原到期行覆盖。
+        self._due_work_event.set()
+
+    def _run_due_work(self):
+        """单工位交替消费后置投影和通知，不能占用到期领取或 owner 事务的线程。"""
+        from ..agent.io.sqlite_pool import SQLITE_POOLED_CAPACITY_WAIT_SECONDS
+
+        # 连接池准入和实际 SQL 各有一段资源预算，均不借用已经结束的 owner 写片。
+        budget = max(self._continuation_floor, 2 * SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
+        while not self._closed_event.is_set():
+            self._due_work_event.wait()
+            with self._due_work_lock:
+                later = self._due_later.popitem(last=False) if self._due_later else None
+                notice = self._due_notices.popitem(last=False) if self._due_notices else None
+                self._due_notice_inflight = notice
+                if not self._due_later and not self._due_notices:
+                    self._due_work_event.clear()
+            if self._closed_event.is_set():
+                return
+            if later:
+                owner, (due, confirmed_at) = later
+                self._perform_later_due_work(owner, due, confirmed_at, budget)
+            if notice and not self._closed_event.is_set():
+                self._refresh_due_notice(*notice, budget)
+
+    def _perform_later_due_work(self, owner, due, confirmed_at, budget):
+        provider, kind, identity = owner
+        try:
+            self.due_index.publish_later_due(
+                {"provider": provider, "kind": kind, "id": identity}, due,
+                confirmed_at=confirmed_at, deadline=time.monotonic() + budget,
+            )
+        except Exception as exc:
+            cause = exc.__cause__ or exc
+            code = getattr(cause, "sqlite_errorcode", None)
+            contended = isinstance(cause, BlockingIOError) or (
+                type(code) is int and code & 0xFF in (sqlite3.SQLITE_BUSY, sqlite3.SQLITE_LOCKED)
+            )
+            reason = "SCHEDULER_LATER_DUE_WORK_DEFERRED" if contended else "SCHEDULER_LATER_DUE_WORK_FAILED"
+            logging.getLogger(__name__).warning(
+                "%s error_type=%s sqlite_errorcode=%s effect_outcome=lease_committed "
+                "prior_projection=covered next_action=recheck_due_projection",
+                reason, type(cause).__name__, code, exc_info=not contended,
+            )
+
+    def _refresh_due_notice(self, owner, generation, budget):
+        try:
+            due = self.due_index.next_due_at(owner, deadline=time.monotonic() + budget)
+            with self._notice_lock:
+                if self._closed:
+                    return
+                with self._due_work_lock:
+                    if self._due_notice_inflight != (owner, generation):
+                        return  # 读期间有新提交或 owner 已退役，旧观察不布防。
+                    key = (owner, "scheduler_due")
+                    self.timer.schedule(key, due)
+                    revision = next_hint_revision()
+                    if due is None:
+                        self._armed.pop(key, None)
+                    else:
+                        self._armed[key] = due
+            self.index.note_deadline(owner, "scheduler_due", due, revision=revision)
+        except Exception as exc:
+            self._hint_failures += 1
+            logging.getLogger(__name__).warning(
+                "SCHEDULER_DUE_NOTICE_REFRESH_FAILED error_type=%s effect_outcome=projection_committed "
+                "next_action=authoritative_due_backstop", type(exc).__name__, exc_info=True,
+            )
 
     def _runtime_owner(self, path):
         path = Path(path).resolve()
@@ -2371,6 +2479,11 @@ class _OwnerWakeHints:
 
     def forget_owner(self, owner):
         with self._notice_lock:
+            with self._due_work_lock:
+                self._due_notices.pop(owner, None)
+                self._due_later.pop(owner, None)
+                if self._due_notice_inflight is not None and self._due_notice_inflight[0] == owner:
+                    self._due_notice_inflight = None
             self._continuation_seen.pop(owner, None)
             for kind in self.events:
                 key = (owner, kind)

@@ -1352,7 +1352,7 @@ class _SchedulerRunOperations:
         if later_due is not None:
             next_due_at, confirmed_at = later_due
             try:
-                self.due_index.publish_later_due(
+                self.due_index.publish_covered_later_due(
                     self.due_owner, next_due_at, confirmed_at=confirmed_at,
                     deadline=time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0,
                 )
@@ -2150,9 +2150,9 @@ class _SchedulerStoreSupport:
                 due_deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
                 if tick_deadline is not None:
                     due_deadline = min(due_deadline, tick_deadline)
-                if self.due_index is not None and (rebuilding or next_due < previous_due):
-                    self.due_index.publish_due(self.due_owner, min(previous_due, next_due),
-                                               now=time.time(), deadline=due_deadline)
+                if self.due_index is not None and (rebuilding or not previous_due or next_due < previous_due):
+                    first_due = min((due for due in (previous_due, next_due) if due > 0), default=0.0)
+                    self.due_index.publish_due(self.due_owner, first_due, now=time.time(), deadline=due_deadline)
                 conn.commit()
                 if self.due_index is not None and next_due > previous_due:
                     # 本地续租已落盘，偏早的投影仍能唤醒原执行端。排序时间必须在持 owner 锁时记录。
@@ -2164,8 +2164,10 @@ class _SchedulerStoreSupport:
                 later_deadline = min(later_deadline, tick_deadline)
             if later_deadline > started:
                 try:
-                    self.due_index.publish_later_due(self.due_owner, later_publication[0],
-                                                     confirmed_at=later_publication[1], deadline=later_deadline)
+                    self.due_index.publish_covered_later_due(
+                        self.due_owner, later_publication[0],
+                        confirmed_at=later_publication[1], deadline=later_deadline,
+                    )
                 except SchedulerDueIndexError:
                     # 独立的实际写锁或 I/O 故障仍须显式报告，不能回滚已经承诺的续租。
                     _LOGGER.warning("SCHEDULER_CLAIM_DUE_PUBLISH_DEFERRED", exc_info=True)
