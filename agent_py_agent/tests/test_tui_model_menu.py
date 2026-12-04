@@ -191,17 +191,26 @@ def test_current_model_renders_in_frozen_welcome_after_selection(tmp_path, width
     from agent_py_agent.cli.chat_parts.tui_view import TuiFrameProvider
 
     runtime = TuiRuntime("render-selection")
-    runtime.publish_session(version="0.3.0", model="old-model", workspace="workspace")
+    runtime.publish_session(version="0.3.0", model="", workspace="workspace")
     mode = TuiTranscriptModeState()
     mode.enter(runtime.store.snapshot())
     params = _app_params(tmp_path, runtime)
+    params.agent.config.model_name = ""
     factory = _make_render_context_factory(params, TuiInteractionState(), mode)
     provider = TuiFrameProvider(runtime.store, factory, transcript_state=mode)
     before = "\n".join("".join(text for _, text in row) for row in provider.frame(width).transcript_lines)
-    assert "old-model" in before
-    runtime.publish_model_selection("qwen-test")
+    assert "待确认" in before and "不可用" not in before
+    assert tui_model_menu._publish_selection(runtime, {
+        "ok": True, "selected": "qwen", "selection_available": False,
+    })
+    unavailable = "\n".join("".join(text for _, text in row) for row in provider.frame(width).transcript_lines)
+    assert "模型不可用" in unavailable and "待确认" not in unavailable
+    assert tui_model_menu._publish_selection(runtime, {
+        "ok": True, "selected": "qwen", "selection_available": True,
+        "profiles": [{"id": "qwen", "model_name": "qwen-test"}],
+    })
     after = "\n".join("".join(text for _, text in row) for row in provider.frame(width).transcript_lines)
-    assert "qwen-test" in after and "old-model" not in after
+    assert "qwen-test" in after and "模型不可用" not in after and "待确认" not in after
 
 
 def test_auth_escape_cancels_login_without_interrupting_agent(tmp_path, monkeypatch):
