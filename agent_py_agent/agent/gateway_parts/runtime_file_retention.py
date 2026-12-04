@@ -14,7 +14,8 @@ import threading
 import time
 import uuid
 from collections import OrderedDict
-from contextlib import ExitStack, closing, contextmanager, nullcontext
+from collections.abc import Callable
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
 from pathlib import Path
 
@@ -732,6 +733,10 @@ def _archive_hot_slice(paths, directory, folder, key, cutoff, max_entries, max_b
 
 
 _DIRECTORIES = ("input_receipts", "responses", "requests/terminal")
+_COHORT_PROJECTIONS = ("requests/done", "requests/failed", "projection_state/terminal_complete")
+_COHORT_STREAMS = ("requests/done", "requests/failed", "responses")
+# 沿用 owner 回执维护的终态年龄。旧散件另从其自身段发表时间计算冷静期。
+_COHORT_RETENTION_SECONDS = 7 * 86400
 _INDEX = "terminal-segments.sqlite3"
 _SEGMENTS = ("archive", "segments")
 _SEGMENT = re.compile(r"(day|week)-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.jsonl\Z")
@@ -749,14 +754,23 @@ _SCHEMA = (
     "CREATE TABLE IF NOT EXISTS scan(id INTEGER PRIMARY KEY,state TEXT)",
     "CREATE TABLE IF NOT EXISTS policy(id INTEGER PRIMARY KEY,period TEXT,max_bytes INTEGER)",
 )
+_COHORT_SCHEMA = (
+    "CREATE TABLE terminal_cohort(name TEXT PRIMARY KEY,completed_at REAL NOT NULL,stream_only INTEGER NOT NULL)",
+    "CREATE INDEX terminal_cohort_due ON terminal_cohort(stream_only,completed_at,name)",
+)
 
 
 def _key(directory, name):
-    if (directory not in _DIRECTORIES or not isinstance(name, str) or len(name) <= 5
-            or not name.endswith(".json") or name.startswith(".")
-            or any(char in name for char in ("/", "\\", "\x00"))):
+    if not is_gateway_terminal_segment_key(directory, name):
         raise ValueError("invalid_gateway_segment_key")
     return (*directory.split("/"), name)
+
+
+def is_gateway_terminal_segment_key(directory, name):
+    if not isinstance(name, str) or name.startswith(".") or any(char in name for char in ("/", "\\", "\x00")):
+        return False
+    return (directory in (*_DIRECTORIES, *_COHORT_PROJECTIONS) and len(name) > 5 and name.endswith(".json")
+            or directory in _COHORT_STREAMS and len(name) > 13 and name.endswith(".chunks.jsonl"))
 
 
 def _present(path):
@@ -804,17 +818,26 @@ def _segment_index(paths, *, write=False, deadline=None):
             db.execute("PRAGMA synchronous=FULL")
             db.execute("PRAGMA fullfsync=ON")
             db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            if db.execute("PRAGMA user_version").fetchone() == (0,):
-                db.execute("PRAGMA auto_vacuum=INCREMENTAL")
+            version = db.execute("PRAGMA user_version").fetchone()[0]
+            if version in (0, 1):
+                if version == 0:
+                    db.execute("PRAGMA auto_vacuum=INCREMENTAL")
                 with db:
                     db.execute("BEGIN IMMEDIATE")
-                    if db.execute("PRAGMA user_version").fetchone() == (0,):
+                    version = db.execute("PRAGMA user_version").fetchone()[0]
+                    if version == 0:
                         if _present(index.parent / "segments"):
                             raise DataCorruptionError("gateway_terminal_segment_empty_index")
                         for statement in _SCHEMA:
                             db.execute(statement)
-                        db.execute("PRAGMA user_version=1")
-            if db.execute("PRAGMA user_version").fetchone() != (1,):
+                    if version in (0, 1):
+                        for statement in _COHORT_SCHEMA:
+                            db.execute(statement)
+                        if version == 0:
+                            db.execute("INSERT INTO scan VALUES(1,?)", (json.dumps({"seed_after": None}),))
+                        db.execute("PRAGMA user_version=2")
+                        version = 2
+            if version != 2:
                 raise DataCorruptionError("gateway_terminal_segment_index_schema")
             yield db
             verify()
@@ -955,10 +978,11 @@ def _confirm_frame(paths, row):
         os.close(parent)
 
 
-def _publish(paths, name, members, *, legacy, now, period, max_bytes, deadline=None, database=None):
-    """输入单条、请求与响应成对发表。宽限期和索引在同一短事务中可见。"""
+def _publish(paths, members, *, legacy, now, period, max_bytes, deadline=None, database=None, cohort=None):
+    """同组定位、宽限期与后续清理任务在同一短事务中可见。"""
     bucket = cold_segment_bucket(period, now)
-    frames = [_frame(directory, name, raw, stamp, legacy, now, max_bytes) for directory, raw, stamp in members]
+    frames = [(_frame(directory, name, raw, stamp, legacy, now, max_bytes), name)
+              for directory, name, raw, stamp in members]
     rows, added = [], []
     connection = nullcontext(database) if database is not None else _segment_index(paths, write=True, deadline=deadline)
     with connection as db:
@@ -966,7 +990,7 @@ def _publish(paths, name, members, *, legacy, now, period, max_bytes, deadline=N
         with locked_json_path(paths.root / "archive" / bucket, blocking=False):
             check_io_deadline(deadline)
             tail = db.execute("SELECT segment,size FROM tails WHERE bucket=?", (bucket,)).fetchone()
-            for directory, relative, digest, raw, frame in frames:
+            for (directory, relative, digest, raw, frame), name in frames:
                 row = db.execute(_ROW, (directory, name)).fetchone()
                 if row is None:
                     segment, offset = _append(paths, bucket, tail, frame, max_bytes)
@@ -976,26 +1000,30 @@ def _publish(paths, name, members, *, legacy, now, period, max_bytes, deadline=N
                 if _read_row(paths, row, relative) != raw:
                     raise DataCorruptionError("gateway_terminal_segment_source_changed")
                 rows.append(row)
-            if added:
+            if added or cohort is not None:
                 with db:
-                    db.executemany("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)", added)
-                    db.execute("INSERT OR REPLACE INTO tails VALUES(?,?,?)", (bucket, *tail))
+                    if added:
+                        db.executemany("INSERT INTO files VALUES(?,?,?,?,?,?,?,?,?)", added)
+                        db.execute("INSERT OR REPLACE INTO tails VALUES(?,?,?)", (bucket, *tail))
+                    if cohort is not None:
+                        db.execute("INSERT INTO terminal_cohort VALUES(?,?,0) ON CONFLICT(name) DO UPDATE "
+                                   "SET stream_only=0 WHERE stream_only<>0", cohort)
             for row in rows:
                 _confirm_frame(paths, row)
     return rows, len(added)
 
 
-def _verify_publication(paths, name, members, rows):
+def _verify_publication(paths, members, rows):
     # 原件回收前重开正式定位器。提交在已被替换或移走的 SQLite inode 上不能作为删原件证明。
     with _segment_index(paths) as db:
-        for (directory, raw, _), row in zip(members, rows, strict=True):
+        for (directory, name, raw, _), row in zip(members, rows, strict=True):
             current = db.execute(_ROW, (directory, name)).fetchone() if db is not None else None
             if current != row or _read_row(paths, current, f"{directory}/{name}") != raw:
                 raise DataCorruptionError("gateway_terminal_segment_publication_missing")
 
 
-def _snapshot(paths, parts):
-    return read_bytes_snapshot_beneath(paths.root, parts, max_bytes=_MAX_BODY, require_dir_fd=True)
+def _snapshot(paths, parts, *, max_bytes=_MAX_BODY):
+    return read_bytes_snapshot_beneath(paths.root, parts, max_bytes=max_bytes, require_dir_fd=True)
 
 
 def _remove_verified(paths, parts, before):
@@ -1018,7 +1046,13 @@ def _in_flight(paths, name):
     return any(_present(folder / name) for folder in (paths.inbox, paths.processing))
 
 
-def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, deadline=None, database=None):
+def _legacy_unlink_permission(rows, unlink_guard):
+    """一组在同一许可内删除，以组内最新的旧件发表时刻计算冷静期。"""
+    packed_at = max((row[-2] for row in rows if row[-1]), default=None)
+    return unlink_guard(packed_at) if packed_at is not None and unlink_guard is not None else nullcontext(True)
+
+
+def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, unlink_guard=None, deadline=None, database=None):
     parts = _key("input_receipts", name)
     path = paths.root.joinpath(*parts)
     first = _snapshot(paths, parts)
@@ -1041,20 +1075,23 @@ def _pack_input_locked(paths, name, *, now, period, max_bytes, grace, deadline=N
                 or (target and _in_flight(paths, target + ".json"))):
             return 0, 0
         legacy = value.get("terminal_segment_generation") != value["prepared_payload_digest"]
-        members = [("input_receipts", before.content, before.stat.st_mtime_ns)]
-        rows, created = _publish(paths, name, members,
+        members = [("input_receipts", name, before.content, before.stat.st_mtime_ns)]
+        rows, created = _publish(paths, members,
                                  legacy=legacy, now=now, period=period, max_bytes=max_bytes, deadline=deadline,
                                  database=database)
         row = rows[0]
         if row[-1] and now - row[-2] < grace:
             return int(created), 0
-        _verify_publication(paths, name, members, rows)
-        _remove_verified(paths, parts, before)
+        _verify_publication(paths, members, rows)
+        with _legacy_unlink_permission(rows, unlink_guard) as allowed:
+            if not allowed:
+                return int(created), 0
+            _remove_verified(paths, parts, before)
     release_moved_lock_sidecar(path)
     return int(created), 1
 
 
-def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, deadline=None, database=None):
+def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, unlink_guard=None, deadline=None, database=None):
     from .durable_commit import TERMINAL_COMMIT_TOKEN
     from .owner_retention import _aged_archived_terminal
     from .recovery import _same_terminal_response, _terminal_projection_current_marker
@@ -1089,17 +1126,20 @@ def _pack_pair_locked(paths, name, *, now, period, max_bytes, grace, deadline=No
         token = terminal.get(TERMINAL_COMMIT_TOKEN)
         legacy = not (token and terminal.get("terminal_segment_generation") == token)
         hot = [item for item in items if item[2] is not None]
-        members = [(directory, raw, snap.stat.st_mtime_ns) for directory, _, snap, raw in hot]
-        rows, created = _publish(paths, name, members, legacy=legacy, now=now, period=period,
-                                 max_bytes=max_bytes, deadline=deadline, database=database)
+        members = [(directory, name, raw, snap.stat.st_mtime_ns) for directory, _, snap, raw in hot]
+        rows, created = _publish(paths, members, legacy=legacy, now=now, period=period, max_bytes=max_bytes,
+                                 deadline=deadline, database=database, cohort=(name, terminal["completed_at"]))
         if any(row[-1] and (grace is None or now - row[-2] < grace) for row in rows):
             return created, 0
-        _verify_publication(paths, name, members, rows)
+        _verify_publication(paths, members, rows)
         if _in_flight(paths, name) or _terminal_projection_current_marker(paths, canonical) != marker:
             return created, 0
-        # 先移投影。中断时 canonical 仍可被既有恢复链补出 response。
-        for _, parts, snapshot, _ in reversed(hot):
-            _remove_verified(paths, parts, snapshot)
+        with _legacy_unlink_permission(rows, unlink_guard) as allowed:
+            if not allowed:
+                return created, 0
+            # 先移投影。中断时 canonical 仍可被既有恢复链补出 response。
+            for _, parts, snapshot, _ in reversed(hot):
+                _remove_verified(paths, parts, snapshot)
     for path in (canonical, response):
         release_moved_lock_sidecar(path)
     retire_gateway_turn_transition(paths, canonical.stem)
@@ -1155,10 +1195,10 @@ def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
             if replace(stored, updated_at=receipt.updated_at) != receipt:
                 raise DataCorruptionError("gateway_terminal_input_replay_conflict")
             raw = previous
-        members = [("input_receipts", raw, time.time_ns())]
-        rows, _ = _publish(paths, name, members, legacy=False, now=time.time(),
+        members = [("input_receipts", name, raw, time.time_ns())]
+        rows, _ = _publish(paths, members, legacy=False, now=time.time(),
                            period=period, max_bytes=max_bytes, deadline=deadline)
-        _verify_publication(paths, name, members, rows)
+        _verify_publication(paths, members, rows)
         if hot is not None:
             _remove_verified(paths, parts, hot)
     release_moved_lock_sidecar(path)
@@ -1178,17 +1218,175 @@ def pack_completed_gateway_terminal(paths: GatewayPaths, request_id: str, *, per
                                  period=period, max_bytes=max_bytes, grace=None)
 
 
+def _seed_terminal_cohort(paths, db, name):
+    from .owner_retention import _aged_archived_terminal
+
+    directory = "requests/terminal"
+    row = db.execute(_ROW, (directory, name)).fetchone()
+    terminal = json.loads(_read_row(paths, row, f"{directory}/{name}"))
+    if _aged_archived_terminal(terminal, name[:-5], float("inf")):
+        with db:
+            db.execute("INSERT OR IGNORE INTO terminal_cohort VALUES(?,?,0)", (name, terminal["completed_at"]))
+
+
+def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now, period, max_bytes, grace,
+                                   unlink_guard, deadline, result, replay):
+    from .durable_commit import TERMINAL_COMMIT_TOKEN
+    from .io import gateway_terminal_references_drained
+    from .owner_retention import (
+        _RECEIPT_MAX_FILE_BYTES,
+        _RECEIPT_MAX_SEGMENT_BYTES,
+        _aged_archived_terminal,
+        _lookup_legacy_sealed_receipt,
+    )
+    from .recovery import (
+        _same_gateway_terminal_outcome,
+        _terminal_projection_current_marker,
+        gateway_terminal_projection_folder,
+    )
+    from .request_client import supports_sealed_chunk_replay
+
+    request_id = name[:-5]
+    canonical = paths.terminal / name
+    response = paths.responses / name
+    # 合包冷静期内，原终态对仍在原位。保留其它成员，直到两份精确原件均已回收。
+    if _in_flight(paths, name) or _present(canonical) or _present(response):
+        return
+    primary, primary_rows = [], []
+    for directory in ("requests/terminal", "responses"):
+        row = db.execute(_ROW, (directory, name)).fetchone()
+        if row is None or row[-1] and now - row[-2] < grace:
+            return
+        primary_rows.append(row)
+        primary.append((directory, name, _read_row(paths, row, f"{directory}/{name}"), None))
+    terminal = json.loads(primary[0][2])
+    if not _aged_archived_terminal(terminal, request_id, before):
+        return
+    marker = _terminal_projection_current_marker(paths, canonical)
+    if (marker is None or marker.get("capability_closeout_pending", False) is not False
+            or marker.get(TERMINAL_COMMIT_TOKEN) != terminal.get(TERMINAL_COMMIT_TOKEN)):
+        return
+    expected = gateway_terminal_projection_folder(paths, terminal["terminal_response"])
+    if marker.get("projection_folder") != expected.name:
+        return
+
+    stream = f"{request_id}.chunks.jsonl"
+    streams = [(directory, stream) for directory in _COHORT_STREAMS if _present(paths.root / directory / stream)]
+    replayable = bool(streams) and supports_sealed_chunk_replay(terminal)
+    # 引用复核以原生命周期证明为前置条件，旧写者尚未退出时保持松散流。
+    drained = replayable and gateway_terminal_references_drained(paths, request_id, terminal)
+    targets = [] if stream_only else [(directory, name) for directory in _COHORT_PROJECTIONS]
+    if drained:
+        targets.extend(streams)
+    removed = []
+    stream_pending = replayable and not drained
+    try:
+        with ExitStack() as held:
+            snapshots, members = [], []
+            for directory, leaf in targets:
+                check_io_deadline(deadline)
+                parts = _key(directory, leaf)
+                path = paths.root.joinpath(*parts)
+                if not _present(path):
+                    continue
+                if leaf == name:
+                    held.enter_context(locked_json_path(path, blocking=False))
+                try:
+                    snapshot = _snapshot(paths, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES)
+                except ManagedFileReadLimitExceeded:
+                    if leaf == name:
+                        raise
+                    stream_pending = True
+                    continue
+                if snapshot is None:
+                    continue
+                if (leaf == name and directory != _COHORT_PROJECTIONS[-1]
+                        and not _same_gateway_terminal_outcome(terminal, json.loads(snapshot.content), paths=paths)):
+                    raise DataCorruptionError("gateway_terminal_cohort_projection_conflict")
+                snapshots.append((parts, snapshot))
+                members.append((directory, leaf, snapshot.content, snapshot.stat.st_mtime_ns))
+            if members:
+                rows, created = _publish(paths, members, legacy=any(row[-1] for row in primary_rows), now=now,
+                                         period=period, max_bytes=max_bytes, deadline=deadline, database=db)
+                result["cohort_packed"] += created
+                if any(row[-1] and now - row[-2] < grace for row in rows):
+                    return
+                _verify_publication(paths, [*primary, *members], [*primary_rows, *rows])
+                if (_in_flight(paths, name) or _present(canonical) or _present(response)
+                        or _terminal_projection_current_marker(paths, canonical) != marker):
+                    return
+                # 1203 的 sealed_v1 客户端只读旧 locator。已在新段的流须由原写口补封并回读后才能移走。
+                uncovered_streams = set()
+                for parts, snapshot in snapshots:
+                    if parts[-1] != stream:
+                        continue
+                    relative = "/".join(parts)
+                    sealed = _lookup_legacy_sealed_receipt(paths, relative, deadline=deadline)
+                    if sealed == snapshot.content:
+                        continue
+                    if sealed is not None:
+                        raise DataCorruptionError("gateway_legacy_chunk_replay_conflict")
+                    uncovered_streams.add(parts)
+                    cost = 2 * len(snapshot.content) + 512  # 含 base64 与回执头的保守上界。
+                    if (replay["bytes"] + cost <= _RECEIPT_MAX_SEGMENT_BYTES
+                            and relative not in replay["pending"].get(request_id, ())):
+                        replay["pending"].setdefault(request_id, []).append(relative)
+                        replay["bytes"] += cost
+                with _legacy_unlink_permission([*primary_rows, *rows], unlink_guard) as allowed:
+                    if not allowed:
+                        return
+                    remove_streams = not drained or gateway_terminal_references_drained(paths, request_id, terminal)
+                    for parts, snapshot in snapshots:
+                        if parts[-1] == stream and (not remove_streams or parts in uncovered_streams):
+                            stream_pending = True
+                            continue
+                        _remove_verified(paths, parts, snapshot)
+                        removed.append(parts)
+                        result["cohort_unlinked"] += 1
+    finally:
+        for parts in removed:
+            release_moved_lock_sidecar(paths.root.joinpath(*parts))
+    retire_gateway_turn_transition(paths, request_id)
+    with db:
+        if stream_pending:
+            db.execute("UPDATE terminal_cohort SET stream_only=1 WHERE name=? AND stream_only=0", (name,))
+        else:
+            db.execute("DELETE FROM terminal_cohort WHERE name=?", (name,))
+
+
+def _publish_cohort_replay(paths, db, pending, *, now, max_entries, deadline):
+    from .owner_retention import _RECEIPT_MAX_SEGMENT_BYTES, _publish_packed_chunk_replay_slice
+
+    bundles = []
+    for request_id, relatives in pending.items():
+        members = []
+        for relative in relatives:
+            check_io_deadline(deadline)
+            directory, name = relative.rsplit("/", 1)
+            if directory not in _COHORT_STREAMS or name != f"{request_id}.chunks.jsonl":
+                raise DataCorruptionError("gateway_legacy_replay_pending_key_invalid")
+            row = db.execute(_ROW, (directory, name)).fetchone()
+            if row is None:
+                raise DataCorruptionError("gateway_legacy_replay_pending_record_missing")
+            members.append((relative, _read_row(paths, row, relative)))
+        bundles.append((request_id, members))
+    return _publish_packed_chunk_replay_slice(paths, bundles, now=now,
+                                              rebuild_budget=(max_entries, _RECEIPT_MAX_SEGMENT_BYTES, deadline))
+
+
 def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = 50 * 1024 * 1024,
                                           unlink_grace_seconds: float,
-                                          now: float | None = None) -> dict:
+                                          now: float | None = None,
+                                          unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None) -> dict:
     """每片保存目录续点。首次发表时间决定宽限期，源文件 mtime 不参与计算。"""
     timestamp = time.time() if now is None else now
     cold_segment_bucket(period, timestamp)
     if min(max_entries, max_ms, max_bytes, unlink_grace_seconds) < 0 or not math.isfinite(unlink_grace_seconds):
         raise ValueError("invalid_gateway_terminal_slice_budget")
     deadline = time.monotonic() + max_ms / 1000
-    result = dict(scanned_entries=0, packed=0, unlinked=0, skipped=0, errors=[], complete=False)
+    result = dict(scanned_entries=0, packed=0, unlinked=0, cohort_packed=0, cohort_unlinked=0, cohort_replay_published=0,
+                  skipped=0, errors=[], complete=False)
     if not max_entries or not max_ms:
         return result
     # 只有成对终态才合并；孤立 response 始终留给原请求恢复链。
@@ -1210,16 +1408,100 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
             cursor = state.get("cursor", {})
             pending = state.get("pending", [])
             finished = state.get("finished", False)
+            cohort_after = state.get("cohort_after", (0, ""))
+            seed_after = state.get("seed_after", "")
+            before = timestamp - _COHORT_RETENTION_SECONDS
+            from .io import gateway_lock_writers_drained
+
+            replay = {"pending": state.get("replay_pending", {}), "bytes": 0}
+            replay_time = state.get("replay_time", timestamp)
+            replay_ready = state.get("replay_ready", [])
+            writers_drained = gateway_lock_writers_drained(paths)
+            if replay["pending"] and writers_drained:
+                try:
+                    result["cohort_replay_published"] = _publish_cohort_replay(
+                        paths, db, replay["pending"], now=replay_time, max_entries=max_entries, deadline=deadline,
+                    )
+                    replay_ready.extend(replay["pending"])
+                    replay["pending"] = {}
+                    replay_time = timestamp
+                except (ValueError, OSError, sqlite3.Error, DataCorruptionError) as exc:
+                    if not isinstance(exc, (BlockingIOError, TimeoutError)):
+                        result["errors"].append({"path": "archive/receipts-index.sqlite3", "reason": str(exc),
+                                                 "error_type": type(exc).__name__})
+            if replay["pending"]:
+                # 既有批次必须保持原边界，直到原回执写口完成重放。
+                from .owner_retention import _RECEIPT_MAX_SEGMENT_BYTES
+
+                replay["bytes"] = _RECEIPT_MAX_SEGMENT_BYTES
+
+            def retire_cohort(name, stream_only):
+                result["scanned_entries"] += 1
+                try:
+                    _key("requests/terminal", name)
+                    with try_gateway_turn_transition(paths, name[:-5]) as acquired:
+                        if acquired:
+                            _retire_terminal_cohort_locked(paths, db, name, stream_only=stream_only, before=before,
+                                                           now=timestamp, period=period, max_bytes=max_bytes,
+                                                           grace=unlink_grace_seconds, unlink_guard=unlink_guard,
+                                                           deadline=deadline, result=result, replay=replay)
+                except (ValueError, TypeError, OSError, sqlite3.Error, DataCorruptionError) as exc:
+                    if isinstance(exc, (BlockingIOError, TimeoutError)):
+                        if time.monotonic() >= deadline:
+                            return False
+                    else:
+                        result["errors"].append({"path": f"requests/terminal/{name}", "reason": str(exc),
+                                                 "error_type": type(exc).__name__})
+                return True
+
+            # 老索引只按原主键补登一页。结束后常规回收只遍历到期待清理键。
+            if seed_after is not None:
+                names = db.execute("SELECT name FROM files WHERE directory='requests/terminal' AND name>? "
+                                   "ORDER BY name LIMIT ?", (seed_after, min(max_entries, 32))).fetchall()
+                for (name,) in names:
+                    if time.monotonic() >= deadline:
+                        break
+                    result["scanned_entries"] += 1
+                    try:
+                        _key("requests/terminal", name)
+                        _seed_terminal_cohort(paths, db, name)
+                    except (ValueError, OSError, DataCorruptionError) as exc:
+                        result["errors"].append({"path": f"requests/terminal/{name}", "reason": str(exc),
+                                                 "error_type": type(exc).__name__})
+                    seed_after = name
+                if not names:
+                    seed_after = None
             while time.monotonic() < deadline and result["scanned_entries"] < max_entries:
+                if replay_ready and writers_drained:
+                    if not retire_cohort(replay_ready[0] + ".json", True):
+                        break
+                    replay_ready.pop(0)
+                    continue
+                if idx >= len(directories):
+                    stream_only = idx - len(directories)
+                    row = None
+                    if not stream_only or writers_drained:
+                        row = db.execute("SELECT completed_at,name FROM terminal_cohort WHERE stream_only=? "
+                                         "AND completed_at<? AND (completed_at,name)>(?,?) "
+                                         "ORDER BY completed_at,name LIMIT 1", (stream_only, before, *cohort_after)).fetchone()
+                    if row is None:
+                        cohort_after = (0, "")
+                        if not stream_only:
+                            idx += 1
+                            continue
+                        idx = 0
+                        result["complete"] = seed_after is None and (not writers_drained or not replay["pending"])
+                        break
+                    _, name = row
+                    if not retire_cohort(name, stream_only):
+                        break
+                    cohort_after = row
+                    continue
                 directory = directories[idx]
                 if not pending:
                     if finished:
                         idx += 1
                         cursor, finished = {}, False
-                        if idx == len(directories):
-                            idx = 0
-                            result["complete"] = True
-                            break
                         continue
                     pending, cursor, finished = directory_page(
                         paths.root, tuple(directory.split("/")), cursor, min(32, max_entries - result["scanned_entries"]),
@@ -1241,7 +1523,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                         operation = _pack_input_locked if idx == 0 else _pack_pair_locked
                         packed, unlinked = operation(paths, name, now=timestamp, period=period,
                                                      max_bytes=max_bytes, grace=unlink_grace_seconds, deadline=deadline,
-                                                     database=db)
+                                                     database=db, unlink_guard=unlink_guard)
                         result["packed"] += packed
                         result["unlinked"] += unlinked
                         result["skipped"] += int(not packed and not unlinked)
@@ -1252,7 +1534,9 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
                     result["skipped"] += 1
                     if not isinstance(exc, (BlockingIOError, TimeoutError)):
                         result["errors"].append({"path": f"{directory}/{name}", "reason": type(exc).__name__})
-            state = dict(directory=idx, cursor=cursor, pending=pending, finished=finished)
+            state = dict(directory=idx, cursor=cursor, pending=pending, finished=finished,
+                         cohort_after=cohort_after, seed_after=seed_after, replay_pending=replay["pending"],
+                         replay_time=replay_time, replay_ready=replay_ready)
             with db:
                 db.execute("INSERT OR REPLACE INTO scan VALUES(1,?)", (json.dumps(state),))
     except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:

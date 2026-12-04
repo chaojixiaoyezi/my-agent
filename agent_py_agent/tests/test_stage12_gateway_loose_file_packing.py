@@ -5,7 +5,7 @@ import json
 import sqlite3
 import threading
 import time
-from contextlib import closing
+from contextlib import closing, contextmanager
 
 import pytest
 
@@ -53,19 +53,31 @@ def _values(paths, key):
     return submitted, response, receipt
 
 
-def _finish(paths, key, *, new):
+def _finish(paths, key, *, new, success=True, sealed_stream=False, settlement_pending=False):
     submitted, response, receipt = _values(paths, key)
+    if sealed_stream:
+        from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
+
+        submitted.update(GatewayAskExecutionOptions(sealed_chunk_replay=True).to_payload())
+        from dataclasses import replace
+
+        receipt = replace(receipt, prepared_request=submitted,
+                          client_input_digest=delivery._prepared_request_digest(submitted),
+                          prepared_payload_digest=delivery._prepared_payload_digest(submitted))
+    if not success:
+        response.update(ok=False, status="failed", error="执行失败", error_code="WORKER_FAILURE")
     name = key + ".json"
     terminal = recovery._terminal_gateway_request_payload(key, submitted, response)
     canonical = paths.terminal / name
+    target = recovery.gateway_terminal_projection_folder(paths, response)
     if new:
-        recovery._commit_gateway_terminal_request(paths, paths.processing / name, paths.done, key, terminal)
+        recovery._commit_gateway_terminal_request(paths, paths.processing / name, target, key, terminal)
     else:
         write_json_file_atomic(canonical, terminal)
-        write_json_file_atomic(paths.done / name, terminal)
+        write_json_file_atomic(target / name, terminal)
     write_json_file_atomic(paths.responses / name, response)
     result = {p.relative_to(paths.root).as_posix(): p.read_bytes() for p in (canonical, paths.responses / name)}
-    recovery.mark_gateway_terminal_projection_complete(paths, key, response, settlement_pending=False)
+    recovery.mark_gateway_terminal_projection_complete(paths, key, response, settlement_pending=settlement_pending)
     receipt_path = delivery.gateway_input_receipt_path(paths, key)
     if new:
         with gateway_turn_transition(paths, key):
@@ -77,11 +89,12 @@ def _finish(paths, key, *, new):
     return result
 
 
-def _pages(paths, now, grace=_WEEK, *, period="day", max_bytes=50 * 1024 * 1024):
+def _pages(paths, now, grace=_WEEK, *, period="day", max_bytes=50 * 1024 * 1024, max_entries=31, unlink_guard=None):
     for _ in range(1000):
-        report = compact_legacy_gateway_terminal_slice(paths, now=now, max_entries=31, max_ms=400, period=period,
-                                                       max_bytes=max_bytes, unlink_grace_seconds=grace)
-        assert report["scanned_entries"] <= 31
+        report = compact_legacy_gateway_terminal_slice(paths, now=now, max_entries=max_entries, max_ms=400,
+                                                       period=period, max_bytes=max_bytes,
+                                                       unlink_grace_seconds=grace, unlink_guard=unlink_guard)
+        assert report["scanned_entries"] <= max_entries
         yield report
         if report["complete"]:
             return
@@ -344,3 +357,165 @@ def test_large_valid_input_fits_default_segment(paths):
         delivery._commit_consumed_input_locked(paths, receipt)
     assert not delivery.gateway_input_receipt_path(paths, receipt.request_id).exists()
     assert delivery.read_gateway_input_receipt(paths, receipt.request_id) == receipt
+
+
+@pytest.mark.parametrize("directory", ["input_receipts", "requests/terminal"])
+def test_legacy_gateway_unlink_rechecks_live_grace_after_publication(paths, directory, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    expected = _finish(paths, "grace-race", new=False)
+    assert _sweep(paths, _NOW) == dict(packed=3, unlinked=0)
+    selected = threading.Event()
+    published = threading.Event()
+    verify = segments._verify_publication
+    mutex = threading.RLock()
+    now = _NOW + 8 * 86400
+    current_grace = _WEEK
+    authorised = []
+
+    def pause(owner, members, rows):
+        verify(owner, members, rows)
+        if members[0][0] == directory:
+            selected.set()
+            assert published.wait(5)
+
+    @contextmanager
+    def guard(packed_at):
+        with mutex:
+            authorised.append(packed_at)
+            yield now - packed_at >= current_grace
+
+    monkeypatch.setattr(segments, "_verify_publication", pause)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        sweep = worker.submit(lambda: list(_pages(paths, now, unlink_guard=guard)))
+        try:
+            assert selected.wait(5)
+            with mutex:
+                current_grace = 30 * 86400
+        finally:
+            published.set()
+        assert all(not report["errors"] for report in sweep.result(timeout=15))
+    assert authorised and set(authorised) == {_NOW}
+    relatives = (["input_receipts/grace-race.json"] if directory == "input_receipts"
+                 else ["requests/terminal/grace-race.json", "responses/grace-race.json"])
+    assert all((paths.root / rel).read_bytes() == expected[rel] for rel in relatives)
+    current_grace = _WEEK
+    assert sum(report["unlinked"] for report in _pages(paths, now, unlink_guard=guard)) == (
+        3 if directory == "input_receipts" else 2
+    )
+    assert all(not (paths.root / rel).exists() for rel in relatives)
+
+
+def test_terminal_segment_cohort_retirement_at_366_days(paths, record_property):
+    from dataclasses import replace
+    from hashlib import sha256
+    from shutil import copytree
+
+    from agent_py_agent.agent.gateway_parts.io import (
+        gateway_lock_retirement_scope,
+        release_moved_lock_sidecar,
+    )
+    from agent_py_agent.agent.gateway_parts.owner_retention import (
+        _lookup_legacy_sealed_receipt,
+        lookup_sealed_receipt,
+    )
+    from agent_py_agent.agent.gateway_parts.progress_reader import open_request_progress
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    cohorts = {}
+    for key, success, sealed_stream in (("done", True, True), ("failed", False, True), ("active", True, True),
+                                        ("ref", True, True), ("legacy-reader", True, False)):
+        _finish(paths, key, new=False, success=success, sealed_stream=sealed_stream)
+        folder = paths.done if success else paths.failed
+        stream = folder / f"{key}.chunks.jsonl"
+        stream.write_bytes(b'{"event":"delta","text":"answer"}\n')
+        cohort = folder / f"{key}.json", recovery._terminal_projection_marker_path(paths, key), stream
+        cohorts[key] = {path: path.read_bytes() for path in cohort}
+    assert _sweep(paths, _NOW, 0) == dict(packed=15, unlinked=15)
+    assert sum(page["cohort_unlinked"] for page in _pages(paths, _NOW + _WEEK - 1)) == 0
+
+    # 回放旧索引已经丢失热主件的状态，原主键续点必须找到所有候选。
+    with closing(sqlite3.connect(paths.receipt_archive / "terminal-segments.sqlite3")) as db, db:
+        db.executescript("DROP TABLE terminal_cohort; DELETE FROM scan; PRAGMA user_version=1;")
+    write_json_file_atomic(paths.processing / "active.json", {"id": "active"})
+    _finish(paths, "unsettled", new=False, settlement_pending=True)
+    unsettled_marker = recovery._terminal_projection_marker_path(paths, "unsettled")
+    active_input = replace(_values(paths, "still-active-input")[2], target_turn_id="ref", state="active_pending")
+    delivery._write_active_turn_ref(paths, active_input)
+    reference = paths.root / "input_receipts" / "by_turn" / sha256(b"ref").hexdigest()
+    ref_file = reference / f"{sha256(active_input.request_id.encode()).hexdigest()}.json"
+    assert ref_file.is_file()
+
+    aged = _NOW + 366 * 86400
+    staged = list(_pages(paths, aged, max_entries=2))
+    assert all(not page["errors"] for page in staged), staged
+    assert sum(page["cohort_packed"] for page in staged) == 8
+    assert sum(page["cohort_unlinked"] for page in staged) == 0
+    assert all(path.is_file() for members in cohorts.values() for path in members)
+    no_drain = list(_pages(paths, aged, grace=0, max_entries=2))
+    assert sum(page["cohort_unlinked"] for page in no_drain) == 8
+    assert all(not page["errors"] for page in no_drain), no_drain
+    assert all(tuple(members)[-1].is_file() for members in cohorts.values())
+    assert all(path.is_file() for path in cohorts["active"])
+    assert unsettled_marker.is_file() and (paths.terminal / "unsettled.json").is_file()
+
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        pages = list(_pages(paths, aged, grace=0, max_entries=2))
+        assert all(not page["errors"] for page in pages), pages
+        assert sum(page["cohort_unlinked"] for page in pages) == 2
+        assert tuple(cohorts["ref"])[-1].is_file()
+        ref_file.unlink()
+        assert release_moved_lock_sidecar(ref_file)
+        assert sum(page["cohort_unlinked"] for page in _pages(paths, aged, grace=0, max_entries=2)) == 1
+        assert all(path.is_file() for path in cohorts["active"])
+        assert tuple(cohorts["legacy-reader"])[-1].is_file()
+
+    retired = {path.relative_to(paths.root).as_posix(): raw for key in ("done", "failed", "ref")
+               for path, raw in cohorts[key].items()}
+    for relative, raw in retired.items():
+        assert not (paths.root / relative).exists()
+        assert lookup_sealed_receipt(paths, relative) == raw
+    for key in ("done", "failed", "ref"):
+        assert recovery._terminal_projection_marker_matches(paths, paths.terminal / f"{key}.json")
+        with open_request_progress(paths, key, strict=True) as replay:
+            assert replay is not None and replay.read() == tuple(cohorts[key].values())[-1]
+        chunk = tuple(cohorts[key])[-1]
+        assert _lookup_legacy_sealed_receipt(paths, chunk.relative_to(paths.root).as_posix(),
+                                            deadline=None) == cohorts[key][chunk]
+    rollback = gateway_paths_from_root(paths.root.parent / "rollback-cohorts")
+    copytree(paths.receipt_archive / "segments", rollback.receipt_archive / "segments")
+    unpacked = unpack_segments_to_legacy(rollback)
+    assert not unpacked["invalid"] and not unpacked["conflicts"]
+    assert all((rollback.root / relative).read_bytes() == raw for relative, raw in retired.items())
+    record_property("aged_cohort_members_retired", len(retired))
+
+
+def test_native_terminal_segment_cohort_retirement_at_366_days(paths):
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.owner_retention import lookup_sealed_receipt
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    assert _sweep(paths, _NOW) == dict(packed=0, unlinked=0)
+    _finish(paths, "native-closed", new=True, sealed_stream=True)
+    assert _hot_files(paths) == []
+    stream = paths.done / "native-closed.chunks.jsonl"
+    stream.write_bytes(b'{"event":"delta","text":"answer"}\n')
+    members = paths.done / "native-closed.json", recovery._terminal_projection_marker_path(paths, "native-closed"), stream
+    expected = {path: path.read_bytes() for path in members}
+    assert sum(page["cohort_unlinked"] for page in _pages(paths, _NOW + _WEEK - 1)) == 0
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        pages = list(_pages(paths, _NOW + 366 * 86400))
+    assert all(not page["errors"] for page in pages), pages
+    assert sum(page["cohort_unlinked"] for page in pages) == 3
+    assert sum(page["cohort_replay_published"] for page in pages) == 1
+    for path, original in expected.items():
+        assert not path.exists()
+        assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == original

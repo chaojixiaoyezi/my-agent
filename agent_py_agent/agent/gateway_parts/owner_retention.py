@@ -1087,10 +1087,19 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None):
 
 def _packed_terminal_bytes(paths, relative, deadline):
     directory, _, name = relative.rpartition("/")
-    if directory not in ("responses", "requests/terminal") or not name.endswith(".json"):
+    from .runtime_file_retention import (
+        is_gateway_terminal_segment_key,
+        lookup_gateway_terminal_segment,
+    )
+
+    if directory == "input_receipts" or not is_gateway_terminal_segment_key(directory, name):
         return None
-    from .runtime_file_retention import lookup_gateway_terminal_segment
     return lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+
+
+def _lookup_legacy_sealed_receipt(paths, relative, *, deadline):
+    row = _sealed_receipt_row(paths, relative, deadline=deadline)
+    return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
 
 def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None) -> bytes | None:
@@ -1214,6 +1223,7 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
         retire_gateway_turn_transition,
         try_gateway_turn_transition,
     )
+    from .runtime_file_retention import lookup_gateway_terminal_segment
 
     result = {'scanned_entries': 0, 'retired_locks': 0, 'retired_chunks': 0, 'complete': False,
               'resume_after': resume_after, 'errors': []}
@@ -1268,7 +1278,8 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
             # 已从归档验证终态才打开回放门；T已退役时只使用固定回放门。
             with try_gateway_turn_transition(paths, request_id) as acquired:
                 if acquired and lookup_sealed_receipt(paths, relative, no_repair=True, deadline=deadline) == raw:
-                    result['retired_chunks'] += _remove_reconciled_archived_chunks(paths, request_id, row, chunks)
+                    if lookup_gateway_terminal_segment(paths, 'requests/terminal', filename, deadline=deadline) is None:
+                        result['retired_chunks'] += _remove_reconciled_archived_chunks(paths, request_id, row, chunks)
             result['resume_after'] = relative
         if len(entries) <= max_entries:
             result.update(complete=True, resume_after='')
@@ -1807,7 +1818,8 @@ def _recover_planned_receipt_rows(paths, existing, intent, source_proof):
     return rows
 
 
-def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_time=None, certify_locator=False):
+def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_time=None, certify_locator=False,
+                             rebuild_budget=None):
     manifest_path = paths.root / 'archive' / 'receipts-manifest.json'
     manifest = _read_receipt_manifest(paths) or {'schema_generation': 1, 'next_seq': 1, 'segment_count': 0}
     sequence = manifest['next_seq']
@@ -1868,7 +1880,7 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
     witnessed = certify_locator or partition_time is not None or 'partition_ranges' in manifest
     # 旧平铺首段仍先发表 manifest。首次索引直接物化本栈已核的准确行，不重扫刚写完的段。
     first_flat = not witnessed and sequence == 1
-    connection = None if first_flat else _receipt_index(paths, writable=True)
+    connection = None if first_flat else _receipt_index(paths, writable=True, rebuild_budget=rebuild_budget)
     try:
         if recovering and connection is not None and any(_receipt_locator_row(connection, relative) is not None
                                                          for relative, *_ in index_rows):
@@ -1890,6 +1902,32 @@ def _publish_receipt_segment(paths, bundles, source_proof=None, *, partition_tim
             connection.close()
     # 只保留最后一份固定位置的发表意图。manifest 前移后旧意图自然失效，下次发表原子替换。
     return _receipt_archive_generation(paths), segment, _snapshot_generation(published), index_rows
+
+
+def _publish_packed_chunk_replay_slice(paths, bundles, *, now, rebuild_budget):
+    """使用既有回执写口给只懂 sealed_v1 定位器的客户端保留回放。"""
+    anchor = paths.root / 'archive' / 'receipts-maintenance'
+    deadline = rebuild_budget[2]
+    with locked_json_path(anchor, blocking=False), ExitStack() as held:
+        locator = None
+        if os.path.lexists(anchor.parent / 'receipts-manifest.json'):
+            locator = held.enter_context(closing(_receipt_index(paths, writable=True, rebuild_budget=rebuild_budget)))
+        pending = []
+        for request_id, members in bundles:
+            missing = []
+            for relative, raw in members:
+                check_io_deadline(deadline)
+                row = _receipt_locator_row(locator, relative) if locator is not None else None
+                sealed = _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
+                if sealed is None:
+                    missing.append((relative, raw))
+            if missing:
+                pending.append((request_id, missing))
+        if not pending:
+            return 0
+        check_io_deadline(deadline)
+        published = _publish_receipt_segment(paths, pending, partition_time=now, rebuild_budget=rebuild_budget)
+        return len(published[3])
 
 
 def _receipt_archive_generation(paths):

@@ -1518,8 +1518,8 @@ def _terminal_projection_file_stamp(path: Path) -> dict[str, int]:
         stat = path.stat()
     except FileNotFoundError:
         from .runtime_file_retention import lookup_gateway_terminal_segment
-        if path.parent.name == "terminal" and path.parent.parent.name == "requests":
-            root, directory = path.parent.parent.parent, "requests/terminal"
+        if path.parent.name in ("terminal", "done", "failed") and path.parent.parent.name == "requests":
+            root, directory = path.parent.parent.parent, f"requests/{path.parent.name}"
         elif path.parent.name == "responses":
             root, directory = path.parent.parent, "responses"
         else:
