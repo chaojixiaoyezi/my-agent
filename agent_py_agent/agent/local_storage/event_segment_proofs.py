@@ -914,13 +914,13 @@ def _record_legacy_segment_error(result: dict, code: str, name: str, error: Exce
 
 
 # 函数用途: 从已有 stat 结果生成固定文件身份元组，排除只读访问造成的 atime 变化。
-def _legacy_segment_stamp_from_info(info: os.stat_result) -> tuple[int, ...]:
+def event_segment_snapshot_stamp(info: os.stat_result) -> tuple[int, ...]:
     return (info.st_dev, info.st_ino, info.st_mode, info.st_nlink, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
 
 
 # 函数用途: 固定尾窗读取所使用的文件身份，排除只读访问造成的 atime 变化。
 def _legacy_segment_stamp(path: Path) -> tuple[int, ...]:
-    return _legacy_segment_stamp_from_info(path.lstat())
+    return event_segment_snapshot_stamp(path.lstat())
 
 
 # LLM: Q-22：按持久化游标轮转候选顺序；先续扫未完成段，再推进 after 之后的新段，最后重验未解决失败项。
@@ -1073,7 +1073,7 @@ def expire_legacy_event_segments_without_db(
         observed = None
         try:
             info, _file_id = segment_file_identity(path)
-            observed = _legacy_segment_stamp_from_info(info)
+            observed = event_segment_snapshot_stamp(info)
             # Q-16：段尾在窗口内即可保留；段尾已过期还不够，要在余量内续扫整段证明全部早于窗口。
             age_state, scanned = segment_tail_precheck(path, info, remaining, age_before, resuming=seg_cursor is not None)
             result["scanned_bytes"] += scanned

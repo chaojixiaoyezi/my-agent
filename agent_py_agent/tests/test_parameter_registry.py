@@ -491,15 +491,20 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 188}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 190}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 163
+    assert len(DEPLOYMENT_ONLY_KEYS) == 165
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 434
+    assert len(registry) == 436
     assert "tool_catalog_include_examples" not in parameter_registry()
     overlap = registry["scheduler_interval_overlap_policy"]
     assert (overlap.default, overlap.range, overlap.tier) == ("backlog", "backlog|skip|coalesce", "deployment")
     assert not overlap.writable
+    assert registry["cold_segment_period"].range == "day|week"
+    assert registry["cold_segment_max_bytes"].default == 50 * 1024 * 1024
+    for key in ("cold_segment_period", "cold_segment_max_bytes"):
+        assert registry[key].category == "存储维护"
+        assert not registry[key].writable
     # #203 新 owner 网络默认模板只由管理员接口维护：部署层、边界、不可写，管理员文档现读即生效。
     for key in ("new_owner_network_template_external", "new_owner_network_template_external_group",
                 "new_owner_network_template_local"):

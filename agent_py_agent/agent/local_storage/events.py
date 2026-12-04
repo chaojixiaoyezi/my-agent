@@ -15,6 +15,7 @@ import sqlite3
 import threading
 import time
 import uuid
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
@@ -25,7 +26,12 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import ensure_private_dir
-from ..contracts.storage_lane_budget import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_ENTRIES
+from ..contracts.storage_lane_budget import (
+    STORAGE_LANE_SLICE_BYTES,
+    STORAGE_LANE_SLICE_ENTRIES,
+    Period,
+    cold_segment_bucket,
+)
 from ..memory_archive._storage_dates import _coerce_datetime, _date_key
 from .diagnostics import local_store_stage
 from .models import LocalStoreEvent, LocalTimelineItem
@@ -187,26 +193,35 @@ def _next_event_segment_target_unlocked(
     return _segment_target_path(segment_dir, day, hi)
 
 
-def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
-    """调用方必须持原 events_path 的 JSONL 锁；只 rename，禁止重写或截断流水。"""
+def _event_bucket(period: Period, day: str) -> str:
+    if period == "day":
+        return day
+    return cold_segment_bucket(period, datetime.fromisoformat(day).replace(tzinfo=UTC).timestamp())
+
+
+def rotate_event_jsonl_if_due_unlocked(
+    events_path: Path, *, period: Period = "day", max_bytes: int | None = None,
+) -> Path | None:
+    """持原 JSONL 锁按 UTC 日或周封存，保留原文件名格式和字节偏移。"""
     global _event_first_day_cache
     try:
         info = events_path.stat()
     except FileNotFoundError:
         return None
-    if info.st_size < STORAGE_LANE_SLICE_BYTES:
+    size_due = info.st_size >= (max_bytes or EVENT_JSONL_SAME_DAY_ROTATE_BYTES)
+    if not size_due and info.st_size < STORAGE_LANE_SLICE_BYTES:
         return None
     identity = (info.st_dev, info.st_ino)
-    same_day_due = info.st_size >= EVENT_JSONL_SAME_DAY_ROTATE_BYTES
     # 行日期键由 _date_key 生成（数值时间按 UTC），"今天"必须同一口径；混用本地日期会在本地日与
     #   UTC 日不同的时段把同日活动流当作跨日，在 8 MiB 处提前封存。
     today = _date_key(time.time())
     with _EVENT_FIRST_DAY_CACHE_LOCK:
         first_day = _event_first_day_cache.get(identity)
-    if not same_day_due and first_day == today:
+    today_bucket = _event_bucket(period, today)
+    if not size_due and first_day is not None and _event_bucket(period, first_day) == today_bucket:
         return None
     with events_path.open("rb") as handle:
-        if not same_day_due:
+        if not size_due:
             if first_day is None:
                 first_line = handle.readline(64 * 1024)
                 first_day = _event_line_day(first_line) if first_line.endswith(b"\n") else None
@@ -214,7 +229,7 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
                     return None
                 with _EVENT_FIRST_DAY_CACHE_LOCK:
                     _event_first_day_cache = {identity: first_day}
-            if first_day == today:
+            if _event_bucket(period, first_day) == today_bucket:
                 return None
             tail_line = _tail_complete_line(handle, info.st_size)
             last_day = _event_line_day(tail_line) if tail_line is not None else None
@@ -230,8 +245,9 @@ def rotate_event_jsonl_if_due_unlocked(events_path: Path) -> Path | None:
                 last_day = today
     segment_dir = event_segments_dir(events_path)
     ensure_private_dir(segment_dir)
+    # 文件名仍使用源记录实际末日。旧版和现有按龄证明沿同一日期口径读取。
     target = _next_event_segment_target_unlocked(
-        segment_dir, last_day, allow_unbounded=same_day_due,
+        segment_dir, last_day, allow_unbounded=size_due,
     )
     if target is None:
         return None
@@ -359,7 +375,9 @@ class LocalStoreEventMixin:
             if append_records is None:
                 # 保持 SQL 写事务在先、JSONL 锁在后；封存和追加共用原锁，不能嵌套自取锁。
                 with locked_json_path(self.events_path):
-                    sealed = rotate_event_jsonl_if_due_unlocked(self.events_path)
+                    sealed = rotate_event_jsonl_if_due_unlocked(
+                        self.events_path, **getattr(self, "_event_rotation_options", {}),
+                    )
                     if sealed is not None:
                         # S2-1：仍在原锁内、追加之前，给刚封存的段写 manifest。
                         write_event_segment_manifest_unlocked(sealed, getattr(self, "_events_db_identity", ""))

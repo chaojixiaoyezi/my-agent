@@ -68,6 +68,8 @@ def build_owner_local_store(config: object, paths: dict[str, object] | RuntimePa
         files_dir=paths["local_store_files_dir"],
         events_path=paths["local_store_events_path"],
         scan_slice_ms=raw_slice_ms,
+        event_segment_period=getattr(config, "cold_segment_period", "day"),
+        event_segment_max_bytes=getattr(config, "cold_segment_max_bytes", None),
         _managed_owner_root=managed_owner_root,
     )
 

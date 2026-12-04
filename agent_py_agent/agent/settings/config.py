@@ -918,6 +918,16 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "host_capacity": True,
         },
     )
+    cold_segment_period: str = field(
+        default="day",
+        kw_only=True,
+        metadata={"choices": ("day", "week"), "deployment": True, "model_read_only": True},
+    )
+    cold_segment_max_bytes: int = field(
+        default=50 * 1024 * 1024,
+        kw_only=True,
+        metadata={"bounds": (0, None), "unit": "字节", "deployment": True, "model_read_only": True},
+    )
     storage_migration_cpu_budget_percent: int = field(
         default=25,
         metadata={

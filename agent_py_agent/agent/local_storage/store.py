@@ -8,6 +8,7 @@ from __future__ import annotations
 from pathlib import Path
 from threading import local
 
+from ..contracts.storage_lane_budget import Period
 from ..task_registry import TaskRegistry
 from .control_plane import LocalStoreControlPlaneMixin
 from .control_plane_panel import LocalStoreSharedProgressPanelMixin
@@ -48,12 +49,23 @@ class LocalStore(
         events_path: str | Path | None = None,
         enable_fts: bool = True,
         scan_slice_ms: int = 25,
+        event_segment_period: Period = "day",
+        event_segment_max_bytes: int | None = None,
         _managed_owner_root: str | Path | None = None,
     ):
         self.db_path = Path(db_path)
         self.root = self.db_path.parent
         self.files_dir = Path(files_dir) if files_dir is not None else self.root / "files"
         self.events_path = Path(events_path) if events_path is not None else self.root / "events.jsonl"
+        if event_segment_period not in ("day", "week"):
+            raise ValueError("EVENT_SEGMENT_PERIOD_INVALID: use day or week")
+        if event_segment_max_bytes is not None and (
+            type(event_segment_max_bytes) is not int or event_segment_max_bytes < 0
+        ):
+            raise ValueError("EVENT_SEGMENT_LIMIT_INVALID: use a nonnegative byte limit")
+        self._event_rotation_options = {}
+        if event_segment_period == "week" or event_segment_max_bytes:
+            self._event_rotation_options = {"period": event_segment_period, "max_bytes": event_segment_max_bytes}
         self.enable_fts = enable_fts
         self.scan_slice_ms = normalize_scan_slice_ms(scan_slice_ms)
         self._fts_available = False
