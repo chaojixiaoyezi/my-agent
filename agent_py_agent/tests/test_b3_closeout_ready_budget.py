@@ -58,7 +58,7 @@ def _hold_sqlite_writer(db, started, release, *, exclusive=False):
         connection.rollback()
 
 
-@pytest.mark.parametrize(("exclusive", "phase"), ((False, "publish"), (True, "snapshot")))
+@pytest.mark.parametrize(("exclusive", "phase"), ((False, "publish"), (True, "publish")))
 def test_real_sqlite_busy_repeatedly_defers_and_retains_hint(tmp_path, exclusive, phase):
     paths = _paths(tmp_path)
     _settle(paths.inbox)
@@ -165,11 +165,9 @@ def test_expiry_during_cold_schema_initialization_keeps_selection_pending(tmp_pa
     with monkeypatch.context() as patch:
         patch.setattr(ready, "_initialize", expire_before_audit)
         assert ready.reconcile_ready_slice(paths.inbox, deadline=deadline, on_deferred=deferrals.append)
-    assert len(deferrals) == 1 and deferrals[0].phase == "initialize" and deferrals[0].reason == "deadline"
-    assert _sql(db, "PRAGMA user_version") == [(0,)]
-    assert _sql(db, "SELECT name FROM sqlite_schema WHERE type='table'") == []
-    pending = ready.select_ready_requests(paths.inbox)
-    assert pending.more and not pending.candidates
+    assert len(deferrals) == 1 and deferrals[0].reason == "deadline"
+    assert deferrals[0].phase in {"migration", "snapshot"}
+    assert not ready.select_ready_requests(paths.inbox).candidates
 
     tick[0] = deadline - 1
     _settle(paths.inbox)

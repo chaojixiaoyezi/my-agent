@@ -30,14 +30,16 @@ def test_recovery_read_cold_root_and_writer_gate(tmp_path):
 
     version = index.begin("receipt", "original")
     with ThreadPoolExecutor(1) as pool, locked_json_path(index.path):
-        visible = {p: (p.stat().st_mode, p.stat().st_mtime_ns, p.read_bytes())
-                   for p in index.path.parent.iterdir()}
+        # WAL 读者会更新 SQLite 在共享内存中维护的读标记。
+        shm_path = index.path.with_name(index.path.name + "-shm")
+        modes = {p: p.stat().st_mode for p in index.path.parent.iterdir()}
+        contents = {p: (p.stat().st_mtime_ns, p.read_bytes()) for p in modes if p != shm_path}
         reader = recovery.RecoveryPendingIndex(root)
         assert pool.submit(reader.page, "receipt").result(timeout=1) == (("original", version),)
         assert pool.submit(reader.caught_up, "receipt").result(timeout=1) is False
-        assert set(index.path.parent.iterdir()) == set(visible)
-        for path, expected in visible.items():
-            assert (path.stat().st_mode, path.stat().st_mtime_ns, path.read_bytes()) == expected
+        assert {p: p.stat().st_mode for p in index.path.parent.iterdir()} == modes
+        for path, expected in contents.items():
+            assert (path.stat().st_mtime_ns, path.read_bytes()) == expected
 
 
 @pytest.mark.parametrize("exclusive", [False, True], ids=["reserved", "exclusive"])
