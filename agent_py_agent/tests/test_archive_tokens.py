@@ -7,10 +7,13 @@ from __future__ import annotations
 import json
 import math
 import sqlite3
+import subprocess
+import sys
 import threading
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from pathlib import Path
+from types import ModuleType
 from unittest.mock import MagicMock, patch
 
 import pytest
@@ -155,13 +158,175 @@ class TestAppendSessionTokenUsage:
         assert result["turn_total"] == 3500000
 
 
-@pytest.fixture(params=["local/main", "feishu/tenant/user"], ids=["tui", "feishu"])
+@pytest.fixture(params=["local/main", "providers/feishu/users/ou_token_ledger"], ids=["tui", "feishu"])
 def token_owner(tmp_path, request):
-    return tmp_path / "owners" / request.param
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        owner_identity_from_owner_id,
+        resolve_owner_home,
+    )
+
+    return resolve_owner_home(tmp_path, owner_identity_from_owner_id(request.param)).home_dir
+
+
+# 与 ab49748e1 原件逐字对照。CI 浅克隆缺少该对象时仍执行原函数。
+_TOKENS_1203_USAGE = '''\
+@dataclass(frozen=True)
+class TurnTokenUsage:
+    """Bundle for append_session_token_usage keyword parameters."""
+
+    session_id: str
+    turn_id: str
+    input_tokens: int
+    output_tokens: int
+    tool_tokens: int
+    created_at: str
+'''
+_TOKENS_1203_APPEND = '''\
+def token_ledger_dir(root: str | Path) -> Path:
+
+    return Path(root) / "memory_archive" / "tokens"
+
+
+def append_session_token_usage(
+    root: str | Path,
+    *,
+    usage: TurnTokenUsage,
+) -> dict[str, Any]:
+
+    path = token_ledger_dir(root) / f"{usage.session_id}.json"
+    if path.exists():
+        try:
+            payload = json.loads(path.read_text(encoding="utf-8"))
+        except json.JSONDecodeError:
+            payload = {}
+    else:
+        payload = {}
+    turns = payload.get("turns", [])
+    if not isinstance(turns, list):
+        turns = []
+    turn_total = max(0, int(usage.input_tokens)) + max(0, int(usage.output_tokens)) + max(0, int(usage.tool_tokens))
+    turns.append(
+        {
+            "turn_id": str(usage.turn_id),
+            "created_at": str(usage.created_at),
+            "input_tokens": max(0, int(usage.input_tokens)),
+            "output_tokens": max(0, int(usage.output_tokens)),
+            "tool_tokens": max(0, int(usage.tool_tokens)),
+            "turn_total": turn_total,
+        }
+    )
+    cumulative = sum(int(item.get("turn_total", 0) or 0) for item in turns)
+    written = {
+        "session_id": str(usage.session_id),
+        "turn_count": len(turns),
+        "cumulative_tokens": cumulative,
+        "turns": turns,
+    }
+    # LLM: 会话 token 账本属会话数据，落盘走私有原子写（0600/0700）；输出字节与原实现一致（无尾换行）。
+    write_private_text_file_atomic(path, json.dumps(written, ensure_ascii=False, indent=2, sort_keys=True))
+    return {
+        "path": str(path),
+        "session_id": str(usage.session_id),
+        "turn_id": str(usage.turn_id),
+        "turn_total": turn_total,
+        "cumulative_tokens": cumulative,
+        "turn_count": len(turns),
+    }
+'''
+_TOKENS_1203_IMPORTS = """\
+from __future__ import annotations
+
+import json
+from dataclasses import dataclass
+from pathlib import Path
+from typing import Any
+
+from ..common.json_io import write_private_text_file_atomic
+"""
+
+
+@pytest.fixture(scope="module")
+def tokens_1203():
+    revision = "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e"
+    source_path = f"{revision}:agent_py_agent/agent/memory_archive/tokens.py"
+    repo = Path(__file__).resolve().parents[2]
+    result = subprocess.run(["git", "show", source_path], cwd=repo, capture_output=True, text=True, check=False)
+    if result.returncode == 0:
+        source = result.stdout
+        assert _TOKENS_1203_USAGE in source
+        assert _TOKENS_1203_APPEND in source
+        source_lines = set(source.splitlines())
+        assert all(line in source_lines for line in _TOKENS_1203_IMPORTS.splitlines() if line)
+    else:
+        shallow = subprocess.check_output(["git", "rev-parse", "--is-shallow-repository"], cwd=repo, text=True)
+        if shallow.strip() != "true":
+            result.check_returncode()
+        source = "\n\n".join((_TOKENS_1203_IMPORTS, _TOKENS_1203_USAGE, _TOKENS_1203_APPEND))
+    module = ModuleType("agent_py_agent.agent.memory_archive._tokens_1203")
+    module.__package__ = "agent_py_agent.agent.memory_archive"
+    with pytest.MonkeyPatch.context() as modules:
+        modules.setitem(sys.modules, module.__name__, module)
+        exec(compile(source, source_path, "exec"), vars(module))
+    return module
+
+
+@pytest.mark.parametrize(
+    ("original_v1_view", "expected_1203_total"), [(False, 1000), (True, 700)],
+    ids=["carry-view", "original-v1-view"],
+)
+def test_token_ledger_round_trip_through_1203(token_owner, tokens_1203, original_v1_view, expected_1203_total):
+    from agent_py_agent.agent.memory_archive import tokens
+
+    session_id = "session"
+    expected_ids = ["t1", "t2", "t3", "t4", "t5"]
+    for ordinal in range(1, 4):
+        receipt = tokens.append_session_token_usage(token_owner, usage=tokens.TurnTokenUsage(
+            session_id, f"t{ordinal}", ordinal * 100, 0, 0, f"2026-12-04T10:0{ordinal}:00Z",
+        ))
+    assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (3, 600)
+    path = Path(receipt["path"])
+    projection = json.loads(path.read_text(encoding="utf-8"))
+    carry, latest = projection["turns"]
+    assert carry["turn_id"] == "__sqlite_carry__"
+    assert carry["synthetic_carry"] is True
+    assert (carry["turn_total"], latest["turn_id"]) == (300, "t3")
+    if original_v1_view:
+        # e7b3bf0e8 的 v1 读视图只发布末轮，尚未发布合成进位或新版标记。
+        path.write_text(json.dumps({
+            "session_id": session_id, "turn_count": 3, "cumulative_tokens": 600,
+            "created_at": latest["created_at"], "turns": [latest],
+        }), encoding="utf-8")
+    old_receipt = tokens_1203.append_session_token_usage(token_owner, usage=tokens_1203.TurnTokenUsage(
+        session_id, "t4", 400, 0, 0, "2026-12-04T10:04:00Z",
+    ))
+    assert old_receipt["path"] == str(path)
+    assert old_receipt["cumulative_tokens"] == expected_1203_total
+    old_bytes = path.read_bytes()
+    before_append = tokens.materialize_session_token_ledger_json(token_owner, session_id)
+    assert (before_append["turn_count"], before_append["cumulative_tokens"]) == (4, 1000)
+    assert [turn["turn_id"] for turn in before_append["turns"]] == expected_ids[:4]
+    assert path.read_bytes() == old_bytes
+    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as db:
+        assert db.execute("SELECT turn_id FROM token_turns WHERE turn_id = 't4'").fetchone() is None
+
+    fifth_turn = tokens.TurnTokenUsage(session_id, "t5", 500, 0, 0, "2026-12-04T10:05:00Z")
+    receipt = tokens.append_session_token_usage(token_owner, usage=fifth_turn)
+    assert (receipt["turn_count"], receipt["cumulative_tokens"]) == (5, 1500)
+    assert tokens.append_session_token_usage(token_owner, usage=fifth_turn) == receipt
+    with closing(sqlite3.connect(path.with_suffix(".sqlite3"))) as db:
+        assert db.execute("SELECT turn_id FROM token_turns ORDER BY ordinal").fetchall() == [
+            (turn_id,) for turn_id in expected_ids
+        ]
+    view_before_read = path.read_bytes()
+    full_ledger = tokens.materialize_session_token_ledger_json(token_owner, session_id)
+    assert (full_ledger["turn_count"], full_ledger["cumulative_tokens"]) == (5, 1500)
+    assert [(turn["turn_id"], turn["turn_total"]) for turn in full_ledger["turns"]] == list(zip(
+        expected_ids, [100, 200, 300, 400, 500], strict=True,
+    ))
+    assert path.read_bytes() == view_before_read
 
 
 def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
-    from agent_py_agent.agent.common import nofollow_fs
     from agent_py_agent.agent.memory_archive import tokens
     from agent_py_agent.agent.memory_archive.compact import _token_summary
 
@@ -185,12 +350,13 @@ def test_legacy_ledger_migrates_and_remains_readable(token_owner, monkeypatch):
     assert summary["turn_count"] == 3
     assert summary["cumulative_tokens"] == 89
     assert summary["latest"][0]["created_at"] == "2026-12-03T11:00:00Z"
-    assert len(json.loads(path.read_text(encoding="utf-8"))["turns"]) == 1
+    projection = json.loads(path.read_text(encoding="utf-8"))
+    assert [turn["turn_total"] for turn in projection["turns"]] == [74, 15]
 
     def reject_legacy_read(*args, **kwargs):
         pytest.fail("已迁移的旧账不得再次全量读取")
 
-    monkeypatch.setattr(nofollow_fs, "read_text_beneath", reject_legacy_read)
+    monkeypatch.setattr(tokens, "_missing_token_turns", reject_legacy_read)
     retry = tokens.TurnTokenUsage("session", "previous", 80, 0, 0, "2026-12-03T12:00:00Z")
     receipt = tokens.append_session_token_usage(token_owner, usage=retry)
     assert (receipt["turn_total"], receipt["turn_count"], receipt["cumulative_tokens"]) == (31, 3, 89)

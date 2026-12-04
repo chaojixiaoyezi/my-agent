@@ -23,7 +23,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts import hang_diagnostics
 from agent_py_agent.agent.gateway_parts import loop_health as health_module
 from agent_py_agent.agent.gateway_parts import request_worker as rw
-from agent_py_agent.agent.gateway_parts.io import write_gateway_request
+from agent_py_agent.agent.gateway_parts.io import gateway_queue_stats, write_gateway_request
 from agent_py_agent.agent.gateway_parts.loop_health import GatewayLoopHealth, loop_health
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
 from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
@@ -453,7 +453,9 @@ def test_dispatcher_stall_heartbeat_boundaries(tmp_path, monkeypatch, started, f
     clock[0] = 10000 if (started, finished, pending) == (100, 110, 0) else 1000
     for index in range(pending):
         _enqueue(paths, f"pending-{index}", "u")
-    gateway_loops._write_gateway_heartbeat(paths, agent, status="running", pid=os.getpid())
+    gateway_loops._write_gateway_heartbeat(
+        paths, agent, status="running", pid=os.getpid(), queue_stats=gateway_queue_stats(paths),
+    )
     heartbeat = json.loads(paths.heartbeat.read_text(encoding="utf-8"))
     assert heartbeat.get("dispatcher_stalled") is bool(reason)
     assert heartbeat["dispatcher_state"] == ("stalled" if reason else "running")
@@ -649,7 +651,7 @@ def test_loop_health_error_records_are_redacted() -> None:
 
 def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_path, monkeypatch, fresh_admission):
     from agent_py_agent.agent.gateway_parts import request_ready_index
-    from agent_py_agent.agent.gateway_parts.io import read_json_file
+    from agent_py_agent.agent.gateway_parts.io import gateway_turn_transition, read_json_file
 
     paths = _paths(tmp_path)
     ensure_gateway_folders(paths)
@@ -662,16 +664,20 @@ def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_
         monkeypatch.setattr(dispatcher, step, lambda: 600.0)
     lanes = dispatcher.maintenance_lanes = gateway_loops._DispatcherMaintenanceLanes(dispatcher)
     entered, release, claim_done = threading.Event(), threading.Event(), threading.Event()
+    start_claim = threading.Event()
     directory_page = request_ready_index.directory_page
 
     def hold_legacy_page(directory, cookie, *, limit):
-        entered.set()
-        assert release.wait(10)
+        # 前台的有界原件补核也读目录页，屏障只停后台发布者。
+        if threading.current_thread().name == "gateway-lane-ready-index":
+            entered.set()
+            assert release.wait(10)
         return directory_page(directory, cookie, limit=limit)
 
     monkeypatch.setattr(request_ready_index, "directory_page", hold_legacy_page)
 
     def claim_published():
+        assert start_claim.wait(10)
         dispatcher.tick()
         claim_done.set()
 
@@ -680,11 +686,25 @@ def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_
     try:
         assert entered.wait(5)
         consumer.start()
-        assert claim_done.wait(5), "持有后台旧目录页的线程不能阻塞已发布请求的领取"
+        # 允许前台发现旧请求，同时用真实单请求锁让它在后台发布前留在 inbox。
+        with gateway_turn_transition(paths, "legacy-unindexed"):
+            start_claim.set()
+            assert claim_done.wait(5), "持有后台旧目录页的线程不能阻塞已发布请求的领取"
         assert claims == ["already-published"]
         assert (paths.processing / "already-published.json").exists()
         assert read_json_file(paths.inbox / "legacy-unindexed.json")["id"] == "legacy-unindexed"
         release.set()
+
+        assert dispatcher._scan_gate._ready_index_changed.wait(5), "旧入口发布后应唤醒派发"
+
+        def legacy_is_published():
+            try:
+                page = request_ready_index.select_ready_requests(paths.inbox)
+            except BlockingIOError:
+                return False
+            return any(path.name == "legacy-unindexed.json" for path, _ in page.candidates)
+
+        _wait_until(legacy_is_published, "旧请求已进入后台就绪索引")
 
         def advance_legacy():
             dispatcher.tick()
@@ -694,6 +714,7 @@ def test_native_ready_claim_overlaps_held_legacy_writer_and_wakes_on_repair(tmp_
         assert claims == ["already-published", "legacy-unindexed"]
     finally:
         release.set()
+        start_claim.set()
         if consumer.ident is not None:
             consumer.join(5)
         lanes.stop(5)
