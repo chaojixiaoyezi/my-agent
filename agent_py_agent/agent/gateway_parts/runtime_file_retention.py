@@ -1278,6 +1278,7 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
     targets = [] if stream_only else [(directory, name) for directory in _COHORT_PROJECTIONS]
     if drained:
         targets.extend(streams)
+    projection_limit = min(max_bytes or _MAX_BODY, _MAX_BODY)
     removed = []
     stream_pending = replayable and not drained
     try:
@@ -1289,18 +1290,22 @@ def _retire_terminal_cohort_locked(paths, db, name, *, stream_only, before, now,
                 path = paths.root.joinpath(*parts)
                 if not _present(path):
                     continue
-                if leaf == name:
+                is_projection = leaf == name
+                if is_projection:
                     held.enter_context(locked_json_path(path, blocking=False))
+                source_limit = projection_limit if is_projection else _RECEIPT_MAX_FILE_BYTES
                 try:
-                    snapshot = _snapshot(paths, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES)
+                    snapshot = _snapshot(paths, parts, max_bytes=source_limit)
                 except ManagedFileReadLimitExceeded:
-                    if leaf == name:
+                    if is_projection:
                         raise
-                    stream_pending = True
+                    # 1203 的同路径回放一次只读一份完整正文，硬限 1 MiB。超限流保留原路径，
+                    # 不进入旧定位器，也不阻止其余关联件回收或让已排空请求无限重试。
+                    result["cohort_streams_retained_for_legacy_limit"] += 1
                     continue
                 if snapshot is None:
                     continue
-                if (leaf == name and directory != _COHORT_PROJECTIONS[-1]
+                if (is_projection and directory != _COHORT_PROJECTIONS[-1]
                         and not _same_gateway_terminal_outcome(terminal, json.loads(snapshot.content), paths=paths)):
                     raise DataCorruptionError("gateway_terminal_cohort_projection_conflict")
                 snapshots.append((parts, snapshot))
@@ -1386,7 +1391,7 @@ def compact_legacy_gateway_terminal_slice(paths: GatewayPaths, *, max_entries: i
         raise ValueError("invalid_gateway_terminal_slice_budget")
     deadline = time.monotonic() + max_ms / 1000
     result = dict(scanned_entries=0, packed=0, unlinked=0, cohort_packed=0, cohort_unlinked=0, cohort_replay_published=0,
-                  skipped=0, errors=[], complete=False)
+                  cohort_streams_retained_for_legacy_limit=0, skipped=0, errors=[], complete=False)
     if not max_entries or not max_ms:
         return result
     # 只有成对终态才合并；孤立 response 始终留给原请求恢复链。

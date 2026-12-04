@@ -53,8 +53,10 @@ def _values(paths, key):
     return submitted, response, receipt
 
 
-def _finish(paths, key, *, new, success=True, sealed_stream=False, settlement_pending=False):
+def _finish(paths, key, *, new, success=True, sealed_stream=False, settlement_pending=False, output=None):
     submitted, response, receipt = _values(paths, key)
+    if output is not None:
+        response["output"] = output
     if sealed_stream:
         from agent_py_agent.agent.gateway_parts.request_client import GatewayAskExecutionOptions
 
@@ -492,6 +494,77 @@ def test_terminal_segment_cohort_retirement_at_366_days(paths, record_property):
     assert not unpacked["invalid"] and not unpacked["conflicts"]
     assert all((rollback.root / relative).read_bytes() == raw for relative, raw in retired.items())
     record_property("aged_cohort_members_retired", len(retired))
+
+
+def test_large_cohort_projections_retire_with_1203_stream_size_contract(paths):
+    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+    from agent_py_agent.agent.gateway_parts.owner_retention import (
+        _lookup_legacy_sealed_receipt,
+        _publish_packed_chunk_replay_slice,
+        lookup_sealed_receipt,
+    )
+    from agent_py_agent.agent.gateway_parts.progress_reader import open_request_progress
+    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
+
+    def stream_bytes(size):
+        head, tail = b'{"event":"delta","text":"', b'"}\n'
+        line = head + b'a' * 4096 + tail
+        rows, extra = divmod(size - len(head) - len(tail), len(line))
+        return line * rows + head + b'z' * extra + tail
+
+    older_file_limit, older_segment_limit = 1_048_576, 8 * 1_048_576
+    originals = {}
+    assert _sweep(paths, _NOW) == dict(packed=0, unlinked=0)
+    for key, successful, stream_size in (
+        ("large-done", True, older_file_limit),
+        ("large-failed", False, 11 * older_file_limit // 10),
+    ):
+        _finish(paths, key, new=True, success=successful, sealed_stream=True,
+                output="显示正文" * 118_000)
+        folder = paths.done if successful else paths.failed
+        stream = folder / f"{key}.chunks.jsonl"
+        stream.write_bytes(stream_bytes(stream_size))
+        projection = folder / f"{key}.json"
+        marker = recovery._terminal_projection_marker_path(paths, key)
+        assert projection.stat().st_size > 13 * older_file_limit // 10
+        originals[key] = {path: path.read_bytes() for path in (projection, marker, stream)}
+    assert _hot_files(paths) == []
+    _, identity = _old_birth(True)
+    _write_stop_fact(paths, identity=identity)
+    aged = _NOW + 366 * 86400
+    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+        assert drained
+        pages = list(_pages(paths, aged))
+        assert all(not page["errors"] for page in pages), pages
+        assert sum(page["cohort_unlinked"] for page in pages) == 5
+        assert sum(page["cohort_replay_published"] for page in pages) == 1
+        assert sum(page["cohort_streams_retained_for_legacy_limit"] for page in pages) == 1
+        for page in _pages(paths, aged + _WEEK):
+            assert not page["errors"] and not page["cohort_streams_retained_for_legacy_limit"]
+
+        oversized = next(reversed(originals["large-failed"]))
+        relative = oversized.relative_to(paths.root).as_posix()
+        with pytest.raises(ValueError, match="gateway_legacy_chunk_replay_body_exceeds_1203_limit"):
+            _publish_packed_chunk_replay_slice(
+                paths, [("large-failed", [(relative, originals["large-failed"][oversized])])],
+                now=aged, rebuild_budget=(31, older_segment_limit, time.monotonic() + 5),
+            )
+    for key, members in originals.items():
+        *projections, stream = members
+        for path in projections:
+            assert not path.exists()
+            assert lookup_sealed_receipt(paths, path.relative_to(paths.root).as_posix()) == members[path]
+        if key == "large-done":
+            assert not stream.exists()
+            assert _lookup_legacy_sealed_receipt(paths, stream.relative_to(paths.root).as_posix(),
+                                                 deadline=None) == members[stream]
+        else:
+            assert stream.read_bytes() == members[stream]
+            assert _lookup_legacy_sealed_receipt(paths, stream.relative_to(paths.root).as_posix(),
+                                                 deadline=None) is None
+        with open_request_progress(paths, key, strict=True) as source:
+            assert source is not None and source.read() == members[stream]
 
 
 def test_native_terminal_segment_cohort_retirement_at_366_days(paths):
