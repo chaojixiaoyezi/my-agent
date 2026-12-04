@@ -1145,8 +1145,13 @@ def reconcile_gateway_input_receipts(
     """在源截止前发现、结算并确认有界的一页输入，批尾单独保存扫描位置。"""
     budget = (nullcontext() if deadline is None
               else gateway_request_deadline_scope(0, enqueued_at=deadline, cleanup=True))
-    with budget:
-        return _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield)
+    # 本页领取版本只用于本次结算和确认，退出时归还给外层调用方。
+    token = _receipt_page_versions.set(None)
+    try:
+        with budget:
+            return _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield)
+    finally:
+        _receipt_page_versions.reset(token)
 
 
 def _reconcile_input_receipt_slice(paths, agent, limit, quarantine_after_failures, should_yield):

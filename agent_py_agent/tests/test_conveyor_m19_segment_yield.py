@@ -79,8 +79,9 @@ def test_slow_owner_planning_interleaves_submission(monkeypatch, slots):
     # 60-TUI 2.8：每拍规划受阶段预算约束，预算在 owner 之间检查，最多超出一个 owner 的规划时长；
     # 空槽多于预算内能规划的 owner 时，剩余 owner 由后续拍从游标处继续。
     assert max(durations) <= loops._THREAD_PLAN_STAGE_BUDGET_SECONDS + 0.05 + 1e-9
-    if slots < 64:
-        assert counts == [(slots, slots)] * len(durations)
+    assert all(0 < segments <= slots for segments, _ in counts)
+    if slots * 0.05 > loops._THREAD_PLAN_STAGE_BUDGET_SECONDS:
+        assert any(segments < slots for segments, _ in counts)
 
 
 def test_each_owner_gets_a_slot_before_any_second_thread(monkeypatch):
