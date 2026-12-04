@@ -27,8 +27,8 @@ from agent_py_agent.tests.test_credential_card_validation import post as post_ca
 from agent_py_agent.tests.test_tool_approval_foreground_scope import _foreground
 
 
-def post(server, body):
-    return post_card(server, {'actor_id': 'ou_synthetic'}, body)
+def post(server, body, *, actor='ou_synthetic'):
+    return post_card(server, {'actor_id': actor}, body)
 
 
 def _get_original_status(server, receipt):
@@ -45,10 +45,16 @@ def _get_original_status(server, receipt):
 
 
 @contextmanager
-def local_approval_case(tmp_path, kind='foreground'):
-    world = _foreground(tmp_path, kind='user')
+def local_approval_case(tmp_path, kind='foreground', *, owner_kind='user'):
+    world = _foreground(tmp_path, kind=owner_kind)
     agent = world.agent
     agent.config.feishu_session_lock_enabled = False
+    if owner_kind == 'main':
+        from agent_py_agent.agent.user_space.admin_channel_identity import (
+            bind_admin_channel_identity,
+        )
+
+        bind_admin_channel_identity(agent.home_paths.root, 'feishu', world.params.host_channel_actor.actor_id)
     agent.channel_registry.register_adapter('feishu', SimpleNamespace(send_control_card=lambda *_a, **_kw:
         {'message_id': 'om_local_approval', 'chat_id': 'oc_private_synthetic'}),
         capabilities=ChannelCapabilities(control_cards=True, proactive=True))
@@ -108,6 +114,59 @@ def test_first_click_requires_exact_original_delivered_card_before_receipt(tmp_p
         assert status == 403
         assert handle.path.read_bytes() == before
         assert not list((world.paths.root / 'control_operations').glob('*.json'))
+
+
+@pytest.mark.parametrize('owner_kind', ['main', 'user'])
+@pytest.mark.parametrize('lock_kind', ['transition', 'json'])
+def test_busy_before_input_keeps_first_click_retryable(tmp_path, owner_kind, lock_kind):
+    from agent_py_agent.agent.conversation.agent_tool_approval import _transition_path
+    from agent_py_agent.tests.test_approval_waiter_retirement import held_original_lock
+
+    with local_approval_case(tmp_path, owner_kind=owner_kind) as (world, server, handle, card):
+        actor = world.params.host_channel_actor.actor_id
+        body = {**card, 'decision': 'approved'}
+        lock_path = _transition_path(handle.path) if lock_kind == 'transition' else handle.path
+        before = handle.path.read_bytes()
+        with held_original_lock(lock_path):
+            assert post(server, body, actor=actor)[0] == 503
+        assert handle.path.read_bytes() == before
+        [receipt_path] = (world.paths.root / 'control_operations').glob('*.json')
+        receipt = ops.read_gateway_control_operation(world.paths, receipt_path.stem, read_only=True)
+        assert (receipt.owner_provider, receipt.owner_kind) == (
+            'local' if owner_kind == 'main' else 'feishu', owner_kind,
+        )
+        assert receipt.state == 'prepared' and receipt.private_approval['decision'] == 'approved'
+        assert ops.reconcile_gateway_control_operation(world.agent, world.paths, receipt.operation_id) == receipt
+
+        assert post(server, body, actor='ou_foreign')[0] == 403
+        assert post(server, {**body, 'message_id': 'om_changed'}, actor=actor)[0] == 403
+        assert post(server, {**body, 'decision': 'denied'}, actor=actor)[0] == 403
+        assert handle.path.read_bytes() == before
+        assert ops.read_gateway_control_operation(world.paths, receipt.operation_id) == receipt
+
+        status, queued = post(server, body, actor=actor)
+        assert status == 200 and queued['operation_id'] == receipt.operation_id
+        assert queued['status'] == 'queued'
+        assert wait_for_agent_tool_approval(handle).decision == 'approved'
+        completed = ops.reconcile_gateway_control_operation(world.agent, world.paths, receipt.operation_id)
+        assert completed.state == 'completed'
+        assert post(server, body, actor=actor)[1]['decision'] == 'approved'
+
+
+def test_busy_input_retry_rechecks_original_card_deadline(tmp_path, monkeypatch):
+    from agent_py_agent.agent.conversation.agent_tool_approval import _transition_path
+    from agent_py_agent.agent.gateway_parts import private_approval_control as private
+    from agent_py_agent.tests.test_approval_waiter_retirement import held_original_lock
+
+    with local_approval_case(tmp_path) as (_world, server, handle, card):
+        body = {**card, 'decision': 'approved'}
+        with held_original_lock(_transition_path(handle.path)):
+            assert post(server, body)[0] == 503
+        before = handle.path.read_bytes()
+        deadline = json.loads(before)['im_control']['expires_at']
+        monkeypatch.setattr(private, 'time', SimpleNamespace(time=lambda: deadline))
+        assert post(server, body)[0] == 403
+        assert handle.path.read_bytes() == before
 
 
 @pytest.mark.parametrize('reason', ['cancel', 'expiry', 'claim', 'personal_lock'])
@@ -202,7 +261,7 @@ def test_partial_input_failure_is_unknown_and_never_silently_queued_again(tmp_pa
     def lost(*args):
         calls.append(True)
         submit(*args)
-        raise OSError('synthetic-input-response-lost')
+        raise BlockingIOError('synthetic-input-response-lost-after-write')
     try:
         server.start()
         with monkeypatch.context() as scoped:

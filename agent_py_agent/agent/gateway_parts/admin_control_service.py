@@ -14,7 +14,8 @@ from dataclasses import dataclass
 from pathlib import Path
 
 from ..common.json_io import jsonl_lines
-from ..contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest
+from ..contracts.tool_approval import ToolApprovalDecision, ToolApprovalRequest, approval_deadline
+from ..conversation.agent_control import AgentControlError
 from ..conversation.channels import project_host_paths_for_channel, project_user_reply
 from ..conversation.control_commands import (
     ConversationControlCommand,
@@ -103,7 +104,7 @@ def execute_admin_channel_control(
                 or not supports_transcript_delivery(selected.channel)
                 or resolve_gateway_scope_owner(agent, selected) != resolve_gateway_scope_owner(agent, scope)):
             return _refusal(command.kind, "只能管理本人原终端会话。", "APPROVAL_TARGET_SCOPE_INVALID")
-    pending = pending_tool_approvals(agent, paths, selected)
+    pending = pending_tool_approvals(agent, paths, selected, include_decided=False)
     if not pending:
         return _refusal(command.kind, _NO_PENDING, "APPROVAL_NOT_PENDING")
     if len(pending) > 1:
@@ -115,12 +116,14 @@ def execute_admin_channel_control(
 
 # LLM: 只读：从本会话仍开放的精确前台回合里找未决审批；请求 owner 必须与控制作用域 owner 一致，请求号必须等于回合号，
 #   只认本次认领（lease_started_at）之后发布的请求——Gateway 重启前旧执行留下的请求已没有等待方；
-#   已写过决定文件（等待方尚未消费）的不再算待决。不按正文或工具名猜目标。
-# 函数用途: 列出本会话当前等待 /approve 或 /deny 的工具审批。
+#   精确客户端可同时定位仍在有效期的首决回执。无审批 ID 的 /approve、/deny 只发现未决项。
+# 函数用途: 从当前会话定位精确审批或尚未决定的审批。
 def pending_tool_approvals(
     agent: object,
     paths: GatewayPaths,
     scope: GatewayControlScope,
+    *,
+    include_decided: bool = True,
 ) -> list[PendingToolApproval]:
     from .request_worker import OwnerScopeUnavailableError, _resolve_request_owner_identity
 
@@ -139,12 +142,13 @@ def pending_tool_approvals(
             continue
         chunk_path = claimed_request_chunk_path(record.path, request_id)
         keep = _request_keeps_host_paths(record.payload, scope)
-        pending.extend(
-            PendingToolApproval(request_id, chunk_path, request, keep)
-            for request in _unresolved_permission_requests(chunk_path, _lease_started_at(record.payload))
-            if request.request_id == request_id
-            and not gateway_permission_decision_path(chunk_path, request).exists()
-        )
+        now = time.time()
+        for request, resolved in _permission_requests(chunk_path, _lease_started_at(record.payload)):
+            if request.request_id != request_id or now >= approval_deadline(request):
+                continue
+            has_receipt = gateway_permission_decision_path(chunk_path, request).exists()
+            if (has_receipt and include_decided) or (not has_receipt and not resolved):
+                pending.append(PendingToolApproval(request_id, chunk_path, request, keep))
     return pending
 
 
@@ -226,7 +230,12 @@ def _decide_pending_approval(
         if refusal is not None:
             return refusal
     decision = ToolApprovalDecision(target.request.permission_id, "approved" if approving else "denied")
-    write_gateway_permission_decision(target.chunk_path, target.request, decision)
+    try:
+        write_gateway_permission_decision(target.chunk_path, target.request, decision)
+    except AgentControlError as exc:
+        return _refusal(command.kind, exc.message, exc.error_code)
+    except ValueError:
+        return _refusal(command.kind, "原审批已失效，本次选择未写入。请查看当前待办。", "APPROVAL_NOT_PENDING")
     summary = _approval_summary(target.request, identity[0], preserve_host_paths=preserve_host_paths)
     message = f"已批准本次操作：{summary}。{_DELETE_HINT}" if approving else f"已拒绝本次操作：{summary}。"
     return ConversationControlResult(command.kind, True, message, request_id=target.request_id,
@@ -249,15 +258,17 @@ def _password_refusal(
     return _refusal(command.kind, admin_password_refusal_message(check), "ADMIN_PASSWORD_REJECTED")
 
 
-# LLM: 只认 chunk 流里结构化的 permission_requested / permission_resolved 事件并按 permission_id 抵消；早于 since
-#   （本次认领时刻）的行属于已结束的旧执行，跳过。坏行跳过，请求对象必须通过 ToolApprovalRequest 校验；读不到流文件时视为没有。
-# 函数用途: 从一条回合的事件流里找出本次执行中还没有结果的审批请求。
 def _unresolved_permission_requests(chunk_path: Path, since: float) -> list[ToolApprovalRequest]:
+    return [request for request, resolved in _permission_requests(chunk_path, since) if not resolved]
+
+
+# 仅从本次执行的结构化事件恢复原审批 DTO。结算事件不能替代桥接层的首决回执。
+def _permission_requests(chunk_path: Path, since: float) -> list[tuple[ToolApprovalRequest, bool]]:
     try:
         lines = jsonl_lines(chunk_path.read_text(encoding="utf-8"))
     except (OSError, UnicodeError):
         return []
-    requested: dict[str, ToolApprovalRequest] = {}
+    requested: dict[str, tuple[ToolApprovalRequest, bool]] = {}
     for line in lines:
         try:
             row = json.loads(line)
@@ -266,13 +277,16 @@ def _unresolved_permission_requests(chunk_path: Path, since: float) -> list[Tool
         if not isinstance(row, dict) or _event_time(row) < since:
             continue
         if row.get("kind") == "permission_resolved":
-            requested.pop(str(row.get("permission_id") or ""), None)
+            permission_id = str(row.get("permission_id") or "")
+            if permission_id in requested:
+                request, _ = requested[permission_id]
+                requested[permission_id] = (request, True)
         elif row.get("kind") == "permission_requested" and isinstance(row.get("permission"), dict):
             try:
                 request = ToolApprovalRequest.from_mapping(row["permission"])
             except (TypeError, ValueError):
                 continue
-            requested[request.permission_id] = request
+            requested[request.permission_id] = (request, False)
     return list(requested.values())
 
 

@@ -182,6 +182,8 @@ def test_pending_main_mode_resume_preserves_deny_and_cancel_priority(tmp_path):
     def provider(req):
         return ToolApprovalDecision(req.permission_id, "approved")
     assert wait_for_gateway_permission_decision(path, request, options=ToolApprovalWaitOptions(mode_decision_provider=provider)).decision == "approved"
+
+    request = _child_approval_request("main-run", "attempt-explicit-deny")
     write_gateway_permission_decision(path, request, ToolApprovalDecision(request.permission_id, "denied"))
     assert wait_for_gateway_permission_decision(path, request, options=ToolApprovalWaitOptions(mode_decision_provider=provider)).decision == "denied"
     result = wait_for_gateway_permission_decision(path, request, options=ToolApprovalWaitOptions(mode_decision_provider=provider),

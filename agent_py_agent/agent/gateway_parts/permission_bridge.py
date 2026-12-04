@@ -1,5 +1,5 @@
 # LLM: Gateway 审批桥保持原文件与精确 binding；原请求有绝对截止，取消优先；插件禁自主批准，无人交互在发布前明确拒绝。
-# 模块用途: 接收有界精确确认，到期拒绝和回收原决定文件，防止 consumer 续租使任务永久等待。
+# 模块用途: 接收有界精确确认，到期拒绝和原决定回收，防止 consumer 续租使任务永久等待。
 
 from __future__ import annotations
 
@@ -11,6 +11,10 @@ from collections.abc import Callable, Mapping, Sequence
 from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
+from ..common.json_io import (
+    read_json_object_report,
+    write_private_json_file_atomic_no_newline_unlocked,
+)
 from ..contracts.tool_approval import (
     ToolApprovalDecision,
     ToolApprovalRequest,
@@ -18,7 +22,7 @@ from ..contracts.tool_approval import (
     approval_deadline,
     plugin_gate_required,
 )
-from .io import read_json_file_report, write_json_file_atomic
+from .io import _mark_gateway_request_started, locked_file_transition
 from .request_event_hub import publish_request_wake, subscribe_request_wake
 
 
@@ -82,24 +86,43 @@ def write_gateway_permission_decision(
 ) -> Path:
     request = _approval_request(request_value)
     decision = _approval_decision(decision_value)
-    if decision.permission_id != request.permission_id:
-        raise ValueError("gateway permission decision id mismatch")
-    if time.time() >= approval_deadline(request):
-        raise ValueError("gateway permission request expired")
     target = gateway_permission_decision_path(chunk_path, request)
-    write_json_file_atomic(
-        target,
-        {
-            **decision.to_dict(),
-            "request_id": request.request_id,
-            "binding": dict(request.binding),
-        },
-    )
+    deadline = approval_deadline(request)
+    if time.time() >= deadline and not target.exists():
+        raise ValueError("gateway permission request expired")
+    with locked_file_transition(target):
+        if decision.permission_id != request.permission_id:
+            raise ValueError("gateway permission decision id mismatch")
+        report = read_json_object_report(target, context="gateway.permission.decision.read")
+        if time.time() >= deadline:
+            if report.payload and _verified_gateway_decision(request, report.payload) is not None:
+                target.unlink(missing_ok=True)
+            raise ValueError("gateway permission request expired")
+        if report.load_error is not None:
+            raise OSError("gateway permission decision receipt unreadable")
+        if report.payload or target.exists():
+            previous = _verified_gateway_decision(request, report.payload)
+            if previous is None:
+                raise OSError("gateway permission decision receipt identity mismatch")
+            if previous.decision != decision.decision:
+                from ..conversation.agent_control import AgentControlError
+
+                raise AgentControlError(
+                    409, "APPROVAL_DECISION_CONFLICT",
+                    "本次审批已有不同决定，本次选择未写入。请查看原审批结果。",
+                )
+            return target
+        _mark_gateway_request_started()
+        write_private_json_file_atomic_no_newline_unlocked(
+            target,
+            _gateway_decision_receipt(request, decision),
+            durable=True,
+        )
     wake_approval_path(target)
     return target
 
 
-# LLM: 插件先禁自主 provider；取消与原绝对截止先于决定消费，超时删精确决定文件，不能靠续租延长。
+# LLM: 插件先禁自主 provider；取消与原绝对截止先于决定消费，超时删精确决定文件，正常消费保留首决回执，不能靠续租延长。
 # 函数用途: 等待原请求的决定、取消或到期，明确返回拒绝原因。
 def wait_for_gateway_permission_decision(
     chunk_path: Path,
@@ -120,25 +143,55 @@ def wait_for_gateway_permission_decision(
             wake.clear()
             stopped = approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed)
             if stopped is not None:
-                if stopped.reason_code == "APPROVAL_TIMEOUT":
-                    _remove_consumed_decision(target)
+                if stopped.reason_code == "APPROVAL_TIMEOUT" and target.exists():
+                    with locked_file_transition(target):
+                        target.unlink(missing_ok=True)
                 return stopped
-            report = read_json_file_report(target, context="gateway.permission.decision.read")
-            if report.load_error is not None:
-                return ToolApprovalDecision(request.permission_id, "unavailable")
-            if report.payload:
-                decision = _verified_gateway_decision(request, report.payload)
-                if approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed):
-                    continue
-                _remove_consumed_decision(target)
-                return decision
-            if not forced and mode_decision_provider is not None:
-                decision = mode_decision_provider(request)
+            if target.exists():
+                decision = _consume_gateway_decision(target, request, deadline, cancellation_token, consumer_closed)
                 if decision is not None:
-                    if approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed):
-                        continue
                     return decision
+            if not forced and mode_decision_provider is not None:
+                automatic = mode_decision_provider(request)
+                if automatic is not None:
+                    decision = _consume_gateway_decision(
+                        target, request, deadline, cancellation_token, consumer_closed, automatic=automatic,
+                    )
+                    if decision is not None:
+                        return decision
             wake.wait(max(0.0, min(approval_recheck_delay(options.poll_seconds), deadline - time.time())))
+
+
+def _consume_gateway_decision(
+    target: Path, request: ToolApprovalRequest, deadline: float, cancellation_token: object | None,
+    consumer_closed: Callable[[], bool] | None, *, automatic: ToolApprovalDecision | None = None,
+) -> ToolApprovalDecision | None:
+    with locked_file_transition(target):
+        report = read_json_object_report(target, context="gateway.permission.decision.read")
+        stopped = approval_interruption(request.permission_id, deadline, cancellation_token, consumer_closed)
+        if stopped is not None:
+            if stopped.reason_code == "APPROVAL_TIMEOUT":
+                target.unlink(missing_ok=True)
+            return stopped
+        if report.load_error is not None:
+            return ToolApprovalDecision(request.permission_id, "unavailable")
+        if report.payload or target.exists():
+            receipt = report.payload
+            decision = _verified_gateway_decision(request, receipt)
+            if decision is None or receipt.get("state") == "consumed":
+                return ToolApprovalDecision(request.permission_id, "unavailable")
+        else:
+            if automatic is None:
+                return None
+            decision = automatic
+            receipt = _gateway_decision_receipt(request, decision)
+        # 等待者只消费一次。自主决定也在原锁下与人工首决竞争。
+        write_private_json_file_atomic_no_newline_unlocked(target, {**receipt, "state": "consumed"}, durable=True)
+        return decision
+
+
+def _gateway_decision_receipt(request: ToolApprovalRequest, decision: ToolApprovalDecision) -> dict:
+    return {**decision.to_dict(), "request_id": request.request_id, "binding": dict(request.binding)}
 
 
 # LLM: disabled/noninteractive clients fail closed immediately，不能因为 writer 恰好有同名方法而无限等待无人消费的审批。
@@ -155,11 +208,13 @@ def unavailable_gateway_permission_decision(
 def _verified_gateway_decision(
     request: ToolApprovalRequest,
     payload: Mapping[str, object],
-) -> ToolApprovalDecision:
+) -> ToolApprovalDecision | None:
+    if "decision" not in payload or payload.get("state") not in (None, "consumed"):
+        return None
     try:
         decision = ToolApprovalDecision.from_mapping(payload)
     except (TypeError, ValueError):
-        return ToolApprovalDecision(request.permission_id, "unavailable")
+        return None
     raw_binding = payload.get("binding")
     binding = (
         {str(key): str(value or "").strip() for key, value in raw_binding.items()}
@@ -171,22 +226,8 @@ def _verified_gateway_decision(
         or str(payload.get("request_id") or "").strip() != request.request_id
         or binding != request.binding
     ):
-        return ToolApprovalDecision(request.permission_id, "unavailable")
+        return None
     return decision
-
-
-# LLM: 消费后仅删除这一条精确临时决定和空父目录；不得扫描或清理其它请求的审批文件。
-# 函数用途: 移除已消费的决定文件并尽力回收两个空隐藏目录。
-def _remove_consumed_decision(target: Path) -> None:
-    try:
-        target.unlink()
-    except OSError:
-        return
-    for parent in (target.parent, target.parent.parent):
-        try:
-            parent.rmdir()
-        except OSError:
-            break
 
 
 # LLM: cancellation_token 只读显式 cancelled 字段或结构化 is_cancelled 方法，不解析异常/文本原因。

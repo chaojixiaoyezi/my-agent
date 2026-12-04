@@ -1658,7 +1658,9 @@ def test_peer_resolution_preserves_next_foreground_approval(measured_gateway, mo
                 consumed = adapter.on_gateway_event(event)
                 if event.get("kind") == "permission_requested":
                     overlay = runtime.store.snapshot().permission
-                    pending_counts.append(len(pending_tool_approvals(gateway.agent, gateway.paths, waiting.record.scope)))
+                    pending_counts.append(len(pending_tool_approvals(
+                        gateway.agent, gateway.paths, waiting.record.scope, include_decided=False,
+                    )))
                     if event["permission"]["permission_id"] == first.permission_id:
                         assert overlay is not None and overlay.permission_id == first.permission_id
                         peer.permission_sink(first, ToolApprovalDecision(first.permission_id, "approved"),
@@ -1694,7 +1696,7 @@ def test_peer_resolution_preserves_next_foreground_approval(measured_gateway, mo
         assert waiting.finished.wait(3) and len(waiting.results) == 2
         assert all(row["decision"] == "approved" for row in waiting.results)
         assert result["ok"] is True and runtime.store.snapshot().permission is None
-        assert not pending_tool_approvals(gateway.agent, gateway.paths, waiting.record.scope)
+        assert not pending_tool_approvals(gateway.agent, gateway.paths, waiting.record.scope, include_decided=False)
         assert pending_counts and max(pending_counts) <= 1
         assert [(event["kind"], event.get("permission_id", event.get("permission", {}).get("permission_id")))
                 for event in emitted if event["kind"] in {"permission_requested", "permission_resolved"}] == [
@@ -1743,7 +1745,7 @@ def test_resolution_projection_rejects_malformed_durable_dto(measured_gateway, t
         expected = {"kind": "permission_resolved", **ToolApprovalDecision.from_mapping(canonical).to_dict()}
         assert resolutions == [expected, expected]
         assert runtime.store.snapshot().permission is None
-        assert not pending_tool_approvals(gateway.agent, gateway.paths, waiting.record.scope)
+        assert not pending_tool_approvals(gateway.agent, gateway.paths, waiting.record.scope, include_decided=False)
         print(f"resolution_contract_trace transport={transport} malformed_rejected=true canonical_dto_only=true")
 
 
