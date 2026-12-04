@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1994,
+  "count": 1996,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -8066,6 +8066,22 @@
       "unit": "字节",
       "category": "其它",
       "description": "单个 Gateway 终态段的默认体积上限。"
+    },
+    {
+      "name": "_TERMINAL_LOOSE_DUE_BATCH_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/runtime_file_retention.py",
+      "value": 4,
+      "unit": "个",
+      "category": "其它",
+      "description": "单次完成最多访问的旧散件对数，包含队列满时的淘汰。"
+    },
+    {
+      "name": "_TERMINAL_LOOSE_QUEUE_ENTRIES",
+      "file": "agent_py_agent/agent/gateway_parts/runtime_file_retention.py",
+      "value": 4096,
+      "unit": "条",
+      "category": "其它",
+      "description": "单个 Gateway 根可保留的待回收终态散件对数。"
     },
     {
       "name": "_BRIEF_MAX_CHARS",

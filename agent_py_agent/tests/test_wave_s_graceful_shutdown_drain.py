@@ -1,0 +1,239 @@
+"""普通宿主停机的自然排空、升级取消和外部等待合同。"""
+
+from __future__ import annotations
+
+import time
+from concurrent.futures import Future, ThreadPoolExecutor
+from threading import Event
+from types import SimpleNamespace
+from unittest.mock import Mock
+
+import pytest
+
+from agent_py_agent.agent.agent_core import tool_model_generation as generation
+from agent_py_agent.agent.concurrency import restart_gate
+from agent_py_agent.agent.conversation import (
+    background_shutdown,
+    decision_observe_nonblocking,
+    decision_policy,
+)
+from agent_py_agent.agent.gateway_parts import request_worker, supervisor
+from agent_py_agent.agent.gateway_parts.io import read_json_snapshot
+from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+from agent_py_agent.agent.gateway_parts.request_continuation import (
+    GatewayRequestContinuations,
+    read_model_wait_closeout,
+)
+from agent_py_agent.cli import gateway_process as process
+from agent_py_agent.cli.gateway_loops import _RequestDispatcher
+from agent_py_agent.cli.models import GatewayRunCleanupRequest
+from agent_py_agent.tests.test_r4_dispatch_prepared_publish import _model_steps, _original_claim
+
+_OWNER_KEYS = ("local/main", "providers/feishu/users/wave-s")
+
+
+class _Clock:
+    now = 0.0
+
+    def monotonic(self):
+        return self.now
+
+    def time(self):
+        return self.now
+
+    def sleep(self, seconds):
+        self.now += seconds
+
+
+class _Thread:
+    ident = 1
+
+    def __init__(self, clock, *, on_join=None):
+        self.alive = on_join is not None
+        self.clock = clock
+        self.on_join = on_join
+
+    def join(self, timeout):
+        if self.alive:
+            self.clock.now += timeout
+            self.on_join(self)
+
+    def is_alive(self):
+        return self.alive
+
+
+@pytest.mark.parametrize("owner", _OWNER_KEYS)
+@pytest.mark.parametrize("scenario", ("natural", "escalated", "late_admission", "still_live", "observe_flush"))
+def test_shutdown_waits_then_escalates_and_settles_only_after_join(tmp_path, monkeypatch, owner, scenario):
+    clock = _Clock()
+    monkeypatch.setattr(process, "time", clock)
+    admission = request_worker.GatewayAdmission()
+    monkeypatch.setattr(request_worker, "admission", admission)
+    if scenario != "late_admission":
+        assert admission.try_acquire(owner, 1, 1)
+    stop = process._GatewayHostStop()
+    events = []
+
+    def cancel(*, cancel_active):
+        assert cancel_active and admission.snapshot()["per_user"] == {owner: 1}
+        if scenario == "observe_flush":
+            assert clock.now == pytest.approx(stop.natural_drain_deadline)
+        events.append("cancel")
+
+    dispatcher = SimpleNamespace(_continuations=SimpleNamespace(drain=cancel))
+    stop.bind_drain_escalation(lambda: _RequestDispatcher.escalate_drain(dispatcher))
+
+    def on_join(thread):
+        assert stop.is_set()
+        if scenario == "late_admission" and not admission.snapshot()["total"]:
+            assert admission.try_acquire(owner, 1, 1)
+        if (scenario == "natural" and clock.now >= 3) or (events and scenario != "still_live"):
+            admission.release(owner)
+            thread.alive = False
+            events.append("joined")
+
+    config = SimpleNamespace(gateway_stop_timeout=1 if scenario == "observe_flush" else 9)
+    context = SimpleNamespace(
+        agent=SimpleNamespace(config=config), paths=gateway_paths_from_root(tmp_path),
+        process_started_at=0, process_identity={},
+    )
+    request = GatewayRunCleanupRequest(
+        context, 123, stop, _Thread(clock), _Thread(clock, on_join=on_join), _Thread(clock), None,
+    )
+    if scenario == "observe_flush":
+        monkeypatch.setattr(decision_policy, "cancel_active_decisions_for_shutdown", lambda: 0)
+        monkeypatch.setattr(decision_observe_nonblocking, "wait_nonblocking_idle", clock.sleep)
+    else:
+        monkeypatch.setattr(process, "_cancel_active_decisions", Mock())
+    monkeypatch.setattr(process, "_mark_host_shutdown_executors", lambda: 0)
+    monkeypatch.setattr(process, "_record_surviving_background_sessions", lambda _request: 0)
+    monkeypatch.setattr(process, "_flush_decision_reach_counts", lambda: None)
+    monkeypatch.setattr(process, "_write_gateway_heartbeat", Mock())
+    monkeypatch.setattr(restart_gate, "executing_tool_snapshot", lambda **_kwargs: [])
+    monkeypatch.setattr(background_shutdown, "model_shutdown_blockers", lambda: [])
+
+    def settle():
+        assert not request.request_thread.is_alive()
+        assert admission.snapshot()["total"] == 0
+        events.append("settled")
+        return 0
+
+    monkeypatch.setattr(process, "_settle_interrupted_model_calls", settle)
+    report = process._cmd_gateway_run_cleanup(request)
+    assert report["drain_complete"] is (scenario != "still_live")
+    assert report["alive_threads"] == (["request"] if scenario == "still_live" else [])
+    assert clock.now < config.gateway_stop_timeout
+    if scenario == "natural":
+        assert events == ["joined", "settled"] and clock.now >= 3
+    elif scenario == "still_live":
+        assert events == ["cancel"]
+        assert report["unresolved_operation_refs"][0]["reason"] == "foreground_turn_unsettled"
+    else:
+        assert events == ["cancel", "joined", "settled"]
+
+
+@pytest.mark.parametrize("owner", _OWNER_KEYS)
+def test_dispatch_escalation_writes_original_gateway_shutdown_marker(tmp_path, monkeypatch, owner):
+    claim = _original_claim(tmp_path, "held")
+    entered, release = Event(), Event()
+
+    def backend(*_args):
+        entered.set()
+        assert release.wait(10)
+        return "迟到的输出"
+
+    monkeypatch.setattr(generation, "_generate_backend_response", backend)
+    with ThreadPoolExecutor(max_workers=1) as body:
+        continuations = GatewayRequestContinuations(body)
+        dispatcher = SimpleNamespace(_continuations=continuations)
+        stop = process._GatewayHostStop()
+        stop.bind_drain_escalation(lambda: _RequestDispatcher.escalate_drain(dispatcher))
+        result = continuations.submit(claim, lambda: _model_steps(claim), owner_key=owner)
+        try:
+            assert entered.wait(5)
+            stop.begin(cancel_active=False)
+            drained = continuations.drain(cancel_active=False)
+            assert not drained.done()
+            stop.escalate_drain()
+            deadline = time.monotonic() + 5
+            while True:
+                row = read_model_wait_closeout(read_json_snapshot(claim.path).payload)
+                if row is not None and row.get("phase") == "stop":
+                    break
+                assert time.monotonic() < deadline
+                release.wait(.01)
+            assert row["reason"] == "gateway_shutdown"
+            assert not drained.done()
+        finally:
+            release.set()
+            continuations.drain().result(timeout=10)
+        with pytest.raises(InterruptedError):
+            result.result(timeout=5)
+
+
+def test_supervisor_and_cli_gateway_stop_use_the_same_configured_default(tmp_path, monkeypatch):
+    paths = gateway_paths_from_root(tmp_path)
+    config = SimpleNamespace(gateway_stop_timeout=37, config_path=str(tmp_path / "agent_config.yaml"))
+    agent = SimpleNamespace(config=config)
+    monitor = supervisor.GatewaySupervisor(config.config_path, agent=agent)
+    monitor._paths = paths
+    requested = []
+    pid = 123
+    identity = {"pid": pid, "host_id": "host", "start_time": "first"}
+    monkeypatch.setattr(supervisor, "get_running_pid_report", lambda *_args, **_kwargs: SimpleNamespace(
+        pid=pid, load_error=None,
+    ))
+    monkeypatch.setattr(supervisor, "read_pid_record_report", lambda *_args: SimpleNamespace(
+        payload={**identity, "kind": "my-agent-gateway"}, load_error=None,
+    ))
+    monkeypatch.setattr(supervisor, "process_identity_is_live", lambda actual: actual == identity)
+    monkeypatch.setattr(supervisor, "_write_supervisor_stop_request", lambda *_args: identity)
+    monkeypatch.setattr(supervisor, "_wait_gateway_exit",
+                        lambda _monitor, _pid, _identity, timeout: requested.append(timeout) or True)
+    assert monitor._stop_gateway()
+    monkeypatch.setattr(process, "make_lightweight_cli_agent_context", lambda *_args, **_kwargs: agent)
+    monkeypatch.setattr(process, "gateway_paths", lambda _agent: paths)
+    monkeypatch.setattr(process, "_background_processes_for_stop", lambda _agent: ([], []))
+    monkeypatch.setattr(process, "get_running_pid", lambda _path: pid)
+    monkeypatch.setattr(process, "refuse_stopping_hosting_gateway", lambda _pid: False)
+    monkeypatch.setattr(process, "write_targeted_gateway_stop_request", lambda *_args, **_kwargs: identity)
+    monkeypatch.setattr(process, "wait_for_pid_exit", lambda _pid, timeout: requested.append(timeout) or True)
+    assert process.cmd_gateway_stop(SimpleNamespace(reason="", timeout=None)) == 0
+    assert process.cmd_gateway_stop(SimpleNamespace(reason="", timeout=3)) == 0
+    assert requested == [37, 37, 3]
+
+
+def test_live_background_future_respects_small_configured_shutdown_budget(tmp_path, monkeypatch):
+    clock = _Clock()
+    monkeypatch.setattr(process, "time", clock)
+    monkeypatch.setattr(background_shutdown, "time", clock)
+    background = background_shutdown.BackgroundShutdown()
+    future = Future()
+    background.bind(SimpleNamespace(_inflight={("local/main", "busy"): future}))
+    stop = process._GatewayHostStop()
+    config = SimpleNamespace(gateway_stop_timeout=1)
+    context = SimpleNamespace(
+        agent=SimpleNamespace(config=config),
+        paths=gateway_paths_from_root(tmp_path),
+        process_started_at=0,
+        process_identity={},
+        background_shutdown=background,
+    )
+    request = GatewayRunCleanupRequest(context, 123, stop, _Thread(clock), _Thread(clock), _Thread(clock), None)
+    monkeypatch.setattr(process, "_cancel_active_decisions", Mock())
+    monkeypatch.setattr(process, "_mark_host_shutdown_executors", lambda: 0)
+    monkeypatch.setattr(process, "_record_surviving_background_sessions", lambda _request: 0)
+    monkeypatch.setattr(process, "_flush_decision_reach_counts", lambda: None)
+    monkeypatch.setattr(process, "_write_gateway_heartbeat", Mock())
+    settle = Mock()
+    monkeypatch.setattr(process, "_settle_interrupted_model_calls", settle)
+
+    report = process._cmd_gateway_run_cleanup(request)
+
+    assert clock.now == stop.cleanup_deadline < config.gateway_stop_timeout < background.deadline
+    assert not future.done()
+    assert report["drain_complete"] is False
+    assert report["background_blockers"] == [{
+        "reason": "background_future_unsettled", "ref": '["local/main","busy"]',
+    }]
+    settle.assert_not_called()

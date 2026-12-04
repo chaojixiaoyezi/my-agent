@@ -1805,8 +1805,7 @@ class _TuiSessionRuntimeMixin(
             self._turns.clear()
             self._execution_target = None
             self._pending_steers.clear()
-            self._queued_prompts.clear()
-            self._observed_queue_ids.clear()
+            # 已入队任务继续执行，保留原提问及 Gateway 观察任务的只读身份。
             self._background_activity._state = _TuiBackgroundActivityState(thread_id=thread_id)
             return self._publish("conversation_reset", "completed", f"new:{thread_id}", {"thread_id": thread_id})
 

@@ -635,6 +635,7 @@ def test_aged_large_native_cohort_does_not_starve_other_channel(
     config_path = tmp_path / "agent.yaml"
     config_path.write_bytes((Path(__file__).resolve().parents[1] / "config/agent_config.yaml").read_bytes())
     config = load_config(config_path)
+    config.gateway_terminal_loose_grace_seconds = 42.5
     context = GatewayRunContext(agent=SimpleNamespace(config=config, home_paths=base),
                                 paths=paths, config_path=config_path)
     controller = gateway_loops._GatewayStorageMigrationController(context)
@@ -689,6 +690,7 @@ def test_aged_large_native_cohort_does_not_starve_other_channel(
         offset = 0.0
         assert kind == "gateway_terminal" and source is paths
         assert options["max_ms"] == 75 and options["allow_unlink"]
+        assert options["loose_grace_seconds"] == 42.5
         receipt = dispatch(kind, source, {**options, "now": aged}, still_idle=still_idle)
         receipts.append(receipt)
         return receipt

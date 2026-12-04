@@ -257,7 +257,7 @@ def test_host_drain_observes_original_work_before_settling_model_ledger(
         assert order == ["join", "settle"]
     else:
         assert report["unresolved_operation_refs"] == ([claim_ref] if unfinished else [])
-        assert order == ["join", "snapshot", "settle"]
+        assert order == (["join", "snapshot"] if unfinished else ["join", "snapshot", "settle"])
 
 
 def test_incomplete_host_drain_publishes_durable_exact_refs_before_state(tmp_path, monkeypatch):

@@ -324,6 +324,7 @@ def test_host_capacity_metadata_projects_the_existing_deployment_boundary():
         "cold_segment_period",
         "cold_segment_max_bytes",
         "legacy_segment_unlink_grace_days",
+        "gateway_terminal_loose_grace_seconds",
         "local_store_shadow_rebuild_backoff_initial_seconds",
         "local_store_shadow_rebuild_backoff_max_seconds",
         "local_store_shadow_rebuild_owner_quiet_seconds",
