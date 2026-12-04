@@ -11,7 +11,6 @@ import json
 import logging
 import os
 import sqlite3
-import stat
 import sys
 import threading
 import time
@@ -166,7 +165,7 @@ def _active_schema(db: sqlite3.Connection, *, creating_request: Path | None = No
         row = db.execute("SELECT generation, complete FROM active_coverage WHERE id=1").fetchone()
         if row is not None:
             if creating_request is not None and not row[1]:
-                _certify_empty_birth(db, creating_request, row[0])
+                return _certify_empty_birth(db, creating_request, row[0])
             return row[0]
     for name in sorted(present):
         db.execute(f"DROP TABLE {name}")
@@ -178,51 +177,66 @@ def _active_schema(db: sqlite3.Connection, *, creating_request: Path | None = No
                   PRIMARY KEY(shard, seq))""")
     db.execute("CREATE INDEX active_intents_name ON active_intents(name)")
     db.execute("""CREATE TABLE active_coverage(id INTEGER PRIMARY KEY CHECK(id=1),
-                  complete INTEGER NOT NULL, generation TEXT NOT NULL)""")
+                  complete INTEGER NOT NULL, generation TEXT NOT NULL, source_identity TEXT)""")
     generation = uuid.uuid4().hex
-    db.execute("INSERT INTO active_coverage VALUES(1, 0, ?)", (generation,))
+    db.execute("INSERT INTO active_coverage(id, complete, generation) VALUES(1, 0, ?)", (generation,))
     if creating_request is not None:
-        _certify_empty_birth(db, creating_request, generation)
+        return _certify_empty_birth(db, creating_request, generation)
     return generation
 
 
-def _certify_empty_birth(db, request: Path, generation: str) -> None:
+def _linux_coverage_row(db, *, migrate=False):
+    try:
+        return db.execute("SELECT complete, generation, source_identity FROM active_coverage WHERE id=1").fetchone()
+    except sqlite3.OperationalError as exc:
+        if (exc.sqlite_errorcode != sqlite3.SQLITE_ERROR or db.execute(
+                "SELECT 1 FROM pragma_table_info('active_coverage') WHERE name='source_identity'").fetchone()):
+            raise
+        if migrate:
+            db.execute("ALTER TABLE active_coverage ADD COLUMN source_identity TEXT")
+        # 旧投影仍可提供冷候选，但没有可发布的目录覆盖证明。
+        return db.execute("SELECT complete, generation, NULL FROM active_coverage WHERE id=1").fetchone()
+
+
+def _certify_empty_birth(db, request: Path, generation: str) -> str:
     state = _pass_state(_database(request.parent))
     if state.birth_checked == generation:
-        return
+        return generation
     state.birth_checked = generation
     # 就绪维护可先建表；只有未登记过任何成员且原目录确实为空时，首个写者才能发表初始覆盖。
     if (db.execute("SELECT 1 FROM active_members LIMIT 1").fetchone() is not None
-            or db.execute("SELECT 1 FROM active_intents LIMIT 1").fetchone() is not None
-            or not _empty_hot_spool_at_birth(request.parent.parent)):
-        return
+            or db.execute("SELECT 1 FROM active_intents LIMIT 1").fetchone() is not None):
+        return generation
+    sources = _empty_hot_spool_at_birth(request.parent.parent)
+    if sources is None:
+        return generation
+    if sys.platform.startswith("linux"):
+        generation, _, _ = _bind_linux_source(db, generation, sources)
+        state.birth_checked = generation
     db.execute("UPDATE active_coverage SET complete=1 WHERE id=1 AND generation=?", (generation,))
     # 读者只认 SQLite 中可见的同代记录；内存标记不代替写事务提交。
     state.empty_birth = generation
+    return generation
 
 
-def _empty_hot_spool_at_birth(spool: Path) -> bool:
+def _empty_hot_spool_at_birth(spool: Path):
     """仅在首个写前登记事务中证明两个热目录没有待核对的旧件。"""
     folders = tuple(spool / name for name in _FOLDERS)
-
-    def stamps():
-        observed = tuple(folder.lstat() for folder in folders)
-        if not all(stat.S_ISDIR(info.st_mode) for info in observed):
-            return None
-        return tuple((info.st_dev, info.st_ino, info.st_mtime_ns, info.st_ctime_ns) for info in observed)
-
     try:
-        before = stamps()
-        if before is None:
-            return False
+        before = tuple(directory_generation(folder) for folder in folders)
+        if None in before:
+            return None
         for folder in folders:
             with os.scandir(folder) as entries:
                 for index, entry in enumerate(entries):
                     if index >= _ACTIVE_INDEX_PAGE_ENTRIES_COUNT or entry.name.endswith(".json"):
-                        return False
-        return stamps() == before
+                        return None
+        after = tuple(directory_generation(folder) for folder in folders)
+        if after == before:
+            return tuple(identity[:2] for identity in before)
     except OSError:
-        return False
+        pass
+    return None
 
 
 # LLM: 本模块可能先于就绪索引建库（重建、直接新建 processing 记录），必须先按就绪索引自己的口径建好它的表，
@@ -276,7 +290,7 @@ def register_active_intent(db: sqlite3.Connection, path: Path, payload: dict) ->
 
 # LLM: 原写入之后调用；只删本写者自己的意图（别的写者的意图保留），并无条件并入成员（超集安全，读者逐个核原文件）。
 #   表若在两次事务之间丢失则按新代次重建，成员照常写入，覆盖由重建决定。B5A：代次变了说明本意图已随旧表消失，
-#   新表里同分片同序号的是别的写者的意图，不能删。
+#   新代里同分片同序号可能是别的写者的意图，不能删。目录换代保留的旧意图由核对步骤按原顺序消费。
 # 函数用途: 应用一次已登记的写入：删除本意图、并入成员、推进已应用前沿。
 def resolve_active_intent(db: sqlite3.Connection, path: Path, intent: tuple[str, int, str], payload: dict) -> None:
     generation = _active_schema(db)
@@ -410,10 +424,16 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
             try:
                 if len(_present_tables(db)) != len(_TABLES):
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_MISSING")
-                complete, generation = db.execute(
-                    "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
+                linux = sys.platform.startswith("linux")
+                if linux:
+                    complete, generation, source = _linux_coverage_row(db) or (0, "", None)
+                else:
+                    complete, generation = db.execute(
+                        "SELECT complete, generation FROM active_coverage WHERE id=1").fetchone() or (0, "")
+                    source = None
                 state = _pass_state(db_path)
-                cold = not complete or generation not in (state.covered, state.empty_birth)
+                source_matches = not linux or _matches_source(inbox, source)
+                cold = not complete or not source_matches or generation not in (state.covered, state.empty_birth)
                 if not generation or (cold and not include_cold):
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
                 frontiers = {shard: (committed, applied) for shard, committed, applied in db.execute(
@@ -437,6 +457,10 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
                 if not complete and (not names or not any(committed)):
                     # 代次编号本身不能证明在这个范围已经登记过原件或写前意图。
                     return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
+                if not cold and linux and not _matches_source(inbox, source):
+                    if not include_cold:
+                        return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_REBUILDING")
+                    cold, source_matches = True, False
             finally:
                 db.rollback()
     except _READ_FAILURES as error:
@@ -447,7 +471,7 @@ def _read_active_shards(inbox: Path, shards: tuple[str, ...], *, limit: int,
         return ActiveShardRead((), (), "STATUS_ACTIVE_INDEX_UNREADABLE", retryable=retryable)
     # 停止可冻结上一代覆盖内的原成员与写前意图；启动核对实际完成前仍是缺口。
     return ActiveShardRead(names, committed, "STATUS_ACTIVE_INDEX_REBUILDING" if cold else "", generation,
-                           needs_stable_spool=not complete)
+                           needs_stable_spool=not complete or not source_matches)
 
 
 # LLM: 只有“库不存在”才算缺失（可协助重建）；其余打开失败一律按不可读处理，绝不判空闲。
@@ -474,15 +498,17 @@ def read_active_frontiers(inbox: Path, shards: tuple[str, ...]) -> tuple[str, tu
 def _read_active_frontiers(inbox: Path, shards: tuple[str, ...], *,
                            deadline: float | None) -> tuple[str, tuple[int, ...]] | None:
     placeholders = ",".join("?" for _ in shards)
+    linux = sys.platform.startswith("linux")
+    source_field = "source_identity" if linux else "NULL"
     try:
         with private_projection_connection(_database(inbox), blocking=deadline is not None, deadline=deadline,
                                            read_only=True) as db:
-            rows = db.execute(f"""SELECT generation, shard, committed FROM active_coverage
+            rows = db.execute(f"""SELECT generation, shard, committed, {source_field} FROM active_coverage
                 LEFT JOIN active_frontiers ON shard IN ({placeholders}) WHERE id=1""", shards).fetchall()
-            if not rows:
+            if not rows or (linux and not _matches_source(inbox, rows[0][3])):
                 return None
             generation = rows[0][0]
-            frontiers = {shard: committed for _, shard, committed in rows}
+            frontiers = {shard: committed for _, shard, committed, _ in rows}
     except _READ_FAILURES:
         return None
     return generation, tuple(frontiers.get(shard, 0) for shard in shards)
@@ -498,10 +524,10 @@ def _valid_leaf(name: str) -> bool:
     return name.endswith(".json")
 
 
-def _unregistered_members(db, inbox, directory, names):
+def _unregistered_members(db, inbox, directory, names, *, verify_existing=False):
     candidates = tuple(name for name in names if _valid_leaf(name))
     members = set()
-    if candidates:
+    if candidates and not verify_existing:
         placeholders = ",".join("?" for _ in candidates)
         members = {name for name, in db.execute(
             f"SELECT name FROM active_members WHERE name IN ({placeholders})", candidates)}
@@ -522,6 +548,26 @@ def _unregistered_members(db, inbox, directory, names):
 def _source_identities(inbox):
     identities = [directory_generation(inbox.parent / folder) for folder in _FOLDERS]
     return tuple(identity[:2] if identity is not None else None for identity in identities)
+
+
+def _source_stamp(sources):
+    return json.dumps(sources, separators=(",", ":"))
+
+
+def _matches_source(inbox, source):
+    return source is not None and source == _source_stamp(_source_identities(inbox))
+
+
+def _bind_linux_source(db, generation, sources):
+    """目录换代与覆盖失效同事务发布，使跨进程读者也看到新的索引代次。"""
+    complete, _, previous = _linux_coverage_row(db, migrate=True)
+    current = _source_stamp(sources)
+    if previous == current:
+        return generation, False, bool(complete)
+    next_generation = uuid.uuid4().hex if previous is not None else generation
+    db.execute("""UPDATE active_coverage SET complete=0, generation=?, source_identity=?
+                  WHERE id=1 AND generation=?""", (next_generation, current, generation))
+    return next_generation, True, False
 
 
 class _LinuxScanSourceChanged(BlockingIOError):
@@ -584,14 +630,14 @@ class _LinuxActiveScan:
         self.pages.append(result)
         return result
 
-    def read(self, db_path):
+    def read(self, db_path, *, verify_existing):
         observed = {}
         consumed = 0
         with private_projection_connection(db_path, blocking=False, read_only=True) as db:
             for index in range(_ACTIVE_INDEX_STEP_DIRECTORY_PAGES_COUNT):
                 folder, names, eof = self.page(index)
                 directory = self.inbox.parent / _FOLDERS[folder]
-                page_observed = _unregistered_members(db, self.inbox, directory, names)
+                page_observed = _unregistered_members(db, self.inbox, directory, names, verify_existing=verify_existing)
                 if page_observed is None:
                     return consumed, False, observed
                 observed.update(page_observed)
@@ -750,13 +796,16 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
         now = time.time()
         with private_projection_connection(db_path, blocking=False) as db:
             generation = _ensure_schemas(db)
+            sources = _source_identities(inbox) if scan is not None else None
+            source_rebound = False
+            if scan is not None:
+                generation, source_rebound, source_complete = _bind_linux_source(db, generation, sources)
             intents = db.execute("SELECT shard, seq, name FROM active_intents ORDER BY shard, seq LIMIT ?",
                                  (_ACTIVE_INDEX_PAGE_ENTRIES_COUNT,)).fetchall()
             cleanup = [name for name, in db.execute(
                 "SELECT name FROM active_members WHERE name>? ORDER BY name LIMIT ?",
                 (state.clean_after, _ACTIVE_INDEX_PAGE_ENTRIES_COUNT))]
-        sources = _source_identities(inbox) if scan is not None else None
-        if state.generation != generation or state.sources != sources:
+        if source_rebound or state.generation != generation or state.sources != sources:
             state.covered = ""
             if state.sources is not None and state.sources != sources:
                 state.empty_birth = ""
@@ -769,7 +818,8 @@ def reconcile_active_slice(inbox: Path, *, wait: bool = False) -> bool:
             if scan.generation != generation or scan.sources != sources:
                 scan.reset(generation, sources)
             try:
-                consumed, eof, observed = scan.read(db_path)
+                # 已绑定且完整的旧目录可复用成员。新目录即使文件同名，也须重新核读归属。
+                consumed, eof, observed = scan.read(db_path, verify_existing=not source_complete)
                 if _source_identities(inbox) != sources:
                     raise _LinuxScanSourceChanged("Gateway active index source changed while reading")
             except _LinuxScanSourceChanged:

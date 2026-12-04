@@ -99,10 +99,10 @@ inbox = Path(sys.argv[1])
 names = []
 original = active._unregistered_members
 
-def observe(db, inbox, directory, page):
+def observe(db, inbox, directory, page, **kwargs):
     if directory == inbox:
         names.extend(page)
-    return original(db, inbox, directory, page)
+    return original(db, inbox, directory, page, **kwargs)
 
 active._unregistered_members = observe
 for _ in range(8):
@@ -176,10 +176,10 @@ def test_public_linux_reconcile_reuses_exact_directory_frontier(tmp_path, monkey
     observed = []
     unregistered_members = active._unregistered_members
 
-    def observe(db, inbox, directory, names):
+    def observe(db, inbox, directory, names, **kwargs):
         if directory == paths.inbox:
             observed.extend(names)
-        return unregistered_members(db, inbox, directory, names)
+        return unregistered_members(db, inbox, directory, names, **kwargs)
 
     monkeypatch.setattr(active, "_unregistered_members", observe)
     assert _reconcile(paths.inbox, on_restart=observed.clear)
@@ -276,7 +276,7 @@ def test_public_linux_lane_aborts_locked_page_and_restarts_without_coverage(tmp_
 
     with monkeypatch.context() as patches:
         patches.setattr(active._LinuxActiveScan, "page", page)
-        patches.setattr(active, "_unregistered_members", lambda *args: None)
+        patches.setattr(active, "_unregistered_members", lambda *args, **kwargs: None)
         patches.setattr(active, "_ACTIVE_INDEX_BUSY_READ_WAIT_SECONDS", 0.0)
         active._run_lane(paths.inbox)
 
@@ -293,3 +293,156 @@ def test_public_linux_lane_aborts_locked_page_and_restarts_without_coverage(tmp_
         pytest.fail("执行业务重新唤醒后未能完成目录扫描")
     assert _members(paths.inbox) == expected
     assert state.done and state.covered == state.generation
+
+
+@pytest.mark.parametrize("covered_by", ["inventory", "empty_birth"])
+@pytest.mark.parametrize("folder", ["pending", "processing"])
+def test_published_linux_coverage_rejects_replaced_source(tmp_path, covered_by, folder):
+    paths, _ = _spool(tmp_path / "spool", 0)
+    database = active._database(paths.inbox)
+    if covered_by == "inventory":
+        assert not _reconcile(paths.inbox)
+    else:
+        path = paths.inbox / "peer.json"
+        payload = {"id": "peer", "user_id": "peer-owner"}
+        with active.private_projection_connection(database) as db:
+            intent = active.register_active_intent(db, path, payload)
+        path.write_text(json.dumps(payload))
+        with active.private_projection_connection(database) as db:
+            active.resolve_active_intent(db, path, intent, payload)
+
+    shards = ("user:cursor-owner",)
+    before = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert before.gap == "" and before.names == ()
+    assert active.read_active_frontiers(paths.inbox, shards) == (before.generation, before.committed)
+
+    directory = paths.inbox.parent / folder
+    directory.rename(directory.with_name(f"old-{folder}"))
+    directory.mkdir()
+    restored = directory / "restored.json"
+    restored.write_text(json.dumps({"id": "restored", "user_id": "cursor-owner"}))
+
+    assert active.read_active_shards(paths.inbox, shards, limit=32).gap == "STATUS_ACTIVE_INDEX_REBUILDING"
+    assert active.read_active_frontiers(paths.inbox, shards) != (before.generation, before.committed)
+    for _ in range(8):
+        if not _reconcile(paths.inbox):
+            break
+    else:
+        pytest.fail("旧目录覆盖撤销后没有重新核验恢复目录")
+    after = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert after.gap == "" and after.names == (restored.name,)
+    assert after.generation != before.generation
+
+
+def test_linux_rebuild_in_other_process_replaces_frontier_authority(tmp_path):
+    paths, expected = _spool(tmp_path / "spool", 1)
+    assert not _reconcile(paths.inbox)
+    shards = ("user:cursor-owner",)
+    before = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert not before.gap and set(before.names) == expected
+
+    old = paths.inbox.with_name("old-pending")
+    paths.inbox.rename(old)
+    paths.inbox.mkdir()
+    for name in expected:
+        (paths.inbox / name).write_bytes((old / name).read_bytes())
+
+    script = """
+import sys
+from pathlib import Path
+from agent_py_agent.agent.gateway_parts import request_active_index as active
+
+inbox = Path(sys.argv[1])
+for _ in range(8):
+    try:
+        if not active.reconcile_active_slice(inbox, wait=True):
+            break
+    except active._LinuxScanSourceChanged:
+        continue
+else:
+    raise AssertionError("restarted process failed to certify replacement")
+assert active._pass_state(active._database(inbox)).covered
+"""
+    subprocess.run([sys.executable, "-B", "-c", script, str(paths.inbox)], check=True, timeout=30)
+
+    # 同名同分片不会推进水位；只有覆盖代次轮换才能拒绝旧的两段读证明。
+    frontier = active.read_active_frontiers(paths.inbox, shards)
+    assert frontier is not None
+    assert frontier[1] == before.committed
+    assert frontier[0] != before.generation
+    assert active.read_active_shards(paths.inbox, shards, limit=32).gap == "STATUS_ACTIVE_INDEX_REBUILDING"
+    assert not _reconcile(paths.inbox)
+    current = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert not current.gap and set(current.names) == expected
+    assert (current.generation, current.committed) == frontier
+
+
+def test_legacy_linux_coverage_requires_reconciliation_before_binding(tmp_path):
+    paths, expected = _spool(tmp_path / "spool", 1)
+    assert not _reconcile(paths.inbox)
+    database = active._database(paths.inbox)
+    shards = ("user:cursor-owner",)
+    before = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert not before.gap
+    with active.private_projection_connection(database) as db:
+        db.execute("ALTER TABLE active_coverage DROP COLUMN source_identity")
+
+    assert active.read_active_shards(paths.inbox, shards, limit=32).gap == "STATUS_ACTIVE_INDEX_REBUILDING"
+    assert active.read_active_frontiers(paths.inbox, shards) is None
+    with active.private_projection_connection(database, read_only=True) as db:
+        assert "source_identity" not in {column[1] for column in db.execute("PRAGMA table_info(active_coverage)")}
+    assert not _reconcile(paths.inbox)
+    current = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert not current.gap and set(current.names) == expected
+    assert current.generation == before.generation
+
+
+def test_linux_shard_rechecks_source_at_return_and_proves_missing_directory(tmp_path, monkeypatch):
+    paths, _ = _spool(tmp_path / "spool", 0)
+    paths.processing.rmdir()
+    assert not _reconcile(paths.inbox)
+    shards = ("user:cursor-owner",)
+    before = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert not before.gap
+
+    original = active._matches_source
+    checked = 0
+
+    def create_on_first_check(inbox, source):
+        nonlocal checked
+        result = original(inbox, source)
+        checked += 1
+        if checked == 1:
+            assert result
+            paths.processing.mkdir()
+            (paths.processing / "arrived.json").write_text(json.dumps({"id": "arrived", "user_id": "cursor-owner"}))
+        return result
+
+    monkeypatch.setattr(active, "_matches_source", create_on_first_check)
+    during = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert checked == 2 and during.gap == "STATUS_ACTIVE_INDEX_REBUILDING"
+    assert not during.names
+    assert active.read_active_frontiers(paths.inbox, shards) is None
+    assert not _reconcile(paths.inbox)
+    after = active.read_active_shards(paths.inbox, shards, limit=32)
+    assert not after.gap and after.names == ("arrived.json",)
+    assert after.generation != before.generation
+
+
+def test_linux_replaced_source_revalidates_existing_member_owner(tmp_path):
+    paths, expected = _spool(tmp_path / "spool", 1)
+    assert not _reconcile(paths.inbox)
+    name, = expected
+    old_shards = ("user:cursor-owner",)
+    new_shards = ("user:new-owner",)
+    assert active.read_active_shards(paths.inbox, old_shards, limit=32).names == (name,)
+
+    paths.inbox.rename(paths.inbox.with_name("previous-pending"))
+    paths.inbox.mkdir()
+    (paths.inbox / name).write_text(json.dumps({"id": name, "user_id": "new-owner"}))
+    assert active.read_active_shards(paths.inbox, new_shards, limit=32).gap == "STATUS_ACTIVE_INDEX_REBUILDING"
+    assert not _reconcile(paths.inbox)
+    old = active.read_active_shards(paths.inbox, old_shards, limit=32)
+    new = active.read_active_shards(paths.inbox, new_shards, limit=32)
+    assert not old.gap and not old.names
+    assert not new.gap and new.names == (name,)
