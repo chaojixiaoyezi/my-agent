@@ -566,7 +566,7 @@ def _confirm_orphan_cleanup(manager, request, authority) -> None:
     with manager.creation_guard():
         if manager.runtime_db is None or manager.runtime_db.agent_run_for_run_id(request.task.id) is not None:
             raise RuntimeConflictError("缺权威取消的执行账已变化，需重新核对原 run")
-        manager.mutate(request.task.id, confirm)
+        manager.mutate(request.task.id, confirm, defer_projection=True)
 
 
 def _runner_never_started_handler(manager, authority) -> bool:
@@ -758,7 +758,7 @@ def _close_projection(agent: object, request: CancelSubagentTaskRequest, authori
         current.runner_active_attempt_id = ""
 
     if authority_absent or not preserved or agent.subagents.runtime_db is None:
-        task = agent.subagents.mutate(task.id, close)
+        task = agent.subagents.mutate(task.id, close, defer_projection=True)
     if not preserved and applied[0]:
         label = "cancel_subagents" if projection == TaskStatus.CANCELLED.value else "task_control"
         agent.subagents.actions._append_task_work_log(task, f"{label}: status={projection} reason={request.reason}")

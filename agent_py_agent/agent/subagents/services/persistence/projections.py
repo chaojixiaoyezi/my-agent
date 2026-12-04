@@ -8,10 +8,9 @@ blocking the canonical save.
 Projections are published after the canonical guard is released.  A per-run
 publication lock, canonical revision check and published-revision watermark keep an older commit from
 overwriting or appending after a newer one, and a per-commit pending marker lets a
-later replay converge a commit whose publication was interrupted.  The replay holds
-the run's canonical guard (try-acquired) through load and publication and defers a
-run whose run_index commit is still pending, so it only publishes fully committed
-revisions; I/O failures of the fence bookkeeping defer the publication to the
+later replay converge a commit whose publication was interrupted. Replay captures
+a fully indexed snapshot under the canonical guard, releases it, and verifies the
+snapshot under the publication lock before writing derived data. I/O failures of the fence bookkeeping defer the publication to the
 replay instead of failing the already committed save.  The watermark only advances
 when every required projection step succeeded; a failed step keeps the revision's
 pending marker so the replay retries it.
@@ -41,7 +40,9 @@ from ....common.json_io import (
 )
 from ....common.nofollow_fs import (
     create_private_file_beneath,
+    inspect_file_snapshot_beneath,
     list_names_beneath,
+    open_directory_beneath,
     open_private_lock_beneath_tightened,
     open_readonly_file_beneath,
     read_bytes_snapshot_beneath,
@@ -61,9 +62,10 @@ from ....user_space.home_indexes import (
 )
 from ...models import SubAgentTask
 from ..agent_run_state import (
+    CANONICAL_STATE_FILENAME,
     build_agent_run_state,
     build_owner_agent_projection,
-    canonical_state_path_from_payload,
+    canonical_state_path_for_task,
     is_agent_state_locator,
 )
 from ..control_plane_projection import sync_subagent_control_plane_projection
@@ -182,55 +184,85 @@ def rebuild_derived_projections(manager: Any, run_id: str) -> tuple[ProjectionRe
     return _rebuild_published(manager, run_id, force=True)[1]
 
 
-# LLM: 发表锁内读取最新 canonical。force（公开重建入口）时 canonical 是权威：总是重建并把水位设为该版本，回退过的
-#   canonical 也能重新发表；重放（非 force）时登记版本全部不高于水位就连 canonical 也不读，锁内 canonical 版本不高于
-#   水位说明已完整发表，都不再同步，避免重复的全局索引追加。run 定位目录或 canonical 已被移除时重放返回 (None, ())，
-#   公开重建抛 FileNotFoundError，均不重建目录。没有工作区的调用方保持原无栅栏重建。
-#   重放先非阻塞取该 run 的 canonical guard 并持有到发表结束（提交者释放 guard 后才取发表锁，无锁环）：提交仍在 guard
-#   内（canonical 与登记已写、locator 或 run_index 未写）时让路给提交者（锁忙 BlockingIOError）；run_index 仍有该 run 的
-#   未结提交（提交中途失败或崩溃）时让路给索引恢复（ProjectionAwaitingIndexRecovery），恢复后重新武装重放。重放因此
-#   只发表已完整提交的版本，不会先于 run_index 发表。公开重建可能在调用方已持 guard 时进入，不取 guard。
-#   任一必需步骤失败时水位不前进：重放抛 ProjectionStepsFailed（登记保留、计入 errors），公开重建原样返回步骤记录。
-# 函数用途: 从 canonical 重建派生投影，返回 (重建后的水位, 各步骤记录)；blocking=False 时锁正忙抛 BlockingIOError，
-#   须让给索引恢复时抛其子类 ProjectionAwaitingIndexRecovery。
+@dataclass(frozen=True)
+class _CanonicalProjectionSnapshot:
+    path: Path
+    revision: int
+    payload: dict[str, Any]
+
+
+def _same_replay_snapshot(expected: _CanonicalProjectionSnapshot, current: _CanonicalProjectionSnapshot) -> bool:
+    if (expected.path, expected.revision) != (current.path, current.revision):
+        return False
+    if expected.payload == current.payload:
+        return True
+    # runner 会话心跳在相同版本内刷新。重放仍使用锁内已确认的旧正文。
+    return _without_runner_heartbeat(expected.payload) == _without_runner_heartbeat(current.payload)
+
+
+def _without_runner_heartbeat(payload: dict[str, Any]) -> dict[str, Any]:
+    fields = dict(payload)
+    fields.pop("heartbeat_at", None)
+    fields.pop("updated_at", None)
+    attributes = fields.get("attributes")
+    if isinstance(attributes, dict):
+        fields["attributes"] = {
+            key: value for key, value in attributes.items()
+            if key not in {"runner_session", "runner_session_history"}
+        }
+    return fields
+
+
+def _committed_replay_snapshot(manager: Any, workspace: Path, key: str) -> _CanonicalProjectionSnapshot | None:
+    with ExitStack() as stack:
+        if not _enter_canonical_guard(stack, workspace, key):
+            return None
+        if _awaiting_index_recovery(manager, workspace, key):
+            raise ProjectionAwaitingIndexRecovery(f"subagent run awaits pending run index recovery: {key}")
+        return _read_canonical_snapshot(workspace, key)
+
+
 def _rebuild_published(
     manager: Any,
     run_id: str,
     *,
     force: bool,
     blocking: bool = True,
-    newest_pending: int = 0,
 ) -> tuple[int | None, tuple[ProjectionRecord, ...]]:
+    from .service import task_from_payload
+
     workspace = getattr(manager, "workspace", None)
     if workspace is None:
         task = manager.load(run_id)
         return _revision(task), _sync_task_projections(manager, task)
     workspace = Path(workspace)
     key = validate_opaque_id(run_id, kind="run_id")
-    with ExitStack() as stack:
-        if not force and not _enter_canonical_guard(stack, workspace, key):
+    expected = None
+    if not force:
+        expected = _committed_replay_snapshot(manager, workspace, key)
+        if expected is None:
             return None, ()
+    with ExitStack() as stack:
         if not _enter_publication_lock(stack, workspace, key, blocking=blocking):
             if force:
                 raise FileNotFoundError(f"subagent run locator directory missing: {key}")
             return None, ()
-        published = _published_revision(workspace, key)
-        if not force and newest_pending <= published:
-            return published, ()
-        try:
-            task = manager.load(run_id)
-        except FileNotFoundError:
+        current = _read_canonical_snapshot(workspace, key)
+        if current is None:
             if force:
-                raise
-            if _awaiting_index_recovery(manager, workspace, key):
-                raise ProjectionAwaitingIndexRecovery(
-                    f"subagent run awaits pending run index recovery: {key}") from None
+                raise FileNotFoundError(f"subagent run locator missing: {key}")
             return None, ()
-        revision = _revision(task)
-        if not force and revision <= published:
+        # 快照变动时交给提交者发表，或由锁忙回查重新获取已完成索引的快照。
+        if expected is not None and not _same_replay_snapshot(expected, current):
+            raise BlockingIOError(f"subagent canonical state changed during projection replay: {key}")
+        snapshot = expected if expected is not None else current
+        published = _published_revision(workspace, key)
+        revision = snapshot.revision
+        if not force and (
+            revision == published or (revision < published and not _projection_marker_exists(workspace, key, revision))
+        ):
             return published, ()
-        if not force and _awaiting_index_recovery(manager, workspace, key):
-            raise ProjectionAwaitingIndexRecovery(f"subagent run awaits pending run index recovery: {key}")
+        task = task_from_payload(snapshot.payload)
         records = _sync_task_projections(manager, task)
         failed = failed_projection_steps(records)
         if failed:
@@ -252,12 +284,15 @@ def _revision(task: SubAgentTask) -> int:
     return max(0, int(task.state_revision or 0))
 
 
-# LLM: canonical guard 内、canonical 写入之后登记，不刷盘：进程崩溃后登记仍在；断电可能丢登记，届时由该 run 的
-#   下一次提交重新发表。登记失败只失去自动重放（退回下一次提交收敛），不阻断权威提交。
-# 函数用途: 为一次已写入的 canonical 版本留下待发表登记。
-def note_projection_pending(workspace: Path, key: str, revision: int) -> None:
+def note_projection_pending(workspace: Path, key: str, revision: int, *, required: bool = False) -> None:
+    parts = (PROJECTION_PENDING_DIR_NAME, f"{key}.{int(revision)}")
+    if required:
+        write_text_atomic_beneath(workspace, parts, "")
+        # 首次创建待发表目录时，父目录也要刷盘才能保证断电后可重放。
+        _sync_projection_directory(workspace, ())
+        return
     try:
-        descriptor = create_private_file_beneath(workspace, (PROJECTION_PENDING_DIR_NAME, f"{key}.{int(revision)}"))
+        descriptor = create_private_file_beneath(workspace, parts)
     except FileExistsError:
         return
     except (OSError, ValueError) as exc:
@@ -266,12 +301,6 @@ def note_projection_pending(workspace: Path, key: str, revision: int) -> None:
     os.close(descriptor)
 
 
-# LLM: 发表锁串行同一 run 的全部发表者，canonical guard 已释放，其它写者可继续提交。锁内总是复核当前 canonical
-#   版本，避免水位未写成时较旧提交覆盖较新视图。canonical 合法回退时仍允许同步其当前版本。较旧提交因此不会覆盖文件或
-#   追加全局索引；run 已被移除时只撤销登记。栅栏簿记（取锁、读版本、写水位）的 I/O 失败抛
-#   ProjectionFenceUnavailable 且保留登记，由调用方重新武装重放；派生投影同步自身的异常照原样抛出。任一必需步骤
-#   失败（记录为 failed）时不写水位、不撤销登记，原样返回步骤记录，由调用方重新武装重放重试该版本。
-# 函数用途: 在 canonical guard 之外按版本栅栏发表一次提交的派生投影，全部必需步骤完成后撤销该提交的待发表登记。
 def publish_derived_projections(
     manager: Any,
     task: SubAgentTask,
@@ -283,17 +312,32 @@ def publish_derived_projections(
 ) -> tuple[ProjectionRecord, ...]:
     workspace = Path(workspace)
     revision = _revision(task)
+    marker = f"{key}.{revision}"
     records: tuple[ProjectionRecord, ...] = ()
     with ExitStack() as stack:
         try:
-            due = _enter_publication_lock(stack, workspace, key)
-            if due:
-                current = _canonical_revision(workspace, key)
-                published = _published_revision(workspace, key)
-                due = revision == current and revision != published
+            locked = _enter_publication_lock(stack, workspace, key)
+            if not locked:
+                _clear_projection_pending(workspace, marker)
+                return ()
+            current = _read_canonical_snapshot(workspace, key)
+            published = _published_revision(workspace, key)
+            if current is None:
+                _clear_projection_pending(workspace, marker)
+                return ()
+            if current.revision != revision:
+                # 新版本没有接手时，老登记仍能让重放发现当前权威版本。
+                if current.revision <= revision or (
+                    published != current.revision and not _sync_successor_marker(workspace, key, current.revision)
+                ):
+                    raise ProjectionFenceUnavailable("current canonical revision lacks a published or durable successor marker")
+                _clear_projection_pending(workspace, marker)
+                return ()
+            if current.path != (canonical_state_path_for_task(task) or workspace / key / "task.json"):
+                raise ValueError("canonical projection path changed")
         except (OSError, ValueError, TypeError) as exc:
             raise ProjectionFenceUnavailable(f"subagent projection fence unavailable: {type(exc).__name__}") from exc
-        if due:
+        if revision != published:
             records = sync_derived_projections(manager, task, task_dir, owner_projection)
             if failed_projection_steps(records):
                 return records
@@ -302,15 +346,44 @@ def publish_derived_projections(
             except OSError as exc:
                 raise ProjectionFenceUnavailable(
                     f"subagent projection watermark not recorded: {type(exc).__name__}") from exc
-    _clear_projection_pending(workspace, f"{key}.{revision}")
+        _clear_projection_pending(workspace, marker)
     return records
+
+
+def _projection_marker_exists(workspace: Path, key: str, revision: int) -> bool:
+    parts = (PROJECTION_PENDING_DIR_NAME, f"{key}.{revision}")
+    return inspect_file_snapshot_beneath(workspace, parts) is not None
+
+
+def _sync_successor_marker(workspace: Path, key: str, revision: int) -> bool:
+    parts = (PROJECTION_PENDING_DIR_NAME, f"{key}.{revision}")
+    try:
+        descriptor = open_readonly_file_beneath(workspace, parts)
+    except FileNotFoundError:
+        return False
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
+    _sync_projection_directory(workspace, parts[:-1])
+    _sync_projection_directory(workspace, ())
+    return True
+
+
+def _sync_projection_directory(workspace: Path, parts: tuple[str, ...]) -> None:
+    descriptor = open_directory_beneath(workspace, parts)
+    try:
+        os.fsync(descriptor)
+    finally:
+        os.close(descriptor)
 
 
 # LLM: 登记按 run 分组，每个 run 经 canonical guard 与发表锁（均非阻塞）处理一次：任一被占用说明有提交者或发表者
 #   在途，跳过由它完成，并把该 run 的全部登记 (run_id, 版本) 记入 lock_busy，供闩住后的入口点查复核（持有者若没发表
 #   就退出，登记仍在而锁已空闲）；run_index 仍有未结提交时让给索引恢复（同计 busy、登记保留，但不记入 lock_busy，由
-#   恢复重新武装）；其余按 _rebuild_published 的重放语义只在 canonical 高于水位时同步。只撤销版本不高于水位的登记；
-#   run 定位目录已移除、或 locator 已不在且没有待恢复的提交时登记无对象可发表，全部撤销；其它失败保留登记、计入
+#   恢复重新武装）；其余同步尚未发表的当前版本。回退后仍有当前版本精确登记时，以该版本重建并重置水位。
+#   只撤销版本不高于本次确认水位的登记；
+#   run 定位目录、locator 或整个规范运行目录已移除，且没有待恢复的提交时，登记无对象可发表，全部撤销；其它失败保留登记、计入
 #   errors，并把该 run 记入 failed；其中可重试的存储/依赖失败（见 _replay_failure_retryable）另记入 retryable，
 #   供调度方与永久坏记录区分。
 # 函数用途: 收敛 canonical 已提交但派生投影未发表完成的 run，返回重放、跳过、撤销、在途和失败计数。
@@ -335,8 +408,7 @@ def replay_pending_projections(
     for key, entries in markers.items():
         newest = max(revision for revision, _ in entries)
         try:
-            published, records = _rebuild_published(manager, key, force=False, blocking=False,
-                                                    newest_pending=newest)
+            published, records = _rebuild_published(manager, key, force=False, blocking=False)
         except ProjectionAwaitingIndexRecovery:
             report["busy"] += 1
             continue
@@ -406,7 +478,7 @@ def projection_locks_held(workspace: Path, key: str) -> bool:
     return False
 
 
-# LLM: 登记只提示“可能未发表”，撤销不刷目录：断电后复现的登记只会多一次幂等重放（水位已覆盖时连 canonical 也不读）。
+# LLM: 登记只提示“可能未发表”，撤销不刷目录：断电后复现的登记只会多一次幂等重放。
 # 函数用途: 撤销一条待发表登记，缺失视为已撤销。
 def _clear_projection_pending(workspace: Path, name: str) -> None:
     try:
@@ -452,35 +524,50 @@ def _awaiting_index_recovery(manager: Any, workspace: Path, key: str) -> bool:
     return (workspace / key).is_dir() and run_index.pending_record(key) is not None
 
 
-def _canonical_revision(workspace: Path, key: str) -> int:
+def _read_canonical_snapshot(workspace: Path, key: str) -> _CanonicalProjectionSnapshot | None:
     # 从当前定位读规范记录，延迟快照可能仍指向已更换的物理位置。
-    payload = _read_projection_json(workspace, (key, "task.json"), MAX_PROJECTION_STATE_CHECK_BYTES)
+    path = workspace / key / "task.json"
+    try:
+        payload = _read_projection_json(workspace, (key, "task.json"), MAX_PROJECTION_STATE_CHECK_BYTES)
+    except FileNotFoundError:
+        return None
+    if payload is None:
+        return None
     if is_agent_state_locator(payload):
         if payload.get("run_id") != key:
             raise ValueError("canonical projection locator identity unavailable")
         root = Path(str(payload.get("task_workspace_dir") or ""))
-        run_workspace = Path(str(payload.get("agent_run_workspace_dir") or ""))
+        run_workspace = Path(str(payload.get("agent_run_workspace_dir") or "").strip())
         if not root.is_absolute() or root == Path(root.anchor) or ".." in root.parts:
             raise ValueError("canonical projection locator workspace unavailable")
-        try:
-            canonical = canonical_state_path_from_payload(payload, workspace=root)
-        except RuntimeError as exc:  # 较旧 Python 的路径解析在遇到循环软链接时抛此异常。
-            raise ValueError("canonical projection locator route unavailable") from exc
-        if canonical is None:
+        if ".." in run_workspace.parts or not run_workspace.is_relative_to(root):
             raise ValueError("canonical projection locator route unavailable")
-        parts = run_workspace.relative_to(root).parts + (canonical.name,)
-        # 域校验使用解析后的路径，实际读取保留原组件供 no-follow 核验。
-        payload = _read_projection_json(root, parts, MAX_PROJECTION_STATE_CHECK_BYTES)
+        path = run_workspace / CANONICAL_STATE_FILENAME
+        # 保留原路径组件，由 no-follow 读链确认每一级仍在该工作区内。
+        parts = path.relative_to(root).parts
+        try:
+            payload = _read_projection_json(root, parts, MAX_PROJECTION_STATE_CHECK_BYTES)
+        except FileNotFoundError:
+            payload = None
+        if payload is None:
+            try:
+                descriptor = open_directory_beneath(root, parts[:-1])
+            except FileNotFoundError:
+                return None
+            os.close(descriptor)
+            raise ValueError("canonical projection state unavailable")
+        if str(payload.get("agent_run_workspace_dir") or "").strip() != str(path.parent):
+            raise ValueError("canonical projection state path mismatch")
     revision = payload.get("state_revision", 0)
     if payload.get("id") != key or type(revision) is not int or revision < 0:
         raise ValueError("canonical projection identity or revision unavailable")
-    return revision
+    return _CanonicalProjectionSnapshot(path, revision, payload)
 
 
-def _read_projection_json(root: Path, parts: tuple[str, ...], max_bytes: int) -> dict[str, Any]:
+def _read_projection_json(root: Path, parts: tuple[str, ...], max_bytes: int) -> dict[str, Any] | None:
     snapshot = read_bytes_snapshot_beneath(root, parts, max_bytes=max_bytes)
     if snapshot is None:
-        return {}
+        return None
     payload = decode_json_document(snapshot.content)
     if not isinstance(payload, dict):
         raise ValueError("projection fence record must be a JSON object")
@@ -495,7 +582,7 @@ def _published_revision(workspace: Path, key: str) -> int:
                                         MAX_PROJECTION_WATERMARK_CHECK_BYTES)
     except ValueError:
         return 0
-    value = payload.get("published_revision")
+    value = payload.get("published_revision") if payload is not None else None
     return value if type(value) is int and value > 0 else 0
 
 

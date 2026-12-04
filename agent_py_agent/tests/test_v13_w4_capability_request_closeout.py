@@ -548,12 +548,134 @@ def test_headless_stream_steer_stop_new_restart_next_conversation(tmp_path, monk
     workspace = restarted.subagents.workspace
     assert workspace == agent.subagents.workspace
     _retire_idle_run_index(workspace)
-    # 夹具的请求已收口且原线程已加入；沿真实空闲时钟仅退役该入站投影。
+    # 夹具的请求已收口且原线程已加入；按各库的真实池生命周期退役已归还的连接。
     admission_path = paths.root / "requests" / "inbox-admission.sqlite3"
+    recovery_path = paths.root / "projection_state" / "recovery_pending.sqlite3"
     held = sqlite_pool.held_connections_by_db()
     assert all(counts["in_use"] == 0 for path, counts in held.items()
                if Path(path).is_relative_to(paths.root))
     _retire_idle_gateway_fixture_path(admission_path)
+    _retire_idle_gateway_fixture_path(recovery_path)
     # 仍用严格身份集合校验所有 FD，包含本库未归还或其他来源的新增句柄。
     after_fds = _wait_for_fd_convergence(original_fds)
     assert after_fds <= original_fds, ('new live descriptors', after_fds - original_fds)
+
+
+@pytest.mark.parametrize("recovery", [False, True])
+@pytest.mark.parametrize("scoped_owner", [False, True], ids=["local-main", "feishu-owner"])
+def test_final_capability_closeout_hands_pending_publication_to_terminal_revision(
+    hot, monkeypatch, recovery, scoped_owner, tmp_path,
+):
+    import json
+    from concurrent.futures import ThreadPoolExecutor
+    from pathlib import Path
+    from threading import Event
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.core import SimpleAgent
+    from agent_py_agent.agent.gateway_parts.request_worker import _resolve_request_agent
+    from agent_py_agent.agent.settings import AgentConfig
+    from agent_py_agent.agent.subagents.capability_request_expiry import (
+        close_existing_capability_requests,
+    )
+    from agent_py_agent.agent.subagents.services.persistence import projections, service
+
+    if scoped_owner:
+        base = SimpleAgent(AgentConfig(
+            model_backend="echo",
+            my_agent_home=str(tmp_path / "scoped-home"),
+            gateway_per_user_owner_scoping=True,
+        ), tmp_path / "scoped-workspace")
+        agent = _resolve_request_agent(base, {"user_id": "ou_member", "metadata": {
+            "user_id": "ou_member", "channel": "feishu", "channel_chat_type": "group",
+            "channel_chat_id": "oc_capability_closeout",
+        }})
+        assert agent.home_paths.owner_kind == "group"
+        hot = SimpleNamespace(agent=agent)
+    manager = hot.agent.subagents
+    task, request = _blocked(hot)
+    older_ready, release = Event(), Event()
+    old_revisions = []
+    original = service.publish_derived_projections
+
+    def stall_old_commit(manager, snapshot, *args, **kwargs):
+        if snapshot.id == task.id and snapshot.current_step == "仍在等候授权":
+            old_revisions.append(snapshot.state_revision)
+            older_ready.set()
+            assert release.wait(15)
+        return original(manager, snapshot, *args, **kwargs)
+
+    monkeypatch.setattr(service, "publish_derived_projections", stall_old_commit)
+    monkeypatch.setattr(manager.persistence, "_ensure_projection_replay", lambda **_: None)
+    with ThreadPoolExecutor(max_workers=1) as executor:
+        old_commit = executor.submit(manager.mutate, task.id, lambda task: setattr(task, "current_step", "仍在等候授权"))
+        try:
+            assert older_ready.wait(5)
+            (old_revision,) = old_revisions
+            assert projections.projection_pending_noted(manager.workspace, task.id, old_revision)
+            if recovery:
+                close_existing_capability_requests(
+                    manager.workspace, task.parent_id, "parent_turn_ended", {task.id: (request.id,)},
+                )
+            else:
+                assert close_stale_capability_requests(
+                    manager, parent_task_id=task.parent_id, reason="parent_turn_ended", run_ids=(task.id,),
+                ) == [task.id]
+            terminal = manager.load(task.id)
+            assert terminal.status == "CANCELLED"
+            assert terminal.state_revision > old_revision
+            assert projections.projection_pending_noted(manager.workspace, task.id, terminal.state_revision)
+            assert terminal.latest_status_report.state == "CANCELLED"
+            assert terminal.latest_status_report.current_step == "已过期"
+        finally:
+            release.set()
+        assert old_commit.result(timeout=5).state_revision == old_revision
+
+    assert not projections.projection_pending_noted(manager.workspace, task.id, old_revision)
+    assert projections.projection_pending_noted(manager.workspace, task.id, terminal.state_revision)
+    assert projections.replay_pending_projections(manager)["replayed"] == 1
+    status_report = json.loads(Path(terminal.status_report_json).read_text(encoding="utf-8"))
+    owner_projection = Path(manager.owner_home_dir) / "agents" / task.id / "state.json"
+    assert status_report["state"] == "CANCELLED"
+    assert json.loads(owner_projection.read_text(encoding="utf-8"))["status"] == "CANCELLED"
+    assert projections._published_revision(manager.workspace, task.id) == terminal.state_revision
+    assert not projections.projection_pending_noted(manager.workspace, task.id, terminal.state_revision)
+
+
+def test_retried_closeout_rearms_terminal_publication_without_reducing_again(hot, monkeypatch):
+    from agent_py_agent.agent.subagents.capability_request_expiry import (
+        close_existing_capability_requests,
+    )
+    from agent_py_agent.agent.subagents.services.persistence import projections, service
+
+    task, request = _blocked(hot)
+    manager = hot.agent.subagents
+    locator = manager.workspace / task.id / "run.json"
+    original = service.write_private_json_file_atomic
+    failed, wakeups = [], []
+
+    def fail_one_locator(path, payload):
+        if path == locator and not failed:
+            failed.append(path)
+            raise OSError("locator write interrupted")
+        return original(path, payload)
+
+    def closeout():
+        close_existing_capability_requests(
+            manager.workspace, task.parent_id, "parent_turn_ended", {task.id: (request.id,)},
+        )
+
+    monkeypatch.setattr(service, "write_private_json_file_atomic", fail_one_locator)
+    monkeypatch.setattr(service, "_request_projection_replay", wakeups.append)
+    with pytest.raises(OSError, match="locator write interrupted"):
+        closeout()
+    terminal = manager.load(task.id)
+    assert terminal.status == "CANCELLED"
+    assert projections.projection_pending_noted(manager.workspace, task.id, terminal.state_revision)
+    assert not wakeups
+    closeout()
+    assert manager.load(task.id).state_revision == terminal.state_revision
+    assert not manager.persistence.run_index.pending_record(task.id)
+    assert wakeups == [manager.persistence]
+    assert projections.replay_pending_projections(manager)["replayed"] == 1
+    assert projections._published_revision(manager.workspace, task.id) == terminal.state_revision

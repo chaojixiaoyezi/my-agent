@@ -152,7 +152,7 @@ def _prepare_stop(host: object, run_id: str, action: str):
             attrs[TASK_CONTROL_ATTR] = _requested_record(current, action, owner, now)
             current.attributes = attrs
 
-        task = manager.mutate(task.id, request)
+        task = manager.mutate(task.id, request, defer_projection=True)
         generation = task_control_generation(task)
         batch = prepare_subagent_stops(host, [CancelSubagentTaskRequest(
             task, _STOP_REASONS[action], source=TASK_CONTROL_SOURCE,
@@ -283,7 +283,7 @@ def _settle_requested(manager: object, task: object, state: str, *, generation: 
         attrs[TASK_CONTROL_ATTR] = {**control, "state": state, "settled_at": time.time()}
         current.attributes = attrs
 
-    return manager.mutate(task.id, settle)
+    return manager.mutate(task.id, settle, defer_projection=True)
 
 
 # 函数用途: 冻结 run 的身份与亲属，恢复时逐项比对。

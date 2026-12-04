@@ -204,8 +204,7 @@ def test_crash_after_canonical_commit_converges_through_replay_after_restart(tmp
     assert _published(restarted, task.id) == committed.state_revision
 
 
-# LLM: 水位已覆盖的登记（发表完成后、撤销登记前中断，以及更早遗留的登记）重放时直接撤销：不读 canonical，
-#   也不再同步，避免重复的全局索引追加。
+# LLM: 确认当前 canonical 仍在水位内后撤销遗留登记，避免重复的全局索引追加。
 # 函数用途: 验证重放跳过已发表版本且只撤销不高于水位的登记。
 def test_replay_clears_markers_covered_by_watermark_without_resync(tmp_path, monkeypatch):
     manager, home = _manager(tmp_path)
@@ -220,23 +219,32 @@ def test_replay_clears_markers_covered_by_watermark_without_resync(tmp_path, mon
     synced = _spy_sync(monkeypatch)
 
     restarted, _ = _manager(tmp_path, home)
-    loads = []
-    original_load = restarted.load
-
-    # 函数用途: 记录重放读取 canonical 的次数后透传。
-    def counting_load(run_id):
-        loads.append(run_id)
-        return original_load(run_id)
-
-    monkeypatch.setattr(restarted, "load", counting_load)
     restarted.persistence.prepare_run_index()
     report = _wait_replay(restarted.persistence)
 
     assert report == {"replayed": 0, "skipped": 1, "cleared": 2, "busy": 0, "errors": 0}
     assert synced == []
-    assert loads == []
     assert projections.pending_projection_names(restarted.workspace) == []
     assert restarted.persistence._projection_replay_clean_epoch == restarted.persistence._projection_replay_epoch
+
+
+def test_replay_publishes_exact_pending_revision_after_canonical_rollback(tmp_path, monkeypatch):
+    manager, _home = _manager(tmp_path)
+    task = manager.create_run(goal="rollback")
+    persistence = manager.persistence
+    monkeypatch.setattr(persistence, "_ensure_projection_replay", lambda **_kwargs: None)
+    # 1203 规范记录恢复后，曾经发表过的新版水位可能仍在。
+    projections._record_published_revision(manager.workspace, task.id, task.state_revision + 3)
+    monkeypatch.setattr(service_module, "publish_derived_projections", lambda *_args, **_kwargs: ())
+    latest = manager.mutate(task.id, lambda current: setattr(current, "status", "RUNNING"))
+    assert _owner_projection(tmp_path, task.id)["status"] == task.status
+    assert projections.projection_pending_noted(manager.workspace, task.id, latest.state_revision)
+
+    report = projections.replay_pending_projections(manager)
+
+    assert report == {"replayed": 1, "skipped": 0, "cleared": 1, "busy": 0, "errors": 0}
+    assert _published(manager, task.id) == latest.state_revision
+    assert _owner_projection(tmp_path, task.id)["status"] == "RUNNING"
 
 
 # LLM: 同一常驻服务内一次发表失败后重新武装：下一次提交入口安排重放并收敛；收敛后闩住，之后的提交不再起重放作业。
@@ -293,16 +301,15 @@ def test_replay_stays_armed_while_another_replay_runs_or_replay_fails(tmp_path, 
     finally:
         service_module._PROJECTION_REPLAY_ACTIVE.pop(key, None)
 
-    original_load = manager.load
+    original_read = projections.read_bytes_snapshot_beneath
 
-    # 函数用途: 重放读取该 run 时模拟一次 I/O 失败。
-    def failing_load(run_id):
-        if run_id == task.id:
+    def failing_read(root, parts, **kwargs):
+        if Path(root).joinpath(*parts) == Path(task.agent_run_workspace_dir, "canonical_state.json"):
             raise OSError("transient canonical read failure")
-        return original_load(run_id)
+        return original_read(root, parts, **kwargs)
 
     with monkeypatch.context() as patch:
-        patch.setattr(manager, "load", failing_load)
+        patch.setattr(projections, "read_bytes_snapshot_beneath", failing_read)
         persistence.prepare_run_index()
         failed = _wait_replay(persistence)
     assert failed == {"replayed": 0, "skipped": 0, "cleared": 0, "busy": 0, "errors": 1}

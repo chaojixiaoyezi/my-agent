@@ -24,6 +24,7 @@ from dataclasses import asdict, dataclass, field, fields
 from pathlib import Path
 from types import SimpleNamespace
 from typing import Any
+from weakref import WeakValueDictionary
 
 from ....common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
 from ....common.cancellation import bind_cancellation_token
@@ -120,6 +121,8 @@ _RUN_INDEX_MAINTENANCE_LOCK = threading.Lock()
 _RUN_INDEX_MAINTENANCE_ACTIVE = {}
 # 正在重放派生投影登记的工作区；与索引维护共用同一把登记锁，同一工作区同时只跑一个重放作业。
 _PROJECTION_REPLAY_ACTIVE = {}
+# 冷路径只持有 workspace，让已存在的写服务接手重放。内外两层弱引用随最后一个服务退出释放。
+_PROJECTION_REPLAY_SERVICES = WeakValueDictionary()
 # 运行索引后台维护的常驻工位上限：不同工作区可并行维护，同一工作区仍单飞；池满时排队，不另建线程。
 _RUN_INDEX_MAINTENANCE_WORKERS_COUNT = 16
 # S4-1f：维护改由常驻池执行，工位空闲超时才退役；原先每次维护新建一个线程（60 会话负载下约 52 次/min）。
@@ -361,6 +364,7 @@ class SubAgentPersistenceService:
         # 最近一次重放作业因 canonical guard 或发表锁被占用而跳过的登记 (run_id, 版本)，与闩住判定同在
         #   _RUN_INDEX_MAINTENANCE_LOCK 下写入；闩住后入口只在它非空时点查复核，为空时热路径不做任何系统调用。
         self._projection_replay_busy: frozenset[tuple[str, int]] = frozenset()
+        self._projection_replay_followup = False
         self._projection_replay = None
         self._run_index_maintenance_thread: _RunIndexMaintenanceRun | None = None
         self._run_index_maintenance_report: dict[str, object] = {}
@@ -368,6 +372,13 @@ class SubAgentPersistenceService:
             from .owner_capacity import initialize_owner_capacity
 
             initialize_owner_capacity(self)
+            with _RUN_INDEX_MAINTENANCE_LOCK:
+                key = self.workspace.absolute()
+                services = _PROJECTION_REPLAY_SERVICES.get(key)
+                if services is None:
+                    services = _PROJECTION_REPLAY_SERVICES[key] = WeakValueDictionary()
+                services[id(self)] = self
+                self._workspace_replay_services = services
             self._start_run_index_maintenance()
 
     @property
@@ -485,16 +496,17 @@ class SubAgentPersistenceService:
     #   run 都不算检查过，由下一次提交/准备入口重试，不另起定时器。登记非空时交给既有维护线程池重放，同一工作区同时只跑
     #   一个重放作业，调用方线程不做重建；安排作业失败只记日志、保持武装，不让已完成的提交报错。
     # 函数用途: 安排崩溃或中断遗留的派生投影重放，使 canonical 已提交而未发表的版本最终发表。
-    def _ensure_projection_replay(self) -> None:
+    def _ensure_projection_replay(self, *, known_pending: bool = False) -> None:
         if self.read_only:
             return
         # 仅有在途同步发表时才合并重放。独立索引恢复可在当前锁内安排后台重放。
         creation_batch = getattr(self._creation_projections, "batch", None)
         if creation_batch is not None:
             creation_batch.replay_requested = True
+            creation_batch.known_pending |= known_pending
             return
         epoch = self._projection_replay_epoch
-        if self._projection_replay_clean_epoch == epoch:
+        if not known_pending and self._projection_replay_clean_epoch == epoch:
             busy = self._projection_replay_busy
             if not busy or not self._lock_busy_markers_unheld(busy):
                 return
@@ -502,19 +514,25 @@ class SubAgentPersistenceService:
             epoch = self._projection_replay_epoch
         else:
             due = self._projection_replay_retry_due
-            if due and time.monotonic() < due:
+            if not known_pending and due and time.monotonic() < due:
                 return
         try:
-            if not pending_projection_names(self.workspace):
+            if not known_pending and not pending_projection_names(self.workspace):
                 self._projection_replay_clean_epoch = epoch
                 return
         except (OSError, ValueError):
             return
         key = self.workspace.absolute()
         with _RUN_INDEX_MAINTENANCE_LOCK:
-            if key in _PROJECTION_REPLAY_ACTIVE:
+            active = _PROJECTION_REPLAY_ACTIVE.get(key)
+            if active is not None:
+                if known_pending:
+                    active._projection_replay_followup = True
+                    if active is not self:
+                        active._projection_replay_epoch += 1
                 return
-            _PROJECTION_REPLAY_ACTIVE[key] = True
+            _PROJECTION_REPLAY_ACTIVE[key] = self
+            self._projection_replay_followup = False
 
         def execute():
             report = None
@@ -546,8 +564,14 @@ class SubAgentPersistenceService:
             finally:
                 with _RUN_INDEX_MAINTENANCE_LOCK:
                     _PROJECTION_REPLAY_ACTIVE.pop(key, None)
-            if self._projection_replay_epoch != epoch:
+                    followup = self._projection_replay_followup
+            if followup:
+                self._ensure_projection_replay(known_pending=True)
+            elif self._projection_replay_epoch != epoch:
                 # 本作业在途时本服务又被重新武装（如让路的 pending 提交恰被恢复）：结束后再检查一次，不等下一个入口。
+                self._ensure_projection_replay()
+            elif lock_busy and self._lock_busy_markers_unheld(self._projection_replay_busy):
+                # 发表者可能先释放锁并检查重放，本作业随后才登记「锁忙」。
                 self._ensure_projection_replay()
             return report
 
@@ -1195,6 +1219,7 @@ class SubAgentPersistenceService:
         *,
         expected_revision: int | None = None,
         preserve_child_links: bool = True,
+        defer_projection: bool = False,
     ) -> SubAgentTask:
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
@@ -1217,9 +1242,13 @@ class SubAgentPersistenceService:
                 self,
                 task,
                 preserve_child_links=preserve_child_links,
+                defer_projection=defer_projection,
             )
             result = copy.deepcopy(task)
-        _publish_or_defer_task_projections(self, publication, propagate_failure=False)
+        if defer_projection:
+            _request_projection_replay(self)
+        else:
+            _publish_or_defer_task_projections(self, publication, propagate_failure=False)
         return result
 
     def checkpoint_runner_exits(self, refs) -> bool:
@@ -1475,6 +1504,12 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
             canonical = _canonical_state_ref_from_payload(payload)
             if not canonical or not Path(canonical).is_file():
                 raise FileNotFoundError("existing child canonical state unavailable")
+            report = payload.get("latest_status_report")
+            payload["latest_status_report"] = {
+                **(report if isinstance(report, dict) else {}),
+                **asdict(build_status_report(task)),
+            }
+            note_projection_pending(Path(workspace), run_id, payload["state_revision"], required=True)
             if needs_run_index:
                 index.mark_pending(run_id, task=task)
             write_private_json_file_atomic(Path(canonical), payload)
@@ -1493,7 +1528,17 @@ def mutate_existing_subagent_metadata(workspace: Path, run_id: str, reducer: Cal
         final_task = task_from_payload(payload)
         if needs_run_index:
             index.upsert(final_task)
-        return final_task
+    # 处理 canonical 已提交、上次止于 locator 或索引的重试。本次 reducer 即使无改动，原版本仍须交给重放。
+    if changed or projection_pending_noted(Path(workspace), run_id, final_task.state_revision):
+        key = Path(workspace).absolute()
+        with _RUN_INDEX_MAINTENANCE_LOCK:
+            services = _PROJECTION_REPLAY_SERVICES.get(key)
+            service = _PROJECTION_REPLAY_ACTIVE.get(key)
+            if service is None and services is not None:
+                service = next(iter(services.values()), None)
+        if service is not None:
+            _request_projection_replay(service)
+    return final_task
 
 
 # LLM: 只投影canonical中不随grant/终态变化的原前缀身份；不从时间截止或现在的OPEN集合猜过去，不写盘或签权限。
@@ -1548,6 +1593,7 @@ class _ProjectionPublication:
 class _CreationProjectionBatch:
     pending: list[tuple[_ProjectionPublication, bool]] = field(default_factory=list)
     replay_requested: bool = False
+    known_pending: bool = False
 
 
 def _creation_projection_batch(service: SubAgentPersistenceService) -> _CreationProjectionBatch | None:
@@ -1585,6 +1631,16 @@ def _publish_or_defer_task_projections(
     batch.pending.append((snapshot, propagate_failure))
 
 
+def _request_projection_replay(service: SubAgentPersistenceService) -> None:
+    service._rearm_projection_replay()
+    batch = _creation_projection_batch(service)
+    if batch is not None:
+        batch.replay_requested = True
+        batch.known_pending = True
+    else:
+        service._ensure_projection_replay(known_pending=True)
+
+
 def _flush_creation_projections(
     service: SubAgentPersistenceService,
     batch: _CreationProjectionBatch,
@@ -1604,7 +1660,10 @@ def _flush_creation_projections(
             retry_replay = True
     if retry_replay:
         try:
-            service._ensure_projection_replay()
+            if batch.known_pending:
+                service._ensure_projection_replay(known_pending=True)
+            else:
+                service._ensure_projection_replay()
         except Exception:  # noqa: BLE001 - 保留已提交版本的登记，由下一次入口重放。
             service._rearm_projection_replay()
             logging.getLogger(__name__).warning("subagent projection replay not scheduled", exc_info=True)
@@ -1625,6 +1684,7 @@ def _persist_task_inside_guard(
     *,
     preserve_child_links: bool,
     prefetched: tuple | None = None,
+    defer_projection: bool = False,
 ) -> _ProjectionPublication:
     from ....io.sqlite_scope import sqlite_connection_reuse
 
@@ -1632,7 +1692,7 @@ def _persist_task_inside_guard(
     #   提交在权威锁内、不等模型或工具，整次提交共用连接（已有自有作用域时并入），返回前作用域关闭。
     with sqlite_connection_reuse():
         return _commit_task_inside_guard(service, task, preserve_child_links=preserve_child_links,
-                                         prefetched=prefetched)
+                                         prefetched=prefetched, defer_projection=defer_projection)
 
 
 # LLM: 进入 guard 内写入阶段后（canonical 与待发表登记可能已写入），到发表之前逃出的任何异常（含 guard 释放）都
@@ -1688,6 +1748,7 @@ def _commit_task_inside_guard(
     *,
     preserve_child_links: bool,
     prefetched: tuple | None = None,
+    defer_projection: bool = False,
 ) -> _ProjectionPublication:
     previous_locked = _existing_locked_files(service, task)
     if preserve_child_links:
@@ -1708,7 +1769,9 @@ def _commit_task_inside_guard(
     authority_changed = previous is None or capability_authority_fields(previous) != capability_authority_fields(task)
     task.capability_revision = prior_capability_revision + int(authority_changed)
     task.state_revision = max(existing_revision, int(task.state_revision or 0)) + 1
-    task_dir, owner_projection = _prepare_and_write_state(service, task, previous=previous)
+    task_dir, owner_projection = _prepare_and_write_state(
+        service, task, previous=previous, defer_projection=defer_projection,
+    )
     _remember_commit_attempt(service, task)
     key = _canonical_state_guard_path(service.workspace, task).parent.name
     return _ProjectionPublication(task, task_dir, owner_projection, key)
@@ -1956,6 +2019,7 @@ def _prepare_and_write_state(
     task: SubAgentTask,
     *,
     previous: SubAgentTask | None = None,
+    defer_projection: bool = False,
 ) -> tuple[Path, dict[str, Any]]:
     sync_task_workspace_fields(service.workspace, task)
     task_dir = Path(task.task_dir)
@@ -1992,11 +2056,12 @@ def _prepare_and_write_state(
     if extra:
         state.payload.update(copy.deepcopy({key: value for key, value in extra.items() if key not in state.payload}))
     needs_run_index = _run_index_write_needed(service.run_index, previous, task)
+    if state.canonical_path is not None and defer_projection:
+        note_projection_pending(service.workspace, task.id, task.state_revision, required=True)
     if needs_run_index:
         service.run_index.mark_pending(task.id, task=task)
     write_agent_run_state(state)
-    if state.canonical_path is not None:
-        # 紧接 canonical 写入登记待发表：此后任何时刻崩溃，登记都覆盖一个已写入但可能未发表的版本。
+    if state.canonical_path is not None and not defer_projection:
         note_projection_pending(service.workspace, _canonical_state_guard_path(service.workspace, task).parent.name,
                                 task.state_revision)
     locator_payload = build_agent_state_locator(task, state)

@@ -1170,7 +1170,7 @@ def _persist_stop_receipt(
                 current_task.attributes = current_attrs
             current_attrs["user_agent_stop_receipt"] = dict(receipt)
         try:
-            mutate_fn(run_id, _reducer)
+            mutate_fn(run_id, _reducer, defer_projection=True)
         except Exception:
             pass
 

@@ -304,11 +304,13 @@ class SubAgentManager(SubagentKernelMixin):
         reducer,
         *,
         expected_revision: int | None = None,
+        defer_projection: bool = False,
     ) -> SubAgentTask:
         return self.persistence.mutate(
             run_id,
             reducer,
             expected_revision=expected_revision,
+            defer_projection=defer_projection,
         )
 
     # LLM: Preserve the persistence service's boolean lease-fence result for session-pool loops.
