@@ -298,3 +298,34 @@ def test_epoch_zero_open_task_remains_unknown(tmp_path):
         conn.execute("UPDATE agent_runs SET created_at=1, status='created'")
     assert (owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
             is owner_wake_discovery.OwnerRetirementState.UNKNOWN)
+
+
+def test_retirement_pages_terminal_trees_without_settling_runtime_rows(tmp_path, monkeypatch):
+    database = tmp_path / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    created = repo.record_run_creation(owner_id="local/main", role="main", run_id="terminal-tree")
+    repo.create_agent_run(task_run_id=created["task_run_id"], role="worker", run_id="terminal-child",
+                          parent_agent_run_id=created["agent_run_id"])
+    other = repo.create_task_run(task_id="terminal-other")
+    repo.create_agent_run(task_run_id=other["task_run_id"], role="general", run_id="terminal-other")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE agent_attempts SET status='done', ended_at=1")
+        conn.execute("UPDATE agent_runs SET status='done'")
+        conn.execute("DELETE FROM resource_locks")
+    read = owner_wake_discovery._RetirementRead
+    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+
+    def observe():
+        return owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
+
+    states = owner_wake_discovery.OwnerRetirementState
+    assert observe() is states.UNKNOWN
+    assert observe() is states.SETTLED
+    with closing(sqlite3.connect(database)) as conn, conn:
+        assert conn.execute("SELECT COUNT(*) FROM task_runs WHERE closed_at=0").fetchone()[0] == 2
+        conn.execute("""INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,
+                     tool_operation_generation,operation_type,canonical_scope,status,handler_started_at,
+                     created_at,updated_at) VALUES ('unsettled',?,?,1,1,'tool','test','UNKNOWN',1,1,1)""",
+                     (created["agent_run_id"], created["attempt_id"]))
+    assert observe() is states.UNKNOWN
+    assert observe() is states.UNKNOWN

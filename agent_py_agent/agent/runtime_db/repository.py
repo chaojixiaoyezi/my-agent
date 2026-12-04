@@ -298,6 +298,21 @@ def _quiescent_nonterminal_agent_runs(conn: sqlite3.Connection, agents: list[sql
     return quiescent
 
 
+def _preview_task_run_agent_tree(conn, task_run_id, agents):
+    """复用调用方已取到的同代树；查询和判定不修改库。"""
+    if not agents:
+        return {"eligible": False, "reason": "no_agent_runs_reference_proof_required"}
+    if _task_tree_has_unsettled_effects(conn, task_run_id):
+        return {"eligible": False, "reason": "execution_effect_unknown"}
+    if any(str(row["attempt_status"] or "") == "unknown" for row in agents):
+        return {"eligible": False, "reason": "attempt_unknown"}
+    if _quiescent_nonterminal_agent_runs(conn, agents) is None:
+        return {"eligible": False, "reason": "agent_tree_active"}
+    if len([row for row in agents if not row["parent_agent_run_id"]]) != 1:
+        return {"eligible": False, "reason": "invalid_agent_tree"}
+    return {"eligible": True, "reason": "agent_tree_terminal"}
+
+
 # LLM: RuntimeDB 恢复门只识别原结构状态集合；未知 run 或 unknown attempt 必须阻断续接，不能根据模型文字推断可恢复。
 # 函数用途: 给主/子代理续跑检查返回明确阻塞原因，合法状态返回空字符串。
 def _main_agent_recovery_reason(run_status: str, attempt_status: str) -> str:
@@ -1347,17 +1362,7 @@ class RuntimeRepository(
                 "SELECT ar.agent_run_id, ar.parent_agent_run_id, ar.status, aa.status AS attempt_status "
                 "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
                 "WHERE ar.task_run_id=?", (task_run_id,)).fetchall()
-            if not agents:
-                return {"eligible": False, "reason": "no_agent_runs_reference_proof_required"}
-            if _task_tree_has_unsettled_effects(conn, task_run_id):
-                return {"eligible": False, "reason": "execution_effect_unknown"}
-            if any(str(row["attempt_status"] or "") == "unknown" for row in agents):
-                return {"eligible": False, "reason": "attempt_unknown"}
-            if _quiescent_nonterminal_agent_runs(conn, agents) is None:
-                return {"eligible": False, "reason": "agent_tree_active"}
-            if len([row for row in agents if not row["parent_agent_run_id"]]) != 1:
-                return {"eligible": False, "reason": "invalid_agent_tree"}
-        return {"eligible": True, "reason": "agent_tree_terminal"}
+            return _preview_task_run_agent_tree(conn, task_run_id, agents)
 
     # ------------------------------------------------------------ AgentRun
     # LLM: RuntimeDB 新 AgentRun 以空 current 和初始 epoch 入库并提交；父为空表示根，只有后续 create_attempt 才获取执行权。

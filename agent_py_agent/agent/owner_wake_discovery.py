@@ -83,6 +83,7 @@ from .runtime_db.repository import (
     AGENT_RUN_TERMINAL_STATUSES,
     RuntimeRepository,
     _orphan_created_has_no_execution,
+    _preview_task_run_agent_tree,
     _quiescent_nonterminal_agent_runs,
 )
 from .runtime_db.schema import runtime_db_path
@@ -983,8 +984,34 @@ _RETIREMENT_RUNTIME_PAGES: OrderedDict = OrderedDict()
 _RETIREMENT_RUNTIME_PAGES_LOCK = threading.Lock()
 
 
-def _runtime_unstarted_debt(home, conn, read, generation):
-    """只跳过已证明未执行的单根旧任务。检查点只复用同一库代次。"""
+def _retirement_runtime_tree_settled(conn, task_run_id, agents):
+    if not agents or any(agent["status"] not in AGENT_RUN_TERMINAL_STATUSES for agent in agents):
+        return False
+    for agent in agents:
+        run_id = agent["agent_run_id"]
+        if agent["current_attempt_id"] and (
+            agent["attempt_run_id"] != run_id
+            or agent["attempt_generation"] != agent["current_attempt_generation"]
+            or agent["attempt_status"] not in _QUIESCENT_ATTEMPT_STATUSES
+        ):
+            return False
+        if conn.execute("SELECT 1 FROM resource_locks WHERE canonical_scope=?", (exec_lock_scope(run_id),)).fetchone():
+            return False
+    return _preview_task_run_agent_tree(conn, task_run_id, agents)["eligible"]
+
+
+def _retirement_unstarted_root(conn, agents, created_at, now):
+    if len(agents) != 1 or agents[0]["parent_agent_run_id"] or agents[0]["role"] != "main":
+        return False
+    agent = agents[0]
+    started_at = agent["created_at"]
+    return (type(started_at) in (float, int) and math.isfinite(started_at) and started_at > 0
+            and now - max(created_at, started_at) >= _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS
+            and _orphan_created_has_no_execution(conn, agent))
+
+
+def _runtime_task_retirement_debt(home, conn, read, generation):
+    """按页核验旧任务终态树及未启动单根。检查点只复用同一库代次。"""
     key = (threading.get_ident(), str(home))
     now = time.time()
     with _RETIREMENT_RUNTIME_PAGES_LOCK:
@@ -1004,22 +1031,22 @@ def _runtime_unstarted_debt(home, conn, read, generation):
         for task in rows:
             if read.entries <= 0 or time.monotonic() >= read.deadline:
                 break
-            read.entries -= 1
             created_at = task["created_at"]
             if type(created_at) not in (float, int) or not math.isfinite(created_at) or created_at <= 0:
                 break
             agents = conn.execute(
-                "SELECT agent_run_id, status AS run_status, current_attempt_id, parent_agent_run_id, "
-                "role, created_at, NULL AS attempt_status FROM agent_runs WHERE task_run_id=? LIMIT 2",
-                (task["task_run_id"],),
+                "SELECT ar.agent_run_id, ar.status, ar.status AS run_status, ar.current_attempt_id, "
+                "ar.current_attempt_generation, ar.parent_agent_run_id, ar.role, ar.created_at, "
+                "aa.status AS attempt_status, aa.agent_run_id AS attempt_run_id, aa.attempt_generation "
+                "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
+                "WHERE ar.task_run_id=? LIMIT ?",
+                (task["task_run_id"], read.entries + 1),
             ).fetchall()
-            if len(agents) != 1 or agents[0]["parent_agent_run_id"] or agents[0]["role"] != "main":
+            if len(agents) > read.entries:
                 break
-            agent = agents[0]
-            started_at = agent["created_at"]
-            if (type(started_at) not in (float, int) or not math.isfinite(started_at) or started_at <= 0
-                    or now - max(created_at, started_at) < _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS
-                    or not _orphan_created_has_no_execution(conn, agent)):
+            read.entries -= max(1, len(agents))
+            if not (_retirement_runtime_tree_settled(conn, task["task_run_id"], agents)
+                    or _retirement_unstarted_root(conn, agents, created_at, now)):
                 break
             cursor = (created_at, task["task_run_id"])
         else:
@@ -1079,7 +1106,7 @@ def _runtime_retirement_present(home, read):
         if unresolved:
             return None
         generation = tuple(read.stamps.items())
-        return None if _runtime_unstarted_debt(home, conn, read, generation) else False
+        return None if _runtime_task_retirement_debt(home, conn, read, generation) else False
 
 
 def _retirement_store_roots(home, read, current_store):
