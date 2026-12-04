@@ -3,7 +3,6 @@
 
 from __future__ import annotations
 
-import json
 from collections.abc import Callable, Mapping
 from dataclasses import dataclass
 from pathlib import Path
@@ -49,7 +48,7 @@ from ...tooling.registry_auth import (
     snapshot_tool_grants,
 )
 from ...tooling.registry_workspace import WorkspaceRef
-from ..parameters import _bool_param, _positive_int
+from ..parameters import _bool_param, _json_items_param, _positive_int
 from ..runner.prompts import SUBAGENT_DEFAULT_PLAN, SUBAGENT_DEFAULT_THOUGHT
 from ..runner.ref_fields import params_input_refs, params_output_refs
 from ..spawn_role_seed import is_explicit_root_role
@@ -429,7 +428,7 @@ def _role_from_create_intent(raw_params: dict[str, object], goal: str, agent) ->
     role = str(raw_params.get("role") or "worker").strip() or "worker"
     if is_explicit_root_role(role, _role_template_dirs(agent)):
         return role
-    if _json_child_items(raw_params.get("children")):
+    if _json_items_param(raw_params.get("children")):
         return "coordinator"
     if (
         role == "worker"
@@ -916,7 +915,7 @@ def _create_plan(raw_params: dict[str, object]) -> list[str]:
 
 
 def _child_task_hint_plan(value: object) -> list[str]:
-    items = _json_child_items(value)
+    items = _json_items_param(value)
     lines: list[str] = []
     for index, item in enumerate(items, start=1):
         if not isinstance(item, dict):
@@ -929,25 +928,6 @@ def _child_task_hint_plan(value: object) -> list[str]:
         suffix = f"（role={role}{', agent_name=' + name if name else ''}）"
         lines.append(f"按需创建/调度下级任务 {index}: {goal}{suffix}")
     return lines
-
-
-def _json_child_items(value: object) -> list[object]:
-    if isinstance(value, list):
-        return value
-    if isinstance(value, dict):
-        return [value]
-    text = str(value or "").strip()
-    if not text:
-        return []
-    try:
-        parsed = json.loads(text)
-    except json.JSONDecodeError:
-        return []
-    if isinstance(parsed, list):
-        return parsed
-    if isinstance(parsed, dict):
-        return [parsed]
-    return []
 
 
 # LLM: 新建 child 先提升当前任务，再继承 canonical conversation id、task cwd 和

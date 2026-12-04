@@ -591,17 +591,18 @@ def test_refreeze_preserves_task_identity_and_never_changes_published_task(tmp_p
 @pytest.mark.parametrize("has_fchmod", [True, False])
 @pytest.mark.parametrize("simulate_windows", [False, True], ids=["native", "windows"])
 def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind, has_fchmod, simulate_windows):
-    """使用真实SQLite；模拟Windows权限位并确认种子FD在连接前已经关闭。"""
+    """走真实 SQLite 事务，验证可移植建库在发布前关闭初始 FD。"""
+    import errno
     import os
-    import sqlite3
     import stat
+    import tempfile
     from types import SimpleNamespace
     from unittest.mock import Mock
 
     from agent_py_agent.agent.collaboration import history_index
     from agent_py_agent.agent.collaboration.store import CollaborationStore
     from agent_py_agent.agent.common import nofollow_fs
-    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.io import sqlite_scope
     from agent_py_agent.agent.subagents.manager import SubAgentManager
     from agent_py_agent.agent.subagents.services.persistence import run_index
 
@@ -612,7 +613,7 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
     if simulate_windows:
         platform_os.name = "nt"
         if has_fchmod:
-            # 新版Windows虽有fchmod，但调用它也不会清除POSIX组/其他用户权限位。
+            # 新版 Windows 即使提供 fchmod，权限位也不能按 POSIX 语义收紧。
             platform_os.fchmod = Mock()
     monkeypatch.setattr(module, "os", platform_os)
     if simulate_windows or not has_fchmod:
@@ -628,34 +629,36 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
             return windows_mode(info) if ".sqlite3" in path.name else info
 
         monkeypatch.setattr(Path, "lstat", windows_lstat)
-        monkeypatch.setattr(platform_os, "fstat", lambda fd: windows_mode(os.fstat(fd)))
-    original_seed, original_connect = module.open_private_lock_beneath, sqlite3.connect
-    # S3-4b：协作历史索引改经预算打开口连接；同一"种子FD已关闭"检查也挂到 sqlite_pool.open_budgeted_sqlite。
-    original_budgeted = sqlite_pool.open_budgeted_sqlite
-    descriptors = []
+        if simulate_windows:
+            def windows_stat(path, *args, **kwargs):
+                info = os.stat(path, *args, **kwargs)
+                return windows_mode(info) if ".sqlite3" in Path(path).name else info
 
-    def seed(*args, **kwargs):
-        descriptor = original_seed(*args, **kwargs)
-        descriptors.append(descriptor)
-        return descriptor
+            platform_os.stat = windows_stat
 
-    def seeds_closed():
-        for descriptor in descriptors:
-            with pytest.raises(OSError):
-                os.fstat(descriptor)
-        descriptors.clear()
+    original_mkstemp = tempfile.mkstemp
+    birth_descriptors = {}
+    published = []
 
-    def connect(*args, **kwargs):
-        seeds_closed()
-        return original_connect(*args, **kwargs)
+    def track_birth(*args, **kwargs):
+        descriptor, path = original_mkstemp(*args, **kwargs)
+        if kwargs.get("prefix", "").endswith(".sqlite3.birth-"):
+            birth_descriptors[path] = descriptor
+        return descriptor, path
 
-    def budgeted_connect(*args, **kwargs):
-        seeds_closed()
-        return original_budgeted(*args, **kwargs)
+    def publish_birth(source, target, **kwargs):
+        descriptor = birth_descriptors.pop(source)
+        with pytest.raises(OSError) as closed:
+            os.fstat(descriptor)
+        assert closed.value.errno == errno.EBADF
+        result = os.link(source, target, **kwargs)
+        published.append(Path(target))
+        return result
 
-    monkeypatch.setattr(module, "open_private_lock_beneath", seed)
-    monkeypatch.setattr(module, "sqlite3", SimpleNamespace(connect=connect))
-    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", budgeted_connect)
+    monkeypatch.setattr(tempfile, "mkstemp", track_birth)
+    birth_os = SimpleNamespace(**vars(os))
+    birth_os.link = publish_birth
+    monkeypatch.setattr(sqlite_scope, "os", birth_os)
     if kind == "runs":
         manager = SubAgentManager(tmp_path)
         index = manager.persistence.run_index
@@ -673,6 +676,8 @@ def test_private_indexes_work_without_directory_fds(tmp_path, monkeypatch, kind,
         assert db.execute("SELECT value FROM portable_probe").fetchall() == [("committed",)]
         if kind == "collaboration":
             assert db.execute("PRAGMA foreign_keys").fetchone() == (1,)
+    assert published == [index.path]
+    assert not birth_descriptors
     if simulate_windows and has_fchmod:
         platform_os.fchmod.assert_not_called()
 

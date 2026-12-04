@@ -11,9 +11,11 @@ import json
 import logging
 import os
 import stat
+import subprocess
 import threading
 import time
-from contextlib import contextmanager
+from collections.abc import Callable
+from contextlib import contextmanager, suppress
 from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any
@@ -209,6 +211,38 @@ _DISCOVERY_STOPS = DurableDaemonThreadPoolExecutor(max_workers=8, thread_name_pr
 # 文件发现操作可并行占用的截止时间观察槽位上限。
 _DISCOVERY_DEADLINE_CAPACITY = 256
 _DISCOVERY_DEADLINE_SLOTS = threading.BoundedSemaphore(_DISCOVERY_DEADLINE_CAPACITY)
+
+
+def _stop_discovery_process(process: subprocess.Popen[str], signal_module: object) -> None:
+    # TERM/KILL 后均有界等待；kill 后再次 wait 回收进程。
+    if process.poll() is not None:
+        return
+    try:
+        process.terminate()
+    except OSError:
+        return
+    try:
+        process.wait(timeout=1)
+        return
+    except subprocess.TimeoutExpired:
+        pass
+    try:
+        if hasattr(signal_module, "SIGKILL"):
+            process.kill()
+    except OSError:
+        return
+    with suppress(subprocess.TimeoutExpired, OSError):
+        process.wait(timeout=1)
+
+
+def _finish_discovery_read(process: subprocess.Popen[str], stop: Callable[[subprocess.Popen[str]], None]) -> None:
+    # 取消回调仅请求停止，读取方负责关闭 stdout。
+    try:
+        stop(process)
+    finally:
+        if process.stdout is not None:
+            with suppress(OSError):
+                process.stdout.close()
 
 
 @contextmanager

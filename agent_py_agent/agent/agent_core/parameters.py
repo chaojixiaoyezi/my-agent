@@ -130,6 +130,26 @@ def _subagent_intent_list(
         return sorted(str(part).strip() for part in value if str(part).strip())
     return []
 
+
+def _json_items_param(value: object) -> list[object]:
+    if isinstance(value, list):
+        return value
+    if isinstance(value, dict):
+        return [value]
+    text = str(value or "").strip()
+    if not text:
+        return []
+    try:
+        parsed = json.loads(text)
+    except json.JSONDecodeError:
+        return []
+    if isinstance(parsed, list):
+        return parsed
+    if isinstance(parsed, dict):
+        return [parsed]
+    return []
+
+
 def _bool_param(value: object, *, default: bool = False) -> bool:
     return bool_value(value, default=default)
 

@@ -92,17 +92,12 @@ def _finish_quota_reconcile(home):
 # LLM: 包装原 no-follow 函数只计量实际字节和枚举名称，不替换存储结果。
 # 函数用途: 测量热事务的正文读写、目录扫描量及旧运行正文加载数。
 def _meter(monkeypatch):
+    from agent_py_agent.agent.business_spaces import v13_history_rows
     from agent_py_agent.agent.conversation import business_receipt_rows
 
     values = {'read': 0, 'written': 0, 'old_runs': 0, 'enumerated': 0}
-    modules = [storage, business_receipt_rows]
-    try:
-        from agent_py_agent.agent.business_spaces import v13_history_rows
-        modules.append(v13_history_rows)
-    except ImportError:
-        pass
-    for module in modules:
-        original_read, original_write = module.read_bytes_beneath, module.write_bytes_atomic_beneath
+    for module in (storage, business_receipt_rows, v13_history_rows):
+        original_read = module.read_bytes_beneath
 
         def read(root, parts, *args, _read=original_read, **kwargs):
             raw = _read(root, parts, *args, **kwargs)
@@ -111,21 +106,28 @@ def _meter(monkeypatch):
                 values['old_runs'] += raw.count(b'old-09999')
             return raw
 
+        monkeypatch.setattr(module, 'read_bytes_beneath', read)
+
+    # V13 历史行由 Store 统一物化，历史行模块只执行读取和目录枚举。
+    for module in (storage, business_receipt_rows):
+        original_write = module.write_bytes_atomic_beneath
+
         def write(root, parts, raw, *args, _write=original_write, **kwargs):
             result = _write(root, parts, raw, *args, **kwargs)
             values['written'] += len(raw)
             return result
 
-        monkeypatch.setattr(module, 'read_bytes_beneath', read)
         monkeypatch.setattr(module, 'write_bytes_atomic_beneath', write)
-        original_names = getattr(module, 'list_names_beneath', None)
-        if original_names is not None:
-            def names(root, parts, *args, _names=original_names, **kwargs):
-                result = _names(root, parts, *args, **kwargs)
-                values['enumerated'] += len(result)
-                return result
 
-            monkeypatch.setattr(module, 'list_names_beneath', names)
+    for module in (business_receipt_rows, v13_history_rows):
+        original_names = module.list_names_beneath
+
+        def names(root, parts, *args, _names=original_names, **kwargs):
+            result = _names(root, parts, *args, **kwargs)
+            values['enumerated'] += len(result)
+            return result
+
+        monkeypatch.setattr(module, 'list_names_beneath', names)
     return values
 
 

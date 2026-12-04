@@ -7,8 +7,6 @@ import logging
 from dataclasses import dataclass, field
 from typing import ClassVar
 
-_LOGGER = logging.getLogger(__name__)
-
 from ...backends import ModelResponse
 from ...backends.response_completion import has_reasoning_content
 from ...backends.tool_protocol_adapter import (
@@ -41,6 +39,8 @@ from .deliverable_closeout import (
     deliverable_report,
     record_undeclared_delivery,
 )
+
+_LOGGER = logging.getLogger(__name__)
 
 _PROTECTED_TOOL_MARKERS = (
     "[tool-record",
@@ -500,19 +500,8 @@ def _protocol_violation_decision(
         + unavailable
     )
     max_repairs = max(1, int(getattr(request.params, "max_protocol_repairs", 2) or 2))
-    if getattr(request.counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT:
-        return ToolLoopResponseDecision(
-            "break",
-            ModelResponse(
-                text=str(getattr(request.response, "text", "") or ""),
-                backend=str(getattr(request.response, "backend", "") or "tool_loop"),
-                runtime_status="failed",
-                runtime_reason="cumulative_turn_repairs_exceeded",
-                runtime_source="tool_loop",
-            ),
-            [],
-            request.counters,
-        )
+    if exhausted := _cumulative_repair_limit(request.response, request.counters, runtime_status="failed"):
+        return exhausted
     if request.counters.protocol_repairs < max_repairs:
         return ToolLoopResponseDecision(
             "continue",
@@ -905,6 +894,29 @@ def _truncated_probe_calls(
     return probes
 
 
+def _cumulative_repair_limit(
+    response: object,
+    counters: ToolLoopRepairCounters,
+    *,
+    runtime_status: str,
+) -> ToolLoopResponseDecision | None:
+    exhausted = getattr(counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT
+    if not exhausted:
+        return None
+    return ToolLoopResponseDecision(
+        "break",
+        ModelResponse(
+            text=str(getattr(response, "text", "") or ""),
+            backend=str(getattr(response, "backend", "") or "tool_loop"),
+            runtime_status=runtime_status,
+            runtime_reason="cumulative_turn_repairs_exceeded",
+            runtime_source="tool_loop",
+        ),
+        [],
+        counters,
+    )
+
+
 # LLM: native 写恢复只接受 backend 长度终态；探针永不执行，最多追加两次恢复上下文，不改变任务状态。
 # 函数用途: 按本工具循环累计预算决定分块纠偏或停止，保留正常调用、text 协议和非长度错误原路径。
 def _native_truncated_write_decision(
@@ -917,19 +929,8 @@ def _native_truncated_write_decision(
         return None
     if not _has_truncated_empty_write(calls):
         return None
-    if getattr(request.counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT:
-        return ToolLoopResponseDecision(
-            "break",
-            ModelResponse(
-                text=str(getattr(request.response, "text", "") or ""),
-                backend=str(getattr(request.response, "backend", "") or "tool_loop"),
-                runtime_status="failed",
-                runtime_reason="cumulative_turn_repairs_exceeded",
-                runtime_source="tool_loop",
-            ),
-            [],
-            request.counters,
-        )
+    if exhausted := _cumulative_repair_limit(request.response, request.counters, runtime_status="failed"):
+        return exhausted
     # 未完成响应整轮零执行，不会生成工具失败记录；预算只按本工具循环已追加的纠偏次数累计。
     attempts = int(request.counters.truncated_write_repairs) + 1
     if attempts >= _NATIVE_TRUNCATED_WRITE_LOOP_COUNT:
@@ -1160,19 +1161,8 @@ def _downgrade_next_call_reasoning(request: _NoToolCallsRequest) -> ToolLoopRepa
 def _truncated_output_resume_decision(request: _NoToolCallsRequest) -> ToolLoopResponseDecision | None:
     if not _is_provider_length_truncated(request.response):
         return None
-    if getattr(request.counters, "cumulative_turn_repairs", 0) >= _MAX_CUMULATIVE_TURN_REPAIR_COUNT:
-        return ToolLoopResponseDecision(
-            "break",
-            ModelResponse(
-                text=str(getattr(request.response, "text", "") or ""),
-                backend=str(getattr(request.response, "backend", "") or "tool_loop"),
-                runtime_status="unfinished",
-                runtime_reason="cumulative_turn_repairs_exceeded",
-                runtime_source="tool_loop",
-            ),
-            [],
-            request.counters,
-        )
+    if exhausted := _cumulative_repair_limit(request.response, request.counters, runtime_status="unfinished"):
+        return exhausted
     if request.counters.truncated_output_repairs >= _TRUNCATED_OUTPUT_RESUME_COUNT:
         return None
     thinking_only = _thinking_downgrade_enabled(request.agent) and _is_thinking_only_truncation(request.response)
