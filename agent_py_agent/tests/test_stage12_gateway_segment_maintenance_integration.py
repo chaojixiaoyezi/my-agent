@@ -350,12 +350,13 @@ def test_gateway_ready_auto_pack_hot_grace_and_authorized_retirement(tmp_path, m
     scoped_sources = {("compact_evidence", scoped.home_dir / "compact"), ("tool_result_blobs", scoped.home_dir)}
     expected_unheld = {key: value for key, value in expected.items() if key not in scoped_sources}
     periodic_until(
-        lambda: migration_unlinked == expected_unheld
+        lambda: migration_unlinked == Counter(expected_unheld)
         and all(migration_completed[kind, source, 0, now] for kind, source in scoped_sources),
         advance_retention=False,
     )
-    assert all(path.read_bytes() == raw for path, raw in originals.items()
-               if path.is_relative_to(scoped.home_dir))
+    held_originals = {path: raw for path, raw in originals.items() if path.is_relative_to(scoped.home_dir)}
+    assert all(path.read_bytes() == raw for path, raw in held_originals.items())
+    print(f"第 8 天按实时 0 天配置复扫：飞书 owner 保全覆盖 {len(held_originals)} 个原件")
     set_policy(scoped.retention_json)
     now += 2
     periodic_until(
