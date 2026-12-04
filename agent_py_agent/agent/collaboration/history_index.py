@@ -17,8 +17,13 @@ from ..common.nofollow_fs import (
     ensure_private_dir,
     open_directory_beneath,
     open_readonly_file_beneath,
+    tighten_private_dir,
 )
-from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
+from ..io.readonly_sqlite import (
+    ProjectionPermissionRepairRequired,
+    ProjectionReadUnavailableError,
+    readonly_sqlite_connection,
+)
 from ..io.sqlite_scope import ensure_private_sqlite_birth
 from .identity import agent_identity_keys
 from .models import AGENT_CAPABILITY_STATUS_AVAILABLE, AgentCapability
@@ -263,6 +268,14 @@ class CollaborationHistoryIndex:
                 root_info = os.fstat(root_fd)
             else:
                 root_info = nofollow_fs._portable_directory(self.root, (), create=False).lstat()
+            if os.name != "nt":
+                if root_info.st_uid != os.geteuid():
+                    raise PermissionError("collaboration projection directory belongs to another identity")
+                if root_info.st_mode & 0o077:
+                    if root_fd is not None:
+                        os.fchmod(root_fd, stat.S_IMODE(root_info.st_mode) & ~0o077)
+                    else:
+                        tighten_private_dir(self.root, canonical_root=self.root)
             ensure_private_sqlite_birth(self.path, parent_fd=root_fd)
             pinned = self._sqlite_files(root_fd=root_fd, tighten=True)
 
@@ -279,7 +292,7 @@ class CollaborationHistoryIndex:
             check_io_deadline(deadline)
             timeout = 5 if blocking else 0
             if deadline is not None:
-                timeout = max(0, deadline - time.monotonic())
+                timeout = min(timeout, max(0, deadline - time.monotonic()))
             db = open_budgeted_sqlite(self.path, self.path.absolute().as_uri() + "?mode=rw", uri=True, timeout=timeout)
             resources.callback(db.close)
             db.execute("PRAGMA foreign_keys=ON")
@@ -310,13 +323,16 @@ class CollaborationHistoryIndex:
             if (not stat.S_ISREG(info.st_mode) or info.st_nlink != 1
                     or getattr(info, "st_file_attributes", 0) & 0x400):
                 raise OSError("collaboration SQLite must be a regular single-link file")
-            if os.name != "nt" and info.st_mode & 0o077:
-                if not tighten:
-                    raise PermissionError("collaboration SQLite file requires mode 0600")
-                os.chmod(path, 0o600, follow_symlinks=False, **options)
-                private = os.stat(path, follow_symlinks=False, **options)
-                if not os.path.samestat(info, private) or private.st_mode & 0o077:
-                    raise PermissionError("collaboration SQLite file changed during permission repair")
+            if os.name != "nt":
+                if info.st_uid != os.geteuid():
+                    raise PermissionError("collaboration SQLite file belongs to another identity")
+                if info.st_mode & 0o077:
+                    if not tighten:
+                        raise ProjectionPermissionRepairRequired("collaboration SQLite file requires mode 0600")
+                    os.chmod(path, stat.S_IMODE(info.st_mode) & ~0o077, follow_symlinks=False, **options)
+                    private = os.stat(path, follow_symlinks=False, **options)
+                    if not os.path.samestat(info, private) or private.st_mode & 0o077:
+                        raise PermissionError("collaboration SQLite file changed during permission repair")
             files[leaf] = info
         return files
 
@@ -429,16 +445,28 @@ class CollaborationHistoryIndex:
     def tick_page(self, *, now, limits, limit, deadline):
         """在同一 SQLite 只读事务中扫描固定页，未安装索引时保持覆盖未完成。"""
         try:
-            with self._read_snapshot(deadline=deadline) as db:
-                if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'").fetchone():
-                    return None, (), True, False
-                return self._tick_page_from_snapshot(db, now=now, limits=limits, limit=limit)
+            try:
+                return self._read_tick_page(now=now, limits=limits, limit=limit, deadline=deadline)
+            except (ProjectionPermissionRepairRequired, ProjectionReadUnavailableError) as exc:
+                if exc.reason != ProjectionPermissionRepairRequired.reason:
+                    raise
+            # 读门仍是纯只读。仅维护拍通过原有写门收紧自己的投影，然后重新读。
+            check_io_deadline(deadline)
+            with self.connect(deadline=deadline, blocking=False):
+                pass
+            return self._read_tick_page(now=now, limits=limits, limit=limit, deadline=deadline)
         except FileNotFoundError:
             return None, (), True, False
         except ProjectionReadUnavailableError as exc:
             if exc.reason == "projection_file_missing":
                 return None, (), True, False
             raise
+
+    def _read_tick_page(self, *, now, limits, limit, deadline):
+        with self._read_snapshot(deadline=deadline) as db:
+            if not db.execute("SELECT 1 FROM sqlite_schema WHERE type='table' AND name='meta'").fetchone():
+                return None, (), True, False
+            return self._tick_page_from_snapshot(db, now=now, limits=limits, limit=limit)
 
     def _tick_page_from_snapshot(self, db, *, now, limits, limit):
         cursor = db.execute("SELECT value FROM meta WHERE key='case_tick_cursor'").fetchone()

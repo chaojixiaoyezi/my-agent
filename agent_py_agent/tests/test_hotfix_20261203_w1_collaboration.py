@@ -1,9 +1,13 @@
 from __future__ import annotations
 
 import logging
+import os
+import stat
 import time
 from concurrent.futures import ThreadPoolExecutor
 from types import SimpleNamespace
+
+import pytest
 
 from agent_py_agent.agent.collaboration import (
     AgentCapability,
@@ -206,3 +210,29 @@ def test_missing_case_tick_index_starts_original_canonical_rebuild(tmp_path):
     _, rows, partial, dirty = index.tick_page(now=3.0, limits=(1, 2), limit=32, deadline=time.monotonic() + 1)
     assert [row[1] for row in rows] == [case.case_id]
     assert not partial and not dirty
+
+
+@pytest.mark.skipif(os.name == "nt", reason="uses POSIX projection permissions")
+@pytest.mark.parametrize("legacy_db,legacy_directory", [(True, False), (False, True), (True, True)])
+def test_case_tick_repairs_owned_legacy_projection_permissions(tmp_path, caplog, legacy_db, legacy_directory):
+    store, conversation, thread_id = _stores(tmp_path)
+    case = _case(store, thread_id)
+    index = store.history_index
+    source = store._case_path(case.case_id)
+    original = source.read_bytes()
+    identity = index.path.stat()
+    if legacy_db:
+        index.path.chmod(0o644)
+    if legacy_directory:
+        store.root.chmod(0o755)
+
+    caplog.clear()
+    coordinator = CollaborationCoordinator(store=store, conversation_store=conversation)
+    for now in (3.0, 4.0):
+        assert coordinator.tick(now=now) == []
+    assert stat.S_IMODE(index.path.stat().st_mode) == 0o600
+    assert stat.S_IMODE(store.root.stat().st_mode) == 0o700
+    assert os.path.samestat(identity, index.path.stat())
+    assert not any("COLLABORATION_INDEX_UNAVAILABLE" in event.message for event in caplog.records)
+    assert source.read_bytes() == original
+    assert store.load_case(case.case_id).status == "open"
