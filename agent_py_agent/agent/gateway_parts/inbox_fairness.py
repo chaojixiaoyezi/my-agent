@@ -21,6 +21,7 @@ from typing import TYPE_CHECKING, TypeVar
 from ..common.heartbeat import process_start_time, windows_process_alive
 from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
+from ..settings.defaults import DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
 from ..storage_backend import ensure_sqlite_wal
 from .request_owner_binding import frozen_request_owner
 
@@ -36,8 +37,6 @@ _PROBE_DELAY = 15.0
 _RECOVERY_RECHECK_DELAY = 5.0
 # 入队账本连接的默认等待时间。
 _LEDGER_WAIT_SECONDS = 2.0
-# 退还入队容量时等待账本连接和写入的最长时间。
-_LEDGER_RETURN_WAIT_SECONDS = 0.12
 _PROCESS_IDENTITY_LOCK = threading.Lock()
 _ABORTED_TICKETS_LOCK = threading.Lock()
 _ABORTED_TICKETS: OrderedDict[str, None] = OrderedDict()
@@ -53,6 +52,7 @@ class GatewayInboxPolicy:
     global_count: int
     owner_bytes: int
     global_bytes: int
+    return_wait_seconds: float = DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
 
     @classmethod
     def from_config(cls, config: object) -> GatewayInboxPolicy:
@@ -63,7 +63,9 @@ class GatewayInboxPolicy:
         values = tuple(getattr(config, key, 0) for key in names)
         if any(type(value) is not int or value < 0 for value in values):
             raise ValueError("Gateway inbox limits require non-negative integers")
-        return cls(*values)
+        wait = getattr(config, "gateway_inbox_ledger_return_wait_seconds",
+                       DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS)
+        return cls(*values, return_wait_seconds=wait)
 
     @property
     def enabled(self) -> bool:
@@ -150,6 +152,11 @@ def _ledger(paths: GatewayPaths) -> Path:
     return paths.root / "requests" / "inbox-admission.sqlite3"
 
 
+def _ledger_return_wait(paths: GatewayPaths) -> float:
+    policy = paths.inbox_policy
+    return policy.return_wait_seconds if policy is not None else DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
+
+
 def _is_regular(path: Path) -> bool:
     try:
         info = path.lstat()
@@ -179,7 +186,7 @@ def _hot_identity(path: Path, *, accept_birth_wait: bool = False):
 @contextmanager
 def _connect(
     paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS,
-    respect_request_deadline: bool = True,
+    respect_request_deadline: bool = True, require_budget_before_commit: bool = True,
 ):
     from ..common.json_io import check_io_deadline
     from ..io.readonly_sqlite import _projection_directory, _regular_identity
@@ -216,11 +223,17 @@ def _connect(
                     if conn.execute("PRAGMA user_version").fetchone()[0] == 1:
                         conn.execute("PRAGMA cache_size=-256")
                         conn.execute("PRAGMA journal_size_limit=262144")
+                        if not require_budget_before_commit:
+                            # 申请连接和等待写锁共用一个预算，预算耗尽时不开始删除。
+                            check_io_deadline(deadline)
+                            remaining_ms = max(0, int((deadline - time.monotonic()) * 1000))
+                            conn.execute(f"PRAGMA busy_timeout={remaining_ms}")
                         yield conn
                         verify()
                         if _regular_identity(path) != identity:
                             raise OSError("gateway inbox ledger changed during transaction")
-                        check_io_deadline(deadline)
+                        if require_budget_before_commit:
+                            check_io_deadline(deadline)
                         return
         if not create:
             yield None
@@ -344,8 +357,9 @@ def _admit(paths, policy, request_id, owner, size, source):
 
 
 def _remove(paths, request_id: str, ticket: str | None = None) -> None:
-    # 只有已经证明首次承诺未发生的撤销使用独立短预算，避免请求截止已过而永远不还额。
-    with _connect(paths, wait=_LEDGER_RETURN_WAIT_SECONDS, respect_request_deadline=ticket is None) as conn:
+    # 已领取或明确未受理的请求使用独立归还预算，成功删除后继续提交。
+    with _connect(paths, wait=_ledger_return_wait(paths), respect_request_deadline=False,
+                  require_budget_before_commit=False) as conn:
         if conn is None:
             return
         if ticket is None:
@@ -374,7 +388,7 @@ def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:
         pid = os.getpid()
         with _PROCESS_IDENTITY_LOCK:
             started = _identity(pid)
-        with _connect(paths, wait=_LEDGER_RETURN_WAIT_SECONDS) as conn:
+        with _connect(paths, wait=_ledger_return_wait(paths)) as conn:
             if conn is not None:
                 conn.execute("INSERT OR IGNORE INTO inbox_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
                              (request_id, uuid.uuid4().hex, owner, info.st_size, "request", pid, started,

@@ -649,6 +649,8 @@ gateway_inbox_global_pending_limit: auto
 gateway_inbox_owner_pending_max_bytes: 16777216
 # Gateway 全局已受理待领请求合计字节上限；0 关闭该上限，重启加载。
 gateway_inbox_global_pending_max_bytes: 67108864
+# 待领请求移出队列后，独立等待归还入队账本容量的秒数，范围 0.001..2。重启 Gateway 生效。
+gateway_inbox_ledger_return_wait_seconds: 0.12
 # Gateway同时在途的不同Owner数量上限；0表示跟随owner_agent_pool_max_agents。
 gateway_owner_inflight_limit: 0
 # 显式诊断：启动前或原服务tick热启追踪，SIGUSR1输出位置/计数；默认关闭，热启只覆盖后续分配。

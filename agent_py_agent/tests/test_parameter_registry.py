@@ -491,11 +491,11 @@ def test_http_timeout_and_externalization_have_the_correct_tiers():
 # 函数用途: 核证当前目录的精确分层、新池与拓扑边界、部署守卫拆分和后台身份默认上限。
 def test_listed_parameter_classification_has_exact_counts():
     registry = listed_parameters()
-    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 195}
+    assert Counter(spec.tier for spec in registry.values()) == {"common": 14, "advanced": 232, "deployment": 199}
     assert sum(spec.source == "runtime_guard" for spec in registry.values()) == 23
-    assert len(DEPLOYMENT_ONLY_KEYS) == 170
+    assert len(DEPLOYMENT_ONLY_KEYS) == 174
     assert registry.keys() >= DEPLOYMENT_ONLY_KEYS
-    assert len(registry) == 441
+    assert len(registry) == 445
     assert "tool_catalog_include_examples" not in parameter_registry()
     overlap = registry["scheduler_interval_overlap_policy"]
     assert (overlap.default, overlap.range, overlap.tier) == ("backlog", "backlog|skip|coalesce", "deployment")
@@ -680,6 +680,7 @@ def test_gateway_stop_late_proof_window_uses_deployment_seconds(tmp_path):
 
 
 @pytest.mark.parametrize("key,default,configured,invalid,unit", [
+    ("gateway_inbox_ledger_return_wait_seconds", 0.12, 0.25, 0, "秒"),
     ("gateway_pending_claim_aged_after_seconds", 5.0, 3.5, -1, "秒"),
     ("gateway_pending_claim_aged_lock_timeout_ms", 150, 200, 251, "毫秒"),
     ("tool_artifact_index_lookup_timeout_ms", 500, 750, 0, "毫秒"),

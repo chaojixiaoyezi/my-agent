@@ -307,3 +307,62 @@ def test_precommit_refund_still_runs_after_the_outer_http_budget_expires(tmp_pat
                 patch.setattr(io, "_armed_request_deadline", lambda: SimpleNamespace(deadline=0.0))
                 raise RuntimeError("deadline during first write")
     assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
+
+
+def test_postclaim_return_still_runs_after_the_outer_http_budget_expires(tmp_path):
+    from agent_py_agent.agent.gateway_parts.io import gateway_request_deadline_scope
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(1, 1, 0, 0))
+    ensure_gateway_folders(paths)
+    accepted = write_gateway_request(paths, _payload("claimed", "owner"))
+    accepted.replace(paths.processing / accepted.name)
+
+    with gateway_request_deadline_scope(0, http=True):
+        release_gateway_inbox(paths, accepted.stem)
+
+    assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
+
+
+def test_postclaim_return_commits_when_ledger_budget_expires_during_delete(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.common import json_io
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.io import sqlite_pool
+
+    configured_wait = 0.5
+    policy = GatewayInboxPolicy.from_config(SimpleNamespace(
+        gateway_inbox_owner_pending_limit=1,
+        gateway_inbox_global_pending_limit=1,
+        gateway_inbox_ledger_return_wait_seconds=configured_wait,
+    ))
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=policy)
+    ensure_gateway_folders(paths)
+    accepted = write_gateway_request(paths, _payload("claimed", "owner"))
+    accepted.replace(paths.processing / accepted.name)
+
+    now = 100.0
+    open_sqlite = sqlite_pool.open_budgeted_sqlite
+    connection_timeouts = []
+
+    def observe_sql(statement):
+        nonlocal now
+        if statement.startswith("DELETE FROM inbox_reservations"):
+            now += 1.0
+
+    def observe_open(*args, **kwargs):
+        connection_timeouts.append(kwargs["timeout"])
+        conn = open_sqlite(*args, **kwargs)
+        conn.set_trace_callback(observe_sql)
+        return conn
+
+    with monkeypatch.context() as patch:
+        clock = SimpleNamespace(monotonic=lambda: now)
+        patch.setattr(inbox_fairness, "time", clock)
+        patch.setattr(json_io, "time", clock)
+        patch.setattr(sqlite_pool, "open_budgeted_sqlite", observe_open)
+        release_gateway_inbox(paths, accepted.stem)
+
+    assert connection_timeouts == [configured_wait]
+    assert now > 100.0 + configured_wait
+    assert write_gateway_request(paths, _payload("replacement", "owner")).exists()

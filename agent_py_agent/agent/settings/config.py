@@ -62,6 +62,7 @@ from .config_sources import (
 from .defaults import (
     DEFAULT_COMMAND_ACCESS_MODE,
     DEFAULT_GATEWAY_CONVERSATION_STATUS_WAIT_SECONDS,
+    DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS,
     DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS,
     DEFAULT_MODEL_MAX_TOKENS,
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
@@ -1906,6 +1907,17 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "deployment": True,
             "security_boundary": True,
             "host_capacity": True,
+        },
+    )
+    gateway_inbox_ledger_return_wait_seconds: float = field(
+        default=DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS,
+        kw_only=True,
+        metadata={
+            "bounds": (0.001, 2.0),
+            "unit": "秒",
+            "model_read_only": True,
+            "deployment": True,
+            "catalog_range": True,
         },
     )
     # Gateway同时在途的不同Owner数量上限；0跟随owner_agent_pool_max_agents，实际准入由Gateway消费。
