@@ -6,12 +6,17 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
+import pytest
+
+from agent_py_agent.agent.scheduler import history_archive
 from agent_py_agent.agent.scheduler.history_archive import (
     advance_scheduler_archive_slice,
     store_preimage_record,
 )
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 _OCT, _NOV = 1_790_000_000.0, 1_793_000_000.0  # 2026-09/10 与 2026-11 的时间戳
 
@@ -106,6 +111,65 @@ def test_catch_up_after_append_keeps_generation_and_only_archives_new_lines(tmp_
     assert result["source_generation"] == state["source_generation"] and result["complete"]
     assert result["snapshot_end"] > end and [s["first_offset"] for s in result["new_segments"]] == [end]
     assert _archived(owner, [*state["sealed_segments"], *result["new_segments"]]) == _records(owner)
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scheduler-archive")],
+    ids=["local-main", "feishu-scoped"],
+)
+@pytest.mark.parametrize("evidence", ["legacy", "verified", "conflicting"])
+@pytest.mark.parametrize("append", [False, True], ids=["unchanged", "appended"])
+def test_noncold_scheduler_archive_remount(tmp_path, monkeypatch, identity, evidence, append):
+    owner = resolve_owner_home(tmp_path, identity).home_dir
+    _write(owner, [{"run_id": "first", "ended_at": _OCT}])
+    source = _source(owner)
+    info = source.stat()
+    old_device = info.st_dev + 1
+    source_identity = history_archive._source_identity
+
+    def old_source_identity(handle):
+        base, observed = source_identity(handle)
+        return f"{old_device}:{base.split(':', 1)[1]}", SimpleNamespace(
+            st_dev=old_device, st_ino=observed.st_ino, st_size=observed.st_size,
+            st_mtime_ns=observed.st_mtime_ns, st_ctime_ns=observed.st_ctime_ns,
+        )
+
+    with monkeypatch.context() as old_mount:
+        old_mount.setattr(history_archive, "_source_identity", old_source_identity)
+        state = _commit({}, _slice(owner, {}))
+    [sealed] = state["sealed_segments"]
+    if evidence != "legacy":
+        boundary = hashlib.sha256(source.read_bytes()).hexdigest()
+        state["domain_state"] = {
+            "source_boundary": boundary if evidence == "verified" else "0" * 64,
+            "source_stamp": [old_device, source.parent.stat().st_ino, info.st_size, info.st_mtime_ns],
+        }
+    if append:
+        _write(owner, [{"run_id": "second", "ended_at": _OCT}])
+
+    result = _slice(owner, state)
+    if evidence == "conflicting":
+        assert result["error"]["code"] == "SCHEDULER_ARCHIVE_SOURCE_CHANGED"
+        assert result["source_generation"] == state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert not result["new_segments"]
+        assert set((owner / sealed["relative_path"]).parent.glob("*.jsonl")) == {owner / sealed["relative_path"]}
+    else:
+        assert result["error"] is None and result["complete"]
+        assert result["source_highwater"] == source.stat().st_size
+        segments = result["new_segments"]
+        if evidence == "legacy":
+            assert result["source_generation"] != state["source_generation"]
+            assert [segment["first_offset"] for segment in segments] == [0]
+            assert sealed["relative_path"] not in {segment["relative_path"] for segment in segments}
+            assert _archived(owner, segments) == _records(owner)
+        else:
+            assert result["source_generation"] == state["source_generation"]
+            assert [segment["first_offset"] for segment in segments] == ([info.st_size] if append else [])
+            assert _archived(owner, [sealed, *segments]) == _records(owner)
+            assert result["domain_state"]["source_stamp"][0] == info.st_dev
+    assert hashlib.sha256((owner / sealed["relative_path"]).read_bytes()).hexdigest() == sealed["sha256"]
 
 
 def test_source_generation_changes_on_replacement_and_in_place_truncation(tmp_path):

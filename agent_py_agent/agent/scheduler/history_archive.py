@@ -42,7 +42,7 @@ def _period(record, fallback, *, cold_period=None):
     return fallback if cold_period is None else cold_segment_bucket(cold_period, 0).split("-", 1)[1]
 
 
-# LLM: 代次只认同设备同inode且首行(最多4KiB)不变；追加不改变它，替换/改写首行会换代。原地截断或改写由高水位边界复核识别。
+# LLM: 同设备按 inode 和首行（最多4KiB）识别代次；月度归档要跨设备续跑时另核已提交边界和观察元数据。
 #      新代次另带首见时的 mtime_ns，inode 被回收复用且首行相同的新文件也得到不同代次与段名标签。
 # 函数用途: 读取源的物理代次身份与当前长度。
 def _source_identity(handle):
@@ -98,6 +98,25 @@ def _raw_source_boundary(handle, offset):
     return hashlib.sha256(handle.read(offset - start)).hexdigest()
 
 
+def _remount_preserves_cursor(
+    handle, info, parent, *, highwater, snapshot_end, proof, stamp, generation_mtime,
+):
+    if parent[0] != info.st_dev or not _boundary_holds(handle, highwater, info.st_size):
+        return False
+    previous_size, previous_mtime = snapshot_end, generation_mtime
+    if stamp is not None:
+        _, previous_parent, previous_size, previous_mtime = stamp
+        if previous_parent != parent[1]:
+            return False
+    if info.st_size < max(snapshot_end, previous_size):
+        return False
+    if proof is not None and proof != _raw_source_boundary(handle, highwater):
+        return False
+    if info.st_size == previous_size:
+        return info.st_mtime_ns == previous_mtime
+    return proof is not None
+
+
 # LLM: 迁移编排器调用的调度域单片：只读 data/scheduler/history.jsonl，按 run 记录原样(payload)+源偏移写入日期分段；
 #      高水位只推进到已写入并回读核验的分段末尾；源代次变化从0开新代，追加由后续片延长 snapshot_end 补追。
 #      不改写、不截断源，不写清单；每行之间检查 should_yield/墙钟/行数/字节预算。
@@ -115,8 +134,12 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
         max_bytes = min(max_bytes, segment_cap)
     result = {"source_generation": "", "snapshot_end": 0, "source_highwater": 0, "new_segments": [],
               "rows": 0, "bytes": 0, "yielded": False, "complete": False, "error": None}
+    directories: list[tuple[int, int]] = []
     try:
-        descriptor = open_readonly_file_beneath(owner_root, _SOURCE_PARTS)
+        if cold_period is None:
+            descriptor = open_readonly_file_beneath(owner_root, _SOURCE_PARTS, directory_observations=directories)
+        else:
+            descriptor = open_readonly_file_beneath(owner_root, _SOURCE_PARTS)
     except FileNotFoundError:
         result.update(source_generation="absent", complete=True)
         return result
@@ -129,9 +152,36 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
             base, info = _source_identity(handle)
             previous = str(state.get("source_generation") or "")
             identity = base if cold_period is None else f"{base}:raw:{cold_period}"
+            snapshot_end = int(state.get("snapshot_end") or 0)
+            remounted = False
             if cold_period is None:
-                same = previous == identity or (previous.startswith(identity + ":")
-                                                  and previous.removeprefix(identity + ":").isdigit())
+                current_key = identity.split(":", 1)[1]
+                previous_dev, _, previous_key = previous.partition(":")
+                suffix = previous_key.removeprefix(current_key + ":")
+                same = previous_key == current_key or (previous_key.startswith(current_key + ":") and suffix.isdigit())
+                domain_state = state.get("domain_state") or {}
+                proof = domain_state.get("source_boundary")
+                stamp = domain_state.get("source_stamp")
+                valid_stamp = isinstance(stamp, (list, tuple)) and len(stamp) == 4 and all(
+                    type(value) is int for value in stamp
+                )
+                recorded_dev = str(stamp[0]) if valid_stamp else previous_dev
+                remounted = same and recorded_dev != str(info.st_dev)
+                if remounted:
+                    highwater = int(state.get("source_highwater") or 0)
+                    if not highwater or (proof is None and stamp is None):
+                        # 旧月段缺少续点证明，重新封存时用新的代次保留旧段。
+                        same = False
+                    elif (stamp is not None and not valid_stamp) or not _remount_preserves_cursor(
+                        handle, info, directories[-1], highwater=highwater, snapshot_end=snapshot_end,
+                        proof=proof, stamp=stamp, generation_mtime=int(suffix) if suffix.isdigit() else None,
+                    ):
+                        result.update(source_generation=previous, snapshot_end=snapshot_end, source_highwater=highwater,
+                                      error={
+                                          "code": "SCHEDULER_ARCHIVE_SOURCE_CHANGED",
+                                          "message": "设备号变化后无法核实已封存前缀，未写入分段。请核对原归档清单、源文件和续点。",
+                                      })
+                        return result
             else:
                 same = previous.startswith(identity + ":")
             highwater = int(state.get("source_highwater") or 0) if same else 0
@@ -140,7 +190,7 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                 proof = (state.get("domain_state") or {}).get("raw_source_boundary")
                 same = proof == _raw_source_boundary(handle, highwater)
             if same:
-                generation, snapshot_end = previous, max(int(state.get("snapshot_end") or 0), info.st_size)
+                generation, snapshot_end = previous, max(snapshot_end, info.st_size)
             else:
                 generation = f"{identity}:{info.st_mtime_ns}"
                 highwater, snapshot_end = 0, info.st_size
@@ -197,7 +247,7 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
             final_base, final_info = _source_identity(handle)
             if final_base != base or final_info.st_size < position:
                 raise BlockingIOError("scheduler history changed during archive slice")
-            if cold_period is not None:
+            if cold_period is not None or remounted:
                 with os.fdopen(open_readonly_file_beneath(owner_root, _SOURCE_PARTS), "rb") as current:
                     current_info = os.fstat(current.fileno())
                     if (current_info.st_dev, current_info.st_ino) != (info.st_dev, info.st_ino):
@@ -205,6 +255,12 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                 if (final_info.st_size == info.st_size
                         and (final_info.st_mtime_ns, final_info.st_ctime_ns) != (info.st_mtime_ns, info.st_ctime_ns)):
                     raise BlockingIOError("scheduler history was rewritten during archive slice")
+            if cold_period is None:
+                result["domain_state"] = {
+                    "source_boundary": _raw_source_boundary(handle, position),
+                    "source_stamp": [info.st_dev, directories[-1][1], final_info.st_size, final_info.st_mtime_ns],
+                }
+            else:
                 result["domain_state"] = {"raw_source_boundary": _raw_source_boundary(handle, position)}
     except (OSError, ValueError) as exc:
         for relative in created:  # 本片新建且未交付的分段不留孤儿；复用的既有封存段一律不动。
