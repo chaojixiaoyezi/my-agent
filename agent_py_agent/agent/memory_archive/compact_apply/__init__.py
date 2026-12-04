@@ -2,7 +2,13 @@
 # 模块用途: 将压缩计划保存为恢复产物与账本，保留原归档和快照。
 from __future__ import annotations
 
-from ...common.json_io import append_private_text, jsonl_lines, write_private_text_file_atomic
+from ...common.json_io import (
+    _sync_parent_directory,
+    append_private_jsonl_records_unlocked,
+    ensure_durable_private_dir,
+    locked_json_path,
+    write_private_text_file_atomic,
+)
 
 """non-destructive memory compact apply records.
 
@@ -16,12 +22,21 @@ self-check report so later resume/apply stages have a trustworthy boundary.
 import hashlib
 import json
 import os
-from collections.abc import Sequence
+import stat
+from collections.abc import Iterator, Sequence
+from contextlib import closing, contextmanager
 from dataclasses import dataclass
 from datetime import datetime, timezone
+from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
-from typing import Any
+from typing import Any, BinaryIO
 
+from ...common.nofollow_fs import (
+    NoFollowPathError,
+    _portable_path,
+    _supports_dir_fd,
+    open_readonly_file_beneath,
+)
 from ...common.tool_output_paths import tool_output_index_paths_for_lookup
 from ...common.value_parsing import sequence_strings
 from ..compact import MemoryCompactPlanOptions, build_memory_compact_plan
@@ -77,6 +92,7 @@ class MemoryCompactApplyOptions:
     actor: str = "my-agent memory compact"
     main_context_bundle_ref: str = ""
     main_context_bundle_ref_explicit: bool = False
+    runtime_owner: tuple[str, str] | None = None
 
 
 @dataclass(frozen=True)
@@ -105,6 +121,7 @@ class CompactApplyLineageRequest:
     apply_id: str
     metadata_ref: str
     apply_bundle_ref: str
+    run_scope_id: str | None = None
 
 
 @dataclass(frozen=True)
@@ -123,6 +140,14 @@ class CompactApplyFinalizeRequest:
 def apply_memory_compact(root: str | Path, options: MemoryCompactApplyOptions) -> dict[str, Any]:
     workspace = Path(root)
     plan = build_memory_compact_plan(workspace, options.plan_options)
+    directory = _compact_apply_directory(workspace, plan)
+    ensure_durable_private_dir(directory)
+    # 仅串行同一 scope 的前驱选择与发布，计划扫描留在锁外。
+    with locked_json_path(directory / "ledger.jsonl"):
+        return _apply_planned_compact(workspace, plan, options)
+
+
+def _apply_planned_compact(workspace: Path, plan: dict[str, Any], options: MemoryCompactApplyOptions) -> dict[str, Any]:
     now = _utc_now()
     paths, payload = _prepare_apply_metadata(_PrepareApplyMetadataRequest(workspace, plan, options, now))
     context = render_compact_context_markdown(payload, plan)
@@ -131,7 +156,7 @@ def apply_memory_compact(root: str | Path, options: MemoryCompactApplyOptions) -
     )
     apply_bundle = apply_bundle_payload(payload, restore_refs, work_state, paths)
     _write_json(paths["apply_bundle_json"], apply_bundle)
-    finalize_apply_payload(
+    _finalize_apply_payload_unlocked(
         CompactApplyFinalizeRequest(payload, plan, paths, now, restore_refs, work_state, apply_bundle)
     )
     return payload
@@ -152,6 +177,7 @@ def _prepare_apply_metadata(request: _PrepareApplyMetadataRequest) -> tuple[dict
             apply_id=apply_id,
             metadata_ref=str(paths["metadata_json"]),
             apply_bundle_ref=str(paths["apply_bundle_json"]),
+            run_scope_id=run_scope_id,
         )
     )
     main_context_bundle = load_main_context_bundle_ref(workspace, options.main_context_bundle_ref)
@@ -233,6 +259,7 @@ def _metadata_payload(request: _ApplyMetadataBuildRequest) -> dict[str, Any]:
         "workspace_root": plan["workspace_root"],
         "scope": plan["scope"],
         "run_scope_id": request.run_scope_id,
+        **({"runtime_owner": list(request.options.runtime_owner)} if request.options.runtime_owner else {}),
         "source_plan": _source_plan(plan),
         "refs": compact_apply_refs(request.paths),
         "lineage": dict(request.lineage),
@@ -437,13 +464,12 @@ def render_compact_context_markdown(payload: dict[str, Any], plan: dict[str, Any
 
 
 def build_compact_apply_lineage(request: CompactApplyLineageRequest) -> dict[str, Any]:
-    previous = _latest_record(request.ledger_path)
-    if not previous:
-        previous = _latest_record_for_plan(request.ledger_path, request.plan_id)
+    with closing(_committed_scope_records(request.ledger_path, request.run_scope_id)) as records:
+        previous = next(records, {})
     previous_lineage = previous.get("lineage", {}) if isinstance(previous.get("lineage"), dict) else {}
     previous_cycle = _positive_int(previous_lineage.get("cycle_index"))
     if previous and previous_cycle == 0:
-        previous_cycle = _count_records(request.ledger_path)
+        previous_cycle = sum(1 for _ in _committed_scope_records(request.ledger_path, request.run_scope_id))
     refs = previous.get("refs", {}) if isinstance(previous.get("refs"), dict) else {}
     previous_apply_id = str(previous.get("apply_id") or "")
     return {
@@ -463,7 +489,11 @@ def build_compact_apply_lineage(request: CompactApplyLineageRequest) -> dict[str
 
 def finalize_apply_payload(request: CompactApplyFinalizeRequest) -> None:
     """Attach validation outputs and write metadata plus ledgers."""
+    with locked_json_path(request.paths["ledger_jsonl"]):
+        _finalize_apply_payload_unlocked(request)
 
+
+def _finalize_apply_payload_unlocked(request: CompactApplyFinalizeRequest) -> None:
     _attach_compaction_gate(request.payload, request.restore_refs, request.work_state)
     self_check = _attach_self_check(request)
     request.payload["post_compact_self_check"] = self_check
@@ -471,10 +501,30 @@ def finalize_apply_payload(request: CompactApplyFinalizeRequest) -> None:
     request.payload["work_state_snapshot"] = request.work_state
     request.payload["apply_bundle"] = request.apply_bundle
     _write_json(request.paths["self_check_json"], self_check)
+    # 新记录最后原子发布 metadata。崩溃留下的未发布行不可成为下一次的前驱。
+    record = ledger_record(request.payload)
+    record["metadata_published_last"] = True
+    scope_ledger = request.paths["ledger_jsonl"]
+    ledger_end = _append_durable_record_unlocked(scope_ledger, record)
+    encoded = json.dumps(record, ensure_ascii=False, sort_keys=True).encode("utf-8")
+    request.payload["scope_ledger_offset"] = ledger_end - len(encoded) - 1
+    global_ledger = request.paths["global_ledger_jsonl"]
+    if global_ledger != scope_ledger:
+        ensure_durable_private_dir(global_ledger.parent)
+        with locked_json_path(global_ledger):
+            _append_durable_record_unlocked(global_ledger, record)
     _write_json(request.paths["metadata_json"], request.payload)
-    _append_jsonl(request.paths["ledger_jsonl"], ledger_record(request.payload))
-    if request.paths["global_ledger_jsonl"] != request.paths["ledger_jsonl"]:
-        _append_jsonl(request.paths["global_ledger_jsonl"], ledger_record(request.payload))
+
+
+def _append_durable_record_unlocked(path: Path, record: dict[str, Any]) -> int:
+    created = not path.exists()
+    append_private_jsonl_records_unlocked(path, [record])
+    with path.open("rb+") as handle:
+        os.fsync(handle.fileno())
+        end = os.fstat(handle.fileno()).st_size
+    if created:
+        _sync_parent_directory(path)
+    return end
 
 
 def build_self_check_payload(
@@ -682,42 +732,84 @@ def _artifact_refs_valid(work_state: dict[str, Any]) -> bool:
     return all(path.exists() for path in paths)
 
 
-def _latest_record(path: Path) -> dict[str, Any]:
-    latest: dict[str, Any] = {}
-    for record in _iter_jsonl_records(path):
-        latest = record
-    return latest
+def _committed_scope_records(path: Path, run_scope_id: str | None) -> Iterator[dict[str, Any]]:
+    with closing(_iter_records_from_end(path)) as records:
+        for record in records:
+            if (run_scope_id is not None and isinstance(record.get("scope"), dict)
+                    and _compact_run_scope_id(record) != run_scope_id):
+                continue
+            if _published_record(path, record):
+                yield record
 
 
-def _count_records(path: Path) -> int:
-    return len(_iter_jsonl_records(path))
-
-
-def _latest_record_for_plan(path: Path, plan_id: str) -> dict[str, Any]:
-    latest: dict[str, Any] = {}
-    for record in _iter_jsonl_records(path):
-        if str(record.get("plan_id") or "") == plan_id:
-            latest = record
-    return latest
-
-
-def _iter_jsonl_records(path: Path) -> list[dict[str, Any]]:
+def _published_record(path: Path, record: dict[str, Any]) -> bool:
+    if record.get("metadata_published_last") is not True:
+        return True
+    apply_id = record.get("apply_id")
+    if not isinstance(apply_id, str) or not apply_id or Path(apply_id).name != apply_id:
+        return False
+    metadata_path = path.with_name(f"{apply_id}.json")
     try:
-        # JSONL 记录边界只能是物理 LF：splitlines() 会在 U+0085/U+2028/U+2029 等合法正文字符处切开记录。
-        lines = jsonl_lines(path.read_text(encoding="utf-8"))
-    except OSError:
-        return []
-    records: list[dict[str, Any]] = []
-    for line in lines:
-        if not line.strip():
-            continue
-        try:
-            value = json.loads(line)
-        except json.JSONDecodeError:
-            continue
-        if isinstance(value, dict):
-            records.append(value)
-    return records
+        with _open_compact_file(metadata_path.parent.resolve(), (metadata_path.name,)) as handle:
+            metadata = json.load(handle)
+    except FileNotFoundError:
+        return False
+    if not isinstance(metadata, dict) or any(
+        metadata.get(key) != record.get(key) for key in ("apply_id", "scope", "compact_status", "plan_id")
+    ):
+        raise ValueError("compact_predecessor_metadata_mismatch")
+    return True
+
+
+def _iter_records_from_end(path: Path) -> Iterator[dict[str, Any]]:
+    """从末尾定位一条前驱，分块跳过截断或无法解析的历史行。"""
+    try:
+        with _open_compact_file(path.parent.resolve(), (path.name,)) as handle:
+            end = handle.seek(0, os.SEEK_END)
+            fragments: list[bytes] = []
+            while end:
+                start = max(0, end - DEFAULT_BUFFER_SIZE)
+                handle.seek(start)
+                lines = handle.read(end - start).split(b"\n")
+                fragments.append(lines[-1])
+                if len(lines) > 1 or not start:
+                    for line in (b"".join(reversed(fragments)), *reversed(lines[1:-1])):
+                        record = _decode_ledger_record(line)
+                        if record is not None:
+                            yield record
+                    fragments = [lines[0]] if len(lines) > 1 else []
+                    if not start and fragments and (record := _decode_ledger_record(lines[0])) is not None:
+                        yield record
+                end = start
+    except FileNotFoundError:
+        return
+
+
+def _decode_ledger_record(line: bytes) -> dict[str, Any] | None:
+    if not line.strip():
+        return None
+    try:
+        record = json.loads(line)
+    except (json.JSONDecodeError, UnicodeDecodeError):
+        return None
+    return record if isinstance(record, dict) else None
+
+
+@contextmanager
+def _open_compact_file(root: Path, parts: tuple[str, ...]) -> Iterator[BinaryIO]:
+    """以校验过的文件身份读 metadata 或有界定位 JSONL。"""
+    if _supports_dir_fd():
+        with os.fdopen(open_readonly_file_beneath(root, parts), "rb") as handle:
+            yield handle
+        return
+    target = _portable_path(root, parts, create=False)
+    before = target.lstat()
+    if not stat.S_ISREG(before.st_mode) or before.st_nlink != 1:
+        raise NoFollowPathError("compact file is not a regular single-link file")
+    with target.open("rb") as handle:
+        if not os.path.samestat(before, os.fstat(handle.fileno())):
+            raise NoFollowPathError("compact file changed during open")
+        yield handle
 
 
 def _positive_int(value: Any) -> int:
@@ -726,12 +818,6 @@ def _positive_int(value: Any) -> int:
     except (TypeError, ValueError):
         return 0
     return result if result > 0 else 0
-
-
-def _append_jsonl(path: Path, payload: dict[str, Any]) -> None:
-    # LLM: apply/global 账本行带压缩上下文引用，改走私有追加（0600/0700）；锁与写入格式不变。
-    # 函数用途: 以仅本人可读写的权限向 JSONL 账本追加一条记录（写文件、可能 chmod 目录与文件）。
-    append_private_text(path, json.dumps(payload, ensure_ascii=False, sort_keys=True) + "\n")
 
 
 def _write_json(path: Path, payload: dict[str, Any]) -> None:
@@ -758,10 +844,12 @@ def _unique_apply_id(workspace: Path, plan: dict[str, Any], plan_id: str, now: s
     base = compact_apply_id(plan_id, now)
     candidate = base
     suffix = 2
-    while _apply_paths(workspace, candidate, plan)["metadata_json"].exists():
+    while True:
+        paths = _apply_paths(workspace, candidate, plan)
+        if not paths["apply_bundle_json"].exists() and not paths["metadata_json"].exists():
+            return candidate
         candidate = f"{base}-{suffix}"
         suffix += 1
-    return candidate
 
 
 def _compact_apply_directory(workspace: Path, plan: dict[str, Any]) -> Path:

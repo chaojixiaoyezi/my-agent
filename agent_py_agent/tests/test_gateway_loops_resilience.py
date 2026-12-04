@@ -13,7 +13,7 @@ from types import SimpleNamespace
 
 from agent_py_agent.agent.backends.errors import ProviderTransientError
 from agent_py_agent.agent.gateway_parts.paths import GatewayPaths
-from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim
+from agent_py_agent.agent.gateway_parts.queue_service import GatewayClaim, ensure_gateway_folders
 
 
 def test_r2_cold_curator_detects_audit_only_input_and_updates(tmp_path):
@@ -119,13 +119,14 @@ def test_background_main_loop_survives_tick_exceptions_and_reports_supply_error(
     assert "programmer_bug" not in err
 
 
-def test_heartbeat_loop_survives_write_failure(monkeypatch) -> None:
+def test_heartbeat_loop_survives_write_failure(monkeypatch, tmp_path) -> None:
     from agent_py_agent.cli import gateway_loops
+    from agent_py_agent.tests.test_gateway_admission_wait import _paths
 
     stop_event = threading.Event()
     writes = {"count": 0}
 
-    def _failing_write(paths, agent, *, status, pid, context) -> None:
+    def _failing_write(paths, agent, *, status, pid, context, queue_stats) -> None:
         writes["count"] += 1
         if writes["count"] >= 2:
             stop_event.set()
@@ -133,8 +134,10 @@ def test_heartbeat_loop_survives_write_failure(monkeypatch) -> None:
 
     monkeypatch.setattr(gateway_loops, "_write_gateway_heartbeat", _failing_write)
     monkeypatch.setattr(gateway_loops, "GATEWAY_HEARTBEAT_INTERVAL_SECONDS", 0)
+    paths = _paths(tmp_path)
+    ensure_gateway_folders(paths)
     context = SimpleNamespace(
-        paths=SimpleNamespace(),
+        paths=paths,
         agent=SimpleNamespace(config=SimpleNamespace()),
         options=SimpleNamespace(),
     )

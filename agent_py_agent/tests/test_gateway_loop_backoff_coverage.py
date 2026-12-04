@@ -27,6 +27,7 @@ import pytest
 from agent_py_agent.agent.gateway_parts import io as gateway_io
 from agent_py_agent.agent.gateway_parts import request_worker as rw
 from agent_py_agent.agent.gateway_parts.loop_health import loop_health
+from agent_py_agent.agent.gateway_parts.queue_service import ensure_gateway_folders
 from agent_py_agent.agent.runtime_errors import runtime_error_report
 from agent_py_agent.agent.scheduler.due_index import SchedulerDueIndex, SchedulerDueIndexError
 from agent_py_agent.cli import gateway_loops
@@ -164,11 +165,13 @@ def test_orphan_reconcile_loop_backs_off_and_releases_executors(printed) -> None
         assert not worker.is_alive()
 
 
-def test_heartbeat_loop_keeps_cadence_but_throttles_prints(printed, monkeypatch) -> None:
+def test_heartbeat_loop_keeps_cadence_but_throttles_prints(printed, monkeypatch, tmp_path) -> None:
     calls = {"n": 0}
-    monkeypatch.setattr(gateway_loops, "_write_gateway_heartbeat", lambda paths, agent, *, status, pid, context: _always_failing(calls)())
+    monkeypatch.setattr(gateway_loops, "_write_gateway_heartbeat", lambda paths, agent, *, status, pid, context, queue_stats: _always_failing(calls)())
     monkeypatch.setattr(gateway_loops, "GATEWAY_HEARTBEAT_INTERVAL_SECONDS", 5.0)
-    context = SimpleNamespace(paths=SimpleNamespace(), agent=SimpleNamespace(config=SimpleNamespace()))
+    paths = _paths(tmp_path)
+    ensure_gateway_folders(paths)
+    context = SimpleNamespace(paths=paths, agent=SimpleNamespace(config=SimpleNamespace()))
     stop = _RecordingStop(limit=11)
 
     gateway_loops._gateway_heartbeat_loop(context, stop)  # 撤修复：每 5 秒打一条不限流

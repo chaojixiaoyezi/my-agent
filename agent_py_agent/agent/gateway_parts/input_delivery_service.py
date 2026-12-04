@@ -25,7 +25,7 @@ from contextlib import ExitStack, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import Any
+from typing import Any, Literal
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
 from ..common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
@@ -363,17 +363,55 @@ def load_or_prepare_gateway_input_request_locked(
     return receipt, False
 
 
+_InputSubmissionOutcome = Literal["unknown", "not_started", "action_committed"]
+
+
+@dataclass(slots=True)
+class GatewayInputSubmissionProgress:
+    """同一次 HTTP 提交在原入口锁内已核实的副作用状态。"""
+
+    request_id: str
+    effect_outcome: _InputSubmissionOutcome = "unknown"
+
+
+_input_submission_progress: ContextVar[GatewayInputSubmissionProgress | None] = ContextVar(
+    "gateway_input_submission_progress", default=None,
+)
+
+
+@contextmanager
+def track_gateway_input_submission(request_id: str):
+    progress = GatewayInputSubmissionProgress(request_id)
+    token = _input_submission_progress.set(progress)
+    try:
+        yield progress
+    finally:
+        _input_submission_progress.reset(token)
+
+
+def _record_input_submission_outcome(request_id: str, outcome: _InputSubmissionOutcome) -> None:
+    progress = _input_submission_progress.get()
+    if progress is not None and progress.request_id == request_id:
+        progress.effect_outcome = outcome
+
+
 def _commit_fresh_gateway_input(paths, receipt, payload, prepare_request, *, reserve_first=False):
     from .inbox_fairness import reserve_gateway_inbox
 
+    if reserve_first:
+        # 只有在锁内查明原回执不存在才进入首次容量预约。
+        _record_input_submission_outcome(receipt.request_id, "not_started")
     prepared = payload if prepare_request is None else prepare_request(payload)
     updated = replace(receipt, prepared_request=dict(prepared),
                       prepared_payload_digest=_prepared_payload_digest(prepared), updated_at=time.time())
     _validate_prepared_request(updated)
     reservation = reserve_gateway_inbox(paths, prepared, source="receipt") if reserve_first else nullcontext()
     with reservation:
-        write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
-                               durability="state")
+        path = gateway_input_receipt_path(paths, receipt.request_id)
+        document = updated.to_dict()
+        # 原子写入可能在替换目标文件后报错，进入写入后保留未知态，等原回执对账。
+        _record_input_submission_outcome(receipt.request_id, "unknown")
+        write_json_file_atomic(path, document, durability="state")
     bind_gateway_http_effect_reference(GatewayHTTPEffectReference("input", receipt.request_id, "gateway_input_reconcile"))
     return updated
 
@@ -480,6 +518,7 @@ def queue_gateway_input_locked(
     if receipt.state == "consumed":
         return receipt, False
     created = _materialize_prepared_request_locked(paths, receipt)
+    _record_input_submission_outcome(receipt.request_id, "action_committed")
     updated = replace(
         receipt,
         state="queued",

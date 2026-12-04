@@ -11,7 +11,8 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
 
-from .compact import MemoryCompactPlanOptions
+from ..runtime_errors import runtime_error_report
+from .compact import MemoryCompactPlanOptions, _scope_payload
 from .compact_apply import IncompleteCompactSources, MemoryCompactApplyOptions, apply_memory_compact
 from .compact_circuit_breaker import (
     compact_circuit_open,
@@ -19,6 +20,8 @@ from .compact_circuit_breaker import (
     record_compact_outcome,
 )
 from .compact_resume import MemoryCompactResumeOptions, build_memory_compact_resume
+from .compact_resume.blocked import BlockedCompactResumeRequest, build_blocked_compact_resume
+from .compact_resume.io import CompactMetadataRefError, validated_committed_compact_ref
 from .compact_suggest import MemoryCompactSuggestOptions, build_memory_compact_suggestion
 from .schema import (
     RuntimeMemorySchemaOptions,
@@ -71,23 +74,26 @@ def run_memory_compact_auto_cycle(root: str | Path, options: MemoryCompactAutoCy
     if compact_circuit_open(read_compact_circuit(workspace), now=now):
         # 连续失败熔断中：跳过自动 compact，让上层 stop_and_request_review，不空烧重试。
         return _cycle_payload(_AutoCyclePayloadOptions(workspace, options, suggestion, "blocked_circuit_open"))
+    owner = (options.owner_type, options.owner_id)
     try:
         apply_result = apply_memory_compact(workspace, MemoryCompactApplyOptions(
-            plan_options=options.plan_options, main_context_bundle_ref=options.main_context_bundle_ref))
+            plan_options=options.plan_options, main_context_bundle_ref=options.main_context_bundle_ref,
+            runtime_owner=owner))
     except IncompleteCompactSources as exc:
         blocked = _cycle_payload(_AutoCyclePayloadOptions(workspace, options, suggestion, "blocked_incomplete_sources"))
         if exc.source_error is not None:
             blocked["source_load_errors"] = [exc.source_error]
         return blocked
-    resume = build_memory_compact_resume(
-        workspace,
-        MemoryCompactResumeOptions(
-            apply_ref=str(apply_result["apply_id"]),
-            owner_type=options.owner_type,
-            owner_id=options.owner_id,
-            resume_mode="auto",
-        ),
-    )
+    try:
+        with validated_committed_compact_ref(workspace, apply_result, _scope_payload(options.plan_options), owner) as ref:
+            resume = build_memory_compact_resume(workspace, MemoryCompactResumeOptions(ref, *owner, resume_mode="auto"))
+    except CompactMetadataRefError as exc:
+        resume = build_blocked_compact_resume(BlockedCompactResumeRequest(
+            workspace=workspace, apply_ref=str(apply_result["apply_id"]), owner_type=options.owner_type,
+            owner_id=options.owner_id, resume_mode="auto", metadata_path=Path(apply_result["refs"]["metadata"]),
+            status="blocked_compact_metadata_load_error",
+            metadata_load_error={**runtime_error_report(exc, context="compact_resume.metadata"), "error_code": str(exc)},
+        ))
     status = COMPACT_STATUS_READY_AFTER_ACTION_GUARD if resume["action_guard"]["allowed_to_continue"] else "blocked_after_action_guard"
     record_compact_outcome(workspace, ok=not str(status).startswith("blocked"), status=status, now=now)
     return _cycle_payload(

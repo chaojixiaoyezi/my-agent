@@ -29,14 +29,19 @@ def _fork(store, **kwargs):
 @pytest.fixture
 # LLM: fixture只构造临时真实Owner与存储，不接触用户会话或部署。
 # 函数用途: 准备目录独立的主会话分叉案例。
-def case(tmp_path):
-    home = tmp_path / "home" / "owners" / "local" / "main"
+def case(tmp_path, request):
+    owner = getattr(request, "param", "local/main")
+    home = tmp_path / "home" / "owners" / owner
     home.mkdir(parents=True)
     work = tmp_path / "project"
     work.mkdir()
     store = ConversationStore(home / "conversations")
-    thread = store.threads.get_or_create({"canonical_user_id": "local/main", "owner_home": str(home),
-        "owner_id": "local/main", "cwd": str(work), "runtime_workspace_roots": (str(work),), "title": "源会话"})
+    channel = {"canonical_user_id": "local/main"}
+    if owner.startswith("providers/feishu/"):
+        channel = {"canonical_user_id": "user-1", "channel": "feishu",
+                   "channel_conversation_id": "chat-1", "channel_user_id": "user-1"}
+    thread = store.threads.get_or_create({**channel, "owner_home": str(home),
+        "owner_id": owner, "cwd": str(work), "runtime_workspace_roots": (str(work),), "title": "源会话"})
     return SimpleNamespace(store=store, thread=thread, home=home, work=work)
 
 
@@ -324,8 +329,21 @@ def test_orphan_tool_result_and_json_payload_cannot_dangle(case):
 
 # LLM: 多代摘要经过真实封印与读取链，游标需匹配新消息文件字节数。
 # 函数用途: 验证多代Compact和早期安全head重建。
-def test_multigeneration_compact_offsets_and_latest_safe_head(case):
-    messages = [_add(case, content=str(index)) for index in range(4)]
+@pytest.mark.parametrize("case", ["local/main", "providers/feishu/users/u001"], indirect=True)
+def test_multigeneration_compact_offsets_and_latest_safe_head(case, monkeypatch):
+    service = importlib.import_module("agent_py_agent.agent.conversation.thread_fork_service")
+    message_copy = service._message_copy
+
+    class LookupOnlyMessageIds(dict):
+        def __iter__(self):
+            raise AssertionError("分叉检查点不得遍历完整消息 ID 映射")
+
+    def copy_with_lookup_only_ids(rows, thread_id):
+        copied, id_map, byte_ranges = message_copy(rows, thread_id)
+        return copied, LookupOnlyMessageIds(id_map), byte_ranges
+
+    monkeypatch.setattr(service, "_message_copy", copy_with_lookup_only_ids)
+    messages = [_add(case, content=f"消息 {index}：摘要位移") for index in range(4)]
     path = _compact(case, messages[:2])
     first = json.loads(path.read_text())
     second = {**first, "generation": 2, "previous_checkpoint_id": first["checkpoint_id"],
@@ -343,9 +361,14 @@ def test_multigeneration_compact_offsets_and_latest_safe_head(case):
     latest = _fork(case.store, source_thread_id=case.thread.thread_id)
     branch_path = path.with_name(f"{latest['new_thread_id']}.jsonl")
     rows = [json.loads(line) for line in branch_path.read_text().splitlines()]
-    assert rows[1]["source_start_byte_offset"] == rows[0]["source_end_byte_offset"]
+    branch_log = case.store.storage.message_path(latest["new_thread_id"]).read_bytes().splitlines(keepends=True)
+    second_start = sum(map(len, branch_log[:2]))
+    assert rows[0]["source_start_byte_offset"] == 0
+    assert rows[1]["source_start_byte_offset"] == rows[0]["source_end_byte_offset"] == second_start
+    assert rows[1]["source_end_byte_offset"] == second_start + len(branch_log[2])
     agent = SimpleNamespace(home_paths=SimpleNamespace(owner_compact_dir=case.home / "compact"), backend=None)
     thread = case.store.threads.require(latest["new_thread_id"])
+    assert thread.owner_id == case.thread.owner_id
     view = resolve_compact_summary_view(agent, thread, THREAD_COMPACT_SCOPE)
     clones = case.store.messages.recent(thread.thread_id, limit=0)
     assert view.source_message_ids == frozenset(message.message_id for message in clones[:3])
@@ -422,6 +445,7 @@ def test_responses_tool_item_uses_call_id_not_item_id(case):
 
 # LLM: v1来源不能把旧checkpoint身份贴到新线程；正式读取器须消费重建v3链。
 # 函数用途: 验证旧检查点分叉后的兼容重建。
+@pytest.mark.parametrize("case", ["local/main", "providers/feishu/users/u001"], indirect=True)
 def test_legacy_checkpoint_is_migrated_into_new_committed_chain(case):
     messages = [_add(case), _add(case, "assistant", "tail")]
     path = _compact(case, messages[:1])

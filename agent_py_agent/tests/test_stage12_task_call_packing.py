@@ -6,7 +6,7 @@ import hashlib
 import json
 import os
 import sqlite3
-from concurrent.futures import ThreadPoolExecutor
+from concurrent.futures import Future, ThreadPoolExecutor, TimeoutError
 from contextlib import closing
 from pathlib import Path
 
@@ -604,6 +604,51 @@ def test_slow_commit_returns_pending_then_reports_exactly_once(tmp_path, monkeyp
     assert sweep(tmp_path, now=START)["packed"] == 1
 
 
+@pytest.mark.parametrize('owner_id', OWNERS)
+@pytest.mark.parametrize('change', [None, 'source', 'period', 'size', 'grace', 'unlink', 'hold'])
+def test_completed_pack_worker_receipt_across_ticks(tmp_path, monkeypatch, owner_id, change):
+    home = tmp_path / 'owners' / owner_id
+    home.mkdir(parents=True)
+    workers = pack._SliceWorkers()
+    monkeypatch.setattr(pack, '_slice_workers', workers)
+
+    class DeferredFuture(Future):
+        def result(self, timeout=None):
+            if not self.done():
+                raise TimeoutError
+            return super().result(timeout)
+
+    submitted = []
+
+    def submit(operation):
+        future = DeferredFuture()
+        submitted.append((operation, future))
+        return future
+
+    monkeypatch.setattr(workers.pool, 'submit', submit)
+    first = compact_legacy_task_calls_slice(home, now=START, allow_unlink=False, max_ms=5000)
+    assert first['pending'] and not first['complete']
+    operation, future = submitted[0]
+    future.set_result(operation())
+    assert future.result()['complete'] and future.result()['scanned'] == 0
+
+    if change == 'source':
+        home.joinpath(*pack._LEGACY).mkdir(parents=True)
+    next_options = dict(allow_unlink=False, max_ms=5000)
+    next_options.update({
+        'period': {'period': 'week'},
+        'size': {'max_bytes': 4096},
+        'grace': {'unlink_grace_seconds': 0},
+        'unlink': {'allow_unlink': True},
+        'hold': {'legal_hold_task_ids': ('held',)},
+    }.get(change, {}))
+    receipt = compact_legacy_task_calls_slice(home, now=START + 1, **next_options)
+    assert receipt['complete'] is (change is None)
+    assert receipt['scanned'] == receipt['unlinked'] == 0
+    assert not receipt['pending']
+    assert len(submitted) == 1
+
+
 @pytest.mark.parametrize("owner_id", OWNERS)
 def test_filtered_page_merges_live_legacy_versions_and_reports_corruption(tmp_path, owner_id, monkeypatch):
     home = tmp_path / "owners" / owner_id
@@ -663,7 +708,7 @@ def test_preupgrade_cursor_resumes_after_unlink_with_old_watermark(tmp_path, own
 
 
 @pytest.mark.parametrize("owner_id", OWNERS)
-@pytest.mark.parametrize("restriction", ["pack_only", "thirty_days", "task_hold"])
+@pytest.mark.parametrize("restriction", ["pack_only", "thirty_days", "task_hold", "new_tick"])
 def test_new_policy_revokes_inflight_delete_before_unlink(tmp_path, monkeypatch, owner_id, restriction):
     import threading
 
@@ -713,7 +758,7 @@ def test_new_policy_revokes_inflight_delete_before_unlink(tmp_path, monkeypatch,
             compact_legacy_task_calls_slice(
                 home,
                 max_entries=0,
-                now=now,
+                now=now + (restriction == 'new_tick'),
                 unlink_grace_seconds=grace,
                 allow_unlink=allowed,
                 legal_hold_task_ids=held,
@@ -722,10 +767,13 @@ def test_new_policy_revokes_inflight_delete_before_unlink(tmp_path, monkeypatch,
             release.set()
         assert old.result(timeout=5)['unlinked'] == 0
     assert all((legacy / name).read_bytes() == raw for name, raw in original.items())
-    expected = 2 if restriction == 'task_hold' else 0
+    expected = {'task_hold': 2, 'new_tick': 4}.get(restriction, 0)
     assert finish(grace=grace, allowed=allowed, held=held) == (0, expected)
     remaining = {p.name for p in legacy.iterdir()}
-    assert remaining == ({k for k in original if k.startswith('a-protected.')} if expected else set(original))
+    assert remaining == {
+        'task_hold': {k for k in original if k.startswith('a-protected.')},
+        'new_tick': set(),
+    }.get(restriction, set(original))
     assert finish(grace=0) == (0, len(remaining))
 
 

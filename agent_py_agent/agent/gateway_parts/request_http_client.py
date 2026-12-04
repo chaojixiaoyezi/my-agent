@@ -32,6 +32,42 @@ class GatewayAskSubmissionUnconfirmed(TimeoutError):
         )
 
 
+class GatewayAskSubmissionRejected(ValueError):
+    """宿主明确报告尚未受理，保留服务端处置参数。"""
+
+    effect_outcome = "not_started"
+
+    def __init__(self, request_id: str, status: int, result: dict):
+        self.request_id = request_id
+        self.status = status
+        self.error_code = result["error_code"]
+        self.retryable = result.get("retryable") is True
+        self.retry_after = result.get("retry_after")
+        next_action = result.get("next_action")
+        self.next_action = next_action if isinstance(next_action, str) and next_action.isprintable() else (
+            "稍后用同一请求 ID 重试。" if self.retryable else "核对输入和服务端日志后重试。"
+        )
+        self.bound = result.get("bound")
+        self.limit = result.get("limit")
+        self.occupied = result.get("occupied")
+        self.requested = result.get("requested")
+        details = "，".join(
+            f"{label} {value}"
+            for label, value in (
+                ("范围", self.bound), ("上限", self.limit), ("已占用", self.occupied), ("本次需要", self.requested)
+            )
+            if value is not None and value != ""
+        )
+        message = f"Gateway拒绝本次输入（HTTP {status}，{self.error_code}，请求 {request_id}），本次未受理。"
+        if isinstance(public_message := result.get("message"), str) and public_message.isprintable():
+            message += public_message
+        if details:
+            message += f"{details}。"
+        if self.retry_after:
+            message += f"Retry-After {self.retry_after}。"
+        super().__init__(f"{message}{self.next_action}")
+
+
 # 函数用途: 核对原始输入与待提交正文，避免客户端显示文案替代用户输入。
 def _original_ask_prompt(params: GatewayAskParams) -> str:
     from .request_client import _normalized_gateway_prompt
@@ -46,7 +82,7 @@ def _original_ask_prompt(params: GatewayAskParams) -> str:
 
 
 # LLM: 仅沿原params通道/会话/附件快照建立HTTP body；queue是明确新回合意图，权限、归属与实际C准备均留宿主。
-# 函数用途: 复用原ID公式预分配并先登记显示；只在原同ID排队回执确认后返回，未知明确收口而不无限等待/重送。
+# 函数用途: 预分配原 ID 并登记显示，按宿主明确返回的受理状态续接原请求或提示用户。
 def submit_authenticated_ask(paths, params, submit_request, on_request_allocated):
     from .request_client import (
         GatewayAskExecutionOptions,
@@ -95,22 +131,32 @@ def submit_authenticated_ask(paths, params, submit_request, on_request_allocated
     if on_request_allocated is not None:
         on_request_allocated(request_id)
     status, result = submit_request(body)
-    if 400 <= status < 500 and status not in {401, 403}:
-        raise ValueError(
-            f"Gateway拒绝本次输入（HTTP {status}），请检查输入或服务入口；未改走文件队列。"
-        )
     if status in {401, 403}:
         raise PermissionError("Gateway未授权本次输入，请检查原客户端凭据。")
-    if isinstance(result, dict) and result.get("request_id") and result["request_id"] != request_id:
-        raise ValueError("Gateway返回的请求身份不一致，不能接续其它任务。")
-    if not (
+    if not isinstance(result, dict):
+        result = {}
+    returned_id = result.get("request_id")
+    same_id = returned_id == request_id
+    if returned_id and not same_id:
+        raise GatewayAskSubmissionUnconfirmed(request_id)
+    effect_outcome = result.get("effect_outcome")
+    error_code = result.get("error_code")
+    structured_error = isinstance(error_code, str) and error_code.isprintable() and bool(error_code.strip())
+    if 400 <= status < 600 and structured_error and effect_outcome == "not_started":
+        if "request_id" in result and not same_id:
+            raise GatewayAskSubmissionUnconfirmed(request_id)
+        raise GatewayAskSubmissionRejected(request_id, status, result)
+    if 400 <= status < 500 and status != 413 and effect_outcome is None:
+        raise ValueError(f"Gateway拒绝本次输入（HTTP {status}），请检查输入或服务入口。")
+    accepted = (
         200 <= status < 300
-        and isinstance(result, dict)
-        and result.get("request_id") == request_id
         and result.get("delivery_status") == "accepted"
         and result.get("input_state") == "queued"
         and result.get("disposition") == "queued"
-    ):
+    )
+    # 队列写入已证实，回执补写失败时仍可沿原编号观察终态。
+    committed = 400 <= status < 600 and structured_error and effect_outcome == "action_committed"
+    if not (same_id and (accepted or committed)):
         raise GatewayAskSubmissionUnconfirmed(request_id)
     return (
         request_id,
@@ -144,12 +190,7 @@ def post_gateway_ask(agent, payload):
             body = json.loads(response.read().decode("utf-8"))
             return int(response.status), body if isinstance(body, dict) else {}
     except urllib.error.HTTPError as error:
-        try:
-            with error:
-                body = json.loads(error.read().decode("utf-8"))
-        except (OSError, UnicodeError, ValueError, HTTPException):
-            body = {}
-        return error.code, body if isinstance(body, dict) else {}
+        return read_gateway_http_error(error, include_retry_after=True)
     except urllib.error.URLError as error:
         if isinstance(error.reason, ConnectionRefusedError):
             raise ConnectionError("Gateway连接被拒绝，请确认原服务已启动；请求未发送。") from None
@@ -158,6 +199,23 @@ def post_gateway_ask(agent, payload):
         raise ConnectionError("Gateway连接被拒绝，请确认原服务已启动；请求未发送。") from None
     except (OSError, UnicodeError, ValueError, HTTPException):
         return 0, {}
+
+
+def read_gateway_http_error(error: urllib.error.HTTPError, *, include_retry_after: bool = False) -> tuple[int, dict]:
+    """一次读取错误响应，保留有界 JSON 与明确请求的退避响应头。"""
+    try:
+        with error:
+            raw = error.read(STREAM_CHUNK_READ_MAX_BYTES + 1)
+            value = json.loads(raw.decode("utf-8")) if len(raw) <= STREAM_CHUNK_READ_MAX_BYTES else None
+    except (OSError, ValueError, HTTPException):
+        value = None
+    body = value if isinstance(value, dict) else {}
+    if include_retry_after:
+        body.pop("retry_after", None)
+        retry_after = error.headers.get("Retry-After") if error.headers is not None else None
+        if retry_after and retry_after.isprintable():
+            body["retry_after"] = retry_after
+    return error.code, body
 
 
 def gateway_submission_timeout(agent) -> float:
