@@ -26,26 +26,34 @@ HELPER_ARCHES = ("x86_64", "aarch64")
 
 
 # 校验字节码格式，并按随包解释器的版本和 ABI 定位已经安装的业务包。
-def _bundled_runtime(root: Path) -> tuple[str, Path]:
+def _bundled_runtime(root: Path, *, require_free_threaded: bool = False) -> tuple[str, Path]:
     interpreter = root / "runtime/bin/python3"
     if not interpreter.is_file() or not os.access(interpreter, os.X_OK):
         raise ValueError(f"缺少可执行的随包 Python：{interpreter}。请先准备 3.14 或 3.14t 运行时。")
     probe = (
-        "import importlib.util, platform, sysconfig; "
+        "import importlib.util, platform, sys, sysconfig; "
         "print(platform.python_version()); print(importlib.util.MAGIC_NUMBER.hex()); "
-        "print('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else '-')"
+        "print('t' if sysconfig.get_config_var('Py_GIL_DISABLED') else '-'); "
+        "print(getattr(sys, '_is_gil_enabled', lambda: True)())"
     )
     fields = subprocess.check_output(
-        [str(interpreter), "-I", "-c", probe], text=True, timeout=10,
+        [str(interpreter), "-I", "-B", "-c", probe], text=True, timeout=10,
     ).splitlines()
-    if len(fields) != 3 or fields[2] not in {"t", "-"}:
-        raise ValueError("随包 Python 解释器未返回版本号、字节码格式及 ABI。请检查 runtime/bin/python3。")
-    version, magic, abi = fields
+    if len(fields) != 4 or fields[2] not in {"t", "-"} or fields[3] not in {"True", "False"}:
+        raise ValueError("随包 Python 解释器未返回有效的版本号、字节码格式、ABI 与 GIL 状态。请检查 runtime/bin/python3。")
+    version, magic, abi, gil_enabled = fields
     parsed = re.fullmatch(r"(\d+)\.(\d+)\.\d+(?:(?:a|b|rc)\d+)?\+?", version)
     if parsed is None:
         raise ValueError("随包 Python 解释器未返回有效版本号。请检查 runtime/bin/python3。")
     if tuple(map(int, parsed.groups())) < (3, 14):
         raise ValueError(f"离线发行需要 Python ≥3.14（当前 {version}）。请重新准备 3.14 或 3.14t 运行时。")
+    if require_free_threaded and (abi != "t" or gil_enabled != "False"):
+        raise ValueError(
+            f"RELEASE_FREE_THREADING_REQUIRED：--require-free-threaded 要求自由线程 ABI 且启动时 GIL=False，"
+            f"随包 Python {version} 实测 Py_GIL_DISABLED={int(abi == 't')}、GIL={gil_enabled}。"
+            "尚未修改发行目录或写出安装包。请选用 3.14t 基座重新运行 prepare_runtime.sh，"
+            "确认 bundle/runtime/bin/python3 在 -I 下以 GIL 关闭启动，再重试构建。"
+        )
     if magic != importlib.util.MAGIC_NUMBER.hex():
         raise ValueError(
             f"随包Python与构建解释器的 MAGIC_NUMBER 不匹配（{magic!r} != {importlib.util.MAGIC_NUMBER.hex()!r}）；"
@@ -237,9 +245,11 @@ def main() -> int:
     parser.add_argument("--base-commit", required=True)
     parser.add_argument("--commit", help="冻结源码的完整 Git SHA，须与 wheel 已知提交一致")
     parser.add_argument("--source-sha256", required=True)
+    parser.add_argument("--require-free-threaded", action="store_true",
+                        help="要求随包解释器是自由线程 ABI 且隔离启动时 GIL 关闭")
     args = parser.parse_args()
     root = args.bundle.resolve()
-    python_version, package = _bundled_runtime(root)
+    python_version, package = _bundled_runtime(root, require_free_threaded=args.require_free_threaded)
     commit = write_release_identity(root, package, args.commit)
     relocate_console_scripts(root / "runtime")
     copy_native_assets(root, package)
