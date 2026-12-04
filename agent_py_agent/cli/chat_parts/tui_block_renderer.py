@@ -1086,11 +1086,10 @@ def _render_subagent_panel(
             else f"还有 {hidden} 个子代理未展开"
         )
         lines.extend(
-            wrap_fragments(
-                (("class:tui-muted", hidden_label),),
-                width=context.width,
-                first_prefix=(("class:tui-muted", "    … "),),
-                continuation_prefix=(("class:tui-muted", "      "),),
+            _wrap_styled_text(
+                hidden_label, "class:tui-muted", context.width,
+                first="    … ",
+                continuation="      ",
             )
         )
     return tuple(lines)
@@ -1125,6 +1124,22 @@ def _visible_agent_activity_entries(
         else 0
     )
     return entries[start : start + visible_limit]
+
+
+def _wrap_styled_text(
+    text: str,
+    style: str,
+    width: int,
+    *,
+    first: str,
+    continuation: str | None = None,
+) -> tuple[FormattedLine, ...]:
+    return wrap_fragments(
+        ((style, text),),
+        width=width,
+        first_prefix=((style, first),),
+        continuation_prefix=None if continuation is None else ((style, continuation),),
+    )
 
 
 # LLM: Goal metadata already passed two scalar whitelists; this final bounded
@@ -1176,20 +1191,13 @@ def _render_goal_activity_row(
             )
         )
     row_prefix = "› " if selected else "  "
-    fixed: tuple[Fragment, ...] = (
-        ("class:tui-agent-selected" if selected else "class:tui-muted", row_prefix),
-        (style, f"{icon} Goal "),
-        ("class:tui-agent-selected" if selected else "class:tui-strong", name),
-        (style, f" · {label}"),
-        *suffix,
-    )
-    objective_width = max(0, context.width - display_width_fragments(fixed) - 3)
     fragments: list[Fragment] = [
         ("class:tui-agent-selected" if selected else "class:tui-muted", row_prefix),
         (style, f"{icon} Goal "),
         ("class:tui-agent-selected" if selected else "class:tui-strong", name),
         (style, f" · {label}"),
     ]
+    objective_width = max(0, context.width - display_width_fragments((*fragments, *suffix)) - 3)
     if objective and objective_width > 0:
         fragments.append(("class:tui-muted", f" · {_truncate_text(objective, objective_width)}"))
     fragments.extend(suffix)
@@ -1224,27 +1232,20 @@ def _render_goal_activity_detail(
         usage += f" · 时限 {_format_activity_duration(duration_seconds)}"
     lines: list[FormattedLine] = []
     lines.extend(
-        wrap_fragments(
-            (("class:tui-muted", objective or "（目标内容为空）"),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "    目标："),),
-            continuation_prefix=(("class:tui-muted", "          "),),
+        _wrap_styled_text(
+            objective or "（目标内容为空）", "class:tui-muted", context.width,
+            first="    目标：",
+            continuation="          ",
         )
     )
     lines.extend(
-        wrap_fragments(
-            (("class:tui-muted", usage),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "    "),),
-            continuation_prefix=(("class:tui-muted", "    "),),
-        )
+        _wrap_styled_text(usage, "class:tui-muted", context.width, first="    ")
     )
     lines.extend(
-        wrap_fragments(
-            (("class:tui-muted", "/goal pause · /goal resume · /goal clear"),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "    控制："),),
-            continuation_prefix=(("class:tui-muted", "          "),),
+        _wrap_styled_text(
+            "/goal pause · /goal resume · /goal clear", "class:tui-muted", context.width,
+            first="    控制：",
+            continuation="          ",
         )
     )
     return tuple(lines)
@@ -1838,11 +1839,10 @@ def _render_thinking(block: TuiBlock, context: TuiRenderContext) -> tuple[Format
     # 对齐 终端交互 的 hidePastThinking：流式思考结束后只保留灰色摘要行；
     # Ctrl+O为详细预览，Ctrl+E为完整原文分页；折叠不删除typed block。
     lines: list[FormattedLine] = list(
-        wrap_fragments(
-            (("class:tui-thinking", f"{title}（Ctrl+O 展开）"),),
-            width=context.width,
-            first_prefix=(("class:tui-thinking", "∴ "),),
-            continuation_prefix=(("class:tui-thinking", "  "),),
+        _wrap_styled_text(
+            f"{title}（Ctrl+O 展开）", "class:tui-thinking", context.width,
+            first="∴ ",
+            continuation="  ",
         )
     )
     if not context.detailed_transcript:
@@ -1886,11 +1886,10 @@ def _thinking_live_fold_hint(
     if not parts:
         parts.append("预览已折叠")
     parts.append(f"已接收 {len(text):,} 字符")
-    return wrap_fragments(
-        (("class:tui-thinking", " · ".join(parts) + "（Ctrl+O 后 Ctrl+E 查看完整原文）"),),
-        width=context.width,
-        first_prefix=(("class:tui-thinking", "  … "),),
-        continuation_prefix=(("class:tui-thinking", "    "),),
+    return _wrap_styled_text(
+        " · ".join(parts) + "（Ctrl+O 后 Ctrl+E 查看完整原文）", "class:tui-thinking", context.width,
+        first="  … ",
+        continuation="    ",
     )
 
 
@@ -1927,11 +1926,10 @@ def _render_compact_progress(
     context: TuiRenderContext,
 ) -> tuple[FormattedLine, ...]:
     if block.phase in {"failed", "interrupted"}:
-        return wrap_fragments(
-            (("class:tui-error", _compact_terminal_label(block)),),
-            width=context.width,
-            first_prefix=(("class:tui-error", "! "),),
-            continuation_prefix=(("class:tui-error", "  "),),
+        return _wrap_styled_text(
+            _compact_terminal_label(block), "class:tui-error", context.width,
+            first="! ",
+            continuation="  ",
         )
     percent = min(100, max(0, int(block.metadata.get("percent") or 0)))
     stage_key = str(block.metadata.get("stage") or "preparing")
@@ -2361,21 +2359,20 @@ def _render_tool(block: TuiBlock, context: TuiRenderContext) -> tuple[FormattedL
     visible_lines = detail_lines if context.show_all else detail_lines[:TOOL_PREVIEW_MAX_LINE_COUNT]
     for index, detail_line in enumerate(visible_lines):
         marker = "  ⎿ " if index == 0 else "    "
-        wrapped = wrap_fragments(
-            ((child_style, detail_line),),
-            width=context.width,
-            first_prefix=((child_style, marker),),
-            continuation_prefix=((child_style, "    "),),
+        wrapped = _wrap_styled_text(
+            detail_line, child_style, context.width,
+            first=marker,
+            continuation="    ",
         )
         lines.extend(wrapped)
     hidden_line_count = max(0, len(detail_lines) - len(visible_lines))
     if hidden_line_count:
         lines.extend(
-            wrap_fragments(
-                (("class:tui-muted", f"… +{hidden_line_count} lines (ctrl+o, then ctrl+e to show all)"),),
-                width=context.width,
-                first_prefix=(("class:tui-muted", "    "),),
-                continuation_prefix=(("class:tui-muted", "    "),),
+            _wrap_styled_text(
+                f"… +{hidden_line_count} lines (ctrl+o, then ctrl+e to show all)",
+                "class:tui-muted",
+                context.width,
+                first="    ",
             )
         )
     return tuple(lines)
@@ -2413,11 +2410,10 @@ def _render_tool_diff(
     added = max(0, int(display.get("lines_added") or 0))
     removed = max(0, int(display.get("lines_removed") or 0))
     lines: list[FormattedLine] = list(
-        wrap_fragments(
-            (("class:tui-muted", f"Added {added} lines, removed {removed} lines"),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "  ⎿ "),),
-            continuation_prefix=(("class:tui-muted", "    "),),
+        _wrap_styled_text(
+            f"Added {added} lines, removed {removed} lines", "class:tui-muted", context.width,
+            first="  ⎿ ",
+            continuation="    ",
         )
     )
     raw_rows = display.get("lines")
@@ -2466,37 +2462,26 @@ def _render_tool_patch(
         int(display.get("hidden_files") or 0),
     )
     lines: list[FormattedLine] = list(
-        wrap_fragments(
-            (
-                (
-                    "class:tui-muted",
-                    f"Updated {len(files) + max(0, int(display.get('hidden_files') or 0))} files",
-                ),
-            ),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "  ⎿ "),),
-            continuation_prefix=(("class:tui-muted", "    "),),
+        _wrap_styled_text(
+            f"Updated {len(files) + max(0, int(display.get('hidden_files') or 0))} files",
+            "class:tui-muted",
+            context.width,
+            first="  ⎿ ",
+            continuation="    ",
         )
     )
     for file_display in visible:
         path = str(file_display.get("path") or "")
         lines.extend(
-            wrap_fragments(
-                (("class:tui-tool-title", path),),
-                width=context.width,
-                first_prefix=(("class:tui-tool-title", "    "),),
-                continuation_prefix=(("class:tui-tool-title", "    "),),
-            )
+            _wrap_styled_text(path, "class:tui-tool-title", context.width, first="    ")
         )
         lines.extend(_render_tool_diff(file_display, context))
     if hidden:
         shortcut = "ctrl+e to show all" if context.detailed_transcript else "ctrl+o to expand"
         lines.extend(
-            wrap_fragments(
-                (("class:tui-muted", f"… +{hidden} files ({shortcut})"),),
-                width=context.width,
-                first_prefix=(("class:tui-muted", "    "),),
-                continuation_prefix=(("class:tui-muted", "    "),),
+            _wrap_styled_text(
+                f"… +{hidden} files ({shortcut})", "class:tui-muted", context.width,
+                first="    ",
             )
         )
     return lines
@@ -2532,20 +2517,20 @@ def _render_tool_write(
     byte_count = max(0, int(display.get("bytes") or 0))
     if display.get("binary") is True:
         return list(
-            wrap_fragments(
-                (("class:tui-muted", f"Wrote {byte_count} bytes (binary)"),),
-                width=context.width,
-                first_prefix=(("class:tui-muted", "  ⎿ "),),
-                continuation_prefix=(("class:tui-muted", "    "),),
+            _wrap_styled_text(
+                f"Wrote {byte_count} bytes (binary)", "class:tui-muted", context.width,
+                first="  ⎿ ",
+                continuation="    ",
             )
         )
     verb = "Added" if str(display.get("mode") or "") == "append" else "Wrote"
     lines: list[FormattedLine] = list(
-        wrap_fragments(
-            (("class:tui-muted", f"{verb} {total_lines} lines · {byte_count} bytes"),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "  ⎿ "),),
-            continuation_prefix=(("class:tui-muted", "    "),),
+        _wrap_styled_text(
+            f"{verb} {total_lines} lines · {byte_count} bytes",
+            "class:tui-muted",
+            context.width,
+            first="  ⎿ ",
+            continuation="    ",
         )
     )
     raw = display.get("lines")
@@ -2580,11 +2565,10 @@ def _render_tool_command(
     lines: list[FormattedLine] = []
     if return_code not in {None, 0}:
         lines.extend(
-            wrap_fragments(
-                (("class:tui-error", f"Error: Exit code {return_code}"),),
-                width=context.width,
-                first_prefix=(("class:tui-error", "  ⎿ "),),
-                continuation_prefix=(("class:tui-error", "    "),),
+            _wrap_styled_text(
+                f"Error: Exit code {return_code}", "class:tui-error", context.width,
+                first="  ⎿ ",
+                continuation="    ",
             )
         )
     elif not rows:
@@ -2660,12 +2644,7 @@ def _render_system(block: TuiBlock, context: TuiRenderContext) -> tuple[Formatte
         )
     else:
         text = block.text or block.detail or block.title
-    return wrap_fragments(
-        ((style, text),),
-        width=context.width,
-        first_prefix=((style, marker),),
-        continuation_prefix=((style, "  "),),
-    )
+    return _wrap_styled_text(text, style, context.width, first=marker, continuation="  ")
 
 
 # LLM: permission renderer 只显示 reducer overlay options/selection，decision 仍由 input controller typed intent 执行。
@@ -2677,29 +2656,17 @@ def _render_permission(
 ) -> tuple[FormattedLine, ...]:
     lines: list[FormattedLine] = [
         (("class:tui-permission-accent", "─" * context.width),),
-        *wrap_fragments(
-            (("class:tui-permission-title", permission.title),),
-            width=context.width,
-            first_prefix=(("class:tui-permission-title", " "),),
-            continuation_prefix=(("class:tui-permission-title", " "),),
+        *_wrap_styled_text(
+            permission.title, "class:tui-permission-title", context.width,
+            first=" ",
         ),
     ]
     if permission.description:
         lines.extend(
-            wrap_fragments(
-                (("", permission.description),),
-                width=max(1, context.width - 4),
-                first_prefix=(("", "   "),),
-                continuation_prefix=(("", "   "),),
-            )
+            _wrap_styled_text(permission.description, "", max(1, context.width - 4), first="   ")
         )
     lines.extend(
-        wrap_fragments(
-            (("", "是否继续执行？"),),
-            width=context.width,
-            first_prefix=(("", " "),),
-            continuation_prefix=(("", " "),),
-        )
+        _wrap_styled_text("是否继续执行？", "", context.width, first=" ")
     )
     for index, option in enumerate(permission.options):
         label = str(option.get("label") or option.get("id") or f"Option {index + 1}")
@@ -2707,11 +2674,10 @@ def _render_permission(
         prefix = "❯ " if selected else "  "
         style = "class:tui-permission-selected" if selected else ""
         lines.extend(
-            wrap_fragments(
-                ((style, f"{index + 1}. {label}"),),
-                width=context.width,
-                first_prefix=((style, prefix),),
-                continuation_prefix=((style, "  "),),
+            _wrap_styled_text(
+                f"{index + 1}. {label}", style, context.width,
+                first=prefix,
+                continuation="  ",
             )
         )
     selected_option = permission.options[permission.selected_index]
@@ -2722,12 +2688,7 @@ def _render_permission(
     if feedback_enabled and not permission.feedback_mode:
         hint += " · Tab 补充说明"
     lines.extend(
-        wrap_fragments(
-            (("class:tui-muted", hint.strip()),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", " "),),
-            continuation_prefix=(("class:tui-muted", " "),),
-        )
+        _wrap_styled_text(hint.strip(), "class:tui-muted", context.width, first=" ")
     )
     return tuple(lines)
 
@@ -2794,11 +2755,10 @@ def _render_input_status(
         )
     if context.has_stash:
         lines.extend(
-            wrap_fragments(
-                (("class:tui-muted", "Stashed (auto-restores after submit)"),),
-                width=context.width,
-                first_prefix=(("class:tui-muted", "  › "),),
-                continuation_prefix=(("class:tui-muted", "    "),),
+            _wrap_styled_text(
+                "Stashed (auto-restores after submit)", "class:tui-muted", context.width,
+                first="  › ",
+                continuation="    ",
             )
         )
     lines.extend(render_model_metrics(dict(context.model_metrics), context.width))
@@ -3169,11 +3129,10 @@ def _render_pending_steers(
 # LLM: 等待区标题只是文案投影,不参与任何状态判定;身份与状态完全来自 typed 事件。
 # 函数用途: 按统一缩进渲染一条等待区说明行。
 def _pending_steer_label(label: str, context: TuiRenderContext) -> tuple[FormattedLine, ...]:
-    return wrap_fragments(
-        (("class:tui-muted", label),),
-        width=context.width,
-        first_prefix=(("class:tui-muted", "• "),),
-        continuation_prefix=(("class:tui-muted", "  "),),
+    return _wrap_styled_text(
+        label, "class:tui-muted", context.width,
+        first="• ",
+        continuation="  ",
     )
 
 
@@ -3248,26 +3207,20 @@ def _render_queue(
         return ()
     lines: list[FormattedLine] = []
     lines.extend(
-        wrap_fragments(
-            (("class:tui-muted", "已排队的后续消息"),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "• "),),
-            continuation_prefix=(("class:tui-muted", "  "),),
+        _wrap_styled_text(
+            "已排队的后续消息", "class:tui-muted", context.width,
+            first="• ",
+            continuation="  ",
         )
     )
     for item in queued_inputs:
         text = item.text if item.editable else f"[宿主已接管，仅观察] {item.text}"
         lines.extend(_render_pending_input_message(text, context, italic=True))
-    lines.extend(
-        wrap_fragments(
-            (("class:tui-muted",
-              "↑ 取回并编辑排队消息" if any(item.editable for item in queued_inputs)
-              else "已交宿主排队，当前仅观察，不能取回编辑"),),
-            width=context.width,
-            first_prefix=(("class:tui-muted", "    "),),
-            continuation_prefix=(("class:tui-muted", "    "),),
-        )
+    edit_hint = (
+        "↑ 取回并编辑排队消息" if any(item.editable for item in queued_inputs)
+        else "已交宿主排队，当前仅观察，不能取回编辑"
     )
+    lines.extend(_wrap_styled_text(edit_hint, "class:tui-muted", context.width, first="    "))
     return tuple(lines)
 
 

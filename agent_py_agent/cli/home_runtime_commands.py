@@ -137,11 +137,6 @@ def cmd_home_index_rebuild(args) -> int:
 
 # LLM: --settle沿原repo死亡证明/CAS直接结清，无交互确认；安全结清转cancelled/abandoned，不伪造noop或重放旧工具。
 # 函数用途: 列出或取消当前owner可安全结清的历史运行，报告解锁结果及仍受保护的记录。
-def _canonical_gateway_terminal_reason(paths, root_id: str) -> str | None:
-    from ..agent.conversation.runtime_reconciliation import canonical_gateway_terminal_reason
-    return canonical_gateway_terminal_reason(paths, root_id)
-
-
 def cmd_runtime_stale_attempts(args) -> int:
     from ..agent.conversation.runtime_reconciliation import (
         reconcile_owner_runtime,

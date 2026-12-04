@@ -1216,20 +1216,15 @@ def _summarize_segment(
                 candidate, None, attempt=replace(attempt, budget=budget),
                 stage="segment_repair" if repairs else "segment", source_range=("characters", offset, end),
             )
-        except ProviderContextWindowError:
-            # 同一源片段按更小窗口重试，不跳过字节；小到无法容纳固定前缀时明确失败。
-            budget = max(1, min(budget - 1, measure(_request_tokens(candidate)) // 2))
-            end = _segment_end(base, source, offset, summary, budget, calibration=calibration)
-            shrink_floor = min(shrink_floor, end)
-            reason = ""
-            continue
-        except RequestBudgetExceeded as exc:
-            if exc.reason != "input_overflow":
+        except (ProviderContextWindowError, RequestBudgetExceeded) as exc:
+            local_overflow = isinstance(exc, RequestBudgetExceeded)
+            if local_overflow and exc.reason != "input_overflow":
                 raise ConversationCompactError("配置的摘要输出预算无法容纳", code="COMPACT_INVALID_OUTPUT_BUDGET") from exc
             # 尾项能力失效后输出预留扩张时，按更新后的分段预算收紧同段继续推进。
-            updated = compact_summary_budget(base.agent)
+            updated = compact_summary_budget(base.agent) if local_overflow else 0
+            # 同一源片段按更小窗口重试，不跳过字节；小到无法容纳固定前缀时明确失败。
             next_budget = updated if 0 < updated < budget else max(1, min(budget - 1, measure(_request_tokens(candidate)) // 2))
-            if budget <= 1 and next_budget <= 1:
+            if local_overflow and budget <= 1 and next_budget <= 1:
                 raise ConversationCompactError("分段摘要请求超出当前预算，保留原始来源", code="COMPACT_SEGMENT_REQUEST_TOO_LARGE") from exc
             budget = next_budget
             end = _segment_end(base, source, offset, summary, budget, calibration=calibration)
@@ -1376,11 +1371,16 @@ def _segment_end(
     )
     low, high = offset, min(len(source), offset + 256)
     measure = _SurfaceBudget(budget, calibration).measure
-    while high < len(source) and measure(_request_tokens(_segment_request(base, source, offset, high, summary, repair_reason=repair_reason))) <= budget:
+
+    def fits(end: int) -> bool:
+        candidate = _segment_request(base, source, offset, end, summary, repair_reason=repair_reason)
+        return measure(_request_tokens(candidate)) <= budget
+
+    while high < len(source) and fits(high):
         low, high = high, min(len(source), offset + 2 * (high - offset))
     while low < high:
         middle = (low + high + 1) // 2
-        if measure(_request_tokens(_segment_request(base, source, offset, middle, summary, repair_reason=repair_reason))) <= budget:
+        if fits(middle):
             low = middle
         else:
             high = middle - 1

@@ -12,7 +12,7 @@ from typing import TYPE_CHECKING, Any
 
 from ..agent.contracts.error_taxonomy import error_contract
 from ..agent.contracts.skill_proposal_status import PROPOSAL_PENDING, PROPOSAL_STATUSES
-from .skill_learning_commands import add_learned_skill_subcommands
+from .skill_learning_commands import _resolve_skill_owner, add_learned_skill_subcommands
 
 if TYPE_CHECKING:
     from ..agent.capability.skill_proposals import SkillProposalOutcome, SkillProposalService
@@ -138,23 +138,11 @@ def _run(
 # 函数用途: 按配置找到当前 owner 的提案服务和决策宿主。
 def _owner_context(args: Any) -> _ProposalCommandContext:
     from ..agent.capability.skill_proposals import SkillProposalService
-    from ..agent.settings import load_config
-    from ..agent.settings.services.runtime_config_env import apply_runtime_config_environment
-    from ..agent.user_space.home_layout import home_paths
-    from ..agent.user_space.home_root import configured_home_root
-    from ..agent.user_space.owner_resolver import (
-        home_paths_with_owner,
-        owner_identity_from_config,
-        resolve_owner_home,
-    )
 
-    config = apply_runtime_config_environment(load_config(args.config))
-    base = home_paths(configured_home_root(config))
-    owner = resolve_owner_home(base.root, owner_identity_from_config(config))
-    scoped = home_paths_with_owner(base, owner)
+    config, scoped, owner_id = _resolve_skill_owner(args.config)
     return _ProposalCommandContext(
         service=SkillProposalService(scoped, config=config),
-        owner_id=owner.owner_id,
+        owner_id=owner_id,
         self_learning_enabled=bool(config.enable_self_learning),
     )
 

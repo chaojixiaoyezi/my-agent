@@ -256,6 +256,31 @@ class _AskRequestContext:
     allow_active_turn: bool = False
 
 
+# JSON null 保留给各路由按原合同处理。
+_BODY_REJECTED = object()
+
+
+def _client_service_available(handler, server) -> bool:
+    if server is None or server.agent is None:
+        handler._send_json(500, {"error": "server client service not initialized"})
+        return False
+    return True
+
+
+def _read_trusted_client_body(handler, server):
+    if require_trusted_source(handler) or not _client_service_available(handler, server):
+        return _BODY_REJECTED
+    return _read_gateway_json(handler)
+
+
+def _read_gateway_json(handler):
+    try:
+        return handler._read_json()
+    except json.JSONDecodeError as exc:
+        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+        return _BODY_REJECTED
+
+
 # LLM: 原HTTPMessage的重复字段必须交同一middleware裁决，不能先dict折叠而把冲突变成本机管理员；无mw只属合法单机。
 # 函数用途: 为正式读写handler投影当前准确身份和权限，不改变原角色/owner门。
 def _request_identity(handler) -> tuple[str, Any]:
@@ -287,6 +312,11 @@ def _denial_body(handler, body: dict[str, Any]) -> dict[str, Any]:
     if checker(_handler_peer_ip(handler), headers):
         return {**body, "error_code": LOCAL_CREDENTIAL_REQUIRED}
     return body
+
+
+def _send_request_denial(handler, status: int, message: str, request_id: str) -> None:
+    body = _denial_body(handler, {"error": message, "request_id": request_id})
+    handler._send_json(status, body)
 
 
 # LLM: 通道和用户来自原未经折叠的HTTPMessage与middleware，不把body或缺/冲突头当新身份源。
@@ -530,13 +560,6 @@ def collect_gateway_status(server, *, watch_counts=None) -> dict:
     return response
 
 
-# LLM: 兼容原仅需字典的只读入口；诊断完整性由_read_state_report保存，不恢复或重写状态。
-# 函数用途: 为旧状态消费者读取Gateway状态对象。
-def _read_state(state_path) -> dict:
-    state, _ = _read_state_report(state_path)
-    return state
-
-
 # LLM: 文件缺失与坏JSON分开报告；只读状态，不创建目录或把解析失败改成健康状态。
 # 函数用途: 读取Gateway状态及结构化错误，供HTTP展示实际可用性。
 def _read_state_report(state_path) -> tuple[dict, dict[str, Any] | None]:
@@ -562,15 +585,21 @@ def _state_load_error(state_path, exc: BaseException) -> dict[str, Any]:
     return report
 
 
+def _request_resource_available(handler, server, request_id: str) -> bool:
+    if server is None:
+        handler._send_json(500, {"error": "server not initialized"})
+        return False
+    if not request_id or "/" in request_id or "\\" in request_id:
+        handler._send_json(400, {"error": "invalid request id"})
+        return False
+    return True
+
+
 # LLM: 原canonical终态优先及原owner ACL保持；pending等待只沿同次server传入，不往原权限DTO塞新身份或修队列。
 # 函数用途: 返回当前用户可见的原请求结果，仍在队列时附只读C隔离等待。
 def handle_result(handler, server, *, terminal_only: bool = False) -> None:
     request_id = handler.path[len("/result/"):]
-    if server is None:
-        handler._send_json(500, {"error": "server not initialized"})
-        return
-    if not request_id or request_id != request_id.replace("/", "").replace("\\", ""):
-        handler._send_json(400, {"error": "invalid request id"})
+    if not _request_resource_available(handler, server, request_id):
         return
     if terminal_only:
         # SSE 本拍未发现终态且仍有活动记录时，仅继续等待。实际交付依然经过下方原归属门。
@@ -601,7 +630,7 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
         include_sealed=True,
     ):
         return
-    handler._send_json(404, _denial_body(handler, {"error": "not found", "request_id": request_id}))
+    _send_request_denial(handler, 404, "not found", request_id)
 
 
 # LLM: Input delivery status is authorized from the stored authenticated prepared request, not
@@ -609,11 +638,7 @@ def handle_result(handler, server, *, terminal_only: bool = False) -> None:
 # 函数用途: 返回一条普通消息是在活动回合等待、已消费、已排队还是终态未知。
 def handle_input_status(handler, server) -> None:
     request_id = handler.path[len("/input-status/") :]
-    if server is None:
-        handler._send_json(500, {"error": "server not initialized"})
-        return
-    if not request_id or request_id != request_id.replace("/", "").replace("\\", ""):
-        handler._send_json(400, {"error": "invalid request id"})
+    if not _request_resource_available(handler, server, request_id):
         return
     try:
         receipt = read_gateway_input_receipt(server.paths, request_id, snapshot_only=True)
@@ -628,11 +653,11 @@ def handle_input_status(handler, server) -> None:
         })
         return
     if receipt is None:
-        handler._send_json(404, _denial_body(handler, {"error": "not found", "request_id": request_id}))
+        _send_request_denial(handler, 404, "not found", request_id)
         return
     user_id, permission = _request_identity(handler)
     if not _can_read_payload(receipt.prepared_request, user_id, permission):
-        handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": request_id}))
+        _send_request_denial(handler, 403, "forbidden", request_id)
         return
     handler._send_json(200, gateway_http_input_status_payload(receipt))
 
@@ -684,7 +709,7 @@ def _send_archived_terminal_result(
         handler._send_json(status, _denial_body(handler, body))
         return True
     if not _can_read_payload(payload, access.user_id, access.permission):
-        handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": access.request_id}))
+        _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     if terminal_report.durability_pending:
         handler._send_json(202, {"request_id": access.request_id, "status": "waiting",
@@ -738,20 +763,16 @@ def _continuation_result_projection(agent: object | None, request_id: str) -> di
 def handle_progress(handler, server) -> None:
     parsed = urlsplit(handler.path)
     request_id = parsed.path[len("/progress/") :]
-    if server is None:
-        handler._send_json(500, {"error": "server not initialized"})
-        return
-    if not request_id or request_id != request_id.replace("/", "").replace("\\", ""):
-        handler._send_json(400, {"error": "invalid request id"})
+    if not _request_resource_available(handler, server, request_id):
         return
     user_id, permission = _request_identity(handler)
     access = _ResultAccessContext(request_id, user_id, permission)
     access_state = _can_read_finished_request(server.paths, access)
     if access_state is _FinishedRequestAccess.NOT_FOUND:
-        handler._send_json(404, _denial_body(handler, {"error": "not found", "request_id": request_id}))
+        _send_request_denial(handler, 404, "not found", request_id)
         return
     if access_state is not _FinishedRequestAccess.ALLOWED:
-        handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": request_id}))
+        _send_request_denial(handler, 403, "forbidden", request_id)
         return
     query = parse_qs(parsed.query, keep_blank_values=True)
     include = frozenset(value.strip() for item in query.get("include", []) for value in item.split(",") if value.strip())
@@ -992,13 +1013,14 @@ def _send_pending_state(handler, folder, status: str, access: _ResultAccessConte
     payload, request_load_error = observed.payload, observed.load_error
     if not payload and request_load_error is None and not request_path.exists():
         return False  # 处理期间队列原子移出，应继续检查规范终态。
-    if not payload and not _all_user_access(access):
-        # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
-        # load report 中的服务器路径。管理员仍保留完整诊断视图。
-        handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": access.request_id}))
-        return True
-    if payload and not _can_read_payload(payload, access.user_id, access.permission):
-        handler._send_json(403, _denial_body(handler, {"error": "forbidden", "request_id": access.request_id}))
+    # 请求记录损坏时无法证明 owner；普通用户必须 fail-closed，不能顺带拿到
+    # load report 中的服务器路径。管理员仍保留完整诊断视图。
+    can_read = (
+        _can_read_payload(payload, access.user_id, access.permission)
+        if payload else _all_user_access(access)
+    )
+    if not can_read:
+        _send_request_denial(handler, 403, "forbidden", access.request_id)
         return True
     response = {"status": status, "request_id": access.request_id}
     if payload and request_load_error is None:
@@ -1145,13 +1167,6 @@ def _can_read_finished_request(paths, access: _ResultAccessContext) -> _Finished
     if sealed.load_error or not _can_read_payload(sealed.payload, access.user_id, access.permission):
         return _FinishedRequestAccess.DENIED
     return _FinishedRequestAccess.ALLOWED
-
-
-# LLM: 旧字典读口沿同一report实现，不吞写回或恢复动作，完整诊断消费者应使用report入口。
-# 函数用途: 兼容只需HTTP结果对象的既有调用方。
-def _read_payload(path) -> dict:
-    payload, _ = _read_payload_report(path, context="gateway.http_payload.read")
-    return payload
 
 
 # LLM: JSON根必须为对象，IO/编码/解析错误保留诊断；本函数只读，不授权文件来源。
@@ -1732,10 +1747,8 @@ def handle_control(handler, server) -> None:
     if server is None or server.agent is None:
         handler._send_json(500, {"error": "server control service not initialized"})
         return
-    try:
-        body = handler._read_json()
-    except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+    body = _read_gateway_json(handler)
+    if body is _BODY_REJECTED:
         return
     read_only = _read_http_delegated_scope(handler, body)
     if read_only is None:
@@ -1761,8 +1774,7 @@ def handle_control(handler, server) -> None:
     if getattr(handler, "_auth_middleware", None) is None:
         user_id = str(body.get("user_id") or user_id).strip()
         channel = str(body.get("channel") or channel).strip()
-    if not _http_conversation_id(body):
-        handler._send_json(400, {"error": "conversation_id is required"})
+    if not _require_http_conversation_id(handler, body):
         return
     # 普通 /ask 虽共用下游分派，却不能获得明确 /control 的宿主配额预留。
     with _authenticated_control_capacity(handler, enabled=command.kind in {"stop", "new", "approve", "deny"}):
@@ -2099,6 +2111,14 @@ def _build_notice_page(agent, paths, scope, read_options, owner, version, *, pub
                              reuse_watermark_check=reuse_watermark_check)
 
 
+def _send_notice_binding_denied(handler, reason: str | None = None) -> None:
+    code, body = (
+        NoticePageDelivery.binding_denied()
+        if reason is None else NoticePageDelivery.binding_denied(reason)
+    )
+    handler._send_json(code, body)
+
+
 def handle_client_notices(handler, server) -> None:
     """S-BG1: 返回当前会话的进行中任务数和后台主代理轮完成通知。
 
@@ -2106,19 +2126,11 @@ def handle_client_notices(handler, server) -> None:
            "event_after": 过程事件游标, "event_stream_id": 当前过程流身份}
     响应同时返回 notices/cursor 与 transcript_events/event_cursor 两条独立增量流。
     """
-    if require_trusted_source(handler):
-        return
-    if server is None or server.agent is None:
-        handler._send_json(500, {"error": "server client service not initialized"})
-        return
-    try:
-        body = handler._read_json()
-    except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+    body = _read_trusted_client_body(handler, server)
+    if body is _BODY_REJECTED:
         return
     user_id, channel = _request_channel(handler)
-    if not _http_conversation_id(body):
-        handler._send_json(400, {"error": "conversation_id is required"})
+    if not _require_http_conversation_id(handler, body):
         return
     after = _safe_request_int(body.get("after"))
     try:
@@ -2158,8 +2170,7 @@ def handle_client_notices(handler, server) -> None:
 
     previous = bounded_http_server.current_deferred_watch()
     if dynamic and publication is None:
-        code, result = NoticePageDelivery.binding_denied("身份来源尚未就绪")
-        handler._send_json(code, result)
+        _send_notice_binding_denied(handler, "身份来源尚未就绪")
         return
     if isinstance(previous, NoticePageDelivery):
         code, page = previous.response(scope)
@@ -2171,19 +2182,16 @@ def handle_client_notices(handler, server) -> None:
             if previous.binding_publication is not publication or (publication is not None and (
                     server.admin_binding_publication is not publication or actual is None
                     or actual.version != previous.binding_version)):
-                denied, result = NoticePageDelivery.binding_denied()
-                handler._send_json(denied, result)
+                _send_notice_binding_denied(handler)
                 return
             if publication is not None:
                 try:
                     resolved_owner = resolve_binding(actual)[0]
                 except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError) as exc:
-                    denied, result = NoticePageDelivery.binding_denied(type(exc).__name__)
-                    handler._send_json(denied, result)
+                    _send_notice_binding_denied(handler, type(exc).__name__)
                     return
                 if resolved_owner != previous.owner_identity:
-                    denied, result = NoticePageDelivery.binding_denied()
-                    handler._send_json(denied, result)
+                    _send_notice_binding_denied(handler)
                     return
             if page.binding is not None:
                 store, original_thread = page.binding
@@ -2204,15 +2212,13 @@ def handle_client_notices(handler, server) -> None:
                     return
             if (page.binding is not None and publication is not None and publication.supports_hot_reads
                     and bounded_http_server.verified_delivery_binding(previous, publication, previous.binding_version) is None):
-                denied, result = NoticePageDelivery.binding_denied()
-                handler._send_json(denied, result)
+                _send_notice_binding_denied(handler)
                 return
             handler._send_payload(code, "application/json; charset=utf-8", page.payload)
 
         if publication is not None and not publication.supports_hot_reads:
             if not bounded_http_server.schedule_deferred_binding_delivery(handler, previous, publication, previous.binding_version, deliver):
-                denied, result = NoticePageDelivery.binding_denied("当前连接未取得私聊通知的最终授权工位")
-                handler._send_json(denied, result)
+                _send_notice_binding_denied(handler, "当前连接未取得私聊通知的最终授权工位")
         else:
             actual = bounded_http_server.verified_delivery_binding(previous, publication, previous.binding_version) if publication else None
             deliver(actual)
@@ -2234,8 +2240,7 @@ def handle_client_notices(handler, server) -> None:
             try:
                 owner, owner_key = resolve_binding(binding)
             except (OSError, TypeError, ValueError, RuntimeError, DataCorruptionError) as exc:
-                code, result = NoticePageDelivery.binding_denied(type(exc).__name__)
-                handler._send_json(code, result)
+                _send_notice_binding_denied(handler, type(exc).__name__)
                 return
         else:
             owner, owner_key = None, hot_json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
@@ -2288,8 +2293,7 @@ def handle_client_notices(handler, server) -> None:
                  seconds=defer_seconds, hub=None if immediate else hub):
             return
     if dynamic:
-        code, result = NoticePageDelivery.binding_denied("当前连接无法取得有界的通知发送工位")
-        handler._send_json(code, result)
+        _send_notice_binding_denied(handler, "当前连接无法取得有界的通知发送工位")
         return
     result = read_gateway_client_notices(server.agent, paths=server.paths, scope=scope, **options)
     handler._send_json(200, result)
@@ -2520,10 +2524,8 @@ def handle_client_agent_stop(handler, server) -> None:
 def _read_agent_control_body(handler, server, *, allow_delegated=True) -> dict[str, object] | None:
     if require_trusted_source(handler):
         return None
-    try:
-        body = handler._read_json()
-    except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+    body = _read_gateway_json(handler)
+    if body is _BODY_REJECTED:
         return None
     read_only = _read_http_delegated_scope(handler, body)
     if read_only is None:
@@ -2531,11 +2533,9 @@ def _read_agent_control_body(handler, server, *, allow_delegated=True) -> dict[s
     if read_only and not (allow_delegated(body) if callable(allow_delegated) else allow_delegated):
         _deny_delegated_http_control(handler)
         return None
-    if server is None or server.agent is None:
-        handler._send_json(500, {"error": "server client service not initialized"})
+    if not _client_service_available(handler, server):
         return None
-    if not _http_conversation_id(body):
-        handler._send_json(400, {"error": "conversation_id is required"})
+    if not _require_http_conversation_id(handler, body):
         return None
     return body
 
@@ -2988,15 +2988,8 @@ def _gateway_agent_permission_requests(
 
 # 函数用途: 从实际C原scope搜索或显式保存当前owner记忆，其它操作保持原只读与业务合同。
 def handle_client_memory(handler, server) -> None:
-    if require_trusted_source(handler):
-        return
-    if server is None or server.agent is None:
-        handler._send_json(500, {"error": "server client service not initialized"})
-        return
-    try:
-        body = handler._read_json()
-    except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+    body = _read_trusted_client_body(handler, server)
+    if body is _BODY_REJECTED:
         return
     if not isinstance(body, dict):
         handler._send_json(400, {"ok": False, "message": "记忆请求的 JSON 根须为对象。"})
@@ -3005,8 +2998,7 @@ def handle_client_memory(handler, server) -> None:
         if not allowed:
             return
         user_id, channel = _request_channel(handler)
-        if not _http_conversation_id(body):
-            handler._send_json(400, {"error": "conversation_id is required"})
+        if not _require_http_conversation_id(handler, body):
             return
         result = execute_gateway_client_memory(
             server.agent,
@@ -3027,22 +3019,14 @@ def handle_client_memory(handler, server) -> None:
 
 
 def handle_client_history(handler, server) -> None:
-    if require_trusted_source(handler):
-        return
-    if server is None or server.agent is None:
-        handler._send_json(500, {"error": "server client service not initialized"})
-        return
-    try:
-        body = handler._read_json()
-    except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
+    body = _read_trusted_client_body(handler, server)
+    if body is _BODY_REJECTED:
         return
     user_id, channel = _request_channel(handler)
     if body.get("operation") == "list":
         handle_client_session_list(handler, server, body, user_id=user_id, channel=channel)
         return
-    if not _http_conversation_id(body):
-        handler._send_json(400, {"error": "conversation_id is required"})
+    if not _require_http_conversation_id(handler, body):
         return
     before = body.get("before_message_cursor")
     if before is not None and (isinstance(before, bool) or not isinstance(before, int) or before < 0):
@@ -3238,6 +3222,13 @@ def _http_conversation_payload(context: _AskRequestContext) -> dict:
     }
 
 
+def _require_http_conversation_id(handler, body: dict) -> bool:
+    if _http_conversation_id(body):
+        return True
+    handler._send_json(400, {"error": "conversation_id is required"})
+    return False
+
+
 # LLM: 沿既有字段优先级获取显示会话标识，default仅为原协议默认名，不证明canonical线程身份。
 # 函数用途: 统一读取请求正文或metadata中的显示会话编号。
 def _http_conversation_id(body: dict) -> str:
@@ -3329,8 +3320,8 @@ def handle_session_bind(handler, server) -> None:
     if len(parts) < 4:
         handler._send_json(400, {"error": "invalid path"})
         return
-    body = _read_bind_body(handler)
-    if body is None:
+    body = _read_gateway_json(handler)
+    if body is _BODY_REJECTED or body is None:
         return
     if _deny_scoped_mutation(handler, body):
         return
@@ -3343,16 +3334,6 @@ def handle_session_bind(handler, server) -> None:
     session_id = parts[2]
     success = server.cross_channel.bind_session(session_id, body["channel"], body.get("user_id", "admin"))
     handler._send_json(200, {"success": success, "session_id": session_id, "channel": body["channel"]})
-
-
-# LLM: 只解析原JSON请求，坏JSON发送原400响应后终止该绑定链路，不修复或猜测参数。
-# 函数用途: 读取跨通道绑定正文并统一处理JSON格式错误。
-def _read_bind_body(handler) -> dict | None:
-    try:
-        return handler._read_json()
-    except json.JSONDecodeError as exc:
-        handler._send_json(400, {"error": f"invalid JSON: {exc}"})
-        return None
 
 
 # LLM: 摘要只在原管理员认证与查询服务就绪后读取，不用展示结果改变权限、任务或生命周期。

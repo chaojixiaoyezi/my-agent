@@ -155,11 +155,20 @@ def _print_service_result(result: dict) -> int:
     return 2 if result["errors"] else 0
 
 
+def _supervisor_cli_context(args):
+    args._defer_mcp_connect = True
+    return make_lightweight_cli_agent_context(args, factory=make_agent)
+
+
+def _supervisor_cli_runtime(args):
+    agent = _supervisor_cli_context(args)
+    return agent, gateway_paths(agent)
+
+
 # LLM: 管理轻上下文选择原配置与home，不按cwd猜服务归属；实际安装副作用仍只归原安装器。
 # 函数用途: 将命令行安装参数交给用户级服务安装器。
 def cmd_supervisor_install_service(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    agent = _supervisor_cli_context(args)
     result = install_supervisor_systemd_service(gateway_paths(agent), config_path=agent.config.config_path,
         home_root=agent.home_paths.root, unit_name=args.unit, start_now=not args.no_start)
     return _print_service_result(result)
@@ -168,16 +177,14 @@ def cmd_supervisor_install_service(args) -> int:
 # LLM: 卸载只读同源轻上下文的规范回执路径，不构造Agent；仅处理显式选择的unit。
 # 函数用途: 卸载OS看门狗，不直接停止Gateway进程。
 def cmd_supervisor_uninstall_service(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    agent = _supervisor_cli_context(args)
     return _print_service_result(uninstall_supervisor_systemd_service(gateway_paths(agent), unit_name=args.unit))
 
 
 # LLM: 维护只解析轻上下文并发布原有限期意图，不构造Agent、停止服务或修改业务状态。
 # 函数用途: 为所选Gateway写入CLI维护锁并显示回执。
 def cmd_maintenance_lock(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    agent = _supervisor_cli_context(args)
     lock = write_maintenance_lock(gateway_paths(agent), reason=args.reason, ttl_seconds=args.ttl)
     print(json.dumps(lock, ensure_ascii=False))
     return 0
@@ -186,8 +193,7 @@ def cmd_maintenance_lock(args) -> int:
 # LLM: 解锁幂等且仅作用于所选轻上下文配置，不构造Agent；恢复由后续原监护节奏触发。
 # 函数用途: 移除维护锁并显示是否已解除。
 def cmd_maintenance_unlock(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
+    agent = _supervisor_cli_context(args)
     print(json.dumps({"cleared": clear_maintenance_lock(gateway_paths(agent))}))
     return 0
 
@@ -259,9 +265,7 @@ def _wait_for_supervisor_start(supervisor_pid_path: Path, process: subprocess.Po
 #   原配置/owner路径裁决经轻上下文读取，管理进程不构造Agent或改变ready判据。
 # 函数用途: 为首次监护启动准备规范日志父目录，再创建进程并等待其独立身份回执；既有目录权限不改。
 def cmd_supervisor_start(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-    paths = gateway_paths(agent)
+    agent, paths = _supervisor_cli_runtime(args)
 
     if is_supervisor_running(paths):
         print("supervisor 已有运行记录或身份待核验；未重复启动，请用 gateway supervisor-status 核验。")
@@ -271,7 +275,7 @@ def cmd_supervisor_start(args) -> int:
         raise ValueError("Gateway服务目录不能含上级跳转；请配置不含..的规范绝对服务目录。")
     ensure_private_dir(paths.root, canonical_root=paths.root.anchor)
     supervisor_pid_path = paths.supervisor_pid
-    cmd = [sys.executable, "-m", "agent_py_agent", "--config", args.config, "gateway", "supervisor"]
+    cmd = _supervisor_daemon_cmd(args.config)
     process = _spawn_daemon(cmd, paths.root / "supervisor.log")
 
     deadline = time.time() + 10.0
@@ -314,9 +318,7 @@ def cmd_supervisor_run(args) -> int:
 # LLM: 状态轻上下文保留原配置/paths及实际N，不清PID或构造Agent；supervisor活不等于Gateway ready。
 # 函数用途: 分别显示监护进程与原Gateway的可核验健康，不把角色状态混用。
 def cmd_supervisor_status(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-    paths = gateway_paths(agent)
+    agent, paths = _supervisor_cli_runtime(args)
     report = read_supervisor_process_report(paths.supervisor_pid)
     value = report.payload or {}
     if report.load_error is not None:
@@ -338,9 +340,7 @@ def cmd_supervisor_status(args) -> int:
 # LLM: 管理轻上下文固定同源配置及规范路径；原25秒缺省、显式非零预算和返回码不变，不创建业务Agent。
 # 函数用途: 停止所选监护者，默认留足子服务优雅退出时间，不改变停止目标或身份门。
 def cmd_supervisor_stop(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-    paths = gateway_paths(agent)
+    agent, paths = _supervisor_cli_runtime(args)
 
     if stop_supervisor(paths, timeout=args.timeout or 25.0):
         print("supervisor 已停止")
@@ -353,9 +353,7 @@ def cmd_supervisor_stop(args) -> int:
 # LLM: 只解析一次轻上下文，将原paths和配置运输给ready reader；保留启动顺序及适配器副作用，不构造Agent或放宽健康门。
 # 函数用途: 沿原监护启动与Gateway就绪后再启动所选适配器，避免健康读取丢失实际拓扑配置。
 def cmd_start_all(args) -> int:
-    args._defer_mcp_connect = True
-    agent = make_lightweight_cli_agent_context(args, factory=make_agent)
-    paths = gateway_paths(agent)
+    agent, paths = _supervisor_cli_runtime(args)
     paths.root.mkdir(parents=True, exist_ok=True)
     adapter_channel = getattr(args, "adapter_channel", getattr(args, "adapter", "all"))
 

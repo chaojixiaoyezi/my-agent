@@ -293,6 +293,30 @@ def _verify_delegated_session_task(
     return target_thread, verified_root_id
 
 
+def _delegated_task_display_fields(task: object) -> dict[str, object]:
+    return {
+        "title": str(getattr(task, "goal", "") or getattr(task, "title", "") or "后台协调任务").strip()[:160],
+        "status": str(getattr(task, "status", "") or "queued").strip().lower(),
+        "updated_at": float(getattr(task, "updated_at", 0.0) or 0.0),
+    }
+
+
+def _foreground_task_row(link: object, thread: object, root_id: str) -> dict[str, object]:
+    title = str(getattr(link, "title", "") or getattr(link, "goal", "") or getattr(thread, "title", "") or "当前会话主任务").strip()[:160]
+    status = str(getattr(link, "status", "") or "running").strip().lower()
+    updated_at = float(getattr(link, "updated_at", getattr(thread, "updated_at", 0.0)) or 0.0)
+    return {
+        "task_ref": f"root:{root_id}",
+        "task_kind": "foreground_root",
+        "session_task_id": "",
+        "bound_root_id": root_id,
+        "target_thread_id": str(getattr(thread, "thread_id", "") or "").strip(),
+        "title": title,
+        "status": status,
+        "updated_at": updated_at,
+    }
+
+
 # LLM: Bounded panel read gathers authorized foreground/delegated tasks and subagent nodes for Feishu cards within 1s.
 # 函数用途: 投影会话当前授权的任务花名册与选中子代理视图，不执行全量目录或全历史扫描。
 def list_authorized_task_panel(
@@ -343,18 +367,14 @@ def list_authorized_task_panel(
             clean_root_id=clean_root_id,
         )
 
-        st_title = str(getattr(st, "goal", "") or getattr(st, "title", "") or "后台协调任务").strip()[:160]
-        st_status = str(getattr(st, "status", "") or "queued").strip().lower()
-        st_updated_at = float(getattr(st, "updated_at", 0.0) or 0.0)
+        display_fields = _delegated_task_display_fields(st)
         selected_task_dict = {
             "task_ref": f"stask:{st.task_id}",
             "task_kind": "delegated_session_task",
             "session_task_id": st.task_id,
             "bound_root_id": verified_root_id or clean_root_id,
             "target_thread_id": str(getattr(target_thread, "thread_id", "") or "").strip(),
-            "title": st_title,
-            "status": st_status,
-            "updated_at": st_updated_at,
+            **display_fields,
         }
 
     elif clean_root_id:
@@ -371,19 +391,7 @@ def list_authorized_task_panel(
             (t for t in candidate_threads if str(getattr(t, "thread_id", "") or "").strip() == str(getattr(link, "thread_id", "") or "").strip()),
             sender_thread,
         )
-        fg_title = str(getattr(link, "title", "") or getattr(link, "goal", "") or getattr(target_thread, "title", "") or "当前会话主任务").strip()[:160]
-        fg_status = str(getattr(link, "status", "") or "running").strip().lower()
-        fg_updated_at = float(getattr(link, "updated_at", getattr(target_thread, "updated_at", 0.0)) or 0.0)
-        selected_task_dict = {
-            "task_ref": f"root:{clean_root_id}",
-            "task_kind": "foreground_root",
-            "session_task_id": "",
-            "bound_root_id": clean_root_id,
-            "target_thread_id": str(getattr(target_thread, "thread_id", "") or "").strip(),
-            "title": fg_title,
-            "status": fg_status,
-            "updated_at": fg_updated_at,
-        }
+        selected_task_dict = _foreground_task_row(link, target_thread, clean_root_id)
 
     else:
         ordered_candidates = [sender_thread] + [t for t in candidate_threads if t is not sender_thread]
@@ -402,19 +410,7 @@ def list_authorized_task_panel(
             ):
                 verified_root_id = cand_root_id
                 target_thread = cand_thread
-                fg_title = str(getattr(link, "title", "") or getattr(link, "goal", "") or getattr(cand_thread, "title", "") or "当前会话主任务").strip()[:160]
-                fg_status = str(getattr(link, "status", "") or "running").strip().lower()
-                fg_updated_at = float(getattr(link, "updated_at", getattr(cand_thread, "updated_at", 0.0)) or 0.0)
-                selected_task_dict = {
-                    "task_ref": f"root:{cand_root_id}",
-                    "task_kind": "foreground_root",
-                    "session_task_id": "",
-                    "bound_root_id": cand_root_id,
-                    "target_thread_id": str(getattr(cand_thread, "thread_id", "") or "").strip(),
-                    "title": fg_title,
-                    "status": fg_status,
-                    "updated_at": fg_updated_at,
-                }
+                selected_task_dict = _foreground_task_row(link, cand_thread, cand_root_id)
                 break
 
     task_map: dict[str, dict[str, object]] = {}
@@ -442,9 +438,7 @@ def list_authorized_task_panel(
                             "session_task_id": st_id,
                             "bound_root_id": "",
                             "target_thread_id": str(getattr(item, "target_thread_id", "") or "").strip(),
-                            "title": str(getattr(item, "goal", "") or getattr(item, "title", "") or "后台协调任务").strip()[:160],
-                            "status": str(getattr(item, "status", "") or "queued").strip().lower(),
-                            "updated_at": float(getattr(item, "updated_at", 0.0) or 0.0),
+                            **_delegated_task_display_fields(item),
                         }
         except Exception:
             pass
@@ -486,40 +480,24 @@ def list_authorized_task_panel(
     if selected_task_dict is not None:
         main_status = str(selected_task_dict.get("status") or "").strip().lower()
         main_terminal = main_status in {"done", "failed", "cancelled"}
-        if selected_task_dict.get("task_kind") == "delegated_session_task":
-            main_node = {
-                "node_id": f"main:{selected_task_dict['session_task_id']}",
-                "node_kind": "background_main",
-                "session_task_id": selected_task_dict["session_task_id"],
-                "target_thread_id": selected_task_dict["target_thread_id"],
-                "bound_root_id": selected_task_dict["bound_root_id"],
-                "run_id": "",
-                "parent_run_id": "",
-                "depth": 0,
-                "title": "后台协调主代理",
-                "status": main_status,
-                "terminal": main_terminal,
-                "can_view": False,
-                "can_guide": False,
-                "can_stop_branch": False,
-            }
-        else:
-            main_node = {
-                "node_id": f"main:{selected_task_dict['bound_root_id']}",
-                "node_kind": "foreground_main",
-                "session_task_id": "",
-                "target_thread_id": selected_task_dict["target_thread_id"],
-                "bound_root_id": selected_task_dict["bound_root_id"],
-                "run_id": "",
-                "parent_run_id": "",
-                "depth": 0,
-                "title": "当前会话主任务",
-                "status": main_status,
-                "terminal": main_terminal,
-                "can_view": False,
-                "can_guide": False,
-                "can_stop_branch": False,
-            }
+        delegated = selected_task_dict.get("task_kind") == "delegated_session_task"
+        main_key = "session_task_id" if delegated else "bound_root_id"
+        main_node = {
+            "node_id": f"main:{selected_task_dict[main_key]}",
+            "node_kind": "background_main" if delegated else "foreground_main",
+            "session_task_id": selected_task_dict["session_task_id"] if delegated else "",
+            "target_thread_id": selected_task_dict["target_thread_id"],
+            "bound_root_id": selected_task_dict["bound_root_id"],
+            "run_id": "",
+            "parent_run_id": "",
+            "depth": 0,
+            "title": "后台协调主代理" if delegated else "当前会话主任务",
+            "status": main_status,
+            "terminal": main_terminal,
+            "can_view": False,
+            "can_guide": False,
+            "can_stop_branch": False,
+        }
         nodes.append(main_node)
 
         if verified_root_id:

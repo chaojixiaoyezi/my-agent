@@ -924,6 +924,13 @@ def _measure_context_prep_step(steps: dict[str, float], name: str):
         steps[name] = round(max(0.0, (time.monotonic() - started) * 1000), 1)
 
 
+def _mark_gateway_history_revision_changed(progress, load_errors) -> None:
+    progress.update(verified_read_only=False, index_ready=False, covered_revision=None,
+                    history_repair_cause="canonical_history_changed")
+    _degrade(load_errors, {"code": "history_revision_changed", "coverage": "partial",
+                           "context": "gateway.conversation.history_repair"})
+
+
 # LLM: thread读取后按原repair/索引/来源/作用域顺序准备；同一view供摘要、原文与工具覆盖，defer仅推迟摘要及提交。
 # 函数用途: 组装本轮历史、交付和目录；恢复轮带回已绑定范围的来源，候选不重复调用本入口。
 def gateway_conversation_context(
@@ -965,10 +972,7 @@ def gateway_conversation_context(
             )
         )
     if store.messages.history_revision(thread.thread_id) != revision:
-        repair_progress.update(verified_read_only=False, index_ready=False, covered_revision=None,
-                               history_repair_cause="canonical_history_changed")
-        _degrade(load_errors, {"code": "history_revision_changed", "coverage": "partial",
-                               "context": "gateway.conversation.history_repair"})
+        _mark_gateway_history_revision_changed(repair_progress, load_errors)
     if not inputs.defer_compact and repair_progress.get("verified_read_only"):
         thread, history_rows, _history_token_budget, recent_operation_evidence, compact_source, compact_context = (
             _load_gateway_compact_context(inputs, store, thread, force=force_compact, loaded=compact_source)
@@ -1016,10 +1020,7 @@ def gateway_conversation_context(
         )
     if store.messages.history_revision(thread.thread_id) != revision:
         history_source = compact_source = None
-        repair_progress.update(verified_read_only=False, index_ready=False, covered_revision=None,
-                               history_repair_cause="canonical_history_changed")
-        _degrade(load_errors, {"code": "history_revision_changed", "coverage": "partial",
-                               "context": "gateway.conversation.history_repair"})
+        _mark_gateway_history_revision_changed(repair_progress, load_errors)
     if inputs.on_thread_loaded is not None and not force_compact and repair_progress.get("verified_read_only"):
         inputs.on_thread_loaded(thread)
     partial_reasons = _partial_coverage_reasons(load_errors.warnings)

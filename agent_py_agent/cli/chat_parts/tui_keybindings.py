@@ -490,9 +490,7 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
         return
     if text == "/back" and _navigate_agent_back(params):
         _repin_transcript_after_submit(params)
-        _remember_input(params.input_area, text)
-        _reset_input_after_submit(params)
-        _reset_exit_arms(params)
+        _record_and_reset_submitted_input(params, text)
         _restore_stash_after_submit(params)
         event.app.invalidate()
         return
@@ -522,9 +520,7 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
         return
     _repin_transcript_after_submit(params)
     if active_agent_id or text.startswith("/"):
-        _remember_input(params.input_area, text)
-        _reset_input_after_submit(params)
-        _reset_exit_arms(params)
+        _record_and_reset_submitted_input(params, text)
     if active_agent_id and text == "/stop":
         _dispatch_agent_interrupt(event, params, active_agent_id)
         _restore_stash_after_submit(params)
@@ -542,11 +538,7 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
     if submit_plugin_command(event, params, text, plugin_binding, plugin_revision):
         _restore_stash_after_submit(params)
         return
-    if _tui_submit_control_operation(params, text):
-        _restore_stash_after_submit(params)
-        event.app.invalidate()
-        return
-    if _tui_submit_gateway_memory_command(event, params, text):
+    if _tui_submit_control_operation(params, text) or _tui_submit_gateway_memory_command(event, params, text):
         _restore_stash_after_submit(params)
         event.app.invalidate()
         return
@@ -560,9 +552,7 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
             event.app.invalidate()
             return
     if not text.startswith("/"):
-        _remember_input(params.input_area, text)
-        _reset_input_after_submit(params)
-        _reset_exit_arms(params)
+        _record_and_reset_submitted_input(params, text)
     _restore_stash_after_submit(params)
     if sent_active:
         event.app.invalidate()
@@ -585,9 +575,7 @@ def _submit_media_draft(event, params, text, draft, media):
         _required_tui_runtime(params).set_notice("附件消息无法保存，未发送；正文和附件草稿已保留。", duration_seconds=4)
         event.app.invalidate()
         return
-    _remember_input(params.input_area, text)
-    _reset_input_after_submit(params)
-    _reset_exit_arms(params)
+    _record_and_reset_submitted_input(params, text)
     _restore_stash_after_submit(params)
     event.app.invalidate()
 
@@ -695,6 +683,12 @@ def _reset_input_after_submit(params: TuiCreateKeybindingsParams) -> None:
     binding = getattr(buffer, "_my_agent_plugin_input", None)
     if binding is not None:
         binding.edited("")
+
+
+def _record_and_reset_submitted_input(params: TuiCreateKeybindingsParams, text: str) -> None:
+    _remember_input(params.input_area, text)
+    _reset_input_after_submit(params)
+    _reset_exit_arms(params)
 
 
 # LLM: interaction dependency 必须是 setup 创建的同一实例；缺失时禁止静默退化为无 stash/search 的另一条输入路径。
@@ -1114,6 +1108,30 @@ def _navigate_agent_back(params: TuiCreateKeybindingsParams) -> bool:
     return bool(back()) if callable(back) else False
 
 
+def _interrupt_or_restore_queued_input(event, params: TuiCreateKeybindingsParams) -> bool:
+    with params.state_lock:
+        running = bool(params.is_running_ref[0])
+        queued = int(params.pending_jobs_ref[0] or 0) > 0
+    if running:
+        _dispatch_active_interrupt(event, params)
+        return True
+    runtime = _required_tui_runtime(params)
+    background_active = getattr(runtime, "has_active_background_task", None)
+    if callable(background_active) and background_active():
+        # 等待子代理时 worker 可以空闲，Gateway 仍绑定当前线程的活动任务。
+        # 本地直连继续使用精确中断入口。
+        if bool(getattr(params, "use_gateway", False)):
+            _tui_submit_control_operation(params, "/stop")
+        else:
+            _tui_handle_command(params=_handle_command_params(params, "/interrupt"))
+        event.app.invalidate()
+        return True
+    if queued and _restore_editable_queue(params):
+        event.app.invalidate()
+        return True
+    return False
+
+
 # LLM: Ctrl-C 先复制当前输入选区，再复制 typed transcript 选区；两者都为空时才停止回合或进入双击退出状态。
 # 函数用途: 优先复制；后台观察空选区只返回主界面，不能中断主任务。
 def _handle_ctrl_c_keybinding(event, params: TuiCreateKeybindingsParams) -> None:
@@ -1128,26 +1146,7 @@ def _handle_ctrl_c_keybinding(event, params: TuiCreateKeybindingsParams) -> None
     if getattr(_agent_navigation_snapshot(params), "background_watch_active", False):
         _handle_agent_back_keybinding(event, params)
         return
-    with params.state_lock:
-        running = bool(params.is_running_ref[0])
-        queued = int(params.pending_jobs_ref[0] or 0) > 0
-    if running:
-        _dispatch_active_interrupt(event, params)
-        return
-    runtime = _required_tui_runtime(params)
-    background_active = getattr(runtime, "has_active_background_task", None)
-    if callable(background_active) and background_active():
-        # 会话运行时 的中断动作绑定当前 active turn，而不是只看 composer worker 是否
-        # 正在流式输出。后台等待子代理时本地 worker 已空闲，但 canonical task 仍
-        # 活动，所以 Gateway 的 Ctrl-C 仍走当前线程停止。本地直连保留精确中断。
-        if bool(getattr(params, "use_gateway", False)):
-            _tui_submit_control_operation(params, "/stop")
-        else:
-            _tui_handle_command(params=_handle_command_params(params, "/interrupt"))
-        event.app.invalidate()
-        return
-    if queued and _restore_editable_queue(params):
-        event.app.invalidate()
+    if _interrupt_or_restore_queued_input(event, params):
         return
     if params.input_area.text:
         _set_input_draft(params, TuiDraft("", 0))
@@ -1382,24 +1381,7 @@ def _handle_escape_keybinding(event, params: TuiCreateKeybindingsParams) -> None
         _tui_submit_control_operation(params, "/stop")
         event.app.invalidate()
         return
-    with params.state_lock:
-        running = bool(params.is_running_ref[0])
-        queued = int(params.pending_jobs_ref[0] or 0) > 0
-    if running:
-        _dispatch_active_interrupt(event, params)
-        return
-    runtime = _required_tui_runtime(params)
-    background_active = getattr(runtime, "has_active_background_task", None)
-    if callable(background_active) and background_active():
-        # 后台等待子代理时本地 worker 已空闲，Gateway 的 Esc 仍走当前线程停止。
-        if bool(getattr(params, "use_gateway", False)):
-            _tui_submit_control_operation(params, "/stop")
-        else:
-            _tui_handle_command(params=_handle_command_params(params, "/interrupt"))
-        event.app.invalidate()
-        return
-    if queued and _restore_editable_queue(params):
-        event.app.invalidate()
+    if _interrupt_or_restore_queued_input(event, params):
         return
     text = str(params.input_area.text or "")
     if text:

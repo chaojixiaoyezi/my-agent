@@ -565,14 +565,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # LLM: connectivity 是真实 Gateway readiness 的临时显示块；同 id 重复启动不能覆盖既有活动或稳定消息。
     # 函数用途: 在欢迎区下方显示正在连接 Gateway 的原位 spinner。
     def _handle_connection_started(self, event: TuiEvent) -> None:
-        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
-            self.record_diagnostic("CONNECTION_RESTART_REJECTED", event)
-            return
-        self.active_blocks[event.block_id] = self._block_from_event(
-            event,
-            role="connection",
-            phase="started",
-        )
+        self._start_display_block(event, role="connection", restart_code="CONNECTION_RESTART_REJECTED")
 
     # LLM: readiness 成功只移除临时块，失败才冻结 typed error；不能把一次成功连接伪装成会话消息。
     # 函数用途: 收起连接 spinner，或在 Gateway 超时后留下明确错误。
@@ -598,16 +591,11 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # transcript message. Its lifecycle is keyed by one stable session block.
     # 函数用途: 建立前台让出后仍有会话任务运行的常驻 Working 块。
     def _handle_background_activity_started(self, event: TuiEvent) -> None:
-        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
-            self.record_diagnostic("BACKGROUND_ACTIVITY_RESTART_REJECTED", event)
+        if not self._start_display_block(
+            event, role="background", restart_code="BACKGROUND_ACTIVITY_RESTART_REJECTED",
+        ):
             return
-        self.active_blocks[event.block_id] = self._block_from_event(
-            event,
-            role="background",
-            phase="started",
-        )
-        self.status = _status_with_update(self.status, event)
-        self._consume_task_progress_items(event)
+        self._apply_background_activity_snapshot(event)
 
     # LLM: Count updates may change only the existing projection; they cannot
     # synthesize activity after a missed start event.
@@ -623,14 +611,16 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
             updated_seq=event.seq,
             metadata={**block.metadata, **_public_metadata(event.payload)},
         )
-        self.status = _status_with_update(self.status, event)
-        self._consume_task_progress_items(event)
+        self._apply_background_activity_snapshot(event)
 
     # LLM: A zero active-task count removes the projection without freezing a fake chat message,
     # but the same canonical snapshot may hydrate compact/context status while no block exists.
     # 函数用途: 会话没有进行中任务时收起 Working，同时保留同帧携带的权威 Compact 与 Context 状态。
     def _handle_background_activity_completed(self, event: TuiEvent) -> None:
         self.active_blocks.pop(event.block_id, None)
+        self._apply_background_activity_snapshot(event)
+
+    def _apply_background_activity_snapshot(self, event: TuiEvent) -> None:
         self.status = _status_with_update(self.status, event)
         self._consume_task_progress_items(event)
 
@@ -692,14 +682,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # LLM: Compact 开始事件必须创建独立 active block，不得复用 thinking 或修改会话 compact generation。
     # 函数用途: 建立一个原位更新的会话 Compact 进度块。
     def _handle_compact_started(self, event: TuiEvent) -> None:
-        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
-            self.record_diagnostic("COMPACT_RESTART_REJECTED", event)
-            return
-        self.active_blocks[event.block_id] = self._block_from_event(
-            event,
-            role="compact",
-            phase="started",
-        )
+        self._start_display_block(event, role="compact", restart_code="COMPACT_RESTART_REJECTED")
 
     # LLM: Compact progress 只能更新同 id 活动块，百分比单调不退但 stage 仍保留底层当前事实。
     # 函数用途: 刷新 Compact 阶段、百分比与压缩前后 token 计数。
@@ -744,14 +727,7 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # LLM: started 对已经 stable/active 的 block 都视为非法重启，避免终态回退或双活动块。
     # 函数用途: 创建 assistant/thinking 活动块。
     def _handle_block_started(self, event: TuiEvent) -> None:
-        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
-            self.record_diagnostic("BLOCK_RESTART_REJECTED", event)
-            return
-        self.active_blocks[event.block_id] = self._block_from_event(
-            event,
-            role=_role_for_kind(event.kind),
-            phase="started",
-        )
+        self._start_display_block(event)
 
     # LLM: delta须命中active；显式assistant replace_text只替该活动正文，stable仍拒绝，普通/思考delta保追加。
     # 函数用途: 追加活动文本或用同源完整候选替换当前半句，不提前冻结或修改稳定历史。
@@ -815,27 +791,13 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
     # 函数用途: 收起参数生成提示并创建一个运行中的工具卡片。
     def _handle_tool_started(self, event: TuiEvent) -> None:
         self._clear_tool_input_blocks()
-        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
-            self.record_diagnostic("BLOCK_RESTART_REJECTED", event)
-            return
-        self.active_blocks[event.block_id] = self._block_from_event(
-            event,
-            role="tool",
-            phase="started",
-        )
+        self._start_display_block(event, role="tool")
 
     # LLM: 该 block 只显示 provider 参数生成活性，不能复用 tool role 或进入
     # stable 历史；payload 已在共享合同处移除所有参数正文。
     # 函数用途: 创建一条可动画、可原位删除的“正在准备工具参数”临时行。
     def _handle_tool_input_started(self, event: TuiEvent) -> None:
-        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
-            self.record_diagnostic("BLOCK_RESTART_REJECTED", event)
-            return
-        self.active_blocks[event.block_id] = self._block_from_event(
-            event,
-            role="tool_input",
-            phase="started",
-        )
+        self._start_display_block(event, role="tool_input")
 
     # LLM: 进度更新只能覆盖累计字符计数和工具名等公开元数据；它既不
     # 冻结 block，也不能推进真实工具或回合状态。
@@ -1235,6 +1197,20 @@ class TuiViewModelReducer(_TuiPermissionReducerMixin):
                 phase = next(reversed(self._active_turn_phases.values())) if self._active_turn_phases else "idle"
                 self.status = replace(self.status, phase=phase)
         self.status = _status_with_update(self.status, event)
+
+    def _start_display_block(
+        self, event: TuiEvent, *, role: str | None = None,
+        restart_code: str = "BLOCK_RESTART_REJECTED",
+    ) -> bool:
+        if event.block_id in self._stable_ids or event.block_id in self.active_blocks:
+            self.record_diagnostic(restart_code, event)
+            return False
+        self.active_blocks[event.block_id] = self._block_from_event(
+            event,
+            role=_role_for_kind(event.kind) if role is None else role,
+            phase="started",
+        )
+        return True
 
     # LLM: block 工厂只拷贝公开字段，禁止把完整未知 payload 塞进 metadata 后被 renderer 意外展示。
     # 函数用途: 从事件构造一个新显示块。

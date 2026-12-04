@@ -36,21 +36,11 @@ def cmd_collaboration_status(args) -> int:
     agent = make_agent(args)
     case_id = str(getattr(args, "case_id", "") or "").strip()
     if not case_id:
-        _print_payload(
-            {"ok": False, "error": "case_id_required", "message": "--case-id is required"},
-            json_output=bool(getattr(args, "json", False)),
-            text_renderer=_render_error_text,
-        )
-        return 2
+        return _print_collaboration_error(args, "case_id_required", "--case-id is required")
     try:
         status = agent.collaboration_store.case_status(case_id)
     except KeyError:
-        _print_payload(
-            {"ok": False, "error": "case_not_found", "message": f"unknown collaboration case: {case_id}"},
-            json_output=bool(getattr(args, "json", False)),
-            text_renderer=_render_error_text,
-        )
-        return 2
+        return _print_collaboration_error(args, "case_not_found", f"unknown collaboration case: {case_id}")
     payload = {"ok": True, "overview": _overview_from_status(status), **status}
     _print_payload(payload, json_output=bool(getattr(args, "json", False)), text_renderer=_render_status_text)
     return 0
@@ -60,14 +50,13 @@ def cmd_collaboration_update_status(args) -> int:
     agent = make_agent(args)
     case_id = str(getattr(args, "case_id", "") or "").strip()
     try:
-        case = agent.collaboration_store.record_case_status({'case_id': case_id, 'status': str(getattr(args, "status", "") or ""), 'actor_agent_id': str(getattr(args, "actor_agent_id", "") or ""), 'summary': str(getattr(args, "summary", "") or ""), 'decision_type': str(getattr(args, "decision_type", "") or "")})
+        case = agent.collaboration_store.record_case_status({
+            "case_id": case_id,
+            **_update_fields(args),
+            "decision_type": str(getattr(args, "decision_type", "") or ""),
+        })
     except (KeyError, ValueError) as exc:
-        _print_payload(
-            {"ok": False, "error": "case_status_update_failed", "message": str(exc)},
-            json_output=bool(getattr(args, "json", False)),
-            text_renderer=_render_error_text,
-        )
-        return 2
+        return _print_collaboration_error(args, "case_status_update_failed", str(exc))
     decisions = agent.collaboration_store.case_decisions(case_id)
     decision = decisions[-1].to_dict() if decisions else {}
     payload = {"ok": True, "case": case.to_dict(), "decision": decision}
@@ -80,14 +69,13 @@ def cmd_collaboration_update_request(args) -> int:
     case_id = str(getattr(args, "case_id", "") or "").strip()
     request_id = str(getattr(args, "request_id", "") or "").strip()
     try:
-        request = agent.collaboration_store.update_request_status({'case_id': case_id, 'request_id': request_id, 'status': str(getattr(args, "status", "") or ""), 'actor_agent_id': str(getattr(args, "actor_agent_id", "") or ""), 'summary': str(getattr(args, "summary", "") or "")})
+        request = agent.collaboration_store.update_request_status({
+            "case_id": case_id,
+            "request_id": request_id,
+            **_update_fields(args),
+        })
     except (KeyError, ValueError) as exc:
-        _print_payload(
-            {"ok": False, "error": "request_status_update_failed", "message": str(exc)},
-            json_output=bool(getattr(args, "json", False)),
-            text_renderer=_render_error_text,
-        )
-        return 2
+        return _print_collaboration_error(args, "request_status_update_failed", str(exc))
     status = agent.collaboration_store.case_status(case_id)
     payload = {
         "ok": True,
@@ -100,6 +88,22 @@ def cmd_collaboration_update_request(args) -> int:
         text_renderer=_render_update_request_text,
     )
     return 0
+
+
+def _update_fields(args) -> dict[str, str]:
+    return {
+        name: str(getattr(args, name, "") or "")
+        for name in ("status", "actor_agent_id", "summary")
+    }
+
+
+def _print_collaboration_error(args, error: str, message: str) -> int:
+    _print_payload(
+        {"ok": False, "error": error, "message": message},
+        json_output=bool(getattr(args, "json", False)),
+        text_renderer=_render_error_text,
+    )
+    return 2
 
 
 def _overview_from_status(status: dict[str, Any]) -> dict[str, Any]:

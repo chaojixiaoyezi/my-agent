@@ -22,6 +22,7 @@ from ..agent.conversation.closeout import (
     STATE_RESUME_ROUND,
     STATE_WAIT_HANDOFF,
     CloseoutFacts,
+    CloseoutOutcome,
     decide_closeout,
 )
 from .resume_contract import (
@@ -298,19 +299,38 @@ def run_with_resume(
         delivery_contract=delivery_contract,
     )
     result, _bound = runner(initial_prompt, 0, "")
-    rounds = 1
-    same_reason_streak = 0
-    should, reason = should_resume(result)
+    continuation = should_resume(result)
     if runner.ctx is None or not runner.ctx.root_task_id:
         return CliResumeOutcome(
-            status="unresumable", rounds=rounds, final_result=result,
+            status="unresumable", rounds=1, final_result=result,
             reason="no_continuation_contract",
         )
-    authorized = _auto_resume_authorized(agent, runner)
+    # GoalManager/ConversationStore 的 exact active goal 是唯一自动续跑授权。
+    outcome, result, rounds = _run_continuation_rounds(
+        runner,
+        result,
+        continuation,
+        initial_prompt,
+        active_goal=_auto_resume_authorized(agent, runner),
+        max_rounds=max_rounds,
+    )
+    return _closeout_after_decision(agent, runner, outcome, result, rounds, initial_prompt)
 
-    # GoalManager/ConversationStore 的 exact active goal 是唯一自动续跑授权；
+
+def _run_continuation_rounds(
+    runner: ResumeRunOnce,
+    result: object,
+    continuation: tuple[bool, str],
+    user_task: str,
+    *,
+    active_goal: bool,
+    max_rounds: int,
+    first_seq: int = 0,
+    same_reason_streak: int = 0,
+) -> tuple[CloseoutOutcome, object, int]:
+    should, reason = continuation
+    rounds = 1
     # -1 表示没有独立普通任务 policy 预算，仍受同因和 max_rounds 护栏约束。
-    budget_left = -1
     while True:
         outcome = decide_closeout(
             CloseoutFacts(
@@ -318,8 +338,8 @@ def run_with_resume(
                 runtime_reason=str(getattr(result, "runtime_reason", "") or ""),
                 runtime_source=str(getattr(result, "runtime_source", "") or ""),
                 continuable=should,
-                active_goal=authorized,
-                resume_budget_left=budget_left,
+                active_goal=active_goal,
+                resume_budget_left=-1,
                 same_reason_streak=same_reason_streak,
                 rounds=rounds,
                 # 机器语义: max_rounds 是总代数上限(含首轮), 而本函数参数
@@ -328,14 +348,12 @@ def run_with_resume(
             )
         )
         if outcome.state != STATE_RESUME_ROUND:
-            return _closeout_after_decision(
-                agent, runner, outcome, result, rounds, initial_prompt
-            )
-        seq = rounds  # 续跑轮 seq 与已跑代数一致(1..max_rounds)
+            return outcome, result, rounds
+        seq = first_seq + rounds
         prompt = resume_prompt_for(
             continuation_reason=reason,
             continuation_seq=seq,
-            user_task=initial_prompt,
+            user_task=user_task,
         )
         # 缺口F: 上轮收口原因随 params 传续跑轮(消息结构化 metadata)
         result, _bound = runner(
@@ -550,50 +568,24 @@ def run_manual_resume(
     result, _bound = runner(
         prompt, start_seq, "", continuation_reason="manual_resume"
     )
-    rounds = 1
-    reason = "manual_resume"
-    same_reason_streak = 0
-    # EXEC-35g: 续跑轮 seq 从 start_seq+1 开始——首轮已用 start_seq, 循环
-    # 若从 2 开始会在 start_seq>2 时与首轮重叠(跨进程 resume 时同 seq 不同
-    # content → dedupe 冲突, 真机 ma-b-resume5 实锤)。
-    # EXEC-41(四改之 2 步骤 3): 收口判定换用 decide_closeout——用户显式
-    # run --resume 本身就是授权(active_goal=True 事实), 无 policy 预算
-    # (resume_budget_left=-1=不限), 同因/轮数护栏与自动续跑同款。
-    while True:
-        should, new_reason = should_resume(result)
-        if should and new_reason == reason:
-            same_reason_streak += 1
-        elif should:
-            same_reason_streak = 1
-        reason = new_reason
-        outcome = decide_closeout(
-            CloseoutFacts(
-                runtime_status=str(getattr(result, "runtime_status", "") or ""),
-                runtime_reason=str(getattr(result, "runtime_reason", "") or ""),
-                runtime_source=str(getattr(result, "runtime_source", "") or ""),
-                continuable=should,
-                active_goal=True,
-                resume_budget_left=-1,
-                same_reason_streak=same_reason_streak,
-                rounds=rounds,
-                max_rounds=max_rounds + 1,
-            )
-        )
-        if outcome.state != STATE_RESUME_ROUND:
-            return _closeout_after_decision(
-                agent, runner, outcome, result, rounds, prompt,
-                write_events=False,
-            )
-        seq = start_seq + rounds
-        next_prompt = resume_prompt_for(
-            continuation_reason=reason,
-            continuation_seq=seq,
-            user_task=prompt,
-        )
-        result, _bound = runner(
-            next_prompt, seq, attempt_id="", continuation_reason=reason
-        )
-        rounds += 1
+    should, reason = should_resume(result)
+    # EXEC-35g: 首轮已用 start_seq，后续从 start_seq+1 开始，避免跨进程
+    # resume 复用 dedupe key（真机 ma-b-resume5）。显式 run --resume 是授权，
+    # 首轮已是续跑，
+    # 因此从第一条可续跑原因开始累计同因次数。
+    outcome, result, rounds = _run_continuation_rounds(
+        runner,
+        result,
+        (should, reason),
+        prompt,
+        active_goal=True,
+        max_rounds=max_rounds,
+        first_seq=start_seq,
+        same_reason_streak=1 if should else 0,
+    )
+    return _closeout_after_decision(
+        agent, runner, outcome, result, rounds, prompt, write_events=False,
+    )
 
 
 def _next_manual_resume_seq(agent: object, facts: dict) -> int | None:

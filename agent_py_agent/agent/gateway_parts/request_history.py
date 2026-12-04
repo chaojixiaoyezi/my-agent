@@ -242,35 +242,26 @@ def persist_gateway_assistant_result(
         display_snapshot=context.on_chunk.prepare_display_history() if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
         host_notices=notices,
     )
-    if not append_gateway_conversation_message(
-        context.agent,
-        context.request,
-        conversation,
-        request_id=context.request_id,
-        role="assistant",
+    fields = dict(
         content=public_content,
         delivery_artifacts=channel_delivery["artifacts"],
         operation_verification=channel_delivery.get("operation_verification"),
         terminal_tool_fold=terminal_tool_fold,
         assistant_turn=assistant_turn,
         assistant_part_id="final",
-    ):
-        _queue_gateway_conversation_repair(
-            context.agent,
-            context.request,
-            conversation,
-            request_id=context.request_id,
-            role="assistant",
-            content=public_content,
-            delivery_artifacts=channel_delivery["artifacts"],
-            operation_verification=channel_delivery.get("operation_verification"),
-            terminal_tool_fold=terminal_tool_fold,
-            assistant_turn=assistant_turn,
-            assistant_part_id="final",
-        )
+    )
+    if not _append_or_queue_gateway_assistant(context, conversation, fields):
         result.conversation_persist_degraded = True
         result.conversation_persist_error = "assistant transcript append deferred for repair"
     return result
+
+
+def _append_or_queue_gateway_assistant(context, conversation, fields: dict[str, object]) -> bool:
+    fields = {"request_id": context.request_id, "role": "assistant", **fields}
+    if append_gateway_conversation_message(context.agent, context.request, conversation, **fields):
+        return True
+    _queue_gateway_conversation_repair(context.agent, context.request, conversation, **fields)
+    return False
 
 
 # LLM: 诊断失败不能覆盖原USER_REPLY_UNAVAILABLE；线程缺失、未压缩或读取失败均记录None，不改成功/失败投递。
@@ -321,11 +312,8 @@ def persist_gateway_partial_result(context, conversation, result, *, end_reason:
         display_snapshot=context.on_chunk.prepare_display_history()
         if isinstance(context.on_chunk, BufferedChunkStreamWriter) else None,
     )
-    fields = dict(
-        request_id=context.request_id, role="assistant", content="", assistant_turn=turn,
-    )
-    if not append_gateway_conversation_message(context.agent, context.request, conversation, **fields):
-        _queue_gateway_conversation_repair(context.agent, context.request, conversation, **fields)
+    fields = dict(content="", assistant_turn=turn)
+    if not _append_or_queue_gateway_assistant(context, conversation, fields):
         result.conversation_persist_degraded = True
         result.conversation_persist_error = "partial native transcript append deferred for repair"
 
@@ -357,26 +345,9 @@ def _persist_gateway_assistant_commentaries(
         if not content:
             continue
         part_id = f"commentary:{index}"
-        if append_gateway_conversation_message(
-            context.agent,
-            context.request,
-            conversation,
-            request_id=context.request_id,
-            role="assistant",
-            content=content,
-            assistant_part_id=part_id,
-        ):
-            continue
-        _queue_gateway_conversation_repair(
-            context.agent,
-            context.request,
-            conversation,
-            request_id=context.request_id,
-            role="assistant",
-            content=content,
-            assistant_part_id=part_id,
-        )
-        all_persisted = False
+        fields = dict(content=content, assistant_part_id=part_id)
+        if not _append_or_queue_gateway_assistant(context, conversation, fields):
+            all_persisted = False
     return all_persisted
 
 
@@ -780,19 +751,10 @@ def append_gateway_conversation_message(
             frozen = thread_source_projection(getattr(conversation, "learning_source", None))
             entry_metadata[LEARNING_SOURCE_KEY] = frozen or user_dialogue_projection()
         if role == "assistant":
-            entry_metadata["assistant_part_id"] = normalized_part_id
-            if request.get("execution_attempt_id"):
-                entry_metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
-        if role == "assistant" and operation_verification is not None:
-            entry_metadata["operation_verification"] = public_operation_verification(
-                operation_verification
+            _add_gateway_assistant_metadata(
+                entry_metadata, request, normalized_part_id, operation_verification,
+                terminal_tool_fold, assistant_turn,
             )
-        if role == "assistant" and isinstance(terminal_tool_fold, dict):
-            fold = dict(terminal_tool_fold)
-            if fold:
-                entry_metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
-        if role == "assistant" and normalized_part_id == "final" and assistant_turn is not None:
-            entry_metadata.update(assistant_turn.metadata())
 
         with _thread_append_lock(store, conversation.thread_id):
             entry = None
@@ -943,6 +905,27 @@ def append_gateway_conversation_message(
         return False
 
 
+def _add_gateway_assistant_metadata(
+    metadata: dict[str, object],
+    request: dict,
+    part_id: str,
+    operation_verification: object,
+    terminal_tool_fold: object,
+    assistant_turn: GatewayAssistantTurn | None,
+) -> None:
+    metadata["assistant_part_id"] = part_id
+    if request.get("execution_attempt_id"):
+        metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
+    if operation_verification is not None:
+        metadata["operation_verification"] = public_operation_verification(operation_verification)
+    if isinstance(terminal_tool_fold, dict):
+        fold = dict(terminal_tool_fold)
+        if fold:
+            metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
+    if part_id == "final" and assistant_turn is not None:
+        metadata.update(assistant_turn.metadata())
+
+
 # LLM: Delayed repair preserves the same canonical request identity, sanitized body, artifacts,
 # operation facts, terminal native messages and turn-end reason as normal append; no repair may lose history.
 # 展示通道与正常提交共用 resolver，不把 owner provider 当作本地 TUI 的外部投递通道。
@@ -978,19 +961,10 @@ def _queue_gateway_conversation_repair(
     }
     normalized_part_id = str(assistant_part_id or "final").strip() or "final"
     if role == "assistant":
-        repair_metadata["assistant_part_id"] = normalized_part_id
-        if request.get("execution_attempt_id"):
-            repair_metadata["gateway_execution_attempt_id"] = str(request["execution_attempt_id"])
-    if role == "assistant" and operation_verification is not None:
-        repair_metadata["operation_verification"] = public_operation_verification(
-            operation_verification
+        _add_gateway_assistant_metadata(
+            repair_metadata, request, normalized_part_id, operation_verification,
+            terminal_tool_fold, assistant_turn,
         )
-    if role == "assistant" and isinstance(terminal_tool_fold, dict):
-        fold = dict(terminal_tool_fold)
-        if fold:
-            repair_metadata[TERMINAL_TOOL_FOLD_METADATA_KEY] = fold
-    if role == "assistant" and normalized_part_id == "final" and assistant_turn is not None:
-        repair_metadata.update(assistant_turn.metadata())
     payload = {
         "thread_id": conversation.thread_id,
         "role": role,

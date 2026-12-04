@@ -530,6 +530,49 @@ def provider_rejection_user_notice(user_error: object, projection: object) -> st
     return f"{text}（{'；'.join(parts)}）"
 
 
+def _failed_response_header(
+    request_id: str,
+    kind: str,
+    created_at: object,
+    started_at: float,
+    ended_at: float,
+    *,
+    duration_seconds: float = 0,
+) -> dict:
+    return {
+        "id": request_id,
+        "kind": kind,
+        "ok": False,
+        "status": "failed",
+        "created_at": created_at,
+        "started_at": started_at,
+        "ended_at": ended_at,
+        "duration_seconds": duration_seconds,
+        "response": "",
+    }
+
+
+def _failed_response_defaults() -> dict:
+    return {"backend": "", "used_memories": 0, "tool_rounds": 0, "prompt": ""}
+
+
+def _failed_request_fields(
+    request_path: Path, *,
+    attempts: int = 0,
+    lease_owner: str = "",
+    lease_started_at: object = 0,
+    lease_heartbeat_at: object = 0,
+) -> dict:
+    return {
+        **_failed_response_defaults(),
+        "request_file": str(request_path),
+        "attempts": attempts,
+        "lease_owner": lease_owner,
+        "lease_started_at": lease_started_at,
+        "lease_heartbeat_at": lease_heartbeat_at,
+    }
+
+
 def gateway_request_load_error_response(
     request_path: Path,
     load_error: dict,
@@ -539,27 +582,11 @@ def gateway_request_load_error_response(
     request_id = str(request_path.stem)
     started_at = time.time() if started_at is None else started_at
     return {
-        "id": request_id,
-        "kind": "unknown",
-        "ok": False,
-        "status": "failed",
-        "created_at": 0,
-        "started_at": started_at,
-        "ended_at": 0,
-        "duration_seconds": 0,
-        "response": "",
+        **_failed_response_header(request_id, "unknown", 0, started_at, 0),
         "error_code": "GATEWAY_REQUEST_LOAD_ERROR",
         "error": str(load_error.get("message") or "gateway request file could not be read"),
         "request_load_error": load_error,
-        "backend": "",
-        "used_memories": 0,
-        "tool_rounds": 0,
-        "prompt": "",
-        "request_file": str(request_path),
-        "attempts": 0,
-        "lease_owner": "",
-        "lease_started_at": 0,
-        "lease_heartbeat_at": 0,
+        **_failed_request_fields(request_path),
     }
 
 
@@ -575,30 +602,22 @@ def gateway_request_identity_error_response(
 ) -> dict:
     now = time.time()
     return {
-        "id": request_id,
-        "kind": str(request.get("kind") or "unknown"),
-        "ok": False,
-        "status": "failed",
-        "created_at": request.get("created_at", 0),
-        "started_at": now,
-        "ended_at": now,
-        "duration_seconds": 0,
-        "response": "",
+        **_failed_response_header(
+            request_id, str(request.get("kind") or "unknown"), request.get("created_at", 0), now, now,
+        ),
         "error_code": "GATEWAY_REQUEST_IDENTITY_CONFLICT",
         "error": str(
             identity_error.get("message")
             or "gateway request filename and payload identity conflict"
         ),
         "request_identity_error": dict(identity_error),
-        "backend": "",
-        "used_memories": 0,
-        "tool_rounds": 0,
-        "prompt": "",
-        "request_file": str(request_path),
-        "attempts": int(request.get("attempts") or 0),
-        "lease_owner": str(request.get("lease_owner") or ""),
-        "lease_started_at": request.get("lease_started_at", 0),
-        "lease_heartbeat_at": request.get("lease_heartbeat_at", 0),
+        **_failed_request_fields(
+            request_path,
+            attempts=int(request.get("attempts") or 0),
+            lease_owner=str(request.get("lease_owner") or ""),
+            lease_started_at=request.get("lease_started_at", 0),
+            lease_heartbeat_at=request.get("lease_heartbeat_at", 0),
+        ),
     }
 
 
@@ -609,23 +628,12 @@ def gateway_response_load_error_response(
     request_id: str | None = None,
 ) -> dict:
     return {
-        "id": request_id or response_path.stem,
-        "kind": "unknown",
-        "ok": False,
-        "status": "failed",
-        "created_at": 0,
-        "started_at": 0,
-        "ended_at": time.time(),
-        "duration_seconds": 0,
-        "response": "",
+        **_failed_response_header(request_id or response_path.stem, "unknown", 0, 0, time.time()),
         "error_code": "GATEWAY_RESPONSE_LOAD_ERROR",
         "error": str(load_error.get("message") or "gateway response file could not be read"),
         "response_load_error": load_error,
         "response_file": str(response_path),
-        "backend": "",
-        "used_memories": 0,
-        "tool_rounds": 0,
-        "prompt": "",
+        **_failed_response_defaults(),
     }
 
 
@@ -650,15 +658,7 @@ def gateway_request_processing_state_error_response(
         "error_code": "GATEWAY_REQUEST_PROCESSING_STATE_WRITE_ERROR",
         "error": str(processing_error.get("message") or "gateway request processing state could not be written"),
         "processing_state_error": processing_error,
-        "backend": "",
-        "used_memories": 0,
-        "tool_rounds": 0,
-        "prompt": "",
-        "request_file": str(request_path),
-        "attempts": 0,
-        "lease_owner": "",
-        "lease_started_at": 0,
-        "lease_heartbeat_at": 0,
+        **_failed_request_fields(request_path),
     }
 
 
@@ -673,27 +673,13 @@ def gateway_owner_scope_error_response(
     now = time.time()
     error_code = str(getattr(error, "error_code", "") or "OWNER_SCOPE_UNAVAILABLE")
     return {
-        "id": request_id,
-        "kind": str(request.get("kind") or "ask"),
-        "ok": False,
-        "status": "failed",
-        "created_at": request.get("created_at", 0),
-        "started_at": now,
-        "ended_at": now,
-        "duration_seconds": 0,
-        "response": "",
+        **_failed_response_header(
+            request_id, str(request.get("kind") or "ask"), request.get("created_at", 0), now, now,
+        ),
         "error_code": error_code,
         "error": f"{type(error).__name__}: {error}",
         "user_error": gateway_client_error_message(error_code),
-        "backend": "",
-        "used_memories": 0,
-        "tool_rounds": 0,
-        "prompt": "",
-        "request_file": str(request_path),
-        "attempts": int(request.get("attempts") or 0),
-        "lease_owner": "",
-        "lease_started_at": 0,
-        "lease_heartbeat_at": 0,
+        **_failed_request_fields(request_path, attempts=int(request.get("attempts") or 0)),
         **_copy_command_fields(error_code),
     }
 
@@ -726,28 +712,21 @@ def gateway_unhandled_worker_error_response(
         getattr(error, "error_code", "") or "GATEWAY_WORKER_UNHANDLED_ERROR"
     )
     return {
-        "id": request_id,
-        "kind": str(request.get("kind") or "ask"),
-        "ok": False,
-        "status": "failed",
-        "created_at": request.get("created_at", 0),
-        "started_at": started_at,
-        "ended_at": now,
-        "duration_seconds": round(max(0.0, now - started_at), 3),
-        "response": "",
+        **_failed_response_header(
+            request_id, str(request.get("kind") or "ask"), request.get("created_at", 0), started_at, now,
+            duration_seconds=round(max(0.0, now - started_at), 3),
+        ),
         "error_code": error_code,
         "error": f"{type(error).__name__}: {error}",
         "user_error": gateway_client_error_message(error_code),
         "worker_error": report,
         **fields,
-        "backend": "",
-        "used_memories": 0,
-        "tool_rounds": 0,
-        "prompt": "",
-        "request_file": str(request_path),
-        "attempts": int(request.get("attempts") or 0),
-        "lease_owner": str(request.get("lease_owner") or ""),
-        "lease_started_at": request.get("lease_started_at", 0),
-        "lease_heartbeat_at": request.get("lease_heartbeat_at", 0),
+        **_failed_request_fields(
+            request_path,
+            attempts=int(request.get("attempts") or 0),
+            lease_owner=str(request.get("lease_owner") or ""),
+            lease_started_at=request.get("lease_started_at", 0),
+            lease_heartbeat_at=request.get("lease_heartbeat_at", 0),
+        ),
         **_copy_command_fields(error_code),
     }
