@@ -5,9 +5,13 @@ import importlib
 import importlib.util
 import json
 import os
+import sqlite3
 import subprocess
 import sys
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
 from pathlib import Path
+from threading import Event
 
 import pytest
 
@@ -291,3 +295,78 @@ def test_warm_legacy_hit_has_constant_reads_and_no_task_walk(tmp_path, monkeypat
     assert warm["status"] == "found" and warm["path"] == result["path"]
     assert calls == {"read": 1, "json": 1}
     assert warm["coverage"]["legacy_files_scanned"] == 0
+
+
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scope")])
+def test_old_projection_warm_hit_reads_without_waiting_for_wal_writer(tmp_path, identity):
+    home = _home(tmp_path, identity)
+    target = _task(home, "exact-task", "published", publish=True)
+    resolve = _locator().resolve_task_location
+    assert resolve(home, "exact-task")["path"] == str(target)
+    cache = home.owner_cache_dir / "task_locator.sqlite3"
+
+    with closing(sqlite3.connect(cache)) as writer:
+        assert writer.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        # 1117/1203 旧版已提交缓存没有新增列及二级索引。
+        writer.execute("DROP INDEX legacy_dirs_pending")
+        writer.execute("DROP INDEX task_refs_legacy_path")
+        writer.execute("ALTER TABLE legacy_dirs DROP COLUMN cursor")
+        before = writer.execute("SELECT name,sql FROM sqlite_schema ORDER BY name").fetchall()
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            started = Event()
+
+            def read_current():
+                started.set()
+                return resolve(home, "exact-task")
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                pending = worker.submit(read_current)
+                assert started.wait(5)
+                try:
+                    result = pending.result(timeout=2)
+                finally:
+                    writer.rollback()
+            assert result["status"] == "found" and result["path"] == str(target)
+            assert result["coverage"]["index_records_read"] == 0
+            assert writer.execute("SELECT name,sql FROM sqlite_schema ORDER BY name").fetchall() == before
+        finally:
+            writer.rollback()
+
+
+@pytest.mark.parametrize("pending_source", ["publisher_append", "legacy_discovery"])
+def test_task_locator_busy_uncovered_projection_returns_partial(tmp_path, pending_source):
+    home = _home(tmp_path)
+    task_id = "exact-task"
+    _task(home, task_id, "prior", publish=pending_source == "publisher_append")
+    resolve = _locator().resolve_task_location
+    assert resolve(home, task_id)["status"] == "found"
+    if pending_source == "publisher_append":
+        requested = task_id
+        target = _task(home, task_id, "replacement", publish=True)
+    else:
+        requested = "missing-from-old-projection"
+        target = _task(home, requested, "legacy")
+
+    cache = home.owner_cache_dir / "task_locator.sqlite3"
+    with closing(sqlite3.connect(cache)) as writer:
+        writer.execute("BEGIN IMMEDIATE")
+        try:
+            started = Event()
+
+            def read_uncovered():
+                started.set()
+                return resolve(home, requested)
+
+            with ThreadPoolExecutor(max_workers=1) as worker:
+                pending = worker.submit(read_uncovered)
+                assert started.wait(5)
+                try:
+                    result = pending.result(timeout=2)
+                finally:
+                    writer.rollback()
+            assert result["status"] == "partial" and result["reason"] == "sqlite_busy"
+        finally:
+            writer.rollback()
+
+    assert _finish(home, requested)[0]["path"] == str(target)

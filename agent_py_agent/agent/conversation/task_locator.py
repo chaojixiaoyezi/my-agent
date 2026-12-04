@@ -229,7 +229,7 @@ def resolve_task_location(owner_home: object, task_id: str, *, cursor: str | Non
         return _location_result("partial", coverage, reason="invalid_task_id")
     try:
         scope = task_ref_lookup_scope(owner_home)
-        indexed = lookup_task_ref(owner_home, task_id, max_records=TASK_LOCATOR_SCAN_MAX_FILES)
+        indexed = lookup_task_ref(owner_home, task_id, max_records=TASK_LOCATOR_SCAN_MAX_FILES, busy_retries=0)
         coverage.update(indexed["coverage"])
         if indexed["status"] == "partial":
             return _location_result("partial", coverage, cursor=f"index:{coverage['index_offset']}",
@@ -246,7 +246,7 @@ def resolve_task_location(owner_home: object, task_id: str, *, cursor: str | Non
             return _location_result("found", coverage, path=valid[0])
         if len(valid) > 1:
             return _location_result("partial", coverage, reason="ambiguous_task_locations")
-        with task_ref_projection(owner_home) as (scope, conn):
+        with task_ref_projection(owner_home, timeout_seconds=0) as (scope, conn):
             # 文件暂时消失/读坏不能抹掉 publisher 的位置提示，否则源没有追加时
             # 永远无法再发现已恢复的自定义路径。每次候选仍须重新核 canonical state。
             coverage.update(_legacy_slice(scope, conn))

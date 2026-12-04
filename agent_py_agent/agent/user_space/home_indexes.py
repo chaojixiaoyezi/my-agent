@@ -215,6 +215,11 @@ def set_task_ref_meta(conn: sqlite3.Connection, key: str, value: object) -> None
         conn.execute("INSERT OR REPLACE INTO locator_meta(key,value) VALUES (?,?)", (key, text))
 
 
+def _task_ref_binding(scope: TaskRefLookupScope) -> str:
+    identity = scope.owner_root.stat()
+    return f"{scope.owner_root}:{identity.st_dev}:{identity.st_ino}:{scope.owner_id}:{scope.source}"
+
+
 @contextmanager
 def task_ref_projection(owner_home: object, *, timeout_seconds: float = 5.0):
     """每次精确查询使用有界 SQLite 页缓存；游标与位置投影同事务提交，可删除重建。"""
@@ -252,8 +257,7 @@ def task_ref_projection(owner_home: object, *, timeout_seconds: float = 5.0):
             ON legacy_dirs(depth DESC, path) WHERE done=0""")
         conn.execute("""CREATE INDEX IF NOT EXISTS task_refs_legacy_path
             ON task_refs(path) WHERE origin='legacy'""")
-        identity = scope.owner_root.stat()
-        binding = f"{scope.owner_root}:{identity.st_dev}:{identity.st_ino}:{scope.owner_id}:{scope.source}"
+        binding = _task_ref_binding(scope)
         if task_ref_meta(conn, "binding") != binding:
             conn.execute("DELETE FROM locator_meta")
             conn.execute("DELETE FROM task_refs")
@@ -388,25 +392,75 @@ def lookup_task_ref(owner_home: object, task_id: str, *, max_records: int = 128,
     raise AssertionError("unreachable SQLite retry state")
 
 
-# LLM: 每次有界同步和查询共享同一事务；不把投影中的位置当作任务状态或路径权限。
-# 函数用途: 执行一次原任务位置查找。
+def _projected_task_ref(scope: TaskRefLookupScope, conn: sqlite3.Connection, task_id: str, coverage: dict) -> dict:
+    paths = []
+    if coverage["index_complete"]:
+        rows = conn.execute(
+            "SELECT path,origin FROM task_refs WHERE owner_id=? AND task_id=? ORDER BY origin DESC LIMIT 17",
+            (scope.owner_id, task_id),
+        ).fetchall()
+        published = [path for path, origin in rows if origin == "publisher"]
+        paths = published or [path for path, _ in rows]
+    coverage.update(legacy_files_scanned=0, legacy_total_scanned=int(task_ref_meta(conn, "legacy.total", "0")),
+                    legacy_complete=task_ref_meta(conn, "legacy.done") == "1",
+                    legacy_errors=int(task_ref_meta(conn, "legacy.errors", "0")))
+    return {"status": "partial" if not coverage["index_complete"] else "found" if paths else "missing",
+            "paths": paths, "coverage": coverage}
+
+
+def _read_current_task_ref(scope: TaskRefLookupScope, task_id: str) -> dict | None:
+    """既有缓存只读快路，只接受当前发布文件已完整消费的快照。"""
+    from ..common.nofollow_fs import open_readonly_file_beneath
+    from ..io.readonly_sqlite import readonly_sqlite_connection
+
+    try:
+        with readonly_sqlite_connection(scope.projection, blocking=False, stable_wal_snapshot=True) as conn:
+            conn.execute("BEGIN")
+            binding = _task_ref_binding(scope)
+            if task_ref_meta(conn, "binding") != binding:
+                return None
+            try:
+                source = scope.source.stat(follow_symlinks=False)
+            except FileNotFoundError:
+                source = None
+            stamp = _task_ref_source_stamp(source) if source is not None else "missing"
+            offset = int(task_ref_meta(conn, "index.offset", "0"))
+            if (task_ref_meta(conn, "index.stamp") != stamp or offset != (source.st_size if source else 0)
+                    or task_ref_meta(conn, "index.discarding") == "1"
+                    or source is not None and not stat.S_ISREG(source.st_mode)):
+                return None
+            # 与续扫同样核对已消费末尾；若期间发生发布变动，交回有界续扫。
+            if source is not None and offset:
+                descriptor = open_readonly_file_beneath(scope.source.parent, (scope.source.name,))
+                with os.fdopen(descriptor, "rb") as stream:
+                    if _task_ref_source_stamp(os.fstat(stream.fileno())) != stamp:
+                        return None
+                    stream.seek(max(0, offset - 128))
+                    if stream.read(min(offset, 128)).hex() != task_ref_meta(conn, "index.anchor"):
+                        return None
+            coverage = {"index_complete": True, "index_records_read": 0, "index_errors": 0,
+                        "index_errors_total": int(task_ref_meta(conn, "index.errors", "0")), "index_offset": offset}
+            result = _projected_task_ref(scope, conn, task_id, coverage)
+            try:
+                latest = _task_ref_source_stamp(scope.source.stat(follow_symlinks=False))
+            except FileNotFoundError:
+                latest = "missing"
+            if latest != stamp or _task_ref_binding(scope) != binding:
+                return None
+            return result
+    except (OSError, ValueError, sqlite3.Error):
+        return None
+
+
 def _lookup_task_ref_once(owner_home: object, task_id: str, *, max_records: int = 128) -> dict:
-    """返回位置候选而非任务状态；调用方必须重新读取 canonical state 核身份。"""
-    with task_ref_projection(owner_home) as (scope, conn):
+    """返回位置候选；未追平时沿原游标推进，调用方仍须核对规范状态。"""
+    scope = task_ref_lookup_scope(owner_home)
+    cached = _read_current_task_ref(scope, task_id)
+    if cached is not None:
+        return cached
+    with task_ref_projection(owner_home, timeout_seconds=0) as (scope, conn):
         coverage = _sync_task_ref_source(scope, conn, max(1, min(max_records, 128)))
-        paths = []
-        if coverage["index_complete"]:
-            rows = conn.execute(
-                "SELECT path,origin FROM task_refs WHERE owner_id=? AND task_id=? ORDER BY origin DESC LIMIT 17",
-                (scope.owner_id, task_id),
-            ).fetchall()
-            published = [path for path, origin in rows if origin == "publisher"]
-            paths = published or [path for path, _ in rows]
-        coverage.update(legacy_files_scanned=0, legacy_total_scanned=int(task_ref_meta(conn, "legacy.total", "0")),
-                        legacy_complete=task_ref_meta(conn, "legacy.done") == "1",
-                        legacy_errors=int(task_ref_meta(conn, "legacy.errors", "0")))
-        return {"status": "partial" if not coverage["index_complete"] else "found" if paths else "missing",
-                "paths": paths, "coverage": coverage}
+        return _projected_task_ref(scope, conn, task_id, coverage)
 
 
 # LLM: Owner registration is a latest-state projection. Reconstructing the same
