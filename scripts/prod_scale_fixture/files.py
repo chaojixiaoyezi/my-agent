@@ -1,0 +1,225 @@
+"""在应用原有查找位置扩增历史日志和结构化记录。"""
+
+from __future__ import annotations
+
+import hashlib
+import json
+import os
+from pathlib import Path
+
+from .remap import Remap, identity, terminal
+from .snapshot import clone_regular, open_dir
+from .transcripts import scale_segmented_transcript
+
+
+def _write_json(target: Path, document):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    with target.open("x", encoding="utf-8") as out:
+        json.dump(document, out, ensure_ascii=False, separators=(",", ":"))
+        out.write("\n")
+
+
+def _schedule_store(source: Path, target: Path, scale: int, remap: Remap):
+    original = json.loads(source.read_bytes())
+    combined = remap.document(original, 0)
+    counts = {}
+    for family in ("jobs", "runs"):
+        combined[family] = {}
+        for replica in range(scale):
+            for key, value in original.get(family, {}).items():
+                row = remap.document(value, replica, historical=True)
+                if family == "jobs":
+                    if value.get("status") not in {"deleted", "cancelled", "completed"}:
+                        row.update(status="paused", next_run_at=0, paused_reason="isolated_fixture")
+                    row["cancel_pending_run_ids"] = []
+                    if row.get("alias"):
+                        row["alias"] = identity(row["alias"], replica)
+                else:
+                    row.update(status=terminal(value.get("status", ""), "cancelled"),
+                               dispatch_admitted=False, runner_pid=0, claim_expires_at=0)
+                paired_key = identity(key, replica)
+                if paired_key in combined[family]:
+                    raise ValueError(f"scheduler store {family} 身份发生冲突")
+                if row.get("job_id" if family == "jobs" else "run_id") != paired_key:
+                    raise ValueError(f"scheduler store {family} 内外键不一致")
+                combined[family][paired_key] = row
+        counts[family] = len(combined[family])
+        if counts[family] != len(original.get(family, {})) * scale:
+            raise ValueError(f"scheduler store {family} 未达到扩容倍数")
+    old_edges = sum(run.get("job_id") in original["jobs"] for run in original["runs"].values())
+    edges = sum(run.get("job_id") in combined["jobs"] for run in combined["runs"].values())
+    if edges != old_edges * scale:
+        raise ValueError("scheduler store 的 run→job 关系未按原始匹配率扩容")
+    _write_json(target, combined)
+    return counts | {"run_job_edges": edges}
+
+
+def _receipt_ref(target: Path, row: dict) -> int:
+    request = row.get("request_id")
+    turn = row.get("target_turn_id")
+    if not isinstance(request, str) or not request:
+        return 0
+    if target.stem != request:
+        raise ValueError("input receipt 文件名与 request_id 不一致")
+    if not isinstance(turn, str) or not turn:
+        return 0
+    turn_key = hashlib.sha256(turn.encode()).hexdigest()
+    request_key = hashlib.sha256(request.encode()).hexdigest()
+    _write_json(target.parent / "by_turn" / turn_key / f"{request_key}.json", {
+        "schema_version": "gateway_input_turn_ref.v1",
+        "request_id": request,
+        "target_turn_id": turn,
+        "client_message_id": row.get("client_message_id", ""),
+    })
+    return 1
+
+
+def _receipt(row: dict):
+    if row.get("schema_version") == "gateway_input_receipt.v1" and row.get("disposition") in {"pending", "queued"}:
+        row["disposition"] = "active_turn"
+    if row.get("state") in {"pending", "active_pending", "queued"}:
+        row["state"] = "terminal_unknown"
+    request = row.get("prepared_request")
+    if isinstance(request, dict) and request:
+        # 回执重写后仍按网关合同计算稳定载荷摘要。
+        keys = (
+            "id", "request_id", "kind", "goal", "metadata", "source", "user_id", "conversation", "system_task",
+            "inject", "prompt_files", "input_media", "save", "include_prompt", "resume_context", "client_capabilities",
+        )
+        payload = {key: request[key] for key in keys if key in request}
+        data = json.dumps(payload, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
+        row["prepared_payload_digest"] = hashlib.sha256(data.encode()).hexdigest()
+    return row
+
+
+def _scale_json(source: Path, target: Path, family: str, replica: int, remap: Remap, *, portable: bool):
+    try:
+        original = json.loads(source.read_bytes())
+    except (UnicodeError, ValueError):
+        if family in {"input_receipts", "responses"}:
+            raise ValueError(f"网关 {family} 有无效 JSON，无法构造可查找历史") from None
+        with open_dir(source.parent) as fd:
+            clone_regular(fd, source.name, target, portable=portable)
+        return 0
+    value = remap.document(original, replica, historical=family in {"conversations", "tasks", "runs"})
+    if family == "input_receipts" and isinstance(value, dict):
+        _receipt(value)
+    if family == "responses" and isinstance(value, dict):
+        if isinstance(value.get("request_id"), str) and value["request_id"] != target.stem:
+            raise ValueError("response 文件名与 request_id 不一致")
+    _write_json(target, value)
+    return _receipt_ref(target, value) if family == "input_receipts" and isinstance(value, dict) else 0
+
+
+def _scale_jsonl(source: Path, target: Path, replicas, remap: Remap, *, historical: bool):
+    target.parent.mkdir(parents=True, exist_ok=True)
+    rows = 0
+    preserved_bad = 0
+    with target.open("xb") as output:
+        for replica in replicas:
+            with source.open("rb") as input_file:
+                for line in input_file:
+                    try:
+                        row = json.loads(line)
+                    except (UnicodeError, ValueError):
+                        encoded = line.rstrip(b"\r\n")
+                        preserved_bad += 1
+                    else:
+                        row = remap.document(row, replica, historical=historical)
+                        encoded = json.dumps(row, ensure_ascii=False, separators=(",", ":")).encode()
+                    output.write(encoded + b"\n")
+                    rows += 1
+    return rows, preserved_bad
+
+
+def tree_size(base: Path):
+    files = 0
+    logical = 0
+    allocated = 0
+    for current, dirs, names in os.walk(base, followlinks=False):
+        for directory in dirs:
+            if (Path(current) / directory).is_symlink():
+                raise ValueError("结果目录中存在符号链接")
+        for name in names:
+            path = Path(current) / name
+            if path.is_symlink() or not path.is_file():
+                raise ValueError("结果存在非常规文件")
+            info = path.stat()
+            if info.st_nlink != 1:
+                raise ValueError("结果存在硬链接")
+            files += 1
+            logical += info.st_size
+            allocated += info.st_blocks * 512
+    return {"files": files, "logical_bytes": logical, "reported_blocks_bytes": allocated}
+
+
+def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, *, portable: bool):
+    target.mkdir(parents=True, exist_ok=True)
+    fields = {"jsonl_rows": 0, "preserved_invalid_jsonl_rows": 0, "derived_receipt_refs": 0}
+    fields["segmented_transcripts"] = 0
+    fields["cold_transcript_rows"] = 0
+    fields["cold_transcript_segments"] = 0
+    generated_transcript_files = 0
+    produced_files = 0
+    for current, dirs, names in os.walk(base):
+        folder = Path(current)
+        if family == "conversations" and folder == base / "messages":
+            if "archive" in dirs:
+                dirs.remove("archive")
+            manifests = {entry for entry in names if entry.endswith(".manifest.json")}
+            for filename in sorted(manifests):
+                hot = folder / (filename.removesuffix(".manifest.json") + ".jsonl")
+                if not hot.is_file():
+                    raise ValueError("会话冷热清单缺失活动文件")
+                for replica in range(scale):
+                    output = target / "messages" / remap.file_name(hot.name, replica)
+                    result = scale_segmented_transcript(hot, output, replica, remap)
+                    if result is None:
+                        # 未提交的 prepared 轮转由旧活动文件完整代表。
+                        rows, bad = _scale_jsonl(hot, output, (replica,), remap, historical=True)
+                        fields["jsonl_rows"] += rows
+                        fields["preserved_invalid_jsonl_rows"] += bad
+                    else:
+                        fields["segmented_transcripts"] += 1
+                        fields["cold_transcript_rows"] += result["cold_rows"]
+                        fields["cold_transcript_segments"] += result["segments"]
+                        fields["jsonl_rows"] += result["cold_rows"] + result["hot_rows"]
+                        generated_transcript_files += 1 + tree_size(output.parent / "archive" / output.stem)["files"]
+                    produced_files += 1
+            names = [name for name in names if name not in manifests
+                     and (not name.endswith(".jsonl") or name.removesuffix(".jsonl") + ".manifest.json" not in manifests)]
+        for name in sorted(names):
+            source = folder / name
+            parts = source.relative_to(base).parts
+            if family == "scheduler" and parts == ("store.json",):
+                fields["scheduler_store"] = _schedule_store(source, target / name, scale, remap)
+                produced_files += 1
+                continue
+            same_series = (family in {"events-daily", "event-log"}
+                           or family == "scheduler" and parts == ("history.jsonl",))
+            shared = family == "tool-blobs" or (
+                family == "conversations" and parts in {("channel_bindings.json",), ("user_latest_threads.json",)}
+            )
+            series = [(parts, range(scale))] if same_series else [(parts, (0,))] if shared else [
+                (remap.file_parts(family, parts, replica), (replica,)) for replica in range(scale)
+            ]
+            for target_parts, replicas in series:
+                output = target.joinpath(*target_parts)
+                if name.endswith(".jsonl"):
+                    rows, bad = _scale_jsonl(
+                        source, output, replicas, remap, historical=family in {"scheduler", "conversations", "tasks", "runs"},
+                    )
+                    fields["jsonl_rows"] += rows
+                    fields["preserved_invalid_jsonl_rows"] += bad
+                elif name.endswith(".json"):
+                    fields["derived_receipt_refs"] += _scale_json(
+                        source, output, family, replicas[0], remap, portable=portable,
+                    )
+                else:
+                    with open_dir(source.parent) as fd:
+                        clone_regular(fd, name, output, portable=portable)
+                produced_files += 1
+    metrics = tree_size(target)
+    if metrics["files"] != produced_files + fields["derived_receipt_refs"] + generated_transcript_files:
+        raise ValueError(f"{family} 输出文件数与计划不一致")
+    return metrics | fields
