@@ -327,7 +327,8 @@ def test_concurrent_readers_never_observe_mixed_versions_while_writer_flips_two_
     live.register_live_config(config)
     live.refresh_live_switches(config)
     stop = threading.Event()
-    mixed, seen, errors = [], set(), []
+    observed = {True: threading.Event(), False: threading.Event()}
+    mixed, errors = [], []
 
     def reader():
         try:
@@ -336,31 +337,39 @@ def test_concurrent_readers_never_observe_mixed_versions_while_writer_flips_two_
                 provenance = config.config_sources
                 yaml_value = dict(provenance.applied)["enable_tools"]
                 guard_value = dict(provenance.guard_applied)["terminal_block_enabled"]
-                seen.add(yaml_value)
+                signal = observed[yaml_value]
+                if not signal.is_set():
+                    signal.set()
                 if yaml_value is not guard_value:
                     mixed.append((yaml_value, guard_value))
         except Exception as error:  # noqa: BLE001 - 读者异常也是失败证据
             errors.append(repr(error))
 
-    readers = [threading.Thread(target=reader, name=f"s42-mixed-{index}") for index in range(8)]
-    for thread in readers:
-        thread.start()
-    deadline = time.monotonic() + 1.5
-    revision = 1
-    while time.monotonic() < deadline:
-        revision += 1
-        value = revision % 2 == 0
-        # 两个相关来源成对翻转；进程内写入口持刷新锁，期间任何刷新都看不到半写状态。
+    def publish_pair(value, revision):
+        # 两个相关来源成对翻转；持刷新锁期间，读取方不会看到半写状态。
         with live.live_config_write_scope((path, policy_path)):
             _write(path, f"enable_tools: {str(value).lower()}\n", recent=True)
             time.sleep(0.002)
             _write(policy_path, _guard_text(value, revision), recent=True)
-        time.sleep(0.001)
-    stop.set()
+
+    readers = [threading.Thread(target=reader, name=f"s42-mixed-{index}") for index in range(8)]
     for thread in readers:
-        thread.join(10)
+        thread.start()
+    try:
+        assert observed[True].wait(10), "读者必须观察到初始版本"
+        publish_pair(False, 2)
+        assert observed[False].wait(10), "读者必须观察到已提交的第二个版本"
+        deadline = time.monotonic() + 1.5
+        revision = 2
+        while time.monotonic() < deadline:
+            revision += 1
+            publish_pair(revision % 2 != 0, revision)
+            time.sleep(0.001)
+    finally:
+        stop.set()
+        for thread in readers:
+            thread.join(10)
     assert errors == []
-    assert seen == {True, False}, "读者必须真正看到过两种版本"
     assert mixed == [], f"读者看到了混合版本：{mixed[:5]}（共 {len(mixed)} 次）"
 
 
