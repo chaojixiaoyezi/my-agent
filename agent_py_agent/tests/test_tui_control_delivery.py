@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from dataclasses import replace
 from queue import Queue
 from types import SimpleNamespace
 
@@ -70,6 +71,102 @@ def test_control_outbox_persists_before_transport_and_rejects_identity_drift(tmp
                 expected_turn_id="turn-a",
             )
         )
+
+
+def _thread_bound_model():
+    return TuiControlOperationEntry(
+        "pending-model", "/model profile-a", "model",
+        model_payload={"profile_id": "profile-a", "expected_revision": 0, "expected_thread_id": "thread-a"},
+    )
+
+
+def _check_1203_model_payload(row):
+    # b08b41e85 的 from_dict 对嵌套 model_payload 使用严格白名单。
+    data = row.get("model_payload")
+    if data is not None and (
+        not isinstance(data, dict) or set(data) - {"profile_id", "expected_revision"}
+        or row["command_kind"] != "model" or row["command_text"] != f"/model {data.get('profile_id')}"
+        or not isinstance(data.get("profile_id"), str)
+    ):
+        raise ValueError("TUI model selection input is invalid")
+
+
+def test_thread_bound_outbox_survives_1203_stop_rewrite_and_replays_exact_input(tmp_path):
+    sent = []
+
+    def submit(entry):
+        sent.append(entry)
+        return ConversationControlResult(entry.command_kind, True, "done", control_state="completed")
+
+    reconciler = _reconciler(tmp_path, submit=submit, status=lambda _: pytest.fail("unexpected GET"))
+    legacy_model = TuiControlOperationEntry(
+        "legacy-model", "/model profile-b", "model",
+        model_payload={"profile_id": "profile-b", "expected_revision": 1},
+    )
+    reconciler.enqueue(legacy_model)
+    model = _thread_bound_model()
+    reconciler.enqueue(model)
+    with pytest.raises(ValueError, match="selection input"):
+        _check_1203_model_payload(model.to_dict())
+
+    original = json.loads(reconciler.path.read_text())
+    assert original["schema_version"] == "tui_control_operation_outbox.v1"
+    assert set(original["entries"]) == {legacy_model.message_id}
+    for row in original["entries"].values():
+        _check_1203_model_payload(row)
+
+    # 模拟 1203 读取 v1 后入队 /stop，再完成该行并重写 v1。
+    stop = TuiControlOperationEntry("rollback-stop", "/stop", "stop", expected_turn_id="turn-a")
+    original["entries"][stop.message_id] = stop.to_dict()
+    reconciler.path.write_text(json.dumps(original))
+    rolled_back = json.loads(reconciler.path.read_text())
+    for row in rolled_back["entries"].values():
+        _check_1203_model_payload(row)
+    submit(TuiControlOperationEntry.from_dict(rolled_back["entries"].pop(stop.message_id)))
+    reconciler.path.write_text(json.dumps(rolled_back))
+
+    restarted = _reconciler(tmp_path, submit=submit, status=lambda _: pytest.fail("unexpected GET"))
+    pending = restarted._read_entries()
+    assert set(pending) == {legacy_model.message_id, model.message_id}
+    restarted._reconcile_one(pending[model.message_id])
+    assert sent == [stop, replace(model, sequence=2)]
+    assert restarted.path.read_text() == json.dumps(rolled_back)
+
+
+def test_polluted_outbox_resumes_migration_after_v1_write_error(tmp_path, monkeypatch):
+    model = replace(_thread_bound_model(), sequence=5, operation_id="original-operation", attempts=3)
+    stop = TuiControlOperationEntry("old-stop", "/stop", "stop")
+    original = {"schema_version": "tui_control_operation_outbox.v1", "entries": {
+        entry.message_id: entry.to_dict() for entry in (model, stop)
+    }}
+    path = tmp_path / "control-outbox.json"
+    path.write_text(json.dumps(original))
+    errors = []
+    writer = TuiControlOperationReconciler._write_outbox
+
+    def fail_legacy_write(destination, schema, entries, *, durability=""):
+        if destination == path:
+            raise OSError("interrupted v1 rewrite")
+        writer(destination, schema, entries, durability=durability)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(TuiControlOperationReconciler, "_write_outbox", staticmethod(fail_legacy_write))
+        _reconciler(tmp_path, submit=None, status=None, callbacks=errors)
+    assert errors == [("error", "OSError")]
+    assert json.loads(path.read_text()) == original
+
+    polled = []
+
+    def status(operation_id):
+        polled.append(operation_id)
+        return ConversationControlResult("model", True, "done", control_state="completed")
+
+    restarted = _reconciler(tmp_path, submit=lambda _: pytest.fail("unexpected POST"), status=status)
+    assert restarted._read_entries() == {model.message_id: model, stop.message_id: stop}
+    assert set(json.loads(path.read_text())["entries"]) == {stop.message_id}
+    restarted._reconcile_one(model)
+    assert polled == [model.operation_id]
+    assert restarted._read_entries() == {stop.message_id: stop}
 
 
 def test_control_outbox_publishes_start_after_persist_and_before_dispatch(tmp_path) -> None:

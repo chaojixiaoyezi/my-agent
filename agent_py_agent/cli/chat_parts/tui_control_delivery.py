@@ -17,6 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ...agent.conversation.control_commands import ConversationControlResult
+from ...agent.gateway_parts.durable_commit import sync_moved_source
 from ...agent.gateway_parts.io import (
     locked_file_transition,
     read_json_file_report,
@@ -24,6 +25,7 @@ from ...agent.gateway_parts.io import (
 )
 
 _CONTROL_OUTBOX_SCHEMA = "tui_control_operation_outbox.v1"
+_THREAD_BOUND_OUTBOX_SCHEMA = "tui_thread_bound_control_outbox.v2"
 
 
 # LLM: One row freezes the exact command plus expected turn or manual-Compact target observed at
@@ -42,6 +44,10 @@ class TuiControlOperationEntry:
     expected_execution: dict | None = None
     sequence: int = 0
     model_payload: dict | None = None
+
+    @property
+    def thread_bound(self) -> bool:
+        return self.model_payload is not None and "expected_thread_id" in self.model_payload
 
     # LLM: Serialization is complete enough to replay the same POST or switch to read-only GET.
     # 函数用途: 把控制 outbox 行转换成持久 JSON 字典。
@@ -157,7 +163,7 @@ class TuiControlOperationReconciler:
             self.on_error(exc)
         for entry in restored.values():
             on_restore(entry)
-        if restored or self.path.exists():
+        if restored or self.path.exists() or self._thread_bound_path().exists():
             self._ensure_worker_started()
 
     # LLM: Persist-before-send and same-id comparison prevent a second command from borrowing a
@@ -173,6 +179,7 @@ class TuiControlOperationReconciler:
         ]
         | None = None,
     ) -> None:
+        entry = TuiControlOperationEntry.from_dict(entry.to_dict())
         callback_error: Exception | None = None
         with self._lock, locked_file_transition(self._transition_path()):
             entries = self._read_entries_locked()
@@ -183,7 +190,7 @@ class TuiControlOperationReconciler:
                 raise ValueError("TUI control message id was reused with different input")
             entries[entry.message_id] = existing or replace(entry,
                 sequence=max((row.sequence for row in entries.values()), default=0) + 1)
-            self._write_entries_locked(entries)
+            self._write_entries_locked(entries, thread_bound=entry.thread_bound)
             if on_persisted_before_dispatch is not None:
                 try:
                     on_persisted_before_dispatch(existing or entry)
@@ -362,8 +369,9 @@ class TuiControlOperationReconciler:
             callback_error = exc
         with self._lock, locked_file_transition(self._transition_path()):
             entries = self._read_entries_locked()
-            entries.pop(message_id, None)
-            self._write_entries_locked(entries)
+            removed = entries.pop(message_id, None)
+            if removed is not None:
+                self._write_entries_locked(entries, thread_bound=removed.thread_bound)
         if callback_error is not None:
             self.on_error(callback_error)
         return True
@@ -379,7 +387,7 @@ class TuiControlOperationReconciler:
             if _control_entry_identity(current) != _control_entry_identity(entry):
                 raise ValueError("TUI control outbox identity changed during retry")
             entries[entry.message_id] = entry
-            self._write_entries_locked(entries)
+            self._write_entries_locked(entries, thread_bound=entry.thread_bound)
 
     # LLM: All readers share the same cross-process transition as writers.
     # 函数用途: 读取当前会话全部有效控制 outbox 行。
@@ -391,14 +399,35 @@ class TuiControlOperationReconciler:
     # an explicit error and is never overwritten as a fresh outbox.
     # 函数用途: 在锁内读取并校验控制 outbox JSON。
     def _read_entries_locked(self) -> dict[str, TuiControlOperationEntry]:
-        report = read_json_file_report(self.path, context="tui.control_outbox.read")
+        legacy = self._read_outbox(self.path, _CONTROL_OUTBOX_SCHEMA)
+        bound = self._read_outbox(self._thread_bound_path(), _THREAD_BOUND_OUTBOX_SCHEMA)
+        if any(not entry.thread_bound for entry in bound.values()):
+            raise ValueError("TUI thread-bound outbox contains an unbound control")
+
+        migrated = {}
+        for message_id, entry in legacy.items():
+            if message_id in bound and (not entry.thread_bound or bound[message_id] != entry):
+                raise ValueError("TUI control outbox migration has conflicting rows")
+            if entry.thread_bound:
+                migrated[message_id] = entry
+        if migrated:
+            # 先保存原投递身份。若第二次写中断，下次读会核对两份完整记录再继续迁移。
+            bound.update(migrated)
+            self._write_outbox(self._thread_bound_path(), _THREAD_BOUND_OUTBOX_SCHEMA, bound, durability="state")
+            legacy = {key: value for key, value in legacy.items() if key not in migrated}
+            self._write_outbox(self.path, _CONTROL_OUTBOX_SCHEMA, legacy, durability="state")
+        return dict(sorted((legacy | bound).items()))
+
+    @staticmethod
+    def _read_outbox(path: Path, schema: str) -> dict[str, TuiControlOperationEntry]:
+        report = read_json_file_report(path, context="tui.control_outbox.read")
         if report.load_error is not None:
             raise RuntimeError("TUI control outbox is unreadable")
         if not report.payload:
-            if self.path.exists():
+            if path.exists():
                 raise RuntimeError("TUI control outbox is empty or invalid")
             return {}
-        if report.payload.get("schema_version") != _CONTROL_OUTBOX_SCHEMA:
+        if report.payload.get("schema_version") != schema:
             raise RuntimeError("TUI control outbox schema is invalid")
         rows = report.payload.get("entries")
         if not isinstance(rows, dict):
@@ -413,17 +442,38 @@ class TuiControlOperationReconciler:
             entries[entry.message_id] = entry
         return entries
 
-    # LLM: One atomic file is the canonical pending set for this session.
-    # 函数用途: 在锁内保存全部控制 outbox 行。
-    def _write_entries_locked(self, entries: dict[str, TuiControlOperationEntry]) -> None:
+    def _write_entries_locked(
+        self, entries: dict[str, TuiControlOperationEntry], *, thread_bound: bool
+    ) -> None:
+        # 1203 继续派发 v1。依赖线程前置条件的行等待支持该条件的客户端恢复。
+        if thread_bound:
+            path = self._thread_bound_path()
+            bound = {key: value for key, value in entries.items() if value.thread_bound}
+            if bound:
+                self._write_outbox(path, _THREAD_BOUND_OUTBOX_SCHEMA, bound, durability="state")
+            else:
+                path.unlink()
+                sync_moved_source(path)
+        else:
+            legacy = {key: value for key, value in entries.items() if not value.thread_bound}
+            self._write_outbox(self.path, _CONTROL_OUTBOX_SCHEMA, legacy)
+
+    @staticmethod
+    def _write_outbox(
+        path: Path, schema: str, entries: dict[str, TuiControlOperationEntry], *, durability: str = ""
+    ) -> None:
         write_json_file_atomic(
-            self.path,
+            path,
             {
-                "schema_version": _CONTROL_OUTBOX_SCHEMA,
+                "schema_version": schema,
                 "entries": {key: value.to_dict() for key, value in sorted(entries.items())},
                 "updated_at": time.time(),
             },
+            durability=durability,
         )
+
+    def _thread_bound_path(self) -> Path:
+        return self.path.with_suffix(".thread-bound.json")
 
     # LLM: Each session uses a colocated transition file; independent sessions never share locks.
     # 函数用途: 返回控制 outbox 的跨进程状态转换锁路径。
