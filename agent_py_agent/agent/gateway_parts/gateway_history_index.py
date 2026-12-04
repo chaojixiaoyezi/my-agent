@@ -22,13 +22,13 @@ from pathlib import Path
 from threading import Condition, Lock
 from weakref import WeakValueDictionary
 
+from ..common.host_path_safety import is_real_directory_within
 from ..common.json_io import (
     append_private_jsonl_records,
     locked_json_path,
     write_private_text_file_atomic,
 )
 from ..common.nofollow_fs import (
-    is_real_directory_within,
     open_directory_beneath,
     open_readonly_file_beneath,
     unlink_file_beneath,

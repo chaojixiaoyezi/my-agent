@@ -18,12 +18,13 @@ from pathlib import Path
 from typing import TYPE_CHECKING, Any
 
 from ..backends.bounded_call import BoundedCallExitUnconfirmedError
+from ..common.host_path_safety import is_real_directory_within
 from ..common.json_io import (
     locked_json_path,
     read_json_object_report,
     write_json_file_atomic_unlocked,
 )
-from ..common.nofollow_fs import NoFollowPathError, is_real_directory_within, open_directory_beneath
+from ..common.nofollow_fs import NoFollowPathError, open_directory_beneath
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..contracts.optimization_contracts import require_schema_generation
 from ..memory_store.candidate_index_repair import (

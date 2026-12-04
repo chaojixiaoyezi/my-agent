@@ -537,20 +537,6 @@ def _portable_binary_snapshot(root, parts, max_bytes, read_content, *, tail=Fals
     return BinaryFileSnapshot(content, observed, parents, changed_after)
 
 
-def is_real_directory_within(root: str | Path, directory: Path) -> bool:
-    """预检调用方提供的可信根和规范候选路径，逐级拒绝根下的符号链接。"""
-    current = Path(root)
-    try:
-        parts = directory.relative_to(current).parts
-    except ValueError:
-        return False
-    for part in parts:
-        current = current / part
-        if current.is_symlink():
-            return False
-    return directory.is_dir()
-
-
 # LLM: Validation probes may ask only whether a bounded regular file exists. Symlinks, hardlinks,
 # directories, traversal and unreadable components all return False without exposing host details.
 # 函数用途: 安全判断受信根内一条相对路径是否是单链接普通文件。
@@ -1368,7 +1354,6 @@ __all__ = [
     "read_text_beneath",
     "read_bytes_beneath",
     "read_tail_snapshot_beneath",
-    "is_real_directory_within",
     "regular_file_exists_beneath",
     "unlink_file_beneath",
     "write_text_atomic_beneath",

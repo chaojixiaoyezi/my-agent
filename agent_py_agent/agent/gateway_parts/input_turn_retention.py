@@ -10,9 +10,9 @@ from contextlib import ExitStack, contextmanager
 from pathlib import Path
 
 from ..common import json_io
+from ..common.host_path_safety import is_real_directory_within
 from ..common.nofollow_fs import (
     ensure_private_dir,
-    is_real_directory_within,
     open_directory_beneath,
     read_bytes_beneath,
     write_bytes_atomic_beneath,

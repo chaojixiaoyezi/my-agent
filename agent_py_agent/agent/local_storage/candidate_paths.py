@@ -2,7 +2,7 @@
 
 from pathlib import Path
 
-from ..common.nofollow_fs import is_real_directory_within
+from ..common.host_path_safety import is_real_directory_within
 
 
 def local_store_candidate_path_allowed(home: Path, path: Path) -> bool:

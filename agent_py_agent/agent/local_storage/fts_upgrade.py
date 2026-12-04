@@ -13,7 +13,7 @@ from pathlib import Path
 from threading import Lock
 from typing import Protocol
 
-from ..common.nofollow_fs import is_real_directory_within
+from ..common.host_path_safety import is_real_directory_within
 from ..io.sqlite_scope import sqlite_connection_scope
 from .candidate_paths import local_store_database_candidate_exists
 
