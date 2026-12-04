@@ -73,7 +73,7 @@ def test_event_jsonl_before_failed_db_commit_is_honest_partial(tmp_path, monkeyp
     assert json.loads(store.events_path.read_text().splitlines()[-1])["event_type"] == "record_upserted"
 
 
-@pytest.mark.parametrize("change", ["insert", "update", "delete", "body", "state"])
+@pytest.mark.parametrize("change", ["update", "delete", "body", "state"])
 def test_rebuild_cas_conflict_before_delete_event_or_pending_clear(tmp_path, monkeypatch, change, rebuild_budget):
     store = make_store(tmp_path)
     record = store.upsert_record(source_type="memory", source_id="old", title="旧记录", content="旧的检索正文")
@@ -92,9 +92,7 @@ def test_rebuild_cas_conflict_before_delete_event_or_pending_clear(tmp_path, mon
             replacement.replace(path)
         else:
             with sqlite3.connect(store.db_path) as conn:
-                if change == "insert":
-                    conn.execute("INSERT INTO records SELECT 'new',source_type,source_id,title,content_path,content_hash,content_preview,metadata_json,visibility,created_at,updated_at FROM records LIMIT 1")
-                elif change == "update":
+                if change == "update":
                     conn.execute("UPDATE records SET metadata_json=? WHERE id=?", ('{"changed":true}', record.id))
                 elif change == "delete":
                     conn.execute("DELETE FROM records WHERE id=?", (record.id,))
@@ -108,6 +106,39 @@ def test_rebuild_cas_conflict_before_delete_event_or_pending_clear(tmp_path, mon
     assert store.events_path.read_bytes() == before_events
     assert read_sql(store, "SELECT value FROM metadata WHERE key='records_fts_rebuild_pending'") == [("true",)]
     assert store._fts_needs_rebuild
+
+
+def test_rebuild_replays_insert_after_frozen_copy_bound(tmp_path, monkeypatch, rebuild_budget):
+    store = make_store(tmp_path)
+    original = store.upsert_record(source_type="memory", source_id="old", title="旧记录", content="旧的检索正文")
+    new_body = store._content_file("new")
+    new_body.parent.mkdir(parents=True, exist_ok=True)
+    new_body.write_bytes(store._content_file(original.id).read_bytes())
+    before_fts = read_sql(store, "SELECT * FROM records_fts")
+    before_events = store.events_path.read_bytes()
+    prepare = store._prepare_fts_rebuild
+
+    def prepare_then_insert():
+        snapshot = prepare()
+        with sqlite3.connect(store.db_path) as conn:
+            conn.execute(
+                "INSERT INTO records SELECT 'new',source_type,source_id,title,?,content_hash,"
+                "content_preview,metadata_json,visibility,created_at,updated_at FROM records WHERE id=?",
+                (store._stored_path(new_body), original.id),
+            )
+        assert read_sql(store, "SELECT * FROM records_fts") == before_fts
+        assert store.events_path.read_bytes() == before_events
+        assert read_sql(store, "SELECT value FROM metadata WHERE key='records_fts_rebuild_pending'") == [("true",)]
+        return snapshot
+
+    monkeypatch.setattr(store, "_prepare_fts_rebuild", prepare_then_insert)
+    assert store.rebuild_fts() == 2
+    assert read_sql(store, "SELECT id FROM records ORDER BY id") == sorted([("new",), (original.id,)])
+    assert read_sql(store, "SELECT id FROM records_fts WHERE records_fts MATCH '检索正文' ORDER BY id") == sorted([
+        ("new",), (original.id,),
+    ])
+    assert read_sql(store, "SELECT event_type FROM events ORDER BY seq") == [("record_upserted",), ("fts_rebuilt",)]
+    assert read_sql(store, "SELECT value FROM metadata WHERE key='records_fts_rebuild_pending'") == [("false",)]
 
 
 def test_rebuild_does_not_conflict_on_unrelated_event(tmp_path, monkeypatch, rebuild_budget):

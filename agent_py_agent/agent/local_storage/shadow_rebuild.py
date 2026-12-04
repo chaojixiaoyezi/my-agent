@@ -307,7 +307,9 @@ def _realign(conn, records, *, has_fts):
     schema._write_local_state(conn, schema._FTS_REBUILD_PENDING_KEY, "true")
     for name in (*_fts_capture_sql(), *_fts_retired_sql()):
         conn.execute(f"DROP TRIGGER IF EXISTS {name}")
-    for name in ("maintenance_fts_shadow", "maintenance_fts_retired", *_FTS_TABLES):
+    # 影子已从原库独立；旧在线任务的增量待办和核验证明也随其派生索引退役。
+    for name in ("maintenance_fts_shadow", "maintenance_fts_retired", "maintenance_fts_delta_pending",
+                 "maintenance_fts_verify_witness", *_FTS_TABLES):
         conn.execute(f"DROP TABLE IF EXISTS {name}")
     if has_fts:
         if schema._newer_fts_version(schema._read_local_state(conn, schema._FTS_SCHEMA_VERSION_KEY)):

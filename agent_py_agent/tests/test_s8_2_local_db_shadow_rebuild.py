@@ -428,3 +428,63 @@ def test_space_precheck_requires_live_data_percent_plus_reserve(legacy_store):
     exact = legacy_store.shadow_rebuild_to_incremental(prune_first=False, disk_free_fn=lambda _: required)
     assert exact["status"] == "switched", exact
     _assert_clean(legacy_store)
+
+
+@pytest.mark.parametrize("interrupt_switch", [False, True])
+def test_offline_realign_retires_only_candidate_fts_companions(legacy_store, interrupt_switch):
+    store = legacy_store
+    db = store.db_path
+    old_inode = db.stat().st_ino
+    store.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
+    for _ in range(20):
+        with closing(sqlite3.connect(db)) as conn:
+            in_verify = conn.execute(
+                "SELECT 1 FROM maintenance_fts_job WHERE phase='verify' AND verify_cursor IS NOT NULL"
+            ).fetchone()
+        if in_verify:
+            break
+        store.rebuild_fts_step(max_rows=1, max_ms=5000)
+    else:
+        pytest.fail("未能进入包含见证的在线核验阶段")
+
+    store.upsert_record(source_type="fixture", source_id="first", record_id="first",
+                        title="first", content="replayed original pending content")
+    companion_tables = ("maintenance_fts_job", "maintenance_fts_delta_pending", "maintenance_fts_verify_witness")
+
+    def snapshot(path):
+        with closing(sqlite3.connect(path.as_uri() + "?mode=ro", uri=True)) as conn:
+            rows = {table: conn.execute(f"SELECT * FROM {table} ORDER BY 1").fetchall() for table in companion_tables}
+            rows["metadata"] = conn.execute("SELECT * FROM metadata ORDER BY key").fetchall()
+            return rows
+
+    source_state = snapshot(db)
+    assert all(source_state[table] for table in companion_tables)
+    old_job_id = source_state["maintenance_fts_job"][0][1]
+
+    class SimulatedCrash(Exception):
+        pass
+
+    def crash_before_publish(phase):
+        if phase == "after_backup_before_replace":
+            raise SimulatedCrash
+
+    if interrupt_switch:
+        with pytest.raises(SimulatedCrash):
+            _run(store, phase_hook=crash_before_publish)
+        shadow, _ = rebuild._artifacts(db, rebuild._load(db))
+        shadow.unlink()
+        assert rebuild.recover_interrupted_shadow_rebuild(db)["outcome"] == "backup_restored"
+        assert db.stat().st_ino == old_inode
+        assert snapshot(db) == source_state
+        resumed = store.rebuild_fts_step(max_rows=1, max_ms=5000)
+        assert resumed["job_id"] == old_job_id and resumed["progressed"], resumed
+    else:
+        result = _run(store)
+        assert result["status"] == "switched", result
+        assert snapshot(Path(result["backup_path"])) == source_state
+        with closing(sqlite3.connect(db)) as conn:
+            assert conn.execute("SELECT name FROM sqlite_master WHERE name GLOB 'maintenance_fts_*'").fetchall() == []
+        restarted = store.rebuild_fts_step(max_rows=1, max_ms=5000, start_new=True)
+        assert restarted["job_id"] != old_job_id and restarted["progressed"], restarted
+    assert [result.id for result in store.search("replayed original")] == ["first"]
+    _assert_clean(store)
