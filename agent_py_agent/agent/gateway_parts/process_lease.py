@@ -51,17 +51,17 @@ def claim_process_lease(paths, identity) -> dict | None:
     return {"worker": "C", "generation": "", "mode": row["request_lease_mode"]}
 
 
-def process_lease_stale(paths, lease, identity, *, now: float, startup: bool, observations=None) -> bool:
+def process_lease_liveness(paths, lease, identity, *, now: float, startup: bool, observations=None) -> bool | None:
+    """判断进程租约存活、失效或证据不足。"""
     from .daemon_metadata import process_identity_is_live
 
     if not is_standalone_process_lease(lease) or not _same_identity(identity, identity):
-        return False
+        return None
     key = (paths.heartbeat, *(identity[k] for k in _IDENTITY_KEYS))
     if observations is not None and key in observations:
         return observations[key]
     # 心跳失读、陈旧或观察不到出生均不能证明活进程已丢失执行权。
-    stale = ((startup or not _matching_heartbeat(paths, identity, now))
-             and process_identity_is_live(identity) is False)
+    live = True if not startup and _matching_heartbeat(paths, identity, now) else process_identity_is_live(identity)
     if observations is not None:
-        observations[key] = stale
-    return stale
+        observations[key] = live
+    return live

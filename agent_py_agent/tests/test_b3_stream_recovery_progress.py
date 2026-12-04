@@ -13,6 +13,7 @@ from agent_py_agent.agent.gateway_parts import durable_commit, io, recovery
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
 from agent_py_agent.agent.gateway_parts.recovery_pending_index import RecoveryPendingIndex
+from agent_py_agent.agent.io.sqlite_pool import discard_budgeted_writer
 from agent_py_agent.cli import gateway_loops
 from agent_py_agent.cli.models import GatewayStartupRecovery
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth
@@ -277,6 +278,8 @@ def test_terminal_projection_discovers_legacy_row_after_index_deletion(paths, mo
     recovery._project_recovered_terminal_response(paths, canonical.stem, True)
     index = RecoveryPendingIndex(paths.root)
     assert index.page("terminal")[0][0] == canonical.stem
+    discard_budgeted_writer(index.path)
+    assert all(not index.path.with_name(index.path.name + suffix).exists() for suffix in ("-wal", "-shm"))
     index.path.unlink()
     now = time.monotonic()
     monkeypatch.setattr(time, "monotonic", lambda: now)
@@ -371,7 +374,8 @@ def test_startup_retries_exact_durability_confirmation_without_repeating_sync(pa
         scan.close()
     assert syncs == [(canonical, "terminal")]
     assert io.read_json_snapshot(marker).payload[token_key] == token
-    assert canonical.read_bytes() == original and not list(paths.inbox.glob("*.json"))
+    assert io.lookup_gateway_receipt_bytes(canonical, no_repair=True) == original
+    assert not list(paths.inbox.glob("*.json"))
 
 
 def test_canonical_permission_fault_is_reported_once_and_keeps_startup_hot_obligation(paths, monkeypatch):
@@ -419,7 +423,8 @@ def test_canonical_permission_fault_is_reported_once_and_keeps_startup_hot_oblig
     finally:
         scan.close()
     assert marker.is_file() and not claim.path.exists()
-    assert canonical.read_bytes() == original and not list(paths.inbox.glob("*.json"))
+    assert io.lookup_gateway_receipt_bytes(canonical, no_repair=True) == original
+    assert not list(paths.inbox.glob("*.json"))
 
 
 def test_unreadable_terminal_presence_can_never_requeue_the_original_attempt(paths, monkeypatch):

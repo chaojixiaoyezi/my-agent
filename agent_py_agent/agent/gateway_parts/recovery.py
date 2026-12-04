@@ -89,8 +89,8 @@ _CHUNK_COMPARE_BLOCK_BYTES = 64 * 1024
 _CHUNK_COMPARE_CACHE_MAX_COUNT = 128
 _CHUNK_COMPARE_GATE = threading.Lock()
 _CHUNK_COMPARE_PROGRESS: OrderedDict[tuple[Path, Path], tuple] = OrderedDict()
-# 终态页的后置预算只允许发表访问游标，不能补做业务结算。
-_TERMINAL_CURSOR_CHECKPOINT_SECONDS = 0.010
+# 终态片最后一次有界 IO 只允许发表游标或探查旧索引的一个主键。
+_TERMINAL_RECOVERY_FINAL_IO_SECONDS = 0.010
 # 退避仅为调度提示；精确版本仍由原待核索引持久保存。
 _TERMINAL_RETRY_CACHE_MAX_COUNT = 1024
 _TERMINAL_RETRY_GATE = threading.Lock()
@@ -126,6 +126,7 @@ class _RecoveryContext:
     process_lease_observations: dict | None = None
     wait_for_terminal_turn: bool = True
     projection_version: int | None = None
+    sealed_receipt_probe_seconds: float | None = None
 
 
 @dataclass(frozen=True)
@@ -385,7 +386,10 @@ def recover_gateway_processing_slice(
             start_gateway_terminal_packing(paths, deadline=deadline)
         except (OSError, ValueError, sqlite3.Error, DataCorruptionError) as exc:
             _report_gateway_side_effect_error("start_gateway_terminal_packing", "", exc)
-    context = replace(scan.recovery_context(context), process_lease_observations={}, wait_for_terminal_turn=False)
+    context = replace(
+        scan.recovery_context(context), process_lease_observations={}, wait_for_terminal_turn=False,
+        sealed_receipt_probe_seconds=min(slice_ms / 1000, _TERMINAL_RECOVERY_FINAL_IO_SECONDS),
+    )
     entries = scan.page(paths.processing, limit=limit, deadline=deadline, startup=context.startup)
     return _recover_processing_paths(paths, entries, context, deadline=deadline,
                                      retry=scan.retry if context.startup else None)
@@ -396,6 +400,10 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=N
     load_errors: list[dict] = []
     with coalesce_ready_notifications(paths.inbox):
         for request_path in entries:
+            if deadline is not None and time.monotonic() >= deadline:
+                if retry is not None:
+                    retry(request_path)
+                break
             summary["checked"] += 1
             try:
                 payload_report = read_json_file_report(
@@ -441,10 +449,10 @@ def _recover_processing_paths(paths, entries, context, *, deadline=None, retry=N
                 if deadline is not None and _retryable_recovery_io(exc):
                     if retry is not None:
                         retry(request_path)
-                        if time.monotonic() >= deadline:
-                            break
-                        continue
-                    load_errors.append(runtime_error_report(exc, context="gateway.recovery.processing"))
+                    if time.monotonic() >= deadline:
+                        break
+                    if retry is None:
+                        load_errors.append(runtime_error_report(exc, context="gateway.recovery.processing"))
                     continue
                 committed, report = _recovery_failure_observation(
                     paths, request_path, payload_report.payload, exc
@@ -503,7 +511,7 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
     require_standalone_request(payload)
     if payload.get("execution_attempt_id") != entry.attempt_id:
         return True
-    if _deferred_closeout_moot(paths, request_path, payload):
+    if _deferred_closeout_moot(paths, request_path, payload, context):
         return True
     action = _recover_one_processing_request(paths, request_path, context, report)
     return bool(action) or not request_path.exists()
@@ -511,16 +519,9 @@ def _recover_deferred_terminal_closeout(paths: GatewayPaths, entry, context: _Re
 
 # LLM: 与 _recover_one_processing_request 的分支条件同口径：没有已提交终态、也没有可结清的留存意图时，本条 due 只是旧提示。
 # 函数用途: 判断 processing 记录是否已没有可由定向收尾结清的内容。
-def _deferred_closeout_moot(paths: GatewayPaths, request_path: Path, payload: dict) -> bool:
-    if (gateway_terminal_exists(paths, request_path.name)
-            or payload.get("schema_version") == "gateway_terminal_request.v1"
-            or payload.get("capability_closeout") is not None):
-        return False
-    if payload.get("status") != "processing":
-        return True
-    from .terminal_closeout_intent import read_terminal_closeout
-
-    return read_terminal_closeout(paths, payload) is None
+def _deferred_closeout_moot(paths: GatewayPaths, request_path: Path, payload: dict, context: _RecoveryContext) -> bool:
+    terminal, intent, _ = _processing_recovery_evidence(paths, request_path, payload, context)
+    return not terminal and not intent
 
 
 def _ensure_recovery_dirs(paths: GatewayPaths) -> None:
@@ -570,12 +571,9 @@ def _recover_one_processing_request(
             f"gateway processing filename and payload id conflict: {request_id}"
         )
     validated_gateway_request_fingerprint(payload, request_id)
-    # 终态未知必须上报原恢复错误，不能落到 stale/pending 分支重新排队。
-    if (
-        _processing_terminal_exists(paths, request_path, payload)
-        or payload.get("schema_version") == "gateway_terminal_request.v1"
-        or payload.get("capability_closeout") is not None
-    ):
+    terminal, intent, lease_live = _processing_recovery_evidence(paths, request_path, payload, context)
+    check_io_deadline(gateway_cleanup_deadline())
+    if terminal:
         from .terminal_closeout_intent import reap_terminal_closeout, terminal_closeout_attempt
 
         with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
@@ -592,25 +590,22 @@ def _recover_one_processing_request(
             elif context.startup and not context.wait_for_terminal_turn and action == "":
                 raise BlockingIOError("原终态尚未完成启动对账")
             return action
-    if payload.get("status") == "processing":
-        from .terminal_closeout_intent import read_terminal_closeout
+    if intent:
+        from .terminal_closeout_intent import terminal_closeout_attempt
 
-        if read_terminal_closeout(paths, payload) is not None:
-            from .terminal_closeout_intent import terminal_closeout_attempt
-
-            with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
-                if not acquired:
-                    if context.startup and not context.wait_for_terminal_turn:
-                        raise BlockingIOError("原终态提交正在进行")
-                    return ""
-                action = _recover_and_release_actor(
-                    paths, request_path, payload, context, _recover_terminal_closeout,
-                    operation_scope=_processing_terminal_cleanup_scope,
-                )
-                if context.startup and not context.wait_for_terminal_turn and action == "":
-                    raise BlockingIOError("原终态意图尚未完成启动对账")
-                return action
-    if not _processing_request_stale(payload, request_path, context):
+        with terminal_closeout_attempt(paths, request_id, payload.get("execution_attempt_id")) as acquired:
+            if not acquired:
+                if context.startup and not context.wait_for_terminal_turn:
+                    raise BlockingIOError("原终态提交正在进行")
+                return ""
+            action = _recover_and_release_actor(
+                paths, request_path, payload, context, _recover_terminal_closeout,
+                operation_scope=_processing_terminal_cleanup_scope,
+            )
+            if context.startup and not context.wait_for_terminal_turn and action == "":
+                raise BlockingIOError("原终态意图尚未完成启动对账")
+            return action
+    if lease_live is not False:
         if context.startup and payload.get("status") == "processing" and "model_wait_closeout" in payload:
             try:
                 _model_wait_recovery_proof(payload)
@@ -624,6 +619,28 @@ def _recover_one_processing_request(
             return ""
         return _recover_and_release_actor(paths, request_path, payload, context, _finish_interrupted_queue_move)
     return _recover_and_release_actor(paths, request_path, payload, context, _settle_stale_processing)
+
+
+def _processing_recovery_evidence(paths, request_path, payload, context) -> tuple[bool, bool, bool | None]:
+    # 热终态和原终态意图先对账；冷索引未知仍须阻止无终态证据的回队。
+    if (
+        payload.get("schema_version") == "gateway_terminal_request.v1"
+        or payload.get("capability_closeout") is not None
+        or _processing_terminal_exists(paths, request_path, payload, include_sealed=False)
+    ):
+        return True, False, None
+    processing = payload.get("status") == "processing"
+    if processing:
+        from .terminal_closeout_intent import read_terminal_closeout
+
+        if read_terminal_closeout(paths, payload) is not None:
+            return False, True, None
+    lease_live = _processing_lease_liveness(payload, request_path, context)
+    if not (processing and lease_live is True) and _processing_terminal_exists(
+        paths, request_path, payload, probe_seconds=context.sealed_receipt_probe_seconds,
+    ):
+        return True, False, None
+    return False, False, lease_live
 
 
 def _processing_terminal_cleanup_scope():
@@ -1990,7 +2007,7 @@ def _checkpoint_terminal_visit(cursor_path: Path, state: _TerminalProjectionCurs
         _write_terminal_projection_cursor(cursor_path, state)
         return False
     try:
-        with gateway_request_deadline_scope(_TERMINAL_CURSOR_CHECKPOINT_SECONDS, cleanup=True):
+        with gateway_request_deadline_scope(_TERMINAL_RECOVERY_FINAL_IO_SECONDS, cleanup=True):
             _write_terminal_projection_cursor(cursor_path, state, blocking=False)
     except BlockingIOError:
         return True
@@ -2011,42 +2028,57 @@ def _processing_request_stale(
     *,
     verify_now: bool = False,
 ) -> bool:
+    return _processing_lease_liveness(payload, request_path, context, verify_now=verify_now) is False
+
+
+def _processing_lease_liveness(
+    payload: dict, request_path: Path, context: _RecoveryContext, *, verify_now: bool = False,
+) -> bool | None:
     from .lease_service import _gateway_root_for_processing_path, is_heartbeat_alive_for_request
 
     request_id = request_path.stem
-    lease_at = gateway_processing_lease_at(payload, request_path)
     effective_timeout = context.lease_stale_seconds if context.lease_stale_seconds is not None else context.timeout_seconds
     from .daemon_metadata import process_identity_is_live
 
+    attempt_id = payload.get("execution_attempt_id")
+    epoch = payload.get("lease_epoch")
+    owner = payload.get("lease_owner")
+    exact_attempt = (
+        isinstance(attempt_id, str) and bool(attempt_id.strip())
+        and isinstance(owner, str) and bool(owner.strip())
+        and type(epoch) is int and epoch > 0
+    )
     process_identity = payload.get("lease_process_identity")
     if "lease_process" in payload:
-        from .process_lease import process_lease_stale
+        from .process_lease import process_lease_liveness
 
-        return process_lease_stale(
+        live = process_lease_liveness(
             gateway_paths_from_root(_gateway_root_for_processing_path(request_path)), payload["lease_process"],
             process_identity, now=time.time() if verify_now else context.now, startup=context.startup,
             observations=None if verify_now else context.process_lease_observations,
         )
+        return None if live is True and not exact_attempt else live
     process_live = process_identity_is_live(process_identity)
     if context.startup and process_live is True:
-        return False
+        return True if exact_attempt else None
     if context.startup and process_live is False:
-        return True
+        return False
     if context.startup and not isinstance(process_identity, dict):
-        return True
-    return (
-        not lease_at
-        or (
-            context.now - lease_at >= effective_timeout
-            and not is_heartbeat_alive_for_request(
-                request_id,
-                execution_attempt_id=str(
-                    payload.get("execution_attempt_id") or ""
-                ).strip(),
-                lease_epoch=_gateway_lease_epoch(payload),
-            )
+        return False
+    lease_at = gateway_processing_lease_at(payload, request_path)
+    if not lease_at:
+        return False
+    if context.now - lease_at >= effective_timeout:
+        alive = is_heartbeat_alive_for_request(
+            request_id, execution_attempt_id=str(attempt_id or "").strip(), lease_epoch=_gateway_lease_epoch(payload),
         )
-    )
+        return (True if exact_attempt else None) if alive else False
+    if exact_attempt and any(
+        type(stamp) in (float, int) and context.now - effective_timeout < stamp <= context.now
+        for stamp in (payload.get("lease_heartbeat_at"), payload.get("lease_started_at"))
+    ):
+        return True
+    return None
 
 
 # LLM: Recovery decisions made before T are only hints. The winner must re-read the hot record
@@ -2866,12 +2898,15 @@ class _TerminalConfirmationDeferred(_TerminalConfirmationError, BlockingIOError)
     """暂时争用或预算到期，由原恢复车道按到期时间确认。"""
 
 
-def _processing_terminal_exists(paths, request_path, payload) -> bool:
+def _processing_terminal_exists(paths, request_path, payload, *, include_sealed=True, probe_seconds=None) -> bool:
     from .durable_commit import TERMINAL_COMMIT_TOKEN
 
     try:
-        return gateway_terminal_exists(paths, request_path.name)
+        return gateway_terminal_exists(paths, request_path.name, include_sealed=include_sealed, probe_seconds=probe_seconds)
     except (OSError, DataCorruptionError) as exc:
+        if probe_seconds is not None and _transient_read_failure(exc):
+            # 本拍结束是未观察到结论，保留本条给下轮，勿制造终态诊断。
+            check_io_deadline(gateway_cleanup_deadline())
         kind = _TerminalConfirmationDeferred if _transient_read_failure(exc) else _TerminalConfirmationError
         raise kind(
             paths.terminal / request_path.name, payload, payload.get(TERMINAL_COMMIT_TOKEN), "canonical_presence", exc,

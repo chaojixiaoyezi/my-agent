@@ -38,7 +38,7 @@ from ..common.nofollow_fs import (
 )
 from ..common.owner_write_errors import ToolWriteContextUnavailable
 from ..concurrency import DurableDaemonThreadPoolExecutor
-from ..contracts.optimization_contracts import require_schema_generation
+from ..contracts.optimization_contracts import StoreSchemaNewerError, require_schema_generation
 from ..io.bounded_directory import directory_generation, directory_page
 from ..runtime_errors import DataCorruptionError
 from ..settings.config import AgentConfig
@@ -669,6 +669,8 @@ def _read_receipt_manifest(paths):
     raw = read_bytes_beneath(paths.root, ('archive', 'receipts-manifest.json'),
                              max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
     manifest = json.loads(raw) if raw is not None else {}
+    if not isinstance(manifest, dict):
+        raise DataCorruptionError('gateway_archive_manifest_shape_invalid')
     if manifest:
         require_schema_generation(manifest)
     return manifest
@@ -1036,6 +1038,7 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None):
     parts = Path(relative).parts
     if not parts or any(part in ('..', '.') for part in parts) or Path(relative).is_absolute():
         raise ValueError('invalid_gateway_receipt_path')
+    check_io_deadline(deadline)
     manifest = paths.root / 'archive' / 'receipts-manifest.json'
     try:
         manifest_info = manifest.lstat()
@@ -1165,27 +1168,43 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline):
         os.close(directory)
 
 
-def sealed_receipt_exists(paths, relative: str) -> bool:
+def sealed_receipt_exists(paths, relative: str, *, probe_seconds: float | None = None) -> bool:
     """只核对现有定位器的主键，缺覆盖按原只读诊断上报。"""
     deadline = _receipt_read_deadline()
-    check_io_deadline(deadline)
+    # 先给旧定位器一次主键探针，避免新版分段读取大帧耗完本拍。
+    now = time.monotonic()
+    if probe_seconds is not None and deadline is not None:
+        legacy_deadline = max((now + deadline) / 2, now + probe_seconds)
+    else:
+        check_io_deadline(deadline)
+        legacy_deadline = (now + deadline) / 2 if deadline is not None else None
+    legacy_error = None
     try:
-        packed = _packed_terminal_bytes(paths, relative, deadline)
-    except (DataCorruptionError, FileNotFoundError):
-        if _sealed_receipt_row(paths, relative, deadline=deadline) is not None:
+        if _sealed_receipt_row(paths, relative, deadline=legacy_deadline) is not None:
             return True
-        raise
-    return packed is not None or _sealed_receipt_row(paths, relative, deadline=deadline) is not None
+    except (DataCorruptionError, OSError, StoreSchemaNewerError, ValueError) as exc:
+        legacy_error = exc
+    check_io_deadline(deadline)
+    if _packed_terminal_bytes(paths, relative, deadline) is not None:
+        return True
+    if legacy_error is not None:
+        raise legacy_error
+    return False
 
 
-# 函数用途: 原件优先判断终态存在；原件缺失时才查同一 Gateway 的封存索引。
-def gateway_terminal_exists(paths, name: str) -> bool:
-    check_io_deadline(_receipt_read_deadline())
+def gateway_terminal_exists(
+    paths, name: str, *, include_sealed: bool = True, probe_seconds: float | None = None,
+) -> bool:
+    """优先检查热终态；活领取的恢复扫描可以跳过封存索引。"""
+    if include_sealed and probe_seconds is None:
+        check_io_deadline(_receipt_read_deadline())
     canonical = paths.terminal / name
     try:
         info = canonical.lstat()
     except FileNotFoundError:
-        return sealed_receipt_exists(paths, str(canonical.relative_to(paths.root)))
+        return include_sealed and sealed_receipt_exists(
+            paths, str(canonical.relative_to(paths.root)), probe_seconds=probe_seconds,
+        )
     if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
         raise DataCorruptionError("规范终态存在性要求原单链接普通文件")
     return True

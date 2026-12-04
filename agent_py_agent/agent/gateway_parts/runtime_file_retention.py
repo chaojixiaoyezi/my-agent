@@ -17,6 +17,7 @@ from collections import OrderedDict
 from collections.abc import Callable
 from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from datetime import datetime, timezone
+from io import DEFAULT_BUFFER_SIZE
 from pathlib import Path
 
 from ..common.json_io import (
@@ -858,8 +859,9 @@ def start_gateway_terminal_packing(paths, *, deadline):
             db.execute("INSERT OR IGNORE INTO policy VALUES(1,?,?)", ("day", _DEFAULT_BYTES))
 
 
-def _decode(frame):
+def _decode(frame, *, deadline=None):
     record = json.loads(frame)
+    check_io_deadline(deadline)
     if (not isinstance(record, dict) or record.get("schema_version") != "gateway_terminal_segment.v1"
             or not frame.startswith((_COMMIT_PREFIX + b"0,", _COMMIT_PREFIX + b"1,"))):
         raise ValueError("invalid_gateway_segment_schema")
@@ -867,15 +869,17 @@ def _decode(frame):
     directory, name = relative.rsplit("/", 1)
     _key(directory, name)
     raw = base64.b64decode(record["body"], validate=True)
+    check_io_deadline(deadline)
     packed = record["packed_at"]
     if (not frame.endswith(b"\n") or len(raw) > _MAX_BODY or type(packed) not in (int, float)
             or not math.isfinite(packed) or type(record["is_legacy"]) is not bool
             or hashlib.sha256(raw).hexdigest() != record["sha256"]):
         raise ValueError("invalid_gateway_segment_record")
+    check_io_deadline(deadline)
     return record, raw
 
 
-def _read_row(paths, row, relative, *, stamp_only=False):
+def _read_row(paths, row, relative, *, stamp_only=False, deadline=None):
     segment, offset, length, digest, original, packed, legacy = row
     if (not isinstance(segment, str) or not _SEGMENT.fullmatch(segment) or original != relative
             or type(offset) is not int or offset < 0 or type(length) is not int or not 0 < length <= _MAX_FRAME):
@@ -888,9 +892,19 @@ def _read_row(paths, row, relative, *, stamp_only=False):
         if os.fstat(fd).st_nlink != 1:
             raise DataCorruptionError("gateway_terminal_segment_multiple_links")
         source.seek(offset)
-        frame = source.read(length)
+        if deadline is None:
+            frame = source.read(length)
+        else:
+            frame = bytearray()
+            while len(frame) < length:
+                check_io_deadline(deadline)
+                block = source.read1(min(DEFAULT_BUFFER_SIZE, length - len(frame)))
+                if not block:
+                    break
+                frame.extend(block)
+    check_io_deadline(deadline)
     try:
-        record, raw = _decode(frame)
+        record, raw = _decode(frame, deadline=deadline)
         if (len(frame) != length or record["sha256"] != digest or record["original_relpath"] != relative
                 or record["packed_at"] != packed or record["is_legacy"] != legacy):
             raise ValueError("gateway_terminal_segment_locator_mismatch")
@@ -908,7 +922,7 @@ def lookup_gateway_terminal_segment(paths, directory, name, *, deadline=None, st
     with _segment_index(paths, deadline=deadline) as db:
         row = db.execute(_ROW, (directory, name)).fetchone() if db is not None else None
     check_io_deadline(deadline)
-    return _read_row(paths, row, relative, stamp_only=stamp_only) if row is not None else None
+    return _read_row(paths, row, relative, stamp_only=stamp_only, deadline=deadline) if row is not None else None
 
 
 def _append(paths, bucket, tail, frame, max_bytes):
