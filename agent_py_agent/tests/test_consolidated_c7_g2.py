@@ -1878,7 +1878,7 @@ def test_magic_mismatch_refuses_before_any_bundle_mutation(portable_build_case):
     magic = bytes([importlib.util.MAGIC_NUMBER[0] ^ 0xFF]) + importlib.util.MAGIC_NUMBER[1:]
     bootstrap = ("import importlib.util, sys; "
                  f"importlib.util.MAGIC_NUMBER = {magic!r}; exec(sys.argv[1])")
-    case.python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -c {shlex.quote(bootstrap)} "$3"\n')
+    case.python.write_text(f'#!/bin/sh\nexec {shlex.quote(sys.executable)} -I -B -c {shlex.quote(bootstrap)} "$4"\n')
     before = _file_snapshot(case.root)
     with pytest.raises(ValueError, match="MAGIC_NUMBER") as error:
         build.main()
@@ -1893,9 +1893,13 @@ def test_magic_mismatch_refuses_before_any_bundle_mutation(portable_build_case):
 def test_invalid_magic_probe_cannot_publish(portable_build_case, magic):
     case = portable_build_case
     version = ".".join(map(str, sys.version_info[:3]))
-    case.python.write_text(f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(version)} {shlex.quote(magic)} -\n")
+    abi = "t" if sysconfig.get_config_var("Py_GIL_DISABLED") else "-"
+    gil_enabled = sys._is_gil_enabled()
+    case.python.write_text(
+        f"#!/bin/sh\nprintf '%s\\n' {shlex.quote(version)} {shlex.quote(magic)} {abi} {gil_enabled}\n"
+    )
     before = _file_snapshot(case.root)
-    with pytest.raises(ValueError):
+    with pytest.raises(ValueError, match="MAGIC_NUMBER"):
         build.main()
     assert _file_snapshot(case.root) == before
     assert not case.output.exists()
