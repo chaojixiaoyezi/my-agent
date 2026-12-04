@@ -409,6 +409,8 @@ def test_gateway_controller_waits_for_ready_rotates_owners_and_idles_after_a_qui
     from agent_py_agent.cli import gateway_loops
 
     owners = [tmp_path / "a", tmp_path / "b"]
+    for owner in owners:
+        owner.mkdir()
     pages = {None: (owners[0], "a"), "a": (owners[1], "b"), "b": (None, None)}
 
     def discover(owners_dir, *, limit, after_cursor):
@@ -441,11 +443,10 @@ def test_gateway_controller_waits_for_ready_rotates_owners_and_idles_after_a_qui
     stop.set()
     controller.run(stop)  # never ready: returns without touching any owner
     assert calls == []
-    results = [controller.tick() for _ in range(20)]
-    # owner a: two working slices, then four idle slices (one per domain) before the cursor moves on
-    assert calls[:6] == [str(owners[0])] * 6 and calls[6:10] == [str(owners[1])] * 4
-    # tick 11 closes the first pass (it had progress); ticks 12-19 are a quiet pass; tick 20 reports idle
-    assert results[10] is True and results[:19].count(False) == 0 and results[19] is False
+    results = [controller.tick() for _ in range(18)]
+    # 每个 owner 一轮只取四个域的片，有进展也消耗该 owner 的轮转机会。
+    assert calls == ([str(owners[0])] * 4 + [str(owners[1])] * 4) * 2
+    assert results == [True] * 17 + [False]
     config.storage_migration_cpu_budget_percent = 0
     assert gateway_loops._start_storage_migration_loop(SimpleNamespace(cold_start_ready_event=ready), stop) is None
 
@@ -640,6 +641,8 @@ def test_gateway_controller_counts_only_sealed_progress_and_survives_slice_failu
     from agent_py_agent.cli import gateway_loops
 
     owners = [tmp_path / "a", tmp_path / "b"]
+    for owner in owners:
+        owner.mkdir()
     pages = {None: (owners[0], "a"), "a": (owners[1], "b"), "b": (None, None)}
 
     def discover(owners_dir, *, limit, after_cursor):
@@ -818,12 +821,13 @@ def test_gateway_runner_survives_a_discovery_error_and_keeps_stepping(tmp_path, 
     from agent_py_agent.cli import gateway_loops
 
     owner = tmp_path / "a"
+    owner.mkdir()
     discovered, slices, printed = [], [], []
     stepped = threading.Event()
 
     def discover(owners_dir, *, limit, after_cursor):
         discovered.append(after_cursor)
-        if len(discovered) == 2:
+        if len(discovered) == 1:
             raise OSError(errno.EIO, "owner directory read failed")
         if after_cursor is None:
             return OwnerHomeDiscoveryPage(targets=(OwnerHomeDiscoveryTarget(identity="a", home_dir=owner),),
@@ -857,7 +861,7 @@ def test_gateway_runner_survives_a_discovery_error_and_keeps_stepping(tmp_path, 
         stop.set()
         thread.join(5.0)
     assert not thread.is_alive()
-    assert len(discovered) >= 3 and slices[:2] == [str(owner)] * 2
+    assert discovered[:2] == [None, None] and slices[:2] == [str(owner)] * 2
     assert printed == ["gateway_storage_migration.tick"]
     errors = gateway_loops.loop_health.snapshot()["loop_error_counts"].get("storage-migration", 0)
     assert errors == errors_before + 1
@@ -959,6 +963,7 @@ def test_gateway_runner_serves_its_base_owner_before_discovered_owners(tmp_path,
     base = tmp_path / "owners" / "local" / "main"
     base.mkdir(parents=True)
     other = tmp_path / "owners" / "providers" / "feishu" / "groups" / "g"
+    other.mkdir(parents=True)
     pages = {None: (other, "g"), "g": (None, None)}
 
     def discover(owners_dir, *, limit, after_cursor):
@@ -984,11 +989,10 @@ def test_gateway_runner_serves_its_base_owner_before_discovered_owners(tmp_path,
                                                                       owner_home_dir=base))
     monkeypatch.setattr(gateway_loops, "_gateway_agent_from_context", lambda context: agent)
     controller = gateway_loops._GatewayStorageMigrationController(SimpleNamespace(cold_start_ready_event=None))
-    results = [controller.tick() for _ in range(20)]
-    # pass 1: the base owner seals, idles four slices, then the discovered owner does the same; the pass had progress
-    assert calls[:10] == [str(base)] * 5 + [str(other)] * 5 and results[:11] == [True] * 11
-    # pass 2 starts again at the base owner; with nothing left anywhere the pass ends idle
-    assert calls[10:] == [str(base)] * 4 + [str(other)] * 4 and results[11:] == [True] * 8 + [False]
+    results = [controller.tick() for _ in range(18)]
+    # 一轮长度与封存数量无关，本机和发现的 owner 依次获得各自轮次。
+    assert calls == ([str(base)] * 4 + [str(other)] * 4) * 2
+    assert results == [True] * 17 + [False]
 
 
 # LLM: Fable 每条命令一个进程：CLI 维护每次都在新解释器里跑一次。安静片的轮转游标与追平基准原先只在进程里，清单游标
@@ -1239,3 +1243,210 @@ def test_held_foreground_marker_lets_every_domain_advance_in_full_slices(tmp_pat
         #   two slices (1.3 MB) seal one segment and the tail another; the small JSONL lines fit one segment
         expected = [40, 200] if domain == "runtime" else [240]
         assert (domain, entry["state"], rows) == (domain, "verified", expected)
+
+
+def _legacy_pack_context(tmp_path, config):
+    from threading import Event
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.cli.models import GatewayRunContext
+
+    owners = tmp_path / "owners"
+    base = owners / "local/main"
+    base.mkdir(parents=True)
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    paths.terminal.mkdir(parents=True)
+    agent = SimpleNamespace(config=config, home_paths=SimpleNamespace(owners_dir=owners, owner_home_dir=base))
+    context = GatewayRunContext(agent=agent, paths=paths, config_path=tmp_path / "agent.yaml")
+    object.__setattr__(context, "cold_start_ready_event", Event())
+    return context, owners, base
+
+
+def _make_legacy_pack_roots(home):
+    for relative in ("compact/evidence", "data/tool_operation_results", "data/telemetry/task_calls"):
+        (home / relative).mkdir(parents=True)
+
+
+def test_gateway_pack_round_robin_retains_preparing_cursor_and_busy_base_cannot_starve_scoped(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.cli import gateway_loops
+
+    context, owners, base = _legacy_pack_context(tmp_path, AgentConfig(cold_segment_max_bytes=8192))
+    _make_legacy_pack_roots(base)
+    scoped = [owners / "providers/feishu/users" / f"ou-{index:03d}" for index in range(130)]
+    for home in scoped:
+        _make_legacy_pack_roots(home)
+    calls, empty_cursors = [], []
+    discover = gateway_loops.discover_owner_home_page
+
+    def observe_page(*args, **kwargs):
+        page = discover(*args, **kwargs)
+        if not page.targets:
+            empty_cursors.append((kwargs["after_cursor"], page.next_cursor))
+        return page
+
+    def old_slice(owner, *, max_rows, max_bytes, slice_seconds, cpu_budget, cold_segment_period, cold_segment_max_bytes):
+        calls.append(("archive", owner))
+        return {"rows": 1}  # 每次都忙，本地也必须把车道交给末尾的 owner。
+
+    def pack(kind, source, options, *, still_idle):
+        assert still_idle() and options["period"] == "day" and options["max_bytes"] == 8192
+        calls.append((kind, source))
+        return {"packed": 1, "unlinked": 0, "complete": True}
+
+    monkeypatch.setattr(gateway_loops, "discover_owner_home_page", observe_page)
+    monkeypatch.setattr(sm, "run_storage_migration_slice", old_slice)
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", pack)
+    context.cold_start_ready_event.set()
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    turn_length = len(sm.DOMAIN_ORDER) + 3
+    for _ in range((len(scoped) + 1) * turn_length + 8):
+        controller.tick()
+        if ("task_calls", scoped[-1]) in calls:
+            break
+    else:
+        pytest.fail("末尾 scoped owner 未取得合包轮次")
+
+    assert (None, ("", "", "")) in empty_cursors
+    assert [kind for kind, source in calls if source == base or source == base / "compact"] == [
+        *["archive"] * len(sm.DOMAIN_ORDER), "compact_evidence", "tool_result_blobs", "task_calls",
+    ]
+    assert [source for kind, source in calls if kind == "task_calls"] == [base, *scoped]
+    assert [(kind, source) for kind, source in calls if kind == "gateway_terminal"] == [
+        ("gateway_terminal", context.paths),
+    ]
+
+
+def test_gateway_legacy_packing_requires_ready_and_reloads_grace_without_overriding_zero_segment_size(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings.config import load_config
+    from agent_py_agent.agent.settings.live_switches import live_config_write_scope
+    from agent_py_agent.cli import gateway_loops
+
+    path = tmp_path / "agent.yaml"
+    settings = "cold_segment_period: week\ncold_segment_max_bytes: 0\nretention_scan_slice_entries: 9\n"
+    path.write_text(settings + "legacy_segment_unlink_grace_days: 7\n", encoding="utf-8")
+    context, _, base = _legacy_pack_context(tmp_path, load_config(path))
+    _make_legacy_pack_roots(base)
+    calls = []
+
+    def pack(kind, source, options, *, still_idle):
+        calls.append((kind, source, options))
+        return {"complete": True}
+
+    def quiet_archive(*_args, **_kwargs):
+        return {}
+
+    monkeypatch.setattr(sm, "run_storage_migration_slice", quiet_archive)
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", pack)
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    assert controller.tick()
+    assert not calls
+    context.cold_start_ready_event.set()
+    assert controller.tick()
+    assert calls == [
+        ("gateway_terminal", context.paths, {
+            "period": "week", "max_entries": 9, "max_ms": 75, "unlink_grace_seconds": 7 * 86400,
+        }),
+    ]
+
+    with live_config_write_scope([path]):
+        path.write_text(settings + "legacy_segment_unlink_grace_days: 0\n", encoding="utf-8")
+    for _ in range(len(sm.DOMAIN_ORDER) + 1):
+        controller.tick()
+        if len(calls) > 1:
+            break
+    assert calls[1:] == [
+        ("compact_evidence", base / "compact", {
+            "period": "week", "max_entries": 9, "max_ms": 75, "unlink_grace_seconds": 0,
+        }),
+    ]
+
+
+def test_gateway_legacy_pack_waits_for_idle_without_stalling_archive_and_pays_cpu_debt(tmp_path, monkeypatch):
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.cli import gateway_loops
+
+    context, _, base = _legacy_pack_context(tmp_path, AgentConfig(
+        storage_migration_cpu_budget_percent=25, retention_scan_slice_entries=16,
+    ))
+    context.cold_start_ready_event.set()
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    call_options, archive_calls = [], []
+    clocks = {"wall": 100.0, "cpu": 0.0}
+
+    def archive(owner, **options):
+        archive_calls.append((owner, sm.foreground_active()))
+        return {"rows": 1}
+
+    def pack(kind, source, options, *, still_idle):
+        call_options.append((kind, source, options))
+        clocks["wall"] += 0.05
+        clocks["cpu"] += 0.04
+        return {"packed": 1, "complete": False}
+
+    monkeypatch.setattr(sm, "run_storage_migration_slice", archive)
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", pack)
+    monkeypatch.setattr(gateway_loops, "_thread_time", lambda: clocks["cpu"])
+    monkeypatch.setattr(gateway_loops, "time", SimpleNamespace(monotonic=lambda: clocks["wall"]))
+    with sm.foreground_activity():
+        assert controller.tick()
+        assert not call_options and archive_calls == [(base, True)]
+    clocks["wall"] += controller._idle_seconds
+    assert controller.tick()
+
+    assert call_options[0][0:2] == ("gateway_terminal", context.paths)
+    assert call_options[0][2]["max_entries"] == 16
+    assert controller._pack_pause == pytest.approx(0.11)
+
+
+def test_gateway_pack_abandons_retired_owner_without_recreating_directories(tmp_path, monkeypatch):
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.cli import gateway_loops
+
+    context, owners, base = _legacy_pack_context(tmp_path, AgentConfig())
+    context.paths.terminal.rmdir()
+    scoped = owners / "providers/feishu/users/ou-still-present"
+    scoped.mkdir(parents=True)
+    calls = []
+
+    def archive(owner, **options):
+        calls.append(owner)
+        return {"rows": 1}
+
+    monkeypatch.setattr(sm, "run_storage_migration_slice", archive)
+    context.cold_start_ready_event.set()
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    assert controller.tick() and calls == [base]
+    base.rmdir()
+    assert controller.tick() and calls == [base]
+    assert controller.tick() and calls == [base, scoped]
+    assert not base.exists()
+    assert not context.paths.receipt_archive.exists()
+
+
+def test_gateway_legacy_pack_paces_scan_continuation_and_exposes_single_fault(tmp_path, monkeypatch, caplog):
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.cli import gateway_loops
+
+    context, _, base = _legacy_pack_context(tmp_path, AgentConfig())
+    controller = gateway_loops._GatewayStorageMigrationController(context)
+    receipts = iter([
+        {"scanned": 0, "complete": False},
+        {"scanned": 2, "complete": False},
+        {"scanned": 2, "complete": False, "error": {
+            "code": "TOOL_RESULT_PACK_INDEX_UNAVAILABLE", "reason": "/private/fixture",
+        }},
+    ])
+    monkeypatch.setattr(gateway_loops, "_compact_legacy_slice", lambda *args, **kwargs: next(receipts))
+
+    assert controller._pack_slice("tool_result_blobs", base) is False
+    assert controller._end_pass() is False
+    assert controller._pack_slice("tool_result_blobs", base) is True
+    assert controller._end_pass() is True and controller._pack_pause >= 0.075
+    assert controller._pack_slice("tool_result_blobs", base) is False
+    assert controller._end_pass() is False
+    assert "TOOL_RESULT_PACK_INDEX_UNAVAILABLE" in caplog.text
+    assert "/private/fixture" not in caplog.text

@@ -2841,11 +2841,52 @@ def _start_storage_migration_loop(
 _STORAGE_MIGRATION_SITE = _LoopSite("storage-migration", "gateway_storage_migration.tick", "storage-migration")
 
 
-# LLM: 每轮先推进 Gateway 自己的基础 owner（local/main：owner 发现只列 provider 与其他 local 用户、跳过 main，
-#   维护控制器同样单独照顾它），再按发现游标逐个推进；否则基础 owner 永远没有清单，运行库保留期门一直关着。
-# 类用途: READY 后按 owner 轮转推进存储迁移；某 owner 四域都无新工作才换下一个，整轮空闲按维护间隔等待。
+# 各域的持久游标由其索引维护，Gateway 仅调度一个有界片，不接管归档写权限。
+_OWNER_LEGACY_PACK_KINDS = ("compact_evidence", "tool_result_blobs", "task_calls")
+
+
+def _legacy_owner_pack_target(kind: str, owner: Path) -> tuple[Path, Path]:
+    if kind == "compact_evidence":
+        root = owner / "compact"  # OwnerHomeResult.compact_dir 的规范位置。
+        return root / "evidence", root
+    if kind == "tool_result_blobs":
+        from ..agent.runtime_db.tool_result_blobs import tool_result_blob_root
+
+        return tool_result_blob_root(owner), owner
+    from ..agent.observability.telemetry_ledger import PARTS
+
+    return owner.joinpath(*PARTS, "task_calls"), owner
+
+
+def _compact_legacy_slice(kind, source, options, *, still_idle):
+    if kind == "compact_evidence":
+        from ..agent.conversation.compact_evidence_segments import (
+            compact_legacy_compact_evidence_slice,
+        )
+
+        pack = compact_legacy_compact_evidence_slice
+    elif kind == "tool_result_blobs":
+        from ..agent.runtime_db.tool_result_segments import compact_legacy_tool_result_blobs_slice
+
+        pack = compact_legacy_tool_result_blobs_slice
+    elif kind == "task_calls":
+        from ..agent.observability.task_call_retention import compact_legacy_task_calls_slice
+
+        pack = compact_legacy_task_calls_slice
+    elif kind == "gateway_terminal":
+        from ..agent.gateway_parts.gateway_terminal_segments import (
+            compact_legacy_gateway_terminal_slice,
+        )
+
+        pack = compact_legacy_gateway_terminal_slice
+    else:
+        raise ValueError(f"unknown legacy segment lane: {kind}")
+    return pack(source, **options) if still_idle() else None
+
+
 class _GatewayStorageMigrationController:
-    # 函数用途: 绑定 owner 根目录、READY 事件与沿用维护分片预算的片参数。
+    """READY 后在同一车道推进 owner 归档、老文件合包及 Gateway 自身终态。"""
+
     def __init__(self, context: GatewayRunContext) -> None:
         from ..agent.user_space.storage_migration import storage_migration_slice_budget
 
@@ -2857,19 +2898,25 @@ class _GatewayStorageMigrationController:
         self._base_home = Path(base_home) if base_home is not None else None
         self._on_base = self._base_home is not None
         self._ready_event = getattr(context, "cold_start_ready_event", None)
-        # 与 CLI 维护入口同源的片预算；份额为 0 时为 None，线程不启动。
+        paths = getattr(context, "paths", None)
+        self._pack_paths = paths if isinstance(context, GatewayRunContext) and isinstance(paths, GatewayPaths) else None
         self._budget = storage_migration_slice_budget(config)
         self.cpu_budget = self._budget["cpu_budget"] if self._budget else 0.0
         self._idle_seconds = max(1.0, float(getattr(config, "owner_maintenance_scan_interval_seconds", 60.0) or 60.0))
         self._cursor: OwnerWakeCursor | None = None
-        self._owner_idle_slices = 0
+        self._owner = None
+        self._owner_pass_end = False
+        self._owner_slot = 0
+        self._owner_yielded = False
         self._pass_progress = False
+        self._pass_scan_progress = False
+        self._pack_pause = 0.0
+        self._host_next_at = 0.0
+        self._host_started_in_pass = False
+        self._host_pending = False
+        self._host_before_owner = False
         self._agent = agent
 
-    # LLM: owner 发现与推进都在守卫内：任何异常（含 owner 目录发现的 OSError）计入 loop_health、限流打印，按
-    #   max(空闲间隔, 退避) 等一拍后继续；线程只随 stop_event 退出，否则一次发现失败就让迁移线程永久消失，
-    #   保留期门（无清单即覆盖为 0）再也等不到推进者。
-    # 函数用途: 等 READY 后循环推进，直到停止事件置位。
     def run(self, stop_event: threading.Event) -> None:
         while self._ready_event is not None and not self._ready_event.is_set():
             if stop_event.wait(0.2):
@@ -2898,57 +2945,160 @@ class _GatewayStorageMigrationController:
                 stop_event.wait(_wait_after_loop_error(backoff, self._idle_seconds))
                 continue
             backoff.record_success()
-            if not progressed:
-                stop_event.wait(self._idle_seconds)
+            delay = self._pack_pause if progressed else max(self._pack_pause, self._idle_seconds)
+            if delay:
+                stop_event.wait(delay)
 
-    # LLM: 返回 False 表示完整一轮 owner 都没有封存进展；单个 owner 出错只记一次并换下一个，不拖住其他 owner。
-    #   只有真正封存了行或段（或退役了冷段）才算进展：受阻于未定行(零行且未完成)、零行让步、域出错都计空闲，免得原地空转、饿死其他 owner。
-    # 函数用途: 推进当前 owner 的一片迁移并维护 owner 游标。
     def tick(self) -> bool:
-        from ..agent.user_space.storage_migration import DOMAIN_ORDER, run_storage_migration_slice
+        from ..agent.user_space.storage_migration import (
+            DOMAIN_ORDER,
+            run_storage_migration_slice,
+        )
 
-        page = None
-        if self._on_base and self._base_home is not None and self._base_home.is_dir():
-            home = self._base_home
-        else:
-            self._on_base = False
-            page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._cursor)
-            if not page.targets:
-                return self._end_pass()
-            home = page.targets[0].home_dir
-        try:
-            receipt = run_storage_migration_slice(home, **self._budget)
-        except Exception as exc:
-            # 清单不可读/不可写等 owner 级故障：记一次并换下一个 owner；任何异常都不让迁移线程退出。
-            _print_gateway_loop_error("gateway_storage_migration.slice", "storage-migration", exc)
-            receipt = {}
-            self._owner_idle_slices = len(DOMAIN_ORDER)
-        if receipt.get("reason") == "foreground":
-            # 本片在域入口前让给前台：不计空闲也不计进展；下一片必跑入口（不会连停两片）。
-            return True
-        # 冷运行段退役（retired）同样算进展：留在本 owner 继续下一片，到期段按片预算尽快退完。
-        worked = bool(receipt.get("rows") or receipt.get("segments") or receipt.get("retired"))
-        if worked:
-            self._owner_idle_slices = 0
-            self._pass_progress = True
-            return True
-        self._owner_idle_slices += 1
-        if self._owner_idle_slices >= len(DOMAIN_ORDER):
-            self._owner_idle_slices = 0
-            if page is None:
-                # 基础 owner 本轮已无工作：接着推进发现的 owner。
-                self._on_base = False
+        self._pack_pause = 0.0
+        if self._budget is None:
+            return False
+        pack_ready = self._pack_paths is not None and self._ready_event is not None and self._ready_event.is_set()
+        if pack_ready and not self._host_before_owner and self._host_due():
+            if self._host_pack_turn():
                 return True
-            self._cursor = page.next_cursor
-            if page.next_cursor is None:
-                return self._end_pass()
+        self._host_before_owner = False
+        if self._owner is None:
+            if self._on_base and self._base_home is not None and self._base_home.is_dir():
+                self._owner = self._base_home
+                self._on_base = False
+            else:
+                self._on_base = False
+                page = discover_owner_home_page(self.owners_dir, limit=1, after_cursor=self._cursor)
+                self._cursor = page.next_cursor
+                if not page.targets:
+                    if self._cursor is not None:
+                        # 冷起投影准备页可能为空但还有下一页，要保住它的续点。
+                        self._pack_pause = self._budget["slice_seconds"]
+                        return True
+                    return self._end_pass()
+                self._owner = Path(page.targets[0].home_dir)
+                self._owner_pass_end = self._cursor is None
+        if not self._pack_source_present(self._owner):
+            # 轮转期间被回收的 owner 不得由迁移锁入口重建。
+            return self._finish_owner()
+
+        archive_turns = len(DOMAIN_ORDER)
+        if self._owner_slot < archive_turns:
+            try:
+                receipt = run_storage_migration_slice(self._owner, **self._budget)
+            except Exception as exc:
+                _print_gateway_loop_error("gateway_storage_migration.slice", "storage-migration", exc)
+                receipt = {}
+                self._owner_slot = archive_turns - 1
+            if receipt.get("reason") == "foreground" and not self._owner_yielded:
+                self._owner_yielded = True
+                return True
+            self._pass_progress |= bool(receipt.get("rows") or receipt.get("segments") or receipt.get("retired"))
+        elif pack_ready:
+            kind = _OWNER_LEGACY_PACK_KINDS[self._owner_slot - archive_turns]
+            directory, source = _legacy_owner_pack_target(kind, self._owner)
+            if self._pack_source_present(directory):
+                self._pack_slice(kind, source)
+
+        self._owner_yielded = False
+        self._owner_slot += 1
+        if self._owner_slot >= archive_turns + (len(_OWNER_LEGACY_PACK_KINDS) if pack_ready else 0):
+            return self._finish_owner()
         return True
 
-    # 函数用途: 结束一整轮（基础 owner 与发现的 owner）：游标归零、下一轮先回到基础 owner，返回本轮是否有封存进展。
+    def _finish_owner(self) -> bool:
+        self._owner = None
+        self._owner_slot = 0
+        self._owner_yielded = False
+        return self._end_pass() if self._owner_pass_end else True
+
+    def _host_due(self) -> bool:
+        return time.monotonic() >= self._host_next_at or (self._host_pending and not self._host_started_in_pass)
+
+    def _host_pack_turn(self) -> bool:
+        paths = self._pack_paths
+        if not (self._pack_source_present(paths.terminal) or self._pack_source_present(paths.root / "input_receipts")):
+            self._finish_host_turn(pending=False)
+            return False
+        result = self._pack_slice("gateway_terminal", paths)
+        self._finish_host_turn(pending=bool(result))
+        return result is not None
+
+    def _finish_host_turn(self, *, pending: bool) -> None:
+        self._host_pending = pending
+        self._host_started_in_pass = True
+        self._host_before_owner = True
+        self._host_next_at = time.monotonic() + self._idle_seconds
+
+    @staticmethod
+    def _pack_source_present(directory: Path) -> bool:
+        return directory.is_dir() and not directory.is_symlink()
+
+    def _pack_slice(self, kind, source) -> bool | None:
+        from ..agent.settings.live_switches import refresh_live_switches
+        from ..agent.user_space.storage_migration import idle_foreground_window
+
+        # 合包入口可能在单个对象内持有共享索引锁和同步写文件，因此只在安静窗口进入。
+        still_idle = idle_foreground_window()
+        if still_idle is None:
+            return None
+        wall, cpu = time.monotonic(), _thread_time()
+        try:
+            config = self._agent.config
+            refresh_live_switches(config)
+            grace_days = config.legacy_segment_unlink_grace_days
+            if type(grace_days) is not int or grace_days < 0:
+                raise ValueError("legacy_segment_unlink_grace_days 必须是非负整数")
+            options = {
+                "max_entries": self._budget["max_rows"],
+                "max_ms": round(self._budget["slice_seconds"] * 1000),
+                "unlink_grace_seconds": grace_days * 86400,
+            }
+            if period := self._budget["cold_segment_period"]:
+                options["period"] = period
+            segment_max = self._budget["cold_segment_max_bytes"]
+            if segment_max:
+                options["max_bytes"] = segment_max
+            if not still_idle():
+                return None
+            receipt = _compact_legacy_slice(kind, source, options, still_idle=still_idle)
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_storage_migration.legacy_pack", kind, exc)
+            return False
+        finally:
+            self._pack_pause = max(0.0, (_thread_time() - cpu) / self.cpu_budget - (time.monotonic() - wall))
+
+        if receipt is None:
+            return None
+        errors = receipt.get("errors")
+        failure = receipt.get("error")
+        if errors or failure:
+            # 回执可能带相对路径。这里只报告各域已经归类的失败原因。
+            reasons = tuple(errors) if isinstance(errors, dict) else tuple(
+                row.get("reason") for row in errors or () if isinstance(row, dict) and row.get("reason")
+            )
+            code = failure.get("code") if isinstance(failure, dict) else failure
+            logging.getLogger(__name__).warning(
+                "STORAGE_LEGACY_PACK_ERRORS domain=%s error_code=%s reasons=%s", kind, code, reasons,
+            )
+        packed_or_unlinked = bool(receipt.get("packed") or receipt.get("unlinked"))
+        scanned = receipt.get("scanned_entries") or receipt.get("scanned") or receipt.get("visited")
+        partial_scan = receipt.get("complete") is False and bool(scanned) and not (errors or failure)
+        self._pass_progress |= packed_or_unlinked
+        self._pass_scan_progress |= partial_scan
+        return receipt.get("complete") is False and (packed_or_unlinked or partial_scan)
+
     def _end_pass(self) -> bool:
         self._cursor = None
         self._on_base = self._base_home is not None
-        progressed, self._pass_progress = self._pass_progress, False
+        self._owner_pass_end = False
+        self._host_started_in_pass = False
+        progressed = self._pass_progress or self._pass_scan_progress
+        if self._pass_scan_progress and not self._pass_progress:
+            # 仅检查项有继续点，按一个片间隔接续，避免反复遇到保护记录时空转。
+            self._pack_pause = max(self._pack_pause, self._budget["slice_seconds"])
+        self._pass_progress = self._pass_scan_progress = False
         return progressed
 
 
