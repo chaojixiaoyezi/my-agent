@@ -48,38 +48,59 @@ class GatewayObservationServices:
         context = resolve_read_context(authorized)
         store = self.resources.store_for(context)
         if kind == "thread":
-            try:
-                self.conversation.require_thread(store, identifier, authorized, context)
-                return True
-            except HostAPIError as error:
-                if error.status == 404:
-                    return False
-                raise
+            return self._thread_allowed(authorized, context, store, identifier)
+        return self._authorized_task(authorized, context, store, identifier) is not None
+
+    def _thread_allowed(self, authorized, context, store, identifier):
+        try:
+            self.conversation.require_thread(store, identifier, authorized, context)
+            return True
+        except HostAPIError as error:
+            if error.status == 404:
+                return False
+            raise
+
+    def _authorized_task(self, authorized, context, store, identifier):
         task, error = store.tasks.load_report(identifier)
         if error:
             raise HostAPIError("STORE_UNAVAILABLE", 503)
-        if task is None or not self.allows(authorized, "thread", task.thread_id):
-            return False
+        if task is None or not self._thread_allowed(authorized, context, store, task.thread_id):
+            return None
+        # 旧任务只在原线程记录中存 owner。若任务也带宿主来源，则来源须与该线程及 owner 一致。
+        owner_id = context.owner_home.owner_id
+        actor = task.host_channel_actor
+        if actor is not None and (not isinstance(actor, dict) or actor.get("owner_id") != owner_id):
+            return None
+        origin = task.host_user_origin
+        if origin is not None and (
+            not isinstance(origin, dict)
+            or (origin.get("owner_id"), origin.get("thread_id"), origin.get("task_id"))
+            != (owner_id, task.thread_id, identifier)
+        ):
+            return None
         scope = authorized.binding.grant["tasks"]
         if identifier in scope["explicit_ids"]:
-            return True
+            return task, None
         if scope["created_by_installation"]:
+            installation_ref = authorized.binding.installation_ref
             goals, error = store.goals.list_report(task.thread_id)
             if error:
                 raise HostAPIError("STORE_UNAVAILABLE", 503)
-            if any(goal.task_id == identifier and goal.metadata.get("plugin_origin", {}).get("installation_ref")
-                   == authorized.binding.installation_ref for goal in goals):
-                return True
+            for goal in goals:
+                origin = goal.metadata.get("plugin_origin")
+                if (goal.task_id == identifier and goal.thread_id == task.thread_id
+                        and isinstance(origin, dict) and origin.get("installation_ref") == installation_ref):
+                    return task, installation_ref
             from .requests import read_request_facts
             try:
-                read_request_facts(self.resources.paths_for(context), identifier, expected_owner=context.identity,
-                                   installation_ref=authorized.binding.installation_ref)
-                return True
+                facts = read_request_facts(self.resources.paths_for(context), identifier, expected_owner=context.identity,
+                                           installation_ref=installation_ref)
+                if facts["thread_id"] == task.thread_id:
+                    return task, installation_ref
             except HostAPIError as error:
-                if error.code in {"RESOURCE_NOT_FOUND", "INVALID_SCHEMA"}:
-                    return False
-                raise
-        return False
+                if error.code not in {"RESOURCE_NOT_FOUND", "INVALID_SCHEMA"}:
+                    raise
+        return None
 
     # LLM: MAC绑定完整安装/owner/action/filter及原集合快照；原数据变化明确过期，不拼接新旧页。
     # 函数用途: 生成D1闭合分页视图。
@@ -138,24 +159,32 @@ class GatewayObservationServices:
     # LLM: 只从已授权原task_path读取注册账，路径为空/跨owner不能当制品根；不扫描整个owner。
     # 函数用途: 给D2提供经过原TaskLink和线程授权的准确业务根。
     def task_scopes(self, authorized, context):
+        if context != resolve_read_context(authorized):
+            raise HostAPIError("CAPABILITY_DENIED", 403)
         store = self.resources.store_for(context)
         threads, errors = store.threads.list_report(limit=0)
         if errors:
             raise HostAPIError("STORE_UNAVAILABLE", 503)
         scopes = []
         for thread in threads:
-            if not self.allows(authorized, "thread", thread.thread_id):
+            if not self._thread_allowed(authorized, context, store, thread.thread_id):
                 continue
             tasks, errors = store.tasks.list_report(thread.thread_id)
             if errors:
                 raise HostAPIError("STORE_UNAVAILABLE", 503)
-            for task in tasks:
-                if not task.task_path or not self.allows(authorized, "task", task.task_id):
+            for candidate in tasks:
+                if not candidate.task_path:
+                    continue
+                proof = self._authorized_task(authorized, context, store, candidate.task_id)
+                if proof is None:
+                    continue
+                task, installation_ref = proof
+                if task.thread_id != thread.thread_id or not task.task_path:
                     continue
                 root = Path(task.task_path)
                 if not root.is_absolute() or not root.is_relative_to(context.owner_home.home_dir):
                     raise HostAPIError("RESOURCE_NOT_FOUND", 404)
-                scopes.append(ArtifactTaskScope(context.identity, task.task_id, root, (root,)))
+                scopes.append(ArtifactTaskScope(context.identity, task.task_id, root, (root,), installation_ref))
         return scopes
 
 

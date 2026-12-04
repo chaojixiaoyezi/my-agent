@@ -1,4 +1,4 @@
-# LLM: D2只读正式JSONL，复用原版本物化；不构造Agent/JsonlMemory/索引，不读取候选、lesson或语义服务。
+# LLM: D2只读正式记忆，复用冷热代次、永久墓碑与版本物化；不构造Agent/JsonlMemory/索引，不读取候选、lesson或语义服务。
 # 模块用途: 提供正式记忆词法查询，并为D2两类观察提供授权末核、有界分页和纯内存MAC游标。
 from __future__ import annotations
 
@@ -12,8 +12,23 @@ import secrets
 import time
 from pathlib import Path
 
-from ..common.nofollow_fs import read_bytes_beneath
-from ..memory_store.jsonl import _materialize_memory_events, _memory_record_from_obj
+from ..common.nofollow_fs import (
+    inspect_file_snapshot_beneath,
+    read_bytes_beneath,
+    read_bytes_snapshot_beneath,
+)
+from ..memory_store._jsonl_maintenance import require_maintenance_event
+from ..memory_store.generation_manifest import (
+    GENERATION_SCHEMA,
+    MemoryGenerationStore,
+    _merge_access_stamp,
+)
+from ..memory_store.jsonl import (
+    _materialize_memory_events,
+    _memory_record_from_obj,
+    _tombstone_path,
+)
+from ..memory_store.operations import memory_content_hash
 from ..memory_store.recall import MemoryRecallScope, long_term_record_matches_scope
 from ..user_space.owner_resolver import OwnerHomeResult
 from . import contracts
@@ -172,37 +187,117 @@ def _memory_event(raw):
     if record.attributes is not None and not isinstance(record.attributes, dict):
         raise ValueError("attributes")
     attrs = record.attributes or {}
-    if not record.entry_id or len(record.entry_id.encode("utf-8")) > 128:
+    if len(record.entry_id.encode("utf-8")) > 128:
         raise ValueError("entry_id")
     if any(value is not None and not isinstance(value, str) for value in (raw.get("status"), attrs.get("status"))):
         raise ValueError("status")
     if any("confirmed" in fields and type(fields["confirmed"]) is not bool for fields in (raw, attrs)):
         raise ValueError("confirmed")
     for value in (record.expires_at, record.created_at, record.updated_at, record.last_accessed_at):
-        if type(value) not in {int, float} or not math.isfinite(value):
+        if value is not None and (type(value) not in {int, float} or not math.isfinite(value)):
             raise ValueError("timestamp")
     record.content.encode("utf-8")
-    # 不读取候选文件；误混入正式账的显式未确认标记也不能变成公开事实。
-    if raw.get("confirmed") is False or raw.get("status") in {"pending", "candidate", "unconfirmed", "rejected"}:
-        record.attributes = {**(record.attributes or {}), "confirmed": False}
     return record
 
 
-# LLM: 不调用会mkdir或touch的记忆仓库；坏账不得静默当成功空结果，也不泄露解析异常原文。
-# 函数用途: 有界读取正式事件并按原删除、版本及过期规则物化。
+def _snapshot_stamp(snapshot):
+    if snapshot is None:
+        return None
+    info = snapshot.stat
+    return snapshot.parents, info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, snapshot.changed_ns
+
+
+def _formal_events(store, root, read):
+    if root is None:
+        body = read(store.path) or b""
+        records = []
+        for line in body.split(b"\n"):
+            if not line.strip():
+                continue
+            payload = strict_json(line, OBSERVATION_STORE_MAX_BYTES)
+            if isinstance(payload, dict) and payload.get("schema_version") == GENERATION_SCHEMA:
+                raise ValueError("MEMORY_GENERATION_UNREADABLE")
+            records.append(_memory_event(payload))
+        return records
+
+    records, seen = [], set()
+    for segment in root["segments"]:
+        body = read(store.path.parent / segment["path"])
+        if body is None or hashlib.sha256(body).hexdigest() != segment["sha256"]:
+            raise ValueError("MEMORY_GENERATION_UNREADABLE")
+        rows = [line for line in body.split(b"\n") if line]
+        if len(rows) != segment["count"]:
+            raise ValueError("MEMORY_GENERATION_UNREADABLE")
+        access = store.segment_access(segment, read=read)
+        for line in rows:
+            payload = strict_json(line, OBSERVATION_STORE_MAX_BYTES)
+            _merge_access_stamp(payload, access)
+            record = _memory_event(payload)
+            require_maintenance_event(record)
+            if record.action not in {"add", "replace"} or record.entry_id in seen:
+                raise ValueError("MEMORY_GENERATION_UNREADABLE")
+            records.append(record)
+            seen.add(record.entry_id)
+    return records
+
+
 def _formal_records(context):
-    raw = _owner_bytes(context, context.owner_home.long_term_jsonl)
-    events, errors = [], []
-    for line in raw.split(b"\n"):
-        if not line.strip():
-            continue
+    home = context.owner_home
+    store = MemoryGenerationStore(home.long_term_jsonl)
+    remaining = OBSERVATION_STORE_MAX_BYTES
+    files = {}
+
+    # 清单、正文、访问增量和旧墓碑共用一次请求的 owner 锚点与字节预算。
+    def read(path):
+        nonlocal remaining
+        if path not in files:
+            path.relative_to(home.home_dir)
+            try:
+                snapshot = read_bytes_snapshot_beneath(
+                    home.root, path.relative_to(home.root).parts, max_bytes=remaining, require_dir_fd=True)
+            except FileNotFoundError:
+                snapshot = None
+            except (OSError, ValueError):
+                raise HostAPIError("STORE_UNAVAILABLE", 503) from None
+            body = snapshot.content if snapshot is not None else None
+            files[path] = body, _snapshot_stamp(snapshot)
+            remaining -= len(body or b"")
+        return files[path][0]
+
+    def inspect(path):
+        path.relative_to(home.home_dir)
         try:
-            events.append(_memory_event(strict_json(line, OBSERVATION_STORE_MAX_BYTES)))
-        except (HostAPIError, ValueError, TypeError, OverflowError):
-            errors = ["MEMORY_STORE_CORRUPT"]
-    if errors:
-        return [], hashlib.sha256(raw).hexdigest(), errors
-    return _materialize_memory_events(events), hashlib.sha256(raw).hexdigest(), errors
+            snapshot = inspect_file_snapshot_beneath(
+                home.root, path.relative_to(home.root).parts, require_dir_fd=True)
+        except FileNotFoundError:
+            snapshot = None
+        return _snapshot_stamp(snapshot)
+
+    try:
+        root = store.manifest(_read=read)
+        source = store.manifest_path if root is not None else store.path
+        records = _materialize_memory_events(_formal_events(store, root, read))
+        # SQLite 永久账走规范只读事务的点查。核固定叶身份，避免把整份删除历史装入内存。
+        legacy_tombstones = _tombstone_path(store.path)
+        index = store.tombstones.index.path
+        stamps = {path: inspect(path) for path in (index, legacy_tombstones)}
+        with store.tombstones.snapshot(_read=read) as barrier:
+            blocked = barrier.blocked((row.entry_id, memory_content_hash(row.content)) for row in records)
+        for path in (store.manifest_path, store.tombstones.path, legacy_tombstones, source):
+            if path in files:
+                stamps[path] = files[path][1]
+        if any(inspect(path) != stamp for path, stamp in stamps.items()):
+            raise HostAPIError("STORE_UNAVAILABLE", 503)
+        snapshot = hashlib.sha256(read(source) or b"").hexdigest()
+        return [row for row in records if row.entry_id not in blocked], snapshot, []
+    except HostAPIError as exc:
+        if exc.status == 503:
+            raise
+    except (ValueError, TypeError, OverflowError, AttributeError, KeyError, RecursionError):
+        pass
+    except OSError:
+        raise HostAPIError("STORE_UNAVAILABLE", 503) from None
+    return [], hashlib.sha256(b"").hexdigest(), ["MEMORY_STORE_CORRUPT"]
 
 
 # LLM: scope沿原个人/全局/已存在项目规则，动态范围只能来自已授权resource_scope，不能由query文字猜。
@@ -222,8 +317,11 @@ def _visible_memories(records, authorized):
 # 函数用途: 排除不允许经插件公开的记录。
 def _published(record) -> bool:
     attrs = record.attributes or {}
+    status_hidden = {"pending", "candidate", "unconfirmed", "rejected"}
+    extra = record._extra_fields
     return (attrs.get("confirmed") is not False and not attrs.get("secret")
-            and attrs.get("status") not in {"pending", "candidate", "unconfirmed", "rejected"})
+            and attrs.get("status") not in status_hidden
+            and extra.get("confirmed") is not False and extra.get("status") not in status_hidden)
 
 
 # LLM: 来源只投影opaque ID，不输出绝对路径、URL、候选正文或审核元信息。

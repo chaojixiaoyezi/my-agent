@@ -40,6 +40,7 @@ class ArtifactTaskScope:
     task_id: str
     workspace_root: Path
     read_roots: tuple[Path, ...]
+    created_by_installation_ref: str | None = None
 
 
 # LLM: 复用A0唯一closed schema，path/owner等未知或身份注入字段在任何领域IO前拒绝。
@@ -57,18 +58,22 @@ def _owner_path(path, home) -> Path:
     return path
 
 
-# LLM: task_ids只允许A已核的created-by-installation集合；explicit任务也必须由resolver再次核原任务/thread归属。
+# LLM: 安装来源来自宿主对具体任务的核验；显式任务也须经过同一任务和线程归属检查。
 # 函数用途: 对宿主返回的任务范围再次交集，拒绝跨owner和宽泛管理根。
 def _allowed_scopes(authorized, context, scopes):
     task_grant = authorized.binding.grant.get("tasks", {})
-    allowed = set(task_grant.get("explicit_ids", ()))
-    if task_grant.get("created_by_installation") is True:
-        allowed.update(authorized.resource_scope.get("task_ids", ()))
+    explicit_ids = set(task_grant.get("explicit_ids", ()))
     home = context.owner_home
     business = (home.tasks_dir, home.workspace_dir, home.artifacts_dir, home.runs_dir, home.home_dir / "audits")
     result = []
     for scope in scopes:
-        if not isinstance(scope, ArtifactTaskScope) or scope.owner != context.identity or scope.task_id not in allowed:
+        if not isinstance(scope, ArtifactTaskScope) or scope.owner != context.identity:
+            continue
+        if scope.task_id not in explicit_ids and not (
+            task_grant.get("created_by_installation") is True
+            and scope.created_by_installation_ref is not None
+            and scope.created_by_installation_ref == authorized.binding.installation_ref
+        ):
             continue
         root = _owner_path(scope.workspace_root, home)
         roots = tuple(_owner_path(path, home) for path in scope.read_roots)
@@ -76,7 +81,7 @@ def _allowed_scopes(authorized, context, scopes):
             raise HostAPIError("RESOURCE_NOT_FOUND", 404)
         if not roots or any(not any(path.is_relative_to(base) for base in business) for path in roots):
             raise HostAPIError("RESOURCE_NOT_FOUND", 404)
-        result.append(ArtifactTaskScope(scope.owner, scope.task_id, root, roots))
+        result.append(ArtifactTaskScope(scope.owner, scope.task_id, root, roots, scope.created_by_installation_ref))
     if len(result) > 100:
         raise HostAPIError("PAYLOAD_TOO_LARGE", 413)
     return result
