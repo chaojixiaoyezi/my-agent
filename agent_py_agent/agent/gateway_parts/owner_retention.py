@@ -1148,10 +1148,11 @@ def _read_sealed_receipt_row(paths, relative, row, *, deadline):
                 break
             encoded.extend(block)
         after = os.fstat(descriptor)
-        if (len(encoded) != length or after.st_nlink != 1
-                or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
+        if (after.st_nlink != 1 or (after.st_size, after.st_mtime_ns, after.st_ctime_ns)
                 != (before.st_size, before.st_mtime_ns, before.st_ctime_ns)):
-            raise DataCorruptionError('gateway_archive_segment_changed_during_read')
+            raise _ReceiptArchiveRecordChanged('gateway_archive_segment_changed_during_read')
+        if len(encoded) != length:
+            raise DataCorruptionError('gateway_archive_segment_record_truncated')
         record = json.loads(encoded)
         if not isinstance(record, dict) or not isinstance(record.get('body'), str):
             raise DataCorruptionError('gateway_archive_record_shape_invalid')
@@ -1214,38 +1215,138 @@ def _loose_terminal_chunks(paths, request_id):
     return (folder / f'{request_id}.chunks.jsonl' for folder in (paths.done, paths.failed, paths.responses))
 
 
-def _remove_reconciled_archived_chunks(paths, request_id, row, chunks):
-    from .io import gateway_terminal_references_drained
+class _ReceiptArchiveRecordUnreadable(Exception):
+    def __init__(self, relative, error):
+        super().__init__(relative)
+        self.relative = relative
+        self.error_type = type(error).__name__
 
-    if not supports_sealed_chunk_replay(row) or not gateway_terminal_references_drained(paths, request_id, row):
-        return 0
-    removed = 0
+
+class _ReceiptArchiveRecordChanged(DataCorruptionError):
+    """读取期间归档段发生变化，维护需要重新确认。"""
+
+
+def _record_receipt_archive_isolation(result, error):
+    errors = result['isolated_errors']
+    if len(errors) < STORAGE_LANE_SLICE_ENTRIES:
+        errors.append({'path': error.relative, 'error_type': error.error_type, 'effect_outcome': 'not_started',
+                       'reason': 'receipt_archive_record_unreadable'})
+
+
+def _materialize_maintenance_receipt(relative, load):
+    try:
+        return load()
+    except _ReceiptArchiveRecordChanged as error:
+        raise BlockingIOError(errno.EAGAIN, 'gateway_archive_segment_changed_during_read') from error
+    except (DataCorruptionError, FileNotFoundError, ValueError) as error:
+        raise _ReceiptArchiveRecordUnreadable(relative, error) from error
+
+
+def _read_maintenance_receipt_record(paths, relative, row, *, deadline):
+    return _materialize_maintenance_receipt(
+        relative, lambda: _read_sealed_receipt_row(paths, relative, row, deadline=deadline))
+
+
+def _read_packed_maintenance_receipt(paths, relative, deadline):
+    from .runtime_file_retention import (
+        _ROW,
+        _read_row,
+        _segment_index,
+        is_gateway_terminal_segment_key,
+    )
+
+    directory, _, name = relative.rpartition('/')
+    if not is_gateway_terminal_segment_key(directory, name):
+        return None
+    with _segment_index(paths, deadline=deadline) as index:
+        row = index.execute(_ROW, (directory, name)).fetchone() if index is not None else None
+    check_io_deadline(deadline)
+    if row is not None:
+        return _materialize_maintenance_receipt(relative, lambda: _read_row(paths, row, relative, deadline=deadline))
+    return None
+
+
+def _matching_reconciled_archived_chunks(paths, chunks, deadline):
     for candidate in chunks:
         parts = candidate.relative_to(paths.root).parts
         loose = read_bytes_beneath(paths.root, parts, max_bytes=_RECEIPT_MAX_FILE_BYTES, require_dir_fd=True)
-        if loose is None or lookup_sealed_receipt(paths, '/'.join(parts), no_repair=True) != loose:
-            continue
-        directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
-        try:
-            os.unlink(parts[-1], dir_fd=directory)
-        finally:
-            os.close(directory)
-        removed += 1
-    return removed
+        if loose is not None:
+            relative = '/'.join(parts)
+            sealed = _read_packed_maintenance_receipt(paths, relative, deadline)
+            if sealed is None:
+                locator_row = _sealed_receipt_row(paths, relative, deadline=deadline)
+                sealed = _read_maintenance_receipt_record(paths, relative, locator_row, deadline=deadline)
+            if sealed == loose:
+                yield parts
+
+
+def _retire_archived_turn_record(paths, relative, request_id, before, deadline, result):
+    from .io import (
+        gateway_terminal_references_drained,
+        retire_gateway_turn_transition,
+        try_gateway_turn_transition,
+    )
+
+    deadline = _receipt_read_deadline(deadline)
+    chunks = tuple(candidate for candidate in _loose_terminal_chunks(paths, request_id)
+                   if os.path.lexists(candidate))
+
+    def read_terminal():
+        # 定位器故障仍由车道重试。只隔离明确行的物化或正文解码错误。
+        packed = _read_packed_maintenance_receipt(paths, relative, deadline)
+        raw = packed
+        if raw is None:
+            locator_row = _sealed_receipt_row(paths, relative, deadline=deadline)
+            if locator_row is None:
+                raise BlockingIOError(errno.EAGAIN, 'gateway_archive_terminal_locator_row_changed')
+            raw = _read_maintenance_receipt_record(paths, relative, locator_row, deadline=deadline)
+        row = _materialize_maintenance_receipt(relative, lambda: json.loads(raw))
+        return row, raw, packed is not None
+
+    def retire_chunks(row, packed):
+        if (not chunks or packed or not supports_sealed_chunk_replay(row)
+                or not gateway_terminal_references_drained(paths, request_id, row)):
+            return
+        # 先核完本行关联段。任何一份归档证明未决时保留整行的锁与原件。
+        matching = tuple(_matching_reconciled_archived_chunks(paths, chunks, deadline))
+        check_io_deadline(deadline)
+        for parts in matching:
+            directory = open_directory_beneath(paths.root, parts[:-1], require_dir_fd=True)
+            try:
+                os.unlink(parts[-1], dir_fd=directory)
+            finally:
+                os.close(directory)
+            result['retired_chunks'] += 1
+
+    with try_gateway_turn_transition(paths, request_id, create=False) as existing:
+        if existing:
+            row, _, packed = read_terminal()
+            if _aged_archived_terminal(row, request_id, before):
+                check_io_deadline(deadline)
+                retire_chunks(row, packed)
+                if retire_gateway_turn_transition(paths, request_id):
+                    result['retired_locks'] += 1
+            return
+    if not chunks:
+        return
+    # 未取到的原门也可能持线程锁，离开后才能尝试固定回放门。
+    row, raw, packed = read_terminal()
+    if packed or not _aged_archived_terminal(row, request_id, before) or not supports_sealed_chunk_replay(row):
+        return
+    with try_gateway_turn_transition(paths, request_id) as replay:
+        if replay:
+            _, current_raw, current_packed = read_terminal()
+            if current_raw == raw and not current_packed:
+                retire_chunks(row, current_packed)
 
 
 def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_ms, resume_after='', deadline=None):
     """只从现有归档主键续读，按确切原终态持有原 inode 后逐个清退。"""
     from ..io.readonly_sqlite import ProjectionReadUnavailableError, readonly_sqlite_connection
-    from .io import (
-        gateway_lock_writers_drained,
-        retire_gateway_turn_transition,
-        try_gateway_turn_transition,
-    )
-    from .runtime_file_retention import lookup_gateway_terminal_segment
+    from .io import gateway_lock_writers_drained
 
     result = {'scanned_entries': 0, 'retired_locks': 0, 'retired_chunks': 0, 'complete': False,
-              'resume_after': resume_after, 'errors': []}
+              'resume_after': resume_after, 'errors': [], 'isolated_errors': []}
     archive = paths.root / 'archive'
     if not gateway_lock_writers_drained(paths) or not (archive / 'receipts-manifest.json').exists():
         return {**result, 'complete': True, 'resume_after': ''}
@@ -1276,29 +1377,10 @@ def retire_archived_gateway_turn_locks_slice(paths, *, before, max_entries, max_
                 result['resume_after'] = relative
                 continue
             request_id = filename.removesuffix('.json')
-            with try_gateway_turn_transition(paths, request_id, create=False) as acquired:
-                if acquired:
-                    raw = lookup_sealed_receipt(paths, relative, no_repair=True, deadline=deadline)
-                    row = json.loads(raw) if raw is not None else None
-                    if _aged_archived_terminal(row, request_id, before) and retire_gateway_turn_transition(paths, request_id):
-                        result['retired_locks'] += 1
-            chunks = tuple(candidate for candidate in _loose_terminal_chunks(paths, request_id)
-                           if os.path.lexists(candidate))
-            if time.monotonic() >= deadline:
-                return result
-            if not chunks:
-                result['resume_after'] = relative
-                continue
-            raw = lookup_sealed_receipt(paths, relative, no_repair=True, deadline=deadline)
-            row = json.loads(raw) if raw is not None else None
-            if not _aged_archived_terminal(row, request_id, before) or not supports_sealed_chunk_replay(row):
-                result['resume_after'] = relative
-                continue
-            # 已从归档验证终态才打开回放门；T已退役时只使用固定回放门。
-            with try_gateway_turn_transition(paths, request_id) as acquired:
-                if acquired and lookup_sealed_receipt(paths, relative, no_repair=True, deadline=deadline) == raw:
-                    if lookup_gateway_terminal_segment(paths, 'requests/terminal', filename, deadline=deadline) is None:
-                        result['retired_chunks'] += _remove_reconciled_archived_chunks(paths, request_id, row, chunks)
+            try:
+                _retire_archived_turn_record(paths, relative, request_id, before, deadline, result)
+            except _ReceiptArchiveRecordUnreadable as error:
+                _record_receipt_archive_isolation(result, error)
             result['resume_after'] = relative
         if len(entries) <= max_entries:
             result.update(complete=True, resume_after='')
@@ -1976,10 +2058,16 @@ def _receipt_has_locator_rows(locator, bundle):
 
 
 def _receipt_archive_proof_current(paths, locator, bundle, archive_generation):
-    return (bundle.archive_generation == archive_generation
-            and all(_receipt_generation(paths, _receipt_segment_parts(segment)) == generation
-                    for segment, generation in bundle.segments.items())
-            and all(_receipt_locator_row(locator, relative) == row for relative, row in bundle.records.items()))
+    if bundle.archive_generation != archive_generation:
+        return False
+    try:
+        if any(_receipt_generation(paths, _receipt_segment_parts(segment)) != generation
+               for segment, generation in bundle.segments.items()):
+            return False
+    except DataCorruptionError:
+        # 已缓存证明失效，下一次从准确 locator 行重新物化并诊断。
+        return False
+    return all(_receipt_locator_row(locator, relative) == row for relative, row in bundle.records.items())
 
 
 def _open_receipt_retirements(paths):
@@ -2065,16 +2153,24 @@ def _receipt_retirement_current(bundle, observed):
                for relative, generation in bundle.members.items())
 
 
-def _check_receipt_segment_committed(paths, segment):
+def _committed_receipt_segment_generation(paths, relative, segment):
     manifest = _read_receipt_manifest(paths)
     next_seq = manifest.get('next_seq')
-    segment_seq = int(_RECEIPT_SEGMENT_NAME.fullmatch(_receipt_segment_parts(segment)[-1])[1])
-    if type(next_seq) is not int or not 0 < segment_seq < next_seq:
-        raise DataCorruptionError('gateway_archive_record_segment_not_committed')
+    if type(next_seq) is not int or next_seq < 1:
+        raise DataCorruptionError('gateway_archive_sequence_invalid')
     ranges = _receipt_partition_ranges(manifest, next_seq)
-    position = bisect_right(ranges, segment_seq, key=lambda entry: entry[0])
-    if segment != _receipt_segment_name(segment_seq, ranges[position - 1][1] if position else ''):
-        raise DataCorruptionError('gateway_archive_record_segment_partition_conflict')
+
+    def verify_segment():
+        parts = _receipt_segment_parts(segment)
+        segment_seq = int(_RECEIPT_SEGMENT_NAME.fullmatch(parts[-1])[1])
+        if not 0 < segment_seq < next_seq:
+            raise DataCorruptionError('gateway_archive_record_segment_not_committed')
+        position = bisect_right(ranges, segment_seq, key=lambda entry: entry[0])
+        if segment != _receipt_segment_name(segment_seq, ranges[position - 1][1] if position else ''):
+            raise DataCorruptionError('gateway_archive_record_segment_partition_conflict')
+        return _receipt_generation(paths, parts)
+
+    return _materialize_maintenance_receipt(relative, verify_segment)
 
 
 def _bundle_already_sealed(paths, locator, bundle, deadline):
@@ -2097,12 +2193,10 @@ def _bundle_already_sealed(paths, locator, bundle, deadline):
             raise _ReceiptRetirementConflict('gateway_archive_retirement_locator_changed')
         if row is None:
             return False
-        parts = _receipt_segment_parts(row[0])
         if row[0] not in bundle.segments:
-            _check_receipt_segment_committed(paths, row[0])
-            bundle.segments[row[0]] = _receipt_generation(paths, parts)
+            bundle.segments[row[0]] = _committed_receipt_segment_generation(paths, relative, row[0])
         # 单条记录有既定 2 MiB 上限；本拍已准入，不在摘要算完后丢掉工作。
-        sealed = _read_sealed_receipt_row(paths, relative, row, deadline=None)
+        sealed = _read_maintenance_receipt_record(paths, relative, row, deadline=None)
         if (bundle.retirement is None
                 and (len(sealed) != len(value) or _captured_receipt_digest(value) != row[3])):
             return False
@@ -2131,8 +2225,11 @@ def _remove_sealed_bundle(paths, locator, bundle, before, *, deadline):
         if _snapshot_generation(snapshot) != observed[terminal]:
             return False, None
         bundle.row = json.loads(snapshot.content)
-    if (not _receipt_source_eligible(paths, bundle, before)
-            or not _bundle_already_sealed(paths, locator, bundle, deadline)):
+    if not _receipt_source_eligible(paths, bundle, before):
+        return False, None
+    if not _bundle_already_sealed(paths, locator, bundle, deadline):
+        if bundle.retirement is not None:
+            raise BlockingIOError(errno.EAGAIN, 'gateway_archive_retirement_proof_unavailable')
         return False, None
     chunk_deferred = None
     if any(relative.endswith('.chunks.jsonl') for relative, generation in bundle.members.items() if generation is not None):
@@ -2145,7 +2242,7 @@ def _remove_sealed_bundle(paths, locator, bundle, before, *, deadline):
     check_io_deadline(deadline)
     # 当前原件证明以同一轮 T 内的准确源代次为界，不能仅凭旧段摘要 unlink。
     if not _receipt_archive_proof_current(paths, locator, bundle, _receipt_archive_generation(paths)):
-        return False, None
+        raise BlockingIOError(errno.EAGAIN, 'gateway_archive_retirement_proof_changed')
     with ExitStack() as directories:
         targets = []
         opened = {}
@@ -2186,6 +2283,13 @@ def _receipt_deferral(result, key, relative, reason):
     })
 
 
+def _defer_unreadable_receipt_bundle(paths, bundle, result, error):
+    if len(result['isolated_errors']) < STORAGE_LANE_SLICE_ENTRIES:
+        _record_receipt_archive_isolation(result, error)
+        _receipt_deferral(result, bundle.key, bundle.canonical.relative_to(paths.root).as_posix(),
+                          'receipt_archive_record_unreadable')
+
+
 def _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, result, removed):
     from .io import retire_gateway_turn_transition, try_gateway_turn_transition
 
@@ -2211,6 +2315,8 @@ def _drain_receipt_cleanup(paths, locator, retirements, scan, before, deadline, 
                                               'receipt_retirement_protection_pending')
                         else:
                             finalized.append(bundle.key)
+            except _ReceiptArchiveRecordUnreadable as error:
+                _defer_unreadable_receipt_bundle(paths, bundle, result, error)
             except _ReceiptRetirementConflict as exc:
                 finalized.append(bundle.key)
                 _receipt_deferral(result, bundle.key, bundle.canonical.relative_to(paths.root).as_posix(), str(exc))
@@ -2258,6 +2364,8 @@ def _receipt_publishable_prefix(paths, locator, scan, before, deadline, remove_l
                     else:
                         _receipt_deferral(result, bundle.key, bundle.canonical.relative_to(paths.root).as_posix(),
                                           'receipt_archive_coverage_conflict')
+        except _ReceiptArchiveRecordUnreadable as error:
+            _defer_unreadable_receipt_bundle(paths, bundle, result, error)
         except BlockingIOError:
             if time.monotonic() >= deadline:
                 break
@@ -2289,7 +2397,8 @@ def seal_gateway_receipts_slice(paths, *, before: float, max_entries: int = 128,
             or type(before) not in (int, float) or not math.isfinite(before) or type(resume_after) is not str):
         raise ValueError('invalid_gateway_receipt_budget')
     result = {'sealed_requests': 0, 'archived_requests': 0, 'scanned_entries': 0, 'bytes': 0,
-              'deferred_requests': [], 'errors': [], 'complete': False, 'resume_after': resume_after}
+              'deferred_requests': [], 'errors': [], 'isolated_errors': [], 'complete': False,
+              'resume_after': resume_after}
     local_deadline = time.monotonic() + max_ms / 1000
     deadline = local_deadline if deadline is None else min(local_deadline, deadline)
     if time.monotonic() >= deadline:
@@ -2500,6 +2609,7 @@ def _discover_receipt_bundles(paths, locator, retirements, scan, before, max_ent
         result['scanned_entries'] += 1
         bundle = scan.source or _ReceiptBundle(canonical)
         scan.source = None
+        verifying_archive = False
         try:
             with try_gateway_turn_transition(paths, bundle.key) as acquired:
                 if not acquired:
@@ -2514,6 +2624,7 @@ def _discover_receipt_bundles(paths, locator, retirements, scan, before, max_ent
                         or _receipt_members(paths, canonical) != bundle.members):
                     examined.append(entry.name)
                     continue
+                verifying_archive = True
                 has_locator_rows = _receipt_has_locator_rows(locator, bundle)
                 already_sealed = has_locator_rows and _bundle_already_sealed(paths, locator, bundle, deadline)
                 if has_locator_rows and not already_sealed:
@@ -2521,12 +2632,18 @@ def _discover_receipt_bundles(paths, locator, retirements, scan, before, max_ent
                                       'receipt_archive_coverage_conflict')
                     examined.append(entry.name)
                     continue
+        except _ReceiptArchiveRecordUnreadable as error:
+            _defer_unreadable_receipt_bundle(paths, bundle, result, error)
+            examined.append(entry.name)
+            continue
         except _ReceiptSourceDeferred as deferred:
             _receipt_deferral(result, deferred.request_id, deferred.relative, deferred.reason)
             examined.append(entry.name)
             continue
         except BlockingIOError:
             if time.monotonic() < deadline:
+                if verifying_archive:
+                    raise
                 examined.append(entry.name)
                 continue
             scan.pending, scan.source = entry, bundle

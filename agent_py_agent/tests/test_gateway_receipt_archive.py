@@ -578,7 +578,11 @@ def test_gateway_receipt_archive_reopened_proof_cannot_retire_after_segment_conf
     with _spawn_receipt_worker(paths) as (_, next_slice):
         conflict, _ = next_slice('_read_sealed_receipt_row', 0, max_ms=75, resume_after=first['resume_after'])
         assert conflict['archived_requests'] == conflict['sealed_requests'] == 0
-        assert [error['error_type'] for error in conflict['errors']] == ['DataCorruptionError']
+        assert conflict['errors'] == []
+        assert conflict['isolated_errors'] == [{
+            'path': first_row['path'], 'error_type': 'DataCorruptionError',
+            'effect_outcome': 'not_started', 'reason': 'receipt_archive_record_unreadable',
+        }]
         assert _receipt_members_bytes(paths, members) == expected
         assert list(paths.receipt_archive.glob('receipts-seg-*.jsonl')) == [segment]
 
@@ -1560,3 +1564,160 @@ def test_input_reconcile_expired_after_settle_keeps_version_pending(tmp_path, mo
         resumed = delivery.reconcile_gateway_input_receipts(paths, object(), deadline=now + 0.025)
     assert resumed['checked'] == 1 and resumed['pending_ack'] == 0 and recovery.page('receipt') == ()
     assert receipt.read_bytes() == canonical_bytes
+
+
+@pytest.mark.parametrize('owner_kind', ['local', 'feishu'])
+@pytest.mark.parametrize('retirement_pending', [False, True], ids=['discovery', 'cleanup'])
+def test_owner_maintenance_isolates_missing_archive_record(
+    tmp_path, monkeypatch, isolated_owner_retention_projections, owner_kind, retirement_pending,
+):
+    import os
+
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as inputs
+    from agent_py_agent.agent.gateway_parts import io as gateway_io
+    from agent_py_agent.agent.user_space.home_layout import ensure_my_agent_home
+    from agent_py_agent.agent.user_space.owner_resolver import (
+        OwnerIdentity,
+        ensure_owner_home,
+        home_paths_with_owner,
+    )
+    from agent_py_agent.agent.user_space.runtime_paths import runtime_paths_for_agent
+
+    home = ensure_my_agent_home(tmp_path / 'home')
+    if owner_kind == 'feishu':
+        owner = ensure_owner_home(home.root, OwnerIdentity.provider_user('feishu', 'archive-user'))
+        home = home_paths_with_owner(home, owner)
+    paths = gateway_paths_from_root(runtime_paths_for_agent(None, home.owner_home_dir, home)['gateway_workspace'])
+    bad_id, good_id = 'a-missing', 'b-readable'
+    _, _, bad_chunk = _settled(paths, bad_id, sealed_chunk_replay=True, owner_id=home.owner_id)
+    originals = {path: path.read_bytes() for path in (
+        paths.terminal / f'{bad_id}.json', paths.done / f'{bad_id}.json',
+        paths.responses / f'{bad_id}.json', bad_chunk,
+    )}
+    # 真实发布程序先落段、locator 和可选退役账。故障只发生在首个原件 unlink 前。
+    real_unlink = os.unlink
+
+    def interrupt(name, *, dir_fd=None):
+        if name == f'{bad_id}.json' and dir_fd is not None:
+            raise OSError(errno.EIO, 'interrupted retirement')
+        return real_unlink(name, dir_fd=dir_fd)
+
+    # 只固定预算时钟和目录遍历顺序，真实归档及清退实现照常运行。
+    clock = time.monotonic()
+    monkeypatch.setattr(time, 'monotonic', lambda: clock)
+    monkeypatch.setattr(archive, '_receipt_scan_entries', lambda folder: (entry for entry in sorted(folder.iterdir())))
+    with monkeypatch.context() as scope:
+        if retirement_pending:
+            scope.setattr(os, 'unlink', interrupt)
+        published = _sealer()(paths, before=100, max_ms=1000, remove_loose=retirement_pending)
+    assert published['archived_requests'] == 1
+    assert bool(published['errors']) is retirement_pending
+    segment, = paths.receipt_archive.glob('receipts-seg-*.jsonl')
+    segment.unlink()
+    good_terminal, _, _ = _settled(paths, good_id, owner_id=home.owner_id)
+    with gateway_io.gateway_turn_transition(paths, bad_id):
+        pass
+    bad_lock = gateway_io._turn_transition_path(paths, bad_id).with_suffix('.transition.lock')
+    assert bad_lock.is_file()
+    monkeypatch.setattr(gateway_io, 'gateway_lock_writers_drained', lambda current: current == paths)
+
+    prepared = {'id': 'input-a', 'kind': 'ask', 'goal': 'archive sibling input',
+                'metadata': {'client_input_digest': 'digest-input-a'}}
+    input_row = inputs.GatewayInputReceipt('input-a', 'digest-input-a', 'input-a', 'consumed', prepared,
+        inputs._prepared_payload_digest(prepared), 'input-a', updated_at=1)
+    input_path = inputs.gateway_input_receipt_path(paths, 'input-a')
+    write_json_file_atomic(input_path, input_row.to_dict())
+    outbox_path = paths.root / 'client_outbox' / 'empty.json'
+    write_json_file_atomic(outbox_path, {'schema_version': 'tui_active_input_outbox.v3', 'entries': {}, 'updated_at': 1})
+
+    for state, _ in _owner_maintenance_slices(home, 2_000_000, quota_max_entries=4096, quota_max_ms=1000):
+        if not state['maintenance_partial']:
+            break
+    cursor = state['storage_maintenance']['cursors']['gateway_terminal']
+    assert cursor['complete'] is True and not cursor['errors']
+    assert {(item['path'], item['effect_outcome']) for item in cursor['isolated_errors']} == {
+        (f'requests/terminal/{bad_id}.json', 'not_started'),
+    }
+    assert cursor['archive_turn_lock_errors'] == []
+    assert [(item['request_id'], item['reason']) for item in cursor['deferred_requests']
+            if item['reason'] == 'receipt_archive_record_unreadable'] == [(bad_id, 'receipt_archive_record_unreadable')]
+    assert _receipt_members_bytes(paths, originals) == {
+        path.relative_to(paths.root).as_posix(): body for path, body in originals.items()
+    }
+    assert bad_lock.is_file()
+    assert not (paths.terminal / f'{good_id}.json').exists()
+    assert json.loads(archive.lookup_sealed_receipt(paths, f'requests/terminal/{good_id}.json')) == good_terminal
+    assert not input_path.exists() and not outbox_path.exists()
+
+    # 单条预算保证直接观察到坏终态之后的 locator 续点，再将正常终态推进到底。
+    first = archive.retire_archived_gateway_turn_locks_slice(paths, before=100, max_entries=1, max_ms=1000)
+    assert not first['complete'] and not first['errors']
+    assert first['resume_after'] == f'requests/terminal/{bad_id}.json'
+    assert [(item['path'], item['error_type']) for item in first['isolated_errors']] == [
+        (first['resume_after'], 'FileNotFoundError'),
+    ]
+    last = archive.retire_archived_gateway_turn_locks_slice(
+        paths, before=100, max_entries=1, max_ms=1000, resume_after=first['resume_after'],
+    )
+    assert last['complete'] and not last['errors'] and not last['isolated_errors']
+    if retirement_pending:
+        with closing(archive._open_receipt_retirements(paths)) as retirements:
+            assert retirements.execute('SELECT request_id FROM retirements').fetchall() == [(bad_id,)]
+
+
+def test_archived_turn_lock_locator_loss_requires_recovery(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import io as gateway_io
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    key = 'archived-turn'
+    _settled(paths, key, sealed_chunk_replay=True)
+    with gateway_io.gateway_turn_transition(paths, key):
+        pass
+    turn_lock = gateway_io._turn_transition_path(paths, key).with_suffix('.transition.lock')
+    assert _sealer()(paths, before=100, max_ms=1000, remove_loose=False)['complete']
+    (paths.receipt_archive / 'receipts-index.sqlite3').unlink()
+    monkeypatch.setattr(gateway_io, 'gateway_lock_writers_drained', lambda current: current == paths)
+
+    after = 'requests/terminal/archived-prev.json'
+    report = archive.retire_archived_gateway_turn_locks_slice(
+        paths, before=100, max_entries=1, max_ms=1000, resume_after=after,
+    )
+    assert report['locator_unavailable'] is True
+    assert not report['complete'] and report['resume_after'] == after
+    assert report['errors'] and not report['isolated_errors']
+    assert turn_lock.exists() and (paths.terminal / f'{key}.json').is_file()
+
+
+def test_archived_receipt_transient_read_preserves_cursor_and_retries(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import io as gateway_io
+
+    paths = gateway_paths_from_root(tmp_path / 'gateway')
+    key = 'archived-turn'
+    terminal = paths.terminal / f'{key}.json'
+    _settled(paths, key, sealed_chunk_replay=True)
+    with gateway_io.gateway_turn_transition(paths, key):
+        pass
+    turn_lock = gateway_io._turn_transition_path(paths, key).with_suffix('.transition.lock')
+    assert _sealer()(paths, before=100, max_ms=1000, remove_loose=False)['complete']
+    monkeypatch.setattr(gateway_io, 'gateway_lock_writers_drained', lambda current: current == paths)
+    original_read = archive._read_sealed_receipt_row
+
+    def busy(current, relative, row, *, deadline):
+        if relative == terminal.relative_to(paths.root).as_posix():
+            raise BlockingIOError(errno.EAGAIN, 'temporary segment read contention')
+        return original_read(current, relative, row, deadline=deadline)
+
+    with monkeypatch.context() as scope:
+        scope.setattr(archive, '_read_sealed_receipt_row', busy)
+        for report in (
+            archive.retire_archived_gateway_turn_locks_slice(paths, before=100, max_entries=1, max_ms=1000),
+            _sealer()(paths, before=100, max_ms=1000),
+        ):
+            assert not report['complete'] and report['resume_after'] == ''
+            assert [item['error_type'] for item in report['errors']] == ['BlockingIOError']
+            assert not report['isolated_errors']
+        assert turn_lock.exists() and terminal.exists()
+
+    report = _sealer()(paths, before=100, max_ms=1000)
+    assert report['complete'] and report['sealed_requests'] == 1
+    assert not terminal.exists() and not report['isolated_errors']

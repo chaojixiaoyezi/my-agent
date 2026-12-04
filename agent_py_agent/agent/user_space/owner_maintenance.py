@@ -2167,6 +2167,15 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         return {'cursor': _compact_quota_maintenance_cursor(report['cursor']), 'complete': report['complete'],
                 'items': report['scanned_entries'], 'bytes': 0}
 
+    def receipt_isolations(cursor, report):
+        previous = cursor.get('isolated_errors')
+        by_path = {}
+        for item in (*(previous if isinstance(previous, list) else ()), *report.get('isolated_errors', ())):
+            if isinstance(item, dict) and isinstance(path := item.get('path'), str) and path:
+                by_path.pop(path, None)
+                by_path[path] = item
+        return list(by_path.values())[-STORAGE_LANE_SLICE_ENTRIES:]
+
     # LLM: legal_hold不发布或删除回执；canonical根必须在当前owner且祖先均为真实目录，冷owner不创建Gateway。
     # 函数用途: 在剩余预算内封存已结算旧终态，封存段提交后删除松散原件（读口已统一经封存索引回读）。
     def receipt_step(cursor, budget):
@@ -2215,7 +2224,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 max_entries=budget['items'], max_ms=max_ms,
                 resume_after=cursor.get('archive_turn_lock_after', ''), deadline=budget['deadline'])
             position = {**cursor, 'archive_turn_lock_after': report['resume_after'],
-                        'archive_turn_lock_errors': report['errors']}
+                        'archive_turn_lock_errors': report['errors'],
+                        'isolated_errors': receipt_isolations(cursor, report)}
             if report.get('locator_unavailable'):
                 # 定位器丢失可发生在锁清理游标跨拍时。下一轮先恢复 locator，随后沿原游标继续。
                 position.update(runtime_directory=None, complete=False)
@@ -2223,6 +2233,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             if complete and any(map(runtime_directory_pending, ('input_receipts', 'client_outbox'))):
                 position.update(runtime_directory='input_receipts', complete=False)
                 complete = False
+            position['complete'] = complete
             return {'cursor': position, 'complete': complete, 'items': report['scanned_entries'], 'bytes': 0}
         if phase in {'input_receipts', 'client_outbox'}:
             from ..gateway_parts.runtime_file_retention import archive_terminal_slice
@@ -2273,7 +2284,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
         for item in (*prior_deferred, *report.get('deferred_requests', ())):
             if isinstance(item, dict):
                 deferred_by_id[str(item.get('request_id') or item.get('entry') or len(deferred_by_id))] = item
-        position = {'complete': report['complete'], 'errors': report['errors'],
+        isolated_deferred = [key for key, item in deferred_by_id.items()
+                             if item.get('reason') == 'receipt_archive_record_unreadable']
+        for key in isolated_deferred[:-STORAGE_LANE_SLICE_ENTRIES]:
+            del deferred_by_id[key]
+        position = {'errors': report['errors'],
+                    'isolated_errors': receipt_isolations(cursor, report),
                     'deferred_requests': list(deferred_by_id.values()),
                     'resume_after': report['resume_after'],
                     'reader_cutover_required': False, 'archived_requests': report['archived_requests']}
@@ -2300,6 +2316,7 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                 position.update(after_staging=position.get('runtime_directory'),
                                 runtime_directory='receipt_locator_staging', complete=False)
                 complete = False
+        position['complete'] = complete
         return {'cursor': position, 'complete': complete,
                 'items': report['scanned_entries'], 'bytes': report['bytes']}
 
