@@ -11,7 +11,7 @@ from threading import Lock
 from types import SimpleNamespace
 
 from ..plugin_host.errors import HostAPIError
-from ..tooling.registry import ToolRegistry
+from ..tooling.registry import _MCP_SHARE_LOCK, ToolRegistry
 
 BOT_MODES = frozenset({"query_readonly", "action_avatar"})
 _BOT_MODE_ALIASES = {"ops_config": "action_avatar", "execution": "action_avatar", "config_rw": "action_avatar"}
@@ -225,7 +225,9 @@ class _BotToolRegistry(ToolRegistry):
     def __init__(self, parent, guard):
         self.__dict__.update(parent.__dict__)
         self._bot_guard = guard
-        self.tools = {name: tool for name, tool in parent.tools.items() if name in guard.policy["tool_names"]
+        with getattr(parent, "_tool_catalog_lock", _MCP_SHARE_LOCK):
+            catalog = parent.tools.copy()
+        self.tools = {name: tool for name, tool in catalog.items() if name in guard.policy["tool_names"]
                       and name in OFFLINE_TOOLS}
         self.workspace_root = Path(guard.policy["bot_execution_policy"]["workspace_root"])
         self.workspace_roots, self.owner_scope_root = [self.workspace_root], str(self.workspace_root)

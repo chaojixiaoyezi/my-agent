@@ -331,13 +331,13 @@ def test_injected_client_reconnects_on_original_backoff_without_reconstruction(t
         clock = [100.0]
         monkeypatch.setattr(registry_module.time, "monotonic", lambda: clock[0])
         client = clients[0]
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert client.reconnect_calls == 1
         assert registry._mcp_retry_state[id(client)] == (1, 101.0)
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert client.reconnect_calls == 1
         clock[0] = 101.0
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
         assert client.reconnect_calls == 2 and client.start_calls == 3
         assert factory.clients == [client] and registry._mcp_clients == [client]
         assert registry._mcp_retry_state == {}

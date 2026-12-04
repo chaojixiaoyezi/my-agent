@@ -298,12 +298,12 @@ def test_declared_worker_keeps_dynamic_discovery_and_main_eagerness(tmp_path, pr
     try:
         assert agent.tools.share_same_owner_mcp_state_from(main)
         agent.tools.prepare_for_run()
-        assert [name for name, _ in processes] == ["workspace_peek"]
         assert {spec.name for spec in agent.tools.model_visible_specs(allowed_tools=[_ECHO, _PEEK])} == {_ECHO, _PEEK}
+        assert [name for name, _ in processes] == ["workspace_peek"]
         main.prepare_for_run()
         main.prepare_for_run()
-        assert [name for name, _ in processes] == ["workspace_peek", "computer_use"]
         assert _invoke(main, main.runtime_snapshot(allowed_tools=[_ECHO])).ok
+        assert [name for name, _ in processes] == ["workspace_peek", "computer_use"]
     finally:
         worker._close_worker_mcp_clients(agent)
         main.close_mcp_clients()

@@ -264,9 +264,11 @@ class _CallLiveness:
         self.abandoned = False
         self._display_waiter = None
         self._stop_fence = None
+        self.fence_output = False
 
-    def set_stop_fence(self, wake: Event, deadline: float | None) -> None:
+    def set_stop_fence(self, wake: Event, deadline: float | None, *, fence_output: bool) -> None:
         self._stop_fence = (wake, deadline)
+        self.fence_output = fence_output
 
     def accepting(self) -> bool:
         fence = self._stop_fence
@@ -299,7 +301,7 @@ class _CallLiveness:
         if waiter is not None:
             waiter.close()
 
-    # 函数用途: 在同一把锁内复核仍是当前调用后执行发出前登记；已放弃则不执行并返回 False。
+    # 复核 runner 持久资格；operation 只能发布内存状态。
     def run_if_current(self, operation) -> bool:
         # 原执行轮冻结在提交线程。排队取槽后读取持久事实，数据库等待不占本调用的取消锁。
         if self._runner_admission is not None:
@@ -309,6 +311,9 @@ class _CallLiveness:
                 # 状态读取失败只证明本次未发送；把具体异常交还原调用方，不伪造停止。
                 self.runner_admission_failed = True
                 raise
+        return self.commit_if_current(operation)
+
+    def commit_if_current(self, operation: Callable[[], None]) -> bool:
         with self._lock:
             if not self.accepting():
                 return False
@@ -1672,8 +1677,8 @@ class _ParkedModelCall:
             self.started = True
             self.deadline = time.monotonic() + self.timeout if self.has_deadline else None
             set_fence = getattr(self.state.liveness, "set_stop_fence", None)
-            if self.fence_output and callable(set_fence):
-                set_fence(self.wake, self.deadline)
+            if callable(set_fence):
+                set_fence(self.wake, self.deadline, fence_output=self.fence_output)
             self.start_worker()
 
     def notify_when_ready(self, callback) -> None:
@@ -1908,10 +1913,7 @@ def _transport_owns_stream_idle_timeout(agent: object) -> bool:
     )
 
 
-# LLM: 放弃标记只来自真实 guard（墙钟超时、用户停止）。state 必须是带 liveness 的真实 _ModelGenerationState（测试替身
-#   也要带上 _CallLiveness），没有"缺字段就静默跳过复核"的旁路。若 worker 正持有 liveness 锁做发出前登记，这里会等它做完
-#   再置位：登记只含本地登记与一次账本提交、没有网络 I/O，因而有界；这一点等待是正确性所需，不是停止/超时变慢的 bug。
-# 函数用途: guard 放弃这次调用时标记，让迟到的工作线程不再登记、提交或发出。
+# 放弃只封住本次调用的发送资格，工作线程自行收尾尚未完成的持久提交。
 def _abandon_call(state: _ModelGenerationState) -> None:
     state.liveness.abandon()
 
@@ -2084,13 +2086,32 @@ def _previous_request_message_count(state: _ModelGenerationState) -> int | None:
     return None
 
 
-# LLM: 发出前在 liveness 锁内复核：guard 已放弃（墙钟超时/用户停止）的调用不登记、不提交插话、不发请求，只在账本记
-#   一条结构化事件并以 ModelCallAbandonedError 结束工作线程；否则三步登记保持原顺序。state 必须带 liveness，不做兜底。
-# 函数用途: 真正发出请求前复核这次调用是否仍是当前调用，是则登记并提交插话，否则记事件并终止。
+def _raise_abandoned_before_send(state: _ModelGenerationState) -> None:
+    state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
+    raise ModelCallAbandonedError(state.call_id)
+
+
 def _register_call_before_send(backend, prompt: str, state: _ModelGenerationState) -> None:
-    if not state.liveness.run_if_current(lambda: _mark_call_before_send(backend, prompt, state)):
-        state.ledger.note_event(state.call_id, MODEL_CALL_SUBMISSION_SKIPPED_EVENT)
-        raise ModelCallAbandonedError(state.call_id)
+    if not state.liveness.run_if_current(lambda: None):
+        _raise_abandoned_before_send(state)
+    _mark_call_before_send(backend, prompt, state)
+
+
+def _submit_guidance_before_send(state: _ModelGenerationState, liveness: _CallLiveness) -> None:
+    if not liveness.accepting():
+        _raise_abandoned_before_send(state)
+    submitted = mark_injected_turn_input_submitted(
+        state.agent,
+        state.params,
+        provider_call_id=state.call_id,
+        accepting=liveness.accepting,
+        commit_if_current=liveness.commit_if_current,
+    )
+    # 展示也可能写盘。再次复核后直接进入 backend；若展示期间停止，只退回本次调用。
+    if not liveness.commit_if_current(lambda: None):
+        if submitted:
+            _restore_failed_call_turn_input(state)
+        _raise_abandoned_before_send(state)
 
 
 # Gateway 在自己的采用事务前验证候选，child 在写 submitted 前验证。两者最后仍以实际 kwargs 核验。
@@ -2101,7 +2122,6 @@ def _mark_call_before_send(backend, prompt: str, state: _ModelGenerationState) -
     before_model_request_send(backend, prompt, state)
     verify_compact_before_send(backend, prompt, state)
     model_selection.mark_subagent_business_request_submitted(state.agent, state.params, provider_call_id=state.call_id)
-    mark_injected_turn_input_submitted(state.agent, state.params, provider_call_id=state.call_id)
 
 
 # LLM: observer 只读结构化排队/重试字段；展示失败不得改变准入、模型或工具执行结果。
@@ -2299,7 +2319,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     liveness = getattr(state, 'liveness', None)
     if waiter is not None and liveness is not None:
         liveness.bind_display_waiter(waiter)
-    if isinstance(liveness, _CallLiveness) and liveness._stop_fence is not None:
+    if isinstance(liveness, _CallLiveness) and liveness.fence_output:
         def fenced(callback):
             def emit(value):
                 if liveness.accepting():
@@ -2316,8 +2336,10 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
     try:
         attempt = _verify_committed_compact_tool_wire(backend, prompt, state, kwargs)
         try:
+            if isinstance(liveness, _CallLiveness):
+                _submit_guidance_before_send(state, liveness)
             result = backend.generate(prompt, **kwargs)
-        except (InterruptedError, ToolCancelled):
+        except (InterruptedError, ToolCancelled, ModelCallAbandonedError):
             if attempt is not None:
                 attempt.finish(retry=False)
             raise
@@ -2340,7 +2362,7 @@ def _generate_and_remember(backend, prompt: str, state: _ModelGenerationState, k
             waiter.close()
     if workflow_provider_remaining(getattr(state, "params", None)) == 0:
         raise ProviderTimeoutError("The read-only workflow deadline expired during model execution.", stage="wall_clock")
-    if not isinstance(liveness, _CallLiveness) or liveness._stop_fence is None or liveness.accepting():
+    if not isinstance(liveness, _CallLiveness) or not liveness.fence_output or liveness.accepting():
         remember_model_call(getattr(state, "params", None), result, kwargs)
     return result
 

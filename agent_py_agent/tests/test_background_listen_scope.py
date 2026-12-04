@@ -260,6 +260,7 @@ def monitor_probe(monkeypatch):
         load=lambda *_: SimpleNamespace(load_error=None, record=dict(state.record))))
     monkeypatch.setattr(host, "_stop_reason", lambda *_args, **_kwargs: "test_done" if state.now >= state.duration else "")
     monkeypatch.setattr(host, "_direct_child_exited_unreaped", lambda _child: False)
+    monkeypatch.setattr(host, "uses_external_listener_probe", lambda: False)
     monkeypatch.setattr(host, "observe_tree_listeners", observe)
     monkeypatch.setattr(host, "terminate_process_tree", lambda *_args, **_kwargs:
                         registry_module.ProcessTerminationReceipt("fixture", True, 0, 1))

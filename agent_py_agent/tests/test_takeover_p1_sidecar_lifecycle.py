@@ -27,7 +27,10 @@ from agent_py_agent.agent.gateway_parts.owner_retention import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request
-from agent_py_agent.agent.gateway_parts.recovery import recover_gateway_processing_requests
+from agent_py_agent.agent.gateway_parts.recovery import (
+    _clear_processing_lease,
+    recover_gateway_processing_requests,
+)
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
 from agent_py_agent.agent.gateway_parts.standalone_stop import STANDALONE_STOP_SCHEMA
@@ -249,7 +252,8 @@ def test_nested_turn_never_waits_for_another_threads_terminal_replay(tmp_path):
     ("live", None, None),
     ("unknown", None, None),
     ("invalid", None, None),
-    ("pending", None, None),
+    ("pending_with_marker", None, None),
+    ("pending_after_lease_clear", None, None),
 ])
 def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, expected, reason):
     from agent_py_agent.agent.gateway_parts.request_continuation import _record_model_wait
@@ -279,13 +283,20 @@ def test_model_wait_recovery_never_requeues_the_original_call(tmp_path, case, ex
     written["lease_heartbeat_at"] = 1
     if case == "invalid":
         written["model_wait_closeout"]["execution_attempt_id"] = "different"
-    if case == "pending":
+    if case.startswith("pending_"):
         written["status"] = "pending"
+    if case == "pending_after_lease_clear":
+        _clear_processing_lease(written)
     write_json_file_atomic(claim.path, written)
 
     report = recover_gateway_processing_requests(paths, startup=True)
-    assert report["requeued"] == 0 and not request_path.exists()
     terminal = paths.terminal / claim.path.name
+    if case == "pending_after_lease_clear":
+        assert report["requeued"] == 1 and report["failed"] == 0
+        assert request_path.is_file() and not claim.path.exists() and not terminal.exists()
+        assert "model_wait_closeout" not in read_json_snapshot(request_path).payload
+        return
+    assert report["requeued"] == 0 and not request_path.exists()
     if expected is None:
         assert report["failed"] == 0 and claim.path.is_file() and not terminal.exists()
     else:

@@ -5,7 +5,9 @@ from __future__ import annotations
 import hashlib
 import json
 import time
+from collections.abc import Callable
 from dataclasses import replace
+from pathlib import Path
 from typing import Any
 
 from ..gateway_parts.io import (
@@ -37,6 +39,8 @@ class GuidanceSubmissions:
         attempt_id: str,
         provider_call_id: str = "",
         now: float | None = None,
+        accepting: Callable[[], bool] | None = None,
+        commit: Callable[[], bool] | None = None,
     ) -> tuple[str, ...]:
         turn_id = str(expected_turn_id or "").strip()
         normalized_attempt_id = str(attempt_id or "").strip()
@@ -77,6 +81,8 @@ class GuidanceSubmissions:
             "committed_at": submitted_at,
         }
         with self.ledger.turn_guard(turn_id):
+            if accepting is not None and not accepting():
+                return ()
             batch_path = self.storage.guidance_submission_batch_path(turn_id, call_id)
             report = read_json_file_report(
                 batch_path,
@@ -101,8 +107,14 @@ class GuidanceSubmissions:
                 batch = dict(report.payload)
             else:
                 self._validate_locked(batch, allow_projected=False)
+                if accepting is not None and not accepting():
+                    return ()
                 write_json_file_atomic(batch_path, batch)
             self.apply_locked(batch)
+            if commit is not None and not commit():
+                # 本次物理调用确定未获发送资格。在释放邮箱锁前退回原批次，避免重试看到旧提交。
+                self._reject_locked(batch_path, batch)
+                return ()
         return guidance_ids
 
     # LLM: GuidanceSubmissions：仅结构化的模型执行前拒绝允许恢复本次预留；网络结果不明和其它尝试不得沿此路径重放。
@@ -136,11 +148,7 @@ class GuidanceSubmissions:
                     or str(batch.get("provider_call_id") or "") != call_id
                 ):
                     raise DataCorruptionError("guidance retry submission batch mismatch")
-                if str(batch.get("status") or "") == "submitted":
-                    batch["status"] = "rejected"
-                    batch["rejected_at"] = time.time()
-                    write_json_file_atomic(batch_path, batch)
-                self.apply_locked(batch)
+                self._reject_locked(batch_path, batch)
             for entry in entries:
                 metadata = entry.metadata if isinstance(entry.metadata, dict) else {}
                 dedupe_key = str(metadata.get("dedupe_key") or "").strip()
@@ -182,6 +190,13 @@ class GuidanceSubmissions:
                     )
                     restored.append(entry.guidance_id)
         return tuple(restored)
+
+    def _reject_locked(self, batch_path: Path, batch: dict[str, Any]) -> None:
+        if str(batch.get("status") or "") == "submitted":
+            batch["status"] = "rejected"
+            batch["rejected_at"] = time.time()
+            write_json_file_atomic(batch_path, batch)
+        self.apply_locked(batch)
 
     # LLM: 新提交严格校验原预留；恢复旧 rejected 批次时，已释放/换尝试的同一回执不再归它所有，不能据此回退状态。
     # 函数用途: 校验模型提交整批身份，区分新提交与已被合法后继取代的旧拒绝投影。

@@ -609,7 +609,7 @@ def test_registry_run_boundary_reconnects_and_refreshes_dead_mcp_binding(tmp_pat
         assert original.inbox.closed.wait(3)
         assert "mcp__demo__echo" not in registry.runtime_snapshot().available_tool_names
 
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
 
         snapshot = registry.runtime_snapshot(run_id="mcp-reconnect-run")
         assert "mcp__demo__echo" in snapshot.available_tool_names
@@ -700,7 +700,7 @@ def test_registry_retains_failed_startup_and_recovers_on_later_run(tmp_path):
 
         server.write_text(_single_tool_server("ready"), encoding="utf-8")
         registry._mcp_retry_state.clear()
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
 
         snapshot = registry.runtime_snapshot()
         assert "mcp__late__ready" in snapshot.available_tool_names
@@ -741,19 +741,22 @@ def test_registry_reconnect_replaces_stale_mcp_catalog_exactly(tmp_path):
     )
     try:
         assert "mcp__changing__before" in registry.runtime_snapshot().available_tool_names
+        old_proxy = registry.tools["mcp__changing__before"]
         client = registry._mcp_clients[0]
         original = client.connection()
+        assert old_proxy.transport is original
         process = original.binding.process
         process.kill()
         assert original.inbox.closed.wait(3)
         server.write_text(_single_tool_server("after"), encoding="utf-8")
 
-        registry.prepare_for_run()
+        registry.prepare_for_run_and_wait()
 
         names = registry.runtime_snapshot().available_tool_names
         assert "read_file" in names
         assert "mcp__changing__before" not in names
         assert "mcp__changing__after" in names
+        assert not old_proxy.availability().available
     finally:
         registry.close_mcp_clients()
 
@@ -790,8 +793,8 @@ def test_registry_failed_reconnect_uses_backoff_instead_of_retrying_every_lookup
     registry._construction_params = SimpleNamespace(plugin_owner=None)
     registry._mcp_retry_state = {}
 
-    registry.prepare_for_run()
-    registry.prepare_for_run()
+    registry.prepare_for_run_and_wait()
+    registry.prepare_for_run_and_wait()
 
     assert client.reconnect_calls == 1
     assert client.stop_calls == 0

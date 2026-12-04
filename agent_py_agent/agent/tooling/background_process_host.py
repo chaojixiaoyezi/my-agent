@@ -23,9 +23,11 @@ from ..common.json_io import read_json_object_report
 from .background_process_launch import LAUNCH_SPEC_SCHEMA
 from .listen_scope import (
     LISTEN_SCOPE_VIOLATION,
+    ExternalListenerProbe,
     normalize_listen_scope,
     observe_tree_listeners,
     scope_violations,
+    uses_external_listener_probe,
 )
 from .process_registry import (
     _process_instance_terminated,
@@ -389,50 +391,65 @@ def _monitor_child(
     policy = policy or _MonitorPolicy()
     projection = _HostRecordProjection()
     started_monotonic = next_listen_check = time.monotonic()
-    while True:
-        report = projection.load(store, session_id)
-        if report.load_error or not report.record:
-            raise OSError("managed background authority unreadable")
-        record = report.record
-        reason = _stop_reason(record, max_log_bytes, deadline_monotonic=policy.deadline_monotonic,
-                              stop_on_launcher_exit=policy.stop_on_launcher_exit)
-        if not reason and max_log_bytes > 0 and policy.source_bytes is not None and policy.source_bytes.bytes_seen > max_log_bytes:
-            reason = "log_limit_exceeded"
-        now = time.monotonic()
-        elapsed = now - started_monotonic
-        if elapsed >= 60.0:
-            next_listen_check = math.inf
-        if (not reason and elapsed < 60.0 and policy.listen_scope != "lan"
+    probe = ExternalListenerProbe(child.pid) if policy.listen_scope != "lan" and uses_external_listener_probe() else None
+    try:
+        while True:
+            report = projection.load(store, session_id)
+            if report.load_error or not report.record:
+                raise OSError("managed background authority unreadable")
+            record = report.record
+            reason = _stop_reason(record, max_log_bytes, deadline_monotonic=policy.deadline_monotonic,
+                                  stop_on_launcher_exit=policy.stop_on_launcher_exit)
+            if not reason and max_log_bytes > 0 and policy.source_bytes is not None and policy.source_bytes.bytes_seen > max_log_bytes:
+                reason = "log_limit_exceeded"
+            now = time.monotonic()
+            elapsed = now - started_monotonic
+            ended = _direct_child_exited_unreaped(child)
+            if ended is None:
+                ended = _process_instance_terminated(child.pid, birth)
+            can_observe = (
+                not reason and not ended and elapsed < 60.0 and policy.listen_scope != "lan"
                 and (policy.listen_scope_enforce or not record.get("listener_warning"))
-                and now >= next_listen_check):
-            next_listen_check = now + _listen_check_interval(
-                elapsed, enforce=policy.listen_scope_enforce)
-            reason = _listen_scope_check(store, session_id, child.pid, policy.listen_scope, policy.listen_scope_enforce)
-        ended = _direct_child_exited_unreaped(child)
-        if ended is None:
-            ended = _process_instance_terminated(child.pid, birth)
-        if reason or ended:
-            receipt = terminate_process_tree(
-                child.pid, child, expected_birth_token=birth, grace_seconds=0.5
             )
-            with store.transaction() as transaction:
-                current = transaction.load(session_id)
-                if current is None:
-                    raise OSError("managed background authority missing")
-                stopped = reason or current["stop_requested"]
-                status = ("killed" if stopped else "exited") if receipt.confirmed else "unknown"
-                transaction.write(
-                    {
-                        **current,
-                        "status": status,
-                        "finished_at": time.time() if receipt.confirmed else None,
-                        "exit_code": receipt.return_code if receipt.confirmed else None,
-                        "reason": reason or "command_exited",
-                        "termination": asdict(receipt),
-                    }
+            observation = probe.take() if probe is not None and can_observe else None
+            if observation is not None:
+                reason = _listen_scope_check(
+                    store, session_id, child.pid, policy.listen_scope, policy.listen_scope_enforce,
+                    observation=observation, expected_birth=birth,
                 )
-            return receipt.return_code if receipt.return_code is not None else 1
-        time.sleep(_monitor_poll_interval(time.monotonic() - started_monotonic))
+            elif can_observe and now >= next_listen_check:
+                next_listen_check = now + _listen_check_interval(elapsed, enforce=policy.listen_scope_enforce)
+                if probe is None:
+                    reason = _listen_scope_check(store, session_id, child.pid, policy.listen_scope, policy.listen_scope_enforce)
+                else:
+                    probe.start()
+            if probe is not None and (not can_observe or reason):
+                probe.close()
+            if reason or ended:
+                receipt = terminate_process_tree(
+                    child.pid, child, expected_birth_token=birth, grace_seconds=0.5
+                )
+                with store.transaction() as transaction:
+                    current = transaction.load(session_id)
+                    if current is None:
+                        raise OSError("managed background authority missing")
+                    stopped = reason or current["stop_requested"]
+                    status = ("killed" if stopped else "exited") if receipt.confirmed else "unknown"
+                    transaction.write(
+                        {
+                            **current,
+                            "status": status,
+                            "finished_at": time.time() if receipt.confirmed else None,
+                            "exit_code": receipt.return_code if receipt.confirmed else None,
+                            "reason": reason or "command_exited",
+                            "termination": asdict(receipt),
+                        }
+                    )
+                return receipt.return_code if receipt.return_code is not None else 1
+            time.sleep(_monitor_poll_interval(time.monotonic() - started_monotonic))
+    finally:
+        if probe is not None:
+            probe.close()
 
 
 # LLM: 用真实 socket 表核对 child 进程树（listen_scope 模块：Linux /proc、其它 POSIX lsof），越出 loopback 的监听按 enforce 决定
@@ -441,18 +458,25 @@ def _monitor_child(
 # 函数用途: 声明只允许本机回环时，发现服务绑到了局域网地址就回收它，并把证据留在记录里供 status 查看。
 def _listen_scope_check(
     store: ProcessSessionStore, session_id: str, child_pid: int, listen_scope: str, enforce: bool,
+    *, observation: tuple[list[dict], str] | None = None, expected_birth: str = "",
 ) -> str:
-    bindings, observation = observe_tree_listeners(child_pid)
+    bindings, observation_code = observation if observation is not None else observe_tree_listeners(child_pid)
     violations = scope_violations(listen_scope, bindings)
     if not violations:
         return ""
     field = "listener_violation" if enforce else "listener_warning"
     evidence = {
-        "observed_at": time.time(), "observation": observation, "listen_scope": listen_scope,
+        "observed_at": time.time(), "observation": observation_code, "listen_scope": listen_scope,
         "bindings": violations, "enforced": enforce,
     }
     with store.transaction() as transaction:
         current = transaction.load(session_id)
+        if expected_birth and (
+            current is None or current.get("child_pid") != child_pid
+            or current.get("child_pid_birth_token") != expected_birth
+            or current.get("status") != "running" or current.get("stop_requested")
+        ):
+            return ""
         if current is not None and not current.get(field):
             transaction.write({**current, field: evidence})
     return LISTEN_SCOPE_VIOLATION if enforce else ""

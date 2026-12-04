@@ -16,7 +16,7 @@ from __future__ import annotations
 - 惰性/可选：``mcp_servers`` 为空（默认）时 ``register_mcp_servers`` 直接返回，不起任何子进程。
 - 不破坏现有工具：只新增 ``mcp__*`` 前缀工具；某 server 连不上只记日志跳过，不影响其他工具。
 - server 异常不崩主流程：连接异常被捕获转日志；调用异常转结构化 ``ToolHandlerOutcome`` 错误。
-- 凭证脱敏：复用 ``mcp_client.sanitize_credentials`` / ``redact_env_for_log``。
+- 凭证脱敏：复用 ``mcp_client.sanitize_credentials``。
 
 effect 边界：MCP 工具属于外部执行边界，未声明 effect 时一律按 ``dangerous`` 进入统一
 Tool Gateway。部署者只能通过 ``mcp_servers.<server>.tool_effects`` 逐工具显式声明
@@ -43,7 +43,6 @@ from .mcp_client import (
     MCPServerConfig,
     MCPStdioClient,
     MCPToolInfo,
-    redact_env_for_log,
     sanitize_credentials,
     stop_owned_mcp_client,
 )
@@ -541,27 +540,12 @@ def register_mcp_servers(
     若 ``mcp_servers`` 为空则直接返回空列表，**不启动任何子进程**（零开销）。
     可选工厂只替换客户端构造，不进入 MCP 配置或模型 Schema，也不替代原生命周期合同。
     """
-    configs = parse_mcp_servers(mcp_servers, default_timeout=default_timeout)
-    if not configs:
-        return []
-
-    factory = MCPStdioClient if mcp_client_factory is None else mcp_client_factory
-    clients: list[MCPStdioClient] = []
-    previous_tools = getattr(registry, "tools", {})
+    clients = build_mcp_clients(
+        registry, mcp_servers, host_credential_env_names=host_credential_env_names,
+        mcp_client_factory=mcp_client_factory, default_timeout=default_timeout,
+    )
     try:
-        for config in configs:
-            config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
-                             host_identity_owner=_host_identity_owner(registry, config),
-                             runtime_owner_id=getattr(registry, "operation_owner_id", ""))
-            try:
-                client = factory(config)
-            except Exception as exc:
-                if mcp_client_factory is None:
-                    raise
-                logger.warning("MCP server '%s' 客户端工厂构造失败，跳过（error_type=%s）",
-                               config.name, type(exc).__name__)
-                continue
-            clients.append(client)
+        for client in clients:
             transport = None
             try:
                 transport = client.start()
@@ -569,21 +553,55 @@ def register_mcp_servers(
             except MCPError as exc:
                 _note_unavailable(client, exc)
                 logger.warning(
-                    "MCP server '%s' 连接失败，跳过（command=%s env=%s）：%s",
-                    config.name, config.command, redact_env_for_log(config.env), exc,
+                    "MCP server '%s' 连接失败，跳过：%s", client.config.name, exc,
                 )
                 if transport is not None:
                     disconnect_failed_mcp_transport(client, transport)
                 continue
-            except Exception:  # 兜底：连接路径任何意外异常都不许崩主流程。
-                logger.exception("MCP server '%s' 连接出现未预期异常，跳过", config.name)
+            except Exception:
+                logger.exception("MCP server '%s' 连接出现未预期异常，跳过", client.config.name)
                 if transport is not None:
                     disconnect_failed_mcp_transport(client, transport)
                 continue
-
-            logger.info("MCP server '%s' 已连接，注册 %d 个工具", config.name, registered)
+            logger.info("MCP server '%s' 已连接，注册 %d 个工具", client.config.name, registered)
     except BaseException:
-        registry.tools = previous_tools
+        from .registry import _unregister_registry_mcp_proxies
+
+        _unregister_registry_mcp_proxies(registry, clients)
+        for client in clients:
+            stop_owned_mcp_client(client)
+        raise
+    return clients
+
+
+def build_mcp_clients(
+    registry: Any,
+    mcp_servers: object,
+    *,
+    host_credential_env_names: frozenset[str] = frozenset(),
+    mcp_client_factory: MCPClientFactory | None = None,
+    default_timeout: float | None = None,
+) -> list[MCPStdioClient]:
+    """只构造客户端，宿主先认领连接代次再启动进程。"""
+    configs = parse_mcp_servers(mcp_servers, default_timeout=default_timeout)
+    if not configs:
+        return []
+
+    factory = MCPStdioClient if mcp_client_factory is None else mcp_client_factory
+    clients: list[MCPStdioClient] = []
+    try:
+        for config in configs:
+            config = replace(config, host_credential_env_names=frozenset(host_credential_env_names),
+                             host_identity_owner=_host_identity_owner(registry, config),
+                             runtime_owner_id=getattr(registry, "operation_owner_id", ""))
+            try:
+                clients.append(factory(config))
+            except Exception as exc:
+                if mcp_client_factory is None:
+                    raise
+                logger.warning("MCP server '%s' 客户端工厂构造失败，跳过（error_type=%s）",
+                               config.name, type(exc).__name__)
+    except BaseException:
         for client in clients:
             stop_owned_mcp_client(client)
         raise
@@ -608,6 +626,7 @@ def refresh_registered_mcp_client(
     client: MCPStdioClient,
     *,
     transport: MCPTransport,
+    publish: Callable[[dict[str, MCPProxyTool]], tuple[int, tuple[str, ...]] | None] | None = None,
 ) -> int:
     tools = client.list_tools(transport=transport)
     try:
@@ -616,19 +635,8 @@ def refresh_registered_mcp_client(
         client.publication = MCPPublication("rejected", code=exc.code, reasons=exc.reasons)
         raise
     source = _binding_source(registry, client, transport)
-    current = dict(getattr(registry, "tools", {}) or {})
-    old_names = {
-        name
-        for name, tool in current.items()
-        if isinstance(tool, MCPProxyTool) and tool.client is client
-    }
-    replacement = {name: tool for name, tool in current.items() if name not in old_names}
-    registered = 0
-    proxy_transport = (
-        None
-        if isinstance(MCPStdioClient, type) and isinstance(client, MCPStdioClient) and client._activation is None
-        else transport
-    )
+    replacement: dict[str, MCPProxyTool] = {}
+    duplicates: list[str] = []
     for info in tools:
         try:
             proxy = build_proxy_tool(
@@ -637,7 +645,7 @@ def refresh_registered_mcp_client(
                 info,
                 effect=client.config.effect_for_tool(info.name),
                 catalog_category=client.config.catalog_category,
-                transport=proxy_transport,
+                transport=transport,
             )
         except (TypeError, ValueError) as exc:
             logger.warning(
@@ -648,24 +656,28 @@ def refresh_registered_mcp_client(
             )
             continue
         proxy = _declared_proxy(proxy, declarations, source)
-        if proxy.model_spec.name in replacement:
-            logger.warning(
-                "MCP 工具名冲突，跳过 server '%s' 的 '%s'（已存在 %s）",
-                client.config.name,
-                info.name,
-                proxy.model_spec.name,
-            )
-            continue
-        replacement[proxy.model_spec.name] = proxy
-        registered += 1
-    # LLM: 回调只提交已构建好的内存目录，不调用插件、发请求或获取注册准备锁。
-    # 函数用途: 在连接仍有效的最后边界，一次替换目录。
-    def publish() -> int:
-        registry.tools = replacement
+        name = proxy.model_spec.name
+        if name in replacement:
+            duplicates.append(name)
+        else:
+            replacement[name] = proxy
+
+    def commit() -> int:
+        from .registry import _replace_registry_mcp_shard
+
+        result = (_replace_registry_mcp_shard(registry, client, replacement)
+                  if publish is None else publish(replacement))
+        if result is None:
+            return 0
+        registered, conflicts = result
+        duplicates.extend(conflicts)
         client.publication = MCPPublication("published", tool_count=registered, notices=declarations.notices)
         return registered
 
-    return client.publish_tools(transport, publish)
+    registered = client.publish_tools(transport, commit)
+    for name in duplicates:
+        logger.warning("MCP server '%s' 工具名冲突，跳过 '%s'", client.config.name, name)
+    return registered
 
 
 # 类用途: 本次发布里所有观察绑定共用的来源事实：服务名、provider_id、连接代次与复核库。

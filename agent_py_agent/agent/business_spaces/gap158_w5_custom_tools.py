@@ -16,7 +16,7 @@ import subprocess
 import sys
 import time
 import zipfile
-from dataclasses import asdict
+from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import TYPE_CHECKING
 from uuid import uuid4
@@ -98,15 +98,23 @@ class _Replay(Exception):
 
 # LLM: 先耐久 claim 再执行原生动作；unknown 不封成失败回执，也不清除占位或自动重执行。
 # 函数用途: 为自定义工具保存同键重放与未结操作的唯一身份。
-def _receipted(call, work):
+def _receipted(call, work, *, on_claim=None):
     """同一 owner Store 保存有界在途元数据与逐键终态事实，副作用在原事务锁外执行。"""
     _access(call)
     store = v13_store_for(call, "owner")
     identity = _digest([call.owner_id, call.subject_id, call.action, call.idempotency_key])
     fingerprint = _digest([call.action, call.params, call.expected_revision])
     claim = uuid4().hex
+    claimed_records = None
+
+    def claim_result(records):
+        nonlocal claimed_records
+        if on_claim is not None:
+            claimed_records = records
+        return {"claim": claim}
 
     def reserve(metadata, result):
+        nonlocal claimed_records
         fact = metadata.fact(identity)
         if fact is not None:
             if fact.get("fingerprint") != fingerprint:
@@ -120,11 +128,15 @@ def _receipted(call, work):
             raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown", "原自定义工具操作尚未结清，禁止重复执行。")
         if len(active) >= CUSTOM_TOOLS_MAX_PER_OWNER:
             raise HostAPIError("HOST_NOT_READY", 503, message="当前用户在途工具操作已达容量上限。")
+        if on_claim is not None:
+            # 在同一存储事务取本次所需的事实，避免副作用阶段与其他回执提交争读日志。
+            on_claim(claimed_records)
+            claimed_records = None
         active[identity] = {"claim": claim, "fingerprint": fingerprint}
 
     try:
         # 每次探针只点查一个终态；不重写历史结果，也不扫描操作账。
-        store.transaction("custom_tools", lambda records: {"claim": claim},
+        store.transaction("custom_tools", claim_result,
                           idempotency_key="claim-" + claim, params_digest=fingerprint,
                           metadata_update=reserve)
     except _Replay as replay:
@@ -563,41 +575,58 @@ def test(call: V13Call) -> dict:
 
 def _catalog(call):
     with mcp.live_registry(call) as registry:
-        return _catalog_rows(call, registry)
+        entries = _catalog_entries(call, registry)
+        categories = registry.catalog_categories
+        deferred = registry.catalog_deferred_categories
+        return [entries[name].row(categories, deferred) for name in sorted(entries)]
 
 
-def _catalog_rows(call, registry):
-    snapshot = registry.runtime_snapshot()
-    records = v13_store_for(call, "owner").list("custom_tools")
-    own_plugins = {row["plugin_id"]: row for row in records if row.get("owner_id") == call.owner_id}
-    installed_custom = {}
-    if own_plugins:
-        installed_custom = {entry.manifest.plugin_id: entry for entry in plugins.management(call).installations.snapshot()
-                            if entry.manifest.plugin_id in own_plugins
-                            and entry.package_sha256 == own_plugins[entry.manifest.plugin_id]["sha256"]}
-    categories = registry.catalog_categories
-    deferred = registry.catalog_deferred_categories
-    rows = {}
+@dataclass(frozen=True, slots=True)
+class _CatalogEntry:
+    name: str
+    source: str
+    category: str
+    available: bool
+    default_deferred: bool = False
+
+    def row(self, categories, deferred):
+        hidden = self.category in deferred or self.default_deferred
+        return {"tool": self.name, "source": self.source, "category": self.category,
+                "deferred": hidden, "visible": self.available and (not categories or self.category in categories) and not hidden}
+
+
+def _owner_plugin_shas(call, records):
+    return {row["plugin_id"]: row["sha256"] for row in records if row.get("owner_id") == call.owner_id}
+
+
+def _catalog_entries(call, registry, *, wait_for_mcp=True, owner_plugin_shas=None):
+    snapshot = registry.runtime_snapshot(wait_for_mcp=wait_for_mcp)
+    if owner_plugin_shas is None:
+        records = v13_store_for(call, "owner").list("custom_tools")
+        owner_plugin_shas = _owner_plugin_shas(call, records)
+    installed_custom = set()
+    if owner_plugin_shas:
+        installed_custom = {entry.manifest.plugin_id for entry in plugins.management(call).installations.snapshot()
+                            if entry.manifest.plugin_id in owner_plugin_shas
+                            and entry.package_sha256 == owner_plugin_shas[entry.manifest.plugin_id]}
+    entries = {}
     for spec in snapshot.catalog_specs:
         provider = spec.hints.provider_id
         tool = registry.tools.get(spec.name)
         if provider.startswith("plugin:"):
-            source = "custom" if provider.removeprefix("plugin:") in own_plugins else "plugin"
+            source = "custom" if provider.removeprefix("plugin:") in owner_plugin_shas else "plugin"
         elif isinstance(tool, MCPProxyTool):
             source = "plugin" if isinstance(tool.client, PluginMCPClient) else "mcp"
         else:
             source = "builtin"
-        hidden = spec.category in deferred or spec.hints.default_deferred
-        rows[spec.name] = {"tool": spec.name, "source": source, "category": spec.category,
-                           "deferred": bool(hidden), "visible": bool(spec.name in snapshot.available_tool_names
-                               and (not categories or spec.category in categories) and not hidden)}
+        entries[spec.name] = _CatalogEntry(spec.name, source, spec.category,
+                                          spec.name in snapshot.available_tool_names, spec.hints.default_deferred)
     # 尚未获准的自定义工具没有可调用代理；静态安装事实可列出，但不能宣称可见或可执行。
-    for record in own_plugins.values():
-        name = plugin_tool_name(record["plugin_id"], "run")
-        if name not in rows and record["plugin_id"] in installed_custom:
-            rows[name] = {"tool": name, "source": "custom", "category": "plugins",
-                          "deferred": "plugins" in deferred, "visible": False}
-    return sorted(rows.values(), key=lambda row: row["tool"])
+    for plugin_id in installed_custom:
+        name = plugin_tool_name(plugin_id, "run")
+        if name not in entries:
+            entries[name] = _CatalogEntry(name, "custom", "plugins", available=False)
+    return entries
 
 
 def list_tools(call: V13Call) -> dict:
@@ -616,13 +645,18 @@ def _category_change(call, resetting=False):
     from ..settings.parameter_changes import ChangeOrigin, WritePaths, set_parameters
 
     _access(call, admin=True)
+    owner_plugin_shas = {}
+
+    def capture(records):
+        owner_plugin_shas.update(_owner_plugin_shas(call, records.values()))
 
     def apply(registry):
         _access(call, admin=True)
-        selected = next((row for row in _catalog_rows(call, registry) if row["tool"] == call.params["tool"]), None)
+        entries = _catalog_entries(call, registry, wait_for_mcp=False, owner_plugin_shas=owner_plugin_shas)
+        selected = entries.get(call.params["tool"])
         if selected is None:
             raise HostAPIError("RESOURCE_NOT_FOUND", 404, message="当前 owner 的真实目录没有该工具。")
-        category = selected["category"]
+        category = selected.category
         requested = call.params.get("category")
         if requested is not None and requested not in {"", category}:
             raise HostAPIError("INVALID_SCHEMA", message="分类必须与工具真实分类一致，不能重命名单个工具。")
@@ -657,15 +691,16 @@ def _category_change(call, resetting=False):
             setattr(call.context.host.config, key, list(value))
         registry.catalog_categories = list(values["tool_catalog_categories"])
         registry.catalog_deferred_categories = list(values["tool_catalog_deferred_categories"])
-        selected = next(row for row in _catalog_rows(call, registry) if row["tool"] == call.params["tool"])
-        return {"row": selected, "config_revision": saved_revision}
+        # 以同一次目录事实生成回执，避免配置提交后因异步更替而找不到原工具。
+        return {"row": selected.row(registry.catalog_categories, registry.catalog_deferred_categories),
+                "config_revision": saved_revision}
 
     def work():
         with mcp.live_registry(call) as registry:
-            # 与原 registry 准备入口共用锁，避免两个配置回执乱序应用到同一活宿主。
-            with registry._mcp_prepare_lock:
+            # 将持久写入与活宿主应用串行化，MCP 连接仍可独立发布。
+            with registry._catalog_configuration_lock:
                 return apply(registry)
-    return _receipted(call, work)
+    return _receipted(call, work, on_claim=capture)
 
 
 def configure(call: V13Call) -> dict:

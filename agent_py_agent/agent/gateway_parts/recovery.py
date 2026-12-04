@@ -2483,7 +2483,7 @@ def _valid_provider_retry_time(value) -> float:
 def _clear_processing_lease(payload: dict) -> None:
     # 保留 lease_epoch，下一次领取继续递增代次。
     for key in ("execution_attempt_id", "lease_owner", "lease_started_at",
-                "lease_heartbeat_at", "lease_process_identity", "lease_process"):
+                "lease_heartbeat_at", "lease_process_identity", "lease_process", "model_wait_closeout"):
         payload.pop(key, None)
 
 

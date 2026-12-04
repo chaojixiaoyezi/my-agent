@@ -15,10 +15,16 @@ from __future__ import annotations
 
 import json
 import logging
+import os
+import stat
+from collections import OrderedDict
+from copy import deepcopy
 from functools import partial
 from pathlib import Path
+from threading import Lock
 from typing import Any
 
+from ...common.cache_freshness import cache_entry_trustworthy, cache_stat_signature
 from ...runtime_context import current_subagent_run_id
 from ...subagents.models import (
     SUBAGENT_FAILURE_STATUSES,
@@ -43,6 +49,16 @@ from ..runtime.task_identity import (
 
 # 派活进度种子最多同时打开的目标数，防并发目标过多。
 _MAX_BINDING_OPEN_TARGET_COUNT = 24
+
+# 进度读取只保留有限个已解析的规范子状态，跨 owner 和文件路径独立计键。
+_CANONICAL_PROGRESS_CACHE_MAX_COUNT = 1024
+# 大状态仍可参与进度对账，限制单条常驻的源文件字节数。
+_CANONICAL_PROGRESS_CACHE_MAX_ITEM_BYTES = 64 * 1024
+_canonical_progress_cache: OrderedDict[
+    tuple[Path, Path],
+    tuple[tuple[int, int, int, int, int], dict[str, object]],
+] = OrderedDict()
+_canonical_progress_cache_lock = Lock()
 
 DISPATCH_SEED_NOTE = (
     "已把派工与 task_progress 结构化关联；有 covers 的子代理沿用原清单项，"
@@ -435,7 +451,7 @@ def _reconcile_completed_child_items(
     }
     if not open_items:
         return []
-    children = _canonical_child_rows(selected_root)
+    children = _canonical_child_rows(selected_root, owner_root=root)
     exact_seeded_children = set(open_items).intersection(children)
     updates: list[dict[str, object]] = []
     for child_id in sorted(exact_seeded_children):
@@ -509,7 +525,7 @@ def _reconcile_completed_child_covers(
     open_items, open_coverage_targets = _open_covers_targets(progress)
     if not open_items and not open_coverage_targets:
         return []
-    children = _canonical_child_rows(selected_root)
+    children = _canonical_child_rows(selected_root, owner_root=root)
     descendants = _relevant_descendant_ids(agent, children)
     credited_items: list[dict[str, object]] = []
     credited_targets: list[dict[str, object]] = []
@@ -590,9 +606,49 @@ def _current_task_root(agent: object) -> Path | None:
     return Path(text).expanduser().resolve(strict=False) if text else None
 
 
+def _read_canonical_progress_row(owner_root: Path, path: Path) -> dict[str, object] | None:
+    key = (owner_root.absolute(), path.absolute())
+    initial = path.stat()
+    signature = cache_stat_signature(initial)
+    cacheable = (
+        stat.S_ISREG(initial.st_mode)
+        and initial.st_size <= _CANONICAL_PROGRESS_CACHE_MAX_ITEM_BYTES
+        and cache_entry_trustworthy(initial.st_mtime_ns)
+    )
+    with _canonical_progress_cache_lock:
+        entry = _canonical_progress_cache.get(key)
+        if cacheable and entry is not None and entry[0] == signature:
+            _canonical_progress_cache.move_to_end(key)
+        else:
+            _canonical_progress_cache.pop(key, None)
+            entry = None
+    if entry is not None:
+        return deepcopy(entry[1])
+
+    # 路径在 stat、打开或读取之间可能被替换。只接纳同一稳定版本，缺证留待下一次对账。
+    with path.open(encoding="utf-8") as handle:
+        if cache_stat_signature(os.fstat(handle.fileno())) != signature:
+            return None
+        payload = json.load(handle)
+        if cache_stat_signature(os.fstat(handle.fileno())) != signature:
+            return None
+    if cache_stat_signature(path.stat()) != signature or not isinstance(payload, dict):
+        return None
+    if cacheable:
+        cached = deepcopy(payload)
+        with _canonical_progress_cache_lock:
+            _canonical_progress_cache[key] = (signature, cached)
+            _canonical_progress_cache.move_to_end(key)
+            if len(_canonical_progress_cache) > _CANONICAL_PROGRESS_CACHE_MAX_COUNT:
+                _canonical_progress_cache.popitem(last=False)
+    return payload
+
+
 # LLM: 派工只按当前清单候选点查；离线谱系协调保留全树接口；候选必须是合法路径分量。
 # 函数用途: 读取规范孩子行，不让创建新任务扫描无关历史。
-def _canonical_child_rows(task_root: Path, candidate_ids=None) -> dict[str, dict[str, object]]:
+def _canonical_child_rows(
+    task_root: Path, candidate_ids=None, *, owner_root: Path | None = None,
+) -> dict[str, dict[str, object]]:
     from ...common.nofollow_fs import NoFollowPathError, read_bytes_beneath
     from ...common.opaque_id import validate_opaque_id
 
@@ -610,14 +666,16 @@ def _canonical_child_rows(task_root: Path, candidate_ids=None) -> dict[str, dict
             paths.append(directory / run_id / "canonical_state.json")
     for path in paths:
         try:
-            if candidate_ids is None:
+            if candidate_ids is None and owner_root is not None:
+                payload = _read_canonical_progress_row(owner_root, path)
+            elif candidate_ids is None:
                 payload = json.loads(path.read_text(encoding="utf-8"))
             else:
                 raw = read_bytes_beneath(task_root, ("work", "agents", path.parent.name, "canonical_state.json"))
                 if raw is None:
                     continue
                 payload = json.loads(raw)
-        except (OSError, json.JSONDecodeError, NoFollowPathError):
+        except (OSError, UnicodeError, json.JSONDecodeError, NoFollowPathError):
             continue
         if not isinstance(payload, dict):
             continue
