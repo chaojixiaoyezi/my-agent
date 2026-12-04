@@ -120,6 +120,7 @@ _MAX_PROMPT_CHARS = 32_000
 _MAX_SKILL_REFS_COUNT = 32
 # 手动派活默认推迟 2 秒再入队：给调用方一个可确认的窗口，避免同一时刻重复派发。
 _MANUAL_DISPATCH_DELAY_SECONDS = 2.0
+_CLAIM_CLOCK_PROJECTION_PREFIX = "reservation-ready:"
 # 调度仓库单个状态文件允许缓存的最大字节数。
 _STORE_PAYLOAD_CACHE_MAX_BYTES = 4 * 1024 * 1024
 # 调度仓库状态缓存定期复核磁盘的最小间隔时间。
@@ -2135,6 +2136,7 @@ class _SchedulerStoreSupport:
             source = self._claim_store_generation()
             if source is None:
                 return False
+            source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source}"
             old_size = clock.path.stat().st_size if clock.exists() else 0
             raw = None
             if not old_size:
@@ -2188,6 +2190,38 @@ class _SchedulerStoreSupport:
         run, _error = self._parse_run(store["runs"].get(run_id))
         return run is not None and _claim_matches(run, claim_id) and run["status"] in {"claimed", "running"}
 
+    def refresh_due_projection(self, expected, *, now: float, deadline: float,
+                               commit_slice: float | None = None) -> float | None:
+        """只重建匹配的到期提示。原账代次和运行续租在同一叶锁下复核。"""
+        with scheduler_tick_deadline(deadline):
+            source = self._tick_store_source(asset_lock=False)
+            static, claims = _due_components(source.store, now=now)
+            if commit_slice is not None:
+                # 旧账已完成一次读证，单独限制发表阶段，避免大账每片读到末尾又从头来。
+                deadline = time.monotonic() + commit_slice
+            _check_scheduler_write_budget(deadline)
+            if source.generation is None:
+                # 缺失的 owner 不建目录。并发创建先发表新投影，旧投影的比较写会失败。
+                return self.due_index.publish_due(
+                    self.due_owner, 0.0, now=max(time.time(), expected[1]), deadline=deadline,
+                    expected_projection=expected,
+                )
+            with locked_json_path(self.store_path, deadline_s=deadline):
+                if self._foreign_asset_batch_visible():
+                    raise _asset_batch_pending_error()
+                self._check_tick_write_source(source)
+                renewals = self._claim_clock.apply_selected_renewals(
+                    source.store["runs"], {key: row[0] for key, row in claims.items()}, deadline=deadline,
+                    static_projection=(f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source.generation}", static),
+                )
+                lease_due = min((_positive_timestamp(renewals[key].get("claim_expires_at")) or row[1]
+                                 for key, row in claims.items()), default=0.0)
+                next_due = min((due for due in (static, lease_due) if due), default=0.0)
+                return self.due_index.publish_due(
+                    self.due_owner, next_due, now=max(time.time(), expected[1]), deadline=deadline,
+                    expected_projection=expected,
+                )
+
     def _claim_store_generation(self) -> str | None:
         try:
             stamp = cache_stat_signature(self.store_path.stat(follow_symlinks=False))
@@ -2209,6 +2243,7 @@ class _SchedulerStoreSupport:
         source = self._claim_store_generation()
         if source is None:
             return
+        source = f"{_CLAIM_CLOCK_PROJECTION_PREFIX}{source}"
         old_size = clock.path.stat().st_size if clock.exists() else 0
         if not old_size:
             if admission is None:

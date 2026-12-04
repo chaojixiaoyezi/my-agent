@@ -5,6 +5,7 @@ import math
 import sqlite3
 import threading
 import time
+from collections import deque
 from contextlib import closing
 from dataclasses import dataclass
 from pathlib import Path
@@ -12,6 +13,10 @@ from pathlib import Path
 from .storage_backend import ensure_sqlite_wal
 
 _DEADLINES = {"runtime_wake": "next_wake_at", "scheduler_due": "next_job_due_at", "maintenance": "next_maintenance_at"}
+_UNKNOWN_FACTS = "(hard_facts IS NULL OR soft_facts IS NULL OR facts_checked_at IS NULL)"
+_KNOWN_FACTS = "(hard_facts IS NOT NULL AND soft_facts IS NOT NULL AND facts_checked_at IS NOT NULL)"
+_DEADLINE_READY_FACTS = f"({_KNOWN_FACTS} OR facts_checked_at IS NULL)"
+_LAST_FACT_ATTEMPT = "COALESCE(facts_checked_at,0)"
 _REVISION_LOCK = threading.Lock()
 _REVISION = time.time_ns()
 
@@ -67,24 +72,43 @@ class OwnerActivityIndex:
                 WHERE hard_facts IS NULL OR soft_facts IS NULL OR facts_checked_at IS NULL""")
             for column in _DEADLINES.values():
                 conn.execute(f"CREATE INDEX IF NOT EXISTS owner_activity_{column} ON owner_activity({column})")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_unknown_attempt
+                ON owner_activity({_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id) WHERE {_UNKNOWN_FACTS}""")
+            conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_known_checked
+                ON owner_activity(facts_checked_at) WHERE {_KNOWN_FACTS}""")
+            for column in _DEADLINES.values():
+                conn.execute(f"""CREATE INDEX IF NOT EXISTS owner_activity_ready_{column}
+                    ON owner_activity({column}) WHERE {_DEADLINE_READY_FACTS} AND {column} IS NOT NULL""")
             persisted = conn.execute("SELECT MAX(revision) FROM (SELECT MAX(facts_revision) AS revision FROM owner_activity "
                 "UNION ALL SELECT MAX(revision) FROM deadline_revisions)").fetchone()[0]
         # 重启恰遇墙钟回退时，也不能用较低的进程序号覆盖已持久化修订。
         with _REVISION_LOCK:
             _REVISION = max(_REVISION, int(persisted or 0))
 
-    def _connect(self):
+    def _connect(self, *, timeout=None):
         from .io.sqlite_pool import open_budgeted_sqlite
-        conn = open_budgeted_sqlite(self.path)
+        options = {} if timeout is None else {"timeout": timeout}
+        conn = open_budgeted_sqlite(self.path, **options)
         conn.row_factory = sqlite3.Row
         return conn
 
-    def note_deadline(self, owner, kind, due_wall: float | None, *, revision: int):
+    def note_deadline(self, owner, kind, due_wall: float | None, *, revision: int,
+                      timeout=None, is_current=None, clear_existing=False):
         column = _DEADLINES[kind]
         if due_wall is not None and not math.isfinite(due_wall):
             raise ValueError("deadline must be finite or None")
         key = owner_key(owner)
-        with closing(self._connect()) as conn, conn:
+        with closing(self._connect() if timeout is None else self._connect(timeout=timeout)) as conn, conn:
+            if is_current is not None:
+                # 先占 SQLite 写事务，再检查内存代次。忘记 owner 先撤销代次，再删投影。
+                conn.execute("BEGIN IMMEDIATE")
+                if not is_current():
+                    return
+            if clear_existing and conn.execute(
+                f"SELECT 1 FROM owner_activity WHERE provider=? AND owner_kind=? AND owner_id=? AND {column} IS NOT NULL",
+                key,
+            ).fetchone() is None:
+                return
             changed = conn.execute("""INSERT INTO deadline_revisions VALUES(?,?,?,?,?)
                 ON CONFLICT(provider,owner_kind,owner_id,kind) DO UPDATE SET revision=excluded.revision
                 WHERE excluded.revision > deadline_revisions.revision""", (*key, kind, revision)).rowcount
@@ -118,23 +142,34 @@ class OwnerActivityIndex:
         return {**dict(row), "deadline_revisions": {row["kind"]: row["revision"] for row in revisions}}
 
     def priority_owners(self, *, now, facts_before, limit):
-        """只取有界候选；缺失和过期事实优先，不能把未知排成安静owner。"""
+        """到期项保留席位，读失败的 owner 到复核时刻后按最早尝试顺序重试。"""
         limit = max(1, int(limit))
-        frontiers = [
-            ("hard_facts IS NULL OR soft_facts IS NULL OR facts_checked_at IS NULL",
-             "provider,owner_kind,owner_id", ()),
-            ("facts_checked_at<=?", "facts_checked_at", (facts_before,)),
-            *((f"{column}<=?", column, (now,)) for column in _DEADLINES.values()),
-        ]
-        candidates = {}
         with closing(self._connect()) as conn:
-            # 各前沿沿索引直接取页，避免 LIMIT 前全表 OR 扫描与排序。
-            for predicate, ordering, parameters in frontiers:
-                rows = conn.execute(
-                    f"SELECT provider,owner_kind,owner_id FROM owner_activity WHERE {predicate} "
-                    f"ORDER BY {ordering} LIMIT ?", (*parameters, limit))
-                candidates.update((tuple(row), None) for row in rows)
-        return list(candidates)[:limit]
+            unknown = deque(map(tuple, conn.execute(
+                f"SELECT provider,owner_kind,owner_id FROM owner_activity "
+                f"WHERE {_UNKNOWN_FACTS} AND {_LAST_FACT_ATTEMPT}<=MAX(0,?) "
+                f"ORDER BY {_LAST_FACT_ATTEMPT},provider,owner_kind,owner_id LIMIT ?",
+                (facts_before, limit),
+            )))
+            stale = deque(map(tuple, conn.execute(
+                "SELECT provider,owner_kind,owner_id FROM owner_activity INDEXED BY owner_activity_known_checked "
+                f"WHERE {_KNOWN_FACTS} AND facts_checked_at<=? ORDER BY facts_checked_at LIMIT ?",
+                (facts_before, limit),
+            )))
+            deadlines = [
+                deque(map(tuple, conn.execute(
+                    f"SELECT provider,owner_kind,owner_id FROM owner_activity INDEXED BY owner_activity_ready_{column} "
+                    f"WHERE {_DEADLINE_READY_FACTS} AND {column}<=? ORDER BY {column} LIMIT ?",
+                    (now, limit),
+                )))
+                for column in _DEADLINES.values()
+            ]
+
+        candidates = {}
+        _take_priority_candidates(deadlines, candidates, (limit + 1) // 2)
+        _take_priority_candidates([unknown, stale], candidates, limit)
+        _take_priority_candidates(deadlines, candidates, limit)
+        return list(candidates)
 
     def forget_owner(self, owner):
         """只清失效投影，不删除任何owner权威文件。"""
@@ -184,3 +219,12 @@ class OwnerActivityIndex:
             else:
                 with closing(self._connect()) as conn, conn:
                     conn.execute("INSERT OR IGNORE INTO owner_activity(provider,owner_kind,owner_id) VALUES(?,?,?)", owner_key(owner))
+
+
+def _take_priority_candidates(frontiers, candidates, limit):
+    active = deque(frontier for frontier in frontiers if frontier)
+    while len(candidates) < limit and active:
+        frontier = active.popleft()
+        candidates[frontier.popleft()] = None
+        if frontier:
+            active.append(frontier)

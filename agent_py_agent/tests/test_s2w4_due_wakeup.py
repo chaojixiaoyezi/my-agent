@@ -46,10 +46,10 @@ def test_runtime_notifications_are_after_commit_and_keep_exact_cas(tmp_path):
     assert callable(getattr(input_lifecycle, "add_wake_listener", None))
     notifications = []
 
-    def listener(path, row, revision):
+    def listener(path, revision):
+        assert path == repo.db_path
         current = RuntimeRepository(path, read_only=True).next_runtime_wake()
-        assert (dict(current) if current else None) == row
-        notifications.append(revision)
+        notifications.append((revision, current["next_due_at"], current["status"]))
 
     remove = input_lifecycle.add_wake_listener(listener)
     try:
@@ -61,7 +61,10 @@ def test_runtime_notifications_are_after_commit_and_keep_exact_cas(tmp_path):
         assert replacement["wake_id"] == claim["wake_id"]
         assert not repo.settle_runtime_wake(claim)
         assert repo.read_runtime_wake(claim["wake_id"]) == replacement
-        assert notifications == sorted(set(notifications)) and len(notifications) == 4
+        assert notifications == sorted(set(notifications))
+        assert [item[1:] for item in notifications] == [
+            (100, "pending"), (100, "claimed"), (100, "claimed"), (500, "pending"),
+        ]
     finally:
         remove()
 

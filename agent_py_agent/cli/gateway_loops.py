@@ -2279,6 +2279,15 @@ def _attach_shared_owner_registry(agent: SimpleAgent, context: GatewayRunContext
         _print_gateway_loop_error("gateway_request_worker.owner_registry", "owner-registry", exc)
 
 
+@dataclass(frozen=True, slots=True)
+class _RuntimeWakeNotice:
+    path: Path
+    revision: int
+    cursor: object | None = None
+    source_version: tuple | None = None
+    restarted: bool = False
+
+
 class _OwnerWakeHints:
     """后台组合根只维护提示；通知锁不参与权威写事务，堆锁永不跨I/O。"""
 
@@ -2323,6 +2332,13 @@ class _OwnerWakeHints:
         self._due_notice_inflight = None
         self._due_later = OrderedDict()
         self._due_fast_at = None
+        self._runtime_owners_dir = Path(self.home.owners_dir).absolute()
+        self._runtime_work_event = threading.Event()
+        self._runtime_work_thread = None
+        self._runtime_notices = OrderedDict()
+        self._runtime_discovered = OrderedDict()
+        self._runtime_notice_inflight = None
+        self._runtime_armed = {}
         self._due_work_limit = _positive_int_config(
             self.base, "owner_agent_pool_max_agents", default=_OWNER_POOL_DEFAULT_COUNT,
         )
@@ -2350,6 +2366,8 @@ class _OwnerWakeHints:
     def start(self):
         self.timer.start()
         with self._due_work_lock:
+            if self._runtime_work_thread is None and not self._closed_event.is_set():
+                self._runtime_work_thread = start_gateway_loop_thread("gateway-runtime-projection", self._run_runtime_work)
             if self._due_work_thread is None and not self._closed_event.is_set():
                 self._due_work_thread = start_gateway_loop_thread("gateway-scheduler-projection", self._run_due_work)
 
@@ -2362,10 +2380,16 @@ class _OwnerWakeHints:
         with self._due_work_lock:
             self._due_notices.clear()
             self._due_later.clear()
+            self._runtime_notices.clear()
+            self._runtime_discovered.clear()
+            self._runtime_notice_inflight = None
+            self._runtime_work_event.set()
             self._due_work_event.set()
-            worker = self._due_work_thread
-        if worker is not None:
-            worker.join(timeout=2)
+            workers = (self._runtime_work_thread, self._due_work_thread)
+        deadline = time.monotonic() + 2
+        for worker in workers:
+            if worker is not None:
+                worker.join(timeout=max(0.0, deadline - time.monotonic()))
         self.discovery.close()
         self.timer.stop(2)
         for event in self.events.values():
@@ -2484,35 +2508,162 @@ class _OwnerWakeHints:
             )
 
     def _runtime_owner(self, path):
-        path = Path(path).resolve()
-        relative = path.parent.relative_to(Path(self.home.owners_dir).resolve()).parts
+        # 提交线程只做路径匹配。真正打开时由只读连接验证目录、文件和数据库代次。
+        relative = Path(path).absolute().parent.relative_to(self._runtime_owners_dir).parts
         if len(relative) == 2 and relative[0] == "local":
             return ("local", "main" if relative[1] == "main" else "user", relative[1])
         if len(relative) == 4 and relative[0] == "providers" and relative[2] in ("users", "groups"):
             return (relative[1], "user" if relative[2] == "users" else "group", relative[3])
         raise ValueError("wake source is not a canonical owner database")
 
-    def _runtime_changed(self, path, _row, _revision):
+    def _runtime_changed(self, path, revision):
         try:
             owner = self._runtime_owner(path)
         except ValueError:
             return
-        with self._notice_lock:
-            if not self._closed:
-                self._refresh_runtime(owner, path, force=True)
+        self._enqueue_runtime_notice(owner, path, revision, changed=True)
 
-    def _refresh_runtime(self, owner, path, *, force=False):
+    def _enqueue_runtime_notice(self, owner, path, revision, *, changed):
+        with self._due_work_lock:
+            if self._closed_event.is_set():
+                return
+            queued = self._runtime_notices.get(owner)
+            if queued is not None and (not changed or revision <= queued.revision):
+                return
+            inflight = self._runtime_notice_inflight
+            if inflight is not None and inflight[0] == owner:
+                if not changed or revision <= inflight[1]:
+                    return
+                self._runtime_notice_inflight = None
+            if changed:
+                self._runtime_discovered.pop(owner, None)
+                self._runtime_notices[owner] = _RuntimeWakeNotice(path, revision)
+            elif len(self._runtime_notices) < self._due_work_limit:
+                self._runtime_discovered.setdefault(owner, _RuntimeWakeNotice(path, revision))
+            if len(self._runtime_notices) + len(self._runtime_discovered) > self._due_work_limit:
+                if self._runtime_discovered:
+                    self._runtime_discovered.popitem(last=False)
+                else:
+                    self._runtime_notices.popitem(last=False)
+                    self.events["runtime_wake"].set()  # 通知超限时立即交给原有界发现。
+            if not (self._runtime_notices or self._runtime_discovered):
+                return
+            self._runtime_work_event.set()
+
+    def _run_runtime_work(self):
+        from ..agent.io.sqlite_pool import SQLITE_POOLED_CAPACITY_WAIT_SECONDS
+
+        while not self._closed_event.is_set():
+            self._runtime_work_event.wait()
+            with self._due_work_lock:
+                if self._closed_event.is_set():
+                    return
+                if self._runtime_notices:
+                    owner, notice = self._runtime_notices.popitem(last=False)
+                    pending, changed = self._runtime_notices, True
+                elif self._runtime_discovered:
+                    owner, notice = self._runtime_discovered.popitem(last=False)
+                    pending, changed = self._runtime_discovered, False
+                else:
+                    self._runtime_work_event.clear()
+                    continue  # 等待唤醒到入锁之间，该 owner 可能已经被忘记。
+                inflight = self._runtime_notice_inflight = (owner, notice.revision)
+                if not (self._runtime_notices or self._runtime_discovered):
+                    self._runtime_work_event.clear()
+            continuation = None
+            try:
+                continuation = self._refresh_runtime(owner, notice, changed, SQLITE_POOLED_CAPACITY_WAIT_SECONDS)
+            except Exception as exc:
+                self._hint_failures += 1
+                logging.getLogger(__name__).warning(
+                    "RUNTIME_WAKE_NOTICE_REFRESH_FAILED error_type=%s effect_outcome=wake_committed "
+                    "next_action=authoritative_wake_backstop", type(exc).__name__, exc_info=True,
+                )
+            finally:
+                with self._due_work_lock:
+                    if self._runtime_notice_inflight == inflight:
+                        self._runtime_notice_inflight = None
+                        if continuation is not None:
+                            self._continue_runtime_notice(owner, pending, continuation, changed=changed)
+
+    def _continue_runtime_notice(self, owner, pending, continuation, *, changed):
+        if len(self._runtime_notices) + len(self._runtime_discovered) >= self._due_work_limit:
+            if not changed:
+                return
+            if self._runtime_discovered:
+                self._runtime_discovered.popitem(last=False)
+            else:
+                self.events["runtime_wake"].set()
+                return  # 等新提交的通知先完成，原发现会重新接手旧页。
+        pending[owner] = continuation
+        self._runtime_work_event.set()
+
+    @staticmethod
+    def _runtime_source_version(path):
+        def identity(target):
+            try:
+                info = target.stat()
+            except FileNotFoundError:
+                return None
+            return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+        return identity(path), identity(path.with_name(path.name + "-wal"))
+
+    def _refresh_runtime(self, owner, notice, changed, budget):
+        from ..agent.runtime_db.input_lifecycle import (
+            remember_runtime_wake_candidate,
+            runtime_wake_ready_at,
+        )
         from ..agent.runtime_db.repository import RuntimeRepository
 
-        row = RuntimeRepository(path, read_only=True).next_runtime_wake() if Path(path).is_file() else None
-        due = (row["lease_until"] if row["status"] == "claimed" else max(row["next_due_at"], row["retry_after"])) if row else None
-        self._publish(owner, "runtime_wake", due, force=force)
+        path, revision = notice.path, notice.revision
+        version = self._runtime_source_version(path)
+        row, due = None, None
+        if version[0] is not None:
+            cursor = notice.cursor if version == notice.source_version else None
+            changed_between_pages = notice.cursor is not None and cursor is None
+            if changed_between_pages and notice.restarted:
+                return  # 高频非 wake 写入也会改变 WAL，交原扫描间隔重新核账。
+            repo = RuntimeRepository(path, read_only=True, existing_only=True)
+            row, next_cursor = repo.runtime_wake_page(cursor=cursor, deadline=time.monotonic() + budget)
+            if cursor is not None and version != self._runtime_source_version(path):
+                return None if notice.restarted else _RuntimeWakeNotice(path, revision, restarted=True)
+            if next_cursor is not None:
+                return _RuntimeWakeNotice(path, revision, next_cursor, version, notice.restarted or changed_between_pages)
+            due = runtime_wake_ready_at(row)
+
+        def is_current():
+            with self._due_work_lock:
+                return not self._closed_event.is_set() and self._runtime_notice_inflight == (owner, revision)
+
+        with self._due_work_lock:
+            if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
+                return
+            remember_runtime_wake_candidate(path, row["wake_id"] if row is not None else None)
+            previous = self._runtime_armed.get(owner)
+            if not changed and previous is not None and due is not None and (
+                previous == due or max(previous, due) <= time.time()
+            ):
+                # 已过期又没有新写入，交给原扫描兜底，避免通知自激。
+                return
+        self.index.note_deadline(
+            owner, "runtime_wake", due, revision=revision, timeout=budget, is_current=is_current,
+            clear_existing=not changed and due is None and previous is None,
+        )
+        with self._due_work_lock:
+            if self._closed_event.is_set() or self._runtime_notice_inflight != (owner, revision):
+                return
+            self.timer.schedule((owner, "runtime_wake"), due)
+            if due is None:
+                self._runtime_armed.pop(owner, None)
+            else:
+                self._runtime_armed[owner] = due
 
     def refresh_scheduler(self, *, made_progress=False):
         # 全局最小值只重建一个提示，不全表取快照；原claim分页仍是唯一领取路径。
         with self._notice_lock:
             if not self._closed:
-                due = self.due_index.next_due_at()
+                due = self.due_index.next_due_at(conservative_legacy=True)
                 if due is not None and due <= time.time() and not made_progress:
                     due = time.time() + self.backstop
                 self.timer.schedule(("scheduler-backstop", "scheduler_due"), due)
@@ -2524,8 +2675,18 @@ class _OwnerWakeHints:
                 self._due_later.pop(owner, None)
                 if self._due_notice_inflight is not None and self._due_notice_inflight[0] == owner:
                     self._due_notice_inflight = None
+                self._runtime_notices.pop(owner, None)
+                self._runtime_discovered.pop(owner, None)
+                if not (self._runtime_notices or self._runtime_discovered):
+                    self._runtime_work_event.clear()
+                if self._runtime_notice_inflight is not None and self._runtime_notice_inflight[0] == owner:
+                    self._runtime_notice_inflight = None
+                self._runtime_armed.pop(owner, None)
+                self.timer.cancel((owner, "runtime_wake"))
             self._continuation_seen.pop(owner, None)
             for kind in self.events:
+                if kind == "runtime_wake":
+                    continue
                 key = (owner, kind)
                 self.timer.cancel(key)
                 self._armed.pop(key, None)
@@ -2558,7 +2719,7 @@ class _OwnerWakeHints:
         with self._notice_lock:
             if self._closed:
                 return
-            self._refresh_runtime(owner, runtime_db_path(home))
+            self._enqueue_runtime_notice(owner, runtime_db_path(home), next_hint_revision(), changed=False)
             self._publish(owner, "scheduler_due", self.due_index.next_due_at(owner))
             self.note_maintenance(owner, home)
 
@@ -6217,6 +6378,7 @@ class _GatewaySchedulerDueController:
         self._startup_started_at = time.monotonic()
         self._legacy_repair_done = False
         self._legacy_repair_retry_at = 0.0
+        self._projection_repair_at = 0.0
         self._base_agent = _gateway_agent_from_context(context)
         self._registry = shared_active_owner_registry(getattr(context, "agent", None))
         repository = getattr(self._base_agent, "scheduler_repository", None)
@@ -6239,10 +6401,16 @@ class _GatewaySchedulerDueController:
     # LLM: 未索引旧表修复不得挡在已索引任务的首次 tick 前。
     # 函数用途: 立即运行到期唤醒循环，重型修复交由后续 tick。
     def run(self, stop_event: threading.Event) -> None:
-        _run_hinted_controller(
-            self, stop_event,
-            _LoopSite("scheduler-due", "gateway_scheduler_due.tick", "scheduler-due", self.interval),
+        self._projection_worker = DurableDaemonThreadPoolExecutor(
+            max_workers=1, thread_name_prefix="scheduler-due-projection-repair",
         )
+        try:
+            _run_hinted_controller(
+                self, stop_event,
+                _LoopSite("scheduler-due", "gateway_scheduler_due.tick", "scheduler-due", self.interval),
+            )
+        finally:
+            self._projection_worker.shutdown(wait=False, cancel_futures=True)
 
     # LLM: 失败不标完成，下一拍仍可重试；保护期不阻塞原 due 索引消费。
     # 函数用途: 保护期后补一次旧调度表索引。
@@ -6255,6 +6423,8 @@ class _GatewaySchedulerDueController:
                 self._base_agent.home_paths.owners_dir
             )
             self._legacy_repair_done = repaired.get("completed") is True
+            if repaired.get("indexed"):
+                self._projection_repair_at = 0.0
             if int(repaired.get("scanned") or 0) or int(repaired.get("errors") or 0):
                 print(
                     "[gateway-scheduler-due] legacy repair "
@@ -6267,14 +6437,52 @@ class _GatewaySchedulerDueController:
             if not self._legacy_repair_done:
                 self._legacy_repair_retry_at = time.monotonic() + BACKGROUND_MAIN_ERROR_BACKOFF_SECONDS
 
+    def _repair_projection_page(self, now: float) -> None:
+        worker = getattr(self, "_projection_worker", None)
+        if worker is None:
+            return
+        future = getattr(self, "_projection_future", None)
+        if future is None:
+            pending = self._projection_repair_at
+            if pending is None or pending > now:
+                return
+            future = self._projection_future = worker.submit(
+                self._due_index.repair_due_projection_page, self._base_agent.home_paths.owners_dir.parent,
+                now=now, limit=self._claim_limit, retry_delay=self._lease_seconds,
+                slice_seconds=STORAGE_LANE_SLICE_MS / 1000.0,
+            )
+            event = getattr(self, "_wake_event", None)
+            if event is not None:
+                def wake_for_remaining(completed):
+                    if not completed.cancelled() and (completed.exception() is not None or completed.result() is not None):
+                        event.set()
+
+                future.add_done_callback(wake_for_remaining)
+            return
+        if not future.done():
+            return
+        self._projection_future = None
+        try:
+            pending = future.result()
+        except Exception as exc:
+            _print_gateway_loop_error("gateway_scheduler_due.projection_repair", "scheduler-due", exc)
+            pending = now + self._lease_seconds
+        self._projection_repair_at = max(now + self.interval, pending) if pending is not None else None
+        hints = getattr(self, "_wake_hints", None)
+        if hints is not None:
+            hints.timer.schedule(("scheduler-projection-repair", "scheduler_due"), self._projection_repair_at)
+
     # LLM: 登记表实际提供 snapshot；每次 record 前按同一身份键检查活跃状态，只抑制重复宣告不跳过登记刷新。
     # 函数用途: 先唤醒已索引 owner，再于保护期后补旧索引，不重复刷屏宣告。
     def tick(self, *, now: float | None = None) -> int:
+        current = time.time() if now is None else now
+        self._repair_projection_page(current)
         rows = self._due_index.claim_due_owners(
             now=now,
             limit=self._claim_limit,
             lease_seconds=self._lease_seconds,
             slow_seconds=self._slow_seconds,
+            conservative_legacy=True,
         )
         announced = 0
         for row in rows:

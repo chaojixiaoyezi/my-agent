@@ -2,6 +2,25 @@
 # 模块用途: 把原任务期限或定时字条转换成规范会话唤醒，不新建队列。
 from __future__ import annotations
 
+from pathlib import Path
+
+
+class _WakeSourceReadError(ValueError):
+    def __init__(self, report):
+        self.error_type = str(report.get('error_type') or 'DataCorruptionError')
+        self.transient = self.error_type in {'BlockingIOError', 'InterruptedError', 'TimeoutError'}
+        path = report.get('path')
+        try:
+            stat = Path(path).stat() if path else None
+        except OSError:
+            stat = None
+        # 仅持久化摘要，避免将本机路径或坏记录内容写入 RuntimeDB。
+        self.generation = (
+            (path, stat.st_dev, stat.st_ino, stat.st_size, stat.st_mtime_ns, stat.st_ctime_ns)
+            if stat is not None else (path,)
+        )
+        super().__init__('唤醒转换来源不可读')
+
 
 # LLM: quota→SQL claim窗口覆盖原文件效果；新重排后旧claim不能expire/publish，complete/release另CAS。task_link_status保原缺失/终态退休和unknown保留信号。
 # 函数用途: 消费一条已由调用方认领的原字条，成功后仅完成这一条责任。
@@ -18,7 +37,9 @@ def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
                 if wake['kind'] == 'task_input_deadline':
                     inputs.reconcile(task_id,now=now,schedule=False,admission=admission)
                     return
-                thread = inputs.store.tasks.thread_for(task_id)
+                thread, error = inputs.store.tasks.thread_for_report(task_id)
+                if error is not None:
+                    raise _WakeSourceReadError(error)
                 if thread is not None and task_link_status(thread.thread_id,task_id) not in {'terminal','missing'}:
                     inputs.store.wakes.raise_signal({'thread_id':thread.thread_id,'urgency':'normal',
                         'reason':'wake_queue_due','root_task_id':task_id,'source_agent_id':'wake-queue',
@@ -29,7 +50,7 @@ def consume_runtime_wake(inputs, wake, *, now, complete, task_link_status):
     if complete() and wake['kind'] == 'task_input_deadline':
         link,error = inputs.store.tasks.load_report(task_id)
         if error:
-            raise ValueError('输入任务记录不可读')
+            raise _WakeSourceReadError(error)
         if link is not None:
             inputs.schedule(task_id)
     return True

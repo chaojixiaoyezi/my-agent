@@ -13,7 +13,7 @@ NOW = 1000
 FACTS_BEFORE = 900
 KINDS = ("runtime_wake", "scheduler_due", "maintenance")
 COLUMNS = ("next_wake_at", "next_job_due_at", "next_maintenance_at")
-CASES = ("fresh", "future", "unknown", "stale", *KINDS, "mixed")
+CASES = ("fresh", "future", "unknown", "retry_deferred", "stale", *KINDS, "mixed")
 
 
 def _state(case, number):
@@ -21,20 +21,21 @@ def _state(case, number):
         "fresh": (0, 0, 2000, None, None, None),
         "future": (0, 0, 2000, 2001, 2002, 2003),
         "unknown": (
-            (None, 0, 2000, None, None, None),
-            (0, None, 2000, None, None, None),
+            (None, 0, 800, None, None, None),
+            (0, None, 800, None, None, None),
             (0, 0, None, None, None, None),
         )[number % 3],
+        "retry_deferred": (None, None, NOW, NOW, NOW, NOW),
         "stale": (0, 0, FACTS_BEFORE, None, None, None),
         "runtime_wake": (0, 0, 2000, NOW, None, None),
         "scheduler_due": (0, 0, 2000, None, NOW, None),
         "maintenance": (0, 0, 2000, None, None, NOW),
     }
     if case == "mixed":
-        # 第一类同时命中五个前沿，其余四类只命中自己的前沿。
+        # 已知陈旧项同时命中三个到期前沿；失败读取按自己的时钟重试。
         return (
             (None, None, 800, 800, 800, 800),
-            states["stale"], states["runtime_wake"],
+            (0, 0, FACTS_BEFORE, 800, 800, 800), states["runtime_wake"],
             states["scheduler_due"], states["maintenance"],
         )[number % 5]
     return states[case]
@@ -110,7 +111,7 @@ def test_priority_frontiers_bound_vm_steps_and_materialized_rows(
         "plans": [item["plan"] for item in observations], "result": result,
     }))
     _assert_bounded(result, observations, steps)
-    if case in {"fresh", "future"}:
+    if case in {"fresh", "future", "retry_deferred"}:
         assert result == []
     else:
         assert len(result) == 4
@@ -175,7 +176,8 @@ def test_checked_facts_advance_to_every_remaining_candidate(tmp_path, case):
 
 
 @pytest.mark.parametrize("kind,column", zip(KINDS, COLUMNS))
-def test_cancelled_deadline_and_unknown_facts_keep_revision_and_idle_guards(tmp_path, kind, column):
+def test_cancelled_deadline_and_unknown_facts_keep_revision_and_idle_guards(tmp_path, monkeypatch, kind, column):
+    monkeypatch.setattr("agent_py_agent.agent.owner_activity_index.time.time", lambda: NOW)
     index = OwnerActivityIndex(tmp_path / "activity.db")
     owner = ("feishu", "user", "alice")
     index.note_facts(owner, False, False, revision=8)
@@ -197,7 +199,8 @@ def test_cancelled_deadline_and_unknown_facts_keep_revision_and_idle_guards(tmp_
     index.note_deadline(owner, other, None, revision=2)
     index.note_facts(owner, None, None, revision=9)
     index.note_facts(owner, False, False, revision=8)
-    assert index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=1) == [owner]
+    assert index.priority_owners(now=NOW, facts_before=FACTS_BEFORE, limit=1) == []
+    assert index.priority_owners(now=NOW + 100, facts_before=NOW, limit=1) == [owner]
     report = index.idle_report(owner, wake_margin_seconds=5, idle_seconds=10, now=NOW)
     assert not report.idle and {"hard_facts", "soft_facts"} <= set(report.unknown_sources)
     assert index.row(owner)["facts_revision"] == 9
@@ -216,7 +219,7 @@ def test_periodic_discovery_advances_despite_a_permanently_unknown_hint(tmp_path
     monkeypatch.setattr(discovery, "_owner_fact_kind", lambda home: "hard")
     index = OwnerActivityIndex(tmp_path / "activity.db")
     stuck = ("feishu", "user", "a-stuck")
-    index.note_facts(stuck, None, None, revision=1)
+    index.rebuild([stuck])
     index.note_facts(("feishu", "user", "b-fresh"), False, False, revision=1)
     binding = discovery.bind_owner_activity_index(owners, index, sweep_seconds=1800, freshness_seconds=60)
     try:

@@ -2,10 +2,13 @@
 # 模块用途: 防旧到期消费者删掉重排字条，并在输入静默取消后安全结束准确执行账。
 from __future__ import annotations
 
+import math
+import os
 import threading
 import time
+from collections import OrderedDict
+from dataclasses import dataclass
 from functools import wraps
-from pathlib import Path
 
 from ..common.strict_json import load_strict_json
 from ..owner_activity_index import next_hint_revision
@@ -18,10 +21,100 @@ from .operations import (
 _WAKE_LISTENER_LOCK = threading.Lock()
 _WAKE_LISTENERS = {}
 _wake_listener_failures = 0
+# 旧库按到期索引分片查找待唤醒行，每片结束归还只读连接。
+_RUNTIME_WAKE_READ_PAGE_COUNT = 256
+# 缓存最近发现的字条主键，下一次发现必须从权威库重新确认。
+_RUNTIME_WAKE_CANDIDATE_CACHE_COUNT = 256
+_RUNTIME_WAKE_CANDIDATE_LOCK = threading.Lock()
+_RUNTIME_WAKE_CANDIDATES: OrderedDict[str, str] = OrderedDict()
+
+
+@dataclass(frozen=True, slots=True)
+class _RuntimeWakeCursor:
+    next_due_at: float
+    rowid: int
+    best: dict
+
+
+def runtime_wake_ready_at(row):
+    if row is None:
+        return None
+    if row["status"] == "claimed":
+        return math.nextafter(row["lease_until"], math.inf)
+    return max(row["next_due_at"], row["retry_after"])
+
+
+def remember_runtime_wake_candidate(db_path, wake_id: str | None) -> None:
+    """记录 Gateway 最近观察到的字条主键，供发现端范围查询前快速复核。"""
+    key = os.path.abspath(db_path)
+    with _RUNTIME_WAKE_CANDIDATE_LOCK:
+        if wake_id is None:
+            _RUNTIME_WAKE_CANDIDATES.pop(key, None)
+            return
+        _RUNTIME_WAKE_CANDIDATES[key] = wake_id
+        _RUNTIME_WAKE_CANDIDATES.move_to_end(key)
+        if len(_RUNTIME_WAKE_CANDIDATES) > _RUNTIME_WAKE_CANDIDATE_CACHE_COUNT:
+            _RUNTIME_WAKE_CANDIDATES.popitem(last=False)
+
+
+def _runtime_wake_candidate(db_path):
+    key = os.path.abspath(db_path)
+    with _RUNTIME_WAKE_CANDIDATE_LOCK:
+        wake_id = _RUNTIME_WAKE_CANDIDATES.get(key)
+        if wake_id is not None:
+            _RUNTIME_WAKE_CANDIDATES.move_to_end(key)
+        return wake_id
+
+
+def _runtime_wake_page(conn, cursor, limit):
+    # 1203 的状态/租约索引直接给出最早 claim，状态/到期索引分段推进 pending。
+    # 一旦未经退避的到期时间达到已确认最小值，后续行无法给出更早的期限。
+    if cursor is None:
+        claimed = conn.execute("SELECT * FROM wake_queue WHERE status='claimed' ORDER BY lease_until LIMIT 1").fetchone()
+        best = dict(claimed) if claimed is not None else None
+        tied = []
+    else:
+        best = cursor.best
+        lower = cursor.next_due_at
+        tied = conn.execute(
+            "SELECT rowid AS _wake_rowid, * FROM wake_queue WHERE status='pending' "
+            "AND next_due_at=? AND rowid>? ORDER BY rowid LIMIT ?", (lower, cursor.rowid, limit),
+        ).fetchall()
+    best_due = runtime_wake_ready_at(best) if best is not None else math.inf
+    rows = tied
+    if len(rows) < limit:
+        lower_bound = "AND next_due_at>? " if cursor is not None else ""
+        params = (cursor.next_due_at, best_due, limit - len(rows)) if cursor is not None else (best_due, limit)
+        rows.extend(conn.execute(
+            "SELECT rowid AS _wake_rowid, * FROM wake_queue WHERE status='pending' " + lower_bound
+            + "AND next_due_at<=? ORDER BY next_due_at, rowid LIMIT ?", params,
+        ).fetchall())
+    for result in rows:
+        row = dict(result)
+        rowid = row.pop("_wake_rowid")
+        lower = row["next_due_at"]
+        if best is not None and lower >= best_due:
+            return best, None
+        ready_at = runtime_wake_ready_at(row)
+        if best is None or ready_at < best_due:
+            best, best_due = row, ready_at
+        if lower >= best_due:
+            return best, None
+        cursor = _RuntimeWakeCursor(lower, rowid, best)
+    return best, cursor if len(rows) == limit else None
+
+
+def _next_runtime_wake(conn, deadline):
+    row, cursor = _runtime_wake_page(conn, None, _RUNTIME_WAKE_READ_PAGE_COUNT)
+    while cursor is not None:
+        if deadline is not None and time.monotonic() >= deadline:
+            raise TimeoutError("runtime wake scan exceeded its deadline")
+        row, cursor = _runtime_wake_page(conn, cursor, _RUNTIME_WAKE_READ_PAGE_COUNT)
+    return row
 
 
 def add_wake_listener(fn):
-    """运行库身份使用实际数据库路径，组合根再映射为本Cell的规范owner。"""
+    """订阅提交后的运行库失效通知。回调只接受数据库路径和修订，应只投递工作。"""
     token = object()
     with _WAKE_LISTENER_LOCK:
         _WAKE_LISTENERS[token] = fn
@@ -32,14 +125,16 @@ def add_wake_listener(fn):
     return remove
 
 
-def _notify_wake_change(owner_key, row_or_none):
+def _notify_wake_change(path):
     global _wake_listener_failures
-    revision = next_hint_revision()
     with _WAKE_LISTENER_LOCK:
         listeners = tuple(_WAKE_LISTENERS.values())
+    if not listeners:
+        return
+    revision = next_hint_revision()
     for listener in listeners:
         try:
-            listener(owner_key, row_or_none, revision)
+            listener(path, revision)
         except Exception:
             with _WAKE_LISTENER_LOCK:
                 _wake_listener_failures += 1
@@ -95,25 +190,34 @@ def _same_wake(conn, expected):
 # LLM: 发现、认领、收口共享原wake_queue；构造和方法不新建调度器，外层RuntimeRepository仍控制ro/事务。
 # 类用途: 为原运行库提供输入期限与静默退休的精确事务。
 class RuntimeInputLifecycleMixin:
-    def next_runtime_wake(self):
+    def next_runtime_wake(self, *, deadline=None):
         """只读最早可消费行，pending服从退避，claimed服从当前租期。"""
-        with self._runtime_connection() as conn:
-            row = conn.execute("SELECT * FROM wake_queue WHERE status IN ('pending','claimed') ORDER BY "
-                "CASE WHEN status='claimed' THEN lease_until ELSE MAX(next_due_at,retry_after) END,wake_id LIMIT 1").fetchone()
-        return dict(row) if row is not None else None
+        with self._runtime_read_snapshot(deadline=deadline) as conn:
+            return _next_runtime_wake(conn, deadline)
+
+    def runtime_wake_page(self, *, cursor=None, deadline):
+        """通知端按有界页推进退避字条，只读旧库原索引。"""
+        with self._runtime_read_snapshot(deadline=deadline) as conn:
+            return _runtime_wake_page(conn, cursor, _RUNTIME_WAKE_READ_PAGE_COUNT)
+
+    def runtime_wake_deadline_for_discovery(self, *, now, deadline):
+        """已有可领取字条时返回本拍时刻，其余用同一只读快照核算下一期限。"""
+        candidate = _runtime_wake_candidate(self.db_path)
+        with self._runtime_read_snapshot(deadline=deadline) as conn:
+            due = conn.execute(
+                "SELECT CASE WHEN EXISTS(SELECT 1 FROM wake_queue WHERE wake_id=:candidate AND "
+                "((status='claimed' AND lease_until<:now) OR "
+                "(status='pending' AND next_due_at<=:now AND retry_after<=:now))) THEN 1 "
+                "WHEN EXISTS(SELECT 1 FROM wake_queue WHERE status='claimed' AND lease_until<:now) THEN 1 "
+                "ELSE EXISTS(SELECT 1 FROM wake_queue WHERE status='pending' AND next_due_at<=:now AND retry_after<=:now) END",
+                {"candidate": candidate, "now": now},
+            ).fetchone()[0]
+            if due:
+                return now
+            return runtime_wake_ready_at(_next_runtime_wake(conn, deadline))
 
     def _wake_changed(self):
-        global _wake_listener_failures
-        # 无消费者时不额外读库；通知仍在原提交/连接上下文之后。
-        with _WAKE_LISTENER_LOCK:
-            registered = bool(_WAKE_LISTENERS)
-        if registered:
-            try:
-                row = self.next_runtime_wake()
-                _notify_wake_change(Path(self.db_path).resolve(), row)
-            except Exception:
-                with _WAKE_LISTENER_LOCK:
-                    _wake_listener_failures += 1
+        _notify_wake_change(self.db_path)
 
     # LLM: 只读索引页包括原lease到期claim，不因读取初始化库或改变状态；C的repo须read_only=True。
     # 函数用途: 找到有限的真实到期字条供原后台运输发现。
@@ -169,7 +273,7 @@ class RuntimeInputLifecycleMixin:
 
     # LLM: complete/release只能消费自己整行claim；并发upsert同id改期限/kind或新lease时零写，不能删除/回退新责任。
     # 函数用途: 完成精确字条，或按原字段退避重试。
-    def settle_runtime_wake(self, claim, *, retry_after=None):
+    def settle_runtime_wake(self, claim, *, retry_after=None, last_error="consume_failed", reset_attempts=False):
         with self.transaction() as conn:
             conn.execute('BEGIN IMMEDIATE')
             if claim['status'] != 'claimed' or not _same_wake(conn, claim):
@@ -177,9 +281,9 @@ class RuntimeInputLifecycleMixin:
             if retry_after is None:
                 conn.execute('DELETE FROM wake_queue WHERE wake_id=?', (claim['wake_id'],))
             else:
-                conn.execute("UPDATE wake_queue SET status='pending',retry_after=?,attempt_count=attempt_count+1,"
-                    "last_error='consume_failed',updated_at=? WHERE wake_id=?",
-                    (retry_after, time.time(), claim['wake_id']))
+                conn.execute("UPDATE wake_queue SET status='pending',retry_after=?,"
+                    "attempt_count=CASE WHEN ? THEN 1 ELSE attempt_count+1 END,last_error=?,updated_at=? WHERE wake_id=?",
+                    (retry_after, reset_attempts, last_error, time.time(), claim['wake_id']))
         self._wake_changed()
         return True
 

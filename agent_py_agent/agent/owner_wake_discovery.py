@@ -60,6 +60,7 @@ from .common.nofollow_fs import (
     read_text_beneath,
     write_bytes_atomic_beneath,
 )
+from .contracts.optimization_contracts import StoreSchemaNewerError
 from .contracts.storage_lane_budget import (
     STORAGE_LANE_SLICE_BYTES,
     STORAGE_LANE_SLICE_ENTRIES,
@@ -216,9 +217,11 @@ class _ActivityDiscovery:
             if home.is_dir() and not home.is_symlink() and key != ("local", "main", "main"):
                 targets[key] = OwnerHomeDiscoveryTarget(identity, home)
             elif key != ("local", "main", "main"):
-                self.index.forget_owner(key)
-                if self.forget_owner is not None:
-                    self.forget_owner(key)
+                try:
+                    if self.forget_owner is not None:
+                        self.forget_owner(key)
+                finally:
+                    self.index.forget_owner(key)
         cursor, scanned = None, len(targets)
         completed_sweep = False
         if after_cursor is not None or time.monotonic() >= self.next_sweep_at:
@@ -1625,12 +1628,40 @@ def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None 
         if policy is True:
             return True
         partial |= wake is None or policy is None
-    if (owner_has_pending_process_completions(owner_home)
+    if owner_has_pending_process_completions(owner_home):
+        return True
+    runtime_wake = _owner_runtime_wake_due(owner_home, deadline_out)
+    if (runtime_wake is True
             or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out)
             or _has_due_scheduler_fact(owner_home, deadline_out=deadline_out)):
         return True
     ledger = _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
-    return None if ledger is False and partial else ledger
+    return None if ledger is False and (partial or runtime_wake is None) else ledger
+
+
+def _owner_runtime_wake_due(owner_home: Path, deadline_out: list[float] | None) -> bool | None:
+    path = runtime_db_path(owner_home)
+    try:
+        if not S_ISREG(path.lstat().st_mode):
+            return None
+    except FileNotFoundError:
+        return False
+    except OSError:
+        return None
+    try:
+        deadline = time.monotonic() + STORAGE_LANE_SLICE_MS / 1000.0
+        repo = RuntimeRepository(path, read_only=True, existing_only=True)
+        due = repo.runtime_wake_deadline_for_discovery(now=time.time(), deadline=deadline)
+    except (OSError, StoreSchemaNewerError, TypeError, ValueError, sqlite3.Error):
+        return None
+    if due is None:
+        return False
+    if not math.isfinite(due):
+        return None
+    if due <= time.time():
+        return True
+    _add_deadline(deadline_out, due)
+    return False
 
 
 def _owner_has_soft_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool:

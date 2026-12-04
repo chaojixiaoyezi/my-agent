@@ -1913,6 +1913,8 @@ def _record_policy_page_reads(discovery, monkeypatch) -> list[Path]:
 def test_recovery_policy_pages_resume_across_257_interleaved_owners(tmp_path, monkeypatch):
     from agent_py_agent.agent import owner_wake_discovery as discovery
 
+    # 此用例固定按条数切页，避免繁忙磁盘让墙钟提前截断这一页。
+    monkeypatch.setattr(discovery, "STORAGE_LANE_SLICE_MS", 10_000)
     reads = _record_policy_page_reads(discovery, monkeypatch)
     homes_and_stores = []
     for index in range(257):

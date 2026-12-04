@@ -76,23 +76,29 @@ def test_all_canonical_writers_and_background_pass_close(monkeypatch, tmp_path, 
     home.mkdir(parents=True)
     repo = RuntimeRepository(home / "runtime.db")
     hints = loops._OwnerWakeHints(context)
-    scheduler_published = threading.Event()
+    published = {kind: threading.Event() for kind in ("runtime_wake", "scheduler_due")}
+    schedule = hints.timer.schedule
     note_deadline = hints.index.note_deadline
 
-    def track_deadline(owner, kind, due, *, revision):
-        result = note_deadline(owner, kind, due, revision=revision)
-        if owner == KEY and kind == "scheduler_due":
-            scheduler_published.set()
+    def track_timer(key, due):
+        result = schedule(key, due)
+        if key == (KEY, "runtime_wake"):
+            published["runtime_wake"].set()
         return result
 
+    def track_deadline(owner, kind, due, **kwargs):
+        result = note_deadline(owner, kind, due, **kwargs)
+        if owner == KEY and kind == "scheduler_due":
+            published[kind].set()
+        return result
+
+    monkeypatch.setattr(hints.timer, "schedule", track_timer)
     monkeypatch.setattr(hints.index, "note_deadline", track_deadline)
     removers = [due.add_due_listener(lambda *args: meter.notifications.append(("due", args))),
                 input_lifecycle.add_wake_listener(lambda *args: meter.notifications.append(("runtime", args)))]
     def step(operation, kind="runtime_wake", **kwargs):
-        if kind == "scheduler_due":
-            scheduler_published.clear()
-            return meter.step(operation, hints, kind, published=scheduler_published, **kwargs)
-        return meter.step(operation, hints, kind, **kwargs)
+        published[kind].clear()
+        return meter.step(operation, hints, kind, published=published[kind], **kwargs)
     try:
         hints.start()
         step(lambda: due.sync_owner(OWNER, store(200), now=100), "scheduler_due")
@@ -139,8 +145,20 @@ def test_runtime_meter_falsifies_helper_that_skips_hook(monkeypatch, tmp_path):
     repo = RuntimeRepository(home / "runtime.db")
     hints = loops._OwnerWakeHints(context)
     remove = input_lifecycle.add_wake_listener(lambda *args: meter.notifications.append(args))
+    scheduled = threading.Event()
+    original = hints.timer.schedule
+
+    def schedule(key, due):
+        result = original(key, due)
+        if key == (KEY, "runtime_wake"):
+            scheduled.set()
+        return result
+
+    monkeypatch.setattr(hints.timer, "schedule", schedule)
     try:
-        meter.step(lambda: repo.upsert_wake(root_task_id="a", next_due_at=100), hints, "runtime_wake")
+        hints.start()
+        meter.step(lambda: repo.upsert_wake(root_task_id="a", next_due_at=100), hints, "runtime_wake",
+                   published=scheduled)
 
         def helper_without_hook():
             with repo._runtime_connection() as conn:
