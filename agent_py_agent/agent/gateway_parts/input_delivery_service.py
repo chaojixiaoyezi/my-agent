@@ -47,6 +47,7 @@ from ..user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 from .input_turn_retention import turn_ref_birth
 from .io import (
     GatewayHTTPEffectReference,
+    GatewayJsonReadReport,
     _json_file_version,
     _read_json_dict_unlocked_report,
     bind_gateway_http_effect_reference,
@@ -267,11 +268,18 @@ def _read_input_receipt_report(paths, path, *, blocking: bool = True, snapshot_o
     if deadline is not None and not snapshot_only:
         options.update(blocking=False, deadline=deadline)
     report = reader(path, context="gateway.input_receipt.read", **options)
-    if report.load_error is None and not report.lock_busy and not report.payload and not path.exists():
+    if ((report.load_error is None or isinstance(report.source_error, FileNotFoundError))
+            and not report.lock_busy and not report.payload and not path.exists()):
         from .runtime_file_retention import lookup_runtime_file
         archived = lookup_runtime_file(paths, "input_receipts", path.name, deadline=deadline)
         if archived is not None:
-            report = reader(archived, context="gateway.input_receipt.archive", **options)
+            if isinstance(archived, bytes):
+                payload = json.loads(archived)
+                if not isinstance(payload, dict):
+                    raise DataCorruptionError("gateway input segment receipt is not an object")
+                report = GatewayJsonReadReport(payload)
+            else:
+                report = reader(archived, context="gateway.input_receipt.archive", **options)
             # 索引已经证明存在原输入；校验与实际JSON读之间消失或变空也不能转入首次prepare。
             if report.load_error is None and not report.lock_busy and not report.payload:
                 raise DataCorruptionError("gateway input archive receipt is missing or invalid")
@@ -818,9 +826,7 @@ def reconcile_gateway_input_request(
                 updated_at=time.time(),
                 reconcile_error={},
             )
-            write_json_file_atomic(
-                gateway_input_receipt_path(paths, request_id), updated.to_dict(), durability="state"
-            )
+            _commit_consumed_input_locked(paths, updated)
             return "consumed"
         if guidance.status == "rejected":
             # 已结算为 terminal_unknown 且热队列已不存在时不再回刷 queued，避免对账振荡。
@@ -873,10 +879,28 @@ def _settle_terminal_queued_input(paths: GatewayPaths, receipt: GatewayInputRece
         return "terminal_unknown"
     if consumed:
         updated = replace(receipt, state="consumed", updated_at=time.time(), reconcile_error={})
-        write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
+        _commit_consumed_input_locked(paths, updated)
         return "consumed"
     _write_terminal_unknown(paths, receipt, None)
     return "terminal_unknown"
+
+
+def _commit_consumed_input_locked(paths, receipt):
+    from .gateway_terminal_segments import gateway_terminal_packing_policy, write_consumed_gateway_input_locked
+
+    policy = None
+    try:
+        policy = gateway_terminal_packing_policy(paths)
+        if policy is not None and write_consumed_gateway_input_locked(
+                paths, receipt, period=policy[0], max_bytes=policy[1]):
+            return
+    except (OSError, ValueError, sqlite3.Error) as exc:
+        logging.getLogger(__name__).warning("Gateway 输入暂留热区 request_id=%s error=%s",
+                                            receipt.request_id, type(exc).__name__)
+    payload = receipt.to_dict()
+    if policy is not None:
+        payload["terminal_segment_generation"] = receipt.prepared_payload_digest
+    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), payload, durability="state")
 
 
 def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object | None) -> bool:

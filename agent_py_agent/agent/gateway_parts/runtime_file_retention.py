@@ -25,6 +25,12 @@ from ..common.nofollow_fs import (
 )
 from ..runtime_errors import DataCorruptionError
 from ..user_space.directory_paging import directory_page
+from .gateway_terminal_segments import (
+    compact_legacy_gateway_terminal_slice as compact_legacy_gateway_terminal_slice,
+    gateway_terminal_packing_policy,
+    lookup_gateway_terminal_segment,
+    unpack_segments_to_legacy as unpack_segments_to_legacy,
+)
 from .io import locked_file_transition, try_gateway_turn_transition
 from .standalone_sources import StandaloneSourceUnproven
 
@@ -404,7 +410,42 @@ def _index(paths, *, writable=False, deadline=None):
 
 # LLM: 降级查找须绑定资格检查时的冷目录身份；目录消失或替换不能把已消费输入变成首次请求。
 # 函数用途: 通过索引或丢索引时的冷副本查找一个运行时归档文件。
-def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None) -> Path | None:
+class PackedRuntimeFile(bytes):
+    """已经按定位器核验的快照，保留归档调用者使用的文件读取方法。"""
+
+    def read_bytes(self) -> bytes:
+        return bytes(self)
+
+    def read_text(self, encoding="utf-8", errors="strict") -> str:
+        return self.decode(encoding, errors)
+
+
+def lookup_runtime_file(paths, directory: str, name: str, *, deadline=None) -> Path | PackedRuntimeFile | None:
+    if directory == "client_outbox":
+        return _lookup_monthly_file(paths, directory, name, deadline=deadline)
+    if directory not in ("input_receipts", "responses", "requests/terminal") or Path(name).name != name:
+        raise ValueError("invalid_runtime_archive_key")
+    check_io_deadline(deadline)
+    hot = paths.root / directory / name
+    if os.path.lexists(hot):
+        return hot
+    if directory == "input_receipts":
+        try:
+            packed = lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+        except (DataCorruptionError, FileNotFoundError):
+            old = _lookup_monthly_file(paths, directory, name, deadline=deadline)
+            if old is not None:
+                return old
+            raise
+        if packed is not None:
+            return PackedRuntimeFile(packed)
+        return _lookup_monthly_file(paths, directory, name, deadline=deadline)
+    from .owner_retention import lookup_sealed_receipt
+    raw = lookup_sealed_receipt(paths, f"{directory}/{name}", deadline=deadline)
+    return PackedRuntimeFile(raw) if raw is not None else None
+
+
+def _lookup_monthly_file(paths, directory: str, name: str, *, deadline=None) -> Path | None:
     if directory not in {'input_receipts', 'client_outbox'} or Path(name).name != name:
         raise ValueError('invalid_runtime_archive_key')
     try:
@@ -470,6 +511,8 @@ def _terminal_timestamp(paths, directory, path, row):
             # plugin_host.requests仍按key读取原路径且不属于W1；保留其原权威，不能把已消费当无引用。
             return None
         keys = {receipt.request_id, receipt.target_turn_id} - {''}
+        if any(Path(key).name != key or "\\" in key or "\x00" in key for key in keys):
+            return None
         if any((folder / f'{key}.json').exists() for folder in (paths.inbox, paths.processing) for key in keys):
             return None
     else:
@@ -489,6 +532,9 @@ def _terminal_timestamp(paths, directory, path, row):
 #   已封存但旧版本保留的原件重走幂等发布后同样移除。plugin来源与仍在inbox/processing的输入不算终态。
 def _archive_one(paths, directory, path, *, before, max_bytes, deadline):
     with _entry_guard(paths, directory, path), locked_json_path(path, blocking=False):
+        if directory == "input_receipts" and gateway_terminal_packing_policy(paths) is not None:
+            # 此 owner 的输入已交给两阶段车道，月度迁移不能抢先删除七天回滚原件。
+            return 0, False
         try:
             raw = read_bytes_beneath(paths.root, (directory, path.name),
                                      max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True)
@@ -535,7 +581,7 @@ def _archive_one(paths, directory, path, *, before, max_bytes, deadline):
             connection.close()
         if time.monotonic() >= deadline:
             return 0, True
-        if lookup_runtime_file(paths, directory, path.name, deadline=deadline) is None:
+        if _lookup_monthly_file(paths, directory, path.name, deadline=deadline) is None:
             raise DataCorruptionError('runtime_archive_publication_missing')
         if read_bytes_beneath(paths.root, (directory, path.name),
                               max_bytes=_RuntimeScans.max_file_bytes, require_dir_fd=True) != raw:

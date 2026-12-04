@@ -1085,10 +1085,27 @@ def _sealed_receipt_row(paths, relative: str, *, deadline=None):
                                   'effect_outcome=not_started; next_action=inspect archive index in maintenance') from exc
 
 
+def _packed_terminal_bytes(paths, relative, deadline):
+    directory, _, name = relative.rpartition("/")
+    if directory not in ("responses", "requests/terminal") or not name.endswith(".json"):
+        return None
+    from .gateway_terminal_segments import lookup_gateway_terminal_segment
+    return lookup_gateway_terminal_segment(paths, directory, name, deadline=deadline)
+
+
 def lookup_sealed_receipt(paths, relative: str, *, no_repair: bool = True, deadline=None) -> bytes | None:
     """从已提交封存段读取原回执，不初始化或修复定位器。"""
     deadline = _receipt_read_deadline(deadline)
     check_io_deadline(deadline)
+    try:
+        packed = _packed_terminal_bytes(paths, relative, deadline)
+    except (DataCorruptionError, FileNotFoundError) as error:
+        row = _sealed_receipt_row(paths, relative, deadline=deadline)
+        if row is None:
+            raise error
+        return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
+    if packed is not None:
+        return packed
     row = _sealed_receipt_row(paths, relative, deadline=deadline)
     return _read_sealed_receipt_row(paths, relative, row, deadline=deadline)
 
@@ -1143,7 +1160,13 @@ def sealed_receipt_exists(paths, relative: str) -> bool:
     """只核对现有定位器的主键，缺覆盖按原只读诊断上报。"""
     deadline = _receipt_read_deadline()
     check_io_deadline(deadline)
-    return _sealed_receipt_row(paths, relative, deadline=deadline) is not None
+    try:
+        packed = _packed_terminal_bytes(paths, relative, deadline)
+    except (DataCorruptionError, FileNotFoundError):
+        if _sealed_receipt_row(paths, relative, deadline=deadline) is not None:
+            return True
+        raise
+    return packed is not None or _sealed_receipt_row(paths, relative, deadline=deadline) is not None
 
 
 # 函数用途: 原件优先判断终态存在；原件缺失时才查同一 Gateway 的封存索引。
@@ -2022,6 +2045,11 @@ def _bundle_already_sealed(paths, locator, bundle, deadline):
 def _remove_sealed_bundle(paths, locator, bundle, before, *, deadline):
     from .io import gateway_lock_writers_drained, gateway_terminal_references_drained
 
+    from .gateway_terminal_segments import gateway_terminal_packing_policy
+
+    # 老车道仍可发表完整 bundle 和流；已启用新车道时由其统一决定原件删除时间。
+    if gateway_terminal_packing_policy(paths) is not None:
+        return False, None
     check_io_deadline(deadline)
     observed = _receipt_members(paths, bundle.canonical)
     if not _receipt_retirement_current(bundle, observed):

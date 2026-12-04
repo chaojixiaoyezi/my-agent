@@ -289,7 +289,14 @@ def read_json_file_report(path: Path, *, context: str = "gateway.json.read", blo
         else:
             with _locked_json_path(path, blocking=blocking):
                 check_io_deadline(deadline)
-                payload = json.loads(path.read_bytes())
+                try:
+                    raw = path.read_bytes()
+                except FileNotFoundError:
+                    # 在 exists 与原文件锁之间完成回收的读者，仍能取得同一提交。
+                    raw = lookup_gateway_receipt_bytes(path, no_repair=True)
+                    if raw is None:
+                        raise
+                payload = json.loads(raw)
     except (BlockingIOError, InterruptedError) as exc:
         if isinstance(exc, GatewayLockDeadlineExpired):
             request = _gateway_request_deadline()
