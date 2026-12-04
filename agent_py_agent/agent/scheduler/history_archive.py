@@ -162,17 +162,26 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
             boundary_key = "source_boundary" if cold_period is None else "raw_source_boundary"
             proof = domain_state.get(boundary_key)
             stamp = domain_state.get("source_stamp")
-            if not (isinstance(stamp, (tuple, list)) and len(stamp) == 4 and all(type(value) is int for value in stamp)):
+            valid_stamp = isinstance(stamp, (tuple, list)) and len(stamp) == 4 and all(
+                type(value) is int for value in stamp
+            )
+            invalid_monthly_stamp = cold_period is None and stamp is not None and not valid_stamp
+            if not valid_stamp:
                 stamp = None
             highwater = int(state.get("source_highwater") or 0) if same_key else 0
             snapshot_end = int(state.get("snapshot_end") or 0)
             recorded_dev = str(stamp[0]) if stamp is not None else previous_dev
             remounted = same_key and recorded_dev != str(info.st_dev)
             same = same_key and _boundary_holds(handle, highwater, info.st_size)
-            if remounted and highwater:
+            if remounted and cold_period is None and (
+                not highwater or (proof is None and stamp is None and not invalid_monthly_stamp)
+            ):
+                # 旧月段缺少续点证明，从零重封并保留既有分段。
+                same = False
+            elif remounted and highwater:
                 suffix = previous_key.removeprefix(current_key + ":")
                 generation_mtime = int(suffix) if suffix.isdigit() else None
-                if (cold_period is not None and proof is None) or not _remount_preserves_cursor(
+                if invalid_monthly_stamp or (cold_period is not None and proof is None) or not _remount_preserves_cursor(
                     handle, info, directories[-1], highwater=highwater, snapshot_end=snapshot_end,
                     proof=proof, stamp=stamp, generation_mtime=generation_mtime,
                 ):

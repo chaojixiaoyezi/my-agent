@@ -20,13 +20,17 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.nofollow_fs import write_chunks_atomic_beneath
+from agent_py_agent.agent.observability import task_call_retention
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     ToolOperationExecutionRequest,
     execute_tool_operation,
 )
+from agent_py_agent.cli import prepare_runtime_db_rollback as rollback_cli
 from scripts.private_release import build, installer
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
@@ -44,6 +48,181 @@ _RECEIPT_KEYS = (
     "effect_outcome",
     "next_action",
 )
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize(
+    ("error", "prior_effect", "expected_effect", "reason"),
+    [
+        (BlockingIOError(), "not_started", "not_started", "BlockingIOError"),
+        (ValueError("TASK_PACK_INDEX_REPLACED"), "not_started", "not_started", "TASK_PACK_INDEX_REPLACED"),
+        (RuntimeDatabaseDeferred("lock_busy"), "committed", "partial", "lock_busy"),
+    ],
+)
+def test_task_call_pack_prewrite_failure_reports_actual_effect(
+    tmp_path, monkeypatch, owner_id, error, prior_effect, expected_effect, reason,
+):
+    owner = tmp_path / "owners" / owner_id
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", lambda *_args, **_kwargs: True)
+
+    def reject_pack(_owner, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", reject_pack)
+    receipt = {"state": "ready", "effect_outcome": prior_effect, "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["error_code"] == "TASK_CALL_PACK_ROLLBACK_BLOCKED"
+    assert receipt["effect_outcome"] == expected_effect
+    assert reason in receipt["next_action"]
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("error", [BlockingIOError(), ValueError("TASK_PACK_INDEX_REPLACED")])
+def test_task_call_pack_late_failure_reports_published_loose_file(tmp_path, monkeypatch, owner_id, error):
+    owner = tmp_path / "owners" / owner_id
+    parts = ("data", "telemetry", "task_calls", "task.json")
+    target = owner.joinpath(*parts)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'{"revision": 1}')
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", lambda *_args, **_kwargs: True)
+
+    def reject_after_restore(owner_home):
+        write_chunks_atomic_beneath(owner_home, parts, [b'{"revision": 2}'])
+        raise error
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", reject_after_restore)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    assert target.read_bytes() == b'{"revision": 2}'
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("remove", [False, True], ids=["replaced", "removed"])
+def test_task_call_pack_index_change_before_any_write(tmp_path, monkeypatch, owner_id, remove):
+    owner = tmp_path / "owners" / owner_id
+    parts = ("data", "telemetry", "task_calls.sqlite3")
+    index = owner.joinpath(*parts)
+    index.parent.mkdir(parents=True)
+    index.write_bytes(b"original index")
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", lambda *_args, **_kwargs: True)
+
+    def reject_after_substitution(owner_home):
+        if remove:
+            index.unlink()
+        else:
+            write_chunks_atomic_beneath(owner_home, parts, [b"external replacement"])
+        raise ValueError("TASK_PACK_INDEX_REPLACED")
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", reject_after_substitution)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "not_started"
+    assert "TASK_PACK_INDEX_REPLACED" in receipt["next_action"]
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+def test_task_call_pack_postwrite_probe_failure_reports_partial(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / "owners" / owner_id
+
+    def probe(_owner, *, apply):
+        if not apply:
+            raise RuntimeDatabaseDeferred("connection_generation_conflict")
+        return True
+
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", probe)
+    monkeypatch.setattr(
+        rollback_cli, "downgrade_task_call_pack_for_rollback",
+        lambda _owner, **_kwargs: {"restored": 0, "complete": True, "archived_pack": "archive"},
+    )
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    assert "connection_generation_conflict" in receipt["next_action"]
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("has_index", [True, False], ids=["prepared-index", "no-index"])
+def test_task_call_pack_archive_directory_survives_sync_failure(tmp_path, monkeypatch, owner_id, has_index):
+    owner = tmp_path / "owners" / owner_id
+    index_path = owner.joinpath(*task_call_retention._PACK_INDEX)
+    owner.joinpath(*task_call_retention._SEGMENTS).mkdir(parents=True)
+    if has_index:
+        with task_call_retention._pack_db(owner, write=True) as index:
+            index.execute(
+                "INSERT INTO progress VALUES (?,?)",
+                (task_call_retention._ROLLBACK_PREPARED,
+                 json.dumps(["task_calls_rollback." + "a" * 32, True, {"complete": True}])),
+            )
+    original_fsync = os.fsync
+    telemetry_inode = index_path.parent.stat().st_ino
+
+    def refuse_archive_sync(fd):
+        if (os.fstat(fd).st_ino == telemetry_inode
+                and next(index_path.parent.glob("task_calls_rollback.*"), None) is not None):
+            raise OSError("interrupted after archive directory creation")
+        original_fsync(fd)
+
+    monkeypatch.setattr(task_call_retention.os, "fsync", refuse_archive_sync)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    [archive] = index_path.parent.glob("task_calls_rollback.*")
+    assert archive.is_dir()
+    assert not next(archive.iterdir(), None)
+    assert index_path.is_file() == has_index
+    assert owner.joinpath(*task_call_retention._SEGMENTS).is_dir()
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+def test_task_call_pack_pending_segment_inplace_write_survives_sync_failure(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / "owners" / owner_id
+    segment_name = "day-2026-12-04-0000000000000001.jsonl"
+    segment = owner.joinpath(*task_call_retention._SEGMENTS, segment_name)
+    segment.parent.mkdir(parents=True)
+    with task_call_retention._pack_db(owner, write=True) as index:
+        index.execute(
+            "INSERT INTO progress VALUES (?,?)",
+            (task_call_retention._PENDING_PUBLICATION, json.dumps([segment_name, 0, 1])),
+        )
+    segment.write_bytes(b"0")
+
+    def refuse_after_marking_publication(_owner):
+        with segment.open("r+b") as handle:
+            os.pwrite(handle.fileno(), b"1", 0)
+        raise OSError("interrupted during segment fsync")
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", refuse_after_marking_publication)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    assert segment.read_bytes() == b"1"
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("apply", [False, True])
+def test_task_call_pack_journal_refusal_explains_gateway_recovery(tmp_path, owner_id, apply):
+    owner = tmp_path / "owners" / owner_id
+    journal = owner / "data" / "telemetry" / "task_calls.sqlite3-journal"
+    journal.parent.mkdir(parents=True)
+    journal.touch()
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=apply)
+    assert receipt["state"] == "refused"
+    assert receipt["error_code"] == "TASK_CALL_PACK_ROLLBACK_BLOCKED"
+    assert receipt["effect_outcome"] == "not_started"
+    action = receipt["next_action"]
+    assert "task_pack_index_sidecar_present" in action
+    assert "启动 1204 Gateway" in action
+    assert "正常停止" in action
+    assert "离线" in action
+    assert journal.is_file()
 
 
 def _isolated_env(

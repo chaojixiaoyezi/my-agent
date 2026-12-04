@@ -15,6 +15,7 @@ from pathlib import Path
 from types import SimpleNamespace
 
 from ..agent.common.json_io import locked_json_path
+from ..agent.common.nofollow_fs import list_names_beneath
 from ..agent.gateway_parts.paths import _canonical_gateway_root
 from ..agent.gateway_parts.recovery_pending_index import (
     RecoveryPendingIndex,
@@ -29,8 +30,13 @@ from ..agent.io.sqlite_probe import (
     sqlite_connections_locked_out,
 )
 from ..agent.observability.task_call_retention import (
+    _LEGACY,
     _PACK_INDEX,
+    _PENDING_PUBLICATION,
+    _ROLLBACK_PREPARED,
+    _SEGMENT,
     _SEGMENTS,
+    _pack_db,
     downgrade_task_call_pack_for_rollback,
 )
 from ..agent.runtime_db.recovery_guard import (
@@ -46,6 +52,8 @@ from ..agent.runtime_db.rollback_tool_results import (
 )
 from ..agent.user_space.runtime_paths import runtime_paths_for_agent
 from .bootstrap import configure_stdio
+
+_TASK_CALL_ARCHIVE_NAME = re.compile(r"task_calls_rollback\.[0-9a-f]{32}")
 
 
 def build_parser() -> argparse.ArgumentParser:
@@ -294,9 +302,67 @@ def _task_call_pack_present(owner_home: Path, *, apply: bool) -> bool:
         return identity is not None or segments_info is not None
 
 
+def _task_call_pack_stamp(path: Path) -> tuple[int, int, int, int, int] | None:
+    try:
+        info = path.lstat()
+    except FileNotFoundError:
+        return None
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
+def _task_call_pack_effect_paths(owner_home: Path) -> list[Path]:
+    paths = [owner_home.joinpath(*parts) for parts in (_LEGACY, _PACK_INDEX, _SEGMENTS)]
+    if not os.path.lexists(paths[1]):
+        return paths
+    # 已登记的恢复意图最多涉及一个在位确认的段和一个归档目录。
+    # 只取这两条有界记录。读取失败交由正式展开流程报告原因。
+    try:
+        with _pack_db(owner_home.absolute(), timeout=0.0) as index:
+            intents = {} if index is None else dict(index.execute(
+                "SELECT key,substr(value,1,4096) FROM progress WHERE key IN (?,?)",
+                (_PENDING_PUBLICATION, _ROLLBACK_PREPARED),
+            ))
+    except (OSError, ValueError, sqlite3.Error):
+        return paths
+    for key, raw in intents.items():
+        try:
+            intent = json.loads(raw)
+        except (TypeError, ValueError):
+            continue
+        if not isinstance(intent, list) or not intent or not isinstance(intent[0], str):
+            continue
+        leaf = intent[0]
+        if key == _PENDING_PUBLICATION and _SEGMENT.fullmatch(leaf):
+            paths.append(paths[2] / leaf)
+        elif key == _ROLLBACK_PREPARED and _TASK_CALL_ARCHIVE_NAME.fullmatch(leaf):
+            paths.append(paths[1].with_name(leaf))
+    return paths
+
+
+def _task_call_pack_archive_names(owner_home: Path) -> set[str]:
+    # 缺索引的离线恢复没有归档意图记录。只核对遥测目录的直接子项，不读段或历史归档。
+    return {name for name in list_names_beneath(owner_home, _PACK_INDEX[:-1]) if _TASK_CALL_ARCHIVE_NAME.fullmatch(name)}
+
+
+def _task_call_pack_changed(before: tuple, after: tuple, *, reason: str) -> bool:
+    old_loose, old_index, old_segments, *old_intents = before
+    loose, index, segments, *intents = after
+    # 散件在同目录重命名发表，索引在同一 inode 内提交。
+    index_changed = old_index is not None and index is not None and old_index[:2] == index[:2] and old_index != index
+    if loose != old_loose or index_changed or intents != old_intents:
+        return True
+    # 索引代次冲突可由停写副本被外部移走触发，活动路径缺失不足以证明本次归档。
+    return reason != "TASK_PACK_INDEX_REPLACED" and (
+        (old_index is not None and index is None) or (old_segments is not None and segments is None)
+    )
+
+
 def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> None:
     """在 runtime.db 和 Gateway 投影就绪后展开任务调用包并归档 pack。"""
-    started = False
+    before = None
+    effect_paths = []
+    previous_archives = None
+    changed = False
     try:
         if not _task_call_pack_present(owner_home, apply=apply):
             return
@@ -305,29 +371,47 @@ def _prepare_task_call_pack(owner_home: Path, receipt: dict, *, apply: bool) -> 
             receipt.update(state="preview")
             receipt["next_action"] += " 检测到任务调用包，确认 owner 已停写后传 --apply 完整展开并归档。"
             return
-        started = True
+        effect_paths = _task_call_pack_effect_paths(owner_home)
+        before = tuple(map(_task_call_pack_stamp, effect_paths))
+        if before[1] is None:
+            previous_archives = _task_call_pack_archive_names(owner_home)
         result = downgrade_task_call_pack_for_rollback(owner_home)
         receipt["task_call_pack"] = result
+        changed = bool(result["restored"] or result.get("archived_pack"))
         if result["complete"] and not _task_call_pack_present(owner_home, apply=False):
             receipt.update(effect_outcome="committed")
             receipt["next_action"] += " 任务调用包已展开并归档。"
             return
-        started = bool(result["restored"] or result["complete"])
-        reason = "task_pack_active_after_downgrade" if result["complete"] else "task_pack_unpack_incomplete"
+        reason = ("task_pack_active_after_downgrade" if result["complete"] else
+                  result.get("deferred_reason") or "task_pack_unpack_incomplete")
     except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as exc:
         pack_code = str(exc).partition(":")[0]
         reason = (
             getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None)
             or (pack_code if re.fullmatch(r"TASK_PACK_[A-Z_]+", pack_code) else type(exc).__name__)
         )
+    if before is not None and not changed:
+        try:
+            after = tuple(map(_task_call_pack_stamp, effect_paths))
+            changed = _task_call_pack_changed(before, after, reason=reason)
+            if not changed and previous_archives is not None and reason != "TASK_PACK_INDEX_REPLACED":
+                changed = bool(_task_call_pack_archive_names(owner_home) - previous_archives)
+        except OSError:
+            # 保留导致回退拒绝的原始原因。
+            pass
+    next_action = (
+        "请保留离线副本及 SQLite 侧车，停止使用该 owner 的进程并核查包、散件和权限，再运行原命令复查。"
+    )
+    if reason in {"task_pack_index_sidecar_present", "TASK_PACK_ROLLBACK_INDEX_SIDECAR"}:
+        next_action = (
+            "请保留离线副本及 SQLite 侧车。用该副本启动 1204 Gateway，让 SQLite 恢复该 owner 的任务调用索引，"
+            "然后正常停止 Gateway。确认所有相关进程退出后，离线重新执行回退准备。"
+        )
     receipt.update(
         state="refused",
         error_code="TASK_CALL_PACK_ROLLBACK_BLOCKED",
-        effect_outcome="partial" if started or receipt["effect_outcome"] == "committed" else "not_started",
-        next_action=(
-            f"任务调用包回退受阻（{reason}）。请保留离线副本及 SQLite 侧车，"
-            "停止使用该 owner 的进程并核查包、散件和权限，再运行原命令复查。"
-        ),
+        effect_outcome="partial" if changed or receipt["effect_outcome"] in {"partial", "committed"} else "not_started",
+        next_action=f"任务调用包回退受阻（{reason}）。{next_action}",
     )
 
 

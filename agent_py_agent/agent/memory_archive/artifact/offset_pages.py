@@ -28,6 +28,8 @@ from ...common.tool_output_paths import (
     TOOL_OUTPUT_INDEX_DEADLINE,
     TOOL_OUTPUT_SEALED_MANIFEST_NAME,
     TOOL_OUTPUT_SEALED_SEGMENT_RE,
+    _manifest_shape_valid,
+    _resume_sealed_manifest,
     check_tool_output_index_deadline,
     sealed_tool_output_manifest_digests,
 )
@@ -522,7 +524,7 @@ class ArtifactOffsetPages:
             if (info.st_dev, info.st_ino) != version[:2]:
                 return None
             descriptor = handle.fileno()
-            sealed = self._sealed_digest(directory, leaf, bounded=True)
+            sealed = self._sealed_digest(directory, leaf)
             if sealed is None:
                 return None
             state = self._state(source, directory, leaf, descriptor, source_stat, sealed)
@@ -538,7 +540,7 @@ class ArtifactOffsetPages:
                 return None
             rows = self._query(directory, state.doc if state is not None else None, descriptor, ref, floor,
                                version[2])
-            if sealed and self._sealed_digest(directory, leaf, bounded=True) != sealed:
+            if sealed and self._sealed_digest(directory, leaf) != sealed:
                 return None
             current = index_generation(os.fstat(descriptor))
             if current != version:
@@ -571,7 +573,11 @@ class ArtifactOffsetPages:
     # LLM: 封存段名只认固定正则；其 sha256 由 owner 清单（含进行中一轮已封的段）给出，按清单文件身份缓存解析结果；
     #   清单不可读或未登记的封存叶一律拒读。
     # 函数用途: 返回源叶应绑定的封存 sha256（普通源为空串，封存叶未获授权为 None）。
-    def _sealed_digest(self, directory: int, leaf: str, *, bounded=False) -> str | None:
+    def _sealed_digest(self, directory: int, leaf: str, *, bounded: bool = True) -> str | None:
+        load = _resume_sealed_manifest if bounded else json.load
+        return self._sealed_digest_with_loader(directory, leaf, load)
+
+    def _sealed_digest_with_loader(self, directory: int, leaf: str, load) -> str | None:
         if TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(leaf) is None:
             return ""
         try:
@@ -582,7 +588,7 @@ class ArtifactOffsetPages:
         with self._lock:
             cached = self._manifests.get(identity)
         if cached is None:
-            manifest = _read_manifest_at(directory, bounded=bounded)
+            manifest = _read_manifest_at(directory, load)
             if manifest is None:
                 return None
             cached = sealed_tool_output_manifest_digests(manifest)
@@ -774,7 +780,7 @@ class ArtifactOffsetPages:
                     current = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
                     if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
                         return "finished"
-                    sealed = self._sealed_digest(directory, leaf)
+                    sealed = self._sealed_digest_with_loader(directory, leaf, json.load)
                     if sealed is None:
                         return "finished"
                     with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
@@ -843,20 +849,14 @@ def _key(source) -> tuple[str, str]:
 
 
 # 函数用途: 经目录 FD 读取封存段清单（nofollow；复用 tool_output_paths 的形状校验）。
-def _read_manifest_at(directory: int, *, bounded=False) -> dict | None:
-    from ...common.tool_output_paths import (
-        TOOL_OUTPUT_SEALED_MANIFEST_NAME,
-        _load_sealed_manifest,
-        _manifest_shape_valid,
-    )
-
+def _read_manifest_at(directory: int, load) -> dict | None:
     try:
         descriptor, _ = _open_regular(directory, TOOL_OUTPUT_SEALED_MANIFEST_NAME)
     except (OSError, _PageCorrupt):
         return None
     try:
         with os.fdopen(descriptor, "rb") as handle:
-            payload = _load_sealed_manifest(handle, bounded=bounded)
+            payload = load(handle)
     except (OSError, ValueError):
         return None
     return payload if _manifest_shape_valid(payload) else None
@@ -1275,7 +1275,7 @@ def _prebuild_one(request, pages, directory, root, leaf, budget, report, locked_
         with pages._lock:
             if pages._rejected.get(_key(source), (None, ""))[0] == version:
                 return False
-        sealed = pages._sealed_digest(directory, leaf)
+        sealed = pages._sealed_digest_with_loader(directory, leaf, json.load)
         if sealed is None:
             return False
         try:
