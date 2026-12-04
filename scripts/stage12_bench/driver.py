@@ -35,6 +35,7 @@ from agent_py_agent.agent.core import SimpleAgent
 from agent_py_agent.agent.scheduler.execution_policy import execution_definition_ref
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest
 from agent_py_agent.agent.settings import load_config
+from agent_py_agent.agent.user_space.owner_resolver import owner_identity_from_config
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts import control_runtime as control
 
@@ -62,7 +63,7 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
         spec = AssetDescriptor(name, 'script', '真实生产副本完整性监控')
         definition = store.save_script(spec, source, timeout_seconds=900)
         definition_ref = execution_definition_ref('script', name, definition)
-        actor = 'local-agent' if channel == 'chat' else CALLBACK_USER
+        actor = 'local-agent' if channel == 'chat' else owner_identity_from_config(agent.config).owner_id
         slot = name if channel == 'chat' else 'oc_' + name
         thread = thread_for(agent, channel, slot, actor)
         seconds = 120 if preflight else (660 if index < long_jobs else (120, 180, 300)[index % 3])
