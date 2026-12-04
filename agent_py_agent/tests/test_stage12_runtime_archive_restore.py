@@ -44,11 +44,14 @@ def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_sup
         for idx, chain in enumerate(chains):
             op_id = f"op-{idx}"
             outcome = {"schema": "managed_operation.v1", "result": slim if idx == 1 else {"output": "inline"}}
+            raw_outcome = json.dumps(outcome)
+            if idx == 0:
+                raw_outcome = raw_outcome[:-1] + ', "measurement": 0.10000000000000000001}'
             conn.execute(
                 "INSERT INTO tool_operations(operation_id,agent_run_id,attempt_id,attempt_generation,"
                 "tool_operation_generation,operation_type,status,created_at,settled_at,updated_at,outcome_json) "
                 "VALUES(?,?,?,1,1,'fixture','SUCCEEDED',1,2,2,?)",
-                (op_id, chain["agent_run_id"], chain["attempt_id"], json.dumps(outcome)),
+                (op_id, chain["agent_run_id"], chain["attempt_id"], raw_outcome),
             )
             if idx == 1:
                 commit_tool_result_blob(conn, tmp_path, op_id, blob, shard_locked=True)
@@ -450,3 +453,24 @@ def test_native_late_blob_publications_restore_all_original_rows(tmp_path, monke
     assert [json.loads(row[2])["result"] for row in operations[:-1]] == bodies
     if supplements:
         assert restored["supplement_rows_used"] == 2
+
+
+@pytest.mark.parametrize(("replacement", "equivalent"), [
+    ("0.10000000000000000002", False),
+    ("0.1000000000000000000100", True),
+    ("1.0000000000000000001e-1", True),
+])
+def test_retry_compares_exact_fractional_value_from_native_archive(published, replacement, equivalent):
+    repo, _, segment, _ = published
+    assert _run(repo, segment, apply=True)["state"] == "segment_restored"
+    original = _operations(repo)[0][2]
+    changed = original.replace("0.10000000000000000001", replacement)
+    assert changed != original and json.loads(changed) == json.loads(original)
+    with repo.transaction() as conn:
+        conn.execute("UPDATE tool_operations SET outcome_json=? WHERE operation_id='op-0'", (changed,))
+    retry = _run(repo, segment, apply=True)
+    if equivalent:
+        assert retry["state"] == "segment_restored" and retry["missing_rows"] == 0
+    else:
+        assert retry["error_code"] == "ARCHIVE_RESTORE_OPERATION_CONFLICT"
+    assert _operations(repo)[0][2] == changed

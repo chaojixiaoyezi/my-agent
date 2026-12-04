@@ -14,10 +14,11 @@ def load_strict_json(content: bytes | str) -> object:
     return value
 
 
-def decode_strict_json(content: bytes | str) -> object:
+def decode_strict_json(content: bytes | str, *, parse_float=float) -> object:
     """按 UTF-8 解码，拒绝重复键和非标准数值字面量。"""
     text = content.decode("utf-8") if isinstance(content, bytes) else content
-    return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant)
+    return json.loads(text, object_pairs_hook=_unique_fields, parse_constant=_invalid_constant,
+                      parse_float=parse_float)
 
 
 # LLM: 同一字段不能用后出现的值覆盖已验证身份或提交标识；每层对象都执行检查。

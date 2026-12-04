@@ -12,11 +12,12 @@ import sqlite3
 import sys
 import time
 from contextlib import closing
+from decimal import Decimal, InvalidOperation
 from pathlib import Path
 
 from ..agent.common.json_io import locked_json_path
 from ..agent.common.nofollow_fs import open_directory_beneath, open_readonly_file_beneath
-from ..agent.common.strict_json import load_strict_json
+from ..agent.common.strict_json import decode_strict_json, load_strict_json
 from ..agent.contracts.optimization_contracts import StoreSchemaNewerError
 from ..agent.io import sqlite_probe
 from ..agent.io.readonly_sqlite import readonly_sqlite_connection
@@ -243,17 +244,29 @@ def _verify_parents(conn, run, parent, task_run, confirmed, cap, deadline):
     confirmed.update(seen)
 
 
+def _same_json_value(left, right) -> bool:
+    if type(left) is not type(right):
+        return False
+    if isinstance(left, dict):
+        return left.keys() == right.keys() and all(_same_json_value(value, right[key]) for key, value in left.items())
+    if isinstance(left, list):
+        return len(left) == len(right) and all(_same_json_value(a, b) for a, b in zip(left, right, strict=True))
+    if isinstance(left, Decimal) and left.is_zero():
+        return right.is_zero() and left.is_signed() == right.is_signed()
+    return left == right
+
+
 def _same_outcome_json(existing: str, restored: str) -> bool:
     if existing == restored:
         return True
     try:
-        left = load_strict_json(existing)
-        right = load_strict_json(restored)
-    except (TypeError, ValueError, RecursionError):
+        # 先沿旧读口核验 UTF-8 和有限数值，再用十进制逐字段比对，保留布尔、整数和小数的类型界线。
+        if not isinstance(load_strict_json(existing), dict) or not isinstance(load_strict_json(restored), dict):
+            return False
+        return _same_json_value(decode_strict_json(existing, parse_float=Decimal),
+                                decode_strict_json(restored, parse_float=Decimal))
+    except (TypeError, ValueError, RecursionError, InvalidOperation):
         return False
-    # Python 对象比较会误把 true 与 1 视为相同。只忽略 JSON 排版及键顺序。
-    options = {"sort_keys": True, "ensure_ascii": False, "separators": (",", ":"), "allow_nan": False}
-    return isinstance(left, dict) and isinstance(right, dict) and json.dumps(left, **options) == json.dumps(right, **options)
 
 
 def _candidate(conn, offset, operation, legacy_outcome, confirmed, max_rows, deadline):
