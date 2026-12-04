@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import threading
 import time
+from contextlib import nullcontext
 from dataclasses import replace
 from queue import Queue
 from types import SimpleNamespace
@@ -71,6 +72,177 @@ def test_control_outbox_persists_before_transport_and_rejects_identity_drift(tmp
                 expected_turn_id="turn-a",
             )
         )
+
+
+@pytest.mark.parametrize("exit_error", [None, EOFError, KeyboardInterrupt])
+def test_tui_exit_drains_steer_and_stop_while_gateway_is_busy(tmp_path, monkeypatch, exit_error) -> None:
+    from agent_py_agent.cli.chat_parts import tui, tui_control_delivery
+
+    gateway_busy = threading.Event()
+    release_gateway = threading.Event()
+    save_started = threading.Event()
+    steer = TuiControlOperationEntry("test-steer", "/btw 检查剩余结果", "steer", expected_turn_id="turn-a")
+    stop = TuiControlOperationEntry("test-stop", "/stop", "stop")
+    saved = []
+    diagnostics = []
+
+    def submit(entry):
+        assert entry.message_id == "older-control"
+        gateway_busy.set()
+        assert release_gateway.wait(10)
+        return ConversationControlResult(entry.command_kind, True, "完成", control_state="completed")
+
+    reconciler = _reconciler(tmp_path, submit=submit, status=lambda _operation: None)
+    reconciler.stop_event.clear()
+    reconciler.enqueue(TuiControlOperationEntry("older-control", "/compact", "compact"))
+    assert gateway_busy.wait(3)
+    write = tui_control_delivery.write_json_file_atomic
+
+    def controlled_write(path, payload, **kwargs):
+        if steer.message_id in payload["entries"] and stop.message_id not in payload["entries"]:
+            save_started.set()
+            assert reconciler.stop_event.wait(3)
+        if steer.message_id in payload["entries"]:
+            assert kwargs["durability"] == "state"
+        return write(path, payload, **kwargs)
+
+    monkeypatch.setattr(tui_control_delivery, "write_json_file_atomic", controlled_write)
+    monkeypatch.setattr(tui, "patch_stdout", nullcontext)
+    monkeypatch.setattr(tui, "_cprint", diagnostics.append)
+
+    def run(**_kwargs):
+        for entry in (steer, stop):
+            reconciler.enqueue_background(entry, lambda persisted: saved.append(persisted.message_id))
+        assert save_started.wait(3)
+        if exit_error is not None:
+            raise exit_error()
+        return 0
+
+    app = SimpleNamespace(run=run, _my_agent_control_params=SimpleNamespace(control_operation_reconciler=reconciler))
+    ctx = tui.TuiLoopContext(app, threading.Event(), reconciler.stop_event,
+                             SimpleNamespace(touch_session=lambda *_args, **_kwargs: None), "exit-save")
+    try:
+        assert tui._run_tui_loop(ctx) == 0
+        assert saved == [steer.message_id, stop.message_id]
+        payload = json.loads(reconciler.path.read_text(encoding="utf-8"))
+        assert payload["schema_version"] == "tui_control_operation_outbox.v1"
+        assert payload["entries"][steer.message_id]["command_text"] == steer.command_text
+        assert payload["entries"][stop.message_id]["command_text"] == stop.command_text
+        with pytest.raises(RuntimeError, match="已停止接收"):
+            reconciler.enqueue_background(stop)
+        assert not any("未保存" in text or "保存结果未确认" in text for text in diagnostics)
+    finally:
+        release_gateway.set()
+        reconciler._worker.join(3)
+
+
+def test_control_save_failure_stays_same_id_and_reports_exact_outcome(tmp_path, monkeypatch) -> None:
+    from agent_py_agent.cli.chat_parts import tui, tui_control_delivery
+    from agent_py_agent.cli.chat_parts.tui_setting_enqueue import SettingPersistencePaused
+
+    attempts = []
+    diagnostics = []
+    paused = threading.Event()
+    entry = TuiControlOperationEntry("test-stop", "/stop", "stop")
+    reconciler = _reconciler(tmp_path, submit=lambda _entry: None, status=lambda _operation: None)
+    reconciler.stop_event.clear()
+    write = tui_control_delivery.write_json_file_atomic
+
+    def unconfirmed_write(path, payload, **kwargs):
+        attempts.append(tuple(payload["entries"]))
+        if len(attempts) == 1:
+            write(path, payload, **kwargs)
+        raise OSError("目录同步失败")
+
+    def report(error):
+        if isinstance(error, SettingPersistencePaused):
+            paused.set()
+
+    monkeypatch.setattr(tui_control_delivery, "write_json_file_atomic", unconfirmed_write)
+    monkeypatch.setattr(tui, "_cprint", diagnostics.append)
+    reconciler.on_error = report
+    saved = []
+    reconciler.enqueue_background(entry, saved.append)
+    try:
+        assert paused.wait(3)
+        assert not reconciler._claim_entry(entry.message_id)
+    finally:
+        reconciler.stop_event.set()
+        tui._drain_tui_control_saves(SimpleNamespace(
+            _my_agent_control_params=SimpleNamespace(control_operation_reconciler=reconciler),
+        ))
+    assert saved == []
+    assert attempts == [(entry.message_id,)] * 6
+    notice, = diagnostics
+    assert "保存结果未确认（OSError，消息号 test-stop）" in notice
+    assert json.loads(notice.split("原命令 ", 1)[1]) == entry.command_text
+
+
+def test_control_exit_timeout_distinguishes_inflight_and_unstarted_saves(tmp_path, monkeypatch) -> None:
+    from agent_py_agent.cli.chat_parts import tui_control_delivery
+
+    write_started = threading.Event()
+    release_write = threading.Event()
+    writes = []
+    stop = TuiControlOperationEntry("stop-stalled", "/stop", "stop")
+    steer = TuiControlOperationEntry("steer-waiting", "/btw 原消息", "steer", expected_turn_id="turn-a")
+    reconciler = _reconciler(tmp_path, submit=lambda _entry: None, status=lambda _operation: None)
+    reconciler.stop_event.clear()
+    write = tui_control_delivery.write_json_file_atomic
+
+    def stalled_write(path, payload, **kwargs):
+        writes.append(tuple(payload["entries"]))
+        write_started.set()
+        assert release_write.wait(3)
+        return write(path, payload, **kwargs)
+
+    monkeypatch.setattr(tui_control_delivery, "write_json_file_atomic", stalled_write)
+    reconciler.enqueue_background(stop)
+    assert write_started.wait(3)
+    reconciler.enqueue_background(steer)
+    try:
+        reconciler.stop_event.set()
+        failed = reconciler._setting_enqueuer.close_and_drain(timeout=0)
+        assert [(failure.entry, failure.effect_outcome) for failure in failed] == [
+            (stop, "unknown"), (steer, "not_started"),
+        ]
+    finally:
+        release_write.set()
+        reconciler._setting_enqueuer.worker.join(3)
+    assert writes == [(stop.message_id,)]
+
+
+def test_reopened_stop_proves_the_same_durable_row_before_first_post(tmp_path, monkeypatch) -> None:
+    from agent_py_agent.cli.chat_parts import tui_control_delivery
+
+    entry = TuiControlOperationEntry("reopened-stop", "/stop", "stop")
+    first = _reconciler(tmp_path, submit=lambda _entry: None, status=lambda _operation: None)
+    first.enqueue(entry)
+    submitted = []
+
+    def submit(saved):
+        submitted.append(saved.message_id)
+        return ConversationControlResult("stop", True, "完成", control_state="completed")
+
+    restarted = _reconciler(tmp_path, submit=submit, status=lambda _operation: None)
+    original = tui_control_delivery.reaffirm_durable_commit
+    confirmations = []
+
+    def reaffirm(path, phase):
+        confirmations.append((path, phase))
+        if len(confirmations) == 1:
+            raise OSError("目录同步失败")
+        return original(path, phase)
+
+    monkeypatch.setattr(tui_control_delivery, "reaffirm_durable_commit", reaffirm)
+    with pytest.raises(OSError, match="目录同步失败"):
+        restarted._reconcile_one(entry)
+    assert submitted == []
+    assert set(restarted._read_entries()) == {entry.message_id}
+    restarted._reconcile_one(entry)
+    assert confirmations == [(restarted.path, "state")] * 2
+    assert submitted == [entry.message_id]
+    assert restarted._read_entries() == {}
 
 
 def _thread_bound_model():
@@ -783,7 +955,7 @@ def test_steer_stop_new_then_next_prompt_has_no_stale_foreground_target():
 
     runtime, steers, controls = TuiRuntime("steer-stop-new-sequence"), [], []
     params = _post_turn_params(runtime, steers)
-    params.control_operation_reconciler = SimpleNamespace(enqueue_background=controls.append)
+    params.control_operation_reconciler = SimpleNamespace(enqueue_background=lambda entry, _callback: controls.append(entry))
     runtime.register_gateway_request("gwreq-turn-1")
     runtime.begin_turn("chat-turn-1", task_progress_generation_id="gwreq-turn-1")
     runtime.publish_execution_target(_request_target())

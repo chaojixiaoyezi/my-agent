@@ -304,7 +304,7 @@ def test_nw2_pd1_steer_stop_new_then_next_turn_sequence(monkeypatch, capsys) -> 
     params.local_run_ref = cfg.local_run_ref
     params.stop_event = stop_event
     params.active_input_reconciler = SimpleNamespace(enqueue=steers.append)
-    params.control_operation_reconciler = SimpleNamespace(enqueue_background=controls.append)
+    params.control_operation_reconciler = SimpleNamespace(enqueue_background=lambda entry, _callback: controls.append(entry))
 
     def fake_prepare(_cfg, job) -> None:
         if not getattr(job, "gateway_request_id", ""):

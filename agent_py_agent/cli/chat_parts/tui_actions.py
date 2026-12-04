@@ -249,6 +249,9 @@ def _tui_attach_gateway_job(
 def _tui_submit_control_operation(
     params: TuiCreateKeybindingsParams,
     text: str,
+    *,
+    on_admitted=None,
+    on_persisted=None,
 ) -> bool:
     if not bool(getattr(params, "use_gateway", False)):
         return False
@@ -300,8 +303,6 @@ def _tui_submit_control_operation(
     from .tui_control_delivery import TuiControlOperationEntry
 
     message_id = new_id("control")
-    if command.kind == "steer":
-        runtime.enqueue_active_turn_input(message_id, str(command.value or "").strip())
     entry = TuiControlOperationEntry(
         message_id=message_id,
         command_text=str(text or "").strip(),
@@ -314,14 +315,18 @@ def _tui_submit_control_operation(
     # LLM: The control command becomes visible only after the exact outbox row
     # is durable. This callback is presentation-only; it cannot submit a model
     # prompt or become a second command dispatcher.
-    # 函数用途: 保存成功后立即在 TUI 历史显示 `/goal`，并在 `/compact` 时同时启动压缩动画。
     def on_control_persisted(persisted) -> None:
-        runtime.publish_control_command_input(
-            persisted.message_id,
-            persisted.command_text,
-        )
+        if command.kind in {"compact", "goal"}:
+            runtime.publish_control_command_input(persisted.message_id, persisted.command_text)
         if command.kind == "compact":
             runtime.publish_manual_compact_started(persisted.message_id)
+        if command.kind == "steer":
+            runtime.enqueue_active_turn_input(persisted.message_id, str(command.value or "").strip())
+            runtime.set_notice("补充消息已排队，等待当前回合安全点接收…", duration_seconds=2.5)
+        if command.kind == "stop":
+            runtime.set_notice("停止命令已排队，等待 Gateway 确认…", duration_seconds=2.5)
+        if on_persisted is not None:
+            on_persisted(persisted.message_id)
 
     try:
         reconciler = _ensure_control_operation_reconciler(params)
@@ -329,31 +334,27 @@ def _tui_submit_control_operation(
 
         if is_session_setting(entry):
             reconciler.enqueue_setting(entry)
-        elif command.kind in {"compact", "goal"}:
+        elif command.kind in {"compact", "goal", "steer", "stop"}:
             reconciler.enqueue_background(entry, on_control_persisted)
         else:
             reconciler.enqueue_background(entry)
     except Exception:
-        if command.kind == "steer":
-            runtime.cancel_active_turn_input(message_id)
-        if area := getattr(params, "input_area", None):
-            area.text = str(text)
-            area.buffer.cursor_position = len(area.text)
+        if command.kind not in {"steer", "stop"}:
+            if area := getattr(params, "input_area", None):
+                area.text = str(text)
+                area.buffer.cursor_position = len(area.text)
         runtime.set_notice(
             "控制操作无法保存，命令未发送",
             duration_seconds=2.5,
         )
         return True
+    if on_admitted is not None:
+        on_admitted(message_id)
     # 会话运行时 的 /status 会立即落一张稳定状态卡；异步刷新不会再把“正在刷新”
     # 留在 footer。这里的状态快照仍由 Gateway 返回，但只读查询不显示成待确认
     # 的副作用操作，避免空闲 TUI 在下一次重绘前一直挂着误导性提示。
-    if command.kind != "status":
-        runtime.set_notice(
-            "补充消息已排队，等待当前回合安全点接收…"
-            if command.kind == "steer"
-            else "正在确认控制操作…",
-            duration_seconds=2.5 if command.kind == "steer" else 1.2,
-        )
+    if command.kind not in {"status", "steer", "stop"}:
+        runtime.set_notice("正在确认控制操作…", duration_seconds=1.2)
     return True
 
 

@@ -34,7 +34,7 @@ def test_spawn_compact_stream_steer_stop_new_next_turn(prepared, monkeypatch, ar
     runtime, steers, controls = TuiRuntime("w10-sequence"), [], []
     runtime.publish_conversation_reset(tid)
     params = _post_turn_params(runtime, steers)
-    params.control_operation_reconciler = SimpleNamespace(enqueue_background=controls.append)
+    params.control_operation_reconciler = SimpleNamespace(enqueue_background=lambda entry, _callback: controls.append(entry))
     runtime.register_gateway_request("gwreq-turn-1")
     turn = runtime.begin_turn("chat-turn-1", task_progress_generation_id="gwreq-turn-1")
     target = GatewayExecutionTarget(tid, "request", "gwreq-turn-1", "claim-1").to_dict()

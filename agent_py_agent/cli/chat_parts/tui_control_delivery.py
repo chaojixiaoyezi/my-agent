@@ -17,7 +17,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 
 from ...agent.conversation.control_commands import ConversationControlResult
-from ...agent.gateway_parts.durable_commit import sync_moved_source
+from ...agent.gateway_parts.durable_commit import reaffirm_durable_commit, sync_moved_source
 from ...agent.gateway_parts.io import (
     locked_file_transition,
     read_json_file_report,
@@ -26,6 +26,13 @@ from ...agent.gateway_parts.io import (
 
 _CONTROL_OUTBOX_SCHEMA = "tui_control_operation_outbox.v1"
 _THREAD_BOUND_OUTBOX_SCHEMA = "tui_thread_bound_control_outbox.v2"
+
+
+class ControlWriteUnconfirmed(RuntimeError):
+    def __init__(self, cause: Exception):
+        self.error_code = getattr(cause, "error_code", type(cause).__name__)
+        self.effect_outcome = getattr(cause, "effect_outcome", "unknown")
+        super().__init__(f"TUI 控制写入未确认（{self.error_code}）")
 
 
 # LLM: One row freezes the exact command plus expected turn or manual-Compact target observed at
@@ -151,6 +158,7 @@ class TuiControlOperationReconciler:
         self._settings_wake = threading.Event()
         self._lock = threading.RLock()
         self._inflight_message_ids: set[str] = set()
+        self._unconfirmed_message_ids: set[str] = set()
         self._worker: threading.Thread | None = None
         self._settings_worker: threading.Thread | None = None
         from .tui_setting_enqueue import SettingEnqueuer
@@ -181,28 +189,43 @@ class TuiControlOperationReconciler:
     ) -> None:
         entry = TuiControlOperationEntry.from_dict(entry.to_dict())
         callback_error: Exception | None = None
-        with self._lock, locked_file_transition(self._transition_path()):
-            entries = self._read_entries_locked()
-            existing = entries.get(entry.message_id)
-            if existing is not None and _control_entry_identity(existing) != _control_entry_identity(
-                entry
-            ):
-                raise ValueError("TUI control message id was reused with different input")
-            entries[entry.message_id] = existing or replace(entry,
-                sequence=max((row.sequence for row in entries.values()), default=0) + 1)
-            self._write_entries_locked(entries, thread_bound=entry.thread_bound)
-            if on_persisted_before_dispatch is not None:
+        persisted = False
+        try:
+            with self._lock, locked_file_transition(self._transition_path()):
+                entries = self._read_entries_locked()
+                existing = entries.get(entry.message_id)
+                if existing is not None and _control_entry_identity(existing) != _control_entry_identity(entry):
+                    raise ValueError("TUI control message id was reused with different input")
+                saved = existing or replace(entry,
+                    sequence=max((row.sequence for row in entries.values()), default=0) + 1)
+                entries[entry.message_id] = saved
                 try:
-                    on_persisted_before_dispatch(existing or entry)
-                except Exception as exc:  # noqa: BLE001 - durable row must survive UI callback failure
-                    callback_error = exc
+                    self._write_entries_locked(entries, thread_bound=entry.thread_bound)
+                except Exception as exc:
+                    # 原子替换后、目录同步前也可能报错，不能把读得到的行当成已持久化。
+                    error = ControlWriteUnconfirmed(exc)
+                    if error.effect_outcome != "not_started":
+                        self._unconfirmed_message_ids.add(entry.message_id)
+                    raise error from exc
+                persisted = True
+                self._unconfirmed_message_ids.discard(entry.message_id)
+                if on_persisted_before_dispatch is not None:
+                    on_persisted_before_dispatch(saved)
+        except Exception as exc:
+            if not persisted:
+                raise
+            callback_error = exc
         if callback_error is not None:
             self.on_error(callback_error)
-        self._ensure_worker_started()
-        if entry.target_control_message_id:
-            self._dispatch_urgent(entry)
-        self._wake.set()
-        self._settings_wake.set()
+        try:
+            self._ensure_worker_started()
+            if entry.target_control_message_id:
+                self._dispatch_urgent(entry)
+        except Exception as exc:
+            self.on_error(exc)
+        finally:
+            self._wake.set()
+            self._settings_wake.set()
 
     # LLM: 只允许本会话设置进入后台持久化，不把所有控制扩成异步；此返回不表示已经落盘或服务器已保存。
     # 函数用途: 把设置交给一个有界后台保存队列，立即归还输入线程。
@@ -215,6 +238,9 @@ class TuiControlOperationReconciler:
     # 函数用途: 让其他控制也不等待设置持有的 outbox 磁盘锁。
     def enqueue_background(self, entry, callback=None):
         self._setting_enqueuer.submit(entry, callback)
+
+    def close_and_drain(self):
+        return self._setting_enqueuer.close_and_drain()
 
     # LLM: 同一会话最多一个普通和一个设置 worker；共享原 claim，设置不能借 urgent 扩成任意并发。
     # 函数用途: 懒启动两个有界通道，慢控制不会阻挡模型或档位设置。
@@ -280,7 +306,7 @@ class TuiControlOperationReconciler:
     # 函数用途: 尝试领取一条控制消息的本次对账权。
     def _claim_entry(self, message_id: str) -> bool:
         with self._lock:
-            if message_id in self._inflight_message_ids:
+            if message_id in self._inflight_message_ids or message_id in self._unconfirmed_message_ids:
                 return False
             self._inflight_message_ids.add(message_id)
             return True
@@ -308,6 +334,17 @@ class TuiControlOperationReconciler:
     # terminal_unknown, conflict, and rejected are structural states, not inferred from message text.
     # 函数用途: 对账一条控制命令并按服务端结构化状态完成或继续退避。
     def _reconcile_one(self, entry: TuiControlOperationEntry) -> None:
+        if entry.command_kind in {"steer", "stop"} and not entry.operation_id:
+            with self._lock, locked_file_transition(self._transition_path()):
+                current = self._read_entries_locked().get(entry.message_id)
+                if current is None:
+                    return
+                if _control_entry_identity(current) != _control_entry_identity(entry):
+                    raise ValueError("TUI control outbox identity changed before dispatch")
+                entry = current
+                if not entry.operation_id:
+                    # 另一个进程可能在替换后、同步目录前退出。确认同一行仍可恢复再发首次 POST。
+                    reaffirm_durable_commit(self.path, "state")
         try:
             result = self.status(entry.operation_id) if entry.operation_id else self.submit(entry)
         except Exception:
@@ -456,7 +493,9 @@ class TuiControlOperationReconciler:
                 sync_moved_source(path)
         else:
             legacy = {key: value for key, value in entries.items() if not value.thread_bound}
-            self._write_outbox(self.path, _CONTROL_OUTBOX_SCHEMA, legacy)
+            # 覆写 v1 时也须保住已经确认排队的控制；仍用 1203 能直接读取的 schema。
+            durability = "state" if any(entry.command_kind in {"steer", "stop"} for entry in legacy.values()) else ""
+            self._write_outbox(self.path, _CONTROL_OUTBOX_SCHEMA, legacy, durability=durability)
 
     @staticmethod
     def _write_outbox(

@@ -942,6 +942,48 @@ def test_gateway_btw_enters_durable_control_outbox_with_exact_turn() -> None:
     ]
 
 
+@pytest.mark.parametrize("text", ["/btw 先核对已有结果", "/stop"])
+def test_control_composer_ack_only_clears_the_same_edit(text) -> None:
+    async def exercise():
+        pending = []
+        runtime = TuiRuntime("control-draft-ack")
+        _publish_execution(runtime, "gwreq-exact")
+        area = TextArea(text=text, multiline=True)
+        params = SimpleNamespace(
+            input_area=area, interaction_state=TuiInteractionState(), tui_runtime=runtime,
+            media_importing=False, use_gateway=True, state_lock=threading.Lock(), is_running_ref=[True],
+            control_operation_reconciler=SimpleNamespace(
+                enqueue_background=lambda entry, callback: pending.append((entry, callback)),
+            ),
+            exit_armed_at_ref=None, eof_armed_at_ref=None, escape_armed_at_ref=None, escape_armed_text_ref=None,
+        )
+        event = SimpleNamespace(app=SimpleNamespace(loop=asyncio.get_running_loop(), invalidate=lambda: None))
+        tui_keybindings._handle_enter_keybinding(event, params)
+        tui_keybindings._handle_enter_keybinding(event, params)
+        assert len(pending) == 1
+        assert area.text == text
+        assert "已排队" not in runtime.notice()
+        assert runtime.store.snapshot().pending_steers == ()
+
+        # 即使正文完全相同，中间编辑也让旧回执失去清空资格。
+        area.text = text + "再改"
+        area.text = text
+        entry, saved = pending[0]
+        saved(entry)
+        await asyncio.sleep(0)
+        assert area.text == text
+        assert "已排队" in runtime.notice()
+
+        tui_keybindings._handle_enter_keybinding(event, params)
+        next_entry, saved = pending[1]
+        assert next_entry.message_id != entry.message_id
+        saved(next_entry)
+        await asyncio.sleep(0)
+        assert area.text == ""
+
+    asyncio.run(exercise())
+
+
 # LLM: 界面发布仍只发生在持久回调里。
 # 函数用途: 验证 goal 命令持久后显示与去重。
 def test_gateway_goal_command_is_visible_only_after_durable_enqueue() -> None:
@@ -1246,7 +1288,7 @@ def test_gateway_stop_without_foreground_turn_targets_background_task() -> None:
     class Reconciler:
         # LLM: 不产生业务完成回执。
         # 函数用途: 记录停止提交。
-        def enqueue_background(self, entry) -> None:
+        def enqueue_background(self, entry, _on_persisted) -> None:
             captured.append(entry)
 
     params = SimpleNamespace(media_importing=False,

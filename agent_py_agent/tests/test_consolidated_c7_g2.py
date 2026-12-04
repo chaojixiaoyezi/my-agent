@@ -1789,7 +1789,7 @@ def _headless_followup_after_approvals(runtime, gateway):
 
     steers, controls = [], []
     params = _post_turn_params(runtime, steers)
-    params.control_operation_reconciler = SimpleNamespace(enqueue_background=controls.append)
+    params.control_operation_reconciler = SimpleNamespace(enqueue_background=lambda entry, _callback: controls.append(entry))
     runtime.register_gateway_request("gwreq-turn-1")
     turn = runtime.begin_turn("chat-turn-1", task_progress_generation_id="gwreq-turn-1")
     turn.write_model("正在生成第一段")
