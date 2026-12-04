@@ -19,6 +19,7 @@ from pathlib import Path
 from typing import TYPE_CHECKING, TypeVar
 
 from ..common.heartbeat import process_start_time, windows_process_alive
+from ..common.json_io import check_io_deadline
 from ..observability import health_metrics
 from ..runtime_errors import DataCorruptionError
 from ..settings.defaults import DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
@@ -188,7 +189,6 @@ def _connect(
     paths: GatewayPaths, *, create: bool = False, wait: float = _LEDGER_WAIT_SECONDS,
     respect_request_deadline: bool = True, require_budget_before_commit: bool = True,
 ):
-    from ..common.json_io import check_io_deadline
     from ..io.readonly_sqlite import _projection_directory, _regular_identity
     from ..io.sqlite_pool import open_budgeted_sqlite
     from .io import _armed_request_deadline
@@ -221,6 +221,7 @@ def _connect(
                     if _regular_identity(path) != identity:
                         raise OSError("gateway inbox ledger changed during connect")
                     if conn.execute("PRAGMA user_version").fetchone()[0] == 1:
+                        conn.execute("PRAGMA synchronous=NORMAL")
                         conn.execute("PRAGMA cache_size=-256")
                         conn.execute("PRAGMA journal_size_limit=262144")
                         if not require_budget_before_commit:
@@ -248,6 +249,7 @@ def _connect(
 def _initialize(conn: sqlite3.Connection) -> None:
     conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
     ensure_sqlite_wal(conn)
+    conn.execute("PRAGMA synchronous=NORMAL")
     with conn:
         conn.executescript("""
             BEGIN IMMEDIATE;
@@ -390,9 +392,14 @@ def track_gateway_inbox_requeue(paths: GatewayPaths, payload: dict) -> bool:
             started = _identity(pid)
         with _connect(paths, wait=_ledger_return_wait(paths)) as conn:
             if conn is not None:
-                conn.execute("INSERT OR IGNORE INTO inbox_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?)",
-                             (request_id, uuid.uuid4().hex, owner, info.st_size, "request", pid, started,
-                              time.time() + _PROBE_DELAY))
+                # 同一请求回队也进入新票据代次，挡住已经读完旧状态的回收器。
+                conn.execute("""
+                    INSERT INTO inbox_reservations VALUES (?, ?, ?, ?, ?, ?, ?, ?)
+                    ON CONFLICT(request_id) DO UPDATE SET ticket=excluded.ticket, pid=excluded.pid,
+                        process_start=excluded.process_start, probe_at=excluded.probe_at
+                    WHERE inbox_reservations.owner=excluded.owner
+                """, (request_id, uuid.uuid4().hex, owner, info.st_size, "request", pid, started,
+                      time.time() + _PROBE_DELAY))
         return True
     except (sqlite3.Error, OSError, ValueError, DataCorruptionError) as exc:
         logging.getLogger(__name__).warning("GATEWAY_INBOX_REQUEUE_ACCOUNTING_DEFERRED error_type=%s",
@@ -444,36 +451,92 @@ def _original_process_is_gone(pid: int, started: str | None) -> bool:
     return current is not None and current != started
 
 
+def _matches_reservation(payload: dict, request_id: str, owner: str) -> bool:
+    return payload.get("id") == request_id and json.dumps(
+        gateway_inbox_owner(payload), ensure_ascii=False, separators=(",", ":"),
+    ) == owner
+
+
+def _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline):
+    from .input_delivery_service import read_gateway_input_receipt
+    from .io import gateway_request_deadline_scope, read_json_snapshot
+    from .response_renderer import read_gateway_terminal_envelope_report
+
+    name = f"{request_id}.json"
+    if _is_regular(paths.inbox / name):
+        return False
+    processing = paths.processing / name
+    if _is_regular(processing):
+        report = read_json_snapshot(processing, deadline=deadline)
+        return not report.load_error and _matches_reservation(report.payload, request_id, owner)
+
+    receipt = None
+    if source == "receipt":
+        receipt = read_gateway_input_receipt(paths, request_id, snapshot_only=True, deadline=deadline)
+        if receipt is not None:
+            if receipt.request_id != request_id or not _matches_reservation(receipt.prepared_request, request_id, owner):
+                return False
+            if receipt.state == "consumed" or (receipt.state == "active_pending" and receipt.target_turn_id):
+                return True
+
+    # 复用规范终态及持久确认读口，封存段读取沿同一截止时间。
+    with gateway_request_deadline_scope(0, cleanup=True, enqueued_at=deadline):
+        terminal = read_gateway_terminal_envelope_report(
+            paths.terminal / name, request_id=request_id, include_sealed=True,
+        )
+    check_io_deadline(deadline)
+    if terminal.load_error or terminal.durability_pending:
+        return False
+    if terminal.payload:
+        return _matches_reservation(terminal.payload, request_id, owner)
+    if receipt is not None or _has_source(paths, request_id, source):
+        return False
+
+    with _ABORTED_TICKETS_LOCK:
+        aborted = ticket in _ABORTED_TICKETS
+    return aborted or _original_process_is_gone(pid, started)
+
+
 def _reap(paths) -> bool:
-    """只在触额度时核最多一页，未知保留，不读取历史或遍历待办目录。"""
+    """只在触额度时核最多一页，精确读取原回执，未知保留。"""
+    from .io import _armed_request_deadline
+
     now = time.time()
-    with _connect(paths) as conn:
+    deadline = time.monotonic() + _LEDGER_WAIT_SECONDS
+    armed = _armed_request_deadline()
+    if armed is not None:
+        deadline = min(deadline, armed.deadline)
+    with _connect(paths, wait=max(0.0, deadline - time.monotonic())) as conn:
         if conn is None:
             return False
         due = conn.execute("""
-            SELECT request_id, ticket, source, pid, process_start FROM inbox_reservations
+            SELECT request_id, ticket, owner, source, pid, process_start FROM inbox_reservations
             WHERE probe_at <= ? ORDER BY probe_at LIMIT ?
         """, (now, _RECHECK_LIMIT)).fetchall()
     if not due:
         return False
     retire, defer = [], []
-    for request_id, ticket, source, pid, started in due:
-        name = f"{request_id}.json"
+    for request_id, ticket, owner, source, pid, started in due:
+        if time.monotonic() >= deadline:
+            break
         try:
-            pending = _is_regular(paths.inbox / name)
-            transitioned = not pending and (_is_regular(paths.processing / name) or _is_regular(paths.terminal / name))
-            with _ABORTED_TICKETS_LOCK:
-                aborted = ticket in _ABORTED_TICKETS
-            abandoned = not pending and not _has_source(paths, request_id, source) and (
-                aborted or _original_process_is_gone(pid, started)
-            )
-        except OSError:
-            transitioned = abandoned = False
-        if transitioned or abandoned:
+            transitioned = _reservation_left_inbox(paths, request_id, owner, source, pid, started, ticket, deadline)
+            # 状态读取期间可能回队，写入时仍须按原票据做 CAS。
+            transitioned = transitioned and not _is_regular(paths.inbox / f"{request_id}.json")
+        except (OSError, ValueError, DataCorruptionError, sqlite3.Error):
+            transitioned = False
+        if time.monotonic() >= deadline:
+            # 本条未在时限内核实，推迟复查，下一页可处理后续到期票据。
+            defer.append((time.time() + _RECOVERY_RECHECK_DELAY, request_id, ticket))
+            break
+        if transitioned:
             retire.append((request_id, ticket))
         else:
             defer.append((now + _RECOVERY_RECHECK_DELAY, request_id, ticket))
-    with _connect(paths) as conn:
+    if not retire and not defer:
+        return False
+    # 读片用尽仍可提交片内已核实的决定。归还写入只使用自身短预算。
+    with _connect(paths, wait=_ledger_return_wait(paths), respect_request_deadline=False) as conn:
         if conn is None:
             return False
         conn.executemany("UPDATE inbox_reservations SET probe_at=? WHERE request_id=? AND ticket=?", defer)

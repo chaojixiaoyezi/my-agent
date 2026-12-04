@@ -140,6 +140,55 @@ def test_deadline_still_bounds_the_closeout_and_one_lane_step_settles_it(tmp_pat
     assert _due_files(paths) == []
 
 
+
+@pytest.mark.parametrize("startup", [False, True], ids=["maintenance", "startup"])
+def test_scan_budget_hands_off_a_verified_intent_to_the_durable_lane(tmp_path, monkeypatch, startup):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.gateway_parts import terminal_closeout_intent
+    from agent_py_agent.agent.gateway_parts.io import gateway_cleanup_deadline
+
+    agent, paths, (claim,) = _claimed(tmp_path)
+    request = read_json_file(claim.path)
+    response = _response(claim.request_id)
+    terminal_closeout_intent.retain_terminal_closeout(paths, request, response)
+    real_read = terminal_closeout_intent.read_terminal_closeout
+    real_monotonic = time.monotonic
+    now = real_monotonic()
+    deadline = now + 0.075
+
+    def read_intent(*args, **kwargs):
+        nonlocal now
+        intent = real_read(*args, **kwargs)
+        if intent is not None and gateway_cleanup_deadline() == deadline:
+            # 正常完成原意图读取与摘要校验，但耗尽本次扫描片。
+            now = deadline
+        return intent
+
+    with monkeypatch.context() as patch:
+        patch.setattr(time, "monotonic", lambda: now)
+        patch.setattr(terminal_closeout_intent, "read_terminal_closeout", read_intent)
+        context = replace(_context(agent), startup=startup, wait_for_terminal_turn=False)
+        scan_retries = []
+        report = recovery._recover_processing_paths(
+            paths, [claim.path], context, deadline=deadline, retry=scan_retries.append if startup else None,
+        )
+    assert report.summary["requeued"] == report.summary["failed"] == report.summary["archived"] == 0
+    assert claim.path.exists() and not (paths.inbox / claim.path.name).exists()
+    assert not (paths.terminal / claim.path.name).exists()
+    (record_path,) = _due_files(paths)
+    record = json.loads(record_path.read_text())
+    assert (record["request_id"], record["execution_attempt_id"]) == (claim.request_id, claim.execution_attempt_id)
+    assert scan_retries == []
+    # 模拟重新启动后从磁盘恢复定向记录，并交付原终答。
+    due._INDEXES.clear()
+    assert recover_deferred_terminal_closeouts(paths, _context(agent)) is None
+    canonical = read_json_file(paths.terminal / claim.path.name)
+    assert canonical["terminal_response"] == response and canonical[TERMINAL_COMMIT_TOKEN]
+    assert not claim.path.exists() and not (paths.inbox / claim.path.name).exists()
+    assert _due_files(paths) == [] and read_terminal_closeout(paths, request) is None
+
+
 def test_drain_while_the_original_worker_holds_the_closeout_settles_on_a_later_step(tmp_path, clock):
     agent, paths, (claim,) = _claimed(tmp_path)
     _retained(paths, claim)

@@ -169,6 +169,10 @@ def gateway_input_status_path(request_id: str) -> str:
     return f"/input-status/{urllib.parse.quote(request_id, safe='')}"
 
 
+def gateway_result_path(request_id: str) -> str:
+    return f"/result/{urllib.parse.quote(request_id, safe='')}"
+
+
 def _local_gateway_headers(agent, identity) -> dict[str, str]:
     headers = {
         "X-User-Id": str(identity["user_id"]),
@@ -183,9 +187,18 @@ def _local_gateway_headers(agent, identity) -> dict[str, str]:
 
 def get_local_gateway_input_status(agent, identity, request_id, *, timeout):
     """沿本地 POST 相同的身份和凭据只读原输入回执。"""
+    return _get_local_gateway_json(agent, identity, gateway_input_status_path(request_id), timeout=timeout)
+
+
+def get_local_gateway_result(agent, identity, request_id, *, timeout):
+    """沿原输入的身份和凭据只读规范终态结果。"""
+    return _get_local_gateway_json(agent, identity, gateway_result_path(request_id), timeout=timeout)
+
+
+def _get_local_gateway_json(agent, identity, path, *, timeout):
     port = int(getattr(agent.config, "gateway_port", 0) or 0)
     headers = _local_gateway_headers(agent, identity)
-    request = urllib.request.Request(f"http://127.0.0.1:{port}" + gateway_input_status_path(request_id), headers=headers)
+    request = urllib.request.Request(f"http://127.0.0.1:{port}" + path, headers=headers)
     try:
         with open_authenticated_request(request, timeout=timeout) as response:
             raw = response.read(STREAM_CHUNK_READ_MAX_BYTES + 1)

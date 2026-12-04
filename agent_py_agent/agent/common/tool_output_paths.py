@@ -5,13 +5,18 @@
 
 from __future__ import annotations
 
+import codecs
 import json
 import os
 import re
 import time
+from collections import OrderedDict
 from collections.abc import Sequence
 from contextvars import ContextVar
 from pathlib import Path
+from threading import Lock
+
+from .nofollow_fs import open_readonly_file_beneath
 
 # owner 主工具索引旁封存段清单的叶名；JSON 内容但不以 .json 结尾，正文通道不会把它当包装候选。
 TOOL_OUTPUT_SEALED_MANIFEST_NAME = "index.sealed.manifest"
@@ -32,45 +37,332 @@ def check_tool_output_index_deadline() -> None:
         raise ToolOutputIndexLookupTimeout
 
 
+class _SealedManifest(dict):
+    def __init__(self, payload, segments, pending_segments):
+        super().__init__(payload)
+        self.segments = segments
+        self.digests = (segments | pending_segments) if pending_segments else segments
+
+
+class _ManifestRead:
+    """以文件代次为单位保存 UTF-8 解码和条目解析进度。"""
+
+    def __init__(self):
+        self.lock = Lock()
+        self.offset = 0
+        self.buffer = ""
+        self.position = 0
+        self.eof = False
+        self.utf8 = codecs.getincrementaldecoder("utf-8")()
+        self.decoder = json.JSONDecoder()
+        self.steps = self.document()
+        self.needs_bytes = next(self.steps)
+        self.payload = None
+        self.complete = False
+
+    def peek(self):
+        while True:
+            while self.position < len(self.buffer):
+                char = self.buffer[self.position]
+                if char not in " \t\r\n":
+                    return char
+                self.position += 1
+            if self.eof:
+                return ""
+            yield from self.more()
+
+    def more(self):
+        self.buffer = self.buffer[self.position:]
+        self.position = 0
+        data = yield True
+        self.eof = not data
+        self.buffer += self.utf8.decode(data, final=self.eof)
+
+    def value(self, depth=0):
+        if depth > 32:
+            raise ValueError("invalid sealed manifest depth")
+        char = yield from self.peek()
+        if char in ("{", "["):
+            return (yield from self.container(char, depth))
+        scalar_start = self.offset
+        while True:
+            try:
+                value, end = self.decoder.raw_decode(self.buffer, self.position)
+            except ValueError:
+                if self.eof:
+                    raise
+            else:
+                if self.eof or (end < len(self.buffer) and self.buffer[end] in ",]} \t\r\n:"):
+                    self.position = end
+                    return value
+            if self.eof:
+                raise ValueError("invalid sealed manifest scalar")
+            # 清单可跨片续读；异常的单个值不能无限扩大尚未解码的缓冲。
+            if self.offset - scalar_start >= _TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES:
+                raise ValueError("sealed manifest scalar exceeds the parsing budget")
+            yield from self.more()
+
+    def container(self, char, depth):
+        mapping = char == "{"
+        close = "}" if mapping else "]"
+        result = {} if mapping else []
+        self.position += 1
+        if (yield from self.peek()) == close:
+            self.position += 1
+            return result
+        while True:
+            if mapping:
+                if (yield from self.peek()) != '"':
+                    raise ValueError("invalid sealed manifest object key")
+                key = yield from self.value(depth + 1)
+                if (yield from self.peek()) != ":":
+                    raise ValueError("invalid sealed manifest object")
+                self.position += 1
+                result[key] = yield from self.value(depth + 1)
+            else:
+                result.append((yield from self.value(depth + 1)))
+            separator = yield from self.peek()
+            self.position += 1
+            if separator == close:
+                return result
+            if separator != ",":
+                raise ValueError("invalid sealed manifest separator")
+
+    def document(self):
+        result = yield from self.value()
+        if (yield from self.peek()):
+            raise ValueError("invalid sealed manifest suffix")
+        if not isinstance(result, dict) or result.get("version") != 1:
+            raise ValueError("invalid sealed manifest version")
+        pending = result.get("pending")
+        if pending is not None and (
+            not isinstance(pending, dict) or not all(_identity_pair(pending.get(key)) for key in ("src", "dst"))
+        ):
+            raise ValueError("invalid pending segment identity")
+        segments = {}
+        pending_segments = {}
+        for entries, digests in ((result.get("segments", []), segments),
+                                 ((pending or {}).get("segments", []), pending_segments)):
+            if not isinstance(entries, list):
+                raise ValueError("invalid sealed manifest entries")
+            for start in range(0, len(entries), 256):
+                yield False
+                for item in entries[start:start + 256]:
+                    if not _manifest_entry_valid(item):
+                        raise ValueError("invalid sealed manifest entry")
+                    digests[item["name"]] = item["sha256"]
+        return _SealedManifest(result, segments, pending_segments)
+
+    def read(self, handle):
+        if not self.complete:
+            handle.seek(self.offset)
+            while not self.complete:
+                check_tool_output_index_deadline()
+                data = handle.read(64 * 1024) if self.needs_bytes else None
+                if data is not None:
+                    self.offset += len(data)
+                try:
+                    self.needs_bytes = self.steps.send(data)
+                except StopIteration as done:
+                    self.payload = done.value
+                    self.complete = True
+                except (ValueError, RecursionError):
+                    self.complete = True
+                finally:
+                    if self.complete:
+                        self.buffer = ""
+        return self.payload
+
+
+_MANIFEST_READS = OrderedDict()
+_MANIFEST_READS_LOCK = Lock()
+
+
+def _file_generation(info):
+    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
+
+
 def _load_sealed_manifest(handle, *, bounded: bool):
     if not bounded:
-        return json.loads(handle.read())
+        return json.load(handle)
     check_tool_output_index_deadline()
-    if os.fstat(handle.fileno()).st_size > _TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES:
+    identity = _file_generation(os.fstat(handle.fileno()))
+    with _MANIFEST_READS_LOCK:
+        state = _MANIFEST_READS.get(identity)
+        if state is None:
+            state = _ManifestRead()
+            _MANIFEST_READS[identity] = state
+        _MANIFEST_READS.move_to_end(identity)
+        if len(_MANIFEST_READS) > 4:
+            _MANIFEST_READS.popitem(last=False)
+    if not state.lock.acquire(blocking=False):
         raise ToolOutputIndexLookupTimeout
-    raw = handle.read(_TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES + 1)
-    if len(raw) > _TOOL_OUTPUT_MAX_FOREGROUND_MANIFEST_BYTES:
-        raise ToolOutputIndexLookupTimeout
-    check_tool_output_index_deadline()
-    payload = json.loads(raw)
-    check_tool_output_index_deadline()
-    return payload
-
-
-def _historical_tool_output_roots(namespace: Path):
-    check_tool_output_index_deadline()
     try:
-        groups = os.scandir(namespace)
+        payload = state.read(handle)
+        if _file_generation(os.fstat(handle.fileno())) != identity:
+            raise ToolOutputIndexLookupTimeout
+        check_tool_output_index_deadline()
+        return payload
+    finally:
+        state.lock.release()
+
+
+def _historical_tool_output_groups(owner):
+    for namespace in ("runs", "tasks"):
+        try:
+            groups = os.scandir(owner / namespace)
+        except OSError:
+            continue
+        with groups:
+            for group in groups:
+                try:
+                    yield Path(group.path) if group.is_dir() else None
+                except OSError:
+                    yield None
+
+
+def _historical_group_roots(group):
+    try:
+        attempts = os.scandir(group)
     except OSError:
         return
-    # 保留原两级通配及别名顺序，最终仍由调用方验证认证根和父目录。
-    with groups:
-        for group in groups:
-            check_tool_output_index_deadline()
+    with attempts:
+        for attempt in attempts:
+            directory = Path(attempt.path) / "work" / "blobs" / "tool_outputs"
             try:
-                if not group.is_dir():
-                    continue
-                with os.scandir(group.path) as attempts:
-                    for attempt in attempts:
-                        check_tool_output_index_deadline()
-                        directory = Path(attempt.path) / "work" / "blobs" / "tool_outputs"
-                        try:
-                            directory.lstat()
-                        except OSError:
-                            continue
-                        yield directory
+                # 旧 run 的首次索引发布只改内部目录，日期组代次不会变。
+                yield (directory, directory.resolve(strict=False)) if attempt.is_dir() else None
             except OSError:
+                yield None
+
+
+def _group_generation(path):
+    try:
+        return _file_generation(path.stat())
+    except FileNotFoundError:
+        return None
+
+
+class _HistoricalDiscovery:
+    def __init__(self, owner):
+        self.lock = Lock()
+        self.paths = {}
+        self.stamps = {}
+        self.result = None
+        self.groups = _historical_tool_output_groups(owner)
+        self.complete = False
+        self.current = None
+        self.validation = None
+
+    def collect_group(self, group):
+        if self.current is None:
+            self.current = group, _group_generation(group), _historical_group_roots(group), []
+        group, stamp, attempts, discovered = self.current
+        for path in attempts:
+            if path is not None:
+                discovered.append(path)
+            check_tool_output_index_deadline()
+        self.current = None
+        if _group_generation(group) != stamp:
+            self.current = group, _group_generation(group), _historical_group_roots(group), []
+            raise ToolOutputIndexLookupTimeout
+        self.paths[group] = discovered
+        self.stamps[group] = stamp
+        self.result = None
+
+    def read(self):
+        while not self.complete:
+            check_tool_output_index_deadline()
+            if self.current is not None:
+                self.collect_group(self.current[0])
                 continue
+            try:
+                group = next(self.groups)
+            except StopIteration:
+                self.complete = True
+            else:
+                if group is not None:
+                    self.collect_group(group)
+        self.validate()
+
+    def validate(self):
+        if self.validation is None:
+            self.validation = iter(self.stamps)
+        if self.current is not None:
+            self.collect_group(self.current[0])
+        while True:
+            check_tool_output_index_deadline()
+            group = next(self.validation, None)
+            if group is None:
+                self.validation = None
+                return
+            if _group_generation(group) != self.stamps[group]:
+                self.collect_group(group)
+
+
+class _HistoricalIndexPaths(tuple):
+    def __new__(cls, paths, root, state):
+        instance = super().__new__(cls, paths)
+        instance.root = root
+        instance.state = state
+        return instance
+
+    def refreshed(self):
+        self.state.validate()
+        return _finish_historical_discovery(self.root, self.state, validate=False)
+
+
+def revalidate_historical_tool_output_index_paths(paths):
+    return paths.refreshed() if isinstance(paths, _HistoricalIndexPaths) else paths
+
+
+_HISTORICAL_DISCOVERIES = OrderedDict()
+_HISTORICAL_DISCOVERIES_LOCK = Lock()
+
+
+def historical_tool_output_index_paths(root: Path) -> tuple[Path, ...]:
+    if TOOL_OUTPUT_INDEX_DEADLINE.get() is None:
+        state = _HistoricalDiscovery(root)
+        return _finish_historical_discovery(root, state)
+    identity = []
+    for parent in (root, root / "runs", root / "tasks"):
+        try:
+            info = parent.lstat()
+        except FileNotFoundError:
+            identity.append(None)
+        else:
+            identity.append(_file_generation(info)[:2] if parent == root else _file_generation(info))
+    key = root, tuple(identity)
+    with _HISTORICAL_DISCOVERIES_LOCK:
+        state = _HISTORICAL_DISCOVERIES.get(key)
+        if state is None:
+            state = _HistoricalDiscovery(root)
+            _HISTORICAL_DISCOVERIES[key] = state
+        _HISTORICAL_DISCOVERIES.move_to_end(key)
+        if len(_HISTORICAL_DISCOVERIES) > 4:
+            _HISTORICAL_DISCOVERIES.popitem(last=False)
+    if not state.lock.acquire(blocking=False):
+        raise ToolOutputIndexLookupTimeout
+    try:
+        result = _finish_historical_discovery(root, state)
+        with _HISTORICAL_DISCOVERIES_LOCK:
+            _HISTORICAL_DISCOVERIES.pop(key, None)
+        return result
+    finally:
+        state.lock.release()
+
+
+def _finish_historical_discovery(root, state, *, validate=True):
+    if validate:
+        state.read()
+    if state.result is None:
+        paths = [pair for group in state.paths.values() for pair in group]
+        paths.sort(key=lambda pair: (pair[0].relative_to(root).parts[0] == "tasks", pair[0]))
+        state.result = _HistoricalIndexPaths(
+            dict.fromkeys(resolved / "index.jsonl" for _, resolved in paths), root, state,
+        )
+    check_tool_output_index_deadline()
+    return state.result
 
 
 # LLM: Canonical writes always use the exact root's blobs directory; lookup expansion belongs
@@ -80,16 +372,12 @@ def tool_output_root(root: str | Path) -> Path:
     return Path(root) / "blobs" / "tool_outputs"
 
 
-# LLM: 查找覆盖新 runs 与原处保留的旧 tasks 索引，保持两层有界遍历；不改变归档写入身份。
-#   先沿原 Path 比较规则排序，再重建同值 Path，避免比较用的组件缓存与规范化结果同时驻留；
-#   不缓存目录或权限，每次重新枚举；改动需复核 tool_ref 测量、scope 与路径顺序回归。
-# 函数用途: 只读枚举 owner 的工具输出目录，保留原引用范围和顺序，并及时释放路径排序的临时缓存。
+# 先返回 owner 根，其后保持 runs、tasks 以及各命名空间内原有的路径排序。
 def tool_output_roots_for_lookup(root: str | Path) -> tuple[Path, ...]:
     base = Path(root)
-    roots = [tool_output_root(base)]
-    for namespace in ("runs", "tasks"):
-        roots.extend(Path(str(item)) for item in sorted(_historical_tool_output_roots(base / namespace)))
-    return _unique_paths(roots)
+    paths = (tool_output_root(base).resolve(strict=False),
+             *(path.parent for path in historical_tool_output_index_paths(base) if os.path.lexists(path.parent)))
+    return tuple(dict.fromkeys(paths))
 
 
 # LLM: Callers scan metadata-only JSONL indexes, never artifact bodies, when verifying refs.
@@ -101,16 +389,25 @@ def tool_output_index_paths_for_lookup(
 ) -> tuple[Path, ...]:
     if index_paths is not None:
         return tuple(dict.fromkeys(Path(path).expanduser().resolve(strict=False) for path in index_paths))
-    roots = tool_output_roots_for_lookup(root) if include_history else (tool_output_root(root),)
-    sealed = sealed_tool_output_index_paths_in(roots[0]) if roots else ()
-    return (*sealed, *(item / "index.jsonl" for item in roots))
+    owner = tool_output_root(root)
+    if include_history:
+        owner = owner.expanduser().resolve(strict=False)
+    sealed = sealed_tool_output_index_paths_in(owner)
+    history = (
+        (path for path in historical_tool_output_index_paths(Path(root)) if os.path.lexists(path.parent))
+        if include_history else ()
+    )
+    return tuple(dict.fromkeys((*sealed, owner / "index.jsonl", *history)))
 
 
-# LLM: 清单只由 tool_outputs 通道原子替换；只读 nofollow 打开，缺失、损坏或形状不符一律视为无封存段（旧单文件布局）。
-# 函数用途: 读取并校验一个工具输出目录的封存段清单，返回字典或 None。
-def read_tool_output_index_manifest(directory: str | Path) -> dict | None:
+# 清单由写端原子替换。按打开的文件代次续读，完整解析且全量校验后才发布。
+def read_tool_output_index_manifest(directory: str | Path, *, trusted_root=None) -> dict | None:
     try:
-        descriptor = os.open(Path(directory) / TOOL_OUTPUT_SEALED_MANIFEST_NAME, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        leaf = Path(directory) / TOOL_OUTPUT_SEALED_MANIFEST_NAME
+        if trusted_root is None:
+            descriptor = os.open(leaf, os.O_RDONLY | getattr(os, "O_NOFOLLOW", 0))
+        else:
+            descriptor = open_readonly_file_beneath(trusted_root, ("blobs", "tool_outputs", leaf.name))
     except OSError:
         return None
     try:
@@ -124,20 +421,36 @@ def read_tool_output_index_manifest(directory: str | Path) -> dict | None:
 # LLM: 纯形状校验；段名只能是固定正则，身份对是两个非负整数，任何越界值都使整个清单失效而不是部分采信。
 # 函数用途: 判断封存段清单的版本、段条目与进行中压缩记录是否合法。
 def _manifest_shape_valid(payload: object) -> bool:
+    if isinstance(payload, _SealedManifest):
+        return True
     if not isinstance(payload, dict) or payload.get("version") != 1:
         return False
     pending = payload.get("pending")
-    entries = list(payload.get("segments") or [])
-    if pending is not None:
-        if not isinstance(pending, dict) or not all(_identity_pair(pending.get(key)) for key in ("src", "dst")):
-            return False
-        entries.extend(pending.get("segments") or [])
-    return isinstance(payload.get("segments", []), list) and all(
+    if pending is not None and (
+        not isinstance(pending, dict) or not all(_identity_pair(pending.get(key)) for key in ("src", "dst"))
+    ):
+        return False
+    return all(
+        isinstance(entries, list) and all(map(_manifest_entry_valid, entries))
+        for entries in (payload.get("segments", []), (pending or {}).get("segments", []))
+    )
+
+
+def _manifest_entry_valid(item):
+    return (
         isinstance(item, dict) and isinstance(item.get("name"), str)
         and TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(item["name"]) is not None
         and isinstance(item.get("sha256"), str) and len(item["sha256"]) == 64
-        for item in entries
     )
+
+
+def sealed_tool_output_manifest_digests(manifest: dict) -> dict[str, str]:
+    if isinstance(manifest, _SealedManifest):
+        return manifest.digests
+    pending = manifest.get("pending") or {}
+    return {item["name"]: item["sha256"]
+            for entries in (manifest.get("segments", ()), pending.get("segments", ())) for item in entries}
+
 
 
 # 函数用途: 判断值是否为两个非负整数组成的文件身份对。
@@ -149,12 +462,13 @@ def _identity_pair(value: object) -> bool:
 # LLM: 进行中压缩的段在主索引仍是源身份时不可见（其行仍在主索引里，避免重复）；主索引已换成目标或身份未知时可见，
 #   因而换名与段可见同时生效，崩溃窗口只会出现重复行而不会丢行。只 lstat 一次主索引，不枚举目录。
 # 函数用途: 返回一个工具输出目录下当前应被查找的封存段路径，旧段在前。
-def sealed_tool_output_index_paths_in(directory: str | Path) -> tuple[Path, ...]:
+def sealed_tool_output_index_paths_in(directory: str | Path, *, trusted_root=None) -> tuple[Path, ...]:
     base = Path(directory)
-    manifest = read_tool_output_index_manifest(base)
+    manifest = read_tool_output_index_manifest(base, trusted_root=trusted_root)
     if manifest is None:
         return ()
-    names = [item["name"] for item in manifest.get("segments") or []]
+    names = (list(manifest.segments) if isinstance(manifest, _SealedManifest)
+             else [item["name"] for item in manifest.get("segments") or []])
     pending = manifest.get("pending")
     if pending and pending.get("segments"):
         try:
@@ -186,24 +500,6 @@ def tool_output_index_marks(root: str | Path, *, index_paths: Sequence[Path] | N
             continue
         marks[str(index)] = [info.st_dev, info.st_ino, info.st_size]
     return marks
-
-
-# LLM: Path identity is lexical-resolved and fail-soft; an invalid path cannot widen lookup.
-# 函数用途: 保持目录原顺序去重，并忽略无法安全解析的条目。
-def _unique_paths(paths: list[Path]) -> tuple[Path, ...]:
-    unique: list[Path] = []
-    seen: set[str] = set()
-    for path in paths:
-        check_tool_output_index_deadline()
-        try:
-            resolved = path.expanduser().resolve(strict=False)
-        except OSError:
-            continue
-        key = str(resolved)
-        if key not in seen:
-            seen.add(key)
-            unique.append(resolved)
-    return tuple(unique)
 
 
 __all__ = [

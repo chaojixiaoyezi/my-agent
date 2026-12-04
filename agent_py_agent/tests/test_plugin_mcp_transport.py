@@ -337,3 +337,37 @@ def test_native_authority_exception_preserves_unstarted_fact_and_shared_connecti
         assert client.call_tool("echo", {"text": "unaffected"})["content"] == "unaffected"
     finally:
         assert client.stop().confirmed
+
+
+def test_owned_stop_retries_uncommitted_managed_io_on_original_transport(tmp_path, monkeypatch):
+    from agent_py_agent.agent.tooling import mcp_client
+
+    client, _, _ = managed_client(tmp_path)
+    transport = client.start()
+    managed = transport.binding.managed
+    stop_session = mcp_managed_process.stop_process_session
+    attempts = []
+
+    def stop(*args, **kwargs):
+        attempts.append(kwargs["host_process"])
+        if len(attempts) <= 2:
+            cause = OSError("controlled write failure before stop commit")
+            raise ProcessSessionCleanupError(cause, managed.hosted.record, (), False) from cause
+        return stop_session(*args, **kwargs)
+
+    monkeypatch.setattr(mcp_client, "_MCP_REAPER_RUNNING", True)
+    monkeypatch.setattr(mcp_managed_process, "stop_process_session", stop)
+    try:
+        mcp_client.stop_owned_mcp_client(client)
+        assert client.is_closed() and client in mcp_client._PENDING_MCP_CLEANUP
+        assert transport.binding.process.returncode is None
+        mcp_client._reap_pending_mcp_clients()
+        assert attempts == [transport.binding.process] * 3
+        assert client not in mcp_client._PENDING_MCP_CLEANUP
+        assert client.stop().confirmed
+    finally:
+        with mcp_client._EXIT_HOOK_LOCK:
+            mcp_client._PENDING_MCP_CLEANUP.discard(client)
+        managed.terminate()
+        mcp_transport.close_finished_streams(transport)
+        atexit.unregister(client.stop)

@@ -24,6 +24,26 @@ def _payload(request_id, owner, text="synthetic"):
     return {"id": request_id, "user_id": owner, "goal": text, "status": "pending"}
 
 
+def test_inbox_wal_uses_normal_synchronous_for_cold_and_warm_connections(tmp_path):
+    import sqlite3
+    from contextlib import closing
+
+    from agent_py_agent.agent.gateway_parts.inbox_fairness import _connect, _initialize
+
+    with closing(sqlite3.connect(tmp_path / "initialize.sqlite3")) as conn:
+        _initialize(conn)
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    with _connect(paths, create=True) as conn:
+        assert conn.execute("PRAGMA journal_mode").fetchone() == ("wal",)
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+    with _connect(paths) as conn:
+        assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
+
+
 def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
     policy = GatewayInboxPolicy(10, 20, 1000, 2500)
     configured = gateway_paths_from_root(tmp_path, inbox_policy=policy)
@@ -469,3 +489,157 @@ def test_requeue_accounting_respects_the_canonical_ledger_budget(configured_ledg
     with pytest.raises(GatewayInboxRefused) as congested:
         write_gateway_request(paths, _payload("new", "owner"))
     assert congested.value.occupied == 1
+
+
+def _expire_inbox_ticket(paths, request_id):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    with inbox_fairness._connect(paths) as conn:
+        conn.execute("UPDATE inbox_reservations SET probe_at=0 WHERE request_id=?", (request_id,))
+        row = conn.execute("SELECT ticket FROM inbox_reservations WHERE request_id=?", (request_id,)).fetchone()
+    return row[0]
+
+
+@pytest.mark.parametrize("settlement", ["bound-active", "hot", "cold"])
+def test_expired_feishu_binding_refunds_bound_or_consumed_input(configured_ledger, monkeypatch, settlement):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+    from agent_py_agent.agent.gateway_parts.request_owner_binding import REQUEST_OWNER_KEY
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
+        write_consumed_gateway_input_locked,
+    )
+
+    paths, _ = configured_ledger
+    request_id = "feishu-input"
+    owner = {"provider": "feishu", "owner_kind": "user", "owner_id": "ou_inbox"}
+    payload = dict(
+        _payload(request_id, owner["owner_id"]),
+        kind="ask",
+        conversation={"channel": "feishu", "channel_conversation_id": "oc_inbox"},
+        metadata={"client_input_digest": "feishu-digest", "channel": "feishu", REQUEST_OWNER_KEY: owner},
+        **{REQUEST_OWNER_KEY: owner},
+    )
+
+    def lock_busy(*args):
+        raise BlockingIOError("ledger write busy during consumed receipt refund")
+
+    with delivery.gateway_input_transition(paths, request_id):
+        receipt, created = delivery.load_or_prepare_gateway_input_locked(
+            paths, request_id=request_id, client_input_digest=delivery._prepared_request_digest(payload),
+            client_message_id="feishu-message", guidance_dedupe_key="feishu-guidance", prepared_request=payload,
+        )
+        assert created
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox_fairness, "_remove", lock_busy)
+            bound = delivery.bind_gateway_input_active_locked(
+                paths, receipt, target_turn_id="active-turn", guidance_dedupe_key="feishu-guidance",
+            )
+            assert bound.state == "active_pending" and bound.target_turn_id == "active-turn"
+            consumed = replace(bound, state="consumed", updated_at=1)
+            if settlement == "cold":
+                assert write_consumed_gateway_input_locked(paths, consumed, period="day", max_bytes=1024 * 1024)
+            elif settlement == "hot":
+                delivery._commit_consumed_input_locked(paths, consumed)
+    assert delivery.gateway_input_receipt_path(paths, request_id).exists() == (settlement != "cold")
+    _expire_inbox_ticket(paths, request_id)
+    replacement = {**payload, "id": "replacement"}
+    assert write_gateway_request(paths, replacement).exists()
+
+
+@pytest.mark.parametrize("requeue_race", [False, True], ids=["refund", "same-id-requeue"])
+def test_expired_tui_stock_requires_sealed_terminal_and_current_ticket(configured_ledger, monkeypatch, requeue_race):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness, owner_retention, recovery
+    from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+
+    paths, _ = configured_ledger
+    request_id = "tui-ask"
+    payload = dict(_payload(request_id, "local/main"), kind="ask", prompt="ordinary TUI turn")
+    pending = write_gateway_request(paths, payload)
+    processing = paths.processing / pending.name
+    pending.replace(processing)
+    response = {"id": request_id, "ok": True, "status": "done", "ended_at": 1, "response": "已完成"}
+    canonical = recovery._terminal_gateway_request_payload(
+        request_id, dict(payload, execution_attempt_id="attempt-a", lease_epoch=1), response,
+    )
+    for folder, body in ((paths.terminal, canonical), (paths.done, canonical), (paths.responses, response)):
+        write_json_file_atomic(folder / pending.name, body)
+    processing.unlink()
+    recovery.mark_gateway_terminal_projection_complete(paths, request_id, response)
+    resume_after = ""
+    for _ in range(5):
+        result = owner_retention.seal_gateway_receipts_slice(paths, before=100, max_ms=1000, resume_after=resume_after)
+        assert not result["errors"], result
+        if result["sealed_requests"]:
+            break
+        resume_after = result["resume_after"]
+    assert result["sealed_requests"] == 1 and not (paths.terminal / pending.name).exists()
+    old_ticket = _expire_inbox_ticket(paths, request_id)
+
+    if requeue_race:
+        baseline_connect = inbox_fairness._connect
+        calls = 0
+
+        def requeue_before_cas(*args, **kwargs):
+            nonlocal calls
+            calls += 1
+            if calls == 3:
+                write_json_file_atomic(pending, payload)
+                assert inbox_fairness.track_gateway_inbox_requeue(paths, payload)
+            return baseline_connect(*args, **kwargs)
+
+        with monkeypatch.context() as patch:
+            patch.setattr(inbox_fairness, "_connect", requeue_before_cas)
+            with pytest.raises(GatewayInboxRefused) as blocked:
+                write_gateway_request(paths, _payload("replacement", "local/main"))
+        assert blocked.value.error_code == "GATEWAY_INBOX_SATURATED"
+        assert pending.exists() and _expire_inbox_ticket(paths, request_id) != old_ticket
+    else:
+        assert write_gateway_request(paths, _payload("replacement", "local/main")).exists()
+
+
+def test_expired_inbox_page_preserves_early_proofs_when_a_later_read_exhausts_budget(tmp_path, monkeypatch):
+    import time
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=GatewayInboxPolicy(3, 3, 0, 0))
+    ensure_gateway_folders(paths)
+    requests = ("early", "slow", "later")
+    for request_id in requests:
+        accepted = write_gateway_request(paths, _payload(request_id, "local/main"))
+        accepted.replace(paths.processing / accepted.name)
+    with inbox_fairness._connect(paths) as conn:
+        conn.executemany("UPDATE inbox_reservations SET probe_at=? WHERE request_id=?", enumerate(requests))
+
+    now = time.monotonic()
+    wall = time.time()
+    real_probe = inbox_fairness._reservation_left_inbox
+    visited = []
+
+    def probe(*args):
+        nonlocal now
+        request_id = args[1]
+        visited.append(request_id)
+        result = real_probe(*args)
+        if request_id == "slow":
+            assert result
+            now = args[-1] + 1
+        return result
+
+    monkeypatch.setattr(inbox_fairness, "time", SimpleNamespace(monotonic=lambda: now, time=lambda: wall))
+    monkeypatch.setattr(inbox_fairness, "_reservation_left_inbox", probe)
+
+    assert inbox_fairness._reap(paths)
+    assert visited == ["early", "slow"]
+    with inbox_fairness._connect(paths) as conn:
+        assert conn.execute(
+            "SELECT request_id, probe_at FROM inbox_reservations ORDER BY probe_at",
+        ).fetchall() == [("later", 2), ("slow", wall + inbox_fairness._RECOVERY_RECHECK_DELAY)]
+
+    assert inbox_fairness._reap(paths)
+    assert visited == ["early", "slow", "later"]
+    with inbox_fairness._connect(paths) as conn:
+        assert conn.execute("SELECT request_id FROM inbox_reservations").fetchall() == [("slow",)]

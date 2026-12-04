@@ -25,8 +25,10 @@ from .mcp_protocol import (
 from .process_registry import (
     ProcessTerminationReceipt,
     _process_instance_terminated,
+    _same_process,
     capture_process_birth_token,
     observe_owned_posix_root,
+    settle_owned_posix_orphan_group,
     terminate_process_tree,
 )
 from .process_session_cleanup import ProcessSessionCleanup, ProcessSessionCleanupError
@@ -56,6 +58,14 @@ def native_mcp_cleanup_has_retry_target(
     ))
 
 
+def is_temporary_managed_cleanup_error(exc: Exception) -> bool:
+    return (
+        isinstance(exc, ProcessSessionCleanupError)
+        and exc.report["committed"] is False
+        and isinstance(exc.__cause__, OSError)
+    )
+
+
 def _managed_mcp_cleanup_has_retry_target(receipt: ProcessSessionCleanup, process: subprocess.Popen) -> bool:
     if receipt.confirmed or receipt.authority_missing:
         return False
@@ -82,6 +92,30 @@ def terminate_native_mcp_process(
     if previous is not None and process.returncode is not None:
         return _retry_known_descendants(process, previous, grace_seconds), birth_token
     birth = birth_token or capture_unreaped_mcp_process_birth(process)
+    if os.name == "posix" and observe_owned_posix_root(process) is True:
+        # 组长仍钉在原句柄上时先核销同组孤儿，回收后便无法再证明该进程组的归属。
+        identity_verified = bool(birth) and _same_process(process.pid, birth)
+        confirmed = False
+        if identity_verified:
+            confirmed, _ = settle_owned_posix_orphan_group(process, time.monotonic() + max(0, grace_seconds))
+        if previous is not None and previous.method not in {
+            "owned_orphan_group", "owned_orphan_group_identity_unavailable",
+        }:
+            if confirmed:
+                return _retry_known_descendants(process, previous, grace_seconds), birth
+            # 本轮组证明未完成时，保留上一轮的观察范围和确切后代身份。
+            if process.returncode is None:
+                return previous, birth
+            return ProcessTerminationReceipt(
+                previous.method, False, process.returncode, previous.observed_processes,
+                previous.unresolved_pids, tree_observation_complete=False,
+                unresolved_instances=previous.unresolved_instances,
+            ), birth
+        return ProcessTerminationReceipt(
+            "owned_orphan_group" if identity_verified else "owned_orphan_group_identity_unavailable",
+            confirmed, process.returncode, int(identity_verified),
+            () if confirmed else (process.pid,), tree_observation_complete=confirmed,
+        ), birth
     return terminate_process_tree(
         process.pid, process, grace_seconds=grace_seconds, expected_birth_token=birth,
     ), birth
@@ -165,6 +199,14 @@ class MCPTransport:
     def is_running(self) -> bool:
         return self.ready and not self.inbox.closed.is_set()
 
+    def native_root_has_exited(self) -> bool:
+        if self.binding.managed is not None:
+            return False
+        process = self.binding.process
+        if os.name == "posix":
+            return process.returncode is not None or observe_owned_posix_root(process) is True
+        return process.poll() is not None
+
     def cleanup_unconfirmed(self) -> bool:
         receipt = self._receipt
         return receipt is not None and not receipt.confirmed
@@ -210,14 +252,17 @@ class MCPTransport:
                         if birth != self.binding.birth_token:
                             self.binding = replace(self.binding, birth_token=birth)
                 except ProcessSessionCleanupError as exc:
-                    self._cleanup_error = exc
+                    if not is_temporary_managed_cleanup_error(exc):
+                        self._cleanup_error = exc
                     close_finished_streams(self)
                     raise
                 except Exception as exc:
                     if self.binding.managed is not None:
-                        self._cleanup_error = ProcessSessionCleanupError(exc, self.binding.managed.hosted.record, (), False)
+                        failure = ProcessSessionCleanupError(exc, self.binding.managed.hosted.record, (), False)
+                        if not isinstance(exc, OSError):
+                            self._cleanup_error = failure
                         close_finished_streams(self)
-                        raise self._cleanup_error from exc
+                        raise failure from exc
                     logging.getLogger(__name__).warning("MCP 进程清理异常：%s", type(exc).__name__)
                     self._receipt = ProcessTerminationReceipt("cleanup_error", False, None, 0,
                                                               (self.binding.process.pid,))

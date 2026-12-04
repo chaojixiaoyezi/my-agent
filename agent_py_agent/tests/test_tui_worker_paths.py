@@ -4,6 +4,8 @@ import json
 import subprocess
 import sys
 import threading
+import time
+from hashlib import sha256
 from types import SimpleNamespace
 
 import pytest
@@ -100,7 +102,11 @@ def test_gateway_job_is_durably_submitted_before_running_snapshot(monkeypatch) -
     assert calls[0][1][0] == "runtime rule"
 
 
-@pytest.mark.parametrize("late_status", [202, 503, "truncated", "quit", "pending", "denied", "consumed", "gone", "lane-busy"])
+@pytest.mark.parametrize("late_status", [
+    202, 503, "truncated", "quit", "pending", "denied", "consumed", "gone", "lane-busy",
+    "terminal-hot", "terminal-sealed", "terminal-result-denied", "terminal-result-mismatch",
+    "terminal-projection", "terminal-bound",
+])
 def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeypatch, late_status) -> None:
     """正式HTTP提交前显示登记已完成；原项目cwd/roots沿宿主准备后持久化。"""
     from dataclasses import replace
@@ -151,11 +157,84 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
     prepare_request = http_handlers._prepare_http_gateway_input
     send_json = GatewayHTTPHandler._send_json
     replies = []
+    terminal_case = isinstance(late_status, str) and late_status.startswith("terminal-")
+    terminal_text = "原请求的最终回复"
+    result_reads = []
+    request_headers = []
+    workspace = {
+        "cwd": str(project.resolve()),
+        "roots": [str(project.resolve())],
+    }
 
     def reply(handler, status, body):
+        if terminal_case:
+            token = handler.headers.get("X-Gateway-Token")
+            request_headers.append((
+                handler.headers.get("X-User-Id"), handler.headers.get("X-Channel"),
+                sha256(token.encode()).digest() if token else None,
+            ))
+        if handler.command == "GET" and handler.path.startswith("/result/"):
+            result_reads.append((handler.path, status))
+            if late_status == "terminal-result-denied":
+                return send_json(handler, 403, {"request_id": body["id"]})
+            if late_status == "terminal-result-mismatch":
+                return send_json(handler, 200, {**body, "id": f"{body['id']}-other"})
+            return send_json(handler, status, body)
         replies.append((handler.command, handler.path, status))
         if handler.command == "POST" and handler.path == "/ask" and status == 202:
-            if late_status == "truncated":
+            if terminal_case:
+                from agent_py_agent.agent.gateway_parts.input_delivery_service import (
+                    reconcile_gateway_input_request,
+                )
+                from agent_py_agent.agent.gateway_parts.io import write_json_file_atomic
+                from agent_py_agent.agent.gateway_parts.recovery import (
+                    mark_gateway_terminal_projection_complete,
+                )
+
+                request_id = body["request_id"]
+                request_path = paths.inbox / f"{request_id}.json"
+                assert json.loads(request_path.read_text(encoding="utf-8"))["workspace"] == workspace
+                paths.processing.mkdir(parents=True, exist_ok=True)
+                assert claim_request(paths, request_path) is not None
+                terminal_response = {
+                    "id": request_id, "ok": True, "status": "done",
+                    "ended_at": time.time(), "response": terminal_text,
+                }
+                archive = archive_request(
+                    paths, paths.processing / request_path.name, paths.done, request_id,
+                    terminal_response=terminal_response,
+                )
+                assert archive.disposition.value == "committed"
+                assert reconcile_gateway_input_request(
+                    paths, request_id=request_id, conversation_store=None, target_terminal=True,
+                ) == "terminal_unknown"
+                if late_status in {"terminal-projection", "terminal-sealed"}:
+                    write_json_file_atomic(paths.responses / request_path.name, terminal_response)
+                    mark_gateway_terminal_projection_complete(paths, request_id, terminal_response)
+                if late_status == "terminal-sealed":
+                    from agent_py_agent.agent.gateway_parts import owner_retention
+                    from agent_py_agent.agent.gateway_parts.io import gateway_lock_retirement_scope
+                    from agent_py_agent.agent.gateway_parts.standalone_lifecycle import (
+                        standalone_lifecycle_guard,
+                    )
+                    from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import (
+                        _old_birth,
+                        _write_stop_fact,
+                    )
+
+                    _, identity = _old_birth(True)
+                    _write_stop_fact(paths, identity=identity)
+                    with standalone_lifecycle_guard(paths.root) as held, gateway_lock_retirement_scope(paths, held) as drained:
+                        assert drained
+                        sealed = owner_retention.seal_gateway_receipts_slice(
+                            paths, before=time.time() + 1, max_entries=8, max_ms=1000,
+                        )
+                    assert sealed["errors"] == [] and sealed["sealed_requests"] == 1, sealed
+                    assert not archive.terminal_path.exists()
+                if late_status == "terminal-projection":
+                    assert (paths.responses / request_path.name).is_file()
+                    archive.terminal_path.unlink()
+            if late_status == "truncated" or terminal_case:
                 handler.close_connection = True
                 handler.send_response(202)
                 handler.send_header("Content-Length", "128")
@@ -167,6 +246,10 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
             if late_status != 202:
                 return send_json(handler, 503, {"error_code": "GATEWAY_LOCK_BUSY"})
         if handler.command == "GET" and status == 200:
+            if terminal_case:
+                assert body["input_state"] == "terminal_unknown"
+                if late_status == "terminal-bound":
+                    return send_json(handler, 200, {**body, "target_turn_id": "other-turn"})
             if late_status == "gone":
                 return send_json(handler, 404, {"request_id": body["request_id"]})
             if late_status == "lane-busy" and len(replies) <= 6:
@@ -206,6 +289,10 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
             "denied": PermissionError,
             "consumed": GatewayAskSubmissionUnconfirmed,
             "gone": GatewayAskSubmissionUnconfirmed,
+            "terminal-result-denied": PermissionError,
+            "terminal-result-mismatch": ValueError,
+            "terminal-projection": GatewayAskSubmissionUnconfirmed,
+            "terminal-bound": GatewayAskSubmissionUnconfirmed,
         }.get(late_status)
         if error_type is None:
             request_id, _chunk_path, _terminal_path = _submit_new_gateway_job(cfg, job, [])
@@ -216,24 +303,33 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
     finally:
         server.stop()
 
-    payload = json.loads((paths.inbox / f"{request_id}.json").read_text(encoding="utf-8"))
-    assert payload["workspace"] == {
-        "cwd": str(project.resolve()),
-        "roots": [str(project.resolve())],
-    }
     assert job.gateway_request_id == (request_id if error_type is None else "")
     assert replies[0] == ("POST", "/ask", 202)
     status_reads = replies[1:]
     assert status_reads == [("GET", f"/input-status/{request_id}", 200)] * len(status_reads)
-    if late_status == "gone":
+    if terminal_case:
+        assert len(status_reads) == 1
+        if late_status == "terminal-bound":
+            assert result_reads == []
+        else:
+            assert result_reads == [(f"/result/{request_id}", 404 if late_status == "terminal-projection" else 200)]
+        assert len(request_headers) == 2 + len(result_reads)
+        assert all(headers == request_headers[0] for headers in request_headers)
+        assert all(request_headers[0])
+        assert not (paths.inbox / f"{request_id}.json").exists()
+        assert not (paths.processing / f"{request_id}.json").exists()
+    elif late_status == "gone":
         assert 1 <= len(status_reads) <= 2
     else:
         assert len(status_reads) == (6 if late_status == "lane-busy" else int(late_status not in {202, "quit"}))
-    assert [path.stem for path in paths.inbox.glob("*.json")] == [request_id]
-    assert payload["client_capabilities"] == {
-        "tool_approval": True, "rich_transcript": True, "tui_streaming": True,
-        "chunk_replay_protocol": "sealed_v1",
-    }
+    if not terminal_case:
+        payload = json.loads((paths.inbox / f"{request_id}.json").read_text(encoding="utf-8"))
+        assert payload["workspace"] == workspace
+        assert [path.stem for path in paths.inbox.glob("*.json")] == [request_id]
+        assert payload["client_capabilities"] == {
+            "tool_approval": True, "rich_transcript": True, "tui_streaming": True,
+            "chunk_replay_protocol": "sealed_v1",
+        }
     if late_status == 503:
         paths.processing.mkdir(parents=True, exist_ok=True)
         assert claim_request(paths, paths.inbox / f"{request_id}.json") is not None
@@ -242,6 +338,7 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
             terminal_response={"id": request_id, "ok": True, "response": "原请求的最终回复"},
         )
         assert archive.disposition.value == "committed"
+    if late_status == 503 or terminal_case and error_type is None:
         ctx, _runtime = _context()
         ctx.cfg.agent = client
         ctx.cfg.args = SimpleNamespace(gateway_timeout=1)
@@ -254,8 +351,52 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
             on_gateway_event=lambda _event: None,
         )
         reply, _recorded, summary = _worker_gateway_path(ctx)
-        assert summary.ok and reply == "原请求的最终回复"
+        assert summary.ok and reply == terminal_text
         assert ctx.cfg.running_request_id_ref == [request_id]
+
+
+@pytest.mark.parametrize("network_transport", [False, True])
+def test_terminal_result_probe_respects_transport_timeout_floor(monkeypatch, network_transport):
+    from agent_py_agent.agent.gateway_parts import request_http_client
+    from agent_py_agent.cli.chat_parts import gateway_client
+
+    agent = SimpleNamespace()
+    request_id = "original-request"
+    clock = SimpleNamespace(now=10.0)
+    calls = []
+
+    def input_status(timeout):
+        calls.append(("input", timeout))
+        clock.now += 0.04
+        return 200, {"request_id": request_id, "input_state": "terminal_unknown", "target_turn_id": ""}
+
+    def read_input(_agent, _identity, _request_id, *, timeout):
+        assert _request_id == request_id
+        return input_status(timeout)
+
+    def read_result(_agent, _identity, _request_id, *, timeout):
+        assert _request_id == request_id
+        calls.append(("result", timeout))
+        return 200, {"id": request_id}
+
+    def network_get(method, path, *, total_deadline_seconds):
+        assert (method, path) == ("GET", f"/input-status/{request_id}")
+        return input_status(total_deadline_seconds)
+
+    network = SimpleNamespace(request_json=network_get) if network_transport else None
+    monkeypatch.setattr(gateway_client, "time", SimpleNamespace(monotonic=lambda: clock.now))
+    monkeypatch.setattr(gateway_client, "network_gateway_observer", lambda _agent: network)
+    monkeypatch.setattr(request_http_client, "gateway_submission_timeout", lambda _agent: 0.1)
+    monkeypatch.setattr(request_http_client, "get_local_gateway_input_status", read_input)
+    monkeypatch.setattr(request_http_client, "get_local_gateway_result", read_result)
+
+    if network_transport:
+        with pytest.raises(request_http_client.GatewayAskSubmissionUnconfirmed):
+            gateway_client.probe_gateway_input_status(agent, request_id, stop_event=threading.Event())
+        assert calls == [("input", pytest.approx(0.1))]
+    else:
+        gateway_client.probe_gateway_input_status(agent, request_id, stop_event=threading.Event())
+        assert calls == [("input", pytest.approx(0.1)), ("result", pytest.approx(0.06))]
 
 
 def test_display_registration_failure_does_not_submit_a_request(tmp_path):

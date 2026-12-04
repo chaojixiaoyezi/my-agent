@@ -202,7 +202,9 @@ def private_projection_connection(path: Path, *, blocking: bool = True, deadline
     path = Path(path).absolute()
     if read_only:
         check_io_deadline(deadline)
-        with readonly_sqlite_connection(path, blocking=blocking, deadline=deadline) as db:
+        with readonly_sqlite_connection(
+            path, blocking=blocking, deadline=deadline, stable_wal_snapshot=path.name in _WAL_PROJECTION_FILENAMES,
+        ) as db:
             yield db
         return
     entered_lock = False

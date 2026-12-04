@@ -26,8 +26,10 @@ from typing import Any
 
 from ...common.tool_output_paths import (
     TOOL_OUTPUT_INDEX_DEADLINE,
+    TOOL_OUTPUT_SEALED_MANIFEST_NAME,
     TOOL_OUTPUT_SEALED_SEGMENT_RE,
     check_tool_output_index_deadline,
+    sealed_tool_output_manifest_digests,
 )
 from .offset_index import (
     _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES,
@@ -381,6 +383,7 @@ class _Validated:
     doc: dict
     doc_identity: tuple
     source: tuple
+    sealed: str
 
 
 @dataclass
@@ -523,7 +526,9 @@ class ArtifactOffsetPages:
             if sealed is None:
                 return None
             state = self._state(source, directory, leaf, descriptor, source_stat, sealed)
-            if state is None and on_missing is None:
+            if state is None and (on_missing is None or sealed):
+                if on_missing is not None:
+                    on_missing(source, version)
                 return None
             covered = state.doc["covered"] if state is not None else 0
             if version[2] - covered > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
@@ -533,6 +538,8 @@ class ArtifactOffsetPages:
                 return None
             rows = self._query(directory, state.doc if state is not None else None, descriptor, ref, floor,
                                version[2])
+            if sealed and self._sealed_digest(directory, leaf, bounded=True) != sealed:
+                return None
             current = index_generation(os.fstat(descriptor))
             if current != version:
                 opener = getattr(source, "open_append_witness", None) or _witness_opener(directory)
@@ -562,13 +569,13 @@ class ArtifactOffsetPages:
             os.close(directory)
 
     # LLM: 封存段名只认固定正则；其 sha256 由 owner 清单（含进行中一轮已封的段）给出，按清单文件身份缓存解析结果；
-    #   清单不可读时不用页（None），清单未登记的同名叶按普通源处理（空串，代次/追加见证校验）。
-    # 函数用途: 返回源叶应绑定的封存 sha256（普通源或未登记为空串，清单不可读为 None）。
+    #   清单不可读或未登记的封存叶一律拒读。
+    # 函数用途: 返回源叶应绑定的封存 sha256（普通源为空串，封存叶未获授权为 None）。
     def _sealed_digest(self, directory: int, leaf: str, *, bounded=False) -> str | None:
         if TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(leaf) is None:
             return ""
         try:
-            info = os.stat("index.sealed.manifest", dir_fd=directory, follow_symlinks=False)
+            info = os.stat(TOOL_OUTPUT_SEALED_MANIFEST_NAME, dir_fd=directory, follow_symlinks=False)
         except OSError:
             return None
         identity = (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
@@ -578,14 +585,15 @@ class ArtifactOffsetPages:
             manifest = _read_manifest_at(directory, bounded=bounded)
             if manifest is None:
                 return None
-            pending = manifest.get("pending") or {}
-            cached = {item["name"]: item["sha256"]
-                      for item in [*(manifest.get("segments") or []), *(pending.get("segments") or [])]}
+            cached = sealed_tool_output_manifest_digests(manifest)
+            current = os.stat(TOOL_OUTPUT_SEALED_MANIFEST_NAME, dir_fd=directory, follow_symlinks=False)
+            if index_generation(current) != index_generation(info):
+                return None
             with self._lock:
                 if len(self._manifests) >= ARTIFACT_OFFSET_MAX_ENTRIES:
                     self._manifests.clear()
                 self._manifests[identity] = cached
-        return cached.get(leaf, "")
+        return cached.get(leaf)
 
     # LLM: 同一清单身份与同一源代次只证明一次；源代次变化时读一次宿主追加见证（有上限的小文件）证明纯追加，不读源正文。
     # 函数用途: 返回当前源已核验的偏移页清单，缺失返回 None，损坏抛 _PageCorrupt。
@@ -598,12 +606,12 @@ class ArtifactOffsetPages:
         key = _key(source)
         with self._lock:
             cached = self._validated.get(key)
-        if cached is not None and cached.doc_identity == doc_identity and cached.source == version:
+        if cached is not None and cached.doc_identity == doc_identity and cached.source == version and cached.sealed == sealed:
             return cached
         opener = getattr(source, "open_append_witness", None) or _witness_opener(directory)
         if not _doc_matches_source(doc, source_stat, sealed, opener, deadline=TOOL_OUTPUT_INDEX_DEADLINE.get()):
             return None
-        state = _Validated(doc, doc_identity, version)
+        state = _Validated(doc, doc_identity, version, sealed)
         with self._lock:
             if len(self._validated) >= ARTIFACT_OFFSET_MAX_ENTRIES * 4:
                 self._validated.clear()

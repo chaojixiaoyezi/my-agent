@@ -5,10 +5,35 @@ from __future__ import annotations
 
 import argparse
 import json
+import sqlite3
 from collections.abc import Sequence
+from contextlib import ExitStack, closing
 from pathlib import Path
+from types import SimpleNamespace
 
-from ..agent.runtime_db.rollback_tool_results import prepare_runtime_db_rollback
+from ..agent.common.json_io import locked_json_path
+from ..agent.gateway_parts.paths import _canonical_gateway_root
+from ..agent.gateway_parts.recovery_pending_index import (
+    RecoveryPendingIndex,
+    _existing_parent_lock,
+    _projection_sidecar_identities,
+)
+from ..agent.gateway_parts.request_ready_schema import READY_INDEX_FILENAME
+from ..agent.io.readonly_sqlite import _projection_directory, _regular_identity
+from ..agent.io.sqlite_pool import open_budgeted_sqlite
+from ..agent.io.sqlite_probe import sqlite_connections_locked_out
+from ..agent.runtime_db.recovery_guard import (
+    RuntimeDatabaseDeferred,
+    runtime_db_generation_guard,
+    runtime_db_recovery_pending,
+)
+from ..agent.runtime_db.rollback_tool_results import (
+    _probe_wal_shm_unlocked,
+    _receipt,
+    _sanitize_owner,
+    prepare_runtime_db_rollback,
+)
+from ..agent.user_space.runtime_paths import runtime_paths_for_agent
 from .bootstrap import configure_stdio
 
 
@@ -24,9 +49,14 @@ def build_parser() -> argparse.ArgumentParser:
         help="已停写的离线 owner 副本目录路径（必须包含 runtime.db）",
     )
     parser.add_argument(
+        "--gateway-root",
+        type=Path,
+        help="自定义 Gateway 工作目录的已停写副本（默认检查 owner 副本内的规范 Gateway 工作目录）",
+    )
+    parser.add_argument(
         "--apply",
         action="store_true",
-        help="执行页级原子还原并在全表核对通过后恢复原 schema_generation（默认仅只读预览）",
+        help="分批还原结果并恢复 schema_generation，再将 Gateway 投影切回 DELETE（默认仅只读预览）",
     )
     parser.add_argument(
         "--max-pages",
@@ -49,6 +79,97 @@ def build_parser() -> argparse.ArgumentParser:
     return parser
 
 
+def _restore_projection_journal(path: Path, mark_checkpoint) -> bool:
+    """只处理已经存在的离线投影。空库缺失时也要排除孤立侧车。"""
+    with ExitStack() as stack:
+        try:
+            parent_fd, verify = stack.enter_context(_projection_directory(path, read_only=True, require_private_directory=False))
+        except FileNotFoundError:
+            # 从未创建投影目录的副本没有恢复工作。
+            return False
+        verify()
+        identity = _regular_identity(path, require_owner=True)
+        sidecars = _projection_sidecar_identities(path, require_owner=True)
+        if identity is None:
+            if any(sidecars):
+                raise RuntimeDatabaseDeferred("orphan_projection_sidecars")
+            return False
+        if runtime_db_recovery_pending(path):
+            raise RuntimeDatabaseDeferred("recovery_pending")
+        with locked_json_path(
+            path, blocking=False, birth_commit=lambda _: _existing_parent_lock(path, parent_fd, verify),
+        ), runtime_db_generation_guard(path, exclusive=True, create_intent=False):
+            verify()
+            if _regular_identity(path, require_owner=True) != identity:
+                raise RuntimeDatabaseDeferred("connection_generation_conflict")
+            _projection_sidecar_identities(path, require_owner=True)
+            if runtime_db_recovery_pending(path):
+                raise RuntimeDatabaseDeferred("recovery_pending")
+            with sqlite_connections_locked_out(path):
+                pass
+            _probe_wal_shm_unlocked(path)
+            verify()
+            # 非阻塞获取 SQLite 锁。离线 checkpoint 只追平 WAL，本次不会遍历业务表。
+            with closing(open_budgeted_sqlite(
+                path, path.as_uri() + "?mode=rw", uri=True, timeout=0.0, isolation_level=None,
+            )) as db:
+                mode, = db.execute("PRAGMA journal_mode").fetchone()
+                if mode != "wal":
+                    return False
+                busy, frames, merged = db.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()
+                if busy or frames != merged:
+                    raise RuntimeDatabaseDeferred("projection_checkpoint_busy")
+                mark_checkpoint()
+                if db.execute("PRAGMA journal_mode=DELETE").fetchone() != ("delete",):
+                    raise RuntimeDatabaseDeferred("projection_journal_mode_unchanged")
+            verify()
+            if _regular_identity(path, require_owner=True) != identity:
+                raise RuntimeDatabaseDeferred("connection_generation_conflict")
+            if any(_projection_sidecar_identities(path, require_owner=True)[1:]):
+                raise RuntimeDatabaseDeferred("projection_wal_sidecars_remain")
+            return True
+
+
+def _verify_explicit_gateway_root(path: Path) -> Path:
+    if ".." in path.parts:
+        raise ValueError("gateway_root_parent_traversal")
+    path = _canonical_gateway_root(path.absolute())
+    with _projection_directory(path / READY_INDEX_FILENAME, read_only=True, require_private_directory=False) as (_, verify):
+        verify()
+    return path
+
+
+def _prepare_gateway_projections(owner_home: Path, gateway_root: Path | None, receipt: dict) -> None:
+    if gateway_root is None:
+        home = SimpleNamespace(owner_home_dir=owner_home)
+        gateway_root = runtime_paths_for_agent(None, owner_home, home)["gateway_workspace"]
+    gateway_root = gateway_root.absolute()
+    paths = (gateway_root / READY_INDEX_FILENAME, RecoveryPendingIndex(gateway_root).path)
+    changed = False
+    checkpointed = False
+
+    def mark_checkpoint() -> None:
+        nonlocal checkpointed
+        checkpointed = True
+
+    for path in paths:
+        try:
+            changed |= _restore_projection_journal(_canonical_gateway_root(path), mark_checkpoint)
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            reason = getattr(exc, "reason", None) or getattr(exc, "sqlite_errorname", None) or type(exc).__name__
+            receipt.update(
+                state="refused",
+                error_code="GATEWAY_PROJECTION_ROLLBACK_BLOCKED",
+                effect_outcome="partial" if checkpointed or receipt["effect_outcome"] == "committed" else "not_started",
+                next_action=(f"{path.name} 回退准备受阻（{reason}）。请停止所有 Gateway、adapter 和外部连接，"
+                             "检查离线副本的权限与恢复标记，然后重新运行 --apply。"),
+            )
+            return
+    if changed:
+        receipt["effect_outcome"] = "committed"
+        receipt["next_action"] += " Gateway 投影已检查点并切回 DELETE 日志。"
+
+
 def main(argv: Sequence[str] | None = None) -> int:
     """解析参数、调用 prepare_runtime_db_rollback 并输出 JSON 回执。"""
     configure_stdio()
@@ -62,11 +183,24 @@ def main(argv: Sequence[str] | None = None) -> int:
     if args.max_bytes is not None:
         budget["max_bytes"] = args.max_bytes
 
-    receipt = prepare_runtime_db_rollback(
-        args.owner_home,
-        budget=budget or None,
-        apply=bool(args.apply),
-    )
+    gateway_root = args.gateway_root
+    if gateway_root is not None:
+        try:
+            gateway_root = _verify_explicit_gateway_root(gateway_root)
+        except (ValueError, OSError) as exc:
+            reason = ("路径含父目录跳转" if isinstance(exc, ValueError) else type(exc).__name__)
+            receipt = _receipt(
+                state="refused",
+                owner=_sanitize_owner(args.owner_home),
+                error_code="GATEWAY_ROLLBACK_ROOT_INVALID",
+                next_action=f"Gateway 副本目录校验失败（{reason}）。请传入已停写且存在的真实目录。",
+            )
+            print(json.dumps(receipt, ensure_ascii=False))
+            return 2
+
+    receipt = prepare_runtime_db_rollback(args.owner_home, budget=budget or None, apply=bool(args.apply))
+    if args.apply and receipt["state"] == "ready":
+        _prepare_gateway_projections(args.owner_home, gateway_root, receipt)
     print(json.dumps(receipt, ensure_ascii=False))
     return 2 if receipt.get("state") == "refused" else 0
 

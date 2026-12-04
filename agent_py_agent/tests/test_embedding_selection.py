@@ -348,7 +348,7 @@ def test_gateway_menu_request_routes_to_embedding_entry(host, monkeypatch):
     monkeypatch.setattr(http_handlers, "_request_channel", lambda _handler: ("main", "local"))
     monkeypatch.setattr(http_handlers, "_gateway_control_scope", lambda *_a, **_k: object())
     monkeypatch.setattr(model_profile_service, "_scoped_model_host",
-                        lambda _agent, _scope: (host, SimpleNamespace(thread_id="t1")))
+                        lambda _agent, _scope, **_kw: (host, SimpleNamespace(thread_id="t1")))
     model_profile_service.handle_client_models(handler, SimpleNamespace(agent=object()))
     assert handler.reply[0] == 200 and handler.reply[1]["ok"] and _saved(host)[:2] == (profile_id, True)
 

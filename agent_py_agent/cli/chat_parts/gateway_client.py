@@ -478,8 +478,10 @@ def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> None:
     from ...agent.gateway_parts.request_http_client import (
         GatewayAskSubmissionUnconfirmed,
         gateway_input_status_path,
+        gateway_result_path,
         gateway_submission_timeout,
         get_local_gateway_input_status,
+        get_local_gateway_result,
     )
 
     network = network_gateway_observer(agent)
@@ -507,12 +509,38 @@ def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> None:
             raise InterruptedError("Gateway 请求观察已退出")
         _validate_observed_input(request_id, status, receipt)
         if status == 200:
-            if receipt.get("input_state") == "pending" or (
-                receipt.get("input_state") == "queued"
+            input_state = receipt.get("input_state")
+            if input_state == "pending" or (
+                input_state == "queued"
                 and receipt.get("disposition") == "queued"
                 and receipt.get("delivery_status") == "accepted"
             ):
                 return
+            if input_state == "terminal_unknown" and receipt.get("target_turn_id") == "":
+                # 独立入队的回执可能先被对账收口。只让原结果端点确认规范终态，
+                # 由现有观察器继续交付同一请求及其进度。
+                remaining = deadline - time.monotonic()
+                if remaining <= 0 or (network is not None and remaining < 0.1):
+                    break
+                timeout = min(remaining, maximum_pause)
+                if network is None:
+                    result_status, result = get_local_gateway_result(agent, identity, request_id, timeout=timeout)
+                else:
+                    result_status, result = network.request_json(
+                        "GET", gateway_result_path(request_id), total_deadline_seconds=timeout,
+                    )
+                if stop_event.is_set():
+                    raise InterruptedError("Gateway 请求观察已退出")
+                if result_status in (401, 403):
+                    raise PermissionError(
+                        f"Gateway原结果未获授权（HTTP {result_status}，请求 {request_id}）。请检查原客户端凭据。"
+                    )
+                if result_status == 200:
+                    if result.get("id") != request_id or result.get("request_id", request_id) != request_id:
+                        raise ValueError("Gateway返回的请求身份不一致，不能接续其它任务。")
+                    return
+                if result_status in (0, 202, 503):
+                    continue
             break
         if status not in (0, 404, 503):
             break
