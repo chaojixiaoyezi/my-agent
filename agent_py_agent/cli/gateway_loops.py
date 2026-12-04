@@ -2787,10 +2787,7 @@ class _GatewayStorageMigrationController:
                 return self._end_pass()
             home = page.targets[0].home_dir
         try:
-            receipt = run_storage_migration_slice(
-                home, max_rows=self._budget["max_rows"], max_bytes=self._budget["max_bytes"],
-                slice_seconds=self._budget["slice_seconds"], cpu_budget=self._budget["cpu_budget"],
-            )
+            receipt = run_storage_migration_slice(home, **self._budget)
         except Exception as exc:
             # 清单不可读/不可写等 owner 级故障：记一次并换下一个 owner；任何异常都不让迁移线程退出。
             _print_gateway_loop_error("gateway_storage_migration.slice", "storage-migration", exc)

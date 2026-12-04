@@ -1,4 +1,4 @@
-"""调度历史 history.jsonl 的无损日期分段封存片，以及 store.json 升级前字节原像；只读源，不写迁移清单。"""
+"""分片封存调度历史和 store.json 升级前原像；迁移编排器负责提交清单。"""
 from __future__ import annotations
 
 import hashlib
@@ -17,6 +17,7 @@ from ..common.nofollow_fs import (
     unlink_file_beneath,
     write_bytes_atomic_beneath,
 )
+from ..contracts.storage_lane_budget import cold_segment_bucket
 
 _SOURCE_PARTS = ("data", "scheduler", "history.jsonl")
 _ARCHIVE_PARTS = ("data", "scheduler", "archive")
@@ -27,16 +28,18 @@ STORE_PREIMAGE_NAME = "store.preimage.json"
 
 # LLM: 封存分段按记录自身终态/更新/创建时间归月；无时间的行跟随同段前一行，仍无则归 1970-01，内容不变。
 # 函数用途: 计算一条历史记录所属的 YYYY-MM 分段。
-def _period(record, fallback):
+def _period(record, fallback, *, cold_period=None):
     if isinstance(record, dict):
         for key in ("ended_at", "updated_at", "created_at"):
             value = record.get(key)
             if type(value) in (int, float) and math.isfinite(value) and value > 0:
                 try:
+                    if cold_period is not None:
+                        return cold_segment_bucket(cold_period, value).split("-", 1)[1]
                     return datetime.fromtimestamp(value, UTC).strftime("%Y-%m")
                 except (OverflowError, OSError, ValueError):
                     continue
-    return fallback
+    return fallback if cold_period is None else cold_segment_bucket(cold_period, 0).split("-", 1)[1]
 
 
 # LLM: 代次只认同设备同inode且首行(最多4KiB)不变；追加不改变它，替换/改写首行会换代。原地截断或改写由高水位边界复核识别。
@@ -72,19 +75,27 @@ class _SegmentConflict(OSError):
 #      字节相同直接复用(重放或崩溃后重跑同一区间)，字节不同即冲突。新段先写同目录临时文件再fsync+rename+目录fsync，
 #      写后按字节回读核对摘要，核对不过不交付该段。
 # 函数用途: 发布或复用一个已封存的月度分段，返回清单条目以及它是否由本片新建。
-def _seal_segment(owner_root, tag, period, first, end, lines):
+def _seal_segment(owner_root, tag, period, first, end, lines, *, cold_period=None):
     payload = b"".join(lines)
-    parts = (*_ARCHIVE_PARTS, period, f"history-{tag}-{first}-{end}.jsonl")
+    prefix = _ARCHIVE_PARTS if cold_period is None else (*_ARCHIVE_PARTS, "raw", cold_period)
+    parts = (*prefix, period, f"history-{tag}-{first}-{end}.jsonl")
     digest = hashlib.sha256(payload).hexdigest()
-    existing = read_bytes_beneath(owner_root, parts)
+    existing = read_bytes_beneath(owner_root, parts, max_bytes=len(payload))
     if existing is not None and existing != payload:
         raise _SegmentConflict(f"archive segment exists with different bytes: {'/'.join(parts)}")
     if existing is None:
         write_bytes_atomic_beneath(owner_root, parts, payload)
-        if hashlib.sha256(read_bytes_beneath(owner_root, parts) or b"").hexdigest() != digest:
+        if hashlib.sha256(read_bytes_beneath(owner_root, parts, max_bytes=len(payload)) or b"").hexdigest() != digest:
             raise OSError("scheduler archive segment verification failed")
     return {"relative_path": "/".join(parts), "sha256": digest, "bytes": len(payload), "rows": len(lines),
             "period": period, "first_offset": first, "end_offset": end}, existing is None
+
+
+def _raw_source_boundary(handle, offset):
+    """续点两侧只取已提交前缀的固定尾窗，源仍遵循原追加写契约。"""
+    start = max(0, offset - 4096)
+    handle.seek(start)
+    return hashlib.sha256(handle.read(offset - start)).hexdigest()
 
 
 # LLM: 迁移编排器调用的调度域单片：只读 data/scheduler/history.jsonl，按 run 记录原样(payload)+源偏移写入日期分段；
@@ -94,6 +105,9 @@ def _seal_segment(owner_root, tag, period, first, end, lines):
 def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: int, max_bytes: int,
                                     deadline: float, should_yield: Callable[[], bool]) -> dict:
     owner_root = Path(owner_root)
+    cold_period = state.get("cold_segment_period")
+    if cold_period not in (None, "day", "week"):
+        raise ValueError("cold_segment_period 必须为 day 或 week")
     result = {"source_generation": "", "snapshot_end": 0, "source_highwater": 0, "new_segments": [],
               "rows": 0, "bytes": 0, "yielded": False, "complete": False, "error": None}
     try:
@@ -109,12 +123,21 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
         with os.fdopen(descriptor, "rb") as handle:
             base, info = _source_identity(handle)
             previous = str(state.get("source_generation") or "")
-            same = previous == base or previous.startswith(base + ":")
+            identity = base if cold_period is None else f"{base}:raw:{cold_period}"
+            if cold_period is None:
+                same = previous == identity or (previous.startswith(identity + ":")
+                                                  and previous.removeprefix(identity + ":").isdigit())
+            else:
+                same = previous.startswith(identity + ":")
             highwater = int(state.get("source_highwater") or 0) if same else 0
-            if same and _boundary_holds(handle, highwater, info.st_size):
+            same = same and _boundary_holds(handle, highwater, info.st_size)
+            if same and cold_period is not None and highwater:
+                proof = (state.get("domain_state") or {}).get("raw_source_boundary")
+                same = proof == _raw_source_boundary(handle, highwater)
+            if same:
                 generation, snapshot_end = previous, max(int(state.get("snapshot_end") or 0), info.st_size)
             else:
-                generation = f"{base}:{info.st_mtime_ns}"
+                generation = f"{identity}:{info.st_mtime_ns}"
                 highwater, snapshot_end = 0, info.st_size
             result.update(source_generation=generation, snapshot_end=snapshot_end, source_highwater=highwater)
             tag = hashlib.sha256(generation.encode("utf-8")).hexdigest()[:12]
@@ -126,34 +149,58 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                 if should_yield():
                     result["yielded"] = True
                     break
-                raw = handle.readline()
+                if cold_period is None:
+                    raw = handle.readline()
+                else:
+                    remaining = max_bytes - result["bytes"]
+                    raw = handle.readline(remaining + 1)
+                    if len(raw) > remaining:
+                        if not lines and not sealed:
+                            result["error"] = {
+                                "code": "SCHEDULER_ARCHIVE_RECORD_TOO_LARGE",
+                                "message": "原历史单条超出分片字节预算，未推进续点；提高归档分片及分段容量后重试。",
+                            }
+                        break
                 if not raw.endswith(b"\n") or position + len(raw) > snapshot_end:
                     break
                 offset, position = position, position + len(raw)
                 result["bytes"] += len(raw)
-                if not raw.strip():
+                if cold_period is None and not raw.strip():
                     continue
                 try:
                     record = json.loads(raw)
                 except ValueError:
-                    record = raw.decode("utf-8", "replace").rstrip("\r\n")
-                record_period = _period(record, period or "1970-01")
+                    record = (raw.decode("utf-8", "replace").rstrip("\r\n")
+                              if cold_period is None else None)
+                record_period = _period(record, period or "1970-01", cold_period=cold_period)
                 if lines and record_period != period:
-                    segment, made = _seal_segment(owner_root, tag, period, first, offset, lines)
+                    segment, made = _seal_segment(owner_root, tag, period, first, offset, lines, cold_period=cold_period)
                     sealed.append(segment)
                     created += [segment["relative_path"]] if made else []
                     lines = []
                 if not lines:
                     period, first = record_period, offset
-                lines.append((json.dumps({"payload": record, "source_offset": offset}, ensure_ascii=False,
-                                         separators=(",", ":")) + "\n").encode("utf-8"))
+                if cold_period is None:
+                    raw = (json.dumps({"payload": record, "source_offset": offset}, ensure_ascii=False,
+                                      separators=(",", ":")) + "\n").encode("utf-8")
+                lines.append(raw)
                 result["rows"] += 1
             if lines:
-                segment, made = _seal_segment(owner_root, tag, period, first, position, lines)
+                segment, made = _seal_segment(owner_root, tag, period, first, position, lines, cold_period=cold_period)
                 sealed.append(segment)
                 created += [segment["relative_path"]] if made else []
-            if _source_identity(handle)[0] != base or os.fstat(handle.fileno()).st_size < position:
+            final_base, final_info = _source_identity(handle)
+            if final_base != base or final_info.st_size < position:
                 raise BlockingIOError("scheduler history changed during archive slice")
+            if cold_period is not None:
+                with os.fdopen(open_readonly_file_beneath(owner_root, _SOURCE_PARTS), "rb") as current:
+                    current_info = os.fstat(current.fileno())
+                    if (current_info.st_dev, current_info.st_ino) != (info.st_dev, info.st_ino):
+                        raise BlockingIOError("scheduler history leaf was replaced during archive slice")
+                if (final_info.st_size == info.st_size
+                        and (final_info.st_mtime_ns, final_info.st_ctime_ns) != (info.st_mtime_ns, info.st_ctime_ns)):
+                    raise BlockingIOError("scheduler history was rewritten during archive slice")
+                result["domain_state"] = {"raw_source_boundary": _raw_source_boundary(handle, position)}
     except (OSError, ValueError) as exc:
         for relative in created:  # 本片新建且未交付的分段不留孤儿；复用的既有封存段一律不动。
             try:

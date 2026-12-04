@@ -186,3 +186,52 @@ def test_store_preimage_is_byte_exact_and_written_once(tmp_path):
     current = upgraded.get_job(str(job["job_id"]))
     upgraded.update_job(str(job["job_id"]), patch={"name": "again"}, expected_version=current["version"], now=960.0)
     assert store_preimage_record(owner) == first
+
+
+def test_cold_scheduler_archive_preserves_exact_bytes_and_resumes(tmp_path):
+    from agent_py_agent.agent.contracts.storage_lane_budget import cold_segment_bucket
+    from agent_py_agent.agent.user_space.storage_migration import verify_segment
+
+    owner = tmp_path / "owner"
+    source = _source(owner)
+    source.parent.mkdir(parents=True)
+    rows = [
+        json.dumps({"run_id": "srun_a", "ended_at": _OCT}).encode() + b"\r\n",
+        b"\n",
+        b"invalid utf-8 \xff\n",
+        json.dumps({"run_id": "srun_b", "ended_at": _NOV}).encode() + b"\n",
+    ]
+    source.write_bytes(b"".join(rows[:3]))
+    state = {"cold_segment_period": "week"}
+    receipts = []
+    for expected_row in rows[:3]:
+        result = _slice(owner, state, rows=1)
+        [segment] = result["new_segments"]
+        assert (owner / segment["relative_path"]).read_bytes() == expected_row
+        assert verify_segment(owner, segment)["sha256"] == hashlib.sha256(expected_row).hexdigest()
+        receipts.append(segment)
+        state.update(source_generation=result["source_generation"], snapshot_end=result["snapshot_end"],
+                     source_highwater=result["source_highwater"], domain_state=result["domain_state"])
+    with source.open("ab") as handle:
+        handle.write(rows[3])
+    result = _slice(owner, state)
+    [segment] = result["new_segments"]
+    receipts.append(segment)
+    assert result["source_generation"] == state["source_generation"]
+    assert result["complete"] and result["source_highwater"] == len(b"".join(rows))
+    assert segment["period"] == cold_segment_bucket("week", _NOV).split("-", 1)[1]
+    assert "/archive/raw/week/" in segment["relative_path"]
+    assert b"".join((owner / item["relative_path"]).read_bytes() for item in receipts) == source.read_bytes()
+
+
+def test_cold_scheduler_archive_rejects_record_larger_than_byte_budget(tmp_path):
+    owner = tmp_path / "owner"
+    _write(owner, [{"run_id": "srun_long", "ended_at": _OCT, "note": "a" * 250}])
+    original = _source(owner).read_bytes()
+    result = advance_scheduler_archive_slice(
+        owner, state={"cold_segment_period": "day"}, max_rows=50, max_bytes=128,
+        deadline=time.monotonic() + 10, should_yield=lambda: False,
+    )
+    assert result["error"]["code"] == "SCHEDULER_ARCHIVE_RECORD_TOO_LARGE"
+    assert result["source_highwater"] == 0 and not result["new_segments"]
+    assert _source(owner).read_bytes() == original
