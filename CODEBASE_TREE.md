@@ -1,3 +1,20 @@
+## Stage 12 存储维护与隔离验收
+
+```text
+agent_py_agent/agent/
+|-- common/host_path_safety.py             # 宿主可信根与候选路径预检
+|-- history/event_segments.py              # 事件原始分段的隔离复制与精确回读
+|-- runtime_db/operation_index_contract.py # 工具操作时间索引的共享定义和结构校验
+`-- user_space/cold_segments.py            # 冷段发布、定位和续点
+scripts/
+|-- bench_stage12_real.py                  # 隔离真实数据与双渠道运行入口
+|-- build_prod_scale_fixture.py            # 真实库克隆和放大入口
+|-- prod_scale_fixture/                    # 放大记录身份与关系验证
+`-- stage12_bench/                        # 监控、协议探针与隔离运行证据
+```
+
+历史原始字节通过领域归档合同保留，读方精确查定位。放大和验收脚本只能操作隔离数据。宿主预检的归属及升级与回滚见 [Stage 12 存储合同](docs/design/STAGE12_STORAGE_CONTRACTS.md)。
+
 ## R9 Batch 4 导入层级与运行作用域
 
 ```text
