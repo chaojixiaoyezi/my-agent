@@ -1204,6 +1204,7 @@ class SubAgentPersistenceService:
                 self,
                 task,
                 preserve_child_links=preserve_child_links,
+                defer_projection=False,
                 prefetched=prefetched,
             )
         _publish_or_defer_task_projections(self, publication, propagate_failure=True)
@@ -1219,12 +1220,14 @@ class SubAgentPersistenceService:
         *,
         expected_revision: int | None = None,
         preserve_child_links: bool = True,
-        defer_projection: bool = False,
+        defer_projection: bool | None = None,
     ) -> SubAgentTask:
         if self.read_only:
             raise PermissionError("read-only subagent persistence")
         normalized_run_id = validate_opaque_id(run_id, kind="run_id")
         initial = self.load(normalized_run_id)
+        # 默认在返回前发表派生投影。停止和取消调用方可明确交给后台重放。
+        publish_via_replay = bool(defer_projection)
         with _rearm_replay_on_commit_failure(self) as attempt, \
                 locked_json_path(_canonical_state_guard_path(self.workspace, initial)):
             task = self.load(normalized_run_id)
@@ -1242,10 +1245,10 @@ class SubAgentPersistenceService:
                 self,
                 task,
                 preserve_child_links=preserve_child_links,
-                defer_projection=defer_projection,
+                defer_projection=publish_via_replay,
             )
             result = copy.deepcopy(task)
-        if defer_projection:
+        if publish_via_replay:
             _request_projection_replay(self)
         else:
             _publish_or_defer_task_projections(self, publication, propagate_failure=False)
@@ -1683,8 +1686,8 @@ def _persist_task_inside_guard(
     task: SubAgentTask,
     *,
     preserve_child_links: bool,
+    defer_projection: bool,
     prefetched: tuple | None = None,
-    defer_projection: bool = False,
 ) -> _ProjectionPublication:
     from ....io.sqlite_scope import sqlite_connection_reuse
 
@@ -1747,8 +1750,8 @@ def _commit_task_inside_guard(
     task: SubAgentTask,
     *,
     preserve_child_links: bool,
+    defer_projection: bool,
     prefetched: tuple | None = None,
-    defer_projection: bool = False,
 ) -> _ProjectionPublication:
     previous_locked = _existing_locked_files(service, task)
     if preserve_child_links:
@@ -2018,8 +2021,8 @@ def _prepare_and_write_state(
     service: SubAgentPersistenceService,
     task: SubAgentTask,
     *,
-    previous: SubAgentTask | None = None,
-    defer_projection: bool = False,
+    previous: SubAgentTask | None,
+    defer_projection: bool,
 ) -> tuple[Path, dict[str, Any]]:
     sync_task_workspace_fields(service.workspace, task)
     task_dir = Path(task.task_dir)

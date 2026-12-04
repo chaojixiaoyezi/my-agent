@@ -162,17 +162,35 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
             boundary_key = "source_boundary" if cold_period is None else "raw_source_boundary"
             proof = domain_state.get(boundary_key)
             stamp = domain_state.get("source_stamp")
-            if not (isinstance(stamp, (tuple, list)) and len(stamp) == 4 and all(type(value) is int for value in stamp)):
+            valid_stamp = isinstance(stamp, (tuple, list)) and len(stamp) == 4 and all(
+                type(value) is int for value in stamp
+            )
+            invalid_monthly_stamp = cold_period is None and stamp is not None and not valid_stamp
+            if not valid_stamp:
                 stamp = None
             highwater = int(state.get("source_highwater") or 0) if same_key else 0
             snapshot_end = int(state.get("snapshot_end") or 0)
+            proof_watermark = domain_state.get("proof_watermark")
+            valid_proof_watermark = type(proof_watermark) is int and proof_watermark >= 0
+            invalid_proof_watermark = proof_watermark is not None and not valid_proof_watermark
+            # 旧写者可推进续点却沿用 domain_state。旧格式的观察长度也能证明摘要落后于续点。
+            stale_proof = proof is not None and (
+                (valid_proof_watermark and proof_watermark != highwater)
+                or (proof_watermark is None and stamp is not None and stamp[2] < highwater)
+            )
             recorded_dev = str(stamp[0]) if stamp is not None else previous_dev
             remounted = same_key and recorded_dev != str(info.st_dev)
             same = same_key and _boundary_holds(handle, highwater, info.st_size)
-            if remounted and highwater:
+            invalid_proof = invalid_monthly_stamp or invalid_proof_watermark
+            legacy_monthly = cold_period is None and (not highwater or (proof is None and stamp is None))
+            if remounted and (stale_proof or legacy_monthly) and not invalid_proof:
+                # 陈旧证明无法覆盖当前续点，从零重封并保留既有分段。
+                same = False
+            elif remounted and highwater:
                 suffix = previous_key.removeprefix(current_key + ":")
                 generation_mtime = int(suffix) if suffix.isdigit() else None
-                if (cold_period is not None and proof is None) or not _remount_preserves_cursor(
+                insufficient_cold_proof = cold_period is not None and proof is None
+                if invalid_proof or insufficient_cold_proof or not _remount_preserves_cursor(
                     handle, info, directories[-1], highwater=highwater, snapshot_end=snapshot_end,
                     proof=proof, stamp=stamp, generation_mtime=generation_mtime,
                 ):
@@ -183,7 +201,7 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                                   })
                     return result
             if same and cold_period is not None and highwater and not remounted:
-                same = proof == _raw_source_boundary(handle, highwater)
+                same = not (stale_proof or invalid_proof_watermark) and proof == _raw_source_boundary(handle, highwater)
             if same:
                 generation, snapshot_end = previous, max(snapshot_end, info.st_size)
             else:
@@ -252,6 +270,7 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
                     raise BlockingIOError("scheduler history was rewritten during archive slice")
             result["domain_state"] = {
                 boundary_key: _raw_source_boundary(handle, position),
+                "proof_watermark": position,
                 "source_stamp": [info.st_dev, directories[-1][1], final_info.st_size, final_info.st_mtime_ns],
             }
     except (OSError, ValueError) as exc:

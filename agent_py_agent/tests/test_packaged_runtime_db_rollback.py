@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import errno
 import hashlib
 import importlib.util
 import json
@@ -20,13 +21,18 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.nofollow_fs import write_chunks_atomic_beneath
+from agent_py_agent.agent.observability import task_call_retention
+from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
+from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     ToolOperationExecutionRequest,
     execute_tool_operation,
 )
+from agent_py_agent.cli import prepare_runtime_db_rollback as rollback_cli
 from scripts.private_release import build, installer
 
 _WORKTREE_ROOT = Path(__file__).resolve().parents[2]
@@ -43,7 +49,289 @@ _RECEIPT_KEYS = (
     "error_code",
     "effect_outcome",
     "next_action",
+    "gateway_projections",
 )
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize(
+    ("error", "prior_effect", "expected_effect", "reason"),
+    [
+        (BlockingIOError(), "not_started", "not_started", "BlockingIOError"),
+        (ValueError("TASK_PACK_INDEX_REPLACED"), "not_started", "not_started", "TASK_PACK_INDEX_REPLACED"),
+        (RuntimeDatabaseDeferred("lock_busy"), "committed", "partial", "lock_busy"),
+    ],
+)
+def test_task_call_pack_prewrite_failure_reports_actual_effect(
+    tmp_path, monkeypatch, owner_id, error, prior_effect, expected_effect, reason,
+):
+    owner = tmp_path / "owners" / owner_id
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", lambda *_args, **_kwargs: True)
+
+    def reject_pack(_owner, **_kwargs):
+        raise error
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", reject_pack)
+    receipt = {"state": "ready", "effect_outcome": prior_effect, "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["error_code"] == "TASK_CALL_PACK_ROLLBACK_BLOCKED"
+    assert receipt["effect_outcome"] == expected_effect
+    assert reason in receipt["next_action"]
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("error", [BlockingIOError(), ValueError("TASK_PACK_INDEX_REPLACED")])
+def test_task_call_pack_late_failure_reports_published_loose_file(tmp_path, monkeypatch, owner_id, error):
+    owner = tmp_path / "owners" / owner_id
+    parts = ("data", "telemetry", "task_calls", "task.json")
+    target = owner.joinpath(*parts)
+    target.parent.mkdir(parents=True)
+    target.write_bytes(b'{"revision": 1}')
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", lambda *_args, **_kwargs: True)
+
+    def reject_after_restore(owner_home):
+        write_chunks_atomic_beneath(owner_home, parts, [b'{"revision": 2}'])
+        raise error
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", reject_after_restore)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    assert target.read_bytes() == b'{"revision": 2}'
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize(
+    ("fault", "expected_effect"),
+    [("temp-write", "not_started"), ("temp-fsync", "not_started"), ("directory-fsync", "partial")],
+)
+def test_task_call_pack_restore_reports_only_published_loose_file(tmp_path, monkeypatch, owner_id, fault, expected_effect):
+    owner = tmp_path / "owners" / owner_id
+    owner.mkdir(parents=True)
+    task_id = "rollback-publication"
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.upsert_task_call({"task_id": task_id, "started_at": 1})
+
+    loose = owner.joinpath(*task_call_retention._LEGACY)
+    loose.mkdir(parents=True, exist_ok=True)
+    os.utime(loose, (1, 1))
+    loose_stat = loose.stat()
+    initial_mtime = loose_stat.st_mtime_ns
+    loose_identity = (loose_stat.st_dev, loose_stat.st_ino)
+    target = loose / f"{task_id}.json"
+    temp_pattern = f".{target.name}.tmp-*"
+    index = owner.joinpath(*task_call_retention._PACK_INDEX)
+    segments = owner.joinpath(*task_call_retention._SEGMENTS)
+    index_before = index.read_bytes()
+    segments_before = {p.name: p.read_bytes() for p in segments.glob("*.jsonl")}
+    assert segments_before and not target.exists()
+
+    def file_identity(fd):
+        info = os.fstat(fd)
+        return info.st_dev, info.st_ino
+
+    def is_temp(fd):
+        temporary = next(loose.glob(temp_pattern), None)
+        if temporary is None:
+            return False
+        info = temporary.stat()
+        return file_identity(fd) == (info.st_dev, info.st_ino)
+
+    faults = []
+    original_write, original_fsync = os.write, os.fsync
+
+    def fail_write(fd, data):
+        if fault == "temp-write" and is_temp(fd):
+            faults.append(fault)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        return original_write(fd, data)
+
+    def fail_fsync(fd):
+        if fault == "temp-fsync" and is_temp(fd):
+            faults.append(fault)
+            raise OSError(errno.ENOSPC, os.strerror(errno.ENOSPC))
+        if fault == "directory-fsync" and file_identity(fd) == loose_identity and target.is_file():
+            faults.append(fault)
+            raise OSError(errno.EIO, os.strerror(errno.EIO))
+        return original_fsync(fd)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "write", fail_write)
+        patch.setattr(os, "fsync", fail_fsync)
+        receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+        rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+
+    assert faults == [fault]
+    assert receipt["state"] == "refused"
+    assert receipt["error_code"] == "TASK_CALL_PACK_ROLLBACK_BLOCKED"
+    assert receipt["effect_outcome"] == expected_effect
+    assert receipt["task_call_pack"]["restored"] == 0
+    assert receipt["task_call_pack"]["complete"] is False
+    assert loose.stat().st_mtime_ns != initial_mtime
+    assert not list(loose.glob(temp_pattern))
+    if expected_effect == "partial":
+        restored = json.loads(target.read_bytes())
+        assert (restored["owner_id"], restored["task_id"]) == (owner_id, task_id)
+    else:
+        assert not target.exists()
+    assert index.read_bytes() == index_before
+    assert {p.name: p.read_bytes() for p in segments.glob("*.jsonl")} == segments_before
+    assert not list(index.parent.glob("task_calls_rollback.*"))
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("remove", [False, True], ids=["replaced", "removed"])
+def test_task_call_pack_index_change_before_any_write(tmp_path, monkeypatch, owner_id, remove):
+    owner = tmp_path / "owners" / owner_id
+    parts = ("data", "telemetry", "task_calls.sqlite3")
+    index = owner.joinpath(*parts)
+    index.parent.mkdir(parents=True)
+    index.write_bytes(b"original index")
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", lambda *_args, **_kwargs: True)
+
+    def reject_after_substitution(owner_home):
+        if remove:
+            index.unlink()
+        else:
+            write_chunks_atomic_beneath(owner_home, parts, [b"external replacement"])
+        raise ValueError("TASK_PACK_INDEX_REPLACED")
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", reject_after_substitution)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "not_started"
+    assert "TASK_PACK_INDEX_REPLACED" in receipt["next_action"]
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+def test_task_call_pack_postwrite_probe_failure_reports_partial(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / "owners" / owner_id
+
+    def probe(_owner, *, apply):
+        if not apply:
+            raise RuntimeDatabaseDeferred("connection_generation_conflict")
+        return True
+
+    monkeypatch.setattr(rollback_cli, "_task_call_pack_present", probe)
+    monkeypatch.setattr(
+        rollback_cli, "downgrade_task_call_pack_for_rollback",
+        lambda _owner, **_kwargs: {"restored": 0, "complete": True, "archived_pack": "archive"},
+    )
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    assert "connection_generation_conflict" in receipt["next_action"]
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("has_index", [True, False], ids=["prepared-index", "no-index"])
+def test_task_call_pack_archive_directory_survives_sync_failure(tmp_path, monkeypatch, owner_id, has_index):
+    owner = tmp_path / "owners" / owner_id
+    index_path = owner.joinpath(*task_call_retention._PACK_INDEX)
+    owner.joinpath(*task_call_retention._SEGMENTS).mkdir(parents=True)
+    if has_index:
+        with task_call_retention._pack_db(owner, write=True) as index:
+            index.execute(
+                "INSERT INTO progress VALUES (?,?)",
+                (task_call_retention._ROLLBACK_PREPARED,
+                 json.dumps(["task_calls_rollback." + "a" * 32, True, {"complete": True}])),
+            )
+    original_fsync = os.fsync
+    telemetry_inode = index_path.parent.stat().st_ino
+
+    def refuse_archive_sync(fd):
+        if (os.fstat(fd).st_ino == telemetry_inode
+                and next(index_path.parent.glob("task_calls_rollback.*"), None) is not None):
+            raise OSError("interrupted after archive directory creation")
+        original_fsync(fd)
+
+    monkeypatch.setattr(task_call_retention.os, "fsync", refuse_archive_sync)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    [archive] = index_path.parent.glob("task_calls_rollback.*")
+    assert archive.is_dir()
+    assert not next(archive.iterdir(), None)
+    assert index_path.is_file() == has_index
+    assert owner.joinpath(*task_call_retention._SEGMENTS).is_dir()
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+def test_task_call_pack_pending_segment_inplace_write_survives_sync_failure(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / "owners" / owner_id
+    segment_name = "day-2026-12-04-0000000000000001.jsonl"
+    segment = owner.joinpath(*task_call_retention._SEGMENTS, segment_name)
+    segment.parent.mkdir(parents=True)
+    with task_call_retention._pack_db(owner, write=True) as index:
+        index.execute(
+            "INSERT INTO progress VALUES (?,?)",
+            (task_call_retention._PENDING_PUBLICATION, json.dumps([segment_name, 0, 1])),
+        )
+    segment.write_bytes(b"0")
+
+    def refuse_after_marking_publication(_owner):
+        with segment.open("r+b") as handle:
+            os.pwrite(handle.fileno(), b"1", 0)
+        raise OSError("interrupted during segment fsync")
+
+    monkeypatch.setattr(rollback_cli, "downgrade_task_call_pack_for_rollback", refuse_after_marking_publication)
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=True)
+    assert receipt["state"] == "refused"
+    assert receipt["effect_outcome"] == "partial"
+    assert segment.read_bytes() == b"1"
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_rollback"])
+@pytest.mark.parametrize("apply", [False, True])
+@pytest.mark.parametrize(
+    ("has_index", "suffix"),
+    [
+        (True, "-journal"), (True, "-wal"), (True, "-shm"),
+        (False, "-journal"), (False, "-wal"), (False, "-shm"), (False, ""),
+    ],
+)
+def test_task_call_pack_refusal_explains_recovery(tmp_path, owner_id, apply, suffix, has_index):
+    owner = tmp_path / "owners" / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.upsert_task_call({"task_id": "rollback-sidecar", "started_at": 1})
+    index = owner.joinpath(*task_call_retention._PACK_INDEX)
+    index_before = index.read_bytes()
+    assert index_before.startswith(b"SQLite format 3\x00")
+    if not has_index:
+        index.unlink()
+    sidecar = index.with_name(index.name + suffix) if suffix else None
+    if sidecar is not None:
+        sidecar.write_bytes(b"retained sidecar")
+    segments = owner.joinpath(*task_call_retention._SEGMENTS)
+    segments_before = {p.name: p.read_bytes() for p in segments.glob("*.jsonl")}
+    assert segments_before
+
+    receipt = {"state": "ready", "effect_outcome": "not_started", "next_action": ""}
+    rollback_cli._prepare_task_call_pack(owner, receipt, apply=apply)
+    assert receipt["state"] == "refused"
+    assert receipt["error_code"] == "TASK_CALL_PACK_ROLLBACK_BLOCKED"
+    assert receipt["effect_outcome"] == "not_started"
+    action = receipt["next_action"]
+    if has_index:
+        assert "task_pack_index_sidecar_present" in action
+        assert "mode=rw" in action
+        assert index.read_bytes() == index_before
+    else:
+        assert "task_pack_index_missing" in action
+        assert "同一代" in action
+        assert "一致备份" in action
+        assert not index.exists()
+    assert "离线" in action
+    if sidecar is not None:
+        assert sidecar.read_bytes() == b"retained sidecar"
+    assert {p.name: p.read_bytes() for p in segments.glob("*.jsonl")} == segments_before
 
 
 def _isolated_env(
@@ -202,12 +490,13 @@ def _prepare_isolated_runtime_interpreter(runtime_dir: Path, probe_dir: Path) ->
     )
     if probe.returncode == 0 and Path(probe.stdout.strip()).resolve() == runtime_dir.resolve():
         return
-    # Linux 等动态链接 libpython 的构建：补齐同源 libpython 共享库再探针。
+    # 动态链接的解释器迁移后需要在包内找到同源 libpython。
     lib_dir = runtime_dir / "lib"
     lib_dir.mkdir(parents=True, exist_ok=True)
     base_lib = base_exe.parent.parent / "lib"
     if base_lib.is_dir():
-        for shared in base_lib.glob("libpython*.so*"):
+        shared_pattern = "libpython*.dylib" if sys.platform == "darwin" else "libpython*.so*"
+        for shared in base_lib.glob(shared_pattern):
             dest = lib_dir / shared.name
             if not dest.exists() and shared.is_file():
                 shutil.copy2(shared, dest)
@@ -513,7 +802,7 @@ def test_cli_module_and_source_script_share_exact_entrypoint(tmp_path):
     assert cli_mod.prepare_runtime_db_rollback is script_mod.prepare_runtime_db_rollback
 
     cli_opts = {opt for action in cli_mod.build_parser()._actions for opt in action.option_strings}
-    assert {"--owner-home", "--apply", "--max-pages", "--page-size", "--max-bytes"} <= cli_opts
+    assert {"--owner-home", "--apply", "--max-pages", "--page-size", "--max-bytes", "--gateway-root", "--skip-gateway"} <= cli_opts
 
     owner_home, repo, store, attempt = _seed_owner(tmp_path, "shared_owner", prior_gen="1")
     _run_big_op(
@@ -528,10 +817,12 @@ def test_cli_module_and_source_script_share_exact_entrypoint(tmp_path):
 
     unrelated_cwd = tmp_path / "unrelated_cwd"
     unrelated_cwd.mkdir()
+    gateway_root = tmp_path / "gateway"
+    gateway_root.mkdir(mode=0o700)
     env = _isolated_env(tmp_path, home_name="script_env", pythonpath=_WORKTREE_ROOT)
 
     preview_proc = subprocess.run(
-        [sys.executable, str(_SOURCE_CLI_PATH), "--owner-home", str(owner_home)],
+        [sys.executable, str(_SOURCE_CLI_PATH), "--owner-home", str(owner_home), "--gateway-root", str(gateway_root)],
         cwd=str(unrelated_cwd),
         env=env,
         capture_output=True,
@@ -544,6 +835,8 @@ def test_cli_module_and_source_script_share_exact_entrypoint(tmp_path):
     assert tuple(preview.keys()) == _RECEIPT_KEYS
     assert preview["state"] == "preview"
     assert preview["remaining"] == 1
+    assert set(preview["gateway_projections"]) == {"root", "checked", "state"}
+    assert preview["gateway_projections"]["root"] == str(gateway_root)
 
     refused_proc = subprocess.run(
         [sys.executable, str(_SOURCE_CLI_PATH), "--owner-home", str(tmp_path / "missing_owner")],
@@ -559,6 +852,7 @@ def test_cli_module_and_source_script_share_exact_entrypoint(tmp_path):
     assert tuple(refused.keys()) == _RECEIPT_KEYS
     assert refused["state"] == "refused"
     assert refused["error_code"] == "OWNER_HOME_INVALID"
+    assert set(refused["gateway_projections"]) == {"root", "checked", "state"}
 
 
 def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(tmp_path, monkeypatch):
@@ -663,6 +957,8 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
 
     offline_owner = tmp_path / "offline_owner"
     shutil.copytree(upgrade_owner, offline_owner)
+    gateway_root = tmp_path / "offline_gateway"
+    gateway_root.mkdir(mode=0o700)
 
     # 3. 转换前，真实旧版 3db9d1300 读取必须被代际门拒绝。
     pre_blocked = _legacy_probe(offline_owner, attempt, "op-pkg-1", mode="replay")
@@ -680,6 +976,8 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
             "agent_py_agent.cli.prepare_runtime_db_rollback",
             "--owner-home",
             str(offline_owner),
+            "--gateway-root",
+            str(gateway_root),
         ],
         cwd=str(ops_cwd),
         env=isolated_ops_env,
@@ -698,6 +996,8 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
     assert preview["remaining"] == 2
     assert preview["effect_outcome"] == "not_started"
     assert preview["error_code"] == ""
+    assert set(preview["gateway_projections"]) == {"root", "checked", "state"}
+    assert preview["gateway_projections"]["root"] == str(gateway_root)
     assert _sha256_file(offline_owner / "runtime.db") == offline_db_before
 
     # 5. 限页执行（partial）：转换 1 条、仍余 1 条，真实旧读者仍被代际门阻挡。
@@ -710,6 +1010,8 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
             "agent_py_agent.cli.prepare_runtime_db_rollback",
             "--owner-home",
             str(offline_owner),
+            "--gateway-root",
+            str(gateway_root),
             "--apply",
             "--page-size",
             "1",
@@ -747,6 +1049,8 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
             "agent_py_agent.cli.prepare_runtime_db_rollback",
             "--owner-home",
             str(offline_owner),
+            "--gateway-root",
+            str(gateway_root),
             "--apply",
             "--page-size",
             "1",
@@ -770,6 +1074,8 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
     assert ready["cursor"] == ""
     assert ready["effect_outcome"] == "committed"
     assert ready["error_code"] == ""
+    assert set(ready["gateway_projections"]) == {"root", "checked", "state"}
+    assert ready["gateway_projections"]["root"] == str(gateway_root)
 
     # 7. 真实旧版 3db9d1300 读取与重放：四字段完整一致且 handler_calls=0。
     for op_id, exp_rec, exp_out, exp_inp, exp_ref, exp_ok in (
@@ -822,6 +1128,7 @@ def test_packaged_sourceless_archive_executes_guide_rollback_and_legacy_replay(t
     assert tuple(refused.keys()) == _RECEIPT_KEYS
     assert refused["state"] == "refused"
     assert refused["error_code"] == "OWNER_HOME_INVALID"
+    assert set(refused["gateway_projections"]) == {"root", "checked", "state"}
 
     assert _sha256_file(upgrade_owner / "runtime.db") == upgrade_db_sha_before
     upgrade_blob_shas_after = {

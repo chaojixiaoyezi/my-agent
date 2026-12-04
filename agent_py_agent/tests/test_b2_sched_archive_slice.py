@@ -6,14 +6,17 @@ import json
 import os
 import time
 from pathlib import Path
+from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.scheduler import history_archive
 from agent_py_agent.agent.scheduler.history_archive import (
     advance_scheduler_archive_slice,
     store_preimage_record,
 )
 from agent_py_agent.agent.scheduler.repository import SchedulerJobCreateRequest, SchedulerRepository
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
 _OCT, _NOV = 1_790_000_000.0, 1_793_000_000.0  # 2026-09/10 与 2026-11 的时间戳
 
@@ -137,7 +140,7 @@ def test_device_reassignment_preserves_scheduler_archive_cursor(tmp_path, cold_p
 
 
 @pytest.mark.parametrize("cold_period", [None, "week"])
-def test_device_reassignment_without_prior_prefix_proof_does_not_publish(tmp_path, cold_period):
+def test_device_reassignment_without_prior_prefix_proof(tmp_path, cold_period):
     owner = tmp_path / "owner"
     _write(owner, [{"run_id": "srun_a", "ended_at": _OCT}])
     initial = {"cold_segment_period": cold_period}
@@ -145,21 +148,30 @@ def test_device_reassignment_without_prior_prefix_proof_does_not_publish(tmp_pat
     generation = state["source_generation"]
     old_dev, identity_tail = generation.split(":", 1)
     state["source_generation"] = f"{int(old_dev) + 1}:{identity_tail}"
-    state.pop("domain_state")  # 旧月段在追加后无法证明前缀，损坏的原字段也不得让原字节段重封。
+    state.pop("domain_state")
     _write(owner, [{"run_id": "srun_b", "ended_at": _OCT}])
     result = _slice(owner, state)
-    assert result["error"]["code"] == "SCHEDULER_ARCHIVE_SOURCE_CHANGED"
-    assert result["source_generation"] == state["source_generation"]
-    assert result["source_highwater"] == state["source_highwater"]
-    assert result["new_segments"] == []
     [old] = state["sealed_segments"]
-    assert {path.relative_to(owner).as_posix() for path in (owner / "data/scheduler/archive").rglob("*.jsonl")} == {
-        old["relative_path"],
-    }
+    expected_paths = {old["relative_path"]}
+    if cold_period is None:
+        assert result["error"] is None and result["complete"]
+        assert result["source_generation"] != state["source_generation"]
+        assert result["source_highwater"] == _source(owner).stat().st_size
+        assert [segment["first_offset"] for segment in result["new_segments"]] == [0]
+        assert _archived(owner, result["new_segments"]) == _records(owner)
+        expected_paths.update(segment["relative_path"] for segment in result["new_segments"])
+    else:
+        assert result["error"]["code"] == "SCHEDULER_ARCHIVE_SOURCE_CHANGED"
+        assert result["source_generation"] == state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert result["new_segments"] == []
+    paths = {path.relative_to(owner).as_posix() for path in (owner / "data/scheduler/archive").rglob("*.jsonl")}
+    assert paths == expected_paths
+    assert hashlib.sha256((owner / old["relative_path"]).read_bytes()).hexdigest() == old["sha256"]
 
 
 @pytest.mark.parametrize("cold_period", [None, "week"])
-def test_device_reassignment_resumes_with_legacy_scheduler_archive_evidence(tmp_path, cold_period):
+def test_device_reassignment_with_legacy_scheduler_archive_evidence(tmp_path, cold_period):
     owner = tmp_path / "owner"
     _write(owner, [{"run_id": "srun_a", "ended_at": _OCT}])
     initial = {"cold_segment_period": cold_period}
@@ -167,16 +179,140 @@ def test_device_reassignment_resumes_with_legacy_scheduler_archive_evidence(tmp_
     old_dev, identity_tail = state["source_generation"].split(":", 1)
     state["source_generation"] = f"{int(old_dev) + 1}:{identity_tail}"
     del state["domain_state"]["source_stamp"]
+    del state["domain_state"]["proof_watermark"]
     if cold_period is None:
         del state["domain_state"]["source_boundary"]
     else:
         _write(owner, [{"run_id": "srun_b", "ended_at": _OCT}])
     result = _slice(owner, state)
     assert result["error"] is None and result["complete"]
-    assert result["source_generation"] == state["source_generation"]
     assert result["source_highwater"] == _source(owner).stat().st_size
     offsets = [segment["first_offset"] for segment in result["new_segments"]]
-    assert offsets == ([] if cold_period is None else [state["source_highwater"]])
+    if cold_period is None:
+        assert result["source_generation"] != state["source_generation"]
+        assert offsets == [0]
+        assert _archived(owner, result["new_segments"]) == _records(owner)
+        assert _archived(owner, state["sealed_segments"]) == _records(owner)
+    else:
+        assert result["source_generation"] == state["source_generation"]
+        assert offsets == [state["source_highwater"]]
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scheduler-archive")],
+    ids=["local-main", "feishu-scoped"],
+)
+@pytest.mark.parametrize("evidence", ["legacy", "verified", "conflicting"])
+@pytest.mark.parametrize("append", [False, True], ids=["unchanged", "appended"])
+def test_noncold_scheduler_archive_remount(tmp_path, monkeypatch, identity, evidence, append):
+    owner = resolve_owner_home(tmp_path, identity).home_dir
+    _write(owner, [{"run_id": "first", "ended_at": _OCT}])
+    source = _source(owner)
+    info = source.stat()
+    old_device = info.st_dev + 1
+    source_identity = history_archive._source_identity
+
+    def old_source_identity(handle):
+        base, observed = source_identity(handle)
+        return f"{old_device}:{base.split(':', 1)[1]}", SimpleNamespace(
+            st_dev=old_device, st_ino=observed.st_ino, st_size=observed.st_size,
+            st_mtime_ns=observed.st_mtime_ns, st_ctime_ns=observed.st_ctime_ns,
+        )
+
+    with monkeypatch.context() as old_mount:
+        old_mount.setattr(history_archive, "_source_identity", old_source_identity)
+        state = _commit({}, _slice(owner, {}))
+    [sealed] = state["sealed_segments"]
+    if evidence == "legacy":
+        state.pop("domain_state")
+    else:
+        boundary = hashlib.sha256(source.read_bytes()).hexdigest()
+        state["domain_state"] = {
+            "source_boundary": boundary if evidence == "verified" else "0" * 64,
+            "source_stamp": [old_device, source.parent.stat().st_ino, info.st_size, info.st_mtime_ns],
+        }
+    if append:
+        _write(owner, [{"run_id": "second", "ended_at": _OCT}])
+
+    result = _slice(owner, state)
+    if evidence == "conflicting":
+        assert result["error"]["code"] == "SCHEDULER_ARCHIVE_SOURCE_CHANGED"
+        assert result["source_generation"] == state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert not result["new_segments"]
+        assert set((owner / sealed["relative_path"]).parent.glob("*.jsonl")) == {owner / sealed["relative_path"]}
+    else:
+        assert result["error"] is None and result["complete"]
+        assert result["source_highwater"] == source.stat().st_size
+        segments = result["new_segments"]
+        if evidence == "legacy":
+            assert result["source_generation"] != state["source_generation"]
+            assert [segment["first_offset"] for segment in segments] == [0]
+            assert sealed["relative_path"] not in {segment["relative_path"] for segment in segments}
+            assert _archived(owner, segments) == _records(owner)
+        else:
+            assert result["source_generation"] == state["source_generation"]
+            assert [segment["first_offset"] for segment in segments] == ([info.st_size] if append else [])
+            assert _archived(owner, [sealed, *segments]) == _records(owner)
+            assert result["domain_state"]["source_stamp"][0] == info.st_dev
+    assert hashlib.sha256((owner / sealed["relative_path"]).read_bytes()).hexdigest() == sealed["sha256"]
+
+
+@pytest.mark.parametrize(
+    "identity",
+    [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "scheduler-archive")],
+    ids=["local-main", "feishu-scoped"],
+)
+@pytest.mark.parametrize("cold_period", [None, "week"], ids=["monthly", "cold"])
+@pytest.mark.parametrize("proof", ["old-watermark", "legacy-stamp", "current-conflict"])
+def test_scheduler_remount_with_prior_watermark_proof(tmp_path, identity, cold_period, proof):
+    from agent_py_agent.agent.user_space.storage_migration import _merge_progress
+
+    owner = resolve_owner_home(tmp_path, identity).home_dir
+    _write(owner, ({"run_id": f"srun_{i}", "ended_at": _OCT} for i in range(1200)))
+    initial = {"cold_segment_period": cold_period}
+    state = _commit(initial, _slice(owner, initial, rows=1200))
+    boundary_key = "source_boundary" if cold_period is None else "raw_source_boundary"
+    first_watermark = state["source_highwater"]
+    assert state["domain_state"]["proof_watermark"] == first_watermark
+
+    _write(owner, ({"run_id": f"recent_{i}", "ended_at": _OCT} for i in range(1200)))
+    advanced = _slice(owner, state, rows=1200)
+    assert advanced["error"] is None and advanced["complete"]
+    assert advanced["domain_state"][boundary_key] != state["domain_state"][boundary_key]
+
+    # 模拟只带本片进度的回执，编排器发布新续点并继承旧 domain_state。
+    newer_proof = advanced.pop("domain_state")
+    progress = _merge_progress(state, advanced)
+    state.update(progress)
+    state["sealed_segments"].extend(advanced["new_segments"])
+    assert state["source_highwater"] > first_watermark
+    if proof == "legacy-stamp":
+        del state["domain_state"]["proof_watermark"]
+    elif proof == "current-conflict":
+        state["domain_state"] = {**newer_proof, boundary_key: state["domain_state"][boundary_key]}
+    state["domain_state"]["source_stamp"][0] += 1
+
+    result = _slice(owner, state, rows=2400)
+    for old in state["sealed_segments"]:
+        assert hashlib.sha256((owner / old["relative_path"]).read_bytes()).hexdigest() == old["sha256"]
+    if proof == "current-conflict":
+        assert result["error"]["code"] == "SCHEDULER_ARCHIVE_SOURCE_CHANGED"
+        assert result["source_generation"] == state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert result["new_segments"] == []
+    else:
+        assert result["error"] is None and result["complete"]
+        assert result["source_generation"] != state["source_generation"]
+        assert result["source_highwater"] == state["source_highwater"]
+        assert result["domain_state"]["proof_watermark"] == result["source_highwater"]
+        assert [segment["first_offset"] for segment in result["new_segments"]] == [0]
+        if cold_period is None:
+            assert _archived(owner, result["new_segments"]) == _records(owner)
+        else:
+            [segment] = result["new_segments"]
+            assert (owner / segment["relative_path"]).read_bytes() == _source(owner).read_bytes()
 
 
 def test_source_generation_changes_on_replacement_and_in_place_truncation(tmp_path):
