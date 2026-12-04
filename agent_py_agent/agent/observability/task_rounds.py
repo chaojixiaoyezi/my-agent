@@ -1,7 +1,4 @@
-"""任务轮次的唯一追加源；写者复用原 telemetry owner 锁，读者使用原 OwnerReadIndex。
-
-JSON 水位不是跨文件事务证明。先提交的轮次可在摘要失败后精确重放；公开详情披露差异。
-"""
+"""任务轮次的帧契约和公开入口。写入复用 owner 锁，元数据与正文共享封段事务。"""
 from __future__ import annotations
 
 import hashlib
@@ -12,26 +9,21 @@ import secrets
 from pathlib import Path
 
 from ..common.nofollow_fs import (
-    append_text_beneath,
     open_directory_beneath,
-    open_private_lock_beneath,
     open_readonly_file_beneath,
     read_bytes_beneath,
-    read_text_beneath,
-    write_bytes_atomic_beneath,
     write_text_atomic_beneath,
 )
 from ..local_storage.owner_read_index import (
     _INT64_MAX,
-    _OWNER_INDEX_MAX_PAGE_ROWS,
     _OWNER_INDEX_MAX_ROW_BYTES,
-    OwnerReadIndex,
     OwnerReadUnavailable,
-    require_complete,
 )
 from ..workflows.models import redact_bearer_values as redact
 from .telemetry_ledger import (
-    TELEMETRY_TOTAL_MAX_BYTES,
+    TELEMETRY_TOTAL_MAX_BYTES as TELEMETRY_TOTAL_MAX_BYTES,
+)
+from .telemetry_ledger import (
     TELEMETRY_VOLUME_MAX_BYTES,
     _encode,
     _lock,
@@ -220,123 +212,28 @@ def append_task_round(owner_home: Path, task_id: str, row: dict[str, object]) ->
 
 
 def _append_task_round_unlocked(owner_home, task_id, row, *, metadata=None):
-    """在调用方持有的原 owner 锁内追加一轮；水位之后最多有本次单行事务的恢复量。
-
-    ``metadata`` 是调用方刚在同一把锁内读到（或为新任务在内存规范化）的元数据，所有权移交给本函数；
-    缺省时按原路径读取。只脱敏本次新增的轮次行，已存元数据不重复脱敏。
-    """
-    from .task_call_inspector import _path
+    """公开轮次写入口与 Inspector 共用封段事务，沿用调用方已持有的 owner 锁。"""
+    from .task_call_retention import SEGMENT_BYTES, read_task_metadata, save_packed_task
 
     _validate_round(row)
     if metadata is None:
-        raw = read_text_beneath(owner_home, _path(task_id))
-        if raw is None:
-            raise KeyError(task_id)
-        metadata = json.loads(raw)
-    row = redact(dict(row))
-    if not isinstance(metadata, dict):
+        metadata = read_task_metadata(owner_home, task_id)
+    if metadata is None:
+        raise KeyError(task_id)
+    if metadata.get('task_id') != task_id:
         raise ValueError("invalid task record")
-    if metadata.get("schema") != "task_call_telemetry.v1" or metadata.get("task_id") != task_id:
-        raise ValueError("invalid task record")
-    if not metadata.get("_rounds"):
-        metadata = prepare_task_rounds(owner_home, metadata)
-        _write_metadata(owner_home, metadata)
-    reference = metadata['_rounds']
-    total = reference['stamp'][2] + sum(segment['stamp'][2] for segment in reference.get('segments', []))
-    if total >= TELEMETRY_TOTAL_MAX_BYTES:
-        metadata['_rounds']['capacity_limited'] = True
-        _write_metadata(owner_home, metadata)
-        raise ValueError('task round capacity_limited; existing evidence retained')
-    _rotate_rounds(owner_home, metadata)
-    generation, stamp = _snapshot(owner_home, task_id)
-    reference = metadata["_rounds"]
-    if (generation != reference["generation"] or stamp[:2] != reference["stamp"][:2]
-            or stamp[2] < reference["stamp"][2]):
-        raise ValueError("task round source changed")
-    if stamp != reference["stamp"]:
-        start = reference["stamp"][2]
-        size = stamp[2] - start
-        if not 0 < size <= _OWNER_INDEX_MAX_ROW_BYTES:
-            raise ValueError("task round recovery exceeds one record")
-        descriptor = open_readonly_file_beneath(owner_home, _parts(task_id))
-        try:
-            pending = os.pread(descriptor, size, start)
-        finally:
-            os.close(descriptor)
-        if len(pending) != size:
-            raise OSError("short task round recovery read")
-        try:
-            recovered = json.loads(pending)
-            _validate_frame(recovered)
-        except (ValueError, UnicodeError):
-            if pending.endswith(b"\n"):
-                raise ValueError("invalid committed task round") from None
-            sidecar = (*_parts(task_id)[:-1], _parts(task_id)[-1] + ".torn-" + hashlib.sha256(pending).hexdigest())
-            write_bytes_atomic_beneath(owner_home, sidecar, pending)
-            descriptor = open_private_lock_beneath(owner_home, _parts(task_id))
-            try:
-                info = os.fstat(descriptor)
-                if [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns] != stamp:
-                    raise ValueError("task round changed during recovery")
-                os.ftruncate(descriptor, start)
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-            metadata["_rounds"] = _reference(owner_home, task_id, reference["count"], reference)
-            recovered = None
-        else:
-            if recovered["generation"] != generation or recovered["sequence"] != reference["count"] + 1:
-                raise ValueError("task round recovery CAS conflict")
-            # 即使前次在 fsync 中失败，恢复水位前也先确立耐久的完整行。
-            append_text_beneath(owner_home, _parts(task_id), "" if pending.endswith(b"\n") else "\n")
-            _apply_round(owner_home, metadata, recovered["row"])
-        _write_metadata(owner_home, metadata)
-        if recovered and row.get("round_id") is not None and row.get("round_id") == recovered["row"].get("round_id"):
-            if row != recovered["row"]:
-                raise ValueError("task round replay conflicts")
-            return
-    frame = _frame(generation, metadata["_rounds"]["count"] + 1, row)
-    _validate_frame(frame)
-    blob = _encode(frame)
-    if len(blob.encode("utf-8")) > _OWNER_INDEX_MAX_ROW_BYTES:
-        raise ValueError("task round exceeds existing index row budget")
-    append_text_beneath(owner_home, _parts(task_id), blob)
-    _apply_round(owner_home, metadata, row)
-    _write_metadata(owner_home, metadata)
+    save_packed_task(Path(owner_home), metadata, period='day', max_bytes=SEGMENT_BYTES,
+                     append=redact(dict(row)))
 
 
 def read_task_rounds(owner_home: Path, task_id: str) -> list[dict[str, object]]:
-    """显式详情才推进/遍历完整读投影；坏源或无法完成的预算不能伪装成空历史。"""
-    from .task_call_inspector import _path
+    """按同一份元数据读取已合包或仍在旧路径的轮次。"""
+    from .task_call_retention import full_task_rounds, read_task_metadata
 
-    metadata = json.loads(read_text_beneath(owner_home, _path(task_id)))
-    sources = [_segment_parts(task_id, item['generation']) for item in metadata['_rounds'].get('segments', [])]
-    sources.append(_parts(task_id))
-    rows, sequence = [], 1
-    for parts in sources:
-        _snapshot(owner_home, task_id, parts)
-        index = OwnerReadIndex(owner_home)
-        view = index.advance('task_rounds', parts, validator=_validate_frame)
-        while view['status'] == 'partial':
-            progress = index._advance_progress(view)
-            view = index.advance('task_rounds', parts, validator=_validate_frame)
-            if index._advance_progress(view) <= progress:
-                break
-        require_complete({'coverage': view})
-        cursor = None
-        while True:
-            page = require_complete(index.query(view, limit=_OWNER_INDEX_MAX_PAGE_ROWS, after_cursor=cursor))
-            for frame in page['rows']:
-                if not frame['sequence']:
-                    continue
-                if frame['sequence'] != sequence:
-                    raise OwnerReadUnavailable(dict(status='unavailable', reason='round_sequence_conflict'))
-                rows.append(frame['row'])
-                sequence += 1
-            cursor = page['next_cursor']
-            if cursor is None:
-                break
-    return rows
+    metadata = read_task_metadata(owner_home, task_id)
+    if metadata is None:
+        raise KeyError(task_id)
+    return full_task_rounds(owner_home, metadata)
 
 
 def hydrate_task_rounds(home, row):
@@ -386,40 +283,6 @@ def missing_task_metadata(home, task_id, owner_id):
 
 
 def read_task_rounds_page(owner_home: Path, task_id: str, *, limit: int = 20, cursor: str = '') -> dict[str, object]:
-    """精确任务的只读轮次页；首行头部仅是投影元数据，不对外当模型轮次。"""
-    import base64
-
-    from .task_call_inspector import _path
-
-    metadata = json.loads(read_text_beneath(owner_home, _path(task_id)))
-    reference = metadata.get('_rounds', {})
-    if reference.get('retired'):
-        return dict(rows=[], total_count=None, scanned=0, next_cursor=None,
-                    coverage=dict(status='partial', reason='task_rounds_retired'))
-    sources = [_segment_parts(task_id, item['generation']) for item in reference.get('segments', [])]
-    sources.append(_parts(task_id))
-    source, inner = 0, ''
-    if cursor:
-        try:
-            if not isinstance(cursor, str) or len(cursor) > 32768:
-                raise ValueError()
-            value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-            source, inner = value['source'], value['inner']
-            if (set(value) != {'source', 'inner', 'task', 'home'} or value['task'] != task_id
-                    or value['home'] != hashlib.sha256(str(Path(owner_home).absolute()).encode()).hexdigest()
-                    or type(source) is not int or not 0 <= source < len(sources) or not isinstance(inner, str)):
-                raise ValueError()
-        except (ValueError, KeyError, TypeError):
-            raise ValueError('invalid task round cursor') from None
-    page = OwnerReadIndex(owner_home).query_readonly_page(
-        'task_rounds', sources[source], validator=_validate_frame, limit=limit, cursor=inner,
-        filters={'since': 1})
-    page['rows'] = [frame['row'] for frame in page['rows'] if frame['sequence'] > 0]
-    next_inner = page['next_cursor']
-    if not next_inner and page['coverage']['status'] == 'complete':
-        source += 1
-    if next_inner or source < len(sources) and page['coverage']['status'] == 'complete':
-        page['next_cursor'] = base64.urlsafe_b64encode(_encode(dict(source=source, inner=next_inner or '',
-            task=task_id, home=hashlib.sha256(str(Path(owner_home).absolute()).encode()).hexdigest())).encode()).decode()
-    page['coverage']['capacity_limited'] = bool(reference.get('capacity_limited'))
-    return page
+    """按 owner 和任务身份读取一页轮次。"""
+    from .task_call_retention import packed_rounds_page
+    return packed_rounds_page(owner_home, task_id, limit=limit, cursor=cursor)

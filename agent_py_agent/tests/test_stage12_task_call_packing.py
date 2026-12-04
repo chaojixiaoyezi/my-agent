@@ -1,0 +1,491 @@
+"""新旧两代任务和轮次在普通 TUI 与飞书隔离 owner 中走实际读写入口。"""
+
+import base64
+import fcntl
+import hashlib
+import json
+import os
+import sqlite3
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import closing
+from pathlib import Path
+
+import pytest
+
+from agent_py_agent.agent.observability import task_call_retention as pack
+from agent_py_agent.agent.observability import task_rounds
+from agent_py_agent.agent.observability.task_call_inspector import (
+    TaskCallInspector,
+    TaskCallRecord,
+    compact_legacy_task_calls_slice,
+    unpack_segments_to_legacy,
+)
+from agent_py_agent.agent.observability.telemetry_ledger import _encode
+
+N = 512
+START = 1_800_000_000.0
+WEEK = 7 * 86400
+OWNERS = ('local/main', 'providers/feishu/users/ou_packing')
+
+
+def sweep(home, *, now, unlink_grace_seconds=WEEK, max_entries=128, max_ms=75):
+    counts = dict(packed=0, unlinked=0, skipped=0)
+    for _ in range(20000):
+        receipt = compact_legacy_task_calls_slice(
+            home, now=now, unlink_grace_seconds=unlink_grace_seconds, max_entries=max_entries, max_ms=max_ms
+        )
+        assert receipt['scanned'] <= max_entries
+        for field in counts:
+            counts[field] += receipt[field]
+        if receipt['complete']:
+            return counts
+    pytest.fail('有界迁移未走完一遍目录和冷静期队列')
+
+
+def old_task(directory, owner, task_id, index):
+    generation = hashlib.sha256(task_id.encode()).hexdigest()
+    body = dict(round_id=f'call-{index}', prompt_tokens=index + 1)
+    raw_rounds = (
+        _encode(task_rounds._frame(generation, 0, None)) + _encode(task_rounds._frame(generation, 1, body))
+    ).encode()
+    path = directory / (task_id + '.rounds.jsonl')
+    path.write_bytes(raw_rounds)
+    info = path.stat()
+    row = TaskCallRecord(
+        task_id,
+        owner_id=owner,
+        started_at=index,
+        status='succeeded',
+        status_source='explicit_record',
+        token_usage=dict(prompt_tokens=index + 1, completion_tokens=0, cached_tokens=0, total_tokens=index + 1),
+    ).to_dict()
+    row['_rounds'] = dict(
+        count=1,
+        generation=generation,
+        stamp=[info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns],
+    )
+    raw = json.dumps(row, ensure_ascii=False, indent=2).encode() + b'\n'
+    (directory / (task_id + '.json')).write_bytes(raw)
+    return raw, raw_rounds, body
+
+
+def without_physical_stamp(raw):
+    row = json.loads(raw)
+    ref = row.get('_rounds')
+    if ref:
+        for item in [ref, *ref.get('segments', [])]:
+            item['stamp'] = item['stamp'][2]  # 字节数仍须相等。
+    return row
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_dual_owner_scale_and_reversible_grace(tmp_path, owner_id):
+    home = tmp_path / 'owners' / owner_id
+    home.mkdir(parents=True)
+    inspector = TaskCallInspector(home, owner_id=owner_id)
+    for i in range(N):
+        inspector.upsert_task_call(dict(task_id=f'new-{i}', started_at=i, title=f'公开-{i}'))
+        inspector.append_round(
+            f'new-{i}', dict(round_id=f'new-call-{i}', prompt_tokens=i + 1), include_rounds=False
+        )
+    telemetry = home / 'data/telemetry'
+    directory = telemetry / 'task_calls'
+    assert not list(directory.glob('*'))
+    files = [p for p in telemetry.rglob('*') if p.is_file()]
+    assert len(files) <= 4
+    new_sources = {}
+    for segment in (telemetry / 'task_calls_segments').glob('*.jsonl'):
+        for line in segment.read_bytes().splitlines():
+            frame = json.loads(line)
+            raw = base64.b64decode(frame['raw'], validate=True)
+            assert hashlib.sha256(raw).hexdigest() == frame['sha256']
+            assert frame['original_relpath'].startswith('data/telemetry/task_calls/')
+            name = frame['original_relpath'].split('/')[-1]
+            new_sources[name] = raw
+    assert len(new_sources) == 2 * N
+    with closing(sqlite3.connect(telemetry / 'task_calls.sqlite3')) as db:
+        assert db.execute('PRAGMA auto_vacuum').fetchone()[0] == 2
+        assert db.execute('SELECT count(*) FROM task_calls').fetchone()[0] == N
+        assert db.execute('SELECT count(*) FROM rounds').fetchone()[0] == N
+
+    directory.mkdir(exist_ok=True)
+    source = {f'old-{i}': old_task(directory, owner_id, f'old-{i}', i) for i in range(N)}
+    damaged = directory / 'broken.json'
+    damaged.write_bytes(b'{broken')
+    first = sweep(home, now=START)
+    assert first['packed'] == 2 * N and first['unlinked'] == 0 and first['skipped'] == 1
+    for key, (raw, rounds, _) in source.items():
+        assert (directory / (key + '.json')).read_bytes() == raw
+        assert (directory / (key + '.rounds.jsonl')).read_bytes() == rounds
+    assert sweep(home, now=START + WEEK - 1)['unlinked'] == 0
+    with (directory / 'old-0.rounds.jsonl').open('rb') as locked:
+        fcntl.flock(locked, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        second = sweep(home, now=START + WEEK)
+        assert (directory / 'old-0.rounds.jsonl').is_file()
+        assert second['unlinked'] == 2 * N - 1 and second['skipped'] >= 2
+    assert sweep(home, now=START + WEEK, unlink_grace_seconds=0)['unlinked'] == 1
+    assert list(directory.iterdir()) == [damaged]
+    assert damaged.read_bytes() == b'{broken'
+    for i in range(N):
+        for prefix, round_id in [('old', f'call-{i}'), ('new', f'new-call-{i}')]:
+            detail = inspector.get_task_call(f'{prefix}-{i}')
+            assert detail['rounds'] == [dict(round_id=round_id, prompt_tokens=i + 1)]
+            assert detail['token_usage']['total_tokens'] == i + 1
+            assert detail['rounds_coverage']['status'] == 'complete'
+    report = inspector.list_task_calls_report(status='succeeded', since=1, until=3, limit=2, cursor=1)
+    assert [r['task_id'] for r in report['rows']] == ['old-2', 'old-3']
+    assert report['coverage']['skipped_tasks'] == 1
+
+    result = unpack_segments_to_legacy(home)
+    assert result['complete'] and result['restored'] == 4 * N, result
+    for key, (raw, rounds, _) in source.items():
+        assert without_physical_stamp((directory / (key + '.json')).read_bytes()) == without_physical_stamp(raw)
+        assert (directory / (key + '.rounds.jsonl')).read_bytes() == rounds
+        assert (
+            json.loads((directory / (key + '.json')).read_bytes())['_rounds']['stamp']
+            == task_rounds._snapshot(home, key)[1]
+        )
+    for i in range(N):
+        key = f'new-{i}'
+        current = json.loads(new_sources[key + '.json'])
+        current['_rounds']['stamp'] = task_rounds._snapshot(home, key)[1]
+        assert (directory / (key + '.json')).read_bytes() == _encode(current).encode()
+        assert (directory / (key + '.rounds.jsonl')).read_bytes() == new_sources[key + '.rounds.jsonl']
+    again = unpack_segments_to_legacy(home)
+    assert again['complete'] and again['restored'] == 0 and again['unchanged'] == 4 * N, again
+    print(
+        f'{owner_id}: new={N} files={len(files)} loose_new=0 legacy={2 * N} grace_kept={2 * N} '
+        f'eligible_left=0 damaged_kept=1 roundtripped={2 * N} restored={4 * N} second_writes=0'
+    )
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_replay_without_index_and_changed_legacy(tmp_path, owner_id):
+    home = tmp_path / 'owners' / owner_id
+    loose = home / 'data/telemetry/task_calls'
+    loose.mkdir(parents=True)
+    raw, rounds, body = old_task(loose, owner_id, 'first', 3)
+    assert sweep(home, now=START)['packed'] == 2
+    meta = loose / 'first.json'
+    newer = json.loads(raw)
+    newer['title'] = '并发旧版写入'
+    meta.write_text(json.dumps(newer))
+    actual = TaskCallInspector(home, owner_id=owner_id)
+    assert actual.get_task_call('first')['title'] == newer['title']
+    assert sweep(home, now=START + WEEK)['packed'] == 1
+    assert meta.is_file()  # 新版本重新计算冷静期。
+    assert sweep(home, now=START + WEEK, unlink_grace_seconds=0)['unlinked'] == 1
+    actual.append_round('first', dict(round_id='subsequent'), include_rounds=False)
+    assert [r['round_id'] for r in actual.get_task_call('first')['rounds']] == [body['round_id'], 'subsequent']
+
+    import shutil
+
+    saved = tmp_path / 'rollback'
+    shutil.copytree(home / 'data/telemetry/task_calls_segments', saved / 'data/telemetry/task_calls_segments')
+    result = unpack_segments_to_legacy(saved, since_ts=0)
+    assert result['complete'] and result['restored'] == 2
+    assert not (saved / 'data/telemetry/task_calls.sqlite3').exists()
+    assert json.loads((saved / 'data/telemetry/task_calls/first.json').read_bytes())['title'] == newer['title']
+    assert len((saved / 'data/telemetry/task_calls/first.rounds.jsonl').read_bytes().splitlines()) == 3
+    assert unpack_segments_to_legacy(saved, since_ts=START + 1e8)['restored'] == 0
+
+
+def test_week_byte_rotation_and_concurrent_rounds(tmp_path):
+    task = TaskCallInspector(
+        tmp_path, owner_id='local/main', cold_segment_period='week', cold_segment_max_bytes=4096
+    )
+    task.upsert_task_call(dict(task_id='shared'))
+    with ThreadPoolExecutor(4) as workers:
+        list(
+            workers.map(
+                lambda i: task.append_round('shared', dict(round_id=str(i)), include_rounds=False), range(40)
+            )
+        )
+    segments = list((tmp_path / 'data/telemetry/task_calls_segments').glob('*.jsonl'))
+    assert len(segments) > 1
+    assert all(p.name.startswith('week-') and p.stat().st_size <= 4096 for p in segments)
+    assert {r['round_id'] for r in task.get_task_call('shared')['rounds']} == set(map(str, range(40)))
+    rounds = []
+    cursor = ''
+    while True:
+        page = task.get_task_call_page('shared', limit=7, cursor=cursor)
+        rounds.extend(page['rows'])
+        cursor = page['next_cursor']
+        if not cursor:
+            break
+    assert rounds == task.get_task_call('shared')['rounds']
+
+
+@pytest.mark.parametrize("owner_id", OWNERS)
+def test_large_rounds_resume_and_corrupt_packed_chunk_preserves_original(tmp_path, owner_id):
+    home = tmp_path / "owners" / owner_id
+    legacy = home / "data/telemetry/task_calls"
+    legacy.mkdir(parents=True)
+    old_task(legacy, owner_id, "paged", 1)
+    meta = legacy / "paged.json"
+    row = json.loads(meta.read_bytes())
+    gen = row["_rounds"]["generation"]
+    path = legacy / "paged.rounds.jsonl"
+    items = [dict(round_id=str(i), note="上下文" * 40) for i in range(768)]
+    raw = b"".join(_encode(task_rounds._frame(gen, i, item)).encode() for i, item in enumerate([None, *items]))
+    path.write_bytes(raw)
+    row["_rounds"].update(count=len(items), stamp=task_rounds._snapshot(home, "paged")[1])
+    meta.write_text(json.dumps(row, ensure_ascii=False, indent=3))
+    partial = 0
+    for _ in range(100):
+        result = compact_legacy_task_calls_slice(home, max_entries=1, max_ms=75, now=START)
+        assert result["scanned"] <= 1
+        partial += result["partial"]
+        if result["complete"]:
+            break
+    assert result["complete"] and partial > 1
+    with pack._pack_db(home) as db:
+        receipt = db.execute("SELECT sha256 FROM legacy WHERE name=?", (path.name,)).fetchone()
+        assert receipt[0] == hashlib.sha256(raw).hexdigest()
+        chunk = dict(
+            db.execute("SELECT * FROM pieces WHERE name=? AND pos>0 ORDER BY pos LIMIT 1", (path.name,)).fetchone()
+        )
+    segment = legacy.parent / "task_calls_segments" / chunk["segment"]
+    with segment.open("r+b") as f:
+        f.seek(chunk["offset"])
+        original = f.read(chunk["length"])
+        f.seek(chunk["offset"])
+        f.write(original.replace(chunk["sha256"].encode(), b"x" * 64, 1))
+    result = sweep(home, now=START + WEEK, unlink_grace_seconds=0)
+    assert result["skipped"] and path.read_bytes() == raw
+    inspector = TaskCallInspector(home, owner_id=owner_id)
+    assert inspector.get_task_call("paged")["rounds"] == items
+    with segment.open("r+b") as f:
+        f.seek(chunk["offset"])
+        f.write(original)
+    assert sweep(home, now=START + WEEK, unlink_grace_seconds=0)["unlinked"] == 1
+    assert not path.exists()
+    assert unpack_segments_to_legacy(home)["complete"]
+    assert path.read_bytes() == raw
+    restored = json.loads(meta.read_bytes())
+    row["_rounds"]["stamp"] = restored["_rounds"]["stamp"]
+    assert meta.read_bytes() == json.dumps(row, ensure_ascii=False, indent=3).encode()
+
+
+@pytest.mark.parametrize("owner_id", OWNERS)
+def test_indexed_page_failure_retry_and_safe_legacy_fallback(tmp_path, owner_id, monkeypatch):
+    home = tmp_path / "owners" / owner_id
+    home.mkdir(parents=True)
+    ins = TaskCallInspector(home, owner_id=owner_id)
+    for i in range(70):
+        ins.upsert_task_call(dict(task_id=f"t{i}", started_at=i, status="succeeded", trigger_kind="monitor"))
+    with monkeypatch.context() as patch:
+        patch.setattr(ins, "_records", lambda *, diagnostics=None: pytest.fail("indexed page replayed every task"))
+        page = ins.list_task_calls_report(
+            status="succeeded", trigger_kind="monitor", since=10, until=60, cursor=40, limit=3
+        )
+        assert [r["task_id"] for r in page["rows"]] == ["t50", "t51", "t52"]
+        assert page["coverage"]["status"] == "complete"
+    ins.append_round("t0", dict(round_id="first"))
+    with monkeypatch.context() as patch:
+
+        def interrupted(*args):
+            raise OSError("injected before SQLite commit")
+
+        patch.setattr(pack, "_index_metadata", interrupted)
+        with pytest.raises(OSError):
+            ins.append_round("t0", dict(round_id="retry"), include_rounds=False)
+    assert [r["round_id"] for r in ins.get_task_call("t0")["rounds"]] == ["first"]
+    assert unpack_segments_to_legacy(home)["complete"]
+    ins.append_round("t0", dict(round_id="retry"), include_rounds=False)
+    assert [r["round_id"] for r in ins.get_task_call("t0")["rounds"]] == ["first", "retry"]
+    loose = home / "data/telemetry/task_calls"
+    (loose / "t0.json").write_bytes(b"{incomplete")
+    assert ins.get_task_call("t0")["rounds"][-1]["round_id"] == "retry"
+    (loose / "t4.json").write_bytes(b"{invalid")
+    segment = next((loose.parent / "task_calls_segments").glob("*.jsonl"))
+    parked = tmp_path / "saved-segment"
+    segment.rename(parked)
+    assert ins.get_task_call("t2")["task_id"] == "t2"
+    assert ins.list_task_calls_report(limit=3)["coverage"]["status"] == "partial"
+    parked.rename(segment)
+    (loose.parent / "task_calls.sqlite3").rename(tmp_path / "offline-index")
+    assert ins.get_task_call("t2")["task_id"] == "t2"
+    assert ins.list_task_calls_report(limit=3)["coverage"]["status"] == "partial"
+
+
+@pytest.mark.parametrize("owner_id", OWNERS)
+def test_legacy_writer_in_grace_and_new_append_preserve_both_versions(tmp_path, owner_id):
+    home = tmp_path / "owners" / owner_id
+    legacy = home / "data/telemetry/task_calls"
+    legacy.mkdir(parents=True)
+    raw, _, _ = old_task(legacy, owner_id, "during", 1)
+    assert sweep(home, now=START)["packed"] == 2
+    row = json.loads(raw)
+    gen = row["_rounds"]["generation"]
+    body = legacy / "during.rounds.jsonl"
+    second = dict(round_id="legacy-write", prompt_tokens=3)
+    with body.open("ab") as f:
+        f.write(_encode(task_rounds._frame(gen, 2, second)).encode())
+    row["_rounds"].update(stamp=task_rounds._snapshot(home, "during")[1], count=2)
+    row["token_usage"].update(prompt_tokens=5, total_tokens=5)
+    (legacy / "during.json").write_text(json.dumps(row))
+    ins = TaskCallInspector(home, owner_id=owner_id)
+    assert ins.get_task_call_page("during")["rows"][-1] == second
+    ins.append_round("during", dict(round_id="packed-write", prompt_tokens=5), include_rounds=False)
+    detail = ins.get_task_call("during")
+    assert [r["round_id"] for r in detail["rounds"]] == ["call-1", "legacy-write", "packed-write"]
+    assert detail["token_usage"]["total_tokens"] == 10
+    assert sweep(home, now=START + WEEK, unlink_grace_seconds=0)["unlinked"] == 2
+    assert unpack_segments_to_legacy(home)["complete"]
+    assert len(body.read_bytes().splitlines()) == 4
+
+
+def test_expired_segment_requires_canonical_terminal_and_no_references(tmp_path, monkeypatch):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+    ins = TaskCallInspector(tmp_path, owner_id="local/main")
+    for name, day in (("completed", 0), ("inflight", 1)):
+        with monkeypatch.context() as patch:
+            patch.setattr(pack.time, "time", lambda epoch=START + 86400 * day: epoch)
+            ins.upsert_task_call(dict(task_id=name, started_at=1, root_run_id=name))
+            ins.append_round(name, dict(round_id=name), include_rounds=False)
+            ins.complete_task_call(name, "succeeded", ended_at=2)
+    with pack._pack_db(tmp_path) as db:
+        segments = dict(db.execute("SELECT task_id,segment FROM task_calls"))
+    folder = tmp_path / "data/telemetry/task_calls_segments"
+    assert len(set(segments.values())) == 2
+    monkeypatch.setattr(pack, "_canonical_terminal", lambda home, row: row["task_id"] == "completed")
+    home = replace(home_paths(tmp_path), owner_home_dir=tmp_path, owner_retention_json=tmp_path / "retention.json")
+    now = START + 86400 * 400
+    cursor = {}
+    for _ in range(100):
+        request = StorageLaneRequest(
+            "task_call_telemetry",
+            home,
+            now,
+            cursor,
+            StorageLaneBudget(10, 1024 * 1024, None),
+            False,
+            False,
+            None,
+            None,
+        )
+        result = pack.maintain_task_call_telemetry_lane(request)
+        if result["complete"]:
+            break
+        cursor = result["cursor"]
+    assert result["complete"]
+    assert not (folder / segments["completed"]).exists()
+    assert (folder / segments["inflight"]).exists()
+    assert ins.get_task_call("completed")["rounds_coverage"]["reason"] == "task_rounds_retired"
+    assert ins.get_task_call("inflight")["rounds"] == [dict(round_id="inflight")]
+
+
+def test_legacy_non_round_metadata_retains_original_bytes(tmp_path):
+    home = tmp_path
+    legacy = home / "data/telemetry/task_calls"
+    legacy.mkdir(parents=True)
+    raw = (
+        json.dumps(
+            TaskCallRecord("nosidecar", owner_id="local/main", title="原格式").to_dict(),
+            ensure_ascii=True,
+            indent=3,
+        ).encode()
+        + b"\r\n"
+    )
+    (legacy / "nosidecar.json").write_bytes(raw)
+    assert sweep(home, now=START, unlink_grace_seconds=0)["unlinked"] == 1
+    result = unpack_segments_to_legacy(home)
+    assert result["complete"] and result["rebound"] == 0
+    assert (legacy / "nosidecar.json").read_bytes() == raw
+    assert unpack_segments_to_legacy(home)["restored"] == 0
+
+
+def test_slow_commit_returns_pending_then_reports_exactly_once(tmp_path, monkeypatch):
+    import threading
+    import time
+
+    legacy = tmp_path / "data/telemetry/task_calls"
+    legacy.mkdir(parents=True)
+    old_task(legacy, "local/main", "blocked", 2)
+    entered = threading.Event()
+    release = threading.Event()
+    flush = pack._SegmentWrite.flush
+
+    def delayed_flush(writer):
+        if writer.fd is not None:
+            entered.set()
+            assert release.wait(15)
+        return flush(writer)
+
+    monkeypatch.setattr(pack._SegmentWrite, "flush", delayed_flush)
+    with ThreadPoolExecutor(1) as caller:
+        first = caller.submit(compact_legacy_task_calls_slice, tmp_path, max_entries=1, max_ms=5000, now=START)
+        try:
+            assert entered.wait(3)
+            start = time.monotonic()
+            got = compact_legacy_task_calls_slice(tmp_path, max_entries=1, max_ms=40, now=START)
+            assert time.monotonic() - start < 0.075
+            assert got["pending"] and not got["complete"] and got["packed"] == 0
+            assert len(tuple(legacy.iterdir())) == 2
+        finally:
+            release.set()
+        assert first.result(timeout=5)["packed"] == 1
+    assert sweep(tmp_path, now=START)["packed"] == 1
+
+
+@pytest.mark.parametrize("owner_id", OWNERS)
+def test_filtered_page_merges_live_legacy_versions_and_reports_corruption(tmp_path, owner_id, monkeypatch):
+    home = tmp_path / "owners" / owner_id
+    home.mkdir(parents=True)
+    ins = TaskCallInspector(home, owner_id=owner_id)
+    for i in range(12):
+        ins.upsert_task_call(dict(task_id=f"key{i}", started_at=i, status="succeeded"))
+    legacy = home / "data/telemetry/task_calls"
+    legacy.mkdir()
+    changed = ins._read("key8")
+    changed.update(started_at=2.5, status="failed", title="更新后的旧版记录")
+    (legacy / "key8.json").write_text(json.dumps(changed))
+    old_task(legacy, owner_id, "new-to-index", 4)
+    (legacy / "bad.json").write_bytes(b"broken")
+    monkeypatch.setattr(
+        ins, "_records", lambda *, diagnostics=None: pytest.fail("mixed page replayed packed history")
+    )
+    page = ins.list_task_calls_report(since=2, until=4, limit=4, cursor=1)
+    assert [r["task_id"] for r in page["rows"]] == ["key8", "key3", "key4", "new-to-index"]
+    assert page["rows"][0]["title"] == "更新后的旧版记录"
+    assert [r["task_id"] for r in ins.list_task_calls(status="failed")] == ["key8"]
+    assert page["coverage"]["skipped_tasks"] == 1 and page["diagnostics"][0]["task_id"] == "bad"
+
+
+@pytest.mark.parametrize("owner_id", OWNERS)
+def test_preupgrade_cursor_resumes_after_unlink_with_old_watermark(tmp_path, owner_id):
+    from agent_py_agent.agent.local_storage.owner_read_index import OwnerReadIndex
+
+    home = tmp_path / "owners" / owner_id
+    directory = home / "data/telemetry/task_calls"
+    directory.mkdir(parents=True)
+    raw, _, _ = old_task(directory, owner_id, "cursor", 1)
+    meta = json.loads(raw)
+    gen = meta["_rounds"]["generation"]
+    with (directory / "cursor.rounds.jsonl").open("ab") as f:
+        for seq in (2, 3):
+            f.write(_encode(task_rounds._frame(gen, seq, dict(round_id=str(seq)))).encode())
+    meta["_rounds"].update(count=3, stamp=task_rounds._snapshot(home, "cursor")[1])
+    (directory / "cursor.json").write_text(json.dumps(meta))
+    idx = OwnerReadIndex(home)
+    parts = task_rounds._parts("cursor")
+    idx.advance("task_rounds", parts, validator=task_rounds._validate_frame)
+    page = idx.query_readonly_page(
+        "task_rounds", parts, validator=task_rounds._validate_frame, filters={"since": 1}, limit=1
+    )
+    outer = dict(
+        source=0, inner=page["next_cursor"], task="cursor", home=hashlib.sha256(str(home).encode()).hexdigest()
+    )
+    old_cursor = base64.urlsafe_b64encode(_encode(outer).encode()).decode()
+    assert sweep(home, now=START, unlink_grace_seconds=0)["unlinked"] == 2
+    ins = TaskCallInspector(home, owner_id=owner_id)
+    ins.append_round("cursor", dict(round_id="late"), include_rounds=False)
+    resumed = ins.get_task_call_page("cursor", limit=1, cursor=old_cursor)
+    assert resumed["rows"] == [dict(round_id="2")] and resumed["scan_cursor"]
+    last = ins.get_task_call_page("cursor", limit=10, cursor=resumed["next_cursor"])
+    assert last["rows"] == [dict(round_id="3")] and last["next_cursor"] is None

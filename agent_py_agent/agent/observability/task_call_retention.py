@@ -1,24 +1,45 @@
 """沿既有存储维护通道分片维护任务遥测，不在审计查询中修复投影。"""
 from __future__ import annotations
 
+import base64
+import hashlib
+import io
 import json
 import math
 import os
 import re
+import secrets
 import sqlite3
+import threading
+import time
+from concurrent.futures import ThreadPoolExecutor
+from contextlib import ExitStack, closing, contextmanager
+from functools import partial
+from itertools import islice
 from pathlib import Path
 
+from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import (
+    _openat_file,
+    list_names_beneath,
     open_directory_beneath,
+    open_private_lock_beneath,
     open_readonly_file_beneath,
     unlink_file_beneath,
 )
-from ..local_storage.owner_read_index import _OWNER_INDEX_MAX_ROW_BYTES, OwnerReadIndex
+from ..contracts.storage_lane_budget import cold_segment_bucket
+from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
+from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
+from ..local_storage.owner_read_index import (
+    _OWNER_INDEX_MAX_DOCUMENT_BYTES,
+    _OWNER_INDEX_MAX_ROW_BYTES,
+    OwnerReadIndex,
+)
 from ..memory_store.retention_models import MemoryRetentionPolicy
 from ..user_space.directory_paging import directory_page
 from ..user_space.storage_lanes import StorageLaneRequest
-from .task_call_inspector import TaskCallInspector
-from .task_rounds import _parts, _segment_parts, _validate_frame
+from .task_rounds import _validate_frame
 from .telemetry_ledger import PARTS, TELEMETRY_VOLUME_MAX_BYTES, _lock
 
 _RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
@@ -97,6 +118,8 @@ def _advance(request, owner, domain, parts, *, validator=None, remaining_bytes):
 
 def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
     """每个目录项一拍，游标由原 maintenance.json 发布；未知只保护相应任务。"""
+    from .task_call_inspector import TaskCallInspector
+
     cursor = dict(request.cursor)
     result = dict(cursor=cursor, complete=False, items=0, bytes=0, protected=0, deleted_items=0)
     if request.budget.exhausted():
@@ -117,13 +140,29 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
     owner = Path(request.home.owner_home_dir)
     if cursor.get('complete'):
         cursor.clear()
-    phase = cursor.get('phase', 'tasks')
+    phase = cursor.get('phase', 'packed')
     if phase in {'active', 'sealed'}:
         # LLM: 同名投影通道（telemetry_ledger.maintain_tool_call_projection_lane）与本通道共用
         #   task_call_telemetry 游标；retention 可删与不可删在拍间切换时，留下的是对方的续点。live 克隆实测
         #   对方的 'sealed' 让本通道每拍都抛错、永不完成。对方续点不属于本通道：从头扫描（幂等），其余未知值照旧报错。
         cursor.clear()
         phase = 'tasks'
+    if phase == 'packed':
+        return _maintain_packed(request, owner, policy, result)
+    if phase == 'segments':
+        return _retire_segment(request, owner, policy, result)
+    if phase == 'legacy_pack':
+        remain = request.budget.remaining_ms()
+        packed = request.run_write(lambda: _compact_legacy_slice(owner,
+            max_entries=min(request.budget.max_items or 128,128), max_ms=min(75,int(remain) if math.isfinite(remain) else 75),
+            period=getattr(request.config,'cold_segment_period','day'),
+            max_bytes=getattr(request.config,'cold_segment_max_bytes',SEGMENT_BYTES),
+            unlink_grace_seconds=getattr(request.config,'unlink_grace_seconds',GRACE_SECONDS),now=request.now))
+        result.update(items=packed['scanned'], deleted_items=packed['unlinked'], protected=packed['skipped'])
+        if packed['complete']:
+            cursor.update(complete=True)
+            result['complete'] = True
+        return result
     if phase not in {'tasks', 'tools'}:
         raise ValueError('invalid task telemetry maintenance phase')
     if 'repair_summaries' not in cursor:
@@ -142,8 +181,7 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         if done and phase == 'tasks':
             cursor.update(phase='tools', scan={})
         elif done:
-            cursor['complete'] = True
-            result['complete'] = True
+            cursor.update(phase='legacy_pack',scan={})
         return result
     name = names[0]
     if phase == 'tools':
@@ -219,49 +257,8 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
                     if current is not None:
                         TaskCallInspector(owner, owner_id=row.get('owner_id', ''))._write_index(current)
             request.run_write(repair)
-        terminal = row.get('status') in {'succeeded', 'failed', 'cancelled'}
-        ended = row.get('ended_at')
-        due = (policy.audit_days > 0 and type(ended) in (int, float)
-               and ended < request.now - policy.audit_days * 86400)
-        if (not terminal or not due or task_id in policy.legal_hold_task_ids):
-            result['protected'] += 1
-            return result
-        def retire():
-            with _lock(owner):
-                inspector = TaskCallInspector(owner, owner_id=row.get('owner_id', ''))
-                remaining = None if request.budget.max_bytes is None else max(0, request.budget.max_bytes - result['bytes'])
-                current = inspector._read(task_id, _max_bytes=remaining)
-                if current is not None:
-                    result['bytes'] += len(json.dumps(current, ensure_ascii=False, allow_nan=False, sort_keys=True).encode()) + 1
-                remaining = None if request.budget.max_bytes is None else max(0, request.budget.max_bytes - result['bytes'])
-                latest_policy, policy_bytes = _policy(request.home, remaining)
-                result['bytes'] += policy_bytes
-                if (latest_policy.legal_hold or task_id in latest_policy.legal_hold_task_ids
-                        or latest_policy.audit_days == 0 or not latest_policy.maintenance_enabled):
-                    return 0
-                if current != row or not _canonical_terminal(request.home, current):
-                    return 0
-                targets = [_parts(task_id), *[_segment_parts(task_id, item['generation'])
-                    for item in current.get('_rounds', {}).get('segments', [])]]
-                # 原任务元数据保留；删除的仅是已封存的诊断正文，发布明确 retired coverage。
-                position = current.get('_rounds', {}).get('retire_position', 0)
-                if type(position) is not int or not 0 <= position <= len(targets):
-                    return 0
-                if position == len(targets):
-                    return 0
-                deleted = 0
-                try:
-                    unlink_file_beneath(owner, targets[position])
-                    deleted = 1
-                    result['deleted_items'] += 1
-                except FileNotFoundError:
-                    pass
-                current['_rounds'] = {**current.get('_rounds', {}), 'retired': True,
-                                      'retire_position': position + 1}
-                inspector._save(current, sync_index=False, include_rounds=False)
-                return deleted
-        count = request.run_write(retire)
-        result['protected'] += int(not count)
+        # 旧正文与头在冷静期内均保留。由合包回执复核删除，再从规范身份退休已合包的轮次。
+        result['protected'] += 1
     except (OSError, ValueError, TypeError, KeyError, sqlite3.Error) as error:
         result['protected'] += 1
         result['deferred_reason'] = 'task_telemetry_source_' + type(error).__name__
@@ -295,5 +292,1930 @@ def rotate_task_summary(owner):
             os.close(directory)
     else:
         from ..common.nofollow_fs import _portable_directory
+
         directory = _portable_directory(owner, PARTS, create=False)
         os.rename(directory / parts[-1], directory / target)
+
+
+# 偏移索引只发表已经刷盘的帧。原件保留单独的回执，后续新写不能缩短它的冷静期。
+SEGMENT_BYTES = 50 * 1024 * 1024
+GRACE_SECONDS = 7 * 86400
+_SEGMENTS = (*PARTS, 'task_calls_segments')
+_LEGACY = (*PARTS, 'task_calls')
+_BASE = '/'.join(_LEGACY) + '/'
+_SEGMENT = re.compile(r'(?:day|week)-\d{4}-\d{2}-\d{2}-\d{16}\.jsonl\Z')
+_TASK = r'[A-Za-z0-9][A-Za-z0-9_.-]{0,127}'
+_META = re.compile(rf'({_TASK})\.json\Z')
+_ROUNDS = re.compile(rf'({_TASK})\.rounds(?:\.([0-9a-f]{{64}}))?\.jsonl\Z')
+_MAX_BODY = TELEMETRY_VOLUME_MAX_BYTES + _OWNER_INDEX_MAX_DOCUMENT_BYTES
+_MAX_FRAME = (_MAX_BODY + 2) // 3 * 4 + 2048
+_POINTER = 'segment,offset,length,sha256,original_relpath,updated_at,packed_at'
+_COLUMNS = '''segment TEXT NOT NULL, offset INTEGER NOT NULL, length INTEGER NOT NULL,
+              sha256 TEXT NOT NULL, original_relpath TEXT NOT NULL, updated_at INTEGER NOT NULL,
+              packed_at REAL NOT NULL'''
+_SCHEMA = f'''
+CREATE TABLE segments(name TEXT PRIMARY KEY, bucket TEXT NOT NULL, serial INTEGER NOT NULL UNIQUE,
+                      size INTEGER NOT NULL, packed_at REAL NOT NULL, mtime_ns INTEGER NOT NULL,
+                      last_offset INTEGER NOT NULL, tail_sha TEXT NOT NULL);
+CREATE INDEX segment_bucket ON segments(bucket,serial);
+CREATE TABLE task_calls(task_id TEXT PRIMARY KEY, {_COLUMNS}, owner_id TEXT, status TEXT,
+                        trigger_kind TEXT, started_at REAL, ended_at REAL, partial INTEGER NOT NULL);
+CREATE INDEX partial_tasks ON task_calls(task_id) WHERE partial=1;
+CREATE INDEX task_order ON task_calls(started_at,task_id);
+CREATE INDEX task_owner ON task_calls(owner_id);
+CREATE INDEX task_status ON task_calls(status,started_at,task_id);
+CREATE INDEX task_trigger ON task_calls(trigger_kind,started_at,task_id);
+CREATE INDEX task_segment ON task_calls(segment,task_id);
+CREATE TABLE rounds(task_id TEXT NOT NULL, generation TEXT NOT NULL, pos INTEGER NOT NULL,
+                    first_seq INTEGER NOT NULL, last_seq INTEGER NOT NULL, raw_size INTEGER NOT NULL,
+                    {_COLUMNS}, PRIMARY KEY(task_id,generation,pos)) WITHOUT ROWID;
+CREATE INDEX round_page ON rounds(task_id,generation,last_seq);
+CREATE INDEX round_segment ON rounds(segment,task_id);
+CREATE TABLE legacy(name TEXT PRIMARY KEY, stamp TEXT NOT NULL, {_COLUMNS});
+CREATE INDEX legacy_segment ON legacy(segment);
+CREATE TABLE pieces(name TEXT NOT NULL,pos INTEGER NOT NULL,raw_size INTEGER NOT NULL,
+                    generation TEXT NOT NULL,first_seq INTEGER NOT NULL,last_seq INTEGER NOT NULL,
+                    {_COLUMNS}, PRIMARY KEY(name,pos)) WITHOUT ROWID;
+CREATE INDEX piece_segment ON pieces(segment);
+CREATE TABLE verified(name TEXT NOT NULL,segment TEXT NOT NULL,stamp TEXT NOT NULL,
+                      PRIMARY KEY(name,segment)) WITHOUT ROWID;
+CREATE TABLE progress(key TEXT PRIMARY KEY, value TEXT NOT NULL);
+PRAGMA user_version=1;
+'''
+
+
+class _SegmentWrite:
+    """同笔元数据和轮次合用一次刷盘；换段时先刷前一段，始终只钉住一个描述符。"""
+
+    def __init__(self, owner, connection):
+        self.owner = owner
+        self.execute = connection.execute
+        self.name = None
+        self.fd = None
+        self.fresh = False
+
+    def dirty(self, name, fd, fresh):
+        if self.name != name:
+            self.flush()
+            self.fd = os.dup(fd)
+            self.name = name
+            self.fresh = fresh
+
+    def close(self):
+        if self.fd is not None:
+            os.close(self.fd)
+            self.fd = None
+            self.name = None
+
+    def flush(self):
+        if self.fd is None:
+            return
+        try:
+            os.fsync(self.fd)
+            if self.fresh:
+                for parts in (_SEGMENTS, PARTS):
+                    directory = open_directory_beneath(self.owner, parts)
+                    try:
+                        os.fsync(directory)
+                    finally:
+                        os.close(directory)
+        finally:
+            self.close()
+
+
+@contextmanager
+def _pack_db(owner, *, write=False, timeout=1.0):
+    path = owner.joinpath(*PARTS, 'task_calls.sqlite3')
+    if not write and not os.path.lexists(path):
+        try:
+            fd = open_directory_beneath(owner, _SEGMENTS)
+        except FileNotFoundError:
+            pass
+        else:
+            try:
+                with os.scandir(fd) as entries:
+                    if any(_SEGMENT.fullmatch(e.name) for e in entries):
+                        raise ValueError('TASK_PACK_INDEX_MISSING: unpack the self-describing segments')
+            finally:
+                os.close(fd)
+        yield None
+        return
+    with _projection_directory(path, read_only=not write) as (parent, verify):
+        identity = _regular_identity(path, require_owner=True)
+        _verify_sidefiles(path, transient_unlinked=True)
+        if identity is None:
+            if not write:
+                yield None
+                return
+            # 已有段却缺索引时，不准用空索引冒认旧段的序号。离线展开无需该库。
+            if owner.joinpath(*_SEGMENTS).exists() and list_names_beneath(owner, _SEGMENTS, limit=1):
+                raise ValueError('TASK_PACK_INDEX_MISSING: preserve segments and unpack before rebuilding')
+            ensure_private_sqlite_birth(path, parent_fd=parent)
+            identity = _regular_identity(path, require_owner=True)
+        with closing(connect_projection_sqlite(path, read_only=not write, timeout=timeout, budgeted=True)) as db:
+            db.row_factory = sqlite3.Row
+            verify()
+            if _regular_identity(path, require_owner=True) != identity:
+                raise ValueError('TASK_PACK_INDEX_REPLACED')
+            if write:
+                db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
+                db.execute('PRAGMA synchronous=FULL')
+                version = db.execute('PRAGMA user_version').fetchone()[0]
+                if version == 0:
+                    if list_names_beneath(owner, _SEGMENTS, limit=1):
+                        raise ValueError('TASK_PACK_INDEX_MISSING: unpack before rebuilding')
+                    db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+                    db.executescript('BEGIN IMMEDIATE;' + _SCHEMA + 'COMMIT;')
+                elif version != 1:
+                    raise ValueError('TASK_PACK_INDEX_SCHEMA: unsupported version')
+                db.execute('BEGIN IMMEDIATE')
+            with db, ExitStack() as resources:
+                writer = resources.enter_context(closing(_SegmentWrite(owner, db))) if write else None
+                yield writer if write else db
+                if write:
+                    writer.flush()
+                verify()
+                if _regular_identity(path, require_owner=True) != identity:
+                    raise ValueError('TASK_PACK_INDEX_REPLACED')
+
+
+def _name_kind(name):
+    match = _META.fullmatch(name)
+    if match:
+        return match[1], 'meta'
+    match = _ROUNDS.fullmatch(name)
+    if match:
+        return match[1], 'rounds'
+    raise ValueError('TASK_PACK_INVALID_ORIGINAL_PATH')
+
+
+def _stamp(info):
+    return (info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns)
+
+
+def _frames(raw):
+    if not raw or not raw.endswith(b'\n'):
+        raise ValueError('TASK_PACK_INCOMPLETE_ROUNDS')
+    for line in io.BytesIO(raw):
+        if len(line) > _OWNER_INDEX_MAX_ROW_BYTES:
+            raise ValueError('TASK_PACK_ROUND_TOO_LARGE')
+        frame = json.loads(line)
+        _validate_frame(frame)
+        yield frame
+
+
+def _round_range(raw, pos, name):
+    generation = None
+    first = last = None
+    for frame in _frames(raw):
+        seq = frame['sequence']
+        if generation is None:
+            generation = frame['generation']
+            if not re.fullmatch('[0-9a-f]{64}', generation) or ((pos == 0) != (seq == 0)):
+                raise ValueError('TASK_PACK_INVALID_ROUND_HEADER')
+            expected_gen = _ROUNDS.fullmatch(name)[2]
+            if expected_gen and expected_gen != generation:
+                raise ValueError('TASK_PACK_ROUND_NAME_MISMATCH')
+        if frame['generation'] != generation or seq and last is not None and last > 0 and seq != last + 1:
+            raise ValueError('TASK_PACK_ROUND_SEQUENCE_CONFLICT')
+        if seq == 0 and last is not None:
+            raise ValueError('TASK_PACK_DUPLICATE_ROUND_HEADER')
+        if seq and first is None:
+            first = seq
+        last = seq
+    return generation, first or 0, last or 0
+
+
+def _decode_frame(line, expected=None):
+    if len(line) > _MAX_FRAME or not line.endswith(b'\n'):
+        raise ValueError('TASK_PACK_INCOMPLETE_FRAME')
+    value = json.loads(line)
+    if not isinstance(value, dict) or value.get('schema') != 'task_call_pack.v1':
+        raise ValueError('TASK_PACK_INVALID_FRAME')
+    path = value['original_relpath']
+    if not isinstance(path, str) or not path.startswith(_BASE):
+        raise ValueError('TASK_PACK_INVALID_ORIGINAL_PATH')
+    _name_kind(path[len(_BASE) :])
+    if (
+        type(value['updated_at']) is not int
+        or type(value['packed_at']) not in (int, float)
+        or not math.isfinite(value['packed_at'])
+        or type(value['pos']) is not int
+        or value['pos'] < 0
+    ):
+        raise ValueError('TASK_PACK_INVALID_VERSION')
+    raw = base64.b64decode(value.pop('raw'), validate=True)
+    if len(raw) > _MAX_BODY or hashlib.sha256(raw).hexdigest() != value['sha256']:
+        raise ValueError('TASK_PACK_DIGEST_MISMATCH')
+    if expected is not None and any(
+        value[k] != expected[k] for k in ('original_relpath', 'sha256', 'updated_at', 'packed_at')
+    ):
+        raise ValueError('TASK_PACK_INDEX_FRAME_MISMATCH')
+    return value, raw
+
+
+def _read_pointer(owner, pointer):
+    name, start, length = (pointer[key] for key in ('segment', 'offset', 'length'))
+    if not _SEGMENT.fullmatch(name) or start < 0 or not 0 < length <= _MAX_FRAME:
+        raise ValueError('TASK_PACK_INVALID_OFFSET')
+    fd = open_readonly_file_beneath(owner, (*_SEGMENTS, name))
+    try:
+        line = os.pread(fd, length, start)
+    finally:
+        os.close(fd)
+    if len(line) != length:
+        raise ValueError('TASK_PACK_SHORT_SEGMENT')
+    return _decode_frame(line, pointer)[1]
+
+
+def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=0, source_size=None):
+    if len(raw) > _MAX_BODY:
+        raise ValueError('TASK_PACK_RECORD_TOO_LARGE')
+    bucket = cold_segment_bucket(period, now)
+    digest = hashlib.sha256(raw).hexdigest()
+    path = _BASE + name
+    frame = dict(
+        schema='task_call_pack.v1',
+        original_relpath=path,
+        updated_at=updated,
+        packed_at=now,
+        sha256=digest,
+        pos=pos,
+        raw=base64.b64encode(raw).decode('ascii'),
+    )
+    if source_size is not None:
+        frame['source_size'] = source_size
+    line = (json.dumps(frame, separators=(',', ':'), allow_nan=False) + '\n').encode('ascii')
+    if max_bytes and len(line) > max_bytes:
+        raise ValueError('TASK_PACK_FRAME_EXCEEDS_SEGMENT_LIMIT')
+    current = db.execute(
+        'SELECT * FROM segments WHERE bucket=? ORDER BY serial DESC LIMIT 1', (bucket,)
+    ).fetchone()
+    fresh = current is None or (max_bytes and current['size'] + len(line) > max_bytes)
+    directory = open_directory_beneath(owner, _SEGMENTS, create=True)
+    try:
+        if fresh:
+            serial = db.execute('SELECT coalesce(max(serial),0)+1 FROM segments').fetchone()[0]
+            while True:
+                segment = f'{bucket}-{serial:016d}.jsonl'
+                try:
+                    fd = open_private_lock_beneath(owner, (*_SEGMENTS, segment), exclusive=True)
+                    break
+                except FileExistsError:
+                    serial += 1
+            start = 0
+            db.execute(
+                'INSERT INTO segments VALUES (?,?,?,?,?,?,?,?)', (segment, bucket, serial, 0, now, 0, 0, '')
+            )
+        else:
+            segment, start = current['name'], current['size']
+            fd = _openat_file(directory, segment, os.O_RDWR, 0o600)
+        try:
+            info = os.fstat(fd)
+            if info.st_size < start:
+                raise ValueError('TASK_PACK_SEGMENT_TRUNCATED')
+            if not fresh and (info.st_mtime_ns != current['mtime_ns'] or info.st_size != start):
+                # 只有已提交的尾帧仍匹配才允许切除中断事务的尾巴。
+                tail = os.pread(fd, start - current['last_offset'], current['last_offset'])
+                if hashlib.sha256(tail).hexdigest() != current['tail_sha']:
+                    raise ValueError('TASK_PACK_COMMITTED_SEGMENT_CHANGED')
+            if info.st_size > start:
+                os.ftruncate(fd, start)
+            os.lseek(fd, start, os.SEEK_SET)
+            view = memoryview(line)
+            while view:
+                count = os.write(fd, view)
+                if count <= 0:
+                    raise OSError('TASK_PACK_SHORT_WRITE')
+                view = view[count:]
+            db.dirty(segment, fd, fresh)
+            modified = os.fstat(fd).st_mtime_ns
+        finally:
+            os.close(fd)
+    finally:
+        os.close(directory)
+    db.execute(
+        'UPDATE segments SET size=?,packed_at=max(packed_at,?),mtime_ns=?,last_offset=?,tail_sha=? WHERE name=?',
+        (start + len(line), now, modified, start, hashlib.sha256(line).hexdigest(), segment),
+    )
+
+    return (segment, start, len(line), digest, path, updated, now)
+
+
+def _store_metadata(owner, db, row, raw, updated, now, period, max_bytes):
+    task_id = row['task_id']
+    pointer = _append_frame(owner, db, task_id + '.json', raw, updated, now, period, max_bytes)
+    _index_metadata(db, row, pointer)
+    return pointer
+
+
+def _index_metadata(db, row, pointer):
+    from .task_call_inspector import _public_task_metadata
+
+    task_id = row['task_id']
+    public = _public_task_metadata(row)
+    db.execute(
+        f'''INSERT INTO task_calls VALUES (?,{','.join('?' for _ in pointer)},?,?,?,?,?,?)
+        ON CONFLICT(task_id) DO UPDATE SET
+        (segment,offset,length,sha256,original_relpath,updated_at,packed_at,owner_id,status,trigger_kind,started_at,ended_at,partial)=
+        (excluded.segment,excluded.offset,excluded.length,excluded.sha256,excluded.original_relpath,
+         excluded.updated_at,excluded.packed_at,excluded.owner_id,excluded.status,excluded.trigger_kind,
+         excluded.started_at,excluded.ended_at,excluded.partial) WHERE excluded.updated_at>=task_calls.updated_at''',
+        (
+            task_id,
+            *pointer,
+            row.get('owner_id'),
+            public.get('status'),
+            public.get('trigger_kind'),
+            row.get('started_at'),
+            row.get('ended_at'),
+            _incomplete_rounds(db, row),
+        ),
+    )
+
+
+def _incomplete_rounds(db, row):
+    ref = row.get('_rounds')
+    if not ref:
+        return False
+    if ref.get('retired'):
+        return True
+    for part in (*ref.get('segments', ()), ref):
+        tail = db.execute(
+            'SELECT pos+raw_size FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
+            (row['task_id'], part['generation']),
+        ).fetchone()
+        if not tail or tail[0] != part['stamp'][2]:
+            return True
+    return False
+
+
+def _refresh_round_coverage(owner, db, task_id):
+    entry = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
+    if entry:
+        row = json.loads(_read_pointer(owner, entry))
+        db.execute('UPDATE task_calls SET partial=? WHERE task_id=?', (_incomplete_rounds(db, row), task_id))
+
+
+def _skipped_task(diagnostics, task_id, error):
+    diagnostics['skipped_tasks'] += 1
+    if len(diagnostics['errors']) < 16:
+        diagnostics['errors'].append(
+            dict(
+                code='TASK_TELEMETRY_RECORD_UNREADABLE',
+                task_id=task_id,
+                error_type=type(error).__name__,
+                effect_outcome='not_started',
+                next_action='核实该 task_id 的任务元数据或轮次源；其它任务可继续查询',
+            )
+        )
+
+
+def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnostics):
+    """健康的合包 owner 只展开本页；混合旧目录或变动的封段继续逐源给出完整诊断。"""
+    from .task_call_inspector import _merge_task, _public_task_metadata, validate_task_metadata
+    from .telemetry_ledger import _matches, _number
+
+    legacy_names = list_names_beneath(owner, _LEGACY)
+    with _pack_db(owner) as db:
+        if db is None:
+            return None if groups or legacy_names else ([], 0)
+
+        if owner_id and (
+            db.execute('SELECT 1 FROM task_calls WHERE owner_id<? LIMIT 1', (owner_id,)).fetchone()
+            or db.execute('SELECT 1 FROM task_calls WHERE owner_id>? LIMIT 1', (owner_id,)).fetchone()
+        ):
+            return None
+        for name, size, modified in db.execute('SELECT name,size,mtime_ns FROM segments'):
+            if not _SEGMENT.fullmatch(name):
+                return None
+            fd = open_readonly_file_beneath(owner, (*_SEGMENTS, name))
+            try:
+                info = os.fstat(fd)
+                if (info.st_size, info.st_mtime_ns) != (size, modified):
+                    return None
+            finally:
+                os.close(fd)
+        conditions, values = [], []
+        for key, value in filters.items():
+            if value is None or value == '':
+                continue
+            if key in ('since', 'until'):
+                conditions.append('started_at>=?' if key == 'since' else 'started_at<=?')
+                values.append(_number(value))
+            elif key in ('status', 'trigger_kind'):
+                if isinstance(value, str):
+                    conditions.append(key + '=?')
+                    values.append(value)
+                else:
+                    conditions.append('0')
+            else:
+                raise ValueError('unknown filter')
+        extra, had_source, excluded = [], set(), []
+        unresolved_partial = 0
+        for name in legacy_names:
+            if not name.endswith('.json'):
+                continue
+            key = name[:-5]
+            indexed = db.execute('SELECT updated_at FROM task_calls WHERE task_id=?', (key,)).fetchone()
+            try:
+                stamp = _source_stamp(owner, name)
+                if stamp is None or indexed and stamp[3] <= indexed[0]:
+                    continue
+                native = read_task_metadata(owner, key, owner_id=owner_id)
+                if not native:
+                    continue
+                detail = hydrate_packed_task(owner, native)
+                unresolved_partial += detail.get('rounds_coverage', {}).get('status', 'complete') != 'complete'
+                # 这里只留排序键；目标页确定后才组装工具与完整轮次。
+                if _matches(_public_task_metadata(native), filters):
+                    extra.append((native['started_at'], key, None, 'legacy'))
+                had_source.add(key)
+                if indexed:
+                    excluded.append(key)
+            except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+                if not indexed:
+                    _skipped_task(diagnostics, key, exc)
+        subset = ''
+        if excluded:
+            subset = 'task_id NOT IN (SELECT value FROM json_each(?))'
+            conditions.append(subset)
+            values.append(json.dumps(excluded))
+        where = ' WHERE ' + ' AND '.join(conditions) if conditions else ''
+        query = 'SELECT * FROM task_calls' + where + ' ORDER BY started_at,task_id LIMIT ? OFFSET ?'
+        maximum = (1 << 63) - 1
+        keys = iter(groups)
+        while batch := tuple(islice(keys, 500)):
+            marks = ','.join('?' for key in batch)
+            present = {
+                r[0] for r in db.execute(f'SELECT task_id FROM task_calls WHERE task_id IN ({marks})', batch)
+            }
+            for key in batch:
+                if key not in present and key not in had_source:
+                    row = _public_task_metadata(_merge_task(None, groups[key]))
+                    if _matches(row, filters):
+                        extra.append((row['started_at'], key, None, row))
+        # 前 cursor-len(extra) 个已索引任务必然在目标页之前，直接让 SQLite 跳过。
+        offset = max(0, cursor - len(extra))
+        count = cursor + limit - offset if limit else 0
+        candidates = extra
+        for pointer in db.execute(query, (*values, min(maximum, count), min(maximum, offset))):
+            candidates.append((pointer['started_at'], pointer['task_id'], pointer, None))
+        candidates.sort(key=lambda item: (item[0], item[1]))
+        rows = []
+        for _, key, pointer, row in candidates[cursor - offset : cursor - offset + limit]:
+            if row == 'legacy':
+                native = read_task_metadata(owner, key, owner_id=owner_id)
+                row = _public_task_metadata(_merge_task(hydrate_packed_task(owner, native), groups.get(key, [])))
+            elif pointer is not None:
+                native = validate_task_metadata(json.loads(_read_pointer(owner, pointer)), key)
+                row = _public_task_metadata(_merge_task(hydrate_packed_task(owner, native), groups.get(key, [])))
+            rows.append(row)
+        query = 'SELECT count(*) FROM task_calls WHERE partial=1' + (' AND ' + subset if excluded else '')
+        partial = unresolved_partial + db.execute(query, (values[-1],) if excluded else ()).fetchone()[0]
+        partial = max(
+            partial, sum(row.get('rounds_coverage', {}).get('status', 'complete') != 'complete' for row in rows)
+        )
+
+        return rows, partial
+
+
+def _store_rounds(owner, db, task_id, name, raw, pos, updated, now, period, max_bytes, *, source_size=None):
+    generation, first, last = _round_range(raw, pos, name)
+    pointer = _append_frame(
+        owner, db, name, raw, updated, now, period, max_bytes, pos=pos, source_size=source_size
+    )
+    _index_rounds(db, task_id, generation, pos, first, last, len(raw), pointer)
+    return pointer
+
+
+def _index_rounds(db, task_id, generation, pos, first, last, size, pointer):
+    db.execute(
+        'DELETE FROM rounds WHERE task_id=? AND generation=? AND pos>? AND pos<? AND updated_at<=?',
+        (task_id, generation, pos, pos + size, pointer[5]),
+    )
+    db.execute(
+        '''INSERT INTO rounds VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)
+        ON CONFLICT(task_id,generation,pos) DO UPDATE SET
+        (first_seq,last_seq,raw_size,segment,offset,length,sha256,original_relpath,updated_at,packed_at)=
+        (excluded.first_seq,excluded.last_seq,excluded.raw_size,excluded.segment,excluded.offset,excluded.length,
+         excluded.sha256,excluded.original_relpath,excluded.updated_at,excluded.packed_at)
+        WHERE excluded.updated_at>=rounds.updated_at''',
+        (task_id, generation, pos, first, last, size, *pointer),
+    )
+
+
+def _loose(owner, name, max_bytes, *, for_packing=False):
+    try:
+        fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
+    except FileNotFoundError:
+        return None
+    try:
+        if for_packing:
+            _lock_legacy_file(fd, exclusive=False)
+        before = _stamp(os.fstat(fd))
+        if before[2] > max_bytes:
+            raise ValueError('task metadata exceeds document byte budget')
+        raw = os.pread(fd, before[2] + 1, 0)
+        if _stamp(os.fstat(fd)) != before or len(raw) != before[2]:
+            raise OSError('TASK_PACK_SOURCE_CHANGED')
+        return raw, before
+    finally:
+        os.close(fd)
+
+
+def _source_stamp(owner, name):
+    try:
+        fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
+    except FileNotFoundError:
+        return None
+    try:
+        return _stamp(os.fstat(fd))
+    finally:
+        os.close(fd)
+
+
+def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES, owner_id=""):
+    from .task_call_inspector import _path, validate_task_metadata
+
+    _path(task_id)
+    owner = Path(owner).absolute()
+    name = task_id + '.json'
+    error = None
+    pointer = None
+    try:
+        with _pack_db(owner) as db:
+            if db is not None:
+                pointer = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
+    except (OSError, sqlite3.Error, ValueError) as exc:
+        error = exc
+    # 冷静期内旧程序可能更新原件，按版本读第一个校验成功的来源。
+    try:
+        stamp = _source_stamp(owner, name)
+    except (OSError, ValueError) as exc:
+        stamp = None
+        error = exc
+    packed_first = pointer is not None and (not stamp or pointer['updated_at'] >= stamp[3])
+    for packed in (packed_first, not packed_first):
+        try:
+            if packed:
+                if pointer is None:
+                    continue
+                raw = _read_pointer(owner, pointer)
+            else:
+                if stamp is None:
+                    continue
+                source = _loose(owner, name, max_bytes)
+                if source is None:
+                    continue
+                raw = source[0]
+            if len(raw) > max_bytes:
+                raise ValueError('task metadata exceeds document byte budget')
+            row = validate_task_metadata(json.loads(raw), task_id)
+            if owner_id and row['owner_id'] != owner_id:
+                raise ValueError('owner mismatch')
+            return row
+        except (OSError, ValueError, KeyError, TypeError, RecursionError) as exc:
+            error = exc
+    if error is not None:
+        raise error
+    return None
+
+
+def _check_segment_options(period, max_bytes):
+    if period not in ('day', 'week') or type(max_bytes) is not int or max_bytes < 0:
+        raise ValueError('TASK_PACK_OPTIONS: period must be day/week and max_bytes nonnegative')
+
+
+def _new_version(owner, db, task_id):
+    row = db.execute('SELECT updated_at FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
+    stamp = _source_stamp(owner, task_id + '.json')
+    legacy_ns = stamp[3] if stamp else 0
+    return max(time.time_ns(), legacy_ns + 1, row[0] + 1 if row else 0)
+
+
+def _round_name(task_id, generation=None):
+    return task_id + ('.rounds.' + generation if generation else '.rounds') + '.jsonl'
+
+
+def _generation_source(owner, task_id, generation, sealed=False):
+    # 冷静期内新写可先封存旧的活动代，原件依然留在原名下。
+    for name in [_round_name(task_id, generation), _round_name(task_id)] if sealed else [_round_name(task_id)]:
+        source = _loose(owner, name, _MAX_BODY)
+        if source is not None and next(_frames(source[0]))['generation'] == generation:
+            return name, source
+    raise FileNotFoundError('TASK_PACK_ROUND_GENERATION_MISSING')
+
+
+@contextmanager
+def _round_index(owner):
+    # 索引损坏时冷静期原件仍应支持详情和分页；真正缺正文由读取者报告。
+    with ExitStack() as stack:
+        try:
+            db = stack.enter_context(_pack_db(owner))
+        except (OSError, ValueError, sqlite3.Error):
+            db = None
+        yield db
+
+
+def _read_round_rows(owner, db, row, *, after=0, limit=None):
+    ref = row['_rounds']
+    task_id = row['task_id']
+    expected = after + 1
+    for part in (*ref.get('segments', ()), ref):
+        end = part.get('end_sequence', ref['count'])
+        if end <= after:
+            continue
+        generation = part['generation']
+        tail = (
+            db.execute(
+                'SELECT pos+raw_size,updated_at FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
+                (task_id, generation),
+            ).fetchone()
+            if db is not None
+            else None
+        )
+        packed_size = tail[0] if tail else 0
+        loose = None
+        if packed_size != part['stamp'][2] or part['stamp'][0]:
+            name = _round_name(task_id, generation if part is not ref else None)
+            stamp = _source_stamp(owner, name)
+            if stamp and (not tail or stamp[3] > tail[1] or packed_size < part['stamp'][2]):
+                try:
+                    _, source = _generation_source(owner, task_id, generation, part is not ref)
+                    _round_range(source[0], 0, name)
+                    if len(source[0]) >= part['stamp'][2]:
+                        loose = source[0]
+                except (OSError, ValueError):
+                    if not tail:
+                        raise
+        if loose is not None:
+            blocks = (loose,)
+        else:
+            if not tail or packed_size < part['stamp'][2]:
+                raise ValueError('TASK_PACK_ROUNDS_MISSING')
+            chunks = db.execute(
+                'SELECT * FROM rounds WHERE task_id=? AND generation=? AND last_seq>? ORDER BY last_seq,pos',
+                (task_id, generation, after),
+            )
+            blocks = (_round_chunk(owner, chunk, task_id, generation, part is not ref) for chunk in chunks)
+        for raw in blocks:
+            for frame in _frames(raw):
+                seq = frame['sequence']
+                if not seq or seq <= after:
+                    continue
+                if frame['generation'] != generation or seq != expected:
+                    raise ValueError('TASK_PACK_ROUND_SEQUENCE_CONFLICT')
+                yield frame['row']
+                expected += 1
+                if limit is not None and expected - after - 1 >= limit:
+                    return
+        if expected <= end:
+            raise ValueError('TASK_PACK_ROUNDS_MISSING')
+
+
+def _round_chunk(owner, chunk, task_id, generation, sealed):
+    try:
+        return _read_pointer(owner, chunk)
+    except (ValueError, OSError):
+        _, source = _generation_source(owner, task_id, generation, sealed)
+        piece = source[0][chunk['pos'] : chunk['pos'] + chunk['raw_size']]
+        if hashlib.sha256(piece).hexdigest() != chunk['sha256']:
+            raise ValueError('TASK_PACK_ROUND_FALLBACK_MISMATCH') from None
+        return piece
+
+
+def _legacy_cursor_position(owner, task_id, ref, saved, scope):
+    # 老游标用物理字节位置；旧投影内那一行携带原 generation 和逻辑 sequence。
+    from ..local_storage.owner_read_index import _OWNER_INDEX_MAX_PAGE_ROWS, _json
+
+    if saved['home'] != scope or saved['task'] != task_id or type(saved['source']) is not int:
+        raise ValueError('invalid task round cursor scope')
+    sources = [*ref.get('segments', ()), ref]
+    source = saved['source']
+    if not 0 <= source < len(sources):
+        raise ValueError('invalid task round cursor source')
+    if not saved['inner']:
+        return (sources[source - 1]['end_sequence'] if source else 0), ref['count']
+    locator = json.loads(base64.urlsafe_b64decode(saved['inner']))
+    idx = OwnerReadIndex(owner)
+    generation = sources[source]['generation']
+    parts = (*_LEGACY, _round_name(task_id, generation if source < len(sources) - 1 else None))
+    allowed_sources = {
+        idx._source_id('task_rounds', parts),
+        idx._source_id('task_rounds', (*_LEGACY, _round_name(task_id))),
+    }
+    sid = locator.get('source')
+    extra, args = idx._filters('task_rounds', {'since': 1})
+    binding = hashlib.sha256(_json([extra, args, False, _OWNER_INDEX_MAX_PAGE_ROWS]).encode()).hexdigest()
+    old_scope = hashlib.sha256(_json([str(owner), '']).encode()).hexdigest()
+    if (
+        locator.get('v') != 1
+        or sid not in allowed_sources
+        or locator['filter'] != binding
+        or locator['scope'] != old_scope
+        or type(locator['through']) is not int
+        or not isinstance(locator['keys'], list)
+        or len(locator['keys']) != 1
+        or type(locator['keys'][0]) is not int
+    ):
+        raise ValueError('invalid task round cursor binding')
+    with idx._database(shard=sid) as db:
+        record = db.execute(
+            'SELECT payload FROM ori_task_rounds WHERE sid=? AND generation=? AND pos=? AND stop<=?',
+            (sid, locator['generation'], locator['keys'][0], locator['through']),
+        ).fetchone()
+        if not record:
+            raise ValueError('stale task round cursor')
+        frame = json.loads(record[0])
+        _validate_frame(frame)
+        if frame['generation'] != generation:
+            raise ValueError('stale task round cursor generation')
+        through = ref['count']
+        if source == len(sources) - 1:
+            through = db.execute(
+                'SELECT sequence FROM ori_task_rounds WHERE sid=? AND generation=? AND stop<=? '
+                'ORDER BY pos DESC LIMIT 1',
+                (sid, locator['generation'], locator['through']),
+            ).fetchone()[0]
+        return frame['sequence'], through
+
+
+def packed_rounds_page(owner, task_id, *, limit=20, cursor='', metadata=None):
+    from ..local_storage.owner_read_index import _OWNER_INDEX_MAX_PAGE_ROWS, _Issue
+
+    row = metadata if metadata is not None else read_task_metadata(owner, task_id)
+    ref = row.get('_rounds', {}) if row else {}
+    if type(limit) is not int or not 0 <= limit <= _OWNER_INDEX_MAX_PAGE_ROWS:
+        raise ValueError('invalid task round page limit')
+    owner = Path(owner).absolute()
+    scope = hashlib.sha256(str(owner).encode()).hexdigest()
+    after = 0
+    total = ref.get('count', len(row.get('rounds', [])) if row else 0)
+    if cursor:
+        try:
+            if not isinstance(cursor, str) or len(cursor) > 32768:
+                raise ValueError()
+            saved = json.loads(base64.urlsafe_b64decode(cursor))
+            if set(saved) == {'source', 'inner', 'task', 'home'}:
+                after, total = _legacy_cursor_position(owner, task_id, ref, saved, scope)
+            else:
+                if (saved['owner'], saved['task'], saved['generation']) != (scope, task_id, ref.get('generation')):
+                    raise ValueError()
+                after = saved['after']
+                total = saved.get('through', total)
+            if (
+                type(after) is not int
+                or type(total) is not int
+                or not 0 <= after <= total <= ref.get('count', len((row or {}).get('rounds', [])))
+            ):
+                raise ValueError()
+        except (TypeError, ValueError, KeyError, OSError, sqlite3.Error, _Issue) as exc:
+            raise ValueError('invalid task round cursor') from exc
+    page = dict(
+        rows=[],
+        scanned=0,
+        total_count=None if ref else total,
+        scan_cursor=None,
+        next_cursor=None,
+        coverage=dict(status='complete', reason='covered', capacity_limited=bool(ref.get('capacity_limited'))),
+    )
+    if ref.get('retired'):
+        page.update(total_count=None, coverage=dict(status='partial', reason='task_rounds_retired'))
+        return page
+    limit = min(limit, total - after)
+    if limit == 0:
+        return page
+    try:
+        if not ref:
+            page['rows'] = (row or {}).get('rounds', [])[after : after + limit]
+        else:
+            with _round_index(owner) as db:
+                page['rows'] = list(_read_round_rows(owner, db, row, after=after, limit=limit))
+    except (OSError, ValueError, sqlite3.Error):
+        page.update(
+            total_count=None, coverage=dict(status='unavailable', reason='rounds_source_missing_or_invalid')
+        )
+        return page
+    page['scanned'] = len(page['rows'])
+    end = after + page['scanned']
+    if end < total and page['rows']:
+        page['next_cursor'] = base64.urlsafe_b64encode(
+            json.dumps(
+                dict(after=end, owner=scope, task=task_id, generation=ref.get('generation'), through=total)
+            ).encode()
+        ).decode()
+        page['scan_cursor'] = page['next_cursor']
+    return page
+
+
+def full_task_rounds(owner, row):
+    if not row.get('_rounds'):
+        return row.get('rounds', [])
+    with _round_index(Path(owner).absolute()) as db:
+        return list(_read_round_rows(owner, db, row))
+
+
+def hydrate_packed_task(owner, row):
+    from .task_call_inspector import _append_model_run, _sum_usage
+
+    reference = row.get('_rounds')
+    if not reference:
+        return row
+    result = dict(row)
+    result.pop('_rounds')
+    reason = 'covered'
+    if reference.get('retired'):
+        result['rounds'] = []
+        reason = 'task_rounds_retired'
+    else:
+        try:
+            result['rounds'] = full_task_rounds(owner, row)
+        except (OSError, ValueError, sqlite3.Error):
+            result.update(
+                rounds=[], rounds_coverage=dict(status='unavailable', reason='rounds_source_missing_or_invalid')
+            )
+            return result
+        result['token_usage'] = _sum_usage(result['rounds'])
+        runs = {run['run_id']: run for run in result['runs'] if run.get('run_id')}
+        for data in result['rounds']:
+            _append_model_run(result, data, runs_by_id=runs)
+        if len(result['rounds']) != reference['count']:
+            reason = 'metadata_lag'
+    result['rounds_coverage'] = dict(status='complete' if reason == 'covered' else 'partial', reason=reason)
+    return result
+
+
+def _virtual_stamp(size, updated):
+    # 物理 inode 只在旧格式展开时绑定。打包后以 generation、连续序号和逐帧摘要证明同一正文。
+    return [0, 0, size, updated, updated]
+
+
+class _RoundCapacityReached(ValueError):
+    pass
+
+
+def _add_round(owner, db, row, data, version, now, period, max_bytes):
+    from . import task_rounds
+    from .task_call_inspector import _usage
+    from .telemetry_ledger import _encode
+
+    task_id = row['task_id']
+    ref = row.get('_rounds', {})
+    if ref.get('retired'):
+        raise ValueError('TASK_PACK_ROUNDS_RETIRED')
+    total_bytes = sum(s['stamp'][2] for s in ref.get('segments', ())) + (ref['stamp'][2] if ref else 0)
+    if total_bytes >= task_rounds.TELEMETRY_TOTAL_MAX_BYTES:
+        raise _RoundCapacityReached('task round capacity_limited; existing evidence retained')
+    count = ref.get('count', 0)
+    segments = list(ref.get('segments', ()))
+    pos = ref['stamp'][2] if ref else 0
+    generation = ref.get('generation')
+    if ref and ref['stamp'][0]:
+        tail = db.execute(
+            'SELECT pos+raw_size FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
+            (task_id, generation),
+        ).fetchone()
+        archived = tail[0] if tail else 0
+        native = _source_stamp(owner, _round_name(task_id))
+        if archived < pos or native and native[2] > pos:
+            name, (original, stamp) = _generation_source(owner, task_id, generation)
+            if stamp[2] < pos or archived > pos:
+                raise ValueError('TASK_PACK_LEGACY_ROUND_CHANGED')
+            if archived < pos:
+                for offset, block in _round_blocks(original[:pos], _chunk_size(max_bytes), archived):
+                    _store_rounds(owner, db, task_id, name, block, offset, stamp[3], now, period, max_bytes)
+            if stamp[2] > pos:
+                pending = original[pos:]
+                if len(pending) > _OWNER_INDEX_MAX_ROW_BYTES:
+                    raise ValueError('TASK_PACK_LEGACY_RECOVERY_EXCEEDS_ONE_ROUND')
+                try:
+                    recovered = json.loads(pending)
+                    _validate_frame(recovered)
+                except ValueError:
+                    if pending.endswith(b'\n'):
+                        raise
+                    # 中断的旧尾巴原样留在原件里；新段从最后确认水位续写。
+                else:
+                    if recovered['generation'] != generation or recovered['sequence'] != count + 1:
+                        raise ValueError('TASK_PACK_LEGACY_RECOVERY_CONFLICT')
+                    previous = recovered['row']
+                    same_id = data.get('round_id') is not None and previous.get('round_id') == data['round_id']
+                    if same_id and previous != data:
+                        raise ValueError('TASK_PACK_LEGACY_RECOVERY_CONFLICT')
+                    ref['stamp'] = _virtual_stamp(pos, version)
+                    _add_round(owner, db, row, previous, version, now, period, max_bytes)
+                    if not same_id:
+                        _add_round(owner, db, row, data, version, now, period, max_bytes)
+                    return
+        elif archived != pos:
+            raise ValueError('TASK_PACK_ROUND_WATERMARK_CHANGED')
+    elif ref:
+        tail = db.execute(
+            'SELECT pos+raw_size,last_seq FROM rounds WHERE task_id=? AND generation=? ORDER BY pos DESC LIMIT 1',
+            (task_id, generation),
+        ).fetchone()
+        if not tail or tuple(tail) != (pos, count):
+            raise ValueError('TASK_PACK_ROUND_WATERMARK_CHANGED')
+
+    if not generation or pos >= task_rounds.TELEMETRY_VOLUME_MAX_BYTES:
+        if generation:
+            segments.append(dict(generation=generation, stamp=ref['stamp'], end_sequence=count))
+        pos = 0
+        generation = secrets.token_hex(32)
+    record = _encode(task_rounds._frame(generation, count + 1, data)).encode()
+    if len(record) > _OWNER_INDEX_MAX_ROW_BYTES:
+        raise ValueError('task round exceeds existing index row budget')
+    if not pos:
+        record = _encode(task_rounds._frame(generation, 0, None)).encode() + record
+    _store_rounds(owner, db, task_id, _round_name(task_id), record, pos, version, now, period, max_bytes)
+    row['_rounds'] = dict(
+        generation=generation, count=count + 1, stamp=_virtual_stamp(pos + len(record), version), segments=segments
+    )
+    if 'timeline' in ref or not count:
+        timeline = dict(ref.get('timeline', {}))
+        task_rounds.add_timeline_round(timeline, data)
+        row['_rounds']['timeline'] = timeline
+    usage = _usage(data.get('token_usage', data))
+    before = _usage(row.get('token_usage', {}))
+    row['token_usage'] = {key: before[key] + usage[key] for key in usage}
+    row['root_run_id'] = row.get('root_run_id') or str(data.get('root_run_id') or '')
+
+
+def _round_blocks(raw, limit, start=0):
+    while start < len(raw):
+        stop = min(len(raw), start + limit)
+        end = raw.rfind(b'\n', start, stop)
+        if end < start:
+            end = raw.find(b'\n', stop, min(len(raw), start + _OWNER_INDEX_MAX_ROW_BYTES))
+        if end < start:
+            raise ValueError('TASK_PACK_INCOMPLETE_OR_OVERSIZE_ROUND')
+        yield start, raw[start : end + 1]
+        start = end + 1
+
+
+def _replace_rounds(owner, db, row, version, now, period, max_bytes):
+    from . import task_rounds
+    from .task_call_inspector import _sum_usage
+    from .telemetry_ledger import _encode
+
+    task_id = row['task_id']
+    rows = row['rounds']
+    name = _round_name(task_id)
+    gen = secrets.token_hex(32)
+    block = bytearray(_encode(task_rounds._frame(gen, 0, None)).encode())
+    pos = total = 0
+    segments = []
+    timeline = {}
+    limit = _chunk_size(max_bytes)
+    for seq, item in enumerate(rows, 1):
+        if total + pos + len(block) >= task_rounds.TELEMETRY_TOTAL_MAX_BYTES:
+            raise ValueError('task round capacity_limited; existing evidence retained')
+        rotate = pos + len(block) >= task_rounds.TELEMETRY_VOLUME_MAX_BYTES
+        line = _encode(task_rounds._frame(gen, seq, item)).encode()
+        if len(line) > _OWNER_INDEX_MAX_ROW_BYTES:
+            raise ValueError('task round exceeds existing index row budget')
+        if block and (rotate or len(block) + len(line) > limit):
+            _store_rounds(owner, db, task_id, name, bytes(block), pos, version, now, period, max_bytes)
+            pos += len(block)
+            block.clear()
+        if rotate:
+            segments.append(dict(generation=gen, stamp=_virtual_stamp(pos, version), end_sequence=seq - 1))
+            total += pos
+            pos = 0
+            gen = secrets.token_hex(32)
+            block.extend(_encode(task_rounds._frame(gen, 0, None)).encode())
+            line = _encode(task_rounds._frame(gen, seq, item)).encode()
+        block.extend(line)
+        task_rounds.add_timeline_round(timeline, item)
+    _store_rounds(owner, db, task_id, name, bytes(block), pos, version, now, period, max_bytes)
+    row['_rounds'] = dict(
+        generation=gen,
+        count=len(rows),
+        stamp=_virtual_stamp(pos + len(block), version),
+        segments=segments,
+        timeline=timeline,
+    )
+    row.update(rounds=[], token_usage=_sum_usage(rows))
+
+
+def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, append=None):
+    from .telemetry_ledger import _encode
+
+    _check_segment_options(period, max_bytes)
+    capacity = None
+    now = time.time()
+    with _pack_db(owner, write=True) as db:
+        version = _new_version(owner, db, row['task_id'])
+        rounds = row.get('rounds', [])
+        if replace_rounds or rounds:
+            db.execute('DELETE FROM rounds WHERE task_id=?', (row['task_id'],))
+            _replace_rounds(owner, db, row, version, now, period, max_bytes)
+        if append is not None:
+            try:
+                _add_round(owner, db, row, append, version, now, period, max_bytes)
+            except _RoundCapacityReached as exc:
+                if not row.get('_rounds'):
+                    raise
+                row['_rounds']['capacity_limited'] = True
+                capacity = exc
+        _store_metadata(owner, db, row, _encode(row).encode(), version, now, period, max_bytes)
+    if capacity is not None:
+        raise capacity
+    return row
+
+
+def _record_error(result, name, error):
+    result['skipped'] += 1
+    if len(result['errors']) < 16:
+        reason = str(error).partition(':')[0]
+        result['errors'].append(
+            dict(name=name, reason=reason if re.fullmatch('TASK_PACK_[A-Z_]+', reason) else type(error).__name__)
+        )
+
+
+def _check_legacy_owner(owner, row):
+    for base in owner.parents:
+        if base.name == 'owners':
+            relative = owner.relative_to(base)
+            if relative.parts[0] in ('providers', 'local') and row['owner_id'] != relative.as_posix():
+                raise ValueError('TASK_PACK_SOURCE_OWNER_MISMATCH')
+            return
+
+
+def _pack_legacy(owner, db, name, now, period, max_bytes):
+    from .task_call_inspector import validate_task_metadata
+    from .telemetry_ledger import _encode
+
+    task_id, kind = _name_kind(name)
+    prior = db.execute('SELECT stamp FROM legacy WHERE name=?', (name,)).fetchone()
+    if prior and prior[0] == _encode(_source_stamp(owner, name)):
+        return 'retained'
+    source = _loose(
+        owner, name, _MAX_BODY if kind == 'rounds' else _OWNER_INDEX_MAX_DOCUMENT_BYTES, for_packing=True
+    )
+    if source is None:
+        return 'missing'
+    raw, stamp = source
+    key = _encode(stamp)
+    if kind == 'meta':
+        row = validate_task_metadata(json.loads(raw), task_id)
+        _check_legacy_owner(owner, row)
+        pointer = _store_metadata(owner, db, row, raw, stamp[3], now, period, max_bytes)
+    else:
+        pointer = _store_rounds(
+            owner, db, task_id, name, raw, 0, stamp[3], now, period, max_bytes, source_size=len(raw)
+        )
+        _refresh_round_coverage(owner, db, task_id)
+    _drop_receipt(db, name)
+    db.execute('INSERT OR REPLACE INTO legacy VALUES (?,?,?,?,?,?,?,?,?)', (name, key, *pointer))
+    return 'packed'
+
+
+def _lock_legacy_file(fd, *, exclusive):
+    try:
+        import fcntl
+    except ImportError:
+        import msvcrt
+
+        os.lseek(fd, 0, os.SEEK_SET)
+        msvcrt.locking(fd, msvcrt.LK_NBLCK if exclusive else msvcrt.LK_NBRLCK, 1)
+        return
+    fcntl.flock(fd, (fcntl.LOCK_EX if exclusive else fcntl.LOCK_SH) | fcntl.LOCK_NB)
+
+
+def _remove_covered(owner, db, receipt):
+    from .telemetry_ledger import _encode
+
+    name = receipt['name']
+    archived = _read_pointer(owner, receipt)
+    try:
+        fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
+    except FileNotFoundError:
+        _drop_receipt(db, name)
+        return 'missing'
+    try:
+        # 原 owner 写锁阻止旧版原子替换，叶锁保护持有该文件的协作读写者。
+        _lock_legacy_file(fd, exclusive=True)
+        stamp = _stamp(os.fstat(fd))
+        if _encode(stamp) != receipt['stamp'] or len(archived) != stamp[2]:
+            return 'changed'
+        raw = os.pread(fd, stamp[2] + 1, 0)
+        if raw != archived or _stamp(os.fstat(fd)) != stamp:
+            return 'changed'
+        directory = open_directory_beneath(owner, _LEGACY)
+        try:
+            if _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) != stamp:
+                return 'changed'
+            os.unlink(name, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        _drop_receipt(db, name)
+        return 'unlinked'
+    finally:
+        os.close(fd)
+
+
+def _advance_legacy(owner, db, now, grace, period, max_bytes):
+    result = _slice_receipt()
+    saved = db.execute("SELECT value FROM progress WHERE key='legacy'").fetchone()
+    state = json.loads(saved[0]) if saved else {}
+    if state.get('phase') == 'unlink':
+        receipt = db.execute(
+            'SELECT * FROM legacy WHERE name>? AND packed_at<=? ORDER BY name LIMIT 1',
+            (state.get('after', ''), now - grace),
+        ).fetchone()
+        if receipt is None:
+            db.execute("DELETE FROM progress WHERE key='legacy'")
+            result['complete'] = True
+            return result
+        name = receipt['name']
+        outcome = None
+        try:
+            outcome = _purge_legacy(owner, db, receipt, state)
+            result[outcome] += 1
+        except (ValueError, OSError, KeyError, TypeError) as exc:
+            _record_error(result, name, exc)
+        if outcome != 'partial':
+            state.pop('verify_pos', None)
+            state['after'] = name
+    else:
+        if 'file' in state:
+            names = [state['file']['name']]
+        else:
+            names, scan, done = directory_page(owner, _LEGACY, state.get('scan', {}), 1)
+            state = {'scan': scan, 'directory_done': done}
+        if names and (_META.fullmatch(names[0]) or _ROUNDS.fullmatch(names[0])):
+            name = names[0]
+            db.execute('SAVEPOINT candidate')
+            try:
+                result[_stage_legacy(owner, db, name, state, now, period, max_bytes)] += 1
+            except (ValueError, OSError, KeyError, TypeError, OverflowError) as exc:
+                db.execute('ROLLBACK TO candidate')
+                state.pop('file', None)
+                db.execute(
+                    'DELETE FROM pieces WHERE name=? AND NOT EXISTS (SELECT 1 FROM legacy WHERE name=?)',
+                    (name, name),
+                )
+                _record_error(result, name, exc)
+            finally:
+                db.execute('RELEASE candidate')
+        if state.get('directory_done') and 'file' not in state:
+            state = {'phase': 'unlink'}
+    db.execute("INSERT OR REPLACE INTO progress VALUES ('legacy',?)", (json.dumps(state),))
+    result['scanned'] = 1
+    return result
+
+
+def _merge_slice(result, entry):
+    for field in ('scanned', 'packed', 'unlinked', 'retained', 'missing', 'changed', 'partial', 'skipped'):
+        result[field] += entry[field]
+    result['errors'].extend(entry['errors'][: 16 - len(result['errors'])])
+    result['complete'] = entry['complete']
+
+
+def _slice_options(now, grace, period, max_bytes, max_entries, max_ms):
+    _check_segment_options(period, max_bytes)
+    if (
+        now is not None
+        and not math.isfinite(now)
+        or not math.isfinite(grace)
+        or grace < 0
+        or type(max_entries) is not int
+        or max_entries < 0
+        or type(max_ms) is not int
+        or max_ms < 0
+    ):
+        raise ValueError('TASK_PACK_INVALID_SLICE_BUDGET')
+
+
+def _compact_legacy_slice(
+    owner_home: Path,
+    *,
+    max_entries=128,
+    max_ms=75,
+    period='day',
+    max_bytes=SEGMENT_BYTES,
+    unlink_grace_seconds=GRACE_SECONDS,
+    now=None,
+    deadline=None,
+):
+    """每笔事务只处理一个原件或字节片段，事务提交后才上报进度。"""
+    _slice_options(now, unlink_grace_seconds, period, max_bytes, max_entries, max_ms)
+    current = time.time() if now is None else now
+    owner = Path(owner_home).absolute()
+    if deadline is None:
+        deadline = time.monotonic() + max_ms / 1000
+    result = _slice_receipt()
+    if not max_entries or time.monotonic() >= deadline:
+        return result
+    if not owner.joinpath(*_LEGACY).is_dir():
+        result['complete'] = True
+        return result
+
+    def check_deadline():
+        if time.monotonic() >= deadline:
+            raise TimeoutError('TASK_PACK_SLICE_DEADLINE')
+
+    reserve = min(0.020, max_ms / 4000)
+    for _ in range(max_entries):
+        try:
+            if result['scanned'] and time.monotonic() + reserve >= deadline:
+                break
+            with locked_private_directory(
+                owner, relative_parts=PARTS, lock_name='.telemetry.lock', wait_check=check_deadline
+            ):
+                with _pack_db(owner, write=True, timeout=max(0, deadline - time.monotonic())) as db:
+                    check_deadline()
+                    entry = _advance_legacy(owner, db, current, unlink_grace_seconds, period, max_bytes)
+            _merge_slice(result, entry)
+            if result['complete']:
+                break
+        except TimeoutError:
+            break
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            _record_error(result, 'task_calls.sqlite3', exc)
+            break
+    return result
+
+
+def _slice_receipt():
+    return dict(
+        scanned=0,
+        packed=0,
+        unlinked=0,
+        retained=0,
+        missing=0,
+        changed=0,
+        partial=0,
+        skipped=0,
+        errors=[],
+        complete=False,
+        pending=False,
+    )
+
+
+# 刷盘与 SQLite 的 COMMIT 不能中断。独立后台入口只交给线程一个已准入的原件，
+# 到时返回 pending；下一拍收取已提交回执。管理通道的同步授权回调始终在原线程执行。
+class _SliceWorkers:
+    def __init__(self):
+        self.lock = threading.Lock()
+        self.pool = ThreadPoolExecutor(max_workers=4, thread_name_prefix='task-call-pack')
+        self.pending = {}
+
+    def acquire(self, owner, options, operation):
+        with self.lock:
+            if owner in self.pending:
+                return self.pending[owner]
+            if sum(not f.done() for _, f in self.pending.values()) >= 4:
+                return None
+            if len(self.pending) >= 128:
+                oldest = next(key for key, (_, f) in self.pending.items() if f.done())
+                del self.pending[oldest]
+            item = options, self.pool.submit(operation)
+            self.pending[owner] = item
+            return item
+
+    def consume(self, owner, item):
+        with self.lock:
+            if self.pending.get(owner) is not item:
+                return False
+            del self.pending[owner]
+            return True
+
+
+_slice_workers = _SliceWorkers()
+
+
+def _reset_slice_workers():
+    global _slice_workers
+    _slice_workers = _SliceWorkers()
+
+
+if hasattr(os, 'register_at_fork'):
+    os.register_at_fork(after_in_child=_reset_slice_workers)
+
+
+def compact_legacy_task_calls_slice(
+    owner_home: Path,
+    *,
+    max_entries: int = 128,
+    max_ms: int = 75,
+    period: str = 'day',
+    max_bytes: int = 50 * 1024 * 1024,
+    unlink_grace_seconds: float = 7 * 86400,
+    now: float | None = None,
+) -> dict:
+    """有界推进普通后台迁移；只报告已耐久提交的计数。pending 表示上拍的单项 I/O 尚在途。"""
+    _slice_options(now, unlink_grace_seconds, period, max_bytes, max_entries, max_ms)
+    result = _slice_receipt()
+    owner = Path(owner_home).absolute()
+    options = period, max_bytes, unlink_grace_seconds, now
+    deadline = time.monotonic() + max_ms / 1000
+    # 共享磁盘繁忙时，I/O 完成与线程重新获调度可能相隔数十毫秒。
+    # 调用线程提早返回，已准入的单项仍使用原始截止时间。
+    until = deadline - min(0.050, 0.6 * max_ms / 1000)
+    operation = partial(
+        _compact_legacy_slice,
+        owner,
+        max_entries=1,
+        max_ms=max_ms,
+        period=period,
+        max_bytes=max_bytes,
+        unlink_grace_seconds=unlink_grace_seconds,
+        now=now,
+        deadline=deadline,
+    )
+    while result['scanned'] < max_entries and time.monotonic() < until:
+        item = _slice_workers.acquire(owner, options, operation)
+        if item is None:
+            result['pending'] = True
+            break
+        issued, future = item
+        try:
+            entry = future.result(timeout=max(0, until - time.monotonic()))
+        except TimeoutError:
+            result['pending'] = True
+            break
+        except BaseException:
+            _slice_workers.consume(owner, item)
+            raise
+        if not _slice_workers.consume(owner, item):
+            continue
+        _merge_slice(result, entry)
+        result['complete'] = result['complete'] and issued == options
+        if result['complete'] or not entry['scanned']:
+            break
+    return result
+
+
+def _catalog_segments(owner, db, since):
+    """离线由段自身重建临时定位表，生产索引缺失时也可展开。"""
+    from .task_call_inspector import validate_task_metadata
+
+    try:
+        names = list_names_beneath(owner, _SEGMENTS)
+    except FileNotFoundError:
+        return
+    # 在线索引存在时尊重其已提交字节边界。单独复制的封段同样可独立展开。
+    bounds = None
+    try:
+        with _pack_db(owner) as live:
+            if live is not None:
+                bounds = dict(live.execute('SELECT name,size FROM segments'))
+    except (OSError, sqlite3.Error, ValueError):
+        pass
+    if bounds is not None and any(name not in names for name in bounds):
+        raise ValueError('TASK_PACK_ROLLBACK_SEGMENT_MISSING')
+    for name in sorted(bounds if bounds is not None else (n for n in names if _SEGMENT.fullmatch(n))):
+        if not _SEGMENT.fullmatch(name):
+            raise ValueError('TASK_PACK_INVALID_OFFSET')
+        fd = open_readonly_file_beneath(owner, (*_SEGMENTS, name))
+        with os.fdopen(fd, 'rb') as stream:
+            size = os.fstat(fd).st_size
+            end = size if bounds is None else bounds[name]
+            if not 0 <= end <= size:
+                raise ValueError('TASK_PACK_SEGMENT_TRUNCATED')
+            while stream.tell() < end:
+                start = stream.tell()
+                line = stream.readline(_MAX_FRAME + 1)
+                if stream.tell() > end:
+                    raise ValueError('TASK_PACK_INCOMPLETE_FRAME')
+                frame, raw = _decode_frame(line)
+                leaf = frame['original_relpath'][len(_BASE) :]
+                task_id, kind = _name_kind(leaf)
+                if since is None or frame['packed_at'] >= since:
+                    db.execute('INSERT OR IGNORE INTO selected VALUES (?)', (task_id,))
+                ptr = (
+                    name,
+                    start,
+                    len(line),
+                    frame['sha256'],
+                    frame['original_relpath'],
+                    frame['updated_at'],
+                    frame['packed_at'],
+                )
+                if kind == 'meta':
+                    row = validate_task_metadata(json.loads(raw), task_id)
+                    _check_legacy_owner(owner, row)
+                    _index_metadata(db, row, ptr)
+                else:
+                    gen, first, last = _round_range(raw, frame['pos'], leaf)
+                    _index_rounds(db, task_id, gen, frame['pos'], first, last, len(raw), ptr)
+                    if 'source_size' in frame:
+                        size = frame['source_size']
+                        if type(size) is not int or not 0 < size <= _MAX_BODY:
+                            raise ValueError('TASK_PACK_INVALID_ROUND_SIZE')
+                        db.execute(
+                            'INSERT INTO originals VALUES (?,?,?,?) ON CONFLICT(task_id,generation) DO UPDATE SET '
+                            'size=excluded.size,updated=excluded.updated WHERE excluded.updated>=originals.updated',
+                            (task_id, gen, size, frame['updated_at']),
+                        )
+
+
+def _round_image(owner, db, task_id, gen, size):
+    pos = 0
+    for chunk in db.execute('SELECT * FROM rounds WHERE task_id=? AND generation=? ORDER BY pos', (task_id, gen)):
+        if size is not None and pos == size:
+            break
+        if chunk['pos'] != pos:
+            raise ValueError('TASK_PACK_ROLLBACK_GAP')
+        raw = _read_pointer(owner, chunk)
+        pos += len(raw)
+        yield raw
+
+
+def _install_image(owner, name, chunks, updated, expected_size=None):
+    from ..common.nofollow_fs import write_chunks_atomic_beneath
+
+    expected = hashlib.sha256()
+    size = 0
+    for data in chunks():
+        size += len(data)
+        expected.update(data)
+    if expected_size is not None and size != expected_size:
+        raise ValueError('TASK_PACK_ROLLBACK_ROUND_WATERMARK')
+    parts = (*_LEGACY, name)
+    try:
+        fd = open_readonly_file_beneath(owner, parts)
+    except FileNotFoundError:
+        pass
+    else:
+        with os.fdopen(fd, 'rb') as stream:
+            info = os.fstat(fd)
+            if hashlib.file_digest(stream, 'sha256').digest() == expected.digest():
+                return 'unchanged'
+            if info.st_mtime_ns > updated:
+                return 'conflicts'
+    write_chunks_atomic_beneath(owner, parts, chunks())
+    return 'restored'
+
+
+def _logical_metadata(row):
+    ref = row.get('_rounds')
+    if not ref:
+        return row
+
+    def unbind(item):
+        return {**item, 'stamp': item['stamp'][2]}
+
+    normalized = unbind(ref)
+    if 'segments' in ref:
+        normalized['segments'] = [unbind(item) for item in ref['segments']]
+    return {**row, '_rounds': normalized}
+
+
+def _bind_stamps(raw, ref):
+    """保留旧 JSON 的缩进、键序、转义和编码，只替换物理定位数组中变化的整数。"""
+    import codecs
+
+    encoding = json.detect_encoding(raw)
+    prefix = b''
+    for bom, codec in (
+        (codecs.BOM_UTF32_BE, 'utf-32-be'),
+        (codecs.BOM_UTF32_LE, 'utf-32-le'),
+        (codecs.BOM_UTF16_BE, 'utf-16-be'),
+        (codecs.BOM_UTF16_LE, 'utf-16-le'),
+        (codecs.BOM_UTF8, 'utf-8'),
+    ):
+        if raw.startswith(bom):
+            prefix, encoding = bom, codec
+            break
+    source = raw[len(prefix) :].decode(encoding)
+    decode = json.JSONDecoder().raw_decode
+    whitespace = re.compile(r'\s*')
+
+    def skip(i):
+        return whitespace.match(source, i).end()
+
+    def items(start):
+        obj = source[start] == '{'
+        i = skip(start + 1)
+        while source[i] not in '}]':
+            key = None
+            if obj:
+                key, after = decode(source, i)
+                i = skip(skip(after) + 1)
+            value, end = decode(source, i)
+            yield key, value, i, end
+            i = skip(end)
+            if source[i] != ',':
+                break
+            i = skip(i + 1)
+
+    def field(start, key):
+        return next(pos for name, _, pos, _ in items(start) if name == key)
+
+    root = field(skip(0), '_rounds')
+    references = [(root, ref)]
+    if ref.get('segments'):
+        elements = items(field(root, 'segments'))
+        references.extend((element[2], part) for element, part in zip(elements, ref['segments'], strict=True))
+    edits = []
+    for obj, part in references:
+        fields = items(field(obj, 'stamp'))
+        edits.extend(
+            (start, end, str(new))
+            for (_, old, start, end), new in zip(fields, part['stamp'], strict=True)
+            if old != new
+        )
+    # 从原字串取片段，避免按整数次数复制整个大头。
+    pieces, previous = [], 0
+    for start, end, value in sorted(edits):
+        pieces.extend((source[previous:start], value))
+        previous = end
+    pieces.append(source[previous:])
+    return prefix + ''.join(pieces).encode(encoding)
+
+
+def _unpack_task(owner, db, task_id, result):
+    from .task_rounds import _snapshot
+
+    record = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
+    raw = _read_pointer(owner, record) if record else None
+    row = json.loads(raw) if raw is not None else {}
+    ref = row.get('_rounds', {})
+    loose = _loose(owner, task_id + '.json', _OWNER_INDEX_MAX_DOCUMENT_BYTES)
+    if loose and raw is not None and loose[0] != raw and loose[1][3] > record['updated_at']:
+        try:
+            existing = json.loads(loose[0])
+            if _logical_metadata(existing) != _logical_metadata(row):
+                result['conflicts'] += 1
+                return
+        except (ValueError, KeyError, TypeError):
+            result['conflicts'] += 1
+            return
+    gens = {entry['generation']: (entry, True) for entry in ref.get('segments', ())}
+    if 'generation' in ref:
+        gens[ref['generation']] = (ref, False)
+    rebound = False
+    for group in db.execute(
+        '''SELECT generation,max(updated_at) AS updated,original_relpath FROM rounds
+                                WHERE task_id=? GROUP BY generation ORDER BY updated''',
+        (task_id,),
+    ):
+        gen, updated, original = group
+        entry, sealed = gens.get(gen, (None, None))
+        if ref.get('retired') or entry is None and record:
+            continue  # 已被显式替换的旧代不能覆盖当前活动卷。
+        name = _round_name(task_id, gen if sealed else None) if entry is not None else original[len(_BASE) :]
+        size = entry['stamp'][2] if entry is not None else None
+        if record is None:
+            original_size = db.execute(
+                'SELECT size FROM originals WHERE task_id=? AND generation=?', (task_id, gen)
+            ).fetchone()
+            if original_size is None:
+                continue
+            size = original_size[0]
+        state = _install_image(owner, name, partial(_round_image, owner, db, task_id, gen, size), updated, size)
+        result[state] += 1
+        if state == 'conflicts':
+            return
+        if entry is not None and not ref.get('retired'):
+            actual, stamp = _snapshot(owner, task_id, (*_LEGACY, name))
+            if actual != gen or stamp[2] != entry['stamp'][2]:
+                raise ValueError('TASK_PACK_ROLLBACK_ROUND_WATERMARK')
+            rebound |= stamp != entry['stamp']
+            entry['stamp'] = stamp
+    if raw is None:
+        return
+    # 迁移中仍在散目录的关联代也要核实，不能发布指向缺失轮次的旧版头。
+    if not ref.get('retired'):
+        for gen, (entry, sealed) in gens.items():
+            actual, stamp = _snapshot(owner, task_id, (*_LEGACY, _round_name(task_id, gen if sealed else None)))
+            if actual != gen or stamp[2] != entry['stamp'][2]:
+                raise ValueError('TASK_PACK_ROLLBACK_ROUND_WATERMARK')
+            rebound |= stamp != entry['stamp']
+            entry['stamp'] = stamp
+    name = task_id + '.json'
+    target = _bind_stamps(raw, ref) if rebound else raw
+    # 只改物理绑定的旧头也是同一原件，允许原位校准。其余较新的旧版写入保留。
+    updated = record['updated_at']
+    if loose is not None and loose[1][3] > updated:
+        updated = max(updated, loose[1][3])
+    state = _install_image(owner, name, lambda: (target,), updated)
+    result[state] += 1
+    result['rebound'] += int(rebound and state == 'restored')
+
+
+def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None) -> dict:
+    """停写后按原路径展开。时间筛选任务，关联的早期轮次一并恢复。"""
+    owner = Path(owner_home).absolute()
+    if since_ts is not None and not math.isfinite(since_ts):
+        raise ValueError('TASK_PACK_INVALID_SINCE')
+    result = dict(restored=0, unchanged=0, conflicts=0, skipped=0, rebound=0, errors=[], complete=False)
+    with closing(sqlite3.connect('')) as db:
+        db.row_factory = sqlite3.Row
+        db.execute('PRAGMA auto_vacuum=INCREMENTAL')
+        db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
+        db.executescript(_SCHEMA)
+        db.execute(
+            'CREATE TABLE originals(task_id,generation,size,updated,PRIMARY KEY(task_id,generation)) WITHOUT ROWID'
+        )
+        db.execute('CREATE TABLE selected(task_id TEXT PRIMARY KEY) WITHOUT ROWID')
+        try:
+            _catalog_segments(owner, db, since_ts)
+        except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
+            _record_error(result, 'task_calls_segments', error)
+            return result
+        tasks = db.execute('SELECT task_id FROM selected')
+
+        for (task_id,) in tasks:
+            try:
+                with _lock(owner):
+                    _unpack_task(owner, db, task_id, result)
+            except (OSError, ValueError, KeyError, TypeError) as error:
+                _record_error(result, task_id, error)
+    result['complete'] = not (result['conflicts'] or result['skipped'])
+    return result
+
+
+def _maintain_packed(request, owner, policy, result):
+    """在原留存裁决下结清一项轮次责任，再按段回收没有活动定位的过期字节。"""
+    cursor = result['cursor']
+    cut = request.now - policy.audit_days * 86400
+    with _pack_db(owner) as db:
+        entry = (
+            None
+            if db is None or not policy.audit_days
+            else db.execute(
+                '''SELECT * FROM task_calls
+            WHERE task_id>? AND status IN ('succeeded','failed','cancelled') AND ended_at<?
+            ORDER BY task_id LIMIT 1''',
+                (cursor.get('after_task', ''), cut),
+            ).fetchone()
+        )
+    if entry is not None:
+        task_id = entry['task_id']
+        cursor['after_task'] = task_id
+        result['items'] = 1
+        try:
+            row = json.loads(_read_pointer(owner, entry))
+        except (OSError, ValueError, KeyError, TypeError) as exc:
+            result.update(protected=1, deferred_reason='task_telemetry_source_' + type(exc).__name__)
+            return result
+        ref = row.get('_rounds')
+        retire_rounds = bool(ref and not ref.get('retired'))
+        if (
+            task_id in policy.legal_hold_task_ids
+            or (not retire_rounds and entry['packed_at'] >= cut)
+            or not _canonical_terminal(request.home, row)
+        ):
+            result['protected'] += 1
+            return result
+
+        def retire_body():
+            from .telemetry_ledger import _encode
+
+            with _lock(owner), _pack_db(owner, write=True) as db:
+                current_policy, _ = _policy(request.home)
+                current = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
+                if (
+                    not current
+                    or current['sha256'] != entry['sha256']
+                    or current_policy != policy
+                    or owner.joinpath(*_LEGACY, task_id + '.json').exists()
+                    or db.execute(
+                        'SELECT 1 FROM legacy WHERE original_relpath=?', (_BASE + _round_name(task_id),)
+                    ).fetchone()
+                ):
+                    return
+                if not _canonical_terminal(request.home, row):
+                    return
+                if retire_rounds:
+                    row['_rounds']['retired'] = True
+                version = _new_version(owner, db, task_id)
+                _store_metadata(
+                    owner,
+                    db,
+                    row,
+                    _encode(row).encode(),
+                    version,
+                    request.now,
+                    getattr(request.config, 'cold_segment_period', 'day'),
+                    getattr(request.config, 'cold_segment_max_bytes', SEGMENT_BYTES),
+                )
+                if retire_rounds:
+                    db.execute('DELETE FROM rounds WHERE task_id=?', (task_id,))
+                    result['deleted_items'] += 1
+
+        request.run_write(retire_body)
+        return result
+    cursor.update(phase='segments', scan={})
+    cursor.pop('after_task', None)
+    return result
+
+
+def _retire_segment(request, owner, policy, result):
+    cursor = result['cursor']
+    if not policy.audit_days or policy.legal_hold_task_ids:
+        cursor.update(phase='tasks', scan={})
+        return result
+    with _pack_db(owner) as db:
+        segment = (
+            None
+            if db is None
+            else db.execute(
+                'SELECT name FROM segments WHERE name>? AND packed_at<? ORDER BY name LIMIT 1',
+                (cursor.get('after_segment', ''), request.now - policy.audit_days * 86400),
+            ).fetchone()
+        )
+    if segment is None:
+        cursor.pop('after_segment', None)
+        cursor.update(phase='tasks', scan={})
+        return result
+    name = segment[0]
+    cursor['after_segment'] = name
+    result['items'] = 1
+
+    def retire():
+        with _lock(owner), _pack_db(owner, write=True) as db:
+            current, _ = _policy(request.home)
+            if current != policy or not _SEGMENT.fullmatch(name):
+                return
+            eligible = db.execute(
+                'SELECT 1 FROM segments WHERE name=? AND packed_at<?',
+                (name, request.now - policy.audit_days * 86400),
+            ).fetchone()
+            if eligible is None:
+                return
+            if any(
+                db.execute(f'SELECT 1 FROM {table} WHERE segment=? LIMIT 1', (name,)).fetchone()
+                for table in ('task_calls', 'rounds', 'legacy', 'pieces')
+            ):
+                return
+            try:
+                unlink_file_beneath(owner, (*_SEGMENTS, name))
+            except FileNotFoundError:
+                pass
+            db.execute('DELETE FROM segments WHERE name=?', (name,))
+            db.execute('PRAGMA incremental_vacuum(8)')
+            result['deleted_items'] += 1
+
+    request.run_write(retire)
+    return result
+
+
+# 每片只校验一小段完整 JSONL 行。大的单行仍受领域既有的 1 MiB 上限约束。
+_ROUND_COPY_BYTES = 64 * 1024
+
+
+def _chunk_size(max_bytes):
+    return min(_ROUND_COPY_BYTES, max(1, (max_bytes - 512) * 3 // 4)) if max_bytes else _ROUND_COPY_BYTES
+
+
+def _stage_legacy(owner, db, name, state, now, period, max_bytes):
+    from .telemetry_ledger import _encode
+
+    task_id, kind = _name_kind(name)
+    if kind == 'meta':
+        return _pack_legacy(owner, db, name, now, period, max_bytes)
+    try:
+        fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
+    except FileNotFoundError:
+        state.pop('file', None)
+        return 'missing'
+    try:
+        _lock_legacy_file(fd, exclusive=False)
+        stamp = _stamp(os.fstat(fd))
+        chunk_size = _chunk_size(max_bytes)
+        if stamp[2] <= chunk_size:
+            state.pop('file', None)
+            return _pack_legacy(owner, db, name, now, period, max_bytes)
+        if stamp[2] > _MAX_BODY:
+            raise ValueError('TASK_PACK_LEGACY_VOLUME_TOO_LARGE')
+        encoded = _encode(stamp)
+        part = state.get('file')
+        if part is None or part['stamp'] != encoded:
+            prior = db.execute('SELECT stamp FROM legacy WHERE name=?', (name,)).fetchone()
+            if prior and prior[0] == encoded:
+                state.pop('file', None)
+                return 'retained'
+            db.execute('DELETE FROM pieces WHERE name=?', (name,))
+            db.execute('DELETE FROM verified WHERE name=?', (name,))
+            db.execute('DELETE FROM legacy WHERE name=?', (name,))
+            part = dict(name=name, pos=0, stamp=encoded)
+        pos = part['pos']
+        raw = os.pread(fd, chunk_size, pos)
+        if b'\n' not in raw:
+            raw = os.pread(fd, _OWNER_INDEX_MAX_ROW_BYTES + 1, pos)
+            end = raw.find(b'\n')
+        else:
+            end = raw.rfind(b'\n')
+        if end < 0:
+            raise ValueError('TASK_PACK_INCOMPLETE_OR_OVERSIZE_ROUND')
+        raw = raw[: end + 1]
+        gen, first, last = _round_range(raw, pos, name)
+        if pos and (part['generation'] != gen or part['last'] and first != part['last'] + 1):
+            raise ValueError('TASK_PACK_LEGACY_SEQUENCE_CONFLICT')
+        if _stamp(os.fstat(fd)) != stamp:
+            raise OSError('TASK_PACK_SOURCE_CHANGED')
+        pointer = _append_frame(
+            owner, db, name, raw, stamp[3], now, period, max_bytes, pos=pos, source_size=stamp[2]
+        )
+        db.execute(
+            'INSERT INTO pieces VALUES (?,?,?,?,?,?,?,?,?,?,?,?,?)',
+            (name, pos, len(raw), gen, first, last, *pointer),
+        )
+        part.update(generation=gen, last=last, pos=pos + len(raw))
+        if part['pos'] < stamp[2]:
+            state['file'] = part
+            return 'partial'
+        # 同个稳定原件的全部片段一次发表。未完成与损坏的中间片不能取得删除权限。
+        with os.fdopen(fd, 'rb', closefd=False) as stream:
+            source_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
+        if _stamp(os.fstat(fd)) != stamp:
+            raise OSError('TASK_PACK_SOURCE_CHANGED')
+        db.execute(
+            'DELETE FROM rounds WHERE task_id=? AND generation=? AND pos<? AND updated_at<=?',
+            (task_id, gen, stamp[2], stamp[3]),
+        )
+        for piece in db.execute('SELECT * FROM pieces WHERE name=? ORDER BY pos', (name,)):
+            ptr = tuple(piece[k] for k in _POINTER.split(','))
+            _index_rounds(
+                db, task_id, gen, piece['pos'], piece['first_seq'], piece['last_seq'], piece['raw_size'], ptr
+            )
+        db.execute(
+            'INSERT OR REPLACE INTO legacy VALUES (?,?,?,?,?,?,?,?,?)',
+            (name, encoded, pointer[0], 0, 0, source_digest, pointer[4], stamp[3], now),
+        )
+        _refresh_round_coverage(owner, db, task_id)
+        state.pop('file', None)
+        return 'packed'
+    finally:
+        os.close(fd)
+
+
+def _segment_stamp(owner, segment):
+    fd = open_readonly_file_beneath(owner, (*_SEGMENTS, segment))
+    try:
+        return json.dumps(_stamp(os.fstat(fd)))
+    finally:
+        os.close(fd)
+
+
+def _purge_legacy(owner, db, receipt, state):
+    from .telemetry_ledger import _encode
+
+    name = receipt['name']
+    task_id, _ = _name_kind(name)
+    if db.execute("SELECT 1 FROM task_calls WHERE task_id=? AND status='running'", (task_id,)).fetchone():
+        return 'retained'
+    if receipt['length']:
+        return _remove_covered(owner, db, receipt)
+    pos = state.get('verify_pos', 0)
+    if pos == 0:
+        db.execute('DELETE FROM verified WHERE name=?', (name,))
+    try:
+        fd = open_readonly_file_beneath(owner, (*_LEGACY, name))
+    except FileNotFoundError:
+        _drop_receipt(db, name)
+        return 'missing'
+    try:
+        _lock_legacy_file(fd, exclusive=True)
+        stamp = _stamp(os.fstat(fd))
+        if _encode(stamp) != receipt['stamp']:
+            return 'changed'
+        piece = db.execute('SELECT * FROM pieces WHERE name=? AND pos=?', (name, pos)).fetchone()
+        if piece is None:
+            raise ValueError('TASK_PACK_MISSING_ROUND_PIECE')
+        before = _segment_stamp(owner, piece['segment'])
+        raw = _read_pointer(owner, piece)
+        if (
+            os.pread(fd, piece['raw_size'], pos) != raw
+            or _stamp(os.fstat(fd)) != stamp
+            or _segment_stamp(owner, piece['segment']) != before
+        ):
+            raise ValueError('TASK_PACK_ROUND_PIECE_CHANGED')
+        saved = db.execute(
+            'SELECT stamp FROM verified WHERE name=? AND segment=?', (name, piece['segment'])
+        ).fetchone()
+        if saved and saved[0] != before:
+            return 'changed'
+        db.execute('INSERT OR REPLACE INTO verified VALUES (?,?,?)', (name, piece['segment'], before))
+        if pos + len(raw) < stamp[2]:
+            state['verify_pos'] = pos + len(raw)
+            return 'partial'
+        if pos + len(raw) != stamp[2]:
+            raise ValueError('TASK_PACK_ROUND_LENGTH_CONFLICT')
+        for segment, proof in db.execute('SELECT segment,stamp FROM verified WHERE name=?', (name,)):
+            if _segment_stamp(owner, segment) != proof:
+                return 'changed'
+        directory = open_directory_beneath(owner, _LEGACY)
+        try:
+            if _stamp(os.stat(name, dir_fd=directory, follow_symlinks=False)) != stamp:
+                return 'changed'
+            os.unlink(name, dir_fd=directory)
+            os.fsync(directory)
+        finally:
+            os.close(directory)
+        _drop_receipt(db, name)
+        return 'unlinked'
+    finally:
+        os.close(fd)
+
+
+def _drop_receipt(db, name):
+    for table in ('legacy', 'pieces', 'verified'):
+        db.execute(f'DELETE FROM {table} WHERE name=?', (name,))
