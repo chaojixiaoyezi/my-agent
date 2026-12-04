@@ -563,3 +563,34 @@ def test_scheduler_notification_retry_never_reexecutes_script(case, monkeypatch,
     rows, errors = repo.history(job_id=job['job_id'])
     assert not errors and len(rows) == 1 and rows[0]['status'] == 'done', rows
     assert rows[0]['model_call_count'] == 0
+
+
+def test_distinct_pinned_scripts_reach_real_tool_execution_concurrently(case, monkeypatch):
+    from concurrent.futures import ThreadPoolExecutor
+
+    case.store.save_script(
+        AssetDescriptor(id="binding-second", kind="script", name="独立调度"),
+        SOURCE.replace('"version": 1', '"version": 2'),
+    )
+    second_target = {**case.target, "asset_id": "binding-second"}
+    first_started, second_started, release = Event(), Event(), Event()
+    runner = ScriptRunner.run_script
+
+    def hold_while_operation_is_claimed(instance, script_id, inputs=None, **options):
+        (first_started if script_id == "binding" else second_started).set()
+        assert release.wait(10)
+        return runner(instance, script_id, inputs, **options)
+
+    monkeypatch.setattr(ScriptRunner, "run_script", hold_while_operation_is_claimed)
+    with ThreadPoolExecutor(2) as workers:
+        first = workers.submit(_execute, case, request_id="r2-overlap-first")
+        try:
+            assert first_started.wait(8)
+            second = workers.submit(_execute, case, request_id="r2-overlap-second", target=second_target)
+            assert second_started.wait(8), "独立脚本在执行器内被另一运行的资源作用域阻塞"
+        finally:
+            release.set()
+        outcomes = [first.result(12), second.result(12)]
+    assert all(execution.result.ok for execution, _ in outcomes)
+    assert [json.loads(output)["output_data"] for _, output in outcomes] == [{"version": 1}, {"version": 2}]
+    assert len(case.processes) == 2
