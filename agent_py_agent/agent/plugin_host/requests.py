@@ -389,8 +389,7 @@ class RequestDomain:
 #   读取canonical虚拟快照（冷段+热尾），位置是虚拟字节坐标；冷段缺失/损坏不当作无回复的空成功。
 # 函数用途: 返回一个有界最终回复片段和可重建的内部位置。
 def request_replies(store, facts, position):
-    from .history import _canonical, _read_entry, _verify_current
-    from .history_snapshot import prove_snapshot
+    from .history import _canonical, _read_entry, _verify_current, prove_snapshot
 
     tid = facts["thread_id"]
     prior = position.get("anchor")

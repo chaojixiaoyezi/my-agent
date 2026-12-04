@@ -2,6 +2,7 @@
 # 模块用途: 将任务/Goal/交互与正式记忆/注册制品组装为生产观察端口。
 from __future__ import annotations
 
+import time
 from dataclasses import replace
 from pathlib import Path
 from types import SimpleNamespace
@@ -13,7 +14,14 @@ from .action_specs import action_specs
 from .artifacts import ArtifactReadService, ArtifactTaskScope
 from .authorization import revalidate_call
 from .contracts import DomainResult, resolve_read_context
-from .conversations import BoundCursor, digest
+from .conversations import (
+    BoundCursor,
+    _deletion_paths,
+    _preflight,
+    digest,
+    read_context,
+    thread_scoped,
+)
 from .errors import HostAPIError
 from .goals import GoalAdapter
 from .interactions import InteractionAdapter, ResponseTickets
@@ -210,3 +218,62 @@ class GatewayObservations:
         if authorized.call.action not in self.actions:
             raise HostAPIError("UNSUPPORTED_ACTION")
         return self.routes[authorized.call.action.split(".")[0]].call(authorized)
+
+
+def run_gateway_thread_delete(portal, authorized, context, effect):
+    call = authorized.call
+    binding = authorized.binding
+    owner = context.owner_home
+    message_id = digest([binding.installation_ref, owner.owner_id, call.action, call.idempotency_key])
+    scope = GatewayControlScope(user_id=owner.owner_id, channel="plugin",
+                                conversation_id=binding.installation_ref, resolved_owner=context.identity,
+                                metadata={"message_id": message_id})
+    safe_text = canonical_json({"action": call.action, "payload_sha256": digest(call.payload)})
+    operation_id, fingerprint = controls.gateway_control_operation_identity(scope, safe_text)
+    paths = portal.resources.paths_for(context)
+    observed = controls.read_gateway_control_operation(paths, operation_id, read_only=True)
+    if observed is None or observed.state != "completed":
+        store = portal.resources.store_for(context)
+        thread_id = call.payload["thread_id"]
+        _, _, marker = _deletion_paths(store.storage, thread_id)
+        try:
+            _preflight(store, context, authorized, thread_id, marker)
+        except HostAPIError as error:
+            if error.status != 404:
+                raise
+            # 同键请求可能已完成并移除了删除记录，回执仍须进原事务锁复核。
+            latest = controls.read_gateway_control_operation(paths, operation_id, read_only=True)
+            if latest is None or latest.state != "completed":
+                raise
+
+    with controls.gateway_control_operation_transition(paths, operation_id):
+        read_context(authorized)
+        prior = controls.read_gateway_control_operation(paths, operation_id)
+        if prior is not None and prior.input_digest != fingerprint:
+            raise HostAPIError("IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD", 409)
+        if prior is not None and prior.state == "completed":
+            saved = prior.result.get("details", {})
+            thread_id = call.payload["thread_id"]
+            if not thread_scoped(thread_id, {"installation_ref": saved.get("thread_installation_ref")}, authorized):
+                raise HostAPIError("RESOURCE_NOT_FOUND", 404)
+            return DomainResult(saved["status"], saved["data"])
+        if prior is not None and (prior.command_kind != "plugin_domain" or prior.state != "executing"):
+            raise HostAPIError("OUTCOME_UNKNOWN", 503, "unknown")
+        receipt = prior or controls._new_control_operation_receipt(
+            scope, "plugin_domain", safe_text, operation_id, fingerprint)
+        path = controls.gateway_control_operation_path(paths, operation_id)
+        if prior is None:
+            write_json_file_atomic(path, replace(receipt, state="executing", updated_at=time.time()).to_dict())
+
+        def commit(data, installation_ref):
+            write_json_file_atomic(path, replace(receipt, state="completed", updated_at=time.time(), result={
+                "kind": "plugin_domain", "ok": True, "message": "",
+                "details": {"status": 200, "data": data, "thread_installation_ref": installation_ref},
+            }).to_dict())
+
+        try:
+            return effect(operation_id, commit)
+        except HostAPIError as error:
+            if prior is None and error.outcome == "not_started":
+                path.unlink(missing_ok=True)
+            raise

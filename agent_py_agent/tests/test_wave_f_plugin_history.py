@@ -134,17 +134,15 @@ def test_cold_pages_reuse_verified_segments_and_still_reject_rewrite(scope, monk
 
     monkeypatch.setattr(nofollow_fs, "read_bytes_beneath", observe_old)
     if hasattr(history, "HistorySnapshot"):
-        from agent_py_agent.agent.plugin_host import history_snapshot
-
-        original = history_snapshot.read_bytes_snapshot_beneath
+        original = history.read_bytes_snapshot_beneath
 
         def observe(root, parts, **kwargs):
             cold_reads.append(parts[-1])
             return original(root, parts, **kwargs)
 
-        monkeypatch.setattr(history_snapshot, "read_bytes_snapshot_beneath", observe)
+        monkeypatch.setattr(history, "read_bytes_snapshot_beneath", observe)
         # 此夹具刚刚生成。工作量断言隔离两秒的粗时间保护，身份比对与正文校验仍使用真实文件。
-        monkeypatch.setattr(history_snapshot, "source_stamp_is_trustworthy", lambda *_: True)
+        monkeypatch.setattr(history, "source_stamp_is_trustworthy", lambda *_: True)
     first = _get_page(scope)
     assert len(cold_reads) >= 2
     cold_reads.clear()
@@ -168,8 +166,8 @@ def test_cold_pages_reuse_verified_segments_and_still_reject_rewrite(scope, monk
 
     monkeypatch.setattr(ImmutableJsonIndex, "get", observe_index)
     if hasattr(history, "HistorySnapshot"):
-        history_snapshot._COLD.clear()
-        history_snapshot._LAYOUTS.clear()
+        history._COLD.clear()
+        history._LAYOUTS.clear()
     assert streams._next_request_event(paths, store, facts, position) is None
     assert not index_reads and not cold_reads
 

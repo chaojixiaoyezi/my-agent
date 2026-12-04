@@ -280,7 +280,7 @@ class GatewayPortalDomain:
         if target is None:
             raise HostAPIError("HOST_NOT_READY", 503)
         if action == "conversations.threads.delete":
-            from .thread_deletion import run_gateway_thread_delete
+            from .gateway_observations import run_gateway_thread_delete
 
             return run_gateway_thread_delete(self, authorized, context, lambda operation_id, commit:
                 self._call_target(authorized, target, context, payload, delete_options={

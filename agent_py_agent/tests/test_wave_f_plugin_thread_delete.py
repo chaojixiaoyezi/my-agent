@@ -68,12 +68,12 @@ def test_delete_rotated_thread_cleans_owned_members(rotated):
 
 
 def test_delete_retries_after_metadata_removal_and_rechecks_scope(rotated, monkeypatch):
-    from agent_py_agent.agent.plugin_host import thread_deletion
+    from agent_py_agent.agent.plugin_host import conversations
 
     store, context, authorized, hot, archive = rotated
     handler = ThreadSettingsV2Handlers(store, context, authorized=authorized)
     target = {"thread_id": hot.stem}
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 1)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
     first = handler.delete_thread(target)
     assert first["deleted"] is False and first["cleanup_pending"] is True
     assert store.threads.load(hot.stem) is None
@@ -82,7 +82,7 @@ def test_delete_retries_after_metadata_removal_and_rechecks_scope(rotated, monke
         handler.delete_thread(target)
     assert denied.value.code == "RESOURCE_NOT_FOUND"
     authorized.resource_scope = {"threads": {"scope": "owner_all"}}
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 4096)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 4096)
     assert handler.delete_thread(target)["deleted"] is True
     assert not tuple(archive.glob("seg-*.jsonl"))
 
@@ -101,7 +101,7 @@ def test_delete_does_not_follow_replaced_segment(rotated):
 
 def test_gateway_delete_same_key_resumes_and_replays(r2_case, compact_case, monkeypatch):
     from agent_py_agent.agent.gateway_parts import control_operation_service as controls
-    from agent_py_agent.agent.plugin_host import composition, thread_deletion
+    from agent_py_agent.agent.plugin_host import composition, conversations
     from agent_py_agent.tests.test_plugin_host_requests_and_streams_v2 import authorized_call
 
     host, _, store, *_ = r2_case
@@ -118,7 +118,7 @@ def test_gateway_delete_same_key_resumes_and_replays(r2_case, compact_case, monk
     assert transcript_manifest(hot, root=store.storage.root)["segment_count"] > 0
 
     call = authorized_call(r2_case, action, {"thread_id": thread_id}, key)
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 1)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
     pending = composition.dispatch_call(call, host.ports)
     assert pending.http_status == 202 and pending.data["cleanup_pending"] is True
     assert store.threads.load(thread_id) is None
@@ -128,7 +128,7 @@ def test_gateway_delete_same_key_resumes_and_replays(r2_case, compact_case, monk
         composition.dispatch_call(changed, host.ports)
     assert error.value.code == "IDEMPOTENCY_KEY_REUSED_WITH_DIFFERENT_PAYLOAD"
 
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 4096)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 4096)
     original_read = controls.read_gateway_control_operation
     completed = []
 
@@ -150,12 +150,12 @@ def test_gateway_delete_same_key_resumes_and_replays(r2_case, compact_case, monk
 
 
 def test_delete_rejects_replaced_archive_on_resume(rotated, monkeypatch):
-    from agent_py_agent.agent.plugin_host import thread_deletion
+    from agent_py_agent.agent.plugin_host import conversations
 
     store, context, authorized, hot, archive = rotated
     handler = ThreadSettingsV2Handlers(store, context, authorized=authorized)
     params = {"thread_id": hot.stem}
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 1)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
     assert handler.delete_thread(params)["cleanup_pending"] is True
     saved = archive.with_name("original-archive")
     archive.rename(saved)
@@ -167,7 +167,7 @@ def test_delete_rejects_replaced_archive_on_resume(rotated, monkeypatch):
     replacement.unlink()
     archive.rmdir()
     saved.rename(archive)
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 4096)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 4096)
     assert handler.delete_thread(params)["deleted"] is True
 
 
@@ -204,7 +204,7 @@ def test_delete_cleans_prepared_rotation_before_hot_publish(channel, compact_cas
 
 @pytest.mark.parametrize("member_kind", ["segment", "index", "hot"])
 def test_delete_rejects_regular_file_replacement_between_pages(member_kind, compact_case, monkeypatch):
-    from agent_py_agent.agent.plugin_host import thread_deletion
+    from agent_py_agent.agent.plugin_host import conversations
 
     store, context, authorized, hot, archive = _owner_store(compact_case, "local")
     _commit(compact_case, _append_rows(compact_case, 136, body_chars=6000))
@@ -212,7 +212,7 @@ def test_delete_rejects_regular_file_replacement_between_pages(member_kind, comp
     assert len(segments) > 1
     handler = ThreadSettingsV2Handlers(store, context, authorized=authorized)
     params = {"thread_id": hot.stem}
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 1)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
     assert handler.delete_thread(params)["cleanup_pending"] is True
     assert not segments[0].exists() and store.threads.load(hot.stem) is None
     if member_kind == "segment":
@@ -228,7 +228,7 @@ def test_delete_rejects_regular_file_replacement_between_pages(member_kind, comp
         target.rename(saved)
     target.write_text("replacement", encoding="utf-8")
 
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 4096)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 4096)
     assert handler.delete_thread(params)["cleanup_code"] == "THREAD_DELETE_STORAGE_BLOCKED"
     assert target.read_text(encoding="utf-8") == "replacement"
     if member_kind == "hot":
@@ -354,7 +354,7 @@ def gc_swept_thread(request, compact_case):
 @pytest.mark.parametrize("retained", [False, True], ids=["empty", "interrupted-gc"])
 def test_delete_reclaims_gc_quarantine(gc_swept_thread, retained, monkeypatch):
     from agent_py_agent.agent.conversation.store_io import ImmutableJsonIndex
-    from agent_py_agent.agent.plugin_host import thread_deletion
+    from agent_py_agent.agent.plugin_host import conversations
 
     case = gc_swept_thread
     if retained:
@@ -363,7 +363,7 @@ def test_delete_reclaims_gc_quarantine(gc_swept_thread, retained, monkeypatch):
             name = writer._save({"entries": {f"interrupted-{number}": True}})["ref"]["ref"]
             # 模拟 GC 已重命名、尚未 unlink 就退出。
             (case.index / name).rename(case.quarantine / name)
-    monkeypatch.setattr(thread_deletion, "DELETE_BATCH_SIZE", 1)
+    monkeypatch.setattr(conversations, "DELETE_BATCH_SIZE", 1)
 
     def remaining_members():
         return sum(1 for path in (case.index.parent, case.index, case.quarantine) for _ in path.glob("*.json*"))

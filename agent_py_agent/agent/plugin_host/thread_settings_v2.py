@@ -177,7 +177,7 @@ class ThreadSettingsV2Handlers:
                 "revision": _effective_revision(updated), "summary_preview": updated.summary[:512]}
 
     def delete_thread(self, params, *, operation_id=None, commit=None):
-        from .thread_deletion import delete_thread
+        from .conversations import delete_thread
 
         return delete_thread(self, params, operation_id=operation_id, commit=commit)
 
