@@ -158,8 +158,11 @@ from .request_owner_binding import (
     admin_channel_identity_for_request as admin_channel_identity_for_request,
 )
 from .request_ready_index import (
+    PendingReadyRecheck,
     ReadyConversationPin,
+    ReadySelection,
     move_pending_request,
+    payload_provider_backoff_fields,
     reconcile_ready_slice,
     select_ready_requests,
 )
@@ -329,11 +332,15 @@ class GatewayInboxScanGate:
     # LLM: 三个字段的唯一定义处：_last_mtime_ns 是"已见过"基线，_scan_started_mtime_ns 是本轮扫描前样本，
     #   _scan_required 初始为 True 保证新门第一轮必扫。每个派发者一份，不跨线程共享。
     # 函数用途: 建一个新门，第一轮一定扫描。
-    def __init__(self) -> None:
+    def __init__(self, *, aged_after_seconds: float = 0.0, aged_lock_timeout_ms: int = 0) -> None:
         self._last_mtime_ns: int | None = None
         self._scan_started_mtime_ns: int | None = None
         self._scan_required = True
         self._ready_cursor = None
+        self._ready_recheck = PendingReadyRecheck()
+        self._aged_after_seconds = aged_after_seconds
+        self._aged_lock_wait_seconds = aged_lock_timeout_ms / 1000
+        self._aged_claim_after: tuple[float, str] | None = None
         self._fairness = GatewayLaneFairness()
         self._next_due: float | None = None
         self.ready_reconcile_in_background = False
@@ -781,6 +788,20 @@ def dispatch_pending_requests(
     now = time.time()
     promoted = _promoted_recovery_names(requests, pins, now)
     ordered = _fair_dispatch_order(requests, pins, now, promoted=promoted)
+    aged_path = None
+    if scan_gate is not None and scan_gate._aged_lock_wait_seconds > GATEWAY_DISPATCH_LOCK_WAIT_SECONDS:
+        aged = []
+        for request in ordered:
+            if request.busy:
+                continue
+            since = _admission_wait_since(request.payload, request.path)
+            if since > 0 and now - since >= scan_gate._aged_after_seconds:
+                aged.append((since, request.path.name))
+        if aged:
+            after = scan_gate._aged_claim_after
+            # 锁长期繁忙的旧请求不会连续占用本轮唯一的加长预算。
+            scan_gate._aged_claim_after = min((item for item in aged if after is None or item > after), default=min(aged))
+            _, aged_path = scan_gate._aged_claim_after
     lanes = {}
     for request in ordered:
         rank = 1 if request.path.stem in promoted else _pending_request_entry_sort_key(request)[0]
@@ -794,7 +815,9 @@ def dispatch_pending_requests(
             deferred_present = True
             continue
         try:
-            with gateway_request_deadline_scope(GATEWAY_DISPATCH_LOCK_WAIT_SECONDS):
+            wait = (scan_gate._aged_lock_wait_seconds if request.path.name == aged_path
+                    else GATEWAY_DISPATCH_LOCK_WAIT_SECONDS)
+            with gateway_request_deadline_scope(wait):
                 outcome = _dispatch_pending_request(paths, request, (limits, submit))
         except StandaloneSourceUnproven as error:
             _report_unsupported_request(request.path, error)
@@ -1249,10 +1272,11 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
         except (OSError, ValueError, SQLiteError) as exc:
             logging.getLogger(__name__).debug("Gateway ready reconciliation deferred (%s): %s", type(exc).__name__, exc)
             incomplete = True
+    after = scan_gate._ready_cursor if scan_gate else None
+    now = time.time()
     try:
-        after = scan_gate._ready_cursor if scan_gate else None
-        now = time.time()
-        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins)
+        page = select_ready_requests(paths.inbox, now=now, after=after, include_pins=include_pins,
+                                     include_dirty=background)
         if page.stale_names:
             if background:
                 if notify_stale is not None:
@@ -1264,12 +1288,21 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
         if notify_stale is not None:
             notify_stale(())
         logging.getLogger(__name__).debug("Gateway ready page unavailable (%s): %s", type(exc).__name__, exc)
-        return [], True, ()
+        page = ReadySelection((), True, None, after)
+    extra = ReadySelection((), False, None)
+    if background:
+        try:
+            extra = scan_gate._ready_recheck.step(
+                paths.inbox, page, now=now, deadline=time.monotonic() + GATEWAY_DISPATCH_LOCK_WAIT_SECONDS,
+                include_pins=include_pins,
+            )
+        except (OSError, ValueError, SQLiteError) as exc:
+            logging.getLogger(__name__).debug("Gateway pending IDs unavailable (%s): %s", type(exc).__name__, exc)
     if scan_gate is not None:
         scan_gate._ready_cursor = page.cursor
-        scan_gate._next_due = page.next_due
+        scan_gate._next_due = min((due for due in (page.next_due, extra.next_due) if due is not None), default=None)
     requests = []
-    for path, payload in page.candidates:
+    for path, payload in (*page.candidates, *extra.candidates):
         if not _lock_sidecar_is_safe(path):
             continue
         try:
@@ -1279,7 +1312,7 @@ def _ready_dispatch_page(paths: GatewayPaths, scan_gate: GatewayInboxScanGate | 
             continue
         requests.append(_PendingGatewayRequest(path, payload))
     requests.sort(key=_pending_request_entry_sort_key)
-    return requests, incomplete or page.more, page.pins
+    return requests, incomplete or page.more or extra.more, (*page.pins, *extra.pins)
 
 
 def _report_unsupported_request(path, error):
@@ -1467,12 +1500,15 @@ def _request_created_at(payload: dict, request_path: Path) -> float:
 
 def _request_deferred_until_later(request: _PendingGatewayRequest) -> bool:
     payload = request.payload
-    if not payload:
+    if not payload or payload.get("cancel_requested") is True:
         return False
     try:
         not_before = float(payload.get("not_before_at") or 0.0)
     except (TypeError, ValueError, OverflowError):
         return False
+    _key, _generation, _deferred, retry_deadline = payload_provider_backoff_fields(payload)
+    if retry_deadline > 0:
+        not_before = min(not_before, retry_deadline)
     return bool(not_before and time.time() < not_before)
 
 

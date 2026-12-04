@@ -6,6 +6,7 @@ import collections
 import json
 import os
 import time
+from contextlib import contextmanager
 from pathlib import Path
 
 import pytest
@@ -85,6 +86,72 @@ def test_old_future_predecessor_keeps_same_conversation_order_without_payload_re
     assert request_worker.admission.conversation_pins()[key].request_id == "older"
     assert json.loads((paths.inbox / "newer.json").read_text())["admission_wait_reason"] == "conversation_pinned"
     assert set(opened) == {"newer.json"}
+
+
+def test_background_dispatch_rechecks_dirty_request_ids_through_existing_claim(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    now = time.time()
+    local = {"channel": "local", "canonical_user_id": "local/main", "channel_conversation_id": "main"}
+    feishu = {"channel": "feishu", "canonical_user_id": "fs", "channel_conversation_id": "chat"}
+    predecessor = paths.inbox / "predecessor.json"
+    io.write_json_file_atomic(predecessor, _payload(
+        predecessor.stem, due=now + 60, conversation=feishu, lease_epoch=1,
+        pending_admission_attempt={
+            "request_id": predecessor.stem, "execution_attempt_id": "older-attempt", "lease_epoch": 1,
+        },
+    ))
+    for name, conversation in (("following-feishu", feishu), ("local-ready", local),
+                               ("other-feishu", {**feishu, "channel_conversation_id": "other-chat"})):
+        path = paths.inbox / f"{name}.json"
+        payload = _payload(name, conversation=conversation, created_at=now)
+        with pytest.raises(RuntimeError, match="interrupted confirmation"):
+            with pending_ready_change(path, payload):
+                _write(path, payload)
+                raise RuntimeError("interrupted confirmation")
+
+    assert not select_ready_requests(paths.inbox).candidates
+    monkeypatch.setattr(request_worker, "admission", request_worker.GatewayAdmission())
+    gate = request_worker.GatewayInboxScanGate()
+    gate.ready_reconcile_in_background = True
+    submitted = []
+    assert request_worker.dispatch_pending_requests(
+        paths, request_worker.AdmissionLimits(8, 32), lambda claim, *_: submitted.append(claim.request_id), gate,
+    ) == 2
+    assert set(submitted) == {"local-ready", "other-feishu"}
+    assert (paths.inbox / "following-feishu.json").is_file()
+    assert request_worker.admission.conversation_pins()[request_worker.request_conversation_key({
+        "conversation": feishu,
+    })].request_id == predecessor.stem
+
+
+def test_only_one_aged_request_per_tick_uses_extended_claim_wait(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    now = time.time()
+    for name, age in (("oldest", 15), ("aged", 10), ("new", 1)):
+        io.write_json_file_atomic(paths.inbox / f"{name}.json", _payload(name, created_at=now - age))
+    gate = request_worker.GatewayInboxScanGate(aged_after_seconds=5.0, aged_lock_timeout_ms=150)
+    gate.ready_reconcile_in_background = True
+    tries = []
+    waits = []
+
+    @contextmanager
+    def scope(wait):
+        waits.append(wait)
+        try:
+            yield
+        finally:
+            waits.pop()
+
+    def blocked(_paths, request, _lane):
+        tries.append((request.path.stem, waits[-1]))
+        return "busy"
+
+    monkeypatch.setattr(request_worker, "gateway_request_deadline_scope", scope)
+    monkeypatch.setattr(request_worker, "_dispatch_pending_request", blocked)
+    for credited in ("oldest", "aged"):
+        tries.clear()
+        assert request_worker.dispatch_pending_requests(paths, request_worker.AdmissionLimits(8, 32), None, gate) == 0
+        assert dict(tries) == {name: 0.15 if name == credited else 0.01 for name in ("oldest", "aged", "new")}
 
 
 @pytest.mark.parametrize("count", [1_024, pytest.param(100_000, marks=pytest.mark.skipif(

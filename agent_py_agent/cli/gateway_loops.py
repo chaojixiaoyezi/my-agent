@@ -1437,7 +1437,15 @@ class _RequestDispatcher:
             )
         self._request_futures = {}
         self._future_gate = threading.Lock()
-        self._scan_gate = GatewayInboxScanGate()
+        config = getattr(self.bootstrap_agent, "config", None)
+        self._scan_gate = GatewayInboxScanGate(
+            aged_after_seconds=getattr(
+                config, "gateway_pending_claim_aged_after_seconds", AgentConfig.gateway_pending_claim_aged_after_seconds,
+            ),
+            aged_lock_timeout_ms=getattr(
+                config, "gateway_pending_claim_aged_lock_timeout_ms", AgentConfig.gateway_pending_claim_aged_lock_timeout_ms,
+            ),
+        )
         self._recover_throttle = _RecoverThrottle(self.bootstrap_agent)
         self._startup_processing_recovery = getattr(context, "startup_recovery", None)
         startup = self._startup_processing_recovery
