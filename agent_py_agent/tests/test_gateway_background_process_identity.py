@@ -12,8 +12,16 @@ def test_original_process_identity_unobservable_is_unknown_not_dead(tmp_path, mo
     identity = {"host_id": metadata.process_host_id(), "pid": os.getpid(), "start_time": "observed-birth"}
     def unavailable(pid, sig):
         raise OSError(error, "original-observer-unavailable")
+    births = []
+
+    def unobservable_birth(pid, recorded):
+        births.append((pid, recorded))
+        return None
+
     monkeypatch.setattr(metadata.os, "kill", unavailable)
+    monkeypatch.setattr(metadata, "_process_start_observation", unobservable_birth)
     assert metadata.process_identity_is_live(identity) is None
+    assert births == ([(identity["pid"], identity["start_time"])] if error == errno.EPERM else [])
 
 
 def test_original_process_identity_missing_birth_is_unknown_without_pid_probe(monkeypatch):

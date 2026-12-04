@@ -16,7 +16,7 @@ import threading
 import time
 from concurrent.futures import Future
 from concurrent.futures import TimeoutError as FutureTimeout
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from dataclasses import asdict, dataclass, field
 from pathlib import Path
 from typing import Any, Protocol
@@ -143,6 +143,8 @@ class PtySession:
     io_condition: threading.Condition = field(default_factory=threading.Condition)
     io_users: int = 0
     fd_closing: bool = False
+    retiring: bool = field(default=False, init=False, repr=False)
+    activity_generation: int = field(default=0, init=False, repr=False)
     close_lock: threading.Lock = field(default_factory=threading.Lock)
     closed: bool = False
     termination: ProcessTerminationReceipt | None = None
@@ -159,7 +161,15 @@ class PtySession:
     output_sanitizer: object | None = field(default=None, kw_only=True, repr=False, compare=False)
     egress_plan: object | None = field(default=None, kw_only=True, repr=False, compare=False)
 
+    def _record_activity(self) -> None:
+        # 调用方持 io_condition。退役后仍保留可读历史及退出尾部。
+        if not self.retiring:
+            self.last_active_at = time.time()
+            self.activity_generation += 1
+
     def append(self, chunk: bytes) -> None:
+        with self.io_condition:
+            self._record_activity()
         with self.lock:
             if self.output_sanitizer is not None:
                 chunk = self.output_sanitizer.feed(chunk)
@@ -169,16 +179,16 @@ class PtySession:
             if overflow > 0:
                 del self.output[:overflow]
                 self.base_cursor += overflow
-            self.last_active_at = time.time()
 
     def read(self, cursor: int, max_bytes: int) -> tuple[bytes, int, bool]:
+        with self.io_condition:
+            self._record_activity()
         with self.lock:
             requested = max(0, int(cursor))
             truncated = requested < self.base_cursor
             start = max(requested, self.base_cursor) - self.base_cursor
             chunk = bytes(self.output[start : start + max_bytes])
             next_cursor = max(requested, self.base_cursor) + len(chunk)
-            self.last_active_at = time.time()
             return chunk, next_cursor, truncated
 
 
@@ -465,8 +475,7 @@ class PtySessionRegistry:
                                         host_exclusive_paths=host_policy.host_exclusive_paths if host_policy.foreground_admin_full_access is True else (),
                                         host_output_redaction=getattr(host_policy, "host_output_redaction", None),
                                         egress_plan=getattr(host_policy, "egress_plan", None))
-            with source_process_boundary():
-                return self._spawn(session_id, command, target, sandbox, run_scope, idle_timeout_seconds)
+            return self._spawn(session_id, command, target, sandbox, run_scope, idle_timeout_seconds)
         finally:
             with self._lock:
                 launch = self._pending_starts.pop(session_id, None)
@@ -486,131 +495,134 @@ class PtySessionRegistry:
         import pty
 
         owner_home = sandbox.owner_home
-        source_configurations = process_source_configurations(sandbox.protected_persona_root or owner_home, full_access=not bool(owner_home))
-        access_scope = _pty_access_scope(
-            owner_home,
-            sandbox.write_roots,
-            sandbox.read_roots,
-            sandbox.protected_write_paths,
-            run_scope,
-            write_scope_denied_roots=sandbox.write_scope_denied_roots,
-            network_access=sandbox.network_access,
-            protected_persona_root=sandbox.protected_persona_root,
-            foreground_admin_full_access=sandbox.foreground_admin_full_access,
-            host_exclusive_paths=sandbox.host_exclusive_paths,
-        )
         egress_plan = sandbox.egress_plan
+        registered = False
         try:
-            provision_netns = getattr(egress_plan, "provision_netns", None)
-            if provision_netns is not None and sandbox.network_access:
-                try:
-                    provision_netns()
-                except Exception as exc:
-                    from ..attempt.netns_egress import NetnsEgressError
-
-                    if isinstance(exc, NetnsEgressError):
-                        raise SandboxUnavailable(f"SANDBOX_UNAVAILABLE: {exc.code}") from exc
-                    raise
-            effective_netns = getattr(egress_plan, "effective_netns_plan", None)
-            netns_egress_plan = (
-                None
-                if egress_plan is None or not sandbox.network_access
-                else (effective_netns() if effective_netns is not None else getattr(egress_plan, "netns_plan", None))
-            )
-            exec_arg, use_shell = _sandbox_exec(
-                command,
-                target,
-                owner_home,
-                sandbox.protected_persona_root,
-                write_roots=sandbox.write_roots,
-                read_roots=sandbox.read_roots,
-                write_protection=SandboxWriteProtection(tuple(sandbox.protected_write_paths or ()), sandbox.write_scope_denied_roots),
-                host_policy=SandboxHostPolicy(sandbox.private_roots,
-                                              sandbox.network_access if sandbox.egress_plan is None
-                                              else sandbox.network_access and sandbox.egress_plan.network_access,
-                                              host_credential_env_names=sandbox.host_credential_env_names if sandbox.foreground_admin_full_access else frozenset(),
-                                              full_access_other_owner_homes=sandbox.full_access_other_owner_homes,
-                                              foreground_admin_full_access=sandbox.foreground_admin_full_access,
-                                              host_exclusive_paths=sandbox.host_exclusive_paths,
-                                              egress_route=None if sandbox.egress_plan is None else sandbox.egress_plan.route,
-                                              netns_egress_plan=netns_egress_plan),
-            )
-            with self._lock:
-                launch = self._pending_starts[session_id]
-                if launch.cancelled:
-                    raise ToolCancelled("PTY 启动已被取消")
-            raise_if_cancelled()
-            master_fd, slave_fd = pty.openpty()
-            try:
-                os.set_blocking(master_fd, False)
-                popen = subprocess.Popen
-                if os.name == "posix" and popen is SpawnPopen.__base__:
-                    popen = SpawnPopen
-                process = popen(
-                    exec_arg,
-                    shell=use_shell,
-                    cwd=str(target),
-                    stdin=slave_fd,
-                    stdout=slave_fd,
-                    stderr=slave_fd,
-                    start_new_session=True,
-                    close_fds=True,
-                    env=_subprocess_text_env(owner_home, hidden_roots=tuple(str(root) for root in sandbox.private_roots),
-                                             sandboxed=True, host_credential_env_names=sandbox.host_credential_env_names,
-                                             foreground_admin_full_access=sandbox.foreground_admin_full_access),
+            with ExitStack() as startup:
+                release_egress = getattr(egress_plan, "release", None)
+                if release_egress is not None:
+                    startup.callback(release_egress)
+                source_owner = sandbox.protected_persona_root or owner_home
+                full_access = not bool(owner_home)
+                source_configurations = process_source_configurations(source_owner, full_access=full_access)
+                access_scope = _pty_access_scope(
+                    owner_home,
+                    sandbox.write_roots,
+                    sandbox.read_roots,
+                    sandbox.protected_write_paths,
+                    run_scope,
+                    write_scope_denied_roots=sandbox.write_scope_denied_roots,
+                    network_access=sandbox.network_access,
+                    protected_persona_root=sandbox.protected_persona_root,
+                    foreground_admin_full_access=sandbox.foreground_admin_full_access,
+                    host_exclusive_paths=sandbox.host_exclusive_paths,
                 )
-            except BaseException:
-                os.close(master_fd)
-                os.close(slave_fd)
-                raise
+                provision_netns = getattr(egress_plan, "provision_netns", None)
+                if provision_netns is not None and sandbox.network_access:
+                    try:
+                        provision_netns()
+                    except Exception as exc:
+                        from ..attempt.netns_egress import NetnsEgressError
+
+                        if isinstance(exc, NetnsEgressError):
+                            raise SandboxUnavailable(f"SANDBOX_UNAVAILABLE: {exc.code}") from exc
+                        raise
+                effective_netns = getattr(egress_plan, "effective_netns_plan", None)
+                netns_egress_plan = (
+                    None
+                    if egress_plan is None or not sandbox.network_access
+                    else (effective_netns() if effective_netns is not None else getattr(egress_plan, "netns_plan", None))
+                )
+                exec_arg, use_shell = _sandbox_exec(
+                    command,
+                    target,
+                    owner_home,
+                    sandbox.protected_persona_root,
+                    write_roots=sandbox.write_roots,
+                    read_roots=sandbox.read_roots,
+                    write_protection=SandboxWriteProtection(tuple(sandbox.protected_write_paths or ()), sandbox.write_scope_denied_roots),
+                    host_policy=SandboxHostPolicy(sandbox.private_roots,
+                                                  sandbox.network_access if sandbox.egress_plan is None
+                                                  else sandbox.network_access and sandbox.egress_plan.network_access,
+                                                  host_credential_env_names=sandbox.host_credential_env_names if sandbox.foreground_admin_full_access else frozenset(),
+                                                  full_access_other_owner_homes=sandbox.full_access_other_owner_homes,
+                                                  foreground_admin_full_access=sandbox.foreground_admin_full_access,
+                                                  host_exclusive_paths=sandbox.host_exclusive_paths,
+                                                  egress_route=None if sandbox.egress_plan is None else sandbox.egress_plan.route,
+                                                  netns_egress_plan=netns_egress_plan),
+                )
+                env = _subprocess_text_env(
+                    owner_home, hidden_roots=tuple(str(root) for root in sandbox.private_roots),
+                    sandboxed=True, host_credential_env_names=sandbox.host_credential_env_names,
+                    foreground_admin_full_access=sandbox.foreground_admin_full_access,
+                )
+                from .host_output_redaction import HostOutputStreamRedactor
+                redaction = sandbox.host_output_redaction
+                sanitizer = HostOutputStreamRedactor(secret_values=redaction.snapshot.secret_values) if redaction is not None else None
+
+                master_fd, slave_fd = pty.openpty()
+                startup.callback(os.close, master_fd)
+                startup.callback(os.close, slave_fd)
+                os.set_blocking(master_fd, False)
+                # CAS 可能在沙箱准备期间变化。复核到原子进程登记之间只借用来源读侧，
+                # 既挡住相关换代，也让别的终端在 Popen 的平台调用期间继续核验和写入。
+                with source_process_boundary(admission="launch", owner_home=source_owner, full_access=full_access):
+                    if process_source_configurations(source_owner, full_access=full_access) != source_configurations:
+                        raise AgentsContractError("AGENTS_SOURCE_IDENTITY_CHANGED", "configuration")
+                    with self._lock:
+                        launch = self._pending_starts[session_id]
+                        if launch.cancelled:
+                            raise ToolCancelled("PTY 启动已被取消")
+                    raise_if_cancelled()
+                    popen = subprocess.Popen
+                    if os.name == "posix" and popen is SpawnPopen.__base__:
+                        popen = SpawnPopen
+                    process = popen(
+                        exec_arg, shell=use_shell, cwd=str(target),
+                        stdin=slave_fd, stdout=slave_fd, stderr=slave_fd,
+                        start_new_session=True, close_fds=True, env=env,
+                    )
+                    launch.spawned = True
+                    session = PtySession(
+                        output_sanitizer=sanitizer,
+                        egress_plan=egress_plan,
+                        session_id=session_id,
+                        command=command,
+                        process=PtyOwnedProcess(process),
+                        tail_hold_fd=slave_fd,
+                        master_fd=master_fd,
+                        started_at=time.time(),
+                        last_active_at=time.time(),
+                        access_scope=access_scope,
+                        execution_scope=launch.execution_scope,
+                        source_configurations=source_configurations,
+                        idle_timeout_seconds=idle_timeout_seconds,
+                        owner_id=launch.owner_id,
+                    )
+                    with self._lock:
+                        self._sessions[session_id] = session
+                        cancelled = launch.cancelled
+                        proof = self._cleanup_proofs.get(session_id)
+                        if proof is not None and proof.identity is None:
+                            proof.identity = _pty_identity(session)
+                    registered = True
+                    startup.pop_all()
+                    if not cancelled and not cancellation_requested():
+                        _release_parent_slave(session)
+                        bind_egress = getattr(egress_plan, "bind_process", None)
+                        if bind_egress is not None:
+                            bind_egress(process)
+                        self._drain(session)
         except BaseException:
-            release_egress = getattr(egress_plan, "release", None)
-            if release_egress is not None:
-                release_egress()
+            if registered:
+                try:
+                    self.close(session_id)
+                except Exception:
+                    logging.getLogger(__name__).exception("PTY_READER_START_CLEANUP_FAILED")
             raise
-        launch.spawned = True
-        # Layer 3：出站路由租约锚定到本会话进程句柄；规划随本帧丢弃后，路由仍保活到进程结束（或句柄回收）。
-        bind_egress = getattr(sandbox.egress_plan, "bind_process", None)
-        if bind_egress is not None:
-            bind_egress(process)
-        tail_hold_fd = _hold_slave_for_tail(slave_fd)
-        from .host_output_redaction import HostOutputStreamRedactor
-        redaction = sandbox.host_output_redaction
-        sanitizer = HostOutputStreamRedactor(secret_values=redaction.snapshot.secret_values) if redaction is not None else None
-        session = PtySession(
-            output_sanitizer=sanitizer,
-            egress_plan=sandbox.egress_plan,
-            session_id=session_id,
-            command=command,
-            process=PtyOwnedProcess(process),
-            tail_hold_fd=tail_hold_fd,
-            master_fd=master_fd,
-            started_at=time.time(),
-            last_active_at=time.time(),
-            access_scope=access_scope,
-            execution_scope=launch.execution_scope,
-            source_configurations=source_configurations,
-            idle_timeout_seconds=idle_timeout_seconds,
-            owner_id=launch.owner_id,
-        )
-        with self._lock:
-            self._sessions[session_id] = session
-            cancelled = launch.cancelled
-            proof = self._cleanup_proofs.get(session_id)
-            if proof is not None and proof.identity is None:
-                # 预留选择交接给出生会话：同一ID唯一一代的出生身份在登记同锁内冻结。
-                proof.identity = _pty_identity(session)
         if cancelled or cancellation_requested():
             self.close(session_id)
             raise ToolCancelled("PTY 启动已被取消")
-        try:
-            self._drain(session)
-        except BaseException:
-            try:
-                self.close(session_id)
-            except Exception:
-                logging.getLogger(__name__).exception("PTY_READER_START_CLEANUP_FAILED")
-            raise
         _ensure_sweeper_started(self)
         return session
 
@@ -629,19 +641,21 @@ class PtySessionRegistry:
     # LLM: 先核原权限键和完整CAS；有写期限时内层锁与清退等待均不得重置预算，退役继续由原session负责。
     # 函数用途: 取得仍有效的会话；失效句柄拒绝复用，并在调用预算内请求原资源退出。
     def get(self, session_id: str, access_scope: PtyAccessScope | None = None, *, deadline=None) -> PtySession | None:
-        with source_process_boundary(deadline=deadline):
-            session = _session_in_scope(self, session_id, access_scope, deadline=deadline)
-            if session is None:
-                return None
-            if process_source_configurations_current(
-                    session.source_configurations, owner_home=session.access_scope.protected_persona_root
-                    or session.access_scope.owner_home, full_access=not bool(session.access_scope.owner_home)):
-                return session
-            if deadline is None:
-                self.close(session_id, access_scope)
-            else:
-                _retire_stale_for_write(self, session, deadline)
+        session = _session_in_scope(self, session_id, access_scope, deadline=deadline)
+        if session is None:
             return None
+        owner_home = session.access_scope.protected_persona_root or session.access_scope.owner_home
+        full_access = not bool(session.access_scope.owner_home)
+        with source_process_boundary(deadline=deadline, admission="lookup", owner_home=owner_home,
+                                     full_access=full_access):
+            if process_source_configurations_current(session.source_configurations, owner_home=owner_home,
+                                                     full_access=full_access):
+                return session
+        if deadline is None:
+            self.close(session_id, access_scope)
+        else:
+            _retire_stale_for_write(self, session, deadline)
+        return None
 
     # LLM: 通知仅进入原注册表；相关依赖完整CAS不同才处理，跨owner不擅自停止，未确认抛错阻止提交。
     # 函数用途: 切源前清退本注册表持有的旧版本PTY。
@@ -665,7 +679,7 @@ class PtySessionRegistry:
         try:
             if session.closed or session.process.poll() is not None:
                 raise PtyWriteError("COMMAND_FAILED", 0)
-            with _borrow_session_fd(session, deadline=deadline):
+            with _borrow_session_fd(session, deadline=deadline, activity=True):
                 _write_session_bytes(session, data, deadline)
         except PtyWriteError:
             raise
@@ -673,7 +687,6 @@ class PtySessionRegistry:
             raise PtyWriteError("COMMAND_FAILED", 0) from exc
         finally:
             session.write_lock.release()
-        session.last_active_at = time.time()
         return session
 
     # LLM: TIOCSWINSZ/TIOCGWINSZ 共用 FD 借用；保留原 PtySession 返回值和旧调用方属性访问。
@@ -693,14 +706,13 @@ class PtySessionRegistry:
         import termios
 
         packed = struct.pack("HHHH", rows, columns, 0, 0)
-        with _borrow_session_fd(session):
+        with _borrow_session_fd(session, activity=True):
             if session.closed or session.process.poll() is not None:
                 return session
             fcntl.ioctl(session.master_fd, termios.TIOCSWINSZ, packed)
             actual = fcntl.ioctl(session.master_fd, termios.TIOCGWINSZ, struct.pack("HHHH", 0, 0, 0, 0))
             actual_rows, actual_columns, _, _ = struct.unpack("HHHH", actual)
             session.resize_readback = (actual_columns, actual_rows)
-        session.last_active_at = time.time()
         return session
 
     # LLM: 终止复用进程树和 PID 实例核对；重复 close 串行，未确认退出保留句柄和真实状态。
@@ -949,18 +961,32 @@ def _ensure_sweeper_started(registry: PtySessionRegistry) -> None:
 def _sweep_idle_sessions(registry: PtySessionRegistry, now: float | None = None) -> tuple[str, ...]:
     moment = time.time() if now is None else float(now)
     with registry._lock:
-        expired = [
-            session for session in registry._sessions.values()
-            if (timeout := _session_idle_timeout(registry, session)) > 0
-            and not _source_resource_retired(session) and moment - session.last_active_at > timeout
-        ]
+        sessions = tuple((session, _session_idle_timeout(registry, session)) for session in registry._sessions.values())
+    expired = []
+    for session, timeout in sessions:
+        with session.io_condition:
+            if _session_due_for_retirement(session, timeout, moment):
+                expired.append((session, session.activity_generation))
     reclaimed = []
-    for session in expired:
+    for session, generation in expired:
+        with registry._lock, session.io_condition:
+            timeout = _session_idle_timeout(registry, session)
+            current = time.time() if now is None else moment
+            if (registry._sessions.get(session.session_id) is not session
+                    or session.activity_generation != generation
+                    or not _session_due_for_retirement(session, timeout, current)):
+                continue
+            session.retiring = True
         registry.close(session.session_id)
         reclaimed.append(session.session_id)
     with registry._lock:
         _prune_finished_sessions(registry)
     return tuple(reclaimed)
+
+
+def _session_due_for_retirement(session, timeout, moment):
+    return (timeout > 0 and not session.io_users and not _source_resource_retired(session)
+            and moment - session.last_active_at > timeout)
 
 
 # LLM: 调用方持registry锁；只有完整树退役记录可裁剪，poll/closed/历史上限均不免除未知资源责任。
@@ -1315,7 +1341,7 @@ class TerminalSessionTool(BaseTool):
                 ),
             )
         except AgentsContractError as exc:
-            return self._error("SANDBOX_UNAVAILABLE", exc.code)
+            return self._error("SANDBOX_UNAVAILABLE", exc.code, effect_outcome="not_started")
         except SandboxUnavailable as exc:
             return self._error("SANDBOX_UNAVAILABLE", str(exc))
         except PtySessionLimitError as exc:
@@ -1510,6 +1536,8 @@ __all__ = ["PtyReadableSession", "PtyReadableSessionResolver", "PtySessionLimitE
 # LLM: 原session串行清退；新PTY先保留组长身份再拍树快照，旧已回收PID不得补发信号或冒充后代已退役。
 # 函数用途: 安全关闭原进程树并保留真实回执，只有确认后才关闭FD。
 def _close_known_session(session):
+    with session.io_condition:
+        session.retiring = True
     with session.close_lock:
         if session.termination is None or not session.termination.confirmed:
             session.termination = _retire_session_process(session.process)
@@ -1723,27 +1751,27 @@ def _checkpoint_cleanup_proofs(registry, session_ids):
     return {session_id: snapshot for session_id, snapshot, _ in ready}
 
 
-# LLM: 复用同一可重入来源锁，get仍核原权限和CAS；等锁超时必须报零写入，不得删锁绕过准入。
-# 函数用途: 把PTY来源检查的锁等待纳入输入的原始期限。
+# 等来源准入超时保留零写入回执，且不重置输入的原始期限。
 def _get_session_for_write(registry, session_id, access_scope, deadline):
     _check_write_deadline(deadline, 0)
     try:
-        with source_process_boundary(deadline=deadline):
-            session = registry.get(session_id, access_scope, deadline=deadline)
+        session = registry.get(session_id, access_scope, deadline=deadline)
     except TimeoutError as exc:
         raise PtyWriteError("TOOL_TIMEOUT", 0) from exc
     _check_write_deadline(deadline, 0)
     return session
 
 
-# LLM: macOS 在最后一个 slave FD 关闭时会丢弃 master 里尚未读走的输出；父进程留一份 slave 直到尾部排空，
-#   这样退出前的最后输出仍可读到（读完返回 EAGAIN 而不是 EOF，终态由组长退出观察决定）。其它平台照旧立即关闭。
-# 函数用途: 决定启动后父进程是否保留 slave FD，返回保留的 FD 或 -1。
-def _hold_slave_for_tail(slave_fd: int) -> int:
+def _release_parent_slave(session):
+    # macOS 最后一个 slave 关闭时会丢弃未读输出，保留至完整尾部排空。
     if sys.platform == "darwin":
-        return slave_fd
-    os.close(slave_fd)
-    return -1
+        return
+    with session.io_condition:
+        if session.closed:
+            return
+        descriptor = session.tail_hold_fd
+        session.tail_hold_fd = -1
+    os.close(descriptor)
 
 
 # 进程退出观察不能等待进程组清退或持久回执；后两者留给独立有界工位。
@@ -1767,8 +1795,15 @@ def _submit_pty_retirement(registry, session):
 
 def _drain_session_io(registry, session):
     # 注册使用原 master 的副本，避免外部 close 后 selector 误读已经复用的文件号。
-    with _borrow_session_fd(session, draining=True):
-        fd = os.dup(session.master_fd)
+    try:
+        with _borrow_session_fd(session, draining=True):
+            fd = os.dup(session.master_fd)
+    except OSError:
+        # 来源换代可能在子进程登记后、建立读监听前完成清退。
+        with session.io_condition:
+            if session.closed or session.fd_closing:
+                return
+        raise
 
     def read_ready():
         if not session.read_lock.acquire(blocking=False):
@@ -1814,15 +1849,20 @@ def _drain_session_io(registry, session):
 # LLM: 借用入口锁等待遵守原write期限；最终计数释放必须完成，不能因超时丢失尚在使用的FD责任。
 # 函数用途: 让双向读写共享活FD，closing时只排空既有IO，最后释放唤醒close。
 @contextmanager
-def _borrow_session_fd(session, *, draining=False, deadline=None):
+def _borrow_session_fd(session, *, draining=False, deadline=None, activity=False):
     with _session_lock(session.io_condition, deadline):
-        if session.closed or (session.fd_closing and (not draining or not session.io_users)):
+        if (session.closed or (session.retiring and not draining)
+                or (session.fd_closing and (not draining or not session.io_users))):
             raise OSError("PTY_FD_CLOSED")
         session.io_users += 1
+        if activity:
+            session._record_activity()
     try:
         yield
     finally:
         with session.io_condition:
+            if activity:
+                session._record_activity()
             session.io_users -= 1
             session.io_condition.notify_all()
 

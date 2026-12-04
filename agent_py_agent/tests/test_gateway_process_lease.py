@@ -1,13 +1,14 @@
 """进程心跳、混合期请求续租与原执行栅栏的行为回归。"""
 from __future__ import annotations
 
+import errno
 import os
 import time
 from types import SimpleNamespace
 
 import pytest
 
-from agent_py_agent.agent.gateway_parts import lease_service
+from agent_py_agent.agent.gateway_parts import daemon_metadata, lease_service
 from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
 from agent_py_agent.agent.gateway_parts.io import (
     gateway_lock_retirement_scope,
@@ -16,9 +17,17 @@ from agent_py_agent.agent.gateway_parts.io import (
 )
 from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
 from agent_py_agent.agent.gateway_parts.queue_service import claim_request, ensure_gateway_folders
-from agent_py_agent.agent.gateway_parts.recovery import recover_gateway_processing_requests_report
+from agent_py_agent.agent.gateway_parts.recovery import (
+    gateway_stale_processing,
+    recover_gateway_processing_requests_report,
+)
 from agent_py_agent.agent.gateway_parts.request_client import GatewayAskParams, submit_gateway_ask
+from agent_py_agent.agent.gateway_parts.request_owner_binding import (
+    bind_request_owner,
+    frozen_request_owner,
+)
 from agent_py_agent.agent.gateway_parts.standalone_lifecycle import standalone_lifecycle_guard
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
 from agent_py_agent.cli.gateway_loops import _write_gateway_heartbeat
 from agent_py_agent.tests.test_takeover_p1_sidecar_lifecycle import _old_birth, _write_stop_fact
 
@@ -181,3 +190,70 @@ def test_new_claim_requires_its_own_heartbeat_to_enable_process_mode(tmp_path):
     request = read_json_file(claim.path)
     assert request["lease_process_identity"] == build_process_identity()
     assert "lease_process" not in request
+
+
+@pytest.mark.parametrize("channel", ["local", "feishu"], ids=["local-main", "feishu-scoped"])
+@pytest.mark.parametrize(("observed_birth", "expected_live"), [(202, False), (101, True), (None, None)])
+def test_process_lease_recovery_after_eperm_verifies_original_birth(tmp_path, monkeypatch, channel, observed_birth, expected_live):
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    base = SimpleNamespace(
+        config=SimpleNamespace(gateway_per_user_owner_scoping=True),
+        home_paths=SimpleNamespace(root=tmp_path),
+    )
+    expected_owner = OwnerIdentity.local_main()
+    user = "local-agent"
+    options = {}
+    if channel == "feishu":
+        user = "ou_wave_p"
+        expected_owner = OwnerIdentity.provider_user(channel, user)
+        options = {"channel_chat_type": "p2p", "channel_chat_id": "oc_wave_p"}
+    request_id, pending, _ = submit_gateway_ask(
+        paths, params=GatewayAskParams(
+            prompt="进程出生代次", save=False, channel=channel, chat_session_id="lease-recovery",
+            canonical_user_id=user, channel_user_id=user, **options,
+        ),
+    )
+    write_json_file_atomic(pending, bind_request_owner(base, read_json_file(pending)))
+    claim = claim_request(paths, pending)
+    assert claim is not None
+    payload = read_json_file(claim.path)
+    assert frozen_request_owner(payload) == expected_owner
+    pid = 876543
+    identity = {"host_id": daemon_metadata.process_host_id(), "pid": pid, "start_time": 101}
+    payload.update(lease_process={"worker": "C", "generation": "", "mode": "process"}, lease_process_identity=identity)
+    write_json_file_atomic(claim.path, payload)
+    before = claim.path.read_bytes()
+    kill = daemon_metadata.os.kill
+    observe = daemon_metadata._process_start_observation
+
+    def deny_signal(process_id, signal):
+        if process_id != pid:
+            return kill(process_id, signal)
+        assert signal == 0
+        raise PermissionError(errno.EPERM, "观察不到原 PID 的信号权限")
+
+    def observe_birth(process_id, recorded_start=None):
+        if process_id != pid:
+            return observe(process_id, recorded_start)
+        assert recorded_start == 101
+        return observed_birth
+
+    monkeypatch.setattr(daemon_metadata.os, "kill", deny_signal)
+    monkeypatch.setattr(daemon_metadata, "_process_start_observation", observe_birth)
+    assert daemon_metadata.process_identity_is_live(identity) is expected_live
+    assert [item["request_id"] for item in gateway_stale_processing(paths, timeout_seconds=1)] == (
+        [request_id] if expected_live is False else []
+    )
+
+    receipt = recover_gateway_processing_requests_report(paths, startup=True, timeout_seconds=1)
+    assert not receipt.load_errors
+    assert receipt.summary["checked"] == 1
+    if expected_live is False:
+        assert receipt.summary["requeued"] == 1
+        assert not claim.path.exists()
+        assert frozen_request_owner(read_json_file(pending)) == expected_owner
+    else:
+        assert receipt.summary["requeued"] == receipt.summary["failed"] == 0
+        assert claim.path.read_bytes() == before
+        assert not pending.exists()

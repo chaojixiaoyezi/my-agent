@@ -288,7 +288,7 @@ def complete_process_identity(value: object) -> dict[str, object] | None:
     return {"host_id": host_id, "pid": pid, "start_time": start}
 
 
-# LLM: 仅同源精确观察判死；身份验证禁止 TTL 命中，EPERM/异来源/不可见保持未知。
+# LLM: 仅同源精确观察判死；EPERM 后仍核对出生代次，异来源或不可观察时保持未知。
 # 函数用途: 只读核验原进程身份，不发停止信号、启动进程或补执行许可。
 def process_identity_is_live(identity: object) -> bool | None:
     if not isinstance(identity, dict):
@@ -309,6 +309,9 @@ def process_identity_is_live(identity: object) -> bool | None:
     else:
         try:
             os.kill(pid, 0)
+        except PermissionError:
+            # PID 仍存在。只读出生代次才能确认它是否属于原租约。
+            pass
         except OSError as error:
             return False if error.errno == errno.ESRCH else None
     token = _FRESH_PROCESS_OBSERVATION.set(True)
