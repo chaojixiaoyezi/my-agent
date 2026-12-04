@@ -510,7 +510,8 @@ def test_gateway_rich_event_reaches_same_tui_projection(tmp_path):
 
     path = tmp_path / "chunks.jsonl"
     writer = BufferedChunkStreamWriter(path, rich_transcript=True)
-    data = {"schema": "model_runtime_metrics.v1", "model_rounds": 2, "tool_count": 4, "input_tokens": 2300, "sampled_at_ns": 10, "api_key": "never-copy"}
+    data = {"schema": "model_runtime_metrics.v1", "model_rounds": 2, "tool_count": 4, "input_tokens": 2300,
+            "sampled_at_ns": 10, "model_name": "current-model", "api_key": "never-copy"}
     assert writer.write_model_metrics(data)
     writer.close()
     runtime = TuiRuntime("gateway-metrics")
@@ -519,6 +520,7 @@ def test_gateway_rich_event_reaches_same_tui_projection(tmp_path):
     assert row["kind"] == "model_metrics_updated"
     assert turn.on_gateway_event(row)
     assert runtime.store.snapshot().status.model_metrics["tool_count"] == 4
+    assert runtime.store.snapshot().selected_model_name == "current-model"
     assert "never-copy" not in path.read_text()
     assert not any(b.role == "assistant" for b in runtime.store.snapshot().active_blocks)
 

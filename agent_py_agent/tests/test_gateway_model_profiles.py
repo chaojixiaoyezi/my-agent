@@ -117,7 +117,7 @@ def test_cold_owner_model_menu_does_not_initialize_agent(tmp_path, monkeypatch):
     assert not list((tmp_path / "owners").rglob("model_usage/*.jsonl"))
 
 
-def test_model_metadata_busy_roundtrip_only_marks_list_retryable(tmp_path, monkeypatch):
+def test_model_list_roundtrip_reads_committed_binding_while_channel_lock_is_held(tmp_path):
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.gateway_parts.http_service import (
         GatewayHTTPServer,
@@ -131,20 +131,41 @@ def test_model_metadata_busy_roundtrip_only_marks_list_retryable(tmp_path, monke
         my_agent_home=str(tmp_path / "home")), tmp_path / "workspace")
     server = GatewayHTTPServer(0, gateway_paths(agent), params=GatewayHTTPServerParams(agent=agent))
 
-    def busy(*args, **kwargs):
-        raise BlockingIOError("original_file_transition_busy")
-
-    monkeypatch.setattr(model_profile_service, "_scoped_model_host", busy)
     server.start()
     try:
         agent.config.gateway_port = server.server.server_address[1]
         client = GatewayChatClientAgent(None, agent.config, tmp_path, [tmp_path / "workspace"], agent.home_paths)
-        for operation in ("list", "select"):
-            result = client.request_models(session_id="wire-busy", operation=operation)
-            assert result["ok"] is False
-            assert result["error_code"] == "MODEL_METADATA_BUSY"
-            assert result["error_type"] == "BlockingIOError"
-            assert result["retryable"] is (operation == "list")
+        session = "wire-busy"
+        selector = {"channel": "chat", "channel_conversation_id": session, "channel_user_id": "local-agent"}
+        with agent.conversation_store.threads.channel_transition(**selector):
+            cold = client.request_models(session_id=session, operation="list")
+            assert cold["ok"] and cold["selection_scope"] == "owner_default"
+            assert not cold["thread_id"] and "selection_binding" not in cold
+        profile_id = str(uuid4())
+        assert client.request_models(session_id=session, operation="add", payload={
+            "profile_id": profile_id, "profile": profile(),
+        })["ok"]
+        thread = agent.conversation_store.threads.resolve(**selector)
+        assert thread is not None
+        with agent.conversation_store.threads.channel_transition(**selector):
+            listing = client.request_models(session_id=session, operation="list")
+            assert listing["ok"] and listing["thread_id"] == thread.thread_id
+            assert listing["selection_revision"] == thread.model_selection_revision
+            assert listing["selection_binding"] == selector
+            result = client.request_models(session_id=session, operation="select", payload={"profile_id": profile_id})
+            assert result["error_code"] == "MODEL_METADATA_BUSY" and result["retryable"] is False
             assert result["effect_outcome"] == "unknown" and result["next_action"]
+        expected = {"profile_id": profile_id, "expected_thread_id": thread.thread_id,
+                    "expected_revision": listing["selection_revision"]}
+        mismatch = client.request_models(session_id=session, operation="select", payload={
+            **expected, "expected_thread_id": "thread-replaced",
+        })
+        assert mismatch["error_code"] == "MODEL_SELECTION_CONDITION_MISMATCH"
+        assert mismatch["field"] == "expected_thread_id" and mismatch["effect_outcome"] == "not_started"
+        assert client.request_models(session_id=session, operation="select", payload=expected)["ok"]
+        latest = client.request_models(session_id=session, operation="list")
+        assert latest["selected"] == profile_id and latest["selection_revision"] > listing["selection_revision"]
+        stale = client.request_models(session_id=session, operation="select", payload=expected)
+        assert stale["field"] == "expected_revision" and stale["effect_outcome"] == "not_started"
     finally:
         server.stop()

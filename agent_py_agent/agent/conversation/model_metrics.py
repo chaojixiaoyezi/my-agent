@@ -139,11 +139,14 @@ def public_model_metrics(value: object) -> dict[str, object]:
     counted_calls = public_cache_counted_calls(value.get("cache_counted_calls"))
     decision_calls = int(_number(value.get("decision_call_count")) or 0)
     decision_input = _number(value.get("decision_input_tokens"))
+    raw_model_name = value.get("model_name")
+    model_name = raw_model_name.strip()[:80] if isinstance(raw_model_name, str) else ""
     decision = {key: int(_number(value.get(key)) or 0) for key in _DECISION_COUNTS}
     if "decision_unknown_failures" not in value:
         decision["decision_unknown_failures"] = decision["decision_failure_count"]
     return {
         "schema": _SCHEMA,
+        **({"model_name": model_name} if model_name else {}),
         **{key: int(_number(value.get(key)) or 0) for key in _COUNTS},
         **{key: int(_number(value[key])) for key in _REQUEST_LATENCY_COUNTS
            if key in value and _number(value[key]) is not None},
@@ -407,10 +410,13 @@ def _publish_metrics(agent: object, params: object, *, pending: bool, tool_count
     totals = _previous_totals(agent, params, thread_id, str(summary.get("usage_scope_id") or ""))
     _add_usage(totals, summary)
     payload = {**previous, **totals, "schema": _SCHEMA, "sampled_at_ns": time.time_ns()}
+    # 辅助用量可以先于本回合主模型到达，不能把上次主请求的名字当作本回合观测。
+    payload.pop("model_name", None)
     for key in _REQUEST_LATENCY_COUNTS:
         payload.pop(key, None)
     payload.update(_request_latency_metrics(summary))
     if not usage_only:
+        payload["model_name"] = getattr(getattr(agent, "backend", None), "model_name", "")
         decision = (summary.get("purpose_breakdown") or {}).get("decision", {})
         payload.update(model_rounds=int(summary.get("logical_model_turn_count") or 0) - int(decision.get("logical_model_turn_count") or 0),
             retry_count=sum(int(summary.get(key) or 0) - int(decision.get(key) or 0) for key in ("model_retry_count", "provider_http_retry_count")),
