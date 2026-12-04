@@ -25,11 +25,20 @@ from agent_py_agent.agent.runtime_db.tool_result_blobs import (
 )
 from agent_py_agent.agent.user_space import storage_migration
 from agent_py_agent.cli.restore_runtime_archive import restore_runtime_archive_segment
+from agent_py_agent.tests.test_s2_5_tool_result_blobs import _packed_location
 
 
 @pytest.fixture
 def published(tmp_path, monkeypatch):
     return _publish(tmp_path, monkeypatch)[:4]
+
+
+def _remove_packed_bodies(home, *refs):
+    paths = {_packed_location(home, ref)[0] for ref in refs}
+    root = next(iter(paths)).parent
+    for path in paths:
+        path.unlink()
+    (root / "index.sqlite3").unlink()
 
 
 def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_supplement=False,
@@ -46,7 +55,8 @@ def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_sup
         data = blob.data.replace(b'"legacy":true', values.encode("utf-8"))
         blob = ToolResultBlob(hashlib.sha256(data).hexdigest(), data)
         slim["externalized"].update(ref=blob.ref, bytes=len(blob.data))
-    write_tool_result_blob(tmp_path, blob)
+    if not with_supplement:
+        write_tool_result_blob(tmp_path, blob)
     with repo.transaction() as conn:
         conn.execute("UPDATE agent_runs SET status='done'")
         conn.execute("UPDATE agent_attempts SET status='done', ended_at=2")
@@ -66,9 +76,6 @@ def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_sup
             )
             if idx == 1:
                 commit_tool_result_blob(conn, tmp_path, op_id, blob, shard_locked=True)
-    blob_path = tmp_path / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json"
-    if with_supplement:
-        blob_path.unlink()
     monkeypatch.setattr(storage_migration, "DOMAIN_ORDER", ("runtime",))
     for _ in range(3):
         receipt = storage_migration.run_storage_migration_slice(
@@ -111,7 +118,7 @@ def _publish(tmp_path, monkeypatch, *, with_supplement=False, changed_before_sup
         )
         conn.execute("DELETE FROM tool_operation_result_blobs")
         conn.execute("DELETE FROM tool_operations")
-    blob_path.unlink()
+    _remove_packed_bodies(tmp_path, blob.ref)
     return repo, chains, segment, original_body, supplementary
 
 
@@ -440,8 +447,7 @@ def test_native_late_blob_publications_restore_all_original_rows(tmp_path, monke
         )
         conn.execute("DELETE FROM tool_operation_result_blobs")
         conn.execute("DELETE FROM tool_operations")
-    for _, blob in blobs:
-        (tmp_path / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json").unlink()
+    _remove_packed_bodies(tmp_path, *(blob.ref for _, blob in blobs))
 
     supplements = tuple((segment["relative_path"], segment["sha256"]) for segment in view.segments[1:])
     if supplements:

@@ -35,6 +35,7 @@ from agent_py_agent.agent.user_space.storage_lanes import (
     StorageLaneRequest,
     validate_lane_receipt,
 )
+from agent_py_agent.tests.test_s2_5_tool_result_blobs import _discover_legacy, _switch_to_legacy
 
 DAY = 86400.0
 
@@ -412,7 +413,7 @@ def test_missing_segment_preserves_externalized_blob_refs_and_files(tmp_path):
         assert set(kept_refs) == seg0_ops | {"op-0005"}
         for op_id in seg0_ops:
             b = blob_refs[op_id]
-            assert (owner_root / "data" / "tool_operation_results" / b.digest[:2] / f"{b.digest}.json").is_file()
+            assert blobs.read_tool_result_body(owner_root, b.digest) == b.data
     finally:
         conn.close()
 
@@ -695,7 +696,7 @@ def test_110mib_transient_blob_absence_preserves_body_across_orphan_grace_and_ba
         conn.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchall()
         assert (owner_root / "runtime.db").stat().st_size > 100 * 1024 * 1024
 
-        blob_file = owner_root / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json"
+        blob_file = _switch_to_legacy(owner_root, blob.ref)
         withheld = tmp_path / "temporarily-withheld-body"
         blob_file.rename(withheld)
 
@@ -755,7 +756,13 @@ def test_110mib_transient_blob_absence_preserves_body_across_orphan_grace_and_ba
         assert {r[0] for r in conn.execute("SELECT operation_id FROM tool_operations")} == {"filler-1536"}
         assert conn.execute("SELECT COUNT(*) FROM tool_operation_result_blobs").fetchone()[0] == 0
 
-        even_later = later + blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 600
+        # 孤儿入队使用 runtime 的实际时钟，因此按持久化的入队时间推进清扫。
+        orphaned_at = conn.execute("SELECT orphaned_at FROM tool_operation_result_blob_orphans WHERE blob_ref=?",
+                                   (blob.ref,)).fetchone()[0]
+        even_later = max(later, orphaned_at) + blobs.TOOL_RESULT_BLOB_GRACE_SECONDS + 600
+        # W2 旧正文只有合包核验后才会删除。
+        os.utime(blob_file, (past, past))
+        _discover_legacy(owner_root, blob)
         swept2 = blobs.sweep_tool_result_blobs(conn, owner_root, cursor=0, max_files=128, now=even_later)
         assert swept2[3] == 1 and not blob_file.is_file()
 
@@ -803,7 +810,7 @@ def test_legacy_published_missing_marker_segment_preserves_hot_body_and_backfill
             )
         conn.commit()
 
-        blob_file = owner_root / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json"
+        blob_file = _switch_to_legacy(owner_root, blob.ref)
         withheld = tmp_path / "withheld-legacy"
         blob_file.rename(withheld)
         _seal_all(owner_root, now=now, expected_highwater=5)
@@ -869,7 +876,7 @@ def test_missing_marker_allows_legal_expiry_past_audit_days_and_respects_holds(t
                  json.dumps({"result": slim}), past + idx, past + idx + 2),
             )
             blobs.commit_tool_result_blob(conn, owner_root, op_id, blob, shard_locked=True)
-            (owner_root / "data" / "tool_operation_results" / blob.digest[:2] / f"{blob.digest}.json").unlink()
+            _switch_to_legacy(owner_root, blob.ref).unlink()
         conn.commit()
 
         _seal_all(owner_root, now=now, expected_highwater=3)
