@@ -23,6 +23,7 @@ from agent_py_agent.agent.observability.telemetry_ledger import (
     _stats,
     _sum_usage,
     _usage,
+    _validate_offset_page,
 )
 from agent_py_agent.agent.observability.telemetry_ledger import (
     TASK_CALL_SCHEMA as SCHEMA,
@@ -354,8 +355,7 @@ class TaskCallInspector:
         """报告页显式携带部分覆盖与有界诊断；查询不修改或隔离移动源文件。"""
         if filters.keys() - {"status", "trigger_kind", "since", "until"}:
             raise ValueError("unknown filter")
-        if type(limit) is not int or type(cursor) is not int or min(limit, cursor) < 0:
-            raise ValueError('invalid pagination')
+        _validate_offset_page(limit, cursor)
         diagnostics = dict(skipped_tasks=0, errors=[])
         groups = {}
         tool_coverage = None

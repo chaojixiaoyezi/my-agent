@@ -37,6 +37,26 @@ from .operations import (
     RuntimeConflictError,
 )
 
+_UPDATE_OUTBOX_SETTLEMENT = (
+    "UPDATE outbox_entries SET status = ?, provider_evidence_json = ?, "
+    "next_retry_at = ?, settled_at = ?, updated_at = ? WHERE outbox_id = ?"
+)
+
+
+# LLM: RuntimeDB 事件投影保留 seq 和准确执行身份并解析 payload JSON；要求非空合法行，损坏应传播而不伪造空事件。
+# 函数用途: 将事件数据库行转换为供调用方读取的字典，不修改原账。
+def conn_row_to_event(row: sqlite3.Row) -> dict[str, Any]:
+    return {
+        "seq": row["seq"],
+        "event_id": row["event_id"],
+        "event_type": row["event_type"],
+        "attempt_id": row["attempt_id"],
+        "agent_run_id": row["agent_run_id"],
+        "task_run_id": row["task_run_id"],
+        "payload": json.loads(row["payload_json"] or "{}"),
+        "created_at": row["created_at"],
+    }
+
 
 # LLM: 该 mixin 只保存消息投递事实；TaskRun 终态由 RuntimeRepository 的
 # 执行生命周期入口负责，避免投递与任务收口互相卡死。
@@ -186,20 +206,9 @@ class RuntimeDeliveryMixin:
             merged = dict(json.loads(existing["provider_evidence_json"] or "{}"))
             merged.update({f"attempt_{int(row['attempts'])}": evidence})
             conn.execute(
-                """
-                UPDATE outbox_entries
-                SET status = ?, provider_evidence_json = ?, next_retry_at = ?,
-                    settled_at = ?, updated_at = ?
-                WHERE outbox_id = ?
-                """,
-                (
-                    final_status,
-                    json.dumps(merged, ensure_ascii=False, sort_keys=True),
-                    next_retry_at,
-                    now if final_status == OUTBOX_ACKED else 0,
-                    now,
-                    outbox_id,
-                ),
+                _UPDATE_OUTBOX_SETTLEMENT,
+                (final_status, json.dumps(merged, ensure_ascii=False, sort_keys=True), next_retry_at,
+                 now if final_status == OUTBOX_ACKED else 0, now, outbox_id),
             )
             conn.commit()
         return self.outbox_entry(outbox_id)
@@ -458,8 +467,7 @@ class RuntimeDeliveryMixin:
                      and row['attempts'] >= MAX_DELIVERY_ATTEMPT_COUNT else status)
             evidence = json.loads(row['provider_evidence_json'] or '{}')
             evidence['attempt_' + str(row['attempts'])] = dict(provider_evidence or {})
-            conn.execute('UPDATE outbox_entries SET status=?, provider_evidence_json=?, '
-                'next_retry_at=?, settled_at=?, updated_at=? WHERE outbox_id=?',
+            conn.execute(_UPDATE_OUTBOX_SETTLEMENT,
                 (final, json.dumps(evidence, ensure_ascii=False, sort_keys=True), next_retry_at,
                  current if final == OUTBOX_ACKED else 0, current, claim['outbox_id']))
         return self.outbox_entry(claim['outbox_id'])
@@ -584,9 +592,8 @@ class RuntimeDeliveryMixin:
         """A.8 审计：某 task_run 的权威事件流。
 
         按 task_run_id 追索（repository.events_for_attempt 只按 attempt_id，
-        task_run.closed 事件挂在 task_run 级、attempt_id 为空）。字段形态与
-        conn_row_to_event 一致，避免从 delivery 反向 import repository
-        造成循环导入。
+        task_run.closed 事件挂在 task_run 级、attempt_id 为空）。
+        结构化输出由同一个 conn_row_to_event 投影，避免反向导入 repository。
         """
         with self._runtime_connection() as conn:
             rows = conn.execute(
@@ -596,16 +603,4 @@ class RuntimeDeliveryMixin:
                 """,
                 (task_run_id, int(limit)),
             ).fetchall()
-        return [
-            {
-                "seq": row["seq"],
-                "event_id": row["event_id"],
-                "event_type": row["event_type"],
-                "attempt_id": row["attempt_id"],
-                "agent_run_id": row["agent_run_id"],
-                "task_run_id": row["task_run_id"],
-                "payload": json.loads(row["payload_json"] or "{}"),
-                "created_at": row["created_at"],
-            }
-            for row in rows
-        ]
+        return [conn_row_to_event(row) for row in rows]

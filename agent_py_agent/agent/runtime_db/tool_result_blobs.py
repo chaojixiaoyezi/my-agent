@@ -10,9 +10,8 @@ import os
 import sqlite3
 import stat
 import time
-import uuid
 from collections.abc import Callable
-from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, closing, contextmanager
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -35,7 +34,20 @@ from ..io.readonly_sqlite import (
     _verify_sidefiles,
 )
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_scope import ensure_private_sqlite_birth
+from ..local_storage.cold_segment_engine import (
+    encode_json_frame,
+    file_stamp,
+    restore_missing_copy,
+    scan_segments,
+    segment_name,
+    sha256_hex,
+    sync_directory,
+    unlink_permission,
+    unlink_verified_leaf,
+    write_frame_chunks,
+)
 from ..settings.defaults import default_config_int
 from .schema import ensure_tool_result_blob_schema_generation
 from .tool_result_segments import (
@@ -110,7 +122,7 @@ def externalize_tool_result(result: Any, *, min_chars: int | None = None) -> tup
     if limit <= 0 or len(text) < limit:
         return result, None
     data = text.encode("utf-8")
-    blob = ToolResultBlob(hashlib.sha256(data).hexdigest(), data)
+    blob = ToolResultBlob(sha256_hex(data), data)
     output = result.get("output")
     slim = {**result, **{key: _placeholder(key) for key in fields}}
     slim["externalized"] = {
@@ -173,7 +185,7 @@ def read_tool_result_body(owner_home: Path, digest: str) -> bytes | None:
     except (OSError, ValueError, sqlite3.Error) as exc:
         packed_error = exc
     data = read_bytes_beneath(owner_home, _parts(digest))
-    if data is not None and hashlib.sha256(data).hexdigest() != digest:
+    if data is not None and sha256_hex(data) != digest:
         raise ToolResultBodyCorrupt("工具结果老副本摘要不一致")
     if data is None and isinstance(packed_error, DamagedFrame):
         raise ToolResultBodyCorrupt(str(packed_error)) from packed_error
@@ -433,10 +445,20 @@ def _index(home, *, write=False):
         if identity is None:
             raise FileNotFoundError(path)
         mode = "rw" if write else "ro"
-        with closing(sqlite3.connect(path.as_uri() + "?mode=" + mode, uri=True, timeout=1)) as db:
+        def verify_identity():
             verify()
             if _regular_identity(path, require_owner=True) != identity:
                 raise OSError("工具结果索引已被替换")
+
+        def before_connect():
+            # 容量等待期间目录或辅助文件可能变化，实际打开前按原身份再核验。
+            verify_identity()
+            _verify_sidefiles(path, transient_unlinked=True)
+
+        with closing(open_budgeted_sqlite(
+            path, path.as_uri() + "?mode=" + mode, uri=True, timeout=1, before_connect=before_connect,
+        )) as db:
+            verify_identity()
             db.row_factory = sqlite3.Row
             if write:
                 db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
@@ -476,17 +498,14 @@ def _unlink_checked(home, parts, stamp):
     if os.name == "nt":
         path = home.absolute().joinpath(*parts)
         with _portable_read_directory(path) as (_, verify):
-            if _stamp(file_identity_snapshot(path)[0]) != stamp:
+            if file_stamp(file_identity_snapshot(path)[0]) != stamp:
                 raise OSError("工具结果在删除前被更改")
             verify()
             path.unlink()
         return
     parent = open_directory_beneath(home, parts[:-1])
     try:
-        if _stamp(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False)) != stamp:
-            raise OSError("工具结果在删除前被更改")
-        os.unlink(parts[-1], dir_fd=parent)
-        os.fsync(parent)
+        unlink_verified_leaf(parent, parts[-1], stamp, changed=OSError("工具结果在删除前被更改"))
     finally:
         os.close(parent)
 
@@ -499,7 +518,7 @@ def _read_row(home, row):
                 or hdr["original_relpath"] != row["original_relpath"]):
             raise DamagedFrame("工具结果索引与段头不一致")
         data = stream.read(row["length"])
-        if len(data) != row["length"] or hashlib.sha256(data).hexdigest() != row["sha256"]:
+        if len(data) != row["length"] or sha256_hex(data) != row["sha256"]:
             raise DamagedFrame("工具结果段正文摘要不一致")
         return data
 
@@ -531,7 +550,7 @@ def indexed_or_uncertain(home, digest):
 
 def _append(home, db, digest, data, now, bucket, max_bytes, legacy):
     hdr = _header(digest, len(data), now)
-    prefix = json.dumps(hdr, separators=(",", ":")).encode("ascii") + b"\n"
+    prefix = encode_json_frame(hdr)
     size = len(prefix) + len(data)
     last = db.execute("SELECT segment,end_pos FROM segments WHERE bucket=? AND retiring=0 ORDER BY rowid DESC LIMIT 1",
                       (bucket,)).fetchone()
@@ -553,20 +572,13 @@ def _append(home, db, digest, data, now, bucket, max_bytes, legacy):
                 fd = None
     new = fd is None
     if new:
-        name = f"{bucket}-{uuid.uuid4().hex}.pack"
+        name = segment_name(bucket, ".pack")
         fd = open_private_lock_beneath(home, _segment_parts(name), exclusive=True)
     with os.fdopen(fd, "r+b") as stream:
         start = stream.seek(0, os.SEEK_END)
-        stream.write(prefix)
-        stream.write(data)
-        stream.flush()
-        os.fsync(stream.fileno())
+        write_frame_chunks(stream, (prefix, data))
     if new and os.name != "nt":
-        parent = open_directory_beneath(home, SEGMENTS)
-        try:
-            os.fsync(parent)
-        finally:
-            os.close(parent)
+        sync_directory(home, SEGMENTS)
     with db:
         if new:
             db.execute("INSERT INTO segments(segment,bucket,end_pos,last_use) VALUES(?,?,?,?)",
@@ -580,7 +592,7 @@ def _append(home, db, digest, data, now, bucket, max_bytes, legacy):
 
 
 def _store(home, db, digest, data, now, bucket, max_bytes, *, legacy):
-    if hashlib.sha256(data).hexdigest() != digest:
+    if sha256_hex(data) != digest:
         raise ValueError("工具结果源文件摘要不一致")
     row = db.execute("SELECT b.* FROM blobs b JOIN segments s USING(segment) WHERE b.sha256=? AND s.retiring=0",
                      (digest,)).fetchone()
@@ -620,10 +632,6 @@ def pin_prepared(home, digest):
                              "(SELECT segment FROM blobs WHERE sha256=?)", (time.time(), digest)).rowcount
         if not changed:
             raise ValueError("请先在 runtime 写事务外写入工具结果正文，再登记引用")
-
-
-def _stamp(info):
-    return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns, info.st_nlink
 
 
 class _WriterBusy(TimeoutError):
@@ -686,13 +694,13 @@ def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts):
 
 def _unlink_verified_copy(home, row, source, unlink_guard=None):
     digest = row["sha256"]
-    before = _stamp(os.fstat(source.fileno()))
+    before = file_stamp(os.fstat(source.fileno()))
     if hashlib.file_digest(source, "sha256").hexdigest() != digest:
         raise DamagedFrame("老正文摘要不符，保留原件")
     _read_row(home, row)
     # 已有原生段时，旧文件后来才进入迁移；它仍须获得完整冷静期。
     sealed_at = max(row["packed_at"], row["legacy_at"])
-    with unlink_guard(sealed_at) if unlink_guard is not None else nullcontext(True) as allowed:
+    with unlink_permission(unlink_guard, sealed_at) as allowed:
         if not allowed:
             return None
         if os.name == "nt":
@@ -809,35 +817,42 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
             return facts
     except FileNotFoundError:
         return facts
-    try:
-        with os.scandir(directory) as entries:
-            for entry in entries:
-                if not _SEGMENT.fullmatch(entry.name):
+
+    def restore_segment(name: str) -> None:
+        with os.fdopen(_open_read(home, _segment_parts(name)), "rb") as stream:
+            while (hdr := _read_header(stream)) is not None:
+                if since_ts is not None and hdr["packed_at"] < since_ts:
+                    stream.seek(hdr["length"], os.SEEK_CUR)
                     continue
-                try:
-                    with os.fdopen(_open_read(home, _segment_parts(entry.name)), "rb") as stream:
-                        while (hdr := _read_header(stream)) is not None:
-                            if since_ts is not None and hdr["packed_at"] < since_ts:
-                                stream.seek(hdr["length"], os.SEEK_CUR)
-                                continue
-                            data = stream.read(hdr["length"])
-                            digest = hdr["sha256"]
-                            if hashlib.sha256(data).hexdigest() != digest:
-                                facts["skipped"] += 1
-                                continue
-                            parts = tuple(hdr["original_relpath"].split("/"))
-                            try:
-                                with legacy_lock(home, digest[:2]):
-                                    old = read_bytes_beneath(home, parts)
-                                    if old is None:
-                                        write_bytes_atomic_beneath(home, parts, data)
-                                        facts["restored"] += 1
-                                    else:
-                                        facts["existing" if old == data else "conflicts"] += 1
-                            except OSError:
-                                facts["skipped"] += 1
-                except (OSError, DamagedFrame):
+                data = stream.read(hdr["length"])
+                digest = hdr["sha256"]
+                if sha256_hex(data) != digest:
                     facts["skipped"] += 1
+                    continue
+                parts = tuple(hdr["original_relpath"].split("/"))
+                try:
+                    with legacy_lock(home, digest[:2]):
+                        outcome = restore_missing_copy(
+                            read_bytes_beneath(home, parts),
+                            data,
+                            lambda: write_bytes_atomic_beneath(home, parts, data),
+                            unchanged="existing",
+                        )
+                        facts[outcome] += 1
+                except OSError:
+                    facts["skipped"] += 1
+
+    def skip_damaged_segment(_name: str, _exc: Exception) -> None:
+        facts["skipped"] += 1
+
+    try:
+        scan_segments(
+            directory,
+            lambda name: _SEGMENT.fullmatch(name) is not None,
+            restore_segment,
+            on_error=skip_damaged_segment,
+            errors=(OSError, DamagedFrame),
+        )
     finally:
         if isinstance(directory, int):
             os.close(directory)
@@ -948,7 +963,7 @@ def _retire_segment(home, db, candidate, now, budget):
                 db.execute("UPDATE segments SET retiring=0,scan_offset=-1,last_use=? WHERE segment=?",
                            (now, name))
             return 1, 0, 0
-        _unlink_checked(home, parts, _stamp(info))
+        _unlink_checked(home, parts, file_stamp(info))
         size = info.st_size
     except FileNotFoundError:
         size = 0

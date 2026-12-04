@@ -25,7 +25,6 @@ from ..common.json_io import (
     write_private_json_file_atomic_unlocked,
 )
 from ..common.nofollow_fs import open_directory_beneath, read_bytes_beneath
-from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_pool import open_budgeted_sqlite
 from ..io.sqlite_probe import require_plain_sqlite_files, sqlite_connections_locked_out
 from ..runtime_db.recovery_guard import (
@@ -270,12 +269,6 @@ def _load(db):
 def _save(db, state, phase):
     state["phase"] = phase
     write_private_json_file_atomic_unlocked(_journal(db), state)
-
-
-# 函数用途: 主库暂缺时区分首次建库与待恢复切换。
-def _shadow_switch_unsettled(path):
-    state = _load(Path(path))
-    return state is not None and state["phase"] in _SWITCH_PHASES
 
 
 # 函数用途: 仅在跨进程连接已延期后读取围栏的剩余时间。
@@ -529,17 +522,22 @@ def _realign(conn, records, *, has_fts, window=None):
     schema._write_local_state(conn, schema._FTS_ACTIVE_COMPLETE_KEY, "true" if has_fts else "false")
 
 
-# 函数用途: 转换离线影子、重建索引并将 WAL 完整合入主文件。
-def _convert(shadow, records, *, has_fts, epoch, window=None):
-    with closing(_open(shadow, writable=True)) as conn, (
+@contextmanager
+def _candidate_connection(path, window, *, writable=False):
+    with closing(_open(path, writable=writable)) as conn, (
         window.interruptible(conn) if window is not None else nullcontext()
     ):
+        yield conn
+
+
+# 函数用途: 转换离线影子、重建索引并将 WAL 完整合入主文件。
+def _convert(shadow, records, *, has_fts, epoch, window=None):
+    with _candidate_connection(shadow, window, writable=True) as conn:
         if _scalar(conn, "PRAGMA auto_vacuum") != 2:
             conn.execute("PRAGMA auto_vacuum=INCREMENTAL")
             conn.execute("VACUUM")
         conn.execute("PRAGMA journal_mode=WAL")
-        conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-        conn.execute("PRAGMA foreign_keys=ON")
+        schema._configure_local_wal_connection(conn)
         conn.row_factory = sqlite3.Row
         with conn:
             _realign(conn, records, has_fts=has_fts, window=window)
@@ -585,9 +583,7 @@ def _verify_fts(conn, records, *, window=None):
 
 # 函数用途: 验证完整性、日志模式、关键表、代号及索引样本。
 def _verify(shadow, records, expected, epoch, *, window=None):
-    with closing(_open(shadow)) as conn, (
-        window.interruptible(conn) if window is not None else nullcontext()
-    ):
+    with _candidate_connection(shadow, window) as conn:
         if (conn.execute("PRAGMA integrity_check").fetchmany(2) != [("ok",)]
                 or conn.execute("PRAGMA foreign_key_check").fetchone() is not None
                 or _scalar(conn, "PRAGMA auto_vacuum") != 2 or _scalar(conn, "PRAGMA journal_mode") != "wal"

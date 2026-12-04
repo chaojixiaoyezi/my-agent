@@ -17,7 +17,7 @@ import time
 import uuid
 from collections import deque
 from collections.abc import Callable, Iterator
-from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
@@ -30,6 +30,16 @@ from ..common.json_io import _flock_descriptor, jsonl_lines, read_jsonl_text_lin
 from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
+from ..io.sqlite_pool import SQLITE_READ_CAPACITY_REASONS, open_budgeted_sqlite
+from ..local_storage.cold_segment_engine import (
+    scan_segments,
+    scan_tree_step,
+    segment_name,
+    sha256_hex,
+    unlink_permission,
+    write_chunks_atomic_beneath,
+    write_frame_chunks,
+)
 from ..runtime_errors import DataCorruptionError, runtime_error_report
 from ..user_space.directory_paging import directory_page
 from .compact_evidence_segments import (
@@ -686,7 +696,7 @@ def _reference(reference):
 
 
 def _validate(parts, raw):
-    digest = hashlib.sha256(raw).hexdigest()
+    digest = sha256_hex(raw)
     if not 0 < len(raw) <= _MAX_RECORD_BYTES or (_NODE.fullmatch(parts[-1]) and parts[-1][:-5] != digest):
         raise ValueError('COMPACT_EVIDENCE_DIGEST_OR_SIZE：保留原文件并核实大小和摘要')
     if len(parts) > 3:
@@ -738,9 +748,23 @@ def _database(root, name=_INDEX, *, write=False, timeout=5.0):
     deadline = _SLICE_END.get()
     if deadline is not None:
         timeout = min(timeout, max(0, deadline - time.monotonic()))
-    with closing(sqlite3.connect(uri, uri=True, timeout=timeout, isolation_level=None)) as db:
+
+    def verify_identity():
         if _regular_identity(path, require_owner=True) != identity:
             raise OSError('COMPACT_EVIDENCE_DB_CHANGED：数据库在打开期间被更换，重新核实')
+
+    def before_connect():
+        # 准入可能等待，交给 SQLite 前重新核对侧车及原库身份。
+        _verify_sidefiles(path, transient_unlinked=True)
+        verify_identity()
+
+    with closing(open_budgeted_sqlite(path, uri, uri=True, timeout=timeout, isolation_level=None,
+                                     before_connect=before_connect)) as db:
+        verify_identity()
+        if deadline is not None and timeout:
+            # 连接准入已用掉的时间不能再留给 SQLite 锁等待。
+            remaining_ms = int(min(timeout, max(0, deadline - time.monotonic())) * 1000)
+            db.execute(f'PRAGMA busy_timeout={remaining_ms}')
         db.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
         if write:
             journal = db.execute('PRAGMA journal_mode').fetchone()[0]
@@ -805,7 +829,7 @@ def _span_info(span):
 
 def _stage_span(root, path, sha, raw, now, period, cap):
     # 超过单个 SQLite 段容量时，原始自描述字节流跨物理段保存。就绪前中断的片有持久回收续点。
-    name = cold_segment_bucket(period, now) + '-' + uuid.uuid4().hex + '.parts'
+    name = segment_name(cold_segment_bucket(period, now), '.parts')
     header = segment_frame(path, sha, now, len(raw))
     total = len(header) + len(raw)
     count = (total + cap - 1) // cap
@@ -814,7 +838,7 @@ def _stage_span(root, path, sha, raw, now, period, cap):
     for i in range(count):
         start, end = i * cap, min((i + 1) * cap, total)
         piece = (header[start:end], memoryview(raw)[max(0, start-len(header)):max(0, end-len(header))])
-        fs.write_chunks_atomic_beneath(root, ('segments', name, f'{i:08d}.part'), piece)
+        write_chunks_atomic_beneath(root, ('segments', name, f'{i:08d}.part'), piece)
     return json.dumps([name, count, cap])
 
 
@@ -840,7 +864,7 @@ def _raw(db, table, root, path, sha, size):
         if not data.startswith(header):
             raise OSError('COMPACT_EVIDENCE_SPAN_HEADER：检查原路径、时间与完整字节长度')
         raw = bytes(memoryview(data)[len(header):])
-    if hashlib.sha256(raw).hexdigest() != sha:
+    if sha256_hex(raw) != sha:
         raise OSError('COMPACT_EVIDENCE_SEGMENT_DAMAGED：请保留原件并从备份核实段')
     return raw
 
@@ -939,7 +963,7 @@ def _write_record(db, root, record, period, max_bytes, visible, span):
         last = db.execute('SELECT number FROM volumes WHERE bucket=?', (bucket,)).fetchone()
         number = last[0] if last else 1
         while True:
-            volume = f'{bucket}-{number:08d}.cepack'
+            volume = segment_name(bucket, '.cepack', token=f'{number:08d}')
             alias = _attach(db, root, volume, create=True)
             page_size = db.execute(f'PRAGMA {alias}.page_size').fetchone()[0]
             # 利用实际页数试写，避免按 JSON 长度估计造成跨上限。
@@ -1207,7 +1231,7 @@ class CompactEvidenceIndex(ImmutableJsonIndex):
 
     def _save(self, node):
         raw = (json.dumps(node, ensure_ascii=False, sort_keys=True, separators=(',', ':')) + '\n').encode()
-        digest = hashlib.sha256(raw).hexdigest()
+        digest = sha256_hex(raw)
         name = digest + '.json'
         parts = (*self.parts, name)
         pending = getattr(self._local, 'pending', None)
@@ -1293,7 +1317,7 @@ class _NativeGraph(ImmutableNodeStore):
                     identity = _regular_identity(self.path, require_owner=True)
                     _verify_sidefiles(self.path, transient_unlinked=True)
                     uri = self.path.absolute().as_uri() + '?mode=rw'
-                    with closing(sqlite3.connect(uri, uri=True, timeout=0)) as conn, conn:
+                    with closing(open_budgeted_sqlite(self.path, uri, uri=True, timeout=0)) as conn, conn:
                         if identity is None or _regular_identity(self.path, require_owner=True) != identity:
                             raise OSError('COMPACT_EVIDENCE_OLD_DB_CHANGED：旧节点库已换代，下片重验')
                         conn.execute(f'PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}')
@@ -1308,6 +1332,8 @@ class _NativeGraph(ImmutableNodeStore):
                             conn.execute("INSERT OR IGNORE INTO files(namespace,name,touched) VALUES('payload',?,?)",
                                          (parts[-1], now))
         except RuntimeDatabaseDeferred as exc:
+            if exc.reason in SQLITE_READ_CAPACITY_REASONS:
+                raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_OLD_DB_CAPACITY：连接额度暂不足，下片重试') from exc
             raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_OLD_DB_BUSY：旧节点库正在换代，下片重试') from exc
 
     def _require_node(self, conn, name):
@@ -1526,7 +1552,7 @@ def _locked_source(root, parts, *, staged=False):
         else:
             stack.callback(os.close, lock)
             _flock_descriptor(lock, blocking=False)
-        stage = '.pack-unlink-' + hashlib.sha256(name.encode()).hexdigest()
+        stage = '.pack-unlink-' + sha256_hex(name.encode())
         leaf = stage if staged else name
         fd = _open_leaf(parent, leaf)
         handle = stack.enter_context(os.fdopen(fd, 'rb'))
@@ -1549,7 +1575,7 @@ def _source_bytes(handle, stamp):
 
 
 def _source_and_stage_absent(root, parts, path):
-    stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
+    stage = '.pack-unlink-' + sha256_hex(parts[-1].encode())
     return not _physical_exists(root, (path, '/'.join((*parts[:-1], stage))))
 
 
@@ -1619,7 +1645,7 @@ def _finish_unlink(root, db, path, sha, saved, unlink_guard=None):
         if not authorized:
             raise _ProofConflict()
     # 进程可能在改名后退出。已隔离叶始终先按原身份和摘要恢复检查。
-    stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
+    stage = '.pack-unlink-' + sha256_hex(parts[-1].encode())
     staged = _physical_exists(root, ('/'.join((*parts[:-1], stage)),))
     with _locked_source(root, parts, staged=staged) as (parent, name, stage, handle, stamp):
         original = json.loads(saved)
@@ -1627,7 +1653,7 @@ def _finish_unlink(root, db, path, sha, saved, unlink_guard=None):
         if not matches:
             raise OSError('COMPACT_EVIDENCE_SOURCE_CHANGED：冷静期内原件已变，下片重验')
         raw = _source_bytes(handle, stamp)
-        if hashlib.sha256(raw).hexdigest() != sha:
+        if sha256_hex(raw) != sha:
             raise OSError('COMPACT_EVIDENCE_SOURCE_DIGEST_CHANGED：保留原件')
         row = db.execute('SELECT i.volume,i.size,p.packed FROM items i JOIN pending p ON p.path=i.path AND p.sha=i.sha '
                          'WHERE p.path=? AND p.sha=? AND p.stamp=?', (path, sha, saved)).fetchone()
@@ -1636,8 +1662,7 @@ def _finish_unlink(root, db, path, sha, saved, unlink_guard=None):
         alias = _attach(db, root, row[0], read_only=True)
         if _raw(db, alias + '.records', root, path, sha, row[1]) != raw:
             raise OSError('COMPACT_EVIDENCE_ARCHIVE_MISMATCH：原件与段不符，保留原件')
-        guard = unlink_guard(row[2]) if unlink_guard is not None else nullcontext(True)
-        with guard as allowed:
+        with unlink_permission(unlink_guard, row[2]) as allowed:
             if not allowed:
                 if staged:
                     _restore_staged_source(parent, name, stage, handle)
@@ -1713,7 +1738,7 @@ def _unlink_page(root, due, now, end, result, skipped, unlink_guard):
                 skipped(exc)
                 if not isinstance(exc, BlockingIOError):
                     _put_back_stage(root, parts)
-                stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
+                stage = '.pack-unlink-' + sha256_hex(parts[-1].encode())
                 candidates = (path, '/'.join((*parts[:-1], stage)))
                 if isinstance(exc, FileNotFoundError) and not _physical_exists(root, candidates):
                     done.append((path, sha, stamp))
@@ -1745,30 +1770,17 @@ def _vacuum_slice(root):
             db.execute('PRAGMA incremental_vacuum(16)')
 
 
+def _descend_evidence(parts, name):
+    return (
+        len(parts) == 1
+        or (len(parts) == 2 and name in ('indexes', 'timeline'))
+        or (len(parts) == 3 and re.fullmatch('[a-f0-9]{2}', name) is not None)
+    )
+
+
 def _scan_entry(root, stack, remaining):
-    frame = stack[-1]
-    parts = tuple(frame[0])
-    if len(frame) == 2:
-        frame.extend(([], False))
-    cost = 1
-    if not frame[2]:
-        try:
-            names, cursor, complete = directory_page(root, parts, frame[1], min(16, remaining), require_dir_fd=False)
-        except (FileNotFoundError, NotADirectoryError, fs.NoFollowPathError, PermissionError):
-            stack.pop()
-            return None, cost
-        frame[1:] = [cursor, list(reversed(names)), complete]
-        cost = max(1, cursor.get('last_scanned', 0))
-    name = frame[2].pop() if frame[2] else None
-    if not frame[2] and frame[3]:
-        stack.pop()
-    if name is None:
-        return None, cost
-    if len(parts) == 1 or (len(parts) == 2 and name in ('indexes', 'timeline')) or (
-            len(parts) == 3 and re.fullmatch('[a-f0-9]{2}', name)):
-        stack.append([[*parts, name], {}])
-        return None, cost
-    return ((*parts, name) if name.endswith('.json') else None), cost
+    return scan_tree_step(root, stack, remaining, page=directory_page, descend=_descend_evidence,
+                          include=lambda _parts, name: name.endswith('.json'))
 
 
 def _due_sources(db, cutoff, now, limit):
@@ -1882,7 +1894,7 @@ def _restore(root, parts, raw, previous_sha=None):
     if existing is not None:
         if existing == raw:
             return 'unchanged'
-        if parts[-1] != PROOF_NAME or hashlib.sha256(existing).hexdigest() != previous_sha:
+        if parts[-1] != PROOF_NAME or sha256_hex(existing) != previous_sha:
             return 'conflicts'
         with _locked_source(root, parts) as (parent, name, _, handle, stamp):
             if _source_bytes(handle, stamp) != existing:
@@ -1894,15 +1906,13 @@ def _restore(root, parts, raw, previous_sha=None):
 
             if isinstance(parent, Path):
                 handle.close()
-            fs.write_chunks_atomic_beneath(root, parts, (raw,), before_replace=unchanged)
+            write_chunks_atomic_beneath(root, parts, (raw,), before_replace=unchanged)
             return 'restored'
     tmp = '.unpack-' + uuid.uuid4().hex
     fd = fs.create_private_file_beneath(root, (*parts[:-1], tmp))
     try:
         with os.fdopen(fd, 'wb') as handle:
-            handle.write(raw)
-            handle.flush()
-            os.fsync(handle.fileno())
+            write_frame_chunks(handle, (raw,))
         try:
             if sys.platform == 'win32':
                 parent_path = fs._portable_directory(root, parts[:-1], create=False)
@@ -1924,43 +1934,48 @@ def _restore(root, parts, raw, previous_sha=None):
     return 'restored'
 
 
+def _restore_volume(root, name, since_ts, result):
+    with _database(root, name) as db:
+        db.execute('BEGIN')
+        query = 'SELECT original_relpath,sha256,size,rollback_sha FROM records WHERE visible=1'
+        params = () if since_ts is None else (since_ts,)
+        if params:
+            query += ' AND packed_at>=?'
+        for path, sha, size, prior in db.execute(query, params):
+            try:
+                if type(path) is not str or type(sha) is not str:
+                    raise ValueError('COMPACT_EVIDENCE_RESTORE_PATH：段内路径或摘要类型有误')
+                parts = tuple(path.split('/'))
+                _relative(parts)
+                if type(size) is not int or not 0 < size <= _MAX_RECORD_BYTES:
+                    raise ValueError('COMPACT_EVIDENCE_SIZE_INVALID')
+                raw = _raw(db, 'records', root, path, sha, size)
+                if _validate(parts, raw) != sha:
+                    raise ValueError('COMPACT_EVIDENCE_RESTORE_SEAL_INVALID')
+                result[_restore(root, parts, raw, prior)] += 1
+            except _ERRORS:
+                result['skipped'] += 1
+
+
 def unpack_segments_to_legacy(compact_root: Path, *, since_ts: float | None = None) -> dict:
     root = Path(compact_root)
     result = dict(restored=0, unchanged=0, conflicts=0, skipped=0)
     if since_ts is not None and not math.isfinite(since_ts):
         raise ValueError('COMPACT_EVIDENCE_SINCE_INVALID：请传入有限的 UTC 时间戳')
+
+    def unpack(name):
+        _restore_volume(root, name, since_ts, result)
+
+    def skipped(_name, _error):
+        result['skipped'] += 1
+
     with ExitStack() as stack:
         try:
             parent = stack.enter_context(_directory(root, ('segments',)))
         except FileNotFoundError:
             return result
-        with os.scandir(parent) as volumes:
-            for entry in volumes:
-                if entry.name != _SPANS and not _VOLUME.fullmatch(entry.name):
-                    continue
-                try:
-                    with _database(root, entry.name) as db:
-                        db.execute('BEGIN')
-                        query = 'SELECT original_relpath,sha256,size,rollback_sha FROM records WHERE visible=1'
-                        params = () if since_ts is None else (since_ts,)
-                        if params:
-                            query += ' AND packed_at>=?'
-                        for path, sha, size, prior in db.execute(query, params):
-                            try:
-                                if type(path) is not str or type(sha) is not str:
-                                    raise ValueError('COMPACT_EVIDENCE_RESTORE_PATH：段内路径或摘要类型有误')
-                                parts = tuple(path.split('/'))
-                                _relative(parts)
-                                if type(size) is not int or not 0 < size <= _MAX_RECORD_BYTES:
-                                    raise ValueError('COMPACT_EVIDENCE_SIZE_INVALID')
-                                raw = _raw(db, 'records', root, path, sha, size)
-                                if _validate(parts, raw) != sha:
-                                    raise ValueError('COMPACT_EVIDENCE_RESTORE_SEAL_INVALID')
-                                result[_restore(root, parts, raw, prior)] += 1
-                            except _ERRORS:
-                                result['skipped'] += 1
-                except _ERRORS:
-                    result['skipped'] += 1
+        scan_segments(parent, lambda name: name == _SPANS or bool(_VOLUME.fullmatch(name)), unpack,
+                      on_error=skipped, errors=_ERRORS)
     return result
 
 

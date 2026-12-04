@@ -90,7 +90,7 @@ from ..conversation.business_contracts import BusinessExecutionContext, HostPare
 from ..scheduler.repository import (
     _process_state as _proc_state,
 )
-from .delivery_operations import RuntimeDeliveryMixin
+from .delivery_operations import RuntimeDeliveryMixin, conn_row_to_event
 from .executor_liveness import executor_exit_reason
 from .host_commands import (
     HostCommandBinding,
@@ -124,6 +124,7 @@ from .operations import (
     RuntimeOperationsMixin,
     RuntimeRecoveryRequiredError,
     RuntimeStopFenced,
+    _unknown_operation_outcome,
     exec_lock_scope,
     holder_is_alive,
     require_unfenced_attempt,
@@ -132,13 +133,16 @@ from .recovery_guard import (
     RUNTIME_WRITE_BUSY_TIMEOUT_MS,
     RUNTIME_WRITE_RETRY_BUDGET_SECONDS,
     classify_sqlite_operational_error,
-    close_runtime_connection,
-    mark_runtime_connection_idle,
     retry_transient_sqlite_busy,
     sqlite_attempt_busy_timeout,
 )
 from .run_creation import RunCreation, create_run_chain
-from .schema import RuntimeSchemaMixin, RuntimeWriteFence, runtime_db_identity
+from .schema import (
+    RuntimeSchemaMixin,
+    RuntimeWriteFence,
+    _close_runtime_after_error,
+    runtime_db_identity,
+)
 
 _SKILL_REFERENCE_FIELDS = ("skill_snapshot_refs", "skill_refs", "scheduler_skill_refs", "allowed_skills")
 _SKILL_REFERENCE_REVISION = "skill_protection_revision"
@@ -343,6 +347,37 @@ def _json_object(value: object) -> dict[str, Any]:
     except (TypeError, ValueError):
         return {}
     return parsed if isinstance(parsed, dict) else {}
+
+
+def _mark_unsettled_attempt_operations_unknown(
+    conn: sqlite3.Connection, attempt_id: str, *, reason: str, now: float,
+) -> list[sqlite3.Row]:
+    operations = conn.execute(
+        "SELECT operation_id, outcome_json FROM tool_operations "
+        "WHERE attempt_id = ? AND status IN ('CLAIMED', 'EXECUTING')",
+        (attempt_id,),
+    ).fetchall()
+    for operation in operations:
+        conn.execute(
+            "UPDATE tool_operations SET status = 'UNKNOWN', outcome_json = ?, "
+            "updated_at = ? WHERE operation_id = ? "
+            "AND status IN ('CLAIMED', 'EXECUTING')",
+            (_unknown_operation_outcome(operation["outcome_json"], reason),
+             now, operation["operation_id"]),
+        )
+    return operations
+
+
+def _mark_unconfirmed_attempt_mutations_dirty(
+    conn: sqlite3.Connection, attempt_id: str, *, reason: str, now: float,
+) -> None:
+    # STABLE 已有确认事实，不能因换代重新判为未知。
+    # 其余未确认 mutation 保守标 DIRTY，已有 DIRTY 的原因和时间保持。
+    conn.execute(
+        "UPDATE resource_mutations SET state = 'DIRTY', dirty_reason = ?, "
+        "updated_at = ? WHERE attempt_id = ? AND state NOT IN ('STABLE', 'DIRTY')",
+        (reason, now, attempt_id),
+    )
 
 
 # LLM: 崩溃调和（RUN-01）依赖 attempt 记录的 runner 身份；start_time 统一取 common.heartbeat
@@ -925,13 +960,7 @@ class RuntimeRepository(
                     error.sqlite_cleanup_error = cleanup
                 raise
             finally:
-                mark_runtime_connection_idle(conn, True)
-                try:
-                    close_runtime_connection(conn)
-                except BaseException as cleanup:
-                    if original is None:
-                        raise
-                    original.sqlite_cleanup_error = cleanup
+                _close_runtime_after_error(conn, original)
         except BaseException as error:
             self._observe_runtime_db_error(error, identity)
             raise
@@ -1959,19 +1988,11 @@ class RuntimeRepository(
     def _cleanup_one_terminal_attempt_operation_conn(
         self, conn: sqlite3.Connection, row: sqlite3.Row, *, now: float
     ) -> bool:
-        payload: dict[str, Any] = {}
-        try:
-            loaded = json.loads(row["outcome_json"])
-        except (TypeError, json.JSONDecodeError):
-            loaded = {}
-        if isinstance(loaded, dict):
-            payload = dict(loaded)
-        payload["reason"] = "terminal_attempt_op_cleanup"
-        payload["unknown_reason"] = "terminal_attempt_op_cleanup"
+        reason = "terminal_attempt_op_cleanup"
         updated = conn.execute(
             "UPDATE tool_operations SET status = ?, outcome_json = ?, updated_at = ? "
             "WHERE operation_id = ? AND status IN (?, ?)",
-            (OP_UNKNOWN, json.dumps(payload, ensure_ascii=False), now,
+            (OP_UNKNOWN, _unknown_operation_outcome(row["outcome_json"], reason), now,
              str(row["operation_id"]), OP_CLAIMED, OP_EXECUTING),
         ).rowcount
         if updated != 1:
@@ -1985,7 +2006,7 @@ class RuntimeRepository(
                 "operation_id": str(row["operation_id"]),
                 "previous_status": str(row["status"]),
                 "status": OP_UNKNOWN,
-                "reason": "terminal_attempt_op_cleanup",
+                "reason": reason,
                 "attempt_status": str(row["attempt_status"]),
             },
         )
@@ -2451,45 +2472,13 @@ class RuntimeRepository(
             if normalized and normalized not in cleanup_ids:
                 cleanup_ids.append(normalized)
         for cleanup_attempt_id in cleanup_ids:
-            # outcome_json 保留 holder/lease/resource_scopes 等 claim 元数据；
-            # 只追加结构化未知原因，不能整段覆盖后丢掉副作用追踪锚点。
-            stale_rows = conn.execute(
-                "SELECT operation_id, outcome_json FROM tool_operations "
-                "WHERE attempt_id = ? AND status IN ('CLAIMED', 'EXECUTING')",
-                (cleanup_attempt_id,),
-            ).fetchall()
-            for stale in stale_rows:
-                payload = {}
-                try:
-                    loaded = json.loads(stale["outcome_json"])
-                except (TypeError, json.JSONDecodeError):
-                    loaded = {}
-                if isinstance(loaded, dict):
-                    payload = dict(loaded)
-                payload["reason"] = reason
-                payload["unknown_reason"] = reason
-                conn.execute(
-                    "UPDATE tool_operations SET status = 'UNKNOWN', outcome_json = ?, "
-                    "updated_at = ? WHERE operation_id = ? "
-                    "AND status IN ('CLAIMED', 'EXECUTING')",
-                    (
-                        json.dumps(payload, ensure_ascii=False),
-                        now,
-                        stale["operation_id"],
-                    ),
-                )
-            # 非 current attempt 已永久失去执行权；UNKNOWN 是结果不可知终态，
-            # 旧锁必须释放；STABLE 已有确认事实，不能因换代重新判为未知。
-            # 其余未确认 mutation 保守标 DIRTY，已有 DIRTY 的原因和时间保持。
+            _mark_unsettled_attempt_operations_unknown(conn, cleanup_attempt_id, reason=reason, now=now)
+            # 非 current attempt 已永久失去执行权；UNKNOWN 是结果不可知终态，旧锁必须释放。
             conn.execute(
                 "DELETE FROM resource_locks WHERE attempt_id = ?",
                 (cleanup_attempt_id,),
             )
-            conn.execute(
-                "UPDATE resource_mutations SET state = 'DIRTY', dirty_reason = ?, "
-                "updated_at = ? WHERE attempt_id = ? AND state NOT IN ('STABLE', 'DIRTY')",
-                (reason, now, cleanup_attempt_id),
-            )
+            _mark_unconfirmed_attempt_mutations_dirty(conn, cleanup_attempt_id, reason=reason, now=now)
         return superseded_ids
 
     # LLM: 复用调用方写事务，仅处理 quiescent attempt；不释放 exec 锁，不触碰 UNKNOWN hard stop。
@@ -2501,39 +2490,14 @@ class RuntimeRepository(
             (attempt_id,)).fetchone()
         if row is None or str(row['status'] or '') not in _QUIESCENT_ATTEMPT_STATUSES:
             return [], []
-        stale_rows = conn.execute(
-            "SELECT operation_id, outcome_json FROM tool_operations "
-            "WHERE attempt_id = ? AND status IN ('CLAIMED', 'EXECUTING')",
-            (attempt_id,),
-        ).fetchall()
-        for stale in stale_rows:
-            # 保留原 holder/lease/resource_scopes，只追加本次明确的未知原因。
-            payload = {}
-            try:
-                loaded = json.loads(stale["outcome_json"])
-            except (TypeError, json.JSONDecodeError):
-                loaded = {}
-            if isinstance(loaded, dict):
-                payload = dict(loaded)
-            payload["reason"] = reason
-            payload["unknown_reason"] = reason
-            conn.execute(
-                "UPDATE tool_operations SET status = 'UNKNOWN', outcome_json = ?, "
-                "updated_at = ? WHERE operation_id = ? "
-                "AND status IN ('CLAIMED', 'EXECUTING')",
-                (json.dumps(payload, ensure_ascii=False), now, stale["operation_id"]),
-            )
+        operations = _mark_unsettled_attempt_operations_unknown(conn, attempt_id, reason=reason, now=now)
         locks = conn.execute('SELECT lock_id FROM resource_locks WHERE attempt_id = ? '
             'AND substr(canonical_scope, 1, ?) != ?',
             (attempt_id, len(EXEC_LOCK_SCOPE_PREFIX), EXEC_LOCK_SCOPE_PREFIX)).fetchall()
         conn.execute('DELETE FROM resource_locks WHERE attempt_id = ? AND substr(canonical_scope, 1, ?) != ?',
             (attempt_id, len(EXEC_LOCK_SCOPE_PREFIX), EXEC_LOCK_SCOPE_PREFIX))
-        conn.execute(
-            "UPDATE resource_mutations SET state = 'DIRTY', dirty_reason = ?, "
-            "updated_at = ? WHERE attempt_id = ? AND state NOT IN ('STABLE', 'DIRTY')",
-            (reason, now, attempt_id),
-        )
-        operation_ids = [str(operation['operation_id']) for operation in stale_rows]
+        _mark_unconfirmed_attempt_mutations_dirty(conn, attempt_id, reason=reason, now=now)
+        operation_ids = [str(operation['operation_id']) for operation in operations]
         lock_ids = [str(lock['lock_id']) for lock in locks]
         if operation_ids or lock_ids:
             self._append_event_conn(conn, event_type='agent_attempt.terminal_resources_released',
@@ -4811,21 +4775,6 @@ class RuntimeRepository(
                 (key, str(rows[-1]["seq"] if rows else 0)),
             )
         return [conn_row_to_event(row) for row in rows]
-
-
-# LLM: RuntimeDB 事件投影保留 seq 和准确执行身份并解析 payload JSON；要求非空合法行，损坏应传播而不伪造空事件。
-# 函数用途: 将事件数据库行转换为供调用方读取的字典，不修改原账。
-def conn_row_to_event(row: sqlite3.Row) -> dict[str, Any]:
-    return {
-        "seq": row["seq"],
-        "event_id": row["event_id"],
-        "event_type": row["event_type"],
-        "attempt_id": row["attempt_id"],
-        "agent_run_id": row["agent_run_id"],
-        "task_run_id": row["task_run_id"],
-        "payload": json.loads(row["payload_json"] or "{}"),
-        "created_at": row["created_at"],
-    }
 
 
 # LLM: 白名单投影只在数据层做一次：字段缺失保持 None（由展示层兜底），绝不把 payload 原文（含 message）交给调用方；
