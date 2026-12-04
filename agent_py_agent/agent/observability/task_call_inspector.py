@@ -2,7 +2,6 @@
 # 模块用途: 保存任务运行节点、模型轮次、Token 总量与工具时间线。
 from __future__ import annotations
 
-import re
 import sqlite3
 import threading
 import time
@@ -10,18 +9,29 @@ from dataclasses import asdict, dataclass, field
 from pathlib import Path
 
 from agent_py_agent.agent.common.nofollow_fs import (
-    append_text_beneath,
     list_names_beneath,
 )
 from agent_py_agent.agent.observability.telemetry_ledger import (
     PARTS,
     ToolTelemetryLedger,
-    _encode,
     _lock,
     _matches,
     _number,
     _page,
+    _path,
+    _public_task_metadata,
     _stats,
+    _sum_usage,
+    _usage,
+)
+from agent_py_agent.agent.observability.telemetry_ledger import (
+    TASK_CALL_SCHEMA as SCHEMA,
+)
+from agent_py_agent.agent.observability.telemetry_ledger import (
+    TASK_CALL_STATUSES as STATUSES,
+)
+from agent_py_agent.agent.observability.telemetry_ledger import (
+    validate_task_metadata as validate_task_metadata,
 )
 
 from ..local_storage.owner_read_index import OwnerReadUnavailable
@@ -31,6 +41,7 @@ from .task_call_retention import (
     _check_segment_options,
     _pack_db,
     _skipped_task,
+    append_task_summary,
     hydrate_packed_task,
     indexed_task_page,
     packed_rounds_page,
@@ -48,40 +59,7 @@ from .task_rounds import (
     missing_task_metadata,
 )
 
-SCHEMA = "task_call_telemetry.v1"
-STATUSES = frozenset({"running", "succeeded", "failed", "paused", "cancelled"})
 _MODEL_SCOPE_LOCK = threading.Lock()
-
-
-# LLM: task_id 直接参与文件名，禁止任何路径分隔和特殊目录段。
-# 函数用途: 生成安全的任务 JSON 相对路径。
-def _path(task_id):
-    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task_id):
-        raise ValueError("invalid task_id")
-    return (*PARTS, "task_calls", task_id + ".json")
-
-
-# LLM: 规范字段优先于输入/输出/缓存别名；缓存是输入子集不重复累加，显式total仍保留供应商口径。
-# 函数用途: 规范化一轮或整个任务的 Token 用量。
-def _usage(data):
-    aliases = dict(prompt_tokens="input_tokens", completion_tokens="output_tokens", cached_tokens="cached_input_tokens")
-    usage = {key: data.get(key, data.get(alias, 0)) for key, alias in aliases.items()}
-    usage["total_tokens"] = data.get("total_tokens", usage["prompt_tokens"] + usage["completion_tokens"])
-    for value in usage.values():
-        if type(value) is not int or _number(value) < 0:
-            raise ValueError("invalid token count")
-    return usage
-
-
-# LLM: 轮次不截断、不去重；每次 append 表示一个模型请求，重放幂等由调用方保证。
-# 函数用途: 从完整轮次列表重算任务累计 Token。
-def _sum_usage(rounds):
-    total = _usage({})
-    for row in rounds:
-        usage = _usage(row.get("token_usage", row))
-        for key in total:
-            total[key] += usage[key]
-    return total
 
 
 # LLM: schema 固定；任务运行节点和轮次保持调用者结构，列表默认值实例隔离。
@@ -111,28 +89,6 @@ class TaskCallRecord:
     # 函数用途: 输出带 schema 的字典。
     def to_dict(self):
         return {"schema": SCHEMA, **asdict(self)}
-
-
-def _public_task_metadata(row):
-    """遥测默认头不是生命周期证明；没有显式来源时公开未知，绝不推导规范终态。"""
-    if row is None:
-        return None
-    value = dict(row)
-    value['status_source'] = row.get('status_source', 'legacy_record' if row.get('status') in STATUSES - {'running'} else 'unconfirmed')
-    value['trigger_kind_source'] = row.get('trigger_kind_source', 'legacy_record' if row.get('trigger_kind') in {'monitor', 'workflow', 'plugin_api'} else 'unconfirmed')
-    if value['status_source'] not in {'explicit_record', 'legacy_record', 'tool_calls'}:
-        value['status'] = None
-        value['status_source'] = 'unconfirmed'
-    if value['trigger_kind_source'] not in {'explicit_record', 'legacy_record'}:
-        value['trigger_kind'] = None
-        value['trigger_kind_source'] = 'unconfirmed'
-    fields = [key for key in ('status', 'trigger_kind') if value.get(key + '_source') == 'unconfirmed']
-    if fields:
-        value['lifecycle_notice'] = dict(
-            code='TASK_TELEMETRY_LIFECYCLE_UNCONFIRMED', fields=fields,
-            reason='这些字段是遥测头，未提供规范生命周期或触发来源证据；null 不表示工具执行失败。',
-            next_action='取得对应原始 Gateway 请求的准确 request_id 后，调用 audit_records(topic="message_lifecycle", request_id="<准确请求ID>")；只有模型 attempt 标识时保持未确认，禁止重跑任务猜状态。')
-    return value
 
 
 # LLM: 分页走真实账本接口，不把任务文件缺失解释为无调用；不设置历史截断上限。
@@ -212,36 +168,6 @@ def _merge_task(row, calls):
     return data
 
 
-def validate_task_metadata(row, task_id):
-    if not isinstance(row, dict) or row.get("schema") != SCHEMA or row.get("task_id") != task_id:
-        raise ValueError("invalid task record")
-    if (not isinstance(row.get('status'), str) or row['status'] not in STATUSES
-            or not isinstance(row.get('trigger_kind'), str)
-            or row['trigger_kind'] not in {'interactive', 'monitor', 'workflow', 'plugin_api'}):
-        raise ValueError('invalid task status or trigger field')
-    for key in ('status_source', 'trigger_kind_source'):
-        if key in row and not isinstance(row[key], str):
-            raise ValueError('invalid task metadata source field: ' + key)
-    if (not isinstance(row.get('runs'), list) or any(not isinstance(run, dict) for run in row['runs'])
-            or not isinstance(row.get('rounds'), list) or not isinstance(row.get('owner_id'), str)
-            or not isinstance(row.get('mounted_assets'), dict) or not isinstance(row.get('root_run_id'), str)):
-        raise ValueError('invalid task collection fields')
-    _number(row['started_at'])
-    ref = row.get('_rounds')
-    if ref is not None:
-        if (not isinstance(ref,dict) or type(ref.get('count')) is not int or ref['count']<0
-                or not isinstance(ref.get('segments',[]),list)):
-            raise ValueError('invalid task round reference')
-        for part in (*ref.get('segments',()),ref):
-            if (not isinstance(part,dict) or not isinstance(part.get('generation'),str)
-                    or re.fullmatch('[0-9a-f]{64}',part['generation']) is None
-                    or not isinstance(part.get('stamp'),list) or len(part['stamp'])!=5
-                    or any(type(field) is not int for field in part['stamp']) or part['stamp'][2]<0
-                    or part is not ref and type(part.get('end_sequence')) is not int):
-                raise ValueError('invalid task round reference')
-    return row
-
-
 # LLM: 身份由宿主传入，索引不是授权来源；不在构造时创建任何文件。
 # 类用途: 管理任务明细、轮次累加与工具明细关联。
 class TaskCallInspector:
@@ -301,19 +227,8 @@ class TaskCallInspector:
                         _skipped_task(diagnostics,name[:-5],error)
         return rows
 
-    # LLM: 增量更新索引行，缺失或目录文件名不一致时只补读缺失任务，内容未变时不重写索引文件。
-    # 函数用途: 维护任务索引投影，避免每次追加模型轮次时重读全部历史任务JSON。
     def _write_index(self, row):
-        keys = ("task_id", "owner_id", "title", "status", "trigger_kind", "started_at", "ended_at")
-        summary = redact_sensitive_value({key: row[key] for key in keys})
-        from ..local_storage.owner_read_index import _OWNER_INDEX_MAX_ROW_BYTES
-        blob = _encode(summary)
-        if len(blob.encode('utf-8')) > _OWNER_INDEX_MAX_ROW_BYTES:
-            raise ValueError('task summary exceeds index row budget')
-        from .task_call_retention import rotate_task_summary
-
-        rotate_task_summary(self._home)
-        append_text_beneath(self._home, (*PARTS, "task_calls_index.jsonl"), blob)
+        append_task_summary(self._home, row)
 
     # 保存前验证并递归脱敏。冷段先刷盘再提交偏移，列表摘要按需刷新。
     #   redact_payload=False 只给轮次追加：已存元数据在首次保存时已脱敏，新增内容只来自已脱敏的新轮次行。
@@ -452,7 +367,7 @@ class TaskCallInspector:
             tool_coverage = dict(status=error.coverage.get('status'), reason=error.coverage.get('reason'))
         fast = None
         try:
-            fast = indexed_task_page(self._home, self._owner_id, filters, limit, cursor, groups, diagnostics)
+            fast = indexed_task_page(self._home, self._owner_id, filters, limit, cursor, groups, diagnostics, merge_task=_merge_task)
         except (OSError, ValueError, KeyError, sqlite3.Error):
             pass
         if fast is not None:
@@ -495,27 +410,6 @@ class TaskCallInspector:
                 raise
             return _public_task_metadata(_merge_task(None, calls))
         return _public_task_metadata(_merge_task(self._read(task_id, include_rounds=True), calls))
-
-
-# LLM: 已有节点非空事实优先，轮次仅补空字段，不把模型调用终态冒充整个运行结束。
-# 函数用途: 为新轮次补齐运行树节点和任务根编号。
-def _append_model_run(row, data, *, runs_by_id=None):
-    run_id = str(data.get("run_id") or "")
-    row["root_run_id"] = row.get("root_run_id") or str(data.get("root_run_id") or "")
-    if not run_id:
-        return
-    node = dict(run_id=run_id, parent_run_id=str(data.get("parent_run_id") or ""),
-                root_run_id=str(data.get("root_run_id") or ""), model_name=str(data.get("model") or ""),
-                status="running", started_at=float(data.get("started_at") or row.get("started_at") or 0.0),
-                duration_ms=float(data.get("duration_ms") or 0.0))
-    previous = (runs_by_id.get(run_id) if runs_by_id is not None
-                else next((item for item in row["runs"] if item.get("run_id") == run_id), None))
-    if previous is None:
-        row["runs"].append(node)
-        if runs_by_id is not None:
-            runs_by_id[run_id] = node
-    else:
-        previous.update({key: value for key, value in node.items() if not previous.get(key)})
 
 
 # LLM: 只读结构化身份；来源必须run匹配，再按优先级补不冲突的空父根字段，不能拼接相互矛盾的链。

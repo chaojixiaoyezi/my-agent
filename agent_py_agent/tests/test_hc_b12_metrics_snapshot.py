@@ -21,7 +21,12 @@ from agent_py_agent.agent.llm_scale.cost_ledger import (
     global_cost_ledger,
     local_cost_ledger,
 )
-from agent_py_agent.agent.observability import concurrency_metrics, metrics, task_rounds
+from agent_py_agent.agent.observability import (
+    concurrency_metrics,
+    metrics,
+    task_call_retention,
+    task_rounds,
+)
 from agent_py_agent.agent.observability.message_stage_timeline import message_stage_timeline
 from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -107,7 +112,7 @@ def test_series_budget_preserves_registered_labels_and_additive_overflow(monkeyp
 def test_timeline_rotation_and_late_tool_preserve_summary(tmp_path, monkeypatch):
     gateway, owners, home = _seed(tmp_path)
     home.joinpath(*task_rounds._parts(_REQUEST)).unlink()
-    monkeypatch.setattr(task_rounds, "TELEMETRY_VOLUME_MAX_BYTES", 300)
+    monkeypatch.setattr(task_call_retention, "TELEMETRY_VOLUME_MAX_BYTES", 300)
     inspector = TaskCallInspector(home, owner_id=_OWNER)
     for index in range(8):
         inspector.append_round(

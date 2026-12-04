@@ -20,16 +20,17 @@ from functools import partial
 from itertools import islice
 from pathlib import Path
 
+from ..common.agent_time import cold_segment_bucket
 from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import (
     _openat_file,
+    append_text_beneath,
     list_names_beneath,
     open_directory_beneath,
     open_private_lock_beneath,
     open_readonly_file_beneath,
     unlink_file_beneath,
 )
-from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.readonly_sqlite import _projection_directory, _regular_identity, _verify_sidefiles
 from ..io.sqlite_connection import SQLITE_JOURNAL_SIZE_LIMIT_BYTES
 from ..io.sqlite_scope import connect_projection_sqlite, ensure_private_sqlite_birth
@@ -41,8 +42,26 @@ from ..local_storage.owner_read_index import (
 from ..memory_store.retention_models import MemoryRetentionPolicy
 from ..user_space.directory_paging import directory_page
 from ..user_space.storage_lanes import StorageLaneRequest
-from .task_rounds import _validate_frame
-from .telemetry_ledger import PARTS, TELEMETRY_VOLUME_MAX_BYTES, _lock
+from .telemetry_ledger import (
+    PARTS,
+    TELEMETRY_TOTAL_MAX_BYTES,
+    TELEMETRY_VOLUME_MAX_BYTES,
+    _append_model_run,
+    _encode,
+    _frame,
+    _lock,
+    _matches,
+    _number,
+    _path,
+    _public_task_metadata,
+    _snapshot,
+    _sum_usage,
+    _task_summary_line,
+    _usage,
+    _validate_frame,
+    add_timeline_round,
+    validate_task_metadata,
+)
 
 _RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
 
@@ -120,13 +139,17 @@ def _advance(request, owner, domain, parts, *, validator=None, remaining_bytes):
 
 def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
     """每个目录项一拍，游标由原 maintenance.json 发布；未知只保护相应任务。"""
-    from .task_call_inspector import TaskCallInspector
-
     cursor = dict(request.cursor)
     result = dict(cursor=cursor, complete=False, items=0, bytes=0, protected=0, deleted_items=0)
     if request.budget.exhausted():
         result['deferred_reason'] = 'budget'
         return result
+    owner = Path(request.home.owner_home_dir)
+    if cursor.get('complete'):
+        cursor.clear()
+    phase = cursor.get('phase', 'packed')
+    if phase == 'legacy_pack':
+        return _maintain_legacy_task_calls(request, owner, result)
     try:
         policy, cost = _policy(request.home, request.budget.max_bytes)
         result['bytes'] += cost
@@ -137,14 +160,10 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         result.update(complete=True, deferred_reason='maintenance_disabled')
         return result
     if request.legal_hold or policy.legal_hold:
-        _slice_workers.permission(Path(request.home.owner_home_dir).absolute(), 'day', SEGMENT_BYTES, GRACE_SECONDS,
+        _slice_workers.permission(owner.absolute(), 'day', SEGMENT_BYTES, GRACE_SECONDS,
                                   request.now, False, policy.legal_hold_task_ids)
         result.update(complete=True, deferred_reason='legal_hold')
         return result
-    owner = Path(request.home.owner_home_dir)
-    if cursor.get('complete'):
-        cursor.clear()
-    phase = cursor.get('phase', 'packed')
     if phase in {'active', 'sealed'}:
         # LLM: 同名投影通道（telemetry_ledger.maintain_tool_call_projection_lane）与本通道共用
         #   task_call_telemetry 游标；retention 可删与不可删在拍间切换时，留下的是对方的续点。live 克隆实测
@@ -155,20 +174,6 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         return _maintain_packed(request, owner, policy, result)
     if phase == 'segments':
         return _retire_segment(request, owner, policy, result)
-    if phase == 'legacy_pack':
-        remain = request.budget.remaining_ms()
-        period=getattr(request.config,'cold_segment_period','day')
-        size=getattr(request.config,'cold_segment_max_bytes',SEGMENT_BYTES)
-        grace=getattr(request.config,'unlink_grace_seconds',GRACE_SECONDS)
-        _,unlink=_slice_workers.permission(owner.absolute(),period,size,grace,request.now,True,policy.legal_hold_task_ids)
-        packed=request.run_write(lambda: _compact_legacy_slice(owner,
-            max_entries=min(request.budget.max_items or 128,128),max_ms=min(75,int(remain) if math.isfinite(remain) else 75),
-            period=period,max_bytes=size,unlink_grace_seconds=grace,now=request.now,unlink=unlink))
-        result.update(items=packed['scanned'], deleted_items=packed['unlinked'], protected=packed['skipped'])
-        if packed['complete']:
-            cursor.update(complete=True)
-            result['complete'] = True
-        return result
     if phase not in {'tasks', 'tools'}:
         raise ValueError('invalid task telemetry maintenance phase')
     if 'repair_summaries' not in cursor:
@@ -257,11 +262,12 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
             def repair():
                 with _lock(owner):
                     remaining = None if request.budget.max_bytes is None else max(0, request.budget.max_bytes - result['bytes'])
-                    current = TaskCallInspector(owner, owner_id=row.get('owner_id', ''))._read(task_id, _max_bytes=remaining)
+                    ceiling = (_OWNER_INDEX_MAX_DOCUMENT_BYTES if remaining is None
+                               else min(remaining, _OWNER_INDEX_MAX_DOCUMENT_BYTES))
+                    current = read_task_metadata(owner, task_id, max_bytes=ceiling, owner_id=row.get('owner_id', ''))
                     if current is not None:
-                        result['bytes'] += len(json.dumps(current, ensure_ascii=False, allow_nan=False, sort_keys=True).encode()) + 1
-                    if current is not None:
-                        TaskCallInspector(owner, owner_id=row.get('owner_id', ''))._write_index(current)
+                        result['bytes'] += len(_encode(current).encode())
+                        append_task_summary(owner, current)
             request.run_write(repair)
         # 旧正文与头在冷静期内均保留。由合包回执复核删除，再从规范身份退休已合包的轮次。
         result['protected'] += 1
@@ -272,6 +278,66 @@ def maintain_task_call_telemetry_lane(request: StorageLaneRequest) -> dict:
         if descriptor >= 0:
             os.close(descriptor)
     return result
+
+
+def _maintain_legacy_task_calls(request, owner, result):
+    """只在当次 owner 写门内推进，物理删除权限不交给后台线程。"""
+    config = request.config
+    period = getattr(config, 'cold_segment_period', 'day')
+    size = getattr(config, 'cold_segment_max_bytes', 0) or SEGMENT_BYTES
+    grace_days = getattr(config, 'legacy_segment_unlink_grace_days', GRACE_SECONDS // 86400)
+    if type(grace_days) is not int or grace_days < 0:
+        result['deferred_reason'] = 'TASK_PACK_INVALID_UNLINK_GRACE_DAYS'
+        return result
+    grace = grace_days * 86400
+    if request.legal_hold:
+        _slice_workers.permission(owner.absolute(), period, size, grace, request.now, False, ())
+        result.update(complete=True, deferred_reason='legal_hold')
+        return result
+
+    def migrate():
+        try:
+            current, cost = _policy(request.home, request.budget.max_bytes)
+        except (OSError, ValueError, TypeError):
+            result['deferred_reason'] = 'retention_policy_unknown'
+            return None
+        result['bytes'] += cost
+        if not current.maintenance_enabled or current.legal_hold:
+            _slice_workers.permission(owner.absolute(), period, size, grace, request.now, False,
+                                      current.legal_hold_task_ids)
+            result.update(complete=True, deferred_reason='legal_hold' if current.legal_hold else 'maintenance_disabled')
+            return None
+        if request.budget.exhausted(size=result['bytes']):
+            result['deferred_reason'] = 'budget'
+            return None
+        _, unlink = _slice_workers.permission(owner.absolute(), period, size, grace, request.now, True,
+                                              current.legal_hold_task_ids)
+        return _compact_legacy_slice(
+            owner,
+            max_entries=min(request.budget.max_items or 128, 128),
+            max_ms=int(min(75, request.budget.remaining_ms())),
+            period=period,
+            max_bytes=size,
+            unlink_grace_seconds=grace,
+            now=request.now,
+            unlink=unlink,
+        )
+
+    packed = request.run_write(migrate)
+    if packed is not None:
+        result.update(items=packed['scanned'], deleted_items=packed['unlinked'],
+                      protected=packed['retained'] + packed['skipped'])
+        if packed['complete']:
+            result['cursor']['complete'] = True
+            result['complete'] = True
+    return result
+
+
+def append_task_summary(owner, row):
+    """追加脱敏摘要，先按既有卷上限封存。"""
+    blob = _task_summary_line(row)
+    rotate_task_summary(owner)
+    append_text_beneath(owner, (*PARTS, "task_calls_index.jsonl"), blob)
 
 
 def rotate_task_summary(owner):
@@ -616,8 +682,6 @@ def _store_metadata(owner, db, row, raw, updated, now, period, max_bytes):
 
 
 def _index_metadata(db, row, pointer):
-    from .task_call_inspector import _public_task_metadata
-
     task_id = row['task_id']
     public = _public_task_metadata(row)
     db.execute(
@@ -677,10 +741,8 @@ def _skipped_task(diagnostics, task_id, error):
         )
 
 
-def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnostics):
+def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnostics, *, merge_task):
     """健康的合包 owner 只展开本页；混合旧目录或变动的封段继续逐源给出完整诊断。"""
-    from .task_call_inspector import _merge_task, _public_task_metadata, validate_task_metadata
-    from .telemetry_ledger import _matches, _number
 
     legacy_names = list_names_beneath(owner, _LEGACY)
     with _pack_db(owner) as db:
@@ -758,7 +820,7 @@ def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnosti
             }
             for key in batch:
                 if key not in present and key not in had_source:
-                    row = _public_task_metadata(_merge_task(None, groups[key]))
+                    row = _public_task_metadata(merge_task(None, groups[key]))
                     if _matches(row, filters):
                         extra.append((row['started_at'], key, None, row))
         # 前 cursor-len(extra) 个已索引任务必然在目标页之前，直接让 SQLite 跳过。
@@ -772,10 +834,10 @@ def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnosti
         for _, key, pointer, row in candidates[cursor - offset : cursor - offset + limit]:
             if row == 'legacy':
                 native = read_task_metadata(owner, key, owner_id=owner_id)
-                row = _public_task_metadata(_merge_task(hydrate_packed_task(owner, native), groups.get(key, [])))
+                row = _public_task_metadata(merge_task(hydrate_packed_task(owner, native), groups.get(key, [])))
             elif pointer is not None:
                 native = validate_task_metadata(json.loads(_read_pointer(owner, pointer)), key)
-                row = _public_task_metadata(_merge_task(hydrate_packed_task(owner, native), groups.get(key, [])))
+                row = _public_task_metadata(merge_task(hydrate_packed_task(owner, native), groups.get(key, [])))
             rows.append(row)
         query = 'SELECT count(*) FROM task_calls WHERE partial=1' + (' AND ' + subset if excluded else '')
         partial = unresolved_partial + db.execute(query, (values[-1],) if excluded else ()).fetchone()[0]
@@ -842,8 +904,6 @@ def _source_stamp(owner, name):
 
 
 def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BYTES, owner_id=""):
-    from .task_call_inspector import _path, validate_task_metadata
-
     _path(task_id)
     owner = Path(owner).absolute()
     name = task_id + '.json'
@@ -1123,8 +1183,6 @@ def full_task_rounds(owner, row):
 
 
 def hydrate_packed_task(owner, row):
-    from .task_call_inspector import _append_model_run, _sum_usage
-
     reference = row.get('_rounds')
     if not reference:
         return row
@@ -1162,16 +1220,12 @@ class _RoundCapacityReached(ValueError):
 
 
 def _add_round(owner, db, row, data, version, now, period, max_bytes):
-    from . import task_rounds
-    from .task_call_inspector import _usage
-    from .telemetry_ledger import _encode
-
     task_id = row['task_id']
     ref = row.get('_rounds', {})
     if ref.get('retired'):
         raise ValueError('TASK_PACK_ROUNDS_RETIRED')
     total_bytes = sum(s['stamp'][2] for s in ref.get('segments', ())) + (ref['stamp'][2] if ref else 0)
-    if total_bytes >= task_rounds.TELEMETRY_TOTAL_MAX_BYTES:
+    if total_bytes >= TELEMETRY_TOTAL_MAX_BYTES:
         raise _RoundCapacityReached('task round capacity_limited; existing evidence retained')
     count = ref.get('count', 0)
     segments = list(ref.get('segments', ()))
@@ -1224,23 +1278,23 @@ def _add_round(owner, db, row, data, version, now, period, max_bytes):
         if not tail or tuple(tail) != (pos, count):
             raise ValueError('TASK_PACK_ROUND_WATERMARK_CHANGED')
 
-    if not generation or pos >= task_rounds.TELEMETRY_VOLUME_MAX_BYTES:
+    if not generation or pos >= TELEMETRY_VOLUME_MAX_BYTES:
         if generation:
             segments.append(dict(generation=generation, stamp=ref['stamp'], end_sequence=count))
         pos = 0
         generation = secrets.token_hex(32)
-    record = _encode(task_rounds._frame(generation, count + 1, data)).encode()
+    record = _encode(_frame(generation, count + 1, data)).encode()
     if len(record) > _OWNER_INDEX_MAX_ROW_BYTES:
         raise ValueError('task round exceeds existing index row budget')
     if not pos:
-        record = _encode(task_rounds._frame(generation, 0, None)).encode() + record
+        record = _encode(_frame(generation, 0, None)).encode() + record
     _store_rounds(owner, db, task_id, _round_name(task_id), record, pos, version, now, period, max_bytes)
     row['_rounds'] = dict(
         generation=generation, count=count + 1, stamp=_virtual_stamp(pos + len(record), version), segments=segments
     )
     if 'timeline' in ref or not count:
         timeline = dict(ref.get('timeline', {}))
-        task_rounds.add_timeline_round(timeline, data)
+        add_timeline_round(timeline, data)
         row['_rounds']['timeline'] = timeline
     usage = _usage(data.get('token_usage', data))
     before = _usage(row.get('token_usage', {}))
@@ -1261,24 +1315,20 @@ def _round_blocks(raw, limit, start=0):
 
 
 def _replace_rounds(owner, db, row, version, now, period, max_bytes):
-    from . import task_rounds
-    from .task_call_inspector import _sum_usage
-    from .telemetry_ledger import _encode
-
     task_id = row['task_id']
     rows = row['rounds']
     name = _round_name(task_id)
     gen = secrets.token_hex(32)
-    block = bytearray(_encode(task_rounds._frame(gen, 0, None)).encode())
+    block = bytearray(_encode(_frame(gen, 0, None)).encode())
     pos = total = 0
     segments = []
     timeline = {}
     limit = _chunk_size(max_bytes)
     for seq, item in enumerate(rows, 1):
-        if total + pos + len(block) >= task_rounds.TELEMETRY_TOTAL_MAX_BYTES:
+        if total + pos + len(block) >= TELEMETRY_TOTAL_MAX_BYTES:
             raise ValueError('task round capacity_limited; existing evidence retained')
-        rotate = pos + len(block) >= task_rounds.TELEMETRY_VOLUME_MAX_BYTES
-        line = _encode(task_rounds._frame(gen, seq, item)).encode()
+        rotate = pos + len(block) >= TELEMETRY_VOLUME_MAX_BYTES
+        line = _encode(_frame(gen, seq, item)).encode()
         if len(line) > _OWNER_INDEX_MAX_ROW_BYTES:
             raise ValueError('task round exceeds existing index row budget')
         if block and (rotate or len(block) + len(line) > limit):
@@ -1290,10 +1340,10 @@ def _replace_rounds(owner, db, row, version, now, period, max_bytes):
             total += pos
             pos = 0
             gen = secrets.token_hex(32)
-            block.extend(_encode(task_rounds._frame(gen, 0, None)).encode())
-            line = _encode(task_rounds._frame(gen, seq, item)).encode()
+            block.extend(_encode(_frame(gen, 0, None)).encode())
+            line = _encode(_frame(gen, seq, item)).encode()
         block.extend(line)
-        task_rounds.add_timeline_round(timeline, item)
+        add_timeline_round(timeline, item)
     _store_rounds(owner, db, task_id, name, bytes(block), pos, version, now, period, max_bytes)
     row['_rounds'] = dict(
         generation=gen,
@@ -1306,8 +1356,6 @@ def _replace_rounds(owner, db, row, version, now, period, max_bytes):
 
 
 def save_packed_task(owner, row, *, period, max_bytes, replace_rounds=False, append=None):
-    from .telemetry_ledger import _encode
-
     _check_segment_options(period, max_bytes)
     capacity = None
     now = time.time()
@@ -1350,9 +1398,6 @@ def _check_legacy_owner(owner, row):
 
 
 def _pack_legacy(owner, db, name, now, period, max_bytes):
-    from .task_call_inspector import validate_task_metadata
-    from .telemetry_ledger import _encode
-
     task_id, kind = _name_kind(name)
     prior = db.execute('SELECT stamp FROM legacy WHERE name=?', (name,)).fetchone()
     if prior and prior[0] == _encode(_source_stamp(owner, name)):
@@ -1391,8 +1436,6 @@ def _lock_legacy_file(fd, *, exclusive):
 
 
 def _remove_covered(owner, db, receipt, now, unlink):
-    from .telemetry_ledger import _encode
-
     name = receipt['name']
     archived = _read_pointer(owner, receipt)
     try:
@@ -1735,7 +1778,6 @@ def compact_legacy_task_calls_slice(
 
 def _catalog_segments(owner, db, since):
     """离线由段自身重建临时定位表，生产索引缺失时也可展开。"""
-    from .task_call_inspector import validate_task_metadata
 
     try:
         names = list_names_beneath(owner, _SEGMENTS)
@@ -1913,8 +1955,6 @@ def _bind_stamps(raw, ref):
 
 
 def _unpack_task(owner, db, task_id, result):
-    from .task_rounds import _snapshot
-
     record = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
     raw = _read_pointer(owner, record) if record else None
     row = json.loads(raw) if raw is not None else {}
@@ -2149,8 +2189,6 @@ def _chunk_size(max_bytes):
 
 
 def _stage_legacy(owner, db, name, state, now, period, max_bytes):
-    from .telemetry_ledger import _encode
-
     task_id, kind = _name_kind(name)
     if kind == 'meta':
         return _pack_legacy(owner, db, name, now, period, max_bytes)
@@ -2239,8 +2277,6 @@ def _segment_stamp(owner, segment):
 
 
 def _purge_legacy(owner, db, receipt, state, now, unlink):
-    from .telemetry_ledger import _encode
-
     name = receipt['name']
     task_id, _ = _name_kind(name)
     if db.execute("SELECT 1 FROM task_calls WHERE task_id=? AND status='running'", (task_id,)).fetchone():

@@ -35,6 +35,7 @@ from agent_py_agent.agent.common.nofollow_fs import (
 
 from ..local_storage.owner_read_index import (
     _APPEND_WITNESS_FULL_PREFIX_BYTES,
+    _INT64_MAX,
     _OWNER_INDEX_MAX_PAGE_ROWS,
     _OWNER_INDEX_MAX_ROW_BYTES,
     OwnerReadIndex,
@@ -336,6 +337,188 @@ def _append_stamp(home, *, include_bytes=False, before_size=0):
 # 函数用途: 生成单行 JSON 文本。
 def _encode(row):
     return json.dumps(row, ensure_ascii=False, allow_nan=False, sort_keys=True) + "\n"
+
+
+TASK_CALL_SCHEMA = "task_call_telemetry.v1"
+TASK_CALL_STATUSES = frozenset({"running", "succeeded", "failed", "paused", "cancelled"})
+
+
+# LLM: task_id 直接参与文件名，禁止任何路径分隔和特殊目录段。
+# 函数用途: 生成安全的任务 JSON 相对路径。
+def _path(task_id):
+    if not isinstance(task_id, str) or not re.fullmatch(r"[A-Za-z0-9][A-Za-z0-9_.-]{0,127}", task_id):
+        raise ValueError("invalid task_id")
+    return (*PARTS, "task_calls", task_id + ".json")
+
+
+# LLM: 规范字段优先于输入/输出/缓存别名；缓存是输入子集不重复累加，显式total仍保留供应商口径。
+# 函数用途: 规范化一轮或整个任务的 Token 用量。
+def _usage(data):
+    aliases = dict(prompt_tokens="input_tokens", completion_tokens="output_tokens", cached_tokens="cached_input_tokens")
+    usage = {key: data.get(key, data.get(alias, 0)) for key, alias in aliases.items()}
+    usage["total_tokens"] = data.get("total_tokens", usage["prompt_tokens"] + usage["completion_tokens"])
+    for value in usage.values():
+        if type(value) is not int or _number(value) < 0:
+            raise ValueError("invalid token count")
+    return usage
+
+
+# LLM: 轮次不截断、不去重；每次 append 表示一个模型请求，重放幂等由调用方保证。
+# 函数用途: 从完整轮次列表重算任务累计 Token。
+def _sum_usage(rounds):
+    total = _usage({})
+    for row in rounds:
+        usage = _usage(row.get("token_usage", row))
+        for key in total:
+            total[key] += usage[key]
+    return total
+
+
+def _public_task_metadata(row):
+    """遥测默认头不是生命周期证明；没有显式来源时公开未知，绝不推导规范终态。"""
+    if row is None:
+        return None
+    value = dict(row)
+    value['status_source'] = row.get('status_source', 'legacy_record' if row.get('status') in TASK_CALL_STATUSES - {'running'} else 'unconfirmed')
+    value['trigger_kind_source'] = row.get('trigger_kind_source', 'legacy_record' if row.get('trigger_kind') in {'monitor', 'workflow', 'plugin_api'} else 'unconfirmed')
+    if value['status_source'] not in {'explicit_record', 'legacy_record', 'tool_calls'}:
+        value['status'] = None
+        value['status_source'] = 'unconfirmed'
+    if value['trigger_kind_source'] not in {'explicit_record', 'legacy_record'}:
+        value['trigger_kind'] = None
+        value['trigger_kind_source'] = 'unconfirmed'
+    fields = [key for key in ('status', 'trigger_kind') if value.get(key + '_source') == 'unconfirmed']
+    if fields:
+        value['lifecycle_notice'] = dict(
+            code='TASK_TELEMETRY_LIFECYCLE_UNCONFIRMED', fields=fields,
+            reason='这些字段是遥测头，未提供规范生命周期或触发来源证据；null 不表示工具执行失败。',
+            next_action='取得对应原始 Gateway 请求的准确 request_id 后，调用 audit_records(topic="message_lifecycle", request_id="<准确请求ID>")；只有模型 attempt 标识时保持未确认，禁止重跑任务猜状态。')
+    return value
+
+
+def _task_summary_line(row):
+    keys = ("task_id", "owner_id", "title", "status", "trigger_kind", "started_at", "ended_at")
+    blob = _encode(redact_bearer_values({key: row[key] for key in keys}))
+    if len(blob.encode('utf-8')) > _OWNER_INDEX_MAX_ROW_BYTES:
+        raise ValueError('task summary exceeds index row budget')
+    return blob
+
+
+def validate_task_metadata(row, task_id):
+    if not isinstance(row, dict) or row.get("schema") != TASK_CALL_SCHEMA or row.get("task_id") != task_id:
+        raise ValueError("invalid task record")
+    if (not isinstance(row.get('status'), str) or row['status'] not in TASK_CALL_STATUSES
+            or not isinstance(row.get('trigger_kind'), str)
+            or row['trigger_kind'] not in {'interactive', 'monitor', 'workflow', 'plugin_api'}):
+        raise ValueError('invalid task status or trigger field')
+    for key in ('status_source', 'trigger_kind_source'):
+        if key in row and not isinstance(row[key], str):
+            raise ValueError('invalid task metadata source field: ' + key)
+    if (not isinstance(row.get('runs'), list) or any(not isinstance(run, dict) for run in row['runs'])
+            or not isinstance(row.get('rounds'), list) or not isinstance(row.get('owner_id'), str)
+            or not isinstance(row.get('mounted_assets'), dict) or not isinstance(row.get('root_run_id'), str)):
+        raise ValueError('invalid task collection fields')
+    _number(row['started_at'])
+    ref = row.get('_rounds')
+    if ref is not None:
+        if (not isinstance(ref,dict) or type(ref.get('count')) is not int or ref['count']<0
+                or not isinstance(ref.get('segments',[]),list)):
+            raise ValueError('invalid task round reference')
+        for part in (*ref.get('segments',()),ref):
+            if (not isinstance(part,dict) or not isinstance(part.get('generation'),str)
+                    or re.fullmatch('[0-9a-f]{64}',part['generation']) is None
+                    or not isinstance(part.get('stamp'),list) or len(part['stamp'])!=5
+                    or any(type(field) is not int for field in part['stamp']) or part['stamp'][2]<0
+                    or part is not ref and type(part.get('end_sequence')) is not int):
+                raise ValueError('invalid task round reference')
+    return row
+
+
+# LLM: 已有节点非空事实优先，轮次仅补空字段，不把模型调用终态冒充整个运行结束。
+# 函数用途: 为新轮次补齐运行树节点和任务根编号。
+def _append_model_run(row, data, *, runs_by_id=None):
+    run_id = str(data.get("run_id") or "")
+    row["root_run_id"] = row.get("root_run_id") or str(data.get("root_run_id") or "")
+    if not run_id:
+        return
+    node = dict(run_id=run_id, parent_run_id=str(data.get("parent_run_id") or ""),
+                root_run_id=str(data.get("root_run_id") or ""), model_name=str(data.get("model") or ""),
+                status="running", started_at=float(data.get("started_at") or row.get("started_at") or 0.0),
+                duration_ms=float(data.get("duration_ms") or 0.0))
+    previous = (runs_by_id.get(run_id) if runs_by_id is not None
+                else next((item for item in row["runs"] if item.get("run_id") == run_id), None))
+    if previous is None:
+        row["runs"].append(node)
+        if runs_by_id is not None:
+            runs_by_id[run_id] = node
+    else:
+        previous.update({key: value for key, value in node.items() if not previous.get(key)})
+
+
+_TASK_ROUND_SCHEMA = "task_rounds.v1"
+
+
+def _frame(generation, sequence, row):
+    return dict(schema=_TASK_ROUND_SCHEMA, generation=generation, sequence=sequence, row=row)
+
+
+# 长度由固定格式和摘要身份推导，不是新的容量或轮询参数。
+_HEADER_BYTES = len(_encode(_frame("0" * 64, 0, None)).encode("utf-8"))
+
+
+def _round_parts(task_id):
+    path = _path(task_id)
+    return (*path[:-1], path[-1][:-5] + ".rounds.jsonl")
+
+
+def _validate_round(row):
+    if not isinstance(row, dict):
+        raise ValueError("invalid task round")
+    _usage(row.get("token_usage", row))
+    if "duration_ms" in row:
+        _number(row["duration_ms"])
+
+
+def _validate_frame(frame):
+    if (not isinstance(frame, dict) or frame.get("schema") != _TASK_ROUND_SCHEMA
+            or not isinstance(frame.get("generation"), str) or len(frame["generation"]) != 64
+            or type(frame.get("sequence")) is not int or not 0 <= frame["sequence"] <= _INT64_MAX):
+        raise ValueError("invalid task round frame")
+    if frame["sequence"] == 0:
+        if frame.get("row") is not None:
+            raise ValueError("invalid task round header")
+    else:
+        _validate_round(frame.get("row"))
+
+
+def _snapshot(home, task_id, parts=None):
+    descriptor = open_readonly_file_beneath(home, parts or _round_parts(task_id))
+    try:
+        info = os.fstat(descriptor)
+        raw = os.pread(descriptor, _HEADER_BYTES, 0)
+        if len(raw) != _HEADER_BYTES:
+            raise OSError("short task round header read")
+        header = json.loads(raw)
+        _validate_frame(header)
+        if header["sequence"] != 0 or not raw.endswith(b"\n"):
+            raise ValueError("invalid task round header")
+        return header["generation"], [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
+    finally:
+        os.close(descriptor)
+
+
+def add_timeline_round(timeline: dict, data: dict) -> None:
+    """沿轮次写入水位累计状态面需要的数值，同一个函数也支持旧源读取。"""
+    started = data.get("started_at")
+    if type(started) not in (int, float) or not math.isfinite(started) or started <= 0:
+        return
+    timeline.setdefault("first_started_at", started)
+    timeline["model_rounds"] = timeline.get("model_rounds", 0) + 1
+    for field, total in (("duration_ms", "model_total_ms"),
+                         ("context_assembly_ms", "context_assembly_total_ms")):
+        raw = data.get(field)
+        if type(raw) in (int, float) and math.isfinite(raw) and raw >= 0:
+            timeline[total] = timeline.get(total, 0.0) + round(float(raw), 1)
 
 
 # LLM: 无文件返回空迭代，坏行显式抛错而非悄悄漏计；读 FD 锚定 no-follow 路径。

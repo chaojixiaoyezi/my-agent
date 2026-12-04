@@ -13,7 +13,8 @@ from __future__ import annotations
 
 import logging
 import os
-from datetime import date, datetime, timedelta
+from datetime import UTC, date, datetime, timedelta
+from typing import Literal
 from zoneinfo import ZoneInfo
 
 logger = logging.getLogger(__name__)
@@ -48,3 +49,21 @@ def week_start_date(today: date, week_start: str = "monday") -> date:
     start_index = _WEEK_START_INDEX.get((week_start or "monday").strip().lower(), 0)
     delta = (today.weekday() - start_index) % 7
     return today - timedelta(days=delta)
+
+
+Period = Literal["day", "week"]
+
+
+def cold_segment_bucket(period: Period, timestamp: float) -> str:
+    """返回日历分桶键，按 UTC 日或以周一为首日的 UTC 周。"""
+    if period not in ("day", "week"):
+        raise ValueError("COLD_INVALID_PERIOD: use day or week; not_started")
+    if type(timestamp) not in (float, int):
+        raise ValueError("COLD_INVALID_TIMESTAMP: use a finite UTC POSIX timestamp; not_started")
+    try:
+        date = datetime.fromtimestamp(timestamp, UTC).date()
+        if period == "week":
+            date -= timedelta(days=date.weekday())
+    except (ValueError, OverflowError, OSError) as exc:
+        raise ValueError("COLD_INVALID_TIMESTAMP: use a representable UTC POSIX timestamp; not_started") from exc
+    return f"{period}-{date.isoformat()}"

@@ -43,7 +43,7 @@ def test_task_page_uses_existing_projection_no_tool_join(tmp_path, monkeypatch):
 def test_round_rotation_keeps_legacy_detail(tmp_path, monkeypatch):
     task = _task(tmp_path)
     task.append_round('task', dict(round_id='first', prompt_tokens=2), include_rounds=False)
-    monkeypatch.setattr(task_rounds, 'TELEMETRY_VOLUME_MAX_BYTES', 1)
+    monkeypatch.setattr(retention, 'TELEMETRY_VOLUME_MAX_BYTES', 1)
     task.append_round('task', dict(round_id='second', prompt_tokens=3), include_rounds=False)
     detail = task.get_task_call_detail('task')
     assert [row['round_id'] for row in detail['rounds']] == ['first', 'second']
@@ -130,7 +130,7 @@ def test_task_capacity_retains_existing_evidence(tmp_path, monkeypatch):
 
     task = _task(tmp_path)
     task.append_round('task', dict(round_id='first'), include_rounds=False)
-    monkeypatch.setattr(task_rounds, 'TELEMETRY_TOTAL_MAX_BYTES', 1)
+    monkeypatch.setattr(retention, 'TELEMETRY_TOTAL_MAX_BYTES', 1)
     with pytest.raises(ValueError, match='capacity_limited'):
         task.append_round('task', dict(round_id='second'), include_rounds=False)
     assert [row['round_id'] for row in task.get_task_call_detail('task')['rounds']] == ['first']

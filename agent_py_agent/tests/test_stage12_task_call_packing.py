@@ -556,3 +556,73 @@ def test_new_policy_revokes_inflight_delete_before_unlink(tmp_path, monkeypatch,
     remaining = {p.name for p in legacy.iterdir()}
     assert remaining == ({k for k in original if k.startswith('a-protected.')} if expected else set(original))
     assert finish(grace=0) == (0, len(remaining))
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_owner_maintenance_migration_uses_live_grace_and_holds(tmp_path, owner_id):
+    from dataclasses import replace
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+    from agent_py_agent.agent.settings.config import AgentConfig
+    from agent_py_agent.agent.user_space.storage_lanes import (
+        StorageLaneBudget,
+        StorageLaneRequest,
+        resolve_storage_lane,
+        validate_lane_receipt,
+    )
+
+    owner = tmp_path / 'owners' / owner_id
+    legacy = owner / 'data/telemetry/task_calls'
+    legacy.mkdir(parents=True)
+    for key in ('held', 'free'):
+        old_task(legacy, owner_id, key, 1)
+    original = {path.name: path.read_bytes() for path in legacy.iterdir()}
+    policy_file = owner / 'owner_retention.json'
+    home = SimpleNamespace(owner_home_dir=owner, owner_retention_json=policy_file)
+    lane = resolve_storage_lane('task_call_telemetry')
+
+    def active_policy(**fields):
+        policy_file.write_text(json.dumps(MemoryRetentionPolicy(**fields).to_dict()))
+
+    def maintain(now, grace_days, *, commit=None, owner_hold=False):
+        request = StorageLaneRequest(
+            'task_call_telemetry', home, now, {'phase': 'legacy_pack'},
+            StorageLaneBudget(20, 1024 * 1024, None), owner_hold, False, None, commit,
+            config=AgentConfig(cold_segment_period='week', cold_segment_max_bytes=0,
+                               legacy_segment_unlink_grace_days=grace_days),
+        )
+        deleted = 0
+        for _ in range(100):
+            receipt = validate_lane_receipt(lane(request))
+            deleted += receipt['deleted_items']
+            if receipt['complete']:
+                return deleted
+            request = replace(request, cursor=receipt['cursor'])
+        pytest.fail('旧遥测维护通道没有完成一轮')
+
+    assert maintain(START, 30) == 0
+    segments = list((legacy.parent / 'task_calls_segments').iterdir())
+    assert segments and all(path.name.startswith('week-') for path in segments)
+    assert maintain(START + WEEK, 30) == 0
+    assert maintain(START + WEEK - 1, 7) == 0
+    assert {path.name: path.read_bytes() for path in legacy.iterdir()} == original
+    assert maintain(START + WEEK, 0, owner_hold=True) == 0
+
+    def activate_hold_before_write(op):
+        active_policy(legal_hold=True)
+        return op()
+
+    assert maintain(START + WEEK, 0, commit=activate_hold_before_write) == 0
+    assert {path.name: path.read_bytes() for path in legacy.iterdir()} == original
+
+    active_policy(legal_hold_task_ids=('held',))
+    assert maintain(START + WEEK, 0) == 2
+    assert {path.name: path.read_bytes() for path in legacy.iterdir()} == {
+        name: raw for name, raw in original.items() if name.startswith('held.')
+    }
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    assert inspector.get_task_call('free')['rounds'] == [dict(round_id='call-1', prompt_tokens=2)]
+    active_policy()
+    assert maintain(START + WEEK, 7) == 2
+    assert not list(legacy.iterdir())

@@ -2,20 +2,16 @@
 from __future__ import annotations
 
 import hashlib
-import json
-import math
 import os
 import secrets
 from pathlib import Path
 
 from ..common.nofollow_fs import (
     open_directory_beneath,
-    open_readonly_file_beneath,
     read_bytes_beneath,
     write_text_atomic_beneath,
 )
 from ..local_storage.owner_read_index import (
-    _INT64_MAX,
     _OWNER_INDEX_MAX_ROW_BYTES,
     OwnerReadUnavailable,
 )
@@ -25,68 +21,24 @@ from .telemetry_ledger import (
 )
 from .telemetry_ledger import (
     TELEMETRY_VOLUME_MAX_BYTES,
+    _append_model_run,
     _encode,
+    _frame,
     _lock,
-    _number,
+    _snapshot,
+    _sum_usage,
+    _usage,
+    _validate_frame,
+    add_timeline_round,
+)
+from .telemetry_ledger import (
+    _round_parts as _parts,
+)
+from .telemetry_ledger import (
+    _validate_round as _validate_round,
 )
 
 _RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
-
-_SCHEMA = "task_rounds.v1"
-
-
-def _frame(generation, sequence, row):
-    return dict(schema=_SCHEMA, generation=generation, sequence=sequence, row=row)
-
-
-# 长度由固定格式和摘要身份推导，不是新的容量或轮询参数。
-_HEADER_BYTES = len(_encode(_frame("0" * 64, 0, None)).encode("utf-8"))
-
-
-def _parts(task_id):
-    from .task_call_inspector import _path
-
-    path = _path(task_id)
-    return (*path[:-1], path[-1][:-5] + ".rounds.jsonl")
-
-
-def _validate_round(row):
-    from .task_call_inspector import _usage
-
-    if not isinstance(row, dict):
-        raise ValueError("invalid task round")
-    _usage(row.get("token_usage", row))
-    if "duration_ms" in row:
-        _number(row["duration_ms"])
-
-
-def _validate_frame(frame):
-    if (not isinstance(frame, dict) or frame.get("schema") != _SCHEMA
-            or not isinstance(frame.get("generation"), str) or len(frame["generation"]) != 64
-            or type(frame.get("sequence")) is not int or not 0 <= frame["sequence"] <= _INT64_MAX):
-        raise ValueError("invalid task round frame")
-    if frame["sequence"] == 0:
-        if frame.get("row") is not None:
-            raise ValueError("invalid task round header")
-    else:
-        _validate_round(frame.get("row"))
-
-
-def _snapshot(home, task_id, parts=None):
-    descriptor = open_readonly_file_beneath(home, parts or _parts(task_id))
-    try:
-        info = os.fstat(descriptor)
-        raw = os.pread(descriptor, _HEADER_BYTES, 0)
-        if len(raw) != _HEADER_BYTES:
-            raise OSError("short task round header read")
-        header = json.loads(raw)
-        _validate_frame(header)
-        if header["sequence"] != 0 or not raw.endswith(b"\n"):
-            raise ValueError("invalid task round header")
-        return header["generation"], [info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns]
-    finally:
-        os.close(descriptor)
-
 
 def _reference(home, task_id, count, previous=None):
     generation, stamp = _snapshot(home, task_id)
@@ -139,8 +91,6 @@ def _rotate_rounds(home, metadata):
 
 def prepare_task_rounds(home, row, *, replace=False):
     """仅在原 writer 锁内迁移/显式替换轮次，返回尚待 JSON 原子提交的摘要与 CAS 水位。"""
-    from .task_call_inspector import _sum_usage
-
     previous = row.get("_rounds")
     if previous and not replace:
         return row
@@ -169,20 +119,6 @@ def prepare_task_rounds(home, row, *, replace=False):
             "_rounds": _reference(home, task_id, len(rounds), {"timeline": timeline})}
 
 
-def add_timeline_round(timeline: dict, data: dict) -> None:
-    """沿轮次写入水位累计状态面需要的数值，同一个函数也支持旧源读取。"""
-    started = data.get("started_at")
-    if type(started) not in (int, float) or not math.isfinite(started) or started <= 0:
-        return
-    timeline.setdefault("first_started_at", started)
-    timeline["model_rounds"] = timeline.get("model_rounds", 0) + 1
-    for field, total in (("duration_ms", "model_total_ms"),
-                         ("context_assembly_ms", "context_assembly_total_ms")):
-        raw = data.get(field)
-        if type(raw) in (int, float) and math.isfinite(raw) and raw >= 0:
-            timeline[total] = timeline.get(total, 0.0) + round(float(raw), 1)
-
-
 # LLM: 轮次追加/封卷只改水位、用量和根运行号，这些都来自已脱敏的新行；已存元数据首次保存时已脱敏，
 #   所以这里不再整份重复脱敏，仍走原 _save 的结构校验与非耐久原子写。
 # 函数用途: 在原 owner 锁内提交轮次摘要与 CAS 水位。
@@ -194,8 +130,6 @@ def _write_metadata(home, row):
 
 
 def _apply_round(home, row, data):
-    from .task_call_inspector import _usage
-
     usage = _usage(data.get("token_usage", data))
     row["token_usage"] = {key: row["token_usage"][key] + usage[key] for key in usage}
     row["root_run_id"] = row.get("root_run_id") or str(data.get("root_run_id") or "")
@@ -238,8 +172,6 @@ def read_task_rounds(owner_home: Path, task_id: str) -> list[dict[str, object]]:
 
 def hydrate_task_rounds(home, row):
     """按需组合完整详情，摘要落后或来源变化只签发明确的 partial。"""
-    from .task_call_inspector import _append_model_run, _sum_usage
-
     reference = row.pop("_rounds", None)
     if reference and reference.get('retired'):
         row['rounds'] = []
