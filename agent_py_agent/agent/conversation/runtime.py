@@ -3069,6 +3069,8 @@ _TASK_RESUME_COOLDOWN_SECONDS = 900
 # 三源对账降频(2026-08-17 扫描治理): 全量扫任务档案只作低频兜底(5 分钟),
 # 热层每 tick 只消费 wake_queue 到期字条(索引查询)。长期助手 分频同款。
 _WAKE_RECONCILE_INTERVAL_SECONDS = 300.0
+_WAKE_RECONCILE_RETRY_REASONS = frozenset({"source_changed", "task_lock_busy", "runtime_db_busy"})
+_WAKE_RECONCILE_PARTIAL_REASONS = _WAKE_RECONCILE_RETRY_REASONS | {"source_unreadable"}
 # R1-03 孤儿 attempt 回收频率：tick ~2min 一次，回收 5min 一趟
 _ORPHAN_RECLAIM_INTERVAL_SECONDS = 300
 # Gateway 规划拍在单线程守护执行器上发现，完整发现后才在规划线程分片应用。
@@ -3209,14 +3211,15 @@ class _WakeReconcileJob:
 def _wake_reconcile_snapshot(repo, receipt) -> _WakeReconcileSnapshot:
     pending_wakes: dict[str, list[dict]] = {}
     deadline_tasks = set()
+    deferred = frozenset(getattr(receipt, "deferred_task_ids", ()))
     pending = repo.list_pending_wakes(limit=1000) if receipt.complete else ()
     for row in pending:
         task_id = str(row.get("root_task_id") or "")
-        if task_id and row.get("status") == "pending":
+        if task_id and task_id not in deferred and row.get("status") == "pending":
             pending_wakes.setdefault(task_id, []).append(row)
             if row.get("kind") == "task_input_deadline":
                 deadline_tasks.add(task_id)
-    unfinished_ids = frozenset(str(task_id) for task_id in receipt.task_ids if str(task_id or ""))
+    unfinished_ids = frozenset(str(task_id) for task_id in receipt.task_ids if str(task_id or "")) - deferred
     return _WakeReconcileSnapshot(
         complete=receipt.complete,
         unfinished=unfinished_ids,
@@ -4288,12 +4291,18 @@ class _BackgroundSchedulerThreadLaneMixin:
         cursor = getattr(self, "_gateway_ready_wake_cursor", None)
         scheduler_pending = getattr(getattr(self, "scheduler_service", None), "tick_slice_pending", None)
         return ((callable(scheduler_pending) and scheduler_pending())
+                or self.__dict__.get("_wake_reconcile_job") is not None
+                or self.__dict__.get("_wake_reconcile_retry", False)
                 or (cursor is not None and not cursor.done)
                 or getattr(self, "_gateway_ready_observations_incomplete", False)
                 or bool(getattr(self, "_gateway_ready_progress_names", ()))
                 or bool(getattr(self, "_gateway_ready_progress_position", None)))
 
     def close_gateway_ready_planning(self) -> None:
+        job = self.__dict__.pop("_wake_reconcile_job", None)
+        if job is not None:
+            job.future.cancel()
+        self.__dict__.pop("_wake_reconcile_retry", None)
         cursor = getattr(self, "_gateway_ready_wake_cursor", None)
         if cursor is not None:
             cursor.close()
@@ -4467,6 +4476,7 @@ class _BackgroundSchedulerTickMixin:
             return
         last = getattr(self, "_wake_reconcile_last_at", 0.0)
         if (self.__dict__.get("_wake_reconcile_scan") is not None
+                or self.__dict__.get("_wake_reconcile_retry", False)
                 or now - last >= _WAKE_RECONCILE_INTERVAL_SECONDS):
             self._reconcile_wake_queue(now=now)
 
@@ -4540,6 +4550,7 @@ class _BackgroundSchedulerTickMixin:
     def _reconcile_wake_queue(self, *, now: float) -> None:
         """直接调度器同步推进一片发现，扫描不完整时保留已有字条。"""
         scan = self.__dict__.pop("_wake_reconcile_scan", None)
+        self.__dict__.pop("_wake_reconcile_retry", None)
         try:
             context = self._wake_reconcile_context()
             if context is None:
@@ -4548,12 +4559,13 @@ class _BackgroundSchedulerTickMixin:
             cursor = scan[1] if scan is not None and scan[0] == context else None
             self._wake_reconcile_last_at = now
             receipt = _scan_wake_reconcile(context, cursor)
-            if not receipt.complete:
-                if receipt.cursor is not None:
-                    self._wake_reconcile_scan = (context, receipt.cursor)
-                    return
-                if receipt.stop_reason not in ("source_unreadable", "source_changed") or not receipt.task_ids:
-                    return
+            if not receipt.complete and receipt.cursor is not None:
+                self._wake_reconcile_scan = (context, receipt.cursor)
+                return
+            reason = getattr(receipt, "stop_reason", None)
+            self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS
+            if not receipt.complete and (reason not in _WAKE_RECONCILE_PARTIAL_REASONS or not receipt.task_ids):
+                return
             snapshot = _wake_reconcile_snapshot(repo, receipt)
         except Exception:
             _HEARTBEAT_LOGGER.warning("wake queue reconcile failed", exc_info=True)
@@ -4581,9 +4593,11 @@ class _BackgroundSchedulerTickMixin:
             self._wake_reconcile_job = None
             job = None
         if context is None:
+            self.__dict__.pop("_wake_reconcile_retry", None)
             return
         if job is None:
-            if now - getattr(self, "_wake_reconcile_last_at", 0.0) < _WAKE_RECONCILE_INTERVAL_SECONDS:
+            retry = self.__dict__.pop("_wake_reconcile_retry", False)
+            if not retry and now - getattr(self, "_wake_reconcile_last_at", 0.0) < _WAKE_RECONCILE_INTERVAL_SECONDS:
                 return
             self._wake_reconcile_last_at = now
             try:
@@ -4599,12 +4613,15 @@ class _BackgroundSchedulerTickMixin:
                 return
             try:
                 receipt = job.future.result()
+                if not receipt.complete and receipt.cursor is not None:
+                    job.future = self._submit_wake_reconcile_discovery(context, receipt.cursor)
+                    return
+                reason = getattr(receipt, "stop_reason", None)
+                # 已核验候选先分片应用，下一拍重新发现并发变动或忙锁项。
+                self._wake_reconcile_retry = reason in _WAKE_RECONCILE_RETRY_REASONS
                 if not receipt.complete:
-                    if receipt.cursor is not None:
-                        job.future = self._submit_wake_reconcile_discovery(context, receipt.cursor)
-                        return
                     self._wake_reconcile_last_at = now
-                    if receipt.stop_reason not in ("source_unreadable", "source_changed") or not receipt.task_ids:
+                    if reason not in _WAKE_RECONCILE_PARTIAL_REASONS or not receipt.task_ids:
                         self._wake_reconcile_job = None
                         return
                 job.snapshot = _wake_reconcile_snapshot(repo, receipt)

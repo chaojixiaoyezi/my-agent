@@ -83,6 +83,7 @@ from .local_storage.owner_read_index import (
 from .memory_store import curator_models as _curator_models
 from .runtime_db.current_obligations import _RUN_OPEN
 from .runtime_db.operations import EXEC_LOCK_SCOPE_PREFIX, exec_lock_scope
+from .runtime_db.recovery_guard import classify_sqlite_operational_error
 from .runtime_db.repository import (
     _ORPHAN_CREATED_AUTO_MIN_AGE_SECONDS,
     _QUIESCENT_ATTEMPT_STATUSES,
@@ -2797,6 +2798,7 @@ class UnfinishedTaskScan:
     complete: bool = False
     cursor: UnfinishedTaskCursor | None = None
     stop_reason: str = "budget"
+    deferred_task_ids: tuple[str, ...] = ()
 
 
 class _UnfinishedTaskSourceChanged(OSError):
@@ -2811,7 +2813,7 @@ def unfinished_task_ids_slice(
     time_budget: float,
     conversation_tasks_dir: Path | None = None,
 ) -> UnfinishedTaskScan:
-    """按预算续扫。代次一致但个别叶子无法解析时，只发布已确认仍活跃的候选。"""
+    """按预算续扫。覆盖不完整时，只发布已核实的正向候选。"""
     owner_home = Path(owner_home)
     if cursor is None:
         cursor = UnfinishedTaskCursor(owner_home, conversation_tasks_dir)
@@ -2829,63 +2831,121 @@ def unfinished_task_ids_slice(
     except StopIteration as done:
         cursor.steps = None
         return done.value
-    except _UnfinishedTaskSourceChanged:
-        cursor.steps = None
-        return UnfinishedTaskScan(stop_reason="source_changed")
     except (OSError, ValueError, sqlite3.Error):
         cursor.steps = None
         return UnfinishedTaskScan(stop_reason="source_unreadable")
     return UnfinishedTaskScan(cursor=cursor)
 
 
+@dataclass
+class _UnfinishedTaskCoverage:
+    stop_reason: str = "complete"
+
+    def changed(self) -> None:
+        self.stop_reason = "source_changed"
+
+    def unreadable(self) -> None:
+        if self.stop_reason == "complete":
+            self.stop_reason = "source_unreadable"
+
+
 def _unfinished_task_scan_steps(cursor):
     home = cursor.owner_home
     links_root = home.joinpath(*_TASK_DISCOVERY_WORKSPACE)
-    extra = _configured_task_links_dir(links_root, cursor.conversation_tasks_dir)
     links_by_task: dict[str, Path] = {}
     link_generations: dict[str, tuple[int, ...]] = {}
     matching_ledgers: dict[str, tuple[Path, tuple[int, ...]]] = {}
     link_dirs: list[Path] = []
     namespace: dict[Path, tuple[int, ...]] = {}
-    observed_epoch = hashlib.blake2b()
-    stop_reason = "complete"
-    for verify in (False, True):
-        epoch = hashlib.blake2b() if verify else observed_epoch
-        folders = None if verify else link_dirs
-        topology = None if verify else namespace
-        for path, mode in _unfinished_task_source_paths(cursor, links_root, extra, epoch, folders, topology):
-            if path is not None:
-                generation = _unfinished_task_state_fp(path, mode)
-                epoch.update(repr((path, generation)).encode("utf-8", "surrogatepass"))
-                if not verify and generation:
-                    record_generation, fields = _directory_record(path, mode)
-                    if record_generation is not None and record_generation != generation:
-                        raise _UnfinishedTaskSourceChanged()
-                    if record_generation is None or fields is None or not all(fields):
-                        stop_reason = "source_unreadable"
-                        yield
-                        continue
-                    task_id, status = fields
-                    if mode == "link" and task_id != path.stem:
-                        stop_reason = "source_unreadable"
-                        yield
-                        continue
-                    if mode == "link" and status.lower() == THREAD_TASK_LINK_ACTIVE_STATUS:
-                        old = links_by_task.get(task_id)
-                        if old is None or str(path) > str(old):
-                            links_by_task[task_id] = path
-                            link_generations[task_id] = generation
-                    elif mode == "ledger" and status.upper() in _UNFINISHED_RUN_STATUSES and task_id in links_by_task:
-                        matching_ledgers.setdefault(task_id, (path, generation))
-            yield
-        if verify and epoch.digest() != observed_epoch.digest():
-            stop_reason = "source_changed"
+    link_coverage = _UnfinishedTaskCoverage()
+    ledger_coverage = _UnfinishedTaskCoverage()
+    namespace_coverage = _UnfinishedTaskCoverage()
+    try:
+        extra = _configured_task_links_dir(links_root, cursor.conversation_tasks_dir)
+    except (OSError, RuntimeError):
+        link_coverage.unreadable()
+        namespace_coverage.unreadable()
+        extra = None
 
+    sources = (
+        ("link", link_coverage, hashlib.blake2b()),
+        ("ledger", ledger_coverage, hashlib.blake2b()),
+    )
+    for verify in (False, True):
+        for mode, coverage, observed_epoch in sources:
+            epoch = hashlib.blake2b() if verify else observed_epoch
+            if mode == "link":
+                paths = _unfinished_task_link_source_paths(
+                    cursor, links_root, extra, epoch, coverage,
+                    None if verify else link_dirs, None if verify else namespace,
+                    None if verify else namespace_coverage,
+                )
+            else:
+                paths = _unfinished_task_ledger_paths(cursor, epoch, coverage)
+            for path in paths:
+                yield
+                if path is None:
+                    continue
+                generation = _unfinished_task_observe_leaf(path, mode, coverage)
+                epoch.update(repr((path, generation)).encode("utf-8", "surrogatepass"))
+                if verify or not generation:
+                    continue
+                record_generation, fields = _directory_record(path, mode)
+                if record_generation != generation:
+                    current_generation = record_generation or _unfinished_task_observe_leaf(path, mode, coverage)
+                    if current_generation is not None and current_generation != generation:
+                        coverage.changed()
+                    else:
+                        coverage.unreadable()
+                    continue
+                if fields is None or not all(fields):
+                    coverage.unreadable()
+                    continue
+                task_id, status = fields
+                if mode == "link" and task_id != path.stem:
+                    coverage.unreadable()
+                    continue
+                if mode == "link" and status.lower() == THREAD_TASK_LINK_ACTIVE_STATUS:
+                    old = links_by_task.get(task_id)
+                    if old is None or str(path) > str(old):
+                        links_by_task[task_id] = path
+                        link_generations[task_id] = generation
+                elif mode == "ledger" and status.upper() in _UNFINISHED_RUN_STATUSES and task_id in links_by_task:
+                    matching_ledgers.setdefault(task_id, (path, generation))
+            if verify and epoch.digest() != observed_epoch.digest():
+                coverage.changed()
+
+    # 补关核对关联目录拓扑及指定任务的所有关联。无关链接和账本的写入不影响该证据。
+    yield from _unfinished_task_verify_namespace(namespace, namespace_coverage)
+    runtime_db_busy = False
+    if namespace_coverage.stop_reason == "complete" and ledger_coverage.stop_reason != "source_unreadable":
+        try:
+            db_path = runtime_db_path(home)
+            if db_path.exists():
+                repo = RuntimeRepository(db_path, existing_only=True, existing_write_busy_timeout_ms=0)
+                open_runs = repo.next_open_task_runs_reconcile_page()
+                yield
+                for task_run in open_runs:
+                    outcome = _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, namespace=namespace)
+                    runtime_db_busy |= outcome == "task_run_writer_busy"
+                    yield
+        except (OSError, ValueError, sqlite3.Error) as exc:
+            if classify_sqlite_operational_error(exc) == "bounded_backoff":
+                runtime_db_busy = True
+            else:
+                link_coverage.unreadable()
+    yield from _unfinished_task_verify_namespace(namespace, namespace_coverage)
+
+    reasons = (link_coverage.stop_reason, ledger_coverage.stop_reason, namespace_coverage.stop_reason)
+    stop_reason = next(
+        (reason for reason in ("source_changed", "source_unreadable") if reason in reasons), "complete",
+    )
     complete = stop_reason == "complete"
     filtered = []
+    busy_tasks = []
     for task_id, (ledger_path, ledger_generation) in matching_ledgers.items():
         if not complete:
-            # 目录全量代次不再可用时，单独核对每个候选的正向证据。
+            # 全量代次失效时，只发布关联与账本都经单项复核的正向候选。
             link_generation, link = _directory_record(links_by_task[task_id], "link")
             yield
             if (link_generation != link_generations[task_id] or link is None
@@ -2896,52 +2956,83 @@ def _unfinished_task_scan_steps(cursor):
             if (current_generation != ledger_generation or ledger is None
                     or ledger[0] != task_id or ledger[1].upper() not in _UNFINISHED_RUN_STATUSES):
                 continue
-        filtered.extend(_filter_by_runtime_authority(home, [task_id], links_by_task, positive_only=not complete))
+        filtered.extend(_filter_by_runtime_authority(
+            home, [task_id], links_by_task, positive_only=not complete, busy_tasks=busy_tasks,
+        ))
         yield
-    repo = _runtime_repo_for_owner(home) if complete else None
-    if repo is not None:
-        open_runs = repo.next_open_task_runs_reconcile_page()
-        yield
-        for task_run in open_runs:
-            _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, namespace=namespace)
-            yield
-    for path, expected in namespace.items():
-        if not _task_run_link_directory_matches(path, expected):
-            raise _UnfinishedTaskSourceChanged()
-        yield
+    if busy_tasks:
+        stop_reason = "task_lock_busy"
+    elif runtime_db_busy:
+        stop_reason = "runtime_db_busy"
     return UnfinishedTaskScan(
-        task_ids=tuple(filtered), complete=complete, stop_reason=stop_reason,
+        task_ids=tuple(filtered), complete=complete, stop_reason=stop_reason, deferred_task_ids=tuple(busy_tasks),
     )
 
 
-def _unfinished_task_source_paths(cursor, links_root, extra, epoch, link_dirs, namespace):
-    for workspace in _unfinished_task_names(cursor, links_root, epoch, namespace=namespace):
+def _unfinished_task_verify_namespace(namespace, coverage):
+    for path, expected in namespace.items():
+        try:
+            if not _task_run_link_directory_matches(path, expected):
+                coverage.changed()
+        except OSError:
+            coverage.unreadable()
+        yield
+
+
+def _unfinished_task_link_source_paths(
+    cursor, links_root, extra, epoch, coverage, link_dirs, namespace, namespace_coverage,
+):
+    for workspace in _unfinished_task_names(
+        cursor, links_root, epoch, coverage, namespace=namespace, namespace_coverage=namespace_coverage,
+    ):
         if workspace is not None:
             folder = links_root / workspace / "conversations" / "tasks"
-            yield from _unfinished_task_link_paths(cursor, folder, epoch, link_dirs, namespace)
-        yield None, ""
+            yield from _unfinished_task_link_paths(
+                cursor, folder, epoch, coverage, link_dirs, namespace, namespace_coverage,
+            )
+        yield None
     if extra is not None:
-        yield from _unfinished_task_link_paths(cursor, extra, epoch, link_dirs, namespace, required=True)
+        yield from _unfinished_task_link_paths(
+            cursor, extra, epoch, coverage, link_dirs, namespace, namespace_coverage, required=True,
+        )
+
+
+def _unfinished_task_ledger_paths(cursor, epoch, coverage):
     for family in ("runs", "tasks"):
         ledger = cursor.owner_home / family
-        for date in _unfinished_task_names(cursor, ledger, epoch):
+        for date in _unfinished_task_names(cursor, ledger, epoch, coverage):
             if date is not None:
                 root = ledger / date
-                for name in _unfinished_task_names(cursor, root, epoch):
+                for name in _unfinished_task_names(cursor, root, epoch, coverage):
                     path = root / name if name is not None else None
-                    if path is not None and _unfinished_task_is_dir(path):
-                        yield path / "work" / "state.json", "ledger"
-                    else:
-                        yield None, ""
-            yield None, ""
+                    try:
+                        is_dir = path is not None and _unfinished_task_is_dir(path)
+                    except OSError:
+                        coverage.unreadable()
+                        is_dir = False
+                    yield path / "work" / "state.json" if is_dir else None
+            yield None
 
 
-def _unfinished_task_link_paths(cursor, folder, epoch, link_dirs, namespace, *, required=False):
+def _unfinished_task_link_paths(
+    cursor, folder, epoch, coverage, link_dirs, namespace, namespace_coverage, *, required=False,
+):
     for name in _unfinished_task_names(
-        cursor, folder, epoch, link_dirs=link_dirs, namespace=namespace, required=required,
+        cursor, folder, epoch, coverage, link_dirs=link_dirs, namespace=namespace,
+        namespace_coverage=namespace_coverage, required=required,
     ):
-        path = folder / name if name is not None and name.endswith(".json") else None
-        yield path, "link"
+        yield folder / name if name is not None and name.endswith(".json") else None
+
+
+def _unfinished_task_observe_leaf(path, mode, coverage):
+    try:
+        return _unfinished_task_state_fp(path, mode)
+    except _UnfinishedTaskSourceChanged:
+        coverage.changed()
+        return None
+    except OSError:
+        coverage.unreadable()
+        return None
 
 
 def _unfinished_task_is_dir(path):
@@ -2971,36 +3062,65 @@ def _unfinished_task_dir_fp(directory):
         return ()
 
 
-def _unfinished_task_names(cursor, directory, epoch, *, link_dirs=None, namespace=None, required=False):
-    generation = _unfinished_task_dir_fp(directory)
+def _unfinished_task_names(
+    cursor, directory, epoch, coverage, *, link_dirs=None, namespace=None, namespace_coverage=None, required=False,
+):
+    try:
+        generation = _unfinished_task_dir_fp(directory)
+    except OSError:
+        coverage.unreadable()
+        if namespace_coverage is not None:
+            namespace_coverage.unreadable()
+        return
     if namespace is not None:
-        # 工作区根记录成员换代；已知任务目录只记录身份，关联锁文件的建立不会改变身份。
+        # 工作区根记录成员换代；任务目录只记录身份，具体链接在补关提交前复核。
         namespace[directory] = generation[:2] if link_dirs is not None else generation
     epoch.update(repr((directory, generation)).encode("utf-8", "surrogatepass"))
     if not generation:
         if required:
-            raise OSError("configured conversation tasks directory unavailable")
+            coverage.unreadable()
+            if namespace_coverage is not None:
+                namespace_coverage.unreadable()
         yield None
         return
     if link_dirs is not None:
         link_dirs.append(directory)
-    # 旧扫描允许实际配置目录及已解析目录别名，分页的打开锚点仍固定在此目录。
-    resolved = directory.resolve(strict=True)
-    page_cursor = {}
-    while True:
-        limit = max(1, min(cursor.remaining, STORAGE_LANE_SLICE_ENTRIES))
-        names, following, complete = directory_page(resolved, (), page_cursor, limit, require_dir_fd=False)
-        scanned = following.get("last_scanned", len(names))
-        cursor.remaining -= scanned
-        yield None
-        if _directory_fp(directory) != generation:
-            raise _UnfinishedTaskSourceChanged()
-        yield from names
-        if complete:
-            return
-        if not scanned:
-            raise OSError("task directory pagination stalled")
-        page_cursor = following
+    # 工作区根必须列全才能证明命名空间完整；各任务目录可按确定任务名直接复核。
+    workspace_coverage = namespace_coverage if link_dirs is None else None
+    try:
+        # 将分页锚定在初始目录；同一目录内的并发写入不抹掉已取得的名字。
+        resolved = directory.resolve(strict=True)
+        page_cursor = {}
+        while True:
+            limit = max(1, min(cursor.remaining, STORAGE_LANE_SLICE_ENTRIES))
+            names, following, complete = directory_page(resolved, (), page_cursor, limit, require_dir_fd=False)
+            scanned = following.get("last_scanned", len(names))
+            cursor.remaining -= scanned
+            yield None
+            current = _unfinished_task_dir_fp(directory)
+            if current != generation:
+                coverage.changed()
+                if workspace_coverage is not None:
+                    workspace_coverage.changed()
+                if current[:2] != generation[:2]:
+                    return
+            yield from names
+            if complete:
+                return
+            if not scanned:
+                coverage.unreadable()
+                if workspace_coverage is not None:
+                    workspace_coverage.unreadable()
+                return
+            page_cursor = following
+    except (FileNotFoundError, NotADirectoryError):
+        coverage.changed()
+        if workspace_coverage is not None:
+            workspace_coverage.changed()
+    except (OSError, ValueError, RuntimeError):
+        coverage.unreadable()
+        if workspace_coverage is not None:
+            workspace_coverage.unreadable()
 
 
 # LLM: Discovery replays the same TaskRun closeout CAS after process crashes, with the same two rules as the runtime edge
@@ -3062,14 +3182,17 @@ def _reconcile_terminal_conversation_task_run(repo, task_run, link_dirs, statuse
         reason = _task_run_reconcile_reason(repo, task_id, current_statuses, link_dirs)
         if not reason:
             return
-        repo.settle_task_run_if_agent_tree_terminal(
+        outcome = repo.settle_task_run_if_agent_tree_terminal(
             task_run_id=task_run_id, task_id=task_id,
             operator="wake-discovery-task-run-reconcile", reason=reason,
             try_commit_guard=lambda: _task_run_link_commit_guard(stores, task_id, generations, namespace=namespace),
             require_latest_terminal_main=not current_statuses,
         )
-    except Exception:  # noqa: BLE001 单条坏账不影响其它 owner 任务发现
-        return
+        return outcome["reason"] if not outcome["settled"] else None
+    except Exception as exc:  # noqa: BLE001 单条坏账不影响其它 owner 任务发现
+        if classify_sqlite_operational_error(exc) == "bounded_backoff":
+            return "task_run_writer_busy"
+        return None
 
 
 def _task_run_link_generation(path: Path) -> tuple[int, ...]:
@@ -3208,6 +3331,7 @@ def _filter_by_runtime_authority(
     *,
     deadline_out: list[float] | None = None,
     positive_only: bool = False,
+    busy_tasks: list[str] | None = None,
 ) -> list[str]:
     """R1-03：runtime.db 是终态单一权威——state.json 残留 RUNNING 不再驱动。
 
@@ -3262,6 +3386,11 @@ def _filter_by_runtime_authority(
                     projected = _project_task_ledger_terminal(
                         owner_home, repo, task_id, row, link_path,
                     )
+                except BlockingIOError:
+                    if busy_tasks is not None:
+                        busy_tasks.append(task_id)
+                    _add_deadline(deadline_out, time.time() + _EXEC_LOCK_REPROBE_SECONDS)
+                    continue
                 except Exception:  # noqa: BLE001 单条坏关联保留保护，继续处理其它候选
                     projected = False
             # 诊断只覆盖「cancelled 投影失败」：done/failed 有意不投影（轮间形态，
@@ -3349,7 +3478,7 @@ def _project_task_ledger_terminal(
     from .conversation.store import ConversationStore
 
     store = ConversationStore(link_path.parent.parent, initialize=False)
-    with store.tasks.transition_guard(task_id):
+    with store.tasks.transition_guard(task_id, blocking=False):
         current = repo.main_agent_run_for_task(task_id)
         if current is None:
             return False

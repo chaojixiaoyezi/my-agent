@@ -105,8 +105,12 @@ def test_terminal_reconcile_preserves_wake_changed_after_observation(tmp_path, m
 
 
 @pytest.mark.parametrize("channel", ["local/main", "feishu/tenant-user"])
-@pytest.mark.parametrize("reason", ["source_changed", "source_unreadable"])
-def test_reconcile_restarts_incomplete_scan_after_normal_interval(tmp_path, monkeypatch, channel, reason):
+@pytest.mark.parametrize(("reason", "retry_at"), [
+    ("source_changed", 1002.0),
+    ("task_lock_busy", 1002.0),
+    ("source_unreadable", 1301.0),
+])
+def test_reconcile_retry_preserves_wake_and_respects_discovery_state(tmp_path, monkeypatch, channel, reason, retry_at):
     owner_home = tmp_path / Path(channel)
     repo = RuntimeRepository(owner_home / "runtime.db")
     original = dict(repo.upsert_wake(root_task_id="terminal", next_due_at=5000.0))
@@ -120,12 +124,15 @@ def test_reconcile_restarts_incomplete_scan_after_normal_interval(tmp_path, monk
     monkeypatch.setattr(runtime, "_wake_reconcile_discovery_executor", _ImmediateExecutor)
     scheduler = _scheduler(owner_home, repo, lambda _task: pytest.fail("不完整扫描不得复核终态"))
 
-    for now in (1000.0, 1001.0, 1002.0, 1300.0):
-        scheduler._advance_wake_reconcile(now=now, deadline=float("inf"))
+    scheduler._advance_wake_reconcile(now=1000.0, deadline=float("inf"))
+    scheduler._advance_wake_reconcile(now=1001.0, deadline=float("inf"))
+    if retry_at == 1301.0:
+        scheduler._advance_wake_reconcile(now=1002.0, deadline=float("inf"))
+        scheduler._advance_wake_reconcile(now=1300.0, deadline=float("inf"))
     assert calls == [None]
-    assert repo.read_runtime_wake(original["wake_id"]) == original
-    scheduler._advance_wake_reconcile(now=1301.0, deadline=float("inf"))
+    scheduler._advance_wake_reconcile(now=retry_at, deadline=float("inf"))
     assert calls == [None, None]
+    assert repo.read_runtime_wake(original["wake_id"]) == original
 
 
 @pytest.mark.parametrize("channel", ["local/main", "feishu/tenant-user"])

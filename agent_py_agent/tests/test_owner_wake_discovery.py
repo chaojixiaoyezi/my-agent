@@ -2095,7 +2095,7 @@ def test_unfinished_task_scan_keeps_unchanged_positive_on_independent_generation
         closed_at = conn.execute(
             "SELECT closed_at FROM task_runs WHERE task_run_id = ?", (orphan["task_run_id"],),
         ).fetchone()[0]
-    assert closed_at == 0
+    assert closed_at > 0
 
 
 def test_slow_wake_directory_page_publishes_unconsumed_names(tmp_path, monkeypatch):
