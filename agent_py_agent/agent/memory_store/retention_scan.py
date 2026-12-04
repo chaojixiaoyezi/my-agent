@@ -1096,6 +1096,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.source_children = {}
         self.source_directories = {}
         self.source_leaves = {}
+        self.task_state_parents = set()
+        self.retry_units = set()
+        self.inventory_discovered = False
         self.context = context
         self.discovery_done = context.discovery_context is None
         self.queued_actions = {}
@@ -1110,6 +1113,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.full_pages = False
         self.retired = []
         self.last_change = None
+        self.last_change_source = ""
+        self.validated = 0
         self.hot_count = 0
         self.assembled = None
         # 本投影最近一次完整发布所属的执行批令牌；同批后续动作删除前只做stat提交扫即复用发布结果。
@@ -1168,6 +1173,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.source_children.clear()
                     self.source_directories.clear()
                     self.source_leaves.clear()
+                    self.task_state_parents.clear()
+                    self.retry_units.clear()
                     self.thread_directories.clear()
                     self.index_revisions.clear()
                     self.units.clear()
@@ -1227,6 +1234,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             stamp = reference_pins._metadata_stamp(path.stat(follow_symlinks=False))
         except FileNotFoundError:
             return None
+        if path in self.task_state_parents and stat.S_ISDIR(stamp[2]):
+            # 任务引用唯一来源是 state.json。父目录只绑定 inode/权限，侧车变动不废弃已核状态。
+            return (*stamp[:3], 0, 0, 0)
         if path in self.inventory and stat.S_ISDIR(stamp[2]):
             # 混合目录的mtime/ctime会被无关WAL、锁、维护回执持续改动；引用代次只认目录身份、
             # 类型权限与下方相关成员摘要。独立维护不得反复抹掉已经完成的引用扫描进度。
@@ -1250,6 +1260,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.sources.pop(path, None)
         self.source_directories.pop(path, None)
         self.source_leaves.pop(path, None)
+        self.task_state_parents.discard(path)
         self.post_scopes.pop(path, None)
         self.metadata_checks.pop(path, None)
         self.verified_leaves.discard(path)
@@ -1631,7 +1642,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         if (self._stamp(path) != stamp and path not in self.directory_removals
                 and path not in self.directory_additions):
             raise _PinReadChanged(11, "pin source generation changed", str(path))
-        if stamp is not None:
+        if path in self.task_state_parents:
+            self.post_scopes[path] = "settled"
+        elif stamp is not None:
             if stat.S_ISDIR(stamp[2]):
                 # 复列与单元列目录同一同步上限：整页取满，上限内整份复列只计末尾一个条目；超出上限的成员恢复逐个计量。
                 # 按成员跨切片复列时，活跃 owner 的目录在片间必然变化，核验永远走不完。
@@ -1773,18 +1786,38 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         for key in keys:
             unit = self.units.get(key)
             if unit is not None:
-                self._fail_unit(unit, attempt=unit.state in ("read", "valid"))
+                self._fail_unit(unit, attempt=unit.state in ("read", "valid"), invalidation=member or path)
         return True
 
     # LLM: 失败只丢弃本单元来源，旧贡献保留到重读成功；连续三次尝试失败转热，热单元不再整份重读。
     # 函数用途: 记录单元的一次失败尝试并设置stale/hot状态。
-    def _fail_unit(self, unit, *, attempt, paths=()):
+    def _fail_unit(self, unit, *, attempt, paths=(), invalidation=None):
         unit.observed = tuple(dict.fromkeys((*unit.observed, *unit.paths, *paths)))
         self._drop_sources(unit)
         if attempt:
             unit.failures += 1
         unit.state = "hot" if unit.failures >= _PIN_UNIT_HOT_ATTEMPT_COUNT else "stale"
+        self.retry_units.add(unit.key)
         self.last_change = unit.kind
+        path = invalidation or next(iter(paths or unit.primary), None)
+        self.last_change_source = self._pacing_source(path)
+
+    def _pacing_source(self, path):
+        owner = Path(self.home.owner_home_dir)
+        if path is None or not path.is_absolute() or not path.is_relative_to(owner):
+            return ""
+        relative = path.relative_to(owner)
+        return relative.as_posix() if ".." not in relative.parts else ""
+
+    def pacing(self, unresolved, *, restart_source=None):
+        """供维护调度判断重复失效；首次读取数不构成发布或删除证明。"""
+        source = self._pacing_source(restart_source) if restart_source is not None else self.last_change_source
+        return {
+            "generation": self.token,
+            "validated": self.validated,
+            "stale_source": source if unresolved else "",
+            "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if source and unresolved else "",
+        }
 
     def _drop_sources(self, unit):
         for path in tuple(unit.paths):
@@ -1841,10 +1874,13 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             self._drop_sources(self.units.pop(unit.key))
             parent = self.units.get(("dir", missing.parent))
             if parent is not None:
-                self._fail_unit(parent, attempt=parent.state in ("read", "valid"))
+                self._fail_unit(parent, attempt=parent.state in ("read", "valid"), invalidation=missing)
             return
         finally:
             self.reading_unit = None
+        # 每个单元只有首次成功读取才前进统计，反复读取同一失效单元不会冒充新发现。
+        if unit.read_now is None:
+            self.validated += 1
         unit.pins, unit.extra, unit.state, unit.read_now = pins, extra, "read", self.now
 
     # LLM: 热单元只按元数据探测：全部监视路径静默满阈值才清零失败并回到正常重读；探测本身不改贡献。
@@ -1855,7 +1891,9 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             if unit.state != "hot":
                 continue
             newest = 0
-            for path in dict.fromkeys((*unit.primary, *unit.observed)):
+            paths = (tuple(base / "work/state.json" for base in unit.primary) if unit.kind == "task"
+                     else dict.fromkeys((*unit.primary, *unit.observed)))
+            for path in paths:
                 try:
                     info = path.stat(follow_symlinks=False)
                 except (FileNotFoundError, NotADirectoryError):
@@ -1864,6 +1902,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 yield 1
             if now - newest >= _PIN_UNIT_HOT_QUIET_SECONDS * 1_000_000_000:
                 unit.state, unit.failures = "stale", 0
+                self.retry_units.add(unit.key)
 
     def _stale_readable(self):
         state = self.units.get(("curator_state",))
@@ -2143,12 +2182,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             aged = (unit.read_now is None or self.now < unit.read_now
                     or (self.now - unit.read_now).total_seconds() >= _DAY_SECONDS)
             if state == "valid" and (unit.kind == "curator_deps" or unit.kind == "task" and unit.extra
-                                     or unit.kind in ("formal", "candidates", "task") and aged):
+                                     or unit.kind in ("formal", "candidates") and aged):
                 state = "stale"
             copy = replace(unit, paths=set(), state=state, seen=True)
             self.units[key] = copy
             if state != "valid":
                 continue
+            if unit.kind == "task":
+                self.task_state_parents.update(path for path in unit.paths if path in seed.task_state_parents)
             for path in unit.paths:
                 observed = seed.sources.get(path)
                 if observed is None:
@@ -2164,6 +2205,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                 copy.paths.add(path)
                 self.source_units.setdefault(path, set()).add(key)
         self.last_change = seed.last_change
+        self.last_change_source = seed.last_change_source
         self.published = True
 
     def _formal(self, pins):
@@ -2328,38 +2370,6 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     and (not record.expires_at or record.expires_at > self.now.timestamp())):
                 yield from pins.collect_steps({"source": record.source, "attributes": record.attributes}, path)
             yield 1
-
-    def _task_states(self):
-        owner = Path(self.home.owner_home_dir)
-        for root in _recovery_roots(self.home):
-            with closing(self._entries(root)) as stream:
-                for child, directory in stream:
-                    yield None
-                    if not directory:
-                        continue
-                    with closing(self._task_bases(child)) as stream:
-                        for base in stream:
-                            if base is None:
-                                yield None
-                                continue
-                            if canonical_task_root(owner, base) is None:
-                                continue
-                            work = base / "work"
-                            # 缺失work/state也监视；不进入tmp/inputs等运行内容树。
-                            with closing(self._entries(work)) as stream:
-                                for _ in stream:
-                                    yield None
-                            state = work / "state.json"
-                            if self._stamp(state) is None:
-                                self._remember(state, None, None)
-                            else:
-                                yield state
-
-    def _task_bases(self, child):
-        yield child
-        with closing(self._entries(child)) as stream:
-            for nested, directory in stream:
-                yield nested if directory else None
 
     def _curator_dependencies(self, pins, state_path, state):
         switch = read_live_extraction_switch(self.home, self.config)
@@ -2547,10 +2557,14 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     # 函数用途: 推进单元化引用投影直到形成一次可发布的一致视图。
     def _settle(self, policy):
         self.settled = False
+        self.retry_units.clear()
         yield from self._probe_hot()
-        while True:
+        if not self.inventory_discovered:
             yield from self._scan(policy)
+            self.inventory_discovered = True
+        while True:
             if self._stale_readable():
+                yield from self._retry_stale(policy)
                 continue
             self.phase = "verify"
             if self.pending is None:
@@ -2566,6 +2580,20 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.hot_count = self._unresolved()[1]
         self.pending = (self._assemble(), self.sources)
         self.settled = True
+
+    def _retry_stale(self, policy):
+        pending = [self.units[key] for key in self.retry_units if key in self.units]
+        self.retry_units.clear()
+        if not pending or any(unit.kind not in ("task", "thread") for unit in pending):
+            yield from self._scan(policy)
+            return
+        # 已核目录下的叶更新不需重新遍历冷目录。新增/删除和祖先代次变化仍由目录单元复核。
+        for unit in pending:
+            path = unit.primary[0]
+            if unit.kind == "task":
+                yield from self._unit_step(unit, lambda pins: self._task_unit(pins, path, policy))
+            else:
+                yield from self._unit_step(unit, lambda pins: self._thread_unit(pins, path))
 
     # LLM: 按原来源顺序只读取新出现或已失效的单元；目录单元只列成员，成员各自成单元，热单元沿用最后一致贡献。
     # 函数用途: 完成一轮单元发现与必要的重读。
@@ -2703,13 +2731,21 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
     def _task_unit(self, pins, base, policy):
         work = base / "work"
         external = False
-        # 缺失work/state也监视；不进入tmp/inputs等运行内容树。
-        with closing(self._entries(work)) as stream:
-            for _ in stream:
-                yield 1
         path = work / "state.json"
-        if self._stamp(path) is None:
+        self.task_state_parents.add(work)
+        try:
+            self._check_parents(work)
+        except FileNotFoundError:
+            stamp = None
+        else:
+            stamp = self._stamp(work)
+        if stamp is not None and not stat.S_ISDIR(stamp[2]):
+            raise OSError(22, "unsafe task state parent", str(work))
+        self._remember(work, stamp, None)
+        self.post_scopes[work] = "settled"
+        if stamp is None or self._stamp(path) is None:
             self._remember(path, None, None)
+            yield 1
             return external
         for row in self._rows(path, required=True):
             if row is None:
@@ -2811,6 +2847,7 @@ def _budgeted_pin_projection(context):
                 "token": snapshot.token, "phase": snapshot.phase, "steps": snapshot.progress_steps,
                 "sources": len(snapshot.sources), "slice_entries": snapshot.budget.entries,
                 "slice_bytes": snapshot.budget.size, "units": len(snapshot.units), "stale": stale, "hot": hot,
+                "pacing": snapshot.pacing(stale or hot),
                 **({"changed": snapshot.last_change} if snapshot.last_change else {}),
             }
     except (CandidateStoreCorruptError, OSError, ValueError, TypeError, KeyError, IndexError, OverflowError) as exc:
@@ -2828,6 +2865,7 @@ def _budgeted_pin_projection(context):
                       else str(changed or ""))
             context.scan_cursor[_PIN_CURSOR_KEY] = {
                 "phase": "restart_required", "completed_steps": snapshot.progress_steps,
+                "pacing": snapshot.pacing(True, restart_source=changed),
                 "change": {"code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED", "source": source,
                            "reason": exc.strerror or type(exc).__name__, "side_effects": "not_started"},
             }

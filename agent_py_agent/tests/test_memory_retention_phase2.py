@@ -892,3 +892,43 @@ def test_completed_workspace_late_run_reference_preserves_original_trash_payload
     report = _complete_apply(service, now=later)
     assert not any(action.path == moved.destination and action.status == "deleted" for action in report.actions)
     assert payload.read_text() == "deliverable"
+
+
+@pytest.mark.parametrize("namespace", ["tasks", "runs"])
+def test_pin_projection_watches_only_authoritative_task_state_under_work(tmp_path, monkeypatch, namespace):
+    home, _candidates, _service = runtime(tmp_path)
+    work = Path(home.owner_home_dir) / namespace / "2026-10-01" / "sample" / "work"
+    work.mkdir(parents=True)
+    original = scan._PinProjection._directory_members
+    original_scan = scan._PinProjection._scan
+    discoveries = []
+
+    def count_discovery(projection, policy):
+        discoveries.append(True)
+        return original_scan(projection, policy)
+
+    def check_directory(projection, path, stamp):
+        assert path != work, "workspace sidecars are not a reference inventory"
+        return original(projection, path, stamp)
+
+    monkeypatch.setattr(scan._PinProjection, "_directory_members", check_directory)
+    monkeypatch.setattr(scan._PinProjection, "_scan", count_discovery)
+    target = old_file(home.owner_memory_daily_dir / "source.jsonl")
+    pins, complete = _complete_pins(home, (), [], now=NOW)
+    assert complete and not pins.protects(target, [])
+
+    discoveries.clear()
+    (work / "timeline.jsonl").write_text("operational event\n")
+    pins, complete = _complete_pins(home, (), [], now=NOW)
+    assert complete and not pins.protects(target, [])
+    assert not discoveries
+
+    old_file(work / "state.json", json.dumps({
+        "task_id": "sample", "status": "RUNNING", "updated_at": NOW.timestamp(),
+        "source_refs": [str(target)],
+    }))
+    _after_hot_quiet(monkeypatch)
+    discoveries.clear()
+    pins, complete = _complete_pins(home, (), [], now=NOW)
+    assert complete and pins.protects(target, [])
+    assert not discoveries
