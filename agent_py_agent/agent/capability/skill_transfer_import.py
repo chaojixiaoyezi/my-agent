@@ -15,6 +15,7 @@ from ..user_space.owner_quota import OwnerQuotaChange
 from .skill_learning_store import LearnedSkill, SkillLearningStoreError, utc_now
 from .skill_snapshot import skill_content_sha256
 from .skill_transfer_manifest import (
+    TRANSFER_NAME_RE,
     SkillTransferError,
     file_bytes,
     host_owner,
@@ -163,7 +164,7 @@ def _learned_record(item, operation_id):
 # 函数用途: 撤销失败或崩溃准备中的新文件，保留原有效Skill和一次复刻资格。
 def _rollback_files(store, operation):
     for name in operation.get('target_names', []):
-        if re.fullmatch(r'[a-z0-9][a-z0-9_-]{0,63}', name) is None:
+        if TRANSFER_NAME_RE.fullmatch(name) is None:
             raise SkillTransferError('SKILL_TRANSFER_OPERATION_CONFLICT')
         if name in store.load_registry().skills:
             raise SkillTransferError('SKILL_TRANSFER_OPERATION_CONFLICT')
