@@ -322,6 +322,8 @@ def advance_legacy_pack_without_unlink(request, result):
     packed = request.run_write(migrate)
     if packed is not None:
         result['items'] += packed['scanned']
+        if packed['complete']:
+            cursor['legacy_pack_verified'] = True
         if packed['complete'] and not result['complete']:
             # 伴生文件变化可能使工具投影尚未走完；让它先在静止的目录中完成分页。
             cursor['legacy_pack_complete'] = True

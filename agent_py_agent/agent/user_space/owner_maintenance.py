@@ -12,7 +12,7 @@ import os
 import sqlite3
 import time
 from copy import deepcopy
-from dataclasses import dataclass
+from dataclasses import dataclass, replace
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from typing import TYPE_CHECKING, Any
@@ -1962,27 +1962,31 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
             previous_source = source_revisions.get(kind.kind, {})
             if kind.kind in projection_kinds and probe is None:
                 source_revisions[kind.kind] = {'supported': False}
+            projection_only = not deletion_allowed(kind.kind)
+            pack_projection = False
+            if kind.kind == 'task_call_telemetry' and projection_only and isinstance(config, AgentConfig):
+                from ..observability.telemetry_ledger import maintain_tool_call_projection_lane
+
+                pack_projection = projection is maintain_tool_call_projection_lane
             if kind.kind in projection_check_only:
-                if probe is None or (isinstance(previous_source, dict)
+                needs_first_pack = pack_projection and cursor.get('legacy_pack_verified') is not True
+                if not needs_first_pack and (probe is None or (isinstance(previous_source, dict)
                         and previous_source.get('supported') is True
-                        and previous_source.get('revision') == before):
+                        and previous_source.get('revision') == before)):
                     return {'cursor': cursor, 'complete': True, 'items': 0, 'bytes': 0}
+                if pack_projection and not needs_first_pack:
+                    # 工具卷变化只重开工具投影续片，已完成的旧文件封段仍留在本轮。
+                    cursor = {**cursor, 'legacy_pack_complete': True}
             # 已确认需要实际刷新才转入领域待办；预算/yield前未到达的check必须跨拍保持只检查身份。
             projection_check_only.discard(kind.kind)
-            projection_only = not deletion_allowed(kind.kind)
             lane = (projection if kind.kind in projection_kinds and not retention_safe
                     else resolve_storage_lane(kind.kind, projection_only=projection_only))
             if lane is None:
                 lane_fallbacks.append(kind.kind)
                 return preservation_receipt(kind, home, cursor, budget)
-            pack_projection = False
-            if kind.kind == 'task_call_telemetry' and projection_only and isinstance(config, AgentConfig):
-                from ..observability.telemetry_ledger import maintain_tool_call_projection_lane
-
-                pack_projection = lane is maintain_tool_call_projection_lane
-                if pack_projection and cursor.get('phase') in {'packed', 'segments', 'legacy_pack'}:
-                    # 删除资格切换时，共用通道游标可能还停在原退役阶段。
-                    cursor = {}
+            if pack_projection and cursor.get('phase') in {'packed', 'segments', 'legacy_pack'}:
+                # 删除资格切换时，共用通道游标可能还停在原退役阶段。
+                cursor = {}
             pacing = {}
             raw = None
             if kind.kind == 'task_call_telemetry' and not projection_only and isinstance(config, AgentConfig):
@@ -2008,6 +2012,12 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     # 原样发布旧库重建的持久事实，附加值不进入通道合同校验。
                     if isinstance(raw, dict) and isinstance(raw.get('legacy_rebuild'), dict):
                         pacing['legacy_rebuild'] = raw.pop('legacy_rebuild')
+                elif (pack_projection and not request.legal_hold and bounded.max_items > 1
+                      and cursor.get('legacy_pack_complete') is not True):
+                    # 共享本拍的总预算，工具投影持续有新数据时仍留出封段机会。
+                    projection_budget = bounded.capped(items=bounded.max_items // 2,
+                        size=bounded.max_bytes, ms=bounded.remaining_ms() / 2)
+                    raw = lane(replace(request, budget=projection_budget))
                 else:
                     raw = lane(request)
             receipt = validate_lane_receipt(raw)

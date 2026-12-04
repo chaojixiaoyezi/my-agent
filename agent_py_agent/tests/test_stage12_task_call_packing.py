@@ -661,10 +661,20 @@ def test_projection_only_owner_automatically_packs_at_zero_grace(tmp_path):
 
     segments = legacy.parent / 'task_calls_segments'
     home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold=True).to_dict()))
-    tick()
-    assert not segments.exists()
-    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold_task_ids=('old-0',)).to_dict()))
     state = None
+    for _ in range(32):
+        state = tick(state)
+        if state['projection_source_revisions'].get('task_call_telemetry', {}).get('supported') is True:
+            break
+    else:
+        pytest.fail('前一版工具投影没有保存已完成的来源代次')
+    assert not segments.exists()
+    assert 'legacy_pack_verified' not in state['cursors']['task_call_telemetry']
+    home.owner_retention_json.write_text(json.dumps(MemoryRetentionPolicy(legal_hold_task_ids=('old-0',)).to_dict()))
+    # 已部署旧版时，本拍只因另一条通道待续而检查任务遥测来源，工具目录代次相同。
+    state.update(continuation_pending=True, pending_kinds=['thread_index'])
+    state = tick(state)
+    assert 'task_call_telemetry' in state['preservation_lanes']['ran']
     for _ in range(1024):
         state = tick(state)
         assert state['deletion_enabled'] is False
@@ -677,6 +687,7 @@ def test_projection_only_owner_automatically_packs_at_zero_grace(tmp_path):
         pytest.fail('保留模式遥测通道没有完成旧文件封段')
 
     assert not state['errors']
+    assert state['cursors']['task_call_telemetry']['legacy_pack_verified'] is True
     volumes = list(segments.glob('week-*.jsonl'))
     assert len(volumes) > 1
     assert {path.name: path.read_bytes() for path in legacy.iterdir()} == original
