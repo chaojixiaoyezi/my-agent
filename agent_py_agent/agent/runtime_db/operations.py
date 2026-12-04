@@ -695,14 +695,14 @@ class RuntimeOperationsMixin:
             raise ValueError("工具操作时间窗必须提供有限且递增的 start、end")
         if type(limit) is not int or limit < 1:
             raise ValueError("limit 必须为正整数")
-        where = "created_at>=? AND created_at<?"
-        params = [start, end]
-        if after is not None:
+        if after is None:
+            where, params = "created_at>=? AND created_at<?", (start, end)
+        else:
             when, operation_id = after
             if not start <= when < end or not isinstance(operation_id, str):
                 raise ValueError("after 必须是当前时间窗内的 (created_at, operation_id)")
-            where += " AND (created_at, operation_id)>(?,?)"
-            params.extend(after)
+            # 游标已经限定在时间窗内；额外的 start 下界会使 SQLite 只按第一列定位。
+            where, params = "(created_at, operation_id)>(?,?) AND created_at<?", (when, operation_id, end)
         with self._runtime_connection() as conn:
             if not tool_operation_created_index_present(conn):
                 raise RuntimeDatabaseDeferred("tool_operation_created_index_missing", effect_outcome="not_started")

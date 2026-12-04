@@ -41,10 +41,12 @@ def test_created_page_uses_covering_index_for_range_and_ties(tmp_path, monkeypat
     queries = [statement for statement in statements if statement.startswith("SELECT operation_id, created_at")]
     assert len(queries) == 2
     with closing(sqlite3.connect(repo.db_path)) as conn:
-        for query in queries:
+        bounds = ("created_at>?", "(created_at,operation_id)>(?,?)")
+        index = operation_index_contract.TOOL_OPERATION_CREATED_INDEX
+        for query, lower in zip(queries, bounds, strict=True):
             plan = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + query)]
-            assert any(f"SEARCH tool_operations USING COVERING INDEX {operation_index_contract.TOOL_OPERATION_CREATED_INDEX}" in detail
-                       and "created_at>?" in detail for detail in plan), plan
+            assert any(f"SEARCH tool_operations USING COVERING INDEX {index}" in detail
+                       and lower in detail and "created_at<?" in detail for detail in plan), plan
             assert not any("TEMP B-TREE" in detail or "SCAN tool_operations" in detail for detail in plan), plan
 
 
