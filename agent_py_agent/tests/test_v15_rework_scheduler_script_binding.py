@@ -1,6 +1,7 @@
 """R2：真实调度工具栈不得把历史正文当作当前授权记录。"""
 from __future__ import annotations
 
+import errno
 import hashlib
 import json
 import os
@@ -345,15 +346,25 @@ print(json.dumps({"access": {key: row["access"] for key, row in current_datasour
     assert len(case.processes) == 1
 
 
-# LLM: FD 观察为本进程真实内核目录，不从对象计数推算资源；预热后才测本次改动路径。
-# 函数用途: 返回有界的当前文件描述符数量。
-def _fd_count():
+# 逐个识别仍打开的 FD，其他测试遗留 FD 的关闭不会掩盖新泄漏。
+def _fd_snapshot():
     root = '/proc/self/fd' if Path('/proc/self/fd').is_dir() else '/dev/fd'
-    return len(os.listdir(root))
+    descriptors = set()
+    for name in os.listdir(root):
+        fd = int(name)
+        try:
+            entry = os.fstat(fd)
+        except OSError as exc:
+            # listdir 自身使用的 FD 已随目录读取结束关闭。
+            if exc.errno != errno.EBADF:
+                raise
+            continue
+        descriptors.add((fd, entry.st_dev, entry.st_ino))
+    return descriptors
 
 
 # LLM: 检查原 ExitStack/当前 prompt/ContextVar 的收尾，不以成功返回代替资源核验。
-# 函数用途: 验证成功、当前停用及进程准备异常均 fd_delta=0 且清理本栈绑定。
+# 函数用途: 验证成功、当前停用及进程准备异常均无新 FD 残留，并清理本栈绑定。
 @pytest.mark.parametrize('mode', ['success', 'disabled', 'process_error'])
 def test_runtime_cleanup_has_zero_fd_delta(case, monkeypatch, mode):
     execution, _output = _execute(case, request_id='r2-warm')
@@ -369,7 +380,7 @@ def test_runtime_cleanup_has_zero_fd_delta(case, monkeypatch, mode):
 
         monkeypatch.setattr(script_runner, '_execute', unavailable)
     before_params = getattr(case.agent, '_current_run_params', None)
-    before = _fd_count()
+    before = _fd_snapshot()
     for index in range(3):
         execution, output = _execute(case, request_id=f'r2-{mode}-{index}')
         data = json.loads(output)
@@ -380,8 +391,8 @@ def test_runtime_cleanup_has_zero_fd_delta(case, monkeypatch, mode):
         assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
         assert script_history_record(case.home, 'binding', case.tool._workspace_root()) is None
         assert getattr(case.agent, '_current_run_params', None) is before_params
-    fd_delta = _fd_count() - before
-    assert fd_delta == 0, {'mode': mode, 'fd_delta': fd_delta}
+    leaked = _fd_snapshot() - before
+    assert not leaked, {'mode': mode, 'new_fds': sorted(leaked)}
     assert not list((case.home / 'tmp/script_exec').iterdir())
 
 
@@ -405,13 +416,13 @@ def test_history_lost_after_scheduler_resolution_is_closed_and_clean(case, monke
         return original(registry, call, **kwargs)
 
     monkeypatch.setattr(ToolRegistry, 'execute_tool', remove_before_handler)
-    before = _fd_count()
+    before = _fd_snapshot()
     execution, output = _execute(case, request_id='r2-lost')
     data = json.loads(output)
     assert removed and not execution.result.ok and data['error_code'] == 'SCRIPT_REVISION_DRIFT', data
     assert data['source_check']['pin_resolution']['mode'] == 'missing'
     assert len(case.calls) == len(case.processes) == 1  # 只有预热实际运行。
-    assert _fd_count() - before == 0
+    assert not (_fd_snapshot() - before)
     assert script_execution_record(case.home, 'binding', case.tool._workspace_root()) is None
 
 

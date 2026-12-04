@@ -209,8 +209,10 @@ def test_audit_preserves_original_universal_newline_boundaries(tmp_path, separat
     root = tmp_path / "audit"
     paths, rows = make_audit(root, days=1)
     paths[0].write_bytes(separator.join(encode_row(row).rstrip(b"\n") for row in rows) + separator)
+    settle_files(paths)
     cursor = rows[1]["event_id"]
-    expected = legacy_collect_audit(root, after_event_id=cursor, limit=10, max_chars=20_000)
+    # 策展承认裸 CR 行边界，通用 JSONL 读取器只按 LF 切分。
+    expected = ([_audit_input(row) for row in rows[2:]], [])
     assert _collect_audit(root, after_event_id=cursor, limit=10, max_chars=20_000) == expected
     assert _collect_audit(root, after_event_id=cursor, limit=10, max_chars=20_000) == expected
 

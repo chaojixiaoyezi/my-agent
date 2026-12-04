@@ -1,6 +1,8 @@
 """受管 owner 调度轮询与异步空闲回收的交错回归。"""
 import time
 from contextlib import ExitStack
+from datetime import datetime
+from zoneinfo import ZoneInfo
 
 import pytest
 
@@ -100,7 +102,12 @@ def test_passive_maintenance_releases_managed_shared_slot(managed_host, monkeypa
         gateway_loops._pin_loaded_curator_agent(supervisor, agent, shared)
         try:
             assert id(agent) in supervisor._curator_pin_stacks
-            assert agent.memory_curator.run_if_due().status == "not_due"
+            curator = agent.memory_curator
+            # 固定策展当地的午间，避免真实挂钟跨进日终任务的到期窗口。
+            curator_zone = ZoneInfo(curator.timezone_name) if curator.timezone_name else None
+            poll_at = datetime(2026, 1, 15, 12, tzinfo=curator_zone).astimezone()
+            result = curator.run_if_due(now=poll_at)
+            assert result.status == "not_due", result
             with pytest.raises(PoolCapacityExceededError):
                 shared.get(ordinary)
         finally:
