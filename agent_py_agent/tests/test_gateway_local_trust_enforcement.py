@@ -401,6 +401,8 @@ def test_gateway_run_preflight_generates_missing_credential_and_reaches_setup(tm
 
     root = tmp_path / "data-root"
     root.mkdir()
+    workspace_root = tmp_path / "workspace"
+    workspace_root.mkdir()
     calls = {"setup": 0}
 
     class _ReachedSetup(Exception):
@@ -415,8 +417,11 @@ def test_gateway_run_preflight_generates_missing_credential_and_reaches_setup(tm
         calls["setup"] += 1
         raise _ReachedSetup
 
-    agent = SimpleNamespace(config=SimpleNamespace(gateway_require_local_credential=True),
-                            home_paths=SimpleNamespace(root=root, owner_home_dir=root / "owners" / "local" / "main"))
+    agent = SimpleNamespace(
+        config=SimpleNamespace(gateway_require_local_credential=True),
+        home_paths=SimpleNamespace(root=root, owner_home_dir=root / "owners" / "local" / "main"),
+        root=workspace_root,
+    )
     monkeypatch.setattr(gateway_process, "make_agent", lambda args: agent)
     monkeypatch.setattr(gateway_process, "gateway_paths", lambda a: gateway_paths_from_root(tmp_path / "queue"))
     monkeypatch.setattr(gateway_process, "_cmd_gateway_run_setup", stop_at_setup)

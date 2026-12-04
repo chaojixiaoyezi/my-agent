@@ -396,6 +396,30 @@ def _scan_idle_pending_approvals(agent, store, thread, *, completed=None):
     with _IDLE_APPROVAL_SCAN_LOCK:
         state = _IDLE_APPROVAL_SCAN_CURSORS.pop(key, None)
 
+    def stamps_match() -> bool:
+        return _round_stamps_match(
+            state, approvals_dir, confirmations_dir,
+            _approval_dir_stamp(approvals_dir), _approval_dir_stamp(confirmations_dir),
+        )
+
+    def confirm_pending_hit() -> str:
+        if not stamps_match():
+            return "activity_unknown"
+        _save_idle_scan_state(key, state)
+        return "pending_approval"
+
+    def load_page(root, parts, cursor_key, complete_key, pending) -> bool:
+        names, cursor, complete = directory_page(
+            root, parts, state[cursor_key], remaining, require_dir_fd=False,
+        )
+        state[cursor_key] = cursor
+        state[complete_key] = complete
+        pending.extend(names)
+        if not names and not complete:
+            _save_idle_scan_state(key, state)
+            return False
+        return True
+
     try:
         approvals_stamp = _approval_dir_stamp(approvals_dir)
         confirmations_stamp = _approval_dir_stamp(confirmations_dir)
@@ -435,13 +459,7 @@ def _scan_idle_pending_approvals(agent, store, thread, *, completed=None):
                 hit_path = None
             else:
                 if recheck == "pending_approval":
-                    if not _round_stamps_match(
-                        state, approvals_dir, confirmations_dir,
-                        _approval_dir_stamp(approvals_dir), _approval_dir_stamp(confirmations_dir),
-                    ):
-                        return "activity_unknown"
-                    _save_idle_scan_state(key, state)
-                    return "pending_approval"
+                    return confirm_pending_hit()
                 if recheck == "activity_unknown":
                     return "activity_unknown"
                 state["hit_path"] = None
@@ -459,28 +477,14 @@ def _scan_idle_pending_approvals(agent, store, thread, *, completed=None):
                     if verdict == "activity_unknown":
                         return "activity_unknown"
                     if verdict == "pending_approval":
-                        if not _round_stamps_match(
-                            state, approvals_dir, confirmations_dir,
-                            _approval_dir_stamp(approvals_dir), _approval_dir_stamp(confirmations_dir),
-                        ):
-                            return "activity_unknown"
-                        _save_idle_scan_state(key, state)
-                        return "pending_approval"
+                        return confirm_pending_hit()
                     if not state["pending_files"] and not state["active_root_complete"]:
                         if remaining <= 0:
                             break
-                        names, cur, done = directory_page(
-                            storage_root,
-                            ("subagent_tool_approvals", active_root),
-                            state["active_root_cursor"],
-                            remaining,
-                            require_dir_fd=False,
-                        )
-                        state["active_root_cursor"] = cur
-                        state["active_root_complete"] = done
-                        state["pending_files"].extend(names)
-                        if not names and not done:
-                            _save_idle_scan_state(key, state)
+                        if not load_page(
+                            storage_root, ("subagent_tool_approvals", active_root),
+                            "active_root_cursor", "active_root_complete", state["pending_files"],
+                        ):
                             return "activity_unknown"
                         continue
                     if not state["pending_files"] and state["active_root_complete"]:
@@ -502,18 +506,10 @@ def _scan_idle_pending_approvals(agent, store, thread, *, completed=None):
                     if _approval_dir_stamp(approvals_dir) is None:
                         state["roots_complete"] = True
                     else:
-                        names, cur, done = directory_page(
-                            storage_root,
-                            ("subagent_tool_approvals",),
-                            state["roots_cursor"],
-                            remaining,
-                            require_dir_fd=False,
-                        )
-                        state["roots_cursor"] = cur
-                        state["roots_complete"] = done
-                        pending_roots.extend(names)
-                        if not names and not done:
-                            _save_idle_scan_state(key, state)
+                        if not load_page(
+                            storage_root, ("subagent_tool_approvals",),
+                            "roots_cursor", "roots_complete", pending_roots,
+                        ):
                             return "activity_unknown"
                         continue
                 if pending_roots:
@@ -544,40 +540,23 @@ def _scan_idle_pending_approvals(agent, store, thread, *, completed=None):
                 if verdict == "activity_unknown":
                     return "activity_unknown"
                 if verdict == "pending_approval":
-                    if not _round_stamps_match(
-                        state, approvals_dir, confirmations_dir,
-                        _approval_dir_stamp(approvals_dir), _approval_dir_stamp(confirmations_dir),
-                    ):
-                        return "activity_unknown"
-                    _save_idle_scan_state(key, state)
-                    return "pending_approval"
+                    return confirm_pending_hit()
                 if not state["pending_files"] and not state["confirmations_complete"]:
                     if remaining <= 0:
                         break
                     if _approval_dir_stamp(confirmations_dir) is None:
                         state["confirmations_complete"] = True
                     else:
-                        names, cur, done = directory_page(
-                            owner_home_dir,
-                            PRIVATE_INTERACTIONS_OWNER_PARTS,
-                            state["confirmations_cursor"],
-                            remaining,
-                            require_dir_fd=False,
-                        )
-                        state["confirmations_cursor"] = cur
-                        state["confirmations_complete"] = done
-                        state["pending_files"].extend(names)
-                        if not names and not done:
-                            _save_idle_scan_state(key, state)
+                        if not load_page(
+                            owner_home_dir, PRIVATE_INTERACTIONS_OWNER_PARTS,
+                            "confirmations_cursor", "confirmations_complete", state["pending_files"],
+                        ):
                             return "activity_unknown"
                         continue
                 if not state["pending_files"] and state["confirmations_complete"]:
                     break
 
-        if not _round_stamps_match(
-            state, approvals_dir, confirmations_dir,
-            _approval_dir_stamp(approvals_dir), _approval_dir_stamp(confirmations_dir),
-        ):
+        if not stamps_match():
             return "activity_unknown"
 
         if (

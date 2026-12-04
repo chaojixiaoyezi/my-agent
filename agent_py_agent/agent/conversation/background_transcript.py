@@ -1008,6 +1008,24 @@ def _normalized_active_input_ids(value: tuple[str, ...]) -> tuple[str, ...]:
     )
 
 
+def _active_input_event_messages(
+    sink: BackgroundTranscriptSink,
+    message_ids: tuple[str, ...],
+    client_messages: tuple[tuple[str, str], ...],
+) -> list[dict[str, object]]:
+    accepted = set(message_ids)
+    return [
+        {
+            "message_id": message_id,
+            "text": text[:BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS],
+            "truncated": len(text) > BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS,
+        }
+        for raw_id, raw_text in tuple(client_messages or ())
+        if (message_id := str(raw_id or "").strip()) in accepted
+        and (text := sink._scrub_text(raw_text))
+    ]
+
+
 # LLM: This small display-only helper keeps BackgroundTranscriptSink below the
 # class-size guard. Text is bounded before entering the public ring; full content
 # remains canonical in ConversationStore and provider history.
@@ -1021,17 +1039,7 @@ def _emit_active_input_consumed(
     message_ids = _normalized_active_input_ids(client_message_ids)
     if not message_ids:
         return
-    accepted = set(message_ids)
-    messages = [
-        {
-            "message_id": message_id,
-            "text": text[:BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS],
-            "truncated": len(text) > BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS,
-        }
-        for raw_id, raw_text in tuple(client_messages or ())
-        if (message_id := str(raw_id or "").strip()) in accepted
-        and (text := sink._scrub_text(raw_text))
-    ]
+    messages = _active_input_event_messages(sink, message_ids, client_messages)
     sink._active_input_index += 1
     sink._event(
         "active_turn_input_consumed",
@@ -1058,17 +1066,7 @@ def _emit_active_input_submitted(
     if not message_ids:
         return
     _record_active_input_display(sink, message_ids, client_messages)
-    accepted = set(message_ids)
-    messages = [
-        {
-            "message_id": message_id,
-            "text": text[:BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS],
-            "truncated": len(text) > BACKGROUND_TRANSCRIPT_TEXT_LIMIT_CHARS,
-        }
-        for raw_id, raw_text in tuple(client_messages or ())
-        if (message_id := str(raw_id or "").strip()) in accepted
-        and (text := sink._scrub_text(raw_text))
-    ]
+    messages = _active_input_event_messages(sink, message_ids, client_messages)
     sink._active_input_index += 1
     sink._event(
         "active_turn_input_submitted",

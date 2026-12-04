@@ -772,6 +772,13 @@ class SessionTaskStore:
                 after_write(saved)
             return saved
 
+    def _update_task_if_present(self, task_id, updater) -> SessionTask | None:
+        try:
+            saved = self._update_task(task_id, updater)
+        except FileNotFoundError:
+            return None
+        return SessionTask.from_dict(saved)
+
     def obligation_change_page(self, epoch, after, *, limit):
         return self._list_index().task_change_page(epoch, after, limit=limit)
 
@@ -1259,14 +1266,7 @@ class SessionTaskStore:
         key = str(body_dedupe_key or "").strip()
         if not key:
             return None
-        path = self._body_index_path(key)
-        if not path.exists():
-            return None
-        report = read_json_file_report(path, context="conversation.session_task.body_index")
-        if report.load_error is not None or not report.payload:
-            return None
-        task_id = str((report.payload or {}).get("task_id") or "")
-        return self.load(task_id) if task_id else None
+        return self._load_task_by_index(self._body_index_path(key), context="conversation.session_task.body_index")
 
     # LLM: 正文要在记录之后写入才能带上任务编号，所以记录先以空正文 id 落盘，随后由这里补上。
     #   原子updater锁内重读最新记录，只补空引用（同一引用即幂等）；状态（含并发已提交的取消终态）、取消/执行
@@ -1287,11 +1287,7 @@ class SessionTaskStore:
                 return payload
             return {**payload, "body_guidance_id": guidance_id, "updated_at": time.time()}
 
-        try:
-            saved = self._update_task(selected, bind)
-        except FileNotFoundError:
-            return None
-        return SessionTask.from_dict(saved)
+        return self._update_task_if_present(selected, bind)
 
     # LLM: 绑定只在非终态且尚未绑定其它回合时生效；同回合重复确认幂等，不覆盖已有绑定。
     #   目标回合结束（任务转终态）后不再绑定新回合，避免把取消打到后来的一轮上。
@@ -1305,13 +1301,7 @@ class SessionTaskStore:
             return current
         if not bound_turn:
             return current
-        if current.status == SESSION_TASK_QUEUED:
-            return self.advance(
-                task_id,
-                SessionTaskUpdate(status=SESSION_TASK_ACCEPTED, conversation_request_id=bound_turn),
-                now=now,
-            )
-        if current.status == SESSION_TASK_ACCEPTED:
+        if current.status in (SESSION_TASK_QUEUED, SESSION_TASK_ACCEPTED):
             return self.advance(
                 task_id,
                 SessionTaskUpdate(status=SESSION_TASK_ACCEPTED, conversation_request_id=bound_turn),
@@ -1418,11 +1408,7 @@ class SessionTaskStore:
                 return payload
             return replace(task, metadata={**metadata, **updates}).to_dict()
 
-        try:
-            saved = self._update_task(selected, update)
-        except FileNotFoundError:
-            return None
-        return SessionTask.from_dict(saved)
+        return self._update_task_if_present(selected, update)
 
     # LLM: 链深按 origin_task_id 结构化遍历，不信任模型传的深度；环或坏链返回一个足够大的值让调用方拒绝。
     # 函数用途: 计算一条任务在派活链上的深度（根为 0）。
@@ -1444,10 +1430,12 @@ class SessionTaskStore:
     # LLM: 去重索引只做查找，权威仍是每任务的 canonical 文件；坏索引返回 None 让调用方新建。
     # 函数用途: 按 dedupe_key 查找既有任务。
     def _find_by_dedupe_key(self, key: str) -> SessionTask | None:
-        path = self._dedupe_path(key)
+        return self._load_task_by_index(self._dedupe_path(key), context="conversation.session_task.dedupe")
+
+    def _load_task_by_index(self, path: Path, *, context: str) -> SessionTask | None:
         if not path.exists():
             return None
-        report = read_json_file_report(path, context="conversation.session_task.dedupe")
+        report = read_json_file_report(path, context=context)
         if report.load_error is not None or not report.payload:
             return None
         task_id = str((report.payload or {}).get("task_id") or "")

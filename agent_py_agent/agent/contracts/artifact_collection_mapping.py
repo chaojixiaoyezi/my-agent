@@ -1,12 +1,13 @@
 
 from __future__ import annotations
 
-import json
 import re
 from pathlib import Path
 
 from ..common.value_parsing import sequence_strings
 from .artifact_acceptance_models import ArtifactFinding
+from .artifact_acceptance_models import artifact_evidence_json as _compact_json
+from .artifact_acceptance_models import hard_artifact_finding as _finding
 from .artifact_structured_contracts import positive_int
 
 _COVERAGE_LEVELS = {
@@ -171,14 +172,6 @@ def _inside_workspace(path: Path, workspace_root: Path) -> bool:
         return True
     except ValueError:
         return False
-
-
-def _finding(code: str, message: str, location: str = "", value: str = "") -> ArtifactFinding:
-    return ArtifactFinding(code=code, severity="hard", message=message, location=location, value=value)
-
-
-def _compact_json(value: object) -> str:
-    return json.dumps(value, ensure_ascii=False, sort_keys=True, separators=(",", ":"))
 
 
 __all__ = ["mapping_findings"]

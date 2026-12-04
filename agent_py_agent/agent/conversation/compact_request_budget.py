@@ -760,7 +760,7 @@ def _generate_vision_summary_response(
 ):
     attempt = _CompactAttemptContext(budget, interrupt_check, True, source, calibration=calibration,
                                      attempt_budget=attempt_budget)
-    if calibrated_compact_request_tokens(_request_tokens(request, source), calibration) + max(0, int(media_reserve_tokens)) > budget:
+    if _calibrated_request_input(request, source, calibration, media_reserve_tokens) > budget:
         raise ConversationCompactError("随图摘要超出摘要预算", code=COMPACT_VISION_SUMMARY_FAILED)
     try:
         raise_if_compact_interrupted(interrupt_check)
@@ -773,7 +773,7 @@ def _generate_vision_summary_response(
     if getattr(response, "text", None) is not None and reason in {'TOOL_CALL', 'EMPTY'}:
         compact_summary_response_outcome(response, request=request)
         repair = _cached_compact_repair_request(request, reason)
-        if calibrated_compact_request_tokens(_request_tokens(repair, source), calibration) + max(0, int(media_reserve_tokens)) > budget:
+        if _calibrated_request_input(repair, source, calibration, media_reserve_tokens) > budget:
             if reason == 'EMPTY' and attempt_budget is not None:
                 raise _compact_attempt_exhausted(attempt_budget, 'vision_empty_no_variant')
             raise ConversationCompactError("随图无工具重试超出摘要预算", code=COMPACT_VISION_SUMMARY_FAILED)
@@ -797,6 +797,10 @@ def _generate_vision_summary_response(
     return response
 
 
+def _calibrated_request_input(request, source, calibration, media_reserve_tokens):
+    return calibrated_compact_request_tokens(_request_tokens(request, source), calibration) + max(0, int(media_reserve_tokens))
+
+
 # LLM: 具体HTTP请求携带已校准准入预算；旧接口保留原运输形状，预算在实际辅助分派内冻结，媒体余量不能丢失。
 # 函数用途: 保持AuxiliaryModelCallRequest及供应商接口不接磁盘视图，普通列表请求原对象直传。
 def _generate_materialized_response(
@@ -807,7 +811,7 @@ def _generate_materialized_response(
         calibration = attempt.calibration
     materialized = replace(request, messages=list(source) if source is not None else request.messages,
                            token_budget=None, input_calibration=calibration)
-    tokens = calibrated_compact_request_tokens(_request_tokens(materialized), calibration) + max(0, int(media_reserve_tokens))
+    tokens = _calibrated_request_input(materialized, None, calibration, media_reserve_tokens)
     admitted = (freeze_compact_request_budget(materialized, input_tokens=tokens)
                 if request_budget_supported_backend(request.agent) or media_reserve_tokens else materialized)
     if attempt is None or attempt.attempt_budget is None:
@@ -871,12 +875,15 @@ def _generate_auxiliary_with_retry(request: AuxiliaryModelCallRequest) -> object
 
 
 def _send_compact_attempt(request, dispatch, budget, stage):
+    def consume(send_stage):
+        if budget.remaining == 1 and dispatch.attempt.reserve_independent:
+            raise _UseIndependentSummary
+        if not budget.consume(send_stage):
+            raise _compact_attempt_exhausted(budget, send_stage)
+
     raise_if_compact_interrupted(dispatch.attempt.interrupt_check)
     # 兼容无内置传输的后端：执行前预留首次发送，内置传输逐次扣减后续发送。
-    if budget.remaining == 1 and dispatch.attempt.reserve_independent:
-        raise _UseIndependentSummary
-    if not budget.consume(stage):
-        raise _compact_attempt_exhausted(budget, stage)
+    consume(stage)
     attempt_id = None
 
     def admit(event):
@@ -885,10 +892,7 @@ def _send_compact_attempt(request, dispatch, budget, stage):
         if attempt_id is not None:
             _record_compact_attempt(request, dispatch, stage, attempt_id)
             attempt_id = None
-            if budget.remaining == 1 and dispatch.attempt.reserve_independent:
-                raise _UseIndependentSummary
-            if not budget.consume("transient"):
-                raise _compact_attempt_exhausted(budget, "transient")
+            consume("transient")
             stage = "transient"
         model = getattr(getattr(request.agent, "backend", None), "model_name", "")
         admit_execution_provider({**event, "model": model})
@@ -922,6 +926,8 @@ def _record_compact_attempt(request, dispatch, stage, attempt_id, *, response=No
     token_budget = getattr(response, "request_token_budget", None) or request.token_budget
     response_shape = auxiliary_response_shape(response) if response is not None else {}
     text_chars = shape.get("text_chars")
+    content_chars = text_chars if type(text_chars) is int and text_chars >= 0 else response_shape.get("text_chars")
+    input_tokens = token_budget.input_tokens if token_budget is not None else dispatch.input_tokens
     tool_count = shape.get("tool_use_count")
     end_frame = shape.get("stream_end_frame")
     stop_reason = response_shape.get("stop_reason")
@@ -936,25 +942,23 @@ def _record_compact_attempt(request, dispatch, stage, attempt_id, *, response=No
             "stage": stage,
             "source_range": dispatch.source_range,
             "provider": getattr(getattr(request.agent, "backend", None), "name", None),
-            "input_tokens": token_budget.input_tokens if token_budget is not None else dispatch.input_tokens,
+            "input_tokens": input_tokens,
             "input_budget": dispatch.attempt.budget,
             "output_budget": token_budget.output_tokens if token_budget is not None else None,
             "output_budget_server_managed": token_budget.server_managed_output if token_budget is not None else None,
             **reported,
-            "text_chars": text_chars if type(text_chars) is int and text_chars >= 0 else response_shape.get("text_chars"),
+            "text_chars": content_chars,
             "tool_use_count": tool_count if type(tool_count) is int and tool_count >= 0 else response_shape.get("tool_use_count"),
             "stream_end_frame": end_frame if type(end_frame) is bool else None,
             "stop_reason": stop_reason,
         }},
     )
-    content_chars = text_chars if type(text_chars) is int and text_chars >= 0 else response_shape.get("text_chars")
     dispatch.attempt.attempt_budget.note_response(
         finish_reason=stop_reason, completion_tokens=reported.get("output_tokens"),
         reasoning_tokens=reported.get("reasoning_tokens"), content_chars=content_chars,
     )
     for stats in _SUMMARY_CALL_OBSERVERS.get():
-        stats.note_send(stage, input_tokens=token_budget.input_tokens if token_budget is not None else dispatch.input_tokens,
-                        reported=reported, failed=response is None)
+        stats.note_send(stage, input_tokens=input_tokens, reported=reported, failed=response is None)
 
 
 # LLM: Count the same complete surface sent by AuxiliaryModelCallRequest, including schemas and

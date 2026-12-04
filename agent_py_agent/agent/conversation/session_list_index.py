@@ -268,6 +268,15 @@ def _ensure_wal_journal_mode(conn: sqlite3.Connection, *, timeout: float) -> Non
         raise sqlite3.OperationalError("list projection journal mode did not change")
 
 
+def _configure_writable_projection(conn: sqlite3.Connection, *, timeout: float) -> None:
+    conn.execute(f"PRAGMA busy_timeout={int(max(0.0, float(timeout)) * 1000)}")
+    # 统一使用 WAL + synchronous=NORMAL + 仓内标准 journal_size_limit；旧 DELETE 库在可写打开时平滑迁移到 WAL。
+    _ensure_wal_journal_mode(conn, timeout=timeout)
+    conn.execute("PRAGMA synchronous=NORMAL")
+    conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
+    conn.execute("PRAGMA cache_size=-1024")
+
+
 def _is_readonly_fallback_sqlite_error(exc: sqlite3.DatabaseError) -> bool:
     code = (getattr(exc, "sqlite_errorcode", 0) or 0) & 0xFF
     if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
@@ -411,11 +420,7 @@ class SessionListIndex:
                 conn.rollback()
 
     @contextmanager
-    def _connection(self, *, blocking=True, lock_held=False, projection_page=False, read_only=False):
-        if read_only:
-            with self._read_connection(blocking=blocking) as conn:
-                yield conn
-            return
+    def _projection_write_guard(self, *, lock_held: bool, blocking: bool):
         ensure_private_dir(self.path.parent)
         tracked = self._tracks_task_changes
         guard = nullcontext() if (lock_held or not tracked) else locked_json_path(self.path, blocking=blocking)
@@ -434,6 +439,35 @@ class SessionListIndex:
             info = self.path.lstat()
             if info.st_nlink != 1:
                 raise ValueError("list projection hardlink rejected")
+            yield
+
+    @staticmethod
+    @contextmanager
+    def _projection_write_transaction(conn: sqlite3.Connection, prev_ms: int, target_ms: int):
+        try:
+            yield conn
+            if conn.in_transaction:
+                conn.commit()
+        except BaseException:
+            if conn.in_transaction:
+                conn.rollback()
+            raise
+        finally:
+            if prev_ms != target_ms:
+                try:
+                    if conn.in_transaction:
+                        conn.rollback()
+                    conn.execute(f"PRAGMA busy_timeout={prev_ms}").close()
+                except sqlite3.Error:
+                    pass
+
+    @contextmanager
+    def _connection(self, *, blocking=True, lock_held=False, projection_page=False, read_only=False):
+        if read_only:
+            with self._read_connection(blocking=blocking) as conn:
+                yield conn
+            return
+        with self._projection_write_guard(lock_held=lock_held, blocking=blocking):
             if projection_page:
                 # 活跃 owner 轮转不能在一座坏库前等待全量恢复；结构错误意图仍经原代次门登记。
                 connect = partial(self._open_projection, timeout=0, projection_page=True)
@@ -448,22 +482,8 @@ class SessionListIndex:
                 prev_ms = int(conn.execute("PRAGMA busy_timeout").fetchone()[0])
                 if prev_ms != target_ms:
                     conn.execute(f"PRAGMA busy_timeout={target_ms}").close()
-                try:
+                with self._projection_write_transaction(conn, prev_ms, target_ms):
                     yield conn
-                    if conn.in_transaction:
-                        conn.commit()
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    raise
-                finally:
-                    if prev_ms != target_ms:
-                        try:
-                            if conn.in_transaction:
-                                conn.rollback()
-                            conn.execute(f"PRAGMA busy_timeout={prev_ms}").close()
-                        except sqlite3.Error:
-                            pass
 
     @contextmanager
     def _read_connection(self, *, blocking=True):
@@ -551,34 +571,12 @@ class SessionListIndex:
     @contextmanager
     def _scoped_write_connection(self, *, lock_held=False):
         """在活跃 sqlite_connection_scope 内复用本线程可写连接，减少同回合多次 publish 的开关开销。"""
-        ensure_private_dir(self.path.parent)
-        tracked = self._tracks_task_changes
-        guard = nullcontext() if (lock_held or not tracked) else locked_json_path(self.path, blocking=True)
-        with guard:
-            if not self.path.exists():
-                birth_guard = (
-                    nullcontext()
-                    if (lock_held or tracked)
-                    else locked_json_path(self.path, blocking=True)
-                )
-                with birth_guard:
-                    if not self.path.exists():
-                        fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, "O_NOFOLLOW", 0), 0o600)
-                        os.close(fd)
-            _stamp(self.path)
-            info = self.path.lstat()
-            if info.st_nlink != 1:
-                raise ValueError("list projection hardlink rejected")
-
+        with self._projection_write_guard(lock_held=lock_held, blocking=True):
             def connect():
                 raw = sqlite_scope.connect_projection_sqlite(self.path, timeout=5.0, reusable=True)
                 raw.row_factory = sqlite3.Row
                 try:
-                    raw.execute("PRAGMA busy_timeout=5000")
-                    _ensure_wal_journal_mode(raw, timeout=5.0)
-                    raw.execute("PRAGMA synchronous=NORMAL")
-                    raw.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-                    raw.execute("PRAGMA cache_size=-1024")
+                    _configure_writable_projection(raw, timeout=5.0)
                     return raw
                 except BaseException as error:
                     _close_failed_factory(raw, error)
@@ -603,22 +601,8 @@ class SessionListIndex:
                 rebuild_projection=self._projection_rebuild_proof,
                 prepare=prepare,
             ) as conn:
-                try:
+                with self._projection_write_transaction(conn, prev_ms, 5000):
                     yield conn
-                    if conn.in_transaction:
-                        conn.commit()
-                except BaseException:
-                    if conn.in_transaction:
-                        conn.rollback()
-                    raise
-                finally:
-                    if prev_ms != 5000:
-                        try:
-                            if conn.in_transaction:
-                                conn.rollback()
-                            conn.execute(f"PRAGMA busy_timeout={prev_ms}").close()
-                        except sqlite3.Error:
-                            pass
 
     def _projection_rebuild_proof(self):
         return _stamp(self.root) if self.root.is_dir() else None
@@ -670,12 +654,7 @@ class SessionListIndex:
         conn = connect_projection_sqlite(self.path, timeout=timeout)
         conn.row_factory = sqlite3.Row
         try:
-            conn.execute(f"PRAGMA busy_timeout={int(max(0.0, float(timeout)) * 1000)}")
-            # 统一使用 WAL + synchronous=NORMAL + 仓内标准 journal_size_limit；旧 DELETE 库在可写打开时平滑迁移到 WAL。
-            _ensure_wal_journal_mode(conn, timeout=timeout)
-            conn.execute("PRAGMA synchronous=NORMAL")
-            conn.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
-            conn.execute("PRAGMA cache_size=-1024")
+            _configure_writable_projection(conn, timeout=timeout)
             self._ensure_projection_ready(conn, seed_revision=True)
             return conn
         except BaseException as error:
@@ -1364,6 +1343,57 @@ class SessionListIndex:
         changed = self._probe_identities_readonly(conn)
         return not changed, changed
 
+    @staticmethod
+    def _expired_legacy_page() -> dict:
+        return {"items": [], "next_cursor": None, "coverage": "expired", "load_errors": []}
+
+    def _legacy_page_rows(self, conn, revision, filter_key, cursor, limit):
+        where, args = [], []
+        if filter_key is not None:
+            where.append("(filter_key=? OR filter_key='')")
+            args.append(filter_key)
+        if cursor:
+            try:
+                value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
+                if value[:3] != [self.scope, revision, filter_key]:
+                    return None
+                after = (float(value[3]), str(value[4]))
+            except (ValueError, TypeError, IndexError):
+                raise ValueError("invalid list cursor") from None
+            where.append("(sort_at,path)<(?,?)")
+            args.extend(after)
+        sql = "SELECT * FROM entries" + (" WHERE " + " AND ".join(where) if where else "")
+        return conn.execute(
+            sql + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit + 1)
+        ).fetchall()
+
+    def _legacy_page_report(self, rows, limit, revision, filter_key, items, errors, *, complete=True, changed=False):
+        next_cursor = None
+        if len(rows) > limit and not changed:
+            last = rows[limit - 1]
+            position = [self.scope, revision, filter_key, last["sort_at"], last["path"]]
+            next_cursor = base64.urlsafe_b64encode(json.dumps(position, separators=(",", ":")).encode()).decode()
+        return {
+            "items": items,
+            "next_cursor": next_cursor,
+            "coverage": "complete" if complete and not changed else "partial",
+            "load_errors": errors,
+        }
+
+    def _append_legacy_page_item(self, relative, path, filter_key, items, errors, *, payloads=None):
+        if not path.exists():
+            return
+        if payloads is None:
+            payload, error = self.reader(path)
+        else:
+            if relative not in payloads:
+                payloads[relative] = self.reader(path)
+            payload, error = payloads[relative]
+        if error:
+            errors.append(error)
+        elif filter_key is None or str(payload.get(self._filter_field()) or "") == filter_key:
+            items.append(payload)
+
     def page(self, *, limit: int = 50, cursor: str | None = None, filter_key: str | None = None,
              projection_only: bool = False, deadline: float | None = None) -> dict:
         if type(limit) is not int or not 1 <= limit <= 100:
@@ -1381,26 +1411,9 @@ class SessionListIndex:
                     ready, probed_changes = self._readonly_index_ready(conn)
                     if ready:
                         fast_revision = self._meta(conn, "revision", "0")
-                        after = None
-                        if cursor:
-                            try:
-                                value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                                if value[:3] != [self.scope, fast_revision, filter_key]:
-                                    return {"items": [], "next_cursor": None, "coverage": "expired", "load_errors": []}
-                                after = (float(value[3]), str(value[4]))
-                            except (ValueError, TypeError, IndexError):
-                                raise ValueError("invalid list cursor") from None
-                        where, args = [], []
-                        if filter_key is not None:
-                            where.append("(filter_key=? OR filter_key='')")
-                            args.append(filter_key)
-                        if after is not None:
-                            where.append("(sort_at,path)<(?,?)")
-                            args.extend(after)
-                        sql = "SELECT * FROM entries" + (" WHERE " + " AND ".join(where) if where else "")
-                        fast_rows = conn.execute(
-                            sql + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit + 1)
-                        ).fetchall()
+                        fast_rows = self._legacy_page_rows(conn, fast_revision, filter_key, cursor, limit)
+                        if fast_rows is None:
+                            return self._expired_legacy_page()
                 except sqlite3.DatabaseError as exc:
                     if not _is_readonly_fallback_sqlite_error(exc):
                         raise
@@ -1410,42 +1423,18 @@ class SessionListIndex:
             if all(self._fast_row_still_matches_source(row, self.root / row["path"]) for row in fast_rows[:limit]):
                 result, errors = [], []
                 for row in fast_rows[:limit]:
-                    path = self.root / row["path"]
-                    if not path.exists():
-                        continue
-                    payload, error = self.reader(path)
-                    if error:
-                        errors.append(error)
-                    elif filter_key is None or str(payload.get(self._filter_field()) or "") == filter_key:
-                        result.append(payload)
-                last = fast_rows[min(limit, len(fast_rows)) - 1] if fast_rows else None
-                next_cursor = base64.urlsafe_b64encode(json.dumps([
-                    self.scope, fast_revision, filter_key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode() if last and len(fast_rows) > limit else None
-                return {"items": result, "next_cursor": next_cursor, "coverage": "complete", "load_errors": errors}
+                    relative = row["path"]
+                    self._append_legacy_page_item(relative, self.root / relative, filter_key, result, errors)
+                return self._legacy_page_report(fast_rows, limit, fast_revision, filter_key, result, errors)
 
         with self._connection() as conn:
             complete = self._refresh(conn)
             if self._sync_probed_changes(conn, probed_changes):
                 complete = False
             revision = self._meta(conn, "revision", "0")
-            after = None
-            if cursor:
-                try:
-                    value = json.loads(base64.urlsafe_b64decode(cursor.encode()))
-                    if value[:3] != [self.scope, revision, filter_key]:
-                        return {"items": [], "next_cursor": None, "coverage": "expired", "load_errors": []}
-                    after = (float(value[3]), str(value[4]))
-                except (ValueError, TypeError, IndexError):
-                    raise ValueError("invalid list cursor") from None
-            where, args = [], []
-            if filter_key is not None:
-                where.append("(filter_key=? OR filter_key='')")
-                args.append(filter_key)
-            if after is not None:
-                where.append("(sort_at,path)<(?,?)")
-                args.extend(after)
-            sql = "SELECT * FROM entries" + (" WHERE " + " AND ".join(where) if where else "")
-            rows = conn.execute(sql + " ORDER BY sort_at DESC,path DESC LIMIT ?", (*args, limit + 1)).fetchall()
+            rows = self._legacy_page_rows(conn, revision, filter_key, cursor, limit)
+            if rows is None:
+                return self._expired_legacy_page()
             result, errors = [], []
             changed = False
             for row in rows[:limit]:
@@ -1455,21 +1444,12 @@ class SessionListIndex:
                         conn.execute("BEGIN IMMEDIATE")
                     self._record(conn, path, int(self._meta(conn, "generation", "0")))
                     changed = True
-                if not path.exists():
-                    continue
-                payload, error = self.reader(path)
-                if error:
-                    errors.append(error)
-                elif filter_key is None or str(payload.get(self._filter_field()) or "") == filter_key:
-                    result.append(payload)
+                self._append_legacy_page_item(row["path"], path, filter_key, result, errors)
             if changed:
                 self._put_meta(conn, "revision", int(revision) + 1)
-                complete = False
-            last = rows[min(limit, len(rows)) - 1] if rows else None
-            next_cursor = base64.urlsafe_b64encode(json.dumps([
-                self.scope, revision, filter_key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode() if last and len(rows) > limit and not changed else None
-            return {"items": result, "next_cursor": next_cursor,
-                    "coverage": "complete" if complete else "partial", "load_errors": errors}
+            return self._legacy_page_report(
+                rows, limit, revision, filter_key, result, errors, complete=complete, changed=changed
+            )
 
 
     # LLM: 等价于对每个 key 各调一次 page(limit=limit, filter_key=key)（无游标）：同一连接只 _refresh 一次，
@@ -1497,12 +1477,7 @@ class SessionListIndex:
                     ready, probed_changes = self._readonly_index_ready(conn)
                     if ready:
                         fast_revision = self._meta(conn, "revision", "0")
-                        keyed_buf = self._keyed_first_page_rows(conn, keys, limit + 1)
-                        fast_shared = conn.execute(
-                            "SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
-                            (limit + 1,),
-                        ).fetchall()
-                        fast_keyed = keyed_buf
+                        fast_keyed, fast_shared = self._keyed_first_page_sources(conn, keys, limit + 1)
                 except sqlite3.DatabaseError as exc:
                     if not _is_readonly_fallback_sqlite_error(exc):
                         raise
@@ -1510,7 +1485,7 @@ class SessionListIndex:
 
         if fast_keyed is not None:
             merged_by_key = {
-                key: sorted([*fast_keyed[key], *fast_shared], key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit + 1]
+                key: self._merge_first_page_rows(fast_keyed[key], fast_shared, limit + 1)
                 for key in keys
             }
             checked_stamps: set[str] = set()
@@ -1531,22 +1506,9 @@ class SessionListIndex:
                     rows = merged_by_key[key]
                     result, errors = [], []
                     for row in rows[:limit]:
-                        path = self.root / row["path"]
-                        if not path.exists():
-                            continue
-                        if row["path"] not in payloads:
-                            payloads[row["path"]] = self.reader(path)
-                        payload, error = payloads[row["path"]]
-                        if error:
-                            errors.append(error)
-                        elif str(payload.get(self._filter_field()) or "") == key:
-                            result.append(payload)
-                    last = rows[min(limit, len(rows)) - 1] if rows else None
-                    next_cursor = base64.urlsafe_b64encode(json.dumps([
-                        self.scope, fast_revision, key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode(
-                    ) if last and len(rows) > limit else None
-                    pages[key] = {"items": result, "next_cursor": next_cursor,
-                                  "coverage": "complete", "load_errors": errors}
+                        relative = row["path"]
+                        self._append_legacy_page_item(relative, self.root / relative, key, result, errors, payloads=payloads)
+                    pages[key] = self._legacy_page_report(rows, limit, fast_revision, key, result, errors)
                 return pages
 
         with self._connection() as conn:
@@ -1554,13 +1516,11 @@ class SessionListIndex:
             if self._sync_probed_changes(conn, probed_changes):
                 complete = False
             revision = self._meta(conn, "revision", "0")
-            keyed = self._keyed_first_page_rows(conn, keys, limit + 1)
-            shared = conn.execute("SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
-                                  (limit + 1,)).fetchall()
+            keyed, shared = self._keyed_first_page_sources(conn, keys, limit + 1)
             generation = int(self._meta(conn, "generation", "0"))
             restamped, payloads, pages, any_changed = set(), {}, {}, False
             for key in keys:
-                rows = sorted([*keyed[key], *shared], key=lambda row: (row["sort_at"], row["path"]), reverse=True)[:limit + 1]
+                rows = self._merge_first_page_rows(keyed[key], shared, limit + 1)
                 result, errors, changed = [], [], False
                 for row in rows[:limit]:
                     path = self.root / row["path"]
@@ -1570,25 +1530,28 @@ class SessionListIndex:
                         self._record(conn, path, generation)
                         restamped.add(row["path"])
                     changed = changed or row["path"] in restamped
-                    if not path.exists():
-                        continue
-                    if row["path"] not in payloads:
-                        payloads[row["path"]] = self.reader(path)
-                    payload, error = payloads[row["path"]]
-                    if error:
-                        errors.append(error)
-                    elif str(payload.get(self._filter_field()) or "") == key:
-                        result.append(payload)
+                    self._append_legacy_page_item(row["path"], path, key, result, errors, payloads=payloads)
                 any_changed = any_changed or changed
-                last = rows[min(limit, len(rows)) - 1] if rows else None
-                next_cursor = base64.urlsafe_b64encode(json.dumps([
-                    self.scope, revision, key, last["sort_at"], last["path"]], separators=(",", ":")).encode()).decode(
-                ) if last and len(rows) > limit and not changed else None
-                pages[key] = {"items": result, "next_cursor": next_cursor,
-                              "coverage": "complete" if complete and not changed else "partial", "load_errors": errors}
+                pages[key] = self._legacy_page_report(
+                    rows, limit, revision, key, result, errors, complete=complete, changed=changed
+                )
             if any_changed:
                 self._put_meta(conn, "revision", int(revision) + 1)
             return pages
+
+    def _keyed_first_page_sources(self, conn, keys, count):
+        keyed = self._keyed_first_page_rows(conn, keys, count)
+        shared = conn.execute(
+            "SELECT * FROM entries WHERE filter_key='' ORDER BY sort_at DESC,path DESC LIMIT ?",
+            (count,),
+        ).fetchall()
+        return keyed, shared
+
+    @staticmethod
+    def _merge_first_page_rows(keyed, shared, count):
+        return sorted(
+            [*keyed, *shared], key=lambda row: (row["sort_at"], row["path"]), reverse=True
+        )[:count]
 
     def _keyed_first_page_rows(self, conn, keys, count):
         keyed = {key: [] for key in keys}
