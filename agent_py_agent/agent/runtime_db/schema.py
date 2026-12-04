@@ -180,6 +180,12 @@ TOOL_OPERATION_EQUIVALENT_INDEX_SQL = (
 )
 
 
+_AGENT_RUNS_ACTIVE_TREE_INDEX_SQL = (
+    "CREATE INDEX IF NOT EXISTS idx_agent_runs_active_tree ON agent_runs(task_run_id, current_attempt_id) "
+    "WHERE status IN ('', 'created')"
+)
+
+
 _BASE_RUNTIME_SQL = (
     """
     CREATE TABLE IF NOT EXISTS metadata (
@@ -248,8 +254,7 @@ _BASE_RUNTIME_SQL = (
     "CREATE TABLE IF NOT EXISTS thread_stop_fences ("
     "attempt_id TEXT PRIMARY KEY REFERENCES agent_attempts(attempt_id) ON DELETE CASCADE, "
     "thread_id TEXT NOT NULL, stop_id TEXT NOT NULL)",
-    "CREATE INDEX IF NOT EXISTS idx_agent_runs_active_tree ON agent_runs(task_run_id, current_attempt_id) "
-    "WHERE status IN ('', 'created')",
+    _AGENT_RUNS_ACTIVE_TREE_INDEX_SQL,
     """
     CREATE TABLE IF NOT EXISTS delegations (
         delegation_id TEXT PRIMARY KEY,
@@ -1027,7 +1032,12 @@ class RuntimeSchemaMixin:
                 conn.rollback()
                 return False
             new_database = conn.execute("SELECT 1 FROM sqlite_master LIMIT 1").fetchone() is None
-            self._execute_runtime_schema(conn, _BASE_RUNTIME_SQL)
+            # 同名旧索引若已存在，继续由 SQLite 维护。存量库沿既有 current-run partial
+            # 索引做退役核验，无须同步扫描历史 agent_runs 补建此索引。
+            schema_sql = _BASE_RUNTIME_SQL if new_database else tuple(
+                statement for statement in _BASE_RUNTIME_SQL if statement != _AGENT_RUNS_ACTIVE_TREE_INDEX_SQL
+            )
+            self._execute_runtime_schema(conn, schema_sql)
             self._apply_runtime_migrations(conn)
             # 存量库只在明确维护窗口扫旧历史，新建空库可在原事务内直接建索引。
             if new_database:

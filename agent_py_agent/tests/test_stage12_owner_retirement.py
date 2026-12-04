@@ -1,3 +1,6 @@
+import sqlite3
+from contextlib import closing
+
 import pytest
 from test_hotfix_20261203_w2_retire import _tick, _world
 
@@ -39,6 +42,9 @@ def test_readiness_reads_native_active_runtime_without_tree_walk(tmp_path, monke
     database = home / "runtime.db"
     repo = owner_wake_discovery.RuntimeRepository(database)
     run = repo.create_task_run(task_id="task-stage12")
+    # 1117 含 current-run 活跃索引，未安装后续 active-tree 副索引。
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("DROP INDEX IF EXISTS idx_agent_runs_active_tree")
     (home / "tasks").mkdir()
     (home / "runs").mkdir()
     original_scandir = owner_wake_discovery.os.scandir
@@ -54,6 +60,9 @@ def test_readiness_reads_native_active_runtime_without_tree_walk(tmp_path, monke
     monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids", forbid_reconcile)
     assert owner_wake_discovery.owner_retirement_readiness(home) is owner_wake_discovery.OwnerRetirementState.PRESENT
     assert repo.get_task_run(run["task_run_id"])["closed_at"] == 0
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE task_runs SET closed_at=1 WHERE task_run_id=?", (run["task_run_id"],))
+    assert owner_wake_discovery.owner_retirement_readiness(home) is owner_wake_discovery.OwnerRetirementState.SETTLED
 
 
 def test_legacy_records_must_receive_complete_valid_readiness_proof(tmp_path, monkeypatch):

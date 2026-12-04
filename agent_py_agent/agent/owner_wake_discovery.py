@@ -75,6 +75,7 @@ from .local_storage.owner_read_index import (
     pending_projection_changes,
 )
 from .memory_store import curator_models as _curator_models
+from .runtime_db.current_obligations import _RUN_OPEN
 from .runtime_db.operations import exec_lock_scope
 from .runtime_db.repository import (
     _QUIESCENT_ATTEMPT_STATUSES,
@@ -995,9 +996,10 @@ def _runtime_retirement_present(home, read):
         if conn is None:
             raise BlockingIOError("owner retirement runtime authority unavailable")
         conn.execute("BEGIN")
-        query = """SELECT
+        query = f"""SELECT
             EXISTS(SELECT 1 FROM task_runs INDEXED BY idx_task_runs_closed_at WHERE closed_at=0)
-            OR EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_active_tree WHERE status IN ('', 'created'))
+            OR EXISTS(SELECT 1 FROM agent_runs INDEXED BY idx_agent_runs_current_run
+                      WHERE {_RUN_OPEN} AND status IN ('', 'created'))
             OR EXISTS(SELECT 1 FROM agent_attempts INDEXED BY idx_agent_attempts_status_ended
                       WHERE status IN ('pending', 'running'))
             OR EXISTS(SELECT 1 FROM wake_queue INDEXED BY idx_wake_queue_due WHERE status IN ('pending', 'claimed'))

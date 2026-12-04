@@ -6,7 +6,8 @@ from contextlib import closing
 
 import pytest
 
-from agent_py_agent.agent.runtime_db import operation_index_contract
+from agent_py_agent.agent.runtime_db import operation_index_contract, schema
+from agent_py_agent.agent.runtime_db.current_obligations import _RUN_OPEN
 from agent_py_agent.agent.runtime_db.operation_index_maintenance import (
     install_operation_created_index,
     main,
@@ -136,3 +137,53 @@ def test_operator_created_window_resumes_without_writes(tmp_path, capsys):
     assert error["reason"] == "tool_operation_created_index_missing"
     assert error["effect_outcome"] == "not_started"
     assert "--created-at-budget-ms" in error["next_action"]
+
+
+@pytest.mark.parametrize("older_catalog", [True, False], ids=["1117-catalog", "1203-catalog"])
+def test_existing_runtime_opens_without_active_tree_index_build(tmp_path, monkeypatch, older_catalog):
+    path = tmp_path / "runtime.db"
+    base_sql = schema._BASE_RUNTIME_SQL
+    if older_catalog:
+        # 1117 已有 current-run partial 索引，尚无 thread_stop_fences 和 active-tree 索引。
+        with monkeypatch.context() as legacy:
+            legacy.setattr(schema, "_BASE_RUNTIME_SQL", tuple(
+                stmt for stmt in base_sql
+                if not any(name in stmt for name in ("thread_stop_fences", "idx_agent_runs_active_tree"))
+            ))
+            RuntimeRepository(path)
+    else:
+        RuntimeRepository(path)
+
+    with closing(sqlite3.connect(path)) as conn, conn:
+        conn.execute(f"DROP INDEX IF EXISTS {operation_index_contract.TOOL_OPERATION_CREATED_INDEX}")
+        conn.execute("INSERT INTO agent_runs(agent_run_id,task_run_id,status,created_at,updated_at) "
+                     "VALUES ('historical','legacy','done',1,1), ('unclosed','legacy','',1,1)")
+        before = conn.execute(
+            "SELECT value FROM metadata WHERE key='sqlite_schema_fingerprint'"
+        ).fetchone()[0]
+    observed = []
+    connect = RuntimeRepository._runtime_connect
+
+    def trace_connection(self):
+        conn = connect(self)
+        conn.set_trace_callback(observed.append)
+        return conn
+
+    monkeypatch.setattr(RuntimeRepository, "_runtime_connect", trace_connection)
+    RuntimeRepository(path)
+    assert not any("CREATE INDEX" in stmt and "idx_agent_runs_active_tree" in stmt for stmt in observed)
+    with closing(sqlite3.connect(path)) as conn:
+        current_fingerprint = conn.execute(
+            "SELECT value FROM metadata WHERE key='sqlite_schema_fingerprint'"
+        ).fetchone()[0]
+        assert (current_fingerprint != before) is older_catalog
+        names = {row[1] for row in conn.execute("PRAGMA index_list(agent_runs)")}
+        assert ("idx_agent_runs_active_tree" in names) is not older_catalog
+        assert conn.execute("SELECT 1 FROM sqlite_schema WHERE name='thread_stop_fences'").fetchone()
+        active_query = (
+            "SELECT agent_run_id FROM agent_runs INDEXED BY idx_agent_runs_current_run "
+            f"WHERE {_RUN_OPEN} AND status IN ('', 'created')"
+        )
+        explain = [row[3] for row in conn.execute("EXPLAIN QUERY PLAN " + active_query)]
+        assert any("USING INDEX idx_agent_runs_current_run" in line for line in explain), explain
+        assert conn.execute(active_query).fetchall() == [("unclosed",)]
