@@ -2,6 +2,7 @@
 # 模块用途: 锁定留存定深扫描、追加竞态隔离、任务tmp与DB终态回填。
 from __future__ import annotations
 
+import errno
 import json
 import os
 import sqlite3
@@ -1089,3 +1090,77 @@ def test_subagent_scratch_primary_run_pin_protects_all_children_and_rechecks_app
                                          plan=replace(planned, actions=(control,)), now=NOW)
         assert carried.actions[0].status == "trashed"
         assert not control.path.exists()
+
+
+
+def test_candidate_checkpoint_cleanup_keeps_pending_on_io_failure(tmp_path, monkeypatch):
+    home, _candidates, _service = runtime(tmp_path)
+    records = scan.candidate_records_directory(Path(home.owner_memory_candidates_jsonl))
+    assert not records.exists()
+
+    def fail(*args):
+        raise OSError(errno.EIO, "checkpoint read failed")
+
+    monkeypatch.setattr(scan.candidate_node_maintenance, "retire_marks", fail)
+    cursor, pending, errors = scan.advance_candidate_node_maintenance(home, now=NOW, config=None, scan_cursor={})
+    assert pending and cursor["candidate:immutable_nodes"] == {"status": "cleanup"}
+    assert [error.error_code for error in errors] == ["MEMORY_RETENTION_SCAN_UNREADABLE"]
+
+
+@pytest.mark.parametrize("error_code", [errno.EIO, errno.ENOTDIR])
+def test_candidate_mark_restores_known_cursor_only_for_retryable_io(tmp_path, monkeypatch, error_code):
+    home, _candidates, _service = runtime(tmp_path)
+    records = scan.candidate_records_directory(Path(home.owner_memory_candidates_jsonl))
+    records.mkdir(parents=True, exist_ok=True)
+    original = {"status": "partial", "migration": {"offset": 25}, "migrated": 100, "removed": 3}
+    initial = {"candidate:immutable_nodes": original}
+
+    def fail(_home, _path, _directory, _now, _budget, progress, _errors):
+        progress["migration"]["offset"] = 999
+        raise OSError(error_code, "mark read failed")
+
+    monkeypatch.setattr(scan, "_advance_candidate_nodes", fail)
+    cursor, pending, errors = scan.advance_candidate_node_maintenance(home, now=NOW, config=None, scan_cursor=initial)
+    assert [error.error_code for error in errors] == ["MEMORY_RETENTION_SCAN_UNREADABLE"]
+    assert pending is (error_code == errno.EIO)
+    if pending:
+        assert cursor == initial
+        assert cursor["candidate:immutable_nodes"]["migration"]["offset"] == 25
+    else:
+        assert cursor["candidate:immutable_nodes"]["status"] == "incomplete"
+
+
+def test_pin_file_watermark_advances_only_for_new_verified_bytes_of_same_source(tmp_path):
+    from contextlib import closing
+
+    from agent_py_agent.agent.memory_store.retention_scan_budget import RetentionScanBudget
+
+    home, _candidates, _service = runtime(tmp_path)
+    _complete_pins(home, (), [], now=NOW)
+    projection = scan._CURRENT_PIN_BUILDS[Path(home.owner_home_dir)]
+    source = old_file(home.owner_data_dir / "bounded-pin-source.jsonl", "x" * (128 * 1024))
+    before = projection.pacing(False)
+
+    def read_window(reader):
+        projection.budget = RetentionScanBudget(128, 8 * 1024, float("inf"))
+        assert len(next(reader)) == 8 * 1024
+
+    with closing(projection._chunks(source)) as reader:
+        for step in range(1, 4):
+            read_window(reader)
+            reading = projection.pacing(False)
+            assert reading["validated"] == before["validated"]
+            assert reading["progress"] == before["progress"] + step * 8 * 1024
+    reached = projection.pacing(False)["progress"]
+    with closing(projection._chunks(source)) as reader:
+        for _ in range(3):
+            read_window(reader)
+            assert projection.pacing(False)["progress"] == reached
+
+    # 同一文件被追加时的新时间戳不可为原扫描代次频繁重复的前缀充当新进展。
+    with source.open("ab") as stream:
+        stream.write(b"changed stamp")
+    with closing(projection._chunks(source)) as reader:
+        for _ in range(5):
+            read_window(reader)
+            assert projection.pacing(False)["progress"] == reached

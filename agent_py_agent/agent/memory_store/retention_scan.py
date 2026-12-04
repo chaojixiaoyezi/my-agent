@@ -4,6 +4,7 @@ from __future__ import annotations
 
 """Memory v2 retention 的扫描、计划和候选索引维护。"""
 
+import errno
 import hashlib
 import heapq
 import io
@@ -672,21 +673,32 @@ def _advance_candidate_nodes(home, path, directory, now, budget, progress, error
     return False
 
 
+def _candidate_node_progress(previous):
+    if (isinstance(previous, dict) and previous.get("status") == "partial"
+            and isinstance(previous.get("migration"), dict)
+            and all(type(previous.get(key)) is int and previous[key] >= 0 for key in ("migrated", "removed"))):
+        return deepcopy(previous)
+    progress = {"status": "partial", "migration": {}, "migrated": 0, "removed": 0}
+    # 回收周期与证明跨越迁移轮次、事务暂停和单片错误；只有记录目录身份变化才作废。
+    if isinstance(previous, dict):
+        progress.update({key: deepcopy(previous[key]) for key in ("mark", "proof") if key in previous})
+    return progress
+
+
+def _candidate_io_retryable(exc):
+    return exc.errno in {
+        errno.EAGAIN, errno.EBUSY, errno.EINTR, errno.EIO, errno.EMFILE, errno.ENFILE,
+        errno.ENOENT, errno.ENOSPC, errno.ETIMEDOUT, getattr(errno, "EDQUOT", -1), getattr(errno, "ESTALE", -1),
+    }
+
+
 def advance_candidate_node_maintenance(home, *, now, config, scan_cursor):
     """同一候选提交锁内运行一片迁移、标记及回收；游标走已有保留状态文件，标记检查点只是其可丢弃附件。"""
     path = Path(home.owner_memory_candidates_jsonl)
     directory = candidate_records_directory(path)
     cursor = dict(scan_cursor)
     previous = cursor.get(_CANDIDATE_NODES_CURSOR_KEY)
-    if (isinstance(previous, dict) and previous.get("status") == "partial"
-            and isinstance(previous.get("migration"), dict)
-            and all(type(previous.get(key)) is int and previous[key] >= 0 for key in ("migrated", "removed"))):
-        progress = deepcopy(previous)
-    else:
-        progress = {"status": "partial", "migration": {}, "migrated": 0, "removed": 0}
-        # 回收周期与证明跨越迁移轮次、事务暂停和单片错误；只有记录目录身份变化才作废。
-        if isinstance(previous, dict):
-            progress.update({key: deepcopy(previous[key]) for key in ("mark", "proof") if key in previous})
+    progress = _candidate_node_progress(previous)
     errors = []
     budget = RetentionScanBudget.default(config)
     try:
@@ -698,13 +710,18 @@ def advance_candidate_node_maintenance(home, *, now, config, scan_cursor):
         try:
             pending = candidate_node_maintenance.retire_marks(home, (), budget)
         except OSError as exc:
-            cursor[_CANDIDATE_NODES_CURSOR_KEY] = {"status": "cleanup"}
-            return cursor, False, (_candidate_node_issue("清理检查点", candidate_node_maintenance.workspace(home), exc),)
+            retry = _candidate_io_retryable(exc)
+            cursor[_CANDIDATE_NODES_CURSOR_KEY] = {"status": "cleanup" if retry else "incomplete"}
+            return cursor, retry, (_candidate_node_issue("清理检查点", candidate_node_maintenance.workspace(home), exc),)
         if pending:
             cursor[_CANDIDATE_NODES_CURSOR_KEY] = {"status": "cleanup"}
         return cursor, pending, ()
     except OSError as exc:
-        return cursor, False, (_candidate_node_issue("检查目录", directory, exc),)
+        retry = _candidate_io_retryable(exc)
+        if not retry:
+            progress["status"] = "incomplete"
+        cursor[_CANDIDATE_NODES_CURSOR_KEY] = progress
+        return cursor, retry, (_candidate_node_issue("检查目录", directory, exc),)
     try:
         with locked_json_path(path, blocking=False):
             partial = _advance_candidate_nodes(home, path, directory, now.timestamp(), budget, progress, errors)
@@ -714,8 +731,12 @@ def advance_candidate_node_maintenance(home, *, now, config, scan_cursor):
         with _PIN_BUILDS_LOCK:
             _CANDIDATE_NODE_MARKS.pop(path, None)
         errors.append(_candidate_node_issue("标记或续扫", directory, exc))
-        progress["status"] = "incomplete"
-        partial = False
+        partial = isinstance(exc, OSError) and _candidate_io_retryable(exc)
+        if partial:
+            # 未确认的本片计量不发表，复用上一持久化检查点重验已写入的物理事实。
+            progress = _candidate_node_progress(previous)
+        else:
+            progress["status"] = "incomplete"
     if not partial:
         progress.pop("migration", None)
         if progress["status"] == "partial":
@@ -1118,6 +1139,8 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         self.pacing_settled = set()
         self.pacing_directories = {}
         self.pacing_members = 0
+        self.pacing_files = {}
+        self.pacing_file_bytes = 0
         self.hot_count = 0
         self.assembled = None
         # 本投影最近一次完整发布所属的执行批令牌；同批后续动作删除前只做stat提交扫即复用发布结果。
@@ -1168,6 +1191,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
                     self.pacing_invalidations.clear()
                     self.pacing_settled.clear()
                     self.pacing_directories.clear()
+                    self.pacing_files.clear()
                     self.removed_roots.clear()
                     self.directory_removals.clear()
                     self.directory_additions.clear()
@@ -1359,8 +1383,10 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             block = b"".join(parts)
             del parts
             digest.update(block)
+            self._remember_file_position(path, verifying, stamp, offset)
             yield block
         self._remember(path, stamp, digest.digest())
+        self._remember_file_position(path, verifying, stamp, offset, complete=True)
         if verifying:
             self._remember_scope(path, scope)
 
@@ -1598,6 +1624,15 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
             high_water = max(previous, seen)
             self.pacing_directories[key] = (high_water, complete)
             self.pacing_members += high_water - previous
+
+    def _remember_file_position(self, path, verifying, stamp, offset, *, complete=False):
+        key = (path, verifying)
+        original, previous, finished = self.pacing_files.get(key, (stamp, 0, False))
+        # 重读前缀、转入沉降后的重验和自产追加均不能增加已观察来源的扫描水位。
+        if original == stamp and not finished:
+            high_water = max(previous, offset)
+            self.pacing_files[key] = (stamp, high_water, complete)
+            self.pacing_file_bytes += high_water - previous
 
     def _directory_page_limit(self):
         if self.full_pages:
@@ -1847,7 +1882,7 @@ class _PinProjection(reference_pins.ReferencePinSnapshot):
         return {
             "generation": self.token,
             "validated": self.validated,
-            "progress": self.validated + len(self.pacing_settled) + self.pacing_members,
+            "progress": self.validated + len(self.pacing_settled) + self.pacing_members + self.pacing_file_bytes,
             "stale_source": source if unresolved else "",
             "stale_code": "MEMORY_RETENTION_PIN_SOURCE_CHANGED" if source and unresolved else "",
         }
