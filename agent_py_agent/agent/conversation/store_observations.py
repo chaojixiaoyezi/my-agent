@@ -203,9 +203,10 @@ class ObservationStore:
         self._shard_main_events_cache: OrderedDict[str, tuple[list, tuple[int, int, int, int], tuple[ObservationEvent, ...]]] = OrderedDict()
 
     def planning_pending_page(
-        self, *, limit: int, after: tuple[float, str] | None = None,
+        self, *, limit: int, after: tuple[float, str] | None = None, deadline: float | None = None,
     ) -> tuple[list[ObservationEvent], tuple[float, str] | None]:
-        return self._index.planning_pending_page(limit, after=after)
+        options = {} if deadline is None else {"deadline": deadline}
+        return self._index.planning_pending_page(limit, after=after, **options)
 
     # LLM: Observation append owns its ledger row and activity time only; other thread fields are
     # preserved by the atomic latest-record updater.

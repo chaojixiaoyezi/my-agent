@@ -3088,6 +3088,45 @@ def _wake_reconcile_discovery_executor():
         return _WAKE_RECONCILE_DISCOVERY_EXECUTOR
 
 
+# 冷观察索引沿原迁移事务补齐；规划拍至多投递一个维护片，不在读路径拿重建锁。
+_OBSERVATION_PLANNING_REPAIR_SLOT = threading.BoundedSemaphore(1)
+
+
+def _repair_observation_planning_page(observations, after) -> None:
+    from .observation_index import ObservationIndexIncomplete
+
+    try:
+        observations.planning_pending_page(limit=1, after=after)
+    except ObservationIndexIncomplete:
+        return  # 部分覆盖时，原事务已提交已经核对的进度。
+
+
+def _submit_observation_planning_repair(scheduler, after) -> None:
+    future = getattr(scheduler, "_gateway_observation_repair_future", None)
+    if future is not None:
+        if not future.done():
+            return
+        scheduler._gateway_observation_repair_future = None
+        try:
+            future.result()
+        except Exception:
+            _HEARTBEAT_LOGGER.warning("observation planning repair failed", exc_info=True)
+        return  # 下一拍再竞争维护工位。
+    slot = _OBSERVATION_PLANNING_REPAIR_SLOT
+    if not slot.acquire(blocking=False):
+        return
+    try:
+        future = _wake_reconcile_discovery_executor().submit(
+            _repair_observation_planning_page, scheduler.store.observations, after,
+        )
+    except Exception:
+        slot.release()
+        _HEARTBEAT_LOGGER.warning("observation planning repair submit failed", exc_info=True)
+        return
+    scheduler._gateway_observation_repair_future = future
+    future.add_done_callback(lambda _: slot.release())
+
+
 # SQLite 结算和关闭可能跨越整拍。整个进程最多向原维护执行器投递一个孤儿回收片。
 _ORPHAN_RECLAIM_SLOT = threading.BoundedSemaphore(1)
 
@@ -4005,12 +4044,15 @@ def _ready_background_thread_ids(
     elif time.monotonic() < deadline:
         from .observation_index import ObservationIndexIncomplete
 
+        after = getattr(scheduler, "_gateway_ready_observation_cursor", None)
         try:
             observations, cursor = scheduler.store.observations.planning_pending_page(
-                limit=max(1, min(limit, 16)), after=getattr(scheduler, "_gateway_ready_observation_cursor", None),
+                limit=max(1, min(limit, 16)), after=after, deadline=deadline,
             )
         except ObservationIndexIncomplete:
             scheduler._gateway_ready_observations_incomplete = True
+            if time.monotonic() < deadline:
+                _submit_observation_planning_repair(scheduler, after)
             observations = ()
         else:
             scheduler._gateway_ready_observations_incomplete = cursor is not None

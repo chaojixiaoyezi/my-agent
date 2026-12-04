@@ -988,12 +988,12 @@ class ObservationIndex:
     def pending(self, limit, *, wake=None, thread_id=None):
         return self._pending_result(limit, wake=wake, thread_id=thread_id)[0]
 
-    def planning_pending_page(self, limit, *, after=None):
+    def planning_pending_page(self, limit, *, after=None, deadline=None):
         if type(limit) is not int or not 1 <= limit <= 128:
             raise ValueError("observation planning requires a page size in [1, 128]")
-        return self._pending_result(limit, after=after, paging=True)
+        return self._pending_result(limit, after=after, paging=True, deadline=deadline)
 
-    def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False):
+    def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None):
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         scope = (limit, wake, thread_id)
         signature, quiet = self._quiet_lookup(scope) if not paging else (None, False)
@@ -1004,7 +1004,8 @@ class ObservationIndex:
             work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
             fast_payload = None
             try:
-                with self._read_connection(blocking=False) as conn:
+                options = {} if deadline is None else {"deadline": deadline}
+                with self._read_connection(blocking=False, **options) as conn:
                     if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
                         probe = self._candidates(conn, 1, wake, thread_id)
                         if not probe or self._legacy_current(conn, self.storage.observation_handled_path):
@@ -1015,7 +1016,14 @@ class ObservationIndex:
                                 fast_cursor = (rows[-1]["due"], rows[-1]["id"])
                             fast_result = []
                             fast_ok = True
+                            last = None
                             for row in rows:
+                                if deadline is not None and time.monotonic() >= deadline:
+                                    if last is None:
+                                        raise ObservationIndexIncomplete("observation planning deadline expired")
+                                    fast_cursor = (last["due"], last["id"])
+                                    break
+                                last = row
                                 ack = conn.execute("SELECT at FROM acks WHERE id=?", (row["id"],)).fetchone()
                                 if ack and ack[0] > 0:
                                     continue
@@ -1066,6 +1074,9 @@ class ObservationIndex:
                         self._forget_quiet(scope)
                 return fast_result, fast_cursor
             break
+        if deadline is not None:
+            # 规划拍只读既有快照；冷源和追平债务由有界维护执行器接手。
+            raise ObservationIndexIncomplete("observation planning coverage is partial; maintenance must continue")
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         result, complete, cursor = [], False, None
         with self._connection() as conn:

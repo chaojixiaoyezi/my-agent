@@ -240,3 +240,26 @@ def test_orphan_worker_retains_unsettled_page_tail(tmp_path, monkeypatch):
     assert state == runtime._OrphanReclaimSweep(1000, None, ("second",))
     assert runtime._run_orphan_reclaim_slice(tmp_path, state, 1.0) is None
     assert calls == ["first", "second"]
+
+
+def test_planning_observation_read_leaves_cold_index_for_maintenance(tmp_path):
+    import time
+
+    from agent_py_agent.agent.conversation.observation_index import ObservationIndexIncomplete
+    from agent_py_agent.agent.conversation.runtime import _repair_observation_planning_page
+
+    store, thread, _repository = _setup(tmp_path)
+    event = store.observations.append({
+        "thread_id": thread.thread_id, "event_type": "manual_wake", "summary": "observation",
+        "requires_main_agent": True,
+    })
+    index = store.observations._index
+    assert not index.path.exists()
+    with pytest.raises(ObservationIndexIncomplete):
+        store.observations.planning_pending_page(limit=2, deadline=time.monotonic() + 2)
+    assert not index.path.exists()
+
+    _repair_observation_planning_page(store.observations, None)
+    rows, cursor = store.observations.planning_pending_page(limit=2, deadline=time.monotonic() + 2)
+    assert [row.observation_id for row in rows] == [event.observation_id]
+    assert cursor is None
