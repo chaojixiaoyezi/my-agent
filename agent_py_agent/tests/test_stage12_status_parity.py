@@ -3,12 +3,22 @@
 用 STAGE12_PARITY_CASE 指定实验记录 JSON。记录提供 home、config、
 tui_conversation_id、feishu_user_id、feishu_conversation_id、maintenance_after、
 storage_lanes，以及在相同数据上采集的 tui_verbose 和 feishu_verbose。可分别
-对真实克隆和放大克隆运行。飞书检查从通道管理器的宿主 HTTP 入口开始。平台事件和回复另由实验环境采证。
+对真实克隆和放大克隆运行。真实客户端还要求 gateway_launch 指向实验启动器
+在独立分配回环端口、生成专用部署凭据并启动进程后保存的 0600 JSON。
+该记录与实验配置同目录，含 home、config、port、process_identity 和
+token_sha256（仅摘要）。只接受可用 lsof 核实监听归属的本机实验。
+飞书检查从通道管理器的宿主 HTTP 入口开始。平台事件和回复另由实验环境采证。
 """
 
 import json
 import os
+import re
+import shutil
+import subprocess
+from hashlib import sha256
+from hmac import compare_digest
 from pathlib import Path
+from urllib.request import getproxies, proxy_bypass
 from uuid import uuid4
 
 import pytest
@@ -21,6 +31,10 @@ from agent_py_agent.agent.conversation.im_task_status import snapshot_im_task_st
 from agent_py_agent.agent.gateway_parts.control_service import (
     GatewayControlScope,
     authenticated_control_store,
+)
+from agent_py_agent.agent.gateway_parts.daemon_metadata import (
+    complete_process_identity,
+    process_identity_is_live,
 )
 from agent_py_agent.agent.settings import load_config
 from agent_py_agent.agent.user_space.home_layout import home_paths
@@ -61,6 +75,58 @@ def _feishu_owner(case):
     return OwnerIdentity.provider_user("feishu", case["feishu_user_id"])
 
 
+def _verify_gateway_endpoint(case, root, config, gateway_root):
+    launch_path = Path(case["gateway_launch"]).resolve(strict=True)
+    lab = launch_path.parent
+    config_path = Path(case["config"]).resolve(strict=True)
+    assert root != lab and root.is_relative_to(lab), "实验启动记录须与真实克隆位于同一隔离目录"
+    assert config_path.parent == lab, "实验配置须独立存放在隔离目录"
+    assert launch_path.stat().st_mode & 0o077 == 0, "实验启动记录须为私有文件"
+    launch = json.loads(launch_path.read_text(encoding="utf-8"))
+    assert (Path(launch["home"]).resolve() == root
+            and Path(launch["config"]).resolve() == config_path), "启动记录的数据根或配置不符"
+    port = launch["port"]
+    assert type(port) is int and 1024 <= port <= 65535 and port != 8420
+    assert config.gateway_port == port and config.gateway_bind_host == "127.0.0.1", "连接须使用独立回环端口"
+    assert not getproxies().get("http") or proxy_bypass("127.0.0.1"), "回环连接不得通过 HTTP 代理"
+    token = config.gateway_auth_token
+    assert not config.gateway_edge_identity_required and re.fullmatch(r"[0-9a-f]{64}", token), "须使用实验专用部署凭据"
+    assert compare_digest(sha256(token.encode()).hexdigest(), launch["token_sha256"]), "实验凭据与启动记录不符"
+
+    marker = (gateway_root / "gateway_state.json").resolve(strict=True)
+    assert marker.is_relative_to(root), "Gateway 状态文件须位于实验克隆"
+    state = json.loads(marker.read_text(encoding="utf-8"))
+    identity = complete_process_identity(launch["process_identity"])
+    assert identity is not None and state["process_identity"] == identity, "Gateway 进程身份与启动记录不符"
+    pid = identity["pid"]
+    assert (state["status"] == "running" and state["pid"] == pid and state["http_port"] == port
+            and state["http_bind_host"] == "127.0.0.1"
+            and Path(state["config_path"]).resolve() == config_path), "Gateway 就绪记录与实验启动不符"
+
+    lsof = shutil.which("lsof")
+    assert lsof and process_identity_is_live(identity) is True, "无法核实实验 Gateway 活进程"
+    listen = subprocess.run(
+        [lsof, "-nP", "-a", f"-iTCP:{port}", "-sTCP:LISTEN", "-Fpn"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    endpoints = [line for line in listen.stdout.splitlines() if line.startswith(("p", "n"))]
+    assert listen.returncode == 0 and endpoints == [f"p{pid}", f"n127.0.0.1:{port}"], "监听者并非本轮实验 Gateway"
+    cwd = subprocess.run(
+        [lsof, "-nP", "-a", "-p", str(pid), "-d", "cwd", "-Fn"],
+        capture_output=True, text=True, timeout=5, check=False,
+    )
+    roots = [Path(line[1:]).resolve() for line in cwd.stdout.splitlines() if line.startswith("n")]
+    assert cwd.returncode == 0 and len(roots) == 1 and roots[0].is_relative_to(lab), "监听进程未从实验目录启动"
+    assert process_identity_is_live(identity) is True, "实验 Gateway 进程已更换"
+
+
+def _assert_lane_progress(label, lane, report):
+    assert not report.get("deferred_reason"), f"{label} 通道 {lane} 已延期"
+    assert not report.get("errors"), f"{label} 通道 {lane} 存在处理错误"
+    items = report.get("items")
+    assert type(items) is int and items > 0, f"{label} 通道 {lane} 尚无正向处理计量"
+
+
 def test_owner_storage_receipts_cover_both_real_owners(parity_case):
     case, root, _ = parity_case
     expected_lanes = set(case["storage_lanes"])
@@ -77,6 +143,8 @@ def test_owner_storage_receipts_cover_both_real_owners(parity_case):
         assert receipt["retention_decision_epoch"] <= storage["maintenance_epoch"] <= receipt["maintenance_epoch"]
         missing = expected_lanes - storage["lane_reports"].keys()
         assert not missing, f"{label} 本轮维护回执缺少通道 {sorted(missing)}"
+        for lane in sorted(expected_lanes):
+            _assert_lane_progress(label, lane, storage["lane_reports"][lane])
 
 
 def test_readonly_im_status_uses_real_scoped_thread_and_task_ledger(parity_case):
@@ -112,9 +180,7 @@ def test_real_clients_roundtrip_preserves_status_presentation(parity_case):
     home = _owner_home(root, OwnerIdentity.local_main())
     gateway_root = runtime_paths_for_agent(config, home.owner_home_dir, home)["gateway_workspace"].resolve()
     assert gateway_root.is_relative_to(root), "实验 Gateway 目录必须位于克隆数据根"
-    state = json.loads((gateway_root / "gateway_state.json").read_text(encoding="utf-8"))
-    assert state["status"] == "running"
-    assert state["http_port"] == config.gateway_port > 0, "仅连接实验 Gateway 已发表的监听端口"
+    _verify_gateway_endpoint(case, root, config, gateway_root)
     agent = GatewayChatClientAgent(None, config, home.owner_home_dir, [home.owner_home_dir], home)
 
     tui = execute_chat_control(
@@ -131,6 +197,7 @@ def test_real_clients_roundtrip_preserves_status_presentation(parity_case):
     assert tui.status.verbose_level == case["tui_verbose"]
     assert not tui.status.im_task_status
 
+    _verify_gateway_endpoint(case, root, config, gateway_root)
     manager = ChannelManager(config.gateway_port)
     configure_gateway_client(manager, agent)
     feishu = manager._submit_gateway_ask(IncomingMessage(
@@ -146,3 +213,66 @@ def test_real_clients_roundtrip_preserves_status_presentation(parity_case):
     assert f"过程显示：{case['feishu_verbose']}" in lines
     assert any(line.startswith("主控路由：") for line in lines)
     assert any(line.startswith("独立后台任务：") for line in lines)
+
+
+def test_parity_endpoint_needs_live_listener_and_fixture_credential(tmp_path, monkeypatch):
+    """只验证防误连门，回环 socket 不接收任何状态或身份请求。"""
+    import secrets
+    import socket
+    from types import SimpleNamespace
+
+    from agent_py_agent.agent.gateway_parts.daemon_metadata import build_process_identity
+
+    if shutil.which("lsof") is None:
+        pytest.skip("本机缺少用于实测监听归属的 lsof")
+    monkeypatch.chdir(tmp_path)
+    monkeypatch.setenv("NO_PROXY", "127.0.0.1")
+    root = tmp_path / "clone"
+    root.mkdir()
+    cfg_path = tmp_path / "gateway.yaml"
+    cfg_path.touch()
+    launch_path = tmp_path / "launch.json"
+    marker = root / "gateway_state.json"
+    token = secrets.token_hex(32)
+    case = {"config": str(cfg_path), "gateway_launch": str(launch_path)}
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", 0))
+        listener.listen()
+        port = listener.getsockname()[1]
+        config = SimpleNamespace(
+            gateway_port=port, gateway_bind_host="127.0.0.1",
+            gateway_auth_token=token, gateway_edge_identity_required=False,
+        )
+        launch = {"home": str(root), "config": str(cfg_path), "port": port,
+                  "token_sha256": sha256(token.encode()).hexdigest()}
+        state = {"status": "running", "config_path": str(cfg_path), "http_port": port,
+                 "http_bind_host": "127.0.0.1"}
+
+        def record(identity):
+            launch_path.write_text(json.dumps({**launch, "process_identity": identity}), encoding="utf-8")
+            launch_path.chmod(0o600)
+            marker.write_text(json.dumps({**state, "process_identity": identity, "pid": identity["pid"]}),
+                              encoding="utf-8")
+
+        record(build_process_identity())
+        _verify_gateway_endpoint(case, root, config, root)
+        config.gateway_auth_token = secrets.token_hex(32)
+        with pytest.raises(AssertionError, match="实验凭据与启动记录不符"):
+            _verify_gateway_endpoint(case, root, config, root)
+        config.gateway_auth_token = token
+
+        # 复制的就绪记录与启动档都声称另一个活进程持有此端口，实际所有者仍是本测试。
+        record(build_process_identity(os.getppid()))
+        with pytest.raises(AssertionError, match="监听者并非本轮实验 Gateway"):
+            _verify_gateway_endpoint(case, root, config, root)
+
+
+@pytest.mark.parametrize(("report", "reason"), [
+    ({"items": 4, "deferred_reason": "busy"}, "已延期"),
+    ({"items": 0, "complete": True}, "尚无正向处理计量"),
+    ({"items": 4, "errors": [{"code": "READ_FAILED"}]}, "存在处理错误"),
+])
+def test_parity_lane_guard_requires_positive_unblocked_progress(report, reason):
+    with pytest.raises(AssertionError, match=reason):
+        _assert_lane_progress("飞书", "runtime_history", report)
+    _assert_lane_progress("TUI", "runtime_history", {"items": 4, "complete": False})
