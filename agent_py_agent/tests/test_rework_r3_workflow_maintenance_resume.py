@@ -430,3 +430,66 @@ def test_public_native_schema_rejects_private_resume_flag_in_params_and_envelope
             {**request, 'params': {'resume_inflight': True}}):
         with pytest.raises(HostAPIError, match='INVALID_SCHEMA'):
             validate_object(injected, schema)
+
+
+@pytest.mark.parametrize('channel', ['local/main', 'feishu'])
+@pytest.mark.parametrize('operation', ['policy', 'maintenance'])
+def test_workflow_maintenance_keeps_recent_receipts_and_pins_inflight(tmp_path, channel, operation):
+    from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity
+
+    base = ensure_my_agent_home(tmp_path / 'home')
+    owner_identity = OwnerIdentity.provider_user('feishu', 'receipt-owner') if channel == 'feishu' else None
+    home = home_paths_with_owner(base, ensure_owner_home(base.root, owner_identity))
+    now = 1_700_000_000.0
+    actor = SimpleNamespace(owner_id=home.owner_id)
+    api = WorkflowScopeService(
+        home.owner_home_dir, owner_id=home.owner_id,
+        authorize=lambda subject, action, ref: subject.owner_id == home.owner_id,
+        clock=lambda: now,
+    )
+    record = maintenance._record(api.store)
+    policy_action = 'workflows.cleanup.policy.set'
+    policy_request = {'policy': {'enabled': True, 'orphan_after_days': 31, 'mode': 'recycle'}}
+    legacy_identity, legacy_fingerprint = maintenance._operation_identity(policy_action, policy_request, 'legacy')
+    legacy_receipt = {
+        'fingerprint': legacy_fingerprint,
+        'result': {'policy': record['policy'], 'revision': 0},
+    }
+    record['operations'][legacy_identity] = legacy_receipt
+
+    completed = {}
+    for index in reversed(range(132)):
+        identity, fingerprint = maintenance._operation_identity(policy_action, policy_request, f'old-{index}')
+        completed[index] = identity
+        record['operations'][identity] = {
+            'fingerprint': fingerprint,
+            'completed_at': now - 1000 + index,
+            'result': {'policy': record['policy'], 'revision': index},
+        }
+
+    if operation == 'policy':
+        record['inflight'] = {'identity': legacy_identity, 'rows': [], 'more': False, 'position': 0, 'counts': _counts()}
+        action, request = policy_action, policy_request
+    else:
+        action, request = 'workflows.cleanup.run', {}
+
+    ledger = home.owner_data_dir / 'workflow_maintenance.json'
+    ledger.parent.mkdir(parents=True, exist_ok=True)
+    ledger.write_text(json.dumps(record), encoding='utf-8')
+
+    nonce = 'new-operation'
+    result = api.execute(action, request, actor=actor, expected_revision=0, idempotency_key=nonce)
+    identity, fingerprint = maintenance._operation_identity(action, request, nonce)
+    saved = json.loads(ledger.read_text(encoding='utf-8'))
+    expected = {identity, *(completed[index] for index in range(5, 132))}
+    if operation == 'policy':
+        expected.add(legacy_identity)
+        assert saved['inflight'] == record['inflight']
+        assert saved['operations'][legacy_identity] == legacy_receipt
+        assert api.execute(policy_action, policy_request, actor=actor, expected_revision=0, idempotency_key='legacy') == legacy_receipt['result']
+    else:
+        assert saved['inflight'] is None
+    assert saved['schema_version'] == 'workflow-maintenance.v1'
+    assert set(saved['operations']) == expected
+    assert saved['operations'][identity] == {'fingerprint': fingerprint, 'result': result, 'completed_at': now}
+    assert api.execute(action, request, actor=actor, expected_revision=0, idempotency_key=nonce) == result
