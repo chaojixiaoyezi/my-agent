@@ -1,0 +1,374 @@
+"""任务头节流的行为回归，真实数据压测由独立验收覆盖。"""
+
+import json
+import os
+import shutil
+import time
+from dataclasses import replace
+
+import pytest
+
+from agent_py_agent.agent.local_storage.owner_read_index import _OWNER_INDEX_MAX_ROW_BYTES
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.observability import task_call_retention as packed
+from agent_py_agent.agent.observability.task_call_inspector import TaskCallInspector
+from agent_py_agent.agent.observability.telemetry_ledger import _encode
+from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+OWNERS = ('local/main', 'providers/feishu/users/ou_header_snapshots')
+TASK = 'header-snapshots'
+START = 1_800_000_000
+
+
+def _segment_frames(directory):
+    for path in sorted(directory.glob('*.jsonl')):
+        with path.open('rb') as stream:
+            for line in stream:
+                yield packed._decode_frame(line)
+
+
+def _header_count(directory):
+    return sum(frame['original_relpath'].endswith(f'/{TASK}.json') for frame, _ in _segment_frames(directory))
+
+
+def _round(sequence):
+    return dict(round_id=f'round-{sequence}', started_at=START + sequence, prompt_tokens=sequence, duration_ms=10)
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_packed_header_snapshot_is_sparse_but_reads_stay_current(tmp_path, owner_id):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    segments = owner / 'data/telemetry/task_calls_segments'
+    max_segment_bytes = 3 * _OWNER_INDEX_MAX_ROW_BYTES
+    inspector = TaskCallInspector(owner, owner_id=owner_id, cold_segment_max_bytes=max_segment_bytes)
+    inspector.upsert_task_call(dict(task_id=TASK, started_at=START, status='running'))
+    for sequence in (1, 2):
+        inspector.append_round(TASK, _round(sequence), include_rounds=False)
+    first = inspector.get_task_call_page(TASK, limit=1)
+    before = _header_count(segments)
+    assert first['rows'] == [_round(1)] and first['next_cursor']
+
+    inspector.append_round(TASK, _round(3), include_rounds=False)
+    assert _header_count(segments) == before
+
+    reopened = TaskCallInspector(owner, owner_id=owner_id, cold_segment_max_bytes=max_segment_bytes)
+    detail = reopened.get_task_call(TASK)
+    assert detail['rounds'] == [_round(1), _round(2), _round(3)]
+    assert detail['token_usage']['prompt_tokens'] == 6
+    assert detail['rounds_coverage'] == {'status': 'complete', 'reason': 'covered'}
+    resumed = reopened.get_task_call_page(TASK, limit=20, cursor=first['next_cursor'])
+    assert resumed['rows'] == [_round(2)] and resumed['next_cursor'] is None
+    current = reopened.get_task_call_page(TASK, limit=20)
+    assert current['rows'] == detail['rounds']
+    assert current['task']['token_usage'] == detail['token_usage']
+    assert current['task']['_rounds']['timeline']['model_rounds'] == 3
+    timeline = packed.read_packed_round_timeline(
+        owner, TASK, owner_id=owner_id, summary_only=True, max_bytes=0, deadline=time.monotonic() + 10
+    )
+    assert timeline == ([], current['task']['_rounds']['timeline'], '')
+
+    reopened.append_round(TASK, _round(4), include_rounds=False)
+    assert _header_count(segments) == before + 1
+    reopened.append_round(TASK, _round(5), include_rounds=False)
+    assert _header_count(segments) == before + 1
+    reopened.complete_task_call(TASK, 'failed', ended_at=START + 6)
+    assert _header_count(segments) == before + 2
+    current = reopened.get_task_call_page(TASK, limit=20)
+    assert current['task']['status'] == 'failed'
+    assert current['rows'] == [_round(sequence) for sequence in range(1, 6)]
+    listed = reopened.list_task_calls(status='failed')
+    assert [row['task_id'] for row in listed] == [TASK]
+
+    scoped_round = dict(_round(6), root_run_id='root-1', run_id='child-1')
+    reopened.append_round(TASK, scoped_round, include_rounds=False)
+    assert _header_count(segments) == before + 3
+    detail = reopened.get_task_call(TASK)
+    assert detail['root_run_id'] == 'root-1'
+    assert [run['run_id'] for run in detail['runs']] == ['child-1']
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_offline_unpack_recovers_uncheckpointed_rounds(tmp_path, owner_id):
+    source = tmp_path / 'source/owners' / owner_id
+    source.mkdir(parents=True)
+    restore = tmp_path / 'restore/owners' / owner_id
+    source_segments = source / 'data/telemetry/task_calls_segments'
+    restore_segments = restore / 'data/telemetry/task_calls_segments'
+    inspector = TaskCallInspector(source, owner_id=owner_id)
+    inspector.upsert_task_call(dict(task_id=TASK, started_at=START, status='running'))
+    for sequence in (1, 2, 3):
+        inspector.append_round(TASK, _round(sequence), include_rounds=False)
+    header_frames = [
+        json.loads(raw)
+        for frame, raw in _segment_frames(source_segments)
+        if frame['original_relpath'].endswith(f'/{TASK}.json')
+    ]
+    assert header_frames[-1]['_rounds']['count'] == 1
+
+    round_frames = {
+        frame['pos']: raw
+        for frame, raw in _segment_frames(source_segments)
+        if frame['original_relpath'].endswith(f'/{TASK}.rounds.jsonl')
+    }
+    expected_rounds = b''.join(raw for _, raw in sorted(round_frames.items()))
+    shutil.copytree(source_segments, restore_segments)
+
+    receipt = packed.unpack_segments_to_legacy(restore)
+    assert receipt['complete'] and receipt['conflicts'] == 0, receipt
+    legacy = restore / 'data/telemetry/task_calls'
+    metadata = legacy / f'{TASK}.json'
+    sidecar = legacy / f'{TASK}.rounds.jsonl'
+    original_metadata = metadata.read_bytes()
+    restored = json.loads(original_metadata)
+    assert restored['token_usage']['prompt_tokens'] == 6
+    assert restored['_rounds']['count'] == 3
+    assert restored['_rounds']['timeline']['model_rounds'] == 3
+    assert sidecar.read_bytes() == expected_rounds
+    expected_metadata = inspector._read(TASK)
+    info = sidecar.stat()
+    expected_metadata['_rounds']['stamp'] = [
+        info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns,
+    ]
+    assert original_metadata == _encode(expected_metadata).encode()
+
+    repeated = packed.unpack_segments_to_legacy(restore)
+    assert repeated['complete'] and repeated['conflicts'] == repeated['restored'] == 0, repeated
+    assert metadata.read_bytes() == original_metadata
+    assert sidecar.read_bytes() == expected_rounds
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+@pytest.mark.parametrize('index_committed', [False, True], ids=['before-index-commit', 'before-segment-confirmation'])
+def test_sparse_round_publication_recovers_after_interruption(tmp_path, monkeypatch, owner_id, index_committed):
+    owner = tmp_path / 'source/owners' / owner_id
+    owner.mkdir(parents=True)
+    segments = owner / 'data/telemetry/task_calls_segments'
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.upsert_task_call(dict(task_id=TASK, started_at=START, status='running'))
+    inspector.append_round(TASK, _round(1), include_rounds=False)
+    confirmed_rounds = b''.join(
+        raw for frame, raw in _segment_frames(segments) if frame['original_relpath'].endswith('.rounds.jsonl')
+    )
+
+    index_metadata = packed._index_metadata
+
+    def interrupt_index(db, row, pointer, progress=None):
+        if progress is not None:
+            raise OSError('interrupted before index commit')
+        return index_metadata(db, row, pointer, progress)
+
+    def interrupt_confirmation(fd, data, offset):
+        raise OSError('interrupted before segment confirmation')
+
+    with monkeypatch.context() as patch:
+        if index_committed:
+            patch.setattr(packed.os, 'pwrite', interrupt_confirmation)
+            expected_error = 'TASK_PACK_ROUND_COMMITTED_PUBLICATION_PENDING'
+        else:
+            patch.setattr(packed, '_index_metadata', interrupt_index)
+            expected_error = 'interrupted before index commit'
+        with pytest.raises(OSError, match=expected_error):
+            inspector.append_round(TASK, _round(2), include_rounds=False)
+
+    count_after_interrupt = 2 if index_committed else 1
+    assert inspector.get_task_call_page(TASK)['rows'] == [_round(i) for i in range(1, count_after_interrupt + 1)]
+
+    def unpacked_count(restore, *, pending=False):
+        receipt = packed.unpack_segments_to_legacy(restore)
+        assert receipt['complete'] is not pending and receipt['conflicts'] == 0, receipt
+        if pending:
+            assert receipt['skipped'] > 0
+            assert {error['reason'] for error in receipt['errors']} == {'TASK_PACK_ROLLBACK_PUBLICATION_PENDING'}
+        metadata = restore / 'data/telemetry/task_calls' / f'{TASK}.json'
+        return json.loads(metadata.read_bytes())['_rounds']['count']
+
+    indexed = tmp_path / 'indexed/owners' / owner_id
+    shutil.copytree(owner, indexed)
+    assert unpacked_count(indexed) == count_after_interrupt
+
+    detached = tmp_path / 'detached/owners' / owner_id
+    shutil.copytree(segments, detached / 'data/telemetry/task_calls_segments')
+    assert unpacked_count(detached, pending=True) == 1
+    assert (detached.joinpath(*packed._LEGACY) / f'{TASK}.rounds.jsonl').read_bytes() == confirmed_rounds
+
+    clone = tmp_path / 'clone/owners' / owner_id
+    shutil.copytree(owner, clone)
+    resumed = TaskCallInspector(clone, owner_id=owner_id)
+    resumed_sequence = count_after_interrupt + 1
+    resumed.append_round(TASK, _round(resumed_sequence), include_rounds=False)
+    assert resumed.get_task_call_page(TASK)['rows'] == [_round(i) for i in range(1, resumed_sequence + 1)]
+    repaired = tmp_path / 'repaired/owners' / owner_id
+    shutil.copytree(clone / 'data/telemetry/task_calls_segments', repaired / 'data/telemetry/task_calls_segments')
+    assert unpacked_count(repaired) == resumed_sequence
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_detached_rollback_rejects_gap_before_published_suffix(tmp_path, owner_id):
+    owner = tmp_path / 'source/owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    for sequence in (1, 2, 3):
+        inspector.append_round(TASK, _round(sequence), create_if_missing=True, include_rounds=False)
+
+    detached = tmp_path / 'detached/owners' / owner_id
+    detached_segments = detached.joinpath(*packed._SEGMENTS)
+    shutil.copytree(owner.joinpath(*packed._SEGMENTS), detached_segments)
+    published = []
+    for path in detached_segments.glob('*.jsonl'):
+        original = path.read_bytes().splitlines(keepends=True)
+        kept = []
+        for line in original:
+            envelope, raw = packed._decode_frame(line)
+            if envelope.get('published') == 1:
+                sequence = json.loads(raw)['sequence']
+                published.append(sequence)
+                if sequence == 2:
+                    continue
+            kept.append(line)
+        if len(kept) != len(original):
+            path.write_bytes(b''.join(kept))
+    assert sorted(published) == [2, 3]
+
+    result = packed.unpack_segments_to_legacy(detached)
+    assert not result['complete'] and result['restored'] == 0, result
+    assert result['errors'] == [dict(name=TASK, reason='TASK_PACK_ROLLBACK_ROUND_SUFFIX_GAP')]
+    legacy = detached / 'data/telemetry/task_calls'
+    assert not (legacy / f'{TASK}.json').exists()
+    assert not (legacy / f'{TASK}.rounds.jsonl').exists()
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_rollback_preserves_head_revision_after_latest_round(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.append_round(TASK, _round(1), create_if_missing=True, include_rounds=False)
+    previous_metadata = _encode(inspector._read(TASK)).encode()
+    inspector.complete_task_call(TASK, 'succeeded', ended_at=START + 2)
+    with packed._pack_db(owner) as db:
+        head_revision = db.execute('SELECT updated_at FROM task_calls').fetchone()[0]
+        round_revision = db.execute('SELECT max(updated_at) FROM rounds').fetchone()[0]
+    existing_revision = (head_revision + round_revision) // 2
+    assert round_revision < existing_revision < head_revision
+
+    metadata = owner / 'data/telemetry/task_calls' / f'{TASK}.json'
+    install_image = packed._install_image
+
+    def publish_legacy_head_before_install(home, name, chunks, updated, expected_size=None):
+        if name == metadata.name:
+            # 在展开已查过散文件之后、原位写入检查之前发布较旧任务头。
+            assert not metadata.exists()
+            metadata.write_bytes(previous_metadata)
+            os.utime(metadata, ns=(existing_revision, existing_revision))
+        return install_image(home, name, chunks, updated, expected_size)
+
+    monkeypatch.setattr(packed, '_install_image', publish_legacy_head_before_install)
+    result = packed.unpack_segments_to_legacy(owner)
+    assert result['complete'] and result['conflicts'] == 0, result
+    assert json.loads(metadata.read_bytes())['status'] == 'succeeded'
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_expired_unreferenced_head_segment_retires_before_live_rounds(tmp_path, monkeypatch, owner_id):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(packed.time, 'time', lambda: START)
+        inspector.append_round(TASK, _round(1), create_if_missing=True, include_rounds=False)
+        inspector.append_round(TASK, _round(2), include_rounds=False)
+        inspector.upsert_task_call(dict(task_id=TASK, title='原任务头'))
+    with packed._pack_db(owner) as db:
+        old_head = db.execute('SELECT segment FROM task_calls').fetchone()[0]
+        live_rounds = db.execute('SELECT segment FROM rounds').fetchone()[0]
+    assert old_head != live_rounds
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed.time, 'time', lambda: START + 86400)
+        inspector.upsert_task_call(dict(task_id=TASK, title='新任务头'))
+    with packed._pack_db(owner) as db:
+        new_head = db.execute('SELECT segment FROM task_calls').fetchone()[0]
+    assert new_head not in (old_head, live_rounds)
+    directory = owner.joinpath(*packed._SEGMENTS)
+    before = {path.name: path.read_bytes() for path in directory.glob('*.jsonl')}
+    assert set(before) == {old_head, live_rounds, new_head}
+
+    policy = owner / 'retention.json'
+    home = replace(home_paths(tmp_path), owner_home_dir=owner, owner_retention_json=policy)
+    request = StorageLaneRequest(
+        'task_call_telemetry', home, START + 400 * 86400, {'phase': 'segments'},
+        StorageLaneBudget(10, 1024 * 1024, None), False, False, None, None,
+    )
+    policy.write_text(json.dumps(MemoryRetentionPolicy(audit_days=7, legal_hold=True).to_dict()))
+    held = packed.maintain_task_call_telemetry_lane(request)
+    assert held['deferred_reason'] == 'legal_hold' and held['deleted_items'] == 0
+    assert (directory / old_head).read_bytes() == before[old_head]
+
+    policy.write_text(json.dumps(MemoryRetentionPolicy(audit_days=7).to_dict()))
+    deleted = 0
+    for _ in range(len(before) + 1):
+        result = packed.maintain_task_call_telemetry_lane(request)
+        deleted += result['deleted_items']
+        if result['cursor'].get('phase') == 'tasks':
+            break
+        request = replace(request, cursor=result['cursor'])
+    else:
+        pytest.fail('封段回收未完成')
+    assert deleted == 1
+    assert {path.name: path.read_bytes() for path in directory.glob('*.jsonl')} == {
+        name: before[name] for name in (live_rounds, new_head)
+    }
+    detail = inspector.get_task_call(TASK)
+    assert detail['title'] == '新任务头' and detail['rounds'] == [_round(1), _round(2)]
+    rollback = packed.unpack_segments_to_legacy(owner)
+    assert rollback['complete'] and rollback['conflicts'] == 0, rollback
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+def test_detached_rollback_uses_authoritative_anchor_over_migrated_head(tmp_path, owner_id):
+    owner = tmp_path / 'source/owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    inspector.upsert_task_call(dict(task_id=TASK, title='权威任务头', started_at=START, status='running'))
+    inspector.append_round(TASK, _round(1), include_rounds=False)
+    loose = dict(inspector._read(TASK), title='应忽略的旧任务头')
+    inspector.append_round(TASK, _round(2), include_rounds=False)
+    with packed._pack_db(owner) as db:
+        anchor_revision = db.execute('SELECT updated_at FROM task_calls').fetchone()[0]
+        sparse_revision = db.execute('SELECT max(updated_at) FROM rounds').fetchone()[0]
+    loose_revision = (anchor_revision + sparse_revision) // 2
+    assert anchor_revision < loose_revision < sparse_revision
+
+    legacy = owner.joinpath(*packed._LEGACY)
+    legacy.mkdir()
+    loose_path = legacy / f'{TASK}.json'
+    loose_raw = _encode(loose).encode()
+    loose_path.write_bytes(loose_raw)
+    os.utime(loose_path, ns=(loose_revision, loose_revision))
+    for _ in range(30):
+        receipt = packed.compact_legacy_task_calls_slice(owner, max_ms=500, allow_unlink=False)
+        assert receipt['skipped'] == 0, receipt
+        if receipt['complete']:
+            break
+    else:
+        pytest.fail('旧任务头归档未完成')
+    assert loose_path.read_bytes() == loose_raw
+    assert any(raw == loose_raw for _, raw in _segment_frames(owner.joinpath(*packed._SEGMENTS)))
+    inspector.append_round(TASK, _round(3), include_rounds=False)
+    detail = inspector.get_task_call(TASK)
+    assert detail['title'] == '权威任务头'
+    assert detail['rounds'] == [_round(sequence) for sequence in (1, 2, 3)]
+
+    detached = tmp_path / 'detached/owners' / owner_id
+    shutil.copytree(owner.joinpath(*packed._SEGMENTS), detached.joinpath(*packed._SEGMENTS))
+    rollback = packed.unpack_segments_to_legacy(detached)
+    assert rollback['complete'] and rollback['conflicts'] == 0, rollback
+    restored_legacy = detached.joinpath(*packed._LEGACY)
+    restored = json.loads((restored_legacy / f'{TASK}.json').read_bytes())
+    assert restored['title'] == detail['title']
+    assert restored['token_usage'] == detail['token_usage']
+    assert restored['_rounds']['count'] == 3
+    restored_rounds = (restored_legacy / f'{TASK}.rounds.jsonl').read_bytes().splitlines()
+    assert [json.loads(line)['row'] for line in restored_rounds[1:]] == detail['rounds']
