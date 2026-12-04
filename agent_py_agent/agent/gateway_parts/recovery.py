@@ -718,7 +718,7 @@ def _finish_interrupted_queue_move(paths, request_path, payload, context):
         # 终态未知沿原异常路径保留 processing，不移动回可执行队列。
         if target.exists() or _processing_terminal_exists(paths, request_path, fresh):
             raise DataCorruptionError("interrupted queue move conflicts with pending or terminal request")
-        move_pending_request(request_path, target, fresh)
+        move_pending_request(request_path, target, fresh, inbox_paths=paths)
         return "requeued"
 
 
@@ -2377,7 +2377,7 @@ def _provider_transient_requeue_locked(
 
     mark_pending_retry_wait(requeued, processing_path)
     write_json_file_atomic(processing_path, requeued)
-    move_pending_request(processing_path, target, requeued, coalesce=True)
+    move_pending_request(processing_path, target, requeued, coalesce=True, inbox_paths=paths)
     backoff_key = str(requeued.get("active_turn_recovery", {}).get("provider_backoff_key") or "")
     if backoff_key or request_id:
         from ..backends.provider_backoff import (
@@ -4210,7 +4210,7 @@ def _requeue_current_processing_locked(paths, claim, not_before_at, *, preserve_
 
     mark_pending_retry_wait(requeued, claim.path)
     write_json_file_atomic(claim.path, requeued)
-    move_pending_request(claim.path, target, requeued, coalesce=True)
+    move_pending_request(claim.path, target, requeued, coalesce=True, inbox_paths=paths)
     from .request_worker import pin_gateway_conversation, release_gateway_conversation_pin
 
     # 与入队发表共用原 T。排队停止只能在看见这份确切身份后解除钉住。
@@ -4273,7 +4273,7 @@ def _requeue_stale_processing_locked(paths, request_path, payload, context, leas
 
     mark_pending_retry_wait(requeued, request_path)
     write_json_file_atomic(request_path, requeued)
-    move_pending_request(request_path, paths.inbox / request_path.name, requeued, coalesce=True)
+    move_pending_request(request_path, paths.inbox / request_path.name, requeued, coalesce=True, inbox_paths=paths)
     return "requeued"
 
 

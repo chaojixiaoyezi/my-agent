@@ -1218,7 +1218,7 @@ def write_consumed_gateway_input_locked(paths, receipt, *, period, max_bytes):
         if hot is not None:
             _remove_verified(paths, parts, hot)
     release_moved_lock_sidecar(path)
-    _return_inbox_after_receipt(path, payload)
+    _return_inbox_after_receipt(path, payload, inbox_paths=paths)
     return True
 
 

@@ -2067,7 +2067,7 @@ def _requeue_owner_capacity(paths: GatewayPaths, processing_path: Path, request_
 
         requeued = update_json_file_atomic(processing_path, pending, require_existing=True)
         _record_admission_wait(_PendingGatewayRequest(processing_path, requeued), reason="owner_capacity")
-        move_pending_request(processing_path, target, requeued)
+        move_pending_request(processing_path, target, requeued, inbox_paths=paths)
     _release_claimed_gateway_actor(paths, processing_path, request_payload, transition.execution_attempt_id)
     return True
 

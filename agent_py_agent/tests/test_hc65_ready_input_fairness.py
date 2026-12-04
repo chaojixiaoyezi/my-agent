@@ -476,11 +476,11 @@ def test_failed_claim_rolls_back_after_concurrent_admission_metadata_update(tmp_
     revisions = [_claim_row(index, row, path.name)[0]]
     writer_reads = []
 
-    def pause_before_projection(source, destination, *args):
+    def pause_before_projection(source, destination, *args, **kwargs):
         if (source, destination) == (path, target):
             before_projection.set()
             assert resume.wait(5)
-        result = move(source, destination, *args)
+        result = move(source, destination, *args, **kwargs)
         if (source, destination) == (target, path):
             revision, dirty = _claim_row(index, row, path.name)
             assert dirty == 0 and json.loads(path.read_text()) == original

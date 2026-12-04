@@ -460,7 +460,8 @@ def bind_gateway_input_active_locked(
         updated_at=time.time(),
         reconcile_error={},
     )
-    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(), durability="state")
+    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), updated.to_dict(),
+                           durability="state", inbox_paths=paths)
     _write_active_turn_ref(paths, updated)
     if updated.state == "active_pending":
         from .request_event_hub import publish_request_wake
@@ -914,7 +915,8 @@ def _commit_consumed_input_locked(paths, receipt):
     payload = receipt.to_dict()
     if policy is not None:
         payload["terminal_segment_generation"] = receipt.prepared_payload_digest
-    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), payload, durability="state")
+    write_json_file_atomic(gateway_input_receipt_path(paths, receipt.request_id), payload,
+                           durability="state", inbox_paths=paths)
 
 
 def _steer_replay_user_message_committed(receipt: GatewayInputReceipt, store: object | None) -> bool:

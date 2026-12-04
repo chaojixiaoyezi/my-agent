@@ -25,6 +25,7 @@ from ..backends.provider_backoff import (
 )
 from ..io.sqlite_connection import sqlite_error_details
 from .loop_health import segment_stage
+from .paths import GatewayPaths, gateway_paths_from_root
 from .recovery_pending_index import (
     ProjectionReadUnavailableError,
     directory_page,
@@ -558,6 +559,7 @@ def move_pending_request(
     payload: dict | None = None,
     *,
     coalesce: bool = False,
+    inbox_paths: GatewayPaths | None = None,
 ) -> None:
     if (source.suffix == ".json" and source.parent.name == "pending"
             and source.parent.parent.name == "requests"
@@ -574,29 +576,25 @@ def move_pending_request(
         source.replace(target)
         if not _record_in_coalesce_scope(target.parent, target.name):
             enqueue_coalesced_ready_names(target.parent, (target.name,), wake=True)
-        if payload is not None and payload.get("id") == target.stem:
-            from .inbox_fairness import track_gateway_inbox_requeue
-            from .paths import gateway_paths_from_root
-
-            track_gateway_inbox_requeue(gateway_paths_from_root(target.parents[2]), payload)
-        return
-    path = target if target.parent.name == "pending" else source
-    deferred = False
-    with ExitStack() as recorded:
-        try:
-            recorded.enter_context(pending_ready_change(path, payload if path == target else None, blocking=False))
-        except _RETRYABLE:
-            deferred = True
-            _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
-        # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
-        source.replace(target)
-    if deferred:
-        _wake_ready_dirty(path.parent)
+    else:
+        path = target if target.parent.name == "pending" else source
+        deferred = False
+        with ExitStack() as recorded:
+            try:
+                recorded.enter_context(pending_ready_change(path, payload if path == target else None, blocking=False))
+            except _RETRYABLE:
+                deferred = True
+                _log.debug("Gateway pending move deferred ready indexing for %s", path.name, exc_info=True)
+            # 规范移动仍由原 T/claim 驱动；目录代次让未登记的移动可被重新发现。
+            source.replace(target)
+        if deferred:
+            _wake_ready_dirty(path.parent)
     if payload is not None and payload.get("id") == target.stem and is_requeue:
         from .inbox_fairness import track_gateway_inbox_requeue
-        from .paths import gateway_paths_from_root
 
-        track_gateway_inbox_requeue(gateway_paths_from_root(target.parents[2]), payload)
+        root = target.parents[2]
+        policy = inbox_paths.inbox_policy if inbox_paths is not None and inbox_paths.root == root else None
+        track_gateway_inbox_requeue(gateway_paths_from_root(root, inbox_policy=policy), payload)
 
 
 def _observe(inbox: Path, path: Path, stamp: str, *, deadline: float | None = None) -> tuple[str, dict] | None:

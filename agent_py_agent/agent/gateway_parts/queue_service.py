@@ -468,7 +468,7 @@ def claim_request(
                 )
                 try:
                     if processing_path.exists() and not request_path.exists():
-                        move_pending_request(processing_path, request_path, report.payload)
+                        move_pending_request(processing_path, request_path, report.payload, inbox_paths=paths)
                         sync_moved_source(request_path)
                         sync_moved_source(processing_path)
                 except OSError as rollback_exc:

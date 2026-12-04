@@ -366,3 +366,106 @@ def test_postclaim_return_commits_when_ledger_budget_expires_during_delete(tmp_p
     assert connection_timeouts == [configured_wait]
     assert now > 100.0 + configured_wait
     assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
+
+
+@pytest.fixture
+def configured_ledger(tmp_path, monkeypatch):
+    from agent_py_agent.agent.gateway_parts import inbox_fairness
+    from agent_py_agent.agent.io import sqlite_pool
+    from agent_py_agent.agent.settings.config import load_config
+
+    configuration = tmp_path / "agent.yaml"
+    configuration.write_text(
+        "gateway_inbox_owner_pending_limit: 1\n"
+        "gateway_inbox_global_pending_limit: 1\n"
+        "gateway_inbox_ledger_return_wait_seconds: 0.5\n",
+        encoding="utf-8",
+    )
+    policy = GatewayInboxPolicy.from_config(load_config(configuration))
+    paths = gateway_paths_from_root(tmp_path / "gateway", inbox_policy=policy)
+    ensure_gateway_folders(paths)
+    open_sqlite = sqlite_pool.open_budgeted_sqlite
+    timeouts = []
+
+    def observe_open(path, *args, **kwargs):
+        if path == inbox_fairness._ledger(paths):
+            timeouts.append(kwargs["timeout"])
+        return open_sqlite(path, *args, **kwargs)
+
+    monkeypatch.setattr(sqlite_pool, "open_budgeted_sqlite", observe_open)
+    return paths, timeouts
+
+
+@pytest.mark.parametrize("settlement", ["active", "hot", "cold"])
+def test_input_receipt_returns_stock_with_the_loaded_budget(configured_ledger, settlement):
+    from dataclasses import replace
+    from time import time
+
+    from agent_py_agent.agent.gateway_parts import input_delivery_service as delivery
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import (
+        write_consumed_gateway_input_locked,
+    )
+
+    paths, timeouts = configured_ledger
+    payload = dict(_payload("input", "owner"), kind="ask", metadata={"client_input_digest": "input-digest"})
+    receipt_path = delivery.gateway_input_receipt_path(paths, payload["id"])
+    with delivery.gateway_input_transition(paths, payload["id"]):
+        receipt, created = delivery.load_or_prepare_gateway_input_locked(
+            paths, request_id=payload["id"], client_input_digest=delivery._prepared_request_digest(payload),
+            client_message_id=payload["id"], guidance_dedupe_key=payload["id"], prepared_request=payload,
+        )
+        assert created and receipt.state == "pending"
+        timeouts.clear()
+        if settlement == "active":
+            updated = delivery.bind_gateway_input_active_locked(
+                paths, receipt, target_turn_id="active-turn", guidance_dedupe_key=payload["id"],
+            )
+        else:
+            updated = replace(receipt, state="consumed", updated_at=time())
+            if settlement == "cold":
+                assert write_consumed_gateway_input_locked(paths, updated, period="day", max_bytes=1024 * 1024)
+                assert not receipt_path.exists()
+            else:
+                delivery._commit_consumed_input_locked(paths, updated)
+                assert receipt_path.exists()
+
+    assert timeouts == pytest.approx([0.5], abs=0.05)
+    assert delivery.read_gateway_input_receipt(paths, payload["id"]) == updated
+    assert write_gateway_request(paths, _payload("replacement", "owner")).exists()
+
+
+@pytest.mark.parametrize("routing", ["configured", "coalesced", "unconfigured", "other_root"])
+def test_requeue_accounting_respects_the_canonical_ledger_budget(configured_ledger, routing):
+    from contextlib import nullcontext
+
+    from agent_py_agent.agent.gateway_parts.request_ready_index import (
+        coalesce_ready_notifications,
+        move_pending_request,
+    )
+    from agent_py_agent.agent.settings.defaults import (
+        DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS,
+    )
+
+    paths, timeouts = configured_ledger
+    payload = _payload("requeued", "owner")
+    pending = write_gateway_request(paths, payload)
+    processing = paths.processing / pending.name
+    pending.replace(processing)
+    release_gateway_inbox(paths, pending.stem)
+    timeouts.clear()
+    supplied_paths = paths
+    if routing == "unconfigured":
+        supplied_paths = None
+    elif routing == "other_root":
+        supplied_paths = gateway_paths_from_root(paths.root.with_name("other"), inbox_policy=paths.inbox_policy)
+    coalesced = routing == "coalesced"
+    scope = coalesce_ready_notifications(paths.inbox) if coalesced else nullcontext()
+    with scope:
+        move_pending_request(processing, pending, payload, coalesce=coalesced, inbox_paths=supplied_paths)
+
+    expected_timeout = 0.5 if routing in {"configured", "coalesced"} else DEFAULT_GATEWAY_INBOX_LEDGER_RETURN_WAIT_SECONDS
+    assert timeouts == pytest.approx([expected_timeout], abs=0.05)
+    assert pending.exists() and not processing.exists()
+    with pytest.raises(GatewayInboxRefused) as congested:
+        write_gateway_request(paths, _payload("new", "owner"))
+    assert congested.value.occupied == 1

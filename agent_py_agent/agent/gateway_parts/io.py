@@ -185,7 +185,9 @@ def _ready_projection_scope(path: Path, payload: dict, *, blocking: bool, deadli
         raise GatewayLockDeadlineExpired() from exc
 
 
-def _return_inbox_after_receipt(path: Path, payload: dict) -> None:
+def _return_inbox_after_receipt(
+    path: Path, payload: dict, *, inbox_paths: GatewayPaths | None = None,
+) -> None:
     """活动或已消费的入站回执无需继续占用 pending 容量。"""
     if (path.parent.name != "input_receipts" or path.suffix != ".json"
             or payload.get("schema_version") != "gateway_input_receipt.v2"
@@ -193,14 +195,15 @@ def _return_inbox_after_receipt(path: Path, payload: dict) -> None:
             or payload.get("request_id") != path.stem):
         return
     from .inbox_fairness import release_gateway_inbox
-    from .paths import gateway_paths_from_root
 
-    release_gateway_inbox(gateway_paths_from_root(path.parent.parent), path.stem)
+    root = path.parent.parent
+    policy = inbox_paths.inbox_policy if inbox_paths is not None and inbox_paths.root == root else None
+    release_gateway_inbox(gateway_paths_from_root(root, inbox_policy=policy), path.stem)
 
 
 def write_json_file_atomic(
     path: Path, payload: dict, *, blocking: bool = True, deadline: float | None = None, sort_keys: bool = True,
-    durability: str = "",
+    durability: str = "", inbox_paths: GatewayPaths | None = None,
 ) -> None:
     if (cleanup_deadline := gateway_cleanup_deadline()) is not None:
         deadline = cleanup_deadline if deadline is None else min(deadline, cleanup_deadline)
@@ -239,7 +242,7 @@ def write_json_file_atomic(
             write_private_json_file_atomic_no_newline_unlocked(path, payload, sort_keys=sort_keys, **options)
     # 唤醒是提交后的提示，消费者此时才可取得原请求文件锁。
     ready.close()
-    _return_inbox_after_receipt(path, payload)
+    _return_inbox_after_receipt(path, payload, inbox_paths=inbox_paths)
 
 
 # LLM: Gateway 临时文件清理只吞 OSError，不影响替换首因；调用方负责确定该路径确为自身暂存文件。
