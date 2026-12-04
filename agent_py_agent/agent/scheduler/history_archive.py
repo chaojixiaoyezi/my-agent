@@ -108,6 +108,11 @@ def advance_scheduler_archive_slice(owner_root: Path, *, state: dict, max_rows: 
     cold_period = state.get("cold_segment_period")
     if cold_period not in (None, "day", "week"):
         raise ValueError("cold_segment_period 必须为 day 或 week")
+    segment_cap = state.get("cold_segment_max_bytes", 0)
+    if type(segment_cap) is not int or segment_cap < 0:
+        raise ValueError("cold_segment_max_bytes 必须为非负整数")
+    if cold_period is not None and segment_cap:
+        max_bytes = min(max_bytes, segment_cap)
     result = {"source_generation": "", "snapshot_end": 0, "source_highwater": 0, "new_segments": [],
               "rows": 0, "bytes": 0, "yielded": False, "complete": False, "error": None}
     try:

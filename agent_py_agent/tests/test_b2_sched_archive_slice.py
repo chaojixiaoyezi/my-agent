@@ -228,10 +228,11 @@ def test_cold_scheduler_archive_rejects_record_larger_than_byte_budget(tmp_path)
     owner = tmp_path / "owner"
     _write(owner, [{"run_id": "srun_long", "ended_at": _OCT, "note": "a" * 250}])
     original = _source(owner).read_bytes()
-    result = advance_scheduler_archive_slice(
-        owner, state={"cold_segment_period": "day"}, max_rows=50, max_bytes=128,
-        deadline=time.monotonic() + 10, should_yield=lambda: False,
-    )
-    assert result["error"]["code"] == "SCHEDULER_ARCHIVE_RECORD_TOO_LARGE"
-    assert result["source_highwater"] == 0 and not result["new_segments"]
+    for cap, budget in ((0, 128), (128, 1024)):
+        result = advance_scheduler_archive_slice(
+            owner, state={"cold_segment_period": "day", "cold_segment_max_bytes": cap},
+            max_rows=50, max_bytes=budget, deadline=time.monotonic() + 10, should_yield=lambda: False,
+        )
+        assert result["error"]["code"] == "SCHEDULER_ARCHIVE_RECORD_TOO_LARGE"
+        assert result["source_highwater"] == 0 and not result["new_segments"]
     assert _source(owner).read_bytes() == original
