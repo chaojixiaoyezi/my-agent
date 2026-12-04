@@ -6,13 +6,18 @@ import json
 import os
 import sqlite3
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
 from pathlib import Path
+from threading import Event
 from types import SimpleNamespace
 
 import pytest
 
 from agent_py_agent.agent.common.json_io import locked_json_path
+from agent_py_agent.agent.common.nofollow_fs import (
+    write_bytes_atomic_beneath,
+    write_text_atomic_beneath,
+)
 from agent_py_agent.agent.conversation import store_io as segments
 from agent_py_agent.agent.conversation.compact_checkpoint import (
     _read_cold_payload,
@@ -24,9 +29,14 @@ from agent_py_agent.agent.conversation.transcript_coverage_proof import (
     _verified_proof,
     publish_coverage_proof,
 )
+from agent_py_agent.agent.memory_store.retention_models import MemoryRetentionPolicy
+from agent_py_agent.agent.memory_store.retention_scan import _load_policy
+from agent_py_agent.agent.settings.config import load_config
+from agent_py_agent.agent.settings.live_switches import refresh_live_switches
 from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 
-_WEEK = 7 * 86400
+_DAY = 86400
+_WEEK = 7 * _DAY
 _START = 1_798_761_600
 _IDENTITIES = [OwnerIdentity.local_main(), OwnerIdentity.provider_user('feishu', 'pack-replay')]
 
@@ -407,3 +417,155 @@ def test_zero_grace_consumes_stale_scan_only_with_readable_packed_head(root, cur
     resume_at_leaf()
     damaged = segments.compact_legacy_compact_evidence_slice(root, now=_START, unlink_grace_seconds=0, max_ms=2000)
     assert damaged['errors'] == {'OSError': 1} and not damaged['unlinked'], damaged
+
+
+@pytest.mark.parametrize('hold_before_pack', [True, False], ids=('held-before-copy', 'held-after-copy'))
+def test_owner_hold_allows_verified_copy_and_preserves_legacy_bytes(root, payloads, hold_before_pack):
+    body = payloads[0]
+    parts = ('evidence', 'held-owner', _ref(body)['ref'])
+    leaf = root.joinpath(*parts)
+    leaf.parent.mkdir(parents=True)
+    leaf.write_bytes(body)
+    policy_path = root.parent / 'retention.json'
+
+    def set_hold(held):
+        write_bytes_atomic_beneath(root.parent, (policy_path.name,),
+                                   _raw(MemoryRetentionPolicy(legal_hold=held).to_dict()))
+        policy, error = _load_policy(policy_path)
+        assert error is None and policy.legal_hold is held
+
+    @contextmanager
+    def authorize(packed_at):
+        assert packed_at == _START
+        policy, error = _load_policy(policy_path)
+        assert error is None
+        yield not policy.legal_hold
+
+    set_hold(hold_before_pack)
+    initial = segments.compact_legacy_compact_evidence_slice(
+        root, now=_START, max_ms=2000, allow_unlink=not hold_before_pack, unlink_guard=authorize)
+    assert initial['packed'] == 1 and not initial['unlinked'] and not initial['errors'], initial
+    assert segments.read_packed(root, parts, max_bytes=len(body)) == body
+    set_hold(True)
+    aged = _START + 8 * _DAY
+    # 已知冻结的只合包路径不会触碰删除锁；捕获阶段后才冻结的旧许可由临界区拒绝。
+    if hold_before_pack:
+        with locked_json_path(leaf):
+            protected = segments.compact_legacy_compact_evidence_slice(
+                root, now=aged, max_ms=2000, allow_unlink=False, unlink_guard=authorize)
+    else:
+        protected = segments.compact_legacy_compact_evidence_slice(
+            root, now=aged, max_ms=2000, unlink_guard=authorize)
+    assert protected['complete'] and not protected['unlinked'] and not protected['errors'], protected
+    assert leaf.read_bytes() == body
+    assert segments.read_packed(root, parts, max_bytes=len(body)) == body
+    set_hold(False)
+    released = segments.compact_legacy_compact_evidence_slice(
+        root, now=aged + 31, max_ms=2000, unlink_guard=authorize)
+    assert released['unlinked'] == 1 and not leaf.exists(), released
+
+
+@pytest.mark.parametrize('staged', [False, True], ids=('before-rename', 'resume-staged'))
+def test_published_thirty_day_grace_revokes_inflight_seven_day_unlink(root, payloads, tmp_path, staged):
+    body = payloads[1]
+    leaf = root / 'evidence' / 'live-grace' / _ref(body)['ref']
+    leaf.parent.mkdir(parents=True)
+    leaf.write_bytes(body)
+    assert _run_slices(root, _START)['packed'] == 1
+    stage = leaf.with_name('.pack-unlink-' + hashlib.sha256(leaf.name.encode()).hexdigest())
+    if staged:
+        leaf.rename(stage)
+    yaml = tmp_path / 'agent.yaml'
+    yaml.write_text('legacy_segment_unlink_grace_days: 7\n')
+    config = load_config(yaml)
+    refresh_live_switches(config, force=True)
+    aged = _START + 8 * _DAY
+    validated, published = Event(), Event()
+
+    @contextmanager
+    def authorize(packed_at):
+        assert packed_at == _START
+        assert (stage if staged else leaf).read_bytes() == body
+        validated.set()
+        assert published.wait(5)
+        yield aged - packed_at >= config.legacy_segment_unlink_grace_days * _DAY
+
+    with ThreadPoolExecutor(max_workers=1) as workers:
+        old = workers.submit(segments.compact_legacy_compact_evidence_slice, root, now=aged, max_ms=6000,
+                             unlink_grace_seconds=config.legacy_segment_unlink_grace_days * _DAY,
+                             unlink_guard=authorize)
+        try:
+            assert validated.wait(5), old.result() if old.done() else '删除切片未到达原件临界区'
+            yaml.write_text('legacy_segment_unlink_grace_days: 30\n')
+            assert 'legacy_segment_unlink_grace_days' in refresh_live_switches(config, force=True)
+            assert config.legacy_segment_unlink_grace_days == 30
+            assert (stage if staged else leaf).read_bytes() == body
+        finally:
+            published.set()
+        stopped = old.result()
+    assert not stopped['unlinked'] and not stopped['errors'], stopped
+    assert leaf.read_bytes() == body and not stage.exists()
+
+
+@pytest.mark.parametrize('legacy_commit_pin', [True, False], ids=('verified-successor', 'unverified-conflict'))
+def test_1203_proof_update_survives_second_indexless_rollback(root, monkeypatch, legacy_commit_pin):
+    from agent_py_agent.agent.agent_core.runtime.context_compactor import RuntimeCompactPolicy
+    from agent_py_agent.agent.conversation import ConversationStore
+    from agent_py_agent.agent.conversation.compact_index_lifecycle import commit_index_checkpoint
+    from agent_py_agent.tests.test_cat3_transcript_safe_prefix_rotation import _append_rows, _commit
+
+    store = ConversationStore(root.parent / 'conversations', compact_root=root)
+    thread = store.threads.get_or_create({'canonical_user_id': root.parent.name, 'now': _START})
+    tid = thread.thread_id
+    agent = SimpleNamespace(conversation_store=store, home_paths=SimpleNamespace(owner_compact_dir=root),
+                            backend=SimpleNamespace(name='test', model_name='test-model'))
+    policy = RuntimeCompactPolicy(
+        context_window_tokens=1000, trigger_percent=90, trigger_tokens=900,
+        recovery_target_percent=60, recovery_target_tokens=600, allow_persistent_apply=True,
+        recent_tail_max_turns=4, recent_tail_tokens=100, failure_threshold=3, failure_cooldown_seconds=300.0)
+    case = SimpleNamespace(store=store, thread_id=tid, agent=agent, policy=policy, clock=[_START])
+    parts = ('evidence', tid, PROOF_NAME)
+    leaf = root.joinpath(*parts)
+    rows = _append_rows(case, 512, metadata_by_row={0: {'task_id': 'long-task'}})
+    first = _commit(case, rows)
+    assert segments.unpack_segments_to_legacy(root)['restored']
+    archived_a = leaf.read_bytes()
+    assert json.loads(archived_a)['checkpoint_id'] == first.compact_checkpoint_id
+    assert _run_slices(root, _START)['packed']
+
+    # 1203 同一证明 writer 的物理写口是原子散件写入；检查点、消息、覆盖根和摘要全走原生产 CAS。
+    segments._NativeGraph(root, ('evidence', tid, 'indexes')).set_state('sealed_head', first.compact_checkpoint_id)
+    write_evidence = segments.write_evidence
+
+    def write_as_1203(where, relative, raw, **options):
+        if relative[-1] == PROOF_NAME:
+            return write_text_atomic_beneath(where, relative, raw.decode('utf-8'))
+        return write_evidence(where, relative, raw, **options)
+
+    with monkeypatch.context() as legacy:
+        legacy.setattr(segments, 'write_evidence', write_as_1203)
+        case.clock[0] += 1
+        second = _commit(case, [*rows, *_append_rows(case, 512)])
+    if legacy_commit_pin:
+        commit_index_checkpoint(root, second)
+    raw_b = leaf.read_bytes()
+    assert json.loads(raw_b)['checkpoint_id'] == second.compact_checkpoint_id
+    assert raw_b == (json.dumps(json.loads(raw_b), sort_keys=True, separators=(',', ':')) + '\n').encode()
+    assert hashlib.sha256(raw_b).digest() != hashlib.sha256(archived_a).digest()
+    first_import = segments.compact_legacy_compact_evidence_slice(
+        root, now=_START + 2, max_ms=5000, max_entries=4096)
+    count = _run_slices(root, _START + 8 * _DAY)
+    if legacy_commit_pin:
+        assert not first_import['errors'] and count['unlinked']
+        assert not leaf.exists()
+        assert segments.read_packed(root, parts, max_bytes=len(raw_b)) == raw_b
+    else:
+        assert first_import['errors']['COMPACT_EVIDENCE_PROOF_CONFLICT'] == 1
+        assert leaf.read_bytes() == raw_b
+        assert segments.read_packed(root, parts, max_bytes=len(archived_a)) == archived_a
+
+    # 二次离线展开故意移开段索引，直接核最后一次 1203 发表的 SHA-256。
+    (root / 'segments' / 'index.sqlite3').rename(root.parent / 'offline-proof-index')
+    restored = segments.unpack_segments_to_legacy(root)
+    assert restored['conflicts'] == (0 if legacy_commit_pin else 1), restored
+    assert hashlib.sha256(leaf.read_bytes()).digest() == hashlib.sha256(raw_b).digest()

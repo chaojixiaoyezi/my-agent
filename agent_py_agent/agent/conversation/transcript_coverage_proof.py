@@ -35,6 +35,40 @@ _VERIFIED = OrderedDict()
 _VERIFIED_LOCK = threading.Lock()
 
 
+def _is_legacy_proof_successor(root, thread_id, older_raw, newer_raw, legacy_index):
+    """验证 1203 散件的提交事实、封印覆盖根与继承链。"""
+    from .compact_checkpoint import _cold_checkpoint
+    from .store_io import CompactEvidenceIndex
+
+    older, newer = json.loads(older_raw), json.loads(newer_raw)
+    previous, current = older['checkpoint_id'], newer['checkpoint_id']
+    if type(previous) is not str or type(current) is not str or previous == current or not legacy_index.exists():
+        return False
+    old_row = _cold_checkpoint(root, thread_id, previous, fallback_hot=False)
+    new_row = _cold_checkpoint(root, thread_id, current, fallback_hot=False)
+    if not all(row and row.get('schema') == 'conversation_compact_checkpoint.v3' for row in (old_row, new_row)):
+        return False
+    old_generation, new_generation = old_row['generation'], new_row['generation']
+    if type(old_generation) is not int or type(new_generation) is not int or not 0 < old_generation < new_generation:
+        return False
+    old_meta, new_meta = old_row['carried_view'], new_row['carried_view']
+    if older['messages_root'] != old_meta['messages'] or newer['messages_root'] != new_meta['messages']:
+        return False
+    # 冷副本在 CAS 前写入；只有 1203 在 CAS 成功后标为 committed 的副本 pin 才能证明发表。
+    name = hashlib.sha256(current.encode()).hexdigest() + '.checkpoint.json'
+    with legacy_index.connection() as db:
+        committed = db.execute(
+            "SELECT generation FROM objects WHERE checkpoint=? AND namespace='copy' AND name=? AND committed=1",
+            (current, name),
+        ).fetchone()
+    if committed != (new_generation,):
+        return False
+    if new_row['summary_base_checkpoint_id'] == previous:
+        return True
+    index = CompactEvidenceIndex(root, ('evidence', thread_id, 'indexes'))
+    return index.get(new_meta.get('checkpoint_lineage'), previous) is True
+
+
 # 函数用途: 计算一段位置条目的逐行摘要链，证明与当前热文件在该范围逐字一致。
 def _row_chain(entries):
     digest = hashlib.sha256()

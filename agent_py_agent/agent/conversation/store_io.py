@@ -16,8 +16,8 @@ import threading
 import time
 import uuid
 from collections import deque
-from collections.abc import Iterator
-from contextlib import ExitStack, closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, ExitStack, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from dataclasses import dataclass
 from functools import lru_cache
@@ -1005,6 +1005,13 @@ class _SpanRequired(Exception):
     """实际 SQLite 页开销超过空段容量，改用自描述分片。"""
 
 
+class _ProofConflict(ValueError):
+    """无法建立已封段证明与散件的先后关系，保留两份原字节。"""
+
+    def __init__(self):
+        super().__init__('COMPACT_EVIDENCE_PROOF_CONFLICT：保留段内证明和散件，请核实检查点提交与继承关系')
+
+
 @dataclass(frozen=True, slots=True)
 class _Record:
     parts: tuple
@@ -1030,23 +1037,50 @@ def _prepare(root, parts, raw, now, stamp):
         else:
             legacy.track_file('payload', parts[-1])
     previous_sha = None
-    if parts[-1] == PROOF_NAME:
+    if parts[-1] == PROOF_NAME and stamp is None:
         try:
             previous = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD_BYTES)
             if previous is not None:
                 previous_sha = _validate(parts, previous)
         except _ERRORS:
             pass  # 无法验证就不能在展开时覆盖这份旧证明。
+    elif parts[-1] == PROOF_NAME and native:
+        from .transcript_coverage_proof import _is_legacy_proof_successor
+
+        try:
+            previous = read_packed(root, parts, max_bytes=_MAX_RECORD_BYTES)
+            if previous is not None and previous != raw:
+                digest = _validate(parts, previous)
+                if _is_legacy_proof_successor(root, parts[1], previous, raw, legacy):
+                    previous_sha = digest
+        except (*_ERRORS, DataCorruptionError, TypeError, KeyError):
+            pass  # 发布时以实际当前 head 为准；关系未知时不接管、不删除散件。
     return _Record(parts, path, raw, sha, now, stamp, native, previous_sha)
+
+
+def _proof_head_replaces(db, root, path, head, sha, *, write=False):
+    alias = _attach(db, root, head[0], read_only=not write)
+    row = db.execute(f'SELECT rollback_sha FROM {alias}.records WHERE original_relpath=? AND sha256=?',
+                     (path, head[1])).fetchone()
+    if row != (sha,):
+        return False
+    # 接管其他版本前也须确认最终会展开的 head 仍然可读。
+    _raw(db, alias + '.records', root, path, head[1], head[2])
+    return True
 
 
 def _publish(db, root, record, period, cap, span=None):
     parts, path, sha, raw, now, stamp = record.parts, record.path, record.sha, record.raw, record.now, record.stamp
     head = _head(db, path)
     prior = db.execute('SELECT sha,stamp FROM pending WHERE path=?', (path,)).fetchone()
-    published = db.execute('SELECT native FROM heads WHERE path=?', (path,)).fetchone()
-    visible = stamp is None or head is None or head[1] == sha or published == (0,)
-    if stamp is not None and prior and prior[0] != sha and not visible:
+    if stamp is not None and head is not None and head[1] != sha and parts[-1] == PROOF_NAME:
+        visible = record.previous_sha == head[1]
+        if not visible and not _proof_head_replaces(db, root, path, head, sha, write=True):
+            raise _ProofConflict()
+    else:
+        published = db.execute('SELECT native FROM heads WHERE path=?', (path,)).fetchone()
+        visible = stamp is None or head is None or head[1] == sha or published == (0,)
+    if stamp is not None and prior and prior[0] != sha and not visible and parts[-1] != PROOF_NAME:
         raise OSError('COMPACT_EVIDENCE_DIVERGED：原件在新证明发布后又被改写，保留双方')
     _write_record(db, root, record, period, cap, visible, span)
     if not record.native:
@@ -1537,8 +1571,13 @@ def _snapshot_source(root, parts, lookup, now):
             pass
         else:
             raise BlockingIOError(errno.EAGAIN, 'COMPACT_EVIDENCE_UNLINK_PENDING：先复核上次改名的原件')
-        if lookup.execute('SELECT 1 FROM pending WHERE path=? AND stamp=?', (path, stamp)).fetchone():
-            return None
+        pending = lookup.execute('SELECT sha FROM pending WHERE path=? AND stamp=?', (path, stamp)).fetchone()
+        if pending:
+            if parts[-1] != PROOF_NAME:
+                return None
+            head = _head(lookup, path)
+            if head and head[1] == pending[0]:
+                return None
         raw = _source_bytes(handle, stamp)
         if _stamp(_stat_leaf(parent, name)) != stamp:
             raise OSError('COMPACT_EVIDENCE_SOURCE_REPLACED：下片重新读取原件')
@@ -1568,9 +1607,17 @@ def _rename_once(parent, src, dst):
         raise OSError(number, os.strerror(number))
 
 
-def _finish_unlink(root, db, path, sha, saved):
+def _finish_unlink(root, db, path, sha, saved, unlink_guard=None):
     parts = tuple(path.split('/'))
     _relative(parts)
+    if parts[-1] == PROOF_NAME:
+        head = _head(db, path)
+        try:
+            authorized = head and (head[1] == sha or _proof_head_replaces(db, root, path, head, sha))
+        except FileNotFoundError as exc:
+            raise _ProofConflict() from exc
+        if not authorized:
+            raise _ProofConflict()
     # 进程可能在改名后退出。已隔离叶始终先按原身份和摘要恢复检查。
     stage = '.pack-unlink-' + hashlib.sha256(parts[-1].encode()).hexdigest()
     staged = _physical_exists(root, ('/'.join((*parts[:-1], stage)),))
@@ -1582,55 +1629,68 @@ def _finish_unlink(root, db, path, sha, saved):
         raw = _source_bytes(handle, stamp)
         if hashlib.sha256(raw).hexdigest() != sha:
             raise OSError('COMPACT_EVIDENCE_SOURCE_DIGEST_CHANGED：保留原件')
-        row = db.execute('SELECT i.volume,i.size FROM items i JOIN pending p ON p.path=i.path AND p.sha=i.sha '
+        row = db.execute('SELECT i.volume,i.size,p.packed FROM items i JOIN pending p ON p.path=i.path AND p.sha=i.sha '
                          'WHERE p.path=? AND p.sha=? AND p.stamp=?', (path, sha, saved)).fetchone()
         if row is None:
             return 0
         alias = _attach(db, root, row[0], read_only=True)
         if _raw(db, alias + '.records', root, path, sha, row[1]) != raw:
             raise OSError('COMPACT_EVIDENCE_ARCHIVE_MISMATCH：原件与段不符，保留原件')
-        if isinstance(parent, Path):
-            # Windows 的普通读句柄拒绝重命名，释放自身句柄后用不覆盖改名，再核实已隔离叶。
-            handle.close()
-        if not staged:
-            if _physical_exists(root, ('/'.join((*parts[:-1], stage)),)):
-                raise BlockingIOError('COMPACT_EVIDENCE_STAGING_BUSY：等待上一次删除复核')
-            if _stamp(_stat_leaf(parent, name)) != saved:
-                raise OSError('COMPACT_EVIDENCE_SOURCE_REPLACED：删除前身份改变')
-            _rename_once(parent, name, stage)
-        final = _stat_leaf(parent, stage)
-        if (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) != tuple(original[:4]):
-            # 不覆盖并发创建的新文件，意外移走的原件仍保留在原目录中。
-            try:
-                _rename_once(parent, stage, name)
-            except FileExistsError:
-                pass  # 两个不同 inode 的原件都保留。
-            raise OSError('COMPACT_EVIDENCE_RENAME_RACE：保留替换文件，等待重新核实')
-        if isinstance(parent, int):
-            os.unlink(stage, dir_fd=parent)
-        else:
-            with os.fdopen(_open_leaf(parent, stage), 'rb') as claimed:
-                _flock_descriptor(claimed.fileno(), blocking=False)
-                if _source_bytes(claimed, _stamp(os.fstat(claimed.fileno()))) != raw:
+        guard = unlink_guard(row[2]) if unlink_guard is not None else nullcontext(True)
+        with guard as allowed:
+            if not allowed:
+                if staged:
+                    _restore_staged_source(parent, name, stage, handle)
+                return None
+            if isinstance(parent, Path):
+                # Windows 的普通读句柄拒绝重命名，释放自身句柄后用不覆盖改名，再核实已隔离叶。
+                handle.close()
+            if not staged:
+                if _physical_exists(root, ('/'.join((*parts[:-1], stage)),)):
+                    raise BlockingIOError('COMPACT_EVIDENCE_STAGING_BUSY：等待上一次删除复核')
+                if _stamp(_stat_leaf(parent, name)) != saved:
+                    raise OSError('COMPACT_EVIDENCE_SOURCE_REPLACED：删除前身份改变')
+                _rename_once(parent, name, stage)
+            final = _stat_leaf(parent, stage)
+            if (final.st_dev, final.st_ino, final.st_size, final.st_mtime_ns) != tuple(original[:4]):
+                # 不覆盖并发创建的新文件，意外移走的原件仍保留在原目录中。
+                try:
                     _rename_once(parent, stage, name)
-                    raise OSError('COMPACT_EVIDENCE_STAGED_CHANGED：隔离叶不再相同，保留原件')
-            os.unlink(parent / stage)
-        return 1
+                except FileExistsError:
+                    pass  # 两个不同 inode 的原件都保留。
+                raise OSError('COMPACT_EVIDENCE_RENAME_RACE：保留替换文件，等待重新核实')
+            if isinstance(parent, int):
+                os.unlink(stage, dir_fd=parent)
+            else:
+                with os.fdopen(_open_leaf(parent, stage), 'rb') as claimed:
+                    _flock_descriptor(claimed.fileno(), blocking=False)
+                    if _source_bytes(claimed, _stamp(os.fstat(claimed.fileno()))) != raw:
+                        _rename_once(parent, stage, name)
+                        raise OSError('COMPACT_EVIDENCE_STAGED_CHANGED：隔离叶不再相同，保留原件')
+                os.unlink(parent / stage)
+            return 1
+
+
+def _restore_staged_source(parent, name, stage, handle):
+    if isinstance(parent, Path):
+        handle.close()
+    try:
+        _rename_once(parent, stage, name)
+    except (FileExistsError, FileNotFoundError, BlockingIOError):
+        return  # 原位已有新文件或正被持有，两份都保留到下一片。
+    if isinstance(parent, int):
+        os.fsync(parent)
 
 
 def _put_back_stage(root, parts):
     try:
         with _locked_source(root, parts, staged=True) as (parent, name, stage, handle, _):
-            if isinstance(parent, Path):
-                handle.close()
-            _rename_once(parent, stage, name)
-            if isinstance(parent, int):
-                os.fsync(parent)
-    except (FileExistsError, FileNotFoundError, BlockingIOError):
-        pass  # 原位已有新文件或正被持有，两份都保留到下一片。
+            _restore_staged_source(parent, name, stage, handle)
+    except (FileNotFoundError, BlockingIOError):
+        pass
 
 
-def _unlink_page(root, due, now, end, result, skipped):
+def _unlink_page(root, due, now, end, result, skipped, unlink_guard):
     done, retry, parents = [], [], set()
     # 共享快照覆盖“读段 → 改名 → 再验 inode → unlink”；此间其他事务不能提交覆盖或回收。
     # 每个父目录只刷一次，随后用原 stamp 做 CAS。中途退出会按原 pending 续验隔离叶。
@@ -1642,7 +1702,10 @@ def _unlink_page(root, due, now, end, result, skipped):
             result['visited'] += 1
             parts = tuple(path.split('/'))
             try:
-                if _finish_unlink(root, lookup, path, sha, stamp):
+                removed = _finish_unlink(root, lookup, path, sha, stamp, unlink_guard)
+                if removed is None:
+                    retry.append((now + 30, path, stamp))
+                elif removed:
                     done.append((path, sha, stamp))
                     parents.add(parts[:-1])
                     result['unlinked'] += 1
@@ -1720,7 +1783,10 @@ def _due_sources(db, cutoff, now, limit):
 
 def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = 'day', max_bytes: int = 50 * 1024 * 1024,
-                                          unlink_grace_seconds: float = 7 * 86400, now: float | None = None) -> dict:
+                                          unlink_grace_seconds: float = 7 * 86400, now: float | None = None,
+                                          allow_unlink: bool = True,
+                                          unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None) -> dict:
+    """有界复制证据，删除须在精确原件的打包时刻通过宿主最新策略。"""
     root, now = Path(compact_root), time.time() if now is None else now
     cold_segment_bucket(period, now)
     if (type(max_entries) is not int or type(max_ms) is not int or min(max_entries, max_ms) < 0
@@ -1734,7 +1800,9 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
 
     def skipped(exc):
         reason = type(exc).__name__
-        if isinstance(exc, OSError) and exc.errno is not None:
+        if isinstance(exc, _ProofConflict):
+            reason = 'COMPACT_EVIDENCE_PROOF_CONFLICT'
+        elif isinstance(exc, OSError) and exc.errno is not None:
             reason += f'({exc.errno})'
         elif isinstance(exc, sqlite3.Error):
             reason = getattr(exc, 'sqlite_errorname', reason)
@@ -1761,9 +1829,9 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
             return result
         with _database(root, write=True, timeout=0) as db:
             start = db.execute("SELECT value FROM cursors WHERE key='scan'").fetchone()
-            due = _due_sources(db, now - unlink_grace_seconds, now, max(1, max_entries // 2))
+            due = _due_sources(db, now - unlink_grace_seconds, now, max(1, max_entries // 2)) if allow_unlink else ()
         if due:
-            _unlink_page(root, due, now, end, result, skipped)
+            _unlink_page(root, due, now, end, result, skipped, unlink_guard)
         state = json.loads(start[0]) if start and start[0] else {'frames': [[['evidence'], {}]], 'queued': []}
         frames, queued = state['frames'], state['queued']
         page = []
@@ -1784,6 +1852,9 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
                         if record is not None:
                             page.append(record)
                             size += len(record.raw)
+                    except BlockingIOError as exc:
+                        if allow_unlink:
+                            skipped(exc)
                     except _ERRORS as exc:
                         skipped(exc)
         if page:
@@ -1797,7 +1868,8 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
                 saved = json.dumps(state, separators=(',', ':')) if frames or queued else ''
                 if start != (saved,):
                     db.execute('INSERT OR REPLACE INTO cursors VALUES(?,?)', ('scan', saved))
-                result['complete'] = not frames and not queued and not _due_sources(db, now - unlink_grace_seconds, now, 1)
+                result['complete'] = not frames and not queued and (
+                    not allow_unlink or not _due_sources(db, now - unlink_grace_seconds, now, 1))
     except _ERRORS as exc:
         skipped(exc)
     finally:
