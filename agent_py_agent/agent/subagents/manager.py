@@ -304,7 +304,7 @@ class SubAgentManager(SubagentKernelMixin):
         reducer,
         *,
         expected_revision: int | None = None,
-        defer_projection: bool = False,
+        defer_projection: bool | None = None,
     ) -> SubAgentTask:
         return self.persistence.mutate(
             run_id,

@@ -184,9 +184,7 @@ def _file_generation(info):
     return info.st_dev, info.st_ino, info.st_size, info.st_mtime_ns, info.st_ctime_ns
 
 
-def _load_sealed_manifest(handle, *, bounded: bool):
-    if not bounded:
-        return json.load(handle)
+def _resume_sealed_manifest(handle):
     check_tool_output_index_deadline()
     identity = _file_generation(os.fstat(handle.fileno()))
     with _MANIFEST_READS_LOCK:
@@ -415,7 +413,8 @@ def read_tool_output_index_manifest(directory: str | Path, *, trusted_root=None)
         return None
     try:
         with os.fdopen(descriptor, "rb") as handle:
-            payload = _load_sealed_manifest(handle, bounded=TOOL_OUTPUT_INDEX_DEADLINE.get() is not None)
+            load = json.load if TOOL_OUTPUT_INDEX_DEADLINE.get() is None else _resume_sealed_manifest
+            payload = load(handle)
     except (OSError, ValueError):
         return None
     return payload if _manifest_shape_valid(payload) else None
