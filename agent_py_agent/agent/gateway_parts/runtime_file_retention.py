@@ -819,6 +819,7 @@ def _segment_index(paths, *, write=False, deadline=None):
             if not identity or _regular_identity(index, require_owner=True) != identity:
                 raise DataCorruptionError("gateway_terminal_segment_index_replaced")
             db.execute("PRAGMA synchronous=FULL")
+            db.execute("PRAGMA fullfsync=ON")
             db.execute(f"PRAGMA journal_size_limit={SQLITE_JOURNAL_SIZE_LIMIT_BYTES}")
             version = db.execute("PRAGMA user_version").fetchone()[0]
             if version in (0, 1):

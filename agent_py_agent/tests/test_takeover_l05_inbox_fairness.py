@@ -44,6 +44,15 @@ def test_inbox_wal_uses_normal_synchronous_for_cold_and_warm_connections(tmp_pat
         assert conn.execute("PRAGMA synchronous").fetchone() == (1,)
 
 
+def test_terminal_segment_index_writer_enables_fullfsync(tmp_path):
+    from agent_py_agent.agent.gateway_parts.runtime_file_retention import _segment_index
+
+    paths = gateway_paths_from_root(tmp_path / "gateway")
+    ensure_gateway_folders(paths)
+    with _segment_index(paths, write=True) as conn:
+        assert conn.execute("PRAGMA fullfsync").fetchone() == (1,)
+
+
 def test_configured_policy_does_not_change_the_canonical_path_identity(tmp_path):
     policy = GatewayInboxPolicy(10, 20, 1000, 2500)
     configured = gateway_paths_from_root(tmp_path, inbox_policy=policy)
