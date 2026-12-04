@@ -11,6 +11,7 @@ import time
 from collections.abc import Callable
 from contextlib import contextmanager
 from dataclasses import replace
+from functools import partial
 from pathlib import Path
 
 from ..common.memory_headroom import foreground_memory_headroom_low
@@ -864,13 +865,15 @@ def _read_blob_unlink_grace_seconds(config) -> float:
 #   仅在游标推进时开短写事务保存游标。独立调用沿用 blob 层原有宽限期。
 # 函数用途: 在写锁外完成目录扫描与过期 blob 删除，仅用短写事务持久化游标与孤儿队列变更。
 def sweep_tool_result_blobs_step(
-    conn, *, cutoff, max_rows, held_task_ids=(), now=None, owner_home=None, unlink_grace_seconds=None,
+    conn, *, cutoff, max_rows, held_task_ids=(), now=None, owner_home=None, unlink_grace_seconds=None, unlink_guard=None,
 ) -> dict:
     initial_cursor = _history_cursor(conn, "tool_result_blobs")
-    grace = {} if unlink_grace_seconds is None else {"unlink_grace_seconds": unlink_grace_seconds}
+    options = {} if unlink_grace_seconds is None else {"unlink_grace_seconds": unlink_grace_seconds}
+    if unlink_guard is not None:
+        options["unlink_guard"] = unlink_guard
     cursor, complete, items, deleted, released = sweep_tool_result_blobs(
         conn, owner_home, cursor=initial_cursor, max_files=max_rows,
-        now=time.time() if now is None else float(now), **grace)
+        now=time.time() if now is None else float(now), **options)
     if cursor != initial_cursor:
         with _history_transaction(conn):
             _save_history_cursor(conn, "tool_result_blobs", cursor)
@@ -930,6 +933,7 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
         STORAGE_LANE_SLICE_ENTRIES,
         STORAGE_LANE_SLICE_MS,
     )
+    from ..user_space.storage_migration import legacy_segment_unlink_guard
     from .repository import RuntimeRepository
     from .runtime_archive import load_runtime_archive_view, prepare_runtime_archive_batch
     from .schema import runtime_db_path
@@ -989,15 +993,15 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
              ("tool_operation_tombstones", tree_days, expire_tool_operation_tombstones_step)]
     # S2-5：外置过结果的 owner 才有 blob 目录；清扫排在最后，跟随结果瘦身或删除的窗口启用。
     sweeping = tool_result_blob_root(request.home.owner_home_dir).is_dir()
-    blob_unlink_grace_seconds = None
+    blob_unlink_options = {}
     blob_grace_error = None
     sweep_days = max(policy.tool_output_days_after_terminal, policy.audit_days)
     if sweeping:
         receipt["deleted_result_blobs"] = 0
-        if sweep_days > 0 and request.config is not None:
-            # 首批与追赶共用本拍部署快照。先读配置，避免配置 IO 占用数据库连接或写门。
+        if sweep_days > 0:
+            # 本拍快照只筛候选。每个旧原件删除前还须核对最新冷静期和 owner 留存资格。
             try:
-                blob_unlink_grace_seconds = _read_blob_unlink_grace_seconds(request.config)
+                grace = _read_blob_unlink_grace_seconds(request.config)
             except (OSError, TypeError, ValueError, OverflowError) as exc:
                 blob_grace_error = {
                     "code": "LEGACY_BLOB_UNLINK_GRACE_UNAVAILABLE",
@@ -1008,6 +1012,12 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                 }
                 receipt.update(complete=False, deferred_reason="blob_unlink_grace_unavailable",
                                errors=[blob_grace_error])
+            else:
+                if request.config is not None:
+                    blob_unlink_options["unlink_grace_seconds"] = grace
+                blob_unlink_options["unlink_guard"] = partial(
+                    legacy_segment_unlink_guard, request.config, owner_root, now=request.now,
+                )
         if blob_grace_error is None:
             steps.append(("tool_result_blobs", sweep_days, sweep_tool_result_blobs_step))
     steps = [(table, days, step) for table, days, step in steps if days > 0]
@@ -1162,8 +1172,8 @@ def _maintain_runtime_history_lane(request, *, report_pacing: bool) -> dict:
                                           step_diagnostics=current_step_diagnostics)
                 elif table in ("task_trees_retire", "tool_result_blobs"):
                     kwargs.update(now=request.now, owner_home=owner_root)
-                    if table == "tool_result_blobs" and blob_unlink_grace_seconds is not None:
-                        kwargs["unlink_grace_seconds"] = blob_unlink_grace_seconds
+                    if table == "tool_result_blobs":
+                        kwargs.update(blob_unlink_options)
                 return step(conn, cutoff=request.now - days * 86400, max_rows=limit, **kwargs)
 
             result = _run_write_within_budget(request, request.budget, execute_step)

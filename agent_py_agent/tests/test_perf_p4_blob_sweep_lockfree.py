@@ -6,6 +6,7 @@ import os
 import sqlite3
 import threading
 import time
+from concurrent.futures import ThreadPoolExecutor
 from contextlib import closing, contextmanager
 from dataclasses import replace
 from pathlib import Path
@@ -13,6 +14,7 @@ from types import SimpleNamespace
 
 import pytest
 
+from agent_py_agent.agent.common.json_io import write_json_file_atomic
 from agent_py_agent.agent.local_storage.tool_operations import (
     ToolOperationClaimRequest,
     ToolOperationCompletionRequest,
@@ -26,7 +28,9 @@ from agent_py_agent.agent.runtime_db import tool_result_blobs as blobs
 from agent_py_agent.agent.runtime_db.managed_operation_store import ManagedOperationStore
 from agent_py_agent.agent.runtime_db.recovery_guard import RuntimeDatabaseDeferred
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
+from agent_py_agent.agent.settings.config import load_config
 from agent_py_agent.agent.settings.defaults import default_config_int
+from agent_py_agent.agent.settings.live_switches import live_config_write_scope
 from agent_py_agent.agent.tooling import tool_operation_coordinator as coordinator
 from agent_py_agent.agent.tooling.models import ToolHandlerOutcome
 from agent_py_agent.agent.tooling.tool_operation_coordinator import (
@@ -35,6 +39,11 @@ from agent_py_agent.agent.tooling.tool_operation_coordinator import (
     execute_tool_operation,
 )
 from agent_py_agent.agent.user_space.home_layout import home_paths
+from agent_py_agent.agent.user_space.owner_resolver import (
+    OwnerIdentity,
+    home_paths_with_owner,
+    resolve_owner_home,
+)
 from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
 
 
@@ -207,9 +216,7 @@ def test_maintain_runtime_history_lane_blob_sweep_is_nonblocking_for_writers(tmp
 
 @pytest.mark.parametrize("owner_parts", [("local", "main"), ("feishu", "ou_retention")])
 def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_path, monkeypatch, owner_parts):
-    from agent_py_agent.agent.settings.config import load_config
     from agent_py_agent.agent.settings.defaults import DEFAULT_LEGACY_SEGMENT_UNLINK_GRACE_DAYS
-    from agent_py_agent.agent.settings.live_switches import live_config_write_scope
 
     home = home_paths(tmp_path.joinpath("owners", *owner_parts))
     home.owner_home_dir.mkdir(parents=True)
@@ -228,6 +235,7 @@ def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_p
     def sweep(conn, owner_home, *, cursor, max_files, now, **options):
         assert not conn.in_transaction
         assert owner_home == home.owner_home_dir
+        assert callable(options.pop("unlink_guard"))
         observed.append((cursor, options))
         return cursor + 1, cursor % 2 == 1, 1, 0, 0
 
@@ -268,6 +276,62 @@ def test_runtime_blob_sweep_adopts_live_grace_and_defers_on_invalid_source(tmp_p
     assert observed[4:] == [(4, default), (5, default)]
     hr.maintain_runtime_history_lane(replace(request, config=None))
     assert observed[6:] == [(6, {}), (7, {})]
+
+
+@pytest.mark.parametrize("identity", [OwnerIdentity.local_main(), OwnerIdentity.provider_user("feishu", "ou_sweep")],
+                         ids=["tui", "feishu"])
+@pytest.mark.parametrize("publish_hold", [False, True], ids=["live-grace", "owner-hold"])
+def test_runtime_history_rechecks_policy_after_legacy_copy_proof(tmp_path, monkeypatch, identity, publish_hold):
+    day = 86400
+    base = home_paths(tmp_path / "isolated")
+    home = home_paths_with_owner(base, resolve_owner_home(base.root, identity))
+    home.owner_home_dir.mkdir(parents=True)
+    write_json_file_atomic(home.owner_retention_json, MemoryRetentionPolicy().to_dict())
+    config_path = tmp_path / "agent.yaml"
+    config_path.write_text("legacy_segment_unlink_grace_days: 7\n", encoding="utf-8")
+    config = load_config(config_path)
+    now = time.time()
+    blob = blobs.externalize_tool_result({"output": "已封存的结果"}, min_chars=1)[1]
+    assert blob is not None
+    original = _write_legacy_copy(home.owner_home_dir, blob, now - 10 * day)
+    for _ in range(100):
+        facts = blobs.compact_legacy_tool_result_blobs_slice(home.owner_home_dir, now=now - 8 * day)
+        assert "error" not in facts, facts
+        if facts["complete"]:
+            break
+    else:
+        pytest.fail("旧文件合包未完成")
+    assert blobs.read_packed(home.owner_home_dir, blob.digest) == blob.data
+    repo = RuntimeRepository(home.owner_home_dir / "runtime.db")
+    with repo.transaction() as conn:
+        conn.execute("INSERT INTO metadata(key,value) VALUES('history_retention_cursor:tool_result_blobs', ?)",
+                     (str(int(blob.digest[:2], 16)),))
+    request = StorageLaneRequest("runtime_history", home, now, {}, StorageLaneBudget(None, None, None),
+                                 False, False, None, None, config=config)
+
+    proved, published = threading.Event(), threading.Event()
+    read_row = blobs._read_row
+
+    def verify_before_publish(*args):
+        result = read_row(*args)
+        proved.set()
+        assert published.wait(5)
+        return result
+
+    monkeypatch.setattr(blobs, "_read_row", verify_before_publish)
+    with ThreadPoolExecutor(max_workers=1) as worker:
+        settled = worker.submit(hr.maintain_runtime_history_lane, request)
+        try:
+            assert proved.wait(5)
+            if publish_hold:
+                write_json_file_atomic(home.owner_retention_json, MemoryRetentionPolicy(legal_hold=True).to_dict())
+            else:
+                with live_config_write_scope((config_path,)):
+                    config_path.write_text("legacy_segment_unlink_grace_days: 30\n", encoding="utf-8")
+        finally:
+            published.set()
+        assert settled.result(timeout=5)["deleted_result_blobs"] == 0
+    assert original.read_bytes() == blobs.read_packed(home.owner_home_dir, blob.digest) == blob.data
 
 
 @pytest.mark.parametrize("invalid", ["-1", "false", "invalid", "[]", '""', "1.5"])
@@ -322,6 +386,11 @@ def test_concurrent_same_digest_reuse_during_sweep_unlink_never_loses_blob(tmp_p
     min_chars = default_config_int("tool_output_externalize_min_chars")
     payload_text = "same-digest-payload-" * (min_chars // 10 + 10)
     shared_payload = {"ok": True, "output": payload_text}
+    _, blob = blobs.externalize_tool_result(shared_payload)
+    assert blob is not None
+    old_stamp = time.time() - blobs.TOOL_RESULT_BLOB_GRACE_SECONDS - 100
+    blob_path = _write_legacy_copy(tmp_path, blob, old_stamp)
+    _pack_legacy_copies(tmp_path, blob)
 
     seed_settled = _claim_and_settle_same_payload(store, attempt_id, "op-seed", shared_payload)
     assert seed_settled.status == "succeeded"
@@ -331,11 +400,7 @@ def test_concurrent_same_digest_reuse_during_sweep_unlink_never_loses_blob(tmp_p
             "SELECT blob_ref FROM tool_operation_result_blobs WHERE operation_id = ?",
             ("op-seed",),
         ).fetchone()[0]
-    _, blob = blobs.externalize_tool_result(shared_payload)
-    assert blob is not None and blob.ref == blob_ref
-    old_stamp = time.time() - blobs.TOOL_RESULT_BLOB_GRACE_SECONDS - 100
-    blob_path = _write_legacy_copy(tmp_path, blob, old_stamp)
-    _pack_legacy_copies(tmp_path, blob)
+    assert blob.ref == blob_ref
     with repo.transaction() as cx:
         blobs.forget_tool_result_blobs(cx, ("op-seed",), now=old_stamp)
 

@@ -56,16 +56,16 @@ BIG = "大结果" * (LIMIT // 2)
 DAY = 86400
 
 
-def _chain(tmp_path):
-    repo = RuntimeRepository(tmp_path / "home" / "runtime.db")
-    chain = repo.record_run_creation(owner_id="owner-a", goal="s2-5", conversation_task_id="task-a",
+def _chain(tmp_path, *, owner_id="owner-a", owner_home="home"):
+    repo = RuntimeRepository(tmp_path / owner_home / "runtime.db")
+    chain = repo.record_run_creation(owner_id=owner_id, goal="s2-5", conversation_task_id="task-a",
                                      thread_id="thread-a", run_id="run-a", role="assistant")
     return repo, ManagedOperationStore(repo), str(chain["attempt_id"])
 
 
-def _request(store, attempt_id, operation_id, invoke):
+def _request(store, attempt_id, operation_id, invoke, *, owner_id="owner-a"):
     return ToolOperationExecutionRequest(
-        store=store, store_required=True, owner_id="owner-a", run_id="run-a", task_id="task-a",
+        store=store, store_required=True, owner_id=owner_id, run_id="run-a", task_id="task-a",
         operation_id=operation_id, tool_name="synthetic_write", args_hash="args-" + operation_id,
         idempotency_key="key-" + operation_id, idempotency_scope="operation", idempotency_namespace="ns",
         timeout_seconds=30, invoke=invoke, attempt_id=attempt_id)
@@ -328,6 +328,65 @@ def test_a_blob_that_cannot_be_written_falls_back_to_inline(tmp_path, monkeypatc
     assert _refs(repo) == ({}, {})
     record = store.get_tool_operation(owner_id="owner-a", run_id="run-a", operation_id="op-big")
     assert record.status == "succeeded" and record.result["output"] == BIG
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "providers/feishu/users/ou_packing"])
+@pytest.mark.parametrize("fault", ["missing", "corrupt_after_write"])
+def test_damaged_blob_index_preserves_definitive_tool_outcome(tmp_path, monkeypatch, caplog, owner_id, fault):
+    repo, store, attempt = _chain(tmp_path, owner_id=owner_id, owner_home=f"owners/{owner_id}")
+    seed = _request(store, attempt, "op-seed", _big, owner_id=owner_id)
+    assert execute_tool_operation(seed).ok
+    segment_dir = blobs.tool_result_blob_root(repo.db_path.parent) / "segments"
+    index = segment_dir / "index.sqlite3"
+    packed = {part.name: part.read_bytes() for part in segment_dir.glob("*.pack")}
+    assert packed
+    expected_error = "DamagedFrame"
+    if fault == "missing":
+        index.unlink()
+    else:
+        expected_error = "DatabaseError"
+
+        def corrupt_after_write(owner_home, blob):
+            blobs.write_tool_result_blob(owner_home, blob)
+            packed.update((part.name, part.read_bytes()) for part in segment_dir.glob("*.pack"))
+            index.write_bytes(b"invalid sqlite header")
+
+        monkeypatch.setattr(managed, "write_tool_result_blob", corrupt_after_write)
+
+    handler_calls = []
+    output = BIG + ":已完成"
+
+    def handle():
+        handler_calls.append("returned")
+        return ToolHandlerOutcome("synthetic_write", True, output, result_envelope={"proof": "effect-complete"},
+                                  handler_executed=True)
+
+    request = _request(store, attempt, "op-definitive", handle, owner_id=owner_id)
+    result = execute_tool_operation(request)
+    assert result.ok and result.handler_executed and result.output == output
+    with closing(sqlite3.connect(repo.db_path)) as conn:
+        row = conn.execute("SELECT status, outcome_json FROM tool_operations WHERE operation_id=?",
+                           (request.operation_id,)).fetchone()
+    assert row[0] == "SUCCEEDED"
+    outcome = json.loads(row[1])
+    assert outcome["result"]["output"] == output
+    assert outcome["result"]["result_envelope"]["proof"] == "effect-complete"
+    assert "externalized" not in outcome["result"] and outcome["unknown_reason"] == ""
+    assert "_inline_result" not in outcome
+    assert set(_refs(repo)[0]) == {"op-seed"}
+    assert {part.name: part.read_bytes() for part in segment_dir.glob("*.pack")} == packed
+    assert "TOOL_RESULT_BLOB_WRITE_FAILED" in caplog.text and f"error_type={expected_error}" in caplog.text
+    if fault == "missing":
+        assert not index.exists() and "工具结果索引缺失" in caplog.text
+    else:
+        assert index.read_bytes() == b"invalid sqlite header" and "SQLITE_NOTADB" in caplog.text
+
+    reader = ManagedOperationStore(RuntimeRepository(repo.db_path))
+    record = reader.get_tool_operation(owner_id=owner_id, run_id="run-a", operation_id=request.operation_id)
+    assert record.status == "succeeded" and record.result["output"] == output
+    replay = execute_tool_operation(_request(reader, attempt, request.operation_id, handle, owner_id=owner_id))
+    assert replay.ok and not replay.handler_executed and replay.output == output
+    assert handler_calls == ["returned"]
 
 
 def _settle_run(repo):

@@ -11,7 +11,8 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import closing, contextmanager
+from collections.abc import Callable
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any
@@ -287,19 +288,22 @@ def _referenced(conn, refs) -> set[str]:
 
 
 def _unlink_stale(home: Path, digest: str, cutoff: float, *,
-                  unlink_grace_seconds: float | None = None) -> tuple[bool, int, float | None]:
+                  unlink_grace_seconds: float | None = None, unlink_guard=None) -> tuple[bool, int, float | None]:
     """返回 (是否删掉, 释放字节, 宽限期内的 mtime)：mtime 仍在宽限期内（刚写入或刚被复用）时不删并带回该 mtime，
     已不在返回 (False, 0, None)，删掉返回 (True, 字节数, None)。"""
     return unlink_expired_legacy(home, digest, cutoff, cutoff + TOOL_RESULT_BLOB_GRACE_SECONDS,
-                                         unlink_grace_seconds=unlink_grace_seconds)
+                                 unlink_grace_seconds=unlink_grace_seconds, unlink_guard=unlink_guard)
 
 
 # LLM: 候选查询、分片目录枚举、分片跨进程锁下的引用复查与 lstat/unlink 均在 BEGIN IMMEDIATE 写锁之外执行；
 #   分片锁内绝不发起 BEGIN IMMEDIATE（只做只读 SELECT 复查，维持单一锁序），释放分片锁后再开亚毫秒级写事务更新
 #   或出队孤儿行（若调用方已在外部开启写事务，则保持原事务边界）。引用表缺失时一个都不删。游标=轮次*256+分片。
 # 函数用途: 回收一批无引用的过期 blob，返回 (游标, 待回收队列是否已清空, 检查数, 删除数, 释放字节)。
-def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_files: int,
-                            now: float, unlink_grace_seconds: float | None = None) -> tuple[int, bool, int, int, int]:
+def sweep_tool_result_blobs(
+    conn, owner_home: str | Path, *, cursor: int, max_files: int, now: float,
+    unlink_grace_seconds: float | None = None,
+    unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None,
+) -> tuple[int, bool, int, int, int]:
     validate_unlink_grace(unlink_grace_seconds)
     if not _ref_table_present(conn):
         return cursor, True, 0, 0, 0
@@ -333,7 +337,8 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
                     queue_deletes.append((ref,))
                     continue
                 removed, size, refreshed = _unlink_stale(home, digest, cutoff,
-                                                         unlink_grace_seconds=unlink_grace_seconds)
+                                                         unlink_grace_seconds=unlink_grace_seconds,
+                                                         unlink_guard=unlink_guard)
                 if refreshed is not None:
                     # 双轨审查 D-P1-4：宽限期内被复用刷新了 mtime（复用方可能还没提交引用）。入队时刻顺延到该 mtime，
                     #   让它离开队首，宽限期满后再判；不顺延就一直排在队首，占满每片额度，后面的孤儿与分片清扫都轮不到。
@@ -356,7 +361,8 @@ def sweep_tool_result_blobs(conn, owner_home: str | Path, *, cursor: int, max_fi
                         if "sha256:" + digest in live_refs:
                             continue
                         removed, size, _refreshed = _unlink_stale(home, digest, cutoff,
-                                                                 unlink_grace_seconds=unlink_grace_seconds)
+                                                                 unlink_grace_seconds=unlink_grace_seconds,
+                                                                 unlink_guard=unlink_guard)
                         deleted, released = deleted + removed, released + size
         cursor += 1
     if refreshed_updates or queue_deletes:
@@ -678,53 +684,72 @@ def _discover(home, db, shard, cursor, now, bucket, max_bytes, facts):
     return (shard + 1, {}) if done else (shard, cursor)
 
 
-def _unlink_verified_copy(home, row, source):
+def _unlink_verified_copy(home, row, source, unlink_guard=None):
     digest = row["sha256"]
     before = _stamp(os.fstat(source.fileno()))
     if hashlib.file_digest(source, "sha256").hexdigest() != digest:
         raise DamagedFrame("老正文摘要不符，保留原件")
     _read_row(home, row)
-    if os.name == "nt":
-        source.close()
-    _unlink_checked(home, legacy_parts(digest), before)
+    # 已有原生段时，旧文件后来才进入迁移；它仍须获得完整冷静期。
+    sealed_at = max(row["packed_at"], row["legacy_at"])
+    with unlink_guard(sealed_at) if unlink_guard is not None else nullcontext(True) as allowed:
+        if not allowed:
+            return None
+        if os.name == "nt":
+            source.close()
+        _unlink_checked(home, legacy_parts(digest), before)
     return before[2]
 
 
-def _remove_due(home, row):
+def _remove_due(home, db, row, unlink_guard):
     with _locked_source(home, row["sha256"]) as source, _try_file_lock(home, (*SEGMENTS, "writer.lock"), _WriterBusy):
-        _unlink_verified_copy(home, row, source)
+        current = db.execute(
+            "SELECT b.* FROM blobs b JOIN segments s USING(segment) WHERE b.sha256=? AND s.retiring=0",
+            (row["sha256"],),
+        ).fetchone()
+        if current != row:
+            return False
+        if _unlink_verified_copy(home, row, source, unlink_guard) is None:
+            return False
+        with db:
+            db.execute("UPDATE blobs SET legacy_at=NULL WHERE sha256=?", (row["sha256"],))
+        return True
 
 
-def _expire(home, db, cursor, cutoff, facts):
+def _expire(home, db, cursor, cutoff, facts, unlink_guard):
     # 删除改变目录枚举偏移。发现阶段只追加，删除阶段按已提交的稳定索引键推进。
-    row = db.execute("SELECT * FROM blobs WHERE legacy_at<=? AND (legacy_at,sha256)>(?,?) "
-                     "ORDER BY legacy_at,sha256 LIMIT 1", (cutoff, cursor.get("at", -1e100),
+    row = db.execute("SELECT * FROM blobs WHERE legacy_at<=? AND packed_at<=? AND (legacy_at,sha256)>(?,?) "
+                     "ORDER BY legacy_at,sha256 LIMIT 1", (cutoff, cutoff, cursor.get("at", -1e100),
                                                           cursor.get("digest", ""))).fetchone()
     if row is None:
         return None
     facts["scanned"] += 1
+    successor = {"at": row["legacy_at"], "digest": row["sha256"]}
     try:
-        _remove_due(home, row)
+        if _remove_due(home, db, row, unlink_guard):
+            facts["unlinked"] += 1
+        else:
+            facts["skipped"] += 1
     except _WriterBusy:
         raise
     except FileNotFoundError:
         # unlink 成功后、清除索引标记前断电，下一轮确认原件已消失即可收尾。
         if os.path.lexists(home.joinpath(*legacy_parts(row["sha256"]))):
             facts["skipped"] += 1
-            return {"at": row["legacy_at"], "digest": row["sha256"]}
+            return successor
+        with db:
+            db.execute("UPDATE blobs SET legacy_at=NULL WHERE sha256=? AND segment=? AND legacy_at=?",
+                       (row["sha256"], row["segment"], row["legacy_at"]))
     except _ERRORS:
         facts["skipped"] += 1
-        return {"at": row["legacy_at"], "digest": row["sha256"]}
-    else:
-        facts["unlinked"] += 1
-    with db:
-        db.execute("UPDATE blobs SET legacy_at=NULL WHERE sha256=?", (row["sha256"],))
-    return {"at": row["legacy_at"], "digest": row["sha256"]}
+    return successor
 
 
 def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int = 128, max_ms: int = 75,
                                           period: str = "day", max_bytes: int = MAX_BYTES,
-                                          unlink_grace_seconds: float = 7 * 86400, now: float | None = None) -> dict:
+                                          unlink_grace_seconds: float = 7 * 86400, now: float | None = None,
+                                          allow_unlink: bool = True,
+                                          unlink_guard: Callable[[float], AbstractContextManager[bool]] | None = None) -> dict:
     home = Path(owner_home)
     now = time.time() if now is None else float(now)
     bucket = cold_segment_bucket(period, now)
@@ -755,7 +780,8 @@ def compact_legacy_tool_result_blobs_slice(owner_home: Path, *, max_entries: int
                         if shard < 256:
                             shard, cursor = _discover(home, db, shard, cursor, now, bucket, max_bytes, facts)
                         else:
-                            cursor = _expire(home, db, cursor, now - unlink_grace_seconds, facts)
+                            cursor = (_expire(home, db, cursor, now - unlink_grace_seconds, facts, unlink_guard)
+                                      if allow_unlink else None)
                             if cursor is None:
                                 shard, cursor = 0, {}
                                 facts["complete"] = True
@@ -840,7 +866,7 @@ def validate_unlink_grace(seconds: float | None) -> None:
         raise ValueError("工具结果冷静期须为有限非负秒数")
 
 
-def unlink_expired_legacy(home, digest, cutoff, now, *, unlink_grace_seconds: float | None = None):
+def unlink_expired_legacy(home, digest, cutoff, now, *, unlink_grace_seconds: float | None = None, unlink_guard=None):
     validate_unlink_grace(unlink_grace_seconds)
     # 保留通道也必须遵守迁移冷静期。即使 runtime.db 无引用，尚未合包的旧正文仍可回滚。
     try:
@@ -857,11 +883,14 @@ def unlink_expired_legacy(home, digest, cutoff, now, *, unlink_grace_seconds: fl
                     if policy is None:
                         return False, 0, None
                     grace = policy["grace"]
-                row = db.execute("SELECT * FROM blobs WHERE sha256=? AND ? - legacy_at >= ?",
+                row = db.execute("SELECT b.* FROM blobs b JOIN segments s USING(segment) "
+                                 "WHERE b.sha256=? AND s.retiring=0 AND ? - MAX(b.packed_at,b.legacy_at) >= ?",
                                  (digest, now, grace)).fetchone()
                 if row is None:
                     return False, 0, None
-                size = _unlink_verified_copy(home, row, stream)
+                size = _unlink_verified_copy(home, row, stream, unlink_guard)
+                if size is None:
+                    return False, 0, None
                 with db:
                     db.execute("UPDATE blobs SET legacy_at=NULL WHERE sha256=?", (digest,))
                 return True, size, None

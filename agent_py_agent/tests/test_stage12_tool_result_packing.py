@@ -6,7 +6,8 @@ import os
 import sqlite3
 import time
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import closing
+from contextlib import closing, contextmanager
+from threading import Event
 
 import pytest
 
@@ -54,17 +55,93 @@ def legacy_batch():
     return items
 
 
-def cycle(home, now, grace):
+def cycle(home, now, grace, **options):
     totals = dict(packed=0, unlinked=0, skipped=0)
     for _ in range(4000):
         facts = blobs.compact_legacy_tool_result_blobs_slice(
-            home, max_entries=31, unlink_grace_seconds=grace, now=now)
+            home, max_entries=31, unlink_grace_seconds=grace, now=now, **options)
         assert facts["scanned"] <= 31
         for key in totals:
             totals[key] += facts[key]
         if facts["complete"]:
             return totals
     pytest.fail("迁移游标未完成一轮")
+
+
+@pytest.mark.parametrize("held_when_packed", [False, True])
+def test_legacy_pack_can_copy_while_hold_preserves_the_original(home, held_when_packed):
+    blob = body(197)[2]
+    path = legacy_path(home, blob)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(blob.data)
+    packed_at = time.time() - 8 * DAY
+    requests = []
+    held = held_when_packed
+
+    @contextmanager
+    def guard(sealed_at):
+        requests.append(sealed_at)
+        yield not held
+
+    first = cycle(home, packed_at, 0 if held_when_packed else 7 * DAY,
+                  allow_unlink=not held_when_packed, unlink_guard=guard)
+    assert first["packed"] == 1 and first["unlinked"] == 0
+    assert requests == []
+    held = True
+    assert cycle(home, packed_at + 8 * DAY, 7 * DAY, unlink_guard=guard)["unlinked"] == 0
+    assert requests == [packed_at]
+    assert path.read_bytes() == blobs.read_packed(home, blob.digest) == blob.data
+    held = False
+    assert cycle(home, packed_at + 8 * DAY, 7 * DAY, unlink_guard=guard)["unlinked"] == 1
+    assert not path.exists()
+
+
+def test_legacy_pack_uses_later_discovery_time_for_inflight_grace_change(home, monkeypatch):
+    blob = body(198)[2]
+    blobs.write_tool_result_blob(home, blob)
+    path = legacy_path(home, blob)
+    path.parent.mkdir(parents=True)
+    path.write_bytes(blob.data)
+    discovered_at = time.time() + 40 * DAY
+    assert cycle(home, discovered_at, 7 * DAY)["unlinked"] == 0
+    checked, published = Event(), Event()
+    now = discovered_at + 8 * DAY
+    live_grace = 7 * DAY
+    guard_active = False
+    unlinks = []
+    original_unlink = blobs._unlink_checked
+
+    @contextmanager
+    def guard(sealed_at):
+        nonlocal guard_active
+        assert sealed_at == discovered_at
+        checked.set()
+        assert published.wait(5)
+        guard_active = True
+        try:
+            yield now - sealed_at >= live_grace
+        finally:
+            guard_active = False
+
+    def observe_unlink(*args):
+        assert guard_active
+        unlinks.append(args)
+        return original_unlink(*args)
+
+    monkeypatch.setattr(blobs, "_unlink_checked", observe_unlink)
+    with ThreadPoolExecutor(max_workers=1) as pool:
+        pending = pool.submit(cycle, home, now, 7 * DAY, unlink_guard=guard)
+        try:
+            assert checked.wait(5)
+            live_grace = 30 * DAY
+        finally:
+            published.set()
+        assert pending.result(timeout=5)["unlinked"] == 0
+    assert path.read_bytes() == blobs.read_packed(home, blob.digest) == blob.data
+    assert unlinks == []
+    now = discovered_at + 30 * DAY
+    assert cycle(home, now, 30 * DAY, unlink_guard=guard)["unlinked"] == 1
+    assert len(unlinks) == 1 and not path.exists()
 
 
 @pytest.mark.parametrize("grace", [7 * DAY, 0])
@@ -252,18 +329,30 @@ def test_sweep_uses_live_legacy_grace(home, delete_day, live_grace):
             CREATE TABLE tool_operation_result_blob_orphans(blob_ref TEXT PRIMARY KEY,orphaned_at REAL);
         """)
 
-        def sweep(at, grace):
+        def sweep(at, grace, unlink_guard=None):
             with runtime:
                 runtime.execute("INSERT OR REPLACE INTO tool_operation_result_blob_orphans VALUES(?,?)",
                                 (queued.ref, old))
             return blobs.sweep_tool_result_blobs(runtime, home, cursor=int(scanned.digest[:2], 16),
-                                                 max_files=8, now=at, unlink_grace_seconds=grace)
+                                                 max_files=8, now=at, unlink_grace_seconds=grace,
+                                                 unlink_guard=unlink_guard)
 
         # 合包切片仍记着 7 天。孤儿队列与目录扫描在同一拍都必须使用调用方的实时值。
         for invalid in (-1, float("nan"), float("inf")):
             with pytest.raises(ValueError, match="有限非负"):
                 sweep(start + 8 * DAY, invalid)
         assert sweep(start + 8 * DAY, 30 * DAY)[3] == 0
+        assert all(legacy_path(home, blob).read_bytes() == blob.data for blob in (queued, scanned))
+        guard_calls = []
+
+        @contextmanager
+        def deny_unlink(sealed_at):
+            guard_calls.append(sealed_at)
+            yield False
+
+        # Both paths must recheck after selecting an already eligible original.
+        assert sweep(start + 8 * DAY, 7 * DAY, deny_unlink)[3] == 0
+        assert guard_calls == [start, start]
         assert all(legacy_path(home, blob).read_bytes() == blob.data for blob in (queued, scanned))
         if delete_day == 30:
             assert sweep(start + delete_day * DAY - 1, live_grace)[3] == 0

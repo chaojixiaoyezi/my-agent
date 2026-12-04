@@ -35,11 +35,12 @@ import sqlite3
 import stat
 import time
 import uuid
-from contextlib import nullcontext
+from contextlib import ExitStack
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import Any
 
+from ..common.log_redaction import redact_sensitive_text
 from ..common.strict_json import load_strict_json
 from ..contracts.effect_settlement import (
     SETTLEMENT_APPLIED,
@@ -1736,22 +1737,22 @@ def _settle_operation_via_repo(
     expected_holder = str(details.pop("_holder_id", "") or "")
     expected_generation = details.pop("_expected_generation", None)
     result_blob = details.pop("_result_blob", None)
+    inline_result = details.pop("_inline_result", None)
     owner_home = _owner_home(repo)
     # 效果后结算：断电丢失时行停在 EXECUTING，恢复按 UNKNOWN 收口，不需要逐次同步。
-    # P1-04 / R2-04：全局唯一锁序为 分片锁(_blob_shard_lock) -> 短写事务(BEGIN IMMEDIATE)；
-    # 先在事务外持分片锁确认/补写 blob，再进入短写事务，避免持 runtime.db 写锁等待清扫删文件。
+    # 在 runtime.db 写锁之外持段锁确认/补写正文，并保留段锁直到引用登记提交。
     committed = False
-    blob_scope = (
-        locked_tool_result_blob_commit(owner_home, result_blob)
-        if (result_blob is not None and owner_home is not None)
-        else nullcontext()
-    )
-    with (
-        blob_scope,
-        sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT),
-        repo._runtime_connection() as conn,
-        sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS),
-    ):
+    with ExitStack() as stack:
+        if result_blob is not None and owner_home is not None:
+            try:
+                stack.enter_context(locked_tool_result_blob_commit(owner_home, result_blob))
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                _log_blob_write_failure(operation_id, exc)
+                details["result"] = inline_result
+                result_blob = None
+        stack.enter_context(sqlite_commit_durability(SQLiteCommitDurability.POST_EFFECT))
+        conn = stack.enter_context(repo._runtime_connection())
+        stack.enter_context(sqlite_attempt_busy_timeout(conn, SETTLE_BUSY_TIMEOUT_MS))
         try:
             conn.execute("BEGIN IMMEDIATE")
             row = conn.execute(
@@ -1858,7 +1859,7 @@ def _settle_operation_via_repo(
                     raise ToolOperationStateError(
                         f"externalized result blob requires owner_home: {operation_id}"
                     )
-                # P1-04 / R2-04：分片锁与正文文件确认/补写已在开启 BEGIN IMMEDIATE 前完成，事务内只写引用行。
+                # 段锁与正文文件确认/补写已在开启 BEGIN IMMEDIATE 前完成，事务内只写引用行。
                 commit_tool_result_blob(
                     conn,
                     owner_home,
@@ -2024,6 +2025,16 @@ def _mark_unknown_single_transaction(
             raise
     return settled
 
+def _log_blob_write_failure(operation_id: str, exc: Exception) -> None:
+    reason = exc.strerror if isinstance(exc, OSError) and exc.strerror is not None else str(exc)
+    summary = " ".join(redact_sensitive_text(reason).splitlines())[:240]
+    logging.getLogger(__name__).warning(
+        "TOOL_RESULT_BLOB_WRITE_FAILED operation=%s error_type=%s storage_code=%s reason=%s "
+        "effect_outcome=handler_returned next_action=保留段文件并检查索引或磁盘；本次结果走原结算事务内联保存",
+        operation_id, type(exc).__name__, getattr(exc, "sqlite_errorname", None) or getattr(exc, "errno", None), summary,
+    )
+
+
 def _completion_payload(repo: Any, request: ToolOperationCompletionRequest) -> dict[str, Any]:
     """settle 前重建 outcome_json：保留 claim 元数据 + 写入终态结果。"""
     with repo._runtime_connection() as conn:
@@ -2045,10 +2056,10 @@ def _completion_payload(repo: Any, request: ToolOperationCompletionRequest) -> d
         if blob is not None:
             try:
                 write_tool_result_blob(owner_home, blob)
-            except OSError as exc:
-                logging.getLogger(__name__).warning("TOOL_RESULT_BLOB_WRITE_FAILED operation=%s error=%s",
-                                                    request.operation_id, type(exc).__name__)
+            except (OSError, ValueError, sqlite3.Error) as exc:
+                _log_blob_write_failure(request.operation_id, exc)
             else:
+                payload["_inline_result"] = result_data
                 result_data = slim
                 payload["_result_blob"] = blob
     payload.update(
