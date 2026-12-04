@@ -254,7 +254,7 @@ def test_gateway_admission_scope_is_reused_through_real_compact_retry(tmp_path, 
             return SimpleNamespace(runtime_status="context_overflow")
         return SimpleNamespace(runtime_status="done")
 
-    def compact(_context, _prompt, current, _params, _rows, *, observer=None):
+    def compact(_context, _prompt, current, _params, _rows, *, observer=None, made_progress: bool = False):
         project.rename(tmp_path / "retired")
         project.mkdir()
         return replace(current, compact_generation=current.compact_generation + 1)

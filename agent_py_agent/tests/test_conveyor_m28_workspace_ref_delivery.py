@@ -230,7 +230,7 @@ def test_gateway_workspace_survives_compact_and_carries_two_roots(tmp_path, monk
         seen.append(params)
         return SimpleNamespace(runtime_status="context_overflow" if len(seen) == 1 else "done")
 
-    def compact(_context, _prompt, current, _params, _rows, *, observer=None):
+    def compact(_context, _prompt, current, _params, _rows, *, observer=None, made_progress: bool = False):
         return replace(current, cwd=str(other), compact_generation=current.compact_generation + 1)
 
     monkeypatch.setattr(host, "run", run)
