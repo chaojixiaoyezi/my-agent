@@ -13,7 +13,9 @@ from dataclasses import dataclass
 from pathlib import Path
 from urllib.parse import quote
 
+from ..common.fast_dataclass import fast_replace
 from ..common.nofollow_fs import read_bytes_beneath
+from ..io.bounded_directory import directory_generation
 from .control_service import (
     _GatewayRequestRecord,
     _request_accepts_active_input,
@@ -24,6 +26,13 @@ from .control_service import (
 )
 from .paths import gateway_chunk_path
 from .progress_reader import _request_progress_source
+from .recovery_pending_index import projection_key
+from .request_active_index import (
+    active_request_shard,
+    read_active_frontiers,
+    read_active_shards,
+    status_scope_shards,
+)
 from .request_worker import _resolve_request_owner_from_config
 
 
@@ -49,7 +58,7 @@ def client_inflight_projection(
     max_chunk_scan_bytes: int = 1_048_576,
     max_cached_streams: int = 64,
 ) -> dict[str, object]:
-    """history 原鉴权与读取成功后调用；预算不足保守回放，不推进未知游标。"""
+    """history 原鉴权与读取成功后调用；覆盖不足时公开未知状态。"""
     result = _idle_projection()
     if not thread_id or not scope.user_id or not scope.channel or not scope.conversation_id:
         return result
@@ -59,10 +68,11 @@ def client_inflight_projection(
         config = agent.config
         home_root = getattr(getattr(agent, "home_paths", None), "root", None)
         expected_owner = _resolve_request_owner_from_config(config, _scope_request_payload(scope), home_root)
-        # 原控制选择器扫描单层请求文件；先限制该目录的资源，不遍历历史或归档。
-        processing_records, inbox_records, coverage = _read_request_window(paths, max_request_files, max_request_bytes)
+        processing_records, inbox_records, coverage = _read_owner_requests(
+            paths, expected_owner, (scope,), max_request_files, max_request_bytes,
+        )
         if coverage != "complete":
-            return result
+            result["in_flight_status"] = "unknown"
 
         def allowed(record):
             payload = record.payload
@@ -92,34 +102,37 @@ def client_inflight_projection(
         queued = [_request_id(record) for record in pending]
         result["queued_request_ids"] = list(dict.fromkeys(value for value in queued if value))
         # 多个前台回合是恢复冲突，不能凭最新时间戳臆造一个活动权威。
-        if len(active) <= 1:
+        if len(active) > 1:
+            result["in_flight_status"] = "unknown"
+        else:
             selected = active[0] if active else (pending[0] if pending else None)
             if selected is not None:
                 request_id = _request_id(selected)
-                if request_id:
-                    payload = selected.payload
-                    stopping = (payload.get("control_status") == "stopping"
-                                or payload.get("cancel_requested") is True)
-                    cursor = (_stream_cursor(gateway_chunk_path(paths, request_id),
-                                             max_scan_bytes=max_chunk_scan_bytes,
-                                             max_cached_streams=max_cached_streams,
-                                             paths=paths, request_id=request_id) if active else 0)
-                    result.update(
-                        active_request_id=request_id,
-                        in_flight_status="stopping" if stopping else ("processing" if active else "pending"),
-                        turn_phase=str(payload.get("turn_phase") or ("open" if active else "")),
-                        stream_cursor=cursor,
-                        progress_path=f"/progress/{quote(request_id, safe='')}?since={cursor}",
-                    )
+                if not request_id:
+                    return _idle_projection("unknown")
+                payload = selected.payload
+                stopping = (payload.get("control_status") == "stopping"
+                            or payload.get("cancel_requested") is True)
+                cursor = (_stream_cursor(gateway_chunk_path(paths, request_id),
+                                         max_scan_bytes=max_chunk_scan_bytes,
+                                         max_cached_streams=max_cached_streams,
+                                         paths=paths, request_id=request_id) if active else 0)
+                result.update(
+                    active_request_id=request_id,
+                    in_flight_status="stopping" if stopping else ("processing" if active else "pending"),
+                    turn_phase=str(payload.get("turn_phase") or ("open" if active else "")),
+                    stream_cursor=cursor,
+                    progress_path=f"/progress/{quote(request_id, safe='')}?since={cursor}",
+                )
         if server.paths is not paths or server.agent is not agent:
             raise ValueError("http_original_source_changed")
     except Exception:  # noqa: BLE001 附加信息失败不泄露路径、异常或破坏原历史。
-        return _idle_projection()
+        return _idle_projection("unknown")
     return result
 
 
-def _idle_projection() -> dict[str, object]:
-    return {"active_request_id": "", "in_flight_status": "idle", "turn_phase": "",
+def _idle_projection(status: str = "idle") -> dict[str, object]:
+    return {"active_request_id": "", "in_flight_status": status, "turn_phase": "",
             "stream_cursor": 0, "progress_path": "", "queued_request_ids": []}
 
 
@@ -134,16 +147,101 @@ def _live_window_requests(records, scope):
             and ("target_thread_ids" not in scope.metadata or _stop_request_owner_matches(record.payload, scope))]
 
 
-def _read_request_window(paths, max_files: int, max_bytes: int):
-    """一次读取有界热区快照；坏行或原子移出不计作完整覆盖。"""
+def _read_owner_requests(paths, owner, scopes, max_files: int, max_bytes: int):
     if max_files <= 0 or max_bytes <= 0:
         return [], [], "partial"
+    # 一页可包含同 owner 的多个绑定用户，旧记录仍按各自的原用户分片。
+    shards = tuple(dict.fromkeys(
+        shard for scope in scopes
+        for shard in (status_scope_shards(fast_replace(scope, resolved_owner=owner)) or ())
+    ))
+    if not shards:
+        return [], [], "partial"
+    folders = (paths.processing, paths.inbox)
+    source = tuple(directory_generation(folder) for folder in folders)
+    view = read_active_shards(paths.inbox, shards, limit=max_files)
+    if view.gap in {"STATUS_ACTIVE_INDEX_MISSING", "STATUS_ACTIVE_INDEX_REBUILDING"}:
+        return _read_request_window(paths, max_files, max_bytes)
+    if view.gap or len(view.names) > max_files:
+        return [], [], "partial"
+
+    try:
+        processing, pending, remaining, missing = _read_indexed_window(folders, view.names, max_bytes)
+    except (OSError, ValueError, RecursionError):
+        return [], [], "partial"
+
+    # 归属无法预先识别的原件也影响判空，但不能耗尽正常 owner 候选的读取预算。
+    anonymous_shards = ("unreadable:", "corrupt:")
+    anonymous_limit = max_files - len(view.names)
+    anonymous_view = read_active_shards(paths.inbox, anonymous_shards, limit=anonymous_limit)
+    anonymous = None
+    if (not anonymous_view.gap and anonymous_view.generation == view.generation
+            and len(anonymous_view.names) <= anonymous_limit):
+        try:
+            candidates = _read_indexed_window(folders, anonymous_view.names, remaining)
+            if not any(active_request_shard(record.payload) in anonymous_shards
+                       for records in candidates[:2] for record in records):
+                anonymous = candidates
+        except (OSError, ValueError, RecursionError):
+            pass
+        if anonymous is not None and not _frontier_matches(paths, anonymous_shards, anonymous_view):
+            anonymous = None
+
+    if not _frontier_matches(paths, shards, view):
+        return [], [], "partial"
+    after = tuple(directory_generation(folder) for folder in folders)
+    if any((left and left[:2]) != (right and right[:2]) for left, right in zip(source, after, strict=True)):
+        return [], [], "partial"
+    # 未找到的成员可能在点读间反复搬动，只有目录项未变化才能证明它已离开热区。
+    if missing and after != source:
+        return [], [], "partial"
+    if anonymous is None or (anonymous[3] and after != source):
+        return processing, pending, "partial"
+    anonymous_processing, anonymous_pending, _, _ = anonymous
+    return processing + anonymous_processing, pending + anonymous_pending, "complete"
+
+
+def _frontier_matches(paths, shards, view):
+    return read_active_frontiers(paths.inbox, shards) == (view.generation, view.committed)
+
+
+def _read_indexed_window(folders, names, remaining: int):
+    processing, pending = [], []
+    missing = False
+    for name in names:
+        projection_key(name)
+        if not name.endswith(".json"):
+            raise ValueError("invalid active request name")
+        # 请求可能在两个热目录之间搬动，必要时复读首个位置。
+        for folder, records in zip((*folders, folders[0]), (processing, pending, processing), strict=True):
+            record, remaining = _read_request_record(folder, name, remaining)
+            if record is not None:
+                records.append(record)
+                break
+        else:
+            missing = True
+    return processing, pending, remaining, missing
+
+
+def _read_request_record(folder, name: str, remaining: int):
+    raw = read_bytes_beneath(folder, (name,), max_bytes=remaining)
+    if raw is None:
+        return None, remaining
+    payload = json.loads(raw)
+    if not isinstance(payload, dict) or not payload:
+        raise ValueError("invalid gateway request snapshot")
+    return _GatewayRequestRecord(folder / name, payload), remaining - len(raw)
+
+
+def _read_request_window(paths, max_files: int, max_bytes: int):
+    """活动索引冷启动时，只有两份热目录在有界读取前后均稳定才有完整覆盖。"""
     count, remaining = 0, max_bytes
-    folders = []
-    complete = True
-    for folder in (paths.processing, paths.inbox):
+    folders = (paths.processing, paths.inbox)
+    before = tuple(directory_generation(folder) for folder in folders)
+    results = []
+    for folder in folders:
         records = []
-        folders.append(records)
+        results.append(records)
         try:
             entries = os.scandir(folder)
         except FileNotFoundError:
@@ -156,26 +254,15 @@ def _read_request_window(paths, max_files: int, max_bytes: int):
                 if not entry.name.endswith(".json"):
                     continue
                 try:
-                    info = entry.stat(follow_symlinks=False)
-                    if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
-                        complete = False
-                        continue
-                    if info.st_size > remaining:
-                        return [], [], "partial"
-                    remaining -= info.st_size
-                    raw = read_bytes_beneath(folder, (entry.name,), max_bytes=info.st_size)
-                    if raw is None:
-                        complete = False
-                        continue
-                    payload = json.loads(raw)
+                    record, remaining = _read_request_record(folder, entry.name, remaining)
                 except (OSError, ValueError, RecursionError):
-                    complete = False
-                    continue
-                if isinstance(payload, dict) and payload:
-                    records.append(_GatewayRequestRecord(folder / entry.name, payload))
-                else:
-                    complete = False
-    return *folders, "complete" if complete else "partial"
+                    return [], [], "partial"
+                if record is None:
+                    return [], [], "partial"
+                records.append(record)
+    if before != tuple(directory_generation(folder) for folder in folders):
+        return [], [], "partial"
+    return *results, "complete"
 
 
 def _request_id(record) -> str:
@@ -279,7 +366,11 @@ def client_inflight_index(
         config = agent.config
         home_root = getattr(getattr(agent, "home_paths", None), "root", None)
         expected_owner = _resolve_request_owner_from_config(config, _scope_request_payload(owner_scope), home_root)
-        processing, inbox, coverage = _read_request_window(paths, max_request_files, max_request_bytes)
+        if not entries:
+            return {}, "complete"
+        processing, inbox, coverage = _read_owner_requests(
+            paths, expected_owner, (scope for scope, _ in entries.values()), max_request_files, max_request_bytes,
+        )
         processing = [row for row in processing
                       if _resolve_request_owner_from_config(config, row.payload, home_root) == expected_owner]
         inbox = [row for row in inbox

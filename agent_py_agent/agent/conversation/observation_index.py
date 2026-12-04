@@ -12,8 +12,10 @@ import sqlite3
 import stat
 import threading
 import time
+from collections import OrderedDict
 from contextlib import ExitStack, contextmanager, nullcontext
 from pathlib import Path
+from weakref import WeakValueDictionary
 
 from ..common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_entry_trustworthy
 from ..common.json_io import check_io_deadline, locked_json_path
@@ -32,8 +34,64 @@ from ..runtime_db.recovery_guard import (
 )
 from .models import ObservationEvent
 
-_INSTALLED: set[tuple[str, int, int]] = set()
+# 安装提示按文件身份淘汰，路径锁仅在持有者或等待者存活时保留。
+_INSTALLED_MAX_ENTRIES_COUNT = 1024
+_INSTALLED: OrderedDict[tuple[str, int, int], None] = OrderedDict()
 _INSTALLED_LOCK = threading.Lock()
+_SCHEMA_LOCKS: WeakValueDictionary[str, threading.Lock] = WeakValueDictionary()
+
+
+@contextmanager
+def _schema_slot(path, blocking, deadline):
+    # 同一路径即使更换 inode，也不能在前一次安装结束前开启另一次安装。
+    key = str(path.absolute())
+    with _INSTALLED_LOCK:
+        lock = _SCHEMA_LOCKS.get(key)
+        if lock is None:
+            lock = _SCHEMA_LOCKS[key] = threading.Lock()
+    check_io_deadline(deadline)
+    if blocking and deadline is not None:
+        acquired = lock.acquire(timeout=min(threading.TIMEOUT_MAX, max(0, deadline - time.monotonic())))
+    else:
+        acquired = lock.acquire(blocking=blocking)
+    try:
+        check_io_deadline(deadline)
+        yield acquired
+    finally:
+        if acquired:
+            lock.release()
+
+
+def _bounded_seconds(blocking, deadline):
+    seconds = 5 if blocking else 0
+    if deadline is not None:
+        seconds = min(seconds, max(0, deadline - time.monotonic()))
+    return seconds
+
+
+def _schema_installed(key):
+    with _INSTALLED_LOCK:
+        if key not in _INSTALLED:
+            return False
+        _INSTALLED.move_to_end(key)
+        return True
+
+
+def _remember_schema(path, key):
+    current = _identity(path)
+    if current is None or current[:2] != key[1:]:
+        raise _ObservationReadSnapshotChanged("projection replaced during schema installation")
+    with _INSTALLED_LOCK:
+        _INSTALLED[key] = None
+        _INSTALLED.move_to_end(key)
+        if len(_INSTALLED) > _INSTALLED_MAX_ENTRIES_COUNT:
+            _INSTALLED.popitem(last=False)
+
+
+def _forget_schema(key):
+    with _INSTALLED_LOCK:
+        _INSTALLED.pop(key, None)
+
 # 单次同步确认追加日志的最大读取字节数
 _ACK_READ_BYTES = 65536
 # 单次目录增量扫描最多发现的观察文件条目数
@@ -244,18 +302,21 @@ class ObservationIndex:
     # LLM: ack 与 pending 同事务更新；全局及 thread 两种访问均有匹配的排序索引。
     # 函数用途: 初始化私有 WAL 数据库。
     def _open(self):
-        identity = _identity(self.path)
-        key = (str(self.path), *identity[:2])
         # S3-10h：工厂里的设置固定，BEGIN IMMEDIATE 在 _connection 的借用处执行，可在作用域里复用。只读快路的
         #   BEGIN、按期限的 busy_timeout 与 meta 探测在它的 prepare 里按次执行（S3-11b，见 _read_connection）。
+        identity = _identity(self.path)
         conn = connect_projection_sqlite(self.path, timeout=5, reusable=True)
         conn.row_factory = sqlite3.Row
         try:
             conn.execute("PRAGMA busy_timeout=5000")
             conn.execute("PRAGMA synchronous=FULL")
             conn.execute("PRAGMA cache_size=-1024")
-            with _INSTALLED_LOCK:
-                if key not in _INSTALLED or not identity[2]:
+            with _schema_slot(self.path, True, None):
+                current = _identity(self.path)
+                if current is None or identity is None or current[:2] != identity[:2]:
+                    raise _ObservationReadSnapshotChanged("projection replaced while opening for schema installation")
+                key = (str(self.path), *current[:2])
+                if not current[2] or not _schema_installed(key):
                     conn.execute("PRAGMA journal_mode=WAL")
                     conn.execute("CREATE TABLE IF NOT EXISTS meta (key TEXT PRIMARY KEY, value TEXT)")
                     conn.execute("CREATE TABLE IF NOT EXISTS acks (id TEXT PRIMARY KEY, at REAL NOT NULL)")
@@ -268,7 +329,7 @@ class ObservationIndex:
                     conn.execute("CREATE INDEX IF NOT EXISTS pending_wake ON pending(wake,status,due,id)")
                     conn.execute("CREATE INDEX IF NOT EXISTS source_work ON sources(complete,path)")
                     conn.commit()
-                    _INSTALLED.add(key)
+                    _remember_schema(self.path, key)
             return conn
         except BaseException as error:
             _close_failed_factory(conn, error)
@@ -279,25 +340,23 @@ class ObservationIndex:
     #   退回写路径、损坏意图下的推迟让给写路径、其它照旧上抛。按类区分开启方（观测、插话、用量各一个标签）。
     # 函数用途: 借出一条已安装投影的只读快照连接；不满足快路前提时给 None。
     @contextmanager
-    def _read_connection(self, *, blocking=True, deadline=None):
+    def _read_connection(self, *, blocking=True, deadline=None, confirm_schema=None):
         """已安装且 WAL 设施齐备或冷 WAL 静止时只读；返回 None 由调用方在退出后进入原写路径。"""
         check_io_deadline(deadline)
         for _attempt in range(3):
             check_io_deadline(deadline)
-            seconds = 5 if blocking else 0
-            if deadline is not None:
-                seconds = min(seconds, max(0, deadline - time.monotonic()))
             try:
                 identity = _identity(self.path)
             except ObservationIndexError:
                 yield None
                 return
             key = (str(self.path), *identity[:2]) if identity else None
-            with _INSTALLED_LOCK:
-                installed = key in _INSTALLED
-            if not installed or not identity[2]:
+            with _schema_slot(self.path, blocking, deadline) as acquired:
+                installed = acquired and _schema_installed(key)
+            if not acquired or not identity or not identity[2] or (not installed and confirm_schema is None):
                 yield None
                 return
+            seconds = _bounded_seconds(blocking, deadline)
             try:
                 wal_id = _identity(Path(str(self.path) + "-wal"))
                 shm_id = _identity(Path(str(self.path) + "-shm"))
@@ -334,13 +393,17 @@ class ObservationIndex:
                         conn.row_factory = sqlite3.Row
                         conn.execute("PRAGMA query_only=ON")
                         conn.execute("BEGIN")
-                        conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
-                        data_version = conn.execute("PRAGMA data_version").fetchone()[0]
-                        if not _cold_snapshot_intact(ro_conn=conn, expected_data_version=data_version):
-                            conn.rollback()
+                        if not installed and not confirm_schema(conn):
                             conn.close()
                             conn = None
-                            retry = not runtime_db_corruption_recovery_pending(self.path)
+                        else:
+                            conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+                            data_version = conn.execute("PRAGMA data_version").fetchone()[0]
+                            if not _cold_snapshot_intact(ro_conn=conn, expected_data_version=data_version):
+                                conn.rollback()
+                                conn.close()
+                                conn = None
+                                retry = not runtime_db_corruption_recovery_pending(self.path)
                     except BaseException:
                         if conn is not None:
                             conn.close()
@@ -355,8 +418,7 @@ class ObservationIndex:
                 except sqlite3.DatabaseError as exc:
                     if getattr(exc, "sqlite_errorcode", 0) & 255 not in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
                         raise
-                    with _INSTALLED_LOCK:
-                        _INSTALLED.discard(key)
+                    _forget_schema(key)
                     conn = None
                 if retry:
                     continue
@@ -415,11 +477,16 @@ class ObservationIndex:
                         _close_failed_factory(raw, error)
                         raise
 
+                schema_ready = False
+
                 def begin(conn):
+                    nonlocal schema_ready
                     conn.execute(f"PRAGMA busy_timeout={int(seconds * 1000)}")
                     conn.execute("PRAGMA query_only=ON")
                     conn.execute("BEGIN")
-                    conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
+                    schema_ready = installed or confirm_schema(conn)
+                    if schema_ready:
+                        conn.execute("SELECT 1 FROM meta LIMIT 1").fetchone()
                 try:
                     conn = stack.enter_context(scoped_connection(
                         self.path, True, connect, admission_wait_seconds=seconds,
@@ -430,6 +497,9 @@ class ObservationIndex:
                         retire_borrowed_connection(conn, ObservationIndexError("observation index replaced while borrowing"))
                         stack.close()
                         conn = None
+                    elif not schema_ready:
+                        stack.close()
+                        conn = None
                 except RuntimeDatabaseDeferred:
                     if not runtime_db_corruption_recovery_pending(self.path):
                         raise
@@ -438,8 +508,7 @@ class ObservationIndex:
                 except sqlite3.DatabaseError as exc:
                     code = getattr(exc, "sqlite_errorcode", 0) & 255
                     if code in (sqlite3.SQLITE_CORRUPT, sqlite3.SQLITE_NOTADB):
-                        with _INSTALLED_LOCK:
-                            _INSTALLED.discard(key)
+                        _forget_schema(key)
                         conn = None
                     elif code in (sqlite3.SQLITE_CANTOPEN, sqlite3.SQLITE_READONLY) and _attempt < 2:
                         continue
@@ -1046,6 +1115,14 @@ class ObservationIndex:
             raise ValueError("observation planning requires a page size in [1, 128]")
         return self._pending_result(limit, after=after, paging=True, deadline=deadline)
 
+    @staticmethod
+    def _planning_schema_ready(conn):
+        return conn.execute(
+            """SELECT COUNT(*) = 7 FROM sqlite_schema
+               WHERE (type='table' AND name IN ('meta','acks','sources','fragments','pending'))
+                  OR (type='index' AND name IN ('pending_wake','source_work'))"""
+        ).fetchone()[0]
+
     def _pending_result(self, limit, *, wake=None, thread_id=None, after=None, paging=False, deadline=None):
         work = {"bytes_read": 0, "bytes_written": 0, "json_decodes": 0}
         scope = (limit, wake, thread_id)
@@ -1058,6 +1135,8 @@ class ObservationIndex:
             fast_payload = None
             try:
                 options = {} if deadline is None else {"deadline": deadline}
+                if paging:
+                    options["confirm_schema"] = self._planning_schema_ready
                 with self._read_connection(blocking=False, **options) as conn:
                     if conn is not None and self._sources_current_readonly(conn, thread_id=thread_id):
                         probe = self._candidates(conn, 1, wake, thread_id)

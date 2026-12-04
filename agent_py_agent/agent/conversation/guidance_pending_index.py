@@ -9,7 +9,6 @@ import math
 import os
 import sqlite3
 import threading
-import time
 from contextlib import contextmanager
 from pathlib import Path
 
@@ -25,25 +24,26 @@ from ..runtime_errors import DataCorruptionError
 from ..user_space.home_indexes import is_sqlite_busy
 from .models import GuidanceEntry
 from .observation_index import (
-    _INSTALLED,
-    _INSTALLED_LOCK,
+    _INSTALLED as _INSTALLED,
+)
+from .observation_index import (
+    _INSTALLED_LOCK as _INSTALLED_LOCK,
+)
+from .observation_index import (
     ObservationIndex,
+    _bounded_seconds,
     _directory_stamp,
+    _forget_schema,
     _identity,
     _legacy_slice,
     _ObservationReadSnapshotChanged,
     _quiet_sources_settled,
     _reader,
+    _remember_schema,
+    _schema_installed,
+    _schema_slot,
 )
 from .store_guidance_records import _guidance_queue_entry_matches_receipt
-
-
-# 函数用途: 有界打开的 SQLite 忙等上限：阻塞 5 秒、非阻塞 0，且不超过调用方期限的剩余时间；容量准入沿用同一上限。
-def _bounded_seconds(blocking, deadline):
-    seconds = 5 if blocking else 0
-    if deadline is not None:
-        seconds = min(seconds, max(0, deadline - time.monotonic()))
-    return seconds
 
 
 # LLM: 无coverage字段的旧列表入口不能把未知退休状态当pending；重试推进同一持久游标。
@@ -74,7 +74,7 @@ class GuidancePendingIndex(ObservationIndex):
     def _connection(self, *, blocking=True, deadline=None):
         check_io_deadline(deadline)
         ensure_private_dir(self.path.parent)
-        with locked_json_path(self.path, blocking=blocking):
+        with locked_json_path(self.path, blocking=blocking, deadline_s=deadline if blocking else None):
             check_io_deadline(deadline)
             if not self.path.exists():
                 fd = os.open(self.path, os.O_WRONLY | os.O_CREAT | os.O_EXCL | getattr(os, 'O_NOFOLLOW', 0), 0o600)
@@ -121,15 +121,21 @@ class GuidancePendingIndex(ObservationIndex):
     #   generation 每次借用都复核，安装仍由 _INSTALLED 只做一次。结构错误由 scoped_connection 与工厂里的一样恢复重试。
     # 函数用途: 为本次借用设置忙等上限并核对、必要时安装 WAL 投影表结构。首次安装时一次性删掉旧版本遗留的缺失来源 'null' 行。
     def _prepare_bounded(self, conn, blocking, deadline):
-        seconds = _bounded_seconds(blocking, deadline)
-        identity = _identity(self.path)
-        key = (str(self.path), *identity[:2])
-        conn.execute(f'PRAGMA busy_timeout={int(seconds * 1000)}')
-        conn.execute('PRAGMA synchronous=FULL')
-        with _INSTALLED_LOCK:
-            if key in _INSTALLED and identity[2] and self._get(conn, 'generation', '') != 'guidance_pending.v1':
-                _INSTALLED.discard(key)
-            if key not in _INSTALLED or not identity[2]:
+        with _schema_slot(self.path, blocking, deadline) as acquired:
+            if not acquired:
+                raise BlockingIOError('guidance projection schema is busy')
+            seconds = _bounded_seconds(blocking, deadline)
+            identity = _identity(self.path)
+            if identity is None:
+                raise _ObservationReadSnapshotChanged("projection disappeared before schema installation")
+            key = (str(self.path), *identity[:2])
+            conn.execute(f'PRAGMA busy_timeout={int(seconds * 1000)}')
+            conn.execute('PRAGMA synchronous=FULL')
+            installed = bool(identity[2]) and _schema_installed(key)
+            if installed and self._get(conn, 'generation', '') != 'guidance_pending.v1':
+                _forget_schema(key)
+                installed = False
+            if not installed:
                 conn.execute('PRAGMA journal_mode=WAL')
                 conn.execute('CREATE TABLE IF NOT EXISTS meta(key TEXT PRIMARY KEY,value TEXT)')
                 generation = self._get(conn, 'generation', '')
@@ -147,7 +153,7 @@ class GuidancePendingIndex(ObservationIndex):
                 conn.execute('CREATE TABLE IF NOT EXISTS errors(path TEXT,offset INTEGER,error TEXT,PRIMARY KEY(path,offset))')
                 conn.execute("DELETE FROM sources WHERE stamp='null'")
                 conn.commit()
-                _INSTALLED.add(key)
+                _remember_schema(self.path, key)
 
     # LLM: 内部无dedupe消息的正退休事实只追加；不能代替幂等回执的provider确认。
     # 函数用途: 安装从日志恢复的精确送达事实并清理内部pending候选。
@@ -564,6 +570,13 @@ class GuidancePendingIndex(ObservationIndex):
                   for row in conn.execute('SELECT offset,error FROM errors WHERE path=? ORDER BY offset', (str(path),))]
         return rows, errors
 
+    @staticmethod
+    def _presence_schema_ready(conn):
+        return conn.execute(
+            """SELECT COUNT(*) = 6 FROM sqlite_schema
+               WHERE type='table' AND name IN ('meta','acks','entries','pending','sources','errors')"""
+        ).fetchone()[0]
+
     def pending_presence(self, target_type, target_id) -> bool | None:
         """无锁查看已覆盖的当前队列；库或已提交水位尚不可验证时保留未知。"""
         queue = self.storage.guidance_path(target_type, target_id)
@@ -585,7 +598,9 @@ class GuidancePendingIndex(ObservationIndex):
                 present = None
                 decided = False
                 try:
-                    with self._read_connection(blocking=False) as conn:
+                    with self._read_connection(
+                        blocking=False, confirm_schema=self._presence_schema_ready
+                    ) as conn:
                         if conn is None or not self._acks_current(conn):
                             return None
                         source = conn.execute('SELECT stamp,offset FROM sources WHERE path=?', (str(queue),)).fetchone()

@@ -93,7 +93,7 @@ WINDOWS = (
     ),
     _Window(
         kind="terminal_file",
-        read_attr="read_gateway_terminal_response_file",
+        read_attr="read_gateway_terminal_envelope_report",
         reader=lambda path, state: read_gateway_terminal_response_file_when_ready(
             path, state=state, request_id="req", context="gateway.test.terminal.read"
         ),
