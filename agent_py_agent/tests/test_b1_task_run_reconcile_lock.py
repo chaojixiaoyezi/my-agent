@@ -5,7 +5,7 @@
 每个候选每轮叠取 209 把 transition_guard 并重读 209 次关联（SQL 之前就约 317 ms），而代理树仍活跃的候选每轮都被
 树终态 CAS 拒绝（agent_tree_active，且已开 BEGIN IMMEDIATE），什么也没关。锁定：
 - 约 200 个关联目录、代理树未终态 → 一把目录锁都不取、不调 CAS，TaskRun 保持打开（改前取满 200 把）；
-- 代理树已终态 → 照旧按排序目录取全部锁、锁内重读、锁内 CAS（锁序 关联锁 → runtime.db 不变），各关一次；
+- 代理树已终态 → 锁外解析关联，按排序目录取全部锁，锁内核对文件代次并 CAS，各关一次；
 - 预检只会少关：树后来终态，下一轮照常关闭；
 - 锁前阶段关联被新建或被重新激活 → 锁内重读看见 → 保持打开；
 - 发现层与运行时收口边并发 → 恰好一次 task_run.closed。
@@ -26,6 +26,7 @@ from agent_py_agent.agent.conversation.store import ConversationStore
 from agent_py_agent.agent.conversation.store_tasks import TaskStore
 from agent_py_agent.agent.conversation.task_run_closeout import reconcile_task_run_closeout
 from agent_py_agent.agent.owner_wake_discovery import _reconcile_terminal_conversation_task_runs
+from agent_py_agent.agent.runtime_db import repository as runtime_repository
 from agent_py_agent.agent.runtime_db.repository import RuntimeRepository
 
 # 模拟真机工作区规模（209 个）的关联目录个数。
@@ -45,8 +46,8 @@ def guards(monkeypatch):
     entered: list[Path] = []
 
     @contextmanager
-    def tracked(self, task_id):
-        with original(self, task_id):
+    def tracked(self, task_id, *, blocking=True):
+        with original(self, task_id, blocking=blocking):
             held[threading.get_ident()] += 1
             entered.append(Path(self.storage.tasks_dir))
             try:
@@ -103,10 +104,10 @@ def _write_link(folder: Path, task_id: str, status: str) -> None:
     (folder / f"{task_id}.json").write_text(json.dumps({"task_id": task_id, "status": status}), encoding="utf-8")
 
 
-def _root_run(repo: RuntimeRepository, task_id: str, *, settle: bool = True) -> dict[str, str]:
+def _root_run(repo: RuntimeRepository, task_id: str, *, settle: bool = True, owner_id="local/main") -> dict[str, str]:
     """登记一次根执行轮；settle=True 时按主链收口为 done。"""
     created = repo.record_run_creation(
-        owner_id="local/main", goal="g", conversation_task_id=task_id, run_id=task_id, role="main",
+        owner_id=owner_id, goal="g", conversation_task_id=task_id, run_id=task_id, role="main",
     )
     if settle:
         repo.settle_agent_run(agent_run_id=created["agent_run_id"], status="done", attempt_id=created["attempt_id"])
@@ -169,9 +170,9 @@ def test_terminal_tree_still_closes_under_sorted_guards(home, guards, link, reas
 
     _reconcile_terminal_conversation_task_runs(recording, {"task-done": {link}} if link else {}, tuple(reversed(folders)))
 
-    # 锁内重读与 CAS 不变：按排序目录取全部锁，CAS 仍在锁内（锁序 关联锁 → runtime.db）。
+    # 树证明不持关联锁，写入前按排序目录尝试原任务锁。
     assert guards["entered"] == sorted(folders)
-    assert ("settle_task_run_if_agent_tree_terminal", True) in recording.calls
+    assert ("settle_task_run_if_agent_tree_terminal", False) in recording.calls
     row = _task_run(repo, created["task_run_id"])
     assert (row["status"], row["closed_at"] > 0) == ("done", True)
     [closed] = _closed_events(repo, created["task_run_id"])
@@ -220,7 +221,7 @@ def test_terminal_link_reactivated_before_witness_keeps_task_run_open(home, guar
     folders = _link_dirs(home, 3)
     _write_link(folders[0], "task-again", "completed")
 
-    # 扫描看到 completed 之后、锁内重读之前，关联被重新绑定为 active。
+    # 扫描看到 completed 之后、规范快照读取之前，关联被重新绑定为 active。
     def rebind(*_args, **_kwargs):
         _write_link(folders[0], "task-again", "active")
 
@@ -228,9 +229,153 @@ def test_terminal_link_reactivated_before_witness_keeps_task_run_open(home, guar
 
     _reconcile_terminal_conversation_task_runs(recording, {"task-again": {"completed"}}, folders)
 
-    assert len(guards["entered"]) == len(folders)
+    assert guards["entered"] == []
     assert "settle_task_run_if_agent_tree_terminal" not in [name for name, _held in recording.calls]
     assert _task_run(repo, created["task_run_id"])["closed_at"] == 0
+
+
+def test_slow_link_read_leaves_transition_available_and_bind_preserves_terminal(home, guards, monkeypatch):
+    repo = RuntimeRepository(home / "runtime.db")
+    store = ConversationStore(_link_dirs(home, 1)[0].parent)
+    thread = store.threads.get_or_create({"canonical_user_id": "contended", "now": 10.0})
+    task_id = "task-contended"
+    store.tasks.bind({"task_id": task_id, "thread_id": thread.thread_id, "now": 20.0})
+    store.tasks.update_status({"task_id": task_id, "status": "completed", "now": 30.0})
+    created = _root_run(repo, task_id)
+    read_started = threading.Event()
+    allow_read = threading.Event()
+    bind_finished = threading.Event()
+    original = TaskStore.load
+
+    def slow_load(self, selected):
+        if selected == task_id and threading.current_thread() is discovery:
+            read_started.set()
+            assert allow_read.wait(10)
+        return original(self, selected)
+
+    def bind_again():
+        with store.tasks.transition_guard(task_id):
+            store.tasks.bind({"task_id": task_id, "thread_id": thread.thread_id, "status": "active",
+                              "goal": "迟到绑定", "now": 40.0})
+        bind_finished.set()
+
+    monkeypatch.setattr(TaskStore, "load", slow_load)
+    discovery = threading.Thread(
+        target=_reconcile_terminal_conversation_task_runs,
+        args=(repo, {task_id: {"completed"}}, (store.storage.tasks_dir,)),
+    )
+    binder = threading.Thread(target=bind_again)
+    discovery.start()
+    try:
+        assert read_started.wait(10)
+        binder.start()
+        assert bind_finished.wait(3)
+    finally:
+        allow_read.set()
+        discovery.join(timeout=10)
+        if binder.ident is not None:
+            binder.join(timeout=10)
+    assert not discovery.is_alive() and not binder.is_alive()
+    link = store.tasks.load(task_id)
+    assert (link.task_id, link.thread_id, link.status) == (task_id, thread.thread_id, "completed")
+    assert _task_run(repo, created["task_run_id"])["closed_at"] == 0
+
+    _reconcile_terminal_conversation_task_runs(repo, {task_id: {"completed"}}, (store.storage.tasks_dir,))
+    assert _task_run(repo, created["task_run_id"])["closed_at"] > 0
+    assert len(_closed_events(repo, created["task_run_id"])) == 1
+
+
+@pytest.mark.parametrize("replacement", [{"task_id": "task-swap", "status": "active"},
+                                          {"task_id": "foreign-task", "status": "completed"}])
+def test_link_generation_change_before_guard_does_not_close(home, monkeypatch, replacement):
+    repo = RuntimeRepository(home / "runtime.db")
+    created = _root_run(repo, "task-swap")
+    folder, = _link_dirs(home, 1)
+    _write_link(folder, "task-swap", "completed")
+    original = TaskStore.transition_guard
+
+    def replace_before_guard(store, task_id, *, blocking=True):
+        uncommitted = folder / "other-generation.json"
+        uncommitted.write_text(json.dumps(replacement), encoding="utf-8")
+        uncommitted.replace(folder / f"{task_id}.json")
+        return original(store, task_id, blocking=blocking)
+
+    monkeypatch.setattr(TaskStore, "transition_guard", replace_before_guard)
+    _reconcile_terminal_conversation_task_runs(repo, {"task-swap": {"completed"}}, (folder,))
+    assert _task_run(repo, created["task_run_id"])["closed_at"] == 0
+    assert _closed_events(repo, created["task_run_id"]) == []
+
+
+@pytest.mark.parametrize("owner_id", ["local/main", "feishu/user/ou-contended"])
+def test_tree_proof_and_contended_task_guard_do_not_block_each_other(home, guards, monkeypatch, owner_id):
+    repo = RuntimeRepository(home / "runtime.db")
+    task_id = "task-proof"
+    created = _root_run(repo, task_id, owner_id=owner_id)
+    folder, = _link_dirs(home, 1)
+    _write_link(folder, task_id, "completed")
+    store = ConversationStore(folder.parent, initialize=False)
+    proof_started = threading.Event()
+    allow_proof = threading.Event()
+    discovery_finished = threading.Event()
+    original = runtime_repository._task_tree_has_unsettled_effects
+
+    def pause_tree_proof(conn, task_run_id):
+        if conn.in_transaction and threading.current_thread() is discovery:
+            proof_started.set()
+            assert allow_proof.wait(10)
+        return original(conn, task_run_id)
+
+    recording = _RecordingRepo(repo, guards)
+
+    def reconcile():
+        _reconcile_terminal_conversation_task_runs(recording, {task_id: {"completed"}}, (folder,))
+        discovery_finished.set()
+
+    monkeypatch.setattr(runtime_repository, "_task_tree_has_unsettled_effects", pause_tree_proof)
+    discovery = threading.Thread(target=reconcile)
+    discovery.start()
+    try:
+        assert proof_started.wait(10)
+        assert guards["held"][discovery.ident] == 0
+        with store.tasks.transition_guard(task_id):
+            allow_proof.set()
+            assert discovery_finished.wait(3)
+    finally:
+        allow_proof.set()
+        discovery.join(timeout=10)
+    assert not discovery.is_alive()
+    assert recording.results == [{"settled": False, "reason": "task_run_commit_guard_unavailable"}]
+    assert _task_run(repo, created["task_run_id"])["closed_at"] == 0
+    assert repo.get_task(task_id)["owner_id"] == owner_id
+    assert store.tasks.load(task_id).status == "completed"
+    assert _closed_events(repo, created["task_run_id"]) == []
+
+    _reconcile_terminal_conversation_task_runs(recording, {task_id: {"completed"}}, (folder,))
+    assert _task_run(repo, created["task_run_id"])["closed_at"] > 0
+    assert len(_closed_events(repo, created["task_run_id"])) == 1
+
+
+def test_existing_sqlite_writer_defers_without_acquiring_task_guard(home, guards):
+    repo = RuntimeRepository(home / "runtime.db")
+    task_id = "task-db-writer"
+    created = _root_run(repo, task_id)
+    folder, = _link_dirs(home, 1)
+    _write_link(folder, task_id, "completed")
+    recording = _RecordingRepo(repo, guards)
+    discovery = threading.Thread(target=_reconcile_terminal_conversation_task_runs,
+                                 args=(recording, {task_id: {"completed"}}, (folder,)))
+    with repo.transaction() as conn:
+        conn.execute("BEGIN IMMEDIATE")
+        discovery.start()
+        discovery.join(timeout=3)
+        finished_while_busy = not discovery.is_alive()
+    discovery.join(timeout=10)
+
+    assert finished_while_busy
+    assert guards["entered"] == []
+    assert recording.results == [{"settled": False, "reason": "task_run_writer_busy"}]
+    assert _task_run(repo, created["task_run_id"])["closed_at"] == 0
+    assert _closed_events(repo, created["task_run_id"]) == []
 
 
 def test_discovery_and_runtime_edge_settle_exactly_once(home, guards):

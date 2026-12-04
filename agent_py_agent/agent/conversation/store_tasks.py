@@ -731,12 +731,12 @@ class TaskStore:
 
     # LLM: store_tasks 的持久化合同：返回停止、引导和完成共用的精确任务锁，不在此执行状态变更；修改须同步本领域调用方与存储回归。
     # 函数用途: 返回停止、引导和完成共用的精确任务锁，不在此执行状态变更。
-    def transition_guard(self, task_id: str):
+    def transition_guard(self, task_id: str, *, blocking: bool = True):
         """Return the cross-process lock shared by steer, stop, and completion."""
         normalized = safe_file_stem(str(task_id or ""))
         if not normalized:
             raise ValueError("task_id is required")
-        return locked_file_transition(self.storage.tasks_dir / f".{normalized}.transition")
+        return locked_file_transition(self.storage.tasks_dir / f".{normalized}.transition", blocking=blocking)
 
     # LLM: store_tasks 的持久化合同：按线程、种类和名称持有原命名锁，串行同名任务创建及重启；修改须同步本领域调用方与存储回归。
     # 函数用途: 按线程、种类和名称持有原命名锁，串行同名任务创建及重启。

@@ -34,8 +34,8 @@ import socket
 import sqlite3
 import time
 import uuid
-from collections.abc import Iterator
-from contextlib import closing, contextmanager
+from collections.abc import Callable, Iterator
+from contextlib import AbstractContextManager, closing, contextmanager, nullcontext
 from contextvars import ContextVar
 from pathlib import Path
 from typing import Any, TypedDict
@@ -2030,15 +2030,19 @@ class RuntimeRepository(
         任务续跑分裂出 taskrun 双份，挂载闸被绕过）。无权威记录 → None。
         """
         with self._runtime_connection() as conn:
-            # 一元 + 让 parent 空值只作过滤：根 run 占多数，走 parent 索引会扫全表。
-            return conn.execute(
-                "SELECT ar.* FROM agent_runs ar "
-                "JOIN task_runs tr ON tr.task_run_id = ar.task_run_id "
-                "JOIN tasks t ON t.task_id = tr.task_id "
-                "WHERE t.task_id = ? AND ar.role = 'main' AND +ar.parent_agent_run_id = '' "
-                "ORDER BY ar.created_at DESC LIMIT 1",
-                (task_id,),
-            ).fetchone()
+            return self._main_agent_run_for_task_conn(conn, task_id)
+
+    @staticmethod
+    def _main_agent_run_for_task_conn(conn, task_id: str) -> sqlite3.Row | None:
+        # 一元 + 让 parent 空值只作过滤：根 run 占多数，走 parent 索引会扫全表。
+        return conn.execute(
+            "SELECT ar.* FROM agent_runs ar "
+            "JOIN task_runs tr ON tr.task_run_id = ar.task_run_id "
+            "JOIN tasks t ON t.task_id = tr.task_id "
+            "WHERE t.task_id = ? AND ar.role = 'main' AND +ar.parent_agent_run_id = '' "
+            "ORDER BY ar.created_at DESC LIMIT 1",
+            (task_id,),
+        ).fetchone()
 
     # LLM: 后台调度只能读取此结构化投影决定“保留事件但不自动挂载”；最终执行权
     # 仍由 create_attempt 的同源事务闸裁决，不能把本方法当作执行许可。
@@ -3995,13 +3999,25 @@ class RuntimeRepository(
         operator: str = "",
         reason: str = "",
         now: float | None = None,
+        try_commit_guard: Callable[[], AbstractContextManager[bool]] | None = None,
+        require_latest_terminal_main: bool = False,
     ) -> dict[str, object]:
+        """可选提交门只尝试取锁，核对外部事实，持锁到本次事务提交。"""
         selected_run = str(task_run_id or "").strip()
         if not selected_run:
             return {"settled": False, "reason": "missing_task_run"}
         now = time.time() if now is None else now
         with self.transaction() as conn:
-            conn.execute("BEGIN IMMEDIATE")
+            if try_commit_guard is None:
+                conn.execute("BEGIN IMMEDIATE")
+            else:
+                try:
+                    with sqlite_attempt_busy_timeout(conn, 0):
+                        conn.execute("BEGIN IMMEDIATE")
+                except sqlite3.OperationalError as error:
+                    if classify_sqlite_operational_error(error) != "bounded_backoff":
+                        raise
+                    return {"settled": False, "reason": "task_run_writer_busy"}
             task_run = conn.execute(
                 "SELECT task_id, closed_at FROM task_runs WHERE task_run_id = ?",
                 (selected_run,),
@@ -4013,6 +4029,10 @@ class RuntimeRepository(
                 return {"settled": False, "reason": "task_mismatch"}
             if float(task_run["closed_at"] or 0.0) > 0:
                 return {"settled": False, "reason": "already_terminal"}
+            if require_latest_terminal_main:
+                main = self._main_agent_run_for_task_conn(conn, recorded_task_id)
+                if main is None or main["status"] not in AGENT_RUN_TERMINAL_STATUSES:
+                    return {"settled": False, "reason": "latest_main_not_terminal"}
             agents = conn.execute(
                 "SELECT ar.agent_run_id, ar.parent_agent_run_id, ar.status, aa.status AS attempt_status "
                 "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id = ar.current_attempt_id "
@@ -4032,31 +4052,37 @@ class RuntimeRepository(
             if len(roots) != 1:
                 return {"settled": False, "reason": "invalid_agent_tree"}
             root_status = str(roots[0]["status"] or "")
-            cur = conn.execute(
-                "UPDATE task_runs SET status = ?, closed_at = ?, updated_at = ? "
-                "WHERE task_run_id = ? AND closed_at = 0",
-                (root_status, now, now, selected_run),
-            )
-            if cur.rowcount == 0:
-                return {"settled": False, "reason": "already_terminal"}
-            self._append_event_conn(
-                conn,
-                event_type="task_run.closed",
-                attempt_id="",
-                agent_run_id="",
-                task_run_id=selected_run,
-                payload={
-                    "status": root_status,
-                    "task_id": recorded_task_id,
-                    "operator": str(operator or ""),
-                    "reason": str(reason or ""),
-                    "root_agent_run_id": str(roots[0]["agent_run_id"] or ""),
-                    "agent_run_count": len(agents),
-                    # 结构化证据：靠“attempt 终态且无执行锁”而不是 run 终态被算作结束的子 run。
-                    "quiescent_agent_run_count": len(quiescent),
-                    "quiescent_agent_run_ids": list(quiescent),
-                },
-            )
+            with (nullcontext(True) if try_commit_guard is None else try_commit_guard()) as verified:
+                if not verified:
+                    conn.rollback()
+                    return {"settled": False, "reason": "task_run_commit_guard_unavailable"}
+                cur = conn.execute(
+                    "UPDATE task_runs SET status = ?, closed_at = ?, updated_at = ? "
+                    "WHERE task_run_id = ? AND closed_at = 0",
+                    (root_status, now, now, selected_run),
+                )
+                if cur.rowcount == 0:
+                    return {"settled": False, "reason": "already_terminal"}
+                self._append_event_conn(
+                    conn,
+                    event_type="task_run.closed",
+                    attempt_id="",
+                    agent_run_id="",
+                    task_run_id=selected_run,
+                    payload={
+                        "status": root_status,
+                        "task_id": recorded_task_id,
+                        "operator": str(operator or ""),
+                        "reason": str(reason or ""),
+                        "root_agent_run_id": str(roots[0]["agent_run_id"] or ""),
+                        "agent_run_count": len(agents),
+                        # 结构化证据：靠“attempt 终态且无执行锁”而不是 run 终态被算作结束的子 run。
+                        "quiescent_agent_run_count": len(quiescent),
+                        "quiescent_agent_run_ids": list(quiescent),
+                    },
+                )
+                if try_commit_guard is not None:
+                    conn.commit()
         return {"settled": True, "closed_at": now, "status": root_status}
 
     # ------------------------------------------- R1-03 收口矩阵 + 孤儿兜底

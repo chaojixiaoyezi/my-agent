@@ -2514,7 +2514,8 @@ def unfinished_task_ids(
 #   unreadable or unknown link states, and unknown/active trees, stay open. Side effect: may write task_run.closed.
 #   B1 (2026-12-01): before taking any guard, the read-only preview_task_run_agent_tree (the settle's own tree predicates)
 #   skips candidates the CAS would refuse right now, so an active tree no longer stacks one guard per link dir plus a
-#   re-read of every dir each cycle; a skip never authorizes a close, and the guarded re-read and CAS are unchanged.
+#   re-read of every dir each cycle. The typed link read and the authoritative SQL tree proof both precede acquisition
+#   of any link guard. The writer can only try those guards, then checks that the link generations still match.
 #   Change together with test_task_run_close_without_conversation_task.py, test_owner_wake_discovery_task_run_no_link.py and
 #   test_b1_task_run_reconcile_lock.py.
 # 函数用途: 网关启动或周期发现时补齐“会话链接已结束（或根本没有会话任务）、代理树也已结束，但执行总账未关”的崩溃窗口。
@@ -2525,6 +2526,8 @@ def _reconcile_terminal_conversation_task_runs(
     *,
     link_scans: tuple[_DirectoryProjection, ...] = (),
 ) -> None:
+    if link_dirs is None:
+        return
     try:
         open_runs = repo.next_open_task_runs_reconcile_page()
     except Exception:  # noqa: BLE001 恢复投影失败不能阻断 owner 发现
@@ -2543,30 +2546,69 @@ def _reconcile_terminal_conversation_task_runs(
         try:
             from .conversation.store import ConversationStore
 
-            if link_dirs is None:
-                continue
             # 锁外只读预检代理树：树终态 CAS 此刻必拒的候选不取任何关联目录锁，下一轮再看。
-            if not repo.preview_task_run_agent_tree(task_run_id=str(task_run["task_run_id"] or ""))["eligible"]:
+            task_run_id = str(task_run["task_run_id"] or "")
+            if not repo.preview_task_run_agent_tree(task_run_id=task_run_id)["eligible"]:
                 continue
-            with ExitStack() as stack:
-                for directory in sorted(set(link_dirs)):
-                    store = ConversationStore(directory.parent, initialize=False)
-                    stack.enter_context(store.tasks.transition_guard(task_id))
-                # 扫描状态只作候选；锁内重新读取每个规范关联文件，不复用旧状态授权。
-                current_statuses = set()
-                for directory in link_dirs:
-                    selected_store = ConversationStore(directory.parent, initialize=False)
-                    path = selected_store.storage.task_path(task_id)
-                    link = selected_store.tasks.load(task_id) if path.exists() or path.is_symlink() else None
-                    if link is not None:
-                        current_statuses.add(str(link.status))
-                reason = _task_run_reconcile_reason(repo, task_id, current_statuses, link_dirs)
-                if reason:
-                    repo.settle_task_run_if_agent_tree_terminal(
-                        task_run_id=str(task_run["task_run_id"] or ""), task_id=task_id,
-                        operator="wake-discovery-task-run-reconcile", reason=reason)
+            # 完整解析和身份核验可慢。锁内只比较同一文件代次，避免使用旧状态为新关联收口。
+            stores = [ConversationStore(directory.parent, initialize=False) for directory in sorted(set(link_dirs))]
+            snapshot = _task_run_link_snapshot(stores, task_id)
+            if snapshot is None:
+                continue
+            current_statuses, generations = snapshot
+            reason = _task_run_reconcile_reason(repo, task_id, current_statuses, link_dirs)
+            if not reason:
+                continue
+            repo.settle_task_run_if_agent_tree_terminal(
+                task_run_id=task_run_id, task_id=task_id,
+                operator="wake-discovery-task-run-reconcile", reason=reason,
+                try_commit_guard=lambda: _task_run_link_commit_guard(stores, task_id, generations),
+                require_latest_terminal_main=not current_statuses,
+            )
         except Exception:  # noqa: BLE001 单条坏账不影响其它 owner 任务发现
             continue
+
+
+def _task_run_link_generation(path: Path) -> tuple[int, ...]:
+    """区分真正缺失、原关联文件及其原子替换，并核对现有符号链接的目标。"""
+    try:
+        entry = path.lstat()
+    except FileNotFoundError:
+        return ()
+    generation = _directory_metadata(entry)
+    if S_ISLNK(entry.st_mode):
+        generation += _directory_metadata(path.stat())
+    return generation
+
+
+def _task_run_link_snapshot(stores, task_id: str):
+    """锁外完成规范关联解析。读期间换代或关联存在但无法读出时放弃本次补关。"""
+    statuses: set[str] = set()
+    generations = []
+    for store in stores:
+        path = store.storage.task_path(task_id)
+        generation = _task_run_link_generation(path)
+        if generation:
+            link = store.tasks.load(task_id)
+            if link is None or _task_run_link_generation(path) != generation:
+                return None
+            statuses.add(str(link.status))
+        generations.append((path, generation))
+    return statuses, generations
+
+
+@contextmanager
+def _task_run_link_commit_guard(stores, task_id: str, generations) -> Iterator[bool]:
+    """SQLite 已持写事务，只尝试原任务锁，避免与先取任务锁的运行时互等。"""
+    with ExitStack() as stack:
+        try:
+            for store in stores:
+                stack.enter_context(store.tasks.transition_guard(task_id, blocking=False))
+        except BlockingIOError:
+            stack.close()
+            yield False
+            return
+        yield all(_task_run_link_generation(path) == generation for path, generation in generations)
 
 
 # LLM: 发现与补关共用关联状态投影；配置目录不可见时保留默认关联，只禁止按无关联补关。
