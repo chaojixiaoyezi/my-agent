@@ -11,10 +11,11 @@ import secrets
 import sqlite3
 from contextlib import ExitStack, contextmanager, nullcontext
 from dataclasses import asdict, dataclass, field, replace
-from functools import lru_cache
+from functools import lru_cache, partial
 from pathlib import Path
 from threading import Lock, RLock
-from weakref import WeakSet
+from types import SimpleNamespace
+from weakref import WeakSet, ref
 
 from ..common.cancellation import ToolCancelled
 from ..common.opaque_id import is_opaque_id
@@ -106,9 +107,39 @@ class _NativeOwnerAuthorization:
     verify: object = field(repr=False)
     channel: str = ''
     queue_attestor: object = field(default=None, repr=False)
+    request_ports: object = field(default=None, repr=False)
 
     def __call__(self, action, facts):
         return self.verify(action, facts)
+
+
+@dataclass(frozen=True)
+class _NativeBusinessRequestPorts:
+    business_session_list: object
+    business_session_space: object
+    business_session_submit: object
+    business_native_admin: object
+
+
+class _NativeBusinessRequestHost:
+    """请求端口只随当前授权生存，其他端口沿用原 owner 宿主。"""
+
+    def __init__(self, shared, ports):
+        object.__setattr__(self, '_shared', shared)
+        object.__setattr__(self, '_request_ports', ref(ports))
+
+    def __getattr__(self, name):
+        ports = self._request_ports()
+        port = getattr(ports, name, None) if ports is not None else None
+        return port if port is not None else getattr(self._shared, name)
+
+    def __setattr__(self, name, value):
+        setattr(self._shared, name, value)
+
+
+def _native_request_port_unavailable():
+    # 共享宿主声明端口已接线，实际执行仍须取当前请求的端口。
+    raise HostAPIError('CAPABILITY_DENIED', 403)
 
 
 def bind_business_context(host, *, authorize, subject_id='host', actor=None, business_context=None, actor_factory=None,
@@ -183,12 +214,7 @@ class _BusinessBackgroundService(BackgroundAgentService):
         runtime = getattr(self.services.projection, 'runtime', None)
         if self.complete_host is not None or runtime is None:
             return super()._execution_view(thread)
-        from ..conversation.background_execution_view import thread_execution_view
-
-        try:
-            return thread_execution_view(self.store, runtime, thread)
-        except sqlite3.Error:
-            raise ValueError('EXECUTION_AUTHORITY_UNAVAILABLE') from None
+        return _projected_background_execution(self.store, runtime, thread)
 
     # LLM: R3只对新行调用；插件再次核原发行对象、两层创建范围和真实来源，原生元数据完全不变。
     # 函数用途: 为新建插件后台身份/总控附加原安装出处，不迁移、覆盖或重绑已有线程。
@@ -333,14 +359,22 @@ class _BackgroundPort:
             call_entered = False
             try:
                 service._actor(actor)
+                projected = (action in _BUSINESS_VIEW_ACTIONS
+                    and getattr(self.services.host, 'business_read_view', None) is not None)
+                target_id = None
                 if 'agent_id' in params:
                     # 仅在明确只读的身份/目标预检边界将拒绝归为未执行。
-                    projected = action == 'background_agents.get' and getattr(self.services.host, 'business_read_view', None) is not None
-                    service._thread(params['agent_id'], actor, **({'projection_only': True} if projected else {}))
+                    target = service._thread(params['agent_id'], actor, **({'projection_only': True} if projected else {}))
+                    if projected:
+                        target_id = target.thread_id
                 call_entered = True
-                result = _business_view_call(self.services, service, action, params, actor,
-                    lambda source_params, projected: self._call(service, action, source_params, actor,
-                        expected_revision, idempotency_key, projected=projected))
+                if service._projected_space_access:
+                    projection = _BusinessRosterProjection(service, actor)
+                    result = _business_view_call(self.services, service, action, params, actor,
+                        partial(projection.read, action), target_id=target_id)
+                else:
+                    result = self._call(service, action, params, actor, expected_revision, idempotency_key,
+                        projected=projected)
                 if business_action_specs()[action].metadata['effect'] != 'read':
                     _note_business_write(service, actor, action=action, result=result)
                 if action == 'background_agents.list' and type(context.authorize) is not _NativeOwnerAuthorization:
@@ -1424,12 +1458,83 @@ def recover_native_workflow_engine(home, record, definition, *, config=None):
         yield engine
 
 
-# LLM: 只消费原认证owner并只读装配；关闭功能不探测审批，来源按物理home绑定，不替换显式投影。
-# 函数用途: 保持原宿主身份与缓存投影，同时为当前owner绑定可信本地活动源。
+@dataclass(frozen=True)
+class _NativeBusinessSources:
+    config: object
+    complete_host: bool
+    ports_wired: bool
+    operations: object
+    store_root: Path | None
+    base_store: object
+    workflow_ports: tuple
+    base_ports: tuple
+    install_reference_reader: bool
+
+    @classmethod
+    def from_host(cls, host, workflow_ports, base_ports, *, same_owner, install_reference_reader=False):
+        store = getattr(host, 'conversation_store', None)
+        return cls(host.config, host.business_complete_host_wired, getattr(host, '_business_host_ports_wired', False),
+                   getattr(host, 'business_operation_store', None), getattr(getattr(store, 'storage', None), 'root', None),
+                   store if same_owner else None, workflow_ports, tuple(base_ports), install_reference_reader)
+
+    def matches(self, services):
+        if services is None:
+            return False
+        other = services._native_sources
+        return (self.config is other.config and self.complete_host == other.complete_host
+                and self.ports_wired == other.ports_wired and self.operations is other.operations
+                and self.store_root == other.store_root and self.base_store is other.base_store
+                and _same_port_source(self.workflow_ports, other.workflow_ports)
+                and self.install_reference_reader == other.install_reference_reader
+                and getattr(services.host, 'business_reference_reader', None) is services._native_reference_reader
+                and len(self.base_ports) == len(other.base_ports)
+                and all(old_key == key and old is current
+                        for (old_key, old), (key, current) in zip(self.base_ports, other.base_ports)))
+
+
+def _native_business_services(server, host, sources):
+    lock = getattr(server, '_business_services_lock', None)
+    if lock is None:
+        lock = vars(server).setdefault('_business_services_lock', Lock())
+    key = (host.home_paths.owner_id, str(host.home_paths.owner_home_dir))
+    with lock:
+        cache = getattr(server, '_business_services', None)
+        if cache is None:
+            cache = server._business_services = {}
+        previous = cache.get(key)
+        if sources.matches(previous):
+            return previous
+
+    services = BusinessServices(host)
+    services._native_sources = sources
+    services.workflow_port_source = sources.workflow_ports
+    if sources.install_reference_reader:
+        def _default_ref_reader(kind, ref_id, _actor, _store=host.conversation_store):
+            if kind != 'task':
+                return None
+            stask = _store.session_tasks.load(str(ref_id))
+            bc = (getattr(stask, 'metadata', None) or {}).get('business_context') if stask is not None else None
+            if isinstance(bc, dict):
+                return {'owner_id': bc.get('owner_id'), 'space_id': bc.get('space_id'), 'task_id': stask.task_id}
+            return None
+        host.business_reference_reader = _default_ref_reader
+    services._native_reference_reader = getattr(host, 'business_reference_reader', None)
+
+    with lock:
+        selected = cache.get(key)
+        if sources.matches(selected):
+            return selected
+        if selected is not None and selected is not previous:
+            # 构造期间已发布另一来源；当前调用保留自己的实例，避免覆盖并发发布。
+            return services
+        evicted = cache.pop(next(iter(cache))) if selected is None and len(cache) >= 64 else None
+        cache[key] = services
+    del evicted
+    return services
+
+
 def native_business_context(handler, server):
     """只消费原HTTP身份并只读装配owner Store；线程创建延至已验证的W2写动作，控制宿主只在调用内租用。"""
-    from types import SimpleNamespace
-
     from ..auth.middleware import _handler_peer_ip
     from ..observability.concurrency_metrics import owner_model_activity_provider
     from ..user_space.owner_resolver import home_paths_with_owner, resolve_owner_home
@@ -1469,15 +1574,6 @@ def native_business_context(handler, server):
     if hub is not None:
         host.business_event_signal_factory = lambda: hub.signal(("owner", home.owner_id))
 
-    # LLM: 只读列表复用 W1 规范 helper；server 与 scope 绑定当前认证请求，不由业务参数选 owner。
-    # 函数用途: 给业务会话列表绑定本次请求的原生读取入口。
-    def business_session_list(*, limit, cursor, include_inflight):
-        from .client_session_list import gateway_client_session_list
-
-        return gateway_client_session_list(server, scope, limit=limit, cursor=cursor,
-            include_inflight=include_inflight)
-
-    host.business_session_list = business_session_list
     if managed_owner is not None:
         from .managed_owner_runtime import managed_owner_config
         from .owner_conversation_store import owner_conversation_store_from_config
@@ -1488,6 +1584,7 @@ def native_business_context(handler, server):
         from .owner_conversation_store import owner_conversation_store
         host.conversation_store = owner_conversation_store(base, home, initialize=False)
     port_source = ('none',)
+    ports = []
     if base_home.owner_id == home.owner_id:
         # 只携带同 owner 的原操作只读端口；不把基座工具注册表或执行权暴露到 HTTP 投影。
         host.business_operation_store = getattr(getattr(base, 'tools', None), 'operation_store', None)
@@ -1502,7 +1599,9 @@ def native_business_context(handler, server):
                     'business_space_reference_resolver', 'business_workflow_reference_reader',
                     'task_business_context', 'business_content_authorizer'):
             if hasattr(base, key):
-                setattr(host, key, getattr(base, key))
+                port = getattr(base, key)
+                setattr(host, key, port)
+                ports.append((key, port))
         # 同一Owner才复用基座已登记的owner绑定工作流引擎；其它Owner缺端口时如实未就绪。
         port_source = workflow_port_source(base)
         engine_factory, context_provider = workflow_run_ports(base, port_source)
@@ -1511,6 +1610,17 @@ def native_business_context(handler, server):
         from .business_host_ports import wire_business_host_ports
 
         wire_business_host_ports(host)
+
+    install_reference_reader = (getattr(host, 'business_reference_reader', None) is None
+        and getattr(host, 'conversation_store', None) is not None
+        and ('business_reference_reader' not in getattr(base, '__dict__', {})
+             or getattr(base, 'business_reference_reader', None) is not None))
+    for name in _NativeBusinessRequestPorts.__dataclass_fields__:
+        setattr(host, name, _native_request_port_unavailable)
+    settings = _NativeBusinessSources.from_host(host, port_source, ports,
+        same_owner=base_home.owner_id == home.owner_id, install_reference_reader=install_reference_reader)
+    services = _native_business_services(server, host, settings)
+    host = services.host
 
     def check(action, facts):
         middleware = getattr(handler, '_auth_middleware', None)
@@ -1533,9 +1643,18 @@ def native_business_context(handler, server):
     def background_actor(action):
         return _native_background_actor(host, scope, action)
 
+    def business_session_list(*, limit, cursor, include_inflight):
+        from .client_session_list import gateway_client_session_list
+
+        return gateway_client_session_list(server, scope, limit=limit, cursor=cursor,
+            include_inflight=include_inflight)
+
     def business_session_space(action, params, *, services, expected_revision=None, idempotency_key=''):
         from .business_api_v13_session_space import session_space_operation
 
+        context = request_context()
+        if context is None:
+            raise HostAPIError('CAPABILITY_DENIED', 403)
         context.check(action, {'owner_id': home.owner_id, **params})
         store = getattr(host, 'conversation_store', None)
         if store is None:
@@ -1552,16 +1671,15 @@ def native_business_context(handler, server):
             action=action, params=params, services=services, context=context,
             expected_revision=expected_revision, idempotency_key=idempotency_key)
 
-    host.business_session_space = business_session_space
-
     def business_session_submit(params, *, idempotency_key):
         from .managed_workspace_submit import submit_managed_workspace
 
+        context = request_context()
+        if context is None:
+            raise HostAPIError('CAPABILITY_DENIED', 403)
         context.check('sessions.submit', {'owner_id': home.owner_id, **params})
         return submit_managed_workspace(handler, server, base, home, scope, params,
                                         idempotency_key=idempotency_key)
-
-    host.business_session_submit = business_session_submit
 
     # LLM: 原生管理员判定留在请求闭包，不能被业务RBAC角色或缓存替代。
     # 函数用途: 复用原认证中间件当前管理员裁决。
@@ -1572,49 +1690,16 @@ def native_business_context(handler, server):
         headers = getattr(handler, 'headers', None)
         return headers is not None and middleware.require_admin(headers, _handler_peer_ip(handler))[0] is True
 
-    host.business_native_admin = native_admin
     # 提供者只绑定本次已解析的owner；调用时由端口先过同一live check再租用，不缓存宿主或授权。
     # 名册每行仍校验当前规范身份/空间；此发行门只按 owner 和认证头裁决，整次调用前后核对。
     attestor = _native_workflow_attestor(handler, home.root, owner, scope)
-    context = bind_business_context(host, authorize=_NativeOwnerAuthorization(check, channel, attestor), subject_id=user_id,
+    request_ports = _NativeBusinessRequestPorts(
+        business_session_list, business_session_space, business_session_submit, native_admin)
+    request_host = _NativeBusinessRequestHost(host, request_ports)
+    context = bind_business_context(request_host, authorize=_NativeOwnerAuthorization(check, channel, attestor, request_ports), subject_id=user_id,
         actor_factory=background_actor, host_provider=lambda stack: owner_complete_host(server, owner, stack))
-    cache = getattr(server, '_business_services', None)
-    if cache is None:
-        cache = server._business_services = {}
-    key = (home.owner_id, str(home.owner_home_dir))
-    ports_wired = getattr(host, '_business_host_ports_wired', False)
-    if (key not in cache or cache[key].host.config is not base.config
-            or cache[key].complete_host_wired != wired
-            or getattr(cache[key].host, '_business_host_ports_wired', False) != ports_wired
-            or getattr(cache[key].host, 'business_operation_store', None) is not getattr(host, 'business_operation_store', None)
-            or cache[key].spaces.enabled != bool(getattr(base.config, 'business_spaces_enabled', False))
-            or getattr(getattr(getattr(cache[key].host, 'conversation_store', None), 'storage', None), 'root', None)
-            != getattr(getattr(getattr(host, 'conversation_store', None), 'storage', None), 'root', None)
-            # G5a-R2：工作流运行端口来源（显式/登记回退/缺失）变化时重建，不沿用旧引擎工厂与上下文端口。
-            or not _same_port_source(getattr(cache[key], 'workflow_port_source', None), port_source)):
-        if len(cache) >= 64:
-            cache.pop(next(iter(cache)))
-        cache[key] = BusinessServices(host)
-        cache[key].workflow_port_source = port_source
-    else:
-        cache[key].host = host
-        # 默认投影保持原对象和签名密钥，但所有读口须绑定本次可信宿主的同一会话库。
-        if cache[key]._default_projection and isinstance(cache[key].projection, BusinessObservationService):
-            cache[key].projection.store = getattr(host, 'conversation_store', None)
-    if (getattr(host, 'business_reference_reader', None) is None
-            and getattr(host, 'conversation_store', None) is not None
-            and ('business_reference_reader' not in getattr(base, '__dict__', {})
-                 or getattr(base, 'business_reference_reader', None) is not None)):
-        def _default_ref_reader(kind, ref_id, _actor, _store=host.conversation_store):
-            if kind != 'task':
-                return None
-            stask = _store.session_tasks.load(str(ref_id))
-            bc = (getattr(stask, 'metadata', None) or {}).get('business_context') if stask is not None else None
-            if isinstance(bc, dict):
-                return {'owner_id': bc.get('owner_id'), 'space_id': bc.get('space_id'), 'task_id': stask.task_id}
-            return None
-        host.business_reference_reader = _default_ref_reader
-    return context, cache[key]
+    request_context = ref(context)
+    return context, services
 
 
 # 原运输门裁决来源，此适配器收集拒绝响应供业务路由生成标准信封。
@@ -1768,6 +1853,69 @@ _BUSINESS_VIEW_INIT = Lock()
 _BUSINESS_CURSOR_KEY = secrets.token_bytes(32)
 
 
+def _projected_background_execution(store, runtime, thread):
+    from ..conversation.background_execution_view import thread_execution_view
+
+    try:
+        return thread_execution_view(store, runtime, thread)
+    except sqlite3.Error:
+        raise ValueError('EXECUTION_AUTHORITY_UNAVAILABLE') from None
+
+
+@dataclass(frozen=True)
+class _BusinessRosterSource:
+    owner_id: str
+    source_thread_id: str
+
+
+class _BusinessRosterProjection(BackgroundAgentService):
+    """复用名册的只读数据源，发布过程不接收可用于披露的请求身份。"""
+
+    def __init__(self, service, actor):
+        request_host = service.host
+        subagents = getattr(request_host, 'subagents', None)
+        super().__init__(SimpleNamespace(home_paths=request_host.home_paths, config=request_host.config,
+            conversation_store=service.store, subagents=SimpleNamespace(runtime_db=getattr(subagents, 'runtime_db', None))))
+        projection = service.services.projection
+        # 继承的执行关联读取沿用观察库；调度状态仍用同一原 subagent 数据端口。
+        self.services = SimpleNamespace(projection=SimpleNamespace(runtime=projection.runtime)) if hasattr(projection, 'runtime') else None
+        self.runtime = getattr(projection, 'runtime', None)
+        self.source = _BusinessRosterSource(actor.owner_id, actor.source_thread_id)
+        self.space_root = service.spaces.owner_root
+        self.spaces_enabled = service.spaces.enabled
+        self.catalog = None
+
+    def _actor(self, actor):
+        if actor is not self.source or actor.owner_id != self.host.home_paths.owner_id:
+            raise PermissionError('OWNER_MISMATCH')
+        source = self.store.threads.require(actor.source_thread_id)
+        if source.owner_id != actor.owner_id:
+            raise PermissionError('OWNER_MISMATCH')
+        return source
+
+    def _space(self, space_id, actor):
+        self._actor(actor)
+        if space_id is None:
+            return None
+        if not self.spaces_enabled or not getattr(self.host.config, 'business_spaces_enabled', False):
+            raise BusinessError('BUSINESS_NOT_ENABLED')
+        if self.catalog is None:
+            self.catalog = BusinessSpaceService(self.space_root, owner_id=actor.owner_id, enabled=True)
+        row = self.catalog._space(self.catalog._read(), space_id)
+        if row['owner_id'] != actor.owner_id or row['space_id'] != space_id or row['state'] != 'active':
+            raise BusinessError('RESOURCE_NOT_FOUND')
+
+    def _execution_view(self, thread):
+        if self.runtime is None:
+            return super()._execution_view(thread)
+        return _projected_background_execution(self.store, self.runtime, thread)
+
+    def read(self, action, params, projection_only):
+        if action == 'background_agents.list':
+            return self.list(params, actor=self.source, projection_only=projection_only)
+        return self.get(params['agent_id'], actor=self.source, projection_only=projection_only)
+
+
 def _native_business_read_view(server):
     with _BUSINESS_VIEW_INIT:
         view = getattr(server, 'business_read_view', None)
@@ -1803,7 +1951,7 @@ def _decode_view_cursor(token, scope, generation):
     raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_scope_or_generation_changed'})
 
 
-def _business_view_call(services, service, action, params, actor, call):
+def _business_view_call(services, service, action, params, actor, call, *, target_id=None):
     view = getattr(getattr(services, 'host', None), 'business_read_view', None)
     if action not in _BUSINESS_VIEW_ACTIONS or view is None:
         return call(params, False)
@@ -1817,7 +1965,7 @@ def _business_view_call(services, service, action, params, actor, call):
     query = {key: value for key, value in params.items() if key != 'cursor'}
     scope = '\x1f'.join((prefix, action, source, json.dumps(query, sort_keys=True)))
     first_scope = scope
-    source_params = params
+    source_params = dict(params)
     if cursor := params.get('cursor'):
         generation = view.generation(first_scope)
         source_cursor = _decode_view_cursor(cursor, first_scope, generation)
@@ -1842,10 +1990,6 @@ def _business_view_call(services, service, action, params, actor, call):
             *index_paths,
         ))
 
-    spaces = set()
-    if action == 'background_agents.list' and (space := params.get('space_id')):
-        service._space(space, actor)
-        spaces.add(space)
     snapshot, meta = view.read(scope, build, stamp=stamp, owner=owner,
                                        reader=source if action == 'background_agents.list' and not params.get('cursor') else None)
     if action == 'background_agents.get' and snapshot is None:
@@ -1857,6 +2001,10 @@ def _business_view_call(services, service, action, params, actor, call):
     if params.get('cursor') and result.get('coverage') == 'expired':
         raise BusinessError('CURSOR_EXPIRED', details={'reason': 'read_view_source_projection_changed'})
     if action == 'background_agents.list':
+        spaces = set()
+        if space := params.get('space_id'):
+            service._space(space, actor)
+            spaces.add(space)
         rows = result['items']
         result['items'] = _current_roster_rows(service, actor, rows, spaces=spaces)
         if len(result['items']) != len(rows):
@@ -1869,6 +2017,8 @@ def _business_view_call(services, service, action, params, actor, call):
             result['next_cursor'] = _encode_view_cursor(first_scope, generation, result['next_cursor'])
     elif action == 'background_agents.get':
         cached = result['agent']
+        if target_id is not None and cached['agent_id'] != target_id:
+            raise BusinessError('RESOURCE_NOT_FOUND', details={'reason': 'read_view_target_identity_changed'})
         current = service.current_roster_identity(cached['agent_id'], actor)
         if current is None or current['space_id'] != cached.get('space_id'):
             raise BusinessError('RESOURCE_NOT_FOUND', details={'reason': 'read_view_target_identity_changed'})

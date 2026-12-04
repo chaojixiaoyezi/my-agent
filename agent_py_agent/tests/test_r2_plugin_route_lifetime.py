@@ -38,7 +38,8 @@ for line in sys.stdin:
 
 @pytest.fixture
 def harness(tmp_path, monkeypatch):
-    owner = SimpleNamespace(root=tmp_path, home_dir=tmp_path, plugins_dir=tmp_path / "plugins")
+    owner = SimpleNamespace(owner_id="local/main", root=tmp_path, home_dir=tmp_path,
+                            plugins_dir=tmp_path / "plugins")
     cwd = owner.plugins_dir / "environments" / "fixture"
     cwd.mkdir(parents=True)
     manifest = SimpleNamespace(plugin_id="fixture", permissions=object(), has_mcp_runtime=True,
@@ -284,7 +285,7 @@ def test_real_epipe_terminates_original_stdio_tree_with_zero_grace(tmp_path, mon
         assert process.poll() is None and transport.is_running()
         with pytest.raises(MCPError) as raised:
             client.call_tool("fixture", {}, transport=transport)
-        assert raised.value.code == "MCP_CONNECTION_CLOSED" and raised.value.effect_outcome == "unknown"
+        assert raised.value.code == "MCP_CONNECTION_CLOSED" and raised.value.effect_outcome == "not_started"
         assert isinstance(raised.value.__cause__, BrokenPipeError) and raised.value.__cause__.errno == errno.EPIPE
         receipt = transport._receipt
         assert receipt is not None and receipt.confirmed and not transport.cleanup_unconfirmed()

@@ -27,6 +27,8 @@ from .sqlite_connection import TrackedSQLiteConnection
 
 # 空闲达到此时长后即可由任意线程关闭连接，持续借用的连接不计入空闲。
 SQLITE_POOL_IDLE_TIMEOUT_SECONDS = 60
+# 借用触发的后台清退片的墙钟预算（毫秒），常规维护仍使用已配置的留存分片预算。
+SQLITE_CHECKOUT_RETIREMENT_SLICE_MS = 75
 # 一条受管 SQLite 连接约占的 FD 数：库文件、-wal、-shm 与代次锁侧车各一，只用于估算是否接近 FD 上限。
 SQLITE_FDS_PER_CONNECTION_COUNT = 4
 # 为续租与控制面保留的 FD 余量：普通新连接在余量低于此数时先回收闲置连接，仍不足则延后，最后这些 FD 只给续租/控制。
@@ -161,6 +163,7 @@ class _Registry:
         self.retirement_slice_lock = threading.Lock()
         self.retirement_request_lock = threading.Lock()
         self.retirement_future = None
+        self.retirement_failure: BaseException | None = None
         self.retirement_source = 0
 
     def state(self, path: Path) -> _PathState:
@@ -217,12 +220,8 @@ class _Registry:
                 if not stack:
                     del self.idle[key]
 
-    def retire_idle(self, now: float, *, from_checkout: bool = False, path: Path | None = None) -> int:
+    def retire_idle(self, now: float, *, path: Path | None = None) -> int:
         with self.lock:
-            if from_checkout:
-                if now < self.next_retirement:
-                    return 0
-                self.next_retirement = now + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
             groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
             entries = [entry for group in groups for entry in group]
         retired = 0
@@ -256,7 +255,7 @@ class _Registry:
             if entry.lock.acquire(blocking=False):
                 try:
                     eligible = (not entry.closed and not entry.leased and
-                                now - entry.idle_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS)
+                                (entry.generation < 0 or now - entry.idle_since >= SQLITE_POOL_IDLE_TIMEOUT_SECONDS))
                     if eligible and _now() < deadline:
                         entry.closed = True
                     else:
@@ -264,21 +263,31 @@ class _Registry:
                 finally:
                     entry.lock.release()
                 if eligible:
-                    self.close(entry)
+                    try:
+                        self.close(entry)
+                    except Exception:
+                        _log_idle_close_failure(entry)
+                        raise
                     retired = 1
             yield retired
 
-    def evict_idle(self, *, lane, path=None):
+    def evict_idle(self, *, lane, requester, path=None):
         """压力下只退一条同车道的空闲实体；在全局登记锁外关闭。"""
         with self.lock:
             groups = self.entries.values() if path is None else (self.entries.get(path, ()),)
             candidates = tuple(entry for group in groups for entry in group)
         for entry in candidates:
             with entry.lock:
-                if entry.closed or entry.leased or entry.capacity.lane != lane:
+                if entry.closed or entry.leased or entry.generation < 0 or entry.capacity.lane != lane:
                     continue
                 entry.closed = True
-            self.close(entry)
+            try:
+                self.close(entry)
+            except Exception:
+                if entry.state.path == requester:
+                    raise
+                _log_idle_close_failure(entry)
+                return False
             return True
         return False
 
@@ -295,6 +304,14 @@ class _Registry:
                 entry.closed = True
             self.close(entry)
         return generation
+
+
+def _log_idle_close_failure(entry: _Entry) -> None:
+    logging.getLogger(__name__).warning(
+        "SQLITE_IDLE_CLOSE_FAILED database=%s physical_close=unconfirmed 下一步由存储退役工位重试",
+        entry.state.path,
+        exc_info=True,
+    )
 
 
 _REGISTRY = _Registry()
@@ -363,20 +380,34 @@ def retire_idle_connections(
 
 def schedule_idle_retirement(*, max_entries: int, max_ms: int) -> bool:
     """在原存储清退工位提交至多一片；物理关闭可能进入不可抢占的 fsync。"""
+    return _schedule_idle_retirement(_REGISTRY, max_entries=max_entries, max_ms=max_ms)
+
+
+def _schedule_idle_retirement(registry: _Registry, *, max_entries: int, max_ms: int,
+                              checkout_at: float | None = None) -> bool:
     from ..concurrency.daemon_executor import DeferredCall
     from ..runtime_db.recovery_guard import parked_runtime_connections_present
 
-    registry = _REGISTRY
     if not registry.retirement_request_lock.acquire(blocking=False):
         return True
     try:
+        if checkout_at is not None:
+            if checkout_at < registry.next_retirement:
+                return False
+            registry.next_retirement = checkout_at + SQLITE_POOL_IDLE_TIMEOUT_SECONDS
+        elif registry.retirement_failure is not None:
+            failure, registry.retirement_failure = registry.retirement_failure, None
+            raise failure
         previous = registry.retirement_future
         if previous is not None:
             if not previous.done():
-                return False  # 已有工位，调用方可沿原回执空载节奏工作
+                return False
             registry.retirement_future = None
-            # 失败由原维护段退避。已确认关库或仍有待归还的票据时沿原节拍续片。
-            if not previous.result() and _COLLECTED_RELEASES.empty():
+            if checkout_at is not None:
+                # 借用仍可请求下一片，留一份失败回执给原维护段退避。
+                if registry.retirement_failure is None:
+                    registry.retirement_failure = previous.exception()
+            elif not previous.result() and _COLLECTED_RELEASES.empty():
                 return False
         if (not registry.retirement_order and not _ACTIVE_EXTERNAL_POOLS
                 and not parked_runtime_connections_present() and _COLLECTED_RELEASES.empty()):
@@ -397,7 +428,12 @@ def schedule_idle_retirement(*, max_entries: int, max_ms: int) -> bool:
             else:
                 future.set_result(closed)
 
-        clock.start(Context().run(DeferredCall, retire), 0)
+        call = Context().run(DeferredCall, retire)
+        try:
+            clock.start(call, 0)
+        except BaseException:
+            call.cancel()
+            raise
         registry.retirement_future = future
         return True
     finally:
@@ -971,7 +1007,9 @@ def _evict_for_refusal(path, reason) -> bool:
     # S3-11a：跨线程停放的连接不属于任何线程，最先回收；它们只占 ordinary 车道额度，FD 原因则任何车道都受益。
     if (capacity_class() == "ordinary" or reason == "fd_reserve_exhausted") and evict_parked_runtime_connection(pressured):
         return True
-    return evict_idle_scope_connection(pressured) or _REGISTRY.evict_idle(lane=capacity_class(), path=pressured)
+    return evict_idle_scope_connection(pressured) or _REGISTRY.evict_idle(
+        lane=capacity_class(), requester=path, path=pressured,
+    )
 
 
 # 函数用途: 被拒原因对应的等待范围（S3-5）：每库上限只等同库的归还，进程级与 FD 原因等任意归还。
@@ -1906,7 +1944,13 @@ class PooledSqlite:
         now = _now()
         may_wait = sqlite_checkout_may_wait()
         if may_wait and now >= registry.next_retirement:
-            registry.retire_idle(now, from_checkout=True)
+            try:
+                _schedule_idle_retirement(
+                    registry, max_entries=max(SQLITE_CACHE_PER_PROCESS_COUNT, _APPLIED_LIMITS.cache_per_process),
+                    max_ms=SQLITE_CHECKOUT_RETIREMENT_SLICE_MS, checkout_at=now,
+                )
+            except Exception:
+                logging.getLogger(__name__).warning("SQLITE_IDLE_RETIREMENT_SUBMIT_FAILED 将在后续维护重试", exc_info=True)
         write_from = health_metrics.monotonic() if write else 0.0
         with self._writer_guard(state) if write else nullcontext():
             entry, cacheable = self._acquire(registry, state)

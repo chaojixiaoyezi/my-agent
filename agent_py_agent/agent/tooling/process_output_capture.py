@@ -6,6 +6,7 @@ import codecs
 import os
 import threading
 import time
+from contextvars import Context
 
 from ..io.process_pipe_pump import ProcessPipePump
 from .host_output_redaction import HostOutputRedaction, HostOutputStreamRedactor
@@ -101,7 +102,7 @@ class ProcessOutputCapture:
         _windows_capture_slot(1)
         try:
             thread = threading.Thread(target=self._read_windows, args=(streams,), name="native-pipe-windows", daemon=True)
-            thread.start()
+            Context().run(thread.start)
             self._threads.append(thread)
         except BaseException:
             _windows_capture_slot(-1)

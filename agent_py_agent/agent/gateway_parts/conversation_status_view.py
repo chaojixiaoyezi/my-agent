@@ -166,14 +166,26 @@ def _scope_key(scope, owner):
     return owner_key, json.dumps((owner_key, scope.channel, scope.user_id, scope.conversation_id), ensure_ascii=False)
 
 
+def _private_scope_key(scope):
+    owner_key = json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
+    return owner_key, json.dumps((owner_key, scope.conversation_id), ensure_ascii=False)
+
+
+def _note_status_write(view, scope, owner, *, private, reference):
+    owner_key, key = _scope_key(scope, owner)
+    # 私聊入口按认证主体排队。唤醒该投影时仍以原 owner 的引用和构建期绑定复核为准。
+    related_scopes = (_private_scope_key(scope)[1],) if private else ()
+    view.note_scope_write(key, owner=owner_key, reference=reference, related_scopes=related_scopes)
+
+
 def note_conversation_status_write(paths, scope, *, reference: str = "") -> None:
     """原停止或换绑提交只推进已有快照的写序号，不新建视图或访问持久存储。"""
     if scope.resolved_owner is None:
         return
     view = get_gateway_read_view(paths, "conversation_status")
     if view is not None:
-        owner_key, key = _scope_key(scope, scope.resolved_owner)
-        view.note_scope_write(key, owner=owner_key, reference=reference)
+        private = private_channel_identity(_scope_request_payload(scope)) is not None
+        _note_status_write(view, scope, scope.resolved_owner, private=private, reference=reference)
 
 
 def note_accepted_conversation_status_input(server, payload: dict) -> None:
@@ -192,14 +204,16 @@ def note_accepted_conversation_status_input(server, payload: dict) -> None:
     except (DataCorruptionError, ValueError):
         return
     if owner is not None:
-        owner_key, key = _scope_key(GatewayControlScope(actor, channel, session), owner)
-        _view(server).note_scope_write(key, owner=owner_key, reference=_ACCEPTED_INPUT_REFERENCE_PREFIX + request_id)
+        private = private_channel_identity(payload) is not None
+        _note_status_write(_view(server), GatewayControlScope(actor, channel, session), owner, private=private,
+                           reference=_ACCEPTED_INPUT_REFERENCE_PREFIX + request_id)
 
 
 @dataclass(eq=False)
 class _StatusWatch:
     key: str
     entry: object
+    view: ReadView
     since: float
     required: int
     binding_version: str | None = None
@@ -207,10 +221,11 @@ class _StatusWatch:
     binding_delivery_view: ReadView | None = None
     _wake: Callable | None = field(default=None, init=False, repr=False)
     _closed: bool = field(default=False, init=False, repr=False)
+    _scope_replaced: bool = field(default=False, init=False, repr=False)
 
     def start(self, wake):
         self._wake = wake
-        self.entry.subscribe_published(wake)
+        self._scope_replaced = not self.view.subscribe_published(self.entry, wake)
         # 补上交接至订阅前已发表的帧；已断开的连接立即解除登记。
         if self._closed:
             self.entry.unsubscribe_published(wake)
@@ -234,8 +249,8 @@ class _StatusWatch:
 
     def changed(self, stamp):
         snapshot, error = stamp
-        return bool(error) or (snapshot is not None and snapshot.built_monotonic >= self.since
-                               and snapshot.applied_seq >= self.required)
+        return self._scope_replaced or bool(error) or (snapshot is not None
+            and snapshot.built_monotonic >= self.since and snapshot.applied_seq >= self.required)
 
 
 def read_snapshot_conversation_control(server, scope, *, handler=None, body=None) -> dict | None:
@@ -259,8 +274,7 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
     binding = publication.current() if publication is not None else None
     if dynamic:
         # 此键仅用于认证主体公平排队；每帧另绑定已核实的原 owner 和绑定版本。
-        owner_key = json.dumps(("private_identity", scope.channel, scope.user_id), ensure_ascii=False)
-        key = json.dumps((owner_key, scope.conversation_id), ensure_ascii=False)
+        owner_key, key = _private_scope_key(scope)
     else:
         try:
             owner = request_worker._resolve_request_owner_from_config(config, payload, home_root)
@@ -384,7 +398,7 @@ def read_snapshot_conversation_control(server, scope, *, handler=None, body=None
         return {**result, "read_view": _snapshot_meta(None, "unavailable")}
     if previous is None and callable(defer) and not entry.last_error:
         # 首次原件探测可能把卷判为不可观察；原票据保留通道，恢复时按并发恢复工位决定是否逐连接重验。
-        watch = _StatusWatch(key, entry, since, required, binding.version if binding is not None else None,
+        watch = _StatusWatch(key, entry, view, since, required, binding.version if binding is not None else None,
                              publication)
         wait = _status_wait_seconds(config)
         if defer(handler, body, owner_id=owner_key, scope_key=(key,), watch=watch, seconds=wait):
