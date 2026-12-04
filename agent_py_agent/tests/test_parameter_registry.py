@@ -679,6 +679,25 @@ def test_gateway_stop_late_proof_window_uses_deployment_seconds(tmp_path):
             AgentConfig(**{key: invalid})
 
 
+@pytest.mark.parametrize("key,default,configured,invalid,unit", [
+    ("gateway_pending_claim_aged_after_seconds", 5.0, 3.5, -1, "秒"),
+    ("gateway_pending_claim_aged_lock_timeout_ms", 150, 200, 251, "毫秒"),
+    ("tool_artifact_index_lookup_timeout_ms", 500, 750, 0, "毫秒"),
+])
+def test_hot_path_budgets_have_deployment_authority(tmp_path, key, default, configured, invalid, unit):
+    bundled = Path(__file__).parents[1] / "config" / "agent_config.yaml"
+    spec = parameter_registry()[key]
+    assert running_value(spec, AgentConfig()) == running_value(spec, load_config(bundled)) == spec.default == default
+    assert (spec.source, spec.tier, spec.effect, spec.unit) == ("agent", "deployment", "restart_gateway", unit)
+    assert spec.description and spec.range and not spec.writable and not spec.user_editable
+
+    path = tmp_path / "agent_config.yaml"
+    path.write_text(f"{key}: {configured}\n", encoding="utf-8")
+    assert running_value(spec, load_config(path)) == configured
+    with pytest.raises(ValueError, match=key):
+        AgentConfig(**{key: invalid})
+
+
 def test_gateway_worker_idle_retire_deployment_authority_and_restart(tmp_path):
     key = "gateway_worker_idle_retire_seconds"
     path = tmp_path / "agent_config.yaml"

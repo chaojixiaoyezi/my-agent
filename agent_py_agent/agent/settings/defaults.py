@@ -19,6 +19,8 @@ DEFAULT_RETENTION_SCAN_SLICE_ENTRIES = 128
 DEFAULT_RETENTION_SCAN_SLICE_BYTES = 8 * 1024 * 1024
 # 后台维护和留存通道单片的默认墙钟预算，单位毫秒。
 DEFAULT_RETENTION_SCAN_SLICE_MS = 75
+# 归档索引尚未就绪时，前台等待准备和定位的最长默认时间。
+DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS = 500
 # 模型单次回答的输出上限（含推理），所有模型统一 64K（用户 2026-09-27 要求）；随包 YAML 的 max_tokens 必须同值。
 DEFAULT_MODEL_MAX_TOKENS = 65_536
 # 输出上限最多占已知上下文窗口的几分之一：给输入留出至少四分之三窗口，避免输入加输出超窗被供应商拒绝。

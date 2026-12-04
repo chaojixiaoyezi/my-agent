@@ -67,6 +67,7 @@ from .defaults import (
     DEFAULT_RETENTION_SCAN_SLICE_BYTES,
     DEFAULT_RETENTION_SCAN_SLICE_ENTRIES,
     DEFAULT_RETENTION_SCAN_SLICE_MS,
+    DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS,
 )
 from .deployment_policy import RuntimeGuardPolicy
 from .memory import normalize_agent_memory_config
@@ -410,6 +411,11 @@ class _ToolConfigFields:
             "normalize_group": ('tool_int', 4),
             "catalog_range": True,
         },
+    )
+    tool_artifact_index_lookup_timeout_ms: int = field(
+        default=DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS,
+        kw_only=True,
+        metadata={"bounds": (1, 5000), "unit": "毫秒", "deployment": True, "catalog_range": True},
     )
     # 10-08 从 200000 降到 32000（约 8k 英文 token）：参考 Codex 每条工具输出 1 万 token、DeepSeek Harness 8192 字符的上限；
     # 之前每轮上下文被工具结果撑到约 20 万 token。全文仍存归档，模型看预览加引用。
@@ -763,6 +769,16 @@ class AgentConfig(_HomeProviderConfigFields, _ToolConfigFields, _RuntimeBudgetCo
             "bounds": (0.0, 86400.0),
             "deployment": True,
         },
+    )
+    gateway_pending_claim_aged_after_seconds: float = field(
+        default=5.0,
+        kw_only=True,
+        metadata={"bounds": (0.0, 300.0), "unit": "秒", "deployment": True, "catalog_range": True},
+    )
+    gateway_pending_claim_aged_lock_timeout_ms: int = field(
+        default=150,
+        kw_only=True,
+        metadata={"bounds": (10, 250), "unit": "毫秒", "deployment": True, "catalog_range": True},
     )
     gateway_http_control_lane_workers: int = field(
         default=CAPACITY_AUTO,
