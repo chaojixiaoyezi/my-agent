@@ -67,6 +67,13 @@ CONTRACTS: tuple[ErrorContract, ...] = (
         "人格条目已变化或不存在；先用 update_persona action=list 取得当前 entry_id，再精确替换或删除。",
         retryable=True,
     ),
+    ErrorContract(
+        code="FEISHU_PERSONA_CONFIRMATION_UNSETTLED",
+        category="state",
+        retryable=True,
+        recommended_action=RecoveryAction.RETRY_AFTER_BACKOFF.value,
+        recovery_hint="原卡保存效果暂未核实；稍后用原卡继续核对，避免创建重复提案。",
+    ),
     error_entry(
         "PERSONA_VERSION_CONFLICT", "state",
         RecoveryAction.REPAIR_TOOL_ARGUMENTS,

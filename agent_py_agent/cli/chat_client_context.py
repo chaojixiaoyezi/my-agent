@@ -64,6 +64,7 @@ class ActiveTurnInputDelivery(str, Enum):
     ACCEPTED = "accepted"
     QUEUED = "queued"
     REJECTED = "rejected"
+    PAYLOAD_TOO_LARGE = "payload_too_large"
     CONFLICT = "conflict"
     UNKNOWN = "unknown"
     UNCONFIRMED = "unconfirmed"
@@ -82,6 +83,7 @@ class ActiveTurnInputResult:
     # LLM: 由状态码决定的结构化"这次是鉴权拒绝"标志（401/403，以及带码 404）。UI 按它分流到
     #   鉴权专用提示，不按 reason_code 是否为空分流——不带码的 401/403 同样是鉴权拒绝，只是文案用通用的。
     auth_denied: bool = False
+    payload_limit_bytes: int | None = None
 
 
 # LLM: G2b 拒绝的结构化判据只有响应体里的 error_code 字段；缺失或类型不对时留空，由 UI 用通用鉴权文案兜底。
@@ -538,7 +540,7 @@ class GatewayChatClientAgent:
             remaining = deadline - monotonic()
             if remaining >= _MIN_GATEWAY_SOCKET_TIMEOUT_SECONDS:
                 status, body = self.post_gateway_json("/ask", payload, timeout=remaining)
-        return _active_turn_input_result(status, body)
+        return _active_turn_input_result(status, body, submission=True)
 
     # LLM: Only local-main may propose a host cwd. A scoped user already selects its canonical
     # owner home through authenticated identity; serializing that path as a remote-owner cwd
@@ -654,7 +656,23 @@ def post_gateway_json(
 def _active_turn_input_result(
     status: int,
     body: dict[str, object],
+    *,
+    submission: bool = False,
 ) -> ActiveTurnInputResult:
+    # 只接受原提交的拒收回执。查状态时收到 413 无法证明原消息未受理。
+    if (
+        submission
+        and status == 413
+        and body.get("error_code") == "GATEWAY_INBOX_PAYLOAD_TOO_LARGE"
+        and body.get("retryable") is False
+        and body.get("effect_outcome") == "not_started"
+    ):
+        limit = body.get("limit")
+        return ActiveTurnInputResult(
+            ActiveTurnInputDelivery.PAYLOAD_TOO_LARGE,
+            reason_code="GATEWAY_INBOX_PAYLOAD_TOO_LARGE",
+            payload_limit_bytes=limit if type(limit) is int and limit >= 0 else None,
+        )
     if status == 409 and str(body.get("error_code") or "") == "IDEMPOTENCY_CONFLICT":
         return ActiveTurnInputResult(
             ActiveTurnInputDelivery.CONFLICT,

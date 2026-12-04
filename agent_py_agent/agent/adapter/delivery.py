@@ -24,7 +24,7 @@ from itertools import islice
 from pathlib import Path
 from time import monotonic
 
-from ..common.json_io import locked_json_path, terminal_json_path
+from ..common.json_io import _sync_parent_directory, locked_json_path, terminal_json_path
 from ..gateway_parts.recovery_pending_index import directory_page, private_projection_connection
 
 _LOGGER = logging.getLogger(__name__)
@@ -48,8 +48,11 @@ _INITIAL_CONTROL_REPOLL_SECONDS = 0.1
 _INITIAL_CONTROL_MAX_AGE_SECONDS = 1.0
 # 每轮可以安排快速重读的控制回执条数。
 _INITIAL_CONTROL_BATCH_COUNT = 4
+_INTERRUPTED_CLEANUP = "interrupted_cleanup"
+# 供应商始终拒绝清理时，记录未确认回执并释放后台重试名额。
+_INTERRUPTED_CLEANUP_MAX_ATTEMPT_COUNT = 8
 _PENDING_WATCH_KINDS = frozenset(
-    {"input_receipt", "request_result", "control_receipt", "host_delivery"}
+    {"input_receipt", "request_result", "control_receipt", "host_delivery", _INTERRUPTED_CLEANUP}
 )
 # S1-4（D-4）：stop 新增收敛中（stop_convergence_pending，继续轮询）与退出未确认（physical_exit_unconfirmed，回送结论）。
 _CONTROL_RECEIPT_STATES = frozenset(
@@ -196,6 +199,7 @@ def _terminal_claim_receipt(record: PendingGatewayReply, disposition: str, reaso
         'component_receipts': list(record.dispatch.get('component_receipts', ())),
         'channel': record.channel, 'target': record.user_id, 'reply_to': record.message_id,
         'conversation_id': record.conversation_id,
+        'channel_chat_type': record.channel_chat_type, 'channel_chat_id': record.channel_chat_id,
         'reply_policy': record.reply_policy,
         'payload_sha256': record.dispatch.get('payload_sha256', ''),
         'progress_draft': dict(record.progress_draft),
@@ -408,6 +412,17 @@ class PendingGatewayReply:
     def stable_id(self) -> str:
         return self.operation_id if self.watch_kind == "control_receipt" else self.request_id
 
+    @property
+    def interrupted_card_id(self) -> str:
+        if self.progress_draft.get("render_kind") != "card" or self.progress_draft.get("interrupted_card_recalled") is True:
+            return ""
+        card_id = self.progress_draft.get("display_message_id") or self.progress_draft.get("message_id")
+        if not card_id:
+            card_id = next((entry.get("provider_message_id") for entry in self.dispatch.get("component_receipts", ())
+                            if isinstance(entry, dict) and entry.get("component_id") == "progress:0"
+                            and entry.get("phase") == "send_confirmed"), "")
+        return str(card_id) if card_id and card_id != self.message_id else ""
+
 
 # LLM: Input/control receipt polling and placeholder cleanup form one post-submit reconciliation
 # capability; bundling them keeps worker construction small without creating a second execution path.
@@ -419,6 +434,7 @@ class GatewayReplyReceiptCallbacks:
         [PendingGatewayReply], GatewayControlReceiptResult | None
     ] | None = None
     clear_placeholder: Callable[[PendingGatewayReply], None] | None = None
+    cleanup_interrupted: Callable[[PendingGatewayReply], tuple[bool, bool]] | None = None
 
 
 # LLM: This mixin contains only per-record lease transitions. The concrete store supplies paths,
@@ -440,16 +456,17 @@ class _GatewayReplyClaimStoreMixin:
             raise ValueError("pending gateway reply claim owner is required")
         expires_at = float(now) + max(1.0, float(ttl))
         stable_id = observed.stable_id
+        cleanup = observed.watch_kind == _INTERRUPTED_CLEANUP
         if self.root is None:
             with self._lock:
-                if self.was_sent(stable_id):
+                if not cleanup and self.was_sent(stable_id):
                     return None
                 current = self._volatile_pending.get(stable_id)
                 if current != observed:
                     return None
                 if current.claim_owner and current.claim_expires_at > now:
                     return None
-                if _dispatch_claim_blocked(current):
+                if not cleanup and _dispatch_claim_blocked(current):
                     return None
                 claimed = replace(
                     current,
@@ -462,15 +479,20 @@ class _GatewayReplyClaimStoreMixin:
         self._ensure_dirs()
         path = self._pending_path(stable_id)
         with locked_json_path(path):
-            if self.was_sent(stable_id):
+            if not cleanup and self.was_sent(stable_id):
                 return None
-            current = self._read_pending(path) if path.exists() else None
+            current = self._read_pending(path, include_sent=cleanup)
             if current != observed or current is None:
                 return None
             if current.claim_owner and current.claim_expires_at > now:
                 return None
-            if _dispatch_claim_blocked(current):
+            if not cleanup and _dispatch_claim_blocked(current):
                 return None
+            if cleanup and not self.was_sent(stable_id):
+                self._write_interrupted_receipt(current, cleanup_pending=True)
+            if cleanup:
+                _sync_parent_directory(path)
+                _sync_parent_directory(self._sent_path(stable_id))
             claimed = replace(
                 current,
                 claim_owner=normalized_owner,
@@ -506,9 +528,10 @@ class _GatewayReplyClaimStoreMixin:
             claim_expires_at=0.0 if release else expected.claim_expires_at,
         )
         stable_id = expected.stable_id
+        cleanup = expected.watch_kind == _INTERRUPTED_CLEANUP
         if self.root is None:
             with self._lock:
-                if self.was_sent(stable_id):
+                if not cleanup and self.was_sent(stable_id):
                     return None
                 current = self._volatile_pending.get(stable_id)
                 if current != expected:
@@ -518,12 +541,12 @@ class _GatewayReplyClaimStoreMixin:
         self._ensure_dirs()
         path = self._pending_path(stable_id)
         with locked_json_path(path):
-            if self.was_sent(stable_id):
+            if not cleanup and self.was_sent(stable_id):
                 return None
-            current = self._read_pending(path) if path.exists() else None
+            current = self._read_pending(path, include_sent=cleanup)
             if current != expected:
                 return None
-            self._write_pending(path, committed)
+            self._write_pending(path, committed, durable=cleanup)
             return committed
 
     # LLM: WAIT releases only the current epoch, never a newer claimant.
@@ -609,6 +632,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 if self.was_sent(stable_id):
                     return None, False
                 current = self._volatile_pending.get(stable_id)
+                if current is not None and current.watch_kind == _INTERRUPTED_CLEANUP:
+                    return None, False
                 if current is not None:
                     _ensure_same_pending_route(
                         current,
@@ -627,6 +652,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             current = self._read_pending(path) if path.exists() else None
             if path.exists() and current is None:
                 raise RuntimeError("pending gateway reply record is unreadable")
+            if current is not None and current.watch_kind == _INTERRUPTED_CLEANUP:
+                return None, False
             if current is not None:
                 _ensure_same_pending_route(
                     current,
@@ -698,10 +725,22 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     def due_page(self, now: float, *, after: tuple[float, float, str] | None = None):
         return self._pending_page(limit=128, after=after, now=now)
 
+    def due_cleanup(self, now: float, *, after: tuple[float, float, str] | None = None):
+        return self._pending_page(limit=1, now=now, after=after, cleanup=True)
+
+    def is_current_claim(self, expected: PendingGatewayReply) -> bool:
+        stable_id = expected.stable_id
+        if self.root is None:
+            with self._lock:
+                return not self.was_sent(stable_id) and self._volatile_pending.get(stable_id) == expected
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            return self._read_pending(path) == expected
+
     def for_request(self, request_id: str) -> list[PendingGatewayReply]:
         return self._pending_page(limit=128, request_id=request_id)[0]
 
-    def _pending_page(self, *, limit, after=None, now=None, request_id=None):
+    def _pending_page(self, *, limit, after=None, now=None, request_id=None, cleanup=False):
         if not 1 <= limit <= 128:
             raise ValueError("reply pending limit must be between 1 and 128")
         sort_key = _reply_pending_key if now is None else _reply_due_key
@@ -711,6 +750,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             with self._lock:
                 records = (record for record in self._volatile_pending.values()
                     if sort_key(record) > cursor
+                    and (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup
                     and (now is None or (record.watch_kind != 'host_delivery' and _reply_due_at(record) <= now))
                     and (request_id is None or record.request_id == request_id))
                 page = sorted(records, key=sort_key)[:limit]
@@ -719,7 +759,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         if not index.exists():
             return [], None
         placeholders = ', '.join('?' for _ in cursor)
-        terms = [f"({ordering}) > ({placeholders})"]
+        watch_filter = "watch_kind = 'interrupted_cleanup'" if cleanup else "watch_kind != 'interrupted_cleanup'"
+        terms = [f"({ordering}) > ({placeholders})", watch_filter]
         args = list(cursor)
         if now is not None:
             terms += ["watch_kind != 'host_delivery'", "due_at <= ?"]
@@ -731,9 +772,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             rows = db.execute(
                 f"SELECT key, {ordering} FROM pending WHERE " + " AND ".join(terms)
                 + f" ORDER BY {ordering} LIMIT ?", (*args, limit)).fetchall()
-        records = (self._read_pending(self.root / 'pending' / (row[0] + '.json'))
+        records = (self._read_pending(self.root / 'pending' / (row[0] + '.json'), include_sent=cleanup)
                    for row in rows if re.fullmatch(r'[a-f0-9]{64}', row[0]))
         page = [record for record in records if record is not None
+                and (record.watch_kind == _INTERRUPTED_CLEANUP) == cleanup
                 and (now is None or _reply_due_at(record) <= now)
                 and (request_id is None or record.request_id == request_id)]
         return page, tuple(rows[-1][1:]) if len(rows) == limit else None
@@ -756,9 +798,11 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
         with private_projection_connection(self.root / 'pending.sqlite3') as db:
             db.execute("INSERT OR IGNORE INTO intents VALUES (?)", (key,))
 
-    def _write_pending(self, path: Path, record: PendingGatewayReply) -> None:
+    def _write_pending(self, path: Path, record: PendingGatewayReply, *, durable: bool = False) -> None:
         self._begin_pending(path.stem)
         _atomic_write_json(path, record.to_dict())
+        if durable:
+            _sync_parent_directory(path)
         self._settle_pending(path.stem, record)
 
     def _settle_pending(self, key: str, record: PendingGatewayReply | None) -> None:
@@ -789,7 +833,7 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             path = directory / (key + '.json')
             with locked_json_path(path):
                 item = self._read_pending(path, include_sent=True)
-                if item is not None and self.was_sent(item.stable_id):
+                if item is not None and item.watch_kind != _INTERRUPTED_CLEANUP and self.was_sent(item.stable_id):
                     # sent 墓碑由原保留策略管理，只退役对应旧 pending。
                     path.unlink(missing_ok=True)
                     item = None
@@ -838,16 +882,21 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
     # LLM: Failed receipt writes retain their volatile proof without an expiry timestamp.
     # 函数用途: 记录已发送回执，只有成功落盘的内存标记允许日后退役。
     def mark_sent(self, record: PendingGatewayReply) -> None:
+        self._mark_unfenced_terminal(record, "sent")
+
+    def mark_discarded(self, record: PendingGatewayReply, *, reason: str) -> None:
+        self._mark_unfenced_terminal(record, "discarded", reason or "interrupted")
+
+    def _mark_unfenced_terminal(self, record: PendingGatewayReply, disposition: str, reason: str = "") -> None:
         stable_id = record.stable_id
+        terminal = {"request_id": record.request_id, "operation_id": record.operation_id, "disposition": disposition}
+        if reason:
+            terminal["reason"] = reason
         with self._lock:
             # Guard the already-completed external side effect in this process even if the
             # receipt filesystem becomes unhealthy after the channel accepted the message.
             self._volatile_sent.add(stable_id)
-            self._volatile_receipts[stable_id] = {
-                "request_id": record.request_id,
-                "operation_id": record.operation_id,
-                "disposition": "sent",
-            }
+            self._volatile_receipts[stable_id] = terminal
             if self.root is None:
                 self._volatile_pending.pop(stable_id, None)
                 return
@@ -861,9 +910,8 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                 {
                     "schema_version": _SCHEMA_VERSION,
                     **_correlation_fields(record),
-                    "request_id": record.request_id,
-                    "operation_id": record.operation_id,
                     "sent_at": time.time(),
+                    **terminal,
                 },
             )
             with self._lock:
@@ -873,45 +921,166 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
             self._settle_pending(pending_path.stem, None)
             cleanup()
 
-    # LLM: A discard receipt is terminal delivery state for one interrupted request, preventing restart replay.
-    # 函数用途: 持久标记中断请求的迟到回复已丢弃，避免重启后再发给用户。
-    def mark_discarded(self, record: PendingGatewayReply, *, reason: str) -> None:
-        """Retire a reply whose originating run was explicitly interrupted."""
-        stable_id = record.stable_id
-        with self._lock:
-            self._volatile_sent.add(stable_id)
-            self._volatile_receipts[stable_id] = {
-                "request_id": record.request_id,
-                "operation_id": record.operation_id,
-                "disposition": "discarded",
-                "reason": str(reason or "interrupted"),
-            }
-            if self.root is None:
-                self._volatile_pending.pop(stable_id, None)
-                return
-            self._volatile_durable_at.pop(stable_id, None)
-        self._ensure_dirs()
-        pending_path = self._pending_path(stable_id)
-        with terminal_json_path(pending_path) as cleanup:
-            self._begin_pending(pending_path.stem)
-            _atomic_write_json(
-                self._sent_path(stable_id),
-                {
-                    "schema_version": _SCHEMA_VERSION,
-                    **_correlation_fields(record),
-                    "request_id": record.request_id,
-                    "operation_id": record.operation_id,
-                    "sent_at": time.time(),
-                    "disposition": "discarded",
-                    "reason": str(reason or "interrupted"),
-                },
-            )
+    def discard_interrupted(self, scope: PendingGatewayReply) -> bool:
+        """在原稳定 ID 锁内撤销旧认领，并保全该回合的外发证据。"""
+        stable_id = scope.request_id
+        if not stable_id or (scope.channel == "feishu" and not scope.conversation_id):
+            return False
+        target = PendingGatewayReply(stable_id, scope.channel, scope.user_id, "",
+                                    conversation_id=scope.conversation_id,
+                                    channel_chat_type=scope.channel_chat_type, channel_chat_id=scope.channel_chat_id)
+        if self.root is None:
             with self._lock:
-                self._volatile_durable_at.pop(stable_id, None)
-                self._volatile_durable_at[stable_id] = time.time()
-            pending_path.unlink(missing_ok=True)
-            self._settle_pending(pending_path.stem, None)
+                if self.was_sent(stable_id):
+                    return False
+                current = self._volatile_pending.get(stable_id)
+                if current is not None and not _matches_interrupted_scope(current, scope):
+                    return False
+                record = current or target
+                needs_cleanup = bool(record.progress_handle or record.interrupted_card_id)
+                if needs_cleanup:
+                    self._volatile_pending[stable_id] = _interrupted_cleanup(record)
+                else:
+                    self._volatile_pending.pop(stable_id, None)
+                self._write_interrupted_receipt(record, cleanup_pending=needs_cleanup)
+                return True
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with terminal_json_path(path) as cleanup:
+            if self.was_sent(stable_id):
+                receipt = self.terminal_receipt(stable_id)
+                if not _matches_stop_receipt(receipt, scope):
+                    return False
+                _sync_parent_directory(path)
+                _sync_parent_directory(self._sent_path(stable_id))
+                return True
+            current = self._read_pending(path)
+            if current is None and path.exists():
+                raise RuntimeError("pending gateway reply record is unreadable")
+            if current is not None and not _matches_interrupted_scope(current, scope):
+                return False
+            record = current or target
+            needs_cleanup = bool(record.progress_handle or record.interrupted_card_id)
+            if needs_cleanup and record.watch_kind != _INTERRUPTED_CLEANUP:
+                self._write_pending(path, _interrupted_cleanup(record), durable=True)
+            if needs_cleanup:
+                _sync_parent_directory(path)
+            # 清理责任先于终态落盘，崩溃后同一 pending 可以补齐回执；旧 claim 已失效。
+            self._write_interrupted_receipt(record, cleanup_pending=needs_cleanup)
+            if not needs_cleanup:
+                if current is not None:
+                    self._begin_pending(path.stem)
+                    path.unlink()
+                    _sync_parent_directory(path)
+                    self._settle_pending(path.stem, None)
+                cleanup()
+            return True
+
+    def _write_interrupted_receipt(self, record: PendingGatewayReply, *, cleanup_pending: bool) -> None:
+        receipt = _terminal_claim_receipt(record, "discarded", "conversation_user_stop")
+        receipt.update(
+            effect_outcome="unknown" if record.dispatch else "not_started",
+            cleanup_status="pending" if cleanup_pending else "not_required",
+        )
+        if self.root is None:
+            self._volatile_sent.add(record.stable_id)
+            self._volatile_receipts[record.stable_id] = receipt
+        else:
+            path = self._sent_path(record.stable_id)
+            _atomic_write_json(path, receipt)
+            _sync_parent_directory(path.parent)
+            _sync_parent_directory(path)
+
+    def attach_interrupted_placeholder(self, record: PendingGatewayReply) -> bool:
+        """接回在旧回合取消之后才取得的精确占位句柄。"""
+        if not record.progress_handle or record.watch_kind not in {"request_result", "input_receipt"}:
+            return False
+        stable_id = record.stable_id
+        if self.root is None:
+            with self._lock:
+                receipt = self.terminal_receipt(stable_id)
+                if not _matches_absent_stop_receipt(receipt, record) or stable_id in self._volatile_pending:
+                    return False
+                self._volatile_pending[stable_id] = _interrupted_cleanup(record)
+                receipt["cleanup_status"] = "pending"
+                return True
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            receipt = self.terminal_receipt(stable_id)
+            if not _matches_absent_stop_receipt(receipt, record) or path.exists():
+                return False
+            self._write_pending(path, _interrupted_cleanup(record), durable=True)
+            receipt["cleanup_status"] = "pending"
+            receipt_path = self._sent_path(stable_id)
+            _atomic_write_json(receipt_path, receipt)
+            _sync_parent_directory(receipt_path)
+            return True
+
+    def attach_interrupted_card(self, record: PendingGatewayReply, components: tuple[dict, ...]) -> bool:
+        """只接收原 claim 已开始的 progress:0 回传的供应商卡片 ID。"""
+        acknowledged = _confirmed_progress_card(record, components)
+        if acknowledged is None:
+            return False
+        stable_id = record.stable_id
+        if self.root is None:
+            with self._lock:
+                receipt = self._volatile_receipts.get(stable_id)
+                current = self._volatile_pending.get(stable_id)
+                resumed = _late_interrupted_card(record, acknowledged, receipt, current)
+                if resumed is None:
+                    return False
+                self._volatile_pending[stable_id] = resumed
+                receipt.update(cleanup_status="pending", interrupted_card_id=resumed.interrupted_card_id)
+                return True
+        self._ensure_dirs()
+        path = self._pending_path(stable_id)
+        with locked_json_path(path):
+            receipt = self.terminal_receipt(stable_id)
+            current = self._read_pending(path, include_sent=True)
+            if current is None and path.exists():
+                raise OSError("GATEWAY_REPLY_STOP_CLEANUP_UNREADABLE")
+            resumed = _late_interrupted_card(record, acknowledged, receipt, current)
+            if resumed is None:
+                return False
+            self._write_pending(path, resumed, durable=True)
+            receipt.update(cleanup_status="pending", interrupted_card_id=resumed.interrupted_card_id)
+            receipt_path = self._sent_path(stable_id)
+            _atomic_write_json(receipt_path, receipt)
+            _sync_parent_directory(receipt_path)
+            return True
+
+    def finish_interrupted_cleanup(self, record: PendingGatewayReply, *, reaction_done: bool, card_done: bool) -> bool:
+        """提交已领取清理的最终结果，原停止回执与供应商投递证据保持原样。"""
+        status = "completed" if reaction_done and card_done else "unconfirmed"
+        stable_id = record.stable_id
+        if self.root is None:
+            with self._lock:
+                if self._volatile_pending.get(stable_id) != record:
+                    return False
+                receipt = self._volatile_receipts[stable_id]
+                receipt.update(cleanup_status=status, cleanup_claim_epoch=record.claim_epoch,
+                               reaction_cleared=reaction_done, progress_card_recalled=card_done)
+                self._volatile_pending.pop(stable_id)
+                return True
+        path = self._pending_path(stable_id)
+        with terminal_json_path(path) as cleanup:
+            if self._read_pending(path, include_sent=True) != record:
+                return False
+            receipt = self.terminal_receipt(stable_id)
+            if receipt is None:
+                raise OSError("GATEWAY_REPLY_STOP_RECEIPT_MISSING")
+            receipt.update(cleanup_status=status, cleanup_claim_epoch=record.claim_epoch,
+                           reaction_cleared=reaction_done, progress_card_recalled=card_done)
+            self._begin_pending(path.stem)
+            receipt_path = self._sent_path(stable_id)
+            _atomic_write_json(receipt_path, receipt)
+            _sync_parent_directory(receipt_path)
+            path.unlink()
+            _sync_parent_directory(path)
+            self._settle_pending(path.stem, None)
             cleanup()
+            return True
 
     # LLM: 原 sent 回执保留逻辑消息序号和实际 claim epoch；旧 owner/epoch 不能覆盖新的 unknown/sent。
     # 函数用途: 以同一文件 CAS 提交外发终态及其消息身份，成功后删除 pending。
@@ -1104,6 +1273,10 @@ class GatewayReplyDeliveryStore(_GatewayReplyClaimStoreMixin):
                     CREATE INDEX IF NOT EXISTS pending_request ON pending(request_id, created_at, stable_id);
                     CREATE INDEX IF NOT EXISTS pending_due ON pending(due_at, created_at, stable_id)
                         WHERE watch_kind != 'host_delivery';
+                    CREATE INDEX IF NOT EXISTS pending_cleanup_due ON pending(due_at, created_at, stable_id)
+                        WHERE watch_kind = 'interrupted_cleanup';
+                    CREATE INDEX IF NOT EXISTS pending_delivery_due ON pending(due_at, created_at, stable_id)
+                        WHERE watch_kind != 'host_delivery' AND watch_kind != 'interrupted_cleanup';
                     CREATE TABLE IF NOT EXISTS intents (key TEXT PRIMARY KEY);
                     CREATE TABLE IF NOT EXISTS migration (legacy INTEGER NOT NULL, cookie TEXT NOT NULL);
                 """)
@@ -1369,6 +1542,9 @@ class _GatewayControlReceiptWorkerMixin(_GatewayQuarantineTerminalizeMixin):
         if bound is None:
             return 0
         record = bound
+        if (record.control_kind == "stop" and result.delivery_status == "accepted"
+                and result.control_state in {"completed", "stop_convergence_pending", "physical_exit_unconfirmed"}):
+            self.discard_interrupted(record)
         if result.control_state == "terminal_unknown":
             if record.control_kind != "steer":
                 self._terminalize_without_reply(
@@ -1560,10 +1736,17 @@ class _GatewayReplyDispatchWorkerMixin:
             committed = self.store.commit_claim(started, replace(started, dispatch=marker),
                 owner=self._claim_owner, epoch=started.claim_epoch, release=False)
             if committed is None:
+                if self.store.attach_interrupted_card(started, receipts):
+                    self._wake_cleanup.set()
                 raise RuntimeError('CHANNEL_SEND_FAILED')
             started = committed
 
+        def require_current():
+            if not self.store.is_current_claim(started):
+                raise RuntimeError('CHANNEL_REPLY_CLAIM_REVOKED')
+
         components = ComponentDeliveryState(started.dispatch.get('component_receipts', ()), persist=persist_components,
+            require_current=require_current,
             reply_policy=str(getattr(started, 'reply_policy', '') or ''))
         try:
             with component_delivery_scope(components):
@@ -1665,6 +1848,7 @@ class GatewayReplyDeliveryWorker(
         self._poll_input_receipt = receipt_callbacks.poll_input
         self._poll_control_receipt = receipt_callbacks.poll_control
         self._discard_input_receipt = receipt_callbacks.clear_placeholder
+        self._cleanup_interrupted = receipt_callbacks.cleanup_interrupted
         self._poll_interval = max(0.01, float(poll_interval))
         self.stream_preview_max_chars = 100
         self._claim_owner = lease.owner or (
@@ -1673,14 +1857,17 @@ class GatewayReplyDeliveryWorker(
         self._claim_ttl = lease.ttl_seconds
         self._stop = threading.Event()
         self._wake = threading.Event()
+        self._wake_cleanup = threading.Event()
         self._event_hub = event_hub
         self._hub_subscriptions = {}
         self._state_lock = threading.Lock()
         self._run_lock = threading.Lock()
         self._thread: threading.Thread | None = None
+        self._cleanup_thread: threading.Thread | None = None
         self._initial_controls: list[PendingGatewayReply] = []
         # 投递循环异常日志的限频状态：只在投递线程内访问，不需要加锁。
         self._due_after: tuple[float, float, str] | None = None
+        self._cleanup_after: tuple[float, float, str] | None = None
         self._loop_error_last = ""
         self._loop_error_key = ""
         self._loop_error_log_at = 0.0
@@ -1697,69 +1884,113 @@ class GatewayReplyDeliveryWorker(
         self._wake.set()
         return current, created
 
-    # LLM: Serialize discard against the delivery poll so an interrupted reply cannot race into the adapter.
-    # 函数用途: 在投递锁内同步退役匹配的待回送记录。
-    def discard_where(
-        self,
-        predicate: Callable[[PendingGatewayReply], bool],
-        *,
-        reason: str,
-        request_id: str | None = None,
-    ) -> list[PendingGatewayReply]:
-        """Synchronously retire matching replies, excluding an in-flight delivery race."""
-        discarded: list[PendingGatewayReply] = []
-        with self._run_lock:
-            records = self.store.for_request(request_id) if request_id else self.store.pending()
-            for record in records:
-                if not predicate(record):
-                    continue
-                self.store.mark_discarded(record, reason=reason)
-                discarded.append(record)
-        return discarded
+    def discard_interrupted(self, scope: PendingGatewayReply) -> None:
+        if self.store.discard_interrupted(scope):
+            self._wake_cleanup.set()
+
+    def attach_interrupted_placeholder(self, record: PendingGatewayReply) -> bool:
+        if not self.store.attach_interrupted_placeholder(record):
+            return False
+        self._wake_cleanup.set()
+        return True
 
     def start(self) -> None:
         with self._state_lock:
             if self._thread is not None and self._thread.is_alive():
                 self._wake.set()
                 return
+            if self._cleanup_thread is not None and self._cleanup_thread.is_alive():
+                return
             self._stop.clear()
             self._thread = threading.Thread(target=self._run, name="gateway-reply-delivery", daemon=True)
             self._thread.start()
+            if self._cleanup_interrupted is not None:
+                self._cleanup_thread = threading.Thread(target=self._run_cleanup, name="gateway-reply-cleanup", daemon=True)
+                self._cleanup_thread.start()
 
     def stop(self, timeout: float = 6.0) -> None:
+        deadline = monotonic() + max(0.0, timeout)
         self._stop.set()
         self._wake.set()
+        self._wake_cleanup.set()
         with self._state_lock:
             thread = self._thread
-        if thread is not None and thread is not threading.current_thread():
-            thread.join(timeout=max(0.0, timeout))
+            cleanup = self._cleanup_thread
+        for running in (thread, cleanup):
+            if running is not None and running is not threading.current_thread():
+                running.join(timeout=max(0.0, deadline - monotonic()))
         if thread is None or not thread.is_alive():
             self.store.close()
 
-    # LLM: Maintenance runs after delivery under the existing worker lock; failures never change delivered count.
-    # 函数用途: 投递完成后顺手跑一片共享维护，组合入口同样生效。
     def run_once(self) -> int:
         """Poll and deliver each currently ready record once. Useful for deterministic tests too."""
-        if not self._run_lock.acquire(blocking=False):
-            return 0
-        try:
-            now = time.time()
+        now = time.time()
+        with self._run_lock:
             self.store.maintain_pending()
             records, self._due_after = self.store.due_page(now, after=self._due_after)
             self._sync_hub_subscriptions(records)
-            initial_controls = None
-            if threading.current_thread() is self._thread and self._poll_interval > _INITIAL_CONTROL_REPOLL_SECONDS:
-                initial_controls = self._initial_controls
-            delivered = self._process_ready_records(records, now, initial_controls=initial_controls)
+        initial_controls = None
+        if threading.current_thread() is self._thread and self._poll_interval > _INITIAL_CONTROL_REPOLL_SECONDS:
+            initial_controls = self._initial_controls
+        delivered = self._process_ready_records(records, now, initial_controls=initial_controls)
+        if self._cleanup_thread is None:
+            self._cleanup_once(now)
+        try:
+            self.store.maintain_sent_receipts(now=now)
+        except InterruptedError:
+            raise
+        except Exception as exc:
+            self._log_loop_error(exc)
+        return delivered
+
+    def _run_cleanup(self) -> None:
+        while not self._stop.is_set():
+            self._wake_cleanup.clear()
             try:
-                self.store.maintain_sent_receipts(now=now)
-            except InterruptedError:
-                raise
+                if self._cleanup_once(time.time()):
+                    continue
             except Exception as exc:
-                self._log_loop_error(exc)
-            return delivered
-        finally:
-            self._run_lock.release()
+                _LOGGER.warning("gateway reply cleanup pass failed error_type=%s", type(exc).__name__)
+            self._wake_cleanup.wait(self._poll_interval)
+
+    def _cleanup_once(self, now: float) -> bool:
+        callback = self._cleanup_interrupted
+        if callback is None or self._stop.is_set():
+            return False
+        records, self._cleanup_after = self.store.due_cleanup(now, after=self._cleanup_after)
+        for record in records:
+            claimed = self.store.claim(record, owner=self._claim_owner, now=now, ttl=self._claim_ttl)
+            if claimed is None:
+                continue
+            try:
+                receipt = self.store.terminal_receipt(claimed.stable_id) or {}
+                if (receipt.get("cleanup_status") in {"completed", "unconfirmed"}
+                        and receipt.get("cleanup_claim_epoch") == record.claim_epoch):
+                    reaction_done = receipt.get("reaction_cleared") is True
+                    card_done = receipt.get("progress_card_recalled") is True
+                    self.store.finish_interrupted_cleanup(claimed, reaction_done=reaction_done, card_done=card_done)
+                    return True
+                reaction_done, card_done = callback(claimed)
+            except Exception as exc:
+                _LOGGER.warning("gateway reply cleanup failed request_ref=%s error_type=%s",
+                                _record_key(claimed.stable_id)[:16], type(exc).__name__)
+                reaction_done, card_done = False, False
+            attempts = claimed.delivery_attempts + 1
+            if reaction_done and card_done or attempts >= _INTERRUPTED_CLEANUP_MAX_ATTEMPT_COUNT:
+                self.store.finish_interrupted_cleanup(claimed, reaction_done=reaction_done, card_done=card_done)
+                if not (reaction_done and card_done):
+                    _LOGGER.warning("gateway stop feedback cleanup unconfirmed request_ref=%s",
+                                    _record_key(claimed.stable_id)[:16])
+            else:
+                draft = dict(claimed.progress_draft)
+                if card_done:
+                    draft["interrupted_card_recalled"] = True
+                updated = replace(claimed, progress_handle="" if reaction_done else claimed.progress_handle,
+                                  progress_draft=draft, delivery_attempts=attempts,
+                                  next_delivery_at=time.time() + 2 ** (attempts - 1))
+                self.store.commit_claim(claimed, updated, owner=self._claim_owner, epoch=claimed.claim_epoch)
+            return True
+        return False
 
     def _process_ready_records(
         self, records: Iterable[PendingGatewayReply], now: float, *,
@@ -1768,7 +1999,7 @@ class GatewayReplyDeliveryWorker(
         delivered = 0
         for record in records:
             try:
-                delivered += self._process_record(record, now, initial_controls=initial_controls)
+                delivered += self._process_record(record, max(now, time.time()), initial_controls=initial_controls)
             except InterruptedError:
                 raise
             except Exception as exc:
@@ -1821,7 +2052,7 @@ class GatewayReplyDeliveryWorker(
         self, claimed: PendingGatewayReply
     ) -> tuple[PendingGatewayReply, str] | None:
         response, quarantined = self._quarantine_aware(self._poll_response, claimed, "response")
-        if quarantined:
+        if quarantined or self.store.was_sent(claimed.stable_id):
             return None
         if response is not None and not claimed.dispatch:
             if claimed.progress_draft.get('render_kind') == 'card' and (
@@ -1951,18 +2182,15 @@ class GatewayReplyDeliveryWorker(
                 except Exception as exc:  # noqa: BLE001 投递线程必须活着，异常只记录不上抛
                     self._log_loop_error(exc)
                 next_poll_at = monotonic() + self._poll_interval
-                if (initial_controls and not self._wake.wait(_INITIAL_CONTROL_REPOLL_SECONDS)
-                        and self._run_lock.acquire(blocking=False)):
-                    try:
-                        # 事件先触发原全局轮询。超时只重读这几条，保留原扫描、维护和普通回复节拍。
-                        self._process_ready_records(initial_controls, time.time())
-                    finally:
-                        self._run_lock.release()
+                if initial_controls and not self._wake.wait(_INITIAL_CONTROL_REPOLL_SECONDS):
+                    # 事件先触发原全局轮询。超时只重读这几条，保留普通回复节拍。
+                    self._process_ready_records(initial_controls, time.time())
                 self._wake.wait(max(0.0, next_poll_at - monotonic()))
         finally:
-            for _, subscription in self._hub_subscriptions.values():
-                subscription.close()
-            self._hub_subscriptions.clear()
+            with self._run_lock:
+                for _, subscription in self._hub_subscriptions.values():
+                    subscription.close()
+                self._hub_subscriptions.clear()
 
             self.store.close()
 
@@ -2066,6 +2294,77 @@ def _ensure_same_pending_route(
         raise ValueError(
             f"pending gateway reply route conflict for request_id={candidate.request_id}"
         )
+
+
+def _matches_interrupted_scope(current: PendingGatewayReply, scope: PendingGatewayReply) -> bool:
+    if current.watch_kind not in {"request_result", "input_receipt", _INTERRUPTED_CLEANUP}:
+        return False
+    return (
+        (current.request_id, current.channel, current.user_id, current.conversation_id)
+        == (scope.request_id, scope.channel, scope.user_id, scope.conversation_id)
+        and all(not original or not bound or original == bound for original, bound in (
+            (current.channel_chat_type, scope.channel_chat_type),
+            (current.channel_chat_id, scope.channel_chat_id),
+        ))
+    )
+
+
+def _matches_stop_receipt(receipt: dict[str, object] | None, record: PendingGatewayReply) -> bool:
+    return (
+        receipt is not None and receipt.get("reason") == "conversation_user_stop"
+        and receipt.get("disposition") == "discarded"
+        and (receipt.get("request_id"), receipt.get("channel"), receipt.get("target"), receipt.get("conversation_id"))
+        == (record.request_id, record.channel, record.user_id, record.conversation_id)
+        and all(not original or not bound or original == bound for original, bound in (
+            (receipt.get("channel_chat_type"), record.channel_chat_type),
+            (receipt.get("channel_chat_id"), record.channel_chat_id),
+        ))
+    )
+
+
+def _matches_absent_stop_receipt(receipt: dict[str, object] | None, record: PendingGatewayReply) -> bool:
+    return (_matches_stop_receipt(receipt, record) and not receipt.get("reply_to")
+            and receipt.get("cleanup_status") == "not_required")
+
+
+def _interrupted_cleanup(record: PendingGatewayReply) -> PendingGatewayReply:
+    return replace(record, watch_kind=_INTERRUPTED_CLEANUP, claim_owner="", claim_expires_at=0.0,
+                   delivery_attempts=0, next_delivery_at=0.0)
+
+
+def _confirmed_progress_card(record: PendingGatewayReply, components: tuple[dict, ...]) -> dict | None:
+    if (record.progress_draft.get("render_kind") != "card"
+            or not str(record.dispatch.get("message_sequence") or "").startswith("progress:")):
+        return None
+    return next((row for row in components if row.get("component_id") == "progress:0"
+                 and row.get("phase") == "send_confirmed"
+                 and isinstance(row.get("provider_message_id"), str)
+                 and row["provider_message_id"].startswith("om_")
+                 and row["provider_message_id"] != record.message_id), None)
+
+
+def _late_interrupted_card(record: PendingGatewayReply, acknowledged: dict, receipt: dict | None,
+                           current: PendingGatewayReply | None) -> PendingGatewayReply | None:
+    card_id = acknowledged["provider_message_id"]
+    if (not _matches_stop_receipt(receipt, record)
+            or receipt.get("claim_epoch") != record.claim_epoch
+            or receipt.get("message_key") != record.dispatch.get("message_key")
+            or receipt.get("interrupted_card_id") == card_id
+            or (current is not None and (
+                current.watch_kind != _INTERRUPTED_CLEANUP or not _matches_interrupted_scope(current, record)
+                or bool(current.interrupted_card_id)
+            ))):
+        return None
+    if not any(isinstance(row, dict) and row.get("component_id") == "progress:0"
+               and row.get("first_dispatch_at") is not None
+               and all(row.get(field) == acknowledged.get(field) for field in ("message_key", "payload_sha256", "first_dispatch_at"))
+               for row in receipt.get("component_receipts", ())):
+        return None
+    base = current or record
+    epoch = max(base.claim_epoch, int(receipt.get("cleanup_claim_epoch") or 0)) + 1
+    draft = {**base.progress_draft, "display_message_id": card_id, "interrupted_card_recalled": False}
+    handle = "" if receipt.get("reaction_cleared") is True else base.progress_handle
+    return replace(_interrupted_cleanup(base), claim_epoch=epoch, progress_draft=draft, progress_handle=handle)
 
 
 def _maintain_delivery_projection(path: Path) -> None:

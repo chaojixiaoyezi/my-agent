@@ -253,13 +253,16 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
         from .tui_upgrade_follow import terminal_released
 
         try:
-            release_tui_mouse_input(ctx.app)
+            try:
+                release_tui_mouse_input(ctx.app)
+            finally:
+                restore_terminal_mode(original_mode)
+                terminal_released()
+            title_controller = getattr(ctx.app, "_my_agent_title_controller", None)
+            if title_controller is not None:
+                title_controller.clear(ctx.app.output)
         finally:
-            restore_terminal_mode(original_mode)
-            terminal_released()
-        title_controller = getattr(ctx.app, "_my_agent_title_controller", None)
-        if title_controller is not None:
-            title_controller.clear(ctx.app.output)
+            _drain_tui_control_saves(ctx.app)
         if failure is not None:
             _print_tui_failure(ctx.app, exit_code=1, error=failure)
     if notification is not None and notification.signum:
@@ -273,6 +276,20 @@ def _run_tui_loop(ctx: TuiLoopContext) -> int:
         f"恢复：my-agent resume {ctx.current_session_id}"
     )
     return result
+
+
+def _drain_tui_control_saves(app: object) -> None:
+    import json
+
+    params = getattr(app, "_my_agent_control_params", None)
+    reconciler = getattr(params, "control_operation_reconciler", None)
+    if reconciler is None:
+        return
+    for failure in reconciler.close_and_drain():
+        next_step = "恢复会话后可以复制原命令。" if failure.effect_outcome == "not_started" else (
+            "恢复会话后先查看原消息状态，确认结果后再操作。"
+        )
+        _cprint(f"{failure.describe()}。{next_step}\n原命令 {json.dumps(failure.entry.command_text, ensure_ascii=False)}")
 
 
 # LLM: 只投影原异常或 preflight 留下的结构化引用；不展示异常正文，不把会话编号冒充 request_id。

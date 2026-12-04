@@ -10,9 +10,11 @@ import hashlib
 import logging
 import threading
 from collections import deque
+from collections.abc import Callable
+from dataclasses import dataclass
 from typing import Literal
 
-from .protocol import IncomingMessage
+from .protocol import FeishuEventDisposition, IncomingMessage
 
 logger = logging.getLogger(__name__)
 
@@ -28,7 +30,15 @@ UNLOCK_RESUME_RETRY_INITIAL_SECONDS = 0.5
 UNLOCK_RESUME_RETRY_MAX_SECONDS = 30.0
 
 EnqueueStatus = Literal["added", "duplicate", "full", "inactive"]
+PendingAuthStatus = Literal["saved", "already_processed", "expired", "full", "inactive", "sensitive", "conflict", "unavailable"]
 _MessageKey = tuple[str, str, str, str]
+
+
+@dataclass(frozen=True)
+class FeishuPendingAuth:
+    enqueue: Callable[[IncomingMessage, bool, bool], PendingAuthStatus]
+    resume: Callable[[str], bool]
+    check_replay: Callable[[IncomingMessage], FeishuEventDisposition | None] | None = None
 
 
 class FeishuUnlockQueue:
@@ -192,6 +202,9 @@ class FeishuUnlockResumeMixin:
     # LLM: 生命周期锁内先核本代未停止、取得 drain 所有权并登记真实线程及代次，再启动；已停止的代次不起新续送。
     # 函数用途: 解锁成功后异步沿唯一正常分发入口续送原消息；重复卡片回调只启动一次。
     def _resume_pending_unlock_messages(self, user_id: str) -> bool:
+        pending_auth = getattr(self, "_pending_auth", None)
+        if pending_auth is not None:
+            return pending_auth.resume(user_id)
         queue = self._pending_unlock_messages
         if queue is None:
             return False

@@ -130,6 +130,7 @@ class TuiActiveInputReconciler:
         initial_delay: float,
         maximum_delay: float,
         idle_delay: float = 0.0,
+        on_payload_too_large: Callable[[TuiActiveInputOutboxEntry, int | None], None] | None = None,
     ) -> None:
         self.path = Path(path)
         self.submit = submit
@@ -137,6 +138,7 @@ class TuiActiveInputReconciler:
         self.on_accepted = on_accepted
         self.on_queued = on_queued
         self.on_rejected = on_rejected
+        self.on_payload_too_large = on_payload_too_large
         self.on_auth_rejected = on_auth_rejected
         self.on_conflict = on_conflict
         self.on_unconfirmed = on_unconfirmed
@@ -149,6 +151,8 @@ class TuiActiveInputReconciler:
         self._wake = threading.Event()
         self._lock = threading.RLock()
         self._worker: threading.Thread | None = None
+        # 只有最早的未确认 POST 会收到拒收回执。清理落盘失败时，只重试本地删除。
+        self._payload_rejection: tuple[str, ActiveTurnInputResult] | None = None
         try:
             restored = self._read_entries()
         except Exception as exc:
@@ -230,10 +234,21 @@ class TuiActiveInputReconciler:
     # UNCONFIRMED (server terminal_unknown) is final: finish the row once and never resend it.
     # 函数用途: 对账一条消息，并按 accepted、queued、rejected、conflict、最终未确认或 unknown 更新持久状态。
     def _reconcile_one(self, entry: TuiActiveInputOutboxEntry) -> None:
-        try:
-            result = self.status(entry.request_id) if entry.request_id else self.submit(entry)
-        except Exception:
-            result = ActiveTurnInputResult(ActiveTurnInputDelivery.UNKNOWN)
+        pending_rejection = self._payload_rejection
+        if pending_rejection is not None and pending_rejection[0] == entry.message_id:
+            result = pending_rejection[1]
+        else:
+            try:
+                result = self.status(entry.request_id) if entry.request_id else self.submit(entry)
+            except Exception:
+                result = ActiveTurnInputResult(ActiveTurnInputDelivery.UNKNOWN)
+        if result.delivery is ActiveTurnInputDelivery.PAYLOAD_TOO_LARGE and not entry.request_id:
+            self._payload_rejection = (entry.message_id, result)
+            removed = self._remove(entry.message_id)
+            self._payload_rejection = None
+            if removed and self.on_payload_too_large is not None:
+                self.on_payload_too_large(entry, result.payload_limit_bytes)
+            return
         if result.delivery is ActiveTurnInputDelivery.ACCEPTED:
             if self._finish(entry.message_id, lambda: self.on_accepted(entry)):
                 return
@@ -280,9 +295,14 @@ class TuiActiveInputReconciler:
             callback()
         except Exception:
             return False
+        self._remove(message_id)
+        return True
+
+    def _remove(self, message_id: str) -> bool:
         with self._lock, locked_file_transition(self._transition_path()):
             entries = self._read_entries_locked()
-            entries.pop(message_id, None)
+            if entries.pop(message_id, None) is None:
+                return False
             self._write_entries_locked(entries)
         return True
 

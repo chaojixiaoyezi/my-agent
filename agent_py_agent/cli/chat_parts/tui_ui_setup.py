@@ -754,7 +754,8 @@ def _assemble_tui_application(
     )
     model_host = FloatContainer(content=body, floats=[])
     layout = Layout(model_host, focused_element=parts.input_area)
-    key_bindings = ConditionalKeyBindings(_make_tui_keybindings(params, parts),
+    keybinding_params = _make_tui_keybinding_params(params, parts)
+    key_bindings = ConditionalKeyBindings(_tui_create_keybindings(keybinding_params),
         Condition(lambda: not getattr(app, "_my_agent_model_menu_active", False)))
     app = TuiApplication(
         layout=layout,
@@ -778,6 +779,7 @@ def _assemble_tui_application(
             parts.runtime,
         ),
     )
+    app._my_agent_control_params = keybinding_params
     app._my_agent_model_float_container = model_host
     app._my_agent_model_menu_active = False
     _configure_escape_timeouts(app)
@@ -952,43 +954,41 @@ def make_tui_app(params: MakeTuiAppParams):
 
 # LLM: keybinding 继承同一 typed view/runtime/local_run_ref；界面不查询或猜测资源执行身份。
 # 函数用途: 把 app 状态组装为输入控制器参数。
-def _make_tui_keybindings(
+def _make_tui_keybinding_params(
     app_config: MakeTuiAppParams,
     parts: _TuiAppParts,
-):
-    return _tui_create_keybindings(
-        TuiCreateKeybindingsParams(
-            parts.input_area,
-            parts.transcript_view,
-            None,
-            app_config.agent,
-            app_config.args,
-            app_config.runtime_inject,
-            app_config.prompt_files,
-            app_config.use_gateway,
-            app_config.paths,
-            app_config.state_lock,
-            app_config.is_running_ref,
-            app_config.pending_jobs_ref,
-            app_config.running_prompt_ref,
-            app_config.running_request_id_ref,
-            app_config.running_started_at_ref,
-            app_config.shutting_down_ref,
-            app_config.stop_event,
-            app_config.assistant_outputs,
-            app_config.jobs,
-            app_config.pending_jobs_ref_for_enqueue,
-            app_config.current_session_id,
-            parts.interaction,
-            parts.history_search_area,
-            parts.transcript_state,
-            parts.transcript_search_area,
-            parts.permission_feedback_area,
-            CHAT_TRANSCRIPT_SCROLL_LINE_COUNT,
-            app_config.tui_runtime,
-            agent_navigation=app_config.agent_navigation,
-            local_run_ref=app_config.local_run_ref,
-        )
+) -> TuiCreateKeybindingsParams:
+    return TuiCreateKeybindingsParams(
+        parts.input_area,
+        parts.transcript_view,
+        None,
+        app_config.agent,
+        app_config.args,
+        app_config.runtime_inject,
+        app_config.prompt_files,
+        app_config.use_gateway,
+        app_config.paths,
+        app_config.state_lock,
+        app_config.is_running_ref,
+        app_config.pending_jobs_ref,
+        app_config.running_prompt_ref,
+        app_config.running_request_id_ref,
+        app_config.running_started_at_ref,
+        app_config.shutting_down_ref,
+        app_config.stop_event,
+        app_config.assistant_outputs,
+        app_config.jobs,
+        app_config.pending_jobs_ref_for_enqueue,
+        app_config.current_session_id,
+        parts.interaction,
+        parts.history_search_area,
+        parts.transcript_state,
+        parts.transcript_search_area,
+        parts.permission_feedback_area,
+        CHAT_TRANSCRIPT_SCROLL_LINE_COUNT,
+        app_config.tui_runtime,
+        agent_navigation=app_config.agent_navigation,
+        local_run_ref=app_config.local_run_ref,
     )
 
 

@@ -596,7 +596,7 @@ class _Cell:
     def quiet(self):
         return (self.jobs.unfinished_tasks == 0 and not self.active._read_entries()
                 and not self.control._read_entries()
-                and self.control._setting_enqueuer.queue.unfinished_tasks == 0)
+                and self.control._setting_enqueuer.pending_count == 0)
 
     # LLM: Read-only snapshots come from real consumer files and the real conversation store.
     # 函数用途: 在所有请求收口后读回账本及首轮提交的模型消息。

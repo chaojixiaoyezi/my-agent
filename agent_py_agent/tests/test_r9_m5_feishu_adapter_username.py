@@ -4,7 +4,6 @@ from __future__ import annotations
 
 import json
 import time
-from threading import Event
 
 import pytest
 
@@ -14,7 +13,7 @@ from agent_py_agent.agent.settings.config import AgentConfig
 from agent_py_agent.agent.user_space.admin_channel_identity import bind_admin_channel_identity
 from agent_py_agent.agent.user_space.home_layout import home_paths
 from agent_py_agent.agent.user_space.identity_store import lookup_provider_identity
-from agent_py_agent.tests.test_feishu_first_contact_lock import event
+from agent_py_agent.tests.test_feishu_first_contact_lock import durable_ingress, event, pending_ids
 
 ACTOR = "ou_new_user"
 PASSWORD = "Abcd1234"
@@ -24,9 +23,9 @@ PASSWORD = "Abcd1234"
 def private_chat(tmp_path, monkeypatch):
     config = AgentConfig()
     adapter = feishu.FeishuAdapter({"my_agent_home": str(tmp_path)}, live_config=config)
-    cards, messages, delivered = [], [], []
-    resumed = Event()
-    adapter.on_message(lambda msg: (delivered.append(msg.message_id), resumed.set()))
+    manager, ingress = durable_ingress(adapter, tmp_path, config=config)
+    adapter.on_message(manager.route_message)
+    cards, messages = [], []
     adapter._get_tenant_access_token = lambda: "synthetic-token"
     monkeypatch.setattr(feishu, "_send_feishu_rendered", lambda _uid, text, _token: messages.append(text) or True)
 
@@ -37,7 +36,15 @@ def private_chat(tmp_path, monkeypatch):
         return receipt
 
     monkeypatch.setattr(feishu, "_send_feishu_control_card", send)
-    return adapter, config, cards, messages, delivered, resumed
+    return adapter, config, cards, messages, ingress
+
+
+def assert_prepared(ingress, message_id, *, owner_id=f"providers/feishu/users/{ACTOR}"):
+    assert pending_ids(ingress) == []
+    rows = ingress.due(time.time())
+    assert [(row.provider_message_id, row.state, row.owner_id) for row in rows] == [
+        (message_id, "prepared", owner_id)
+    ]
 
 
 def send_message(adapter, message_id, content, *, chat_type="p2p", display_name=None, observed_at=None):
@@ -66,7 +73,7 @@ def submit(adapter, card, *, operator_display_name=None, operator_name_observed_
 
 @pytest.mark.parametrize("locked", [False, True])
 def test_required_old_customer_waits_for_one_card_and_resumes_original(private_chat, locked):
-    adapter, _, cards, messages, delivered, resumed = private_chat
+    adapter, _, cards, messages, ingress = private_chat
     store = adapter._unlock.store
     assert adapter._unlock.set_password(ACTOR, PASSWORD)[0]
     password_hash = store.password_hash(ACTOR)
@@ -76,9 +83,9 @@ def test_required_old_customer_waits_for_one_card_and_resumes_original(private_c
     assert send_message(adapter, "help", "/help account").status == "accepted"
     assert send_message(adapter, "view", "/account").status == "accepted"
     assert "/account set" in messages[0] and "尚未绑定" in messages[1]
-    assert not cards and adapter._pending_unlock_messages.depth(ACTOR) == 0
+    assert not cards and ingress.records() == []
     assert send_message(adapter, "original", "继续上一轮").status == "accepted"
-    assert not delivered and adapter._pending_unlock_messages.depth(ACTOR) == 1
+    assert ingress.due(time.time()) == [] and pending_ids(ingress) == ["original"]
     assert len(cards) == 1
     expected = ["login_username", "pwd"] if locked else ["login_username"]
     assert list(fields(cards[0])) == expected
@@ -87,11 +94,11 @@ def test_required_old_customer_waits_for_one_card_and_resumes_original(private_c
     form_value = {"pwd": PASSWORD} if locked else {}
     bad = submit(adapter, cards[0], login_username="ADMIN", **form_value)
     assert bad["toast"]["type"] == "error" and "card" not in bad
-    assert not delivered and store.login_username(ACTOR) is None
+    assert ingress.due(time.time()) == [] and store.login_username(ACTOR) is None
     ok = submit(adapter, cards[0], login_username=" Old.User ", **form_value)
     assert ok["toast"]["type"] == "success" and "old.user" in str(ok["card"])
     assert PASSWORD not in str(ok) and store.password_hash(ACTOR) == password_hash
-    assert resumed.wait(3) and delivered == ["original"]
+    assert_prepared(ingress, "original")
     assert submit(adapter, cards[0], login_username="second-name", **form_value)["toast"]["type"] == "error"
     assert store.login_username(ACTOR) == "old.user" and len(cards) == 1
 
@@ -102,25 +109,27 @@ def test_required_old_customer_waits_for_one_card_and_resumes_original(private_c
 
 @pytest.mark.parametrize("policy", ["on_unlock", "optional"])
 def test_policy_allows_active_old_user_and_controls_unlock_field(private_chat, policy):
-    adapter, config, cards, _, delivered, _ = private_chat
+    adapter, config, cards, _, ingress = private_chat
     store = adapter._unlock.store
     assert adapter._unlock.set_password(ACTOR, PASSWORD)[0]
     config.feishu_login_username_policy = policy
     assert send_message(adapter, "active", "正常聊天").status == "accepted"
-    assert delivered == ["active"] and cards == []
+    assert_prepared(ingress, "active")
+    assert cards == []
     store.record_activity(ACTOR, now=1)
     assert send_message(adapter, "locked", "已锁定的消息").status == "accepted"
+    assert pending_ids(ingress) == ["locked"]
     assert fields(cards[0])["login_username"]["required"] == (policy == "on_unlock")
     assert list(fields(cards[0])) == ["login_username", "pwd"]
 
 
 def test_account_rename_authenticates_current_password_and_change_card_displays_alias(private_chat):
-    adapter, _, cards, messages, delivered, _ = private_chat
+    adapter, _, cards, messages, ingress = private_chat
     assert adapter._unlock.set_password(ACTOR, PASSWORD, login_username="first-name")[0]
     assert send_message(adapter, "view", "/account").status == "accepted"
-    assert "first-name" in messages[-1] and not cards and not delivered
+    assert "first-name" in messages[-1] and not cards and ingress.records() == []
     assert send_message(adapter, "misuse", "/account set DoNotEchoThis12").status == "accepted"
-    assert "DoNotEchoThis12" not in messages[-1] and not cards and not delivered
+    assert "DoNotEchoThis12" not in messages[-1] and not cards and ingress.records() == []
     assert send_message(adapter, "rename", "/account set").status == "accepted"
     assert list(fields(cards[-1])) == ["login_username", "old_pwd"]
     assert submit(adapter, cards[-1], old_pwd="wrong", login_username="second-name")["toast"]["type"] == "error"
@@ -137,12 +146,12 @@ def test_account_rename_authenticates_current_password_and_change_card_displays_
 
 
 def test_panel_and_first_contact_admin_exemption_keep_password_only(private_chat, tmp_path):
-    adapter, _, cards, _, delivered, resumed = private_chat
+    adapter, _, cards, _, ingress = private_chat
     bind_admin_channel_identity(tmp_path, "feishu", ACTOR)
     assert send_message(adapter, "admin-first", "管理员首条消息").status == "accepted"
     assert list(fields(cards[-1])) == ["pwd"]
     assert submit(adapter, cards[-1], pwd=PASSWORD)["toast"]["type"] == "success"
-    assert resumed.wait(3) and delivered == ["admin-first"]
+    assert_prepared(ingress, "admin-first", owner_id="local/main")
     assert adapter._unlock.store.login_username(ACTOR) is None
     assert _check_session_lock(adapter, ACTOR) is None
     adapter._unlock.store.record_activity(ACTOR, now=time.time() - 4 * 60 * 60)
@@ -151,14 +160,14 @@ def test_panel_and_first_contact_admin_exemption_keep_password_only(private_chat
 
 
 def test_provider_names_join_alias_and_open_id_without_trusting_form(private_chat, tmp_path):
-    adapter, _, cards, _, delivered, resumed = private_chat
+    adapter, _, cards, _, ingress = private_chat
     home = home_paths(tmp_path)
     store = adapter._unlock.store
     assert send_message(adapter, "first", "开始使用", display_name="  张三 ", observed_at=100).status == "accepted"
     assert lookup_provider_identity(home, provider="feishu", provider_subject_id=ACTOR).display_name == "张三"
     outcome = submit(adapter, cards[0], pwd=PASSWORD, login_username="zhangsan", display_name="伪造名字")
     assert outcome["toast"]["type"] == "success"
-    assert resumed.wait(3) and delivered == ["first"]
+    assert_prepared(ingress, "first")
     first = lookup_provider_identity(home, provider="feishu", provider_subject_id=ACTOR)
     assert (first.owner_id, first.provider_subject_id, first.display_name) == (ACTOR, ACTOR, "张三")
     assert store.user_id_for_login_username("ZHANGSAN") == ACTOR

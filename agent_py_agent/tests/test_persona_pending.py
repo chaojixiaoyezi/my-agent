@@ -4,6 +4,7 @@ TTL 过期作废、purge 清过期、非法 token 拒绝。pop 的"只有一个�
 
 from __future__ import annotations
 
+import json
 import time
 
 from agent_py_agent.agent.capability import persona_pending
@@ -36,6 +37,7 @@ def test_pop_returns_record_then_gone(tmp_path):
     rec = persona_pending.pop(tmp_path, token)
     assert rec is not None and rec.content == "产物用 HTML"
     assert persona_pending.load(tmp_path, token) is None  # pop 后记录已删
+    assert not (tmp_path / "pending_persona" / f"{token}.json.lock").exists()
 
 
 def test_pop_is_atomic_single_winner(tmp_path):
@@ -79,8 +81,6 @@ def test_purge_expired_removes_stale(tmp_path):
     stale = _add(tmp_path, content="旧的")
     # 把 stale 的 created_at 改老
     stale_path = tmp_path / "pending_persona" / f"{stale}.json"
-    import json
-
     data = json.loads(stale_path.read_text(encoding="utf-8"))
     data["created_at"] = time.time() - 10 * 3600
     stale_path.write_text(json.dumps(data), encoding="utf-8")
@@ -88,6 +88,7 @@ def test_purge_expired_removes_stale(tmp_path):
     assert removed == 1
     assert persona_pending.load(tmp_path, fresh) is not None  # 新的保留
     assert not stale_path.exists()  # 旧的清掉
+    assert not stale_path.with_suffix(".json.lock").exists()
 
 
 def test_purge_removes_corrupt_file(tmp_path):
@@ -96,6 +97,27 @@ def test_purge_removes_corrupt_file(tmp_path):
     bad.write_text("{not json", encoding="utf-8")
     removed = persona_pending.purge_expired(tmp_path, ttl_seconds=99999)
     assert removed == 1 and not bad.exists()  # 损坏文件也清
+
+
+def test_purge_preserves_claimed_record_after_pending_ttl(tmp_path):
+    token = _add(tmp_path)
+    with persona_pending.confirm(tmp_path, token, "ou_abc") as confirmation:
+        confirmation.claim("frozen-sha", 4)
+    path = tmp_path / "pending_persona" / f"{token}.json"
+    stored = json.loads(path.read_bytes())
+    stored["created_at"] = time.time() - 48 * 3600
+    path.write_text(json.dumps(stored), encoding="utf-8")
+    assert persona_pending.purge_expired(tmp_path) == 0
+    with persona_pending.confirm(tmp_path, token, "ou_abc") as reopened:
+        assert reopened.claimed and reopened.record.expected_revision == 4
+    persona_pending.cancel(tmp_path, token, "ou_abc")
+    assert json.loads(path.read_bytes()) == stored
+
+
+def test_cancel_missing_token_creates_no_sidecar(tmp_path):
+    token = "a" * 32
+    assert persona_pending.cancel(tmp_path, token, "ou_abc")["wrote"] is False
+    assert not (tmp_path / "pending_persona" / f"{token}.json.lock").exists()
 
 
 def test_invalid_or_missing_token(tmp_path):

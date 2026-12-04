@@ -127,6 +127,10 @@ class PersonaConflictError(PersonaRepositoryError):
     """The caller's file snapshot is stale."""
 
 
+class PersonaOperationSupersededError(PersonaConflictError):
+    """A different operation committed first from the fenced snapshot."""
+
+
 class PersonaEntryNotFoundError(PersonaRepositoryError):
     """A stable Persona entry id no longer exists."""
 
@@ -180,6 +184,12 @@ class PersonaMutationRequest:
         object.__setattr__(self, "action", str(self.action or "add").strip().lower())
         if self.rollback_version is not None:
             object.__setattr__(self, "rollback_version", int(self.rollback_version))
+
+
+@dataclass(frozen=True)
+class PersonaMutationFence:
+    operation_id: str
+    expected_revision: int
 
 
 @dataclass(frozen=True)
@@ -477,22 +487,32 @@ class PersonaRepository:
     def current_sha256(self, target: str) -> str:
         path = self.path_for(target)
         with locked_json_path(path), _persona_source_read_boundary(self, target):
-            self.path_for(target)
-            if target == 'agents' and self.agents_source is not None:
-                return _agents_source_sha256(self)
-            raw = path.read_text(encoding="utf-8") if path.exists() else ""
-        return _sha256_text(raw)
+            return self._current_sha256_locked(target)
+
+    def mutation_revision(self, target: str) -> tuple[str, int]:
+        path = self.path_for(target)
+        with locked_json_path(path), _persona_source_read_boundary(self, target):
+            if path.is_symlink() or path.exists() and not path.is_file():
+                raise PersonaSecurityError("persona target must be a regular file")
+            return self._current_sha256_locked(target), _latest_persona_revision(self.history(target))
+
+    def _current_sha256_locked(self, target: str) -> str:
+        path = self.path_for(target)
+        if target == 'agents' and self.agents_source is not None:
+            return _agents_source_sha256(self)
+        return _sha256_text(path.read_text(encoding="utf-8") if path.exists() else "")
 
     # LLM: 群租约与受管用户锁同时复核；admin_override只在宿主治理活栈生效，不由布尔参数授管理员权。
     # 函数用途: 先核人格治理和原群权限，再执行配额及版本事务。
-    def mutate(self, request: PersonaMutationRequest, *, admin_override: bool = False) -> dict[str, object]:
+    def mutate(self, request: PersonaMutationRequest, *, admin_override: bool = False,
+               fence: PersonaMutationFence | None = None) -> dict[str, object]:
         from ..user_space.group_authorization_context import require_group_persona_lease
         from ..user_space.managed_user_governance import require_managed_persona_write
 
         require_managed_persona_write(self.owner_home, request.target, asdict(request), admin_override=admin_override)
         require_group_persona_lease(self.path_for(request.target))
         with self.quota_enforcer.admission() as admission:
-            return _mutate_persona_document(self, admission, request)
+            return _mutate_persona_document(self, admission, request, fence=fence)
 
     # LLM: 批量与单项共守受管锁及原群门；锁内CAS一次提交，不以批量API绕过人格治理。
     # 函数用途: 核对原群权限后原子提交一组人格变更。
@@ -596,6 +616,8 @@ def _mutate_persona_document(
     repository: PersonaRepository,
     admission: OwnerQuotaAdmission,
     request: PersonaMutationRequest,
+    *,
+    fence: PersonaMutationFence | None = None,
 ) -> dict[str, object]:
     if request.action not in {"add", "replace", "remove", "rollback"}:
         raise ValueError(f"unsupported persona action: {request.action}")
@@ -603,13 +625,54 @@ def _mutate_persona_document(
     with locked_json_path(path):
         if path.exists() and (path.is_symlink() or not path.is_file()):
             raise PersonaSecurityError("persona target must be a regular file")
+        operation = None
+        if fence is not None:
+            operation = _fenced_persona_operation(request, fence)
+            records = repository.history(request.target)
+            receipt = _replay_persona_operation(records, operation)
+            if receipt is not None:
+                return receipt
+            if _latest_persona_revision(records) != fence.expected_revision:
+                # 后一版明确接续冻结正文时，才能证明是另一操作先用了这一修订号。
+                if any(row.get('version') == fence.expected_revision + 1
+                       and row.get('previous_sha256') == request.expected_sha256 for row in records):
+                    raise PersonaOperationSupersededError('another operation committed from the frozen persona revision')
+                raise PersonaConflictError("persona revision changed since the operation was claimed")
         document_existed = path.exists()
         previous = path.read_text(encoding="utf-8") if document_existed else ""
         prepared = _prepare_persona_mutation(repository, request, previous)
         if isinstance(prepared, dict):
             return prepared
+        if operation is not None:
+            prepared.record['operation'] = operation
         _commit_persona_mutation(repository, prepared, _PersonaCommitContext(path, document_existed, admission))
     return _persona_mutation_result(request, prepared)
+
+
+def _latest_persona_revision(records) -> int:
+    return max((int(row.get('version') or 0) for row in records), default=0)
+
+
+def _fenced_persona_operation(request, fence) -> dict[str, object]:
+    if (not fence.operation_id or not request.expected_sha256
+            or type(fence.expected_revision) is not int or fence.expected_revision < 0):
+        raise ValueError('persona operation requires an identity and a frozen revision')
+    encoded = json.dumps(asdict(request), ensure_ascii=False, sort_keys=True).encode('utf-8')
+    return {'id': fence.operation_id, 'expected_revision': fence.expected_revision,
+            'fingerprint': hashlib.sha256(encoded).hexdigest()}
+
+
+def _replay_persona_operation(records, operation):
+    # 版本账本的提交证明先于 CAS 核对，随后的人格修改不会使原操作重做。
+    for row in reversed(records):
+        saved = row.get('operation')
+        if not isinstance(saved, dict) or saved.get('id') != operation['id']:
+            continue
+        if saved != operation:
+            raise PersonaConflictError('persona operation identity conflicts with its committed request')
+        return {**{key: row[key] for key in ('target', 'action', 'version', 'sha256', 'entry_id', 'backup_ref')},
+                'ok': True, 'changed': False, 'replayed': True}
+    return None
 
 
 def _mutate_persona_batch_document(
@@ -1546,6 +1609,8 @@ __all__ = [
     "PersonaEntryNotFoundError",
     "PersonaLoadDiagnostic",
     "PersonaMutationRequest",
+    "PersonaMutationFence",
+    "PersonaOperationSupersededError",
     "PersonaRepository",
     "PersonaRepositoryError",
     "PersonaSecurityError",

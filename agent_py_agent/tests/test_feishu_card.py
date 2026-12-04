@@ -4,6 +4,7 @@
 
 from __future__ import annotations
 
+import json
 from types import SimpleNamespace
 
 import pytest
@@ -144,12 +145,154 @@ def test_token_not_found_no_write(tmp_path):
 
 
 def test_repeated_confirm_writes_only_once(tmp_path):
-    # 卡片重复回调:同一 token 连 confirm 两次,只写一次(pop 原子领取兜底幂等)
     token = _pending(tmp_path, target="soul", content="只写一次")
     first = apply_card_action({"token": token, "choice": "confirm"}, tmp_path, "ou_owner")
     second = apply_card_action({"token": token, "choice": "confirm"}, tmp_path, "ou_owner")
     assert first["wrote"] is True and second["wrote"] is False
+    assert second == {**first, "wrote": False}
     assert _owner_soul(tmp_path).read_text(encoding="utf-8").count("只写一次") == 1
+
+
+def test_confirmation_of_existing_setting_records_no_new_write(tmp_path):
+    owner = "ou_owner"
+    content = "已经存在的设定"
+    first = {"token": _pending(tmp_path, content=content), "choice": "confirm"}
+    second = {"token": _pending(tmp_path, content=content), "choice": "confirm"}
+    assert apply_card_action(first, tmp_path, owner)["wrote"] is True
+    receipt = apply_card_action(second, tmp_path, owner)
+    assert receipt["wrote"] is False and receipt["effect_outcome"] == "not_started"
+    assert "本次没有改动" in receipt["reply_text"]
+    assert apply_card_action(second, tmp_path, owner) == receipt
+    assert [row["version"] for row in _persona_repo(tmp_path).history("soul")] == [0, 1]
+
+
+def _persona_repo(root):
+    from agent_py_agent.agent.capability.persona_repository import PersonaRepository
+
+    return PersonaRepository.from_owner_result(resolve_owner_home(root, OwnerIdentity.provider_user("feishu", "ou_owner")))
+
+
+def _persona_confirmation_record(root, token):
+    return json.loads((root / "pending_persona" / f"{token}.json").read_bytes())
+
+
+def test_confirmation_retries_original_claim_after_mutation_failure(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability.persona_repository import PersonaRepository
+
+    token = _pending(tmp_path, content="可恢复的设定")
+    value = {"token": token, "choice": "confirm"}
+
+    def fail_before_mutating(self, request, *, fence):
+        stored = _persona_confirmation_record(tmp_path, token)
+        assert stored["status"] == "claimed"
+        assert stored["expected_sha256"] == request.expected_sha256
+        assert stored["expected_revision"] == fence.expected_revision == 0
+        raise OSError("injected failure before persona mutation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PersonaRepository, "mutate", fail_before_mutating)
+        assert apply_card_action(value, tmp_path, "ou_owner")["status"] == "retryable"
+    assert not _owner_soul(tmp_path).exists()
+    claimed = _persona_confirmation_record(tmp_path, token)
+    done = apply_card_action(value, tmp_path, "ou_owner")
+    assert done["wrote"] and done["effect_outcome"] == "committed"
+    assert done["clicked_by"] == claimed["clicked_by"]
+    assert _persona_confirmation_record(tmp_path, token)["receipt"] == done
+
+
+def test_confirmation_recovers_ledger_commit_after_later_persona_write(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability.persona_repository import PersonaMutationRequest
+
+    token = _pending(tmp_path, content="原卡已提交")
+    value = {"token": token, "choice": "confirm"}
+
+    def fail_finishing(self, receipt):
+        assert receipt["effect_outcome"] == "committed"
+        raise OSError("injected failure saving final card receipt")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(persona_pending.PersonaConfirmation, "complete", fail_finishing)
+        assert apply_card_action(value, tmp_path, "ou_owner")["effect_outcome"] == "unknown"
+
+    claimed = _persona_confirmation_record(tmp_path, token)
+    repository = _persona_repo(tmp_path)
+    assert claimed["status"] == "claimed"
+    assert [row["version"] for row in repository.history("soul")] == [0, 1]
+    repository.mutate(PersonaMutationRequest("soul", "add", content="后续独立修改", confirmed=True))
+
+    foreign = apply_card_action(value, tmp_path, "ou_other")
+    assert foreign["wrote"] is False and "发起人" in foreign["reply_text"]
+    assert "原卡已提交" not in foreign["reply_text"]
+    resumed = apply_card_action(value, tmp_path, "ou_owner")
+    assert resumed["status"] == "completed" and resumed["effect_outcome"] == "committed"
+    assert resumed["wrote"] is False and resumed["clicked_by"] == claimed["clicked_by"]
+    assert [row["version"] for row in repository.history("soul")] == [0, 1, 2]
+    assert _owner_soul(tmp_path).read_text(encoding="utf-8").count("原卡已提交") == 1
+    assert apply_card_action(value, tmp_path, "ou_owner") == resumed
+
+
+def test_confirmation_without_ledger_witness_retains_unknown_body_change(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability.persona_repository import PersonaRepository
+
+    token = _pending(tmp_path, content="正文先写入")
+    value = {"token": token, "choice": "confirm"}
+
+    def interrupt_after_body(self, request, *, fence):
+        self.path_for("soul").write_text("- 正文先写入\n", encoding="utf-8")
+        raise OSError("injected interruption before the version ledger")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PersonaRepository, "mutate", interrupt_after_body)
+        assert apply_card_action(value, tmp_path, "ou_owner")["effect_outcome"] == "unknown"
+    assert not _persona_repo(tmp_path).history("soul")
+    resumed = apply_card_action(value, tmp_path, "ou_owner")
+    assert resumed["effect_outcome"] == "unknown" and resumed["status"] == "retryable"
+    assert resumed["error_code"] == "FEISHU_PERSONA_CONFIRMATION_UNSETTLED"
+    assert _persona_confirmation_record(tmp_path, token)["status"] == "claimed"
+    assert not _persona_repo(tmp_path).history("soul")
+
+
+def test_confirmation_settles_claim_when_another_operation_committed_first(tmp_path, monkeypatch):
+    from agent_py_agent.agent.capability.persona_repository import (
+        PersonaMutationRequest,
+        PersonaRepository,
+    )
+
+    token = _pending(tmp_path, content="尚未提交的提案")
+    value = {"token": token, "choice": "confirm"}
+
+    def fail_before_mutating(self, request, *, fence):
+        raise OSError("injected failure before persona mutation")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(PersonaRepository, "mutate", fail_before_mutating)
+        assert apply_card_action(value, tmp_path, "ou_owner")["status"] == "retryable"
+
+    repository = _persona_repo(tmp_path)
+    repository.mutate(PersonaMutationRequest("soul", "add", content="后来先成功的写入", confirmed=True))
+    result = apply_card_action(value, tmp_path, "ou_owner")
+    assert result["effect_outcome"] == "not_started" and result["error_code"] == "PERSONA_VERSION_CONFLICT"
+    assert _persona_confirmation_record(tmp_path, token)["receipt"] == result
+    assert [row["version"] for row in repository.history("soul")] == [0, 1]
+
+
+def test_confirmation_refuses_a_stale_revision_even_when_body_hash_matches(tmp_path):
+    from agent_py_agent.agent.capability.persona_repository import PersonaMutationRequest
+
+    repository = _persona_repo(tmp_path)
+    repository.mutate(PersonaMutationRequest("soul", "add", content="原设定", confirmed=True))
+    original_sha, revision = repository.mutation_revision("soul")
+    token = persona_pending.add(
+        tmp_path, ("feishu", "user", "ou_owner"), "soul", "陈旧提案",
+        expected_sha256=original_sha, expected_revision=revision,
+    )
+    repository.mutate(PersonaMutationRequest("soul", "add", content="中间版本", confirmed=True))
+    repository.mutate(PersonaMutationRequest("soul", "rollback", confirmed=True, rollback_version=revision))
+    assert repository.current_sha256("soul") == original_sha
+    stale = apply_card_action({"token": token, "choice": "confirm"}, tmp_path, "ou_owner")
+    assert stale["status"] == "conflict" and stale["effect_outcome"] == "not_started"
+    assert _persona_confirmation_record(tmp_path, token)["receipt"] == stale
+    assert "陈旧提案" not in _owner_soul(tmp_path).read_text(encoding="utf-8")
 
 
 def test_confirm_remove_uses_bound_entry_id_not_free_text(tmp_path):

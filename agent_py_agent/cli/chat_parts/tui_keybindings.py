@@ -104,6 +104,8 @@ class TuiCreateKeybindingsParams:
     escape_armed_text_ref: list[str] | None = field(default_factory=lambda: [""])
     local_run_ref: list = field(default_factory=lambda: [None])
     media_importing: bool = False
+    control_draft_generation: int | None = None
+    pending_control_draft: tuple[int, str] | None = None
 
 
 # LLM: 这些 filters 是同一次 key map 构建的不可变条件集合；不得复制条件表达式或从控件可见文本推断 mode。
@@ -519,6 +521,8 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
         _submit_media_draft(event, params, text, draft, media)
         return
     _repin_transcript_after_submit(params)
+    if (not active_agent_id or text != "/stop") and _submit_control_draft(event, params, text):
+        return
     if active_agent_id or text.startswith("/"):
         _record_and_reset_submitted_input(params, text)
     if active_agent_id and text == "/stop":
@@ -556,6 +560,65 @@ def _submit_input_area(event, params: TuiCreateKeybindingsParams) -> None:
     _restore_stash_after_submit(params)
     if sent_active:
         event.app.invalidate()
+
+
+def _submit_control_draft(event, params: TuiCreateKeybindingsParams, text: str) -> bool:
+    if not getattr(params, "use_gateway", False) or not text.startswith("/"):
+        return False
+    from ...agent.conversation.control_commands import parse_conversation_control
+
+    command = parse_conversation_control(text, allow_scoped_stop=True)
+    if command is None or not command.valid or command.kind not in {"steer", "stop"}:
+        return False
+
+    if getattr(params, "control_draft_generation", None) is None:
+        params.control_draft_generation = 0
+
+        def record_edit(_buffer) -> None:
+            params.control_draft_generation += 1
+
+        params.input_area.buffer.on_text_changed += record_edit
+
+    generation = params.control_draft_generation
+    pending = getattr(params, "pending_control_draft", None)
+    if pending is not None and pending[0] == generation:
+        return True
+
+    app = event.app
+    editor_text = params.input_area.buffer.text
+    message_id = None
+
+    def admitted(identifier: str) -> None:
+        nonlocal message_id
+        message_id = identifier
+        params.pending_control_draft = (generation, identifier)
+        _reset_exit_arms(params)
+        try:
+            _remember_input(params.input_area, text)
+        except OSError as exc:
+            _required_tui_runtime(params).write_console(
+                f"控制命令输入历史写入失败（{type(exc).__name__}）；可继续等待命令保存回执。"
+            )
+
+    def persisted(identifier: str) -> None:
+        def update_editor() -> None:
+            if identifier != message_id:
+                return
+            if params.pending_control_draft == (generation, identifier):
+                params.pending_control_draft = None
+                # 文本改回原样依然是新草稿，迟到的保存回执不能清它。
+                if params.control_draft_generation == generation and params.input_area.buffer.text == editor_text:
+                    _reset_input_after_submit(params)
+                    _restore_stash_after_submit(params)
+            app.invalidate()
+
+        loop = getattr(app, "loop", None)
+        if loop is not None and not loop.is_closed():
+            loop.call_soon_threadsafe(update_editor)
+
+    _tui_submit_control_operation(params, text, on_admitted=admitted, on_persisted=persisted)
+    app.invalidate()
+    return True
 
 
 # LLM: 同一媒体选项先持久投递当前回合；只有无活动目标才排新任务，outbox失败保草稿，不另造消息。
@@ -680,6 +743,8 @@ def _reset_input_after_submit(params: TuiCreateKeybindingsParams) -> None:
     buffer.cancel_completion()
     _required_interaction(params).install_draft(TuiDraft("", 0))
     buffer.reset(document=Document("", cursor_position=0))
+    if getattr(params, "control_draft_generation", None) is not None:
+        params.control_draft_generation += 1
     binding = getattr(buffer, "_my_agent_plugin_input", None)
     if binding is not None:
         binding.edited("")
@@ -880,6 +945,8 @@ def _set_input_draft(params: TuiCreateKeybindingsParams, draft: TuiDraft) -> Non
     from prompt_toolkit.document import Document
 
     buffer = params.input_area.buffer
+    if getattr(params, "control_draft_generation", None) is not None and buffer.text == draft.text:
+        params.control_draft_generation += 1
     buffer.cancel_completion()
     _required_interaction(params).install_draft(draft)
     buffer.set_document(

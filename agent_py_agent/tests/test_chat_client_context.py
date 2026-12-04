@@ -686,6 +686,58 @@ def test_gateway_chat_client_preserves_unknown_transport_result(monkeypatch, tmp
     assert result.delivery is ActiveTurnInputDelivery.UNKNOWN
 
 
+@pytest.mark.parametrize(
+    ("status", "overrides", "expected"),
+    [
+        (413, {}, "payload_too_large"),
+        (413, {"limit": True}, "payload_too_large"),
+        (413, {"error_code": "OTHER_ERROR"}, "unknown"),
+        (413, {"retryable": True}, "unknown"),
+        (413, {"retryable": 0}, "unknown"),
+        (413, {"effect_outcome": "unknown"}, "unknown"),
+        (503, {"retryable": True}, "unknown"),
+    ],
+)
+def test_active_turn_payload_too_large_requires_definitive_post_refusal(
+    monkeypatch, tmp_path, status, overrides, expected,
+) -> None:
+    from agent_py_agent.cli.chat_client_context import (
+        ActiveTurnInputDelivery,
+        GatewayChatClientAgent,
+    )
+
+    body = {
+        "error_code": "GATEWAY_INBOX_PAYLOAD_TOO_LARGE",
+        "retryable": False,
+        "effect_outcome": "not_started",
+        "limit": 1024,
+        **overrides,
+    }
+    paths = []
+
+    def fail_urlopen(request, timeout):
+        paths.append(request.selector)
+        raise urllib.error.HTTPError(
+            request.full_url, status, "refused", hdrs=None, fp=BytesIO(json.dumps(body).encode()),
+        )
+
+    monkeypatch.setattr("urllib.request.urlopen", fail_urlopen)
+    client = GatewayChatClientAgent(
+        SimpleNamespace(), SimpleNamespace(gateway_port=18420), tmp_path, [tmp_path], SimpleNamespace(),
+    )
+
+    submitted = client.request_active_turn_input(
+        "session", message="正文", message_id="message-a", expected_turn_id="turn-a",
+    )
+    queried = client.request_active_turn_input_status("request-a")
+
+    assert submitted.delivery.value == expected
+    assert submitted.reason_code == ("GATEWAY_INBOX_PAYLOAD_TOO_LARGE" if expected == "payload_too_large" else "")
+    assert submitted.payload_limit_bytes == (1024 if expected == "payload_too_large" and not overrides else None)
+    assert queried.delivery is ActiveTurnInputDelivery.UNKNOWN
+    assert paths == ["/client/turn-input", "/input-status/request-a"]
+
+
 def test_input_status_terminal_unknown_is_a_final_unconfirmed_result(monkeypatch, tmp_path) -> None:
     from agent_py_agent.cli.chat_client_context import (
         ActiveTurnInputDelivery,

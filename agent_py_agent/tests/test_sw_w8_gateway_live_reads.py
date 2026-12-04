@@ -16,10 +16,11 @@ from agent_py_agent.tests.test_rework_r8_business_wire_contract import ALICE, th
 from agent_py_agent.tests.test_rework_r8_business_wire_contract import gateway as gateway
 
 
-def _live_adapter(tmp_path, config):
+def _live_adapter(tmp_path, config, *, delivery_state_dir=None):
     host = SimpleNamespace(config=config, root=tmp_path,
         home_paths=SimpleNamespace(root=tmp_path / 'home'))
-    manager = ChannelManager()
+    manager = ChannelManager(delivery_state_dir=delivery_state_dir)
+    manager._inbound_media_agent = host
     _register_channel_adapter(manager, 'feishu', host)
     adapter = manager.get_adapter('feishu')
     adapter._resolve_bot_open_id = lambda: 'ou_bot'
@@ -72,12 +73,12 @@ def test_quote_flip_changes_next_inbound_payload_without_recreating_adapter(tmp_
 @pytest.mark.parametrize('has_home', [True, False])
 def test_session_lock_flip_initializes_original_service_or_refuses_private_message(tmp_path, monkeypatch, has_home):
     config = AgentConfig(feishu_session_lock_enabled=False)
-    adapter = _live_adapter(tmp_path, config)
+    adapter = _live_adapter(tmp_path, config, delivery_state_dir=tmp_path / 'delivery')
     if not has_home:
         adapter.my_agent_home = ''
     received = []
     adapter.on_message(lambda message: received.append(message.message_id) or True)
-    monkeypatch.setattr(adapter, '_send_password_card', lambda *args: True)
+    monkeypatch.setattr(adapter, '_send_password_card', lambda *args, **kwargs: True)
     assert adapter._handle_feishu_event(_next_event(0, private=True)).status == 'accepted'
     config.feishu_session_lock_enabled = True
     locked = adapter._handle_feishu_event(_next_event(1, private=True))
@@ -87,20 +88,21 @@ def test_session_lock_flip_initializes_original_service_or_refuses_private_messa
     assert (adapter._unlock is not None) is has_home
     config.feishu_session_lock_enabled = False
     assert adapter._handle_feishu_event(_next_event(2, private=True)).status == 'accepted'
+    assert not adapter.pending_auth_allowed('ou_user')
     assert received == ['om_live_0', 'om_live_2']
 
 
-# LLM: 两条真实私聊在同一锁首次热开启时交错，队列构造屏障只控制时序，不替换认证与暂存实现。
-# 函数用途: 复现半初始化窗口并保证并发消息都被原队列保留。
+ # 两条私聊在会话锁首次热开启时交错，原服务初始化前不能确认，完成后两条都由原入站仓保留。
 def test_session_lock_hot_enable_publishes_queue_before_service(tmp_path, monkeypatch):
     config = AgentConfig(feishu_session_lock_enabled=False)
-    adapter = _live_adapter(tmp_path, config)
+    delivery = tmp_path / 'delivery'
+    adapter = _live_adapter(tmp_path, config, delivery_state_dir=delivery)
     config.feishu_session_lock_enabled = True
     received, results = [], {}
     adapter.on_message(lambda message: received.append(message) or True)
-    monkeypatch.setattr(adapter, '_send_password_card', lambda *args: True)
+    monkeypatch.setattr(adapter, '_send_password_card', lambda *args, **kwargs: True)
     constructing, release, second_observed = threading.Event(), threading.Event(), threading.Event()
-    original_queue, lock = feishu.FeishuUnlockQueue, threading.Lock()
+    original_init, lock = adapter._init_session_lock, threading.Lock()
 
     class ObservedLock:
         def __enter__(self):
@@ -112,10 +114,10 @@ def test_session_lock_hot_enable_publishes_queue_before_service(tmp_path, monkey
         def __exit__(self, *args):
             lock.release()
 
-    def paused_queue():
+    def paused_initialize(*args):
         constructing.set()
         assert release.wait(5)
-        return original_queue()
+        return original_init(*args)
 
     def receive(index):
         results[index] = adapter._handle_feishu_event(_next_event(index, private=True))
@@ -123,7 +125,7 @@ def test_session_lock_hot_enable_publishes_queue_before_service(tmp_path, monkey
             second_observed.set()
 
     adapter._lock = ObservedLock()
-    monkeypatch.setattr(feishu, 'FeishuUnlockQueue', paused_queue)
+    monkeypatch.setattr(adapter, '_init_session_lock', paused_initialize)
     first = threading.Thread(target=receive, args=(0,), name='live-lock-first')
     second = threading.Thread(target=receive, args=(1,), name='live-lock-second')
     first.start()
@@ -141,7 +143,10 @@ def test_session_lock_hot_enable_publishes_queue_before_service(tmp_path, monkey
     assert not published_early, results
     assert len(results) == 2
     assert all(result.reason_code == 'FEISHU_UNLOCK_QUEUE_ACCEPTED' for result in results.values())
-    assert adapter._pending_unlock_messages.depth('ou_user') == 2
+    from agent_py_agent.agent.adapter.ingress import GatewayIngressStore
+
+    rows = GatewayIngressStore(delivery).pending_auth('feishu', 'ou_user', limit=2)
+    assert {row.provider_message_id for row in rows} == {'om_live_0', 'om_live_1'}
     assert received == []
 
 

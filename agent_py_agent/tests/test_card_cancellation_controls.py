@@ -10,12 +10,14 @@ from agent_py_agent.agent.adapter.feishu_password_card_control import (
     prepare_password_card,
 )
 from agent_py_agent.agent.capability import persona_pending
+from agent_py_agent.agent.capability.persona_repository import PersonaRepository
 from agent_py_agent.agent.common.json_io import read_json_object_report
 from agent_py_agent.agent.gateway_parts.private_interaction_service import (
     resolve_private_interaction,
 )
 from agent_py_agent.agent.session_lock.feishu_cards import build_password_card
 from agent_py_agent.agent.user_space import feishu_oauth as oauth
+from agent_py_agent.agent.user_space.owner_resolver import OwnerIdentity, resolve_owner_home
 from agent_py_agent.tests.test_background_tool_approval import background
 from agent_py_agent.tests.test_feishu_oauth import _api, _authorize, ctx
 from agent_py_agent.tests.test_im_tool_approval import _im_pending
@@ -123,16 +125,17 @@ def test_oauth_cancel_retires_original_input_and_does_not_revoke_ready(ctx):
         oauth.complete_oauth(ctx.agent,payload,state,'synthetic-unused-code')
 
 
-def test_persona_expired_cancel_idempotent_and_confirm_race(tmp_path,monkeypatch):
+def test_persona_expired_cancel_idempotent_and_confirm_race(tmp_path):
     token=persona_pending.add(tmp_path,('feishu','user','ou_owner'),'soul','合成长期设定')
     card=build_persona_confirm_card(token,'soul','合成长期设定')
     assert any(button['value']['choice']=='cancel' for button in card['elements'][-1]['actions'])
     wrong=apply_card_action({'token':token,'choice':'cancel'},tmp_path,'ou_other')
     assert not wrong['wrote'] and persona_pending.load(tmp_path,token)
-    writes=[]
-    monkeypatch.setattr('agent_py_agent.agent.adapter.feishu_card._write_confirmed_persona',lambda record,home:writes.append(record.token) or True)
     with ThreadPoolExecutor(max_workers=2) as pool:
         results=list(pool.map(lambda choice:apply_card_action({'token':token,'choice':choice},tmp_path,'ou_owner'),['cancel','confirm']))
+    owner = resolve_owner_home(tmp_path, OwnerIdentity.provider_user('feishu', 'ou_owner'))
+    repository = PersonaRepository.from_owner_result(owner)
+    writes = [row for row in repository.history('soul') if row['action'] == 'add']
     assert sum(result['wrote'] for result in results)==len(writes)<=1
     if not writes:
         again=apply_card_action({'token':token,'choice':'cancel'},tmp_path,'ou_owner')
