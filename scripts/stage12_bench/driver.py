@@ -55,13 +55,13 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
         raise RuntimeError('未找到真实 Workspace LocalStore')
     job_facts = []
     store = ScriptStore(owner)
-    asset = 'stage12-production-monitor'
-    spec = AssetDescriptor(asset, 'script', '真实生产副本完整性监控')
-    definition = store.save_script(spec, source, timeout_seconds=900)
-    definition_ref = execution_definition_ref('script', asset, definition)
     count = 1 if preflight else 15
     for index in range(count):
         name = f'stage12-{channel}-monitor-{index:02d}'
+        # 各项监控拥有独立的资产身份，复用同一份可校验的工作负载代码。
+        spec = AssetDescriptor(name, 'script', '真实生产副本完整性监控')
+        definition = store.save_script(spec, source, timeout_seconds=900)
+        definition_ref = execution_definition_ref('script', name, definition)
         actor = 'local-agent' if channel == 'chat' else CALLBACK_USER
         slot = name if channel == 'chat' else 'oc_' + name
         thread = thread_for(agent, channel, slot, actor)
@@ -70,12 +70,12 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
         job, _ = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
             name=name, prompt='', thread_id=thread.thread_id,
             schedule={'kind': 'every', 'every_seconds': 600, 'anchor_at': anchor, 'timezone': 'UTC'},
-            execution_target={'kind': 'script', 'asset_id': asset, 'input_ref': {'inputs': inputs},
+            execution_target={'kind': 'script', 'asset_id': name, 'input_ref': {'inputs': inputs},
                               'execution_definition_ref': definition_ref},
             delivery={'mode': 'none'},
         ))
         job_facts.append({'name': name, 'job_id': job['job_id'], 'seconds': seconds,
-                          'channel': channel, 'thread_id': thread.thread_id})
+                          'channel': channel, 'thread_id': thread.thread_id, 'asset_id': name})
     emit(lab, 'jobs_registered', owner=agent.home_paths.owner_id, jobs=job_facts, anchor=anchor,
          period_seconds=600, preflight=preflight)
     return job_facts
