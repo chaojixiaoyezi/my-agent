@@ -357,6 +357,9 @@ def test_local_store_passive_tree_cold_and_live_wal_reads_do_not_create_sidecars
     store.upsert_agent_run(record)
     wal = path.with_name(path.name + "-wal")
     shm = path.with_name(path.name + "-shm")
+    # 显式构造已平稳停写的冷库。LocalStore 的原生短连接特意保留 WAL，让后台负责检查点。
+    with closing(sqlite3.connect(path)) as checkpoint:
+        assert tuple(checkpoint.execute("PRAGMA wal_checkpoint(TRUNCATE)").fetchone()) == (0, 0, 0)
     assert path.read_bytes()[18:20] == b"\x02\x02"
     assert not wal.exists() and not shm.exists()
     assert [row.run_id for row in store.list_agent_tree(record.root_task_id).runs] == [record.run_id]
