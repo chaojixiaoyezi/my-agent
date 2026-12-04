@@ -187,6 +187,9 @@ def test_replay_without_index_and_changed_legacy(tmp_path, owner_id):
     assert not (saved / 'data/telemetry/task_calls.sqlite3').exists()
     assert json.loads((saved / 'data/telemetry/task_calls/first.json').read_bytes())['title'] == newer['title']
     assert len((saved / 'data/telemetry/task_calls/first.rounds.jsonl').read_bytes().splitlines()) == 3
+    replayed = TaskCallInspector(saved, owner_id=owner_id).get_task_call('first')
+    assert replayed['title'] == newer['title']
+    assert [row['round_id'] for row in replayed['rounds']] == [body['round_id'], 'subsequent']
     assert unpack_segments_to_legacy(saved, since_ts=START + 1e8)['restored'] == 0
 
 

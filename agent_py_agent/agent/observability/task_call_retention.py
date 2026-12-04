@@ -455,24 +455,25 @@ class _SegmentWrite:
             self.close()
 
 
+def _check_missing_pack_index(owner):
+    try:
+        fd = open_directory_beneath(owner, _SEGMENTS)
+    except FileNotFoundError:
+        return
+    try:
+        with os.scandir(fd) as entries:
+            # 没有索引时，任一目录项都不足以证明不存在已合包记录。
+            if next(entries, None) is not None:
+                raise ValueError('TASK_PACK_INDEX_MISSING: unpack the self-describing segments')
+    finally:
+        os.close(fd)
+
+
 @contextmanager
-def _pack_db(owner, *, write=False, timeout=1.0, bounded_missing_index=False):
+def _pack_db(owner, *, write=False, timeout=1.0):
     path = owner.joinpath(*PARTS, 'task_calls.sqlite3')
     if not write and not os.path.lexists(path):
-        try:
-            fd = open_directory_beneath(owner, _SEGMENTS)
-        except FileNotFoundError:
-            pass
-        else:
-            try:
-                with os.scandir(fd) as entries:
-                    occupied = next(entries, None) is not None if bounded_missing_index else any(
-                        _SEGMENT.fullmatch(entry.name) for entry in entries
-                    )
-                    if occupied:
-                        raise ValueError('TASK_PACK_INDEX_MISSING: unpack the self-describing segments')
-            finally:
-                os.close(fd)
+        _check_missing_pack_index(owner)
         yield None
         return
     with _projection_directory(path, read_only=not write) as (parent, verify):
@@ -480,6 +481,7 @@ def _pack_db(owner, *, write=False, timeout=1.0, bounded_missing_index=False):
         _verify_sidefiles(path, transient_unlinked=True)
         if identity is None:
             if not write:
+                _check_missing_pack_index(owner)
                 yield None
                 return
             # 已有段却缺索引时，不准用空索引冒认旧段的序号。离线展开无需该库。
@@ -914,7 +916,7 @@ def read_task_metadata(owner, task_id, *, max_bytes=_OWNER_INDEX_MAX_DOCUMENT_BY
     error = None
     pointer = None
     try:
-        with _pack_db(owner, timeout=0.0 if packed_only else 1.0, bounded_missing_index=packed_only) as db:
+        with _pack_db(owner, timeout=0.0 if packed_only else 1.0) as db:
             if db is not None:
                 pointer = db.execute('SELECT * FROM task_calls WHERE task_id=?', (task_id,)).fetchone()
     except (OSError, sqlite3.Error, ValueError) as exc:
@@ -978,11 +980,11 @@ def _generation_source(owner, task_id, generation, sealed=False):
 
 
 @contextmanager
-def _round_index(owner, *, timeout=1.0, bounded_missing_index=False):
+def _round_index(owner, *, timeout=1.0):
     # 索引损坏时冷静期原件仍应支持详情和分页；真正缺正文由读取者报告。
     with ExitStack() as stack:
         try:
-            db = stack.enter_context(_pack_db(owner, timeout=timeout, bounded_missing_index=bounded_missing_index))
+            db = stack.enter_context(_pack_db(owner, timeout=timeout))
         except (OSError, ValueError, sqlite3.Error):
             db = None
         yield db
@@ -1257,7 +1259,7 @@ def read_packed_round_timeline(owner, task_id, *, owner_id, summary_only, max_by
             if not summary_only:
                 rows.append((sequence, data))
         return rows, timeline, coverage or ('' if timeline else 'missing')
-    with _round_index(owner, timeout=0.0 if summary_only else 1.0, bounded_missing_index=True) as db:
+    with _round_index(owner, timeout=0.0 if summary_only else 1.0) as db:
         if summary_only and isinstance(reference.get('timeline'), dict):
             return rows, reference['timeline'], _packed_timeline_coverage(owner, db, row, deadline)
         after, consumed = 0, 0
