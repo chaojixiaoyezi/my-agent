@@ -10,6 +10,7 @@ import os
 import re
 import secrets
 import sqlite3
+import stat
 import threading
 import time
 import weakref
@@ -24,6 +25,7 @@ from ..common.agent_time import cold_segment_bucket
 from ..common.directory_lock import locked_private_directory
 from ..common.nofollow_fs import (
     _openat_file,
+    _portable_directory,
     append_text_beneath,
     list_names_beneath,
     open_directory_beneath,
@@ -64,6 +66,7 @@ from .telemetry_ledger import (
 )
 
 _RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
+_UNLINK_BY_DIR_FD = os.unlink in os.supports_dir_fd
 
 
 def _policy(home, max_bytes=None):
@@ -416,8 +419,6 @@ def rotate_task_summary(owner):
         finally:
             os.close(directory)
     else:
-        from ..common.nofollow_fs import _portable_directory
-
         directory = _portable_directory(owner, PARTS, create=False)
         os.rename(directory / parts[-1], directory / target)
 
@@ -427,6 +428,7 @@ SEGMENT_BYTES = 50 * 1024 * 1024
 # 未显式传入部署策略的调用沿用七天旧文件回滚冷静期。
 GRACE_SECONDS = 7 * 86400
 _SEGMENTS = (*PARTS, 'task_calls_segments')
+_RETIRING = 'segment_retirement:'  # 在原 progress 表登记退役意图，旧索引无需重建。
 _LEGACY = (*PARTS, 'task_calls')
 _BASE = '/'.join(_LEGACY) + '/'
 _SEGMENT = re.compile(r'(?:day|week)-\d{4}-\d{2}-\d{2}-\d{16}\.jsonl\Z')
@@ -680,9 +682,12 @@ def _append_frame(owner, db, name, raw, updated, now, period, max_bytes, *, pos=
     if max_bytes and len(line) > max_bytes:
         raise ValueError('TASK_PACK_FRAME_EXCEEDS_SEGMENT_LIMIT')
     current = db.execute(
-        'SELECT * FROM segments WHERE bucket=? ORDER BY serial DESC LIMIT 1', (bucket,)
+        'SELECT s.*, p.value AS retiring FROM segments s LEFT JOIN progress p ON p.key=?||s.name '
+        'WHERE s.bucket=? ORDER BY s.serial DESC LIMIT 1', (_RETIRING, bucket)
     ).fetchone()
-    fresh = current is None or (max_bytes and current['size'] + len(line) > max_bytes)
+    fresh = (
+        current is None or current['retiring'] is not None or (max_bytes and current['size'] + len(line) > max_bytes)
+    )
     directory = open_directory_beneath(owner, _SEGMENTS, create=True)
     try:
         if fresh:
@@ -816,7 +821,12 @@ def indexed_task_page(owner, owner_id, filters, limit, cursor, groups, diagnosti
         for name, size, modified in db.execute('SELECT name,size,mtime_ns FROM segments'):
             if not _SEGMENT.fullmatch(name):
                 return None
-            fd = open_readonly_file_beneath(owner, (*_SEGMENTS, name))
+            try:
+                fd = open_readonly_file_beneath(owner, (*_SEGMENTS, name))
+            except FileNotFoundError:
+                if _retirement_intent(db, name) is not None and not _segment_referenced(db, name):
+                    continue
+                raise
             try:
                 info = os.fstat(fd)
                 if (info.st_size, info.st_mtime_ns) != (size, modified):
@@ -1941,23 +1951,42 @@ def compact_legacy_task_calls_slice(
     return result
 
 
+class _MissingRollbackSegment(ValueError):
+    def __init__(self, name):
+        super().__init__('TASK_PACK_ROLLBACK_SEGMENT_MISSING')
+        self.name = name
+
+
 def _catalog_segments(owner, db, since):
     """离线由段自身重建临时定位表，生产索引缺失时也可展开。"""
 
     try:
-        names = list_names_beneath(owner, _SEGMENTS)
+        names = set(list_names_beneath(owner, _SEGMENTS))
     except FileNotFoundError:
-        return
+        names = set()
     # 在线索引存在时尊重其已提交字节边界。单独复制的封段同样可独立展开。
     bounds = None
     try:
         with _pack_db(owner) as live:
             if live is not None:
                 bounds = dict(live.execute('SELECT name,size FROM segments'))
+                retired_missing = {
+                    name for name in bounds.keys() - names
+                    if (
+                        _SEGMENT.fullmatch(name)
+                        and _retirement_intent(live, name) is not None
+                        and not _segment_referenced(live, name)
+                    )
+                }
+        if bounds is not None:
+            for name in retired_missing:
+                del bounds[name]
     except (OSError, sqlite3.Error, ValueError):
         pass
-    if bounds is not None and any(name not in names for name in bounds):
-        raise ValueError('TASK_PACK_ROLLBACK_SEGMENT_MISSING')
+    if bounds is not None:
+        missing = min(bounds.keys() - names, default=None)
+        if missing is not None:
+            raise _MissingRollbackSegment(missing)
     for name in sorted(bounds if bounds is not None else (n for n in names if _SEGMENT.fullmatch(n))):
         if not _SEGMENT.fullmatch(name):
             raise ValueError('TASK_PACK_INVALID_OFFSET')
@@ -2205,7 +2234,8 @@ def unpack_segments_to_legacy(owner_home: Path, *, since_ts: float | None = None
         try:
             _catalog_segments(owner, db, since_ts)
         except (OSError, ValueError, KeyError, TypeError, sqlite3.Error) as error:
-            _record_error(result, 'task_calls_segments', error)
+            name = error.name if isinstance(error, _MissingRollbackSegment) else 'task_calls_segments'
+            _record_error(result, name, error)
             return result
         tasks = db.execute('SELECT task_id FROM selected')
 
@@ -2295,6 +2325,53 @@ def _maintain_packed(request, owner, policy, result):
     return result
 
 
+def _retirement_intent(db, name):
+    row = db.execute('SELECT value FROM progress WHERE key=?', (_RETIRING + name,)).fetchone()
+    if row is None:
+        return None
+    stamp = json.loads(row[0])
+    if stamp is not None and (
+        not isinstance(stamp, list) or len(stamp) != 5 or any(type(value) is not int for value in stamp)
+    ):
+        raise ValueError('TASK_PACK_INVALID_SEGMENT_RETIREMENT')
+    return row[0]
+
+
+def _segment_referenced(db, name):
+    return any(
+        db.execute(f'SELECT 1 FROM {table} WHERE segment=? LIMIT 1', (name,)).fetchone()
+        for table in ('task_calls', 'rounds', 'legacy', 'pieces')
+    )
+
+
+def _unlink_retiring_segment(owner, name, stamp):
+    """凭已提交的文件身份删除；重放时也要刷已删除路径所在的目录。"""
+    directory = None
+    try:
+        if _UNLINK_BY_DIR_FD:
+            directory = open_directory_beneath(owner, _SEGMENTS)
+            path = name
+        else:
+            path = _portable_directory(owner, _SEGMENTS, create=False) / name
+    except FileNotFoundError:
+        return True
+    try:
+        try:
+            info = os.stat(path, dir_fd=directory, follow_symlinks=False)
+        except FileNotFoundError:
+            pass
+        else:
+            if not stat.S_ISREG(info.st_mode) or info.st_nlink != 1 or json.dumps(_stamp(info)) != stamp:
+                return False
+            os.unlink(path, dir_fd=directory)
+        if directory is not None:
+            os.fsync(directory)
+    finally:
+        if directory is not None:
+            os.close(directory)
+    return True
+
+
 def _retire_segment(request, owner, policy, result):
     cursor = result['cursor']
     if not policy.audit_days or policy.legal_hold_task_ids:
@@ -2305,7 +2382,7 @@ def _retire_segment(request, owner, policy, result):
             None
             if db is None
             else db.execute(
-                'SELECT name FROM segments WHERE name>? AND packed_at<? ORDER BY name LIMIT 1',
+                'SELECT * FROM segments WHERE name>? AND packed_at<? ORDER BY name LIMIT 1',
                 (cursor.get('after_segment', ''), request.now - policy.audit_days * 86400),
             ).fetchone()
         )
@@ -2313,32 +2390,43 @@ def _retire_segment(request, owner, policy, result):
         cursor.pop('after_segment', None)
         cursor.update(phase='tasks', scan={})
         return result
-    name = segment[0]
+    name = segment['name']
     cursor['after_segment'] = name
     result['items'] = 1
 
+    def eligible(db):
+        current, _ = _policy(request.home)
+        return (
+            current == policy
+            and db.execute('SELECT * FROM segments WHERE name=?', (name,)).fetchone() == segment
+            and not _segment_referenced(db, name)
+        )
+
     def retire():
-        with _lock(owner), _pack_db(owner, write=True) as db:
-            current, _ = _policy(request.home)
-            if current != policy or not _SEGMENT.fullmatch(name):
-                return
-            eligible = db.execute(
-                'SELECT 1 FROM segments WHERE name=? AND packed_at<?',
-                (name, request.now - policy.audit_days * 86400),
-            ).fetchone()
-            if eligible is None:
-                return
-            if any(
-                db.execute(f'SELECT 1 FROM {table} WHERE segment=? LIMIT 1', (name,)).fetchone()
-                for table in ('task_calls', 'rounds', 'legacy', 'pieces')
-            ):
-                return
-            try:
-                unlink_file_beneath(owner, (*_SEGMENTS, name))
-            except FileNotFoundError:
-                pass
-            db.execute('DELETE FROM segments WHERE name=?', (name,))
-            db.execute('PRAGMA incremental_vacuum(8)')
+        if not _SEGMENT.fullmatch(name):
+            return
+        key = _RETIRING + name
+        with _lock(owner):
+            with _pack_db(owner, write=True) as db:
+                if not eligible(db):
+                    return
+                stamp = _retirement_intent(db, name)
+                if stamp is None:
+                    try:
+                        stamp = _segment_stamp(owner, name)
+                    except FileNotFoundError:
+                        stamp = 'null'
+                    db.execute('INSERT INTO progress VALUES (?,?)', (key, stamp))
+            # 即使随后删完文件而事务回滚，离线展开也能读到已经提交的零引用退役意图。
+            with _pack_db(owner, write=True) as db:
+                if not eligible(db) or _retirement_intent(db, name) != stamp:
+                    return
+                if not _unlink_retiring_segment(owner, name, stamp):
+                    result.update(protected=1, deferred_reason='task_telemetry_retiring_segment_changed')
+                    return
+                db.execute('DELETE FROM segments WHERE name=?', (name,))
+                db.execute('DELETE FROM progress WHERE key=?', (key,))
+                db.execute('PRAGMA incremental_vacuum(8)')
             result['deleted_items'] += 1
 
     request.run_write(retire)

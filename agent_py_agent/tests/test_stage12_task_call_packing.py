@@ -383,6 +383,133 @@ def test_expired_segment_requires_canonical_terminal_and_no_references(tmp_path,
     assert ins.get_task_call("inflight")["rounds"] == [dict(round_id="inflight")]
 
 
+@pytest.fixture(params=OWNERS)
+def segment_retirement_owner(tmp_path, monkeypatch, request):
+    from dataclasses import replace
+
+    from agent_py_agent.agent.user_space.home_layout import home_paths
+    from agent_py_agent.agent.user_space.storage_lanes import StorageLaneBudget, StorageLaneRequest
+
+    owner_id = request.param
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    with monkeypatch.context() as patch:
+        patch.setattr(pack.time, 'time', lambda: START)
+        inspector.upsert_task_call(dict(task_id='updated', title='旧正文'))
+    with pack._pack_db(owner) as db:
+        old_name = db.execute('SELECT segment FROM task_calls').fetchone()[0]
+    with monkeypatch.context() as patch:
+        patch.setattr(pack.time, 'time', lambda: START + 86400)
+        inspector.upsert_task_call(dict(task_id='updated', title='新正文'))
+        inspector.upsert_task_call(dict(task_id='independent', title='独立任务'))
+        inspector.append_round('independent', dict(round_id='kept'), include_rounds=False)
+    with pack._pack_db(owner) as db:
+        active_names = {name for (name,) in db.execute('SELECT segment FROM task_calls')}
+        assert len(active_names) == 1 and old_name not in active_names
+        for table in ('task_calls', 'rounds', 'legacy', 'pieces'):
+            assert db.execute(f'SELECT count(*) FROM {table} WHERE segment=?', (old_name,)).fetchone()[0] == 0
+    folder = owner.joinpath(*pack._SEGMENTS)
+    old_path = folder / old_name
+    assert old_path.is_file()
+    home = replace(home_paths(tmp_path), owner_home_dir=owner, owner_retention_json=owner / 'retention.json')
+    lane_request = StorageLaneRequest(
+        'task_call_telemetry', home, START + 400 * 86400, {'phase': 'segments'},
+        StorageLaneBudget(10, 1024 * 1024, None), False, False, None, None,
+    )
+    return owner, inspector, lane_request, old_path, folder / active_names.pop()
+
+
+def test_offline_unpack_after_retirement_interruption(segment_retirement_owner, monkeypatch):
+    owner, inspector, request, old_path, active_path = segment_retirement_owner
+
+    class InterruptedRetirement(BaseException):
+        pass
+
+    saved = old_path.with_suffix('.saved')
+    old_path.rename(saved)
+    receipt = unpack_segments_to_legacy(owner)
+    assert not receipt['complete'] and receipt['restored'] == 0
+    assert receipt['errors'][0]['reason'] == 'TASK_PACK_ROLLBACK_SEGMENT_MISSING'
+    saved.rename(old_path)
+
+    real_unlink = os.unlink
+
+    def interrupt_after_unlink(path, *args, **kwargs):
+        real_unlink(path, *args, **kwargs)
+        if Path(path).name == old_path.name:
+            raise InterruptedRetirement
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'unlink', interrupt_after_unlink)
+        with pytest.raises(InterruptedRetirement):
+            pack.maintain_task_call_telemetry_lane(request)
+    assert not old_path.exists()
+    page = inspector.list_task_calls_report()
+    assert {row['task_id'] for row in page['rows']} == {'updated', 'independent'}
+    assert page['coverage']['status'] == 'complete'
+
+    receipt = unpack_segments_to_legacy(owner)
+    assert receipt['complete'] and receipt['restored'] == 3, receipt
+    legacy = owner.joinpath(*pack._LEGACY)
+    assert json.loads((legacy / 'updated.json').read_bytes())['title'] == '新正文'
+    assert json.loads((legacy / 'independent.json').read_bytes())['title'] == '独立任务'
+    assert inspector.get_task_call('independent')['rounds'] == [dict(round_id='kept')]
+
+    # 当前定位仍有引用时，即便出现一条退役意图也必须报告该缺失段。
+    with pack._pack_db(owner, write=True) as db:
+        db.execute('INSERT INTO progress VALUES (?,?)', (pack._RETIRING + active_path.name, 'null'))
+    active_path.unlink()
+    receipt = unpack_segments_to_legacy(owner)
+    assert not receipt['complete'] and receipt['restored'] == 0
+    assert receipt['errors'] == [dict(name=active_path.name, reason='TASK_PACK_ROLLBACK_SEGMENT_MISSING')]
+
+
+def test_retirement_retry_preserves_recreated_segment(segment_retirement_owner, monkeypatch):
+    owner, inspector, request, old_path, _ = segment_retirement_owner
+
+    class InterruptedRetirement(BaseException):
+        pass
+
+    real_unlink = os.unlink
+
+    def interrupt_before_unlink(path, *args, **kwargs):
+        if Path(path).name == old_path.name:
+            raise InterruptedRetirement
+        return real_unlink(path, *args, **kwargs)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, 'unlink', interrupt_before_unlink)
+        with pytest.raises(InterruptedRetirement):
+            pack.maintain_task_call_telemetry_lane(request)
+    assert old_path.is_file()
+    original_bytes = old_path.read_bytes()
+    with monkeypatch.context() as patch:
+        patch.setattr(pack.time, 'time', lambda: START)
+        inspector.upsert_task_call(dict(task_id='same-bucket', title='同日新任务'))
+    with pack._pack_db(owner) as db:
+        pointer = db.execute('SELECT segment FROM task_calls WHERE task_id=?', ('same-bucket',)).fetchone()
+        assert pointer[0] != old_path.name
+    assert old_path.read_bytes() == original_bytes
+
+    replacement = old_path.with_suffix('.replacement')
+    replacement.write_bytes(original_bytes)
+    replacement.replace(old_path)
+    replacement_inode = old_path.stat().st_ino
+    receipt = pack.maintain_task_call_telemetry_lane(request)
+    assert receipt['deleted_items'] == 0 and receipt['protected'] == 1, receipt
+    assert receipt['deferred_reason'] == 'task_telemetry_retiring_segment_changed'
+    assert old_path.stat().st_ino == replacement_inode and old_path.read_bytes() == original_bytes
+
+    old_path.unlink()
+    receipt = pack.maintain_task_call_telemetry_lane(request)
+    assert receipt['deleted_items'] == 1, receipt
+    with pack._pack_db(owner) as db:
+        assert db.execute('SELECT 1 FROM segments WHERE name=?', (old_path.name,)).fetchone() is None
+        assert pack._retirement_intent(db, old_path.name) is None
+    assert inspector.get_task_call('same-bucket')['title'] == '同日新任务'
+
+
 def test_legacy_non_round_metadata_retains_original_bytes(tmp_path):
     home = tmp_path
     legacy = home / "data/telemetry/task_calls"
