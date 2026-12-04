@@ -98,6 +98,7 @@ _FTS_DOWNGRADE_TARGET_COMMITS = {
     "1117": "3db9d1300851c18e5ef0d3d45e9e5d9f801b3d1c",
     "1203": "ab49748e153dcd5cbbd1cb1086f8eb0d6393ae2e",
 }
+# 逐个探测 FTS 降级目标源码和解释器时的子进程超时。
 _FTS_TARGET_PROBE_TIMEOUT_SECONDS = 30
 
 

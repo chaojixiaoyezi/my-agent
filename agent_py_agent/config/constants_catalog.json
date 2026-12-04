@@ -1,7 +1,7 @@
 {
   "schema_version": 1,
   "generated_by": "scripts/build_constants_catalog.py",
-  "count": 1956,
+  "count": 1957,
   "constants": [
     {
       "name": "_DEFAULT_CLAIM_TTL_SECONDS",
@@ -7652,6 +7652,14 @@
       "description": "终态摘成员撞上写者提交或后台步占锁时，有界阻塞重试一次的等待上限（秒，B5B）；仍忙才交后台清理并唤醒它。"
     },
     {
+      "name": "_ACTIVE_INDEX_LINUX_SCAN_MAX_COUNT",
+      "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
+      "value": 16,
+      "unit": "个",
+      "category": "上限预算",
+      "description": "Linux 每个启动核对最多持有一份目录流，进程总配额包含同步协助与后台核对。"
+    },
+    {
       "name": "_ACTIVE_INDEX_ORPHAN_MEMBER_SECONDS",
       "file": "agent_py_agent/agent/gateway_parts/request_active_index.py",
       "value": 3600.0,
@@ -13105,7 +13113,7 @@
       "value": 1048576,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "完成核验与分页读取单条受管进程会话记录时的字节上限。"
     },
     {
       "name": "_PROCESS_SESSION_SCAN_BASE_MS",
@@ -15593,7 +15601,7 @@
       "value": 30,
       "unit": "秒",
       "category": "超时",
-      "description": ""
+      "description": "逐个探测 FTS 降级目标源码和解释器时的子进程超时。"
     },
     {
       "name": "SUBAGENT_BOARD_COUNT",
