@@ -677,7 +677,7 @@ def _account_disposition(adapter: Any, user_id: str, argument: str) -> FeishuEve
         return reply("私聊账号设置暂不可用。请确认私聊会话锁已启用，再发送 /account。")
     mode = session_password_card_mode(status)
     if not status.allowed and mode is None:
-        return FeishuEventDisposition("retryable", status.reason_code)
+        return FeishuEventDisposition("retryable", status.reason_code, "not_started")
     current = unlock.store.login_username(user_id)
     if not argument:
         text = f"已绑定登录账号名：{current}。" if current else "尚未绑定登录账号名。"

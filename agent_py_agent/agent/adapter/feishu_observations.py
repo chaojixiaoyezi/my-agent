@@ -43,7 +43,7 @@ def _admit_observation(adapter, payload, bot_open_id, *, user=False):
         return FeishuEventDisposition('ignored', 'FEISHU_BOT_LOOP_SUPPRESSED')
     callback = getattr(adapter, '_observation_callback', None)
     if callback is None:
-        return FeishuEventDisposition('retryable', 'FEISHU_OBSERVATION_UNAVAILABLE')
+        return FeishuEventDisposition('retryable', 'FEISHU_OBSERVATION_UNAVAILABLE', 'not_started')
     raw = message.get('content')
     observation = {'channel': 'feishu', 'event_type': 'message', 'app_id': app_id, 'tenant_key': tenant_key,
         'chat_id': message['chat_id'], 'message_id': message['message_id'], 'sender_type': sender['sender_type'],

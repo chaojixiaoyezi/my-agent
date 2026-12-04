@@ -4,6 +4,7 @@ import http.client
 import json
 import threading
 import time
+from contextlib import contextmanager
 from io import BytesIO
 from types import SimpleNamespace
 from unittest.mock import patch
@@ -19,6 +20,7 @@ from agent_py_agent.agent.adapter.manager import ChannelManager, GatewayAskSubmi
 from agent_py_agent.agent.adapter.protocol import FeishuEventDisposition, FeishuRetryableEventError
 from agent_py_agent.agent.contracts.error_taxonomy import error_contract
 from agent_py_agent.agent.contracts.recovery import RecoveryAction
+from agent_py_agent.agent.user_space.session_admission import SessionAdmission
 
 
 # LLM: 人类样本显式携带官方sender_type=user；负例须主动移除/更改，不让fixture默认覆盖未知或bot身份。
@@ -182,24 +184,12 @@ def test_webhook_failure_uses_retry_status_and_replay_can_accept(monkeypatch):
     assert [code for code, _ in responses] == [503, 200]
 
 
-@pytest.mark.parametrize('bot_unavailable', [True, False])
-def test_same_signed_webhook_retries_only_when_dispatch_has_not_started(tmp_path, bot_unavailable):
-    key = 'synthetic-webhook-key'
-    adapter = FeishuAdapter({'my_agent_home': str(tmp_path), 'feishu_connection_mode': 'webhook',
-                             'feishu_encrypt_key': key, 'feishu_session_lock_enabled': False}, callback_port=0)
-    bot = ['' if bot_unavailable else 'ou_bot']
-    adapter._resolve_bot_open_id = lambda: bot[0]
-    delivered = []
-
-    def dispatch(message):
-        delivered.append(message.message_id)
-        return bot_unavailable
-
-    adapter.on_message(dispatch)
-    body = json.dumps(_payload()).encode()
+@contextmanager
+def _signed_webhook(adapter, payload):
+    body = json.dumps(payload).encode()
     stamp, nonce = str(int(time.time())), 'one-signed-envelope'
     headers = {'X-Lark-Request-Timestamp': stamp, 'X-Lark-Request-Nonce': nonce,
-               'X-Lark-Signature': compute_signature(FeishuSignParts(stamp, nonce, key, body))}
+               'X-Lark-Signature': compute_signature(FeishuSignParts(stamp, nonce, adapter.encrypt_key, body))}
 
     def post():
         conn = http.client.HTTPConnection('127.0.0.1', adapter._server.server_address[1], timeout=6)
@@ -212,6 +202,30 @@ def test_same_signed_webhook_retries_only_when_dispatch_has_not_started(tmp_path
 
     adapter.start()
     try:
+        yield post
+    finally:
+        adapter.stop()
+
+
+def _webhook_adapter(home, *, use_session_lock=False):
+    return FeishuAdapter({'my_agent_home': str(home), 'feishu_connection_mode': 'webhook',
+                          'feishu_app_id': 'cli_synthetic', 'feishu_encrypt_key': 'synthetic-webhook-key',
+                          'feishu_session_lock_enabled': use_session_lock}, callback_port=0)
+
+
+@pytest.mark.parametrize('bot_unavailable', [True, False])
+def test_same_signed_webhook_retries_only_when_dispatch_has_not_started(tmp_path, bot_unavailable):
+    adapter = _webhook_adapter(tmp_path)
+    bot = ['' if bot_unavailable else 'ou_bot']
+    adapter._resolve_bot_open_id = lambda: bot[0]
+    delivered = []
+
+    def dispatch(message):
+        delivered.append(message.message_id)
+        return bot_unavailable
+
+    adapter.on_message(dispatch)
+    with _signed_webhook(adapter, _payload()) as post:
         status, receipt = post()
         assert status == 503
         bot[0] = 'ou_bot'
@@ -224,8 +238,41 @@ def test_same_signed_webhook_retries_only_when_dispatch_has_not_started(tmp_path
             assert receipt == {'status': 'retryable', 'reason_code': 'FEISHU_INGRESS_UNAVAILABLE'}
         assert post()[0] == 403
         assert delivered == ['om_synthetic']
-    finally:
-        adapter.stop()
+
+
+def test_same_signed_observation_can_retry_after_callback_registration(tmp_path):
+    adapter = _webhook_adapter(tmp_path)
+    adapter._resolve_bot_open_id = lambda: 'ou_bot'
+    payload = _payload()
+    payload['header'] = {'app_id': adapter.app_id, 'tenant_key': 'tenant_synthetic'}
+    payload['event']['sender']['sender_type'] = 'bot'
+    observed = []
+    with _signed_webhook(adapter, payload) as post:
+        assert post() == (503, {'status': 'retryable', 'reason_code': 'FEISHU_OBSERVATION_UNAVAILABLE',
+                               'effect_outcome': 'not_started'})
+        adapter.on_observation(lambda observation: observed.append(observation['message_id']) or True)
+        assert post()[0] == 200
+        assert post()[0] == 403
+        assert observed == ['om_synthetic']
+
+
+def test_same_signed_account_command_can_retry_after_admission_recovers(tmp_path, monkeypatch):
+    adapter = _webhook_adapter(tmp_path, use_session_lock=True)
+    live = [SessionAdmission(False, 'FEISHU_SESSION_LOCK_UNAVAILABLE')]
+    monkeypatch.setattr('agent_py_agent.agent.adapter.feishu.feishu_session_admission', lambda *_: live[0])
+    sent = []
+    adapter._send_password_card = lambda actor, choice: sent.append((actor, choice)) or True
+    payload = _payload()
+    payload['event']['message'].update(chat_type='p2p', message_type='text',
+                                       content=json.dumps({'text': '/account password'}))
+    with _signed_webhook(adapter, payload) as post:
+        assert post() == (503, {'status': 'retryable', 'reason_code': 'FEISHU_SESSION_LOCK_UNAVAILABLE',
+                               'effect_outcome': 'not_started'})
+        assert sent == []
+        live[0] = SessionAdmission(True)
+        assert post()[0] == 200
+        assert post()[0] == 403
+        assert sent == [('ou_user', 'change')]
 
 
 def test_stable_unaddressed_and_at_all_do_not_dispatch_or_retry():
