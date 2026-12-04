@@ -218,7 +218,7 @@ def test_im_status_without_abnormal_children_is_unchanged():
 
 
 def test_tui_parses_the_gateway_breakdown_with_bounds():
-    body = {"state": "running", "subagent_total": 3, "subagent_failed": 3,
+    body = {"state": "running", "subagent_total": 3, "subagent_running": 0, "subagent_done": 0, "subagent_failed": 3,
             "subagent_other_labels": [["宿主停机中断", 2], ["失败", 1], ["x" * 40, 1], ["坏", "nope"], "junk"]}
 
     status = _conversation_task_status_from_body(body)
@@ -226,6 +226,20 @@ def test_tui_parses_the_gateway_breakdown_with_bounds():
     assert status is not None
     assert status.subagent_other_labels == (("宿主停机中断", 2), ("失败", 1))
     assert "异常 3：宿主停机中断 2，失败 1" in render_conversation_task_status(status)
+
+
+def test_tui_status_keeps_unproven_subagent_counts_unknown():
+    status = _conversation_task_status_from_body({
+        "state": "running", "subagent_total": 3, "subagent_running": 0, "subagent_failed": 3,
+        "subagent_other_labels": [["宿主停机中断", 2], ["失败", 1]],
+    })
+
+    assert status is not None
+    assert status.subagent_done is None
+    assert status.subagent_other_labels == (("宿主停机中断", 2), ("失败", 1))
+    rendered = render_conversation_task_status(status)
+    assert "子代理 运行 0（总数、完成、异常未核验）" in rendered
+    assert "异常 3" not in rendered
 
 
 @pytest.mark.parametrize('status,ended_at,label', [
