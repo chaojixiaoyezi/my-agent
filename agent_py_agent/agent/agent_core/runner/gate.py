@@ -114,7 +114,9 @@ def run_single_runner(params: SingleRunnerParams) -> SubAgentRunnerResult:
     )
 
 
-def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[SubAgentRunnerResult, Any]]:
+def run_concurrent_runners(
+    params: ConcurrentRunnerParams,
+) -> dict[str, tuple[SubAgentRunnerResult, Any] | Exception]:
     from ...common.capacity_profile import is_gateway_hosted
     from .dispatch import _run_subagent_worker
 
@@ -140,13 +142,15 @@ def run_concurrent_runners(params: ConcurrentRunnerParams) -> dict[str, tuple[Su
                 future.add_done_callback(lambda _done, event=admitted: event.set())
                 admitted.wait()
 
-        completed: dict[str, tuple[SubAgentRunnerResult, Any]] = {}
+        completed: dict[str, tuple[SubAgentRunnerResult, Any] | Exception] = {}
         try:
             for future in as_completed(tuple(future_to_job)):
                 run_id, _before, _retry_reason = future_to_job.pop(future)
                 result = _collect_runner_future_result(params, future, run_id)
-                after = params.agent.subagents.load(run_id)
-                completed[run_id] = (result, after)
+                if isinstance(result, Exception):
+                    completed[run_id] = result
+                else:
+                    completed[run_id] = (result, params.agent.subagents.load(run_id))
                 del future, _before
         finally:
             future_to_job.clear()
@@ -208,10 +212,19 @@ def _runner_admission_context(agent: Any, run_id: str, attempt_id: str | None,
 
 # LLM: 异常结果携带本批原 attempt，由既有提交门裁决；旧 future 不能写无身份 BLOCKED 覆盖新轮。
 # 函数用途: 收集线程池结果，把异常限制在原工作项的执行轮内。
-def _collect_runner_future_result(params: ConcurrentRunnerParams, future, run_id: str):
+def _collect_runner_future_result(
+    params: ConcurrentRunnerParams, future, run_id: str,
+) -> SubAgentRunnerResult | Exception:
+    from .session_pool import _raise_unsettled_worker_error
+
     try:
         return future.result()
     except Exception as exc:
+        try:
+            _raise_unsettled_worker_error(exc)
+        except Exception as unsettled:
+            # 保留未结工作项的原异常，让批次继续收集其余结果。
+            return unsettled
         return params.agent.subagents.runner_result.record_runner_result(
             RecordRunnerResultParams(
                 run_id=run_id,

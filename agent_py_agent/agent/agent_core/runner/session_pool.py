@@ -3,6 +3,7 @@ from __future__ import annotations
 # 模块用途: 为子代理续租、传递精确停止和观察长等待，复用原心跳，不叠加后台计时器。
 import logging
 import os
+import sqlite3
 import sys
 import threading
 import time
@@ -10,6 +11,7 @@ from collections.abc import Callable, Iterator
 from contextlib import contextmanager
 from contextvars import Context, copy_context
 from dataclasses import dataclass
+from functools import partial
 from typing import Any
 
 from ...runtime_db.operations import RuntimeConflictError
@@ -30,6 +32,9 @@ class RunnerSessionPoolLease:
     activity_observer: Callable[[], None] | None = None
     attempt_id: str = ""
     launch_id: str = ""
+    unexited_thread: Callable[[], threading.Thread | None] | None = None
+    exit_is_confirmable: Callable[[], bool] | None = None
+    after_exit: Callable[[], None] | None = None
 
 
 # 函数用途: 为已取得执行权的 worker 发布会话并续租，失效工作不得借租约继续启动。
@@ -39,20 +44,71 @@ def runner_session_lease(lease: RunnerSessionPoolLease) -> Iterator[dict[str, ob
     session = _new_runner_session(lease)
     if not _record_runner_session(lease, session, status="running", require_persisted=True):
         raise RuntimeConflictError("执行轮会话发布已失效")
-    heartbeat = _HeartbeatTicker(lease, session)
+    heartbeat = _HeartbeatTicker(lease, partial(_heartbeat_tick, lease, session))
     heartbeat.start()
+    heartbeat_handed_off = False
     try:
         yield session
     except BaseException as exc:
-        heartbeat.stop(1.0)
-        _raise_unsettled_worker_error(exc)
-        _record_runner_session(lease, session, status="failed", error=runtime_error_report(exc, context="runner_session.failed"))
+        try:
+            _raise_unsettled_worker_error(exc)
+        except BaseException:
+            heartbeat.stop(1.0)
+            raise
+        heartbeat_handed_off = _finish_runner_session(
+            lease, heartbeat, session, status="failed",
+            error=runtime_error_report(exc, context="runner_session.failed"),
+        )
         raise
     else:
-        heartbeat.stop(1.0)
-        _record_runner_session(lease, session, status="completed")
+        heartbeat_handed_off = _finish_runner_session(lease, heartbeat, session, status="completed")
     finally:
-        heartbeat.stop(0.0)
+        if not heartbeat_handed_off:
+            heartbeat.stop(0.0)
+
+
+def _finish_runner_session(
+    lease: RunnerSessionPoolLease,
+    heartbeat: _HeartbeatTicker,
+    session: dict[str, object],
+    *,
+    status: str,
+    error: dict[str, object] | None = None,
+) -> bool:
+    thread = lease.unexited_thread() if lease.unexited_thread is not None else None
+    heartbeat_stopped = False
+
+    def observe_exit() -> bool:
+        nonlocal heartbeat_stopped
+        # 超时只结束调用方的等待。线程仍在运行时，原租约继续维持在途证明。
+        if thread is not None and thread.is_alive():
+            return False
+        if not heartbeat_stopped:
+            heartbeat.stop(1.0)
+            heartbeat_stopped = True
+        if lease.exit_is_confirmable is not None and not lease.exit_is_confirmable():
+            return True
+        if thread is None:
+            _record_runner_session(lease, session, status=status, error=error)
+        else:
+            try:
+                _record_runner_session(lease, session, status=status, error=error, retry_cleanup=True)
+            except (OSError, sqlite3.OperationalError):
+                return False
+        if lease.after_exit is not None:
+            lease.after_exit()
+        return True
+
+    if observe_exit():
+        return False
+
+    from ...common.subprocess_admission import SUBPROCESS_LATE_EXIT_POLL_SECONDS
+
+    observer = _HeartbeatTicker(
+        lease, observe_exit, interval=SUBPROCESS_LATE_EXIT_POLL_SECONDS, context=copy_context(),
+    )
+    observer.start()
+    return True
 
 
 # 函数用途: 生成一份可追溯到本轮执行的心跳记录。
@@ -145,10 +201,19 @@ if hasattr(os, "register_at_fork"):
 class _HeartbeatTicker:
     # LLM: 构造无副作用；出生上下文在租约开始的调用线程里取，与原 Thread.start 的取法一致。
     # 函数用途: 记下租约、会话与出生上下文；不起线程、不排期。
-    def __init__(self, lease: RunnerSessionPoolLease, session: dict[str, object]) -> None:
-        self._lease, self._session = lease, session
-        self._interval = max(0.2, float(lease.interval_seconds or 5.0))
-        self._context = copy_context() if getattr(sys.flags, "thread_inherit_context", False) else Context()
+    def __init__(
+        self,
+        lease: RunnerSessionPoolLease,
+        tick: Callable[[], bool],
+        *,
+        interval: float | None = None,
+        context: Context | None = None,
+    ) -> None:
+        self._run_id, self._operation = lease.run_id, tick
+        self._interval = interval if interval is not None else max(0.2, float(lease.interval_seconds or 5.0))
+        if context is None:
+            context = copy_context() if getattr(sys.flags, "thread_inherit_context", False) else Context()
+        self._context = context
         self._lock = threading.Lock()
         self._stopped = False
         self._running = False
@@ -188,7 +253,7 @@ class _HeartbeatTicker:
             with self._lock:
                 self._running = False
                 self._idle.set()
-            logging.getLogger(__name__).warning("runner heartbeat submit failed (run_id=%s)", self._lease.run_id, exc_info=True)
+            logging.getLogger(__name__).warning("runner heartbeat submit failed (run_id=%s)", self._run_id, exc_info=True)
             self._arm()
 
     # LLM: 池内执行一拍；开始前已停止则跳过；结束后先放行停止等待，再按需排下一拍（停止会挡住排期）。
@@ -200,9 +265,9 @@ class _HeartbeatTicker:
                 if self._stopped:
                     return
                 context = self._context = self._context.copy()
-            finished = context.run(_heartbeat_tick, self._lease, self._session)
+            finished = context.run(self._operation)
         except BaseException:
-            logging.getLogger(__name__).warning("runner heartbeat tick failed (run_id=%s)", self._lease.run_id, exc_info=True)
+            logging.getLogger(__name__).warning("runner heartbeat tick failed (run_id=%s)", self._run_id, exc_info=True)
         finally:
             with self._lock:
                 self._running = False
@@ -277,6 +342,7 @@ def _record_runner_session(
     status: str,
     error: dict[str, object] | None = None,
     require_persisted: bool = False,
+    retry_cleanup: bool = False,
 ) -> bool:
     from ...subagents.task_control import (
         confirm_task_control_cleanup,
@@ -290,12 +356,18 @@ def _record_runner_session(
         current["ended_at"] = now
     if error is not None:
         current["error"] = error
+    cleanup_unresolved = terminal and retry_cleanup and bool(lease.attempt_id)
     try:
         task = lease.manager.load(lease.run_id)
-        if status in {"completed", "failed"} and task_control_cleanup_pending_for(task, lease.attempt_id):
+        active = str(getattr(task, "runner_active_attempt_id", "") or "")
+        if retry_cleanup and active and active != lease.attempt_id:
+            return False
+        cleanup_unresolved = terminal and task_control_cleanup_pending_for(task, lease.attempt_id)
+        if cleanup_unresolved:
             confirm_task_control_cleanup(
                 lease.manager, lease.run_id, attempt_id=lease.attempt_id, session=session, runner_status=status,
             )
+            cleanup_unresolved = False
         if _runner_session_update_is_stale_for_terminal_task(task, status, session=session):
             return False
         attrs = dict(getattr(task, "attributes", {}) or {})
@@ -336,6 +408,10 @@ def _record_runner_session(
                     repo.remember_runner_session_exit(current)
                 except Exception:
                     logging.getLogger(__name__).warning("runner exit checkpoint unavailable (run_id=%s)", lease.run_id, exc_info=True)
+            # 暂停回执还未确认时，会话补记不能替代原清理 reducer。下一拍重新加载执行轮。
+            if (retry_cleanup and cleanup_unresolved and isinstance(failure, (OSError, sqlite3.OperationalError))
+                    and not isinstance(failure, (FileNotFoundError, PermissionError))):
+                raise
             return False
         return True
 
@@ -372,8 +448,9 @@ def _raise_unsettled_worker_error(error):
     from ...backends.bounded_call import BoundedCallExitUnconfirmedError
     from ...common.owner_write_errors import ToolWriteContextUnavailable
     from ...conversation.agent_tool_approval import find_approval_retirement_error
+    from .worker import RunnerTimeoutPersistenceError
 
     if find_approval_retirement_error(error) is not None:
         raise error
-    if isinstance(error, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable)):
+    if isinstance(error, (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable, RunnerTimeoutPersistenceError)):
         raise error
