@@ -9,6 +9,7 @@ import re
 
 ROOT = ("data", "tool_operation_results")
 SEGMENTS = (*ROOT, "segments")
+# 外置工具结果段的默认体积上限。
 MAX_BYTES = 50 * 1024 * 1024
 _DIGEST = re.compile(r"[0-9a-f]{64}")
 _SEGMENT = re.compile(r"(?:day|week)-[0-9]{4}-[0-9]{2}-[0-9]{2}-[0-9a-f]{32}\.pack")

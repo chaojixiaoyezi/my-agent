@@ -4,6 +4,7 @@ from __future__ import annotations
 import hashlib
 import json
 
+# Compact 证据段的默认体积上限，单位字节。
 DEFAULT_MAX_BYTES = 50 * 1024 * 1024
 PROOF_NAME = '.transcript-coverage.v1.json'
 PROOF_SCHEMA = 'conversation_transcript_coverage_proof.v1'

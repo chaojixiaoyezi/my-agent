@@ -3833,7 +3833,7 @@
       "value": 32768,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "原生目录分页每次读取的缓冲字节上限。"
     },
     {
       "name": "CACHE_TRUST_AGE_SECONDS",
@@ -4937,7 +4937,7 @@
       "value": 52428800,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "Compact 证据段的默认体积上限，单位字节。"
     },
     {
       "name": "_MIGRATION_BATCH_COUNT",
@@ -5996,12 +5996,12 @@
       "description": "扫描索引警告阈值 32 条：超限告警。"
     },
     {
-      "name": "_MAX_RECORD",
+      "name": "_MAX_RECORD_BYTES",
       "file": "agent_py_agent/agent/conversation/store_io.py",
       "value": 67108864,
-      "unit": "",
+      "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "单条 Compact 证据原始记录可读取的字节上限。"
     },
     {
       "name": "_TAIL_BLOCK_BYTES",
@@ -8001,7 +8001,7 @@
       "value": 52428800,
       "unit": "字节",
       "category": "其它",
-      "description": ""
+      "description": "单个 Gateway 终态段的默认体积上限。"
     },
     {
       "name": "_BRIEF_MAX_CHARS",
@@ -10433,7 +10433,7 @@
       "value": 604800,
       "unit": "秒",
       "category": "其它",
-      "description": ""
+      "description": "未显式传入部署策略的调用沿用七天旧文件回滚冷静期。"
     },
     {
       "name": "SEGMENT_BYTES",
@@ -11401,7 +11401,7 @@
       "value": 52428800,
       "unit": "字节",
       "category": "上限预算",
-      "description": ""
+      "description": "外置工具结果段的默认体积上限。"
     },
     {
       "name": "USER_INTERRUPT_RESUME_SECONDS",

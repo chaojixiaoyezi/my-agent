@@ -371,6 +371,7 @@ def rotate_task_summary(owner):
 
 # 偏移索引只发表已经刷盘的帧。原件保留单独的回执，后续新写不能缩短它的冷静期。
 SEGMENT_BYTES = 50 * 1024 * 1024
+# 未显式传入部署策略的调用沿用七天旧文件回滚冷静期。
 GRACE_SECONDS = 7 * 86400
 _SEGMENTS = (*PARTS, 'task_calls_segments')
 _LEGACY = (*PARTS, 'task_calls')

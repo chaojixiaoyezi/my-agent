@@ -609,7 +609,8 @@ class ImmutableJsonIndex:
 
 # Compact 证据段与 HAMT 节点共用存储层，寻址索引与证据段原子提交。
 _SLICE_END = ContextVar('compact_evidence_slice_end', default=None)
-_MAX_RECORD = 64 * 1024 * 1024
+# 单条 Compact 证据原始记录可读取的字节上限。
+_MAX_RECORD_BYTES = 64 * 1024 * 1024
 _INDEX = 'index.sqlite3'
 _SPANS = 'large-record-manifests.sqlite3'
 _GROUP = re.compile(r'(?:day|week)-[0-9-]{10}-[0-9a-f]{32}\.parts')
@@ -686,7 +687,7 @@ def _reference(reference):
 
 def _validate(parts, raw):
     digest = hashlib.sha256(raw).hexdigest()
-    if not 0 < len(raw) <= _MAX_RECORD or (_NODE.fullmatch(parts[-1]) and parts[-1][:-5] != digest):
+    if not 0 < len(raw) <= _MAX_RECORD_BYTES or (_NODE.fullmatch(parts[-1]) and parts[-1][:-5] != digest):
         raise ValueError('COMPACT_EVIDENCE_DIGEST_OR_SIZE：保留原文件并核实大小和摘要')
     if len(parts) > 3:
         if len(raw) > 1024 * 1024:
@@ -882,7 +883,7 @@ def read_packed(root, parts, *, max_bytes):
             if head is None:
                 return None
             volume, sha, size = head
-            if type(size) is not int or not 0 < size <= min(max_bytes, _MAX_RECORD) or (_NODE.fullmatch(parts[-1]) and sha != parts[-1][:-5]):
+            if type(size) is not int or not 0 < size <= min(max_bytes, _MAX_RECORD_BYTES) or (_NODE.fullmatch(parts[-1]) and sha != parts[-1][:-5]):
                 raise ValueError('COMPACT_EVIDENCE_RECORD_SIZE_OR_SEAL：核实封印和读取上限')
             with _database(root, volume) as segment:
                 return _raw(segment, 'records', root, path, sha, size)
@@ -1031,7 +1032,7 @@ def _prepare(root, parts, raw, now, stamp):
     previous_sha = None
     if parts[-1] == PROOF_NAME:
         try:
-            previous = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD)
+            previous = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD_BYTES)
             if previous is not None:
                 previous_sha = _validate(parts, previous)
         except _ERRORS:
@@ -1504,7 +1505,7 @@ def _locked_source(root, parts, *, staged=False):
 
 def _source_bytes(handle, stamp):
     size = json.loads(stamp)[2]
-    if not 0 < size <= _MAX_RECORD:
+    if not 0 < size <= _MAX_RECORD_BYTES:
         raise ValueError('COMPACT_EVIDENCE_SOURCE_SIZE：保留超出证据读取上限的原件')
     handle.seek(0)
     raw = handle.read(size + 1)
@@ -1791,7 +1792,7 @@ def compact_legacy_compact_evidence_slice(compact_root: Path, *, max_entries: in
 
 
 def _restore(root, parts, raw, previous_sha=None):
-    existing = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD)
+    existing = fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD_BYTES)
     if existing is not None:
         if existing == raw:
             return 'unchanged'
@@ -1828,7 +1829,7 @@ def _restore(root, parts, raw, previous_sha=None):
                 finally:
                     os.close(parent)
         except FileExistsError:
-            return 'unchanged' if fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD) == raw else 'conflicts'
+            return 'unchanged' if fs.read_bytes_beneath(root, parts, max_bytes=_MAX_RECORD_BYTES) == raw else 'conflicts'
     finally:
         try:
             fs.unlink_file_beneath(root, (*parts[:-1], tmp))
@@ -1864,7 +1865,7 @@ def unpack_segments_to_legacy(compact_root: Path, *, since_ts: float | None = No
                                     raise ValueError('COMPACT_EVIDENCE_RESTORE_PATH：段内路径或摘要类型有误')
                                 parts = tuple(path.split('/'))
                                 _relative(parts)
-                                if type(size) is not int or not 0 < size <= _MAX_RECORD:
+                                if type(size) is not int or not 0 < size <= _MAX_RECORD_BYTES:
                                     raise ValueError('COMPACT_EVIDENCE_SIZE_INVALID')
                                 raw = _raw(db, 'records', root, path, sha, size)
                                 if _validate(parts, raw) != sha:

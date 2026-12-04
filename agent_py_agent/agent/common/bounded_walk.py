@@ -110,6 +110,7 @@ def bounded_walk(
     return BoundedWalkResult(tuple(paths), stop_reason != "complete" or bool(errors), coverage)
 
 
+# 原生目录分页每次读取的缓冲字节上限。
 DIRECTORY_BUFFER_BYTES = 32768
 _DIRENT_READER: list = []
 

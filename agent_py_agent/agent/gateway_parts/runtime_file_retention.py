@@ -736,6 +736,7 @@ _INDEX = "terminal-segments.sqlite3"
 _SEGMENTS = ("archive", "segments")
 _SEGMENT = re.compile(r"(day|week)-\d{4}-\d{2}-\d{2}-[0-9a-f]{32}\.jsonl\Z")
 _COMMIT_PREFIX = b'{"published":'
+# 单个 Gateway 终态段的默认体积上限。
 _DEFAULT_BYTES = 50 * 1024 * 1024
 _MAX_BODY = _DEFAULT_BYTES
 _MAX_FRAME = 2 * _MAX_BODY
