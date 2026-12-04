@@ -2856,17 +2856,17 @@ def _legacy_owner_pack_target(kind: str, owner: Path) -> tuple[Path, Path]:
 
 def _compact_legacy_slice(kind, source, options, *, still_idle):
     if kind == "compact_evidence":
-        from ..agent.conversation.compact_evidence_segments import (
+        from ..agent.conversation.store_io import (
             compact_legacy_compact_evidence_slice,
         )
 
         pack = compact_legacy_compact_evidence_slice
     elif kind == "tool_result_blobs":
-        from ..agent.runtime_db.tool_result_segments import compact_legacy_tool_result_blobs_slice
+        from ..agent.runtime_db.tool_result_blobs import compact_legacy_tool_result_blobs_slice
 
         pack = compact_legacy_tool_result_blobs_slice
     elif kind == "gateway_terminal":
-        from ..agent.gateway_parts.gateway_terminal_segments import (
+        from ..agent.gateway_parts.runtime_file_retention import (
             compact_legacy_gateway_terminal_slice,
         )
 
@@ -3047,9 +3047,9 @@ class _GatewayStorageMigrationController:
                 "max_ms": round(self._budget["slice_seconds"] * 1000),
                 "unlink_grace_seconds": grace_days * 86400,
             }
-            if period := self._budget["cold_segment_period"]:
+            if period := config.cold_segment_period:
                 options["period"] = period
-            segment_max = self._budget["cold_segment_max_bytes"]
+            segment_max = config.cold_segment_max_bytes
             if segment_max:
                 options["max_bytes"] = segment_max
             if not still_idle():

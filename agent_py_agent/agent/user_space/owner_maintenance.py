@@ -1807,6 +1807,8 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
     from ..gateway_parts.owner_retention import seal_gateway_receipts_slice
     from ..gateway_parts.paths import gateway_paths_from_root
     from ..memory_store.retention_scan_budget import RetentionScanBudget
+    from ..settings.config import AgentConfig
+    from ..settings.live_switches import refresh_live_switches
     from .home_retention import (
         maintenance_fence,
         preservation_receipt,
@@ -1967,29 +1969,39 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                     return {'cursor': cursor, 'complete': True, 'items': 0, 'bytes': 0}
             # 已确认需要实际刷新才转入领域待办；预算/yield前未到达的check必须跨拍保持只检查身份。
             projection_check_only.discard(kind.kind)
+            projection_only = not deletion_allowed(kind.kind)
             lane = (projection if kind.kind in projection_kinds and not retention_safe
-                    else resolve_storage_lane(kind.kind, projection_only=not deletion_allowed(kind.kind)))
+                    else resolve_storage_lane(kind.kind, projection_only=projection_only))
             if lane is None:
                 lane_fallbacks.append(kind.kind)
                 return preservation_receipt(kind, home, cursor, budget)
-            request = StorageLaneRequest(kind=kind.kind, home=home, now=float(now), cursor=cursor,
-                budget=bounded, legal_hold=bool(retention.legal_hold),
-                include_global_indexes=kind.kind == 'global_indexes' and global_allowed,
-                pressure=pressure, commit=None, config=config)
             pacing = {}
-            if kind.kind == 'runtime_history':
-                from ..runtime_db.history_retention import maintain_runtime_history_lane
+            raw = None
+            if kind.kind == 'task_call_telemetry' and not projection_only and isinstance(config, AgentConfig):
+                try:
+                    refresh_live_switches(config)
+                except (OSError, ValueError):
+                    # 冷静期来源不可用时保留本片续点。刷新始终发生在领域写门之前。
+                    raw = {'cursor': cursor, 'complete': False, 'items': 0, 'bytes': 0,
+                           'deferred_reason': 'legacy_segment_policy_unavailable'}
+            if raw is None:
+                request = StorageLaneRequest(kind=kind.kind, home=home, now=float(now), cursor=cursor,
+                    budget=bounded, legal_hold=bool(retention.legal_hold),
+                    include_global_indexes=kind.kind == 'global_indexes' and global_allowed,
+                    pressure=pressure, commit=None, config=config)
+                if kind.kind == 'runtime_history':
+                    from ..runtime_db.history_retention import maintain_runtime_history_lane
 
-                if lane is maintain_runtime_history_lane:
-                    raw = lane(request, report_pacing=True)
-                    pacing = {key: raw.pop(key) for key in ('catchup_rounds', 'paused_for_headroom')}
+                    if lane is maintain_runtime_history_lane:
+                        raw = lane(request, report_pacing=True)
+                        pacing = {key: raw.pop(key) for key in ('catchup_rounds', 'paused_for_headroom')}
+                    else:
+                        raw = lane(request)
+                    # 原样发布旧库重建的持久事实，附加值不进入通道合同校验。
+                    if isinstance(raw, dict) and isinstance(raw.get('legacy_rebuild'), dict):
+                        pacing['legacy_rebuild'] = raw.pop('legacy_rebuild')
                 else:
                     raw = lane(request)
-                # 旧 auto_vacuum=0 大库尚未改建的持久事实回执：原样转入维护报告（附加键），不是待办，不进通道合同校验。
-                if isinstance(raw, dict) and isinstance(raw.get('legacy_rebuild'), dict):
-                    pacing['legacy_rebuild'] = raw.pop('legacy_rebuild')
-            else:
-                raw = lane(request)
             receipt = validate_lane_receipt(raw)
             if probe is not None:
                 after = probe(home)
@@ -2098,9 +2110,6 @@ def run_owner_storage_maintenance_slice(home, previous, retention, *, now,
                                       context='owner_maintenance.adapter_fence').payload
 
     require_maintenance_fence(read_fence(), expected)
-    from ..settings.config import AgentConfig
-    from ..settings.live_switches import refresh_live_switches
-
     if isinstance(config, AgentConfig):
         refresh_live_switches(config)
     # 同一维护拍用一次部署配置快照；关闭只影响之后发表的段。
