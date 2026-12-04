@@ -100,20 +100,29 @@ def test_gateway_job_is_durably_submitted_before_running_snapshot(monkeypatch) -
     assert calls[0][1][0] == "runtime rule"
 
 
-def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeypatch) -> None:
+@pytest.mark.parametrize("late_status", [202, 503, "truncated", "quit", "pending", "denied", "consumed", "gone", "lane-busy"])
+def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeypatch, late_status) -> None:
     """正式HTTP提交前显示登记已完成；原项目cwd/roots沿宿主准备后持久化。"""
     from dataclasses import replace
 
     from agent_py_agent.agent.core import SimpleAgent
     from agent_py_agent.agent.gateway_parts import http_handlers
     from agent_py_agent.agent.gateway_parts.http_service import (
+        GatewayHTTPHandler,
         GatewayHTTPServer,
         GatewayHTTPServerParams,
     )
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.gateway_parts.queue_service import archive_request, claim_request
+    from agent_py_agent.agent.gateway_parts.request_http_client import (
+        GatewayAskSubmissionUnconfirmed,
+    )
     from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.cli.chat_parts.plain_state import ChatJob
-    from agent_py_agent.cli.chat_parts.tui_worker_paths import _submit_new_gateway_job
+    from agent_py_agent.cli.chat_parts.tui_worker_paths import (
+        _submit_new_gateway_job,
+        _worker_gateway_path,
+    )
 
     project = tmp_path / "project"
     project.mkdir()
@@ -122,7 +131,11 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
     server = GatewayHTTPServer(0, paths, params=GatewayHTTPServerParams(agent=host))
     server.start()
     client = SimpleNamespace(
-        config=replace(host.config, gateway_port=server.server.server_address[1]),
+        config=replace(
+            host.config,
+            gateway_port=server.server.server_address[1],
+            **({"gateway_submission_timeout_cap_seconds": 0.35} if late_status == "gone" else {}),
+        ),
         home_paths=host.home_paths,
         gateway_client_only=True,
         root=project,
@@ -132,9 +145,39 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
         agent=client,
         paths=paths,
         current_session_id="session-project",
+        stop_event=threading.Event(),
         tui_runtime=TuiRuntime("session-project"),
     )
     prepare_request = http_handlers._prepare_http_gateway_input
+    send_json = GatewayHTTPHandler._send_json
+    replies = []
+
+    def reply(handler, status, body):
+        replies.append((handler.command, handler.path, status))
+        if handler.command == "POST" and handler.path == "/ask" and status == 202:
+            if late_status == "truncated":
+                handler.close_connection = True
+                handler.send_response(202)
+                handler.send_header("Content-Length", "128")
+                handler.end_headers()
+                handler.wfile.write(b'{"request_id":')
+                return None
+            if late_status == "quit":
+                cfg.stop_event.set()
+            if late_status != 202:
+                return send_json(handler, 503, {"error_code": "GATEWAY_LOCK_BUSY"})
+        if handler.command == "GET" and status == 200:
+            if late_status == "gone":
+                return send_json(handler, 404, {"request_id": body["request_id"]})
+            if late_status == "lane-busy" and len(replies) <= 6:
+                return send_json(handler, 503, {"error_code": "INPUT_STATUS_UNAVAILABLE"})
+            if late_status == "denied":
+                return send_json(handler, 403, {"request_id": body["request_id"]})
+            if late_status in {"pending", "consumed"}:
+                return send_json(handler, 200, dict(body, input_state=late_status, disposition="active_turn_input"))
+        return send_json(handler, status, body)
+
+    monkeypatch.setattr(GatewayHTTPHandler, "_send_json", reply)
 
     def inspect_before_admission(target, scope, payload):
         assert payload["id"] in cfg.tui_runtime._owned_gateway_requests
@@ -158,7 +201,18 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
     )
 
     try:
-        request_id, _chunk_path, _terminal_path = _submit_new_gateway_job(cfg, job, [])
+        error_type = {
+            "quit": InterruptedError,
+            "denied": PermissionError,
+            "consumed": GatewayAskSubmissionUnconfirmed,
+            "gone": GatewayAskSubmissionUnconfirmed,
+        }.get(late_status)
+        if error_type is None:
+            request_id, _chunk_path, _terminal_path = _submit_new_gateway_job(cfg, job, [])
+        else:
+            with pytest.raises(error_type):
+                _submit_new_gateway_job(cfg, job, [])
+            request_id, = cfg.tui_runtime._owned_gateway_requests
     finally:
         server.stop()
 
@@ -167,11 +221,41 @@ def test_thin_tui_initial_gateway_job_carries_client_workspace(tmp_path, monkeyp
         "cwd": str(project.resolve()),
         "roots": [str(project.resolve())],
     }
-    assert job.gateway_request_id == request_id
+    assert job.gateway_request_id == (request_id if error_type is None else "")
+    assert replies[0] == ("POST", "/ask", 202)
+    status_reads = replies[1:]
+    assert status_reads == [("GET", f"/input-status/{request_id}", 200)] * len(status_reads)
+    if late_status == "gone":
+        assert 1 <= len(status_reads) <= 2
+    else:
+        assert len(status_reads) == (6 if late_status == "lane-busy" else int(late_status not in {202, "quit"}))
+    assert [path.stem for path in paths.inbox.glob("*.json")] == [request_id]
     assert payload["client_capabilities"] == {
         "tool_approval": True, "rich_transcript": True, "tui_streaming": True,
         "chunk_replay_protocol": "sealed_v1",
     }
+    if late_status == 503:
+        paths.processing.mkdir(parents=True, exist_ok=True)
+        assert claim_request(paths, paths.inbox / f"{request_id}.json") is not None
+        archive = archive_request(
+            paths, paths.processing / f"{request_id}.json", paths.done, request_id,
+            terminal_response={"id": request_id, "ok": True, "response": "原请求的最终回复"},
+        )
+        assert archive.disposition.value == "committed"
+        ctx, _runtime = _context()
+        ctx.cfg.agent = client
+        ctx.cfg.args = SimpleNamespace(gateway_timeout=1)
+        ctx.cfg.paths = paths
+        ctx.cfg.running_request_id_ref = [""]
+        ctx.job = job
+        ctx.turn_adapter = SimpleNamespace(
+            configure_gateway_permission_sink=lambda _sink: None,
+            clear_gateway_permission_sink=lambda: None,
+            on_gateway_event=lambda _event: None,
+        )
+        reply, _recorded, summary = _worker_gateway_path(ctx)
+        assert summary.ok and reply == "原请求的最终回复"
+        assert ctx.cfg.running_request_id_ref == [request_id]
 
 
 def test_display_registration_failure_does_not_submit_a_request(tmp_path):

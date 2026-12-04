@@ -524,19 +524,22 @@ def render_thought_markdown(task: SubAgentTask) -> str:
 def _sync_local_store_projection(manager: Any, task: SubAgentTask) -> None:
     if not manager.local_store:
         return
-    if not _task_projection_expired(task):
-        sync_subagent_control_plane_projection(
-            manager.local_store,
-            task,
-            getattr(manager, "conversation_store", None),
+    try:
+        if not _task_projection_expired(task):
+            sync_subagent_control_plane_projection(
+                manager.local_store,
+                task,
+                getattr(manager, "conversation_store", None),
+            )
+    finally:
+        # 全文或控制面同步失败也要保留原轻量注册；同一版本仍由原发表锁负责。
+        manager.local_store.task_registry.register_task(
+            task_id=task.id,
+            session_id=task.root_id,
+            user_id=task.owner or "",
+            status=task.status,
+            goal=task.goal,
         )
-    manager.local_store.task_registry.register_task(
-        task_id=task.id,
-        session_id=task.root_id,
-        user_id=task.owner or "",
-        status=task.status,
-        goal=task.goal,
-    )
 
 
 # LLM: 原task顶层与attributes沿LocalStore同一有界scope检查；明示delivery/consume/callback欠账也不能跳过。

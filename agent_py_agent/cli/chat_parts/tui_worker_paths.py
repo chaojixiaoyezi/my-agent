@@ -14,7 +14,7 @@ if TYPE_CHECKING:
     from .gateway_client import GatewayChatObserver
 
 
-# LLM: 已有gateway_request_id只接原已确认输入的同ID观察；本次HTTP未确认在prepare抛错，不进入无限续等，也不重投。
+# 已分配的 Gateway 请求只续接同一编号的观察；提交回执丢失时先只读查询。
 # 未提交请求仍检查服务；观察超时不是任务终态，页面存活时保留同一请求与流游标，不重提业务。
 # 函数用途: 持续等原请求的真实终态；长时间无活动只提示，退出页面及时停止观察，不取消服务端任务。
 def _worker_gateway_path(
@@ -29,6 +29,8 @@ def _worker_gateway_path(
         poll_gateway_chunks,
     )
 
+    if ctx.cfg.stop_event.is_set():
+        raise InterruptedError("Gateway 请求观察已退出")
     network = network_gateway_observer(ctx.cfg.agent)
     if network is None and not str(getattr(ctx.job, "gateway_request_id", "") or "").strip() and not check_gateway_alive(ctx.cfg.paths):
         raise RuntimeError("gateway 已停止。请先执行 my-agent gateway start")
@@ -50,6 +52,7 @@ def _worker_gateway_path(
                 ctx.turn_adapter,
                 [0],
                 [0],
+                chunk_offset_ref=[0],
                 activity_paths=() if network is not None else gateway_request_activity_paths(
                     ctx.cfg.paths,
                     request_id,
@@ -64,11 +67,14 @@ def _worker_gateway_path(
                     notice_kind="gateway_wait_timeout",
                 ),
                 is_wait_cancelled=ctx.cfg.stop_event.is_set,
+                wait_for_cancel=ctx.cfg.stop_event.wait,
             )
         )
     finally:
         ctx.turn_adapter.clear_gateway_permission_sink()
         ctx.cfg.tui_runtime.clear_notice(expected_kind="gateway_wait_timeout")
+    if ctx.cfg.stop_event.is_set():
+        raise InterruptedError("Gateway 请求观察已退出")
     if not response:
         raise TimeoutError(
             f"gateway 请求等待超时: request_id={request_id} terminal={terminal_path}"
@@ -92,35 +98,43 @@ def _submit_gateway_job(ctx: Any):
     return _submit_new_gateway_job(ctx.cfg, ctx.job, ctx.turn_inject)
 
 
-# LLM: POST前只登记显示去重ID；只在原同ID排队回执确认后保存job绑定，未确认抛错交原finally清理本地等待。
+# POST 前登记显示去重。运输结果未知时，查询原编号后只续接原观察。
 # 函数用途: 提交含附件 refs 的 TUI 请求，保持真实工作目录，并防止自己的正文经同会话观察流再显示一次。
 # LLM: 新提交透传原输入和既有client_message_id/request_id，同canonical ID在HTTP effect前登记；不自填宿主owner或未发布expected_turn_id。
 def _submit_new_gateway_job(cfg: Any, job: Any, turn_inject: list[str]):
-    from .gateway_client import ChatRequestContent, submit_chat_request
+    from ...agent.gateway_parts.paths import gateway_chunk_path
+    from ...agent.gateway_parts.request_http_client import GatewayAskSubmissionUnconfirmed
+    from .gateway_client import ChatRequestContent, probe_gateway_input_status, submit_chat_request
 
-    request_id, chunk_path, _response_path = submit_chat_request(
-        cfg.paths,
-        content=ChatRequestContent(
-            prompt=job.user,
-            inject=turn_inject,
-            cli_chat_style=getattr(job, "cli_chat_style", False) is True,
-            prompt_files=job.prompt_files,
-            input_media=job.input_media,
-            save=job.save,
-            show_prompt=job.show_prompt,
-            resume_context=job.resume_context,
-            chat_session_id=cfg.current_session_id,
-            original_prompt=getattr(job, "original_prompt", None),
-            client_message_id=str(getattr(job, "client_message_id", "") or getattr(job, "request_id", "")),
-            interactive_approvals=job.tool_approval,
-            rich_transcript=job.rich_transcript,
-            tui_streaming=job.tui_streaming,
-        ),
-        agent=cfg.agent,
-        workspace_root=getattr(cfg.agent, "root", ""),
-        workspace_roots=getattr(cfg.agent, "workspace_roots", None),
-        on_request_allocated=getattr(getattr(cfg, "tui_runtime", None), "register_gateway_request", None),
+    content = ChatRequestContent(
+        prompt=job.user,
+        inject=turn_inject,
+        cli_chat_style=getattr(job, "cli_chat_style", False) is True,
+        prompt_files=job.prompt_files,
+        input_media=job.input_media,
+        save=job.save,
+        show_prompt=job.show_prompt,
+        resume_context=job.resume_context,
+        chat_session_id=cfg.current_session_id,
+        original_prompt=getattr(job, "original_prompt", None),
+        client_message_id=str(getattr(job, "client_message_id", "") or getattr(job, "request_id", "")),
+        interactive_approvals=job.tool_approval,
+        rich_transcript=job.rich_transcript,
+        tui_streaming=job.tui_streaming,
     )
+    try:
+        request_id, chunk_path, _response_path = submit_chat_request(
+            cfg.paths,
+            content=content,
+            agent=cfg.agent,
+            workspace_root=getattr(cfg.agent, "root", ""),
+            workspace_roots=getattr(cfg.agent, "workspace_roots", None),
+            on_request_allocated=getattr(getattr(cfg, "tui_runtime", None), "register_gateway_request", None),
+        )
+    except GatewayAskSubmissionUnconfirmed as error:
+        request_id = error.request_id
+        probe_gateway_input_status(cfg.agent, request_id, stop_event=cfg.stop_event)
+        chunk_path = gateway_chunk_path(cfg.paths, request_id)
     job.gateway_request_id = request_id
     return request_id, chunk_path, cfg.paths.terminal / f"{request_id}.json"
 

@@ -490,7 +490,9 @@ class SubAgentBaseService:
         prepared: PreparedSubagentRun | None = None,
     ) -> SubAgentTask:
         """Create one explicit subagent task record."""
-        with self._creation_guard_for(params):
+        from .persistence.service import defer_creation_projections
+
+        with defer_creation_projections(self.manager), self._creation_guard_for(params):
             prepared = (
                 self.prepare_run(params=params)
                 if prepared is None
@@ -936,8 +938,7 @@ def _task_permission_snapshot(manager: Any, params: CreateRunParams, parent_task
     return effective
 
 
-# LLM: 权威写入成功之后才调用；保存、协作能力登记、调试追踪、本地任务表和父子链接按原顺序执行，不改写任务身份。
-# 函数用途: 落盘新建的子代理任务并登记到本地索引，需要时挂到父任务下。
+# 权威写入后保存规范任务、登记协作能力及父子链接；本地任务表由可重放的派生投影更新。
 def _finalize_created_task(manager: Any, task: SubAgentTask, parent_id: str) -> None:
     """Save task, register in local store, and link to parent if needed."""
     from ..debug_trace import trace_task_created
@@ -945,13 +946,5 @@ def _finalize_created_task(manager: Any, task: SubAgentTask, parent_id: str) -> 
     manager.save(task)
     register_collaboration_agent_capability(manager, task)
     trace_task_created(manager, task)
-    if manager.local_store:
-        manager.local_store.task_registry.register_task(
-            task_id=task.id,
-            session_id=task.root_id,
-            user_id=task.owner or "",
-            status=task.status,
-            goal=task.goal,
-        )
     if parent_id:
         manager.add_child(parent_id, task.id)

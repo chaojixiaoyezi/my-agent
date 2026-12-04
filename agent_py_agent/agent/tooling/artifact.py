@@ -223,9 +223,13 @@ class ReadArtifactTool(BaseTool):
         *,
         artifact_read_budget_max_chars: int | None = None,
         default_read_chars: int | None = None,
+        index_lookup_timeout_ms: int | None = None,
     ):
         self.root = Path(root)
         self.default_read_chars = _artifact_read_chars(default_read_chars)
+        self.index_lookup_timeout_ms = _config_int(
+            "tool_artifact_index_lookup_timeout_ms", index_lookup_timeout_ms
+        )
         self.runtime_policy = _read_artifact_runtime_policy(self.default_read_chars)
         self.read_budget = ArtifactReadBudget(
             window_seconds=_ARTIFACT_READ_BUDGET_WINDOW_SECONDS,
@@ -238,7 +242,8 @@ class ReadArtifactTool(BaseTool):
     # 函数用途: 单次查找读取归档并结算实际字符，只向模型投影逻辑引用和窗口。
     def execute(self, params: dict[str, Any]) -> ToolHandlerOutcome:
         request = _read_request_from_params(
-            self.root, params, default_read_chars=self.default_read_chars
+            self.root, params, default_read_chars=self.default_read_chars,
+            index_lookup_timeout_ms=self.index_lookup_timeout_ms,
         )
         prepared = None
         if request.max_chars <= 0 and self.read_budget.max_chars > 0 and str(request.run_id or "").strip():
@@ -334,9 +339,11 @@ def _read_request_from_params(
     params: dict[str, Any],
     *,
     default_read_chars: int,
+    index_lookup_timeout_ms: int,
 ) -> ReadToolOutputArtifactRequest:
     return ReadToolOutputArtifactRequest(
         root=_artifact_read_root(root, params),
+        index_lookup_timeout_ms=index_lookup_timeout_ms,
         artifact_ref=str(params.get("artifact_ref") or ""),
         offset=int(params.get("offset", 0) or 0),
         max_chars=int(params.get("max_chars", default_read_chars) or 0),

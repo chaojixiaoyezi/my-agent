@@ -1593,7 +1593,7 @@ def _background_animation_key(
 # 函数用途: 渲染中文欢迎卡和提示，切模型后立即更新模型名，长名继续按列宽裁短。
 def _render_welcome(block: TuiBlock, context: TuiRenderContext) -> tuple[FormattedLine, ...]:
     version = str(block.metadata.get("version") or context.version)
-    model = str(context.model_name or block.metadata.get("model") or "模型不可用")
+    model = str(context.model_name or block.metadata.get("model") or "待确认")
     workspace = str(block.metadata.get("workspace") or context.workspace or ".")
     card_width = min(WELCOME_CARD_MAX_WIDTH_CHARS, context.width)
     if card_width >= 80:

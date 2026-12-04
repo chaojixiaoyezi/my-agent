@@ -194,14 +194,17 @@ class _OffsetTable:
                 + sum(bucket.allocated_bytes() for bucket in self.buckets))
 
 
-def append_links(open_witness, before, after):
+def append_links(open_witness, before, after, *, deadline=None, wait_for_publish=True):
     """只接受从精确起始代次到目标代次的连续宿主见证。"""
     if before == after:
         return ()
     if open_witness is None or before[:2] != after[:2] or before[2] >= after[2]:
         return None
     # JSONL 先追加，见证再原子替换。若认证 FD 先观察到追加，只等有限的本地发表窗口。
-    for delay in (0.0, 0.0005, 0.001, 0.002, 0.004, 0.008):
+    delays = (0.0, 0.0005, 0.001, 0.002, 0.004, 0.008) if wait_for_publish else (0.0,)
+    for delay in delays:
+        if deadline is not None and time.monotonic() + delay >= deadline:
+            return None
         if delay:
             time.sleep(delay)
         try:
@@ -348,7 +351,7 @@ class ArtifactOffsetIndexes:
                 return "saturated", "background projection queue reached its limit"
         return "initializing", "current index generation has not been published"
 
-    def verified_append_rows(self, handle, source_stat, literal_ref, open_witness) -> tuple[dict, ...]:
+    def verified_append_rows(self, handle, source_stat, literal_ref, open_witness, *, deadline=None) -> tuple[dict, ...]:
         if open_witness is None:
             return ()
         version = index_generation(source_stat)
@@ -373,6 +376,8 @@ class ArtifactOffsetIndexes:
                 handle.seek(0)
             selected = []
             for before, after, digest in reversed(suffix):
+                if deadline is not None and time.monotonic() >= deadline:
+                    return ()
                 raw = handle.read(after[2] - before[2])
                 if not raw.endswith(b"\n") or hashlib.sha256(raw).hexdigest() != digest:
                     return ()
@@ -380,7 +385,8 @@ class ArtifactOffsetIndexes:
                     row = self.decode(line.decode("utf-8").removesuffix("\r"))
                     if isinstance(row, dict) and literal_ref in self._references(row):
                         selected.append(row)
-            if append_links(open_witness, version, index_generation(os.fstat(handle.fileno()))) is None:
+            if append_links(open_witness, version, index_generation(os.fstat(handle.fileno())),
+                            deadline=deadline) is None:
                 return ()
             return tuple(selected)
         except (OSError, ValueError, RecursionError):

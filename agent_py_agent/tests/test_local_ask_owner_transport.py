@@ -790,6 +790,7 @@ def test_unconfirmed_tui_prepare_uses_original_finally_without_poll_or_host_term
 
     from agent_py_agent.agent.gateway_parts import request_http_client
     from agent_py_agent.agent.gateway_parts.paths import gateway_paths_from_root
+    from agent_py_agent.agent.settings import AgentConfig
     from agent_py_agent.cli.chat_parts import gateway_client, tui_worker
     from agent_py_agent.cli.chat_parts.plain_state import ChatJob
     from agent_py_agent.cli.chat_parts.tui_runtime import TuiRuntime
@@ -806,6 +807,11 @@ def test_unconfirmed_tui_prepare_uses_original_finally_without_poll_or_host_term
         request_http_client,
         "post_gateway_ask",
         lambda _agent, _body: calls.append("post") or (0, {}),
+    )
+    monkeypatch.setattr(
+        request_http_client,
+        "get_local_gateway_input_status",
+        lambda _agent, _identity, request_id, *, timeout: calls.append(("get", request_id, timeout)) or (404, {}),
     )
     monkeypatch.setattr(
         gateway_client,
@@ -830,7 +836,11 @@ def test_unconfirmed_tui_prepare_uses_original_finally_without_poll_or_host_term
         running_prompt_ref=[""],
         running_request_id_ref=[""],
         running_started_at_ref=[0.0],
-        agent=SimpleNamespace(root=tmp_path, workspace_roots=[tmp_path]),
+        agent=SimpleNamespace(
+            root=tmp_path,
+            workspace_roots=[tmp_path],
+            config=AgentConfig(gateway_submission_timeout_cap_seconds=0.1),
+        ),
         args=SimpleNamespace(),
         paths=gateway_paths_from_root(tmp_path / "gateway"),
         use_gateway=True,
@@ -844,7 +854,11 @@ def test_unconfirmed_tui_prepare_uses_original_finally_without_poll_or_host_term
         tui_runtime=runtime,
     )
     tui_worker._tui_worker_body(cfg)
-    assert calls == ["post"] and len(summaries) == 1
+    assert calls[0] == "post" and len(summaries) == 1
+    request_id, = runtime._owned_gateway_requests
+    assert len(calls) == 2
+    assert calls[1][:2] == ("get", request_id)
+    assert 0 < calls[1][2] <= 0.1
     assert "受理未确认" in summaries[0].error and "请勿重发" in summaries[0].error
     assert (
         "这不表示宿主任务失败或未受理" in summaries[0].error and "gwreq-msg-" in summaries[0].error

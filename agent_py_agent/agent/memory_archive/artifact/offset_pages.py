@@ -3,7 +3,7 @@
 #   一份小清单（源 dev/ino、已覆盖的行尾水位、证明基准代次、封存段的清单 sha256）加若干不可变 run 文件；
 #   每个 run 覆盖一段源字节，按引用摘要排序并分桶（桶平均不超过一次查找允许核对的候选数），桶带摘要，行带原字节 SHA-256。
 #   查找每个 run 只读两个桶表项与一个桶，再按偏移读命中行并逐行核验摘要、字面引用；尾部只直接扫不超过直扫上限的字节。
-#   追加只为新字节建 run（请求路径至多一次有界扩展，其余在后台池）；覆盖前缀只在代次未变或宿主写者的追加见证链证明纯追加时复用，
+#   追加只为新字节在后台建 run；覆盖前缀只在代次未变或宿主写者的追加见证链证明纯追加时复用，
 #   截断/替换/同长度改写/无见证的变化一律整份重建，没有开关切换的慢路径。
 # 模块用途: 工具索引偏移页的持久化、校验、有界查找与后台构建。
 from __future__ import annotations
@@ -24,7 +24,11 @@ from concurrent.futures import ThreadPoolExecutor
 from dataclasses import dataclass
 from typing import Any
 
-from ...common.tool_output_paths import TOOL_OUTPUT_SEALED_SEGMENT_RE
+from ...common.tool_output_paths import (
+    TOOL_OUTPUT_INDEX_DEADLINE,
+    TOOL_OUTPUT_SEALED_SEGMENT_RE,
+    check_tool_output_index_deadline,
+)
 from .offset_index import (
     _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES,
     ARTIFACT_OFFSET_APPEND_WITNESS_FILE,
@@ -203,7 +207,8 @@ def _doc_shape_valid(doc: object, leaf: str) -> bool:
 #   无见证或见证断链的增长都不是可证明的追加，一律不采信（由正常构建整份重建），绝不据此给出“未登记”。
 #   封存段不读正文，只认完全相同的代次与 owner 清单 sha256。
 # 函数用途: 判断已读清单是否仍描述当前源前缀。
-def _doc_matches_source(doc: dict, info: os.stat_result, sealed: str, open_witness) -> bool:
+def _doc_matches_source(doc: dict, info: os.stat_result, sealed: str, open_witness, *, deadline=None,
+                        wait_for_publish=True) -> bool:
     if doc["source"] != [info.st_dev, info.st_ino] or info.st_size < doc["covered"] or doc["sealed"] != sealed:
         return False
     current, base = index_generation(info), tuple(doc["generation"])
@@ -212,7 +217,7 @@ def _doc_matches_source(doc: dict, info: os.stat_result, sealed: str, open_witne
     if sealed or len(base) != 5 or current[2] <= base[2]:
         return False
     # append_links 与进程内投影同一信任模型：只认写者在追加锁内发表的连续见证，并在有限的发表窗口内等待在途见证。
-    return append_links(open_witness, base, current) is not None
+    return append_links(open_witness, base, current, deadline=deadline, wait_for_publish=wait_for_publish) is not None
 
 
 # 函数用途: 返回经源目录 FD 以 nofollow 打开宿主追加见证（仅普通单链接文件）的回调。
@@ -333,9 +338,13 @@ class _AppendProof:
         if list(moved) == self.proof:
             return
         if append_links(self.open_witness, tuple(self.proof), moved) is None:
-            self.broken = True
-        else:
-            self.proof = list(moved)
+            # fstat 可能落在一次追加的中间，写者从未为这个长度发表见证。复核新观测值。
+            latest = index_generation(os.fstat(self.descriptor))
+            if latest == moved or append_links(self.open_witness, tuple(self.proof), latest) is None:
+                self.broken = True
+                return
+            moved = latest
+        self.proof = list(moved)
 
 
 # LLM: 分区按摘要高 8 位，各自排序后顺序拼接即全局有序；桶位数让平均桶不超过一页候选，桶摘要防止静默丢引用。
@@ -374,8 +383,16 @@ class _Validated:
     source: tuple
 
 
+@dataclass
+class _SourceBuild:
+    changed: threading.Condition
+    source: tuple[int, int] | None = None
+    covered: int = 0
+    finished: bool = False
+
+
 # LLM: 持久页是同 dev/ino 源前缀的可重建投影；缓存只复用已证明覆盖当前代次的清单，不缓存授权或行内容，命中行仍逐次核验。
-# 类用途: 管理工具索引偏移页的查找、请求路径有界扩展和后台构建。
+# 类用途: 管理工具索引偏移页的有界查找和后台构建。
 class ArtifactOffsetPages:
     # 函数用途: 绑定引用字段、解码器和后台构建池。
     def __init__(self, fields: tuple[str, ...], decode: Callable[[str], Any], *,
@@ -385,7 +402,7 @@ class ArtifactOffsetPages:
         self._validated: dict[tuple, _Validated] = {}
         self._headers: dict[tuple, tuple] = {}
         self._manifests: dict[tuple, tuple] = {}
-        self._building: set[tuple] = set()
+        self._building: dict[tuple, _SourceBuild] = {}
         self._rejected: dict[tuple, tuple[tuple, str]] = {}
         # 通道预建进度：owner 工具输出根 -> (封存清单代次, 已完成的主索引代次, 封存段游标, 该清单代次的封存段名单)。
         self._lane: dict[str, tuple] = {}
@@ -402,8 +419,9 @@ class ArtifactOffsetPages:
     # LLM: 大源入口：页缺失、覆盖不足或损坏时安排后台构建并返回 None（调用方据 unavailable_reason 报告 initializing）。
     # 函数用途: 用持久页回答一个字面引用；完整时返回 (行, {引用: 行})。
     def lookup(self, source, handle, literal_ref: str, *, source_stat: os.stat_result, offset: int = 0,
-               incomplete: list[bool] | None = None):
-        return self._lookup(source, handle, literal_ref, source_stat, offset, incomplete, self._schedule)
+               incomplete: list[bool] | None = None, discarded: list[bool] | None = None, allow_build: bool = True):
+        return self._lookup(source, handle, literal_ref, source_stat, offset, incomplete,
+                            self._schedule if allow_build else None, discarded)
 
     # LLM: 小源入口：只用已有页，从不为缺页安排构建；缺页由调用方整读后按需 schedule。
     # 函数用途: 已有完整页时用页回答字面引用，否则返回 None。
@@ -428,7 +446,11 @@ class ArtifactOffsetPages:
             return None
         try:
             needle = _ref_hash(literal_ref)
-            return any(self._run_candidates(directory, run, needle, 0) for run in cached.doc["runs"])
+            for run in cached.doc["runs"]:
+                check_tool_output_index_deadline()
+                if self._run_candidates(directory, run, needle, 0):
+                    return True
+            return False
         except (_PageCorrupt, _LookupBudgetExceeded, OSError, ValueError, struct.error):
             return None
         finally:
@@ -437,6 +459,22 @@ class ArtifactOffsetPages:
     # 函数用途: 为一个源安排后台偏移页构建（同键排队中或队列满时忽略）。
     def schedule(self, source, source_stat: os.stat_result) -> None:
         self._schedule(source, index_generation(source_stat))
+
+    def wait_for_build(self, source, source_stat: os.stat_result, deadline: float) -> bool:
+        """并发调用方共享同一源的构建通知，醒来后各自复核所见代次。"""
+        version = index_generation(source_stat)
+        with self._lock:
+            work = self._building.get(_key(source))
+            remaining = deadline - time.monotonic()
+            if remaining <= 0:
+                return False
+            if work is None:
+                return True
+            return work.changed.wait_for(
+                lambda: work.finished or (work.source == version[:2]
+                                          and version[2] - work.covered <= ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES),
+                timeout=remaining,
+            )
 
     # 函数用途: 报告页不可用时的公开状态（unindexable / initializing / saturated）。
     def unavailable_reason(self, source, source_stat: os.stat_result) -> tuple[str, str]:
@@ -460,9 +498,10 @@ class ArtifactOffsetPages:
             threading.Event().wait(0.01)
 
     # LLM: 先把源叶绑定到同一目录 FD（dev/ino 与已认证句柄一致），再读清单；覆盖外尾部至多直扫 ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES，
-    #   超出且有已核验清单时，请求路径只做一次不超过 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES 的扩展；结束时源须仍是同一身份且未截短。
+    #   超出时只安排后台构建；结束时源须仍是同一身份且未截短。
     # 函数用途: 偏移页查找主流程。
-    def _lookup(self, source, handle, ref, source_stat, floor, incomplete, on_missing):
+    def _lookup(self, source, handle, ref, source_stat, floor, incomplete, on_missing, discarded=None):
+        check_tool_output_index_deadline()
         version = index_generation(source_stat)
         if on_missing is None:
             # 小源没有页是常态：一次 lstat 判定缺页，不为它打开目录链。
@@ -480,7 +519,7 @@ class ArtifactOffsetPages:
             if (info.st_dev, info.st_ino) != version[:2]:
                 return None
             descriptor = handle.fileno()
-            sealed = self._sealed_digest(directory, leaf)
+            sealed = self._sealed_digest(directory, leaf, bounded=True)
             if sealed is None:
                 return None
             state = self._state(source, directory, leaf, descriptor, source_stat, sealed)
@@ -490,16 +529,15 @@ class ArtifactOffsetPages:
             if version[2] - covered > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
                 if on_missing is None:
                     return None
-                if state is not None and version[2] - covered <= ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
-                    state = self._extend_inline(source, directory, leaf, descriptor, source_stat, sealed)
-                if state is None or version[2] - state.doc["covered"] > ARTIFACT_OFFSET_MAX_DIRECT_TAIL_BYTES:
-                    on_missing(source, version)
-                    return None
+                on_missing(source, version)
+                return None
             rows = self._query(directory, state.doc if state is not None else None, descriptor, ref, floor,
                                version[2])
-            current = os.fstat(descriptor)
-            if (current.st_dev, current.st_ino) != version[:2] or current.st_size < version[2]:
-                return None
+            current = index_generation(os.fstat(descriptor))
+            if current != version:
+                opener = getattr(source, "open_append_witness", None) or _witness_opener(directory)
+                if sealed or append_links(opener, version, current, deadline=TOOL_OUTPUT_INDEX_DEADLINE.get()) is None:
+                    return None
             if state is not None and (state.doc["generation"] != list(version) or state.doc["covered"] < version[2]):
                 # 见证链证明的追加（或写者已把基准前移到当前代次而覆盖还落后）：后台把页扩到当前长度，证明基准前移。
                 self._schedule(source, version)
@@ -514,6 +552,8 @@ class ArtifactOffsetPages:
             self._discard(source, directory, leaf)
             if on_missing is not None:
                 on_missing(source, version)
+            if discarded is not None:
+                discarded.append(True)
             return None
         except OSError as exc:
             _LOGGER.debug("artifact offset pages unreadable: %s", type(exc).__name__)
@@ -524,7 +564,7 @@ class ArtifactOffsetPages:
     # LLM: 封存段名只认固定正则；其 sha256 由 owner 清单（含进行中一轮已封的段）给出，按清单文件身份缓存解析结果；
     #   清单不可读时不用页（None），清单未登记的同名叶按普通源处理（空串，代次/追加见证校验）。
     # 函数用途: 返回源叶应绑定的封存 sha256（普通源或未登记为空串，清单不可读为 None）。
-    def _sealed_digest(self, directory: int, leaf: str) -> str | None:
+    def _sealed_digest(self, directory: int, leaf: str, *, bounded=False) -> str | None:
         if TOOL_OUTPUT_SEALED_SEGMENT_RE.fullmatch(leaf) is None:
             return ""
         try:
@@ -535,7 +575,9 @@ class ArtifactOffsetPages:
         with self._lock:
             cached = self._manifests.get(identity)
         if cached is None:
-            manifest = _read_manifest_at(directory) or {}
+            manifest = _read_manifest_at(directory, bounded=bounded)
+            if manifest is None:
+                return None
             pending = manifest.get("pending") or {}
             cached = {item["name"]: item["sha256"]
                       for item in [*(manifest.get("segments") or []), *(pending.get("segments") or [])]}
@@ -559,7 +601,7 @@ class ArtifactOffsetPages:
         if cached is not None and cached.doc_identity == doc_identity and cached.source == version:
             return cached
         opener = getattr(source, "open_append_witness", None) or _witness_opener(directory)
-        if not _doc_matches_source(doc, source_stat, sealed, opener):
+        if not _doc_matches_source(doc, source_stat, sealed, opener, deadline=TOOL_OUTPUT_INDEX_DEADLINE.get()):
             return None
         state = _Validated(doc, doc_identity, version)
         with self._lock:
@@ -574,6 +616,7 @@ class ArtifactOffsetPages:
         needle = _ref_hash(ref)
         candidates: list[tuple[int, int, bytes]] = []
         for run in doc["runs"] if doc is not None else ():
+            check_tool_output_index_deadline()
             if run["end"] > floor:
                 candidates.extend(self._run_candidates(directory, run, needle, floor))
                 if len(candidates) > ARTIFACT_OFFSET_MAX_CANDIDATES:
@@ -582,6 +625,7 @@ class ArtifactOffsetPages:
             raise _LookupBudgetExceeded
         rows = []
         for position, length, digest in candidates:
+            check_tool_output_index_deadline()
             raw = _pread_exact(descriptor, length, position)
             if hashlib.sha256(raw).digest() != digest:
                 raise _Unindexable("index row digest mismatch")
@@ -592,6 +636,7 @@ class ArtifactOffsetPages:
         if size > covered:
             tail = _pread_exact(descriptor, size - covered, covered)
             for offset, raw in _raw_index_rows(_BytesReader(tail), len(tail)):
+                check_tool_output_index_deadline()
                 if covered + offset < floor:
                     continue
                 row = self.decode(raw.decode("utf-8").removesuffix("\n").removesuffix("\r"))
@@ -614,6 +659,8 @@ class ArtifactOffsetPages:
             if known is None:
                 if info.st_size != total:
                     raise _PageCorrupt("offset page run size mismatch")
+                if refs_at > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
+                    raise _LookupBudgetExceeded
                 prefix = _pread_exact(descriptor, refs_at, 0)
                 header, stored, buckets = prefix[:_HEADER.size], prefix[_HEADER.size:table], prefix[table:]
                 fields = _HEADER.unpack(header)
@@ -630,15 +677,20 @@ class ArtifactOffsetPages:
                                              *_BUCKET.unpack(_pread_exact(descriptor, _BUCKET.size, table + (bucket + 1) * _BUCKET.size)))
             if not first <= after <= count:
                 raise _PageCorrupt("offset page bucket range invalid")
+            if (after - first) * 8 > ARTIFACT_OFFSET_MAX_LOOKUP_BYTES:
+                raise _LookupBudgetExceeded
             raw = _pread_exact(descriptor, (after - first) * 8, refs_at + first * 8)
             if hashlib.blake2b(raw, digest_size=8).digest() != first_digest:
                 raise _PageCorrupt("offset page bucket digest mismatch")
             entries = _le_array("Q", raw)
             low = bisect_left(entries, needle << 32)
             high = bisect_left(entries, (needle + 1) << 32)
+            if high - low > ARTIFACT_OFFSET_MAX_CANDIDATES:
+                raise _LookupBudgetExceeded
             numbers = sorted({entries[index] & 0xFFFFFFFF for index in range(low, high)})
             found = []
             for number in numbers:
+                check_tool_output_index_deadline()
                 if number >= rows:
                     raise _PageCorrupt("offset page row number invalid")
                 position = int.from_bytes(_pread_exact(descriptor, 8, offsets_at + number * 8), "little")
@@ -654,22 +706,6 @@ class ArtifactOffsetPages:
         finally:
             os.close(descriptor)
 
-    # LLM: 请求路径唯一允许的写：拿不到锁（别人正在扩展）就不等；新读源字节与合并表字节都不超过 ARTIFACT_OFFSET_MAX_LOOKUP_BYTES，
-    #   耗时不超过 tool_outputs 通道一片的时间额度（STORAGE_LANE_SLICE_MS），没扩完的部分交给后台单元或通道。
-    # 函数用途: 在请求路径把已核验页扩展到当前源长度（有界），返回新状态或 None。
-    def _extend_inline(self, source, directory, leaf, descriptor, source_stat, sealed) -> _Validated | None:
-        from ...common.json_io import locked_json_path
-        from ...user_space.storage_lanes import STORAGE_LANE_SLICE_MS
-
-        try:
-            with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
-                _extend_locked(directory, leaf, descriptor, sealed, self.decode, self.references,
-                               ARTIFACT_OFFSET_MAX_LOOKUP_BYTES, ARTIFACT_OFFSET_MAX_LOOKUP_BYTES,
-                               time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
-        except BlockingIOError:
-            return None
-        return self._state(source, directory, leaf, descriptor, source_stat, sealed)
-
     # 函数用途: 安排后台构建（同键进行中、队列满或同代次已拒绝时忽略）。
     def _schedule(self, source, version) -> None:
         key = _key(source)
@@ -677,40 +713,45 @@ class ArtifactOffsetPages:
             if (key in self._building or len(self._building) >= ARTIFACT_OFFSET_BUILD_QUEUE
                     or self._rejected.get(key, (None, ""))[0] == version):
                 return
-            self._building.add(key)
+            work = self._building[key] = _SourceBuild(threading.Condition(self._lock))
         try:
-            self._pool.submit(self._build, key, source, version)
+            self._pool.submit(self._build, key, source, version, work, True)
         except RuntimeError:
-            with self._lock:
-                self._building.discard(key)
+            self._finish_build(key, work)
+
+    def _finish_build(self, key, work: _SourceBuild) -> None:
+        with self._lock:
+            self._building.pop(key, None)
+            work.finished = True
+            work.changed.notify_all()
 
     # LLM: 请求触发的后台构建按通道单元推进到覆盖当前长度：每个单元的字节与时间额度与 tool_outputs 通道一片相同
     #   （STORAGE_LANE_SLICE_BYTES/_MS）；做完一个单元先让出一片时长，再把下一个单元重新排进构建池（占空比不超过一半，
-    #   池里别的源可以插队，进程退出时池拒收新单元即停）。前台内存余量吃紧、单元无进展（源已换或只剩未写完的行）、拿不到
-    #   偏移页锁、出错或已覆盖到当前长度时停下，之后由下一次查找或 owner 通道续建。一次查找既不在前台活动旁不间断地整源构建，
+    #   池里别的源可以插队，进程退出时池拒收新单元即停）。源正在追加或偏移页锁竞争导致单元未推进时退避复核一次。
+    #   前台内存余量吃紧、持续无进展、出错或已覆盖到当前长度时唤醒读者。一次查找既不在前台活动旁不间断地整源构建，
     #   也不会只建一个单元就停（否则繁忙会话里的旧产物要靠一次次失败的读取推进）。
     # 函数用途: 后台推进一个偏移页单元，需要续建时让出一片后把下一个单元排进构建池。
-    def _build(self, key, source, version) -> None:
+    def _build(self, key, source, version, work: _SourceBuild, can_retry: bool) -> None:
         from ...common.memory_headroom import foreground_memory_headroom_low
         from ...user_space.storage_lanes import STORAGE_LANE_SLICE_MS
 
         queued = False
         try:
-            if self._build_unit(key, source, version) and not foreground_memory_headroom_low():
+            outcome = self._build_unit(key, source, version, work)
+            if (outcome == "progress" or (outcome == "retry" and can_retry)) and not foreground_memory_headroom_low():
                 time.sleep(STORAGE_LANE_SLICE_MS / 1000)
                 try:
-                    self._pool.submit(self._build, key, source, version)
+                    self._pool.submit(self._build, key, source, version, work, outcome == "progress")
                     queued = True
                 except RuntimeError:
                     pass
         finally:
             if not queued:
-                with self._lock:
-                    self._building.discard(key)
+                self._finish_build(key, work)
 
     # LLM: 源锁外、偏移页锁内进行：清单不符就整份重建；每个 run 落盘后立刻发布清单（可续）；不可索引记入拒绝表。
-    # 函数用途: 后台把源的偏移页推进一个通道单元并合并相邻小 run，返回是否还需续建（本单元有进展且仍未覆盖到当前长度）。
-    def _build_unit(self, key, source, version) -> bool:
+    # 函数用途: 推进一个通道单元，区分可继续推进、并发变更需复核、构建结束。
+    def _build_unit(self, key, source, version, work: _SourceBuild) -> str:
         from ...common.json_io import locked_json_path
         from ...user_space.storage_lanes import STORAGE_LANE_SLICE_BYTES, STORAGE_LANE_SLICE_MS
 
@@ -721,26 +762,37 @@ class ArtifactOffsetPages:
                     leaf = source.relative_parts[-1]
                     descriptor = handle.fileno()
                     info = os.fstat(descriptor)
+                    version = index_generation(info)
                     current = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
                     if (current.st_dev, current.st_ino) != (info.st_dev, info.st_ino):
-                        return False
+                        return "finished"
                     sealed = self._sealed_digest(directory, leaf)
                     if sealed is None:
-                        return False
+                        return "finished"
                     with locked_json_path(source.path.parent / pages_doc_name(leaf), blocking=False):
                         read, _written = _extend_locked(directory, leaf, descriptor, sealed, self.decode,
                                                         self.references, STORAGE_LANE_SLICE_BYTES,
                                                         STORAGE_LANE_SLICE_BYTES,
-                                                        time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
+                                                        time.monotonic() + STORAGE_LANE_SLICE_MS / 1000,
+                                                        source.path)
                     try:
                         loaded = _read_doc(directory, leaf)
                     except _PageCorrupt:
                         loaded = None
-                    return read > 0 and loaded is not None and loaded[0]["covered"] < os.fstat(descriptor).st_size
+                    latest = os.fstat(descriptor)
+                    if loaded is not None:
+                        with self._lock:
+                            work.source = tuple(loaded[0]["source"])
+                            work.covered = loaded[0]["covered"]
+                            work.changed.notify_all()
+                        if read > 0 and work.covered < latest.st_size:
+                            return "progress"
+                    if read == 0 and index_generation(latest) != version:
+                        return "retry"
             finally:
                 os.close(directory)
         except BlockingIOError:
-            pass
+            return "retry"
         except (_Unindexable, _PageCorrupt, ValueError, RecursionError) as exc:
             reason = str(exc) if isinstance(exc, (_Unindexable, _PageCorrupt)) else type(exc).__name__
             with self._lock:
@@ -750,7 +802,7 @@ class ArtifactOffsetPages:
             _LOGGER.debug("artifact offset pages unavailable: %s", reason)
         except OSError as exc:
             _LOGGER.debug("artifact offset pages build failed: %s", type(exc).__name__)
-        return False
+        return "finished"
 
     # LLM: 只在拿到偏移页锁时删除（别人正在建就留给他重核）；删清单与其 run，下一次构建从零开始。
     # 函数用途: 失败关闭时丢弃一个源的偏移页。
@@ -783,8 +835,12 @@ def _key(source) -> tuple[str, str]:
 
 
 # 函数用途: 经目录 FD 读取封存段清单（nofollow；复用 tool_output_paths 的形状校验）。
-def _read_manifest_at(directory: int) -> dict | None:
-    from ...common.tool_output_paths import TOOL_OUTPUT_SEALED_MANIFEST_NAME, _manifest_shape_valid
+def _read_manifest_at(directory: int, *, bounded=False) -> dict | None:
+    from ...common.tool_output_paths import (
+        TOOL_OUTPUT_SEALED_MANIFEST_NAME,
+        _load_sealed_manifest,
+        _manifest_shape_valid,
+    )
 
     try:
         descriptor, _ = _open_regular(directory, TOOL_OUTPUT_SEALED_MANIFEST_NAME)
@@ -792,7 +848,7 @@ def _read_manifest_at(directory: int) -> dict | None:
         return None
     try:
         with os.fdopen(descriptor, "rb") as handle:
-            payload = json.loads(handle.read())
+            payload = _load_sealed_manifest(handle, bounded=bounded)
     except (OSError, ValueError):
         return None
     return payload if _manifest_shape_valid(payload) else None
@@ -816,7 +872,9 @@ class _BytesReader:
 #   合并按二进制计数（前一个 run 不大于新 run 的两倍），只读两个 run 的表（不重读源），受 merge_bytes 表字节额度约束，摊还 O(log)。
 # 函数用途: 把一个源的偏移页扩展到当前长度，返回 (新读源字节, 写出派生字节)。
 def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budget, merge_bytes,
-                   deadline: float | None = None) -> tuple[int, int]:
+                   deadline: float | None, source_path) -> tuple[int, int]:
+    from ...common.json_io import locked_json_path
+
     info = os.fstat(descriptor)
     try:
         current = os.stat(leaf, dir_fd=directory, follow_symlinks=False)
@@ -834,11 +892,17 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
     doc = loaded[0] if loaded is not None else None
     changed = False
     opener = _witness_opener(directory)
-    if doc is None or not _doc_matches_source(doc, info, sealed, opener):
+    matches = doc is not None and _doc_matches_source(doc, info, sealed, opener)
+    if doc is not None and not matches and not sealed:
+        # 持偏移页锁时只非阻塞尝试写者锁。写者可能尚未发表见证，冲突时保留水位。
+        with locked_json_path(source_path, blocking=False):
+            info = os.fstat(descriptor)
+            proof = list(index_generation(info))
+            matches = _doc_matches_source(doc, info, sealed, opener, wait_for_publish=False)
+    if not matches:
         retired = ([run["name"] for run in doc["runs"]] + doc["retire"]) if doc is not None else []
         doc = _fresh_doc(leaf, info, sealed, (doc["next_seq"] if doc is not None else 1))
-        for name in retired:
-            _unlink(directory, name)
+        doc["retire"] = retired
     elif doc["retire"]:
         for name in doc["retire"]:
             _unlink(directory, name)
@@ -860,8 +924,11 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
             break
         tracker = _AppendProof(descriptor, opener, proof, deadline)
         tracker.update(b"")
+        if tracker.broken:
+            break
         limit = size if budget is None else min(size, start + budget)
         build = _scan_run(descriptor, doc["covered"], limit, size, decode, references, tracker)
+        tracker.update(b"")
         if tracker.broken or build.end == doc["covered"]:
             # 扫描期间出现无见证的变化：本 run 不发布，下一次查找按清单证明规则决定续建或整份重建。
             break
@@ -870,7 +937,7 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
         while len(doc["runs"]) >= 2:
             last, previous = doc["runs"][-1], doc["runs"][-2]
             cost = _run_table_bytes(previous) + _run_table_bytes(last)
-            if (previous["end"] - previous["start"] > 2 * (last["end"] - last["start"])
+            if (tracker.expired() or previous["end"] - previous["start"] > 2 * (last["end"] - last["start"])
                     or cost > merge_bytes or cost > _ARTIFACT_OFFSET_BUILD_ARRAY_BYTES):
                 break
             merge_bytes -= cost
@@ -878,6 +945,8 @@ def _extend_locked(directory, leaf, descriptor, sealed, decode, references, budg
             doc["runs"] = doc["runs"][:-2]
             doc["retire"] = doc["retire"] + [previous["name"], last["name"]]
             written += _append_run(directory, leaf, doc, merged, proof)
+        tracker.update(b"")
+        doc["generation"] = tracker.proof
         # 每个 run 落盘后立即发布清单：中断后从已发布水位续建。
         written += _publish(directory, pages_doc_name(leaf), [_doc_bytes(doc)])
         changed = False
@@ -1217,7 +1286,7 @@ def _prebuild_one(request, pages, directory, root, leaf, budget, report, locked_
         def work():
             with locked_json_path(root / pages_doc_name(leaf), blocking=False):
                 return _extend_locked(directory, leaf, descriptor, sealed, pages.decode, pages.references,
-                                      None if sealed else allowance, allowance, budget.deadline)
+                                      None if sealed else allowance, allowance, budget.deadline, root / leaf)
 
         read, _written = request.run_write(work)
         report["items"] += 1

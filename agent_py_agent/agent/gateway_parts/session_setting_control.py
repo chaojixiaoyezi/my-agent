@@ -46,10 +46,14 @@ def model_selection_payload(scope, command, row):
     if supplied is None:
         return {"profile_id": row["id"]}
     if (command.operation != "select" or not isinstance(supplied, dict)
-            or set(supplied) - {"profile_id", "expected_revision"}
+            or set(supplied) - {"profile_id", "expected_revision", "expected_thread_id"}
             or supplied.get("profile_id") != row["id"]):
         raise ModelProfileError("模型选择输入无效，请重新打开菜单。")
     revision = supplied.get("expected_revision")
     if not isinstance(revision, int) or isinstance(revision, bool) or revision < 0:
         raise ModelProfileError("模型选择版本无效，请重新打开菜单。")
-    return {"profile_id": row["id"], "expected_revision": revision}
+    if "expected_thread_id" in supplied:
+        thread_id = supplied["expected_thread_id"]
+        if not isinstance(thread_id, str) or not thread_id:
+            raise ModelProfileError("模型选择会话无效，请重新打开菜单。")
+    return dict(supplied)

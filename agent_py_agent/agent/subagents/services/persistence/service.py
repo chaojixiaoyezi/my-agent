@@ -26,6 +26,7 @@ from types import SimpleNamespace
 from typing import Any
 
 from ....common.cache_freshness import CACHE_TRUST_AGE_SECONDS, cache_stat_signature
+from ....common.cancellation import bind_cancellation_token
 from ....common.json_io import (
     locked_json_path,
     read_json_object_report,
@@ -41,7 +42,7 @@ from ....io.sqlite_pool import nonblocking_sqlite_checkout
 from ....memory_store.retention_scan_budget import RETENTION_SCAN_SLICE_ENTRIES
 from ....runtime_db.operations import directory_id_for_opaque
 from ....runtime_errors import runtime_error_report
-from ...coordination import creation_guard_held
+from ...coordination import active_creation_root, creation_guard_held
 from ...model_capabilities import capability_request_requires_parent_resolution
 from ...models import (
     CAPABILITY_GRANTED_BLOCKER_FAILURE_TYPES,
@@ -338,6 +339,7 @@ class SubAgentPersistenceService:
         self._run_cache_canonical: dict[str, tuple[Path, tuple]] = {}
         self._missing_canonical_cache: dict[str, tuple[tuple[int, int, int, int, int], Path]] = {}
         self._run_cache_lock = threading.RLock()
+        self._creation_projections = threading.local()
         # 本服务最近一次提交的 (state_revision, runner_active_attempt_id, runner_attempts)，只用于在 guard 外
         #   预判执行轮起止边沿以预取产物指纹；锁内仍按 previous 重判，条目数与解析缓存同一上限。
         self._commit_attempt_memo: dict[str, tuple[int, str, int]] = {}
@@ -481,6 +483,10 @@ class SubAgentPersistenceService:
     # 函数用途: 安排崩溃或中断遗留的派生投影重放，使 canonical 已提交而未发表的版本最终发表。
     def _ensure_projection_replay(self) -> None:
         if self.read_only:
+            return
+        creation_batch = getattr(self._creation_projections, "batch", None)
+        if creation_batch is not None:
+            creation_batch.replay_requested = True
             return
         epoch = self._projection_replay_epoch
         if self._projection_replay_clean_epoch == epoch:
@@ -1171,7 +1177,14 @@ class SubAgentPersistenceService:
                 preserve_child_links=preserve_child_links,
                 prefetched=prefetched,
             )
-        _publish_task_projections(self, publication)
+        creation_batch = getattr(self._creation_projections, "batch", None)
+        if creation_batch is None:
+            _publish_task_projections(self, publication)
+        else:
+            # 同批后续写入可能修改 task；发表必须对应当时已经提交的版本。
+            creation_batch.pending.append(_ProjectionPublication(
+                copy.deepcopy(publication.task), publication.task_dir, publication.owner_projection, publication.key,
+            ))
 
     # LLM: Reducers run against the latest canonical task while holding the same cross-process
     # guard used by save and runner-session heartbeats. Keep reducers deterministic and bounded;
@@ -1531,6 +1544,66 @@ class _ProjectionPublication:
     task_dir: Path
     owner_projection: dict[str, Any]
     key: str
+
+
+@dataclass
+class _CreationProjectionBatch:
+    pending: list[_ProjectionPublication] = field(default_factory=list)
+    replay_requested: bool = False
+
+
+@contextmanager
+def defer_creation_projections(manager: Any):
+    """规范创建仍在原锁内完成，派生视图在本次创建的最外层锁释放后同步发表。"""
+    service = getattr(manager, "persistence", None)
+    if (
+        not isinstance(service, SubAgentPersistenceService)
+        or getattr(service._creation_projections, "batch", None) is not None
+        or creation_guard_held(service.workspace)
+        or active_creation_root(service.workspace)
+    ):
+        yield
+        return
+
+    batch = _CreationProjectionBatch()
+    service._creation_projections.batch = batch
+    primary_failure = None
+    try:
+        yield
+    except BaseException as exc:
+        primary_failure = exc
+        raise
+    finally:
+        del service._creation_projections.batch
+        # 已提交版本的投影是收尾义务；恢复原取消信号后再决定是否启动。
+        with bind_cancellation_token(None):
+            _flush_creation_projections(service, batch, primary_failure)
+
+
+def _flush_creation_projections(
+    service: SubAgentPersistenceService,
+    batch: _CreationProjectionBatch,
+    primary_failure: BaseException | None,
+) -> None:
+    projection_failure = None
+    for publication in batch.pending:
+        try:
+            _publish_task_projections(service, publication)
+        except Exception as exc:
+            # 部分创建或单个投影失败仍须发表其余已提交的版本。
+            if projection_failure is None:
+                projection_failure = exc
+            service._rearm_projection_replay()
+    if batch.replay_requested or projection_failure is not None:
+        try:
+            service._ensure_projection_replay()
+        except Exception as exc:
+            if projection_failure is None:
+                projection_failure = exc
+    if projection_failure is not None:
+        if primary_failure is None:
+            raise projection_failure
+        primary_failure.add_note(f"子代理派生投影延后重放（{type(projection_failure).__name__}）")
 
 
 # LLM: 原canonical guard内的唯一提交尾部，同时按精确启动/结算边沿更新恢复计数；重复保存不重复计数。

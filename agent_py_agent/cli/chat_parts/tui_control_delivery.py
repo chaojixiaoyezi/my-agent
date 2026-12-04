@@ -90,10 +90,12 @@ class TuiControlOperationEntry:
             raise ValueError("TUI control outbox entry is invalid")
         if entry.model_payload is not None:
             data = entry.model_payload
-            if (not isinstance(data, dict) or set(data) - {"profile_id", "expected_revision"}
+            if (not isinstance(data, dict) or set(data) - {"profile_id", "expected_revision", "expected_thread_id"}
                     or entry.command_kind != "model" or entry.command_text != f"/model {data.get('profile_id')}"
                     or not isinstance(data.get("profile_id"), str)):
                 raise ValueError("TUI model selection input is invalid")
+            if "expected_thread_id" in data and (not isinstance(data["expected_thread_id"], str) or not data["expected_thread_id"]):
+                raise ValueError("TUI model selection thread is invalid")
         if entry.expected_execution is not None:
             target = GatewayExecutionTarget.from_dict(entry.expected_execution)
             if target is None or target.turn_id != entry.expected_turn_id:

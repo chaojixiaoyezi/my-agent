@@ -11,6 +11,8 @@ import sys
 import time
 from collections.abc import Callable
 from dataclasses import dataclass
+from http.client import HTTPException
+from itertools import chain, repeat
 from pathlib import Path
 from typing import Protocol
 
@@ -98,6 +100,7 @@ class GatewayChunkPollRequest:
     on_event: object | None = None
     on_wait_timeout: Callable[[], None] | None = None
     is_wait_cancelled: Callable[[], bool] | None = None
+    wait_for_cancel: Callable[[float], bool] | None = None
 
 
 # LLM: 仅供可信宿主替换观察运输；实现须保留原终态、游标、计数及等待回调，不授权或重新提交请求。
@@ -240,6 +243,7 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
         path: _path_activity_fingerprint(path) for path in request.activity_paths
     }
     poll_interval = _BASE_POLL_INTERVAL_SECONDS
+    wait = request.wait_for_cancel or time.sleep
     while True:
         if request.is_wait_cancelled is not None and request.is_wait_cancelled():
             raise InterruptedError("Gateway 请求观察已退出")
@@ -259,6 +263,11 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
                 request.on_event,
             )
         )
+        if request.chunk_offset_ref is not None:
+            request.chunk_offset_ref[0] = chunk_offset
+        request.chunks_printed_ref[0] = chunks_printed
+        if request.visible_chunks_ref is not None:
+            request.visible_chunks_ref[0] = visible_chunks
         response = read_gateway_terminal_response_file_when_ready(
             request.terminal_path,
             state=response_poll_state,
@@ -267,6 +276,8 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
         )
         if response:
             while True:
+                if request.is_wait_cancelled is not None and request.is_wait_cancelled():
+                    raise InterruptedError("Gateway 请求观察已退出")
                 previous_offset = chunk_offset
                 chunks_printed, visible_chunks, chunk_offset = _poll_chunk_file(
                     ChunkFilePollRequest(
@@ -289,7 +300,7 @@ def poll_gateway_chunks(request: GatewayChunkPollRequest) -> dict:
             request.on_wait_timeout()
             deadline = now + max(1.0, request.inactivity_timeout_seconds)
         poll_interval = _BASE_POLL_INTERVAL_SECONDS if chunk_active else min(0.25, poll_interval * 1.5)
-        time.sleep(min(poll_interval, max(_BASE_POLL_INTERVAL_SECONDS, deadline - now)))
+        wait(min(poll_interval, max(_BASE_POLL_INTERVAL_SECONDS, deadline - now)))
     request.chunks_printed_ref[0] = chunks_printed
     if request.visible_chunks_ref is not None:
         request.visible_chunks_ref[0] = visible_chunks
@@ -463,6 +474,60 @@ def network_gateway_observer(agent):
     return observer
 
 
+def probe_gateway_input_status(agent, request_id: str, *, stop_event) -> None:
+    from ...agent.gateway_parts.request_http_client import (
+        GatewayAskSubmissionUnconfirmed,
+        gateway_input_status_path,
+        gateway_submission_timeout,
+        get_local_gateway_input_status,
+    )
+
+    network = network_gateway_observer(agent)
+    identity = _gateway_submit_identity(agent)
+    deadline = time.monotonic() + gateway_submission_timeout(agent)
+    maximum_pause = GATEWAY_BUSY_RETRY_DELAYS[-1]
+    for delay in chain((0.0, *GATEWAY_BUSY_RETRY_DELAYS), repeat(maximum_pause)):
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        if stop_event.wait(min(delay, remaining)):
+            raise InterruptedError("Gateway 请求观察已退出")
+        remaining = deadline - time.monotonic()
+        if remaining <= 0:
+            break
+        # 退避序列耗尽后沿原上限轮询，整个恢复窗口由配置时限约束。
+        timeout = min(remaining, maximum_pause)
+        if network is None:
+            status, receipt = get_local_gateway_input_status(agent, identity, request_id, timeout=timeout)
+        else:
+            status, receipt = network.request_json(
+                "GET", gateway_input_status_path(request_id), total_deadline_seconds=timeout,
+            )
+        if stop_event.is_set():
+            raise InterruptedError("Gateway 请求观察已退出")
+        _validate_observed_input(request_id, status, receipt)
+        if status == 200:
+            if receipt.get("input_state") == "pending" or (
+                receipt.get("input_state") == "queued"
+                and receipt.get("disposition") == "queued"
+                and receipt.get("delivery_status") == "accepted"
+            ):
+                return
+            break
+        if status not in (0, 404, 503):
+            break
+    raise GatewayAskSubmissionUnconfirmed(request_id)
+
+
+def _validate_observed_input(request_id: str, status: int, receipt: dict) -> None:
+    if status in (401, 403):
+        raise PermissionError(
+            f"Gateway输入状态未获授权（HTTP {status}，请求 {request_id}），受理状态待核实。请检查原客户端凭据。"
+        )
+    if status == 200 and receipt.get("request_id") != request_id:
+        raise ValueError("Gateway返回的请求身份不一致，不能接续其它任务。")
+
+
 # LLM: A request-scoped HTTP observer owns only replay positions. It must never read server queue/chunks/heartbeat/terminal or export the host G1 credential.
 # 类用途: 用认证SSE重连读取同一请求，繁忙或认证刷新失败后本请求仅走HTTP轮询。
 class NetworkGatewayObserver:
@@ -525,8 +590,6 @@ class NetworkGatewayObserver:
                 value = json.loads(raw.decode("utf-8"))
                 return response.status, value if isinstance(value, dict) else {}
         except urllib.error.HTTPError as error:
-            from http.client import HTTPException
-
             # 错误封套同样有界且严格解码；坏正文只保留HTTP状态，不断言业务未执行。
             # HTTPError也是响应流，成功、超限或读取/解析失败都必须关闭，不能重发写请求。
             try:
@@ -538,13 +601,19 @@ class NetworkGatewayObserver:
                     return error.code, value if isinstance(value, dict) else {}
             except (OSError, ValueError, HTTPException):
                 return error.code, {}
-        except (OSError, ValueError, urllib.error.URLError):
+        except (OSError, ValueError, HTTPException):
             return 0, {}
 
     # LLM: The existing authenticated ask path still freezes identity and invokes allocation callback before this single HTTP effect.
     # 函数用途: 只提交一次原输入，不做受理不明重试或文件队列降级。
     def submit(self, payload):
         return self.request_json("POST", "/ask", payload)
+
+    def probe_input_status(self, request_id, *, timeout):
+        from ...agent.gateway_parts.request_http_client import gateway_input_status_path
+
+        status, receipt = self.request_json("GET", gateway_input_status_path(request_id), total_deadline_seconds=timeout)
+        _validate_observed_input(request_id, status, receipt)
 
     # LLM: Full validated DTOs go to the existing client permission route; never turn a persistent grant into approve-once or an IM command.
     # 函数用途: 核对精确审批编号并发送完整决定；服务端重新核 owner、会话、lease、截止和 binding。
@@ -697,6 +766,16 @@ class NetworkGatewayObserver:
             return max(0.1, effective_deadline - time.monotonic())
 
         failures = 0
+        status_probed = False
+        wait = request.wait_for_cancel or time.sleep
+
+        def observe_interruption() -> None:
+            nonlocal status_probed
+            if request.is_wait_cancelled is None or request.is_wait_cancelled() or status_probed:
+                return
+            self.probe_input_status(request_id, timeout=min(current_remaining_seconds(), GATEWAY_BUSY_RETRY_DELAYS[-1]))
+            status_probed = True
+
         while True:
             if callable(request.is_wait_cancelled) and request.is_wait_cancelled():
                 return {}
@@ -720,6 +799,7 @@ class NetworkGatewayObserver:
                         for kind, data, cursor in self._frames(response):
                             if callable(request.is_wait_cancelled) and request.is_wait_cancelled():
                                 return {}
+                            status_probed = False
                             if cursor.startswith(f"v1:{request_id}:") and "\x00" not in cursor:
                                 parts = cursor.split(":")
                                 if len(parts) == 5 and parts[3].isdecimal() and parts[4].isdecimal():
@@ -740,16 +820,19 @@ class NetworkGatewayObserver:
                     if not wait_window_expired:
                         failures += 1
                 except urllib.error.HTTPError as error:
-                    if error.code == 503:
+                    with error:
+                        status = error.code
+                    if status == 503:
                         self._http_only = True
-                    elif error.code in (401, 403):
+                        observe_interruption()
+                    elif status in (401, 403):
                         refresh = getattr(self.agent, "refresh_gateway_network_credentials", None)
                         if self._refreshed or not callable(refresh) or not refresh():
                             self._http_only = True
                         self._refreshed = True
                     else:
                         failures += 1
-                except (OSError, UnicodeError, ValueError, urllib.error.URLError) as error:
+                except (OSError, UnicodeError, ValueError, HTTPException) as error:
                     is_timeout = isinstance(error, TimeoutError) or (
                         isinstance(error, urllib.error.URLError) and isinstance(error.reason, TimeoutError)
                     )
@@ -759,14 +842,20 @@ class NetworkGatewayObserver:
                         failures += 1
                 if wait_window_expired:
                     continue
+                if failures:
+                    observe_interruption()
+                if request.is_wait_cancelled is not None and request.is_wait_cancelled():
+                    return {}
                 if failures >= 2:
                     self._http_only = True
                 if not self._http_only:
-                    time.sleep(_WAIT_POLL_STEPS_SECONDS[0])
+                    wait(_WAIT_POLL_STEPS_SECONDS[0])
                     continue
-            status, result = self.request_json("GET", f"/result/{quoted}", total_deadline_seconds=current_remaining_seconds())
-            if status in (401, 403):
+            result_status, result = self.request_json("GET", f"/result/{quoted}", total_deadline_seconds=current_remaining_seconds())
+            if result_status in (401, 403):
                 raise PermissionError("Gateway网络结果未获授权")
+            if result_status in (0, 503):
+                observe_interruption()
             if isinstance(result, dict):
                 heartbeat = result.get("lease_heartbeat_at")
                 updated_at = result.get("updated_at")
@@ -781,14 +870,18 @@ class NetworkGatewayObserver:
                         or result.get("waiting_for_approval")
                         or result.get("agent_permission_requests")):
                     refresh_inactivity_deadline()
-            terminal = status == 200
+            terminal = result_status == 200
             while True:
                 if callable(request.is_wait_cancelled) and request.is_wait_cancelled():
                     return {}
                 status, batch = self.request_json("GET", f"/progress/{quoted}?since={self.line_cursor}&include={include}", total_deadline_seconds=current_remaining_seconds())
                 if status in (401, 403):
                     raise PermissionError("Gateway网络观察未获授权")
+                if status in (0, 503):
+                    observe_interruption()
                 if status == 200:
+                    if result_status not in (0, 503):
+                        status_probed = False
                     events = batch.get("events", [])
                     if events:
                         refresh_inactivity_deadline()
@@ -805,5 +898,5 @@ class NetworkGatewayObserver:
                 if time.monotonic() >= min(hard_mono_deadline, rolling_deadline):
                     return result
                 if status != 200:
-                    time.sleep(_WAIT_POLL_STEPS_SECONDS[-1])
-            time.sleep(_WAIT_POLL_STEPS_SECONDS[-1])
+                    wait(_WAIT_POLL_STEPS_SECONDS[-1])
+            wait(_WAIT_POLL_STEPS_SECONDS[-1])

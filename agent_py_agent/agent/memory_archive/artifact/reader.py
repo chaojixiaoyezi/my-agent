@@ -10,6 +10,7 @@ import json
 import os
 import stat
 import threading
+import time
 from bisect import bisect_left, bisect_right
 from collections import OrderedDict
 from collections.abc import Mapping
@@ -34,8 +35,12 @@ from ...common.tool_index_stream import (
     tool_index_prescreen_pattern,
 )
 from ...common.tool_output_paths import (
+    TOOL_OUTPUT_INDEX_DEADLINE,
+    ToolOutputIndexLookupTimeout,
+    check_tool_output_index_deadline,
     tool_output_index_paths_for_lookup,
 )
+from ...settings.defaults import DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS
 from ..tool_output_externalizer import _BLOB_BLOCK_SIZE
 from ..tool_output_retention import retired_tool_output
 from .offset_index import (
@@ -146,6 +151,7 @@ class ReadToolOutputArtifactRequest:
     task_id: str = ""
     request_id: str = ""
     scope_mode: str = ""
+    index_lookup_timeout_ms: int = DEFAULT_TOOL_ARTIFACT_INDEX_LOOKUP_TIMEOUT_MS
 
 
 
@@ -217,7 +223,7 @@ def _verify_trusted_artifact_root(trusted_root: Path) -> str:
         return ""
 
 
-# LLM: 主根完整scoped引用先查；短引用、物理路径及未匹配仍发现全部索引，保留scope、同名歧义和读取故障。
+# LLM: 主根完整 scoped 引用优先核验。短引用只查当前归档，历史身份不明时要求完整引用；其他回退共享前台截止时间。
 # 函数用途: 为预算和读取生成同一次计划，主根精确命中时不展开历史目录。
 def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) -> PreparedToolOutputArtifactRead:
     root = Path(request.root).expanduser().resolve(strict=False)
@@ -225,9 +231,11 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
     if not artifact_ref:
         return PreparedToolOutputArtifactRead(request, root, "", (), None)
     token = _PREPARE_INDEX_READ.set(())
+    deadline_token = TOOL_OUTPUT_INDEX_DEADLINE.set(time.monotonic() + request.index_lookup_timeout_ms / 1000)
     try:
         primary = root / "blobs" / "tool_outputs" / "index.jsonl"
         trusted_root = Path(request.root).expanduser()
+        short_literal = ":" not in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
         # 预测只决定发现先后。初次确认仍安全打开并绑定当前代次。
         simple_literal = ":" in artifact_ref and not _looks_like_path(artifact_ref) and not artifact_ref.endswith(".blob")
         hint = (_ARTIFACT_PAGES.might_contain(
@@ -249,7 +257,8 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
                     request, root, artifact_ref, paths, deepcopy(row), primary_binding=primary_binding,
                 )
         elif not projected_miss:
-            paths = tuple(tool_output_index_paths_for_lookup(root))
+            paths = (tool_output_index_paths_for_lookup(root, include_history=False) if short_literal
+                     else tuple(tool_output_index_paths_for_lookup(root)))
         lookup_paths = paths
         if projected_miss and not has_scoped and verified_rows == ():
             # 已在发现之后证明主源无候选。保留完整允许路径，只略过再次打开主索引。
@@ -265,6 +274,10 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
         read_error = ""
         if record is None and absent_binding is None:
             read_error = open_errors[0] if open_errors else _verify_trusted_artifact_root(trusted_root)
+        if (short_literal and not read_error and any((root / namespace).is_dir() for namespace in ("runs", "tasks"))
+                and not (record is not None and request.scope_mode == "current_run" and request.run_id
+                         and _record_allowed_for_read_scope(record, request))):
+            raise _ArtifactIndexDeferred("lookup_incomplete", "短引用无法核实历史归档身份，请提供完整逻辑引用")
         return PreparedToolOutputArtifactRead(
             request,
             root,
@@ -273,12 +286,15 @@ def prepare_tool_output_artifact_read(request: ReadToolOutputArtifactRequest) ->
             dict(record) if record is not None else None,
             read_error=read_error, primary_binding=absent_binding,
         )
-    except _ArtifactIndexDeferred as exc:
+    except (ToolOutputIndexLookupTimeout, _ArtifactIndexDeferred) as exc:
+        if isinstance(exc, ToolOutputIndexLookupTimeout):
+            exc = _ArtifactIndexDeferred("lookup_incomplete", "前台索引发现或核验超过时间额度")
         return PreparedToolOutputArtifactRead(
             request, root, artifact_ref, (), None, read_error=str(exc),
             index_state=exc.state, retry_after_ms=exc.retry_after_ms,
         )
     finally:
+        TOOL_OUTPUT_INDEX_DEADLINE.reset(deadline_token)
         _PREPARE_INDEX_READ.reset(token)
 
 
@@ -1123,6 +1139,7 @@ def _index_records(index_path: Path, query: _ArtifactIndexQuery | None = None, *
         )
         selected = by_literal.get(query.artifact_ref, ()) if query.resolved_ref is None and not query.physical_only else rows
         for record in selected:
+            check_tool_output_index_deadline()
             candidate = _artifact_index_candidate(record, query)
             if candidate is not None:
                 records.append(candidate)
@@ -1199,6 +1216,7 @@ class _HashedArtifactIndexRead:
         return self.handle.seek(0)
 
     def read(self, size):
+        check_tool_output_index_deadline()
         block = self.handle.read(size)
         self.digest.update(block)
         return block
@@ -1256,20 +1274,22 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             witness = getattr(source, "open_append_witness", None)
             if ref is not None:
                 incomplete: list[bool] = []
-                fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete)
-                if fast is None and not incomplete:
+                discarded: list[bool] = []
+                fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete, discarded)
+                if fast is None and not incomplete and not discarded:
                     # 追加可在首个观察之后发表。重采同一个认证 FD 一次；
                     # 成功时把此次覆盖水位交给后续正文绑定。
                     refreshed_stat = os.fstat(handle.fileno())
                     if (index_generation(refreshed_stat) != index_generation(source_stat)
                             or (not anchored and _ARTIFACT_OFFSETS.has_generation(key[:2], refreshed_stat))):
                         source_stat = refreshed_stat
-                        fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete)
+                        fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete, discarded)
                 if fast is not None:
                     return _offset_rows(fast, ref, physical_ref, generation_proof, source_stat)
                 if anchored:
+                    deadline = TOOL_OUTPUT_INDEX_DEADLINE.get()
                     if tail_request is not None and tail_request.scope_mode == "current_run" and tail_request.run_id:
-                        suffix = _ARTIFACT_OFFSETS.verified_append_rows(handle, source_stat, ref, witness)
+                        suffix = _ARTIFACT_OFFSETS.verified_append_rows(handle, source_stat, ref, witness, deadline=deadline)
                         matched = [row for row in suffix if str(row.get("scoped_call_id") or "") == ref
                                    and _record_allowed_for_read_scope(row, tail_request)
                                    and (not tail_request.request_id or tail_request.request_id == row.get("request_id"))]
@@ -1278,6 +1298,13 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                             if generation_proof is not None:
                                 generation_proof.append(_VerifiedIndexRead(rows, index_generation(source_stat)))
                             return rows, {ref: list(rows)}
+                    if (not incomplete and not discarded and deadline is not None
+                            and _ARTIFACT_PAGES.wait_for_build(source, source_stat, deadline)):
+                        source_stat = os.fstat(handle.fileno())
+                        fast = _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete, discarded,
+                                              allow_build=False)
+                        if fast is not None:
+                            return _offset_rows(fast, ref, physical_ref, generation_proof, source_stat)
                     if incomplete:
                         raise _ArtifactIndexDeferred("lookup_incomplete", "候选条数或候选字节超过单次核验额度")
                     state, reason = _ARTIFACT_PAGES.unavailable_reason(source, source_stat)
@@ -1291,7 +1318,7 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
             if fast is not None:
                 return _offset_rows(fast, literal_ref, None, generation_proof, source_stat)
         if validation_only:
-            for _ in iter_decoded_tool_index_objects(_OpenArtifactIndex(handle)):
+            for _ in iter_decoded_tool_index_objects(_OpenArtifactIndex(_HashedArtifactIndexRead(handle))):
                 pass
             return (), {}
         prescreen = tool_index_prescreen_pattern((literal_ref,)) if oversized and literal_ref else None
@@ -1308,6 +1335,7 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
         if witnesses:
             digest = hashlib.sha256()
             while block := handle.read(64 * 1024):
+                check_tool_output_index_deadline()
                 digest.update(block)
             if _blob_stat_signature(os.fstat(handle.fileno())) == before:
                 for expected, parsed in witnesses:
@@ -1323,6 +1351,7 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
                                        for name in _INDEX_LITERAL_FIELDS))
         by_literal: dict[str, list[dict[str, Any]]] = {}
         for row in rows:
+            check_tool_output_index_deadline()
             for ref in {str(row.get(field, "") or "") for field in _INDEX_LITERAL_FIELDS}:
                 by_literal.setdefault(ref, []).append(row)
         result = rows, by_literal
@@ -1351,9 +1380,10 @@ def _parsed_artifact_index(source, *, literal_ref: str | None = None,
 
 # LLM: 锚定源用持久偏移页，未锚定的路径源保留进程内表；两者都只返回需逐行核验过的候选。
 # 函数用途: 按源类型选择偏移查找实现。
-def _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete):
+def _offset_lookup(source, handle, ref, key, witness, source_stat, incomplete, discarded, *, allow_build=True):
     if isinstance(source, _ArtifactIndexSource):
-        return _ARTIFACT_PAGES.lookup(source, handle, ref, source_stat=source_stat, incomplete=incomplete)
+        return _ARTIFACT_PAGES.lookup(source, handle, ref, source_stat=source_stat, incomplete=incomplete,
+                                      discarded=discarded, allow_build=allow_build)
     return _ARTIFACT_OFFSETS.lookup(
         key[:2], handle, ref, lambda: source.open("rb"), witness, source_stat=source_stat, incomplete=incomplete,
     )
@@ -1434,6 +1464,7 @@ def _index_records_for_root(root: Path, query: _ArtifactIndexQuery | None = None
     anchor = root.expanduser().resolve(strict=False)
     paths = tool_output_index_paths_for_lookup(root) if index_paths is None else index_paths
     for index_path in paths:
+        check_tool_output_index_deadline()
         if _is_under_allowed_root(index_path, anchor):
             records.extend(_index_records(index_path, query, root=anchor, trusted_root=Path(trusted_root) if trusted_root is not None else root))
     return records

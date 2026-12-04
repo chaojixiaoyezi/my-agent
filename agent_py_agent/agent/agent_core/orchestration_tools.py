@@ -469,6 +469,7 @@ def execute_create_subagents_service(
         release_owner_reservation,
     )
     from ..subagents.services.persistence.run_index import SubagentRunIndexUnavailable
+    from ..subagents.services.persistence.service import defer_creation_projections
 
     materialization_started = False
     reservation = None
@@ -496,7 +497,7 @@ def execute_create_subagents_service(
                     guard = manager.root_creation_guard(root) if root else _create_subagents_transaction(agent)
                     need_outside_reprep = False
                     # 全项目代次仍覆盖锁外准备；取得根锁后只在此处核对，随后不同根可并行发表。
-                    with guard:
+                    with defer_creation_projections(manager), guard:
                         raise_if_cancelled()
                         if reservation is not None and not owner_reservation_held(reservation):
                             return _owner_reservation_lost_result()

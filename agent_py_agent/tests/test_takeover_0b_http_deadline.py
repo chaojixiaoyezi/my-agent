@@ -5,6 +5,7 @@ import time
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import contextmanager
 from http.client import HTTPConnection
+from types import SimpleNamespace
 
 import pytest
 
@@ -20,6 +21,8 @@ from agent_py_agent.agent.gateway_parts import (
     http_handlers,
     http_lanes,
     http_service,
+    input_delivery_service,
+    io,
 )
 from agent_py_agent.agent.gateway_parts.bounded_http_server import GatewayBoundedHTTPServer
 from agent_py_agent.agent.gateway_parts.business_stream_pool import BusinessStreamPool
@@ -50,8 +53,13 @@ from agent_py_agent.agent.gateway_parts.status_publication import GatewayStatusP
 from agent_py_agent.agent.settings import AgentConfig
 
 
+@pytest.fixture
+def gateway_queue_seconds(request):
+    return getattr(request, "param", None)
+
+
 @pytest.fixture(params=[0, 2], ids=["shared-pool", "separate-lanes"])
-def server(tmp_path, monkeypatch, request):
+def server(tmp_path, monkeypatch, request, gateway_queue_seconds):
     monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", 0.3)
     monkeypatch.setattr(http_lanes, "HTTP_STATUS_LANE_DEADLINE_SECONDS", 0.15)
     paths = gateway_paths_from_root(tmp_path / "gateway")
@@ -67,8 +75,10 @@ def server(tmp_path, monkeypatch, request):
         http_handlers._STATUS_COUNTS_REFRESH_SECONDS,
     )
     monkeypatch.setattr(http_service, "_server_instance", service)
+    config = (None if gateway_queue_seconds is None else
+              SimpleNamespace(gateway_http_queue_timeout_seconds=gateway_queue_seconds))
     listener = GatewayBoundedHTTPServer(
-        ("127.0.0.1", 0), http_service.GatewayHTTPHandler, control_lane_workers=request.param,
+        ("127.0.0.1", 0), http_service.GatewayHTTPHandler, control_lane_workers=request.param, config=config,
     )
     thread = threading.Thread(target=listener.serve_forever, kwargs={"poll_interval": 0.01}, daemon=True)
     thread.start()
@@ -248,6 +258,105 @@ def test_started_input_replies_before_unlock_and_original_recovery_materializes_
     assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
     assert (queue_path.stat().st_ino, queue_path.stat().st_mtime_ns, queue_path.read_bytes()) == version
     assert [item.stem for item in paths.inbox.glob(f"{request_id}*.json")] == [request_id]
+
+
+@pytest.mark.parametrize("user", [None, "owner-a"], ids=["local", "feishu"])
+def test_input_receipt_finishes_after_published_inbox_crosses_http_deadline(server, monkeypatch, user):
+    _, paths = server
+    http_service._server_instance.agent = None
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", PRODUCTION_REQUEST_DEADLINE_SECONDS)
+    request_id, _ = http_input_identity(
+        user_id=user or "admin", channel="feishu" if user else "chat",
+        conversation_id="default", message_id="late-inbox",
+    )
+    queue_path = paths.inbox / f"{request_id}.json"
+    status_path = f"/input-status/{request_id}"
+    ask = {"goal": "verify input receipt", "delivery_intent": "queue", "metadata": {"message_id": "late-inbox"}}
+    published, finish = threading.Event(), threading.Event()
+    real_monotonic = time.monotonic
+    publisher_scope = None
+    write = input_delivery_service.write_json_file_atomic
+
+    def advance_only_original_post():
+        now = real_monotonic()
+        if publisher_scope is not None and io._gateway_request_deadline() is publisher_scope:
+            return now + PRODUCTION_REQUEST_DEADLINE_SECONDS
+        return now
+
+    def pause_after_publication(path, payload, **kwargs):
+        nonlocal publisher_scope
+        write(path, payload, **kwargs)
+        if path == queue_path:
+            publisher_scope = io._gateway_request_deadline()
+            published.set()
+            assert finish.wait(4)
+
+    monkeypatch.setattr(time, "monotonic", advance_only_original_post)
+    monkeypatch.setattr(input_delivery_service, "write_json_file_atomic", pause_after_publication)
+    with ThreadPoolExecutor(1) as pool:
+        post = pool.submit(_request, server, "POST", "/ask", ask, user=user)
+        try:
+            assert published.wait(4)
+            assert queue_path.is_file()
+            status, _, data, _ = _request(server, "GET", status_path, user=user)
+            assert status == 200 and json.loads(data)["input_state"] == "pending"
+        finally:
+            finish.set()
+        status, _, data, _ = post.result(timeout=4)
+    assert status == 202 and json.loads(data)["input_state"] == "queued"
+    status, _, data, _ = _request(server, "GET", status_path, user=user)
+    assert status == 200 and json.loads(data)["input_state"] == "queued"
+    version = queue_path.stat().st_ino
+    status, _, data, _ = _request(server, "POST", "/ask", ask, user=user)
+    assert status == 202 and json.loads(data)["request_id"] == request_id
+    assert queue_path.stat().st_ino == version
+
+
+@pytest.mark.parametrize("gateway_queue_seconds", [0.6], indirect=True)
+def test_published_input_with_expired_receipt_commit_returns_recoverable_receipt_reference(
+    server, monkeypatch, gateway_queue_seconds,
+):
+    _, paths = server
+    http_service._server_instance.agent = None
+    monkeypatch.setattr(http_lanes, "HTTP_REQUEST_DEADLINE_SECONDS", PRODUCTION_REQUEST_DEADLINE_SECONDS)
+    request_id, _ = http_input_identity(
+        user_id="admin", channel="chat", conversation_id="default", message_id="expired-commit",
+    )
+    queue_path = paths.inbox / f"{request_id}.json"
+    receipt_path = gateway_input_receipt_path(paths, request_id)
+    write = input_delivery_service.write_json_file_atomic
+    real_monotonic = time.monotonic
+    expired_scope = None
+    expired_at = None
+
+    def advance_only_expired_post():
+        if expired_scope is not None and io._gateway_request_deadline() is expired_scope:
+            return expired_at
+        return real_monotonic()
+
+    def expire_before_receipt_publish(path, payload, **kwargs):
+        nonlocal expired_scope, expired_at
+        if path == receipt_path and payload.get("state") == "queued":
+            expired_at = kwargs["deadline"]
+            assert queue_path.is_file() and expired_at > real_monotonic()
+            assert expired_at - real_monotonic() == pytest.approx(gateway_queue_seconds, abs=0.1)
+            expired_scope = io._gateway_request_deadline()
+        return write(path, payload, **kwargs)
+
+    monkeypatch.setattr(time, "monotonic", advance_only_expired_post)
+    monkeypatch.setattr(input_delivery_service, "write_json_file_atomic", expire_before_receipt_publish)
+    ask = {"goal": "verify exhausted commit", "delivery_intent": "queue", "metadata": {"message_id": "expired-commit"}}
+    status, _, data, _ = _request(server, "POST", "/ask", ask)
+    body = json.loads(data)
+    assert status == 503 and body["error_code"] == "GATEWAY_LOCK_BUSY"
+    assert body["effect_outcome"] == "unknown" and body["request_id"] == request_id
+    status, _, data, _ = _request(server, "GET", body["status_path"])
+    assert status == 200 and json.loads(data)["input_state"] == "pending"
+    version = queue_path.stat().st_ino
+    monkeypatch.setattr(input_delivery_service, "write_json_file_atomic", write)
+    store = ConversationStore(paths.root / "conversation")
+    assert reconcile_gateway_input_request(paths, request_id=request_id, conversation_store=store) == "queued"
+    assert queue_path.stat().st_ino == version
 
 
 

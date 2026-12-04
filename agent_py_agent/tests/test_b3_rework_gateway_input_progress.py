@@ -26,6 +26,75 @@ def _cursor(paths):
     return paths.root / "input_receipts" / "state" / "reconcile_cursor.json"
 
 
+def test_http_input_commit_finishes_after_inbox_publication_crosses_deadline(tmp_path, monkeypatch):
+    paths = _paths(tmp_path)
+    _write_receipts(paths, [("pending", "a")])
+    receipt = inputs.read_gateway_input_receipt(paths, "a")
+    inbox_path = paths.inbox / "a.json"
+    now = time.monotonic()
+    publish = inputs.write_json_file_atomic
+    inbox_writes = []
+
+    def publish_across_deadline(path, payload, **kwargs):
+        nonlocal now
+        publish(path, payload, **kwargs)
+        if path == inbox_path:
+            inbox_writes.append(path)
+            now += 10.001
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(inputs, "write_json_file_atomic", publish_across_deadline)
+    with io.gateway_request_deadline_scope(10, http=True):
+        with inputs.gateway_input_transition(paths, "a"):
+            queued, created = inputs.queue_gateway_input_locked(paths, receipt)
+        assert created and queued.state == "queued"
+        assert io.gateway_request_remaining_seconds() > 0
+    assert inputs.read_gateway_input_receipt(paths, "a", snapshot_only=True) == queued
+
+    with io.gateway_request_deadline_scope(10, http=True):
+        with inputs.gateway_input_transition(paths, "a"):
+            _, created = inputs.queue_gateway_input_locked(paths, queued)
+    assert not created
+    assert inbox_writes == [inbox_path]
+
+
+def test_post_action_commit_without_confirmed_effect_still_rejects_expired_request():
+    with io.gateway_request_deadline_scope(0, http=True):
+        with pytest.raises(io.GatewayLockDeadlineExpired) as caught, io.gateway_post_action_commit_scope():
+            pytest.fail("未确认主操作时不得延长已过期请求")
+    assert caught.value.effect_outcome == "not_started"
+
+
+@pytest.mark.parametrize("candidate_seconds", [0.074, 0.076])
+def test_reconcile_settles_acquired_page_after_candidates_exhaust_budget(tmp_path, monkeypatch, candidate_seconds):
+    paths = _paths(tmp_path)
+    _write_receipts(paths, [("queued", "a"), ("queued", "b")])
+    now = time.monotonic()
+    collect = inputs._reconcile_receipt_paths
+    hot_area_stamp = inputs._hot_area_stamp
+
+    def collect_across_deadline(*args, **kwargs):
+        nonlocal now
+        page = collect(*args, **kwargs)
+        now += candidate_seconds
+        return page
+
+    def delayed_hot_area_stamp(*args, **kwargs):
+        nonlocal now
+        now += 0.002
+        return hot_area_stamp(*args, **kwargs)
+
+    monkeypatch.setattr(time, "monotonic", lambda: now)
+    monkeypatch.setattr(inputs, "_reconcile_receipt_paths", collect_across_deadline)
+    monkeypatch.setattr(inputs, "_hot_area_stamp", delayed_hot_area_stamp)
+    summary = inputs.reconcile_gateway_input_receipts(paths, object(), limit=1, deadline=now + 0.075)
+    assert summary["checked"] == summary["queued"] == 1
+    assert summary["errors"] == 0
+    first = io.read_json_snapshot(_cursor(paths)).payload["last_name"]
+    assert first == "a.json" and (paths.inbox / first).is_file()
+    assert not (paths.inbox / "b.json").exists()
+
+
 @pytest.mark.parametrize("limit", [1, 3])
 def test_busy_ack_retains_original_pending_version_and_allows_later_delivery(tmp_path, monkeypatch, limit):
     paths = _paths(tmp_path)

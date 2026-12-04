@@ -71,9 +71,10 @@ def handle_client_models(handler, server) -> None:
             user_id, channel = _request_channel(handler)
             scope = _gateway_control_scope(handler, body, user_id=user_id, channel=channel)
             read_only = is_delegated_read_only()
-            config_host, thread = _scoped_model_host(server.agent, scope)
-            thread_id = thread.thread_id if thread is not None else ""
             operation = str(body.get("operation") or "")
+            list_snapshot = operation == "list"
+            config_host, thread = _scoped_model_host(server.agent, scope, list_snapshot=list_snapshot)
+            thread_id = thread.thread_id if thread is not None else ""
             # 向量模型是全局设置；后台辅助模型统一用于记忆整理与技能自学习。
             if operation in AUXILIARY_MODEL_OPERATIONS:
                 result = execute_auxiliary_model_operation(config_host, operation, body)
@@ -81,8 +82,9 @@ def handle_client_models(handler, server) -> None:
                 result = execute_embedding_operation(config_host, operation, body)
             else:
                 result = scoped_model_operation(config_host, operation, body, thread_id, scope,
-                                                blocking=operation not in {"list", "select"})
-            if operation == "list":
+                                                blocking=operation not in {"list", "select"},
+                                                list_snapshot=list_snapshot)
+            if list_snapshot:
                 result["model_execution"] = _model_execution_snapshot(server.agent, scope, config_host, thread_id)
     except (BoundedCallExitUnconfirmedError, ToolWriteContextUnavailable) as exc:
         handler._send_json(503, {
@@ -141,7 +143,7 @@ def _model_execution_snapshot(base_agent, scope, config_host, thread_id: str) ->
 
 # LLM: 菜单与文字 /model 共用认证 scope 解析 owner/线程，并向新冷 host 绑定原 HostChannelActor；不物化完整 Agent 或改共享身份。
 # 函数用途: 构造只带 home/config/会话库的轻量宿主和当前会话线程，供模型配置读写使用；可能新建“会话设置”线程。
-def _scoped_model_host(base_agent, scope) -> tuple[SimpleNamespace, object | None]:
+def _scoped_model_host(base_agent, scope, *, list_snapshot: bool = False) -> tuple[SimpleNamespace, object | None]:
     owner = resolve_gateway_scope_owner(base_agent, scope)
     base_home = base_agent.home_paths
     scoped_home = home_paths_with_owner(base_home, resolve_owner_home(base_home.root, owner))
@@ -154,22 +156,29 @@ def _scoped_model_host(base_agent, scope) -> tuple[SimpleNamespace, object | Non
         config_host.managed_user_id = managed_local_user_id(base_home.root, owner)
         if config_host.managed_user_id is not None:
             LocalUserStore(base_home.root).require_enabled(config_host.managed_user_id)
-    store = owner_conversation_store(base_agent, scoped_home, initialize=not read_only)
+    # 暖列表直接读取原文件指纹缓存；原生冷列表仍可尝试创建会话设置线程。
+    selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
+                "channel_user_id": scope.user_id}
+    store = owner_conversation_store(base_agent, scoped_home, initialize=not (read_only or list_snapshot))
     config_host.conversation_store = store
-    if read_only:
-        selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
-                    "channel_user_id": scope.user_id}
-        thread = _read_model_binding(store.threads, selector)
-        if thread is None:
-            return config_host, None
-    else:
-        thread = store.threads.get_or_create({
-            **initial_verbose_settings(getattr(base_agent, "config", None), scope.metadata, channel=scope.channel),
-            "canonical_user_id": scope.user_id, "owner_id": scoped_home.owner_id,
-            "owner_home": str(scoped_home.owner_home_dir), "channel": scope.channel,
-            "channel_conversation_id": scope.conversation_id, "channel_user_id": scope.user_id,
-            "title": "会话设置",
-        }, blocking=False, metadata_workspace_unbound=True)
+    thread = _read_model_binding(store.threads, selector) if read_only or list_snapshot else None
+    if thread is None and not read_only:
+        try:
+            if list_snapshot:
+                store = owner_conversation_store(base_agent, scoped_home, initialize=True)
+                config_host.conversation_store = store
+            thread = store.threads.get_or_create({
+                **initial_verbose_settings(getattr(base_agent, "config", None), scope.metadata, channel=scope.channel),
+                **selector, "canonical_user_id": scope.user_id, "owner_id": scoped_home.owner_id,
+                "owner_home": str(scoped_home.owner_home_dir), "title": "会话设置",
+            }, blocking=False, metadata_workspace_unbound=True)
+        except BlockingIOError:
+            if not list_snapshot:
+                raise
+            # 另一请求可能已提交绑定；仍为空时只返回 owner 默认投影。
+            thread = _read_model_binding(store.threads, selector)
+    if thread is None:
+        return config_host, None
     from ..user_space.group_authorization_context import bind_group_control_host
 
     return bind_group_control_host(base_agent, config_host, scope, thread.thread_id), thread
@@ -244,13 +253,13 @@ def _read_model_binding(threads, selector: dict[str, str]):
     return thread
 
 
-def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking):
-    """在原通道短锁内确认列表或选模仍针对同一个认证绑定。"""
+def scoped_model_operation(host, operation, payload, thread_id, scope, *, blocking, list_snapshot=False):
+    """按原认证绑定读取模型快照或在原通道短锁内变更选择。"""
     from ..conversation.model_execution_scope import execute_conversation_model_operation
 
     selector = {"channel": scope.channel, "channel_conversation_id": scope.conversation_id,
                 "channel_user_id": scope.user_id}
-    if is_delegated_read_only():
+    if list_snapshot or is_delegated_read_only():
         if operation not in _READ_MODEL_OPERATIONS:
             raise ModelProfileError("受托只读请求不能更改模型设置。")
         result = execute_conversation_model_operation(host, operation, payload, thread_id=thread_id,

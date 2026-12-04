@@ -191,17 +191,106 @@ def test_current_model_renders_in_frozen_welcome_after_selection(tmp_path, width
     from agent_py_agent.cli.chat_parts.tui_view import TuiFrameProvider
 
     runtime = TuiRuntime("render-selection")
-    runtime.publish_session(version="0.3.0", model="old-model", workspace="workspace")
+    runtime.publish_session(version="0.3.0", model="", workspace="workspace")
     mode = TuiTranscriptModeState()
     mode.enter(runtime.store.snapshot())
     params = _app_params(tmp_path, runtime)
+    params.agent.config.model_name = ""
     factory = _make_render_context_factory(params, TuiInteractionState(), mode)
     provider = TuiFrameProvider(runtime.store, factory, transcript_state=mode)
     before = "\n".join("".join(text for _, text in row) for row in provider.frame(width).transcript_lines)
-    assert "old-model" in before
-    runtime.publish_model_selection("qwen-test")
+    assert "待确认" in before and "不可用" not in before
+    assert tui_model_menu._publish_selection(runtime, {
+        "ok": True, "selected": "qwen", "selection_available": False,
+    })
+    unavailable = "\n".join("".join(text for _, text in row) for row in provider.frame(width).transcript_lines)
+    assert "模型不可用" in unavailable and "待确认" not in unavailable
+    assert tui_model_menu._publish_selection(runtime, {
+        "ok": True, "selected": "qwen", "selection_available": True,
+        "profiles": [{"id": "qwen", "model_name": "qwen-test"}],
+    })
     after = "\n".join("".join(text for _, text in row) for row in provider.frame(width).transcript_lines)
-    assert "qwen-test" in after and "old-model" not in after
+    assert "qwen-test" in after and "模型不可用" not in after and "待确认" not in after
+
+
+@pytest.mark.parametrize(("kind", "field", "schema"), [
+    ("context_usage_updated", "context_usage", "model_visible_context_usage.v1"),
+    ("model_metrics_updated", "model_metrics", "model_runtime_metrics.v1"),
+])
+def test_current_turn_telemetry_backfills_welcome_without_overwriting_selection(kind, field, schema):
+    from agent_py_agent.cli.chat_parts.tui_runtime import _consume_gateway_turn_event
+
+    runtime = TuiRuntime("telemetry-model")
+    runtime.publish_session(version="test", model="", workspace="workspace")
+    runtime.publish_conversation_reset("old-thread")
+    old = runtime.begin_turn("old-request")
+    runtime.publish_conversation_reset("current-thread")
+    current = runtime.begin_turn("current-request")
+
+    def message(model, thread):
+        return {"kind": kind, "thread_id": thread,
+                field: {"schema": schema, "model_name": model, "thread_id": thread}}
+
+    _consume_gateway_turn_event(old, message("retired-model", "old-thread"))
+    assert runtime.store.snapshot().selected_model_name == ""
+    _consume_gateway_turn_event(current, message("observed-model", "current-thread"))
+    assert runtime.store.snapshot().selected_model_name == "observed-model"
+    assert not tui_model_menu._publish_selection(runtime, {
+        "ok": True, "selection_scope": "owner_default", "selected": "default", "selection_available": False,
+    })
+    assert runtime.store.snapshot().selected_model_name == "observed-model"
+    runtime.publish_model_selection("selected-model", revision=2)
+    _consume_gateway_turn_event(current, message("observed-model", "current-thread"))
+    assert runtime.store.snapshot().selected_model_name == "selected-model"
+    runtime.publish_conversation_reset("new-thread")
+    assert runtime.publish_model_selection("retired-model", revision=9, thread_id="current-thread") is None
+    assert runtime.publish_model_selection("new-model", revision=1) is not None
+    assert runtime.store.snapshot().selected_model_name == "new-model"
+
+
+@pytest.mark.parametrize(("operation", "bound"), [("select", False), ("select", True), ("set_default", False)])
+def test_menu_selection_requires_thread_and_revision_from_listing(monkeypatch, operation, bound):
+    from agent_py_agent.agent.gateway_parts.session_setting_control import model_selection_payload
+    from agent_py_agent.cli.chat_parts.tui_control_delivery import TuiControlOperationEntry
+
+    row = {"id": "profile", "model_name": "current-model", "model_backend": "test", "api_base": "",
+           "model_context_window_tokens": 1024}
+    listing = {"ok": True, "selection_scope": "thread" if bound else "owner_default", "selected": row["id"],
+               "profiles": [row], **({"thread_id": "thread-current", "selection_revision": 2} if bound else {})}
+    writes = []
+
+    async def request(app, agent, session_id, requested_operation, payload=None):
+        if requested_operation == "list":
+            return listing
+        writes.append((requested_operation, payload))
+        return listing
+
+    async def dialog(*args, **kwargs):
+        return row["id"]
+
+    async def save(app, agent, session_id, runtime, payload):
+        entry = TuiControlOperationEntry("id", "/model profile", "model", model_payload=payload)
+        recovered = TuiControlOperationEntry.from_dict(entry.to_dict())
+        scope = SimpleNamespace(metadata={"model_payload": recovered.model_payload})
+        command = SimpleNamespace(operation="select")
+        writes.append(("select", model_selection_payload(scope, command, row)))
+        legacy = {key: value for key, value in payload.items() if key != "expected_thread_id"}
+        recovered = TuiControlOperationEntry.from_dict({**entry.to_dict(), "model_payload": legacy})
+        assert model_selection_payload(SimpleNamespace(metadata={"model_payload": recovered.model_payload}), command, row) == legacy
+        return listing
+
+    monkeypatch.setattr(tui_model_menu, "_request", request)
+    monkeypatch.setattr(tui_model_menu, "_dialog", dialog)
+    monkeypatch.setattr(tui_model_menu, "save_selection", save)
+    runtime = TuiRuntime("menu-selection")
+    result = asyncio.run(tui_model_menu._select_model(None, None, "menu-selection", runtime, operation=operation))
+    if operation == "set_default":
+        assert writes == [("set_default", {"profile_id": row["id"]})]
+    elif bound:
+        assert writes == [("select", {"profile_id": row["id"], "expected_thread_id": "thread-current",
+                                      "expected_revision": 2})]
+    else:
+        assert not writes and "重新打开" in result
 
 
 def test_auth_escape_cancels_login_without_interrupting_agent(tmp_path, monkeypatch):

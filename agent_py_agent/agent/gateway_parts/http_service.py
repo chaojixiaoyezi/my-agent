@@ -287,7 +287,10 @@ class GatewayHTTPHandler(BaseHTTPRequestHandler):
         budget = (http_lanes.HTTP_STATUS_LANE_DEADLINE_SECONDS
                   if (method, self.path) in http_lanes.HTTP_STATUS_LANE_ROUTES
                   else http_lanes.HTTP_REQUEST_DEADLINE_SECONDS)
-        with gateway_request_deadline_scope(budget, http=True, enqueued_at=http_lanes.http_enqueued_at.get()):
+        with gateway_request_deadline_scope(
+            budget, http=True, enqueued_at=http_lanes.http_enqueued_at.get(),
+        ) as deadline:
+            deadline.post_action_commit_seconds = getattr(self.server, "request_queue_timeout", None)
             self._headers_committed = False
             try:
                 self._dispatch_gateway_route(method)

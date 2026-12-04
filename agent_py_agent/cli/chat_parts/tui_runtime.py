@@ -1698,15 +1698,29 @@ class _TuiBackgroundActivityRuntimeMixin:
 class _TuiSelectionProjectionMixin:
     # LLM: 已确认选择只进显示事件，不能热改在途快照；迟到结果不能覆盖新版本。
     # 函数用途: 刷新欢迎卡模型名，不新增聊天消息或重置会话。
-    def publish_model_selection(self, model: str, *, revision: int | None = None) -> JournalAppendResult | None:
+    def publish_model_selection(self, model: str, *, revision: int | None = None,
+                                thread_id: str = "", bound: bool = True) -> JournalAppendResult | None:
         with self._lock:
-            current = getattr(self, "_selected_model_revision", None)
+            current_thread = _tui_thread_id(self)
+            if thread_id and current_thread and thread_id != current_thread:
+                return None
+            current = self._selected_model_revision
             if current is not None and (revision is None or revision < current):
+                return None
+            if not bound and (self._selected_model_confirmed or self._observed_model_name):
                 return None
             if revision is not None:
                 self._selected_model_revision = revision
+            self._selected_model_confirmed = bound
             return self._publish("session_model_selected", "updated", f"session:{self.session_id}",
                                  {"model": model, "selection_revision": revision})
+
+    def _backfill_model_name(self, model: object) -> None:
+        # 调用方持会话锁并已核对回合归属；遥测只填当前会话缺少的名字。
+        if not isinstance(model, str) or not model or self._selected_model_confirmed or self._observed_model_name:
+            return
+        self._observed_model_name = model
+        self._publish("session_model_selected", "updated", f"session:{self.session_id}", {"model": model})
 
 
 # LLM: 会话初始化与输入接受投影使用同一 store/锁；不新建执行队列或第二本计时账，生命周期由派生 runtime 执行。
@@ -1764,6 +1778,9 @@ class _TuiSessionRuntimeMixin(
         self._permission_coordinator = TuiPermissionCoordinator(self)
         self._background_activity = _TuiBackgroundActivityController(self)
         self.conversation_reset_generation = 0
+        self._selected_model_revision: int | None = None
+        self._selected_model_confirmed = False
+        self._observed_model_name = ""
         self._assistant_reply_first_number = 1
         self._conversation_history_binding = None
 
@@ -1785,6 +1802,9 @@ class _TuiSessionRuntimeMixin(
     def publish_conversation_reset(self, thread_id: str) -> JournalAppendResult:
         with self._lock:
             self.conversation_reset_generation += 1
+            self._selected_model_revision = None
+            self._selected_model_confirmed = False
+            self._observed_model_name = ""
             self._assistant_reply_first_number = 1
             if self._conversation_history_binding is not None:
                 history, history_lock, outputs = self._conversation_history_binding
@@ -2636,6 +2656,7 @@ class TuiTurnEventAdapter:
             incoming_generation = usage.get("compact_generation")
             if type(incoming_generation) is int and incoming_generation < generation:
                 return False
+            self.runtime._backfill_model_name(payload.get("model_name"))
             self.runtime._background_activity._state = replace(state, compact_count=generation,
                 context_usage=dict(payload), thread_id=thread_id)
             self._publish(
@@ -2650,14 +2671,18 @@ class TuiTurnEventAdapter:
             )
         return True
 
-    # LLM: 只发布状态数字，不创建正文块；字段清洗和回放排序交给同一投影协议。
+    # LLM: 统计数字和模型名只用于当前回合显示，字段清洗和回放排序交给同一投影协议。
     # 函数用途: 模型开始、结算和工具解析后刷新统计条，不阻塞输入与滚动。
     def write_model_metrics(self, metrics: Mapping[str, object]) -> bool:
         public = public_model_metrics(metrics)
         if not public:
             return False
-        self._publish("status_updated", "updated", f"status:{self.request_id}", {"model_metrics": public}, request_id=self.request_id)
-        return True
+        with self.runtime._lock:
+            if not self._display_current():
+                return False
+            self.runtime._backfill_model_name(public.get("model_name"))
+            self._publish("status_updated", "updated", f"status:{self.request_id}", {"model_metrics": public}, request_id=self.request_id)
+            return True
 
     # LLM: A mid-turn context compaction becomes one stable, content-free system event. It does
     # not advance durable conversation compact_generation or infer anything from display text.

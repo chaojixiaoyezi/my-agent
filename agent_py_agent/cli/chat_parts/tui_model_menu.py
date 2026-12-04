@@ -125,16 +125,25 @@ def _request_data_sync(agent, session_id: str, operation: str, payload: dict) ->
 # 函数用途: 从脱敏模型列表更新 TUI，整个配置和密钥都不进入显示事件。
 def _publish_selection(runtime, result: dict) -> bool:
     if result.get("ok") is True:
+        bound = result.get("selection_scope") != "owner_default"
+        thread_id = str(result.get("thread_id") or "")
+        revision = result.get("selection_revision")
         if result.get("selection_available") is False:
+            selected = str(result.get("selected") or "")
+            if ((selected == "default" or selected.startswith("shared:"))
+                    and (result.get("inventory_status") or {}).get("shared") == "unavailable"):
+                runtime.set_notice(str(result.get("warning") or "共享模型目录暂不可用。"), duration_seconds=8)
+                return False
             accepted = runtime.publish_model_selection("未配置模型（/model 配置）" if result.get("selected") == "default"
-                                            else "当前模型不可用（/model 重新选择）", revision=result.get("selection_revision"))
+                                            else "当前模型不可用（/model 重新选择）",
+                                            revision=revision, thread_id=thread_id, bound=bound)
             if accepted is None:
                 return False
             runtime.set_notice(str(result.get("warning") or "当前模型不可用，请重新选择。"), duration_seconds=8)
             return True
         row = next((row for row in result["profiles"] if row["id"] == result["selected"]), None)
         if row is not None:
-            if runtime.publish_model_selection(row["model_name"], revision=result.get("selection_revision")) is None:
+            if runtime.publish_model_selection(row["model_name"], revision=revision, thread_id=thread_id, bound=bound) is None:
                 return False
         if result.get("warning"):
             runtime.set_notice(str(result["warning"]), duration_seconds=8)
@@ -230,8 +239,11 @@ async def _select_model(app, agent, session_id: str, runtime, *, operation: str 
         return ""
     payload = {"profile_id": selected}
     if operation == "select":
-        if "selection_revision" in result:
-            payload["expected_revision"] = result["selection_revision"]
+        thread_id, revision = result.get("thread_id"), result.get("selection_revision")
+        if (result.get("selection_scope") != "thread" or not isinstance(thread_id, str) or not thread_id
+                or type(revision) is not int or revision < 0):
+            return "当前会话的模型选择尚未确认，请重新打开模型列表后再选择。"
+        payload.update(expected_thread_id=thread_id, expected_revision=revision)
         result = await save_selection(app, agent, session_id, runtime, payload)
     else:
         result = await _request(app, agent, session_id, operation, payload)
