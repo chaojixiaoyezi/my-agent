@@ -3,25 +3,17 @@
 from __future__ import annotations
 
 import time
-from contextlib import ExitStack, suppress
+from contextlib import ExitStack
 from dataclasses import asdict, replace
 from types import SimpleNamespace
 
 from ..common.json_io import locked_json_path
-from ..common.nofollow_fs import NoFollowPathError, unlink_file_beneath
 from ..conversation.compact_threshold_policy import (
     resolve_thread_compact_policy,
     thread_with_compact_threshold,
 )
 from ..conversation.context_usage import context_usage_from_thread
 from ..conversation.model_metrics import public_model_metrics
-from ..conversation.store_threads import _drop_cached_thread
-from ..conversation.transcript_position_index import (
-    quiesce_transcript_derived,
-    transcript_derived_paths,
-    transcript_derived_stamp,
-)
-from ..gateway_parts.io import update_json_file_atomic
 from ..settings.model_profiles import model_profiles_path, read_model_profiles
 from ..user_space.approval_mode import execute_approval_mode_operation
 from ..user_space.home_layout import home_paths as root_paths
@@ -184,38 +176,10 @@ class ThreadSettingsV2Handlers:
         return {"thread_id": row.thread_id, "compacted": True, "compact_generation": updated.compact_generation,
                 "revision": _effective_revision(updated), "summary_preview": updated.summary[:512]}
 
-    # LLM: canonical线程→goal/claim锁序沿归档合同；删除前重核owner/CAS/活动状态，同锁删除并失效缓存。
-    # 函数用途: 删除空闲线程、消息及两份精确索引，不停止活动回合或递归删除其它资源。
-    def delete_thread(self, params):
-        from .conversations import ConversationDomain
-        row = self._require(params)
-        path = self.store.storage.thread_path(row.thread_id)
-        msg_path = self.store.storage.message_path(row.thread_id)
-        with locked_json_path(msg_path), locked_json_path(path), ExitStack() as locks:
-            row = self._require(params)
-            ConversationDomain(None, None, default_thread=lambda *_: False).check_archive(self.store, row, self.context, locks)
-            locks.enter_context(quiesce_transcript_derived(msg_path))
-            positions, database, *sqlite_sidecars = transcript_derived_paths(msg_path)
-            unlink_positions = not positions.is_symlink() and transcript_derived_stamp(positions) is not None
-            for member in (database, *sqlite_sidecars):
-                unlink_file_beneath(self.store.storage.root, member.relative_to(self.store.storage.root).parts)
-            with suppress(NoFollowPathError):
-                if unlink_positions:
-                    unlink_file_beneath(self.store.storage.root, positions.relative_to(self.store.storage.root).parts)
-            unlink_file_beneath(self.store.storage.root, path.relative_to(self.store.storage.root).parts)
-            _drop_cached_thread(path)
-            if msg_path.exists():
-                from ..conversation.message_selection import _POSITION_CACHE, _POSITION_CACHE_LOCK
-                stat = msg_path.stat()
-                unlink_file_beneath(self.store.storage.root, msg_path.relative_to(self.store.storage.root).parts)
-                # 当前消息缓存按设备/inode建索引，没有按路径失效函数；只丢弃这份源的投影。
-                with _POSITION_CACHE_LOCK:
-                    _POSITION_CACHE.pop((stat.st_dev, stat.st_ino), None)
-            for index in (self.store.storage.bindings_path, self.store.storage.user_latest_path):
-                if index.exists():
-                    update_json_file_atomic(index, lambda data: {k: v for k, v in data.items() if v != row.thread_id}
-                                            if isinstance(data, dict) else {})
-        return {"thread_id": row.thread_id, "deleted": True}
+    def delete_thread(self, params, *, operation_id=None, commit=None):
+        from .thread_deletion import delete_thread
+
+        return delete_thread(self, params, operation_id=operation_id, commit=commit)
 
     # LLM: 原分叉服务复制消息与类型化模型；只拷贝偏好，不复制源安装来源、回执或活动任务。
     # 函数用途: 接受两个消息边界别名并保留权限、推理及能力包偏好。

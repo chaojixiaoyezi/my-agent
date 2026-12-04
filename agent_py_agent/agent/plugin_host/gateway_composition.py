@@ -270,7 +270,7 @@ class GatewayPortalDomain:
         context = read_context(authorized)
         action, payload = authorized.call.action, thaw(authorized.call.payload)
         store = self.resources.store_for(context)
-        if "thread_id" in payload:
+        if "thread_id" in payload and action != "conversations.threads.delete":
             self.conversation.require_thread(store, payload["thread_id"], authorized, context)
         if action == "user_space.identity.resolve":
             creds = getattr(self.resources, "identity_credentials", None) or getattr(
@@ -279,27 +279,36 @@ class GatewayPortalDomain:
         target = portal_target(action)
         if target is None:
             raise HostAPIError("HOST_NOT_READY", 503)
+        if action == "conversations.threads.delete":
+            from .thread_deletion import run_gateway_thread_delete
+
+            return run_gateway_thread_delete(self, authorized, context, lambda operation_id, commit:
+                self._call_target(authorized, target, context, payload, delete_options={
+                    "operation_id": operation_id, "commit": commit}))
         if action_spec(action).requires_idempotency or authorized.call.idempotency_key is not None:
             return portal_write_once(self, authorized, lambda: self._call_target(authorized, target, context, payload))
         return self._call_target(authorized, target, context, payload)
 
     # LLM: 精确适配W4/W5；handler返回后的撤权按真实副作用标committed，不能让原回执误删成not_started。
     # 函数用途: 适配兄弟函数的明确参数协议并返回统一结果。
-    def _call_target(self, authorized, target, context, payload):
+    def _call_target(self, authorized, target, context, payload, *, delete_options=None):
         from .composition import _observed_outcome
         from .contracts import DomainResult
         from .conversations import read_context
 
         read_context(authorized)
         if isinstance(target, tuple):
-            result = self._call_class(authorized, target, context, payload)
+            result = self._call_class(authorized, target, context, payload, delete_options=delete_options)
         else:
             result = self._call_function(authorized, target, context, payload)
         try:
             read_context(authorized)
         except HostAPIError as error:
             raise HostAPIError(error.code, error.status, _observed_outcome(authorized.call.action)) from None
-        return result if isinstance(result, DomainResult) else DomainResult(200, result)
+        if isinstance(result, DomainResult):
+            return result
+        status = 202 if delete_options is not None and result.get("cleanup_pending") else 200
+        return DomainResult(status, result)
 
     # LLM: 只交付当前Owner原有Agent，不创建或借main/control-plane执行器；显式owner_id冲突亦拒绝。
     # 函数用途: 为compact和子代理处理器提供准确Owner的可选运行时。
@@ -313,7 +322,7 @@ class GatewayPortalDomain:
 
     # LLM: 类构造只在鲜活授权内发生；冷管理仅传部署压缩配置，不借main执行器，HomePaths按Owner重建且不缓存实例。
     # 函数用途: 调用W4线程和模型类式后端的单params方法。
-    def _call_class(self, authorized, target, context, payload):
+    def _call_class(self, authorized, target, context, payload, *, delete_options=None):
         from inspect import signature
 
         from ..user_space.home_layout import home_paths as root_paths
@@ -327,7 +336,9 @@ class GatewayPortalDomain:
                                     **options)
         else:
             handler = handler_class(home_paths_with_owner(root_paths(context.owner_home.root), context.owner_home))
-        return getattr(handler, method)(dict(payload))
+        invoke = getattr(handler, method)
+        options = _portal_keywords(signature(invoke), delete_options) if delete_options is not None else {}
+        return invoke(dict(payload), **options)
 
     # LLM: W4三位置参数和W5两位置参数先bind；文本上传归一化为data_base64；内置列表总候选store再过滤。
     # 函数用途: 在调用之前选择唯一签名，避免TypeError重试产生重复副作用。
