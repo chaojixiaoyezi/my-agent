@@ -14,27 +14,18 @@ from ..business_spaces import (
     v13_w12_telemetry as telemetry,
 )
 from ..plugin_host.schemas import closed, text
-from .business_api_v13_contracts import V13Action
-
-
-# LLM: ready只看当前宿主开关，不创建目录或把可用性当授权；读写仍走W0实时末核。
-# 函数用途: 宣告本地集合动作是否具备基础服务。
-def _store_ready(call):
-    return bool(getattr(call.services.host.config, 'business_spaces_enabled', False))
+from .business_api_v13_contracts import (
+    V13Action,
+    business_store_ready,
+    store_jobs_ready,
+    v13_page_schema,
+)
 
 
 # LLM: 成本必须有冻结usage读口，缺源不制造零消耗；此处不发查询或建状态。
 # 函数用途: 检查成本查询所需的原生来源。
 def _usage_ready(call):
-    return _store_ready(call) and call.services.ready('usage.get')
-
-
-# LLM: 异步执行复用W0的原任务端口条件；就绪检查不会派发模型工作。
-# 函数用途: 检查规则转换的后台执行和任务观察入口。
-def _jobs_ready(call):
-    return (_store_ready(call)
-            and callable(getattr(call.services.background, 'execute', None))
-            and call.services.ready('tasks.get'))
+    return business_store_ready(call) and call.services.ready('usage.get')
 
 
 V13_DEFS = {
@@ -328,8 +319,7 @@ V13_ACTIONS = (
             }
         ),
         handler=telemetry.funnel,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='telemetry.pipeline.health',
@@ -350,8 +340,7 @@ V13_ACTIONS = (
             }
         ),
         handler=telemetry.pipeline_health,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='telemetry.dead_letters.list',
@@ -381,8 +370,7 @@ V13_ACTIONS = (
             }
         ),
         handler=telemetry.dead_letters,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='metrics.dashboard',
@@ -404,8 +392,7 @@ V13_ACTIONS = (
             }
         ),
         handler=metrics.dashboard,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='metrics.alerts_trend',
@@ -428,8 +415,7 @@ V13_ACTIONS = (
             }
         ),
         handler=metrics.alerts_trend,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='metrics.soc',
@@ -472,8 +458,7 @@ V13_ACTIONS = (
             }
         ),
         handler=metrics.soc_metrics,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
         aliases=('telemetry.soc_metrics.get',),
     ),
     V13Action(
@@ -504,8 +489,7 @@ V13_ACTIONS = (
             }
         ),
         handler=metrics.alert_stats,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='insights.soc',
@@ -525,8 +509,7 @@ V13_ACTIONS = (
             }
         ),
         handler=metrics.insights,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='costs.dashboard',
@@ -560,7 +543,6 @@ V13_ACTIONS = (
         ),
         handler=metrics.costs_dashboard,
         ready=_usage_ready,
-        idempotency_required=False,
     ),
     V13Action(
         name='costs.investigations_aggregate',
@@ -591,7 +573,6 @@ V13_ACTIONS = (
         ),
         handler=metrics.costs_investigations,
         ready=_usage_ready,
-        idempotency_required=False,
     ),
     V13Action(
         name='oncall.list',
@@ -607,8 +588,7 @@ V13_ACTIONS = (
             }
         ),
         handler=oncall_push.oncall_list,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='oncall.me.get',
@@ -616,8 +596,7 @@ V13_ACTIONS = (
         params_schema=closed({}),
         result_schema=closed({"entry": {"$ref": "#/$defs/V13OnCallEntry"}}),
         handler=oncall_push.oncall_me_get,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='oncall.me.set',
@@ -634,7 +613,7 @@ V13_ACTIONS = (
             {"entry": {"$ref": "#/$defs/V13OnCallEntry"}, "revision": {"type": "integer", "minimum": 0}}
         ),
         handler=oncall_push.oncall_me_set,
-        ready=_store_ready,
+        ready=business_store_ready,
         idempotency_required=True,
     ),
     V13Action(
@@ -650,7 +629,7 @@ V13_ACTIONS = (
             }
         ),
         handler=oncall_push.vapid_configure,
-        ready=_store_ready,
+        ready=business_store_ready,
         admin=True,
         idempotency_required=True,
     ),
@@ -667,7 +646,6 @@ V13_ACTIONS = (
         ),
         handler=oncall_push.public_key,
         ready=oncall_push.vapid_ready,
-        idempotency_required=False,
     ),
     V13Action(
         name='push.subscribe',
@@ -702,7 +680,7 @@ V13_ACTIONS = (
         ),
         result_schema=closed({"removed": {"type": "boolean"}}),
         handler=oncall_push.unsubscribe,
-        ready=_store_ready,
+        ready=business_store_ready,
         idempotency_required=True,
     ),
     V13Action(
@@ -741,7 +719,7 @@ V13_ACTIONS = (
             }
         ),
         handler=oncall_push.ticket_mint,
-        ready=_store_ready,
+        ready=business_store_ready,
         idempotency_required=True,
     ),
     V13Action(
@@ -764,7 +742,7 @@ V13_ACTIONS = (
             }
         ),
         handler=oncall_push.ticket_verify,
-        ready=_store_ready,
+        ready=business_store_ready,
         idempotency_required=True,
     ),
     V13Action(
@@ -783,8 +761,7 @@ V13_ACTIONS = (
             }
         ),
         handler=oncall_push.realtime_health,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='shifts.schedule.get',
@@ -808,8 +785,7 @@ V13_ACTIONS = (
             }
         ),
         handler=shifts_analytics.schedule_get,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='shifts.schedule.set',
@@ -822,7 +798,7 @@ V13_ACTIONS = (
         ),
         result_schema=closed({"schedule": {"$ref": "#/$defs/V13ShiftSchedule"}}),
         handler=shifts_analytics.schedule_set,
-        ready=_store_ready,
+        ready=business_store_ready,
         admin=True,
         idempotency_required=True,
         expected_revision_required=True,
@@ -838,16 +814,9 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13Handoff"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13Handoff', 100),
         handler=shifts_analytics.handoffs_list,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='shifts.handoffs.create',
@@ -863,7 +832,7 @@ V13_ACTIONS = (
          'additionalProperties': False},
         result_schema=closed({"handoff": {"$ref": "#/$defs/V13Handoff"}}),
         handler=shifts_analytics.handoffs_create,
-        ready=_store_ready,
+        ready=business_store_ready,
         idempotency_required=True,
     ),
     V13Action(
@@ -889,8 +858,7 @@ V13_ACTIONS = (
             }
         ),
         handler=shifts_analytics.team_analytics,
-        ready=_store_ready,
-        idempotency_required=False,
+        ready=business_store_ready,
     ),
     V13Action(
         name='tools.rule_translate',
@@ -913,7 +881,7 @@ V13_ACTIONS = (
             }
         ),
         handler=shifts_analytics.rule_translate,
-        ready=_jobs_ready,
+        ready=store_jobs_ready,
         idempotency_required=True,
     ),
 )

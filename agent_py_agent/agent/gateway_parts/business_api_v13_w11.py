@@ -3,7 +3,7 @@ from functools import partial
 from importlib import import_module
 
 from ..plugin_host.schemas import closed, text
-from .business_api_v13_contracts import V13Action
+from .business_api_v13_contracts import V13Action, v13_artifact_ref_schema, v13_page_schema
 
 
 # LLM: 按静态合同定位处理函数；只在实际调用时导入分片领域模块。
@@ -52,16 +52,7 @@ V13_DEFS = {
             },
         }
     ),
-    "V13ArtifactRef": closed(
-        {
-            "artifact_id": {"$ref": "#/$defs/Id"},
-            "version_ref": {"$ref": "#/$defs/Id"},
-            "name": text(256, minimum=1),
-            "mime_type": text(128, minimum=1),
-            "size_bytes": {"type": "integer", "minimum": 0},
-            "content_sha256": text(64, minimum=1),
-        }
-    ),
+    "V13ArtifactRef": v13_artifact_ref_schema(),
     "V13AutonomyGrant": closed(
         {
             "grant_id": {"$ref": "#/$defs/Id"},
@@ -574,13 +565,7 @@ _ACTION_CONTRACTS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13SkillView"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13SkillView', 100),
         idempotency_required=False,
         handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::list_skills(call) -> dict',
     ),
@@ -698,17 +683,7 @@ _ACTION_CONTRACTS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {
-                    "type": "array",
-                    "items": {"$ref": "#/$defs/V13LearningCandidate"},
-                    "maxItems": 100,
-                },
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13LearningCandidate', 100),
         idempotency_required=False,
         handler='agent_py_agent/agent/business_spaces/v13_w11_skills_learning.py::candidates_list(call) -> '
                    'dict',
@@ -770,13 +745,7 @@ _ACTION_CONTRACTS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13Conversation"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
+        result_schema=v13_page_schema('V13Conversation', 100),
         idempotency_required=False,
         handler='agent_py_agent/agent/business_spaces/v13_w11_conversations.py::list_conversations(call) -> '
                    'dict',

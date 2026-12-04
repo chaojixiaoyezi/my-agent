@@ -47,3 +47,33 @@ def closed_with_required(properties: dict, required: list[str]) -> dict:
 
 def v13_identifier_schema() -> dict:
     return text(128, minimum=1, pattern=r'^[A-Za-z0-9][A-Za-z0-9._:-]{0,127}$')
+
+
+def v13_page_schema(item_definition: str, max_items: int) -> dict:
+    """构造带覆盖说明的游标结果，每个动作持有独立的 schema。"""
+    return closed({
+        'items': {'type': 'array', 'items': {'$ref': f'#/$defs/{item_definition}'}, 'maxItems': max_items},
+        'next_cursor': {'anyOf': [{'$ref': '#/$defs/Cursor'}, {'type': 'null'}]},
+        'coverage': {'$ref': '#/$defs/Coverage'},
+    })
+
+
+def v13_artifact_ref_schema() -> dict:
+    return closed({
+        'artifact_id': {'$ref': '#/$defs/Id'},
+        'version_ref': {'$ref': '#/$defs/Id'},
+        'name': text(256, minimum=1),
+        'mime_type': text(128, minimum=1),
+        'size_bytes': {'type': 'integer', 'minimum': 0},
+        'content_sha256': text(64, minimum=1),
+    })
+
+
+def business_store_ready(call: V13Call) -> bool:
+    return bool(getattr(call.services.host.config, 'business_spaces_enabled', False))
+
+
+def store_jobs_ready(call: V13Call) -> bool:
+    return (business_store_ready(call)
+            and callable(getattr(call.services.background, 'execute', None))
+            and call.services.ready('tasks.get'))

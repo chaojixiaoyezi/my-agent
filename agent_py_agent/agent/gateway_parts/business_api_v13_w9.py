@@ -7,19 +7,18 @@ from ..business_spaces import v13_w9_datasources as datasources
 from ..business_spaces import v13_w9_hunting as hunting
 from ..business_spaces import v13_w9_inbox_oauth as inbox
 from ..plugin_host.schemas import closed, text
-from .business_api_v13_contracts import V13Action
-
-
-# LLM: 读取就绪事实不取任何令牌、连接或写权限。
-# 函数用途: 判断 owner 业务存储是否已开启。
-def _store_ready(call):
-    return bool(getattr(call.services.host.config, "business_spaces_enabled", False))
+from .business_api_v13_contracts import (
+    V13Action,
+    business_store_ready,
+    v13_artifact_ref_schema,
+    v13_page_schema,
+)
 
 
 # LLM: provider 仅从宿主绑定取得；未绑定不发布对应动作。
 # 函数用途: 判断已声明的外部适配器是否可用。
 def _provider_ready(call, name):
-    return _store_ready(call) and getattr(call.services.host, "business_v13_providers", {}).get(name) is not None
+    return business_store_ready(call) and getattr(call.services.host, "business_v13_providers", {}).get(name) is not None
 
 
 # LLM: 只读解析器不会发 HTTP。
@@ -66,16 +65,7 @@ V13_DEFS = {
             ),
         }
     ),
-    "V13ArtifactRef": closed(
-        {
-            "artifact_id": {"$ref": "#/$defs/Id"},
-            "version_ref": {"$ref": "#/$defs/Id"},
-            "name": text(256, minimum=1),
-            "mime_type": text(128, minimum=1),
-            "size_bytes": {"type": "integer", "minimum": 0},
-            "content_sha256": text(64, minimum=1),
-        }
-    ),
+    "V13ArtifactRef": v13_artifact_ref_schema(),
     "V13CanaryMarker": closed(
         {
             "token_id": {"$ref": "#/$defs/Id"},
@@ -342,15 +332,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13DatasourceView"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=datasources.list_datasources, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        result_schema=v13_page_schema('V13DatasourceView', 100),
+        handler=datasources.list_datasources, ready=business_store_ready,
     ),
     V13Action(
         name='datasources.create',
@@ -370,8 +353,8 @@ V13_ACTIONS = (
  'required': ['datasource_id', 'name', 'kind'],
  'additionalProperties': False},
         result_schema=closed({"datasource": {"$ref": "#/$defs/V13DatasourceView"}}),
-        handler=datasources.create_datasource, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=datasources.create_datasource, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='datasources.update',
@@ -387,7 +370,7 @@ V13_ACTIONS = (
             },
         ),
         result_schema=closed({"datasource": {"$ref": "#/$defs/V13DatasourceView"}}),
-        handler=datasources.update_datasource, ready=_store_ready, admin=False,
+        handler=datasources.update_datasource, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
     V13Action(
@@ -401,7 +384,7 @@ V13_ACTIONS = (
                 "mode": {"const": "tombstone"},
             }
         ),
-        handler=datasources.delete_datasource, ready=_store_ready, admin=False,
+        handler=datasources.delete_datasource, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
     V13Action(
@@ -420,8 +403,8 @@ V13_ACTIONS = (
                 "tested_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        handler=datasources.test_datasource, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=datasources.test_datasource, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='datasources.fleet_health',
@@ -436,8 +419,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=datasources.fleet_health, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=datasources.fleet_health, ready=business_store_ready,
     ),
     V13Action(
         name='datasources.query',
@@ -456,8 +438,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=datasources.query, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=datasources.query, ready=business_store_ready,
     ),
     V13Action(
         name='inbox.templates.list',
@@ -469,8 +450,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=inbox.list_templates, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=inbox.list_templates, ready=business_store_ready,
     ),
     V13Action(
         name='inbox.tokens.list',
@@ -489,8 +469,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=inbox.list_tokens, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=inbox.list_tokens, ready=business_store_ready,
     ),
     V13Action(
         name='inbox.tokens.mint',
@@ -514,8 +493,8 @@ V13_ACTIONS = (
                 "signing": {"$ref": "#/$defs/V13PushSigning"},
             }
         ),
-        handler=inbox.mint_token, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.mint_token, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='inbox.tokens.rotate',
@@ -531,24 +510,23 @@ V13_ACTIONS = (
                 "signing": {"$ref": "#/$defs/V13PushSigning"},
             }
         ),
-        handler=inbox.rotate_token, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.rotate_token, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='inbox.tokens.revoke',
         effect='config',
         params_schema=closed({"fingerprint": text(16, minimum=1)}),
         result_schema=closed({"token": {"$ref": "#/$defs/V13InboxToken"}}),
-        handler=inbox.revoke_token, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.revoke_token, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='oauth.app.get',
         effect='read',
         params_schema=closed({"connector_type": {"type": "string", "pattern": "^[a-z][a-z0-9_]{0,31}$"}}),
         result_schema=closed({"app": {"$ref": "#/$defs/V13OAuthApp"}}),
-        handler=inbox.get_oauth_app, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=inbox.get_oauth_app, ready=business_store_ready,
     ),
     V13Action(
         name='oauth.app.upsert',
@@ -566,8 +544,8 @@ V13_ACTIONS = (
  'required': ['connector_type', 'client_id', 'authorize_url', 'token_url', 'redirect_uri'],
  'additionalProperties': False},
         result_schema=closed({"app": {"$ref": "#/$defs/V13OAuthApp"}}),
-        handler=inbox.upsert_oauth_app, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.upsert_oauth_app, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='oauth.app.delete',
@@ -579,8 +557,8 @@ V13_ACTIONS = (
                 "deleted": {"type": "boolean"},
             }
         ),
-        handler=inbox.delete_oauth_app, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.delete_oauth_app, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='oauth.start',
@@ -598,8 +576,8 @@ V13_ACTIONS = (
                 "expires_at": {"$ref": "#/$defs/Timestamp"},
             }
         ),
-        handler=inbox.oauth_start, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.oauth_start, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='oauth.complete',
@@ -612,8 +590,8 @@ V13_ACTIONS = (
                 "credential_ref": {"anyOf": [text(256, minimum=1), {"type": "null"}]},
             }
         ),
-        handler=inbox.oauth_complete, ready=_oauth_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.oauth_complete, ready=_oauth_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='datasources.refresh_push_token',
@@ -629,8 +607,8 @@ V13_ACTIONS = (
                 "signing": {"$ref": "#/$defs/V13PushSigning"},
             }
         ),
-        handler=inbox.refresh_push_token, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=inbox.refresh_push_token, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='ai_assets.list',
@@ -647,15 +625,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13AiAsset"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=assets.list_assets, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        result_schema=v13_page_schema('V13AiAsset', 100),
+        handler=assets.list_assets, ready=business_store_ready,
     ),
     V13Action(
         name='ai_assets.sanction',
@@ -664,8 +635,8 @@ V13_ACTIONS = (
             {"asset_id": {"$ref": "#/$defs/Id"}, "sanctioned": {"type": "boolean"}}, {"reason": text(2000)}
         ),
         result_schema=closed({"asset": {"$ref": "#/$defs/V13AiAsset"}}),
-        handler=assets.sanction, ready=_store_ready, admin=True,
-        idempotency_required=True, expected_revision_required=False,
+        handler=assets.sanction, ready=business_store_ready, admin=True,
+        idempotency_required=True,
     ),
     V13Action(
         name='lake.schema',
@@ -684,8 +655,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=hunting.lake_schema, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=hunting.lake_schema, ready=business_store_ready,
     ),
     V13Action(
         name='lake.sql',
@@ -704,8 +674,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=hunting.lake_sql, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=hunting.lake_sql, ready=business_store_ready,
     ),
     V13Action(
         name='nl_query.translate',
@@ -726,8 +695,8 @@ V13_ACTIONS = (
                 "task_id": {"$ref": "#/$defs/Id"},
             }
         ),
-        handler=hunting.translate, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=hunting.translate, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='hunts.search',
@@ -755,8 +724,8 @@ V13_ACTIONS = (
                 "task_id": {"$ref": "#/$defs/Id"},
             }
         ),
-        handler=hunting.search, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=hunting.search, ready=business_store_ready,
+        idempotency_required=True,
         aliases=('soc.hunt.search',),
     ),
     V13Action(
@@ -770,15 +739,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13SavedHunt"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=hunting.list_saved, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        result_schema=v13_page_schema('V13SavedHunt', 100),
+        handler=hunting.list_saved, ready=business_store_ready,
         aliases=('soc.hunt.saved.list',),
     ),
     V13Action(
@@ -786,8 +748,7 @@ V13_ACTIONS = (
         effect='read',
         params_schema=closed({"hunt_id": {"$ref": "#/$defs/Id"}}),
         result_schema=closed({"hunt": {"$ref": "#/$defs/V13SavedHunt"}}),
-        handler=hunting.get_saved, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=hunting.get_saved, ready=business_store_ready,
     ),
     V13Action(
         name='hunts.saved.create',
@@ -802,8 +763,8 @@ V13_ACTIONS = (
  'required': ['name', 'query'],
  'additionalProperties': False},
         result_schema=closed({"hunt": {"$ref": "#/$defs/V13SavedHunt"}}),
-        handler=hunting.create_saved, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=hunting.create_saved, ready=business_store_ready,
+        idempotency_required=True,
         aliases=('soc.hunt.saved.create',),
     ),
     V13Action(
@@ -811,7 +772,7 @@ V13_ACTIONS = (
         effect='config',
         params_schema=closed({"hunt_id": {"$ref": "#/$defs/Id"}}),
         result_schema=closed({"hunt_id": {"$ref": "#/$defs/Id"}, "deleted": {"type": "boolean"}}),
-        handler=hunting.delete_saved, ready=_store_ready, admin=False,
+        handler=hunting.delete_saved, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
     V13Action(
@@ -828,8 +789,8 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=hunting.run_saved, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=hunting.run_saved, ready=business_store_ready,
+        idempotency_required=True,
         aliases=('soc.hunt.saved.run',),
     ),
     V13Action(
@@ -855,8 +816,7 @@ V13_ACTIONS = (
                 "configured": {"type": "boolean"},
             }
         ),
-        handler=hunting.get_retro_settings, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=hunting.get_retro_settings, ready=business_store_ready,
     ),
     V13Action(
         name='retro_hunts.settings.set',
@@ -892,7 +852,7 @@ V13_ACTIONS = (
                 "configured": {"type": "boolean"},
             }
         ),
-        handler=hunting.set_retro_settings, ready=_store_ready, admin=False,
+        handler=hunting.set_retro_settings, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
     V13Action(
@@ -909,15 +869,8 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13FimEvent"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=markers.fim_events, ready=_fim_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        result_schema=v13_page_schema('V13FimEvent', 100),
+        handler=markers.fim_events, ready=_fim_ready,
     ),
     V13Action(
         name='fim.summary.get',
@@ -937,8 +890,7 @@ V13_ACTIONS = (
                 "coverage": {"$ref": "#/$defs/Coverage"},
             }
         ),
-        handler=markers.fim_summary, ready=_fim_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        handler=markers.fim_summary, ready=_fim_ready,
     ),
     V13Action(
         name='honeytokens.create',
@@ -952,8 +904,8 @@ V13_ACTIONS = (
  'required': ['kind', 'label'],
  'additionalProperties': False},
         result_schema=closed({"marker": {"$ref": "#/$defs/V13CanaryMarker"}, "secret": text(512, minimum=1)}),
-        handler=markers.create_marker, ready=_store_ready, admin=False,
-        idempotency_required=True, expected_revision_required=False,
+        handler=markers.create_marker, ready=business_store_ready,
+        idempotency_required=True,
     ),
     V13Action(
         name='honeytokens.triggers.list',
@@ -965,22 +917,15 @@ V13_ACTIONS = (
                 "cursor": {"$ref": "#/$defs/Cursor"},
             },
         ),
-        result_schema=closed(
-            {
-                "items": {"type": "array", "items": {"$ref": "#/$defs/V13MarkerTrigger"}, "maxItems": 100},
-                "next_cursor": {"anyOf": [{"$ref": "#/$defs/Cursor"}, {"type": "null"}]},
-                "coverage": {"$ref": "#/$defs/Coverage"},
-            }
-        ),
-        handler=markers.list_triggers, ready=_store_ready, admin=False,
-        idempotency_required=False, expected_revision_required=False,
+        result_schema=v13_page_schema('V13MarkerTrigger', 100),
+        handler=markers.list_triggers, ready=business_store_ready,
     ),
     V13Action(
         name='honeytokens.revoke',
         effect='control',
         params_schema=closed({"token_id": {"$ref": "#/$defs/Id"}}),
         result_schema=closed({"marker": {"$ref": "#/$defs/V13CanaryMarker"}}),
-        handler=markers.revoke_marker, ready=_store_ready, admin=False,
+        handler=markers.revoke_marker, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
     V13Action(
@@ -988,7 +933,7 @@ V13_ACTIONS = (
         effect='config',
         params_schema=closed({"token_id": {"$ref": "#/$defs/Id"}}),
         result_schema=closed({"token_id": {"$ref": "#/$defs/Id"}, "deleted": {"type": "boolean"}}),
-        handler=markers.delete_marker, ready=_store_ready, admin=False,
+        handler=markers.delete_marker, ready=business_store_ready,
         idempotency_required=True, expected_revision_required=True,
     ),
 )
