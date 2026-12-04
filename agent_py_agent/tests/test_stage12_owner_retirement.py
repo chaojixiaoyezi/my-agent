@@ -389,3 +389,67 @@ def test_retirement_run_cursor_seeks_past_duplicate_group_without_prefix_replay(
     assert [tuple(row[:3]) for row in page] == [
         ("same", "first", 4096), ("same", "second", 4097), ("then", "first", 4098),
     ]
+
+
+@pytest.mark.parametrize("parts", [("local", "main"), ("providers", "feishu", "users", "owner")])
+def test_retirement_resumes_181_node_terminal_tree_with_same_generation(tmp_path, parts):
+    home = tmp_path.joinpath("owners", *parts)
+    home.mkdir(parents=True)
+    database = home / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    task = repo.create_task_run(task_id="legacy-task")
+    root = repo.create_agent_run(task_run_id=task["task_run_id"], role="main", run_id="legacy-root")
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE agent_runs SET status='done' WHERE agent_run_id=?", (root["agent_run_id"],))
+        conn.execute("""WITH RECURSIVE nodes(i) AS (SELECT 1 UNION ALL SELECT i+1 FROM nodes WHERE i<180)
+                        INSERT INTO agent_runs(agent_run_id,task_run_id,parent_agent_run_id,role,status,created_at,updated_at)
+                        SELECT printf('legacy-child-%d',i),?,?,'worker','done',1,1 FROM nodes""",
+                     (task["task_run_id"], root["agent_run_id"]))
+
+    def observe():
+        return owner_wake_discovery.owner_retirement_readiness(home, deadline=time.monotonic() + 2)
+
+    key = (owner_wake_discovery.threading.get_ident(), str(home))
+    states = owner_wake_discovery.OwnerRetirementState
+    assert observe() is states.UNKNOWN
+    before = owner_wake_discovery._RETIREMENT_RUNTIME_PAGES[key]
+    assert before.tree.node_cursor == owner_wake_discovery.STORAGE_LANE_SLICE_ENTRIES
+
+    # 已核验的早期节点被新代次激活，旧游标不得跳过它。
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE agent_runs SET status='created' WHERE agent_run_id='legacy-child-1'")
+    assert observe() is states.UNKNOWN
+    assert owner_wake_discovery._RETIREMENT_RUNTIME_PAGES[key] is not before
+    assert observe() is states.UNKNOWN
+
+    # 一个后到的活跃节点同样阻止全树结案。待明确转终态后才签完整证明。
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE agent_runs SET status='done' WHERE agent_run_id='legacy-child-1'")
+    assert observe() is states.UNKNOWN
+    child = repo.create_agent_run(task_run_id=task["task_run_id"], role="worker", run_id="late-child",
+                                  parent_agent_run_id=root["agent_run_id"])
+    assert observe() is states.UNKNOWN
+    assert observe() is states.UNKNOWN
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE agent_runs SET status='done' WHERE agent_run_id=?", (child["agent_run_id"],))
+    assert observe() is states.UNKNOWN
+    assert observe() is states.SETTLED
+    with closing(sqlite3.connect(database)) as conn:
+        assert conn.execute("SELECT closed_at FROM task_runs").fetchone() == (0,)
+
+
+def test_retirement_terminal_tree_rejects_detached_cycle(tmp_path):
+    database = tmp_path / "runtime.db"
+    repo = owner_wake_discovery.RuntimeRepository(database)
+    task = repo.create_task_run(task_id="legacy-cycle")
+    root = repo.create_agent_run(task_run_id=task["task_run_id"], role="main", run_id="root")
+    left = repo.create_agent_run(task_run_id=task["task_run_id"], role="worker", run_id="left",
+                                 parent_agent_run_id=root["agent_run_id"])
+    right = repo.create_agent_run(task_run_id=task["task_run_id"], role="worker", run_id="right",
+                                  parent_agent_run_id=left["agent_run_id"])
+    with closing(sqlite3.connect(database)) as conn, conn:
+        conn.execute("UPDATE agent_runs SET status='done'")
+        conn.execute("UPDATE agent_runs SET parent_agent_run_id=? WHERE agent_run_id=?",
+                     (right["agent_run_id"], left["agent_run_id"]))
+    assert (owner_wake_discovery.owner_retirement_readiness(tmp_path, deadline=time.monotonic() + 2)
+            is owner_wake_discovery.OwnerRetirementState.UNKNOWN)

@@ -984,20 +984,74 @@ _RETIREMENT_RUNTIME_PAGES: OrderedDict = OrderedDict()
 _RETIREMENT_RUNTIME_PAGES_LOCK = threading.Lock()
 
 
-def _retirement_runtime_tree_settled(conn, task_run_id, agents):
-    if not agents or any(agent["status"] not in AGENT_RUN_TERMINAL_STATUSES for agent in agents):
+def _retirement_terminal_tree_node(conn, agent):
+    run_id = agent["agent_run_id"]
+    attempt_id = agent["current_attempt_id"]
+    if (not isinstance(run_id, str) or not run_id or not isinstance(agent["parent_agent_run_id"], str)
+            or not isinstance(attempt_id, str) or agent["status"] not in AGENT_RUN_TERMINAL_STATUSES):
         return False
-    for agent in agents:
-        run_id = agent["agent_run_id"]
-        if agent["current_attempt_id"] and (
-            agent["attempt_run_id"] != run_id
-            or agent["attempt_generation"] != agent["current_attempt_generation"]
-            or agent["attempt_status"] not in _QUIESCENT_ATTEMPT_STATUSES
-        ):
-            return False
-        if conn.execute("SELECT 1 FROM resource_locks WHERE canonical_scope=?", (exec_lock_scope(run_id),)).fetchone():
-            return False
-    return _preview_task_run_agent_tree(conn, task_run_id, agents)["eligible"]
+    if attempt_id and (
+        agent["attempt_run_id"] != run_id
+        or agent["attempt_generation"] != agent["current_attempt_generation"]
+        or agent["attempt_status"] not in _QUIESCENT_ATTEMPT_STATUSES
+    ):
+        return False
+    return conn.execute(
+        "SELECT 1 FROM resource_locks WHERE canonical_scope=?", (exec_lock_scope(run_id),),
+    ).fetchone() is None
+
+
+@dataclass
+class _RetirementTreeProgress:
+    task_run_id: str
+    node_cursor: int | None = None
+    root: sqlite3.Row | None = None
+    nodes_complete: bool = False
+
+
+def _retirement_runtime_tree_page(conn, read, tree, created_at, now):
+    if not tree.nodes_complete:
+        remaining = read.entries
+        cursor = tree.node_cursor
+        after = " AND ar.rowid>?" if cursor is not None else ""
+        # 额外一项只定位下一片。首片至少需探测两项，才能证明空尝试节点真是单根。
+        limit = remaining + 1
+        agents = conn.execute(
+            "SELECT ar.rowid AS node_rowid, parent.rowid AS parent_rowid, "
+            "ar.agent_run_id, ar.status, ar.status AS run_status, ar.current_attempt_id, "
+            "ar.current_attempt_generation, ar.parent_agent_run_id, ar.role, ar.created_at, "
+            "aa.status AS attempt_status, aa.agent_run_id AS attempt_run_id, aa.attempt_generation "
+            "FROM agent_runs ar INDEXED BY idx_agent_runs_task_run "
+            "LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
+            "LEFT JOIN agent_runs parent ON parent.agent_run_id=ar.parent_agent_run_id "
+            "AND parent.task_run_id=ar.task_run_id "
+            f"WHERE ar.task_run_id=?{after} ORDER BY ar.rowid LIMIT ?",
+            (tree.task_run_id, *((cursor,) if cursor is not None else ()), limit),
+        ).fetchall()
+        if cursor is None and _retirement_unstarted_root(conn, agents, created_at, now):
+            read.entries -= 1
+            return True
+        for agent in agents:
+            if read.entries <= 0 or time.monotonic() >= read.deadline:
+                return False
+            read.entries -= 1
+            if not _retirement_terminal_tree_node(conn, agent):
+                return False
+            if agent["parent_agent_run_id"]:
+                # 父节点必须在同一树并比子项更早登记；严格递减的物理顺序排除环。
+                parent_rowid = agent["parent_rowid"]
+                if parent_rowid is None or parent_rowid >= agent["node_rowid"]:
+                    return False
+            elif tree.root is not None:
+                return False
+            else:
+                tree.root = agent
+            tree.node_cursor = agent["node_rowid"]
+        tree.nodes_complete = True
+    if tree.root is None or time.monotonic() >= read.deadline:
+        return False
+    # 所有节点和边已经逐片核验；原预检还在同代快照里检全树未结效果。
+    return _preview_task_run_agent_tree(conn, tree.task_run_id, (tree.root,))["eligible"]
 
 
 def _retirement_unstarted_root(conn, agents, created_at, now):
@@ -1018,6 +1072,7 @@ class _RetirementRuntimeProgress:
     runs_complete: bool = False
     task_cursor: tuple[float, str] | None = None
     tasks_complete: bool = False
+    tree: _RetirementTreeProgress | None = None
 
 
 def _runtime_run_retirement_page(conn, read, cursor):
@@ -1078,20 +1133,14 @@ def _runtime_task_retirement_debt(conn, read, progress, now):
         created_at = task["created_at"]
         if type(created_at) not in (float, int) or not math.isfinite(created_at) or created_at <= 0:
             break
-        agents = conn.execute(
-            "SELECT ar.agent_run_id, ar.status, ar.status AS run_status, ar.current_attempt_id, "
-            "ar.current_attempt_generation, ar.parent_agent_run_id, ar.role, ar.created_at, "
-            "aa.status AS attempt_status, aa.agent_run_id AS attempt_run_id, aa.attempt_generation "
-            "FROM agent_runs ar LEFT JOIN agent_attempts aa ON aa.attempt_id=ar.current_attempt_id "
-            "WHERE ar.task_run_id=? LIMIT ?",
-            (task["task_run_id"], read.entries + 1),
-        ).fetchall()
-        if len(agents) > read.entries:
+        task_run_id = task["task_run_id"]
+        if not isinstance(task_run_id, str) or not task_run_id:
             break
-        read.entries -= max(1, len(agents))
-        if not (_retirement_runtime_tree_settled(conn, task["task_run_id"], agents)
-                or _retirement_unstarted_root(conn, agents, created_at, now)):
+        if progress.tree is None or progress.tree.task_run_id != task_run_id:
+            progress.tree = _RetirementTreeProgress(task_run_id)
+        if not _retirement_runtime_tree_page(conn, read, progress.tree, created_at, now):
             break
+        progress.tree = None
         progress.task_cursor = (created_at, task["task_run_id"])
     else:
         progress.tasks_complete = True
@@ -1158,7 +1207,7 @@ def _runtime_retirement_present(home, read):
         ).fetchone()
         if unresolved is not None:
             return None
-        generation = tuple(read.stamps.items())
+        generation = (tuple(read.stamps.items()), conn.execute("PRAGMA schema_version").fetchone()[0])
         return None if _runtime_retirement_debt(home, conn, read, generation) else False
 
 
