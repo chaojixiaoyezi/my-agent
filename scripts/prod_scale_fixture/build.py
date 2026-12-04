@@ -17,7 +17,18 @@ from pathlib import Path
 from .databases import checkpoint, scale_database
 from .files import _scale_jsonl, scale_tree, tree_size
 from .remap import Remap
-from .snapshot import absolute_path, clone_database, clone_regular, clone_tree, open_dir
+from .snapshot import (
+    MAX_TREE_ENTRIES,
+    PROTECTED_FAMILIES,
+    ScanBudget,
+    absolute_path,
+    bounded_names,
+    clone_database,
+    clone_regular,
+    clone_tree,
+    open_dir,
+)
+from .transcripts import verify_captured_compact
 
 REQUIRED_FAMILIES = {
     "runtime.db", "local.db", "conversations", "scheduler", "input_receipts", "responses",
@@ -34,11 +45,15 @@ _GLOB_FAMILIES = {
     "event-log": ("local_store/events.jsonl", "data/local_store/events.jsonl", "data/events.jsonl"),
     "files": ("local_store/files", "data/local_store/files", "data/files"),
     "compact": ("compact",),
+    "memory": ("memory",),
+    "memory_archive": ("memory_archive",),
+    "memory.md": ("memory.md",),
     "tool-blobs": ("data/tool_operation_results",),
     "tasks": ("tasks",),
     "runs": ("runs",),
 }
 _DB_FAMILIES = {"runtime.db", "local.db"}
+_SINGLE_FILE_FAMILIES = _DB_FAMILIES | {"event-log", "memory.md"}
 
 
 @dataclass(frozen=True)
@@ -58,13 +73,14 @@ def _directory(path: Path) -> bool:
 
 def _owner_roots(source: Path):
     roots = [source]
+    budget = ScanBudget(MAX_TREE_ENTRIES)
     if _directory(source / "owners"):
         for relative in ("owners/local", "owners/providers/*/users", "owners/providers/*/groups"):
             for parent in source.glob(relative):
                 if not _directory(parent):
                     continue
                 with open_dir(parent) as directory:
-                    for name in sorted(os.listdir(directory)):
+                    for name in sorted(bounded_names(directory, budget)):
                         if name.startswith("."):
                             continue
                         info = os.stat(name, dir_fd=directory, follow_symlinks=False)
@@ -76,16 +92,19 @@ def _owner_roots(source: Path):
 def discover(source: Path, owners=None):
     owners = _owner_roots(source) if owners is None else owners
     roots = [(owner, owner) for owner in owners]
+    budget = ScanBudget(MAX_TREE_ENTRIES)
     for owner in owners:
         workspaces = owner / "workspace/runtime/workspaces"
         if _directory(workspaces):
             with open_dir(workspaces) as directory:
-                for name in sorted(os.listdir(directory)):
+                for name in sorted(bounded_names(directory, budget)):
                     info = os.stat(name, dir_fd=directory, follow_symlinks=False)
                     if not name.startswith(".") and stat.S_ISDIR(info.st_mode):
                         roots.append((workspaces / name, owner))
     for root, owner in roots:
         for family, topology in _GLOB_FAMILIES.items():
+            if root != owner and family in PROTECTED_FAMILIES:
+                continue
             for location in topology:
                 path = root / location
                 try:
@@ -93,7 +112,7 @@ def discover(source: Path, owners=None):
                         info = os.stat(path.name, dir_fd=parent, follow_symlinks=False)
                 except FileNotFoundError:
                     continue
-                expected = stat.S_ISREG if family in _DB_FAMILIES | {"event-log"} else stat.S_ISDIR
+                expected = stat.S_ISREG if family in _SINGLE_FILE_FAMILIES else stat.S_ISDIR
                 if not expected(info.st_mode):
                     raise ValueError(f"数据族 {family} 的指定路径类型异常 {path.relative_to(source)}")
                 if family in _DB_FAMILIES and not info.st_size:
@@ -102,7 +121,7 @@ def discover(source: Path, owners=None):
                 yield Family(family, path.relative_to(source), str(owner.relative_to(source)))
 
 
-def _capture(source: Path, base: Path, families, *, portable: bool, preserve_state: bool, log):
+def _capture(source: Path, base: Path, families, *, portable: bool, preserve_state: bool, budget: ScanBudget, log):
     evidence = {}
     for entry in families:
         initial = source / entry.path
@@ -112,12 +131,14 @@ def _capture(source: Path, base: Path, families, *, portable: bool, preserve_sta
             method = clone_database(initial, captured, portable=portable)
             checkpoint(captured)
             details = {"method": method, "logical_bytes": captured.stat().st_size, "files": 1}
-        elif entry.name == "event-log":
+        elif entry.name in {"event-log", "memory.md"}:
             with open_dir(initial.parent) as parent:
                 method = clone_regular(parent, initial.name, captured, portable=portable)
             details = {"method": method, "logical_bytes": captured.stat().st_size, "files": 1}
         else:
-            methods = clone_tree(initial, captured, entry.name, portable=portable, preserve_state=preserve_state)
+            methods = clone_tree(
+                initial, captured, entry.name, portable=portable, preserve_state=preserve_state, budget=budget,
+            )
             details = tree_size(captured) | {"capture": methods}
         evidence[str(entry.path)] = details
     return evidence
@@ -127,6 +148,8 @@ def _required_space(base: Path, families, capture: dict, scale: int, *, portable
     # COW 会共享原始不可变产物。SQLite 新页和改写后的结构化记录需要真实可用空间。
     output_bound = 0
     for entry in families:
+        if entry.name in PROTECTED_FAMILIES:
+            continue
         logical = capture[str(entry.path)]["logical_bytes"]
         if portable or entry.name in _DB_FAMILIES | {"event-log"}:
             output_bound += logical * (scale + int(entry.name in _DB_FAMILIES))
@@ -222,18 +245,51 @@ def _canonical_count(family: str, detail: dict) -> int:
     return records
 
 
+def _verify_protected(base: Path, families, capture: dict, scopes, max_entries: int):
+    results = {}
+    budget = ScanBudget(max_entries)
+    for owner in sorted(scopes):
+        selected = [entry for entry in families if entry.owner == owner]
+        owner_path = base / owner
+        compact = verify_captured_compact(
+            owner_path / "compact", (base / entry.path for entry in selected if entry.name == "conversations"), budget,
+        )
+        authority = {"compact": compact}
+        for family in sorted(PROTECTED_FAMILIES - {"compact"}):
+            entry = next((match for match in selected if match.name == family), None)
+            details = capture.get(str(entry.path)) if entry is not None else None
+            if details is None:
+                authority[family] = {"state": "absent_from_capture"}
+            else:
+                excluded = details.get("capture", {}).get("excluded_links_or_special", 0)
+                authority[family] = {
+                    "state": "partial_excluded_links_or_special" if excluded else "preserved_snapshot",
+                    "files": details["files"], "logical_bytes": details["logical_bytes"], "excluded": excluded,
+                }
+        results[owner] = authority
+    return results
+
+
 def build(
     source: Path, destination: Path, scale: int, *, portable: bool, allow_partial: bool,
-    owners=(), required_owners=(), sanitized_execution=False, log=print,
+    owners=(), required_owners=(), sanitized_execution=False, max_tree_entries=MAX_TREE_ENTRIES, log=print,
 ):
     if scale not in {1, 2, 5, 10}:
         raise ValueError("放大倍数应为 1、2、5 或 10")
+    if not 1 <= max_tree_entries <= MAX_TREE_ENTRIES:
+        raise ValueError(f"条目限额应介于 1 与 {MAX_TREE_ENTRIES}")
     preserve_state = scale == 1 and not sanitized_execution
     source, destination = absolute_path(source), absolute_path(destination)
     _validate_destination(source, destination)
-    available_owners = {str(path.relative_to(source)): path for path in _owner_roots(source)}
-    selected = {_owner_key(name) for name in owners} if owners else set(available_owners)
     required = {_owner_key(name) for name in required_owners}
+    if owners:
+        selected = {_owner_key(name) for name in owners}
+        available_owners = {
+            name: source / name for name in selected if _directory(source / name)
+        }
+    else:
+        available_owners = {str(path.relative_to(source)): path for path in _owner_roots(source)}
+        selected = set(available_owners)
     if required - selected and owners:
         raise ValueError("要求验证的 owner 必须包含在 --owner 中")
     unavailable = (selected | required) - available_owners.keys()
@@ -241,7 +297,7 @@ def build(
         raise ValueError("源快照不存在 owner " + ", ".join(sorted(unavailable)))
     families = sorted(
         (entry for entry in discover(source, [available_owners[name] for name in sorted(selected & available_owners.keys())])
-         if preserve_state or entry.name != "compact"),
+         if preserve_state or entry.name not in PROTECTED_FAMILIES - {"compact"}),
         key=lambda entry: (entry.name == "events-daily", entry.name, entry.path),
     )
     if not families:
@@ -256,7 +312,12 @@ def build(
         base.mkdir(mode=0o700)
         output.mkdir(mode=0o700)
         initial_free = shutil.disk_usage(stage).free
-        capture = _capture(source, base, families, portable=portable, preserve_state=preserve_state, log=log)
+        budget = ScanBudget(max_tree_entries)
+        capture = _capture(
+            source, base, families, portable=portable, preserve_state=preserve_state, budget=budget, log=log,
+        )
+        protected = _verify_protected(base, families, capture, scopes, max_tree_entries)
+
         if preserve_state:
             for entry in families:
                 if entry.name in _DB_FAMILIES:
@@ -269,7 +330,8 @@ def build(
                 "scale": scale,
                 "source": str(source),
                 "capture": capture,
-                "output": tree_size(base),
+                "output": tree_size(base, max_entries=max_tree_entries),
+                "protected_authority": protected,
                 "selected_owner_paths": sorted(scopes),
                 "overall_source_coverage": "incomplete",
                 "overall_source_coverage_blockers": ["snapshot_only_without_canonical_expansion_validation"],
@@ -283,13 +345,19 @@ def build(
         if available < required_space:
             raise ValueError(f"预计至少需要 {required_space} 字节，可用 {available}；选择更大的隔离卷")
         available_inodes = os.statvfs(stage).f_favail
-        estimated_files = scale * sum(details["files"] for details in capture.values())
+        estimated_files = scale * sum(
+            capture[str(entry.path)]["files"] for entry in families if entry.name not in PROTECTED_FAMILIES
+        )
+        if estimated_files > max_tree_entries:
+            raise ValueError(f"FIXTURE_SCAN_BUDGET_EXCEEDED：扩容预估 {estimated_files} 文件，条目限额 {max_tree_entries}")
         if available_inodes > 0 and estimated_files > available_inodes:
             raise ValueError(f"预估需要 {estimated_files} 个文件 inode，可用 {available_inodes}；选择更大的隔离卷")
         remap = Remap(source, destination)
         expansion = {}
         count_by_family: Counter = Counter()
         for entry in families:
+            if entry.name in PROTECTED_FAMILIES:
+                continue
             log(f"放大 {entry.name} {entry.path}")
             original, result = base / entry.path, output / entry.path
             if not original.exists():
@@ -329,7 +397,10 @@ def build(
             owner: {
                 "canonical_records": dict(counts),
                 "missing_families": sorted(REQUIRED_FAMILIES - {name for name, count in counts.items() if count}),
-                "compact_checkpoint_coverage": "blocked_unscaled_canonical_owner_compact_lineage",
+                "compact_checkpoint_coverage": protected[owner]["compact"] | {
+                    "replica_authority": "blocked_mutated_transcripts_cannot_reuse_immutable_compact_proofs",
+                    "included_in_execution_fixture": False,
+                },
                 "integrity_blockers": sorted(integrity_blockers[owner]),
             }
             for owner, counts in sorted(counts_by_owner.items())
@@ -349,8 +420,10 @@ def build(
             "owners/local/main" in proven
             and any(Path(owner).parts[:3] == ("owners", "providers", "feishu") for owner in proven)
         )
-        metrics = tree_size(output)
-        blockers = {"canonical_owner_compact_lineage_not_verified"}
+        metrics = tree_size(output, max_entries=max_tree_entries)
+        blockers = {"mutated_compact_checkpoint_lineage_not_verified"}
+        if any(proof["compact"]["failed_heads"] or proof["compact"]["read_failures_by_type"] for proof in protected.values()):
+            blockers.add("original_compact_source_head_verification_incomplete")
         if not dual_owner_source_coverage:
             blockers.add("local_and_feishu_source_owner_coverage_not_verified")
         blockers.update(reason for reasons in integrity_blockers.values() for reason in reasons)
@@ -363,10 +436,12 @@ def build(
             "expansion": expansion,
             "families": dict(count_by_family),
             "owner_coverage": owner_coverage,
+            "protected_authority": protected,
             "selected_owner_paths": sorted(selected - ({"."} if "." not in scopes else set())),
             "required_owner_paths": sorted(required),
             "dual_owner_source_coverage": dual_owner_source_coverage,
-            "overall_source_coverage": "complete" if dual_owner_source_coverage and not missing else "incomplete",
+            "overall_source_coverage": "incomplete",
+            "overall_source_coverage_blockers": sorted(blockers),
             "output": metrics,
             "filesystem_free_bytes_before_capture": initial_free,
             "filesystem_free_bytes_before_expansion": available,

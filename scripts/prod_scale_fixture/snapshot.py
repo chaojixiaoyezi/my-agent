@@ -13,6 +13,29 @@ from contextlib import contextmanager
 from pathlib import Path
 
 DB_SUFFIXES = ("", "-wal", "-journal")
+PROTECTED_FAMILIES = {"compact", "memory", "memory_archive", "memory.md"}
+MAX_TREE_ENTRIES = 499_999
+
+
+class ScanBudgetExceeded(ValueError):
+    pass
+
+
+class ScanBudget:
+    def __init__(self, limit: int):
+        self.remaining = limit
+
+    def visit(self):
+        if self.remaining <= 0:
+            raise ScanBudgetExceeded("FIXTURE_SCAN_BUDGET_EXCEEDED：已达文件系统条目限额，请使用更窄的已封存范围")
+        self.remaining -= 1
+
+
+def bounded_names(directory: int | Path, budget: ScanBudget):
+    with os.scandir(directory) as entries:
+        for entry in entries:
+            budget.visit()
+            yield entry.name
 DIRECTORY_FLAGS = os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW
 
 
@@ -126,15 +149,21 @@ _SKIP_DIRS = {"node_modules", "__pycache__", "wake_queue", "background_claims", 
 _SCHEDULER_ROOT = {"archive", "history.jsonl", "store.json"}
 
 
-def clone_tree(source: Path, target: Path, family: str, *, portable: bool, preserve_state=False):
+def clone_tree(
+    source: Path, target: Path, family: str, *, portable: bool, preserve_state=False, budget: ScanBudget | None = None,
+):
     methods: dict[str, int] = {}
+    budget = budget if budget is not None else ScanBudget(MAX_TREE_ENTRIES)
+    protected = family in PROTECTED_FAMILIES
     skipped_dirs = _SKIP_DIRS - ({"wake_queue", "background_claims", "by_turn", "state"} if preserve_state else set())
     if family in {"tasks", "runs"}:
         skipped_dirs = skipped_dirs - {"state"}
 
     def walk(source_fd: int, destination: Path, root: bool):
-        for name in os.listdir(source_fd):
-            if _BLOCKED.search(name) or name in skipped_dirs:
+        if protected:
+            destination.mkdir(parents=True, exist_ok=True)
+        for name in bounded_names(source_fd, budget):
+            if not protected and (_BLOCKED.search(name) or name in skipped_dirs):
                 continue
             if not preserve_state and family == "events-daily" and name.endswith((".manifest.json", ".quarantine.json")):
                 continue
@@ -156,6 +185,7 @@ def clone_tree(source: Path, target: Path, family: str, *, portable: bool, prese
             else:
                 methods["excluded_links_or_special"] = methods.get("excluded_links_or_special", 0) + 1
 
+    target.mkdir(parents=True, exist_ok=True)
     with open_dir(source) as fd:
         walk(fd, target, True)
     return methods

@@ -8,7 +8,7 @@ import os
 from pathlib import Path
 
 from .remap import Remap, identity, terminal
-from .snapshot import clone_regular, open_dir
+from .snapshot import MAX_TREE_ENTRIES, ScanBudget, bounded_names, clone_regular, open_dir
 from .transcripts import scale_segmented_transcript
 
 
@@ -92,6 +92,17 @@ def _receipt(row: dict):
     return row
 
 
+def _omit_compact_authority(row: dict):
+    if not row.get("compact_checkpoint_id") and not row.get("compact_generation"):
+        return
+    for key in tuple(row):
+        if key.startswith(("compact_", "compacted_")) or key == "summary":
+            row.pop(key)
+    metadata = row.get("metadata")
+    if isinstance(metadata, dict):
+        metadata.pop("compact_commit_boundary", None)
+
+
 def _scale_json(source: Path, target: Path, family: str, replica: int, remap: Remap, *, portable: bool):
     try:
         original = json.loads(source.read_bytes())
@@ -102,6 +113,8 @@ def _scale_json(source: Path, target: Path, family: str, replica: int, remap: Re
             clone_regular(fd, source.name, target, portable=portable)
         return 0, None
     value = remap.document(original, replica, historical=family in {"conversations", "tasks", "runs"})
+    if family == "conversations" and source.parent.name == "threads" and isinstance(value, dict):
+        _omit_compact_authority(value)
     if family == "input_receipts" and isinstance(value, dict):
         _receipt(value)
     if family == "responses" and isinstance(value, dict):
@@ -162,25 +175,30 @@ def _canonical_json(family: str, parts: tuple[str, ...], row) -> bool:
     return False
 
 
-def tree_size(base: Path):
-    files = 0
-    logical = 0
-    allocated = 0
-    for current, dirs, names in os.walk(base, followlinks=False):
-        for directory in dirs:
-            if (Path(current) / directory).is_symlink():
+def tree_size(base: Path, *, max_entries=MAX_TREE_ENTRIES):
+    counts = {"files": 0, "logical_bytes": 0, "reported_blocks_bytes": 0}
+    budget = ScanBudget(max_entries)
+
+    def measure(directory: Path):
+        for name in bounded_names(directory, budget):
+            path = directory / name
+            if path.is_symlink():
                 raise ValueError("结果目录中存在符号链接")
-        for name in names:
-            path = Path(current) / name
-            if path.is_symlink() or not path.is_file():
+            if path.is_dir():
+                measure(path)
+                continue
+            if not path.is_file():
                 raise ValueError("结果存在非常规文件")
             info = path.stat()
             if info.st_nlink != 1:
                 raise ValueError("结果存在硬链接")
-            files += 1
-            logical += info.st_size
-            allocated += info.st_blocks * 512
-    return {"files": files, "logical_bytes": logical, "reported_blocks_bytes": allocated}
+            counts["files"] += 1
+            counts["logical_bytes"] += info.st_size
+            counts["reported_blocks_bytes"] += info.st_blocks * 512
+
+    if base.exists():
+        measure(base)
+    return counts
 
 
 def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, *, portable: bool, event_identity=""):
@@ -196,7 +214,11 @@ def scale_tree(base: Path, target: Path, family: str, scale: int, remap: Remap, 
     fields["cold_transcript_segments"] = 0
     generated_transcript_files = 0
     produced_files = 0
+    budget = MAX_TREE_ENTRIES
     for current, dirs, names in os.walk(base):
+        budget -= len(dirs) + len(names)
+        if budget < 0:
+            raise ValueError("FIXTURE_SCAN_BUDGET_EXCEEDED：会话历史处理达到文件系统条目限额")
         folder = Path(current)
         if family == "conversations" and folder == base / "messages":
             if "archive" in dirs:

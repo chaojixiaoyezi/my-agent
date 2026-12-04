@@ -277,3 +277,62 @@ def test_content_addressed_tool_blob_is_never_reserialized(tmp_path):
     result = build(source, output, 2, portable=True, allow_partial=True, log=lambda _: None)
     assert (output / file).read_bytes() == data
     assert result["expansion"]["runtime.db"]["blob_refs"] == {"verified": 1, "missing_or_invalid": 0}
+
+
+def test_protected_authority_is_proven_only_from_original_snapshot(tmp_path, capsys):
+    source = tmp_path / "source"
+    owner = source / "owners/local/main"
+    thread = owner / "conversations/threads/thread-a.json"
+    ledger = owner / "compact/conversations/thread-a.jsonl"
+    summary = "private compact summary"
+    sha = hashlib.sha256(summary.encode()).hexdigest()
+    _json(thread, {"thread_id": "thread-a", "compact_checkpoint_id": "head-two",
+                   "compact_generation": 2, "summary": summary, "compacted_through_byte_offset": 25})
+    _json(ledger, {"schema": "conversation_compact_checkpoint.v2", "thread_id": "thread-a",
+                   "checkpoint_id": "head-one", "generation": 1, "summary": summary, "summary_sha256": sha})
+    with ledger.open("a", encoding="utf-8") as out:
+        out.write(json.dumps({"schema": "conversation_compact_checkpoint.v2", "thread_id": "thread-a",
+                              "checkpoint_id": "head-two", "previous_checkpoint_id": "head-one",
+                              "generation": 2, "summary": summary, "summary_sha256": sha}) + "\n")
+    for file in ("memory/long_term/example.md", "memory_archive/2026/example.md", "memory.md"):
+        protected_path = owner / file
+        protected_path.parent.mkdir(parents=True, exist_ok=True)
+        protected_path.write_text("private memory", encoding="utf-8")
+
+    preserved_root = tmp_path / "preserved"
+    archived = build(source, preserved_root, 1, portable=True, allow_partial=True)
+    archived_owner = preserved_root / owner.relative_to(source)
+    archived_report = archived["protected_authority"]["owners/local/main"]
+    assert archived_report["compact"]["verified_heads"] == 1
+    assert archived_report["compact"]["verified_chain_rows"] == 2
+    for file in ("memory/long_term/example.md", "memory_archive/2026/example.md", "memory.md"):
+        assert (archived_owner / file).read_bytes() == (owner / file).read_bytes()
+    assert (archived_owner / ledger.relative_to(owner)).read_bytes() == ledger.read_bytes()
+    assert (archived_owner / thread.relative_to(owner)).read_bytes() == thread.read_bytes()
+    assert not archived["execution_safe"]
+
+    scaled_root = tmp_path / "scaled"
+    scaled = build(source, scaled_root, 2, portable=True, allow_partial=True)
+    scaled_owner = scaled_root / owner.relative_to(source)
+    for blocked in ("compact", "memory", "memory_archive", "memory.md"):
+        assert not (scaled_owner / blocked).exists()
+    coverage = scaled["owner_coverage"]["owners/local/main"]["compact_checkpoint_coverage"]
+    assert coverage["verified_heads"] == 1
+    assert coverage["replica_authority"].startswith("blocked_")
+    for name in ("thread-a.json", "thread-a-scale2.json"):
+        rewritten = json.loads((scaled_owner / "conversations/threads" / name).read_bytes())
+        assert not rewritten.get("compact_checkpoint_id")
+        assert not rewritten.get("compact_generation")
+        assert not rewritten.get("summary")
+    shown = capsys.readouterr().out
+    assert "private memory" not in shown
+    assert "private compact summary" not in shown
+    assert sha not in shown
+
+
+def test_capture_entry_budget_refuses_publication(tmp_path):
+    source = tmp_path / "source"
+    _json(source / "memory/long_term/example.json", {"content": "protected"})
+    with pytest.raises(ValueError, match="FIXTURE_SCAN_BUDGET_EXCEEDED"):
+        build(source, tmp_path / "output", 1, portable=True, allow_partial=True, max_tree_entries=1)
+    assert not (tmp_path / "output").exists()
