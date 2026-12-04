@@ -2,12 +2,10 @@
 from __future__ import annotations
 
 import hashlib
-import os
 import secrets
 from pathlib import Path
 
 from ..common.nofollow_fs import (
-    open_directory_beneath,
     read_bytes_beneath,
     write_text_atomic_beneath,
 )
@@ -20,14 +18,15 @@ from .telemetry_ledger import (
     TELEMETRY_TOTAL_MAX_BYTES as TELEMETRY_TOTAL_MAX_BYTES,
 )
 from .telemetry_ledger import (
-    TELEMETRY_VOLUME_MAX_BYTES,
+    TELEMETRY_VOLUME_MAX_BYTES as TELEMETRY_VOLUME_MAX_BYTES,
+)
+from .telemetry_ledger import (
     _append_model_run,
     _encode,
     _frame,
     _lock,
     _snapshot,
     _sum_usage,
-    _usage,
     _validate_frame,
     add_timeline_round,
 )
@@ -38,7 +37,6 @@ from .telemetry_ledger import (
     _validate_round as _validate_round,
 )
 
-_RENAME_BY_DIR_FD = os.rename in os.supports_dir_fd
 
 def _reference(home, task_id, count, previous=None):
     generation, stamp = _snapshot(home, task_id)
@@ -50,43 +48,6 @@ def _segment_parts(task_id, generation):
         raise ValueError('invalid task round segment generation')
     parts = _parts(task_id)
     return (*parts[:-1], parts[-1][:-6] + '.' + generation + '.jsonl')
-
-
-def _rotate_rounds(home, metadata):
-    """保留旧代源后切活动卷；元数据落盘前中断可从原 generation 精确恢复。"""
-    reference = metadata['_rounds']
-    task_id = metadata['task_id']
-    target = _segment_parts(task_id, reference['generation'])
-    try:
-        generation, stamp = _snapshot(home, task_id)
-    except FileNotFoundError:
-        generation, stamp = None, None
-    segments = list(reference.get('segments', []))
-    if generation == reference['generation'] and stamp[2] < TELEMETRY_VOLUME_MAX_BYTES:
-        return
-    if generation == reference['generation']:
-        if _RENAME_BY_DIR_FD:
-            descriptor = open_directory_beneath(home, _parts(task_id)[:-1])
-            try:
-                os.rename(_parts(task_id)[-1], target[-1], src_dir_fd=descriptor, dst_dir_fd=descriptor)
-                os.fsync(descriptor)
-            finally:
-                os.close(descriptor)
-        else:
-            from ..common.nofollow_fs import _portable_directory
-            directory = _portable_directory(home, _parts(task_id)[:-1], create=False)
-            os.rename(directory / _parts(task_id)[-1], directory / target[-1])
-        generation = None
-    # 只认元数据原代次对应的封卷，不枚举目录或推测其它历史。
-    sealed_generation, sealed_stamp = _snapshot(home, task_id, target)
-    if sealed_generation != reference['generation'] or sealed_stamp[:3] != reference['stamp'][:3]:
-        raise ValueError('task round rotation source conflict')
-    if not generation:
-        write_text_atomic_beneath(home, _parts(task_id), _encode(_frame(secrets.token_hex(32), 0, None)))
-    segments.append(dict(generation=sealed_generation, stamp=sealed_stamp, end_sequence=reference['count']))
-    metadata['_rounds'] = _reference(home, task_id, reference['count'], {**reference, 'segments': segments})
-    _write_metadata(home, metadata)
-
 
 
 def prepare_task_rounds(home, row, *, replace=False):
@@ -127,16 +88,6 @@ def _write_metadata(home, row):
 
     TaskCallInspector(home, owner_id=row["owner_id"])._save(row, sync_index=False, include_rounds=False,
                                                             redact_payload=False)
-
-
-def _apply_round(home, row, data):
-    usage = _usage(data.get("token_usage", data))
-    row["token_usage"] = {key: row["token_usage"][key] + usage[key] for key in usage}
-    row["root_run_id"] = row.get("root_run_id") or str(data.get("root_run_id") or "")
-    reference = row["_rounds"]
-    if "timeline" in reference or reference["count"] == 0:
-        add_timeline_round(reference.setdefault("timeline", {}), data)
-    row["_rounds"] = _reference(home, row["task_id"], reference["count"] + 1, reference)
 
 
 def append_task_round(owner_home: Path, task_id: str, row: dict[str, object]) -> None:
