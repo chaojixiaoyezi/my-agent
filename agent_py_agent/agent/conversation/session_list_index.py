@@ -1791,47 +1791,93 @@ class SessionListIndex:
             if source == "missing":
                 # 与无目录的规范任务库一致。后续并发创建由快照刷新接收。
                 return {**incomplete, "complete": True}
-            if not self.path.is_file():
-                return incomplete
             dirty = self._dirty_stamp()
+            if not self.path.is_file():
+                return self._cold_active_sent_tasks(sender, limit, source, dirty, "projection_missing")
+            projection_reason = ""
+            rows = []
             with readonly_sqlite_connection(self.path, blocking=False, stable_wal_snapshot=True) as conn:
                 conn.execute("BEGIN")
-                if (self._meta(conn, "complete") != "1"
-                        or self._meta(conn, "sent_active_directory") != source
+                if self._meta(conn, "complete") != "1":
+                    projection_reason = "projection_rebuilding"
+                elif (self._meta(conn, "sent_active_directory") != source
                         or self._meta(conn, "directory") != source
                         or self._has_unacked_publish_dirty(conn)):
-                    return incomplete
-                if conn.execute("SELECT 1 FROM sent_task_sources WHERE sender IS NULL LIMIT 1").fetchone():
-                    return unreadable
-                rows = conn.execute(
-                    "SELECT path, stamp FROM sent_task_sources "
-                    "WHERE sender=? AND sender<>'' ORDER BY path LIMIT ?", (sender, limit + 1),
-                ).fetchall()
+                    projection_reason = "projection_stale"
+                elif conn.execute("SELECT 1 FROM sent_task_sources WHERE sender IS NULL LIMIT 1").fetchone():
+                    return {**unreadable, "reason": "canonical_task_unreadable"}
+                else:
+                    rows = conn.execute(
+                        "SELECT path, stamp FROM sent_task_sources "
+                        "WHERE sender=? AND sender<>'' ORDER BY path LIMIT ?", (sender, limit + 1),
+                    ).fetchall()
+            if projection_reason:
+                return self._cold_active_sent_tasks(sender, limit, source, dirty, projection_reason)
             if len(rows) > limit:
-                return incomplete
+                return {**incomplete, "reason": "sender_page_limit"}
             remaining = _LIST_PAGE_SOURCE_MAX_BYTES
             items = []
             for relative, stamp in rows:
                 if tuple(Path(relative).parts) != (relative,) or not relative.endswith(".json"):
-                    return unreadable
+                    return {**unreadable, "reason": "invalid_task_locator"}
                 path = self.root / relative
                 if not stamp or _stamp(path) != stamp:
-                    return unreadable
+                    return {**incomplete, "reason": "task_source_changed"}
                 remaining -= path.lstat().st_size
                 if remaining < 0:
-                    return incomplete
+                    return {**incomplete, "reason": "source_byte_limit"}
                 payload, error = self.reader(path)
+                if _stamp(path) != stamp:
+                    return {**incomplete, "reason": "task_source_changed"}
                 if (error is not None or payload.get("sender_thread_id") != sender
-                        or payload.get("status") not in _ACTIVE_SENT_SESSION_TASK_STATUSES or _stamp(path) != stamp):
-                    return unreadable
+                        or payload.get("status") not in _ACTIVE_SENT_SESSION_TASK_STATUSES):
+                    return {**unreadable, "reason": "canonical_task_unreadable"}
                 items.append(payload)
             if _stamp(self.root) != source or self._dirty_stamp() != dirty:
-                return incomplete
+                return {**incomplete, "reason": "publication_changed"}
             return {"items": items, "complete": True, "unreadable": False}
         except sqlite3.OperationalError as error:
-            return incomplete if sqlite_error_details(error).get("category") == "busy" else unreadable
+            if sqlite_error_details(error).get("category") == "busy":
+                return {**incomplete, "reason": "projection_busy"}
+            return {**unreadable, "reason": "projection_unreadable"}
         except (OSError, sqlite3.Error, ValueError):
-            return unreadable
+            return {**unreadable, "reason": "task_source_unreadable"}
+
+    def _cold_active_sent_tasks(self, sender, limit, source, dirty, projection_reason):
+        """冷投影下只为相同代次的一小页完整规范记录出证，不修索引。"""
+        incomplete = {"items": [], "complete": False, "unreadable": False}
+        unreadable = {**incomplete, "unreadable": True}
+        paths = []
+        with os.scandir(self.root) as entries:
+            for position, entry in enumerate(entries, 1):
+                if position > _REBUILD_BATCH:
+                    return {**incomplete, "reason": projection_reason}
+                if entry.name.endswith(".json"):
+                    paths.append(self.root / entry.name)
+        remaining = _LIST_PAGE_SOURCE_MAX_BYTES
+        versions = {}
+        for path in paths:
+            stamp = _stamp(path)
+            if stamp == "missing":
+                return {**incomplete, "reason": "task_source_changed"}
+            remaining -= path.lstat().st_size
+            if remaining < 0:
+                return {**incomplete, "reason": "source_byte_limit"}
+            versions[path] = stamp
+
+        items = []
+        for path in sorted(paths):
+            payload, error = self.reader(path)
+            if error is not None:
+                return {**unreadable, "reason": "canonical_task_unreadable"}
+            if payload.get("sender_thread_id") == sender and payload.get("status") in _ACTIVE_SENT_SESSION_TASK_STATUSES:
+                items.append(payload)
+                if len(items) > limit:
+                    return {**incomplete, "reason": "sender_page_limit"}
+        if (any(_stamp(path) != stamp for path, stamp in versions.items())
+                or _stamp(self.root) != source or self._dirty_stamp() != dirty):
+            return {**incomplete, "reason": "publication_changed"}
+        return {"items": items, "complete": True, "unreadable": False}
 
     def artifact_tasks(self, artifact_id: str, *, limit: int = 2) -> dict:
         """只在原session_task索引定位候选；旧行每次32条回填，返回前重读原记录。"""

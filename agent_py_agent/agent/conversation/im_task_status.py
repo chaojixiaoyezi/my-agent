@@ -103,18 +103,15 @@ def _im_task_status_facts(home, config, store, subagents, thread, scope, *, inpu
               "timezone": config.timezone, "route_mode": setting["enabled"], "route_source": setting["source"]}
     if thread is None:
         return result
-    if read_only:
-        # 只读取已证明完整的来源线程活跃投影；回填或范围未完成时仍显示原可信路由。
-        page = store.session_tasks.active_sent_tasks(thread.thread_id, limit=100)
-        if not page["complete"]:
-            code = "IM_STATUS_TASKS_UNREADABLE" if page["unreadable"] else "IM_STATUS_TASKS_PAGE_LIMIT"
-            return {**result, "task_counts_available": False, "error_code": code}
-        tasks = page["items"]
-    else:
-        tasks, errors = store.session_tasks.list_report(limit=0)
-        if errors:
+    # 两种采集入口都从同一有界的来源线程读口取事实，保持展示与 owner 身份边界。
+    page = store.session_tasks.active_sent_tasks(thread.thread_id, limit=100)
+    if not page["complete"]:
+        if page["unreadable"] and not read_only:
             raise ValueError('后台任务状态不可读')
-    relevant = [task for task in tasks if task.sender_thread_id == thread.thread_id]
+        code = "IM_STATUS_TASKS_UNREADABLE" if page["unreadable"] else "IM_STATUS_TASKS_PAGE_LIMIT"
+        return {**result, "task_counts_available": False, "error_code": code,
+                "task_counts_reason": page.get("reason", "source_incomplete")}
+    relevant = [task for task in page["items"] if task.sender_thread_id == thread.thread_id]
     accepted = [task for task in relevant if task.status == 'accepted']
     task_inputs = [_waiting_input_runs(store, inputs, subagents, task) for task in accepted]
     waiting_count = sum(bool(runs) for _root, runs in task_inputs)

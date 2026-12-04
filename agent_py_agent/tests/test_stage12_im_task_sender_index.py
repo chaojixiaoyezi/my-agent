@@ -47,7 +47,7 @@ def test_sent_tasks_old_projection_backfills_and_reads_only_exact_active_sources
         conn.execute("DELETE FROM meta WHERE key='sent_active_directory'")
 
     assert tasks.active_sent_tasks("sender", limit=1) == {
-        "items": [], "complete": False, "unreadable": False,
+        "items": [], "complete": False, "unreadable": False, "reason": "projection_stale",
     }
     assert _refresh(tasks)["coverage"] == "partial"
     assert not tasks.active_sent_tasks("sender", limit=1)["complete"]
@@ -101,5 +101,59 @@ def test_sent_tasks_withdraw_count_until_external_change_is_reconciled(tmp_path)
     assert not tasks.active_sent_tasks("sender", limit=1)["complete"]
     _finish_refresh(tasks)
     assert tasks.active_sent_tasks("sender", limit=1) == {
-        "items": [], "complete": False, "unreadable": True,
+        "items": [], "complete": False, "unreadable": True, "reason": "canonical_task_unreadable",
+    }
+
+
+def test_small_cold_sender_source_proves_counts_without_creating_projection(tmp_path):
+    store = ConversationStore(tmp_path)
+    tasks = store.session_tasks
+    index = tasks._list_index()
+    index.root.mkdir(exist_ok=True)
+    own = SessionTask("mine", "sender", "receiver", "待派发", status="queued")
+    foreign = SessionTask("other", "another-sender", "sender", "其他会话", status="accepted")
+    for task in (own, foreign):
+        (index.root / f"{task.task_id}.json").write_text(json.dumps(task.to_dict()), encoding="utf-8")
+    assert not index.path.exists()
+    assert tasks.active_sent_tasks("sender", limit=1) == {
+        "items": [own], "complete": True, "unreadable": False,
+    }
+    assert not index.path.exists()
+
+
+def test_small_cold_sender_does_not_claim_complete_after_canonical_replacement(tmp_path, monkeypatch):
+    store = ConversationStore(tmp_path)
+    index = store.session_tasks._list_index()
+    index.root.mkdir(exist_ok=True)
+    path = index.root / "a.json"
+    task = SessionTask("a", "sender", "receiver", "待派发", status="queued")
+    path.write_text(json.dumps(task.to_dict()), encoding="utf-8")
+    original = index.reader
+
+    def replace_during_read(candidate):
+        payload, error = original(candidate)
+        replacement = index.root / ".replacement"
+        replacement.write_text(json.dumps({**payload, "status": "done"}), encoding="utf-8")
+        replacement.replace(path)
+        return payload, error
+
+    monkeypatch.setattr(index, "reader", replace_during_read)
+    result = index.active_sent_tasks("sender", limit=1)
+    assert result == {"items": [], "complete": False, "unreadable": False, "reason": "publication_changed"}
+    assert not index.path.exists()
+
+
+def test_large_cold_sender_reports_missing_projection_without_decoding_history(tmp_path, monkeypatch):
+    tasks = ConversationStore(tmp_path).session_tasks
+    index = tasks._list_index()
+    index.root.mkdir(exist_ok=True)
+    for number in range(256):
+        (index.root / f"{number}.json").write_text("{}", encoding="utf-8")
+
+    def reject_decode(_path):
+        raise AssertionError("大目录未覆盖时不得继续读取原文")
+
+    monkeypatch.setattr(index, "reader", reject_decode)
+    assert index.active_sent_tasks("sender", limit=100) == {
+        "items": [], "complete": False, "unreadable": False, "reason": "projection_missing",
     }
