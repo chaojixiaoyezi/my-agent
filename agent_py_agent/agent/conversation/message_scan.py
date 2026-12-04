@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import hashlib
+import io
 import json
 import logging
 import os
@@ -16,7 +17,7 @@ from dataclasses import dataclass, replace
 from json import dumps
 from pathlib import Path
 from types import TracebackType
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 from uuid import uuid4
 from weakref import WeakValueDictionary
 
@@ -27,6 +28,7 @@ from ..common.nofollow_fs import (
     file_descriptor_change_ns,
     file_identity_snapshot,
 )
+from ..contracts.storage_lane_budget import cold_segment_bucket
 from ..io.cursor_cache import CursorCache, note_seen
 from ..runtime_errors import DataCorruptionError, RecoverableRuntimeError
 from . import transcript_generation
@@ -1677,7 +1679,10 @@ def cold_message_lookup(path: Path, key: str, *, reader=None, read_budget=None):
 # LLM: 仅原线程CAS成功后、持消息锁调用；覆盖只认冷副本（禁热回退），未达阈值不要求副本；prepared封印前缀和逻辑代次。
 # 对非终态、活动索引或未知任务保守pin；终态任务仍须被本次thread摘要精确覆盖，原字节保存在冷段。
 # 函数用途: 冷存最长安全前缀，保留首个阻塞行及后续原文；阻塞位置为热文件的零基行号。
-def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | None = None):
+def rotate_committed_transcript(
+    storage, thread, *, compact_root: str | Path | None = None,
+    cold_segment_period: Literal["day", "week"] | None = None, cold_segment_max_bytes: int = 0,
+):
     from inspect import signature
 
     from ..common.nofollow_fs import write_bytes_atomic_beneath, write_text_atomic_beneath
@@ -1686,6 +1691,13 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     from .compact_summary_view import _IndexedMessageCoverage, _validated_carried_metadata
     from .message_selection import _validated_positions, message_position_index
     from .store_io import ImmutableJsonIndex
+
+    if cold_segment_period not in (None, 'day', 'week'):
+        raise ValueError('TRANSCRIPT_COLD_PERIOD_INVALID: use day or week; not_started')
+    if type(cold_segment_max_bytes) is not int or cold_segment_max_bytes < 0:
+        raise ValueError('TRANSCRIPT_COLD_LIMIT_INVALID: use a nonnegative byte limit; not_started')
+    # 共享阈值可缩小分卷。定点读需先核整段，仍受原读取窗口限制。
+    segment_bytes = min(cold_segment_max_bytes or _TRANSCRIPT_SEGMENT_BYTES, _TRANSCRIPT_SEGMENT_BYTES)
 
     result = {'rotated_rows': 0, 'blocked': None}
     path = storage.message_path(thread.thread_id)
@@ -1732,11 +1744,11 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     coverage_index = ImmutableJsonIndex(compact_root, ('evidence', thread.thread_id, 'indexes'))
     coverage = _IndexedMessageCoverage(meta['recent_messages'], coverage_index, meta['messages'], meta['message_count'],
                                        thread.compact_checkpoint_id, meta.get('checkpoint_lineage'))
-    count, cut = _first_rotation_blocker(storage, thread, path, cut, coverage, result)
+    count, cut = _safe_rotation_prefix(storage, thread, path, cut, coverage, result, cold_segment_period)
     from .transcript_coverage_proof import publish_coverage_proof
 
     end = boundary.address.offset + boundary.address.length
-    if not cut or (cut < TRANSCRIPT_ROTATE_BYTES and count < TRANSCRIPT_ROTATE_ROWS):
+    if not cut:
         publish_coverage_proof(compact_root, thread, positions, end, 0, positions.identity, coverage)
         return result
     after = dict(before) if before else {
@@ -1747,20 +1759,9 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
     index = ImmutableJsonIndex(path.parent, ('archive', thread.thread_id, 'index'))
     with path.open('rb') as handle:
         old_frontier = _transcript_frontier(handle, through)
-        handle.seek(0)
-        start, lines, length = base, [], 0
-        while handle.tell() < cut:
-            raw = handle.readline(cut - handle.tell())
-            if len(raw) > TRANSCRIPT_MAX_SEGMENT_BYTES:
-                raise MessagePageBudgetExceeded('canonical message row exceeds cold segment budget')
-            if lines and length + len(raw) > _TRANSCRIPT_SEGMENT_BYTES:
-                _save_transcript_segment(path, after, index, start, b''.join(lines))
-                start += length
-                lines, length = [], 0
-            lines.append(raw)
-            length += len(raw)
-        if lines:
-            _save_transcript_segment(path, after, index, start, b''.join(lines))
+        _stage_transcript_segments(
+            handle, path, after, index, base, cut, cold_segment_period, segment_bytes,
+        )
         handle.seek(cut)
         tail = handle.read()
     after.update({'hot_base': base + cut, 'checkpoint_id': thread.compact_checkpoint_id,
@@ -1801,13 +1802,15 @@ def rotate_committed_transcript(storage, thread, *, compact_root: str | Path | N
 # LLM: 安全前缀合同不变：按行序首个阻塞行获胜——任务pin行（无论是否已覆盖）或未覆盖的可选user/assistant行，
 #   阻塞行及其后缀留热。首遍按序判pin并止于首个pin行；其前可选行的覆盖只做一次批量求交（共享前缀查索引、
 #   同一SQLite作用域），不逐行根到叶；行体只留轻量字段。
-# 函数用途: 返回冷转前缀内的消息行数与安全截断点，并在result中如实记录首个阻塞行。
-def _first_rotation_blocker(storage, thread, path, cut, coverage, result):
+# 函数用途: 返回满足大小或日历条件的安全前缀，并在result中记录首个安全阻塞行。
+def _safe_rotation_prefix(storage, thread, path, cut, coverage, result, period):
     from bisect import bisect_left
 
     from ..io.sqlite_scope import sqlite_connection_reuse
     from .models import is_audit_background_transcript_entry
 
+    current_bucket = _transcript_bucket(period, thread.compact_updated_at)
+    recent_start = None
     entry_offsets, selectable, task_pins, position = [], [], {}, 0
     with path.open('rb') as handle:
         while handle.tell() < cut:
@@ -1824,6 +1827,10 @@ def _first_rotation_blocker(storage, thread, path, cut, coverage, result):
                 result['blocked'] = {'reason_code': 'task_pin', 'position': position, 'task_id': task_id}
                 cut = offset
                 break
+            if current_bucket is not None and recent_start is None:
+                bucket = _transcript_bucket(period, entry.created_at)
+                if bucket is None or bucket >= current_bucket:
+                    recent_start = offset
             entry_offsets.append(offset)
             if entry.role in {'user', 'assistant'} and not is_audit_background_transcript_entry(entry):
                 selectable.append((offset, position, entry.message_id))
@@ -1835,7 +1842,15 @@ def _first_rotation_blocker(storage, thread, path, cut, coverage, result):
             result['blocked'] = {'reason_code': 'uncovered', 'position': position, 'task_id': None}
             cut = offset
             break
-    return bisect_left(entry_offsets, cut), cut
+    count = bisect_left(entry_offsets, cut)
+    if cut >= TRANSCRIPT_ROTATE_BYTES or count >= TRANSCRIPT_ROTATE_ROWS:
+        return count, cut
+    if current_bucket is None:
+        return 0, 0
+    # 未达大小门时只转已经结束的周期，遇到当前期、未来或未知时间即保留该行和其后缀。
+    aged_cut = cut if recent_start is None else min(cut, recent_start)
+    aged_count = bisect_left(entry_offsets, aged_cut)
+    return (aged_count, aged_cut) if aged_count else (0, 0)
 
 
 # LLM: 原TaskLink及当前线程活动索引是任务生命周期事实；缺失/损坏/错线程均保守保留，不靠消息文字猜终态。
@@ -1858,27 +1873,70 @@ def _entry_has_task_pin(storage, thread, entry, pins):
     return False
 
 
+def _transcript_bucket(period, timestamp):
+    if period is None or not timestamp:
+        return None
+    try:
+        return cold_segment_bucket(period, timestamp)
+    except ValueError:
+        # 遗留消息的时间可能超出平台日历范围，原字节与逻辑偏移仍有效。
+        return None
+
+
+def _stage_transcript_segments(handle, path, manifest, index, start, cut, period, max_bytes):
+    """按原始偏移连续封存各时间段。迟到消息单独切段，未知时间和空行保留原字节。"""
+    handle.seek(0)
+    lines, row_keys = [], []
+    length, bucket, has_message = 0, None, False
+    while handle.tell() < cut:
+        raw = handle.readline(min(cut - handle.tell(), TRANSCRIPT_MAX_SEGMENT_BYTES + 1))
+        if not raw or len(raw) > TRANSCRIPT_MAX_SEGMENT_BYTES or not raw.endswith(b'\n'):
+            raise MessagePageBudgetExceeded('canonical message row exceeds cold segment budget or is incomplete')
+        entry = _message_from_line(raw, manifest['thread_id'], skip_blank=True)
+        next_bucket = bucket if entry is None else _transcript_bucket(period, entry.created_at)
+        if lines and (length + len(raw) > max_bytes or has_message and next_bucket != bucket):
+            _save_transcript_segment(path, manifest, index, start, b''.join(lines), row_keys=row_keys)
+            start += length
+            lines, row_keys, length, has_message = [], [], 0, False
+        lines.append(raw)
+        row_keys.append(_transcript_index_keys(entry))
+        length += len(raw)
+        if entry is not None:
+            bucket, has_message = next_bucket, True
+    if lines:
+        _save_transcript_segment(path, manifest, index, start, b''.join(lines), row_keys=row_keys)
+
+
+def _transcript_index_keys(entry):
+    if entry is None:
+        return ()
+    message_key = f'id:{entry.message_id}'
+    dedupe = str(entry.metadata.get('dedupe_key') or '').strip()
+    if dedupe and not is_display_checkpoint(entry):
+        return message_key, f'dedupe:{dedupe}'
+    return (message_key,)
+
+
 # LLM: 原字节先耐久保存，再更新不可变地址根；首ID/首幂等键不能被后来相同身份覆盖，display也保存原样。
 # 函数用途: 保存单个完整冷段及精确来源/幂等索引，不发布消息清单。
-def _save_transcript_segment(path, manifest, index, start, raw):
+def _save_transcript_segment(path, manifest, index, start, raw, *, row_keys=None):
     from ..common.nofollow_fs import write_bytes_atomic_beneath
 
     sequence = manifest['segment_count'] + 1
     thread_id = manifest['thread_id']
     write_bytes_atomic_beneath(path.parent, ('archive', thread_id, f'seg-{sequence:020d}.jsonl'), raw)
     offset, additions = start, []
-    import io
-
-    for line in io.BytesIO(raw):
-        entry = _message_from_line(line, thread_id, skip_blank=True)
+    if row_keys is None:
+        row_keys = (
+            _transcript_index_keys(_message_from_line(line, thread_id, skip_blank=True))
+            for line in io.BytesIO(raw)
+        )
+    for line, keys in zip(io.BytesIO(raw), row_keys, strict=True):
         manifest['chain_sha256'] = hashlib.sha256(bytes.fromhex(manifest['chain_sha256']) + line).hexdigest()
-        if entry is not None:
+        if keys:
             manifest['cold_message_count'] += 1
             address = {'offset': offset, 'length': len(line), 'sha256': hashlib.sha256(line).hexdigest()}
-            additions.append((f'id:{entry.message_id}', address))
-            dedupe = str(entry.metadata.get('dedupe_key') or '').strip()
-            if dedupe and not is_display_checkpoint(entry):
-                additions.append((f'dedupe:{dedupe}', address))
+            additions.extend((key, address) for key in keys)
         offset += len(line)
     # 整段一次并入：与逐键“缺才写”同一根，已有身份保留首地址，不为每行复制索引路径。
     root = index.put_absent(manifest['index'], additions)

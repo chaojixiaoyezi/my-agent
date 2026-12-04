@@ -517,7 +517,7 @@ def load_conversation_compact_source(
                 selected = select_message_snapshot(
                     store.messages, thread.thread_id, selector_factory=selector_factory,
                     exclude_message_ids=view.source_message_ids, exclude_through_message_ids=view.legacy_message_end_ids,
-                    interrupt_check=interrupt_check,
+                    interrupt_check=interrupt_check, publish_positions=False,
                 )
                 break
             except OSError as exc:
@@ -1928,6 +1928,7 @@ def _commit_compact_candidate(
 
     from .run_claim import user_input_turn_gate
 
+    config = getattr(request.agent, "config", None)
     guard = user_input_turn_gate(request.store, request.thread.thread_id) if request.idle_compact else nullcontext(False)
     with guard as user_present:
         if user_present or request.commit_guard is not None and request.commit_guard():
@@ -1952,6 +1953,8 @@ def _commit_compact_candidate(
             ),
             expected_generation=request.thread.compact_generation,
             compact_root=_compact_root(request.agent, request.thread.thread_id),
+            cold_segment_period=getattr(config, "cold_segment_period", None),
+            cold_segment_max_bytes=getattr(config, "cold_segment_max_bytes", 0),
             **tool_selection,
             baseline_loaded_tool_names=tuple(tool_thread.loaded_tool_names),
             **({"expected_message_tail": request.expected_message_tail} if request.expected_message_tail is not None else {}),

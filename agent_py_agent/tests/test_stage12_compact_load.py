@@ -5,6 +5,7 @@ from types import SimpleNamespace
 from agent_py_agent.agent.conversation import message_selection, transcript_coverage_proof
 from agent_py_agent.agent.conversation.compact import load_conversation_compact_source
 from agent_py_agent.agent.conversation.compact_scope import THREAD_COMPACT_SCOPE
+from agent_py_agent.agent.conversation.transcript_position_index import positions_name
 from agent_py_agent.tests.test_cat3_transcript_safe_prefix_rotation import _append_rows, _commit
 from agent_py_agent.tests.test_compact_scoped_checkpoint import compact_case as _compact_case
 
@@ -51,3 +52,23 @@ def test_pinned_compact_warm_selection_reuses_verified_prefix(compact_case, monk
     assert load() == (*initial, new.message_id)
     assert new.message_id in position_maps[-1]
     assert new.message_id not in position_maps[-2]
+
+
+def test_compact_foreground_reads_existing_files_without_publishing_positions(compact_case, monkeypatch):
+    case = compact_case
+    case.agent.conversation_store = case.store
+    case.agent.backend.max_tokens = 128
+    case.agent.config = SimpleNamespace(model_context_window_tokens=200_000, memory_compact_remote_enabled=False)
+    row = case.store.messages.append({'thread_id': case.thread_id, 'role': 'user', 'content': 'current conversation'})
+    thread = case.store.threads.require(case.thread_id)
+    path = case.store.storage.message_path(case.thread_id)
+    projection = path.with_name(positions_name(path))
+    monkeypatch.setattr(message_selection, 'TRANSCRIPT_ROTATE_BYTES', 1)
+
+    source = load_conversation_compact_source(case.agent, case.store, thread, scope=THREAD_COMPACT_SCOPE)
+    assert [item.message_id for item in source.messages] == [row.message_id]
+    assert not projection.exists()
+
+    published = message_selection.select_message_snapshot(case.store.messages, thread.thread_id)
+    assert published.addresses == source.messages.addresses
+    assert projection.exists()

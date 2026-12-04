@@ -226,7 +226,9 @@ def _position_line(path, raw, number, offset, errors, light_remaining):
 # LLM: dev/ino绑定且完整旧前缀改变即重建；LRU锁内无I/O，文件数与行数按常驻容量推导，仍受16MiB预算约束。
 #   缓存代次可信且经本进程已登记纯追加接到当前代次（尾锚一致）时不重哈希旧前缀，只解析/续哈希新尾；否则完整重哈希旧前缀。
 # 函数用途: 单遍解析新增字节，保留轻量地址和物理行号，供选择和精确ID定位共用。
-def message_position_index(path: Path, through: int, interrupt_check=None, *, message_locked=False) -> _PositionIndex:
+def message_position_index(
+    path: Path, through: int, interrupt_check=None, *, message_locked=False, publish_positions=True,
+) -> _PositionIndex:
     with path.open("rb") as handle:
         stat = os.fstat(handle.fileno())
         identity = stat.st_dev, stat.st_ino
@@ -240,7 +242,10 @@ def message_position_index(path: Path, through: int, interrupt_check=None, *, me
         if cached is not None and cached.through <= through:
             generation = _settled_generation(handle, cached, signature)
             if generation is not None:
-                if cached.through == through:
+                needs_publish = (publish_positions and through >= TRANSCRIPT_ROTATE_BYTES
+                                 and not cached.errors and cached.lines == len(cached.entries)
+                                 and (cached.persisted is None or cached.persisted[1] < through))
+                if cached.through == through and not needs_publish:
                     with _POSITION_CACHE_LOCK:
                         if _POSITION_CACHE.get(identity) is cached:
                             _POSITION_CACHE.move_to_end(identity)
@@ -281,7 +286,7 @@ def message_position_index(path: Path, through: int, interrupt_check=None, *, me
             by_id.setdefault(item.message_id, item)
         if generation is None:
             generation = observe(signature, settled)
-        if through >= TRANSCRIPT_ROTATE_BYTES and not errors and number == len(entries):
+        if publish_positions and through >= TRANSCRIPT_ROTATE_BYTES and not errors and number == len(entries):
             persisted = _persist_positions(path, identity, entries, through, digest, persisted, signature,
                                            message_locked=message_locked)
         result = _PositionIndex(identity, through, digest.digest(), _dedupe_tail_anchor(handle, through),
@@ -352,6 +357,7 @@ def select_message_snapshot(
     messages, thread_id: str, *, selector_factory: MessageSelectorFactory | None = None,
     exclude_message_ids: frozenset[str] = frozenset(),
     exclude_through_message_ids: tuple[str, ...] = (), retain_limit: int = 0, interrupt_check=None,
+    publish_positions: bool = True,
 ) -> MessageSnapshotRows:
     path = messages.storage.message_path(thread_id)
     identity = _file_identity(path)
@@ -365,7 +371,7 @@ def select_message_snapshot(
     try:
         return _select_at_boundary(
             path, thread_id, boundary, selector_factory, exclude_message_ids, exclude_through_message_ids,
-            retain_limit, interrupt_check,
+            retain_limit, interrupt_check, publish_positions=publish_positions,
         )
     except DataCorruptionError:
         advanced = _advanced_snapshot_boundary(messages, thread_id, path, boundary)
@@ -375,7 +381,7 @@ def select_message_snapshot(
     try:
         return _select_at_boundary(
             path, thread_id, advanced, selector_factory, exclude_message_ids, exclude_through_message_ids,
-            retain_limit, interrupt_check,
+            retain_limit, interrupt_check, publish_positions=publish_positions,
         )
     except DataCorruptionError as exc:
         if _advanced_snapshot_boundary(messages, thread_id, path, advanced) is None:
@@ -410,7 +416,7 @@ def _advanced_snapshot_boundary(messages, thread_id, path, boundary):
 # LLM: 原选择主体：边界已一致，热inode后续变化由各处复核以带字段的来源变化报告，交上层同锁判定。
 # 函数用途: 在给定一致边界上按视图选择热尾或冷热完整回退快照。
 def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_message_ids,
-                        exclude_through_message_ids, retain_limit, interrupt_check):
+                        exclude_through_message_ids, retain_limit, interrupt_check, *, publish_positions):
     identity, through, errors, manifest = boundary
     covers_checkpoint = getattr(exclude_message_ids, 'covers_checkpoint', None)
     if manifest is not None and not (callable(covers_checkpoint) and covers_checkpoint(manifest.get('checkpoint_id', ''))):
@@ -434,7 +440,8 @@ def _select_at_boundary(path, thread_id, boundary, selector_factory, exclude_mes
         with path.open("rb") as handle:
             before_callbacks = _source_digest(handle, through, cached)
     try:
-        index = message_position_index(path, through, interrupt_check)
+        # 请求前台可复用已有派生索引；同步写盘留给有发布权限的调用方。
+        index = message_position_index(path, through, interrupt_check, publish_positions=publish_positions)
     except DataCorruptionError:
         if before_callbacks is not None:
             _verify_selection_source(path, identity, through, before_callbacks, thread_id=thread_id)
