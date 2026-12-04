@@ -2600,7 +2600,13 @@ def _fts_apply(store, conn, snapshot):
             if snapshot.publish_after_delta and not _fts_delta_window(
                     conn, {**job, 'ack': snapshot.advance}, 1):
                 return _fts_publish(store, conn, snapshot)
-        elif snapshot.finished:
+        elif snapshot.finished or (
+            snapshot.tokens
+            and not _fts_delta_window(conn, {**job, 'ack': snapshot.advance}, 1)
+            and conn.execute('SELECT epoch FROM maintenance_fts_job WHERE slot=1').fetchone()[0] == job['epoch']
+            and _fts_directory(store) == snapshot.directory
+        ):
+            # 本批已清空真实增量；同一事务建立首个校验边界，避免等到下一次读到空队列。
             _fts_seed_witness(conn, job, snapshot.directory_parts)
             _fts_update(conn, ack=snapshot.advance, phase='verify', verify_cursor=None,
                         verified_count=0, verified_epoch=job['epoch'], directory=json.dumps(snapshot.directory))

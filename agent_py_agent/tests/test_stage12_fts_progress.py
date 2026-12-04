@@ -96,8 +96,10 @@ def test_fts_pending_update_captures_both_old_and_new_rowid(tmp_path):
         )] == [(new_rid, 'moving')]
 
 
-@pytest.mark.parametrize('new_ids', [False, True])
-def test_managed_body_writes_preserve_verify_and_map_cursors(tmp_path, new_ids):
+@pytest.mark.parametrize(
+    ('new_ids', 'start_phase'), [(False, 'verify'), (True, 'verify'), (False, 'delta')],
+)
+def test_managed_body_writes_preserve_verify_and_map_cursors(tmp_path, new_ids, start_phase):
     store = LocalStore(tmp_path / 'local.db')
     writer = LocalStore(store.db_path)
     for index in range(24):
@@ -106,13 +108,13 @@ def test_managed_body_writes_preserve_verify_and_map_cursors(tmp_path, new_ids):
     for _ in range(100):
         with store._connection() as conn:
             job = maintenance._fts_job(conn)
-        if job['phase'] == 'verify' and job['verify_cursor'] is not None:
+        if job['phase'] == start_phase and (start_phase == 'delta' or job['verify_cursor'] is not None):
             break
         store.rebuild_fts_step(max_rows=1, max_ms=1000)
     else:
-        raise AssertionError('verification cursor did not initialize')
+        raise AssertionError(f'{start_phase} did not initialize')
 
-    order = {'verify': 0, 'map_gc': 1, 'map': 2, 'complete': 3}
+    order = {'delta': 0, 'verify': 1, 'map_gc': 2, 'map': 3, 'complete': 4}
     bucket = store._content_file('record-0').parent
     matching_ids = (f'new-{number}' for number in count()
                     if store._content_file(f'new-{number}').parent == bucket)
@@ -124,6 +126,8 @@ def test_managed_body_writes_preserve_verify_and_map_cursors(tmp_path, new_ids):
         store.rebuild_fts_step(max_rows=2 if new_ids else 1, max_ms=1000)
         with store._connection() as conn:
             after = maintenance._fts_job(conn)
+        if before['phase'] == 'delta':
+            assert after['phase'] == 'verify'
         assert order[after['phase']] >= order[before['phase']]
         if before['phase'] == after['phase'] and before['verify_cursor'] is not None:
             assert after['verify_cursor'] >= before['verify_cursor']
@@ -147,6 +151,47 @@ def test_managed_body_writes_preserve_verify_and_map_cursors(tmp_path, new_ids):
         assert {tuple(row) for row in conn.execute('SELECT rowid,id FROM maintenance_fts_retired')} == {
             tuple(row) for row in conn.execute('SELECT fts_rid,record_id FROM maintenance_fts_retired_map')
         }
+
+
+def test_initial_delta_keeps_another_writers_post_prepare_tail(tmp_path, monkeypatch):
+    store = LocalStore(tmp_path / 'local.db')
+    writer = LocalStore(store.db_path)
+    _write_record(store, 'first', 'original first content')
+    _write_record(store, 'second', 'original second content')
+    store.rebuild_fts_step(max_rows=2, max_ms=1000, start_new=True)
+    with store._connection() as conn:
+        original = maintenance._fts_job(conn)
+    assert original['phase'] == 'delta'
+    _write_record(writer, 'first', 'first updated content')
+
+    prepare = store._prepare_fts_rebuild
+
+    def prepare_with_tail():
+        snapshot = prepare()
+        assert snapshot.mode == 'delta' and len(snapshot.tokens) == 1
+        _write_record(writer, 'second', 'second concurrently updated content')
+        writer.record_event('during_fts_prepare')
+        return snapshot
+
+    with monkeypatch.context() as context:
+        context.setattr(store, '_prepare_fts_rebuild', prepare_with_tail)
+        report = store.rebuild_fts_step(max_rows=1, max_ms=1000)
+    assert report['progressed'] and report['job_id'] == original['job_id']
+    with store._connection() as conn:
+        current = maintenance._fts_job(conn)
+        assert current['phase'] == 'delta' and current['ack'] > original['ack']
+        assert [row[0] for row in conn.execute(
+            'SELECT records.id FROM maintenance_fts_delta JOIN records '
+            'ON records.rowid=maintenance_fts_delta.rid WHERE seq>?', (current['ack'],),
+        )] == ['second']
+
+    assert store.rebuild_fts() == 2
+    with store._connection() as conn:
+        assert {tuple(row) for row in conn.execute(
+            "SELECT id,content FROM records_fts WHERE records_fts MATCH 'updated'"
+        )} == {('first', 'first updated content'), ('second', 'second concurrently updated content')}
+        assert conn.execute("SELECT 1 FROM events WHERE event_type='during_fts_prepare'").fetchone()
+        assert maintenance._fts_job(conn)['job_id'] == original['job_id']
 
 
 def test_untracked_rename_in_managed_bucket_invalidates_witness(tmp_path):
