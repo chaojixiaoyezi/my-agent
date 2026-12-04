@@ -435,6 +435,7 @@ _SEGMENTS = (*PARTS, 'task_calls_segments')
 _PACK_INDEX = (*PARTS, 'task_calls.sqlite3')
 _HEAD_PROGRESS = 'task_head_progress:'
 _ROLLBACK_PREPARED = 'rollback_unpacked'
+_RETIREMENT_HEAD_CHECKPOINT = 'retirement_head_checkpoint'
 _PENDING_PUBLICATION = 'native_sparse_round_publication'
 _PUBLICATION_PREFIX = b'{"published":'
 _UNPUBLISHED_FRAME = _PUBLICATION_PREFIX + b'0,'
@@ -953,6 +954,30 @@ def _apply_head_progress(row, entry, progress):
     row['token_usage'] = progress['token_usage']
 
 
+def _store_sparse_checkpoint(owner, db, entry, progress, row, now, period, max_bytes):
+    _apply_head_progress(row, entry, progress)
+    validate_task_metadata(row, entry['task_id'])
+    _check_legacy_owner(owner, row)
+    _store_metadata(owner, db, row, _encode(row).encode(), progress['version'], now, period, max_bytes)
+
+
+def _checkpoint_sparse_head_before_repack(owner, db, task_id, generation, size, updated, now, period, max_bytes):
+    entry = _indexed_head(db, task_id)
+    progress = _head_progress(entry)
+    if progress is None:
+        return
+    row = json.loads(_read_pointer(owner, entry))
+    base = row['_rounds']
+    begin = base['stamp'][2]
+    end = min(size, progress['rounds']['stamp'][2])
+    if base['generation'] == generation and begin < end and db.execute(
+        'SELECT 1 FROM rounds WHERE task_id=? AND generation=? AND pos>=? AND pos<? AND updated_at<=? LIMIT 1',
+        (task_id, generation, begin, end, updated),
+    ).fetchone():
+        # 先在同一事务保存完整头，随正文新定位一起发表。
+        _store_sparse_checkpoint(owner, db, entry, progress, row, now, period, max_bytes)
+
+
 def _store_metadata(owner, db, row, raw, updated, now, period, max_bytes):
     task_id = row['task_id']
     head_only = (row.get('_rounds') or {}).get('count', 0) > 1
@@ -1149,6 +1174,8 @@ def _store_rounds(
     owner, db, task_id, name, raw, pos, updated, now, period, max_bytes, *, source_size=None, anchor=None
 ):
     generation, first, last = _round_range(raw, pos, name)
+    if source_size is not None:
+        _checkpoint_sparse_head_before_repack(owner, db, task_id, generation, len(raw), updated, now, period, max_bytes)
     pointer = _append_frame(
         owner, db, name, raw, updated, now, period, max_bytes, pos=pos, source_size=source_size, anchor=anchor
     )
@@ -2825,18 +2852,64 @@ def _unlink_retiring_segment(owner, name, stamp):
     return True
 
 
+def _checkpoint_heads_before_retirement(owner, db, request):
+    saved = db.execute('SELECT value FROM progress WHERE key=?', (_RETIREMENT_HEAD_CHECKPOINT,)).fetchone()
+    upper = _HEAD_PROGRESS[:-1] + ';'
+    if saved is None:
+        latest = db.execute(
+            'SELECT key FROM progress WHERE key>? AND key<? ORDER BY key DESC LIMIT 1', (_HEAD_PROGRESS, upper)
+        ).fetchone()
+        state = (_HEAD_PROGRESS, latest[0]) if latest else None
+    else:
+        state = json.loads(saved[0])
+        if state is None:
+            return True
+        if (
+            not isinstance(state, list) or len(state) != 2
+            or not all(isinstance(key, str) for key in state)
+            or not _HEAD_PROGRESS <= state[0] <= state[1] < upper
+        ):
+            raise ValueError('TASK_PACK_INVALID_RETIREMENT_HEAD_CHECKPOINT')
+
+    pending = db.execute(
+        'SELECT key FROM progress WHERE key>? AND key<=? ORDER BY key LIMIT 1', state
+    ).fetchone() if state is not None else None
+    if pending is not None:
+        key = pending[0]
+        entry = _indexed_head(db, key[len(_HEAD_PROGRESS) :])
+        if entry is None:
+            raise ValueError('TASK_PACK_RETIREMENT_HEAD_ANCHOR_MISSING')
+        progress = _head_progress(entry)
+        if progress is not None:
+            row = json.loads(_read_pointer(owner, entry))
+            _store_sparse_checkpoint(
+                owner, db, entry, progress, row, request.now,
+                getattr(request.config, 'cold_segment_period', 'day'),
+                getattr(request.config, 'cold_segment_max_bytes', SEGMENT_BYTES),
+            )
+        else:
+            db.execute('DELETE FROM progress WHERE key=?', (key,))
+        state = (key, state[1])
+    else:
+        state = None
+    # 每拍至多补一个旧头。新重包已先做快照，新增进度无需重启这次补齐。
+    db.execute('INSERT OR REPLACE INTO progress VALUES (?,?)', (_RETIREMENT_HEAD_CHECKPOINT, _encode(state)))
+    return state is None
+
+
 def _retire_segment(request, owner, policy, result):
     cursor = result['cursor']
     if not policy.audit_days or policy.legal_hold_task_ids:
         cursor.update(phase='tasks', scan={})
         return result
+    after_segment = cursor.get('after_segment', '')
     with _pack_db(owner) as db:
         segment = (
             None
             if db is None
             else db.execute(
                 'SELECT * FROM segments WHERE name>? AND packed_at<? ORDER BY name LIMIT 1',
-                (cursor.get('after_segment', ''), request.now - policy.audit_days * 86400),
+                (after_segment, request.now - policy.audit_days * 86400),
             ).fetchone()
         )
     if segment is None:
@@ -2862,6 +2935,10 @@ def _retire_segment(request, owner, policy, result):
         with _lock(owner):
             with _pack_db(owner, write=True) as db:
                 if not eligible(db):
+                    return
+                if not _checkpoint_heads_before_retirement(owner, db, request):
+                    cursor['after_segment'] = after_segment
+                    result['deferred_reason'] = 'task_telemetry_retirement_head_checkpoint'
                     return
                 stamp = _retirement_intent(db, name)
                 if stamp is None:
@@ -2954,6 +3031,7 @@ def _stage_legacy(owner, db, name, state, now, period, max_bytes):
             source_digest = hashlib.file_digest(stream, 'sha256').hexdigest()
         if _stamp(os.fstat(fd)) != stamp:
             raise OSError('TASK_PACK_SOURCE_CHANGED')
+        _checkpoint_sparse_head_before_repack(owner, db, task_id, gen, stamp[2], stamp[3], now, period, max_bytes)
         db.execute(
             'DELETE FROM rounds WHERE task_id=? AND generation=? AND pos<? AND updated_at<=?',
             (task_id, gen, stamp[2], stamp[3]),

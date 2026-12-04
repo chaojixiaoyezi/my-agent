@@ -38,6 +38,25 @@ def _round(sequence):
     return dict(round_id=f'round-{sequence}', started_at=START + sequence, prompt_tokens=sequence, duration_ms=10)
 
 
+def _interrupt_rollback_before_task_head(owner, monkeypatch):
+    legacy = owner.joinpath(*packed._LEGACY)
+    head = legacy / f'{TASK}.json'
+    sidecar = legacy / f'{TASK}.rounds.jsonl'
+    install_image = packed._install_image
+
+    def interrupt_before_head(home, name, chunks, updated, expected_size=None):
+        if name == head.name:
+            assert sidecar.is_file() and not head.exists()
+            raise RuntimeError('interrupted before publishing the legacy head')
+        return install_image(home, name, chunks, updated, expected_size)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(packed, '_install_image', interrupt_before_head)
+        with pytest.raises(RuntimeError, match='interrupted before publishing the legacy head'):
+            packed.unpack_segments_to_legacy(owner)
+    return head, sidecar
+
+
 @pytest.mark.parametrize('owner_id', OWNERS)
 def test_packed_header_snapshot_is_sparse_but_reads_stay_current(tmp_path, owner_id):
     owner = tmp_path / 'owners' / owner_id
@@ -365,33 +384,21 @@ def test_rollback_replays_sparse_head_after_round_body_repacking(tmp_path, monke
     assert [json.loads(raw)['sequence'] for _, raw in suffix] == [2, 3]
     assert all(frame['pos'] > 0 for frame, _ in suffix)
 
-    legacy = owner.joinpath(*packed._LEGACY)
-    head = legacy / f'{TASK}.json'
-    sidecar = legacy / f'{TASK}.rounds.jsonl'
-    install_image = packed._install_image
-
-    def interrupt_before_head(home, name, chunks, updated, expected_size=None):
-        if name == head.name:
-            assert sidecar.is_file() and not head.exists()
-            raise RuntimeError('interrupted before publishing the legacy head')
-        return install_image(home, name, chunks, updated, expected_size)
-
-    with monkeypatch.context() as patch:
-        patch.setattr(packed, '_install_image', interrupt_before_head)
-        with pytest.raises(RuntimeError, match='interrupted before publishing the legacy head'):
-            packed.unpack_segments_to_legacy(owner)
-
+    head, sidecar = _interrupt_rollback_before_task_head(owner, monkeypatch)
     expected_body = sidecar.read_bytes()
     last_revision = suffix[-1][0]['updated_at']
     migrated_revision = last_revision + 1_000_000
     os.utime(sidecar, ns=(migrated_revision, migrated_revision))
-    for _ in range(30):
-        receipt = packed.compact_legacy_task_calls_slice(owner, max_ms=500, allow_unlink=False)
-        assert receipt['skipped'] == 0, receipt
-        if receipt['complete']:
-            break
-    else:
-        pytest.fail('轮次正文归档未完成')
+    with monkeypatch.context() as patch:
+        # 旧版重包已发生时，仍要单独验证离线目录能从原稀疏帧重建任务头。
+        patch.setattr(packed, '_checkpoint_sparse_head_before_repack', lambda *args: None, raising=False)
+        for _ in range(30):
+            receipt = packed.compact_legacy_task_calls_slice(owner, max_ms=500, allow_unlink=False)
+            assert receipt['skipped'] == 0, receipt
+            if receipt['complete']:
+                break
+        else:
+            pytest.fail('轮次正文归档未完成')
     assert not head.exists()
     with packed._pack_db(owner) as db:
         body_positions = db.execute('SELECT pos,raw_size,updated_at FROM rounds WHERE task_id=?', (TASK,)).fetchall()
@@ -412,6 +419,88 @@ def test_rollback_replays_sparse_head_after_round_body_repacking(tmp_path, monke
         assert [json.loads(line)['row'] for line in restored_body.splitlines()[1:]] == expected['rows']
         repeated = packed.unpack_segments_to_legacy(restore)
         assert repeated['complete'] and repeated['restored'] == 0, repeated
+
+
+@pytest.mark.parametrize('owner_id', OWNERS)
+@pytest.mark.parametrize('repack', ['whole', 'staged', 'pre-fix'])
+def test_offline_rollback_survives_retiring_isolated_sparse_proof(tmp_path, monkeypatch, owner_id, repack):
+    owner = tmp_path / 'owners' / owner_id
+    owner.mkdir(parents=True)
+    inspector = TaskCallInspector(owner, owner_id=owner_id)
+    rows = [_round(sequence) for sequence in (1, 2, 3, 4)]
+    if repack == 'staged':
+        for row in rows[1:]:
+            row['evidence'] = 'x' * (packed._ROUND_COPY_BYTES // 3)
+    with monkeypatch.context() as patch:
+        patch.setattr(packed.time, 'time', lambda: START)
+        inspector.append_round(TASK, rows[0], create_if_missing=True, include_rounds=False)
+        patch.setattr(packed.time, 'time', lambda: START + 86400)
+        for row in rows[1:]:
+            inspector.append_round(TASK, row, include_rounds=False)
+    expected = inspector.get_task_call_page(TASK)
+    with packed._pack_db(owner) as db:
+        anchor = packed._indexed_head(db, TASK)
+        sparse_progress = packed._head_progress(anchor)
+        proofs = db.execute('SELECT DISTINCT segment FROM rounds WHERE task_id=? AND pos>0', (TASK,)).fetchall()
+    assert sparse_progress['rounds']['count'] == 4 and len(proofs) == 1
+    proof = proofs[0][0]
+    assert proof != anchor['segment']
+    segments = owner.joinpath(*packed._SEGMENTS)
+    assert all(
+        packed._decode_frame(line)[0].get('published') == 1 for line in (segments / proof).read_bytes().splitlines(True)
+    )
+
+    _, sidecar = _interrupt_rollback_before_task_head(owner, monkeypatch)
+    expected_body = sidecar.read_bytes()
+    migrated = sparse_progress['version'] + 1_000_000
+    os.utime(sidecar, ns=(migrated, migrated))
+    with monkeypatch.context() as patch:
+        if repack == 'pre-fix':
+            patch.setattr(packed, '_checkpoint_sparse_head_before_repack', lambda *args: None, raising=False)
+        for _ in range(30):
+            receipt = packed.compact_legacy_task_calls_slice(
+                owner, now=START + 2 * 86400, max_ms=500, allow_unlink=False,
+            )
+            assert receipt['skipped'] == 0, receipt
+            if receipt['complete']:
+                break
+        else:
+            pytest.fail('轮次正文归档未完成')
+    with packed._pack_db(owner) as db:
+        replacement = db.execute('SELECT pos,raw_size,updated_at FROM rounds WHERE task_id=? ORDER BY pos', (TASK,)).fetchall()
+        projected = packed._indexed_head(db, TASK)
+        assert not packed._segment_referenced(db, proof)
+    assert replacement[0]['pos'] == 0
+    assert all(part['updated_at'] == migrated for part in replacement)
+    assert sum(part['raw_size'] for part in replacement) == len(expected_body)
+    assert len(replacement) == (2 if repack == 'staged' else 1)
+
+    policy = owner / 'retention.json'
+    policy.write_text(json.dumps(MemoryRetentionPolicy(audit_days=7).to_dict()))
+    home = replace(home_paths(tmp_path), owner_home_dir=owner, owner_retention_json=policy)
+    request = StorageLaneRequest(
+        'task_call_telemetry', home, START + 400 * 86400, {'phase': 'segments'},
+        StorageLaneBudget(10, 1024 * 1024, None), False, False, None, None,
+    )
+    for _ in range(12):
+        deletion = packed.maintain_task_call_telemetry_lane(request)
+        if deletion['cursor']['phase'] == 'tasks':
+            break
+        request = replace(request, cursor=deletion['cursor'])
+    else:
+        pytest.fail('过期稀疏轮次段退役未完成')
+    assert not (segments / proof).exists()
+    detached = tmp_path / 'detached' / 'owners' / owner_id
+    shutil.copytree(segments, detached.joinpath(*packed._SEGMENTS))
+    rollback = packed.unpack_segments_to_legacy(detached)
+    assert rollback['complete'] and rollback['conflicts'] == 0, rollback
+    restored = detached.joinpath(*packed._LEGACY)
+    metadata = json.loads((restored / f'{TASK}.json').read_bytes())
+    assert metadata['_rounds']['count'] == 4
+    assert metadata['_rounds']['timeline'] == expected['task']['_rounds']['timeline']
+    assert metadata['token_usage'] == expected['task']['token_usage']
+    assert (restored / sidecar.name).read_bytes() == expected_body
+    assert (packed._head_progress(projected) is not None) == (repack == 'pre-fix')
 
 
 @pytest.mark.parametrize('owner_id', OWNERS)
