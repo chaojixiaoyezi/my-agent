@@ -16,6 +16,7 @@ from unittest.mock import patch
 from bench_stage12_real import (
     CONFIG_NAME,
     COVERAGE_NAME,
+    DEFAULT_PERIOD_SECONDS,
     emit,
     event,
     request,
@@ -23,6 +24,7 @@ from bench_stage12_real import (
 )
 from stage12_bench.evidence import (
     EXPECTED_STORAGE_LANES,
+    MAX_CLAIM_DELAY_SECONDS,
     MaintenanceEvidence,
     observe_skipped_slots,
     report_gateway_log,
@@ -48,8 +50,11 @@ from agent_py_agent.agent.user_space.owner_resolver import (
 from agent_py_agent.cli.chat_client_context import GatewayChatClientAgent
 from agent_py_agent.cli.chat_parts import control_runtime as control
 
-PERIOD_SECONDS = 600
-LONG_JOB_SECONDS = 660
+MONITORS_PER_OWNER = 15
+WORKLOAD_BY_PERIOD = {
+    300: ((360, 345, 330), (65, 85, 105, 125, 145, 155)),
+    600: ((660, 660, 660), (120, 180, 300)),
+}
 
 
 def thread_for(agent, channel: str, conversation_id: str, actor: str):
@@ -60,7 +65,16 @@ def thread_for(agent, channel: str, conversation_id: str, actor: str):
     })
 
 
-def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, long_jobs: int) -> list[dict]:
+def monitor_durations(period_seconds: int, *, preflight: bool, long_jobs: int) -> tuple[int, ...]:
+    overdue, ordinary = WORKLOAD_BY_PERIOD[period_seconds]
+    if preflight:
+        return (ordinary[0],)
+    long = overdue[:2] if long_jobs == 2 else overdue[2:]
+    return long + tuple(ordinary[index % len(ordinary)] for index in range(len(long), MONITORS_PER_OWNER))
+
+
+def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, long_jobs: int,
+             period_seconds: int = DEFAULT_PERIOD_SECONDS) -> list[dict]:
     owner = Path(agent.home_paths.owner_home_dir)
     source = Path(__file__).with_name('workload.py').read_text()
     scan_data = owner / 'workspace/stage12-scan-data'
@@ -68,8 +82,10 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
         raise RuntimeError('未找到真实 Workspace LocalStore')
     job_facts = []
     store = ScriptStore(owner)
-    count = 1 if preflight else 15
-    for index in range(count):
+    durations = monitor_durations(period_seconds, preflight=preflight, long_jobs=long_jobs)
+    # 300 秒三轮的 backlog 长任务可能合法等待逾半个周期，保留这轮欠账供实测。
+    backlog_grace = period_seconds if period_seconds == 300 and agent.config.scheduler_interval_overlap_policy == 'backlog' else None
+    for index, seconds in enumerate(durations):
         name = f'stage12-{channel}-monitor-{index:02d}'
         # 各项监控拥有独立的资产身份，复用同一份可校验的工作负载代码。
         spec = AssetDescriptor(name, 'script', '真实生产副本完整性监控')
@@ -78,19 +94,20 @@ def schedule(agent, lab: Path, anchor: float, channel: str, *, preflight: bool, 
         actor = 'local-agent' if channel == 'chat' else owner_identity_from_config(agent.config).owner_id
         slot = name if channel == 'chat' else 'oc_' + name
         thread = thread_for(agent, channel, slot, actor)
-        seconds = 120 if preflight else (LONG_JOB_SECONDS if index < long_jobs else (120, 180, 300)[index % 3])
         inputs = {'data_root': str(scan_data), 'owner_root': str(owner), 'name': name, 'seconds': seconds}
         job, _ = agent.scheduler_repository.create_job(SchedulerJobCreateRequest(
             name=name, prompt='', thread_id=thread.thread_id,
-            schedule={'kind': 'every', 'every_seconds': PERIOD_SECONDS, 'anchor_at': anchor, 'timezone': 'UTC'},
+            schedule={'kind': 'every', 'every_seconds': period_seconds, 'anchor_at': anchor, 'timezone': 'UTC'},
+            misfire_grace_seconds=backlog_grace,
             execution_target={'kind': 'script', 'asset_id': name, 'input_ref': {'inputs': inputs},
                               'execution_definition_ref': definition_ref},
             delivery={'mode': 'none'},
         ))
         job_facts.append({'name': name, 'job_id': job['job_id'], 'seconds': seconds,
-                          'channel': channel, 'thread_id': thread.thread_id, 'asset_id': name})
+                          'channel': channel, 'thread_id': thread.thread_id, 'asset_id': name,
+                          'misfire_grace_seconds': job['misfire_grace_seconds']})
     emit(lab, 'jobs_registered', owner=agent.home_paths.owner_id, jobs=job_facts, anchor=anchor,
-         period_seconds=PERIOD_SECONDS, preflight=preflight)
+         period_seconds=period_seconds, preflight=preflight)
     return job_facts
 
 
@@ -166,6 +183,8 @@ def run(args, gateway_port: int, callback_port: int) -> None:
         emit(lab, 'egress_denied', transport='127.0.0.1:1')
     cfg = load_config(lab / CONFIG_NAME)
     coverage = json.loads((lab / COVERAGE_NAME).read_text(encoding='utf-8'))
+    if coverage['period_seconds'] != args.period_seconds:
+        raise ValueError('BENCH_PERIOD_BINDING_MISMATCH：所选周期与实验封存计划不一致')
     local_owner_id, feishu_owner_id = coverage['run_owner_ids']
     feishu_identity = owner_identity_from_owner_id(feishu_owner_id)
     if (local_owner_id != 'local/main' or feishu_identity.provider != 'feishu' or feishu_identity.owner_kind != 'user'
@@ -196,7 +215,7 @@ def run(args, gateway_port: int, callback_port: int) -> None:
                     or scoped_agent.home_paths.owner_id != feishu_owner_id):
                 raise RuntimeError('飞书客户端 owner 与隔离副本不一致')
             probe(lab, agent, scoped_agent, callback_port, args.rounds, preflight=args.preflight,
-                  long_owner=args.long_owner, coverage=coverage)
+                  long_owner=args.long_owner, coverage=coverage, period_seconds=args.period_seconds)
         finally:
             if gateway.poll() is None:
                 gateway.terminate()
@@ -209,7 +228,7 @@ def run(args, gateway_port: int, callback_port: int) -> None:
 
 
 def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, preflight: bool,
-          long_owner: str, coverage: dict) -> None:
+          long_owner: str, coverage: dict, period_seconds: int = DEFAULT_PERIOD_SECONDS) -> None:
     cfg = agent.config
     feishu_actor = owner_identity_from_config(scoped_agent.config).owner_id
     overlap_policy = cfg.scheduler_interval_overlap_policy
@@ -266,45 +285,64 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
         window_start = time.time()
         anchor = window_start + (50 if preflight else 120)
         maintenance = [MaintenanceEvidence(lab, scope, window_start) for scope in (agent, scoped_agent)]
-        local_jobs = schedule(agent, lab, anchor, 'chat', preflight=preflight, long_jobs=1 + (long_owner == 'chat'))
-        feishu_jobs = schedule(scoped_agent, lab, anchor, 'feishu', preflight=preflight, long_jobs=1 + (long_owner == 'feishu'))
+        local_jobs = schedule(agent, lab, anchor, 'chat', preflight=preflight, long_jobs=1 + (long_owner == 'chat'),
+                              period_seconds=period_seconds)
+        feishu_jobs = schedule(scoped_agent, lab, anchor, 'feishu', preflight=preflight,
+                               long_jobs=1 + (long_owner == 'feishu'), period_seconds=period_seconds)
         if time.time() >= anchor:
             raise RuntimeError('注册完毕时起始周期已开始，无法判定首次准时率')
         scopes = ((agent, local_jobs), (scoped_agent, feishu_jobs))
-        slots = tuple(anchor + index * PERIOD_SECONDS for index in range(1 if preflight else rounds))
+        slots = tuple(anchor + index * period_seconds for index in range(1 if preflight else rounds))
         final_slot = slots[-1]
-        spill = (LONG_JOB_SECONDS - PERIOD_SECONDS) * (len(slots) - 1) if overlap_policy != 'skip' else 0
-        deadline = final_slot + (230 if preflight else LONG_JOB_SECONDS + spill + 120)
-        # 保留超期任务首个在飞周期完成时的真实 skip/coalesce；最后一轮内再暂停新派发。
-        stop_new_plans = final_slot + (180 if preflight else 220)
+        longest = max(job['seconds'] for _, jobs in scopes for job in jobs)
+        spill = max(0, longest - period_seconds) * (len(slots) - 1) if overlap_policy != 'skip' else 0
+        deadline = final_slot + (230 if preflight else longest + spill + 120)
+        jitter = max(scoped.scheduler_service.monitor_jitter_window_seconds for scoped, _ in scopes)
+        # 留出最后一个补跑的错峰及领取预算，同时在下一计划槽到来前暂停。
+        pause_delay = max(180, spill + jitter + MAX_CLAIM_DELAY_SECONDS * len(slots) + 10)
+        if pause_delay >= period_seconds:
+            raise RuntimeError('BENCH_PAUSE_WINDOW_UNAVAILABLE：调度补跑预算占满下一周期，见已登记计划')
+        stop_new_plans = final_slot + pause_delay
         tool_probe_results = []
         status_failures = 0
         paused = False
         skip_proofs = {}
         next_tool_probe = anchor + 30
         while time.time() < deadline:
+            now = time.time()
+            if not paused and now >= stop_new_plans:
+                for scoped, jobs in scopes:
+                    pause_plan(scoped, jobs)
+                paused_at = time.time()
+                paused = True
+                emit(lab, 'registration_paused_after_final_slot', paused_at=paused_at,
+                     final_slot=final_slot, next_slot=final_slot + period_seconds)
+                if paused_at >= final_slot + period_seconds:
+                    raise RuntimeError('BENCH_SCHEDULER_PAUSE_LATE：暂停完成时下一周期已到，见 evidence.jsonl')
             for evidence in maintenance:
                 evidence.observe()
+            if not paused and 0 < stop_new_plans - now <= 55:
+                # 暂停前保留写门时间，避免长前台探针拖到未计划的下一周期。
+                if overlap_policy == 'skip' and len(slots) > 1:
+                    for scoped, jobs in scopes:
+                        observe_skipped_slots(lab, scoped, jobs, slots, period_seconds, skip_proofs)
+                time.sleep(min(5, max(0, stop_new_plans - time.time())))
+                continue
             try:
                 probe_status(lab, callback_port, token, client, got, changed, cid, feishu_actor)
             except (OSError, RuntimeError) as error:
                 status_failures += 1
                 emit(lab, 'foreground_probe_error', error_type=type(error).__name__)
             now = time.time()
-            if now >= next_tool_probe and not paused:
+            if not paused and next_tool_probe <= now < stop_new_plans - 55:
                 tool_probe_results += [probe_tool(lab, agent, 'chat'), probe_tool(lab, scoped_agent, 'feishu')]
                 next_tool_probe = now + 90
             if not paused and overlap_policy == 'skip' and len(slots) > 1 and now >= slots[1]:
                 # 控制面探针之间只保留每个已登记长任务、每个到期槽的一条水位证据。
                 for scoped, jobs in scopes:
-                    observe_skipped_slots(lab, scoped, jobs, slots, PERIOD_SECONDS, skip_proofs)
-            if now >= stop_new_plans and not paused:
-                pause_plan(agent, local_jobs)
-                pause_plan(scoped_agent, feishu_jobs)
-                paused = True
-                emit(lab, 'registration_paused_after_final_slot')
+                    observe_skipped_slots(lab, scoped, jobs, slots, period_seconds, skip_proofs)
             # 这里只调节前台采样频率，实际监控脚本的运行时间完全由真实工作填满。
-            time.sleep(25)
+            time.sleep(25 if paused else min(25, max(0, stop_new_plans - time.time())))
         reports = [report_runs(
             lab, scoped, jobs, slots, preflight=preflight, overlap_policy=overlap_policy,
             skip_proofs=skip_proofs,
@@ -329,9 +367,10 @@ def probe(lab: Path, agent, scoped_agent, callback_port: int, rounds: int, *, pr
         clean = (paused and not any(logs.values()) and not status_failures and bool(tool_probe_results)
                  and all(tool_probe_results) and all(not report['issue_counts'] for report in reports) and storage_verified)
         emit(lab, 'round_window_complete', count=rounds, preflight=preflight, clean=clean,
+             anchor=anchor, expected_slots=slots,
              status_failures=status_failures, storage_verified=storage_verified,
              local_events_physical_reclamation=physical, input_eligible_for_full_gate=input_eligible,
-             **{**coverage, 'eligible_for_full_gate': eligible_for_full_gate},
+             **{**coverage, 'eligible_for_full_gate': eligible_for_full_gate, 'period_seconds': period_seconds},
              full_gate_pass=bool(eligible_for_full_gate and clean),
              storage_gate_blockers=gate_blockers,
              successful_tool_samples=sum(tool_probe_results),

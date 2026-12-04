@@ -154,7 +154,8 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
                 else:
                     elapsed = metrics['finished_at'] - metrics['started_at']
                     durations.append(elapsed)
-                    if elapsed < job['seconds'] or min(metrics['rows'], metrics['file_bytes'], metrics['cpu_seconds']) <= 0:
+                    if (metrics.get('duration_seconds') != job['seconds'] or elapsed < job['seconds']
+                            or min(metrics['rows'], metrics['file_bytes'], metrics['cpu_seconds']) <= 0):
                         issue_counts['insufficient_real_work'] += 1
                     for field, expected_families in (
                         ('db_rows_by_family', ('tool_operations', 'records')),
@@ -177,6 +178,7 @@ def report_runs(lab: Path, agent, jobs: list[dict], slots: tuple[float, ...], *,
             outcomes[row['status']] += 1
             emit(lab, 'scheduler_terminal', owner=owner, job_id=job_id, run_id=row['run_id'],
                  status=row['status'], scheduled_for=row['scheduled_for'], started_at=row['started_at'],
+                 planned_work_seconds=job['seconds'],
                  reservation_delay_seconds=row['created_at'] - row['scheduled_for'],
                  dispatch_eligible_at=dispatch_eligible, claim_delay_seconds=claim_delay,
                  claim_after_eligible_seconds=post_slot_delay,

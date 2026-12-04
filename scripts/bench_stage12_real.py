@@ -23,6 +23,8 @@ REPO = Path(__file__).resolve().parents[1]
 LAB_ROOT = Path('/private/tmp')
 CALLBACK_USER = 'ou_stage12_local_replay'
 CONFIG_NAME = 'stage12-config.yaml'
+DEFAULT_PERIOD_SECONDS = 300
+BENCH_PERIODS = (DEFAULT_PERIOD_SECONDS, 600)
 DATA = (
     'runtime.db', 'runtime.db-wal', 'conversations', 'data/conversations', 'compact', 'tasks', 'runs',
     'data/local_store', 'data/telemetry', 'data/tool_operation_results', 'data/scheduler',
@@ -419,6 +421,7 @@ def execute(args) -> None:
     snapshots = prepare(lab, sources, gateway_port, deferred, args.overlap_policy)
     coverage = coverage_plan(source, snapshots, preflight=args.preflight, rounds=args.rounds, deferred=deferred,
                              feishu_source=feishu_source, expected_provenance=expected)
+    coverage['period_seconds'] = args.period_seconds
     (lab / COVERAGE_NAME).write_text(json.dumps(coverage), encoding='utf-8')
     emit(lab, 'coverage_plan', **coverage, scheduler_interval_overlap_policy=args.overlap_policy)
     product = freeze_product(lab, args.product_revision)
@@ -433,6 +436,7 @@ def execute(args) -> None:
     subprocess.run(['/usr/bin/sandbox-exec', '-f', str(profile), sys.executable,
                     str(runner), '--lab', str(lab), '--source', str(source),
                     '--rounds', str(args.rounds), '--inside', str(gateway_port), str(callback_port),
+                    '--period-seconds', str(args.period_seconds),
                     '--long-owner', args.long_owner, *(['--preflight'] if args.preflight else []),
                     *(arg for family in deferred for arg in ('--defer-family', family))],
                    cwd=product, env=env, check=True)
@@ -483,6 +487,8 @@ def main() -> None:
     parser.add_argument('--lab', type=Path, required=True, help='全新的隔离运行目录')
     parser.add_argument('--product-revision', default='HEAD', help='固定被测源码提交，默认启动时的 HEAD')
     parser.add_argument('--rounds', type=int, choices=(0, 2, 3), default=3)
+    parser.add_argument('--period-seconds', type=int, choices=BENCH_PERIODS, default=DEFAULT_PERIOD_SECONDS,
+                        help='隔离基准周期，默认 300 秒，可用 600 秒复核旧基准')
     parser.add_argument('--overlap-policy', choices=('skip', 'coalesce', 'backlog'), default='skip',
                         help='仅应用于本次隔离 Gateway 的定时任务重叠策略')
     parser.add_argument('--long-owner', choices=('chat', 'feishu'), default='chat',

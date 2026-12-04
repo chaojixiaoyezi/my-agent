@@ -23,31 +23,53 @@ def harness(monkeypatch):
 
 
 @pytest.mark.parametrize("policy", ["coalesce", "backlog"])
-def test_long_work_requires_one_success_on_each_due_slot(harness, tmp_path, policy):
+@pytest.mark.parametrize("period", [300, 600])
+def test_long_work_requires_one_success_on_each_due_slot(harness, tmp_path, policy, period):
     _, evidence = harness
-    slots = (1000, 1600)
+    first_at, second_at = 1000, 1000 + period
+    slots = (first_at, second_at)
     first = dict(run_id="first", trigger="due", scheduled_for=1000, created_at=1000,
-                 status="done", started_at=1001, ended_at=1661)
+                 status="done", started_at=1001, ended_at=second_at + 61)
     issues = Counter()
     evidence._report_slots(tmp_path, "o", "j", slots, [first], policy, {}, issues)
     assert issues == {"missing_or_duplicate_successful_slot": 1}
 
-    second = dict(first, run_id="second", scheduled_for=1600, created_at=1661,
-                  started_at=1662, ended_at=2322)
+    second = dict(first, run_id="second", scheduled_for=second_at, created_at=second_at + 61,
+                  started_at=second_at + 62, ended_at=second_at + period + 122)
     issues.clear()
     evidence._report_slots(tmp_path, "o", "j", slots, [first, second], policy, {}, issues)
     assert not issues
 
-    evidence._report_slots(tmp_path, "o", "j", slots, [first, dict(second, scheduled_for=1599)], policy, {}, issues)
+    evidence._report_slots(
+        tmp_path, "o", "j", slots, [first, dict(second, scheduled_for=second_at - 1)], policy, {}, issues,
+    )
     assert issues == {"unexpected_scheduler_terminal": 1, "missing_or_duplicate_successful_slot": 1}
 
 
-def test_skip_uses_terminal_transaction_watermark_before_misfire(harness, tmp_path, monkeypatch):
+def test_benchmark_period_profiles_keep_thirty_jobs_and_three_overruns(harness):
+    bench, _ = harness
+    driver = import_module("stage12_bench.driver")
+    assert bench.DEFAULT_PERIOD_SECONDS == 300
+    with_two_long = driver.monitor_durations(300, preflight=False, long_jobs=2)
+    with_one_long = driver.monitor_durations(300, preflight=False, long_jobs=1)
+    assert len(with_two_long) == len(with_one_long) == 15
+    durations = with_two_long + with_one_long
+    assert sorted(value for value in durations if value > 300) == [330, 345, 360]
+    ordinary = [value for value in durations if value < 300]
+    assert len(ordinary) == 27
+    assert min(ordinary) == 65 and max(ordinary) == 155
+    legacy = driver.monitor_durations(600, preflight=False, long_jobs=2)
+    assert legacy[:2] == (660, 660)
+    assert set(legacy[2:]) == {120, 180, 300}
+
+
+@pytest.mark.parametrize("period", [300, 600])
+def test_skip_uses_terminal_transaction_watermark_before_misfire(harness, tmp_path, monkeypatch, period):
     _, evidence = harness
     store, thread, repo = _setup(tmp_path)
     job, _ = repo.create_job(SchedulerJobCreateRequest(
         name="singleflight", prompt="measure", thread_id=thread.thread_id, now=900,
-        schedule={"kind": "every", "anchor_at": 1000, "every_seconds": 600, "timezone": "UTC"},
+        schedule={"kind": "every", "anchor_at": 1000, "every_seconds": period, "timezone": "UTC"},
     ))
     service = SchedulerService(repo, conversation_store=store,
                                cancel_retry_config_provider=lambda: SimpleNamespace(
@@ -56,30 +78,31 @@ def test_skip_uses_terminal_transaction_watermark_before_misfire(harness, tmp_pa
     wake, = store.wakes.pending()
     claim = service.claim_wake(wake, now=1001).claim
     repo.mark_run_running(claim.run_id, claim.claim_id, now=1001)
-    service.finish(claim, status="done", now=1661)
+    second_at = 1000 + period
+    service.finish(claim, status="done", now=second_at + 61)
     rows, errors = repo.history(job_id=job["job_id"])
     assert not errors
     agent = SimpleNamespace(scheduler_repository=repo, home_paths=SimpleNamespace(owner_id="owner"))
-    slots = (1000, 1600)
+    slots = (1000, second_at)
     job_id = job["job_id"]
-    jobs = [dict(job_id=job_id, seconds=660)]
+    jobs = [dict(job_id=job_id, seconds=period + 60)]
     issues = Counter()
     evidence._report_slots(tmp_path, "owner", job_id, slots, rows, "skip", {}, issues)
     assert issues == {"overlap_skip_unverified": 1}
 
     proofs = {}
-    monkeypatch.setattr(evidence, "time", SimpleNamespace(time=lambda: 1690))
-    evidence.observe_skipped_slots(tmp_path, agent, jobs, slots, 600, proofs)
-    evidence.observe_skipped_slots(tmp_path, agent, jobs, slots, 600, proofs)
+    monkeypatch.setattr(evidence, "time", SimpleNamespace(time=lambda: second_at + 90))
+    evidence.observe_skipped_slots(tmp_path, agent, jobs, slots, period, proofs)
+    evidence.observe_skipped_slots(tmp_path, agent, jobs, slots, period, proofs)
     proof, = proofs.values()
-    assert (proof["last_run_at"], proof["next_run_at"]) == (1661, 2200)
+    assert (proof["last_run_at"], proof["next_run_at"]) == (second_at + 61, second_at + period)
     issues.clear()
     evidence._report_slots(tmp_path, "owner", job_id, slots, rows, "skip", proofs, issues)
     assert not issues
 
-    monkeypatch.setattr(evidence, "time", SimpleNamespace(time=lambda: 1901))
+    monkeypatch.setattr(evidence, "time", SimpleNamespace(time=lambda: second_at + job["misfire_grace_seconds"] + 1))
     proofs.clear()
-    evidence.observe_skipped_slots(tmp_path, agent, jobs, slots, 600, proofs)
+    evidence.observe_skipped_slots(tmp_path, agent, jobs, slots, period, proofs)
     assert not proofs
 
 
