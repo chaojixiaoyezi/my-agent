@@ -6037,6 +6037,13 @@ class _GatewayOwnerMaintenanceController:
             )
 
     def _advance_scoped_scheduler_history(self, identity, key) -> None:
+        from ..agent.scheduler.history_archive import _SOURCE_PARTS
+
+        location = resolve_owner_home_location(self._base_home.root, identity)
+        # 无历史源的 owner 只需轻定位；有源时仍经原完整路径与提交门推进。
+        if not location.owner_home_dir.joinpath(*_SOURCE_PARTS).is_file():
+            self._scheduler_history_scoped.pop(key, None)
+            return
         owner = resolve_owner_home(self._base_home.root, identity)
         if not owner.scheduler_history_jsonl.is_file():
             self._scheduler_history_scoped.pop(key, None)
