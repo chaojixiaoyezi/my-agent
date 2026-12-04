@@ -48,7 +48,7 @@ if any(path.resolve() != runtime for path in paths) or not site.resolve().is_rel
   trap 'rm -rf -- "$staging"' EXIT
   mkdir "$staging/source" "$staging/wheels"
   git -C "$source" archive "$commit" | tar -x -C "$staging/source"
-  MY_AGENT_GIT_SHA="$commit" "$python_bin" -I -m pip wheel --no-deps "$staging/source" --wheel-dir "$staging/wheels"
+  MY_AGENT_GIT_SHA="$commit" "$python_bin" -I -m pip wheel --no-deps "$staging/source" --wheel-dir "$staging/wheels" >&2
   set -- "$staging"/wheels/my_agent-*.whl
   if [[ $# != 1 || ! -f "$1" ]]; then
     printf '本次构建必须产出一个 my-agent wheel。尚未安装，请检查构建输出。\n' >&2
@@ -60,7 +60,7 @@ if any(path.resolve() != runtime for path in paths) or not site.resolve().is_rel
       unset "$name"
     done < <(compgen -e PIP_)
     export PIP_CONFIG_FILE=/dev/null
-    reinstall_runtime_wheel "$python_bin" "$1" -I
+    reinstall_runtime_wheel "$python_bin" "$1" -I >&2
   )
   "$python_bin" -IB - "$commit" <<'PY'
 import json

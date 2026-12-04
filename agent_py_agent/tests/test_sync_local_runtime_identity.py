@@ -50,6 +50,9 @@ runtime = Path(os.environ["CANDIDATE"])
 site = runtime / "lib/site-packages"
 args = sys.argv[1:]
 if args[:4] == ["-I", "-m", "pip", "wheel"]:
+    print("Processing source checkout")
+    if os.environ.get("FAIL_WHEEL"):
+        sys.exit(42)
     args = args[1:]
     assert args[3] == "--no-deps"
     assert Path(args[4], "source.txt").read_text() == "committed"
@@ -61,6 +64,9 @@ if args[:4] == ["-I", "-m", "pip", "wheel"]:
     wheel = Path(args[6], "my_agent-0.3.0-py3-none-any.whl")
     wheel.write_text(os.environ["MY_AGENT_GIT_SHA"])
 elif args[:4] == ["-I", "-m", "pip", "install"]:
+    print("Processing my_agent wheel")
+    if os.environ.get("FAIL_INSTALL"):
+        sys.exit(53)
     args = args[1:]
     assert args[3:-1] == ["--no-compile", "--no-deps", "--force-reinstall"]
     assert {key: value for key, value in os.environ.items() if key.startswith("PIP_")} == {
@@ -129,3 +135,21 @@ def test_sync_checks_frozen_commit_against_both_installed_stamps(candidate, stal
         assert installed_stamp == expected
         assert invocation.returncode == 0, invocation.stderr
         assert json.loads(invocation.stdout) == {"git_sha": head, "runtime_prefix": str(runtime)}
+    assert "Processing source checkout" in invocation.stderr
+    assert "Processing my_agent wheel" in invocation.stderr
+
+
+@pytest.mark.parametrize(("failure", "code", "last_message"), [
+    ("FAIL_WHEEL", 42, "Processing source checkout"),
+    ("FAIL_INSTALL", 53, "Processing my_agent wheel"),
+])
+def test_sync_keeps_pip_failure_code_and_empty_stdout(candidate, failure, code, last_message):
+    repo, runtime, _, env, _ = candidate
+    invocation = subprocess.run(
+        ["bash", str(_SYNC), str(runtime), str(repo)],
+        env={**env, failure: "1"}, text=True, capture_output=True, timeout=30,
+    )
+
+    assert invocation.returncode == code
+    assert invocation.stdout == ""
+    assert invocation.stderr.rstrip().endswith(last_message)
