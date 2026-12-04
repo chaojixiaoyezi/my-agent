@@ -211,7 +211,7 @@ def test_native_git_readonly_helper_with_actual_repository():
 # LLM: 仅用Git输出替身检查授权目录内的投影；不声称临时目录是真实仓库。
 # 函数用途: 检查分支、重命名及带换行文件名的NUL解析。
 def test_git_projection_of_authorized_workspace(case, monkeypatch):
-    monkeypatch.setattr(files, "_stat", lambda *args, **kwargs: SimpleNamespace(st_mode=0o040700))
+    (case.root / ".git").mkdir()
     valid_diff = "diff --git a/new.txt b/new.txt\n--- a/new.txt\n+++ b/new.txt\n@@ -1 +1 @@\n+changed\n"
     outputs = iter([("## main...origin/main\x00 M with\nnewline.txt\x00R  new.txt\x00old.txt\x00", False), ("unheaded\n" + valid_diff, False)])
     monkeypatch.setattr(files, "_git", lambda *args: next(outputs))
@@ -264,7 +264,7 @@ def test_package_projection_and_identity_delegate(monkeypatch):
 # 函数用途: 防止Git路径中的父/叶链接逃到另一个owner。
 @pytest.mark.parametrize("path", ["shortcut", "shortcut/secret"])
 def test_git_rejects_symlink_path_before_backend(case, monkeypatch, path):
-    monkeypatch.setattr(files, "_stat", lambda *args, **kwargs: SimpleNamespace(st_mode=0o040700))
+    (case.root / ".git").mkdir()
     (case.other.home_dir / "secret").write_text("outside")
     (case.root / "shortcut").symlink_to(case.other.home_dir)
     calls = []
@@ -739,7 +739,7 @@ def test_r5_case_insensitive_protected_dirs_forbidden(case, monkeypatch, alias):
             with pytest.raises(HostAPIError) as err_up:
                 files.upload_workspace_file(case.context, {"workspace_dir": root_val, "path": "probe.txt", "data_base64": encoded})
             assert err_up.value.code == "WORKSPACE_PATH_INVALID"
-    monkeypatch.setattr(files, "_stat", lambda *args, **kwargs: SimpleNamespace(st_mode=0o040700))
+    (case.root / ".git").mkdir()
     outputs = iter([
         ("## main\x00 M data/secret.txt\x00 M src/app.py\x00", False),
         (
@@ -755,7 +755,7 @@ def test_r5_case_insensitive_protected_dirs_forbidden(case, monkeypatch, alias):
         ),
     ])
     recorded = []
-    monkeypatch.setattr(files, "_git", lambda _fd, args: recorded.append(args) or next(outputs))
+    monkeypatch.setattr(files, "_git", lambda _fd, args, _deadline: recorded.append(args) or next(outputs))
     git_res = files.inspect_workspace_git(case.context, {"workspace_dir": str(case.root), "path": ":(exclude,icase)agent_py_agent"})
     assert recorded[0][recorded[0].index("--") + 1] == ":(literal):(exclude,icase)agent_py_agent"
     assert git_res["changed_files"] == [{"status": "M", "path": "src/app.py"}]

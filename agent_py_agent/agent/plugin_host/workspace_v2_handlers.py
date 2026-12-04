@@ -13,6 +13,7 @@ import subprocess
 import sys
 import time
 from contextlib import contextmanager
+from dataclasses import dataclass
 from os import stat as _stat
 from pathlib import Path
 
@@ -31,6 +32,18 @@ from .capabilities_v2_handlers import _parts
 from .errors import HostAPIError
 
 _MAX, _GIT_MAX = 20 * 1024 * 1024, 256 * 1024
+
+
+@dataclass(frozen=True)
+class _GitInspectionLimits:
+    timeout_seconds: float = 5.0
+    max_entries: int = 20_000
+    max_depth: int = 64
+
+
+_GIT_LIMITS = _GitInspectionLimits()
+
+
 # LLM: 内外工作根及子路径均按Unicode casefold与inode拒绝.git及宿主控制目录/runs，不能误杀普通前缀。
 # 函数用途: 拒绝把当前家目录内的运行状态当作工作区文件。
 def _forbid_internal(home, target):
@@ -195,15 +208,33 @@ class _Spec(str):
     pass
 # LLM: 固定argv禁shell、外部diff/fsmonitor和锁写；管道最多读256KiB+1，超时/超量立即清理子进程。
 # 函数用途: 在已持目录FD内执行一条有界只读Git命令。
-def _git(descriptor, arguments):
-    output, deadline = bytearray(), time.monotonic() + 5.0
+def _git_remaining(deadline, *, retryable=True):
+    remaining = deadline - time.monotonic()
+    if remaining <= 0:
+        raise _git_timeout(retryable)
+    return remaining
+
+
+def _git_timeout(retryable):
+    return HostAPIError("WORKSPACE_GIT_TIMEOUT", 503 if retryable else 504,
+                        message="Git 查询超出时间预算，请稍后重试。")
+
+
+def _git(descriptor, arguments, deadline=None):
+    output = bytearray()
+    shared_deadline = deadline is not None
+    if not shared_deadline:
+        deadline = time.monotonic() + _GIT_LIMITS.timeout_seconds
+    _git_remaining(deadline, retryable=shared_deadline)
     env = {"PATH": os.defpath, "GIT_CONFIG_NOSYSTEM": "1", "GIT_CONFIG_GLOBAL": os.devnull, "GIT_OPTIONAL_LOCKS": "0", "GIT_ATTR_NOSYSTEM": "1", "GIT_NO_LAZY_FETCH": "1"}
     lit = () if any(isinstance(a, _Spec) for a in arguments) else ("--literal-pathspecs",)
     git = ["git", "--no-pager", *lit, "--attr-source=4b825dc642cb6eb9a060e54bf8d69288fbee4904", "-c", "core.attributesFile=" + os.devnull, "-c", "core.fsmonitor=false", "-c", "color.ui=never", "-c", "color.diff=never", "-c", "color.status=never", "-c", "diff.noprefix=false", "-c", "diff.mnemonicPrefix=false", "-c", "diff.srcPrefix=a/", "-c", "diff.dstPrefix=b/", "-c", "core.worktree=.", *arguments]
+    if shared_deadline:
+        git.insert(1, "--git-dir=.git")
     command = [sys.executable, "-c", "import os,sys; os.fchdir(int(sys.argv[1])); os.execvpe(sys.argv[2],sys.argv[2:],os.environ)", str(descriptor), *git]
     with subprocess.Popen(command, cwd="/", pass_fds=(descriptor,), env=env, stdout=subprocess.PIPE, stderr=subprocess.STDOUT) as process:
         try:
-            while fd_ready(process.stdout, timeout=max(0, deadline - time.monotonic())):
+            while fd_ready(process.stdout, timeout=_git_remaining(deadline, retryable=shared_deadline)):
                 chunk = os.read(process.stdout.fileno(), min(65536, _GIT_MAX + 1 - len(output)))
                 if not chunk:
                     break
@@ -212,12 +243,12 @@ def _git(descriptor, arguments):
                     process.kill()
                     break
             else:
-                raise subprocess.TimeoutExpired(command, 5.0)
-            process.wait(timeout=max(0.001, deadline - time.monotonic()))
+                raise _git_timeout(shared_deadline)
+            process.wait(timeout=_git_remaining(deadline, retryable=shared_deadline))
             if process.returncode and len(output) <= _GIT_MAX:
                 raise HostAPIError("WORKSPACE_GIT_FAILED")
         except subprocess.TimeoutExpired:
-            raise HostAPIError("WORKSPACE_GIT_TIMEOUT", 504) from None
+            raise _git_timeout(shared_deadline) from None
         finally:
             if process.poll() is None:
                 process.kill()
@@ -269,25 +300,91 @@ def _git_filter(home, root, status, diff):
         if len(hp) == 2 and _ok((*hp, *ren, *pm)):
             kept.append(chunk)
     return branch, changed, "".join(kept)
+def _git_metadata_changed():
+    return HostAPIError("WORKSPACE_GIT_METADATA_CHANGED", 503,
+                        message="Git 元数据在核验期间发生变化，请稍后重试。")
+
+
+def _git_metadata_limit():
+    return HostAPIError("WORKSPACE_GIT_METADATA_LIMIT", 503,
+                        message="Git 元数据超出核验项数或深度上限，请在仓库维护后重试。")
+
+
+def _git_metadata_denied():
+    return HostAPIError("WORKSPACE_GIT_EXTERNAL_METADATA_DENIED", 403,
+                        message="Git 元数据含外置引用、链接或特殊文件，请使用独立仓库。")
+
+
+def _check_git_metadata(descriptor, deadline, remaining, max_depth):
+    # 每次启动从持有的工作区 FD 重新检查，两个命令共用请求总预算。
+
+    def scan(parent, name, observed, depth):
+        nonlocal remaining
+        _git_remaining(deadline)
+        if depth > max_depth:
+            raise _git_metadata_limit()
+        directory = os.open(name, os.O_RDONLY | os.O_DIRECTORY | os.O_NOFOLLOW, dir_fd=parent)
+        try:
+            expected = _entry_identity(observed)
+            if _entry_identity(os.fstat(directory)) != expected:
+                raise _git_metadata_changed()
+            with os.scandir(directory) as entries:
+                for entry in entries:
+                    _git_remaining(deadline)
+                    if remaining == 0:
+                        raise _git_metadata_limit()
+                    remaining -= 1
+                    if entry.name.casefold() in {"commondir", "alternates", "attributes"}:
+                        raise _git_metadata_denied()
+                    info = entry.stat(follow_symlinks=False)
+                    if stat.S_ISDIR(info.st_mode):
+                        scan(directory, entry.name, info, depth + 1)
+                    elif not stat.S_ISREG(info.st_mode) or info.st_nlink != 1:
+                        raise _git_metadata_denied()
+            if _entry_identity(os.fstat(directory)) != expected:
+                raise _git_metadata_changed()
+        finally:
+            os.close(directory)
+
+    _git_remaining(deadline)
+    observed = _stat(".git", dir_fd=descriptor, follow_symlinks=False)
+    if not stat.S_ISDIR(observed.st_mode):
+        raise _git_metadata_denied()
+    try:
+        scan(descriptor, ".git", observed, 0)
+    except (FileNotFoundError, NotADirectoryError):
+        raise _git_metadata_changed() from None
+    _git_remaining(deadline)
+    return _entry_identity(observed), remaining
+
+
+def _check_git_metadata_root(descriptor, expected, deadline):
+    _git_remaining(deadline)
+    try:
+        observed = _stat(".git", dir_fd=descriptor, follow_symlinks=False)
+    except FileNotFoundError:
+        raise _git_metadata_changed() from None
+    if not stat.S_ISDIR(observed.st_mode):
+        raise _git_metadata_denied()
+    if _entry_identity(observed) != expected:
+        raise _git_metadata_changed()
+
+
 # LLM: Git启动前核目标控制目录和nofollow；NUL分隔保留换行/空格文件名，状态不足时不宣称clean。
 # 函数用途: 返回Git分支、变更清单和有界diff；workspace.git.inspect可由注册层映射同一函数。
 def inspect_workspace_git(context, payload):
-    path = "/".join(_parts(payload["path"])) if payload.get("path") else ""
+    limits = _GIT_LIMITS
+    deadline = time.monotonic() + limits.timeout_seconds
+    parts = _parts(payload["path"]) if payload.get("path") else ()
+    path = "/".join(parts)
     with _directory(context, payload) as (root, prefix, descriptor):
         home = context.owner_home.home_dir
         _forbid_internal(home, root / path)
-        # 外置gitdir/commondir和对象库链接不在单项目文件根内，保守拒绝而不扩大目录授权。
-        if not stat.S_ISDIR(_stat(".git", dir_fd=descriptor, follow_symlinks=False).st_mode):
-            raise HostAPIError("WORKSPACE_GIT_EXTERNAL_METADATA_DENIED", 403)
-        for folder, directories, names in os.walk(root / ".git", followlinks=False):
-            for name in (*directories, *names):
-                info = (Path(folder) / name).lstat()
-                if stat.S_ISLNK(info.st_mode) or stat.S_ISREG(info.st_mode) and info.st_nlink != 1 or name in {"commondir", "alternates", "attributes"}:
-                    raise HostAPIError("WORKSPACE_GIT_EXTERNAL_METADATA_DENIED", 403)
-        if path:
-            parent = open_directory_beneath(root.anchor, (*prefix, *_parts(path)[:-1]), require_dir_fd=True)
+        if parts:
+            _git_remaining(deadline)
+            parent = open_directory_beneath(root.anchor, (*prefix, *parts[:-1]), require_dir_fd=True)
             try:
-                if stat.S_ISLNK(os.stat(_parts(path)[-1], dir_fd=parent, follow_symlinks=False).st_mode):
+                if stat.S_ISLNK(os.stat(parts[-1], dir_fd=parent, follow_symlinks=False).st_mode):
                     raise HostAPIError("WORKSPACE_PATH_INVALID")
             except FileNotFoundError:
                 pass
@@ -296,9 +393,16 @@ def inspect_workspace_git(context, payload):
         ex = [_Spec(f":(exclude,icase){home.joinpath(*p).relative_to(root).as_posix()}")
               for p in (*HOST_STATE_OWNER_DIRS, ("runs",)) if home.joinpath(*p).is_relative_to(root)]
         specs = [_Spec(f":(literal){path or '.'}"), *ex]
-        status, limited = _git(descriptor, ["status", "--porcelain=v1", "-b", "-z", "--ignore-submodules=all", "--", *specs])
-        diff, truncated = _git(descriptor, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", *specs])
+        metadata, remaining = _check_git_metadata(descriptor, deadline, limits.max_entries, limits.max_depth)
+        _check_git_metadata_root(descriptor, metadata, deadline)
+        status, limited = _git(descriptor, ["status", "--porcelain=v1", "-b", "-z", "--ignore-submodules=all", "--", *specs], deadline)
+        _check_git_metadata_root(descriptor, metadata, deadline)
+        metadata, _ = _check_git_metadata(descriptor, deadline, remaining, limits.max_depth)
+        _check_git_metadata_root(descriptor, metadata, deadline)
+        diff, truncated = _git(descriptor, ["diff", "--no-color", "--no-ext-diff", "--no-textconv", "--ignore-submodules=all", "--", *specs], deadline)
+        _check_git_metadata_root(descriptor, metadata, deadline)
         branch, changed, diff = _git_filter(home, root, status, diff)
+        _git_remaining(deadline)
         return {"branch": branch, "clean": not changed and not diff and not limited and not truncated,
                 "changed_files": changed, "diff": diff, "truncated": limited or truncated}
 
