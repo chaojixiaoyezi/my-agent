@@ -389,41 +389,27 @@ class RequestDomain:
 #   读取canonical虚拟快照（冷段+热尾），位置是虚拟字节坐标；冷段缺失/损坏不当作无回复的空成功。
 # 函数用途: 返回一个有界最终回复片段和可重建的内部位置。
 def request_replies(store, facts, position):
-    from .history import (
-        HISTORY_RECORD_MAX_BYTES,
-        _canonical,
-        _entry,
-        _scan,
-        _verify_current,
-        _visible_content,
-    )
+    from .history import _canonical, _read_entry, _verify_current
+    from .history_snapshot import prove_snapshot
 
     tid = facts["thread_id"]
+    prior = position.get("anchor")
     try:
-        if position.get("anchor"):
-            _verify_current(store, tid, position["anchor"])
+        if prior:
+            _verify_current(store, tid, prior)
         with _canonical(store, tid) as handle:
-            if position.get("anchor"):
-                _verify_reply_handle(handle, position["anchor"])
-            handle.seek(0)
-            through = handle.seek(0, 2)
-            _, _, anchor, bad = _scan(handle, through, tid, 0, {"limit": 1, "max_content_bytes": 1})
-            if bad:
-                raise HostAPIError("STORE_UNAVAILABLE", 503)
+            through = handle.end
+            # 续读已在打开前核过冷段，选中的冷段单独核对，返回前再确认同一布局。
+            anchor = prove_snapshot(handle, through, prior=prior, cold_preverified=prior is not None)
             offset, content_offset = position.get("offset", 0), position.get("content_offset", 0)
             if not 0 <= offset <= through:
                 raise HostAPIError("CURSOR_EXPIRED", 410)
             handle.seek(offset)
+            handle.begin_selection(offset)
             rows = []
             while handle.tell() < through:
                 start = handle.tell()
-                raw = handle.readline(HISTORY_RECORD_MAX_BYTES + 1)
-                if len(raw) > HISTORY_RECORD_MAX_BYTES:
-                    raise HostAPIError("PAYLOAD_TOO_LARGE", 413)
-                if not raw.endswith(b"\n"):
-                    raise HostAPIError("STORE_UNAVAILABLE", 503)
-                entry = _entry(raw, tid)
-                visible = _visible_content(entry)
+                entry, visible = _read_entry(handle, through, tid)
                 linked = any(entry.metadata.get(key) == facts["request_id"] for key in
                              ("turn_id", "gateway_request_id", "background_transcript_request_id"))
                 offset = handle.tell()
@@ -439,9 +425,8 @@ def request_replies(store, facts, position):
                     "content": piece, "offset_bytes": content_offset, "complete": end == len(text)})
                 offset, content_offset = (offset, 0) if end == len(text) else (start, end)
                 break
-        if position.get("anchor"):
-            _verify_current(store, tid, position["anchor"])
-        _verify_current(store, tid, anchor)
+            handle.verify_selection(anchor)
+            _verify_current(store, tid, anchor)
         return rows, {"anchor": anchor, "offset": offset, "content_offset": content_offset}, offset < through
     except FileNotFoundError:
         if position:
@@ -451,14 +436,6 @@ def request_replies(store, facts, position):
         raise
     except (OSError, ValueError, TypeError, OverflowError, RecursionError, DataCorruptionError):
         raise HostAPIError("STORE_UNAVAILABLE", 503) from None
-
-
-# LLM: 验证的是本次已打开的canonical快照，不再开路径；分块核完整旧虚拟前缀，追加合法，换inode/截短/改写均409。
-# 函数用途: 拒绝旧锚点预检与实际打开之间发生的回复文件替换。
-def _verify_reply_handle(handle, anchor):
-    from .history import _verify_snapshot
-
-    _verify_snapshot(handle, anchor)
 
 
 # LLM: revision来自原请求当前代次及cancel/终态事实，不保存第二套可变版本。

@@ -180,7 +180,7 @@ def request_events(conversation, authorized):
                                           "kind": kind, "created_at": stamp, "data": data})
 
 
-# LLM: 顺序固定为原过程→最终消息→规范终态；空闲不推进sequence，续读位置只在原MAC内保存。
+# LLM: 顺序固定为原过程→最终消息→规范终态；空闲推进已检查的回复字节，事件序号只在发出事件时推进。
 # 函数用途: 选择下一条公开事件并推进其准确字节位置，不用多层分支拼状态。
 def _next_request_event(paths, store, facts, position, *, progress_reader=None):
     from datetime import datetime, timezone
@@ -193,8 +193,8 @@ def _next_request_event(paths, store, facts, position, *, progress_reader=None):
         return progress
     stamp = datetime.now(timezone.utc).isoformat().replace("+00:00", "Z")
     rows, reply, more = request_replies(store, facts, position.get("reply", {}))
+    position["reply"] = reply
     if rows:
-        position["reply"] = reply
         row = rows[0]
         return "assistant_delta", {"message_id": row["message_id"], "part": "final",
             "offset_bytes": row["offset_bytes"], "text": row["content"]}, stamp
