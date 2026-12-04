@@ -1,6 +1,8 @@
+import pytest
 from test_hotfix_20261203_w2_retire import _tick, _world
 
 from agent_py_agent.agent import owner_wake_discovery
+from agent_py_agent.agent.conversation.task_locator import resolve_task_location
 from agent_py_agent.agent.gateway_parts import owner_retention
 
 
@@ -116,3 +118,59 @@ def test_readiness_page_resumes_unexamined_candidates_after_budget(tmp_path, mon
         assert checked == ["ordinary-0", "ordinary-1", "ordinary-2"]
     finally:
         owner_retention.shutdown_owner_retirement(supervisor)
+
+
+
+@pytest.mark.parametrize("parts", [("local", "regular"), ("providers", "feishu", "users", "scoped")])
+def test_cold_wake_discovery_advances_bounded_legacy_pages(tmp_path, monkeypatch, parts):
+    home = tmp_path.joinpath("owners", *parts)
+    link = home / "workspace" / "runtime" / "workspaces" / "original" / "conversations" / "tasks" / "legacy.json"
+    link.parent.mkdir(parents=True)
+    link.write_text('{"task_id":"legacy","status":"active"}', encoding="utf-8")
+
+    for index in range(8):
+        state = home / "tasks" / "2026-08-08" / f"task-{index}" / "work" / "state.json"
+        state.parent.mkdir(parents=True)
+        state.write_text('{"task_id":"irrelevant","status":"done"}', encoding="utf-8")
+    state.write_text('{"task_id":"legacy","status":"RUNNING"}', encoding="utf-8")
+    read = owner_wake_discovery._RetirementRead
+    monkeypatch.setattr(owner_wake_discovery, "_RetirementRead", lambda deadline: read(deadline, entries=2))
+
+    def forbid_legacy_reconcile(*args, **kwargs):
+        raise AssertionError("cold discovery must not invoke the unbounded runtime consumer")
+
+    monkeypatch.setattr(owner_wake_discovery, "unfinished_task_ids", forbid_legacy_reconcile)
+    owner_state = owner_wake_discovery._owner_fact_kind
+    assert owner_state(home) == "unknown"
+    assert any(owner_state(home) == "hard" for _ in range(20))
+    assert owner_state(home) == "hard"
+    state.write_text('{"task_id":"legacy","status":"done"}', encoding="utf-8")
+    assert owner_state(home) != "hard"
+
+
+
+def test_cold_wake_discovery_reuses_positive_task_locator(tmp_path, monkeypatch):
+    home = tmp_path
+    link = home / "workspace" / "runtime" / "workspaces" / "main" / "conversations" / "tasks" / "legacy.json"
+    link.parent.mkdir(parents=True)
+    link.write_text('{"task_id":"legacy","status":"active"}', encoding="utf-8")
+    root = home / "tasks" / "2026-08-08" / "legacy"
+    state = root / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"task_id":"legacy","status":"RUNNING","owner_id":"local/main"}', encoding="utf-8")
+    located = resolve_task_location(home, "legacy")
+    assert located["status"] == "found" and located["path"] == str(root)
+    original = owner_wake_discovery._task_discovery_paths
+
+    def indexed_only(root, *, links):
+        assert links, "canonical locator hit should avoid the legacy directory scan"
+        return original(root, links=links)
+
+    monkeypatch.setattr(owner_wake_discovery, "_task_discovery_paths", indexed_only)
+    assert any(owner_wake_discovery._has_unfinished_task_ledger(home) for _ in range(4))
+
+
+
+def test_missing_bound_conversation_retains_owner(tmp_path):
+    assert (owner_wake_discovery.owner_retirement_readiness(tmp_path, current_store=tmp_path / "known-store")
+            is owner_wake_discovery.OwnerRetirementState.UNKNOWN)

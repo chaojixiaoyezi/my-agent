@@ -244,7 +244,10 @@ class _ActivityDiscovery:
                     return OwnerWakeDiscoveryPage((), after_cursor, scanned)
                 if self.note_owner is not None:
                     self.note_owner(key, target.home_dir)
-                self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
+                if kind == "unknown":
+                    self.index.note_facts(key, None, None, revision=revision)
+                else:
+                    self.index.note_facts(key, kind == "hard", kind == "soft", revision=revision)
             except Exception:
                 self._sweep_failed = True
                 try:
@@ -689,6 +692,9 @@ def seed_registry_page_from_disk(
 def _owner_fact_kind(owner_home: Path) -> str:
     tick = _WAKE_REPAIR_TICK.set(False)
     try:
+        # 旧账本有自己的续点与正事实复核。不能在另一个缓存里把未完页当成无活。
+        if _has_task_discovery_sources(owner_home):
+            return _evaluate_owner_fact_kind(owner_home, [])
         return _owner_fact_kind_cached(owner_home)
     finally:
         _WAKE_REPAIR_TICK.reset(tick)
@@ -785,11 +791,12 @@ def _evaluate_owner_fact_kind(owner_home: Path, deadlines: list[float]) -> str:
     策展 interval/退避/日终、执行权锁重探);调用方用它决定缓存有效期,传空列表即
     "只按文件事实失效"。
     """
-    if _owner_has_hard_facts(owner_home, deadline_out=deadlines):
+    hard = _owner_has_hard_facts(owner_home, deadline_out=deadlines)
+    if hard:
         return "hard"
     if _owner_has_soft_facts(owner_home, deadline_out=deadlines):
         return "soft"
-    return "none"
+    return "unknown" if hard is None else "none"
 
 
 def _cached_owner_fact_kind(cache_key: str) -> _OwnerFactCacheEntry | None:
@@ -839,19 +846,10 @@ def _owner_fact_signature(owner_home: Path) -> tuple[tuple[str, tuple[Any, ...]]
         parts.append((f"policies:{root}", _dir_entries_signature(root / "progress_policies", "*.json")))
         parts.append((f"messages:{root}", _dir_entries_signature(root / "messages", "*.jsonl")))
     parts.append(("agents", _pending_subagent_signature(owner_home)))
-    parts.append(
-        (
-            "task_links",
-            _dir_entries_signature(
-                owner_home / "workspace" / "runtime" / "workspaces",
-                "*/conversations/tasks/*.json",
-            ),
-        )
-    )
-    for root_name in ("runs", "tasks"):
-        parts.append(
-            (f"ledger:{root_name}", _dir_entries_signature(owner_home / root_name, "*/*/work/state.json"))
-        )
+    # 启用旧账本时发现层读取自己的有界游标，因此聚合摘要只签起始代次。
+    parts.append(("task_links", _dir_own_signature(owner_home.joinpath(*_TASK_DISCOVERY_WORKSPACE))))
+    for label in ("tasks", "runs"):
+        parts.append((f"ledger:{label}", _dir_own_signature(owner_home / label)))
     parts.append(("audit", _dir_entries_signature(owner_home / "audit", "*.jsonl")))
     for relative in (
         "memory_policy.json",
@@ -892,20 +890,9 @@ def _file_signature(path: Path) -> tuple[Any, ...]:
 # 函数用途: 为事实缓存提供目录签名，不在每轮重新遍历历史状态。
 def _dir_entries_signature(root: Path, pattern: str) -> tuple[Any, ...]:
     try:
-        if pattern == "*/*/work/state.json":
-            return tuple(scan.signature for scan in _ledger_directory_scans(root)), _directory_fp(root)
-        if pattern == "*/conversations/tasks/*.json":
-            folders = _conversation_task_link_dirs(root)
-            if folders is None:
-                return (("scan_error",),)
-            return tuple(_directory_scan(folder, "link").signature for folder in folders), _directory_fp(root)
-        if "/" not in pattern:
-            return _directory_scan(root, "flat", pattern).signature
-        paths = sorted(root.glob(pattern))
+        return _directory_scan(root, "flat", pattern).signature
     except OSError:
-        return (("glob_error",),)
-    entries = tuple((str(path), *_file_signature(path)) for path in paths)
-    return (entries, _dir_own_signature(root))
+        return (("scan_error",),)
 
 
 def _dir_own_signature(root: Path) -> tuple[int, ...]:
@@ -1203,6 +1190,8 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
     try:
         if read.stamp(home, directory=True) is None:
             return OwnerRetirementState.UNKNOWN
+        if current_store is not None and read.stamp(Path(current_store), directory=True) is None:
+            return OwnerRetirementState.UNKNOWN
         if (_runtime_retirement_present(home, read)
                 or any(_retirement_conversation_present(home, root, read, now)
                        for root in _retirement_store_roots(home, read, current_store))
@@ -1211,12 +1200,12 @@ def owner_retirement_readiness(home: Path, *, current_store=None, deadline=None)
                 or _retirement_scheduler_present(home, read, now)):
             return OwnerRetirementState.PRESENT
         read.verify()
-    except (OSError, ValueError, TypeError, KeyError, RuntimeError, sqlite3.Error):
+    except (OSError, ValueError, TypeError, KeyError, AttributeError, OverflowError, RuntimeError, sqlite3.Error):
         return OwnerRetirementState.UNKNOWN
     return OwnerRetirementState.SETTLED
 
 
-def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool:
+def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool | None:
     from .business_spaces.gap158_w6_notify import notification_deadline
     from .conversation.process_events import owner_has_pending_process_completions
 
@@ -1235,12 +1224,11 @@ def _owner_has_hard_facts(owner_home: Path, *, deadline_out: list[float] | None 
         if (_has_pending_wake_signal(store_root, owner_home=owner_home, deadline_out=deadline_out)
                 or _has_enabled_progress_policy(store_root, owner_home=owner_home, deadline_out=deadline_out)):
             return True
-    return (
-        owner_has_pending_process_completions(owner_home)
-        or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out)
-        or _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
-        or _has_due_scheduler_fact(owner_home, deadline_out=deadline_out)
-    )
+    if (owner_has_pending_process_completions(owner_home)
+            or _has_unfinished_subagent_run(owner_home, deadline_out=deadline_out)
+            or _has_due_scheduler_fact(owner_home, deadline_out=deadline_out)):
+        return True
+    return _has_unfinished_task_ledger(owner_home, deadline_out=deadline_out)
 
 
 def _owner_has_soft_facts(owner_home: Path, *, deadline_out: list[float] | None = None) -> bool:
@@ -1651,9 +1639,11 @@ def _main_run_row_for_task(repo: RuntimeRepository, task_id: str):
 # LLM: 现行根目录权威优先，兼容data布局；不经写repo，由SQLite管理旁文件及并发读锁。
 # 函数用途: 为静止探针提供短时只读连接，读取期间权威变化或缺失时放弃静止证明。
 @contextmanager
-def _quiescent_probe_connection(owner_home: Path, *, deadline: float | None = None) -> Iterator[sqlite3.Connection | None]:
-    primary = db_path = runtime_db_path(owner_home)
-    if not db_path.exists() and not db_path.is_symlink():
+def _quiescent_probe_connection(
+    owner_home: Path, *, deadline: float | None = None, database: Path | None = None,
+) -> Iterator[sqlite3.Connection | None]:
+    primary = db_path = database if database is not None else runtime_db_path(owner_home)
+    if database is None and not db_path.exists() and not db_path.is_symlink():
         db_path = owner_home / "data" / "runtime.db"
     if owner_home.is_symlink() or db_path.is_symlink() or db_path.parent.is_symlink() or not db_path.is_file():
         yield None
@@ -2801,17 +2791,254 @@ def _read_json_object_at(path: Path) -> dict[str, Any]:
     return payload if isinstance(payload, dict) else {}
 
 
-def _has_unfinished_task_ledger(
-    owner_home: Path,
-    *,
-    deadline_out: list[float] | None = None,
-) -> bool:
-    """owner 名下普通任务账本是否有未完成的(见 unfinished_task_ids)。
+_TASK_DISCOVERY_SCANS: OrderedDict = OrderedDict()
+_TASK_DISCOVERY_SCAN_LOCK = threading.Lock()
+_TASK_DISCOVERY_WORKSPACE = ("workspace", "runtime", "workspaces")
 
-    主代理要靠 tick 驱动续跑;gateway 重启/逐出后发现层不认 RUNNING 账本 → owner
-    永不进池 → 任务停摆(真机:celery 复刻 RUNNING 6h 无人驱动,主代理会话停在闸门
-    拦截处)。"""
-    return bool(unfinished_task_ids(owner_home, deadline_out=deadline_out))
+
+def _has_task_discovery_sources(home):
+    return (home / "tasks").is_dir() or (home / "runs").is_dir()
+
+
+def _task_discovery_names(home, parts):
+    directory = home.joinpath(*parts)
+    generation = _retirement_source_stamp(directory, directory=True)
+    if generation is None:
+        return
+    cursor = {}
+    while True:
+        names, following, complete = directory_page(home, parts, cursor, STORAGE_LANE_SLICE_ENTRIES,
+                                                   require_dir_fd=False)
+        if generation != _retirement_source_stamp(directory, directory=True):
+            raise BlockingIOError("owner task discovery directory changed")
+        yield from names
+        if generation != _retirement_source_stamp(directory, directory=True):
+            raise BlockingIOError("owner task discovery directory changed")
+        if complete:
+            return
+        if not names and following == cursor:
+            raise BlockingIOError("owner task discovery cursor stalled")
+        cursor = following
+
+
+def _task_discovery_paths(home, *, links):
+    if links:
+        for workspace in _task_discovery_names(home, _TASK_DISCOVERY_WORKSPACE):
+            yield None
+            if not home.joinpath(*_TASK_DISCOVERY_WORKSPACE, workspace).is_dir():
+                continue
+            folder = (*_TASK_DISCOVERY_WORKSPACE, workspace, "conversations", "tasks")
+            for name in _task_discovery_names(home, folder):
+                yield (*folder, name) if name.endswith(".json") else None
+    else:
+        for family in ("runs", "tasks"):
+            for date in _task_discovery_names(home, (family,)):
+                yield None
+                if not (home / family / date).is_dir():
+                    continue
+                for name in _task_discovery_names(home, (family, date)):
+                    yield (family, date, name, "work", "state.json") if (home / family / date / name).is_dir() else None
+
+
+@dataclass
+class _TaskDiscoveryScan:
+    generation: tuple
+    paths: Iterator
+    links: dict = field(default_factory=dict)
+    positive: tuple | None = None
+    legacy: bool = False
+    incomplete: bool = False
+    retry_at: float = 0.0
+    pending_path: tuple | None = None
+
+
+def _read_discovery_task_authority(home, task_id, deadline):
+    """只读最新主执行代次与精确执行锁，发现回执不能写终态。"""
+    candidates = (runtime_db_path(home), home / "data" / "runtime.db")
+    present = [path for path in candidates if _retirement_source_stamp(path) is not None]
+    if not present:
+        return True
+    if len(present) != 1:
+        return None
+    with _quiescent_probe_connection(home, deadline=deadline) as conn:
+        if conn is None:
+            return None
+        conn.execute("BEGIN")
+        row = conn.execute(
+            "SELECT ar.agent_run_id, ar.status FROM agent_runs ar "
+            "JOIN task_runs tr ON tr.task_run_id=ar.task_run_id JOIN tasks t ON t.task_id=tr.task_id "
+            "WHERE t.task_id=? AND ar.role='main' AND +ar.parent_agent_run_id='' "
+            "ORDER BY ar.created_at DESC LIMIT 1", (task_id,),
+        ).fetchone()
+        if row is None:
+            return True
+        if row["status"] in AGENT_RUN_TERMINAL_STATUSES:
+            return False
+        locked = conn.execute(
+            "SELECT 1 FROM resource_locks WHERE canonical_scope=? AND lease_expires_at>?",
+            (exec_lock_scope(row["agent_run_id"]), time.time()),
+        ).fetchone()
+        return None if locked else True
+
+
+def _active_discovery_link(home, path, read):
+    link = read.json_object(home, *path)
+    if link is not None and link.get("status") == THREAD_TASK_LINK_ACTIVE_STATUS:
+        task_id = link.get("task_id")
+        if isinstance(task_id, str) and task_id and task_id == Path(path[-1]).stem:
+            return link
+    return None
+
+
+def _discovery_state_path(home, raw):
+    if not isinstance(raw, str) or not raw:
+        return None
+    path = Path(raw)
+    if path.is_absolute():
+        try:
+            path = path.relative_to(home)
+        except ValueError:
+            return None
+    if not path.parts or ".." in path.parts:
+        return None
+    return (*path.parts, "work", "state.json")
+
+
+def _discovery_indexed_state_path(home, task_id, read):
+    """定位投影只有正提示权；没有记录时保留旧目录续作。"""
+    from .user_space.home_indexes import task_ref_lookup_scope
+
+    if read.stamp(home / "cache" / "task_locator.sqlite3") is None:
+        return None
+    scope = task_ref_lookup_scope(home)
+    with _quiescent_probe_connection(home, deadline=read.deadline, database=scope.projection) as conn:
+        if conn is None:
+            return None
+        conn.execute("BEGIN")
+        for origin in ("publisher", "legacy"):
+            rows = conn.execute(
+                "SELECT path FROM task_refs WHERE owner_id=? AND task_id=? AND origin=? LIMIT 2",
+                (scope.owner_id, task_id, origin),
+            ).fetchall()
+            if rows:
+                return _discovery_state_path(home, rows[0][0]) if len(rows) == 1 else None
+    return None
+
+
+def _task_discovery_candidate(home, read, link_path, state_path, state=None):
+    link = _active_discovery_link(home, link_path, read)
+    if link is None:
+        return False
+    state = read.json_object(home, *state_path) if state is None else state
+    if (state is None or state.get("task_id") != link["task_id"]
+            or str(state.get("status") or "").strip().upper() not in _UNFINISHED_RUN_STATUSES):
+        return False
+    if state.get("owner_id"):
+        from .user_space.home_indexes import task_ref_lookup_scope
+
+        if state["owner_id"] != task_ref_lookup_scope(home).owner_id:
+            return False
+    authority = _read_discovery_task_authority(home, link["task_id"], read.deadline)
+    read.verify()
+    return authority
+
+
+def _probe_task_discovery_page(home, scan, read):
+    if scan.positive is not None:
+        present = _task_discovery_candidate(home, read, *scan.positive)
+        if present is not False:
+            return present
+        scan.positive = None
+    if scan.retry_at > time.monotonic():
+        return None
+    for _ in range(read.entries):
+        check_io_deadline(read.deadline)
+        if scan.pending_path is None:
+            try:
+                path = next(scan.paths)
+            except StopIteration:
+                if scan.legacy or not scan.links:
+                    scan.retry_at = time.monotonic() + _HISTORY_REVERIFY_SECONDS
+                    scan.paths = _task_discovery_paths(home, links=True)
+                    scan.legacy = False
+                    scan.links.clear()
+                    incomplete, scan.incomplete = scan.incomplete, False
+                    return None if incomplete else False
+                scan.paths = _task_discovery_paths(home, links=False)
+                scan.legacy = True
+                continue
+            if path is None:
+                continue
+            scan.pending_path = path
+        path = scan.pending_path
+        try:
+            if scan.legacy:
+                state = read.json_object(home, *path)
+                link_path = scan.links.get(state.get("task_id")) if state is not None else None
+                if link_path is not None:
+                    present = _task_discovery_candidate(home, read, link_path, path, state)
+                    if present:
+                        scan.positive = (link_path, path)
+                        return True
+                    scan.incomplete |= present is None
+            elif (link := _active_discovery_link(home, path, read)) is not None:
+                state_path = _discovery_state_path(home, link.get("task_path"))
+                if state_path is None:
+                    try:
+                        state_path = _discovery_indexed_state_path(home, link["task_id"], read)
+                    except (OSError, RuntimeError, sqlite3.Error):
+                        scan.incomplete = True
+                if state_path is not None:
+                    present = _task_discovery_candidate(home, read, path, state_path)
+                    if present:
+                        scan.positive = (path, state_path)
+                        return True
+                    scan.incomplete |= present is None
+                authority = _read_discovery_task_authority(home, link["task_id"], read.deadline)
+                if authority is None:
+                    scan.incomplete = True
+                elif authority:
+                    if len(scan.links) < STORAGE_LANE_SLICE_ENTRIES:
+                        scan.links.setdefault(link["task_id"], path)
+                    else:
+                        scan.incomplete = True
+        except BlockingIOError:
+            raise
+        except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
+            # 坏记录不覆盖同页可证明的活跃任务。
+            scan.incomplete = True
+        scan.pending_path = None
+    return None
+
+
+def _has_unfinished_task_ledger(home, *, deadline_out=None):
+    """当前路径或旧目录按 owner/源代次续读，不在发现车道提交全树对账。"""
+    if not _has_task_discovery_sources(home):
+        return False
+    read = _RetirementRead(time.monotonic() + STORAGE_LANE_SLICE_MS / 1000)
+    key = (threading.get_ident(), str(home))
+    scan = None
+    try:
+        generation = tuple(read.stamp(home.joinpath(*parts), directory=True)
+                           for parts in (_TASK_DISCOVERY_WORKSPACE, ("tasks",), ("runs",)))
+        with _TASK_DISCOVERY_SCAN_LOCK:
+            scan = _TASK_DISCOVERY_SCANS.pop(key, None)
+        if scan is None or generation != scan.generation:
+            scan = _TaskDiscoveryScan(generation, _task_discovery_paths(home, links=True))
+        outcome = _probe_task_discovery_page(home, scan, read)
+        if outcome is None:
+            _add_deadline(deadline_out, time.time() + _EXEC_LOCK_REPROBE_SECONDS)
+        return outcome
+    except (OSError, ValueError, TypeError, AttributeError, OverflowError, RuntimeError, sqlite3.Error) as exc:
+        if isinstance(exc, BlockingIOError) and time.monotonic() < read.deadline:
+            scan = None  # 代次已变化或原生游标失效，丢弃这份位置证明。
+        return None
+    finally:
+        if scan is not None:
+            with _TASK_DISCOVERY_SCAN_LOCK:
+                _TASK_DISCOVERY_SCANS[key] = scan
+                while len(_TASK_DISCOVERY_SCANS) > _FACT_MAX_ENTRY_COUNT:
+                    _TASK_DISCOVERY_SCANS.popitem(last=False)
 
 
 def _store_roots(owner_home: Path):

@@ -178,7 +178,7 @@ def _release_idle_owner(supervisor, pool, candidate, has_hard_facts) -> int:
     if not home:
         return 0
     try:
-        if has_hard_facts(Path(home)):
+        if has_hard_facts(Path(home)) is not False:
             return 0
     except Exception:  # noqa: BLE001 无法确认事实时保留，不得误当空闲
         return 0

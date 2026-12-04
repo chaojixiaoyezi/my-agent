@@ -1183,16 +1183,16 @@ def test_settled_history_skips_stats_and_detects_active_settlement(tmp_path, mon
     home = tmp_path / "home"
     settled, active = _settled_history(home, root_name)
     assert discovery.unfinished_task_ids(home) == ["task-100"]
-    before = discovery._owner_fact_signature_digest(home)[0]
+    assert any(discovery._has_unfinished_task_ledger(home) for _ in range(8))
     with monkeypatch.context() as patch:
         calls = _count_history_io(patch, settled, active.parents[2])
         for _ in range(3):
             assert discovery.unfinished_task_ids(home) == ["task-100"]
-            assert discovery._owner_fact_signature_digest(home)[0] == before
+            assert discovery._has_unfinished_task_ledger(home)
         assert calls == {"settled_stat": 0, "date_scan": 0}
         active.write_text(json.dumps({"task_id": "task-100", "status": "DONE"}))
         assert discovery.unfinished_task_ids(home) == []
-        assert discovery._owner_fact_signature_digest(home)[0] != before
+        assert discovery._has_unfinished_task_ledger(home) is not True
         assert calls["settled_stat"] == 0
 
 
@@ -1212,17 +1212,17 @@ def test_settled_links_reuse_metadata_and_atomic_replacement_invalidates(tmp_pat
         os.utime(path, ns=(old_ns, old_ns))
         path.with_suffix(".lock").touch()
     assert discovery.unfinished_task_ids(home) == ["task-100"]
-    before = discovery._owner_fact_signature_digest(home)[0]
+    assert any(discovery._has_unfinished_task_ledger(home) for _ in range(8))
     with monkeypatch.context() as patch:
         calls = _count_history_io(patch, settled, folder)
         assert discovery.unfinished_task_ids(home) == ["task-100"]
-        assert discovery._owner_fact_signature_digest(home)[0] == before
+        assert discovery._has_unfinished_task_ledger(home)
         assert calls == {"settled_stat": 0, "date_scan": 0}
     replacement = folder / "replacement.tmp"
     replacement.write_text(json.dumps({"task_id": "task-100", "status": "completed"}))
     replacement.replace(folder / "task-100.json")
     assert discovery.unfinished_task_ids(home) == []
-    assert discovery._owner_fact_signature_digest(home)[0] != before
+    assert discovery._has_unfinished_task_ledger(home) is not True
     assert active.exists()
 
 
@@ -1296,14 +1296,14 @@ def test_history_rechecks_external_terminal_edit_and_new_run(tmp_path, monkeypat
     home = tmp_path / "home"
     settled, active = _settled_history(home)
     assert discovery.unfinished_task_ids(home) == ["task-100"]
-    before = discovery._owner_fact_signature_digest(home)[0]
+    assert any(discovery._has_unfinished_task_ledger(home) for _ in range(8))
     old = min(settled)
     old.write_text(json.dumps({"task_id": "reopened", "status": "RUNNING"}))
     _write_link(home, "reopened", "active")
     clock = time.monotonic()
     monkeypatch.setattr(discovery.time, "monotonic", lambda: clock + 61)
     assert set(discovery.unfinished_task_ids(home)) == {"task-100", "reopened"}
-    assert discovery._owner_fact_signature_digest(home)[0] != before
+    assert discovery._has_unfinished_task_ledger(home)
     new = active.parents[2] / "new-run" / "work" / "state.json"
     new.parent.mkdir(parents=True)
     new.write_text(json.dumps({"task_id": "new", "status": "RUNNING"}))
