@@ -416,6 +416,7 @@ def test_task_symlink_leaf(tmp_path):
     inspector.upsert_task_call(dict(task_id="t1"))
     external = tmp_path / "outside.json"
     external.write_text("untouched")
+    (tmp_path / "data/telemetry/task_calls").mkdir()
     (tmp_path / "data/telemetry/task_calls/t2.json").symlink_to(external)
     with pytest.raises(OSError):
         inspector.upsert_task_call(dict(task_id="t2"))
@@ -439,6 +440,15 @@ def test_embedded_secrets_and_numeric_token_counts(tmp_path):
 
 # LLM: 保存和追加轮次必须使用同一脱敏出口，计数不受影响。
 # 函数用途: 验证任务各嵌套字段在真实文件中不泄露秘密。
+def _persisted_task_bytes(owner):
+    import base64
+    import json
+
+    return b'\n'.join(base64.b64decode(json.loads(line)['raw'], validate=True)
+                      for segment in (owner / 'data/telemetry/task_calls_segments').glob('*.jsonl')
+                      for line in segment.read_bytes().splitlines())
+
+
 def test_task_recursive_persistence_redaction(tmp_path):
     inspector = TaskCallInspector(tmp_path)
     secret = "dummy-task-secret"
@@ -446,7 +456,7 @@ def test_task_recursive_persistence_redaction(tmp_path):
                    mounted_assets={"config": {"api_key": secret}}, artifacts=["https://u:" + secret + "@host"])
     inspector.upsert_task_call(payload)
     inspector.append_round("redact", {"note": "Authorization: Bearer " + secret, "prompt_tokens": 9})
-    text = (tmp_path / "data/telemetry/task_calls/redact.json").read_text()
+    text = _persisted_task_bytes(tmp_path).decode()
     assert secret not in text
     assert inspector.get_task_call_detail("redact")["token_usage"]["total_tokens"] == 9
     assert payload["runs"][0]["password"] == secret
@@ -460,7 +470,7 @@ def test_task_goal_is_supported_and_redacted(tmp_path):
     inspector = TaskCallInspector(tmp_path)
     row = inspector.upsert_task_call(dict(task_id="goal", goal="password=" + secret))
     assert secret not in row["goal"]
-    assert secret not in (tmp_path / "data/telemetry/task_calls/goal.json").read_text()
+    assert secret not in _persisted_task_bytes(tmp_path).decode()
 
 
 # LLM: 无显式任务写入时也要从工具账本发现任务，并保留树身份与资产去重。
@@ -687,7 +697,7 @@ def test_model_rounds_auto_lifecycle(tmp_path, status, source):
     assert detail["token_usage"] == (dict(prompt_tokens=10, completion_tokens=3, cached_tokens=4, total_tokens=13) if status == "finished" else dict(prompt_tokens=17, completion_tokens=0, cached_tokens=0, total_tokens=17))
     assert detail["runs"][0]["parent_run_id"] == "parent" and detail["runs"][0]["root_run_id"] == "root"
     assert ledger.records()[0].metadata == metadata and getattr(ledger, "_telemetry_call_scopes", {}) == {}
-    assert "synthetic-" not in (tmp_path / "data/telemetry/task_calls/model-task.json").read_text()
+    assert "synthetic-" not in _persisted_task_bytes(tmp_path).decode()
 
 
 # LLM: 注入遥测入口或写入内部故障，真实调用账本始终保持既有返回与终态。

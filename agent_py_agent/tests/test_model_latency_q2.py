@@ -239,7 +239,12 @@ def test_q2_gap_does_not_cross_thread_or_run(tmp_path, monkeypatch):
 # 函数用途: 重现M7目录与读取之间的文件消失并保证现存任务不丢。
 def test_q2_m7_records_skip_concurrently_removed_task(tmp_path, monkeypatch):
     inspector = TaskCallInspector(tmp_path, owner_id="one")
-    inspector.upsert_task_call({"task_id": "gone", "started_at": 1.0})
+    import json
+
+    from agent_py_agent.agent.observability.task_call_inspector import TaskCallRecord
+    legacy = tmp_path / "data/telemetry/task_calls/gone.json"
+    legacy.parent.mkdir(parents=True)
+    legacy.write_text(json.dumps(TaskCallRecord("gone", owner_id="one", started_at=1.0).to_dict()))
     live = inspector.upsert_task_call({"task_id": "live", "started_at": 2.0})
     original = inspector._read
 

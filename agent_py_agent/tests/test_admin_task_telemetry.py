@@ -31,7 +31,7 @@ def test_task_page_uses_existing_projection_no_tool_join(tmp_path, monkeypatch):
     task = _task(tmp_path)
     for i in range(5):
         task.append_round('task', dict(round_id=f'r{i}', duration_ms=1, prompt_tokens=1), include_rounds=False)
-    OwnerReadIndex(tmp_path).advance('task_rounds', task_rounds._parts('task'), validator=task_rounds._validate_frame)
+    assert (tmp_path / 'data/telemetry/task_calls.sqlite3').is_file()
     monkeypatch.setattr(OwnerReadIndex, 'advance', lambda *a, **k: (_ for _ in ()).throw(AssertionError('write')))
     monkeypatch.setattr(task.ledger, 'query_tool_calls', lambda **k: (_ for _ in ()).throw(AssertionError('tool join')))
     page = task.get_task_call_page('task', limit=2)
@@ -61,7 +61,6 @@ def test_lane_budget_hold_and_unknown_preserve(tmp_path, monkeypatch):
     task = _task(tmp_path)
     task.append_round('task', dict(round_id='first'), include_rounds=False)
     task.complete_task_call('task', 'succeeded', ended_at=2)
-    source = tmp_path.joinpath(*task_rounds._parts('task'))
     result = retention.maintain_task_call_telemetry_lane(_request(tmp_path, budget=StorageLaneBudget(0, 0, None)))
     assert result['items'] == 0 and result['deferred_reason'] == 'budget'
     assert retention.maintain_task_call_telemetry_lane(_request(tmp_path, legal_hold=True))['deferred_reason'] == 'legal_hold'
@@ -70,7 +69,7 @@ def test_lane_budget_hold_and_unknown_preserve(tmp_path, monkeypatch):
     for _ in range(8):
         result = retention.maintain_task_call_telemetry_lane(_request(tmp_path, cursor=cursor))
         cursor = result['cursor']
-    assert source.exists()
+    assert task.get_task_call_page('task')['rows'][0]['round_id'] == 'first'
 
 
 def test_policy_zero_and_task_hold_preserve(tmp_path, monkeypatch):
@@ -78,7 +77,6 @@ def test_policy_zero_and_task_hold_preserve(tmp_path, monkeypatch):
     task = _task(tmp_path)
     task.append_round('task', dict(round_id='first'), include_rounds=False)
     task.complete_task_call('task', 'succeeded', ended_at=2)
-    source = tmp_path.joinpath(*task_rounds._parts('task'))
     monkeypatch.setattr(retention, '_canonical_terminal', lambda *a: True)
     for policy in [replace(MemoryRetentionPolicy(), audit_days=0),
                    replace(MemoryRetentionPolicy(), legal_hold_task_ids=('task',))]:
@@ -87,7 +85,7 @@ def test_policy_zero_and_task_hold_preserve(tmp_path, monkeypatch):
         for _ in range(8):
             result = retention.maintain_task_call_telemetry_lane(_request(tmp_path, cursor=cursor))
             cursor = result['cursor']
-        assert source.exists()
+        assert task.get_task_call_page('task')['rows'][0]['round_id'] == 'first'
 
 
 def test_model_hook_real_home_carries_request_and_stage_numbers(tmp_path):
@@ -124,7 +122,7 @@ def test_retirement_restarts_and_reports_retired_coverage(tmp_path, monkeypatch)
     assert deleted == 1
     page = task.get_task_call_page('task')
     assert page['coverage']['reason'] == 'task_rounds_retired'
-    assert (tmp_path / 'data/telemetry/task_calls/task.json').exists()
+    assert task._read('task')['_rounds']['retired'] is True
 
 
 def test_task_capacity_retains_existing_evidence(tmp_path, monkeypatch):
@@ -143,6 +141,7 @@ def test_bad_task_metadata_isolated_with_partial_diagnostics(tmp_path):
 
     task = _task(tmp_path)
     directory = tmp_path / 'data/telemetry/task_calls'
+    directory.mkdir()
     bad = directory / 'bad.json'
     bad.write_text('{"secret": "do-not-echo",')
     before = bad.read_bytes()
@@ -163,6 +162,7 @@ def test_bad_task_metadata_isolated_with_partial_diagnostics(tmp_path):
 def test_task_diagnostics_bounded_without_losing_skipped_count(tmp_path):
     task = _task(tmp_path)
     directory = tmp_path / 'data/telemetry/task_calls'
+    directory.mkdir()
     for i in range(20):
         (directory / f'bad-{i}.json').write_bytes(b'{')
     report = task.list_task_calls_report()
@@ -187,6 +187,7 @@ def test_plugin_task_partial_envelope_real_http_roundtrip(tmp_path):
     task.append_round('healthy', dict(round_id='finished-call', status='finished', started_at=1),
                       create_if_missing=True, include_rounds=False)
     bad = tmp_path / 'data/telemetry/task_calls/bad.json'
+    bad.parent.mkdir()
     bad.write_bytes(b'{"secret":"do-not-echo",')
     server = GatewayHTTPServer(0, gateway_paths_from_root(tmp_path / 'gateway'),
         params=GatewayHTTPServerParams(agent=SimpleNamespace(home_paths=home_paths(tmp_path))))
@@ -280,7 +281,8 @@ def test_public_unconfirmed_header_and_explicit_records_do_not_read_runtime_db(t
     task.append_round('auto', dict(round_id='round', status='finished', started_at=1),
                       create_if_missing=True, include_rounds=False)
     raw_path = tmp_path / 'data/telemetry/task_calls/auto.json'
-    raw = json.loads(raw_path.read_text())
+    raw_path.parent.mkdir()
+    raw = task._read('auto')
     # 模拟上线前旧遥测头：没有新可选来源字段。
     raw.pop('status_source')
     raw.pop('trigger_kind_source')
@@ -301,7 +303,7 @@ def test_public_unconfirmed_header_and_explicit_records_do_not_read_runtime_db(t
     assert task.list_task_calls(status='running')[0]['task_id'] == 'explicit'
     task.complete_task_call('auto', 'succeeded', ended_at=3)
     assert task.get_task_call_detail('auto')['status'] == 'succeeded'
-    old = json.loads(raw_path.read_text())
+    old = task._read('auto')
     old.pop('status_source')
     old.pop('trigger_kind_source')
     raw_path.write_text(json.dumps(old))

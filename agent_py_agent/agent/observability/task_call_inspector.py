@@ -1,10 +1,9 @@
-# LLM: 任务 JSON 保存元数据/摘要，轮次只有追加源；索引是可重建投影，所有写者持原 owner 锁。
+# 任务元数据和轮次共用自描述冷段，SQLite 记录偏移，所有写者沿用原 owner 锁。
 # 模块用途: 保存任务运行节点、模型轮次、Token 总量与工具时间线。
 from __future__ import annotations
 
-import json
-import os
 import re
+import sqlite3
 import threading
 import time
 from dataclasses import asdict, dataclass, field
@@ -13,8 +12,6 @@ from pathlib import Path
 from agent_py_agent.agent.common.nofollow_fs import (
     append_text_beneath,
     list_names_beneath,
-    open_readonly_file_beneath,
-    write_text_atomic_beneath,
 )
 from agent_py_agent.agent.observability.telemetry_ledger import (
     PARTS,
@@ -29,12 +26,26 @@ from agent_py_agent.agent.observability.telemetry_ledger import (
 
 from ..local_storage.owner_read_index import OwnerReadUnavailable
 from ..workflows.models import redact_bearer_values as redact_sensitive_value
+from .task_call_retention import (
+    SEGMENT_BYTES,
+    _check_segment_options,
+    _pack_db,
+    _skipped_task,
+    hydrate_packed_task,
+    indexed_task_page,
+    packed_rounds_page,
+    read_task_metadata,
+    save_packed_task,
+)
+from .task_call_retention import (
+    compact_legacy_task_calls_slice as compact_legacy_task_calls_slice,
+)
+from .task_call_retention import (
+    unpack_segments_to_legacy as unpack_segments_to_legacy,
+)
 from .task_rounds import (
-    _append_task_round_unlocked,
     _validate_round,
-    hydrate_task_rounds,
     missing_task_metadata,
-    prepare_task_rounds,
 )
 
 SCHEMA = "task_call_telemetry.v1"
@@ -201,12 +212,45 @@ def _merge_task(row, calls):
     return data
 
 
+def validate_task_metadata(row, task_id):
+    if not isinstance(row, dict) or row.get("schema") != SCHEMA or row.get("task_id") != task_id:
+        raise ValueError("invalid task record")
+    if (not isinstance(row.get('status'), str) or row['status'] not in STATUSES
+            or not isinstance(row.get('trigger_kind'), str)
+            or row['trigger_kind'] not in {'interactive', 'monitor', 'workflow', 'plugin_api'}):
+        raise ValueError('invalid task status or trigger field')
+    for key in ('status_source', 'trigger_kind_source'):
+        if key in row and not isinstance(row[key], str):
+            raise ValueError('invalid task metadata source field: ' + key)
+    if (not isinstance(row.get('runs'), list) or any(not isinstance(run, dict) for run in row['runs'])
+            or not isinstance(row.get('rounds'), list) or not isinstance(row.get('owner_id'), str)
+            or not isinstance(row.get('mounted_assets'), dict) or not isinstance(row.get('root_run_id'), str)):
+        raise ValueError('invalid task collection fields')
+    _number(row['started_at'])
+    ref = row.get('_rounds')
+    if ref is not None:
+        if (not isinstance(ref,dict) or type(ref.get('count')) is not int or ref['count']<0
+                or not isinstance(ref.get('segments',[]),list)):
+            raise ValueError('invalid task round reference')
+        for part in (*ref.get('segments',()),ref):
+            if (not isinstance(part,dict) or not isinstance(part.get('generation'),str)
+                    or re.fullmatch('[0-9a-f]{64}',part['generation']) is None
+                    or not isinstance(part.get('stamp'),list) or len(part['stamp'])!=5
+                    or any(type(field) is not int for field in part['stamp']) or part['stamp'][2]<0
+                    or part is not ref and type(part.get('end_sequence')) is not int):
+                raise ValueError('invalid task round reference')
+    return row
+
+
 # LLM: 身份由宿主传入，索引不是授权来源；不在构造时创建任何文件。
 # 类用途: 管理任务明细、轮次累加与工具明细关联。
 class TaskCallInspector:
     # LLM: owner_home 是受信根，owner_id 非空时写入不允许声明别的归属。
     # 函数用途: 绑定 owner 存储。
-    def __init__(self, owner_home, *, owner_id=""):
+    def __init__(self, owner_home, *, owner_id="", cold_segment_period="day", cold_segment_max_bytes=SEGMENT_BYTES):
+        _check_segment_options(cold_segment_period, cold_segment_max_bytes)
+        self._period = cold_segment_period
+        self._max_bytes = cold_segment_max_bytes
         self._home = Path(owner_home).absolute()
         self._owner_id = owner_id
         self.ledger = ToolTelemetryLedger(self._home, owner_id=owner_id)
@@ -216,42 +260,29 @@ class TaskCallInspector:
     def _read(self, task_id, *, include_rounds=False, _max_bytes=None):
         from ..local_storage.owner_read_index import _OWNER_INDEX_MAX_DOCUMENT_BYTES
 
-        try:
-            descriptor = open_readonly_file_beneath(self._home, _path(task_id))
-        except FileNotFoundError:
-            text = None
-        else:
-            try:
-                ceiling = _OWNER_INDEX_MAX_DOCUMENT_BYTES if _max_bytes is None else min(_max_bytes, _OWNER_INDEX_MAX_DOCUMENT_BYTES)
-                raw = os.pread(descriptor, ceiling + 1, 0)
-                if len(raw) > ceiling:
-                    raise ValueError('task metadata exceeds document byte budget')
-                text = raw.decode('utf-8')
-            finally:
-                os.close(descriptor)
-        if text is None:
+        ceiling = _OWNER_INDEX_MAX_DOCUMENT_BYTES if _max_bytes is None else min(_max_bytes, _OWNER_INDEX_MAX_DOCUMENT_BYTES)
+        row = read_task_metadata(self._home, task_id, max_bytes=ceiling,owner_id=self._owner_id)
+        if row is None:
             return missing_task_metadata(self._home, task_id, self._owner_id) if include_rounds else None
-        row = json.loads(text)
-        if not isinstance(row, dict) or row.get("schema") != SCHEMA or row.get("task_id") != task_id:
-            raise ValueError("invalid task record")
-        if self._owner_id and row["owner_id"] != self._owner_id:
-            raise ValueError("owner mismatch")
-        if (not isinstance(row.get('status'), str) or row['status'] not in STATUSES
-                or not isinstance(row.get('trigger_kind'), str)
-                or row['trigger_kind'] not in {'interactive', 'monitor', 'workflow', 'plugin_api'}):
-            raise ValueError('invalid task status or trigger field')
-        for key in ('status_source', 'trigger_kind_source'):
-            if key in row and not isinstance(row[key], str):
-                raise ValueError('invalid task metadata source field: ' + key)
-        return hydrate_task_rounds(self._home, row) if include_rounds else row
+        return hydrate_packed_task(self._home, row) if include_rounds else row
 
     # LLM: 无目录返回空；列表后文件消失只过滤None，损坏/越权仍沿原异常，不把索引遗漏解释为没有任务。
     # 函数用途: 安全列举仍存在的任务，避开并发清理留下的空记录。
     def _records(self, *, diagnostics=None):
         try:
-            names = list_names_beneath(self._home, (*PARTS, "task_calls"))
+            names = set(list_names_beneath(self._home, (*PARTS, "task_calls")))
         except FileNotFoundError:
-            return []
+            names = set()
+        try:
+            with _pack_db(self._home) as db:
+                if db is not None:
+                    names.update(r[0] + ".json" for r in db.execute("SELECT task_id FROM task_calls"))
+        except (OSError,ValueError,sqlite3.Error) as exc:
+            if diagnostics is not None:
+                diagnostics['skipped_tasks'] += 1
+                diagnostics['errors'].append(dict(code='TASK_TELEMETRY_INDEX_UNAVAILABLE',
+                    error_type=type(exc).__name__,effect_outcome='not_started',
+                    next_action='核实 task_calls.sqlite3，或从自描述封段展开后重新查询'))
         rows = []
         for name in sorted(names):
             if name.endswith(".json"):
@@ -267,12 +298,7 @@ class TaskCallInspector:
                         rows.append(loaded)
                 except (OSError, ValueError, TypeError, KeyError, RecursionError, OwnerReadUnavailable) as error:
                     if diagnostics is not None:
-                        # 不复制坏 JSON/异常正文；诊断数量有界，累计遗漏数仍准确。
-                        diagnostics['skipped_tasks'] += 1
-                        if len(diagnostics['errors']) < 16:
-                            diagnostics['errors'].append(dict(code='TASK_TELEMETRY_RECORD_UNREADABLE',
-                                task_id=name[:-5], error_type=type(error).__name__, effect_outcome='not_started',
-                                next_action='核实该 task_id 的任务元数据或轮次源；其它任务可继续查询'))
+                        _skipped_task(diagnostics,name[:-5],error)
         return rows
 
     # LLM: 增量更新索引行，缺失或目录文件名不一致时只补读缺失任务，内容未变时不重写索引文件。
@@ -289,8 +315,7 @@ class TaskCallInspector:
         rotate_task_summary(self._home)
         append_text_beneath(self._home, (*PARTS, "task_calls_index.jsonl"), blob)
 
-    # LLM: 保存前验证并递归脱敏；JSON 原子提交后按需同步索引，追加轮次且索引已存在时不重扫目录。
-    #   元数据是遥测投影不是权威：原子替换但不刷盘（durable=False），读者对坏/缺文件已按缺失处理。
+    # 保存前验证并递归脱敏。冷段先刷盘再提交偏移，列表摘要按需刷新。
     #   redact_payload=False 只给轮次追加：已存元数据在首次保存时已脱敏，新增内容只来自已脱敏的新轮次行。
     # 函数用途: 在原锁内验证并保存元数据，轮次的单一追加源按需迁移与组装。
     def _save(self, payload, *, sync_index: bool = True, include_rounds: bool = True, replace_rounds: bool = False,
@@ -329,12 +354,10 @@ class TaskCallInspector:
             row["_rounds"] = rounds_state
         if not write:
             return row
-        if item.rounds or replace_rounds:
-            row = prepare_task_rounds(self._home, row, replace=replace_rounds)
-        write_text_atomic_beneath(self._home, _path(item.task_id), _encode(row), durable=False)
+        save_packed_task(self._home, row, period=self._period, max_bytes=self._max_bytes, replace_rounds=replace_rounds)
         if sync_index:
             self._write_index(row)
-        return hydrate_task_rounds(self._home, row) if include_rounds else None
+        return hydrate_packed_task(self._home, row) if include_rounds else None
 
     def _index_missing(self):
         path = self._home.joinpath(*PARTS, "task_calls_index.jsonl")
@@ -375,7 +398,8 @@ class TaskCallInspector:
                                      started_at=float(round_data.get("started_at") or time.time()),
                                      root_run_id=str(round_data.get("root_run_id") or "")).to_dict()
                 row = self._save(row, sync_index=False, include_rounds=False, write=False)
-            _append_task_round_unlocked(self._home, task_id, data, metadata=row)
+            save_packed_task(self._home, row, period=self._period, max_bytes=self._max_bytes,
+                             append=redact_sensitive_value(data))
             if include_rounds and (created or self._index_missing()):
                 self._write_index(self._read(task_id))
             return self._read(task_id, include_rounds=True) if include_rounds else None
@@ -393,15 +417,16 @@ class TaskCallInspector:
             row.update(status=status, status_source="explicit_record", ended_at=time.time() if ended_at is None else ended_at)
             return self._save(row)
 
+    def get_task_call(self, task_id, tool_ledger=None):
+        return self.get_task_call_detail(task_id, tool_ledger)
+
     def get_task_call_page(self, task_id: str, *, limit: int = 20, cursor: str = '') -> dict:
         """只读一个任务及有限轮次，不自动关联全量工具历史。"""
-        from .task_rounds import read_task_rounds_page
-
         row = self._read(task_id)
         if row is None:
             return dict(task=None, rows=[], rounds=[], next_cursor=None, total_count=None,
                         coverage=dict(status='unavailable', reason='task_metadata_missing'))
-        page = read_task_rounds_page(self._home, task_id, limit=limit, cursor=cursor)
+        page = packed_rounds_page(self._home, task_id, limit=limit, cursor=cursor, metadata=row)
         return {**page, 'task': redact_sensitive_value(_public_task_metadata(row)), 'rounds': page['rows']}
 
     # LLM: 合并当前任务快照和全部账本任务，排序过滤后分页；不把自动发现的摘要落盘。
@@ -417,7 +442,6 @@ class TaskCallInspector:
         if type(limit) is not int or type(cursor) is not int or min(limit, cursor) < 0:
             raise ValueError('invalid pagination')
         diagnostics = dict(skipped_tasks=0, errors=[])
-        records = {r['task_id']: r for r in self._records(diagnostics=diagnostics)}
         groups = {}
         tool_coverage = None
         try:
@@ -426,18 +450,36 @@ class TaskCallInspector:
                     groups.setdefault(call['task_id'], []).append(call)
         except OwnerReadUnavailable as error:
             tool_coverage = dict(status=error.coverage.get('status'), reason=error.coverage.get('reason'))
-        rows = [_public_task_metadata(_merge_task(records.get(key), groups.get(key, [])))
-                for key in records.keys() | groups.keys()]
-        rows.sort(key=lambda r: (r['started_at'], r['task_id']))
-        partial_rounds = sum(1 for row in rows if row.get('rounds_coverage', {}).get('status', 'complete') != 'complete')
+        fast = None
+        try:
+            fast = indexed_task_page(self._home, self._owner_id, filters, limit, cursor, groups, diagnostics)
+        except (OSError, ValueError, KeyError, sqlite3.Error):
+            pass
+        if fast is not None:
+            page, partial_rounds = fast
+        else:
+            diagnostics = dict(skipped_tasks=0, errors=[])
+            records = {r['task_id']: r for r in self._records(diagnostics=diagnostics)}
+            rows = [
+                _public_task_metadata(_merge_task(records.get(key), groups.get(key, [])))
+                for key in records.keys() | groups.keys()
+            ]
+            rows.sort(key=lambda r: (r['started_at'], r['task_id']))
+            partial_rounds = sum(
+                1 for row in rows if row.get('rounds_coverage', {}).get('status', 'complete') != 'complete'
+            )
+            page = _page((r for r in rows if _matches(r, filters)), limit, cursor)
+
         partial = diagnostics['skipped_tasks'] > 0 or partial_rounds > 0 or tool_coverage is not None
-        coverage = dict(status='partial' if partial else 'complete',
-                        reason='task_sources_incomplete' if partial else 'covered',
-                        skipped_tasks=diagnostics['skipped_tasks'], partial_round_tasks=partial_rounds)
+        coverage = dict(
+            status='partial' if partial else 'complete',
+            reason='task_sources_incomplete' if partial else 'covered',
+            skipped_tasks=diagnostics['skipped_tasks'],
+            partial_round_tasks=partial_rounds,
+        )
         if tool_coverage is not None:
             coverage['tool_calls'] = tool_coverage
-        return dict(rows=_page((r for r in rows if _matches(r, filters)), limit, cursor),
-                    coverage=coverage, diagnostics=diagnostics['errors'])
+        return dict(rows=page, coverage=coverage, diagnostics=diagnostics['errors'])
 
     # LLM: 拒绝跨 home/owner 账本；不透明 ID 只查账本、绝不拼路径，合法文件 ID 才读任务 JSON。
     # 函数用途: 返回任务详情及按开始时间排序的工具调用。
@@ -507,7 +549,9 @@ def bind_model_call_telemetry(ledger: object, call_id: str, agent: object, param
         if not home or not Path(home).is_dir():
             return
         _path(task_id)
-        scope = dict(home_dir=str(Path(home).absolute()), owner_id=str(getattr(paths, "owner_id", "") or ""),
+        config = getattr(agent, 'config', None)
+        scope = dict(cold_period=getattr(config, 'cold_segment_period', 'day'),
+                     cold_bytes=getattr(config, 'cold_segment_max_bytes', SEGMENT_BYTES), home_dir=str(Path(home).absolute()), owner_id=str(getattr(paths, "owner_id", "") or ""),
                      task_id=task_id, wall_started_at=time.time(), **_model_scope_identity(agent, params))
         with _MODEL_SCOPE_LOCK:
             scopes = getattr(ledger, "_telemetry_call_scopes", None)
@@ -555,7 +599,8 @@ def record_model_call_telemetry(ledger: object, record: object) -> None:
         dispatch_wait = getattr(record, "backend_dispatch_wait_seconds", None)
         if dispatch_wait is not None:
             data.setdefault("stages_ms", {})["backend_dispatch_wait_ms"] = round(dispatch_wait * 1000, 3)
-        TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"]).append_round(
+        TaskCallInspector(scope["home_dir"], owner_id=scope["owner_id"], cold_segment_period=scope["cold_period"],
+                          cold_segment_max_bytes=scope["cold_bytes"]).append_round(
             scope["task_id"], data, create_if_missing=True, include_rounds=False,
         )
     except Exception:
