@@ -183,3 +183,48 @@ def test_cold_wake_discovery_reuses_positive_task_locator(tmp_path, monkeypatch)
 def test_missing_bound_conversation_retains_owner(tmp_path):
     assert (owner_wake_discovery.owner_retirement_readiness(tmp_path, current_store=tmp_path / "known-store")
             is owner_wake_discovery.OwnerRetirementState.UNKNOWN)
+
+
+def test_cold_discovery_advances_past_yielded_legacy_link_batch(tmp_path):
+    owners = tmp_path / "owners"
+    home = owners / "providers" / "feishu" / "users" / "stage12-owner"
+    parts = ("workspace", "runtime", "workspaces", "original", "conversations", "tasks")
+    links = home.joinpath(*parts)
+    links.mkdir(parents=True)
+    limit = owner_wake_discovery.STORAGE_LANE_SLICE_ENTRIES
+    for number in range(limit + 1):
+        task_id = f"legacy-{number}"
+        (links / f"{task_id}.json").write_text(f'{{"task_id":"{task_id}","status":"active"}}')
+    last = list(owner_wake_discovery._task_discovery_names(home, parts))[-1]
+    task_id = last.removesuffix(".json")
+    state = home / "tasks" / "2026-08-08" / "running" / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text(f'{{"task_id":"{task_id}","status":"RUNNING"}}')
+
+    for _ in range(20):
+        page = owner_wake_discovery.discover_wake_pending_owner_page(owners)
+        if page.hard_owners:
+            break
+    assert [owner.owner_id for owner in page.hard_owners] == ["stage12-owner"]
+
+
+def test_failed_discovery_iterator_cannot_publish_empty_proof(tmp_path, monkeypatch):
+    state = tmp_path / "tasks" / "2026-08-08" / "legacy" / "work" / "state.json"
+    state.parent.mkdir(parents=True)
+    state.write_text('{"task_id":"legacy","status":"RUNNING"}')
+    link = tmp_path / "workspace" / "runtime" / "workspaces" / "original" / "conversations" / "tasks" / "legacy.json"
+    link.parent.mkdir(parents=True)
+    link.write_text('{"task_id":"legacy","status":"active"}')
+    original = owner_wake_discovery.directory_page
+    failing = True
+
+    def directory_page(home, parts, *args, **kwargs):
+        nonlocal failing
+        if failing and parts == link.parent.relative_to(tmp_path).parts:
+            failing = False
+            raise PermissionError("injected unreadable directory page")
+        return original(home, parts, *args, **kwargs)
+
+    monkeypatch.setattr(owner_wake_discovery, "directory_page", directory_page)
+    assert owner_wake_discovery._has_unfinished_task_ledger(tmp_path) is None
+    assert owner_wake_discovery._has_unfinished_task_ledger(tmp_path) is True

@@ -2845,10 +2845,11 @@ def _task_discovery_paths(home, *, links):
 @dataclass
 class _TaskDiscoveryScan:
     generation: tuple
-    paths: Iterator
+    link_paths: Iterator | None
+    legacy_paths: Iterator | None = None
     links: dict = field(default_factory=dict)
     positive: tuple | None = None
-    legacy: bool = False
+    links_exhausted: bool = False
     incomplete: bool = False
     retry_at: float = 0.0
     pending_path: tuple | None = None
@@ -2956,25 +2957,34 @@ def _probe_task_discovery_page(home, scan, read):
     for _ in range(read.entries):
         check_io_deadline(read.deadline)
         if scan.pending_path is None:
+            if scan.links_exhausted and scan.legacy_paths is None:
+                scan.retry_at = time.monotonic() + _HISTORY_REVERIFY_SECONDS
+                scan.link_paths = _task_discovery_paths(home, links=True)
+                scan.links_exhausted = False
+                incomplete, scan.incomplete = scan.incomplete, False
+                return None if incomplete else False
+            paths = scan.legacy_paths if scan.legacy_paths is not None else scan.link_paths
             try:
-                path = next(scan.paths)
+                path = next(paths)
             except StopIteration:
-                if scan.legacy or not scan.links:
-                    scan.retry_at = time.monotonic() + _HISTORY_REVERIFY_SECONDS
-                    scan.paths = _task_discovery_paths(home, links=True)
-                    scan.legacy = False
+                if scan.legacy_paths is not None:
+                    scan.legacy_paths = None
                     scan.links.clear()
-                    incomplete, scan.incomplete = scan.incomplete, False
-                    return None if incomplete else False
-                scan.paths = _task_discovery_paths(home, links=False)
-                scan.legacy = True
+                else:
+                    scan.links_exhausted = True
+                    if scan.links:
+                        scan.legacy_paths = _task_discovery_paths(home, links=False)
                 continue
+            except (OSError, ValueError, TypeError, AttributeError, OverflowError, RuntimeError):
+                # 抛异常的生成器已经关闭，不能在下一拍把它的终止当成正常 EOF。
+                scan.link_paths = None
+                raise
             if path is None:
                 continue
             scan.pending_path = path
         path = scan.pending_path
         try:
-            if scan.legacy:
+            if scan.legacy_paths is not None:
                 state = read.json_object(home, *path)
                 link_path = scan.links.get(state.get("task_id")) if state is not None else None
                 if link_path is not None:
@@ -3000,10 +3010,10 @@ def _probe_task_discovery_page(home, scan, read):
                 if authority is None:
                     scan.incomplete = True
                 elif authority:
-                    if len(scan.links) < STORAGE_LANE_SLICE_ENTRIES:
-                        scan.links.setdefault(link["task_id"], path)
-                    else:
-                        scan.incomplete = True
+                    scan.links.setdefault(link["task_id"], path)
+                    if len(scan.links) >= STORAGE_LANE_SLICE_ENTRIES:
+                        # 先核对本批旧账本，下一批从原链接生成器的后续位置接着读。
+                        scan.legacy_paths = _task_discovery_paths(home, links=False)
         except BlockingIOError:
             raise
         except (OSError, ValueError, TypeError, OverflowError, sqlite3.Error):
@@ -3036,7 +3046,7 @@ def _has_unfinished_task_ledger(home, *, deadline_out=None):
             scan = None  # 代次已变化或原生游标失效，丢弃这份位置证明。
         return None
     finally:
-        if scan is not None:
+        if scan is not None and scan.link_paths is not None:
             with _TASK_DISCOVERY_SCAN_LOCK:
                 _TASK_DISCOVERY_SCANS[key] = scan
                 while len(_TASK_DISCOVERY_SCANS) > _FACT_MAX_ENTRY_COUNT:
